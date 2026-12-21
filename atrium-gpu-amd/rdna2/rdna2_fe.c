@@ -117,8 +117,8 @@ rdna2_fe_bo_pa(void *p, size_t i)
 }
 
 /* VMs: every VM operation under sc->vm_sx (the table pool is shared). */
-void *
-rdna2_fe_vm_new(struct rdna2_softc *sc, int *err)
+static void *
+fe_vm_new(struct rdna2_softc *sc, int *err)
 {
 	struct rdna2_vm *vm;
 
@@ -135,8 +135,8 @@ rdna2_fe_vm_new(struct rdna2_softc *sc, int *err)
 	return (vm);
 }
 
-void
-rdna2_fe_vm_free(struct rdna2_softc *sc, void *vm)
+static void
+fe_vm_free(struct rdna2_softc *sc, void *vm)
 {
 	sx_xlock(&sc->vm_sx);
 	rdna2_vm_destroy(sc, vm);
@@ -151,8 +151,8 @@ rdna2_fe_vm_vmid(void *vm)
 }
 
 /* Map (pa != 0) or unmap (pa == 0) `n` pages of a BO from `va`, then flush. */
-int
-rdna2_fe_vm_map_bo(struct rdna2_softc *sc, void *vm, uint64_t va, void *bo,
+static int
+fe_vm_map_bo(struct rdna2_softc *sc, void *vm, uint64_t va, void *bo,
     size_t n, uint64_t prot)
 {
 	size_t i;
@@ -175,9 +175,13 @@ rdna2_fe_vm_map_bo(struct rdna2_softc *sc, void *vm, uint64_t va, void *bo,
 	return (err);
 }
 
+static void	fe_q_free(struct rdna2_softc *sc, void *p);
+static void	fe_cq_free(struct rdna2_softc *sc, void *p);
+static void	fe_cq_stop(struct rdna2_softc *sc, void *p);
+
 /* Queues: one HQD each, from MEC1's free slots (pipe 0 queue 0 is kept). */
-void *
-rdna2_fe_q_new(struct rdna2_softc *sc, int *err)
+static void *
+fe_q_new(struct rdna2_softc *sc, int *err)
 {
 	struct rdna2_hq *q;
 	u_int slot;
@@ -200,21 +204,21 @@ rdna2_fe_q_new(struct rdna2_softc *sc, int *err)
 	*err = rdna2_hq_create(sc, q, slot % RDNA2_HQ_PIPES,
 	    slot / RDNA2_HQ_PIPES);
 	if (*err != 0) {
-		rdna2_fe_q_free(sc, q);
+		fe_q_free(sc, q);
 		return (NULL);
 	}
 	return (q);
 }
 
 /* Stopped: the MEC no longer runs it or writes its fence. */
-void
-rdna2_fe_q_stop(struct rdna2_softc *sc, void *q)
+static void
+fe_q_stop(struct rdna2_softc *sc, void *q)
 {
 	rdna2_hq_stop(sc, q);
 }
 
-void
-rdna2_fe_q_free(struct rdna2_softc *sc, void *p)
+static void
+fe_q_free(struct rdna2_softc *sc, void *p)
 {
 	struct rdna2_hq *q = p;
 	u_int slot = q->pipe + q->queue * RDNA2_HQ_PIPES;
@@ -229,8 +233,8 @@ rdna2_fe_q_free(struct rdna2_softc *sc, void *p)
 }
 
 /* One IB of `dw` dwords at `va` under `vmid`, then a fence. */
-int
-rdna2_fe_q_submit(struct rdna2_softc *sc, void *q, uint64_t va, u_int dw,
+static int
+fe_q_submit(struct rdna2_softc *sc, void *q, uint64_t va, u_int dw,
     u_int vmid, uint32_t *seq)
 {
 	uint32_t ib[4];
@@ -240,14 +244,8 @@ rdna2_fe_q_submit(struct rdna2_softc *sc, void *q, uint64_t va, u_int dw,
 	return (rdna2_hq_submit(sc, q, ib, 4, seq));
 }
 
-bool
-rdna2_fe_q_done(void *q, uint32_t seq)
-{
-	return (rdna2_hq_done(q, seq));
-}
-
-int
-rdna2_fe_q_reset(struct rdna2_softc *sc, void *q)
+static int
+fe_q_reset(struct rdna2_softc *sc, void *q)
 {
 	return (rdna2_hq_reset(sc, q));
 }
@@ -259,8 +257,8 @@ rdna2_fe_q_rptr(void *q)
 	return (rdna2_hq_rptr(q));
 }
 
-void
-rdna2_fe_q_report(struct rdna2_softc *sc, void *q, const char *why)
+static void
+fe_q_report(struct rdna2_softc *sc, void *q, const char *why)
 {
 	rdna2_hq_report(sc, q, why);
 }
@@ -308,8 +306,8 @@ rdna2_fe_copy_on(struct rdna2_softc *sc)
 	return (sc->copy_on);
 }
 
-void *
-rdna2_fe_cq_new(struct rdna2_softc *sc, void *vm, int *err)
+static void *
+fe_cq_new(struct rdna2_softc *sc, void *vm, int *err)
 {
 	struct rdna2_cq *q;
 	u_int i, slot;
@@ -344,7 +342,7 @@ rdna2_fe_cq_new(struct rdna2_softc *sc, void *vm, int *err)
 		    M_NOWAIT | M_ZERO, 0, ~(vm_paddr_t)0, PAGE_SIZE, 0);
 		if (q->page[i] == NULL) {
 			*err = ENOMEM;
-			rdna2_fe_cq_free(sc, q);
+			fe_cq_free(sc, q);
 			return (NULL);
 		}
 	}
@@ -356,7 +354,7 @@ rdna2_fe_cq_new(struct rdna2_softc *sc, void *vm, int *err)
 		*err = EIO;
 	sx_xunlock(&sc->vm_sx);
 	if (*err != 0) {
-		rdna2_fe_cq_free(sc, q);
+		fe_cq_free(sc, q);
 		return (NULL);
 	}
 	return (q);
@@ -378,8 +376,8 @@ cq_put(struct cq_ib *ib, uint32_t v)
 	return (true);
 }
 
-int
-rdna2_fe_cq_submit(struct rdna2_softc *sc, void *p,
+static int
+fe_cq_submit(struct rdna2_softc *sc, void *p,
     const struct atrium_gpu_copy_op *ops, u_int nops, u_int vmid,
     uint32_t *seq)
 {
@@ -496,8 +494,8 @@ cq_idle(struct rdna2_softc *sc, struct rdna2_cq *q)
  * the engine is stuck on this queue's work and is reset
  * (rdna2_sdma_reset; halted if that fails): the error is EIO.
  */
-int
-rdna2_fe_cq_hang(struct rdna2_softc *sc, void *p, uint32_t head)
+static int
+fe_cq_hang(struct rdna2_softc *sc, void *p, uint32_t head)
 {
 	struct rdna2_cq *q = p;
 
@@ -517,8 +515,8 @@ rdna2_fe_cq_hang(struct rdna2_softc *sc, void *p, uint32_t head)
  * the newest submission; if it never lands, reset the engine (which drops
  * it), or halt it if that fails.
  */
-void
-rdna2_fe_cq_stop(struct rdna2_softc *sc, void *p)
+static void
+fe_cq_stop(struct rdna2_softc *sc, void *p)
 {
 	struct rdna2_cq *q = p;
 	u_int i;
@@ -533,13 +531,13 @@ rdna2_fe_cq_stop(struct rdna2_softc *sc, void *p)
 	}
 }
 
-void
-rdna2_fe_cq_free(struct rdna2_softc *sc, void *p)
+static void
+fe_cq_free(struct rdna2_softc *sc, void *p)
 {
 	struct rdna2_cq *q = p;
 	u_int i;
 
-	rdna2_fe_cq_stop(sc, q);
+	fe_cq_stop(sc, q);
 	if (q->slot != ~0u && q->page[RDNA2_FE_CQ_PAGES - 1] != NULL) {
 		sx_xlock(&sc->vm_sx);
 		for (i = 0; i < RDNA2_FE_CQ_PAGES; i++)
@@ -579,6 +577,182 @@ rdna2_fe_hz(void)
 	return (hz);
 }
 
+/*
+ * --- the entry points Rust calls ---
+ *
+ * Each holds reset_sx shared, so a GPU reset (rdna2_recover.c) never runs
+ * under a register sequence of theirs. Once the device is dead, new work
+ * and new objects are refused; closing still works (the halves that
+ * touch GC are skipped: dead queues are not live, the engines wedged).
+ */
+#define FE_GATE(sc)	sx_slock(&(sc)->reset_sx)
+#define FE_UNGATE(sc)	sx_sunlock(&(sc)->reset_sx)
+
+void *
+rdna2_fe_vm_new(struct rdna2_softc *sc, int *err)
+{
+	void *r = NULL;
+
+	FE_GATE(sc);
+	if (sc->gpu_dead)
+		*err = EIO;
+	else
+		r = fe_vm_new(sc, err);
+	FE_UNGATE(sc);
+	return (r);
+}
+
+void
+rdna2_fe_vm_free(struct rdna2_softc *sc, void *vm)
+{
+	FE_GATE(sc);
+	fe_vm_free(sc, vm);
+	FE_UNGATE(sc);
+}
+
+int
+rdna2_fe_vm_map_bo(struct rdna2_softc *sc, void *vm, uint64_t va, void *bo,
+    size_t n, uint64_t prot)
+{
+	int err;
+
+	FE_GATE(sc);
+	err = bo != NULL && sc->gpu_dead ? EIO :
+	    fe_vm_map_bo(sc, vm, va, bo, n, prot);
+	FE_UNGATE(sc);
+	return (err);
+}
+
+void *
+rdna2_fe_q_new(struct rdna2_softc *sc, int *err)
+{
+	void *r = NULL;
+
+	FE_GATE(sc);
+	if (sc->gpu_dead)
+		*err = EIO;
+	else
+		r = fe_q_new(sc, err);
+	FE_UNGATE(sc);
+	return (r);
+}
+
+void
+rdna2_fe_q_stop(struct rdna2_softc *sc, void *q)
+{
+	FE_GATE(sc);
+	fe_q_stop(sc, q);
+	FE_UNGATE(sc);
+}
+
+void
+rdna2_fe_q_free(struct rdna2_softc *sc, void *q)
+{
+	FE_GATE(sc);
+	fe_q_free(sc, q);
+	FE_UNGATE(sc);
+}
+
+int
+rdna2_fe_q_submit(struct rdna2_softc *sc, void *q, uint64_t va, u_int dw,
+    u_int vmid, uint32_t *seq)
+{
+	int err;
+
+	FE_GATE(sc);
+	err = sc->gpu_dead ? EIO : fe_q_submit(sc, q, va, dw, vmid, seq);
+	FE_UNGATE(sc);
+	return (err);
+}
+
+int
+rdna2_fe_q_reset(struct rdna2_softc *sc, void *q)
+{
+	int err;
+
+	FE_GATE(sc);
+	err = sc->gpu_dead ? EIO : fe_q_reset(sc, q);
+	FE_UNGATE(sc);
+	return (err);
+}
+
+void
+rdna2_fe_q_report(struct rdna2_softc *sc, void *q, const char *why)
+{
+	FE_GATE(sc);
+	if (!sc->gpu_dead)
+		fe_q_report(sc, q, why);
+	FE_UNGATE(sc);
+}
+
+/*
+ * Submission `seq` of a compute queue: RDNA2_FE_CQ_DEAD if a GPU reset
+ * dropped it (checked first: later work lands with higher sequences),
+ * RDNA2_FE_CQ_DONE once its fence landed, else pending.
+ */
+int
+rdna2_fe_q_state(struct rdna2_softc *sc, void *q, uint32_t seq)
+{
+	if (rdna2_hq_dead(sc, q, seq))
+		return (RDNA2_FE_CQ_DEAD);
+	return (rdna2_hq_done(q, seq) ? RDNA2_FE_CQ_DONE :
+	    RDNA2_FE_CQ_PENDING);
+}
+
+void *
+rdna2_fe_cq_new(struct rdna2_softc *sc, void *vm, int *err)
+{
+	void *r = NULL;
+
+	FE_GATE(sc);
+	if (sc->gpu_dead)
+		*err = EIO;
+	else
+		r = fe_cq_new(sc, vm, err);
+	FE_UNGATE(sc);
+	return (r);
+}
+
+int
+rdna2_fe_cq_submit(struct rdna2_softc *sc, void *q,
+    const struct atrium_gpu_copy_op *ops, u_int nops, u_int vmid,
+    uint32_t *seq)
+{
+	int err;
+
+	FE_GATE(sc);
+	err = sc->gpu_dead ? EIO : fe_cq_submit(sc, q, ops, nops, vmid, seq);
+	FE_UNGATE(sc);
+	return (err);
+}
+
+int
+rdna2_fe_cq_hang(struct rdna2_softc *sc, void *q, uint32_t head)
+{
+	int err;
+
+	FE_GATE(sc);
+	err = sc->gpu_dead ? EIO : fe_cq_hang(sc, q, head);
+	FE_UNGATE(sc);
+	return (err);
+}
+
+void
+rdna2_fe_cq_stop(struct rdna2_softc *sc, void *q)
+{
+	FE_GATE(sc);
+	fe_cq_stop(sc, q);
+	FE_UNGATE(sc);
+}
+
+void
+rdna2_fe_cq_free(struct rdna2_softc *sc, void *q)
+{
+	FE_GATE(sc);
+	fe_cq_free(sc, q);
+	FE_UNGATE(sc);
+}
+
 /* --- the service task --- */
 
 static void
@@ -587,10 +761,17 @@ fe_task(void *arg, int pending __unused)
 	struct rdna2_softc *sc = arg;
 	uint32_t faults;
 
+	const char *why;
+
 	faults = atomic_readandclear_32(&sc->fe_fault_vmids);
-	if (faults != 0)
+	if (faults != 0 && !sc->gpu_dead)
 		rdna2_gmc_fault_clear(sc);
 	rdna2_rs_fe_service(sc, faults);
+	/* A reset is owed: do it, then fail what it dropped at once. */
+	if (rdna2_recover_needed(sc, &why)) {
+		(void)rdna2_recover(sc, why);
+		rdna2_rs_fe_service(sc, 0);
+	}
 }
 
 /* From the IH handler (any context). */
@@ -612,7 +793,8 @@ fe_tick(void *arg)
 	if (!sc->fe_on)		/* rdna2_fe_stop drains us next */
 		return;
 	(void)rdna2_ih_drain(sc, NULL);	/* catches an interrupt lost */
-	rdna2_hq_idle(sc);
+	if (!sc->recovering && !sc->gpu_dead)
+		rdna2_hq_idle(sc);
 	taskqueue_enqueue(sc->fe_tq, &sc->fe_task);
 	callout_schedule(&sc->fe_callout, hz / 10);
 }
@@ -628,6 +810,7 @@ rdna2_fe_start(struct rdna2_softc *sc)
 	if ((err = rdna2_vm_init(sc)) != 0)
 		return (err);
 	sx_init(&sc->vm_sx, "rdna2 vm");
+	sx_init(&sc->reset_sx, "rdna2 reset");
 	sc->fe_state = rdna2_rs_fe_new(sc);
 	TASK_INIT(&sc->fe_task, 0, fe_task, sc);
 	sc->fe_tq = taskqueue_create("rdna2fe", M_WAITOK,
@@ -689,5 +872,6 @@ rdna2_fe_stop(struct rdna2_softc *sc)
 	rdna2_rs_fe_free(sc->fe_state);
 	sc->fe_state = NULL;
 	sx_destroy(&sc->vm_sx);
+	sx_destroy(&sc->reset_sx);
 	return (0);
 }

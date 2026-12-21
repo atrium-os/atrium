@@ -4340,6 +4340,97 @@ done:
 	close(vm);
 }
 
+/*
+ * 9d: a GPU reset under open clients (rdna2; SI_RECOVER=1, as root: it
+ * writes dev.atrium_gpu_amd_rdna2.0.recover). A queue with work that
+ * never ends sees that work fail with EIO at the reset, well before the
+ * hang check would; then the same queue, another VM's queue open across
+ * the reset, and a copy queue (where offered) all run clean work, so the
+ * VMs, their mappings and the queues came through.
+ */
+#define RECOVER_SYSCTL	"dev.atrium_gpu_amd_rdna2.0.recover"
+#define RESETS_SYSCTL	"dev.atrium_gpu_amd_rdna2.0.gpu_resets"
+static void
+gpu_reset(struct job *a)
+{
+	struct job h;
+	uint32_t w[7], page[1024];
+	uint64_t cvalue = 0;
+	u_int before = 0, after = 0;
+	size_t len;
+	int one = 1, r, ms, cq = -1, cso = -1, n, i;
+
+	if (getenv("SI_RECOVER") == NULL) {
+		printf("SKIP: 9d GPU reset under open clients (SI_RECOVER=1 "
+		    "runs it)\n");
+		return;
+	}
+	if (job_open(&h, "9d") != 0) {
+		check(0, "9d GPU reset", "setup: %s", strerror(errno));
+		job_close(&h);
+		return;
+	}
+	if (copy_listed()) {
+		cq = queue_create2(a->vm, ATRIUM_GPU_QUEUE_FAMILY_COPY, 0, 0);
+		cso = syncobj();
+		r = cq < 0 || cso < 0 ? errno :
+		    copy_fill_wait(cq, a->out_va, 0x11111111u, cso, &cvalue);
+		check(r == 0, "9d copy queue runs before the reset", "%s",
+		    r == 0 ? "ok" : strerror(r));
+	}
+	(void)poison(h.out, POISON_A);
+	w[0] = 3u << 30 | 5u << 16 | 0x3cu << 8;	/* WAIT_REG_MEM */
+	w[1] = 3u | 1u << 4;				/* equal, memory */
+	w[2] = (uint32_t)h.out_va;
+	w[3] = (uint32_t)(h.out_va >> 32);
+	w[4] = 0x12345678u;				/* never written */
+	w[5] = 0xffffffffu;
+	w[6] = 0x20u;
+	len = sizeof(before);
+	(void)sysctlbyname(RESETS_SYSCTL, &before, &len, NULL, 0);
+	if (bo_xfer(h.ib, w, sizeof(w), 1) != 0 ||
+	    (r = queue_submit(h.q, h.ib_va, 7, h.so, ++h.value, NULL)) != 0) {
+		check(0, "9d GPU reset", "hang submit: %s", strerror(errno));
+		goto out;
+	}
+	usleep(200000);		/* the hang job is running */
+	if (sysctlbyname(RECOVER_SYSCTL, NULL, NULL, &one, sizeof(one)) != 0) {
+		check(0, "9d GPU reset", "%s: %s", RECOVER_SYSCTL,
+		    strerror(errno));
+		goto out;
+	}
+	r = job_wait(&h, 15000, &ms);
+	check(r == EIO && ms < 2500, "9d the never-ending work fails with EIO "
+	    "at the reset, before the hang check", "got %s after %d ms",
+	    r == 0 ? "success" : strerror(r), ms);
+	len = sizeof(after);
+	(void)sysctlbyname(RESETS_SYSCTL, &after, &len, NULL, 0);
+	check(after == before + 1, "9d the driver counted one GPU reset",
+	    "%u -> %u", before, after);
+	/* A failed syncobj stays failed: a fresh one for the clean run. */
+	close(h.so);
+	h.so = syncobj();
+	h.value = 0;
+	run_clean(&h, "9d the same queue runs clean work after the reset");
+	run_clean(a, "9d another VM's queue, open across the reset, runs on");
+	if (cq >= 0 && cso >= 0) {
+		r = copy_fill_wait(cq, a->out_va, 0x5a5a5a5au, cso, &cvalue);
+		n = 0;
+		if (r == 0 && bo_xfer(a->out, page, sizeof(page), 0) == 0)
+			for (i = 0; i < 1024; i++)
+				n += page[i] == 0x5a5a5a5au;
+		check(r == 0 && n == 1024, "9d the copy queue runs on after the "
+		    "reset", "%s, %d/1024 words", r == 0 ? "ok" : strerror(r),
+		    n);
+	}
+out:
+	if (cq >= 0)
+		close(cq);
+	if (cso >= 0)
+		close(cso);
+	job_close(&h);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -4640,6 +4731,7 @@ main(int argc, char **argv)
 		/* 9c: copy queues, where the device offers them. */
 		if (!skipped(9, "copy queue"))
 			copy_queue(&a);
+		gpu_reset(&a);
 		goto out;	/* 9 onwards: MES, VRAM, gfx12 shaders */
 	}
 	if (!skipped(9, "user mode"))

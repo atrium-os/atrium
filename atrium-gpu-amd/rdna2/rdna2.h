@@ -131,8 +131,20 @@ struct rdna2_softc {
 	struct task		fe_task;
 	struct callout		fe_callout;
 	struct sx		vm_sx;		/* VM tables (rdna2_vm.c) */
+	/*
+	 * Recovery (rdna2_recover.c): every client entry point that touches
+	 * the GPU holds reset_sx shared; a GPU reset under open clients holds
+	 * it exclusive. gpu_dead: a recovery failed, everything is refused.
+	 */
+	struct sx		reset_sx;
+	bool			recovering;
+	bool			gpu_dead;
+	volatile u_int		recover_req;	/* sysctl recover=1 */
+	u_int			gpu_resets;
+	int			reset_ticks[3];	/* the last three, for the limit */
 	/* Stage 5: VMIDs in use (bit 0 is the kernel's), page-table pool. */
 	uint32_t		vmids_used;
+	u_int			vmid_root[16];	/* each VMID's PDB2 pool page */
 	bitstr_t		*pt_used;
 	u_int			pt_live;
 	/* MSI for IH ring 0 (stage 4), if the platform gives one. */
@@ -203,6 +215,7 @@ int	rdna2_gfx_reset(struct rdna2_softc *sc, const char *why);
 void	rdna2_hdp_flush(struct rdna2_softc *sc);	/* rdna2_psp.c */
 int	rdna2_gmc_start(struct rdna2_softc *sc);	/* rdna2_gmc.c */
 void	rdna2_gmc_stop(struct rdna2_softc *sc);
+int	rdna2_gfxhub_restore(struct rdna2_softc *sc);
 int	rdna2_gart_map(struct rdna2_softc *sc, uint64_t gart, vm_paddr_t pa);
 int	rdna2_gart_flush(struct rdna2_softc *sc);
 uint32_t rdna2_gfxhub_fault(struct rdna2_softc *sc, uint64_t *page);
@@ -221,6 +234,9 @@ struct rdna2_hq {
 	u_int		vmid;		/* the VM its client IBs run in */
 	u_int		resets;
 	bool		live;
+	/* Submissions a GPU reset dropped: (dead_lo .. dead_hi], hq_mtx. */
+	bool		dead;
+	uint32_t	dead_lo, dead_hi;
 };
 void	rdna2_mec_enable(struct rdna2_softc *sc);
 void	rdna2_mec_disable(struct rdna2_softc *sc);
@@ -236,6 +252,8 @@ int	rdna2_hq_wait(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq,
 int	rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q);
 void	rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q);
 void	rdna2_hq_free(struct rdna2_hq *q);
+bool	rdna2_hq_dead(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq);
+int	rdna2_hq_restore(struct rdna2_softc *sc);
 void	rdna2_hq_pages_free(struct rdna2_softc *sc);
 uint32_t rdna2_hq_rptr(struct rdna2_hq *q);
 void	rdna2_hq_report(struct rdna2_softc *sc, struct rdna2_hq *q,
@@ -247,6 +265,8 @@ int	rdna2_sdma_up(struct rdna2_softc *sc);
 int	rdna2_sdma_submit_ib(struct rdna2_softc *sc, uint64_t va, u_int dw,
 	    u_int vmid, bool hang, struct rdna2_cq_track *t, uint32_t *seq);
 int	rdna2_sdma_reset(struct rdna2_softc *sc);
+bool	rdna2_sdma_quiesce(struct rdna2_softc *sc);
+void	rdna2_sdma_restore(struct rdna2_softc *sc, bool was_on);
 int	rdna2_rlc_safe_mode(struct rdna2_softc *sc, bool on);	/* hq_mtx */
 bool	rdna2_sdma_done(uint32_t seq);
 void	rdna2_sdma_trap(struct rdna2_softc *sc);
@@ -274,6 +294,7 @@ int	rdna2_vm_map(struct rdna2_softc *sc, struct rdna2_vm *vm, uint64_t va,
 int	rdna2_vm_unmap(struct rdna2_softc *sc, struct rdna2_vm *vm,
 	    uint64_t va);
 int	rdna2_vm_flush(struct rdna2_softc *sc, struct rdna2_vm *vm);
+int	rdna2_vm_restore(struct rdna2_softc *sc);
 void	rdna2_hub_ctx_set(struct rdna2_softc *sc, u_int vmid, uint64_t pd,
 	    uint64_t last_pfn);
 int	rdna2_hub_flush_vmid(struct rdna2_softc *sc, u_int vmid);		/* rdna2_cp.c */
@@ -283,6 +304,10 @@ void	rdna2_cp_free(struct rdna2_softc *sc);
 
 int	rdna2_psp_start(struct rdna2_softc *sc, int level);	/* rdna2_psp.c */
 void	rdna2_psp_stop(struct rdna2_softc *sc);
+void	rdna2_psp_unload(struct rdna2_softc *sc);
+int	rdna2_psp_reload(struct rdna2_softc *sc);
+int	rdna2_recover(struct rdna2_softc *sc, const char *why);
+bool	rdna2_recover_needed(struct rdna2_softc *sc, const char **why);
 
 static inline uint32_t
 rdna2_rreg(struct rdna2_softc *sc, bus_size_t off)

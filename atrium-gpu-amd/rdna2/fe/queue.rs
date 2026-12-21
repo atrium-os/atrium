@@ -125,19 +125,21 @@ fn hang_ticks() -> c_int {
 }
 
 impl QState {
-    /// Has submission `seq` landed: Some(0), or Some(EIO) for copy work an engine reset
-    /// dropped; None while it is pending.
+    /// Has submission `seq` landed: Some(0), or Some(EIO) for work a reset dropped (an
+    /// engine reset for copy work, a GPU reset for any); None while it is pending.
     fn landed(&self, dev: Dev, seq: u32) -> Option<c_int> {
-        if self.copy {
-            // SAFETY: our live copy queue.
-            match unsafe { sys::rdna2_fe_cq_state(dev.raw(), self.hw.as_ptr(), seq) } {
-                sys::RDNA2_FE_CQ_DONE => Some(0),
-                sys::RDNA2_FE_CQ_DEAD => Some(bindings::EIO as c_int),
-                _ => None,
+        // SAFETY: our live queue, of the kind `copy` says.
+        let state = unsafe {
+            if self.copy {
+                sys::rdna2_fe_cq_state(dev.raw(), self.hw.as_ptr(), seq)
+            } else {
+                sys::rdna2_fe_q_state(dev.raw(), self.hw.as_ptr(), seq)
             }
-        } else {
-            // SAFETY: our live queue.
-            unsafe { sys::rdna2_fe_q_done(self.hw.as_ptr(), seq) }.then_some(0)
+        };
+        match state {
+            sys::RDNA2_FE_CQ_DONE => Some(0),
+            sys::RDNA2_FE_CQ_DEAD => Some(bindings::EIO as c_int),
+            _ => None,
         }
     }
 

@@ -560,16 +560,35 @@ rdna2_sdma_done(uint32_t seq)
  * The PSP-loaded microcode survives a soft reset (sdma_v5_2_start does
  * one on every start). Every copy queue's work that had not landed fails
  * (its track's dead range); the queues run on. If the engine will not
- * freeze, it is halted instead and copy work fails with EIO until the
- * mode-2 reset at detach.
+ * freeze, it is halted instead and copy work fails with EIO until a GPU
+ * reset (rdna2_recover.c).
  */
+/* What will never land now: each copy queue's (seen, last]. sdma_mtx. */
+static void
+sdma_void_unlanded(struct rdna2_softc *sc)
+{
+	struct rdna2_cq_track *t;
+	uint32_t seen;
+	u_int i;
+
+	mtx_assert(&sc->sdma_mtx, MA_OWNED);
+	seen = atomic_load_acq_32(&sc->sdma_seen);
+	for (i = 0; i < nitems(sc->cq_live); i++) {
+		t = sc->cq_live[i];
+		if (t == NULL || !t->any || (int32_t)(seen - t->last) >= 0)
+			continue;
+		t->dead = true;
+		t->dead_lo = seen + 1;
+		t->dead_hi = t->last;
+	}
+}
+
 int
 rdna2_sdma_reset(struct rdna2_softc *sc)
 {
 	volatile uint32_t *wb = sdma_page[1];
-	struct rdna2_cq_track *t;
-	uint32_t v, seen, frz = 0;
-	int us, err, i;
+	uint32_t v, frz = 0;
+	int us, err;
 
 	(void)rdna2_ih_drain(sc, NULL);	/* traps that landed count */
 	mtx_lock(&sc->sdma_mtx);
@@ -601,8 +620,9 @@ rdna2_sdma_reset(struct rdna2_softc *sc)
 		mtx_unlock(&sc->hq_mtx);
 		sc->sdma_wedged = true;
 		device_printf(sc->dev, "sdma: would not freeze (FREEZE %#x, "
-		    "STATUS1 %#x); engine halted until the reset at detach\n",
+		    "STATUS1 %#x); engine halted until a GPU reset\n",
 		    frz, gc_r(sc, SDMA0_STATUS1_REG));
+		rdna2_fe_kick(sc, 0);	/* the service task resets GFX */
 		mtx_unlock(&sc->sdma_mtx);
 		return (EIO);
 	}
@@ -619,16 +639,7 @@ rdna2_sdma_reset(struct rdna2_softc *sc)
 	(void)rdna2_rlc_safe_mode(sc, false);
 	mtx_unlock(&sc->hq_mtx);
 
-	/* What will never land now: each queue's (seen, last]. */
-	seen = atomic_load_acq_32(&sc->sdma_seen);
-	for (i = 0; i < (int)nitems(sc->cq_live); i++) {
-		t = sc->cq_live[i];
-		if (t == NULL || !t->any || (int32_t)(seen - t->last) >= 0)
-			continue;
-		t->dead = true;
-		t->dead_lo = seen + 1;
-		t->dead_hi = t->last;
-	}
+	sdma_void_unlanded(sc);
 	sc->sdma_resets++;
 	sdma_start(sc);
 	sdma_report(sc, "after the reset");
@@ -641,7 +652,8 @@ rdna2_sdma_reset(struct rdna2_softc *sc)
 
 /*
  * The engine could not be reset: halt it so it touches no client memory
- * again. Copy work fails with EIO from here until the reset at detach.
+ * again. Copy work fails with EIO from here until the GPU reset this asks
+ * the client node's service task for (rdna2_recover.c).
  */
 void
 rdna2_sdma_wedge(struct rdna2_softc *sc)
@@ -653,13 +665,57 @@ rdna2_sdma_wedge(struct rdna2_softc *sc)
 		sc->sdma_wedged = true;
 		sdma_report(sc, "wedged");
 		device_printf(sc->dev, "sdma: fence %#x of %#x, rptr wb %#x of "
-		    "wptr %#x; engine halted until the reset at detach\n",
+		    "wptr %#x; engine halted until a GPU reset\n",
 		    wb[WB_FENCE / 4], sdma_seq, wb[WB_RPTR / 4],
 		    sdma_wptr << 2);
+		rdna2_fe_kick(sc, 0);
 		gc_w(sc, SDMA0_GFX_RB_CNTL,
 		    gc_r(sc, SDMA0_GFX_RB_CNTL) & ~RB_CNTL_RB_ENABLE);
 		gc_w(sc, SDMA0_F32_CNTL, gc_r(sc, SDMA0_F32_CNTL) |
 		    F32_CNTL_HALT);
+	}
+	mtx_unlock(&sc->sdma_mtx);
+}
+
+/*
+ * Before a GFX reset under open clients (rdna2_recover.c): ring off and
+ * the engine halted, without waiting for it. Returns whether it ran, for
+ * rdna2_sdma_restore.
+ */
+bool
+rdna2_sdma_quiesce(struct rdna2_softc *sc)
+{
+	bool was_on;
+
+	(void)rdna2_ih_drain(sc, NULL);	/* traps that landed count */
+	mtx_lock(&sc->sdma_mtx);
+	was_on = sdma_on;
+	if (sdma_on) {
+		gc_w(sc, SDMA0_GFX_RB_CNTL,
+		    gc_r(sc, SDMA0_GFX_RB_CNTL) & ~RB_CNTL_RB_ENABLE);
+		gc_w(sc, SDMA0_GFX_IB_CNTL,
+		    gc_r(sc, SDMA0_GFX_IB_CNTL) & ~IB_CNTL_IB_ENABLE);
+		gc_w(sc, SDMA0_F32_CNTL, gc_r(sc, SDMA0_F32_CNTL) |
+		    F32_CNTL_HALT);
+	}
+	mtx_unlock(&sc->sdma_mtx);
+	return (was_on);
+}
+
+/*
+ * After the reset and the firmware reload: unlanded copy work fails (its
+ * queues' dead ranges), the wedge mark goes, and a fresh ring starts if
+ * the engine ran before. Copy queues run on.
+ */
+void
+rdna2_sdma_restore(struct rdna2_softc *sc, bool was_on)
+{
+	mtx_lock(&sc->sdma_mtx);
+	sdma_void_unlanded(sc);
+	sc->sdma_wedged = false;
+	if (was_on) {
+		sdma_start(sc);
+		sdma_report(sc, "after the GPU reset");
 	}
 	mtx_unlock(&sc->sdma_mtx);
 }

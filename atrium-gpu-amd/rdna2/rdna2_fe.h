@@ -48,7 +48,7 @@ void	rdna2_fe_q_stop(struct rdna2_softc *sc, void *q);
 void	rdna2_fe_q_free(struct rdna2_softc *sc, void *q);
 int	rdna2_fe_q_submit(struct rdna2_softc *sc, void *q, uint64_t va,
 	    u_int dw, u_int vmid, uint32_t *seq);
-bool	rdna2_fe_q_done(void *q, uint32_t seq);
+int	rdna2_fe_q_state(struct rdna2_softc *sc, void *q, uint32_t seq);
 int	rdna2_fe_q_reset(struct rdna2_softc *sc, void *q);
 uint32_t rdna2_fe_q_rptr(void *q);
 void	rdna2_fe_q_report(struct rdna2_softc *sc, void *q, const char *why);

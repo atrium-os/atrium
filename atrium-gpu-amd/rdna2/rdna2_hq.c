@@ -123,8 +123,9 @@ hqd_dequeue(struct rdna2_softc *sc, uint32_t how)
 }
 
 /*
- * The slot's HQD would not go inactive: no queue gets it again until the
- * mode-2 reset at detach (rdna2_fe_q_new skips sc->hq_bad). hq_mtx held.
+ * The slot's HQD would not go inactive: no queue gets it again until a
+ * GPU reset (rdna2_fe_q_new skips sc->hq_bad), which this asks the client
+ * node's service task for (rdna2_recover.c). hq_mtx held.
  */
 static void
 hq_mark_bad(struct rdna2_softc *sc, struct rdna2_hq *q, const char *why)
@@ -133,8 +134,9 @@ hq_mark_bad(struct rdna2_softc *sc, struct rdna2_hq *q, const char *why)
 
 	sc->hq_bad |= 1u << slot;
 	device_printf(sc->dev, "hq: pipe %u queue %u %s; its slot is out of "
-	    "use until the reset at detach (%u slots out)\n", q->pipe,
+	    "use until a GPU reset (%u slots out)\n", q->pipe,
 	    q->queue, why, (u_int)bitcount32(sc->hq_bad));
+	rdna2_fe_kick(sc, 0);	/* the service task resets GFX */
 }
 
 /* The MEC runs (gfx_v10_0_cp_compute_enable) once a queue exists. */
@@ -429,7 +431,7 @@ rdna2_hq_submit(struct rdna2_softc *sc, struct rdna2_hq *q,
 	u_int i, used;
 
 	if (!q->live)
-		return (ENXIO);
+		return (EIO);	/* stopped, or lost to a GPU reset */
 	used = (q->wptr - wb[WB_RPTR / 4]) & (HQ_RING_DW - 1);
 	if (n > HQ_RING_DW / 2 || used + n + nitems(f) >= HQ_RING_DW)
 		return (ENOSPC);
@@ -463,6 +465,64 @@ rdna2_hq_submit(struct rdna2_softc *sc, struct rdna2_hq *q,
 	mtx_unlock(&sc->hq_mtx);
 	*seq = q->seq;
 	return (0);
+}
+
+/* Did a GPU reset drop submission `seq` (rdna2_hq_restore)? */
+bool
+rdna2_hq_dead(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq)
+{
+	bool dead;
+
+	mtx_lock(&sc->hq_mtx);
+	dead = q->dead && (int32_t)(seq - q->dead_lo) >= 0 &&
+	    (int32_t)(q->dead_hi - seq) >= 0;
+	mtx_unlock(&sc->hq_mtx);
+	return (dead);
+}
+
+/*
+ * After a GFX reset and the firmware reload (rdna2_recover.c): the MEC
+ * starts again (doorbells too) and every live queue's HQD is programmed
+ * afresh, empty. What a queue had submitted and not seen land is dropped
+ * (its dead range, (fence, seq]); the queue takes new work. Slots that
+ * had a stuck HQD are free again. Returns EIO if a queue would not take.
+ */
+int
+rdna2_hq_restore(struct rdna2_softc *sc)
+{
+	struct rdna2_hq *q;
+	uint32_t fence;
+	u_int i;
+	int err = 0;
+
+	mtx_lock(&sc->hq_mtx);
+	sc->mec_on = false;
+	sc->db_on = false;
+	sc->wptr_poll_on = false;
+	sc->hq_bad = 0;
+	for (i = 0; i < nitems(sc->hq_live); i++) {
+		if ((q = sc->hq_live[i]) == NULL)
+			continue;
+		fence = hq_wb(q)[WB_FENCE / 4];
+		if ((int32_t)(q->seq - fence) > 0) {
+			q->dead = true;
+			q->dead_lo = fence + 1;
+			q->dead_hi = q->seq;
+		}
+	}
+	rdna2_mec_enable(sc);
+	for (i = 0; i < nitems(sc->hq_live); i++) {
+		if ((q = sc->hq_live[i]) == NULL)
+			continue;
+		if (hq_program(sc, q) != 0) {
+			hq_mark_bad(sc, q, "would not take after the GPU reset");
+			sc->hq_live[i] = NULL;
+			q->live = false;
+			err = EIO;
+		}
+	}
+	mtx_unlock(&sc->hq_mtx);
+	return (err);
 }
 
 /* Has fence `seq` landed? (32-bit sequence, compared with wrap.) */

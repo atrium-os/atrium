@@ -625,8 +625,8 @@ nothing a client does leaves GC needing more than the mode-2 reset at detach.
 | RDNA4 lesson | Here before | Now |
 |---|---|---|
 | F0: two TLB flushes on one invalidation engine never acked again (the G5 wedge) | client VM flushes held `vm_sx`; GART flushes for new queues held nothing | `inv_mtx` around every flush (`hub_flush_both`) |
-| F4: a wedged hub cost 100 ms per flush, ~20 s of stalls | same | the first timeout marks `hub_wedged`; later flushes fail at once with EIO until detach |
-| Writing a live HQD wedged CPF (stage 5f) | `hq_program` programmed after a failed dequeue | it refuses; a slot whose HQD will not stop or reset goes into `hq_bad` and no queue gets it until detach |
+| F4: a wedged hub cost 100 ms per flush, ~20 s of stalls | same | the first timeout marks `hub_wedged`; later flushes fail at once with EIO until a GPU reset ("Recovery while clients are open") |
+| Writing a live HQD wedged CPF (stage 5f) | `hq_program` programmed after a failed dequeue | it refuses; a slot whose HQD will not stop or reset goes into `hq_bad` and no queue gets it until a GPU reset |
 | Fault storms (5eff3373, 0069dc1f) | one console line per fault entry, from the interrupt thread | at most 8 fault lines a second; the count held back is printed later and at detach |
 | IH | an overflow was printed, never cleared | `navi10_ih_get_wptr`'s recovery: skip past the write pointer and toggle `WPTR_OVERFLOW_CLEAR` |
 | NULL IH at detach panicked the box (54939f76) | an interrupt between the `fe_on` check and the enqueue could queue the service task on a freed taskqueue | `fe_on` is cleared under `ih_mtx`, and IH kicks the task with `ih_mtx` held; the 100 ms tick stops itself |
@@ -660,8 +660,6 @@ Checks on the iGPU (`contain.sh`; log
     fault line and no count without it.
 
 Still open from the RDNA4 list:
-- recovery while clients are open (mode-2 reset and a re-init under them);
-  a wedge now refuses work until detach;
 - reset blame per uid (9e337339);
 - power: GC now idles at its lowest clock (below), but there is no GFXOFF
   yet (rule A3.7 in [gpu-power-management.md](gpu-power-management.md));
@@ -823,3 +821,67 @@ detach. kpi's `LinkedList` has no `Drop`, so dropping or replacing the list
 freed neither its nodes nor the pages in them. `fe/vm.rs` now keeps the list itself
 (`Deferred`, freed entry by entry); with the control, the module unloads
 after each of the three runs.
+
+### Recovery while clients are open (2026-12-21)
+
+Some failures leave GC in a state only a reset clears: a TLB flush that
+never acks (`hub_wedged`), a copy engine that will not freeze
+(`sdma_wedged`), an HQD that will not stop (`hq_bad`). Before, each made
+the device refuse client work until the mode-2 reset at detach, which
+needs every client gone. Now `rdna2_recover.c` resets GFX under the open
+clients, as amdgpu's mode-2 recovery does (`sienna_cichlid_mode2_*`):
+
+1. SDMA0 halted (`rdna2_sdma_quiesce`), the MEC halted, the IH drained;
+2. our TMR and PSP ring destroyed, BAR0 kept (`rdna2_psp_unload`);
+3. the SMU's mode-2 reset (`rdna2_gfx_reset`);
+4. the PSP ring, TOC, TMR, every GFX/SDMA image and the RLC autoload again
+   (`rdna2_psp_reload`), then 100 ms and a check that the RLC runs;
+5. GFXHUB's GART (`rdna2_gfxhub_restore`; MMHUB kept running), then every
+   live VMID's context and `SH_MEM` apertures, and a flush of each
+   (`rdna2_vm_restore`, from `vmid_root`);
+6. the MEC with doorbells, and every live queue's HQD programmed afresh,
+   empty (`rdna2_hq_restore`); SDMA0 with a fresh ring
+   (`rdna2_sdma_restore`).
+
+Clients keep their VMs (the page tables are in the carve-out, which the
+reset leaves alone), BOs and queues. Every submission that had not landed
+is dropped: each compute queue gets a dead range (fence, seq], as copy
+queues already had for an engine reset, and the front-end fails those with
+EIO (`rdna2_fe_q_state`, `QState::landed`). The queues take new work at
+once. A queue whose HQD will not take after the reset is the only one lost.
+
+Every client entry point that touches the GPU (`rdna2_fe_*`) holds
+`reset_sx` shared; the reset holds it exclusive, so no ioctl is midway
+through a register sequence while GC goes down. The reset runs on the
+client node's service task, after a service pass, and the pass runs again
+after it, so dropped work fails at once. A wedge kicks the task; so does
+`sysctl dev.atrium_gpu_amd_rdna2.0.recover=1` (root), and
+`dev.atrium_gpu_amd_rdna2.0.gpu_resets` counts them. A reset that fails,
+or a fourth within 60 s, leaves the device dead: new objects and work are
+refused with EIO, no engine is touched again, closes still work, and
+detach and a fresh attach recover. `rdna2_cp_vmid_init` now takes
+`hq_mtx`: it selects through `GRBM_GFX_CNTL`, which HQD programming uses
+too.
+
+Checks on the iGPU (log
+[recovery.txt](../igpu-runs/igpu-20261221T080244Z/recovery.txt)):
+- si_client_test 9d (`SI_RECOVER=1`): a queue's never-ending job fails
+  with EIO 301 ms after the reset is asked for, well before the 3 s hang
+  check; then that queue, another VM's queue open across the reset, and a
+  copy queue (with `copy=1`) all run clean work, so VMs, mappings and
+  queues came through. 32/32 ×3, and 55/55 ×3 with copy queues. A reset
+  takes 284-307 ms.
+- `inject=1` (a client flush times out) and `inject=2` (a queue stop
+  fails), two runs in one attach: each failure resets GFX in place and the
+  second run passes 28/28 without a detach.
+- 60 frescod GPU-check runs in one attach while three resets ran: 60/60
+  passed. The resets fell between runs, so this shows new clients after
+  each reset; work in flight across one is 9d's case.
+- A fourth reset within 60 s gives up: client work fails with EIO and the
+  sysctl answers ENXIO; detach and a fresh attach run 28/28.
+- Regressions: CP, queue and SDMA checks; 28/28 ×3; two clients with copy
+  queues; frescod 8/8 ×3; GFX back at 600 MHz, 0% busy, after work.
+
+Not done: blaming the client that caused the reset (all unlanded work
+fails alike), and resubmitting innocent work.
+

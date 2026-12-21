@@ -133,6 +133,7 @@ rdna2_vm_create(struct rdna2_softc *sc, struct rdna2_vm *vm)
 	vm->vmid = v;
 	vm->pages = 1;
 	sc->vmids_used |= 1u << v;
+	sc->vmid_root[v] = vm->root;
 	rdna2_hub_ctx_set(sc, v, page_pde(sc, vm->root), VM_MAX_PFN - 1);
 	rdna2_cp_vmid_init(sc, v);
 	return (rdna2_vm_flush(sc, vm));
@@ -161,6 +162,7 @@ rdna2_vm_destroy(struct rdna2_softc *sc, struct rdna2_vm *vm)
 	(void)rdna2_vm_flush(sc, vm);
 	free_level(sc, vm->root, 0);
 	sc->vmids_used &= ~(1u << vm->vmid);
+	sc->vmid_root[vm->vmid] = 0;
 	vm->vmid = 0;
 	vm->pages = 0;
 }
@@ -220,4 +222,31 @@ int
 rdna2_vm_flush(struct rdna2_softc *sc, struct rdna2_vm *vm)
 {
 	return (rdna2_hub_flush_vmid(sc, vm->vmid));
+}
+
+/*
+ * After a GFX reset: every live VMID's context on both hubs and its
+ * SH_MEM apertures again, then a flush of each. The tables themselves are
+ * in the carve-out, which the reset leaves alone. vm_sx held.
+ */
+int
+rdna2_vm_restore(struct rdna2_softc *sc)
+{
+	struct rdna2_vm vm;
+	u_int v;
+	int err = 0;
+
+	sx_assert(&sc->vm_sx, SA_XLOCKED);
+	for (v = 1; v < 16; v++) {
+		if ((sc->vmids_used & (1u << v)) == 0)
+			continue;
+		rdna2_hub_ctx_set(sc, v, page_pde(sc, sc->vmid_root[v]),
+		    VM_MAX_PFN - 1);
+		rdna2_cp_vmid_init(sc, v);
+		vm.vmid = v;
+		vm.root = sc->vmid_root[v];
+		if (rdna2_vm_flush(sc, &vm) != 0)
+			err = EIO;
+	}
+	return (err);
 }

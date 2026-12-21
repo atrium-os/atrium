@@ -333,6 +333,26 @@ power_sample_sysctl(SYSCTL_HANDLER_ARGS)
 	return (rdna2_smu_metrics(sc, "sysctl"));
 }
 
+/*
+ * sysctl dev.atrium_gpu_amd_rdna2.N.recover: write 1, and the client
+ * node's service task resets GFX under the open clients (rdna2_recover.c).
+ */
+static int
+recover_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct rdna2_softc *sc = arg1;
+	int v = 0, err;
+
+	err = sysctl_handle_int(oidp, &v, 0, req);
+	if (err != 0 || req->newptr == NULL || v == 0)
+		return (err);
+	if (!sc->fe_on || sc->gpu_dead)
+		return (ENXIO);
+	atomic_store_rel_int(&sc->recover_req, 1);
+	rdna2_fe_kick(sc, 0);
+	return (0);
+}
+
 static int
 rdna2_detach(device_t dev)
 {
@@ -441,6 +461,14 @@ rdna2_attach(device_t dev)
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "power_sample", CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_MPSAFE, sc, 0,
 	    power_sample_sysctl, "I", "write 1: one SMU metrics sample");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "recover", CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_MPSAFE, sc, 0,
+	    recover_sysctl, "I", "write 1: reset GFX under the open clients");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "gpu_resets", CTLFLAG_RD, &sc->gpu_resets, 0,
+	    "GFX resets under open clients");
 
 	/*
 	 * Stage 1 (kenv hw.atrium_rdna2.psp=N): 1 KM ring on the platform PSP

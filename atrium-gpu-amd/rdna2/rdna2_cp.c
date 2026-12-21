@@ -174,10 +174,13 @@ emit_dispatch(struct rdna2_softc *sc, uint32_t *ring, u_int *w, uint64_t code,
 void
 rdna2_cp_vmid_init(struct rdna2_softc *sc, u_int vmid)
 {
+	/* hq_mtx: GRBM_GFX_CNTL selects for the HQD programming too. */
+	mtx_lock(&sc->hq_mtx);
 	gc_w(sc, GRBM_GFX_CNTL, (vmid & 0xf) << 4);
 	gc_w(sc, SH_MEM_CONFIG, SH_MEM_CONFIG_DEFAULT);
 	gc_w(sc, SH_MEM_BASES, SH_MEM_BASES_CLIENT);
 	gc_w(sc, GRBM_GFX_CNTL, 0);
+	mtx_unlock(&sc->hq_mtx);
 }
 
 /* Build both VMs, each with a clean IB and one storing to a hole. */

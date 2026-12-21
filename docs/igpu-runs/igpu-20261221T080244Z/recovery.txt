@@ -1,0 +1,34 @@
+GPU reset under open clients (recovery), 2026-12-21, iGPU (gfx1036) in the Vaahana amd64 guest.
+
+si_client_test 9d (SI_RECOVER=1): a queue's WAIT_REG_MEM job that never ends; sysctl recover=1
+  PASS: 9d the never-ending work fails with EIO at the reset, before the hang check (got EIO after 301 ms)
+  PASS: 9d the driver counted one GPU reset (0 -> 1)
+  PASS: 9d the same queue runs clean work after the reset (64/64 words 42)
+  PASS: 9d another VM's queue, open across the reset, runs on (64/64 words 42)
+  copy queues forced on (copy=1): PASS: 9d the copy queue runs on after the reset (1024/1024 words)
+  runs: copy off 32/32 x3, copy=1 55/55 x3 (plus 32/32 and 55/55 x3 on the build before the kicks)
+  recover: done in 284-307 ms each time
+  dmesg: recover: asked for (sysctl recover); resetting GFX under 4 open compute queue(s)
+         psp: DESTROY_TMR, rings destroyed; smu: mode-2 reset (recovery): done
+         psp: ring, TOC, TMR, 7 images, AUTOLOAD_RLC: done
+         sdma: after the GPU reset: ... RB_CNTL 0x80941015 rptr 0 wptr 0
+         recover: done in 295 ms (reset 1); unlanded work fails with EIO, queues run on
+
+Failures that now reset in place (recover.sh: inject, two runs in one attach):
+  inject=1 (first client TLB flush times out): first run 5 passed 1 failed (its VM create got EIO);
+    recover: a TLB flush timed out ... done in 296 ms; second run, same attach: 28/28
+  inject=2 (first queue stop fails): recover: a compute queue's HQD would not stop ... done in 307 ms;
+    both runs 28/28
+
+frescod (resetload.sh): 60 GPU-check runs in one attach while 3 resets ran: 60 of 60 passed.
+  The resets landed between runs (0 compute queues open at each), so this shows the device
+  serving new clients after each reset; work in flight across a reset is 9d's case.
+
+Give-up limit: a 4th reset within 60 s:
+  recover: asked for (sysctl recover), but 3 resets in the last 60 s: giving up; client work fails until detach
+  si_client_test: 0 passed, 2 failed (EIO); sysctl recover=1: Device not configured
+  detach, fresh attach: 28/28
+
+Regressions (same build): CP check passed, queue check (5b) passed, SDMA check passed;
+  si_client_test 28/28 x3; contain.sh pair with copy=1 49/49 x2; frescod 8/8 x3;
+  power: 6 idle samples at 600 MHz 0%, 8 busy during the test, 28/28.

@@ -484,6 +484,41 @@ rdna2_psp_start(struct rdna2_softc *sc, int level)
 	return (err);
 }
 
+/*
+ * For a GFX reset under open clients (rdna2_recover.c): our TMR and ring
+ * go, BAR0 stays mapped (the GART and page tables live in the carve-out).
+ */
+void
+rdna2_psp_unload(struct rdna2_softc *sc)
+{
+	if (sc->psp_ring && sc->tmr_set)
+		(void)psp_destroy_tmr(sc);
+	if (sc->psp_ring) {
+		(void)psp_ring_destroy(sc);
+		sc->psp_ring = false;
+	}
+}
+
+/* After the GFX reset: ring, TOC, TMR, every GFX/SDMA image, autoload. */
+int
+rdna2_psp_reload(struct rdna2_softc *sc)
+{
+	int err;
+
+	if (sc->vram == NULL)
+		return (ENXIO);
+	(void)psp_ring_destroy(sc);
+	if ((err = psp_ring_create(sc)) != 0)
+		return (err);
+	sc->psp_ring = true;
+	if ((err = psp_load_toc(sc)) == 0 && (err = psp_setup_tmr(sc)) == 0) {
+		sc->gfx_loaded = true;
+		if ((err = psp_load_gfx10(sc)) == 0)
+			err = psp_autoload_rlc(sc);
+	}
+	return (err);
+}
+
 /* Leave the PSP as the platform left it: no ring of ours. */
 void
 rdna2_psp_stop(struct rdna2_softc *sc)

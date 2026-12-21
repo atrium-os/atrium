@@ -418,7 +418,8 @@ rdna2_hub_ctx_set(struct rdna2_softc *sc, u_int vmid, uint64_t pd,
  * flush runs at a time: two interleaved on one engine left the R9700's
  * GFXHUB never acking again (amdgpu's gmc.invalidate_lock). Once a flush
  * times out the hub is taken as wedged and every later flush fails at
- * once with EIO, until the mode-2 reset at detach.
+ * once with EIO, until the GPU reset the client node's service task then
+ * does (rdna2_recover.c), or the one at detach.
  */
 static int
 hub_flush_both(struct rdna2_softc *sc, u_int vmid)
@@ -444,10 +445,11 @@ hub_flush_both(struct rdna2_softc *sc, u_int vmid)
 	if (err != 0) {
 		sc->hub_wedged = true;
 		device_printf(sc->dev, "gmc: TLB flush of VMID %u timed out; "
-		    "the hub is wedged: client work is refused until the "
-		    "reset at detach\n", vmid);
+		    "the hub is wedged: client work is refused until a "
+		    "GPU reset\n", vmid);
 		if (hub_open(sc, true, &h))
 			hub_report(&h, "at the wedge");
+		rdna2_fe_kick(sc, 0);	/* the service task resets GFX */
 	}
 	mtx_unlock(&sc->inv_mtx);
 	return (err);
@@ -841,6 +843,26 @@ rdna2_gmc_start(struct rdna2_softc *sc)
 	if (err == 0)
 		(void)rdna2_ih_drain(sc, "after enable");
 	return (err);
+}
+
+/*
+ * After a GFX mode-2 reset, which resets GFXHUB with GC: GART on GFXHUB
+ * again, as sienna_cichlid_mode2_restore_ip does (gfxhub gart_enable).
+ * MMHUB kept running. The wedge mark goes: the reset is what clears it.
+ * The caller restores the client VMIDs (rdna2_vm_restore).
+ */
+int
+rdna2_gfxhub_restore(struct rdna2_softc *sc)
+{
+	struct hub h;
+
+	if (!sc->gmc_on || !hub_open(sc, true, &h))
+		return (ENXIO);
+	hub_enable(&h);
+	mtx_lock(&sc->inv_mtx);
+	sc->hub_wedged = false;
+	mtx_unlock(&sc->inv_mtx);
+	return (rdna2_gart_flush(sc));
 }
 
 void
