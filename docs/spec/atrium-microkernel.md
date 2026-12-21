@@ -1057,6 +1057,15 @@ interleaving of two and three cores:
    under rule 4 can tell the invalidation it waits for from the same core's next one.
    Waiters read the sequence number and the flags without the lock, so the two must
    be read consistently: one machine word, or a sequence lock on the record.
+   **Answers come in the order the records were posted.** A core, and the IOMMU,
+   answers the records that wait for it oldest first (or all at once), and a core
+   answers every record that waits for it before it retires its own. A page table
+   cut loose is named by a later record than the table above it, and a walk cache
+   may still lead from the upper table into the lower one: whoever has answered for
+   the lower must have answered for the upper, or the lower table's memory could be
+   used again under a pointer (review finding C-K5-4). For an IOMMU with queued
+   invalidation this is the order of its queue: a wait descriptor fences only what
+   was queued before it.
 
 7. **One record covers a batch of mappings.** A record names an address space and up
    to a fixed number of mappings removed from it (frame and access each), or the

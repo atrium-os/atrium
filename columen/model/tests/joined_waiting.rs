@@ -329,8 +329,14 @@ fn a_thread_destroyed_in_steps_stays_while_a_core_may_run_it() {
 
     step(&mut m, JoinStep::Serve { core: 1 });
     assert_eq!(m.running(1), None);
-    // Cores that wait in the kernel answer each other.
+    // Cores that wait in the kernel answer each other, each before it
+    // retires its own record (review finding C-K5-4).
     step(&mut m, JoinStep::Serve { core: 2 });
+    assert_eq!(
+        m.step(JoinStep::Resume { core: 0 }),
+        Err(columen_model::JoinError::NotEnabled)
+    );
+    step(&mut m, JoinStep::Serve { core: 0 });
     assert_eq!(
         step(&mut m, JoinStep::Resume { core: 0 }),
         JoinOutcome::Preempted
@@ -338,7 +344,6 @@ fn a_thread_destroyed_in_steps_stays_while_a_core_may_run_it() {
     m.check().unwrap();
     // One record still names it.
     assert_eq!(m.caps().object_kind(a), Some(Kind::Thread));
-    step(&mut m, JoinStep::Serve { core: 0 });
     assert_eq!(
         step(&mut m, JoinStep::Resume { core: 2 }),
         JoinOutcome::Done

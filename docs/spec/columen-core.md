@@ -522,7 +522,14 @@ rule 6 lets a core clear its bit and retire its record without the lock; that is
 `cores.rs`'s subject and comes with the architecture layer, where the lock is. It
 changes no rule above, only who may write the word of bits.
 
-**Left to the architecture layer, stated here so they are not lost:** an idle core
+(review, C-K5-4) `serve` answers every record that waits for the core, in one
+locked section, and `resume` serves before it retires: answers in the order of
+posting is a rule of the model now (`JoinRules::answer_in_order`, invariant
+`AnswerOrder`), not a property of how `serve` happens to be written.
+
+**Left to the architecture layer, stated here so they are not lost:** records are
+answered oldest first or all at once, the IOMMU's by the order of its command
+queue (kernel spec §5.5 rule 6); an idle core
 loads the kernel's own root (the model clears what a core runs when it yields;
 hardware keeps the last root loaded until told otherwise); address space
 identifiers are freed only at `let_go` (C29); which cores need to be told (all, in

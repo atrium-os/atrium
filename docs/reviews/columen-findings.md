@@ -2413,3 +2413,25 @@ assumption is now leaned on and stated: a core answers all the records that
 wait for it in one step, so two records about one table cannot be answered
 apart.
 
+Review of the model's changes (2cc9b05): nothing above Low; naming a
+cut-loose table in the remover's own record accepted.
+
+- **C-K5-4 (Low; fixed in the model).** That change leaned on a core
+  answering all its records in one step. What soundness needs is that
+  answers come in the order of posting: the record of an upper table is
+  always older than the record of a table cut loose beneath it, and a walk
+  cache may lead from the upper into the lower. Now a rule
+  (`JoinRules::answer_in_order`) with an invariant on every state
+  (`AnswerOrder`: no party has answered a record while an older one still
+  waits for it), and a second half the review's wording did not have: the
+  *owner* of the newer record is never asked to answer it, so nothing in a
+  state shows it retiring its record, and freeing the lower table, while it
+  still owes an answer for the upper. So a core retires its own record only
+  when it has answered every other (`Resume` is not enabled before). Three
+  tests that resumed without serving were changed to serve first. Control:
+  with the rule off a party answers only the newest record, and a written
+  sequence of three cores breaks the invariant. (The two-core enumeration
+  cannot: with two cores the only party that answers early is the owner.)
+  Kernel spec §5.5 rule 6 says it for the architecture layer and the IOMMU's
+  command queue.
+

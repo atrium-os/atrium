@@ -459,6 +459,14 @@ pub struct JoinRules {
     /// that changes the top table of an address space names the threads
     /// other cores run there.
     pub reload_roots: bool,
+    /// A party answers the records that wait for it oldest first (here:
+    /// all in one step), and a core retires its own record only when it
+    /// has answered every other. A table cut loose is named by a later
+    /// record than the table above it, and a walk cache may lead from
+    /// the upper table into the lower one: whoever has answered for the
+    /// lower table must have answered for the upper (review finding
+    /// C-K5-4). Off, a party answers only the newest record.
+    pub answer_in_order: bool,
 }
 
 impl JoinRules {
@@ -475,6 +483,7 @@ impl JoinRules {
         stop_threads: true,
         hold_threads: true,
         reload_roots: true,
+        answer_in_order: true,
     };
 }
 
@@ -521,6 +530,11 @@ pub enum JoinBroken {
     MemoryType,
     /// Records, requests and the cores' states disagree.
     Requests,
+    /// A party has answered a record while it has yet to answer an
+    /// older one. A table cut loose is named by a later record than the
+    /// table above it, through which a walk cache may still lead into
+    /// it.
+    AnswerOrder,
 }
 
 /// Why a step could not happen.
@@ -549,6 +563,8 @@ struct Record<const O: usize, const K: usize> {
     waiting: [bool; K],
     /// Whether the IOMMU has yet to answer.
     iommu: bool,
+    /// Whether the IOMMU was asked at all.
+    asked_iommu: bool,
     /// What the call returns when the wait is over.
     then: Progress,
     /// Which record this is, of all that were ever posted.
@@ -1109,8 +1125,9 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             }
             JoinStep::IommuServe => {
                 let mut any = false;
+                let newest = self.newest(None);
                 for record in self.records.iter_mut().flatten() {
-                    if !record.iommu {
+                    if !record.iommu || newest.is_some_and(|n| n != record.serial) {
                         continue;
                     }
                     record.iommu = false;
@@ -1131,16 +1148,18 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 }
             }
             JoinStep::Serve { core } => {
+                let newest = self.newest(Some(core));
                 let tlb = self.tlbs.get_mut(core).ok_or(JoinError::NotEnabled)?;
                 let walk = self.walks.get_mut(core).ok_or(JoinError::NotEnabled)?;
                 let run = self.running.get_mut(core).ok_or(JoinError::NotEnabled)?;
                 let fpu = self.fpu.get_mut(core).ok_or(JoinError::NotEnabled)?;
                 let mut any = false;
                 for record in self.records.iter_mut().flatten() {
+                    let serial = record.serial;
                     let Some(flag) = record.waiting.get_mut(core) else {
                         return Err(JoinError::Internal);
                     };
-                    if !*flag {
+                    if !*flag || newest.is_some_and(|n| n != serial) {
                         continue;
                     }
                     *flag = false;
@@ -1181,6 +1200,15 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 }
             }
             JoinStep::Resume { core } => {
+                // Its own record goes last: first it answers the others'.
+                let owes = self
+                    .records
+                    .iter()
+                    .flatten()
+                    .any(|r| r.waiting.get(core).copied() == Some(true));
+                if owes && self.rules.answer_in_order {
+                    return Err(JoinError::NotEnabled);
+                }
                 let place = self.records.get_mut(core).ok_or(JoinError::NotEnabled)?;
                 let Some(record) = place.filter(|r| !r.active()) else {
                     return Err(JoinError::NotEnabled);
@@ -1230,6 +1258,24 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 })
             }
         }
+    }
+
+    /// With the rule on, `None`: a party answers every record. With it
+    /// off, the newest record that waits for the party (a core, or the
+    /// IOMMU), which is then the only one it answers.
+    fn newest(&self, core: Option<usize>) -> Option<u64> {
+        if self.rules.answer_in_order {
+            return None;
+        }
+        self.records
+            .iter()
+            .flatten()
+            .filter(|r| match core {
+                Some(c) => r.waiting.get(c).copied() == Some(true),
+                None => r.iommu,
+            })
+            .map(|r| r.serial)
+            .max()
     }
 
     fn load(
@@ -1729,6 +1775,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             threads,
             waiting,
             iommu: device && self.rules.iommu_answers,
+            asked_iommu: device && self.rules.iommu_answers,
             then,
             serial: self.posted,
         };
@@ -1755,6 +1802,23 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
     /// The first broken invariant found.
     pub fn check(&self) -> Result<(), JoinBroken> {
         self.caps.check().map_err(|_| JoinBroken::Capabilities)?;
+        // Answers come in the order the records were posted: no party
+        // has answered a record while it has yet to answer an older one.
+        // (The owner of the newer record is not asked to answer it; it
+        // answers the older one before it retires its own.)
+        for (owner, newer) in self.records.iter().enumerate() {
+            let Some(newer) = newer else { continue };
+            let older = self.records.iter().flatten();
+            for older in older.filter(|r| r.serial < newer.serial) {
+                let cores = older.waiting.iter().zip(newer.waiting.iter()).enumerate();
+                let early = cores
+                    .filter(|(k, _)| *k != owner)
+                    .any(|(_, (old, new))| *old && !*new);
+                if early || (older.iommu && newer.asked_iommu && !newer.iommu) {
+                    return Err(JoinBroken::AnswerOrder);
+                }
+            }
+        }
         for (core, record) in self.records.iter().enumerate() {
             let Some(r) = record else { continue };
             // A core does not wait for itself, and a record says something.

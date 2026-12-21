@@ -699,8 +699,14 @@ fn nothing_a_cell_does_with_its_tables_holds_back_a_revoke() {
     );
     m.check().unwrap();
     // The revoke ends when its own record is answered, whatever else is
-    // unanswered. A waiting core answers too.
+    // unanswered. A waiting core answers too, and answers before it
+    // retires its own record (review finding C-K5-4).
     m.step(JoinStep::Serve { core: 1 }).unwrap();
+    assert_eq!(
+        m.step(JoinStep::Resume { core: 0 }),
+        Err(JoinError::NotEnabled)
+    );
+    m.step(JoinStep::Serve { core: 0 }).unwrap();
     assert_eq!(m.step(JoinStep::Resume { core: 0 }), Ok(JoinOutcome::Done));
     assert!(m.is_waiting(2));
     // The owner's capability is all that is left, and the frame is its
@@ -1546,7 +1552,7 @@ fn a_lower_table_cut_loose_waits_for_the_removal_above_it() {
     assert_eq!(call(&mut empty, 2, delete(LOWER)), JoinOutcome::Waiting);
     assert_eq!(empty.caps().object_kind(lower), Some(Kind::PageTable));
     empty.check().unwrap();
-    for core in [1, 2] {
+    for core in [0, 1, 2] {
         empty.step(JoinStep::Serve { core }).unwrap();
     }
     assert_eq!(empty.caps().object_kind(lower), Some(Kind::PageTable));
@@ -1554,10 +1560,9 @@ fn a_lower_table_cut_loose_waits_for_the_removal_above_it() {
         empty.step(JoinStep::Resume { core: 0 }),
         Ok(JoinOutcome::Done)
     );
-    // Core 0 has not answered the second record yet.
+    // The second record is not retired yet.
     assert_eq!(empty.caps().object_kind(lower), Some(Kind::PageTable));
     empty.check().unwrap();
-    empty.step(JoinStep::Serve { core: 0 }).unwrap();
     assert_eq!(
         empty.step(JoinStep::Resume { core: 2 }),
         Ok(JoinOutcome::Done)
@@ -1610,6 +1615,46 @@ fn every_short_interleaving_with_two_levels_of_tables_keeps_every_invariant() {
     assert_eq!((seen.revoke_grew, seen.revoke_idle), (0, 0));
     assert!(seen.lower_kept > 0 && seen.lower_busy > 0, "{seen:?}");
     assert!(seen.cached > 0 && seen.tables_out > 0);
+}
+
+/// Review finding C-K5-4. A table cut loose is named by a later record
+/// than the table above it, and a walk cache may lead from the upper
+/// table into the lower one. So whoever has answered for the lower table
+/// must have answered for the upper: a party answers all its records in
+/// one step, and a core answers the others' before it retires its own.
+/// With the rule off (the newest record only) the invariant says so.
+#[test]
+fn nobody_answers_for_a_lower_table_before_the_one_above_it() {
+    let scene = |rules| {
+        let mut m = levels_loaded::<3>(rules);
+        assert_eq!(call(&mut m, 0, delete(TABLE)), JoinOutcome::Waiting);
+        assert_eq!(call(&mut m, 2, delete(LOWER)), JoinOutcome::Waiting);
+        m.check().unwrap();
+        m
+    };
+    let mut m = scene(JoinRules::SPEC);
+    m.step(JoinStep::Serve { core: 1 }).unwrap();
+    m.check().unwrap();
+    // Core 2 has all its answers once core 0 has served, and still owes
+    // its own answer to core 0's record.
+    m.step(JoinStep::Serve { core: 0 }).unwrap();
+    assert_eq!(
+        m.step(JoinStep::Resume { core: 2 }),
+        Err(JoinError::NotEnabled)
+    );
+    m.step(JoinStep::Serve { core: 2 }).unwrap();
+    for core in [0, 2] {
+        assert_eq!(m.step(JoinStep::Resume { core }), Ok(JoinOutcome::Done));
+    }
+    m.check().unwrap();
+
+    let rules = JoinRules {
+        answer_in_order: false,
+        ..JoinRules::SPEC
+    };
+    let mut m = scene(rules);
+    m.step(JoinStep::Serve { core: 1 }).unwrap();
+    assert_eq!(m.check(), Err(JoinBroken::AnswerOrder));
 }
 
 /// Device memory among cores (review finding C30-3): a driver's mapping
