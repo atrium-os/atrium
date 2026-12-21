@@ -1,0 +1,188 @@
+//! atrium-image: Image, Atrium's picture viewer (docs/spec/image-viewer.md).
+//!
+//! Started by portcullisd when the person opens a picture in Files, or from
+//! Applications. Each picture arrives on the document channel as one
+//! read-only descriptor (opening-files.md §6.2); this process never reads
+//! its bytes. A decoder thread hands the descriptor to the system's image
+//! decoder (`org.atrium.image-decode`, a jail with no capability) and gets
+//! back checked RGBA, at most 4096 pixels a side.
+//!
+//!   atrium-image                  # the app: pictures from the document channel
+//!   atrium-image [--dark] FILE…   # in a workspace: these pictures too
+//!   atrium-image --info FILE…     # no window: what the decoder makes of each
+//!
+//! Off Atrium the decoder is a plain child:
+//! `ATRIUM_WORKERS=local ATRIUM_DECODER_IMAGE=path/to/atrium-image-decode`.
+
+use std::fs::File;
+use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
+
+use atrium_image::ui::{ImageView, Job, Msg, Run};
+use atrium_image::{sniff, Pixels, DECODE_SIDE};
+use pergola::theme::Semantic;
+use pergola::window::StepResult;
+use pergola::{App, SizeSpec, Window, WindowDesc};
+
+const TICK: Duration = Duration::from_millis(16);
+const W: u32 = 1024;
+const H: u32 = 720;
+/// The most bytes read to tell a command-line file's type.
+const HEAD: u64 = 64;
+
+fn die(msg: impl std::fmt::Display) -> ! {
+    eprintln!("atrium-image: {msg}");
+    std::process::exit(1)
+}
+
+/// The decoder thread: one session with the system's decoder, started
+/// again if it breaks.
+fn decoder(jobs: mpsc::Receiver<Job>, out: mpsc::Sender<Msg>, wake: Arc<AtomicBool>) {
+    let mut session: Option<atrium_assets::Decoder> = None;
+    while let Ok(job) = jobs.recv() {
+        let got = decode_one(&mut session, job.file);
+        if out.send(Msg::Decoded { index: job.index, name: job.name, got }).is_err() {
+            return;
+        }
+        wake.store(true, Ordering::Release);
+    }
+}
+
+fn decode_one(session: &mut Option<atrium_assets::Decoder>, file: File) -> Result<Pixels, String> {
+    if session.is_none() {
+        *session = Some(atrium_assets::Decoder::new().map_err(|e| format!("no decoder: {e:?}"))?);
+    }
+    let d = session.as_mut().ok_or("no decoder")?;
+    match d.decode(file, DECODE_SIDE, DECODE_SIDE) {
+        Ok(p) => Pixels::new(p.width, p.height, p.rgba).ok_or_else(|| "the decoder's answer doesn't add up".into()),
+        Err(e) => {
+            // A broken session is not kept; a refused picture leaves it be.
+            if matches!(e, atrium_assets::Error::Decoder(_)) {
+                *session = None;
+            }
+            Err(words(&e))
+        }
+    }
+}
+
+fn words(e: &atrium_assets::Error) -> String {
+    match e {
+        atrium_assets::Error::Decoder(atrium_worker_error) => format!("{atrium_worker_error}"),
+        other => format!("{other:?}"),
+    }
+}
+
+/// A picture named on the command line: its name and type.
+fn open_path(path: &str) -> Result<(String, String, File), String> {
+    let mut f = File::open(path).map_err(|e| format!("{path}: {e}"))?;
+    let mut head = Vec::new();
+    (&mut f).take(HEAD).read_to_end(&mut head).map_err(|e| format!("{path}: {e}"))?;
+    let name = std::path::Path::new(path).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| path.into());
+    let mime = sniff(&name, &head).to_string();
+    // The decoder reads from the start; a fresh descriptor is simplest.
+    let f = File::open(path).map_err(|e| format!("{path}: {e}"))?;
+    Ok((name, mime, f))
+}
+
+fn info(paths: &[String]) {
+    let mut session = None;
+    let mut failed = false;
+    for p in paths {
+        match open_path(p).and_then(|(name, mime, f)| decode_one(&mut session, f).map(|px| (name, mime, px))) {
+            Ok((name, mime, px)) => {
+                let reduced = if px.width() == DECODE_SIDE || px.height() == DECODE_SIDE { " (reduced to fit)" } else { "" };
+                println!("{name}: {} × {}{reduced}, {}", px.width(), px.height(), atrium_image::kind_words(&mime));
+            }
+            Err(e) => {
+                failed = true;
+                eprintln!("{p}: {e}");
+            }
+        }
+    }
+    if failed {
+        std::process::exit(1);
+    }
+}
+
+/// The document channel: files the person opens in Files.
+fn opener(tx: mpsc::Sender<Msg>, wake: Arc<AtomicBool>) {
+    let mut channel = match atrium_open::Channel::connect() {
+        Ok(Some(c)) => c,
+        Ok(None) => return,
+        Err(e) => {
+            eprintln!("atrium-image: the document channel: {e}");
+            return;
+        }
+    };
+    while let Ok(next) = channel.recv(None) {
+        if let Some(o) = next {
+            if tx.send(Msg::Opened { name: o.name, mime: o.mime, file: o.file }).is_err() {
+                return;
+            }
+            wake.store(true, Ordering::Release);
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--info") {
+        if args.len() < 2 {
+            die("--info FILE…");
+        }
+        return info(&args[1..]);
+    }
+    let dark = args.iter().any(|a| a == "--dark");
+    let files: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
+
+    let mut window = Window::open(&WindowDesc::new("Image", SizeSpec::Fixed(W, H))).unwrap_or_else(|e| die(format_args!("no display: {e}")));
+    let dirty = Arc::new(AtomicBool::new(true));
+    let view = ImageView::new((window.width, window.height), dirty.clone());
+    let mut app = App::new_with_flag(view.clone(), dirty.clone());
+    if dark {
+        window.follow_appearance(false);
+        app.set_theme(Semantic::DARK);
+    }
+
+    let (tx, rx) = mpsc::channel();
+    let (jobs_tx, jobs_rx) = mpsc::channel();
+    {
+        let (tx, wake) = (tx.clone(), dirty.clone());
+        std::thread::spawn(move || decoder(jobs_rx, tx, wake));
+    }
+    for p in files {
+        match open_path(p) {
+            Ok((name, mime, file)) => {
+                let _ = tx.send(Msg::Opened { name, mime, file });
+            }
+            Err(e) => eprintln!("atrium-image: {e}"),
+        }
+    }
+    {
+        let (tx, wake) = (tx.clone(), dirty.clone());
+        std::thread::spawn(move || opener(tx, wake));
+    }
+    drop(tx);
+
+    let mut run = Run::new(view.clone(), jobs_tx);
+    loop {
+        let keys = run.view.clone();
+        match window.step_with(&mut app, Some(TICK), |ev| pergola::input::translate(ev).is_some_and(|pev| keys.key(&pev))) {
+            Ok(StepResult::Closed) => return,
+            Ok(_) => {}
+            Err(e) => die(format_args!("frescod: {e}")),
+        }
+        if run.view.size.get() != (window.width, window.height) {
+            run.view.size.set((window.width, window.height));
+        }
+        while let Ok(m) = rx.try_recv() {
+            run.msg(m);
+        }
+        for a in run.view.take_actions() {
+            run.action(a);
+        }
+        run.settle();
+    }
+}

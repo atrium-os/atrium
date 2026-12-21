@@ -1,0 +1,28 @@
+# Image (docs/spec/image-viewer.md): shows the pictures the person opens in
+# Files, handed over by portcullisd as read-only descriptors
+# (opening-files.md §6.2). The window never parses a picture: each file goes
+# to the system's image decoder (org.atrium.image-decode, its own one-shot
+# jail with no capability), and only checked RGBA comes back.
+[app]
+id          = "org.atrium.image"
+name        = "Image"
+version     = "0.1.0"
+entry       = "bin/atrium-image"
+description = "View pictures."
+icon        = "image"
+
+[capabilities]
+graphics = "fresco"
+network  = "none"
+decoders = ["image"]
+# Limen roles it embeds: none.
+embeds = []
+
+[resources]
+# Three decoded pictures of at most 4096 x 4096 RGBA (64 MiB each) plus the
+# window's own.
+memory = "512M"
+
+[[opens]]
+types = ["image/png", "image/jpeg", "image/gif", "image/webp", "image/svg+xml"]
+mode  = "view"
