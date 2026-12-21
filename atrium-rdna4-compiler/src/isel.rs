@@ -136,6 +136,9 @@ pub(crate) struct Isel<'a> {
     needs_wqm: bool,
     has_mem_barrier: bool,
     pub(crate) robust_buffer_access: bool,
+    /// RDNA2 (GFX10.3) target: the workgroup id is in the three SGPRs
+    /// after the user SGPRs, not GFX12's architected TTMP registers.
+    pub(crate) gfx10: bool,
     /// Total workgroup LDS bytes needed (including ray query BVH traversal stack).
     pub lds_bytes: u32,
     pub(crate) ray_queries: HashMap<u32, crate::rt::RayQueryRegs>,
@@ -795,6 +798,7 @@ impl<'a> Isel<'a> {
             needs_wqm,
             has_mem_barrier,
             robust_buffer_access: false,
+            gfx10: false,
             lds_bytes: f.workgroup_bytes,
             ray_queries: HashMap::new(),
             rq_stack_base: HashMap::new(),
@@ -5261,9 +5265,15 @@ impl<'a> Isel<'a> {
     /// Workgroup id component `k`. GFX12 has architected workgroup-id
     /// registers (ISA guide 3.5.3.4, CS SGPR load): X in TTMP9, Y in
     /// TTMP7[15:0], Z in TTMP7[31:16]; nothing is loaded after the user SGPRs.
+    ///
+    /// GFX10.3 has no architected ids: with `TGID_X/Y/Z_EN` the SPI loads
+    /// X, Y and Z into the three SGPRs after the user SGPRs.
     fn tgid(&mut self, k: u8) -> O {
         const TTMP7: u8 = 115;
         const TTMP9: u8 = 117;
+        if self.gfx10 {
+            return O::PS(self.abi.input_sgprs() + k);
+        }
         if k == 0 {
             return O::PS(TTMP9);
         }

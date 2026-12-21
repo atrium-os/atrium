@@ -9,6 +9,7 @@
 #![warn(missing_docs)]
 
 pub mod descriptors;
+pub mod gfx10;
 pub mod graphics;
 pub mod regs;
 use regs::Reg;

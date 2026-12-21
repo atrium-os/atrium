@@ -511,3 +511,49 @@ mnemonic differs, and LLVM refuses only 8 whose zero fields are not valid
 operands (GWS and ordered-count need GDS, `V_READFIRSTLANE_B32` in VOP3
 an SGPR destination). The RDNA4 compiler's tests are unchanged (138 pass;
 the 5 graphics tests that failed before still fail).
+
+### Stage 6b and 6c: emission and dispatch (2026-12-21)
+
+`atrium-rdna4-compiler` takes `Options::target` (`Gfx12` by default,
+`Gfx1036`). Isel is shared; for gfx1036 it reads the workgroup id from the
+three SGPRs after the input SGPRs, and `src/emit10.rs` encodes the machine
+IR from the RDNA2 tables:
+
+- **Names**: `name10` maps each GFX12 name to the GFX10.3 one. An op with
+  no GFX10.3 form, a 16-bit (true16) VALU op, `v_cmpx`, scratch, images,
+  DPP and graphics exports are `Error::Unsupported`. So are global offsets
+  outside 12 bits and `S_LOAD_B96`.
+- **Operands**: GFX12 swapped `null` and `m0` (GFX10.3: `m0` 124, `null`
+  125).
+- **Waits**: one `s_waitcnt` (loads in order on `vmcnt`, SMEM and LDS on
+  `lgkmcnt`, waited to 0 because SMEM returns out of order), stores on
+  `s_waitcnt_vscnt null`. Every branch and label waits for everything, as
+  the GFX12 emitter does.
+- **Hazards** (Mesa `README-ISA.md`, LLVM `GCNHazardRecognizer`):
+  VMEMtoScalarWrite gets `s_waitcnt_depctr 0xffe3` unless a VALU came
+  between (after a label any SGPR counts as read); SMEMtoVectorWrite gets
+  `s_mov_b32 null, 0` unless a SALU or `lgkmcnt(0)` came between;
+  LdsBranchVmemWAR gets `s_waitcnt_vscnt null, 0` at branches and labels
+  of a kernel that uses both. GFX10 interlocks data dependencies, so
+  there is nothing like GFX12's `s_wait_alu`.
+- **Local id**: the SPI writes X, Y, Z to `v0`-`v2`; a three-instruction
+  prologue packs them as isel expects (`x | y << 10 | z << 20`).
+- **Memory barrier**: waits, then `buffer_gl1_inv` and `buffer_gl0_inv`.
+  Device-scope loads set GLC and DLC; returning atomics set GLC.
+- The code ends with 64 `s_code_end`.
+
+`atrium-rdna4-cmd::gfx10::emit_dispatch_at` writes the dispatch: the SH
+offsets and `DISPATCH_DIRECT` match GFX12, but `RSRC1` keeps `IEEE_MODE`
+and `DX10_CLAMP` (bits 23 and 21) at 0, `RSRC2` enables the three
+workgroup-id SGPRs with `TIDIG_COMP_CNT` 2, `RSRC3` is 0, there is no
+dispatch interleave, and scratch, wave64 and more than 13 user SGPRs are
+refused. `atrium-rdna4`'s `Options::target` picks the compiler target,
+and `Kernel::record` picks the dispatch from the kernel's target.
+
+Checks: `tests/gfx1036.rs` compiles the four fresco kernels for gfx1036
+(bin 255 dwords, compose 826, raster 7235 with 152 VGPRs, shift 178);
+every word decodes with the RDNA2 tables; `llvm-mc-19 -mcpu=gfx1036`
+disassembles the same number of instructions with no warning; no GFX12
+name or counter is left. The cache invalidates are checked against
+`llvm-mc`'s encoding. RDNA4's tests are unchanged (the same 5 graphics
+tests fail as before).

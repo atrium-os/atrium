@@ -1,4 +1,6 @@
-//! atrium-rdna4: SPIR-V compute kernels on RDNA4 without a Vulkan driver.
+//! atrium-rdna4: SPIR-V compute kernels on RDNA4 (and, with
+//! [`Options::target`] [`Target::Gfx1036`], the RDNA2 iGPU) without a
+//! Vulkan driver.
 //!
 //! Compile once with [`Kernel::from_spirv`], upload [`Kernel::code`] to a
 //! 256-byte-aligned GPU address, then [`Kernel::record`] a dispatch into a
@@ -22,7 +24,7 @@
 #![warn(missing_docs)]
 
 pub use atrium_rdna4_cmd::{Blob, Dispatch, Scratch};
-pub use atrium_rdna4_compiler::{Abi, Binary};
+pub use atrium_rdna4_compiler::{Abi, Binary, Target};
 
 /// Why a kernel could not be built or recorded.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +58,8 @@ pub struct Options {
     pub max_vgprs: Option<u32>,
     /// SGPR budget (default 106); values beyond it spill into VGPR lanes.
     pub max_sgprs: Option<u32>,
+    /// The machine to compile for (default RDNA4).
+    pub target: Target,
 }
 
 /// A compiled compute kernel.
@@ -65,6 +69,8 @@ pub struct Kernel {
     pub name: String,
     /// The machine code and its ABI.
     pub bin: Binary,
+    /// The machine it was compiled for.
+    pub target: Target,
 }
 
 /// Required alignment of the code's GPU address.
@@ -81,9 +87,14 @@ impl Kernel {
         }
         atrium_gir::passes::optimize(&mut g);
         atrium_gir::verify::verify(&g).map_err(|e| Error::Gir(format!("{e:?}")))?;
-        let co = atrium_rdna4_compiler::Options { max_vgprs: opts.max_vgprs.unwrap_or(256), max_sgprs: opts.max_sgprs.unwrap_or(106), ..Default::default() };
+        let co = atrium_rdna4_compiler::Options {
+            max_vgprs: opts.max_vgprs.unwrap_or(256),
+            max_sgprs: opts.max_sgprs.unwrap_or(106),
+            target: opts.target,
+            ..Default::default()
+        };
         let bin = atrium_rdna4_compiler::compile_with(&g, &co).map_err(|e| Error::Compile(format!("{e:?}")))?;
-        Ok(Kernel { name: g.name.clone(), bin })
+        Ok(Kernel { name: g.name.clone(), bin, target: opts.target })
     }
 
     /// The code as bytes, to upload at a [`CODE_ALIGN`]-aligned address.
@@ -176,7 +187,10 @@ impl Kernel {
     pub fn record_at(&self, ib: &mut Blob, code_va: u64, buffers: &[((u32, u32), u64)], push_va: Option<u64>, start: [u32; 3], groups: [u32; 3]) -> Result<(), Error> {
         validate_grid_range(start, groups)?;
         let d = self.dispatch(code_va, buffers, push_va, groups)?;
-        atrium_rdna4_cmd::emit_dispatch_at(ib, &d, start);
+        match self.target {
+            Target::Gfx12 => atrium_rdna4_cmd::emit_dispatch_at(ib, &d, start),
+            Target::Gfx1036 => atrium_rdna4_cmd::gfx10::emit_dispatch_at(ib, &d, start).map_err(|e| Error::Binding(format!("gfx1036 dispatch: {}", e.0)))?,
+        }
         Ok(())
     }
 }

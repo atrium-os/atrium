@@ -14,6 +14,7 @@
 pub mod asm;
 pub mod coalesce;
 pub mod emit;
+pub mod emit10;
 pub mod isel;
 pub mod mir;
 pub mod regalloc;
@@ -591,6 +592,22 @@ pub struct Options {
     /// (`VK_EXT_pipeline_robustness` / `robustBufferAccess`), returning 0 on OOB loads
     /// and suppressing OOB stores.
     pub robust_buffer_access: bool,
+    /// The machine the code is for (default RDNA4).
+    pub target: Target,
+}
+
+/// The GPU generation a kernel is compiled for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Target {
+    /// RDNA4, GFX12 (gfx1201).
+    #[default]
+    Gfx12,
+    /// RDNA2, GFX10.3 (gfx1036, the Ryzen 7000/9000 iGPU). Compute
+    /// kernels only, through [`emit10`]: the workgroup id comes in the
+    /// three SGPRs after the user SGPRs (`TGID_X/Y/Z_EN`), the local id
+    /// in `v0`-`v2` (`TIDIG_COMP_CNT` = 2), and the code needs at least
+    /// 3 VGPRs.
+    Gfx1036,
 }
 
 impl Default for Options {
@@ -609,6 +626,7 @@ impl Default for Options {
             inline_push_constants: false,
             mrt_remap: [0, 1, 2, 3],
             robust_buffer_access: false,
+            target: Target::Gfx12,
         }
     }
 }
@@ -750,6 +768,10 @@ pub fn compile_with_abi_fp16(
     fp16_export_mask: u8,
 ) -> Result<Binary, Error> {
     atrium_gir::verify::verify(f).map_err(|e| Error::Internal(format!("invalid GIR: {e:?}")))?;
+    let gfx10 = o.target == Target::Gfx1036;
+    if gfx10 && f.stage != Stage::Compute {
+        return Err(Error::Unsupported(format!("{:?} shaders on gfx1036 (compute only)", f.stage)));
+    }
     if o.robust_buffer_access && !abi.buffers.is_empty() {
         abi.buffer_sizes = true;
         abi.promote_descriptor_table_if_needed();
@@ -819,7 +841,8 @@ pub fn compile_with_abi_fp16(
     is.rt_wave27_opt = o.rt_wave27_opt && is.rt_wave24_opt;
     is.rt_wave31_bvh_spill = o.rt_wave31_bvh_spill && is.rt_fast_traversal;
     is.robust_buffer_access = o.robust_buffer_access;
-    if o.stream_nt_opt {
+    is.gfx10 = gfx10;
+    if o.stream_nt_opt && !gfx10 {
         is.enable_stream_nt_buffers();
     }
     is.run()?;
@@ -856,7 +879,12 @@ pub fn compile_with_abi_fp16(
     }
     let v_first = if f.stage == Stage::Fragment && !reads_pv { 0 } else { hw_input_vgprs };
     let base_scratch = is.extra_scratch_dwords;
-    let (asg, scratch_dwords) = spill::allocate(&mut is.mi, &mut is.vregs, v_first, abi.input_sgprs(), o.max_vgprs.min(256), o.max_sgprs.min(106), base_scratch)?;
+    // GFX10.3: the workgroup id's three SGPRs follow the user SGPRs.
+    let input_sgprs = abi.input_sgprs() + if gfx10 { 3 } else { 0 };
+    let (asg, scratch_dwords) = spill::allocate(&mut is.mi, &mut is.vregs, v_first, input_sgprs, o.max_vgprs.min(256), o.max_sgprs.min(106), base_scratch)?;
+    if gfx10 && scratch_dwords != 0 {
+        return Err(Error::Unsupported("scratch (spills) on gfx1036".into()));
+    }
     fn operands_clean_for_wave64(ops: &[mir::O]) -> bool {
         !ops.iter().any(|o| matches!(o, mir::O::Exec | mir::O::Vcc))
     }
@@ -945,13 +973,13 @@ pub fn compile_with_abi_fp16(
     }
 
     let uses_barrier = is.mi.iter().any(|m| matches!(m, mir::MI::Barrier));
-    let wave64_safe = is_wave64_safe(f, ps_wave64, &is.mi, &is.vregs, uses_barrier, total_lds, scratch_dwords);
+    let wave64_safe = !gfx10 && is_wave64_safe(f, ps_wave64, &is.mi, &is.vregs, uses_barrier, total_lds, scratch_dwords);
     if f.stage == Stage::Fragment && ps_wave64 && !wave64_safe {
         let mut fallback = o.clone();
         fallback.ps_wave64 = false;
         return compile_with_abi_fp16(f, &fallback, abi, fp16_export_mask);
     }
-    let code = emit::emit(&is.mi, &is.vregs, &asg)?;
+    let code = if gfx10 { emit10::emit(&is.mi, &is.vregs, &asg)? } else { emit::emit(&is.mi, &is.vregs, &asg)? };
     let (ps_input_ena, ps_primitive_id, exports) = (is.ps_input_ena, is.ps_primitive_id, is.exports.clone());
     let gs_prim_export = f.stage == Stage::Vertex && abi.gs_prim_export;
     let mut vs_params: Vec<u32> = f.outputs.iter().filter_map(|o| match o.kind {
@@ -962,8 +990,8 @@ pub fn compile_with_abi_fp16(
     let ps_inputs = if f.stage == Stage::Fragment { f.inputs.iter().map(|i| (i.location, i.interp)).collect() } else { vec![] };
     Ok(Binary {
         code,
-        vgprs: asg.vgprs.max(hw_input_vgprs as u32),
-        sgprs: asg.sgprs.max(abi.input_sgprs() as u32),
+        vgprs: asg.vgprs.max(if gfx10 { 3 } else { hw_input_vgprs as u32 }),
+        sgprs: asg.sgprs.max(input_sgprs as u32),
         abi,
         local_size: f.local_size,
         lds_bytes: total_lds,
