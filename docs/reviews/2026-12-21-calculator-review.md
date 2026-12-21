@@ -91,3 +91,32 @@ tests: each one fails on the current code.
   option; history recall maps to `ans` on stdin.
 - Look: `HeaderBar` with capsule tabs, `StatusBar`, `CommandPalette`, one
   accent (`=`). Not yet seen on frescod (spec §7).
+
+## Recheck (f60aa3acd, 2026-12-21)
+
+Run: `cargo test` (18 + 7 pass), the release `calc` against the sums
+above plus edge cases on both sides of the float range, and the 1 KiB
+stress sums again (6 to 46 ms).
+
+- M1 fixed: `ln(1e305)` 702.288453363184, `sqrt(3e302)` 1.73205080756888e151,
+  `1e305/3 + pi` 3.33333333333333e304, `2^1010 * 1.5 + e`
+  1.64583722063811e304.
+- L1 to L6 fixed: overflow says Too large; float underflow says "Too small
+  to show"; `3^2500` is exact and `2^4000/3^2500` is 207417720342.07;
+  `1e1200 mod 7` is 1 (correct); `1e99999999999` is Too large; literals
+  are checked; the preview is cached.
+- Edges also right: `1e-320` (subnormal) is kept, `1e308*10` is 1e309
+  (exact), `0*1e-1000` is 0, `exp(-1000)` is Too small.
+
+One new Low, optional:
+
+- **L7. A function of an exact number past the float range can't be
+  worked out.** `ln(1e1200/7)` is about 2761.2, but it says Too large,
+  because the argument goes through `f64` first. The same happens for
+  `log` and `log2` (and for `sqrt` and `cbrt` when the root isn't exact).
+  For the logs, `ln(n/d) = ln(n_hi) − ln(d_hi) + (shift_n − shift_d) × ln 2`
+  works from the 64-bit parts that `ratio_f64` already makes. If that's
+  not worth doing, say "Too large for this function" rather than "Too
+  large".
+
+Nothing else is open except the frescod run (spec §7).
