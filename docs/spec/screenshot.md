@@ -323,3 +323,12 @@ High), all taken in:
 Game Mode's pills are forum-wm `Hud` windows too: since frescod grants
 the role, they really are `Hud` now (before, Documents), so they stack
 above apps as their spec says. That wants a look in the VM run.
+
+S2 recheck (report 058d36021): no High or Medium left. Two Lows taken in.
+R2-L1: a window the registry can't place in a persona is grey in every
+picture, the person's own included (toasts excepted there), so a window
+of unknown persona never lands in another persona's picture. R2-L2:
+`WmCapturePayload.grey` became `keep`, an allow list (at most 1024).
+frescod greys every client window it doesn't name, so one that maps
+between Forum's look and the frame is grey too. frescod's own surfaces
+always show.

@@ -976,9 +976,9 @@ impl Connection {
     /// frescod answers only Forum: `OP_WM_CAPTURE`, screenshot.md §3.1).
     /// `Ok(Err(why))` when frescod refused; otherwise its size and a
     /// sealed memfd of `height` rows of `width * 4` bytes, BGRA.
-    /// `grey`: more windows to grey in it (toasts and the bar, for an app).
-    pub fn wm_capture(&mut self, what: fresco_protocol::WmCaptureWhat, grey: Vec<u32>) -> io::Result<Result<(u32, u32, std::os::fd::OwnedFd), String>> {
-        self.send_window_managed(control::OP_WM_CAPTURE, &fresco_protocol::WmCapturePayload { what, grey })?;
+    /// `keep`: the client windows that may show; every other is grey.
+    pub fn wm_capture(&mut self, what: fresco_protocol::WmCaptureWhat, keep: Vec<u32>) -> io::Result<Result<(u32, u32, std::os::fd::OwnedFd), String>> {
+        self.send_window_managed(control::OP_WM_CAPTURE, &fresco_protocol::WmCapturePayload { what, keep })?;
         let m = self.wm_response(control::OP_WM_CAPTURE)?;
         let r: fresco_protocol::WmCaptureReply = decode(&m.payload).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
         if !r.ok {

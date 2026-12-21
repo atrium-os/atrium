@@ -784,15 +784,16 @@ pub enum WmCaptureWhat {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WmCapturePayload {
     pub what: WmCaptureWhat,
-    /// More windows to grey, as for capture-excluded ones (at most
-    /// [`WM_CAPTURE_MAX_GREY`], more is refused): Forum names other
-    /// personas' windows here, and for an app the bar, its pop-ups and
-    /// toasts, since they show other apps' content.
-    pub grey: Vec<u32>,
+    /// The client windows that may show (at most [`WM_CAPTURE_MAX_KEEP`],
+    /// more is refused). Every other client window in the frame is grey,
+    /// as capture-excluded ones are, so a window that maps between Forum's
+    /// look and the frame is grey too. frescod's own surfaces are not
+    /// client windows and always show.
+    pub keep: Vec<u32>,
 }
 
-/// The most windows one `OP_WM_CAPTURE` may name to grey.
-pub const WM_CAPTURE_MAX_GREY: usize = 256;
+/// The most windows one `OP_WM_CAPTURE` may name to keep.
+pub const WM_CAPTURE_MAX_KEEP: usize = 1024;
 
 /// Reply to `OP_WM_CAPTURE`. With `ok`, one fd: a sealed memfd of
 /// `height` rows of `width * 4` bytes, BGRA.

@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use fresco_client::{Connection, Event};
-use fresco_protocol::{RectParams, WindowHints, WmCaptureWhat, WmRole, WmSurfaceInfo, WM_CAPTURE_MAX_GREY};
+use fresco_protocol::{RectParams, WindowHints, WmCaptureWhat, WmRole, WmSurfaceInfo, WM_CAPTURE_MAX_KEEP};
 use portcullis_peer::AppRegistry;
 
 use crate::capture::{self, Button, Caller, Guard, Layout, Rect};
@@ -109,40 +109,41 @@ pub fn window_of(surfaces: &[WmSurfaceInfo], uid: u32) -> Option<&WmSurfaceInfo>
     surfaces.iter().rev().find(|s| s.owner_uid == uid && uid != 0 && s.role == WmRole::Document)
 }
 
-/// Windows to grey in a picture for `to`: every window of another persona,
-/// and for an app the bar, the session's pop-ups and menus, toasts and
-/// windows the registry doesn't know, since they show other apps' content.
-/// The person's own pictures keep the session's windows and toasts. The
-/// desktop's background is kept. More than frescod takes is refused, not
-/// cut short.
-pub fn grey_for(surfaces: &[WmSurfaceInfo], to: &For, owner_of: &dyn Fn(u32) -> Owner) -> Result<Vec<u32>, String> {
+/// The windows that may show in a picture for `to`; frescod greys every
+/// other client window, one that maps after this look included. Kept: the
+/// desktop's background, and windows of `to`'s persona. For the person's
+/// own pictures also the session's windows (the bar, the dock) and toasts.
+/// Windows the registry can't place in a persona are grey, so a window
+/// whose persona is unknown never lands in another persona's picture.
+/// More than frescod takes is refused, not cut short.
+pub fn keep_for(surfaces: &[WmSurfaceInfo], to: &For, owner_of: &dyn Fn(u32) -> Owner) -> Result<Vec<u32>, String> {
     let persona = to.persona();
-    let app = matches!(to, For::App(_));
-    let grey: Vec<u32> = surfaces
+    let own = matches!(to, For::Screenshot { .. });
+    let keep: Vec<u32> = surfaces
         .iter()
-        .filter(|s| s.role != WmRole::Background)
         .filter(|s| {
-            let other = match owner_of(s.owner_uid) {
-                Owner::App(p) => p.as_deref() != persona,
-                Owner::Session | Owner::Unknown => app,
-            };
-            other || (app && matches!(s.role, WmRole::Notification | WmRole::Chrome))
+            s.role == WmRole::Background
+                || match owner_of(s.owner_uid) {
+                    Owner::App(p) => p.as_deref() == persona && !matches!(s.role, WmRole::Notification | WmRole::Chrome),
+                    Owner::Session => own,
+                    Owner::Unknown => own && s.role == WmRole::Notification,
+                }
         })
         .map(|s| s.surface_id)
         .collect();
-    if grey.len() > WM_CAPTURE_MAX_GREY {
-        return Err(format!("{} windows to grey, more than {WM_CAPTURE_MAX_GREY}", grey.len()));
+    if keep.len() > WM_CAPTURE_MAX_KEEP {
+        return Err(format!("{} windows on screen, more than {WM_CAPTURE_MAX_KEEP}", keep.len()));
     }
-    Ok(grey)
+    Ok(keep)
 }
 
-/// Take `choice` now, with `grey` greyed.
-pub fn take(wm: &mut Connection, choice: Choice, grey: Vec<u32>) -> Result<(u32, u32, OwnedFd), String> {
+/// Take `choice` now, showing only the windows `keep` names.
+pub fn take(wm: &mut Connection, choice: Choice, keep: Vec<u32>) -> Result<(u32, u32, OwnedFd), String> {
     let what = match choice {
         Choice::Window(id, owner) => WmCaptureWhat::Surface(id, owner),
         Choice::Screen => WmCaptureWhat::Screen,
     };
-    wm.wm_capture(what, grey).map_err(|e| format!("frescod: {e}"))?
+    wm.wm_capture(what, keep).map_err(|e| format!("frescod: {e}"))?
 }
 
 /// Hand the picture to portcullisd for `instance` of `app` in `persona`
@@ -217,7 +218,7 @@ pub fn print(kind: Print, focused: Option<u32>) -> Ended {
     }
 }
 
-/// Take the picture, greyed by a fresh look at what is on screen, and hand
+/// Take the picture, kept to a fresh look at what is on screen, and hand
 /// it over if `still()`.
 fn finish(wm: &mut Connection, choice: Choice, to: &For, instance: Option<u32>, still: &dyn Fn() -> bool) -> Ended {
     let surfaces = match wm.wm_enumerate() {
@@ -225,11 +226,11 @@ fn finish(wm: &mut Connection, choice: Choice, to: &For, instance: Option<u32>, 
         Err(e) => return Ended::Failed(format!("frescod: {e}")),
     };
     let r = registry();
-    let grey = match grey_for(&surfaces, to, &|uid| owner_in(&r, uid)) {
-        Ok(g) => g,
+    let keep = match keep_for(&surfaces, to, &|uid| owner_in(&r, uid)) {
+        Ok(k) => k,
         Err(e) => return Ended::Failed(e),
     };
-    let (width, height, fd) = match take(wm, choice, grey) {
+    let (width, height, fd) = match take(wm, choice, keep) {
         Ok(t) => t,
         Err(e) => return Ended::Failed(e),
     };
@@ -513,13 +514,13 @@ mod tests {
         assert_eq!(window_of(&all, 50010).map(|s| s.surface_id), Some(4), "its topmost document");
         assert_eq!(window_of(&all, 0), None, "an unknown owner is no one's");
         let mail = For::App(Caller { uid: 50010, app_id: "org.example.mail".into(), persona: None });
-        assert_eq!(grey_for(&all, &mail, &owner), Ok(vec![3, 5, 6, 8, 9]), "another persona, the shell, toasts, the unknown");
+        assert_eq!(keep_for(&all, &mail, &owner), Ok(vec![1, 2, 4, 7]), "an app: its persona's apps, not the shell, toasts or the unknown");
         let personal = For::Screenshot { persona: None };
-        assert_eq!(grey_for(&all, &personal, &owner), Ok(vec![3]), "the person's own keep the shell and toasts");
+        assert_eq!(keep_for(&all, &personal, &owner), Ok(vec![1, 2, 4, 5, 6, 7, 8]), "the person's own keep the shell and toasts, not the unknown sheet");
         let work = For::Screenshot { persona: Some("work".into()) };
-        assert_eq!(grey_for(&all, &work, &owner), Ok(vec![2, 4, 7]), "a Work picture greys Personal windows");
-        let many: Vec<WmSurfaceInfo> = (0..=WM_CAPTURE_MAX_GREY as u32).map(|i| s(100 + i, 50020, WmRole::Document)).collect();
-        assert!(grey_for(&many, &mail, &owner).is_err(), "too many to grey is refused, not cut short");
+        assert_eq!(keep_for(&all, &work, &owner), Ok(vec![1, 3, 5, 6, 8]), "a Work picture greys Personal windows");
+        let many: Vec<WmSurfaceInfo> = (0..=WM_CAPTURE_MAX_KEEP as u32).map(|i| s(100 + i, 50010, WmRole::Document)).collect();
+        assert!(keep_for(&many, &mail, &owner).is_err(), "too many is refused, not cut short");
     }
 
     #[test]

@@ -28,7 +28,7 @@ struct Request {
     what: What,
     /// For a window: the uid that must own it.
     owner: Option<u32>,
-    grey: Vec<u32>,
+    keep: Vec<u32>,
     reply: SyncSender<Result<Picture, Refused>>,
 }
 
@@ -56,9 +56,10 @@ pub fn pending() -> bool {
     PENDING.lock().unwrap_or_else(PoisonError::into_inner).is_some()
 }
 
-/// Take `what` from the next frame, with the windows `grey` names greyed
-/// as excluded ones are. A window must be owned by `owner`. `wake` asks the render loop for one.
-pub fn ask(what: What, owner: Option<u32>, grey: Vec<u32>, wake: &dyn Fn()) -> Result<Picture, Refused> {
+/// Take `what` from the next frame, with every client window `keep`
+/// doesn't name greyed as excluded ones are. A window must be owned by
+/// `owner`. `wake` asks the render loop for one.
+pub fn ask(what: What, owner: Option<u32>, keep: Vec<u32>, wake: &dyn Fn()) -> Result<Picture, Refused> {
     GATE.lock().unwrap_or_else(PoisonError::into_inner).start(Instant::now())?;
     // Ends the picture however this returns, a panic included.
     struct Done;
@@ -70,7 +71,7 @@ pub fn ask(what: What, owner: Option<u32>, grey: Vec<u32>, wake: &dyn Fn()) -> R
     }
     let _done = Done;
     let (tx, rx) = sync_channel(1);
-    *PENDING.lock().unwrap_or_else(PoisonError::into_inner) = Some(Request { what, owner, grey, reply: tx });
+    *PENDING.lock().unwrap_or_else(PoisonError::into_inner) = Some(Request { what, owner, keep, reply: tx });
     wake();
     let answer = rx
         .recv_timeout(WAIT)
@@ -84,11 +85,11 @@ pub fn ask(what: What, owner: Option<u32>, grey: Vec<u32>, wake: &dyn Fn()) -> R
 /// composed (`width` x `height`).
 pub fn serve(renderer: &Backend<'_>, comp: &Mutex<Compositor>, width: u32, height: u32) {
     let Some(req) = PENDING.lock().unwrap_or_else(PoisonError::into_inner).take() else { return };
-    let _ = req.reply.try_send(take(renderer, comp, width, height, req.what, req.owner, &req.grey));
+    let _ = req.reply.try_send(take(renderer, comp, width, height, req.what, req.owner, &req.keep));
 }
 
-fn take(renderer: &Backend<'_>, comp: &Mutex<Compositor>, width: u32, height: u32, what: What, owner: Option<u32>, grey: &[u32]) -> Result<Picture, Refused> {
-    let (mut layers, family) = {
+fn take(renderer: &Backend<'_>, comp: &Mutex<Compositor>, width: u32, height: u32, what: What, owner: Option<u32>, keep: &[u32]) -> Result<Picture, Refused> {
+    let (layers, family) = {
         let c = comp.lock().unwrap_or_else(PoisonError::into_inner);
         let family = match what {
             What::Surface(id) => {
@@ -100,11 +101,17 @@ fn take(renderer: &Backend<'_>, comp: &Mutex<Compositor>, width: u32, height: u3
             }
             _ => None,
         };
-        (capture::layers(&c), family)
+        let mut layers = capture::layers(&c);
+        // A client window Forum didn't name (one that mapped since its
+        // look, too) is grey; frescod's own surfaces aren't client windows.
+        for l in layers.iter_mut() {
+            let client = u16::try_from(l.id).ok().is_some_and(|k| c.windows.contains_key(&k));
+            if client && !keep.contains(&l.id) {
+                l.excluded = true;
+            }
+        }
+        (layers, family)
     };
-    for l in layers.iter_mut().filter(|l| grey.contains(&l.id)) {
-        l.excluded = true;
-    }
     let shown = SHOWN.lock().unwrap_or_else(PoisonError::into_inner);
     let failed = |e: Box<dyn std::error::Error>| Refused::Failed(e.to_string());
     match family {
