@@ -78,3 +78,20 @@ memory and 1 Hz answers (cached in between) leave no channel a
 workspace couldn't get more cheaply from its own timing. One
 refinement: `last` is keyed by uid and never pruned. Drop entries when
 the uid leaves the registry.
+
+## Recheck of `1ccfd417f`
+
+All fixed. portcullis-policy `usage` 7/7 pass.
+
+- **M1:** one `kern.proc.proc` read (processes, not threads), bounded at
+  `MAX_PROCS`, retried on ENOMEM, refused when the length isn't a whole
+  number of entries or `ki_structsize` differs from this build's. It is
+  grouped in `usage::group` and cached for 250 ms. Quit clears the cache
+  first, so its recheck is fresh.
+- **L1:** the key is `(uid, app_id, oldest pid, start µs)`, rechecked at
+  quit. **L2:** `/bin/pkill -j JID -U uid`, unjailed instances refused,
+  and exit 1 reported as "already ended". **L3:** a shared `is_person()`.
+  **Q3:** `last` is pruned, and `InstanceIds::keep_only` forgets uids
+  that are gone.
+
+Nothing open on Monitor M1–M2 apart from the VM run.
