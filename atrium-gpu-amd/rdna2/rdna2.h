@@ -126,7 +126,27 @@ struct rdna2_softc {
 	/* The stage 3 CP check (rdna2_cp.c). */
 	void			*cp_page[6];	/* ring, data, EOP, MQD, code, out */
 	bool			cp_on;
+	/*
+	 * Failure containment (what the RDNA4 driver learned on the R9700):
+	 * one TLB invalidation at a time; a hub that stopped acking fails
+	 * every later flush at once instead of 100 ms each; an HQD that will
+	 * not go inactive is never programmed again before a reset; fault
+	 * lines are rate-limited so a storm cannot flood the console.
+	 */
+	struct mtx		inv_mtx;	/* the GART invalidation engine */
+	bool			hub_wedged;	/* a flush timed out: EIO after */
+	uint32_t		hq_bad;		/* fe slots whose HQD is stuck */
+	struct timeval		ih_fault_last;
+	int			ih_fault_pps;
+	u_int			ih_fault_quiet;	/* fault lines not printed */
+	u_int			ih_overflows;
+	/* kenv hw.atrium_rdna2.inject: RDNA2_INJECT_* (positive controls). */
+	u_int			inject;
 };
+
+#define RDNA2_INJECT_HUB_WEDGE	0x1	/* the first client flush times out */
+#define RDNA2_INJECT_HQD_STUCK	0x2	/* the first queue stop fails */
+#define RDNA2_INJECT_FAULT_QUIET 0x4	/* no fault lines, only the count */
 
 /* SMU 13.0.5 mailbox (MP1 segment 0, dwords; past BAR5, so indirect). */
 #define MP1_1305_C2PMSG_2	(0xbee142 + 0xb00000 / 4)	/* message */

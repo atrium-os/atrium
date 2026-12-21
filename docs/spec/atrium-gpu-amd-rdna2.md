@@ -612,3 +612,56 @@ pass. Log: `docs/igpu-runs/igpu-20261221T072206Z/sdma.txt`.
 Clients do not have SDMA yet: the client node offers only the compute
 queue family. A copy queue (`ATRIUM_GPU_ENGINE_COPY`) on this ring, or on
 an SDMA RLC queue per VM, is the next step for uploads.
+
+### Failure containment: the RDNA4 lessons (2026-12-21)
+
+Bringing up RDNA4 on the R9700, several hangs needed a reboot of the box
+([atrium-gpu-amd-concurrency-audit.md](atrium-gpu-amd-concurrency-audit.md),
+[r9700-bare-metal.md](r9700-bare-metal.md) §5). I checked each against this
+module. Here a wedged iGPU costs a host reboot at worst, so the aim is that
+nothing a client does leaves GC needing more than the mode-2 reset at detach.
+
+| RDNA4 lesson | Here before | Now |
+|---|---|---|
+| F0: two TLB flushes on one invalidation engine never acked again (the G5 wedge) | client VM flushes held `vm_sx`; GART flushes for new queues held nothing | `inv_mtx` around every flush (`hub_flush_both`) |
+| F4: a wedged hub cost 100 ms per flush, ~20 s of stalls | same | the first timeout marks `hub_wedged`; later flushes fail at once with EIO until detach |
+| Writing a live HQD wedged CPF (stage 5f) | `hq_program` programmed after a failed dequeue | it refuses; a slot whose HQD will not stop or reset goes into `hq_bad` and no queue gets it until detach |
+| Fault storms (5eff3373, 0069dc1f) | one console line per fault entry, from the interrupt thread | at most 8 fault lines a second; the count held back is printed later and at detach |
+| IH | an overflow was printed, never cleared | `navi10_ih_get_wptr`'s recovery: skip past the write pointer and toggle `WPTR_OVERFLOW_CLEAR` |
+| NULL IH at detach panicked the box (54939f76) | an interrupt between the `fe_on` check and the enqueue could queue the service task on a freed taskqueue | `fe_on` is cleared under `ih_mtx`, and IH kicks the task with `ih_mtx` held; the 100 ms tick stops itself |
+| F1, F2 (GRBM select, RLC safe mode) | already one lock (`hq_mtx`) | kept |
+| F5-F7 (MES) | no MES here | n/a |
+
+Two clients at once found a race of this module's own. A queue made right
+after another client's queue reset sometimes came up dead: every HQD
+register read 0 and `GRBM_GFX_CNTL` had gone back to 0 under `hq_mtx`. This
+happened 5 times in about 24 paired runs. The reset left RLC safe mode
+without waiting for the RLC to take the message (as amdgpu's
+`unset_safe_mode` does), and the RLC wrote the select after the lock was
+released. `rlc_safe_mode` now waits for the exit too: 0 in 18 paired runs.
+`hq_program` also tries again after 1 ms if the HQD does not take ACTIVE,
+and prints what it read.
+
+Checks on the iGPU (`contain.sh`; log
+[containment.txt](../igpu-runs/igpu-20261221T072841Z/containment.txt)):
+- **Normal:** si_client_test 27/27, SDMA 64/64, the gmc=6 CP and queue
+  checks, and frescod's GPU check 8/8 bit-exact ×3.
+- **Two si_client_test at once:** 18 paired runs with both clients 27/27
+  after the fix.
+- **`kenv hw.atrium_rdna2.inject`:** each bit makes one failure on purpose,
+  and the next attach runs clean:
+  - 1, the first client flush times out: the hub is marked wedged, client
+    work is refused at once, the mode-2 reset at detach runs, and the next
+    attach passes 27/27;
+  - 2, the first queue stop fails: that slot goes out of use, later
+    queues take others, 27/27, and the slot is back after the reset;
+  - 4, no fault lines: "1 fault lines not shown" at detach, against 1
+    fault line and no count without it.
+
+Still open from the RDNA4 list:
+- recovery while clients are open (mode-2 reset and a re-init under them);
+  a wedge now refuses work until detach;
+- reset blame per uid (9e337339);
+- power: GC runs with no clock or power gating, so it cannot idle (rule
+  A3.7 in [gpu-power-management.md](gpu-power-management.md));
+- a WITNESS kernel run.

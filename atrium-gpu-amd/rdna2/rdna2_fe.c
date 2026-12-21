@@ -183,8 +183,9 @@ rdna2_fe_q_new(struct rdna2_softc *sc, int *err)
 
 	q = malloc(sizeof(*q), M_RDNA2FE, M_WAITOK | M_ZERO);
 	mtx_lock(&sc->hq_mtx);
+	/* A slot whose HQD would not stop (hq_bad) waits for the reset. */
 	for (slot = 1; slot < RDNA2_HQ_PIPES * RDNA2_HQ_QUEUES; slot++)
-		if ((sc->hq_slots & (1u << slot)) == 0)
+		if (((sc->hq_slots | sc->hq_bad) & (1u << slot)) == 0)
 			break;
 	if (slot == RDNA2_HQ_PIPES * RDNA2_HQ_QUEUES) {
 		mtx_unlock(&sc->hq_mtx);
@@ -311,6 +312,8 @@ fe_tick(void *arg)
 {
 	struct rdna2_softc *sc = arg;
 
+	if (!sc->fe_on)		/* rdna2_fe_stop drains us next */
+		return;
 	(void)rdna2_ih_drain(sc, NULL);	/* catches an interrupt lost */
 	taskqueue_enqueue(sc->fe_tq, &sc->fe_task);
 	callout_schedule(&sc->fe_callout, hz / 10);
@@ -374,7 +377,13 @@ rdna2_fe_stop(struct rdna2_softc *sc)
 		    sc->fe_objs[RDNA2_FE_SYNCOBJ]);
 		return (EBUSY);
 	}
+	/*
+	 * Under ih_mtx: an interrupt that drains IH kicks the task with
+	 * ih_mtx held, so after this none can queue it on a freed taskqueue.
+	 */
+	mtx_lock(&sc->ih_mtx);
 	sc->fe_on = false;
+	mtx_unlock(&sc->ih_mtx);
 	callout_drain(&sc->fe_callout);
 	taskqueue_drain(sc->fe_tq, &sc->fe_task);
 	taskqueue_free(sc->fe_tq);

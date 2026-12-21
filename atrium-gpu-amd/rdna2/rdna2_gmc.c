@@ -412,34 +412,59 @@ rdna2_hub_ctx_set(struct rdna2_softc *sc, u_int vmid, uint64_t pd,
 
 /* Flush one VMID's TLBs on both hubs (HDP first: the tables were written
  * through BAR0). */
-int
-rdna2_hub_flush_vmid(struct rdna2_softc *sc, u_int vmid)
+/*
+ * Both hubs, for `vmid`. One invalidation engine serves every caller (VM
+ * maps from clients, GART maps for new queues, the self-tests), so one
+ * flush runs at a time: two interleaved on one engine left the R9700's
+ * GFXHUB never acking again (amdgpu's gmc.invalidate_lock). Once a flush
+ * times out the hub is taken as wedged and every later flush fails at
+ * once with EIO, until the mode-2 reset at detach.
+ */
+static int
+hub_flush_both(struct rdna2_softc *sc, u_int vmid)
 {
 	struct hub h;
 	int err = 0;
 
-	if (vmid >= NUM_CTX)
-		return (EINVAL);
+	mtx_lock(&sc->inv_mtx);
+	if (sc->hub_wedged) {
+		mtx_unlock(&sc->inv_mtx);
+		return (EIO);
+	}
 	rdna2_hdp_flush(sc);
 	if (hub_open(sc, false, &h) && hub_flush(&h, vmid) != 0)
 		err = ETIMEDOUT;
 	if (hub_open(sc, true, &h) && hub_flush(&h, vmid) != 0)
 		err = ETIMEDOUT;
+	if (vmid != 0 && (sc->inject & RDNA2_INJECT_HUB_WEDGE) != 0) {
+		sc->inject &= ~RDNA2_INJECT_HUB_WEDGE;
+		err = ETIMEDOUT;
+		device_printf(sc->dev, "gmc: inject: this flush times out\n");
+	}
+	if (err != 0) {
+		sc->hub_wedged = true;
+		device_printf(sc->dev, "gmc: TLB flush of VMID %u timed out; "
+		    "the hub is wedged: client work is refused until the "
+		    "reset at detach\n", vmid);
+		if (hub_open(sc, true, &h))
+			hub_report(&h, "at the wedge");
+	}
+	mtx_unlock(&sc->inv_mtx);
 	return (err);
+}
+
+int
+rdna2_hub_flush_vmid(struct rdna2_softc *sc, u_int vmid)
+{
+	if (vmid >= NUM_CTX)
+		return (EINVAL);
+	return (hub_flush_both(sc, vmid));
 }
 
 int
 rdna2_gart_flush(struct rdna2_softc *sc)
 {
-	struct hub h;
-	int err = 0;
-
-	rdna2_hdp_flush(sc);
-	if (hub_open(sc, false, &h) && hub_flush(&h, 0) != 0)
-		err = ETIMEDOUT;
-	if (hub_open(sc, true, &h) && hub_flush(&h, 0) != 0)
-		err = ETIMEDOUT;
-	return (err);
+	return (hub_flush_both(sc, 0));
 }
 
 /*
@@ -571,6 +596,29 @@ ih_stop(struct rdna2_softc *sc)
 }
 
 /*
+ * May a fault line be printed? At most 8 a second (none with the inject
+ * bit), so a shader that faults on every page cannot flood the console
+ * from the interrupt thread. The count of lines held back is printed with
+ * the next one that is allowed, and at detach. Called with ih_mtx held.
+ */
+static bool
+fault_line(struct rdna2_softc *sc)
+{
+	int max = (sc->inject & RDNA2_INJECT_FAULT_QUIET) ? 0 : 8;
+
+	if (!ppsratecheck(&sc->ih_fault_last, &sc->ih_fault_pps, max)) {
+		sc->ih_fault_quiet++;
+		return (false);
+	}
+	if (sc->ih_fault_quiet != 0) {
+		device_printf(sc->dev, "ih: %u fault lines not shown\n",
+		    sc->ih_fault_quiet);
+		sc->ih_fault_quiet = 0;
+	}
+	return (true);
+}
+
+/*
  * Print every IH entry since the last drain (navi10_ih_get_wptr /
  * amdgpu_ih_decode_iv_helper layout): client and source id, VMID, and for
  * a VM fault the faulting page (src_data[0] << 12 | src_data[1][3:0] << 44).
@@ -594,8 +642,30 @@ rdna2_ih_drain(struct rdna2_softc *sc, const char *when)
 	if (when != NULL)
 		device_printf(sc->dev, "ih: %s: wptr writeback %#x, IH_RB_WPTR "
 		    "%#x, rptr %#x\n", when, wptr, reg_wptr, sc->ih_rptr);
-	if ((wptr & 1) != 0 || (reg_wptr & 1) != 0)
-		device_printf(sc->dev, "ih: ring overflowed\n");
+	if ((wptr & 1) != 0 || (reg_wptr & 1) != 0) {
+		/*
+		 * navi10_ih_get_wptr: entries were lost. Skip to just past the
+		 * write pointer (the oldest entry that is whole) and toggle
+		 * WPTR_OVERFLOW_CLEAR, or IH stays in overflow and stops.
+		 */
+		uint32_t cntl = rdna2_rreg(sc, b + IH_RB_CNTL * 4);
+
+		sc->ih_rptr = ((wptr & IH_WPTR_OFFSET_MASK) + IH_ENTRY) %
+		    RDNA2_IH_SIZE;
+		rdna2_wreg(sc, b + IH_RB_CNTL * 4, cntl |
+		    IH_WPTR_OVERFLOW_CLEAR);
+		rdna2_wreg(sc, b + IH_RB_CNTL * 4, cntl &
+		    ~IH_WPTR_OVERFLOW_CLEAR);
+		sc->ih_overflows++;
+		if (fault_line(sc))
+			device_printf(sc->dev, "ih: ring overflowed (%u "
+			    "times); entries were lost\n", sc->ih_overflows);
+		/*
+		 * A lost fault entry is not guessed at: a queue whose VM
+		 * faulted unseen stops landing fences and is lost to the
+		 * hang check instead.
+		 */
+	}
 	wptr &= IH_WPTR_OFFSET_MASK;
 	while (sc->ih_rptr != wptr && n < RDNA2_IH_SIZE / IH_ENTRY) {
 		const uint32_t *e = &ring[sc->ih_rptr / 4];
@@ -604,7 +674,7 @@ rdna2_ih_drain(struct rdna2_softc *sc, const char *when)
 
 		client = e[0] & 0xff;
 		src = (e[0] >> 8) & 0xff;
-		if (when != NULL || client == 0x1b)
+		if (when != NULL || (client == 0x1b && fault_line(sc)))
 			device_printf(sc->dev, "ih:  entry %d: client %#x src "
 			    "%#x ring %u vmid %u pasid %#x; data %#x %#x %#x "
 			    "%#x (page %#jx)\n", n, client, src,
@@ -626,9 +696,10 @@ rdna2_ih_drain(struct rdna2_softc *sc, const char *when)
 		n++;
 	}
 	rdna2_wreg(sc, b + IH_RB_RPTR * 4, sc->ih_rptr);
-	mtx_unlock(&sc->ih_mtx);
+	/* Under ih_mtx, so rdna2_fe_stop's fe_on = false orders after it. */
 	if (n != 0)
 		rdna2_fe_kick(sc, faults);
+	mtx_unlock(&sc->ih_mtx);
 	return (n);
 }
 
@@ -775,6 +846,10 @@ rdna2_gmc_stop(struct rdna2_softc *sc)
 
 	ih_stop(sc);
 	irq_teardown(sc);
+	if (sc->ih_fault_quiet != 0)
+		device_printf(sc->dev, "ih: %u fault lines not shown\n",
+		    sc->ih_fault_quiet);
+	sc->ih_fault_quiet = 0;
 	if (sc->gmc_on) {
 		if (hub_open(sc, true, &h))
 			hub_disable(&h);

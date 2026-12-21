@@ -51,15 +51,19 @@ hq_wb(const struct rdna2_hq *q)
 	return (q->page[HQ_WB]);
 }
 
-/* RLC safe mode (gfx_v10_0_set_safe_mode, GC 10.3): bounded at 100 ms. */
+/*
+ * RLC safe mode (gfx_v10_0_set_safe_mode, GC 10.3): bounded at 100 ms.
+ * The exit is waited for too (amdgpu's unset_safe_mode does not): until
+ * the RLC has taken the message it can still write GRBM_GFX_CNTL, and a
+ * queue programmed right after another queue's reset read back all zero
+ * with the select gone to 0 (two clients at once, 2026-12-21).
+ */
 static int
 rlc_safe_mode(struct rdna2_softc *sc, bool on)
 {
 	int us;
 
 	gc1_w(sc, RLC_SAFE_MODE, on ? 0x3 : 0x1);	/* CMD | MESSAGE */
-	if (!on)
-		return (0);
 	for (us = 0; us < 100000; us++) {
 		if ((gc1_r(sc, RLC_SAFE_MODE) & 1) == 0)
 			return (0);
@@ -86,6 +90,21 @@ hqd_dequeue(struct rdna2_softc *sc, uint32_t how)
 	}
 	gc_w(sc, CP_HQD_DEQUEUE_REQUEST, 0);
 	return (us == 100000 ? ETIMEDOUT : 0);
+}
+
+/*
+ * The slot's HQD would not go inactive: no queue gets it again until the
+ * mode-2 reset at detach (rdna2_fe_q_new skips sc->hq_bad). hq_mtx held.
+ */
+static void
+hq_mark_bad(struct rdna2_softc *sc, struct rdna2_hq *q, const char *why)
+{
+	u_int slot = q->pipe + q->queue * RDNA2_HQ_PIPES;
+
+	sc->hq_bad |= 1u << slot;
+	device_printf(sc->dev, "hq: pipe %u queue %u %s; its slot is out of "
+	    "use until the reset at detach (%u slots out)\n", q->pipe,
+	    q->queue, why, (u_int)bitcount32(sc->hq_bad));
 }
 
 /* The MEC runs (gfx_v10_0_cp_compute_enable) once a queue exists. */
@@ -122,7 +141,7 @@ rdna2_mec_disable(struct rdna2_softc *sc)
 
 /* gfx_v10_0_kiq_init_register, the MQD's values inline, ring empty. */
 static int
-hq_program(struct rdna2_softc *sc, struct rdna2_hq *q)
+hq_program_once(struct rdna2_softc *sc, struct rdna2_hq *q)
 {
 	volatile uint32_t *wb = hq_wb(q);
 	uint64_t ring = hq_gart(q, HQ_RING), eop = hq_gart(q, HQ_EOP);
@@ -138,7 +157,15 @@ hq_program(struct rdna2_softc *sc, struct rdna2_hq *q)
 	wmb();
 
 	grbm_select(sc, HQ_ME, q->pipe, q->queue, 0);
-	err = hqd_dequeue(sc, DEQUEUE_DRAIN);
+	/*
+	 * Never program an HQD that is still active: on the R9700 a write
+	 * pointer posted to a live HQD wedged CPF until a reset.
+	 */
+	if ((err = hqd_dequeue(sc, DEQUEUE_DRAIN)) != 0) {
+		grbm_select(sc, 0, 0, 0, 0);
+		hq_mark_bad(sc, q, "would not drain before programming");
+		return (err);
+	}
 	gc_w(sc, CP_HQD_PQ_RPTR, 0);
 	gc_w(sc, CP_HQD_PQ_DOORBELL_CONTROL, 0);
 	gc_w(sc, CP_HQD_EOP_BASE_ADDR, (uint32_t)(eop >> 8));
@@ -186,12 +213,46 @@ hq_program(struct rdna2_softc *sc, struct rdna2_hq *q)
 	gc_w(sc, CP_HQD_EOP_RPTR, EOP_RPTR_INIT_FETCHER);
 	gc_w(sc, CP_HQD_ACTIVE, 1);
 	v = gc_r(sc, CP_HQD_ACTIVE);
+	if ((v & 1) == 0) {
+		uint32_t dq = gc_r(sc, CP_HQD_DEQUEUE_REQUEST),
+		    st = gc_r(sc, CP_HQD_HQ_STATUS0), er = gc_r(sc, CP_HQD_ERROR),
+		    ds = gc_r(sc, CP_HQD_DEQUEUE_STATUS),
+		    pc = gc_r(sc, CP_HQD_PQ_CONTROL),
+		    sr = gc_r(sc, SPI_COMPUTE_QUEUE_RESET),
+		    gs = gc_r(sc, GRBM_GFX_CNTL);
+
+		DELAY(10);
+		device_printf(sc->dev, "hq: pipe %u queue %u: ACTIVE read 0 "
+		    "after programming (again %#x); DEQUEUE_REQUEST %#x "
+		    "HQ_STATUS0 %#x ERROR %#x DEQUEUE_STATUS %#x PQ_CONTROL "
+		    "%#x SPI_COMPUTE_QUEUE_RESET %#x GRBM_GFX_CNTL %#x\n",
+		    q->pipe, q->queue, gc_r(sc, CP_HQD_ACTIVE), dq, st, er, ds,
+		    pc, sr, gs);
+	}
 	grbm_select(sc, 0, 0, 0, 0);
 	/* gfx_v10_0_set_compute_eop_interrupt_state(1, pipe, enable). */
 	gc_w(sc, CP_ME1_PIPE0_INT_CNTL + q->pipe,
 	    gc_r(sc, CP_ME1_PIPE0_INT_CNTL + q->pipe) | TIME_STAMP_INT_ENABLE);
-	if (err == 0 && (v & 1) == 0)
+	if ((v & 1) == 0)
 		err = EIO;
+	return (err);
+}
+
+/* hq_program_once, again after 1 ms if the HQD did not take ACTIVE. */
+static int
+hq_program(struct rdna2_softc *sc, struct rdna2_hq *q)
+{
+	int err, tries;
+
+	for (tries = 1; ; tries++) {
+		err = hq_program_once(sc, q);
+		if (err != EIO || tries == 3)
+			break;
+		DELAY(1000);
+	}
+	if (tries > 1)
+		device_printf(sc->dev, "hq: pipe %u queue %u: programmed in "
+		    "%d tries (%d)\n", q->pipe, q->queue, tries, err);
 	return (err);
 }
 
@@ -335,6 +396,8 @@ rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
 	err2 = hqd_dequeue(sc, DEQUEUE_RESET_WAVES);
 	grbm_select(sc, 0, 0, 0, 0);
 	(void)rlc_safe_mode(sc, false);
+	if (err2 != 0)
+		hq_mark_bad(sc, q, "would not reset");
 	if (err == 0)
 		err = err2;
 	if (err == 0) {
@@ -351,16 +414,27 @@ rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
 void
 rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 {
+	int err = 0;
+
 	if (!q->live)
 		return;
 	mtx_lock(&sc->hq_mtx);
 	grbm_select(sc, HQ_ME, q->pipe, q->queue, 0);
 	if (hqd_dequeue(sc, DEQUEUE_DRAIN) != 0) {
 		(void)rlc_safe_mode(sc, true);
-		(void)hqd_dequeue(sc, DEQUEUE_RESET_WAVES);
+		err = hqd_dequeue(sc, DEQUEUE_RESET_WAVES);
 		(void)rlc_safe_mode(sc, false);
+		device_printf(sc->dev, "hq: pipe %u queue %u stop: drain timed "
+		    "out, waves reset (%d)\n", q->pipe, q->queue, err);
+	}
+	if ((sc->inject & RDNA2_INJECT_HQD_STUCK) != 0) {
+		sc->inject &= ~RDNA2_INJECT_HQD_STUCK;
+		device_printf(sc->dev, "hq: inject: this stop fails\n");
+		err = ETIMEDOUT;
 	}
 	grbm_select(sc, 0, 0, 0, 0);
+	if (err != 0)
+		hq_mark_bad(sc, q, "would not stop");
 	mtx_unlock(&sc->hq_mtx);
 	q->live = false;
 }

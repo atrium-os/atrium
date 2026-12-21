@@ -311,6 +311,8 @@ rdna2_detach(device_t dev)
 		mtx_destroy(&sc->ih_mtx);
 	if (mtx_initialized(&sc->hq_mtx))
 		mtx_destroy(&sc->hq_mtx);
+	if (mtx_initialized(&sc->inv_mtx))
+		mtx_destroy(&sc->inv_mtx);
 	return (0);
 }
 
@@ -323,6 +325,8 @@ rdna2_attach(device_t dev)
 	mtx_init(&sc->ind_mtx, "rdna2 indirect", NULL, MTX_DEF);
 	mtx_init(&sc->ih_mtx, "rdna2 ih", NULL, MTX_DEF);
 	mtx_init(&sc->hq_mtx, "rdna2 hq", NULL, MTX_DEF);
+	mtx_init(&sc->inv_mtx, "rdna2 inv", NULL, MTX_DEF);
+	TUNABLE_INT_FETCH("hw.atrium_rdna2.inject", &sc->inject);
 	sc->regs_rid = PCIR_BAR(5);
 	sc->regs = bus_alloc_resource_any(dev, SYS_RES_MEMORY, &sc->regs_rid,
 	    RF_ACTIVE);
