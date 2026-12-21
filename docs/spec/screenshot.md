@@ -399,3 +399,8 @@ with `launch::installed_by_system`: a system-policy grant whose
 mismatched says no). Test case: a Screenshot the installer didn't put
 there gets nothing.
 
+`scripts/screenshot-bundle.sh` (in the guest) installs the bundle, grants
+it `--system`, and fails unless the system policy's grant carries the
+installed manifest's hash; the Screenshot VM run starts with it. With
+that the reviewer has nothing open on S0 to S3 (the VM run aside).
+
