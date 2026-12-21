@@ -101,17 +101,33 @@ excluded surfaces as the screen does. Protected video stays black there
 ## 4. The app
 
 - `atrium.toml`: `graphics = "fresco"`, `network = "none"`,
-  `clipboard = true`, `embeds = ["picker"]`, `screen-capture = true`,
-  `[[opens]] types = ["image/x-atrium-bgra"]`, memory 640M (a 128 MiB
-  capture, its PNG, and the preview tiles).
-- Checks a capture before use: `w × h ≤ 2^25`, `stride ≥ 4w`, the memfd
-  is sealed and as long as `stride × h`; anything else is refused.
-- PNG encoding with the `png` crate (MIT/Apache-2.0), in the app.
-- Copy offers `image/png` to Tabula (one format of at most 16 MiB; past
-  that, Copy is greyed with "Too large to copy").
-- Look: `atrium-chrome` HeaderBar (AppMark `CAMERA`), the picture through
-  the Image viewer's tiled view, Save as the one accent button, StatusBar
-  with the size in pixels.
+  `clipboard = true`, `embeds = ["picker"]`, `screen-capture = true`
+  (portcullisd delivers a picture only to an app whose manifest holds it),
+  memory 640M. No `[[opens]]`: no app declares `image/x-atrium-bgra`,
+  since only forum-wm hands it over and portcullisd routes it by app id.
+- Checks a picture before use: the type is exactly
+  `image/x-atrium-bgra; width=W; height=H` (decimal, no other parameter),
+  `w × h ≤ 2^25`, the memfd is sealed against write, grow and shrink, and
+  is exactly `4 × w × h` bytes; anything else is refused with words in
+  the window. Rows are packed (Forum sends no stride).
+- PNG encoding with the `png` crate (MIT/Apache-2.0), in the app, on the
+  document-channel thread so the window never waits on it. Pixels are
+  made opaque.
+- Keeps the last 4 pictures (at most 2^26 pixels in all), newest shown;
+  previous and next in the header and on the arrow keys.
+- Copy offers `image/png` to Tabula, inside the press or Ctrl+C (one
+  format of at most 16 MiB; past that, Copy is greyed with "Too large to
+  copy").
+- Save (Ctrl+S) opens the system picker with
+  `Screenshot YYYY-MM-DD at HH.MM.SS.png`; the answer's descriptor is
+  written over from its start. The picker's answers are matched to the
+  open Save as in Text Editor: a second descriptor for one Save is closed.
+- Look: `atrium-chrome` HeaderBar (AppMark `CAMERA`, Copy and previous
+  and next as quick actions, Save… as the one accent), the picture fitted
+  in the window from a preview of at most 2048 px drawn in tiles of at
+  most 1024 px, StatusBar with the size in pixels, the PNG's size and the
+  last word (saved, copied, refused), and "n of m". With no picture:
+  "Press Print Screen to take a screenshot."
 
 ## 5. Not in this step
 
@@ -137,7 +153,7 @@ and path.
 | S1 | frescod `OP_CAPTURE`: Forum uid only, sealed memfd, bounds, protected and excluded surfaces | headless frescod test: a non-Forum peer gets `EPERM`; a protected layer and an excluded sheet come out black and grey; a 2^25 + 1 pixel ask is refused |
 | S0 | the `screen-capture` capability and forum-wm's `forum-capture/` socket, the app named by the registry, one ask at a time, quiet after two Cancels (built, §10) | host tests: the grant mounts the socket read-only and nothing else does; a person may grant it; the asking rules. VM: an app without the grant can't reach the socket; an unregistered peer is refused |
 | S2 | forum-wm: chords, overlay, `Intent::Capture`, portcullisd `DeliverToApp`, log | VM: Print Screen with no Screenshot running starts it; an app without `screen_capture` is refused; an app that asks gets nothing without the press; a press within 500 ms or without moving onto Take does nothing; an injected Print Screen is ignored; a third ask after two Cancels isn't shown; only forum-wm's uid may `DeliverToApp` |
-| S3 | Screenshot app: checks, PNG, Copy, Save, history | host tests on a synthetic memfd (bad stride, unsealed, too big); VM screenshot |
+| S3 | Screenshot app: checks, PNG, Copy, Save, history (built, §10) | host tests on a synthetic memfd (wrong length, unsealed, too big); VM screenshot |
 | S4 | `screenshot` command through portcullisd | VM: the overlay comes up for the terminal's request; the PNG matches the window's |
 
 ## 8. Questions for Shankar
@@ -339,3 +355,18 @@ app). Toasts in the person's own pictures: Praeco's toasts carry no
 persona yet, so a toast about a Work app can show in a Personal picture
 taken by the person. That is stated here as a known gap until Praeco tags
 each toast with its persona; app pictures never show toasts.
+
+### S3: the Screenshot app (2026-12-22)
+
+`atrium-screenshot/` (`org.atrium.screenshot`), as §4. `lib.rs` holds the
+checks (`parse_type`, `read_capture`, `take_in`), the PNG, the preview
+tiles, the kept pictures (`Shots`) and the picker routing; `ui.rs` the
+window; the binary the document channel (one picture waits at a time),
+the picker and Tabula. 10 host tests: the type parser's refusals, a
+sealed memfd of the right size read and an unsealed, longer or shorter
+one refused (fails with the seal check removed), the PNG round trip, the
+preview's fit and tiles, four kept, the picker's answer spent once, and
+the window headless (fitted tiles, refusals in words, Copy and Save of
+the shown picture's PNG, a PNG over 16 MiB not copied). Type-checked for
+`aarch64-unknown-freebsd`; licence audit clean. Not yet run on frescod.
+
