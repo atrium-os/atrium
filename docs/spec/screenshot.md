@@ -254,3 +254,15 @@ the other holders of the WM socket are refused too.
   `compose::tests::alone*` (2). frescod type-checks for
   aarch64-unknown-freebsd; the headless frescod check in §7 is owed with
   the VM runs.
+
+S1 review (2026-12-21, docs/reviews/2026-12-21-screenshot-s1-review.md, no
+High), all taken in:
+
+| Finding | Change |
+|---|---|
+| M1 a window's picture kept every slot and pop-up hanging from it, a Limen picker's included | `capture::Family { keep, foreign }`: only windows of the same client connection or the same known uid are composed; what another client drew in a slot or hosted pop-up is grey. Test `a_picker_in_a_window_s_slot_is_not_the_window_s` |
+| L1 the window-to-layer list was zipped from two filtered lists | `Surfaces::layers` returns `(id, Layer)` in one pass; the partial-compose path uses it too (it had the same zip) |
+| L2 the reader waits up to 1 s per picture | forum-wm asks for pictures on a WM connection of its own (S2), so its other requests never wait behind one |
+| L3 a whole-frame copy per picture | `Backend::read_region` reads only the rect on the compute renderer (Vulkan still reads the frame, then cuts it) |
+| L4 pop-ups past the window's edge | a window's picture is its own rect; what reaches past it is cut there (stated on `cover_alone`) |
+| gate left busy by a panic | a drop guard ends the picture however `ask` returns |

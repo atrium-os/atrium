@@ -157,31 +157,72 @@ pub fn hangs_from(id: u32, root: u32, of: &dyn Fn(u32) -> Option<(bool, Option<u
     false
 }
 
-/// The windows that make up window `root`'s own picture: it and what hangs
-/// from it.
-pub fn family(comp: &crate::window::Compositor, root: u32) -> std::collections::HashSet<u32> {
-    let of = |id: u32| -> Option<(bool, Option<u32>)> {
+/// One window as a window's own picture sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Member {
+    /// The window it hangs from (a pop-up's or slot's parent).
+    pub parent: Option<u32>,
+    /// Its client connection and that client's uid (0: unknown).
+    pub owner: (u32, u32),
+}
+
+/// What window `root`'s own picture is made of.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Family {
+    /// Composed: `root` and what hangs from it that its own app drew.
+    pub keep: std::collections::HashSet<u32>,
+    /// Grey: what hangs from it that another client drew (a Limen picker
+    /// or viewer in a slot, a pop-up hosted for another app). The host
+    /// never sees an embed's pixels, so neither does its picture.
+    pub foreign: std::collections::HashSet<u32>,
+}
+
+/// Whether two owners are one app instance: one connection, or one known
+/// uid. An unknown uid matches only its own connection.
+fn same_owner(a: (u32, u32), b: (u32, u32)) -> bool {
+    a.0 == b.0 || (a.1 != 0 && a.1 == b.1)
+}
+
+/// [`Family`] of `root` among `ids`.
+pub fn family_of(root: u32, ids: impl Iterator<Item = u32>, of: &dyn Fn(u32) -> Option<Member>) -> Family {
+    let mut f = Family::default();
+    let Some(r) = of(root) else { return f };
+    let walk = |id: u32| of(id).map(|m| (false, m.parent));
+    for id in ids.filter(|&id| hangs_from(id, root, &walk)) {
+        match of(id) {
+            Some(m) if same_owner(m.owner, r.owner) => f.keep.insert(id),
+            _ => f.foreign.insert(id),
+        };
+    }
+    f.keep.insert(root);
+    f
+}
+
+/// [`Family`] of window `root` as the compositor has it now.
+pub fn family(comp: &crate::window::Compositor, root: u32) -> Family {
+    let of = |id: u32| -> Option<Member> {
         let w = comp.windows.get(&u16::try_from(id).ok()?)?;
         let parent = w.popup.map(|p| p.parent).or(w.slot.map(|s| s.parent));
-        Some((w.capture_excluded, parent.map(u32::from)))
+        Some(Member { parent: parent.map(u32::from), owner: (w.owner as u32, w.owner_uid) })
     };
-    comp.windows.keys().map(|&k| u32::from(k)).filter(|&id| hangs_from(id, root, &of)).collect()
+    family_of(root, comp.windows.keys().map(|&k| u32::from(k)), &of)
 }
 
 /// A surface picture composed alone (`px`, BGRA, of screen rect `r`) with
-/// what must never be in it painted over: its excluded members grey and
-/// the protected video of its members black. `protected` is (window,
-/// screen rect).
-pub fn cover_alone(px: Vec<u8>, r: [i32; 4], layers: &[Layer], family: &std::collections::HashSet<u32>, protected: &[(u32, [i32; 4])]) -> Result<Picture, Refused> {
+/// what must never be in it painted over: another client's windows that
+/// hang from it grey, its own excluded members grey, and the protected
+/// video of its members black. `protected` is (window, screen rect). The
+/// picture is the window's own rect: a pop-up past its edge is cut there.
+pub fn cover_alone(px: Vec<u8>, r: [i32; 4], layers: &[Layer], family: &Family, protected: &[(u32, [i32; 4])]) -> Result<Picture, Refused> {
     let (w, h) = ((r[2] - r[0]).max(0) as u32, (r[3] - r[1]).max(0) as u32);
     if px.len() != w as usize * h as usize * 4 {
         return Err(Refused::Failed("the composed picture is not its rect's size".into()));
     }
     let mut pic = Picture { width: w, height: h, px };
-    for l in layers.iter().filter(|l| l.excluded && family.contains(&l.id)) {
+    for l in layers.iter().filter(|l| family.foreign.contains(&l.id) || (l.excluded && family.keep.contains(&l.id))) {
         paint(&mut pic, r, l.rect, HIDDEN);
     }
-    for (_, p) in protected.iter().filter(|(win, _)| family.contains(win)) {
+    for (_, p) in protected.iter().filter(|(win, _)| family.keep.contains(win)) {
         paint(&mut pic, r, *p, BLACK);
     }
     Ok(pic)
@@ -204,7 +245,17 @@ pub fn cut(frame: &Frame<'_>, what: What, layers: &[Layer], protected: &[[i32; 4
         let row = y * frame.stride + r[0] as usize * 4;
         px.extend_from_slice(&frame.px[row..row + w * 4]);
     }
-    let mut pic = Picture { width: w as u32, height: h as u32, px };
+    cover_screen(px, r, layers, protected)
+}
+
+/// Screen rect `r` as read from the frame (`px`, BGRA rows `width * 4`
+/// apart) with excluded surfaces grey and `protected` rects black.
+pub fn cover_screen(px: Vec<u8>, r: [i32; 4], layers: &[Layer], protected: &[[i32; 4]]) -> Result<Picture, Refused> {
+    let (w, h) = ((r[2] - r[0]).max(0) as u32, (r[3] - r[1]).max(0) as u32);
+    if px.len() != w as usize * h as usize * 4 {
+        return Err(Refused::Failed("the frame read is not its rect's size".into()));
+    }
+    let mut pic = Picture { width: w, height: h, px };
     for l in layers.iter().filter(|l| l.excluded) {
         paint(&mut pic, r, l.rect, HIDDEN);
     }
@@ -416,14 +467,47 @@ mod tests {
             Layer { id: 2, rect: [0, 0, 4, 2], excluded: false },
             Layer { id: 3, rect: [0, 0, 1, 1], excluded: true },
             Layer { id: 5, rect: [3, 0, 4, 1], excluded: true },
+            Layer { id: 6, rect: [2, 0, 3, 1], excluded: false },
         ];
-        let fam: std::collections::HashSet<u32> = [2, 3].into();
+        let fam = Family { keep: [2, 3].into(), foreign: [6].into() };
         let p = cover_alone(vec![9; 32], r, &layers, &fam, &[(2, [1, 1, 2, 2]), (5, [3, 1, 4, 2])]).unwrap();
         assert_eq!(at(&p, 0, 0), HIDDEN, "its own excluded pop-up is grey");
+        assert_eq!(at(&p, 2, 0), HIDDEN, "another client's slot in it is grey");
         assert_eq!(at(&p, 1, 1), BLACK, "its own protected video is black");
         assert_eq!(at(&p, 3, 0), [9; 4], "another app's marks don't reach it");
         assert_eq!(at(&p, 3, 1), [9; 4]);
         assert!(cover_alone(vec![0; 3], r, &layers, &fam, &[]).is_err());
+    }
+
+    #[test]
+    fn a_picker_in_a_window_s_slot_is_not_the_window_s() {
+        // 2 is the app's window (client 1, uid 50010); 3 its own pop-up;
+        // 4 a Limen picker bound in its slot (client 7, uid 65022); 8 a
+        // pop-up of the picker; 9 a pop-up hosted for another app (client 5,
+        // uid 50020); 10 a second connection of the same app instance.
+        let of = |id: u32| {
+            let m = |parent, owner| Some(Member { parent, owner });
+            match id {
+                2 => m(None, (1, 50010)),
+                3 => m(Some(2), (1, 50010)),
+                4 => m(Some(2), (7, 65022)),
+                8 => m(Some(4), (7, 65022)),
+                9 => m(Some(3), (5, 50020)),
+                10 => m(Some(2), (4, 50010)),
+                11 => m(None, (1, 50010)),
+                _ => None,
+            }
+        };
+        let f = family_of(2, [2, 3, 4, 8, 9, 10, 11].into_iter(), &of);
+        assert_eq!(f.keep, [2, 3, 10].into());
+        assert_eq!(f.foreign, [4, 8, 9].into(), "the picker, its pop-up and a hosted pop-up are grey");
+        // An unknown uid is one connection only.
+        let of0 = |id: u32| match id {
+            2 => Some(Member { parent: None, owner: (1, 0) }),
+            3 => Some(Member { parent: Some(2), owner: (2, 0) }),
+            _ => None,
+        };
+        assert_eq!(family_of(2, [2, 3].into_iter(), &of0).foreign, [3].into());
     }
 
     #[test]

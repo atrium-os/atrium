@@ -56,15 +56,23 @@ pub fn pending() -> bool {
 /// Take `what` from the next frame. `wake` asks the render loop for one.
 pub fn ask(what: What, wake: &dyn Fn()) -> Result<Picture, Refused> {
     GATE.lock().unwrap_or_else(PoisonError::into_inner).start(Instant::now())?;
+    // Ends the picture however this returns, a panic included.
+    struct Done;
+    impl Drop for Done {
+        fn drop(&mut self) {
+            PENDING.lock().unwrap_or_else(PoisonError::into_inner).take();
+            GATE.lock().unwrap_or_else(PoisonError::into_inner).done();
+        }
+    }
+    let _done = Done;
     let (tx, rx) = sync_channel(1);
     *PENDING.lock().unwrap_or_else(PoisonError::into_inner) = Some(Request { what, reply: tx });
     wake();
     let answer = rx
         .recv_timeout(WAIT)
         .unwrap_or_else(|_| Err(Refused::Failed("the screen did not draw in time".into())));
-    // A request that timed out must not be served to no one later.
-    PENDING.lock().unwrap_or_else(PoisonError::into_inner).take();
-    GATE.lock().unwrap_or_else(PoisonError::into_inner).done();
+    // `_done` takes back a request that timed out, so it isn't served to
+    // no one later.
     answer
 }
 
@@ -90,17 +98,15 @@ fn take(renderer: &Backend<'_>, comp: &Mutex<Compositor>, width: u32, height: u3
         Some(family) => {
             let r = capture::region(what, width, height, &layers)?;
             let video_of: HashMap<u32, u32> = shown.video_of.iter().copied().collect();
-            let keep = |id: u32| family.contains(&id) || video_of.get(&id).is_some_and(|w| family.contains(w));
+            let keep = |id: u32| family.keep.contains(&id) || video_of.get(&id).is_some_and(|w| family.keep.contains(w));
             let px = renderer.alone(r, &keep).map_err(failed)?;
             capture::cover_alone(px, r, &layers, &family, &shown.protected)
         }
         None => {
-            let stride = width as usize * 4;
-            let mut px = vec![0u8; stride * height as usize];
-            renderer.read_pixels(&mut px).map_err(failed)?;
-            let frame = capture::Frame { px: &px, width, height, stride };
+            let r = capture::region(what, width, height, &layers)?;
+            let px = renderer.read_region(r, width, height).map_err(failed)?;
             let protected: Vec<[i32; 4]> = shown.protected.iter().map(|(_, r)| *r).collect();
-            capture::cut(&frame, what, &layers, &protected)
+            capture::cover_screen(px, r, &layers, &protected)
         }
     }
 }
