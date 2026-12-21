@@ -12,8 +12,16 @@
  * smu_v13_0_5_ppsmc.h's.
  */
 #include "rdna2.h"
+#include "rdna2_gc.h"
 
 #define PPSMC_MSG_GfxDeviceDriverReset	10
+#define PPSMC_MSG_SetDriverDramAddrHigh	11
+#define PPSMC_MSG_SetDriverDramAddrLow	12
+#define PPSMC_MSG_TransferTableSmu2Dram	13
+#define TABLE_SMU_METRICS		7
+/* Carve-out bytes for the SMU's driver table (PSP 64-66 MiB, GART 80-81). */
+#define SMU_TABLE_OFF			(96u << 20)
+#define SMU_TABLE_SIZE			PAGE_SIZE
 #define PPSMC_MODE2_RESET		2
 #define PPSMC_RESULT_OK			1
 #define SMU_WAIT_MS			3000
@@ -101,8 +109,10 @@ rdna2_gfx_reset(struct rdna2_softc *sc, const char *why)
 	uint32_t resp, cntl = 0, boot = 0;
 	int err;
 
+	sx_xlock(&sc->smu_sx);
 	err = rdna2_smu_msg(sc, PPSMC_MSG_GfxDeviceDriverReset,
 	    PPSMC_MODE2_RESET, &resp);
+	sx_xunlock(&sc->smu_sx);
 	if (err == 0 && resp != PPSMC_RESULT_OK)
 		err = EIO;
 	if (rdna2_reg(&sc->ip.gc, 1, GC103_RLC_CNTL, &cntl_b))
@@ -118,4 +128,50 @@ rdna2_gfx_reset(struct rdna2_softc *sc, const char *why)
 			err = EBUSY;	/* the reset did not reach GC */
 	}
 	return (err);
+}
+
+/*
+ * One sample of the SMU's metrics table (smu13_driver_if_v13_0_5.h
+ * SmuMetrics_t, driver interface 5: 18 little-endian u16s), sent by the
+ * SMU into the carve-out at SMU_TABLE_OFF and read through BAR0. Only
+ * reads: nothing here changes a clock or a power state.
+ */
+int
+rdna2_smu_metrics(struct rdna2_softc *sc, const char *label)
+{
+	uint64_t mc = sc->fb_mc + SMU_TABLE_OFF;
+	uint16_t m[18];
+	uint32_t resp, grbm, cpc;
+	u_int i;
+	int err;
+
+	if (sc->vram == NULL || sc->fb_mc == 0 ||
+	    rman_get_size(sc->vram) < SMU_TABLE_OFF + SMU_TABLE_SIZE)
+		return (ENXIO);
+	sx_xlock(&sc->smu_sx);
+	bus_set_region_4(sc->vram, SMU_TABLE_OFF, 0, SMU_TABLE_SIZE / 4);
+	if ((err = rdna2_smu_msg(sc, PPSMC_MSG_SetDriverDramAddrHigh,
+	    (uint32_t)(mc >> 32), &resp)) != 0 || resp != PPSMC_RESULT_OK ||
+	    (err = rdna2_smu_msg(sc, PPSMC_MSG_SetDriverDramAddrLow,
+	    (uint32_t)mc, &resp)) != 0 || resp != PPSMC_RESULT_OK ||
+	    (err = rdna2_smu_msg(sc, PPSMC_MSG_TransferTableSmu2Dram,
+	    TABLE_SMU_METRICS, &resp)) != 0 || resp != PPSMC_RESULT_OK) {
+		sx_xunlock(&sc->smu_sx);
+		device_printf(sc->dev, "smu: metrics (%s): refused (%d, "
+		    "response %#x)\n", label, err, resp);
+		return (err != 0 ? err : EIO);
+	}
+	for (i = 0; i < nitems(m); i++)
+		m[i] = le16toh(bus_read_2(sc->vram, SMU_TABLE_OFF + 2 * i));
+	sx_xunlock(&sc->smu_sx);
+	/* GC is never in GFXOFF here (nothing allows it), so GC reads. */
+	grbm = sc->gfx_loaded ? gc_r(sc, GRBM_STATUS) : 0;
+	cpc = sc->gfx_loaded ? gc_r(sc, CP_CPC_BUSY_STAT) : 0;
+	device_printf(sc->dev, "smu: metrics (%s): gfx %u MHz busy %u.%02u%%, "
+	    "soc %u MHz, mem %u MHz; VDD %u mV %u mA %u mW, SOC %u mV %u mA "
+	    "%u mW; gfx %u.%02u C, soc %u.%02u C; socket %u mW; throttle "
+	    "%#x; GRBM_STATUS %#x CPC_BUSY %#x\n", label, m[0], m[6] / 100, m[6] % 100,
+	    m[1], m[4], m[8], m[10], m[12], m[9], m[11], m[13], m[14] / 100,
+	    m[14] % 100, m[15] / 100, m[15] % 100, m[17], m[16], grbm, cpc);
+	return (0);
 }

@@ -235,6 +235,7 @@ rdna2_fe_q_submit(struct rdna2_softc *sc, void *q, uint64_t va, u_int dw,
 	uint32_t ib[4];
 
 	rdna2_pkt_ib(ib, va, dw, vmid);
+	((struct rdna2_hq *)q)->vmid = vmid;
 	return (rdna2_hq_submit(sc, q, ib, 4, seq));
 }
 
@@ -315,6 +316,7 @@ fe_tick(void *arg)
 	if (!sc->fe_on)		/* rdna2_fe_stop drains us next */
 		return;
 	(void)rdna2_ih_drain(sc, NULL);	/* catches an interrupt lost */
+	rdna2_hq_idle(sc);
 	taskqueue_enqueue(sc->fe_tq, &sc->fe_task);
 	callout_schedule(&sc->fe_callout, hz / 10);
 }

@@ -72,6 +72,29 @@ rlc_safe_mode(struct rdna2_softc *sc, bool on)
 	return (ETIMEDOUT);
 }
 
+/*
+ * Kill every wave of the queue's VM, in RLC safe mode with hq_mtx held
+ * (amdgpu's gfx_v10 SQ_CMD kill, as RDNA4's amd_gfx12_sq_kill_vmid).
+ * Dequeuing the HQD with DEQUEUE_RESET_WAVES alone stops the CP fetching
+ * but left a spinning shader's waves running: GFX stayed at 2200 MHz and
+ * 100% busy until the reset at detach (SMU metrics, 2026-12-21). It
+ * kills other queues' waves in the same VM too; their work then fails by
+ * the hang check, which is the VM's own doing.
+ */
+static void
+sq_kill_vmid(struct rdna2_softc *sc, u_int vmid)
+{
+	if (vmid == 0 || vmid > 15)
+		return;
+	if ((sc->inject & RDNA2_INJECT_NO_KILL) != 0) {
+		device_printf(sc->dev, "hq: inject: VMID %u's waves left\n",
+		    vmid);
+		return;
+	}
+	gc1_w(sc, GRBM_GFX_INDEX, GRBM_GFX_INDEX_BCAST);
+	gc_w(sc, SQ_CMD, SQ_CMD_KILL_VMID(vmid));
+}
+
 /* The selected HQD goes inactive, bounded at 100 ms. */
 static int
 hqd_dequeue(struct rdna2_softc *sc, uint32_t how)
@@ -116,10 +139,56 @@ rdna2_mec_enable(struct rdna2_softc *sc)
 	/* gfx_v10_0_constants_init: a GRBM read with no answer times out. */
 	gc_w(sc, GRBM_CNTL, (gc_r(sc, GRBM_CNTL) & ~0xffu) | 0xff);
 	gc_w(sc, CP_MEC_CNTL, 0);
-	gc_w(sc, CP_PQ_WPTR_POLL_CNTL, gc_r(sc, CP_PQ_WPTR_POLL_CNTL) |
-	    CP_PQ_WPTR_POLL_EN);
 	sc->mec_on = true;
+	rdna2_wptr_poll(sc, true);
 	DELAY(1000);
+}
+
+/*
+ * The MEC's write-pointer polling, on or off; hq_mtx held. While it is on
+ * the CP never idles: GFX stays at its top clock (2200 MHz), 100% busy,
+ * about 5 C warmer, with no work queued (SMU metrics). So it is on
+ * only while a queue has work outstanding: a submit turns it on, and the
+ * client node's 100 ms tick (rdna2_hq_idle) turns it off once every live
+ * queue's fence has landed and its read pointer has caught up. Doorbells
+ * would make polling unnecessary.
+ */
+void
+rdna2_wptr_poll(struct rdna2_softc *sc, bool on)
+{
+	uint32_t v;
+
+	mtx_assert(&sc->hq_mtx, MA_OWNED);
+	if (!sc->mec_on || on == sc->wptr_poll_on)
+		return;
+	v = gc_r(sc, CP_PQ_WPTR_POLL_CNTL);
+	gc_w(sc, CP_PQ_WPTR_POLL_CNTL, on ? v | CP_PQ_WPTR_POLL_EN :
+	    v & ~CP_PQ_WPTR_POLL_EN);
+	sc->wptr_poll_on = on;
+	if (!on)
+		sc->wptr_poll_offs++;
+}
+
+/* Every live queue idle? Then polling goes off. From the 100 ms tick. */
+void
+rdna2_hq_idle(struct rdna2_softc *sc)
+{
+	struct rdna2_hq *q;
+	u_int i;
+
+	mtx_lock(&sc->hq_mtx);
+	if (sc->wptr_poll_on) {
+		for (i = 0; i < nitems(sc->hq_live); i++) {
+			if ((q = sc->hq_live[i]) == NULL)
+				continue;
+			if (!rdna2_hq_done(q, q->seq) || ((q->wptr -
+			    hq_wb(q)[WB_RPTR / 4]) & (HQ_RING_DW - 1)) != 0)
+				break;
+		}
+		if (i == nitems(sc->hq_live))
+			rdna2_wptr_poll(sc, false);
+	}
+	mtx_unlock(&sc->hq_mtx);
 }
 
 void
@@ -129,8 +198,10 @@ rdna2_mec_disable(struct rdna2_softc *sc)
 
 	if (!sc->mec_on)
 		return;
-	gc_w(sc, CP_PQ_WPTR_POLL_CNTL, gc_r(sc, CP_PQ_WPTR_POLL_CNTL) &
-	    ~CP_PQ_WPTR_POLL_EN);
+	if (sc->wptr_poll_offs != 0)
+		device_printf(sc->dev, "hq: write-pointer polling was off "
+		    "while idle %u times\n", sc->wptr_poll_offs);
+	rdna2_wptr_poll(sc, false);
 	for (p = 0; p < 4; p++)
 		gc_w(sc, CP_ME1_PIPE0_INT_CNTL + p,
 		    gc_r(sc, CP_ME1_PIPE0_INT_CNTL + p) &
@@ -301,9 +372,11 @@ rdna2_hq_create(struct rdna2_softc *sc, struct rdna2_hq *q, u_int pipe,
 	mtx_lock(&sc->hq_mtx);
 	rdna2_mec_enable(sc);
 	err = hq_program(sc, q);
-	mtx_unlock(&sc->hq_mtx);
-	if (err == 0)
+	if (err == 0) {
 		q->live = true;
+		sc->hq_live[q->slot] = q;
+	}
+	mtx_unlock(&sc->hq_mtx);
 	return (err);
 }
 
@@ -326,6 +399,8 @@ rdna2_hq_submit(struct rdna2_softc *sc, struct rdna2_hq *q,
 	used = (q->wptr - wb[WB_RPTR / 4]) & (HQ_RING_DW - 1);
 	if (n > HQ_RING_DW / 2 || used + n + nitems(f) >= HQ_RING_DW)
 		return (ENOSPC);
+	/* hq_mtx: rdna2_hq_idle sees wptr, seq and polling agree. */
+	mtx_lock(&sc->hq_mtx);
 	for (i = 0; i < n; i++)
 		ring[(q->wptr + i) & (HQ_RING_DW - 1)] = dw[i];
 	q->seq++;
@@ -344,6 +419,8 @@ rdna2_hq_submit(struct rdna2_softc *sc, struct rdna2_hq *q,
 	/* The MEC polls this (gfx_v10_0_ring_set_wptr_compute, no doorbell). */
 	wb[WB_WPTR / 4 + 1] = 0;
 	wb[WB_WPTR / 4] = q->wptr;
+	rdna2_wptr_poll(sc, true);
+	mtx_unlock(&sc->hq_mtx);
 	*seq = q->seq;
 	return (0);
 }
@@ -392,6 +469,7 @@ rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
 		return (ENXIO);
 	mtx_lock(&sc->hq_mtx);
 	err = rlc_safe_mode(sc, true);
+	sq_kill_vmid(sc, q->vmid);
 	grbm_select(sc, HQ_ME, q->pipe, q->queue, 0);
 	err2 = hqd_dequeue(sc, DEQUEUE_RESET_WAVES);
 	grbm_select(sc, 0, 0, 0, 0);
@@ -422,6 +500,9 @@ rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 	grbm_select(sc, HQ_ME, q->pipe, q->queue, 0);
 	if (hqd_dequeue(sc, DEQUEUE_DRAIN) != 0) {
 		(void)rlc_safe_mode(sc, true);
+		grbm_select(sc, 0, 0, 0, 0);
+		sq_kill_vmid(sc, q->vmid);
+		grbm_select(sc, HQ_ME, q->pipe, q->queue, 0);
 		err = hqd_dequeue(sc, DEQUEUE_RESET_WAVES);
 		(void)rlc_safe_mode(sc, false);
 		device_printf(sc->dev, "hq: pipe %u queue %u stop: drain timed "
@@ -435,8 +516,10 @@ rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 	grbm_select(sc, 0, 0, 0, 0);
 	if (err != 0)
 		hq_mark_bad(sc, q, "would not stop");
-	mtx_unlock(&sc->hq_mtx);
+	if (sc->hq_live[q->slot] == q)
+		sc->hq_live[q->slot] = NULL;
 	q->live = false;
+	mtx_unlock(&sc->hq_mtx);
 }
 
 /*

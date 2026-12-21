@@ -30,6 +30,14 @@
 
 #define GRBM_CNTL		0x0da0
 #define GRBM_GFX_CNTL		0x0dc2
+#define GRBM_STATUS		0x0da4
+#define GRBM_STATUS_GUI_ACTIVE	0x80000000
+#define SQ_CMD			0x111b
+/* SQ_CMD: CMD 3 (kill), MODE 1 (broadcast), CHECK_VMID, VM_ID [31:28]. */
+#define SQ_CMD_KILL_VMID(v)	(0x3u | (0x1u << 4) | (1u << 7) | \
+				    ((uint32_t)(v) << 28))
+#define GRBM_GFX_INDEX		0x2200	/* segment 1 */
+#define GRBM_GFX_INDEX_BCAST	0xe0000000u	/* SE, SA, instance */
 #define SH_MEM_BASES		0x10aa
 #define SH_MEM_CONFIG		0x10ad
 #define CP_CPC_STATUS		0x0e24

@@ -1,0 +1,170 @@
+# iGPU idle power, 2026-12-21: SMU 13.0.5 metrics from the driver
+
+## power1
+== psp 1
+atrium_gpu_amd_rdna20: stage 1 PSP level 1: done (0)
+atrium_gpu_amd_rdna20: smu: metrics (end of attach): gfx 600 MHz busy 0.00%, soc 1200 MHz, mem 2400 MHz; VDD 1355 mV 33500 mA 45392 mW, SOC 1015 mV 9750 mA 9896 mW; gfx 39.75 C, soc 42.75 C; socket 66 mW; throttle 0x800
+atrium_gpu_amd_rdna20: smu: metrics (end of attach): gfx 600 MHz busy 0.00%, soc 1200 MHz, mem 2400 MHz; VDD 1355 mV 25000 mA 33875 mW, SOC 1015 mV 9750 mA 9896 mW; gfx 39.50 C, soc 42.50 C; socket 55 mW; throttle 0x800
+atrium_gpu_amd_rdna20: smu: metrics (end of attach): gfx 600 MHz busy 0.00%, soc 1200 MHz, mem 2400 MHz; VDD 1345 mV 30000 mA 40350 mW, SOC 1015 mV 11250 mA 11418 mW; gfx 39.25 C, soc 42.25 C; socket 66 mW; throttle 0x800
+atrium_gpu_amd_rdna20: smu: metrics (end of attach): gfx 600 MHz busy 0.00%, soc 1200 MHz, mem 2400 MHz; VDD 1360 mV 24500 mA 33320 mW, SOC 1015 mV 9875 mA 10023 mW; gfx 39.00 C, soc 42.50 C; socket 54 mW; throttle 0x800
+atrium_gpu_amd_rdna20: smu: metrics (end of attach): gfx 600 MHz busy 0.00%, soc 1200 MHz, mem 2400 MHz; VDD 1360 mV 29500 mA 40120 mW, SOC 1015 mV 11375 mA 11545 mW; gfx 39.25 C, soc 42.25 C; socket 67 mW; throttle 0x800
+unloaded
+== psp 4 gmc 1 client 1
+atrium_gpu_amd_rdna20: stage 1 PSP level 4: done (0)
+atrium_gpu_amd_rdna20: smu: metrics (GC up, no GMC): gfx 600 MHz busy 0.00%, soc 1200 MHz, mem 2400 MHz; VDD 1350 mV 26000 mA 35100 mW, SOC 1015 mV 9750 mA 9896 mW; gfx 39.50 C, soc 43.00 C; socket 56 mW; throttle 0x800
+atrium_gpu_amd_rdna20: smu: metrics (GC up, no GMC): gfx 600 MHz busy 0.00%, soc 1200 MHz, mem 2400 MHz; VDD 1350 mV 24500 mA 33075 mW, SOC 1015 mV 10125 mA 10276 mW; gfx 39.75 C, soc 42.25 C; socket 55 mW; throttle 0x800
+atrium_gpu_amd_rdna20: smu: metrics (GC up, no GMC): gfx 600 MHz busy 0.00%, soc 1200 MHz, mem 2400 MHz; VDD 1355 mV 28500 mA 38617 mW, SOC 1015 mV 9750 mA 9896 mW; gfx 39.50 C, soc 42.00 C; socket 60 mW; throttle 0x800
+atrium_gpu_amd_rdna20: smu: metrics (GC up, no GMC): gfx 600 MHz busy 0.00%, soc 1200 MHz, mem 2400 MHz; VDD 1345 mV 29500 mA 39677 mW, SOC 1015 mV 11250 mA 11418 mW; gfx 39.25 C, soc 42.75 C; socket 66 mW; throttle 0x800
+atrium_gpu_amd_rdna20: smu: metrics (GC up, no GMC): gfx 600 MHz busy 0.00%, soc 1200 MHz, mem 2400 MHz; VDD 1360 mV 24500 mA 33320 mW, SOC 1015 mV 9750 mA 9896 mW; gfx 38.75 C, soc 42.50 C; socket 54 mW; throttle 0x800
+atrium_gpu_amd_rdna20: smu: metrics (end of attach): gfx 600 MHz busy 0.00%, soc 1200 MHz, mem 2400 MHz; VDD 1370 mV 29500 mA 40415 mW, SOC 1015 mV 11500 mA 11672 mW; gfx 38.50 C, soc 42.25 C; socket 67 mW; throttle 0x800
+atrium_gpu_amd_rdna20: smu: metrics (end of attach): gfx 600 MHz busy 0.00%, soc 1200 MHz, mem 2400 MHz; VDD 1360 mV 25500 mA 34680 mW, SOC 1015 mV 9875 mA 10023 mW; gfx 39.00 C, soc 43.25 C; socket 56 mW; throttle 0x800
+atrium_gpu_amd_rdna20: smu: metrics (end of attach): gfx 600 MHz busy 0.00%, soc 1200 MHz, mem 2400 MHz; VDD 1360 mV 25000 mA 34000 mW, SOC 1015 mV 11375 mA 11545 mW; gfx 39.00 C, soc 41.75 C; socket 60 mW; throttle 0x800
+atrium_gpu_amd_rdna20: smu: metrics (end of attach): gfx 600 MHz busy 0.00%, soc 1200 MHz, mem 2400 MHz; VDD 1350 mV 27500 mA 37125 mW, SOC 1015 mV 10750 mA 10911 mW; gfx 39.25 C, soc 41.75 C; socket 59 mW; throttle 0x800
+atrium_gpu_amd_rdna20: smu: metrics (end of attach): gfx 600 MHz busy 0.00%, soc 1200 MHz, mem 2400 MHz; VDD 1345 mV 37000 mA 49765 mW, SOC 1015 mV 11500 mA 11672 mW; gfx 38.50 C, soc 42.25 C; socket 76 mW; throttle 0x800
+unloaded
+
+## power2
+-- idle done
+si_client_test: 27 passed, 0 failed: PASS
+smu: metrics (sysctl): gfx 600 MHz busy 0.00%, VDD 1360 mV 30500 mA 41480 mW, gfx 39.50 C, soc 42.75 C; socket 63 mW; throttle 0x800
+smu: metrics (sysctl): gfx 600 MHz busy 0.00%, VDD 1355 mV 32000 mA 43360 mW, gfx 39.50 C, soc 42.50 C; socket 69 mW; throttle 0x800
+smu: metrics (sysctl): gfx 600 MHz busy 0.00%, VDD 1360 mV 24500 mA 33320 mW, gfx 39.00 C, soc 42.25 C; socket 54 mW; throttle 0x800
+fe: VMID 4 queue lost: its VM faulted; 1 job(s) failed, queue reset (0)
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, VDD 1355 mV 41000 mA 55555 mW, gfx 41.75 C, soc 42.25 C; socket 77 mW; throttle 0x800
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, VDD 1355 mV 32000 mA 43360 mW, gfx 44.50 C, soc 44.50 C; socket 70 mW; throttle 0x800
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, VDD 1350 mV 30500 mA 41175 mW, gfx 44.00 C, soc 44.00 C; socket 64 mW; throttle 0x800
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, VDD 1360 mV 34500 mA 46920 mW, gfx 44.50 C, soc 44.50 C; socket 74 mW; throttle 0x800
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, VDD 1345 mV 30000 mA 40350 mW, gfx 44.75 C, soc 44.75 C; socket 62 mW; throttle 0x800
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, VDD 1345 mV 30000 mA 40350 mW, gfx 44.75 C, soc 44.75 C; socket 61 mW; throttle 0x800
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, VDD 1355 mV 42500 mA 57587 mW, gfx 44.50 C, soc 44.50 C; socket 84 mW; throttle 0x800
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, VDD 1350 mV 29000 mA 39150 mW, gfx 44.75 C, soc 44.75 C; socket 60 mW; throttle 0x800
+fe: VMID 4 queue lost: its oldest work hung; 1 job(s) failed, queue reset (0)
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, VDD 1345 mV 31500 mA 42367 mW, gfx 44.50 C, soc 44.50 C; socket 64 mW; throttle 0x800
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, VDD 1345 mV 30500 mA 41022 mW, gfx 44.50 C, soc 44.50 C; socket 63 mW; throttle 0x800
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, VDD 1345 mV 8464 mA 33994 mW, gfx 44.75 C, soc 44.75 C; socket 123 mW; throttle 0x800
+unloaded
+
+## power3
+== inject 8 (no wave kill)
+-- idle done
+si_client_test: 27 passed, 0 failed: PASS
+smu: metrics (sysctl): gfx 600 MHz busy 0.00%, gfx 37.75 C, soc 41.00 C; socket 26 mW; throttle 0; GRBM_STATUS 0x3028
+smu: metrics (sysctl): gfx 600 MHz busy 0.00%, gfx 37.50 C, soc 39.50 C; GRBM_STATUS 0x3028
+smu: metrics (sysctl): gfx 600 MHz busy 0.00%, gfx 37.75 C, soc 40.75 C; socket 26 mW; throttle 0; GRBM_STATUS 0x3028
+fe: VMID 4 queue lost: its VM faulted; 1 job(s) failed, queue reset (0)
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, gfx 39.75 C, soc 40.25 C; socket 46 mW; throttle 0; GRBM_STATUS 0xa0003028
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, gfx 42.25 C, soc 42.25 C; socket 35 mW; throttle 0; GRBM_STATUS 0xa0003028
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, gfx 42.25 C, soc 42.25 C; socket 42 mW; throttle 0; GRBM_STATUS 0xa0003028
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, gfx 41.75 C, soc 41.75 C; socket 41 mW; throttle 0; GRBM_STATUS 0xa0003028
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, gfx 41.50 C, soc 41.50 C; socket 23 mW; throttle 0; GRBM_STATUS 0xa0003028
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, gfx 41.25 C, soc 41.50 C; socket 34 mW; throttle 0; GRBM_STATUS 0xa0003028
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, gfx 41.75 C, soc 41.75 C; socket 33 mW; throttle 0; GRBM_STATUS 0xa0003028
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, gfx 41.00 C, soc 41.50 C; socket 34 mW; throttle 0; GRBM_STATUS 0xa0003028
+fe: VMID 4 queue lost: its oldest work hung; 1 job(s) failed, queue reset (0)
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, gfx 41.25 C, soc 42.25 C; socket 33 mW; throttle 0; GRBM_STATUS 0xa0003028
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, gfx 41.25 C, soc 41.75 C; socket 34 mW; throttle 0; GRBM_STATUS 0xa0003028
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, gfx 41.50 C, soc 41.50 C; socket 33 mW; throttle 0; GRBM_STATUS 0xa0003028
+unloaded
+== with the kill
+-- idle done
+si_client_test: 27 passed, 0 failed: PASS
+smu: metrics (sysctl): gfx 600 MHz busy 0.00%, gfx 38.00 C, soc 41.50 C; socket 28 mW; throttle 0; GRBM_STATUS 0x3028
+smu: metrics (sysctl): gfx 600 MHz busy 0.00%, gfx 38.00 C, soc 41.00 C; socket 35 mW; throttle 0; GRBM_STATUS 0x3028
+smu: metrics (sysctl): gfx 600 MHz busy 0.00%, gfx 37.25 C, soc 41.00 C; socket 35 mW; throttle 0; GRBM_STATUS 0x3028
+fe: VMID 4 queue lost: its VM faulted; 1 job(s) failed, queue reset (0)
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, gfx 40.50 C, soc 40.75 C; socket 48 mW; throttle 0; GRBM_STATUS 0xa0003028
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, gfx 42.50 C, soc 42.50 C; socket 35 mW; throttle 0; GRBM_STATUS 0xa0003028
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, gfx 42.50 C, soc 42.50 C; socket 34 mW; throttle 0; GRBM_STATUS 0xa0003028
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, gfx 42.25 C, soc 42.25 C; socket 36 mW; throttle 0; GRBM_STATUS 0xa0003028
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, gfx 41.50 C, soc 41.50 C; socket 45 mW; throttle 0; GRBM_STATUS 0xa0003028
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, gfx 40.75 C, soc 40.75 C; socket 23 mW; throttle 0; GRBM_STATUS 0xa0003028
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, gfx 42.00 C, soc 42.00 C; GRBM_STATUS 0xa0003028
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, gfx 42.50 C, soc 42.50 C; socket 49 mW; throttle 0; GRBM_STATUS 0xa0003028
+fe: VMID 4 queue lost: its oldest work hung; 1 job(s) failed, queue reset (0)
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, gfx 42.50 C, soc 42.50 C; socket 37 mW; throttle 0; GRBM_STATUS 0xa0003028
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, gfx 41.50 C, soc 41.50 C; socket 41 mW; throttle 0; GRBM_STATUS 0xa0003028
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, gfx 42.00 C, soc 42.00 C; socket 23 mW; throttle 0; GRBM_STATUS 0xa0003028
+unloaded
+
+## power4
+si_client_test: 27 passed, 0 failed: PASS
+smu: metrics (sysctl): gfx 600 MHz busy 0.00%, gfx 39.00 C, soc 43.25 C; GRBM_STATUS 0x3028 CPC_BUSY 0
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, gfx 44.25 C, soc 44.25 C; GRBM_STATUS 0xa0003028 CPC_BUSY 0
+hq: wptr polling off (CP_PQ_WPTR_POLL_CNTL 0 -> 0)
+smu: metrics (sysctl): gfx 600 MHz busy 0.00%, gfx 39.75 C, soc 42.75 C; GRBM_STATUS 0x3028 CPC_BUSY 0
+smu: metrics (sysctl): gfx 600 MHz busy 0.00%, gfx 39.25 C, soc 42.75 C; GRBM_STATUS 0x3028 CPC_BUSY 0
+smu: metrics (sysctl): gfx 600 MHz busy 0.00%, gfx 39.00 C, soc 43.50 C; GRBM_STATUS 0x3028 CPC_BUSY 0
+hq: wptr polling on (CP_PQ_WPTR_POLL_CNTL 0 -> 0)
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, gfx 44.25 C, soc 44.25 C; GRBM_STATUS 0xa0003028 CPC_BUSY 0
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, gfx 44.75 C, soc 44.75 C; GRBM_STATUS 0xa0003028 CPC_BUSY 0
+unloaded
+
+## power5
+-- idle done
+si_client_test: 27 passed, 0 failed: PASS
+smu: metrics (sysctl): gfx 600 MHz busy 0.00%, gfx 38.25 C, soc 41.00 C; GRBM_STATUS 0x3028 CPC_BUSY 0
+smu: metrics (sysctl): gfx 600 MHz busy 0.00%, gfx 38.25 C, soc 40.75 C; GRBM_STATUS 0x3028 CPC_BUSY 0
+smu: metrics (sysctl): gfx 600 MHz busy 0.00%, gfx 38.00 C, soc 40.00 C; GRBM_STATUS 0x3028 CPC_BUSY 0
+fe: VMID 4 queue lost: its VM faulted; 1 job(s) failed, queue reset (0)
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, gfx 40.00 C, soc 41.00 C; GRBM_STATUS 0xa0003028 CPC_BUSY 0
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, gfx 41.25 C, soc 41.25 C; GRBM_STATUS 0xa0003028 CPC_BUSY 0
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, gfx 41.50 C, soc 42.00 C; GRBM_STATUS 0xa0003028 CPC_BUSY 0
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, gfx 41.75 C, soc 41.75 C; GRBM_STATUS 0xa0003028 CPC_BUSY 0
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, gfx 41.50 C, soc 41.75 C; GRBM_STATUS 0xa0003028 CPC_BUSY 0
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, gfx 41.75 C, soc 42.25 C; GRBM_STATUS 0xa0003028 CPC_BUSY 0
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, gfx 41.50 C, soc 41.75 C; GRBM_STATUS 0xa0003028 CPC_BUSY 0
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, gfx 41.75 C, soc 42.25 C; GRBM_STATUS 0xa0003028 CPC_BUSY 0
+fe: VMID 4 queue lost: its oldest work hung; 1 job(s) failed, queue reset (0)
+smu: metrics (sysctl): gfx 600 MHz busy 0.00%, gfx 38.00 C, soc 40.50 C; GRBM_STATUS 0x3028 CPC_BUSY 0
+smu: metrics (sysctl): gfx 600 MHz busy 0.00%, gfx 38.25 C, soc 40.50 C; GRBM_STATUS 0x3028 CPC_BUSY 0
+smu: metrics (sysctl): gfx 600 MHz busy 0.00%, gfx 37.75 C, soc 40.00 C; GRBM_STATUS 0x3028 CPC_BUSY 0
+atrium_gpu_amd_rdna20: hq: write-pointer polling was off while idle 1 times
+unloaded
+
+## power6
+si_client_test: 27 passed, 0 failed: PASS
+si_client_test: 27 passed, 0 failed: PASS
+si_client_test: 27 passed, 0 failed: PASS
+A exit 0
+B exit 0
+A exit 0
+B exit 0
+A exit 0
+B exit 0
+A exit 0
+B exit 0
+A exit 0
+B exit 0
+A exit 0
+B exit 0
+atrium_gpu_amd_rdna20: SDMA check (stage 7): passed (0)
+atrium_gpu_amd_rdna20: CP check (gmc=6): passed (0)
+atrium_gpu_amd_rdna20: queue check (stage 5b): passed (0)
+   3 frescod exit 1
+   3 RESULT: PASS
+   3 frescod exit 0
+   3 frescod-gpu-check: damage: PASS (0 pixels differ, max 0; gpu N ms)
+   3 frescod-gpu-check: fullscreen: PASS (0 pixels differ, max 0; gpu N ms)
+   3 frescod-gpu-check: moved: PASS (0 pixels differ, max 0; gpu N ms)
+   3 frescod-gpu-check: paths: PASS (0 pixels differ, max 0; gpu N ms)
+   3 frescod-gpu-check: pixels-damage: PASS (0 pixels differ, max 0; gpu N ms)
+   3 frescod-gpu-check: pixels: PASS (0 pixels differ, max 0; gpu N ms)
+   3 frescod-gpu-check: rects: PASS (0 pixels differ, max 0; gpu N ms)
+   3 frescod-gpu-check: stack: PASS (0 pixels differ, max 0; gpu N ms)
+pixels  6 6 6
+pixels-damage  0 0 0
+stack  7 8 8
+damage  0 0 1
+moved  1 1 1
+fullscreen  20 20 21
+rects  6 6 7
+paths  8 8 8
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, gfx 47.25 C, soc 47.25 C; GRBM_STATUS 0xa0003028 CPC_BUSY 0
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, gfx 48.00 C, soc 48.00 C; GRBM_STATUS 0xa0003028 CPC_BUSY 0
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, gfx 48.00 C, soc 48.00 C; GRBM_STATUS 0xa0003028 CPC_BUSY 0
+fe: VMID 4 queue lost: its oldest work hung; 1 job(s) failed, queue reset (0)
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, gfx 47.00 C, soc 47.00 C; GRBM_STATUS 0xa0003028 CPC_BUSY 0
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, gfx 45.25 C, soc 45.25 C; GRBM_STATUS 0xa0003028 CPC_BUSY 0
+smu: metrics (sysctl): gfx 2200 MHz busy 100.00%, gfx 44.00 C, soc 44.00 C; GRBM_STATUS 0xa0003028 CPC_BUSY 0
+atrium_gpu_amd_rdna20: hq: write-pointer polling was off while idle 1 times
+unloaded

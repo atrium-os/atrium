@@ -662,6 +662,45 @@ Still open from the RDNA4 list:
 - recovery while clients are open (mode-2 reset and a re-init under them);
   a wedge now refuses work until detach;
 - reset blame per uid (9e337339);
-- power: GC runs with no clock or power gating, so it cannot idle (rule
-  A3.7 in [gpu-power-management.md](gpu-power-management.md));
+- power: GC now idles at its lowest clock (below), but there is no GFXOFF
+  yet (rule A3.7 in [gpu-power-management.md](gpu-power-management.md));
 - a WITNESS kernel run.
+
+### Idle power (2026-12-21)
+
+GFX power is read from the SMU's metrics table: `rdna2_smu_metrics` sends
+`SetDriverDramAddr{High,Low}` and `TransferTableSmu2Dram(TABLE_SMU_METRICS)`,
+then reads `SmuMetrics_t` (driver interface 5) from the carve-out at
+96 MiB. It only reads. `kenv hw.atrium_rdna2.power=N` takes N samples during
+attach, and `sysctl dev.atrium_gpu_amd_rdna2.0.power_sample=1` takes one at
+any time. One SMU conversation runs at a time (`smu_sx`).
+
+The measurements showed two bugs, each confirmed by turning it on and off:
+- **Write-pointer polling.** With no client queue, GFX idles at 600 MHz,
+  0% busy. From a client's first queue until unload it sat at 2200 MHz,
+  100% busy, about 5 °C warmer (`GRBM_STATUS` 0xa0003028), with nothing
+  queued. The cause is the MEC's write-pointer polling
+  (`CP_PQ_WPTR_POLL_CNTL.EN`): turned off by hand, GFX was idle within 1 s,
+  and turned back on it was busy again. Polling now runs only while a
+  queue has work outstanding. A submit turns it on (under `hq_mtx`). The
+  client node's 100 ms tick (`rdna2_hq_idle`) turns it off once every live
+  queue's fence has landed and its read pointer has caught up. Doorbells
+  would remove the polling altogether.
+- **Waves after a reset.** A reset queue's waves kept running: the HQD
+  dequeue with `DEQUEUE_RESET_WAVES` stops the CP fetching, but the
+  si_client_test hang shader went on spinning and GFX stayed at 2200 MHz.
+  `hq_reset`, and a stop that has to reset, now kill the VM's waves first
+  (`SQ_CMD` kill by VMID, broadcast, in RLC safe mode), as RDNA4's
+  `amd_gfx12_sq_kill_vmid` does. `kenv hw.atrium_rdna2.inject=8` leaves
+  them, as the control.
+
+After si_client_test (27/27) GFX is back at 600 MHz, 0% busy, within a
+second. The busy time is only the work itself and the hang test's 4 s
+spin. With inject=8 it stays at 2200 MHz after the hang test. Two clients
+at once (6 pairs), the SDMA, CP and queue checks, and frescod's GPU check
+(8/8 ×3, the same GPU times as before) still pass. Log:
+[idle-power.txt](../igpu-runs/igpu-20261221T081000Z/idle-power.txt).
+
+Not done: GFXOFF (powering GC down between jobs). On an APU, a GC register
+read while GC is off can hang the machine, so it needs every GC access
+behind a GFXOFF hold first, and the person's go-ahead before it is tried.

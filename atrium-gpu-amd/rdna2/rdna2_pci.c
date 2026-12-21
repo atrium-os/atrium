@@ -18,6 +18,8 @@
  */
 #include "rdna2.h"
 
+#include <sys/sysctl.h>
+
 /* SOC15 fixed offsets, needed before discovery (bytes in BAR5). */
 #define MM_INDEX		0x0
 #define MM_DATA			0x4
@@ -277,6 +279,37 @@ rdna2_report_state(struct rdna2_softc *sc, const char *when)
 	    GC103_RLC_BOOTLOAD_STATUS);
 }
 
+/*
+ * kenv hw.atrium_rdna2.power=N: N metrics samples, 1 s apart (idle power,
+ * measuring whether GC can idle; read-only).
+ */
+static void
+power_samples(struct rdna2_softc *sc, const char *label)
+{
+	int n = 0, i;
+
+	TUNABLE_INT_FETCH("hw.atrium_rdna2.power", &n);
+	for (i = 0; i < MIN(n, 30); i++) {
+		if (i != 0)
+			pause("rdna2pw", hz);
+		if (rdna2_smu_metrics(sc, label) != 0)
+			break;
+	}
+}
+
+/* sysctl dev.atrium_gpu_amd_rdna2.N.power_sample: write 1, one sample. */
+static int
+power_sample_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct rdna2_softc *sc = arg1;
+	int v = 0, err;
+
+	err = sysctl_handle_int(oidp, &v, 0, req);
+	if (err != 0 || req->newptr == NULL || v == 0)
+		return (err);
+	return (rdna2_smu_metrics(sc, "sysctl"));
+}
+
 static int
 rdna2_detach(device_t dev)
 {
@@ -313,6 +346,8 @@ rdna2_detach(device_t dev)
 		mtx_destroy(&sc->hq_mtx);
 	if (mtx_initialized(&sc->inv_mtx))
 		mtx_destroy(&sc->inv_mtx);
+	if (lock_initialized(&sc->smu_sx.lock_object))
+		sx_destroy(&sc->smu_sx);
 	return (0);
 }
 
@@ -326,6 +361,7 @@ rdna2_attach(device_t dev)
 	mtx_init(&sc->ih_mtx, "rdna2 ih", NULL, MTX_DEF);
 	mtx_init(&sc->hq_mtx, "rdna2 hq", NULL, MTX_DEF);
 	mtx_init(&sc->inv_mtx, "rdna2 inv", NULL, MTX_DEF);
+	sx_init(&sc->smu_sx, "rdna2 smu");
 	TUNABLE_INT_FETCH("hw.atrium_rdna2.inject", &sc->inject);
 	sc->regs_rid = PCIR_BAR(5);
 	sc->regs = bus_alloc_resource_any(dev, SYS_RES_MEMORY, &sc->regs_rid,
@@ -356,6 +392,10 @@ rdna2_attach(device_t dev)
 	device_printf(dev, "indirect pair %s\n",
 	    sc->indirect_ok ? "self-checked" : "not available");
 	rdna2_report_state(sc, "pre-driver");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "power_sample", CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_MPSAFE, sc, 0,
+	    power_sample_sysctl, "I", "write 1: one SMU metrics sample");
 
 	/*
 	 * Stage 1 (kenv hw.atrium_rdna2.psp=N): 1 KM ring on the platform PSP
@@ -387,6 +427,7 @@ rdna2_attach(device_t dev)
 				 * alone (stage 5b). hw.atrium_rdna2.sdma=1
 				 * adds the SDMA check (stage 7).
 				 */
+				power_samples(sc, "GC up, no GMC");
 				TUNABLE_INT_FETCH("hw.atrium_rdna2.gmc", &gmc);
 				if (gmc) {
 					err = rdna2_gmc_start(sc);
@@ -426,6 +467,8 @@ rdna2_attach(device_t dev)
 					}
 				}
 			}
+			power_samples(sc, err == 0 ? "end of attach" :
+			    "end of attach, after a failure");
 		} else {
 			device_printf(dev, "stage 1 skeleton attached; no "
 			    "engine started\n");

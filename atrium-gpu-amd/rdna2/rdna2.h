@@ -96,6 +96,9 @@ struct rdna2_softc {
 	struct mtx		hq_mtx;		/* MEC enable, GRBM_GFX_CNTL */
 	bool			mec_on;
 	uint32_t		hq_slots;	/* client queues (rdna2_fe.c) */
+	struct rdna2_hq		*hq_live[RDNA2_HQ_PIPES * RDNA2_HQ_QUEUES];
+	bool			wptr_poll_on;	/* CP_PQ_WPTR_POLL_CNTL.EN */
+	u_int			wptr_poll_offs;	/* turned off while idle */
 	/*
 	 * Each HQD slot's ring, EOP, MQD and writeback pages, made and mapped
 	 * in the slot's GART window on its first use and kept until detach,
@@ -134,6 +137,7 @@ struct rdna2_softc {
 	 * lines are rate-limited so a storm cannot flood the console.
 	 */
 	struct mtx		inv_mtx;	/* the GART invalidation engine */
+	struct sx		smu_sx;		/* one SMU conversation at a time */
 	bool			hub_wedged;	/* a flush timed out: EIO after */
 	uint32_t		hq_bad;		/* fe slots whose HQD is stuck */
 	struct timeval		ih_fault_last;
@@ -147,6 +151,7 @@ struct rdna2_softc {
 #define RDNA2_INJECT_HUB_WEDGE	0x1	/* the first client flush times out */
 #define RDNA2_INJECT_HQD_STUCK	0x2	/* the first queue stop fails */
 #define RDNA2_INJECT_FAULT_QUIET 0x4	/* no fault lines, only the count */
+#define RDNA2_INJECT_NO_KILL	0x8	/* queue resets leave the waves */
 
 /* SMU 13.0.5 mailbox (MP1 segment 0, dwords; past BAR5, so indirect). */
 #define MP1_1305_C2PMSG_2	(0xbee142 + 0xb00000 / 4)	/* message */
@@ -164,6 +169,7 @@ bool	rdna2_write_any(struct rdna2_softc *sc, uint64_t byte, uint32_t v);
 int	rdna2_smu_msg(struct rdna2_softc *sc, uint32_t msg, uint32_t arg,
 	    uint32_t *resp);				/* rdna2_smu.c */
 bool	rdna2_rlc_running(struct rdna2_softc *sc);
+int	rdna2_smu_metrics(struct rdna2_softc *sc, const char *label);
 int	rdna2_gfx_reset(struct rdna2_softc *sc, const char *why);
 void	rdna2_hdp_flush(struct rdna2_softc *sc);	/* rdna2_psp.c */
 int	rdna2_gmc_start(struct rdna2_softc *sc);	/* rdna2_gmc.c */
@@ -182,11 +188,14 @@ struct rdna2_hq {
 	void		*page[4];	/* ring, EOP, MQD, writeback */
 	uint32_t	wptr;		/* dwords written, wraps */
 	uint32_t	seq;		/* last fence issued */
+	u_int		vmid;		/* the VM its client IBs run in */
 	u_int		resets;
 	bool		live;
 };
 void	rdna2_mec_enable(struct rdna2_softc *sc);
 void	rdna2_mec_disable(struct rdna2_softc *sc);
+void	rdna2_wptr_poll(struct rdna2_softc *sc, bool on);
+void	rdna2_hq_idle(struct rdna2_softc *sc);
 int	rdna2_hq_create(struct rdna2_softc *sc, struct rdna2_hq *q, u_int pipe,
 	    u_int queue);
 int	rdna2_hq_submit(struct rdna2_softc *sc, struct rdna2_hq *q,
