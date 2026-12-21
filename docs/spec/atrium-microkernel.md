@@ -1277,7 +1277,10 @@ subject. The rules above become rules about real operations:
   **A thread destroyed in steps (§3.3) that a core still runs** is named and
   held from the step that makes it a zombie; whichever core finishes the
   destruction, the thread's memory stays until the last record naming it is
-  retired. Modelled in `joined.rs` with every interleaving of five steps of
+  retired. And the other way round: a record that names such a thread may be
+  retired while the destruction still has steps to take; the thread then goes
+  when its turn in the destruction comes, not at the retirement (finding
+  C-K5b-1: the model released it there). Modelled in `joined.rs` with every interleaving of five steps of
   two cores (`tests/joined_waiting.rs`).
 - **The root a core has loaded is a table pointer like any other, and the
   longest-lived one.** A processor walks from the root register (CR3, TTBR0)

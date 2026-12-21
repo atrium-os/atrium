@@ -580,6 +580,60 @@ this paragraph are right.
   "one place less must overflow" (C-K5-3) is owed at K5b, where messages run
   on cores.
 
+**As built (K5b).** What a core runs is in the kernel now
+(`core/src/cores.rs`), against the joined model's threads and waits.
+
+- A core's block has, outside its record and kept when the record is
+  retired: the thread the core runs, the address space it runs it in, the top
+  table it loaded for that, and the thread whose floating-point registers are
+  loaded on the core; each by header and birth stamp. A record names threads
+  after its entries: room for two for each other core (the one it runs, the
+  one whose registers it has), each named once and held once. Threads do not
+  count against the record's room, as in the model.
+- `dispatch(core, hardware, thread)`, `yield_core`, `save_registers` are the
+  model's `Dispatch`, `Yield` and `SaveFpu`; each answers `false` with nothing
+  changed where the model's step cannot happen.
+- `run` at entry: a core whose thread can no longer run where it runs it
+  (the thread, its capability to the space, or the top table the core loaded)
+  stops running it and answers `Ran::Stopped`; the call is not made (C41-1).
+- `run` after a call that was not refused looks at what every other core
+  runs: a thread that can no longer run there, and a thread with no
+  capability whose registers another core has loaded, are named. This is a
+  look at the state, as in the model, not at what the call changed: until
+  that core has answered, every call of every other core names the thread
+  again and waits, also a call that takes nothing away (a `Retype` can come
+  back `Waiting`). Bounded by the cores; whether a call should rather look
+  only at what it changed is a question for the review.
+- A thread that is released within the call that takes its last capability
+  would be gone before that look. So a thread is named at the moment its
+  count of capabilities reaches 0, in the three places where that happens
+  (a slot emptied, a zombie folded into another destruction, the end of its
+  own destruction), if another core runs it or has its registers.
+- `run` at exit: the caller's own thread leaves the core if it can no longer
+  run (it waits, it stopped itself), with no record; registers of a thread
+  with no capability are dropped. The second also after a refused call: it
+  is the one thing a refused call may change.
+- `serve`: besides forgetting, a core stops running its thread if the record
+  names the thread, its address space or the top table the core loaded, and
+  lets go of registers of a thread the record names: saved into the thread
+  if a capability still names it, dropped if not.
+- `Kernel::current()` is the thread the calling core runs. The harness's
+  calls of a thread (`call`, `recv`, a revoke as the thread's own) take the
+  caller from it, as the trap path will; the functions still take a header.
+- The hardware trait gained `load_root(core, table or none)`,
+  `load_registers(core, thread)`, `unload_registers(core, thread or none)`.
+- `let_go` leaves an object that is still part of a destruction made in
+  steps (C-K5b-1).
+- The joined model's `Call` carries up to three capabilities and `Recv` takes
+  up to three, so that the meeting which gives away three mapped
+  capabilities runs among cores: three entries in one step, which is
+  `STEP_MOST`, counted (C-K5-3). The fault "one place less must overflow"
+  cannot be planted as stated: a message's three entries always go into an
+  empty record (a call that sends is not made in steps), and a call made in
+  steps adds at most two in a step, so with a record full at two the room of
+  four is one more than anything reaches. What guards the constant is the
+  count after every step and the test that reaches three.
+
 **Order.** K5a: the model's two changes; per-core blocks, holds, records for
 mappings, tables and spaces, `serve` and `resume`, the `Busy` rules; lockstep
 against the joined model without threads. K5b: what a core runs, dispatch, the

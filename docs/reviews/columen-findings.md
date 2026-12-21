@@ -2508,3 +2508,39 @@ The most one step added to a record is checked after every step (C-K5-3).
 (C-K5-3): without messages on cores the most a step adds is 2 and the
 largest record is 3 of 4. `release_member` keeping a held member is not
 reached until a thread can be held.
+
+## Step K5b: what a core runs (2026-12-21)
+
+`core/src/cores.rs`: what each core runs and whose registers it has loaded,
+in its block; `dispatch`, `yield_core`, `save_registers`; the entry and exit
+checks of `run`; threads named in records and held; `serve` stops a thread
+and lets go of registers. Design: columen-core.md §4c, "As built (K5b)".
+The lockstep harness runs the world of waiting threads on three cores beside
+the joined model (`three_cores_run_threads_alike_in_both`): after every step
+what each core runs, the top table it walks from, the registers it has and
+the threads each record names are the model's; the harness as hardware
+refuses registers loaded on two cores or saved into the wrong thread.
+
+| id | rank | what | state |
+|---|---|---|---|
+| C-K5b-1 | **High** (model; the kernel was written with the check) | `let_go` released an object with no capability and no hold left, also when it was still part of a destruction made in steps: a thread destroyed in steps, folded into another destruction (so with no capability), named because a core still had its registers, and its record retired before the destruction reached it. The destruction then came to a member that was gone (`Internal` in the model; in a kernel written the same way, a freed header on a list). Not reached by the model's own tests: no core there holds a thread that is destroyed in steps (TRUSTED.md said so). Found by the lockstep random run, world 89 of the first 166. | **fixed in the model** (`tree.rs`: not while `dying`; it goes at its turn, `release_member`). Test `a_thread_named_while_part_of_a_destruction_goes_when_its_turn_comes`; kernel spec §5.5 |
+| C-K5b-2 | Low (harness) | Two generators picked an object in the order of a hash map, so a world did not run the same way twice and `COLUMEN_WORLD` could not replay a failure of the device or thread worlds. | **fixed**: by the model's object order |
+| C-K5b-3 | note | A call that takes nothing away can wait: every call of another core names a thread that can no longer run where a core still runs it, until that core has answered (the model's rule: a look at the state after the call). The harness records what such a call made (`Retype`, `Map`) on `Waiting` as on `Done`. | as the model; question for the review |
+| C-K5-3 | (owed from K5a) | The most a step names. | **closed as far as it can be**: the joined model's `Call`/`Recv` carry three capabilities; test `a_message_names_three_mappings_in_one_step_and_no_step_names_more` reaches three, the count after every step forbids more. "One place less must overflow" cannot happen with a record full at two (columen-core.md §4c) |
+
+**Written out**: a thread stopped from another core makes no call of its own
+(C41-1); a thread destroyed while another core runs it stays until that core
+has stopped, and its registers are dropped, not saved; C-K5b-1; a thread that
+waits leaves its core with no record and starts again where its registers
+are, or elsewhere once saved; a core stops a thread whose top table was
+taken out, at its answer or at its next entry.
+
+**Planted faults** (`/tmp/k1m/run5b.py`): 40, 39 found. Four escaped the first run and have written-out
+cases now: the thread named where a destruction takes it in and where
+its own destruction ends, when the whole of it happens in one call
+(the naming after the call had hidden both when the calls were small);
+a new top table installed before the core enters; a core given another
+thread saving the registers it has. The one not found is equivalent:
+`serve` also asks whether the record names the loaded top table, and a
+top table is never taken out without its space being named.
+

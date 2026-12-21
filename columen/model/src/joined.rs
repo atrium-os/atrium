@@ -229,11 +229,20 @@ pub enum KernelCall {
         dst: SlotRef,
     },
     /// `Move`.
-    Move { src: SlotRef, dst: SlotRef },
+    Move {
+        src: SlotRef,
+        dst: SlotRef,
+    },
     /// `Delete`, with a step budget.
-    Delete { slot: SlotRef, budget: u32 },
+    Delete {
+        slot: SlotRef,
+        budget: u32,
+    },
     /// `Revoke`, with a step budget.
-    Revoke { slot: SlotRef, budget: u32 },
+    Revoke {
+        slot: SlotRef,
+        budget: u32,
+    },
     /// `Frame.Map`.
     Map {
         frame: SlotRef,
@@ -242,9 +251,13 @@ pub enum KernelCall {
         grant: Option<SlotRef>,
     },
     /// `Frame.Unmap`.
-    Unmap { frame: SlotRef },
+    Unmap {
+        frame: SlotRef,
+    },
     /// `Frame.Seal`.
-    Seal { frame: SlotRef },
+    Seal {
+        frame: SlotRef,
+    },
     /// `ExecGrant.Endorse`.
     Endorse {
         frame: SlotRef,
@@ -252,12 +265,20 @@ pub enum KernelCall {
         dst: SlotRef,
     },
     /// `AddressSpace.MapTable` or `DMADomain.MapTable`.
-    MapTable { table: SlotRef, space: SlotRef },
+    MapTable {
+        table: SlotRef,
+        space: SlotRef,
+    },
     /// `PageTable.Unmap`.
-    UnmapTable { table: SlotRef },
+    UnmapTable {
+        table: SlotRef,
+    },
     /// `AddressSpace.MapTable` or `DMADomain.MapTable` at the lower
     /// level: into the top table of the space.
-    MapLowerTable { table: SlotRef, space: SlotRef },
+    MapLowerTable {
+        table: SlotRef,
+        space: SlotRef,
+    },
     /// The same at any level below: into the table that the capability
     /// in `under` names, which stands for the address.
     MapTableUnder {
@@ -296,17 +317,21 @@ pub enum KernelCall {
     /// or copied with all the rights a copy may have), the answer's
     /// capability into `into`. Slots are addresses from the thread's
     /// root CNode.
+    /// Up to two more capabilities go in `more`.
     Call {
         via: SlotAddr,
         item: Option<(SlotAddr, bool)>,
+        more: [Option<(SlotAddr, bool)>; 2],
         into: SlotAddr,
         budget: u32,
     },
-    /// The `Recv` trap, by the thread the core runs.
+    /// The `Recv` trap, by the thread the core runs: capabilities
+    /// arrive in `into` and then in the slots of `more`.
     Recv {
         at: SlotAddr,
         reply: SlotAddr,
         into: SlotAddr,
+        more: [Option<SlotAddr>; 2],
         budget: u32,
     },
     /// The answer through a Reply object, with at most one capability,
@@ -317,7 +342,10 @@ pub enum KernelCall {
     },
     /// The `Send` trap as the kernel has it: to a receiver that waits,
     /// or not at all.
-    SendNow { via: SlotRef, budget: u32 },
+    SendNow {
+        via: SlotRef,
+        budget: u32,
+    },
     /// `Thread.SetRoot`.
     SetRoot {
         thread: SlotRef,
@@ -325,13 +353,26 @@ pub enum KernelCall {
         budget: u32,
     },
     /// `Thread.Suspend`.
-    Suspend { thread: SlotRef },
+    Suspend {
+        thread: SlotRef,
+    },
     /// `Thread.Resume`.
-    ResumeThread { thread: SlotRef },
+    ResumeThread {
+        thread: SlotRef,
+    },
     /// `Thread.SetSpace`.
-    SetSpace { thread: SlotRef, space: SlotRef },
+    SetSpace {
+        thread: SlotRef,
+        space: SlotRef,
+    },
     /// `SchedContext.Unbind`.
-    Unbind { sched: SlotRef },
+    Unbind {
+        sched: SlotRef,
+    },
+    BindSched {
+        thread: SlotRef,
+        sched: SlotRef,
+    },
     /// `SchedControl.Configure`.
     Configure {
         control: SlotRef,
@@ -856,6 +897,36 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         self.running.get(core).copied().flatten().map(|r| r.space)
     }
 
+    /// The top table the core loaded for the thread it is running.
+    /// For checkers.
+    #[must_use]
+    pub fn loaded_root(&self, core: usize) -> Option<ObjId> {
+        self.running.get(core).copied().flatten().map(|r| r.root.0)
+    }
+
+    /// The thread whose floating-point registers the core has loaded.
+    /// For checkers.
+    #[must_use]
+    pub fn registers(&self, core: usize) -> Option<ObjId> {
+        self.fpu.get(core).copied().flatten().map(|(t, _)| t)
+    }
+
+    /// Whether the core's record names the thread, to be stopped or
+    /// its registers let go wherever they are. For checkers.
+    #[must_use]
+    pub fn record_stops(&self, core: usize, thread: ObjId) -> bool {
+        self.records
+            .get(core)
+            .and_then(Option::as_ref)
+            .is_some_and(|r| {
+                r.threads
+                    .get(usize::from(thread.0))
+                    .copied()
+                    .flatten()
+                    .is_some()
+            })
+    }
+
     /// Whether a core is waiting in the kernel for answers.
     #[must_use]
     pub fn is_waiting(&self, core: usize) -> bool {
@@ -1121,6 +1192,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             KernelCall::Call {
                 via,
                 item,
+                more: [second, third],
                 into,
                 budget,
             } => {
@@ -1134,17 +1206,33 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                         Give::Copy(Rights::ALL)
                     }
                 };
-                let item = item.map(|(slot, moved)| (slot, give(moved)));
-                caps.call_at(caller, via, item.as_slice(), &[into], Accept::ANY, budget)
+                let mut items = [(via, Give::Move); 3];
+                let mut count = 0usize;
+                let given = [item, second, third].into_iter().flatten();
+                for (place, (slot, moved)) in items.iter_mut().zip(given) {
+                    *place = (slot, give(moved));
+                    count = count.saturating_add(1);
+                }
+                let items = items.get(..count).ok_or(Error::Internal)?;
+                caps.call_at(caller, via, items, &[into], Accept::ANY, budget)
             }
             KernelCall::Recv {
                 at,
                 reply,
                 into,
+                more: [second, third],
                 budget,
             } => {
                 let receiver = by.ok_or(Error::NotConfigured)?;
-                caps.recv_at(receiver, at, reply, &[into], Accept::ANY, budget)
+                let mut slots = [into; 3];
+                let mut count = 1usize;
+                let further = [second, third].into_iter().flatten();
+                for (place, slot) in slots.iter_mut().skip(1).zip(further) {
+                    *place = slot;
+                    count = count.saturating_add(1);
+                }
+                let slots = slots.get(..count).ok_or(Error::Internal)?;
+                caps.recv_at(receiver, at, reply, slots, Accept::ANY, budget)
             }
             KernelCall::Reply { reply, item } => {
                 let item = item.map(|slot| (slot, Give::Copy(Rights::ALL)));
@@ -1160,6 +1248,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             KernelCall::ResumeThread { thread } => done(caps.resume(thread)),
             KernelCall::SetSpace { thread, space } => done(caps.set_space(thread, space)),
             KernelCall::Unbind { sched } => done(caps.unbind_sched(sched)),
+            KernelCall::BindSched { thread, sched } => done(caps.bind_sched(thread, sched)),
             KernelCall::Configure {
                 control,
                 sched,

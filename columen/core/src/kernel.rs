@@ -872,6 +872,9 @@ impl<M: Mem> Kernel<M> {
             .checked_sub(1)
             .ok_or(Fault::Corrupt(o.at()))?;
         o.set_caps(&mut self.mem, left)?;
+        if left == 0 {
+            self.note_thread(o)?;
+        }
         // The last capability to a page table, an address space or a
         // DMA domain is gone: the table comes out as it is.
         if left == 0 {
@@ -913,6 +916,7 @@ impl<M: Mem> Kernel<M> {
             last.set_next_member(&mut self.mem, old_head)?;
         }
         other.set_caps(&mut self.mem, 0)?;
+        self.note_thread(other)?;
         other.set_zombie_slot(&mut self.mem, None)?;
         other.set_husk(&mut self.mem, None)?;
         other.set_head(&mut self.mem, None)?;
@@ -1115,6 +1119,7 @@ impl<M: Mem> Kernel<M> {
             self.release_member(h)?;
         }
         root.set_caps(&mut self.mem, 0)?;
+        self.note_thread(root)?;
         self.release_member(root)?;
         Ok(true)
     }

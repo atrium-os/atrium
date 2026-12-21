@@ -374,10 +374,24 @@ pub(crate) mod core_block {
     pub(crate) const THEN_DONE: u64 = 1;
     pub(crate) const THEN_PREEMPTED: u64 = 2;
     pub(crate) const DEVICE: Field = flag(10);
+    /// How many threads the record names (they follow the entries).
+    pub(crate) const THREADS: Field = Field::new(11, 7);
     /// Word 2: which record this is, of all that were ever posted.
     pub(crate) const SERIAL: u64 = 2;
-    /// The entries follow, each of this many words.
-    pub(crate) const FIRST_ENTRY: u64 = 4;
+    /// Words 4 to 11, which are not part of the record and stay when
+    /// it is retired: the thread the core runs, the address space it
+    /// runs it in and the top table it loaded for that, and the thread
+    /// whose floating-point registers are loaded on the core; each by
+    /// header and birth stamp, 0 for none.
+    pub(crate) const RUN_THREAD: u64 = 4;
+    pub(crate) const RUN_SPACE: u64 = 6;
+    pub(crate) const RUN_ROOT: u64 = 8;
+    pub(crate) const REGISTERS: u64 = 10;
+    /// The entries follow, each of this many words. After the room
+    /// for entries come the threads the record names: for each, its
+    /// header and its birth stamp.
+    pub(crate) const FIRST_ENTRY: u64 = 12;
+    pub(crate) const NAME_WORDS: u64 = 2;
     pub(crate) const ENTRY_WORDS: u64 = 6;
     /// An entry's word 0: the header of the object it holds (a frame,
     /// or for a frame of device memory its device untyped object; a
@@ -408,7 +422,10 @@ pub(crate) mod core_block {
     pub(crate) const VADDR: u64 = 4;
     pub(crate) const DEVICE_PLACE: u64 = 5;
     const _: () = assert!(ADDRESS.end() <= 52 && HOLDS.end() <= 64 && SIZE_BITS.end() <= 64);
-    const _: () = assert!(DEVICE_PLACE < ENTRY_WORDS && SERIAL < FIRST_ENTRY);
+    const _: () = assert!(DEVICE_PLACE < ENTRY_WORDS && SERIAL < RUN_THREAD);
+    const _: () = assert!(REGISTERS + 2 == FIRST_ENTRY && THREADS.end() <= 64);
+    // Two names for each other core fit the count.
+    const _: () = assert!(super::MAX_CORES <= 64);
     const _: () = assert!(IOMMU.end() == 64 && super::MAX_CORES == 63);
 }
 

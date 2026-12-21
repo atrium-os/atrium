@@ -27,12 +27,28 @@
 //!   `Retype` that finds no room are, while a record that names what
 //!   is in their way is unanswered.
 //!
+//! A core's block also says what the core runs: a thread, the address
+//! space it runs it in, the top table it loaded for that, and the
+//! thread whose floating-point registers are loaded there.
+//!
+//! - A call that leaves a thread on another core unable to run where
+//!   that core runs it names the thread in its record, like a mapping
+//!   taken away; the thread stays, whatever becomes of its
+//!   capabilities, until that core has stopped running it and let go
+//!   of its registers.
+//! - A core whose thread can no longer run there makes no call for
+//!   it: at entry it stops running the thread instead (review finding
+//!   C41-1).
+//! - The caller's own thread, if the call left it unable to run (it
+//!   waits), leaves the core at exit, with no record.
+//!
 //! The per-core blocks lie in memory boot is given for them and for
 //! nothing else. Nothing links into a block; a block names objects by
 //! address and birth stamp, and follows them with `Header::lookup`.
 //!
-//! Each of `run`, `serve`, `resume` and `iommu_answered` is one
-//! section under the kernel lock. Clearing a bit and retiring a record
+//! Each of `run`, `serve`, `retire`, `iommu_answered`, `dispatch`,
+//! `yield_core` and `save_registers` is one section under the kernel
+//! lock. Clearing a bit and retiring a record
 //! without the lock (kernel spec §5.5 rule 6) comes with the
 //! architecture layer, where the lock is.
 
@@ -72,8 +88,21 @@ impl CoreMemory {
             .saturating_sub(1)
     }
 
-    fn block_words(&self) -> u64 {
+    /// How many threads a record has room to name: for each other
+    /// core the thread it runs and the thread whose registers it has
+    /// loaded.
+    fn names(&self) -> u64 {
+        u64::from(self.cores).saturating_sub(1).saturating_mul(2)
+    }
+
+    /// Where in a block the names of threads begin.
+    fn first_name(&self) -> u64 {
         cb::FIRST_ENTRY.saturating_add(self.room().saturating_mul(cb::ENTRY_WORDS))
+    }
+
+    fn block_words(&self) -> u64 {
+        self.first_name()
+            .saturating_add(self.names().saturating_mul(cb::NAME_WORDS))
     }
 
     /// How many words the blocks of all the cores take.
@@ -120,6 +149,16 @@ pub trait Hardware {
     /// record that waits. The report comes back as
     /// [`Kernel::iommu_answered`] with the same number.
     fn device_wait(&mut self, serial: u64);
+    /// Have the core walk from this top table from now on, or with
+    /// none from the kernel's own, which maps nothing of any cell.
+    fn load_root(&mut self, core: u32, root: Option<Header>);
+    /// The core runs this thread now: its floating-point registers
+    /// are loaded there (at once or when it first uses them).
+    fn load_registers(&mut self, core: u32, thread: Header);
+    /// The registers loaded on the core are no longer to be there:
+    /// save them into the thread given, or with none drop them (their
+    /// thread is gone).
+    fn unload_registers(&mut self, core: u32, into: Option<Header>);
 }
 
 /// How a call made by a core ended.
@@ -132,6 +171,21 @@ pub enum Ran {
     /// The call took something away: its record is posted and the core
     /// waits for the answers. [`Kernel::retire`] says how it ended.
     Waiting,
+    /// The call was not made: the thread the core ran can no longer
+    /// run there (another core's call stopped it, or took its address
+    /// space or the top table the core had loaded), and the core has
+    /// stopped running it.
+    Stopped,
+}
+
+/// What a core runs: a thread, in an address space, from the top
+/// table that space had when the core loaded it; each by header and
+/// birth stamp.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Run {
+    thread: (u64, u64),
+    space: (u64, u64),
+    root: (u64, u64),
 }
 
 /// A core's record, for whoever checks the kernel from outside.
@@ -146,6 +200,23 @@ pub struct RecordView {
     pub posted: bool,
     /// Which record it is, of all that were ever posted.
     pub serial: u64,
+    /// How many threads it names.
+    pub threads: u8,
+}
+
+/// What a core runs, for whoever checks the kernel from outside: each
+/// the address of a header, `None` for nothing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RunView {
+    /// The thread the core runs.
+    pub thread: Option<u64>,
+    /// The address space it runs it in.
+    pub space: Option<u64>,
+    /// The top table the core loaded for that.
+    pub root: Option<u64>,
+    /// The thread whose floating-point registers are loaded on the
+    /// core.
+    pub registers: Option<u64>,
 }
 
 /// What one entry of a record names, for whoever checks the kernel
@@ -419,7 +490,9 @@ impl<M: Mem> Kernel<M> {
             }
             return Ok(());
         }
-        if h.caps(&self.mem)? == 0 {
+        // A thread whose destruction is still at work in steps goes
+        // when that is done.
+        if h.caps(&self.mem)? == 0 && !h.is_dying(&self.mem)? {
             self.release(h)?;
         }
         Ok(())
@@ -719,6 +792,7 @@ impl<M: Mem> Kernel<M> {
             waiting: self.block_word(block, cb::WAITING)?,
             entries: u8::try_from(cb::ENTRIES.get(state)).map_err(|_| Fault::Corrupt(block))?,
             posted: cb::THEN.get(state) != 0,
+            threads: u8::try_from(cb::THREADS.get(state)).map_err(|_| Fault::Corrupt(block))?,
             serial: self.block_word(block, cb::SERIAL)?,
         })
     }
@@ -744,6 +818,355 @@ impl<M: Mem> Kernel<M> {
         })
     }
 
+    // ---- what a core runs ----
+
+    fn pair(&self, block: Phys, n: u64) -> Result<Option<(u64, u64)>, Fault> {
+        let bad = Fault::BadAddress(block.raw());
+        let at = self.block_word(block, n)?;
+        let born = self.block_word(block, n.checked_add(1).ok_or(bad)?)?;
+        Ok((at != 0).then_some((at, born)))
+    }
+
+    fn set_pair(&mut self, block: Phys, n: u64, to: Option<(u64, u64)>) -> Result<(), Fault> {
+        let bad = Fault::BadAddress(block.raw());
+        let (at, born) = to.unwrap_or((0, 0));
+        self.set_block_word(block, n, at)?;
+        self.set_block_word(block, n.checked_add(1).ok_or(bad)?, born)
+    }
+
+    fn run_of(&self, block: Phys) -> Result<Option<Run>, Fault> {
+        let Some(thread) = self.pair(block, cb::RUN_THREAD)? else {
+            return Ok(None);
+        };
+        let corrupt = Fault::Corrupt(block);
+        Ok(Some(Run {
+            thread,
+            space: self.pair(block, cb::RUN_SPACE)?.ok_or(corrupt)?,
+            root: self.pair(block, cb::RUN_ROOT)?.ok_or(corrupt)?,
+        }))
+    }
+
+    fn set_run(&mut self, block: Phys, run: Option<Run>) -> Result<(), Fault> {
+        self.set_pair(block, cb::RUN_THREAD, run.map(|r| r.thread))?;
+        self.set_pair(block, cb::RUN_SPACE, run.map(|r| r.space))?;
+        self.set_pair(block, cb::RUN_ROOT, run.map(|r| r.root))
+    }
+
+    fn registers_of(&self, block: Phys) -> Result<Option<(u64, u64)>, Fault> {
+        self.pair(block, cb::REGISTERS)
+    }
+
+    fn set_registers(&mut self, block: Phys, to: Option<(u64, u64)>) -> Result<(), Fault> {
+        self.set_pair(block, cb::REGISTERS, to)
+    }
+
+    fn stamped(&self, h: Header) -> Result<(u64, u64), Fault> {
+        Ok((h.at().raw(), h.born(&self.mem)?))
+    }
+
+    /// The thread, if its object is still the one named and a
+    /// capability still names it.
+    fn thread_named(&self, thread: u64, born: u64) -> Result<Option<Header>, Fault> {
+        let Some(h) = Header::lookup(&self.mem, self.keys, thread, born)? else {
+            return Ok(None);
+        };
+        let named = h.kind(&self.mem)? == ObjectType::Thread && h.caps(&self.mem)? != 0;
+        Ok(named.then_some(h))
+    }
+
+    /// Whether the thread can still run where the core runs it: the
+    /// same thread object, able to run, with a capability to that
+    /// address space, whose top table is still the one the core
+    /// loaded.
+    fn still_runs(&self, r: Run) -> Result<bool, Fault> {
+        let thread = Header::lookup(&self.mem, self.keys, r.thread.0, r.thread.1)?;
+        let space = Header::lookup(&self.mem, self.keys, r.space.0, r.space.1)?;
+        let (Some(t), Some(s)) = (thread, space) else {
+            return Ok(false);
+        };
+        if !self.can_run(t)? || self.thread_space(t)? != Some(s) {
+            return Ok(false);
+        }
+        match s.top(&self.mem, self.keys)? {
+            Some(top) => Ok(self.stamped(top)? == r.root),
+            None => Ok(false),
+        }
+    }
+
+    fn name_at(&self, block: Phys, i: u64) -> Result<Phys, Fault> {
+        let bad = Fault::BadAddress(block.raw());
+        let config = self.cores.ok_or(bad)?;
+        i.checked_mul(cb::NAME_WORDS)
+            .and_then(|n| n.checked_add(config.first_name()))
+            .and_then(|n| block.word(n))
+            .ok_or(bad)
+    }
+
+    fn thread_name(&self, block: Phys, i: u64) -> Result<(u64, u64), Fault> {
+        let at = self.name_at(block, i)?;
+        Ok((self.block_word(at, 0)?, self.block_word(at, 1)?))
+    }
+
+    /// Whether the record in the block names the thread.
+    fn names_thread(&self, block: Phys, thread: (u64, u64)) -> Result<bool, Fault> {
+        let n = cb::THREADS.get(self.block_word(block, cb::STATE)?);
+        for i in 0..n {
+            if self.thread_name(block, i)? == thread {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Name a thread in the record of the core whose call this is, and
+    /// hold it: the cores that run it, or have its registers loaded,
+    /// are to stop and to let them go, and the thread's memory stays
+    /// until they have.
+    fn name_thread(&mut self, t: Header) -> Result<(), Fault> {
+        let corrupt = Fault::Corrupt(t.at());
+        let config = self.cores.ok_or(corrupt)?;
+        let core = self.caller.ok_or(corrupt)?;
+        let block = self.block(core)?;
+        let me = self.stamped(t)?;
+        if self.names_thread(block, me)? {
+            return Ok(());
+        }
+        let state = self.block_word(block, cb::STATE)?;
+        let n = cb::THREADS.get(state);
+        // Two for each other core, and each is named once.
+        if n >= config.names() {
+            return Err(Fault::Corrupt(block));
+        }
+        self.hold(t)?;
+        let at = self.name_at(block, n)?;
+        self.set_block_word(at, 0, me.0)?;
+        self.set_block_word(at, 1, me.1)?;
+        let state = n
+            .checked_add(1)
+            .and_then(|n| cb::THREADS.set(state, n))
+            .ok_or(Fault::Corrupt(block))?;
+        self.set_block_word(block, cb::STATE, state)
+    }
+
+    /// An object has just lost its last capability (the last slot
+    /// that named it was emptied, or it became a member of another
+    /// destruction). If it is a thread and another core runs it or has
+    /// its registers loaded, that core would write them into the
+    /// thread's memory later: the thread is named, and so held, before
+    /// anything can release it.
+    pub(crate) fn note_thread(&mut self, t: Header) -> Result<(), Fault> {
+        if self.cores.is_none() || t.kind(&self.mem)? != ObjectType::Thread {
+            return Ok(());
+        }
+        let caller = self.caller.ok_or(Fault::Corrupt(t.at()))?;
+        let me = self.stamped(t)?;
+        for core in self.telling() {
+            if core == caller {
+                continue;
+            }
+            let block = self.block(core)?;
+            let runs = self.run_of(block)?.is_some_and(|r| r.thread == me);
+            if runs || self.registers_of(block)? == Some(me) {
+                return self.name_thread(t);
+            }
+        }
+        Ok(())
+    }
+
+    /// After a call by `caller` that was not refused: every thread
+    /// another core runs that can no longer run there, and every
+    /// thread with no capability left whose registers another core
+    /// has loaded, is named in the caller's record.
+    fn stop_others(&mut self, caller: u32) -> Result<(), Fault> {
+        for core in self.telling() {
+            if core == caller {
+                continue;
+            }
+            let block = self.block(core)?;
+            let corrupt = Fault::Corrupt(block);
+            if let Some(r) = self.run_of(block)? {
+                if !self.still_runs(r)? {
+                    // What a core runs is held until it has stopped.
+                    let t = Header::lookup(&self.mem, self.keys, r.thread.0, r.thread.1)?
+                        .ok_or(corrupt)?;
+                    self.name_thread(t)?;
+                }
+            }
+            if let Some((t, born)) = self.registers_of(block)? {
+                if self.thread_named(t, born)?.is_none() {
+                    let t = Header::lookup(&self.mem, self.keys, t, born)?.ok_or(corrupt)?;
+                    self.name_thread(t)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `core` answers the record in `block` for what it runs: it stops
+    /// running a thread the record names, a thread in an address space
+    /// the record names (the space is gone or a table left it: what
+    /// the core loaded is not loaded again), and a thread whose loaded
+    /// top table the record names; and it saves or drops the registers
+    /// of a thread the record names.
+    fn stop_for<H: Hardware>(&mut self, core: u32, block: Phys, hw: &mut H) -> Result<(), Fault> {
+        let mine = self.block(core)?;
+        if let Some(r) = self.run_of(mine)? {
+            if self.names_thread(block, r.thread)?
+                || self.names(block, What::Space, r.space.0, r.space.1)?
+                || self.names(block, What::Table, r.root.0, r.root.1)?
+            {
+                self.set_run(mine, None)?;
+                hw.load_root(core, None);
+            }
+        }
+        if let Some(owner) = self.registers_of(mine)? {
+            if self.names_thread(block, owner)? {
+                self.set_registers(mine, None)?;
+                hw.unload_registers(core, self.thread_named(owner.0, owner.1)?);
+            }
+        }
+        Ok(())
+    }
+
+    fn has_record(&self, block: Phys) -> Result<bool, Fault> {
+        Ok(self.block_word(block, cb::STATE)? != 0 || self.block_word(block, cb::WAITING)? != 0)
+    }
+
+    /// The scheduler of a core that runs nothing has picked this
+    /// thread: the core runs it from now on, in its address space,
+    /// from the top table that space has now. Returns `false`, with
+    /// nothing changed, if the core waits or runs a thread, if the
+    /// thread cannot run or has no address space with a top table, or
+    /// if another core still has its registers loaded.
+    ///
+    /// # Errors
+    /// A fault if there is no such core or a link does not verify.
+    pub fn dispatch<H: Hardware>(
+        &mut self,
+        core: u32,
+        hw: &mut H,
+        thread: Header,
+    ) -> Result<bool, Fault> {
+        let block = self.block(core)?;
+        if self.has_record(block)? || self.run_of(block)?.is_some() || !self.can_run(thread)? {
+            return Ok(false);
+        }
+        let Some(space) = self.thread_space(thread)? else {
+            return Ok(false);
+        };
+        let Some(root) = space.top(&self.mem, self.keys)? else {
+            return Ok(false);
+        };
+        let me = self.stamped(thread)?;
+        for other in self.telling() {
+            if other != core && self.registers_of(self.block(other)?)? == Some(me) {
+                return Ok(false);
+            }
+        }
+        let run = Run {
+            thread: me,
+            space: self.stamped(space)?,
+            root: self.stamped(root)?,
+        };
+        self.set_run(block, Some(run))?;
+        // The registers of whatever ran here before are saved to its
+        // thread, and this thread's are loaded.
+        match self.registers_of(block)? {
+            Some(before) if before != me => {
+                hw.unload_registers(core, self.thread_named(before.0, before.1)?);
+                hw.load_registers(core, thread);
+            }
+            Some(_) => {}
+            None => hw.load_registers(core, thread),
+        }
+        self.set_registers(block, Some(me))?;
+        hw.load_root(core, Some(root));
+        Ok(true)
+    }
+
+    /// The core stops running its thread of its own accord. The
+    /// thread's registers stay loaded on the core. Returns `false` if
+    /// the core waits or runs nothing.
+    ///
+    /// # Errors
+    /// A fault if there is no such core.
+    pub fn yield_core<H: Hardware>(&mut self, core: u32, hw: &mut H) -> Result<bool, Fault> {
+        let block = self.block(core)?;
+        if self.has_record(block)? || self.run_of(block)?.is_none() {
+            return Ok(false);
+        }
+        self.set_run(block, None)?;
+        hw.load_root(core, None);
+        Ok(true)
+    }
+
+    /// The core saves the registers it has loaded into the thread they
+    /// belong to. Returns `false` if the core waits, runs a thread
+    /// (they are in use) or has none loaded.
+    ///
+    /// # Errors
+    /// A fault if there is no such core.
+    pub fn save_registers<H: Hardware>(&mut self, core: u32, hw: &mut H) -> Result<bool, Fault> {
+        let block = self.block(core)?;
+        if self.has_record(block)? || self.run_of(block)?.is_some() {
+            return Ok(false);
+        }
+        let Some((t, born)) = self.registers_of(block)? else {
+            return Ok(false);
+        };
+        self.set_registers(block, None)?;
+        hw.unload_registers(core, self.thread_named(t, born)?);
+        Ok(true)
+    }
+
+    /// The thread whose call this is: the one the calling core runs.
+    /// `None` outside [`Kernel::run`] and for a core that runs none.
+    ///
+    /// # Errors
+    /// A fault if what the core runs is not an object any more.
+    pub fn current(&self) -> Result<Option<Header>, Fault> {
+        let Some(core) = self.caller else {
+            return Ok(None);
+        };
+        let block = self.block(core)?;
+        match self.run_of(block)? {
+            Some(r) => Ok(Some(
+                Header::lookup(&self.mem, self.keys, r.thread.0, r.thread.1)?
+                    .ok_or(Fault::Corrupt(block))?,
+            )),
+            None => Ok(None),
+        }
+    }
+
+    /// What a core runs, to read from outside.
+    ///
+    /// # Errors
+    /// `BadAddress` if there is no such core.
+    pub fn running(&self, core: u32) -> Result<RunView, Fault> {
+        let block = self.block(core)?;
+        let run = self.run_of(block)?;
+        Ok(RunView {
+            thread: run.map(|r| r.thread.0),
+            space: run.map(|r| r.space.0),
+            root: run.map(|r| r.root.0),
+            registers: self.registers_of(block)?.map(|(t, _)| t),
+        })
+    }
+
+    /// The header of thread `i` of those a core's record names, to
+    /// read from outside.
+    ///
+    /// # Errors
+    /// `BadAddress` if there is no such core, `Corrupt` if no such
+    /// name.
+    pub fn record_thread(&self, core: u32, i: u8) -> Result<u64, Fault> {
+        let block = self.block(core)?;
+        if u64::from(i) >= cb::THREADS.get(self.block_word(block, cb::STATE)?) {
+            return Err(Fault::Corrupt(block));
+        }
+        Ok(self.thread_name(block, u64::from(i))?.0)
+    }
+
     // ---- the calls of a core ----
 
     /// Make a call as `core`. If the call takes anything away, its
@@ -762,16 +1185,55 @@ impl<M: Mem> Kernel<M> {
         call: impl FnOnce(&mut Self) -> Result<Progress, Stop>,
     ) -> Result<Ran, Stop> {
         let block = self.block(core)?;
-        if self.block_word(block, cb::STATE)? != 0 || self.block_word(block, cb::WAITING)? != 0 {
+        if self.has_record(block)? {
             return Err(Fault::Corrupt(block).into());
+        }
+        // At entry: a thread that a call already made has stopped
+        // makes no call of its own. The core stops running it, which
+        // is what it was asked to do (review finding C41-1).
+        if let Some(r) = self.run_of(block)? {
+            if !self.still_runs(r)? {
+                self.set_run(block, None)?;
+                hw.load_root(core, None);
+                return Ok(Ran::Stopped);
+            }
         }
         self.caller = Some(core);
         self.step_from = 0;
         let result = call(self);
+        // Threads that other cores run and that this call leaves
+        // unable to run there are told to stop.
+        let result = match result {
+            Ok(progress) => self
+                .stop_others(core)
+                .map(|()| progress)
+                .map_err(Stop::from),
+            refused => refused,
+        };
         self.caller = None;
-        let entries = self.entries(block)?;
+        if matches!(result, Err(Stop::Fault(_))) {
+            return result.map(|_| Ran::Done);
+        }
+        // At exit: the caller's own thread, if it can no longer run
+        // (it waits, it stopped itself), leaves the core here, with no
+        // record; registers of a thread that is gone are dropped.
+        if let Some(r) = self.run_of(block)? {
+            if !self.still_runs(r)? {
+                self.set_run(block, None)?;
+                hw.load_root(core, None);
+            }
+        }
+        if let Some((t, born)) = self.registers_of(block)? {
+            if self.thread_named(t, born)?.is_none() {
+                self.set_registers(block, None)?;
+                hw.unload_registers(core, None);
+            }
+        }
+        let state = self.block_word(block, cb::STATE)?;
+        let entries = cb::ENTRIES.get(state);
         self.count_step(entries);
         self.step_from = 0;
+        let entries = entries.saturating_add(cb::THREADS.get(state));
         let progress = match result {
             // No refusal follows a removal.
             Err(Stop::Refused(_)) if entries != 0 => return Err(Fault::Corrupt(block).into()),
@@ -895,6 +1357,7 @@ impl<M: Mem> Kernel<M> {
                 continue;
             }
             self.forget_all(core, block, hw, false)?;
+            self.stop_for(core, block, hw)?;
             self.set_block_word(block, cb::WAITING, waiting & !bit)?;
             any = true;
         }
@@ -960,8 +1423,20 @@ impl<M: Mem> Kernel<M> {
                 self.let_go(h)?;
             }
         }
-        let words = self.cores.ok_or(corrupt)?.block_words();
-        self.mem.zero(block, words)?;
+        let config = self.cores.ok_or(corrupt)?;
+        for i in 0..cb::THREADS.get(state) {
+            let (t, born) = self.thread_name(block, i)?;
+            let h = Header::lookup(&self.mem, self.keys, t, born)?.ok_or(corrupt)?;
+            self.let_go(h)?;
+        }
+        // The record goes; what the core runs stays.
+        self.mem.zero(block, cb::RUN_THREAD)?;
+        let first = block.word(cb::FIRST_ENTRY).ok_or(corrupt)?;
+        let rest = config
+            .block_words()
+            .checked_sub(cb::FIRST_ENTRY)
+            .ok_or(corrupt)?;
+        self.mem.zero(first, rest)?;
         Ok(ran)
     }
 }

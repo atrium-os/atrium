@@ -66,7 +66,7 @@ const DEVICE_BITS: u8 = 15;
 /// everything else, in no untyped object.
 const CORE_BASE: u64 = DEVICE_HEADER + HEADER_BYTES;
 const CORES: usize = 3;
-const CORE_WORDS: u64 = 3 * (4 + 6 * (columen_model::RECORD_ROOM as u64));
+const CORE_WORDS: u64 = 3 * (12 + 6 * (columen_model::RECORD_ROOM as u64) + 2 * 2 * 2);
 const WORDS: usize = ((CORE_BASE - BASE) / 8 + CORE_WORDS) as usize;
 
 type S = State<OBJS, CN>;
@@ -2294,6 +2294,12 @@ struct Hw {
     iowalk: Option<Pointer>,
     /// Commands the IOMMU has not completed.
     pending: Vec<DeviceCommand>,
+    /// The top table each core walks from, and the thread whose
+    /// registers each has loaded, by header; as the kernel said.
+    roots: [Option<u64>; CORES],
+    registers: [Option<u64>; CORES],
+    saved: u64,
+    dropped: u64,
     interrupts: u64,
     forgets: u64,
     forgets_that_dropped: u64,
@@ -2372,11 +2378,43 @@ impl Hardware for Hw {
             .all(|c| !matches!(c, DeviceCommand::Wait(s) if *s >= serial)));
         self.pending.push(DeviceCommand::Wait(serial));
     }
+
+    fn load_root(&mut self, core: u32, root: Option<Header>) {
+        let now = root.map(|r| r.at().raw());
+        assert!(self.roots[core as usize] != now || now.is_some());
+        self.roots[core as usize] = now;
+    }
+
+    fn load_registers(&mut self, core: u32, thread: Header) {
+        let t = thread.at().raw();
+        assert!(self.registers.iter().all(|r| *r != Some(t)));
+        assert!(self.registers[core as usize].is_none());
+        self.registers[core as usize] = Some(t);
+    }
+
+    fn unload_registers(&mut self, core: u32, into: Option<Header>) {
+        let had = self.registers[core as usize].take();
+        assert!(had.is_some(), "no registers to unload on core {core}");
+        match into {
+            Some(t) => {
+                assert_eq!(had, Some(t.at().raw()), "saved into another thread");
+                self.saved += 1;
+            }
+            None => self.dropped += 1,
+        }
+    }
 }
 
 /// What the run with cores saw.
 #[derive(Default, Debug)]
 struct CoreSeen {
+    dispatched: u64,
+    yielded: u64,
+    registers_saved: u64,
+    stopped_at_entry: u64,
+    stopped_by_record: u64,
+    threads_named: u64,
+    threads_held_dead: u64,
     calls: u64,
     waited: u64,
     busy: HashMap<&'static str, u64>,
@@ -2518,7 +2556,166 @@ impl World {
                 let s = self.name(slot);
                 (
                     KernelCall::Revoke { slot, budget },
-                    Box::new(move |k: &mut K| k.revoke(s, budget)),
+                    // A revoke belongs to the thread that makes it.
+                    Box::new(move |k: &mut K| match k.current()? {
+                        Some(thread) => k.revoke_as(thread, s, budget),
+                        None => k.revoke(s, budget),
+                    }),
+                    Note::Nothing,
+                )
+            }
+            Op::SetSpace(thread, space) => {
+                let (t, sp) = (self.name(thread), self.name(space));
+                (
+                    KernelCall::SetSpace { thread, space },
+                    Box::new(move |k: &mut K| done(k.set_space(t, sp))),
+                    Note::Nothing,
+                )
+            }
+            Op::SetRoot(thread, cnode, budget) => {
+                let (t, c) = (self.name(thread), self.name(cnode));
+                (
+                    KernelCall::SetRoot {
+                        thread,
+                        cnode,
+                        budget,
+                    },
+                    Box::new(move |k: &mut K| k.set_root(t, c, budget)),
+                    Note::Nothing,
+                )
+            }
+            Op::BindSched(thread, sched) => {
+                let (t, sc) = (self.name(thread), self.name(sched));
+                (
+                    KernelCall::BindSched { thread, sched },
+                    Box::new(move |k: &mut K| done(k.bind_sched(t, sc))),
+                    Note::Nothing,
+                )
+            }
+            Op::UnbindSched(sched) => {
+                let sc = self.name(sched);
+                (
+                    KernelCall::Unbind { sched },
+                    Box::new(move |k: &mut K| done(k.unbind_sched(sc))),
+                    Note::Nothing,
+                )
+            }
+            Op::Configure(control, sched, time) => {
+                let (c, sc) = (self.name(control), self.name(sched));
+                (
+                    KernelCall::Configure {
+                        control,
+                        sched,
+                        time,
+                    },
+                    Box::new(move |k: &mut K| done(k.configure_sched(c, sc, time))),
+                    Note::Nothing,
+                )
+            }
+            Op::Resume(thread) => {
+                let t = self.name(thread);
+                (
+                    KernelCall::ResumeThread { thread },
+                    Box::new(move |k: &mut K| done(k.resume(t))),
+                    Note::Nothing,
+                )
+            }
+            Op::Suspend(thread) => {
+                let t = self.name(thread);
+                (
+                    KernelCall::Suspend { thread },
+                    Box::new(move |k: &mut K| done(k.suspend(t))),
+                    Note::Nothing,
+                )
+            }
+            // The calls of a thread: the caller is the thread the core
+            // runs, which the kernel reads from the core and the model
+            // from what it says the core runs. In the shapes the joined
+            // model has: capabilities given away or copied with every
+            // right a copy may have, anything accepted.
+            Op::Call(_, via, items, into, accept, budget) => {
+                let [into] = into[..] else { return None };
+                let plain = |g: &Give| matches!(g, Give::Move | Give::Copy(Rights::ALL));
+                if accept != Accept::ANY || items.len() > 3 || !items.iter().all(|(_, g)| plain(g))
+                {
+                    return None;
+                }
+                let nth = |n: usize| items.get(n).map(|(a, g)| (*a, *g == Give::Move));
+                let given: Vec<_> = items.iter().map(|(a, g)| (addr(*a), give(*g))).collect();
+                (
+                    KernelCall::Call {
+                        via,
+                        item: nth(0),
+                        more: [nth(1), nth(2)],
+                        into,
+                        budget,
+                    },
+                    Box::new(move |k: &mut K| {
+                        let caller = k.current()?.ok_or(columen_abi::Error::NotConfigured)?;
+                        k.call(
+                            caller,
+                            addr(via),
+                            &given,
+                            &[addr(into)],
+                            accepts(Accept::ANY),
+                            budget,
+                        )
+                    }),
+                    Note::Nothing,
+                )
+            }
+            Op::Recv(_, at, reply, slots, accept, budget) => {
+                let into = slots.first().copied()?;
+                if accept != Accept::ANY || slots.len() > 3 {
+                    return None;
+                }
+                let taking: Vec<_> = slots.iter().map(|a| addr(*a)).collect();
+                (
+                    KernelCall::Recv {
+                        at,
+                        reply,
+                        into,
+                        more: [slots.get(1).copied(), slots.get(2).copied()],
+                        budget,
+                    },
+                    Box::new(move |k: &mut K| {
+                        let receiver = k.current()?.ok_or(columen_abi::Error::NotConfigured)?;
+                        k.recv(
+                            receiver,
+                            addr(at),
+                            addr(reply),
+                            &taking,
+                            accepts(Accept::ANY),
+                            budget,
+                        )
+                    }),
+                    Note::Nothing,
+                )
+            }
+            Op::Reply(reply, items) => {
+                let ([] | [(_, Give::Copy(Rights::ALL))]) = &items[..] else {
+                    return None;
+                };
+                let item = items.first().map(|(s, _)| *s);
+                let r = self.name(reply);
+                let given: Vec<_> = items
+                    .iter()
+                    .map(|(s, g)| (self.name(*s), give(*g)))
+                    .collect();
+                (
+                    KernelCall::Reply { reply, item },
+                    Box::new(move |k: &mut K| k.reply(r, &given).map(|_| CP::Done)),
+                    Note::Nothing,
+                )
+            }
+            Op::SendNow(via, items, budget) => {
+                if !items.is_empty() {
+                    return None;
+                }
+                let v = self.name(via);
+                (
+                    KernelCall::SendNow { via, budget },
+                    Box::new(move |k: &mut K| k.send_now(v, &[], budget)),
                     Note::Nothing,
                 )
             }
@@ -2628,6 +2825,7 @@ impl World {
         }
         let (call, kernel_side, note) = self.prepare(op)?;
         let kernel_before = self.kernel.clone();
+        let registers_before = self.cored().joined.registers(core);
         let forgets_before = {
             let hw = &self.cored().hw;
             hw.forgets + hw.space_forgets + hw.device_forgets
@@ -2643,6 +2841,7 @@ impl World {
             Ok(Ran::Done) => Ok(JoinOutcome::Done),
             Ok(Ran::Preempted) => Ok(JoinOutcome::Preempted),
             Ok(Ran::Waiting) => Ok(JoinOutcome::Waiting),
+            Ok(Ran::Stopped) => Ok(JoinOutcome::Fault),
             Err(Stop::Refused(e)) => Err(error_name(e)),
             Err(Stop::Fault(f)) => panic!("the kernel stopped on {op:?} by core {core}: {f:?}"),
         };
@@ -2677,14 +2876,20 @@ impl World {
             }
             _ => {}
         }
-        if m_answer.is_err() {
+        // A refused call changed nothing, but for what a core does at
+        // every exit: registers of a thread that is gone are dropped.
+        if m_answer.is_err() && cored.joined.registers(core) == registers_before {
             assert!(
                 self.kernel == kernel_before,
                 "the kernel's memory changed on a refused {op:?}"
             );
         }
+        cored.seen.stopped_at_entry += u64::from(m == JoinOutcome::Fault);
         self.model = self.cored().joined.caps().clone();
-        if matches!(m, JoinOutcome::Done) {
+        // A call that only makes something waits too, when it finds a
+        // thread on another core that can no longer run there: what it
+        // made is made.
+        if matches!(m, JoinOutcome::Done | JoinOutcome::Waiting) {
             match note {
                 Note::Nothing => {}
                 Note::Made(d) => self.note_made(d),
@@ -2799,6 +3004,7 @@ impl World {
         };
         let mut largest = 0;
         let mut asked = 0;
+        let (mut named, mut dead) = (0u64, 0u64);
         for core in 0..CORES {
             let ctx = format!("core {core} after {after}");
             for (t, h) in j.tlb(core).into_iter().zip(hw.tlbs[core]) {
@@ -2857,6 +3063,40 @@ impl World {
             );
             largest = largest.max(r.entries);
             asked += r.waiting >> 63;
+            // What the core runs, and the threads its record names.
+            let raw = |o: Option<ObjId>| o.map(|o| self.object_of(o).0.at().raw());
+            let run = self.kernel.running(core as u32).unwrap();
+            assert_eq!(run.thread, raw(j.running(core)), "runs: {ctx}");
+            assert_eq!(run.space, raw(j.root_of(core)), "runs in: {ctx}");
+            assert_eq!(run.root, raw(j.loaded_root(core)), "walks from: {ctx}");
+            assert_eq!(run.registers, raw(j.registers(core)), "registers: {ctx}");
+            assert_eq!(hw.roots[core], run.root, "the root loaded: {ctx}");
+            assert_eq!(hw.registers[core], run.registers, "loaded: {ctx}");
+            let kernel_threads: HashSet<u64> = (0..r.threads)
+                .map(|i| self.kernel.record_thread(core as u32, i).unwrap())
+                .collect();
+            assert_eq!(kernel_threads.len(), usize::from(r.threads), "{ctx}");
+            let model_threads: HashSet<u64> = (0..OBJS as u16)
+                .filter(|id| j.record_stops(core, ObjId(*id)))
+                .map(|id| self.object_of(ObjId(id)).0.at().raw())
+                .collect();
+            let who = |raw: &u64| {
+                let found = self.headers.iter().find(|(_, h)| h.at().raw() == *raw);
+                found.map(|(id, _)| (*id, self.model.obj_view(ObjId(*id)).unwrap().caps))
+            };
+            assert_eq!(
+                kernel_threads,
+                model_threads,
+                "threads named: {ctx}; the kernel's are {:?}, cores run {:?} with registers {:?}",
+                kernel_threads.iter().map(who).collect::<Vec<_>>(),
+                (0..CORES).map(|c| j.running(c)).collect::<Vec<_>>(),
+                (0..CORES).map(|c| j.registers(c)).collect::<Vec<_>>(),
+            );
+            named += kernel_threads.len() as u64;
+            dead += (0..OBJS as u16)
+                .filter(|id| j.record_stops(core, ObjId(*id)))
+                .filter(|id| self.model.obj_view(ObjId(*id)).is_ok_and(|o| o.caps == 0))
+                .count() as u64;
         }
         let ctx = format!("the IOMMU after {after}");
         for (t, h) in j.device_tlb().into_iter().zip(hw.iotlb) {
@@ -2877,6 +3117,8 @@ impl World {
         let seen = &mut self.cored_mut().seen;
         seen.largest = seen.largest.max(largest);
         seen.asked_iommu += asked;
+        seen.threads_named += named;
+        seen.threads_held_dead += dead;
         seen.kept_by_record += kept;
     }
 
@@ -2989,7 +3231,12 @@ impl World {
     /// the capability in the slot. Whether it got it; `None` if the
     /// core is in the kernel.
     fn touch(&mut self, core: usize, slot: SlotRef) -> Option<bool> {
-        let found = self.walk_to(slot, false);
+        // A core that runs a thread walks from the root it loaded for
+        // it: it reaches what is mapped in that address space only.
+        let runs_in = self.kernel.running(core as u32).unwrap().space;
+        let found = self
+            .walk_to(slot, false)
+            .filter(|(held, _)| runs_in.is_none_or(|space| space == held.space));
         let cored = self.cored.as_deref_mut().unwrap();
         let m = match cored.joined.step(JoinStep::Touch { core, slot }) {
             Err(JoinError::NotEnabled) => return None,
@@ -3100,7 +3347,10 @@ impl World {
             Err(JoinError::NotEnabled) => false,
             other => panic!("{other:?} from a serve"),
         };
+        let ran = self.kernel.running(core as u32).unwrap().thread;
         let k = self.kernel.serve(core as u32, &mut cored.hw).unwrap();
+        let stopped = ran.is_some() && self.kernel.running(core as u32).unwrap().thread.is_none();
+        cored.seen.stopped_by_record += u64::from(stopped);
         cored.say(format!("core {core} serves: {m}"));
         assert_eq!(m, k, "core {core} serves");
         cored.seen.served += u64::from(m);
@@ -3183,6 +3433,7 @@ impl World {
             Ran::Done => JoinOutcome::Done,
             Ran::Preempted => JoinOutcome::Preempted,
             Ran::Waiting => JoinOutcome::Waiting,
+            Ran::Stopped => panic!("a core that waits made a call"),
         };
         cored.say(format!("core {core} looks again: {m:?}"));
         assert_eq!(m, k, "core {core} looks again");
@@ -3193,6 +3444,65 @@ impl World {
         }
         self.after_step(&format!("core {core} looked again"));
         Some(m)
+    }
+
+    /// The scheduler of a core picks the thread named by the
+    /// capability in the slot. Whether the core runs it now.
+    fn dispatch(&mut self, core: usize, thread: SlotRef) -> bool {
+        let named = self.model.cap(thread).ok().flatten();
+        let header = named
+            .filter(|c| c.kind == Kind::Thread)
+            .map(|c| self.headers[&c.obj.0]);
+        let cored = self.cored.as_deref_mut().unwrap();
+        let m = match cored.joined.step(JoinStep::Dispatch { core, thread }) {
+            Ok(JoinOutcome::Stepped) => true,
+            Err(JoinError::NotEnabled) => false,
+            other => panic!("{other:?} from a dispatch"),
+        };
+        let k = match header {
+            Some(h) => self.kernel.dispatch(core as u32, &mut cored.hw, h).unwrap(),
+            None => false,
+        };
+        cored.say(format!("core {core} is given {thread:?}: {m}"));
+        assert_eq!(m, k, "core {core} is given the thread in {thread:?}");
+        cored.seen.dispatched += u64::from(m);
+        self.after_step(&format!("core {core} was given {thread:?}"));
+        m
+    }
+
+    /// A core stops running its thread of its own accord.
+    fn yield_core(&mut self, core: usize) -> bool {
+        let cored = self.cored.as_deref_mut().unwrap();
+        let m = match cored.joined.step(JoinStep::Yield { core }) {
+            Ok(JoinOutcome::Stepped) => true,
+            Err(JoinError::NotEnabled) => false,
+            other => panic!("{other:?} from a yield"),
+        };
+        let k = self.kernel.yield_core(core as u32, &mut cored.hw).unwrap();
+        cored.say(format!("core {core} yields: {m}"));
+        assert_eq!(m, k, "core {core} yields");
+        cored.seen.yielded += u64::from(m);
+        self.after_step(&format!("core {core} yielded"));
+        m
+    }
+
+    /// A core saves the registers it has loaded.
+    fn save_registers(&mut self, core: usize) -> bool {
+        let cored = self.cored.as_deref_mut().unwrap();
+        let m = match cored.joined.step(JoinStep::SaveFpu { core }) {
+            Ok(JoinOutcome::Stepped) => true,
+            Err(JoinError::NotEnabled) => false,
+            other => panic!("{other:?} from saving registers"),
+        };
+        let k = self
+            .kernel
+            .save_registers(core as u32, &mut cored.hw)
+            .unwrap();
+        cored.say(format!("core {core} saves registers: {m}"));
+        assert_eq!(m, k, "core {core} saves registers");
+        cored.seen.registers_saved += u64::from(m);
+        self.after_step(&format!("core {core} saved registers"));
+        m
     }
 
     /// Every party answers every record, and every core that waited
@@ -3661,7 +3971,9 @@ fn thread_op(w: &World, rng: &mut Rng) -> Op {
             .copied()
             .filter(|t| w.model.can_run(*t) && w.model.thread_space(*t).is_some())
             .collect();
-        let any: Vec<ObjId> = w.headers.keys().copied().map(ObjId).collect();
+        // In order: a world must run the same way each time.
+        let mut any: Vec<ObjId> = w.headers.keys().copied().map(ObjId).collect();
+        any.sort_unstable_by_key(|o| o.0);
         match rng.below(10) {
             0 => rng.pick(&any),
             1..=2 => rng.pick(&threads),
@@ -3760,7 +4072,9 @@ fn wait_op(w: &World, rng: &mut Rng) -> Op {
         .copied()
         .filter(|t| w.model.can_run(*t) && w.model.thread_space(*t).is_some())
         .collect();
-    let any: Vec<ObjId> = w.headers.keys().copied().map(ObjId).collect();
+    // In order: a world must run the same way each time.
+    let mut any: Vec<ObjId> = w.headers.keys().copied().map(ObjId).collect();
+    any.sort_unstable_by_key(|o| o.0);
     let thread = match rng.below(12) {
         0 => rng.pick(&any),
         1..=2 => rng.pick(&threads),
@@ -5615,10 +5929,9 @@ fn device_op(w: &World, rng: &mut Rng) -> Op {
         }
         25..=49 => {
             let space = space_slot(w, rng);
-            let tables: Vec<ObjId> = w
-                .headers
-                .keys()
-                .copied()
+            // In the order of the model's objects, not a hash map's: a
+            // world must run the same way each time.
+            let tables: Vec<ObjId> = (0..OBJS as u16)
                 .map(ObjId)
                 .filter(|t| w.model.obj_view(*t).unwrap().kind == Some(Kind::PageTable))
                 .collect();
@@ -5825,7 +6138,10 @@ fn a_device_frame_is_registers_and_nothing_else() {
 /// memory among them. Returns the CNode the threads and their
 /// SchedContexts are in, the threads' root CNode and the third.
 fn wait_world() -> (Box<World>, ObjId, ObjId, ObjId) {
-    let mut w = Box::new(World::boot_all(BIG_BITS, true, true, true));
+    wait_world_in(Box::new(World::boot_all(BIG_BITS, true, true, true)))
+}
+
+fn wait_world_in(mut w: Box<World>) -> (Box<World>, ObjId, ObjId, ObjId) {
     w.ipc = true;
     let make = |w: &mut World, untyped, kind, bits, dsts: Vec<SlotRef>| {
         assert_eq!(
@@ -6768,7 +7084,40 @@ fn core_op(w: &World, rng: &mut Rng) -> Op {
                     dsts,
                 };
             }
-            Op::Mint(..) | Op::At(..) => continue,
+            Op::Mint(..) | Op::At(..) | Op::Fault(..) => continue,
+            // A thread's calls, in the shapes the joined model has: up
+            // to three capabilities, given away or copied whole, one
+            // slot for the answer's, anything accepted. The caller is
+            // whatever thread the core runs.
+            Op::RevokeAs(_, s, budget) => return Op::Revoke(s, budget),
+            Op::Call(t, via, mut items, mut into, _, budget) => {
+                items.truncate(3);
+                for (_, g) in &mut items {
+                    if *g != Give::Move {
+                        *g = Give::Copy(Rights::ALL);
+                    }
+                }
+                into.truncate(1);
+                if into.is_empty() {
+                    into.push(via);
+                }
+                return Op::Call(t, via, items, into, Accept::ANY, budget);
+            }
+            Op::Recv(t, at, reply, mut into, _, budget) => {
+                into.truncate(3);
+                if into.is_empty() {
+                    into.push(at);
+                }
+                return Op::Recv(t, at, reply, into, Accept::ANY, budget);
+            }
+            Op::Reply(reply, mut items) => {
+                items.truncate(1);
+                for (_, g) in &mut items {
+                    *g = Give::Copy(Rights::ALL);
+                }
+                return Op::Reply(reply, items);
+            }
+            Op::SendNow(via, _, budget) => return Op::SendNow(via, Vec::new(), budget),
             // What takes mappings away, more often than not with a
             // budget that the record's room cuts short.
             Op::Delete(s, _) if rng.chance(50) => return Op::Delete(s, 40),
@@ -6786,6 +7135,21 @@ fn core_step(w: &mut World, rng: &mut Rng) {
         Some(s) if rng.chance(90) => s,
         _ => any_slot(w, rng),
     };
+    if w.sched && rng.chance(22) {
+        match rng.below(10) {
+            0..=5 => {
+                let thread = slot_of(w, rng, Kind::Thread);
+                w.dispatch(core, thread);
+            }
+            6..=7 => {
+                w.yield_core(core);
+            }
+            _ => {
+                w.save_registers(core);
+            }
+        }
+        return;
+    }
     match rng.below(100) {
         0..=49 => {
             if w.cored().joined.is_waiting(core) {
@@ -7208,6 +7572,392 @@ fn a_table_under_the_iommus_pointer_waits_for_the_iommu() {
     assert_eq!(w.retire(0), Some(JoinOutcome::Done));
     assert!(w.model.obj_view(leaf_obj).unwrap().kind.is_none());
     assert_eq!(w.retire(1), Some(JoinOutcome::Done));
+}
+
+/// The world of waiting threads run by cores, with what a thread needs
+/// to be run: its address space has a top table and three more below
+/// it, and a frame mapped at the bottom. Returns the CNodes of
+/// `wait_world` and a fourth with the tables: the top one in slot 0,
+/// the last in slot 3.
+fn run_world() -> (Box<World>, ObjId, ObjId, ObjId, ObjId) {
+    let booted = Box::new(World::boot_inner(BIG_BITS, true, true, true, true));
+    let (mut w, a, b, c) = wait_world_in(booted);
+    let at = |cnode, index| SlotRef { cnode, index };
+    let make = |w: &mut World, kind, dsts: Vec<SlotRef>| {
+        let op = Op::Retype {
+            untyped: S::BOOT_UNTYPED_SLOT,
+            kind,
+            bits: 0,
+            dsts,
+        };
+        assert_eq!(w.apply(&op), Ok(true));
+    };
+    make(&mut w, Kind::CNode, vec![at(b, 5)]);
+    let d = object(&w, at(b, 5));
+    make(&mut w, Kind::PageTable, (0..4).map(|i| at(d, i)).collect());
+    let space = at(a, 4);
+    let chain = [
+        TableAt::Top,
+        TableAt::Lower,
+        TableAt::Under(object(&w, at(d, 1))),
+        TableAt::Under(object(&w, at(d, 2))),
+    ];
+    for (i, place) in chain.into_iter().enumerate() {
+        let op = Op::MapTable(at(d, i as u16), space, place);
+        assert_eq!(w.apply(&op), Ok(true), "{op:?}");
+    }
+    let leaf = object(&w, at(d, 3));
+    let op = Op::Map(at(c, 0), space, leaf, Access::Write, None);
+    assert_eq!(w.apply(&op), Ok(true));
+    (w, a, b, c, d)
+}
+
+/// Threads run by three cores: a core is given a thread, runs it,
+/// yields; the thread's calls are made by the core that runs it; a
+/// call that leaves a thread on another core unable to run there
+/// names it in its record, and the thread stays, whatever becomes of
+/// its capabilities, until that core has stopped. After every step
+/// what each core runs, the top table it walks from, whose registers
+/// it has loaded and the threads each record names are the model's.
+#[test]
+fn three_cores_run_threads_alike_in_both() {
+    const PER_WORLD: u64 = 400;
+    let worlds = steps() / 8 / PER_WORLD;
+    let mut total = CoreSeen::default();
+    let (mut saved, mut dropped) = (0, 0);
+    let only: Option<u64> = std::env::var("COLUMEN_WORLD")
+        .ok()
+        .and_then(|s| s.parse().ok());
+    for seed in (1..=worlds).filter(|s| only.is_none_or(|o| o == *s)) {
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        if std::env::var_os("COLUMEN_SHOW_CALLS").is_some() {
+            eprintln!("world {seed}");
+        }
+        let mut w = run_world().0;
+        for _ in 0..PER_WORLD {
+            if w.cnodes().is_empty() {
+                break;
+            }
+            core_step(&mut w, &mut rng);
+        }
+        w.settle();
+        let cored = w.cored.as_deref().unwrap();
+        let s = &cored.seen;
+        total.dispatched += s.dispatched;
+        total.yielded += s.yielded;
+        total.registers_saved += s.registers_saved;
+        total.stopped_at_entry += s.stopped_at_entry;
+        total.stopped_by_record += s.stopped_by_record;
+        total.threads_named += s.threads_named;
+        total.threads_held_dead += s.threads_held_dead;
+        total.calls += s.calls;
+        total.waited += s.waited;
+        total.loaded += s.loaded;
+        saved += cored.hw.saved;
+        dropped += cored.hw.dropped;
+    }
+    eprintln!("{total:?} saved {saved} dropped {dropped}");
+    if only.is_none() {
+        assert!(total.dispatched > worlds && total.yielded > 0 && total.registers_saved > 0);
+        assert!(total.stopped_at_entry > 0 && total.stopped_by_record > 0);
+        assert!(total.threads_named > 0 && total.threads_held_dead > 0);
+        assert!(saved > 0 && dropped > 0 && total.loaded > 0);
+    }
+}
+
+/// Review finding C41-1. A thread stopped by a call on another core
+/// makes no call of its own before its core has answered: at the next
+/// entry the core finds that it can no longer run and stops running
+/// it, and the call (here, to start itself again) is not made.
+#[test]
+fn a_thread_stopped_from_another_core_makes_no_call_of_its_own() {
+    let (mut w, a, ..) = run_world();
+    let t = slot(a, 0);
+    let header = w.headers[&object(&w, t).0].at().raw();
+    assert!(w.dispatch(1, t));
+    assert_eq!(by(&mut w, 0, Op::Suspend(t)), JoinOutcome::Waiting);
+    assert_eq!(w.kernel.record(0).unwrap().threads, 1);
+    assert_eq!(w.kernel.record_thread(0, 0).unwrap(), header);
+    assert_eq!(w.kernel.running(1).unwrap().thread, Some(header));
+    assert_eq!(by(&mut w, 1, Op::Resume(t)), JoinOutcome::Fault);
+    let run = w.kernel.running(1).unwrap();
+    assert_eq!(
+        (run.thread, run.root, run.registers),
+        (None, None, Some(header))
+    );
+    assert!(!w.model.can_run(object(&w, t)));
+    // When it answers, the registers are saved into the thread.
+    assert!(w.serve(1));
+    assert_eq!(w.kernel.running(1).unwrap().registers, None);
+    assert_eq!((w.cored().hw.saved, w.cored().hw.dropped), (1, 0));
+    assert!(w.serve(2));
+    assert_eq!(w.retire(0), Some(JoinOutcome::Done));
+    // Stopped is stopped: nothing gives it to a core.
+    assert!(!w.dispatch(1, t));
+}
+
+/// A thread whose last capability goes while another core runs it is
+/// named in the record of the call and stays, object and memory, until
+/// that core has stopped running it and dropped its registers: the
+/// core would otherwise save them into memory that is something else
+/// by then.
+#[test]
+fn a_thread_destroyed_while_another_core_runs_it_stays_until_that_core_stops() {
+    let (mut w, a, ..) = run_world();
+    let t = slot(a, 0);
+    let t_obj = object(&w, t);
+    let header = w.headers[&t_obj.0].at().raw();
+    assert!(w.dispatch(1, t));
+    assert_eq!(by(&mut w, 0, Op::Delete(t, 10)), JoinOutcome::Waiting);
+    let o = w.model.obj_view(t_obj).unwrap();
+    assert!(o.kind == Some(Kind::Thread) && o.caps == 0 && o.held == 1);
+    assert_eq!(w.kernel.record_thread(0, 0).unwrap(), header);
+    assert_eq!(w.kernel.running(1).unwrap().thread, Some(header));
+    // The other core has answered; the one that runs it has not.
+    assert!(w.serve(2));
+    assert_eq!(w.retire(0), Some(JoinOutcome::Waiting));
+    assert!(w.model.obj_view(t_obj).unwrap().kind.is_some());
+    // Memory that the thread takes up is not free meanwhile.
+    assert!(w.serve(1));
+    let run = w.kernel.running(1).unwrap();
+    assert_eq!((run.thread, run.registers), (None, None));
+    assert_eq!((w.cored().hw.saved, w.cored().hw.dropped), (0, 1));
+    assert_eq!(w.retire(0), Some(JoinOutcome::Done));
+    assert!(w.model.obj_view(t_obj).unwrap().kind.is_none());
+}
+
+/// A thread that is destroyed in steps (its own slot holds the last
+/// capability to its root CNode) and becomes part of another
+/// destruction has no capability from then on. If a core still has its
+/// registers loaded it is named and held; when that record is retired
+/// the thread is still part of the destruction, and goes when its turn
+/// there comes, not before. (Found by the random run in the model,
+/// which released it at the record's retirement: finding C-K5b-1.)
+#[test]
+fn a_thread_named_while_part_of_a_destruction_goes_when_its_turn_comes() {
+    let (mut w, a, b, ..) = run_world();
+    let t = slot(a, 0);
+    let t_obj = object(&w, t);
+    let own = slot(b, 6);
+    let make = Op::Retype {
+        untyped: S::BOOT_UNTYPED_SLOT,
+        kind: Kind::CNode,
+        bits: 0,
+        dsts: vec![own],
+    };
+    assert_eq!(w.apply(&make), Ok(true));
+    assert_eq!(w.apply(&Op::SetRoot(t, own, 10)), Ok(true));
+    assert_eq!(w.apply(&Op::Delete(own, 10)), Ok(true));
+    // Core 1 ran it and has its registers still.
+    assert!(w.dispatch(1, t));
+    assert!(w.yield_core(1));
+    // Its destruction begins and stops: the root CNode is to do.
+    assert_eq!(by(&mut w, 0, Op::Delete(t, 1)), JoinOutcome::Preempted);
+    let o = w.model.obj_view(t_obj).unwrap();
+    assert!(o.dying && o.caps == 1 && o.held == 0, "{o:?}");
+    // The CNode its capability is in goes, a step at a time.
+    let mut held_as_member = false;
+    for _ in 0..60 {
+        match by(&mut w, 0, Op::Delete(root(2), 1)) {
+            JoinOutcome::Done => break,
+            JoinOutcome::Preempted => {}
+            JoinOutcome::Waiting => {
+                let o = w.model.obj_view(t_obj).unwrap();
+                let member = o.kind.is_some() && o.caps == 0 && o.dying && o.held == 1;
+                let ended = w.settle_one(0);
+                if member {
+                    // Its record is retired; its turn has not come.
+                    let o = w.model.obj_view(t_obj).unwrap();
+                    assert!(o.kind.is_some() && o.dying && o.held == 0);
+                    assert_eq!(w.kernel.running(1).unwrap().registers, None);
+                    held_as_member = true;
+                }
+                if ended == Ok(true) {
+                    break;
+                }
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(held_as_member);
+    assert!(w.model.obj_view(t_obj).unwrap().kind.is_none());
+
+    // The same in one call each: the thread's turn comes in the call
+    // that takes its last capability (first the other destruction's,
+    // then its own), and it is named and held there, not released.
+    for own_end in [false, true] {
+        let (mut w, a, b, ..) = run_world();
+        let t = slot(a, 0);
+        let t_obj = object(&w, t);
+        let own = slot(b, 6);
+        let make = Op::Retype {
+            untyped: S::BOOT_UNTYPED_SLOT,
+            kind: Kind::CNode,
+            bits: 0,
+            dsts: vec![own],
+        };
+        assert_eq!(w.apply(&make), Ok(true));
+        assert_eq!(w.apply(&Op::SetRoot(t, own, 10)), Ok(true));
+        assert_eq!(w.apply(&Op::Delete(own, 10)), Ok(true));
+        assert!(w.dispatch(1, t));
+        assert!(w.yield_core(1));
+        assert_eq!(by(&mut w, 0, Op::Delete(t, 1)), JoinOutcome::Preempted);
+        let end = if own_end { t } else { root(2) };
+        assert_eq!(by(&mut w, 0, Op::Delete(end, 1000)), JoinOutcome::Waiting);
+        let o = w.model.obj_view(t_obj).unwrap();
+        assert!(o.kind == Some(Kind::Thread) && o.caps == 0 && o.held == 1);
+        assert_eq!(w.kernel.record(0).unwrap().threads, 1);
+        assert!(w.kernel.running(1).unwrap().registers.is_some());
+        w.settle();
+        assert_eq!(w.kernel.running(1).unwrap().registers, None);
+        assert!(w.model.obj_view(t_obj).unwrap().kind.is_none(), "{own_end}");
+    }
+}
+
+/// A thread that waits leaves its core in the call that makes it wait,
+/// with no record: nothing has to be told to anyone. Its registers
+/// stay loaded where it ran, so when it can run again it starts there,
+/// or elsewhere once that core has saved them.
+#[test]
+fn a_thread_that_waits_leaves_its_core_and_its_registers_stay() {
+    let (mut w, a, ..) = run_world();
+    let (first, second) = (slot(a, 0), slot(a, 1));
+    let (f, s) = (object(&w, first), object(&w, second));
+    let at = |index| A { via: None, index };
+    assert!(w.dispatch(1, first));
+    let recv = Op::Recv(f, at(0), at(1), vec![at(6)], Accept::ANY, 10);
+    assert_eq!(by(&mut w, 1, recv), JoinOutcome::Done);
+    let run = w.kernel.running(1).unwrap();
+    assert!(run.thread.is_none() && run.registers.is_some());
+    assert_eq!(w.kernel.record(1).unwrap().entries, 0);
+    // A caller on another core meets it, and waits for the answer.
+    assert!(w.dispatch(2, second));
+    let call = Op::Call(s, at(0), Vec::new(), vec![at(6)], Accept::ANY, 10);
+    assert_eq!(by(&mut w, 2, call), JoinOutcome::Done);
+    assert!(w.kernel.running(2).unwrap().thread.is_none());
+    // The receiver can run again: where its registers are, or
+    // elsewhere once they are saved.
+    assert!(!w.dispatch(0, first));
+    assert!(w.save_registers(1));
+    assert!(w.dispatch(0, first));
+    let reply = slot(object(&w, slot(a, 5)), 1);
+    assert_eq!(
+        by(&mut w, 0, Op::Reply(reply, Vec::new())),
+        JoinOutcome::Done
+    );
+    assert!(w.dispatch(2, second));
+    assert_eq!((w.cored().hw.saved, w.cored().hw.dropped), (1, 0));
+    // A core given another thread saves the registers it has into the
+    // thread they are of; nothing is dropped while that thread lives.
+    assert!(w.yield_core(2) && w.yield_core(0));
+    assert!(w.save_registers(2));
+    assert!(w.dispatch(0, second));
+    assert_eq!((w.cored().hw.saved, w.cored().hw.dropped), (3, 0));
+    assert!(w.dispatch(1, first));
+}
+
+/// Review finding C-K5-3: the most one step names is counted. A
+/// message that gives away three mapped capabilities takes three
+/// mappings away in the one step of the meeting; that is `STEP_MOST`,
+/// reached here and never exceeded anywhere (`compare_cores` checks
+/// the kernel's count after every step of every world).
+#[test]
+fn a_message_names_three_mappings_in_one_step_and_no_step_names_more() {
+    let (mut w, a, _, c, d) = run_world();
+    let (receiver, sender) = (slot(a, 0), slot(a, 1));
+    let (r, s) = (object(&w, receiver), object(&w, sender));
+    let leaf = object(&w, slot(d, 3));
+    let make = Op::Retype {
+        untyped: S::BOOT_UNTYPED_SLOT,
+        kind: Kind::Frame,
+        bits: 0,
+        dsts: vec![slot(c, 5), slot(c, 6)],
+    };
+    assert_eq!(w.apply(&make), Ok(true));
+    for frame in [slot(c, 5), slot(c, 6)] {
+        let map = Op::Map(frame, slot(a, 4), leaf, Access::Read, None);
+        assert_eq!(w.apply(&map), Ok(true));
+    }
+    let at = |via, index| A { via, index };
+    // The receiver waits with three slots to take capabilities in.
+    assert!(w.dispatch(1, receiver));
+    let into = vec![at(None, 6), at(Some(5), 4), at(Some(5), 5)];
+    let recv = Op::Recv(r, at(None, 0), at(None, 1), into, Accept::ANY, 10);
+    assert_eq!(by(&mut w, 1, recv), JoinOutcome::Done);
+    // Another core holds translations of all three frames.
+    for frame in [slot(c, 0), slot(c, 5), slot(c, 6)] {
+        assert_eq!(w.touch(2, frame), Some(true));
+    }
+    assert!(w.dispatch(0, sender));
+    let gifts = [0, 5, 6].map(|i| (at(Some(3), i), Give::Move)).to_vec();
+    let call = Op::Call(s, at(None, 0), gifts, vec![at(Some(5), 6)], Accept::ANY, 10);
+    assert_eq!(by(&mut w, 0, call), JoinOutcome::Waiting);
+    assert_eq!(w.kernel.record(0).unwrap().entries, 3);
+    assert_eq!(
+        w.kernel.most_in_a_step(),
+        u64::from(columen_core::STEP_MOST)
+    );
+    // The caller waits for the answer: it has left its core, and the
+    // core waits in the kernel for the other cores all the same.
+    assert_eq!(w.kernel.running(0).unwrap().thread, None);
+    for frame in [slot(c, 0), slot(c, 5), slot(c, 6)] {
+        assert!(w.model.slot_view(frame).unwrap().cap.is_none());
+    }
+    w.settle();
+    assert_eq!(w.touch(2, slot(c, 0)), Some(false));
+}
+
+/// A core runs a thread from the top table the address space had when
+/// it was given the thread. When that table is taken out, the record
+/// names it and the space: the core stops running the thread when it
+/// answers, or at its next entry if that comes first, and the table
+/// stays until then.
+#[test]
+fn a_core_stops_a_thread_whose_top_table_was_taken_out() {
+    for case in 0..3 {
+        let answers_first = case == 0;
+        let (mut w, a, b, c, d) = run_world();
+        let (t, top, frame) = (slot(a, 0), slot(d, 0), slot(c, 0));
+        let top_obj = object(&w, top);
+        let fresh = slot(b, 6);
+        let make = Op::Retype {
+            untyped: S::BOOT_UNTYPED_SLOT,
+            kind: Kind::PageTable,
+            bits: 0,
+            dsts: vec![fresh],
+        };
+        assert_eq!(w.apply(&make), Ok(true));
+        assert!(w.dispatch(1, t));
+        assert_eq!(w.touch(1, frame), Some(true));
+        assert_eq!(by(&mut w, 0, Op::Delete(top, 10)), JoinOutcome::Waiting);
+        assert!(w.kernel.running(1).unwrap().root.is_some());
+        if case == 2 {
+            // A new top table before the core enters: the space can
+            // be run in again, but not from the table this core has.
+            let install = Op::MapTable(fresh, slot(a, 4), TableAt::Top);
+            assert_eq!(by(&mut w, 2, install), JoinOutcome::Waiting);
+        }
+        if answers_first {
+            assert!(w.serve(1));
+        } else {
+            assert_eq!(by(&mut w, 1, Op::Suspend(slot(a, 1))), JoinOutcome::Fault);
+            assert!(w.model.can_run(object(&w, slot(a, 1))));
+        }
+        let run = w.kernel.running(1).unwrap();
+        assert_eq!((run.thread, run.root), (None, None));
+        assert!(w.model.obj_view(top_obj).unwrap().kind.is_some());
+        w.settle();
+        assert!(w.model.obj_view(top_obj).unwrap().kind.is_none());
+        if case == 2 {
+            // It runs again, from the new table.
+            let fresh = w.headers[&object(&w, fresh).0].at().raw();
+            assert!(w.dispatch(1, t));
+            assert_eq!(w.kernel.running(1).unwrap().root, Some(fresh));
+        } else {
+            // No top table: nothing runs in the space.
+            assert!(!w.dispatch(1, t));
+        }
+    }
 }
 
 /// Review finding C-K5a-6. The IOMMU reports by the serial number of a

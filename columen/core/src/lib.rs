@@ -41,7 +41,7 @@ mod wait;
 
 pub use addr::Reach;
 pub use check::Keys;
-pub use cores::{CoreMemory, Hardware, Named, Ran, RecordView, RECORD_FULL, STEP_MOST};
+pub use cores::{CoreMemory, Hardware, Named, Ran, RecordView, RunView, RECORD_FULL, STEP_MOST};
 pub use handle::{CapWord, DevicePlace, GrantFor, Header, MapRecord, NewHeader, SlotAt};
 pub use kernel::{
     Boot, DeviceMemory, Kernel, Progress, SlotLinks, SlotName, Stop, BOOT_UNTYPED_INDEX,

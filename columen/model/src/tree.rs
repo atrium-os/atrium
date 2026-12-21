@@ -364,12 +364,15 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(())
     }
 
-    /// A record that named the frame has been retired. If it was the last
-    /// and no capability names the frame, the object goes now.
+    /// A record that named the object has been retired. If it was the
+    /// last and no capability names the object, the object goes now;
+    /// unless it is still part of a destruction made in steps (a thread
+    /// with a root CNode to let go of): then it goes when its turn in
+    /// that destruction comes (`release_member`).
     pub(crate) fn let_go(&mut self, frame: ObjId) -> Result<(), Error> {
         let o = self.obj_mut(frame)?;
         o.held = o.held.checked_sub(1).ok_or(Error::Internal)?;
-        if o.held == 0 && o.caps == 0 {
+        if o.held == 0 && o.caps == 0 && !o.dying {
             self.release(frame)?;
         }
         Ok(())
