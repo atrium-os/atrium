@@ -2900,3 +2900,68 @@ Mine:
 Planted faults: 47 in `extended.rs`, `registers.rs`, the machine, the trap
 judgement and the boot, all found; one escaped first (the user half's end taken
 as `1 << 48`: the tests used the constant itself) and got its literal.
+
+Review of (b) (86b445b, 2026-12-22): no High. Taken in with step (c): the
+standard form cannot be built outside a smoke image and the image script looks at
+the restore instruction; the recovery needs the kernel's code segment, vector 13
+and the exact address; a program's own bases are never passed through `clean`
+(`registers::taken` checks nothing, `leave` refuses only what the processor would
+fault on); the test line with a base of GS in the kernel's half. The first state's
+own load is the same instruction and so the same address: a refusal there is not
+gone on from by the machine (`Broken::NoFirstState`, sticky), which is the stop
+the review asked for one level up. Owed with (d): "leaving with a refusal not
+taken up stops", with its planted fault. Run on the Ryzen 9 9900X under KVM and
+Vaahana: mask 0xe7, 2432 bytes, compacted form, the spoiled area refused and
+gone on from.
+
+## Step H3 (c): the ways in and the way out (2026-12-22)
+
+As built: `docs/spec/columen-hal.md` §10g. Not yet reviewed. It departs from the
+reviewed note in one point the review should look at first: **no entry but the
+one of `SYSCALL` touches GS, and that one exchanges it back before it joins the
+others**, where the note (C-H3-3) had entries decide by reading the base. The
+argument is in §10g; what it rests on is that no code of the kernel reads through
+GS, which the image's disassembly can be searched for.
+
+Mine:
+- **C-H3c-1 (High as designed, fixed before it ran).** The note's `FMASK` cleared
+  interrupts, direction, trap and alignment check. A program can set the
+  nested-task flag with `POPF`; `SYSCALL` would keep it, and the kernel's `IRETQ`
+  faults with it set: a kernel fault at will. `FMASK` clears it too; the test
+  image's program makes such a call (`call-with-nested-task-flag`), and the
+  planted fault (the flag left out of the mask) fails the host test and stops
+  the smoke boot.
+- **C-H3c-2 (Medium, fixed).** `SYSCALL` in the last two bytes of the user's half
+  saves a return address that is not canonical, and `IRETQ` to it faults in the
+  kernel. `registers::leave` refuses an instruction pointer at or above
+  `1 << 47`; the caller makes it the thread's fault. The same for a base that is
+  not canonical, which no saved base can be.
+- **C-H3c-3 (Low, fixed).** The firmware's local descriptor table register was
+  left as found. `load_tables` loads none.
+- **C-H3c-4 (Low, open until (d)).** The first program is mapped by the test
+  image's own stores into the lower half, not through the kernel's calls. It
+  shows the entry code and the judgement; it shows nothing about address spaces.
+  It goes when the root task is there.
+- **C-H3c-5 (Low, open).** The frame check adds up what a function takes from
+  the stack pointer in its disassembly. It bounds a frame, not a chain of calls;
+  the measured depth (1056 bytes at the last call of the test image) is one path.
+- **C-H3c-6 (Low, open, H4).** The context an entry works on is found through a
+  word at the top of the core's call stack, written once by the image. For more
+  cores each gets its own; the boot state on the loader's stack (C-H3a-3) is the
+  same matter.
+
+Planted faults: 67 in `syscall.rs`, `registers.rs`, the trap judgement, the boot
+and the stacks, all found by the host tests after three tests were added (a step
+at the call entry under a code segment that is nobody's; the test image's eight
+pages counted by what is left for everybody else; the two kept words of a call
+stack as written-out addresses). Six more in the entry code and the registers'
+values, looked for by the smoke boot on copies: the second `SWAPGS` left out
+(double fault, found), the nested-task flag left out of `FMASK` (general
+protection at the kernel's `IRETQ`, found), the core's addresses computed wrongly
+(found), the gate of vector 0x80 opened to programs (found). **Two the emulator
+does not show**: the trap flag left out of `FMASK` (QEMU's translator does not
+step the kernel after `SYSCALL`; to be run under KVM), and `SYSENTER` given a
+code segment (the emulated processor and the Ryzen both refuse the instruction
+in 64-bit mode whatever the register holds; only an Intel processor would show
+it). Both are found by the host tests of the values.
+

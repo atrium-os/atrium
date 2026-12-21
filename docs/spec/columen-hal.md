@@ -1130,9 +1130,12 @@ refused, the kernel to go on, and the first state to load after it:
 `COLUMEN-TEST refused-state ok`.
 
 **What ran.** Smoke under QEMU: 31 of 31, with `XRSTOR` refusing the area and the
-kernel going on. Planted faults: see the register. The compacted form
-(`XSAVES` and `XRSTORS`) has not run on a real processor yet: the test image on the
-Ubuntu machine under KVM is the next run, and its result is added here.
+kernel going on. Planted faults: see the register. On the Ubuntu machine
+(Ryzen 9 9900X) the test image of 86b445b ran the compacted form on the real
+processor, under QEMU with KVM and under Vaahana with KVM: mask 0xe7 (x87, SSE, AVX,
+AVX-512), 2432 bytes saved, `XRSTORS` refused the spoiled area, the kernel went on,
+`COLUMEN-TEST refused-state ok`, exit code 33 under QEMU. Vaahana ignores the write
+to the exit port and the cores halt at `idle`. Logs there: `~/atrium-vm/columen-h3b/`.
 
 **Not built in this step, and owed.** `Thread.WriteRegisters` and `ReadRegisters`
 as calls: the kernel proper has no method for them yet; the function they will go
@@ -1143,6 +1146,118 @@ processor. `Machine::refused()` is asked by nobody yet: the dispatch path that
 stops the thread with a fault and tells the core it holds nobody's registers comes
 with (c) and (d). The exit to user mode must clean the saved registers again
 before `IRET` (c).
+
+### 10g. As built (H3 step (c): the ways in and the way out, 2026-12-22)
+
+**What differs from the note in §5b, and why.**
+- *The kernel never uses GS, so no entry has to find out whose base is loaded.*
+  H3-3 had every entry that can come from kernel mode read the GS base and compare
+  it with the core's block. As built there is nothing to compare: the entry of
+  `SYSCALL` is the only code that needs a register to find the kernel's stack
+  with, so it alone executes `SWAPGS`, takes the stack, pushes, and executes
+  `SWAPGS` again, five instructions later, with interrupts off. Every other entry
+  arrives on a stack the processor chose (the task state segment's, or a stack of
+  its own) and leaves GS alone. The program's base stays loaded while the kernel
+  runs, and the kernel does not read through it. Which core an entry is on comes
+  from the stack pointer: all stacks of a core lie in that core's 128 KiB of the
+  kernel's own region, so the entry code masks the stack pointer and passes the
+  result. The planted fault "an `IRET` with a bad stack segment must not run
+  kernel code on the user's GS base" has no subject left: such a fault is a
+  kernel fault at a kernel address and stops like any other.
+- *`SYSCALL` makes the same frame as an interrupt.* Its entry pushes the five
+  words the processor pushes at an interrupt (the user's two segments as
+  constants, the stack pointer, the flags from R11, the return address from RCX),
+  a zero and a number no vector has (256; 257 for the entry of 32-bit code), and
+  joins the common code. There is one frame layout and one way out, `IRETQ`.
+- *The registers are saved on the core's stack, not into the thread.* The stub
+  pushes them as in step (a); safe code copies them into the thread's area
+  (`registers::taken`) and builds what is restored (`registers::leave`). The
+  kernel has one stack per core and never sleeps, so the frame at the top of the
+  call stack is always "what runs when this entry returns".
+- *`SYSENTER` has no stub.* Its segment register is zero, so the processor
+  refuses the instruction in the program (general protection; on AMD the
+  instruction does not exist in 64-bit mode). Stack and entry are zero as well.
+- *`FMASK` also clears the nested-task flag* (finding C-H3c-1 below).
+
+**`columen-hal`**
+- `syscall.rs` (new): the eight registers and their values (`STAR` for the
+  kernel's segments, `LSTAR`, `CSTAR`, `FMASK` = trap, interrupts, direction,
+  nested task, alignment check; the three of `SYSENTER` zero; the base `SWAPGS`
+  exchanges = the core's page of tables through the direct map), `apply` (the two
+  entries must lie in the image and the page in the kernel's half before anything
+  is written; each register is written and read back), the two entry numbers, the
+  places in the core's page (the stack is read from the task state segment's own
+  word at 0x104, so the entry and the processor cannot disagree; the scratch word
+  at 0x200), and the trap page as bytes (`0F 05 C3`, the rest `INT3`) with
+  `calls_in`, which finds every place a `SYSCALL` begins. 5 tests.
+- `registers.rs`: `taken` (a frame and the two bases as a thread's registers,
+  unchecked: they are the thread's own doing), `leave` (the frame that is
+  restored: the user's two segments as constants whatever was saved; the flags
+  cut to those a program can set itself with interrupts on, so never I/O
+  privilege, virtual 8086 or the virtual interrupt pair; the stack pointer as
+  saved; refused if the instruction pointer is at or above `1 << 47`, which is
+  what `SYSCALL` at the last bytes of the user's half saves, or if a base is not
+  canonical), `canonical`. 3 more tests.
+- `paging.rs`: the top 16 bytes of a call stack are kept (`Stacks::enter`,
+  `Stacks::kept`): the last word is the image's, and the first frame ends below
+  it. Every word of a call stack is filled with `STACK_FILL` at boot.
+
+**`columen-kernel`**
+- `trap.rs`: an entry whose code segment is the user's is named and not decided
+  (`Trapped::User(Entry::Call | Fault | Interrupt)`; a call from 32-bit code is
+  an invalid-opcode fault; a non-maskable interrupt or machine check stops
+  whoever ran). The single step that is gone on from is now only the one at the
+  first instruction of a call entry (`Places`), as the review of (a) asked; any
+  other step in the kernel stops. The refused load needs the kernel's code
+  segment, vector 13 and the exact address. 7 tests.
+- `lib.rs`: after the tables are loaded the ways in are set
+  (`Stopped::Calls`); `Facts` has the stack's first frame, the kept word, the
+  call stack's memory, the entries and the core's page.
+
+**`columen-arch-x86_64`** (unsafe 49 lines): the two call entries and the label
+the way out starts at, in the same assembly; `Core::calls`, `bases`, `set_bases`
+(refuses a base the processor would fault on), `Core::leave` (the first way out:
+the stack pointer set to a frame, then the common restore), `Entered::kept`
+(the image's word at the top of the call stack as a reference),
+`Entered::exchanged_base`, `LLDT` with no table in `load_tables`. With the `test`
+feature: a program of 256 bytes for the test image. `Core::step` is gone: a step
+in the kernel now stops.
+
+**The image.** `columen_trap(frame, own)`. An ordinary image has no program, and
+an entry from user mode stops it as before. The standard form of saved registers
+is refused at compile time without `smoke`, and `scripts/columen-image.sh`
+refuses an image whose restore instruction is not the one of its kind (review of
+(b)).
+
+**The first program (test and smoke images only).** Until the root task exists
+(step (d)), the test image maps a page of code and a page of stack by hand into
+the lower half of the loaded tables, leaves for it through `registers::leave`
+and `Core::leave`, and compares every entry with what had to arrive. Each is a
+`COLUMEN-TEST` line: a call; a call with the trap flag set (C-H3-1: at most one
+step reported at the entry, the call arrives with the flag in the saved flags);
+the program's own single step; `INT 0x80` (general protection, error 0x402); a
+privileged instruction; `SYSENTER`; a call after the program gave GS a base in
+the kernel's half (the base is still loaded at the entry, the kernel's is still
+in the exchange register, the kernel got there: review of (b)); a call with the
+nested-task flag set; a read of the kernel's image; a write to the program's own
+code; a last call. Then it prints how often a step was reported at the entry and
+how deep the boot core's call stack was used.
+
+**The frame check** (`scripts/columen-frames.py`, run by the image script on
+every image): no function takes a page or more of stack, except three that run
+only on the loader's stack while the kernel boots (`_start`, `boot`, the two
+readers of the memory map), each with its own limit. Largest today: 1864 bytes.
+
+**What ran.** Smoke under QEMU: 46 of 46; the emulator reports no step at the
+call entry (0), the stack was used to 1056 bytes of 16384. Planted faults: see
+the register.
+
+**Not built in this step, and owed.** Nothing asks `Machine::refused()` yet: the
+hardware layer's machine enters the image with the root task (step (d)), and
+with it the rule "leaving for a thread with a refusal not taken up stops". The
+trap page's bytes exist and are checked; registering the page is step (d). A
+call from the 32-bit entry cannot be made on purpose. Mitigations for
+speculation at the entry (C-H-3) are not in.
 
 ## 11. How it is checked
 

@@ -20,5 +20,6 @@ pub mod memory;
 pub mod paging;
 pub mod ram;
 pub mod registers;
+pub mod syscall;
 pub mod uart;
 pub mod x86_64;

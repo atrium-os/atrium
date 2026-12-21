@@ -130,6 +130,19 @@ pub mod flag {
     pub const TRAP: u64 = 1 << 8;
     /// Interrupts are let in.
     pub const INTERRUPTS: u64 = 1 << 9;
+    /// String instructions go downwards.
+    pub const DIRECTION: u64 = 1 << 10;
+    /// The task is nested in another: `IRET` would go back to it,
+    /// which in 64-bit mode is a fault.
+    pub const NESTED_TASK: u64 = 1 << 14;
+    /// Do not stop at the breakpoint of the next instruction.
+    pub const RESUME: u64 = 1 << 16;
+    /// In a program: check alignment. In the kernel: user memory may
+    /// be touched.
+    pub const ALIGNMENT_CHECK: u64 = 1 << 18;
+    /// The program may change this one freely; it says `CPUID` is
+    /// there.
+    pub const IDENTIFICATION: u64 = 1 << 21;
 }
 
 /// Bits of the debug status register (DR6).

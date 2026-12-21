@@ -1,29 +1,33 @@
-//! What the kernel does with an exception or interrupt, decided in
-//! safe code over the words the entry code saved (hardware layer
-//! design §5b, H3-3).
+//! What the kernel does with an exception, an interrupt or a call,
+//! decided in safe code over the words the entry code saved
+//! (hardware layer design §5b, H3-3 and H3-4).
 //!
-//! As of step H3 (a) there is no user mode, so every entry is from
-//! the kernel itself, and all but one stop the machine with the
+//! An entry from the kernel itself stops the machine with the
 //! registers on the serial port: a kernel that faulted has no state
-//! to trust. The one that returns is a single step that the kernel
-//! did not ask for (review finding C-H3-1): a user can set the trap
-//! flag and make a system call, and the processor then reports the
-//! step at the first instruction of the kernel's entry. The kernel
-//! never uses the debug registers, so a debug exception in kernel
-//! mode that reports a step and nothing else is that one; its flag
-//! is cleared and the kernel goes on. `INT1` reports no step, and
-//! stops like any other fault.
+//! to trust. Two do not.
 //!
-//! One fault of the kernel's own is gone on from: a general
-//! protection fault at the one instruction that loads a thread's
-//! floating-point and vector registers, when the processor refuses
-//! the saved area. The entry sends the processor on at the address
-//! where that load reports "refused"; what happens to the thread is
-//! the hardware layer's to say (`columen_hal::x86_64::Machine`).
-//! There is one such address, given by the architecture crate, and
-//! no table of them.
+//! A single step at the first instruction of the entry of `SYSCALL`
+//! (review finding C-H3-1): a program can set the trap flag and make
+//! a call, and the processor then reports the step there, in the
+//! kernel, before one instruction of the kernel ran. The kernel
+//! never uses the debug registers and never sets the trap flag, so
+//! a debug exception in kernel mode is that one or a bug: it is
+//! gone on from only when it reports a step and nothing else and
+//! its address is that instruction's.
+//!
+//! A general protection fault at the one instruction that loads a
+//! thread's floating-point and vector registers, when the processor
+//! refuses the saved area. The entry sends the processor on at the
+//! address where that load reports "refused"; what happens to the
+//! thread is the hardware layer's to say
+//! (`columen_hal::x86_64::Machine`). There is one such address,
+//! given by the architecture crate, and no table of them.
+//!
+//! An entry from a program is not decided here but named
+//! ([`Entry`]): the caller has the thread it belongs to.
 
-use columen_hal::descriptors::{debug, flag, vector, Frame};
+use columen_hal::descriptors::{debug, flag, vector, Frame, KERNEL_CODE, USER_CODE};
+use columen_hal::syscall;
 use core::fmt::Write;
 
 /// What the processor's own registers said when the entry was made.
@@ -35,26 +39,59 @@ pub struct Told {
     pub address: u64,
 }
 
-/// The one instruction whose fault the kernel goes on from, and
-/// where it goes on.
+/// The addresses of the kernel's own code that an entry is compared
+/// with.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Recover {
-    /// The address of the instruction that loads extended registers.
-    pub at: u64,
-    /// Where the load reports that the processor refused.
-    pub to: u64,
+pub struct Places {
+    /// The instruction that loads extended registers: the one whose
+    /// fault the kernel goes on from.
+    pub restore: u64,
+    /// Where that load reports that the processor refused.
+    pub refused: u64,
+    /// The first instruction of the entry of `SYSCALL`.
+    pub call: u64,
+    /// The first instruction of the entry of `SYSCALL` from 32-bit
+    /// code.
+    pub call_32: u64,
 }
 
+/// The vector of the invalid opcode exception.
+const INVALID_OPCODE: u64 = 6;
 /// The vector of the general protection fault.
 const GENERAL_PROTECTION: u64 = 13;
+
+/// An entry from a program.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Entry {
+    /// `SYSCALL`. Whether it is a call is for `Kernel::judge_trap`
+    /// to say, from where it was made.
+    Call,
+    /// Something the program did that the processor refused, or its
+    /// own single step: its fault to hear of. The address is what a
+    /// page fault was about.
+    Fault {
+        /// The exception.
+        vector: u64,
+        /// The processor's error code.
+        error: u64,
+        /// The address of a page fault, else zero.
+        address: u64,
+    },
+    /// An interrupt from outside that arrived while the program ran.
+    Interrupt(u8),
+}
 
 /// What the entry code does next.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Trapped {
     /// Restore the saved words and go on.
     Return,
-    /// Go no further: the machine stops.
+    /// Go no further: the machine stops. The registers were written
+    /// to the log.
     Stop,
+    /// The entry is from a program, and the caller's to handle: it
+    /// goes on by restoring the saved words, or with [`stop`].
+    User(Entry),
 }
 
 /// The name of an exception.
@@ -84,6 +121,8 @@ pub const fn name(vector: u64) -> &'static str {
         29 => "VMM communication",
         30 => "security",
         32..=255 => "interrupt",
+        syscall::CALL => "call",
+        syscall::CALL_32 => "32-bit call",
         _ => "reserved",
     }
 }
@@ -94,41 +133,79 @@ pub const fn name(vector: u64) -> &'static str {
 pub fn trap(
     frame: &mut Frame,
     told: Told,
-    recover: Recover,
+    places: Places,
     log: &mut impl Write,
     loud: bool,
 ) -> Trapped {
     macro_rules! say {
         ($($arg:tt)*) => { let _ = writeln!(log, $($arg)*); };
     }
-    let from_kernel = frame.cs & 3 == 0;
+    if frame.cs == u64::from(USER_CODE) {
+        return match frame.vector {
+            syscall::CALL => Trapped::User(Entry::Call),
+            // No program can be in 32-bit code, so this entry is not
+            // reached; if it is, it is refused like an instruction
+            // that is none.
+            syscall::CALL_32 => Trapped::User(Entry::Fault {
+                vector: INVALID_OPCODE,
+                error: 0,
+                address: 0,
+            }),
+            v if v == u64::from(vector::NMI) || v == u64::from(vector::MACHINE_CHECK) => {
+                stop(frame, told, log, "the machine itself, while a program ran");
+                Trapped::Stop
+            }
+            v @ 0..32 => Trapped::User(Entry::Fault {
+                vector: v,
+                error: frame.error,
+                address: if v == u64::from(vector::PAGE_FAULT) {
+                    told.address
+                } else {
+                    0
+                },
+            }),
+            v => match u8::try_from(v) {
+                Ok(v) => Trapped::User(Entry::Interrupt(v)),
+                Err(_) => {
+                    stop(frame, told, log, "an entry the kernel does not have");
+                    Trapped::Stop
+                }
+            },
+        };
+    }
+    // Any other code segment is the kernel's own: the segment table
+    // has four, and a program can load neither of the kernel's.
+    let from_kernel = frame.cs == u64::from(KERNEL_CODE);
     let step_only = told.debug & debug::STEP != 0
         && told.debug & (debug::BREAKPOINTS | debug::GUARDED | debug::TASK) == 0;
-    if from_kernel && frame.vector == u64::from(vector::DEBUG) && step_only {
+    let at_a_call = frame.rip == places.call || frame.rip == places.call_32;
+    if from_kernel && frame.vector == u64::from(vector::DEBUG) && step_only && at_a_call {
         frame.rflags &= !flag::TRAP;
         if loud {
-            say!(
-                "columen: TEST single step in kernel mode at {:#x}: trap flag cleared, going on",
-                frame.rip
-            );
+            say!("columen: TEST single step at the first instruction of the call entry: going on");
         }
         return Trapped::Return;
     }
-    if from_kernel && frame.vector == GENERAL_PROTECTION && frame.rip == recover.at {
-        frame.rip = recover.to;
+    if from_kernel && frame.vector == GENERAL_PROTECTION && frame.rip == places.restore {
+        frame.rip = places.refused;
         if loud {
             say!("columen: TEST the processor refused a saved state: going on without it");
         }
         return Trapped::Return;
     }
+    stop(frame, told, log, "kernel fault");
+    Trapped::Stop
+}
+
+/// Write what was saved to the log, under the reason the machine
+/// stops for.
+pub fn stop(frame: &Frame, told: Told, log: &mut impl Write, why: &str) {
+    macro_rules! say {
+        ($($arg:tt)*) => { let _ = writeln!(log, $($arg)*); };
+    }
     let f = *frame;
     say!(
-        "columen: STOP {}: vector {} ({}), error {:#x}, at {:#x}",
-        if from_kernel {
-            "kernel fault"
-        } else {
-            "entry from user mode before there is any"
-        },
+        "columen: STOP {why}: vector {} ({}), error {:#x}, at {:#x}",
         f.vector,
         name(f.vector),
         f.error,
@@ -164,5 +241,4 @@ pub fn trap(
         f.r14,
         f.r15
     );
-    Trapped::Stop
 }

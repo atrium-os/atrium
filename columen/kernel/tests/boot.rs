@@ -20,6 +20,7 @@ use columen_hal::handover::{entry_words, Handover};
 use columen_hal::memory::{Free, Region, CONVENTIONAL, WRITE_BACK};
 use columen_hal::paging::{self, Pages, Use, HUGE};
 use columen_hal::ram::Words;
+use columen_hal::syscall;
 use columen_kernel::{boot, Booted, Platform, Stopped, MOST_BLOCKS, ROOT_SLOT_BITS};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -105,12 +106,34 @@ struct Machine {
     /// segment table and the interrupt table are, and how many
     /// stores had been made.
     loaded: Vec<(u64, u64, usize)>,
+    /// The registers of the ways in, as written, with how many
+    /// tables had been loaded then; and one that does not take its
+    /// value.
+    ways_in: std::collections::BTreeMap<u32, (u64, usize)>,
+    way_in_stuck: Option<u32>,
 }
+
+/// Where the machine's entry code for calls is.
+const CALLS: syscall::Entries = syscall::Entries {
+    call: paging::IMAGE + 0x2000,
+    call_32: paging::IMAGE + 0x2040,
+};
 
 /// Where the machine's entry code for vector 0 is, and how far apart
 /// the vectors' are.
 const ENTRY: u64 = paging::IMAGE + 0x400;
 const ENTRY_EACH: u64 = 16;
+
+const WAYS_IN: [u32; 8] = [
+    syscall::STAR,
+    syscall::LSTAR,
+    syscall::CSTAR,
+    syscall::FMASK,
+    syscall::SYSENTER_CS,
+    syscall::SYSENTER_ESP,
+    syscall::SYSENTER_EIP,
+    syscall::KERNEL_GS_BASE,
+];
 
 impl Registers for Machine {
     fn cr0(&self) -> u64 {
@@ -131,6 +154,7 @@ impl Registers for Machine {
         match number {
             control::EFER => self.efer,
             extended::SUPERVISOR => self.supervisor,
+            n if WAYS_IN.contains(&n) => self.ways_in.get(&n).map_or(0x5a5a, |w| w.0),
             _ => panic!("register {number:#x} read"),
         }
     }
@@ -139,6 +163,11 @@ impl Registers for Machine {
         match number {
             control::EFER => self.efer = value | 1 << 10,
             extended::SUPERVISOR => self.supervisor = value,
+            n if WAYS_IN.contains(&n) => {
+                if self.way_in_stuck != Some(n) {
+                    assert!(self.ways_in.insert(n, (value, self.loaded.len())).is_none());
+                }
+            }
             _ => panic!("register {number:#x} written"),
         }
     }
@@ -224,6 +253,9 @@ impl Platform for Machine {
     }
     fn spare(&self) -> bool {
         self.spare
+    }
+    fn calls(&self) -> syscall::Entries {
+        CALLS
     }
 }
 
@@ -430,6 +462,8 @@ fn machine(map: &[Region], processors: u8) -> Machine {
         xcr0_lost: 0,
         supervisor: 0x1800,
         spare: false,
+        ways_in: std::collections::BTreeMap::new(),
+        way_in_stuck: None,
     }
 }
 
@@ -477,8 +511,9 @@ fn a_usual_machine_boots_to_a_kernel_with_its_first_objects() {
     assert_eq!(upper_half(&m.memory), upper);
     assert_eq!(m.reloads, 1);
     assert_eq!(m.stores_at_reload, 256);
-    // EFER, CR4, CR0, then XCR0 and the supervisor state register.
-    assert_eq!(m.register_writes, 5);
+    // EFER, CR4, CR0, then XCR0 and the supervisor state register,
+    // then the eight of the ways in.
+    assert_eq!(m.register_writes, 5 + 8);
     assert_eq!((m.xcr0, m.supervisor), (0xe7, 0));
     assert_eq!(
         f.extended,
@@ -795,6 +830,9 @@ fn a_smoke_build_says_what_it_runs_without_and_waives_nothing_else() {
         fn load_tables(&mut self, segments: u64, interrupts: u64) {
             self.0.load_tables(segments, interrupts);
         }
+        fn calls(&self) -> syscall::Entries {
+            self.0.calls()
+        }
         fn waived(&self) -> &'static [Feature] {
             &columen_hal::features::SMOKE_WAIVED
         }
@@ -961,6 +999,9 @@ fn a_processor_without_random_numbers_stops_the_boot() {
             }
             fn load_tables(&mut self, segments: u64, interrupts: u64) {
                 self.0.load_tables(segments, interrupts);
+            }
+            fn calls(&self) -> syscall::Entries {
+                self.0.calls()
             }
         }
         let mut log = String::new();
@@ -1197,17 +1238,30 @@ fn each_core_has_its_stacks_and_tables_before_the_kernel_proper_has_memory() {
     assert_eq!(m.loaded.len(), 1, "{log}");
     let (segments, interrupts, stores_at_load) = m.loaded[0];
     assert_eq!(interrupts, INTERRUPT_TABLE);
-    assert_eq!(b.facts.stack, Stacks::of(0).unwrap().call);
+    // The boot core goes on below the two words kept at the top of
+    // its call stack; the processor takes the same place at an
+    // entry from a program.
+    let top = Stacks::of(0).unwrap().call;
+    assert_eq!((b.facts.stack, b.facts.kept), (top - 16, top - 8));
+    assert_eq!(
+        walk(top - CALL_PAGES * 0x1000).unwrap().phys,
+        b.facts.stack_memory
+    );
     assert_eq!(b.facts.own, 4 * STACK_PAGES + 1);
     assert!(log.contains("columen: stacks of 4 cores mapped with a gap around each, 49 pages"));
 
     let mut frames = std::collections::BTreeSet::new();
     let first = segments - paging::DIRECT;
+    let first_page = first;
     for core in 0..4u64 {
         let s = Stacks::of(core).unwrap();
-        for virt in s.pages() {
+        for (n, virt) in s.pages().enumerate() {
             let f = walk(virt).unwrap_or_else(|| panic!("{virt:x} of core {core}"));
             assert!(f.write && !f.run && !f.user && f.bytes == 0x1000);
+            // Every word of a call stack says "never used"; the
+            // other stacks are as the firmware left the memory.
+            let filled = words(f.phys, 512).iter().all(|w| *w == paging::STACK_FILL);
+            assert_eq!(filled, (n as u64) < CALL_PAGES, "page {n} of core {core}");
             assert!(free.holds(f.phys, 0x1000) && unreachable(f.phys));
             assert!(frames.insert(f.phys), "{:x} twice", f.phys);
         }
@@ -1235,7 +1289,7 @@ fn each_core_has_its_stacks_and_tables_before_the_kernel_proper_has_memory() {
         let [nmi, double, check, debug] = s.own;
         assert_eq!(
             words(task, 13),
-            descriptors::tss(s.call, [nmi, double, check, debug, 0, 0, 0])
+            descriptors::tss(s.call - 16, [nmi, double, check, debug, 0, 0, 0])
         );
         // Nothing else is in the page.
         assert!(words(page + 56, 25).iter().all(|w| *w == 0));
@@ -1255,6 +1309,24 @@ fn each_core_has_its_stacks_and_tables_before_the_kernel_proper_has_memory() {
         };
         assert_eq!(m.memory.load(first + i * 8), expected, "word {i}");
     }
+    // The ways in: every register as the hardware layer lists it,
+    // written once, after the tables were loaded, the base the call
+    // entry exchanges GS for being the boot core's page.
+    assert_eq!(b.facts.calls, CALLS);
+    assert_eq!(b.facts.page, segments);
+    let listed = syscall::list(CALLS, segments);
+    assert_eq!(m.ways_in.len(), listed.len());
+    for (number, value) in listed {
+        assert_eq!(m.ways_in[&number], (value, 1), "{number:#x}");
+    }
+    assert_eq!(m.ways_in[&syscall::LSTAR].0, CALLS.call);
+    assert_eq!(
+        m.ways_in[&syscall::KERNEL_GS_BASE].0,
+        paging::DIRECT + first_page
+    );
+    assert!(log.contains(
+        "columen: calls enter at 0xffffffff80002000; 32-bit calls and SYSENTER are closed"
+    ));
     // A core the firmware does not list has nothing.
     assert!(Stacks::of(4).unwrap().pages().all(|v| walk(v).is_none()));
 
@@ -1348,7 +1420,44 @@ fn extended_registers_that_are_not_as_set_stop_the_boot() {
     let b = booted.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
     let spare = b.facts.spare.unwrap();
     let free = free_of(&map);
-    assert!(free.holds(spare, 0x1000) && spare != b.facts.first_state);
-    let at = columen_core::Phys::new(spare).unwrap();
-    assert!(columen_core::Mem::load(b.kernel.mem(), at).is_err());
+    assert!(free.holds(spare, columen_kernel::own::SPARE_PAGES * 0x1000));
+    assert!(spare != b.facts.first_state);
+    assert_eq!(columen_kernel::own::SPARE_PAGES, 8);
+    // Eight pages less are left for everybody else than without.
+    let mut plain = machine(&map, 2);
+    let (without, _) = run(&mut plain);
+    let w = without.unwrap().facts;
+    assert_eq!(
+        (w.handed + w.lost) - (b.facts.handed + b.facts.lost),
+        columen_kernel::own::SPARE_PAGES * 0x1000,
+        "{w:?} {:?}",
+        b.facts
+    );
+    // None of the pages is the kernel proper's to reach.
+    for page in 0..columen_kernel::own::SPARE_PAGES {
+        let at = columen_core::Phys::new(spare + page * 0x1000).unwrap();
+        assert!(
+            columen_core::Mem::load(b.kernel.mem(), at).is_err(),
+            "page {page}"
+        );
+    }
+}
+
+/// A register of the ways in that does not take its value stops the
+/// boot, before the kernel proper is made.
+#[test]
+fn a_way_in_that_does_not_take_its_value_stops_the_boot() {
+    let map = usual_map();
+    for stuck in WAYS_IN {
+        let mut m = machine(&map, 2);
+        m.way_in_stuck = Some(stuck);
+        let (r, log) = run(&mut m);
+        assert_eq!(
+            r.err(),
+            Some(Stopped::Calls(syscall::Refused::Register(stuck, 0x5a5a))),
+            "{stuck:#x}"
+        );
+        assert!(log.contains("STOP the registers of the ways in did not take their values"));
+        assert_eq!(m.loaded.len(), 1);
+    }
 }

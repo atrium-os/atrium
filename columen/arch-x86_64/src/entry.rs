@@ -11,13 +11,26 @@
 //! Which vectors have an error code is one number from the hardware
 //! layer, the same its tests look at.
 //!
+//! `SYSCALL` has an entry of its own, since the processor gives it
+//! nothing: it arrives on the program's stack. It takes the
+//! kernel's stack from the core's page, which it finds through the
+//! base `SWAPGS` exchanges GS for, pushes the words the processor
+//! pushes at an interrupt and goes on with the others, under a
+//! number no vector has. It is the only code of the kernel's that
+//! uses GS, and it has the program's base back before it joins the
+//! others.
+//!
 //! Only the kernel's image has this code: it names the function the
 //! image defines.
 
 use crate::{Core, Io};
 use columen_hal::descriptors::{
-    Frame, GDT_WORDS, KERNEL_CODE, KERNEL_DATA, TASK, VECTORS, WITH_ERROR_CODE,
+    Frame, GDT_WORDS, KERNEL_CODE, KERNEL_DATA, TASK, USER_CODE, USER_DATA, VECTORS,
+    WITH_ERROR_CODE,
 };
+use columen_hal::paging::{CALL_PAGES, OWN, OWN_EACH, PAGE};
+use columen_hal::registers::canonical;
+use columen_hal::syscall::{Entries, CALL, CALL_32, KERNEL_GS_BASE, SCRATCH_AT, STACK_AT};
 use core::arch::{asm, global_asm};
 
 /// How far apart the stubs are.
@@ -42,6 +55,44 @@ global_asm!(
     "jmp columen_entered",
     ".set columen_vector, columen_vector + 1",
     ".endr",
+    // `SYSCALL` from 64-bit code. Interrupts are off (the flags the
+    // processor cleared); a non-maskable interrupt, a machine check
+    // or a single step that arrives here has a stack of its own and
+    // does not touch GS.
+    ".global columen_call",
+    ".global columen_call_32",
+    ".balign 16",
+    "columen_call:",
+    "swapgs",
+    "movq %rsp, %gs:{scratch}",
+    "movq %gs:{stack}, %rsp",
+    "pushq ${user_data}",
+    "pushq %gs:{scratch}",
+    "swapgs",
+    // The processor put the flags in R11 and the return address in
+    // RCX.
+    "pushq %r11",
+    "pushq ${user_code}",
+    "pushq %rcx",
+    "pushq $0",
+    "pushq ${call}",
+    "jmp columen_entered",
+    // `SYSCALL` from 32-bit code, which no program can be running.
+    // The same, under another number.
+    ".balign 16",
+    "columen_call_32:",
+    "swapgs",
+    "movq %rsp, %gs:{scratch}",
+    "movq %gs:{stack}, %rsp",
+    "pushq ${user_data}",
+    "pushq %gs:{scratch}",
+    "swapgs",
+    "pushq %r11",
+    "pushq ${user_code}",
+    "pushq %rcx",
+    "pushq $0",
+    "pushq ${call_32}",
+    "jmp columen_entered",
     ".balign 16",
     "columen_entered:",
     // The order of `Frame`, highest address first.
@@ -66,8 +117,14 @@ global_asm!(
     "cld",
     "clac",
     "movq %rsp, %rdi",
+    // Every stack of a core is in the core's own stretch of
+    // addresses: where that begins says which core this is.
+    "movq %rsp, %rsi",
+    "andq $-{own_each}, %rsi",
     "xorl %ebp, %ebp",
     "call columen_trap",
+    ".global columen_leave",
+    "columen_leave:",
     "popq %r15",
     "popq %r14",
     "popq %r13",
@@ -88,6 +145,13 @@ global_asm!(
     "iretq",
     ".popsection",
     with = const WITH_ERROR_CODE,
+    scratch = const SCRATCH_AT,
+    stack = const STACK_AT,
+    user_data = const USER_DATA,
+    user_code = const USER_CODE,
+    call = const CALL,
+    call_32 = const CALL_32,
+    own_each = const OWN_EACH,
     options(att_syntax)
 );
 
@@ -222,6 +286,64 @@ impl Entered {
         Restore { at, failed }
     }
 
+    /// Where the entries of `SYSCALL` are.
+    #[must_use]
+    pub fn calls(&self) -> Entries {
+        calls()
+    }
+
+    /// The bases of FS and GS as the interrupted code had them. The
+    /// kernel uses neither.
+    #[must_use]
+    pub fn bases(&self) -> (u64, u64) {
+        bases()
+    }
+
+    /// The base the entry of `SYSCALL` exchanges GS for.
+    #[must_use]
+    pub fn exchanged_base(&self) -> u64 {
+        let (low, high): (u32, u32);
+        // SAFETY: reading this register changes nothing; every
+        // 64-bit processor has it; the entry code runs in ring 0.
+        unsafe {
+            asm!("rdmsr", in("ecx") KERNEL_GS_BASE, out("eax") low, out("edx") high,
+                 options(nomem, nostack, preserves_flags));
+        }
+        u64::from(high) << 32 | u64::from(low)
+    }
+
+    /// What the image keeps in the last word of this core's call
+    /// stack: the address of a `T`, or nothing yet. `own` is what
+    /// the entry code passed as its second argument.
+    ///
+    /// # Safety
+    /// The word is zero or the address of a `T` that lives as long
+    /// as the kernel runs, and nothing else names that `T` while
+    /// the entry is handled: whoever wrote the word left the
+    /// kernel's own code for good afterwards, and an entry is never
+    /// handled inside another (an entry made while one is handled
+    /// stops the machine).
+    #[must_use]
+    pub unsafe fn kept<T>(&mut self, own: u64) -> Option<&mut T> {
+        if !own.is_multiple_of(OWN_EACH) || own < OWN {
+            return None;
+        }
+        let word = own
+            .checked_add(PAGE.checked_mul(CALL_PAGES.checked_add(1)?)?)?
+            .checked_sub(8)?;
+        // SAFETY: `own` is the start of a core's stretch of
+        // addresses (the entry code computes it from the stack it
+        // runs on, and the check above holds only for such a
+        // start), so `word` is the last word of that core's call
+        // stack, mapped by the boot and aligned.
+        let address = unsafe { core::ptr::with_exposed_provenance::<u64>(word as usize).read() };
+        if address == 0 {
+            return None;
+        }
+        // SAFETY: by this function's contract.
+        unsafe { core::ptr::with_exposed_provenance_mut::<T>(address as usize).as_mut() }
+    }
+
     /// Stop this core for good.
     pub fn halt(&mut self) {
         // SAFETY: HLT changes no state; the entry code runs in ring 0.
@@ -231,7 +353,92 @@ impl Entered {
     }
 }
 
+/// Where the entries of `SYSCALL` are.
+fn calls() -> Entries {
+    let (call, call_32): (u64, u64);
+    // SAFETY: the addresses of two symbols this module defines are
+    // computed; nothing is read or written.
+    unsafe {
+        asm!(
+            "lea {call}, [rip + columen_call]",
+            "lea {call_32}, [rip + columen_call_32]",
+            call = out(reg) call,
+            call_32 = out(reg) call_32,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    Entries { call, call_32 }
+}
+
+/// The bases of FS and GS.
+fn bases() -> (u64, u64) {
+    let (fs, gs): (u64, u64);
+    // SAFETY: the two instructions read a register each and change
+    // nothing; the boot turned them on (CR4.FSGSBASE) after it
+    // found the processor to have them.
+    unsafe {
+        asm!("rdfsbase {fs}", "rdgsbase {gs}", fs = out(reg) fs, gs = out(reg) gs,
+             options(nomem, nostack, preserves_flags));
+    }
+    (fs, gs)
+}
+
 impl Core {
+    /// Where the entries of `SYSCALL` are.
+    #[must_use]
+    pub fn calls(&self) -> Entries {
+        calls()
+    }
+
+    /// The bases of FS and GS.
+    #[must_use]
+    pub fn bases(&self) -> (u64, u64) {
+        bases()
+    }
+
+    /// Give FS and GS these bases, for the thread that runs next.
+    /// `false`, and nothing done, if the processor would not take
+    /// one of them.
+    pub fn set_bases(&mut self, fs: u64, gs: u64) -> bool {
+        if !canonical(fs) || !canonical(gs) {
+            return false;
+        }
+        // SAFETY: the two instructions write a register each, with
+        // values the processor takes (checked above); the kernel
+        // uses neither register, so whatever they are is the
+        // program's own matter. The boot turned the instructions on.
+        unsafe {
+            asm!("wrfsbase {fs}", "wrgsbase {gs}", fs = in(reg) fs, gs = in(reg) gs,
+                 options(nomem, nostack, preserves_flags));
+        }
+        true
+    }
+
+    /// Leave the kernel's own code for good: restore every register
+    /// from `frame` and go where it says.
+    ///
+    /// # Safety
+    /// `frame` is what `columen_hal::registers::leave` made, so that
+    /// the processor takes it and what runs is a program; the tables
+    /// loaded map that program; and the caller's stack holds nothing
+    /// that is used again but through
+    /// [`Entered::kept`]. The next code of the kernel's to run is an
+    /// entry.
+    pub unsafe fn leave(frame: &Frame) -> ! {
+        // SAFETY: by the contract above. The words are read through
+        // the stack pointer by the same code that ends every entry;
+        // interrupts are off until the last instruction loads the
+        // program's flags.
+        unsafe {
+            asm!(
+                "mov rsp, {frame}",
+                "jmp columen_leave",
+                frame = in(reg) core::ptr::from_ref(frame),
+                options(noreturn),
+            );
+        }
+    }
+
     /// Where the entry code of a vector is.
     #[must_use]
     pub fn entry(&self, vector: u8) -> u64 {
@@ -264,7 +471,7 @@ impl Core {
         // looked at the mapping of every page they name: the code
         // segment is 64-bit code for ring 0, as the one running; the
         // data segment is loaded into SS, DS and ES, nothing into FS
-        // and GS; the task state segment is there, not busy, and
+        // and GS, and no local segment table; the task state segment is there, not busy, and
         // names mapped stacks; every gate of the interrupt table
         // leads to a stub of this module. The far return goes to the
         // next instruction with the new code segment. Both pointers
@@ -282,6 +489,7 @@ impl Core {
                 "mov es, {data:x}",
                 "mov fs, {none:x}",
                 "mov gs, {none:x}",
+                "lldt {none:x}",
                 "ltr {task:x}",
                 "lidt [{interrupts}]",
                 segments = in(reg) &raw const segment_table,
@@ -372,18 +580,14 @@ impl Core {
         loaded == 1
     }
 
-    /// Run one instruction with the trap flag set: the processor
-    /// reports a single step. For a test image, which shows that
-    /// the kernel takes it and goes on.
+    /// The program a test image runs as its first: 256 bytes that
+    /// run wherever they are put.
     #[cfg(feature = "test")]
-    pub fn step(&mut self) {
-        // SAFETY: the flags are pushed, changed in one bit and
-        // popped; the debug exception that follows is the kernel's
-        // to handle, and its tables are loaded before a test image
-        // calls this.
-        unsafe {
-            asm!("pushfq", "or qword ptr [rsp], 0x100", "popfq", "nop");
-        }
+    #[must_use]
+    pub fn test_program(&self) -> &'static [u8; 256] {
+        // SAFETY: the symbol is the assembly below, 256 bytes in
+        // the image's read-only data that nothing writes.
+        unsafe { &columen_user }
     }
 
     /// Run an instruction that is none. For a smoke image, which
@@ -401,3 +605,66 @@ impl Core {
 
 /// The frame type, for the image's `columen_trap`.
 pub type Saved = Frame;
+
+// What a test image runs in user mode, in the order
+// `columen-image-kernel-x86_64` expects the entries: each
+// instruction that faults is the last before a multiple of 16, where
+// the image goes on.
+#[cfg(feature = "test")]
+global_asm!(
+    ".pushsection .rodata.columen_user, \"a\"",
+    ".global columen_user",
+    ".balign 16",
+    "columen_user:",
+    // A call.
+    "mov eax, 1",
+    "syscall",
+    // A call with the trap flag set: the step is reported at the
+    // first instruction of the kernel's entry.
+    "mov rbx, rax",
+    "pushfq",
+    "or qword ptr [rsp], 0x100",
+    "popfq",
+    "syscall",
+    // The flag is still set: this is the program's own step.
+    "nop",
+    // Three ways in that are none.
+    "int 0x80",
+    ".balign 16",
+    "hlt",
+    ".balign 16",
+    "sysenter",
+    ".balign 16",
+    // A base of GS that is an address of the kernel's.
+    "movabs rax, 0xffff800000000000",
+    "wrgsbase rax",
+    "mov eax, 6",
+    "syscall",
+    // A call with the nested-task flag set: the kernel leaves by
+    // `IRETQ`, which faults when it finds that flag.
+    "pushfq",
+    "or qword ptr [rsp], 0x4000",
+    "popfq",
+    "mov eax, 7",
+    "syscall",
+    // The kernel's memory, read.
+    "movabs rax, 0xffffffff80000000",
+    "mov rax, [rax]",
+    ".balign 16",
+    // The program's own code, written.
+    "mov byte ptr [rip + columen_user], 0",
+    ".balign 16",
+    "mov eax, 10",
+    "syscall",
+    "2:",
+    "jmp 2b",
+    ".fill 256 - (. - columen_user), 1, 0xcc",
+    ".popsection",
+);
+
+#[cfg(feature = "test")]
+// SAFETY: the symbol is defined by the assembly above with exactly
+// this size.
+unsafe extern "C" {
+    static columen_user: [u8; 256];
+}

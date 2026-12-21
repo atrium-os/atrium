@@ -12,9 +12,10 @@ use columen_hal::memory::{Free, PAGE};
 use columen_hal::paging::{self, Stacks, DIRECT, INTERRUPT_TABLE, STACK_PAGES};
 use columen_hal::ram::Words;
 
-/// Where in a core's page of tables its task state segment begins.
-/// The segment table is at the start.
-pub const TASK_AT: u64 = 0x100;
+pub use columen_hal::syscall::TASK_AT;
+
+/// The pages a test image gets for its own use.
+pub const SPARE_PAGES: u64 = 8;
 
 /// What was made.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -41,7 +42,8 @@ pub struct Room {
     pub interrupts: u64,
     /// The page of the state extended registers start in.
     pub first_state: u64,
-    /// A page for a test image's own use, if it asked for one.
+    /// [`SPARE_PAGES`] pages for a test image's own use, if it
+    /// asked for them.
     pub spare: Option<u64>,
 }
 
@@ -130,6 +132,13 @@ pub fn make<P: Platform>(p: &P, mapped: &Free, root: u64, cores: u64, room: Room
             .checked_add(core.checked_mul(STACK_PAGES)?.checked_mul(PAGE)?)?;
         for (n, virt) in stacks.pages().enumerate() {
             let phys = memory.checked_add(u64::try_from(n).ok()?.checked_mul(PAGE)?)?;
+            // The call stack's pages come first. Each word says
+            // "never used" until it is.
+            if u64::try_from(n).ok()? < paging::CALL_PAGES {
+                for i in 0..PAGE / 8 {
+                    b.store(phys.checked_add(i.checked_mul(8)?)?, paging::STACK_FILL)?;
+                }
+            }
             paging::map_own(&mut b, root, virt, phys, true).ok()?;
             pages = pages.checked_add(1)?;
         }
@@ -150,7 +159,7 @@ pub fn make<P: Platform>(p: &P, mapped: &Free, root: u64, cores: u64, room: Room
             *own.get_mut(usize::from(number).checked_sub(1)?)? = top;
         }
         let segments: [u64; GDT_WORDS] = descriptors::gdt(DIRECT.checked_add(task)?);
-        let state: [u64; TSS_WORDS] = descriptors::tss(stacks.call, own);
+        let state: [u64; TSS_WORDS] = descriptors::tss(stacks.enter(), own);
         for (at, words) in [(page, segments.as_slice()), (task, state.as_slice())] {
             for (i, word) in words.iter().enumerate() {
                 let i = u64::try_from(i).ok()?;

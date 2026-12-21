@@ -15,7 +15,7 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin columen-smoke 31
+gate_begin columen-smoke 46
 
 OVMF_DIR="${OVMF_DIR:-/usr/share/OVMF}"
 command -v qemu-system-x86_64 >/dev/null 2>&1 || gate_abort "qemu-system-x86_64 is not installed"
@@ -110,18 +110,7 @@ fi
 # core the firmware lists, and the boot core goes on on its own.
 check "every core's stacks are mapped, 12 pages each, and the interrupt table" 1 \
     "$(has "^columen: stacks of $CORES cores mapped with a gap around each, $((CORES * 12 + 1)) pages; segment, task and interrupt tables loaded")"
-check "the boot core went on on its own stack" 1 "$(has "^columen: on the boot core's own stack, below 0xfffffffec0005000")"
-# A single step nobody asked for is taken on the debug exception's
-# own stack, loses its flag, and the kernel goes on (review finding
-# C-H3-1): the entry's line, then the line after the step, once each.
-stepped="$(where '^columen: TEST single step in kernel mode at 0xffffffff8[0-9a-f]*: trap flag cleared, going on')"
-after="$(where '^columen: TEST after the single step')"
-if [ -n "$stepped" ] && [ -n "$after" ] && [ "$stepped" -lt "$after" ] \
-    && [ "$(has 'TEST single step')" = 1 ] && [ "$(has 'TEST after the single step')" = 1 ]; then
-    ok "a single step in kernel mode was taken once and the kernel went on"
-else
-    bad "a single step in kernel mode: entry at line [$stepped], going on at line [$after]"
-fi
+check "the boot core went on on its own stack" 1 "$(has "^columen: on the boot core's own stack, below 0xfffffffec0004ff0")"
 # The floating-point and vector registers (step H3 b): turned on and
 # read back; a saved state the processor refuses is the one fault the
 # kernel goes on from, once, and the first state loads after it.
@@ -129,6 +118,27 @@ check "the extended registers are on, saved in the standard form here" 1 \
     "$(has '^columen: extended registers on: mask 0x[0-9a-f]*[37], [0-9]* bytes saved, standard form$')"
 check "a refused saved state was gone on from, once" 1 "$(has '^columen: TEST the processor refused a saved state: going on without it')"
 check "the first state, a saved one and the one after a refusal all loaded" 1 "$(has '^COLUMEN-TEST refused-state ok')"
+# The ways in (step H3 c): the call entry is set, and a first program
+# in user mode makes every kind of entry there is. Each line is the
+# kernel's own comparison of what arrived with what had to.
+check "the call entry is set and the other two ways in are closed" 1 \
+    "$(has '^columen: calls enter at 0xffffffff8[0-9a-f]*; 32-bit calls and SYSENTER are closed$')"
+check "the kernel left for a program" 1 "$(has '^columen: TEST leaving for a program at 0x10000$')"
+for name in call call-with-trap-flag user-single-step int-0x80 privileged-instruction \
+    sysenter user-gs-base call-with-nested-task-flag kernel-read code-write last-call; do
+    check "the program's entry: $name" 1 "$(has "^COLUMEN-TEST $name ok\$")"
+done
+check "no line of the test image says FAILED" 0 "$(has 'FAILED')"
+# The emulator may or may not report the step at the call entry; the
+# kernel must go on either way, and never see more than one.
+check "single steps at the call entry were counted" 1 \
+    "$(has '^columen: TEST single steps reported at the call entry: [01]$')"
+used="$(line '^columen: TEST the call stack was used' | sed -n 's/.* depth of \([0-9][0-9]*\) bytes of 16384$/\1/p')"
+if [ -n "$used" ] && [ "$used" -gt 0 ] && [ "$used" -le 8192 ]; then
+    ok "the call stack was used to $used bytes of 16384"
+else
+    bad "the call stack was used to [$used] bytes of 16384"
+fi
 check "the kernel reached its idle loop" 1 "$(has '^columen: idle')"
 
 # A fault of the kernel's stops the machine and says where: an

@@ -58,6 +58,13 @@ pub const OWN_STACK_PAGES: u64 = 2;
 pub const OWN_STACKS: usize = 4;
 /// The pages of memory one core's stacks take.
 pub const STACK_PAGES: u64 = CALL_PAGES + 4 * OWN_STACK_PAGES;
+/// The bytes at the top of a call stack that no frame uses: the
+/// last word is the kernel image's own (where what a trap works on
+/// is), and the stack stays a multiple of 16 bytes below it.
+pub const KEPT_ABOVE: u64 = 16;
+/// What every word of a call stack holds before it is first used, so
+/// that a test image can say how deep the stack was used.
+pub const STACK_FILL: u64 = 0x5ca1_ab1e_5ca1_ab1e;
 const _: () = assert!(OWN_STACKS == 4);
 
 /// The bytes of one page.
@@ -296,6 +303,20 @@ impl Stacks {
             *slot = top;
         }
         Some(Stacks { call, own })
+    }
+
+    /// Where the call stack's first frame ends: what the processor
+    /// is told to take at an entry from user mode, and where the
+    /// boot core goes on after its boot.
+    #[must_use]
+    pub const fn enter(&self) -> u64 {
+        self.call.saturating_sub(KEPT_ABOVE)
+    }
+
+    /// The word above that, which the kernel's image keeps.
+    #[must_use]
+    pub const fn kept(&self) -> u64 {
+        self.call.saturating_sub(8)
     }
 
     /// The address of each mapped page, lowest first.
@@ -676,6 +697,12 @@ mod tests {
     /// none over another core's, all inside the kernel's own region.
     #[test]
     fn stacks_have_a_page_that_is_not_mapped_on_each_side() {
+        // The first frame of a call stack ends two words below its
+        // top; the upper of the two is kept for the image.
+        let first = Stacks::of(0).unwrap();
+        assert_eq!(first.call, OWN + 0x5000);
+        assert_eq!((first.enter(), first.kept()), (OWN + 0x4ff0, OWN + 0x4ff8));
+        assert_eq!(KEPT_ABOVE, 16);
         let mut a = Arena::new(64);
         let root = new_root(&mut a).unwrap();
         map_page(&mut a, root, IMAGE, 0x20_0000, Use::Run).unwrap();

@@ -12,6 +12,7 @@
 //! is the kernel's own format (`extended`), and nobody writes it but
 //! the processor.
 
+use crate::descriptors::{flag, Frame, USER_CODE, USER_DATA};
 use columen_core::{Fault, Header, Mem, Phys, THREAD_EXTENDED, THREAD_REGISTERS};
 
 /// The first address that is not a user's: the lower half of four
@@ -160,6 +161,96 @@ pub fn read<M: Mem>(mem: &M, area: Phys) -> Result<Registers, Fault> {
     Ok(r)
 }
 
+/// The flags a thread that ran may come back with: its own
+/// ([`FLAGS_KEPT`]), and those a program can set with `POPF` and
+/// that harm nobody but itself: trap, nested task, resume, alignment
+/// check, identification. Never the I/O privilege level, virtual
+/// 8086 mode or the virtual interrupt pair.
+pub const FLAGS_RETURNED: u64 = FLAGS_KEPT
+    | flag::TRAP
+    | flag::NESTED_TASK
+    | flag::RESUME
+    | flag::ALIGNMENT_CHECK
+    | flag::IDENTIFICATION;
+
+/// A thread's registers as the entry code saved them, and the two
+/// bases as the processor had them. Nothing is checked: they are
+/// what the thread itself made them, and a program may give its
+/// bases any address the processor takes, the kernel's too (review
+/// of step H3 (b)). They are checked when they are loaded again
+/// ([`leave`]).
+#[must_use]
+pub fn taken(frame: &Frame, fs_base: u64, gs_base: u64) -> Registers {
+    Registers {
+        general: [
+            frame.rax, frame.rcx, frame.rdx, frame.rbx, frame.rsp, frame.rbp, frame.rsi, frame.rdi,
+            frame.r8, frame.r9, frame.r10, frame.r11, frame.r12, frame.r13, frame.r14, frame.r15,
+        ],
+        instruction: frame.rip,
+        flags: frame.rflags,
+        fs_base,
+        gs_base,
+    }
+}
+
+/// Whether the processor takes this address as one: bits 47 to 63
+/// all alike.
+#[must_use]
+pub const fn canonical(address: u64) -> bool {
+    let top = address >> 47;
+    top == 0 || top == 0x1_ffff
+}
+
+/// What the entry code restores so that this thread runs: every
+/// word of the frame, whatever it held. The segments are the user's
+/// two and no others; the flags are [`FLAGS_RETURNED`] of the saved
+/// ones with interrupts on; the stack pointer is as saved (a program
+/// can load any value into it itself).
+///
+/// # Errors
+/// The instruction pointer is not a user address: `IRETQ` to one the
+/// processor does not take faults in the kernel, and `SYSCALL` at
+/// the last bytes of the user's half saves exactly such an address.
+/// A base the processor does not take, which no saved base is: the
+/// instruction that loads it would fault in the kernel. The caller
+/// makes either a fault of the thread.
+pub fn leave(r: &Registers) -> Result<Frame, Refused> {
+    if r.instruction >= USER_END {
+        return Err(Refused::Instruction(r.instruction));
+    }
+    if !canonical(r.fs_base) {
+        return Err(Refused::FsBase(r.fs_base));
+    }
+    if !canonical(r.gs_base) {
+        return Err(Refused::GsBase(r.gs_base));
+    }
+    let [rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8, r9, r10, r11, r12, r13, r14, r15] = r.general;
+    Ok(Frame {
+        r15,
+        r14,
+        r13,
+        r12,
+        r11,
+        r10,
+        r9,
+        r8,
+        rbp,
+        rdi,
+        rsi,
+        rdx,
+        rcx,
+        rbx,
+        rax,
+        vector: 0,
+        error: 0,
+        rip: r.instruction,
+        cs: u64::from(USER_CODE),
+        rflags: r.flags & FLAGS_RETURNED | FLAGS_SET,
+        rsp,
+        ss: u64::from(USER_DATA),
+    })
+}
+
 #[cfg(test)]
 #[allow(
     clippy::indexing_slicing,
@@ -301,5 +392,127 @@ mod tests {
         let beyond = base.word(60).unwrap();
         assert!(write(&mut mem, beyond, &some()).is_err());
         assert!(read(&mem, beyond).is_err());
+    }
+
+    /// What the entry code saved becomes the thread's registers word
+    /// for word, and what is restored is those again, but for what a
+    /// program must not choose.
+    #[test]
+    fn a_frame_becomes_registers_and_registers_a_frame() {
+        let mut frame = Frame::default();
+        let names: [fn(&mut Frame) -> &mut u64; 16] = [
+            |f| &mut f.rax,
+            |f| &mut f.rcx,
+            |f| &mut f.rdx,
+            |f| &mut f.rbx,
+            |f| &mut f.rsp,
+            |f| &mut f.rbp,
+            |f| &mut f.rsi,
+            |f| &mut f.rdi,
+            |f| &mut f.r8,
+            |f| &mut f.r9,
+            |f| &mut f.r10,
+            |f| &mut f.r11,
+            |f| &mut f.r12,
+            |f| &mut f.r13,
+            |f| &mut f.r14,
+            |f| &mut f.r15,
+        ];
+        for (i, name) in names.iter().enumerate() {
+            *name(&mut frame) = 0xffff_9000_0000_0000 + i as u64;
+        }
+        frame.rip = 0x40_1002;
+        frame.rflags = 0x246;
+        frame.cs = 0x1234;
+        frame.ss = 0x5678;
+        frame.vector = 256;
+        frame.error = 9;
+        let r = taken(&frame, 0xffff_8000_0000_0000, 0x7000);
+        for i in 0..16 {
+            assert_eq!(r.general[i], 0xffff_9000_0000_0000 + i as u64);
+        }
+        assert_eq!((r.instruction, r.flags), (0x40_1002, 0x246));
+        assert_eq!((r.fs_base, r.gs_base), (0xffff_8000_0000_0000, 0x7000));
+        let back = leave(&r).unwrap();
+        // The segments are constants, never what was saved; vector
+        // and error are nothing.
+        assert_eq!((back.cs, back.ss), (0x23, 0x1b));
+        assert_eq!((back.vector, back.error), (0, 0));
+        assert_eq!(
+            back,
+            Frame {
+                cs: 0x23,
+                ss: 0x1b,
+                vector: 0,
+                error: 0,
+                ..frame
+            }
+        );
+    }
+
+    /// The flags on the way out, bit by bit: a program's own, the
+    /// five it can set for itself, interrupts always on, and never
+    /// the I/O privilege level, virtual 8086 mode or the virtual
+    /// interrupt pair.
+    #[test]
+    fn the_flags_on_the_way_out_are_never_the_kernels_to_lose() {
+        for bit in 0..64 {
+            let mut r = some();
+            r.flags = 1 << bit;
+            let flags = leave(&r).unwrap().rflags;
+            let kept = matches!(bit, 0 | 2 | 4 | 6 | 7 | 8 | 10 | 11 | 14 | 16 | 18 | 21);
+            assert_eq!(flags, 0x202 | if kept { 1 << bit } else { 0 }, "bit {bit}");
+        }
+        let mut r = some();
+        r.flags = u64::MAX;
+        assert_eq!(leave(&r).unwrap().rflags, 0x25_4fd7);
+    }
+
+    /// The way out refuses what would fault in the kernel, and lets
+    /// through what a program can do to itself.
+    #[test]
+    fn the_way_out_refuses_what_the_processor_would_fault_on_in_the_kernel() {
+        for bad in [
+            USER_END,
+            0x0001_0000_0000_0000,
+            0xffff_ffff_8000_0000,
+            u64::MAX,
+        ] {
+            let mut r = some();
+            r.instruction = bad;
+            assert_eq!(leave(&r), Err(Refused::Instruction(bad)), "{bad:x}");
+        }
+        let mut r = some();
+        r.instruction = USER_END - 1;
+        assert!(leave(&r).is_ok());
+        // Any stack pointer: a program can load one itself.
+        for any in [0, USER_END, 0x1234_0000_0000_0000, u64::MAX] {
+            let mut r = some();
+            r.general[STACK] = any;
+            assert_eq!(leave(&r).unwrap().rsp, any);
+        }
+        // A base may be the kernel's address (a program can set
+        // that itself), but not one the processor does not take.
+        for good in [0, USER_END - 1, 0xffff_8000_0000_0000, u64::MAX] {
+            let mut r = some();
+            r.fs_base = good;
+            r.gs_base = good;
+            assert!(leave(&r).is_ok(), "{good:x}");
+            assert!(canonical(good));
+        }
+        for bad in [
+            USER_END,
+            0x0001_0000_0000_0000,
+            0xfffe_8000_0000_0000,
+            0xffff_7fff_ffff_ffff,
+        ] {
+            assert!(!canonical(bad));
+            let mut r = some();
+            r.fs_base = bad;
+            assert_eq!(leave(&r), Err(Refused::FsBase(bad)));
+            let mut r = some();
+            r.gs_base = bad;
+            assert_eq!(leave(&r), Err(Refused::GsBase(bad)));
+        }
     }
 }

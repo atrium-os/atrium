@@ -22,6 +22,7 @@ use columen_hal::handover::{self, Handover};
 use columen_hal::memory::{self, Block, Free, PAGE};
 use columen_hal::paging;
 use columen_hal::ram::{Firmware, Ram, Words};
+use columen_hal::syscall;
 use core::fmt::Write;
 
 pub mod own;
@@ -60,6 +61,9 @@ pub trait Platform: Extended {
     /// interrupt table at `interrupts`. From here on a fault is an
     /// entry and not a reset.
     fn load_tables(&mut self, segments: u64, interrupts: u64);
+    /// Where the entry code of `SYSCALL` is, from 64-bit code and
+    /// from 32-bit code.
+    fn calls(&self) -> syscall::Entries;
     /// The features this build runs without. Empty for the kernel
     /// proper; a smoke build for an emulator names what the emulator
     /// lacks, and the boot says so on every run.
@@ -97,6 +101,9 @@ pub enum Stopped {
     /// The floating-point and vector registers could not be turned
     /// on.
     Extended(extended::Refused),
+    /// The registers of the ways into the kernel did not take their
+    /// values.
+    Calls(syscall::Refused),
     /// What the loader handed over is not as it must be.
     Handover(handover::Error),
     /// The loader and the image crate do not agree on how much
@@ -154,9 +161,19 @@ pub struct Facts {
     /// Whether both of the processor's numbers came from its entropy
     /// source and not its generator.
     pub from_seed: bool,
-    /// The top of the boot core's stack for calls and traps, which
-    /// the image goes on to run on.
+    /// Where the first frame of the boot core's stack for calls and
+    /// traps ends, which the image goes on to run on.
     pub stack: u64,
+    /// The address of the word above it that the image keeps.
+    pub kept: u64,
+    /// The physical address of that stack's lowest page; it has
+    /// [`paging::CALL_PAGES`] pages.
+    pub stack_memory: u64,
+    /// Where the processor enters at `SYSCALL`.
+    pub calls: syscall::Entries,
+    /// The boot core's page of tables as the kernel reaches it: the
+    /// base the call entry exchanges GS for.
+    pub page: u64,
     /// Pages mapped in the kernel's own region: every core's stacks
     /// and the interrupt table.
     pub own: u64,
@@ -165,7 +182,8 @@ pub struct Facts {
     pub extended: extended::State,
     /// The page with the state those registers start in.
     pub first_state: u64,
-    /// The page set aside for a test image, if it asked.
+    /// The pages set aside for a test image, if it asked:
+    /// [`own::SPARE_PAGES`] of them.
     pub spare: Option<u64>,
 }
 
@@ -414,7 +432,11 @@ pub fn boot<P: Platform>(
             segments: take(core_count_64)?,
             interrupts: take(1)?,
             first_state: take(1)?,
-            spare: if p.spare() { Some(take(1)?) } else { None },
+            spare: if p.spare() {
+                Some(take(own::SPARE_PAGES)?)
+            } else {
+                None
+            },
         })
     })();
     let Some(room) = room else {
@@ -441,6 +463,17 @@ pub fn boot<P: Platform>(
         return Err(Stopped::Tables);
     }
     p.load_tables(made.segments, paging::INTERRUPT_TABLE);
+    // The one way in that is not an exception or interrupt, and the
+    // two that are closed.
+    let calls = p.calls();
+    if let Err(refused) = syscall::apply(p, calls, made.segments) {
+        say!("columen: STOP the registers of the ways in did not take their values: {refused:x?}");
+        return Err(Stopped::Calls(refused));
+    }
+    say!(
+        "columen: calls enter at {:#x}; 32-bit calls and SYSENTER are closed",
+        calls.call
+    );
     say!(
         "columen: stacks of {cores} cores mapped with a gap around each, {} pages; segment, task and interrupt tables loaded",
         made.pages
@@ -620,7 +653,11 @@ pub fn boot<P: Platform>(
         config_spaces: config.map_or(0, |c| c.ranges().len()),
         seeded: h.seeded,
         from_seed,
-        stack: made.stacks.call,
+        stack: made.stacks.enter(),
+        kept: made.stacks.kept(),
+        stack_memory: room.stacks,
+        calls,
+        page: made.segments,
         own: made.pages,
         extended: state,
         first_state: room.first_state,

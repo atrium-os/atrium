@@ -17,9 +17,14 @@ use columen_hal::features::control::Registers;
 #[cfg(feature = "test")]
 use columen_hal::uart::Ports;
 use columen_hal::uart::{Serial, COM1};
-use columen_kernel::trap::{trap, Recover, Told, Trapped};
+use columen_kernel::trap::{self, trap, Places, Told, Trapped};
 use columen_kernel::{Booted, Platform};
 use core::fmt::Write;
+
+#[cfg(all(feature = "standard-form", not(feature = "smoke")))]
+compile_error!(
+    "the standard form of saved extended registers is for a smoke image only: a kernel to run saves in the compacted form"
+);
 
 struct Machine {
     core: Core,
@@ -78,6 +83,9 @@ impl Platform for Machine {
     fn load_tables(&mut self, segments: u64, interrupts: u64) {
         self.core.load_tables(segments, interrupts);
     }
+    fn calls(&self) -> columen_hal::syscall::Entries {
+        self.core.calls()
+    }
     fn seed(&mut self) -> Option<u64> {
         self.core.seed()
     }
@@ -107,6 +115,9 @@ struct Running {
     machine: Machine,
     serial: Serial<Io>,
     booted: Booted<Direct>,
+    /// How far the test image's first program has come.
+    #[cfg(feature = "test")]
+    program: user::Program,
 }
 
 /// Where the loader jumps: the address of what it hands over, and
@@ -139,6 +150,8 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
                 machine,
                 serial,
                 booted,
+                #[cfg(feature = "test")]
+                program: user::Program::default(),
             };
             // SAFETY: `top` is the top of the boot core's stack for
             // calls, which `columen_kernel::boot` mapped writable
@@ -161,44 +174,54 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
 
 /// The boot core after its boot, on the stack made for it.
 extern "sysv64" fn on_own_stack(running: &mut Running) -> ! {
-    let Running {
-        machine,
-        serial,
-        booted,
-    } = running;
-    let _ = writeln!(
-        serial,
-        "columen: on the boot core's own stack, below {:#x}",
-        booted.facts.stack
-    );
+    {
+        let Running {
+            machine,
+            serial,
+            booted,
+            ..
+        } = &mut *running;
+        let _ = writeln!(
+            serial,
+            "columen: on the boot core's own stack, below {:#x}",
+            booted.facts.stack
+        );
+        #[cfg(feature = "test")]
+        {
+            let result = if extended_registers(machine, booted) {
+                "ok"
+            } else {
+                "FAILED"
+            };
+            let _ = writeln!(serial, "COLUMEN-TEST refused-state {result}");
+        }
+        #[cfg(feature = "smoke-undefined")]
+        {
+            let _ = writeln!(serial, "columen: TEST next, an instruction that is none");
+            machine.core.undefined();
+            let _ = writeln!(serial, "columen: TEST FAILED the kernel went on after it");
+        }
+        #[cfg(feature = "smoke-overflow")]
+        {
+            let _ = writeln!(serial, "columen: TEST next, a stack that runs over");
+            let depth = sink(0);
+            let _ = writeln!(serial, "columen: TEST FAILED the stack had no end, {depth}");
+        }
+        #[cfg(not(feature = "test"))]
+        let _ = (machine, booted);
+    }
     #[cfg(feature = "test")]
-    {
-        machine.core.step();
-        let _ = writeln!(serial, "columen: TEST after the single step");
-        let result = if extended_registers(machine, booted) {
-            "ok"
-        } else {
-            "FAILED"
-        };
-        let _ = writeln!(serial, "COLUMEN-TEST refused-state {result}");
-    }
-    #[cfg(feature = "smoke-undefined")]
-    {
-        let _ = writeln!(serial, "columen: TEST next, an instruction that is none");
-        machine.core.undefined();
-        let _ = writeln!(serial, "columen: TEST FAILED the kernel went on after it");
-    }
-    #[cfg(feature = "smoke-overflow")]
-    {
-        let _ = writeln!(serial, "columen: TEST next, a stack that runs over");
-        let depth = sink(0);
-        let _ = writeln!(serial, "columen: TEST FAILED the stack had no end, {depth}");
-    }
+    user::start(running);
+    idle(&mut running.machine.core, &mut running.serial)
+}
+
+/// Nothing left to do on this core.
+fn idle(core: &mut Core, serial: &mut Serial<Io>) -> ! {
     let _ = writeln!(serial, "columen: idle");
     #[cfg(feature = "test")]
     serial.ports_mut().write(emulator::EXIT, emulator::BOOTED);
     loop {
-        machine.core.halt();
+        core.halt();
     }
 }
 
@@ -238,15 +261,16 @@ fn sink(depth: u64) -> u64 {
     }
 }
 
-/// What the entry code calls at every exception and interrupt, with
-/// what it saved. What happens is decided in `columen-kernel`.
+/// What the entry code calls at every exception, interrupt and
+/// call, with what it saved and where this core's own addresses
+/// begin. What happens is decided in `columen-kernel`.
 // SAFETY: the name is the one the entry code calls
 // (`columen_arch_x86_64::entry`), and no other symbol of the image
 // has it. The entry code passes the address of the words it pushed
 // on the stack it runs on, which nothing else names while this
 // function runs.
 #[unsafe(no_mangle)]
-extern "sysv64" fn columen_trap(frame: &mut Frame) {
+extern "sysv64" fn columen_trap(frame: &mut Frame, own: u64) {
     // SAFETY: only the entry code calls this function (its name is
     // used nowhere else), and the value is dropped when it returns.
     let mut entered = unsafe { Entered::take() };
@@ -260,21 +284,328 @@ extern "sysv64" fn columen_trap(frame: &mut Frame) {
         },
         address: entered.fault_address(),
     };
-    let place = entered.recoverable();
-    let recover = Recover {
-        at: place.at,
-        to: place.failed,
+    let restore = entered.recoverable();
+    let calls = entered.calls();
+    let places = Places {
+        restore: restore.at,
+        refused: restore.failed,
+        call: calls.call,
+        call_32: calls.call_32,
     };
     let mut serial = Serial::resume(entered.io(), COM1);
-    match trap(frame, told, recover, &mut serial, cfg!(feature = "test")) {
-        Trapped::Return => {}
-        Trapped::Stop => {
+    let stop = |entered: &mut Entered, serial: &mut Serial<Io>| -> ! {
+        #[cfg(feature = "test")]
+        serial.ports_mut().write(emulator::EXIT, emulator::STOPPED);
+        let _ = serial;
+        loop {
+            entered.halt();
+        }
+    };
+    match trap(frame, told, places, &mut serial, cfg!(feature = "test")) {
+        Trapped::Return => {
+            // A step at the call entry: a test image counts them.
             #[cfg(feature = "test")]
-            serial.ports_mut().write(emulator::EXIT, emulator::STOPPED);
-            loop {
-                entered.halt();
+            if frame.vector == u64::from(vector::DEBUG) {
+                // SAFETY: the word is zero until `user::start`
+                // writes the address of the boot core's `Running`
+                // there, which lives on the loader's stack for good,
+                // and `start` leaves for the program at once:
+                // nothing else names it from then on.
+                if let Some(running) = unsafe { entered.kept::<Running>(own) } {
+                    running.program.steps_at_entry = running.program.steps_at_entry.wrapping_add(1);
+                }
             }
         }
+        Trapped::Stop => stop(&mut entered, &mut serial),
+        Trapped::User(entry) => {
+            #[cfg(feature = "test")]
+            {
+                let (bases, exchanged) = (entered.bases(), entered.exchanged_base());
+                // SAFETY: as above.
+                if let Some(running) = unsafe { entered.kept::<Running>(own) } {
+                    if user::entered(running, frame, entry, told, bases, exchanged) {
+                        return;
+                    }
+                    trap::stop(
+                        frame,
+                        told,
+                        &mut serial,
+                        "the test image's program went wrong",
+                    );
+                    stop(&mut entered, &mut serial);
+                }
+            }
+            let _ = (entry, own);
+            trap::stop(
+                frame,
+                told,
+                &mut serial,
+                "entry from user mode before there is any",
+            );
+            stop(&mut entered, &mut serial)
+        }
+    }
+}
+
+/// The first program a test image runs, before there is a root task
+/// (step H3 (c)): a page of code and a page of stack mapped by hand
+/// into the lower half of the loaded tables, entered through the
+/// same way out every thread will take, and each of its entries
+/// compared with what the processor and the entry code must make of
+/// it.
+#[cfg(feature = "test")]
+mod user {
+    use super::{idle, Running};
+    use columen_arch_x86_64::Core;
+    use columen_hal::descriptors::{flag, Frame};
+    use columen_hal::paging::{self, bit, PAGE};
+    use columen_hal::ram::Words;
+    use columen_hal::registers::{self, Registers};
+    use columen_kernel::trap::{Entry, Told};
+    use core::fmt::Write;
+
+    /// Where the program's code is, and its stack above it.
+    const CODE: u64 = 0x1_0000;
+    const STACK_TOP: u64 = CODE + 2 * PAGE;
+    /// What the first call answers, which the program hands back in
+    /// another register.
+    const ANSWER: u64 = 0x1111;
+    /// The base of GS the program gives itself.
+    const KERNELS: u64 = 0xffff_8000_0000_0000;
+
+    /// How far the program has come.
+    #[derive(Default)]
+    pub struct Program {
+        step: u8,
+        /// Single steps reported at the first instruction of the
+        /// call entry.
+        pub steps_at_entry: u32,
+    }
+
+    /// Map the program and leave for it. Returns only if that could
+    /// not be done.
+    pub fn start(running: &mut Running) {
+        let facts = running.booted.facts;
+        let Some(spare) = facts.spare else { return };
+        let mut memory = running.machine.core.memory();
+        let page = |n: u64| spare.wrapping_add(n.wrapping_mul(PAGE));
+        // Pages 1 to 3 are the three tables below the top one, page
+        // 4 the code, page 5 the stack.
+        for n in 1..=5 {
+            for i in 0..PAGE / 8 {
+                memory.store(page(n).wrapping_add(i * 8), 0);
+            }
+        }
+        let program = running.machine.core.test_program();
+        for (i, chunk) in (0u64..).zip(program.chunks_exact(8)) {
+            let mut word = [0u8; 8];
+            word.copy_from_slice(chunk);
+            memory.store(page(4).wrapping_add(i * 8), u64::from_le_bytes(word));
+        }
+        let table = bit::PRESENT | bit::WRITE | bit::USER;
+        let root = running.machine.core.root() & bit::ADDRESS;
+        memory.store(root, page(1) | table);
+        memory.store(page(1), page(2) | table);
+        memory.store(page(2), page(3) | table);
+        let first = CODE / PAGE;
+        memory.store(
+            page(3).wrapping_add(first * 8),
+            page(4) | bit::PRESENT | bit::USER,
+        );
+        memory.store(
+            page(3).wrapping_add((first + 1) * 8),
+            page(5) | bit::PRESENT | bit::WRITE | bit::USER | bit::NO_EXECUTE,
+        );
+        running.machine.core.reload_root();
+        let mut registers = Registers {
+            instruction: CODE,
+            ..Registers::default()
+        };
+        if let Some(stack) = registers.general.get_mut(registers::STACK) {
+            *stack = STACK_TOP;
+        }
+        let Ok(frame) = registers::leave(&registers) else {
+            return;
+        };
+        if !running.machine.core.set_bases(0, 0) {
+            return;
+        }
+        let _ = writeln!(
+            running.serial,
+            "columen: TEST leaving for a program at {CODE:#x}"
+        );
+        // The last word of the call stack: where the entries find
+        // what they work on.
+        let kept = facts
+            .stack_memory
+            .wrapping_add(paging::CALL_PAGES * PAGE)
+            .wrapping_sub(8);
+        let address = core::ptr::from_mut(running).expose_provenance();
+        memory.store(kept, u64::try_from(address).unwrap_or(0));
+        // SAFETY: the frame is the hardware layer's for a program at
+        // an address mapped just above with the user's bit at every
+        // level, and a stack beside it. `running` is not used again
+        // by this function or its caller, which do not go on: the
+        // entries reach it through the word just written.
+        unsafe { Core::leave(&frame) }
+    }
+
+    /// An entry from the program. `false` if it is not the one that
+    /// had to come: the caller stops the machine.
+    pub fn entered(
+        running: &mut Running,
+        frame: &mut Frame,
+        entry: Entry,
+        told: Told,
+        (fs, gs): (u64, u64),
+        exchanged: u64,
+    ) -> bool {
+        let serial = &mut running.serial;
+        let step = running.program.step;
+        // Into a thread's registers and back, as every way out will
+        // go: the segments and flags restored are the hardware
+        // layer's, not what was saved.
+        let mut registers = registers::taken(frame, fs, gs);
+        let rax = registers.general.first().copied().unwrap_or(0);
+        let rbx = registers.general.get(3).copied().unwrap_or(0);
+        let own_page = exchanged == running.booted.facts.page;
+        let fault = |vector: u64, error: u64, address: u64| Entry::Fault {
+            vector,
+            error,
+            address,
+        };
+        // After an instruction that faulted the program goes on at
+        // the next multiple of 16.
+        let next = (registers.instruction | 15).wrapping_add(1);
+        let (name, good) = match step {
+            0 => {
+                let good = entry == Entry::Call && rax == 1 && registers.instruction == CODE + 7;
+                if let Some(rax) = registers.general.first_mut() {
+                    *rax = ANSWER;
+                }
+                ("call", good)
+            }
+            1 => {
+                // The flags the processor saved have the trap flag;
+                // the kernel ran without it.
+                let good = entry == Entry::Call
+                    && rbx == ANSWER
+                    && registers.flags & flag::TRAP != 0
+                    && running.program.steps_at_entry <= 1;
+                ("call-with-trap-flag", good)
+            }
+            2 => {
+                let good = entry == fault(1, 0, 0)
+                    && told.debug & columen_hal::descriptors::debug::STEP != 0;
+                registers.flags &= !flag::TRAP;
+                ("user-single-step", good)
+            }
+            3 => {
+                registers.instruction = next;
+                // The vector, times eight, and "of the interrupt
+                // table".
+                ("int-0x80", entry == fault(13, 0x80 * 8 + 2, 0))
+            }
+            4 => {
+                registers.instruction = next;
+                ("privileged-instruction", entry == fault(13, 0, 0))
+            }
+            5 => {
+                registers.instruction = next;
+                // Refused for want of a segment, or not an
+                // instruction at all on an AMD processor.
+                (
+                    "sysenter",
+                    entry == fault(13, 0, 0) || entry == fault(6, 0, 0),
+                )
+            }
+            6 => {
+                // The program's base is still loaded, the kernel's
+                // is where the call entry looks for it, and the
+                // kernel got here without either.
+                let good = entry == Entry::Call && rax == 6 && gs == KERNELS && own_page;
+                ("user-gs-base", good)
+            }
+            7 => {
+                // The program's flag is in what the processor saved
+                // and goes back to it; the kernel ran without it,
+                // or its way out would fault.
+                let good =
+                    entry == Entry::Call && rax == 7 && registers.flags & flag::NESTED_TASK != 0;
+                ("call-with-nested-task-flag", good)
+            }
+            8 => {
+                registers.instruction = next;
+                // A read from user mode, of a page that is there or
+                // is not.
+                (
+                    "kernel-read",
+                    entry == fault(14, 5, paging::IMAGE) || entry == fault(14, 4, paging::IMAGE),
+                )
+            }
+            9 => {
+                registers.instruction = next;
+                // Present, a write, from user mode.
+                ("code-write", entry == fault(14, 7, CODE))
+            }
+            _ => {
+                let good = entry == Entry::Call && rax == 10;
+                ("last-call", good)
+            }
+        };
+        let _ = writeln!(
+            serial,
+            "COLUMEN-TEST {name} {}",
+            if good { "ok" } else { "FAILED" }
+        );
+        if !good {
+            let _ = writeln!(
+                serial,
+                "columen: TEST step {step}: {entry:x?}, fs {fs:#x} gs {gs:#x}, steps at the entry {}",
+                running.program.steps_at_entry
+            );
+            return false;
+        }
+        if step >= 10 {
+            finish(running);
+        }
+        running.program.step = step.wrapping_add(1);
+        match registers::leave(&registers) {
+            Ok(back) => {
+                *frame = back;
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// The program is through: say how often the processor reported
+    /// a step at the call entry and how deep the call stack was
+    /// used, take the program out of the tables, and idle.
+    fn finish(running: &mut Running) -> ! {
+        let facts = running.booted.facts;
+        let mut memory = running.machine.core.memory();
+        let _ = writeln!(
+            running.serial,
+            "columen: TEST single steps reported at the call entry: {}",
+            running.program.steps_at_entry
+        );
+        let words = paging::CALL_PAGES * PAGE / 8;
+        let unused = (0..words)
+            .take_while(|i| {
+                memory.load(facts.stack_memory.wrapping_add(i * 8)) == paging::STACK_FILL
+            })
+            .count();
+        let used = words.saturating_sub(u64::try_from(unused).unwrap_or(0)) * 8;
+        let _ = writeln!(
+            running.serial,
+            "columen: TEST the call stack was used to a depth of {used} bytes of {}",
+            words * 8
+        );
+        let root = running.machine.core.root() & bit::ADDRESS;
+        memory.store(root, 0);
+        running.machine.core.reload_root();
+        idle(&mut running.machine.core, &mut running.serial)
     }
 }
 

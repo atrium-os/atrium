@@ -71,6 +71,32 @@ if [ "$( [ "$marked" = 0 ] && echo 0 || echo 1 )" != "$want_marked" ] \
     exit 1
 fi
 
+# No function may take more than a page of a core's 16 KiB stack,
+# but the few that only run on the loader's stack while the kernel
+# boots (design H3-1; the list and its limits are in the script).
+python3 "$ROOT/scripts/columen-frames.py" "$KERNEL" >&2 || {
+    echo "the image at $KERNEL has a stack frame that is too large" >&2; exit 1
+}
+
+# How the extended registers are loaded is one instruction, and
+# which one is the image's kind: the compacted form (XRSTORS) in
+# every image but a smoke image, the standard form (XRSTOR) only
+# there. An image with the other one, or both, is refused: the one
+# fault the kernel goes on from would be at an instruction that
+# reads a form the kernel does not write.
+bytes() { od -An -v -tx1 "$KERNEL" | tr '\n' ' ' | tr -s ' ' | grep -c -- "$1" || true; }
+compacted=$(bytes ' 48 0f c7 1f ')
+standard=$(bytes ' 48 0f ae 2f ')
+case "$NAME" in
+    "" | test) want_compacted=1; want_standard=0 ;;
+    *) want_compacted=0; want_standard=1 ;;
+esac
+if [ "$( [ "$compacted" = 0 ] && echo 0 || echo 1 )" != "$want_compacted" ] \
+    || [ "$( [ "$standard" = 0 ] && echo 0 || echo 1 )" != "$want_standard" ]; then
+    echo "the image at $KERNEL loads extended registers in the wrong form for its kind (compacted $compacted, standard $standard)" >&2
+    exit 1
+fi
+
 # The loader takes the kernel in from a copy made now, under a name
 # of its build's own. Cargo may give back an older build of the
 # kernel with its older time, and would then not see that the loader

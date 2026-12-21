@@ -21,7 +21,10 @@ test = ["columen-arch-x86_64/test"]
 # A test image for an emulator that translates instructions: it also
 # runs without the processor features such an emulator lacks, and
 # saves extended registers in the standard form.
-smoke = ["test", "columen-arch-x86_64/standard-form"]
+smoke = ["test", "standard-form"]
+# The standard form of saved extended registers. Only with `smoke`:
+# the image refuses to build otherwise.
+standard-form = ["columen-arch-x86_64/standard-form"]
 # Smoke images that end in a fault of the kernel's, made on purpose:
 # an instruction that is none, and a stack that runs over.
 smoke-undefined = ["smoke"]
