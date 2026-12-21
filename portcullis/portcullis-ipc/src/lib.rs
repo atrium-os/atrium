@@ -428,6 +428,25 @@ pub enum Request {
         persona: Option<String>,
     },
 
+    /// What each running app of the caller's session uses (system-monitor.md
+    /// §3.1). Only System Monitor (as the installer put it), forum-wm, a
+    /// workspace and the person's own shell may ask; the last two see only
+    /// their own persona, coarsely, at most once a second.
+    Usage,
+    /// End an instance [`Request::Usage`] listed (system-monitor.md §3.2):
+    /// SIGTERM, or SIGKILL with `force`. From System Monitor, `activation`
+    /// is its press (spent APPROVE); a workspace or the person's shell may
+    /// quit only its own persona's apps that have no window, never force,
+    /// at most four a minute.
+    QuitApp {
+        /// The instance id from `Usage`, 32 hex digits.
+        instance: String,
+        #[serde(default)]
+        force: bool,
+        #[serde(default)]
+        activation: Option<[u8; 16]>,
+    },
+
     /// `_ostiarius` forwards a credential received from vestibulum for portcullisd
     /// to verify against PAM/shadow — which it can read as root; the hashes never
     /// leave portcullisd. Same `session_launch` gate. Returns only yes/no + the
@@ -1040,6 +1059,30 @@ pub struct AccessEntry {
     pub listen: Option<ListenAccess>,
 }
 
+/// One running app instance, for System Monitor and `portcullis apps`.
+/// A counter the system can't give is `None`, never 0.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppUsage {
+    /// Random, 32 hex digits: names this instance, never a later one.
+    pub instance: String,
+    pub app_id: String,
+    /// From the installed manifest, never from the app.
+    pub name: String,
+    /// `None`: Personal.
+    pub persona: Option<String>,
+    /// Seconds it has run.
+    pub running_secs: Option<u64>,
+    pub cpu_ns: Option<u64>,
+    pub memory_bytes: Option<u64>,
+    pub swap_bytes: Option<u64>,
+    pub read_bytes: Option<u64>,
+    pub write_bytes: Option<u64>,
+    pub net_rx: Option<u64>,
+    pub net_tx: Option<u64>,
+    /// Its manifest asks for a display: it may have a window.
+    pub windowed: bool,
+}
+
 /// One row of the bar's "Running in the background" list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackgroundApp {
@@ -1396,6 +1439,9 @@ pub enum Response {
 
     /// Answer to `BackgroundApps`.
     BackgroundApps { apps: Vec<BackgroundApp> },
+
+    /// Answer to `Usage`. `truncated`: more than 256 were running.
+    Usage { apps: Vec<AppUsage>, truncated: bool },
 
     /// Answer to `Workspaces` (and to `WorkspaceNew`/`WorkspaceSet`: the
     /// list after the change).

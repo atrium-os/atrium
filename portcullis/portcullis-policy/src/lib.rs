@@ -28,6 +28,7 @@ pub mod links;
 pub mod share;
 pub mod opens;
 pub mod pictures;
+pub mod usage;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

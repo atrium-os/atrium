@@ -1,0 +1,13 @@
+[package]
+name = "atrium-sysstats"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "The machine's totals any uid may read (system-monitor.md §3.1): CPU per core, memory, uptime, load, temperatures, battery, through sysctl."
+
+[dependencies]
+libc = "0.2"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

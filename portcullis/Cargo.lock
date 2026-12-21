@@ -238,6 +238,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "atrium-sysstats"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "atrium-tpm"
 version = "0.1.0"
 dependencies = [
@@ -1310,6 +1317,7 @@ dependencies = [
 name = "portcullis-cli"
 version = "0.1.0"
 dependencies = [
+ "atrium-sysstats",
  "jaild",
  "portcullis-identity",
  "portcullis-ipc",

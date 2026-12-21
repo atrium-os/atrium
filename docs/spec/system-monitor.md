@@ -125,3 +125,52 @@ Review: docs/reviews/2026-12-21-screenshot-monitor-passwords-design-review.md
 | SM-L1 RACCT off by default | set in loader.conf; "usage counting is off" (§3.1) |
 | SM-L2 the 256 cap | `truncated` flag, tested (§3.1, §6) |
 | SM-L3 guessable instance ids | random 128-bit ids (§2) |
+
+## 9. As built: M1 and M2 (2026-12-21, branch claude/project-thread-afs7tj)
+
+Not yet run on a guest; the §6 VM checks are owed.
+
+**M1, portcullisd.** `Request::Usage` answers `Response::Usage{apps,
+truncated}` of `AppUsage` rows; `Request::QuitApp{instance, force,
+activation}` answers `Ok`. The rules are in
+`portcullis-policy/src/usage.rs` (host-tested, since portcullisd's tests
+don't build on Linux); `portcullisd/src/usage_run.rs` runs them.
+
+- Who asks (`usage::viewer`): forum-wm's session uid sees the person's
+  whole session (System); `org.atrium.monitor` does too, but only when the
+  system policy grants its installed manifest (`installed_by_system`, as
+  for Screenshot). A workspace uid sees its own persona (Own), and so does
+  the person's login uid (an Own viewer with no persona: Personal). Every
+  app uid, console included (consoles run as the app's uid), is refused.
+- What it counts. CPU time and resident memory come from `ps -U uid -o
+  pid,etimes,cputime,rss` per app uid, not RACCT: RACCT's `cputime` is in
+  whole seconds, too coarse for a 1 s CPU %. Swap, disk and network are
+  `None` ("—") until RACCT is read per jail at M3. Workspaces are not
+  listed as apps. The machine row is not in Usage at all: its totals are
+  sysctls any uid may read (below).
+- Own callers get whole minutes of running time, 64 KiB memory steps, and
+  the last answer again if they ask more often than once a second; System
+  viewers get a new answer every 250 ms. Rows are sorted and cut at 256
+  with `truncated`.
+- Instances are random 128-bit ids keyed by (uid, oldest pid). When the
+  oldest pid changes, the old id is dead (`ENOENT`) and the new process
+  gets a new id. Quit re-checks the oldest pid before it acts.
+- Quitting (`usage::may_quit`). Own callers: their own persona, no window,
+  no Force Quit, 4 a minute. The confirm sheet that would let them quit a
+  windowed app does not exist, so that path is refused rather than
+  allowed. Among System viewers only Monitor may quit, and each quit spends
+  its APPROVE press. Quit is background_run's quit (so a background app
+  isn't restarted), then `pkill -TERM -U uid`, or `-KILL` for Force Quit.
+
+**M2, the commands.** `portcullis apps [--json]` reads Usage twice a
+second apart and prints CPU % of all cores (`usage::cpu_percent`);
+`portcullis apps quit ID [--force]` sends QuitApp (from a shell this is an
+Own caller, so `--force` is always refused). `portcullis stats [--json]`
+reads the new `atrium-sysstats` crate: `kern.cp_times` per core,
+`hw.physmem`, `vm.stats.vm.v_free_count` times page size, `vm.loadavg`,
+`kern.boottime`, `dev.cpu.N.temperature`, `hw.acpi.battery.life`; a value
+the system doesn't give prints as null, never 0.
+
+Tests: portcullis-policy `usage` 8, atrium-sysstats 2; portcullis-cli and
+portcullisd type-check for aarch64-unknown-freebsd (their tests need
+FreeBSD).

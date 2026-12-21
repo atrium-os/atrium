@@ -67,6 +67,7 @@ mod host_dns;
 mod launch;
 mod ssh_agent;
 mod stoa_state;
+mod usage_run;
 mod workspace;
 use portcullisd::manifest_trust;
 #[cfg(feature = "pam")]
@@ -1280,6 +1281,16 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
         if matches!(req, Request::BackgroundApps | Request::BackgroundQuit { .. } | Request::BackgroundOff { .. }) {
             let resp = handle_background_bar(uid, req, &shared);
             write_response(&mut writer, &resp)?;
+            continue;
+        }
+        /* ★ System Monitor's reads and quits (system-monitor.md §3): by
+         * the PEER UID, rules in portcullis-policy::usage. */
+        if matches!(req, Request::Usage) {
+            write_response(&mut writer, &usage_run::handle_usage(uid, &user))?;
+            continue;
+        }
+        if let Request::QuitApp { instance, force, activation } = &req {
+            write_response(&mut writer, &usage_run::handle_quit(uid, &user, instance, *force, *activation))?;
             continue;
         }
         if let Request::StartBackground { owner } = &req {
@@ -5255,7 +5266,8 @@ fn handle(req: Request, user: &str, shared: &Mutex<Tenants>) -> Response {
         | Request::TeardownSessionComponent { .. }
         | Request::SessionEnded { .. }
         | Request::StartBackground { .. }
-        | Request::BackgroundApps | Request::BackgroundQuit { .. } | Request::BackgroundOff { .. } => Response::Error {
+        | Request::BackgroundApps | Request::BackgroundQuit { .. } | Request::BackgroundOff { .. }
+        | Request::Usage | Request::QuitApp { .. } => Response::Error {
             /* Caught by serve() before reaching here (routed to handle_session). */
             message: "internal: session verbs must go through handle_session".into(),
         },

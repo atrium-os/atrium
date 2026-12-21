@@ -119,6 +119,15 @@ usage:
     portcullis workspace pkg <name> install|delete|upgrade|update|info|search|autoremove|clean [args]
         Your workspaces (homes.md §5). Their terminals open from Forum.
 
+    portcullis apps [--json]
+    portcullis apps quit <instance> [--force]
+        The apps running for you, in this shell's persona, with what they
+        use (system-monitor.md §5); quit one with no window. Apps with a
+        window, and Force Quit, are for System Monitor.
+
+    portcullis stats [--json]
+        The machine: CPU per core, memory, load, uptime, temperatures.
+
     portcullis policy revoke <app-id>
         Drop the grant record for an app id (next launch re-prompts).
 
@@ -207,6 +216,8 @@ fn main() -> ExitCode {
             cmd_remove(id, keep_overlay)
         }
         "workspace" => cmd_workspace(&args[2..]),
+        "apps" => cmd_apps(&args[2..]),
+        "stats" => cmd_stats(&args[2..]),
         "personas" => {
             if args.len() > 3 { usage(); }
             cmd_personas(args.get(2).map(String::as_str))
@@ -1133,5 +1144,147 @@ fn cmd_personas(app: Option<&str>) -> ExitCode {
             eprintln!("portcullis: personas: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// `n` bytes in words.
+fn bytes_words(n: Option<u64>) -> String {
+    match n {
+        None => "—".into(),
+        Some(n) if n < 1 << 20 => format!("{} KB", n.div_ceil(1024)),
+        Some(n) if n < 1 << 30 => format!("{:.1} MB", n as f64 / (1 << 20) as f64),
+        Some(n) => format!("{:.2} GB", n as f64 / (1 << 30) as f64),
+    }
+}
+
+fn cmd_apps(args: &[String]) -> ExitCode {
+    let fail = |e: String| {
+        eprintln!("portcullis apps: {e}");
+        ExitCode::from(1)
+    };
+    if args.first().map(String::as_str) == Some("quit") {
+        let Some(id) = args.get(1) else { usage() };
+        let force = args.iter().skip(2).any(|a| a == "--force");
+        if args.iter().skip(2).any(|a| a != "--force") {
+            usage();
+        }
+        return match daemon::quit_app(id, force) {
+            Ok(Some(())) => ExitCode::SUCCESS,
+            Ok(None) => fail("portcullisd is not running".into()),
+            Err(e) => fail(e.to_string()),
+        };
+    }
+    let json = args.iter().any(|a| a == "--json");
+    if args.iter().any(|a| a != "--json") {
+        usage();
+    }
+    // Two readings a second apart give each app's CPU %.
+    let read = || match daemon::usage() {
+        Ok(Some(r)) => Ok(r),
+        Ok(None) => Err("portcullisd is not running".to_string()),
+        Err(e) => Err(e.to_string()),
+    };
+    let (first, t0) = match read() {
+        Ok(r) => (r, std::time::Instant::now()),
+        Err(e) => return fail(e),
+    };
+    std::thread::sleep(std::time::Duration::from_millis(1050));
+    let ((apps, truncated), t1) = match read() {
+        Ok(r) => (r, std::time::Instant::now()),
+        Err(e) => return fail(e),
+    };
+    let cores = std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(1);
+    let wall = u64::try_from(t1.duration_since(t0).as_nanos()).unwrap_or(u64::MAX);
+    let cpu = |a: &portcullis_ipc::AppUsage| {
+        let before = first.0.iter().find(|b| b.instance == a.instance).and_then(|b| b.cpu_ns);
+        portcullis_policy::usage::cpu_percent(before, a.cpu_ns, wall, cores)
+    };
+    if json {
+        let rows: Vec<String> = apps.iter().map(|a| {
+            let n = |v: Option<u64>| v.map(|v| v.to_string()).unwrap_or_else(|| "null".into());
+            format!("{{\"instance\":\"{}\",\"app_id\":{},\"name\":{},\"persona\":{},\"cpu_percent\":{},\"running_secs\":{},\"cpu_ns\":{},\"memory_bytes\":{},\"swap_bytes\":{},\"read_bytes\":{},\"write_bytes\":{},\"net_rx\":{},\"net_tx\":{},\"windowed\":{}}}",
+                a.instance, json_str(&a.app_id), json_str(&a.name), a.persona.as_deref().map(json_str).unwrap_or_else(|| "null".into()),
+                cpu(a).map(|c| format!("{c:.1}")).unwrap_or_else(|| "null".into()), n(a.running_secs), n(a.cpu_ns), n(a.memory_bytes),
+                n(a.swap_bytes), n(a.read_bytes), n(a.write_bytes), n(a.net_rx), n(a.net_tx), a.windowed)
+        }).collect();
+        println!("{{\"apps\":[{}],\"truncated\":{truncated}}}", rows.join(","));
+        return ExitCode::SUCCESS;
+    }
+    println!("{:<32}  {:<10}  {:>6}  {:>10}  {}", "APP", "PERSONA", "CPU", "MEMORY", "INSTANCE");
+    for a in &apps {
+        let name: String = a.name.chars().filter(|c| !c.is_control()).take(32).collect();
+        println!("{name:<32}  {:<10}  {:>6}  {:>10}  {}", a.persona.as_deref().unwrap_or("personal"),
+                 cpu(a).map(|c| format!("{c:.1}%")).unwrap_or_else(|| "—".into()), bytes_words(a.memory_bytes), a.instance);
+    }
+    if truncated {
+        eprintln!("(more than {} apps are running; the rest aren't listed)", apps.len());
+    }
+    ExitCode::SUCCESS
+}
+
+/// `s` as a JSON string.
+fn json_str(s: &str) -> String {
+    let mut o = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            c if (c as u32) < 0x20 || c == '\u{7f}' => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
+fn cmd_stats(args: &[String]) -> ExitCode {
+    let json = args.iter().any(|a| a == "--json");
+    if args.iter().any(|a| a != "--json") {
+        usage();
+    }
+    let a = atrium_sysstats::sample();
+    std::thread::sleep(std::time::Duration::from_millis(1000));
+    let b = atrium_sysstats::sample();
+    let per = atrium_sysstats::busy(&a.cp_times, &b.cp_times);
+    let all = atrium_sysstats::busy_all(&a.cp_times, &b.cp_times);
+    let used = b.physmem.zip(b.free_bytes).and_then(|(p, f)| p.checked_sub(f));
+    let pct = |v: Option<f32>| v.map(|v| format!("{:.1}", v * 100.0)).unwrap_or_else(|| "null".into());
+    let n = |v: Option<u64>| v.map(|v| v.to_string()).unwrap_or_else(|| "null".into());
+    if json {
+        let cores: Vec<String> = per.iter().map(|c| pct(*c)).collect();
+        let temps: Vec<String> = b.temperatures.iter().map(|t| t.map(|t| format!("{t:.1}")).unwrap_or_else(|| "null".into())).collect();
+        let load = b.load.map(|l| format!("[{:.2},{:.2},{:.2}]", l[0], l[1], l[2])).unwrap_or_else(|| "null".into());
+        println!("{{\"cpu_percent\":{},\"cores\":[{}],\"memory_bytes\":{},\"memory_used\":{},\"memory_pressure\":{},\"load\":{load},\"uptime_secs\":{},\"temperatures\":[{}],\"battery\":{}}}",
+                 pct(all), cores.join(","), n(b.physmem), n(used), n(b.memory_pressure), n(b.boot_secs), temps.join(","), n(b.battery.map(u64::from)));
+        return ExitCode::SUCCESS;
+    }
+    println!("CPU      {}%", pct(all));
+    for (i, c) in per.iter().enumerate() {
+        println!("  core {i:<3} {}%", pct(*c));
+    }
+    println!("Memory   {} used of {}", bytes_words(used), bytes_words(b.physmem));
+    if let Some(l) = b.load {
+        println!("Load     {:.2} {:.2} {:.2}", l[0], l[1], l[2]);
+    }
+    if let Some(u) = b.boot_secs {
+        println!("Up       {}d {}h {}m", u / 86_400, u % 86_400 / 3600, u % 3600 / 60);
+    }
+    if let Some(bat) = b.battery {
+        println!("Battery  {bat}%");
+    }
+    ExitCode::SUCCESS
+}
+
+
+#[cfg(test)]
+mod apps_tests {
+    use super::*;
+
+    #[test]
+    fn json_strings_and_byte_words() {
+        assert_eq!(json_str("a\"b\\c\n\u{7f}é"), "\"a\\\"b\\\\c\\u000a\\u007fé\"");
+        assert_eq!(bytes_words(None), "—");
+        assert_eq!(bytes_words(Some(1)), "1 KB");
+        assert_eq!(bytes_words(Some(3 << 20)), "3.0 MB");
     }
 }
