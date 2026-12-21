@@ -73,3 +73,28 @@ hub queues the next delivery. That's fine. The bound comes from
 frescod's 4/s gate and M1's budget. Just note that a picture refused for
 size (`Refused::Size`) is dropped without telling the person which
 picture it was.
+
+## Recheck of `7ed0c4935`
+
+atrium-screenshot (lib 8, window 4) and portcullis-policy `pictures` 3/3
+pass.
+
+- **M1 fixed.** Kept pictures are PNG plus preview only, with the raw
+  pixels freed on the channel thread. Every kept picture is counted by
+  `Shot::bytes` against 160 MiB and evicted before the new one goes in.
+  A PNG over raw + raw/16 + 1 MiB is refused, the channel is a
+  rendezvous, and a stated `PEAK_BYTES` of about 600 MiB sits under a
+  768M manifest. `largest_busiest_pictures_stay_in_budget` asserts this
+  and fails on the old eviction.
+- **L1 fixed** (route skips `declares()` for Screenshot, the manifest
+  drops the grant). **L2 fixed.**
+
+New, Low: **S3-R-L1. Who is `org.atrium.screenshot`?** With
+`declares()` gone, every Print Screen goes to whatever app is installed
+under that id. That was no stronger before: a fake could declare the
+grant too. But this is now the only gate. I found no rule in Opifex
+that reserves `org.atrium.*` for the base image. Either make route
+require that the installed manifest comes from the base image (or has
+the system publisher), the way S2 refused an app installed under
+forum-wm's id, or reserve the `org.atrium.` prefix at install time
+in Opifex.

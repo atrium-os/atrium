@@ -2101,6 +2101,18 @@ pub fn installed_texts() -> Vec<(PathBuf, String, Manifest)> {
     out
 }
 
+/// Did the installer put `app_id` there: does the root-owned system policy
+/// hold a grant for it whose hash is that of the manifest installed now?
+/// Anything unreadable says no.
+pub fn installed_by_system(app_id: &str) -> bool {
+    if app_id.is_empty() || app_id.contains(['/', '\0']) || app_id.starts_with('.') {
+        return false;
+    }
+    let Ok(text) = fs::read(PathBuf::from(APPS_DIR).join(app_id).join("atrium.toml")) else { return false };
+    let Ok(system) = portcullis_policy::Policy::load_system_required(Path::new(portcullis_policy::SYSTEM_PATH)) else { return false };
+    system.grants.get(app_id).is_some_and(|g| g.manifest_hash == portcullis_policy::hash_manifest(&text))
+}
+
 pub fn app_has_home_files(app_id: &str) -> bool {
     installed(app_id).is_some_and(|m| m.capabilities.home_files == Some(true))
 }

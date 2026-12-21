@@ -29,10 +29,12 @@ pub struct Route {
 /// persona (started if it isn't running; a delivery queued for an app
 /// that went away starts a new instance of it the same way).
 /// `declares(app)` says whether the app's installed manifest asks for
-/// `screen-capture`: an app's answer to its own ask needs it; the
-/// person's own pictures go to Screenshot, which needs no grant, since
-/// holding one would also let it ask.
-pub fn route(registry: &AppRegistry, caller: u32, instance: Option<u32>, app: &str, persona: Option<&str>, declares: &dyn Fn(&str) -> bool) -> Result<Route, String> {
+/// `screen-capture`: an app's answer to its own ask needs it. The person's
+/// own pictures go to Screenshot, which holds no such grant (it would also
+/// let it ask); `system(app)` says whether the installer put that very
+/// manifest there (a system grant whose hash matches it), since its id
+/// alone is no proof.
+pub fn route(registry: &AppRegistry, caller: u32, instance: Option<u32>, app: &str, persona: Option<&str>, declares: &dyn Fn(&str) -> bool, system: &dyn Fn(&str) -> bool) -> Result<Route, String> {
     if !registry.is_session(caller) || registry.resolve(caller).map(|(_, a)| a) != Some(FORUM_WM) {
         return Err(format!("cap.picture.denied: only {FORUM_WM} hands over pictures of the screen"));
     }
@@ -63,6 +65,9 @@ pub fn route(registry: &AppRegistry, caller: u32, instance: Option<u32>, app: &s
     let (app, persona) = (app.to_string(), persona.map(String::from));
     if instance.is_some() && !declares(&app) {
         return Err(format!("{app} doesn't ask for pictures of the screen"));
+    }
+    if instance.is_none() && !system(&app) {
+        return Err(format!("{app} wasn't installed with the system"));
     }
     Ok(Route { owner: owner.to_string(), app, persona })
 }
@@ -96,22 +101,23 @@ mod tests {
         let yes = |_: &str| true;
         let mail = "org.example.mail";
         assert_eq!(
-            route(&r, 50001, Some(50002), mail, Some("work"), &yes),
+            route(&r, 50001, Some(50002), mail, Some("work"), &yes, &yes),
             Ok(Route { owner: "alice".into(), app: mail.into(), persona: Some("work".into()) })
         );
-        assert!(route(&r, 50001, Some(50002), mail, None, &yes).is_err(), "the uid is Work's, not Personal's");
-        assert!(route(&r, 50001, Some(50002), "org.example.paint", Some("work"), &yes).is_err(), "the uid is another app now");
-        assert_eq!(route(&r, 50001, None, SCREENSHOT, Some("work"), &yes).map(|r| r.persona), Ok(Some("work".into())), "Screenshot in the screen's persona");
-        assert!(route(&r, 50001, None, mail, None, &yes).is_err(), "only Screenshot without an instance");
-        assert!(route(&r, 50001, None, SCREENSHOT, Some("../x"), &yes).is_err());
-        assert!(route(&r, 50004, Some(50002), mail, Some("work"), &yes).is_err(), "the bar is not forum-wm");
-        assert!(route(&r, 50006, Some(50002), mail, Some("work"), &yes).is_err(), "an app installed under forum-wm's id is not it");
-        assert!(route(&r, 50002, Some(50005), "org.example.paint", None, &yes).is_err(), "an app can't send one");
-        assert!(route(&r, 50001, Some(50003), mail, None, &yes).is_err(), "never another person's app");
-        assert!(route(&r, 50001, Some(50004), "org.atrium.forum-bar", None, &yes).is_err(), "not to a session part");
-        assert!(route(&r, 50001, Some(59999), mail, None, &yes).is_err(), "not to no one");
-        assert!(route(&r, 50001, Some(50005), "org.example.paint", None, &|a| a != "org.example.paint").is_err(), "only an app that asks for them");
-        assert!(route(&r, 50001, None, SCREENSHOT, None, &|_| false).is_ok(), "Screenshot holds no grant to ask");
+        assert!(route(&r, 50001, Some(50002), mail, None, &yes, &yes).is_err(), "the uid is Work's, not Personal's");
+        assert!(route(&r, 50001, Some(50002), "org.example.paint", Some("work"), &yes, &yes).is_err(), "the uid is another app now");
+        assert_eq!(route(&r, 50001, None, SCREENSHOT, Some("work"), &yes, &yes).map(|r| r.persona), Ok(Some("work".into())), "Screenshot in the screen's persona");
+        assert!(route(&r, 50001, None, mail, None, &yes, &yes).is_err(), "only Screenshot without an instance");
+        assert!(route(&r, 50001, None, SCREENSHOT, Some("../x"), &yes, &yes).is_err());
+        assert!(route(&r, 50004, Some(50002), mail, Some("work"), &yes, &yes).is_err(), "the bar is not forum-wm");
+        assert!(route(&r, 50006, Some(50002), mail, Some("work"), &yes, &yes).is_err(), "an app installed under forum-wm's id is not it");
+        assert!(route(&r, 50002, Some(50005), "org.example.paint", None, &yes, &yes).is_err(), "an app can't send one");
+        assert!(route(&r, 50001, Some(50003), mail, None, &yes, &yes).is_err(), "never another person's app");
+        assert!(route(&r, 50001, Some(50004), "org.atrium.forum-bar", None, &yes, &yes).is_err(), "not to a session part");
+        assert!(route(&r, 50001, Some(59999), mail, None, &yes, &yes).is_err(), "not to no one");
+        assert!(route(&r, 50001, Some(50005), "org.example.paint", None, &|a| a != "org.example.paint", &yes).is_err(), "only an app that asks for them");
+        assert!(route(&r, 50001, None, SCREENSHOT, None, &|_| false, &yes).is_ok(), "Screenshot holds no grant to ask");
+        assert!(route(&r, 50001, None, SCREENSHOT, None, &yes, &|_| false).is_err(), "a Screenshot the installer didn't put there gets nothing");
     }
 
     #[test]

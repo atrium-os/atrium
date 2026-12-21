@@ -2708,7 +2708,7 @@ fn handle_deliver_picture(
     let registry = load_registry();
     let route = match pictures::route(&registry, uid, instance, app, persona, &|app| {
         launch::installed_manifest(app).is_some_and(|m| m.capabilities.screen_capture == Some(true))
-    }) {
+    }, &launch::installed_by_system) {
         Ok(r) => r,
         Err(why) => return refuse(writer, why),
     };

@@ -104,7 +104,12 @@ excluded surfaces as the screen does. Protected video stays black there
   `clipboard = true`, `embeds = ["picker"]`, memory 768M. No
   `screen-capture`: that grant also reaches the ask socket, and
   portcullisd hands the person's own pictures to Screenshot without it
-  (an app's answer to its own ask still needs it). No `[[opens]]`: no app declares `image/x-atrium-bgra`,
+  (an app's answer to its own ask still needs it). Instead it needs the
+  installer's word: the system policy (root's `/etc/atrium/policy.toml`)
+  must hold a grant for `org.atrium.screenshot` whose hash matches the
+  installed manifest (`portcullis policy grant --system
+  org.atrium.screenshot` when the image is built), so another bundle
+  side-loaded under that id gets no picture. No `[[opens]]`: no app declares `image/x-atrium-bgra`,
   since only forum-wm hands it over and portcullisd routes it by app id.
 - Checks a picture before use: the type is exactly
   `image/x-atrium-bgra; width=W; height=H` (decimal, no other parameter),
@@ -385,4 +390,12 @@ channel, 768M limit; test `largest_busiest_pictures_stay_in_budget`, which
 fails with the old count). L1 `screen-capture` dropped from the manifest:
 `pictures::route` no longer asks Screenshot's manifest for the person's
 own pictures. L2 a size refusal names the size.
+
+Recheck of 7ed0c4935 (report b619b98aa): R-L1 with the grant gone, the
+id `org.atrium.screenshot` was the only gate, and a side-load may use it.
+`pictures::route` now also takes `system(app)`, and portcullisd answers it
+with `launch::installed_by_system`: a system-policy grant whose
+`manifest_hash` is that of the manifest installed now (unreadable or
+mismatched says no). Test case: a Screenshot the installer didn't put
+there gets nothing.
 
