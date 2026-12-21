@@ -99,7 +99,9 @@ name = "atrium-screenshot"
 version = "0.1.0"
 dependencies = [
  "atrium-chrome",
+ "atrium-fdpass",
  "atrium-open",
+ "forum-ctl",
  "fresco-client",
  "libc",
  "limen",
@@ -312,6 +314,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
+]
+
+[[package]]
+name = "forum-ctl"
+version = "0.1.0"
+dependencies = [
+ "fresco-protocol",
+ "postcard",
+ "serde",
 ]
 
 [[package]]

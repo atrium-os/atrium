@@ -294,10 +294,11 @@ fn ensure_ws_bin() -> Result<PathBuf, String> {
 }
 
 /// Host tools copied into every workspace's tool folder: git's credential
-/// helper for Arca's HTTPS tokens (M9, scripts/ssh-agent-service.sh), and
+/// helper for Arca's HTTPS tokens (M9, scripts/ssh-agent-service.sh),
 /// opifex, which `cargo atrium bundle` and `make bundle` pack and sign with
-/// (a publisher key in Arca signs through the workspace's agent).
-const HOST_TOOLS: &[&str] = &["/usr/local/bin/git-credential-arca", "/usr/local/bin/opifex"];
+/// (a publisher key in Arca signs through the workspace's agent), and
+/// `screenshot` (screenshot.md §6).
+const HOST_TOOLS: &[&str] = &["/usr/local/bin/git-credential-arca", "/usr/local/bin/opifex", "/usr/local/bin/screenshot"];
 
 /// Files the jail's `/etc` starts with, from the host's.
 const ETC: &[&str] = &[
@@ -989,7 +990,10 @@ pub fn start(owner: &str, name: &str) -> Result<Running, String> {
         .map_err(|e| format!("mount its root: {e}"))?;
 
     let mid = manifest_id(owner, name);
-    let text = format!("[app]\nid = {mid:?}\nname = {name:?}\nversion = \"1\"\nentry = \"usr/bin/true\"\n\n[capabilities]\nnetwork = {:?}\n",
+    // `screen-capture`: its `screenshot` command reaches forum-wm's capture
+    // socket (read-only). Each picture still needs the person's press on
+    // Forum's overlay, and comes back on that connection (screenshot.md §6).
+    let text = format!("[app]\nid = {mid:?}\nname = {name:?}\nversion = \"1\"\nentry = \"usr/bin/true\"\n\n[capabilities]\nnetwork = {:?}\nscreen-capture = true\n",
                        match r.network.as_str() { "outbound" => "full", "registries" => "loopback", _ => "none" });
     let manifest = portcullis_toml::Manifest::from_str(&text).map_err(|e| format!("its manifest: {e}"))?;
     let fail = |m: String| {

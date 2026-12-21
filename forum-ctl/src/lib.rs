@@ -296,7 +296,16 @@ pub enum FromCapture {
     Cancelled,
     /// Not asked: why, in words for the app to show.
     Denied { message: String },
+    /// For a workspace's `screenshot` command (screenshot.md §6), which
+    /// has no document channel: the person pressed Take, and the picture
+    /// is the one descriptor sent with this frame, a sealed memfd of
+    /// `width` x `height` BGRA rows. Never sent to an app.
+    Picture { width: u32, height: u32 },
 }
+
+/// The registry ids a workspace's uid is registered under
+/// (`workspace/<name>`; `/` is in no app id).
+pub const WORKSPACE_PREFIX: &str = "workspace/";
 
 // ── status items (docs/spec/forum-status-items.md) ──────────────────────────
 

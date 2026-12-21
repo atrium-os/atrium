@@ -10,6 +10,9 @@ use std::time::{Duration, Instant};
 
 /// Cancels in a row after which an app's asks stop showing.
 pub const QUIET_AFTER: u32 = 2;
+/// How long a workspace's asks stay paused. A workspace has no window to
+/// open again, so the pause ends with time instead.
+pub const WORKSPACE_QUIET: Duration = Duration::from_secs(600);
 
 /// Why an ask isn't shown.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,6 +23,9 @@ pub enum Refusal {
     Busy,
     /// The person cancelled this app's last asks; it must be opened again.
     Quiet,
+    /// The person cancelled this workspace's last asks; they show again
+    /// after [`WORKSPACE_QUIET`].
+    QuietWorkspace,
 }
 
 impl Refusal {
@@ -28,6 +34,7 @@ impl Refusal {
             Refusal::Unknown => "not a launched app",
             Refusal::Busy => "a screenshot request from this app is already open",
             Refusal::Quiet => "screenshot requests from this app are paused until you open it again",
+            Refusal::QuietWorkspace => "screenshot requests from this workspace are paused for ten minutes",
         }
     }
 }
@@ -52,6 +59,14 @@ pub struct Caller {
     pub persona: Option<String>,
 }
 
+impl Caller {
+    /// A workspace (`workspace/<name>`): its `screenshot` command gets the
+    /// picture on the connection, since it has no document channel.
+    pub fn workspace(&self) -> Option<&str> {
+        self.app_id.strip_prefix(forum_ctl::WORKSPACE_PREFIX)
+    }
+}
+
 #[derive(Debug)]
 struct PerInstance {
     /// Who the uid named when this was recorded: a uid given to another
@@ -59,6 +74,8 @@ struct PerInstance {
     caller: Caller,
     open: bool,
     cancels: u32,
+    /// When the cancels reached [`QUIET_AFTER`].
+    quiet_at: Option<Instant>,
 }
 
 /// The asks, per instance uid.
@@ -71,14 +88,26 @@ impl Asks {
     /// An instance (named by the registry, or `None` if it isn't in it)
     /// asks.
     pub fn begin(&mut self, caller: Option<&Caller>) -> Result<(), Refusal> {
+        self.begin_at(caller, Instant::now())
+    }
+
+    /// [`Asks::begin`] at `now`.
+    pub fn begin_at(&mut self, caller: Option<&Caller>, now: Instant) -> Result<(), Refusal> {
         let c = caller.ok_or(Refusal::Unknown)?;
-        let fresh = || PerInstance { caller: c.clone(), open: false, cancels: 0 };
+        let fresh = || PerInstance { caller: c.clone(), open: false, cancels: 0, quiet_at: None };
         let a = self.instances.entry(c.uid).or_insert_with(fresh);
         if a.caller != *c {
             *a = fresh();
         }
         if a.cancels >= QUIET_AFTER {
-            return Err(Refusal::Quiet);
+            if c.workspace().is_none() {
+                return Err(Refusal::Quiet);
+            }
+            if a.quiet_at.is_some_and(|t| now.saturating_duration_since(t) < WORKSPACE_QUIET) {
+                return Err(Refusal::QuietWorkspace);
+            }
+            a.cancels = 0;
+            a.quiet_at = None;
         }
         if a.open {
             return Err(Refusal::Busy);
@@ -96,6 +125,7 @@ impl Asks {
                 Outcome::Taken => 0,
                 Outcome::Cancelled => a.cancels.saturating_add(1),
             };
+            a.quiet_at = (a.cancels >= QUIET_AFTER).then(|| a.quiet_at.unwrap_or_else(Instant::now));
         }
     }
 
@@ -248,6 +278,10 @@ impl Layout {
 pub fn label(caller: Option<&Caller>, size: (i32, i32)) -> String {
     let who = match caller {
         None => "Screenshot".to_string(),
+        Some(c) if c.workspace().is_some() => {
+            let name: String = c.workspace().unwrap_or_default().chars().filter(|ch| !is_bidi_control(*ch)).collect();
+            format!("the screenshot command in workspace {name}")
+        }
         Some(c) => {
             let name = c.app_id.rsplit('.').next().unwrap_or(&c.app_id);
             let mut name: Vec<char> = name.chars().filter(|ch| !is_bidi_control(*ch)).collect();
@@ -338,6 +372,28 @@ mod tests {
     }
 
     #[test]
+    fn a_workspace_s_pause_ends_with_time_and_an_app_s_does_not() {
+        let mut a = Asks::default();
+        let ws = Caller { uid: 50050, app_id: "workspace/scratch".into(), persona: None };
+        let app = caller(50051, None);
+        for c in [&ws, &app] {
+            for _ in 0..QUIET_AFTER {
+                a.begin(Some(c)).unwrap();
+                a.end(c.uid, Outcome::Cancelled);
+            }
+        }
+        let now = Instant::now();
+        assert_eq!(a.begin_at(Some(&ws), now), Err(Refusal::QuietWorkspace));
+        assert_eq!(a.begin_at(Some(&ws), now + WORKSPACE_QUIET / 2), Err(Refusal::QuietWorkspace));
+        let later = now + WORKSPACE_QUIET + Duration::from_secs(1);
+        assert_eq!(a.begin_at(Some(&app), later), Err(Refusal::Quiet), "an app waits to be opened");
+        assert_eq!(a.begin_at(Some(&ws), later), Ok(()));
+        a.end(ws.uid, Outcome::Cancelled);
+        assert!(a.begin_at(Some(&ws), later).is_ok(), "one cancel since the pause");
+        assert_eq!(label(Some(&ws), (10, 10)), "Take for the screenshot command in workspace scratch \u{b7} 10 \u{d7} 10");
+    }
+
+    #[test]
     fn a_take_resets_the_count() {
         let mut a = Asks::default();
         let x = caller(1, None);
@@ -352,7 +408,7 @@ mod tests {
 
     #[test]
     fn refusals_name_no_other_app() {
-        for r in [Refusal::Unknown, Refusal::Busy, Refusal::Quiet] {
+        for r in [Refusal::Unknown, Refusal::Busy, Refusal::Quiet, Refusal::QuietWorkspace] {
             assert!(!r.words().contains("org."), "{}", r.words());
         }
     }

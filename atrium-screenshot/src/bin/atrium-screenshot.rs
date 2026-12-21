@@ -15,10 +15,10 @@ use std::fs::File;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use atrium_screenshot::ui::{Copier, Effect, Msg, Run, ShotView, PICK_SLOT};
-use atrium_screenshot::{name_at, route, take_in, write_over, Answer, Picking, Taken};
+use atrium_screenshot::{name_now, route, take_in, write_over, Answer, Picking, Taken};
 use limen::picker::{Filter, ToChild, ToParent};
 use limen::proto::{EmbedId, ParentEvent};
 use pergola::embed::Embeds;
@@ -33,18 +33,6 @@ const H: u32 = 680;
 fn die(msg: impl std::fmt::Display) -> ! {
     eprintln!("atrium-screenshot: {msg}");
     std::process::exit(1)
-}
-
-/// The local time now, as the name a picture is saved under.
-fn name_now() -> String {
-    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as libc::time_t).unwrap_or(0);
-    // SAFETY: localtime_r writes only into `tm`, which lives on our stack.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    // SAFETY: both pointers are to live locals for the call.
-    if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
-        return "Screenshot.png".into();
-    }
-    name_at(tm.tm_year + 1900, (tm.tm_mon + 1) as u32, tm.tm_mday as u32, tm.tm_hour as u32, tm.tm_min as u32, tm.tm_sec as u32)
 }
 
 /// The document channel: each picture is read, checked and made into a

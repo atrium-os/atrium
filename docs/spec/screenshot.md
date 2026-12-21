@@ -149,14 +149,33 @@ OCR, scrolling captures, and saving to a fixed folder without the picker.
 ## 6. The command
 
 ```
-screenshot [--screen | --window | --area] [--delay SECONDS] -o FILE.png
+screenshot [-o FILE.png] [--force] [--json]
 ```
 
-It runs in a workspace jail and sends `Intent::Capture` through
-portcullisd (the workspace holds `screen-capture = true`), so the person
-gets the same overlay and press. Without a press it exits 1 after 60 s.
-It writes the PNG to `FILE.png` in the workspace. `--json` prints the size
-and path.
+It runs in a workspace (its terminal, or anything the person runs there).
+A workspace jail is made with `screen-capture` (its synthetic manifest),
+so forum-wm's capture socket is mounted into it read-only, and the
+command is in its tool folder (`/atrium/bin`, copied from the host's
+`/usr/local/bin/screenshot`). It sends `ToCapture::Ask { Screen }`;
+forum-wm names the caller from the launch registry (`workspace/<name>`)
+and shows the overlay, "Take for the screenshot command in workspace
+NAME". Nothing is taken without the press. A workspace has no document
+channel, so forum-wm answers `FromCapture::Picture { width, height }` on
+that connection with the sealed memfd as the one descriptor; this is
+never sent to an app, whose pictures still go through portcullisd. The
+picture follows the rules of an app's picture (only the workspace's
+persona's app windows show; the bar, the dock and toasts are grey). The
+command checks the memfd as the app does (sealed, exact length), writes
+the PNG to `FILE.png` (default `Screenshot YYYY-MM-DD at HH.MM.SS.png` in
+the current folder), never over a file already there unless `--force`,
+and prints the path and size (`--json`: `width`, `height`, `bytes`,
+`path`). Exit 1 on Cancel, on no press in 60 s, or a refusal (Forum's
+words, control characters removed); 2 on a usage error.
+
+Two Cancels in a row pause a workspace's asks as an app's are, but a
+workspace has no window to open again, so its pause ends after ten
+minutes. `--window`, `--area` and `--delay` are refused for now: the
+person chooses on the overlay (Area waits for the overlay's drag-select).
 
 ## 7. Build steps and checks
 
@@ -166,7 +185,7 @@ and path.
 | S0 | the `screen-capture` capability and forum-wm's `forum-capture/` socket, the app named by the registry, one ask at a time, quiet after two Cancels (built, §10) | host tests: the grant mounts the socket read-only and nothing else does; a person may grant it; the asking rules. VM: an app without the grant can't reach the socket; an unregistered peer is refused |
 | S2 | forum-wm: chords, overlay, `Intent::Capture`, portcullisd `DeliverToApp`, log | VM: Print Screen with no Screenshot running starts it; an app without `screen_capture` is refused; an app that asks gets nothing without the press; a press within 500 ms or without moving onto Take does nothing; an injected Print Screen is ignored; a third ask after two Cancels isn't shown; only forum-wm's uid may `DeliverToApp` |
 | S3 | Screenshot app: checks, PNG, Copy, Save, history (built, §10) | host tests on a synthetic memfd (wrong length, unsealed, too big); VM screenshot |
-| S4 | `screenshot` command through portcullisd | VM: the overlay comes up for the terminal's request; the PNG matches the window's |
+| S4 | `screenshot` command, on the capture socket from a workspace (built, §10) | VM: the overlay comes up for the terminal's request; the PNG matches the window's |
 
 ## 8. Questions for Shankar
 
@@ -403,4 +422,29 @@ there gets nothing.
 it `--system`, and fails unless the system policy's grant carries the
 installed manifest's hash; the Screenshot VM run starts with it. With
 that the reviewer has nothing open on S0 to S3 (the VM run aside).
+
+### S4: the `screenshot` command (2026-12-22)
+
+As §6, which replaces the first plan (an `Intent::Capture` through
+portcullisd): workspaces have no manifest of their own to hold
+`screen-capture` and no document channel, and forum-wm's capture socket
+already names callers by the launch registry.
+
+- forum-ctl: `FromCapture::Picture { width, height }` (appended, so older
+  peers' encodings are unchanged), `WORKSPACE_PREFIX`.
+- forum-wm: `Caller::workspace()`; `take::ask`/`finish` take a `Back` that
+  hands a workspace's picture to its connection (`atrium-fdpass`, the
+  frame and the descriptor in one `sendmsg`); without one a workspace's
+  picture fails rather than go to portcullisd. `Asks` lifts a workspace's
+  pause after `WORKSPACE_QUIET` (10 min); an app's still waits to be
+  opened. Test `a_workspace_s_pause_ends_with_time_and_an_app_s_does_not`.
+- portcullisd: the workspace manifest carries `screen-capture = true`;
+  `screenshot` joins the workspace host tools. Workspaces made before
+  this get the socket when next started.
+- atrium-screenshot: `cli.rs` (arguments, the answer reader: bounded
+  frame, exactly one answer, the descriptor only with `Picture`, Forum's
+  words cleaned; the PNG; a new file unless `--force`) and
+  `src/bin/screenshot.rs`. 4 more host tests.
+- Not yet run in a VM. The VM run installs `screenshot` to the guest's
+  `/usr/local/bin` before a workspace starts.
 

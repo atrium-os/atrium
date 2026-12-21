@@ -5,6 +5,7 @@
 //! routes the picker's answer to Save. The window is in [`ui`], the
 //! channel and the picker in the binary.
 
+pub mod cli;
 pub mod ui;
 
 use std::fs::File;
@@ -253,6 +254,20 @@ impl Taken {
         drop(rgba);
         Ok(Taken { name, width, height, png, preview, tiles })
     }
+}
+
+/// The local time now, as the name a picture is saved under.
+pub fn name_now() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as libc::time_t).unwrap_or(0);
+    // SAFETY: an all-zero tm is a valid value for localtime_r to fill.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: both pointers are to live locals for the call.
+    if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
+        return "Screenshot.png".into();
+    }
+    let n = |v: libc::c_int| u32::try_from(v).unwrap_or(0);
+    name_at(tm.tm_year + 1900, n(tm.tm_mon + 1), n(tm.tm_mday), n(tm.tm_hour), n(tm.tm_min), n(tm.tm_sec))
 }
 
 /// One picture kept.

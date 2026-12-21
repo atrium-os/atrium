@@ -14,8 +14,15 @@ path = "src/lib.rs"
 name = "atrium-screenshot"
 path = "src/bin/atrium-screenshot.rs"
 
+# The workspace command (screenshot.md §6).
+[[bin]]
+name = "screenshot"
+path = "src/bin/screenshot.rs"
+
 [dependencies]
 atrium-chrome = { path = "../atrium-chrome" }
+atrium-fdpass = { path = "../atrium-fdpass" }
+forum-ctl = { path = "../forum-ctl" }
 atrium-open = { path = "../atrium-open" }
 fresco-client = { path = "../fresco-client" }
 libc = "0.2"

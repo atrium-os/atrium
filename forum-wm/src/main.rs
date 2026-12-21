@@ -1346,11 +1346,30 @@ fn serve_capture(mut s: std::os::unix::net::UnixStream, caller: &forum_wm::captu
         r.resolve(caller.uid).map(|(_, a)| a) == Some(caller.app_id.as_str())
             && r.persona(caller.uid).flatten() == caller.persona.as_deref()
     };
-    let ended = forum_wm::take::ask(forum_wm::take::For::App(caller.clone()), mode, deadline, &|| forum_wm::take::still_open(&s), &same);
+    // A workspace's `screenshot` command (screenshot.md §6): the picture
+    // comes back here, with its frame, as the one descriptor.
+    let back = |width: u32, height: u32, fd: &std::os::fd::OwnedFd| -> Result<(), String> {
+        use std::os::fd::AsRawFd;
+        let b = forum_ctl::encode(&FromCapture::Picture { width, height }).map_err(|e| e.to_string())?;
+        let mut frame = (b.len() as u32).to_le_bytes().to_vec();
+        frame.extend_from_slice(&b);
+        let sent = atrium_fdpass::send_on(&s, &frame, &[fd.as_raw_fd()]).map_err(|e| e.to_string())?;
+        if sent != frame.len() {
+            return Err("the picture's frame went short".into());
+        }
+        Ok(())
+    };
+    let back: Option<forum_wm::take::Back> = caller.workspace().is_some().then_some(&back);
+    let ended = forum_wm::take::ask(forum_wm::take::For::App(caller.clone()), mode, deadline, &|| forum_wm::take::still_open(&s), &same, back);
     use forum_wm::capture::Outcome;
     use forum_wm::take::Ended;
     let mut asks = asks.lock().unwrap_or_else(|p| p.into_inner());
     let reply = match ended {
+        Ended::Taken { .. } if caller.workspace().is_some() => {
+            // Its answer, Picture, went with the descriptor.
+            asks.end(caller.uid, Outcome::Taken);
+            return;
+        }
         Ended::Taken { width, height } => {
             asks.end(caller.uid, Outcome::Taken);
             FromCapture::Taken { width, height }

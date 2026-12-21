@@ -206,7 +206,7 @@ pub fn print(kind: Print, focused: Option<u32>) -> Ended {
         Print::Choose => {
             drop(wm);
             let deadline = Instant::now() + Duration::from_secs(forum_ctl::CAPTURE_ASK_SECS);
-            ask(to, forum_ctl::CaptureMode::Area, deadline, &|| true, &|| true)
+            ask(to, forum_ctl::CaptureMode::Area, deadline, &|| true, &|| true, None)
         }
         _ => {
             let Ok(_up) = UP.try_lock() else { return Ended::Withdrawn };
@@ -214,14 +214,14 @@ pub fn print(kind: Print, focused: Option<u32>) -> Ended {
                 (Print::Window, Some(w)) if w.owner_uid != 0 => Choice::Window(w.surface_id, w.owner_uid),
                 _ => Choice::Screen,
             };
-            finish(&mut wm, choice, &to, None, &|| true)
+            finish(&mut wm, choice, &to, None, &|| true, None)
         }
     }
 }
 
 /// Take the picture, kept to a fresh look at what is on screen, and hand
 /// it over if `still()`.
-fn finish(wm: &mut Connection, choice: Choice, to: &For, instance: Option<u32>, still: &dyn Fn() -> bool) -> Ended {
+fn finish(wm: &mut Connection, choice: Choice, to: &For, instance: Option<u32>, still: &dyn Fn() -> bool, back: Option<Back>) -> Ended {
     let surfaces = match wm.wm_enumerate() {
         Ok(s) => s,
         Err(e) => return Ended::Failed(format!("frescod: {e}")),
@@ -239,6 +239,20 @@ fn finish(wm: &mut Connection, choice: Choice, to: &For, instance: Option<u32>, 
     // the one waiting.
     if !still() {
         return Ended::Withdrawn;
+    }
+    if let For::App(c) = to {
+        if let Some(ws) = c.workspace() {
+            // No document channel: the picture goes back on the asking
+            // connection, and nowhere else.
+            let Some(back) = back else { return Ended::Failed("a workspace's picture has nowhere to go".into()) };
+            return match back(width, height, &fd) {
+                Ok(()) => {
+                    eprintln!("forum-wm: capture: a {width} x {height} picture went to workspace {ws}");
+                    Ended::Taken { width, height }
+                }
+                Err(e) => Ended::Failed(e),
+            };
+        }
     }
     let app = match to {
         For::App(c) => c.app_id.as_str(),
@@ -270,7 +284,9 @@ pub fn still_open(s: &UnixStream) -> bool {
 /// while the overlay is up); before the picture goes anywhere, `open()`
 /// again and `same()`, whether a fresh read of the launch registry still
 /// names the same app instance for the asker's uid (R-L2).
-pub fn ask(to: For, mode: forum_ctl::CaptureMode, deadline: Instant, open: &dyn Fn() -> bool, same: &dyn Fn() -> bool) -> Ended {
+/// A workspace's picture is handed to `back` (the asking connection)
+/// rather than to portcullisd.
+pub fn ask(to: For, mode: forum_ctl::CaptureMode, deadline: Instant, open: &dyn Fn() -> bool, same: &dyn Fn() -> bool, back: Option<Back>) -> Ended {
     let Ok(_up) = UP.try_lock() else { return Ended::Withdrawn };
     let mut wm = match connect() {
         Ok(c) => c,
@@ -368,8 +384,11 @@ pub fn ask(to: For, mode: forum_ctl::CaptureMode, deadline: Instant, open: &dyn 
         For::App(c) => Some(c.uid),
         For::Screenshot { .. } => None,
     };
-    finish(&mut wm, choice, &to, instance, &|| open() && same())
+    finish(&mut wm, choice, &to, instance, &|| open() && same(), back)
 }
+
+/// Hands a workspace its picture: width, height, the sealed memfd.
+pub type Back<'a> = &'a dyn Fn(u32, u32, &OwnedFd) -> Result<(), String>;
 
 /// The overlay: a `hud` window over the whole screen on a client
 /// connection of its own.
