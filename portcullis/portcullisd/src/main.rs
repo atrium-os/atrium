@@ -4098,6 +4098,13 @@ fn handle_workspace_credentials(uid: u32, req: Request) -> Response {
     handle().unwrap_or_else(|message| Response::Error { message })
 }
 
+/// Whether `uid` is the person `owner` themself (their login shell, a
+/// terminal of theirs): no app, workspace or session part of the registry,
+/// a person's uid range, and a home. Workspaces and Usage both ask this.
+pub(crate) fn is_person(reg: &portcullis_peer::AppRegistry, uid: u32, owner: &str) -> bool {
+    reg.resolve(uid).is_none() && uid >= 1000 && portcullis_overlay::home_of(owner).is_some()
+}
+
 fn handle_workspace(uid: u32, owner: &str, req: Request, shared: &Mutex<Tenants>) -> Response {
     let reg = load_registry();
     let caller = reg.resolve(uid).map(|(_, a)| a.to_string());
@@ -4107,8 +4114,7 @@ fn handle_workspace(uid: u32, owner: &str, req: Request, shared: &Mutex<Tenants>
         Some(app) => launch::app_may_launch_apps(app) || launch::app_manages_workspaces(app)
             || (matches!(req, Request::Workspaces) && (launch::app_shows_consoles(app) || launch::app_execs_in_workspaces(app)
                 || launch::app_manages_grants(app))),
-        // Not an app: a person, with a home, asking about their own.
-        None => portcullis_overlay::home_of(owner).is_some() && uid >= 1000,
+        None => is_person(&reg, uid, owner),
     };
     if !allowed {
         eprintln!("portcullisd: workspaces REFUSED to uid {uid} ({})", caller.as_deref().unwrap_or("?"));

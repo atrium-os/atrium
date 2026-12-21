@@ -2,14 +2,15 @@
 //! a session uses, and ending one. The rules are portcullis-policy's
 //! `usage`; this reads the processes and sends the signals.
 
+use std::collections::HashMap;
 use std::io::Read;
 use std::process::Command;
 use std::sync::{LazyLock, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use portcullis_ipc::{AppUsage, Response};
 use portcullis_peer::AppRegistry;
-use portcullis_policy::usage::{self, Counters, Found, InstanceIds, Pace, QuitBudget, Viewer};
+use portcullis_policy::usage::{self, Counters, Found, Instance, InstanceIds, Pace, Proc, QuitBudget, Viewer};
 
 use crate::launch;
 
@@ -19,7 +20,81 @@ struct State {
     quits: QuitBudget,
     pace: Pace,
     /// A coarse caller's last answer, given again when it asks too soon.
-    last: std::collections::HashMap<u32, Response>,
+    last: HashMap<u32, (Instant, Response)>,
+    /// One process list for every caller within [`usage::FULL_EVERY`].
+    snapshot: Option<(Instant, HashMap<u32, usage::Ps>)>,
+}
+
+/// The most processes read from the kernel at once.
+const MAX_PROCS: usize = 1 << 17;
+/// A coarse caller's last answer is forgotten after this.
+const KEEP_LAST: Duration = Duration::from_secs(10);
+
+/// Every process, from one `kern.proc.proc` read. An entry of a size this
+/// build doesn't know is an error, never misread.
+fn processes() -> Result<Vec<Proc>, String> {
+    let mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PROC];
+    let one = std::mem::size_of::<libc::kinfo_proc>();
+    for _ in 0..4 {
+        let mut len: libc::size_t = 0;
+        // SAFETY: a NULL old pointer asks only for the length, written to `len`.
+        if unsafe { libc::sysctl(mib.as_ptr(), 3, std::ptr::null_mut(), &mut len, std::ptr::null(), 0) } != 0 {
+            return Err(format!("kern.proc.proc: {}", std::io::Error::last_os_error()));
+        }
+        // Room for processes started between the two calls.
+        let n = (len / one + 16).min(MAX_PROCS);
+        let mut buf: Vec<libc::kinfo_proc> = Vec::with_capacity(n);
+        let mut len = n * one;
+        // SAFETY: `buf` has room for `n` entries, `len` bytes; the kernel
+        // writes at most `len` and sets it to what it wrote.
+        let r = unsafe { libc::sysctl(mib.as_ptr(), 3, buf.as_mut_ptr().cast(), &mut len, std::ptr::null(), 0) };
+        if r != 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOMEM) && n < MAX_PROCS {
+                continue;
+            }
+            return Err(format!("kern.proc.proc: {}", std::io::Error::last_os_error()));
+        }
+        if len % one != 0 {
+            return Err(format!("kern.proc.proc: {len} bytes is no whole number of {one}-byte entries"));
+        }
+        // SAFETY: the kernel filled the first `len / one` entries.
+        unsafe { buf.set_len(len / one) };
+        return buf.iter().map(|k| {
+            if usize::try_from(k.ki_structsize).ok() != Some(one) {
+                return Err(format!("kern.proc.proc: entries of {} bytes, this build reads {one}", k.ki_structsize));
+            }
+            Ok(Proc {
+                uid: k.ki_ruid,
+                pid: u32::try_from(k.ki_pid).unwrap_or(0),
+                jid: k.ki_jid,
+                start_us: u64::try_from(k.ki_start.tv_sec).unwrap_or(0).saturating_mul(1_000_000).saturating_add(u64::try_from(k.ki_start.tv_usec).unwrap_or(0)),
+                runtime_us: k.ki_runtime,
+                rss_bytes: u64::try_from(k.ki_rssize).unwrap_or(0).saturating_mul(page_size()),
+            })
+        }).collect();
+    }
+    Err("kern.proc.proc: the process list kept growing".into())
+}
+
+fn page_size() -> u64 {
+    // SAFETY: sysconf reads a constant.
+    u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096)
+}
+
+fn now_us() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX)).unwrap_or(0)
+}
+
+/// Every uid's processes, read at most once per [`usage::FULL_EVERY`].
+fn snapshot(st: &mut State) -> Result<HashMap<u32, usage::Ps>, String> {
+    if let Some((at, s)) = &st.snapshot {
+        if at.elapsed() < usage::FULL_EVERY {
+            return Ok(s.clone());
+        }
+    }
+    let g = usage::group(&processes()?, now_us());
+    st.snapshot = Some((Instant::now(), g.clone()));
+    Ok(g)
 }
 
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(Mutex::default);
@@ -52,25 +127,29 @@ fn unhex(s: &str) -> Option<[u8; 16]> {
 
 /// The viewer for `uid`, `user` being its login name.
 fn viewer(reg: &AppRegistry, uid: u32, user: &str) -> Result<Viewer, String> {
-    let person = (reg.resolve(uid).is_none() && uid >= 1000 && portcullis_overlay::home_of(user).is_some()).then_some(user);
+    let person = crate::is_person(reg, uid, user).then_some(user);
     usage::viewer(reg, uid, &|| launch::installed_by_system(usage::MONITOR), person)
 }
 
-/// `owner`'s running app instances (not session parts, not workspaces).
-fn running(reg: &AppRegistry, owner: &str) -> Vec<(Found, usage::Ps)> {
+/// `owner`'s running app instances (not session parts, not workspaces)
+/// in the snapshot `procs`.
+fn running(reg: &AppRegistry, owner: &str, procs: &HashMap<u32, usage::Ps>) -> Vec<(Found, usage::Ps)> {
     let mut out = Vec::new();
     for uid in reg.user_uids(owner) {
         let Some((_, app)) = reg.resolve(uid) else { continue };
         if app.starts_with(usage::WORKSPACE_PREFIX) {
             continue;
         }
-        let Ok(o) = Command::new("ps").args(["-U", &uid.to_string(), "-o", "pid=,etimes=,cputime=,rss="]).output() else { continue };
-        let Some(ps) = usage::ps(&String::from_utf8_lossy(&o.stdout)) else { continue };
+        let Some(ps) = procs.get(&uid) else { continue };
         let windowed = launch::installed_manifest(app).is_none_or(|m| m.capabilities.graphics.as_deref().is_some_and(|g| g != "none"));
         let counters = Counters { cpu_ns: ps.cpu_ns, memory_bytes: ps.memory_bytes, ..Counters::default() };
-        out.push((Found { uid, app_id: app.into(), persona: reg.persona(uid).flatten().map(String::from), counters, windowed }, ps));
+        out.push((Found { uid, app_id: app.into(), persona: reg.persona(uid).flatten().map(String::from), counters, windowed }, *ps));
     }
     out
+}
+
+fn instance_of(f: &Found, ps: &usage::Ps) -> Instance {
+    Instance { uid: f.uid, app_id: f.app_id.clone(), pid: ps.oldest_pid, start_us: ps.start_us }
 }
 
 pub fn handle_usage(uid: u32, user: &str) -> Response {
@@ -83,20 +162,31 @@ pub fn handle_usage(uid: u32, user: &str) -> Response {
         }
     };
     let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if !st.pace.fresh(uid, &v, Instant::now()) {
+    let now = Instant::now();
+    st.last.retain(|_, (at, _)| now.saturating_duration_since(*at) < KEEP_LAST);
+    if !st.pace.fresh(uid, &v, now) {
         return match (&v, st.last.get(&uid)) {
-            (Viewer::Own { .. }, Some(r)) => r.clone(),
+            (Viewer::Own { .. }, Some((_, r))) => r.clone(),
             _ => Response::Error { message: "Usage asked again too soon".into() },
         };
     }
-    let found = running(&reg, v.owner());
-    let started: std::collections::HashMap<u32, usage::Ps> = found.iter().map(|(f, p)| (f.uid, *p)).collect();
+    let procs = match snapshot(&mut st) {
+        Ok(p) => p,
+        Err(why) => {
+            eprintln!("portcullisd: Usage: {why}");
+            return Response::Error { message: "the process list couldn't be read".into() };
+        }
+    };
+    // The snapshot is every process: a uid with none has no instance.
+    st.ids.keep_only(&|u| procs.contains_key(&u));
+    let found = running(&reg, v.owner(), &procs);
+    let started: HashMap<u32, usage::Ps> = found.iter().map(|(f, p)| (f.uid, *p)).collect();
     let (seen, truncated) = usage::visible(&v, found.into_iter().map(|(f, _)| f).collect());
     let names: std::collections::HashMap<String, String> = launch::installed_texts().into_iter().map(|(_, _, m)| (m.app.id.clone(), m.app.name.clone())).collect();
     let mut apps = Vec::with_capacity(seen.len());
     for f in seen {
         let Some(ps) = started.get(&f.uid) else { continue };
-        let id = st.ids.id(f.uid, u64::from(ps.oldest_pid), &mut fresh_id);
+        let id = st.ids.id(instance_of(&f, ps), &mut fresh_id);
         let running_secs = match v {
             Viewer::System { .. } => Some(ps.running_secs),
             Viewer::Own { .. } => Some(ps.running_secs / 60 * 60),
@@ -119,7 +209,7 @@ pub fn handle_usage(uid: u32, user: &str) -> Response {
     }
     let r = Response::Usage { apps, truncated };
     if matches!(v, Viewer::Own { .. }) {
-        st.last.insert(uid, r.clone());
+        st.last.insert(uid, (now, r.clone()));
     }
     r
 }
@@ -141,13 +231,23 @@ pub fn handle_quit(uid: u32, user: &str, instance: &str, force: bool, activation
     }
     let Some(id) = unhex(instance) else { return refuse("no such app".into()) };
     let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some((target, oldest)) = st.ids.named(&id) else { return refuse("no such app".into()) };
-    // Still that instance, of this session: its oldest process unchanged.
-    let Some((found, ps)) = running(&reg, v.owner()).into_iter().find(|(f, _)| f.uid == target) else {
-        return refuse("no such app".into());
+    let Some(named) = st.ids.named(&id).cloned() else { return refuse("no such app".into()) };
+    // Still that instance, of this session: the same app on the uid, its
+    // oldest process the same one, started at the same time.
+    st.snapshot = None;
+    let procs = match snapshot(&mut st) {
+        Ok(p) => p,
+        Err(why) => return refuse(why),
     };
-    if u64::from(ps.oldest_pid) != oldest {
-        return refuse("no such app".into());
+    let Some((found, ps)) = running(&reg, v.owner(), &procs).into_iter().find(|(f, _)| f.uid == named.uid) else {
+        return refuse("no such app: it has ended".into());
+    };
+    if instance_of(&found, &ps) != named {
+        return refuse("no such app: it has ended".into());
+    }
+    // Every app runs in a jail of its own; one that isn't is not ours to signal.
+    if ps.jid <= 0 {
+        return refuse(format!("{} isn't in a jail", found.app_id));
     }
     if let Err(why) = usage::may_quit(&v, &found, force) {
         return refuse(why);
@@ -163,8 +263,15 @@ pub fn handle_quit(uid: u32, user: &str, instance: &str, force: bool, activation
     drop(st);
     // A supervised background app stays stopped this session.
     let _ = crate::background_run::quit(v.owner(), &portcullisd::background::Key { app_id: found.app_id.clone(), persona: found.persona.clone() });
+    // The app's processes in its jail: the app and any console of it,
+    // which runs as the same uid in the same jail.
     let sig = if force { "-KILL" } else { "-TERM" };
-    let _ = Command::new("pkill").args([sig, "-U", &target.to_string()]).status();
+    match Command::new("/bin/pkill").args([sig, "-j", &ps.jid.to_string(), "-U", &named.uid.to_string()]).status() {
+        Ok(s) if s.success() => {}
+        Ok(s) if s.code() == Some(1) => return Response::Error { message: "it had already ended".into() },
+        Ok(s) => return Response::Error { message: format!("pkill failed: {s}") },
+        Err(e) => return Response::Error { message: format!("pkill: {e}") },
+    }
     eprintln!("portcullisd: {} {} ({}) for uid {uid}", if force { "force quit" } else { "quit" }, found.app_id, found.persona.as_deref().unwrap_or("personal"));
     Response::Ok
 }

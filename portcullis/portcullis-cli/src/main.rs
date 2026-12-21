@@ -1197,7 +1197,7 @@ fn cmd_apps(args: &[String]) -> ExitCode {
     let wall = u64::try_from(t1.duration_since(t0).as_nanos()).unwrap_or(u64::MAX);
     let cpu = |a: &portcullis_ipc::AppUsage| {
         let before = first.0.iter().find(|b| b.instance == a.instance).and_then(|b| b.cpu_ns);
-        portcullis_policy::usage::cpu_percent(before, a.cpu_ns, wall, cores)
+        atrium_sysstats::cpu_percent(before, a.cpu_ns, wall, cores)
     };
     if json {
         let rows: Vec<String> = apps.iter().map(|a| {

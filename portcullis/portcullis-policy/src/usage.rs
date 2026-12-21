@@ -139,90 +139,74 @@ pub fn visible(v: &Viewer, all: Vec<Found>) -> (Vec<Found>, bool) {
     (out, cut)
 }
 
-/// The sum of `ps -o cputime=` lines (`[[dd-]hh:]mm:ss.cc`), in ns, or
-/// `None` if none could be read.
-pub fn cputime_ns(listing: &str) -> Option<u64> {
-    let mut total: Option<u64> = None;
-    for l in listing.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        let (days, rest) = match l.split_once('-') {
-            Some((d, r)) => (d.parse::<u64>().ok()?, r),
-            None => (0, l),
-        };
-        let (whole, frac) = rest.split_once('.').unwrap_or((rest, "0"));
-        let mut secs = 0u64;
-        for part in whole.split(':') {
-            secs = secs.checked_mul(60)?.checked_add(part.parse::<u64>().ok()?)?;
-        }
-        let cs: u64 = format!("{frac:0<2}").get(..2)?.parse().ok()?;
-        let ns = days.checked_mul(86_400)?.checked_add(secs)?.checked_mul(1_000_000_000)?.checked_add(cs * 10_000_000)?;
-        total = Some(total.unwrap_or(0).checked_add(ns)?);
-    }
-    total
+/// One process from the kernel's process list (`kern.proc.proc`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Proc {
+    pub uid: u32,
+    pub pid: u32,
+    pub jid: i32,
+    /// When it started, µs since the epoch.
+    pub start_us: u64,
+    /// CPU time used, µs.
+    pub runtime_us: u64,
+    pub rss_bytes: u64,
 }
 
-/// The sum of `ps -o rss=` lines (KiB), in bytes.
-pub fn rss_bytes(listing: &str) -> Option<u64> {
-    let mut total: Option<u64> = None;
-    for l in listing.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        total = Some(total.unwrap_or(0).checked_add(l.parse::<u64>().ok()?.checked_mul(1024)?)?);
-    }
-    total
-}
-
-/// CPU % out of all `cores` (100 % = every core busy) between two
-/// readings `wall_ns` apart. `None` when either is unknown or time didn't
-/// pass; a counter that went back (a new instance) is unknown too.
-pub fn cpu_percent(before: Option<u64>, after: Option<u64>, wall_ns: u64, cores: u32) -> Option<f32> {
-    let used = after?.checked_sub(before?)?;
-    let total = wall_ns.checked_mul(u64::from(cores.max(1))).filter(|t| *t > 0)?;
-    Some((used as f64 / total as f64 * 100.0).min(100.0) as f32)
-}
-
-/// One instance's processes, from `ps -U <uid> -o pid=,etimes=,cputime=,rss=`.
+/// One instance's processes: every process of an app uid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ps {
-    /// The longest-running process: what the instance's id is keyed by.
+    /// The process that started first, and when: with the uid and app id,
+    /// what the instance's id is keyed by.
     pub oldest_pid: u32,
+    pub start_us: u64,
+    /// The jail the oldest process is in: the one Quit signals.
+    pub jid: i32,
     pub running_secs: u64,
     pub cpu_ns: Option<u64>,
     pub memory_bytes: Option<u64>,
 }
 
-/// `None` when no process is listed (the instance isn't running) or a
-/// line doesn't read.
-pub fn ps(listing: &str) -> Option<Ps> {
-    let mut oldest: Option<(u64, u32)> = None;
-    let (mut cpu, mut rss) = (String::new(), String::new());
-    for l in listing.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        let f: Vec<&str> = l.split_whitespace().collect();
-        let [pid, etimes, cputime, kib] = f[..] else { return None };
-        let (pid, etimes): (u32, u64) = (pid.parse().ok()?, etimes.parse().ok()?);
-        if oldest.is_none_or(|(e, p)| etimes > e || (etimes == e && pid < p)) {
-            oldest = Some((etimes, pid));
+/// The processes of one snapshot grouped by uid, `now_us` since the epoch.
+/// A sum that overflows is unknown, not wrapped.
+pub fn group(procs: &[Proc], now_us: u64) -> HashMap<u32, Ps> {
+    let mut out: HashMap<u32, Ps> = HashMap::new();
+    for p in procs {
+        let e = out.entry(p.uid).or_insert(Ps { oldest_pid: p.pid, start_us: p.start_us, jid: p.jid, running_secs: 0, cpu_ns: Some(0), memory_bytes: Some(0) });
+        if (p.start_us, p.pid) < (e.start_us, e.oldest_pid) {
+            (e.oldest_pid, e.start_us, e.jid) = (p.pid, p.start_us, p.jid);
         }
-        cpu.push_str(cputime);
-        cpu.push('\n');
-        rss.push_str(kib);
-        rss.push('\n');
+        e.cpu_ns = e.cpu_ns.and_then(|c| c.checked_add(p.runtime_us.checked_mul(1000)?));
+        e.memory_bytes = e.memory_bytes.and_then(|m| m.checked_add(p.rss_bytes));
     }
-    let (running_secs, oldest_pid) = oldest?;
-    Some(Ps { oldest_pid, running_secs, cpu_ns: cputime_ns(&cpu), memory_bytes: rss_bytes(&rss) })
+    for e in out.values_mut() {
+        e.running_secs = now_us.saturating_sub(e.start_us) / 1_000_000;
+    }
+    out
+}
+
+/// What an instance id stands for: the uid, the app on it, and its oldest
+/// process with that process's start. A pid and a uid can both be reused;
+/// all four together are not, short of a clock that goes back.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Instance {
+    pub uid: u32,
+    pub app_id: String,
+    pub pid: u32,
+    pub start_us: u64,
 }
 
 /// Random ids for instances, so an id from a log or an old answer can't
-/// name a new instance: one per (uid, process start), made the first time
-/// it is listed.
+/// name a new instance: one per [`Instance`], made the first time it is
+/// listed.
 #[derive(Debug, Default)]
 pub struct InstanceIds {
-    ids: HashMap<(u32, u64), [u8; 16]>,
-    by_id: HashMap<[u8; 16], (u32, u64)>,
+    ids: HashMap<Instance, [u8; 16]>,
+    by_id: HashMap<[u8; 16], Instance>,
 }
 
 impl InstanceIds {
-    /// The id of `uid`'s instance that `started` (its oldest process's
-    /// start, which a later instance on the same uid doesn't share).
-    pub fn id(&mut self, uid: u32, started: u64, fresh: &mut dyn FnMut() -> [u8; 16]) -> [u8; 16] {
-        if let Some(id) = self.ids.get(&(uid, started)) {
+    pub fn id(&mut self, i: Instance, fresh: &mut dyn FnMut() -> [u8; 16]) -> [u8; 16] {
+        if let Some(id) = self.ids.get(&i) {
             return *id;
         }
         let mut id = fresh();
@@ -230,21 +214,27 @@ impl InstanceIds {
             id = fresh();
         }
         // An older instance on this uid has ended.
-        self.ids.retain(|(u, _), old| {
-            let keep = *u != uid;
+        self.ids.retain(|old, old_id| {
+            let keep = old.uid != i.uid;
             if !keep {
-                self.by_id.remove(old);
+                self.by_id.remove(old_id);
             }
             keep
         });
-        self.ids.insert((uid, started), id);
-        self.by_id.insert(id, (uid, started));
+        self.ids.insert(i.clone(), id);
+        self.by_id.insert(id, i);
         id
     }
 
-    /// The uid and start `id` names, if it still names one.
-    pub fn named(&self, id: &[u8; 16]) -> Option<(u32, u64)> {
-        self.by_id.get(id).copied()
+    /// The instance `id` names, if it still names one.
+    pub fn named(&self, id: &[u8; 16]) -> Option<&Instance> {
+        self.by_id.get(id)
+    }
+
+    /// Forget instances whose uid isn't in `live`.
+    pub fn keep_only(&mut self, live: &dyn Fn(u32) -> bool) {
+        self.by_id.retain(|_, i| live(i.uid));
+        self.ids.retain(|i, _| live(i.uid));
     }
 }
 
@@ -368,28 +358,15 @@ mod tests {
     }
 
     #[test]
-    fn cpu_and_memory_from_ps() {
-        assert_eq!(cputime_ns("   0:01.50\n  1:00.00\n"), Some(61_500_000_000));
-        assert_eq!(cputime_ns("1:02:03.04"), Some((3723 * 1000 + 40) * 1_000_000));
-        assert_eq!(cputime_ns("2-00:00:00.00"), Some(2 * 86_400 * 1_000_000_000));
-        assert_eq!(cputime_ns(""), None, "no process: unknown, not 0");
-        assert_eq!(cputime_ns("x:1"), None);
-        assert_eq!(rss_bytes("100\n 28\n"), Some(128 * 1024));
-        assert_eq!(rss_bytes(""), None);
-        assert_eq!(rss_bytes("-1"), None);
-        let p = ps("  812  40   0:01.50  100\n  813  41   1:00.00   28\n").unwrap();
-        assert_eq!(p, Ps { oldest_pid: 813, running_secs: 41, cpu_ns: Some(61_500_000_000), memory_bytes: Some(128 * 1024) });
-        assert_eq!(ps(""), None, "not running");
-        assert_eq!(ps("812 40 0:01.50"), None, "a short line");
-    }
-
-    #[test]
-    fn cpu_percent_of_every_core() {
-        assert_eq!(cpu_percent(Some(0), Some(500_000_000), 1_000_000_000, 4), Some(12.5));
-        assert_eq!(cpu_percent(Some(5), Some(1), 1_000_000_000, 4), None, "went back");
-        assert_eq!(cpu_percent(None, Some(1), 1_000_000_000, 4), None);
-        assert_eq!(cpu_percent(Some(0), Some(1), 0, 4), None);
-        assert_eq!(cpu_percent(Some(0), Some(9_000_000_000), 1_000_000_000, 4), Some(100.0), "capped");
+    fn one_snapshot_grouped_by_uid() {
+        let p = |uid, pid, start_us, runtime_us, rss_bytes| Proc { uid, pid, jid: uid as i32, start_us, runtime_us, rss_bytes };
+        let g = group(&[p(7, 900, 5_000_000, 1_500_000, 100), p(7, 12, 9_000_000, 500, 28), p(8, 3, 1, 0, 0)], 65_000_000);
+        assert_eq!(g[&7], Ps { oldest_pid: 900, start_us: 5_000_000, jid: 7, running_secs: 60, cpu_ns: Some(1_500_500_000), memory_bytes: Some(128) },
+                   "the oldest by start, not by the lower pid");
+        assert_eq!(g.len(), 2);
+        let big = group(&[p(9, 1, 0, u64::MAX, 0)], 0);
+        assert_eq!(big[&9].cpu_ns, None, "an overflow is unknown");
+        assert!(group(&[], 0).is_empty(), "nothing running: no instance");
     }
 
     #[test]
@@ -399,18 +376,23 @@ mod tests {
             n += 1;
             [n; 16]
         };
+        let i = |uid, app: &str, pid, start_us| Instance { uid, app_id: app.into(), pid, start_us };
         let mut ids = InstanceIds::default();
-        let a = ids.id(50005, 100, &mut fresh);
-        assert_eq!(ids.id(50005, 100, &mut fresh), a, "the same instance keeps its id");
-        assert_eq!(ids.named(&a), Some((50005, 100)));
-        let b = ids.id(50005, 200, &mut fresh);
-        assert_ne!(a, b, "a new instance on the uid");
+        let a = ids.id(i(50005, "org.example.mail", 100, 1), &mut fresh);
+        assert_eq!(ids.id(i(50005, "org.example.mail", 100, 1), &mut fresh), a, "the same instance keeps its id");
+        assert_eq!(ids.named(&a), Some(&i(50005, "org.example.mail", 100, 1)));
+        let b = ids.id(i(50005, "org.example.mail", 100, 2), &mut fresh);
+        assert_ne!(a, b, "the pid came round again: a new instance");
         assert_eq!(ids.named(&a), None, "the old id names nothing now");
+        let c = ids.id(i(50005, "org.example.notes", 100, 2), &mut fresh);
+        assert_ne!(b, c, "the uid went to another app");
         let mut same = || [9u8; 16];
-        let c = ids.id(1, 1, &mut same);
+        let d = ids.id(i(1, "x", 1, 1), &mut same);
         let mut once = true;
         let mut clash = || if std::mem::take(&mut once) { [9u8; 16] } else { [10u8; 16] };
-        assert_ne!(ids.id(2, 1, &mut clash), c, "never two instances on one id");
+        assert_ne!(ids.id(i(2, "x", 1, 1), &mut clash), d, "never two instances on one id");
+        ids.keep_only(&|uid| uid != 1);
+        assert_eq!(ids.named(&d), None, "an ended uid is forgotten");
     }
 
     #[test]

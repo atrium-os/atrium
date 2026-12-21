@@ -142,9 +142,11 @@ don't build on Linux); `portcullisd/src/usage_run.rs` runs them.
   for Screenshot). A workspace uid sees its own persona (Own), and so does
   the person's login uid (an Own viewer with no persona: Personal). Every
   app uid, console included (consoles run as the app's uid), is refused.
-- What it counts. CPU time and resident memory come from `ps -U uid -o
-  pid,etimes,cputime,rss` per app uid, not RACCT: RACCT's `cputime` is in
-  whole seconds, too coarse for a 1 s CPU %. Swap, disk and network are
+- What it counts. CPU time and resident memory come from one read of the
+  kernel's process list (`kern.proc.proc`: uid, pid, jail, start, runtime,
+  rss per process), grouped by app uid and shared by every caller for
+  250 ms; not RACCT, whose `cputime` is in whole seconds, too coarse for a
+  1 s CPU %. An entry whose size this build doesn't know is an error. Swap, disk and network are
   `None` ("—") until RACCT is read per jail at M3. Workspaces are not
   listed as apps. The machine row is not in Usage at all: its totals are
   sysctls any uid may read (below).
@@ -152,18 +154,26 @@ don't build on Linux); `portcullisd/src/usage_run.rs` runs them.
   the last answer again if they ask more often than once a second; System
   viewers get a new answer every 250 ms. Rows are sorted and cut at 256
   with `truncated`.
-- Instances are random 128-bit ids keyed by (uid, oldest pid). When the
-  oldest pid changes, the old id is dead (`ENOENT`) and the new process
-  gets a new id. Quit re-checks the oldest pid before it acts.
+- Instances are random 128-bit ids keyed by (uid, app id, oldest pid,
+  that process's start time), so neither a reused pid nor a reused uid
+  names an old id's instance. A new instance on the uid kills the old id;
+  a uid with no processes is forgotten. Quit reads the process list again
+  and re-checks all four before it acts.
 - Quitting (`usage::may_quit`). Own callers: their own persona, no window,
   no Force Quit, 4 a minute. The confirm sheet that would let them quit a
   windowed app does not exist, so that path is refused rather than
   allowed. Among System viewers only Monitor may quit, and each quit spends
   its APPROVE press. Quit is background_run's quit (so a background app
-  isn't restarted), then `pkill -TERM -U uid`, or `-KILL` for Force Quit.
+  isn't restarted), then `/bin/pkill -TERM -j JID -U uid` (`-KILL` for
+  Force Quit), JID being the jail of the instance's oldest process. That
+  reaches the app and any console of it (same uid, same jail) and nothing
+  else; an instance not in a jail is refused, and a pkill that matches
+  nothing answers "it had already ended".
+- "The person" (an Own viewer with no persona) is `is_person`, the same
+  test the workspace requests use: no registry entry, uid ≥ 1000, a home.
 
 **M2, the commands.** `portcullis apps [--json]` reads Usage twice a
-second apart and prints CPU % of all cores (`usage::cpu_percent`);
+second apart and prints CPU % of all cores (`atrium_sysstats::cpu_percent`, shared with the window);
 `portcullis apps quit ID [--force]` sends QuitApp (from a shell this is an
 Own caller, so `--force` is always refused). `portcullis stats [--json]`
 reads the new `atrium-sysstats` crate: `kern.cp_times` per core,
@@ -171,6 +181,18 @@ reads the new `atrium-sysstats` crate: `kern.cp_times` per core,
 `kern.boottime`, `dev.cpu.N.temperature`, `hw.acpi.battery.life`; a value
 the system doesn't give prints as null, never 0.
 
-Tests: portcullis-policy `usage` 8, atrium-sysstats 2; portcullis-cli and
+Tests: portcullis-policy `usage` 7, atrium-sysstats 3; portcullis-cli and
 portcullisd type-check for aarch64-unknown-freebsd (their tests need
 FreeBSD).
+
+### 9.1 Review of M1 and M2 taken in
+
+Review: docs/reviews/2026-12-21-system-monitor-m1-m2-review.md. No High.
+
+| Finding | Change |
+|---|---|
+| M1 a `ps` fork per uid per answer | one `kern.proc.proc` read, grouped by uid (`usage::group`), cached 250 ms for every caller |
+| L1 (uid, oldest pid) can repeat | key and recheck on (uid, app id, pid, start µs) (`usage::Instance`) |
+| L2 pkill by uid only, relative paths | `/bin/pkill -j JID -U uid`; unjailed refused; "already ended" when nothing matched |
+| L3 weak "is a person" test | `is_person`, shared with the workspace requests |
+| Q3 `last` never pruned | answers older than 10 s dropped; instance ids of ended uids forgotten |

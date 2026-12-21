@@ -49,6 +49,15 @@ pub fn busy_all(before: &[u64], after: &[u64]) -> Option<f32> {
     (!per.is_empty()).then(|| per.iter().sum::<f32>() / per.len() as f32)
 }
 
+/// CPU % out of all `cores` (100 % = every core busy) between two
+/// readings `wall_ns` apart. `None` when either is unknown or time didn't
+/// pass; a counter that went back (a new instance) is unknown too.
+pub fn cpu_percent(before: Option<u64>, after: Option<u64>, wall_ns: u64, cores: u32) -> Option<f32> {
+    let used = after?.checked_sub(before?)?;
+    let total = wall_ns.checked_mul(u64::from(cores.max(1))).filter(|t| *t > 0)?;
+    Some((used as f64 / total as f64 * 100.0).min(100.0) as f32)
+}
+
 /// `dev.cpu.N.temperature` is tenths of a kelvin.
 pub fn celsius(decikelvin: i32) -> Option<f32> {
     let c = decikelvin as f32 / 10.0 - 273.15;
@@ -142,6 +151,15 @@ mod tests {
         assert_eq!(busy(&b, &a), vec![None, None], "ticks that went back are unknown");
         assert_eq!(busy(&a, &a), vec![None, None], "no ticks: unknown, not idle");
         assert_eq!(busy_all(&a, &a), None);
+    }
+
+    #[test]
+    fn cpu_percent_of_every_core() {
+        assert_eq!(cpu_percent(Some(0), Some(500_000_000), 1_000_000_000, 4), Some(12.5));
+        assert_eq!(cpu_percent(Some(5), Some(1), 1_000_000_000, 4), None, "went back");
+        assert_eq!(cpu_percent(None, Some(1), 1_000_000_000, 4), None);
+        assert_eq!(cpu_percent(Some(0), Some(1), 0, 4), None);
+        assert_eq!(cpu_percent(Some(0), Some(9_000_000_000), 1_000_000_000, 4), Some(100.0), "capped");
     }
 
     #[test]
