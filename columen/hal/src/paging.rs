@@ -36,7 +36,31 @@ pub const STACK_TOP: u64 = 0xffff_ffff_4000_0000;
 /// entries of the top table.
 pub const MOST_DIRECT: u64 = 64 << 39;
 
-/// One page, and one page of 1 GiB.
+/// Where the kernel maps what it makes itself after the loader: the
+/// stacks of each core with unmapped pages between them, and the
+/// interrupt table. One gigabyte, below the stack the loader made.
+/// Nothing here is ever run.
+pub const OWN: u64 = 0xffff_fffe_c000_0000;
+/// The bytes of [`OWN`] each core has.
+pub const OWN_EACH: u64 = 32 * PAGE;
+/// The most cores that have room there.
+pub const MOST_CORES: u64 = 256;
+/// Where the interrupt table is mapped, read-only.
+pub const INTERRUPT_TABLE: u64 = OWN + MOST_CORES * OWN_EACH;
+/// The pages of a core's stack for calls and traps from user mode
+/// (16 KiB, review finding C48-3), and of each stack of its own.
+pub const CALL_PAGES: u64 = 4;
+/// See [`CALL_PAGES`].
+pub const OWN_STACK_PAGES: u64 = 2;
+/// How many stacks of their own a core has: the non-maskable
+/// interrupt's, the double fault's, the machine check's, the debug
+/// exception's.
+pub const OWN_STACKS: usize = 4;
+/// The pages of memory one core's stacks take.
+pub const STACK_PAGES: u64 = CALL_PAGES + 4 * OWN_STACK_PAGES;
+const _: () = assert!(OWN_STACKS == 4);
+
+/// The bytes of one page.
 pub const PAGE: u64 = 1 << 12;
 /// The size of a page of the direct map.
 pub const HUGE: u64 = 1 << 30;
@@ -241,6 +265,100 @@ pub fn map_low(p: &mut impl Pages, root: u64, base: u64, end: u64) -> Result<(),
     map_range(p, root, 0, base, end, bit::WRITE)
 }
 
+/// Where one core's stacks are: the top of each (a stack grows
+/// down), and each page that is mapped. Between any two stacks, below
+/// the first and above the last, is a page that is never mapped, so
+/// a stack that runs over faults and does not write into the next.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Stacks {
+    /// The top of the stack for calls and traps.
+    pub call: u64,
+    /// The tops of the stacks of their own, in the order of
+    /// [`crate::descriptors::stack`].
+    pub own: [u64; OWN_STACKS],
+}
+
+impl Stacks {
+    /// The stacks of core `core`, or `None` beyond [`MOST_CORES`].
+    #[must_use]
+    pub fn of(core: u64) -> Option<Stacks> {
+        if core >= MOST_CORES {
+            return None;
+        }
+        let base = OWN.checked_add(core.checked_mul(OWN_EACH)?)?;
+        // A page left out, then the call stack.
+        let call = base.checked_add(PAGE.checked_mul(CALL_PAGES.checked_add(1)?)?)?;
+        let mut own = [0u64; OWN_STACKS];
+        let mut top = call;
+        for slot in &mut own {
+            // A page left out, then the stack.
+            top = top.checked_add(PAGE.checked_mul(OWN_STACK_PAGES.checked_add(1)?)?)?;
+            *slot = top;
+        }
+        Some(Stacks { call, own })
+    }
+
+    /// The address of each mapped page, lowest first.
+    pub fn pages(&self) -> impl Iterator<Item = u64> + '_ {
+        let below = |top: u64, pages: u64| {
+            (1..=pages)
+                .rev()
+                .map(move |n| top.saturating_sub(n.saturating_mul(PAGE)))
+        };
+        below(self.call, CALL_PAGES).chain(
+            self.own
+                .iter()
+                .flat_map(move |top| below(*top, OWN_STACK_PAGES)),
+        )
+    }
+}
+
+/// How many pages of tables it takes to map the stacks of `cores`
+/// cores and the interrupt table, when nothing of [`OWN`] is mapped
+/// yet and the table above it is there (it holds the image): one for
+/// the region, one for the interrupt table's 2 MiB, one for each
+/// 2 MiB of stacks.
+#[must_use]
+pub const fn own_tables(cores: u64) -> u64 {
+    let each = LARGE / OWN_EACH;
+    cores.div_ceil(each).saturating_add(2)
+}
+
+/// Map one page of the kernel's own at `virt`, inside [`OWN`]: global,
+/// never run, never the user's, written only if `write`.
+///
+/// # Errors
+/// [`Error::BadAddress`] outside the region or off a page;
+/// [`Error::Taken`]; [`Error::NoMemory`].
+pub fn map_own(
+    p: &mut impl Pages,
+    root: u64,
+    virt: u64,
+    phys: u64,
+    write: bool,
+) -> Result<(), Error> {
+    if !virt.is_multiple_of(PAGE) || !(OWN..OWN.saturating_add(HUGE)).contains(&virt) {
+        return Err(Error::BadAddress(virt));
+    }
+    if !phys.is_multiple_of(PAGE) || phys & !bit::ADDRESS != 0 {
+        return Err(Error::BadAddress(phys));
+    }
+    let mut table = root;
+    for level in [4, 3, 2] {
+        table = below(p, table, index(virt, level), virt)?;
+    }
+    let place = entry_at(table, index(virt, 1)).ok_or(Error::NoMemory)?;
+    if p.load(place).ok_or(Error::NoMemory)? & bit::PRESENT != 0 {
+        return Err(Error::Taken(virt));
+    }
+    let write = if write { bit::WRITE } else { 0 };
+    p.store(
+        place,
+        phys | bit::PRESENT | bit::GLOBAL | bit::NO_EXECUTE | write,
+    )
+    .ok_or(Error::NoMemory)
+}
+
 /// Take everything out of the lower half of a top table. The caller
 /// reloads the table afterwards.
 ///
@@ -268,6 +386,8 @@ pub struct Half {
     pub direct: u64,
     /// Pages of the image and the stack.
     pub image: u64,
+    /// Pages the kernel mapped itself.
+    pub own: u64,
 }
 
 fn check_table(
@@ -313,13 +433,15 @@ fn check_table(
         }
         let direct = (DIRECT..DIRECT.saturating_add(MOST_DIRECT)).contains(&here);
         let image = here >= STACK_TOP.saturating_sub(HUGE) && level == 1;
+        // The kernel's own pages: small, and never run.
+        let own = (OWN..OWN.saturating_add(HUGE)).contains(&here) && level == 1 && !run;
         // Global, never both written and run; the direct map is
         // never run, is memory, and is each address at its own
         // place; nothing is anywhere else.
         if level == 4
             || entry & bit::GLOBAL == 0
             || (write && run)
-            || !(direct || image)
+            || !(direct || image || own)
             || (direct
                 && (run || here.checked_sub(DIRECT) != Some(phys) || !ram(phys, span(level))))
         {
@@ -327,6 +449,8 @@ fn check_table(
         }
         if direct {
             seen.direct = seen.direct.saturating_add(1);
+        } else if own {
+            seen.own = seen.own.saturating_add(1);
         } else {
             seen.image = seen.image.saturating_add(1);
         }
@@ -544,6 +668,158 @@ mod tests {
             assert_eq!(
                 map_direct(&mut a, root, base, end),
                 Err(Error::BadAddress(end))
+            );
+        }
+    }
+
+    /// A core's stacks: each with an unmapped page on both sides,
+    /// none over another core's, all inside the kernel's own region.
+    #[test]
+    fn stacks_have_a_page_that_is_not_mapped_on_each_side() {
+        let mut a = Arena::new(64);
+        let root = new_root(&mut a).unwrap();
+        map_page(&mut a, root, IMAGE, 0x20_0000, Use::Run).unwrap();
+        let mut mapped = std::collections::BTreeSet::new();
+        for core in [0, 1, 2, MOST_CORES - 1] {
+            let s = Stacks::of(core).unwrap();
+            let pages: std::vec::Vec<u64> = s.pages().collect();
+            assert_eq!(pages.len() as u64, STACK_PAGES);
+            for (n, virt) in pages.iter().enumerate() {
+                assert!(mapped.insert(*virt), "page {virt:x} twice");
+                assert!((OWN..INTERRUPT_TABLE).contains(virt));
+                map_own(&mut a, root, *virt, 0x40_0000 + (n as u64) * PAGE, true).unwrap();
+            }
+            // Each top is the end of a mapped page and the start of one
+            // that is not; the byte below each stack's lowest page is
+            // not mapped either.
+            let sizes = [(s.call, CALL_PAGES)]
+                .into_iter()
+                .chain(s.own.iter().map(|t| (*t, OWN_STACK_PAGES)));
+            for (top, size) in sizes {
+                assert_eq!(top % 16, 0);
+                let f = walk(&a, root, top - 8).unwrap();
+                assert!(f.write && !f.run && !f.user && f.global && f.bytes == PAGE);
+                assert_eq!(walk(&a, root, top), None, "above {top:x}");
+                assert!(walk(&a, root, top - size * PAGE).is_some());
+                assert_eq!(walk(&a, root, top - size * PAGE - 8), None, "below {top:x}");
+            }
+        }
+        assert_eq!(Stacks::of(MOST_CORES), None);
+        // Where they are, written out: a page left out at the start
+        // of each core's part, 16 KiB, and four times a page left
+        // out and 8 KiB.
+        assert_eq!(
+            Stacks::of(0).unwrap(),
+            Stacks {
+                call: OWN + 0x5000,
+                own: [OWN + 0x8000, OWN + 0xb000, OWN + 0xe000, OWN + 0x1_1000],
+            }
+        );
+        assert_eq!(Stacks::of(3).unwrap().call, OWN + 3 * 0x2_0000 + 0x5000);
+        // The tables are still as the kernel accepts them, and the
+        // pages are counted as its own.
+        let half = check_half(&a, root, |_, _| true).unwrap();
+        assert_eq!((half.own, half.image), (4 * STACK_PAGES, 1));
+        // Read-only, as the interrupt table is mapped.
+        map_own(&mut a, root, INTERRUPT_TABLE, 0x50_0000, false).unwrap();
+        let f = walk(&a, root, INTERRUPT_TABLE).unwrap();
+        assert!(!f.write && !f.run && !f.user && f.global);
+        // Outside the region, off a page, or there already.
+        for (virt, phys) in [
+            (OWN - PAGE, 0x1000),
+            (OWN + HUGE, 0x1000),
+            (OWN + 8, 0x1000),
+            (IMAGE, 0x1000),
+        ] {
+            assert_eq!(
+                map_own(&mut a, root, virt, phys, true),
+                Err(Error::BadAddress(virt))
+            );
+        }
+        assert_eq!(
+            map_own(&mut a, root, INTERRUPT_TABLE + PAGE, 0x1008, true),
+            Err(Error::BadAddress(0x1008))
+        );
+        assert_eq!(
+            map_own(&mut a, root, INTERRUPT_TABLE, 0x1000, true),
+            Err(Error::Taken(INTERRUPT_TABLE))
+        );
+        // A page of the kernel's own that could be run is refused.
+        let s = Stacks::of(0).unwrap();
+        let mut table = root;
+        for l in [4, 3, 2] {
+            table = a.load(table + index(s.call - PAGE, l) * 8).unwrap() & bit::ADDRESS;
+        }
+        let at = table + index(s.call - PAGE, 1) * 8;
+        let entry = a.load(at).unwrap();
+        a.store(at, entry & !bit::NO_EXECUTE).unwrap();
+        assert!(matches!(
+            check_half(&a, root, |_, _| true),
+            Err(Error::Wrong(_))
+        ));
+    }
+
+    /// In the kernel's own region a page that is only read may not
+    /// be run either, and nothing there is a large page.
+    #[test]
+    fn nothing_of_the_kernels_own_is_run_or_large() {
+        let build = || {
+            let mut a = Arena::new(64);
+            let root = new_root(&mut a).unwrap();
+            map_page(&mut a, root, IMAGE, 0x20_0000, Use::Run).unwrap();
+            map_own(&mut a, root, INTERRUPT_TABLE, 0x50_0000, false).unwrap();
+            (a, root)
+        };
+        let table_at = |a: &Arena, root: u64, level: u32| {
+            let mut table = root;
+            for l in (level + 1..=4).rev() {
+                table = a.load(table + index(INTERRUPT_TABLE, l) * 8).unwrap() & bit::ADDRESS;
+            }
+            table + index(INTERRUPT_TABLE, level) * 8
+        };
+        let (mut a, root) = build();
+        assert_eq!(check_half(&a, root, |_, _| true).unwrap().own, 1);
+        let at = table_at(&a, root, 1);
+        let entry = a.load(at).unwrap();
+        assert_eq!(entry & bit::WRITE, 0);
+        a.store(at, entry & !bit::NO_EXECUTE).unwrap();
+        assert_eq!(
+            check_half(&a, root, |_, _| true),
+            Err(Error::Wrong(INTERRUPT_TABLE))
+        );
+        // The same 2 MiB as one page, read-only and never run.
+        let (mut a, root) = build();
+        let at = table_at(&a, root, 2);
+        a.store(
+            at,
+            0x60_0000 | bit::PRESENT | bit::GLOBAL | bit::NO_EXECUTE | bit::LARGE,
+        )
+        .unwrap();
+        assert_eq!(
+            check_half(&a, root, |_, _| true),
+            Err(Error::Wrong(INTERRUPT_TABLE))
+        );
+    }
+
+    /// The pages of tables the kernel sets aside for its own region
+    /// are the pages the mapping takes: not one more, not one less.
+    #[test]
+    fn the_stacks_of_any_number_of_cores_take_the_tables_counted_for_them() {
+        for cores in [1, 15, 16, 17, 32, 33, MOST_CORES] {
+            let mut a = Arena::new(64);
+            let root = new_root(&mut a).unwrap();
+            map_page(&mut a, root, IMAGE, 0x20_0000, Use::Run).unwrap();
+            let before = a.left;
+            for core in 0..cores {
+                for virt in Stacks::of(core).unwrap().pages() {
+                    map_own(&mut a, root, virt, 0x40_0000, true).unwrap();
+                }
+            }
+            map_own(&mut a, root, INTERRUPT_TABLE, 0x50_0000, false).unwrap();
+            assert_eq!(
+                u64::from(before - a.left),
+                own_tables(cores),
+                "{cores} cores"
             );
         }
     }

@@ -62,6 +62,16 @@ impl<P: Ports> Serial<P> {
         }
     }
 
+    /// A port that was set before, as it is: nothing is written to
+    /// it. For code that interrupted whoever set it.
+    pub const fn resume(ports: P, base: u16) -> Serial<P> {
+        Serial {
+            ports,
+            base,
+            dropped: 0,
+        }
+    }
+
     /// Send one byte, or drop it if the port does not take it within
     /// [`SPINS`] looks.
     pub fn byte(&mut self, byte: u8) {
@@ -200,5 +210,19 @@ mod tests {
         s.ports_mut().written.clear();
         s.byte(b'x');
         assert!(s.ports_mut().written.is_empty());
+    }
+
+    /// A port taken up again is not set again: what was being sent
+    /// is not thrown away, and the first thing written is a byte.
+    #[test]
+    fn a_port_taken_up_again_is_written_nothing_but_what_is_sent() {
+        let mut s = Serial::resume(fake(0), COM1);
+        assert_eq!(s.ports_mut().written, []);
+        s.write_str("a\n").unwrap();
+        assert_eq!(
+            s.ports_mut().written,
+            [(COM1, b'a'), (COM1, b'\r'), (COM1, b'\n')]
+        );
+        assert_eq!(s.dropped(), 0);
     }
 }

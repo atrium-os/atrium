@@ -2814,3 +2814,39 @@ Design note: `docs/spec/columen-hal.md` §5b. Reviewed before code: one High.
   `swapgs` by the GS base, and the final `IRET` has an exception-table entry.
 - **C-H3-4 (Low, in the design).** No line per fault outside smoke and test
   images.
+
+## Step H3 (a): the kernel's stacks and the processor's tables (2026-12-22)
+
+As built: `docs/spec/columen-hal.md` §10e. Not yet reviewed.
+
+- **C-H3-1, first half.** The debug exception has its own stack in the table
+  (`descriptors::stack_of`, host test; planted fault d3 found), every core has
+  the stack mapped with unmapped pages around it, and the kernel takes a single
+  step in kernel mode, clears the flag and goes on (`columen_kernel::trap`, 4
+  host tests; smoke check). The second half is test line 9 with a user's trap
+  flag and `SYSCALL`, at step (c): until there is user mode nothing can show that
+  the stack is needed.
+- **C-H3-4.** `trap` writes a line on the returning path only when told it is a
+  smoke image; a host test compares the output with the empty string.
+- **C-H3a-1 (mine, Medium, since H2, fixed).** `scripts/columen-image.sh` could
+  build a loader that holds another kernel than the one it had looked at: Cargo
+  gives back an earlier build of the kernel with its earlier time, and the loader
+  that takes it in as bytes is then not rebuilt. An ordinary loader built after a
+  smoke build could have held the smoke kernel, which runs without four processor
+  features. Found when the two new smoke builds booted the plain one. Fixed: the
+  kernel is copied under a name of its build's own before the loader is built,
+  and the loader itself is searched for the smoke image's words.
+- **C-H3a-2 (mine, Low, open).** `columen_trap` takes up the serial port without
+  regard to who was writing. Right with one core and interrupts off; at H4 a
+  stopping core must take the port's lock or write nothing.
+- **C-H3a-3 (mine, Low, open).** What the boot made (the kernel, the machine)
+  stays on the loader's stack while the boot core runs on its own. The loader's
+  stack stays mapped, so this is sound; it should move to the core's own memory
+  when cores get theirs (H4).
+
+Planted faults: 63 in `descriptors.rs`, `paging.rs`, `own.rs`, `trap.rs` and the
+boot, all found. Four escaped the first run and each got a test: the stacks'
+places written out (a missing gap below the call stack was hidden by the unused
+pages of the core before), a read-only page of the kernel's own that could be
+run, a large page in the kernel's own region, and a step that also lost the
+interrupt flag. Three more against the smoke boots, all found (§10e).

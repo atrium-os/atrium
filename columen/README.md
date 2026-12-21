@@ -37,7 +37,7 @@ sh scripts/columen-check.sh --long     # the same with a long random run
 sh scripts/columen-check.sh --kani     # also the bounded proofs (needs Kani)
 sh scripts/columen-check.sh --verus    # also the Verus proofs (scripts/columen-verus-setup.sh)
 sh scripts/columen-image.sh           # build the kernel and the UEFI loader (prints the loader's path)
-sh scripts/columen-smoke.sh           # boot a smoke build under QEMU with OVMF and read its serial line
+sh scripts/columen-smoke.sh           # boot three smoke builds under QEMU with OVMF and read their serial lines
 ```
 
 The script runs Cargo from a clean directory so the tree's cross-compile settings in

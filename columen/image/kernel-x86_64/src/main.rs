@@ -1,20 +1,24 @@
 //! Columen's kernel image for x86-64.
 //!
-//! Three things are here and nothing else: the entry point the loader
+//! Four things are here and nothing else: the entry point the loader
 //! jumps to, the machine as `columen-kernel` wants it, made of the
-//! architecture crate's primitives, and the panic handler. The two
-//! uses of `unsafe` are the entry point's name and the one promise
-//! about the state the loader left; both are rows in
-//! `columen/TRUSTED.md`.
+//! architecture crate's primitives, the function the entry code
+//! calls at an exception or interrupt, and the panic handler. Each
+//! use of `unsafe` is a name the linker or the entry code needs, or
+//! a promise about the state the code was entered in; each is a row
+//! in `columen/TRUSTED.md`.
 #![no_std]
 #![no_main]
 
-use columen_arch_x86_64::{Core, Direct};
+use columen_arch_x86_64::entry::Entered;
+use columen_arch_x86_64::{Core, Direct, Io};
+use columen_hal::descriptors::{vector, Frame};
 use columen_hal::features::control::Registers;
 #[cfg(feature = "smoke")]
 use columen_hal::uart::Ports;
 use columen_hal::uart::{Serial, COM1};
-use columen_kernel::Platform;
+use columen_kernel::trap::{trap, Told, Trapped};
+use columen_kernel::{Booted, Platform};
 use core::fmt::Write;
 
 struct Machine {
@@ -59,6 +63,12 @@ impl Platform for Machine {
     fn reload_root(&mut self) {
         self.core.reload_root();
     }
+    fn entry(&self, vector: u8) -> u64 {
+        self.core.entry(vector)
+    }
+    fn load_tables(&mut self, segments: u64, interrupts: u64) {
+        self.core.load_tables(segments, interrupts);
+    }
     fn seed(&mut self) -> Option<u64> {
         self.core.seed()
     }
@@ -79,6 +89,14 @@ mod emulator {
     pub const STOPPED: u8 = 0x11;
 }
 
+/// What the boot made, for the code that goes on on the boot core's
+/// own stack.
+struct Running {
+    machine: Machine,
+    serial: Serial<Io>,
+    booted: Booted<Direct>,
+}
+
 /// Where the loader jumps: the address of what it hands over, and
 /// how many bytes of physical memory it mapped.
 // SAFETY: the name is the one the linker script names as the entry,
@@ -90,8 +108,9 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
     // mode, interrupts off, this the only core running, `direct`
     // bytes of physical memory mapped at the direct map's address.
     // The one writer through the direct map is `columen-kernel`,
-    // which writes through `Ram` and to the loaded top table's lower
-    // half.
+    // which writes through `Ram`, to the loaded top table's lower
+    // half, and to the stacks and tables it takes for itself before
+    // `Ram` is made.
     let core = unsafe { Core::take(direct) };
     let mut serial = Serial::start(core.io(), COM1);
     let mut machine = Machine { core };
@@ -99,25 +118,115 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
     // no other.
     #[cfg(feature = "smoke")]
     let _ = writeln!(serial, "columen: SMOKE IMAGE, for an emulator only");
-    let booted = columen_kernel::boot(&mut machine, &mut serial, handover);
+    match columen_kernel::boot(&mut machine, &mut serial, handover) {
+        Ok(booted) => {
+            let top = booted.facts.stack;
+            let mut running = Running {
+                machine,
+                serial,
+                booted,
+            };
+            // SAFETY: `top` is the top of the boot core's stack for
+            // calls, which `columen_kernel::boot` mapped writable
+            // with nothing mapped below it, looked at again in the
+            // tables, and gave to nobody else. `running` stays where
+            // it is, on the loader's stack, which stays mapped; this
+            // function does nothing more.
+            unsafe { Core::run_on(top, &mut running, on_own_stack) }
+        }
+        Err(_) => {
+            let _ = writeln!(serial, "columen: stopped");
+            #[cfg(feature = "smoke")]
+            serial.ports_mut().write(emulator::EXIT, emulator::STOPPED);
+            loop {
+                machine.core.halt();
+            }
+        }
+    }
+}
+
+/// The boot core after its boot, on the stack made for it.
+extern "sysv64" fn on_own_stack(running: &mut Running) -> ! {
+    let Running {
+        machine,
+        serial,
+        booted,
+    } = running;
     let _ = writeln!(
         serial,
-        "columen: {}",
-        if booted.is_ok() { "idle" } else { "stopped" }
+        "columen: on the boot core's own stack, below {:#x}",
+        booted.facts.stack
     );
     #[cfg(feature = "smoke")]
-    serial.ports_mut().write(
-        emulator::EXIT,
-        if booted.is_ok() {
-            emulator::BOOTED
-        } else {
-            emulator::STOPPED
-        },
-    );
-    #[cfg(not(feature = "smoke"))]
-    let _ = serial.ports_mut();
+    {
+        machine.core.step();
+        let _ = writeln!(serial, "columen: TEST after the single step");
+    }
+    #[cfg(feature = "smoke-undefined")]
+    {
+        let _ = writeln!(serial, "columen: TEST next, an instruction that is none");
+        machine.core.undefined();
+        let _ = writeln!(serial, "columen: TEST FAILED the kernel went on after it");
+    }
+    #[cfg(feature = "smoke-overflow")]
+    {
+        let _ = writeln!(serial, "columen: TEST next, a stack that runs over");
+        let depth = sink(0);
+        let _ = writeln!(serial, "columen: TEST FAILED the stack had no end, {depth}");
+    }
+    let _ = writeln!(serial, "columen: idle");
+    #[cfg(feature = "smoke")]
+    serial.ports_mut().write(emulator::EXIT, emulator::BOOTED);
     loop {
         machine.core.halt();
+    }
+}
+
+/// Calls itself until the stack is used up. A smoke image shows with
+/// it that below the stack is a page that is not mapped.
+#[cfg(feature = "smoke-overflow")]
+#[inline(never)]
+fn sink(depth: u64) -> u64 {
+    let mut room = [depth; 64];
+    let room = core::hint::black_box(&mut room);
+    match (room.first(), room.last()) {
+        (Some(&u64::MAX), _) | (None, _) | (_, None) => 0,
+        (Some(first), Some(last)) => sink(first.wrapping_add(1)).wrapping_add(*last),
+    }
+}
+
+/// What the entry code calls at every exception and interrupt, with
+/// what it saved. What happens is decided in `columen-kernel`.
+// SAFETY: the name is the one the entry code calls
+// (`columen_arch_x86_64::entry`), and no other symbol of the image
+// has it. The entry code passes the address of the words it pushed
+// on the stack it runs on, which nothing else names while this
+// function runs.
+#[unsafe(no_mangle)]
+extern "sysv64" fn columen_trap(frame: &mut Frame) {
+    // SAFETY: only the entry code calls this function (its name is
+    // used nowhere else), and the value is dropped when it returns.
+    let mut entered = unsafe { Entered::take() };
+    let told = Told {
+        // The register is only about a debug exception, and reading
+        // it here sets it back.
+        debug: if frame.vector == u64::from(vector::DEBUG) {
+            entered.debug_status()
+        } else {
+            0
+        },
+        address: entered.fault_address(),
+    };
+    let mut serial = Serial::resume(entered.io(), COM1);
+    match trap(frame, told, &mut serial, cfg!(feature = "smoke")) {
+        Trapped::Return => {}
+        Trapped::Stop => {
+            #[cfg(feature = "smoke")]
+            serial.ports_mut().write(emulator::EXIT, emulator::STOPPED);
+            loop {
+                entered.halt();
+            }
+        }
     }
 }
 

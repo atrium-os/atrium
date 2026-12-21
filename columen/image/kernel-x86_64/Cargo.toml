@@ -15,7 +15,11 @@ bench = false
 [features]
 # Under an emulator: end the run through the emulator's exit port
 # when the boot is over, with a code that says how it went.
-smoke = []
+smoke = ["columen-arch-x86_64/smoke"]
+# Smoke images that end in a fault of the kernel's, made on purpose:
+# an instruction that is none, and a stack that runs over.
+smoke-undefined = ["smoke"]
+smoke-overflow = ["smoke"]
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -26,6 +30,6 @@ undocumented_unsafe_blocks = "deny"
 multiple_unsafe_ops_per_block = "deny"
 
 [dependencies]
-columen-arch-x86_64 = { path = "../../arch-x86_64" }
+columen-arch-x86_64 = { path = "../../arch-x86_64", features = ["entry"] }
 columen-hal = { path = "../../hal" }
 columen-kernel = { path = "../../kernel" }

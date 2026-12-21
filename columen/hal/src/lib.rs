@@ -11,6 +11,7 @@
 
 pub mod acpi;
 pub mod amdvi;
+pub mod descriptors;
 pub mod elf;
 pub mod features;
 pub mod handover;

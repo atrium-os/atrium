@@ -15,7 +15,7 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin columen-smoke 16
+gate_begin columen-smoke 28
 
 OVMF_DIR="${OVMF_DIR:-/usr/share/OVMF}"
 command -v qemu-system-x86_64 >/dev/null 2>&1 || gate_abort "qemu-system-x86_64 is not installed"
@@ -35,9 +35,6 @@ fi
 
 RUN="$(mktemp -d "${TMPDIR:-/tmp}/columen-smoke.XXXXXX")"
 trap 'rm -rf "$RUN"' EXIT INT TERM
-mkdir -p "$RUN/esp/EFI/BOOT"
-cp "$LOADER" "$RUN/esp/EFI/BOOT/BOOTX64.EFI"
-cp "$OVMF_DIR/OVMF_VARS_4M.fd" "$RUN/vars.fd"
 
 CORES=3
 # COLUMEN_SMOKE_CPU names another processor model: with one that lacks
@@ -45,25 +42,38 @@ CORES=3
 # and this script must fail. That is its positive control.
 CPU="${COLUMEN_SMOKE_CPU:-max,-la57}"
 MEMORY_MB=768
+LOG="${COLUMEN_SMOKE_LOG:-${TMPDIR:-/tmp}/columen-smoke.log}"
+
+# Boot a loader; the serial port's lines go to $RUN/serial.log and a
+# copy beside $LOG, the way the run ended to $code.
 # -no-reboot: a fault with no handler resets the machine, and the
 # reset ends the run instead of starting it again.
-code=0
-timeout 180 qemu-system-x86_64 -machine q35 -cpu "$CPU" -m "$MEMORY_MB" -smp "$CORES" \
-    -nographic -no-reboot -net none \
-    -drive if=pflash,format=raw,readonly=on,file="$OVMF_DIR/OVMF_CODE_4M.fd" \
-    -drive if=pflash,format=raw,file="$RUN/vars.fd" \
-    -drive format=raw,file=fat:rw:"$RUN/esp" \
-    -device isa-debug-exit,iobase=0xf4,iosize=0x01 \
-    -device virtio-rng-pci \
-    > "$RUN/serial.raw" 2>&1 || code=$?
-# The firmware colours its lines; the kernel does not.
-tr -d '\r' < "$RUN/serial.raw" | sed 's/\x1b\[[0-9;?=]*[a-zA-Z]//g' > "$RUN/serial.log"
-LOG="${COLUMEN_SMOKE_LOG:-${TMPDIR:-/tmp}/columen-smoke.log}"
-cp "$RUN/serial.log" "$LOG"
-grep -a '^columen' "$RUN/serial.log" || true
+boot() {
+    rm -rf "$RUN/esp"
+    mkdir -p "$RUN/esp/EFI/BOOT"
+    cp "$1" "$RUN/esp/EFI/BOOT/BOOTX64.EFI"
+    cp "$OVMF_DIR/OVMF_VARS_4M.fd" "$RUN/vars.fd"
+    code=0
+    timeout 180 qemu-system-x86_64 -machine q35 -cpu "$CPU" -m "$MEMORY_MB" -smp "$CORES" \
+        -nographic -no-reboot -net none \
+        -drive if=pflash,format=raw,readonly=on,file="$OVMF_DIR/OVMF_CODE_4M.fd" \
+        -drive if=pflash,format=raw,file="$RUN/vars.fd" \
+        -drive format=raw,file=fat:rw:"$RUN/esp" \
+        -device isa-debug-exit,iobase=0xf4,iosize=0x01 \
+        -device virtio-rng-pci \
+        > "$RUN/serial.raw" 2>&1 || code=$?
+    # The firmware colours its lines; the kernel does not.
+    tr -d '\r' < "$RUN/serial.raw" | sed 's/\x1b\[[0-9;?=]*[a-zA-Z]//g' > "$RUN/serial.log"
+    cp "$RUN/serial.log" "$2"
+    grep -a '^columen' "$RUN/serial.log" || true
+}
 
 has() { grep -a -c -- "$1" "$RUN/serial.log" || true; }
 line() { grep -a -- "$1" "$RUN/serial.log" | head -1; }
+# The number of the first line that has the words, or nothing.
+where() { grep -a -n -- "$1" "$RUN/serial.log" | head -1 | cut -d: -f1; }
+
+boot "$LOADER" "$LOG"
 
 # The exit port gives (code << 1) | 1: 0x10 for a boot that reached
 # its end is 33; 0x11 for one that stopped is 35; 124 is the timeout.
@@ -96,5 +106,47 @@ if [ -n "$handed_mb" ] && [ "$handed_mb" -ge $((free_mb - 2)) ] && [ "$handed_mb
 else
     bad "the root task is handed [$handed_mb] MiB of [$free_mb]"
 fi
+# The kernel's own stacks and tables (step H3 a): made for every
+# core the firmware lists, and the boot core goes on on its own.
+check "every core's stacks are mapped, 12 pages each, and the interrupt table" 1 \
+    "$(has "^columen: stacks of $CORES cores mapped with a gap around each, $((CORES * 12 + 1)) pages; segment, task and interrupt tables loaded")"
+check "the boot core went on on its own stack" 1 "$(has "^columen: on the boot core's own stack, below 0xfffffffec0005000")"
+# A single step nobody asked for is taken on the debug exception's
+# own stack, loses its flag, and the kernel goes on (review finding
+# C-H3-1): the entry's line, then the line after the step, once each.
+stepped="$(where '^columen: TEST single step in kernel mode at 0xffffffff8[0-9a-f]*: trap flag cleared, going on')"
+after="$(where '^columen: TEST after the single step')"
+if [ -n "$stepped" ] && [ -n "$after" ] && [ "$stepped" -lt "$after" ] \
+    && [ "$(has 'TEST single step')" = 1 ] && [ "$(has 'TEST after the single step')" = 1 ]; then
+    ok "a single step in kernel mode was taken once and the kernel went on"
+else
+    bad "a single step in kernel mode: entry at line [$stepped], going on at line [$after]"
+fi
+check "the kernel reached its idle loop" 1 "$(has '^columen: idle')"
+
+# A fault of the kernel's stops the machine and says where: an
+# instruction that is none.
+UNDEFINED="$(sh "$ROOT/scripts/columen-image.sh" --smoke-undefined)" || gate_abort "the images did not build"
+boot "$UNDEFINED" "$LOG.undefined"
+check "an instruction that is none: the run ended through the exit port, stopped" 35 "$code"
+check "the kernel said which fault and where in its image" 1 \
+    "$(has '^columen: STOP kernel fault: vector 6 (invalid opcode), error 0x0, at 0xffffffff8[0-9a-f]*$')"
+check "the registers were written out" 3 "$(has '^columen:   \(cs 0x8 ss 0x10 \|rax \|r8 \)')"
+check "nothing ran after the fault" 0 "$( [ "$(has 'TEST next, an instruction that is none')" = 1 ] && has 'TEST FAILED\|columen: idle' || echo missing)"
+
+# A stack that runs over meets a page that is not mapped; the fault
+# cannot be taken on that stack, and the double fault has its own.
+OVERFLOW="$(sh "$ROOT/scripts/columen-image.sh" --smoke-overflow)" || gate_abort "the images did not build"
+boot "$OVERFLOW" "$LOG.overflow"
+check "a stack that runs over: the run ended through the exit port, stopped" 35 "$code"
+check "the kernel said it was a double fault" 1 \
+    "$(has '^columen: STOP kernel fault: vector 8 (double fault), error 0x0, at 0xffffffff8[0-9a-f]*$')"
+# The address that could not be written is in the page below the
+# boot core's call stack, which is the first page of the kernel's
+# own region; the stack pointer was at the stack's last word or
+# already below it.
+check "the fault was at the unmapped page below the stack" 1 \
+    "$(has '^columen:   cs 0x8 ss 0x10 rflags 0x[0-9a-f]* rsp 0xfffffffec000[01][0-9a-f][0-9a-f][0-9a-f] address 0xfffffffec0000[0-9a-f][0-9a-f][0-9a-f] ')"
+check "nothing ran after the fault" 0 "$( [ "$(has 'TEST next, a stack that runs over')" = 1 ] && has 'TEST FAILED\|columen: idle' || echo missing)"
 echo "serial log: $LOG"
 gate_end

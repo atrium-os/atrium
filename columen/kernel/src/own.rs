@@ -1,0 +1,154 @@
+//! What the kernel makes for itself once it runs: the stacks of each
+//! core with unmapped pages between them, and the processor's tables
+//! (hardware layer design §5b, H3-1 and H3-2).
+//!
+//! All of it is in memory taken before the kernel proper is given
+//! any, so nothing the kernel proper does can write a stack or a
+//! table.
+
+use crate::Platform;
+use columen_hal::descriptors::{self, GDT_WORDS, TSS_WORDS};
+use columen_hal::memory::{Free, PAGE};
+use columen_hal::paging::{self, Stacks, DIRECT, INTERRUPT_TABLE, STACK_PAGES};
+use columen_hal::ram::Words;
+
+/// Where in a core's page of tables its task state segment begins.
+/// The segment table is at the start.
+pub const TASK_AT: u64 = 0x100;
+
+/// What was made.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Own {
+    /// The boot core's stacks.
+    pub stacks: Stacks,
+    /// Pages mapped in the kernel's own region.
+    pub pages: u64,
+    /// Where the boot core's segment table is, as the processor is
+    /// told.
+    pub segments: u64,
+}
+
+/// The memory the making needs, in the order [`make`] takes it.
+#[derive(Clone, Copy, Debug)]
+pub struct Room {
+    /// Pages for tables: [`paging::own_tables`] of them.
+    pub tables: u64,
+    /// The stacks' memory: [`STACK_PAGES`] pages for each core.
+    pub stacks: u64,
+    /// One page of tables for each core.
+    pub segments: u64,
+    /// The interrupt table's page.
+    pub interrupts: u64,
+}
+
+/// Tables built in pages that were set aside for them.
+struct Building<'a, W> {
+    words: W,
+    mapped: &'a Free,
+    next: u64,
+    end: u64,
+}
+
+impl<W: Words> Building<'_, W> {
+    fn zero(&mut self, page: u64) -> Option<()> {
+        (0..PAGE / 8).try_for_each(|i| {
+            let at = page.checked_add(i.checked_mul(8)?)?;
+            paging::Pages::store(self, at, 0)
+        })
+    }
+}
+
+impl<W: Words> paging::Pages for Building<'_, W> {
+    fn page(&mut self) -> Option<u64> {
+        let page = self.next;
+        let after = page.checked_add(PAGE)?;
+        if after > self.end {
+            return None;
+        }
+        self.next = after;
+        // Free memory holds whatever the firmware left there.
+        self.zero(page)?;
+        Some(page)
+    }
+    fn load(&self, at: u64) -> Option<u64> {
+        (at.is_multiple_of(8) && self.mapped.holds(at, 8)).then(|| self.words.load(at))
+    }
+    fn store(&mut self, at: u64, word: u64) -> Option<()> {
+        (at.is_multiple_of(8) && self.mapped.holds(at, 8)).then(|| self.words.store(at, word))
+    }
+}
+
+/// Map every core's stacks, write every core's segment table and
+/// task state segment and the one interrupt table, and map that
+/// read-only. Nothing is loaded here.
+///
+/// `None` when a page could not be reached or the tables' pages did
+/// not suffice: the caller stops.
+pub fn make<P: Platform>(p: &P, mapped: &Free, root: u64, cores: u64, room: Room) -> Option<Own> {
+    use paging::Pages;
+    let mut b = Building {
+        words: p.words(),
+        mapped,
+        next: room.tables,
+        end: room
+            .tables
+            .checked_add(paging::own_tables(cores).checked_mul(PAGE)?)?,
+    };
+    let mut pages = 0u64;
+    let mut first = None;
+    for core in 0..cores {
+        let stacks = Stacks::of(core)?;
+        let memory = room
+            .stacks
+            .checked_add(core.checked_mul(STACK_PAGES)?.checked_mul(PAGE)?)?;
+        for (n, virt) in stacks.pages().enumerate() {
+            let phys = memory.checked_add(u64::try_from(n).ok()?.checked_mul(PAGE)?)?;
+            paging::map_own(&mut b, root, virt, phys, true).ok()?;
+            pages = pages.checked_add(1)?;
+        }
+        // The core's own tables, reached by the processor through
+        // the direct map: it writes them (the busy flag of the task
+        // segment), so they cannot be read-only.
+        let page = room.segments.checked_add(core.checked_mul(PAGE)?)?;
+        b.zero(page)?;
+        let task = page.checked_add(TASK_AT)?;
+        let [nmi, double, check, debug] = stacks.own;
+        let mut own = [0u64; 7];
+        for (number, top) in [
+            (descriptors::stack::NMI, nmi),
+            (descriptors::stack::DOUBLE_FAULT, double),
+            (descriptors::stack::MACHINE_CHECK, check),
+            (descriptors::stack::DEBUG, debug),
+        ] {
+            *own.get_mut(usize::from(number).checked_sub(1)?)? = top;
+        }
+        let segments: [u64; GDT_WORDS] = descriptors::gdt(DIRECT.checked_add(task)?);
+        let state: [u64; TSS_WORDS] = descriptors::tss(stacks.call, own);
+        for (at, words) in [(page, segments.as_slice()), (task, state.as_slice())] {
+            for (i, word) in words.iter().enumerate() {
+                let i = u64::try_from(i).ok()?;
+                b.store(at.checked_add(i.checked_mul(8)?)?, *word)?;
+            }
+        }
+        if core == 0 {
+            first = Some((stacks, DIRECT.checked_add(page)?));
+        }
+    }
+    b.zero(room.interrupts)?;
+    for vector in 0..=u8::MAX {
+        let at = room
+            .interrupts
+            .checked_add(u64::from(vector).checked_mul(16)?)?;
+        let [low, high] = descriptors::gate(vector, p.entry(vector));
+        b.store(at, low)?;
+        b.store(at.checked_add(8)?, high)?;
+    }
+    paging::map_own(&mut b, root, INTERRUPT_TABLE, room.interrupts, false).ok()?;
+    pages = pages.checked_add(1)?;
+    let (stacks, segments) = first?;
+    Some(Own {
+        stacks,
+        pages,
+        segments,
+    })
+}

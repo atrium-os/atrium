@@ -23,6 +23,9 @@ use columen_hal::paging;
 use columen_hal::ram::{Firmware, Ram, Words};
 use core::fmt::Write;
 
+pub mod own;
+pub mod trap;
+
 /// What the kernel needs of the machine it runs on, beyond memory.
 pub trait Platform: control::Registers {
     /// Physical memory by word.
@@ -49,6 +52,13 @@ pub trait Platform: control::Registers {
     }
     /// Load the loaded top table again.
     fn reload_root(&mut self);
+    /// Where the entry code of an interrupt table's vector is.
+    fn entry(&self, vector: u8) -> u64;
+    /// Tell the processor of its tables: the segment table at
+    /// `segments`, with the task state segment it names, and the
+    /// interrupt table at `interrupts`. From here on a fault is an
+    /// entry and not a reset.
+    fn load_tables(&mut self, segments: u64, interrupts: u64);
     /// The features this build runs without. Empty for the kernel
     /// proper; a smoke build for an emulator names what the emulator
     /// lacks, and the boot says so on every run.
@@ -135,6 +145,12 @@ pub struct Facts {
     /// Whether both of the processor's numbers came from its entropy
     /// source and not its generator.
     pub from_seed: bool,
+    /// The top of the boot core's stack for calls and traps, which
+    /// the image goes on to run on.
+    pub stack: u64,
+    /// Pages mapped in the kernel's own region: every core's stacks
+    /// and the interrupt table.
+    pub own: u64,
 }
 
 /// The page tables as [`paging::drop_low`] needs them: the words of
@@ -260,6 +276,10 @@ pub fn boot<P: Platform>(
         half.direct,
         half.image
     );
+    if half.own != 0 {
+        say!("columen: STOP the loader mapped pages where the kernel's own go");
+        return Err(Stopped::Tables);
+    }
     if paging::drop_low(&mut Loaded(words.clone(), &mapped), h.root_table).is_err() {
         say!("columen: STOP top table not reachable");
         return Err(Stopped::Tables);
@@ -345,7 +365,46 @@ pub fn boot<P: Platform>(
         free_bytes >> 20
     );
 
-    // 6. The kernel's own memory, taken once.
+    // 6. The kernel's stacks and the processor's tables, in memory
+    // taken before the kernel proper is given any: nothing it does
+    // can write them. Until they are loaded a fault resets the
+    // machine.
+    let core_count_64 = u64::from(core_count);
+    let room = (|| {
+        let mut take = |pages: u64| free.take(pages.checked_mul(PAGE)?, PAGE);
+        Some(own::Room {
+            tables: take(paging::own_tables(core_count_64))?,
+            stacks: take(core_count_64.checked_mul(paging::STACK_PAGES)?)?,
+            segments: take(core_count_64)?,
+            interrupts: take(1)?,
+        })
+    })();
+    let Some(room) = room else {
+        say!("columen: STOP not enough free memory for the kernel's stacks and tables");
+        return Err(Stopped::NoMemory);
+    };
+    let Some(made) = own::make(p, &mapped, h.root_table, core_count_64, room) else {
+        say!("columen: STOP the kernel's stacks and tables could not be made");
+        return Err(Stopped::Tables);
+    };
+    // Looked at again, as the loader's were: every page just mapped
+    // is the kernel's own, never run, and nothing else changed.
+    let again = paging::check_half(
+        &Loaded(words.clone(), &mapped),
+        h.root_table,
+        |base, bytes| mapped.holds(base, bytes),
+    );
+    if again.map(|half| half.own).ok() != Some(made.pages) {
+        say!("columen: STOP the kernel's own pages are not as they were made");
+        return Err(Stopped::Tables);
+    }
+    p.load_tables(made.segments, paging::INTERRUPT_TABLE);
+    say!(
+        "columen: stacks of {cores} cores mapped with a gap around each, {} pages; segment, task and interrupt tables loaded",
+        made.pages
+    );
+
+    // 7. The kernel proper's memory, taken once.
     let reach = free.clone();
     let mut take = |bytes: u64| -> Result<Phys, Stopped> {
         free.take(bytes, PAGE)
@@ -378,7 +437,7 @@ pub fn boot<P: Platform>(
     })?;
     let taken_bytes = free_bytes.saturating_sub(free.bytes());
 
-    // 7. What is left, in blocks, for the root task.
+    // 8. What is left, in blocks, for the root task.
     let mut blocks = [Block { base: 0, bits: 0 }; MOST_BLOCKS];
     let (count, lost) = free.largest_blocks(MAX_UNTYPED_BITS, &mut blocks);
     let blocks = blocks.get(..count).ok_or(Stopped::NoMemory)?;
@@ -415,7 +474,7 @@ pub fn boot<P: Platform>(
     }
     let more = more.get(..rest.len()).ok_or(Stopped::NoMemory)?;
 
-    // 8. The key.
+    // 9. The key.
     // The processor's entropy source itself where it has one, its
     // generator otherwise; each number checked, the second against
     // the first.
@@ -473,7 +532,7 @@ pub fn boot<P: Platform>(
         }
     );
 
-    // 9. The kernel proper. Its memory reaches what was free at boot
+    // 10. The kernel proper. Its memory reaches what was free at boot
     // and nothing else. The words of the kernel's half are copied to
     // a page of that memory first: the tables themselves stay out of
     // its reach.
@@ -519,6 +578,8 @@ pub fn boot<P: Platform>(
         config_spaces: config.map_or(0, |c| c.ranges().len()),
         seeded: h.seeded,
         from_seed,
+        stack: made.stacks.call,
+        own: made.pages,
     };
     say!(
         "columen: kernel took {} KiB; {} blocks, {} MiB to the root task, {} KiB in none",
@@ -527,7 +588,7 @@ pub fn boot<P: Platform>(
         handed >> 20,
         lost >> 10
     );
-    say!("columen: NOT YET: IOMMU on and every device blocked (H5), traps and the root task (H3), other cores (H4)");
+    say!("columen: NOT YET: IOMMU on and every device blocked (H5), calls and the root task (H3), other cores (H4)");
     say!("columen: boot ok");
     Ok(Booted {
         kernel,

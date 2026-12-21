@@ -29,12 +29,23 @@ use std::rc::Rc;
 struct Memory {
     words: Rc<RefCell<BTreeMap<u64, u64>>>,
     stores: Rc<RefCell<Vec<u64>>>,
+    /// From this address on, a word nobody wrote reads as [`LEFT`]
+    /// and not as zero: free memory is whatever the firmware left.
+    left_from: Rc<Cell<Option<u64>>>,
 }
+
+/// What a word reads as that the firmware used and nobody wrote
+/// since.
+const LEFT: u64 = 0xdead_beef_dead_beef;
 
 impl Words for Memory {
     fn load(&self, at: u64) -> u64 {
         assert_eq!(at % 8, 0);
-        self.words.borrow().get(&at).copied().unwrap_or(0)
+        let unwritten = match self.left_from.get() {
+            Some(from) if at >= from => LEFT,
+            _ => 0,
+        };
+        self.words.borrow().get(&at).copied().unwrap_or(unwritten)
     }
     fn store(&mut self, at: u64, word: u64) {
         assert_eq!(at % 8, 0);
@@ -82,7 +93,16 @@ struct Machine {
     reloads: u32,
     /// How many stores had been made when the root was loaded again.
     stores_at_reload: usize,
+    /// Each time the processor was told of its tables: where the
+    /// segment table and the interrupt table are, and how many
+    /// stores had been made.
+    loaded: Vec<(u64, u64, usize)>,
 }
+
+/// Where the machine's entry code for vector 0 is, and how far apart
+/// the vectors' are.
+const ENTRY: u64 = paging::IMAGE + 0x400;
+const ENTRY_EACH: u64 = 16;
 
 impl Registers for Machine {
     fn cr0(&self) -> u64 {
@@ -165,6 +185,13 @@ impl Platform for Machine {
     fn reload_root(&mut self) {
         self.reloads += 1;
         self.stores_at_reload = self.memory.stores.borrow().len();
+    }
+    fn entry(&self, vector: u8) -> u64 {
+        ENTRY + u64::from(vector) * ENTRY_EACH
+    }
+    fn load_tables(&mut self, segments: u64, interrupts: u64) {
+        let stores = self.memory.stores.borrow().len();
+        self.loaded.push((segments, interrupts, stores));
     }
 }
 
@@ -323,6 +350,14 @@ fn upper_half(memory: &Memory) -> Vec<u64> {
         .collect()
 }
 
+/// The one entry of the loader's tables the kernel writes after it
+/// has emptied the lower half: where its own region hangs, in the
+/// table the image's addresses are in.
+fn own_region_entry(memory: &Memory) -> u64 {
+    let table = memory.load(ROOT_TABLE + 511 * 8) & paging::bit::ADDRESS;
+    table + (paging::OWN >> 30 & 0x1ff) * 8
+}
+
 fn machine(map: &[Region], processors: u8) -> Machine {
     let memory = Memory::default();
     let h = Handover {
@@ -358,6 +393,7 @@ fn machine(map: &[Region], processors: u8) -> Machine {
         time_reads: Cell::new(0),
         reloads: 0,
         stores_at_reload: 0,
+        loaded: Vec::new(),
     }
 }
 
@@ -445,10 +481,18 @@ fn a_usual_machine_boots_to_a_kernel_with_its_first_objects() {
         assert!(cap(index).is_some(), "slot {index}");
     }
 
-    // Every store but the 256 to the top table went to memory that
-    // was free at boot, and none of them into a block handed out.
+    // Every store but the 256 to the top table and the one that
+    // hangs the kernel's own region into the loader's tables went to
+    // memory that was free at boot, and none of them into a block
+    // handed out.
     let stores = m.memory.stores.borrow();
-    for at in stores.iter().skip(256) {
+    let own: Vec<u64> = stores
+        .iter()
+        .copied()
+        .filter(|at| *at == own_region_entry(&m.memory))
+        .collect();
+    assert_eq!(own.len(), 1);
+    for at in stores.iter().skip(256).filter(|at| !own.contains(at)) {
         assert!(free.holds(*at, 8), "a store to {at:x}");
         assert!(seen.iter().all(|(s, e)| at < s || at >= e), "{at:x}");
     }
@@ -622,8 +666,9 @@ fn what_the_firmwares_tables_name_is_kept_out_of_the_memory_handed_on() {
     // The memory before and after each is handed on: bus 0's and
     // bus 3's configuration space is not this range's.
     assert!(free.holds(ECAM, 0x10_0000) && free.holds(ECAM + 0x30_0000, 0x10_0000));
+    let own = own_region_entry(&m.memory);
     for at in m.memory.stores.borrow().iter().skip(256) {
-        assert!(free.holds(*at, 8), "a store to {at:x}");
+        assert!(free.holds(*at, 8) || *at == own, "a store to {at:x}");
     }
 }
 
@@ -685,6 +730,12 @@ fn a_smoke_build_says_what_it_runs_without_and_waives_nothing_else() {
         }
         fn reload_root(&mut self) {
             self.0.reload_root();
+        }
+        fn entry(&self, vector: u8) -> u64 {
+            self.0.entry(vector)
+        }
+        fn load_tables(&mut self, segments: u64, interrupts: u64) {
+            self.0.load_tables(segments, interrupts);
         }
         fn waived(&self) -> &'static [Feature] {
             &columen_hal::features::SMOKE_WAIVED
@@ -821,6 +872,12 @@ fn a_processor_without_random_numbers_stops_the_boot() {
             }
             fn reload_root(&mut self) {
                 self.0.reload_root();
+            }
+            fn entry(&self, vector: u8) -> u64 {
+                self.0.entry(vector)
+            }
+            fn load_tables(&mut self, segments: u64, interrupts: u64) {
+                self.0.load_tables(segments, interrupts);
             }
         }
         let mut log = String::new();
@@ -1023,4 +1080,150 @@ fn the_kernel_never_boots_without_the_cores_blocks() {
     assert_eq!(source.matches("mem.seal(template.raw(), PAGE);").count(), 1);
     let _: Option<Boot<'_>> = None;
     let _: Option<Fault> = None;
+}
+
+/// The kernel's own region after a boot: each listed core's stacks
+/// with nothing mapped around them, each core's segment table and
+/// task state segment, one interrupt table mapped read-only, all in
+/// memory the kernel proper cannot reach, and the processor told
+/// once, when all of it was written.
+#[test]
+fn each_core_has_its_stacks_and_tables_before_the_kernel_proper_has_memory() {
+    use columen_hal::descriptors;
+    use columen_hal::paging::{Stacks, CALL_PAGES, INTERRUPT_TABLE, OWN_STACK_PAGES, STACK_PAGES};
+    let map = usual_map();
+    let mut m = machine(&map, 4);
+    // Free memory is not empty: everything above the image holds
+    // what the firmware left there.
+    m.memory.left_from.set(Some(IMAGE_AT + 0x10_0000));
+    let (booted, log) = run(&mut m);
+    let b = booted.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
+    let free = free_of(&map);
+    let l = Loader {
+        memory: m.memory.clone(),
+        next: 0,
+    };
+    let walk = |virt: u64| paging::walk(&l, ROOT_TABLE, virt);
+    let unreachable = |phys: u64| {
+        let at = columen_core::Phys::new(phys).unwrap();
+        columen_core::Mem::load(b.kernel.mem(), at).is_err()
+    };
+    let words =
+        |at: u64, n: u64| -> Vec<u64> { (0..n).map(|i| m.memory.load(at + i * 8)).collect() };
+
+    assert_eq!(m.loaded.len(), 1, "{log}");
+    let (segments, interrupts, stores_at_load) = m.loaded[0];
+    assert_eq!(interrupts, INTERRUPT_TABLE);
+    assert_eq!(b.facts.stack, Stacks::of(0).unwrap().call);
+    assert_eq!(b.facts.own, 4 * STACK_PAGES + 1);
+    assert!(log.contains("columen: stacks of 4 cores mapped with a gap around each, 49 pages"));
+
+    let mut frames = std::collections::BTreeSet::new();
+    let first = segments - paging::DIRECT;
+    for core in 0..4u64 {
+        let s = Stacks::of(core).unwrap();
+        for virt in s.pages() {
+            let f = walk(virt).unwrap_or_else(|| panic!("{virt:x} of core {core}"));
+            assert!(f.write && !f.run && !f.user && f.bytes == 0x1000);
+            assert!(free.holds(f.phys, 0x1000) && unreachable(f.phys));
+            assert!(frames.insert(f.phys), "{:x} twice", f.phys);
+        }
+        let stacks = [(s.call, CALL_PAGES)]
+            .into_iter()
+            .chain(s.own.iter().map(|t| (*t, OWN_STACK_PAGES)));
+        for (top, pages) in stacks {
+            assert_eq!(walk(top), None);
+            assert_eq!(walk(top - pages * 0x1000 - 8), None);
+        }
+        // The core's tables: the words the hardware layer says, the
+        // task segment named by the segment table.
+        let page = first + core * 0x1000;
+        assert!(free.holds(page, 0x1000) && unreachable(page) && frames.insert(page));
+        assert!(
+            page >= IMAGE_AT + 0x10_0000,
+            "the test's memory is not where the tables are"
+        );
+        let task = page + columen_kernel::own::TASK_AT;
+        assert_eq!(
+            words(page, 7),
+            descriptors::gdt(paging::DIRECT + task),
+            "core {core}"
+        );
+        let [nmi, double, check, debug] = s.own;
+        assert_eq!(
+            words(task, 13),
+            descriptors::tss(s.call, [nmi, double, check, debug, 0, 0, 0])
+        );
+        // Nothing else is in the page.
+        assert!(words(page + 56, 25).iter().all(|w| *w == 0));
+        assert!(words(task + 104, 512 - 32 - 13).iter().all(|w| *w == 0));
+    }
+    // A core the firmware does not list has nothing.
+    assert!(Stacks::of(4).unwrap().pages().all(|v| walk(v).is_none()));
+
+    // The interrupt table: every vector's gate, to that vector's
+    // entry code; the processor reads it where nothing can write it.
+    let table = walk(INTERRUPT_TABLE).unwrap();
+    assert!(!table.write && !table.run && !table.user);
+    assert!(free.holds(table.phys, 0x1000) && unreachable(table.phys));
+    assert!(frames.insert(table.phys));
+    for vector in 0..=255u8 {
+        assert_eq!(
+            words(table.phys + u64::from(vector) * 16, 2),
+            descriptors::gate(vector, ENTRY + u64::from(vector) * ENTRY_EACH),
+            "vector {vector}"
+        );
+    }
+    assert_eq!(walk(INTERRUPT_TABLE + 0x1000), None);
+
+    // The processor was told when all of it was there: no store to
+    // any of these pages, or to a table that maps them, came after.
+    let stores = m.memory.stores.borrow();
+    let tables: Vec<u64> = {
+        // The tables between the top and each of the pages.
+        let mut t = std::collections::BTreeSet::new();
+        let mut note = |virt: u64| {
+            let mut table = ROOT_TABLE;
+            for level in [4u32, 3, 2] {
+                let index = virt >> (12 + 9 * (level - 1)) & 0x1ff;
+                table = m.memory.load(table + index * 8) & paging::bit::ADDRESS;
+                t.insert(table);
+            }
+        };
+        (0..4)
+            .flat_map(|c| Stacks::of(c).unwrap().pages().collect::<Vec<_>>())
+            .for_each(&mut note);
+        note(INTERRUPT_TABLE);
+        t.into_iter().collect()
+    };
+    for at in stores.iter().skip(stores_at_load) {
+        let page = at & !0xfff;
+        assert!(
+            !frames.contains(&page),
+            "a store to {at:x} after the tables were loaded"
+        );
+        assert!(!tables.contains(&page), "a table written at {at:x} after");
+    }
+    assert!(stores.len() > stores_at_load);
+}
+
+/// A loader that mapped something where the kernel's own pages go is
+/// refused, and the processor is told of no table.
+#[test]
+fn pages_already_in_the_kernels_own_region_stop_the_boot() {
+    let map = usual_map();
+    let mut m = machine(&map, 2);
+    let mut l = Loader {
+        memory: m.memory.clone(),
+        next: ROOT_TABLE + 0x2_0000,
+    };
+    let virt = paging::Stacks::of(1).unwrap().call - 0x1000;
+    paging::map_own(&mut l, ROOT_TABLE, virt, 0x30_0000, true).unwrap();
+    let (r, log) = run(&mut m);
+    assert_eq!(r.err(), Some(Stopped::Tables));
+    assert!(
+        log.contains("STOP the loader mapped pages where the kernel's own go"),
+        "{log}"
+    );
+    assert!(m.loaded.is_empty());
 }

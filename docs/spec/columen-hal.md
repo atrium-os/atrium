@@ -978,6 +978,95 @@ fault resets the machine), `XCR0`, the trap path, the root task and its boot
 information, guard pages, the serial port from ACPI's SPCR. At H4: the other cores.
 At H5: the IOMMU, device memory, the uncached window.
 
+### 10e. As built (H3 step (a): the kernel's stacks and the processor's tables, 2026-12-22)
+
+The first of the five steps of §5b. From here on a fault of the kernel's is an
+entry into the kernel that says what happened and stops, and no longer a reset.
+
+**`columen-hal`**
+- `descriptors.rs` (new): the words of the segment table (nothing, kernel code,
+  kernel data, user data, user code, the task state segment; no 32-bit code
+  segment), of the task state segment (the stack for entries from user mode, four
+  stacks of their own, the I/O map beyond the limit) and of an interrupt gate
+  (interrupt gate, privilege level 0, the vector's own stack if it has one). `Frame`
+  is the 22 words the entry code saves. `WITH_ERROR_CODE` is the one number that
+  says for which vectors the processor pushes an error code. 7 tests, with the
+  words written out from the manuals' layout and not computed.
+- `paging.rs`: the kernel's own region at `OWN` (`0xffff_fffe_c000_0000`, 1 GiB):
+  32 pages for each of up to 256 cores, of which 12 are mapped (a call stack of
+  16 KiB and four stacks of 8 KiB: non-maskable interrupt, double fault, machine
+  check, debug exception) with a page that is never mapped below, between and
+  above; then the interrupt table's page at `INTERRUPT_TABLE`. `Stacks::of(core)`,
+  `map_own` (4 KiB, global, never run, written only if asked), `own_tables(cores)`
+  (how many pages of tables that takes, shown exact by a test). `check_half` knows
+  the region: small pages that are never run, and counts them.
+- `uart.rs`: `Serial::resume`, a port taken up again without being set again.
+
+**`columen-kernel`**
+- `own.rs`: `make` maps every listed core's stacks and writes every core's segment
+  table and task state segment (one page each, reached by the processor through the
+  direct map, because it writes them) and the one interrupt table, which is mapped
+  read-only at `INTERRUPT_TABLE`. All of it is in memory taken **before** the kernel
+  proper's `Ram` is made: nothing the kernel proper does can write a stack or a
+  table. Pages for tables come zeroed from a pool of exactly `own_tables(cores)`.
+- `boot`: refuses a loader that mapped anything in `OWN`; after `make` it looks at
+  the kernel's half again with `check_half` and requires exactly the pages just
+  made; then `Platform::load_tables`. `Facts` has the boot core's stack top.
+- `trap.rs`: `trap(frame, told, log, loud)`, safe, host-tested (4 tests). Every
+  entry stops with the vector's name, the address and all registers, except a
+  debug exception in kernel mode whose status says one step and nothing else
+  (review finding C-H3-1): its trap flag is cleared and the kernel goes on, saying
+  so only in a smoke image (C-H3-4). An entry from user mode stops: there is none
+  yet.
+
+**`columen-arch-x86_64`** (`entry.rs`, behind the crate's `entry` feature, which only
+the kernel's image turns on): 256 stubs of 16 bytes assembled from
+`WITH_ERROR_CODE`, one common piece that saves the registers, calls `columen_trap`
+and returns with `IRETQ`; `Core::entry`, `Core::load_tables` (`LGDT`, far return,
+segment registers, `LTR`, `LIDT`), `Core::run_on` (go on on another stack),
+`Entered` (CR2, DR6 read and reset). Unsafe lines 21 to 32; rows in
+`columen/TRUSTED.md`.
+
+**The image.** `_start` boots, then goes on on the boot core's own stack
+(`on_own_stack`); `columen_trap` is the function the entry code calls. Two more
+smoke builds end in a fault made on purpose (`--smoke-undefined`,
+`--smoke-overflow`).
+
+**What ran.** `sh scripts/columen-smoke.sh`, now three boots and 28 checks: the
+stacks of 3 cores and the tables are made and loaded, the boot core runs on its own
+stack; a single step in kernel mode is taken and returned from; `UD2` stops with
+"vector 6 (invalid opcode)" and the registers; a function that calls itself until
+the stack ends stops with "vector 8 (double fault)", the faulting address in the
+unmapped page below the stack. Positive controls on copies: without the 16 bytes
+dropped before `IRETQ`, with vector 8 taken to have no error code, and with the
+double fault on no stack of its own, the script fails (10, 2 and 3 checks; the last
+is a reset of the machine, which is what H2 did at every fault). Planted faults in
+the safe code: 63, all found (register, step H3 (a)).
+
+**Found on the way (C-H3a-1, Medium, since H2, fixed).** The image script could
+put another kernel into the loader than the one it had just looked at. Cargo gives
+back an earlier build of the kernel with its earlier time when the features change
+back, and then does not see that the loader, which takes the kernel in as bytes,
+is out of date: an ordinary loader built after a smoke build could have held the
+smoke kernel. The script now copies the kernel under a name of its build's own
+before the loader is built, and looks for the smoke image's words in the loader
+itself.
+
+**Not shown, and owed.** That the debug exception's own stack is needed cannot be
+shown before there is user mode: a step in kernel mode returns on any stack. The
+table says it has one (host test), and the test line with a user's trap flag and a
+system call comes at step (c). The non-maskable interrupt's and the machine
+check's stacks have never been entered. No entry from user mode exists: no
+`SWAPGS`, no GS base, no speculation barriers on entry (steps (c), H4). The other
+cores have stacks and tables, and load nothing until H4. `columen_trap` writes to
+the serial port without regard to who was writing: with one core and interrupts
+off nobody is. The two stack checks of H3-1 (no function's frame above 4 KiB in
+the image, and the deepest use of the call stack found by a fill pattern) are not
+built: the boot itself still runs on the loader's stack of 64 KiB, which has an
+unmapped page below, and its frame is several pages (the memory map's lists); only
+the tail of the boot runs on the call stack. They come with step (c), when calls
+run there, and the rule will be about what the trap path can reach.
+
 ## 11. How it is checked
 
 - `hal` is under the workspace lints (no `unsafe`, no panics, no unchecked arithmetic,

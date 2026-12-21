@@ -22,6 +22,9 @@ use columen_hal::ram::Words;
 use columen_hal::uart::Ports;
 use core::arch::asm;
 
+#[cfg(feature = "entry")]
+pub mod entry;
+
 /// One processor core, in the kernel's hands.
 #[derive(Debug)]
 pub struct Core {
