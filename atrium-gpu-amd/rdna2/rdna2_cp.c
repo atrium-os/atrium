@@ -689,6 +689,7 @@ rdna2_cp_free(struct rdna2_softc *sc)
 	vmt_teardown(sc, true);
 	for (i = 0; i < nitems(hqt); i++)
 		rdna2_hq_free(&hqt[i]);
+	rdna2_hq_pages_free(sc);
 	for (i = 0; i < nitems(sc->cp_page); i++) {
 		if (sc->cp_page[i] != NULL)
 			contigfree(sc->cp_page[i], PAGE_SIZE, M_DEVBUF);

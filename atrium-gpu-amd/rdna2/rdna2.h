@@ -27,6 +27,9 @@
 
 #include "rdna2_fe.h"
 
+#define RDNA2_HQ_PIPES	4
+#define RDNA2_HQ_QUEUES	8
+
 #define RDNA2_IP_NBASE	8
 /* Same layout as rs/ipinfo.rs IpVer / IpInfo (filled by rdna2_rs.rs). */
 struct rdna2_ip_ver {
@@ -92,6 +95,12 @@ struct rdna2_softc {
 	struct mtx		hq_mtx;		/* MEC enable, GRBM_GFX_CNTL */
 	bool			mec_on;
 	uint32_t		hq_slots;	/* client queues (rdna2_fe.c) */
+	/*
+	 * Each HQD slot's ring, EOP, MQD and writeback pages, made and mapped
+	 * in the slot's GART window on its first use and kept until detach,
+	 * so the window never points at freed memory (rdna2_hq.c).
+	 */
+	void			*hq_page[RDNA2_HQ_PIPES * RDNA2_HQ_QUEUES][4];
 	/* Stage 5c: the client node (rdna2_fe.c, fe/). */
 	bool			fe_on;
 	struct cdev		*fe_cdev;
@@ -147,8 +156,6 @@ int	rdna2_cp_test(struct rdna2_softc *sc, int level);
 void	rdna2_cp_vmid_init(struct rdna2_softc *sc, u_int vmid);
 
 /* A kernel compute queue on MEC1 (rdna2_hq.c). */
-#define RDNA2_HQ_PIPES	4
-#define RDNA2_HQ_QUEUES	8
 struct rdna2_hq {
 	u_int		pipe, queue, slot;
 	void		*page[4];	/* ring, EOP, MQD, writeback */
@@ -169,6 +176,7 @@ int	rdna2_hq_wait(struct rdna2_softc *sc, struct rdna2_hq *q, uint32_t seq,
 int	rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q);
 void	rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q);
 void	rdna2_hq_free(struct rdna2_hq *q);
+void	rdna2_hq_pages_free(struct rdna2_softc *sc);
 uint32_t rdna2_hq_rptr(struct rdna2_hq *q);
 void	rdna2_hq_report(struct rdna2_softc *sc, struct rdna2_hq *q,
 	    const char *why);

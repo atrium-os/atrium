@@ -1,0 +1,29 @@
+--- run 1
+si_client_test: 27 passed, 0 failed: PASS
+unloaded
+--- run 2
+si_client_test: 27 passed, 0 failed: PASS
+unloaded
+--- run 3
+si_client_test: 27 passed, 0 failed: PASS
+unloaded
+--- run 4
+si_client_test: 27 passed, 0 failed: PASS
+unloaded
+--- dmesg
+atrium_gpu_amd_rdna20: fe: client node /dev/atrium-gpu0
+atrium_gpu_amd_rdna2: fe: VMID 4 queue lost: its VM faulted; 1 job(s) failed, queue reset (0)
+atrium_gpu_amd_rdna2: fe: VMID 4 queue lost: its oldest work hung; 1 job(s) failed, queue reset (0)
+atrium_gpu_amd_rdna20: fe: client node /dev/atrium-gpu0
+atrium_gpu_amd_rdna2: fe: VMID 4 queue lost: its VM faulted; 1 job(s) failed, queue reset (0)
+atrium_gpu_amd_rdna2: fe: VMID 4 queue lost: its oldest work hung; 1 job(s) failed, queue reset (0)
+atrium_gpu_amd_rdna20: fe: client node /dev/atrium-gpu0
+atrium_gpu_amd_rdna2: fe: VMID 4 queue lost: its VM faulted; 1 job(s) failed, queue reset (0)
+atrium_gpu_amd_rdna2: fe: VMID 4 queue lost: its oldest work hung; 1 job(s) failed, queue reset (0)
+atrium_gpu_amd_rdna20: CP check (gmc=6): passed (0)
+atrium_gpu_amd_rdna20: queue check (stage 5b): passed (0)
+atrium_gpu_amd_rdna20: CP check (gmc=6): passed (0)
+atrium_gpu_amd_rdna20: queue check (stage 5b): passed (0)
+atrium_gpu_amd_rdna20: fe: client node /dev/atrium-gpu0
+atrium_gpu_amd_rdna2: fe: VMID 4 queue lost: its VM faulted; 1 job(s) failed, queue reset (0)
+atrium_gpu_amd_rdna2: fe: VMID 4 queue lost: its oldest work hung; 1 job(s) failed, queue reset (0)

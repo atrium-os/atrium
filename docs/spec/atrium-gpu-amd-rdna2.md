@@ -73,9 +73,7 @@ Graphics (gfx10.3 NGG) and Vulkan come after stage 8 and get their own plan.
   shared crate is the long-term form. Once RDNA4 runs on silicon again,
   the syncobj, BO/VM fd objects and submit checks move into one crate both
   modules use, and si_client_test on both checks the move.
-- Queue pages per slot (decided 2026-12-20, with stage 6): allocate each
-  MEC slot's ring, EOP, MQD and writeback pages once and keep them, so the
-  GART window never points at freed pages (the gap noted in stage 5c).
+
 
 ## 5. As built
 
@@ -455,6 +453,13 @@ reused slot instead, which is how the bit was found.
 On the iGPU `si_client_test` passed 27 of 27 in four runs in one guest,
 each followed by a clean detach, and the stage 5a and 5b checks still
 pass after. Stage 5's done-criterion is met for the compute cases.
-Known gap: a freed queue's GART window keeps pointing at its freed pages
-until the slot is used again (only the stopped HQD could reach them).
 Log: [client-1-8.txt](../igpu-runs/igpu-20261220T195914Z/client-1-8.txt).
+
+**Queue pages per slot (2026-12-21).** As first built, a freed queue's
+GART window kept pointing at its freed pages until the slot was used
+again. Now each HQD slot's ring, EOP, MQD and writeback pages are made
+and mapped on the slot's first use and kept until detach
+(`sc->hq_page`, `rdna2_hq_pages_free` after bus mastering is off); the
+next queue in the slot clears them. si_client_test 27/27 in four runs and
+the 5b check twice (fault and clean) in one guest.
+Log: [slot-pages.txt](../igpu-runs/igpu-20261221T065051Z/slot-pages.txt).

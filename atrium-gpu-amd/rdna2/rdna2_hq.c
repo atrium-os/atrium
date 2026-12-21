@@ -32,6 +32,7 @@
 #define HQ_RING_DW		(HQ_RING_BYTES / 4)
 /* Pages of a queue, in its GART window. */
 enum { HQ_RING, HQ_EOP, HQ_MQD, HQ_WB, HQ_NPAGES };
+CTASSERT(HQ_NPAGES == nitems(((struct rdna2_hq *)0)->page));
 /* In the writeback page. */
 #define WB_RPTR			0x000		/* rptr report, dwords */
 #define WB_WPTR			0x100		/* wptr poll, 64-bit */
@@ -212,12 +213,27 @@ rdna2_hq_create(struct rdna2_softc *sc, struct rdna2_hq *q, u_int pipe,
 	q->pipe = pipe;
 	q->queue = queue;
 	q->slot = pipe * RDNA2_HQ_QUEUES + queue;
+	/*
+	 * The slot's pages are made once and stay mapped until detach. A
+	 * slot is used by one queue at a time and its HQD is stopped before
+	 * the next takes it, so the MEC does not read them while they are
+	 * cleared.
+	 */
 	for (i = 0; i < HQ_NPAGES; i++) {
-		q->page[i] = contigmalloc(PAGE_SIZE, M_DEVBUF,
-		    M_WAITOK | M_ZERO, 0, ~(vm_paddr_t)0, PAGE_SIZE, 0);
-		err = rdna2_gart_map(sc, hq_gart(q, i), vtophys(q->page[i]));
-		if (err != 0)
-			return (err);
+		void **pg = &sc->hq_page[q->slot][i];
+
+		if (*pg == NULL) {
+			*pg = contigmalloc(PAGE_SIZE, M_DEVBUF,
+			    M_WAITOK | M_ZERO, 0, ~(vm_paddr_t)0, PAGE_SIZE, 0);
+			err = rdna2_gart_map(sc, hq_gart(q, i), vtophys(*pg));
+			if (err != 0) {
+				contigfree(*pg, PAGE_SIZE, M_DEVBUF);
+				*pg = NULL;
+				return (err);
+			}
+		} else
+			memset(*pg, 0, PAGE_SIZE);
+		q->page[i] = *pg;
 	}
 	if ((err = rdna2_gart_flush(sc)) != 0)
 		return (err);
@@ -349,17 +365,32 @@ rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 	q->live = false;
 }
 
-/* After bus mastering is off: the pages back. */
+/*
+ * The queue gives its slot's pages back to the slot (stopped first); they
+ * stay mapped for the slot's next queue.
+ */
 void
 rdna2_hq_free(struct rdna2_hq *q)
 {
 	u_int i;
 
-	for (i = 0; i < HQ_NPAGES; i++) {
-		if (q->page[i] != NULL)
-			contigfree(q->page[i], PAGE_SIZE, M_DEVBUF);
+	for (i = 0; i < HQ_NPAGES; i++)
 		q->page[i] = NULL;
-	}
+}
+
+/* After bus mastering is off: every slot's pages back. */
+void
+rdna2_hq_pages_free(struct rdna2_softc *sc)
+{
+	u_int s, i;
+
+	for (s = 0; s < nitems(sc->hq_page); s++)
+		for (i = 0; i < HQ_NPAGES; i++) {
+			if (sc->hq_page[s][i] != NULL)
+				contigfree(sc->hq_page[s][i], PAGE_SIZE,
+				    M_DEVBUF);
+			sc->hq_page[s][i] = NULL;
+		}
 }
 
 /* An INDIRECT_BUFFER of `dw` dwords at `va` in `vmid`; 4 dwords. */
