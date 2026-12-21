@@ -128,6 +128,7 @@ impl World {
                 ]),
                 sched_control: None,
                 device: None,
+                cores: None,
             },
         )
         .unwrap();

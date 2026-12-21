@@ -69,7 +69,9 @@ impl<M: Mem> Kernel<M> {
     /// taken; `NotEmpty`; `BadArgument` for a level that does not
     /// exist and for a `vaddr` that is not a user address or not the
     /// first of an entry; `NotConfigured` where a table on the way is
-    /// missing (`AlreadyMapped` where a large page is there instead).
+    /// missing (`AlreadyMapped` where a large page is there instead);
+    /// `Busy` for a table that a record some core has yet to answer
+    /// names or cut loose.
     pub fn map_table(
         &mut self,
         table: SlotName,
@@ -82,6 +84,14 @@ impl<M: Mem> Kernel<M> {
             .cap(ts)?
             .filter(|c| !c.zombie)
             .ok_or(Error::EmptySlot)?;
+        // A table that a record names, or that was beneath one, goes in
+        // nowhere while a core may still walk through it (kernel spec
+        // §5.5 rule 8).
+        if tcap.kind == ObjectType::PageTable
+            && (tcap.object.holds(&self.mem)? != 0 || self.above_named(tcap.object)?.is_some())
+        {
+            return Err(Error::Busy.into());
+        }
         let ss = self.validate(space)?;
         let scap = self
             .cap(ss)?
@@ -245,7 +255,12 @@ impl<M: Mem> Kernel<M> {
     pub(crate) fn detach(&mut self, h: Header) -> Result<(), Fault> {
         let kind = h.kind(&self.mem)?;
         if is_space(kind) {
+            // Destroyed: every core forgets all of it, and its
+            // identifier and root stay until then, whether or not
+            // anything was in it.
+            self.note_space(h)?;
             if let Some(top) = h.top(&self.mem, self.keys)? {
+                self.note_table(top)?;
                 top.set_place(&mut self.mem, None)?;
                 h.set_top(&mut self.mem, None)?;
             }
@@ -260,6 +275,7 @@ impl<M: Mem> Kernel<M> {
         if kind != ObjectType::PageTable {
             return Ok(());
         }
+        self.note_table(h)?;
         if let Some((p, _)) = self.above(h)? {
             if is_space(p.kind(&self.mem)?) {
                 if p.top(&self.mem, self.keys)? != Some(h) {

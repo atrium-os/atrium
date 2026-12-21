@@ -25,12 +25,13 @@
 
 use columen_abi::ObjectType;
 use columen_core::{
-    ArrayMem, Boot, DeviceMemory, DevicePlace, Header, Kernel, Keys, Mem, Phys, SlotAt, SlotName,
-    Stop, Waiting, BOOT_UNTYPED_INDEX, HEADER_BYTES, HEADER_WORDS, ROOT_CNODE_INDEX, SLOT_BYTES,
-    SLOT_WORDS,
+    ArrayMem, Boot, CoreMemory, DeviceMemory, DevicePlace, Hardware, Header, Kernel, Keys, Mem,
+    Phys, Ran, SlotAt, SlotName, Stop, Waiting, BOOT_UNTYPED_INDEX, HEADER_BYTES, HEADER_WORDS,
+    ROOT_CNODE_INDEX, SLOT_BYTES, SLOT_WORDS,
 };
 use columen_model::{
-    Accept, Access, Error, Give, Kind, Kinds, Named, ObjId, Progress, Rights, SlotRef, State, Wait,
+    Accept, Access, Error, Give, JoinError, JoinOutcome, JoinRules, JoinStep, Joined, KernelCall,
+    Kind, Kinds, Named, ObjId, Progress, Rights, SlotRef, State, Wait,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -61,7 +62,12 @@ const SCHED_HEADER: u64 = IOMMU_HEADER + HEADER_BYTES;
 const DEVICE_HEADER: u64 = SCHED_HEADER + HEADER_BYTES;
 const DEVICE_BASE: u64 = 1 << 32;
 const DEVICE_BITS: u8 = 15;
-const WORDS: usize = ((DEVICE_HEADER + HEADER_BYTES - BASE) / 8) as usize;
+/// The blocks of the cores, in a world that has cores: after
+/// everything else, in no untyped object.
+const CORE_BASE: u64 = DEVICE_HEADER + HEADER_BYTES;
+const CORES: usize = 3;
+const CORE_WORDS: u64 = 3 * (4 + 6 * (columen_model::RECORD_ROOM as u64));
+const WORDS: usize = ((CORE_BASE - BASE) / 8 + CORE_WORDS) as usize;
 
 type S = State<OBJS, CN>;
 type Memory = ArrayMem<WORDS>;
@@ -347,6 +353,19 @@ struct World {
     /// Each endpoint's queue as it was last read: the endpoint's birth
     /// stamp, whether receivers waited, and the threads.
     queues: HashMap<u16, (u64, bool, Vec<u16>)>,
+    /// In a world with cores: the joined model and the hardware.
+    cored: Option<Box<Cored>>,
+    /// In a world with cores: the entries of each table (by object and
+    /// birth stamp) that a frame was ever mapped at. No address is
+    /// used twice, so that "forget this address" and the model's
+    /// "forget this mapping" say the same.
+    used: HashSet<(u16, u64, u64)>,
+    /// In a world with cores: where a mapping through a capability (by
+    /// its birth stamp) in a table (by object and birth stamp) was put.
+    /// The joined model tells mappings apart by the capability, not by
+    /// the address, so one capability is always mapped at the same
+    /// place of one table with one access.
+    place_of: HashMap<(u64, u16, u64, Access), u64>,
 }
 
 fn rights(r: Rights) -> columen_abi::Rights {
@@ -401,6 +420,7 @@ fn error_name(e: columen_abi::Error) -> &'static str {
         E::ReplyUsed => "ReplyUsed",
         E::NotAccepted => "NotAccepted",
         E::Cancelled => "Cancelled",
+        E::Busy => "Busy",
         other => panic!("the kernel answered {other:?}, which no call here can"),
     }
 }
@@ -481,6 +501,16 @@ impl World {
     }
 
     fn boot_all(untyped_bits: u8, full: bool, sched: bool, device: bool) -> World {
+        World::boot_inner(untyped_bits, full, sched, device, false)
+    }
+
+    /// A world of the larger size with the control objects, run by
+    /// `CORES` cores beside the joined model.
+    fn boot_cores(device: bool) -> World {
+        World::boot_inner(BIG_BITS, true, false, device, true)
+    }
+
+    fn boot_inner(untyped_bits: u8, full: bool, sched: bool, device: bool, cores: bool) -> World {
         let model = if sched {
             S::boot_with_sched_sized(untyped_bits, CNODE_BITS).unwrap()
         } else if full {
@@ -513,7 +543,13 @@ impl World {
                 base: Phys::new(DEVICE_BASE).unwrap(),
                 bits: DEVICE_BITS,
             }),
+            cores: cores.then(|| CoreMemory {
+                base: Phys::new(CORE_BASE).unwrap(),
+                cores: CORES as u8,
+                record_full: columen_model::RECORD_FULL as u8,
+            }),
         };
+        assert!(boot.cores.is_none_or(|c| c.words() == CORE_WORDS));
         let device_index = boot.device_index();
         let (grant_index, iommu_index) = (boot.exec_grant_index(), boot.iommu_control_index());
         let sched_index = boot.sched_control_index();
@@ -547,7 +583,19 @@ impl World {
             devices: HashMap::new(),
             ipc: false,
             queues: HashMap::new(),
+            cored: None,
+            used: HashSet::new(),
+            place_of: HashMap::new(),
         };
+        if cores {
+            w.cored = Some(Box::new(Cored {
+                joined: J::new(w.model.clone(), JoinRules::SPEC),
+                hw: Hw::default(),
+                seen: CoreSeen::default(),
+                core: 0,
+                log: Vec::new(),
+            }));
+        }
         if device {
             let slot = S::device_untyped_slot();
             assert_eq!(u32::from(slot.index) + 1, device_index);
@@ -688,7 +736,13 @@ impl World {
     /// address. The kernel puts a frame only where an entry is its
     /// size, so a table of another level, or of another space, becomes
     /// for both a place where no table is.
-    fn map_address(&self, frame: SlotRef, space: SlotRef, under: ObjId) -> (ObjId, u64) {
+    fn map_address(
+        &self,
+        frame: SlotRef,
+        space: SlotRef,
+        under: ObjId,
+        access: Access,
+    ) -> (ObjId, u64) {
         let view = |r: SlotRef| self.model.slot_view(r).ok().and_then(|v| v.cap);
         let bits = view(frame)
             .filter(|c| c.kind == Kind::Frame)
@@ -716,9 +770,17 @@ impl World {
                 };
                 // The first free run of entries, past the 64 KiB at the
                 // bottom that the kernel maps nothing in.
+                let born = self.model.obj_view(under).unwrap().born;
+                let made = self.model.slot_view(frame).map_or(0, |v| v.born);
+                if let Some(first) = self.place_of.get(&(made, under.0, born, access)) {
+                    return (under, address(*first));
+                }
                 let free = (0..512 / pages).map(|n| n * pages).find(|first| {
                     address(*first) >= lowest
-                        && (0..pages).all(|k| h.entry(self.kernel.mem(), first + k).unwrap() == 0)
+                        && (0..pages).all(|k| {
+                            h.entry(self.kernel.mem(), first + k).unwrap() == 0
+                                && !self.used.contains(&(under.0, born, first + k))
+                        })
                 });
                 if let Some(first) = free {
                     return (under, address(first));
@@ -782,6 +844,9 @@ impl World {
     fn apply(&mut self, op: &Op) -> Answer {
         if std::env::var_os("COLUMEN_SHOW_CALLS").is_some() {
             eprintln!("{op:?}");
+        }
+        if self.cored.is_some() {
+            return self.apply_cored(op);
         }
         let model_before = self.model.clone();
         let kernel_before = self.kernel.clone();
@@ -914,7 +979,7 @@ impl World {
                 )
             }
             Op::Map(frame, space, under, access, grant) => {
-                let (table, vaddr) = self.map_address(*frame, *space, *under);
+                let (table, vaddr) = self.map_address(*frame, *space, *under, *access);
                 let m = self
                     .model
                     .map_at(*frame, *space, Some(table), *access, *grant);
@@ -1351,6 +1416,8 @@ impl World {
         // For each device untyped object, the capabilities to all its
         // frames: the kernel counts them together, on the object.
         let mut device_caps: HashMap<u16, u32> = HashMap::new();
+        // The device untyped objects one of whose frames a record names.
+        let mut device_held: HashSet<u16> = HashSet::new();
         for id in 0..OBJS as u16 {
             let o = self.model.obj_view(ObjId(id)).unwrap();
             let Some(kind) = o.kind else {
@@ -1379,7 +1446,11 @@ impl World {
                     offset + (1u64 << bits) <= ph.watermark(mem).unwrap(),
                     "above the watermark: {ctx}"
                 );
-                assert!(o.caps > 0 && !o.sealed);
+                // Without a capability only while a record names it.
+                assert!((o.caps > 0 || o.held > 0) && !o.sealed);
+                if o.held > 0 {
+                    device_held.insert(parent);
+                }
                 assert!(o.executors == 0 && o.dma_writers == 0 && o.cpu_writers == 0);
                 *device_caps.entry(parent).or_default() += o.caps;
                 continue;
@@ -1408,6 +1479,12 @@ impl World {
             assert_eq!(h.born(mem).unwrap(), o.born, "born: {ctx}");
             assert_eq!(h.caps(mem).unwrap(), o.caps, "caps: {ctx}");
             assert_eq!(h.revokes(mem).unwrap(), o.revokes, "revokes: {ctx}");
+            // Held by a record or not: the kernel counts one hold for
+            // each record, the model one for each naming. A frame of
+            // device memory is held through its untyped object.
+            if !o.device {
+                assert_eq!(h.holds(mem).unwrap() > 0, o.held > 0, "held: {ctx}");
+            }
             if !o.device {
                 assert_eq!(h.children(mem).unwrap(), o.children, "children: {ctx}");
             }
@@ -1650,7 +1727,11 @@ impl World {
                             assert!(old.is_none(), "two tables at one index: {ctx}");
                         }
                     }
-                    assert_eq!(want.len(), tables as usize, "{ctx}");
+                    // A table with no capability is here only because a
+                    // record holds it: what it says no longer matters,
+                    // only that its memory is not used again.
+                    let dead = o.caps == 0;
+                    assert!(dead || want.len() == tables as usize, "{ctx}");
                     // And the entries of each mapping the model has
                     // recorded in this table: the pages of the frame in
                     // order, from the index the kernel's record names,
@@ -1696,7 +1777,7 @@ impl World {
                             assert!(old.is_none(), "two things at one index: {ctx}");
                         }
                     }
-                    for i in 0..columen_core::TABLE_ENTRIES {
+                    for i in (0..columen_core::TABLE_ENTRIES).filter(|_| !dead) {
                         assert_eq!(
                             (h.entry(mem, i).unwrap(), h.below(mem, i).unwrap()),
                             want.get(&i).copied().unwrap_or((0, 0)),
@@ -1716,9 +1797,11 @@ impl World {
                 caps,
                 "capabilities to the frames of device memory {id} after {after}"
             );
+            let held = device_held.contains(&id);
+            assert_eq!(h.holds(mem).unwrap() > 0, held, "held: device memory {id}");
             assert_eq!(
                 o.children == 0,
-                caps == 0,
+                caps == 0 && !held,
                 "device memory {id} after {after}"
             );
             assert_eq!(h.header_bytes(mem).unwrap(), 0);
@@ -2158,6 +2241,971 @@ impl World {
                 self.seen.revoking += 1;
             }
         }
+    }
+}
+
+// ---- the kernel on several cores, beside the joined model ----
+
+type J = Joined<OBJS, CN, CORES>;
+type CP = columen_core::Progress;
+type KernelSide = Box<dyn FnOnce(&mut K) -> Result<CP, Stop>>;
+
+/// A translation a processor or the IOMMU holds: what it read from a
+/// page table, and where.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Held {
+    /// The header of the address space or DMA domain.
+    space: u64,
+    vaddr: u64,
+    /// The entry as it was read.
+    entry: u64,
+    /// The header of the table it was read from.
+    table: u64,
+}
+
+/// A table pointer a processor or the IOMMU remembers: the table of
+/// the last level it reached, for an address space.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Pointer {
+    space: u64,
+    table: u64,
+    table_born: u64,
+    /// The address the table's first entry stands for, and how far
+    /// apart its entries are.
+    base: u64,
+    shift: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum DeviceCommand {
+    Pages(u64, u64, u8),
+    Domain(u64),
+}
+
+/// The hardware: what each processor and the IOMMU remember, and what
+/// the kernel told them.
+#[derive(Default, Debug)]
+struct Hw {
+    tlbs: [[Option<Held>; 2]; CORES],
+    iotlb: [Option<Held>; 2],
+    walks: [Option<Pointer>; CORES],
+    iowalk: Option<Pointer>,
+    /// Commands the IOMMU has not completed.
+    pending: Vec<DeviceCommand>,
+    interrupts: u64,
+    forgets: u64,
+    forgets_that_dropped: u64,
+    space_forgets: u64,
+    device_forgets: u64,
+}
+
+fn drop_pages(tlb: &mut [Option<Held>; 2], space: u64, vaddr: u64, bits: u8) -> bool {
+    let mut any = false;
+    for held in tlb.iter_mut() {
+        if held.is_some_and(|h| h.space == space && h.vaddr >> bits == vaddr >> bits) {
+            *held = None;
+            any = true;
+        }
+    }
+    any
+}
+
+fn drop_space(tlb: &mut [Option<Held>; 2], walk: &mut Option<Pointer>, space: u64) {
+    for held in tlb.iter_mut() {
+        if held.is_some_and(|h| h.space == space) {
+            *held = None;
+        }
+    }
+    if walk.is_some_and(|p| p.space == space) {
+        *walk = None;
+    }
+}
+
+fn load(tlb: &mut [Option<Held>; 2], h: Held) {
+    if tlb.iter().flatten().any(|held| *held == h) {
+        return;
+    }
+    tlb.rotate_left(1);
+    tlb[1] = Some(h);
+}
+
+impl Hardware for Hw {
+    fn interrupt(&mut self, cores: u64) {
+        assert!(cores != 0 && cores >> CORES == 0);
+        self.interrupts += 1;
+    }
+
+    fn forget(&mut self, core: u32, space: Header, vaddr: u64, bits: u8) {
+        self.forgets += 1;
+        if drop_pages(&mut self.tlbs[core as usize], space.at().raw(), vaddr, bits) {
+            self.forgets_that_dropped += 1;
+        }
+    }
+
+    fn forget_space(&mut self, core: u32, space: Header) {
+        self.space_forgets += 1;
+        let core = core as usize;
+        drop_space(
+            &mut self.tlbs[core],
+            &mut self.walks[core],
+            space.at().raw(),
+        );
+    }
+
+    fn device_forget(&mut self, domain: Header, vaddr: u64, bits: u8) {
+        self.device_forgets += 1;
+        self.pending
+            .push(DeviceCommand::Pages(domain.at().raw(), vaddr, bits));
+    }
+
+    fn device_forget_domain(&mut self, domain: Header) {
+        self.device_forgets += 1;
+        self.pending.push(DeviceCommand::Domain(domain.at().raw()));
+    }
+}
+
+/// What the run with cores saw.
+#[derive(Default, Debug)]
+struct CoreSeen {
+    calls: u64,
+    waited: u64,
+    busy: HashMap<&'static str, u64>,
+    loaded: u64,
+    faulted: u64,
+    loaded_by_pointer: u64,
+    device_loaded: u64,
+    served: u64,
+    iommu_served: u64,
+    retired: u64,
+    retired_preempted: u64,
+    still_waiting: u64,
+    /// The largest record.
+    largest: u8,
+    /// Records that asked the IOMMU.
+    asked_iommu: u64,
+    /// States with an object that has no capability and is kept only
+    /// because a record names it.
+    kept_by_record: u64,
+    /// Records posted for which this core's hardware was told nothing.
+    nothing_told: u64,
+}
+
+struct Cored {
+    joined: J,
+    hw: Hw,
+    seen: CoreSeen,
+    /// The core `apply` calls as.
+    core: usize,
+    log: Vec<String>,
+}
+
+impl Cored {
+    fn say(&mut self, line: String) {
+        if std::env::var_os("COLUMEN_SHOW_CALLS").is_some() {
+            eprintln!("{line}");
+        }
+        self.log.push(line);
+    }
+}
+
+/// What follows a call that was done, for the harness's own books.
+enum Note {
+    Nothing,
+    Made(SlotRef),
+    Domain(SlotRef),
+    Table(SlotRef, u64, u8),
+    Mapped(SlotRef),
+}
+
+fn outcome_name(o: JoinOutcome) -> Answer {
+    match o {
+        JoinOutcome::Done => Ok(true),
+        JoinOutcome::Preempted | JoinOutcome::Waiting => Ok(false),
+        JoinOutcome::Busy => Err("Busy"),
+        JoinOutcome::Refused(e) => Err(model_error_name(e)),
+        other => panic!("{other:?} from a call"),
+    }
+}
+
+impl World {
+    fn cored(&self) -> &Cored {
+        self.cored.as_deref().expect("a world with cores")
+    }
+
+    fn cored_mut(&mut self) -> &mut Cored {
+        self.cored.as_deref_mut().expect("a world with cores")
+    }
+
+    /// A slot whose capability names the object, to stand for it.
+    fn slot_naming(&self, obj: ObjId) -> Option<SlotRef> {
+        self.slots_where(|c| c.is_some_and(|c| c.obj == obj))
+            .into_iter()
+            .find(|r| self.model.cap(*r).is_ok_and(|c| c.is_some()))
+    }
+
+    /// The call as the joined model takes it and as the kernel does.
+    /// `None` for what a world with cores does not do.
+    fn prepare(&self, op: &Op) -> Option<(KernelCall, KernelSide, Note)> {
+        let done = |r: Result<(), Stop>| r.map(|()| CP::Done);
+        Some(match op.clone() {
+            Op::Retype {
+                untyped,
+                kind,
+                bits,
+                dsts,
+            } => {
+                let [dst] = dsts[..] else { return None };
+                let (model_bits, kernel_bits) = match kind {
+                    Kind::CNode if bits == 0 => (0, SLOT_COUNT_BITS),
+                    Kind::CNode => (bits, 0),
+                    _ => (bits, bits),
+                };
+                let (u, d) = (self.name(untyped), self.name(dst));
+                (
+                    KernelCall::Retype {
+                        untyped,
+                        kind,
+                        size_bits: model_bits,
+                        dst,
+                    },
+                    Box::new(move |k: &mut K| done(k.retype(u, kind_of(kind), kernel_bits, &[d]))),
+                    Note::Made(dst),
+                )
+            }
+            Op::Copy(src, dst, mask) => {
+                let (s, d) = (self.name(src), self.name(dst));
+                (
+                    KernelCall::Copy { src, dst, mask },
+                    Box::new(move |k: &mut K| done(k.copy(s, d, rights(mask)))),
+                    Note::Nothing,
+                )
+            }
+            Op::CopyOwner(src, dst, mask) => {
+                let (s, d) = (self.name(src), self.name(dst));
+                (
+                    KernelCall::CopyOwner { src, dst, mask },
+                    Box::new(move |k: &mut K| done(k.copy_owner(s, d, rights(mask)))),
+                    Note::Nothing,
+                )
+            }
+            Op::Move(src, dst) => {
+                let (s, d) = (self.name(src), self.name(dst));
+                (
+                    KernelCall::Move { src, dst },
+                    Box::new(move |k: &mut K| done(k.move_cap(s, d))),
+                    Note::Nothing,
+                )
+            }
+            Op::Delete(slot, budget) => {
+                let s = self.name(slot);
+                (
+                    KernelCall::Delete { slot, budget },
+                    Box::new(move |k: &mut K| k.delete(s, budget)),
+                    Note::Nothing,
+                )
+            }
+            Op::Revoke(slot, budget) => {
+                let s = self.name(slot);
+                (
+                    KernelCall::Revoke { slot, budget },
+                    Box::new(move |k: &mut K| k.revoke(s, budget)),
+                    Note::Nothing,
+                )
+            }
+            Op::MapTable(table, space, at) => {
+                let (vaddr, level, index) = self.table_address(space, at);
+                let call = match at {
+                    TableAt::Top => KernelCall::MapTable { table, space },
+                    TableAt::Lower => KernelCall::MapLowerTable { table, space },
+                    TableAt::Under(t) => KernelCall::MapTableUnder {
+                        table,
+                        space,
+                        under: self.slot_naming(t)?,
+                    },
+                };
+                let (t, s) = (self.name(table), self.name(space));
+                (
+                    call,
+                    Box::new(move |k: &mut K| done(k.map_table(t, s, vaddr, level))),
+                    Note::Table(table, index, level),
+                )
+            }
+            Op::UnmapTable(table) => {
+                let t = self.name(table);
+                (
+                    KernelCall::UnmapTable { table },
+                    Box::new(move |k: &mut K| done(k.unmap_table(t))),
+                    Note::Nothing,
+                )
+            }
+            Op::Map(frame, space, under, access, grant) => {
+                let (table, vaddr) = self.map_address(frame, space, under, access);
+                let kernel_access = match access {
+                    Access::Read => columen_abi::Access::Read,
+                    Access::Write => columen_abi::Access::Write,
+                    Access::Exec => columen_abi::Access::Exec,
+                };
+                let (f, s, g) = (
+                    self.name(frame),
+                    self.name(space),
+                    grant.map(|g| self.name(g)),
+                );
+                (
+                    KernelCall::MapIn {
+                        frame,
+                        space,
+                        under: self.slot_naming(table)?,
+                        access,
+                        grant,
+                    },
+                    Box::new(move |k: &mut K| done(k.map(f, s, vaddr, kernel_access, g))),
+                    Note::Mapped(frame),
+                )
+            }
+            Op::Endorse(frame, grant, dst) => {
+                let (f, g, d) = (self.name(frame), self.name(grant), self.name(dst));
+                (
+                    KernelCall::Endorse { frame, grant, dst },
+                    Box::new(move |k: &mut K| done(k.endorse(f, g, d))),
+                    Note::Nothing,
+                )
+            }
+            Op::MakeDomain(untyped, control, dst) => {
+                let (u, c, d) = (self.name(untyped), self.name(control), self.name(dst));
+                (
+                    KernelCall::MakeDomain {
+                        untyped,
+                        control,
+                        dst,
+                    },
+                    Box::new(move |k: &mut K| done(k.make_dma_domain(u, c, d))),
+                    Note::Domain(dst),
+                )
+            }
+            Op::Bind(grant, space, dst) => {
+                let (g, s, d) = (self.name(grant), self.name(space), self.name(dst));
+                (
+                    KernelCall::Bind { grant, space, dst },
+                    Box::new(move |k: &mut K| done(k.bind_grant(g, s, d))),
+                    Note::Nothing,
+                )
+            }
+            Op::Unmap(frame) => {
+                let f = self.name(frame);
+                (
+                    KernelCall::Unmap { frame },
+                    Box::new(move |k: &mut K| done(k.unmap(f))),
+                    Note::Nothing,
+                )
+            }
+            Op::Seal(frame) => {
+                let f = self.name(frame);
+                (
+                    KernelCall::Seal { frame },
+                    Box::new(move |k: &mut K| done(k.seal(f))),
+                    Note::Nothing,
+                )
+            }
+            _ => return None,
+        })
+    }
+
+    /// One call by one core, in both. `None` if the core is waiting in
+    /// the kernel (it makes no call) or the world does not do the call.
+    fn call_on(&mut self, core: usize, op: &Op) -> Option<JoinOutcome> {
+        if self.cored().joined.is_waiting(core) {
+            return None;
+        }
+        let (call, kernel_side, note) = self.prepare(op)?;
+        let kernel_before = self.kernel.clone();
+        let forgets_before = {
+            let hw = &self.cored().hw;
+            hw.forgets + hw.space_forgets + hw.device_forgets
+        };
+        let cored = self.cored.as_deref_mut().unwrap();
+        cored.say(format!("core {core}: {op:?}"));
+        let m = match cored.joined.step(JoinStep::Call { core, call }) {
+            Ok(outcome) => outcome,
+            Err(e) => panic!("the joined model: {e:?} on {op:?}"),
+        };
+        let k = self.kernel.run(core as u32, &mut cored.hw, kernel_side);
+        let k_answer: Result<JoinOutcome, &'static str> = match k {
+            Ok(Ran::Done) => Ok(JoinOutcome::Done),
+            Ok(Ran::Preempted) => Ok(JoinOutcome::Preempted),
+            Ok(Ran::Waiting) => Ok(JoinOutcome::Waiting),
+            Err(Stop::Refused(e)) => Err(error_name(e)),
+            Err(Stop::Fault(f)) => panic!("the kernel stopped on {op:?} by core {core}: {f:?}"),
+        };
+        let m_answer: Result<JoinOutcome, &'static str> = match m {
+            JoinOutcome::Busy => Err("Busy"),
+            JoinOutcome::Refused(e) => Err(model_error_name(e)),
+            other => Ok(other),
+        };
+        assert_eq!(
+            m_answer, k_answer,
+            "model and kernel answer differently to {op:?} by core {core}"
+        );
+        cored.say(format!("  {m:?}"));
+        cored.seen.calls += 1;
+        match m {
+            JoinOutcome::Waiting => {
+                cored.seen.waited += 1;
+                let hw = &cored.hw;
+                if hw.forgets + hw.space_forgets + hw.device_forgets == forgets_before {
+                    cored.seen.nothing_told += 1;
+                }
+            }
+            JoinOutcome::Busy => {
+                let kind = match op {
+                    Op::Seal(..) => "Seal",
+                    Op::Map(..) => "Map",
+                    Op::MapTable(..) => "MapTable",
+                    Op::Retype { .. } | Op::MakeDomain(..) => "Retype",
+                    other => panic!("Busy from {other:?}"),
+                };
+                *cored.seen.busy.entry(kind).or_default() += 1;
+            }
+            _ => {}
+        }
+        if m_answer.is_err() {
+            assert!(
+                self.kernel == kernel_before,
+                "the kernel's memory changed on a refused {op:?}"
+            );
+        }
+        self.model = self.cored().joined.caps().clone();
+        if matches!(m, JoinOutcome::Done) {
+            match note {
+                Note::Nothing => {}
+                Note::Made(d) => self.note_made(d),
+                Note::Domain(d) => {
+                    let obj = self.model.slot_view(d).unwrap().cap.unwrap().obj;
+                    let h = self.kernel.cap(self.slot_at(d)).unwrap().unwrap().object;
+                    self.old_headers.remove(&h.at().raw());
+                    assert!(self.headers.insert(obj.0, h).is_none());
+                }
+                Note::Table(table, index, level) => {
+                    let Op::MapTable(_, space, _) = op else {
+                        unreachable!()
+                    };
+                    let obj = self.model.slot_view(table).unwrap().cap.unwrap().obj;
+                    self.index_of.insert(obj.0, index);
+                    let dma =
+                        self.model.slot_view(*space).unwrap().cap.unwrap().kind == Kind::DmaDomain;
+                    self.form_of.insert(obj.0, (dma, level));
+                }
+                Note::Mapped(frame) => {
+                    let v = self.model.slot_view(frame).unwrap();
+                    let (m, born) = (v.mapping.unwrap(), v.mapping_born.unwrap().1);
+                    let bits = self.model.obj_view(v.cap.unwrap().obj).unwrap().bits;
+                    let pages = if bits == 21 { 1 } else { 1u64 << (bits - 12) };
+                    let record = self
+                        .slot_at(frame)
+                        .mapping(self.kernel.mem())
+                        .unwrap()
+                        .unwrap();
+                    let again = self
+                        .place_of
+                        .insert((v.born, m.table.0, born, m.access), record.index)
+                        .is_some_and(|old| old == record.index);
+                    for k in 0..pages {
+                        assert!(
+                            self.used.insert((m.table.0, born, record.index + k)) != again,
+                            "an address used twice"
+                        );
+                    }
+                }
+            }
+        }
+        self.history.push(op.clone());
+        self.after_step(&format!("{op:?} by core {core}"));
+        Some(m)
+    }
+
+    /// The checks after every step of a world with cores.
+    fn after_step(&mut self, what: &str) {
+        if let Err(broken) = self.cored().joined.check() {
+            self.dump();
+            panic!("the joined model's invariants broke after {what}: {broken:?}");
+        }
+        self.model = self.cored().joined.caps().clone();
+        self.compare_cores(what);
+        self.compare(what);
+    }
+
+    /// The entry the hardware reads for a translation of the model's.
+    fn entry_for(&self, t: &columen_model::Translation) -> u64 {
+        let mem = self.kernel.mem();
+        let (fh, place) = self.object_of(t.frame);
+        let body = fh.body(mem).unwrap().raw() + place.map_or(0, |p| p.offset);
+        let mut flags = match (t.dma, t.access) {
+            (false, Access::Read) => (1u64 << 63) | 5,
+            (false, Access::Write) => (1u64 << 63) | 7,
+            (false, Access::Exec) => 5,
+            (true, Access::Read) => (1 << 61) | 1,
+            (true, Access::Write) => (3 << 61) | 1,
+            (true, Access::Exec) => panic!("a device runs nothing"),
+        };
+        if t.uncached {
+            flags |= 0x18;
+        }
+        if self.model.obj_view(t.frame).unwrap().bits == 21 && !t.dma {
+            flags |= 0x80;
+        }
+        body | flags
+    }
+
+    /// What the processors, the IOMMU and the kernel's records hold,
+    /// against the joined model.
+    fn compare_cores(&mut self, after: &str) {
+        let cored = self.cored();
+        let (j, hw) = (&cored.joined, &cored.hw);
+        let same = |t: Option<columen_model::Translation>, h: Option<Held>, ctx: &str| {
+            match (t, h) {
+                (None, None) => {}
+                (Some(t), Some(h)) => {
+                    // The first page of the frame, or any other.
+                    let entry = self.entry_for(&t);
+                    assert_eq!(
+                        (h.space, h.table, h.entry),
+                        (
+                            self.headers[&t.space.0].at().raw(),
+                            self.headers[&t.table().0].at().raw(),
+                            entry
+                        ),
+                        "{ctx}: {t:?} against {h:?}"
+                    );
+                }
+                (t, h) => panic!("{ctx}: the model holds {t:?}, the hardware {h:?}"),
+            }
+        };
+        let pointer = |m: Option<(ObjId, ObjId)>, p: Option<Pointer>, ctx: &str| {
+            assert_eq!(
+                m.map(|(s, t)| (self.headers[&s.0].at().raw(), self.headers[&t.0].at().raw())),
+                p.map(|p| (p.space, p.table)),
+                "{ctx}"
+            );
+        };
+        let mut largest = 0;
+        let mut asked = 0;
+        for core in 0..CORES {
+            let ctx = format!("core {core} after {after}");
+            for (t, h) in j.tlb(core).into_iter().zip(hw.tlbs[core]) {
+                same(t, h, &ctx);
+            }
+            pointer(j.walk(Some(core)), hw.walks[core], &ctx);
+            let r = self.kernel.record(core as u32).unwrap();
+            assert_eq!(r.posted, j.is_waiting(core), "record: {ctx}");
+            // Entry by entry: the same objects, named as the same
+            // things. A frame of device memory is named by its region.
+            let mut kernel_names: HashMap<columen_core::Named, usize> = HashMap::new();
+            for i in 0..r.entries {
+                *kernel_names
+                    .entry(self.kernel.record_entry(core as u32, i).unwrap())
+                    .or_default() += 1;
+            }
+            let mut model_names: HashMap<columen_core::Named, usize> = HashMap::new();
+            for id in 0..OBJS as u16 {
+                let (space, table, live, dead) = j.record_names(core, ObjId(id));
+                if !(space || table || live + dead > 0) {
+                    continue;
+                }
+                let of = self.object_of(ObjId(id)).0.at().raw();
+                if space {
+                    model_names.insert(columen_core::Named::Space(of), 1);
+                }
+                if table {
+                    model_names.insert(columen_core::Named::Table(of), 1);
+                }
+                for (placed, n) in [(true, live), (false, dead)] {
+                    if n > 0 {
+                        *model_names
+                            .entry(columen_core::Named::Mapping { of, placed })
+                            .or_default() += n;
+                    }
+                }
+            }
+            assert_eq!(kernel_names, model_names, "what the record names: {ctx}");
+            assert_eq!(
+                usize::from(r.entries),
+                j.record_weight(core).unwrap_or(0),
+                "how much the record names: {ctx}"
+            );
+            for party in 0..CORES {
+                assert_eq!(
+                    r.waiting >> party & 1 == 1,
+                    j.waits_for(core, Some(party)),
+                    "core {party} answered: {ctx}"
+                );
+            }
+            assert_eq!(r.waiting >> CORES << CORES, r.waiting & (1 << 63), "{ctx}");
+            assert_eq!(
+                r.waiting >> 63 == 1,
+                j.waits_for(core, None),
+                "IOMMU: {ctx}"
+            );
+            largest = largest.max(r.entries);
+            asked += r.waiting >> 63;
+        }
+        let ctx = format!("the IOMMU after {after}");
+        for (t, h) in j.device_tlb().into_iter().zip(hw.iotlb) {
+            same(t, h, &ctx);
+        }
+        pointer(j.walk(None), hw.iowalk, &ctx);
+        assert!(
+            self.kernel.most_in_a_step() <= u64::from(columen_core::STEP_MOST),
+            "one step named {} things after {after}",
+            self.kernel.most_in_a_step()
+        );
+        let kept = (0..OBJS as u16)
+            .filter(|id| {
+                let o = self.model.obj_view(ObjId(*id)).unwrap();
+                o.kind.is_some() && o.caps == 0 && o.held > 0
+            })
+            .count() as u64;
+        let seen = &mut self.cored_mut().seen;
+        seen.largest = seen.largest.max(largest);
+        seen.asked_iommu += asked;
+        seen.kept_by_record += kept;
+    }
+
+    /// The kernel's header at an address, if the model still has the
+    /// object and it is the one born then.
+    fn header_at(&self, raw: u64, born: u64) -> Option<Header> {
+        let mem = self.kernel.mem();
+        self.headers
+            .values()
+            .copied()
+            .find(|h| h.at().raw() == raw && h.born(mem).unwrap() == born)
+    }
+
+    /// The kernel's record of the mapping made through the capability
+    /// in the slot, if it is a slot of a CNode and there is one.
+    fn record_in(&self, slot: SlotRef) -> Option<columen_core::MapRecord> {
+        let cnode = self.model.obj_view(slot.cnode).ok()?;
+        if cnode.kind != Some(Kind::CNode) || usize::from(slot.index) >= CN {
+            return None;
+        }
+        self.slot_at(slot).mapping(self.kernel.mem()).unwrap()
+    }
+
+    /// What the hardware finds when it looks for the mapping made
+    /// through the capability in the slot: by the kernel's own records
+    /// the address, and then by the entries, from the top table of the
+    /// address space down, the translation.
+    fn walk_to(&self, slot: SlotRef, device: bool) -> Option<(Held, Pointer)> {
+        let mem = self.kernel.mem();
+        let r = self.record_in(slot)?;
+        if r.dma != device {
+            return None;
+        }
+        // The address the entry stands for.
+        let leaf = self.header_at(r.table, r.table_born)?;
+        let place = leaf.place(mem).unwrap()?;
+        let shift = 39 - 9 * (u32::from(place.level) - 1);
+        let mut base = 0;
+        let mut at = place;
+        while at.level > 1 {
+            base |= at.index << (39 - 9 * (u32::from(at.level) - 2));
+            at = self
+                .header_at(at.above, at.above_born)?
+                .place(mem)
+                .unwrap()?;
+        }
+        let vaddr = base | r.index << shift;
+        // The walk a processor makes.
+        let space = self.header_at(r.space, r.space_born)?;
+        let tables: HashMap<u64, Header> = self
+            .headers
+            .values()
+            .filter(|h| h.kind(mem).unwrap() == ObjectType::PageTable)
+            .map(|h| (h.body(mem).unwrap().raw(), *h))
+            .collect();
+        let mut table = space.top(mem, KEYS).unwrap()?;
+        for level in 1..=4u32 {
+            let index = vaddr >> (39 - 9 * (level - 1)) & 511;
+            let entry = table.entry(mem, index).unwrap();
+            if entry == 0 {
+                return None;
+            }
+            let last = if device {
+                entry >> 9 & 7 == 0
+            } else {
+                level == 4 || entry & 0x80 != 0
+            };
+            if last {
+                assert_eq!(
+                    (table.at().raw(), index),
+                    (r.table, r.index),
+                    "the walk to {slot:?} ends elsewhere"
+                );
+                return Some((
+                    Held {
+                        space: r.space,
+                        vaddr,
+                        entry,
+                        table: r.table,
+                    },
+                    Pointer {
+                        space: r.space,
+                        table: r.table,
+                        table_born: r.table_born,
+                        base,
+                        shift,
+                    },
+                ));
+            }
+            table = *tables
+                .get(&(entry & 0x000f_ffff_ffff_f000))
+                .unwrap_or_else(|| panic!("an entry leads to no table on the way to {slot:?}"));
+        }
+        panic!("a walk of more than four levels to {slot:?}");
+    }
+
+    /// A processor in user mode reaches for the mapping made through
+    /// the capability in the slot. Whether it got it; `None` if the
+    /// core is in the kernel.
+    fn touch(&mut self, core: usize, slot: SlotRef) -> Option<bool> {
+        let found = self.walk_to(slot, false);
+        let cored = self.cored.as_deref_mut().unwrap();
+        let m = match cored.joined.step(JoinStep::Touch { core, slot }) {
+            Err(JoinError::NotEnabled) => return None,
+            Ok(JoinOutcome::Loaded) => true,
+            Ok(JoinOutcome::Fault) => false,
+            other => panic!("{other:?} from a touch"),
+        };
+        cored.say(format!("core {core} touches {slot:?}: {m}"));
+        assert_eq!(m, found.is_some(), "core {core} touches {slot:?}");
+        if let Some((held, pointer)) = found {
+            cored.hw.walks[core] = Some(pointer);
+            load(&mut cored.hw.tlbs[core], held);
+            cored.seen.loaded += 1;
+        } else {
+            cored.seen.faulted += 1;
+        }
+        self.after_touch(&format!("core {core} touched {slot:?}"));
+        Some(m)
+    }
+
+    /// A device reaches for the device mapping made through the
+    /// capability in the slot.
+    fn device_touch(&mut self, slot: SlotRef) -> bool {
+        let found = self.walk_to(slot, true);
+        let cored = self.cored.as_deref_mut().unwrap();
+        let m = match cored.joined.step(JoinStep::DeviceTouch { slot }) {
+            Ok(JoinOutcome::Loaded) => true,
+            Ok(JoinOutcome::Fault) => false,
+            other => panic!("{other:?} from a device's touch"),
+        };
+        cored.say(format!("a device touches {slot:?}: {m}"));
+        assert_eq!(m, found.is_some(), "a device touches {slot:?}");
+        if let Some((held, pointer)) = found {
+            cored.hw.iowalk = Some(pointer);
+            load(&mut cored.hw.iotlb, held);
+            cored.seen.device_loaded += 1;
+        }
+        self.after_touch(&format!("a device touched {slot:?}"));
+        m
+    }
+
+    /// A processor (or with none named the IOMMU) reads the entry of
+    /// the mapping through the table pointer it remembers, without a
+    /// walk from the top.
+    fn cached_touch(&mut self, core: Option<usize>, slot: SlotRef) -> Option<bool> {
+        let mem = self.kernel.mem();
+        let hw = &self.cored().hw;
+        let pointer = match core {
+            Some(c) => hw.walks[c],
+            None => hw.iowalk,
+        };
+        let record = self.record_in(slot);
+        let found = match (pointer, record) {
+            (Some(p), Some(r))
+                if (r.table, r.table_born) == (p.table, p.table_born)
+                    && r.dma == core.is_none() =>
+            {
+                // The table's memory, whatever the kernel thinks of
+                // the table now.
+                let table = self
+                    .header_at(p.table, p.table_born)
+                    .unwrap_or_else(|| panic!("a remembered pointer to a table that is gone"));
+                let entry = table.entry(mem, r.index).unwrap();
+                assert!(entry != 0, "a recorded mapping with no entry");
+                Some(Held {
+                    space: p.space,
+                    vaddr: p.base | r.index << p.shift,
+                    entry,
+                    table: p.table,
+                })
+            }
+            _ => None,
+        };
+        let cored = self.cored.as_deref_mut().unwrap();
+        let m = match cored.joined.step(JoinStep::CachedTouch { core, slot }) {
+            Err(JoinError::NotEnabled) => return None,
+            Ok(JoinOutcome::Loaded) => true,
+            Ok(JoinOutcome::Fault) => false,
+            other => panic!("{other:?} from a touch"),
+        };
+        cored.say(format!("{core:?} reads {slot:?} by its pointer: {m}"));
+        assert_eq!(m, found.is_some(), "{core:?} reads {slot:?} by its pointer");
+        if let Some(held) = found {
+            match core {
+                Some(c) => load(&mut cored.hw.tlbs[c], held),
+                None => load(&mut cored.hw.iotlb, held),
+            }
+            cored.seen.loaded_by_pointer += 1;
+        }
+        self.after_touch(&format!("{core:?} read {slot:?} by its pointer"));
+        Some(m)
+    }
+
+    fn after_touch(&mut self, what: &str) {
+        if let Err(broken) = self.cored().joined.check() {
+            self.dump();
+            panic!("the joined model's invariants broke after {what}: {broken:?}");
+        }
+        self.compare_cores(what);
+    }
+
+    /// A core answers the records that wait for it. Whether any did.
+    fn serve(&mut self, core: usize) -> bool {
+        let cored = self.cored.as_deref_mut().unwrap();
+        let m = match cored.joined.step(JoinStep::Serve { core }) {
+            Ok(JoinOutcome::Stepped) => true,
+            Err(JoinError::NotEnabled) => false,
+            other => panic!("{other:?} from a serve"),
+        };
+        let k = self.kernel.serve(core as u32, &mut cored.hw).unwrap();
+        cored.say(format!("core {core} serves: {m}"));
+        assert_eq!(m, k, "core {core} serves");
+        cored.seen.served += u64::from(m);
+        self.after_step(&format!("core {core} served"));
+        m
+    }
+
+    /// The IOMMU completes what it was told. Whether any record waited.
+    fn iommu_serve(&mut self) -> bool {
+        let cored = self.cored.as_deref_mut().unwrap();
+        let m = match cored.joined.step(JoinStep::IommuServe) {
+            Ok(JoinOutcome::Stepped) => true,
+            Err(JoinError::NotEnabled) => false,
+            other => panic!("{other:?} from the IOMMU"),
+        };
+        let hw = &mut cored.hw;
+        for command in std::mem::take(&mut hw.pending) {
+            match command {
+                DeviceCommand::Pages(domain, vaddr, bits) => {
+                    drop_pages(&mut hw.iotlb, domain, vaddr, bits);
+                }
+                DeviceCommand::Domain(domain) => drop_space(&mut hw.iotlb, &mut hw.iowalk, domain),
+            }
+        }
+        let k = self.kernel.iommu_answered().unwrap();
+        cored.say(format!("the IOMMU serves: {m}"));
+        assert_eq!(m, k, "the IOMMU serves");
+        cored.seen.iommu_served += u64::from(m);
+        self.after_step("the IOMMU served");
+        m
+    }
+
+    /// A core that waits looks again: it answers the others, and if
+    /// all have answered it, its call returns. `None` if it does not
+    /// wait; `Some(Waiting)` if it must go on waiting.
+    fn retire(&mut self, core: usize) -> Option<JoinOutcome> {
+        if !self.cored().joined.is_waiting(core) {
+            return None;
+        }
+        let cored = self.cored.as_deref_mut().unwrap();
+        match cored.joined.step(JoinStep::Serve { core }) {
+            Ok(JoinOutcome::Stepped) | Err(JoinError::NotEnabled) => {}
+            other => panic!("{other:?} from a serve"),
+        }
+        let m = match cored.joined.step(JoinStep::Resume { core }) {
+            Ok(o @ (JoinOutcome::Done | JoinOutcome::Preempted)) => o,
+            Err(JoinError::NotEnabled) => JoinOutcome::Waiting,
+            other => panic!("{other:?} from a resume"),
+        };
+        let k = match self.kernel.retire(core as u32, &mut cored.hw).unwrap() {
+            Ran::Done => JoinOutcome::Done,
+            Ran::Preempted => JoinOutcome::Preempted,
+            Ran::Waiting => JoinOutcome::Waiting,
+        };
+        cored.say(format!("core {core} looks again: {m:?}"));
+        assert_eq!(m, k, "core {core} looks again");
+        match m {
+            JoinOutcome::Done => cored.seen.retired += 1,
+            JoinOutcome::Preempted => cored.seen.retired_preempted += 1,
+            _ => cored.seen.still_waiting += 1,
+        }
+        self.after_step(&format!("core {core} looked again"));
+        Some(m)
+    }
+
+    /// Every party answers every record, and every core that waited
+    /// returns from its call.
+    fn settle(&mut self) {
+        for core in 0..CORES {
+            self.serve(core);
+        }
+        self.iommu_serve();
+        for core in 0..CORES {
+            if let Some(o) = self.retire(core) {
+                assert!(
+                    o != JoinOutcome::Waiting,
+                    "core {core} waits with all answered"
+                );
+            }
+        }
+        assert!(self.cored().joined.is_quiescent());
+    }
+
+    /// `apply` in a world with cores: the call by the world's current
+    /// core, and if it has to wait, everyone answers at once. A call
+    /// that makes several objects is made once for each.
+    fn apply_cored(&mut self, op: &Op) -> Answer {
+        if let Op::Retype {
+            untyped,
+            kind,
+            bits,
+            dsts,
+        } = op
+        {
+            if dsts.len() != 1 {
+                for d in dsts {
+                    let one = Op::Retype {
+                        untyped: *untyped,
+                        kind: *kind,
+                        bits: *bits,
+                        dsts: vec![*d],
+                    };
+                    let answer = self.apply_cored(&one);
+                    if answer != Ok(true) {
+                        return answer;
+                    }
+                }
+                return Ok(true);
+            }
+        }
+        let core = self.cored().core;
+        let outcome = self
+            .call_on(core, op)
+            .unwrap_or_else(|| panic!("core {core} cannot make the call {op:?}"));
+        if outcome != JoinOutcome::Waiting {
+            return outcome_name(outcome);
+        }
+        self.settle_one(core)
+    }
+
+    /// Everyone answers the record of `core`, which then returns.
+    fn settle_one(&mut self, core: usize) -> Answer {
+        for other in 0..CORES {
+            self.serve(other);
+        }
+        self.iommu_serve();
+        let outcome = self.retire(core).unwrap();
+        assert!(outcome != JoinOutcome::Waiting);
+        outcome_name(outcome)
     }
 }
 
@@ -3305,7 +4353,10 @@ fn page_tables_go_in_and_come_out_alike_in_both() {
 /// address space, in three CNodes. Returns the second and third CNode.
 fn grant_world() -> (Box<World>, ObjId, ObjId) {
     // Boxed: a world is large, and these worlds are built in steps.
-    let mut w = Box::new(World::boot_full());
+    grant_world_in(Box::new(World::boot_full()))
+}
+
+fn grant_world_in(mut w: Box<World>) -> (Box<World>, ObjId, ObjId) {
     let make = |w: &mut World, kind, bits, dsts: Vec<SlotRef>| {
         w.apply(&Op::Retype {
             untyped: S::BOOT_UNTYPED_SLOT,
@@ -3567,7 +4618,11 @@ fn a_ticket_does_not_outlive_its_frame_into_the_next_one() {
 /// `grant_world` with a DMA domain in the third CNode and a fourth
 /// CNode holding the domain's four levels of tables, installed.
 fn dma_world() -> (Box<World>, ObjId, ObjId, ObjId) {
-    let (mut w, second, third) = grant_world();
+    dma_world_in(Box::new(World::boot_full()))
+}
+
+fn dma_world_in(w: Box<World>) -> (Box<World>, ObjId, ObjId, ObjId) {
+    let (mut w, second, third) = grant_world_in(w);
     let at = |cnode, index| SlotRef { cnode, index };
     let domain = at(third, 2);
     w.apply(&Op::MakeDomain(
@@ -4353,7 +5408,10 @@ fn a_thread_may_take_a_root_that_only_its_own_revoke_stops() {
 /// three frames made from the device untyped object, one of them two
 /// pages. Returns the two CNodes made.
 fn device_world() -> (Box<World>, ObjId, ObjId) {
-    let mut w = Box::new(World::boot_device());
+    device_world_in(Box::new(World::boot_device()))
+}
+
+fn device_world_in(mut w: Box<World>) -> (Box<World>, ObjId, ObjId) {
     let make = |w: &mut World, untyped, kind, bits, dsts: Vec<SlotRef>| {
         w.apply(&Op::Retype {
             untyped,
@@ -5622,4 +6680,494 @@ fn an_answer_the_caller_cannot_take_is_the_callers_loss() {
         assert!(w.model.slot_view(at(b, 5)).unwrap().cap.is_none());
         assert_eq!(w.apply(&Op::Reply(at(b, 1), vec![])), Err("ReplyUsed"));
     }
+}
+
+/// A call a world with cores makes: one object at a time, no badges,
+/// no calls by address.
+fn core_op(w: &World, rng: &mut Rng) -> Op {
+    let device = w
+        .model
+        .slot_view(S::device_untyped_slot())
+        .ok()
+        .and_then(|v| v.cap)
+        .is_some_and(|c| w.model.is_device(c.obj));
+    loop {
+        let op = if device && rng.chance(35) {
+            device_op(w, rng)
+        } else {
+            plain_op(w, rng)
+        };
+        match op {
+            Op::Retype {
+                untyped,
+                kind,
+                bits,
+                mut dsts,
+            } => {
+                dsts.truncate(1);
+                if dsts.is_empty() {
+                    continue;
+                }
+                return Op::Retype {
+                    untyped,
+                    kind,
+                    bits,
+                    dsts,
+                };
+            }
+            Op::Mint(..) | Op::At(..) => continue,
+            // What takes mappings away, more often than not with a
+            // budget that the record's room cuts short.
+            Op::Delete(s, _) if rng.chance(50) => return Op::Delete(s, 40),
+            Op::Revoke(s, _) if rng.chance(50) => return Op::Revoke(s, 40),
+            other => return other,
+        }
+    }
+}
+
+/// One thing that happens in a world with cores.
+fn core_step(w: &mut World, rng: &mut Rng) {
+    let core = rng.below(CORES);
+    let mapped: Vec<SlotRef> = w.mappings().into_iter().map(|(slot, ..)| slot).collect();
+    let slot = |w: &World, rng: &mut Rng| match rng.pick(&mapped) {
+        Some(s) if rng.chance(90) => s,
+        _ => any_slot(w, rng),
+    };
+    match rng.below(100) {
+        0..=49 => {
+            if w.cored().joined.is_waiting(core) {
+                // In the kernel: it looks again, as a waiting core does.
+                w.retire(core);
+            } else {
+                let op = core_op(w, rng);
+                w.call_on(core, &op);
+            }
+        }
+        50..=64 => {
+            let s = slot(w, rng);
+            w.touch(core, s);
+        }
+        65..=72 => {
+            let s = slot(w, rng);
+            let by = (!rng.chance(25)).then_some(core);
+            w.cached_touch(by, s);
+        }
+        73..=78 => {
+            let s = slot(w, rng);
+            w.device_touch(s);
+        }
+        79..=88 => {
+            w.serve(core);
+        }
+        89..=92 => {
+            w.iommu_serve();
+        }
+        93..=98 => {
+            w.retire(core);
+        }
+        _ => w.settle(),
+    }
+}
+
+/// The kernel run by three cores beside the joined model: calls that
+/// take mappings, tables and address spaces away write records; the
+/// processors and the IOMMU hold translations read from the kernel's
+/// real tables and forget exactly what the kernel tells them; the
+/// records, the holds and every answer are the model's at each step.
+#[test]
+fn three_cores_remove_wait_and_answer_alike_in_both() {
+    const PER_WORLD: u64 = 300;
+    let worlds = steps() / 8 / PER_WORLD;
+    let mut total = CoreSeen::default();
+    let (mut interrupts, mut forgets, mut dropped, mut spaces, mut devices) = (0, 0, 0, 0, 0);
+    // One world alone, to look at a failure.
+    let only: Option<u64> = std::env::var("COLUMEN_WORLD")
+        .ok()
+        .and_then(|s| s.parse().ok());
+    for seed in (1..=worlds).filter(|s| only.is_none_or(|o| o == *s)) {
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        if std::env::var_os("COLUMEN_SHOW_CALLS").is_some() {
+            eprintln!("world {seed}");
+        }
+        let mut w = match seed % 3 {
+            0 => grant_world_in(Box::new(World::boot_cores(false))).0,
+            1 => dma_world_in(Box::new(World::boot_cores(false))).0,
+            _ => device_world_in(Box::new(World::boot_cores(true))).0,
+        };
+        for _ in 0..PER_WORLD {
+            // A world whose last CNode is gone has nothing to call with.
+            if w.cnodes().is_empty() {
+                break;
+            }
+            core_step(&mut w, &mut rng);
+        }
+        w.settle();
+        for id in 0..OBJS as u16 {
+            assert_eq!(w.model.obj_view(ObjId(id)).unwrap().held, 0);
+        }
+        let c = w.cored();
+        let s = &c.seen;
+        total.calls += s.calls;
+        total.waited += s.waited;
+        for (name, n) in &s.busy {
+            *total.busy.entry(name).or_default() += n;
+        }
+        total.loaded += s.loaded;
+        total.faulted += s.faulted;
+        total.loaded_by_pointer += s.loaded_by_pointer;
+        total.device_loaded += s.device_loaded;
+        total.served += s.served;
+        total.iommu_served += s.iommu_served;
+        total.retired += s.retired;
+        total.retired_preempted += s.retired_preempted;
+        total.still_waiting += s.still_waiting;
+        total.largest = total.largest.max(s.largest);
+        total.asked_iommu += s.asked_iommu;
+        total.kept_by_record += s.kept_by_record;
+        total.nothing_told += s.nothing_told;
+        interrupts += c.hw.interrupts;
+        forgets += c.hw.forgets;
+        dropped += c.hw.forgets_that_dropped;
+        spaces += c.hw.space_forgets;
+        devices += c.hw.device_forgets;
+    }
+    println!(
+        "{total:?} interrupts {interrupts} forgets {forgets} (dropped {dropped}) spaces {spaces} devices {devices}"
+    );
+    assert!(total.waited > worlds && total.retired > worlds);
+    assert!(total.retired_preempted > 0 && total.still_waiting > 0);
+    assert!(total.loaded > worlds && total.loaded_by_pointer > 0 && total.device_loaded > 0);
+    assert!(total.served > worlds && total.iommu_served > 0 && total.asked_iommu > 0);
+    assert!(total.kept_by_record > 0 && total.nothing_told > 0);
+    assert!(usize::from(total.largest) >= columen_model::RECORD_FULL);
+    for call in ["Seal", "Map", "MapTable", "Retype"] {
+        assert!(
+            total.busy.get(call).copied().unwrap_or(0) > 0,
+            "{call} was never held back: {:?}",
+            total.busy
+        );
+    }
+    assert!(interrupts > 0 && dropped > 0 && spaces > 0 && devices > 0);
+}
+
+fn slot(cnode: ObjId, index: u16) -> SlotRef {
+    SlotRef { cnode, index }
+}
+
+/// The call by the core, which must be able to make it.
+fn by(w: &mut World, core: usize, op: Op) -> JoinOutcome {
+    w.call_on(core, &op).expect("the core can make the call")
+}
+
+/// A frame mapped writable and held by another core's processor; the
+/// call that takes the mapping away waits, and until every core has
+/// answered, the frame is not sealed and not run. Each processor keeps
+/// its translation until it is told, and is told once.
+#[test]
+fn seal_and_an_executable_mapping_wait_for_every_answer() {
+    let (mut w, second, third) = grant_world_in(Box::new(World::boot_cores(false)));
+    let (space, leaf) = (root(2), object(&w, slot(second, 3)));
+    let frame = slot(second, 5);
+    let bound = slot(third, 1);
+    assert_eq!(
+        by(&mut w, 0, Op::Map(frame, space, leaf, Access::Write, None)),
+        JoinOutcome::Done
+    );
+    assert_eq!(w.touch(1, frame), Some(true));
+    assert_eq!(w.touch(2, frame), Some(true));
+    assert_eq!(by(&mut w, 0, Op::Unmap(frame)), JoinOutcome::Waiting);
+    // The caller's core makes no call while it waits, in the kernel
+    // as in the model: the kernel stops rather than run one.
+    assert!(w.call_on(0, &Op::Seal(frame)).is_none());
+    let mut kernel = w.kernel.clone();
+    let mut hw = Hw::default();
+    assert!(matches!(
+        kernel.run(0, &mut hw, |_| Ok(CP::Done)),
+        Err(Stop::Fault(_))
+    ));
+    // The others still reach the frame, and may write it.
+    assert!(w.cored().joined.holds(1, object(&w, frame), Access::Write));
+    assert_eq!(by(&mut w, 1, Op::Seal(frame)), JoinOutcome::Busy);
+    let exec = Op::Map(frame, space, leaf, Access::Exec, Some(bound));
+    assert_eq!(by(&mut w, 2, exec.clone()), JoinOutcome::Busy);
+    // Readable is no conflict with a writer that lingers.
+    assert!(w.serve(1));
+    assert!(!w.cored().joined.holds(1, object(&w, frame), Access::Write));
+    assert_eq!(by(&mut w, 1, Op::Seal(frame)), JoinOutcome::Busy);
+    assert_eq!(w.retire(0), Some(JoinOutcome::Waiting));
+    assert!(w.serve(2));
+    assert!(!w.serve(2));
+    // All have answered; the record stays until its core looks again,
+    // but it holds nobody back.
+    assert_eq!(by(&mut w, 1, Op::Seal(frame)), JoinOutcome::Done);
+    assert_eq!(w.retire(0), Some(JoinOutcome::Done));
+    assert_eq!(w.retire(0), None);
+    // A core with no record has nothing to retire: the kernel stops.
+    assert!(w.kernel.clone().retire(0, &mut hw).is_err());
+    assert_eq!(w.cored().hw.forgets, 3);
+    assert_eq!(w.cored().hw.forgets_that_dropped, 2);
+    assert_eq!(w.cored().hw.interrupts, 1);
+}
+
+/// A page table taken out goes in nowhere, and neither does a table
+/// that was beneath it, until every core has answered. A table beneath
+/// it that is deleted meanwhile is named by the deleter's own record
+/// and its memory stays; a mapping in it that is removed meanwhile is
+/// named again, the frame is held, and the hardware is told nothing
+/// for it.
+#[test]
+fn what_was_beneath_a_table_taken_out_stays_until_all_have_answered() {
+    let (mut w, second, _) = grant_world_in(Box::new(World::boot_cores(false)));
+    let space = root(2);
+    let (lower, third_level, leaf) = (slot(second, 1), slot(second, 2), slot(second, 3));
+    let leaf_obj = object(&w, leaf);
+    let frame = slot(second, 5);
+    let map = Op::Map(frame, space, leaf_obj, Access::Read, None);
+    assert_eq!(by(&mut w, 0, map), JoinOutcome::Done);
+    assert_eq!(w.touch(1, frame), Some(true));
+    // `PageTable.Unmap` takes out only an empty table; one with tables
+    // in it leaves with its last capability.
+    assert_eq!(
+        by(&mut w, 0, Op::UnmapTable(lower)),
+        JoinOutcome::Refused(Error::NotEmpty)
+    );
+    assert_eq!(by(&mut w, 0, Op::Delete(lower, 10)), JoinOutcome::Waiting);
+    // Core 1 has not answered: it reads the entry through the pointer
+    // it remembers, and no walk from the top finds it.
+    assert_eq!(w.touch(2, frame), Some(false));
+    assert_eq!(w.cached_touch(Some(1), frame), Some(true));
+    for table in [third_level, leaf] {
+        assert_eq!(
+            by(&mut w, 2, Op::MapTable(table, space, TableAt::Lower)),
+            JoinOutcome::Busy
+        );
+    }
+    // The mapping leads nowhere, and its removal is still a removal.
+    let frame_obj = object(&w, frame);
+    assert_eq!(by(&mut w, 2, Op::Unmap(frame)), JoinOutcome::Waiting);
+    let named = w.kernel.record_entry(2, 0).unwrap();
+    assert!(matches!(
+        named,
+        columen_core::Named::Mapping { placed: false, .. }
+    ));
+    assert_eq!(by(&mut w, 1, Op::Delete(frame, 10)), JoinOutcome::Done);
+    let o = w.model.obj_view(frame_obj).unwrap();
+    assert!(o.kind.is_some() && o.caps == 0 && o.held == 1);
+    // The table beneath, deleted: named alone, and kept.
+    assert_eq!(by(&mut w, 1, Op::Delete(leaf, 10)), JoinOutcome::Waiting);
+    assert_eq!(
+        w.kernel.record_entry(1, 0).unwrap(),
+        columen_core::Named::Table(w.headers[&leaf_obj.0].at().raw())
+    );
+    assert!(w.model.obj_view(leaf_obj).unwrap().kind.is_some());
+    assert_eq!(w.cored().seen.nothing_told, 2);
+    w.settle();
+    assert!(w.model.obj_view(leaf_obj).unwrap().kind.is_none());
+    assert!(w.model.obj_view(frame_obj).unwrap().kind.is_none());
+    assert_eq!(w.model.obj_view(object(&w, third_level)).unwrap().held, 0);
+    assert_eq!(
+        by(&mut w, 2, Op::MapTable(third_level, space, TableAt::Lower)),
+        JoinOutcome::Done
+    );
+}
+
+/// Memory whose only contents are held by a record is busy, not full:
+/// the same `Retype` succeeds once the cores have answered.
+#[test]
+fn memory_that_a_record_holds_is_busy_and_then_free() {
+    let (mut w, second, third) = grant_world_in(Box::new(World::boot_cores(false)));
+    let (space, leaf) = (root(2), object(&w, slot(second, 3)));
+    let (small, frame) = (slot(third, 2), slot(third, 3));
+    let retype = |untyped, kind, bits, dst| Op::Retype {
+        untyped,
+        kind,
+        bits,
+        dsts: vec![dst],
+    };
+    // Memory for one frame and its header, and no second.
+    assert_eq!(
+        by(
+            &mut w,
+            0,
+            retype(S::BOOT_UNTYPED_SLOT, Kind::Untyped, 13, small)
+        ),
+        JoinOutcome::Done
+    );
+    let make = retype(small, Kind::Frame, 0, frame);
+    assert_eq!(by(&mut w, 0, make.clone()), JoinOutcome::Done);
+    assert_eq!(
+        by(&mut w, 0, Op::Map(frame, space, leaf, Access::Write, None)),
+        JoinOutcome::Done
+    );
+    assert_eq!(w.touch(1, frame), Some(true));
+    let first = object(&w, frame);
+    assert_eq!(by(&mut w, 0, Op::Delete(frame, 10)), JoinOutcome::Waiting);
+    // Gone for every capability, and still there.
+    assert!(w.model.obj_view(first).unwrap().kind.is_some());
+    assert_eq!(by(&mut w, 2, make.clone()), JoinOutcome::Busy);
+    assert_eq!(w.retire(0), Some(JoinOutcome::Waiting));
+    assert!(w.serve(1));
+    assert!(w.serve(2));
+    // Answered by all, but the record still holds the frame.
+    assert_eq!(by(&mut w, 2, make.clone()), JoinOutcome::Busy);
+    assert_eq!(w.retire(0), Some(JoinOutcome::Done));
+    assert_eq!(by(&mut w, 2, make), JoinOutcome::Done);
+    assert_eq!(*w.cored().seen.busy.get("Retype").unwrap(), 2);
+}
+
+/// A frame of device memory named by a record holds its region: the
+/// region does not start again from its beginning while a processor
+/// may still reach the old frame (review finding C-K3d-2).
+#[test]
+fn device_memory_starts_again_only_when_its_frames_are_forgotten() {
+    let (mut w, second, third) = device_world_in(Box::new(World::boot_cores(true)));
+    let (space, leaf) = (slot(S::ROOT_CNODE, 2), object(&w, slot(second, 3)));
+    let dev = S::device_untyped_slot();
+    let frames = [slot(third, 1), slot(third, 2), slot(third, 3)];
+    assert_eq!(
+        by(
+            &mut w,
+            0,
+            Op::Map(frames[0], space, leaf, Access::Write, None)
+        ),
+        JoinOutcome::Done
+    );
+    assert_eq!(w.touch(1, frames[0]), Some(true));
+    assert!(w.cored().joined.holds_uncached(1, object(&w, frames[0])));
+    assert_eq!(
+        by(&mut w, 0, Op::Delete(frames[0], 10)),
+        JoinOutcome::Waiting
+    );
+    for f in &frames[1..] {
+        assert_eq!(by(&mut w, 2, Op::Delete(*f, 10)), JoinOutcome::Done);
+    }
+    // No capability to any frame of the region, and the whole region
+    // is asked for: busy, while core 1 still holds the translation.
+    let all = Op::Retype {
+        untyped: dev,
+        kind: Kind::Frame,
+        bits: DEVICE_BITS,
+        dsts: vec![frames[1]],
+    };
+    assert_eq!(by(&mut w, 2, all.clone()), JoinOutcome::Busy);
+    let region = w.headers[&object(&w, dev).0];
+    assert!(region.watermark(w.kernel.mem()).unwrap() > 0);
+    assert_eq!(w.settle_one(0), Ok(true));
+    assert_eq!(by(&mut w, 2, all), JoinOutcome::Done);
+    assert_eq!(w.devices[&object(&w, frames[1]).0].1, 0);
+}
+
+/// A call that takes away more than a record names stops when the
+/// record is full, with budget left, waits, and returns "preempted";
+/// made again it goes on. No step adds more than the room allows for.
+#[test]
+fn a_revoke_stops_when_its_record_is_full_and_goes_on_when_made_again() {
+    let (mut w, second, third) = grant_world_in(Box::new(World::boot_cores(false)));
+    let (space, leaf) = (root(2), object(&w, slot(second, 3)));
+    let frame = slot(second, 5);
+    // Five copies of one frame capability, each with its own mapping.
+    let copies: Vec<SlotRef> = (2..7).map(|i| slot(third, i)).collect();
+    for c in &copies {
+        assert_eq!(
+            by(&mut w, 0, Op::Copy(frame, *c, Rights::ALL)),
+            JoinOutcome::Done
+        );
+        assert_eq!(
+            by(&mut w, 0, Op::Map(*c, space, leaf, Access::Read, None)),
+            JoinOutcome::Done
+        );
+        assert_eq!(w.touch(1, *c), Some(true));
+    }
+    let mut rounds = 0;
+    loop {
+        rounds += 1;
+        assert_eq!(by(&mut w, 0, Op::Revoke(frame, 1000)), JoinOutcome::Waiting);
+        let r = w.kernel.record(0).unwrap();
+        assert!(usize::from(r.entries) >= columen_model::RECORD_FULL || rounds == 3);
+        assert!(usize::from(r.entries) <= columen_model::RECORD_ROOM);
+        match w.settle_one(0) {
+            Ok(true) => break,
+            Ok(false) => {}
+            Err(e) => panic!("{e}"),
+        }
+    }
+    assert_eq!(rounds, 3, "five mappings, two to a record");
+    assert_eq!(w.cored().seen.retired_preempted, 2);
+    assert!(w.mappings().is_empty());
+}
+
+/// The IOMMU remembers table pointers too. A table of a DMA domain
+/// that was cut loose by a removal the IOMMU has yet to answer, and is
+/// then deleted, stays until the IOMMU has answered: the deleter's
+/// record waits for it, though nothing in that record is for a device.
+/// (Found by the random run: the table was freed under the pointer.)
+#[test]
+fn a_table_under_the_iommus_pointer_waits_for_the_iommu() {
+    let (mut w, second, third, fourth) = dma_world_in(Box::new(World::boot_cores(false)));
+    let domain = slot(third, 2);
+    let leaf = slot(fourth, 3);
+    let leaf_obj = object(&w, leaf);
+    let frame = slot(second, 5);
+    assert_eq!(
+        by(
+            &mut w,
+            0,
+            Op::Map(frame, domain, leaf_obj, Access::Read, None)
+        ),
+        JoinOutcome::Done
+    );
+    assert!(w.device_touch(frame));
+    // The domain goes: its record asks the IOMMU.
+    assert_eq!(by(&mut w, 1, Op::Delete(domain, 10)), JoinOutcome::Waiting);
+    assert!(w.cored().joined.waits_for(1, None));
+    // The table the IOMMU points to goes: named alone, by core 0.
+    assert_eq!(by(&mut w, 0, Op::Delete(leaf, 10)), JoinOutcome::Waiting);
+    assert_eq!(
+        w.kernel.record_entry(0, 0).unwrap(),
+        columen_core::Named::Table(w.headers[&leaf_obj.0].at().raw())
+    );
+    assert!(w.kernel.record(0).unwrap().waiting >> 63 == 1);
+    for core in 0..CORES {
+        w.serve(core);
+    }
+    // Every core has answered both; the IOMMU neither.
+    assert_eq!(w.retire(0), Some(JoinOutcome::Waiting));
+    assert!(w.model.obj_view(leaf_obj).unwrap().kind.is_some());
+    assert_eq!(w.cached_touch(None, frame), Some(true));
+    assert!(w.iommu_serve());
+    assert_eq!(w.retire(0), Some(JoinOutcome::Done));
+    assert!(w.model.obj_view(leaf_obj).unwrap().kind.is_none());
+    assert_eq!(w.retire(1), Some(JoinOutcome::Done));
+}
+
+/// An address space whose last capability goes while an older record
+/// holds it (a table left it) is named again by the call that destroys
+/// it: a core that answered the older record may have loaded
+/// translations of it since. (Found by the random run in the model,
+/// which named a space only when its object went.)
+#[test]
+fn a_space_destroyed_while_held_is_named_by_its_destroyer() {
+    let (mut w, second, _) = grant_world_in(Box::new(World::boot_cores(false)));
+    let space = root(2);
+    let space_obj = object(&w, space);
+    let (lower, leaf) = (slot(second, 1), object(&w, slot(second, 3)));
+    let frame = slot(second, 5);
+    assert_eq!(
+        by(&mut w, 0, Op::Map(frame, space, leaf, Access::Read, None)),
+        JoinOutcome::Done
+    );
+    assert_eq!(w.touch(2, frame), Some(true));
+    // A table leaves: the record names the space and holds it.
+    assert_eq!(by(&mut w, 0, Op::Delete(lower, 10)), JoinOutcome::Waiting);
+    assert_eq!(w.cored().joined.caps().obj_view(space_obj).unwrap().held, 1);
+    // The space is destroyed by core 1 while core 0's record holds it.
+    assert_eq!(by(&mut w, 1, Op::Delete(space, 10)), JoinOutcome::Waiting);
+    assert_eq!(
+        w.kernel.record_entry(1, 0).unwrap(),
+        columen_core::Named::Space(w.headers[&space_obj.0].at().raw())
+    );
+    let o = w.model.obj_view(space_obj).unwrap();
+    assert!(o.kind.is_some() && o.caps == 0 && o.held == 2);
+    w.settle();
+    assert!(w.model.obj_view(space_obj).unwrap().kind.is_none());
 }

@@ -145,6 +145,42 @@ impl Header {
         )
     }
 
+    /// How many records name the object and so hold it.
+    ///
+    /// # Errors
+    /// `NoMemory` from the memory.
+    pub fn holds<M: Mem>(self, m: &M) -> Result<u32, Fault> {
+        small(self, get_field(m, self, header::PARENT, header::HOLDS)?)
+    }
+
+    pub(crate) fn set_holds<M: Mem>(self, m: &mut M, n: u32) -> Result<(), Fault> {
+        put_field(m, self, header::PARENT, header::HOLDS, u64::from(n))
+    }
+
+    /// Untyped: holds on what was made from it, at whatever remove,
+    /// and on itself if it is device memory.
+    ///
+    /// # Errors
+    /// `Corrupt` if the object is not untyped; `NoMemory`.
+    pub fn held_within<M: Mem>(self, m: &M) -> Result<u32, Fault> {
+        self.expect(m, ObjectType::Untyped)?;
+        small(
+            self,
+            get_field(m, self, header::CHILDREN_WORD, header::HELD_WITHIN)?,
+        )
+    }
+
+    pub(crate) fn set_held_within<M: Mem>(self, m: &mut M, n: u32) -> Result<(), Fault> {
+        self.expect(m, ObjectType::Untyped)?;
+        put_field(
+            m,
+            self,
+            header::CHILDREN_WORD,
+            header::HELD_WITHIN,
+            u64::from(n),
+        )
+    }
+
     /// CNode, thread or endpoint: how many slots it has, the kernel's
     /// own first slot included.
     ///

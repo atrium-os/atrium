@@ -13,6 +13,7 @@
 //! step K4, and `Retype` refuses them until then.
 
 use crate::check::Keys;
+use crate::cores::CoreMemory;
 use crate::handle::{CapWord, DevicePlace, GrantFor, Header, NewHeader, SlotAt};
 use crate::layout::{slot, ADDRESS, HEADER_BYTES, SLOT_BITS};
 use crate::mem::{Fault, Mem, Phys};
@@ -121,7 +122,7 @@ pub(crate) fn finish(r: Result<(), Halt>) -> Result<Progress, Stop> {
 pub(crate) struct Budget(pub(crate) u32);
 
 impl Budget {
-    fn tick(&mut self) -> Result<(), Halt> {
+    pub(crate) fn tick(&mut self) -> Result<(), Halt> {
         match self.0.checked_sub(1) {
             Some(left) => {
                 self.0 = left;
@@ -176,6 +177,11 @@ pub struct Boot {
     /// in no untyped object at all (kernel spec §3.2). `None` for a
     /// system with no device memory to hand out.
     pub device: Option<DeviceMemory>,
+    /// The memory for the cores' blocks: [`CoreMemory::words`] words
+    /// that lie in no untyped object. `None` for one core and no
+    /// IOMMU: nothing then holds a translation the kernel has not
+    /// itself removed, and no record is kept.
+    pub cores: Option<CoreMemory>,
 }
 
 /// A range of device memory, for [`Boot`].
@@ -283,6 +289,17 @@ pub struct Kernel<M: Mem> {
     /// such calls. Not state. One per kernel under the one lock; one
     /// per core when there are cores.
     pub(crate) emptied: Option<u64>,
+    /// Where the cores' blocks are.
+    pub(crate) cores: Option<CoreMemory>,
+    /// Records posted so far.
+    pub(crate) posted: u64,
+    /// The core whose call is in progress. Not state: set and cleared
+    /// by `run` under the lock.
+    pub(crate) caller: Option<u32>,
+    /// For checkers: the entries the record of the call in progress
+    /// had when its last step began, and the most any step has added.
+    pub(crate) step_from: u64,
+    pub(crate) most: u64,
 }
 
 impl<M: Mem> Kernel<M> {
@@ -421,6 +438,12 @@ impl<M: Mem> Kernel<M> {
                 made[5],
             ];
         }
+        if let Some(c) = b.cores {
+            if !c.valid() {
+                return Err(bad);
+            }
+            mem.zero(c.base, c.words())?;
+        }
         for (index, object, kind) in made.into_iter().flatten() {
             let s = SlotAt::in_cnode(&mem, root, index)?.ok_or(bad)?;
             object.set_caps(&mut mem, 1)?;
@@ -445,6 +468,11 @@ impl<M: Mem> Kernel<M> {
                 keys,
                 clock: 1,
                 emptied: None,
+                cores: b.cores,
+                posted: 0,
+                caller: None,
+                step_from: 0,
+                most: 0,
             },
             root,
         ))
@@ -718,13 +746,14 @@ impl<M: Mem> Kernel<M> {
     /// only because objects made from it were alive goes with the last
     /// of them, so this walks up the untyped parents, each smaller
     /// than the next.
-    fn release(&mut self, h: Header) -> Result<(), Fault> {
+    pub(crate) fn release(&mut self, h: Header) -> Result<(), Fault> {
         let mut at = h;
         for _ in 0..=MAX_UNTYPED_BITS {
             if at.caps(&self.mem)? != 0
                 || at.children(&self.mem)? != 0
                 || at.revokes(&self.mem)? != 0
                 || at.is_dying(&self.mem)?
+                || at.holds(&self.mem)? != 0
             {
                 return Err(Fault::Corrupt(at.at()));
             }
@@ -754,6 +783,10 @@ impl<M: Mem> Kernel<M> {
     /// Release an emptied member of a destruction.
     fn release_member(&mut self, h: Header) -> Result<(), Fault> {
         h.settle(&mut self.mem)?;
+        // What a record names stays until the record is retired.
+        if h.holds(&self.mem)? != 0 {
+            return Ok(());
+        }
         self.release(h)
     }
 
@@ -799,7 +832,9 @@ impl<M: Mem> Kernel<M> {
                 .checked_sub(1)
                 .ok_or(Fault::Corrupt(o.at()))?;
             o.set_children(&mut self.mem, left)?;
-            if left == 0 {
+            // Not while a record names one of its frames: a core may
+            // still reach the device's registers there.
+            if left == 0 && o.holds(&self.mem)? == 0 {
                 o.set_watermark(&mut self.mem, 0)?;
                 if o.caps(&self.mem)? == 0 {
                     self.release(o)?;
@@ -817,8 +852,9 @@ impl<M: Mem> Kernel<M> {
         if left == 0 {
             self.detach(o)?;
         }
-        // An untyped object with live objects in it stays until they go.
-        if left == 0 && o.children(&self.mem)? == 0 {
+        // An untyped object with live objects in it stays until they
+        // go, and what a record names until the record is retired.
+        if left == 0 && o.children(&self.mem)? == 0 && o.holds(&self.mem)? == 0 {
             self.release(o)?;
         }
         Ok(())
@@ -1120,7 +1156,7 @@ impl<M: Mem> Kernel<M> {
             let Some(cap) = self.cap(node)? else {
                 return Ok(());
             };
-            budget.tick()?;
+            self.tick(budget)?;
             if cap.zombie {
                 self.destroy_step(cap.object)?;
             } else {
@@ -1139,7 +1175,7 @@ impl<M: Mem> Kernel<M> {
             }
             // Pay for a step before the mark goes up: stopping everyone
             // else's derivation is never free.
-            budget.tick()?;
+            self.tick(budget)?;
             if !cap.revoking {
                 self.begin_revoke(node)?;
             }
@@ -1488,7 +1524,8 @@ impl<M: Mem> Kernel<M> {
     /// # Errors
     /// `InvalidSlot`, `EmptySlot`, `OccupiedSlot`, `WrongKind`,
     /// `NoRights`, `RevokeInProgress`, `TooDeep`, `BadArgument`,
-    /// `NoMemory`.
+    /// `NoMemory`; `Busy` in place of `NoMemory` while a record holds
+    /// something made from the same memory.
     pub fn retype(
         &mut self,
         untyped: SlotName,
@@ -1538,6 +1575,13 @@ impl<M: Mem> Kernel<M> {
             return Err(Error::NoRights.into());
         }
         let u = ucap.object;
+        // Memory that is only waiting for a record to be answered is
+        // about to come back: "busy", not "full" (review finding C24-1).
+        let full = if u.held_within(&self.mem)? == 0 {
+            Error::NoMemory
+        } else {
+            Error::Busy
+        };
         if self.blocked(u)? {
             return Err(Error::RevokeInProgress.into());
         }
@@ -1581,7 +1625,7 @@ impl<M: Mem> Kernel<M> {
             _ => return Err(Error::BadArgument.into()),
         };
         if bits > ubits {
-            return Err(Error::NoMemory.into());
+            return Err(full.into());
         }
 
         // Where the new objects go: the first position at or after
@@ -1602,10 +1646,10 @@ impl<M: Mem> Kernel<M> {
             used_end
                 .checked_sub(rem)
                 .and_then(|down| down.checked_add(size))
-                .ok_or(Error::NoMemory)?
+                .ok_or(full)?
         };
         let count_u64 = u64::try_from(count).map_err(|_| corrupt)?;
-        let total = size.checked_mul(count_u64).ok_or(Error::NoMemory)?;
+        let total = size.checked_mul(count_u64).ok_or(full)?;
         // Each new object's header comes from the far end of the same
         // untyped object, below the headers already there. A frame of
         // device memory has none: its capability says where it is.
@@ -1616,10 +1660,10 @@ impl<M: Mem> Kernel<M> {
             .and_then(|new| old_headers.checked_add(new))
             .ok_or(corrupt)?;
         let Some(room) = limit.checked_sub(headers).filter(|r| *r >= base) else {
-            return Err(Error::NoMemory.into());
+            return Err(full.into());
         };
         if start > room || total > room.checked_sub(start).ok_or(corrupt)? {
-            return Err(Error::NoMemory.into());
+            return Err(full.into());
         }
         let end = start.checked_add(total).ok_or(corrupt)?;
         // All of it is zeroed in this call, so one call makes at most
@@ -1646,10 +1690,7 @@ impl<M: Mem> Kernel<M> {
 
         // The count of objects made from one untyped object is 32 bits.
         let made = u32::try_from(count).map_err(|_| corrupt)?;
-        let children = u
-            .children(&self.mem)?
-            .checked_add(made)
-            .ok_or(Error::NoMemory)?;
+        let children = u.children(&self.mem)?.checked_add(made).ok_or(full)?;
 
         // Commit. Nothing below is refused.
         let born = self.stamp()?;
