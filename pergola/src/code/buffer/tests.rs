@@ -370,3 +370,26 @@ fn replace_is_one_step_and_skips_overlaps() {
     assert!(b.undo());
     assert_eq!(b.to_string(), "let x = 1;\nx + x\n", "one undo undoes all of it");
 }
+
+#[test]
+fn find_up_to_is_one_pass_and_bounded() {
+    let b = CodeBuffer::new(&"ab".repeat(200_000));
+    let t = std::time::Instant::now();
+    let (all, more) = b.find_up_to("a", true, usize::MAX);
+    assert_eq!((all.len(), more), (200_000, false));
+    assert_eq!(all[199_999], 399_998..399_999);
+    // Was a copy of the text per match: minutes here.
+    assert!(t.elapsed() < std::time::Duration::from_secs(5), "{:?}", t.elapsed());
+    let (some, more) = b.find_up_to("B", false, 3);
+    assert_eq!((some, more), (vec![1..2, 3..4, 5..6], true));
+    // Char offsets after wide characters, and no case folding that would
+    // move them.
+    let b = CodeBuffer::new("é x É x İ x");
+    assert_eq!(b.find_all("x", true), vec![2..3, 6..7, 10..11]);
+    assert_eq!(b.find_all("é", false), vec![0..1]);
+    assert_eq!(b.find_before("x", 10, true), Some(6..7));
+    assert_eq!(b.find_before("x", 2, true), None);
+    let b = CodeBuffer::new("Alpha beta ALPHA");
+    assert_eq!(b.find_before("alpha", 16, false), Some(11..16));
+    assert_eq!(b.find_before("alpha", 15, false), Some(0..5));
+}
