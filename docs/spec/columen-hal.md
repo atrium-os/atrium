@@ -4,7 +4,9 @@
 > the FreeBSD kernel. Columen lives in `columen/` with its own scripts and gates (kernel
 > spec §20).
 
-Status: **design for review, 2026-12-21. Nothing here is built.** It follows
+Status: **design, reviewed once 2026-12-21 (one High and four Medium, all taken in below
+and marked with their numbers; report in project files
+`reviews/columen/2026-12-21-hal-design-review.md`). Nothing here is built.** It follows
 `columen-core.md` (steps K1 to K5, all reviewed) and is the first part of Columen with
 `unsafe` code, so it is put to the review thread before a line is written, as K5 was.
 Kernel spec: `atrium-microkernel.md` §5 (entry, the lock), §7 (devices), §14 (boot),
@@ -46,10 +48,22 @@ instruction, or one volatile access), has a `SAFETY:` comment and a row in
 `columen/TRUSTED.md`; the gate counts them and compares with the ledger. The assembly
 stubs are listed whole.
 
-What this does not buy: a primitive used with a wrong value still breaks the machine.
-A wrong CR3 is not undefined behaviour in Rust's sense inside `hal`; it is a broken
-kernel. The defence is the mock: the sequence of primitive calls for each `Hardware`
-method is asserted in host tests (§11).
+What this does not buy: a primitive used with a wrong value still breaks the machine,
+and some wrong values break Rust's own rules too (a CR3 that unmaps the kernel's stack,
+a store over the kernel's image). So the trait is not left as wide as the instructions
+are (review, C-H-5):
+
+- The arch crate's `Cpu` value is made by one `unsafe` constructor whose contract is
+  written out (called once per core, on that core, after the loader's hand-over). The
+  obligation is visible there, and `hal` stays free of `unsafe`.
+- `write_cr3` does not take a number. It takes a `TopTable`, a value only `adopt_top`
+  and the kernel's own root make, so only a table that has the kernel's half in it can
+  be loaded.
+- `Mem` refuses, by one range check made from `BootInfo`, the kernel's image, stacks
+  and page tables, the per-core blocks, and the IOMMU's device table and command
+  buffer. The core never names those addresses; the check is for a wrong link.
+- Beyond that the defence is the mock: the sequence of primitive calls for each
+  `Hardware` method is asserted in host tests (§11).
 
 ## 3. Decision H-D2: x86-64 first, with what the two target machines have
 
@@ -73,6 +87,16 @@ x2APIC, the TSC deadline timer with an invariant TSC, `RDTSCP`, PAT, and `RDRAND
   read back; a mismatch stops the boot. CR0.WP, CR4.SMEP, SMAP, UMIP, PGE, OSXSAVE,
   FSGSBASE on; EFER.NXE, SCE on. CET (shadow stack, IBT) is in the spec and is left for
   the step after M1, noted here so it is not forgotten.
+- **Speculation between cells** (review, C-H-3). No PCID means a switch flushes the
+  TLB; it does nothing for the branch predictors. Part of the boot constants and of the
+  read-back check, per core: automatic IBRS on (AMD; enhanced IBRS on Intel when that
+  is built), an indirect branch predictor barrier (IBPB) at every switch between two
+  different address spaces, the return stack filled at the same switch, speculative
+  store bypass disabled for every thread in the first version (a per-thread choice can
+  come with measurements), and the processor's reported state for the return-predictor
+  faults of its family (SRSO, Retbleed) read at boot: mitigated by the microcode and
+  settings above, or the boot is refused with the reason on the serial port. SMT stays
+  as kernel spec §5.3 has it. What is still not claimed is in that section too.
 - PAT: entry 3 is uncached, for device frames (C30-3); the model's `Mapping.uncached`
   selects it. The PAT MSR value is one constant, the same on every core.
 - arm64 is not designed here. The traits are meant to fit it (the `Hardware` trait has
@@ -101,11 +125,25 @@ x2APIC, the TSC deadline timer with an invariant TSC, `RDTSCP`, PAT, and `RDRAND
    task. The list of what was taken is in the boot information the root task gets.
 3. **The kernel's half of every top table.** The 256 upper entries of the kernel's top
    table point to tables made in step 2 and never change afterwards. When a `PageTable`
-   becomes a top table (`MapTable` at the top) those 256 entries are copied into it, and
-   cleared when it comes out (C-D4 said this was for this layer). Because the tables
-   below never change, no top table ever needs to be updated later. The copy is a new
-   `Hardware` method, `adopt_top(table)` and `release_top(table)`, so the core stays free
-   of the format. User entries are 0 to 255 only, which the core already enforces
+   becomes a top table (`MapTable` at the top) those 256 entries are copied into it
+   (C-D4 said this was for this layer). Because the tables below never change, no top
+   table ever needs to be updated later. The copy is a new `Hardware` method,
+   `adopt_top(table)`, and its undoing is `release_top(table)`, so the core stays free
+   of the format.
+   **The kernel's half is not cleared when the table comes out** (review, C-H-1, High).
+   Another core may still be in user mode with that table loaded, not having answered
+   the record yet; its next interrupt or trap needs the kernel's half to reach the
+   handler and the stack, and without it the machine resets. So `release_top` is called
+   where the table is let go: its record retired, every core having answered and loaded
+   something else. Until then the table is held and `MapTable` of it is `Busy`, as for
+   any table. A table that came out with no record at all (no core could have loaded
+   it) is released at once. And because the core's count of entries sees the user half
+   only, a table is installed anywhere but at the top only if its kernel half is zero:
+   the core asks the hardware layer (`is_released(table)`), and a table that is not is
+   `Corrupt`, since `let_go` must have released it. In the model a table gets a flag
+   "has the kernel's half", set and cleared at the same two places, with the invariant
+   that a table a core has loaded has it. Planted faults: `release_top` in the removing
+   call; `release_top` skipped. User entries are 0 to 255 only, which the core already enforces
    (C19-3). Kernel entries have the global bit; user-reachable bits are off.
    The kernel is mapped but not readable in user spaces, as kernel spec §5.3 says for
    processors without Meltdown. The boot check for that is the CPUID/`ARCH_CAPABILITIES`
@@ -131,10 +169,44 @@ x2APIC, the TSC deadline timer with an invariant TSC, `RDTSCP`, PAT, and `RDRAND
   step, model first.
 - **A call that was not made is made again** (C-K5b-5, C41-1). When `run` answers
   `Ran::Stopped`, nothing is written to the thread's result registers and its saved
-  instruction pointer is put back to the trap instruction (the return address less the
-  two bytes of `SYSCALL`). When the thread next runs, it traps again. The same for a
-  thread that is preempted by an interrupt between the trap and the lock. A test with
-  the mock asserts that `Stopped` writes no result register.
+  instruction pointer is put back to the trap instruction. When the thread next runs,
+  it traps again. A test with the mock asserts that `Stopped` writes no result
+  register. As the review asked (its answer to question 4): the pointer is moved back
+  only for an entry that the stub recorded as "`SYSCALL` from the trap page", never by
+  looking at the bytes before the return address. A trap from elsewhere that trap
+  dispatch sends to the registered entry is not a kernel call: the redirect is made
+  under the lock after the check that the thread still runs, and for a stopped thread
+  the saved state is left as it was, so the foreign trap happens again.
+  `SYSCALL` overwrites RCX and R11, so no argument of the ABI travels in them: the
+  register assignment for x86-64 goes into `columen-abi` with a test for that, or a
+  call made again would read garbage.
+- **Register state a user can set** (review, C-H-2). `Thread.WriteRegisters` and the
+  registers a thread starts with are a set of validated fields, never an image copied
+  into the save area: the instruction and stack pointers canonical; the flags masked
+  (I/O privilege 0, nested task, virtual 8086 and resume cleared, interrupts on);
+  segment selectors fixed by the kernel; no debug registers in the first version (the
+  class of the `MOV SS` debug exception); and the extended state written by the kernel
+  into an area it formatted itself, so that its header (which components are present,
+  the compacted format) is never a user's bytes. Otherwise `XRSTORS` faults in the
+  kernel, and the rule below would let a thread's owner stop the machine. A fault of
+  `XRSTORS` on the way out to a thread is handled anyway: it suspends that thread with
+  a fault message and is the one kernel-mode exception that is not a kernel bug.
+- **The mask of `XSAVES` and `XRSTORS` is always everything enabled** (XCR0 and the
+  supervisor states), one constant; a test with the mock asserts it for every save and
+  restore, since a narrower mask leaves the last thread's wide registers to the next.
+- **Out by `IRET` always in the first version.** It needs no argument about canonical
+  return addresses and none about the stack segment attributes that `SYSRET` leaves
+  wrong on AMD processors. `SYSRET` is a measured optimisation for M1, with both
+  points to answer then.
+- **NMI, machine check, debug and double fault** have a stack each per core (IST). They
+  take no lock and print nothing under one. An NMI is either the stop request of
+  another core or unexpected, and both end in "stop this core"; a machine check stops
+  every core by sending them that NMI. A second one arriving while the first is
+  handled finds the core already stopping and returns to the halt loop; the handlers
+  are written to be entered twice on the same stack at their first instruction (they
+  do not return to what they interrupted). Review, question 2: with that, the lock has
+  no deadlock, and a core spinning for it with interrupts masked is still reached by
+  the stop request.
 - **`swapgs`.** The kernel is entered from user mode by `SYSCALL`, interrupts and
   exceptions, and from kernel mode only at one place: the idle loop, which runs with
   the kernel's GS base. NMI and machine check use their own stacks and read the GS base
@@ -236,6 +308,17 @@ it.
   as its own region, never as part of a device's untyped memory. Whoever writes it can
   move one device's registers over another's, so it belongs with the critical set
   (system spec §2), not with drivers.
+  **Not all of it** (review, C-H-4). The IOMMU is itself a PCI function, and its
+  configuration space holds its register base and its enable bit: with it the root task
+  could switch off every DMA rule. The pages of configuration space of each IOMMU
+  function, and of the host bridge where it holds anything the kernel relies on, are
+  left out of the region the root task gets (the space is one 4 KiB page per function).
+  The legacy way in, I/O ports 0xCF8 and 0xCFC, is denied: there is no port capability
+  in the first version at all, and the I/O permission bitmap denies every port.
+  What remains trusted to the root task, and goes into the trusted-base table: where
+  BARs are placed, including not over the kernel's own registers. Later, when drivers
+  get configuration access of their own, the kernel owns the bridge windows and checks
+  BAR writes.
 - **Device memory** becomes one device untyped object per BAR. `Boot.device` becomes a
   list (a change in the core and the model, built first). The kernel's own registers
   (IOMMU, HPET if used, the serial port) are never in any of them (C15-1).
@@ -298,19 +381,15 @@ shared Mac VM.
 | uncached mappings (C30-3) | §3 |
 | ACPI NVS and reserved memory never untyped (C30-4) | §4 step 2: only what the map calls free |
 
-## 13. Questions for the review
+## 13. The review of this design (2026-12-21)
 
-1. H-D1: is "decisions in safe `hal` over a `Cpu` trait, primitives in arch" the right
-   cut, or does it hide unsafety behind a safe-looking trait (a `write_cr3` that any
-   safe code may call with any value)? The alternative is `unsafe fn` in the trait, with
-   `hal` then needing `unsafe` to call it.
-2. §6: serving at every lock acquisition, and nothing without the lock. Any deadlock or
-   unbounded wait with the NMI and machine check paths, which take no lock?
-3. §4 step 3: kernel half copied at `adopt_top`, never updated. Is there a path by which
-   a table that is a top table in one space is reachable as a lower table elsewhere
-   (the copied entries would then be walked as user tables)?
-4. §5: restarting a stopped call by moving the instruction pointer back. With trap
-   dispatch on (MK-D13) the trap may not have been a `SYSCALL` from the trap page.
-5. §9: PCI configuration space to the root task only. Is that enough, or must the
-   kernel own the bridge windows and BARs itself?
-6. No PCID and no FRED in the first version.
+| id | rank | what | where it went |
+|---|---|---|---|
+| C-H-1 | **High** | the kernel's half of a top table cleared in the call that takes the table out, while another core still has it loaded: its next interrupt finds no kernel, and the machine resets. Any owner of a space could do it | §4 step 3: released only at `let_go`; a table goes in below the top only with a zero kernel half; model flag and invariant; two planted faults. Part of H0 |
+| C-H-2 | Medium | register state from a user (`WriteRegisters`) as a raw image; the save and restore mask; nesting of NMI and machine check; the `SYSRET` stack segment on AMD | §5 |
+| C-H-3 | Medium | nothing about speculation between cells | §3 |
+| C-H-4 | Medium | the IOMMU's own configuration space in the root task's hands; ports 0xCF8/0xCFC | §9 |
+| C-H-5 | Low | a safe `write_cr3(any)` and `Mem::store(any)` are not safe in Rust's sense | §2: `TopTable` token, `Mem` range check, `unsafe` constructor |
+| Q2 | answer | no deadlock if NMI and machine check take no lock and only stop the core | §5 |
+| Q4 | answer | move the pointer back only for a recorded `SYSCALL` from the trap page; no argument in RCX or R11 | §5 |
+| Q6 | answer | no FRED, no PCID in the first version: agreed | §3 |

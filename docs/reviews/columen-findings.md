@@ -2546,3 +2546,11 @@ thread saving the registers it has. The one not found is equivalent:
 `serve` also asks whether the record names the loaded top table, and a
 top table is never taken out without its space being named.
 
+## Hardware layer: review of the design (2026-12-21)
+
+Design `docs/spec/columen-hal.md`, reviewed before any code (report in project
+files, `reviews/columen/2026-12-21-hal-design-review.md`). The table of findings
+and where each went is §13 of the design. Open until built: C-H-1 (High; H0:
+`release_top` only at `let_go`, the check before a table goes in below the top,
+the model's flag and invariant, two planted faults), C-H-2, C-H-3, C-H-4, C-H-5.
+No milestone of the hardware layer closes with C-H-1 open.
