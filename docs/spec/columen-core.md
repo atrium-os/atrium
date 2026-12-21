@@ -370,6 +370,154 @@ a planted fault that takes it before the last check must be found.
 **Not in K4:** notifications, timeouts, priorities, the layout of a message's words
 (they are copied by the trap path, which comes with the hardware layer).
 
+## 4c. Decision C-D6: cores, records and holds (step K5)
+
+Not built yet. Put to the review as a design first, as §4b was. The model is
+`joined.rs`: the capability state run by K cores, each with what it runs, the
+record of what it has taken away, and the holds that keep memory from being used
+again while a core or the IOMMU may still reach it.
+
+**The kernel cannot do what the model does.** The model runs a call on a copy of
+the whole state, compares the mappings before and after, and for a call that
+removes more than a record names tries smaller budgets until it fits. The kernel
+has one state and no way back. So it writes its record while it works:
+
+- Every removal passes one of a few functions (a mapping in `drop_mapping`; a
+  table or an address space in `detach`; a thread that must stop where
+  `cancel_wait` and `give_up` are called today). Each of these adds an entry to
+  the record of the core that made the call. Nothing else changes in the calls.
+- **The record's room is a second budget.** A loop that takes a unit of budget for
+  a step (`remove_slot`, `remove_descendants`, a destruction) also stops, as
+  "preempted", once the record names `RECORD_FULL` things or more. One step, and
+  one call that has no loop, adds at most `STEP_MOST` entries (to be established
+  from the code and asserted: I count 3, for a message with three mapped
+  capabilities given away, and 2 for a table taken out, which names the table
+  and its space). A record has room for `RECORD_FULL + STEP_MOST - 1` entries, so
+  it cannot overflow.
+- **This needs two changes to the model, made first.** (1) Its rule for a call
+  that removes too much becomes the kernel's: the call stops after the first
+  step at which the record is full, instead of "as many steps as stay within the
+  bound". (2) Its bound counts what the kernel must count: mappings, tables taken
+  out and address spaces named, together. Today it bounds only mappings, and its
+  lists of tables and spaces are as long as there are objects, which the kernel
+  cannot have. The enumerations of the joined model are run again after both.
+
+**What a record is, in memory.** Per core, in memory handed over at boot (a region
+sized for the number of cores; the kernel has no memory of its own after boot,
+§3.2 of the kernel spec): the cores that have yet to answer, one bit each, and one
+for the IOMMU (so at most 63 cores); what the call returns when all have answered;
+a serial number; and the entries. An entry is one of
+
+| entry | names | holds |
+|---|---|---|
+| mapping | the frame (header and stamp), the address space or DMA domain, the address and size, the access, the table the entry was in | the frame; for a frame of device memory, its device untyped object |
+| table taken out | the table, the address space it was in | the table |
+| address space or DMA domain destroyed | it | it |
+
+and, apart from the entries and not counted with them, **one place for each other
+core**: the thread that core was running and the thread whose floating-point
+registers it has loaded, when this call stopped or destroyed them. A core runs
+one thread and has one set of registers, so these are bounded by the number of
+cores and need no budget. The per-core blocks have no check word: nothing links
+to them, their addresses are fixed at boot, and what they name is followed with
+`Header::lookup`, which finds only the object the link was made for.
+
+**Holds.** A header gets a count of the records that name its object (7 bits in
+word 1, beside the flags; one hold for each record however often it names the
+object, so the count is at most the number of cores). The model counts one hold
+for each naming; only "held or not" is compared. `release` refuses an object that
+is held; the last capability going leaves it as it is, cut loose, and `let_go` at
+the record's retirement releases it. Its untyped parent still counts it as a child
+meanwhile, so the parent's memory is not handed out again; `Retype` that fails
+only for that answers `Busy` (C24-1), for which an untyped header counts its
+children that have no capability left (32 free bits of word 6). A device untyped
+object's watermark goes back to 0 only when it has no frame capability *and* no
+hold (gate list item 13).
+
+**Stale mappings are named again by whoever removes them** (C25-1, C26-1). When
+`drop_mapping` finds the table or the address space of a mapping gone from where
+it was, it asks whether a record some party has not answered names that table,
+a table above it (by the links a cut-loose table keeps, at most four), or the
+destroyed space; that is a scan of every core's record, bounded by cores times
+room. If so the mapping gets an entry and its frame a hold, like a live one. If
+not, nothing can still reach it and it is dropped without a trace, as today.
+
+**Held back, never the remover.** `Seal` and a writable or executable `Map` answer
+`Busy` while an unanswered record names a mapping of the frame that would rule
+them out (same scan). `MapTable` answers `Busy` for a table that is held, or that
+was beneath a table an unanswered record names. Nothing that takes away is ever
+answered `Busy` or put off (C26-1).
+
+**What a core runs.** In its block: the thread, its address space and the top
+table it loaded, each by header and stamp; and the thread whose floating-point
+registers are loaded. `dispatch(core, thread)` needs a thread that can run, an
+address space with a top table, registers loaded on no other core, and an idle
+core. The kernel never keeps a thread's root CNode per core (gate list item 2):
+every call reads it from the thread.
+
+**Every call is made by a core.** One wrapper, `Kernel::run(core, hardware, call)`:
+
+1. A core with a record of its own makes no call.
+2. Entry check: if the thread the core runs can no longer run, or the root it
+   loaded is no longer its address space's top table, the core stops running it
+   and the call is not made (C41-1).
+3. The call. Calls of a thread (`call`, `recv`, a thread's revoke) take the thread
+   from the core, not from an argument: this ends the harness handing callers in.
+4. Exit: a thread of the caller's own that can no longer run (it blocked, it
+   suspended itself) leaves the core here, with no record; registers of a thread
+   that is gone are dropped.
+5. If the record has entries: the bits of all other cores are set (and the
+   IOMMU's, if a device mapping or a DMA domain is named), the hardware is told
+   to interrupt them, and the answer is "waiting"; the result is kept in the
+   record. Otherwise the result is returned.
+
+`serve(core, hardware)` is what a core does when interrupted or while it waits:
+for each record with its bit set, forget the mappings named (through the hardware
+trait: an address range in an address space, or a whole space), stop running a
+named thread or one in a named space, save or drop named registers, clear the
+bit. `resume(core)` retires the core's record once no bit is set: lets go of every
+hold and returns the kept result.
+
+**The hardware trait** has only what these need: interrupt a set of cores; forget
+a range of an address space on this core; forget a whole address space; ask the
+IOMMU to forget, and whether it has. It is passed to `run`, `serve` and `resume`
+and stored nowhere. In the lockstep run the harness is the hardware: it keeps a
+TLB and a remembered table pointer for each core, **loads them by walking the
+tables in the kernel's memory from the root the kernel told that core to load**,
+and compares them with the model's after every step. So a missing invalidation
+shows as a translation the model's core has forgotten and the kernel's has not.
+
+**One locked section a step.** `run`, `serve`, `resume`, `dispatch` are each made
+under the kernel lock here, which is the joined model's grain. Kernel spec §5.5
+rule 6 lets a core clear its bit and retire its record without the lock; that is
+`cores.rs`'s subject and comes with the architecture layer, where the lock is. It
+changes no rule above, only who may write the word of bits.
+
+**Left to the architecture layer, stated here so they are not lost:** an idle core
+loads the kernel's own root (the model clears what a core runs when it yields;
+hardware keeps the last root loaded until told otherwise); address space
+identifiers are freed only at `let_go` (C29); which cores need to be told (all, in
+this step); the trap page; saving registers.
+
+**Order.** K5a: the model's two changes; per-core blocks, holds, records for
+mappings, tables and spaces, `serve` and `resume`, the `Busy` rules; lockstep
+against the joined model without threads. K5b: what a core runs, dispatch, the
+entry and exit checks, threads stopped on other cores, waiting threads leaving
+their core.
+
+**Questions for the review.**
+
+1. The two model changes: is "stop after the step that fills the record" as good
+   as "the most steps that fit"? It gives up nothing I can see, and the measure
+   of a revoke (rounds left only fall) does not depend on which of the two.
+2. Counting tables and spaces against the record's room: a revoke that destroys
+   many empty address spaces now takes several rounds of waiting. Is there a
+   reason a destroyed space that has no mapping and no table needs naming at all,
+   other than cores that run a thread in it (which the per-core places cover)?
+3. One hold for each record instead of one for each naming.
+4. Per-core blocks without check words.
+5. `serve` and `resume` under the lock in this step.
+
 ## 5. Order of building
 
 Each step is a change set that goes to the reviewer, with the model's tests for that
