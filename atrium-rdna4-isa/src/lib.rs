@@ -1,9 +1,11 @@
-//! atrium-rdna4-isa — RDNA4 (GFX12) instruction encodings.
+//! atrium-rdna4-isa — RDNA4 (GFX12) and RDNA2 (GFX10.3) instruction encodings.
 //!
 //! Every table in this crate is generated from AMD's machine-readable ISA
-//! (`spec/amdgpu_isa_rdna4.xml.xz`, MIT) by `gen/gen_tables.py` into
-//! `src/tables.rs`. Nothing here encodes an instruction by hand-written bit
-//! layouts; this file only interprets the tables.
+//! (`spec/amdgpu_isa_rdna4.xml.xz` and `spec/amdgpu_isa_rdna2.xml.xz`, MIT)
+//! by `gen/gen_tables.py` into `src/tables.rs` and `src/rdna2_tables.rs`.
+//! Nothing here encodes an instruction by hand-written bit layouts; this
+//! file only interprets the tables. The free functions use RDNA4's; an
+//! [`Isa`] names either generation ([`RDNA4`], [`RDNA2`]).
 //!
 //! Scope today: encode an instruction from named field values, and decode a
 //! word stream back to an instruction and its fields. Operand parsing (an
@@ -13,8 +15,29 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod rdna2_tables;
 mod tables;
 pub use tables::{ENCODINGS, INSTRUCTIONS, ISA_RELEASE};
+
+/// One generation's tables.
+#[derive(Debug)]
+pub struct Isa {
+    /// Short name (`rdna4`, `rdna2`).
+    pub name: &'static str,
+    /// Every encoding.
+    pub encodings: &'static [EncodingDef],
+    /// Every instruction.
+    pub instructions: &'static [InstDef],
+    /// Release date of the AMD XML the tables came from.
+    pub release: &'static str,
+}
+
+/// RDNA4 (GFX12, gfx1201).
+pub static RDNA4: Isa = Isa { name: "rdna4", encodings: tables::ENCODINGS, instructions: tables::INSTRUCTIONS, release: tables::ISA_RELEASE };
+
+/// RDNA2 (GFX10.3, gfx1030-gfx1036).
+pub static RDNA2: Isa =
+    Isa { name: "rdna2", encodings: rdna2_tables::ENCODINGS, instructions: rdna2_tables::INSTRUCTIONS, release: rdna2_tables::ISA_RELEASE };
 
 /// One microcode field: a name and its bit ranges `(offset, count)`, low part first.
 #[derive(Debug)]
@@ -205,9 +228,9 @@ pub fn is_base_condition(c: &str) -> bool {
     c == "default" || c.starts_with("Not")
 }
 
-/// Look up an instruction by mnemonic (case-insensitive).
+/// Look up an RDNA4 instruction by mnemonic (case-insensitive).
 pub fn instruction(name: &str) -> Option<&'static InstDef> {
-    INSTRUCTIONS.iter().find(|i| i.name.eq_ignore_ascii_case(name))
+    RDNA4.instruction(name)
 }
 
 fn to_words(v: u128, n: usize) -> Vec<u32> {
@@ -219,47 +242,6 @@ fn from_words(w: &[u32]) -> u128 {
         .take(4)
         .enumerate()
         .fold(0u128, |a, (i, &x)| a | ((x as u128) << (32 * i)))
-}
-
-/// Encode `inst` in `encoding` (with `condition`; `"default"` selects the base
-/// form whatever AMD calls it) from
-/// named field values. Fields not given are zero. `ENCODING` and `OP` are set
-/// from the tables and may not be given. Returns little-endian 32-bit words.
-pub fn encode(inst: &str, encoding: &str, condition: &str, fields: &[(&str, u64)]) -> Result<Vec<u32>, Error> {
-    let def = instruction(inst).ok_or_else(|| Error::UnknownInstruction(inst.into()))?;
-    let ie = def
-        .encodings
-        .iter()
-        .find(|e| ENCODINGS[e.encoding].name == encoding
-            && (e.condition == condition || (condition == "default" && is_base_condition(e.condition))))
-        .ok_or_else(|| Error::NoSuchEncoding(format!("{inst} {encoding} {condition}")))?;
-    let enc = &ENCODINGS[ie.encoding];
-    let mut w: u128 = 0;
-    if let Some(op) = enc.field("OP") {
-        w = op.insert(w, ie.opcode as u64);
-    }
-    // The identifier fixes ENCODING (and usually OP). Pick the one consistent
-    // with the opcode already placed.
-    let id = enc
-        .ids
-        .iter()
-        .find(|&&id| (w & enc.id_mask & !enc.field("ENCODING").map_or(0, |f| f.mask_in())) == (id & enc.id_mask & !enc.field("ENCODING").map_or(0, |f| f.mask_in())))
-        .ok_or(Error::NoIdentifier)?;
-    w = (w & !enc.id_mask) | id;
-    for &(name, value) in fields {
-        if name == "ENCODING" || name == "OP" {
-            return Err(Error::FixedField(name.into()));
-        }
-        let f = enc.field(name).ok_or_else(|| Error::UnknownField(name.into()))?;
-        if f.width() < 64 && value >> f.width() != 0 {
-            return Err(Error::FieldOverflow(name.into()));
-        }
-        if f.mask_in() & enc.id_mask != 0 {
-            return Err(Error::FixedField(name.into()));
-        }
-        w = f.insert(w, value);
-    }
-    Ok(to_words(w, enc.words()))
 }
 
 /// A decoded instruction.
@@ -287,68 +269,131 @@ fn vop2_literal_inst_name(first: u32) -> Option<&'static str> {
     None
 }
 
-/// Decode one instruction from the start of `words`, considering only
-/// encodings with the given conditions (base encodings: `&["default"]`).
-///
-/// Literal and DPP variants share their base encoding's identifier; which one
-/// applies depends on operand values (for example a source field selecting
-/// "literal follows"). Choosing among them is the disassembler layer's job;
-/// this function decodes the base form. Dual-issue VOPD (two opcodes, `OPX`
-/// and `OPY`) is not handled yet.
+/// Encode an RDNA4 instruction; see [`Isa::encode`].
+pub fn encode(inst: &str, encoding: &str, condition: &str, fields: &[(&str, u64)]) -> Result<Vec<u32>, Error> {
+    RDNA4.encode(inst, encoding, condition, fields)
+}
+
+/// Decode one RDNA4 instruction; see [`Isa::decode`].
 pub fn decode(words: &[u32]) -> Result<Decoded, Error> {
-    let first = *words.first().ok_or(Error::Truncated)?;
-    // VOP2 literal-in-encoding instructions (`V_FMAMK_F32` opcode 44, `V_FMAAK_F32` opcode 45).
-    if let Some(inst) = vop2_literal_inst_name(first) {
-        if let Some(enc) = ENCODINGS.iter().find(|e| e.name == "VOP2_INST_LITERAL") {
-            if enc.ids.contains(&((first as u128) & enc.id_mask)) {
-                let n = enc.words();
-                if words.len() < n {
-                    return Err(Error::Truncated);
+    RDNA4.decode(words)
+}
+
+impl Isa {
+    /// Look up an instruction by mnemonic (case-insensitive).
+    pub fn instruction(&self, name: &str) -> Option<&'static InstDef> {
+        self.instructions.iter().find(|i| i.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Encode `inst` in `encoding` (with `condition`; `"default"` selects the base
+    /// form whatever AMD calls it) from
+    /// named field values. Fields not given are zero. `ENCODING` and `OP` are set
+    /// from the tables and may not be given. Returns little-endian 32-bit words.
+    pub fn encode(&self, inst: &str, encoding: &str, condition: &str, fields: &[(&str, u64)]) -> Result<Vec<u32>, Error> {
+        let def = self.instruction(inst).ok_or_else(|| Error::UnknownInstruction(inst.into()))?;
+        let ie = def
+            .encodings
+            .iter()
+            .find(|e| self.encodings[e.encoding].name == encoding
+                && (e.condition == condition || (condition == "default" && is_base_condition(e.condition))))
+            .ok_or_else(|| Error::NoSuchEncoding(format!("{inst} {encoding} {condition}")))?;
+        let enc = &self.encodings[ie.encoding];
+        let mut w: u128 = 0;
+        if let Some(op) = enc.field("OP") {
+            w = op.insert(w, ie.opcode as u64);
+        }
+        // The identifier fixes ENCODING (and usually OP). Pick the one consistent
+        // with the opcode already placed.
+        let fixed = enc.id_mask & !enc.field("ENCODING").map_or(0, |f| f.mask_in());
+        let op_bits = enc.field("OP").map_or(0, |f| f.mask_in()) & fixed;
+        // Where the identifier also fixes other fields (RDNA2's FLAT SEG),
+        // the opcode alone picks it.
+        let id = enc
+            .ids
+            .iter()
+            .find(|&&id| (w & fixed) == (id & fixed))
+            .or_else(|| enc.ids.iter().find(|&&id| (w & op_bits) == (id & op_bits)))
+            .ok_or(Error::NoIdentifier)?;
+        w = (w & !enc.id_mask) | id;
+        for &(name, value) in fields {
+            if name == "ENCODING" || name == "OP" {
+                return Err(Error::FixedField(name.into()));
+            }
+            let f = enc.field(name).ok_or_else(|| Error::UnknownField(name.into()))?;
+            if f.width() < 64 && value >> f.width() != 0 {
+                return Err(Error::FieldOverflow(name.into()));
+            }
+            if f.mask_in() & enc.id_mask != 0 {
+                return Err(Error::FixedField(name.into()));
+            }
+            w = f.insert(w, value);
+        }
+        Ok(to_words(w, enc.words()))
+    }
+
+    /// Decode one instruction from the start of `words`, considering only
+    /// encodings with the given conditions (base encodings: `&["default"]`).
+    ///
+    /// Literal and DPP variants share their base encoding's identifier; which one
+    /// applies depends on operand values (for example a source field selecting
+    /// "literal follows"). Choosing among them is the disassembler layer's job;
+    /// this function decodes the base form. Dual-issue VOPD (two opcodes, `OPX`
+    /// and `OPY`) is not handled yet.
+    pub fn decode(&self, words: &[u32]) -> Result<Decoded, Error> {
+        let first = *words.first().ok_or(Error::Truncated)?;
+        // VOP2 literal-in-encoding instructions (`V_FMAMK_F32` opcode 44, `V_FMAAK_F32` opcode 45).
+        if let Some(inst) = vop2_literal_inst_name(first) {
+            if let Some(enc) = self.encodings.iter().find(|e| e.name == "VOP2_INST_LITERAL") {
+                if enc.ids.contains(&((first as u128) & enc.id_mask)) {
+                    let n = enc.words();
+                    if words.len() < n {
+                        return Err(Error::Truncated);
+                    }
+                    let w = from_words(&words[..n]);
+                    let fields = enc
+                        .fields
+                        .iter()
+                        .filter(|f| f.name != "ENCODING" && f.name != "OP")
+                        .map(|f| (f.name, f.extract(w)))
+                        .collect();
+                    return Ok(Decoded { inst, encoding: enc.name, fields, words: n });
                 }
-                let w = from_words(&words[..n]);
-                let fields = enc
-                    .fields
-                    .iter()
-                    .filter(|f| f.name != "ENCODING" && f.name != "OP")
-                    .map(|f| (f.name, f.extract(w)))
-                    .collect();
-                return Ok(Decoded { inst, encoding: enc.name, fields, words: n });
             }
         }
-    }
-    let mut order: Vec<usize> = (0..ENCODINGS.len()).collect();
-    order.sort_by_key(|&i| ENCODINGS[i].order);
-    for ei in order {
-        let enc = &ENCODINGS[ei];
-        if !enc.name.starts_with("ENC_") && enc.name != "VOP3_SDST_ENC" {
-            continue; // variant encodings (literal, DPP, dual-issue VOPD): not decoded here
-        }
-        let n = enc.words();
-        let avail = from_words(&words[..n.min(words.len())]);
-        if !enc.ids.contains(&(avail & enc.id_mask)) {
-            continue;
-        }
-        if words.len() < n {
-            return Err(Error::Truncated);
-        }
-        let w = from_words(&words[..n]);
-        let opcode = enc.field("OP").map(|f| f.extract(w) as u32);
-        let hit = INSTRUCTIONS.iter().find_map(|i| {
-            i.encodings
+        let mut order: Vec<usize> = (0..self.encodings.len()).collect();
+        order.sort_by_key(|&i| self.encodings[i].order);
+        for ei in order {
+            let enc = &self.encodings[ei];
+            if !enc.name.starts_with("ENC_") && enc.name != "VOP3_SDST_ENC" {
+                continue; // variant encodings (literal, DPP, dual-issue VOPD): not decoded here
+            }
+            let n = enc.words();
+            let avail = from_words(&words[..n.min(words.len())]);
+            if !enc.ids.contains(&(avail & enc.id_mask)) {
+                continue;
+            }
+            if words.len() < n {
+                return Err(Error::Truncated);
+            }
+            let w = from_words(&words[..n]);
+            let opcode = enc.field("OP").map(|f| f.extract(w) as u32);
+            let hit = self.instructions.iter().find_map(|i| {
+                i.encodings
+                    .iter()
+                    .find(|e| e.encoding == ei && is_base_condition(e.condition) && Some(e.opcode) == opcode.or(Some(e.opcode)))
+                    .map(|_| i)
+            });
+            let Some(inst) = hit else { continue };
+            let fields = enc
+                .fields
                 .iter()
-                .find(|e| e.encoding == ei && is_base_condition(e.condition) && Some(e.opcode) == opcode.or(Some(e.opcode)))
-                .map(|_| i)
-        });
-        let Some(inst) = hit else { continue };
-        let fields = enc
-            .fields
-            .iter()
-            .filter(|f| f.name != "ENCODING" && f.name != "OP")
-            .map(|f| (f.name, f.extract(w)))
-            .collect();
-        return Ok(Decoded { inst: inst.name, encoding: enc.name, fields, words: n });
+                .filter(|f| f.name != "ENCODING" && f.name != "OP")
+                .map(|f| (f.name, f.extract(w)))
+                .collect();
+            return Ok(Decoded { inst: inst.name, encoding: enc.name, fields, words: n });
+        }
+        Err(Error::Unrecognised(first))
     }
-    Err(Error::Unrecognised(first))
 }
 
 #[cfg(test)]

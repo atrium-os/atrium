@@ -463,3 +463,51 @@ and mapped on the slot's first use and kept until detach
 next queue in the slot clears them. si_client_test 27/27 in four runs and
 the 5b check twice (fault and clean) in one guest.
 Log: [slot-pages.txt](../igpu-runs/igpu-20261221T065051Z/slot-pages.txt).
+
+### Stage 6 plan (2026-12-21)
+
+frescod's compute renderer runs four kernels (`fresco-compute/shaders`:
+bin, raster, compose, shift). Compiled for RDNA4 they use about 70
+distinct instructions, every one of which gfx1036 has, most under another
+name (`GLOBAL_LOAD_B32` is `GLOBAL_LOAD_DWORD`, `S_AND_NOT1_B32` is
+`S_ANDN2_B32`, the `S_WAIT_*` counters are `S_WAITCNT`). What really
+differs is below the names: the memory encodings' fields, the wait
+counters (`vmcnt`/`lgkmcnt`/`vscnt` instead of GFX12's split counters),
+the hazards (GFX10's `s_waitcnt_depctr` and `v_nop` cases instead of
+`s_wait_alu`), the workgroup id (SGPRs after the user SGPRs, not GFX12's
+architected registers), and the dispatch packets. So the compiler gets a
+target generation rather than a second copy: isel stays shared, and
+emission takes the generation's tables, names, waits and hazards.
+
+- **6a, encodings** (done, below): RDNA2 tables in `atrium-rdna4-isa`.
+- **6b, emission**: `atrium-rdna4-compiler` with a gfx10.3 target: name
+  map, field layouts, `s_waitcnt`, GFX10 hazards (LLVM's
+  `GCNHazardRecognizer` as the reference), workgroup-id SGPRs. An op
+  without a gfx10.3 form is a compile error, not a panic. Every kernel's
+  code must disassemble cleanly with `llvm-mc -mcpu=gfx1036`.
+- **6c, dispatch**: the `Blob` packets for gfx10.3 (`ACQUIRE_MEM`,
+  `RELEASE_MEM`, `COMPUTE_PGM_RSRC*`, scratch).
+- **6d, kernels on the iGPU**: each fresco kernel on the client node,
+  compared with the CPU reference.
+- **6e, frescod**: an `rdna2` architecture in `fresco-compute` chosen by
+  `CAP_ISA` 4, and frescod's eight check scenes on the iGPU.
+
+### Stage 6a: RDNA2 encodings (2026-12-21)
+
+`atrium-rdna4-isa` now carries AMD's RDNA2 machine-readable ISA
+(`spec/amdgpu_isa_rdna2.xml.xz`, from the same MIT package as RDNA4's,
+`AMD_GPU_MR_ISA_XML_2026_08_06.zip`, sha256 `82404f11...c082e2`) and its
+generated `src/rdna2_tables.rs`. An `Isa` value (`RDNA4`, `RDNA2`) owns a
+generation's tables and its `encode`/`decode`; the free functions stay
+RDNA4's. One encoder change: RDNA2's FLAT identifiers also fix the
+segment bits, so when no identifier matches every fixed bit the opcode
+alone chooses one.
+
+Checks: every RDNA2 base form except MIMG round-trips with random field
+values (`tests/rdna2.rs`), stage 4's hand-assembled words come out
+identical, and `gen/rdna2_llvm_check.sh` has `llvm-mc -mcpu=gfx1036`
+disassemble each of the 1,320 base forms encoded with zero fields: no
+mnemonic differs, and LLVM refuses only 8 whose zero fields are not valid
+operands (GWS and ordered-count need GDS, `V_READFIRSTLANE_B32` in VOP3
+an SGPR destination). The RDNA4 compiler's tests are unchanged (138 pass;
+the 5 graphics tests that failed before still fail).
