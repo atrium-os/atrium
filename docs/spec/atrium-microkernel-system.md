@@ -259,7 +259,7 @@ every process's descriptors and every path lookup in one address space.
 
 | FreeBSD concept | in the library |
 |---|---|
-| file descriptors | a table from number to (capability, offset, flags). `dup`, `close`, `fcntl` are local |
+| file descriptors | a table from number to an open-file record (capability, offset, flags). `dup`, `close`, `fcntl` are local. A record shared with another process moves out of the library (§5.10.1, proposed) |
 | paths | resolved against the directory capabilities the cell was granted (its bundle root, its overlay, granted folders). There is no global namespace to escape to; `..` above a granted root stops |
 | time | read from a shared page, no call |
 | threads | `thr_new` makes a Thread from the cell's allowance |
@@ -267,7 +267,7 @@ every process's descriptors and every path lookup in one address space.
 | locks | `_umtx_op` on `atrium-sync` (§5.5) |
 | `kqueue`, `poll`, `select` | wait on notifications bound to rings and timers |
 | signals to itself, masks, handlers | local (§5.4) |
-| Capsicum | capability mode means "path lookup is off"; rights are narrowed copies of the underlying capabilities. A natural fit |
+| Capsicum | capability mode deletes the process's directory capabilities; rights are narrowed copies of the underlying capabilities, with the wider original deleted (§5.10.3, proposed). A natural fit |
 | `sysctl` | a read-only snapshot of the names programs actually read |
 | `/dev/null`, `zero`, `random`, `fd`, `tty` | library objects |
 
@@ -284,7 +284,9 @@ every process's descriptors and every path lookup in one address space.
 
 The **jail server** is one small cell per jail (estimate 10–15k lines). If it is
 compromised or crashes, that jail is affected and no other. It is the only personality
-state shared between processes.
+state shared between processes. Proposed refinements (§5.10): it starts only when a jail
+first needs a second process or a pty, and it sets up pipes and local sockets but is not
+in their data path.
 
 ### 5.4 Signals
 
@@ -447,6 +449,141 @@ beneath it.
 it is the better API. The personalities stay, permanently and on purpose, as the way
 foreign software runs. The FreeBSD personality is therefore a maintained part of the
 system and not a stopgap.
+
+### 5.10 Refinements to the library-and-jail-server shape (proposed 2026-12-21)
+
+**Status: proposed, not decided.** Shankar asked (2026-12-21) whether a library in each
+cell plus a server per jail is the best shape. The answer was yes against the
+alternatives (one shared server is a second kernel; a library alone has no owner for the
+process tree, `wait`, signals between processes and ptys; putting that state in the
+supervisor makes it global again). The shape stays. Four places where §5.1–§5.5 as
+written are wrong or wasteful follow, each with a decision in §11.
+
+#### 5.10.1 Shared open files (SY-D10)
+
+**The gap.** §5.2 keeps each descriptor's offset and status flags inside the process. In
+POSIX, `fork`, inheritance at spawn and `SCM_RIGHTS` share one *open file description*:
+parent and child move the same offset and see the same `O_APPEND` and `O_NONBLOCK`. Shells
+depend on it (`( cmd1; cmd2 ) >> log`, a child writing to the parent's stdout), and so do
+`make` jobs and log rotation. A per-process copy gives interleaved writes that overwrite
+each other.
+
+**Proposal: local until shared, then the object's owner keeps it.**
+
+- The library's table is two levels: descriptor number to open-file record, record to
+  (capability, offset, flags, lock owner). `dup` and `dup2` share the record inside the
+  process, at no cost.
+- When a record is first shared with another process, the library **promotes** it: it
+  asks the cell that owns the object for an *open-file capability* and drops its own
+  offset.
+  - files: the store keeps offset and status flags for that open file, and performs
+    `O_APPEND` writes atomically at the end, which it has to do anyway;
+  - ttys and ptys: the jail server;
+  - pipes and sockets: there is no offset; the shared status flags live in the record
+    held by the pipe's or socket's owner.
+- After promotion, reads and writes through that descriptor name the open-file capability
+  and let the owner apply the offset. A read that could have come from a mapped sealed
+  block costs a call to the store instead. Only shared descriptors pay this, and most of
+  them are stdout and stderr.
+- **Record locks.** `flock` belongs to the open file description, POSIX `fcntl` locks to
+  the process: both are kept by the store, keyed by the open-file capability or by the
+  process's badge. A lock does not outlive its holder: when the jail server reports a
+  process dead, the store drops that badge's locks.
+
+**Checks:** a shell test where a parent and a child append to one file in turns, and a
+`make -j` log, both compared byte for byte against FreeBSD; a planted fault that keeps the
+offset local after `fork` must fail them.
+
+#### 5.10.2 The jail server starts on first need (SY-D11)
+
+**The gap.** Most app jails are one process. Today's sysfil `app` and `networked` profiles
+do not allow `fork` (peregrinus.md §7.1), and Atrium's split apps use `[[workers]]`,
+which are separate cells. A server per jail is then a cell, page tables and writable data
+that nothing uses.
+
+**Proposal.**
+
+- A cell starts with **no jail server**. Its library answers the one-process questions
+  itself: `getpid`, `getppid` (the supervisor's fixed answer), signals to itself, process
+  group and session of one, `wait` with no children (`ECHILD`).
+- **Triggers:** the first `fork`, `pdfork`, `vfork`, `posix_spawn` or `execve` of a child;
+  `posix_openpt`; binding or connecting a Unix socket by name; named shared memory; a
+  `_umtx` wait on shared memory.
+- On a trigger the library calls the **supervisor** (an endpoint minted from the manifest),
+  which starts the jail server and gives both sides their capabilities. The app never
+  starts or impersonates its own jail server. The library hands its process record over
+  once, and from then on the server owns it; the handover cannot be undone.
+- A cell whose manifest does not grant spawning or ptys never has one. Its triggers fail
+  as `fork` fails in a sysfil `app` jail today, with an error and not a crash.
+
+**Gate:** the M6 per-cell idle memory figure (§2.1) is measured for a one-process app with
+and without a jail server, and the difference is published.
+
+#### 5.10.3 Restrictions are capability facts, not library flags (SY-D12)
+
+**The gap.** The library runs in the same address space as the program. A restriction it
+only remembers stops nothing once the program's code is compromised: injected code calls
+the kernel with whatever capabilities are in the process's CSpace. §5.2 said capability
+mode means "path lookup is off", which would be such a flag.
+
+**Rule.** Every restriction the personality promises takes effect as a change to what the
+process holds, so that it holds even against code that ignores the library.
+
+| promise | what actually happens |
+|---|---|
+| `cap_enter` | the library deletes the process's directory capabilities (bundle root, overlay, granted folders) and its capability to ask the jail server for path-based operations; the jail server records the process as in capability mode and refuses `execve` by path for it |
+| `cap_rights_limit` | mint a copy with fewer rights, put it in the descriptor's place, delete the original |
+| `setrlimit` lowering memory or processes | ask the memory manager or jail server to lower the process's limit; raising it back is refused, as for a non-root process today |
+| privilege drop (`setuid` and the like) | the process gives up capabilities; a uid in the cell is a label for programs that read it, never an authority |
+| `close` of the last descriptor to an object | the capability is deleted, not just unlisted |
+
+Each process in a jail has its own CSpace (§2.1, sub-cells), so one process's
+restrictions never depend on a sibling's library either.
+
+**Checks:** after `cap_enter`, a test makes raw kernel calls with the slot numbers that
+used to hold the directory capabilities and expects empty slots. The same for
+`cap_rights_limit` with the original slot. A planted fault that only sets a flag must fail.
+
+#### 5.10.4 The jail server introduces processes and steps aside (SY-D13)
+
+**The gap.** §5.3 routes local sockets and ptys through the jail server. That puts a
+server in the data path of every pipe, makes it a place where every byte between a jail's
+processes can be read, and makes a restart of it cut every connection.
+
+**Proposal.**
+
+- **Pipes and Unix sockets.** The jail server handles names and rendezvous only (`bind`,
+  `connect`, `listen` by path, and `pipe`/`socketpair` between a parent and its child).
+  For each connection it asks the memory manager for a shared ring and a pair of
+  notifications, granted directly to the two ends. The jail server never maps the ring.
+  Bytes flow between the two processes with no server involved.
+- **Passing descriptors (`SCM_RIGHTS`).** Rings carry bytes, not capabilities. Each
+  connection also gets an endpoint; capabilities travel in kernel IPC messages and the
+  ring carries a sequence number that marks where in the byte stream they belong.
+- **Ptys.** The same: the jail server creates the pair and holds the controlling-terminal
+  state (sessions, foreground group, job-control signals); the bytes go over a ring
+  between the terminal and the processes.
+- **What stays in the jail server:** the process table, `wait`, process groups and
+  sessions, `kill` and job control, names of sockets and shared memory, rendezvous,
+  cross-process `_umtx` queues, open-file records for ttys (§5.10.1), walking robust
+  lists of dead processes. Estimate 6–10k lines instead of 10–15k.
+- **Restart effect:** with rings granted directly, established pipes and sockets keep
+  working while a jail server restarts; new connections wait for it. Whether a jail can
+  rebuild its process table after a restart or must restart with it is settled with §9.2
+  at M6.
+
+**One connection primitive, not two.** A ring for bytes plus an endpoint for capabilities is
+exactly an Aqueduct connection on Columen (kernel §6.8). So pipes, Unix sockets and ptys
+are built on Aqueduct's connection layer, with the POSIX byte-stream framing on top, and
+not as a second mechanism. Aqueduct stays the substrate for all communication in Atrium:
+services talk Aqueduct messages over it, POSIX programs see descriptors over the same
+connections. On FreeBSD today Aqueduct runs over Unix sockets and descriptor passing; on
+Columen its transport becomes endpoints and rings, and the API above it does not change.
+
+**Checks:** a pipe throughput test against FreeBSD (three runs per arm), and a test that a
+pipe between two processes keeps carrying data while the jail server is killed and
+restarted.
+
 
 ## 6. Storage
 
@@ -708,4 +845,8 @@ for isolation, and a named list for everything else", not "a 10k-line trusted ba
 | **SY-D7** | The native API is the destination; the libc API is a temporary bridge for Atrium's own code and permanent only for software we do not write. `libsys` is built on the native runtime, migration is per crate and measured by remaining `libsys` imports. Chosen by Shankar 2026-12-18 (§5.8) | **Decided** |
 | **SY-D8** | Personalities as a designed feature: one native surface, with FreeBSD, Linux and Windows APIs as libraries in the cell, and no hypervisor layer. Shankar's direction 2026-12-18 (§5.9) | **Decided** |
 | **SY-D9** | The cell is the native jail (§2.1); the FreeBSD personality is the default inside cells. Shankar 2026-12-18 | **Decided** |
+| **SY-D10** | Open file descriptions shared after `fork`, spawn or `SCM_RIGHTS` move to the object's owner (store, jail server), which keeps offset, status flags and locks; unshared ones stay in the library (§5.10.1) | **Proposed** 2026-12-21: recommend yes |
+| **SY-D11** | No jail server until a jail first needs a second process, a pty, a named socket or shared memory; the supervisor starts it (§5.10.2) | **Proposed** 2026-12-21: recommend yes |
+| **SY-D12** | Every restriction the personality promises (`cap_enter`, `cap_rights_limit`, lowered limits, privilege drops) is a change to the capabilities the process holds, never a flag in the library (§5.10.3) | **Proposed** 2026-12-21: recommend yes |
+| **SY-D13** | The jail server does names and rendezvous; pipes, Unix sockets and ptys carry data over Aqueduct connections (ring + endpoint) granted directly to both ends (§5.10.4) | **Proposed** 2026-12-21: recommend yes |
 | **SY-D6** | Two narrow exceptions to "only verified code runs": `jit` and `build` grants (§4.6); and Atrium's daemons run as FreeBSD programs on the library first (§5.6) | **Accepted** (Shankar 2026-12-18) |
