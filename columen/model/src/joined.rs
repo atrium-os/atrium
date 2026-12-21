@@ -21,7 +21,7 @@
 //!   names it any more. So memory is never handed out again while a core
 //!   or a device can still reach it.
 //! - **A record names a bounded number of mappings.** A call that would
-//!   remove more does as many steps of its work as fit, returns
+//!   remove more stops after the step that fills its record, returns
 //!   "preempted" after the wait, and is made again.
 //! - **`Seal` and a writable or executable `Map` return "busy" while a
 //!   record names a mapping of the frame that would have ruled them
@@ -54,8 +54,12 @@
 //!   name the tables below; they are not visited. While that record is
 //!   unanswered a core may still remember a pointer to one of them. So
 //!   such a table is installed nowhere ("busy"), and if its last
-//!   capability goes, the call is done and the table joins that record,
-//!   held until it is retired (review finding C37-3).
+//!   capability goes, the capability is gone at once and the call that
+//!   removed it names the table in its own record, like a mapping that
+//!   already leads nowhere: the table is held until every party has
+//!   answered that record, and an answer forgets every pointer to a
+//!   table named (review finding C37-3; no core writes another core's
+//!   record).
 //! - **A thread that another core is running is stopped the same way.**
 //!   A call that leaves it unable to run where it runs (suspended,
 //!   destroyed, without time, out of its address space) names it in the
@@ -103,8 +107,21 @@ use crate::SlotAddr;
 
 /// Translations a core can hold.
 const TLB: usize = 2;
-/// Mappings one invalidation record can name.
-const BATCH: usize = 2;
+/// A record is full when it names this many things: mappings removed,
+/// page tables taken out, address spaces and DMA domains. A call with
+/// more to remove stops after the step that fills its record, waits,
+/// and is made again.
+const FULL: usize = 2;
+/// The most one step of a call, or a call that is not made in steps,
+/// adds to its record: a message gives away three mapped capabilities.
+const STEP_MOST: usize = 3;
+/// What a record has room for, so that the step that fills it fits.
+const ROOM: usize = FULL + STEP_MOST - 1;
+/// How many things a record names when it is full: mappings removed,
+/// page tables taken out, address spaces and DMA domains. For checkers.
+pub const RECORD_FULL: usize = FULL;
+/// What a record has room for: the step that fills it may add more.
+pub const RECORD_ROOM: usize = ROOM;
 /// The most steps of a `Delete` or `Revoke` tried one by one when the
 /// whole call would remove more mappings than a record names.
 const MAX_SEARCH: u32 = 64;
@@ -518,7 +535,7 @@ pub enum JoinError {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct Record<const O: usize, const K: usize> {
     /// The mappings removed.
-    mappings: [Option<Translation>; BATCH],
+    mappings: [Option<Translation>; ROOM],
     /// The address spaces destroyed, or that a page table was taken out
     /// of, by object, with their birth stamps.
     spaces: [Option<u64>; O],
@@ -574,8 +591,34 @@ impl<const O: usize, const K: usize> Record<O, K> {
     /// What a party forgets when it answers: wider than `tells_of`, the
     /// whole of every address space named.
     fn covers(&self, t: &Translation) -> bool {
-        self.mappings.iter().flatten().any(|m| m == t) || self.names_space(t.space, t.space_born)
+        self.mappings.iter().flatten().any(|m| m == t)
+            || self.names_space(t.space, t.space_born)
+            || self.names_table(t.table, t.table_born)
+            || t.above
+                .iter()
+                .flatten()
+                .any(|(a, born)| self.names_table(*a, *born))
     }
+
+    /// Whether a party that answers forgets this table pointer: the
+    /// record names the address space, or the table itself (a table cut
+    /// loose earlier and removed by this call has no address space to
+    /// name).
+    fn forgets(&self, w: &Walk) -> bool {
+        self.names_space(w.space, w.space_born) || self.names_table(w.table, w.table_born)
+    }
+}
+
+/// What a call's record will name.
+struct Naming<const O: usize> {
+    mappings: [Option<Translation>; ROOM],
+    spaces: [Option<u64>; O],
+    tables: [Option<u64>; O],
+    threads: [Option<u64>; O],
+    device: bool,
+    /// What counts against the record's room: mappings, tables and
+    /// spaces. Threads do not: a core runs one.
+    weight: usize,
 }
 
 /// `K` cores running the capability model `State<O, CN>`.
@@ -677,6 +720,22 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
     #[must_use]
     pub fn is_waiting(&self, core: usize) -> bool {
         self.records.get(core).is_some_and(Option::is_some)
+    }
+
+    /// How much the core's record names of what counts against its
+    /// room: mappings, page tables and address spaces. For checkers.
+    #[must_use]
+    pub fn record_weight(&self, core: usize) -> Option<usize> {
+        let r = self.records.get(core)?.as_ref()?;
+        let count = |list: &[Option<u64>; O]| list.iter().flatten().count();
+        Some(
+            r.mappings
+                .iter()
+                .flatten()
+                .count()
+                .saturating_add(count(&r.spaces))
+                .saturating_add(count(&r.tables)),
+        )
     }
 
     /// Whether no core waits and no request is unserved.
@@ -1061,10 +1120,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                             *held = None;
                         }
                     }
-                    if self
-                        .iowalk
-                        .is_some_and(|w| record.names_space(w.space, w.space_born))
-                    {
+                    if self.iowalk.is_some_and(|w| record.forgets(&w)) {
                         self.iowalk = None;
                     }
                 }
@@ -1094,7 +1150,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                             *held = None;
                         }
                     }
-                    if walk.is_some_and(|w| record.names_space(w.space, w.space_born)) {
+                    if walk.is_some_and(|w| record.forgets(&w)) {
                         *walk = None;
                     }
                     // It stops running a thread the record names, and
@@ -1197,8 +1253,8 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
     /// record, so the call does its work now and the frame is held, and
     /// nothing the other side does afterwards can hold the call back
     /// (review finding C25-1 and its follow-up).
-    fn removed(&self, after: &State<O, CN>) -> ([Option<Translation>; BATCH], usize) {
-        let mut out = [None; BATCH];
+    fn removed(&self, after: &State<O, CN>) -> ([Option<Translation>; ROOM], usize) {
+        let mut out = [None; ROOM];
         let mut count: usize = 0;
         for (_, t, live) in Self::recorded(&self.caps) {
             // A mapping is taken away with its capability, or with the
@@ -1235,45 +1291,57 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         (out, count)
     }
 
-    /// Run the call on a copy. A `Delete` or `Revoke` that would remove
-    /// more mappings than a record names is cut down to as many of its
-    /// steps as fit.
+    /// Run the call on a copy. A `Delete`, `Revoke` or `SetRoot` whose
+    /// record would be full is cut down to the steps up to and with the
+    /// one that fills it: the kernel writes its record while it works
+    /// and stops there (columen-core.md §4c). Any other call is one
+    /// step and must fit.
     fn attempt(
         &self,
+        core: usize,
         call: KernelCall,
         by: Option<ObjId>,
     ) -> Result<(KernelCall, State<O, CN>, Progress), Error> {
+        let weight = |after: &State<O, CN>| {
+            self.naming(core, after)
+                .map(|n| n.weight)
+                .map_err(|_| Error::Internal)
+        };
         let mut after = self.caps.clone();
         let progress = Self::apply(&mut after, call, by)?;
-        if self.removed(&after).1 <= BATCH {
+        if weight(&after)? < FULL {
             return Ok((call, after, progress));
         }
-        let (KernelCall::Delete { budget, .. }
-        | KernelCall::Revoke { budget, .. }
-        | KernelCall::SetRoot { budget, .. }) = call
-        else {
-            return Err(Error::Internal);
-        };
         let with = |b: u32| match call {
-            KernelCall::Delete { slot, .. } => KernelCall::Delete { slot, budget: b },
-            KernelCall::Revoke { slot, .. } => KernelCall::Revoke { slot, budget: b },
-            KernelCall::SetRoot { thread, cnode, .. } => KernelCall::SetRoot {
+            KernelCall::Delete { slot, .. } => Some(KernelCall::Delete { slot, budget: b }),
+            KernelCall::Revoke { slot, .. } => Some(KernelCall::Revoke { slot, budget: b }),
+            KernelCall::SetRoot { thread, cnode, .. } => Some(KernelCall::SetRoot {
                 thread,
                 cnode,
                 budget: b,
-            },
-            other => other,
+            }),
+            _ => None,
         };
-        let mut best = None;
+        let budget = match call {
+            KernelCall::Delete { budget, .. }
+            | KernelCall::Revoke { budget, .. }
+            | KernelCall::SetRoot { budget, .. } => budget,
+            _ => 0,
+        };
+        // Fewer steps name no more, so the first budget that fills the
+        // record is where the kernel stops.
         for b in 1..budget.min(MAX_SEARCH) {
+            let Some(cut_call) = with(b) else { break };
             let mut cut = self.caps.clone();
-            let progress = Self::apply(&mut cut, with(b), by)?;
-            if self.removed(&cut).1 > BATCH {
-                break;
+            let progress = Self::apply(&mut cut, cut_call, by)?;
+            if weight(&cut)? >= FULL {
+                return Ok((cut_call, cut, progress));
             }
-            best = Some((with(b), cut, progress));
         }
-        best.ok_or(Error::Internal)
+        if weight(&after)? > ROOM {
+            return Err(Error::Internal);
+        }
+        Ok((call, after, progress))
     }
 
     fn call(&mut self, core: usize, call: KernelCall) -> Result<JoinOutcome, JoinError> {
@@ -1316,7 +1384,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             }
         }
         let by = self.running(core);
-        let (call, after, progress) = match self.attempt(call, by) {
+        let (call, after, progress) = match self.attempt(core, call, by) {
             Ok(found) => found,
             Err(Error::Internal) => return Err(JoinError::Internal),
             // Memory that only held frames take up is about to be free:
@@ -1332,137 +1400,18 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             self.caps = after;
             return Ok(outcome);
         }
-        let (mappings, _) = self.removed(&after);
-        // Address spaces and DMA domains the call destroys.
-        let mut spaces = [None; O];
-        let mut device = mappings.iter().flatten().any(|m| m.dma);
-        for ((before, now), gone) in self
-            .caps
-            .objs
-            .iter()
-            .zip(after.objs.iter())
-            .zip(spaces.iter_mut())
-        {
-            let destroyed = now.kind.is_none() || now.born != before.born;
-            match before.kind {
-                Some(Kind::AddressSpace) if destroyed => *gone = Some(before.born),
-                Some(Kind::DmaDomain) if destroyed => {
-                    *gone = Some(before.born);
-                    device = true;
-                }
-                _ => {}
-            }
-        }
-        // Page tables the call takes out of where they were: by
-        // `PageTable.Unmap`, with their last capability, or with their
-        // address space. Where the address space stays, the removal of
-        // the pointer is an invalidation of the whole of it.
-        let mut tables = [None; O];
-        // A lower table that leaves a table no walk comes through any
-        // more, while the record that says so is unanswered, joins that
-        // record: a core may still remember a pointer to it (C37-3).
-        let mut joins: [Option<(usize, u64)>; O] = [None; O];
-        for (id, (((before, now), out), join)) in self
-            .caps
-            .objs
-            .iter()
-            .zip(after.objs.iter())
-            .zip(tables.iter_mut())
-            .zip(joins.iter_mut())
-            .enumerate()
-        {
-            if before.kind != Some(Kind::PageTable) || before.installed.is_none() {
-                continue;
-            }
-            if now.kind.is_some() && now.born == before.born && now.installed == before.installed {
-                continue;
-            }
-            let id = ObjId(u16::try_from(id).map_err(|_| JoinError::Internal)?);
-            // The space a walk came to this table from, through every
-            // table above it. If there is none, a table above was taken
-            // out before: nobody can come through here any more, but a
-            // core that has not answered that removal may remember a
-            // pointer to this table, so it joins that record, whichever
-            // of the tables above it names (review finding C38-2).
-            let Some((space, _)) = self.caps.table_root(id, before.born) else {
-                if self.rules.hold_tables {
-                    let above = self.caps.tables_above(id, before.born);
-                    *join = self
-                        .records
-                        .iter()
-                        .position(|r| {
-                            r.is_some_and(|r| {
-                                r.active()
-                                    && above
-                                        .iter()
-                                        .flatten()
-                                        .any(|(up, born)| r.names_table(*up, *born))
-                            })
-                        })
-                        .map(|r| (r, before.born));
-                }
-                continue;
-            };
-            let place = spaces
-                .get_mut(usize::from(space.0 .0))
-                .ok_or(JoinError::Internal)?;
-            if place.is_none() && self.rules.table_shoot_down {
-                *place = Some(space.1);
-                device |= self.caps.object_kind(space.0) == Some(Kind::DmaDomain);
-            }
-            if place.is_some() {
-                *out = Some(before.born);
-            }
-        }
-        // Threads that other cores are running and that this call leaves
-        // unable to run there: each is told to stop, like a translation
-        // that is told to go (review of change set 40).
-        let mut threads = [None; O];
-        if self.rules.stop_threads {
-            let others = self.running.iter().enumerate().filter(|(k, _)| *k != core);
-            for (_, r) in others {
-                let reload = self.rules.reload_roots;
-                let Some(r) =
-                    r.filter(|r| !Self::runs(&after, *r) || (reload && !Self::rooted(&after, *r)))
-                else {
-                    continue;
-                };
-                *threads
-                    .get_mut(usize::from(r.thread.0))
-                    .ok_or(JoinError::Internal)? = Some(r.thread_born);
-            }
-            // A thread that is destroyed while another core still has its
-            // floating-point registers loaded: that core would save them
-            // into the thread's memory later.
-            let loaded = self.fpu.iter().enumerate().filter(|(k, _)| *k != core);
-            for (t, born) in loaded.filter_map(|(_, f)| *f) {
-                if !Self::named(&after, t, born) {
-                    *threads
-                        .get_mut(usize::from(t.0))
-                        .ok_or(JoinError::Internal)? = Some(born);
-                }
-            }
-        }
+        let Naming {
+            mappings,
+            spaces,
+            tables,
+            threads,
+            device,
+            ..
+        } = self.naming(core, &after)?;
         let own = mappings.iter().any(Option::is_some)
             || spaces.iter().any(Option::is_some)
+            || tables.iter().any(Option::is_some)
             || threads.iter().any(Option::is_some);
-        if !own && joins.iter().all(Option::is_none) {
-            self.caps = after;
-            return Ok(outcome);
-        }
-        for (id, join) in joins.iter().enumerate() {
-            let Some((record, born)) = *join else {
-                continue;
-            };
-            let table = ObjId(u16::try_from(id).map_err(|_| JoinError::Internal)?);
-            self.caps.hold(table).map_err(|_| JoinError::Internal)?;
-            let r = self
-                .records
-                .get_mut(record)
-                .and_then(Option::as_mut)
-                .ok_or(JoinError::Internal)?;
-            *r.tables.get_mut(id).ok_or(JoinError::Internal)? = Some(born);
-        }
         if !own {
             let again = Self::apply(&mut self.caps, call, by).map_err(|_| JoinError::Internal)?;
             if again != progress {
@@ -1498,6 +1447,131 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             return Err(JoinError::Internal);
         }
         self.post(core, mappings, [spaces, tables, threads], device, progress)
+    }
+
+    /// What the call's record names, given the state the call leaves:
+    /// the mappings removed, the address spaces and DMA domains destroyed
+    /// or that a table was taken out of, the tables taken out, and the
+    /// threads other cores must stop running.
+    fn naming(&self, core: usize, after: &State<O, CN>) -> Result<Naming<O>, JoinError> {
+        let (mappings, removed) = self.removed(after);
+        // Address spaces and DMA domains the call destroys.
+        let mut spaces = [None; O];
+        let mut device = mappings.iter().flatten().any(|m| m.dma);
+        for ((before, now), gone) in self
+            .caps
+            .objs
+            .iter()
+            .zip(after.objs.iter())
+            .zip(spaces.iter_mut())
+        {
+            let destroyed = now.kind.is_none() || now.born != before.born;
+            match before.kind {
+                Some(Kind::AddressSpace) if destroyed => *gone = Some(before.born),
+                Some(Kind::DmaDomain) if destroyed => {
+                    *gone = Some(before.born);
+                    device = true;
+                }
+                _ => {}
+            }
+        }
+        // Page tables the call takes out of where they were: by
+        // `PageTable.Unmap`, with their last capability, or with their
+        // address space. Where the address space stays, the removal of
+        // the pointer is an invalidation of the whole of it.
+        let mut tables = [None; O];
+        for (id, ((before, now), out)) in self
+            .caps
+            .objs
+            .iter()
+            .zip(after.objs.iter())
+            .zip(tables.iter_mut())
+            .enumerate()
+        {
+            if before.kind != Some(Kind::PageTable) || before.installed.is_none() {
+                continue;
+            }
+            if now.kind.is_some() && now.born == before.born && now.installed == before.installed {
+                continue;
+            }
+            let id = ObjId(u16::try_from(id).map_err(|_| JoinError::Internal)?);
+            // The space a walk came to this table from, through every
+            // table above it. If there is none, a table above was taken
+            // out before: nobody can come through here any more, but a
+            // core that has not answered that removal may remember a
+            // pointer to this table (review findings C37-3 and C38-2).
+            // So the call that removes it names it in its own record,
+            // like a mapping that already leads nowhere: no core writes
+            // another core's record.
+            let Some((space, _)) = self.caps.table_root(id, before.born) else {
+                if self.rules.hold_tables {
+                    let above = self.caps.tables_above(id, before.born);
+                    let remembered = self.active().any(|r| {
+                        above
+                            .iter()
+                            .flatten()
+                            .any(|(up, born)| r.names_table(*up, *born))
+                    });
+                    if remembered {
+                        *out = Some(before.born);
+                    }
+                }
+                continue;
+            };
+            let place = spaces
+                .get_mut(usize::from(space.0 .0))
+                .ok_or(JoinError::Internal)?;
+            if place.is_none() && self.rules.table_shoot_down {
+                *place = Some(space.1);
+                device |= self.caps.object_kind(space.0) == Some(Kind::DmaDomain);
+            }
+            if place.is_some() {
+                *out = Some(before.born);
+            }
+        }
+        // Threads that other cores are running and that this call leaves
+        // unable to run there: each is told to stop, like a translation
+        // that is told to go (review of change set 40).
+        let mut threads = [None; O];
+        if self.rules.stop_threads {
+            let others = self.running.iter().enumerate().filter(|(k, _)| *k != core);
+            for (_, r) in others {
+                let reload = self.rules.reload_roots;
+                let Some(r) =
+                    r.filter(|r| !Self::runs(after, *r) || (reload && !Self::rooted(after, *r)))
+                else {
+                    continue;
+                };
+                *threads
+                    .get_mut(usize::from(r.thread.0))
+                    .ok_or(JoinError::Internal)? = Some(r.thread_born);
+            }
+            // A thread that is destroyed while another core still has its
+            // floating-point registers loaded: that core would save them
+            // into the thread's memory later.
+            let loaded = self.fpu.iter().enumerate().filter(|(k, _)| *k != core);
+            for (t, born) in loaded.filter_map(|(_, f)| *f) {
+                if !Self::named(after, t, born) {
+                    *threads
+                        .get_mut(usize::from(t.0))
+                        .ok_or(JoinError::Internal)? = Some(born);
+                }
+            }
+        }
+        let count = |list: &[Option<u64>; O]| list.iter().flatten().count();
+        let weight = count(&spaces).saturating_add(count(&tables));
+        let weight = weight.saturating_add(mappings.iter().flatten().count());
+        if removed > ROOM {
+            return Err(JoinError::Internal);
+        }
+        Ok(Naming {
+            mappings,
+            spaces,
+            tables,
+            threads,
+            device,
+            weight,
+        })
     }
 
     /// Whether this thread object still has a capability.
@@ -1639,7 +1713,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
     fn post(
         &mut self,
         core: usize,
-        mappings: [Option<Translation>; BATCH],
+        mappings: [Option<Translation>; ROOM],
         objects: [[Option<u64>; O]; 3],
         device: bool,
         then: Progress,
@@ -1664,7 +1738,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             }
         }
         let walk = self.walks.get_mut(core).ok_or(JoinError::Internal)?;
-        if walk.is_some_and(|w| record.names_space(w.space, w.space_born)) {
+        if walk.is_some_and(|w| record.forgets(&w)) {
             *walk = None;
         }
         let place = self.records.get_mut(core).ok_or(JoinError::Internal)?;
@@ -1687,6 +1761,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             if r.waiting.get(core).copied() != Some(false)
                 || (r.mappings.iter().all(Option::is_none)
                     && r.spaces.iter().all(Option::is_none)
+                    && r.tables.iter().all(Option::is_none)
                     && r.threads.iter().all(Option::is_none))
             {
                 return Err(JoinBroken::Requests);

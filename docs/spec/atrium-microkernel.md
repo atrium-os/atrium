@@ -1061,9 +1061,13 @@ interleaving of two and three cores:
 7. **One record covers a batch of mappings.** A record names an address space and up
    to a fixed number of mappings removed from it (frame and access each), or the
    whole address space. `MapBatch`'s counterpart, a revoke, and the deletion of a
-   CNode remove mappings a batch at a time: take up to a record's worth out of the
-   tables under the lock, send one round of requests, wait as in rule 5 (a preemption
-   point), then go on. So removing n mappings costs about n divided by the record
+   CNode remove mappings a batch at a time: take them out of the tables under the
+   lock, a step at a time, writing each into the record as it goes, and stop after
+   the step that fills the record; send one round of requests, wait as in rule 5 (a
+   preemption point), then go on. What counts against the record's room is all it
+   names: mappings removed, page tables taken out, address spaces and DMA domains
+   destroyed or that a table was taken out of. The record has room for the most one
+   step can add beyond "full", so it never overflows (columen-core.md §4c). So removing n mappings costs about n divided by the record
    size rounds, not n (review finding C12-2). Destroying an address space is one
    record for the whole space; its mappings then lead nowhere and their later removal
    sends nothing. A frame in a record counts as in rule 3 until the round is
@@ -1291,9 +1295,12 @@ subject. The rules above become rules about real operations:
   core that has not answered may still remember a pointer to a lower table and
   load what is mapped there. So until that one record is retired: installing
   such a lower table anywhere returns `Busy`; removing its last capability
-  succeeds at once and the table object joins that record, held until it is
-  retired (the caller waits only if the table still had mappings in it, which
-  are removed like any others); a mapping in it is told of by that record, so
+  takes the capability away at once, and the call that removed it names the
+  table in its own record and waits for the answers, the table object held
+  until then, as for a mapping that already leads nowhere (a core writes no
+  record but its own, rule 6; a core that answers a record naming a table
+  forgets every pointer to that table and everything it loaded through it); a
+  mapping in it is told of by that record, so
   `Seal` and a conflicting `Map` of its frame wait for it. The wait is for one
   identified record that nobody can renew (review finding C37-3).
 - **Rule 8 on the real operations.** A table that leaves its place, by

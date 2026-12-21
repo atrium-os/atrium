@@ -2378,3 +2378,38 @@ is the server's or the object's. One of them is pinned by a written case
 at its request: answering with the capability to the boot memory (C-L1) is
 refused to the server, with the caller still held, although the rule looks
 at where the caller's CNode came from.
+
+## Step K5, design and the model's changes (2026-12-21)
+
+Design: columen-core.md §4c, reviewed before any code. No High.
+
+| id | rank | what | state |
+|---|---|---|---|
+| C-K5-1 | Medium | a destroyed address space needs an entry and a hold even with no mapping and no table: translations and table pointers are tagged with its identifier, which must not go to a new space while a record is unanswered; a core that runs nothing may still have its root loaded; a destroyed DMA domain's device table entry must be cleared and invalidated | **in the design**; the model already names and holds them; the idle root and the device table entry are on the architecture layer's list |
+| C-K5-2 | Medium | writing the record during the call: no refusal may follow a removal; a core with a record makes no other call | **in the design** as a mark set by the first entry and an assertion at `run`; planted fault owed at K5a |
+| C-K5-3 | Low | the most one step adds to a record must be counted by running, with a fault that overflows | **in the design**; owed at K5a |
+
+**The model changed first** (`model/src/joined.rs`), because the kernel cannot
+run a call on a copy and choose how much of it to do:
+
+1. A call whose record would be full stops after the step that fills it (the
+   model had "as many steps as stay within the bound").
+2. What counts is everything a record names: mappings, tables taken out,
+   address spaces and DMA domains (the model bounded mappings only, and had
+   lists of tables and spaces as long as there are objects). Full at 2, room
+   for 4 in the model's small worlds.
+3. Mine, found on the way: a lower table cut loose and then removed was added
+   to the record of the core that had taken the upper table out, which is one
+   core writing another's record, against kernel spec §5.5 rule 6 and not
+   something the kernel's bounded record could take. The call that removes it
+   now names it in its own record and waits; a core that answers a record
+   forgets every pointer to a table it names and everything loaded through
+   it. (The first version forgot only by address space, and the enumeration
+   with two levels found a core remembering a freed table.)
+
+All of the joined model's tests pass again, with two rewritten for (3) and
+one new for (2), which fails when tables and spaces are not counted. One
+assumption is now leaned on and stated: a core answers all the records that
+wait for it in one step, so two records about one table cannot be answered
+apart.
+

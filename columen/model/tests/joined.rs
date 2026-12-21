@@ -390,6 +390,50 @@ fn a_revoke_removes_mappings_a_batch_at_a_time() {
     m.check().unwrap();
 }
 
+/// The record's room is for everything it names, not for mappings
+/// alone: a revoke of the memory that two address spaces, their tables
+/// and a mapping were made from stops after the step that fills its
+/// record, each time, and never names more than there is room for
+/// (columen-core.md §4c; the kernel writes its record as it works).
+#[test]
+fn a_revoke_stops_when_its_record_is_full_of_whatever_it_names() {
+    let mut m = J::<2>::new(world(), JoinRules::SPEC);
+    let f = frame(m.caps());
+    let revoke = Call::Revoke {
+        slot: S::BOOT_UNTYPED_SLOT,
+        budget: BIG,
+    };
+    let (mut rounds, mut named) = (0, 0);
+    for _ in 0..16 {
+        match call(&mut m, 0, revoke) {
+            JoinOutcome::Waiting => {
+                rounds += 1;
+                let weight = m.record_weight(0).unwrap();
+                assert!(weight <= columen_model::RECORD_ROOM, "{weight}");
+                named += weight;
+                m.check().unwrap();
+                m.step(JoinStep::Serve { core: 1 }).unwrap();
+                match m.step(JoinStep::Resume { core: 0 }) {
+                    Ok(JoinOutcome::Done) => break,
+                    // Stopped for a full record, with more to do.
+                    Ok(JoinOutcome::Preempted) => {
+                        assert!(weight >= columen_model::RECORD_FULL);
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+            JoinOutcome::Done => break,
+            other => panic!("{other:?}"),
+        }
+    }
+    // One mapping, two tables each with its address space, and the two
+    // address spaces as they go: more than one record holds.
+    assert!(rounds >= 2, "{rounds}");
+    assert!(named >= 5, "{named}");
+    assert_eq!(m.caps().object_kind(f), None);
+    m.check().unwrap();
+}
+
 /// Review finding C23-3: a device's translation is forgotten when the
 /// IOMMU has answered, not before, and the frame is held until then.
 #[test]
@@ -1482,8 +1526,8 @@ fn a_lower_table_cut_loose_waits_for_the_removal_above_it() {
     assert_eq!(gone.caps().object_kind(lower), None);
     gone.check().unwrap();
 
-    // Emptied first, its capability goes with the call done at once, and
-    // the table still stays for as long as core 1 may remember it.
+    // Emptied first, its capability goes at once, and the table still
+    // stays for as long as a core may remember it.
     let mut empty = levels_loaded::<3>(JoinRules::SPEC);
     let unmap = Call::Unmap {
         frame: root(SHARED),
@@ -1498,7 +1542,8 @@ fn a_lower_table_cut_loose_waits_for_the_removal_above_it() {
         Ok(JoinOutcome::Done)
     );
     assert_eq!(call(&mut empty, 0, delete(TABLE)), JoinOutcome::Waiting);
-    assert_eq!(call(&mut empty, 2, delete(LOWER)), JoinOutcome::Done);
+    // The call that removes it names it in its own record and waits.
+    assert_eq!(call(&mut empty, 2, delete(LOWER)), JoinOutcome::Waiting);
     assert_eq!(empty.caps().object_kind(lower), Some(Kind::PageTable));
     empty.check().unwrap();
     for core in [1, 2] {
@@ -1507,6 +1552,14 @@ fn a_lower_table_cut_loose_waits_for_the_removal_above_it() {
     assert_eq!(empty.caps().object_kind(lower), Some(Kind::PageTable));
     assert_eq!(
         empty.step(JoinStep::Resume { core: 0 }),
+        Ok(JoinOutcome::Done)
+    );
+    // Core 0 has not answered the second record yet.
+    assert_eq!(empty.caps().object_kind(lower), Some(Kind::PageTable));
+    empty.check().unwrap();
+    empty.step(JoinStep::Serve { core: 0 }).unwrap();
+    assert_eq!(
+        empty.step(JoinStep::Resume { core: 2 }),
         Ok(JoinOutcome::Done)
     );
     assert_eq!(empty.caps().object_kind(lower), None);
@@ -1640,15 +1693,16 @@ fn deep_loaded<const K: usize>(rules: JoinRules) -> J<K> {
 /// Kernel spec §5.5 rule 8 with three levels (review finding C38-2). A
 /// core remembers a pointer to the bottom table. The removal of the top
 /// table, two levels up, is the record that tells of it: the walk from a
-/// table goes all the way to the space, and a table cut loose joins a
-/// record naming any table above it, not only the nearest.
+/// table goes all the way to the space, and a table cut loose is held
+/// while a record names any table above it, not only the nearest: the
+/// call that removes it names it in its own record.
 #[test]
 fn a_table_two_levels_below_a_removal_waits_for_it() {
     let through_the_pointer = JoinStep::CachedTouch {
         core: Some(1),
         slot: root(SHARED),
     };
-    let mut m = deep_loaded::<3>(JoinRules::SPEC);
+    let mut m = deep_loaded::<4>(JoinRules::SPEC);
     let f = frame(m.caps());
     let lower = m.caps().cap(root(LOWER)).unwrap().unwrap().obj;
     let bottom = m.caps().cap(root(BOTTOM)).unwrap().unwrap().obj;
@@ -1698,7 +1752,7 @@ fn a_table_two_levels_below_a_removal_waits_for_it() {
     gone.check().unwrap();
     assert_eq!(gone.step(through_the_pointer), Ok(JoinOutcome::Loaded));
     gone.check().unwrap();
-    for core in [0, 1, 2] {
+    for core in [0, 1, 2, 3] {
         gone.step(JoinStep::Serve { core }).unwrap();
     }
     assert_eq!(gone.step(through_the_pointer), Ok(JoinOutcome::Fault));
@@ -1708,10 +1762,11 @@ fn a_table_two_levels_below_a_removal_waits_for_it() {
     assert_eq!(gone.caps().object_kind(bottom), None);
     gone.check().unwrap();
 
-    // The middle table goes the same way, and takes nothing with it:
-    // the bottom one is then two removals below, and still held.
+    // The middle table goes the same way, named by the call that
+    // removes it, and takes nothing with it: the bottom one is then two
+    // removals below, and still held.
     let mut middle = m.clone();
-    assert_eq!(call(&mut middle, 2, delete(LOWER)), JoinOutcome::Done);
+    assert_eq!(call(&mut middle, 2, delete(LOWER)), JoinOutcome::Waiting);
     assert_eq!(middle.caps().object_kind(lower), Some(Kind::PageTable));
     middle.check().unwrap();
     // The bottom table is now in a table that is only kept, so it is
@@ -1721,16 +1776,17 @@ fn a_table_two_levels_below_a_removal_waits_for_it() {
         table: root(BOTTOM),
         space: root(OTHER_SPACE),
     };
-    assert_eq!(call(&mut middle, 2, elsewhere), JoinOutcome::Busy);
+    assert_eq!(call(&mut middle, 3, elsewhere), JoinOutcome::Busy);
+    // By the record that names the middle table, the nearest above it.
     assert_eq!(middle.held_back_by(elsewhere).iter().flatten().count(), 1);
-    assert_eq!(call(&mut middle, 2, delete(BOTTOM)), JoinOutcome::Waiting);
+    assert_eq!(call(&mut middle, 3, delete(BOTTOM)), JoinOutcome::Waiting);
     assert_eq!(middle.caps().object_kind(bottom), Some(Kind::PageTable));
     middle.check().unwrap();
     assert_eq!(middle.step(through_the_pointer), Ok(JoinOutcome::Loaded));
-    for core in [0, 1, 2] {
+    for core in [0, 1, 2, 3] {
         middle.step(JoinStep::Serve { core }).unwrap();
     }
-    for core in [0, 2] {
+    for core in [0, 2, 3] {
         assert_eq!(
             middle.step(JoinStep::Resume { core }),
             Ok(JoinOutcome::Done)
@@ -1787,7 +1843,7 @@ fn a_table_two_levels_below_a_removal_waits_for_it() {
     cut.check().unwrap();
 
     // Once every core has answered, the frame can be sealed.
-    for core in [1, 2] {
+    for core in [1, 2, 3] {
         m.step(JoinStep::Serve { core }).unwrap();
     }
     assert!(!m.holds(1, f, Access::Write));

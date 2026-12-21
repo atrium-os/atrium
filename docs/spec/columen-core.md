@@ -372,7 +372,8 @@ a planted fault that takes it before the last check must be found.
 
 ## 4c. Decision C-D6: cores, records and holds (step K5)
 
-Not built yet. Put to the review as a design first, as §4b was. The model is
+Not built yet, except the model's changes. Reviewed as a design on 2026-12-21: nothing
+High, three findings taken in, marked "(review)". Put to the review first, as §4b was. The model is
 `joined.rs`: the capability state run by K cores, each with what it runs, the
 record of what it has taken away, and the holds that keep memory from being used
 again while a core or the IOMMU may still reach it.
@@ -394,7 +395,13 @@ has one state and no way back. So it writes its record while it works:
   capabilities given away, and 2 for a table taken out, which names the table
   and its space). A record has room for `RECORD_FULL + STEP_MOST - 1` entries, so
   it cannot overflow.
-- **This needs two changes to the model, made first.** (1) Its rule for a call
+- **This needs changes to the model, made first (done).** A third came out of
+  making them: a lower table that was cut loose and is then removed used to be
+  added to the record of the core that took the upper table out. The kernel
+  spec lets a core write no record but its own (§5.5 rule 6), so the call that
+  removes the table now names it in its own record and waits, and a core that
+  answers a record forgets every pointer to a table it names and what it loaded
+  through it. (1) Its rule for a call
   that removes too much becomes the kernel's: the call stops after the first
   step at which the record is full, instead of "as many steps as stay within the
   bound". (2) Its bound counts what the kernel must count: mappings, tables taken
@@ -414,6 +421,14 @@ a serial number; and the entries. An entry is one of
 | table taken out | the table, the address space it was in | the table |
 | address space or DMA domain destroyed | it | it |
 
+(review, C-K5-1) A table entry holds the address space as well as the table, as
+the model does: translations and remembered table pointers are tagged with the
+space's identifier, so the identifier must not go to a new space while the record
+is unanswered. A destroyed space is named and held even when it has no mapping and
+no table, for the same reason, and because a core that runs nothing may still have
+its root loaded; the identifier is freed at `let_go`. For a destroyed DMA domain
+the device table entry is cleared and invalidated before the IOMMU answers.
+
 and, apart from the entries and not counted with them, **one place for each other
 core**: the thread that core was running and the thread whose floating-point
 registers it has loaded, when this call stopped or destroyed them. A core runs
@@ -421,6 +436,20 @@ one thread and has one set of registers, so these are bounded by the number of
 cores and need no budget. The per-core blocks have no check word: nothing links
 to them, their addresses are fixed at boot, and what they name is followed with
 `Header::lookup`, which finds only the object the link was made for.
+
+(review, C-K5-2) **No refusal follows a removal, and that is made structural.**
+The first entry written in a call sets a mark; any refusal returned after it is
+turned into `Corrupt`, and a planted fault that refuses after `drop_mapping` must
+be found. A call that ends "preempted" with a record waits for every answer
+before its core makes another call: one record a core, which is also what keeps
+the holds on one object at no more than the number of cores. Asserted at `run`.
+
+(review, C-K5-3) **`STEP_MOST` is counted, not argued.** The lockstep run keeps
+the most entries any one step added and fails above the constant; a planted
+fault with one place less must overflow. Two cases are written out: a thread's
+destruction that empties its address-space slot, holding the last capability to
+the space, in the same step as its root slot; and a stale mapping named again
+inside `drop_mapping`.
 
 **Holds.** A header gets a count of the records that name its object (7 bits in
 word 1, beside the flags; one hold for each record however often it names the
@@ -504,6 +533,12 @@ mappings, tables and spaces, `serve` and `resume`, the `Busy` rules; lockstep
 against the joined model without threads. K5b: what a core runs, dispatch, the
 entry and exit checks, threads stopped on other cores, waiting threads leaving
 their core.
+
+**Answers of the review to the questions below:** (1) fine, every step removes at
+least one thing; (2) no, see C-K5-1; (3) fine if an entry first looks in its own
+record and `let_go` lowers once, with at most 63 cores asserted at boot; (4) fine
+with a gate check that the region lies outside every untyped object and no link
+leads into it; (5) fine.
 
 **Questions for the review.**
 
