@@ -64,7 +64,12 @@ const DEVICE_BASE: u64 = 1 << 32;
 const DEVICE_BITS: u8 = 15;
 /// The blocks of the cores, in a world that has cores: after
 /// everything else, in no untyped object.
-const CORE_BASE: u64 = DEVICE_HEADER + HEADER_BYTES;
+/// A second, smaller range of device memory, as a machine has one for
+/// each range of registers of each device.
+const DEVICE2_HEADER: u64 = DEVICE_HEADER + HEADER_BYTES;
+const DEVICE2_BASE: u64 = DEVICE_BASE + (1 << 20);
+const DEVICE2_BITS: u8 = 13;
+const CORE_BASE: u64 = DEVICE2_HEADER + HEADER_BYTES;
 const CORES: usize = 3;
 const CORE_WORDS: u64 = 3 * (12 + 6 * (columen_model::RECORD_ROOM as u64) + 2 * 2 * 2);
 /// The kernel's half of a top table as the hardware layer would have
@@ -521,6 +526,20 @@ impl World {
     }
 
     fn boot_inner(untyped_bits: u8, full: bool, sched: bool, device: bool, cores: bool) -> World {
+        World::boot_regions(untyped_bits, full, sched, usize::from(device), cores)
+    }
+
+    /// A world with `devices` ranges of device memory, none to two. The
+    /// second takes the first free slot of the root CNode, so the
+    /// prepared worlds, which begin there, have one.
+    fn boot_regions(
+        untyped_bits: u8,
+        full: bool,
+        sched: bool,
+        devices: usize,
+        cores: bool,
+    ) -> World {
+        let device = devices != 0;
         let model = if sched {
             S::boot_with_sched_sized(untyped_bits, CNODE_BITS).unwrap()
         } else if full {
@@ -529,7 +548,9 @@ impl World {
             S::boot_sized(untyped_bits, CNODE_BITS).unwrap()
         };
         let model = if device {
-            model.with_device(DEVICE_BITS).unwrap()
+            model
+                .with_devices(&[DEVICE_BITS, DEVICE2_BITS][..devices])
+                .unwrap()
         } else {
             model
         };
@@ -539,6 +560,18 @@ impl World {
             mem.store(template.word(i).unwrap(), kernel_entry(i))
                 .unwrap();
         }
+        let regions = [
+            DeviceMemory {
+                header: Phys::new(DEVICE_HEADER).unwrap(),
+                base: Phys::new(DEVICE_BASE).unwrap(),
+                bits: DEVICE_BITS,
+            },
+            DeviceMemory {
+                header: Phys::new(DEVICE2_HEADER).unwrap(),
+                base: Phys::new(DEVICE2_BASE).unwrap(),
+                bits: DEVICE2_BITS,
+            },
+        ];
         let boot = Boot {
             kernel_half: Some(template),
             root_header: Phys::new(ROOT_HEADER).unwrap(),
@@ -554,11 +587,7 @@ impl World {
                 ]
             }),
             sched_control: sched.then(|| Phys::new(SCHED_HEADER).unwrap()),
-            device: device.then(|| DeviceMemory {
-                header: Phys::new(DEVICE_HEADER).unwrap(),
-                base: Phys::new(DEVICE_BASE).unwrap(),
-                bits: DEVICE_BITS,
-            }),
+            devices: &regions[..devices],
             cores: cores.then(|| CoreMemory {
                 base: Phys::new(CORE_BASE).unwrap(),
                 cores: CORES as u8,
@@ -566,7 +595,7 @@ impl World {
             }),
         };
         assert!(boot.cores.is_none_or(|c| c.words() == CORE_WORDS));
-        let device_index = boot.device_index();
+        let device_indexes = [boot.device_index_of(0), boot.device_index_of(1)];
         let (grant_index, iommu_index) = (boot.exec_grant_index(), boot.iommu_control_index());
         let sched_index = boot.sched_control_index();
         let (kernel, root) = K::boot(mem, KEYS, boot).unwrap();
@@ -612,13 +641,17 @@ impl World {
                 log: Vec::new(),
             }));
         }
-        if device {
-            let slot = S::device_untyped_slot();
-            assert_eq!(u32::from(slot.index) + 1, device_index);
+        for (n, base) in [DEVICE_BASE, DEVICE2_BASE]
+            .into_iter()
+            .enumerate()
+            .take(devices)
+        {
+            let slot = S::device_untyped_slot_of(n);
+            assert_eq!(u32::from(slot.index) + 1, device_indexes[n]);
             let object = w.kernel.cap(w.slot_at(slot)).unwrap().unwrap().object;
             let id = w.model.slot_view(slot).unwrap().cap.unwrap().obj;
             assert!(object.is_device(w.kernel.mem()).unwrap());
-            assert_eq!(object.body(w.kernel.mem()).unwrap().raw(), DEVICE_BASE);
+            assert_eq!(object.body(w.kernel.mem()).unwrap().raw(), base);
             w.headers.insert(id.0, object);
         }
         if full {
@@ -7502,6 +7535,72 @@ fn memory_that_a_record_holds_is_busy_and_then_free() {
     assert_eq!(w.retire(0), Some(JoinOutcome::Done));
     assert_eq!(by(&mut w, 2, make), JoinOutcome::Done);
     assert_eq!(*w.cored().seen.busy.get("Retype").unwrap(), 2);
+}
+
+/// A machine has a range of device memory for each range of registers
+/// of each device: each is an untyped object of its own, with its own
+/// count of frames and its own start, and a frame is of the range it
+/// was made from. (After every call the harness compares each frame's
+/// range, offset and size with the model's.)
+#[test]
+fn two_ranges_of_device_memory_are_two_objects() {
+    let mut w = World::boot_regions(BIG_BITS, true, false, 2, false);
+    let (first, second) = (S::device_untyped_slot_of(0), S::device_untyped_slot_of(1));
+    assert_eq!(second, root(2));
+    let make = |w: &mut World, untyped, kind, bits, dsts: Vec<SlotRef>| {
+        w.apply(&Op::Retype {
+            untyped,
+            kind,
+            bits,
+            dsts,
+        })
+    };
+    assert_eq!(
+        make(&mut w, S::BOOT_UNTYPED_SLOT, Kind::CNode, 0, vec![root(3)]),
+        Ok(true)
+    );
+    let c = object(&w, root(3));
+    let frames: Vec<SlotRef> = (0..4).map(|i| slot(c, i)).collect();
+    assert_eq!(
+        make(&mut w, first, Kind::Frame, 12, frames[..2].to_vec()),
+        Ok(true)
+    );
+    assert_eq!(
+        make(&mut w, second, Kind::Frame, 12, frames[2..].to_vec()),
+        Ok(true)
+    );
+    let regions = [object(&w, first), object(&w, second)];
+    for (i, f) in frames.iter().enumerate() {
+        let region = regions[i / 2];
+        let (of, offset, bits) = w.devices[&object(&w, *f).0];
+        assert_eq!((of, offset, bits), (region.0, (i as u64 % 2) << 12, 12));
+        let cap = w.kernel.cap(w.slot_at(*f)).unwrap().unwrap();
+        assert_eq!(cap.object, w.headers[&region.0]);
+    }
+    // The second range is two pages and both are out: no third.
+    let spare = slot(c, 4);
+    assert!(make(&mut w, second, Kind::Frame, 12, vec![spare]).is_err());
+    assert_eq!(make(&mut w, first, Kind::Frame, 12, vec![spare]), Ok(true));
+    // With its last frame a range starts again from its beginning,
+    // and the other range knows nothing of it.
+    let header = |w: &World, r: usize| w.headers[&regions[r].0];
+    for f in &frames[2..] {
+        assert_eq!(w.apply(&Op::Delete(*f, 10)), Ok(true));
+    }
+    assert_eq!(header(&w, 1).watermark(w.kernel.mem()), Ok(0));
+    assert_eq!(header(&w, 0).watermark(w.kernel.mem()), Ok(3 << 12));
+    assert_eq!(
+        make(&mut w, second, Kind::Frame, DEVICE2_BITS, vec![frames[2]]),
+        Ok(true)
+    );
+    assert_eq!(
+        w.devices[&object(&w, frames[2]).0],
+        (regions[1].0, 0, DEVICE2_BITS)
+    );
+    // A revoke of one range takes its frames and no others.
+    assert_eq!(w.apply(&Op::Revoke(first, 100)), Ok(true));
+    assert!(w.model.slot_view(frames[0]).unwrap().cap.is_none());
+    assert!(w.model.slot_view(frames[2]).unwrap().cap.is_some());
 }
 
 /// A frame of device memory named by a record holds its region: the

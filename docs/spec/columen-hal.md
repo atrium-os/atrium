@@ -202,6 +202,14 @@ x2APIC, the TSC deadline timer with an invariant TSC, `RDTSCP`, PAT, and `RDRAND
   kernel, and the rule below would let a thread's owner stop the machine. A fault of
   `XRSTORS` on the way out to a thread is handled anyway: it suspends that thread with
   a fault message and is the one kernel-mode exception that is not a kernel bug.
+  As the review asked: the recovery is an exception-table entry for that one
+  instruction and no other (any other fault in the kernel still stops the machine);
+  after it the core's registers are a mix of two threads, so the first thing done is
+  to load the initial state from an area of the kernel's own and to record that the
+  core has nobody's registers (nothing is saved back, nothing reaches the next
+  thread); and if it happens under the lock (a dispatch), the core's block is made
+  consistent before the lock is released. Planted fault: the recovery without the
+  reload must show the first thread's state in the mock.
 - **The mask of `XSAVES` and `XRSTORS` is always everything enabled** (XCR0 and the
   supervisor states), one constant; a test with the mock asserts it for every save and
   restore, since a narrower mask leaves the last thread's wide registers to the next.
@@ -329,15 +337,19 @@ it.
   BARs are placed, including not over the kernel's own registers. Later, when drivers
   get configuration access of their own, the kernel owns the bridge windows and checks
   BAR writes.
-- **Device memory** becomes one device untyped object per BAR. `Boot.device` becomes a
-  list (a change in the core and the model, built first). The kernel's own registers
+- **Device memory** becomes one device untyped object per BAR. **Built (H0):**
+  `Boot.devices` is a list; boot refuses a range that overlaps another, or the memory
+  the system is made from, or shares a header; the first range's capability is where
+  it was in the root CNode and the others go downwards from the slot before the
+  SchedControl's (`Boot::device_index_of`; provisional like every root index until
+  they are constants of the ABI). The model has `State::with_devices`. The kernel's own registers
   (IOMMU, HPET if used, the serial port) are never in any of them (C15-1).
 
 ## 10. Order of building
 
 | step | what | checked by |
 |---|---|---|
-| H0 | model and core changes this design needs: the kernel's half of a top table (**built**, §4 step 3); `Boot.device` as a list; `SetTrapPage`; a serve-first mode in lockstep | the gate as it is |
+| H0 | model and core changes this design needs: the kernel's half of a top table (**built**, §4 step 3); device memory as a list (**built**, §9); `SetTrapPage`; a serve-first mode in lockstep | the gate as it is |
 | H1 | `columen-hal`: ACPI parsing (MADT, IVRS, MCFG), memory map to regions, register constants, device table entry and command encoders, `Hardware` and `Mem` over a mock `Cpu` | host tests, fuzzing of the parsers, planted faults |
 | H2 | `columen-arch-x86_64` primitives, `columen-boot`, the kernel binary: boots on one core to a line on the serial port | QEMU in a cloud session as a first check; Vaahana on the Ubuntu box |
 | H3 | the trap path and the root task: a test cell makes every kind of call and reports over serial | the same |
@@ -368,6 +380,11 @@ shared Mac VM.
   binary's call graph is above 12 KiB, and every stack has an unmapped page below it.
   The core has no recursion (to be made a gate check with the call graph). This is a
   bound on what the compiler emitted, per build, not a proof.
+- **The kernel binary never boots the core without core blocks** (`Boot.cores` is
+  `None` only in host tests). With none, nothing is named or held, and a thread on a
+  single core could take out the top table it runs on and install it below another
+  with nothing to say `Busy`. One core is a kernel with one block. A gate check on
+  the binary's boot path, not a convention (review of H0).
 - **Build flags**: shrink wrapping off, as in the gate today, until the compiler issue
   (T-1) is fixed; the kernel build and the gate share one file of flags so they cannot
   differ.

@@ -1481,6 +1481,11 @@ mod tests {
     fn boot_refuses_blocks_that_overlap_anything() {
         const BASE: u64 = 0x10_0000;
         let at = |offset: u64| Phys::new(BASE + offset).unwrap();
+        let devices = [DeviceMemory {
+            header: at(0x88c0),
+            base: at(0x10000),
+            bits: 14,
+        }];
         let boot = |cores: u64| Boot {
             root_header: at(0x8800),
             root_body: at(0x8000),
@@ -1490,11 +1495,7 @@ mod tests {
             untyped_bits: 15,
             controls: None,
             sched_control: Some(at(0x8880)),
-            device: Some(DeviceMemory {
-                header: at(0x88c0),
-                base: at(0x10000),
-                bits: 14,
-            }),
+            devices: &devices,
             cores: Some(CoreMemory {
                 base: at(cores),
                 cores: 2,

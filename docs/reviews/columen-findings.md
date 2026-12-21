@@ -2560,4 +2560,20 @@ while a record names it; nothing clears it in a removing call or at `let_go`.
 Model: `Obj.kernel_half`, joined invariant `NoKernelHalf`. Lockstep: the flag
 and all 256 entries compared after every step, the entries of every loaded
 root checked; test `a_top_table_keeps_the_kernels_half_until_it_goes_in_elsewhere`.
-Planted faults (`/tmp/k1m/runh0.py`): 5, all found. To be closed by the review.
+Planted faults (`/tmp/k1m/runh0.py`): 5, all found. **Closed by the review**
+(e9b7c3f), with three things taken: the copy is skipped for a table that kept
+its half only because the template never changes (said beside it); the kernel
+binary must refuse to boot without core blocks (design §11, a gate check when
+the binary exists); the entries against the template are checked in lockstep.
+
+**Device memory as a list (H0, second part).** `Boot.devices` is a slice of
+ranges, one untyped object each; boot refuses overlap with another range or
+with ordinary memory and a shared header, and a kernel half inside any of
+them. Model `State::with_devices`. The lockstep worlds have a root CNode of
+seven slots, so a second range fits only in a world of its own: test
+`two_ranges_of_device_memory_are_two_objects`; the random runs still have
+one range. Unit tests `boot_takes_device_memory_only_as_whole_regions_that_are_apart`,
+`boot_refuses_a_kernel_half_that_a_user_could_reach`. Planted faults
+(`/tmp/k1m/rund.py`): 6, 5 found; the sixth (the check that a root slot is
+empty before a boot capability goes in) cannot be reached while the indexes
+differ, and stays as a guard.

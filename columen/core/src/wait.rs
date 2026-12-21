@@ -1114,7 +1114,7 @@ mod tests {
             untyped_bits: 15,
             controls: None,
             sched_control: Some(at(0x8880)),
-            device: None,
+            devices: &[],
             cores: None,
             kernel_half: None,
         };

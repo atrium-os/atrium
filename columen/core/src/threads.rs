@@ -485,7 +485,7 @@ mod tests {
             untyped_bits: 15,
             controls: None,
             sched_control: Some(at(0x8880)),
-            device: None,
+            devices: &[],
             cores: None,
             kernel_half: None,
         };
@@ -520,20 +520,60 @@ mod tests {
         w
     }
 
-    /// Device memory is a region or it is not handed out: a size the
-    /// kernel makes untyped objects of, at a multiple of it, with a
+    /// The kernel's half of a top table is copied from words that no
+    /// user can come to write: boot refuses them inside the memory the
+    /// system is made from and inside a device's.
+    #[test]
+    fn boot_refuses_a_kernel_half_that_a_user_could_reach() {
+        use crate::kernel::DeviceMemory;
+        let at = |offset: u64| Phys::new(BASE + offset).unwrap();
+        let far = 1u64 << 40;
+        let devices = [DeviceMemory {
+            header: at(0x88c0),
+            base: Phys::new(far).unwrap(),
+            bits: 14,
+        }];
+        let boot = |half: u64| {
+            let b = Boot {
+                root_header: at(0x8800),
+                root_body: at(0x8000),
+                root_slot_bits: 4,
+                untyped_header: at(0x8840),
+                untyped_base: at(0),
+                untyped_bits: 15,
+                controls: None,
+                sched_control: None,
+                devices: &devices,
+                cores: None,
+                kernel_half: Some(Phys::new(half).unwrap()),
+            };
+            Kernel::boot(M::new(at(0), 0), KEYS, b).is_ok()
+        };
+        assert!(boot(BASE + 0x9000));
+        // Wholly inside, and with only its end or its start inside.
+        assert!(!boot(BASE + 0x1000));
+        assert!(!boot(BASE + 0x8000 - 8));
+        assert!(!boot(far + 0x1000));
+        assert!(!boot(far - 0x800 + 8));
+        assert!(!boot(far + 0x4000 - 8));
+        assert!(boot(far + 0x4000));
+        assert!(boot(far - 0x800));
+    }
+
+    /// Device memory is a list of regions or it is not handed out:
+    /// each a size the kernel makes untyped objects of, at a multiple
+    /// of it, apart from the others and from ordinary memory, with a
     /// slot of the root CNode for its capability.
     #[test]
-    fn boot_takes_device_memory_only_as_a_whole_region() {
+    fn boot_takes_device_memory_only_as_whole_regions_that_are_apart() {
+        use crate::kernel::DeviceMemory;
         let at = |offset: u64| Phys::new(BASE + offset).unwrap();
-        let device = |base: u64, bits| {
-            Some(crate::kernel::DeviceMemory {
-                header: at(0x88c0),
-                base: Phys::new(base).unwrap(),
-                bits,
-            })
+        let device = |n: u64, base: u64, bits| DeviceMemory {
+            header: at(0x88c0 + n * 0x40),
+            base: Phys::new(base).unwrap(),
+            bits,
         };
-        let boot = |root_slot_bits, device| {
+        let boot = |root_slot_bits, devices: &[DeviceMemory]| {
             let b = Boot {
                 root_header: at(0x8800),
                 root_body: at(0x8000),
@@ -543,42 +583,65 @@ mod tests {
                 untyped_bits: 15,
                 controls: None,
                 sched_control: None,
-                device,
+                devices,
                 cores: None,
                 kernel_half: None,
             };
+            let indexes = [b.device_index_of(0), b.device_index_of(1)];
             Kernel::boot(M::new(at(0), 0x5a5a_5a5a_5a5a_5a5a), KEYS, b)
-                .map(|(k, root)| (k, root, b))
+                .map(|(k, root)| (k, root, indexes))
         };
         let far = 1u64 << 40;
+        let good = device(0, far, 14);
         for (slots, d) in [
-            (4, device(far + 0x1000, 14)),
-            (4, device(far, crate::kernel::MIN_UNTYPED_BITS - 1)),
-            (4, device(0, crate::kernel::MAX_UNTYPED_BITS + 1)),
+            (4, &[device(0, far + 0x1000, 14)][..]),
+            (
+                4,
+                &[device(0, far, crate::kernel::MIN_UNTYPED_BITS - 1)][..],
+            ),
+            (4, &[device(0, 0, crate::kernel::MAX_UNTYPED_BITS + 1)][..]),
             // Four slots: the one for device memory would be the
             // root CNode's own.
-            (2, device(far, 14)),
+            (2, &[good][..]),
+            // Over the memory the system is made from.
+            (4, &[device(0, BASE, 12)][..]),
+            // Two that share memory, wholly or in part; two with one
+            // header.
+            (4, &[good, device(1, far, 14)][..]),
+            (4, &[good, device(1, far + 0x2000, 13)][..]),
+            (4, &[device(1, far, 12), device(1, far + 0x4000, 12)][..]),
+            // Eight slots: the second would take the boot untyped
+            // object's.
+            (
+                3,
+                &[
+                    good,
+                    device(1, far + 0x4000, 12),
+                    device(2, far + 0x8000, 12),
+                ][..],
+            ),
         ] {
             assert!(
                 matches!(boot(slots, d), Err(Fault::BadAddress(_))),
                 "{d:?} in {slots}"
             );
         }
-        let (k, root, b) = boot(4, device(far, 14)).unwrap();
-        let s = k
-            .slot(SlotName {
-                cnode: root,
-                index: b.device_index(),
-            })
-            .unwrap();
-        let cap = k.cap(s).unwrap().unwrap();
-        assert_eq!((cap.kind, cap.rights), (ObjectType::Untyped, Rights::ALL));
-        assert_eq!(cap.device, None);
-        let m = k.mem();
-        assert_eq!(cap.object.is_device(m), Ok(true));
-        assert_eq!(cap.object.body(m).map(Phys::raw), Ok(far));
-        assert_eq!((cap.object.bits(m), cap.object.caps(m)), (Ok(14), Ok(1)));
-        assert_eq!(cap.object.at(), at(0x88c0));
+        let second = device(1, far + 0x4000, 12);
+        let (k, root, indexes) = boot(4, &[good, second]).unwrap();
+        assert_eq!(indexes, [13, 11]);
+        for (index, d) in indexes.into_iter().zip([good, second]) {
+            let s = k.slot(SlotName { cnode: root, index }).unwrap();
+            let cap = k.cap(s).unwrap().unwrap();
+            assert_eq!((cap.kind, cap.rights), (ObjectType::Untyped, Rights::ALL));
+            assert_eq!(cap.device, None);
+            let m = k.mem();
+            assert_eq!(cap.object.is_device(m), Ok(true));
+            assert_eq!(cap.object.body(m), Ok(d.base));
+            assert_eq!(
+                (cap.object.bits(m), cap.object.caps(m)),
+                (Ok(d.bits), Ok(1))
+            );
+        }
     }
 
     #[test]

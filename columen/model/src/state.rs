@@ -844,27 +844,67 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// # Errors
     /// `BadArgument` as [`State::boot_with_device`].
     pub fn with_device(self, device_bits: u8) -> Result<Self, Error> {
-        if OBJS < 5 || CN < 5 || !(MIN_UNTYPED_BITS..=MAX_UNTYPED_BITS).contains(&device_bits) {
-            return Err(Error::BadArgument);
+        self.with_devices(&[device_bits])
+    }
+
+    /// The slot of the root CNode where [`State::with_devices`] puts the
+    /// capability to the untyped object of range `n` of device memory:
+    /// [`State::device_untyped_slot`] for the first, and for the others
+    /// downwards from the slot before the SchedControl's.
+    pub fn device_untyped_slot_of(n: usize) -> SlotRef {
+        match n {
+            0 => Self::device_untyped_slot(),
+            n => SlotRef {
+                cnode: Self::ROOT_CNODE,
+                index: u16::try_from(CN.saturating_sub(4).saturating_sub(n)).unwrap_or(u16::MAX),
+            },
         }
+    }
+
+    /// Give a freshly booted state device memory in several ranges, as
+    /// a machine has it: one untyped object for each, of `2^bits`
+    /// units, apart from each other and from everything else.
+    ///
+    /// # Errors
+    /// `BadArgument` if the tables are too small for the ranges, or a
+    /// size is out of range.
+    pub fn with_devices(self, bits: &[u8]) -> Result<Self, Error> {
         let mut s = self;
-        let id = u16::try_from(OBJS.saturating_sub(3)).map_err(|_| Error::BadArgument)?;
-        *s.obj_mut(ObjId(id))? = Obj {
-            kind: Some(Kind::Untyped),
-            base: 1u64 << 51,
-            bits: device_bits,
-            caps: 1,
-            device: true,
-            ..Obj::FREE
-        };
-        s.slot_mut(Self::device_untyped_slot())?.cap = Some(Cap {
-            obj: ObjId(id),
-            kind: Kind::Untyped,
-            rights: Rights::ALL,
-            badge: 0,
-            bound: None,
-            ticket: None,
-        });
+        for (n, device_bits) in bits.iter().copied().enumerate() {
+            let room = n.saturating_add(5);
+            if OBJS < room
+                || CN < room
+                || !(MIN_UNTYPED_BITS..=MAX_UNTYPED_BITS).contains(&device_bits)
+            {
+                return Err(Error::BadArgument);
+            }
+            let back = if n == 0 { 3 } else { n.saturating_add(4) };
+            let id = u16::try_from(OBJS.saturating_sub(back)).map_err(|_| Error::BadArgument)?;
+            let slot = Self::device_untyped_slot_of(n);
+            if s.obj(ObjId(id))?.kind.is_some() || s.slot(slot)?.cap.is_some() {
+                return Err(Error::BadArgument);
+            }
+            let offset = u64::try_from(n)
+                .ok()
+                .and_then(|n| n.checked_shl(40))
+                .ok_or(Error::BadArgument)?;
+            *s.obj_mut(ObjId(id))? = Obj {
+                kind: Some(Kind::Untyped),
+                base: (1u64 << 51) | offset,
+                bits: device_bits,
+                caps: 1,
+                device: true,
+                ..Obj::FREE
+            };
+            s.slot_mut(slot)?.cap = Some(Cap {
+                obj: ObjId(id),
+                kind: Kind::Untyped,
+                rights: Rights::ALL,
+                badge: 0,
+                bound: None,
+                ticket: None,
+            });
+        }
         Ok(s)
     }
 

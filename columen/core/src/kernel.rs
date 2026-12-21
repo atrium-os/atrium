@@ -148,7 +148,7 @@ pub struct SlotName {
 /// What the loader hands the kernel: where the two objects made at
 /// boot are. None of the ranges may overlap another.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Boot {
+pub struct Boot<'a> {
     /// 64 bytes for the root CNode's header.
     pub root_header: Phys,
     /// The root CNode's slots.
@@ -171,13 +171,16 @@ pub struct Boot {
     /// processor time is handed out (kernel spec §3.2). `None` for a
     /// system in which no thread but the root task's ever runs.
     pub sched_control: Option<Phys>,
-    /// The memory of devices that drivers are to reach: one untyped
-    /// object that only frames are made from, and that the kernel
-    /// never reads or writes. Which memory is a device's is decided
-    /// here and nowhere else; the ranges the kernel drives itself are
-    /// in no untyped object at all (kernel spec §3.2). `None` for a
-    /// system with no device memory to hand out.
-    pub device: Option<DeviceMemory>,
+    /// The memory of devices that drivers are to reach: for each
+    /// range (one for each range of registers of each device, as the
+    /// hardware layer found them) one untyped object that only frames
+    /// are made from, and that the kernel never reads or writes. Which
+    /// memory is a device's is decided here and nowhere else; the
+    /// ranges the kernel drives itself are in no untyped object at all
+    /// (kernel spec §3.2). Empty for a system with no device memory to
+    /// hand out. No range may overlap another, or the memory the
+    /// system is made from.
+    pub devices: &'a [DeviceMemory],
     /// The memory for the cores' blocks: [`CoreMemory::words`] words
     /// that lie in no untyped object. `None` for one core and no
     /// IOMMU: nothing then holds a translation the kernel has not
@@ -203,7 +206,7 @@ pub struct DeviceMemory {
     pub bits: u8,
 }
 
-impl Boot {
+impl Boot<'_> {
     /// The index, in the root CNode, of the capability to the ExecGrant
     /// object: the last slot.
     #[must_use]
@@ -219,11 +222,24 @@ impl Boot {
         self.exec_grant_index().saturating_sub(1)
     }
 
-    /// The index, in the root CNode, of the capability to the device
-    /// untyped object: two before the last.
+    /// The index, in the root CNode, of the capability to the untyped
+    /// object of the first range of device memory: two before the
+    /// last.
     #[must_use]
     pub fn device_index(&self) -> u32 {
         self.exec_grant_index().saturating_sub(2)
+    }
+
+    /// The index, in the root CNode, of the capability to the untyped
+    /// object of range `n` of device memory: [`Boot::device_index`] for
+    /// the first, and for the others downwards from the slot before
+    /// the SchedControl's.
+    #[must_use]
+    pub fn device_index_of(&self, n: u32) -> u32 {
+        match n {
+            0 => self.device_index(),
+            n => self.sched_control_index().saturating_sub(n),
+        }
     }
 
     /// The index, in the root CNode, of the capability to the
@@ -322,7 +338,7 @@ impl<M: Mem> Kernel<M> {
     /// # Errors
     /// `BadAddress` if a size or an alignment is out of range;
     /// `NoMemory` if a range is not memory.
-    pub fn boot(mut mem: M, keys: Keys, b: Boot) -> Result<(Self, Header), Fault> {
+    pub fn boot(mut mem: M, keys: Keys, b: Boot<'_>) -> Result<(Self, Header), Fault> {
         let bad = Fault::BadAddress(b.untyped_base.raw());
         if !(1..=MAX_CNODE_SLOT_BITS).contains(&b.root_slot_bits)
             || !(MIN_UNTYPED_BITS..=MAX_UNTYPED_BITS).contains(&b.untyped_bits)
@@ -371,13 +387,31 @@ impl<M: Mem> Kernel<M> {
             None,
             None,
             None,
-            None,
         ];
-        if let Some(d) = b.device {
-            let index = b.device_index();
+        // Whether two ranges, each a power of two of bytes, are apart.
+        let apart = |a: Phys, a_bits: u8, c: Phys, c_bits: u8| {
+            let a_end = 1u64
+                .checked_shl(u32::from(a_bits))
+                .and_then(|n| a.raw().checked_add(n));
+            let c_end = 1u64
+                .checked_shl(u32::from(c_bits))
+                .and_then(|n| c.raw().checked_add(n));
+            a_end
+                .zip(c_end)
+                .is_some_and(|(a_end, c_end)| a_end <= c.raw() || c_end <= a.raw())
+        };
+        for (n, d) in b.devices.iter().enumerate() {
+            let n = u32::try_from(n).map_err(|_| bad)?;
+            let index = b.device_index_of(n);
+            let before = b.devices.iter().take(usize::try_from(n).map_err(|_| bad)?);
             if index <= BOOT_UNTYPED_INDEX
                 || !(MIN_UNTYPED_BITS..=MAX_UNTYPED_BITS).contains(&d.bits)
                 || !d.base.aligned(u32::from(d.bits))
+                || !apart(d.base, d.bits, b.untyped_base, b.untyped_bits)
+                || !before
+                    .clone()
+                    .all(|o| apart(d.base, d.bits, o.base, o.bits))
+                || before.clone().any(|o| o.header == d.header)
             {
                 return Err(bad);
             }
@@ -397,7 +431,7 @@ impl<M: Mem> Kernel<M> {
                     zeroed: false,
                 },
             )?;
-            made[5] = Some((index, object, ObjectType::Untyped));
+            Self::boot_cap(&mut mem, keys, root, index, object, ObjectType::Untyped)?;
         }
         // A control object is its header: there is nothing else to
         // it, so the header names itself as the body.
@@ -447,7 +481,6 @@ impl<M: Mem> Kernel<M> {
                     ObjectType::IommuControl,
                 )),
                 made[4],
-                made[5],
             ];
         }
         if let Some(k) = b.kernel_half {
@@ -460,8 +493,11 @@ impl<M: Mem> Kernel<M> {
                 let other = from.raw().checked_add(bytes)?;
                 Some(end <= from.raw() || other <= k.raw())
             };
-            let device = b.device.map_or(Some(true), |d| apart(d.base, d.bits));
-            if apart(b.untyped_base, b.untyped_bits) != Some(true) || device != Some(true) {
+            let device = b
+                .devices
+                .iter()
+                .all(|d| apart(d.base, d.bits) == Some(true));
+            if apart(b.untyped_base, b.untyped_bits) != Some(true) || !device {
                 return Err(bad);
             }
         }
@@ -472,18 +508,17 @@ impl<M: Mem> Kernel<M> {
             let root_bytes = words.checked_mul(8).ok_or(bad)?;
             let headers = [Some(b.root_header), Some(b.untyped_header), b.sched_control];
             let controls = b.controls.into_iter().flatten().map(Some);
-            let device = b.device.map(|d| d.header);
             let mut clear =
                 c.valid() && c.apart(b.untyped_base, untyped) && c.apart(b.root_body, root_bytes);
             for h in headers
                 .into_iter()
                 .chain(controls)
-                .chain([device])
+                .chain(b.devices.iter().map(|d| Some(d.header)))
                 .flatten()
             {
                 clear &= c.apart(h, HEADER_BYTES);
             }
-            if let Some(d) = b.device {
+            for d in b.devices {
                 let bytes = 1u64.checked_shl(u32::from(d.bits)).ok_or(bad)?;
                 clear &= c.apart(d.base, bytes);
             }
@@ -493,22 +528,7 @@ impl<M: Mem> Kernel<M> {
             mem.zero(c.base, c.words())?;
         }
         for (index, object, kind) in made.into_iter().flatten() {
-            let s = SlotAt::in_cnode(&mem, root, index)?.ok_or(bad)?;
-            object.set_caps(&mut mem, 1)?;
-            s.fill(
-                &mut mem,
-                keys,
-                CapWord {
-                    object,
-                    kind,
-                    rights: Rights::ALL,
-                    zombie: false,
-                    revoking: false,
-                    device: None,
-                },
-                0,
-                0,
-            )?;
+            Self::boot_cap(&mut mem, keys, root, index, object, kind)?;
         }
         Ok((
             Kernel {
@@ -526,6 +546,37 @@ impl<M: Mem> Kernel<M> {
             },
             root,
         ))
+    }
+
+    /// Put the capability to an object made at boot into the root
+    /// CNode: the first and only one, with every right.
+    fn boot_cap(
+        mem: &mut M,
+        keys: Keys,
+        root: Header,
+        index: u32,
+        object: Header,
+        kind: ObjectType,
+    ) -> Result<(), Fault> {
+        let s = SlotAt::in_cnode(mem, root, index)?.ok_or(Fault::BadAddress(root.at().raw()))?;
+        if s.cap(mem, keys)?.is_some() {
+            return Err(Fault::BadAddress(object.at().raw()));
+        }
+        object.set_caps(mem, 1)?;
+        s.fill(
+            mem,
+            keys,
+            CapWord {
+                object,
+                kind,
+                rights: Rights::ALL,
+                zombie: false,
+                revoking: false,
+                device: None,
+            },
+            0,
+            0,
+        )
     }
 
     /// The memory, to read.

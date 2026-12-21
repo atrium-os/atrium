@@ -132,6 +132,8 @@ impl<M: Mem> Kernel<M> {
             let above_born = s.born(&self.mem)?;
             // Commit.
             if scap.kind == ObjectType::AddressSpace {
+                // A table that kept the half is not written again:
+                // right only because what boot gave never changes.
                 if !has_half {
                     t.set_kernel_half(&mut self.mem, Some(self.kernel_half))?;
                 }
