@@ -1,0 +1,316 @@
+# Columen: the hardware layer (design, before any code)
+
+> **Research track. This does not change Atrium as it is built today.** Atrium ships on
+> the FreeBSD kernel. Columen lives in `columen/` with its own scripts and gates (kernel
+> spec §20).
+
+Status: **design for review, 2026-12-21. Nothing here is built.** It follows
+`columen-core.md` (steps K1 to K5, all reviewed) and is the first part of Columen with
+`unsafe` code, so it is put to the review thread before a line is written, as K5 was.
+Kernel spec: `atrium-microkernel.md` §5 (entry, the lock), §7 (devices), §14 (boot),
+§15 (hardware). Process: `columen-engineering.md`.
+
+## 1. What is fixed already
+
+`columen-core` is complete as logic: capabilities, memory, tables, threads, waiting,
+cores and records. It reaches the machine through two traits and three entry points.
+
+| from the core | what the hardware layer must give |
+|---|---|
+| `Mem` (load, store, zero a word by physical address) | the direct map, checked against the RAM map |
+| `Hardware` (interrupt cores, forget, forget a space, the three IOMMU requests, load a top table, load and unload registers) | the processor and the IOMMU |
+| `Boot` (untyped memory, device memory, core blocks, the key) | what the loader found |
+| `Kernel::run`, `serve`, `retire`, `dispatch`, `yield_core`, `save_registers`, `tick`, `iommu_answered` | calls made by the trap path, the interrupt path and the idle loop, each under the lock |
+
+The reviews left a list for this layer. Each item has a place below (§12 is the table).
+
+## 2. Decision H-D1: the unsafe part is primitives only
+
+Three crates, as the engineering document planned, with one rule added.
+
+| crate | content | `unsafe` |
+|---|---|---|
+| `columen-hal` | everything about the hardware that is a *decision*: the format of ACPI tables and what is read from them, the memory map turned into untyped regions, control register and MSR values, the IOMMU's device table entries and commands, the interrupt controller's register values, the order of bring-up, the implementation of `Hardware` and `Mem` | forbidden |
+| `columen-arch-x86_64` | the *primitives*: read and write a word of physical memory, a control register, an MSR, an I/O port; `invlpg`; `xsaves`/`xrstors`; the entry and exit stubs in assembly; the stack switch | the only place |
+| `columen-boot` | the UEFI loader (§4) | its own ledger |
+| `columen-kernel` | the binary: core, hal, one arch, the panic handler | forbidden |
+
+`columen-hal` is written against a small trait `Cpu` that the arch crate implements with
+its primitives and that tests implement with a recording mock. So the code that decides
+*which* value goes into CR3, which bits a device table entry has, or in which order the
+records are served, is safe Rust that runs on any host, with tests, planted faults and
+the lockstep harness. The arch crate has no `if` that is a policy.
+
+The rule for the gate: every `unsafe` block in the arch crate is one primitive (one
+instruction, or one volatile access), has a `SAFETY:` comment and a row in
+`columen/TRUSTED.md`; the gate counts them and compares with the ledger. The assembly
+stubs are listed whole.
+
+What this does not buy: a primitive used with a wrong value still breaks the machine.
+A wrong CR3 is not undefined behaviour in Rust's sense inside `hal`; it is a broken
+kernel. The defence is the mock: the sequence of primitive calls for each `Hardware`
+method is asserted in host tests (§11).
+
+## 3. Decision H-D2: x86-64 first, with what the two target machines have
+
+Targets: Vaahana `x86-sys` and the R9700 box (AMD, Zen 5). The kernel refuses to boot,
+with a line on the serial port, unless the processor has all of:
+
+long mode with NX, 1 GiB pages, SMEP, SMAP, UMIP, global pages, `FSGSBASE`, `XSAVES`,
+x2APIC, the TSC deadline timer with an invariant TSC, `RDTSCP`, PAT, and `RDRAND` or
+`RDSEED`.
+
+- **FRED is not used in the first version.** Zen 5 does not have it (AMD has said Zen 6 will). The entry is
+  `SYSCALL`, with `IRET` out whenever the return is not provably safe for `SYSRET`
+  (kernel spec §5.2). The entry code is behind one function of the `Cpu` trait, so FRED
+  is a second implementation later, not a change of design.
+- **PCID is not used in the first version.** Every change of CR3 flushes what is not
+  global. This is the simple answer to the review's point on tags (C-K5b-5): there are
+  none, so none is reused. The cost is a full flush at each switch between address
+  spaces; measured at M1, and PCID comes back then with the rule "a tag is given out
+  again only at `let_go` of the space" (C29).
+- CR4, CR0 and EFER values are constants in `hal`, written once per core at bring-up and
+  read back; a mismatch stops the boot. CR0.WP, CR4.SMEP, SMAP, UMIP, PGE, OSXSAVE,
+  FSGSBASE on; EFER.NXE, SCE on. CET (shadow stack, IBT) is in the spec and is left for
+  the step after M1, noted here so it is not forgotten.
+- PAT: entry 3 is uncached, for device frames (C30-3); the model's `Mapping.uncached`
+  selects it. The PAT MSR value is one constant, the same on every core.
+- arm64 is not designed here. The traits are meant to fit it (the `Hardware` trait has
+  nothing of x86 in it); it gets its own document when x86-64 boots.
+
+## 4. Boot
+
+1. **`columen-boot`**, a UEFI application. It reads the kernel image and the root task
+   image (in the first version both are inside the loader's own image), takes the memory
+   map, the ACPI root pointer and 32 bytes from `EFI_RNG_PROTOCOL` if present, builds
+   the first page tables, leaves boot services and jumps to the kernel with one
+   structure, `BootInfo` (versioned, kernel spec §13.2).
+   It uses the `uefi` crate (MIT OR Apache-2.0 in its current releases, checked on
+   crates.io 2026-12-21; older releases were MPL-2.0, so the version is pinned and the
+   licence audit runs when it is added). Writing the protocol structures out by hand
+   would be more unsafe code of our own for six calls. The crate is in the loader only,
+   never in the kernel, and goes into the trusted-base table.
+   Measured boot (TPM, signed images) is in the kernel spec §14 and not in this step.
+2. **The kernel's memory, all made at boot.** The kernel has no memory of its own after
+   boot (kernel spec §3.2). From the RAM the map calls free, the kernel takes at boot,
+   once: its page tables (the direct map of all RAM with 1 GiB and 2 MiB pages, its own
+   image, the kernel's device registers), one stack of 16 KiB per core with an unmapped
+   page below it, three small stacks per core for NMI, double fault and machine check,
+   the per-core blocks of K5, the IOMMU's device table and command buffer, and the
+   `BootInfo` copy. Everything else that is RAM becomes untyped memory for the root
+   task. The list of what was taken is in the boot information the root task gets.
+3. **The kernel's half of every top table.** The 256 upper entries of the kernel's top
+   table point to tables made in step 2 and never change afterwards. When a `PageTable`
+   becomes a top table (`MapTable` at the top) those 256 entries are copied into it, and
+   cleared when it comes out (C-D4 said this was for this layer). Because the tables
+   below never change, no top table ever needs to be updated later. The copy is a new
+   `Hardware` method, `adopt_top(table)` and `release_top(table)`, so the core stays free
+   of the format. User entries are 0 to 255 only, which the core already enforces
+   (C19-3). Kernel entries have the global bit; user-reachable bits are off.
+   The kernel is mapped but not readable in user spaces, as kernel spec §5.3 says for
+   processors without Meltdown. The boot check for that is the CPUID/`ARCH_CAPABILITIES`
+   bit; a vulnerable processor is refused in the first version (no trampoline yet).
+4. **Devices blocked first.** Before interrupts are on and before the root task exists,
+   the IOMMU is on with every device table entry valid and blocking (§9).
+5. **The root task** is an ordinary first cell: the kernel calls `Kernel::boot`, makes
+   its CNode, thread, address space and tables with the same functions a `Retype` uses,
+   maps the image (sealed, executable where the image says so), puts all untyped and
+   device capabilities and the control objects into its CNode, and dispatches it on the
+   boot core. Other cores idle until the root task makes threads for them.
+
+## 5. Entering and leaving the kernel
+
+- One kernel stack per core; the kernel runs with interrupts masked and never sleeps
+  (kernel spec §5.4). An entry saves the thread's registers into the thread object
+  (through `Mem`, like everything else), takes the lock, calls into the core, releases
+  the lock, and returns to whatever thread the core runs then.
+- **`SYSCALL` only from the trap page.** The return address the processor saved must lie
+  in the trap page registered for the address space; otherwise the entry is a fault
+  message, or with trap dispatch on, a resume at the registered entry (kernel spec
+  §5.2). `SetTrapPage` is in the ABI and not in the core yet: it is built with this
+  step, model first.
+- **A call that was not made is made again** (C-K5b-5, C41-1). When `run` answers
+  `Ran::Stopped`, nothing is written to the thread's result registers and its saved
+  instruction pointer is put back to the trap instruction (the return address less the
+  two bytes of `SYSCALL`). When the thread next runs, it traps again. The same for a
+  thread that is preempted by an interrupt between the trap and the lock. A test with
+  the mock asserts that `Stopped` writes no result register.
+- **`swapgs`.** The kernel is entered from user mode by `SYSCALL`, interrupts and
+  exceptions, and from kernel mode only at one place: the idle loop, which runs with
+  the kernel's GS base. NMI and machine check use their own stacks and read the GS base
+  MSR to decide, never the saved privilege level. With `FSGSBASE` on, user code can set
+  its GS base to anything, so no path trusts it.
+- Exceptions in the kernel (page fault, general protection, double fault) are a kernel
+  bug: print the registers on the serial port and stop every core. No recovery in the
+  first version.
+- **Registers of the floating-point unit** are switched eagerly at `load_registers` and
+  `unload_registers` with `XSAVES`/`XRSTORS`. No use of CR0.TS: a core never runs a
+  thread while another thread's registers are loaded, which is the rule the harness
+  already checks, and the lazy scheme leaks on some processors. The model's "registers
+  stay on the core" then means: they stay while the core idles or runs the kernel.
+  XCR0 is x87, SSE, AVX and AVX-512 where present; the save area (up to about 2.7 KiB)
+  is part of the thread object, whose size grows for it. AMX is left off.
+
+## 6. The lock, and serving records
+
+- One ticket lock, a word in boot memory (kernel spec §5.4: fair, one lock, measured
+  before anything finer). Interrupts are masked while waiting for it and while holding
+  it.
+- **Nobody waits holding the lock** (§5.5 rule 1). A core whose call is `Waiting`
+  releases the lock and loops: take the lock, serve, try to retire, release, `pause`.
+- **Every time a core takes the lock it serves first**: all records that wait for it,
+  in the order they were posted, in that one locked section (§5.5 rule 6, C-K5-4).
+  So a core that spins for the lock needs no poll of its own: the holder never waits,
+  the lock is fair, and the core serves as soon as it has it. The interrupt sent by
+  `Hardware::interrupt` is only for cores in user mode or idle. This is a narrowing of
+  what the model allows (the model lets a core make a call before it serves), so no
+  model change is needed; the lockstep run gets a mode that serves before every call.
+- **The interrupt for serving** is one fixed vector. Its handler takes the lock (which
+  serves) and returns. A core that idles has interrupts on at exactly one instruction
+  (`sti; hlt`).
+- §5.5 rule 6 allows a core to clear its bit without the lock. Not used in the first
+  version: serving is always under the lock. Simpler, and it is what was tested in K5.
+- How long a `Waiting` core spins with interrupts masked is bounded by the other cores'
+  longest locked section and by the IOMMU's completion. Measured at M1; if the IOMMU
+  makes it long, the wait moves to the thread (the core runs others meanwhile), which
+  needs "one record per thread" and so a model change. Not now.
+
+## 7. The `Hardware` methods on x86-64
+
+| method | what the processor is told |
+|---|---|
+| `interrupt(cores)` | one x2APIC IPI per set bit, the serve vector |
+| `forget(core, space, vaddr, bits)` | `invlpg` for each 4 KiB page of the range if it is at most 32 pages, else as `forget_space`. Done on the serving core for itself. With no tags a core holds only translations of the space it has loaded, so invalidating for another space is wasted work and never wrong |
+| `forget_space(core, space)` | write CR3 again with the same value: everything not global goes, and with it every cached pointer to a table (C19-1) |
+| `load_root(core, Some(table))` | CR3 = the table's first page |
+| `load_root(core, None)` | CR3 = the kernel's own top table, which maps nothing of any cell (C-K5-1 (b)). An idle core is always in this state |
+| `adopt_top`, `release_top` | §4 step 3 |
+| `load_registers`, `unload_registers` | §5 |
+| `device_forget`, `device_forget_domain`, `device_wait` | §9 |
+
+Intel's manual says `invlpg` also drops every cached table pointer of the current
+address space; AMD's manual was not at hand, so that is still to check. The design does
+not depend on it: every removal of a table is a `forget_space`.
+
+## 8. Interrupts and time
+
+- x2APIC only (register access by MSR, no mapping). The legacy PIC is masked at boot.
+- The timer is the local APIC in TSC deadline mode. Its interrupt calls `Kernel::tick`
+  and is the preemption point of long calls.
+- Device interrupts go through the IOMMU's interrupt remapping table to `IRQHandler`
+  objects and notifications. **Not in this step**: notifications and `IrqControl` are in
+  the ABI and the model's plans, not in the core. Until then the remapping table is
+  valid and empty, so no device can interrupt.
+- The scheduler: the core has `dispatch(core, thread)` and no policy. This step uses the
+  smallest thing that boots (the root task's thread on the boot core, run until it
+  blocks). The real scheduler (`SchedContext` budgets, kernel spec §8) is a step of the
+  core with a model, before more than one cell runs.
+
+## 9. The IOMMU
+
+AMD-Vi first (the R9700 box); VT-d behind the same four functions when a machine needs
+it.
+
+- **Boot checks, each a refusal to start with a serial line** (C-K2c2-1): the IVRS
+  table is parsed in `hal` (safe code, fuzzed on the host). Exclusion ranges are never
+  programmed. A unity-mapped range in the table is recorded, and `Map` into a DMA domain
+  refuses a device address inside one. A device the table says must have such a range
+  stays blocked in the first version.
+- **Every device table entry is valid and blocks** from before the root task exists. A
+  domain is bound to a device by a call (C5-3, not in the core yet); unbinding and
+  destroying a domain writes the blocking entry back and invalidates it (C-K5-1).
+- **ATS stays off at the IOMMU**, which is where it can be enforced: the device table
+  entry's I/O TLB enable bit is never set, so a device's translation request is
+  refused whatever its own configuration space says (to confirm in AMD's IOMMU
+  specification before H1; found so far only in how other kernels use the bit). The
+  encoder of entries has no
+  parameter for the bit, and a host test asserts it for every entry the encoder can
+  make. The next-level value 7 is never written and is `Corrupt` when read.
+- `device_forget` and `device_forget_domain` are `INVALIDATE_IOMMU_PAGES` commands;
+  `device_wait(serial)` is a `COMPLETION_WAIT` that stores the serial number, 64 bits,
+  into a word of boot memory. The core that waits reads that word in its loop (§6) and
+  calls `iommu_answered` with it. On VT-d the wait descriptor carries 32 bits: the low
+  half is stored and the full number recovered from the newest serial asked, which the
+  kernel already keeps; noted for when VT-d is built.
+- **PCI configuration space** is device memory the kernel gives only to the root task,
+  as its own region, never as part of a device's untyped memory. Whoever writes it can
+  move one device's registers over another's, so it belongs with the critical set
+  (system spec §2), not with drivers.
+- **Device memory** becomes one device untyped object per BAR. `Boot.device` becomes a
+  list (a change in the core and the model, built first). The kernel's own registers
+  (IOMMU, HPET if used, the serial port) are never in any of them (C15-1).
+
+## 10. Order of building
+
+| step | what | checked by |
+|---|---|---|
+| H0 | model and core changes this design needs: `Boot.device` as a list; `adopt_top`/`release_top`; `SetTrapPage`; a serve-first mode in lockstep | the gate as it is |
+| H1 | `columen-hal`: ACPI parsing (MADT, IVRS, MCFG), memory map to regions, register constants, device table entry and command encoders, `Hardware` and `Mem` over a mock `Cpu` | host tests, fuzzing of the parsers, planted faults |
+| H2 | `columen-arch-x86_64` primitives, `columen-boot`, the kernel binary: boots on one core to a line on the serial port | QEMU in a cloud session as a first check; Vaahana on the Ubuntu box |
+| H3 | the trap path and the root task: a test cell makes every kind of call and reports over serial | the same |
+| H4 | more cores: the lock, the serve interrupt, real invalidation; the test cell runs the K5 scenarios on real cores | the same, plus the timings of §6 |
+| H5 | the IOMMU: blocked at boot, a DMA domain, completion waits | needs an IOMMU model in the emulator, or the R9700 box |
+
+Where it runs: this is a question for Shankar and is asked separately. A cloud session
+has neither Vaahana nor hardware virtualisation; QEMU with software emulation can be
+installed there and is enough for H2 and H3 as a smoke test. Vaahana is the stated
+target (engineering §5), and the Ubuntu box has it and KVM. Nothing of Columen uses the
+shared Mac VM.
+
+## 11. How it is checked
+
+- `hal` is under the workspace lints (no `unsafe`, no panics, no unchecked arithmetic,
+  no `as`), the core's "no allocation, no writable statics" check is extended to it,
+  and its parsers take bytes from firmware as hostile: bounded, no slicing by a length
+  from the table without a check.
+- **Sequences against the mock.** For each `Hardware` method and each bring-up stage a
+  host test asserts the exact list of primitive calls. This is where "an idle core has
+  the kernel's root loaded" (C-K5-1 (b)) is a gate check on the real code: the same
+  function that runs in the kernel runs in the test.
+- **Lockstep with the real `Hardware`.** The harness keeps its own model of a TLB; the
+  mock `Cpu` under the real `hal` feeds it. So the K5 random runs check the x86-64
+  invalidation choices (which `invlpg`, when a CR3 write), not only the core's requests.
+- **Stack** (C48-3): the kernel is built with stack sizes emitted; the gate fails if any
+  function's frame is above 2 KiB or the sum along the deepest call path found in the
+  binary's call graph is above 12 KiB, and every stack has an unmapped page below it.
+  The core has no recursion (to be made a gate check with the call graph). This is a
+  bound on what the compiler emitted, per build, not a proof.
+- **Build flags**: shrink wrapping off, as in the gate today, until the compiler issue
+  (T-1) is fixed; the kernel build and the gate share one file of flags so they cannot
+  differ.
+- Boot tests print `COLUMEN-TEST <name> ok|FAIL` lines; the runner compares the names
+  that printed with the names expected, and a missing line is a failure.
+
+## 12. The review's list for this layer
+
+| point | where |
+|---|---|
+| C-K5-1 (b) idle core loads the kernel's root | §7, §11 |
+| tags reused only after `let_go` (C29, C-K5b-5) | §3: no tags in the first version |
+| ATS off, exclusion ranges, unity maps, next level 7 (C-K2c2-1) | §9 |
+| the serial number in the wait descriptor (C-K5a-6) | §9 |
+| `Stopped` makes the trap again (C-K5b-5, C41-1) | §5 |
+| serve in posting order, all at once (§5.5 rule 6, C-K5-4) | §6 |
+| shrink wrapping off (T-1) | §11 |
+| 16 KiB stack check (C48-3) | §11 |
+| kernel half of a top table (C19-3, C-D4) | §4 |
+| kernel registers out of device memory (C15-1), one untyped per BAR | §9 |
+| uncached mappings (C30-3) | §3 |
+| ACPI NVS and reserved memory never untyped (C30-4) | §4 step 2: only what the map calls free |
+
+## 13. Questions for the review
+
+1. H-D1: is "decisions in safe `hal` over a `Cpu` trait, primitives in arch" the right
+   cut, or does it hide unsafety behind a safe-looking trait (a `write_cr3` that any
+   safe code may call with any value)? The alternative is `unsafe fn` in the trait, with
+   `hal` then needing `unsafe` to call it.
+2. §6: serving at every lock acquisition, and nothing without the lock. Any deadlock or
+   unbounded wait with the NMI and machine check paths, which take no lock?
+3. §4 step 3: kernel half copied at `adopt_top`, never updated. Is there a path by which
+   a table that is a top table in one space is reachable as a lower table elsewhere
+   (the copied entries would then be walked as user tables)?
+4. §5: restarting a stopped call by moving the instruction pointer back. With trap
+   dispatch on (MK-D13) the trap may not have been a `SYSCALL` from the trap page.
+5. §9: PCI configuration space to the root task only. Is that enough, or must the
+   kernel own the bridge windows and BARs itself?
+6. No PCID and no FRED in the first version.
