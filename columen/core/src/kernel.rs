@@ -439,7 +439,28 @@ impl<M: Mem> Kernel<M> {
             ];
         }
         if let Some(c) = b.cores {
-            if !c.valid() {
+            // In no memory that an object is, or can be made of: nothing
+            // a capability reaches ever leads into a block.
+            let untyped = 1u64.checked_shl(u32::from(b.untyped_bits)).ok_or(bad)?;
+            let root_bytes = words.checked_mul(8).ok_or(bad)?;
+            let headers = [Some(b.root_header), Some(b.untyped_header), b.sched_control];
+            let controls = b.controls.into_iter().flatten().map(Some);
+            let device = b.device.map(|d| d.header);
+            let mut clear =
+                c.valid() && c.apart(b.untyped_base, untyped) && c.apart(b.root_body, root_bytes);
+            for h in headers
+                .into_iter()
+                .chain(controls)
+                .chain([device])
+                .flatten()
+            {
+                clear &= c.apart(h, HEADER_BYTES);
+            }
+            if let Some(d) = b.device {
+                let bytes = 1u64.checked_shl(u32::from(d.bits)).ok_or(bad)?;
+                clear &= c.apart(d.base, bytes);
+            }
+            if !clear {
                 return Err(bad);
             }
             mem.zero(c.base, c.words())?;

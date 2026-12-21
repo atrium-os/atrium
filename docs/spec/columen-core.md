@@ -372,7 +372,9 @@ a planted fault that takes it before the last check must be found.
 
 ## 4c. Decision C-D6: cores, records and holds (step K5)
 
-Not built yet, except the model's changes. Reviewed as a design on 2026-12-21: nothing
+K5a is built (records, holds, `Busy`, `serve`, `retire`; `core/src/cores.rs`);
+K5b (what a core runs) is not. What building changed is under "As built" at
+the end of this section. Reviewed as a design on 2026-12-21: nothing
 High, three findings taken in, marked "(review)". Put to the review first, as §4b was. The model is
 `joined.rs`: the capability state run by K cores, each with what it runs, the
 record of what it has taken away, and the holds that keep memory from being used
@@ -535,6 +537,42 @@ hardware keeps the last root loaded until told otherwise); address space
 identifiers are freed only at `let_go` (C29); which cores need to be told (all, in
 this step); the trap page; saving registers.
 
+**As built (K5a).** Where the code differs from the text above, the code and
+this paragraph are right.
+
+- `Boot.cores: Option<CoreMemory>` (base, number of cores up to 63, how many
+  entries make a record full). With `None` nothing is recorded or held: one
+  core and no IOMMU. With cores, every call is made inside
+  `Kernel::run(core, hardware, call)`.
+- A core's block is 4 words and 6 words an entry. An entry is a mapping, a
+  table or a space, each one thing against the room. A table taken out of a
+  space a walk still reaches adds the table and the space (the space once a
+  record); a destroyed space adds itself and its top table; a table already
+  cut loose adds itself alone, and only while a record that counts (one some
+  party has yet to answer, or the caller's own, in progress) names a table
+  above it.
+- One hold for each record: the entry that counts it is flagged. `HOLDS` is 7
+  bits of header word 1. An untyped header counts the holds on everything made
+  from it, at any depth, and on itself for device memory (`HELD_WITHIN`, 32
+  bits of word 6): while that is not 0, `Retype` and `MakeDomain` answer
+  `Busy` where they would answer `NoMemory`.
+- The `Busy` checks of `Seal`, `Map` and `MapTable` come right after the first
+  capability is resolved, before the other refusals, where the model has them.
+- The function that retires a record is `retire` (`resume` is a thread's).
+  `retire` answers the other cores' records first (C-K5-4).
+- The hardware trait: `interrupt(cores)`, `forget(core, space, address, size)`,
+  `forget_space(core, space)`, `device_forget(domain, address, size)`,
+  `device_forget_domain(domain)`; the harness reports the IOMMU's completion
+  with `iommu_answered()`. Nothing is told for a mapping that led nowhere or
+  for a table entry (kernel spec §5.5).
+- A record entry for a table that was cut loose asks the IOMMU too if the
+  record that cut it loose still waits for the IOMMU.
+- For checkers: `record(core)`, `record_entry(core, i)`, `most_in_a_step()`.
+- `STEP_MOST` is 3 for messages; without threads the most a step adds is 2, so
+  the largest record of K5a is 3 entries of the 4 there is room for. The fault
+  "one place less must overflow" (C-K5-3) is owed at K5b, where messages run
+  on cores.
+
 **Order.** K5a: the model's two changes; per-core blocks, holds, records for
 mappings, tables and spaces, `serve` and `resume`, the `Busy` rules; lockstep
 against the joined model without threads. K5b: what a core runs, dispatch, the
@@ -573,7 +611,7 @@ part replayed in lockstep before the next begins.
 | K3 | threads, scheduling contexts, the thread's two slots (done: a thread's memory begins with three slots like a CNode's, so one destruction code serves both; links between a thread, its SchedContext, its slots and its revoke are checked at both ends; `SetRoot` destroys an earlier last root before it sets the next and never undoes anything) | `threads.rs` |
 | K3d | device memory: device untyped objects and device frames without a header (§2.1), the uncached entry type; before K4 because it changes the shape of a capability (review of K2) (done: the lockstep world's device memory lies outside the memory the kernel is given, so one read or write of it by the kernel fails the run) | `state.rs` device rules |
 | K4 | endpoints, replies, messages with capabilities, two-pass send (done, §4b) | `ipc.rs`, `wait.rs` |
-| K5 | cores, records, invalidation through the hardware trait, running threads | `joined.rs` |
+| K5 | cores, records, invalidation through the hardware trait, running threads (K5a done: records, holds, `Busy`, `serve`, `retire`, §4c "As built"; K5b, what a core runs, not yet) | `joined.rs` |
 | then | `columen-hal`, `columen-arch-x86_64`, boot on Vaahana (M1) | |
 
 Verus proofs of single operations begin at K1, on the kernel's code and not the model's.

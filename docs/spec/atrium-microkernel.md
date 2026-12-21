@@ -1041,7 +1041,7 @@ interleaving of two and three cores:
    two cells taking turns at mapping and unmapping could keep the caller's core going
    round in the kernel, interrupts masked, away from its timer and its other threads
    (review finding C12-1). A call thus costs its core at most seven steps of its own.
-   An owner who keeps losing to writers ends the conflict by revoking them. Only `Seal`, `Map`, `MapTable` and `Retype` (the last when memory is taken only by what records hold) are ever answered `Busy` because of a record; a call that takes something away never is (rule 8).
+   An owner who keeps losing to writers ends the conflict by revoking them. Only `Seal`, `Map`, `MapTable` and `Retype` (the last when memory is taken only by what records hold; `IommuControl.MakeDomain` takes memory as `Retype` does and is answered as it is) are ever answered `Busy` because of a record; a call that takes something away never is (rule 8).
 5. **`Unmap` returns when the mapping is gone everywhere.** The caller waits, without
    the lock, until every core has answered. After it returns nothing can reach the
    frame through that mapping; revocation by the memory manager relies on this.
@@ -1195,9 +1195,24 @@ subject. The rules above become rules about real operations:
   only because of held frames returns `Busy`, not `NoMemory`: the memory is about to
   be free, and the memory manager must be able to tell that from full (review
   finding C24-1).
-- **A record names a bounded number of mappings.** A `Delete` or `Revoke` that
-  would remove more does as many of its steps as fit, waits, returns `Preempted`,
-  and is made again; what it has done stays done.
+- **A record names a bounded number of things**: mappings removed, page tables
+  taken out, address spaces and DMA domains, counted together. The kernel
+  writes the record while the call works. A `Delete` or `Revoke` stops after
+  the step that fills the record, waits, returns `Preempted`, and is made
+  again; what it has done stays done. A record has room for what the last step
+  may add beyond "full".
+- **A mapping is named when its capability loses it, and in no other way.** A
+  table that goes takes no mapping out of the capabilities, at whatever level:
+  the record names the table (a table of the last level has 512 entries, and
+  no step can list them). Each mapping in it is named later by whoever removes
+  it, as rule 8 says.
+- **What the hardware is told is less than what a record names.** A party that
+  answers forgets each mapping that was live when it was removed (its address
+  range in its address space) and the whole of each address space or DMA
+  domain named. For a mapping that already led nowhere, and for a table named
+  without its address space, nothing is told: an older record names the
+  address space, and every party answers that one first (rule 6). Those
+  entries are there for what they hold.
 - `Seal` and a writable or executable `Map` return `Busy` while a record names a
   removed mapping of the frame that would have ruled them out.
 - Destroying an address space or a DMA domain is one record for the whole of it.
@@ -1205,7 +1220,18 @@ subject. The rules above become rules about real operations:
   is removed like a live mapping (see rule 8 below): named in the remover's record,
   its frame held.
 - **The IOMMU is a party.** A record that names a device mapping or a destroyed
-  DMA domain also waits for the IOMMU to complete its invalidation.
+  DMA domain also waits for the IOMMU to complete its invalidation. So does a
+  record that names a table cut loose by a removal the IOMMU has yet to
+  answer: the IOMMU remembers table pointers as a core does, and unlike the
+  cores it is not asked by every record. (Found by the lockstep run of step
+  K5a: the table of a destroyed domain was deleted by another core, whose
+  record held it only until the cores had answered, and was freed under the
+  IOMMU's pointer.)
+- **An address space is named by the call that takes its last capability,
+  whether or not an older record already holds it.** A party that has answered
+  the older record (which named the space because a table left it) may have
+  loaded translations of the space since. (Found by the lockstep run of step
+  K5a, in the model: it named a space only when the object went.)
 - **A destroyed address space or DMA domain is held as well.** Its root table is
   part of the object, and a core that has not answered may still be walking from
   it (the IOMMU, for a domain). The object stays, with no capability and its table

@@ -85,6 +85,16 @@ impl CoreMemory {
     pub(crate) fn valid(&self) -> bool {
         (1..=MAX_CORES).contains(&self.cores) && self.record_full >= 1 && self.room() < 256
     }
+    /// Whether the blocks lie wholly outside `bytes` bytes from `from`.
+    pub(crate) fn apart(&self, from: Phys, bytes: u64) -> bool {
+        let start = self.base.raw();
+        let ends = self
+            .words()
+            .checked_mul(8)
+            .and_then(|b| start.checked_add(b))
+            .zip(from.raw().checked_add(bytes));
+        ends.is_some_and(|(end, other)| end <= from.raw() || other <= start)
+    }
 }
 
 /// What the kernel asks of the hardware when translations must go.
@@ -926,5 +936,55 @@ impl<M: Mem> Kernel<M> {
         let words = self.cores.ok_or(corrupt)?.block_words();
         self.mem.zero(block, words)?;
         Ok(ran)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::arithmetic_side_effects)]
+mod tests {
+    use super::CoreMemory;
+    use crate::check::Keys;
+    use crate::kernel::{Boot, DeviceMemory, Kernel};
+    use crate::mem::{ArrayMem, Phys};
+
+    /// The cores' blocks lie in no memory that an object is, or can be
+    /// made of: boot refuses a region that overlaps the untyped
+    /// memory, device memory, the root CNode or a header handed over.
+    #[test]
+    fn boot_refuses_blocks_that_overlap_anything() {
+        const BASE: u64 = 0x10_0000;
+        let at = |offset: u64| Phys::new(BASE + offset).unwrap();
+        let boot = |cores: u64| Boot {
+            root_header: at(0x8800),
+            root_body: at(0x8000),
+            root_slot_bits: 4,
+            untyped_header: at(0x8840),
+            untyped_base: at(0),
+            untyped_bits: 15,
+            controls: None,
+            sched_control: Some(at(0x8880)),
+            device: Some(DeviceMemory {
+                header: at(0x88c0),
+                base: at(0x10000),
+                bits: 14,
+            }),
+            cores: Some(CoreMemory {
+                base: at(cores),
+                cores: 2,
+                record_full: 2,
+            }),
+        };
+        let keys = Keys::new(1, 2);
+        let try_at =
+            |cores: u64| Kernel::boot(ArrayMem::<5000>::new(at(0), 0), keys, boot(cores)).is_ok();
+        assert!(try_at(0x8900));
+        // In the untyped memory, at its end, in the root CNode, on each
+        // header, on the last word before the device memory and in it.
+        for inside in [0, 0x7ff8, 0x8000, 0x87f8, 0x8800, 0x8840, 0x8880, 0x88c0] {
+            assert!(!try_at(inside), "{inside:#x}");
+        }
+        let words = boot(0).cores.unwrap().words();
+        assert!(!try_at(0x10000 - 8 * words + 8));
+        assert!(!try_at(0x10000));
     }
 }

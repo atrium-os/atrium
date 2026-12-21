@@ -2435,3 +2435,73 @@ cut-loose table in the remover's own record accepted.
   Kernel spec §5.5 rule 6 says it for the architecture layer and the IOMMU's
   command queue.
 
+
+## Step K5a: records, holds and `Busy` in the kernel (2026-12-21)
+
+Code: `core/src/cores.rs` (new), and the places where something is taken
+away in `kernel.rs`, `frames.rs`, `tables.rs`. Design: columen-core.md §4c,
+with what building changed under "As built". The lockstep harness
+(`lockstep/tests/lockstep.rs`, "the kernel on several cores") runs the kernel
+as three cores beside `Joined` and is itself the hardware: a translation
+buffer of two entries and one remembered table pointer for each core and for
+the IOMMU, loaded by walking the entries in the kernel's memory from the top
+table of the address space, and dropped only by what the kernel tells the
+hardware trait. After every step it compares, position by position, the
+buffers and pointers with the model's; each core's record entry by entry
+(which object, as what, told to the hardware or not), its waiting bits and
+the IOMMU's; held or not for every object; and everything the one-core
+lockstep compares.
+
+**More changes to the model, made before the kernel code** (the kernel cannot
+do what the model did):
+
+1. A table that goes takes no mapping out of the capabilities. The model
+   named the mappings of a deleted lower table in that step: up to 512 for a
+   table of the last level, which no step of the kernel can list. A mapping
+   is named when its capability loses it.
+2. The record is written a step at a time, as the kernel writes it: what the
+   call has named in its earlier steps counts like a record some party has
+   yet to answer when a later step asks whether a stale mapping or a
+   cut-loose table must be named.
+3. A record says for each mapping whether it was live when removed. A party
+   that answers forgets live mappings and whole address spaces, which is
+   what the kernel can tell hardware; nothing for a mapping that led nowhere
+   or for a table named alone.
+
+**Found by the lockstep run.** All four were differences between the model
+and the kernel at some step of the random run; each has a written-out test
+now.
+
+| id | rank | what | state |
+|---|---|---|---|
+| C-K5a-1 | **High** (model and kernel) | A table of a DMA domain, cut loose when the domain was destroyed, was then deleted by another core. Its record named the table alone and so did not ask the IOMMU; the cores answered, the record was retired and the table freed while the IOMMU, which had not yet answered the domain's destruction, still remembered a pointer to it. The model's own invariant (`FreedTable`) said so; no enumeration of the model had reached it (it needs a device's touch, a domain destroyed and a table deleted by two cores, in that order). | **fixed in both**: a record that names a cut-loose table waits for the IOMMU if a record that cut it loose still does. Test `a_table_under_the_iommus_pointer_waits_for_the_iommu`; kernel spec §5.5 |
+| C-K5a-2 | Medium (model) | The model named an address space only in the step in which its object went. A space already held by an older record (a table had left it) does not go with its last capability, so its destroyer named nothing, while a core that had answered the older record could have loaded translations of it since. The kernel named it. | **fixed in the model**: named by the call that takes its last capability. Test `a_space_destroyed_while_held_is_named_by_its_destroyer` |
+| C-K5a-3 | Low (model) | `MakeDomain` from memory taken up only by held objects was `NoMemory` in the model and `Busy` in the kernel. It takes memory as `Retype` does. | **fixed in the model**; spec §5.5 rule 4 and the ABI's text for `Busy` say so |
+| C-K5a-4 | Low (model) | For a budget over 64 the model followed 64 steps one by one and took the rest of the call as one step, running past the step that fills the record, where the kernel stops. | **fixed in the model**: followed step by step up to 4096; a larger call that has not ended by then is `Internal` |
+| C-K5a-5 | Low (model) | Two loads of one entry were two translations in the model when a table above had been taken out between them (the translation carries the tables above it). To hardware they are one entry. | **fixed in the model**: `load` compares without the tables above and keeps the one held |
+
+**What the harness had to learn** (limits of the comparison, not faults): the
+model tells mappings apart by the capability they were made through, the
+kernel and hardware by address. So the harness maps one capability at the
+same place of one table with one access every time, and never gives two
+capabilities the same place. A table with no capability that a record holds
+is compared only as memory that stays.
+
+**Planted faults** (`/tmp/k1m/cores.py`, 43 in the new code): 41 found. One
+was found only after a test was written for it: a mapping whose table was cut
+loose long before, removed while the record of its address space's
+destruction is unanswered (the random run never took a table out, let
+everyone answer, and then destroyed the space with the mapping still
+recorded; test `a_mapping_of_a_destroyed_space_is_named_though_its_table_left_before`).
+Two change nothing a test can see: `release_member` keeping a held member
+(below), and a second check of the hold count where a destruction's member
+is already known to have none. Also written out: a core with a record makes
+no call and a refusal after a removal stops the kernel (C-K5-2); boot refuses
+per-core memory that overlaps the untyped memory, device memory, the root
+CNode or a header (`cores::tests`, the review's condition on question 4).
+The most one step added to a record is checked after every step (C-K5-3).
+
+**Owed at K5b**: the fault "a record with one place less must overflow"
+(C-K5-3): without messages on cores the most a step adds is 2 and the
+largest record is 3 of 4. `release_member` keeping a held member is not
+reached until a thread can be held.

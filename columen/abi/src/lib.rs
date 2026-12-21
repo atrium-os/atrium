@@ -533,7 +533,8 @@ numbered! {
         /// some party that is allowed to write (or run) the frame keeps
         /// doing so; the owner's remedy is to revoke it. From `MapTable`
         /// it means the table was just taken out somewhere and some core
-        /// has yet to forget it. From `Retype` it means the memory is
+        /// has yet to forget it. From `Retype` (and from `MakeDomain`,
+        /// which takes memory as `Retype` does) it means the memory is
         /// held by frames or tables that are about to be free. A call
         /// that takes something away (`Unmap`, `Delete`, `Revoke`) never
         /// returns this: it does its work and waits.

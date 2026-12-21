@@ -6907,6 +6907,19 @@ fn seal_and_an_executable_mapping_wait_for_every_answer() {
     assert_eq!(w.cored().hw.forgets, 3);
     assert_eq!(w.cored().hw.forgets_that_dropped, 2);
     assert_eq!(w.cored().hw.interrupts, 1);
+    // No refusal follows a removal: a call that has written an entry
+    // and then refuses is the kernel's own fault, and it stops.
+    assert_eq!(
+        by(&mut w, 0, Op::Map(frame, space, leaf, Access::Read, None)),
+        JoinOutcome::Done
+    );
+    let name = w.name(frame);
+    let mut kernel = w.kernel.clone();
+    let refused = kernel.run(1, &mut hw, |k| {
+        k.unmap(name)?;
+        Err(Stop::Refused(columen_abi::Error::Busy))
+    });
+    assert!(matches!(refused, Err(Stop::Fault(_))));
 }
 
 /// A page table taken out goes in nowhere, and neither does a table
@@ -7170,4 +7183,35 @@ fn a_space_destroyed_while_held_is_named_by_its_destroyer() {
     assert!(o.kind.is_some() && o.caps == 0 && o.held == 2);
     w.settle();
     assert!(w.model.obj_view(space_obj).unwrap().kind.is_none());
+}
+
+/// A mapping whose table was cut loose long ago, with that removal
+/// answered by everyone, is named again when it is removed while the
+/// record of its address space's destruction is unanswered: the rule
+/// is "told of by a record that counts", and that record tells of
+/// every mapping in the space. Nothing can still reach it, so nothing
+/// is told to the hardware; the frame is held all the same, as in the
+/// model.
+#[test]
+fn a_mapping_of_a_destroyed_space_is_named_though_its_table_left_before() {
+    let (mut w, second, _) = grant_world_in(Box::new(World::boot_cores(false)));
+    let space = root(2);
+    let (lower, leaf) = (slot(second, 1), object(&w, slot(second, 3)));
+    let frame = slot(second, 5);
+    assert_eq!(
+        by(&mut w, 0, Op::Map(frame, space, leaf, Access::Read, None)),
+        JoinOutcome::Done
+    );
+    assert_eq!(by(&mut w, 0, Op::Delete(lower, 10)), JoinOutcome::Waiting);
+    assert_eq!(w.settle_one(0), Ok(true));
+    // Stale, and no record about it: removing and mapping it again
+    // would leave no trace. Here the space goes first.
+    assert_eq!(by(&mut w, 0, Op::Delete(space, 10)), JoinOutcome::Waiting);
+    assert_eq!(by(&mut w, 1, Op::Unmap(frame)), JoinOutcome::Waiting);
+    assert!(matches!(
+        w.kernel.record_entry(1, 0).unwrap(),
+        columen_core::Named::Mapping { placed: false, .. }
+    ));
+    assert_eq!(w.model.obj_view(object(&w, frame)).unwrap().held, 1);
+    w.settle();
 }
