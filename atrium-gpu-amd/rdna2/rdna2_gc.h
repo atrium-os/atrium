@@ -48,6 +48,13 @@
 #define CP_MEC_HALTS		0x50000000	/* ME1_HALT | ME2_HALT */
 #define CP_PQ_WPTR_POLL_CNTL	0x1e23
 #define CP_PQ_WPTR_POLL_EN	0x80000000
+/* Doorbells (gfx_v10_0_kiq_init_register, gc_10_3_0 offset/sh_mask). */
+#define CP_MEC_DOORBELL_RANGE_LOWER 0x1dfc
+#define CP_MEC_DOORBELL_RANGE_UPPER 0x1dfd
+#define CP_PQ_STATUS		0x1e58
+#define CP_PQ_STATUS_DOORBELL_ENABLE 0x2
+#define HQD_DOORBELL_OFFSET(dw)	((uint32_t)(dw) << 2)	/* dwords */
+#define HQD_DOORBELL_EN		0x40000000
 #define CP_ME1_PIPE0_INT_CNTL	0x1e25		/* pipes 1-3 follow */
 #define TIME_STAMP_INT_ENABLE	0x04000000
 #define CP_MQD_BASE_ADDR	0x1fa9

@@ -26,7 +26,7 @@ use core::pin::Pin;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU32, Ordering};
 use kpi::bindings;
-use kpi::boxed::{Box, LinkedList};
+use kpi::boxed::Box;
 use kpi::file::{self as kfile, FileRef};
 use kpi::prelude::*;
 use kpi::sync::arc::Arc;
@@ -36,6 +36,47 @@ use kpi::vmem::{Fit, VmemArena};
 
 const PAGE_SIZE: u64 = bindings::PAGE_SIZE as u64;
 const MAX_BIND: usize = 8;
+
+/// Pages a VM holds after their unbind, until it is idle. Dropping the list drops every
+/// entry, so the pages are freed. (kpi's LinkedList has no Drop: its entries never were.)
+struct Deferred {
+    head: Option<Box<DeferredNode>>,
+}
+
+struct DeferredNode {
+    pages: Arc<Backing>,
+    next: Option<Box<DeferredNode>>,
+}
+
+impl Deferred {
+    const fn new() -> Self {
+        Deferred { head: None }
+    }
+
+    fn push(&mut self, pages: Arc<Backing>) {
+        let next = self.head.take();
+        self.head = Some(Box::new(DeferredNode { pages, next }, M_WAITOK));
+    }
+
+    fn is_empty(&self) -> bool {
+        self.head.is_none()
+    }
+
+    /// Drop every entry, one at a time (no recursion however long the list).
+    fn clear(&mut self) {
+        let mut cur = self.head.take();
+        while let Some(mut n) = cur {
+            cur = n.next.take();
+            drop(n);
+        }
+    }
+}
+
+impl Drop for Deferred {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
 
 /// A BO's pages (rdna2_fe.c's `struct rdna2_fe_bo`).
 pub struct Backing {
@@ -64,7 +105,7 @@ pub struct Vm {
     /// Submissions under this VM not yet retired or failed, over all its queues.
     pub busy: AtomicU32,
     /// Pages unbound while `busy`; freed once it is 0.
-    deferred: SxLock<LinkedList<Arc<Backing>>>,
+    deferred: SxLock<Deferred>,
     _count: ObjCount,
 }
 
@@ -81,7 +122,7 @@ impl Drop for Vm {
     fn drop(&mut self) {
         // No queue holds us, so none can reach the deferred pages: free them, then the
         // tables and VMID.
-        *sx_xlock(&self.deferred) = LinkedList::new();
+        sx_xlock(&self.deferred).clear();
         // SAFETY: from rdna2_fe_vm_new, freed only here.
         unsafe { sys::rdna2_fe_vm_free(self.dev.raw(), self.hw.as_ptr()) };
     }
@@ -105,8 +146,8 @@ impl Vm {
     pub fn idle(&self) {
         if self.busy.load(Ordering::Acquire) == 0 {
             let mut d = sx_xlock(&self.deferred);
-            if d.len() != 0 {
-                *d = LinkedList::new();
+            if !d.is_empty() {
+                d.clear();
             }
         }
     }
@@ -142,7 +183,7 @@ pub fn create_fd(dev: Dev) -> Result<c_int> {
             vmid,
             arena,
             busy: AtomicU32::new(0),
-            deferred: SxLock::new(LinkedList::new()),
+            deferred: SxLock::new(Deferred::new()),
             _count: ObjCount::new(dev, sys::RDNA2_FE_VM as u32),
         },
         M_WAITOK,
@@ -196,9 +237,9 @@ impl BoFile {
         if let Err(e) = bind.vm.map(bind.va, None, n, 0) {
             // The PTEs are cleared whatever the flush said; keep the pages until the VM goes.
             println!("atrium_gpu_amd_rdna2: fe: unbind flush failed ({:?}); pages kept", e);
-            sx_xlock(&bind.vm.deferred).push_back(self.pages.clone(), M_WAITOK);
+            sx_xlock(&bind.vm.deferred).push(self.pages.clone());
         } else if bind.vm.busy.load(Ordering::Acquire) != 0 {
-            sx_xlock(&bind.vm.deferred).push_back(self.pages.clone(), M_WAITOK);
+            sx_xlock(&bind.vm.deferred).push(self.pages.clone());
             // It may have gone idle meanwhile, with nobody left to look.
             bind.vm.idle();
         }

@@ -79,6 +79,9 @@ struct rdna2_softc {
 	bool			indirect_ok;	/* pair passed its self-check */
 	struct mtx		ind_mtx;	/* serialises the indirect pair */
 	struct resource		*vram;		/* BAR0, the carve-out window */
+	struct resource		*doorbell;	/* BAR2, the doorbells */
+	int			doorbell_rid;
+	bool			db_on;		/* MEC queues ring doorbells */
 	int			vram_rid;
 	uint64_t		fb_mc;		/* MC address of carve-out byte 0 */
 	uint64_t		fb_pa;		/* its system physical address */
@@ -177,6 +180,7 @@ struct rdna2_softc {
  * waits on memory that never changes first: the copy engine hangs. */
 #define RDNA2_INJECT_SDMA_HANG	0x10
 #define RDNA2_INJECT_SDMA_MARK	0x4a4e4721u
+#define RDNA2_INJECT_NO_DOORBELL 0x20	/* submits skip the doorbell */
 
 /* SMU 13.0.5 mailbox (MP1 segment 0, dwords; past BAR5, so indirect). */
 #define MP1_1305_C2PMSG_2	(0xbee142 + 0xb00000 / 4)	/* message */
@@ -210,6 +214,7 @@ void	rdna2_cp_vmid_init(struct rdna2_softc *sc, u_int vmid);
 /* A kernel compute queue on MEC1 (rdna2_hq.c). */
 struct rdna2_hq {
 	u_int		pipe, queue, slot;
+	u_int		db;		/* doorbell, dwords into BAR2 */
 	void		*page[4];	/* ring, EOP, MQD, writeback */
 	uint32_t	wptr;		/* dwords written, wraps */
 	uint32_t	seq;		/* last fence issued */

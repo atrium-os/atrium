@@ -357,6 +357,10 @@ rdna2_detach(device_t dev)
 	/* Leave GFX as the platform had it, so bring-up can run again. */
 	if (sc->regs != NULL && sc->gfx_loaded)
 		(void)rdna2_gfx_reset(sc, "detach");
+	if (sc->doorbell != NULL)
+		bus_release_resource(dev, SYS_RES_MEMORY, sc->doorbell_rid,
+		    sc->doorbell);
+	sc->doorbell = NULL;
 	if (sc->regs != NULL)
 		bus_release_resource(dev, SYS_RES_MEMORY, sc->regs_rid,
 		    sc->regs);
@@ -396,6 +400,21 @@ rdna2_attach(device_t dev)
 		device_printf(dev, "failed to map BAR5\n");
 		rdna2_detach(dev);
 		return (ENXIO);
+	}
+	/*
+	 * BAR2: the doorbells. kenv hw.atrium_rdna2.doorbell=0 leaves them
+	 * off (the MEC polls write pointers instead, rdna2_hq.c).
+	 */
+	{
+		int db = 1;
+
+		TUNABLE_INT_FETCH("hw.atrium_rdna2.doorbell", &db);
+		sc->doorbell_rid = PCIR_BAR(2);
+		if (db)
+			sc->doorbell = bus_alloc_resource_any(dev,
+			    SYS_RES_MEMORY, &sc->doorbell_rid, RF_ACTIVE);
+		if (db && sc->doorbell == NULL)
+			device_printf(dev, "no doorbell BAR; queues poll\n");
 	}
 	/* Probe saw GC 10.3; the softc gets its own copy of the table. */
 	if (rdna2_read_discovery(sc->regs, &sc->ip, &sc->vram_mib) != 0 ||

@@ -7,8 +7,10 @@
  * (gfx_v10_0_kiq_init_register, MIT), runs in VMID 0 and carries client
  * work as INDIRECT_BUFFERs under the client's VMID. Its ring, EOP buffer,
  * MQD and a writeback page are system pages mapped into the GART at a
- * per-queue window. No doorbell: the MEC polls each queue's write pointer
- * from its writeback page (CP_PQ_WPTR_POLL_CNTL.EN).
+ * per-queue window. A submit rings the queue's doorbell (BAR2, Navi10's
+ * layout: MEC_RING0 + slot, 64-bit); without the doorbell BAR, or with
+ * kenv hw.atrium_rdna2.doorbell=0, the MEC polls each queue's write
+ * pointer from its writeback page instead (CP_PQ_WPTR_POLL_CNTL.EN).
  *
  * Each submission ends in a RELEASE_MEM fence: a 32-bit sequence number
  * written to the writeback page, raising CP_EOP through IH. A queue whose
@@ -26,6 +28,11 @@
 #include <vm/pmap.h>
 
 #define HQ_ME			1
+/* AMDGPU_NAVI10_DOORBELL_*: 64-bit doorbells, so dword index = 2 * n. */
+#define DB_MEC_RING0		0x003
+#define DB_USERQUEUE_END	0x08a
+/* NBIO 7.2 RCC_DEV0_EPF0_0_RCC_DOORBELL_APER_EN, segment 2. */
+#define NBIO72_DOORBELL_APER_EN	0x00c0
 #define HQ_GART_BASE		0x00200000ull
 #define HQ_GART_STRIDE		0x00010000ull
 #define HQ_RING_BYTES		PAGE_SIZE
@@ -140,7 +147,25 @@ rdna2_mec_enable(struct rdna2_softc *sc)
 	gc_w(sc, GRBM_CNTL, (gc_r(sc, GRBM_CNTL) & ~0xffu) | 0xff);
 	gc_w(sc, CP_MEC_CNTL, 0);
 	sc->mec_on = true;
-	rdna2_wptr_poll(sc, true);
+	if (sc->doorbell != NULL) {
+		uint64_t b;
+
+		/* nbio_v7_2_enable_doorbell_aperture, then the MEC's range. */
+		if (rdna2_reg(&sc->ip.nbif, 2, NBIO72_DOORBELL_APER_EN, &b))
+			rdna2_wreg(sc, b, rdna2_rreg(sc, b) | 1u);
+		gc_w(sc, CP_MEC_DOORBELL_RANGE_LOWER, 0);
+		gc_w(sc, CP_MEC_DOORBELL_RANGE_UPPER,
+		    (DB_USERQUEUE_END * 2) << 2);
+		gc_w(sc, CP_PQ_STATUS, gc_r(sc, CP_PQ_STATUS) |
+		    CP_PQ_STATUS_DOORBELL_ENABLE);
+		sc->db_on = true;
+		device_printf(sc->dev, "hq: doorbells on (aperture %#x, "
+		    "CP_PQ_STATUS %#x, CP_PQ_WPTR_POLL_CNTL %#x)\n",
+		    rdna2_reg(&sc->ip.nbif, 2, NBIO72_DOORBELL_APER_EN, &b) ?
+		    rdna2_rreg(sc, b) : 0, gc_r(sc, CP_PQ_STATUS),
+		    gc_r(sc, CP_PQ_WPTR_POLL_CNTL));
+	} else
+		rdna2_wptr_poll(sc, true);
 	DELAY(1000);
 }
 
@@ -150,8 +175,8 @@ rdna2_mec_enable(struct rdna2_softc *sc)
  * about 5 C warmer, with no work queued (SMU metrics). So it is on
  * only while a queue has work outstanding: a submit turns it on, and the
  * client node's 100 ms tick (rdna2_hq_idle) turns it off once every live
- * queue's fence has landed and its read pointer has caught up. Doorbells
- * would make polling unnecessary.
+ * queue's fence has landed and its read pointer has caught up. With
+ * doorbells (sc->db_on) polling never turns on.
  */
 void
 rdna2_wptr_poll(struct rdna2_softc *sc, bool on)
@@ -159,7 +184,7 @@ rdna2_wptr_poll(struct rdna2_softc *sc, bool on)
 	uint32_t v;
 
 	mtx_assert(&sc->hq_mtx, MA_OWNED);
-	if (!sc->mec_on || on == sc->wptr_poll_on)
+	if (!sc->mec_on || on == sc->wptr_poll_on || (on && sc->db_on))
 		return;
 	v = gc_r(sc, CP_PQ_WPTR_POLL_CNTL);
 	gc_w(sc, CP_PQ_WPTR_POLL_CNTL, on ? v | CP_PQ_WPTR_POLL_EN :
@@ -207,6 +232,10 @@ rdna2_mec_disable(struct rdna2_softc *sc)
 		    gc_r(sc, CP_ME1_PIPE0_INT_CNTL + p) &
 		    ~TIME_STAMP_INT_ENABLE);
 	gc_w(sc, CP_MEC_CNTL, CP_MEC_HALTS);
+	if (sc->db_on)
+		gc_w(sc, CP_PQ_STATUS, gc_r(sc, CP_PQ_STATUS) &
+		    ~CP_PQ_STATUS_DOORBELL_ENABLE);
+	sc->db_on = false;
 	sc->mec_on = false;
 }
 
@@ -276,6 +305,8 @@ hq_program_once(struct rdna2_softc *sc, struct rdna2_hq *q)
 	gc_w(sc, CP_HQD_PQ_WPTR_POLL_ADDR,
 	    (uint32_t)(wbg + WB_WPTR) & 0xfffffff8);
 	gc_w(sc, CP_HQD_PQ_WPTR_POLL_ADDR_HI, (uint32_t)(wbg >> 32));
+	gc_w(sc, CP_HQD_PQ_DOORBELL_CONTROL, sc->db_on ?
+	    HQD_DOORBELL_OFFSET(q->db) | HQD_DOORBELL_EN : 0);
 	gc_w(sc, CP_HQD_PQ_WPTR_LO, 0);
 	gc_w(sc, CP_HQD_PQ_WPTR_HI, 0);
 	gc_w(sc, CP_HQD_VMID, 0);
@@ -345,6 +376,9 @@ rdna2_hq_create(struct rdna2_softc *sc, struct rdna2_hq *q, u_int pipe,
 	q->pipe = pipe;
 	q->queue = queue;
 	q->slot = pipe * RDNA2_HQ_QUEUES + queue;
+	q->db = (DB_MEC_RING0 + q->slot) * 2;
+	CTASSERT(DB_MEC_RING0 + RDNA2_HQ_PIPES * RDNA2_HQ_QUEUES <=
+	    DB_USERQUEUE_END);
 	/*
 	 * The slot's pages are made once and stay mapped until detach. A
 	 * slot is used by one queue at a time and its HQD is stopped before
@@ -416,10 +450,16 @@ rdna2_hq_submit(struct rdna2_softc *sc, struct rdna2_hq *q,
 		ring[(q->wptr + n + i) & (HQ_RING_DW - 1)] = f[i];
 	q->wptr += n + nitems(f);
 	wmb();
-	/* The MEC polls this (gfx_v10_0_ring_set_wptr_compute, no doorbell). */
+	/* gfx_v10_0_ring_set_wptr_compute: the doorbell, or polled memory. */
 	wb[WB_WPTR / 4 + 1] = 0;
 	wb[WB_WPTR / 4] = q->wptr;
-	rdna2_wptr_poll(sc, true);
+	if (sc->db_on) {
+		wmb();
+		if ((sc->inject & RDNA2_INJECT_NO_DOORBELL) == 0)
+			bus_write_8(sc->doorbell, (bus_size_t)q->db * 4,
+			    q->wptr);
+	} else
+		rdna2_wptr_poll(sc, true);
 	mtx_unlock(&sc->hq_mtx);
 	*seq = q->seq;
 	return (0);

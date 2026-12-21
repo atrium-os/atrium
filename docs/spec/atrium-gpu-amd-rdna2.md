@@ -367,8 +367,9 @@ Log: [two-vms.txt](../igpu-runs/igpu-20261220T193857Z/two-vms.txt).
 except pipe 0 queue 0 (the stage 3-4 check's, and the KIQ slot). It is
 programmed as `gfx_v10_0_kiq_init_register` does and runs in VMID 0. Its
 ring, EOP buffer, MQD and writeback page are system pages in a per-queue
-GART window (`0x20_0000` + slot × 64 KiB). There are no doorbells: the MEC
-polls each queue's 64-bit write pointer from its writeback page. Client
+GART window (`0x20_0000` + slot × 64 KiB). The MEC polled each queue's
+64-bit write pointer from its writeback page; since 2026-12-21 a submit
+rings the queue's doorbell instead (see "Doorbells" below). Client
 work goes in as `INDIRECT_BUFFER`s under the client's VMID.
 `rdna2_hq_submit` copies the packets and appends a `RELEASE_MEM` fence
 (32-bit sequence, CP_EOP interrupt). The IH entry's ring id names the
@@ -685,7 +686,7 @@ The measurements showed two bugs, each confirmed by turning it on and off:
   queue has work outstanding. A submit turns it on (under `hq_mtx`). The
   client node's 100 ms tick (`rdna2_hq_idle`) turns it off once every live
   queue's fence has landed and its read pointer has caught up. Doorbells
-  would remove the polling altogether.
+  (below) have since removed the polling; this path is now the fallback.
 - **Waves after a reset.** A reset queue's waves kept running: the HQD
   dequeue with `DEQUEUE_RESET_WAVES` stops the CP fetching, but the
   si_client_test hang shader went on spinning and GFX stayed at 2200 MHz.
@@ -788,3 +789,37 @@ without `copy` 28/28; SDMA, CP and queue checks and frescod 8/8 ×3 pass.
 
 Open: a dGPU (gfx10.3.0/.2/.4/.5) also needs VRAM heaps before a
 copy queue earns its keep; this module serves system memory only.
+
+### Doorbells for compute queues (2026-12-21)
+
+A submit rings the queue's doorbell instead of relying on the MEC's
+write-pointer polling, as amdgpu does (`gfx_v10_0_ring_set_wptr_compute`).
+At attach the module maps BAR2 (2 MiB, the doorbell aperture). When the
+MEC starts (`rdna2_mec_enable`) it enables the NBIO doorbell aperture
+(`RCC_DEV0_EPF0_0_RCC_DOORBELL_APER_EN`, NBIO 7.2 segment 2, as
+`nbio_v7_2_enable_doorbell_aperture`), sets the MEC's doorbell range
+(`CP_MEC_DOORBELL_RANGE_LOWER/UPPER`, Navi10's KIQ to user-queue end) and
+`CP_PQ_STATUS.DOORBELL_ENABLE`, and leaves `CP_PQ_WPTR_POLL_CNTL.EN` off for
+good. Each HQD gets a 64-bit doorbell at Navi10's layout,
+`AMDGPU_NAVI10_DOORBELL_MEC_RING0` + slot, programmed into
+`CP_HQD_PQ_DOORBELL_CONTROL` (offset, `DOORBELL_EN`) when the queue is
+programmed, and a submit writes the new write pointer to it after the ring
+writes (`wmb`). The writeback copy of the write pointer is still written,
+for the hang report and the idle check. Without BAR2, or with
+`kenv hw.atrium_rdna2.doorbell=0`, the module polls as before.
+
+`kenv hw.atrium_rdna2.inject=32` skips the doorbell write, the negative
+control: si_client_test then fails every test whose work must run
+(14 passed, 13 failed, 3 runs), so the work runs because of the doorbell
+and nothing polls. Without it: 28/28 ×3, copy queues forced on 49/49 ×2,
+two clients at once, the SDMA, CP and queue checks, frescod's GPU check
+8/8 ×3, and GFX at 600 MHz, 0% busy, whenever no work is queued, with no
+polling to switch. Run log: `docs/igpu-runs/igpu-20261221T080244Z/doorbells.txt`.
+
+The negative control found a leak older than doorbells: pages a VM held
+after an unbind during outstanding work (its deferred list) were never
+freed, so the BO count never reached zero and the module could not
+detach. kpi's `LinkedList` has no `Drop`, so dropping or replacing the list
+freed neither its nodes nor the pages in them. `fe/vm.rs` now keeps the list itself
+(`Deferred`, freed entry by entry); with the control, the module unloads
+after each of the three runs.

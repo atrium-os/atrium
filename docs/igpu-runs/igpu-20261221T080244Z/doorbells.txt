@@ -1,0 +1,18 @@
+Doorbells for compute queues, 2026-12-21, iGPU (gfx1036) in the Vaahana amd64 guest.
+
+Attach: hq: doorbells on (aperture 0x1, CP_PQ_STATUS 0x2, CP_PQ_WPTR_POLL_CNTL 0)
+
+Negative control, kenv hw.atrium_rdna2.inject=32 (submits skip the doorbell):
+  before the Deferred fix: si_client_test 14 passed, 13 failed; detach refused,
+    "fe: still open: 0 VMs, 6 BOs, 0 queues, 0 syncobjs" (leak, see spec)
+  after the fix, 3 runs: 14 passed, 13 failed: FAIL; unloaded (each run)
+Doorbells on (default), 3 runs: si_client_test 28 passed, 0 failed; unloaded
+Power (powerload.sh, SMU metrics, 1 s / 0.5 s samples):
+  6 samples gfx 600 MHz busy 0.00% (3 idle before, 3 idle after)
+  8 samples gfx 2200 MHz busy 100.00% (during the test, incl. the 4 s hang spin)
+  si_client_test 28 passed
+Copy queues forced on (copy=1): 49/49 x2; contain.sh pair 49/49 x2
+cycle.sh 4 6: CP check passed (0); queue check (stage 5b) passed (0)
+sdma.sh: SDMA check (stage 7) passed (0)
+frescod gpucheck-n.sh 8: 8, 8, 8 RESULT: PASS
+Fallback, kenv hw.atrium_rdna2.doorbell=0 (polling): 28 passed, 0 failed
