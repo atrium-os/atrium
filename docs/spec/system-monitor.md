@@ -1,6 +1,6 @@
 # System Monitor (`atrium-monitor`, `org.atrium.monitor`)
 
-> **Status.** Proposal, 2026-12-21, for review. Item 5 of the everyday-apps
+> **Status.** Proposal, 2026-12-21; design review taken in (§8). Item 5 of the everyday-apps
 > list (image-viewer.md §8). Nothing is built. It needs a new system
 > interface: today only memoryd and portcullisd see per-app usage, and the
 > only list of running apps is the "Running in the background" list that
@@ -23,10 +23,12 @@
 
 | Rule | How |
 |---|---|
-| An app can't watch other apps | Usage per app comes only from portcullisd's new `Usage` request, which answers only Monitor's own uid, forum-wm, and workspace and console uids, and only for the caller's own session. Ordinary apps get `EPERM`. |
+| An app can't watch other apps | Usage per app comes only from portcullisd's new `Usage` request, which answers only Monitor's own uid, forum-wm, and workspace and console uids. Ordinary apps get `EPERM`. |
+| Workspaces run arbitrary code | A workspace or console uid is treated as an untrusted caller that belongs to the person: it sees and quits only its own persona's instances, gets coarse counters (§3.1), and needs a press to quit a windowed app (§3.2). |
+| Personas stay apart | Only Monitor and forum-wm, which are system UI, see every persona of the session, grouped by persona. |
 | One person can't watch another | Only that session's instances are listed. Another signed-in person's apps are not in the list and not in "System". |
 | Least capability | Monitor is a system UI with its own uid (like Curia): `graphics = "fresco"`, `network = "none"`, no files, no clipboard, `embeds = []`, 128M, and the `usage` and `quit` grants that only system UIs may hold. |
-| Ending an app | portcullisd does it (SIGTERM, then SIGKILL for Force Quit) by instance id, never by pid, so a reused pid can't be hit. A press in Monitor's window (a frescod activation token) is spent for each. |
+| Ending an app | portcullisd does it (SIGTERM, then SIGKILL for Force Quit) by instance id, never by pid. Instance ids are random 128-bit values, so an old id from a log can't hit a new instance. Monitor is in the trusted set for quitting: its press in its own window is spent for each Quit, and Force Quit's confirm band, which names the instance, spends its own press. |
 | Data at rest | None. Graph history is in memory, 300 samples. |
 | Untrusted input | None from apps. Numbers come from the kernel through portcullisd. |
 
@@ -36,7 +38,9 @@
 
 - Caller: Monitor's uid, forum-wm, or a workspace or console uid, checked
   with `portcullis-peer`. Anyone else: `EPERM`.
-- Reply, for the caller's session only, at most 256 instances:
+- Reply, for the caller's session only (and for a workspace or console
+  caller, only its own persona), at most 256 instances, with a
+  `truncated` flag past that:
   `{ instance, app_id, name, persona, started, cpu_ns, memory_bytes,
   swap_bytes, read_bytes, write_bytes, net_rx, net_tx }` per instance, and
   `system: { cpu_ns, memory_bytes }` for system services together.
@@ -44,8 +48,13 @@
   `memoryuse`, `swapuse`, `readbps` and `writebps` summed over time), and
   the counters of the jail's own vnet interface. A missing counter is
   `null`, never 0.
-- At most 4 calls a second per caller; past that the last answer is
-  returned again.
+- At most 4 calls a second for Monitor and forum-wm. Workspace and console
+  callers get one new answer a second, CPU in whole percent, disk and
+  network in 64 KiB steps, so the counters can't time another app's
+  activity (typing in a sheet, a page loading).
+- RACCT needs `kern.racct.enable=1` at boot: the images set it in
+  loader.conf, and if it is off `Usage` says "usage counting is off"
+  rather than answering nulls.
 - Machine totals (`kern.cp_times`, `vm.stats`, `hw.physmem`, zram, swap,
   pressure, `dev.cpu.N.temperature`, `hw.acpi.thermal`, battery) are
   sysctls any uid may read, so Monitor reads them itself.
@@ -54,7 +63,10 @@
 
 - `{ instance, force: bool, token }`. Caller: Monitor's uid with a frescod
   activation token for a press in its window, forum-wm (it already has
-  Quit for background apps), or a workspace or console uid (§5).
+  Quit for background apps), or a workspace or console uid (§5), for its
+  own persona only. From a workspace or console, quitting an instance
+  with a window takes the system confirm sheet, Force Quit always does,
+  and at most 4 quits a minute are allowed.
 - Quit sends SIGTERM to the instance's processes and lets it exit; Force
   Quit sends SIGKILL to the jail. A supervised background app that is quit
   stays stopped until the next sign-in (background-apps.md §3.3).
@@ -79,24 +91,37 @@ portcullis apps quit INSTANCE [--force]
 portcullis stats [--json]              # the System tab, one sample
 ```
 
-Reads go through `Usage`. `quit` only takes something away and the app
-can save on SIGTERM, so by the CLI rule (background-apps.md §5a) it needs no
-confirm sheet. `--force` can lose unsaved work, so it gets the system
-confirm sheet of §5a. Both are logged, and only the caller's own session's
-instances can be named.
+Reads go through `Usage`, coarse and for the terminal's own persona.
+Quitting a windowless app needs no sheet. Quitting an app with a window,
+and every `--force`, gets the system confirm sheet of background-apps.md
+§5a naming the app, since not every app saves on SIGTERM. All are logged,
+rate-limited (§3.2), and only the caller's own persona's instances can be
+named.
 
 ## 6. Build steps and checks
 
 | Step | What | Check |
 |---|---|---|
-| M1 | portcullisd `Usage` and `QuitApp` | VM: an ordinary app gets `EPERM`; a workspace sees only its own session; two sessions never see each other; an ended instance is `ENOENT`; a positive control (a jail that burns CPU and allocates 200 MB shows it) |
+| M1 | portcullisd `Usage` and `QuitApp` | VM: an ordinary app gets `EPERM`; a Personal workspace sees and quits nothing of Work; two sessions never see each other; a workspace's counters are coarse and 1 Hz; a 5th quit in a minute is refused; an ended instance is `ENOENT`; more than 256 instances set `truncated`; a positive control (a jail that burns CPU and allocates 200 MB shows it) |
 | M2 | `portcullis apps`, `stats` | VM: `--json` agrees with `rctl -u jail:NAME` |
 | M3 | Monitor window | host tests on recorded samples (CPU % maths, sorting, missing counters shown as "—"); VM screenshot |
 
-## 7. Questions for review
+## 7. Questions for Shankar
 
-1. Should Quit from a workspace terminal ask for a press, since it can
-   lose unsaved work? Recommended: no for Quit (the app gets SIGTERM and
-   can save), and yes for Force Quit, with the confirm sheet of §5a.
-2. GPU memory per app is in frescod's budget, not RACCT. Add it in a later
+1. GPU memory per app is in frescod's budget, not RACCT. Add it in a later
    step through a frescod read for Monitor's uid? Recommended: later.
+
+## 8. Design review taken in (2026-12-21)
+
+Review: docs/reviews/2026-12-21-screenshot-monitor-passwords-design-review.md
+(on the reviewer's branch).
+
+| Finding | Change |
+|---|---|
+| SM-H1 workspaces see and quit other personas | workspace and console callers: own persona only (§2, §3) |
+| SM-M1 Quit with no press | the confirm sheet for windowed apps and every Force Quit, 4 quits a minute (§3.2, §5); this replaces my earlier recommendation |
+| SM-M2 counters as a side channel | 1 Hz, whole percent, 64 KiB steps for workspace and console callers (§3.1) |
+| SM-M3 press not bound to the instance | Monitor is named trusted for quitting; Force Quit's band spends its own press (§2) |
+| SM-L1 RACCT off by default | set in loader.conf; "usage counting is off" (§3.1) |
+| SM-L2 the 256 cap | `truncated` flag, tested (§3.1, §6) |
+| SM-L3 guessable instance ids | random 128-bit ids (§2) |

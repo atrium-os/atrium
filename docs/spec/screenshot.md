@@ -1,6 +1,6 @@
 # Screenshot (`atrium-shot`, `org.atrium.shot`) and screen capture
 
-> **Status.** Proposal, 2026-12-21, for review. Item 4 of the everyday-apps
+> **Status.** Proposal, 2026-12-21; design review taken in (§9). Item 4 of the everyday-apps
 > list (image-viewer.md §8). Nothing is built. It needs a new system
 > interface: today no client can read the screen. frescod writes a PNG of
 > its whole output only in headless test mode (`video::CAPTURED`), and
@@ -22,7 +22,8 @@
 | Rule | How |
 |---|---|
 | No app reads the screen | Only frescod composes pixels, and it hands a capture only to forum-wm, only after a press on Forum's own overlay or a Print Screen key that came in from `atrium-input`. Apps can't draw in Forum's `hud` layer (forum.md §2), can't synthesize input, and never see the system chords. |
-| Consent is a press, bound to the request | The press is on Forum's capture overlay, which shows the exact region that will be taken. One press gives one picture. A delay starts counting after the press, with a countdown in the bar; Esc cancels it. |
+| Consent is a press, bound to the request | For an app's request the press is on Forum's capture overlay, which shows the exact region and names the app that gets the picture ("Take for Mail"). One press gives one picture, taken at the press. The person's own Print Screen key is its own consent (§8 decision 1). Only the person's own captures (the key, Screenshot's New Screenshot) may have a delay, with a countdown in the bar; Esc cancels it. |
+| The overlay can't be clickjacked | For an app's request Take ignores input for 500 ms after the overlay appears and until the pointer has moved onto it, the overlay takes keyboard focus, and Take sits beside the region, not at a fixed spot. |
 | What is never in a picture | Protected video is black (fresco-video.md §6). Surfaces frescod marks `capture_excluded` show as a flat grey box with "Hidden": Arca and credential sheets, Sigillum, the lock screen and Vestibulum, the capture overlay itself, and any surface whose app asked for it (§3.3). |
 | Untrusted input | None is parsed: the pixels are frescod's own. PNG encoding runs in Screenshot's jail (no network, no files), never in frescod or forum-wm. |
 | Data at rest | None by the system. The person saves where they choose. Screenshot keeps the last 20 pictures in memory only. |
@@ -32,8 +33,10 @@
 
 ### 3.1 frescod: `OP_CAPTURE` (new, `CLASS_DISPLAY`)
 
-- Accepted only from Forum's uid (`activation.rs` `_forum`, as for the
-  other `WM_*` ops). Anyone else gets `EPERM` and a log line.
+- Accepted only from forum-wm's own uid, which no other Forum part
+  (forum-bar, forum-dock, forum-shelf, forum-overview) shares; frescod
+  checks it is that uid, not just a Forum one. Anyone else gets `EPERM`
+  and a log line.
 - Request: `{ what: Screen | Surface(id) | Rect(x, y, w, h), output }`.
 - Reply: a sealed memfd (`F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK`) of
   premultiplied BGRA8 rows, plus `{ w, h, stride, scale }`. It is rendered
@@ -49,16 +52,30 @@
 
 - System chords: Print Screen, Shift+Print Screen and Alt+Print Screen are
   intercepted like the switcher key (forum.md §5).
-- New intent `Intent::Capture { mode, delay, for_app }` on `forum-ctl`,
-  from any app whose manifest asks for `screen_capture = "ask"`, checked
-  with `portcullis-peer`. Forum shows its overlay; with no press, nothing
-  happens and the app gets `Cancelled` after 60 s.
+- New intent `Intent::Capture { mode }` on `forum-ctl`, from any app whose
+  manifest asks for `screen_capture = "ask"`. The receiver is the sender,
+  as `portcullis-peer` names it; the request has no field for it. This
+  needs forum-ctl's capability gate (forum.md F3, still the same-session
+  uid gate today) built first. With no press nothing happens, and the app
+  gets `Cancelled` after 60 s.
+- One ask per app at a time. After two Cancels in a row Forum shows no
+  more for that app until the person opens it again, and says so in the
+  bar.
+- An app's request starts on the app's own window; Screen and Area are
+  choices the person makes on the overlay. In an app's picture Praeco's
+  toasts and the bar's status items are greyed too, since they show other
+  apps' content.
 - The overlay is a `hud` surface: the screen dimmed, the region outlined,
   its size in pixels, and Take / Cancel. The press on Take is the consent.
-- After the press Forum asks frescod for the capture, then sends the memfd
-  to the app that asked over the document channel
-  (`atrium_open::Opened { mime: "image/x-atrium-bgra", .. }`). A Print
-  Screen key sends it to Screenshot, starting it if needed.
+- After the press Forum asks frescod for the capture, then hands the memfd
+  to portcullisd with a new `DeliverToApp { instance, memfd }`, which only
+  forum-wm's uid may send. portcullisd puts it on that app's document
+  channel as `image/x-atrium-bgra`. That type is fixed to this path: Files
+  and every other opener never open anything "as" `image/x-atrium-bgra`. A
+  Print Screen key sends it to Screenshot, starting it if needed.
+- The keys count only from a real input device or the person's own
+  Fenestra viewer, never from an on-screen keyboard or an accessibility
+  tool typing for an app.
 - Forum's bar flashes once when a picture is taken. Every picture is
   noted in Forum's log with the app it went to.
 
@@ -68,6 +85,9 @@ A window hint `capture_excluded` (Pergola `WindowDesc::capture_excluded`)
 asks frescod to grey the window in every capture. System sheets set it.
 An ordinary app may set it (a password manager), but can't make other
 surfaces excluded, and the hint never hides a window from the person.
+The person's own Fenestra viewer is a display, not a capture: it shows
+excluded surfaces as the screen does. Protected video stays black there
+(fenestra.md §7.1).
 
 ## 4. The app
 
@@ -106,16 +126,35 @@ and path.
 | Step | What | Check |
 |---|---|---|
 | S1 | frescod `OP_CAPTURE`: Forum uid only, sealed memfd, bounds, protected and excluded surfaces | headless frescod test: a non-Forum peer gets `EPERM`; a protected layer and an excluded sheet come out black and grey; a 2^25 + 1 pixel ask is refused |
-| S2 | forum-wm: chords, overlay, `Intent::Capture`, hand-off, log | VM: Print Screen with no Screenshot running starts it; an app without `screen_capture` is refused; an app that asks gets nothing without the press |
+| S0 | forum-ctl's `portcullis-peer` capability gate (forum.md F3) | VM: an app without the grant is refused on forum-ctl |
+| S2 | forum-wm: chords, overlay, `Intent::Capture`, portcullisd `DeliverToApp`, log | VM: Print Screen with no Screenshot running starts it; an app without `screen_capture` is refused; an app that asks gets nothing without the press; a press within 500 ms or without moving onto Take does nothing; an injected Print Screen is ignored; a third ask after two Cancels isn't shown; only forum-wm's uid may `DeliverToApp` |
 | S3 | Screenshot app: checks, PNG, Copy, Save, history | host tests on a synthetic memfd (bad stride, unsealed, too big); VM screenshot |
 | S4 | `screenshot` command through portcullisd | VM: the overlay comes up for the terminal's request; the PNG matches the window's |
 
-## 8. Questions for review
+## 8. Questions for Shankar
 
-1. Should the first Print Screen press take the picture at once, as on
-   other systems, with no overlay? The key comes only from `atrium-input`,
-   so it is as strong a consent as the overlay's press. Recommended: yes
-   for Print Screen and Alt+Print Screen; the overlay only for Area and for
-   app requests.
-2. Should notifications (Praeco) be excluded by default? Recommended: no,
-   what is on screen is taken; the overlay shows it first.
+1. Should Print Screen take the picture at once, as on other systems, with
+   no overlay? The key comes only from a real input device, so it is as
+   strong a consent as the overlay's press. Recommended, and the reviewer
+   agrees: yes for Print Screen and Alt+Print Screen; the overlay only for
+   Area and for app requests.
+2. Should the person's own captures include notifications? Recommended,
+   and the reviewer agrees: yes, what is on screen is taken. App requests
+   grey them (§3.2).
+
+## 9. Design review taken in (2026-12-21)
+
+Review: docs/reviews/2026-12-21-screenshot-monitor-passwords-design-review.md
+(on the reviewer's branch).
+
+| Finding | Change |
+|---|---|
+| SS-H1 clickjacking the overlay | 500 ms and pointer-movement guard, focus, Take beside the region (§2) |
+| SS-M1 receiver not named | the overlay names it; the receiver is the sender, from `portcullis-peer` (§2, §3.2) |
+| SS-M2 delay after consent | delays only for the person's own captures (§2) |
+| SS-M3 which uid | forum-wm's own uid only; forum-ctl's capability gate first, step S0 (§3.1, §7) |
+| SS-M4 toasts and bar in app pictures | greyed; app requests start on the app's own window (§3.2) |
+| SS-L1 repeated asks | one at a time; quiet after two Cancels (§3.2) |
+| SS-L2 who writes the document channel | portcullisd `DeliverToApp`, forum-wm only; the type is fixed to this path (§3.2) |
+| SS-L3 injected keys | real devices and the person's own viewer only, with a check (§3.2, §7) |
+| SS-L4 Fenestra | the person's own viewer is a display, not a capture (§3.3) |
