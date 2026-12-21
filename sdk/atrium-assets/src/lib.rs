@@ -42,9 +42,11 @@ pub struct Decode {
     pub max_height: u32,
 }
 
-/// A decoded picture: RGBA8, rows top to bottom, not premultiplied.
+/// A decoded picture: RGBA8, rows top to bottom, not premultiplied, and
+/// the picture's own size before it was fitted to the box (a viewer's
+/// "actual size"; an SVG's is its declared size).
 #[derive(Message, Clone, PartialEq, Eq)]
-#[message(version = 1)]
+#[message(version = 2)]
 pub struct Picture {
     #[message(min = 1, max = 4096)]
     pub width: u32,
@@ -52,7 +54,14 @@ pub struct Picture {
     pub height: u32,
     #[message(max_len = 67108864)]
     pub rgba: Vec<u8>,
+    #[message(min = 1, max = 1048576)]
+    pub natural_width: u32,
+    #[message(min = 1, max = 1048576)]
+    pub natural_height: u32,
 }
+
+/// Largest natural side a [`Picture`] reports.
+pub const MAX_NATURAL_SIDE: u32 = 1 << 20;
 
 impl std::fmt::Debug for Picture {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -211,6 +220,10 @@ pub fn check(p: &Picture, max_width: u32, max_height: u32) -> Result<(), Error> 
     if p.rgba.len() != want {
         return Err(Error::Answer(format!("{} bytes for {}x{}, not {want}", p.rgba.len(), p.width, p.height)));
     }
+    let natural = |n: u32| (1..=MAX_NATURAL_SIDE).contains(&n);
+    if !natural(p.natural_width) || !natural(p.natural_height) {
+        return Err(Error::Answer(format!("natural size {}x{} out of range", p.natural_width, p.natural_height)));
+    }
     Ok(())
 }
 
@@ -230,7 +243,7 @@ mod tests {
 
     #[test]
     fn answers_are_checked() {
-        let p = Picture { width: 2, height: 1, rgba: vec![0; 8] };
+        let p = Picture { width: 2, height: 1, rgba: vec![0; 8], natural_width: 2, natural_height: 1 };
         assert!(check(&p, 2, 2).is_ok());
         assert!(check(&p, 1, 2).is_err());
         assert!(check(&Picture { rgba: vec![0; 7], ..p.clone() }, 2, 2).is_err());
@@ -252,11 +265,11 @@ mod w20_tests {
 
     #[test]
     fn zero_dimensions_and_overflow_are_rejected() {
-        assert!(check(&Picture { width: 2, height: 1, rgba: vec![0; 8] }, 2, 2).is_ok());
-        assert!(check(&Picture { width: 0, height: 0, rgba: vec![] }, 2, 2).is_err());
-        assert!(check(&Picture { width: 1, height: 0, rgba: vec![] }, 2, 2).is_err());
-        assert!(check(&Picture { width: 1, height: 1, rgba: vec![0; 4] }, 0, 2).is_err());
-        assert!(check(&Picture { width: 1, height: 1, rgba: vec![0; 4] }, MAX_SIDE + 1, 2).is_err());
+        assert!(check(&Picture { width: 2, height: 1, rgba: vec![0; 8], natural_width: 2, natural_height: 1 }, 2, 2).is_ok());
+        assert!(check(&Picture { width: 0, height: 0, rgba: vec![], natural_width: 1, natural_height: 1 }, 2, 2).is_err());
+        assert!(check(&Picture { width: 1, height: 0, rgba: vec![], natural_width: 1, natural_height: 1 }, 2, 2).is_err());
+        assert!(check(&Picture { width: 1, height: 1, rgba: vec![0; 4], natural_width: 1, natural_height: 1 }, 0, 2).is_err());
+        assert!(check(&Picture { width: 1, height: 1, rgba: vec![0; 4], natural_width: 1, natural_height: 1 }, MAX_SIDE + 1, 2).is_err());
         assert_eq!(checked_rgba_len(MAX_SIDE, MAX_SIDE), Some(67_108_864));
         assert_eq!(checked_rgba_len(MAX_SIDE + 1, 1), None);
     }

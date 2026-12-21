@@ -23,26 +23,45 @@ use pergola::widgets::scroll_view::{ScrollState, ScrollView};
 use pergola::widgets::{phosphor, Button};
 use pergola::TextStyle;
 
-use crate::{keep_centre, key_action, place, step_zoom, Action, Pixels, State, Viewer, Zoom};
+use crate::{keep_centre, key_action, place, step_zoom, Action, Answer, Screen, Viewer, Zoom};
 
 /// What the other threads tell the window.
 pub enum Msg {
     Opened { name: String, mime: String, file: File },
-    Decoded { index: usize, name: String, got: Result<Pixels, String> },
+    Decoded { id: u64, got: Result<Answer, String> },
+    /// The picture was no longer near the shown one when its turn came.
+    Skipped { id: u64 },
 }
 
-/// One picture for the decoder thread.
+/// One picture for the decoder thread, fitted into `max_width × max_height`.
 pub struct Job {
-    pub index: usize,
-    pub name: String,
+    pub id: u64,
     pub file: File,
+    pub max_width: u32,
+    pub max_height: u32,
+}
+
+/// The pictures worth decoding now (the shown one and its neighbours), by
+/// id: the decoder thread passes over a job for any other.
+pub type Near = Arc<Mutex<Vec<u64>>>;
+
+/// One tile on screen: where it sits in the picture, as fractions of it.
+#[derive(Clone)]
+pub struct ShownTile {
+    pub fx: f32,
+    pub fy: f32,
+    pub fw: f32,
+    pub fh: f32,
+    pub image: Image,
 }
 
 /// What the window draws, rebuilt from the [`Viewer`] when it changes.
 #[derive(Clone, Default)]
 pub struct Shown {
     pub title: String,
-    pub image: Option<Image>,
+    /// The shown picture's own size, turned: what it is placed by.
+    pub natural: Option<(u32, u32)>,
+    pub tiles: Vec<ShownTile>,
     /// Words in the middle of the window instead of a picture.
     pub note: String,
     pub status: String,
@@ -151,15 +170,18 @@ impl View for ImageView {
         // The picture, in a scroll view that pans it when it is larger than
         // the window. Zoom is ours (the view's own is fixed), since a photo
         // fitted to a window is often below the view's least zoom.
-        let image = shown.image.clone();
-        let pl = image.as_ref().map(|i| place(i.data().width, i.data().height, shown.zoom.unwrap_or(Zoom::Fit), vp.w(), vp.h()));
+        let tiles = shown.tiles.clone();
+        let pl = shown.natural.filter(|_| !tiles.is_empty()).map(|(w, h)| place(w, h, shown.zoom.unwrap_or(Zoom::Fit), vp.w(), vp.h()));
         let content = Draw(move |ctx: &mut Ctx| {
-            let (Some(img), Some(pl)) = (&image, pl) else { return };
+            let Some(pl) = pl else { return };
             ctx.key(1);
             let col = ctx.push(Node::stack(Axis::Vertical, Rect::new(0.0, 0.0, pl.content_w, pl.content_h), 0.0));
             ctx.set_flex(col, FlexStyle { free: true, ..FlexStyle::default() });
-            ctx.key(2);
-            ctx.add(Node::Image { rect: Rect::new(pl.x, pl.y, pl.w, pl.h), image: img.clone() });
+            for (i, t) in tiles.iter().enumerate() {
+                ctx.key(2 + i as u64);
+                let r = Rect::new(pl.x + t.fx * pl.w, pl.y + t.fy * pl.h, t.fw * pl.w, t.fh * pl.h);
+                ctx.add(Node::Image { rect: r, image: t.image.clone() });
+            }
             ctx.pop();
         });
         ScrollView::new(self.scroll.clone(), vp, content).backdrop(canvas).key(7).emit(ctx);
@@ -172,7 +194,7 @@ impl View for ImageView {
         ctx.add(Node::Text { rect: Rect::new(vp.x() + (vp.w() - m.w).max(0.0) / 2.0, vp.y() + vp.h() / 2.0 - m.h / 2.0, m.w, m.h), content: note, style });
 
         // Header: the file's name, turning, and the two sizes.
-        let has = shown.image.is_some();
+        let has = !shown.tiles.is_empty();
         let (s_l, s_r, s_tab) = (send.clone(), send.clone(), send.clone());
         let qa = QuickAccessBar::new()
             .action(QuickAction::new("Turn Left", phosphor::ARROW_COUNTER_CLOCKWISE, "Turn Left  Shift+R", move || s_l(Action::TurnLeft)).enabled(has))
@@ -233,14 +255,17 @@ pub struct Run {
     pub view: ImageView,
     pub viewer: Viewer<File>,
     pub jobs: mpsc::Sender<Job>,
-    /// The entry, its turn and its size that `view.shown.image` was made from.
-    pub made: Option<(usize, String, u8, u32, u32)>,
+    pub near: Near,
+    /// Device pixels per point.
+    pub density: f32,
+    /// The entry, its turn and its pixels' size the shown tiles were made from.
+    pub made: Option<(u64, u8, u32, u32)>,
     pub drawn_generation: u64,
 }
 
 impl Run {
-    pub fn new(view: ImageView, jobs: mpsc::Sender<Job>) -> Run {
-        Run { view, viewer: Viewer::default(), jobs, made: None, drawn_generation: u64::MAX }
+    pub fn new(view: ImageView, jobs: mpsc::Sender<Job>, near: Near, density: f32) -> Run {
+        Run { view, viewer: Viewer::default(), jobs, near, density, made: None, drawn_generation: u64::MAX }
     }
 
     pub fn msg(&mut self, m: Msg) {
@@ -249,7 +274,8 @@ impl Run {
                 self.viewer.open(name, mime, file);
                 self.reset_scroll();
             }
-            Msg::Decoded { index, name, got } => self.viewer.decoded(index, &name, got),
+            Msg::Decoded { id, got } => self.viewer.decoded(id, got),
+            Msg::Skipped { id } => self.viewer.skipped(id),
         }
     }
 
@@ -287,18 +313,23 @@ impl Run {
         }
     }
 
+    /// The shown picture's own size, turned.
+    fn natural(&self) -> Option<(u32, u32)> {
+        self.viewer.current().and_then(|e| e.natural_turned())
+    }
+
     /// The scale in effect for the shown picture.
     fn scale(&self, vp: Rect) -> f64 {
-        match self.viewer.current().map(|e| &e.state) {
-            Some(State::Shown(p)) => place(p.width(), p.height(), self.viewer.zoom, vp.w(), vp.h()).scale,
-            _ => 1.0,
+        match self.natural() {
+            Some((w, h)) => place(w, h, self.viewer.zoom, vp.w(), vp.h()).scale,
+            None => 1.0,
         }
     }
 
     fn keep_middle(&self, vp: Rect, before: f64, after: f64) {
-        let Some(State::Shown(p)) = self.viewer.current().map(|e| &e.state) else { return };
-        let a = place(p.width(), p.height(), Zoom::Scale(before), vp.w(), vp.h());
-        let b = place(p.width(), p.height(), Zoom::Scale(after), vp.w(), vp.h());
+        let Some((w, h)) = self.natural() else { return };
+        let a = place(w, h, Zoom::Scale(before), vp.w(), vp.h());
+        let b = place(w, h, Zoom::Scale(after), vp.w(), vp.h());
         let mut st = self.view.scroll.get();
         st.physics.set_max((b.content_h - vp.h()).max(0.0) as f64);
         st.physics_x.set_max((b.content_w - vp.w()).max(0.0) as f64);
@@ -318,16 +349,20 @@ impl Run {
 
     /// Send the decoder what it should do next, and redraw what changed.
     pub fn settle(&mut self) {
-        for i in self.viewer.want() {
-            let Some(e) = self.viewer.entry(i) else { continue };
+        let vp = self.view.viewport();
+        let screen = Screen { w: vp.w(), h: vp.h(), density: self.density };
+        if let Ok(mut near) = self.near.lock() {
+            *near = self.viewer.near_ids();
+        }
+        for w in self.viewer.want(screen) {
+            let Some(e) = self.viewer.entry(w.index) else { continue };
             match e.file.try_clone() {
                 Ok(file) => {
-                    let _ = self.jobs.send(Job { index: i, name: e.name.clone(), file });
+                    let _ = self.jobs.send(Job { id: w.id, file, max_width: w.max_width, max_height: w.max_height });
                 }
-                Err(err) => self.viewer.decoded(i, &e.name.clone(), Err(format!("the file: {err}"))),
+                Err(err) => self.viewer.decoded(w.id, Err(format!("the file: {err}"))),
             }
         }
-        let vp = self.view.viewport();
         // In Fit the bar shows the scale fitting gives.
         let scale = self.scale(vp);
         if (self.view.zoom_state.zoom.get() - scale).abs() > 0.004 {
@@ -345,32 +380,40 @@ impl Run {
         s.count = self.viewer.len();
         s.status = self.viewer.status();
         s.zoom = Some(self.viewer.zoom);
+        s.natural = self.natural();
         match self.viewer.current() {
             None => {
                 s.title = "Image".into();
                 s.note = "Open a picture from Files to see it here.".into();
-                s.image = None;
+                s.tiles.clear();
                 self.made = None;
             }
             Some(e) => {
                 s.title = e.name.clone();
-                match &e.state {
-                    State::Shown(p) => {
-                        let key = (self.viewer.index(), e.name.clone(), e.quarters, p.width(), p.height());
-                        if self.made.as_ref() != Some(&key) || s.image.is_none() {
-                            s.image = Some(Image::new(p.width(), p.height(), p.rgba().to_vec()));
+                match (&e.pixels, &e.failed) {
+                    (Some(p), _) => {
+                        let key = (e.id, e.quarters, p.width(), p.height());
+                        if self.made != Some(key) || s.tiles.is_empty() {
+                            let (pw, ph) = (p.width() as f32, p.height() as f32);
+                            s.tiles = p.tiles().into_iter().map(|t| ShownTile {
+                                fx: t.x as f32 / pw,
+                                fy: t.y as f32 / ph,
+                                fw: t.width as f32 / pw,
+                                fh: t.height as f32 / ph,
+                                image: Image::new(t.width, t.height, t.rgba),
+                            }).collect();
                             self.made = Some(key);
                         }
                         s.note.clear();
                     }
-                    State::Waiting | State::Decoding => {
-                        s.note = "Opening…".into();
-                        s.image = None;
+                    (None, Some(why)) => {
+                        s.note = format!("{} can't be shown. The decoder says: {why}", e.name);
+                        s.tiles.clear();
                         self.made = None;
                     }
-                    State::Failed(why) => {
-                        s.note = format!("{} can't be shown: {why}", e.name);
-                        s.image = None;
+                    (None, None) => {
+                        s.note = "Opening…".into();
+                        s.tiles.clear();
                         self.made = None;
                     }
                 }
@@ -379,4 +422,3 @@ impl Run {
         self.view.shown.set(s);
     }
 }
-

@@ -5,11 +5,11 @@
 //! read-only descriptor (opening-files.md §6.2); this process never reads
 //! its bytes. A decoder thread hands the descriptor to the system's image
 //! decoder (`org.atrium.image-decode`, a jail with no capability) and gets
-//! back checked RGBA, at most 4096 pixels a side.
+//! back checked RGBA, decoded at the size the screen needs.
 //!
 //!   atrium-image                  # the app: pictures from the document channel
 //!   atrium-image [--dark] FILE…   # in a workspace: these pictures too
-//!   atrium-image --info FILE…     # no window: what the decoder makes of each
+//!   atrium-image --info FILE…     # no window: each picture's own size and type
 //!
 //! Off Atrium the decoder is a plain child:
 //! `ATRIUM_WORKERS=local ATRIUM_DECODER_IMAGE=path/to/atrium-image-decode`.
@@ -20,8 +20,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
-use atrium_image::ui::{ImageView, Job, Msg, Run};
-use atrium_image::{sniff, Pixels, DECODE_SIDE};
+use std::io::{Seek, SeekFrom};
+
+use atrium_assets::WorkerError;
+use atrium_image::ui::{ImageView, Job, Msg, Near, Run};
+use atrium_image::{sniff, Answer, Pixels, DECODE_SIDE};
 use pergola::theme::Semantic;
 use pergola::window::StepResult;
 use pergola::{App, SizeSpec, Window, WindowDesc};
@@ -38,39 +41,48 @@ fn die(msg: impl std::fmt::Display) -> ! {
 }
 
 /// The decoder thread: one session with the system's decoder, started
-/// again if it breaks.
-fn decoder(jobs: mpsc::Receiver<Job>, out: mpsc::Sender<Msg>, wake: Arc<AtomicBool>) {
+/// again if it breaks. A job for a picture no longer near the shown one is
+/// passed over, so the one the person stopped on doesn't wait behind them.
+fn decoder(jobs: mpsc::Receiver<Job>, near: Near, out: mpsc::Sender<Msg>, wake: Arc<AtomicBool>) {
     let mut session: Option<atrium_assets::Decoder> = None;
-    while let Ok(job) = jobs.recv() {
-        let got = decode_one(&mut session, job.file);
-        if out.send(Msg::Decoded { index: job.index, name: job.name, got }).is_err() {
+    while let Ok(mut job) = jobs.recv() {
+        let wanted = near.lock().map(|n| n.contains(&job.id)).unwrap_or(true);
+        let m = if wanted {
+            // The decoder reads from the start; a dup shares the offset, so
+            // put it there too for one that doesn't.
+            let _ = job.file.seek(SeekFrom::Start(0));
+            Msg::Decoded { id: job.id, got: decode_one(&mut session, job.file, job.max_width, job.max_height) }
+        } else {
+            Msg::Skipped { id: job.id }
+        };
+        if out.send(m).is_err() {
             return;
         }
         wake.store(true, Ordering::Release);
     }
 }
 
-fn decode_one(session: &mut Option<atrium_assets::Decoder>, file: File) -> Result<Pixels, String> {
+fn decode_one(session: &mut Option<atrium_assets::Decoder>, file: File, w: u32, h: u32) -> Result<Answer, String> {
     if session.is_none() {
         *session = Some(atrium_assets::Decoder::new().map_err(|e| format!("no decoder: {e:?}"))?);
     }
     let d = session.as_mut().ok_or("no decoder")?;
-    match d.decode(file, DECODE_SIDE, DECODE_SIDE) {
-        Ok(p) => Pixels::new(p.width, p.height, p.rgba).ok_or_else(|| "the decoder's answer doesn't add up".into()),
-        Err(e) => {
-            // A broken session is not kept; a refused picture leaves it be.
-            if matches!(e, atrium_assets::Error::Decoder(_)) {
-                *session = None;
-            }
-            Err(words(&e))
+    match d.decode(file, w.clamp(1, DECODE_SIDE), h.clamp(1, DECODE_SIDE)) {
+        Ok(p) => {
+            let natural = (p.natural_width, p.natural_height);
+            let pixels = Pixels::new(p.width, p.height, p.rgba).ok_or("the decoder's answer doesn't add up")?;
+            Ok(Answer { pixels, natural })
         }
-    }
-}
-
-fn words(e: &atrium_assets::Error) -> String {
-    match e {
-        atrium_assets::Error::Decoder(atrium_worker_error) => format!("{atrium_worker_error}"),
-        other => format!("{other:?}"),
+        Err(atrium_assets::Error::Decoder(WorkerError::Worker(why))) => Err(why),
+        Err(e) => {
+            // The session itself broke (crashed, timed out, a bad answer):
+            // start a fresh one next time. A refusal above keeps it.
+            *session = None;
+            Err(match e {
+                atrium_assets::Error::Decoder(w) => w.to_string(),
+                other => format!("{other:?}"),
+            })
+        }
     }
 }
 
@@ -90,10 +102,10 @@ fn info(paths: &[String]) {
     let mut session = None;
     let mut failed = false;
     for p in paths {
-        match open_path(p).and_then(|(name, mime, f)| decode_one(&mut session, f).map(|px| (name, mime, px))) {
-            Ok((name, mime, px)) => {
-                let reduced = if px.width() == DECODE_SIDE || px.height() == DECODE_SIDE { " (reduced to fit)" } else { "" };
-                println!("{name}: {} × {}{reduced}, {}", px.width(), px.height(), atrium_image::kind_words(&mime));
+        // A small box: only the picture's own size is wanted.
+        match open_path(p).and_then(|(name, mime, f)| decode_one(&mut session, f, 64, 64).map(|a| (name, mime, a))) {
+            Ok((name, mime, a)) => {
+                println!("{name}: {} × {}, {}", a.natural.0, a.natural.1, atrium_image::kind_words(&mime));
             }
             Err(e) => {
                 failed = true;
@@ -148,9 +160,10 @@ fn main() {
 
     let (tx, rx) = mpsc::channel();
     let (jobs_tx, jobs_rx) = mpsc::channel();
+    let near: Near = Arc::default();
     {
-        let (tx, wake) = (tx.clone(), dirty.clone());
-        std::thread::spawn(move || decoder(jobs_rx, tx, wake));
+        let (tx, wake, near) = (tx.clone(), dirty.clone(), near.clone());
+        std::thread::spawn(move || decoder(jobs_rx, near, tx, wake));
     }
     for p in files {
         match open_path(p) {
@@ -166,7 +179,7 @@ fn main() {
     }
     drop(tx);
 
-    let mut run = Run::new(view.clone(), jobs_tx);
+    let mut run = Run::new(view.clone(), jobs_tx, near, window.scale());
     loop {
         let keys = run.view.clone();
         match window.step_with(&mut app, Some(TICK), |ev| pergola::input::translate(ev).is_some_and(|pev| keys.key(&pev))) {
@@ -174,6 +187,7 @@ fn main() {
             Ok(_) => {}
             Err(e) => die(format_args!("frescod: {e}")),
         }
+        run.density = window.scale();
         if run.view.size.get() != (window.width, window.height) {
             run.view.size.set((window.width, window.height));
         }

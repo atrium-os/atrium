@@ -10,7 +10,6 @@
 //! but them.
 
 use std::fs::File;
-use std::io::Read;
 
 use atrium_assets::{Decode, Picture};
 use navigator_image::image::{decode_unaddressed, Ceilings, MAX_ENCODED_IMAGE_BYTES};
@@ -20,11 +19,32 @@ use navigator_image::image::{decode_unaddressed, Ceilings, MAX_ENCODED_IMAGE_BYT
 pub const FRAME: usize = 96 << 20;
 
 /// One call: the picture in `file`, fitted into the box.
+///
+/// The file is read from its start with `pread`, whatever its offset: a
+/// caller that sends the same descriptor (or a dup of it) again gets the
+/// picture again, not the empty rest of it.
 pub fn decode(req: Decode, file: Option<File>) -> Result<Picture, String> {
     let file = file.ok_or("no picture came with the call")?;
-    let mut bytes = Vec::new();
-    file.take(MAX_ENCODED_IMAGE_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|e| format!("reading the picture: {e}"))?;
+    let bytes = read_from_start(&file, MAX_ENCODED_IMAGE_BYTES + 1).map_err(|e| format!("reading the picture: {e}"))?;
     decode_bytes(&bytes, req.max_width, req.max_height)
+}
+
+/// Up to `cap` bytes of `file` from offset 0, leaving its offset alone.
+pub fn read_from_start(file: &File, cap: usize) -> std::io::Result<Vec<u8>> {
+    use std::os::unix::fs::FileExt;
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; 1 << 16];
+    while out.len() < cap {
+        let want = buf.len().min(cap - out.len());
+        let n = match file.read_at(&mut buf[..want], out.len() as u64) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        out.extend_from_slice(&buf[..n]);
+    }
+    Ok(out)
 }
 
 /// `bytes` fitted into `max_w` × `max_h`.
@@ -34,15 +54,36 @@ pub fn decode_bytes(bytes: &[u8], max_w: u32, max_h: u32) -> Result<Picture, Str
     // largest answer there is, since a decoder may reduce in steps through
     // sizes above the box.
     let budget = atrium_assets::MAX_SIDE as usize * atrium_assets::MAX_SIDE as usize * 4;
-    let c = Ceilings { budget, frame: FRAME.max(budget), target: Some(box_for(bytes, max_w, max_h)), ..Ceilings::default() };
-    let px = decode_unaddressed(bytes, c).map_err(|e| e.to_string())?;
-    if px.width == 0 || px.height == 0 || px.width > max_w || px.height > max_h {
-        return Err(format!("decoded to {}x{}, outside the {max_w}x{max_h} asked for", px.width, px.height));
-    }
+    let (target, natural) = box_for(bytes, max_w, max_h);
+    let c = Ceilings { budget, frame: FRAME.max(budget), target: Some(target), ..Ceilings::default() };
+    let mut px = decode_unaddressed(bytes, c).map_err(|e| e.to_string())?;
     if px.rgba.len() != px.width as usize * px.height as usize * 4 {
         return Err("the decoder's pixels don't match its size".into());
     }
-    Ok(Picture { width: px.width, height: px.height, rgba: px.rgba })
+    // navigator-image reduces to cover its target, rounding up, so one side
+    // can come out over the box (a pixel, or more for a picture whose short
+    // side is under a pixel at this box): what is over is cut off.
+    if px.width > max_w || px.height > max_h {
+        // Over on both sides, it ignored the box. Over on one side by more
+        // is a picture whose short side is under a pixel at this box.
+        if px.width > max_w && px.height > max_h {
+            return Err(format!("decoded to {}x{}, outside the {max_w}x{max_h} asked for", px.width, px.height));
+        }
+        let (w, h) = (px.width.min(max_w), px.height.min(max_h));
+        px.rgba = crop(&px.rgba, px.width, w, h);
+        (px.width, px.height) = (w, h);
+    }
+    if px.width == 0 || px.height == 0 {
+        return Err("decoded to nothing".into());
+    }
+    let (natural_width, natural_height) = natural.unwrap_or((px.width, px.height));
+    Ok(Picture { width: px.width, height: px.height, rgba: px.rgba, natural_width, natural_height })
+}
+
+/// The top-left `w × h` of RGBA pixels `stride_w` wide.
+fn crop(rgba: &[u8], stride_w: u32, w: u32, h: u32) -> Vec<u8> {
+    let (stride, row) = (stride_w as usize * 4, w as usize * 4);
+    rgba.chunks_exact(stride).take(h as usize).flat_map(|r| &r[..row]).copied().collect()
 }
 
 pub(crate) fn fit_box_dims(w: f64, h: f64, max_w: u32, max_h: u32, allow_upscale: bool) -> (u32, u32) {
@@ -61,19 +102,45 @@ pub(crate) fn fit_box_dims(w: f64, h: f64, max_w: u32, max_h: u32, allow_upscale
 
 /// The size to decode into: the largest size of the picture's own shape
 /// in the box (the decoders fill the target they are given, and SVG is
-/// stretched to it). A raster picture is never enlarged.
-fn box_for(bytes: &[u8], max_w: u32, max_h: u32) -> (u32, u32) {
+/// stretched to it). A raster picture is never enlarged. Also the
+/// picture's own size, rounded and within `1..=MAX_NATURAL_SIDE`, when it
+/// could be read.
+fn box_for(bytes: &[u8], max_w: u32, max_h: u32) -> ((u32, u32), Option<(u32, u32)>) {
     use navigator_image::image::{natural_size, sniff, Format};
     let (w, h, up) = if sniff(bytes) == Ok(Format::Svg) {
         // Refused here, it is refused again (with its reason) when drawn.
-        let Ok((tree, _)) = navigator_svg::load(bytes) else { return (max_w, max_h) };
+        let Ok((tree, _)) = navigator_svg::load(bytes) else { return ((max_w, max_h), None) };
         let s = tree.size();
         (s.width() as f64, s.height() as f64, true)
     } else {
-        let Ok((_, w, h)) = natural_size(bytes) else { return (max_w, max_h) };
+        let Ok((_, w, h)) = natural_size(bytes) else { return ((max_w, max_h), None) };
+        if w > 0 && h > 0 {
+            return (cover_target(w, h, max_w, max_h), natural_side(w as f64).zip(natural_side(h as f64)));
+        }
         (w as f64, h as f64, false)
     };
-    fit_box_dims(w, h, max_w, max_h, up)
+    (fit_box_dims(w, h, max_w, max_h, up), natural_side(w).zip(natural_side(h)))
+}
+
+/// The target for navigator-image's reduction, which covers its target
+/// (the larger of the two ratios wins, rounded up): the limiting side at
+/// the box, the other rounded down, so what comes back is inside the box.
+/// A picture that fits is never enlarged.
+fn cover_target(nw: u32, nh: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    if nw <= max_w && nh <= max_h {
+        return (nw, nh);
+    }
+    let (w, h, bw, bh) = (nw as u64, nh as u64, max_w as u64, max_h as u64);
+    if bw * h <= bh * w {
+        (max_w, ((h * bw) / w).max(1) as u32)
+    } else {
+        (((w * bh) / h).max(1) as u32, max_h)
+    }
+}
+
+fn natural_side(v: f64) -> Option<u32> {
+    let max = atrium_assets::MAX_NATURAL_SIDE as f64;
+    (v.is_finite() && v > 0.0).then(|| v.round().clamp(1.0, max) as u32)
 }
 
 #[cfg(test)]
@@ -117,9 +184,50 @@ mod tests {
         };
         let p = decode_bytes(&png(200, 100), 64, 64).unwrap();
         assert_eq!((p.width, p.height), (64, 32));
+        assert_eq!((p.natural_width, p.natural_height), (200, 100));
         assert_eq!(&p.rgba[..4], &[0x30, 0x90, 0x40, 0xff]);
         let p = decode_bytes(&png(10, 5), 64, 64).unwrap();
         assert_eq!((p.width, p.height), (10, 5));
+    }
+
+    #[test]
+    fn every_box_is_kept_to() {
+        // The decoders round their own way; the box asked of them must
+        // leave room for it, whatever the shape.
+        for (w, h) in [(300u32, 200u32), (200, 300), (1000, 333), (7, 3)] {
+            let png = {
+                let mut out = Vec::new();
+                let mut e = png::Encoder::new(&mut out, w, h);
+                e.set_color(png::ColorType::Rgba);
+                let mut wr = e.write_header().unwrap();
+                wr.write_image_data(&vec![0x80; (w * h * 4) as usize]).unwrap();
+                drop(wr);
+                out
+            };
+            for b in [1u32, 2, 3, 17, 43, 64, 99, 128, 255] {
+                for (bw, bh) in [(b, b), (b, 64), (64, b)] {
+                    let p = decode_bytes(&png, bw, bh).unwrap_or_else(|e| panic!("{w}x{h} into {bw}x{bh}: {e}"));
+                    assert!(p.width <= bw && p.height <= bh);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_same_descriptor_decodes_twice() {
+        use std::io::{Seek, SeekFrom, Write};
+        let path = std::env::temp_dir().join(format!("image-decode-twice-{}.svg", std::process::id()));
+        std::fs::File::create(&path).unwrap().write_all(SVG).unwrap();
+        let f = std::fs::File::open(&path).unwrap();
+        let req = || Decode { max_width: 8, max_height: 8 };
+        let a = decode(req(), Some(f.try_clone().unwrap())).unwrap();
+        // A dup shares the offset; at the end, it still reads from the start.
+        let mut g = f.try_clone().unwrap();
+        g.seek(SeekFrom::End(0)).unwrap();
+        let b = decode(req(), Some(g)).unwrap();
+        assert_eq!(a, b);
+        assert_eq!((b.natural_width, b.natural_height), (24, 24));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

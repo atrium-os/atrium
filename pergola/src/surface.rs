@@ -183,6 +183,10 @@ pub struct FrescoSurface {
     color_seen: Option<u64>,
     /// Images bound to texture slots, by image id.
     images: std::collections::HashSet<u32>,
+    /// The image id each image node last drew. A bound image no node draws
+    /// any more is released at the end of the frame (`slot_clear`), so its
+    /// bytes leave the window's texture budget.
+    image_users: std::collections::HashMap<u32, u32>,
     /// Where this window's drawn edges went.
     edges: Edges,
     /// What each placed node was last sent as, to send again when
@@ -213,6 +217,7 @@ struct WindowState {
     atlas_seen: Option<u64>,
     color_seen: Option<u64>,
     images: std::collections::HashSet<u32>,
+    image_users: std::collections::HashMap<u32, u32>,
     edges: Edges,
     sent: std::collections::HashMap<u32, (Node, Option<NodeId>, u32)>,
     fills: std::collections::HashMap<u32, (Option<u32>, std::sync::Arc<fresco_protocol::FillParams>)>,
@@ -570,6 +575,7 @@ impl FrescoSurface {
         Self {
             conn, window_id, fonts: std::collections::HashMap::new(), scale, scrolls: Default::default(),
             atlas: crate::glyphs::Atlas::new(), atlas_gen: 0, atlas_seen: None, atlas_slot: next_atlas_slot(), color_gen: 0, color_seen: None, images: Default::default(),
+            image_users: Default::default(),
             edges: Default::default(),
             sent: Default::default(),
             fills: Default::default(),
@@ -615,6 +621,7 @@ impl FrescoSurface {
             atlas_seen: self.atlas_seen,
             color_seen: self.color_seen,
             images: std::mem::take(&mut self.images),
+            image_users: std::mem::take(&mut self.image_users),
             edges: std::mem::take(&mut self.edges),
             sent: std::mem::take(&mut self.sent),
             fills: std::mem::take(&mut self.fills),
@@ -626,6 +633,7 @@ impl FrescoSurface {
         self.atlas_seen = w.atlas_seen;
         self.color_seen = w.color_seen;
         self.images = w.images;
+        self.image_users = w.image_users;
         self.edges = w.edges;
         self.sent = w.sent;
         self.fills = w.fills;
@@ -741,6 +749,22 @@ impl FrescoSurface {
             } else {
                 self.set_node(id, &node, group, order)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Release the texture slots of images no node draws any more, so a
+    /// window that shows one picture after another stays inside its
+    /// texture budget. Runs after every set and clear of the frame.
+    fn release_images(&mut self) -> io::Result<()> {
+        if self.images.is_empty() {
+            return Ok(());
+        }
+        let used: std::collections::HashSet<u32> = self.image_users.values().copied().collect();
+        let gone: Vec<u32> = self.images.iter().copied().filter(|i| !used.contains(i)).collect();
+        for i in gone {
+            self.images.remove(&i);
+            self.conn.slot_clear(IMAGE_SLOT_BIT | i)?;
         }
         Ok(())
     }
@@ -868,6 +892,7 @@ impl Surface for FrescoSurface {
 
     fn end_frame(&mut self) -> io::Result<()> {
         self.settle()?;
+        self.release_images()?;
         self.send_animations()?;
         self.conn.scene_frame_end()
     }
@@ -886,6 +911,9 @@ impl Surface for FrescoSurface {
         }
         if !matches!(node, Node::Fill(_)) {
             self.fills.remove(&id.0);
+        }
+        if !matches!(node, Node::Image { .. } | Node::ImageXf { .. }) {
+            self.image_users.remove(&id.0);
         }
         match node {
             Node::Rect { rect, fill, radius } => {
@@ -972,6 +1000,7 @@ impl Surface for FrescoSurface {
                 // scale (resolution-independence.md §6.4).
                 let d = image.pick_for(rect.size, k).data();
                 let slot = IMAGE_SLOT_BIT | d.id;
+                self.image_users.insert(id.0, d.id);
                 if self.images.insert(d.id) {
                     let hash = self.conn.upload_blob(&d.rgba)?;
                     self.conn.slot_set_texture(slot, hash, d.width, d.height, fresco_protocol::TextureFormat::Rgba8UnormSrgb)?;
@@ -984,6 +1013,7 @@ impl Surface for FrescoSurface {
                 let sy = transform[2].hypot(transform[3]);
                 let d = image.pick_for(crate::geom::Size::new(*w * sx, *h * sy), k).data();
                 let slot = IMAGE_SLOT_BIT | d.id;
+                self.image_users.insert(id.0, d.id);
                 let [a, b, c, dd, e, f] = *transform;
                 let params = fresco_protocol::TextureXfParams {
                     slot_id: slot,
@@ -995,6 +1025,7 @@ impl Surface for FrescoSurface {
                     clip: clip.map(|[x0, y0, x1, y1]| [x0 * k, y0 * k, x1 * k, y1 * k]),
                 };
                 if params.validate().is_err() {
+                    self.image_users.remove(&id.0);
                     return self.conn.scene_node_clear(id.0);
                 }
                 if self.images.insert(d.id) {
@@ -1066,8 +1097,13 @@ impl Surface for FrescoSurface {
     fn clear_node(&mut self, id: NodeId) -> io::Result<()> {
         self.scrolls.remove(&id.0);
         self.origins.remove(&(self.window_id, id.0));
+        self.image_users.remove(&id.0);
         for g in self.edges.forget(id.0) {
             self.sent.remove(&g);
+            // An image placed in a cleared group goes with it. (A
+            // transformed image isn't placed from edges, so one in a
+            // cleared group keeps its slot: kept, never released early.)
+            self.image_users.remove(&g);
         }
         self.forget_fill_subtree(id.0);
         self.conn.scene_node_clear(id.0)
@@ -1487,6 +1523,70 @@ mod tests {
         s.end_frame().unwrap();
         let ops = drain_ops(&mut peer);
         assert_eq!((ops[0].0, ops[0].1), (51, scene_ops::ATRIUM_CORE_FILL));
+    }
+
+    /// A picture no node draws any more gives its texture slot back at the
+    /// end of the frame; one another node still draws keeps it.
+    #[test]
+    fn images_no_node_draws_are_released() {
+        use std::os::unix::net::UnixStream;
+        use fresco_protocol::{control, SlotClearPayload};
+        use super::{commit, FrescoSurface, IMAGE_SLOT_BIT};
+        use crate::geom::Rect;
+        use crate::node::{diff, Image, Node, NodeTree};
+
+        let (a, b) = UnixStream::pair().unwrap();
+        let conn = fresco_client::Connection::wrap(a).unwrap();
+        let mut s = FrescoSurface::new(conn, 1);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let peer_thread = std::thread::spawn(move || {
+            let mut peer = aqueduct::Connection::wrap(b).unwrap();
+            for _ in 0..4 {
+                let (mut sets, mut clears) = (0usize, Vec::new());
+                loop {
+                    let m = peer.recv_message().unwrap();
+                    match m.op {
+                        control::OP_SCENE_FRAME_END => break,
+                        control::OP_SLOT_SET => sets += 1,
+                        control::OP_SLOT_CLEAR => {
+                            let p: SlotClearPayload = postcard::from_bytes(&m.payload).unwrap();
+                            clears.push(p.slot_id);
+                        }
+                        _ => {}
+                    }
+                }
+                tx.send((sets, clears)).unwrap();
+            }
+        });
+        let pic = |c: u8| Image::new(2, 2, vec![c; 16]);
+        let (a1, b1, c1) = (pic(1), pic(2), pic(3));
+        let tree = |imgs: &[(u64, &Image)]| {
+            let mut t = NodeTree::new();
+            for (k, img) in imgs {
+                t.key_next(*k);
+                t.insert(None, Node::Image { rect: Rect::new(0.0, 0.0, 10.0, 10.0), image: (*img).clone() });
+            }
+            t
+        };
+        let slot = |i: &Image| IMAGE_SLOT_BIT | i.data().id;
+
+        // 1. Two nodes, one picture each.
+        let t1 = tree(&[(1, &a1), (2, &b1)]);
+        commit(&mut s, &diff(&NodeTree::new(), &t1)).unwrap();
+        assert_eq!(rx.recv().unwrap(), (2, vec![]));
+        // 2. Node 1 shows another picture: the first is released.
+        let t2 = tree(&[(1, &c1), (2, &b1)]);
+        commit(&mut s, &diff(&t1, &t2)).unwrap();
+        assert_eq!(rx.recv().unwrap(), (1, vec![slot(&a1)]));
+        // 3. Node 2 shows the same picture as node 1: b goes, c stays.
+        let t3 = tree(&[(1, &c1), (2, &c1)]);
+        commit(&mut s, &diff(&t2, &t3)).unwrap();
+        assert_eq!(rx.recv().unwrap(), (0, vec![slot(&b1)]));
+        // 4. Node 1 goes; node 2 still draws c, so nothing is released.
+        let t4 = tree(&[(2, &c1)]);
+        commit(&mut s, &diff(&t3, &t4)).unwrap();
+        assert_eq!(rx.recv().unwrap(), (0, vec![]));
+        peer_thread.join().unwrap();
     }
 
     #[test]

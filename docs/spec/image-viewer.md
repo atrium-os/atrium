@@ -1,6 +1,8 @@
 # Image: Atrium's picture viewer
 
-Status: built 2026-12-21 (I1, `atrium-image/`). First app of the everyday-apps
+Status: built 2026-12-21 (I1, `atrium-image/`); review
+[2026-12-21-image-viewer-review.md](../reviews/2026-12-21-image-viewer-review.md)
+taken in (§9). First app of the everyday-apps
 list (Shankar 2026-12-21: "what typical atrium apps are missing that other
 OSes have? let's create a list and implement them the atrium way"; he chose
 the image viewer first). The list itself is in §8.
@@ -26,12 +28,12 @@ Related: [opening-files.md](opening-files.md) (D5, the hand-over),
 
 | Concern | Answer |
 |---|---|
-| Parsing untrusted bytes | Never in the app. Each descriptor goes to `org.atrium.image-decode` (`decoders = ["image"]`): a one-shot jail with no capability, as `_imagedec`, in capability mode. Only RGBA comes back, checked twice: by `atrium_assets::check` (fits the box, length = w × h × 4) and again by `atrium_image::Pixels::new`. |
+| Parsing untrusted bytes | Never in the app. Each descriptor goes to `org.atrium.image-decode` (`decoders = ["image"]`): a one-shot jail with no capability, as `_imagedec`, in capability mode. Only RGBA and the picture's own size come back, checked twice: by `atrium_assets::check` (fits the box, length = w × h × 4, natural size in range) and again by `atrium_image::Pixels::new`. The decoder's words, shown when it refuses a picture, are cut to 200 characters with control characters removed, and follow "The decoder says:". |
 | Files | Only the descriptors portcullisd hands over on the document channel (`[[opens]]`, `mode = "view"`, read-only, Capsicum-narrowed). No path, no folder, so there is no "next file in the folder"; the list is what the person opened. |
 | Network | `network = "none"`. |
-| Memory | Decoded at most 4096 px a side (the decoder's box, 64 MiB of RGBA); at most 3 decoded pictures held (the shown one and its neighbours), at most 64 on the list. Manifest limit 512 MiB. |
+| Memory and frescod's limits | Decoded for the screen, not the file: the box is what the picture covers on screen at the zoom in effect, in device pixels, never more than it has, and never more than 8 Mpx (32 MiB). Fitted, a 12 MP photo on a 1024 × 654 window is decoded at 872 × 654. Zooming in asks for a sharper decode; zooming out keeps the sharper one. Drawn in tiles of at most 1024 × 1024 (4 MiB), under Aqueduct's 16 MiB upload limit. Pergola now releases the texture slot of any image no node draws at the end of the frame, so the window stays inside frescod's 96 MiB texture budget picture after picture. At most 3 decoded pictures (the shown one and its neighbours), 64 on the list. Manifest limit 512 MiB. |
 | Look | `atrium-chrome`: `AppMark` (Phosphor `IMAGE`), `HeaderBar` with the file's name, Turn Left/Right quick actions and Fit / Actual Size capsule tabs, `ZoomStatusBar` with previous/next and "2 of 5 · 4032 × 3024 · JPEG image", `CommandPalette` (Ctrl+Shift+P). No accent button. |
-| CLI | `atrium-image --info FILE…` prints what the decoder makes of each picture (size, reduced or not, type) and exits non-zero if one fails. `atrium-image FILE…` opens them in a workspace. |
+| CLI | `atrium-image --info FILE…` prints each picture's own size and type, as the decoder reads it, and exits non-zero if one fails. `atrium-image FILE…` opens them in a workspace. |
 
 Keys: Left/Right (and PgUp/PgDn) previous/next; Ctrl+= / Ctrl+- zoom;
 Ctrl+0 actual size; Ctrl+9 fit; R turn right; Shift+R turn left.
@@ -39,13 +41,17 @@ Ctrl+0 actual size; Ctrl+9 fit; R turn right; Shift+R turn left.
 ## 3. Structure
 
 - `src/lib.rs`: the model, no window or files: `Viewer` (list, current,
-  zoom, which entries to decode, cache bound), `Pixels` (checked RGBA,
-  quarter turns), `place` (fit and centring), zoom steps, key mapping.
+  zoom, which pictures to decode at which box, cache bound), `Pixels`
+  (checked RGBA, quarter turns, tiles), `place` (fit and centring),
+  `needed_box` (the screen's box), zoom steps, key mapping. Every entry has
+  an id never reused in the window; decoder answers are matched by it.
 - `src/ui.rs`: `ImageView` (the Pergola view) and `Run` (applies actions and
   decoder answers, sends decode jobs, rebuilds what is drawn).
 - `src/bin/atrium-image.rs`: the window loop, the decoder thread (one
-  `atrium_assets::Decoder` session, started again if it breaks) and the
-  document-channel thread.
+  `atrium_assets::Decoder` session, kept when the decoder refuses a
+  picture and started again when the session breaks; it passes over a job
+  for a picture no longer near the shown one) and the document-channel
+  thread.
 - Zoom is the app's own, with the `ScrollView` set to `fixed_zoom`: a
   photo fitted to a window is usually below Pergola's least zoom (0.25).
   Ctrl+wheel and pinch therefore don't zoom yet (§7).
@@ -59,26 +65,39 @@ worker, so a guest without Image behaves as before. Other picture types
 (TIFF, HEIC, AVIF, BMP) stay with the Navigator. Scrinium's quick-look pane
 still embeds the Navigator's `doc-viewer`; that is unchanged.
 
-## 5. Tests
+## 5. Tests (after the review)
 
-- `cargo test` in `atrium-image/`: 11 model tests (turning moves each
-  pixel, fit never enlarges, small pictures centred, zoom steps, centre kept
-  on zoom, list and cache bounds, a stale decoder answer is ignored, keys)
-  and 4 headless window tests (`tests/window.rs`: empty, opening, fitted
-  size 1024 × 512 for a 2000 × 1000 picture in a 1024 × 654 viewport; zoom
-  and turn; keys; two pictures with one refused).
+- `cargo test` in `atrium-image/`: 15 model tests (turning, tiles cover the
+  pixels and stay under 4 MiB, boxes follow the screen, first fitted then
+  sharper when zoomed, a picture at its own size is never asked again,
+  answers by id as the list shifts with same-named files, skipped jobs
+  asked again, far pictures let go, decoder words cleaned and bounded, keys)
+  and 7 headless window tests (`tests/window.rs`: the first decode is for
+  the viewport; a 12 MP photo at actual size is drawn in tiles under 1024 a
+  side within 8 Mpx; zoom and turn; keys; one picture refused; going back to
+  a picture that left the cache decodes it again; a skipped job is sent
+  again).
+- `atrium-image-decode`: the same descriptor decodes twice (it reads with
+  `pread` from offset 0), every box is kept to for odd shapes and tiny
+  boxes, and the natural size is reported.
+- Pergola: `images_no_node_draws_are_released` (slot cleared when its last
+  node moves on; kept while another node draws it).
 - `atrium-image --info` against the real decoder as a local child
-  (`ATRIUM_WORKERS=local ATRIUM_DECODER_IMAGE=…`): a 5000 × 2500 JPEG comes
-  back 4096 × 2048 "(reduced to fit)", a PNG at its size, junk refused with
-  the decoder's words and exit 1.
+  (`ATRIUM_WORKERS=local ATRIUM_DECODER_IMAGE=…`): 5000 × 2500 and
+  4000 × 3000 JPEGs and a 300 × 200 PNG report their own sizes; junk is
+  refused with the decoder's words and exit 1.
 - `portcullis-policy` tests: pictures go to Image, back to the Navigator
   without it, and the fallback is for pictures only.
 
 ## 6. Not yet checked
 
-- Not run on frescod yet (frescod doesn't build on Linux). Next: cross-build
-  for `aarch64-unknown-freebsd`, install the bundle on a guest with
-  `image-decode-bundle.sh`'s decoder, open a JPEG from Files, screenshot.
+- Not run on frescod yet (frescod doesn't build on Linux). The VM gate
+  (review M3): cross-build for `aarch64-unknown-freebsd`, install Image and
+  the new decoder (`Picture` is now message version 2, so the decoder and
+  every app that calls it go together: Artifex rebuilds from the same SDK),
+  open a 12 MP JPEG and six more pictures from Files, zoom to actual size,
+  go back to the first, screenshot each step, and check frescod's log for
+  budget refusals. The defaults change ships to `main` only with this run.
 - No Fabrica recipe yet (`recipes/org.atrium.image/`): it pins a commit, so
   it follows the push.
 
@@ -89,8 +108,10 @@ still embeds the Navigator's `doc-viewer`; that is unchanged.
 - Save a turned picture through Scrinium's save-in-place (needs an encoder
   worker), crop, copy to the clipboard (Tabula), share (share sheet), print
   (Prelum) and "Show in Files".
-- Pictures larger than 4096 px a side at full detail when zoomed in (tiles
-  decoded on demand, as Atrium PDF does).
+- Full detail past 8 Mpx when zoomed in (decode only the region on
+  screen, which needs a region request in the decoder).
+- Turning runs on the window thread (at most 8 Mpx); move it to the decoder
+  thread or let Fresco turn the tiles.
 - Metadata (EXIF date, camera, place) from a worker, with place shown only
   when the person asks.
 
@@ -102,3 +123,18 @@ Screenshot, System monitor and Passwords (each needs a new system interface
 and a short spec first), then Notes, Clock, Archive utility, then Contacts
 and Backup, then tier 2 (Photos library, Music library, Camera, Voice
 recorder, Fonts and characters, Disks, Weather, Maps).
+
+## 9. Review taken in (2026-12-21)
+
+| Finding | Fix |
+|---|---|
+| H1 a photo over 16 MiB RGBA killed the connection; slots never released | Decoded for the screen (≤ 8 Mpx), tiles ≤ 1024 a side; Pergola `release_images` clears slots no node draws |
+| H2 a second decode of a descriptor read nothing | The decoder reads with `pread` from 0; the app also seeks its dup to 0 |
+| M1 answers matched by index and name | Ids never reused; answers and skips by id |
+| M2 memory near the limit | Screen-sized decodes; `turned` takes the pixels (no copy for none); tiles made from the pixels once |
+| M3 no VM run | §6, still owed |
+| L1 decoder words unbounded | Cut to 200 characters, control characters removed, labelled |
+| L2 every refusal restarted the decoder | A `Worker` refusal keeps the session |
+| L3 stale jobs | Skipped by the decoder thread when no longer near |
+| L4 "reduced" was a guess | The decoder reports the natural size (`Picture` v2) |
+| L5 turning on the window thread | Bounded by 8 Mpx now; moving it is in §7 |
