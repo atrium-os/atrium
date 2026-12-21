@@ -195,3 +195,25 @@ New from the recheck:
   window's connection. Have Pergola refuse (or tile) such an image with an
   error instead of sending an upload frescod treats as a protocol
   violation.
+
+## Second recheck (b48f452d7, 2026-12-21)
+
+Run: `atrium-image-decode` (7 + 1), `sdk/atrium-assets` (6),
+`atrium-image` (15 + 7), aqueduct `a_blob_over_max_payload_is_refused_unsent`,
+`pergola` lib (282): all pass.
+
+- M4 fixed: `Decode`/`Picture` are v1 and unchanged from main; the natural
+  size travels in a new `DecodeSized`/`PictureSized` pair (frame version
+  2), the decoder answers each call in its own version
+  (`each_call_is_answered_in_its_own_version`), and `decode_sized` falls
+  back to `Decode` on an older decoder. Old-SDK callers are unaffected.
+- L7 fixed: Aqueduct refuses a blob over `MAX_PAYLOAD` before sending
+  anything, and Pergola skips such an image with a log line instead of
+  losing the connection.
+- Nits, no action needed beyond a touch-up: the decoder's module comment
+  has a sentence starting in lower case ("the picture is the file"), and
+  `MAX_NATURAL_SIDE`'s comment still says "a [`Picture`] reports" (it is
+  `PictureSized` now).
+
+Open: M3 (the frescod VM run, with L6 checked in its screenshots). The
+`opens.rs` default stays off main until it passes. Nothing else is open.

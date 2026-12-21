@@ -6,7 +6,7 @@
 //! answers calls on its standard input, [`Decode`] (version 1, answered
 //! with a [`Picture`]) and [`DecodeSized`] (version 2, answered with a
 //! [`PictureSized`]): one decoder serves apps built with either SDK, since
-//! every app's pictures come from it. the picture is the file
+//! every app's pictures come from it. The picture is the file
 //! that came with the call, read up to navigator-image's encoded ceiling,
 //! decoded by its memory-safe decoders into the box asked for, and sent
 //! back as RGBA. The app never parses the bytes; this jail holds nothing

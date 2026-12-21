@@ -98,7 +98,7 @@ impl std::fmt::Debug for PictureSized {
     }
 }
 
-/// Largest natural side a [`Picture`] reports.
+/// Largest natural side a [`PictureSized`] reports.
 pub const MAX_NATURAL_SIDE: u32 = 1 << 20;
 
 impl std::fmt::Debug for Picture {
