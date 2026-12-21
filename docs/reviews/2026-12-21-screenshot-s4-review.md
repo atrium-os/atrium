@@ -71,3 +71,19 @@ it Fails, and there should be a test for that path.
   and the person has Print Screen and Shift+Print. The command there
   should fail with a clear line ("screenshot needs a workspace; use
   Print Screen"), not a socket error.
+
+## Recheck of `9b7a0e619`
+
+M1, M2, M3, L1 and L2 are fixed as described. The label is honest and
+bounded, Take stays dim until a choice is made, the feature is off by
+default with `portcullis workspace set --screenshots`, the pause doubles
+up to a day and resets on Take, and `take::hand` never routes a
+workspace to Portcullis. Workspace uids can't send `WorkspaceSet`.
+
+One Low remains, and it predates this change: `WorkspaceSet` changes
+grants (`network`, `hosts`, now `screenshots`) without a press, while
+`WorkspaceDelete` spends an APPROVE press. The callers are limited to
+launcher apps and the person's own unregistered uid, so turning a grant
+on is not open to hostile code today. But for a grant, the app path
+should spend a press, as Delete does. Leave it for the Workspaces app
+switch, and add it to that row.
