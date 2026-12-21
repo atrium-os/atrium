@@ -29,7 +29,9 @@ pub struct Route {
 /// persona (started if it isn't running; a delivery queued for an app
 /// that went away starts a new instance of it the same way).
 /// `declares(app)` says whether the app's installed manifest asks for
-/// `screen-capture`.
+/// `screen-capture`: an app's answer to its own ask needs it; the
+/// person's own pictures go to Screenshot, which needs no grant, since
+/// holding one would also let it ask.
 pub fn route(registry: &AppRegistry, caller: u32, instance: Option<u32>, app: &str, persona: Option<&str>, declares: &dyn Fn(&str) -> bool) -> Result<Route, String> {
     if !registry.is_session(caller) || registry.resolve(caller).map(|(_, a)| a) != Some(FORUM_WM) {
         return Err(format!("cap.picture.denied: only {FORUM_WM} hands over pictures of the screen"));
@@ -59,7 +61,7 @@ pub fn route(registry: &AppRegistry, caller: u32, instance: Option<u32>, app: &s
         }
     }
     let (app, persona) = (app.to_string(), persona.map(String::from));
-    if !declares(&app) {
+    if instance.is_some() && !declares(&app) {
         return Err(format!("{app} doesn't ask for pictures of the screen"));
     }
     Ok(Route { owner: owner.to_string(), app, persona })
@@ -109,6 +111,7 @@ mod tests {
         assert!(route(&r, 50001, Some(50004), "org.atrium.forum-bar", None, &yes).is_err(), "not to a session part");
         assert!(route(&r, 50001, Some(59999), mail, None, &yes).is_err(), "not to no one");
         assert!(route(&r, 50001, Some(50005), "org.example.paint", None, &|a| a != "org.example.paint").is_err(), "only an app that asks for them");
+        assert!(route(&r, 50001, None, SCREENSHOT, None, &|_| false).is_ok(), "Screenshot holds no grant to ask");
     }
 
     #[test]

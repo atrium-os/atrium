@@ -20,7 +20,7 @@ use pergola::view::{Ctx, View};
 use pergola::widgets::phosphor;
 use pergola::TextStyle;
 
-use crate::{preview, Refused, Shots};
+use crate::{Refused, Shots, Taken};
 
 /// Where the picker shows for Save.
 pub const PICK_SLOT: pergola::slot::SlotKey = 0x5348_4f54;
@@ -30,8 +30,8 @@ pub const MAX_COPY: usize = 16 << 20;
 
 /// What the other threads tell the window.
 pub enum Msg {
-    /// A picture, read and checked, with its PNG made.
-    Taken { name: String, width: u32, height: u32, rgba: Vec<u8>, png: Vec<u8> },
+    /// A picture, read and checked, with its PNG and preview made.
+    Taken(Taken),
     Refused(Refused),
 }
 
@@ -288,11 +288,15 @@ impl Run {
 
     pub fn msg(&mut self, m: Msg) {
         match m {
-            Msg::Taken { name, width, height, rgba, png } => {
-                let id = self.shots.push(name, width, height, rgba);
-                if let Some(s) = self.shots.by_id(id) {
-                    s.png = Some(Arc::new(png));
-                }
+            Msg::Taken(t) => {
+                // What is drawn holds the shown picture's PNG and tiles:
+                // let go of them first, so one let go below is freed.
+                self.view.shown.update(|s| {
+                    s.copyable = None;
+                    s.tiles.clear();
+                });
+                self.made = None;
+                self.shots.push(t);
                 self.say("");
             }
             Msg::Refused(r) => self.say(r.words()),
@@ -326,7 +330,7 @@ impl Run {
 
     /// The PNG of picture `id`, for Save.
     pub fn png_of(&mut self, id: u64) -> Option<Arc<Vec<u8>>> {
-        self.shots.by_id(id).and_then(|s| s.png.clone())
+        self.shots.by_id(id).map(|s| s.png.clone())
     }
 
     /// What became of a Save.
@@ -371,24 +375,21 @@ impl Run {
                 s.title = shot.name.clone();
                 s.size = Some((shot.width, shot.height));
                 if self.made != Some(shot.id) {
-                    let ((pw, ph), tiles) = preview(shot.width, shot.height, &shot.rgba);
-                    let (pw, ph) = (pw as f32, ph as f32);
-                    s.tiles = tiles.into_iter().map(|t| ShownTile {
+                    let (pw, ph) = (shot.preview.0 as f32, shot.preview.1 as f32);
+                    s.tiles = shot.tiles.iter().map(|t| ShownTile {
                         fx: t.x as f32 / pw,
                         fy: t.y as f32 / ph,
                         fw: t.width as f32 / pw,
                         fh: t.height as f32 / ph,
-                        image: Image::new(t.width, t.height, t.rgba),
+                        image: Image::new(t.width, t.height, t.rgba.clone()),
                     }).collect();
                     self.made = Some(shot.id);
                 }
-                s.too_big = shot.png.as_ref().is_some_and(|p| p.len() > MAX_COPY);
-                s.copyable = shot.png.clone().filter(|p| p.len() <= MAX_COPY);
+                s.too_big = shot.png.len() > MAX_COPY;
+                s.copyable = Some(shot.png.clone()).filter(|p| p.len() <= MAX_COPY);
                 s.note.clear();
                 let mut status = format!("{} × {}", shot.width, shot.height);
-                if let Some(p) = &shot.png {
-                    status.push_str(&format!(", {} as PNG", crate::bytes_words(p.len() as u64)));
-                }
+                status.push_str(&format!(", {} as PNG", crate::bytes_words(shot.png.len() as u64)));
                 if s.too_big {
                     status.push_str(", too large to copy");
                 }

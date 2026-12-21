@@ -101,9 +101,10 @@ excluded surfaces as the screen does. Protected video stays black there
 ## 4. The app
 
 - `atrium.toml`: `graphics = "fresco"`, `network = "none"`,
-  `clipboard = true`, `embeds = ["picker"]`, `screen-capture = true`
-  (portcullisd delivers a picture only to an app whose manifest holds it),
-  memory 640M. No `[[opens]]`: no app declares `image/x-atrium-bgra`,
+  `clipboard = true`, `embeds = ["picker"]`, memory 768M. No
+  `screen-capture`: that grant also reaches the ask socket, and
+  portcullisd hands the person's own pictures to Screenshot without it
+  (an app's answer to its own ask still needs it). No `[[opens]]`: no app declares `image/x-atrium-bgra`,
   since only forum-wm hands it over and portcullisd routes it by app id.
 - Checks a picture before use: the type is exactly
   `image/x-atrium-bgra; width=W; height=H` (decimal, no other parameter),
@@ -113,8 +114,14 @@ excluded surfaces as the screen does. Protected video stays black there
 - PNG encoding with the `png` crate (MIT/Apache-2.0), in the app, on the
   document-channel thread so the window never waits on it. Pixels are
   made opaque.
-- Keeps the last 4 pictures (at most 2^26 pixels in all), newest shown;
-  previous and next in the header and on the arrow keys.
+- Keeps the last 4 pictures as PNG and preview only (the raw pixels are
+  freed once both are made), at most 160 MiB in all; the oldest go before
+  a new one is kept, and a PNG over its raw size plus 1/16 and 1 MiB is
+  refused, so the bound holds whatever the picture shows. The channel
+  holds no picture between the reader and the window, so the most held
+  at once is `PEAK_BYTES` (about 600 MiB), inside the 768M limit with
+  128 MiB to spare. Previous and next in the header and on the arrow
+  keys.
 - Copy offers `image/png` to Tabula, inside the press or Ctrl+C (one
   format of at most 16 MiB; past that, Copy is greyed with "Too large to
   copy").
@@ -369,4 +376,13 @@ preview's fit and tiles, four kept, the picker's answer spent once, and
 the window headless (fitted tiles, refusals in words, Copy and Save of
 the shown picture's PNG, a PNG over 16 MiB not copied). Type-checked for
 `aarch64-unknown-freebsd`; licence audit clean. Not yet run on frescod.
+
+S3 review (report afc35fd2f): no High. M1 the PNGs were outside the
+memory budget (four busy 128 MiB pictures with their PNGs passed 640M):
+now only PNG and preview are kept and counted (`KEEP_BYTES` 160 MiB,
+evicting before the new one goes in, `MAX_PNG_BYTES` bound, rendezvous
+channel, 768M limit; test `largest_busiest_pictures_stay_in_budget`, which
+fails with the old count). L1 `screen-capture` dropped from the manifest:
+`pictures::route` no longer asks Screenshot's manifest for the person's
+own pictures. L2 a size refusal names the size.
 

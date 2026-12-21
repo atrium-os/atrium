@@ -9,7 +9,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use atrium_screenshot::ui::{Action, Copier, Effect, Msg, Run, ShotView, EMPTY, MAX_COPY};
-use atrium_screenshot::{encode_png, take_in, Refused, TILE};
+use atrium_screenshot::{take_in, Refused, Taken, TILE};
 use pergola::event::{Event, Key, KeyEventKind, Modifiers};
 use pergola::node::Node;
 use pergola::App;
@@ -40,10 +40,7 @@ impl Rig {
     /// A picture as portcullisd hands it over, through the app's own check.
     fn deliver(&mut self, mime: &str, file: &File) {
         let m = match take_in(mime, file) {
-            Ok((w, h, rgba)) => {
-                let png = encode_png(w, h, &rgba).unwrap();
-                Msg::Taken { name: format!("Screenshot {w}x{h}.png"), width: w, height: h, rgba, png }
-            }
+            Ok((w, h, rgba)) => Msg::Taken(Taken::make(format!("Screenshot {w}x{h}.png"), w, h, rgba).unwrap()),
             Err(r) => Msg::Refused(r),
         };
         self.run.msg(m);
@@ -154,7 +151,7 @@ fn copy_and_save_are_the_shown_picture_s_png() {
     assert!(r.says("2 of 2"), "{:?}", r.texts());
 
     r.press(Key::Char, "c", true);
-    let newest = r.run.shots.current().unwrap().png.clone().unwrap();
+    let newest = r.run.shots.current().unwrap().png.clone();
     assert_eq!(*r.copied.lock().unwrap(), vec![newest.len()]);
     assert!(r.says("Copied."), "{:?}", r.texts());
 
@@ -179,7 +176,9 @@ fn copy_and_save_are_the_shown_picture_s_png() {
 #[test]
 fn a_png_too_large_for_the_clipboard_is_not_copied() {
     let mut r = Rig::new();
-    r.run.msg(Msg::Taken { name: "big".into(), width: 2, height: 2, rgba: vec![0; 16], png: vec![0; MAX_COPY + 1] });
+    let mut t = Taken::make("big".into(), 2, 2, vec![0; 16]).unwrap();
+    t.png = vec![0; MAX_COPY + 1];
+    r.run.msg(Msg::Taken(t));
     r.frame();
     assert!(r.says("too large to copy"), "{:?}", r.texts());
     r.press(Key::Char, "c", true);

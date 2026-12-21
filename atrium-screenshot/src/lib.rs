@@ -20,8 +20,15 @@ pub const MIME: &str = "image/x-atrium-bgra";
 pub const MAX_PIXELS: u64 = 1 << 25;
 /// Pictures kept, newest last.
 pub const KEEP: usize = 4;
-/// The most pixels kept in all.
-pub const KEEP_PIXELS: u64 = 1 << 26;
+/// The most bytes kept in all (PNGs and preview tiles): the newest always
+/// fits, since one picture is at most [`MAX_PNG_BYTES`] and a preview.
+pub const KEEP_BYTES: u64 = 160 << 20;
+/// The most bytes in one picture's PNG: its raw size and a little, which
+/// deflate stays within even for pixels that don't compress. A larger one
+/// is refused, so the budget holds whatever the picture shows.
+pub const MAX_PNG_BYTES: u64 = MAX_PIXELS * 4 + (MAX_PIXELS * 4) / 16 + (1 << 20);
+/// The most bytes in one preview's tiles.
+pub const MAX_PREVIEW_BYTES: u64 = (PREVIEW_SIDE as u64) * (PREVIEW_SIDE as u64) * 4;
 /// The preview's longest side, in pixels.
 pub const PREVIEW_SIDE: u32 = 2048;
 /// A preview tile's side: each tile is one image of at most 4 MiB.
@@ -32,8 +39,10 @@ pub const TILE: u32 = 1024;
 pub enum Refused {
     /// Not `image/x-atrium-bgra` with a width and height.
     Type,
-    /// No pixels, or more than [`MAX_PIXELS`].
-    Size,
+    /// No pixels, or more than [`MAX_PIXELS`]: the size it said.
+    Size(u64, u64),
+    /// Its PNG came out larger than [`MAX_PNG_BYTES`].
+    TooBusy,
     /// Not sealed against changes, or not the length its size says.
     Unsealed,
     Read(String),
@@ -43,7 +52,9 @@ impl Refused {
     pub fn words(&self) -> String {
         match self {
             Refused::Type => "That isn't a screenshot.".into(),
-            Refused::Size => "The screenshot is too large.".into(),
+            Refused::Size(0, _) | Refused::Size(_, 0) => "A screenshot with no pixels wasn't opened.".into(),
+            Refused::Size(w, h) => format!("A {w} × {h} screenshot is too large to open."),
+            Refused::TooBusy => "The screenshot is too large to keep as a PNG.".into(),
             Refused::Unsealed => "The screenshot could have been changed after it was taken, so it wasn't opened.".into(),
             Refused::Read(e) => format!("The screenshot couldn't be read ({e})."),
         }
@@ -70,7 +81,7 @@ pub fn parse_type(mime: &str) -> Result<(u32, u32), Refused> {
         return Err(Refused::Type);
     }
     if w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_PIXELS {
-        return Err(Refused::Size);
+        return Err(Refused::Size(w.into(), h.into()));
     }
     Ok((w, h))
 }
@@ -96,7 +107,7 @@ fn sealed(file: &File) -> bool {
 pub fn read_capture(file: &File, width: u32, height: u32) -> Result<Vec<u8>, Refused> {
     use std::os::unix::fs::FileExt;
     if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_PIXELS {
-        return Err(Refused::Size);
+        return Err(Refused::Size(width.into(), height.into()));
     }
     if !sealed(file) {
         return Err(Refused::Unsealed);
@@ -217,22 +228,56 @@ pub fn name_at(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> String {
     format!("Screenshot {y:04}-{mo:02}-{d:02} at {h:02}.{mi:02}.{s:02}.png")
 }
 
-/// One picture.
+/// A picture made ready to keep: its PNG and its preview. The raw pixels
+/// are gone by the time it reaches the window.
+#[derive(Debug, Clone)]
+pub struct Taken {
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub png: Vec<u8>,
+    /// The preview's size, and its tiles.
+    pub preview: (u32, u32),
+    pub tiles: Vec<Tile>,
+}
+
+impl Taken {
+    /// `rgba` (`width` x `height`) as a PNG and a preview; `rgba` is freed
+    /// before this returns.
+    pub fn make(name: String, width: u32, height: u32, rgba: Vec<u8>) -> Result<Taken, Refused> {
+        let png = encode_png(width, height, &rgba).map_err(Refused::Read)?;
+        if png.len() as u64 > MAX_PNG_BYTES {
+            return Err(Refused::TooBusy);
+        }
+        let (preview, tiles) = preview(width, height, &rgba);
+        drop(rgba);
+        Ok(Taken { name, width, height, png, preview, tiles })
+    }
+}
+
+/// One picture kept.
 #[derive(Debug, Clone)]
 pub struct Shot {
     pub id: u64,
     pub name: String,
     pub width: u32,
     pub height: u32,
-    pub rgba: Arc<Vec<u8>>,
-    /// The PNG, once made.
-    pub png: Option<Arc<Vec<u8>>>,
+    pub png: Arc<Vec<u8>>,
+    pub preview: (u32, u32),
+    pub tiles: Arc<Vec<Tile>>,
     /// The name it was saved under, once saved.
     pub saved: Option<String>,
 }
 
-/// The pictures kept: at most [`KEEP`], [`KEEP_PIXELS`] in all; the
-/// oldest go first. `at` is the one shown.
+impl Shot {
+    /// The bytes it holds.
+    pub fn bytes(&self) -> u64 {
+        self.png.len() as u64 + self.tiles.iter().map(|t| t.rgba.len() as u64).sum::<u64>()
+    }
+}
+
+/// The pictures kept: at most [`KEEP`], [`KEEP_BYTES`] in all; the oldest
+/// go first, before the new one is put in. `at` is the one shown.
 #[derive(Debug, Default)]
 pub struct Shots {
     pub list: Vec<Shot>,
@@ -242,16 +287,22 @@ pub struct Shots {
 
 impl Shots {
     /// Keep a new picture and show it; its id.
-    pub fn push(&mut self, name: String, width: u32, height: u32, rgba: Vec<u8>) -> u64 {
+    pub fn push(&mut self, t: Taken) -> u64 {
         self.next += 1;
-        let id = self.next;
-        self.list.push(Shot { id, name, width, height, rgba: Arc::new(rgba), png: None, saved: None });
-        let px = |l: &[Shot]| l.iter().map(|s| u64::from(s.width) * u64::from(s.height)).sum::<u64>();
-        while self.list.len() > KEEP || (self.list.len() > 1 && px(&self.list) > KEEP_PIXELS) {
+        let shot = Shot { id: self.next, name: t.name, width: t.width, height: t.height, png: Arc::new(t.png), preview: t.preview, tiles: Arc::new(t.tiles), saved: None };
+        let held = |l: &[Shot]| l.iter().map(Shot::bytes).sum::<u64>();
+        while !self.list.is_empty() && (self.list.len() >= KEEP || held(&self.list) + shot.bytes() > KEEP_BYTES) {
             self.list.remove(0);
         }
+        let id = shot.id;
+        self.list.push(shot);
         self.at = self.list.len() - 1;
         id
+    }
+
+    /// The bytes held in all.
+    pub fn bytes(&self) -> u64 {
+        self.list.iter().map(Shot::bytes).sum()
     }
 
     pub fn current(&self) -> Option<&Shot> {
@@ -272,6 +323,13 @@ impl Shots {
         true
     }
 }
+
+/// The most bytes the app holds for pictures at once: the opener thread
+/// reading one (raw, its PNG, its preview) while the window keeps
+/// [`KEEP_BYTES`] (the newest included), draws one preview, and an open
+/// Save holds one more PNG (perhaps of a picture since let go). The
+/// manifest's memory limit leaves room for the rest.
+pub const PEAK_BYTES: u64 = (MAX_PIXELS * 4 + MAX_PNG_BYTES + MAX_PREVIEW_BYTES) + KEEP_BYTES + MAX_PREVIEW_BYTES + MAX_PNG_BYTES;
 
 /// A Save the picker is up for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -340,8 +398,9 @@ mod tests {
         ] {
             assert_eq!(parse_type(bad), Err(Refused::Type), "{bad}");
         }
-        assert_eq!(parse_type("image/x-atrium-bgra; width=0; height=800"), Err(Refused::Size));
-        assert_eq!(parse_type("image/x-atrium-bgra; width=8193; height=4096"), Err(Refused::Size));
+        assert_eq!(parse_type("image/x-atrium-bgra; width=0; height=800"), Err(Refused::Size(0, 800)));
+        assert_eq!(parse_type("image/x-atrium-bgra; width=8193; height=4096"), Err(Refused::Size(8193, 4096)));
+        assert!(Refused::Size(8193, 4096).words().contains("8193 × 4096"));
     }
 
     #[cfg(target_os = "linux")]
@@ -369,7 +428,7 @@ mod tests {
         assert_eq!(read_capture(&memfd(&bgra, false), 2, 1), Err(Refused::Unsealed), "unsealed");
         assert_eq!(read_capture(&memfd(&bgra, true), 1, 1), Err(Refused::Unsealed), "longer than it says");
         assert_eq!(read_capture(&memfd(&bgra, true), 3, 1), Err(Refused::Unsealed), "shorter than it says");
-        assert_eq!(read_capture(&memfd(&bgra, true), 0, 1), Err(Refused::Size));
+        assert_eq!(read_capture(&memfd(&bgra, true), 0, 1), Err(Refused::Size(0, 1)));
     }
 
     #[test]
@@ -398,22 +457,52 @@ mod tests {
         assert_eq!(((sw, sh), small.len()), ((2, 2), 1), "a small picture is itself");
     }
 
+    fn taken(name: &str, png: u64, tiles: u64) -> Taken {
+        let tiles = if tiles == 0 { Vec::new() } else { vec![Tile { x: 0, y: 0, width: 1, height: 1, rgba: vec![0; tiles as usize] }] };
+        Taken { name: name.into(), width: 1, height: 1, png: vec![0; png as usize], preview: (1, 1), tiles }
+    }
+
     #[test]
     fn four_pictures_are_kept_and_the_newest_shown() {
         let mut s = Shots::default();
         for i in 0..6 {
-            s.push(format!("{i}"), 2, 2, vec![0; 16]);
+            s.push(taken(&i.to_string(), 100, 16));
         }
         assert_eq!(s.list.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["2", "3", "4", "5"]);
         assert_eq!(s.current().map(|s| s.name.as_str()), Some("5"));
         assert!(!s.go(1) && s.go(-3) && !s.go(-1));
-        // Two big ones: only so many pixels in all.
-        let mut s = Shots::default();
-        s.push("a".into(), 8192, 4096, Vec::new());
-        s.push("b".into(), 8192, 4096, Vec::new());
-        s.push("c".into(), 8192, 4096, Vec::new());
-        assert_eq!(s.list.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["b", "c"]);
         assert_eq!(name_at(2026, 12, 22, 4, 5, 6), "Screenshot 2026-12-22 at 04.05.06.png");
+    }
+
+    #[test]
+    fn largest_busiest_pictures_stay_in_budget() {
+        // Four of the largest pictures whose PNGs don't compress at all:
+        // the oldest go before each new one is kept, never more held than
+        // the budget, and the newest is always there.
+        let mut s = Shots::default();
+        for i in 0..4 {
+            s.push(taken(&i.to_string(), MAX_PNG_BYTES, MAX_PREVIEW_BYTES));
+            assert!(s.bytes() <= KEEP_BYTES, "{} after {i}", s.bytes());
+            assert_eq!(s.current().map(|s| s.name.clone()), Some(i.to_string()));
+        }
+        assert_eq!(s.list.len(), 1);
+        // And mid-size ones share it.
+        s.push(taken("a", 40 << 20, MAX_PREVIEW_BYTES));
+        s.push(taken("b", 40 << 20, MAX_PREVIEW_BYTES));
+        assert_eq!(s.list.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        assert!(MAX_PNG_BYTES + MAX_PREVIEW_BYTES <= KEEP_BYTES);
+        // The manifest's 768M leaves at least 128 MiB beyond the pictures.
+        assert!(PEAK_BYTES + (128 << 20) <= 768 << 20, "{} MiB", PEAK_BYTES >> 20);
+    }
+
+    #[test]
+    fn noise_makes_a_png_about_its_raw_size() {
+        // Noise compresses to about its raw size, inside the bound.
+        let mut x = 1u32;
+        let rgba: Vec<u8> = (0..64 * 64 * 4).map(|_| { x ^= x << 13; x ^= x >> 17; x ^= x << 5; x as u8 }).collect();
+        let t = Taken::make("n".into(), 64, 64, rgba).unwrap();
+        assert!(t.png.len() as u64 > 64 * 64 * 3, "noise didn't compress: {}", t.png.len());
+        assert_eq!(t.preview, (64, 64));
     }
 
     #[test]

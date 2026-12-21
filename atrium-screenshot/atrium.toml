@@ -1,8 +1,10 @@
 # Screenshot (docs/spec/screenshot.md): the pictures of the screen the
 # person takes (Print Screen, the `screenshot` command). Forum takes them;
 # portcullisd hands each one over on the document channel as a sealed
-# memory file. This app never reads the screen. It shows the pictures,
-# saves them through the system picker and copies them through Tabula.
+# memory file. This app never reads the screen, and holds no
+# screen-capture grant (that would let it ask for pictures). It shows
+# them, saves them through the system picker and copies them through
+# Tabula.
 [app]
 id          = "org.atrium.screenshot"
 name        = "Screenshot"
@@ -18,10 +20,8 @@ network        = "none"
 clipboard      = true
 # The system picker, for Save.
 embeds         = ["picker"]
-# Pictures of the screen reach it only from Forum, through portcullisd.
-screen-capture = true
 
 [resources]
-# Up to four pictures of at most 128 MiB each in all 256 MiB, their PNGs,
-# and the preview tiles.
-memory = "640M"
+# A picture being read (raw, PNG, preview), the 160 MiB of PNGs and
+# previews kept, an open Save's PNG: PEAK_BYTES in lib.rs.
+memory = "768M"

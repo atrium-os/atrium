@@ -18,7 +18,7 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use atrium_screenshot::ui::{Copier, Effect, Msg, Run, ShotView, PICK_SLOT};
-use atrium_screenshot::{encode_png, name_at, route, take_in, write_over, Answer, Picking, Refused};
+use atrium_screenshot::{name_at, route, take_in, write_over, Answer, Picking, Taken};
 use limen::picker::{Filter, ToChild, ToParent};
 use limen::proto::{EmbedId, ParentEvent};
 use pergola::embed::Embeds;
@@ -48,7 +48,9 @@ fn name_now() -> String {
 }
 
 /// The document channel: each picture is read, checked and made into a
-/// PNG here, so the window never waits on it. One waits at a time.
+/// PNG and a preview here, so the window never waits on it. The channel
+/// holds none: the next is read only once the window has taken this one
+/// (the memory bound, `PEAK_BYTES`).
 fn opener(tx: mpsc::SyncSender<Msg>, wake: Arc<AtomicBool>) {
     let mut channel = match atrium_open::Channel::connect() {
         Ok(Some(c)) => c,
@@ -61,9 +63,9 @@ fn opener(tx: mpsc::SyncSender<Msg>, wake: Arc<AtomicBool>) {
     while let Ok(next) = channel.recv(None) {
         let Some(o) = next else { continue };
         let m = match take_in(&o.mime, &o.file) {
-            Ok((w, h, rgba)) => match encode_png(w, h, &rgba) {
-                Ok(png) => Msg::Taken { name: name_now(), width: w, height: h, rgba, png },
-                Err(e) => Msg::Refused(Refused::Read(e)),
+            Ok((w, h, rgba)) => match Taken::make(name_now(), w, h, rgba) {
+                Ok(t) => Msg::Taken(t),
+                Err(r) => Msg::Refused(r),
             },
             Err(r) => Msg::Refused(r),
         };
@@ -106,7 +108,7 @@ fn main() {
     }
     let mut run = Run::new(view.clone());
 
-    let (tx, rx) = mpsc::sync_channel(1);
+    let (tx, rx) = mpsc::sync_channel(0);
     {
         let wake = dirty.clone();
         std::thread::spawn(move || opener(tx, wake));
