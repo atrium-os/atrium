@@ -951,7 +951,14 @@ not used in v1 (§15.3).
   in registers; longer messages in the thread's IPC buffer, read once.
 - **x86-64:** FRED where the CPU has it (one hardware-defined entry, which removes the
   `swapgs` and stack-switch bug classes); otherwise `SYSCALL`, returning through `IRET`
-  whenever the return address is not provably canonical.
+  whenever the return address is not provably canonical. The first version uses
+  `SYSCALL` and always `IRET` (hardware layer design §3, §5). Registers: trap number
+  in `rax`, capability in `rdi`, message header in `rsi`, second capability in `rdx`,
+  timeout in `r10`, message words in `r8`, `r9`, `r12`, `r13`, `r14`, `r15`; out, the
+  status in `rax`, the badge in `rdi`, the header and the words where they came in.
+  `rcx` and `r11` carry nothing either way, because `SYSCALL` overwrites them before
+  the kernel runs, and a trap that is made again must find every argument where it
+  was; `rbx`, `rbp`, `rsp` are left as they were.
 - **Traps are accepted only from the trap page.** Each address space registers one
   sealed, executable page of trap stubs (`AddressSpace.SetTrapPage`, once). The call
   names the page by the frame capability that maps it, not by an address, and needs

@@ -1,0 +1,423 @@
+//! AMD's IOMMU (AMD-Vi): the values it is given. Which bits a device
+//! table entry has, what a command looks like, what goes into the
+//! control register. Nothing here touches hardware; the functions
+//! make numbers, and the tests say of every number they can make what
+//! must hold of it.
+//!
+//! Layouts: AMD I/O Virtualization Technology specification 48882
+//! rev 3.10, §2.2.2 (device table), §2.4 (commands), §3.4 (registers),
+//! compared field by field with the register header of FreeBSD's
+//! driver (`sys/x86/iommu/amd_reg.h`), which was at hand when the
+//! specification was not.
+//!
+//! Three rules are built into what can be encoded at all (hardware
+//! layer design §9):
+//!
+//! - Every entry is valid and says what happens to DMA: there is no
+//!   encoder for an entry the IOMMU passes through.
+//! - The entry's bit that lets a device keep translations of its own
+//!   (ATS, "I") is never set. No function takes it as a parameter.
+//! - No entry lets an interrupt through: interrupt remapping is valid
+//!   with an empty table until the kernel has interrupt objects.
+
+/// The registers, as offsets from the base the firmware's table gives.
+pub mod register {
+    /// Device table base and size.
+    pub const DEVICE_TABLE: u64 = 0x0000;
+    /// Command buffer base and size.
+    pub const COMMAND_BUFFER: u64 = 0x0008;
+    /// Control.
+    pub const CONTROL: u64 = 0x0018;
+    /// Exclusion range base. Never programmed: bit 0, its enable, is
+    /// written as zero.
+    pub const EXCLUSION_BASE: u64 = 0x0020;
+    /// Extended features.
+    pub const FEATURES: u64 = 0x0030;
+    /// Where the IOMMU reads commands.
+    pub const COMMAND_HEAD: u64 = 0x2000;
+    /// Where the kernel writes them.
+    pub const COMMAND_TAIL: u64 = 0x2008;
+    /// Status.
+    pub const STATUS: u64 = 0x2020;
+}
+
+/// Control register bits.
+pub mod control {
+    /// The IOMMU is on.
+    pub const ON: u64 = 1 << 0;
+    /// Commands are read.
+    pub const COMMANDS: u64 = 1 << 12;
+    /// What the kernel writes, and reads back: on, commands read,
+    /// and nothing else. No event log or interrupts of its own in the
+    /// first version, no guest translation, no page requests.
+    pub const VALUE: u64 = ON | COMMANDS;
+}
+
+/// Bytes of one device table entry.
+pub const ENTRY_BYTES: u64 = 32;
+/// Entries in a full device table: one for each bus, device and
+/// function of a segment.
+pub const ENTRIES: u64 = 1 << 16;
+/// Bytes of a full device table. The kernel never makes a shorter
+/// one: a device beyond the table's end is not translated.
+pub const TABLE_BYTES: u64 = ENTRIES * ENTRY_BYTES;
+/// Bytes of one command.
+pub const COMMAND_BYTES: u64 = 16;
+/// Entries of the command buffer, as a power of two: one page.
+pub const COMMAND_ENTRIES_BITS: u8 = 8;
+/// Bytes of the command buffer.
+pub const COMMAND_BUFFER_BYTES: u64 = COMMAND_BYTES << COMMAND_ENTRIES_BITS;
+/// The most levels of table an entry can name. The value 7 in that
+/// field means something else and is never written.
+pub const MAX_LEVELS: u8 = 6;
+
+const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
+
+/// A device table entry: four words.
+pub type Entry = [u64; 4];
+/// A command: two words.
+pub type Command = [u64; 2];
+
+mod entry {
+    pub const VALID: u64 = 1 << 0;
+    pub const TRANSLATION_VALID: u64 = 1 << 1;
+    pub const LEVELS_SHIFT: u32 = 9;
+    pub const READ: u64 = 1 << 61;
+    pub const WRITE: u64 = 1 << 62;
+    /// In the third word: the interrupt table is valid.
+    pub const INTERRUPTS_VALID: u64 = 1 << 0;
+}
+
+/// The entry of a device that may do nothing: every read and write
+/// is refused, and every interrupt.
+#[must_use]
+pub const fn blocked() -> Entry {
+    [
+        entry::VALID | entry::TRANSLATION_VALID,
+        0,
+        entry::INTERRUPTS_VALID,
+        0,
+    ]
+}
+
+/// The entry of a device whose reads and writes go through the tables
+/// at `root` (the address of a page), `levels` deep, as domain
+/// `domain`. Interrupts are refused as in [`blocked`]. `None` if
+/// `root` is not the address of a page or `levels` is not 1 to
+/// [`MAX_LEVELS`].
+#[must_use]
+pub fn translating(root: u64, levels: u8, domain: u16) -> Option<Entry> {
+    if root & !ADDRESS != 0 || levels == 0 || levels > MAX_LEVELS {
+        return None;
+    }
+    let levels = u64::from(levels).checked_shl(entry::LEVELS_SHIFT)?;
+    let [word, _, interrupts, _] = blocked();
+    Some([
+        word | levels | root | entry::READ | entry::WRITE,
+        u64::from(domain),
+        interrupts,
+        0,
+    ])
+}
+
+/// What goes into the device table register for a full table at
+/// `base`. `None` if `base` is not the address of a page.
+#[must_use]
+pub fn device_table(base: u64) -> Option<u64> {
+    // The size field is the number of pages less one.
+    let pages = TABLE_BYTES.checked_shr(12)?.checked_sub(1)?;
+    (base & !ADDRESS == 0).then_some(base | pages)
+}
+
+/// What goes into the command buffer register for the buffer at
+/// `base`. `None` if `base` is not the address of a page.
+#[must_use]
+pub fn command_buffer(base: u64) -> Option<u64> {
+    let size = u64::from(COMMAND_ENTRIES_BITS).checked_shl(56)?;
+    (base & !ADDRESS == 0).then_some(base | size)
+}
+
+const fn op(code: u64) -> u64 {
+    code << 60
+}
+
+/// "Store `serial` at `store` when every command before this one is
+/// done": how the kernel learns that an invalidation has been
+/// answered. `None` if `store` is not the address of a word.
+#[must_use]
+pub fn completion_wait(store: u64, serial: u64) -> Option<Command> {
+    const STORE: u64 = 1 << 0;
+    (store & !(ADDRESS | 0xff8) == 0).then_some([op(1) | store | STORE, serial])
+}
+
+/// "Read this device's table entry again."
+#[must_use]
+pub fn invalidate_entry(device: u16) -> Command {
+    [op(2) | u64::from(device), 0]
+}
+
+const SIZED: u64 = 1 << 0;
+/// Forget cached pointers to tables too, not only translations: a
+/// table may have been taken out (review finding C19-1).
+const TABLES_TOO: u64 = 1 << 1;
+
+/// "Forget what you hold of domain `domain` for the `2^bits` bytes at
+/// `address`", tables included. `None` if `bits` is not 12 to 51 or
+/// `address` is not a multiple of the size.
+#[must_use]
+pub fn invalidate_pages(domain: u16, address: u64, bits: u8) -> Option<Command> {
+    if !(12..=51).contains(&bits) {
+        return None;
+    }
+    let size = 1u64.checked_shl(u32::from(bits))?;
+    if address & !ADDRESS != 0 || address & size.wrapping_sub(1) != 0 {
+        return None;
+    }
+    let first = op(3) | u64::from(domain).checked_shl(32)?;
+    if bits == 12 {
+        return Some([first, address | TABLES_TOO]);
+    }
+    // A larger size is said by ones in the address below its highest
+    // bit, down to bit 12.
+    let ones = size.checked_shr(1)?.wrapping_sub(1) & ADDRESS;
+    Some([first, address | ones | SIZED | TABLES_TOO])
+}
+
+/// "Forget everything you hold of domain `domain`."
+#[must_use]
+pub fn invalidate_domain(domain: u16) -> Command {
+    [
+        op(3) | (u64::from(domain) << 32),
+        0x7fff_ffff_ffff_f000 | SIZED | TABLES_TOO,
+    ]
+}
+
+/// "Read this device's interrupt table again."
+#[must_use]
+pub fn invalidate_interrupts(device: u16) -> Command {
+    [op(5) | u64::from(device), 0]
+}
+
+/// Where the command after the one at `tail` goes: both are byte
+/// offsets into the buffer.
+#[must_use]
+pub fn next(tail: u64) -> u64 {
+    tail.wrapping_add(COMMAND_BYTES) & COMMAND_BUFFER_BYTES.wrapping_sub(1) & !0xf
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::unwrap_used,
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::panic
+)]
+mod tests {
+    use super::*;
+
+    /// The fields of an entry, read back with shifts written out here
+    /// a second time from the specification's table.
+    struct Seen {
+        valid: bool,
+        translation_valid: bool,
+        levels: u64,
+        root: u64,
+        read: bool,
+        write: bool,
+        domain: u64,
+        keeps_translations: bool,
+        exclusion: bool,
+        interrupts_valid: bool,
+        interrupt_control: u64,
+        passes: u64,
+        rest: [u64; 4],
+    }
+
+    fn seen(e: Entry) -> Seen {
+        let bit = |w: usize, b: u32| e[w] >> b & 1 == 1;
+        Seen {
+            valid: bit(0, 0),
+            translation_valid: bit(0, 1),
+            levels: e[0] >> 9 & 7,
+            root: e[0] & 0x000f_ffff_ffff_f000,
+            read: bit(0, 61),
+            write: bit(0, 62),
+            domain: e[1] & 0xffff,
+            keeps_translations: bit(1, 32),
+            exclusion: bit(1, 39),
+            interrupts_valid: bit(2, 0),
+            interrupt_control: e[2] >> 60 & 3,
+            // INIT, ExtInt, NMI, LINT0, LINT1.
+            passes: e[2] >> 56 & 0b1100_0111,
+            rest: [
+                e[0] & !(3 | 7 << 9 | 0x000f_ffff_ffff_f000 | 3 << 61),
+                e[1] & !0xffff,
+                e[2] & !1,
+                e[3],
+            ],
+        }
+    }
+
+    /// What holds of every entry there is a way to make.
+    fn lawful(e: Entry) {
+        let s = seen(e);
+        assert!(
+            s.valid && s.translation_valid,
+            "the IOMMU would pass DMA through"
+        );
+        assert!(!s.keeps_translations, "the device may keep translations");
+        assert!(!s.exclusion);
+        assert!(s.interrupts_valid && s.interrupt_control == 0 && s.passes == 0);
+        assert_ne!(s.levels, 7);
+        assert_eq!(s.rest, [0; 4], "a bit nobody decided");
+        // Without tables, no access.
+        assert!(s.levels != 0 || (!s.read && !s.write && s.root == 0));
+    }
+
+    #[test]
+    fn a_blocked_entry_is_valid_and_allows_nothing() {
+        assert_eq!(blocked(), [3, 0, 1, 0]);
+        lawful(blocked());
+        let s = seen(blocked());
+        assert!(!s.read && !s.write && s.levels == 0 && s.domain == 0);
+    }
+
+    #[test]
+    fn every_entry_that_can_be_made_is_lawful_and_says_what_was_asked() {
+        assert_eq!(
+            translating(0x1234_5000, 4, 7),
+            Some([0x6000_0000_1234_5803, 7, 1, 0])
+        );
+        let mut made = 0;
+        for levels in 0..=255u8 {
+            for shift in 0..64 {
+                for low in [0u64, 1, 0x800, 0xfff] {
+                    for domain in [0u16, 1, 0x8000, u16::MAX] {
+                        let root = (1u64 << shift) | low;
+                        let fine =
+                            root & 0xfff == 0 && root >> 52 == 0 && (1..=6).contains(&levels);
+                        let e = translating(root, levels, domain);
+                        assert_eq!(e.is_some(), fine, "{root:#x} {levels}");
+                        if let Some(e) = e {
+                            made += 1;
+                            lawful(e);
+                            let s = seen(e);
+                            assert_eq!(
+                                (s.root, s.levels, s.domain),
+                                (root, levels.into(), domain.into())
+                            );
+                            assert!(s.read && s.write);
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(made, 6 * 40 * 4);
+    }
+
+    #[test]
+    fn the_registers_get_a_full_table_and_a_page_of_commands() {
+        assert_eq!(TABLE_BYTES, 2 << 20);
+        assert_eq!(COMMAND_BUFFER_BYTES, 4096);
+        assert_eq!(device_table(0x4000_0000), Some(0x4000_01ff));
+        assert_eq!(command_buffer(0x7000), Some(0x0800_0000_0000_7000));
+        for bad in [1, 0x800, 1 << 52, u64::MAX] {
+            assert_eq!(device_table(bad), None);
+            assert_eq!(command_buffer(bad), None);
+        }
+        // On, commands read, and no bit the kernel has not decided:
+        // above all not the event interrupt or guest translation.
+        assert_eq!(control::VALUE, 0x1001);
+        // The exclusion range's enable is bit 0 of its base register,
+        // which is written as zero.
+        assert_eq!(register::EXCLUSION_BASE, 0x20);
+    }
+
+    #[test]
+    fn commands_are_what_the_specification_draws() {
+        assert_eq!(
+            completion_wait(0x10_0008, 0xdead),
+            Some([0x1000_0000_0010_0009, 0xdead])
+        );
+        // Not an interrupt (bit 1), not a word that is not one.
+        for store in (0..64).map(|s| 1u64 << s) {
+            let c = completion_wait(store, u64::MAX);
+            assert_eq!(c.is_some(), (3..52).contains(&store.trailing_zeros()));
+            if let Some([first, serial]) = c {
+                assert_eq!(first, 1 << 60 | store | 1);
+                assert_eq!(serial, u64::MAX);
+            }
+        }
+        assert_eq!(invalidate_entry(0xbeef), [0x2000_0000_0000_beef, 0]);
+        assert_eq!(invalidate_interrupts(0x0102), [0x5000_0000_0000_0102, 0]);
+        assert_eq!(
+            invalidate_domain(0xffff),
+            [0x3000_ffff_0000_0000, 0x7fff_ffff_ffff_f003]
+        );
+        // One page: no size bit. Tables always too.
+        assert_eq!(
+            invalidate_pages(7, 0x20_0000, 12),
+            Some([0x3000_0007_0000_0000, 0x20_0002])
+        );
+        assert_eq!(
+            invalidate_pages(7, 0x20_0000, 13),
+            Some([0x3000_0007_0000_0000, 0x20_0003])
+        );
+        assert_eq!(
+            invalidate_pages(7, 0x20_0000, 21),
+            Some([0x3000_0007_0000_0000, 0x2f_f003])
+        );
+    }
+
+    #[test]
+    fn an_invalidation_covers_what_was_asked_and_no_less() {
+        // The range a command names, worked out the way the
+        // specification describes it: the lowest zero bit from bit 12
+        // upwards gives the size.
+        fn range(c: Command) -> (u64, u64) {
+            let word = c[1];
+            assert_eq!(word & 2, 2, "tables not forgotten");
+            if word & 1 == 0 {
+                return (word & ADDRESS, 4096);
+            }
+            let zero = (12..64).find(|b| word >> b & 1 == 0).unwrap();
+            let size = 1u64 << (zero + 1);
+            (word & ADDRESS & !(size - 1), size)
+        }
+        let mut made = 0;
+        for bits in 0..=64u8 {
+            for at in [0u64, 1, 3, 0x7f, 0x1_0001] {
+                for nudge in [0u64, 8, 0x1000] {
+                    let address = at.checked_shl(bits.into()).unwrap_or(0) | nudge;
+                    let size = 1u128 << bits;
+                    let fine = (12..=51).contains(&bits)
+                        && address >> 52 == 0
+                        && u128::from(address) % size == 0;
+                    let c = invalidate_pages(9, address, bits);
+                    assert_eq!(c.is_some(), fine, "{address:#x} {bits}");
+                    if let Some(c) = c {
+                        made += 1;
+                        assert_eq!(c[0], 3 << 60 | 9 << 32);
+                        assert_eq!(range(c), (address, 1 << bits));
+                    }
+                }
+            }
+        }
+        assert!(made > 150, "{made}");
+    }
+
+    #[test]
+    fn the_command_buffer_is_a_ring_of_whole_commands() {
+        let mut at = 0;
+        for n in 1..=3 * 256u64 {
+            at = next(at);
+            assert_eq!(at, n * 16 % 4096);
+        }
+        // Whatever the register says, the next place is in the buffer
+        // and is a command's.
+        for junk in [u64::MAX, 4095, 4096, 7, 0xffff_fff0] {
+            assert!(next(junk) < COMMAND_BUFFER_BYTES && next(junk).is_multiple_of(16));
+        }
+    }
+}

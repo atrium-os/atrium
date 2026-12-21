@@ -1,0 +1,14 @@
+[package]
+name = "columen-hal"
+description = "Columen's hardware layer, the part that decides: firmware tables, the memory map, what the processor and the IOMMU are told. Written against traits for memory and the processor, so it runs on the host under test. No unsafe code."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+columen-abi = { path = "../abi" }
+columen-core = { path = "../core" }

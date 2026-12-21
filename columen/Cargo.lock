@@ -17,6 +17,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "columen-hal"
+version = "0.0.1"
+dependencies = [
+ "columen-abi",
+ "columen-core",
+]
+
+[[package]]
 name = "columen-lockstep"
 version = "0.0.1"
 dependencies = [

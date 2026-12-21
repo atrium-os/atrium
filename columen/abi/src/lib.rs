@@ -951,3 +951,79 @@ impl BatchEntry {
 /// How many entries one `MapBatch` call can carry: one word names the
 /// CNode, the rest are entries.
 pub const MAX_BATCH_ENTRIES: u8 = (MAX_MESSAGE_WORDS - 1) / 2;
+
+/// Which register carries what on x86-64 (spec §5.2). The kernel is
+/// entered by `SYSCALL`, which overwrites two registers with the
+/// return address and the flags before the kernel sees anything: those
+/// two carry nothing in either direction. A trap the kernel could not
+/// make (hardware layer design §5) is made again from the registers
+/// as they were, which works only because every argument is still in
+/// its register then.
+pub mod x86_64 {
+    numbered! {
+        /// The general registers, by their number in an instruction's
+        /// encoding.
+        pub enum Register: u8 {
+            /// `rax`
+            Rax = 0, "rax";
+            /// `rcx`
+            Rcx = 1, "rcx";
+            /// `rdx`
+            Rdx = 2, "rdx";
+            /// `rbx`
+            Rbx = 3, "rbx";
+            /// `rsp`
+            Rsp = 4, "rsp";
+            /// `rbp`
+            Rbp = 5, "rbp";
+            /// `rsi`
+            Rsi = 6, "rsi";
+            /// `rdi`
+            Rdi = 7, "rdi";
+            /// `r8`
+            R8 = 8, "r8";
+            /// `r9`
+            R9 = 9, "r9";
+            /// `r10`
+            R10 = 10, "r10";
+            /// `r11`
+            R11 = 11, "r11";
+            /// `r12`
+            R12 = 12, "r12";
+            /// `r13`
+            R13 = 13, "r13";
+            /// `r14`
+            R14 = 14, "r14";
+            /// `r15`
+            R15 = 15, "r15";
+        }
+    }
+
+    /// In: the trap number ([`crate::Trap`]). Out: the status word.
+    pub const TRAP: Register = Register::Rax;
+    /// In: the capability the trap is made on, as a slot address. Out:
+    /// the badge of the message received.
+    pub const CAPABILITY: Register = Register::Rdi;
+    /// In and out: the message header ([`crate::MessageInfo`]).
+    pub const INFO: Register = Register::Rsi;
+    /// In: the second capability of the traps that take two (the
+    /// endpoint of `ReplyRecv`, the Reply object of `Recv`).
+    pub const SECOND: Register = Register::Rdx;
+    /// In: the timeout of a trap that blocks.
+    pub const TIMEOUT: Register = Register::R10;
+    /// In and out: the message words carried in registers, in order.
+    pub const WORDS: [Register; 6] = [
+        Register::R8,
+        Register::R9,
+        Register::R12,
+        Register::R13,
+        Register::R14,
+        Register::R15,
+    ];
+    const _: () = assert!(WORDS.len() == 6 && crate::REGISTER_WORDS == 6);
+    /// What `SYSCALL` overwrites. They carry nothing into the kernel,
+    /// and a thread must not expect anything in them afterwards.
+    pub const LOST: [Register; 2] = [Register::Rcx, Register::R11];
+    /// What a trap leaves as it was.
+    pub const KEPT: [Register; 3] = [Register::Rbx, Register::Rbp, Register::Rsp];
+}

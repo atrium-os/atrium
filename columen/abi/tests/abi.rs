@@ -680,3 +680,61 @@ fn the_spec_lists_every_path_that_refuses_the_park_slot() {
     let boot = section(&spec, "### 3.2 ");
     assert!(boot.contains("start at index 1"));
 }
+
+#[test]
+fn on_x86_64_every_register_has_one_job_and_syscall_destroys_no_argument() {
+    use columen_abi::x86_64::{
+        Register, CAPABILITY, INFO, KEPT, LOST, SECOND, TIMEOUT, TRAP, WORDS,
+    };
+    let mut carries = vec![TRAP, CAPABILITY, INFO, SECOND, TIMEOUT];
+    carries.extend(WORDS);
+    assert_eq!(WORDS.len(), usize::from(columen_abi::REGISTER_WORDS));
+    // What the processor itself overwrites at SYSCALL: the return
+    // address goes to rcx and the flags to r11 (written here a second
+    // time, from the processor manual and not from the crate).
+    for lost in [Register::Rcx, Register::R11] {
+        assert!(LOST.contains(&lost));
+        assert!(
+            !carries.contains(&lost),
+            "{} carries something",
+            lost.name()
+        );
+    }
+    assert!(!carries.contains(&Register::Rsp));
+    // Each of the sixteen is in exactly one list.
+    for r in Register::ALL {
+        let times = carries.iter().filter(|c| *c == r).count()
+            + LOST.iter().filter(|c| *c == r).count()
+            + KEPT.iter().filter(|c| *c == r).count();
+        assert_eq!(times, 1, "{}", r.name());
+    }
+    assert_eq!(Register::ALL.len(), 16);
+    // The spec says the same, register by register.
+    let spec = spec();
+    let entry = section(&spec, "### 5.2 Entry");
+    let named = |r: &Register| format!("`{}`", r.name());
+    let words: Vec<String> = WORDS.iter().map(named).collect();
+    for sentence in [
+        format!("trap number in {}", named(&TRAP)),
+        format!("capability in {}", named(&CAPABILITY)),
+        format!("message header in {}", named(&INFO)),
+        format!("second capability in {}", named(&SECOND)),
+        format!("timeout in {}", named(&TIMEOUT)),
+        format!("message words in {}", words.join(", ")),
+        format!("status in {}", named(&TRAP)),
+        format!("badge in {}", named(&CAPABILITY)),
+        format!("{} and {} carry nothing", named(&LOST[0]), named(&LOST[1])),
+        format!(
+            "{}, {}, {} are left as they were",
+            named(&KEPT[0]),
+            named(&KEPT[1]),
+            named(&KEPT[2])
+        ),
+    ] {
+        let flat = entry.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            flat.contains(&sentence),
+            "the spec does not say: {sentence}"
+        );
+    }
+}

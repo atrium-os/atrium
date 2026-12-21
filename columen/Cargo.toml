@@ -3,7 +3,7 @@
 # outside columen/ depends on it, and the regular build does not build it.
 [workspace]
 resolver = "2"
-members = ["abi", "core", "lockstep", "model"]
+members = ["abi", "core", "hal", "lockstep", "model"]
 
 [workspace.package]
 version = "0.0.1"

@@ -2628,3 +2628,18 @@ Found while building: the kernel's `map` must make the trap-page check after
 could be answered differently by model and kernel; and a model with no
 addresses cannot refuse a mapping over the page, so the lockstep harness asks
 the kernel for the page's address on purpose and expects the refusal.
+
+**Step H1, part 1 (the hardware layer on the host), built.** `columen/hal`:
+firmware table readers, the memory map, the AMD IOMMU's values; the x86-64
+register assignment in the ABI crate. As built: `docs/spec/columen-hal.md`
+§10a. 20 new tests; planted faults (`/tmp/k1m/runhal.py`) 29, all found. The
+gate has a tenth check, the core's memory rules applied to the new crate
+outside its tests.
+
+- **C-H1-1 (mine, open; before H2).** `Boot` names one range of untyped memory;
+  a machine's free memory is many blocks. `Boot.untyped` becomes a list like
+  `Boot.devices`, model and lockstep with it.
+- **Open, before `load_registers` can be written:** the thread object has no
+  room for its registers (2 KiB; the extended state alone can be 2.7 KiB).
+- **To check at the first boot (H2):** the ACPI and IVRS layouts in `acpi.rs`
+  against real tables. They were written without the specifications at hand.

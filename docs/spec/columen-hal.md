@@ -488,6 +488,68 @@ it.
 | H4 | more cores: the lock, the serve interrupt, real invalidation; the test cell runs the K5 scenarios on real cores | the same, plus the timings of §6 |
 | H5 | the IOMMU: blocked at boot, a DMA domain, completion waits | needs an IOMMU model in the emulator, or the R9700 box |
 
+### 10a. As built (H1, part 1, 2026-12-21)
+
+Crate `columen/hal` (`columen-hal`): `no_std`, no `unsafe`, no allocation outside its
+tests (a gate check, as for the core), depends on the ABI crate and the core only.
+
+- **Firmware tables** (`acpi.rs`). Read through a trait `Bytes` (bytes at a physical
+  address), never by a pointer. Root pointer of revision 2 or later with both
+  checksums, the 64-bit root table, at most 256 tables listed, a table at most 1 MiB,
+  every checksum verified before a field is used, every entry's length checked against
+  its kind and the table's end. A list longer than the kernel has room for is an error
+  and never a truncation: a processor or an IOMMU the kernel does not know of is one it
+  does not control. MADT: processors that run or can be started, each once (the two
+  ways firmware lists them agree), at most 63 (the core's limit); I/O APICs and
+  interrupt overrides recorded for later. MCFG: whole bus ranges that do not share a
+  bus within a segment. IVRS: each IOMMU once however many of its three descriptions
+  are present (two that differ are an error), and the ranges firmware asks to be mapped
+  for a device, recorded so that such a device stays blocked (§9).
+  The layouts were written from the specifications as remembered, with no copy of them
+  at hand; they are to be compared with real tables at the first boot (QEMU's and the
+  R9700 box's), which is a check of H2.
+- **The memory map** (`memory.rs`). `Free::from_map`: memory is free where the map says
+  so and no other entry touches it, whichever comes first in the map; free entries are
+  cut inward to whole pages, everything else outward; nothing below 1 MiB, nothing
+  beyond what a processor addresses; at most 256 separate ranges, more is an error.
+  `Free::take(bytes, align)` is how the kernel takes its own memory, once, from the
+  top. `Free::blocks(most)` gives what is left as blocks whose base is a multiple of
+  their power-of-two size, each as large as its place allows: the untyped memory. A
+  random test compares all three with a plain list of pages.
+- **The AMD IOMMU's values** (`amdvi.rs`). Offsets, the control value (on, commands
+  read, nothing else), a full device table of 65536 entries (never a shorter one: a
+  device beyond the end of a short table is not translated), one page of commands.
+  Two entry encoders, `blocked()` and `translating(root, levels, domain)`. There is no
+  parameter for the bit that lets a device keep translations (ATS), none for the
+  exclusion range, none for interrupts passing; a test reads every entry the encoders
+  can make back with shifts written a second time and asserts those bits, that no
+  undecided bit is set and that the level field is never 7. Commands: completion wait
+  that stores the record's serial number, invalidate one page or an aligned power of
+  two (always with cached table pointers, C19-1), a whole domain, a device's entry,
+  its interrupt table. The field positions were compared with FreeBSD's register
+  header (`sys/x86/iommu/amd_reg.h`, BSD-2-Clause, read as a reference; nothing
+  copied), since AMD's document could not be fetched from a cloud session.
+- **Registers of a kernel call on x86-64** (`columen_abi::x86_64`, kernel spec §5.2):
+  trap number `rax`, capability `rdi`, header `rsi`, second capability `rdx`, timeout
+  `r10`, message words `r8 r9 r12 r13 r14 r15`; `rcx` and `r11` carry nothing. The
+  test holds the spec's sentence to the crate and checks each register has one job.
+
+Planted faults (`/tmp/k1m/runhal.py`): 29, all found (one only after a case was added:
+a processor that is not running but can be started).
+
+Found while building, for part 2 or before H2:
+
+- **C-H1-1.** `Boot` takes one range of untyped memory. A real map gives many blocks
+  (the random test's maps give up to dozens); `Boot.untyped` must become a list, as
+  device memory did in H0, with the model's root slots to match. Until then a kernel
+  could hand out only the largest block.
+- The thread object has no room for registers: it is 2 KiB and the extended state
+  alone is up to about 2.7 KiB (§5). Its size becomes a constant per architecture and
+  the save area a fixed place in it, before `load_registers` can be written.
+- `Hardware` methods get object headers and no memory. The layer reads the table's
+  address, the thread's save area and a domain's number through its own handle on the
+  same memory; in the kernel that is the direct map, in tests a shared array.
+
 Where it runs: this is a question for Shankar and is asked separately. A cloud session
 has neither Vaahana nor hardware virtualisation; QEMU with software emulation can be
 installed there and is enough for H2 and H3 as a smoke test. Vaahana is the stated

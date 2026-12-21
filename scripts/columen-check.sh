@@ -40,7 +40,7 @@ export CARGO_TARGET_DIR="${COLUMEN_TARGET_DIR:-${TMPDIR:-/tmp}/columen-target}"
 export RUSTFLAGS="${RUSTFLAGS:-} -C llvm-args=-enable-shrink-wrap=false"
 cd "$WORK"
 
-EXPECT=7
+EXPECT=9
 [ "$KANI" = 1 ] && EXPECT=$((EXPECT + 1))
 [ "$VERUS_ON" = 1 ] && EXPECT=$((EXPECT + 1))
 gate_begin columen-check "$EXPECT"
@@ -74,10 +74,10 @@ grep -rhA2 --include='*.rs' '#\[test\]' "$ROOT/columen" \
 sed -n 's/^test \(.*::\)\{0,1\}\([a-z0-9_]*\) \.\.\. ok$/\2/p' "$WORK/out.log" | sort -u >"$WORK/passed.txt"
 missing=$(comm -23 "$WORK/expected.txt" "$WORK/passed.txt" | tr '\n' ' ')
 expected=$(wc -l <"$WORK/expected.txt" | tr -d ' ')
-if [ "$expected" -ge 343 ] && [ -z "$missing" ]; then
+if [ "$expected" -ge 363 ] && [ -z "$missing" ]; then
     ok "all $expected tests in the sources ran and passed"
 else
-    bad "tests missing from the run (of $expected in the sources): ${missing:-none, but fewer than 343 exist}"
+    bad "tests missing from the run (of $expected in the sources): ${missing:-none, but fewer than 363 exist}"
 fi
 
 # The safety rules are lints in the workspace manifest; make sure nobody
@@ -107,6 +107,31 @@ if [ "$planted" = 3 ] && [ -z "$found" ] && [ "$deps" = 1 ] \
 else
     [ -z "$found" ] || echo "$found"
     bad "columen-core breaks a rule of the kernel's memory (planted $planted of 3, dependencies $deps)"
+fi
+
+# columen-hal: the part of the hardware layer that decides (hardware
+# layer design, decision H-D1). The same rules as the core, for its code
+# outside the tests: its tests are host programs and may use the standard
+# library. It depends on the ABI crate and the core and on nothing else.
+HAL="$ROOT/columen/hal"
+found=$(for f in $(find "$HAL/src" -name '*.rs'); do
+    awk -v f="$f" '/^#\[cfg\(test\)\]/ { exit } { print f ":" FNR ": " $0 }' "$f"
+done | grep -E "$BANNED" | grep -vE '^[^:]*:[0-9]+: *//' || true)
+# The cut at the tests must not hide code: nothing but one module may
+# follow the mark, and the mark stands at most once in a file.
+after=$(for f in $(find "$HAL/src" -name '*.rs'); do
+    awk '/^#\[cfg\(test\)\]/ { n++ } n && /^(pub |fn |impl |struct |enum |const |static |use )/ { print FILENAME ":" FNR }
+         END { if (n > 1) print FILENAME ": more than one test mark" }' "$f"
+done)
+deps=$(sed -n '/^\[dependencies\]/,/^\[/p' "$HAL/Cargo.toml" | grep -cE '^[a-z]' || true)
+if [ "$planted" = 3 ] && [ -z "$found" ] && [ -z "$after" ] && [ "$deps" = 2 ] \
+    && grep -q '^#!\[no_std\]' "$HAL/src/lib.rs" \
+    && grep -q '^columen-abi' "$HAL/Cargo.toml" && grep -q '^columen-core' "$HAL/Cargo.toml"; then
+    ok "columen-hal: no allocation, no writable statics, no std, no unsafe outside its tests, two dependencies"
+else
+    [ -z "$found" ] || echo "$found"
+    [ -z "$after" ] || echo "code after the tests: $after"
+    bad "columen-hal breaks a rule of the kernel's memory (dependencies $deps)"
 fi
 
 # Proof assumptions are counted against the ledger, so one cannot slip in.

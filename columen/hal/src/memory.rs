@@ -1,0 +1,545 @@
+//! The machine's memory map, turned into what the kernel takes for
+//! itself at boot and what becomes untyped memory.
+//!
+//! The map comes from the firmware by way of the loader. It is used
+//! the careful way round: memory is free only where the map says so
+//! *and* nothing else in the map touches it. Firmware maps overlap,
+//! are unsorted and are not page-aligned on real machines; an entry
+//! that says "reserved" always wins over one that says "free", and a
+//! free entry is cut inward to whole pages. Memory lost this way is
+//! lost; memory wrongly taken is a capability into the firmware's
+//! tables (review finding C30-4).
+//!
+//! The kernel takes its own memory once, here, and has none
+//! afterwards (kernel specification §3.2). What it took is named to
+//! [`columen_core::Boot`] as `owned`, so that no capability leads
+//! into it.
+
+use columen_core::MAX_PHYS_BITS;
+
+/// One entry of the firmware's memory map, as the loader passes it on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Region {
+    /// Where it begins.
+    pub base: u64,
+    /// How many bytes.
+    pub bytes: u64,
+    /// Whether the firmware calls it ordinary memory that nothing
+    /// uses. Everything else (reserved, the firmware's own code and
+    /// data, ACPI tables and storage, device registers, memory the
+    /// loader filled for the kernel) is not free.
+    pub free: bool,
+}
+
+/// Why a map could not be used.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Error {
+    /// A free entry's end is beyond what a number can say. The map is
+    /// not believed.
+    BadRegion,
+    /// The free memory is in more pieces than [`MAX_RANGES`].
+    TooMany,
+}
+
+/// How many separate ranges of free memory the kernel keeps track of
+/// while it boots.
+pub const MAX_RANGES: usize = 256;
+/// The size of a page, as a power of two.
+pub const PAGE_BITS: u32 = 12;
+/// The size of a page.
+pub const PAGE: u64 = 1 << PAGE_BITS;
+/// Nothing below is ever free, whatever the map says: the first
+/// megabyte belongs to the firmware and to history.
+pub const LOWEST: u64 = 1 << 20;
+
+/// The free memory of the machine: ranges of whole pages, in order,
+/// that do not touch.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Free {
+    /// `(start, end)`, the end not included. Only the first `count`
+    /// mean anything.
+    ranges: [(u64, u64); MAX_RANGES],
+    count: usize,
+}
+
+/// A block of memory whose size is a power of two and whose base is a
+/// multiple of its size: what an untyped object is made of.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Block {
+    /// Where it begins.
+    pub base: u64,
+    /// Its size as a power of two.
+    pub bits: u8,
+}
+
+fn limit() -> u64 {
+    1u64.checked_shl(MAX_PHYS_BITS).unwrap_or(u64::MAX)
+}
+
+fn up(n: u64) -> Option<u64> {
+    Some(n.checked_add(PAGE.wrapping_sub(1))? & !PAGE.wrapping_sub(1))
+}
+
+fn down(n: u64) -> u64 {
+    n & !PAGE.wrapping_sub(1)
+}
+
+impl Free {
+    /// No memory.
+    #[must_use]
+    pub const fn none() -> Free {
+        Free {
+            ranges: [(0, 0); MAX_RANGES],
+            count: 0,
+        }
+    }
+
+    /// The free memory a map describes.
+    ///
+    /// # Errors
+    /// [`Error::BadRegion`], [`Error::TooMany`]. Nothing is then
+    /// known to be free.
+    pub fn from_map(map: &[Region]) -> Result<Free, Error> {
+        let mut free = Free::none();
+        for r in map.iter().filter(|r| r.free && r.bytes != 0) {
+            let end = r.base.checked_add(r.bytes).ok_or(Error::BadRegion)?;
+            let start = up(r.base).ok_or(Error::BadRegion)?.max(LOWEST);
+            let end = down(end).min(limit());
+            if start < end {
+                free.add(start, end)?;
+            }
+        }
+        for r in map.iter().filter(|r| !r.free && r.bytes != 0) {
+            // An end that cannot be said takes everything above.
+            let end = r.base.checked_add(r.bytes).and_then(up).unwrap_or(u64::MAX);
+            free.remove(down(r.base), end)?;
+        }
+        Ok(free)
+    }
+
+    /// The ranges, lowest first: `(start, end)`, the end not included.
+    pub fn ranges(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.ranges.iter().take(self.count).copied()
+    }
+
+    /// How many bytes are free.
+    #[must_use]
+    pub fn bytes(&self) -> u64 {
+        self.ranges()
+            .fold(0u64, |n, (s, e)| n.saturating_add(e.saturating_sub(s)))
+    }
+
+    fn insert(&mut self, at: usize, range: (u64, u64)) -> Result<(), Error> {
+        if self.count >= MAX_RANGES || at > self.count {
+            return Err(Error::TooMany);
+        }
+        self.ranges
+            .copy_within(at..self.count, at.saturating_add(1));
+        *self.ranges.get_mut(at).ok_or(Error::TooMany)? = range;
+        self.count = self.count.saturating_add(1);
+        Ok(())
+    }
+
+    fn drop_at(&mut self, at: usize) {
+        if at < self.count {
+            self.ranges
+                .copy_within(at.saturating_add(1)..self.count, at);
+            self.count = self.count.saturating_sub(1);
+        }
+    }
+
+    /// Make `start..end` free, joined with what it touches.
+    fn add(&mut self, mut start: u64, mut end: u64) -> Result<(), Error> {
+        let mut i = 0;
+        while let Some(&(s, e)) = self.ranges.get(i).filter(|_| i < self.count) {
+            if e < start {
+                i = i.saturating_add(1);
+            } else if s > end {
+                break;
+            } else {
+                start = start.min(s);
+                end = end.max(e);
+                self.drop_at(i);
+            }
+        }
+        self.insert(i, (start, end))
+    }
+
+    /// Make nothing of `start..end` free.
+    fn remove(&mut self, start: u64, end: u64) -> Result<(), Error> {
+        let mut i = 0;
+        while let Some(&(s, e)) = self.ranges.get(i).filter(|_| i < self.count) {
+            if e <= start || s >= end {
+                i = i.saturating_add(1);
+                continue;
+            }
+            self.drop_at(i);
+            if s < start {
+                self.insert(i, (s, start))?;
+                i = i.saturating_add(1);
+            }
+            if end < e {
+                self.insert(i, (end, e))?;
+                i = i.saturating_add(1);
+            }
+        }
+        Ok(())
+    }
+
+    /// Take `bytes` (rounded up to whole pages) at a multiple of
+    /// `align`, a power of two, out of the free memory, and say where.
+    /// The memory comes from as high as there is room, so that what
+    /// stays free low down stays in large pieces. `None` if there is
+    /// no such room, or `bytes` is none, or `align` is not a power of
+    /// two; nothing is taken then.
+    pub fn take(&mut self, bytes: u64, align: u64) -> Option<u64> {
+        if bytes == 0 || !align.is_power_of_two() {
+            return None;
+        }
+        let bytes = up(bytes)?;
+        let mask = !align.max(PAGE).wrapping_sub(1);
+        let mut i = self.count;
+        while i > 0 {
+            i = i.saturating_sub(1);
+            let &(s, e) = self.ranges.get(i)?;
+            let Some(at) = e.checked_sub(bytes).map(|at| at & mask) else {
+                continue;
+            };
+            if at < s {
+                continue;
+            }
+            let end = at.checked_add(bytes)?;
+            // A piece above and a piece below may both remain: one
+            // more range than before, for which there must be room.
+            if s < at && end < e && self.count >= MAX_RANGES {
+                continue;
+            }
+            self.remove(at, end).ok()?;
+            return Some(at);
+        }
+        None
+    }
+
+    /// The free memory as blocks, each as large as its place allows
+    /// and no larger than `most` (a power of two): lowest first.
+    /// Every free page is in exactly one block.
+    pub fn blocks(&self, most: u8) -> impl Iterator<Item = Block> + '_ {
+        let most = u32::from(most).clamp(PAGE_BITS, 63);
+        let mut ranges = self.ranges();
+        let mut now: Option<(u64, u64)> = None;
+        core::iter::from_fn(move || loop {
+            let (at, end) = match now.filter(|(at, end)| at < end) {
+                Some(range) => range,
+                None => {
+                    now = Some(ranges.next()?);
+                    continue;
+                }
+            };
+            // The largest power of two that `at` is a multiple of,
+            // that fits, and that is allowed.
+            let left = end.saturating_sub(at);
+            let fits = 63u32.saturating_sub(left.leading_zeros());
+            let bits = at.trailing_zeros().min(fits).min(most);
+            let size = 1u64.checked_shl(bits)?;
+            now = Some((at.saturating_add(size), end));
+            return Some(Block {
+                base: at,
+                bits: u8::try_from(bits).ok()?,
+            });
+        })
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::panic
+)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use std::vec::Vec;
+
+    const M: u64 = 1 << 20;
+
+    fn free(base: u64, bytes: u64) -> Region {
+        Region {
+            base,
+            bytes,
+            free: true,
+        }
+    }
+
+    fn kept(base: u64, bytes: u64) -> Region {
+        Region {
+            base,
+            bytes,
+            free: false,
+        }
+    }
+
+    fn ranges(f: &Free) -> Vec<(u64, u64)> {
+        f.ranges().collect()
+    }
+
+    #[test]
+    fn free_is_what_the_map_calls_free_and_nothing_else_touches() {
+        // In order, touching: one range.
+        let f = Free::from_map(&[free(2 * M, M), free(3 * M, M)]).unwrap();
+        assert_eq!(ranges(&f), [(2 * M, 4 * M)]);
+        assert_eq!(f.bytes(), 2 * M);
+        // Out of order and overlapping.
+        let f = Free::from_map(&[free(8 * M, 2 * M), free(2 * M, M), free(9 * M, 3 * M)]).unwrap();
+        assert_eq!(ranges(&f), [(2 * M, 3 * M), (8 * M, 12 * M)]);
+        // What is not free wins, wherever it stands in the map, and by
+        // whole pages.
+        for map in [
+            [free(2 * M, 4 * M), kept(3 * M + 1, 1)],
+            [kept(3 * M + 1, 1), free(2 * M, 4 * M)],
+        ] {
+            let f = Free::from_map(&map).unwrap();
+            assert_eq!(ranges(&f), [(2 * M, 3 * M), (3 * M + PAGE, 6 * M)]);
+        }
+        // A free entry is cut inward to whole pages; less than a page
+        // is nothing.
+        let f = Free::from_map(&[free(2 * M + 1, 3 * PAGE), free(4 * M + 1, PAGE)]).unwrap();
+        assert_eq!(ranges(&f), [(2 * M + PAGE, 2 * M + 3 * PAGE)]);
+        // Two free entries that share a page do not make it free.
+        let f = Free::from_map(&[free(2 * M, PAGE / 2), free(2 * M + PAGE / 2, PAGE / 2)]).unwrap();
+        assert_eq!(ranges(&f), []);
+        // Nothing below the first megabyte, nothing beyond what a
+        // processor can address.
+        let top = 1u64 << MAX_PHYS_BITS;
+        let f = Free::from_map(&[free(0, 2 * M), free(top - M, 2 * M)]).unwrap();
+        assert_eq!(ranges(&f), [(M, 2 * M), (top - M, top)]);
+        // An entry that is not free and has no end takes all above it.
+        let f = Free::from_map(&[free(2 * M, 4 * M), kept(3 * M, u64::MAX)]).unwrap();
+        assert_eq!(ranges(&f), [(2 * M, 3 * M)]);
+        // A free entry with no end is not believed, and nor is the map.
+        assert_eq!(
+            Free::from_map(&[free(2 * M, M), free(3 * M, u64::MAX)]),
+            Err(Error::BadRegion)
+        );
+        assert_eq!(Free::from_map(&[free(u64::MAX, 1)]), Err(Error::BadRegion));
+        // Entries of no length say nothing.
+        let f = Free::from_map(&[free(2 * M, M), kept(2 * M, 0), free(9 * M, 0)]).unwrap();
+        assert_eq!(ranges(&f), [(2 * M, 3 * M)]);
+    }
+
+    #[test]
+    fn more_pieces_than_there_is_room_for_is_an_error() {
+        let mut map: Vec<Region> = (0..MAX_RANGES as u64)
+            .map(|i| free(2 * M + i * 2 * PAGE, PAGE))
+            .collect();
+        assert_eq!(Free::from_map(&map).unwrap().ranges().count(), MAX_RANGES);
+        map.push(free(64 * M, PAGE));
+        assert_eq!(Free::from_map(&map), Err(Error::TooMany));
+        // The same by cutting.
+        let mut map = std::vec![free(2 * M, 64 * M)];
+        map.extend((0..MAX_RANGES as u64 - 1).map(|i| kept(3 * M + i * 2 * PAGE, 1)));
+        assert_eq!(Free::from_map(&map).unwrap().ranges().count(), MAX_RANGES);
+        map.push(kept(40 * M, 1));
+        assert_eq!(Free::from_map(&map), Err(Error::TooMany));
+    }
+
+    #[test]
+    fn what_is_taken_was_free_is_aligned_and_is_free_no_more() {
+        let mut f = Free::from_map(&[free(2 * M, 2 * M), free(16 * M, 16 * M + PAGE)]).unwrap();
+        // From the top, at the alignment asked for.
+        assert_eq!(f.take(1, PAGE), Some(32 * M));
+        assert_eq!(f.take(2 * M, 2 * M), Some(30 * M));
+        assert_eq!(f.take(PAGE + 1, 4 * M), Some(28 * M));
+        assert_eq!(
+            ranges(&f),
+            [
+                (2 * M, 4 * M),
+                (16 * M, 28 * M),
+                (28 * M + 2 * PAGE, 30 * M)
+            ]
+        );
+        // Too large for the highest range: the next one down.
+        let mut g = Free::from_map(&[free(2 * M, 8 * M), free(16 * M, M)]).unwrap();
+        assert_eq!(g.take(2 * M, PAGE), Some(8 * M));
+        // No room, nothing asked, no alignment: nothing changes.
+        let before = f.clone();
+        assert_eq!(f.take(64 * M, PAGE), None);
+        assert_eq!(f.take(4 * M, 32 * M), None);
+        assert_eq!(f.take(0, PAGE), None);
+        assert_eq!(f.take(PAGE, 0), None);
+        assert_eq!(f.take(PAGE, 3 * PAGE), None);
+        assert_eq!(f.take(u64::MAX, PAGE), None);
+        assert_eq!(f, before);
+        // A take that would need one range more than there is room
+        // for is made elsewhere or not at all.
+        let map: Vec<Region> = (0..MAX_RANGES as u64)
+            .map(|i| free(2 * M + i * 8 * PAGE, 4 * PAGE))
+            .collect();
+        let mut f = Free::from_map(&map).unwrap();
+        let before = f.clone();
+        assert_eq!(f.take(PAGE, 2 * PAGE), None);
+        assert_eq!(f, before);
+        assert!(f.take(PAGE, PAGE).is_some());
+    }
+
+    #[test]
+    fn blocks_are_every_free_page_once_each_as_large_as_its_place_allows() {
+        let f = Free::from_map(&[free(M, 7 * M), free(16 * M + PAGE, 3 * PAGE)]).unwrap();
+        let blocks: Vec<(u64, u8)> = f.blocks(63).map(|b| (b.base, b.bits)).collect();
+        assert_eq!(
+            blocks,
+            [
+                (M, 20),
+                (2 * M, 21),
+                (4 * M, 22),
+                (16 * M + PAGE, 12),
+                (16 * M + 2 * PAGE, 13)
+            ]
+        );
+        // No larger than allowed.
+        let blocks: Vec<(u64, u8)> = f.blocks(21).map(|b| (b.base, b.bits)).collect();
+        assert_eq!(
+            blocks[..4],
+            [(M, 20), (2 * M, 21), (4 * M, 21), (6 * M, 21)]
+        );
+        assert_eq!(Free::none().blocks(30).count(), 0);
+    }
+
+    /// A small generator, so that a failing case can be run again.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    #[test]
+    fn maps_made_at_random_give_the_free_pages_a_page_list_gives() {
+        const PAGES: u64 = 512;
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let (mut took, mut refused, mut split) = (0u32, 0u32, 0u32);
+        for _ in 0..4000 {
+            let entries = rng.below(12);
+            let map: Vec<Region> = (0..entries)
+                .map(|_| {
+                    // Bytes, not pages: entries begin and end anywhere.
+                    let base = LOWEST + rng.below(PAGES * PAGE);
+                    let most = if rng.below(3) == 0 {
+                        3 * PAGE
+                    } else {
+                        96 * PAGE
+                    };
+                    let bytes = rng.below(most);
+                    Region {
+                        base,
+                        bytes,
+                        free: rng.below(3) != 0,
+                    }
+                })
+                .collect();
+            // The other way of saying it: a page is free if one free
+            // entry has all of it and no other entry any of it.
+            let mut want = std::vec![false; (2 * PAGES) as usize];
+            for (n, page) in want.iter_mut().enumerate() {
+                let (s, e) = (LOWEST + n as u64 * PAGE, LOWEST + (n as u64 + 1) * PAGE);
+                let whole = map
+                    .iter()
+                    .any(|r| r.free && r.bytes != 0 && r.base <= s && e <= r.base + r.bytes);
+                let touched = map
+                    .iter()
+                    .any(|r| !r.free && r.bytes != 0 && r.base < e && s < r.base + r.bytes);
+                *page = whole && !touched;
+            }
+            let mut f = Free::from_map(&map).unwrap();
+            let pages = |f: &Free| {
+                let mut got = std::vec![false; (2 * PAGES) as usize];
+                let mut last = 0;
+                for (s, e) in f.ranges() {
+                    assert!(s < e && s % PAGE == 0 && e % PAGE == 0, "{s:#x}..{e:#x}");
+                    assert!(last < s || last == 0, "ranges touch or are out of order");
+                    last = e;
+                    for p in (s - LOWEST) / PAGE..(e - LOWEST) / PAGE {
+                        assert!(!got[p as usize]);
+                        got[p as usize] = true;
+                    }
+                }
+                got
+            };
+            assert_eq!(pages(&f), want, "{map:?}");
+            // Blocks: the same pages, once each, each block aligned
+            // and as large as can be.
+            let most = 12 + rng.below(8) as u8;
+            let mut seen = std::vec![false; want.len()];
+            for b in f.blocks(most) {
+                let size = 1u64 << b.bits;
+                assert!(b.bits >= 12 && b.bits <= most && b.base % size == 0);
+                for p in (b.base - LOWEST) / PAGE..(b.base + size - LOWEST) / PAGE {
+                    assert!(want[p as usize] && !seen[p as usize], "{b:?}");
+                    seen[p as usize] = true;
+                }
+                // Twice the size would not be aligned, or not allowed,
+                // or not all free and unseen.
+                if b.bits < most && b.base % (2 * size) == 0 {
+                    let next = (b.base + size - LOWEST) / PAGE;
+                    let all = (next..next + size / PAGE)
+                        .all(|p| want.get(p as usize).copied().unwrap_or(false));
+                    assert!(!all, "{b:?} could be twice as large");
+                }
+            }
+            assert_eq!(seen, want);
+            // Takes: inside what was free, aligned, gone afterwards,
+            // and nothing else changes.
+            for _ in 0..4 {
+                let bytes = 1 + rng.below(20 * PAGE);
+                let align = PAGE << rng.below(5);
+                let before = pages(&f);
+                match f.take(bytes, align) {
+                    Some(at) => {
+                        took += 1;
+                        assert_eq!(at % align, 0);
+                        let n = bytes.div_ceil(PAGE);
+                        let first = (at - LOWEST) / PAGE;
+                        let after = pages(&f);
+                        for (p, (&b, &a)) in before.iter().zip(&after).enumerate() {
+                            let inside = (first..first + n).contains(&(p as u64));
+                            assert_eq!((b, a), (b, b && !inside));
+                            assert!(!inside || b, "took a page that was not free");
+                        }
+                        let below = first > 0 && before[first as usize - 1];
+                        let above = before.get((first + n) as usize) == Some(&true);
+                        split += u32::from(below && above);
+                    }
+                    None => {
+                        refused += 1;
+                        assert_eq!(pages(&f), before);
+                        // There was no room: no aligned run of free
+                        // pages that long.
+                        let n = bytes.div_ceil(PAGE) as usize;
+                        let step = (align / PAGE) as usize;
+                        let lowest = (LOWEST / PAGE) as usize;
+                        let room = (0..before.len()).any(|p| {
+                            (p + lowest).is_multiple_of(step)
+                                && p + n <= before.len()
+                                && before[p..p + n].iter().all(|&b| b)
+                        });
+                        assert!(!room, "{bytes} at {align} refused with room");
+                    }
+                }
+            }
+        }
+        // Each outcome happened, or the test tests less than it says.
+        assert!(
+            took > 1000 && refused > 1000 && split > 100,
+            "{took} {refused} {split}"
+        );
+    }
+}
