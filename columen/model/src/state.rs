@@ -317,6 +317,9 @@ pub enum Error {
     AlreadyMapped,
     /// The capability records no mapping.
     NotMapped,
+    /// The object already has what the call would give it, for good:
+    /// an address space its page of trap stubs.
+    AlreadyBound,
     /// The frame is sealed: it can never be mapped writable again.
     Sealed,
     /// The frame is not sealed, and the operation needs it to be.
@@ -433,6 +436,13 @@ pub(crate) struct Obj {
     /// answered yet may still walk from it; taken away when it next
     /// goes in anywhere else (review finding C-H-1).
     pub(crate) kernel_half: bool,
+    /// Address space only: its page of trap stubs, once registered: the
+    /// frame with its birth stamp, and whether a trap from elsewhere is
+    /// sent to an entry in the page (trap dispatch) or is a fault.
+    /// Never changed or cleared while the object lives (kernel spec
+    /// §5.2; the address the page keeps is the kernel's matter, since
+    /// the model has no addresses).
+    pub(crate) trap: Option<(ObjId, u64, bool)>,
     /// Page table only: mappings recorded as entries of this table. A
     /// table that is not installed can still hold entries (its space was
     /// destroyed); it is installed again only when they are gone.
@@ -532,6 +542,7 @@ impl Obj {
         held: 0,
         installed: None,
         kernel_half: false,
+        trap: None,
         entries: 0,
         tables: 0,
         table: None,

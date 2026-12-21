@@ -70,6 +70,9 @@ pub struct ObjView {
     pub held: u32,
     /// Page table: whether it has the kernel's half of a top table.
     pub kernel_half: bool,
+    /// Address space: the frame registered as its trap page, with that
+    /// frame's birth stamp, and whether trap dispatch is on.
+    pub trap: Option<(ObjId, u64, bool)>,
 }
 
 /// What the model records of one capability slot.
@@ -151,6 +154,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             revoking: o.revoking,
             held: o.held,
             kernel_half: o.kernel_half,
+            trap: o.trap,
         })
     }
 

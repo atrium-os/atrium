@@ -258,6 +258,12 @@ pub enum KernelCall {
     Seal {
         frame: SlotRef,
     },
+    /// `AddressSpace.SetTrapPage`.
+    SetTrapPage {
+        space: SlotRef,
+        frame: SlotRef,
+        dispatch: bool,
+    },
     /// `ExecGrant.Endorse`.
     Endorse {
         frame: SlotRef,
@@ -481,6 +487,18 @@ pub enum JoinStep {
         /// The core.
         core: usize,
     },
+    /// The thread a core runs executes a trap instruction, and the
+    /// kernel judges where it came from (kernel spec §5.2). The model
+    /// has no addresses: whether the instruction lies wholly in the
+    /// page the thread's address space registered is given.
+    Trap {
+        /// The core.
+        core: usize,
+        /// Whether the instruction lies in the registered page. With
+        /// no page registered there is no such place, and the answer
+        /// is the same either way.
+        from_page: bool,
+    },
 }
 
 /// What a step did.
@@ -505,6 +523,14 @@ pub enum JoinOutcome {
     Fault,
     /// The step happened.
     Stepped,
+    /// The trap came from the trap page: it is a kernel call.
+    TrapCall,
+    /// The trap came from elsewhere and the address space asked for
+    /// trap dispatch: the thread goes on at the entry in its trap page.
+    TrapDispatch,
+    /// The trap came from elsewhere, or the address space has no trap
+    /// page: a fault of the thread's.
+    TrapFault,
 }
 
 /// The rules, each of which can be switched off to show what it is for.
@@ -1146,6 +1172,11 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             } => done(caps.map(frame, space, access, grant)),
             KernelCall::Unmap { frame } => done(caps.unmap(frame)),
             KernelCall::Seal { frame } => done(caps.seal(frame)),
+            KernelCall::SetTrapPage {
+                space,
+                frame,
+                dispatch,
+            } => done(caps.set_trap_page(space, frame, dispatch)),
             KernelCall::Endorse { frame, grant, dst } => done(caps.endorse(frame, grant, dst)),
             KernelCall::MapTable { table, space } => done(caps.map_table(table, space)),
             KernelCall::UnmapTable { table } => done(caps.unmap_table(table)),
@@ -1300,6 +1331,29 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                     *fpu = None;
                 }
                 outcome
+            }
+            JoinStep::Trap { core, from_page } => {
+                if core >= K || self.is_waiting(core) {
+                    return Err(JoinError::NotEnabled);
+                }
+                let reload = self.rules.reload_roots;
+                let run = self.running.get_mut(core).ok_or(JoinError::Internal)?;
+                let Some(r) = *run else {
+                    return Err(JoinError::NotEnabled);
+                };
+                // The stopped check comes first, as for a call: a thread
+                // that was stopped made no trap that counts, and makes
+                // it again when it next runs (review finding C41-1).
+                if !Self::runs(&self.caps, r) || (reload && !Self::rooted(&self.caps, r)) {
+                    *run = None;
+                    return Ok(JoinOutcome::Fault);
+                }
+                let space = self.caps.obj(r.space).map_err(|_| JoinError::Internal)?;
+                Ok(match space.trap {
+                    Some(_) if from_page => JoinOutcome::TrapCall,
+                    Some((_, _, true)) => JoinOutcome::TrapDispatch,
+                    _ => JoinOutcome::TrapFault,
+                })
             }
             JoinStep::SaveFpu { core } => {
                 if core >= K || self.is_waiting(core) {

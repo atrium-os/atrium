@@ -316,9 +316,9 @@ who checks what. This note settles those. It is built model first.
   not a stub's). Binding each method to an offset in the page, as OpenBSD binds call
   numbers to call sites, is left for later.
 - **Refusals**: `WrongKind` (not a frame and an address space; a device frame),
-  `NoRights`, `AlreadyBound`, `BadArgument` (not 4 KiB, not sealed, not mapped
-  executable into this space by this capability, mapping no longer live, offset out
-  of the page).
+  `NoRights`, `BadArgument` (an offset out of the page; a frame of more than 4 KiB),
+  `AlreadyBound`, `NotSealed`, `NotMapped` (not mapped executable into this space by
+  this capability, or the walk from the space no longer reaches the entry).
 - **Model.** The capability model has no addresses, so it carries the registration
   (frame, birth stamp, dispatch) on the space object, `State::set_trap_page` with
   the refusals above, and two rules for the enumeration: a registration never
@@ -339,6 +339,29 @@ who checks what. This note settles those. It is built model first.
   equal addresses in place of overlap at `Map`; WRITE alone enough to register;
   dispatch offset not bounded. With the entry stubs (H3): the 32-bit entry reaching
   the call path.
+
+**As built (H0).** Model: `State::set_trap_page`, the registration on the space
+object (`ObjView.trap`), invariant `TrapPage`; `KernelCall::SetTrapPage`,
+`JoinStep::Trap { core, from_page }` with the answers `TrapCall`, `TrapDispatch`,
+`TrapFault` (and `Fault` for a stopped thread, as for a call); the enumeration has
+the call with its own step rules and, for every step of every call, "a registration
+is made by this call only and never changes while the space is the same object".
+Kernel: `Kernel::set_trap_page` and the check in `Kernel::map` (`core/src/frames.rs`),
+three words at the start of the address space's body (`layout::space`, read back
+strictly by `Header::trap_page`), `Kernel::judge_trap(at, length)` for use inside
+`Kernel::run`, which has made the stopped check by then: called outside a call it is
+a fault. The check in `map` comes after "no table there" and "entry taken", so those
+answers are as before. Lockstep: the registration compared after every step and
+against what it was when made; every mapping the walk from a space reaches over a
+registered page must be the page itself, to be run; the harness asks the kernel for
+the page's address with other frames every other time it comes up and expects the
+refusal; cores trap from eight places in and around the page. Written tests
+`nothing_but_the_trap_page_is_ever_mapped_at_its_address`,
+`a_trap_is_a_call_only_when_all_of_it_lies_in_the_trap_page` (lockstep),
+`a_trap_page_is_registered_once_by_the_owner_and_is_a_sealed_mapped_page`,
+`a_trap_page_is_one_page`, `a_trap_is_a_call_only_from_the_page_its_space_registered`
+(model). Not built here, because it is the entry stubs' (H3): the 32-bit entry, and
+moving the instruction pointer for dispatch.
 
 The review of this note (2026-12-21) found nothing High; its points C-TP-1 (Medium:
 whole instruction inside the page, overlap not equality, no 32-bit entry) and
@@ -458,7 +481,7 @@ it.
 
 | step | what | checked by |
 |---|---|---|
-| H0 | model and core changes this design needs: the kernel's half of a top table (**built**, §4 step 3); device memory as a list (**built**, §9); a serve-first mode in lockstep (**built**, §6); kernel-owned ranges in `Boot` and `Fenced` memory (**built**, C-H0-1); `SetTrapPage` (design §5a reviewed; model first, not started) | the gate as it is |
+| H0 | model and core changes this design needs: the kernel's half of a top table (**built**, §4 step 3); device memory as a list (**built**, §9); a serve-first mode in lockstep (**built**, §6); kernel-owned ranges in `Boot` and `Fenced` memory (**built**, C-H0-1); `SetTrapPage` and the judging of a trap (**built**, §5a) | the gate as it is |
 | H1 | `columen-hal`: ACPI parsing (MADT, IVRS, MCFG), memory map to regions, register constants, device table entry and command encoders, `Hardware` and `Mem` over a mock `Cpu` | host tests, fuzzing of the parsers, planted faults |
 | H2 | `columen-arch-x86_64` primitives, `columen-boot`, the kernel binary: boots on one core to a line on the serial port | QEMU in a cloud session as a first check; Vaahana on the Ubuntu box |
 | H3 | the trap path and the root task: a test cell makes every kind of call and reports over serial | the same |

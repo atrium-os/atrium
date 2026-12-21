@@ -64,6 +64,11 @@ impl Field {
         }
     }
 
+    /// The number of the field's lowest bit.
+    pub(crate) const fn lo(self) -> u32 {
+        self.lo
+    }
+
     const fn end(self) -> u32 {
         self.lo.saturating_add(self.width)
     }
@@ -430,6 +435,25 @@ pub(crate) mod core_block {
 }
 
 /// A Reply object's body.
+/// The body of an address space: zero until its page of trap stubs is
+/// registered, and never changed after.
+pub(crate) mod space {
+    use super::{flag, Field};
+    /// Word 0: whether a page is registered, whether a trap from
+    /// elsewhere goes to an entry in it, the page's number (its address
+    /// without the twelve low bits) and the entry's offset in the page.
+    pub(crate) const TRAP: u64 = 0;
+    pub(crate) const SET: Field = flag(0);
+    pub(crate) const DISPATCH: Field = flag(1);
+    pub(crate) const PAGE: Field = Field::new(12, 35);
+    pub(crate) const OFFSET: Field = Field::new(48, 12);
+    /// Words 1 and 2: the header of the frame that is the page, and
+    /// that frame's birth stamp.
+    pub(crate) const FRAME: u64 = 1;
+    pub(crate) const FRAME_BORN: u64 = 2;
+    const _: () = assert!(PAGE.end() == crate::pte::USER_BITS && OFFSET.end() <= 64);
+}
+
 pub(crate) mod reply {
     /// The thread it holds, by header: a receiver waiting with it, or
     /// a caller to be answered.

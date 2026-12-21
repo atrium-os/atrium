@@ -2608,9 +2608,23 @@ Open:
   (12 million steps: 31 and 16). They are certain in the written test
   `a_held_range_of_device_memory_does_not_hold_another`, both ways round.
 
-The trap page: design note in `docs/spec/columen-hal.md` §5a, reviewed before
-code: nothing High. C-TP-1 (Medium: the whole trap instruction must lie in the
-page; `Map` is refused on overlap, not on equal addresses; no 32-bit entry),
-C-TP-2 (Low: every `0F 05` in the page is an entry, so the page holds only
-stubs and its build checks that), and registering needs REVOKE on the space.
-All in the note; open until built.
+**The trap page (H0, last part), built.** Design note `docs/spec/columen-hal.md`
+§5a, reviewed before code: nothing High. C-TP-1 (Medium: the whole trap
+instruction must lie in the page; `Map` is refused on overlap, not on equal
+addresses; no 32-bit entry), C-TP-2 (Low: every `0F 05` in the page is an entry,
+so the page holds only stubs and its build checks that), and registering needs
+the owner's right on the space. Built as the note's "As built" says: model
+(`set_trap_page`, `JoinStep::Trap`), kernel (`set_trap_page`, the check in
+`map`, `judge_trap`), lockstep. Planted faults (`/tmp/k1m/runtrap.py`): 34
+(22 kernel, 12 model), 33 found, one equivalent. Three of them first escaped or
+were found only from the other side, and each has its own assertion now: a
+frame mapped to be run in another address space (kernel), a frame capability
+without the read right, a device frame (model: only the error differs). Left
+for the entry stubs (H3), with their own planted fault: the 32-bit entry and
+`SYSENTER`/`INT`; left for the build of the stubs: C-TP-2.
+
+Found while building: the kernel's `map` must make the trap-page check after
+"no table there" and "entry taken", or the harness's place for "no such table"
+could be answered differently by model and kernel; and a model with no
+addresses cannot refuse a mapping over the page, so the lockstep harness asks
+the kernel for the page's address on purpose and expects the refusal.

@@ -25,6 +25,7 @@
 use crate::handle::{GrantFor, Header, MapRecord, SlotAt};
 use crate::kernel::{has, Kernel, SlotName, Stop, PAGE_BITS};
 use crate::mem::{Fault, Mem};
+use crate::object::TrapPage;
 use crate::pte;
 use columen_abi::{Access, Error, ObjectType, Rights, MAX_FRAME_BITS, MAX_TABLE_LEVELS};
 
@@ -143,6 +144,24 @@ impl<M: Mem> Kernel<M> {
             let i = index.checked_add(k).ok_or(corrupt)?;
             if table.entry(&self.mem, i)? != 0 {
                 return Err(Error::AlreadyMapped.into());
+            }
+        }
+        // The page of trap stubs keeps its address: nothing else is
+        // ever mapped over any part of it, and the page itself only to
+        // be run. An overlap of ranges, so that a larger frame around
+        // the page is refused too (kernel spec §3.6, review finding
+        // C-TP-1). The kernel then judges a trap by its address alone.
+        if let Some(t) = s.trap_page(&self.mem)? {
+            let end = vaddr.checked_add(size).ok_or(corrupt)?;
+            let page_end = t.address.checked_add(TrapPage::BYTES).ok_or(corrupt)?;
+            if vaddr < page_end && t.address < end {
+                let the_page = match f {
+                    Some(f) => f.at().raw() == t.frame && f.born(&self.mem)? == t.frame_born,
+                    None => false,
+                };
+                if !the_page || access != Access::Exec {
+                    return Err(Error::MappingConflict.into());
+                }
             }
         }
         let device = f.is_none();
@@ -282,6 +301,90 @@ impl<M: Mem> Kernel<M> {
             )?;
         }
         Ok(())
+    }
+
+    /// `AddressSpace.SetTrapPage`: register the page of trap stubs of
+    /// the address space named by the capability in `space`, once and
+    /// for good (kernel spec §5.2). The page is named by a mapping and
+    /// not by an address: `frame` is a capability to a frame of one
+    /// page that is sealed and that this capability maps executable
+    /// into the space now; the address is where it is mapped. With
+    /// `dispatch`, a trap from elsewhere goes on at that offset in the
+    /// page; without, it is a fault.
+    ///
+    /// Nothing takes a registration back, so it is the owner's call:
+    /// it needs the write right and the owner's right on the space,
+    /// and the read right on the frame.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`; `WrongKind` (not an address space
+    /// and a frame; a device frame); `NoRights`; `BadArgument` (an
+    /// offset beyond the page; a larger frame); `AlreadyBound` (a page
+    /// is registered, whichever); `NotSealed`; `NotMapped` (the
+    /// capability has no live executable mapping into this space).
+    pub fn set_trap_page(
+        &mut self,
+        space: SlotName,
+        frame: SlotName,
+        dispatch: Option<u16>,
+    ) -> Result<(), Stop> {
+        let ss = self.validate(space)?;
+        let scap = self
+            .cap(ss)?
+            .filter(|c| !c.zombie)
+            .ok_or(Error::EmptySlot)?;
+        let fs = self.validate(frame)?;
+        let fcap = self
+            .cap(fs)?
+            .filter(|c| !c.zombie)
+            .ok_or(Error::EmptySlot)?;
+        if scap.kind != ObjectType::AddressSpace
+            || fcap.kind != ObjectType::Frame
+            || fcap.device.is_some()
+        {
+            return Err(Error::WrongKind.into());
+        }
+        if !has(scap.rights, Rights::WRITE.union(Rights::REVOKE)) || !has(fcap.rights, Rights::READ)
+        {
+            return Err(Error::NoRights.into());
+        }
+        if dispatch.is_some_and(|offset| u64::from(offset) >= TrapPage::BYTES) {
+            return Err(Error::BadArgument.into());
+        }
+        let (s, f) = (scap.object, fcap.object);
+        if s.trap_page(&self.mem)?.is_some() {
+            return Err(Error::AlreadyBound.into());
+        }
+        if 1u64.checked_shl(u32::from(f.bits(&self.mem)?)) != Some(TrapPage::BYTES) {
+            return Err(Error::BadArgument.into());
+        }
+        if !f.is_sealed(&self.mem)? {
+            return Err(Error::NotSealed.into());
+        }
+        // Where this capability maps the frame, if the walk from the
+        // space still reaches the entry.
+        let here = match fs.mapping(&self.mem)? {
+            Some(r)
+                if r.space == s.at().raw()
+                    && r.space_born == s.born(&self.mem)?
+                    && !r.dma
+                    && r.access == Access::Exec =>
+            {
+                self.mapping_live(&r)?
+            }
+            _ => None,
+        };
+        let address = here.ok_or(Error::NotMapped)?;
+        let frame_born = f.born(&self.mem)?;
+        Ok(s.set_trap_page(
+            &mut self.mem,
+            TrapPage {
+                address,
+                frame: f.at().raw(),
+                frame_born,
+                dispatch,
+            },
+        )?)
     }
 
     /// Remove the mapping made through the capability in `frame`.

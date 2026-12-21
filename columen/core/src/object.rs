@@ -5,7 +5,7 @@
 
 use crate::check::Keys;
 use crate::handle::{Header, SlotAt};
-use crate::layout::{endpoint, header, reply, slot, thread, Field, ADDRESS, SLOT_BITS};
+use crate::layout::{endpoint, header, reply, slot, space, thread, Field, ADDRESS, SLOT_BITS};
 use crate::mem::{Fault, Mem, Phys};
 use crate::pte::{KERNEL_HALF, KERNEL_HALF_MARK, TABLE_ENTRIES};
 use columen_abi::{Error, ObjectType, OBJECT_HEADER_BITS};
@@ -394,6 +394,71 @@ impl Header {
                 .ok_or(Fault::Corrupt(self.at()))
                 .map(Some),
         }
+    }
+
+    /// Address space: its page of trap stubs, once registered. `None`
+    /// before, and for any other kind.
+    ///
+    /// # Errors
+    /// `Corrupt` if the words are not ones the kernel writes;
+    /// `NoMemory`.
+    pub fn trap_page<M: Mem>(self, m: &M) -> Result<Option<TrapPage>, Fault> {
+        if self.kind(m)? != ObjectType::AddressSpace {
+            return Ok(None);
+        }
+        let corrupt = Fault::Corrupt(self.at());
+        let body = self.body(m)?;
+        let word = |n: u64| m.load(body.word(n).ok_or(corrupt)?);
+        let (w, frame, frame_born) = (
+            word(space::TRAP)?,
+            word(space::FRAME)?,
+            word(space::FRAME_BORN)?,
+        );
+        if space::SET.get(w) == 0 {
+            return if (w, frame, frame_born) == (0, 0, 0) {
+                Ok(None)
+            } else {
+                Err(corrupt)
+            };
+        }
+        let dispatch = if space::DISPATCH.get(w) == 0 {
+            if space::OFFSET.get(w) != 0 {
+                return Err(corrupt);
+            }
+            None
+        } else {
+            Some(u16::try_from(space::OFFSET.get(w)).map_err(|_| corrupt)?)
+        };
+        let address = space::PAGE
+            .get(w)
+            .checked_shl(space::PAGE.lo())
+            .ok_or(corrupt)?;
+        // Nothing is written outside the fields.
+        let again = TrapPage {
+            address,
+            frame,
+            frame_born,
+            dispatch,
+        };
+        if again.word() != Some(w) || frame == 0 {
+            return Err(corrupt);
+        }
+        Ok(Some(again))
+    }
+
+    /// Register the page: once, when there is none.
+    pub(crate) fn set_trap_page<M: Mem>(self, m: &mut M, t: TrapPage) -> Result<(), Fault> {
+        let corrupt = Fault::Corrupt(self.at());
+        if self.kind(m)? != ObjectType::AddressSpace || self.trap_page(m)?.is_some() {
+            return Err(corrupt);
+        }
+        let body = self.body(m)?;
+        m.store(body.word(space::FRAME).ok_or(corrupt)?, t.frame)?;
+        m.store(body.word(space::FRAME_BORN).ok_or(corrupt)?, t.frame_born)?;
+        m.store(
+            body.word(space::TRAP).ok_or(corrupt)?,
+            t.word().ok_or(corrupt)?,
+        )
     }
 
     pub(crate) fn set_top<M: Mem>(
@@ -1013,6 +1078,45 @@ impl Header {
         m.store(at, w.ok_or(Fault::Corrupt(self.at()))?)?;
         let at = self.thread_word(m, thread::ANSWER_BADGE)?;
         m.store(at, badge)
+    }
+}
+
+/// The page of trap stubs an address space registered (kernel spec
+/// §5.2).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TrapPage {
+    /// The address of the page in the address space.
+    pub address: u64,
+    /// The header of the frame that is the page: for the life of the
+    /// address space nothing else is mapped at the address.
+    pub frame: u64,
+    /// That frame's birth stamp.
+    pub frame_born: u64,
+    /// Where in the page a trap from elsewhere goes on, if the address
+    /// space asked for that; otherwise such a trap is a fault.
+    pub dispatch: Option<u16>,
+}
+
+impl TrapPage {
+    /// The bytes of the page.
+    pub const BYTES: u64 = 1 << space::PAGE.lo();
+
+    /// The first word as it is kept. `None` for an address that is not
+    /// a page's or not a user's, or an offset beyond the page.
+    fn word(&self) -> Option<u64> {
+        let page = self.address.checked_shr(space::PAGE.lo())?;
+        if page.checked_shl(space::PAGE.lo()) != Some(self.address) {
+            return None;
+        }
+        let w = space::SET.set(0, 1)?;
+        let w = space::PAGE.set(w, page)?;
+        match self.dispatch {
+            None => Some(w),
+            Some(offset) => {
+                let w = space::DISPATCH.set(w, 1)?;
+                space::OFFSET.set(w, u64::from(offset))
+            }
+        }
     }
 }
 

@@ -649,3 +649,64 @@ fn a_core_does_not_keep_walking_from_a_top_table_that_was_taken_out() {
     // And the search finds it without being told where to look.
     assert_eq!(explore(lax, 4).broken, Some(JoinBroken::StaleRoot));
 }
+
+/// A trap is a kernel call only from the page the thread's address
+/// space registered (kernel spec §5.2): with no page every trap is a
+/// fault, a trap from elsewhere is a fault or, if the space asked for
+/// it, goes to the entry in the page; and a thread that was stopped
+/// made no trap at all.
+#[test]
+fn a_trap_is_a_call_only_from_the_page_its_space_registered() {
+    let mut s = world();
+    // Room for the ticket: the second address space is not needed.
+    let (stubs, ticket) = (root(FREE), root(OTHER_SPACE));
+    s.delete(ticket, BIG).unwrap();
+    s.retype(S::BOOT_UNTYPED_SLOT, Kind::Frame, 0, &[stubs])
+        .unwrap();
+    s.seal(stubs).unwrap();
+    s.endorse(stubs, S::exec_grant_slot(), ticket).unwrap();
+    s.map(stubs, root(SPACE), Access::Exec, Some(ticket))
+        .unwrap();
+    let trap = |m: &mut J<2>, core, from_page| m.step(JoinStep::Trap { core, from_page });
+    for dispatch in [false, true] {
+        let mut m = J::<2>::new(s.clone(), JoinRules::SPEC);
+        assert_eq!(m.step(DISPATCH), Ok(JoinOutcome::Stepped));
+        for from_page in [false, true] {
+            assert_eq!(trap(&mut m, 1, from_page), Ok(JoinOutcome::TrapFault));
+            // A core that runs no thread has nothing that traps.
+            assert_eq!(trap(&mut m, 0, from_page), Err(JoinError::NotEnabled));
+        }
+        // Not with the capability the thread was handed, which lacks
+        // the owner's right.
+        let register = |space| Call::SetTrapPage {
+            space: root(space),
+            frame: stubs,
+            dispatch,
+        };
+        assert_eq!(
+            call(&mut m, 0, register(HANDED)),
+            JoinOutcome::Refused(columen_model::Error::NoRights)
+        );
+        assert_eq!(call(&mut m, 0, register(SPACE)), JoinOutcome::Done);
+        m.check().unwrap();
+        let elsewhere = if dispatch {
+            JoinOutcome::TrapDispatch
+        } else {
+            JoinOutcome::TrapFault
+        };
+        let before = m.clone();
+        assert_eq!(trap(&mut m, 1, true), Ok(JoinOutcome::TrapCall));
+        assert_eq!(trap(&mut m, 1, false), Ok(elsewhere));
+        assert!(m == before);
+        // Stopped by a call that is waiting for this core: no trap, and
+        // the core runs the thread no more.
+        let suspend = Call::Suspend {
+            thread: root(THREAD),
+        };
+        assert_eq!(call(&mut m, 0, suspend), JoinOutcome::Waiting);
+        assert_eq!(trap(&mut m, 1, true), Ok(JoinOutcome::Fault));
+        assert_eq!(m.running(1), None);
+        assert_eq!(trap(&mut m, 1, true), Err(JoinError::NotEnabled));
+        m.check().unwrap();
+    }
+}

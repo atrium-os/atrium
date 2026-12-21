@@ -953,8 +953,12 @@ not used in v1 (§15.3).
   `swapgs` and stack-switch bug classes); otherwise `SYSCALL`, returning through `IRET`
   whenever the return address is not provably canonical.
 - **Traps are accepted only from the trap page.** Each address space registers one
-  sealed, executable page of trap stubs (`AddressSpace.SetTrapPage`, once). A trap
-  instruction anywhere else is not a kernel call: it becomes a fault message (§4.3). This
+  sealed, executable page of trap stubs (`AddressSpace.SetTrapPage`, once). The call
+  names the page by the frame capability that maps it, not by an address, and needs
+  the owner's right on the address space, since nothing takes a registration back
+  (hardware layer design §5a). A trap instruction that does not lie wholly in that
+  page is not a kernel call: it becomes a fault message (§4.3). An address space
+  with no page registered makes no kernel calls. This
   is OpenBSD's pinned-system-call idea. It stops *injected* code from making kernel
   calls of its own. It is hardening, not a defence against code reuse: the stubs take
   the trap number in a register, so an attacker who can already jump to chosen addresses

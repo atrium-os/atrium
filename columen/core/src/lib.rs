@@ -41,7 +41,9 @@ mod wait;
 
 pub use addr::Reach;
 pub use check::Keys;
-pub use cores::{CoreMemory, Hardware, Named, Ran, RecordView, RunView, RECORD_FULL, STEP_MOST};
+pub use cores::{
+    CoreMemory, Hardware, Named, Ran, RecordView, RunView, Trapped, RECORD_FULL, STEP_MOST,
+};
 pub use handle::{CapWord, DevicePlace, GrantFor, Header, MapRecord, NewHeader, SlotAt};
 pub use kernel::{
     Boot, DeviceMemory, Kernel, Owned, Progress, SlotLinks, SlotName, Stop, BOOT_UNTYPED_INDEX,
@@ -52,6 +54,6 @@ pub use layout::{
     HEADER_BYTES, HEADER_WORDS, MAX_CORES, MAX_PHYS_BITS, SLOT_BITS, SLOT_BYTES, SLOT_WORDS,
 };
 pub use mem::{ArrayMem, Fault, Fenced, Mem, Phys};
-pub use object::{Place, Waiting};
+pub use object::{Place, TrapPage, Waiting};
 pub use pte::{DMA_BITS, MIN_USER_ADDRESS, TABLE_ENTRIES, USER_BITS};
 pub use wait::{Accept, Answered, Give, Kinds, Names, MAX_MESSAGE_CAPS};

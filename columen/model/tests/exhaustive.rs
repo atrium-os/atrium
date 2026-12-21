@@ -55,9 +55,11 @@ enum Op {
     MapUnder(SlotRef, SlotRef, SlotRef),
     /// A table installed one level down in a space.
     MapLower(SlotRef, SlotRef),
+    /// The page of trap stubs of a space, with or without dispatch.
+    SetTrap(SlotRef, SlotRef, bool),
 }
 
-const KINDS: usize = 19;
+const KINDS: usize = 20;
 
 fn label(op: Op) -> usize {
     match op {
@@ -80,6 +82,7 @@ fn label(op: Op) -> usize {
         Op::UnmapTable(..) => 16,
         Op::MapUnder(..) => 17,
         Op::MapLower(..) => 18,
+        Op::SetTrap(..) => 19,
     }
 }
 
@@ -142,6 +145,9 @@ fn universe(slots: &[SlotRef]) -> Vec<Op> {
             ops.push(Op::Move(a, b));
             ops.push(Op::MapTable(a, b));
             ops.push(Op::MapLower(a, b));
+            for dispatch in [false, true] {
+                ops.push(Op::SetTrap(a, b, dispatch));
+            }
             for access in [Access::Read, Access::Write] {
                 ops.push(Op::Map(a, b, access, None));
             }
@@ -181,6 +187,7 @@ fn apply<const O: usize, const C: usize>(s: &mut State<O, C>, op: Op) -> Result<
         Op::MapTable(t, sp) => done(s.map_table(t, sp)),
         Op::MapLower(t, sp) => done(s.map_lower_table(t, sp)),
         Op::UnmapTable(t) => done(s.unmap_table(t)),
+        Op::SetTrap(sp, f, dispatch) => done(s.set_trap_page(sp, f, dispatch)),
         Op::MapUnder(f, sp, t) => {
             let under = s.cap(t)?.ok_or(Error::EmptySlot)?.obj;
             done(s.map_at(f, sp, Some(under), Access::Write, None))
@@ -202,7 +209,60 @@ fn step_rules<const O: usize, const C: usize>(
     let owns = |r: SlotRef| held(before, r).is_some_and(|c| c.rights.contains(owner));
     let has =
         |r: SlotRef, rights: Rights| held(before, r).is_some_and(|c| c.rights.contains(rights));
+    // The page of trap stubs of an address space: registered by the
+    // call for it and by nothing else, and never changed or taken
+    // back while the address space is the same object.
+    for id in (0..O).filter_map(|i| u16::try_from(i).ok()).map(ObjId) {
+        let (Ok(was), Ok(is)) = (before.obj_view(id), after.obj_view(id)) else {
+            return Err("an object that cannot be looked at");
+        };
+        let same = was.kind.is_some() && is.kind == was.kind && is.born == was.born;
+        if was.trap.is_some() && same && is.trap != was.trap {
+            return Err("a trap page changed or taken back");
+        }
+        let named = |sp: SlotRef| held(before, sp).is_some_and(|c| c.obj == id);
+        if is.trap.is_some()
+            && !(same && was.trap.is_some())
+            && !matches!(op, Op::SetTrap(sp, ..) if named(sp))
+        {
+            return Err("a trap page that no call registered");
+        }
+    }
     match op {
+        Op::SetTrap(sp, f, dispatch) => {
+            let (Some(sc), Some(fc)) = (held(before, sp), held(before, f)) else {
+                return Err("a trap page of nothing");
+            };
+            if sc.kind != Kind::AddressSpace || fc.kind != Kind::Frame {
+                return Err("a trap page that is no frame, or of no address space");
+            }
+            if !sc.rights.contains(owner) || !fc.rights.contains(Rights::READ) {
+                return Err("a trap page registered without owning the space or reading the frame");
+            }
+            if !before.is_sealed(fc.obj) || before.is_device(fc.obj) {
+                return Err("a trap page that is not sealed");
+            }
+            let mapped = before
+                .recorded_mapping(f)
+                .is_some_and(|(m, _)| m.space == sc.obj && m.access == Access::Exec && !m.dma);
+            let top = before.table_of(sc.obj);
+            let reached = before.recorded_mapping(f).is_some_and(|(m, _)| {
+                top == Some(m.table) || (top.is_some() && before.table_parent(m.table) == top)
+            });
+            if !mapped || !reached {
+                return Err("a trap page that its capability does not map executable there");
+            }
+            let (Ok(was), Ok(is), Ok(frame)) = (
+                before.obj_view(sc.obj),
+                after.obj_view(sc.obj),
+                before.obj_view(fc.obj),
+            ) else {
+                return Err("a trap page of something that cannot be looked at");
+            };
+            if was.trap.is_some() || is.trap != Some((fc.obj, frame.born, dispatch)) {
+                return Err("a second trap page, or not the one that was named");
+            }
+        }
         Op::Copy(src, dst, _) | Op::Mint(src, dst) | Op::CopyOwner(src, dst, _) => {
             let (Some(a), Some(b)) = (held(before, src), held(after, dst)) else {
                 return Err("a copy that is not there");

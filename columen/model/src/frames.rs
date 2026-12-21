@@ -29,7 +29,9 @@
 //! (`joined.rs`), and on its own this model must be read as counting a
 //! mapping until its shootdown has completed.
 
-use crate::state::{Access, Error, Kind, Mapping, ObjId, Rights, SlotRef, State, MAX_TABLE_LEVELS};
+use crate::state::{
+    Access, Error, Kind, Mapping, ObjId, Rights, SlotRef, State, FRAME_BITS, MAX_TABLE_LEVELS,
+};
 
 impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// Forget the mapping recorded in a slot, if any. Called whenever the
@@ -537,6 +539,67 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         }
         o.sealed = true;
         o.sealed_version = o.version;
+        Ok(())
+    }
+
+    /// `AddressSpace.SetTrapPage`: register the page of trap stubs of
+    /// an address space, once and for good (kernel spec §5.2). The page
+    /// is named by a mapping, not by an address: `frame` is a
+    /// capability to a frame of the smallest size that is sealed and
+    /// that this capability maps executable into the space now. With
+    /// `dispatch`, a trap from elsewhere is sent to an entry in the
+    /// page; without, it is a fault.
+    ///
+    /// Nothing takes a registration back, so it is the owner's call:
+    /// it needs the write right and the owner's right on the space,
+    /// and the read right on the frame.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind` (not an address space
+    /// and a frame; a device frame), `NoRights`, `AlreadyBound` (a
+    /// page is registered already, whichever), `NotSealed`,
+    /// `BadArgument` (a larger frame), `NotMapped` (the capability has
+    /// no live executable mapping into this space).
+    pub fn set_trap_page(
+        &mut self,
+        space: SlotRef,
+        frame: SlotRef,
+        dispatch: bool,
+    ) -> Result<(), Error> {
+        let scap = self.cap(space)?.ok_or(Error::EmptySlot)?;
+        let fcap = self.cap(frame)?.ok_or(Error::EmptySlot)?;
+        if scap.kind != Kind::AddressSpace || fcap.kind != Kind::Frame {
+            return Err(Error::WrongKind);
+        }
+        let fo = *self.obj(fcap.obj)?;
+        if fo.device {
+            return Err(Error::WrongKind);
+        }
+        if !scap.rights.contains(Rights::WRITE.union(Rights::REVOKE))
+            || !fcap.rights.contains(Rights::READ)
+        {
+            return Err(Error::NoRights);
+        }
+        let so = *self.obj(scap.obj)?;
+        if so.trap.is_some() {
+            return Err(Error::AlreadyBound);
+        }
+        if fo.bits != FRAME_BITS {
+            return Err(Error::BadArgument);
+        }
+        if !fo.sealed {
+            return Err(Error::NotSealed);
+        }
+        let here = self.slot(frame)?.mapping.is_some_and(|m| {
+            (m.space, m.space_born) == (scap.obj, so.born)
+                && !m.dma
+                && m.access == Access::Exec
+                && self.mapping_live(&m)
+        });
+        if !here {
+            return Err(Error::NotMapped);
+        }
+        self.obj_mut(scap.obj)?.trap = Some((fcap.obj, fo.born, dispatch));
         Ok(())
     }
 

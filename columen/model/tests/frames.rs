@@ -1309,3 +1309,115 @@ fn tables_go_four_levels_down_and_a_mapping_needs_every_level_above() {
     }
     let _ = spare;
 }
+
+/// The page of trap stubs of an address space (kernel spec §5.2): named
+/// by a mapping, registered once and for good, by the owner of the
+/// space, and only a sealed frame of one page that the named capability
+/// maps executable there.
+#[test]
+fn a_trap_page_is_registered_once_by_the_owner_and_is_a_sealed_mapped_page() {
+    let mut s = world();
+    let u = S::BOOT_UNTYPED_SLOT;
+    let (space, frame) = (root(SPACE), root(FRAME));
+    let read_write = Rights::READ.union(Rights::WRITE);
+    let trap = |s: &S, space: SlotRef| s.obj_view(obj_of(s, space)).unwrap().trap;
+    // Generated code: mapped executable, never sealed.
+    ok(s.bind_grant(root(GRANT), space, root(7)));
+    ok(s.retype(u, Kind::Frame, 0, &[root(8)]));
+    ok(s.map(root(8), space, Access::Exec, Some(root(7))));
+    assert_eq!(
+        s.set_trap_page(space, root(8), false),
+        Err(Error::NotSealed)
+    );
+    // Sealed, and mapped nowhere, readable, or executable elsewhere.
+    ok(s.seal(frame));
+    ok(s.endorse(frame, root(GRANT), root(9)));
+    assert_eq!(s.set_trap_page(space, frame, false), Err(Error::NotMapped));
+    ok(s.map(frame, space, Access::Read, None));
+    assert_eq!(s.set_trap_page(space, frame, false), Err(Error::NotMapped));
+    ok(s.unmap(frame));
+    ok(s.map(frame, root(OTHER_SPACE), Access::Exec, Some(root(9))));
+    assert_eq!(s.set_trap_page(space, frame, false), Err(Error::NotMapped));
+    ok(s.unmap(frame));
+    ok(s.map(frame, space, Access::Exec, Some(root(9))));
+    // Another capability to the same frame maps nothing.
+    ok(s.copy(frame, root(10), Rights::READ));
+    assert_eq!(
+        s.set_trap_page(space, root(10), false),
+        Err(Error::NotMapped)
+    );
+    ok(s.delete(root(10), BIG).map(|_| ()));
+    // Kinds.
+    for (a, b) in [(frame, frame), (space, space), (root(DEVICE), frame)] {
+        assert_eq!(s.set_trap_page(a, b, false), Err(Error::WrongKind));
+    }
+    // The owner of the space, who can read the frame: each right alone
+    // is not enough.
+    ok(s.copy(space, root(10), read_write));
+    assert_eq!(
+        s.set_trap_page(root(10), frame, false),
+        Err(Error::NoRights)
+    );
+    ok(s.delete(root(10), BIG).map(|_| ()));
+    ok(s.copy_owner(space, root(10), Rights::READ.union(Rights::REVOKE)));
+    assert_eq!(
+        s.set_trap_page(root(10), frame, false),
+        Err(Error::NoRights)
+    );
+    ok(s.delete(root(10), BIG).map(|_| ()));
+    // Nor is a capability to the frame that cannot read it.
+    ok(s.copy(frame, root(10), Rights::WRITE));
+    assert_eq!(
+        s.set_trap_page(space, root(10), false),
+        Err(Error::NoRights)
+    );
+    ok(s.delete(root(10), BIG).map(|_| ()));
+    assert_eq!(trap(&s, space), None);
+    s.check().unwrap();
+    // Registered, with dispatch; and then never again, whatever is named.
+    let stubs = (
+        obj_of(&s, frame),
+        s.obj_view(obj_of(&s, frame)).unwrap().born,
+    );
+    ok(s.set_trap_page(space, frame, true));
+    assert_eq!(trap(&s, space), Some((stubs.0, stubs.1, true)));
+    assert_eq!(trap(&s, root(OTHER_SPACE)), None);
+    for dispatch in [false, true] {
+        assert_eq!(
+            s.set_trap_page(space, frame, dispatch),
+            Err(Error::AlreadyBound)
+        );
+    }
+    s.check().unwrap();
+    // It outlives its mapping and its frame, and goes with the address
+    // space object: one made from the same memory has none.
+    ok(s.unmap(frame));
+    ok(s.delete(root(9), BIG).map(|_| ()));
+    ok(s.delete(frame, BIG).map(|_| ()));
+    assert_eq!(trap(&s, space), Some((stubs.0, stubs.1, true)));
+    s.check().unwrap();
+    let old = obj_of(&s, space);
+    ok(s.delete(root(7), BIG).map(|_| ()));
+    ok(s.delete(root(8), BIG).map(|_| ()));
+    ok(s.delete(space, BIG).map(|_| ()));
+    assert_eq!(s.obj_view(old).unwrap().trap, None);
+    ok(s.retype(u, Kind::AddressSpace, 0, &[space]));
+    assert_eq!(trap(&s, space), None);
+    s.check().unwrap();
+}
+
+/// A frame of more than one page is no trap page.
+#[test]
+fn a_trap_page_is_one_page() {
+    let mut s = world();
+    let (space, large) = (root(SPACE), root(8));
+    ok(s.retype(S::BOOT_UNTYPED_SLOT, Kind::Frame, 13, &[large]));
+    ok(s.seal(large));
+    ok(s.endorse(large, root(GRANT), root(9)));
+    ok(s.map(large, space, Access::Exec, Some(root(9))));
+    assert_eq!(
+        s.set_trap_page(space, large, false),
+        Err(Error::BadArgument)
+    );
+    assert_eq!(s.obj_view(obj_of(&s, space)).unwrap().trap, None);
+}

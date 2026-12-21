@@ -56,6 +56,7 @@ use crate::handle::{CapWord, Header, MapRecord};
 use crate::kernel::{Budget, Halt, Kernel, Progress, Stop};
 use crate::layout::{core_block as cb, slot, ADDRESS, MAX_CORES};
 use crate::mem::{Fault, Mem, Phys};
+use crate::object::TrapPage;
 use crate::pte;
 use columen_abi::{Access, ObjectType, MAX_TABLE_LEVELS};
 
@@ -207,6 +208,20 @@ pub struct RunView {
     /// The thread whose floating-point registers are loaded on the
     /// core.
     pub registers: Option<u64>,
+}
+
+/// What a trap of a thread is, by where its instruction lies
+/// ([`Kernel::judge_trap`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Trapped {
+    /// From the page of trap stubs: a kernel call.
+    Call,
+    /// From elsewhere, in an address space that asked for trap
+    /// dispatch: the thread goes on at this address, in its trap page.
+    Dispatch(u64),
+    /// From elsewhere, or the address space has no trap page: the
+    /// thread's fault (`TrapOutsideTrapPage`).
+    Fault,
 }
 
 /// What one entry of a record names, for whoever checks the kernel
@@ -536,7 +551,7 @@ impl<M: Mem> Kernel<M> {
     /// through tables that each have one, from the top table of the
     /// address space or DMA domain the record names. Gives the address
     /// of the first entry.
-    fn mapping_live(&self, r: &MapRecord) -> Result<Option<u64>, Fault> {
+    pub(crate) fn mapping_live(&self, r: &MapRecord) -> Result<Option<u64>, Fault> {
         let Some(table) = Header::lookup(&self.mem, self.keys, r.table, r.table_born)? else {
             return Ok(None);
         };
@@ -1177,6 +1192,44 @@ impl<M: Mem> Kernel<M> {
             return Err(Fault::Corrupt(block));
         }
         Ok(self.thread_name(block, u64::from(i))?.0)
+    }
+
+    /// Judge a trap of the thread the calling core runs: `length`
+    /// bytes of trap instruction at `at` (kernel spec §5.2). It is a
+    /// kernel call only if the whole instruction lies in the page of
+    /// trap stubs the address space registered: an instruction that
+    /// begins before the page or ends after it is not from the page,
+    /// since whoever made it controls the neighbouring page (review
+    /// finding C-TP-1). Addresses are compared and nothing is walked:
+    /// nothing else is ever mapped at the page's address.
+    ///
+    /// For use inside [`Kernel::run`], which has already found that the
+    /// thread still runs: a thread that was stopped made no trap.
+    ///
+    /// # Errors
+    /// A fault outside a call, and for a core that runs no thread.
+    pub fn judge_trap(&self, at: u64, length: u64) -> Result<Trapped, Fault> {
+        let core = self.caller.ok_or(Fault::BadAddress(at))?;
+        let block = self.block(core)?;
+        let corrupt = Fault::Corrupt(block);
+        let run = self.run_of(block)?.ok_or(corrupt)?;
+        let space =
+            Header::lookup(&self.mem, self.keys, run.space.0, run.space.1)?.ok_or(corrupt)?;
+        let Some(page) = space.trap_page(&self.mem)? else {
+            return Ok(Trapped::Fault);
+        };
+        let inside = match (
+            at.checked_add(length),
+            page.address.checked_add(TrapPage::BYTES),
+        ) {
+            (Some(end), Some(page_end)) => length != 0 && page.address <= at && end <= page_end,
+            _ => false,
+        };
+        Ok(match (inside, page.dispatch) {
+            (true, _) => Trapped::Call,
+            (false, Some(offset)) => Trapped::Dispatch(page.address | u64::from(offset)),
+            (false, None) => Trapped::Fault,
+        })
     }
 
     // ---- the calls of a core ----

@@ -126,6 +126,9 @@ enum Op {
     MakeDomain(SlotRef, SlotRef, SlotRef),
     Unmap(SlotRef),
     Seal(SlotRef),
+    /// The page of trap stubs of the space: the frame, and whether a
+    /// trap from elsewhere goes to the entry in it.
+    SetTrapPage(SlotRef, SlotRef, bool),
     /// The thread runs in the space.
     SetSpace(SlotRef, SlotRef),
     /// The thread's slot addresses start at the CNode.
@@ -308,6 +311,14 @@ struct Seen {
     orphan_mappings: u64,
     sealed: u64,
     seals: u64,
+    /// Pages of trap stubs registered, and steps after which such a
+    /// page was seen mapped at its address.
+    trap_pages: u64,
+    trap_page_mapped: u64,
+    /// Mappings whose first free place was over a trap page, and those
+    /// of them the kernel was asked for and refused.
+    trap_page_asked: u64,
+    trap_page_kept: u64,
     /// Executable memory: tickets made, capabilities bound, mappings
     /// through each; states with a mapping running; a call other than
     /// `Unmap` that took an executable mapping away (the ticket or
@@ -381,7 +392,15 @@ struct World {
     /// the address, so one capability is always mapped at the same
     /// place of one table with one access.
     place_of: HashMap<(u64, u16, u64, Access), u64>,
+    /// The page of trap stubs each address space registered, as the
+    /// kernel had it then, by the model's object and its birth stamp:
+    /// it never changes.
+    traps: HashMap<(u16, u64), columen_core::TrapPage>,
 }
+
+/// Where in its trap page an address space that asks for trap dispatch
+/// has the entry.
+const TRAP_ENTRY: u16 = 0x7c0;
 
 fn rights(r: Rights) -> columen_abi::Rights {
     columen_abi::Rights::from_raw(r.bits()).unwrap()
@@ -424,6 +443,7 @@ fn error_name(e: columen_abi::Error) -> &'static str {
         E::RevokeInProgress => "RevokeInProgress",
         E::TooDeep => "TooDeep",
         E::AlreadyMapped => "AlreadyMapped",
+        E::AlreadyBound => "AlreadyBound",
         E::NotMapped => "NotMapped",
         E::NotConfigured => "NotConfigured",
         E::NotEmpty => "NotEmpty",
@@ -453,6 +473,7 @@ fn model_error_name(e: Error) -> &'static str {
         Error::RevokeInProgress => "RevokeInProgress",
         Error::TooDeep => "TooDeep",
         Error::AlreadyMapped => "AlreadyMapped",
+        Error::AlreadyBound => "AlreadyBound",
         Error::NotMapped => "NotMapped",
         Error::NotConfigured => "NotConfigured",
         Error::NotEmpty => "NotEmpty",
@@ -632,6 +653,7 @@ impl World {
             cored: None,
             used: HashSet::new(),
             place_of: HashMap::new(),
+            traps: HashMap::new(),
         };
         if cores {
             w.cored = Some(Box::new(Cored {
@@ -794,6 +816,20 @@ impl World {
         under: ObjId,
         access: Access,
     ) -> (ObjId, u64) {
+        self.map_address_at(frame, space, under, access, true)
+    }
+
+    /// As `map_address`; with `keep_off` unset the page of trap stubs
+    /// of the space is a place like any other, for a mapping the
+    /// kernel is to refuse.
+    fn map_address_at(
+        &self,
+        frame: SlotRef,
+        space: SlotRef,
+        under: ObjId,
+        access: Access,
+        keep_off: bool,
+    ) -> (ObjId, u64) {
         let view = |r: SlotRef| self.model.slot_view(r).ok().and_then(|v| v.cap);
         let bits = view(frame)
             .filter(|c| c.kind == Kind::Frame)
@@ -828,6 +864,14 @@ impl World {
                 }
                 let free = (0..512 / pages).map(|n| n * pages).find(|first| {
                     address(*first) >= lowest
+                        && !(keep_off
+                            && self.trap_page_in_the_way(
+                                space,
+                                frame,
+                                address(*first),
+                                bits,
+                                access,
+                            ))
                         && (0..pages).all(|k| {
                             h.entry(self.kernel.mem(), first + k).unwrap() == 0
                                 && !self.used.contains(&(under.0, born, first + k))
@@ -843,6 +887,66 @@ impl World {
             S::ROOT_CNODE,
             top.map_or(1 << 30, |t| self.free_index(t) << 39 | 1 << 30),
         )
+    }
+
+    /// Whether a mapping of `2^bits` bytes at `vaddr` would lie over
+    /// the page of trap stubs of the space and is not that page
+    /// itself, to be run: the kernel refuses it, and the model, which
+    /// has no addresses, knows nothing of it. The harness maps there
+    /// only what the kernel takes.
+    fn trap_page_in_the_way(
+        &self,
+        space: Option<ObjId>,
+        frame: SlotRef,
+        vaddr: u64,
+        bits: u8,
+        access: Access,
+    ) -> bool {
+        let Some(space) = space else {
+            return false;
+        };
+        let view = self.model.obj_view(space).unwrap();
+        let (Some((stubs, born, _)), Some(page)) =
+            (view.trap, self.traps.get(&(space.0, view.born)))
+        else {
+            return false;
+        };
+        let over = vaddr < page.address + columen_core::TrapPage::BYTES
+            && page.address < vaddr + (1u64 << bits);
+        let itself = self
+            .model
+            .slot_view(frame)
+            .ok()
+            .and_then(|v| v.cap)
+            .is_some_and(|c| c.obj == stubs && self.model.obj_view(stubs).unwrap().born == born);
+        over && !(itself && access == Access::Exec)
+    }
+
+    /// The call registered the page of trap stubs of the space in
+    /// `space`: the kernel has the frame the model has, at the address
+    /// its capability maps it at.
+    fn note_trap(&mut self, space: SlotRef, frame: SlotRef) {
+        let obj = self.model.slot_view(space).unwrap().cap.unwrap().obj;
+        let view = self.model.obj_view(obj).unwrap();
+        let (stubs, _, dispatch) = view.trap.unwrap();
+        let mem = self.kernel.mem();
+        let page = self.headers[&obj.0].trap_page(mem).unwrap().unwrap();
+        let h = self.headers[&stubs.0];
+        assert_eq!(
+            (page.frame, page.frame_born),
+            (h.at().raw(), h.born(mem).unwrap())
+        );
+        assert_eq!(page.dispatch, dispatch.then_some(TRAP_ENTRY));
+        let m = self.model.slot_view(frame).unwrap().mapping.unwrap();
+        let record = self.slot_at(frame).mapping(mem).unwrap().unwrap();
+        let (_, indexes) = self.path(m.table).unwrap();
+        let address = indexes
+            .iter()
+            .chain([&record.index])
+            .enumerate()
+            .fold(0, |v, (n, x)| v | (x << (39 - 9 * n)));
+        assert_eq!(page.address, address, "the trap page is where it is mapped");
+        assert!(self.traps.insert((obj.0, view.born), page).is_none());
     }
 
     /// Retype put a new object's capability in `d`: remember the
@@ -1029,7 +1133,56 @@ impl World {
                     from_kernel(self.kernel.unmap_table(self.name(*table)), |()| true),
                 )
             }
-            Op::Map(frame, space, under, access, grant) => {
+            Op::Map(frame, space, under, access, grant) => 'map: {
+                let kernel_access = match access {
+                    Access::Read => columen_abi::Access::Read,
+                    Access::Write => columen_abi::Access::Write,
+                    Access::Exec => columen_abi::Access::Exec,
+                };
+                // Every other time the first free place is over the
+                // page of trap stubs, the kernel is asked for it: it
+                // refuses what the model, which has no addresses,
+                // would take, and nothing changes.
+                let (table, over) = self.map_address_at(*frame, *space, *under, *access, false);
+                let space_obj = self
+                    .model
+                    .slot_view(*space)
+                    .ok()
+                    .and_then(|v| v.cap)
+                    .map(|c| c.obj);
+                let bits = self
+                    .model
+                    .slot_view(*frame)
+                    .ok()
+                    .and_then(|v| v.cap)
+                    .filter(|c| c.kind == Kind::Frame)
+                    .map_or(12, |c| self.model.obj_view(c.obj).unwrap().bits);
+                if self.trap_page_in_the_way(space_obj, *frame, over, bits, *access) {
+                    self.seen.trap_page_asked += 1;
+                    if self.seen.trap_page_asked % 2 == 1 {
+                        let m =
+                            self.model
+                                .clone()
+                                .map_at(*frame, *space, Some(table), *access, *grant);
+                        let k = self.kernel.map(
+                            self.name(*frame),
+                            self.name(*space),
+                            over,
+                            kernel_access,
+                            grant.map(|g| self.name(g)),
+                        );
+                        let k = from_kernel(k, |()| true);
+                        if m.is_ok() || k == Err("MappingConflict") {
+                            assert_eq!(k, Err("MappingConflict"), "a mapping over the trap page");
+                            self.seen.trap_page_kept += 1;
+                            break 'map (Err("MappingConflict"), Err("MappingConflict"));
+                        }
+                        // Refused for something the model knows too.
+                        let m = from_model(m, |()| true);
+                        assert_eq!(m, k, "a mapping over the trap page");
+                        break 'map (m, k);
+                    }
+                }
                 let (table, vaddr) = self.map_address(*frame, *space, *under, *access);
                 let m = self
                     .model
@@ -1125,6 +1278,19 @@ impl World {
                     from_model(m, |()| true),
                     from_kernel(self.kernel.seal(self.name(*frame)), |()| true),
                 )
+            }
+            Op::SetTrapPage(space, frame, dispatch) => {
+                let m = self.model.set_trap_page(*space, *frame, *dispatch);
+                let k = self.kernel.set_trap_page(
+                    self.name(*space),
+                    self.name(*frame),
+                    dispatch.then_some(TRAP_ENTRY),
+                );
+                if m.is_ok() && k.is_ok() {
+                    self.note_trap(*space, *frame);
+                    self.seen.trap_pages += 1;
+                }
+                (from_model(m, |()| true), from_kernel(k, |()| true))
             }
             Op::At(root, at) => {
                 let r = *root;
@@ -1724,6 +1890,43 @@ impl World {
                         self.model.table_of(ObjId(id)).map(|t| self.headers[&t.0]),
                         "top table: {ctx}"
                     );
+                    // The page of trap stubs: registered exactly when
+                    // the model says so, and as it was registered.
+                    let page = h.trap_page(mem).unwrap();
+                    assert_eq!(page.is_some(), o.trap.is_some(), "trap page: {ctx}");
+                    assert_eq!(
+                        page,
+                        self.traps.get(&(id, o.born)).copied(),
+                        "trap page changed: {ctx}"
+                    );
+                    if let (Some(page), Some((stubs, born, dispatch))) = (page, o.trap) {
+                        assert_eq!(page.dispatch.is_some(), dispatch, "dispatch: {ctx}");
+                        // Nothing else lies over its address: every
+                        // mapping the walk from this space reaches
+                        // there is the page itself, to be run.
+                        for (slot, frame, m) in self.mappings() {
+                            let Some((space, indexes)) = self.path(m.table) else {
+                                continue;
+                            };
+                            if space != ObjId(id) || m.dma {
+                                continue;
+                            }
+                            let record = self.slot_at(slot).mapping(mem).unwrap().unwrap();
+                            let at = indexes
+                                .iter()
+                                .chain([&record.index])
+                                .enumerate()
+                                .fold(0, |v, (n, x)| v | (x << (39 - 9 * n)));
+                            let size = 1u64 << self.model.obj_view(frame).unwrap().bits;
+                            let over = at < page.address + columen_core::TrapPage::BYTES
+                                && page.address < at + size;
+                            let itself = frame == stubs
+                                && self.model.obj_view(frame).unwrap().born == born
+                                && m.access == Access::Exec;
+                            assert!(!over || itself, "{slot:?} lies over the trap page: {ctx}");
+                            self.seen.trap_page_mapped += u64::from(over);
+                        }
+                    }
                 }
                 Kind::PageTable => {
                     let me = ObjId(id);
@@ -2481,6 +2684,10 @@ impl Hardware for Hw {
 /// What the run with cores saw.
 #[derive(Default, Debug)]
 struct CoreSeen {
+    trap_calls: u64,
+    trap_dispatches: u64,
+    trap_faults: u64,
+    trap_no_page: u64,
     dispatched: u64,
     yielded: u64,
     registers_saved: u64,
@@ -2542,6 +2749,7 @@ enum Note {
     Domain(SlotRef),
     Table(SlotRef, u64, u8),
     Mapped(SlotRef),
+    Trap(SlotRef, SlotRef),
 }
 
 fn outcome_name(o: JoinOutcome) -> Answer {
@@ -2884,6 +3092,20 @@ impl World {
                     Note::Nothing,
                 )
             }
+            Op::SetTrapPage(space, frame, dispatch) => {
+                let (s, f) = (self.name(space), self.name(frame));
+                (
+                    KernelCall::SetTrapPage {
+                        space,
+                        frame,
+                        dispatch,
+                    },
+                    Box::new(move |k: &mut K| {
+                        done(k.set_trap_page(s, f, dispatch.then_some(TRAP_ENTRY)))
+                    }),
+                    Note::Trap(space, frame),
+                )
+            }
             Op::Seal(frame) => {
                 let f = self.name(frame);
                 (
@@ -2972,6 +3194,7 @@ impl World {
         if matches!(m, JoinOutcome::Done | JoinOutcome::Waiting) {
             match note {
                 Note::Nothing => {}
+                Note::Trap(space, frame) => self.note_trap(space, frame),
                 Note::Made(d) => self.note_made(d),
                 Note::Domain(d) => {
                     let obj = self.model.slot_view(d).unwrap().cap.unwrap().obj;
@@ -3574,6 +3797,72 @@ impl World {
         m
     }
 
+    /// The thread a core runs makes a trap: from its trap page (`place`
+    /// 0 to 2: the first stub, the last two bytes, somewhere between)
+    /// or from elsewhere (3 to 7: one byte before the page, one byte
+    /// after its last instruction, the pages beside it, far away). The
+    /// kernel judges it as the model does.
+    fn trap(&mut self, core: usize, place: usize) -> Option<JoinOutcome> {
+        if self.cored().joined.is_waiting(core) {
+            return None;
+        }
+        self.serve_before(core);
+        let page = self
+            .cored()
+            .joined
+            .root_of(core)
+            .and_then(|space| self.headers[&space.0].trap_page(self.kernel.mem()).unwrap());
+        let base = page.map_or(1 << 21, |p| p.address);
+        let bytes = columen_core::TrapPage::BYTES;
+        let (from_page, at) = match place {
+            0 => (true, base),
+            1 => (true, base + bytes - 2),
+            2 => (true, base + 0x123),
+            3 => (false, base - 1),
+            4 => (false, base + bytes - 1),
+            5 => (false, base - bytes),
+            6 => (false, base + bytes),
+            _ => (false, 1 << 40),
+        };
+        let cored = self.cored.as_deref_mut().unwrap();
+        let m = match cored.joined.step(JoinStep::Trap { core, from_page }) {
+            Ok(outcome) => outcome,
+            Err(JoinError::NotEnabled) => return None,
+            Err(e) => panic!("{e:?} from a trap"),
+        };
+        let mut judged = None;
+        let ran = self
+            .kernel
+            .run(core as u32, &mut cored.hw, |k: &mut K| {
+                judged = Some(k.judge_trap(at, 2)?);
+                Ok(CP::Done)
+            })
+            .unwrap();
+        use columen_core::Trapped;
+        let k = match (ran, judged) {
+            (Ran::Stopped, None) => JoinOutcome::Fault,
+            (Ran::Done, Some(Trapped::Call)) => JoinOutcome::TrapCall,
+            (Ran::Done, Some(Trapped::Dispatch(entry))) => {
+                assert_eq!(entry, base + u64::from(TRAP_ENTRY));
+                JoinOutcome::TrapDispatch
+            }
+            (Ran::Done, Some(Trapped::Fault)) => JoinOutcome::TrapFault,
+            other => panic!("{other:?} from a trap"),
+        };
+        cored.say(format!("core {core} traps at {at:#x}: {m:?}"));
+        assert_eq!(m, k, "core {core} traps at {at:#x} (page {page:?})");
+        match m {
+            JoinOutcome::TrapCall => cored.seen.trap_calls += 1,
+            JoinOutcome::TrapDispatch => cored.seen.trap_dispatches += 1,
+            JoinOutcome::TrapFault if page.is_some() => cored.seen.trap_faults += 1,
+            JoinOutcome::TrapFault => cored.seen.trap_no_page += 1,
+            _ => cored.seen.stopped_at_entry += 1,
+        }
+        self.model = self.cored().joined.caps().clone();
+        self.after_step(&format!("core {core} trapped at {at:#x}"));
+        Some(m)
+    }
+
     /// A core stops running its thread of its own accord.
     fn yield_core(&mut self, core: usize) -> bool {
         self.serve_before(core);
@@ -3820,6 +4109,7 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
             | Op::Map(..)
             | Op::Unmap(..)
             | Op::Seal(..)
+            | Op::SetTrapPage(..)
             | Op::Endorse(..)
             | Op::Bind(..)
             | Op::MakeDomain(..)
@@ -3876,6 +4166,7 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
         | Op::Map(..)
         | Op::Unmap(..)
         | Op::Seal(..)
+        | Op::SetTrapPage(..)
         | Op::Endorse(..)
         | Op::Bind(..)
         | Op::MakeDomain(..)
@@ -4030,7 +4321,22 @@ fn table_op(w: &World, rng: &mut Rng) -> Op {
             )
         }
         50..=55 => Op::Unmap(slot_of(w, rng, Kind::Frame)),
-        56..=57 => Op::Seal(slot_of(w, rng, Kind::Frame)),
+        56 => Op::Seal(slot_of(w, rng, Kind::Frame)),
+        57 if rng.chance(50) => Op::Seal(slot_of(w, rng, Kind::Frame)),
+        57 => {
+            // Mostly a frame that is mapped to be run.
+            let run: Vec<SlotRef> = w
+                .mappings()
+                .into_iter()
+                .filter(|(_, _, m)| m.access == Access::Exec)
+                .map(|(slot, ..)| slot)
+                .collect();
+            let frame = match rng.pick(&run) {
+                Some(f) if rng.chance(80) => f,
+                _ => slot_of(w, rng, Kind::Frame),
+            };
+            Op::SetTrapPage(slot_of(w, rng, Kind::AddressSpace), frame, rng.chance(50))
+        }
         58..=90 => {
             let at = match rng.below(10) {
                 0..=2 => TableAt::Top,
@@ -4884,7 +5190,16 @@ fn executable_mappings_come_and_go_alike_in_both() {
     let mut total = Seen::default();
     for seed in 1..=worlds {
         let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
-        let (mut w, _, _) = grant_world();
+        let (mut w, second, third) = grant_world();
+        // In every other world the address space has its page of trap
+        // stubs from the start: the sealed frame, run by its ticket.
+        if seed % 2 == 0 {
+            let (stubs, leaf) = (slot(second, 4), object(&w, slot(second, 3)));
+            let run = Op::Map(stubs, root(2), leaf, Access::Exec, Some(slot(third, 0)));
+            assert_eq!(w.apply(&run), Ok(true));
+            let register = Op::SetTrapPage(root(2), stubs, seed % 4 == 0);
+            assert_eq!(w.apply(&register), Ok(true));
+        }
         for _ in 0..PER_WORLD {
             let live = |c: &ObjId| !w.model.obj_view(*c).unwrap().dying;
             if !w.cnodes().iter().any(live) {
@@ -4895,6 +5210,10 @@ fn executable_mappings_come_and_go_alike_in_both() {
         }
         let s = std::mem::take(&mut w.seen);
         total.done += s.done;
+        total.trap_pages += s.trap_pages;
+        total.trap_page_mapped += s.trap_page_mapped;
+        total.trap_page_asked += s.trap_page_asked;
+        total.trap_page_kept += s.trap_page_kept;
         total.mapped += s.mapped;
         total.endorsed += s.endorsed;
         total.bound += s.bound;
@@ -4918,6 +5237,11 @@ fn executable_mappings_come_and_go_alike_in_both() {
         "executable mappings were rare"
     );
     assert!(total.running > 0 && total.withdrawn > worlds / 8);
+    // Trap pages: registered beyond the ones each second world begins
+    // with, seen mapped, and kept clear of a mapping that asked for
+    // their address; and the page itself mapped there again.
+    assert!(total.trap_pages > worlds / 2 && total.trap_page_mapped > worlds);
+    assert!(total.trap_page_kept > 0 && total.trap_page_asked > total.trap_page_kept);
     assert!(
         total.moved_running > 0,
         "no end of a running mapping was moved"
@@ -7261,13 +7585,16 @@ fn core_step(w: &mut World, rng: &mut Rng) {
         _ => any_slot(w, rng),
     };
     if w.sched && rng.chance(22) {
-        match rng.below(10) {
+        match rng.below(12) {
             0..=5 => {
                 let thread = slot_of(w, rng, Kind::Thread);
                 w.dispatch(core, thread);
             }
             6..=7 => {
                 w.yield_core(core);
+            }
+            10..=11 => {
+                w.trap(core, rng.below(8));
             }
             _ => {
                 w.save_registers(core);
@@ -7941,6 +8268,263 @@ fn run_world() -> (Box<World>, ObjId, ObjId, ObjId, ObjId) {
     (w, a, b, c, d)
 }
 
+/// `run_world` with a page of trap stubs mapped in the threads'
+/// address space: a sealed frame run by a ticket, in slots 4 and 5 of
+/// the fourth CNode. Registered if `dispatch` says how a trap from
+/// elsewhere is taken. Returns the first and the fourth CNode.
+fn trap_world(dispatch: Option<bool>) -> (Box<World>, ObjId, ObjId) {
+    let (mut w, a, _, _, d) = run_world();
+    let (space, stubs, ticket) = (slot(a, 4), slot(d, 4), slot(d, 5));
+    let leaf = object(&w, slot(d, 3));
+    for op in [
+        Op::Retype {
+            untyped: S::BOOT_UNTYPED_SLOT,
+            kind: Kind::Frame,
+            bits: 0,
+            dsts: vec![stubs],
+        },
+        Op::Seal(stubs),
+        Op::Endorse(stubs, S::exec_grant_slot(), ticket),
+        Op::Map(stubs, space, leaf, Access::Exec, Some(ticket)),
+    ] {
+        assert_eq!(w.apply(&op), Ok(true), "{op:?}");
+    }
+    if let Some(dispatch) = dispatch {
+        let op = Op::SetTrapPage(space, stubs, dispatch);
+        assert_eq!(w.apply(&op), Ok(true), "{op:?}");
+    }
+    (w, a, d)
+}
+
+/// A trap is a kernel call only when the whole trap instruction lies
+/// in the page its address space registered (kernel spec §5.2, review
+/// finding C-TP-1): one that begins a byte before the page or ends a
+/// byte after it is not from the page, whoever mapped the neighbour.
+/// From elsewhere it is a fault, or goes to the entry in the page if
+/// the space asked for that; with no page, every trap is a fault; and
+/// a thread that was stopped made no trap.
+#[test]
+fn a_trap_is_a_call_only_when_all_of_it_lies_in_the_trap_page() {
+    use columen_core::Trapped;
+    fn judge(w: &mut World, at: u64, length: u64) -> Trapped {
+        let cored = w.cored.as_deref_mut().unwrap();
+        let mut judged = None;
+        let ran = w.kernel.run(1, &mut cored.hw, |k: &mut K| {
+            judged = Some(k.judge_trap(at, length)?);
+            Ok(CP::Done)
+        });
+        assert!(matches!(ran, Ok(Ran::Done)));
+        judged.unwrap()
+    }
+    for dispatch in [None, Some(false), Some(true)] {
+        let (mut w, a, _) = trap_world(dispatch);
+        let thread = slot(a, 0);
+        assert!(w.dispatch(1, thread));
+        // A core that runs no thread has nothing that traps.
+        assert_eq!(w.trap(0, 0), None);
+        let elsewhere = match dispatch {
+            Some(true) => JoinOutcome::TrapDispatch,
+            _ => JoinOutcome::TrapFault,
+        };
+        for place in 0..8 {
+            let from_page = dispatch.is_some() && place < 3;
+            let expected = if from_page {
+                JoinOutcome::TrapCall
+            } else {
+                elsewhere
+            };
+            assert_eq!(w.trap(1, place), Some(expected), "place {place}");
+        }
+        let space = object(&w, slot(a, 4));
+        let page = w.headers[&space.0].trap_page(w.kernel.mem()).unwrap();
+        assert_eq!(page.is_some(), dispatch.is_some());
+        // Not outside a call: the check that the thread still runs
+        // comes first, and that is made at the entry.
+        assert!(w.kernel.judge_trap(1 << 21, 2).is_err());
+        if let Some(page) = page {
+            let (first, bytes) = (page.address, columen_core::TrapPage::BYTES);
+            let other = match page.dispatch {
+                Some(entry) => Trapped::Dispatch(first + u64::from(entry)),
+                None => Trapped::Fault,
+            };
+            assert_eq!(page.dispatch.is_some(), dispatch == Some(true));
+            for (at, length, call) in [
+                (first, 1, true),
+                (first, bytes, true),
+                (first + bytes - 1, 1, true),
+                (first + bytes - 4, 4, true),
+                (first, bytes + 1, false),
+                (first + bytes - 1, 2, false),
+                (first + bytes - 3, 4, false),
+                (first - 1, 2, false),
+                (first - 1, 1, false),
+                (first + bytes, 1, false),
+                // No instruction at all, and one past the end of all
+                // addresses.
+                (first, 0, false),
+                (first + 8, u64::MAX, false),
+                (u64::MAX, 2, false),
+            ] {
+                let expected = if call { Trapped::Call } else { other };
+                assert_eq!(judge(&mut w, at, length), expected, "{at:#x} {length}");
+            }
+        }
+        // Stopped by a call that waits for this core: its trap is none.
+        assert_eq!(by(&mut w, 0, Op::Suspend(thread)), JoinOutcome::Waiting);
+        assert_eq!(w.trap(1, 0), Some(JoinOutcome::Fault));
+        assert_eq!(w.kernel.running(1).unwrap().thread, None);
+        assert_eq!(w.trap(1, 0), None);
+    }
+}
+
+/// The page of trap stubs keeps its address (kernel spec §3.6, review
+/// finding C-TP-1): registered once, by naming its mapping; and from
+/// then on nothing is mapped over any part of it but the page itself,
+/// to be run. Not another frame, not the page to be read, not a larger
+/// frame around it, not a new frame made from the same memory.
+#[test]
+fn nothing_but_the_trap_page_is_ever_mapped_at_its_address() {
+    use columen_abi::Access as KA;
+    use columen_abi::Error as E;
+    let (mut w, second, third) = grant_world();
+    let (space, leaf) = (root(2), object(&w, slot(second, 3)));
+    let (memory, stubs, ticket, copy) = (
+        slot(third, 2),
+        slot(third, 3),
+        slot(third, 4),
+        slot(third, 5),
+    );
+    let (other, others_ticket) = (slot(second, 4), slot(third, 0));
+    let (filler, large) = (slot(second, 5), slot(second, 6));
+    let make = |untyped, kind, bits, dst| Op::Retype {
+        untyped,
+        kind,
+        bits,
+        dsts: vec![dst],
+    };
+    let run = Op::Map(stubs, space, leaf, Access::Exec, Some(ticket));
+    // The stubs are the only thing made from a piece of memory of
+    // their own, so that the piece can be used again later.
+    for op in [
+        make(S::BOOT_UNTYPED_SLOT, Kind::Untyped, 14, memory),
+        make(memory, Kind::Frame, 0, stubs),
+        Op::Seal(stubs),
+        Op::Endorse(stubs, S::exec_grant_slot(), ticket),
+        Op::Map(filler, space, leaf, Access::Read, None),
+        run.clone(),
+    ] {
+        assert_eq!(w.apply(&op), Ok(true), "{op:?}");
+    }
+    // An entry beyond the page is no entry.
+    let (s, f) = (w.name(space), w.name(stubs));
+    let before = w.kernel.clone();
+    assert!(matches!(
+        w.kernel.set_trap_page(s, f, Some(4096)),
+        Err(Stop::Refused(E::BadArgument))
+    ));
+    assert!(w.kernel == before);
+    // Mapped to be run in one address space, the frame is no trap page
+    // of another.
+    let elsewhere = slot(third, 6);
+    let another = make(S::BOOT_UNTYPED_SLOT, Kind::AddressSpace, 0, elsewhere);
+    assert_eq!(w.apply(&another), Ok(true));
+    let wrong = Op::SetTrapPage(elsewhere, stubs, false);
+    assert_eq!(w.apply(&wrong), Err("NotMapped"));
+    let register = Op::SetTrapPage(space, stubs, true);
+    assert_eq!(w.apply(&register), Ok(true));
+    for dispatch in [false, true] {
+        let again = Op::SetTrapPage(space, stubs, dispatch);
+        assert_eq!(w.apply(&again), Err("AlreadyBound"));
+    }
+    let page = w.headers[&object(&w, space).0]
+        .trap_page(w.kernel.mem())
+        .unwrap()
+        .unwrap();
+    // After the filler, so that a frame of two pages can lie around
+    // the page without beginning there.
+    assert_eq!(page.address, 17 << 12);
+    assert_eq!(page.dispatch, Some(TRAP_ENTRY));
+
+    // The page is taken out. Its address stays its own.
+    assert_eq!(w.apply(&Op::Unmap(stubs)), Ok(true));
+    assert_eq!(w.apply(&Op::Copy(stubs, copy, Rights::READ)), Ok(true));
+    let refused = |w: &mut World, frame, vaddr, access, grant: Option<SlotRef>| {
+        let before = w.kernel.clone();
+        let (f, s, g) = (w.name(frame), w.name(space), grant.map(|g| w.name(g)));
+        let r = w.kernel.map(f, s, vaddr, access, g);
+        assert!(w.kernel == before, "a refused mapping changed something");
+        match r {
+            Err(Stop::Refused(e)) => e,
+            other => panic!("not refused: {other:?}"),
+        }
+    };
+    for (frame, access, grant) in [
+        // Another frame, even one that may be run.
+        (other, KA::Read, None),
+        (other, KA::Exec, Some(others_ticket)),
+        // The page itself, to be read or written, by any capability.
+        (copy, KA::Read, None),
+        (stubs, KA::Read, None),
+        (stubs, KA::Write, None),
+    ] {
+        assert_eq!(
+            refused(&mut w, frame, page.address, access, grant),
+            E::MappingConflict,
+            "{frame:?} {access:?}"
+        );
+    }
+    // The page itself, to be run: at its address again.
+    assert_eq!(w.apply(&run), Ok(true));
+    let record = w.slot_at(stubs).mapping(w.kernel.mem()).unwrap().unwrap();
+    assert_eq!(record.index, 17);
+
+    // A frame of two pages around it: it begins a page before.
+    assert_eq!(w.apply(&Op::Unmap(stubs)), Ok(true));
+    assert_eq!(w.apply(&Op::Unmap(filler)), Ok(true));
+    assert_eq!(
+        refused(&mut w, large, page.address - 4096, KA::Read, None),
+        E::MappingConflict
+    );
+    // The same through the harness, which asks for the first free
+    // place once and then keeps off.
+    let around = Op::Map(large, space, leaf, Access::Read, None);
+    assert_eq!(w.apply(&around), Err("MappingConflict"));
+    assert_eq!(w.seen.trap_page_kept, 1);
+    assert_eq!(w.apply(&around), Ok(true));
+    let record = w.slot_at(large).mapping(w.kernel.mem()).unwrap().unwrap();
+    assert_eq!(record.index, 18);
+
+    // The frame goes, and a new one is made from the same memory, with
+    // the same header: sealed and vouched for like the first, it is
+    // not the page.
+    for gone in [copy, ticket, stubs] {
+        assert_eq!(w.apply(&Op::Delete(gone, 10)), Ok(true));
+    }
+    for op in [
+        make(memory, Kind::Frame, 0, stubs),
+        Op::Seal(stubs),
+        Op::Endorse(stubs, S::exec_grant_slot(), ticket),
+    ] {
+        assert_eq!(w.apply(&op), Ok(true), "{op:?}");
+    }
+    let new = w.headers[&object(&w, stubs).0];
+    assert_eq!(new.at().raw(), page.frame);
+    assert_ne!(new.born(w.kernel.mem()).unwrap(), page.frame_born);
+    assert_eq!(
+        refused(&mut w, stubs, page.address, KA::Exec, Some(ticket)),
+        E::MappingConflict
+    );
+    // Elsewhere it runs like any vouched-for frame; the address space
+    // has no place to trap from any more.
+    assert_eq!(w.apply(&run), Ok(true));
+    let record = w.slot_at(stubs).mapping(w.kernel.mem()).unwrap().unwrap();
+    assert_eq!(record.index, 16);
+    assert_eq!(
+        w.headers[&object(&w, space).0].trap_page(w.kernel.mem()),
+        Ok(Some(page))
+    );
+}
+
 /// Threads run by three cores: a core is given a thread, runs it,
 /// yields; the thread's calls are made by the core that runs it; a
 /// call that leaves a thread on another core unable to run there
@@ -7976,7 +8560,10 @@ fn threads_on_cores(serve_first: bool) {
         if std::env::var_os("COLUMEN_SHOW_CALLS").is_some() {
             eprintln!("world {seed}");
         }
-        let mut w = run_world().0;
+        // In one world of three no trap page is registered, in one a
+        // trap from elsewhere is a fault, in one it goes to the entry
+        // in the page.
+        let mut w = trap_world((seed % 3 != 0).then_some(seed % 3 == 2)).0;
         w.cored.as_deref_mut().unwrap().serve_first = serve_first;
         for _ in 0..PER_WORLD {
             if w.cnodes().is_empty() {
@@ -7988,6 +8575,10 @@ fn threads_on_cores(serve_first: bool) {
         let cored = w.cored.as_deref().unwrap();
         let s = &cored.seen;
         total.dispatched += s.dispatched;
+        total.trap_calls += s.trap_calls;
+        total.trap_dispatches += s.trap_dispatches;
+        total.trap_faults += s.trap_faults;
+        total.trap_no_page += s.trap_no_page;
         total.yielded += s.yielded;
         total.registers_saved += s.registers_saved;
         total.stopped_at_entry += s.stopped_at_entry;
@@ -8007,6 +8598,8 @@ fn threads_on_cores(serve_first: bool) {
         assert_eq!(total.stopped_at_entry == 0, serve_first);
         assert!(total.threads_named > 0 && total.threads_held_dead > 0);
         assert!(saved > 0 && dropped > 0 && total.loaded > 0);
+        assert!(total.trap_calls > 0 && total.trap_dispatches > 0);
+        assert!(total.trap_faults > 0 && total.trap_no_page > 0);
     }
 }
 

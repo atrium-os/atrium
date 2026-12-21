@@ -75,6 +75,10 @@ pub enum Violation {
     /// was made from, or a device frame is sealed, run or said to be
     /// zeroed.
     Device(ObjId),
+    /// Something that is not an address space has a trap page, or the
+    /// frame registered as one still exists and is not a sealed frame
+    /// of the smallest size.
+    TrapPage(ObjId),
     /// A page table and the space it is installed in do not name each
     /// other, a table's count differs from the mappings recorded as its
     /// entries, or something that is not a table has a count.
@@ -990,6 +994,19 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 let fits = matches!(kind, Kind::Untyped) || (kind == Kind::Frame && plain);
                 if !inherited || (o.device && !fits) {
                     return Err(Violation::Device(id));
+                }
+            }
+            if let Some((f, born, _)) = o.trap {
+                let frame = self.objs.get(usize::from(f.0));
+                let stubs = frame.is_none_or(|p| {
+                    p.born != born
+                        || (p.kind == Some(Kind::Frame)
+                            && p.sealed
+                            && !p.device
+                            && p.bits == crate::state::FRAME_BITS)
+                });
+                if o.kind != Some(Kind::AddressSpace) || !stubs {
+                    return Err(Violation::TrapPage(id));
                 }
             }
             self.check_table(id, o)?;
