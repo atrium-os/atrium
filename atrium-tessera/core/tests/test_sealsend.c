@@ -1414,6 +1414,163 @@ test_restore(uint32_t suite)
 #undef w
 }
 
+/* A list from `b`, parsed; bytes kept in *buf for the parser's life. */
+static tessera_manifest_parser_t *
+groot_list(tessera_manifest_builder_t *b, uint8_t **buf)
+{
+	size_t len = 0;
+	tessera_hash_t h;
+
+	(void)tessera_manifest_finalize(b, NULL, 0, &len, h);
+	*buf = malloc(len);
+	if (*buf == NULL ||
+	    tessera_manifest_finalize(b, *buf, len, &len, h) != TESSERA_OK)
+		return (NULL);
+	tessera_manifest_free(b);
+	return (tessera_manifest_parse(*buf, len));
+}
+
+static void
+groot_make(tessera_gc_root_t *r, char *name, uint64_t group, uint64_t gen,
+    uint8_t mark)
+{
+	memset(r, 0, sizeof(*r));
+	tessera_version_name(group, gen, name);
+	r->name = name;
+	r->name_len = TESSERA_VERSION_NAME_LEN;
+	r->flags = TESSERA_GC_ROOT_VERSION;
+	r->created_at_ns = gen * 10;
+	memset(r->pinned_hash, mark, 32);
+}
+
+static void
+test_version_roots(void)
+{
+	char n1[40], n2[40], n3[40], n4[40], nx[40];
+	tessera_gc_root_t r1, r2, r3, r4, rx, plain;
+	tessera_version_root_t v[4];
+	uint32_t n = 99;
+	uint8_t *b1 = NULL, *b2 = NULL, *b3 = NULL, *b4 = NULL;
+
+	groot_make(&r1, n1, 5, 7, 0x11);
+	groot_make(&r2, n2, 5, 9, 0x22);
+	groot_make(&r3, n3, 6, 1, 0x33);
+	groot_make(&r4, n4, 5, 8, 0x44);
+	memset(&plain, 0, sizeof(plain));
+	plain.name = "a-plain-root";
+	plain.name_len = 12;
+	memset(plain.pinned_hash, 0x55, 32);
+
+	/* No list: no versions. */
+	CHECK(tessera_version_roots(NULL, 5, v, 4, &n) == TESSERA_OK && n == 0);
+
+	/* Build up by edits, out of order: each lands in name order. */
+	tessera_manifest_builder_t *b = tessera_manifest_begin(
+	    TESSERA_MFT_GC_ROOT_LIST);
+	CHECK(tessera_gc_roots_edit(NULL, &r2, NULL, 0, b) == TESSERA_OK);
+	tessera_manifest_parser_t *p1 = groot_list(b, &b1);
+	CHECK(p1 != NULL);
+	b = tessera_manifest_begin(TESSERA_MFT_GC_ROOT_LIST);
+	CHECK(tessera_gc_roots_edit(p1, &r3, NULL, 0, b) == TESSERA_OK);
+	tessera_manifest_parser_t *p2 = groot_list(b, &b2);
+	b = tessera_manifest_begin(TESSERA_MFT_GC_ROOT_LIST);
+	CHECK(tessera_gc_roots_edit(p2, &plain, NULL, 0, b) == TESSERA_OK);
+	tessera_manifest_parser_t *p3 = groot_list(b, &b3);
+	b = tessera_manifest_begin(TESSERA_MFT_GC_ROOT_LIST);
+	CHECK(tessera_gc_roots_edit(p3, &r1, NULL, 0, b) == TESSERA_OK);
+	tessera_manifest_free(b);
+	b = tessera_manifest_begin(TESSERA_MFT_GC_ROOT_LIST);
+	CHECK(tessera_gc_roots_edit(p3, &r4, NULL, 0, b) == TESSERA_OK);
+	tessera_manifest_builder_t *b5 = tessera_manifest_begin(
+	    TESSERA_MFT_GC_ROOT_LIST);
+	tessera_manifest_parser_t *p4 = groot_list(b, &b4);
+	CHECK(p4 != NULL);
+	/* p4: plain, (5,8), (5,9), (6,1) */
+	tessera_gc_root_t e;
+	CHECK(tessera_manifest_gc_root_at(p4, 0, &e) == TESSERA_OK &&
+	    e.name_len == 12);
+	CHECK(tessera_manifest_gc_root_at(p4, 1, &e) == TESSERA_OK &&
+	    memcmp(e.name, n4, 40) == 0);
+	CHECK(tessera_manifest_gc_root_at(p4, 3, &e) == TESSERA_OK &&
+	    memcmp(e.name, n3, 40) == 0);
+	CHECK(tessera_manifest_gc_root_at(p4, 4, &e) == TESSERA_ENOENT);
+
+	/* Group 5's versions, newest first; a cap keeps the newest. */
+	CHECK(tessera_version_roots(p4, 5, v, 4, &n) == TESSERA_OK && n == 2 &&
+	    v[0].generation == 9 && v[1].generation == 8 &&
+	    v[0].set[0] == 0x22 && v[1].set[0] == 0x44 &&
+	    v[0].created_at_ns == 90);
+	memset(v, 0, sizeof(v));
+	CHECK(tessera_version_roots(p4, 5, v, 1, &n) == TESSERA_OK && n == 2 &&
+	    v[0].generation == 9 && v[1].generation == 0);
+	CHECK(tessera_version_roots(p4, 6, v, 4, &n) == TESSERA_OK && n == 1 &&
+	    v[0].generation == 1);
+	CHECK(tessera_version_roots(p4, 7, v, 4, &n) == TESSERA_OK && n == 0);
+	CHECK(tessera_version_roots(p4, 0, v, 4, &n) == TESSERA_EINVAL);
+
+	/* A taken name; dropping one; dropping a missing one. */
+	CHECK(tessera_gc_roots_edit(p4, &r2, NULL, 0, b5) == TESSERA_EEXIST);
+	tessera_manifest_free(b5);
+	b5 = tessera_manifest_begin(TESSERA_MFT_GC_ROOT_LIST);
+	CHECK(tessera_gc_roots_edit(p4, NULL, n2, 40, b5) == TESSERA_OK);
+	uint8_t *b6 = NULL;
+	tessera_manifest_parser_t *p5 = groot_list(b5, &b6);
+	CHECK(tessera_version_roots(p5, 5, v, 4, &n) == TESSERA_OK && n == 1 &&
+	    v[0].generation == 8);
+	b5 = tessera_manifest_begin(TESSERA_MFT_GC_ROOT_LIST);
+	CHECK(tessera_gc_roots_edit(p5, NULL, n2, 40, b5) == TESSERA_ENOENT);
+	tessera_manifest_free(b5);
+
+	/* A VERSION root whose name isn't a version name is refused. */
+	memset(&rx, 0, sizeof(rx));
+	memcpy(nx, "backup/0000000000000005/zz00000000000001", 40);
+	rx.name = nx;
+	rx.name_len = 40;
+	rx.flags = TESSERA_GC_ROOT_VERSION;
+	b5 = tessera_manifest_begin(TESSERA_MFT_GC_ROOT_LIST);
+	CHECK(tessera_gc_roots_edit(p4, &rx, NULL, 0, b5) == TESSERA_OK);
+	uint8_t *b7 = NULL;
+	tessera_manifest_parser_t *p6 = groot_list(b5, &b7);
+	CHECK(tessera_version_roots(p6, 5, v, 4, &n) == TESSERA_ECORRUPT);
+	/* ...and so is a list of another kind. */
+	tessera_manifest_builder_t *bd = tessera_manifest_begin(
+	    TESSERA_MFT_DIRECTORY);
+	uint8_t *b8 = NULL;
+	tessera_manifest_parser_t *pd = groot_list(bd, &b8);
+	CHECK(pd != NULL && tessera_version_roots(pd, 5, v, 4, &n) ==
+	    TESSERA_ECORRUPT);
+	b5 = tessera_manifest_begin(TESSERA_MFT_GC_ROOT_LIST);
+	CHECK(tessera_gc_roots_edit(pd, &r1, NULL, 0, b5) == TESSERA_ECORRUPT);
+	tessera_manifest_free(b5);
+
+	/* Dropping a group's versions keeps every other root. */
+	uint32_t nd = 9;
+	b5 = tessera_manifest_begin(TESSERA_MFT_GC_ROOT_LIST);
+	CHECK(tessera_gc_roots_drop_group(p4, 5, b5, &nd) == TESSERA_OK &&
+	    nd == 2);
+	uint8_t *b9 = NULL;
+	tessera_manifest_parser_t *p7 = groot_list(b5, &b9);
+	CHECK(tessera_version_roots(p7, 5, v, 4, &n) == TESSERA_OK && n == 0);
+	CHECK(tessera_version_roots(p7, 6, v, 4, &n) == TESSERA_OK && n == 1);
+	CHECK(tessera_manifest_gc_root_at(p7, 0, &e) == TESSERA_OK &&
+	    e.name_len == 12);
+	CHECK(tessera_manifest_gc_root_at(p7, 2, &e) == TESSERA_ENOENT);
+	b5 = tessera_manifest_begin(TESSERA_MFT_GC_ROOT_LIST);
+	CHECK(tessera_gc_roots_drop_group(p6, 5, b5, &nd) == TESSERA_ECORRUPT);
+	tessera_manifest_free(b5);
+	tessera_manifest_parser_free(p7);
+	free(b9);
+
+	tessera_manifest_parser_free(p1);
+	tessera_manifest_parser_free(p2);
+	tessera_manifest_parser_free(p3);
+	tessera_manifest_parser_free(p4);
+	tessera_manifest_parser_free(p5);
+	tessera_manifest_parser_free(p6);
+	tessera_manifest_parser_free(pd);
+	free(b1); free(b2); free(b3); free(b4); free(b6); free(b7); free(b8);
+}
+
 static void
 test_version_names(void)
 {
@@ -1455,6 +1612,7 @@ main(void)
 	printf("test_sealsend: sealed streams, inode sets, restore cleaning\n");
 	tessera_crypt_openssl_install();
 	test_version_names();
+	test_version_roots();
 	for (unsigned i = 0; i < 2; i++) {
 		test_blobs(suites[i]);
 		test_stream(suites[i]);

@@ -55,6 +55,7 @@
 #include <sys/rwlock.h>
 #include <sys/sx.h>
 #include <sys/taskqueue.h>
+#include <sys/kthread.h>
 #include <sys/unistd.h>
 #include <sys/limits.h>
 #include <sys/resource.h>
@@ -4691,6 +4692,22 @@ struct tessera_mount {
 	 * domain joins a group, so a vnode's cached group is looked up again
 	 * (struct tessera_node kgroup). */
 	volatile uint64_t         quota_gen;
+	/* backup.md §12.3, under flush_mtx. On a source: the snapshot
+	 * generations copies hold (0 = free slot); retention keeps a held one
+	 * until the count passes max_retention, then retires it and marks the
+	 * hold broken (the copy fails with ESTALE). On a backup volume: the
+	 * groups copies write into. A slot protects its group from GC while
+	 * active, and after it until a pass has frozen roots of generation
+	 * until_gen or later (the commit that recorded the version). */
+	struct {
+		uint64_t gen;
+		int      broken;
+	}                         bk_hold[TESSERA_BACKUP_SESSIONS];
+	struct {
+		uint64_t group;
+		uint64_t until_gen;
+		int      active;
+	}                         bk_recv[TESSERA_BACKUP_SESSIONS];
 };
 
 /* The superblock's root for tree kind `kind` (0 for none). */
@@ -13561,6 +13578,36 @@ struct tessera_jrec_sb_commit_sealed {
  * Returns 1 and fills okey/orec if a thinning victim was chosen; 0 to fall back
  * to oldest-first.
  */
+/*
+ * backup.md §12.3: 1 when retention must keep snapshot `gen` because a copy
+ * holds it. With `force` (the count is past max_retention, or the snapshot
+ * is retired by name) the hold is broken instead, and 0 returned.
+ */
+static int
+tessera_fs_bk_hold_keeps(struct tessera_mount *tmp_, uint64_t gen, int force)
+{
+	int keep = 0, own = 0;
+
+	if (gen == 0)
+		return (0);
+	if (tmp_->flush_mtx_init && !(own = mtx_owned(&tmp_->flush_mtx)))
+		mtx_lock(&tmp_->flush_mtx);
+	for (uint32_t i = 0; i < TESSERA_BACKUP_SESSIONS; i++) {
+		if (tmp_->bk_hold[i].gen != gen || tmp_->bk_hold[i].broken)
+			continue;
+		if (force) {
+			tmp_->bk_hold[i].broken = 1;
+			printf("tessera_fs: snapshot %ju held by a backup copy "
+			    "retired (retention past its ceiling); the copy "
+			    "fails\n", (uintmax_t)gen);
+		} else
+			keep = 1;
+	}
+	if (tmp_->flush_mtx_init && !own)
+		mtx_unlock(&tmp_->flush_mtx);
+	return (keep);
+}
+
 static int
 tessera_fs_snapshot_pick_thin_victim(struct tessera_mount *tmp_,
     uint8_t okey[8], tessera_snapshot_record_t *orec)
@@ -13725,6 +13772,18 @@ tessera_fs_snapshot_retire_oldest(struct tessera_mount *tmp_)
 		}
 	}
 
+	/* backup.md §12.3: a copy's held snapshot stays while the count is
+	 * within max_retention, as the min-age floor does; past it the count
+	 * wins and the copy's hold is broken. */
+	{
+		int maxret = tessera_snapshot_max_retention > 0
+		    ? tessera_snapshot_max_retention
+		    : tessera_snapshot_retention * 8;
+		if (tessera_fs_bk_hold_keeps(tmp_, orec.generation,
+		    tmp_->sb.snapshots_gen > (uint64_t)maxret))
+			return (0);
+	}
+
 	uint64_t after_root = tmp_->sb.snapshots_root;
 	if (tessera_btree_delete(tmp_->snapshots_tree, okey, &after_root)
 	    != TESSERA_OK)
@@ -13756,6 +13815,7 @@ tessera_fs_snapshot_retire_gen(struct tessera_mount *tmp_, uint64_t gen)
 		return (0);
 	for (int i = 0; i < 8; i++)
 		key[i] = (uint8_t)(gen >> ((7 - i) * 8));
+	(void)tessera_fs_bk_hold_keeps(tmp_, gen, 1);   /* breaks a hold */
 	uint64_t after_root = tmp_->sb.snapshots_root;
 	if (tessera_btree_delete(tmp_->snapshots_tree, key, &after_root)
 	    != TESSERA_OK)
@@ -21584,6 +21644,7 @@ tessera_fs_sealed_pack_fetch_cached(struct tessera_mount *tmp_,
  * raw 1 hands back the sealed unit (nonce, ciphertext, tag) unopened, for a
  * copy to a volume holding the same group key (backup.md §12.3); the front
  * still opened under the group's key, which is what places the id there.
+ * raw 2 only answers whether the pack's index holds the id (*out_buf NULL).
  */
 #define	TESSERA_FETCH_ANY_GROUP	UINT64_MAX
 static int
@@ -21620,6 +21681,12 @@ tessera_fs_sealed_pack_find_ex(struct tessera_mount *tmp_,
 	if (rc != TESSERA_OK || dsize < TESSERA_SEAL_OVERHEAD) {
 		rc = EINTEGRITY;
 		why = "index";
+		goto out;
+	}
+	if (raw == 2) {
+		*out_buf = NULL;
+		*out_len = dsize;
+		rc = 0;
 		goto out;
 	}
 	if (raw) {
@@ -21996,12 +22063,13 @@ tessera_fs_group_blob_from(struct tessera_mount *tmp_, const uint8_t pid[16],
  * caller learns the blob is group's or gets nothing. No cache is used: the
  * caches don't record a blob's group. raw as for
  * tessera_fs_sealed_pack_find_ex. A pack that refuses is skipped and its
- * error returned only if no pack of the group holds the id.
+ * error returned only if no pack of the group holds the id. scan 0 stops
+ * after the overlay and the index (ENOENT if they don't place it).
  */
 static int
-tessera_fs_fetch_group_blob(struct tessera_mount *tmp_, tessera_btree_t *reg,
-    uint64_t group, const tessera_hash_t id, int raw, uint8_t **out_buf,
-    uint32_t *out_len)
+tessera_fs_fetch_group_blob_ex(struct tessera_mount *tmp_,
+    tessera_btree_t *reg, uint64_t group, const tessera_hash_t id, int raw,
+    int scan, uint8_t **out_buf, uint32_t *out_len)
 {
 	uint8_t key[16], val[TESSERA_REGISTRY_ENTRY_SIZE_SEALED], pid[16];
 	tessera_registry_entry_t re;
@@ -22040,6 +22108,8 @@ tessera_fs_fetch_group_blob(struct tessera_mount *tmp_, tessera_btree_t *reg,
 		if (r != ENOENT)
 			bad = r;
 	}
+	if (!scan)
+		return (bad != 0 ? bad : ENOENT);
 	if (tmp_->flush_mtx_init) {
 		struct tessera_reg_ov *e;
 		uint32_t cap;
@@ -22116,6 +22186,15 @@ tessera_fs_fetch_group_blob(struct tessera_mount *tmp_, tessera_btree_t *reg,
 	}
 	tessera_btree_cursor_free(c);
 	return (rc == ENOENT && bad != 0 ? bad : rc);
+}
+
+static int
+tessera_fs_fetch_group_blob(struct tessera_mount *tmp_, tessera_btree_t *reg,
+    uint64_t group, const tessera_hash_t id, int raw, uint8_t **out_buf,
+    uint32_t *out_len)
+{
+	return (tessera_fs_fetch_group_blob_ex(tmp_, reg, group, id, raw, 1,
+	    out_buf, out_len));
 }
 
 static int tessera_fs_fetch_blob_plain(struct tessera_mount *tmp_,
@@ -22891,6 +22970,7 @@ struct tessera_gc_scan {
 	uint8_t         tags[3][16];  /* sealed: the three roots' tags */
 	tessera_hash_t *seeds;      /* in-flight refs, copied at activation */
 	uint32_t        nseeds;
+	uint64_t        generation; /* the frozen roots' (backup.md §12.3) */
 	struct tessera_scrub *scrub;  /* E4.7: set by tessera_fs_scrub only */
 };
 
@@ -22978,6 +23058,7 @@ tessera_fs_gc_scan_begin(struct tessera_mount *tmp_, struct tessera_gc_scan *s)
 		s->inode_root     = tmp_->sb.inode_root;
 		s->registry_root  = tmp_->sb.pack_registry_root;
 		s->snapshots_root = tmp_->sb.snapshots_root;
+		s->generation     = tmp_->sb.generation;
 		/* Sealed: each frozen root with its tag, read here where the
 		 * pair cannot move. A root this mount cannot vouch for means
 		 * no pass this time, never a pass that cannot open its trees. */
@@ -23268,6 +23349,38 @@ tessera_gc_groups_skip(struct tessera_gc_groups *s, uint64_t g)
 		return;
 	if (s->n < TESSERA_FS_MAX_GROUPS)
 		s->skip[s->n++] = g;
+}
+
+/*
+ * backup.md §12.3: a copy into this volume writes a group's packs before any
+ * root names them, and answers "held" for blobs this pass may have found
+ * dead. So the pass keeps every pack of a group a copy is writing into, and
+ * of one whose new version a later commit recorded than the roots this pass
+ * froze (frozen_gen). A held answer given during the pass is also noted in
+ * the touch filter, for a copy that began after this check.
+ */
+static void
+tessera_fs_bk_protect(struct tessera_mount *tmp_, uint64_t frozen_gen,
+    struct tessera_gc_groups *s)
+{
+	uint64_t keep[TESSERA_BACKUP_SESSIONS];
+	uint32_t n = 0;
+
+	if (tmp_->flush_mtx_init)
+		mtx_lock(&tmp_->flush_mtx);
+	for (uint32_t i = 0; i < TESSERA_BACKUP_SESSIONS; i++) {
+		if (tmp_->bk_recv[i].group == 0)
+			continue;
+		if (tmp_->bk_recv[i].active ||
+		    tmp_->bk_recv[i].until_gen > frozen_gen)
+			keep[n++] = tmp_->bk_recv[i].group;
+		else
+			tmp_->bk_recv[i].group = 0;  /* this pass sees it */
+	}
+	if (tmp_->flush_mtx_init)
+		mtx_unlock(&tmp_->flush_mtx);
+	for (uint32_t i = 0; i < n; i++)
+		tessera_gc_groups_skip(s, keep[i]);
 }
 
 /* The group of an inode record's domain (0: none). *walk is 0 when pass 1
@@ -24003,6 +24116,9 @@ tessera_fs_gc_data_zone_ex(struct tessera_mount *tmp_,
 	/* On the heap: 264 bytes on the GC frame (check-frames). */
 	struct tessera_gc_groups *gc_groups = malloc(sizeof(*gc_groups),
 	    M_TESSERA, M_WAITOK | M_ZERO);
+	/* backup.md §12.3: groups a copy writes into keep their packs. */
+	tessera_fs_bk_protect(tmp_, concurrent ? scan->generation :
+	    tmp_->sb.generation, gc_groups);
 	/* Teardown aborts the walk exactly like a corrupt-read does — same
 	 * "reclaim nothing this pass" outcome, which is always correct. */
 #define _GC_TEARDOWN()	(tmp_->gc_abort != 0)
@@ -36410,6 +36526,7 @@ static int tessera_vop_ioctl_impl(struct vop_ioctl_args *ap);
  * name; the domain and group records go; then a GC pass frees every pack
  * whose prelude names the group, without opening it.
  */
+static int tessera_bk_erase_versions(struct tessera_mount *t, uint64_t group);
 static __noinline int
 tessera_fs_group_erase(struct vnode *ivp, uint64_t gid)
 {
@@ -36442,6 +36559,11 @@ tessera_fs_group_erase(struct vnode *ivp, uint64_t gid)
 		err = EBUSY;              /* drop the key first */
 	sx_xunlock(&tmp_->groups_sx);
 	if (err != 0)
+		return (err);
+	/* backup.md §12.4: on a backup disk the group's versions go first,
+	 * so no root names a group about to have no record. */
+	if ((tmp_->sb.feature_flags & TESSERA_FEATURE_BACKUP) != 0 &&
+	    (err = tessera_bk_erase_versions(tmp_, gid)) != 0)
 		return (err);
 
 	/* No vnode of the group may be in use; the others are thrown away
@@ -36568,7 +36690,9 @@ tessera_fs_group_erase(struct vnode *ivp, uint64_t gid)
 			tessera_fs_flush_gate_enter(tmp_);
 			gated = 1;
 		}
-		if (tessera_fs_inode_get(tmp_, roots[d], &r) == TESSERA_OK) {
+		/* A backup disk's record of a group's domain has no root. */
+		if (roots[d] != 0 &&
+		    tessera_fs_inode_get(tmp_, roots[d], &r) == TESSERA_OK) {
 			getmicrotime(&tv);
 			r.quota_domain = 0;
 			memset(r.xattr_hash, 0, sizeof(r.xattr_hash));
@@ -38116,10 +38240,12 @@ tessera_fs_group_loaded(const uint8_t uuid[16], uint64_t group)
 
 /* A session is one open of the device (cdevpriv): what it holds goes when
  * the descriptor closes, so a killed horreumd leaves no held snapshot. */
+struct tessera_bk_job;
 struct tessera_bk_session {
 	LIST_ENTRY(tessera_bk_session) link;
 	sbintime_t  opened;
 	sbintime_t  used;
+	struct tessera_bk_job *job;   /* a copy, under tessera_bk_mtx */
 };
 
 static struct cdev *tessera_bk_dev;
@@ -38151,16 +38277,1360 @@ tessera_bk_permitted(struct ucred *cred)
 	return (priv_check_cred(cred, PRIV_VFS_ADMIN));
 }
 
+/*
+ * ── BK_COPY: a persona's domain to a backup disk (backup.md §12.2-12.4) ──
+ *
+ * One worker thread per copy, owned by the session, so no ioctl holds a lock
+ * for long: horreumd's BK_COPY starts it and then waits on it a second at a
+ * time (EAGAIN). The worker, in order:
+ *  1. checks both volumes and the group (EPERM, EACCES, EINVAL, EALREADY:
+ *     tessera/backup.h), commits the source and holds that commit's snapshot
+ *     (retention keeps it, bk_hold), and registers the group as receiving on
+ *     the disk (GC keeps its packs, bk_recv);
+ *  2. reads the domain's records from the snapshot's inode tree and makes the
+ *     version's INODE_SET: chunks of 256 records by ino >> 8, sealed in the
+ *     group, ids first (the chunks are made again when the walk reaches
+ *     them, so no whole-domain buffer is kept);
+ *  3. walks the version's closure (tessera_ss_walk) over the source. A blob
+ *     the disk already holds in the group's packs is not copied (the answer
+ *     noted in the disk's GC touch filter); any other is read sealed from
+ *     the source group's packs, opened and checked against its keyed id,
+ *     and written as it was into a pack of the group on the disk;
+ *  4. commits the disk, loads the version back from the disk alone
+ *     (tessera_version_load: closure and tree), and only then records the
+ *     version as a VERSION GC root in inode 1's list, with the domain's
+ *     record kept on the disk (root 0, MAC'd under the group) for its ids,
+ *     and commits again.
+ * The stream format isn't used between the two halves: both are this kernel,
+ * and each blob is still opened and re-ided before it is kept. A cancel (the
+ * descriptor closed), the session's hour, an unmount or a broken hold stop
+ * it; packs written before the stop are named by no root and go at a GC
+ * after the group stops being protected.
+ */
+
+static int tessera_bk_max_nodes = 1 << 21;
+SYSCTL_INT(_kern_tessera, OID_AUTO, backup_max_nodes, CTLFLAG_RWTUN,
+    &tessera_bk_max_nodes, 0,
+    "Largest closure, in blobs, a backup copy or restore walks");
+
+#define TESSERA_BK_PACK_BYTES  (8u << 20)
+#define TESSERA_BK_PACK_BLOBS  1024u
+
+/* One edit of a disk's GC root list at a time (all disks: rare, short). */
+static struct sx tessera_bk_roots_sx;
+
+/* The writable mounted Tessera volume with this uuid, busied: the caller
+ * vfs_unbusy()s it. NULL when none is mounted. */
+static struct mount *
+tessera_bk_mount(const uint8_t uuid[16])
+{
+	struct mount *mp, *nmp, *found = NULL;
+
+	mtx_lock(&mountlist_mtx);
+	for (mp = TAILQ_FIRST(&mountlist); mp != NULL; mp = nmp) {
+		if (mp->mnt_op != &tessera_vfsops ||
+		    vfs_busy(mp, MBF_NOWAIT | MBF_MNTLSTLOCK) != 0) {
+			nmp = TAILQ_NEXT(mp, mnt_list);
+			continue;
+		}
+		struct tessera_mount *t = VFSTOTESSERA(mp);
+		if (t != NULL && t->inode_tree != NULL && t->flush_mtx_init &&
+		    (mp->mnt_flag & MNT_RDONLY) == 0 &&
+		    memcmp(t->sb.volume_uuid, uuid, 16) == 0) {
+			found = mp;     /* stays busy; the list lock is dropped */
+			break;
+		}
+		mtx_lock(&mountlist_mtx);
+		nmp = TAILQ_NEXT(mp, mnt_list);
+		vfs_unbusy(mp);
+	}
+	if (found == NULL)
+		mtx_unlock(&mountlist_mtx);
+	return (found);
+}
+
+/* Ids met in one walk, by their first 16 bytes. A false "met" (two ids
+ * sharing 128 bits) only leaves a blob uncopied, which the load from the
+ * disk alone then refuses. */
+struct tessera_bk_seen {
+	uint8_t  (*s)[16];
+	uint32_t   cap;      /* a power of two */
+	uint32_t   n;
+	uint32_t   limit;
+};
+
+static void
+tessera_bk_seen_free(struct tessera_bk_seen *z)
+{
+	if (z->s != NULL)
+		free(z->s, M_TESSERA);
+	memset(z, 0, sizeof(*z));
+}
+
+/* 1 when id was met already, 0 when it is new (now noted), TESSERA_ETOOBIG
+ * past the limit. */
+static int
+tessera_bk_seen_add(struct tessera_bk_seen *z, const uint8_t id[32])
+{
+	uint8_t k[16];
+	uint32_t i;
+
+	memcpy(k, id, 16);
+	k[15] |= 1;          /* never the all-zero empty slot */
+	if (z->s == NULL || z->n * 2 >= z->cap) {
+		uint32_t nc = z->cap ? z->cap * 2 : 1024;
+		uint8_t (*ns)[16];
+		if (z->n >= z->limit || nc < z->cap)
+			return (TESSERA_ETOOBIG);
+		ns = malloc((size_t)nc * 16, M_TESSERA, M_WAITOK | M_ZERO);
+		for (uint32_t j = 0; j < z->cap; j++) {
+			static const uint8_t zero[16];
+			if (memcmp(z->s[j], zero, 16) == 0)
+				continue;
+			i = le32dec(z->s[j]) & (nc - 1);
+			while (memcmp(ns[i], zero, 16) != 0)
+				i = (i + 1) & (nc - 1);
+			memcpy(ns[i], z->s[j], 16);
+		}
+		if (z->s != NULL)
+			free(z->s, M_TESSERA);
+		z->s = ns;
+		z->cap = nc;
+	}
+	for (i = le32dec(k) & (z->cap - 1);; i = (i + 1) & (z->cap - 1)) {
+		static const uint8_t zero[16];
+		if (memcmp(z->s[i], k, 16) == 0)
+			return (1);
+		if (memcmp(z->s[i], zero, 16) == 0)
+			break;
+	}
+	if (z->n >= z->limit)
+		return (TESSERA_ETOOBIG);
+	memcpy(z->s[i], k, 16);
+	z->n++;
+	return (0);
+}
+
+struct tessera_bk_chunk {
+	uint64_t       range;
+	uint32_t       first;       /* its first inode (seek_at is exact) */
+	tessera_hash_t id;
+};
+
+struct tessera_bk_job {
+	/* Set by the ioctl before the worker starts. */
+	uint8_t                 src_uuid[16];
+	uint8_t                 dst_uuid[16];
+	uint64_t                domain;
+	sbintime_t              deadline;
+	/* The worker's. */
+	struct mount           *smp, *dmp;
+	struct tessera_mount   *src, *dst;
+	struct tessera_fs_wctx  sw, dw;     /* the group's keys on each */
+	tessera_quota_domain_t  d;          /* the source domain's record */
+	uint64_t                group, gen;
+	int                     hold, recv; /* slots, -1 for none */
+	tessera_btree_t        *stree;      /* the held snapshot's inode tree */
+	struct tessera_bk_chunk *ch;
+	uint32_t                nch, capch, nextch;
+	uint8_t                *setu;       /* the set, sealed */
+	uint32_t                setlen;
+	tessera_hash_t          set;
+	tessera_inode_record_t *recs;       /* one range's records */
+	uint8_t                *pt;         /* plaintext scratch */
+	uint8_t                *unit;       /* the unit handed to the walk */
+	uint32_t                unitlen;
+	tessera_hash_t          unitid;
+	int                     have_unit;
+	struct tessera_bk_seen  seen;
+	tessera_pack_builder_t *pb;
+	uint8_t                 pack_id[16];
+	tessera_hash_t         *pbids;
+	uint32_t                pbn;
+	uint64_t                pbbytes;
+	int                     why;        /* an errno that stopped the walk */
+	int                     full;       /* walk into blobs the disk holds */
+	/* Shared with the ioctl, under tessera_bk_mtx. */
+	volatile int            cancel;
+	int                     running;
+	int                     result;
+	uint64_t                blobs, bytes;
+};
+
+static int
+tessera_bk_errno(int r)
+{
+	switch (r) {
+	case TESSERA_OK:       return (0);
+	case TESSERA_ENOENT:   return (ENOENT);
+	case TESSERA_ENOMEM:   return (ENOMEM);
+	case TESSERA_ETOOBIG:  return (E2BIG);
+	case TESSERA_ENOTDIR:  return (ENOTDIR);
+	case TESSERA_ELOOP:    return (ELOOP);
+	case TESSERA_EINVAL:   return (EINVAL);
+	case TESSERA_EIO:      return (EIO);
+	default:               return (EINTEGRITY);  /* EAUTH, ECORRUPT, .. */
+	}
+}
+
+/* Why the copy must stop now, as an errno, or 0. */
+static int
+tessera_bk_stopping(struct tessera_bk_job *j)
+{
+	int broken = 0;
+
+	if (j->cancel)
+		return (ECANCELED);
+	if (sbinuptime() > j->deadline)
+		return (ETIMEDOUT);
+	if ((j->smp->mnt_kern_flag & MNTK_UNMOUNT) != 0 ||
+	    (j->dmp->mnt_kern_flag & MNTK_UNMOUNT) != 0 ||
+	    j->src->commit_failed || j->dst->commit_failed)
+		return (ENXIO);
+	if (j->hold >= 0) {
+		mtx_lock(&j->src->flush_mtx);
+		broken = j->src->bk_hold[j->hold].broken;
+		mtx_unlock(&j->src->flush_mtx);
+	}
+	return (broken ? ESTALE : 0);
+}
+
+/* Write the pack being filled into the disk, pending until its commit. */
+static int
+tessera_bk_pack_write(struct tessera_bk_job *j)
+{
+	struct tessera_mount *t = j->dst;
+	struct tessera_pack_alloc_result pa;
+	tessera_registry_entry_t re;
+	uint8_t val[TESSERA_REGISTRY_ENTRY_SIZE_SEALED], ftag[16];
+	uint8_t *bytes = NULL;
+	size_t size = 0;
+	int rc = 0;
+
+	if (j->pb == NULL)
+		return (0);
+	(void)tessera_pack_finalize(j->pb, NULL, 0, &size);
+	if (size == 0 || (size % TESSERA_SECTOR_SIZE) != 0) {
+		rc = EIO;
+		goto out;
+	}
+	bytes = malloc(size, M_TESSERA, M_WAITOK);
+	if (tessera_pack_finalize(j->pb, bytes, size, &size) != TESSERA_OK ||
+	    tessera_fs_pack_seal(t, &j->dw, bytes, size, ftag) != 0) {
+		rc = EIO;
+		goto out;
+	}
+	tessera_fs_flush_gate_enter(t);
+	rc = tessera_fs_pack_alloc_and_write(t, bytes,
+	    size / TESSERA_SECTOR_SIZE, &pa, /*contig_only*/ 1);
+	if (rc == 0) {
+		memset(&re, 0, sizeof(re));
+		memcpy(re.pack_id, j->pack_id, 16);
+		re.start_sector    = pa.start_sector;
+		re.length_sectors  = pa.length_sectors;
+		re.blob_count      = j->pbn;
+		re.pack_kind       = 0;
+		re.total_bytes     = size;
+		re.create_time     = (uint64_t)time_second;
+		re.reachable_blobs = j->pbn;
+		re.flags           = pa.flags | TESSERA_REGISTRY_FLAG_KEY_GROUP;
+		if (tessera_encode_registry_entry(&re, val) != TESSERA_OK) {
+			tessera_fs_pack_alloc_rollback(t, &pa);
+			rc = EIO;
+		} else {
+			memcpy(val + TESSERA_REGISTRY_ENTRY_SIZE, ftag, 16);
+			if (tessera_fs_registry_put_pending(t, j->pack_id, val) !=
+			    TESSERA_OK) {
+				tessera_fs_pack_alloc_rollback(t, &pa);
+				rc = EIO;
+			} else {
+				for (uint32_t i = 0; i < j->pbn; i++)
+					tessera_fs_blob_index_put_pending(t,
+					    j->pbids[i], j->pack_id);
+			}
+		}
+	}
+	tessera_fs_flush_gate_exit(t);
+out:
+	if (bytes != NULL)
+		free(bytes, M_TESSERA);
+	tessera_pack_free(j->pb);
+	j->pb = NULL;
+	j->pbn = 0;
+	j->pbbytes = 0;
+	return (rc);
+}
+
+/* Add a sealed unit, as it was, to the disk's pack being filled. */
+static int
+tessera_bk_pack_add(struct tessera_bk_job *j, const tessera_hash_t id,
+    const uint8_t *u, uint32_t len)
+{
+	int rc;
+
+	if (j->pb != NULL && (j->pbn >= TESSERA_BK_PACK_BLOBS ||
+	    j->pbbytes + len > TESSERA_BK_PACK_BYTES) &&
+	    (rc = tessera_bk_pack_write(j)) != 0)
+		return (rc);
+	if (j->pb == NULL) {
+		arc4random_buf(j->pack_id, sizeof(j->pack_id));
+		j->pb = tessera_fs_pack_begin(j->dst, &j->dw, 0, j->pack_id, 0);
+		if (j->pb == NULL)
+			return (ENOMEM);
+	}
+	/* Flags are not read back by anything; a copy doesn't learn a
+	 * blob's kind, so it records none. */
+	if (tessera_pack_add_blob(j->pb, id, u, len, 0) != TESSERA_OK)
+		return (EIO);
+	memcpy(j->pbids[j->pbn++], id, sizeof(tessera_hash_t));
+	j->pbbytes += len;
+	return (0);
+}
+
+/* Is r one of the domain's records? */
+static int
+tessera_bk_in_domain(const struct tessera_bk_job *j,
+    const tessera_inode_record_t *r)
+{
+	uint64_t dom = r->quota_domain != 0 ? r->quota_domain :
+	    j->src->quota_default_domain;
+
+	return (dom == j->domain);
+}
+
+/*
+ * The domain's records of one range, from the held snapshot: up to 256,
+ * ascending. With first == 0 the tree is read from its start and *first,
+ * *range and *n give the next range found after `after` (UINT64_MAX: from
+ * the start); ENOENT at the end. With first != 0, the range starting at that
+ * inode (found before) is read again.
+ */
+static int
+tessera_bk_range(struct tessera_bk_job *j, tessera_btree_cursor_t *c,
+    uint64_t range, uint32_t *n)
+{
+	uint8_t k[4];
+	tessera_inode_record_t r;
+	int g;
+
+	*n = 0;
+	for (;;) {
+		g = tessera_btree_cursor_get(c, k, &r);
+		if (g == TESSERA_ENOENT)
+			return (0);
+		if (g != TESSERA_OK)
+			return (EIO);
+		if (be32dec(k) != r.inode_no)
+			return (EINTEGRITY);
+		if ((uint64_t)r.inode_no >> TESSERA_INODE_CHUNK_SHIFT != range)
+			return (0);
+		if (tessera_bk_in_domain(j, &r)) {
+			if (*n >= TESSERA_INODE_CHUNK_MAX)
+				return (EINTEGRITY);
+			j->recs[(*n)++] = r;
+		}
+		g = tessera_btree_cursor_next(c);
+		if (g == TESSERA_ENOENT)
+			return (0);
+		if (g != TESSERA_OK)
+			return (EIO);
+	}
+}
+
+/* Encode the n records in j->recs as range's chunk into j->pt. */
+static int
+tessera_bk_chunk_bytes(struct tessera_bk_job *j, uint64_t range, uint32_t n,
+    size_t *len)
+{
+	return (tessera_inode_chunk_encode(range, j->recs, n, j->pt,
+	    TESSERA_SS_MAX_PLAIN, len) == TESSERA_OK ? 0 : EINVAL);
+}
+
+/* Step 2: every range of the domain, with its chunk's id; then the set. */
+static int
+tessera_bk_make_set(struct tessera_bk_job *j)
+{
+	tessera_btree_cursor_t *c;
+	tessera_inode_set_entry_t *e;
+	uint8_t k[4], idk[32];
+	tessera_inode_record_t r;
+	size_t len, slen;
+	int rc = 0, g;
+
+	if (tessera_group_domain_id_key(j->sw.gk, &j->d, idk) != TESSERA_OK)
+		return (EIO);
+	c = tessera_btree_seek_first(j->stree);
+	if (c == NULL) {
+		explicit_bzero(idk, sizeof(idk));
+		return (EIO);
+	}
+	for (;;) {
+		uint32_t n;
+		uint64_t range;
+		int stop;
+
+		/* The next record of the domain starts a range. */
+		g = tessera_btree_cursor_get(c, k, &r);
+		if (g == TESSERA_ENOENT)
+			break;
+		if (g != TESSERA_OK) {
+			rc = EIO;
+			break;
+		}
+		if (!tessera_bk_in_domain(j, &r)) {
+			g = tessera_btree_cursor_next(c);
+			if (g == TESSERA_ENOENT)
+				break;
+			if (g != TESSERA_OK) {
+				rc = EIO;
+				break;
+			}
+			continue;
+		}
+		if ((stop = tessera_bk_stopping(j)) != 0) {
+			rc = stop;
+			break;
+		}
+		range = (uint64_t)r.inode_no >> TESSERA_INODE_CHUNK_SHIFT;
+		if (j->nch == j->capch) {
+			uint32_t nc = j->capch ? j->capch * 2 : 256;
+			struct tessera_bk_chunk *nchs;
+			if (j->nch >= TESSERA_INODE_SET_MAX) {
+				rc = E2BIG;
+				break;
+			}
+			if (nc > TESSERA_INODE_SET_MAX)
+				nc = TESSERA_INODE_SET_MAX;
+			nchs = malloc((size_t)nc * sizeof(*nchs), M_TESSERA,
+			    M_WAITOK);
+			if (j->nch > 0)
+				memcpy(nchs, j->ch, (size_t)j->nch *
+				    sizeof(*nchs));
+			if (j->ch != NULL)
+				free(j->ch, M_TESSERA);
+			j->ch = nchs;
+			j->capch = nc;
+		}
+		struct tessera_bk_chunk *ck = &j->ch[j->nch];
+		ck->range = range;
+		ck->first = r.inode_no;
+		if ((rc = tessera_bk_range(j, c, range, &n)) != 0 ||
+		    (rc = tessera_bk_chunk_bytes(j, range, n, &len)) != 0)
+			break;
+		if (tessera_keyed_id(j->src->sb.hash_alg, idk, j->pt, len,
+		    ck->id) != TESSERA_OK) {
+			rc = EIO;
+			break;
+		}
+		explicit_bzero(j->pt, len);
+		j->nch++;
+	}
+	tessera_btree_cursor_free(c);
+	explicit_bzero(idk, sizeof(idk));
+	if (rc != 0)
+		return (rc);
+	if (j->nch == 0)
+		return (ENOENT);           /* the domain has no records */
+	/* The set: its entries, encoded into the scratch, then sealed. */
+	e = malloc((size_t)j->nch * sizeof(*e), M_TESSERA, M_WAITOK);
+	for (uint32_t i = 0; i < j->nch; i++) {
+		e[i].range = j->ch[i].range;
+		memcpy(e[i].chunk, j->ch[i].id, sizeof(e[i].chunk));
+	}
+	rc = tessera_inode_set_encode(j->gen, j->d.root_inode_no, e, j->nch,
+	    j->pt, TESSERA_SS_MAX_PLAIN, &len) == TESSERA_OK ? 0 : E2BIG;
+	free(e, M_TESSERA);
+	if (rc != 0)
+		return (rc);
+	slen = len + TESSERA_SEAL_OVERHEAD;
+	j->setu = malloc(slen, M_TESSERA, M_WAITOK);
+	if (tessera_ss_seal_blob(j->sw.gk, &j->d, j->src->sb.hash_alg, j->pt,
+	    len, j->setu, j->set) != TESSERA_OK)
+		rc = EIO;
+	j->setlen = (uint32_t)slen;
+	explicit_bzero(j->pt, len);
+	return (rc);
+}
+
+/* The sealed unit of chunk i, made again from the held snapshot, into
+ * j->unit; its id must come out as before. */
+static int
+tessera_bk_chunk_unit(struct tessera_bk_job *j, uint32_t i)
+{
+	tessera_btree_cursor_t *c;
+	tessera_hash_t id;
+	uint8_t k[4];
+	size_t len;
+	uint32_t n;
+	int rc;
+
+	encode_inode_key(j->ch[i].first, k);
+	c = tessera_btree_seek_at(j->stree, k);
+	if (c == NULL)
+		return (EIO);
+	rc = tessera_bk_range(j, c, j->ch[i].range, &n);
+	tessera_btree_cursor_free(c);
+	if (rc == 0)
+		rc = tessera_bk_chunk_bytes(j, j->ch[i].range, n, &len);
+	if (rc != 0)
+		return (rc);
+	if (j->unit != NULL)
+		zfree(j->unit, M_TESSERA);
+	j->unit = malloc(len + TESSERA_SEAL_OVERHEAD, M_TESSERA, M_WAITOK);
+	j->unitlen = (uint32_t)(len + TESSERA_SEAL_OVERHEAD);
+	rc = tessera_ss_seal_blob(j->sw.gk, &j->d, j->src->sb.hash_alg, j->pt,
+	    len, j->unit, id) == TESSERA_OK ? 0 : EIO;
+	explicit_bzero(j->pt, len);
+	if (rc == 0 && memcmp(id, j->ch[i].id, sizeof(id)) != 0)
+		rc = ESTALE;               /* the snapshot changed under us */
+	memcpy(j->unitid, j->ch[i].id, sizeof(j->unitid));
+	j->have_unit = (rc == 0);
+	return (rc);
+}
+
+/* The sealed unit of `id` into j->unit: the set, a chunk of this version,
+ * or a blob of the source group's packs. */
+static int
+tessera_bk_unit(struct tessera_bk_job *j, const tessera_hash_t id)
+{
+	uint8_t *u = NULL;
+	uint32_t len = 0;
+	int rc;
+
+	if (j->have_unit && memcmp(j->unitid, id, sizeof(j->unitid)) == 0)
+		return (0);
+	j->have_unit = 0;
+	if (memcmp(id, j->set, sizeof(j->set)) == 0) {
+		if (j->unit != NULL)
+			zfree(j->unit, M_TESSERA);
+		j->unit = malloc(j->setlen, M_TESSERA, M_WAITOK);
+		memcpy(j->unit, j->setu, j->setlen);
+		j->unitlen = j->setlen;
+		memcpy(j->unitid, id, sizeof(j->unitid));
+		j->have_unit = 1;
+		return (0);
+	}
+	/* The walk meets the chunks in the set's order. */
+	for (uint32_t k = 0; k < 2; k++) {
+		uint32_t i = j->nextch + k;
+		if (i > 0 && i - 1 < j->nch &&
+		    memcmp(id, j->ch[i - 1].id, sizeof(j->ch[0].id)) == 0)
+			return (tessera_bk_chunk_unit(j, i - 1));
+	}
+	rc = tessera_fs_fetch_group_blob(j->src, NULL, j->group, id, 1, &u,
+	    &len);
+	if (rc != 0)
+		return (rc);
+	if (j->unit != NULL)
+		zfree(j->unit, M_TESSERA);
+	j->unit = u;
+	j->unitlen = len;
+	memcpy(j->unitid, id, sizeof(j->unitid));
+	j->have_unit = 1;
+	return (0);
+}
+
+/* tessera_ss_walk's visit: copy each blob the disk lacks. */
+static int
+tessera_bk_visit(void *ctx, const tessera_hash_t id)
+{
+	struct tessera_bk_job *j = ctx;
+	uint8_t *probe = NULL;
+	uint32_t plen;
+	int r;
+
+	if ((j->why = tessera_bk_stopping(j)) != 0)
+		return (TESSERA_EBUSY);
+	if ((r = tessera_bk_seen_add(&j->seen, id)) != 0)
+		return (r);                /* 1 met before, or the bound */
+	/* A chunk of the set: the walk visits them in order. */
+	if (j->nextch < j->nch &&
+	    memcmp(id, j->ch[j->nextch].id, sizeof(j->ch[0].id)) == 0)
+		j->nextch++;
+	/* HAVE: in the disk's index and in a pack of the group. A blob a
+	 * pass may have judged dead is kept by the touch note (G-M3). */
+	if (tessera_fs_fetch_group_blob_ex(j->dst, NULL, j->group, id, 2, 0,
+	    &probe, &plen) == 0) {
+		tessera_fs_gc_note_hash(j->dst, id);
+		/* What it names is held too, unless a failed copy left it
+		 * without its children: after a load that finds an id
+		 * missing, the walk goes into held blobs as well (full). */
+		return (j->full ? 0 : 1);
+	}
+	if ((r = tessera_bk_unit(j, id)) != 0) {
+		j->why = r;
+		return (TESSERA_EBUSY);
+	}
+	if (tessera_ss_open_blob(j->sw.gk, &j->d, j->src->sb.hash_alg, id,
+	    j->unit, j->unitlen, j->pt) != TESSERA_OK) {
+		j->why = EINTEGRITY;
+		return (TESSERA_EBUSY);
+	}
+	explicit_bzero(j->pt, j->unitlen - TESSERA_SEAL_OVERHEAD);
+	if ((r = tessera_bk_pack_add(j, id, j->unit, j->unitlen)) != 0) {
+		j->why = r;
+		return (TESSERA_EBUSY);
+	}
+	mtx_lock(&tessera_bk_mtx);
+	j->blobs++;
+	j->bytes += j->unitlen;
+	mtx_unlock(&tessera_bk_mtx);
+	return (0);
+}
+
+/* tessera_ss_walk's fetch over the source (and this version's set and
+ * chunks). */
+static int
+tessera_bk_fetch(void *ctx, const tessera_hash_t id, const uint8_t **sealed,
+    size_t *len)
+{
+	struct tessera_bk_job *j = ctx;
+	int r;
+
+	if ((r = tessera_bk_unit(j, id)) != 0) {
+		j->why = r;
+		return (r == ENOENT ? TESSERA_ENOENT : TESSERA_EIO);
+	}
+	*sealed = j->unit;
+	*len = j->unitlen;
+	return (TESSERA_OK);
+}
+
+/* The load from the disk alone: every id from the group's packs there. */
+struct tessera_bk_dctx {
+	struct tessera_bk_job  *j;
+	struct tessera_bk_seen  seen;
+	uint8_t                *unit;
+	uint32_t                len;
+};
+
+static int
+tessera_bk_dvisit(void *ctx, const tessera_hash_t id)
+{
+	struct tessera_bk_dctx *x = ctx;
+
+	if ((x->j->why = tessera_bk_stopping(x->j)) != 0)
+		return (TESSERA_EBUSY);
+	return (tessera_bk_seen_add(&x->seen, id));
+}
+
+static int
+tessera_bk_dfetch(void *ctx, const tessera_hash_t id, const uint8_t **sealed,
+    size_t *len)
+{
+	struct tessera_bk_dctx *x = ctx;
+	int r;
+
+	if (x->unit != NULL) {
+		zfree(x->unit, M_TESSERA);
+		x->unit = NULL;
+	}
+	r = tessera_fs_fetch_group_blob(x->j->dst, NULL, x->j->group, id, 1,
+	    &x->unit, &x->len);
+	if (r != 0)
+		return (r == ENOENT ? TESSERA_ENOENT : TESSERA_EIO);
+	*sealed = x->unit;
+	*len = x->len;
+	return (TESSERA_OK);
+}
+
+/* The disk's GC root list (inode 1's), parsed, or NULL for none. *bytes
+ * holds the parser's bytes. */
+static int
+tessera_bk_roots_read(struct tessera_mount *t, tessera_inode_record_t *rec,
+    int *have, tessera_manifest_parser_t **p, uint8_t **bytes)
+{
+	uint32_t len = 0;
+	int r;
+
+	*p = NULL;
+	*bytes = NULL;
+	*have = 0;
+	r = tessera_fs_inode_get(t, TESSERA_INODE_GC_ROOT_ANCHOR, rec);
+	if (r == TESSERA_ENOENT)
+		return (0);
+	if (r != TESSERA_OK)
+		return (EIO);
+	*have = 1;
+	if (tessera_hash_is_null(rec->manifest_hash))
+		return (0);
+	r = tessera_fs_fetch_blob_ex(t, NULL, rec->manifest_hash, NULL, 0,
+	    bytes, &len);
+	if (r != 0)
+		return (r);
+	*p = tessera_manifest_parse(*bytes, len);
+	if (*p == NULL || tessera_manifest_parser_kind(*p) !=
+	    TESSERA_MFT_GC_ROOT_LIST)
+		return (EINTEGRITY);
+	return (0);
+}
+
+static void
+tessera_bk_roots_done(tessera_manifest_parser_t *p, uint8_t *bytes)
+{
+	if (p != NULL)
+		tessera_manifest_parser_free(p);
+	if (bytes != NULL)
+		free(bytes, M_TESSERA);
+}
+
+/* The disk's newest version of the group (0: none). */
+static int
+tessera_bk_newest(struct tessera_mount *t, uint64_t group, uint64_t *gen)
+{
+	tessera_inode_record_t rec;
+	tessera_manifest_parser_t *p;
+	tessera_version_root_t v;
+	uint8_t *bytes;
+	uint32_t n = 0;
+	int have, rc;
+
+	*gen = 0;
+	rc = tessera_bk_roots_read(t, &rec, &have, &p, &bytes);
+	if (rc == 0 && p != NULL &&
+	    (rc = tessera_bk_errno(tessera_version_roots(p, group, &v, 1,
+	    &n))) == 0 && n > 0)
+		*gen = v.generation;
+	tessera_bk_roots_done(p, bytes);
+	return (rc);
+}
+
+/*
+ * Edit the disk's GC root list: add `add` (NULL: none) and drop the root
+ * named drop (NULL: none), or every version of drop_group (nonzero), write
+ * inode 1 and commit. *out_gen gets the
+ * commit's generation. Caller holds tessera_bk_roots_sx.
+ */
+static int
+tessera_bk_roots_edit(struct tessera_mount *t, const tessera_gc_root_t *add,
+    const char *drop, size_t drop_len, uint64_t drop_group, uint64_t *out_gen)
+{
+	struct tessera_fs_wctx wv;
+	tessera_inode_record_t rec;
+	tessera_manifest_parser_t *p;
+	tessera_manifest_builder_t *b;
+	tessera_hash_t h;
+	uint8_t *bytes, *nb = NULL, reg[TESSERA_REGISTRY_ENTRY_SIZE_SEALED];
+	uint8_t pack_id[16];
+	size_t nlen = 0;
+	int have, rc;
+	struct timespec ts;
+
+	sx_assert(&tessera_bk_roots_sx, SA_XLOCKED);
+	tessera_fs_wctx_vol(t, &wv);
+	rc = tessera_bk_roots_read(t, &rec, &have, &p, &bytes);
+	if (rc != 0)
+		goto out;
+	b = tessera_fs_mft_begin(t, &wv, TESSERA_MFT_GC_ROOT_LIST);
+	if (b == NULL) {
+		rc = ENOMEM;
+		goto out;
+	}
+	if (drop_group != 0) {
+		uint32_t nd = 0;
+		rc = tessera_gc_roots_drop_group(p, drop_group, b, &nd);
+		if (rc == TESSERA_OK && nd == 0)
+			rc = TESSERA_ENOENT;
+	} else
+		rc = tessera_gc_roots_edit(p, add, drop, drop_len, b);
+	if (rc == TESSERA_OK) {
+		(void)tessera_manifest_finalize(b, NULL, 0, &nlen, h);
+		nb = malloc(nlen, M_TESSERA, M_WAITOK);
+		rc = tessera_manifest_finalize(b, nb, nlen, &nlen, h);
+	}
+	tessera_manifest_free(b);
+	if (rc != TESSERA_OK) {
+		rc = rc == TESSERA_EEXIST ? EEXIST : rc == TESSERA_ENOENT ?
+		    ENOENT : rc == TESSERA_ETOOBIG ? ENOSPC : EINTEGRITY;
+		goto out;
+	}
+	memcpy(pack_id, h, 16);
+	if (tessera_fs_registry_get_stable(t, pack_id, reg, h) != TESSERA_OK &&
+	    (rc = tessera_fs_publish_manifest_to_disk(t, &wv, nb, nlen, h,
+	    0)) != 0)
+		goto out;
+	vfs_timestamp(&ts);
+	if (!have) {
+		memset(&rec, 0, sizeof(rec));
+		rec.inode_no = TESSERA_INODE_GC_ROOT_ANCHOR;
+		rec.mode = S_IFREG | 0600;
+		rec.nlink = 1;
+		rec.btime_ns = (uint64_t)ts.tv_sec * 1000000000ull +
+		    (uint64_t)ts.tv_nsec;
+	}
+	rec.gen++;
+	rec.size = nlen;
+	memcpy(rec.manifest_hash, h, sizeof(rec.manifest_hash));
+	rec.mtime_ns = rec.ctime_ns = (uint64_t)ts.tv_sec * 1000000000ull +
+	    (uint64_t)ts.tv_nsec;
+	if (tessera_fs_inode_put(t, TESSERA_INODE_GC_ROOT_ANCHOR, &rec) !=
+	    TESSERA_OK) {
+		rc = EIO;
+		goto out;
+	}
+	tessera_fs_mark_dirty(t);
+	rc = tessera_fs_flush(t);
+	*out_gen = t->sb.generation;
+out:
+	tessera_fs_wctx_done(&wv);
+	if (nb != NULL)
+		free(nb, M_TESSERA);
+	tessera_bk_roots_done(p, bytes);
+	return (rc);
+}
+
+/* GROUP_ERASE on a backup disk: drop the group's versions, committed. */
+static int
+tessera_bk_erase_versions(struct tessera_mount *t, uint64_t group)
+{
+	uint64_t cgen;
+	int rc;
+
+	sx_xlock(&tessera_bk_roots_sx);
+	rc = tessera_bk_roots_edit(t, NULL, NULL, 0, group, &cgen);
+	sx_xunlock(&tessera_bk_roots_sx);
+	return (rc == ENOENT ? 0 : rc);
+}
+
+/*
+ * The disk's record of the group's domain (root 0: it has no tree there),
+ * for the ids of its versions: made at the first copy, under the group's
+ * MAC, with a fresh id of the disk's. A copy whose domain has another salt
+ * or dedup policy than the kept one is refused (its ids wouldn't match).
+ */
+static int
+tessera_bk_domain_keep(struct tessera_bk_job *j)
+{
+	struct tessera_mount *t = j->dst;
+	struct tessera_fs_group *g;
+	tessera_quota_domain_t *q = NULL;
+	int rc = 0;
+
+	tessera_fs_flush_gate_enter(t);
+	for (uint32_t i = 0; i < t->quota_ndomains; i++)
+		if (t->quota_domains[i].key_group == j->group &&
+		    t->quota_domains[i].root_inode_no == 0) {
+			q = &t->quota_domains[i];
+			break;
+		}
+	if (q != NULL) {
+		if (q->dedup_policy != j->d.dedup_policy ||
+		    timingsafe_bcmp(q->domain_salt, j->d.domain_salt, 32) != 0)
+			rc = EINVAL;
+		goto out;
+	}
+	if (t->quota_ndomains >= TESSERA_QUOTA_MAX_DOMAINS) {
+		rc = ENOSPC;
+		goto out;
+	}
+	q = &t->quota_domains[t->quota_ndomains];
+	tessera_quota_domain_init(q, tessera_fs_quota_alloc_id(t), 0, 0);
+	q->dedup_policy = j->d.dedup_policy;
+	memcpy(q->domain_salt, j->d.domain_salt, 32);
+	sx_xlock(&t->groups_sx);
+	tessera_fs_groups_refresh(t);
+	g = tessera_fs_group_find(t, j->group);
+	if (g == NULL || g->bad || g->keys == NULL ||
+	    tessera_domain_seal_group(g->keys, q) != TESSERA_OK)
+		rc = EACCES;
+	sx_xunlock(&t->groups_sx);
+	if (rc == 0) {
+		t->quota_ndomains++;
+		t->quota_dirty = 1;
+		tessera_fs_mark_dirty(t);
+	} else
+		explicit_bzero(q, sizeof(*q));
+out:
+	tessera_fs_flush_gate_exit(t);
+	return (rc);
+}
+
+/* Step 1: the checks, the snapshot and its hold, the protection. */
+static int
+tessera_bk_begin(struct tessera_bk_job *j)
+{
+	struct tessera_mount *s = j->src, *t = j->dst;
+	struct tessera_fs_group *sg, *tg;
+	tessera_quota_domain_t *qd;
+	tessera_snapshot_record_t srec;
+	uint8_t ku[16], sk[8];
+	uint64_t newest;
+	int rc;
+
+	if ((s->sb.feature_flags & TESSERA_FEATURE_BACKUP) != 0 ||
+	    (t->sb.feature_flags & TESSERA_FEATURE_BACKUP) == 0 ||
+	    s->sb.hash_alg != t->sb.hash_alg || s == t)
+		return (EINVAL);
+	qd = tessera_quota_find(s, j->domain);
+	if (qd == NULL || qd->key_group == 0 || qd->root_inode_no == 0)
+		return (EPERM);            /* a system or plain domain */
+	rc = tessera_fs_wctx_domain(s, j->domain, &j->sw);
+	if (rc != 0)
+		return (rc == EINTEGRITY ? EINTEGRITY : EACCES);
+	j->group = j->sw.group;
+	j->d = *qd;
+	/* The disk must have adopted this group, from this key's uuid. */
+	sx_xlock(&s->groups_sx);
+	sg = tessera_fs_group_find(s, j->group);
+	if (sg != NULL)
+		tessera_key_group_key_uuid(&sg->rec, s->sb.volume_uuid, ku);
+	sx_xunlock(&s->groups_sx);
+	if (sg == NULL)
+		return (EPERM);
+	sx_xlock(&t->groups_sx);
+	tg = tessera_fs_group_find(t, j->group);
+	rc = (tg == NULL || timingsafe_bcmp(tg->rec.key_uuid, ku, 16) != 0 ||
+	    tg->rec.suite != sg->rec.suite) ? EPERM : 0;
+	sx_xunlock(&t->groups_sx);
+	if (rc != 0)
+		return (rc);
+	rc = tessera_fs_wctx_group(t, j->group, &j->dw);
+	if (rc != 0)
+		return (rc == EINTEGRITY ? EINTEGRITY : EACCES);
+	if ((rc = tessera_bk_domain_keep(j)) != 0)
+		return (rc);
+
+	/* Protect the group on the disk before any HAVE (§12.3). Under the
+	 * gate, so no gated GC pass straddles the start. */
+	tessera_fs_flush_gate_enter(t);
+	mtx_lock(&t->flush_mtx);
+	/* The group's own idle slot first (it keeps its until_gen: the
+	 * protection only grows), else a free one. */
+	for (int i = 0; i < (int)TESSERA_BACKUP_SESSIONS; i++)
+		if (t->bk_recv[i].group == j->group && !t->bk_recv[i].active)
+			j->recv = i;
+	for (int i = 0; j->recv < 0 && i < (int)TESSERA_BACKUP_SESSIONS; i++)
+		if (t->bk_recv[i].group == 0) {
+			t->bk_recv[i].group = j->group;
+			t->bk_recv[i].until_gen = 0;
+			j->recv = i;
+		}
+	if (j->recv >= 0)
+		t->bk_recv[j->recv].active = 1;
+	mtx_unlock(&t->flush_mtx);
+	tessera_fs_flush_gate_exit(t);
+	if (j->recv < 0)
+		return (EBUSY);
+
+	/* Commit the source and hold that commit's snapshot. */
+	if ((rc = tessera_fs_flush(s)) != 0)
+		return (rc);
+	tessera_fs_flush_gate_enter(s);
+	j->gen = s->sb.generation;
+	for (int i = 0; i < 8; i++)
+		sk[i] = (uint8_t)(j->gen >> ((7 - i) * 8));
+	rc = s->snapshots_tree == NULL ||
+	    tessera_btree_get(s->snapshots_tree, sk, &srec) != TESSERA_OK ||
+	    srec.inode_root == 0 ? EOPNOTSUPP : 0;
+	if (rc == 0) {
+		mtx_lock(&s->flush_mtx);
+		for (int i = 0; i < (int)TESSERA_BACKUP_SESSIONS; i++)
+			if (s->bk_hold[i].gen == 0) {
+				s->bk_hold[i].gen = j->gen;
+				s->bk_hold[i].broken = 0;
+				j->hold = i;
+				break;
+			}
+		mtx_unlock(&s->flush_mtx);
+		if (j->hold < 0)
+			rc = EBUSY;
+	}
+	tessera_fs_flush_gate_exit(s);
+	if (rc != 0)
+		return (rc);
+	j->stree = tessera_fs_tree_open(s, srec.inode_root, 0, 4,
+	    TESSERA_INODE_RECORD_SIZE);
+	if (j->stree == NULL)
+		return (EIO);
+	/* Generation: newer than the disk's newest of the group. */
+	sx_xlock(&tessera_bk_roots_sx);
+	rc = tessera_bk_newest(t, j->group, &newest);
+	sx_xunlock(&tessera_bk_roots_sx);
+	if (rc == 0 && j->gen <= newest)
+		rc = EALREADY;
+	return (rc);
+}
+
+/* Steps 2-4. */
+static int
+tessera_bk_run(struct tessera_bk_job *j)
+{
+	tessera_ss_walk_t w;
+	struct tessera_bk_dctx x;
+	tessera_version_t v;
+	tessera_gc_root_t root;
+	char name[TESSERA_VERSION_NAME_LEN];
+	uint64_t newest, cgen = 0;
+	int rc;
+
+	if ((rc = tessera_bk_begin(j)) != 0)
+		return (rc);
+	j->recs = malloc(TESSERA_INODE_CHUNK_MAX * sizeof(*j->recs),
+	    M_TESSERA, M_WAITOK);
+	j->pt = malloc(TESSERA_SS_MAX_PLAIN, M_TESSERA, M_WAITOK);
+	j->pbids = malloc(TESSERA_BK_PACK_BLOBS * sizeof(*j->pbids),
+	    M_TESSERA, M_WAITOK);
+	if ((rc = tessera_bk_make_set(j)) != 0)
+		return (rc);
+
+	for (;;) {
+		/* Step 3: the closure, over the source. */
+		memset(&w, 0, sizeof(w));
+		w.g = j->sw.gk;
+		w.d = &j->d;
+		w.hash_alg = j->src->sb.hash_alg;
+		w.fetch = tessera_bk_fetch;
+		w.visit = tessera_bk_visit;
+		w.ctx = j;
+		w.max_nodes = (uint32_t)MAX(tessera_bk_max_nodes, 1);
+		tessera_bk_seen_free(&j->seen);
+		j->seen.limit = w.max_nodes;
+		j->nextch = 0;
+		j->have_unit = 0;
+		j->why = 0;
+		rc = tessera_ss_walk(&w, j->set, NULL);
+		if (rc != TESSERA_OK)
+			return (j->why != 0 ? j->why : tessera_bk_errno(rc));
+		if ((rc = tessera_bk_pack_write(j)) != 0 ||
+		    (rc = tessera_fs_flush(j->dst)) != 0)
+			return (rc);
+
+		/* Step 4: the version as the disk alone holds it. */
+		memset(&x, 0, sizeof(x));
+		x.j = j;
+		x.seen.limit = w.max_nodes;
+		w.fetch = tessera_bk_dfetch;
+		w.visit = tessera_bk_dvisit;
+		w.g = j->dw.gk;
+		w.ctx = &x;
+		memset(&v, 0, sizeof(v));
+		j->why = 0;
+		rc = tessera_version_load(&w, j->set, &v);
+		tessera_version_free(&v);
+		tessera_bk_seen_free(&x.seen);
+		if (x.unit != NULL)
+			zfree(x.unit, M_TESSERA);
+		if (rc == TESSERA_ENOENT && j->why == 0 && !j->full) {
+			/* A held blob without its closure (a failed copy's
+			 * leftover): once more, walking into held blobs. */
+			printf("tessera_fs: backup copy of group %ju: the disk "
+			    "lacks part of the version; copying again in "
+			    "full\n", (uintmax_t)j->group);
+			j->full = 1;
+			continue;
+		}
+		if (rc != TESSERA_OK)
+			return (j->why != 0 ? j->why : tessera_bk_errno(rc));
+		break;
+	}
+
+	tessera_version_name(j->group, j->gen, name);
+	memset(&root, 0, sizeof(root));
+	root.name = name;
+	root.name_len = TESSERA_VERSION_NAME_LEN;
+	root.flags = TESSERA_GC_ROOT_VERSION;
+	memcpy(root.pinned_hash, j->set, sizeof(root.pinned_hash));
+	root.created_at_ns = (uint64_t)time_second * 1000000000ull;
+	sx_xlock(&tessera_bk_roots_sx);
+	/* Again under the lock: another copy may have recorded a newer one. */
+	rc = tessera_bk_newest(j->dst, j->group, &newest);
+	if (rc == 0 && j->gen <= newest)
+		rc = EALREADY;
+	if (rc == 0)
+		rc = tessera_bk_roots_edit(j->dst, &root, NULL, 0, 0, &cgen);
+	sx_xunlock(&tessera_bk_roots_sx);
+	if (rc == 0) {
+		/* GC keeps the group's packs until a pass froze roots that
+		 * include this commit. */
+		mtx_lock(&j->dst->flush_mtx);
+		if (cgen > j->dst->bk_recv[j->recv].until_gen)
+			j->dst->bk_recv[j->recv].until_gen = cgen;
+		mtx_unlock(&j->dst->flush_mtx);
+		printf("tessera_fs: backup version %s recorded (%ju blobs "
+		    "copied)\n", name, (uintmax_t)j->blobs);
+	}
+	return (rc);
+}
+
+/* Free what the worker holds; the mounts stay busied by the caller. */
+static void
+tessera_bk_job_release(struct tessera_bk_job *j)
+{
+	if (j->pb != NULL)
+		tessera_pack_free(j->pb);
+	j->pb = NULL;
+	if (j->stree != NULL)
+		tessera_btree_close(j->stree);
+	j->stree = NULL;
+	if (j->hold >= 0) {
+		mtx_lock(&j->src->flush_mtx);
+		j->src->bk_hold[j->hold].gen = 0;
+		j->src->bk_hold[j->hold].broken = 0;
+		mtx_unlock(&j->src->flush_mtx);
+		j->hold = -1;
+	}
+	if (j->recv >= 0) {
+		/* Kept while a pass may predate the version's commit; a
+		 * failed copy's packs are named by nothing, so the slot goes
+		 * at once and they go at the next GC. */
+		mtx_lock(&j->dst->flush_mtx);
+		j->dst->bk_recv[j->recv].active = 0;
+		if (j->dst->bk_recv[j->recv].until_gen == 0)
+			j->dst->bk_recv[j->recv].group = 0;
+		mtx_unlock(&j->dst->flush_mtx);
+		j->recv = -1;
+	}
+	tessera_fs_wctx_done(&j->sw);
+	tessera_fs_wctx_done(&j->dw);
+	tessera_bk_seen_free(&j->seen);
+	if (j->ch != NULL)
+		free(j->ch, M_TESSERA);
+	j->ch = NULL;
+	if (j->setu != NULL)
+		zfree(j->setu, M_TESSERA);
+	j->setu = NULL;
+	if (j->unit != NULL)
+		zfree(j->unit, M_TESSERA);
+	j->unit = NULL;
+	if (j->recs != NULL)
+		zfree(j->recs, M_TESSERA);
+	j->recs = NULL;
+	if (j->pt != NULL)
+		zfree(j->pt, M_TESSERA);
+	j->pt = NULL;
+	if (j->pbids != NULL)
+		free(j->pbids, M_TESSERA);
+	j->pbids = NULL;
+	explicit_bzero(&j->d, sizeof(j->d));
+}
+
+static void
+tessera_bk_worker(void *arg)
+{
+	struct tessera_bk_job *j = arg;
+	int rc;
+
+	j->hold = j->recv = -1;
+	j->smp = tessera_bk_mount(j->src_uuid);
+	j->dmp = j->smp != NULL ? tessera_bk_mount(j->dst_uuid) : NULL;
+	if (j->smp == NULL || j->dmp == NULL || j->smp == j->dmp)
+		rc = j->smp == j->dmp && j->smp != NULL ? EINVAL : ENOENT;
+	else {
+		j->src = VFSTOTESSERA(j->smp);
+		j->dst = VFSTOTESSERA(j->dmp);
+		rc = tessera_bk_run(j);
+		tessera_bk_job_release(j);
+	}
+	if (j->dmp != NULL)
+		vfs_unbusy(j->dmp);
+	if (j->smp != NULL)
+		vfs_unbusy(j->smp);
+	j->smp = j->dmp = NULL;
+	j->src = j->dst = NULL;
+	mtx_lock(&tessera_bk_mtx);
+	j->result = rc;
+	j->running = 0;
+	wakeup(j);
+	mtx_unlock(&tessera_bk_mtx);
+	kthread_exit();
+}
+
 static void
 tessera_bk_session_free(void *arg)
 {
 	struct tessera_bk_session *s = arg;
+	struct tessera_bk_job *j;
 
 	mtx_lock(&tessera_bk_mtx);
+	/* A closed descriptor stops its copy and waits for the worker, so
+	 * nothing it held outlives the session. */
+	if ((j = s->job) != NULL) {
+		j->cancel = 1;
+		while (j->running)
+			(void)msleep(j, &tessera_bk_mtx, 0, "tessbkx", 0);
+		s->job = NULL;
+	}
 	LIST_REMOVE(s, link);
 	tessera_bk_nsessions--;
 	mtx_unlock(&tessera_bk_mtx);
+	if (j != NULL)
+		zfree(j, M_TESSERA);
 	zfree(s, M_TESSERA);
+}
+
+/* A backup disk by uuid, busied, its group's key loaded when need_key. */
+static int
+tessera_bk_disk(const uint8_t uuid[16], uint64_t group, int need_key,
+    struct mount **mpp)
+{
+	struct tessera_fs_wctx w;
+	struct mount *mp;
+	int rc = 0;
+
+	*mpp = NULL;
+	if (group == 0 || group > TESSERA_KEY_GROUP_ID_MAX)
+		return (EINVAL);
+	if ((mp = tessera_bk_mount(uuid)) == NULL)
+		return (ENOENT);
+	if ((VFSTOTESSERA(mp)->sb.feature_flags & TESSERA_FEATURE_BACKUP) == 0)
+		rc = EINVAL;
+	else if (need_key) {
+		rc = tessera_fs_wctx_group(VFSTOTESSERA(mp), group, &w);
+		tessera_fs_wctx_done(&w);
+		if (rc != 0)
+			rc = rc == EINTEGRITY ? EINTEGRITY : EACCES;
+	}
+	if (rc != 0) {
+		vfs_unbusy(mp);
+		return (rc);
+	}
+	*mpp = mp;
+	return (0);
+}
+
+/* BK_LIST: a group's versions on a disk, newest first. Needs no key: the
+ * list and its names are the volume's, outside the group. */
+static int
+tessera_bk_list_ioctl(struct tessera_bk_list *a)
+{
+	struct mount *mp;
+	tessera_inode_record_t rec;
+	tessera_manifest_parser_t *p;
+	tessera_version_root_t *v = NULL;
+	struct tessera_bk_version *o = NULL;
+	uint8_t *bytes;
+	uint32_t n = 0, k;
+	int have, rc;
+
+	if (a->cap > 4096 || (a->cap > 0 && a->out == NULL))
+		return (EINVAL);
+	if ((rc = tessera_bk_disk(a->vol_uuid, a->group, 0, &mp)) != 0)
+		return (rc);
+	if (a->cap > 0)
+		v = malloc((size_t)a->cap * sizeof(*v), M_TESSERA,
+		    M_WAITOK | M_ZERO);
+	sx_xlock(&tessera_bk_roots_sx);
+	rc = tessera_bk_roots_read(VFSTOTESSERA(mp), &rec, &have, &p, &bytes);
+	if (rc == 0)
+		rc = tessera_bk_errno(tessera_version_roots(p, a->group, v,
+		    a->cap, &n));
+	tessera_bk_roots_done(p, bytes);
+	sx_xunlock(&tessera_bk_roots_sx);
+	vfs_unbusy(mp);
+	k = MIN(n, a->cap);
+	if (rc == 0 && k > 0) {
+		o = malloc((size_t)k * sizeof(*o), M_TESSERA, M_WAITOK | M_ZERO);
+		for (uint32_t i = 0; i < k; i++) {
+			o[i].generation = v[i].generation;
+			o[i].time_ns = v[i].created_at_ns;
+			memcpy(o[i].set, v[i].set, sizeof(o[i].set));
+		}
+		rc = copyout(o, a->out, (size_t)k * sizeof(*o));
+		free(o, M_TESSERA);
+	}
+	if (v != NULL)
+		free(v, M_TESSERA);
+	if (rc == 0)
+		a->n = n;
+	return (rc);
+}
+
+/* BK_RETIRE: drop a version's root. Only while the group's key is loaded,
+ * so GC can then free what no other version holds (B1-L1), and never the
+ * group's newest version (EBUSY). */
+static int
+tessera_bk_retire_ioctl(struct tessera_bk_retire *a)
+{
+	struct mount *mp;
+	tessera_inode_record_t rec;
+	tessera_manifest_parser_t *p;
+	tessera_version_root_t v;
+	char name[TESSERA_VERSION_NAME_LEN];
+	uint8_t *bytes;
+	uint64_t cgen = 0;
+	uint32_t n = 0;
+	int have, rc;
+
+	if (a->generation == 0)
+		return (EINVAL);
+	if ((rc = tessera_bk_disk(a->vol_uuid, a->group, 1, &mp)) != 0)
+		return (rc);
+	sx_xlock(&tessera_bk_roots_sx);
+	rc = tessera_bk_roots_read(VFSTOTESSERA(mp), &rec, &have, &p, &bytes);
+	if (rc == 0)
+		rc = tessera_bk_errno(tessera_version_roots(p, a->group, &v, 1,
+		    &n));
+	tessera_bk_roots_done(p, bytes);
+	if (rc == 0 && n > 0 && v.generation == a->generation)
+		rc = EBUSY;
+	if (rc == 0) {
+		tessera_version_name(a->group, a->generation, name);
+		rc = tessera_bk_roots_edit(VFSTOTESSERA(mp), NULL, name,
+		    sizeof(name), 0, &cgen);
+	}
+	sx_xunlock(&tessera_bk_roots_sx);
+	vfs_unbusy(mp);
+	if (rc == 0)
+		printf("tessera_fs: backup version %.*s retired\n",
+		    (int)sizeof(name), name);
+	return (rc);
+}
+
+/* BK_COPY: start the session's copy, or wait for it up to a second. */
+static int
+tessera_bk_copy_ioctl(struct tessera_bk_session *s, struct tessera_bk_copy *a)
+{
+	struct tessera_bk_job *j, *nj;
+	int err;
+
+	mtx_lock(&tessera_bk_mtx);
+	if ((j = s->job) == NULL) {
+		mtx_unlock(&tessera_bk_mtx);
+		nj = malloc(sizeof(*nj), M_TESSERA, M_WAITOK | M_ZERO);
+		memcpy(nj->src_uuid, a->src_uuid, 16);
+		memcpy(nj->dst_uuid, a->dst_uuid, 16);
+		nj->domain = a->domain;
+		nj->deadline = s->opened + TESSERA_BK_LIFETIME;
+		nj->running = 1;
+		mtx_lock(&tessera_bk_mtx);
+		if (s->job != NULL) {          /* another call on this open */
+			mtx_unlock(&tessera_bk_mtx);
+			zfree(nj, M_TESSERA);
+			return (EBUSY);
+		}
+		s->job = nj;
+		mtx_unlock(&tessera_bk_mtx);
+		err = kthread_add(tessera_bk_worker, nj, NULL, NULL, 0, 0,
+		    "tessbk");
+		if (err != 0) {
+			mtx_lock(&tessera_bk_mtx);
+			s->job = NULL;
+			mtx_unlock(&tessera_bk_mtx);
+			zfree(nj, M_TESSERA);
+			return (err);
+		}
+		return (EAGAIN);
+	}
+	if (memcmp(j->src_uuid, a->src_uuid, 16) != 0 ||
+	    memcmp(j->dst_uuid, a->dst_uuid, 16) != 0 ||
+	    j->domain != a->domain) {
+		mtx_unlock(&tessera_bk_mtx);
+		return (EBUSY);
+	}
+	if (j->running)
+		(void)msleep(j, &tessera_bk_mtx, PCATCH, "tessbkw", hz);
+	if (j->running) {
+		mtx_unlock(&tessera_bk_mtx);
+		return (EAGAIN);
+	}
+	err = j->result;
+	a->generation = err == 0 ? j->gen : 0;
+	a->blobs = j->blobs;
+	a->bytes = j->bytes;
+	s->job = NULL;
+	mtx_unlock(&tessera_bk_mtx);
+	zfree(j, M_TESSERA);
+	return (err);
 }
 
 static int
@@ -38189,7 +39659,7 @@ tessera_bk_open(struct cdev *dev __unused, int oflags __unused,
 }
 
 static int
-tessera_bk_ioctl(struct cdev *dev __unused, u_long cmd, caddr_t data __unused,
+tessera_bk_ioctl(struct cdev *dev __unused, u_long cmd, caddr_t data,
     int fflag __unused, struct thread *td)
 {
 	struct tessera_bk_session *s;
@@ -38207,10 +39677,15 @@ tessera_bk_ioctl(struct cdev *dev __unused, u_long cmd, caddr_t data __unused,
 	s->used = now;
 	switch (cmd) {
 	case TESSERA_BK_COPY:
+		return (tessera_bk_copy_ioctl(s,
+		    (struct tessera_bk_copy *)data));
 	case TESSERA_BK_LIST:
+		return (tessera_bk_list_ioctl((struct tessera_bk_list *)data));
 	case TESSERA_BK_RETIRE:
+		return (tessera_bk_retire_ioctl(
+		    (struct tessera_bk_retire *)data));
 	case TESSERA_BK_RESTORE:
-		return (EOPNOTSUPP);       /* B1 steps 2 and 3 */
+		return (EOPNOTSUPP);       /* B1 step 3 */
 	default:
 		return (ENOTTY);
 	}
@@ -38230,6 +39705,7 @@ tessera_backup_init(void)
 	int error;
 
 	mtx_init(&tessera_bk_mtx, "tessera_bk", NULL, MTX_DEF);
+	sx_init(&tessera_bk_roots_sx, "tessera_bk_roots");
 	/* Registered for good: the kernel can't remove a jail parameter, and
 	 * a reload finds the same bit. */
 	tessera_bk_allow = prison_add_allow(NULL, "tessera_backup", NULL,
@@ -38258,6 +39734,7 @@ tessera_backup_fini(void)
 		destroy_dev(tessera_bk_dev);   /* waits out ioctls, closes */
 		tessera_bk_dev = NULL;
 	}
+	sx_destroy(&tessera_bk_roots_sx);
 	mtx_destroy(&tessera_bk_mtx);
 }
 

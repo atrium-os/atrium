@@ -503,3 +503,66 @@ another jail; GC with two versions as 12.4.
   (`tessera_fs_gc_note_hash`), so a blob dead at the GC snapshot is never
   answered held during a pass (G-M3); and a group erase removes that
   group's VERSION roots in the same commit.
+- Step 2c, BK_COPY, LIST and RETIRE (kmod, after the core list helpers
+  `tessera_gc_roots_edit`, `tessera_gc_roots_drop_group` and
+  `tessera_version_roots`, host-tested with planted faults). BK_COPY starts
+  one worker thread owned by the session (first call EAGAIN; later calls
+  wait up to a second; closing the descriptor cancels and waits for it, so
+  nothing it holds outlives the session, which also covers K1-L1: holds
+  live only as long as the worker, which stops at the session's hour). The
+  worker:
+  1. checks: source not a backup disk, disk is one, same hash algorithm;
+     the domain has a key group and a root (EPERM otherwise); the group's
+     key is loaded on both (EACCES; FreeBSD has no ENOKEY); the disk has a
+     group record with the source's key uuid and suite (EPERM); the disk's
+     kept domain record for the group has the same salt and dedup policy
+     (EINVAL) or is made now (fresh local id, root 0, MAC'd under the
+     group; restore and loads need its id key, and the backup volume's
+     own records never point at it).
+  2. protects the group on the disk (`bk_recv` slot, taken under the flush
+     gate): a GC pass keeps every pack of a group being copied into, and
+     after the copy until a pass froze roots at or after the commit that
+     recorded the version (`tessera_gc_scan.generation`); a pass started
+     before the slot was taken sees the copy's HAVE answers in its touch
+     filter (`tessera_fs_gc_note_hash`, G-M3).
+  3. commits the source and holds that commit's snapshot (`bk_hold`):
+     retention skips a held snapshot while the count is within
+     max_retention, as the min-age floor does; past it, or when GC retires
+     it by name, the hold is broken and the copy fails ESTALE.
+  4. refuses a generation at or below the disk's newest version of the
+     group (EALREADY), here and again under the root list's lock at the end.
+  5. reads the domain's records from the snapshot's inode tree and computes
+     each 256-record chunk's keyed id only (no whole-domain buffer); the set
+     is sealed and kept. A chunk is made again from the snapshot when the
+     walk reaches it, and must come out with the same id.
+  6. walks the closure over the source (`tessera_ss_walk`): an id the
+     disk's overlay or index places in a pack of the group (front opened,
+     index hit) is not copied; any other is read sealed from the source
+     group's packs (`tessera_fs_fetch_group_blob` raw), opened and re-ided
+     (`tessera_ss_open_blob`), and written as it was into a pack of the
+     group on the disk (up to 8 MiB / 1024 blobs a pack, pending until the
+     commit). The ids met are kept by their first 16 bytes, at most
+     `kern.tessera.backup_max_nodes` (2^21).
+  7. commits the disk and loads the version back from the disk alone
+     (`tessera_version_load` with fetches from the group's packs there).
+     If an id is missing (a held blob a failed copy left without its
+     children), the walk runs once more going into held blobs too, then
+     loads again.
+  8. records `backup/<group>/<generation>` as a VERSION root in inode 1's
+     GC_ROOT_LIST (inode 1 made on first use, S_IFREG 0600, nlink 1, uid 0),
+     commits, and stamps the protection's generation.
+  Deviation from §12.8 B1-M2: the stream format isn't used between the two
+  halves, since both are this kernel and every blob is still opened and
+  re-ided before it is kept; `tessera_ss_receive` stays for a network
+  target. Known costs: a manifest the copy writes is read twice from the
+  source (once to copy at its visit, once when the walk opens it), and an
+  incremental copy still opens every manifest of the version (the walk
+  re-checks the kind of a held one) though no unchanged data. A failed
+  copy's packs are named by no root and go at the next GC pass after its
+  slot is released. BK_LIST (no key needed) gives a group's versions
+  newest first, at most 4096; BK_RETIRE drops one root, only with the
+  group's key loaded and never the newest (EBUSY). GROUP_ERASE on a backup
+  disk first drops all of the group's VERSION roots in their own commit,
+  so no root names a group about to lose its record, and skips the kept
+  domain's missing root. Checked here with `clang -fsyntax-only` against
+  upstream FreeBSD headers; not built with make.py, loaded or run.

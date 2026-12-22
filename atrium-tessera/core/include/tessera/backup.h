@@ -16,14 +16,20 @@
 #define TESSERA_BACKUP_SESSIONS  4u      /* opens at once */
 
 /* Copy one persona's domain from a live volume to a backup disk that has
- * adopted its group (TESSERA_IOC_GROUP_ADOPT): a pinned snapshot of the
- * source sent and received in the kernel, sealed, against the disk's newest
- * version. Runs a bounded slice per call: EAGAIN means call again with the
- * same arguments; 0 means the version is recorded (generation, counts
- * filled in). EPERM: the domain has no key group, or the disk hasn't
- * adopted it; ENOKEY: the group's key isn't loaded; EINVAL: the source is a
- * backup disk or the target isn't one; EALREADY: the snapshot is no newer
- * than the disk's newest version. */
+ * adopted its group (TESSERA_IOC_GROUP_ADOPT): a held snapshot of the source
+ * copied in the kernel, sealed, against the disk's newest version
+ * (backup.md §12.9). The first call starts the copy and answers EAGAIN;
+ * later calls with the same arguments wait up to a second and answer
+ * EAGAIN while it runs (out fields are written only with 0). 0: the version
+ * is recorded (generation, blobs and bytes copied). EPERM: the domain has no
+ * key group, or the disk hasn't adopted it from this volume; EACCES: the
+ * group's key isn't loaded on either; EINVAL: the source is a backup disk,
+ * the target isn't one, or the disk keeps the group's domain with another
+ * salt; EALREADY: the snapshot is no newer than the disk's newest version;
+ * EBUSY: other arguments while a copy runs on this open, or no free slot;
+ * ESTALE: the held snapshot was retired (retention past its ceiling);
+ * ETIMEDOUT: the session's hour; E2BIG: past kern.tessera.backup_max_nodes;
+ * ENXIO: a volume is being unmounted. Closing the descriptor cancels it. */
 struct tessera_bk_copy {
 	uint8_t  src_uuid[16];
 	uint64_t domain;

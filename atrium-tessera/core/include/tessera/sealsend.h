@@ -18,6 +18,7 @@
 
 #include "tessera/format.h"
 #include "tessera/seal.h"
+#include "tessera/manifest.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -271,6 +272,33 @@ void tessera_version_name(uint64_t group, uint64_t generation,
 /* 1 when `name` is exactly such a name (group nonzero). */
 int  tessera_version_name_parse(const char *name, size_t len,
         uint64_t *group, uint64_t *generation);
+
+/* Edit a GC root list (tessera-fs.md §15.4): copy the roots of `old` (NULL:
+ * none) into `b`, an empty GC_ROOT_LIST builder, with `add` (NULL: none) in
+ * its name's place and the root named (drop, drop_len) (NULL: none) left out.
+ * TESSERA_EEXIST: add's name is taken; TESSERA_ENOENT: no root is named
+ * drop (b is then a copy, plus add); TESSERA_ETOOBIG: the list is full. */
+int  tessera_gc_roots_edit(const tessera_manifest_parser_t *old,
+         const tessera_gc_root_t *add, const char *drop, size_t drop_len,
+         tessera_manifest_builder_t *b);
+
+/* The same copy without any VERSION root of `group` (a crypto-erase of
+ * the group); *dropped counts them. */
+int  tessera_gc_roots_drop_group(const tessera_manifest_parser_t *old,
+         uint64_t group, tessera_manifest_builder_t *b, uint32_t *dropped);
+
+typedef struct {
+	uint64_t generation;
+	uint64_t created_at_ns;
+	uint8_t  set[32];        /* the version's INODE_SET id */
+} tessera_version_root_t;
+/* The VERSION roots of `group` in list `p` (NULL: none), newest first: the
+ * newest min(cap, *n) go in out, *n gets how many there are.
+ * TESSERA_ECORRUPT for a malformed root or name, or generations of one
+ * group out of order. */
+int  tessera_version_roots(const tessera_manifest_parser_t *p,
+         uint64_t group, tessera_version_root_t *out, uint32_t cap,
+         uint32_t *n);
 
 /* ── a version restored (backup.md §11.1, B1) ──────────────────────── */
 

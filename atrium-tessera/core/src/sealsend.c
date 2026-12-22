@@ -1875,3 +1875,143 @@ tessera_version_name_parse(const char *name, size_t len, uint64_t *group,
 		*generation = n;
 	return (1);
 }
+
+/* ── a backup volume's version roots (backup.md §12.3, §12.4) ──────── */
+
+static int
+groot_cmp(const char *a, size_t al, const char *b, size_t bl)
+{
+	int c = memcmp(a, b, al < bl ? al : bl);
+
+	if (c != 0)
+		return (c);
+	return (al < bl ? -1 : al > bl ? 1 : 0);
+}
+
+int
+tessera_gc_roots_edit(const tessera_manifest_parser_t *old,
+    const tessera_gc_root_t *add, const char *drop, size_t drop_len,
+    tessera_manifest_builder_t *b)
+{
+	tessera_gc_root_t e;
+	int added = (add == NULL), dropped = (drop == NULL), rc;
+
+	if (b == NULL || (drop != NULL && drop_len == 0))
+		return (TESSERA_EINVAL);
+	if (old != NULL &&
+	    tessera_manifest_parser_kind(old) != TESSERA_MFT_GC_ROOT_LIST)
+		return (TESSERA_ECORRUPT);
+	for (uint32_t i = 0; old != NULL; i++) {
+		rc = tessera_manifest_gc_root_at(old, i, &e);
+		if (rc == TESSERA_ENOENT)
+			break;
+		if (rc != TESSERA_OK)
+			return (rc);
+		if (!added) {
+			int c = groot_cmp(add->name, add->name_len, e.name,
+			    e.name_len);
+			if (c == 0)
+				return (TESSERA_EEXIST);
+			if (c < 0) {
+				if ((rc = tessera_manifest_add_gc_root(b, add)) !=
+				    TESSERA_OK)
+					return (rc);
+				added = 1;
+			}
+		}
+		if (!dropped && groot_cmp(drop, drop_len, e.name,
+		    e.name_len) == 0) {
+			dropped = 1;
+			continue;
+		}
+		if ((rc = tessera_manifest_add_gc_root(b, &e)) != TESSERA_OK)
+			return (rc);
+	}
+	if (!added && (rc = tessera_manifest_add_gc_root(b, add)) != TESSERA_OK)
+		return (rc);
+	return (dropped ? TESSERA_OK : TESSERA_ENOENT);
+}
+
+int
+tessera_version_roots(const tessera_manifest_parser_t *p, uint64_t group,
+    tessera_version_root_t *out, uint32_t cap, uint32_t *n)
+{
+	tessera_gc_root_t e;
+	uint64_t g, gen;
+	uint32_t total = 0, k = 0;
+	int rc;
+
+	if (n == NULL || group == 0 || (cap > 0 && out == NULL))
+		return (TESSERA_EINVAL);
+	*n = 0;
+	if (p == NULL)
+		return (TESSERA_OK);
+	if (tessera_manifest_parser_kind(p) != TESSERA_MFT_GC_ROOT_LIST)
+		return (TESSERA_ECORRUPT);
+	/* Two passes: count, then fill newest first. */
+	for (int pass = 0; pass < 2; pass++) {
+		k = 0;
+		for (uint32_t i = 0;; i++) {
+			rc = tessera_manifest_gc_root_at(p, i, &e);
+			if (rc == TESSERA_ENOENT)
+				break;
+			if (rc != TESSERA_OK)
+				return (rc);
+			if ((e.flags & TESSERA_GC_ROOT_VERSION) == 0)
+				continue;
+			if (!tessera_version_name_parse(e.name, e.name_len, &g,
+			    &gen) || gen == 0)
+				return (TESSERA_ECORRUPT);
+			if (g != group)
+				continue;
+			/* tessera_manifest_gc_root_at refuses a list out of
+			 * name order, and fixed-width hex names order one
+			 * group's roots by generation: ascending here. */
+			if (pass == 1 && total - 1 - k < cap) {
+				tessera_version_root_t *o = &out[total - 1 - k];
+				o->generation = gen;
+				o->created_at_ns = e.created_at_ns;
+				memcpy(o->set, e.pinned_hash, 32);
+			}
+			k++;
+		}
+		total = k;
+	}
+	*n = total;
+	return (TESSERA_OK);
+}
+
+int
+tessera_gc_roots_drop_group(const tessera_manifest_parser_t *old,
+    uint64_t group, tessera_manifest_builder_t *b, uint32_t *dropped)
+{
+	tessera_gc_root_t e;
+	uint64_t g;
+	int rc;
+
+	if (b == NULL || dropped == NULL || group == 0)
+		return (TESSERA_EINVAL);
+	*dropped = 0;
+	if (old == NULL)
+		return (TESSERA_OK);
+	if (tessera_manifest_parser_kind(old) != TESSERA_MFT_GC_ROOT_LIST)
+		return (TESSERA_ECORRUPT);
+	for (uint32_t i = 0;; i++) {
+		rc = tessera_manifest_gc_root_at(old, i, &e);
+		if (rc == TESSERA_ENOENT)
+			return (TESSERA_OK);
+		if (rc != TESSERA_OK)
+			return (rc);
+		if ((e.flags & TESSERA_GC_ROOT_VERSION) != 0) {
+			if (!tessera_version_name_parse(e.name, e.name_len, &g,
+			    NULL))
+				return (TESSERA_ECORRUPT);
+			if (g == group) {
+				(*dropped)++;
+				continue;
+			}
+		}
+		if ((rc = tessera_manifest_add_gc_root(b, &e)) != TESSERA_OK)
+			return (rc);
+	}
+}
