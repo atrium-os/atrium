@@ -5821,8 +5821,13 @@ tessera_fs_groups_refresh(struct tessera_mount *tmp_)
 		if (g->keys == NULL) {
 			tessera_group_keys_t *k = malloc(sizeof(*k), M_TESSERA,
 			    M_WAITOK | M_ZERO);
+			/* A group received from another volume derives
+			 * with its origin's uuid (backup.md §11). */
+			uint8_t ku[16];
+			tessera_key_group_key_uuid(&g->rec,
+			    tmp_->sb.volume_uuid, ku);
 			int r = tessera_group_keys_init(k, g->rec.suite, gk,
-			    tmp_->sb.volume_uuid, g->rec.group_id);
+			    ku, g->rec.group_id);
 			if (r == TESSERA_OK)
 				r = tessera_key_group_verify(k, &g->rec);
 			if (r == TESSERA_OK) {

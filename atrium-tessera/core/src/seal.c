@@ -129,14 +129,64 @@ group_mac(const tessera_group_keys_t *g, const char *label,
 
 #define GROUP_REC_MAC_LEN  offsetof(tessera_key_group_t, mac)
 
+static int
+key_uuid_set(const tessera_key_group_t *rec)
+{
+	static const uint8_t zero[16];
+
+	return (!tessera_ct_eq(rec->key_uuid, zero, 16));
+}
+
+/* The record's MAC: the bytes before it, then key_uuid when it is set, so
+ * a record without one keeps the MAC it always had. */
+static int
+group_rec_mac(const tessera_group_keys_t *g, const tessera_key_group_t *rec,
+    uint8_t out[16])
+{
+	uint8_t m[GROUP_REC_MAC_LEN + 16];
+	size_t n = GROUP_REC_MAC_LEN;
+	int err;
+
+	memcpy(m, rec, GROUP_REC_MAC_LEN);
+	if (key_uuid_set(rec)) {
+		memcpy(m + n, rec->key_uuid, 16);
+		n += 16;
+	}
+	err = group_mac(g, "tessera group record", m, n, out);
+	tessera_wipe(m, sizeof(m));
+	return (err);
+}
+
 int
 tessera_key_group_reseal(const tessera_group_keys_t *g,
     tessera_key_group_t *rec)
 {
 	if (g == NULL || rec == NULL || rec->group_id != g->group_id)
 		return (TESSERA_EINVAL);
-	return (group_mac(g, "tessera group record", rec, GROUP_REC_MAC_LEN,
-	    rec->mac));
+	return (group_rec_mac(g, rec, rec->mac));
+}
+
+void
+tessera_key_group_key_uuid(const tessera_key_group_t *rec,
+    const uint8_t volume_uuid[16], uint8_t out[16])
+{
+	memcpy(out, key_uuid_set(rec) ? rec->key_uuid : volume_uuid, 16);
+}
+
+int
+tessera_key_group_set_key_uuid(const tessera_group_keys_t *g,
+    const uint8_t volume_uuid[16], tessera_key_group_t *rec)
+{
+	if (g == NULL || volume_uuid == NULL || rec == NULL ||
+	    rec->group_id != g->group_id)
+		return (TESSERA_EINVAL);
+	if (key_uuid_set(rec))
+		return (tessera_ct_eq(rec->key_uuid, g->uuid, 16) ?
+		    TESSERA_OK : TESSERA_EEXIST);
+	if (tessera_ct_eq(g->uuid, volume_uuid, 16))
+		return (TESSERA_OK);
+	memcpy(rec->key_uuid, g->uuid, 16);
+	return (tessera_key_group_reseal(g, rec));
 }
 
 int
@@ -168,7 +218,9 @@ tessera_key_group_verify(const tessera_group_keys_t *g,
 		return (TESSERA_ENOKEY);
 	if (!tessera_ct_eq(rec->check, g->check, 32))
 		return (TESSERA_ENOKEY);
-	err = group_mac(g, "tessera group record", rec, GROUP_REC_MAC_LEN, mac);
+	if (key_uuid_set(rec) && !tessera_ct_eq(rec->key_uuid, g->uuid, 16))
+		return (TESSERA_ENOKEY);
+	err = group_rec_mac(g, rec, mac);
 	if (err == TESSERA_OK && !tessera_ct_eq(mac, rec->mac, 16))
 		err = TESSERA_EAUTH;
 	return (err);

@@ -13,6 +13,10 @@
  *      the id is refused (EAUTH); K_gid[d] differs for a salted domain.
  *   4. Group and domain records share the quota tree: group keys carry the
  *      0xFF prefix, domains don't, and both round-trip.
+ *   6. key_uuid: a record without one derives with the volume's uuid and
+ *      keeps its MAC; a group received from another volume derives with
+ *      its origin's, verifies there, and a changed or stripped key_uuid
+ *      is refused.
  *   5. Keyed names: differ from the plain hash and between groups; journal
  *      names round-trip, are not in the clear, and don't open for another
  *      inode or group.
@@ -293,6 +297,48 @@ test_names(uint32_t suite)
 	tessera_group_keys_clear(&h);
 }
 
+static void
+test_key_uuid(uint32_t suite)
+{
+	static const uint8_t BACKUP[16] = { 0xd0, 0xd1, 0xd2, 0xd3 };
+	tessera_group_keys_t g, at_backup;
+	tessera_key_group_t rec, t;
+	uint8_t u[16], mac0[16];
+
+	CHECK(tessera_group_keys_init(&g, suite, GK, UUID, 7) == TESSERA_OK);
+	CHECK(tessera_key_group_make(&g, KEY_ID, suite, 3, &rec) == TESSERA_OK);
+	memcpy(mac0, rec.mac, 16);
+	tessera_key_group_key_uuid(&rec, BACKUP, u);
+	CHECK(memcmp(u, BACKUP, 16) == 0);   /* zero: the volume's own */
+	/* On its own volume nothing changes, MAC included. */
+	CHECK(tessera_key_group_set_key_uuid(&g, UUID, &rec) == TESSERA_OK);
+	CHECK(memcmp(rec.mac, mac0, 16) == 0);
+	/* Received on the backup volume: keeps the origin's uuid. */
+	CHECK(tessera_key_group_set_key_uuid(&g, BACKUP, &rec) == TESSERA_OK);
+	CHECK(memcmp(rec.key_uuid, UUID, 16) == 0);
+	tessera_key_group_key_uuid(&rec, BACKUP, u);
+	CHECK(memcmp(u, UUID, 16) == 0);
+	CHECK(tessera_group_keys_init(&at_backup, suite, GK, u, 7) == TESSERA_OK);
+	CHECK(tessera_key_group_verify(&at_backup, &rec) == TESSERA_OK);
+	CHECK(memcmp(at_backup.gblob.key, g.gblob.key, 32) == 0);
+	/* Immutable: naming another is refused. */
+	tessera_group_keys_clear(&at_backup);
+	CHECK(tessera_group_keys_init(&at_backup, suite, GK, BACKUP, 7) == TESSERA_OK);
+	t = rec;
+	CHECK(tessera_key_group_set_key_uuid(&at_backup, BACKUP, &t) == TESSERA_EEXIST);
+	/* Keys derived with the backup's own uuid don't fit it. */
+	CHECK(tessera_key_group_verify(&at_backup, &rec) == TESSERA_ENOKEY);
+	/* Changed or stripped without the key: refused. */
+	t = rec;
+	t.key_uuid[5] ^= 1;
+	CHECK(tessera_key_group_verify(&g, &t) != TESSERA_OK);
+	t = rec;
+	memset(t.key_uuid, 0, 16);
+	CHECK(tessera_key_group_verify(&g, &t) == TESSERA_EAUTH);
+	tessera_group_keys_clear(&g);
+	tessera_group_keys_clear(&at_backup);
+}
+
 int
 main(void)
 {
@@ -308,6 +354,7 @@ main(void)
 		test_domains(suites[i]);
 		test_shared_tree(suites[i]);
 		test_names(suites[i]);
+		test_key_uuid(suites[i]);
 	}
 	if (failures > 0) {
 		fprintf(stderr, "%d failure(s)\n", failures);
