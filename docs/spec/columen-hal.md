@@ -814,6 +814,7 @@ written, Q-5 and Q-13 accepted for this step).** Sources: Linux's
 | Q-28 | QEMU's translator clears a processor's memory type ranges when it resets it by `INIT` (`target/i386/cpu.c`: the ranges are outside what `do_cpu_init` keeps). A processor keeps them, and KVM does. Found by the first start under the emulator: both started processors were unlike the boot processor in the default type. | Q-23's giving covers it. Every smoke boot therefore runs that path, and checks that each started processor said so. | smoke |
 | Q-29 | QEMU's translator has the controller's register mode (x2APIC) from 9.0 on only; 8.2 (Ubuntu 24.04) has not. | The mode is no longer waived in a smoke build (Q-5 stands: no fallback), so the smoke boot needs QEMU 9.0 or later, says so when it meets an older one, and takes the binary from `COLUMEN_QEMU`. | smoke |
 | Q-30 | Between the first instruction of a started processor and its own tables in the kernel, a non-maskable interrupt has no handler: the machine resets. FreeBSD and Linux have the same window. | Accepted (review of 1572c7c), and kept short: the start code loads no interrupt table at all, and the first thing the processor does in the kernel after loading the kernel's top table is to load its own segment, task and interrupt tables (`others::arrive`). The kernel itself sends a non-maskable interrupt only to stop cores, and from part 4 on only to a core that has said it runs. What is left is a platform's own (a watchdog, a bus error). | host: the tables are loaded before any register is written |
+| Q-31 | A masked 8259 still raises the lowest line of each controller when a line goes away before it is taken (the spurious IRQ 7 and 15), at whatever vectors the firmware left: from 8 on if it never set the controllers up, which are the processor's exceptions. | `columen_hal::legacy::quiet`: both controllers are set up in full with vectors 0x20 to 0x2f and then masked; 0x27 and 0x2f are passed over with nothing told to either controller, where a core waits and while a program runs; any other of their vectors is a stop (C-H4-15). A machine with no such controller (the firmware's table can say so) ignores the writes. | Host tests against a model of the controller's set-up words; the two vectors in the trap and call tests. Not seen in the emulator. |
 
 **A gate for later:** no claim about bare metal beyond the machines a
 step was run on before the errata table of Q-13 exists.
@@ -2472,6 +2473,50 @@ C-H-3); C-H4-10 and C-H4-1, with the test thread on a second core.
 - **Numbers.** 588 tests; smoke 100 checks; unsafe lines: architecture 77
   (the read of the interrupt table's address). Planted faults: 15, 14 found at
   once, one (a plain store for a core's bit) after a test was added.
+
+### 10v. As built (H4, part 4, third batch: a thread on a second core, 2026-12-22)
+
+- **A thread given to another core** (H4-7, a test image's only).
+  `columen_kernel::given`: `named` looks the thread's slot up within the call, as
+  the caller reaches it; `give` writes its first registers, resumes it and makes
+  a note (the object and the stamp it was made with), all through the kernel's
+  own calls with the rights those need; `take` has a core that runs nothing
+  dispatch it, if it is still that thread and can run. The image keeps one note
+  per core in the shared state, written with the lock by the core whose program
+  made the test trap (`columen_abi::test_image::RUN_ON`, begins only inside the
+  program's own code), which then sends the asking interrupt. The note slots
+  start empty. The image script refuses the trap's number in a kernel to run.
+- **What a core runs when it leaves** (C-H4-1, closed). After every entry from a
+  program the core leaves for the thread the kernel says it runs
+  (`Kernel::thread_on`), not for the one it came from; if it runs none it never
+  goes back: the core the first program began on ends the run, any other waits.
+  A core's own values (the base its call entry exchanges, its stack for calls)
+  are taken by its number, not the boot core's.
+- **The test.** The program makes a thread and a scheduling context by calls,
+  and has core 1 run a loop that counts in a word of the program's. The count
+  moves; `Thread.Suspend` from core 0 waits for core 1, which answers from the
+  interrupt, runs nothing and says that it waits; the count stands. Given
+  again, it counts again. Host test of the same with two machines on one
+  memory. Planted in the image (a core goes back to a program though it runs
+  nothing): the machine stops with the program's fault.
+- **Started cores and the lock** (the review's point on 91f1795). A started core
+  halts until it is first asked and takes the lock only then, so the boot core
+  may hold the lock for as long as the first cell takes to build.
+- **The old interrupt controllers** (C-H4-15, closed): quirk Q-31.
+- **The interrupt table's limit** is compared with the base where an entry asks
+  whether the kernel's own tables are loaded.
+- **Measured.** A test image says the longest one entry from its program held
+  the kernel's lock, in counts of the time counter; the number that matters is
+  the one of a run under a hypervisor on the processor, not the emulator's.
+  The stacks: at most 1120 of 8192 bytes on each interrupt stack, 6664 of 16384
+  on the call stack with a fault of the kernel's own inside an entry.
+- **Not built:** a smoke boot of a core that gives up waiting for the lock
+  (`Stuck`); the host tests of the lock cover the words, no image shows them.
+- **Numbers.** 592 tests; smoke 106 checks; unsafe lines: the first program 12
+  (one names the type of the counting code's address). Planted faults: 13 on
+  the host, 12 found; the one not found (a note taken for a thread whose
+  capabilities are gone) is refused a second time by `dispatch`. One in the
+  emulator, found.
 
 ## 11. How it is checked
 

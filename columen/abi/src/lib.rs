@@ -975,6 +975,16 @@ pub mod test_image {
     /// address of a page fault in the third
     /// ([`crate::x86_64::FAULT`]).
     pub const EXPECT: u64 = 0x7e57_0002;
+    /// Have another core run a thread: the thread in the capability
+    /// register is given its first registers (where it begins in the
+    /// second message word, its stack in the third, everything else
+    /// as a new thread has it), is resumed, and the core in the first
+    /// message word runs it when it next runs nothing. There is no
+    /// answer: a thread or a core that cannot be had stops the
+    /// machine, said. Until there is a scheduler this is the only way
+    /// a program runs code on a second core, and a kernel to run has
+    /// none.
+    pub const RUN_ON: u64 = 0x7e57_0003;
     /// The code of a trap made outside the trap page.
     pub const OUTSIDE: u64 = 0x100;
     /// The code of a trap whose number is none.

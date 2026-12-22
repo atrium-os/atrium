@@ -16,6 +16,7 @@ use columen_arch_x86_64::entry::Entered;
 use columen_arch_x86_64::lock::{Guard, Locked, Stop};
 use columen_arch_x86_64::start;
 use columen_arch_x86_64::{Core, Direct, Io};
+use columen_core::Header;
 use columen_hal::alike::Likeness;
 use columen_hal::apic;
 use columen_hal::descriptors::{vector, Early, Frame};
@@ -23,11 +24,14 @@ use columen_hal::features::control::Registers;
 use columen_hal::lock::{Lost, Patience};
 use columen_hal::registers;
 use columen_hal::stopping::{Step, Stopping};
+#[cfg(feature = "test")]
 use columen_hal::uart::Ports;
 use columen_hal::uart::{Log, Serial, COM1};
 use columen_hal::x86_64::{Cpu, Setup};
 use columen_kernel::call::{self, Went};
 use columen_kernel::first::{self, Cell};
+#[cfg(feature = "test")]
+use columen_kernel::given;
 use columen_kernel::others::{self, Expect};
 use columen_kernel::trap::{self, trap, Entry, Places, Told, Trapped};
 use columen_kernel::{Booted, Facts, Platform};
@@ -159,6 +163,10 @@ struct Shared {
     /// How often each core found records to answer when it looked,
     /// for a test image to say.
     answered: [u32; 64],
+    /// For each core, a thread it is to run when it next runs
+    /// nothing: what a test image has in place of a scheduler.
+    #[cfg(feature = "test")]
+    notes: [Option<given::Note>; 64],
 }
 
 /// One core's own: its hardware, its number, and where the shared
@@ -176,10 +184,18 @@ struct Local {
     /// How many calls of this core's programs waited for other
     /// cores, for a test image to say.
     waited: u32,
+    /// The longest this core held the kernel's lock for one entry
+    /// from a program, in counts of the time counter, for a test
+    /// image to say.
+    held: u64,
     /// Where the test image's program goes on after the fault it
     /// said it would make.
     #[cfg(feature = "test")]
     expected: Option<u64>,
+    /// What the test image's program asked another core to run, by
+    /// the call being made: done when the call is.
+    #[cfg(feature = "test")]
+    asked: Option<test::Asked>,
 }
 
 /// The kernel's lock, for the core with this number. The wait is
@@ -308,9 +324,6 @@ fn said_first(serial: &mut Serial<Io>, core: Option<u32>) {
     serial.text("\n");
 }
 
-/// The legacy interrupt controller's two mask registers.
-const LEGACY_MASKS: [u16; 2] = [0x21, 0xa1];
-
 /// The boot core as it starts one other: the commands go to its own
 /// interrupt controller, and time is its time counter's.
 struct Starting<'a> {
@@ -343,12 +356,11 @@ impl apic::Starter for Starting<'_> {
 /// lock.
 fn start_others(local: &mut Local, serial: &mut Serial<Io>) {
     let facts = local.facts;
-    // Nothing comes from the legacy controller: its pin is masked
-    // at this core's controller, and every line at its own.
-    let mut io = local.hw.cpu().io();
-    for port in LEGACY_MASKS {
-        io.write(port, 0xff);
-    }
+    // Nothing comes from the old interrupt controllers: their pin
+    // is masked at this core's controller, and every line at their
+    // own, after a set-up that puts the one interrupt they can
+    // still raise where the kernel knows it.
+    columen_hal::legacy::quiet(&mut local.hw.cpu().io());
     if facts.processors <= 1 {
         return;
     }
@@ -665,8 +677,11 @@ extern "sysv64" fn arrived(handed: u64) -> ! {
                     shared: wake.shared,
                     patience: wake.patience,
                     waited: 0,
+                    held: 0,
                     #[cfg(feature = "test")]
                     expected: None,
+                    #[cfg(feature = "test")]
+                    asked: None,
                 },
             )
         }
@@ -715,6 +730,13 @@ extern "sysv64" fn arrived(handed: u64) -> ! {
         }
     }
     wake.said.store(said::RUNS, Ordering::Release);
+    // Nothing has been asked of this core yet, and the boot core
+    // may hold the lock for long while it builds the first cell: so
+    // the core halts until it is asked, and takes the lock only then
+    // (the review's point on 91f1795). A smoke image whose first
+    // started core stops the machine has it go on at once.
+    #[cfg(not(feature = "smoke-stop"))]
+    local.hw.cpu_mut().idle();
     waiting(local, &mut serial)
 }
 
@@ -758,7 +780,48 @@ fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
                         *count = count.saturating_add(1);
                     }
                 }
+                // A test image's thread for this core, which runs
+                // nothing: it leaves for it.
+                #[cfg(feature = "test")]
+                let given = usize::try_from(local.number)
+                    .ok()
+                    .and_then(|n| shared.notes.get_mut(n))
+                    .and_then(Option::take)
+                    .filter(|_| served.is_ok())
+                    .map(|note| {
+                        let k = &mut shared.booted.kernel;
+                        match given::take(k, &mut local.hw, local.number, note) {
+                            Ok(true) => {}
+                            Ok(false) => return Err("a core was given a thread that cannot run"),
+                            Err(_) => return Err("the kernel found its own memory wrong"),
+                        }
+                        let thread = k
+                            .thread_on(local.number)
+                            .ok()
+                            .flatten()
+                            .ok_or("a core runs no thread after it took one")?;
+                        let frame = leave_for(&mut local.hw, &shared.booted, thread)?;
+                        serial.text("columen: TEST core ");
+                        serial.decimal(u64::from(local.number));
+                        serial.text(" runs a thread it was given\n");
+                        Ok(frame)
+                    });
                 drop(shared);
+                #[cfg(feature = "test")]
+                match given {
+                    Some(Ok(frame)) if local.may_leave() && local.hw.broken().is_none() => {
+                        leave(local, serial, &frame)
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(why)) => {
+                        claim_stop(serial, Some(local.number));
+                        serial.text("columen: STOP ");
+                        serial.text(why);
+                        serial.text("\n");
+                        stopped(local.hw.cpu_mut(), serial)
+                    }
+                    None => {}
+                }
                 match (served, local.hw.broken()) {
                     (Ok(_), None) => None,
                     (Err(_), _) => Some("the kernel found its own memory wrong"),
@@ -959,6 +1022,8 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
                 booted,
                 cell: None,
                 answered: [0; 64],
+                #[cfg(feature = "test")]
+                notes: [None; 64],
             }),
         )
     };
@@ -985,8 +1050,11 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
                 shared,
                 patience,
                 waited: 0,
+                held: 0,
                 #[cfg(feature = "test")]
                 expected: None,
+                #[cfg(feature = "test")]
+                asked: None,
             },
         )
     };
@@ -1131,7 +1199,7 @@ fn first_program(local: &mut Local, serial: &mut Serial<Io>) {
         .kernel
         .dispatch(local.number, &mut local.hw, built.thread);
     let frame = match (runs, local.hw.broken()) {
-        (Ok(true), None) => leave_for(&mut local.hw, &shared.booted, built),
+        (Ok(true), None) => leave_for(&mut local.hw, &shared.booted, built.thread),
         _ => Err("it was not given the core"),
     };
     // The kernel is left here: the lock with it. A smoke image
@@ -1164,11 +1232,19 @@ fn first_program(local: &mut Local, serial: &mut Serial<Io>) {
         "columen: leaving for the first program at {:#x}",
         built.entry
     );
-    // The last word of the call stack: where the entries find what
-    // they work on.
-    let kept = local
-        .facts
-        .stack_memory
+    leave(local, serial, &frame)
+}
+
+/// The core leaves the kernel for the thread it runs, whose frame
+/// this is. The word above its stack for calls is where the entries
+/// find what they work on.
+fn leave(local: &mut Local, serial: &mut Serial<Io>, frame: &Frame) -> ! {
+    let Some(stack) = local.facts.stack_memory_of(local.number) else {
+        claim_stop(serial, Some(local.number));
+        serial.text("columen: STOP a core with no stack for calls\n");
+        stopped(local.hw.cpu_mut(), serial)
+    };
+    let kept = stack
         .wrapping_add(columen_hal::paging::CALL_PAGES * columen_hal::paging::PAGE)
         .wrapping_sub(8);
     let address = core::ptr::from_mut(local).expose_provenance();
@@ -1182,14 +1258,14 @@ fn first_program(local: &mut Local, serial: &mut Serial<Io>) {
     // every level. `local` is not used again by this function or
     // its callers, which do not go on: the entries reach it through
     // the word just written.
-    unsafe { Core::leave(&frame) }
+    unsafe { Core::leave(frame) }
 }
 
 /// What the entry code restores so that the cell's thread goes on,
 /// with the two bases it has loaded.
-fn leave_for(hw: &mut Hw, booted: &Booted<Direct>, cell: Cell) -> Result<Frame, &'static str> {
+fn leave_for(hw: &mut Hw, booted: &Booted<Direct>, thread: Header) -> Result<Frame, &'static str> {
     let frame = hw
-        .depart(booted.kernel.mem(), cell.thread)
+        .depart(booted.kernel.mem(), thread)
         .map_err(|_| "its registers are none to leave with")?;
     let (fs, gs) = hw
         .registers_mut()
@@ -1213,7 +1289,7 @@ fn user(
     // The kernel got here without the base of GS, and its own is
     // where the call entry looks for it, whatever the program
     // loaded.
-    if exchanged != local.facts.page {
+    if local.facts.page_of(local.number) != Some(exchanged) {
         return Err("the base the call entry exchanges is not the kernel's");
     }
     // Everything from here to the way out is done with the lock.
@@ -1223,30 +1299,31 @@ fn user(
     let Some(cell) = shared.cell else {
         return Err("entry from user mode before there is any");
     };
+    let mut since = local.hw.cpu().time();
     local.hw.arrive(registers::taken(frame, fs, gs));
     let cores = u32::try_from(local.facts.processors).unwrap_or(u32::MAX);
     #[cfg(feature = "test")]
     let went = {
-        let expected = &mut local.expected;
+        let (expected, asked) = (&mut local.expected, &mut local.asked);
         call::entered(
             &mut shared.booted.kernel,
             &mut local.hw,
             local.number,
             cores,
             entry,
-            |r| test::call(r, serial, expected, cell.code),
+            |k, r| test::call(k, r, serial, expected, asked, cell.code),
         )
     };
     #[cfg(not(feature = "test"))]
     let went = {
-        let _ = &serial;
+        let _ = (&serial, cell);
         call::entered(
             &mut shared.booted.kernel,
             &mut local.hw,
             local.number,
             cores,
             entry,
-            |_| false,
+            |_, _| false,
         )
     };
     // A call that waits for other cores lets them have the lock
@@ -1259,6 +1336,7 @@ fn user(
     while let Ok(Went::Waiting(pending)) = went {
         drop(shared);
         let now = local.hw.cpu().time();
+        local.held = local.held.max(now.wrapping_sub(since));
         let wait = wait.get_or_insert_with(|| local.patience.begin(now));
         if !wait.goes_on(now) {
             return Err("other cores did not forget what a call took away");
@@ -1267,6 +1345,7 @@ fn user(
         shared = local
             .lock()
             .map_err(|why| lost(serial, why, local.number))?;
+        since = local.hw.cpu().time();
         went = call::waited(
             &mut shared.booted.kernel,
             &mut local.hw,
@@ -1278,14 +1357,21 @@ fn user(
     if local.hw.broken().is_some() {
         return Err("the machine did what it must not");
     }
+    // Another core asked, and this one answered from where its
+    // program ran.
+    if went.is_ok() && entry == Entry::Interrupt(columen_hal::x86_64::SERVE_VECTOR) {
+        let place = usize::try_from(local.number)
+            .ok()
+            .and_then(|n| shared.answered.get_mut(n));
+        if let Some(count) = place {
+            *count = count.saturating_add(1);
+        }
+    }
     match went {
         Err(_) => return Err("the kernel found its own memory wrong"),
         Ok(Went::Unbuilt(what)) => return Err(what),
         Ok(Went::Waiting(_)) => return Err("a call that waits and was not waited for"),
-        Ok(Went::Idle) => {
-            drop(shared);
-            finish(local)
-        }
+        Ok(Went::Idle) => gone(local, shared, serial),
         Ok(Went::Back) => {}
         Ok(Went::Fault(why)) => {
             // Faults are no messages yet and nobody would hear of
@@ -1303,12 +1389,63 @@ fn user(
             }
         }
     }
-    *frame = leave_for(&mut local.hw, &shared.booted, cell)?;
+    // What the program asked another core to run, now that its call
+    // is made.
+    #[cfg(feature = "test")]
+    if let Some(asked) = local.asked.take() {
+        let k = &mut shared.booted.kernel;
+        let there = asked.core != local.number
+            && asked.core < cores
+            && k.has_started(asked.core) == Ok(true);
+        let note = there
+            .then(|| given::give(k, &mut local.hw, asked.thread, asked.begins, asked.stack).ok())
+            .flatten();
+        let place = usize::try_from(asked.core)
+            .ok()
+            .and_then(|n| shared.notes.get_mut(n));
+        let (Some(note), Some(place)) = (note, place) else {
+            return Err("a test image's thread could not be given to a core");
+        };
+        *place = Some(note);
+        columen_core::Hardware::interrupt(&mut local.hw, 1u64.checked_shl(asked.core).unwrap_or(0));
+    }
+    // What the core runs now, which need not be what it ran when it
+    // came: answering another core on the way may have stopped the
+    // thread. A core that runs nothing never goes back to a program
+    // (review finding C-H4-1).
+    let runs = shared
+        .booted
+        .kernel
+        .thread_on(local.number)
+        .map_err(|_| "the kernel found its own memory wrong")?;
+    let Some(thread) = runs else {
+        gone(local, shared, serial)
+    };
+    *frame = leave_for(&mut local.hw, &shared.booted, thread)?;
     drop(shared);
+    local.held = local.held.max(local.hw.cpu().time().wrapping_sub(since));
     if !local.may_leave() {
         return Err(HELD);
     }
     Ok(())
+}
+
+/// The core runs no thread any more. The core the first program
+/// began on says so and ends a test image's run; any other waits for
+/// what it is asked next.
+fn gone(local: &mut Local, shared: Guard<'static, Shared, Halt>, serial: &mut Serial<Io>) -> ! {
+    if local.number == local.facts.core {
+        drop(shared);
+        finish(local)
+    }
+    #[cfg(feature = "test")]
+    {
+        serial.text("columen: TEST core ");
+        serial.decimal(u64::from(local.number));
+        serial.text(" runs no thread any more, and waits\n");
+    }
+    drop(shared);
+    waiting(local, serial)
 }
 
 /// The first program has left the core for good.
@@ -1334,6 +1471,9 @@ fn finish(local: &mut Local) -> ! {
         serial.text(" bytes of ");
         serial.decimal(words * 8);
         serial.text("\n");
+        serial.text("columen: TEST the kernel's lock was held for at most ");
+        serial.decimal(local.held);
+        serial.text(" counts of the time counter by one entry from the program\n");
         // What the other cores did for this one's calls. No call
         // of the program is under way, so nothing is asked of them
         // now.
@@ -1510,19 +1650,31 @@ fn from_program(
 #[cfg(feature = "test")]
 mod test {
     use super::Hw;
-    use columen_abi::test_image::{EXPECT, NO_SUCH_TRAP, OUTSIDE, SAY, SAY_BYTES};
-    use columen_abi::x86_64::{Register, CAPABILITY, FAULT, SAY as SAID_IN, TRAP};
+    use columen_abi::test_image::{EXPECT, NO_SUCH_TRAP, OUTSIDE, RUN_ON, SAY, SAY_BYTES};
+    use columen_abi::x86_64::{Register, CAPABILITY, FAULT, SAY as SAID_IN, TRAP, WORDS};
     use columen_arch_x86_64::Io;
+    use columen_core::{Kernel, Mem, SlotName};
     use columen_hal::descriptors::flag;
     use columen_hal::registers::Registers;
     use columen_hal::uart::{Log, Serial};
     use columen_kernel::call::Why;
+    use columen_kernel::given;
 
     fn register(r: &Registers, which: Register) -> u64 {
         r.general
             .get(usize::from(which.raw()))
             .copied()
             .unwrap_or(0)
+    }
+
+    /// A thread the program asked another core to run
+    /// (`columen_abi::test_image::RUN_ON`).
+    #[derive(Clone, Copy)]
+    pub struct Asked {
+        pub thread: SlotName,
+        pub core: u32,
+        pub begins: u64,
+        pub stack: u64,
     }
 
     /// A trap whose number the ABI does not know. Whether it is one
@@ -1532,10 +1684,12 @@ mod test {
     /// of the program's own image that is run: the kernel sends a
     /// program nowhere else, whatever the program asks. Any other
     /// address is a trap number that is none.
-    pub fn call(
+    pub fn call<M: Mem>(
+        k: &Kernel<M>,
         r: &Registers,
         serial: &mut Serial<Io>,
         expected: &mut Option<u64>,
+        asked: &mut Option<Asked>,
         code: (u64, u64),
     ) -> bool {
         match register(r, TRAP) {
@@ -1573,6 +1727,27 @@ mod test {
                     return false;
                 }
                 *expected = Some(at);
+                true
+            }
+            RUN_ON => {
+                // The slot is looked up here, within the call, as
+                // the caller reaches it; the rest is done when the
+                // call is, by the core that made it.
+                let word = |n: usize| WORDS.get(n).map_or(0, |which| register(r, *which));
+                let (Some(thread), Ok(core)) = (given::named(k, r), u32::try_from(word(0))) else {
+                    return false;
+                };
+                // As for `EXPECT`: a program is sent only into its
+                // own code.
+                if !(code.0..code.1).contains(&word(1)) {
+                    return false;
+                }
+                *asked = Some(Asked {
+                    thread,
+                    core,
+                    begins: word(1),
+                    stack: word(2),
+                });
                 true
             }
             _ => false,

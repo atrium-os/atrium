@@ -66,7 +66,7 @@ OWN_MOVES = [
     (r"^columen_entered$", r"^lea\s+-0x[0-9a-f]+\(%rdi\),%rsp$"),
     # `Core::run_on` and `Core::leave`, inlined: each leaves the stack for good.
     (r"^_start$", r"^mov\s+%r\w+,%rsp$"),
-    (r"^columen_kernel::first_program$", r"^mov\s+%r\w+,%rsp$"),
+    (r"^columen_kernel::leave$", r"^mov\s+%r\w+,%rsp$"),
 ]
 # The one function that calls into its own middle: thirty-two calls whose
 # returns are never taken, to overwrite the return predictor. What they push

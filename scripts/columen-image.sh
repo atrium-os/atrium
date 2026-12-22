@@ -130,7 +130,7 @@ fi
 # other: the kernel to run sends no program on after a fault because
 # the program asked.
 numbers() {
-    od -An -v -tx1 "$1" | tr '\n' ' ' | tr -s ' ' | grep -c -e ' 01 00 57 7e ' -e ' 02 00 57 7e ' || true
+    od -An -v -tx1 "$1" | tr '\n' ' ' | tr -s ' ' | grep -c -e ' 01 00 57 7e ' -e ' 02 00 57 7e ' -e ' 03 00 57 7e ' || true
 }
 for file in "$KERNEL" "$PROGRAM"; do
     found=$(numbers "$file")

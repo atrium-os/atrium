@@ -597,7 +597,14 @@ fn a_core_that_waits_is_asked_only_where_it_halted() {
         f.rflags = 0x2 | flag::INTERRUPTS;
         f
     };
-    for (vector, expected) in [(asks, Trapped::Asked), (gone, Trapped::Return)] {
+    // The old interrupt controllers are masked and can still raise
+    // line 7 of each: passed over like the controller's own.
+    for (vector, expected) in [
+        (asks, Trapped::Asked),
+        (gone, Trapped::Return),
+        (0x27, Trapped::Return),
+        (0x2f, Trapped::Return),
+    ] {
         let mut f = waiting(vector, PLACES.idle);
         let before = f;
         let mut log = String::new();
@@ -618,7 +625,16 @@ fn a_core_that_waits_is_asked_only_where_it_halted() {
         );
         log
     };
-    for vector in [asks, gone] {
+    // Any other line of theirs is one that is not masked: a stop,
+    // also where the core waits.
+    for vector in [0x20, 0x26, 0x28, 0x2e, 0x30] {
+        let log = stops(&mut waiting(vector, PLACES.idle), Some(1));
+        assert!(
+            log.starts_with("columen: STOP an interrupt the kernel did not ask for"),
+            "{log}"
+        );
+    }
+    for vector in [asks, gone, 0x27, 0x2f] {
         // At the halt itself, which is the byte before: an
         // interrupt is taken there only if they were on before the
         // core halted.

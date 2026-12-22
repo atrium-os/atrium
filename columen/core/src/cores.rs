@@ -895,13 +895,21 @@ impl<M: Mem> Kernel<M> {
         self.set_pair(block, cb::REGISTERS, to)
     }
 
-    fn stamped(&self, h: Header) -> Result<(u64, u64), Fault> {
+    /// An object's address and the stamp it was made with: what
+    /// names it for as long as it is that object.
+    ///
+    /// # Errors
+    /// A fault if the object does not verify.
+    pub fn stamped(&self, h: Header) -> Result<(u64, u64), Fault> {
         Ok((h.at().raw(), h.born(&self.mem)?))
     }
 
     /// The thread, if its object is still the one named and a
     /// capability still names it.
-    fn thread_named(&self, thread: u64, born: u64) -> Result<Option<Header>, Fault> {
+    ///
+    /// # Errors
+    /// A fault if a link does not verify.
+    pub fn thread_named(&self, thread: u64, born: u64) -> Result<Option<Header>, Fault> {
         let Some(h) = Header::lookup(&self.mem, self.keys, thread, born)? else {
             return Ok(None);
         };
@@ -1218,6 +1226,22 @@ impl<M: Mem> Kernel<M> {
         let Some(core) = self.caller else {
             return Ok(None);
         };
+        let block = self.block(core)?;
+        match self.run_of(block)? {
+            Some(r) => Ok(Some(
+                Header::lookup(&self.mem, self.keys, r.thread.0, r.thread.1)?
+                    .ok_or(Fault::Corrupt(block))?,
+            )),
+            None => Ok(None),
+        }
+    }
+
+    /// The thread a core runs, if it runs one.
+    ///
+    /// # Errors
+    /// A fault if there is no such core or what it runs is not an
+    /// object any more.
+    pub fn thread_on(&self, core: u32) -> Result<Option<Header>, Fault> {
         let block = self.block(core)?;
         match self.run_of(block)? {
             Some(r) => Ok(Some(

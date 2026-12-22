@@ -49,6 +49,7 @@ version = "0.0.1"
 dependencies = [
  "columen-abi",
  "columen-arch-x86_64",
+ "columen-core",
  "columen-hal",
  "columen-kernel",
 ]

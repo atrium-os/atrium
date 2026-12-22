@@ -19,7 +19,7 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin columen-smoke 100
+gate_begin columen-smoke 106
 
 OVMF_DIR="${OVMF_DIR:-/usr/share/OVMF}"
 QEMU="${COLUMEN_QEMU:-qemu-system-x86_64}"
@@ -207,9 +207,24 @@ check "the kernel left for the program" 1 "$(has '^columen: leaving for the firs
 for name in call processors-run no-such-trap call-with-trap-flag user-single-step int-0x80 privileged-instruction \
     sysenter user-gs-base call-with-nested-task-flag kernel-read code-write information-write \
     call-outside-trap-page method-of-another-object empty-slot unmap-then-touch retype-map-write delete-then-touch \
-    expect-outside-code last-call; do
+    expect-outside-code second-core-runs second-core-stopped second-core-again last-call; do
     check "the program's entry: $name" 1 "$(has "^COLUMEN-TEST $name ok\$")"
 done
+# A thread of the program's on a second core (a test image's own
+# trap; there is no scheduler): the core takes it and runs it, the
+# program stops it from the first core and the second idles, never
+# going back to it; given the thread again it runs it again. Line by
+# line in that order.
+a="$(where '^columen: TEST core 1 runs a thread it was given$')"
+b="$(where '^COLUMEN-TEST second-core-runs ok$')"
+c="$(where '^columen: TEST core 1 runs no thread any more, and waits$')"
+d="$(where '^COLUMEN-TEST second-core-stopped ok$')"
+check "a second core ran the program's thread until the first stopped it, and then idled" 1 \
+    "$( [ -n "$a" ] && [ -n "$b" ] && [ -n "$c" ] && [ -n "$d" ] && [ "$a" -lt "$b" ] && [ "$b" -lt "$c" ] && [ "$c" -lt "$d" ] && echo 1 || echo 0)"
+check "it took the thread twice and left it twice" 2,2 \
+    "$(has '^columen: TEST core 1 runs a thread it was given$'),$(has '^columen: TEST core 1 runs no thread any more, and waits$')"
+check "the longest hold of the kernel's lock by one entry was said" 1 \
+    "$(has "^columen: TEST the kernel's lock was held for at most [1-9][0-9]* counts of the time counter by one entry from the program\$")"
 check "the program stopped its own thread and the core was left with none" 1 "$(has '^columen: the first program left the core$')"
 check "no line of the test image says FAILED" 0 "$(has 'FAILED')"
 # A processor reports the step of the call made with the trap flag
@@ -245,7 +260,7 @@ check "the kernel read the tables through the window" 1 \
 check "it found the processors the machine has there" 1 "$(has "^columen: firmware: $CORES processors, ")"
 check "the tables were looked at again after the window was gone, and nothing stopped" 1 \
     "$( [ "$(has 'STOP')" = 0 ] && has '^columen: stacks of ' || echo 0)"
-check "the first program ran as before" 1 "$( [ "$(has '^COLUMEN-TEST .* ok$')" -ge 21 ] && has '^columen: idle' || echo 0)"
+check "the first program ran as before" 1 "$( [ "$(has '^COLUMEN-TEST .* ok$')" -ge 24 ] && has '^columen: idle' || echo 0)"
 
 # A fault of the kernel's stops the machine and says where: an
 # instruction that is none.

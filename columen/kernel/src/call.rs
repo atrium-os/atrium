@@ -19,7 +19,7 @@ use columen_abi::{Access, Error, MessageInfo, Method, ObjectType, Rights, SlotAd
 use columen_core::{Fault, Header, Kernel, Mem, Progress, Ran, Reach, SlotName, Stop, Trapped};
 use columen_hal::registers::Registers;
 use columen_hal::x86_64::{Cpu, Machine, SERVE_VECTOR};
-use columen_hal::{apic, syscall};
+use columen_hal::{apic, legacy, syscall};
 
 /// Why a thread cannot go on as it is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -344,12 +344,12 @@ const ACCESS_BITS: u64 = 3;
 fn make<M: Mem>(
     k: &mut Kernel<M>,
     r: &Registers,
-    other: &mut impl FnMut(&Registers) -> bool,
+    other: &mut impl FnMut(&Kernel<M>, &Registers) -> bool,
     unknown: &mut Option<u64>,
 ) -> Result<Progress, Stop> {
     let number = register(r, TRAP);
     let Some(trap) = Trap::from_raw(number) else {
-        if !other(r) {
+        if !other(k, r) {
             *unknown = Some(number);
         }
         return Ok(Progress::Done);
@@ -399,7 +399,8 @@ fn make<M: Mem>(
 /// others, which the kernel proper allows only for a core that has
 /// not started. `other` is asked about a trap
 /// number the ABI does not know, made from the trap page: a test
-/// image's own calls; it answers whether the number is one of its.
+/// image's own calls; it answers whether the number is one of its,
+/// and may look at the kernel, within the call, to say so.
 ///
 /// # Errors
 /// A fault of the kernel's own: the machine stops.
@@ -409,7 +410,7 @@ pub fn entered<M: Mem, C: Cpu>(
     core: u32,
     cores: u32,
     entry: Entry,
-    mut other: impl FnMut(&Registers) -> bool,
+    mut other: impl FnMut(&Kernel<M>, &Registers) -> bool,
 ) -> Result<Went, Fault> {
     let at = match entry {
         Entry::Fault {
@@ -438,6 +439,10 @@ pub fn entered<M: Mem, C: Cpu>(
         // An interrupt that went away before it was taken: nothing
         // is owed for it, and the controller is not told.
         Entry::Interrupt(apic::SPURIOUS_VECTOR) => return Ok(Went::Back),
+        // The same from the old interrupt controllers, which are
+        // masked and can still say this much. They are not told:
+        // nothing is in service there.
+        Entry::Interrupt(vector) if legacy::spurious(vector) => return Ok(Went::Back),
         // Nothing else is asked of any device or timer yet. One that
         // arrives all the same is not passed over in silence: the
         // controller would hold back every later one.

@@ -42,6 +42,7 @@
 
 use columen_hal::apic;
 use columen_hal::descriptors::{debug, flag, vector, Frame, KERNEL_CODE, USER_CODE};
+use columen_hal::legacy;
 use columen_hal::syscall;
 use columen_hal::uart::Log;
 use columen_hal::x86_64::SERVE_VECTOR;
@@ -270,6 +271,11 @@ pub fn trap(
         return Trapped::Asked;
     }
     if waiting && frame.vector == u64::from(apic::SPURIOUS_VECTOR) {
+        return Trapped::Return;
+    }
+    // The old interrupt controllers are masked, and can still raise
+    // the one interrupt of each that says a line went away.
+    if waiting && u8::try_from(frame.vector).is_ok_and(legacy::spurious) {
         return Trapped::Return;
     }
     if from_kernel && frame.vector >= 32 && frame.vector < 256 {

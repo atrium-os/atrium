@@ -18,6 +18,7 @@ pub mod elf;
 pub mod extended;
 pub mod features;
 pub mod handover;
+pub mod legacy;
 pub mod lock;
 pub mod memory;
 pub mod paging;

@@ -59,3 +59,4 @@ columen-arch-x86_64 = { path = "../../arch-x86_64", features = ["entry"] }
 columen-hal = { path = "../../hal" }
 columen-kernel = { path = "../../kernel" }
 columen-abi = { path = "../../abi" }
+columen-core = { path = "../../core" }

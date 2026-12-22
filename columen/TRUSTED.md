@@ -84,7 +84,7 @@ things, does not build (`clippy::undocumented_unsafe_blocks`,
 **Unsafe in `columen/arch-x86_64`: 77** lines.
 **Unsafe in `columen/image/boot-x86_64`: 23** lines.
 **Unsafe in `columen/image/kernel-x86_64`: 15** lines.
-**Unsafe in `columen/image/root-x86_64`: 11** lines (6 of them only in the test program).
+**Unsafe in `columen/image/root-x86_64`: 12** lines (7 of them only in the test program).
 
 Of the architecture crate's, eight came with more processors (step H4; two of them are `Io::halt`, for a core that stops where it has only the ports, and `Io::read_word`, which reads the power management timer's count): `lock.rs`
 shares a value between cores (`unsafe impl Sync`) and makes a reference to it from

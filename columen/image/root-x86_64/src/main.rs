@@ -148,9 +148,43 @@ mod test {
     use super::{object, Kernel};
     use columen_abi::arguments::NO_SLOT;
     use columen_abi::boot::{Info, Memory, Processor, What};
-    use columen_abi::test_image::{EXPECT, NO_SUCH_TRAP, OUTSIDE, SAY, SAY_BYTES};
+    use columen_abi::test_image::{EXPECT, NO_SUCH_TRAP, OUTSIDE, RUN_ON, SAY, SAY_BYTES};
     use columen_abi::{Access, Error, Method, ObjectType, SlotAddr, Trap};
     use core::arch::asm;
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    // What a second thread of this program runs, on another core:
+    // it counts in the word its stack register points at, for as
+    // long as it runs. It uses no stack and makes no call.
+    core::arch::global_asm!(
+        ".global columen_test_count",
+        "columen_test_count:",
+        "2:",
+        "lock inc qword ptr [rsp]",
+        "pause",
+        "jmp 2b",
+    );
+    extern "C" {
+        /// The code above, only ever named for its address.
+        fn columen_test_count();
+    }
+
+    /// How often the program looks for another core to have done
+    /// something before it says that it has not.
+    const LOOKS: u32 = 400_000_000;
+
+    /// Whether the count moves on from `from`, looked at for a
+    /// while; and what it was last.
+    fn moves(count: &AtomicU64, from: u64) -> (bool, u64) {
+        for _ in 0..LOOKS {
+            let now = count.load(Ordering::Relaxed);
+            if now != from {
+                return (true, now);
+            }
+            core::hint::spin_loop();
+        }
+        (false, from)
+    }
 
     /// Where the kernel's image is: an address this program must not
     /// be able to read.
@@ -605,6 +639,97 @@ mod test {
             fault.code == NO_SUCH_TRAP,
             [fault.code, fault.error, fault.address],
         );
+
+        // A thread of this program on another core (the test
+        // image's own trap, since there is no scheduler): it counts
+        // while it runs. Suspended from here it stops counting, and
+        // its core idles; given to the core again it counts again.
+        let other = (0u64..)
+            .zip(info.entries::<Processor>())
+            .find(|(_, p)| !p.boot && p.left == 0)
+            .map(|(number, _)| number);
+        if let Some(core) = other {
+            let (control, _) = slot(What::SchedControl).unwrap_or((0, 0));
+            let (thread, sched) = (free, free.wrapping_add(1));
+            let at = |slot: u32| SlotAddr::root(slot).raw();
+            let made = [
+                kernel.call(
+                    block,
+                    Method::UntypedRetype,
+                    &[u64::from(ObjectType::Thread.raw()), 0, at(thread)],
+                ),
+                kernel.call(
+                    block,
+                    Method::UntypedRetype,
+                    &[u64::from(ObjectType::SchedContext.raw()), 0, at(sched)],
+                ),
+                kernel.call(control, Method::SchedControlConfigure, &[at(sched), 1]),
+                kernel.call(thread, Method::ThreadSetSpace, &[at(space)]),
+                kernel.call(thread, Method::ThreadSetRoot, &[at(root)]),
+                kernel.call(thread, Method::ThreadBindSchedContext, &[at(sched)]),
+            ];
+            let first_bad = made.iter().position(|status| !ok(*status));
+            let count = AtomicU64::new(0);
+            let counted = core::ptr::from_ref(&count).expose_provenance();
+            let code: unsafe extern "C" fn() = columen_test_count;
+            let begins = code as usize;
+            let run = |kernel: Kernel| {
+                kernel.trap_with(
+                    RUN_ON,
+                    at(thread),
+                    0,
+                    [
+                        core,
+                        u64::try_from(begins).unwrap_or(0),
+                        u64::try_from(counted).unwrap_or(0),
+                        0,
+                        0,
+                        0,
+                    ],
+                );
+            };
+            run(kernel);
+            let (ran, _) = moves(&count, 0);
+            result(
+                kernel,
+                "second-core-runs",
+                first_bad.is_none() && ran,
+                [
+                    first_bad.map_or(0, |n| u64::try_from(n).unwrap_or(0) + 1),
+                    first_bad.and_then(|n| made.get(n).copied()).unwrap_or(0),
+                    core,
+                ],
+            );
+            // When the call is back the thread runs nowhere: the
+            // count stands.
+            let status = kernel.method(thread, Method::ThreadSuspend);
+            let stood = count.load(Ordering::Relaxed);
+            for _ in 0..1_000_000 {
+                core::hint::spin_loop();
+            }
+            let after = count.load(Ordering::Relaxed);
+            result(
+                kernel,
+                "second-core-stopped",
+                ok(status) && stood != 0 && after == stood,
+                [status, stood, after],
+            );
+            run(kernel);
+            let (again, _) = moves(&count, after);
+            let status = kernel.method(thread, Method::ThreadSuspend);
+            let gone = [
+                kernel.call(root, Method::CNodeDelete, &[u64::from(thread)]),
+                kernel.call(root, Method::CNodeDelete, &[u64::from(sched)]),
+            ];
+            result(
+                kernel,
+                "second-core-again",
+                again && ok(status) && gone == [0, 0],
+                [status, gone[0], gone[1]],
+            );
+        } else {
+            Line::new().text("second-core none-to-run-on").say(kernel);
+        }
 
         Line::new().text("last-call ok").say(kernel);
     }

@@ -3127,7 +3127,22 @@ mod first_cell {
             entry: Entry,
             after: u64,
             set: &[(columen_abi::x86_64::Register, u64)],
-            other: impl FnMut(&registers::Registers) -> bool,
+            mut other: impl FnMut(&registers::Registers) -> bool,
+        ) -> (Went, Option<registers::Registers>) {
+            self.enter_with(entry, after, set, |_, r| other(r))
+        }
+
+        /// The same, with a look at the kernel for whoever is asked
+        /// about a trap number the ABI does not know.
+        fn enter_with(
+            &mut self,
+            entry: Entry,
+            after: u64,
+            set: &[(columen_abi::x86_64::Register, u64)],
+            other: impl FnMut(
+                &columen_core::Kernel<columen_hal::ram::Ram<Memory>>,
+                &registers::Registers,
+            ) -> bool,
         ) -> (Went, Option<registers::Registers>) {
             let mut r = registers::Registers {
                 instruction: after,
@@ -3586,9 +3601,16 @@ mod first_cell {
         assert_eq!(*w.m.memory.words.borrow(), before);
         assert_eq!((w.hw.cpu().roots.len(), w.hw.cpu().pages.len()), (1, 0));
         assert_eq!(w.hw.cpu().msrs.len(), told);
+        // The one interrupt each of the old controllers can still
+        // raise when it is masked: passed over, and nobody is told.
+        for vector in [0x27u8, 0x2f] {
+            let (went, _) = w.enter(Entry::Interrupt(vector), ENTRY, &[], |_| panic!());
+            assert_eq!(went, Went::Back, "{vector}");
+            assert_eq!(w.hw.cpu().msrs.len(), told);
+        }
         // Any other interrupt was asked for by nothing, and is not
         // passed over: the machine stops.
-        for vector in [32u8, 40, 0x80, 0xef, 0xf1, 0xfe] {
+        for vector in [32u8, 0x26, 0x28, 0x2e, 0x30, 0x80, 0xef, 0xf1, 0xfe] {
             let (went, _) = w.enter(Entry::Interrupt(vector), ENTRY, &[], |_| panic!());
             assert!(
                 matches!(went, Went::Unbuilt(why) if why.contains("nothing asked for")),
@@ -3795,6 +3817,180 @@ mod first_cell {
         assert!(w.b.kernel.has_started(3).is_err());
     }
 
+    /// A second machine on the same memory: core 1.
+    fn core_one(w: &Runs) -> Hw {
+        Hw::new(
+            Wired {
+                memory: w.m.memory.clone(),
+                roots: Vec::new(),
+                pages: Vec::new(),
+                msrs: Vec::new(),
+                fills: 0,
+                refuses: false,
+            },
+            &Setup {
+                core: 1,
+                cores: &[0, 1, 2],
+                kernel_root: KERNEL_ROOT,
+                mask: w.b.facts.extended.mask,
+                fresh: 0x7ffe_0000,
+                saved_word: w.b.facts.extended.saved_word(),
+                barrier: true,
+                units: &[],
+            },
+        )
+        .unwrap()
+    }
+
+    /// What a test image does to run code on a second core (design
+    /// note H4-7), and what a core does when the thread it runs is
+    /// stopped from another (review finding C-H4-1). The program
+    /// makes a thread by calls; a trap of the test image's names it;
+    /// it is given registers, resumed and noted for core 1, which
+    /// takes the note and runs it. The program suspends it: core 1
+    /// answers from the interrupt, runs nothing, and is told to
+    /// idle, never to go back. A note for a thread that cannot run,
+    /// or that is no more, is taken and nothing runs.
+    #[test]
+    fn a_thread_given_to_another_core_runs_there_until_it_is_stopped_from_the_first() {
+        use columen_abi::ObjectType;
+        use columen_hal::x86_64::SERVE_VECTOR;
+        use columen_kernel::given;
+        const BEGINS: u64 = 0x20_1234;
+        const STACK: u64 = 0x7f_f000;
+        let mut w = runs();
+        assert_eq!(w.b.kernel.start_core(1), Ok(()));
+        let mut other = core_one(&w);
+        let block = w.cell.from;
+        let slots = w.free(2);
+        let (thread, sched) = (slots[0], slots[1]);
+        let made = |w: &mut Runs, kind: ObjectType, to: u32| {
+            w.call(
+                block,
+                Method::UntypedRetype,
+                &[u64::from(kind.raw()), 0, root(to)],
+            )
+        };
+        assert_eq!(made(&mut w, ObjectType::Thread, thread), 0);
+        assert_eq!(made(&mut w, ObjectType::SchedContext, sched), 0);
+        // Before the new thread is looked for: there is one of each.
+        let control = (0..1 << 12)
+            .find(|i| cap(&w.b, *i).is_some_and(|c| c.kind == ObjectType::SchedControl))
+            .expect("the first cell has the SchedControl object");
+        let space = w.slot(|c| c.kind == ObjectType::AddressSpace);
+        let cnode = w.slot(|c| c.kind == ObjectType::CNode);
+        assert_eq!(
+            w.call(control, Method::SchedControlConfigure, &[root(sched), 1]),
+            0
+        );
+        assert_eq!(w.call(thread, Method::ThreadSetSpace, &[root(space)]), 0);
+        assert_eq!(w.call(thread, Method::ThreadSetRoot, &[root(cnode)]), 0);
+        assert_eq!(
+            w.call(thread, Method::ThreadBindSchedContext, &[root(sched)]),
+            0
+        );
+
+        // The test image's trap: the slot is looked up within the
+        // call, as the caller reaches it.
+        let mut named = None;
+        let (went, _) = w.enter_with(
+            Entry::Call,
+            CALL_FROM,
+            &[(TRAP, 0x7e57_0003), (CAPABILITY, root(thread))],
+            |k, r| {
+                named = given::named(k, r);
+                true
+            },
+        );
+        assert_eq!(went, Went::Back);
+        let named = named.expect("the slot the trap names");
+        // Outside a call nothing is named.
+        let r = registers::Registers::default();
+        assert_eq!(given::named(&w.b.kernel, &r), None);
+
+        // Registers no thread may have are refused, and nothing is
+        // resumed or noted.
+        assert_eq!(
+            given::give(
+                &mut w.b.kernel,
+                &mut w.hw,
+                named,
+                0xffff_8000_0000_0000,
+                STACK
+            ),
+            Err(Stop::Refused(Error::BadArgument))
+        );
+        let note = given::give(&mut w.b.kernel, &mut w.hw, named, BEGINS, STACK).unwrap();
+        // It is resumed: its registers cannot be given again.
+        assert!(given::give(&mut w.b.kernel, &mut w.hw, named, BEGINS, STACK).is_err());
+
+        // Core 1 takes the note and runs the thread, from where it
+        // was told to begin. Core 0 goes on with its own.
+        assert_eq!(w.b.kernel.thread_on(1), Ok(None));
+        assert_eq!(given::take(&mut w.b.kernel, &mut other, 1, note), Ok(true));
+        let runs =
+            w.b.kernel
+                .thread_on(1)
+                .unwrap()
+                .expect("core 1 runs a thread");
+        assert_ne!(Some(runs), w.b.kernel.thread_on(0).unwrap());
+        let frame = other.depart(w.b.kernel.mem(), runs).unwrap();
+        assert_eq!((frame.rip, frame.rsp), (BEGINS, STACK));
+        assert_eq!(other.broken(), None);
+        // A core that runs a thread takes no note.
+        assert_eq!(given::take(&mut w.b.kernel, &mut other, 1, note), Ok(false));
+
+        // The program stops it. The call waits for core 1, which
+        // answers from the interrupt and then runs nothing: it is
+        // told to idle.
+        let (went, _) = w.method(thread, Method::ThreadSuspend, 0);
+        let Went::Waiting(pending) = went else {
+            panic!("{went:?}")
+        };
+        other.arrive(registers::taken(&frame, 0, 0));
+        assert_eq!(
+            call::entered(
+                &mut w.b.kernel,
+                &mut other,
+                1,
+                3,
+                Entry::Interrupt(SERVE_VECTOR),
+                |_, _| panic!()
+            ),
+            Ok(Went::Idle)
+        );
+        assert_eq!(w.b.kernel.thread_on(1), Ok(None));
+        assert_eq!(other.broken(), None);
+        let went = call::waited(&mut w.b.kernel, &mut w.hw, 0, 3, pending).unwrap();
+        assert_eq!(went, Went::Back);
+        assert_eq!(
+            w.hw.registers_mut().unwrap().general[usize::from(TRAP.raw())],
+            0
+        );
+        assert!(w.b.kernel.thread_on(0).unwrap().is_some());
+
+        // The note again: the thread is not resumed, and nothing
+        // runs. Resumed, it does; and stopped and deleted, the note
+        // names nothing.
+        assert_eq!(given::take(&mut w.b.kernel, &mut other, 1, note), Ok(false));
+        assert_eq!(w.b.kernel.thread_on(1), Ok(None));
+        assert_eq!(w.call(thread, Method::ThreadResume, &[]), 0);
+        assert_eq!(given::take(&mut w.b.kernel, &mut other, 1, note), Ok(true));
+        let (went, _) = w.method(thread, Method::ThreadSuspend, 0);
+        let Went::Waiting(pending) = went else {
+            panic!("{went:?}")
+        };
+        assert_eq!(w.b.kernel.serve(1, &mut other), Ok(true));
+        assert_eq!(
+            call::waited(&mut w.b.kernel, &mut w.hw, 0, 3, pending),
+            Ok(Went::Back)
+        );
+        assert_eq!(w.call(cnode, Method::CNodeDelete, &[u64::from(thread)]), 0);
+        assert_eq!(given::take(&mut w.b.kernel, &mut other, 1, note), Ok(false));
+        assert_eq!(w.b.kernel.thread_on(1), Ok(None));
+        assert_eq!((w.hw.broken(), other.broken()), (None, None));
+    }
+
     /// The started core answers from an interrupt as well: asked
     /// while it is in an entry of its own, it looks at its records,
     /// tells its controller, and since it runs no thread it has
@@ -3852,7 +4048,7 @@ mod first_cell {
                 1,
                 3,
                 Entry::Interrupt(SERVE_VECTOR),
-                |_| panic!()
+                |_, _| panic!()
             ),
             Ok(Went::Idle)
         );

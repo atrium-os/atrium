@@ -3377,7 +3377,19 @@ Review of 2de36fe (no High). Asked for and built:
   byte per processor in the boot information; the test program reads
   it; a smoke image leaves one out as the control). **C-H4-13 stays
   Low, narrowed:** one short line is written before any core is told.
-  **C-H4-1** stays open for the same reason. 38 planted faults: 36 found at once, two (a caller that keeps looking with the lock; start tables taken above 4 GiB) after a test was sharpened for each.
+- **91f1795 reviewed (2026-12-22): no High.** C-H4-10, C-H4-12, C-H4-14
+  closed. A started core should not wait for the lock while the boot
+  core builds the first cell; compare the interrupt table's limit too;
+  **C-H4-15 (Low):** a masked 8259 can still raise its spurious
+  interrupt, at the firmware's vectors.
+- **Step H4, part 4, third batch (design §10v).** **C-H4-1 closed**: a
+  core leaves for the thread the kernel says it runs and never goes
+  back to a program when it runs none (host test with two machines;
+  image test on a second core; planted in the image and found).
+  **C-H4-15 closed** (quirk Q-31). H4-7 built for test images only.
+  **C-H4-16 (Low, open, mine):** no image shows a core giving up its
+  wait for the lock.
+  **C-H4-1** was open until the third batch. 38 planted faults: 36 found at once, two (a caller that keeps looking with the lock; start tables taken above 4 GiB) after a test was sharpened for each.
 - A fault of the first program stops the machine until faults are messages:
   accepted, the root task is in the critical set.
 

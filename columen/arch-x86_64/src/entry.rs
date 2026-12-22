@@ -401,7 +401,11 @@ impl Entered {
         for (to, from) in base.iter_mut().zip(said.iter().skip(2)) {
             *to = *from;
         }
+        let limit = u16::from_le_bytes([said[0], said[1]]);
+        // Both words: the limit is the one this module loads with
+        // that table.
         u64::from_le_bytes(base) == columen_hal::paging::INTERRUPT_TABLE
+            && usize::from(limit) == VECTORS * 16 - 1
     }
 
     /// Tell the interrupt controller that the interrupt being
