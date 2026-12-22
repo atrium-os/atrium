@@ -446,3 +446,48 @@ once. Stream the chunks instead.
   and set the stream's `source` to that newest version itself, so the
   incremental chain is the kernel's choice. Receive keeps its own check
   as well.
+
+## B1 step 1 (`618e3ac2d`)
+
+This is a syntax check only. Like you, I haven't built or loaded it.
+Here's what holds:
+- `FEATURE_BACKUP` can come only from the format path, and only together
+  with a recovery slot.
+- `GROUP_ADOPT` goes through the unjailed, `PRIV_VFS_ADMIN` gate with
+  the other group ioctls, and is refused on a disk that isn't a backup
+  volume.
+- The node rechecks permission on every ioctl, and caps sessions at 4.
+No High.
+
+**K1-M1. The node's mode doesn't fit horreumd's own uid.** At
+root:wheel 0600, only uid 0 can open it, so horreumd would have to run as
+root inside its jail. That contradicts §2.4 ("own uid") and hands a
+taken-over horreumd root in the jail. Have the devfs ruleset for
+horreumd's jail set the node `group _horreum mode 0660` (devfs rules can
+do that per jail), keep it at 0600 on the host, and have the VM check
+prove two things: horreumd's uid opens it, and any other uid in the jail
+is refused.
+
+**K1-L1. Expiry must free the session's holds, not only refuse the next
+call.** `ETIMEDOUT` fires only when horreumd calls again. A horreumd that
+stops calling keeps the session, and from step 2 on its held snapshot,
+until the fd closes. When step 2 adds holds, add a callout (or a check
+on every open and at GC) that releases an expired session's snapshot and
+pending packs. Test it with a session left idle past the limit while GC
+runs.
+
+**Your questions**
+- *Unjailed root.* It isn't a boundary, since root can load a kmod
+  anyway, but it is surface. Put it behind a loader tunable,
+  `kern.tessera.backup_host=0` by default, that the VM check sets. In
+  normal builds only horreumd's jail then reaches the node.
+- *A token for `GROUP_ADOPT`.* Not in the kernel. It can't verify a
+  frescod press, and the real binding is already there: adoption needs
+  the persona's GK in the keyring under the *backup volume's* uuid, and
+  only arcad loads that, after the persona is unlocked. Two
+  requirements, though:
+  - The press check lives in Vestibulum (a spent activation token, bound
+    to the disk's uuid) before it asks arcad to load and adopt.
+  - Keep the kernel's "adopted" log line, and add the key uuid and the
+    volume to it, so an adoption without a matching Vestibulum log entry
+    is visible.
