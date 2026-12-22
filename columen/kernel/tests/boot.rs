@@ -5418,6 +5418,9 @@ fn the_iommu_is_on_with_every_device_blocked_before_anything_is_handed_out() {
         model.registers.insert(IOMMU_UNIT, 0x7fff_0000 | 0x1ff);
         // It takes a while to stop reading the firmware's commands.
         model.winds = 1000;
+        // And the firmware left three events unread.
+        model.registers.insert(IOMMU_UNIT + 0x2010, 0x20);
+        model.registers.insert(IOMMU_UNIT + 0x2018, 0x50);
     }
     let (booted, log) = run(&mut m);
     let b = booted.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
@@ -5430,7 +5433,14 @@ fn the_iommu_is_on_with_every_device_blocked_before_anything_is_handed_out() {
         "{log}"
     );
     assert!(!log.contains("NO IOMMU"));
+    assert!(
+        log.contains(&format!(
+            "columen: the firmware left events unread in the iommu at {IOMMU_UNIT:#x}: head 0x20, tail 0x50"
+        )),
+        "{log}"
+    );
     let started = b.facts.started.unwrap();
+    assert_eq!(started.unread, Some((IOMMU_UNIT, 0x20, 0x50)));
     let units: Vec<_> = started.units().collect();
     assert_eq!(units.len(), 1);
     let unit = units[0];
@@ -5480,9 +5490,11 @@ fn the_iommu_is_on_with_every_device_blocked_before_anything_is_handed_out() {
             "{number:#x}"
         );
     }
-    assert!(!made[..first]
-        .iter()
-        .any(|a| a.1 >= IOMMU_UNIT && a.1 < IOMMU_UNIT + 0x8_0000 && a.1 != IOMMU_UNIT + 0x18));
+    // Before it, nothing of the unit but reads of its control
+    // register and of where its events stand.
+    assert!(!made[..first].iter().any(|a| a.1 >= IOMMU_UNIT
+        && a.1 < IOMMU_UNIT + 0x8_0000
+        && ![0x18, 0x2010, 0x2018].contains(&(a.1 - IOMMU_UNIT))));
     // Off, the whole table, the registers, on, one wait.
     let offsets: Vec<(u64, u64)> = unit_writes.iter().map(|w| (w.1, w.2)).collect();
     let wait = columen_hal::amdvi::completion_wait(unit.answer, 1).unwrap();

@@ -171,6 +171,9 @@ numbered! {
         IrqControl = 37, "IrqControl";
         /// Control object: the right to hand out processor time.
         SchedControl = 38, "SchedControl";
+        /// Control object: one group of device functions that cannot
+        /// be told apart, to attach to a DMA domain.
+        Device = 39, "Device";
     }
 }
 

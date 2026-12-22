@@ -81,6 +81,7 @@ impl Kinds {
             Kind::SchedContext => 1 << 11,
             Kind::SchedControl => 1 << 12,
             Kind::Reply => 1 << 13,
+            Kind::Device => 1 << 14,
         }
     }
 

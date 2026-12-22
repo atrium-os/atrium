@@ -433,6 +433,7 @@ fn kind_of(k: Kind) -> ObjectType {
         Kind::Endpoint => ObjectType::Endpoint,
         Kind::Reply => ObjectType::Reply,
         Kind::Notification => ObjectType::Notification,
+        Kind::Device => ObjectType::Device,
     }
 }
 

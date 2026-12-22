@@ -962,6 +962,11 @@ pub fn boot<P: Platform>(
                         started.functions,
                         started.groups
                     );
+                    if let Some((unit, head, tail)) = started.unread {
+                        say!(
+                            "columen: the firmware left events unread in the iommu at {unit:#x}: head {head:#x}, tail {tail:#x}"
+                        );
+                    }
                     for unit in started.units() {
                         say!(
                             "columen: an iommu's registers are at {:#x}, its table at {:#x}",

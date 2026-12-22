@@ -87,6 +87,11 @@ pub enum Violation {
     /// and the thread it belongs to do not, or that thread cannot run;
     /// or something that is not a thread has a thread's state.
     Thread(ObjId),
+    /// A device is attached to what is no live DMA domain, or has no
+    /// capability left and is still attached; a domain's count of
+    /// devices is not the number attached to it; or something that is
+    /// neither has the state of one.
+    Attachment(ObjId),
     /// A mapping is recorded where none can be: not in a frame capability,
     /// writable without the write right, or executable in a DMA domain.
     BadMapping(SlotRef),
@@ -710,6 +715,39 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(())
     }
 
+    /// A device is attached to a DMA domain that has a capability, and
+    /// each domain counts the devices attached to it.
+    fn check_device(&self, id: ObjId, o: &Obj) -> Check {
+        let bad = Err(Violation::Attachment(id));
+        if o.kind != Some(Kind::Device) && o.attached.is_some() {
+            return bad;
+        }
+        if o.kind != Some(Kind::DmaDomain) && o.devices != 0 {
+            return bad;
+        }
+        if let Some((domain, born)) = o.attached {
+            let live = self
+                .objs
+                .get(usize::from(domain.0))
+                .is_some_and(|d| d.kind == Some(Kind::DmaDomain) && d.born == born && d.caps != 0);
+            // Neither end outlives its last capability.
+            if !live || o.caps == 0 {
+                return bad;
+            }
+        }
+        if o.kind == Some(Kind::DmaDomain) {
+            let attached = self
+                .objs
+                .iter()
+                .filter(|v| v.kind == Some(Kind::Device) && v.attached == Some((id, o.born)))
+                .count();
+            if u32::try_from(attached).ok() != Some(o.devices) {
+                return bad;
+            }
+        }
+        Ok(())
+    }
+
     /// A thread and its SchedContext name each other; a thread's revoke
     /// is a revoke in progress that names the thread, and the thread can
     /// run.
@@ -1011,6 +1049,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             }
             self.check_table(id, o)?;
             self.check_thread(id, o)?;
+            self.check_device(id, o)?;
             let count = |access: Access, dma: bool| {
                 let n = self
                     .slot_refs()

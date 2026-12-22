@@ -222,6 +222,16 @@ pub enum KernelCall {
         control: SlotRef,
         dst: SlotRef,
     },
+    /// `DMADomain.Attach`.
+    Attach {
+        domain: SlotRef,
+        device: SlotRef,
+    },
+    /// `DMADomain.Detach`.
+    Detach {
+        domain: SlotRef,
+        device: SlotRef,
+    },
     /// `ExecGrant.Bind`.
     Bind {
         grant: SlotRef,
@@ -583,6 +593,11 @@ pub struct JoinRules {
     /// lower table must have answered for the upper (review finding
     /// C-K5-4). Off, a party answers only the newest record.
     pub answer_in_order: bool,
+    /// Taking a device from a domain that stays is told to the IOMMU
+    /// and waited for, like the removal of a mapping; and with the
+    /// domain's last device everything the IOMMU holds of the domain
+    /// goes.
+    pub detach_waits: bool,
 }
 
 impl JoinRules {
@@ -600,6 +615,7 @@ impl JoinRules {
         hold_threads: true,
         reload_roots: true,
         answer_in_order: true,
+        detach_waits: true,
     };
 }
 
@@ -648,6 +664,16 @@ pub enum JoinBroken {
     /// A core reaches device memory through a cached translation, or
     /// ordinary memory through an uncached one.
     MemoryType,
+    /// The IOMMU remembers a domain for a device that is not attached
+    /// to it, and no record the IOMMU has yet to answer says so: the
+    /// device goes on reaching what the domain maps after the call
+    /// that took it away has returned.
+    StaleDevice,
+    /// The IOMMU holds a translation, or a table pointer, of a domain
+    /// that no device is attached to and that no record it has yet to
+    /// answer names. The hardware layer sends nothing to a unit for
+    /// such a domain (H5-6), so nothing would ever take it out.
+    UnattachedEntry,
     /// Records, requests and the cores' states disagree.
     Requests,
     /// A party has answered a record while it has yet to answer an
@@ -684,6 +710,9 @@ struct Record<const O: usize, const K: usize> {
     /// Threads that other cores were running and that must stop, by
     /// object, with the birth stamp.
     threads: [Option<u64>; O],
+    /// The devices taken from a domain that stays, by object: the
+    /// IOMMU forgets which domain it remembered for each.
+    devices: [bool; O],
     /// The cores that have not answered yet.
     waiting: [bool; K],
     /// Whether the IOMMU has yet to answer.
@@ -711,6 +740,10 @@ impl<const O: usize, const K: usize> Record<O, K> {
 
     fn names_table(&self, table: ObjId, born: u64) -> bool {
         self.tables.get(usize::from(table.0)).copied().flatten() == Some(born)
+    }
+
+    fn names_device(&self, device: usize) -> bool {
+        self.devices.get(device).copied() == Some(true)
     }
 
     /// Whether this record is the one that tells of the translation's
@@ -751,9 +784,10 @@ struct Naming<const O: usize> {
     spaces: [Option<u64>; O],
     tables: [Option<u64>; O],
     threads: [Option<u64>; O],
+    devices: [bool; O],
     device: bool,
-    /// What counts against the record's room: mappings, tables and
-    /// spaces. Threads do not: a core runs one.
+    /// What counts against the record's room: mappings, tables,
+    /// spaces and devices. Threads do not: a core runs one.
     weight: usize,
 }
 
@@ -788,6 +822,7 @@ impl<const O: usize> Naming<O> {
         spaces: [None; O],
         tables: [None; O],
         threads: [None; O],
+        devices: [false; O],
         device: false,
         weight: 0,
     };
@@ -823,11 +858,15 @@ impl<const O: usize> Naming<O> {
                 }
             }
         }
+        for (have, new) in self.devices.iter_mut().zip(step.devices.iter()) {
+            *have |= *new;
+        }
         self.device |= step.device;
         let count = |list: &[Option<u64>; O]| list.iter().flatten().count();
         self.weight = count(&self.spaces)
             .saturating_add(count(&self.tables))
-            .saturating_add(self.mappings.iter().flatten().count());
+            .saturating_add(self.mappings.iter().flatten().count())
+            .saturating_add(self.devices.iter().filter(|d| **d).count());
         Ok(())
     }
 }
@@ -843,6 +882,10 @@ pub struct Joined<const O: usize, const CN: usize, const K: usize> {
     /// The table pointer each core remembers, and the IOMMU's.
     walks: [Option<Walk>; K],
     iowalk: Option<Walk>,
+    /// The domain the IOMMU remembers for each device, by the
+    /// device's object: what it read from the device's entry when the
+    /// device last asked for something, with the domain's birth stamp.
+    iodev: [Option<(ObjId, u64)>; O],
     /// What each core is running, if the model says (a core of which it
     /// says nothing stands for one running some thread or other).
     running: [Option<Run>; K],
@@ -871,6 +914,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             iotlb: [None; TLB],
             walks: [None; K],
             iowalk: None,
+            iodev: [None; O],
             running: [None; K],
             fpu: [None; K],
             records: [None; K],
@@ -912,6 +956,17 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             .iter()
             .flatten()
             .any(|t| t.frame == frame && permits(t.access, wanted))
+    }
+
+    /// The domain the IOMMU remembers for the device, if any. For
+    /// checkers.
+    #[must_use]
+    pub fn device_remembers(&self, device: ObjId) -> Option<ObjId> {
+        self.iodev
+            .get(usize::from(device.0))
+            .copied()
+            .flatten()
+            .map(|(domain, _)| domain)
     }
 
     /// The thread the core is running, if the model says.
@@ -1155,6 +1210,8 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 control,
                 dst,
             } => done(caps.make_dma_domain(untyped, control, dst)),
+            KernelCall::Attach { domain, device } => done(caps.attach(domain, device)),
+            KernelCall::Detach { domain, device } => done(caps.detach_from(domain, device)),
             KernelCall::Bind { grant, space, dst } => done(caps.bind_grant(grant, space, dst)),
             KernelCall::Move { src, dst } => done(caps.move_cap(src, dst)),
             KernelCall::Delete { slot, budget } => caps.delete(slot, budget),
@@ -1445,6 +1502,22 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 if !t.dma {
                     return Ok(JoinOutcome::Fault);
                 }
+                // A device asks: the IOMMU reads the device's entry,
+                // unless it remembers one. The step stands for any
+                // device that can get through to this domain, so every
+                // device attached to it is read; one the IOMMU still
+                // remembers this domain for, attached or not, gets
+                // through as well.
+                let domain = (t.space, t.space_born);
+                let attached = self.caps.objs.iter().zip(self.iodev.iter_mut());
+                for (o, remembered) in attached {
+                    if o.kind == Some(Kind::Device) && o.attached == Some(domain) {
+                        *remembered = Some(domain);
+                    }
+                }
+                if !self.iodev.iter().flatten().any(|d| *d == domain) {
+                    return Ok(JoinOutcome::Fault);
+                }
                 self.iowalk = Some(w);
                 Self::load(&mut self.iotlb, t)
             }
@@ -1462,6 +1535,12 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 // The entry is read where the pointer leads: in this
                 // table, if the mapping is still written there.
                 if (c.table, c.table_born) != (w.table, w.table_born) || t.dma != core.is_none() {
+                    return Ok(JoinOutcome::Fault);
+                }
+                // The IOMMU walks for a device it remembers that
+                // domain for, and for no other.
+                let domain = (c.space, c.space_born);
+                if core.is_none() && !self.iodev.iter().flatten().any(|d| *d == domain) {
                     return Ok(JoinOutcome::Fault);
                 }
                 // It is a translation of the address space the pointer
@@ -1617,6 +1696,20 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             }
             if self.iowalk.is_some_and(|w| record.forgets(&w)) {
                 self.iowalk = None;
+            }
+            // The entry of each device named, and of every device the
+            // IOMMU remembered a domain for that the record names
+            // because it is gone.
+            for (device, remembered) in self.iodev.iter_mut().enumerate() {
+                let gone = remembered.is_some_and(|(domain, born)| {
+                    record.names_space(domain, born)
+                        && !self.caps.objs.get(usize::from(domain.0)).is_some_and(|o| {
+                            o.kind == Some(Kind::DmaDomain) && o.born == born && o.caps != 0
+                        })
+                });
+                if record.names_device(device) || gone {
+                    *remembered = None;
+                }
             }
         }
         if any {
@@ -1836,13 +1929,15 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             spaces,
             tables,
             threads,
+            devices,
             device,
             ..
         } = named;
         let own = mappings.iter().any(Option::is_some)
             || spaces.iter().any(Option::is_some)
             || tables.iter().any(Option::is_some)
-            || threads.iter().any(Option::is_some);
+            || threads.iter().any(Option::is_some)
+            || devices.iter().any(|d| *d);
         if !own {
             let again = Self::apply(&mut self.caps, call, by).map_err(|_| JoinError::Internal)?;
             if again != progress {
@@ -1880,7 +1975,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         self.post(
             core,
             (mappings, placed),
-            [spaces, tables, threads],
+            ([spaces, tables, threads], devices),
             device,
             progress,
         )
@@ -2030,9 +2125,43 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 }
             }
         }
+        // Devices the call takes from a domain that stays: by
+        // `Detach`, or with the device's last capability. The IOMMU
+        // may remember the domain for each, and is told to forget it.
+        // (A domain that goes is named itself, and with it everything
+        // the IOMMU remembers of it.) A domain left with no device is
+        // named as well: all the IOMMU holds of it goes now, because
+        // nothing is sent to a unit for a domain no device is attached
+        // to (H5-6), so nothing could take it out later.
+        let mut devices = [false; O];
+        if self.rules.detach_waits {
+            let pairs = caps.objs.iter().zip(after.objs.iter());
+            for ((before, now), named) in pairs.zip(devices.iter_mut()) {
+                let Some((domain, born)) = before.attached else {
+                    continue;
+                };
+                let same = now.kind == Some(Kind::Device) && now.attached == before.attached;
+                let Some(left) = after.objs.get(usize::from(domain.0)) else {
+                    return Err(JoinError::Internal);
+                };
+                let stays =
+                    left.kind == Some(Kind::DmaDomain) && left.born == born && left.caps != 0;
+                if same || !stays {
+                    continue;
+                }
+                *named = true;
+                device = true;
+                if left.devices == 0 {
+                    *spaces
+                        .get_mut(usize::from(domain.0))
+                        .ok_or(JoinError::Internal)? = Some(born);
+                }
+            }
+        }
         let count = |list: &[Option<u64>; O]| list.iter().flatten().count();
         let weight = count(&spaces).saturating_add(count(&tables));
         let weight = weight.saturating_add(mappings.iter().flatten().count());
+        let weight = weight.saturating_add(devices.iter().filter(|d| **d).count());
         if removed > ROOM {
             return Err(JoinError::Internal);
         }
@@ -2042,6 +2171,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             spaces,
             tables,
             threads,
+            devices,
             device,
             weight,
         })
@@ -2192,11 +2322,11 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         &mut self,
         core: usize,
         mappings: ([Option<Translation>; ROOM], [bool; ROOM]),
-        objects: [[Option<u64>; O]; 3],
+        objects: ([[Option<u64>; O]; 3], [bool; O]),
         device: bool,
         then: Progress,
     ) -> Result<JoinOutcome, JoinError> {
-        let [spaces, tables, threads] = objects;
+        let ([spaces, tables, threads], devices) = objects;
         let mut waiting = [true; K];
         *waiting.get_mut(core).ok_or(JoinError::Internal)? = false;
         self.posted = self.posted.checked_add(1).ok_or(JoinError::Internal)?;
@@ -2207,6 +2337,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             spaces,
             tables,
             threads,
+            devices,
             waiting,
             iommu: device && self.rules.iommu_answers,
             asked_iommu: device && self.rules.iommu_answers,
@@ -2260,7 +2391,8 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 || (r.mappings.iter().all(Option::is_none)
                     && r.spaces.iter().all(Option::is_none)
                     && r.tables.iter().all(Option::is_none)
-                    && r.threads.iter().all(Option::is_none))
+                    && r.threads.iter().all(Option::is_none)
+                    && r.devices.iter().all(|d| !*d))
             {
                 return Err(JoinBroken::Requests);
             }
@@ -2404,6 +2536,45 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             });
             if !whole {
                 return Err(JoinBroken::NoKernelHalf);
+            }
+        }
+        // What the IOMMU remembers of each device is where the device
+        // is attached, or a record it has yet to answer says that it
+        // is not: one that names the device, or the domain as gone.
+        let waited_for = |domain: ObjId, born: u64| {
+            let mut records = self.records.iter().flatten();
+            records.any(|r| r.iommu && r.names_space(domain, born))
+        };
+        for (id, remembered) in self.iodev.iter().enumerate() {
+            let Some((domain, born)) = *remembered else {
+                continue;
+            };
+            let attached = self.caps.objs.get(id).is_some_and(|o| {
+                o.kind == Some(Kind::Device) && o.attached == Some((domain, born))
+            });
+            let named = self
+                .records
+                .iter()
+                .flatten()
+                .any(|r| r.iommu && r.names_device(id));
+            if !attached && !named && !waited_for(domain, born) {
+                return Err(JoinBroken::StaleDevice);
+            }
+        }
+        // And it holds nothing of a domain no device is attached to,
+        // unless a record it has yet to answer names the domain.
+        let domains = self
+            .iotlb
+            .iter()
+            .flatten()
+            .map(|t| (t.space, t.space_born))
+            .chain(self.iowalk.iter().map(|w| (w.space, w.space_born)));
+        for (domain, born) in domains {
+            let attached = self.caps.objs.get(usize::from(domain.0)).is_some_and(|o| {
+                o.kind == Some(Kind::DmaDomain) && o.born == born && o.devices != 0
+            });
+            if !attached && !waited_for(domain, born) {
+                return Err(JoinBroken::UnattachedEntry);
             }
         }
         // The cores, and the IOMMU as one more holder of translations.

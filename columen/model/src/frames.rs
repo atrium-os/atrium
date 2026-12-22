@@ -398,7 +398,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let o = self.obj_mut(id)?;
         let born = o.born;
         match o.kind {
-            Some(Kind::AddressSpace | Kind::DmaDomain) => {
+            Some(kind @ (Kind::AddressSpace | Kind::DmaDomain)) => {
                 if let Some((top, top_born)) = o.table.take() {
                     let t = self.obj_mut(top)?;
                     if t.kind != Some(Kind::PageTable) || t.born != top_born {
@@ -406,8 +406,12 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                     }
                     t.installed = None;
                 }
+                if kind == Kind::DmaDomain {
+                    self.detach_devices(id)?;
+                }
                 Ok(())
             }
+            Some(Kind::Device) => self.detach_device(id),
             Some(Kind::PageTable) => {
                 let Some((above, _)) = o.installed else {
                     return Ok(());

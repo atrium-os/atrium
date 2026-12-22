@@ -1163,7 +1163,9 @@ whole after the region is built.
     control register gets the whole register cleared, must read nought,
     and is then waited for, `OFF_LOOKS` looks at most, until its status
     says that no command is read and no log written; no other register
-    of it is written before that: the review of b485f96), `start` (the 65 536 entries
+    of it is written before that: the review of b485f96; where the
+    firmware's reader and the unit's writer stood in its event log is
+    read before and said if they differ, `left_unread`), `start` (the 65 536 entries
     blocked, the answer word, then table base, command buffer, head, tail,
     exclusion base nought, control, read back equal), `command`, `wait`.
     `x86_64::Machine` goes through the same functions.
