@@ -23506,7 +23506,9 @@ tessera_fs_scrub_compact_one(struct tessera_mount *tmp_,
 		return (ENOENT);
 	if (tessera_decode_registry_entry(regv, &re) != TESSERA_OK)
 		return (EIO);
-	/* Republished or moved since the scan, or not plain: leave it. */
+	/* Republished or moved since the scan, or not plain: leave it. A key
+	 * group's pack is never rebuilt here, so a backup slot's group
+	 * (kept from GC, backup.md §12.3) is never compacted either. */
 	if (re.start_sector != p->start || re.length_sectors != p->len ||
 	    re.flags != p->flags ||
 	    (re.flags & TESSERA_REGISTRY_FLAG_KEY_GROUP) != 0 ||
@@ -39134,18 +39136,33 @@ tessera_bk_recv_take(struct tessera_mount *t, uint64_t group, int *slot)
 	return (*slot < 0 ? EBUSY : 0);
 }
 
+/* How long a copy may hold the source's gate while it reads the records
+ * (it stops creates and commits for every persona meanwhile). */
+static int tessera_bk_capture_max_ms = 2000;
+SYSCTL_INT(_kern_tessera, OID_AUTO, backup_capture_max_ms, CTLFLAG_RWTUN,
+    &tessera_bk_capture_max_ms, 0,
+    "Longest a backup copy holds the source's flush gate (EBUSY past it)");
+
 /* The domain's records in the source's committed inode tree, ascending,
- * into j->all. Called under the source's gate. Bounded by
- * kern.tessera.backup_max_bytes (E2BIG). */
+ * into j->all. Called under the source's gate: the in-memory inode tree
+ * changes only in a commit, which needs the gate, and a commit writes the
+ * blobs it names into packs first, so every id these records name is in a
+ * pack of the group (kept from GC by the source slot). Bounded by
+ * kern.tessera.backup_max_bytes (E2BIG) and backup_capture_max_ms (EBUSY). */
 static int
 tessera_bk_capture(struct tessera_bk_job *j)
 {
+	sbintime_t t0 = sbinuptime(), lim;
 	tessera_btree_cursor_t *c;
 	tessera_inode_record_t r;
 	uint8_t k[4];
-	uint32_t last = 0;
+	uint32_t last = 0, seen = 0;
 	int g, rc = 0;
 
+	KASSERT(j->src->flush_in_progress &&
+	    j->src->flush_gate_owner == curthread,
+	    ("tessera backup: records captured outside the gate"));
+	lim = (sbintime_t)MAX(tessera_bk_capture_max_ms, 1) * SBT_1MS;
 	if (j->src->inode_tree == NULL)
 		return (EIO);
 	c = tessera_btree_seek_first(j->src->inode_tree);
@@ -39166,6 +39183,10 @@ tessera_bk_capture(struct tessera_bk_job *j)
 			break;
 		}
 		last = r.inode_no;
+		if ((++seen & 1023) == 0 && sbinuptime() - t0 > lim) {
+			rc = EBUSY;
+			break;
+		}
 		if (tessera_bk_in_domain(j, &r)) {
 			if (j->nall == j->capall) {
 				uint32_t nc = j->capall ? j->capall * 2 : 1024;
@@ -39198,6 +39219,11 @@ tessera_bk_capture(struct tessera_bk_job *j)
 	}
 	tessera_btree_cursor_free(c);
 	explicit_bzero(&r, sizeof(r));
+	printf("tessera_fs: backup copy of group %ju held the source's gate "
+	    "%ju ms reading %u records%s\n", (uintmax_t)j->group,
+	    (uintmax_t)((sbinuptime() - t0) / SBT_1MS), j->nall,
+	    rc == EBUSY ? " (past kern.tessera.backup_capture_max_ms; "
+	    "refused)" : "");
 	return (rc);
 }
 

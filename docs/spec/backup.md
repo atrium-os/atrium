@@ -644,3 +644,13 @@ another jail; GC with two versions as 12.4.
   The check's results now go to a file in the guest and are printed twice
   at the end. The host keeps the first whole copy of each, since kernel
   console lines had cut into one.
+- Review of the one-commit hold (no High or Medium) taken in. Compaction
+  never rebuilds a key group's pack (a comment at
+  `tessera_fs_scrub_compact_one`, which already refuses them). The capture
+  asserts that it holds the gate. It also reads only committed state: the
+  in-memory inode tree changes only in a commit, and a commit packs the
+  blobs it names first. It logs how long it held the gate and answers EBUSY
+  past `kern.tessera.backup_capture_max_ms` (2000).
+  Open (Low): end or refuse a copy when the source falls below a free-space
+  floor, because the source slot stops the persona's reclaim for up to the
+  session's hour. Later: walk a pinned copy-on-write root without the gate.
