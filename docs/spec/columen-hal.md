@@ -1037,6 +1037,58 @@ holds a function on a root bus (an endpoint integrated in the root complex,
 with no port above it to refuse such requests) that says it can translate
 for itself (the ATS capability). Below a port the port refuses them.
 
+**H5-15. Where the kernel reaches device registers** (a design point of its
+own, for the review before any of it is written: it adds mappings to the
+kernel's half).
+
+Until now the kernel's half maps memory (the direct map), the image, the
+kernel's own pages and, during boot only, the read-only window. The registers
+of an IOMMU and configuration space are neither memory nor read-only, and the
+kernel needs both for good: a unit is driven at every unmap, and `Attach`
+reads a group's way again (H5-14).
+
+- A second fixed-offset region, the *device region*: `DEVICES + address`,
+  under top-table entries of its own, for addresses below 2^46. It is never
+  dropped.
+- What may be mapped there is decided by one list, the ranges the boot
+  already calls owned and keeps out of every block and every device's range
+  (C-H1-1): each unit's registers (512 KiB, pages of 4 KiB) and each range of
+  configuration space the MCFG names (pages of 2 MiB where the range is
+  aligned so, else 4 KiB). Nothing else: no memory, not the local interrupt
+  controller's page (the kernel uses its registers by MSR), nothing of
+  `WINDOW_NEVER` but units that lie there.
+- Every entry: written and read, never run, never the user's, uncached (the
+  window's flags plus write), global like the rest of the kernel's half.
+- Its tables come from free memory at boot, before the blocks are made, and
+  are in the kernel's own list (`Why::Tables`): at most 3 for each unit and 3
+  for each range of configuration space, with the bounds of the firmware
+  tables' reader (8 units, 8 segments) 48 pages.
+- The look at the kernel's half (`check_half`) is taken once, of the loader's
+  tables, before any of this exists. The device region gets a look of its own
+  after it is built and before the first register is touched: every leaf
+  under its top-table entries lies in an owned range, at `DEVICES + address`,
+  with exactly those flags, and no other top-table entry changed.
+- The configuration pages of an IOMMU's own function are in the region like
+  the rest of its bus (a page of 2 MiB cannot leave one function out); the
+  kernel reads and writes configuration space only through `pci::Config`,
+  whose implementation for the machine refuses an address outside the MCFG's
+  ranges. The root task's copy of configuration space still leaves those
+  pages out (H5-8), in pages of 4 KiB.
+- Two mappings of the same registers with different memory types are a fault
+  of their own on x86: both this one and the root task's device frames are
+  uncached, by the one constant.
+- An address above the processor's width is refused before it is mapped
+  (H5-13).
+- Started processors share the region: it is in the kernel's half, which a
+  started processor's table copies entry for entry.
+
+Questions for the review: (1) keep configuration space mapped for good, or map
+a group's functions only while `Attach` looks; (2) pages of 2 MiB for
+configuration space, or 4 KiB throughout at up to 129 tables a segment, so
+that the IOMMU's own function can be left out of the kernel's mapping too;
+(3) is one more look enough, or should the kernel's half be looked at again
+whole after the region is built.
+
 **As built so far** (hardware layer only, nothing of it is used by the boot
 yet; host tests, no run under KVM is due until the boot uses it):
 
