@@ -979,3 +979,47 @@ Two notes:
   - The copy's "records of one domain" filter keys on the job's domain,
     which is correct.
   I found nothing else.
+
+## Boundaries, horreumd core and binary (`e4f8eeab4`, `efc33ffa2`, `fca50958c`)
+
+PD-M1 and PD-L1 are taken in (boundaries, which load skips and restore
+leaves out, and a loud refusal of a salted copy), with a nested-domain
+VM check. horreumd matches §13.7:
+- The login uid counts only when the registry doesn't list it.
+- Curia and Scrinium count only when system-installed, in Personal.
+- RESTORE and RETIRE are theirs only.
+- Persona callers are scoped to their own persona.
+- `Purpose::Backup` is allowed only for `Label::Horreum` in sigillumd.
+- The node is 0600 to 65064 through devfs ruleset 37, behind a jaild
+  allowlist naming only horreumd.
+Read only, not run. No High or Medium.
+
+**Your questions**
+- **(a) Sigillum's sheet instead of a press token.** Yes, and it's
+  better. It is user verification (≥ `BiometricSecure`) on horreumd's
+  own connection, so a client can't replay or relay it. The words come
+  from horreumd's lookup of the version (persona, folder, time,
+  restore or delete), and the ceremony id is checked on the answer.
+  The service lock is dropped before the wait, so a pending sheet
+  blocks nobody else.
+- **(b) Caps with an 11-minute sheet.** They're enough. Only Curia and
+  Scrinium can start a sheet, and each holds at most 4 connections, so
+  at most 8 threads can wait. Persona callers' requests never wait on
+  anything. One Low (HD-L1): `serve` spawns the thread *before*
+  `slots.take(uid)`, so a flood of connects from one uid creates and
+  destroys a thread per connect. Take the slot in the accept loop and
+  close the connection unanswered there.
+- **(c) Can a restore land somewhere other than the folder the person
+  saw?** Not through horreumd. The descriptor comes only from Scrinium,
+  which made the folder in its own UI, and the kernel accepts only an
+  empty, `CAP_FSTAT`-only folder of the version's group owned by the
+  persona. The sheet names *what* is restored (the source folder and
+  its time) but not *where* (HD-L2). Have Scrinium send the new folder's
+  display name with the descriptor, and add "into <name>" to
+  `Purpose::Backup`. Scrinium is trusted for that name, as it is for
+  the descriptor.
+
+**HD-L3. 256 boundaries.** A persona with more than 256 nested domains
+(visible folders) fails its copy. Make the refusal say why ("too many
+folders of their own") in the status, and consider 4096, since a
+boundary is one inode number.
