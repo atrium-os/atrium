@@ -78,6 +78,7 @@ fn main() -> io::Result<()> {
         UnixListener::bind(socket)?
     };
     let mut purged = 0i64;
+    let mut known: Option<((u64, u64, i64, i64, i64, i64), AppRegistry)> = None;
     let mut refused_said = i64::MIN / 2;
     loop {
         let (mut conn, _) = match listener.accept() {
@@ -86,11 +87,23 @@ fn main() -> io::Result<()> {
             Err(e) => return Err(e),
         };
         let Ok((uid, _)) = portcullis_peer::uid_gid(conn.as_raw_fd()) else { continue };
-        // Read each time: an uninstalled or reinstalled Contacts changes uid.
-        let Ok(bindings) = AppRegistry::load(&registry) else {
-            eprintln!("albumd: the launch registry is unavailable");
-            continue;
-        };
+        // Read again whenever it changed: a reinstalled Contacts changes
+        // uid. Unchanged (same size, change time and inode), the last
+        // reading stands, so a burst of connections doesn't re-parse it.
+        let stamp = fs::metadata(&registry).ok().map(|m| {
+            use std::os::unix::fs::MetadataExt;
+            (m.ino(), m.len(), m.ctime(), m.ctime_nsec(), m.mtime(), m.mtime_nsec())
+        });
+        if stamp.is_none() || stamp != known.as_ref().map(|k| k.0) {
+            known = match (stamp, AppRegistry::load(&registry)) {
+                (Some(s), Ok(b)) => Some((s, b)),
+                _ => {
+                    eprintln!("albumd: the launch registry is unavailable");
+                    None
+                }
+            };
+        }
+        let Some((_, bindings)) = known.as_ref() else { continue };
         if bindings.uid_for_instance(&user, CONTACTS, Some(&publisher), persona) != Some(uid) {
             // Said at most once a minute, so a registry or publisher
             // mismatch shows in the log without a peer filling it.

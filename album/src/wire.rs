@@ -18,6 +18,9 @@ const OP_V1: u16 = 1;
 const WAIT: Duration = Duration::from_secs(2);
 /// A request: one card at most, with room for JSON's escaping.
 pub const MAX_REQUEST: usize = 256 << 10;
+/// Cards in one PutMany, at most; the request's own bound (256 KiB)
+/// holds too.
+pub const MAX_PUT_MANY: usize = 500;
 /// A reply: a page of summaries or one card.
 pub const MAX_REPLY: usize = 1 << 20;
 
@@ -31,6 +34,8 @@ pub enum Request {
     Prefix { hex: String },
     Find { text: String, n: u32 },
     Put { card: Card },
+    /// New cards together, at most [`MAX_PUT_MANY`] (import).
+    PutMany { cards: Vec<Card>, keep_both: bool },
     Delete { id: Id, rev: u64 },
     Deleted,
     Restore { id: Id },
@@ -49,6 +54,8 @@ pub enum Reply {
     Deleted(Vec<(i64, Summary)>),
     Groups(Vec<(String, u64)>),
     Ids(Vec<Id>),
+    /// One answer for each card of a PutMany, in order.
+    Each(Vec<Result<Id, Error>>),
     Failed(Error),
 }
 
@@ -152,6 +159,8 @@ pub fn answer(store: &mut Store, req: Request, now: i64) -> Reply {
         Request::Find { text, n: k } if text.len() <= 256 => store.find(&text, n(k)).map(Reply::Rows),
         Request::Find { .. } => Err(Error::Refused("the search is too long".into())),
         Request::Put { card } => store.put(card).map(Reply::Card),
+        Request::PutMany { cards, keep_both } if cards.len() <= MAX_PUT_MANY => store.put_new(cards, keep_both).map(Reply::Each),
+        Request::PutMany { .. } => Err(Error::Refused(format!("at most {MAX_PUT_MANY} cards at once"))),
         Request::Delete { id, rev } => store.delete(id, rev, now).map(|()| Reply::Done),
         Request::Deleted => store.purge(now).and_then(|_| store.deleted()).map(Reply::Deleted),
         Request::Restore { id } => store.restore(id).map(Reply::Card),

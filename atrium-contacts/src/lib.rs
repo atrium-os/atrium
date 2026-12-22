@@ -3,11 +3,34 @@
 //! comes in C2.
 
 pub mod cli;
+pub mod edit;
 
 /// Where Contacts (and its console) reach the persona's Album.
 pub const SOCKET: &str = "/atrium/sockets/contacts/contacts.sock";
 
 use atrium_contacts_decode::{Answer, Ask};
+
+/// Cards in groups Album takes in one PutMany: at most
+/// `album::wire::MAX_PUT_MANY`, and under its request bound in JSON.
+pub fn batches(cards: Vec<album::card::Card>) -> Vec<Vec<album::card::Card>> {
+    const ROOM: usize = album::wire::MAX_REQUEST - 16 * 1024;
+    let mut out: Vec<Vec<album::card::Card>> = Vec::new();
+    let mut size = 0;
+    for c in cards {
+        // Ids and revisions are Album's to give.
+        let c = album::card::Card { id: 0, rev: 0, ..c };
+        let n = serde_json::to_vec(&c).map_or(ROOM, |v| v.len() + 1);
+        match out.last_mut() {
+            Some(b) if b.len() < album::wire::MAX_PUT_MANY && size + n <= ROOM => b.push(c),
+            _ => {
+                out.push(vec![c]);
+                size = 0;
+            }
+        }
+        size += n;
+    }
+    out
+}
 
 /// Read a vCard file through a decoder session `start` opens: the file
 /// goes over as a descriptor, the cards come back in pages, each page's

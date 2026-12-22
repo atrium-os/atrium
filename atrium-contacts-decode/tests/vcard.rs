@@ -5,7 +5,7 @@ use atrium_contacts_decode::{write, Answer, Ask};
 
 const APPLE: &str = "BEGIN:VCARD\r\nVERSION:3.0\r\nPRODID:-//Apple Inc.//iPhone OS 17.0//EN\r\nN:Lovelace;Ada;Augusta;;\r\nFN:Ada Lovelace\r\nORG:Analytical Engines;Research;\r\nitem1.EMAIL;type=INTERNET;type=pref:ada@example.org\r\nitem1.X-ABLabel:_$!<Other>!$_\r\nTEL;type=CELL;type=VOICE;type=pref:+44 20 7946 0000\r\nitem2.ADR;type=HOME;type=pref:;;12 St James's\\nSquare;London;;SW1Y 4JH;United Kingdom\r\nBDAY;X-APPLE-OMIT-YEAR=1604:1604-12-10\r\nNOTE:Wrote the first\\, program.\\nTwo lines\r\nCATEGORIES:Friends,Math\r\nX-SOCIALPROFILE;type=twitter:x-apple:ada\r\nPHOTO;ENCODING=b;TYPE=JPEG:/9j/4AAQ\r\nEND:VCARD\r\n";
 
-const OLD: &str = "BEGIN:VCARD\nVERSION:2.1\nN;CHARSET=ISO-8859-1;ENCODING=QUOTED-PRINTABLE:M=FCller;J=FCrgen\nTEL;HOME;VOICE:030 1234567\nNOTE;ENCODING=QUOTED-PRINTABLE:line one=0D=0Aline=\n two\nEND:VCARD\n";
+const OLD: &str = "BEGIN:VCARD\nVERSION:2.1\nN;CHARSET=ISO-8859-1;ENCODING=QUOTED-PRINTABLE:M=FCller;J=FCrgen;;Dr.;Jr.\nX-OLD;CHARSET=ISO-8859-1;ENCODING=QUOTED-PRINTABLE:a=FC,b=0D=0Ac\nTEL;HOME;VOICE:030 1234567\nNOTE;ENCODING=QUOTED-PRINTABLE:line one=0D=0Aline=\n two\nEND:VCARD\n";
 
 #[test]
 fn an_apple_card_reads_with_its_labels_and_its_yearless_birthday() {
@@ -34,6 +34,12 @@ fn an_old_card_in_quoted_printable_latin1_reads() {
     assert_eq!((c.family.as_str(), c.given.as_str()), ("Müller", "Jürgen"));
     assert_eq!((c.phones[0].label.as_str(), c.phones[0].value.as_str()), ("home", "030 1234567"));
     assert_eq!(c.note, "line one\nline two");
+    assert_eq!((c.prefix.as_str(), c.suffix.as_str()), ("Dr.", "Jr."), "honorifics kept (C1-L3)");
+    let x = &c.extra[0];
+    assert_eq!((x.name.as_str(), x.value.as_str()), ("X-OLD", "aü\\,b\\nc"), "stored as 4.0 text (C1-L1)");
+    assert!(x.params.is_empty(), "no ENCODING or CHARSET kept");
+    let back = read(&write::cards([c])).cards.remove(0);
+    assert_eq!((back.prefix.as_str(), back.suffix.as_str(), back.extra[0].value.as_str()), ("Dr.", "Jr.", "aü\\,b\\nc"));
 }
 
 #[test]
@@ -105,4 +111,16 @@ fn the_session_pages_cards_and_says_what_it_left_out() {
     assert!(d.call(Ask::Page { from: 1001 }, None).is_err());
     let frame = Answer::Page { cards: vec![b'x'; atrium_contacts_decode::PAGE_BYTES], next: None }.to_frame();
     assert!(Answer::from_frame(&frame, atrium_contacts_decode::MAX_ANSWER).is_ok());
+}
+
+#[test]
+fn a_long_quoted_printable_line_is_read_in_linear_time() {
+    // C1-L4: a big head naming QUOTED-PRINTABLE, then soft breaks only.
+    let head = format!("X-{}", "A".repeat(100_000));
+    let evil = format!("BEGIN:VCARD\nFN:A\n{head};ENCODING=QUOTED-PRINTABLE:={}\nEND:VCARD\n", "\n=".repeat(200_000));
+    let t = std::time::Instant::now();
+    let r = read(&evil);
+    assert!(t.elapsed() < std::time::Duration::from_secs(5), "took {:?}", t.elapsed());
+    assert_eq!(r.cards.len(), 1, "{:?}", r.left_out);
+    assert_eq!(r.left_out.get("a line too long"), Some(&1));
 }

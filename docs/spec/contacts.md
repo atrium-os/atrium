@@ -255,6 +255,16 @@ These changes replace what §2 and §4 say where the two differ.
   a number with one already kept are left out unless `--keep-both`
   (merging with a preview is the window's, C2). **`contacts export
   [--group G]`** writes vCard 4.0 to standard output.
+- **Review C1 taken in**: N's prefix and suffix are kept (`Card.prefix`,
+  `Card.suffix`, written back in N; L3); a 2.1 quoted-printable value of
+  a kept property is decoded and stored escaped as 4.0, with no
+  ENCODING/CHARSET (L1); whether a line is quoted-printable is read once
+  as it starts, so a long one is read in linear time (L4, test);
+  import goes in `PutMany` batches (at most 500 cards and under the
+  256 KiB request, one transaction, an answer per card; Album leaves out
+  cards sharing an email or number with one kept, or one earlier in the
+  batch, unless keep-both) (L2); albumd reads the registry again only when
+  its inode, size or times changed.
 - Not yet: photos (they need the image decoder and a size; later),
   merging, Contacts' manifest naming `decoders = ["contacts"]` (C2,
   with the window and bundle). Tests: 5 decoder and writer, 2 writer

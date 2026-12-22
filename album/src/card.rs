@@ -71,6 +71,12 @@ pub struct Card {
     /// The name as shown, if the person set one ("Dr Priya Rao").
     #[serde(default)]
     pub display: String,
+    /// Honorifics before and after the name ("Dr", "Jr"): kept so a
+    /// card written back (export, CardDAV) loses nothing (review C1-L3).
+    #[serde(default)]
+    pub prefix: String,
+    #[serde(default)]
+    pub suffix: String,
     #[serde(default)]
     pub nicknames: Vec<String>,
     #[serde(default)]
@@ -153,7 +159,7 @@ pub fn extra_name_ok(n: &str) -> bool {
 impl Card {
     /// Refuse anything out of bounds or out of shape, saying which.
     pub fn check(&self) -> Result<(), &'static str> {
-        for (s, what) in [(&self.given, "the given name"), (&self.family, "the family name"), (&self.display, "the shown name"), (&self.org, "the organization"), (&self.title, "the title")] {
+        for (s, what) in [(&self.given, "the given name"), (&self.family, "the family name"), (&self.display, "the shown name"), (&self.prefix, "the name's prefix"), (&self.suffix, "the name's suffix"), (&self.org, "the organization"), (&self.title, "the title")] {
             line(s, MAX_FIELD, what)?;
         }
         list(&self.nicknames, "too many nicknames")?;
@@ -217,7 +223,7 @@ impl Card {
 
     fn text_len(&self) -> usize {
         let l = |v: &[Labeled]| v.iter().map(|l| l.label.len() + l.value.len()).sum::<usize>();
-        self.given.len() + self.family.len() + self.display.len() + self.org.len() + self.title.len() + self.note.len()
+        self.given.len() + self.family.len() + self.display.len() + self.prefix.len() + self.suffix.len() + self.org.len() + self.title.len() + self.note.len()
             + self.nicknames.iter().map(String::len).sum::<usize>()
             + l(&self.emails) + l(&self.phones) + l(&self.urls)
             + self.addresses.iter().map(|a| a.label.len() + a.street.len() + a.city.len() + a.region.len() + a.code.len() + a.country.len()).sum::<usize>()

@@ -210,3 +210,24 @@ fn an_id_prefix_names_a_live_or_deleted_card() {
     assert!(s.with_prefix("zzzz").is_err());
     assert!(s.with_prefix(&"0".repeat(33)).is_err());
 }
+
+#[test]
+fn many_new_cards_go_in_together_each_answered() {
+    let (_d, mut s) = store();
+    let mut bad = person("", "", "");
+    bad.note = "nameless".into();
+    let mut old = person("Old", "Card", "");
+    old.id = 5;
+    let r = s.put_new(vec![person("Ada", "Lovelace", "a@x.org"), bad, old, person("Bob", "Moss", ""), person("A", "L", "A@x.org")], false).unwrap();
+    assert_eq!(r[4], Err(Error::Alike), "the same email earlier in the batch");
+    let r2 = s.put_new(vec![person("A", "L", "a@x.org")], true).unwrap();
+    assert!(r2[0].is_ok(), "kept both when asked");
+    s.delete(r2[0].clone().unwrap(), 1, 0).unwrap();
+    assert!(r[0].is_ok() && r[3].is_ok());
+    assert!(matches!(r[1], Err(Error::Refused(_))) && matches!(r[2], Err(Error::Refused(_))));
+    assert_eq!(s.count().unwrap(), 2);
+    assert_eq!(s.find("ada", 5).unwrap().len(), 1, "indexed as one put would");
+    assert_eq!(s.same_person(&person("", "", "a@x.org")).unwrap(), vec![*r[0].as_ref().unwrap()]);
+    let too_many: Vec<Card> = (0..501).map(|i| person(&format!("P{i}"), "", "")).collect();
+    assert!(matches!(wire::answer(&mut s, Request::PutMany { cards: too_many, keep_both: true }, 0), Reply::Failed(Error::Refused(_))));
+}

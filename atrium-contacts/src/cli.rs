@@ -37,7 +37,8 @@ usage: contacts count
        contacts groups
        contacts import FILE [--keep-both]
        contacts export [--group GROUP]   (vCard 4.0 to standard output)
-FIELDS: --given G --family F --name SHOWN --org O --title T --note N
+FIELDS: --given G --family F --name SHOWN --prefix P --suffix S
+        --org O --title T --note N
         --email [LABEL=]ADDRESS --phone [LABEL=]NUMBER --link [LABEL=]URL
         --nickname N --group G --birthday YYYY-MM-DD|MM-DD
         (each of --email, --phone, --link, --nickname, --group may be
@@ -308,28 +309,26 @@ impl Cli<'_> {
         let file = open_regular(path).map_err(|e| Stop::Failed(format!("{}: {e}", self.say(path))))?;
         let d = self.env.decode(file).map_err(Stop::Failed)?;
         let (mut added, mut alike, mut refused) = (0u64, 0u64, Vec::<String>::new());
-        for card in d.cards {
-            // Album checks every card again; ids and revisions are ours.
-            let card = Card { id: 0, rev: 0, ..card };
-            if !keep_both {
-                match self.call(&Request::SamePerson { card: card.clone() })? {
-                    Reply::Ids(ids) if !ids.is_empty() => {
-                        alike += 1;
-                        continue;
-                    }
-                    Reply::Ids(_) => {}
-                    r => return Err(unexpected(&r)),
-                }
-            }
-            match self.env.album(&Request::Put { card }) {
-                Ok(Reply::Card(_)) => added += 1,
-                Ok(Reply::Failed(album::store::Error::Full)) => {
-                    refused.push("the address book is full; the rest were not added".into());
-                    break;
-                }
-                Ok(Reply::Failed(e)) => refused.push(e.to_string()),
+        let mut full = false;
+        for batch in crate::batches(d.cards) {
+            let n = batch.len();
+            let each = match self.env.album(&Request::PutMany { cards: batch, keep_both }) {
+                Ok(Reply::Each(each)) if each.len() == n => each,
+                Ok(Reply::Failed(e)) => return Err(Stop::Failed(format!("{added} added, then: {e}"))),
                 Ok(r) => return Err(unexpected(&r)),
                 Err(e) => return Err(Stop::Failed(format!("{added} added, then: {e}"))),
+            };
+            for r in each {
+                match r {
+                    Ok(_) => added += 1,
+                    Err(album::store::Error::Alike) => alike += 1,
+                    Err(album::store::Error::Full) => full = true,
+                    Err(e) => refused.push(e.to_string()),
+                }
+            }
+            if full {
+                refused.push("the address book is full; the rest were not added".into());
+                break;
             }
         }
         writeln!(self.out, "{added} added")?;
@@ -382,6 +381,8 @@ impl Cli<'_> {
                 "--given" => c.given = v,
                 "--family" => c.family = v,
                 "--name" => c.display = v,
+                "--prefix" => c.prefix = v,
+                "--suffix" => c.suffix = v,
                 "--org" => c.org = v,
                 "--title" => c.title = v,
                 "--note" => c.note = v,
@@ -426,8 +427,10 @@ impl Cli<'_> {
                 t.push_str(&format!("{k}\t{}\n", v.replace('\n', "\n\t")));
             }
         };
+        put("prefix", &c.prefix);
         put("given", &c.given);
         put("family", &c.family);
+        put("suffix", &c.suffix);
         put("org", &c.org);
         put("title", &c.title);
         for n in &c.nicknames {

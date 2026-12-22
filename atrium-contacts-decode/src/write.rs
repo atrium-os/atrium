@@ -83,8 +83,8 @@ pub fn card(c: &Card, out: &mut String) {
     l("BEGIN:VCARD".into());
     l("VERSION:4.0".into());
     l(format!("FN:{}", text(&c.name())));
-    if !c.given.is_empty() || !c.family.is_empty() {
-        l(format!("N:{};{};;;", text(&c.family), text(&c.given)));
+    if !c.given.is_empty() || !c.family.is_empty() || !c.prefix.is_empty() || !c.suffix.is_empty() {
+        l(format!("N:{};{};;{};{}", text(&c.family), text(&c.given), text(&c.prefix), text(&c.suffix)));
     }
     if !c.nicknames.is_empty() {
         l(format!("NICKNAME:{}", c.nicknames.iter().map(|n| text(n)).collect::<Vec<_>>().join(",")));

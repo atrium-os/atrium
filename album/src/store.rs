@@ -9,7 +9,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
-use redb::{Database, MultimapTableDefinition, ReadableTable, ReadableTableMetadata, TableDefinition};
+use redb::{Database, MultimapTableDefinition, ReadableMultimapTable, ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::{Deserialize, Serialize};
 
 use crate::card::{Card, Id};
@@ -40,6 +40,9 @@ pub enum Error {
     NotFound,
     /// [`MAX_CARDS`] already.
     Full,
+    /// Shares an email or a number with a card already kept (import
+    /// without keep-both).
+    Alike,
     /// The disk said no.
     Disk(String),
 }
@@ -51,6 +54,7 @@ impl std::fmt::Display for Error {
             Error::Stale => write!(f, "it changed meanwhile; look again"),
             Error::NotFound => write!(f, "there is no such card"),
             Error::Full => write!(f, "the address book is full ({MAX_CARDS} cards)"),
+            Error::Alike => write!(f, "looks like a card already kept"),
             Error::Disk(e) => write!(f, "the store: {e}"),
         }
     }
@@ -221,6 +225,65 @@ impl Store {
                 }
             }
         }
+        Ok(out)
+    }
+
+    /// Keep several new cards (ids 0) in one transaction: each gets its own
+    /// answer, a refused card doesn't stop the others (review C1-L2).
+    /// Unless `keep_both`, a card sharing an email or a number with one
+    /// kept (or one earlier in `cards`) is [`Error::Alike`] and not kept.
+    pub fn put_new(&mut self, cards: Vec<Card>, keep_both: bool) -> Result<Vec<Result<Id, Error>>, Error> {
+        let w = self.db.begin_write().map_err(disk)?;
+        let mut out = Vec::with_capacity(cards.len());
+        {
+            let mut table = w.open_table(CARDS).map_err(disk)?;
+            let mut order = w.open_table(ORDER).map_err(disk)?;
+            let mut words = w.open_multimap_table(WORDS).map_err(disk)?;
+            let mut count = table.len().map_err(disk)?;
+            for mut card in cards {
+                if card.id != 0 {
+                    out.push(Err(Error::Refused("only new cards come in together".into())));
+                    continue;
+                }
+                if let Err(why) = card.check() {
+                    out.push(Err(Error::Refused(why.into())));
+                    continue;
+                }
+                if count >= MAX_CARDS {
+                    out.push(Err(Error::Full));
+                    continue;
+                }
+                if !keep_both {
+                    let mut alike = false;
+                    for k in card.words().into_iter().filter(|k| k.starts_with("e:") || k.starts_with("p:")) {
+                        if words.get(k.as_str()).map_err(disk)?.next().is_some() {
+                            alike = true;
+                            break;
+                        }
+                    }
+                    if alike {
+                        out.push(Err(Error::Alike));
+                        continue;
+                    }
+                }
+                loop {
+                    card.id = fresh_id()?;
+                    if card.id != 0 && table.get(card.id).map_err(disk)?.is_none() {
+                        break;
+                    }
+                }
+                card.rev = 1;
+                let bytes = serde_json::to_vec(&card).map_err(disk)?;
+                table.insert(card.id, bytes.as_slice()).map_err(disk)?;
+                order.insert(order_key(&card).as_str(), card.id).map_err(disk)?;
+                for k in keys(&card) {
+                    words.insert(k.as_str(), card.id).map_err(disk)?;
+                }
+                count += 1;
+                out.push(Ok(card.id));
+            }
+        }
+        w.commit().map_err(disk)?;
         Ok(out)
     }
 

@@ -129,3 +129,16 @@ fn export_can_take_one_group() {
     let v = b.ok(&["export", "--group", "Family"]);
     assert!(v.contains("FN:A\r\n") && !v.contains("FN:B\r\n"), "{v}");
 }
+
+#[test]
+fn import_batches_fit_album_s_request_bound() {
+    let big = |i: usize| album::card::Card { given: format!("P{i}"), note: "n".repeat(10_000), ..album::card::Card::default() };
+    let b = atrium_contacts::batches((0..100).map(big).collect());
+    assert!(b.len() > 1);
+    for x in &b {
+        let req = album::wire::Request::PutMany { cards: x.clone(), keep_both: false };
+        assert!(serde_json::to_vec(&req).unwrap().len() <= album::wire::MAX_REQUEST);
+    }
+    let small = atrium_contacts::batches((0..1200).map(|i| album::card::Card { given: format!("P{i}"), ..album::card::Card::default() }).collect());
+    assert_eq!(small.iter().map(Vec::len).collect::<Vec<_>>(), [500, 500, 200]);
+}

@@ -45,11 +45,11 @@ fn lines(text: &str) -> impl Iterator<Item = Result<String, &'static str>> + '_ 
     let mut raw = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).peekable();
     std::iter::from_fn(move || {
         let mut line = raw.next()?.to_string();
+        // Whether the value is quoted-printable is the head's, read once
+        // as the line starts (review C1-L4: never again as it grows).
+        let qp = line.split_once(':').is_some_and(|(h, _)| h.to_ascii_uppercase().contains("QUOTED-PRINTABLE"));
         loop {
-            let qp_soft = line.ends_with('=') && {
-                let head = line.split_once(':').map_or("", |(h, _)| h).to_ascii_uppercase();
-                head.contains("QUOTED-PRINTABLE")
-            };
+            let qp_soft = qp && line.ends_with('=');
             match raw.peek() {
                 // A soft break comes first: its next line is taken whole.
                 Some(n) if qp_soft && !n.is_empty() => {
@@ -337,6 +337,8 @@ fn card(props: &[Line], read: &mut Read) -> Option<Card> {
                 let given = one(parts.get(1).copied().unwrap_or(""));
                 let more = one(parts.get(2).copied().unwrap_or(""));
                 c.given = clean(&format!("{given} {more}"), false, MAX_FIELD);
+                c.prefix = one(parts.get(3).copied().unwrap_or(""));
+                c.suffix = one(parts.get(4).copied().unwrap_or(""));
             }
             "NICKNAME" => {
                 for n in split_value(&text, ',') {
@@ -405,6 +407,11 @@ fn card(props: &[Line], read: &mut Read) -> Option<Card> {
                     .filter(|(k, _)| k != "ENCODING" && k != "CHARSET")
                     .map(|(k, v)| (k.clone(), clean(v, false, MAX_FIELD)))
                     .collect();
+                // Stored as vCard 4.0 text, still escaped: a 2.1
+                // quoted-printable value, decoded above, is escaped again
+                // (review C1-L1).
+                let qp = p.param("ENCODING").any(|e| e.eq_ignore_ascii_case("QUOTED-PRINTABLE"));
+                let text = if qp { text.replace('\\', "\\\\").replace('\n', "\\n").replace(',', "\\,").replace(';', "\\;") } else { text };
                 let value = clean(&text, false, MAX_FIELD + 1);
                 let x = Extra { name: p.name.clone(), params, value };
                 let fits = album::card::extra_name_ok(&x.name)
