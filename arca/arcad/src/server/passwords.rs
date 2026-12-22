@@ -33,7 +33,7 @@ fn shown_in(p: &str, r: &Recipient) -> bool {
 
 /// Text from the store, as it goes on Sigillum's sheet: no control or
 /// direction-changing characters, so the words read as written.
-fn sheet_text(s: &str) -> String {
+pub(crate) fn sheet_text(s: &str) -> String {
     s.chars()
         .filter(|c| !c.is_control() && !matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'))
         .collect()

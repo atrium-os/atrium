@@ -36,6 +36,8 @@
 //! atrium-dispensatord --open PART PATH [--write]   (root: print the file, as handed over)
 //! atrium-dispensatord --connect[-at-login] HOST PORT PATH USER FINGERPRINT   (the file manager: a share)
 //! atrium-dispensatord --at-login PART on|off|ask   (the file manager: connect it at login?)
+//! atrium-dispensatord --format PART PERSONA LABEL --recovery --backup   (a backup disk)
+//! atrium-dispensatord --backup-to|--backup-stop PART PERSONA   (back a persona up to it, or stop)
 //! ```
 //!
 //! The media socket speaks Aqueduct class `media` (atrium-media, §6.6):
@@ -145,6 +147,13 @@ fn args() -> Result<Args, String> {
             "--forget" => a.media_cmd = Some(format!("forget {}", val()?)),
             // Remove a stick's recovery code (§7.4).
             "--remove-code" => a.media_cmd = Some(format!("remove-code {}", val()?)),
+            // Back up PERSONA to the backup disk PART, or stop (backup.md
+            // §13.2); Sigillum asks the person first.
+            "--backup-to" | "--backup-stop" => {
+                let part = val()?;
+                let persona = it.next().ok_or(format!("{x} needs PART PERSONA"))?;
+                a.media_cmd = Some(format!("{} {part} {persona}", x.trim_start_matches("--")));
+            }
             "--adopt" => {
                 let part = val()?;
                 let persona = it.next().ok_or("--adopt needs PART PERSONA keep|once")?;
@@ -453,6 +462,15 @@ fn media_client(sock: &std::path::Path, cmd: &str, recovery: bool, backup: bool)
     if let Some(part) = cmd.strip_prefix("remove-code ") {
         return answer(atrium_media::client::remove_code(sock, &atrium_media::Eject { part: part.into() }));
     }
+    for (word, stop) in [("backup-to ", false), ("backup-stop ", true)] {
+        if let Some(rest) = cmd.strip_prefix(word) {
+            let Some((part, persona)) = rest.split_once(' ') else {
+                println!("error malformed");
+                return ExitCode::FAILURE;
+            };
+            return answer(atrium_media::client::backup(sock, &atrium_media::Backup { part: part.into(), persona: persona.into() }, stop));
+        }
+    }
     if let Some(part) = cmd.strip_prefix("forget ") {
         return answer(atrium_media::client::forget(sock, &atrium_media::Eject { part: part.into() }));
     }
@@ -743,6 +761,8 @@ mod run {
         Forget(String),
         /// Remove an open sealed stick's recovery code (§7.4).
         RemoveCode(String),
+        /// Back up a persona to a backup disk, or stop (backup.md §13.2).
+        Backup(atrium_media::Backup, bool),
     }
 
     /// The file manager's standing grant (§4.8): every served stick, whole,
@@ -945,6 +965,18 @@ mod run {
     }
 
     /// `TESSERA_IOC_CLEAR_RECOVERY = _IO('T', 6)`: IOC_VOID | 'T' << 8 | 6.
+    /// keyring.h `struct tessera_ioc_group_adopt`.
+    #[repr(C)]
+    struct GroupAdopt {
+        key_id: [u8; 16],
+        group_id: u64,
+        suite: u32,
+        pad: u32,
+        key_uuid: [u8; 16],
+    }
+    const _: () = assert!(std::mem::size_of::<GroupAdopt>() == 48);
+    /// `_IOW('T', 13, struct tessera_ioc_group_adopt)`.
+    const TESSERA_IOC_GROUP_ADOPT: libc::c_ulong = 0x8000_0000 | (48 << 16) | ((b'T' as libc::c_ulong) << 8) | 13;
     const TESSERA_IOC_CLEAR_RECOVERY: libc::c_ulong = 0x2000_0000 | ((b'T' as libc::c_ulong) << 8) | 6;
 
     fn tkey_drop(ring: &std::fs::File, key_id: [u8; 16]) {
@@ -1144,6 +1176,10 @@ mod run {
 
         fn remove_code(&self, part: &str) -> (u8, String) {
             self.ask(Req::RemoveCode(part.to_string()))
+        }
+
+        fn backup(&self, b: &atrium_media::Backup, stop: bool) -> (u8, String) {
+            self.ask(Req::Backup(b.clone(), stop))
         }
 
         fn grant(&self, g: &atrium_media::Grant) -> (u8, String) {
@@ -2042,6 +2078,7 @@ mod run {
                     Req::MakeCurrent(p) => self.make_current(&p),
                     Req::Forget(p) => self.forget(&p),
                     Req::RemoveCode(p) => self.remove_code(&p),
+                    Req::Backup(b, stop) => self.backup(&b, stop),
                     Req::Grant(g) => self.grant(&g),
                     Req::Revoke(jail) => {
                         self.standing.retain(|s| s.jail != jail);
@@ -2609,6 +2646,14 @@ mod run {
                     match mount_tessera(dev, mnt) {
                         Ok(()) => {
                             eprintln!("atrium-dispensatord: {device}: sealed {} of {user}/{persona}, mounted at {mnt}", if backup { "backup disk" } else { "stick" });
+                            if backup {
+                                // The copies of its people's folder keys
+                                // (backup.md §13.2), for each unlocked persona.
+                                match vk_call(&["gk-load", &user, &hex(&uuid)]) {
+                                    Ok(n) => eprintln!("atrium-dispensatord: {device}: {n} persona key(s) loaded for the backup disk"),
+                                    Err(st) => eprintln!("atrium-dispensatord: {device}: arcad loaded no persona keys for the backup disk ({st})"),
+                                }
+                            }
                             self.trusted.insert(device.to_string(), Trusted { mnt: mnt.to_string(), user, persona, key_id, read_only: false, label, backup });
                             self.serve_trusted(device);
                         }
@@ -3042,6 +3087,64 @@ mod run {
         /// slot in the mounted volume's superblock, and the fsync that
         /// follows writes both copies. Only the person's own writable
         /// mount; nothing to verify, since it only takes a way in away.
+        /// "Back up <persona> to this disk", or stop (backup.md §13.2).
+        /// arcad has Sigillum verify the person with words naming the
+        /// persona and the disk, then keeps (or deletes) the disk's copy
+        /// of the persona's folder key; to start, the kernel then adopts
+        /// the persona's group on the disk, so copies into it are allowed.
+        /// Asked again, both steps answer as already done.
+        fn backup(&mut self, b: &atrium_media::Backup, stop: bool) -> (u8, String) {
+            use dispensator::sealed::{arca, hex, Header};
+            use std::os::unix::fs::OpenOptionsExt;
+            let Session::Active { user, .. } = self.session.clone() else {
+                return (mstatus::NOT_ALLOWED, "no unlocked session".into());
+            };
+            let Some(t) = self.trusted.get(&b.part).filter(|t| t.backup && t.user == user && (stop || !t.read_only)).cloned() else {
+                return (mstatus::NOT_FOUND, format!("{} is not an open backup disk of yours", b.part));
+            };
+            let Header::Sealed { uuid, backup: true, .. } = dispensator::sealed::header(&read_sectors(&b.part)) else {
+                return (mstatus::FAILED, format!("{}: no backup disk header", b.part));
+            };
+            let name = if t.label.is_empty() { b.part.clone() } else { t.label.clone() };
+            let op = if stop { "gk-drop" } else { "gk-adopt" };
+            let answer = match vk_call(&[op, &user, &b.persona, &hex(&uuid), &hex(name.as_bytes())]) {
+                Ok(a) => a,
+                Err(st) if st == arca::NEEDS_VERIFICATION => return (mstatus::NOT_ALLOWED, "not verified".into()),
+                Err(st) if st == arca::LOCKED => return (mstatus::FAILED, format!("{user}'s Arca or {} is locked", b.persona)),
+                Err(st) if st == arca::DENIED && stop => return (mstatus::NOT_FOUND, format!("{} isn't backed up to {name}", b.persona)),
+                Err(st) if st == arca::UNSUPPORTED => return (mstatus::FAILED, format!("{} has no encrypted folders to back up", b.persona)),
+                Err(st) => return (mstatus::FAILED, format!("arcad refused (status {st})")),
+            };
+            if stop {
+                eprintln!("atrium-dispensatord: {}: {user}/{} no longer backed up here", b.part, b.persona);
+                return (mstatus::OK, format!("{} is no longer backed up to {name}; its versions stay on the disk", b.persona));
+            }
+            let Some((key_id, group, key_uuid)) = dispensator::sealed::gk_adopt_answer(&answer) else {
+                return (mstatus::FAILED, "arcad's answer was not a key".into());
+            };
+            let dir = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(&t.mnt) {
+                Ok(d) => d,
+                Err(e) => return (mstatus::FAILED, format!("{}: {e}", t.mnt)),
+            };
+            if jaild::ffi::fsid_of(&t.mnt).is_none() {
+                return (mstatus::FAILED, format!("{} is not mounted", t.mnt));
+            }
+            let mut a = GroupAdopt { key_id, group_id: group, suite: 0, pad: 0, key_uuid };
+            // SAFETY: `a` is a live tessera_ioc_group_adopt (size asserted)
+            // for the call; the descriptor is ours.
+            if unsafe { libc::ioctl(dir.as_raw_fd(), TESSERA_IOC_GROUP_ADOPT, &mut a as *mut GroupAdopt) } != 0 {
+                let e = std::io::Error::last_os_error();
+                if e.raw_os_error() != Some(libc::EEXIST) {
+                    return (mstatus::FAILED, format!("the kernel didn't adopt {}'s folders on {name}: {e}", b.persona));
+                }
+            }
+            if let Err(e) = dir.sync_all() {
+                return (mstatus::FAILED, format!("adopted, but not yet written: {e}"));
+            }
+            eprintln!("atrium-dispensatord: {}: {user}/{} backed up here (group {group})", b.part, b.persona);
+            (mstatus::OK, format!("{} is backed up to {name} from now on", b.persona))
+        }
+
         fn remove_code(&mut self, part: &str) -> (u8, String) {
             use std::os::unix::fs::OpenOptionsExt;
             let Session::Active { user, .. } = self.session.clone() else {

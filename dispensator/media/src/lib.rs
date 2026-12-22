@@ -21,6 +21,8 @@
 //! | `MAKE_CURRENT` 0x0D | postcard [`Eject`] (the part) | `u8 status`, then postcard `String`: "Use this copy as current" for an older copy opened read-only (§8): Sigillum verifies the person, arcad lowers its key's high-water mark to this copy, and it is mounted writable |
 //! | `FORGET` 0x0E | postcard [`Eject`] (the part) | `u8 status`, then postcard `String`: "Forget this stick's key" for an open sealed stick of the person's (tessera-encryption.md §9): Sigillum verifies the person, arcad deletes the key and the kernel drops it; the stick is unmounted and shows Locked (openable again only with its recovery code, if it has one) |
 //! | `REMOVE_CODE` 0x0F | postcard [`Eject`] (the part) | `u8 status`, then postcard `String`: remove an open sealed stick's recovery code (tessera-encryption.md §7.4): the kernel zeroes its slot in both superblock copies, so only this machine's key opens it from then on |
+//! | `BACKUP_ADOPT` 0x11 | postcard [`Backup`] | `u8 status`, then postcard `String`: "Back up <persona> to this disk" for an open backup disk (backup.md §13.2): Sigillum verifies the person with words naming both, arcad keeps a copy of the persona's folder key for the disk, and the kernel adopts the persona's group on it |
+//! | `BACKUP_STOP` 0x12 | postcard [`Backup`] | `u8 status`, then postcard `String`: "Stop backing up <persona> here": Sigillum verifies the person, arcad deletes the disk's copy of the key and the kernel drops it; the versions stay on the disk, sealed |
 //! | `SUBSCRIBE` 0x10 | empty | `u8 status`; then `EV` 0x80 events (`ASYNC_EVENT`), postcard [`Event`]: an `Added` per volume served now, then changes |
 //!
 //! Only the session's own user and its desktop components (Forum) may ask;
@@ -56,6 +58,8 @@ pub mod op {
     pub const FORGET: u16 = 0x0E;
     pub const REMOVE_CODE: u16 = 0x0F;
     pub const SUBSCRIBE: u16 = 0x10;
+    pub const BACKUP_ADOPT: u16 = 0x11;
+    pub const BACKUP_STOP: u16 = 0x12;
     pub const EV: u16 = 0x80;
 }
 
@@ -115,6 +119,14 @@ pub struct Format {
     pub recovery: bool,
     /// Make it a backup disk (backup.md §13.1): only with `recovery`.
     pub backup: bool,
+}
+
+/// Back up `persona` to the backup disk `part`, or stop (backup.md §13.2).
+/// The session's user only; the person's press is Sigillum's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Backup {
+    pub part: String,
+    pub persona: String,
 }
 
 /// Open the Locked stick `part` with its recovery `code`, as `persona`'s:
@@ -285,6 +297,10 @@ pub mod server {
         /// Remove its recovery code (checked here: who, and that it's
         /// listed open, writable and with one).
         fn remove_code(&self, part: &str) -> (u8, String);
+        /// Back up a persona to a backup disk, or stop (checked here: who,
+        /// the request, and that it's listed as an open backup disk,
+        /// writable to start).
+        fn backup(&self, b: &Backup, stop: bool) -> (u8, String);
     }
 
     pub struct Shared {
@@ -403,6 +419,21 @@ pub mod server {
                 return (status::NOT_FOUND, format!("{part} is not an open sealed stick"));
             }
             self.host.forget(part)
+        }
+
+        pub fn backup(&self, uid: u32, b: &Backup, stop: bool) -> (u8, String) {
+            if uid != 0 && !self.host.allowed(uid) {
+                return (status::NOT_ALLOWED, "only the session's user may choose what is backed up".into());
+            }
+            if !valid_field(&b.part, 32, true) || !valid_field(&b.persona, 64, true) {
+                return (status::MALFORMED, "malformed".into());
+            }
+            // An older copy is only read (to restore from): nothing new
+            // starts on it, though a backup there may still be stopped.
+            if !self.state.lock().unwrap().volumes.iter().any(|v| v.part == b.part && v.backup && !v.locked && (stop || !v.read_only)) {
+                return (status::NOT_FOUND, format!("{} is not an open backup disk", b.part));
+            }
+            self.host.backup(b, stop)
         }
 
         pub fn remove_code(&self, uid: u32, part: &str) -> (u8, String) {
@@ -637,6 +668,13 @@ pub mod server {
                     };
                     conn.send_message(CLASS, op::REMOVE_CODE, flag::IS_RESPONSE, &enc(st, &msg))?;
                 }
+                op::BACKUP_ADOPT | op::BACKUP_STOP => {
+                    let (st, msg) = match postcard::from_bytes::<Backup>(&m.payload) {
+                        Ok(b) => shared.backup(uid, &b, m.op == op::BACKUP_STOP),
+                        Err(_) => (status::MALFORMED, "malformed".into()),
+                    };
+                    conn.send_message(CLASS, m.op, flag::IS_RESPONSE, &enc(st, &msg))?;
+                }
                 op::SUBSCRIBE => {
                     let Some((now, rx)) = shared.subscribe(uid) else {
                         conn.send_message(CLASS, op::SUBSCRIBE, flag::IS_RESPONSE, &[status::NOT_ALLOWED])?;
@@ -732,6 +770,10 @@ pub mod client {
 
     pub fn remove_code(sock: &Path, part: &Eject) -> Result<String, (u8, String)> {
         status_call(sock, op::REMOVE_CODE, part)
+    }
+
+    pub fn backup(sock: &Path, b: &Backup, stop: bool) -> Result<String, (u8, String)> {
+        status_call(sock, if stop { op::BACKUP_STOP } else { op::BACKUP_ADOPT }, b)
     }
 
     fn status_call<T: Serialize>(sock: &Path, o: u16, v: &T) -> Result<String, (u8, String)> {
@@ -886,6 +928,9 @@ mod tests {
         }
         fn remove_code(&self, part: &str) -> (u8, String) {
             (status::OK, format!("{part}'s recovery code is removed"))
+        }
+        fn backup(&self, b: &Backup, stop: bool) -> (u8, String) {
+            (status::OK, format!("{} {} {}", if stop { "stop" } else { "adopt" }, b.persona, b.part))
         }
     }
 
@@ -1074,6 +1119,24 @@ mod tests {
         assert_eq!(shared.make_current(2000, "da1p1").0, status::NOT_ALLOWED);
         assert_eq!(shared.make_current(1000, "da0p1").0, status::NOT_FOUND, "a current stick");
         assert_eq!(shared.make_current(1000, "da2p1").0, status::NOT_FOUND, "not opened yet");
+    }
+
+    #[test]
+    fn backup_needs_an_open_backup_disk() {
+        let shared = server::Shared::new(Box::new(H(Arc::new(AtomicU32::new(1000)))));
+        let disk = Volume { persona: "personal".into(), mountpoint: String::new(), backup: true, recovery: true, ..vol("da1p1") };
+        let older = Volume { read_only: true, older: true, ..disk.clone() };
+        let locked = Volume { locked: true, ..Volume { part: "da3p1".into(), ..disk.clone() } };
+        let stick = Volume { persona: "personal".into(), ..vol("da4p1") };
+        shared.update(vec![disk, Volume { part: "da2p1".into(), ..older }, locked, stick], &[]);
+        let b = |part: &str| Backup { part: part.into(), persona: "work".into() };
+        assert_eq!(shared.backup(1000, &b("da1p1"), false), (status::OK, "adopt work da1p1".into()));
+        assert_eq!(shared.backup(2000, &b("da1p1"), false).0, status::NOT_ALLOWED);
+        assert_eq!(shared.backup(1000, &b("da4p1"), false).0, status::NOT_FOUND, "a sealed stick is no backup disk");
+        assert_eq!(shared.backup(1000, &b("da3p1"), false).0, status::NOT_FOUND, "Locked");
+        assert_eq!(shared.backup(1000, &b("da2p1"), false).0, status::NOT_FOUND, "an older copy is only read");
+        assert_eq!(shared.backup(1000, &b("da2p1"), true).0, status::OK, "but may be stopped");
+        assert_eq!(shared.backup(1000, &Backup { persona: "w\nx".into(), ..b("da1p1") }, false).0, status::MALFORMED);
     }
 
     #[test]

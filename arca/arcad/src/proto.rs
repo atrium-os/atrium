@@ -511,6 +511,29 @@ pub mod volume_op {
     /// secret (`tpm-boot.md` §4.5, `tessera-encryption.md` §9). Only
     /// `atrium-volumes` or `dispensatord`, user store unlocked.
     pub const PERSONA_ROTATE: u16 = 0xBB;
+    /// `owner | disk uuid[16] | str disk label` → `key_id[16] | u64 group
+    /// | key_uuid[16]`: "Back up <persona> to this disk" (backup.md §13.2).
+    /// Only dispensatord, the store unlocked, after Sigillum's
+    /// `VERIFY_USER` with words naming the persona and the disk
+    /// (`NEEDS_VERIFICATION` first). arcad stores a copy of the persona's
+    /// one key group key scoped to the disk ([`crate::volume::COPY_SCOPE_LEN`])
+    /// and loads it for the disk's uuid; the reply is what
+    /// `TESSERA_IOC_GROUP_ADOPT` needs. Asked again for the same disk, the
+    /// same copy. `UNSUPPORTED`: the persona has no key group, or more
+    /// than one.
+    pub const GK_ADOPT: u16 = 0xBC;
+    /// `str user | disk uuid[16]` → `u32 n | n × (key_id[16] | u64 group)`:
+    /// a backup disk was mounted, or its person logged in. Only
+    /// dispensatord. arcad loads the copies it holds for that disk in each
+    /// of the user's unlocked personas (a locked persona's stays out).
+    pub const GK_LOAD: u16 = 0xBD;
+    /// `owner | disk uuid[16] | str disk label` → nothing: "Stop backing
+    /// up <persona> here". Only dispensatord, after Sigillum's
+    /// `VERIFY_USER`. The copy item goes and the kernel drops its key; the
+    /// versions stay on the disk, sealed. `DENIED`: no copy for that disk.
+    pub const GK_DROP: u16 = 0xBE;
+    /// Longest disk label in GK_ADOPT and GK_DROP.
+    pub const DISK_LABEL_MAX: usize = 128;
     pub const SLOT_LEN: usize = crate::recovery::SLOT_LEN;
     pub const CODE_MAX: usize = 64;
     /// Longest label.

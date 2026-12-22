@@ -874,3 +874,28 @@ caught):
   disk or retire versions on it, and the Backup pane shows the newest
   generation it holds (owed with B2c: BK_LIST says the mount is
   read-only).
+- B2b, third part: choosing a disk for a persona (§13.2). arcad has three
+  new volume ops, for dispensatord only. `GK_ADOPT` (0xBC) takes `owner |
+  disk uuid | disk label` and answers `NEEDS_VERIFICATION` first; Sigillum
+  then asks "Back up “work” to the backup disk “Shelf”" (words stripped of
+  controls and direction marks). arcad finds the persona's one key group
+  key (`UNSUPPORTED` for none or for several) and stores a copy item
+  scoped `key_id | disk uuid | group | home uuid` (56 bytes, so VK_LOAD
+  and VK_FIND never see it). It loads that item for the disk's uuid and
+  answers `key_id | group | key_uuid`. Asked again, it gives the same copy.
+  `GK_LOAD` (0xBD), at a backup disk's mount, loads the user's copies for
+  that disk in every unlocked persona. `GK_DROP` (0xBE) is verified the
+  same way ("Stop backing up …") and deletes the copy, and the kernel
+  drops its key. Copies lock and unlock with their persona (V_LOCK_PERSONA,
+  V_UNLOCK_PERSONA) and go at logout. They are destroyed with the persona
+  (PERSONA_DESTROY), and VK_RETIRE of the group's key deletes its copies
+  too. dispensatord's media ops `BACKUP_ADOPT` (0x11) and `BACKUP_STOP`
+  (0x12) take `Backup { part, persona }`, for an open backup disk of the
+  session's user that isn't an older copy (stopping works on one).
+  dispensatord then issues `TESSERA_IOC_GROUP_ADOPT` on the disk's root
+  (EEXIST counts as done) and syncs. The CLI is
+  `dispensatord --backup-to|--backup-stop PART PERSONA`. The envelope
+  (`.horreum/<group>.key`) is left to B4, the step that reads it, so a
+  disk made now restores only on this machine. Host tests: 5 in arcad
+  (5 planted faults caught), the media checks, and dispensator's
+  request/answer encoding.

@@ -103,6 +103,39 @@ pub fn decode_scope(s: &[u8]) -> Option<([u8; 16], [u8; 16], u64)> {
     Some((s[..16].try_into().ok()?, s[16..32].try_into().ok()?, u64::from_le_bytes(s[32..].try_into().ok()?)))
 }
 
+/// A backup disk's copy of a persona's group key (backup.md §13.2): scope
+/// `key_id[16] | disk uuid[16] | group u64 LE | home uuid[16]`, the value
+/// the group key's own. The home uuid is the group's home volume, the key
+/// uuid its blobs are sealed under. Its length keeps it apart from every
+/// key that VK_LOAD and VK_FIND may load.
+pub const COPY_SCOPE_LEN: usize = 56;
+
+pub fn encode_copy_scope(key_id: &[u8; 16], disk: &[u8; 16], group: u64, home: &[u8; 16]) -> [u8; COPY_SCOPE_LEN] {
+    let mut s = [0u8; COPY_SCOPE_LEN];
+    s[..SCOPE_LEN].copy_from_slice(&encode_scope(key_id, disk, group));
+    s[SCOPE_LEN..].copy_from_slice(home);
+    s
+}
+
+/// `(key_id, disk uuid, group, home uuid)`.
+pub type CopyScope = ([u8; 16], [u8; 16], u64, [u8; 16]);
+
+/// A copy's scope, or `None` for any other scope.
+pub fn decode_copy_scope(s: &[u8]) -> Option<CopyScope> {
+    if s.len() != COPY_SCOPE_LEN {
+        return None;
+    }
+    let (k, u, g) = decode_scope(&s[..SCOPE_LEN])?;
+    Some((k, u, g, s[SCOPE_LEN..].try_into().ok()?))
+}
+
+/// A persona's key group key or its copy on a backup disk, as the kernel
+/// is told it: `(key_id, volume uuid, group)`. The persona's lock, unlock
+/// and removal treat both alike; nothing else does.
+pub fn decode_group_scope(s: &[u8]) -> Option<([u8; 16], [u8; 16], u64)> {
+    decode_scope(s).or_else(|| decode_copy_scope(s).map(|(k, u, g, _)| (k, u, g))).filter(|&(_, _, g)| g != 0)
+}
+
 pub fn owner_label(user: &str, persona: &str) -> String {
     let mut l = format!("{user}/{persona}");
     while l.len() > 31 {
