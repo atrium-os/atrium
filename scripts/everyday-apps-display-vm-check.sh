@@ -3,8 +3,8 @@
 # (docs/spec/image-viewer.md §6 and §8, and each app's spec) in a disposable
 # Vaahana guest. frescod runs headless and writes its screen as PNG; each
 # app runs unjailed as root, alone on the screen, and is checked for:
-#   - a window drawn (a non-blank PNG of at least 16 colours, kept as
-#     evidence for a person to look at)
+#   - a window drawn (a PNG of at least 8 colours whose body is not the
+#     window tone, deep teal; kept as evidence for a person to look at)
 #   - still running after it drew, with no panic in its log
 # The services an app talks to are not in this guest unless named below,
 # so most windows show their "not available" state; that is what is
@@ -191,6 +191,35 @@ def gradient(w, h):
         return r
     return png(w, h, row)
 
+# Semantic::LIGHT bg_window (pergola palette deep_teal #0A808C).
+WINDOW_TONE = bytes((0x0A, 0x80, 0x8C))
+TEAL_MAX = 25
+
+
+def unfilter(raw, w, h, bpp):
+    """The PNG's rows with each row's filter undone (PNG spec §9)."""
+    stride = w * bpp
+    rows, prev = [], bytearray(stride)
+    for y in range(h):
+        o = y * (stride + 1)
+        f, cur = raw[o], bytearray(raw[o + 1:o + 1 + stride])
+        for i in range(stride):
+            a = cur[i - bpp] if i >= bpp else 0
+            b, c = prev[i], (prev[i - bpp] if i >= bpp else 0)
+            if f == 1:
+                cur[i] = (cur[i] + a) & 255
+            elif f == 2:
+                cur[i] = (cur[i] + b) & 255
+            elif f == 3:
+                cur[i] = (cur[i] + (a + b) // 2) & 255
+            elif f == 4:
+                pa, pb, pc = abs(b - c), abs(a - c), abs(a + b - 2 * c)
+                cur[i] = (cur[i] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
+        rows.append(cur)
+        prev = cur
+    return rows
+
+
 def pixels_ok(data):
     if len(data) < 33 or data[:8] != b"\x89PNG\r\n\x1a\n":
         return False, "not a PNG"
@@ -213,12 +242,21 @@ def pixels_ok(data):
     stride = 1 + w * bpp
     if depth != 8 or len(raw) < stride * h:
         return False, f"{w}x{h} depth {depth}: short"
-    seen = set()
+    rows = unfilter(raw, w, h, bpp)
+    seen, teal, n = set(), 0, 0
     for y in range(0, h, max(1, h // 64)):
-        o = y * stride + 1
+        r = rows[y]
         for x in range(0, w, max(1, w // 64)):
-            seen.add(bytes(raw[o + x * bpp:o + x * bpp + bpp]))
-    return len(seen) >= 16, f"{w}x{h}, {len(seen)} colours sampled"
+            px = bytes(r[x * bpp:x * bpp + 3])
+            seen.add(px)
+            n += 1
+            teal += px == WINDOW_TONE
+    share = teal * 100 // max(n, 1)
+    # A window is drawn (8 or more colours: a plain empty state has about
+    # 12), and its body is a content area, not the window tone: deep teal
+    # on light, which is never more than the margins.
+    fine = len(seen) >= 8 and share <= TEAL_MAX
+    return fine, f"{w}x{h}, {len(seen)} colours, {share}% window tone"
 
 class SerialReader:
     def __init__(self, proc, logf):

@@ -218,7 +218,8 @@ impl View for MonitorView {
         let s = self.shown.get_cloned();
         let send = self.sender();
         let tab = self.tab.get();
-        ctx.add(Node::Rect { rect: Rect::new(0.0, 0.0, w, h), fill: ctx.theme.bg_window(), radius: 0.0 });
+        // The body is a content area: canvas, never the window tone (deep teal on light).
+        ctx.add(Node::Rect { rect: Rect::new(0.0, 0.0, w, h), fill: ctx.theme.bg_canvas(), radius: 0.0 });
 
         // Force Quit asks first, in a band under the header.
         if let Some(name) = &s.asking {
@@ -511,5 +512,28 @@ impl Run {
             right,
         };
         self.view.shown.set(shown);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The body is a content area: drawn on canvas, so text and keys never
+    /// sit on the window tone (deep teal on light), which the display run
+    /// caught.
+    #[test]
+    fn the_body_sits_on_canvas_not_the_window_tone() {
+        let dirty = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let v = MonitorView::new((900.0, 600.0), dirty);
+        let t = pergola::theme::Semantic::LIGHT;
+        let (tree, _) = pergola::view::render(&v, t);
+        let whole = |r: pergola::geom::Rect| r.x() <= 0.0 && r.y() <= 0.0 && r.w() >= 900.0 && r.h() >= 600.0;
+        let fills: Vec<_> = tree.iter().filter_map(|(_, n)| match n {
+            pergola::node::Node::Rect { rect, fill, .. } if whole(*rect) => Some(*fill),
+            _ => None,
+        }).collect();
+        assert!(fills.contains(&t.bg_canvas()), "no whole-window canvas fill: {fills:?}");
+        assert!(!fills.contains(&t.bg_window()), "the body is on the window tone: {fills:?}");
     }
 }

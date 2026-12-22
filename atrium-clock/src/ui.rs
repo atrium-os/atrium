@@ -240,7 +240,8 @@ impl View for ClockView {
         }
         let s = self.shown.get_cloned();
         let send = self.sender();
-        ctx.add(Node::Rect { rect: Rect::new(0.0, 0.0, w, h), fill: ctx.theme.bg_window(), radius: 0.0 });
+        // The body is a content area: canvas, never the window tone (deep teal on light).
+        ctx.add(Node::Rect { rect: Rect::new(0.0, 0.0, w, h), fill: ctx.theme.bg_canvas(), radius: 0.0 });
         let mut y = HEADER_BAR_H + space::SM;
         let x = space::LG;
         let inner = w - 2.0 * space::LG;
@@ -301,6 +302,11 @@ impl View for ClockView {
         }
 
         let bottom = h - STATUS_BAR_H;
+        if s.rows.is_empty() {
+            if let Some(words) = empty_words(s.tab) {
+                text(ctx, 7301, words, type_size::MD, Weight::Regular, true, x, y + ROW_H / 2.0, inner);
+            }
+        }
         let fits = ((bottom - y) / ROW_H).max(0.0) as usize;
         for (n, r) in s.rows.iter().enumerate().take(fits) {
             let ry = y + n as f32 * ROW_H;
@@ -787,4 +793,46 @@ pub fn device_zone() -> Tz {
         .and_then(|p| p.to_str().and_then(|s| s.split("zoneinfo/").nth(1).map(str::to_string)))
         .and_then(|z| z.parse().ok())
         .unwrap_or(chrono_tz::UTC)
+}
+
+/// What an empty tab says (the stopwatch tab is never empty).
+fn empty_words(tab: usize) -> Option<&'static str> {
+    match tab {
+        0 => Some("No alarms. New Alarm sets one."),
+        1 => Some("No timers. Type a length and Start."),
+        3 => Some("No cities. Search for one to add it."),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The body is a content area: drawn on canvas, so text and keys never
+    /// sit on the window tone (deep teal on light), which the display run
+    /// caught.
+    #[test]
+    fn the_body_sits_on_canvas_not_the_window_tone() {
+        let dirty = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let v = ClockView::new((900.0, 600.0), dirty);
+        let t = pergola::theme::Semantic::LIGHT;
+        let (tree, _) = pergola::view::render(&v, t);
+        let whole = |r: pergola::geom::Rect| r.x() <= 0.0 && r.y() <= 0.0 && r.w() >= 900.0 && r.h() >= 600.0;
+        let fills: Vec<_> = tree.iter().filter_map(|(_, n)| match n {
+            pergola::node::Node::Rect { rect, fill, .. } if whole(*rect) => Some(*fill),
+            _ => None,
+        }).collect();
+        assert!(fills.contains(&t.bg_canvas()), "no whole-window canvas fill: {fills:?}");
+        assert!(!fills.contains(&t.bg_window()), "the body is on the window tone: {fills:?}");
+    }
+
+    #[test]
+    fn an_empty_alarms_tab_says_so() {
+        let dirty = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let v = ClockView::new((900.0, 600.0), dirty);
+        let (tree, _) = pergola::view::render(&v, pergola::theme::Semantic::LIGHT);
+        let said = tree.iter().any(|(_, n)| matches!(n, pergola::node::Node::Text { content, .. } if content == "No alarms. New Alarm sets one."));
+        assert!(said, "an empty Alarms tab shows nothing");
+    }
 }
