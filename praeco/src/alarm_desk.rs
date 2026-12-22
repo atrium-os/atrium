@@ -86,6 +86,8 @@ struct Inner {
     /// Bumped whenever the cards change.
     version: u64,
     cards: Vec<Card>,
+    /// Alarms whose posters were told they went unheard.
+    unheard: std::collections::HashSet<u64>,
 }
 
 #[derive(Default)]
@@ -95,7 +97,7 @@ pub struct Desk {
 }
 
 fn terminal(a: &Answer) -> bool {
-    !matches!(a, Answer::Snooze { .. })
+    !matches!(a, Answer::Snooze { .. } | Answer::Unheard)
 }
 
 impl Inner {
@@ -171,6 +173,24 @@ impl Desk {
         g.refresh(now);
         drop(g);
         self.changed.notify_all();
+        true
+    }
+
+    /// The shelf couldn't sound alarm `token`: tell its poster, once.
+    pub fn unheard(&self, token: u64) -> bool {
+        let mut g = self.lock();
+        let Some(card) = g.cards.iter().find(|c| c.token == token).cloned() else { return false };
+        if !g.unheard.insert(token) {
+            return true;
+        }
+        if g.unheard.len() > 256 {
+            g.unheard.clear();
+            g.unheard.insert(token);
+        }
+        if let Some(tx) = g.waiters.get(&token) {
+            let id = g.alarms.cards(u64::MAX).find(|p| p.token == token).map_or(0, |p| p.id);
+            let _ = tx.send(AlarmAnswer { id, due_ms: card.due_ms, answer: Answer::Unheard });
+        }
         true
     }
 
@@ -273,6 +293,14 @@ fn serve_shelf(mut conn: Connection, uid: u32, surface: Surface, ctx: &Ctx) -> i
                     status::NOT_YOURS
                 };
                 reply(&mut conn, m.op, st, a.token)?;
+            }
+            op::ALARM_UNHEARD if surface == Surface::Shelf => {
+                let Some(t) = m.payload.get(..8).and_then(|b| <[u8; 8]>::try_from(b).ok()).map(u64::from_le_bytes).filter(|_| m.payload.len() == 8) else {
+                    reply(&mut conn, m.op, status::MALFORMED, 0)?;
+                    continue;
+                };
+                let st = if ctx.desk.unheard(t) { status::OK } else { status::NOT_YOURS };
+                reply(&mut conn, m.op, st, t)?;
             }
             op::ALARM_LISTEN => {
                 reply(&mut conn, m.op, status::OK, 0)?;

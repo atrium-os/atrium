@@ -134,15 +134,29 @@ mod desktop {
         }
     }
 
+    /// Tell Praeco that alarm `token`'s sound couldn't play; its app then
+    /// says so another way.
+    fn unheard(alarm_path: &str, token: u64) {
+        let sent = Connection::connect(alarm_path).and_then(|mut c| {
+            c.send_message(proto::CLASS, op::ALARM_UNHEARD, flag::RESPONSE_EXPECTED, &token.to_le_bytes())?;
+            c.recv_message()
+        });
+        if let Err(e) = sent {
+            eprintln!("forum-shelf: alarm {token} unheard, and Praeco couldn't be told: {e}");
+        }
+    }
+
     /// The sounding alarm card's sound (clock.md §5), through Choragus as
-    /// a notification stream. `rx` says which card sounds (None: quiet).
-    fn sound(rx: mpsc::Receiver<Option<u64>>) {
+    /// an alarm stream (not muted by the master or the shelf's own level).
+    /// `rx` says which card sounds (None: quiet).
+    fn sound(rx: mpsc::Receiver<Option<u64>>, alarm_path: String) {
         use lyra_protocol::client::{Client, Stream};
         use lyra_protocol::wire::{Role, StreamParams};
         let path = std::env::var("SHELF_AUDIO_SOCKET").unwrap_or_else(|_| "/atrium/sockets/audio/audio.sock".into());
         let mut want: Option<u64> = None;
         let mut playing: Option<(u64, Client, Stream, u64)> = None;
         let mut failed: Option<(u64, Instant)> = None;
+        let mut told: Option<u64> = None;
         loop {
             let got = if playing.is_some() { rx.recv_timeout(Duration::from_millis(20)) } else { rx.recv_timeout(Duration::from_secs(5)) };
             match got {
@@ -161,7 +175,7 @@ mod desktop {
                 let retry = failed.is_none_or(|(t, at)| Some(t) != want || at.elapsed() > Duration::from_secs(5));
                 if let (Some(token), true) = (want, retry) {
                     let opened = Client::connect(&path, None).and_then(|mut c| {
-                        let s = c.open(StreamParams { role: Role::Notification, rate: c.device_rate, channels: 1, buffer_ms: 200, label: "Alarm".into() })?;
+                        let s = c.open(StreamParams { role: Role::Alarm, rate: c.device_rate, channels: 1, buffer_ms: 200, label: "Alarm".into() })?;
                         Ok((c, s))
                     });
                     match opened {
@@ -170,12 +184,23 @@ mod desktop {
                             s.write(&forum_shelf::chime::samples(s.rate, 0, n));
                             match c.start(&s) {
                                 Ok(()) => playing = Some((token, c, s, n as u64)),
-                                Err(e) => eprintln!("forum-shelf: alarm sound: {e}"),
+                                Err(e) => {
+                                    eprintln!("forum-shelf: alarm sound: {e}");
+                                    failed = Some((token, Instant::now()));
+                                    if told != Some(token) {
+                                        told = Some(token);
+                                        unheard(&alarm_path, token);
+                                    }
+                                }
                             }
                         }
                         Err(e) => {
                             eprintln!("forum-shelf: alarm sound: {e}");
                             failed = Some((token, Instant::now()));
+                            if told != Some(token) {
+                                told = Some(token);
+                                unheard(&alarm_path, token);
+                            }
                         }
                     }
                 }
@@ -314,7 +339,10 @@ mod desktop {
         let watch_waker = waker.clone();
         std::thread::spawn(move || watch_reminders(path, tx, watch_waker));
         let (sound_tx, sound_rx) = mpsc::channel();
-        std::thread::spawn(move || sound(sound_rx));
+        {
+            let p = alarm_path.clone();
+            std::thread::spawn(move || sound(sound_rx, p));
+        }
         let mut sounding: Option<u64> = None;
         #[cfg(target_os = "freebsd")]
         if let Some(seat_waker) = waker.clone() {

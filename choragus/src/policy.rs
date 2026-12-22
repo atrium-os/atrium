@@ -14,6 +14,7 @@ pub enum Role {
     Notification,
     Game,
     Pro,
+    Alarm,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

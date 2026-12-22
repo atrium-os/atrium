@@ -228,3 +228,23 @@ fn a_locked_seat_hides_the_label_from_the_shelf_too() {
     let cards: Vec<Card> = postcard::from_bytes(&s.recv_message().unwrap().payload).unwrap();
     assert!(cards.is_empty());
 }
+
+#[test]
+fn an_unheard_alarm_is_told_to_its_poster_once_and_rings_on() {
+    let w = World::new();
+    let mut c = w.connect(CLOCK);
+    let (_, tok) = ask(&mut c, op::POST_ALARM, &post(1));
+    w.tick();
+    let mut s = w.connect(SHELF);
+    assert_eq!(ask(&mut s, op::ALARM_UNHEARD, &tok.to_le_bytes()).0, status::OK);
+    assert_eq!(answer(&mut c).unwrap().answer, Answer::Unheard);
+    assert_eq!(ask(&mut s, op::ALARM_UNHEARD, &tok.to_le_bytes()).0, status::OK);
+    assert!(answer(&mut c).is_none(), "once");
+    assert_eq!(ask(&mut s, op::ALARM_UNHEARD, &[1, 2]).0, status::MALFORMED);
+    assert_eq!(ask(&mut s, op::ALARM_UNHEARD, &999u64.to_le_bytes()).0, status::NOT_YOURS);
+    let mut lock = w.connect(LOCK);
+    assert_eq!(ask(&mut lock, op::ALARM_UNHEARD, &tok.to_le_bytes()).0, status::MALFORMED, "the shelf's to say");
+    // It goes on ringing until answered.
+    assert_eq!(act(&w, tok, false), status::OK);
+    assert_eq!(answer(&mut c).unwrap().answer, Answer::Stop);
+}

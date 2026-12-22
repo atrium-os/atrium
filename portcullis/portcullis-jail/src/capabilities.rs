@@ -58,7 +58,9 @@ pub fn apply_all(
         // only: the app connects, and can't touch forum-wm's socket file.
         apply_client_socket("forum-capture", jc, opts);
     }
-    if caps.alarms == Some(true) {
+    // The lock screen shows ringing alarms (`alarm-surface`): the same
+    // socket, where praecod knows it by the registry, not by the mount.
+    if caps.alarms == Some(true) || caps.alarm_surface == Some(true) {
         // praecod's alarm socket (clock.md §5): reaching it is the
         // capability; Praeco names the app from the launch registry and
         // bounds each alarm by its shape. Read only, as forum-capture.
@@ -515,6 +517,11 @@ mod tests {
         apply_all(&caps, &mut j, &opts()).unwrap();
         let m = j.mounts.iter().find(|m| m.src == dir).expect("the alarm socket");
         assert_eq!(m.opts, ["ro"]);
+        // The lock screen draws them.
+        let lock = Capabilities { alarm_surface: Some(true), ..Capabilities::default() };
+        let mut j = jc();
+        apply_all(&lock, &mut j, &opts()).unwrap();
+        assert!(j.mounts.iter().any(|m| m.src == dir && m.opts == ["ro"]), "the lock screen reaches the alarm socket");
         // The shelf draws the cards.
         let shelf = Capabilities { notification_shelf: Some(true), ..Capabilities::default() };
         let mut j = jc();

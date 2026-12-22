@@ -95,11 +95,15 @@ snoozed, and it **rings through quiet hours** (the person set it). So:
   only those two buttons. If the seat isn't active (another person's, or
   none), the alarm doesn't ring there; it is posted as missed when the
   seat becomes active.
-- **The sound** is Praeco's own, from the base system's sounds, played
-  through Lyra at the alarm volume, rising over 30 s, for at most 10
-  minutes, then the card stays silent as missed. Praeco's "one sound a
-  minute per app" limit doesn't apply to alarms (one alarm rings once,
-  at most 16 timers are bounded by Clock).
+- **The sound** is played by the shelf that draws the card (praecod is
+  not a launched app and has no audio), as a Choragus `Alarm` stream:
+  only the shelf's app may open one, no per-app level or mute touches
+  it, and it plays at least at half level even when the master is
+  muted (a muted laptop still wakes its person). It rises over 30 s and
+  stops when Praeco stops the card (Stop, Snooze, the turn passing, or
+  missed after 10 minutes). If it can't play, Praeco tells the app,
+  which says so with an urgent notice; the card stays. Praeco's "one
+  sound a minute per app" limit doesn't apply to alarms.
 - **The answer** (Stop, Snooze) goes back to Clock on its Praeco
   connection; Clock reschedules a snooze itself. Praeco keeps nothing
   after Stop.
@@ -128,9 +132,12 @@ As Notes: `clock` in Clock's own console (homes.md §4; the bundle's
 `clock time ZONE`. It edits the same file under the same lock as the
 running Clock. Both take the `flock` only for one edit (read, change,
 atomic replace), never for life, since a resident Clock would otherwise
-keep the command read-only forever; Clock watches the file with
-`EVFILT_VNODE` and reloads; the console can't
-make Praeco ring anything the app couldn't.
+keep the command read-only forever; Clock looks at the file's identity
+and age at least every 2 s and reloads. Timers live in Clock on
+monotonic time, so `clock timer` asks (the file's `asked`, started by
+the running Clock from when it was asked) and `clock timers` reads what
+Clock last wrote (`timers`). The console can't make Praeco ring
+anything the app couldn't.
 
 ## 8. Questions for Shankar
 
@@ -253,7 +260,7 @@ keeping earlier ones. L2: until reload uses `EVFILT_VNODE`, the stat
 check can be up to 60 s late when the window is closed. Mutants for M1
 and M2 fail their tests.
 
-## 14. K3 (in progress)
+## 14. K3 (built)
 
 - `praeco/src/alarms.rs` (built, reworked after the K3 review): the
   rules and the queue, no I/O. `admit` refuses a snooze outside 1 to
@@ -335,3 +342,35 @@ and M2 fail their tests.
 - Next: K4 (`clock` command, bundle script); a VM run of the whole path
   (whether praecod can read the person's policy and the bundle; the
   shelf's audio grant; the lock screen's `alarms` mount).
+- Review K3r2 (taken in): M1 a mute no longer silences an alarm: the
+  new Choragus/Lyra role `Alarm` (lyra-protocol `Role::Alarm`,
+  `ALARM_APP`, `ALARM_FLOOR` 0.5): only `org.atrium.forum-shelf` may open
+  one; it ignores the per-app level and mute and plays at least at the
+  floor with the master muted (a Hardware output is lifted to the floor
+  while one rings); test `an_alarm_plays_through_mute_and_app_levels`.
+  The card can't say "sound is muted" yet: the shelf has no way to read
+  the master without `audio-control`. L1 the shelf reports a stream it
+  can't open (`ALARM_UNHEARD`, shelf only); Praeco tells the poster
+  `Answer::Unheard` once and Clock posts an urgent notice; the alarm
+  rings on. (1) kept, with the test that the lock screen gets `NO_PRESS`
+  for an unlocked owner; (2) the lock screen now asks for the restricted
+  `alarm-surface` (system only), which mounts the same socket; praecod
+  still knows it by the registry. Found on the way: `alarms` was in
+  `system_only` without being exempted, so it was restricted and cost
+  Clock its console; now it is a person's grant like `status-item`
+  (test `alarms_are_a_person_s_grant_and_the_lock_screen_s_surface_is_restricted`).
+
+## 15. K4 (built)
+
+- `clock` (`src/cli.rs`, `src/bin/clock.rs`): `alarms`, `alarm add HH:MM
+  [--days D] [--label TEXT]`, `alarm on|off|delete ID`, `timer LENGTH
+  [NAME…]`, `timers`, `world [ZONE…]`, `time ZONE`; each edit is one
+  locked change of `clock.toml`. 3 host tests in `tests/cli.rs`,
+  including a timer asked for by the command, started by a running
+  Clock from when it was asked, listed, and rung.
+- `scripts/clock-bundle.sh` installs Clock with `bin/clock`, with no
+  system grant (the person grants `alarms` on the install sheet).
+- Not yet run in a VM: the whole path (praecod reading the person's
+  policy and the bundle, the shelf's `audio` and `Alarm` stream, the lock
+  screen's `alarm-surface` mount, `clock` in the console).
+

@@ -62,10 +62,13 @@ pub struct AlarmPost {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Answer {
     Stop,
-    /// Snoozed: the app sets the alarm again itself.
+    /// Snoozed: Praeco brings it back after `secs`; the app does nothing.
     Snooze { secs: u32 },
     /// Rang for [`RING_FOR`] with no answer, or never sounded.
     Missed,
+    /// The card shows but its sound couldn't play: the app says so loudly
+    /// another way. The alarm goes on (not an ending).
+    Unheard,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

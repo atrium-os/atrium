@@ -26,7 +26,7 @@ use pergola::TextStyle;
 
 use crate::file::{Folder, Found};
 use crate::model::{
-    city_name, find_zones, hms, offset_words, parse_length, parse_time, Book, Days, Fired, Refused, Stopwatch, TimerState, Timers,
+    city_name, find_zones, hms, offset_words, parse_length, parse_time, Book, Days, Fired, Refused, Stopwatch, Timer, TimerShown, TimerState, Timers,
 };
 
 pub const ROW_H: f32 = 56.0;
@@ -394,6 +394,8 @@ pub struct Run {
     /// `seen_until` is written only when something rings; this keeps the
     /// window between looks exact in between.
     looked: Option<DateTime<Utc>>,
+    /// The timers as last written for the command.
+    published: Option<Vec<Timer>>,
 }
 
 impl Run {
@@ -403,7 +405,7 @@ impl Run {
             Ok((b, Found::Bad(why))) => (b, format!("Clock's file couldn't be read ({why}); it was kept aside as clock.toml.bad-…")),
             Err(e) => (Book::default(), e.to_string()),
         };
-        let mut r = Run { view, folder, book, timers: Timers::default(), watch: Stopwatch::default(), tz, said, resident, plain, looked: None };
+        let mut r = Run { view, folder, book, timers: Timers::default(), watch: Stopwatch::default(), tz, said, resident, plain, looked: None, published: None };
         r.settle(Utc::now(), Instant::now());
         r
     }
@@ -482,12 +484,59 @@ impl Run {
             }
         }
         self.looked = Some(now);
+        self.take_asked(now, mono);
         for id in self.timers.check(mono) {
             let name = self.timers.list.iter().find(|t| t.id == id).map(|t| t.name.clone()).unwrap_or_default();
             out.push(Effect::RingTimer { id, name });
         }
+        self.publish_timers(now, mono);
         self.settle(now, mono);
         out
+    }
+
+    /// Start the timers the command asked for, from when it asked: one
+    /// whose time passed while Clock was away ends at once.
+    fn take_asked(&mut self, now: DateTime<Utc>, mono: Instant) {
+        if self.book.asked.is_empty() {
+            return;
+        }
+        let Some(asked) = self.edit(|b| Ok(std::mem::take(&mut b.asked))) else { return };
+        for a in asked {
+            let gone = u64::try_from(now.timestamp().saturating_sub(a.at)).unwrap_or(0);
+            let left = Duration::from_secs(a.secs.saturating_sub(gone).max(1));
+            if let Err(e) = self.timers.start(&a.name, left, mono) {
+                self.said = e.words();
+            }
+        }
+    }
+
+    /// Write the timers for `clock timers` when they changed.
+    fn publish_timers(&mut self, now: DateTime<Utc>, mono: Instant) {
+        if self.published.as_ref() == Some(&self.timers.list) {
+            return;
+        }
+        let shown: Vec<TimerShown> = self
+            .timers
+            .list
+            .iter()
+            .map(|t| {
+                let left = i64::try_from(t.left(mono).as_secs()).unwrap_or(0);
+                let (state, ends) = match t.state {
+                    TimerState::Running { .. } => ("running", now.timestamp().saturating_add(left)),
+                    TimerState::Paused { .. } => ("paused", left),
+                    TimerState::Done => ("done", 0),
+                };
+                TimerShown { name: t.name.clone(), state: state.into(), ends }
+            })
+            .collect();
+        // A failed write is tried again next time.
+        if let Ok(((), b)) = self.folder.edit(|b| {
+            b.timers = shown;
+            Ok::<_, std::io::Error>(())
+        }) {
+            self.book = b;
+            self.published = Some(self.timers.list.clone());
+        }
     }
 
     pub fn action(&mut self, a: Action, now: DateTime<Utc>, mono: Instant) {

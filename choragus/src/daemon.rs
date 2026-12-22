@@ -172,6 +172,18 @@ pub fn resolve_volume_mode(setting: Option<VolumeMode>, hw: bool) -> VolumeMode 
     }
 }
 
+/// An alarm stream's gain from the person's levels (clock.md §5): none of
+/// the per-app level or mute, the master only above [`wire::ALARM_FLOOR`].
+pub fn alarm_in_mix(mode: VolumeMode, master: f32, muted: bool) -> f32 {
+    match mode {
+        // The master applies in the mix: never below the floor, muted or not.
+        VolumeMode::Digital => (if muted { 0.0 } else { master }).max(wire::ALARM_FLOOR),
+        // The device or amplifier sets the level (send_device_volume
+        // lifts a muted Hardware output to the floor while an alarm plays).
+        VolumeMode::Fixed | VolumeMode::Hardware => 1.0,
+    }
+}
+
 /// The master's share of a stream's gain in the mix: all of it on a Digital
 /// output, none on a Hardware one (the device applies it) or a Fixed one
 /// (the amplifier's knob is the volume), except that mute still silences a
@@ -218,6 +230,9 @@ struct State {
     streams: HashMap<u32, StreamRec>,
     apps: HashMap<u64, AppConn>,
     gamemode_leases: HashMap<(String, u32), GameModeHold>,
+    /// Whether an alarm stream was open when the device's volume was last
+    /// sent (a Hardware output is lifted to the floor while one rings).
+    alarm_sent: bool,
 }
 
 impl State {
@@ -239,13 +254,25 @@ impl State {
             // twice), a Fixed one stays at 100% (the amplifier's knob).
             let mode = self.current_volume_mode();
             let v = self.volumes.user(&user);
-            let g = v.app(&app).gain() * master_in_mix(mode, v.master_gain(), v.master_muted);
-            self.streams.get_mut(&id).unwrap().user_gain = g;
+            let alarm = self.streams.get(&id).is_some_and(|r| r.role == WireRole::Alarm);
+            let g = if alarm {
+                alarm_in_mix(mode, v.master_gain(), v.master_muted)
+            } else {
+                v.app(&app).gain() * master_in_mix(mode, v.master_gain(), v.master_muted)
+            };
+            if let Some(r) = self.streams.get_mut(&id) {
+                r.user_gain = g;
+            }
         }
         for d in self.sess.resolve() {
             if let Some(r) = self.streams.get_mut(&d.stream) {
                 r.policy_db = d.gain_db;
             }
+        }
+        let ringing = self.streams.values().any(|r| r.role == WireRole::Alarm);
+        if ringing != self.alarm_sent {
+            self.alarm_sent = ringing;
+            self.send_device_volume();
         }
         let mut sends = Vec::new();
         for (id, r) in self.streams.iter_mut() {
@@ -658,7 +685,10 @@ impl State {
             VolumeMode::Hardware => {
                 let Some(user) = self.volume_user() else { return };
                 let v = self.volumes.user(&user);
-                if v.master_muted { 0.0 } else { v.master }
+                let level = if v.master_muted { 0.0 } else { v.master };
+                // A ringing alarm lifts the device to the floor.
+                let ringing = self.streams.values().any(|r| r.role == WireRole::Alarm && r.user == user);
+                if ringing { level.max(wire::ALARM_FLOOR) } else { level }
             }
             VolumeMode::Fixed | VolumeMode::Digital => 1.0,
         };
@@ -845,6 +875,11 @@ fn serve_app(mut app: UnixStream, state: Shared, cfg: Arc<Config>, socket_caps: 
                 }
                 if used + params.ring_bytes() > wire::MAX_RING_BYTES_PER_APP {
                     deny(&mut st, DenyCode::TooMuchMemory);
+                    continue;
+                }
+                // Only the alarm surface's app, by the registry, rings.
+                if params.role == WireRole::Alarm && v.app_id != wire::ALARM_APP {
+                    deny(&mut st, DenyCode::NotGranted);
                     continue;
                 }
                 let id = st.next_stream;
@@ -1695,6 +1730,7 @@ pub fn run(cfg: Config) -> io::Error {
         streams: HashMap::new(),
         apps: HashMap::new(),
         gamemode_leases: HashMap::new(),
+            alarm_sent: false,
     }));
     let cfg = Arc::new(cfg);
     let gm_cv = Arc::new(Condvar::new());
@@ -1846,6 +1882,28 @@ mod gamemode_tests {
     use crate::gamemode::MIN_TTL_MS;
     use std::os::unix::net::UnixStream;
 
+    #[test]
+    fn an_alarm_plays_through_mute_and_app_levels() {
+        let mut st = test_state();
+        insert_stream(&mut st, 1, 1, 50_001, "alice", WireRole::Alarm, 50, true);
+        insert_stream(&mut st, 2, 1, 50_001, "alice", WireRole::Notification, 50, true);
+        st.streams.get_mut(&1).unwrap().app_id = wire::ALARM_APP.into();
+        st.streams.get_mut(&2).unwrap().app_id = wire::ALARM_APP.into();
+        st.volumes.update("alice", |u| {
+            u.master_muted = true;
+        }).unwrap();
+        st.volumes.update("alice", |u| {
+            u.apps.insert(wire::ALARM_APP.into(), crate::volumes::Level { volume: 0.0, muted: true, ..Default::default() });
+        }).unwrap();
+        st.recompute();
+        let (alarm, note) = (&st.streams[&1], &st.streams[&2]);
+        assert!(alarm.user_gain >= wire::ALARM_FLOOR, "muted master and app: the alarm still sounds ({})", alarm.user_gain);
+        assert!(State::total_db(alarm) > HELD_DB);
+        assert_eq!(note.user_gain, 0.0, "a notification stays muted");
+        assert_eq!(alarm_in_mix(VolumeMode::Digital, 0.9, false), 0.9, "above the floor the master holds");
+        assert!(st.alarm_sent, "a Hardware output is lifted while it rings");
+    }
+
     fn test_state() -> State {
         let (lyrad, _peer) = UnixStream::pair().unwrap();
         let spk = Device { id: 0, kind: DeviceKind::Speakers };
@@ -1875,6 +1933,7 @@ mod gamemode_tests {
             streams: HashMap::new(),
             apps: HashMap::new(),
             gamemode_leases: HashMap::new(),
+            alarm_sent: false,
         }
     }
 

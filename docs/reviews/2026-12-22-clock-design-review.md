@@ -294,3 +294,48 @@ missed one (Low).
 **K3w-L1.** `ALARM_CARDS` sends every owner's labels to every shelf uid,
 and forum-shelf filters on its side. Filter by the seat's owner in
 Praeco, so a label never leaves Praeco for a shelf that won't draw it.
+
+## K3 rest: lock screen, sound (`a3987c4fc`)
+
+K3w-M1, M2, (a), (c) and L1 are fixed. Slots cap at 22 per uid and 256
+in all, with 8+8 kept for surfaces and a 5 s first-message timeout. The
+crowd-out test is in. `poster()` requires `alarms_granted` on the
+installed hash. Cards are filtered per seat owner, with no labels while
+locked. Suites pass: praeco (alarm_wire 8), forum-shelf 13+6, vestibulum
+4, portcullis-policy 54.
+
+**K3r2-M1. Mute silences the alarm.** The shelf opens a
+`Role::Notification` stream, so the alarm is under the master mute
+(`master_in_mix` → "mute always silences") and the shelf's own app
+volume or mute in Sound. Someone who muted the laptop last night, or
+turned notification sounds down, sleeps through it. That's the one
+thing §1 says Clock must not do. Add `Role::Alarm` to Choragus. It is
+never per-app muted, and it plays at a floor (the "alarm volume" from
+§5) even under the master mute, with the card saying "Sound is muted —
+alarm playing anyway". Only Forum's shelf may open it (choose it by
+peer uid in Choragus, as notification-shelf does). Test: muted master,
+Alarm stream, non-zero mix.
+
+**K3r2-L1. Nothing notices when the sound fails.** If the shelf can't
+open the stream (Choragus down, no device), the alarm is a silent card,
+and Praeco still treats it as sounding. Have the shelf report
+`SOUND_FAILED` on its listen connection, and have Praeco then post the
+alarm as an urgent ordinary notice (which has its own sound path) and
+say so on the card.
+
+**Your questions.**
+1. *The lock screen answers without a press.* Yes. frescod gives input
+   only to the lock surface while locked, the answer is bound to a token
+   whose owner is locked *now*, and all it can do is Stop or Snooze. Add
+   one test: the lock uid acting on an unlocked owner's token gets
+   `NO_PRESS`.
+2. *Mount through `alarms` or another capability?* Use another one.
+   `alarms` reads to the person as "Ring alarms, even in quiet hours" and
+   makes the holder a poster, while vestibulum is a surface. Add a
+   restricted `alarm-surface` (system-only, like `notification-shelf`)
+   that mounts the socket, and drop `alarms` from vestibulum's manifest.
+   The `_login` + app-id check stays as the server side.
+3. *The shelf, not Praeco, plays the sound?* Yes. praecod has no audio
+   grant, and the shelf is already the trusted surface. Fix M1 and L1,
+   and update clock.md §5's "Praeco's own sound" (it already says the
+   shelf does in §14, but §5 still says Praeco).

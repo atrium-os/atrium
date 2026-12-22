@@ -491,6 +491,11 @@ fn validate_capabilities(c: &Capabilities, ctx: &str, r: &mut Report) {
             "{ctx}.navigator-page = true: restricted to the Navigator's page child (redeems \
              page tickets at navigatord); requires explicit policy approval"));
     }
+    if c.alarm_surface == Some(true) {
+        r.warnings.push(format!(
+            "{ctx}.alarm-surface = true: restricted to the lock screen (shows ringing alarms \
+             and answers them while the seat is locked); requires explicit policy approval"));
+    }
     if c.notification_shelf == Some(true) {
         r.warnings.push(format!(
             "{ctx}.notification-shelf = true: restricted to Forum's notification shelf (frescod's \

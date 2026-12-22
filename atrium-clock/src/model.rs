@@ -224,6 +224,32 @@ pub struct Book {
     pub seen_until: Option<i64>,
     #[serde(default = "one")]
     pub next_id: u32,
+    /// Timers the `clock` command asked for; the running Clock starts
+    /// them and empties this.
+    #[serde(default)]
+    pub asked: Vec<TimerAsk>,
+    /// The running Clock's timers as it last wrote them, for `clock
+    /// timers` (timers live in Clock, on monotonic time).
+    #[serde(default)]
+    pub timers: Vec<TimerShown>,
+}
+
+/// A timer the command asked for at `at` (Unix seconds).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimerAsk {
+    pub name: String,
+    pub secs: u64,
+    pub at: i64,
+}
+
+/// One of Clock's timers as written for the command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimerShown {
+    pub name: String,
+    /// "running", "paused" or "done".
+    pub state: String,
+    /// Running: when it ends (Unix seconds). Paused: seconds left.
+    pub ends: i64,
 }
 
 fn one() -> u32 {
@@ -358,6 +384,18 @@ impl Book {
         Ok(tz)
     }
 
+    /// The command asks Clock to start a timer.
+    pub fn ask_timer(&mut self, name: &str, len: Duration, now: DateTime<Utc>) -> Result<(), Refused> {
+        if len.is_zero() || len > MAX_TIMER {
+            return Err(Refused::TooLong);
+        }
+        if self.asked.len() >= MAX_TIMERS {
+            return Err(Refused::TooMany("timers", MAX_TIMERS));
+        }
+        self.asked.push(TimerAsk { name: clean(name), secs: len.as_secs(), at: now.timestamp() });
+        Ok(())
+    }
+
     pub fn started_timer(&mut self, len: Duration) {
         let s = len.as_secs();
         self.recent.retain(|&r| r != s);
@@ -384,6 +422,18 @@ impl Book {
         self.cities.truncate(MAX_CITIES);
         self.recent.retain(|&r| r > 0 && r <= MAX_TIMER.as_secs());
         self.recent.truncate(4);
+        self.asked.retain(|a| a.secs > 0 && a.secs <= MAX_TIMER.as_secs());
+        self.asked.truncate(MAX_TIMERS);
+        self.timers.truncate(MAX_TIMERS);
+        for t in &mut self.timers {
+            t.name = clean(&t.name);
+            if !["running", "paused", "done"].contains(&t.state.as_str()) {
+                t.state = "done".into();
+            }
+        }
+        for a in &mut self.asked {
+            a.name = clean(&a.name);
+        }
         self
     }
 }

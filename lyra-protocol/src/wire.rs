@@ -42,7 +42,19 @@ pub enum Role {
     Notification,
     Game,
     Pro,
+    /// A ringing alarm (clock.md §5). Only the alarm surface's app
+    /// ([`ALARM_APP`]) may open one; no per-app level or mute touches it,
+    /// and it plays at least at [`ALARM_FLOOR`] even when the master is
+    /// muted, so a muted laptop still wakes its person. Last, so older
+    /// peers' numbering of the other roles holds.
+    Alarm,
 }
+
+/// The one app that may open an [`Role::Alarm`] stream: Forum's shelf,
+/// which draws the alarm cards.
+pub const ALARM_APP: &str = "org.atrium.forum-shelf";
+/// An alarm's least level in the mix (linear), whatever the master says.
+pub const ALARM_FLOOR: f32 = 0.5;
 
 /// What a stream is, as an app asks for it. Samples in the ring are always
 /// interleaved `f32`; the client library converts `i16` for apps that have it.

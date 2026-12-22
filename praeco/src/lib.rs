@@ -72,6 +72,9 @@ pub mod proto {
         /// Shelf -> Praeco (subscribers only): from here the connection
         /// streams `ALARM_CARDS` whenever the cards change.
         pub const ALARM_LISTEN: u16 = 0x15;
+        /// Shelf -> Praeco: `u64 token`; the sounding card's sound couldn't
+        /// play. Its poster hears `Answer::Unheard`, once per alarm.
+        pub const ALARM_UNHEARD: u16 = 0x17;
         /// Praeco -> shelf: a postcard `Vec<alarms::Card>`.
         pub const ALARM_CARDS: u16 = 0x85;
         /// Shelf -> Praeco (subscribers only): postcard `alarms::Act`.

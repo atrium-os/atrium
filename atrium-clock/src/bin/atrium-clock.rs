@@ -29,6 +29,8 @@ const W: u32 = 760;
 const H: u32 = 560;
 /// A frame while the window shows (the stopwatch's tenths need about this).
 const FRAME: Duration = Duration::from_millis(50);
+/// How often a Clock with no window looks for the command's edits.
+const FILE_LOOK: Duration = Duration::from_secs(2);
 
 fn die(msg: impl std::fmt::Display) -> ! {
     eprintln!("atrium-clock: {msg}");
@@ -104,6 +106,7 @@ fn post(effects: Vec<Effect>, tz: chrono_tz::Tz) {
         };
         let Ok(due_ms) = u64::try_from(due.timestamp_millis()) else { continue };
         let ask = praeco::alarms::AlarmPost { id, due_ms, label: label.clone(), snooze_secs: u32::from(snooze_min.max(1)) * 60 };
+        let unheard_label = label.clone();
         let missed = move || notice(praeco::proto::urgency::LOW, &format!("Missed: {}", title.to_lowercase()), &format!("{} {label}", at(due, "%a %H:%M")));
         match praeco::client::post_alarm(&alarm_socket(), &ask) {
             Ok(mut ringing) => {
@@ -114,6 +117,12 @@ fn post(effects: Vec<Effect>, tz: chrono_tz::Tz) {
                         Ok(None) => continue,
                         Ok(Some(a)) => match a.answer {
                             praeco::alarms::Answer::Snooze { .. } => continue,
+                            // The card shows but no sound plays: say it as
+                            // loudly as an app can, and wait on.
+                            praeco::alarms::Answer::Unheard => {
+                                notice(praeco::proto::urgency::HIGH, title, &format!("{} {unheard_label} (the alarm's sound couldn't play)", at(due, "%H:%M")));
+                                continue;
+                            }
                             praeco::alarms::Answer::Stop => return,
                             praeco::alarms::Answer::Missed => return missed(),
                         },
@@ -201,8 +210,9 @@ fn main() {
                 }
             }
             None => {
-                // No window: wait for the bar or the next due, at most 60 s.
-                if let Ok(m) = bar_rx.recv_timeout(wait.max(Duration::from_millis(10))) {
+                // No window: wait for the bar or the next due, and look
+                // at the file every 2 s (the `clock` command's edits).
+                if let Ok(m) = bar_rx.recv_timeout(wait.clamp(Duration::from_millis(10), FILE_LOOK)) {
                     handle(m, &mut bar, &mut run, &mut want_window);
                 }
             }

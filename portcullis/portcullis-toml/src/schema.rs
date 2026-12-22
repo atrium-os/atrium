@@ -693,6 +693,12 @@ pub struct Capabilities {
     /// `praeco-alarm/` socket. Praeco takes an alarm only in its shape
     /// (due now, once, a few an hour); the person grants it.
     pub alarms: Option<bool>,
+    /// Show and answer ringing alarms (clock.md §5): praecod's
+    /// `praeco-alarm/` socket, where praecod knows the lock screen by the
+    /// launch registry and takes its Stop or Snooze while the seat is
+    /// locked. Restricted to the lock screen (Vestibulum).
+    #[serde(rename = "alarm-surface")]
+    pub alarm_surface: Option<bool>,
     /// The person's printers (printing.md §6.4): add, identify, rename,
     /// share and remove them, and see and clear print history, over
     /// prelumd's `print/` socket. Restricted to the settings app.
@@ -779,7 +785,7 @@ impl Capabilities {
             ("network-configure", self.network_configure), ("vpn-use", self.vpn_use), ("vpn-configure", self.vpn_configure), ("navigator-page", self.navigator_page),
             ("navigator-broker", self.navigator_broker), ("notification-shelf", self.notification_shelf),
             ("removable-files", self.removable_files), ("file-picker", self.file_picker),
-            ("home-files", self.home_files), ("consoles", self.consoles), ("app-grants", self.app_grants), ("open-attachments", self.open_attachments), ("calendar-updates", self.calendar_updates), ("workspaces", self.workspaces), ("bluetooth-control", self.bluetooth_control), ("status-item", self.status_item), ("screen-capture", self.screen_capture), ("alarms", self.alarms), ("printers-configure", self.printers_configure),
+            ("home-files", self.home_files), ("consoles", self.consoles), ("app-grants", self.app_grants), ("open-attachments", self.open_attachments), ("calendar-updates", self.calendar_updates), ("workspaces", self.workspaces), ("bluetooth-control", self.bluetooth_control), ("status-item", self.status_item), ("screen-capture", self.screen_capture), ("alarms", self.alarms), ("alarm-surface", self.alarm_surface), ("printers-configure", self.printers_configure),
             ("audio-device", self.audio_device), ("net-fetch", self.net_fetch),
             ("protected-media", self.protected_media), ("network-portal", self.network_portal),
         ];
@@ -792,17 +798,18 @@ impl Capabilities {
     /// item, asking for a screenshot), which says nothing about the app
     /// being the system's.
     pub fn part_of_system(&self) -> Vec<&'static str> {
-        self.system_only().into_iter().filter(|n| !["status-item", "screen-capture"].contains(n)).collect()
+        self.system_only().into_iter().filter(|n| !["status-item", "screen-capture", "alarms"].contains(n)).collect()
     }
 
     /// The restricted capabilities this asks for (curia.md §13): only the
     /// system policy grants them, never a person from Settings. The
     /// system-only set less what a person may allow an ordinary app
-    /// (`net-fetch`, `protected-media`, `status-item`, `screen-capture`), plus the
+    /// (`net-fetch`, `protected-media`, `status-item`, `screen-capture`,
+    /// `alarms`), plus the
     /// validator's other restricted keys.
     pub fn restricted(&self) -> Vec<&'static str> {
         let mut out: Vec<&'static str> = self.system_only().into_iter()
-            .filter(|n| !["net-fetch", "protected-media", "status-item", "screen-capture"].contains(n))
+            .filter(|n| !["net-fetch", "protected-media", "status-item", "screen-capture", "alarms"].contains(n))
             .collect();
         let more = [
             ("tessera-cas-read", self.tessera_cas_read), ("usb-hid", self.usb_hid),
@@ -1077,6 +1084,7 @@ pub fn merge_capabilities(base: &Capabilities, ovr: &Capabilities) -> Capabiliti
         status_item:      ovr.status_item.or(base.status_item),
         screen_capture:   ovr.screen_capture.or(base.screen_capture),
         alarms:           ovr.alarms.or(base.alarms),
+        alarm_surface:    ovr.alarm_surface.or(base.alarm_surface),
         printers_configure: ovr.printers_configure.or(base.printers_configure),
         audio_device:     ovr.audio_device.or(base.audio_device),
         net_fetch:        ovr.net_fetch.or(base.net_fetch),
@@ -1161,6 +1169,16 @@ mod merge_tests {
         assert!(caps.part_of_system().is_empty(), "it doesn't cost the app its console");
         let both: Capabilities = toml::from_str("screen-capture = true\nstatus-item = true\nwindow-management = true").expect("caps parse");
         assert_eq!(both.part_of_system(), vec!["window-management"]);
+    }
+
+    #[test]
+    fn alarms_are_a_person_s_grant_and_the_lock_screen_s_surface_is_restricted() {
+        let caps: Capabilities = toml::from_str("alarms = true").expect("caps parse");
+        assert!(!caps.restricted().contains(&"alarms"), "a person allows it on the install sheet (clock.md §5)");
+        assert!(caps.part_of_system().is_empty(), "Clock keeps its console for `clock`");
+        let lock: Capabilities = toml::from_str("alarm-surface = true").expect("caps parse");
+        assert_eq!(lock.restricted(), vec!["alarm-surface"]);
+        assert_eq!(lock.part_of_system(), vec!["alarm-surface"]);
     }
 
     #[test]
