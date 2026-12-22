@@ -286,3 +286,33 @@ are channels around the messages:
   costs only the person's typing, which is fine. Make sure `Candidates`
   never echoes back, so the parent can't learn which of its candidates
   matched what was typed.
+
+## C3a and C3b (`a372d5a87`, `4a5bb4eff`)
+
+**C3-M1 holds.** A Pinned role takes the same cold-launch path as
+workers and panes. limend makes a socketpair, hands `theirs` to
+`launch_role`, binds the embed to `ours`, and passes the frescod
+embed-only connection down that channel. `provide()` still accepts only
+System roles, so a console with Contacts' uid has no way in; the daemon
+test and the Provide-for-Pinned mutant cover this. The two-way checks
+are right:
+- the first message must match the role;
+- the field takes only Candidates and Clear;
+- Pick spends a parent press within 2 s;
+- child answers must `fits()` and need the slot attached;
+- the picker answers once.
+
+**C3-L1 holds, without projection.** `serve_read` uses an exhaustive
+`reads_only()` match, so a new request variant has to be classified
+before it compiles. Writes and `Deleted` (the purge) are refused. The
+socket is mounted read-only and only in the provider jail. Sending whole
+cards over it is acceptable: the reader is Contacts' own code in its
+own uid, and `fits()` plus `Value` having no note or photo variant keep
+those out of the parent. ExecRoleProvider answers only limend, takes the
+persona from the registry entry of `serves`, checks the pin, `implements`
+and `[roles.pinned]`, and `as_role` drops every capability, storage and
+worker. Suites pass: limen 48+38+2, album 2+16. The portcullisd handler
+is a VM check.
+
+No new findings. For C3c, the side-channel list in the C3-plan section
+above is the checklist.
