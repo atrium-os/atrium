@@ -362,3 +362,10 @@ a tooltip's text opens the row under it.
   starts on a row's label doesn't drag the row (for example, reordering
   alarms or moving files in a list). Use `target` there too, so press,
   click, hover and drag all agree.
+
+PG-L1 and L2 are fixed in `637c906ca`. Text can fall through only to
+an earlier sibling under its own parent; the walk climbs, and fails to
+`None` if it never reaches that level. The overlay hint and the drag on
+a label are tested, and pergola lib 286 passes. The parent itself isn't
+accepted as a fall-through target. That's fine, because a parent with a
+handler is already reached by bubbling. Nothing open.
