@@ -339,11 +339,12 @@ pub mod sigillum_op {
 /// `app:<publisher hex>/<app id>`, or for an app's server
 /// `<scheme>://host:port` (shown only; `PW_SET` takes it back unchanged).
 pub mod pw_op {
-    /// (empty, or `u32 start`) → `u32 n | u8 more | n × (id[16] | str
-    /// recipient | str account | u64 created | u64 updated | u8 flags)`;
-    /// flags [`REUSED`], [`VERIFY_EACH_USE`] and [`APP_SERVER`]. One page:
-    /// rows from `start` that fit one frame, oldest first; `more` says ask
-    /// again from `start + n`.
+    /// (empty, or the page before's last row as `u64 created | id[16]`) →
+    /// `u32 n | u8 more | n × (id[16] | str recipient | str account | u64
+    /// created | u64 updated | u8 flags)`; flags [`REUSED`],
+    /// [`VERIFY_EACH_USE`] and [`APP_SERVER`]. One page: the rows after that
+    /// one, by (created, id), that fit one frame; `more` says ask again
+    /// after this page's last row. Reused is worked out at the first page.
     pub const PW_LIST: u16 = 0x100;
     /// `id[16]` → the value, after the sheet.
     pub const PW_REVEAL: u16 = 0x101;
@@ -356,14 +357,15 @@ pub mod pw_op {
     /// `id[16]` → nothing, after the sheet: the item goes to Recently
     /// deleted, and every handle to it is dropped.
     pub const PW_DELETE: u16 = 0x103;
-    /// (empty, or `u32 start`) → passkeys: `u32 n | u8 more | n × (id[16] |
-    /// str rp_id | str account | u64 created)`, metadata only, paged as
-    /// [`PW_LIST`].
+    /// (empty, or the last row's `u64 created | id[16]`) → passkeys: `u32 n
+    /// | u8 more | n × (id[16] | str rp_id | str account | u64 created)`,
+    /// metadata only, paged as [`PW_LIST`].
     pub const PW_PASSKEYS: u16 = 0x104;
     /// `id[16]` → nothing, after the sheet.
     pub const PW_DELETE_PASSKEY: u16 = 0x105;
-    /// (empty, or `u32 start`) → Recently deleted, as [`PW_LIST`];
-    /// `updated` is when it was deleted.
+    /// (empty, or the last row's `u64 deleted | id[16]`) → Recently
+    /// deleted, as [`PW_LIST`] but by (deleted, id); `updated` is when it
+    /// was deleted.
     pub const PW_DELETED: u16 = 0x106;
     /// `id[16]` → nothing, after the sheet: back with its site or app.
     pub const PW_RESTORE: u16 = 0x107;

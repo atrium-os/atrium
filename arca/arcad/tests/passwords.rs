@@ -372,7 +372,11 @@ fn a_full_recently_deleted_lets_the_oldest_go() {
 
 #[test]
 fn unverified_overwrites_never_erase_anything() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NOW: AtomicU64 = AtomicU64::new(2_000_000_000);
+    fn tick() -> u64 { NOW.fetch_add(1, Ordering::Relaxed) }
     let (_d, mut s) = setup();
+    s.clock = tick;
     s.keep_deleted_max = 2;
     let a = new(&mut s, "https://mail.example.com", "ana", b"original");
     let b = new(&mut s, "https://bank.example.com", "bo", b"pw-b");
@@ -400,6 +404,41 @@ fn unverified_overwrites_never_erase_anything() {
     assert!(!after.contains(&b) && after.contains(&c), "after the yes, the oldest went");
 }
 
+/// (id, created) of every row of a full listing read page by page,
+/// calling `between` after each page.
+fn all_pages(s: &mut State, op: u16, mut between: impl FnMut(&mut State, usize)) -> (Vec<[u8; 16]>, usize) {
+    let mut seen = Vec::new();
+    let mut after: Option<Vec<u8>> = None;
+    let mut pages = 0;
+    loop {
+        let r = s.handle(&pw(), op, after.as_deref().unwrap_or(&[]));
+        assert_eq!(r.status, status::OK);
+        assert!(r.body.bytes().len() < arcad::proto::MAX_FRAME, "fits one frame");
+        let mut rd = Reader::new(r.body.bytes());
+        let n = rd.u32().unwrap() as usize;
+        let more = rd.u8().unwrap() != 0;
+        let mut last = None;
+        for _ in 0..n {
+            let id = rd.array::<16>().unwrap();
+            rd.str(512).unwrap();
+            rd.str(512).unwrap();
+            let created = rd.u64().unwrap();
+            rd.u64().unwrap();
+            rd.u8().unwrap();
+            seen.push(id);
+            last = Some((created, id));
+        }
+        pages += 1;
+        between(s, pages);
+        if !more {
+            return (seen, pages);
+        }
+        let (c, id) = last.unwrap();
+        after = Some([c.to_le_bytes().as_slice(), &id].concat());
+        assert!(pages < 100);
+    }
+}
+
 #[test]
 fn long_lists_come_in_pages_that_fit_a_frame() {
     let (_d, mut s) = setup();
@@ -408,28 +447,21 @@ fn long_lists_come_in_pages_that_fit_a_frame() {
     for i in 0..400 {
         ids.push(new(&mut s, &format!("https://s{i}.example.com"), &format!("{long}{i}"), b"v"));
     }
-    let mut seen = Vec::new();
-    let mut pages = 0;
-    loop {
-        let start = seen.len() as u32;
-        let r = s.handle(&pw(), pw_op::PW_LIST, &start.to_le_bytes());
-        assert_eq!(r.status, status::OK);
-        assert!(r.body.bytes().len() < arcad::proto::MAX_FRAME, "fits one frame");
-        let mut rd = Reader::new(r.body.bytes());
-        let n = rd.u32().unwrap();
-        let more = rd.u8().unwrap() != 0;
-        seen.extend(rows(r.body.bytes()).into_iter().map(|r| r.0));
-        assert_eq!(seen.len() as u32, start + n);
-        pages += 1;
-        if !more {
-            break;
-        }
-        assert!(pages < 100);
-    }
+    let (mut seen, pages) = all_pages(&mut s, pw_op::PW_LIST, |_, _| {});
     assert!(pages > 1, "{pages} pages");
     let mut want = ids.clone();
     want.sort();
     seen.sort();
     assert_eq!(seen, want, "every row once");
+    // A delete between pages moves no other row.
+    let gone = ids[0];
+    let (mut seen, _) = all_pages(&mut s, pw_op::PW_LIST, |s, page| {
+        if page == 1 {
+            assert_eq!(s.handle_verified(&pw(), pw_op::PW_DELETE, &gone).status, status::OK);
+        }
+    });
+    assert!(seen.contains(&gone), "it was on the first page");
+    seen.sort();
+    assert_eq!(seen, want, "nothing skipped or repeated");
     assert_eq!(s.handle(&pw(), pw_op::PW_LIST, &[1, 2, 3]).status, status::MALFORMED);
 }

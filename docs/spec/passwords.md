@@ -228,3 +228,61 @@ Review: docs/reviews/2026-12-21-passwords-p1-review.md (no High).
 
 Positive controls: undoing each fix fails its test (eight mutants, one
 failure each; the L1 mutant fails the rehome test).
+
+## 11. As built: P2, the window (2026-12-22, branch claude/project-thread-afs7tj)
+
+`arca/arca-passwords/` (`org.atrium.passwords`; manifest: graphics and
+`arca` only, no network; `scripts/passwords-bundle.sh` installs it, grants
+it `--system`, checks the grant's hash and says what to give arcad in
+`ARCA_PASSWORDS`).
+
+- **The window.** HeaderBar with AppMark `PASSWORD`, capsule tabs Sign-ins,
+  Passkeys and Recently Deleted, a Show quick action, the command palette,
+  and New as the one accent button. A searchable list (site, account,
+  "Reused") sits on the left and the chosen item on the right: account,
+  saved and changed dates, notes for reused, verify-each-use and app
+  servers ("Kept by: an app, for this server; Deleting signs that app
+  out"), the password as eight dots, and Show/Hide, Edit and Delete… (Put
+  Back in Recently Deleted). The StatusBar shows "N sign-ins · M reused"
+  and the last result. There is no inspector shell or confirm band:
+  Sigillum's sheet is the confirm for every Show, site change, Delete and
+  Put Back, and arcad writes its words.
+- **Edit and New** take a site and an account. The password is always
+  one Arca makes ("Strong password"; for an existing sign-in, "New
+  password: yes/no"). Typed passwords wait for Arca's own credential field,
+  so the window never sends a value. A bare host means `https://host`. An
+  item's own site text is sent back unchanged, so an app or an app's
+  server is never turned into a web address.
+- **A shown password** is read into a buffer made before PW_REVEAL is
+  sent. That buffer is locked memory where the jail allows `mlock`, and
+  ordinary memory otherwise. App jails have no `allow.mlock`; their swap is
+  GELI one-time and they write no cores (data at rest A3, A4), and the
+  characters reach frescod as text anyway, which an app-side lock can't
+  cover (reviewer's advice: no new grant). Either way it is zeroed when let
+  go: after 30 s, on Hide, on choosing another row or tab, when the search
+  hides its row, and when the window is hidden. An answer that arrives
+  after the person moved on is dropped. The whole window is
+  `window_capture_exclude`d at start, and the app exits if frescod
+  refuses.
+- **arcad** is reached on one connection from one worker thread, so a Show
+  waiting on the sheet doesn't stop the window drawing. Lists are read
+  page by page (after the last row's key, §10.2) up to 16,384 rows. A
+  page that doesn't go on from the last is refused as a broken answer.
+- Copy is not there yet (P4, Tabula's `sensitive` flag).
+
+Tests: `tests/window.rs` (6). Two run against a real arcad `State` served
+on a socket pair, with a stand-in for Sigillum's sheet: every request the
+window makes, yes and no on the sheet, the old value kept on a new strong
+password, and a 300-row list of long rows read in full. Four drive the
+window headless: rows and status, a shown password going after 30 s, on
+Hide, on another row, on another tab and when hidden, a late answer
+dropped, and what New, Edit, Delete and Put Back send. The lib has 3 more.
+Positive controls: no expiry, no clearing when hidden, and no row check
+on a late answer each fail one test.
+
+The review's two Lows on paging are taken in arcad: a page starts after
+the last row's `(created, id)` (deleted: `(deleted, id)`), so a delete
+between pages skips or repeats nothing
+(`long_lists_come_in_pages_that_fit_a_frame`; an off-by-one cursor fails
+it). Reused is worked out at a listing's first page and kept for its
+later pages for 60 s.

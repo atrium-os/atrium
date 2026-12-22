@@ -89,6 +89,9 @@ const DELETED_MAGIC: &[u8; 4] = b"ADL1";
 /// The most bytes of rows one list reply carries (one frame, with room).
 const PAGE_BYTES: usize = crate::proto::MAX_FRAME - 64;
 
+/// How long a listing's reused answer serves its later pages.
+const REUSED_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// What a Recently deleted item's scope keeps: when, where from, the
 /// scope it had, and for a previous password the item it was replaced in.
 fn deleted_scope(at: u64, from: &Recipient, scope: &[u8], prev_of: Option<&ItemId>) -> Vec<u8> {
@@ -152,15 +155,22 @@ impl State {
         let mut r = Reader::new(body);
         match op {
             pw_op::PW_LIST | pw_op::PW_DELETED | pw_op::PW_PASSKEYS => {
-                // Empty, or the row to start from.
-                let start = if r.remaining() == 0 { 0 } else { r.u32().map(|n| n as usize).unwrap_or(usize::MAX) };
-                if start == usize::MAX || r.end().is_err() {
+                // Empty, or the last row of the page before: `u64 key | id[16]`.
+                let after = if r.remaining() == 0 {
+                    None
+                } else {
+                    match (r.u64(), r.array::<16>()) {
+                        (Ok(k), Ok(id)) => Some((k, id)),
+                        _ => return malformed(),
+                    }
+                };
+                if r.end().is_err() {
                     return malformed();
                 }
                 match op {
-                    pw_op::PW_LIST => self.pw_list(user, start),
-                    pw_op::PW_DELETED => self.pw_deleted(user, start),
-                    _ => self.pw_passkeys(user, start),
+                    pw_op::PW_LIST => self.pw_list(user, after),
+                    pw_op::PW_DELETED => self.pw_deleted(user, after),
+                    _ => self.pw_passkeys(user, after),
                 }
             }
             pw_op::PW_REVEAL | pw_op::PW_DELETE | pw_op::PW_RESTORE | pw_op::PW_DELETE_PASSKEY => {
@@ -387,25 +397,26 @@ impl State {
         if here >= self.trash_max() { Keeps::OldAndEvicts } else { Keeps::Old }
     }
 
-    /// One page of rows: from `start`, as many as fit in one reply frame.
-    /// `truncated` says more follow; the next page starts after these.
-    fn write_page<T>(rows: &[T], start: usize, row: impl Fn(&mut Writer, &T)) -> Vec<u8> {
+    /// One page of rows, in `(key, id)` order: those after `after`, as many
+    /// as fit in one reply frame. `more` says ask again after the last one;
+    /// a row deleted or added between pages moves no other row.
+    fn write_page<T>(rows: &mut Vec<T>, after: Option<(u64, [u8; 16])>, key: impl Fn(&T) -> (u64, [u8; 16]), row: impl Fn(&mut Writer, &T)) -> Vec<u8> {
+        rows.sort_by_key(&key);
+        let from = after.map_or(0, |a| rows.partition_point(|t| key(t) <= a));
         let mut body = Writer::new();
-        let mut n = 0u32;
-        let mut more = false;
-        for t in rows.iter().skip(start).take(pw_op::MAX_LIST) {
+        let mut n = 0usize;
+        for t in &rows[from..] {
             let mut one = Writer::new();
             row(&mut one, t);
-            if 5 + body.buf.len() + one.buf.len() > PAGE_BYTES {
-                more = true;
+            if n == pw_op::MAX_LIST || 5 + body.buf.len() + one.buf.len() > PAGE_BYTES {
                 break;
             }
             body.raw(&one.buf);
             n += 1;
         }
-        more |= rows.len() > start.saturating_add(n as usize);
+        let more = from + n < rows.len();
         let mut w = Writer::new();
-        w.u32(n);
+        w.u32(n as u32);
         w.u8(u8::from(more));
         w.raw(&body.buf);
         w.buf
@@ -420,49 +431,64 @@ impl State {
         w.u8(*flags);
     }
 
-    fn pw_list(&self, user: &str, start: usize) -> Reply {
-        let Some(store) = self.stores.get(user) else { return reply(status::LOCKED) };
-        let mut items = self.sign_ins(user);
-        // One order for every page.
-        items.sort_by_key(|m| (m.created, m.id.0));
-        // Reused: equal values, compared by a hash under a key made for this
-        // answer only; values are dropped (and zeroed) as soon as hashed.
-        let key = tri!(LockedBuf::random(32).map_err(Error::Io));
-        let mut hashes: Vec<Option<[u8; 32]>> = Vec::with_capacity(items.len());
-        for m in &items {
+    /// Which sign-ins share a value with another: worked out at a listing's
+    /// first page, kept for its later pages ([`REUSED_FOR`]).
+    fn reused(&mut self, user: &str, items: &[ItemMeta], first_page: bool) -> Result<std::collections::HashSet<ItemId>, Error> {
+        if !first_page {
+            if let Some((at, ids)) = self.pw_reused.get(user) {
+                if at.elapsed() < REUSED_FOR {
+                    return Ok(ids.clone());
+                }
+            }
+        }
+        let Some(store) = self.stores.get(user) else { return Err(Error::Locked) };
+        // Equal values, compared by a hash under a key made for this
+        // listing only; values are dropped (and zeroed) as soon as hashed.
+        let key = LockedBuf::random(32).map_err(Error::Io)?;
+        let mut hashes: Vec<(ItemId, [u8; 32])> = Vec::with_capacity(items.len());
+        for m in items {
             if m.class == Class::VerifyEachUse {
-                hashes.push(None);
                 continue;
             }
             let who = Access { persona: &m.persona, recipient: &m.recipient };
-            hashes.push(store.release(&m.id, &who, None).ok().map(|(_, v)| {
+            if let Ok((_, v)) = store.release(&m.id, &who, None) {
                 let mut h = Sha256::new();
                 h.update(key.as_ref());
                 h.update(v.as_ref());
-                h.finalize().into()
-            }));
+                hashes.push((m.id, h.finalize().into()));
+            }
         }
-        let rows: Vec<_> = items.iter().zip(&hashes).filter_map(|(m, h)| {
-            let reused = h.is_some_and(|h| hashes.iter().filter(|o| **o == Some(h)).count() > 1);
-            let flags = if reused { pw_op::REUSED } else { 0 }
+        let ids: std::collections::HashSet<ItemId> =
+            hashes.iter().filter(|(_, h)| hashes.iter().filter(|(_, o)| o == h).count() > 1).map(|(id, _)| *id).collect();
+        self.pw_reused.insert(user.to_string(), (std::time::Instant::now(), ids.clone()));
+        Ok(ids)
+    }
+
+    fn pw_list(&mut self, user: &str, after: Option<(u64, [u8; 16])>) -> Reply {
+        if !self.stores.contains_key(user) {
+            return reply(status::LOCKED);
+        }
+        let items = self.sign_ins(user);
+        let reused = tri!(self.reused(user, &items, after.is_none()));
+        let mut rows: Vec<_> = items.iter().filter_map(|m| {
+            let flags = if reused.contains(&m.id) { pw_op::REUSED } else { 0 }
                 | if m.class == Class::VerifyEachUse { pw_op::VERIFY_EACH_USE } else { 0 }
                 | if is_app_persona(&m.persona) { pw_op::APP_SERVER } else { 0 };
             Some((m.id, recipient_text(&m.recipient)?, m.account.clone(), m.created, m.updated, flags))
         }).collect();
-        ok(Self::write_page(&rows, start, Self::list_row))
+        ok(Self::write_page(&mut rows, after, |r| (r.3, r.0 .0), Self::list_row))
     }
 
-    fn pw_deleted(&self, user: &str, start: usize) -> Reply {
-        let mut items = self.deleted_items(user);
-        items.sort_by_key(|d| (d.at, d.meta.id.0));
-        let rows: Vec<_> = items.iter().filter_map(|d| {
+    fn pw_deleted(&self, user: &str, after: Option<(u64, [u8; 16])>) -> Reply {
+        let items = self.deleted_items(user);
+        let mut rows: Vec<_> = items.iter().filter_map(|d| {
             let flags = if is_app_persona(&d.meta.persona) { pw_op::APP_SERVER } else { 0 };
             Some((d.meta.id, recipient_text(&d.from)?, d.meta.account.clone(), d.meta.created, d.at, flags))
         }).collect();
-        ok(Self::write_page(&rows, start, Self::list_row))
+        ok(Self::write_page(&mut rows, after, |r| (r.4, r.0 .0), Self::list_row))
     }
 
-    fn pw_passkeys(&self, user: &str, start: usize) -> Reply {
+    fn pw_passkeys(&self, user: &str, after: Option<(u64, [u8; 16])>) -> Reply {
         let Some(store) = self.stores.get(user) else { return reply(status::LOCKED) };
         let mut keys: Vec<(ItemMeta, String)> = tri!(store.list_persona(PERSONA, &|r| matches!(r, Recipient::RpId(_))))
             .into_iter()
@@ -475,8 +501,7 @@ impl State {
                 _ => None,
             })
             .collect();
-        keys.sort_by_key(|(m, _)| (m.created, m.id.0));
-        ok(Self::write_page(&keys, start, |w, (m, rp)| {
+        ok(Self::write_page(&mut keys, after, |(m, _)| (m.created, m.id.0), |w, (m, rp)| {
             w.raw(&m.id.0);
             w.str(rp);
             w.str(&m.account);

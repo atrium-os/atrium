@@ -54,6 +54,9 @@ pub struct State {
     /// The most Recently deleted keeps for one Arca persona and class, at
     /// most `caps::ITEMS_PER_GROUP` (one group); tests lower it.
     pub keep_deleted_max: usize,
+    /// Passwords' reused sign-ins, per person, worked out at a listing's
+    /// first page and used by its later pages for a short while.
+    pub(crate) pw_reused: HashMap<String, (std::time::Instant, std::collections::HashSet<ItemId>)>,
     /// Set only by [`State::handle_verified`], for the one request it runs:
     /// Sigillum verified the user for this use of a verify-each-use item.
     verified: bool,
@@ -201,6 +204,7 @@ impl State {
             jars: Default::default(),
             clock: system_now,
             keep_deleted_max: caps::ITEMS_PER_GROUP,
+            pw_reused: HashMap::new(),
             verified: false,
             keyring: None,
             group_keys: HashMap::new(),

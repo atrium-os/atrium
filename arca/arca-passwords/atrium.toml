@@ -1,0 +1,24 @@
+# Passwords (docs/spec/passwords.md). arcad serves it the PW ops only when
+# ARCA_PASSWORDS names this app's publisher and id and the system policy
+# grants this installed manifest (`portcullis policy grant --system
+# org.atrium.passwords`); as anything else it is refused every op.
+[app]
+id          = "org.atrium.passwords"
+name        = "Passwords"
+version     = "0.1.0"
+entry       = "bin/arca-passwords"
+description = "Your saved sign-ins and passkeys: see, change, delete and put back."
+icon        = "password"
+
+[capabilities]
+graphics = "fresco"
+arca     = true   # the PW_* ops (arcad checks the system grant)
+network  = "none"
+embeds   = []
+
+[supervision]
+restart   = "on-crash"
+instances = "single"
+
+[resources]
+memory = "256M"
