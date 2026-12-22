@@ -854,3 +854,38 @@ No High or Medium.
   newest version's time is sane again, bucket a future-dated version by
   generation order between its neighbours, or by its receive time on
   the disk, instead of exempting it.
+
+## B2b part 2 (`c51315e7c`, dispensatord)
+
+The shape is right. A backup disk mounts `nosuid,noexec` in a root-only
+place, gets no stick server, grant or picker path, and is filtered out
+of Scrinium's places, and FORMAT backup without recovery is refused. No
+High or Medium.
+
+**(1) The parent-dir check.** It holds today: `/var/db` and
+`/var/db/atrium` are root's, and nobody else can write there, so nothing
+can swap `backup` for a symlink between `symlink_metadata` and
+`nmount`. Two hardening Lows:
+- *B2b-L1. Move the root out of `/var/db/atrium`.* That tree is a jaild
+  nullfs source (`etc/jaild.policy.toml`: users' policy.toml for choragusd)
+  and is mounted read-only into the share sheet and forum-wm's session.
+  Nullfs doesn't show submounts, so nothing leaks now. Still, keeping
+  backup mounts under a tree several jails see (and that a future rw
+  grant could expose) is needless. Use a root of their own, such as
+  `/var/run/atrium/backup` (gone at reboot, as mounts are) or
+  `/var/db/atrium-backup`, and check every component (root-owned, no
+  group or other write), not only the last.
+- *B2b-L2. The per-uuid mount point.* `create_dir_all(mnt)` at line
+  2582 ignores errors and doesn't check what's there. Create it with
+  `DirBuilder::mode(0o700).create`, then `symlink_metadata` it (a real
+  directory, root, empty) before `nmount`, as `backup_root` does for
+  the parent.
+
+**(2) An older copy of a backup disk.** Mounting it read-only is right.
+Restoring from an older disk image is a real need (a disk put back from
+a safe). But it should never look current:
+- `Volume` and BK_LIST mark it `older_copy`.
+- horreumd never copies to it or retires on it (a read-only mount
+  refuses that anyway).
+- Curia and Files say "an older copy of this disk: read-only, for
+  restore", along with the newest generation it holds.
