@@ -19,7 +19,7 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin columen-smoke 121
+gate_begin columen-smoke 123
 
 OVMF_DIR="${OVMF_DIR:-/usr/share/OVMF}"
 QEMU="${COLUMEN_QEMU:-qemu-system-x86_64}"
@@ -34,6 +34,12 @@ mkdir -p "$(dirname "$LOCK")"
 mkdir "$LOCK" 2>/dev/null || gate_abort "another smoke run holds $LOCK (remove it if none runs)"
 trap 'rmdir "$LOCK" 2>/dev/null' EXIT INT TERM
 
+# The images the Ubuntu box boots under KVM are other builds than the
+# ones booted here, and each is held to the same bounds on its own
+# (a frame that fits in one build was too large in another).
+sh "$ROOT/scripts/columen-image.sh" --test > /dev/null \
+    && sh "$ROOT/scripts/columen-image.sh" --test-no-iommu > /dev/null \
+    || gate_abort "the test images that run under KVM did not build"
 LOADER="$(sh "$ROOT/scripts/columen-image.sh" --smoke)" || gate_abort "the images did not build"
 # What the linker made: no part of the kernel's image may be written
 # (it has no writable data in H2), so none is both written and run.
@@ -219,6 +225,9 @@ for name in call processors-run no-such-trap call-with-trap-flag user-single-ste
     expect-outside-code second-core-runs second-core-stopped second-core-again last-call; do
     check "the program's entry: $name" 1 "$(has "^COLUMEN-TEST $name ok\$")"
 done
+# With no IOMMU there is no group of devices, and the program is told
+# so when it asks for the first one's.
+check "with no IOMMU no device is given out" 1 "$(has '^COLUMEN-TEST device-attach none-to-give  *[0-9a-f][0-9a-f]*$')"
 # A thread of the program's on a second core (a test image's own
 # trap; there is no scheduler): the core takes it and runs it, the
 # program stops it from the first core and the second idles, never
@@ -279,6 +288,12 @@ check "the kernel switched the IOMMU on with every device blocked, and it answer
 check "every function is behind it, none may start transfers, each is in a group" 1 \
     "$(has '^columen: [1-9][0-9]* functions behind them, none may start transfers, in [1-9][0-9]* groups$')"
 check "the kernel did not say it runs without an IOMMU, and nothing stopped" 0 "$(has 'NO IOMMU: \|STOP')"
+# The first group's device is issued, put behind a domain with a top
+# table, taken away and put back, and goes with the domain: each call
+# is back when the unit has read the group's entry again and answered
+# (hardware layer design H5-7).
+check "a group of devices is put behind a domain and taken away, and the IOMMU answers each time" 1 \
+    "$(has '^COLUMEN-TEST device-attach ok$')"
 check "the first program ran as before" 1 "$( [ "$(has '^COLUMEN-TEST .* ok$')" -ge 24 ] && has '^columen: idle' || echo 0)"
 
 WINDOW="$(sh "$ROOT/scripts/columen-image.sh" --smoke-window)" || gate_abort "the images did not build"

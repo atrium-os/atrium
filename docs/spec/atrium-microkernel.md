@@ -976,7 +976,7 @@ in steps and answer `Preempted` after a number of them that the kernel chooses.
 | `DMADomain.Map` | | not laid out yet |
 | `DMADomain.Unmap` | | not laid out yet |
 | `DMADomain.Detach` | `use` | `slot use` the device |
-| `DMADomain.MapTable` | | not laid out yet |
+| `DMADomain.MapTable` | `use` | `slot use` the table, `value` the address, `value` the level |
 | `PageTable.Unmap` | `use` | none |
 | `Core.SetOnline` | | not laid out yet |
 | `Core.SetIdleLimit` | | not laid out yet |

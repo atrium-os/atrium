@@ -3614,11 +3614,19 @@ Review of 2de36fe (no High). Asked for and built:
     the domain's groups when the top table changes, the model names
     the devices, and the lockstep mock asserts at every device touch
     that the table it was told is the domain's.
-  - **C-H5-8 (Medium, mine, open):** the hardware layer's
-    `device_set` writes no device table entry yet and the kernel
-    boots with no groups: on a machine every device is still blocked,
-    and nothing but the lockstep mock has checked the order "entry
-    first, then the domain forgotten". Next step.
+  - **C-H5-8 (Medium, mine, built, run under KVM at 2e1548d with QEMU's AMD IOMMU, not yet reviewed, no planted faults yet):** the hardware
+    layer now writes the device table (hal spec §5e, "The device table
+    is written"): `iommu::set_entry` (blocked first word, the number,
+    the new first word, then the unit told to read the entry again),
+    a domain known to a unit by the number of each group attached,
+    the functions kept at boot for every core's machine, the kernel
+    booted with a place for each group, and a waiting core reading
+    what the units have answered. The test image issues the first
+    group's device, puts it behind a domain with a top table, takes
+    it away, puts it back and deletes the domain; under an emulated
+    unit every call returns. Not yet shown: a device doing DMA
+    through a domain, which needs device memory handed out
+    (C-H5-14, open, mine).
   - **C-H5-9 (Low, mine, open):** `Attach` does not yet refuse a
     group with a unity range or read the group's path again (H5-14):
     both need the groups kept after boot, which comes with C-H5-8.
@@ -3667,7 +3675,9 @@ Review of 2de36fe (no High). Asked for and built:
     domain. Kernel spec §3.2 (Device) says so; lockstep case
     `a_device_handed_to_a_driver_is_taken_back_by_whoever_issued_it`.
     The kernel does not refuse a move of the original: the root task
-    is the only issuer and the rule is its own to keep.
+    is the only issuer and the rule is its own to keep. If issuing is
+    ever delegated this has to be looked at again: a delegated issuer
+    could hand out its original.
   - The serial writer's bound on a line's wait for its turn
     (`Ports::TURN_LOOKS`) is raised only in the hal's test module; the
     machine's ports are pinned to 2^24 by a constant assertion in the

@@ -267,7 +267,7 @@ fn invoke<M: Mem>(
             };
             k.set_trap_page(on, frame, dispatch).map(done)
         }
-        Method::AddressSpaceMapTable => {
+        Method::AddressSpaceMapTable | Method::DmaDomainMapTable => {
             let table = m.slot(k, root, 0)?;
             k.map_table(table, on, m.value(1)?, m.small(2)?).map(done)
         }
@@ -522,6 +522,9 @@ fn look<M: Mem, C: Cpu>(
                 k.serve_for_unstarted(other)?;
             }
         }
+        // What the IOMMUs have answered by now, for every record
+        // that waits for them, this core's or another's.
+        k.iommu_answered(hw.answered())?;
         match k.retire(core, hw)? {
             Ran::Waiting if others => return Ok(Looked::Others),
             Ran::Waiting => {}

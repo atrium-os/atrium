@@ -31,6 +31,13 @@ use columen_hal::ram::Words;
 /// commands, and a page for the word it answers in.
 pub const UNIT_MEMORY: u64 = amdvi::TABLE_BYTES + 2 * PAGE;
 
+/// The memory for what is kept of the functions behind the units: a
+/// word for each number a unit may know one by.
+pub const FUNCTION_MEMORY: u64 = 2 * PAGE;
+/// The most such words.
+pub const MOST_KEPT: u32 = 1024;
+const _: () = assert!(FUNCTION_MEMORY / 8 == 1024 && MOST_KEPT == 1024);
+
 /// How often the answer to the first wait is looked for. A unit
 /// answers within microseconds; this is a tenth of a second or more.
 pub const WAIT_LOOKS: u32 = 1 << 22;
@@ -52,12 +59,14 @@ pub enum Why {
     /// The kernel tried this many writes there is no way for: a
     /// fault of its own.
     Writes(u32),
+    /// More numbers of functions than there is room to keep.
+    Functions,
 }
 
 /// What was started.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Started {
-    units: [Option<Unit>; MAX_IOMMUS],
+    units: [Unit; MAX_IOMMUS],
     count: usize,
     /// How many of them the firmware had left on.
     pub were_on: u32,
@@ -71,12 +80,33 @@ pub struct Started {
     pub functions: u32,
     /// How many groups they are in.
     pub groups: usize,
+    /// One more than the highest number a group has: a group's
+    /// number is the place of its first function among them all.
+    pub places: u16,
+    /// Where the functions are kept for the machine that runs
+    /// ([`iommu::Function::word`]), and how many words.
+    pub kept: (u64, u32),
+}
+
+/// What a core's machine is made with ([`columen_hal::x86_64::Setup`]):
+/// the units and where the functions are kept. With no IOMMU started,
+/// none of either. Nothing is copied: a core that arrives has little
+/// stack.
+#[must_use]
+pub fn driven(started: Option<&Started>) -> (&[Unit], Option<(u64, u32)>) {
+    match started {
+        Some(started) => (
+            started.units.get(..started.count).unwrap_or(&[]),
+            Some(started.kept),
+        ),
+        None => (&[], None),
+    }
 }
 
 impl Started {
     /// The units, as the machine drives them from now on.
     pub fn units(&self) -> impl Iterator<Item = Unit> + '_ {
-        self.units.iter().take(self.count).flatten().copied()
+        self.units.iter().take(self.count).copied()
     }
 }
 
@@ -100,8 +130,8 @@ impl<W: Words, R: Raw> Io for Both<'_, W, R> {
 }
 
 /// Start every unit of `iommus`. `memory` is [`UNIT_MEMORY`] bytes
-/// for each of them, in whole pages nobody else has or will have,
-/// reached through `words`.
+/// for each of them and then [`FUNCTION_MEMORY`], in whole pages
+/// nobody else has or will have, reached through `words`.
 ///
 /// # Errors
 /// [`Why`]. Whatever was switched on by then stays on, with every
@@ -131,7 +161,12 @@ pub fn start<W: Words, R: Raw>(
         }
     }
     // 3.
-    let mut units = [None; MAX_IOMMUS];
+    let mut units = [Unit {
+        registers: 0,
+        table: 0,
+        commands: 0,
+        answer: 0,
+    }; MAX_IOMMUS];
     let mut count = 0usize;
     let mut looks = 0u32;
     let mut at = memory;
@@ -152,14 +187,14 @@ pub fn start<W: Words, R: Raw>(
         // waits are the kernel's from here on, and it has asked for
         // none.
         io.store(unit.answer, 0);
-        *place = Some(unit);
+        *place = unit;
         count = count.saturating_add(1);
         at = at.wrapping_add(UNIT_MEMORY);
     }
     // 4.
     acpi::every_function_is_behind_an_iommu(&*io.1, spaces, iommus).map_err(Why::Coverage)?;
     // 5.
-    let groups = pci::groups(io.1, spaces, iommus).groups();
+    let (groups, places, kept) = keep(&mut io, spaces, iommus, at)?;
     match io.1.refused() {
         0 => Ok(Started {
             units,
@@ -169,7 +204,70 @@ pub fn start<W: Words, R: Raw>(
             looks,
             functions,
             groups,
+            places,
+            kept,
         }),
         writes => Err(Why::Writes(writes)),
     }
+}
+
+/// Put the functions into groups and keep, at `at`, what the machine
+/// that runs needs of them: for each function, and each number it
+/// also speaks under, the entry to write in the table of every unit
+/// of its segment. A unit a function is not behind never looks at
+/// that entry. Returns how many groups, one more than the highest
+/// number a group has, and where the words are and how many.
+///
+/// A function of its own, so that the list of all functions is on
+/// the stack only while it is made.
+#[inline(never)]
+fn keep<W: Words, R: Raw>(
+    io: &mut Both<'_, W, R>,
+    spaces: &ConfigSpaces,
+    iommus: &Iommus,
+    at: u64,
+) -> Result<(usize, u16, (u64, u32)), Why> {
+    let found = pci::groups(io.1, spaces, iommus);
+    let places = u16::try_from(found.members().len()).map_err(|_| Why::Functions)?;
+    let mut kept = 0u32;
+    let mut put = |io: &mut Both<'_, W, R>, function: iommu::Function| {
+        if kept >= MOST_KEPT {
+            return Err(Why::Functions);
+        }
+        io.store(
+            at.wrapping_add(u64::from(kept).wrapping_mul(8)),
+            function.word(),
+        );
+        kept = kept.saturating_add(1);
+        Ok(())
+    };
+    for member in found.members() {
+        for (unit, described) in (0u8..).zip(iommus.units()) {
+            if described.segment != member.segment {
+                continue;
+            }
+            let function = iommu::Function {
+                unit,
+                id: member.number,
+                group: member.group,
+            };
+            put(io, function)?;
+            for alias in iommus.aliases() {
+                let of = alias.of;
+                if of.segment == member.segment
+                    && (of.first..=of.last).contains(&member.number)
+                    && alias.alias != member.number
+                {
+                    put(
+                        io,
+                        iommu::Function {
+                            id: alias.alias,
+                            ..function
+                        },
+                    )?;
+                }
+            }
+        }
+    }
+    Ok((found.groups(), places, (at, kept)))
 }

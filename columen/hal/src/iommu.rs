@@ -172,6 +172,85 @@ pub fn start(io: &mut impl Io, unit: &Unit) -> Result<(), Refused> {
     }
 }
 
+/// What is kept of one device function, or of one number a function
+/// is also known by, for the machine that runs: which unit it is
+/// behind, the number the unit knows it by, and its group. One word
+/// each, in memory the boot leaves for them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Function {
+    /// Which of the machine's units.
+    pub unit: u8,
+    /// The number the unit knows it by.
+    pub id: u16,
+    /// Its group.
+    pub group: u16,
+}
+
+impl Function {
+    const PRESENT: u64 = 1 << 63;
+
+    /// The word that is kept.
+    #[must_use]
+    pub fn word(self) -> u64 {
+        Self::PRESENT
+            | u64::from(self.id)
+            | u64::from(self.group) << 16
+            | u64::from(self.unit) << 32
+    }
+
+    /// What a kept word says. `None` for a word that is no
+    /// function's: zero, or with anything set that [`Function::word`]
+    /// does not set.
+    #[must_use]
+    pub fn read(word: u64) -> Option<Function> {
+        let function = Function {
+            unit: u8::try_from(word >> 32 & 0xff).ok()?,
+            id: u16::try_from(word & 0xffff).ok()?,
+            group: u16::try_from(word >> 16 & 0xffff).ok()?,
+        };
+        (function.word() == word).then_some(function)
+    }
+}
+
+/// The number a unit knows the domain of a group by: the group's own,
+/// and never zero, which is what a blocked entry says. A domain with
+/// several groups attached is several domains to a unit, which costs
+/// a command for each when something is forgotten and needs no
+/// numbers handed out or taken back.
+#[must_use]
+pub fn domain_number(group: u16) -> Option<u16> {
+    group.checked_add(1)
+}
+
+/// Write the entry of the device a unit knows as `id`, and tell the
+/// unit to read it again. The entry never reads as anything but the
+/// old one, a blocked one, or the new one: the first word, which
+/// says whether and from where the device's addresses are
+/// translated, is written as a blocked one first and as the new one
+/// last, with the domain's number between. The words about
+/// interrupts stay as [`start`] wrote them.
+///
+/// # Errors
+/// As [`command`].
+pub fn set_entry(
+    io: &mut impl Io,
+    unit: &Unit,
+    id: u16,
+    entry: amdvi::Entry,
+) -> Result<(), Refused> {
+    let at = u64::from(id)
+        .checked_mul(amdvi::ENTRY_BYTES)
+        .and_then(|offset| unit.table.checked_add(offset))
+        .ok_or(Refused::Memory)?;
+    let second = at.checked_add(8).ok_or(Refused::Memory)?;
+    let [blocked, ..] = amdvi::blocked();
+    let [first, number, ..] = entry;
+    io.store(at, blocked);
+    io.store(second, number);
+    io.store(at, first);
+    command(io, unit, amdvi::invalidate_entry(id))
+}
+
 /// Put one command at the tail of a unit's buffer and tell the unit.
 ///
 /// # Errors

@@ -19,7 +19,7 @@
 //! the call is over when the IOMMU has answered.
 
 use crate::handle::{CapWord, Header, NewHeader};
-use crate::kernel::{has, Kernel, SlotName, Stop};
+use crate::kernel::{has, GroupSet, Kernel, SlotName, Stop};
 use crate::mem::{Fault, Mem};
 use columen_abi::{Error, ObjectType, Rights};
 
@@ -218,6 +218,29 @@ impl<M: Mem> Kernel<M> {
             }
         }
         Ok(())
+    }
+
+    /// The groups of devices attached to the domain, a bit each. One
+    /// look at each group, and none for a domain with no device.
+    pub(crate) fn groups_of(&self, d: Header) -> Result<GroupSet, Fault> {
+        let mut set = GroupSet::default();
+        if d.devices(&self.mem)? == 0 {
+            return Ok(set);
+        }
+        let count = self.groups.map_or(0, |g| g.count);
+        for n in 0..count {
+            let Some(v) = self.group(n)? else { continue };
+            if v.attached(&self.mem, self.keys)? == Some(d) {
+                let bit = 1u64
+                    .checked_shl(u32::from(n % 64))
+                    .ok_or(Fault::Corrupt(d.at()))?;
+                let word = set
+                    .get_mut(usize::from(n / 64))
+                    .ok_or(Fault::Corrupt(d.at()))?;
+                *word |= bit;
+            }
+        }
+        Ok(set)
     }
 
     /// The Device object of group `n`, while there is one.

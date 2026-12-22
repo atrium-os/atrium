@@ -272,6 +272,8 @@ pub struct Groups {
 const GROUP_BYTES: u64 = 2 * HEADER_BYTES;
 /// The words of a bit for each group.
 const GROUP_WORDS: usize = 4;
+/// A set of groups: bit `n % 64` of word `n / 64` for group `n`.
+pub type GroupSet = [u64; GROUP_WORDS];
 /// The most groups of devices a system has: a bit each in that many
 /// words.
 pub const MOST_GROUPS: u16 = 64 * 4;
