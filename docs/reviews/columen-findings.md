@@ -3113,16 +3113,20 @@ Review of d0275bc (no High):
   from anywhere else the answer is `Busy` and nothing changes. Test
   `registers_a_core_still_holds_come_home_before_they_are_read_or_written`
   fails without the save.
-- **C-H3d-6 closed.** A core block has a word that says the core has ever
-  acted, set by everything a core does and never cleared (a retired record
-  leaves it). `serve_for_unstarted` answers for a core only without it and is
-  `Corrupt` otherwise; `NotStarted` is gone from the kernel crate. Mine, found
-  by the lockstep run on the way: retiring a record cleared the word.
+- **C-H3d-6 closed.** A core block has a word that says the core has started.
+  `start_core` alone sets it, once (`Corrupt` the second time), and a retired
+  record leaves it. Every other entry of a core is `Corrupt` without it, and
+  `serve_for_unstarted` is `Corrupt` with it; `NotStarted` is gone from the
+  kernel crate. The first build marked a core at whatever it did first; the
+  reviewer asked for the one named call, so a stray act on a core that never
+  runs stops the machine instead of leaving records nobody answers. Mine,
+  found by the lockstep run on the way: retiring a record cleared the word.
 - C-H3d-7: the shape is agreed (a table in `columen-abi` that drives the
   decoder and is checked against §4.2; CNode methods as the model's `*_at`
   calls; every slot argument a `SlotAddr` resolved from the thread's root with
   the model's reach). Not built.
 - `Yield` answering 0 stands until there is a scheduler.
 
-Planted faults: 5 (no save; no `Busy`; no `Corrupt`; `serve` that leaves no
-mark; a retire that clears the mark), all found.
+Planted faults: 6 (no save; no `Busy`; a core that acts without having
+started; a core that starts twice; an answer made for a started core; a retire
+that clears the mark), all found.

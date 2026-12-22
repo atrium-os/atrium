@@ -128,7 +128,7 @@ fn make<M: Mem>(
 /// machine was given ([`Machine::arrive`]). `core` is the only core
 /// of `cores` that has been started: it answers the records for the
 /// others, which the kernel proper allows only for a core that has
-/// never acted. `other` is asked about a trap
+/// not started. `other` is asked about a trap
 /// number the ABI does not know, made from the trap page: a test
 /// image's own calls; it answers whether the number is one of its.
 ///

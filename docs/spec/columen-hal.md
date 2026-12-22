@@ -1529,12 +1529,14 @@ After the review of d0275bc:
   makes the call saves them to the thread before the area is read or written
   (`Kernel::run_with` gives a call the hardware); asked from outside that core
   the answer is `Busy`.
-- **A core that has acted answers for itself.** Word 3 of a core block is set
-  by `run`, `dispatch`, `yield_core`, `save_registers`, `serve` and `retire`,
-  and nothing clears it. `Kernel::serve_for_unstarted(core)` answers the
-  records for a core without the mark and tells no hardware anything; for a
-  core with the mark it is `Corrupt`. `call::entered` uses it for the cores
-  that H4 will start.
+- **A core starts once, and does nothing before.** Word 3 of a core block
+  is set by `Kernel::start_core(core)` alone, which is `Corrupt` the second
+  time; nothing clears it. `run`, `dispatch`, `yield_core`, `save_registers`,
+  `serve` and `retire` are `Corrupt` for a core without the mark.
+  `Kernel::serve_for_unstarted(core)` answers the records for such a core and
+  tells no hardware anything; for a started core it is `Corrupt`. The boot
+  starts core 0 right after `Kernel::boot`; `call::entered` answers for the
+  cores that H4 will start.
 
 ## 11. How it is checked
 

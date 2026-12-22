@@ -790,8 +790,15 @@ pub fn boot<P: Platform>(
         };
     }
     const _: () = assert!(BOOT_UNTYPED_INDEX == 2);
-    let (kernel, root) = Kernel::boot(mem, keys, boot).map_err(|f| {
+    let (mut kernel, root) = Kernel::boot(mem, keys, boot).map_err(|f| {
         say!("columen: STOP the kernel refused its boot: {f:?}");
+        Stopped::Kernel(f)
+    })?;
+    // The core that boots is the first: it starts here, before it
+    // does anything else with the kernel, and every other core when
+    // it is started.
+    kernel.start_core(0).map_err(|f| {
+        say!("columen: STOP the boot core could not start: {f:?}");
         Stopped::Kernel(f)
     })?;
     let facts = Facts {

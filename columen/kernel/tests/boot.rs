@@ -2697,7 +2697,27 @@ mod first_cell {
             w.b.kernel.serve_for_unstarted(0),
             Err(columen_core::Fault::Corrupt(_))
         ));
+        // A core that has not started does nothing, and none starts
+        // twice.
         assert_eq!(w.b.kernel.serve_for_unstarted(1), Ok(false));
+        assert!(matches!(
+            w.b.kernel.serve(1, &mut Loads::default()),
+            Err(columen_core::Fault::Corrupt(_))
+        ));
+        assert!(matches!(
+            w.b.kernel.dispatch(1, &mut Loads::default(), w.cell.thread),
+            Err(columen_core::Fault::Corrupt(_))
+        ));
+        assert_eq!(w.b.kernel.serve_for_unstarted(1), Ok(false));
+        assert_eq!(w.b.kernel.start_core(1), Ok(()));
+        assert!(matches!(
+            w.b.kernel.start_core(1),
+            Err(columen_core::Fault::Corrupt(_))
+        ));
+        assert!(matches!(
+            w.b.kernel.start_core(0),
+            Err(columen_core::Fault::Corrupt(_))
+        ));
         assert_eq!(w.b.kernel.serve(1, &mut Loads::default()), Ok(false));
         assert!(matches!(
             w.b.kernel.serve_for_unstarted(1),

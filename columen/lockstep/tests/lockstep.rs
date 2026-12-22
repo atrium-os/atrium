@@ -706,11 +706,9 @@ impl World {
                 core: 0,
                 log: Vec::new(),
             }));
-            // Every core of these worlds runs: each answers for
-            // itself from the start, and its block says so.
+            // Every core of these worlds runs.
             for core in 0..CORES {
-                let mut hw = Hw::default();
-                assert_eq!(w.kernel.serve(core as u32, &mut hw), Ok(false));
+                assert_eq!(w.kernel.start_core(core as u32), Ok(()));
             }
         }
         for (n, base) in [DEVICE_BASE, DEVICE2_BASE]

@@ -163,7 +163,7 @@ pub trait Hardware {
     fn registers_ok(words: &[u64]) -> bool;
 }
 
-/// The hardware of a core that has never acted: there is nothing to
+/// The hardware of a core that has not started: there is nothing to
 /// tell it.
 struct Never;
 
@@ -1504,7 +1504,7 @@ impl<M: Mem> Kernel<M> {
     /// finding C-H3d-6).
     ///
     /// # Errors
-    /// `Corrupt` with the core's block if the core has ever acted:
+    /// `Corrupt` with the core's block if the core has started:
     /// what it may still have loaded is then for itself to forget. A
     /// fault if there is no such core.
     pub fn serve_for_unstarted(&mut self, core: u32) -> Result<bool, Fault> {
@@ -1515,10 +1515,24 @@ impl<M: Mem> Kernel<M> {
         self.answer(core, &mut Never)
     }
 
-    /// The core acts: from now on nobody answers for it.
-    fn started(&mut self, block: Phys) -> Result<(), Fault> {
+    /// A core starts: from now on it answers for itself and nobody
+    /// answers for it. The first thing a core does, once.
+    ///
+    /// # Errors
+    /// `Corrupt` with the core's block if it has started before. A
+    /// fault if there is no such core.
+    pub fn start_core(&mut self, core: u32) -> Result<(), Fault> {
+        let block = self.block(core)?;
+        if self.block_word(block, cb::STARTED)? != 0 {
+            return Err(Fault::Corrupt(block));
+        }
+        self.set_block_word(block, cb::STARTED, 1)
+    }
+
+    /// Nothing is done by a core that has not started.
+    fn started(&self, block: Phys) -> Result<(), Fault> {
         if self.block_word(block, cb::STARTED)? == 0 {
-            self.set_block_word(block, cb::STARTED, 1)?;
+            return Err(Fault::Corrupt(block));
         }
         Ok(())
     }

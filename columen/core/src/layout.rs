@@ -384,9 +384,8 @@ pub(crate) mod core_block {
     /// Word 2: which record this is, of all that were ever posted.
     pub(crate) const SERIAL: u64 = 2;
     /// Word 3, which is not part of the record and is never cleared:
-    /// whether the core has ever acted (run a thread, made a call,
-    /// answered a record). Until it has, it has loaded no table of
-    /// any cell and has nothing to forget.
+    /// whether the core has started. Until it has, it does nothing:
+    /// it has loaded no table of any cell and has nothing to forget.
     pub(crate) const STARTED: u64 = 3;
     /// Words 4 to 11, which are not part of the record and stay when
     /// it is retired: the thread the core runs, the address space it
