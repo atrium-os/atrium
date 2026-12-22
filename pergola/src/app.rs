@@ -489,6 +489,20 @@ impl<V: View> App<V> {
     /// node whose `Handlers` satisfy `pred`. This is event bubbling: a pointer hit
     /// on a non-interactive child resolves to the interactive ancestor that owns
     /// the handler (a button's label → the button; a field's text → the field).
+    /// The node under `at` that takes what `pred` asks for: from the
+    /// topmost hit up its ancestors, and if none does and the topmost is
+    /// words, from what is drawn beneath them (a row's label must not
+    /// swallow the row's press; an opaque panel still does).
+    fn target<P: Fn(&crate::interaction::Handlers) -> bool + Copy>(&self, at: crate::geom::Point, pred: P) -> Option<NodeId> {
+        let top = hit_test(&self.prev_tree, at)?;
+        self.bubble_to(top, pred).or_else(|| {
+            if !matches!(self.prev_tree.get(top), Some(crate::node::Node::Text { .. })) {
+                return None;
+            }
+            crate::event::hit_test_under_words(&self.prev_tree, at).and_then(|id| self.bubble_to(id, pred))
+        })
+    }
+
     fn bubble_to<P: Fn(&crate::interaction::Handlers) -> bool>(
         &self, mut id: NodeId, pred: P,
     ) -> Option<NodeId> {
@@ -580,7 +594,7 @@ impl<V: View> App<V> {
                 // field's text) must still target the interactive parent that holds
                 // the handler. Press-tracking uses the nearest on_click ancestor;
                 // focus uses the nearest focusable ancestor.
-                self.pending_press = hit.and_then(|id| self.bubble_to(id, |h| h.on_click.is_some() || h.on_double_click.is_some()));
+                self.pending_press = self.target(*at, |h| h.on_click.is_some() || h.on_double_click.is_some());
                 self.press_activation = crate::clipboard::current_activation();
                 self.dragging = hit.and_then(|id| self.bubble_to(id, |h| h.on_drag.is_some()));
                 if let Some(d) = self.dragging {
@@ -611,8 +625,7 @@ impl<V: View> App<V> {
                         cb(crate::interaction::DragPhase::End, self.drag_point(d, *at));
                     }
                 }
-                let target = hit_test(&self.prev_tree, *at)
-                    .and_then(|id| self.bubble_to(id, |h| h.on_click.is_some() || h.on_double_click.is_some()));
+                let target = self.target(*at, |h| h.on_click.is_some() || h.on_double_click.is_some());
                 if let (Some(pressed), Some(up)) = (self.pending_press, target) {
                     if pressed == up {
                         let activation = crate::clipboard::current_activation().or(self.press_activation);
@@ -681,8 +694,7 @@ impl<V: View> App<V> {
                 }
                 // Hover target = nearest interactive ancestor (clickable
                 // or focusable) under the pointer.
-                let hover = hit_test(&self.prev_tree, *at)
-                    .and_then(|id| self.bubble_to(id, |h| h.on_click.is_some() || h.on_double_click.is_some() || h.focusable || h.tooltip));
+                let hover = self.target(*at, |h| h.on_click.is_some() || h.on_double_click.is_some() || h.focusable || h.tooltip);
                 if self.hovered != hover {
                     self.hovered = hover;
                     self.hover_since = self.now_ms;
@@ -870,6 +882,33 @@ mod tests {
         app.handle_event(Event::PointerDown { at: crate::geom::Point::new(50.0, 20.0) });
         app.handle_event(Event::PointerUp { at: crate::geom::Point::new(50.0, 20.0) });
         assert!(fired.load(Ordering::SeqCst), "on_click must fire via bubbling from a child hit");
+    }
+
+    /// A list row drawn as its hit rect, then its words as a sibling on
+    /// top; and beside it a row covered by an opaque panel with no handler.
+    struct WordsOverRow(std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>);
+    impl View for WordsOverRow {
+        fn render(&self, ctx: &mut Ctx) {
+            for (y, name) in [(0.0, "row"), (50.0, "covered")] {
+                let row = ctx.tree.insert(None, Node::Rect { rect: Rect::new(0.0, y, 200.0, 40.0), fill: Color::rgba(0.0, 0.0, 0.0, 0.0), radius: 0.0 });
+                let seen = self.0.clone();
+                ctx.on_click(row, move || seen.lock().unwrap().push(name));
+            }
+            ctx.tree.insert(None, Node::Text { rect: Rect::new(10.0, 10.0, 120.0, 20.0), content: "notes.txt".into(), style: crate::TextStyle { family: "sans".into(), size: 13.0, weight: crate::theme::Weight::Regular, color: Color::rgba(0.0, 0.0, 0.0, 1.0) } });
+            ctx.tree.insert(None, Node::Rect { rect: Rect::new(0.0, 50.0, 200.0, 40.0), fill: Color::rgba(1.0, 1.0, 1.0, 1.0), radius: 0.0 });
+        }
+    }
+
+    #[test]
+    fn a_press_on_words_reaches_the_row_beneath_but_not_through_a_panel() {
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<&'static str>>> = Default::default();
+        let mut app = App::new(WordsOverRow(seen.clone()));
+        app.tick();
+        for at in [crate::geom::Point::new(20.0, 20.0), crate::geom::Point::new(20.0, 70.0)] {
+            app.handle_event(Event::PointerDown { at });
+            app.handle_event(Event::PointerUp { at });
+        }
+        assert_eq!(*seen.lock().unwrap(), ["row"], "the label passes the press on; the panel keeps it");
     }
 
     /// Two focusable rects side by side — the Tab-cycling shape.

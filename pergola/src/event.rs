@@ -127,7 +127,23 @@ pub fn hit_test(tree: &NodeTree, point: Point) -> Option<NodeId> {
     None
 }
 
+/// As [`hit_test`], but words are see-through: a `Text` node is never
+/// the answer, so a press on a row's label finds the row drawn beneath
+/// it. Used when the topmost node and its ancestors take no press.
+pub fn hit_test_under_words(tree: &NodeTree, point: Point) -> Option<NodeId> {
+    for root in tree.roots().collect::<Vec<_>>().into_iter().rev() {
+        if let Some(hit) = subtree(tree, root, point, true) {
+            return Some(hit);
+        }
+    }
+    None
+}
+
 fn hit_test_subtree(tree: &NodeTree, id: NodeId, point: Point) -> Option<NodeId> {
+    subtree(tree, id, point, false)
+}
+
+fn subtree(tree: &NodeTree, id: NodeId, point: Point, skip_words: bool) -> Option<NodeId> {
     let node = tree.get(id)?;
     if !node.rect().contains(point) {
         return None;
@@ -147,7 +163,7 @@ fn hit_test_subtree(tree: &NodeTree, id: NodeId, point: Point) -> Option<NodeId>
     };
     // Recurse into children in reverse (later-added = on top).
     for child in tree.children_of(id).iter().rev() {
-        if let Some(hit) = hit_test_subtree(tree, *child, inner) {
+        if let Some(hit) = subtree(tree, *child, inner, skip_words) {
             return Some(hit);
         }
     }
@@ -158,6 +174,7 @@ fn hit_test_subtree(tree: &NodeTree, id: NodeId, point: Point) -> Option<NodeId>
     // panel), so it takes the hit.
     match node {
         Node::Stack { fill: None, .. } => None,
+        Node::Text { .. } if skip_words => None,
         _ => Some(id),
     }
 }
