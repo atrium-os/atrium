@@ -90,6 +90,8 @@ typedef struct {
 	uint8_t *bytes[MAXB];
 	size_t len[MAXB];
 	uint32_t stores;
+	uint32_t mark;       /* entries from here are this receive's pending */
+	uint32_t discards;
 } store_t;
 
 static int
@@ -123,6 +125,16 @@ st_store(void *ctx, const tessera_hash_t id, const uint8_t *b, size_t n)
 	s->len[s->n] = n;
 	s->n++;
 	return (TESSERA_OK);
+}
+
+static void
+st_discard(void *ctx)
+{
+	store_t *s = ctx;
+
+	s->discards++;
+	while (s->n > s->mark)
+		free(s->bytes[--s->n]);
 }
 
 static void
@@ -253,8 +265,9 @@ recv_into(buf_t *b, const tessera_group_keys_t *g, store_t *dst,
     uint64_t after, const uint8_t *source)
 {
 	tessera_ss_recv_opts_t o = { g, ALG, after, source, st_have, st_store,
-	    dst };
+	    st_discard, dst, 0, 0 };
 	b->pos = 0;
+	dst->mark = dst->n;
 	return (tessera_ss_receive(buf_in, b, &o, NULL));
 }
 
@@ -270,7 +283,7 @@ test_stream(uint32_t suite)
 	send(&w, &w.g, NULL, &s, 9);
 	{
 		tessera_ss_recv_opts_t o = { &w.g, ALG, 8, NULL, st_have,
-		    st_store, &dst };
+		    st_store, st_discard, &dst, 0, 0 };
 		s.pos = 0;
 		CHECK(tessera_ss_receive(buf_in, &s, &o, &h) == TESSERA_OK);
 	}
@@ -333,12 +346,47 @@ test_stream(uint32_t suite)
 		store_t t = { 0 };
 		uint8_t basis[32] = { 1 };
 		tessera_ss_recv_opts_t o = { &w.g, TESSERA_HASH_ALG_SHA256, 0,
-		    NULL, st_have, st_store, &t };
+		    NULL, st_have, st_store, st_discard, &t, 0, 0 };
 		CHECK(recv_into(&s, &w.g, &t, 9, NULL) == TESSERA_EINVAL);
 		CHECK(recv_into(&s, &w.g, &t, 8, basis) == TESSERA_EINVAL);
 		s.pos = 0;
 		CHECK(tessera_ss_receive(buf_in, &s, &o, NULL) == TESSERA_EINVAL);
 		CHECK(t.n == 0);
+	}
+	/* Cut right after a whole, valid BLOB: it was stored pending, and
+	 * the failure drops it. */
+	{
+		size_t full = s.len;
+		store_t t = { 0 };
+		s.len = TESSERA_SS_HEADER_SIZE + TESSERA_SS_RECORD_HEADER + 40 +
+		    w.src.len[0];
+		CHECK(recv_into(&s, &w.g, &t, 8, NULL) == TESSERA_EIO);
+		CHECK(t.stores == 1 && t.discards == 1 && t.n == 0);
+		s.len = full;
+		store_free(&t);
+	}
+	/* Bounds on the whole stream: records and bytes. */
+	{
+		store_t t = { 0 };
+		tessera_ss_recv_opts_t o = { &w.g, ALG, 8, NULL, st_have,
+		    st_store, st_discard, &t, 3, 0 };
+		s.pos = 0;
+		CHECK(tessera_ss_receive(buf_in, &s, &o, NULL) == TESSERA_EINVAL);
+		CHECK(t.n == 0);
+		o.max_records = 0;
+		o.max_bytes = w.src.len[0];
+		s.pos = 0;
+		CHECK(tessera_ss_receive(buf_in, &s, &o, NULL) == TESSERA_EINVAL);
+		CHECK(t.n == 0);
+		store_free(&t);
+	}
+	/* A BLOB the receiver holds is a replay: held blobs come as HAS. */
+	{
+		store_t t = { 0 };
+		st_store(&t, w.src.id[2], w.src.bytes[2], w.src.len[2]);
+		CHECK(recv_into(&s, &w.g, &t, 8, NULL) == TESSERA_EAUTH);
+		CHECK(t.n == 1);
+		store_free(&t);
 	}
 	/* Resume: what arrived goes as HAS, only the rest is stored. */
 	{
@@ -380,6 +428,18 @@ test_refusals(uint32_t suite)
 	CHECK(tessera_ss_write_begin(&wr, &w.g, &h, buf_out, &s) == TESSERA_OK);
 	CHECK(tessera_ss_write_blob(&wr, w.src.id[0], w.src.bytes[1],
 	    w.src.len[1]) == TESSERA_OK);
+	CHECK(tessera_ss_write_end(&wr, w.set) == TESSERA_OK);
+	CHECK(recv_into(&s, &w.g, &t, 8, NULL) == TESSERA_EAUTH);
+	CHECK(t.n == 0);
+	free(s.b);
+	memset(&s, 0, sizeof(s));
+
+	/* The same blob twice in one stream. */
+	header(&w, &h, 9);
+	CHECK(tessera_ss_write_begin(&wr, &w.g, &h, buf_out, &s) == TESSERA_OK);
+	for (int k = 0; k < 2; k++)
+		CHECK(tessera_ss_write_blob(&wr, w.src.id[0], w.src.bytes[0],
+		    w.src.len[0]) == TESSERA_OK);
 	CHECK(tessera_ss_write_end(&wr, w.set) == TESSERA_OK);
 	CHECK(recv_into(&s, &w.g, &t, 8, NULL) == TESSERA_EAUTH);
 	CHECK(t.n == 0);
@@ -514,6 +574,13 @@ test_restore_clean(void)
 	CHECK(tessera_inode_restore_clean(&r, &p) == TESSERA_OK);
 	r.size++;
 	CHECK(tessera_inode_restore_clean(&r, &p) == TESSERA_EINVAL);
+	/* The target itself: the record's length, no NUL. */
+	r.size = 5;
+	CHECK(tessera_restore_symlink_ok((const uint8_t *)"../up", 5, &r) == 1);
+	CHECK(tessera_restore_symlink_ok((const uint8_t *)"../u", 4, &r) == 0);
+	CHECK(tessera_restore_symlink_ok((const uint8_t *)"..\0up", 5, &r) == 0);
+	r.size = 0;
+	CHECK(tessera_restore_symlink_ok((const uint8_t *)"", 0, &r) == 0);
 }
 
 static void

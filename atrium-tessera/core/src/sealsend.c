@@ -33,6 +33,15 @@
 
 TESSERA_STATIC_ASSERT(sizeof(tessera_key_group_t) == 128, ss_group_size);
 TESSERA_STATIC_ASSERT(sizeof(tessera_quota_domain_t) == 128, ss_domain_size);
+/* Inode chunks carry the records as stored: their layout is the format. */
+TESSERA_STATIC_ASSERT(sizeof(tessera_inode_record_t) == 144, ss_inode_size);
+TESSERA_STATIC_ASSERT(offsetof(tessera_inode_record_t, inode_no) == 0, ss_ino_off);
+TESSERA_STATIC_ASSERT(offsetof(tessera_inode_record_t, mode) == 8, ss_mode_off);
+TESSERA_STATIC_ASSERT(offsetof(tessera_inode_record_t, uid) == 16, ss_uid_off);
+TESSERA_STATIC_ASSERT(offsetof(tessera_inode_record_t, gid) == 20, ss_gid_off);
+TESSERA_STATIC_ASSERT(offsetof(tessera_inode_record_t, size) == 56, ss_size_off);
+TESSERA_STATIC_ASSERT(offsetof(tessera_inode_record_t, manifest_hash) == 72, ss_mft_off);
+TESSERA_STATIC_ASSERT(offsetof(tessera_inode_record_t, quota_domain) == 136, ss_dom_off);
 TESSERA_STATIC_ASSERT(FIXED_HEAD + 128 + 128 + 16 == TESSERA_SS_HEADER_SIZE,
     ss_header_size);
 
@@ -341,14 +350,17 @@ tessera_ss_receive(tessera_ss_in_fn in, void *in_ctx,
 	uint8_t head[TESSERA_SS_HEADER_SIZE], rh[TESSERA_SS_RECORD_HEADER];
 	uint8_t id[32], tail[8], foot[TESSERA_SS_FOOTER_SIZE], mac[16];
 	uint8_t *sealed = NULL, *pt = NULL;
+	size_t room = 0;
 	tessera_ss_header_t h;
 	tessera_hash_t chain;
 	uint32_t count = 0;
+	uint64_t bytes = 0;
+	int stored = 0;
 	rd_t r;
 	int err, ended = 0;
 
 	if (in == NULL || o == NULL || o->g == NULL || o->have == NULL ||
-	    o->store == NULL)
+	    o->store == NULL || o->discard == NULL)
 		return (TESSERA_EINVAL);
 	r.in = in;
 	r.ctx = in_ctx;
@@ -370,7 +382,8 @@ tessera_ss_receive(tessera_ss_in_fn in, void *in_ctx,
 		kind = rh[0];
 		plen = get32(rh + 4);
 		if (rh[1] | rh[2] | rh[3] | rh[12] | rh[13] | rh[14] | rh[15] ||
-		    count == UINT32_MAX) {
+		    count == UINT32_MAX ||
+		    (o->max_records != 0 && count >= o->max_records)) {
 			err = TESSERA_EINVAL;
 			goto out;
 		}
@@ -431,11 +444,29 @@ tessera_ss_receive(tessera_ss_in_fn in, void *in_ctx,
 			err = TESSERA_EINVAL;
 			goto out;
 		}
-		if (sealed == NULL) {
-			sealed = tessera_malloc(TESSERA_SS_MAX_PLAIN +
-			    TESSERA_SEAL_OVERHEAD);
-			pt = tessera_malloc(TESSERA_SS_MAX_PLAIN);
-			if (sealed == NULL || pt == NULL) {
+		bytes += slen;
+		if (o->max_bytes != 0 && bytes > o->max_bytes) {
+			err = TESSERA_EINVAL;
+			goto out;
+		}
+		/* Held already (an earlier stream's, or this one's again): a
+		 * held blob comes as HAS, so this is a replay. */
+		if (o->have(o->ctx, id) != 0) {
+			err = TESSERA_EAUTH;
+			goto out;
+		}
+		/* Scratch grows to the largest blob seen, not the bound. */
+		if (slen > room) {
+			if (pt != NULL) {
+				tessera_wipe(pt, room - TESSERA_SEAL_OVERHEAD);
+				tessera_free(pt);
+			}
+			if (sealed != NULL)
+				tessera_free(sealed);
+			sealed = tessera_malloc(slen);
+			pt = tessera_malloc(plain > 0 ? plain : 1);
+			room = (sealed != NULL && pt != NULL) ? slen : 0;
+			if (room == 0) {
 				err = TESSERA_ENOMEM;
 				goto out;
 			}
@@ -453,6 +484,7 @@ tessera_ss_receive(tessera_ss_in_fn in, void *in_ctx,
 		tessera_wipe(pt, plain);
 		if (err != TESSERA_OK)
 			goto out;
+		stored = 1;
 		if ((err = o->store(o->ctx, id, sealed, slen)) != TESSERA_OK)
 			goto out;
 	}
@@ -473,10 +505,13 @@ tessera_ss_receive(tessera_ss_in_fn in, void *in_ctx,
 	if (!tessera_ct_eq(mac, foot + 16, 16))
 		err = TESSERA_EAUTH;
 out:
+	if (err != TESSERA_OK && stored)
+		o->discard(o->ctx);
 	if (sealed != NULL)
 		tessera_free(sealed);
 	if (pt != NULL) {
-		tessera_wipe(pt, TESSERA_SS_MAX_PLAIN);
+		tessera_wipe(pt, room > TESSERA_SEAL_OVERHEAD ?
+		    room - TESSERA_SEAL_OVERHEAD : 1);
 		tessera_free(pt);
 	}
 	return (err);
@@ -630,4 +665,17 @@ tessera_inode_restore_clean(tessera_inode_record_t *r,
 	r->uid = p->uid;
 	r->gid = p->gid;
 	return (TESSERA_OK);
+}
+
+int
+tessera_restore_symlink_ok(const uint8_t *target, size_t len,
+    const tessera_inode_record_t *r)
+{
+	if (target == NULL || r == NULL || len == 0 ||
+	    len > TESSERA_RESTORE_SYMLINK_MAX || r->size != len)
+		return (0);
+	for (size_t i = 0; i < len; i++)
+		if (target[i] == 0)
+			return (0);
+	return (1);
 }

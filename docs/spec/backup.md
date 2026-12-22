@@ -249,6 +249,15 @@ on a backup disk keep its salt (it must, for keyed ids of a salted domain)?
   resume, and the refusals of §11; nine planted faults (no id check, no
   header MAC, no footer MAC, no chain, no HAS check, no generation check,
   setuid kept, ...) each fail it.
+- Review of steps 1-2 (no High or Medium) taken in: stored blobs are
+  pending until the footer, and any failure calls the caller's `discard`
+  (SS-L1; a cut right after a valid BLOB leaves nothing); `max_records` and
+  `max_bytes` bound a stream, a BLOB the receiver already holds is refused
+  as a replay (held blobs come as HAS), and `have` must be O(1) (SS-L2);
+  the scratch grows to the largest blob seen (SS-L3); the inode record's
+  size and offsets are static-asserted (SS-L4); `tessera_restore_symlink_ok`
+  checks a target's real length and NULs (SS-L5; nlink is recomputed when
+  step 3 renumbers). Five more planted faults caught.
 - Next, step 3: send from a sealed image's domain (the closure walk over
   inode records and manifests, with the key) and receive into a second
   image's group (pending packs, a version as a named pin), then the B0

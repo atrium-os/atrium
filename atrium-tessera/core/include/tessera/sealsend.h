@@ -74,13 +74,18 @@ int tessera_ss_write_has(tessera_ss_writer_t *w, const tessera_hash_t id);
 /* END_TARGET and the footer. */
 int tessera_ss_write_end(tessera_ss_writer_t *w, const tessera_hash_t target);
 
-/* The receiver's side. `have` answers 1 when the receiver already holds an
- * id (a HAS record naming one it doesn't is refused). `store` takes a
- * checked blob, still sealed; the caller keeps what it stored pending until
- * tessera_ss_receive returns TESSERA_OK. */
+/* The receiver's side. `have` answers 1 when the receiver holds an id,
+ * pending ones included, in O(1) (its index or bloom): a HAS naming one it
+ * lacks is refused, and so is a BLOB it already holds (a replayed or
+ * repeated record). `store` takes a checked blob, still sealed, as
+ * *pending*: the stream is proven whole only by the footer, after the last
+ * store. On any failure `discard` is called once and must drop every
+ * pending blob of this receive. TESSERA_OK still makes no version: the
+ * caller first walks the closure from the header's target (step 3). */
 typedef int (*tessera_ss_have_fn)(void *ctx, const tessera_hash_t id);
 typedef int (*tessera_ss_store_fn)(void *ctx, const tessera_hash_t id,
         const uint8_t *sealed, size_t len);
+typedef void (*tessera_ss_discard_fn)(void *ctx);
 
 typedef struct {
 	const tessera_group_keys_t *g;   /* the group's keys, loaded */
@@ -90,7 +95,10 @@ typedef struct {
 	                                  * NULL for a full stream */
 	tessera_ss_have_fn  have;
 	tessera_ss_store_fn store;
+	tessera_ss_discard_fn discard;
 	void          *ctx;
+	uint32_t       max_records;      /* refuse a stream with more (0: none) */
+	uint64_t       max_bytes;        /* or more sealed bytes than this */
 } tessera_ss_recv_opts_t;
 
 /* Read and check a whole stream. TESSERA_EAUTH for anything that doesn't
@@ -164,6 +172,10 @@ typedef struct {
 } tessera_restore_policy_t;
 int tessera_inode_restore_clean(tessera_inode_record_t *r,
         const tessera_restore_policy_t *p);
+/* A restored symlink's target, from its manifest: as long as the record
+ * says, 1..TESSERA_RESTORE_SYMLINK_MAX bytes, no NUL. 1 when it passes. */
+int tessera_restore_symlink_ok(const uint8_t *target, size_t len,
+        const tessera_inode_record_t *r);
 
 #ifdef __cplusplus
 }
