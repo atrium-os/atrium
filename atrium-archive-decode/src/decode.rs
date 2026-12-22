@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::Arc;
 
+use crate::tarwalk::{self, Walker};
 use crate::{cut, out_budget, Answer, Ask, Entry, Format, Kind, CHUNK, MAX_ENTRIES, MAX_NAME_BYTES_TOTAL, PAGE, PAGE_NAME_BYTES, WIRE_NAME};
 
 /// A session's state.
@@ -36,7 +37,11 @@ struct Source {
     file: Arc<File>,
     len: u64,
     format: Format,
+    /// What one pass may decompress: the list's pass gets this much, and
+    /// all reading together (every walk, restarts included) shares
+    /// `reading` (review A0-L1).
     budget: u64,
+    reading: Arc<AtomicU64>,
 }
 
 impl Decoder {
@@ -57,7 +62,8 @@ impl Decoder {
                 let file = Arc::new(file);
                 let format = detect(&file, len)?;
                 let budget = self.budget.unwrap_or_else(|| out_budget(len));
-                self.open = Some(Opened { src: Source { file, len, format, budget }, list: None, reading: None });
+                let reading = Arc::new(AtomicU64::new(budget));
+                self.open = Some(Opened { src: Source { file, len, format, budget, reading }, list: None, reading: None });
                 Ok(Answer::Opened { format })
             }
             Ask::List { from } => {
@@ -170,7 +176,7 @@ fn detect(file: &File, len: u64) -> Result<Format, String> {
     };
     if let Some(f) = single {
         // A tarball inside? Look at the first header's magic.
-        let src = Source { file: Arc::new(file.try_clone().map_err(|e| e.to_string())?), len, format: f, budget: 1 << 20 };
+        let src = Source { file: Arc::new(file.try_clone().map_err(|e| e.to_string())?), len, format: f, budget: 1 << 20, reading: Arc::new(AtomicU64::new(1 << 20)) };
         let mut r = decompressor(&src, Arc::new(AtomicU64::new(1 << 20))).map_err(|e| format!("reading the archive: {e}"))?;
         let mut block = vec![0u8; 512];
         let got = fill(&mut r, &mut block).unwrap_or(0);
@@ -196,17 +202,20 @@ fn detect(file: &File, len: u64) -> Result<Format, String> {
     if head.starts_with(b"Rar!") {
         return Err("Archive can't open RAR files".into());
     }
-    Err("this isn't an archive Archive can open".into())
+    // A zip with something before it (a self-extracting one): found by its
+    // central directory at the end (review A0-L2).
+    let src = Source { file: Arc::new(file.try_clone().map_err(|e| e.to_string())?), len, format: Format::Zip, budget: 0, reading: Arc::new(AtomicU64::new(0)) };
+    if zip::ZipArchive::new(At::new(&src)).is_ok() {
+        return Ok(Format::Zip);
+    }
+    Err("Archive can't tell what this is".into())
 }
 
-/// A ustar or GNU header whose checksum holds.
+/// A ustar or GNU header whose checksum holds. (A v7 tar, with no magic,
+/// is not told apart from other bytes: "can't tell what this is".)
 fn is_tar_header(b: &[u8]) -> bool {
-    if b.len() < 512 || !(b[257..262] == *b"ustar") {
-        return false;
-    }
-    let stored = std::str::from_utf8(&b[148..156]).ok().map(|s| s.trim_matches(|c: char| c == '\0' || c == ' ')).and_then(|s| u32::from_str_radix(s, 8).ok());
-    let sum: u32 = b.iter().enumerate().map(|(i, &x)| if (148..156).contains(&i) { 32 } else { u32::from(x) }).sum();
-    stored == Some(sum)
+    let Ok(block) = <&[u8; 512]>::try_from(b.get(..512).unwrap_or(&[])) else { return false };
+    block[257..262] == *b"ustar" && tarwalk::checksum_holds(block)
 }
 
 /// The decompressed stream of a tarball or lone file, from its start.
@@ -291,7 +300,7 @@ fn list_zip(src: &Source, out: &mut Vec<Entry>, push: &mut Push<'_>) -> Option<S
         } else {
             Kind::Other
         };
-        let mut name = f.name().map(std::borrow::Cow::into_owned).unwrap_or_else(|_| String::from_utf8_lossy(f.name_raw()).into_owned());
+        let mut name = f.name().map(std::borrow::Cow::into_owned).unwrap_or_else(|_| name_text(f.name_raw()));
         cut(&mut name, WIRE_NAME);
         let mtime = f.last_modified().map(|d| unix_time(i64::from(d.year()), d.month(), d.day(), d.hour(), d.minute(), d.second()));
         let e = Entry { name, kind, size: Some(f.size()), packed: Some(f.compressed_size()), mode: f.unix_mode().unwrap_or(if kind == Kind::Dir { 0o755 } else { 0o644 }), mtime, crc32: Some(f.crc32()), encrypted: f.encrypted() };
@@ -308,44 +317,44 @@ fn list_tar(src: &Source, out: &mut Vec<Entry>, push: &mut Push<'_>) -> Option<S
         Ok(r) => r,
         Err(e) => return Some(damaged(0, &e.to_string())),
     };
-    let mut a = tar::Archive::new(r);
-    let entries = match a.entries() {
-        Ok(e) => e,
-        Err(e) => return Some(damaged(0, &e.to_string())),
-    };
-    for e in entries {
-        let e = match e {
-            Ok(e) => e,
+    let mut w = Walker::new(r);
+    loop {
+        match w.next() {
+            Ok(None) => return None,
+            Ok(Some(h)) => {
+                if let Some(why) = push(out, tar_entry(&h)) {
+                    return Some(why);
+                }
+            }
             Err(e) => return Some(damaged(out.len(), &e.to_string())),
-        };
-        if let Some(why) = push(out, tar_entry(&e)) {
-            return Some(why);
         }
     }
-    None
 }
 
-fn tar_entry<R: Read>(e: &tar::Entry<'_, R>) -> Entry {
-    use tar::EntryType as T;
-    let h = e.header();
-    let kind = match h.entry_type() {
-        T::Regular | T::Continuous => Kind::File,
-        T::Directory => Kind::Dir,
-        T::Symlink | T::Link => Kind::Link,
+fn tar_entry(h: &tarwalk::Head) -> Entry {
+    let kind = match h.kind {
+        b'0' | 0 | b'7' => Kind::File,
+        b'5' => Kind::Dir,
+        b'1' | b'2' => Kind::Link,
         _ => Kind::Other,
     };
-    let mut name = String::from_utf8_lossy(&e.path_bytes()).into_owned();
+    let mut name = name_text(&h.name);
     cut(&mut name, WIRE_NAME);
-    Entry {
-        name,
-        kind,
-        size: Some(e.size()),
-        packed: None,
-        mode: h.mode().unwrap_or(0o644),
-        mtime: h.mtime().ok().and_then(|t| i64::try_from(t).ok()),
-        crc32: None,
-        encrypted: false,
+    Entry { name, kind, size: Some(h.size), packed: None, mode: h.mode, mtime: h.mtime, crc32: None, encrypted: false }
+}
+
+/// A name's bytes as text (review A0-L4): UTF-8 as it is; any byte that
+/// isn't, as `%XX`, so a Latin-1 or Shift-JIS name is shown and kept
+/// readable rather than refused.
+pub fn name_text(b: &[u8]) -> String {
+    let mut s = String::with_capacity(b.len());
+    for chunk in b.utf8_chunks() {
+        s.push_str(chunk.valid());
+        for x in chunk.invalid() {
+            s.push_str(&format!("%{x:02X}"));
+        }
     }
+    s
 }
 
 fn damaged(after: usize, why: &str) -> String {
@@ -443,7 +452,7 @@ fn start(src: &Source, index: u32) -> Result<Reading, String> {
 /// The walk: for each entry asked for (rising, for a tarball), its bytes
 /// in chunks. Ends when the session drops its side.
 fn walk(src: Source, wants: Receiver<u32>, put: SyncSender<Item>) {
-    let left = Arc::new(AtomicU64::new(src.budget));
+    let left = src.reading.clone();
     let fail = |put: &SyncSender<Item>, why: String| {
         let _ = put.send(Item::Fail(why));
     };
@@ -484,30 +493,25 @@ fn walk(src: Source, wants: Receiver<u32>, put: SyncSender<Item>) {
         }
         return;
     }
-    let mut a = tar::Archive::new(r);
-    let mut entries = match a.entries() {
-        Ok(e) => e,
-        Err(e) => return fail(&put, format!("The archive is damaged: {e}")),
-    };
+    let mut w = Walker::new(r);
     let mut next = 0u32;
     while let Ok(i) = wants.recv() {
         if i < next {
             return fail(&put, "that item was passed already".into());
         }
-        let mut e = loop {
-            match entries.next() {
-                None => return fail(&put, "no such item".into()),
-                Some(Err(e)) => return fail(&put, damaged(next as usize, &e.to_string())),
-                Some(Ok(e)) => {
+        let size = loop {
+            match w.next() {
+                Ok(None) => return fail(&put, "no such item".into()),
+                Err(e) => return fail(&put, damaged(next as usize, &e.to_string())),
+                Ok(Some(h)) => {
                     next += 1;
                     if next - 1 == i {
-                        break e;
+                        break h.size;
                     }
                 }
             }
         };
-        let size = e.size();
-        if !send_entry(&mut e, Some(size), &put) {
+        if !send_entry(&mut w.data(), Some(size), &put) {
             return;
         }
     }

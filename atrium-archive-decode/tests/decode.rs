@@ -249,7 +249,7 @@ fn a_lone_compressed_file_is_one_nameless_entry() {
 #[test]
 fn what_isn_t_an_archive_is_said() {
     let mut d = Decoder::default();
-    assert!(open(&mut d, b"hello world").is_err_and(|e| e.contains("isn't an archive")));
+    assert!(open(&mut d, b"hello world").is_err_and(|e| e.contains("can't tell")));
     let mut d = Decoder::default();
     assert!(open(&mut d, b"Rar!\x1a\x07\x00").is_err_and(|e| e.contains("RAR")));
     let mut d = Decoder::default();
@@ -268,4 +268,74 @@ fn a_shared_descriptor_offset_does_not_matter() {
     let mut d = Decoder::default();
     assert!(matches!(d.call(Ask::Open, Some(f)), Ok(Answer::Opened { format: Format::Tar })));
     assert_eq!(read(&mut d, 1).unwrap(), b"hello");
+}
+
+#[test]
+fn long_names_pax_and_odd_bytes_are_read_and_huge_headers_stop_the_list() {
+    // tar::Builder writes a GNU long name for a path past 100 bytes.
+    let long = format!("{}/file.txt", "d".repeat(150));
+    let mut b = tar::Builder::new(Vec::new());
+    let mut h = tar::Header::new_gnu();
+    h.set_size(2);
+    h.set_mode(0o644);
+    h.set_entry_type(tar::EntryType::Regular);
+    b.append_data(&mut h, &long, &b"ok"[..]).unwrap();
+    // A pax path record.
+    let rec = b"22 path=pax/named.txt\n";
+    let mut x = header(b"PaxHeader", tar::EntryType::XHeader, rec.len() as u64);
+    x.set_cksum();
+    b.append(&x, &rec[..]).unwrap();
+    b.append(&header(b"short", tar::EntryType::Regular, 3), &b"pax"[..]).unwrap();
+    // A Latin-1 name.
+    b.append(&header(b"caf\xe9.txt", tar::EntryType::Regular, 1), &b"c"[..]).unwrap();
+    let good = b.into_inner().unwrap();
+    let mut d = Decoder::default();
+    open(&mut d, &good).unwrap();
+    let (all, stopped, _) = list(&mut d);
+    assert_eq!(stopped, None);
+    let names: Vec<&str> = all.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, [long.as_str(), "pax/named.txt", "caf%E9.txt"]);
+    assert_eq!(parts(&all[2].name, false), Ok(vec!["caf%E9.txt"]), "shown escaped, not refused");
+    assert_eq!(read(&mut d, 0).unwrap(), b"ok");
+    assert_eq!(read(&mut d, 1).unwrap(), b"pax");
+
+    // A long-name header that says it is 1 GiB: never read into memory.
+    let mut huge = good[..good.len() - 1024].to_vec();
+    let mut l = header(b"././@LongLink", tar::EntryType::GNULongName, 1 << 30);
+    l.set_cksum();
+    huge.extend_from_slice(l.as_bytes());
+    huge.extend(std::iter::repeat_n(b'a', 4096));
+    let mut d = Decoder::default();
+    open(&mut d, &gz(&huge)).unwrap();
+    let (all, stopped, _) = list(&mut d);
+    assert_eq!(all.len(), 3, "what came before is kept");
+    assert!(stopped.is_some_and(|s| s.contains("too large")));
+}
+
+#[test]
+fn a_zip_with_something_before_it_is_still_a_zip() {
+    use zip::write::SimpleFileOptions;
+    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    w.start_file("in.txt", SimpleFileOptions::default()).unwrap();
+    w.write_all(b"inside").unwrap();
+    let z = w.finish().unwrap().into_inner();
+    let mut sfx = b"MZ pretend this is a program stub".repeat(10);
+    sfx.extend_from_slice(&z);
+    let mut d = Decoder::default();
+    assert_eq!(open(&mut d, &sfx), Ok(Format::Zip));
+    let (all, _, _) = list(&mut d);
+    assert_eq!(all[0].name, "in.txt");
+    assert_eq!(read(&mut d, 0).unwrap(), b"inside");
+    let mut d = Decoder::default();
+    assert!(open(&mut d, &[0u8; 2000]).is_err_and(|e| e.contains("can't tell")));
+}
+
+#[test]
+fn restarts_share_one_budget() {
+    let t = tarball(&[(b"a", tar::EntryType::Regular, vec![0; 600 << 10]), (b"b", tar::EntryType::Regular, vec![0; 10])]);
+    let mut d = Decoder::with_budget(1 << 20);
+    open(&mut d, &gz(&t)).unwrap();
+    assert!(read(&mut d, 0).is_ok(), "one read fits");
+    let again = read(&mut d, 0);
+    assert!(again.is_err_and(|e| e.contains("zip bomb")), "going back doesn't get a fresh budget (A0-L1)");
 }

@@ -3,7 +3,7 @@
 > **Status.** Accepted 2026-12-22 as recommended (§9: Rust crates, no RAR;
 > workspace `tar` is the command; zip and `.tar.zst` packing in v1; picked
 > by the coordinator, Shankar may still change it). Design review taken in
-> (§10). A0 built (§11).
+> (§10). A0 built (§11), its review taken in (§11.1); A1 built (§12).
 > Item 9 of the everyday-apps list (image-viewer.md §8), after Clock.
 
 ## 1. What it is
@@ -77,11 +77,11 @@ handed.
 Checked in the decoder and again in the app; anything over a bound stops
 that entry or the whole job with words, never truncates silently.
 
-- **Names** (AR-L3 for repeats): UTF-8 (zip's CP437 names are decoded; anything else is shown
-  with escapes), at most 1,024 bytes, 64 parts and 255 bytes a part; `\`
+- **Names** (AR-L3 for repeats): UTF-8 (zip's CP437 names are decoded; any other byte becomes
+  `%XX`, so Latin-1 or Shift-JIS names are kept, not refused, A0-L4), at most 1,024 bytes, 64 parts and 255 bytes a part; `\`
   is a separator only in zip; empty and `.` parts are dropped (`./a` is
   `a`, as tarballs often have); no `..`, absolute or drive-letter names; no NUL, no
-  control characters, bidi controls shown, not obeyed. A refused name is
+  control characters, bidi controls shown, not obeyed: on the disk each one becomes `_` (A0-L4). A refused name is
   listed with its reason and skipped. The list holds at most 64 MiB of
   names in all (AR-L1); past that it stops with words.
 - **Kinds**: regular files and folders are extracted. Symlinks are listed
@@ -217,3 +217,60 @@ recommended answer to each §9 question.
 
   Mutants caught: dropping the cut-short check, and dropping the budget.
 - Not yet: AES zip, 7z, a VM run under portcullisd.
+
+### 11.1 A0 review (2026-12-22): no Medium; Lows taken in
+
+- **L1.** The list's pass has one budget. All reading in a session
+  (every walk, restarts included) shares one more, so going back to an
+  entry never gets a fresh 1,000×. Test: `restarts_share_one_budget`.
+- **L2.** A zip with something in front of it (self-extracting) is found
+  by its central directory, as a last try. Anything else, including a v7
+  tar with no magic, is "Archive can't tell what this is".
+- **L3.** Tarballs are read by our own bounded walker
+  (`src/tarwalk.rs`, ustar/GNU/pax), not the `tar` crate. The `tar`
+  crate reads a GNU long name or a pax header whole, at any declared
+  size. Here an extension header past 64 KiB stops the list with words,
+  and what came before is kept. Data is only streamed or skipped. Test:
+  a 1 GiB long-name header in a small `.tar.gz`. The `tar` crate is now
+  a dev-dependency only, for making test archives.
+- **L4.** Bytes that aren't UTF-8 become `%XX` instead of U+FFFD, so
+  such names are listed and extracted. Bidi controls become `_` when
+  written.
+
+## 12. A1 as built (2026-12-22): the extractor
+
+- `atrium-archive/src/extract.rs`. `extract(dest, job, source, cancel,
+  progress)` makes the new folder and walks the picked entries.
+  - The new folder is named by `folder_name`, numbered on collision,
+    opened `O_DIRECTORY | O_NOFOLLOW`.
+  - A lone compressed file instead comes out as one new file in the
+    destination (`notes.txt.gz` gives `notes.txt`, or `notes 2.txt`),
+    since a folder around one file helps no one.
+- Every name goes through `names::parts`. Folders are made with
+  `mkdirat` and reopened from the root one level at a time with
+  `O_NOFOLLOW` (the last one is cached).
+- Each file first takes its final name as an empty `O_EXCL` placeholder,
+  so no later entry or other writer can use it. Its bytes go to
+  `.<name>.part-<hex>` (`O_EXCL`, 0600). It is checked against the
+  declared size and the app's own CRC-32 (crc32fast), then `fchmod` to
+  0755 or 0644, its mtime set, and `renameat` over the placeholder. On
+  any failure both are removed, and the entry is listed as unfinished
+  with the reason.
+- Bounds: the bytes written stop at the smallest of `out_budget(archive)`,
+  the disk's free space less 1 GiB, and the caller's `at_most`. Past
+  that the job stops and says why.
+- Links, devices and the like are skipped with words. So is an encrypted
+  entry, for now.
+- `Source` is the decoder session (`Ask::Read`). Tests drive the real
+  decoder in-process, and a lying one.
+- 8 tests:
+  - hostile tar (traversal, absolute, a link and a name through it,
+    file-then-folder `a 2/`, repeats, setuid, bidi);
+  - zip with backslashes;
+  - wrong CRC, short, long and over-room entries all leave nothing;
+  - Cancel;
+  - a pick;
+  - a lone `.gz` next to an existing file;
+  - folder names and numbering.
+
+  Mutant caught: the CRC check dropped.

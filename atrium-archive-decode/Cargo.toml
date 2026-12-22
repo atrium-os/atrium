@@ -10,13 +10,12 @@ description = "The system's archive decoder (archive.md): lists and reads zip, t
 # The decoders themselves. Archive (the app) uses only the wire and the
 # name rules, with default-features = false, so it links no parser.
 default = ["decode"]
-decode = ["dep:atrium-worker", "dep:zip", "dep:tar", "dep:flate2", "dep:lzma-rust2", "dep:ruzstd", "dep:bzip2"]
+decode = ["dep:atrium-worker", "dep:zip", "dep:flate2", "dep:lzma-rust2", "dep:ruzstd", "dep:bzip2"]
 
 [dependencies]
 atrium-message = { path = "../sdk/atrium-message" }
 atrium-worker = { path = "../sdk/atrium-worker", optional = true }
 zip = { version = "9.10", default-features = false, features = ["deflate-flate2", "bzip2", "xz", "lzma"], optional = true }
-tar = { version = "0.4.47", default-features = false, optional = true }
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"], optional = true }
 lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz"], optional = true }
 ruzstd = { version = "0.9", optional = true }

@@ -23,7 +23,6 @@ pub enum Refused {
     DriveLetter,
     Parent,
     Control,
-    Replacement,
 }
 
 impl fmt::Display for Refused {
@@ -37,7 +36,6 @@ impl fmt::Display for Refused {
             Refused::DriveLetter => "its name starts with a drive",
             Refused::Parent => "its name climbs out with ..",
             Refused::Control => "its name has control characters",
-            Refused::Replacement => "its name isn't readable text",
         })
     }
 }
@@ -52,11 +50,6 @@ pub fn parts(name: &str, backslash: bool) -> Result<Vec<&str>, Refused> {
     }
     if name.chars().any(|c| c.is_control()) {
         return Err(Refused::Control);
-    }
-    // The decoder's stand-in for bytes that weren't text: a name with it
-    // would not be the archive's own.
-    if name.contains('\u{FFFD}') {
-        return Err(Refused::Replacement);
     }
     if name.starts_with('/') || (backslash && name.starts_with('\\')) {
         return Err(Refused::Absolute);
@@ -110,7 +103,6 @@ mod tests {
         assert_eq!(parts("c:x", false), Err(Refused::DriveLetter));
         assert_eq!(parts("a\nb", false), Err(Refused::Control));
         assert_eq!(parts("a\0b", false), Err(Refused::Control));
-        assert_eq!(parts("a\u{FFFD}", false), Err(Refused::Replacement));
         assert_eq!(parts("./", false), Err(Refused::Empty));
         assert_eq!(parts("", false), Err(Refused::Empty));
         assert_eq!(parts(&"a/".repeat(65), false), Err(Refused::TooDeep));

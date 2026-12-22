@@ -17,6 +17,8 @@ use atrium_message::Message;
 #[cfg(feature = "decode")]
 pub mod decode;
 pub mod names;
+#[cfg(feature = "decode")]
+pub mod tarwalk;
 
 /// Entries in one [`Answer::Page`], at most.
 pub const PAGE: usize = 4096;
@@ -113,7 +115,7 @@ impl Format {
 /// keep to.
 #[derive(Message, Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
-    /// UTF-8 (zip's CP437 decoded; anything else with U+FFFD), cut to
+    /// UTF-8 (zip's CP437 decoded; any other byte as `%XX`), cut to
     /// [`WIRE_NAME`] bytes. Empty for a lone compressed file.
     #[message(max_len = 4096)]
     pub name: String,
