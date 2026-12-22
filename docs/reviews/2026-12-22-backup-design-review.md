@@ -293,3 +293,55 @@ invariants. Keep the *logic* host-testable, though:
 - The VM test keeps B0-M1 and M2's cases: overlapping numbers, a setuid
   file owned by another uid, a device record, a cut stream leaving
   nothing pending.
+
+## B0 step-3 fixes and the first B1 core piece (`59460ef84`)
+
+W-L1 to W-L3 are fixed, and so is the Contacts cause Low (`a7f962f02`).
+`tessera_version_load` is sound on the points you asked about:
+- A hard-linked directory, or one named twice in a single parent, fails
+  as a second parent (`EINVAL`).
+- An entry naming the root is `ELOOP`, and so is a cycle (bounded by n
+  steps).
+- A dangling entry is `ENOENT` and never falls back to the volume.
+- nlink comes only from reached directories.
+- Unreached subtrees are dropped.
+
+No High or Medium.
+
+**VR-L1. Allocate the renumbered range as one block, in 32 bits.**
+`first_free + rank` is only collision-free if the kmod takes
+`[first_free, first_free + count)` in a single step under `flush_mtx`
+(bump `sb.next_inode_no` by `count`, where `count = n - unreached - 1`)
+*before* it writes anything, so a concurrent create can't land inside
+the range. Also note that `tessera_fs_alloc_inode_no` truncates to
+`uint32_t`. Refuse a restore where `first_free + count` exceeds
+`UINT32_MAX`, or the in-memory walk's limit (`next_inode_no + 65536`,
+around line 7921), rather than wrapping into live numbers. Check that
+`root_to` is outside the range and that `first_free >=
+TESSERA_INODE_FIRST_USER`. Expose `count` from the version so the kmod
+doesn't recompute it. The manifest rewrite must treat
+`renumber() == 0` as an error and never write a 0 entry.
+
+**VR-L2. Names aren't checked.** `"."` and `".."` aren't stored (the
+kmod synthesises them at readdir), so a stored one makes the load fail
+(`".."` as a second parent; `"."` as a self-parent ends as `ELOOP`).
+That is safe but has no specific test or message. For the B1 rewrite,
+which writes names into a live volume, also refuse in `vdir`:
+- names that are empty, `.`, `..`, or contain `/` or NUL, or are longer
+  than the name maximum;
+- duplicate names in one directory.
+A test for each.
+
+**VR-L3. Type versus manifest kind.** A directory with a file's manifest
+is `ENOTDIR`, but the reverse isn't checked. A regular file or symlink
+whose manifest is a `DIRECTORY` kind passes. Require REG to be INLINE,
+CHUNK_LIST or CHUNK_TREE (or zero), and LNK to be SYMLINK or INLINE,
+whatever the format really uses, so the kmod never reads a file through
+a directory manifest.
+
+**Rank order.** Source inode order is fine: it's deterministic, it keeps
+the source's locality (chunk ranges stay together on the new volume),
+and since it reveals nothing beyond the source's own ordering, it leaks
+nothing. Every directory manifest is opened twice (once per pass), and
+each directory is bounded by `max_nodes` separately. That's fine for B0.
+In the kmod, cap total opens across both passes too.
