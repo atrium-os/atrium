@@ -88,7 +88,7 @@ const KERNEL_HALF_WORDS: u64 = 256;
 const GROUP_HEADERS: u64 =
     (KERNEL_HALF_BASE + KERNEL_HALF_WORDS * 8).div_ceil(HEADER_BYTES) * HEADER_BYTES;
 const GROUPS: usize = 2;
-const _: () = assert!(GROUP_HEADERS + GROUPS as u64 * HEADER_BYTES <= MEMORY2_BASE);
+const _: () = assert!(GROUP_HEADERS + GROUPS as u64 * 2 * HEADER_BYTES <= MEMORY2_BASE);
 const WORDS: usize = ((MEMORY2_BASE + (1 << MEMORY2_BITS) - BASE) / 8) as usize;
 
 /// Entry `i` of the kernel's half.
@@ -2230,6 +2230,27 @@ impl World {
             }
         }
         self.seen.running += self.running() as u64;
+        // What the IOMMU may remember of a group's entry leads only
+        // to a domain and a top table that are still there: live, or
+        // kept for a record the IOMMU has yet to answer.
+        if let Some(cored) = self.cored.as_deref_mut() {
+            let mut kept = 0;
+            for (group, entry) in cored.hw.entries.iter().enumerate() {
+                let Some((domain, top)) = entry else { continue };
+                for (at, kind) in [(domain, Kind::DmaDomain), (top, Kind::PageTable)] {
+                    let found = self.headers.iter().find_map(|(id, h)| {
+                        let o = self.model.obj_view(ObjId(*id)).unwrap();
+                        (h.at().raw() == *at && o.kind == Some(kind)).then_some(o.caps)
+                    });
+                    assert!(
+                        found.is_some(),
+                        "group {group}: the IOMMU's entry leads to {at:#x}, no {kind:?}, after {after}"
+                    );
+                    kept += u64::from(found == Some(0));
+                }
+            }
+            cored.seen.entry_kept += kept;
+        }
         for (slot, _, m) in self.mappings() {
             if m.uncached {
                 self.seen.registers_mapped += 1;
@@ -3090,6 +3111,9 @@ struct CoreSeen {
     /// A top table went into a domain with a device attached, and the
     /// call waited for the IOMMU.
     top_waited: u64,
+    /// The IOMMU's entry of a group led to a domain or a top table
+    /// with no capability left, kept for a record.
+    entry_kept: u64,
     device_blocked: u64,
     device_late: u64,
     trap_calls: u64,
@@ -3617,6 +3641,7 @@ impl World {
                     Op::Map(..) => "Map to write",
                     Op::MapTable(..) => "MapTable",
                     Op::Retype { .. } | Op::MakeDomain(..) => "Retype",
+                    Op::IssueDevice(..) => "IssueDevice",
                     other => panic!("Busy from {other:?}"),
                 };
                 *cored.seen.busy.entry(kind).or_default() += 1;
@@ -8391,6 +8416,7 @@ fn three_cores_remove_wait_and_answer_alike_in_both() {
         total.attach_waited += s.attach_waited;
         total.detach_waited += s.detach_waited;
         total.top_waited += s.top_waited;
+        total.entry_kept += s.entry_kept;
         total.device_blocked += s.device_blocked;
         total.device_late += s.device_late;
         total.served += s.served;
@@ -8421,6 +8447,7 @@ fn three_cores_remove_wait_and_answer_alike_in_both() {
         total.attach_waited > 0
             && total.detach_waited > 0
             && total.top_waited > 0
+            && total.entry_kept > 0
             && total.device_blocked > 0
             && total.device_late > 0,
         "{total:?}"
@@ -10335,6 +10362,109 @@ fn a_device_gets_through_while_the_iommu_has_its_group_behind_the_domain() {
     assert_eq!(w.settle_one(2), Ok(true));
     assert_eq!(w.model.attached_to(object(&w, device)), None);
     assert_eq!(w.cored().hw.entries, [None; GROUPS]);
+}
+
+/// The last capability to an attached device goes: that is a detach,
+/// and until the IOMMU has answered it the group is not issued again,
+/// since the IOMMU may still let the group through to where the last
+/// device stood (review finding C-H5-10). Another group is not in its
+/// way, and a caller with no right to issue learns nothing of it.
+#[test]
+fn a_group_is_issued_again_only_when_the_iommu_has_answered() {
+    let (mut w, second, third, fourth) = dma_world_in(Box::new(World::boot_cores(false)));
+    let (domain, device) = (slot(third, 2), slot(third, 6));
+    let leaf_obj = object(&w, slot(fourth, 3));
+    let frame = slot(second, 5);
+    let map = Op::Map(frame, domain, leaf_obj, Access::Read, None);
+    assert_eq!(by(&mut w, 0, map), JoinOutcome::Done);
+    assert!(w.device_touch(frame));
+    let control = S::iommu_control_slot();
+    let again = Op::IssueDevice(control, 0, device);
+
+    assert_eq!(by(&mut w, 1, Op::Delete(device, 10)), JoinOutcome::Waiting);
+    assert_eq!(w.cored().hw.table[0], None);
+    assert_eq!(by(&mut w, 2, again.clone()), JoinOutcome::Busy);
+    assert_eq!(
+        by(&mut w, 2, Op::IssueDevice(domain, 0, device)),
+        JoinOutcome::Refused(Error::WrongKind)
+    );
+    assert_eq!(
+        by(&mut w, 2, Op::IssueDevice(control, 1, slot(fourth, 6))),
+        JoinOutcome::Done
+    );
+    for core in 0..CORES {
+        w.serve(core);
+    }
+    assert_eq!(w.retire(1), Some(JoinOutcome::Waiting));
+    // Every core has answered and the IOMMU has not: the group still
+    // gets through, and is still not issued.
+    assert!(w.device_touch(frame));
+    assert_eq!(by(&mut w, 2, again.clone()), JoinOutcome::Busy);
+    assert!(w.iommu_serve());
+    assert_eq!(w.retire(1), Some(JoinOutcome::Done));
+    assert!(!w.device_touch(frame));
+    assert_eq!(by(&mut w, 2, again), JoinOutcome::Done);
+    assert_eq!(
+        by(&mut w, 2, Op::Attach(domain, device)),
+        JoinOutcome::Waiting
+    );
+    assert_eq!(w.settle_one(2), Ok(true));
+    assert!(w.device_touch(frame));
+    assert_eq!(*w.cored().seen.busy.get("IssueDevice").unwrap(), 2);
+}
+
+/// A device is taken from its domain on one core, and before the
+/// IOMMU has answered the domain and its top table are deleted on
+/// others. What the IOMMU remembers of the group's entry still leads
+/// to both, so both stay until it has answered.
+#[test]
+fn a_domain_deleted_after_its_device_left_stays_until_the_iommu_has_answered() {
+    let (mut w, second, third, fourth) = dma_world_in(Box::new(World::boot_cores(false)));
+    let (domain, device) = (slot(third, 2), slot(third, 6));
+    let leaf_obj = object(&w, slot(fourth, 3));
+    let (frame, top) = (slot(second, 5), slot(fourth, 0));
+    let map = Op::Map(frame, domain, leaf_obj, Access::Read, None);
+    assert_eq!(by(&mut w, 0, map), JoinOutcome::Done);
+    assert!(w.device_touch(frame));
+    let (domain_obj, top_obj) = (object(&w, domain), object(&w, top));
+    let domain_at = w.headers[&domain_obj.0].at().raw();
+    let top_at = w.headers[&top_obj.0].at().raw();
+    assert_eq!(w.cored().hw.entries[0], Some((domain_at, top_at)));
+
+    assert_eq!(
+        by(&mut w, 1, Op::Detach(domain, device)),
+        JoinOutcome::Waiting
+    );
+    assert_eq!(by(&mut w, 2, Op::Delete(domain, 10)), JoinOutcome::Waiting);
+    // The table went out with the domain, by the domain's record.
+    assert_eq!(by(&mut w, 0, Op::Delete(top, 10)), JoinOutcome::Done);
+    // The IOMMU has not been asked to forget the entry it read.
+    assert_eq!(w.cored().hw.entries[0], Some((domain_at, top_at)));
+    for id in [domain_obj, top_obj] {
+        let o = w.model.obj_view(id).unwrap();
+        assert!(o.kind.is_some() && o.caps == 0 && o.held > 0, "{o:?}");
+        let h = w.headers[&id.0];
+        assert!(h.holds(w.kernel.mem()).unwrap() > 0);
+    }
+    assert!(w.cored().seen.entry_kept > 0);
+    for core in 0..CORES {
+        w.serve(core);
+    }
+    // The cores have answered; the IOMMU has not, and both stay.
+    for core in [1, 2] {
+        assert_eq!(w.retire(core), Some(JoinOutcome::Waiting));
+    }
+    for id in [domain_obj, top_obj] {
+        assert!(w.model.obj_view(id).unwrap().kind.is_some());
+    }
+    assert!(w.iommu_serve());
+    for core in [1, 2] {
+        assert_eq!(w.retire(core), Some(JoinOutcome::Done));
+    }
+    assert_eq!(w.cored().hw.entries, [None; GROUPS]);
+    for id in [domain_obj, top_obj] {
+        assert!(w.model.obj_view(id).unwrap().kind.is_none());
+    }
 }
 
 /// With one core and no record kept, the same calls change the same

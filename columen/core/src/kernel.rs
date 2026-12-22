@@ -254,10 +254,12 @@ pub struct Owned {
     pub bytes: u64,
 }
 
-/// The memory for the Device objects, for [`Boot`]: 64 bytes of
-/// ordinary memory for each group, one after the other. The number of
-/// a group, which is what the hardware layer knows it by, is its
-/// place in the row.
+/// The memory for the Device objects, for [`Boot`]: 128 bytes of
+/// ordinary memory for each group, one after the other: the header of
+/// the group's Device object, while there is one, and after it what
+/// the kernel keeps of the group whether there is one or not. The
+/// number of a group, which is what the hardware layer knows it by,
+/// is its place in the row.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Groups {
     /// Where the first header is.
@@ -266,6 +268,8 @@ pub struct Groups {
     pub count: u16,
 }
 
+/// The bytes of a group's place.
+const GROUP_BYTES: u64 = 2 * HEADER_BYTES;
 /// The words of a bit for each group.
 const GROUP_WORDS: usize = 4;
 /// The most groups of devices a system has: a bit each in that many
@@ -274,7 +278,16 @@ pub const MOST_GROUPS: u16 = 64 * 4;
 
 impl Groups {
     fn bytes(&self) -> Option<u64> {
-        u64::from(self.count).checked_mul(HEADER_BYTES)
+        u64::from(self.count).checked_mul(GROUP_BYTES)
+    }
+
+    /// Where the number of the record is that last told the IOMMU
+    /// where group `n` stands; zero there if none has.
+    pub(crate) fn told_of(&self, n: u16) -> Option<Phys> {
+        self.header_of(n)?
+            .raw()
+            .checked_add(HEADER_BYTES)
+            .and_then(Phys::new)
     }
 
     /// Where the header of group `n` is.
@@ -283,7 +296,7 @@ impl Groups {
             return None;
         }
         u64::from(n)
-            .checked_mul(HEADER_BYTES)
+            .checked_mul(GROUP_BYTES)
             .and_then(|offset| self.base.raw().checked_add(offset))
             .and_then(Phys::new)
     }
@@ -291,10 +304,10 @@ impl Groups {
     /// Which group the header at `at` is of.
     pub(crate) fn group_of(&self, at: Phys) -> Option<u16> {
         let offset = at.raw().checked_sub(self.base.raw())?;
-        if offset % HEADER_BYTES != 0 {
+        if offset % GROUP_BYTES != 0 {
             return None;
         }
-        u16::try_from(offset / HEADER_BYTES)
+        u16::try_from(offset / GROUP_BYTES)
             .ok()
             .filter(|n| *n < self.count)
     }
@@ -710,7 +723,7 @@ impl<M: Mem> Kernel<M> {
             }
             mem.zero(
                 g.base,
-                u64::from(g.count).saturating_mul(crate::layout::HEADER_WORDS),
+                u64::from(g.count).saturating_mul(2 * crate::layout::HEADER_WORDS),
             )?;
         }
         Ok((

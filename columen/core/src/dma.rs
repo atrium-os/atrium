@@ -59,7 +59,8 @@ impl<M: Mem> Kernel<M> {
     /// `InvalidSlot`, `EmptySlot`, `WrongKind` and `NoRights` (needs
     /// the write right) for `control`; `BadArgument` for a group the
     /// machine does not have; `AlreadyMapped` while the group's Device
-    /// object exists; `InvalidSlot`, `OccupiedSlot` and
+    /// object exists; `Busy` while the IOMMU has yet to answer the last
+    /// change of where the group stands; `InvalidSlot`, `OccupiedSlot` and
     /// `RevokeInProgress` for `dst`.
     pub fn issue_device(
         &mut self,
@@ -74,6 +75,12 @@ impl<M: Mem> Kernel<M> {
             .ok_or(Error::BadArgument)?;
         if self.group(group)?.is_some() {
             return Err(Error::AlreadyMapped.into());
+        }
+        // The group's last device may be gone and the IOMMU not yet
+        // have answered that: it would let the next one through to
+        // where the last was attached (review finding C-H5-10).
+        if self.told_waits(group)? {
+            return Err(Error::Busy.into());
         }
         let slot = self.validate(dst)?;
         if !slot.is_empty(&self.mem)? {

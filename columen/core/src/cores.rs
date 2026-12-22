@@ -1497,6 +1497,28 @@ impl<M: Mem> Kernel<M> {
         Ok(())
     }
 
+    /// Whether the IOMMU has yet to answer the record that last told
+    /// it where group `n` stands: until it has, it may let the group
+    /// through to where it stood before.
+    pub(crate) fn told_waits(&self, n: u16) -> Result<bool, Fault> {
+        let Some(at) = self.groups.and_then(|g| g.told_of(n)) else {
+            return Ok(false);
+        };
+        let told = self.mem.load(at)?;
+        if told == 0 {
+            return Ok(false);
+        }
+        for core in self.telling() {
+            let block = self.block(core)?;
+            if self.block_word(block, cb::SERIAL)? == told
+                && cb::IOMMU.get(self.block_word(block, cb::WAITING)?) != 0
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Tell the IOMMU where each group stands whose attachment the
     /// call changed. A group whose Device object is gone is attached
     /// to nothing.
@@ -1515,6 +1537,11 @@ impl<M: Mem> Kernel<M> {
                 None => None,
             };
             hw.device_set(&self.mem, n, to);
+            let told = self
+                .groups
+                .and_then(|g| g.told_of(n))
+                .ok_or(Fault::BadAddress(0))?;
+            self.mem.store(told, self.posted)?;
         }
         self.changed = Default::default();
         Ok(())

@@ -719,6 +719,10 @@ struct Record<const O: usize, const K: usize> {
     /// The devices taken from a domain that stays, by object: the
     /// IOMMU forgets which domain it remembered for each.
     devices: [bool; O],
+    /// The groups of those devices, a bit each: a device named may be
+    /// gone, and its group issued again, before the record is
+    /// answered.
+    groups: u64,
     /// The cores that have not answered yet.
     waiting: [bool; K],
     /// Whether the IOMMU has yet to answer.
@@ -791,6 +795,7 @@ struct Naming<const O: usize> {
     tables: [Option<u64>; O],
     threads: [Option<u64>; O],
     devices: [bool; O],
+    groups: u64,
     device: bool,
     /// What counts against the record's room: mappings, tables,
     /// spaces and devices. Threads do not: a core runs one.
@@ -829,6 +834,7 @@ impl<const O: usize> Naming<O> {
         tables: [None; O],
         threads: [None; O],
         devices: [false; O],
+        groups: 0,
         device: false,
         weight: 0,
     };
@@ -867,6 +873,7 @@ impl<const O: usize> Naming<O> {
         for (have, new) in self.devices.iter_mut().zip(step.devices.iter()) {
             *have |= *new;
         }
+        self.groups |= step.groups;
         self.device |= step.device;
         // A device takes no room in a record: which groups a call
         // changed is kept beside it, a bit for each group there is.
@@ -1918,6 +1925,19 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 return Ok(JoinOutcome::Busy);
             }
         }
+        // A group is issued again only when the IOMMU has answered
+        // every record that changed where the group stands: until
+        // then it may let the group through to where the last device
+        // was attached (review finding C-H5-10).
+        if let KernelCall::IssueDevice { control, group, .. } = call {
+            let told =
+                self.records.iter().flatten().any(|r| {
+                    r.iommu && r.groups.checked_shr(u32::from(group)).unwrap_or(0) & 1 == 1
+                });
+            if told && self.caps.may_issue(control, group).is_ok() {
+                return Ok(JoinOutcome::Busy);
+            }
+        }
         let by = self.running(core);
         let (call, after, progress, named) = match self.attempt(core, call, by) {
             Ok(found) => found,
@@ -1942,6 +1962,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             tables,
             threads,
             devices,
+            groups,
             device,
             ..
         } = named;
@@ -1987,7 +2008,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         self.post(
             core,
             (mappings, placed),
-            ([spaces, tables, threads], devices),
+            ([spaces, tables, threads], devices, groups),
             device,
             progress,
         )
@@ -2196,6 +2217,19 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         if removed > ROOM {
             return Err(JoinError::Internal);
         }
+        // The group of each device named: read where the device still
+        // is, before the call or after it.
+        let mut groups = 0u64;
+        for (id, _) in devices.iter().enumerate().filter(|(_, named)| **named) {
+            let id = ObjId(u16::try_from(id).map_err(|_| JoinError::Internal)?);
+            let group = caps
+                .group_of(id)
+                .or_else(|| after.group_of(id))
+                .ok_or(JoinError::Internal)?;
+            groups |= 1u64
+                .checked_shl(u32::from(group))
+                .ok_or(JoinError::Internal)?;
+        }
         Ok(Naming {
             mappings,
             placed,
@@ -2203,6 +2237,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             tables,
             threads,
             devices,
+            groups,
             device,
             weight,
         })
@@ -2353,11 +2388,11 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         &mut self,
         core: usize,
         mappings: ([Option<Translation>; ROOM], [bool; ROOM]),
-        objects: ([[Option<u64>; O]; 3], [bool; O]),
+        objects: ([[Option<u64>; O]; 3], [bool; O], u64),
         device: bool,
         then: Progress,
     ) -> Result<JoinOutcome, JoinError> {
-        let ([spaces, tables, threads], devices) = objects;
+        let ([spaces, tables, threads], devices, groups) = objects;
         let mut waiting = [true; K];
         *waiting.get_mut(core).ok_or(JoinError::Internal)? = false;
         self.posted = self.posted.checked_add(1).ok_or(JoinError::Internal)?;
@@ -2369,6 +2404,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             tables,
             threads,
             devices,
+            groups,
             waiting,
             iommu: device && self.rules.iommu_answers,
             asked_iommu: device && self.rules.iommu_answers,

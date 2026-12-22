@@ -110,6 +110,28 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         u16::try_from(offset.checked_shr(u32::from(EXEC_GRANT_BITS))?).ok()
     }
 
+    /// Whether the capability in `control` may issue the `Device` of
+    /// `group` now: the checks of [`State::issue_device`] that come
+    /// before any of the slot it goes to.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights` for
+    /// `control`; `BadArgument` for a group the machine does not
+    /// have; `AlreadyMapped` while the group's device exists.
+    pub fn may_issue(&self, control: SlotRef, group: u16) -> Result<(), Error> {
+        self.written(control, Kind::IommuControl)?;
+        if group >= self.groups {
+            return Err(Error::BadArgument);
+        }
+        let issued = (0..OBJS)
+            .filter_map(|i| u16::try_from(i).ok().map(ObjId))
+            .any(|id| self.group_of(id) == Some(group));
+        if issued {
+            return Err(Error::AlreadyMapped);
+        }
+        Ok(())
+    }
+
     /// `IommuControl.IssueDevice`: the `Device` of a group, into the
     /// empty slot `dst`. Needs the write right on the control
     /// capability. One for a group at a time: the next when the last
@@ -127,16 +149,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         group: u16,
         dst: SlotRef,
     ) -> Result<(), Error> {
-        self.written(control, Kind::IommuControl)?;
-        if group >= self.groups {
-            return Err(Error::BadArgument);
-        }
-        let issued = (0..OBJS)
-            .filter_map(|i| u16::try_from(i).ok().map(ObjId))
-            .any(|id| self.group_of(id) == Some(group));
-        if issued {
-            return Err(Error::AlreadyMapped);
-        }
+        self.may_issue(control, group)?;
         self.validate(dst)?;
         if self.slot(dst)?.cap.is_some() {
             return Err(Error::OccupiedSlot);

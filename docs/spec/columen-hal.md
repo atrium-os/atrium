@@ -1146,6 +1146,11 @@ the review.
   goes. The joined model checks both halves (`StaleDevice`,
   `UnattachedEntry`).
 
+- *A group is issued again only when the IOMMU has answered.* The kernel
+  keeps, beside each group's header, the number of the record that last told
+  the IOMMU where the group stands. While the IOMMU has yet to answer that
+  record `IssueDevice` is `Busy` (C-H5-10): the next holder never attaches a
+  group the IOMMU may still let through to where the last device stood.
 - *A domain's top table is part of what the IOMMU is told.* What a unit reads
   of a group's entry leads to the top table of the group's domain. So
   `device_set` names the domain and its top table together (or neither: a

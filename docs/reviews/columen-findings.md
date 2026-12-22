@@ -3598,9 +3598,9 @@ Review of 2de36fe (no High). Asked for and built:
   entry in a record: the groups a call changed are a bit each beside
   the record, and the hardware is told where each stands when the
   record is posted; (3) `Attach` waits for the IOMMU as `Detach` does.
-  - 24 planted faults in the model and the kernel code (attachment
+  - 29 planted faults in the model and the kernel code (attachment
     counts and links, the order of what the IOMMU is told, issuing,
-    rights, the top-table rule), 24 found.
+    rights, the top-table rule, issuing again, the hold), 29 found.
   - **C-H5-11 (Medium, mine, found while writing, closed in the same
     change):** a group's entry in the device table holds the address
     of its domain's top table, so a top table taken out or put in
@@ -3622,13 +3622,39 @@ Review of 2de36fe (no High). Asked for and built:
   - **C-H5-9 (Low, mine, open):** `Attach` does not yet refuse a
     group with a unity range or read the group's path again (H5-14):
     both need the groups kept after boot, which comes with C-H5-8.
-  - **C-H5-10 (Low, mine, open):** a Device that is issued again while
-    a record that took the old one away is unanswered can be attached
-    at once. The IOMMU may then still go by the old entry until that
-    record is answered; the model lets it (a touch through the old
-    domain is still enabled), and the old domain's memory is held by
-    its record. Named so the review can say whether `IssueDevice`
-    should wait instead.
+  - **C-H5-10 (Medium by the review, closed):** a Device issued again
+    while a record that changed where its group stands was unanswered
+    could be attached at once, while the IOMMU might still go by the
+    old entry. Now `IssueDevice` is `Busy` until the IOMMU has
+    answered the record that last told it of the group (it adds, so
+    "busy" is allowed). The kernel keeps that record's number beside
+    the group's header (a group's place is 128 bytes now); the model's
+    records name the groups of the devices they name. Only a caller
+    that may issue is told "busy". Lockstep case
+    `a_group_is_issued_again_only_when_the_iommu_has_answered`.
+  - **The review of cb5cb59 (no High, read without probes).** Besides
+    C-H5-10: (2) a detach on one core and the domain deleted on
+    another leaves the domain and its top table held until the IOMMU
+    has answered: lockstep case
+    `a_domain_deleted_after_its_device_left_stays_until_the_iommu_has_answered`,
+    and after every lockstep step the mock's remembered entry of each
+    group must lead to a domain and a top table that are still there
+    (counted when one is kept with no capability left). (4) Other
+    ways to change what an entry leads to: a domain deleted with
+    devices attached blocks each in that call (`detach_devices`); a
+    top table's last capability going by Delete, Revoke or the
+    deletion of its untyped memory all pass the one `detach`, which
+    marks the domain's groups; a Device capability is the root of its
+    own derivation tree, so revoking IommuControl takes none away, and
+    the last one going is a detach; the entry's other fields do not
+    change, since a top table is always the top level and a domain's
+    entry always allows reading and writing (what a device may write
+    is in the tables).
+  - **C-H5-12 (Low, mine, open):** the model keeps what the IOMMU
+    remembers by Device object, the machine by group. An object
+    number given to another group's device while the old record is
+    unanswered loses the old group's memory in the model; the lockstep
+    mock keeps it by group and would disagree. Not met in any run.
 - **C-H5-1 (Low, mine, open):** `pci::groups` takes a bus that no
   bridge leads to for a root bus (it cannot tell several host
   bridges from a bridge whose bus numbers are broken without the
