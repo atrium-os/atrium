@@ -1245,16 +1245,22 @@ test_restore(uint32_t suite)
 		r.ino_limit = (uint64_t)UINT32_MAX + 1;
 		CHECK(tessera_version_restore_check(&r) == TESSERA_EINVAL);
 		r.ino_limit = 1u << 24;
+		r.root_parent = 50;
+		r.quota_domain = 9;
 		CHECK(tessera_version_restore_record(&r, 4, &out) ==
 		    TESSERA_ENOENT);               /* the fifo */
-		/* 300: a file, renumbered, cleaned. */
+		/* 300: a file, renumbered, cleaned; a file's parent field
+		 * (the origin's number, if any) is not kept. */
+		v.recs[1].parent_dir_inode = 123;
 		CHECK(tessera_version_restore_record(&r, 1, &out) == TESSERA_OK);
 		CHECK(out.inode_no == 1000 && out.nlink == 1 && out.uid == 1001);
+		CHECK(out.parent_dir_inode == 0 && out.quota_domain == 9);
 		CHECK(tessera_version_restore_record(&r, 3, &out) == TESSERA_OK);
 		CHECK(out.inode_no == 1002 && out.nlink == 2);
 		/* 400: 2L, its bucket holds 401 only, as 1002. */
 		CHECK(tessera_version_restore_record(&r, 2, &out) == TESSERA_OK);
 		CHECK(out.inode_no == 1001 && out.nlink == 2);
+		CHECK(out.parent_dir_inode == 77 && out.quota_domain == 9);
 		CHECK((p = ropen(&w, out.manifest_hash, pt, sizeof(pt))) != NULL);
 		if (p != NULL) {
 			tessera_dir_bucket_record_t bk;
@@ -1296,6 +1302,7 @@ test_restore(uint32_t suite)
 		/* The root: 300, 400, 500 as 1000, 1001, 1003; it is root_to. */
 		CHECK(tessera_version_restore_record(&r, 0, &out) == TESSERA_OK);
 		CHECK(out.inode_no == 77 && out.nlink == 4);
+		CHECK(out.parent_dir_inode == 50 && out.quota_domain == 9);
 		CHECK((p = ropen(&w, out.manifest_hash, pt, sizeof(pt))) != NULL);
 		if (p != NULL) {
 			uint64_t want[3] = { 1000, 1001, 1003 };

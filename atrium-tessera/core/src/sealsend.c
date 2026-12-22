@@ -1779,6 +1779,14 @@ tessera_version_restore_record(const tessera_version_restore_t *r,
 	rec.inode_no = i == v->root ? r->root_to :
 	    r->first_free + v->rank[i];
 	rec.nlink = v->nlink[i];
+	rec.quota_domain = r->quota_domain;
+	if ((rec.mode & M_FMT) != M_DIR)
+		rec.parent_dir_inode = 0;
+	else if (i == v->root)
+		rec.parent_dir_inode = (uint32_t)r->root_parent;
+	else
+		rec.parent_dir_inode = (uint32_t)tessera_version_renumber(v,
+		    v->recs[v->parent[i]].inode_no, r->root_to, r->first_free);
 	if ((err = tessera_inode_restore_clean(&rec, r->policy)) != TESSERA_OK)
 		goto out;
 	switch (rec.mode & M_FMT) {

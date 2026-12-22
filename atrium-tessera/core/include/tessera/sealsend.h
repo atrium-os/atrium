@@ -323,6 +323,10 @@ typedef struct {
 	uint64_t            ino_limit;   /* largest number the volume takes */
 	tessera_vr_store_fn store;
 	void               *ctx;
+	uint64_t            root_parent;  /* root_to's own parent directory */
+	uint64_t            quota_domain; /* the target's domain, for every
+	                                   * record (the version's is the
+	                                   * origin's) */
 } tessera_version_restore_t;
 
 /* VR-L1: first_free is a user number, the reserved range ends at or below
@@ -331,7 +335,9 @@ typedef struct {
 int tessera_version_restore_check(const tessera_version_restore_t *r);
 
 /* Record `i` of v as the restore writes it: its new number, recounted
- * nlink, cleaned (tessera_inode_restore_clean), a symlink's target
+ * nlink, a directory's parent renumbered (the root's is root_parent; any
+ * other kind's is 0), the target's quota domain, cleaned
+ * (tessera_inode_restore_clean), a symlink's target
  * checked, and a directory's manifest rebuilt in the same shape (flat,
  * 2L, B-tree; keys kept) with the new numbers, each node sealed into
  * `store`. Entries for dropped types go; names are checked (VR-L2: no

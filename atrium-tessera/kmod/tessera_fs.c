@@ -5952,6 +5952,11 @@ tessera_fs_wctx_domain(struct tessera_mount *tmp_, uint64_t domain_id,
 	qd = tessera_quota_find(tmp_, domain_id);
 	if (qd == NULL || qd->key_group == 0)
 		return (0);
+	/* backup.md §12.9: a backup disk's record of a group's domain (no
+	 * root there) only gives a version's ids; nothing is written in it. */
+	if (qd->root_inode_no == 0 &&
+	    (tmp_->sb.feature_flags & TESSERA_FEATURE_BACKUP) != 0)
+		return (EPERM);
 	dcopy = *qd;
 	w->gk = malloc(sizeof(*w->gk), M_TESSERA, M_WAITOK | M_ZERO);
 	e = tessera_fs_domain_keys(tmp_, domain_id, w->gk);
@@ -13597,9 +13602,10 @@ tessera_fs_bk_hold_keeps(struct tessera_mount *tmp_, uint64_t gen, int force)
 			continue;
 		if (force) {
 			tmp_->bk_hold[i].broken = 1;
-			printf("tessera_fs: snapshot %ju held by a backup copy "
-			    "retired (retention past its ceiling); the copy "
-			    "fails\n", (uintmax_t)gen);
+			printf("tessera_fs: snapshot %ju was retired while a "
+			    "backup was copying it (too many snapshots kept); "
+			    "that backup stops and starts again from a new "
+			    "snapshot\n", (uintmax_t)gen);
 		} else
 			keep = 1;
 	}
@@ -24931,6 +24937,7 @@ snap_next:
 		uint32_t               nexts;
 		uint64_t              *pels;
 		uint32_t               npels;
+		uint64_t               group;  /* a key group's pack: its group */
 	};
 	for (uint32_t gi = 0; gi < gc_groups->n; gi++)
 		printf("tessera_fs: gc: key group %ju locked, not walked; "
@@ -24988,6 +24995,7 @@ snap_next:
 			uint32_t nbh = 0;
 			int dead = 0;
 			int erased = 0;    /* E4.5: an erased group's pack */
+			uint64_t dgroup = 0; /* backup.md §12.3: for the apply */
 			int all_hashes = 0; /* E4.7: bh_all holds every blob */
 
 			/* ★ #133: enumerate this pack's blob hashes from its
@@ -25014,6 +25022,7 @@ snap_next:
 				    &pg) != 0 ||
 				    tessera_gc_groups_skipped(gc_groups, pg))
 					goto next_p;
+				dgroup = pg;
 				if (!tessera_fs_group_known(tmp_, pg)) {
 					memset(bh, 0, sizeof(bh));
 					nbh = 0;
@@ -25216,6 +25225,7 @@ have_hashes:
 					deads = grown;
 				}
 				struct dead *d = &deads[dead_count];
+				d->group = dgroup;
 				memcpy(d->pack_id, pkey, 16);
 				d->start = re.start_sector;
 				d->len   = re.length_sectors;
@@ -25354,6 +25364,43 @@ next_p:
 	     "window — unbalanced apply bracket",
 	     (uintmax_t)tmp_->gc_apply_gen));
 	mtx_unlock(&tmp_->flush_mtx);
+
+	/*
+	 * backup.md §12.3 (C-M1): a backup copy that took its slot after
+	 * this pass's tessera_fs_bk_protect may have answered "held" for a
+	 * blob in any of these packs after the touch filter below looks.
+	 * Slots are taken under the gate this apply holds, so one read here
+	 * sees every copy that can still probe a candidate: their groups'
+	 * packs are spared. A copy that starts after the apply finds the
+	 * freed packs gone and copies the blobs.
+	 */
+	if (dead_count > 0) {
+		uint64_t pg[TESSERA_BACKUP_SESSIONS];
+		uint32_t npg = 0, kept = 0;
+
+		mtx_lock(&tmp_->flush_mtx);
+		for (uint32_t i = 0; i < TESSERA_BACKUP_SESSIONS; i++)
+			if (tmp_->bk_recv[i].group != 0)
+				pg[npg++] = tmp_->bk_recv[i].group;
+		mtx_unlock(&tmp_->flush_mtx);
+		for (uint32_t i = 0; npg > 0 && i < dead_count; i++) {
+			int spare = 0;
+			for (uint32_t k = 0; k < npg && deads[i].group != 0;
+			    k++)
+				spare |= deads[i].group == pg[k];
+			if (spare) {
+				if (deads[i].exts) free(deads[i].exts, M_TESSERA);
+				if (deads[i].pels) free(deads[i].pels, M_TESSERA);
+				if (deads[i].bh_extra)
+					free(deads[i].bh_extra, M_TESSERA);
+				continue;
+			}
+			if (kept != i) deads[kept] = deads[i];
+			kept++;
+		}
+		if (npg > 0)
+			dead_count = kept;
+	}
 
 	/*
 	 * SATB filter. The scan decided "dead" from a view frozen at
@@ -38902,6 +38949,8 @@ struct tessera_bk_dctx {
 	struct tessera_bk_seen  seen;
 	uint8_t                *unit;
 	uint32_t                len;
+	uint32_t                missing;   /* ids the disk lacked */
+	tessera_hash_t          first;     /* the first of them */
 };
 
 static int
@@ -38927,6 +38976,8 @@ tessera_bk_dfetch(void *ctx, const tessera_hash_t id, const uint8_t **sealed,
 	}
 	r = tessera_fs_fetch_group_blob(x->j->dst, NULL, x->j->group, id, 1,
 	    &x->unit, &x->len);
+	if (r == ENOENT && x->missing++ == 0)
+		memcpy(x->first, id, sizeof(x->first));
 	if (r != 0)
 		return (r == ENOENT ? TESSERA_ENOENT : TESSERA_EIO);
 	*sealed = x->unit;
@@ -39310,12 +39361,19 @@ tessera_bk_run(struct tessera_bk_job *j)
 		tessera_bk_seen_free(&x.seen);
 		if (x.unit != NULL)
 			zfree(x.unit, M_TESSERA);
-		if (rc == TESSERA_ENOENT && j->why == 0 && !j->full) {
+		if (x.missing > 0)
+			printf("tessera_fs: backup copy of group %ju: the disk "
+			    "lacks %s blob %02x%02x%02x%02x%02x%02x%02x%02x.. "
+			    "of the version%s\n", (uintmax_t)j->group,
+			    j->full ? "(after the full pass)" : "a",
+			    x.first[0], x.first[1], x.first[2], x.first[3],
+			    x.first[4], x.first[5], x.first[6], x.first[7],
+			    j->full ? "; the backup fails" :
+			    "; copying again, going into what it holds");
+		if (rc == TESSERA_ENOENT && x.missing > 0 && j->why == 0 &&
+		    !j->full) {
 			/* A held blob without its closure (a failed copy's
 			 * leftover): once more, walking into held blobs. */
-			printf("tessera_fs: backup copy of group %ju: the disk "
-			    "lacks part of the version; copying again in "
-			    "full\n", (uintmax_t)j->group);
 			j->full = 1;
 			continue;
 		}

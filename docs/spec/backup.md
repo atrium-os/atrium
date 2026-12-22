@@ -566,3 +566,18 @@ another jail; GC with two versions as 12.4.
   so no root names a group about to lose its record, and skips the kept
   domain's missing root. Checked here with `clang -fsyntax-only` against
   upstream FreeBSD headers; not built with make.py, loaded or run.
+- Step 2c review (C-M1, no High) taken in: the GC apply, under the gate
+  copies take their slots under, reads the slots again and spares every
+  dead candidate pack of a group with a slot (`struct dead.group`), so a
+  "held" answer given after the touch filter looked can't be followed by a
+  free of that pack. A broken hold's message says in plain words that the
+  backup restarts; a failed copy's slot is released at once, so its
+  pending packs go at the next pass. The disk's kept domain record (root
+  0) takes no writes (`tessera_fs_wctx_domain` answers EPERM), and nothing
+  can join it (domain ioctls need a root directory). Each load-back logs
+  how many ids the disk lacked and the first.
+- Restore needs the records' links rewritten too:
+  `tessera_version_restore_record` now renumbers a directory's
+  `parent_dir_inode` (the root's comes from the caller, other kinds get 0)
+  and sets every record's quota domain to the target's (host-tested,
+  planted faults caught).
