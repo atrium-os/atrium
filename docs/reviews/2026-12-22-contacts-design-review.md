@@ -316,3 +316,47 @@ is a VM check.
 
 No new findings. For C3c, the side-channel list in the C3-plan section
 above is the checklist.
+
+## C3c contacts-ui (`358992b7a`)
+
+The rules are models you can test without a window, and they do what
+§14 says:
+- `project` keeps only the asked fields, at most 8 values, and drops a
+  value that isn't clean rather than mending it.
+- The picker answers once, with at most 64 people.
+- In the field, typing, Up/Down and Escape send nothing. Enter, comma
+  or semicolon commit; Tab commits text or sends `Left`.
+- Album is asked one request at a time, at most every 100 ms.
+- Candidates are merged after the book's and never echoed.
+- `Height` is never sent, because the field is a single line.
+
+Tests pass (8+1+6+1+7). No High or Medium.
+
+**Your questions.**
+1. *Is suggestion timing a leak?* Not through Limen. What's left is
+   frescod. **C3c-L1:** check that the parent gets no event at all when
+   the child's surface commits: no frame callback, no damage or
+   "slot changed" notice, and no change in the parent's own frame
+   pacing that it can observe. Otherwise keystroke timing reaches the
+   parent, and that alone can reveal much of what is typed. Add this to
+   the VM list next to the keys and a11y items, with a probe: a parent
+   that logs every event it gets while a person types in the slot
+   should log nothing.
+2. *Does `implements` open another launch path?* Not today, but only
+   because of limend. portcullisd's `worker_rule` lets an ExecInstance
+   with `serves` launch *any* app whose `implements` is non-empty, and
+   Contacts' full instance (Album's read-write socket, console grants)
+   would come up that way. limend's `admit_provider` →
+   `no_app_socket` refuses an app with `graphics`, and limend never
+   sends ExecInstance for a Pinned role, so it doesn't happen.
+   **C3c-L2:** make that hold in portcullisd as well. In
+   `worker_rule`'s implements closure, count only roles that are *not*
+   pinned (`[roles.pinned]` lists them), so an app whose only roles are
+   pinned is never started by ExecInstance-with-serves. Add a test.
+
+**C3c-L3.** Tab with typed text commits it as a value. That is what
+mail clients do, but it means a half-typed "jo" followed by Tab (to
+reach Subject) gives Mail a recipient "jo". For a value that isn't a
+valid address (Email) or number (Phone), send `Left` and keep the text
+in the slot instead of committing it. Then a value reaches the parent
+only when it is a real address the person meant to enter.
