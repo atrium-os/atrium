@@ -112,6 +112,9 @@ pub enum Trapped {
     /// Go no further: the machine stops. The registers were written
     /// to the log.
     Stop,
+    /// Go no further and say nothing: another core stops the
+    /// machine and says why, or this one already does.
+    Halt,
     /// The entry is from a program, and the caller's to handle: it
     /// goes on by restoring the saved words, or with [`stop`].
     User(Entry),
@@ -157,6 +160,14 @@ pub const fn name(vector: u64) -> &'static str {
 /// code passed. `loud` is for smoke and test images, which say
 /// when an entry returns; the kernel proper writes nothing on that
 /// path (review finding C-H3-4).
+///
+/// `stopping` is whether a core has claimed the machine's stop
+/// (`columen_hal::stopping`): the interrupt nothing holds back is
+/// then that core's word, and this one halts with nothing said.
+/// `claim` claims the stop for this core, and is asked before
+/// anything is written about one: where it is not had, nothing is
+/// written.
+#[allow(clippy::too_many_arguments)]
 pub fn trap(
     frame: &mut Frame,
     told: Told,
@@ -165,13 +176,25 @@ pub fn trap(
     core: Option<u64>,
     log: &mut impl Log,
     loud: bool,
+    stopping: bool,
+    claim: impl FnOnce() -> bool,
 ) -> Trapped {
+    if stopping && frame.vector == u64::from(vector::NMI) {
+        return Trapped::Halt;
+    }
+    let stop = |frame: &Frame, log: &mut _, why: &str| {
+        if claim() {
+            stop(frame, told, log, why);
+            Trapped::Stop
+        } else {
+            Trapped::Halt
+        }
+    };
     // The entry code found the core from the stack it runs on. A
     // stack that is no core's is no state to go on from, whoever
     // made the entry.
     if core.is_none() {
-        stop(frame, told, log, "an entry on a stack that is no core's");
-        return Trapped::Stop;
+        return stop(frame, log, "an entry on a stack that is no core's");
     }
     if frame.cs == u64::from(USER_CODE) {
         return match frame.vector {
@@ -185,8 +208,7 @@ pub fn trap(
                 address: 0,
             }),
             v if v == u64::from(vector::NMI) || v == u64::from(vector::MACHINE_CHECK) => {
-                stop(frame, told, log, "the machine itself, while a program ran");
-                Trapped::Stop
+                stop(frame, log, "the machine itself, while a program ran")
             }
             v @ 0..32 => Trapped::User(Entry::Fault {
                 vector: v,
@@ -199,10 +221,7 @@ pub fn trap(
             }),
             v => match u8::try_from(v) {
                 Ok(v) => Trapped::User(Entry::Interrupt(v)),
-                Err(_) => {
-                    stop(frame, told, log, "an entry the kernel does not have");
-                    Trapped::Stop
-                }
+                Err(_) => stop(frame, log, "an entry the kernel does not have"),
             },
         };
     }
@@ -254,11 +273,9 @@ pub fn trap(
         return Trapped::Return;
     }
     if from_kernel && frame.vector >= 32 && frame.vector < 256 {
-        stop(frame, told, log, "an interrupt the kernel did not ask for");
-        return Trapped::Stop;
+        return stop(frame, log, "an interrupt the kernel did not ask for");
     }
-    stop(frame, told, log, "kernel fault");
-    Trapped::Stop
+    stop(frame, log, "kernel fault")
 }
 
 /// Write what was saved to the log, under the reason the machine

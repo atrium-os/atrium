@@ -39,6 +39,25 @@ pub struct Core {
 #[derive(Debug)]
 pub struct Io(());
 
+/// The word a core claims to stop the machine, and who is told.
+///
+/// # Safety
+/// The kernel's own tables are loaded, or a copy of their upper
+/// half: the boot mapped a page of zeros at
+/// `columen_hal::paging::STOPPING` in them, for writing, which
+/// nothing else is ever mapped at or written through.
+#[must_use]
+pub unsafe fn stopping() -> &'static columen_hal::stopping::Stopping {
+    let place = core::ptr::with_exposed_provenance::<columen_hal::stopping::Stopping>(
+        columen_hal::paging::STOPPING as usize,
+    );
+    // SAFETY: by this function's contract the page is mapped and
+    // holds what was a valid value when it was all zeros and has
+    // been changed only through references made here; every part of
+    // it is an atomic, so any number of cores may hold one.
+    unsafe { &*place }
+}
+
 /// Physical memory through the direct map.
 #[derive(Clone, Copy, Debug)]
 pub struct Direct {
@@ -341,6 +360,29 @@ impl Io {
                  options(nomem, nostack, preserves_flags));
         }
         word
+    }
+
+    /// Send the processor with the number `id` at its interrupt
+    /// controller the interrupt nothing holds back. It is the word
+    /// of a core that stops the machine (`columen_hal::stopping`):
+    /// the other halts where it is, or, with no stop claimed, stops
+    /// the machine itself. Only once this core's interrupt
+    /// controller is on (`columen_hal::apic::on`); before, the
+    /// write is a fault.
+    pub fn stop(&mut self, id: u32) {
+        let word = columen_hal::apic::command::nmi(id);
+        let low = (word & 0xffff_ffff) as u32;
+        let high = (word >> 32) as u32;
+        // SAFETY: the write is a command to the local interrupt
+        // controller and changes nothing that memory or a register
+        // of this code holds. What it does to the other processor
+        // is an entry at its interrupt table's second vector, which
+        // every core that is told has loaded (only cores that said
+        // they run are told), and that entry halts or stops.
+        unsafe {
+            asm!("wrmsr", in("ecx") columen_hal::apic::msr::COMMAND, in("eax") low, in("edx") high,
+                 options(nomem, nostack, preserves_flags));
+        }
     }
 
     /// Stop this core until an interrupt. Whoever has the ports is

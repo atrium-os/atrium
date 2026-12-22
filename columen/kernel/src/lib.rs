@@ -711,6 +711,7 @@ pub fn boot<P: Platform>(
             stacks: take(core_count_64.checked_mul(paging::STACK_PAGES)?)?,
             segments: take(core_count_64)?,
             interrupts: take(1)?,
+            stopping: take(1)?,
             first_state: take(1)?,
             spare: if p.spare() {
                 Some(take(own::SPARE_PAGES)?)
@@ -764,6 +765,7 @@ pub fn boot<P: Platform>(
     );
     note(room.segments, core_count_64, Why::Processor);
     note(room.interrupts, 1, Why::Processor);
+    note(room.stopping, 1, Why::Processor);
     note(room.first_state, 1, Why::Processor);
     if let Some(spare) = room.spare {
         note(spare, own::SPARE_PAGES, Why::Test);
@@ -834,7 +836,7 @@ pub fn boot<P: Platform>(
         calls.call
     );
     say!(
-        "columen: stacks of {cores} cores mapped with a gap around each, {} pages; segment, task and interrupt tables loaded",
+        "columen: stacks of {cores} cores mapped with a gap around each, {} pages; segment, task and interrupt tables loaded, and the page of the stop's word",
         made.pages
     );
     say!("columen: this is processor {boot_core} of the firmware's list, number {own_id:#x} at its interrupt controller");

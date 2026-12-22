@@ -202,14 +202,30 @@ impl Likeness {
     /// translation; the cache no longer filled; caches emptied; the
     /// ranges switched off; each written; caches emptied again; the
     /// default and its switches as the boot processor has them; the
-    /// two control registers as they were. Interrupts are off, and
-    /// no other processor is touched: theirs are as they are to be.
+    /// two control registers as they were. `forget` has the
+    /// processor forget every translation; it is asked only where
+    /// global translations were off already, before the change and
+    /// after it. Interrupts are off, the processor has not yet said
+    /// that it runs, and no other processor is touched: theirs are
+    /// as they are to be.
     ///
     /// Only for a processor [`Likeness::ranges_only`] is true of.
-    pub fn give<R: Registers>(&self, r: &mut R, mut flush: impl FnMut(&mut R)) {
+    pub fn give<R: Registers>(
+        &self,
+        r: &mut R,
+        mut flush: impl FnMut(&mut R),
+        mut forget: impl FnMut(&mut R),
+    ) {
         const HAS_FIXED: u64 = 1 << 8;
         let (cr0, cr4) = (r.cr0(), r.cr4());
+        // Switching global translations off or on forgets every
+        // translation. Where they were off there is no switch to
+        // do it, and the processor is told to forget.
+        let global = cr4 & GLOBAL_PAGES != 0;
         r.set_cr4(cr4 & !GLOBAL_PAGES);
+        if !global {
+            forget(r);
+        }
         r.set_cr0((cr0 & !NOT_WRITE_THROUGH) | CACHE_OFF);
         flush(r);
         let default = r.msr(msr::DEFAULT);
@@ -229,6 +245,9 @@ impl Likeness {
         flush(r);
         r.set_msr(msr::DEFAULT, self.default);
         r.set_cr0(cr0);
+        if !global {
+            forget(r);
+        }
         r.set_cr4(cr4);
     }
 }
@@ -474,8 +493,15 @@ mod tests {
         // off first.
         p.held.insert(msr::DEFAULT, 0x800);
         p.held.insert(msr::CAPABILITY, boot.capability);
-        boot.give(&mut p, |p| p.did.push(("flush", 0, 0)));
+        boot.give(
+            &mut p,
+            |p| p.did.push(("flush", 0, 0)),
+            |p| p.did.push(("forget", 0, 0)),
+        );
         let did = p.did.clone();
+        // Global translations were on: switching them off and on
+        // forgets, and nothing else is asked to.
+        assert!(did.iter().all(|d| d.0 != "forget"));
         // Global translations off, then the cache, then the flush.
         assert_eq!(did[0], ("cr4", 0, before.1 & !(1 << 7)));
         assert_eq!(did[1], ("cr0", 0, before.0 | 1 << 30));
@@ -515,9 +541,14 @@ mod tests {
     fn only_ranges_that_are_there_are_written_and_nothing_else_is_given() {
         let boot = processor(false, 2, false).like().unwrap();
         let mut p = Written::default();
-        boot.give(&mut p, |_| {});
+        boot.give(&mut p, |_| {}, |p| p.did.push(("forget", 0, 0)));
         let written: Vec<u64> = p.did.iter().filter(|d| d.0 == "msr").map(|d| d.1).collect();
         assert_eq!(written, [0x2ff, 0x200, 0x201, 0x202, 0x203, 0x2ff]);
+        // Global translations were off on this one: it is told to
+        // forget, once before the cache is switched off and once
+        // after it is back, and before the last control register.
+        let order: Vec<&str> = p.did.iter().filter(|d| d.0 != "msr").map(|d| d.0).collect();
+        assert_eq!(order, ["cr4", "forget", "cr0", "cr0", "forget", "cr4"]);
         // Another revision, other page attributes, another count:
         // not a matter of the ranges.
         let mut other = boot;

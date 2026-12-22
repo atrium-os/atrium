@@ -39,6 +39,9 @@ smoke-held = ["smoke"]
 # call that takes something away must give up its wait and stop the
 # machine.
 smoke-deaf = ["smoke"]
+# The first started core stops the machine as soon as it runs: the
+# boot core must halt with nothing more said.
+smoke-stop = ["smoke"]
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

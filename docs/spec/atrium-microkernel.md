@@ -1857,12 +1857,36 @@ What the kernel's part is:
   **never sealed, never mapped executable and never mapped into a DMA domain**
   (`WrongKind`), as a device frame: its bytes change when the device says so, whatever
   its holder promised (review finding N-1). The kernel takes none of its own memory
-  from it.
+  from it. An exposed frame holds whatever the device and its guard allow: zeroing at
+  `Retype` says nothing about the next moment, so each exposed range belongs to one
+  device function for as long as the machine is up, and a new holder gets its frames
+  only after the guard has stopped the device (reviewer, N-R2).
+- **The kernel never acts on what a device can change between two reads** (reviewer,
+  N-R1). The audit, with one refusal in the model's exhaustive worlds for each when
+  this is built: an exposed frame is refused as an IPC buffer (`WrongKind`), and
+  anywhere else the kernel would read a frame a cell names; a trap page, the boot
+  information and an exec ticket all need a sealed frame, which an exposed frame
+  cannot be; a thread's registers are in the thread object; `WriteFrame` is the
+  boot's only; a page table cannot be made from exposed memory.
+- **Where the windows are.** Boot refuses a window that overlaps any register the
+  kernel drives, any device's memory, or an interrupt controller's message register:
+  on arm64 a write to the interrupt translation service's register is an interrupt
+  (reviewer, N-R3). Where a class C master addresses less than the machine's memory
+  (many are 32-bit), windows go below that limit and the kernel's own memory and
+  ordinary untyped memory above it, so that not even a wrong guard can point the
+  device at the kernel; the boot record says for each such master whether that
+  placement held.
+- **Cached, for coherent masters only.** A master that does not take part in cache
+  coherence, common on phone chips, needs cache maintenance around each transfer;
+  that is the guard's work and part of its audit.
 - **Tier 2, a region firewall.** Where the chip has a bus firewall that can confine a
   master to a memory region, the kernel's boot code programs it once so each master
   reaches its window and nothing else, locks it where the hardware can, and keeps the
   firewall's registers out of every device untyped object, as the IOMMU's. There is no
-  kernel object for it: nothing is mapped or unmapped while the device runs.
+  kernel object for it: nothing is mapped or unmapped while the device runs, and a
+  driver's restart needs no call. Resume does need the kernel: many firewalls lose
+  their state with their power domain, so the resume path programs and locks them
+  again before any device leaves reset (§9).
 - **Tier 3, a guard cell.** With no firewall, a small trusted cell per controller
   family holds every register that decides where or how much the device writes, the
   registers that choose its DMA mode and the one that starts a transfer, and writes

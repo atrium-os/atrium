@@ -21,6 +21,7 @@ use columen_hal::descriptors::{vector, Early, Frame};
 use columen_hal::features::control::Registers;
 use columen_hal::lock::{Lost, Patience};
 use columen_hal::registers;
+use columen_hal::stopping::Stopping;
 use columen_hal::uart::Ports;
 use columen_hal::uart::{Log, Serial, COM1};
 use columen_hal::x86_64::{Cpu, Setup};
@@ -256,6 +257,37 @@ mod said {
     pub const LEFT_OUT: u32 = 3;
 }
 
+/// The word a core claims to stop the machine, and the cores that
+/// are told. Only for a core on a stack of its own: every use is
+/// after the boot core's boot or on a started core after it loaded
+/// the kernel's top table, or in an entry the entry code found a
+/// core for.
+fn stopping() -> &'static Stopping {
+    // SAFETY: the callers are as said above, and a core has a stack
+    // of its own only in the tables whose making also mapped this
+    // page (`columen_kernel::own::make`); a started core's table
+    // is a copy of their upper half.
+    unsafe { columen_arch_x86_64::stopping() }
+}
+
+/// Claim the machine's stop for this core before anything is said
+/// about one: the other cores that run are sent the interrupt
+/// nothing holds back, and halt. Where another core has the stop
+/// already, this one halts here with nothing said: one stop is one
+/// report. A core that has it may come again.
+fn claim_stop(io: &mut Io, core: Option<u32>) {
+    // A core that has no number has no stack of its own, and
+    // nothing to share a stop with.
+    if core.is_none() || stopping().by() == core {
+        return;
+    }
+    if !stopping().claim(core, |id| io.stop(id)) {
+        loop {
+            io.halt();
+        }
+    }
+}
+
 /// The legacy interrupt controller's two mask registers.
 const LEGACY_MASKS: [u16; 2] = [0x21, 0xa1];
 
@@ -326,7 +358,8 @@ fn start_others(local: &mut Local, serial: &mut Serial<Io>) {
         let shared = match local.lock() {
             Ok(shared) => shared,
             Err(why) => {
-                let why = lost(serial, why);
+                let why = lost(serial, why, local.number);
+                claim_stop(serial.ports_mut(), Some(local.number));
                 let _ = writeln!(serial, "columen: STOP {why}");
                 stopped(local.hw.cpu_mut(), serial)
             }
@@ -336,6 +369,14 @@ fn start_others(local: &mut Local, serial: &mut Serial<Io>) {
         }
         shared.booted.told.processor_count.min(ids.len())
     };
+    // From here on a core that stops the machine tells this one.
+    let own_id = usize::try_from(local.number)
+        .ok()
+        .and_then(|n| ids.get(n))
+        .copied();
+    if let Some(own_id) = own_id {
+        stopping().runs(local.number, own_id);
+    }
     let hosted =
         columen_hal::features::hypervisor(|leaf, subleaf| local.hw.cpu().cpuid(leaf, subleaf));
     let code = start::code();
@@ -381,6 +422,7 @@ fn start_others(local: &mut Local, serial: &mut Serial<Io>) {
             )
         };
         let Some(wake) = wake else {
+            claim_stop(serial.ports_mut(), Some(local.number));
             serial.text("columen: STOP no place for what a processor is started with\n");
             stopped(local.hw.cpu_mut(), serial)
         };
@@ -422,10 +464,24 @@ fn start_others(local: &mut Local, serial: &mut Serial<Io>) {
                             running = running.saturating_add(1);
                             break;
                         }
-                        said::LEFT_OUT => break,
+                        said::LEFT_OUT => {
+                            // It said why and halted. Reset, it
+                            // waits for a start-up nobody sends,
+                            // with nothing of the kernel's loaded.
+                            apic::park(
+                                &mut Starting {
+                                    core: local.hw.cpu_mut(),
+                                    hz,
+                                    wake,
+                                },
+                                id,
+                            );
+                            break;
+                        }
                         _ => {}
                     }
                     if !wait.goes_on(local.hw.cpu().time()) {
+                        claim_stop(serial.ports_mut(), Some(local.number));
                         serial.text("columen: STOP processor ");
                         serial.decimal(u64::from(number));
                         serial.text(" arrived in the kernel and said no more\n");
@@ -552,6 +608,7 @@ extern "sysv64" fn arrived(handed: u64) -> ! {
         }
     });
     let Some(local) = local else {
+        claim_stop(serial.ports_mut(), Some(wake.number));
         serial.text("columen: STOP no machine or no place for a started processor\n");
         spin(&mut serial)
     };
@@ -573,14 +630,25 @@ extern "sysv64" fn arrived(handed: u64) -> ! {
             started.is_ok()
         }
         Err(why) => {
-            let why = lost(&mut serial, why);
+            let why = lost(&mut serial, why, local.number);
+            claim_stop(serial.ports_mut(), Some(local.number));
             let _ = writeln!(serial, "columen: STOP {why}");
             false
         }
     };
     if !started {
+        claim_stop(serial.ports_mut(), Some(local.number));
         serial.text("columen: STOP a started processor could not start with the kernel\n");
         stopped(local.hw.cpu_mut(), &mut serial)
+    }
+    // Its interrupt table has been loaded since it arrived: from
+    // here on a core that stops the machine tells this one. One
+    // that stopped it before was not told, so this core looks.
+    stopping().runs(wake.number, wake.id);
+    if stopping().claimed() {
+        loop {
+            serial.ports_mut().halt();
+        }
     }
     wake.said.store(said::RUNS, Ordering::Release);
     waiting(local, &mut serial)
@@ -590,6 +658,24 @@ extern "sysv64" fn arrived(handed: u64) -> ! {
 /// it, and halts until it is asked again. Interrupts are on only
 /// while it is halted.
 fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
+    // A smoke image has the first started core stop the machine as
+    // soon as it runs, and wait before it leaves the emulator: a
+    // boot core that was not halted by then has gone on, and says
+    // so by every line it writes.
+    #[cfg(feature = "smoke-stop")]
+    if local.number == 1 {
+        claim_stop(serial.ports_mut(), Some(local.number));
+        serial.text(
+            "columen: STOP a smoke image stops the machine from core 1
+",
+        );
+        let counts = local.facts.time.map_or(0, |(hz, _)| hz.saturating_mul(2));
+        let from = local.hw.cpu().time();
+        while local.hw.cpu().time().wrapping_sub(from) < counts {
+            core::hint::spin_loop();
+        }
+        stopped(local.hw.cpu_mut(), serial)
+    }
     loop {
         let why = match local.lock() {
             Ok(mut shared) => {
@@ -615,7 +701,7 @@ fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
                     (_, Some(_)) => Some("the machine did what it must not"),
                 }
             }
-            Err(why) => Some(lost(serial, why)),
+            Err(why) => Some(lost(serial, why, local.number)),
         };
         let why = match why {
             None if local.may_leave() => None,
@@ -623,6 +709,7 @@ fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
             why => why,
         };
         if let Some(why) = why {
+            claim_stop(serial.ports_mut(), Some(local.number));
             serial.text("columen: STOP ");
             serial.text(why);
             serial.text(", on core ");
@@ -640,6 +727,7 @@ struct Halt(Io);
 impl Stop for Halt {
     fn stop(self, core: u32) -> ! {
         let mut serial = Serial::resume(self.0, COM1);
+        claim_stop(serial.ports_mut(), Some(core));
         serial.text("columen: STOP the kernel's lock did not take back what core ");
         serial.decimal(u64::from(core));
         serial.text(" gave: its words were written over\n");
@@ -655,8 +743,11 @@ impl Stop for Halt {
 const HELD: &str = "the core would leave the kernel with the kernel's lock held";
 
 /// Why the lock was not had, for the line that stops the machine;
-/// who waited and who had it is said here.
-fn lost(serial: &mut Serial<Io>, lost: Lost) -> &'static str {
+/// who waited and who had it is said here. The stop is claimed
+/// first.
+fn lost(serial: &mut Serial<Io>, lost: Lost, core: u32) -> &'static str {
+    // It writes a line of its own, and only on the way to a stop.
+    claim_stop(serial.ports_mut(), Some(core));
     match lost {
         Lost::Again => "this core has the kernel's lock and came for it again",
         Lost::Unnamed => "a core with no number came for the kernel's lock",
@@ -916,6 +1007,7 @@ extern "sysv64" fn on_own_stack(local: &mut Local) -> ! {
 /// Nothing left to do on this core.
 fn idle(local: &mut Local, serial: &mut Serial<Io>) -> ! {
     if !local.may_leave() {
+        claim_stop(serial.ports_mut(), Some(local.number));
         serial.text("columen: STOP ");
         serial.text(HELD);
         serial.text("\n");
@@ -943,7 +1035,8 @@ fn first_program(local: &mut Local, serial: &mut Serial<Io>) {
     let mut shared = match local.lock() {
         Ok(shared) => shared,
         Err(why) => {
-            let why = lost(serial, why);
+            let why = lost(serial, why, local.number);
+            claim_stop(serial.ports_mut(), Some(local.number));
             let _ = writeln!(serial, "columen: STOP {why}");
             stopped(local.hw.cpu_mut(), serial)
         }
@@ -964,6 +1057,7 @@ fn first_program(local: &mut Local, serial: &mut Serial<Io>) {
     #[cfg(not(feature = "smoke-held"))]
     drop(shared);
     if !local.may_leave() {
+        claim_stop(serial.ports_mut(), Some(local.number));
         serial.text("columen: STOP ");
         serial.text(HELD);
         serial.text("\n");
@@ -972,6 +1066,7 @@ fn first_program(local: &mut Local, serial: &mut Serial<Io>) {
     let frame = match frame {
         Ok(frame) => frame,
         Err(why) => {
+            claim_stop(serial.ports_mut(), Some(local.number));
             let _ = writeln!(
                 serial,
                 "columen: STOP the boot core cannot run the first program: {why} ({runs:?}, {:?})",
@@ -1038,7 +1133,9 @@ fn user(
         return Err("the base the call entry exchanges is not the kernel's");
     }
     // Everything from here to the way out is done with the lock.
-    let mut shared = local.lock().map_err(|why| lost(serial, why))?;
+    let mut shared = local
+        .lock()
+        .map_err(|why| lost(serial, why, local.number))?;
     let Some(cell) = shared.cell else {
         return Err("entry from user mode before there is any");
     };
@@ -1083,7 +1180,9 @@ fn user(
             return Err("other cores did not forget what a call took away");
         }
         core::hint::spin_loop();
-        shared = local.lock().map_err(|why| lost(serial, why))?;
+        shared = local
+            .lock()
+            .map_err(|why| lost(serial, why, local.number))?;
         went = call::waited(
             &mut shared.booted.kernel,
             &mut local.hw,
@@ -1249,6 +1348,7 @@ extern "sysv64" fn columen_trap(frame: &mut Frame, own: u64) {
         }
     };
     let core = columen_hal::paging::core_at(own, columen_hal::paging::MOST_CORES);
+    let number = core.and_then(|n| u32::try_from(n).ok());
     match trap(
         frame,
         told,
@@ -1257,10 +1357,18 @@ extern "sysv64" fn columen_trap(frame: &mut Frame, own: u64) {
         core,
         &mut serial,
         cfg!(feature = "test"),
+        // A stack that is no core's may be one from before the
+        // kernel had tables of its own: nothing is shared there.
+        number.is_some() && stopping().claimed(),
+        || number.is_none() || stopping().claim(number, |id| entered.io().stop(id)),
     ) {
         Trapped::Return => {}
         Trapped::Asked => entered.handled(),
         Trapped::Stop => stop(&mut entered, &mut serial),
+        // Another core says why the machine stops.
+        Trapped::Halt => loop {
+            entered.halt();
+        },
         Trapped::User(entry) => {
             let (bases, exchanged) = (entered.bases(), entered.exchanged_base());
             // SAFETY: the word is zero until `first_program` writes
@@ -1277,6 +1385,9 @@ extern "sysv64" fn columen_trap(frame: &mut Frame, own: u64) {
                 }
                 None => "entry from user mode before there is any",
             };
+            // The stop may be this core's already: a lock it did
+            // not get says so before it comes here.
+            claim_stop(&mut entered.io(), number);
             trap::stop(frame, told, &mut serial, why);
             stop(&mut entered, &mut serial)
         }

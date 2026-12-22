@@ -12,7 +12,21 @@ use columen_hal::descriptors::{
     debug, flag, Frame, KERNEL_CODE, KERNEL_DATA, USER_CODE, USER_DATA,
 };
 use columen_hal::syscall::{CALL, CALL_32, FMASK_VALUE};
-use columen_kernel::trap::{name, stop, trap, Entry, Places, Told, Trapped};
+use columen_hal::uart::Log;
+use columen_kernel::trap::{name, stop, Entry, Places, Told, Trapped};
+
+/// An entry on a machine where no core stops and this one may.
+fn trap(
+    frame: &mut Frame,
+    told: Told,
+    places: Places,
+    mask: impl FnOnce() -> u64,
+    core: Option<u64>,
+    log: &mut impl Log,
+    loud: bool,
+) -> Trapped {
+    columen_kernel::trap::trap(frame, told, places, mask, core, log, loud, false, || true)
+}
 
 /// A frame with a different number in every word.
 fn frame(vector: u64, cs: u16) -> Frame {
@@ -659,5 +673,134 @@ fn a_core_that_waits_is_asked_only_where_it_halted() {
             false
         ),
         Trapped::User(Entry::Interrupt(SERVE_VECTOR))
+    );
+}
+
+/// With more than one core, one stop is one report: the interrupt
+/// nothing holds back halts a core silently while another stops the
+/// machine, and a core that would stop says nothing unless the stop
+/// is its own.
+#[test]
+fn while_another_core_stops_the_machine_this_one_halts_and_says_nothing() {
+    use columen_kernel::trap::trap as among;
+    let told = Told::default();
+    let never = || -> u64 { panic!("the mask register is not asked") };
+    let claimed = || -> bool { panic!("nothing is claimed for another core's stop") };
+    // The interrupt, wherever it found the core: in a program, in
+    // the kernel, where it waits, on a stack that is no core's.
+    let finds = [
+        (at(2, 0x40_0000, USER_CODE), Some(1)),
+        (at(2, 0xffff_ffff_8000_1234, KERNEL_CODE), Some(1)),
+        (at(2, PLACES.idle, KERNEL_CODE), Some(0)),
+        (at(2, PLACES.idle, KERNEL_CODE), None),
+    ];
+    for (found, core) in finds {
+        let mut f = found;
+        let mut log = String::new();
+        assert_eq!(
+            among(&mut f, told, PLACES, never, core, &mut log, true, true, claimed),
+            Trapped::Halt
+        );
+        assert_eq!((f, log.as_str()), (found, ""));
+        // With no stop claimed the same interrupt is the machine's
+        // own, and stops it with a line.
+        let mut log = String::new();
+        let mut asked = 0;
+        assert_eq!(
+            among(
+                &mut f,
+                told,
+                PLACES,
+                never,
+                core,
+                &mut log,
+                true,
+                false,
+                || {
+                    asked += 1;
+                    true
+                }
+            ),
+            Trapped::Stop
+        );
+        assert_eq!(asked, 1);
+        assert!(log.starts_with("columen: STOP "), "{log}");
+    }
+    // Every entry that stops asks for the stop first, once, and
+    // writes nothing where it is not had.
+    let stops = [
+        (at(14, 0xffff_ffff_8000_1234, KERNEL_CODE), Some(1)),
+        (at(13, PLACES.idle, KERNEL_CODE), Some(1)),
+        (at(0x40, PLACES.call, KERNEL_CODE), Some(1)),
+        (at(18, 0x40_0000, USER_CODE), Some(1)),
+        (at(2, 0x40_0000, USER_CODE), Some(1)),
+        (at(300, 0x40_0000, USER_CODE), Some(1)),
+        (at(14, 0x40_0000, USER_CODE), None),
+    ];
+    for (found, core) in stops {
+        for stopping in [false, true] {
+            // The interrupt itself is the other core's word.
+            if stopping && found.vector == 2 {
+                continue;
+            }
+            let mut f = found;
+            let mut log = String::new();
+            let mut asked = 0;
+            assert_eq!(
+                among(
+                    &mut f,
+                    told,
+                    PLACES,
+                    never,
+                    core,
+                    &mut log,
+                    true,
+                    stopping,
+                    || {
+                        asked += 1;
+                        false
+                    }
+                ),
+                Trapped::Halt,
+                "{found:?}"
+            );
+            assert_eq!((asked, log.as_str()), (1, ""), "{found:?}");
+        }
+    }
+    // What does not stop asks for nothing.
+    let mut f = at(14, 0x40_0000, USER_CODE);
+    assert!(matches!(
+        among(
+            &mut f,
+            told,
+            PLACES,
+            never,
+            Some(1),
+            &mut String::new(),
+            true,
+            true,
+            claimed
+        ),
+        Trapped::User(_)
+    ));
+    let mut f = at(
+        u64::from(columen_hal::x86_64::SERVE_VECTOR),
+        PLACES.idle,
+        KERNEL_CODE,
+    );
+    f.rflags = 0x2 | flag::INTERRUPTS;
+    assert_eq!(
+        among(
+            &mut f,
+            told,
+            PLACES,
+            never,
+            Some(1),
+            &mut String::new(),
+            true,
+            true,
+            claimed
+        ),
+        Trapped::Asked
     );
 }

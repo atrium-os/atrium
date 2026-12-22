@@ -54,6 +54,11 @@ pub const OWN_EACH: u64 = 32 * PAGE;
 pub const MOST_CORES: u64 = 256;
 /// Where the interrupt table is mapped, read-only.
 pub const INTERRUPT_TABLE: u64 = OWN + MOST_CORES * OWN_EACH;
+/// The page after it: the word a core claims to stop the machine,
+/// and who is told ([`crate::stopping::Stopping`], which all zeros
+/// are). Every core finds it here with nothing else in hand; the
+/// kernel's image has no part that is written.
+pub const STOPPING: u64 = INTERRUPT_TABLE + PAGE;
 /// The pages of a core's stack for calls and traps from user mode
 /// (16 KiB, review finding C48-3), and of each stack of its own.
 pub const CALL_PAGES: u64 = 4;

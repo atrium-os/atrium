@@ -40,6 +40,8 @@ pub struct Room {
     pub segments: u64,
     /// The interrupt table's page.
     pub interrupts: u64,
+    /// The page of the word a core claims to stop the machine.
+    pub stopping: u64,
     /// The page of the state extended registers start in.
     pub first_state: u64,
     /// [`SPARE_PAGES`] pages for a test image's own use, if it
@@ -214,6 +216,11 @@ pub fn make<P: Platform>(
         b.store(at.checked_add(8)?, high)?;
     }
     paging::map_own(&mut b, root, INTERRUPT_TABLE, room.interrupts, false).ok()?;
+    pages = pages.checked_add(1)?;
+    // The page of the stop's word, all zeros: nothing stops and no
+    // core runs.
+    b.zero(room.stopping)?;
+    paging::map_own(&mut b, root, paging::STOPPING, room.stopping, true).ok()?;
     pages = pages.checked_add(1)?;
     let (stacks, segments) = first?;
     Some(Own {

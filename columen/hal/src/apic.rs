@@ -154,6 +154,16 @@ pub mod command {
     }
 }
 
+/// Reset the processor `id` and leave it so: it waits for a start-up
+/// that is not sent, with nothing of the kernel's loaded and nothing
+/// that wakes it. For one that arrived and is left out (review of
+/// 598d00f, finding C-H4-9).
+pub fn park(s: &mut impl Starter, id: u32) {
+    s.command(command::init(id));
+    s.command(command::init_end(id));
+    s.wait(AFTER_INIT);
+}
+
 /// What starting a processor needs of the machine.
 pub trait Starter {
     /// Write the command register.
@@ -427,6 +437,20 @@ mod tests {
             assert_eq!(start(&mut m, 9, 0x1000, hosted), Ok(true));
             assert_ne!(m.did.last(), Some(&Did::Command(command::init(9))));
         }
+    }
+
+    #[test]
+    fn a_processor_that_is_left_out_is_reset_and_nothing_else() {
+        let mut m = machine(None);
+        park(&mut m, 5);
+        assert_eq!(
+            m.did,
+            [
+                Did::Command(command::init(5)),
+                Did::Command(command::init_end(5)),
+                Did::Wait(AFTER_INIT),
+            ]
+        );
     }
 
     #[test]

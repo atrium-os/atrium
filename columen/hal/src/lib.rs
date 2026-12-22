@@ -24,6 +24,7 @@ pub mod paging;
 pub mod ram;
 pub mod registers;
 pub mod start;
+pub mod stopping;
 pub mod syscall;
 pub mod time;
 pub mod uart;

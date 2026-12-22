@@ -1936,8 +1936,8 @@ fn each_core_has_its_stacks_and_tables_before_the_kernel_proper_has_memory() {
         walk(top - CALL_PAGES * 0x1000).unwrap().phys,
         b.facts.stack_memory
     );
-    assert_eq!(b.facts.own, 4 * STACK_PAGES + 1);
-    assert!(log.contains("columen: stacks of 4 cores mapped with a gap around each, 49 pages"));
+    assert_eq!(b.facts.own, 4 * STACK_PAGES + 2);
+    assert!(log.contains("columen: stacks of 4 cores mapped with a gap around each, 50 pages"));
 
     let mut frames = std::collections::BTreeSet::new();
     let first = segments - paging::DIRECT;
@@ -2032,7 +2032,16 @@ fn each_core_has_its_stacks_and_tables_before_the_kernel_proper_has_memory() {
             "vector {vector}"
         );
     }
-    assert_eq!(walk(INTERRUPT_TABLE + 0x1000), None);
+    // After it the page of the word a core claims to stop the
+    // machine: written, never run, all zeros (nothing stops, no
+    // core runs), and a frame of its own.
+    let word = walk(paging::STOPPING).unwrap();
+    assert_eq!(paging::STOPPING, INTERRUPT_TABLE + 0x1000);
+    assert!(word.write && !word.run && !word.user);
+    assert!(free.holds(word.phys, 0x1000) && unreachable(word.phys));
+    assert!(frames.insert(word.phys));
+    assert!(words(word.phys, 512).iter().all(|w| *w == 0));
+    assert_eq!(walk(paging::STOPPING + 0x1000), None);
 
     // The processor was told when all of it was there: no store to
     // any of these pages, or to a table that maps them, came after.
@@ -2052,6 +2061,7 @@ fn each_core_has_its_stacks_and_tables_before_the_kernel_proper_has_memory() {
             .flat_map(|c| Stacks::of(c).unwrap().pages().collect::<Vec<_>>())
             .for_each(&mut note);
         note(INTERRUPT_TABLE);
+        note(paging::STOPPING);
         t.into_iter().collect()
     };
     for at in stores.iter().skip(stores_at_load) {
@@ -4506,7 +4516,7 @@ fn ranges_that_do_not_take_leave_the_processor_out() {
     let mut ap = Deaf(ap);
     assert_eq!(
         others::arrive(&mut ap, &expect(&b, &alike)),
-        Err(Left::Unlike(Unlike {
+        Err(Left::NotGiven(Unlike {
             register: msr::VARIABLE + 2,
             boot: 0x8000_0000,
             own: 0

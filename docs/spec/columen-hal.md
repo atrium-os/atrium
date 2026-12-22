@@ -2365,6 +2365,73 @@ arrives while a program runs is still not said to be handled, which is
 right only while no core sends one to a core that runs a program (true
 now: only cores that run programs post records, and one core does).
 
+### 10t. As built (H4, part 4, first batch: one stop is one report, 2026-12-22)
+
+- **The stop word** (H4-9, closing C-H3a-2). `columen_hal::stopping::Stopping`: a
+  word a stopping core claims by compare and exchange, a bit for every core that
+  said it runs, and each such core's number at its interrupt controller. `claim`
+  gives the caller the numbers of the other cores that run, once, if the word was
+  free. Host tests, one with eight threads stopping at once: one wins, each other
+  core is told once.
+- **Where it is.** A core that stops may have nothing in hand to find shared state
+  by (an entry that interrupted the kernel has only its stack), and the kernel's
+  image has no part that is written (the loader refuses one, and the smoke boot
+  checks it). So the boot takes one more page, all zeros, and maps it for writing
+  at a fixed address of the kernel's own, the page after the interrupt table
+  (`paging::STOPPING`); a `Stopping` of all zeros is one in which nothing stops
+  and no core runs. `columen_arch_x86_64::stopping()` makes the reference
+  (unsafe: the kernel's own tables must be loaded). An entry on a stack that is
+  no core's, which may be from before those tables, shares nothing and reports
+  as before. The first try was a static in the image; the loader stopped at it.
+- **Every stop claims before it writes.** `claim_stop` in the image, before each
+  line that begins a stop after the other processors may run, and inside `lost`,
+  which writes who held the lock. A core that does not get the word halts with
+  nothing said. A core that has the word may come again (a lock it did not get,
+  then the stop that follows); a fault while it reports does not, and halts.
+- **In `trap`**: two more arguments. `stopping`, whether a stop is claimed: the
+  non-maskable interrupt is then the claiming core's word and the answer is the new
+  `Trapped::Halt`, wherever it found the core and before anything else is looked
+  at. `claim`, asked before any stop of `trap`'s own is written; where it is not
+  had the answer is `Halt` and nothing is written. Without a claimed stop the same
+  interrupt is the machine's own and stops it with a line, as before.
+- **Who is told** (Q-30, and the review of 598d00f): only cores that said they run,
+  which they do after their own tables are loaded and they have started with the
+  kernel. A core that says it runs then looks at the word once, since a stop
+  claimed just before was not sent to it. The command is `Io::stop(id)` in the
+  architecture crate, which can send nothing else.
+- **A processor that is left out is reset** (closing C-H4-9): after it has said why
+  and halted, the boot core sends it `INIT` (`apic::park`), so it waits for a
+  start-up nobody sends, with no table of the kernel's loaded. The start page is
+  quiet by then (Q-3).
+- **Memory type ranges, the review's points.** `Likeness::give` takes a second
+  function, `forget`, and asks it where global translations were off already, once
+  before the cache is switched off and once after it is back: switching them is
+  what forgets otherwise, and the function no longer depends on the kernel
+  running with them on (latent; the kernel does). A processor that still differs
+  after it was given is left out as `Left::NotGiven`, its own line, and never given
+  twice. A capability that names more than 32 variable ranges was already refused
+  at the boot core, which then starts no other processor
+  (`Likeness::read`, `TooMany`; C-H4-11 as the review put it does not arise).
+- **Smoke**: 93 checks. The image whose cores never answer now also shows one stop
+  line only, with two cores told. A new image (`--smoke-stop`) has the first
+  started core stop the machine as soon as it runs and wait two seconds before it
+  leaves the emulator: the boot core, which is starting the next processor, halts,
+  and the log shows no third processor, no first program and one stop line.
+- **Planted faults**: 21 on the host, all found at once (the claim, who is told,
+  the two new arguments of `trap`, the two points on `give`, the reset of a
+  left-out processor, the page of the word). One in the emulator: with a stop that
+  tells nobody, the `--smoke-stop` boot shows the third processor's line after the
+  stop, which the check refuses.
+- **The smoke script takes a lock** (a directory beside the images' build
+  directory): two runs at once share the images and the logs, and one then boots
+  what the other built. It happened while this step was built and read as a kernel
+  fault for half an hour.
+
+Not built yet: C-H4-12, a left-out processor is not in the boot information (it
+is sealed before the others start; the root task will ask the kernel which cores
+run); `TSC_ADJUST` and `SPEC_CTRL` are compared when something sets them (Q-11,
+C-H-3); C-H4-10 and C-H4-1, with the test thread on a second core.
+
 ## 11. How it is checked
 
 - `hal` is under the workspace lints (no `unsafe`, no panics, no unchecked arithmetic,

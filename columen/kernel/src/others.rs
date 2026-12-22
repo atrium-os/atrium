@@ -49,6 +49,9 @@ pub enum Left {
     /// The firmware left a register otherwise than on the boot
     /// processor.
     Unlike(Unlike),
+    /// Its memory type ranges were written as the boot processor's
+    /// and are still not those.
+    NotGiven(Unlike),
     /// The floating-point and vector registers could not be turned
     /// on.
     Extended(extended::Refused),
@@ -94,9 +97,13 @@ pub fn arrive<P: Platform>(p: &mut P, expect: &Expect<'_>) -> Result<Arrived, Le
         if !expect.alike.ranges_only(&own) {
             return Err(Left::Unlike(unlike));
         }
-        expect.alike.give(p, |p| p.flush_caches());
+        expect
+            .alike
+            .give(p, |p| p.flush_caches(), |p| p.reload_root());
+        // Once, and not again: ranges that do not take are no
+        // matter of an emulator's reset.
         if let Some(still) = expect.alike.differs(&read(p)?) {
-            return Err(Left::Unlike(still));
+            return Err(Left::NotGiven(still));
         }
         ranges_given = true;
     }

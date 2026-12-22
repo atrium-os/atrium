@@ -2848,7 +2848,7 @@ direct-map addresses of the tables are acceptable while `Ram` cannot reach them
   took in into the loader, the script compares it with `sha256sum` of the kernel
   it built, and the loader says it on the serial port. Planted: the kernel
   changed after the loader was built is refused.
-- **C-H3a-2 (mine, Low, open).** `columen_trap` takes up the serial port without
+- **C-H3a-2 (mine, Low, closed at H4 part 4, §10t).** `columen_trap` takes up the serial port without
   regard to who was writing. Right with one core and interrupts off; at H4 a
   stopping core must take the port's lock or write nothing.
 - **C-H3a-3 (mine, Low, open).** What the boot made (the kernel, the machine)
@@ -3343,6 +3343,26 @@ Review of 2de36fe (no High). Asked for and built:
   controller: in a program it returns unanswered, where a core waits it
   stops the machine, said. Those controllers' entries are masked when
   they are first driven (H5); none was seen under the emulator.
+- **598d00f reviewed (2026-12-22): no High.** On `Likeness::give`: write
+  the top table's register again where global translations were already
+  off (latent); a mismatch after the give is its own leave-out, not a
+  retry; **C-H4-11 (Low)**: a capability above 32 ranges must be refused,
+  not cut short. On leaving out: do not stop the machine; reset the
+  processor (closes C-H4-9) and record it in the boot information;
+  compare `TSC_ADJUST` and `SPEC_CTRL` with the boot core's.
+- **Step H4, part 4, first batch (design §10t).** Built: the stop word
+  and the non-maskable interrupt (**C-H3a-2 closed**: one stop, one
+  report); a left-out processor is reset (**C-H4-9 closed**); the two
+  points on `give`. **C-H4-11: not a fault as built**, `Likeness::read`
+  refuses a count above 32 at the boot core, which then starts no other
+  processor (host test with 33). **C-H4-12 (Low, open, mine):** the boot
+  information is sealed before the other processors start, so it cannot
+  say which were left out; the root task has to ask the kernel which
+  cores run, a call that is not laid out. `TSC_ADJUST` and `SPEC_CTRL`:
+  nothing sets them yet, so there is nothing to compare (Q-11, C-H-3).
+  **C-H4-13 (Low, open, mine):** a core that claims the stop and then
+  hangs before or while it writes leaves the machine halted with no
+  line, or half of one; nothing watches the reporter.
   **C-H4-1** stays open for the same reason. 38 planted faults: 36 found at once, two (a caller that keeps looking with the lock; start tables taken above 4 GiB) after a test was sharpened for each.
 - A fault of the first program stops the machine until faults are messages:
   accepted, the root task is in the critical set.

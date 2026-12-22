@@ -80,3 +80,16 @@ driver breaks two kernel promises while the guard does its job correctly.
 - Not changed: the model and `columen-core`. The exposed mark is a second mark
   beside the device mark, with the same refusals; it goes into the model first, with
   the exhaustive worlds, when this is built.
+
+## 6. The standing reviewer on §7.2a (2026-12-22)
+
+No High, three Mediums, all taken into §7.2a the same day: **N-R1** the kernel must
+never act on data a device can change between two reads, so an exposed frame is
+refused as an IPC buffer and the other places the kernel reads a frame are audited;
+**N-R2** "zeroed at `Retype`" promises nothing while a device can still write, so a
+range is bound to one device function for the machine's life and reissued only after
+the guard has stopped the device; **N-R3** a window must not overlap an interrupt
+controller's message register or any owned device memory. Also: resume must program
+a firewall again before any device leaves reset; where a master's address width is
+below the machine's memory, kernel memory is placed above it; cached mappings are
+for coherent masters only.

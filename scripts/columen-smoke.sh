@@ -19,12 +19,20 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin columen-smoke 88
+gate_begin columen-smoke 93
 
 OVMF_DIR="${OVMF_DIR:-/usr/share/OVMF}"
 QEMU="${COLUMEN_QEMU:-qemu-system-x86_64}"
 command -v "$QEMU" >/dev/null 2>&1 || gate_abort "$QEMU is not installed"
 [ -f "$OVMF_DIR/OVMF_CODE_4M.fd" ] || gate_abort "no firmware at $OVMF_DIR/OVMF_CODE_4M.fd"
+
+# One run at a time: two share the images' build directory and the
+# logs, and each then boots and reads what the other made (it has
+# happened: a boot of the wrong image, reported as a kernel fault).
+LOCK="${COLUMEN_IMAGE_DIR:-${TMPDIR:-/tmp}/columen-image}.smoke-lock"
+mkdir -p "$(dirname "$LOCK")"
+mkdir "$LOCK" 2>/dev/null || gate_abort "another smoke run holds $LOCK (remove it if none runs)"
+trap 'rmdir "$LOCK" 2>/dev/null' EXIT INT TERM
 
 LOADER="$(sh "$ROOT/scripts/columen-image.sh" --smoke)" || gate_abort "the images did not build"
 # What the linker made: no part of the kernel's image may be written
@@ -39,7 +47,7 @@ else
 fi
 
 RUN="$(mktemp -d "${TMPDIR:-/tmp}/columen-smoke.XXXXXX")"
-trap 'rm -rf "$RUN"' EXIT INT TERM
+trap 'rm -rf "$RUN"; rmdir "$LOCK" 2>/dev/null' EXIT INT TERM
 
 CORES=3
 # COLUMEN_SMOKE_CPU names another processor model: with one that lacks
@@ -117,8 +125,8 @@ else
 fi
 # The kernel's own stacks and tables (step H3 a): made for every
 # core the firmware lists, and the boot core goes on on its own.
-check "every core's stacks are mapped, 12 pages each, and the interrupt table" 1 \
-    "$(has "^columen: stacks of $CORES cores mapped with a gap around each, $((CORES * 12 + 1)) pages; segment, task and interrupt tables loaded")"
+check "every core's stacks are mapped, 12 pages each, the interrupt table and the page of the stop's word" 1 \
+    "$(has "^columen: stacks of $CORES cores mapped with a gap around each, $((CORES * 12 + 2)) pages; segment, task and interrupt tables loaded, and the page of the stop's word")"
 check "the boot core went on on its own stack" 1 "$(has "^columen: on the boot core's own stack, below 0xfffffffec0004ff0")"
 # More processors (step H4): the kernel finds the one it boots on in
 # the firmware's list, and says how long a core waits for the lock.
@@ -290,5 +298,19 @@ check "the call that waited for them gave up, and said so" 1 \
 check "every processor had started, and the program ran up to that call" 1 \
     "$( [ "$(has "^columen: $CORES of $CORES processors run; ")" = 1 ] && [ "$(has '^COLUMEN-TEST empty-slot ok$')" = 1 ] \
         && [ "$(has '^COLUMEN-TEST unmap-then-touch ok$')" = 0 ] && echo 1 || echo 0)"
+check "one stop is one report: the cores that were told said nothing" 1 "$(has '^columen: STOP')"
+
+# A started core stops the machine while the boot core is starting
+# the next one. The boot core is sent the interrupt nothing holds
+# back and halts: the core that stopped waits two seconds before it
+# leaves the emulator, and a boot core still running would have
+# started the third processor and left for the first program by then.
+STOPS="$(sh "$ROOT/scripts/columen-image.sh" --smoke-stop)" || gate_abort "the images did not build"
+boot "$STOPS" "$LOG.stop"
+check "a started core that stops the machine: the run ended through the exit port, stopped" 35 "$code"
+check "it said so" 1 "$(has '^columen: STOP a smoke image stops the machine from core 1$')"
+check "and it was the only one to say anything of a stop" 1 "$(has '^columen: STOP')"
+check "the boot core halted where it was: no processor after it, no first program" 0 \
+    "$( [ "$(has '^columen: processor 1 runs, ')" = 1 ] && has 'processors run; \|^columen: processor 2 \|^columen: leaving for the first program\|^columen: idle' || echo missing)"
 echo "serial log: $LOG"
 gate_end

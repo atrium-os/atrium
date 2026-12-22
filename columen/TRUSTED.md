@@ -81,9 +81,9 @@ these crates an unsafe block without a `SAFETY:` comment, or one that does two u
 things, does not build (`clippy::undocumented_unsafe_blocks`,
 `multiple_unsafe_ops_per_block`).
 
-**Unsafe in `columen/arch-x86_64`: 73** lines.
+**Unsafe in `columen/arch-x86_64`: 76** lines.
 **Unsafe in `columen/image/boot-x86_64`: 23** lines.
-**Unsafe in `columen/image/kernel-x86_64`: 14** lines.
+**Unsafe in `columen/image/kernel-x86_64`: 15** lines.
 **Unsafe in `columen/image/root-x86_64`: 11** lines (6 of them only in the test program).
 
 Of the architecture crate's, eight came with more processors (step H4; two of them are `Io::halt`, for a core that stops where it has only the ports, and `Io::read_word`, which reads the power management timer's count): `lock.rs`
@@ -96,6 +96,8 @@ The kernel's image uses `keep` twice, for what the cores share and for the boot
 core's own state, in pages the boot took for exactly that
 (`Platform::state`, `Facts::shared`, `Facts::locals`). Trusted there: that the image
 asks for no page twice.
+
+Three came with stopping several cores: `stopping()` makes a shared reference to the page the boot maps at a fixed address for the stop's word (all atomics; trusted there: that it is called only with the kernel's own tables loaded, which the image keeps by calling it only on a core's own stack; the image has one unsafe line for that), and `Io::stop(id)` writes the interrupt controller's command register with the one command that sends another processor the interrupt nothing holds back. It can send no other command. Trusted there: that only cores whose interrupt table is loaded are named, which `columen_hal::stopping` keeps (a core is told only after it said it runs) and the image's order of saying so.
 
 Eleven more of the architecture crate's came with the start of the other processors
 (`start.rs`, and one each in `lib.rs` and `entry.rs`): the code a started processor
