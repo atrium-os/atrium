@@ -139,7 +139,11 @@ still embeds the Navigator's `doc-viewer`; that is unchanged.
   is now measured inside the box of everything that isn't that tone.
 - Third run (main 3427a3295): 18 of 20. The Back key draws its icon. Notes'
   and Contacts' list sidebars were the window tone (their root fill, now
-  canvas, with a host test each); a fourth run checks them.
+  canvas, with a host test each).
+- Fourth run (main 31efc5bb5): 20 of 20. Evidence on the Ubuntu box in
+  `~/atrium-vm/evidence/apps-display-2026-12-23-run4/`. `IMAGE_IS_DEFAULT`
+  stays false until the second half (opening from Files through
+  portcullisd and the jailed decoder) passes.
 - No Fabrica recipe yet (`recipes/org.atrium.image/`): it pins a commit, so
   it follows the push.
 
