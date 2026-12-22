@@ -360,3 +360,38 @@ reach Subject) gives Mail a recipient "jo". For a value that isn't a
 valid address (Email) or number (Phone), send `Left` and keep the text
 in the slot instead of committing it. Then a value reaches the parent
 only when it is a real address the person meant to enter.
+
+## C3c Lows recheck, C3d Mail's picker (`b799866c9`, `2efccd94f`)
+
+C3c-L2 is fixed. `declares_role` ignores `PINNED_ROLES`, and a limen
+test keeps that list equal to the catalogue (the portcullisd closure is
+a VM or FreeBSD-host check). C3c-L3 is fixed: only `plausible` hand-typed
+values commit, and anything else on Tab sends `Left` and keeps the
+text. C3c-L1 is on the VM list.
+
+C3d is right. The picker is requested and `Pick` is sent in the same
+pass as the press, so limend can spend it. `people_picked` takes emails
+only, each through `write::address`. `add_people` replaces only the
+half-typed tail, removes duplicate addresses, and `format_list` quotes a
+name containing `, ; < > "` (dropping `"`), so a contact named
+`Evil, <x@y>` can't add a second recipient when the field is parsed
+again. A one-shot answer, Detached, or ChildLost ends the pick. The
+compose tests pass. No findings.
+
+**Your C3e question: Mail keeps the committed chips, and the slot holds
+only what is being typed.** That's the right split, and it doesn't leak.
+Mail already knows every committed value. Three conditions:
+- **C3e-1. Candidates go one way.** Mail sends its history once, in a
+  fixed order (frequency or recency), at most 200. Never add a
+  slot→parent "candidates for this prefix" request, because that hands
+  the prefix to Mail. If 200 isn't enough later, have Mail send more
+  (bounded), still with no prefix.
+- **C3e-2. Edge messages carry no text and fire only on an empty slot.**
+  Backspace at the start (delete the last chip) and Left-arrow at the
+  start (go into the chips) are things the slot reports. Send them only
+  when the slot's text is *empty*, as bare events like `Left`, so they
+  can't show whether anything is being typed.
+- **C3e-3. Editing a chip.** Clicking a chip to edit it can move that
+  value *into* the slot, since Mail already has it. The edited result
+  comes back only as a new `Chosen`. Mail's old completion popup on the
+  To field must be removed, not left running beside the slot.
