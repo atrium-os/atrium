@@ -836,6 +836,164 @@ step was run on before the errata table of Q-13 exists.
 | Q-21 | Some older U-Boot PSCI passes the wrong context to the started processor, so FreeBSD checks the processor's own `MPIDR` against what it expected and searches for the right one. | Every processor finds its own number from its own identifier (H4-3) and never from what it was passed: the same rule as on x86, and the reason it is a rule. |
 | Q-22 | `CPU_ON` may answer "already on" for a processor the firmware left running. | Treated as not started by us: left out, said. |
 
+## 5e. Step H5: the IOMMU (design note, before code, 2026-12-22)
+
+What exists: `columen_hal::amdvi` (device table entries, commands, the wait's
+serial), `acpi` (IVRS units, covered ranges, aliases,
+`every_function_is_behind_an_iommu`), `Machine::start_iommu`, the four `Hardware`
+methods for a device's translations, and in the core `IommuControl.MakeDomain`
+and a domain's tables and mappings by the same calls as an address space's. The
+image boots with `units: &[]`: no IOMMU is touched, and the boot line says so.
+What does not exist: any code that reads configuration space, device memory for
+the root task, `DmaDomain.Attach` and `Detach` in the model or the core, and a
+device to test with.
+
+**H5-1. The order at boot.** After the firmware's tables are read and before the
+first cell is built, on the boot core, with no other processor started:
+
+1. every IOMMU of the IVRS is found, its registers mapped uncached in the kernel's
+   half (the window's flags, C-H2-6a), and its own configuration function noted;
+2. if its control register says it is on (firmware that keeps DMA protection until
+   hand-over), it is turned off first: the table base must not change under a
+   running unit. Said on the serial line either way;
+3. the tables are taken from free memory before the blocks for the root task are
+   made: 2 MiB of device table for each unit (65 536 entries of 32 bytes), one
+   page of command buffer, one page of event log, one word for the wait's serial.
+   They are in the kernel's own list (`Why::Iommu`) and in no untyped memory;
+4. every entry is written blocked (valid, translation valid, no table, no read, no
+   write; interrupt table valid with length zero, so no device interrupts), then
+   base registers, then the control register, read back (`start_iommu` as built);
+5. one `COMPLETION_WAIT` is queued and awaited with the bound of a lock wait. A
+   unit that does not answer stops the boot: every later wait would hang.
+6. coverage: configuration space is walked through the MCFG's regions, and
+   `every_function_is_behind_an_iommu` is run on what is really there. A function
+   no unit covers, or a unit the table left out, stops the boot (C-H1-2).
+
+A machine with no IVRS at all does not boot an ordinary image. A smoke image
+waives it, as it waives other features of the emulator, and says so; the smoke
+run that tests H5 adds the emulator's unit and does not waive.
+
+**H5-2. Before the IOMMU is on** (the review's "pre-IOMMU window"). From the
+moment the firmware lets go until step 4, a device with bus mastering on writes
+where it likes. Three things, in order of strength:
+
+- the loader, as its last act before it leaves boot services and again right
+  after, clears bus-master enable in the command register of every function it
+  finds through the MCFG, bridges included (a bridge with it clear forwards
+  nothing upstream). It reads each back and says how many it cleared;
+- the kernel does the same walk again in step 6 and refuses a function whose
+  enable is set;
+- what stays trusted and goes into the trusted-base table: a device that ignores
+  its enable bit, for the time between hand-over and step 4, on firmware that
+  hands over with the IOMMU off. Where the firmware hands over with it on, step
+  2 shortens the window to the instructions between off and on; a later step can
+  keep the firmware's unit on and switch tables with the entries invalidated
+  one by one, which is not built here.
+
+**H5-3. Coverage and aliases.** A request arrives with the number of the alias,
+not of the function, where the table says so (a conventional bridge, a quirked
+device). All 65 536 entries block, so an alias blocks by default. `Attach` works
+on a group: the function, its alias, and every other function with that alias.
+The group is computed by the kernel from the IVRS at boot, it is not the
+caller's to say. Functions below a switch without access control services can
+reach each other without passing the unit: version 1 reports such a switch at
+boot and treats everything below it as one group.
+
+**H5-4. The entry's bits, as tested** (C-H-4, Q3). The encoder has no parameter
+for the I/O TLB enable, system management, suppress, or pass-through bits; a
+host test asserts them clear for every entry it can make (built). What H5 adds
+is the same seen on a unit: the test device is told to read and to write memory
+while its entry blocks, and both are refused, with an event in the log for each
+that names the device and the address. Then with a domain attached and a frame
+mapped read-only: the read works, the write is refused and logged. The bit
+positions were taken from other kernels' sources when H1 was written; before
+code they are compared with AMD's IOMMU specification (48882), table by table,
+and the comparison goes into the as-built section.
+
+**H5-5. The wait's serial** (C-K5a-6). As built on the host: `device_wait(serial)`
+queues a `COMPLETION_WAIT` that stores the serial in the kernel's word;
+`Machine::answered` reads the word of every unit and gives the oldest; the core
+that waits passes it to `iommu_answered`. New: the store address must be one the
+unit accepts (below its physical limit, aligned to 8), checked when the word is
+taken; and the first wait of step 5 proves the path before anything depends on
+it. The command buffer has 256 entries: a call queues at most as many commands
+as fit between two waits, and a full buffer is waited on, bounded, not written
+over (to state as a number in the as-built section).
+
+**H5-6. `device_forget` with nothing to forget** (C-H1 part 2, Q4). A domain that
+no group is attached to has no translations in any unit: the method queues
+nothing and the record's wait for the IOMMU is answered at once, by the rule
+`answered` already has for a machine with no unit. With a group attached, the
+command goes to the units that stand before that group only.
+
+**H5-7. `Attach` and `Detach`** (C5-3), first in the model, then the core in
+lockstep, then the ABI's argument rows (they are `not_yet`).
+
+- `DmaDomain.Attach(device)` needs the write right on the domain and a
+  capability that names the device: a new object kind, `Device`, made by the
+  kernel at boot for each group and given to the root task, never made from
+  memory (the pattern of IrqControl, C14-1). It holds the group's numbers.
+- A group is attached to one domain at most. Attaching writes the entries of the
+  whole group (table root, levels, domain number), then invalidates each, then
+  waits. `Detach`, deleting the domain, and deleting or revoking the Device
+  capability's last copy write the blocking entry back, invalidate, and wait
+  before the domain's tables or frames can be reused (C-K5-1): a removal with a
+  record, like an unmap.
+- The domain number in the entry is the kernel's, 16 bits, taken at attach and
+  given back only when the unit has answered the detach (the rule for tags).
+- Device memory is never mapped into a domain in version 1 (CS30).
+- Frames a domain maps with write count against sealing and execution through
+  the count the core already has (`dma_writers`).
+
+**H5-8. Device memory and configuration space for the root task.** The kernel
+reads each function's BARs at boot (sizing by writing ones, with memory decode
+off and restored), makes one device untyped object per memory BAR, and lists
+them in the boot information with bus, device, function and BAR number. Not
+listed, and in no object: the BARs and configuration pages of every IOMMU
+function, the local and I/O interrupt controllers' pages, the HPET, and
+anything inside `WINDOW_NEVER`. Configuration space goes to the root task as
+device memory of its own, without those pages (C-H-4). A BAR above what the
+direct map covers, or one that overlaps another or memory, is left out and said.
+
+**H5-9. Interrupt remapping.** In this step: every entry has an interrupt table
+that is valid and empty, the unit's remapping is on, and so no device
+interrupts, MSI or pin. `IrqControl`, handler objects and notifications are a
+later step of the core with a model; the note for it says only what H5 must not
+foreclose: the remapping table of a group is the kernel's memory, one entry per
+handler object, written only by the kernel; in x2APIC mode a unit needs the
+extended destination feature for a 32-bit destination, which boot checks and
+reports now, so that a machine without it is known before that step.
+
+**H5-10. The unit's own log.** The event log is read by polling: at boot after
+each step, and in a test image when the program asks (a test trap that prints
+and clears it). A fault of the unit's own (a hardware error, an illegal entry it
+read) is a stop. A device's refused access is a line in a test image and counted
+otherwise; who hears of it later (the driver's supervisor) is not this step.
+
+**H5-11. The test.** QEMU's `amd-iommu` and its `edu` test device, which copies
+between an address it is given and its own buffer. The test program maps the
+device's registers from its device untyped object, makes a domain, and walks
+the cases of H5-4, plus: unmap, and the device's next access is refused once
+the call has returned (the wait is real); detach, and everything is refused
+again; a second domain cannot take the attached group. The smoke run gains a
+boot with the unit and these lines, and a boot of an ordinary-rule image with no
+unit that must stop. Then the R9700 box under KVM with an emulated unit, and
+Vaahana, where the unit's model has to be found or written (we own it); a real
+unit only when Columen boots on the box itself, which no step schedules yet.
+
+**H5-12. Not in this step.** VT-d. Guest translation, PASIDs, page requests.
+ATS, which stays off. Interrupt delivery. Suspend and resume of a unit. Hot
+plug: a function that appears after boot has a blocking entry and no object.
+
+**Questions for the review.** (1) Is a `Device` object per group the right
+carrier for `Attach`, or should `IommuControl` attach by number, with the root
+task trusted for which number? (2) Turning a firmware-enabled unit off before
+turning it on with our tables: accept the short window, or build the in-place
+switch now? (3) Clearing bus-master enable on bridges in the loader: any
+firmware known to hang its own exit path on that? (4) One group for everything
+below a switch without access control services: too coarse for the box's
+slots? (5) Is polling the event log enough until notifications exist?
+
 ## 6. The lock, and serving records
 
 - One ticket lock, a word in boot memory (kernel spec §5.4: fair, one lock, measured
