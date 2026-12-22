@@ -39495,8 +39495,9 @@ tessera_bk_run(struct tessera_bk_job *j)
 		if (cgen > j->dst->bk_recv[j->recv].until_gen)
 			j->dst->bk_recv[j->recv].until_gen = cgen;
 		mtx_unlock(&j->dst->flush_mtx);
-		printf("tessera_fs: backup version %s recorded (%ju blobs "
-		    "copied)\n", name, (uintmax_t)j->blobs);
+		/* The name has no NUL (it is name_len bytes). */
+		printf("tessera_fs: backup version %.*s recorded (%ju blobs "
+		    "copied)\n", (int)sizeof(name), name, (uintmax_t)j->blobs);
 	}
 	return (rc);
 }

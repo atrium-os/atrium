@@ -660,3 +660,8 @@ another jail; GC with two versions as 12.4.
   that names a manifest. A special may now name an INLINE manifest only if
   its body is empty (`W_SPECIAL`, checked on revisits too). Restores still
   drop specials.
+- B1 VM-checked: `ARCH=amd64 scripts/backup-vm-check.sh` passed 19 of 19
+  on the Ubuntu box (amd64 KVM, 2026-12-22, cd2abe171), on ATRIUM-NODEBUG
+  and once on the ATRIUM (WITNESS) kernel, with no lock order reversals and
+  no panics. That run also found that the "version recorded" log line
+  printed past the end of the unterminated name, which is now fixed.

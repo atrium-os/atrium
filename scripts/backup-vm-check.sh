@@ -447,7 +447,7 @@ try:
 
         b64s = base64.b64encode(STAGE_SH.encode()).decode()
         out = send_cmd(proc, reader, f"printf '%s' '{b64s}' | b64decode -r > /var/tmp/stage_bk.sh && sh /var/tmp/stage_bk.sh", "STG", 120)
-        add_row("stage_kernel", 0 if "STAGE_OK" in out else 1, "staged ATRIUM-NODEBUG + this tree's tessera_fs.ko")
+        add_row("stage_kernel", 0 if "STAGE_OK" in out else 1, f"staged kernel from {KERNEL_BIN.parent.name} + {TESSERA_KO.name}")
 
         p_reb = reader.pos()
         proc.stdin.write(b"reboot\r")
