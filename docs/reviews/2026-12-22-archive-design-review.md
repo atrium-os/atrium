@@ -130,3 +130,52 @@ and Files will show it reversed. Replace bidi controls in written names
 
 Dropping `.` parts instead of refusing them is fine. `a/./b` and `a/b`
 then collide, and the dedupe rule (AR-L3) handles that.
+
+## A0 recheck and A1 the extractor (`0e3c2d37e`)
+
+A0-L1 to L4 are fixed: one budget per session, a last-resort zip open,
+the bounded `tarwalk.rs` (extension headers at most 64 KiB, data only
+streamed or skipped, tar now only a dev-dependency), `%XX` names, and
+bidi written as `_`. Tests pass: decoder 8+12, app 2+6. No Medium.
+
+**Your questions.**
+- *Placeholder then rename.* This is sound against the hazards that
+  matter. Both names are `O_EXCL|O_NOFOLLOW`, `renameat` replaces only
+  our own placeholder, and failures remove both. The crash case leaves
+  an empty file under the real name, which is exactly the "looks whole"
+  problem from AR-M1, now only on a crash. **A1-L1:** prefer
+  `linkat(part → name)`. It fails with `EEXIST`, so it reserves and
+  publishes in one step: try the next number, then `unlinkat(part)`.
+  After that, a crash leaves only the hidden part file. Keep the
+  placeholder as the fallback where the file system refuses hard links
+  (check Tessera).
+- *The cached dir fd* is fine. It names the inode we made and walked to
+  with `O_NOFOLLOW`, so if the person's workspace renames or swaps a
+  folder mid-job, writes still land in the folder we made and never
+  follow a link. The cache is keyed by made parts, and those are unique.
+- *Bidi as `_`* is right. **A1-L2:** also replace U+2028 and U+2029
+  (line and paragraph separators). They aren't `Cc`, so `parts` lets them
+  through, and Files would draw such a name on two lines. Leave
+  ZWJ/ZWNJ alone, since emoji and Indic scripts need them.
+
+**tarwalk.**
+- **A1-L3.** Data is kept only for kinds `0`, NUL, `7` and `S`.
+  Anything else gets `left = 0`, so a member of an unknown kind with
+  data (GNU `D` dumpdir in incremental archives, `N`, vendor types) is
+  followed by its data being parsed as a header. The checksum then
+  fails, the archive reads as "damaged", and the rest of the archive is
+  lost. Skip `size` bytes for every kind except `1`, `2`, `3`, `4`, `5`
+  and `6` (POSIX says unknown types are read as regular files). List
+  those members as `Other`.
+- **A1-L4.** GNU sparse (`S`) is stored as data. The stored bytes are
+  the sparse map plus the pieces, not the file, so writing them gives a
+  wrong file that still passes the size check. pax-format sparse
+  (`GNU.sparse.*` keys, `GNUSparseFile.0/` names) does the same through
+  `0`. Until sparse is supported, list both as `Other` ("sparse files
+  aren't supported yet").
+
+**Extractor, small.**
+- **A1-L5.** A `pick` index past the list is `continue`d silently.
+  Count it as skipped ("no such item"), or refuse the job.
+- Picking a folder entry makes only the folder. The window has to turn
+  a folder pick into its entries (A2), so note that in §4.
