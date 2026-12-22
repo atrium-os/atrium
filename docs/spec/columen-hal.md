@@ -1031,6 +1031,11 @@ Keeping the bridges' pages of configuration space from the root task is for
 version 2 (it needs them for bus-master enable on the way and for hot plug).
 And at boot: every root bus that is inferred must be covered by the IVRS, as
 every function already must.
+Until the specification is read for whether an entry without translation
+refuses a request that says it is translated: `Attach` refuses a group that
+holds a function on a root bus (an endpoint integrated in the root complex,
+with no port above it to refuse such requests) that says it can translate
+for itself (the ATS capability). Below a port the port refuses them.
 
 **As built so far** (hardware layer only, nothing of it is used by the boot
 yet; host tests, no run under KVM is due until the boot uses it):

@@ -3502,6 +3502,11 @@ Review of 2de36fe (no High). Asked for and built:
   refuses what differs from boot; every inferred root bus covered by
   the IVRS. Not confirmed: whether a device table entry without
   translation refuses translated requests by itself.
+- **The review of 0cc33a5 (closed), owed:** a host test that every
+  fixed line of the kernel fits the 160 bytes that are kept, and a
+  mark on a piece that continues a longer line; `Attach` refuses a
+  group with a root-bus function that has the ATS capability until
+  the specification is read (in the note, H5-14).
 - **C-H5-1 (Low, mine, open):** `pci::groups` takes a bus that no
   bridge leads to for a root bus (it cannot tell several host
   bridges from a bridge whose bus numbers are broken without the
