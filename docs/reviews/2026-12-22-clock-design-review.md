@@ -238,3 +238,59 @@ No new Medium. Lows:
   `Book::snooze` should be used only for the ordinary-post fallback.
   K3-L2 (Poster from the registry, POST_MAX before decode, answers only
   to the posting connection) still applies.
+
+## K3 wiring (`52f0ff374`)
+
+r-L1 and r-L2 are fixed. K3-L2 is covered: the Poster comes from the
+registry, POST_MAX is checked before decode, answers go only to the
+posting connection's channel, and the second-connection test passes.
+Suites pass: praeco (incl. alarm_wire 5), forum-shelf, atrium-clock and
+portcullis-jail.
+
+**K3w-M1. Anyone who can reach the alarm socket can fill it, and the
+Stop press then can't get in.** `ALARM_CONNECTIONS = 256` is shared by
+all, there is no limit per uid, and nothing times out a connection that
+never sends. One app holding `alarms` can open 256 idle connections.
+After that, Clock's posts are refused, the shelf's `ALARM_LISTEN`
+reconnect is refused (no cards), and `answer_alarm`, which opens a *new
+connection for each press*, is refused, so a sounding alarm can't be
+stopped. Fix:
+- a cap per uid for posters (PENDING + SNOOZED + 2);
+- a few slots kept for the shelf uids that posters can't use;
+- a first-message timeout of about 5 s on poster connections;
+- have the shelf send ALARM_ACT on its long-lived listen connection
+  instead of opening a new connection for each press.
+Test: one uid opens the cap, its next connection is refused, and the
+shelf still connects.
+
+**K3w-M2. An alarm from a persona not in front sounds with no card.**
+`on_seat` checks only the owner. forum-shelf draws only "its own person
+and persona". Once the Lyra sound is wired, Persona B's Clock alarm
+will sound (and take its turns) while A is in front, with no card to
+stop it. The locked seat has the same problem until the lock surface
+draws alarms. Rule: Praeco sounds an alarm only when a surface that can
+show it is up. Either the shelf draws another persona's alarm as "Alarm
+06:30 · Work" with no label (crossing nothing but the persona's name,
+which the bar already shows), or the desk holds it as missed. Do the
+same for locked seats until the lock surface lands.
+
+**(a) The socket at 0666 and the registry as the only gate.** Check the
+grant as well: `poster()` should return `None` unless the registry
+entry's app has `alarms` granted (the installed manifest hash plus the
+policy, as `background_allowed` does). Then a person-run process that
+somehow reaches the path (a console of an app holding alarms, a
+future non-jail path) can't post on the strength of its uid alone. A
+console of Clock gets the same bounds as the app either way.
+
+**(b) 256 connections with a thread each** is fine once K3w-M1's
+per-uid cap is in.
+
+**(c) Timers as alarms** (id | 0x8000_0000, 1-min snooze) are fine. But
+16 timers can exceed `PENDING`/`PER_HOUR`, and then a timer is refused,
+which Clock shows only as *missed*. For a timer refused with
+`RATE_LIMITED`, post an urgent ordinary notice ("Timer done"), not a
+missed one (Low).
+
+**K3w-L1.** `ALARM_CARDS` sends every owner's labels to every shelf uid,
+and forum-shelf filters on its side. Filter by the seat's owner in
+Praeco, so a label never leaves Praeco for a shelf that won't draw it.
