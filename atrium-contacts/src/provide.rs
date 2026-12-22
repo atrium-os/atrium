@@ -210,6 +210,23 @@ pub enum Press {
     Pick(usize),
 }
 
+/// Whether text typed by hand can be committed as a value of `kind`: an
+/// address with one `@` and a dot after it, or a number of 3 to 20 digits
+/// in phone punctuation. Anything else stays in the field (C3c-L3).
+pub fn plausible(kind: Kind, t: &str) -> bool {
+    match kind {
+        Kind::Email => match t.split_once('@') {
+            Some((local, domain)) => !local.is_empty() && !domain.contains('@') && !t.contains(char::is_whitespace)
+                && domain.split('.').count() >= 2 && domain.split('.').all(|p| !p.is_empty()),
+            None => false,
+        },
+        Kind::Phone => {
+            let digits = t.chars().filter(char::is_ascii_digit).count();
+            (3..=20).contains(&digits) && t.chars().all(|c| c.is_ascii_digit() || " +-().".contains(c))
+        }
+    }
+}
+
 fn starts(hay: &str, needle: &str) -> bool {
     let n = needle.to_lowercase();
     !n.is_empty() && (hay.to_lowercase().starts_with(&n) || hay.split_whitespace().any(|w| w.to_lowercase().starts_with(&n)))
@@ -284,14 +301,17 @@ impl FieldModel {
                     return self.commit(s);
                 }
                 let t = self.typed.trim().to_string();
-                if t.is_empty() { return Vec::new() }
+                if !plausible(self.kind, &t) { return Vec::new() }
                 self.commit(Suggestion { name: String::new(), value: t })
             }
             Press::Tab { back } => {
-                if !back && (!self.suggestions.is_empty() || !self.typed.trim().is_empty()) {
-                    return self.press(Press::Commit);
+                // A suggestion or a whole value goes in; half-typed text
+                // stays here (it is no recipient) and focus moves on.
+                let mut out = if back { Vec::new() } else { self.press(Press::Commit) };
+                if out.is_empty() {
+                    out.push(Effect::Emit(ToParent::Left { back }));
                 }
-                vec![Effect::Emit(ToParent::Left { back })]
+                out
             }
         }
     }
@@ -404,6 +424,13 @@ mod tests {
         assert_eq!(typed(&mut f, "x@y.org,"), vec![Effect::Emit(ToParent::Chosen { name: String::new(), value: "x@y.org".into() })]);
         // Tab: commits when there is text, else leaves.
         assert_eq!(f.press(Press::Tab { back: false }), vec![Effect::Emit(ToParent::Left { back: false })]);
+        // Half-typed text is no recipient: Tab leaves and keeps it here;
+        // Enter and a comma keep it too.
+        assert_eq!(typed(&mut f, "jo"), vec![]);
+        assert_eq!(f.press(Press::Tab { back: false }), vec![Effect::Emit(ToParent::Left { back: false })]);
+        assert!(f.press(Press::Commit).is_empty() && typed(&mut f, ",").is_empty());
+        assert_eq!(f.typed, "jo");
+        f.parent(ToChild::Clear);
         assert_eq!(f.press(Press::Tab { back: true }), vec![Effect::Emit(ToParent::Left { back: true })]);
         // Every message a field makes is one limend lets through.
         let asked = ToChild::Field { kind: Kind::Email, placeholder: String::new() };
@@ -412,6 +439,14 @@ mod tests {
             let Effect::Emit(m) = e else { panic!() };
             assert!(m.fits(&asked));
         }
+    }
+
+    #[test]
+    fn only_a_whole_value_typed_by_hand_is_committed() {
+        for ok in ["a@b.org", "ada.lovelace@example.co.uk"] { assert!(plausible(Kind::Email, ok), "{ok}") }
+        for no in ["jo", "a@b", "@b.org", "a@@b.org", "a b@c.org", "a@b..org", "a@.org"] { assert!(!plausible(Kind::Email, no), "{no}") }
+        for ok in ["+44 20 7946 0000", "(555) 010-1234", "112"] { assert!(plausible(Kind::Phone, ok), "{ok}") }
+        for no in ["12", "call me", "+1 555 0100 ext 2"] { assert!(!plausible(Kind::Phone, no), "{no}") }
     }
 
     #[test]

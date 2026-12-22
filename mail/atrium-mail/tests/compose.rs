@@ -620,3 +620,48 @@ fn the_palette_in_a_compose_window() {
     assert!(k.key(&press(Key::Enter), None));
     assert_eq!(k.done(), Some(Done::Discarded));
 }
+
+#[test]
+fn people_from_contacts_go_into_the_field_they_were_chosen_for() {
+    use limen::contacts::{Field, Person, ToParent, Value};
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Rc::new(Engine::new(Store::open(dir.path()).unwrap(), Parser { program: "/nonexistent".into() }));
+    let account = engine.store.add_account("priya@example.org").unwrap();
+    engine.store.set_identities(account, &[Identity { name: "Priya Raman".into(), addr: "priya@example.org".into(), signature: String::new() }]).unwrap();
+    let dirty = Arc::new(AtomicBool::new(true));
+    let view = MailView::new(engine.clone(), dirty.clone(), (1280.0, 800.0), move || NOW);
+    let mail = view.mail.clone();
+    let mut main = App::new_with_flag(view, dirty);
+    main.tick();
+    assert!(mail.key(&typed("c"), None));
+    let (c, _) = mail.take_composes().remove(0);
+    let dirty = Arc::new(AtomicBool::new(true));
+    let k = Composer::new(engine.clone(), c, None, dirty.clone(), move || NOW);
+    let mut app = App::new_with_flag(ComposeView::new(k.clone(), (760.0, 640.0)), dirty);
+    app.tick();
+
+    // The button asks once, for its field; the ask is for emails only.
+    k.ask_people(1);
+    assert_eq!(k.take_people_ask(), Some(1));
+    assert_eq!(k.take_people_ask(), None);
+    assert!(matches!(atrium_mail::compose::people_ask(1), limen::contacts::ToChild::Pick { fields, multiple: true, title } if fields == [Field::Email] && title == "Add people to Cc"));
+
+    // The answer: each email, a phone left out, a non-address left out.
+    let v = |field, value: &str| Value { field, label: String::new(), value: value.into() };
+    let picked = ToParent::Picked { people: vec![
+        Person { name: "Ada Lovelace".into(), values: vec![v(Field::Email, "ada@example.org"), v(Field::Phone, "+44 20")] },
+        Person { name: "Grace Hopper".into(), values: vec![v(Field::Email, "grace@navy.mil"), v(Field::Email, "not an address")] },
+    ] }.encode();
+    let people = atrium_mail::compose::people_picked(&picked);
+    assert_eq!(people, vec![("Ada Lovelace".into(), "ada@example.org".into()), ("Grace Hopper".into(), "grace@navy.mil".into())]);
+    assert!(atrium_mail::compose::people_picked(&ToParent::Cancelled.encode()).is_empty());
+
+    // Into Cc, after what is there, in place of a half-typed address,
+    // each once.
+    k.cc.set(TextEdit::new("arun@acme.example, gr"));
+    k.add_people(1, &people);
+    k.add_people(1, &people);
+    let cc: Vec<String> = k.draft().cc.iter().map(|m| m.addr.clone()).collect();
+    assert_eq!(cc, ["arun@acme.example", "ada@example.org", "grace@navy.mil"]);
+    assert!(k.draft().to.is_empty(), "To untouched");
+}

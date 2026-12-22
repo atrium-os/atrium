@@ -290,6 +290,8 @@ struct ComposeWin {
     quote_failed: bool,
     /// The system picker, while files are attached.
     attach: Option<limen::proto::EmbedId>,
+    /// Contacts' picker, and the recipient field it fills.
+    people: Option<(limen::proto::EmbedId, usize)>,
 }
 
 /// Open a compose window for `c` (`draft`: the stored draft it continues).
@@ -309,7 +311,7 @@ fn compose_window(engine: &Rc<Engine>, embeds: Option<&Rc<std::cell::RefCell<per
     }
     let view = ComposeView::new(k.clone(), (win.width, win.height));
     let size = view.size.clone();
-    Ok(ComposeWin { raise_after_paint: None, win, app: App::new_with_flag(view, dirty), c: k, size, quote: None, quote_failed: false, attach: None })
+    Ok(ComposeWin { raise_after_paint: None, win, app: App::new_with_flag(view, dirty), c: k, size, quote: None, quote_failed: false, attach: None, people: None })
 }
 
 /// The settings window and Arca's password field in it.
@@ -711,6 +713,25 @@ fn main() {
                     _ => cw.c.ui.set(atrium_mail::compose::ComposeUi { error: Some("Attaching needs the system picker, which isn't running".into()), ..cw.c.ui.get_cloned() }),
                 }
             }
+            // Contacts beside a recipient field: Contacts' picker over the
+            // window, on the press just made (limend spends it).
+            if let Some(field) = cw.c.take_people_ask() {
+                if cw.people.is_none() && cw.attach.is_none() {
+                    match (&embeds, cw.win.embed_token()) {
+                        (Some(e), Some(token)) => {
+                            let asked = e.borrow_mut().request("contact-picker", token, atrium_mail::compose::PEOPLE_SLOT);
+                            match asked.and_then(|id| e.borrow_mut().send(id, atrium_mail::compose::people_ask(field).encode()).map(|_| id)) {
+                                Ok(id) => {
+                                    cw.people = Some((id, field));
+                                    cw.c.set_picking_people(true);
+                                }
+                                Err(err) => cw.c.ui.set(atrium_mail::compose::ComposeUi { error: Some(format!("Contacts didn't open: {err:?}")), ..cw.c.ui.get_cloned() }),
+                            }
+                        }
+                        _ => cw.c.ui.set(atrium_mail::compose::ComposeUi { error: Some("Choosing people needs Contacts, which isn't reachable".into()), ..cw.c.ui.get_cloned() }),
+                    }
+                }
+            }
             // The original under a reply, in a jailed doc-viewer.
             if let Some(embeds) = &embeds {
                 let original = cw.c.original.borrow().clone();
@@ -737,6 +758,9 @@ fn main() {
                         let _ = embeds.borrow_mut().detach_embed(e);
                     }
                     if let Some(e) = cw.attach.take() {
+                        let _ = embeds.borrow_mut().detach_embed(e);
+                    }
+                    if let Some((e, _)) = cw.people.take() {
                         let _ = embeds.borrow_mut().detach_embed(e);
                     }
                 }
@@ -1222,6 +1246,22 @@ fn main() {
                                 cw.attach = None;
                                 cw.c.set_attaching(false);
                             }
+                        }
+                    }
+                    // Contacts' picker answers once: the people, or Cancelled.
+                    Ok(Some(limen::proto::ParentEvent::Message { embed, bytes })) if composes.iter().any(|c| c.people.is_some_and(|p| p.0 == embed)) => {
+                        let _ = embeds.borrow_mut().detach_embed(embed);
+                        if let Some(cw) = composes.iter_mut().find(|c| c.people.is_some_and(|p| p.0 == embed)) {
+                            if let Some((_, field)) = cw.people.take() {
+                                cw.c.add_people(field, &atrium_mail::compose::people_picked(&bytes));
+                            }
+                            cw.c.set_picking_people(false);
+                        }
+                    }
+                    Ok(Some(limen::proto::ParentEvent::ChildLost { embed } | limen::proto::ParentEvent::Detached { embed })) if composes.iter().any(|c| c.people.is_some_and(|p| p.0 == embed)) => {
+                        if let Some(cw) = composes.iter_mut().find(|c| c.people.is_some_and(|p| p.0 == embed)) {
+                            cw.people = None;
+                            cw.c.set_picking_people(false);
                         }
                     }
                     Ok(Some(limen::proto::ParentEvent::ChildLost { embed })) if composes.iter().any(|c| c.attach == Some(embed)) => {

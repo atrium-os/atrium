@@ -7,7 +7,7 @@
 > (§12) and C2 (§13) built, not yet run in a VM; C3 planned (§14) and
 > reviewed; C3a (Limen roles and wire) and C3b (portcullisd launch, read-only
 > Album socket) and C3c (the provider program)
-> built; C3d (Mail and Calendar) next.
+> built; C3d Mail's picker built; Mail's To/Cc/Bcc on the field (C3e) next.
 > Item 10 of the everyday-apps list (image-viewer.md §8). Closes Mail's
 > open D8 for contacts (mail.md §14.2, §17 D8); Calendar's CalDAV stays
 > its own (calendar.md §6).
@@ -449,3 +449,24 @@ Implementing a pinned role never makes an app a provider limend may start
 with its whole manifest: portcullisd's `ExecInstance` rule for a role
 provider now counts only roles outside `portcullis_ipc::PINNED_ROLES` (a
 limen test keeps that list equal to the catalogue's pinned roles).
+
+**Review C3c taken in** (4b7752d19, no High or Medium). C3c-L3: text typed
+by hand is committed only when it is a whole value (`provide::plausible`:
+an address with one `@` and a dotted domain, or 3 to 20 digits in phone
+punctuation); otherwise Tab sends `Left` and the text stays in the slot, and
+Enter or a comma do nothing. C3c-L2: done in b799866c9. C3c-L1 is frescod's
+and goes to the VM run: a parent logging every event while the person types
+in its slot must log nothing (no frame callback, damage or slot notice).
+
+**C3d as built.** Mail's compose window has a Contacts button at the end of
+To, Cc and Bcc. A press opens `contact-picker` over the window
+(`Pick { fields: [Email], multiple: true, title: "Add people to Cc" }`, the
+press spent by limend); the answer's emails that Mail would send to
+(`mail_compose::write::address`) go into that field after what is there, in
+place of a half-typed address, each once (`Composer::add_people`). Mail's
+manifest embeds `contact-picker`. Test: `tests/compose.rs`
+`people_from_contacts_go_into_the_field_they_were_chosen_for`. Calendar has
+no attendee field yet (its invitations are incoming only); when it gets one
+it uses `contact-field`. Next (C3e): Mail's recipient fields typed in a
+`contact-field` slot, with Mail's own history passed as `Candidates`, which
+replaces Mail's own completion list there.
