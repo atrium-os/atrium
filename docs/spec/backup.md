@@ -581,3 +581,33 @@ another jail; GC with two versions as 12.4.
   `parent_dir_inode` (the root's comes from the caller, other kinds get 0)
   and sets every record's quota domain to the target's (host-tested,
   planted faults caught).
+- Step 3, BK_RESTORE (kmod, `tessera_bk_restore_*`), as §12.5 with these
+  choices. The descriptor must carry only CAP_LOOKUP (CAP_FSTAT allowed)
+  and is closed in the caller's table by the first call (a copy made with
+  dup before the call stays open: single use binds this session only). The
+  folder must be a live directory, not a domain root, in a domain of the
+  version's group whose key uuid is the one the disk adopted, owned by the
+  domain root's uid; owners of the restored records are the domain root's.
+  The version's ids are keyed by the origin domain's salt, so the target
+  domain must have the same salt and dedup policy as the disk's kept record
+  (EINVAL otherwise): a restore into the same persona works; one onto a new
+  machine needs that machine's domain made with the backup's salt, a later
+  step. Order: the closure is walked over the disk and each blob the target
+  lacks is copied sealed, unchanged, into a pack of the group on the target
+  (HAVE answers kept as for a copy: touch note plus a bk_recv slot on the
+  target); the target is committed and the version loaded from the target
+  alone, so every id the records name is there (a load that finds one
+  missing walks again in full); numbers are reserved in one step under
+  flush_mtx (ino_limit UINT32_MAX); records are rebuilt into memory (one
+  array of the version's size) with the rebuilt directories in a pack; then,
+  with the folder's vnode locked, it checks again that the folder is empty,
+  charges the domain's quota for the files' sizes, and under the gate puts
+  every record and the folder's own (its mode and birth time kept, gen + 1);
+  the name cache under it is purged and the target committed. Known costs:
+  the set and its chunks are copied to the target too (named by nothing
+  there; one chunk per 256 records), and a failed record put inside the
+  final gate leaves the records put before it unnamed (logged; EIO).
+  `kmod/tessera-backup.c` drives the ioctls for `scripts/backup-vm-check.sh`
+  (18 checks: copy twice with fewer blobs the second time, list, GC on the
+  disk, retire, the three restore refusals, restored bytes and cleaning,
+  remount, GC on the source). Syntax-checked only; not yet run.

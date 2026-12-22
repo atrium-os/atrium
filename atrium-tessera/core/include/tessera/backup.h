@@ -64,17 +64,29 @@ struct tessera_bk_retire {
 };
 #define TESSERA_BK_RETIRE   _IOW('B', 3, struct tessera_bk_retire)
 
-/* Restore a version into an empty directory the person chose: dir_fd is
- * consumed (single use) and must carry only CAP_LOOKUP. The directory must
- * be owned by the persona, in a domain of the same group; owners come from
- * the persona. Bounded slices as BK_COPY. */
+/* Restore a version into an empty directory the person chose (backup.md
+ * §12.5). The first call takes dir_fd, which must carry only CAP_LOOKUP
+ * (CAP_FSTAT may be there too), and closes it in the caller's table; it
+ * starts the restore and answers EAGAIN, and later calls with the same
+ * vol_uuid, group and generation wait up to a second and answer EAGAIN
+ * while it runs, as BK_COPY. 0: the folder holds the version (inodes:
+ * records written). ENOTCAPABLE: the descriptor has other rights; ENOTDIR:
+ * not a live directory; EINVAL: the folder's volume is a backup disk or
+ * read-only, or the source isn't a backup disk, or the domain's salt or
+ * dedup policy isn't the version's; EPERM: the folder isn't in a domain of
+ * the group (or is the domain's root), isn't owned by the domain root's
+ * uid, or the group's key uuid differs; EACCES: the group's key isn't
+ * loaded; ENOENT: no such version, or the folder went; ENOTEMPTY; EDQUOT;
+ * ENOSPC: no inode numbers left; and BK_COPY's ETIMEDOUT, E2BIG, ENXIO,
+ * EBUSY. Owners come from the domain root's record; nothing is named
+ * until the one commit at the end, so a failure leaves the folder empty. */
 struct tessera_bk_restore {
 	uint8_t  vol_uuid[16];
 	uint64_t group;
 	uint64_t generation;
 	int32_t  dir_fd;
 	uint32_t pad;
-	uint64_t inodes;              /* out: restored so far */
+	uint64_t inodes;              /* out (with 0): records written */
 };
 #define TESSERA_BK_RESTORE  _IOWR('B', 4, struct tessera_bk_restore)
 
