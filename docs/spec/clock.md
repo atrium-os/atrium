@@ -307,5 +307,31 @@ and M2 fail their tests.
   own model, so nothing rings twice. Without the socket (no `alarms`)
   it is an urgent ordinary notice; a refusal, a Missed answer, or
   Praeco going away is a "Missed" notice, never silence.
-- Next: Praeco's sound through Lyra (rising, 10 min), the lock
-  surface's alarm, then K4 (`clock` command, bundle script).
+- Wire review (K3w, taken in): M1 connections are bounded per poster
+  uid (`PER_POSTER` = 22) and for all posters (256); the shelf and the
+  lock screen have their own places (8 each), so a poster can't crowd
+  them out; a connection must speak within 5 s. M2 every alarm that
+  sounds has a surface that shows it: the shelf shows its person's cards
+  of every persona (another persona's with its name and without its
+  label) and the lock screen shows them while locked. (a) praecod takes a
+  poster only if the person granted `alarms` to the installed manifest
+  (`Policy::alarms_granted`, hash of `/var/lib/atrium/apps/<id>/atrium.toml`);
+  the mount alone isn't the gate. (c) a timer Praeco refuses for its
+  rate is an urgent "Timer done", not a missed one. L1 the cards go only
+  to the seat's person's surfaces, and while locked without labels.
+- The sound (built, `forum-shelf/src/chime.rs`): a deviation from §5's
+  "Praeco's own sound": praecod isn't a launched app and has no audio
+  grant, so the shelf plays it, as a Choragus notification stream (the
+  shelf's manifest asks for `audio`). Two 880 Hz beeps a second, rising
+  from 15% to full over 30 s; the shelf sounds its person's sounding
+  card whether the seat is locked or not, and stops when Praeco stops it
+  (Stop, Snooze, the turn passing, or missed after 10 min).
+- The lock screen's alarm (built, `vestibulum`): in lock mode it listens
+  on the alarm socket (its manifest's `alarms` mounts it), shows
+  "Alarm HH:MM" (never the label) with Stop and Snooze above the unlock
+  form. praecod knows it by the registry (`_login`, `org.atrium.vestibulum`)
+  and takes its answers without a press, only for an owner whose seat
+  is locked: frescod gives the lock screen alone input then.
+- Next: K4 (`clock` command, bundle script); a VM run of the whole path
+  (whether praecod can read the person's policy and the bundle; the
+  shelf's audio grant; the lock screen's `alarms` mount).

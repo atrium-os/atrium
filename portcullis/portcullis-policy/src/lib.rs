@@ -352,6 +352,13 @@ impl Policy {
             })
     }
 
+    /// Whether the person granted `app_id` the `alarms` capability for the
+    /// installed manifest hashing to `hash` (clock.md §5). A grant for
+    /// another manifest grants nothing.
+    pub fn alarms_granted(&self, app_id: &str, hash: &str) -> bool {
+        self.grants.get(app_id).is_some_and(|g| g.manifest_hash == hash && g.capabilities.alarms == Some(true))
+    }
+
     /// The personas `app_id` may run in the background in now: none when
     /// its grant is for another manifest.
     pub fn background_personas(&self, app_id: &str, hash: &str) -> Vec<String> {
@@ -1579,6 +1586,20 @@ run_as = "_navpage"
         assert_eq!(format_iso(0), "1970-01-01T00:00:00Z");
         /* Spot-check: 1776767400 = 2026-04-21T10:30:00Z */
         assert_eq!(format_iso(1_776_767_400), "2026-04-21T10:30:00Z");
+    }
+
+    #[test]
+    fn alarms_need_the_grant_for_this_manifest() {
+        let mut p = Policy::default();
+        assert!(!p.alarms_granted("org.atrium.clock", "sha256:a"));
+        let mut caps = Capabilities::default();
+        caps.alarms = Some(true);
+        p.grants.insert("org.atrium.clock".into(), Grant { manifest_hash: "sha256:a".into(), granted_at: String::new(), capabilities: caps.clone() });
+        assert!(p.alarms_granted("org.atrium.clock", "sha256:a"));
+        assert!(!p.alarms_granted("org.atrium.clock", "sha256:b"), "another manifest");
+        caps.alarms = None;
+        p.grants.insert("org.atrium.clock".into(), Grant { manifest_hash: "sha256:a".into(), granted_at: String::new(), capabilities: caps });
+        assert!(!p.alarms_granted("org.atrium.clock", "sha256:a"), "not granted");
     }
 
     #[test]

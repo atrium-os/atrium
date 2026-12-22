@@ -12,13 +12,71 @@ use std::time::Duration;
 
 use aqueduct::{flag, Connection};
 
-use crate::alarms::{Act, AlarmAnswer, AlarmPost, Alarms, Answer, Card, Poster, Refused, POST_MAX};
+use crate::alarms::{Act, AlarmAnswer, AlarmPost, Alarms, Answer, Card, Poster, Refused, PENDING, POST_MAX, SNOOZED};
 use crate::proto::{self, op, status};
 
 /// The alarm socket inside a jail holding `alarms`, and on the host.
 pub const SOCKET: &str = "/atrium/sockets/praeco-alarm/praeco-alarm.sock";
 /// How often praecod brings the queue to the time and the seat.
 pub const TICK: Duration = Duration::from_secs(1);
+/// A connection must say what it wants within this long.
+pub const FIRST_MESSAGE: Duration = Duration::from_secs(5);
+/// Open connections one poster uid may hold: one per alarm it can have,
+/// and two spare.
+pub const PER_POSTER: usize = PENDING + SNOOZED + 2;
+/// Open connections all posters together may hold.
+pub const POSTERS: usize = 256;
+/// Open connections one surface (a shelf, the lock screen) may hold; these
+/// never count against the posters', so a poster can't crowd them out.
+pub const PER_SURFACE: usize = 8;
+
+/// Who is connected: bounded per uid and for all posters.
+#[derive(Default)]
+pub struct Slots {
+    open: Mutex<(usize, HashMap<u32, usize>)>,
+}
+
+/// A connection's place in [`Slots`]; dropping it frees the place.
+pub struct Slot<'a> {
+    slots: &'a Slots,
+    uid: u32,
+    poster: bool,
+}
+
+impl Slots {
+    /// A place for a connection from `uid`; `surface` for a shelf or the
+    /// lock screen. None: it is turned away.
+    pub fn take(&self, uid: u32, surface: bool) -> Option<Slot<'_>> {
+        let mut g = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        let (all, by) = &mut *g;
+        let mine = by.get(&uid).copied().unwrap_or(0);
+        let full = if surface { mine >= PER_SURFACE } else { mine >= PER_POSTER || *all >= POSTERS };
+        if full {
+            return None;
+        }
+        by.insert(uid, mine + 1);
+        if !surface {
+            *all += 1;
+        }
+        Some(Slot { slots: self, uid, poster: !surface })
+    }
+}
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        let mut g = self.slots.open.lock().unwrap_or_else(|e| e.into_inner());
+        let (all, by) = &mut *g;
+        if let Some(n) = by.get_mut(&self.uid) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                by.remove(&self.uid);
+            }
+        }
+        if self.poster {
+            *all = all.saturating_sub(1);
+        }
+    }
+}
 
 #[derive(Default)]
 struct Inner {
@@ -116,6 +174,11 @@ impl Desk {
         true
     }
 
+    /// Whose alarm `token` is.
+    pub fn owner_of(&self, token: u64) -> Option<String> {
+        self.lock().cards.iter().find(|c| c.token == token).map(|c| c.owner.clone())
+    }
+
     /// The cards after version `seen`, waiting at most `wait`.
     pub fn cards_after(&self, seen: u64, wait: Duration) -> (u64, Vec<Card>) {
         let g = self.lock();
@@ -143,12 +206,37 @@ pub struct Ctx<'a> {
     pub now: &'a dyn Fn() -> u64,
     /// Spends frescod's press grant `(press, presenter uid)`.
     pub pressed: &'a dyn Fn([u8; 16], u32) -> bool,
+    /// Whether a uid is the lock screen (Vestibulum as `_login`, from the
+    /// launch registry).
+    pub lock_surface: &'a dyn Fn(u32) -> bool,
+    /// Whether that owner's seat is locked now.
+    pub locked: &'a dyn Fn(&str) -> bool,
 }
 
-/// Serve one connection on the alarm socket from `uid` (peer creds).
+/// Who answers cards on a connection.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Surface {
+    /// Forum's shelf: every card, with labels; each answer needs a press.
+    Shelf,
+    /// The lock screen: only locked owners' cards, without labels; frescod
+    /// routes input only to it while the seat is locked, so no press.
+    Lock,
+}
+
+/// Whether `uid` is a surface (a shelf or the lock screen), for [`Slots::take`].
+pub fn is_surface(uid: u32, ctx: &Ctx) -> bool {
+    ctx.shelves.contains(&uid) || (ctx.lock_surface)(uid)
+}
+
+/// Serve one connection on the alarm socket from `uid` (peer creds). The
+/// caller has a [`Slot`] for it and set a read timeout of
+/// [`FIRST_MESSAGE`] on the stream; the timeout is lifted once the first
+/// message is in.
 pub fn serve(conn: Connection, uid: u32, ctx: &Ctx) -> io::Result<()> {
     if ctx.shelves.contains(&uid) {
-        serve_shelf(conn, uid, ctx)
+        serve_shelf(conn, uid, Surface::Shelf, ctx)
+    } else if (ctx.lock_surface)(uid) {
+        serve_shelf(conn, uid, Surface::Lock, ctx)
     } else {
         serve_poster(conn, (ctx.poster)(uid), ctx.desk, ctx.on_seat, ctx.now)
     }
@@ -156,9 +244,13 @@ pub fn serve(conn: Connection, uid: u32, ctx: &Ctx) -> io::Result<()> {
 
 /// The shelf: `ALARM_LISTEN` turns the connection into a stream of the
 /// cards; `ALARM_ACT` answers a card.
-fn serve_shelf(mut conn: Connection, uid: u32, ctx: &Ctx) -> io::Result<()> {
+fn serve_shelf(mut conn: Connection, uid: u32, surface: Surface, ctx: &Ctx) -> io::Result<()> {
+    let mut first = true;
     loop {
         let m = conn.recv_message()?;
+        if std::mem::take(&mut first) {
+            conn.set_read_timeout(None)?;
+        }
         if m.opcode_class != proto::CLASS {
             reply(&mut conn, m.op, status::MALFORMED, 0)?;
             continue;
@@ -169,7 +261,11 @@ fn serve_shelf(mut conn: Connection, uid: u32, ctx: &Ctx) -> io::Result<()> {
                     reply(&mut conn, m.op, status::MALFORMED, 0)?;
                     continue;
                 };
-                let st = if !(ctx.pressed)(a.press, uid) {
+                let allowed = match surface {
+                    Surface::Shelf => (ctx.pressed)(a.press, uid),
+                    Surface::Lock => ctx.desk.owner_of(a.token).is_some_and(|o| (ctx.locked)(&o)),
+                };
+                let st = if !allowed {
                     status::NO_PRESS
                 } else if ctx.desk.act(a, (ctx.now)()) {
                     status::OK
@@ -180,15 +276,25 @@ fn serve_shelf(mut conn: Connection, uid: u32, ctx: &Ctx) -> io::Result<()> {
             }
             op::ALARM_LISTEN => {
                 reply(&mut conn, m.op, status::OK, 0)?;
-                let mut seen = u64::MAX;
+                // The seat's state isn't a card change: look again each
+                // second (only a changed view is sent).
+                let wait = Duration::from_secs(1);
+                let (mut seen, mut sent) = (u64::MAX, None::<Vec<u8>>);
                 loop {
-                    let (v, cards) = ctx.desk.cards_after(seen, Duration::from_secs(30));
-                    if v == seen {
-                        continue;
-                    }
+                    let (v, mut cards) = ctx.desk.cards_after(seen, wait);
                     seen = v;
+                    // Only the cards of the person at the seat; the lock
+                    // screen's only while locked. Locked, no surface
+                    // shows a label (the shelf still sounds the alarm).
+                    cards.retain(|c| (ctx.on_seat)(&c.owner) && (surface == Surface::Shelf || (ctx.locked)(&c.owner)));
+                    for c in cards.iter_mut().filter(|c| (ctx.locked)(&c.owner)) {
+                        c.label.clear();
+                    }
                     let b = postcard::to_stdvec(&cards).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-                    conn.send_message(proto::CLASS, op::ALARM_CARDS, flag::ASYNC_EVENT, &b)?;
+                    if sent.as_ref() != Some(&b) {
+                        conn.send_message(proto::CLASS, op::ALARM_CARDS, flag::ASYNC_EVENT, &b)?;
+                        sent = Some(b);
+                    }
                 }
             }
             _ => reply(&mut conn, m.op, status::MALFORMED, 0)?,
@@ -200,8 +306,12 @@ fn serve_shelf(mut conn: Connection, uid: u32, ctx: &Ctx) -> io::Result<()> {
 /// from the launch registry (never from what it sends); `seat` says
 /// whether that owner is on the active seat now.
 fn serve_poster(mut conn: Connection, poster: Option<Poster>, desk: &Desk, seat: &dyn Fn(&str) -> bool, now: &dyn Fn() -> u64) -> io::Result<()> {
+    let mut first = true;
     loop {
         let m = conn.recv_message()?;
+        if std::mem::take(&mut first) {
+            conn.set_read_timeout(None)?;
+        }
         if m.opcode_class != proto::CLASS || m.op != op::POST_ALARM {
             reply(&mut conn, m.op, status::MALFORMED, 0)?;
             continue;

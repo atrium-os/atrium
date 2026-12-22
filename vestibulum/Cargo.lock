@@ -968,6 +968,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "praeco"
+version = "0.1.0"
+dependencies = [
+ "aqueduct",
+ "atrium-listen",
+ "fresco-protocol",
+ "libc",
+ "portcullis-peer",
+ "portcullis-policy",
+ "postcard",
+ "serde",
+ "tabula",
+]
+
+[[package]]
 name = "prettyplease"
 version = "0.2.37"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1534,12 +1549,15 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 name = "vestibulum"
 version = "0.1.0"
 dependencies = [
+ "aqueduct",
  "atrium-chrome",
  "env_logger",
  "fresco-client",
  "fresco-protocol",
  "log",
  "pergola",
+ "postcard",
+ "praeco",
  "serde_json",
 ]
 

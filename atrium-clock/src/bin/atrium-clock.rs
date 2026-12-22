@@ -122,6 +122,11 @@ fn post(effects: Vec<Effect>, tz: chrono_tz::Tz) {
                 });
             }
             Err(praeco::client::AlarmRefused::NoSocket) => notice(praeco::proto::urgency::HIGH, title, &format!("{} {}", at(due, "%H:%M"), ask.label)),
+            // Many timers at once can meet Praeco's rate: a timer that
+            // ended is still news, so it is said as an urgent notice.
+            Err(praeco::client::AlarmRefused::Status(praeco::proto::status::RATE_LIMITED)) if id & TIMER_IDS != 0 => {
+                notice(praeco::proto::urgency::HIGH, title, &ask.label);
+            }
             Err(praeco::client::AlarmRefused::Status(st)) => {
                 eprintln!("atrium-clock: Praeco refused alarm {id} (status {st})");
                 missed();

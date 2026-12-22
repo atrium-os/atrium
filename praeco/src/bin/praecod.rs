@@ -164,23 +164,28 @@ fn serve_alarms(
             desk.tick(now_ms(), &|owner| rings(reminders.seat_state(owner)));
         });
     }
-    // At most this many alarm connections at once (each an alarm or a shelf).
-    let open = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let slots = std::sync::Arc::new(praeco::alarm_desk::Slots::default());
     let gate = std::sync::Arc::new(std::sync::Mutex::new(tabula::gate::Frescod::new(&activation)));
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { continue };
             let Ok((uid, _)) = portcullis_peer::uid_gid(stream.as_raw_fd()) else { continue };
-            if open.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= ALARM_CONNECTIONS {
-                open.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            if stream.set_read_timeout(Some(praeco::alarm_desk::FIRST_MESSAGE)).is_err() {
                 continue;
             }
-            let (desk, reminders, registry, shelves, open, gate) = (desk.clone(), reminders.clone(), registry.clone(), shelves.clone(), open.clone(), gate.clone());
+            let (desk, reminders, registry, shelves, slots, gate) = (desk.clone(), reminders.clone(), registry.clone(), shelves.clone(), slots.clone(), gate.clone());
             std::thread::spawn(move || {
+                // The person must have granted `alarms` to the installed
+                // manifest; the mount alone isn't the gate.
                 let poster = |uid: u32| {
                     let reg = portcullis_peer::AppRegistry::load(&registry).ok()?;
                     let (owner, app) = reg.resolve(uid)?;
-                    if owner == praeco::proto::SYSTEM_USER {
+                    if owner == praeco::proto::SYSTEM_USER || app.is_empty() || app.contains('/') || app.starts_with('.') {
+                        return None;
+                    }
+                    let manifest = std::fs::read(std::path::Path::new(portcullis_policy::APPS_DIR).join(app).join("atrium.toml")).ok()?;
+                    let policy = portcullis_policy::Policy::load(&portcullis_policy::Policy::user_path(owner)).ok()?;
+                    if !policy.alarms_granted(app, &portcullis_policy::hash_manifest(&manifest)) {
                         return None;
                     }
                     let persona = reg.persona(uid).flatten().unwrap_or("").to_string();
@@ -193,19 +198,20 @@ fn serve_alarms(
                     let mut g = gate.lock().unwrap_or_else(|e| e.into_inner());
                     matches!(g.consume(Consume { token, presenter_uid: by, purpose: purpose::ACTION }), ConsumeResult::Ok { .. })
                 };
-                let ctx = praeco::alarm_desk::Ctx { desk: &desk, shelves: &shelves, poster: &poster, on_seat: &on_seat, now: &now_ms, pressed: &pressed };
+                // The lock screen: Vestibulum launched by Ostiarius as `_login`.
+                let lock_surface = |uid: u32| {
+                    portcullis_peer::AppRegistry::load(&registry).ok().and_then(|r| r.resolve(uid).map(|(o, a)| o == "_login" && a == "org.atrium.vestibulum")).unwrap_or(false)
+                };
+                let locked = |owner: &str| reminders.seat_state(owner) == praeco::seat::SeatState::ActiveLocked;
+                let ctx = praeco::alarm_desk::Ctx { desk: &desk, shelves: &shelves, poster: &poster, on_seat: &on_seat, now: &now_ms, pressed: &pressed, lock_surface: &lock_surface, locked: &locked };
+                let Some(_slot) = slots.take(uid, praeco::alarm_desk::is_surface(uid, &ctx)) else { return };
                 if let Ok(conn) = aqueduct::Connection::wrap(stream) {
                     let _ = praeco::alarm_desk::serve(conn, uid, &ctx);
                 }
-                open.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             });
         }
     });
 }
-
-/// Open alarm connections at most: PENDING + SNOOZED per poster bounds
-/// the alarms; this bounds the threads.
-const ALARM_CONNECTIONS: usize = 256;
 
 #[cfg(test)]
 mod tests {

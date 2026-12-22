@@ -134,6 +134,61 @@ mod desktop {
         }
     }
 
+    /// The sounding alarm card's sound (clock.md §5), through Choragus as
+    /// a notification stream. `rx` says which card sounds (None: quiet).
+    fn sound(rx: mpsc::Receiver<Option<u64>>) {
+        use lyra_protocol::client::{Client, Stream};
+        use lyra_protocol::wire::{Role, StreamParams};
+        let path = std::env::var("SHELF_AUDIO_SOCKET").unwrap_or_else(|_| "/atrium/sockets/audio/audio.sock".into());
+        let mut want: Option<u64> = None;
+        let mut playing: Option<(u64, Client, Stream, u64)> = None;
+        let mut failed: Option<(u64, Instant)> = None;
+        loop {
+            let got = if playing.is_some() { rx.recv_timeout(Duration::from_millis(20)) } else { rx.recv_timeout(Duration::from_secs(5)) };
+            match got {
+                Ok(w) => want = w,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+            while let Ok(w) = rx.try_recv() {
+                want = w;
+            }
+            if playing.as_ref().map(|p| p.0) != want {
+                if let Some((_, mut c, s, _)) = playing.take() {
+                    let _ = c.flush(&s);
+                    let _ = c.close(s);
+                }
+                let retry = failed.is_none_or(|(t, at)| Some(t) != want || at.elapsed() > Duration::from_secs(5));
+                if let (Some(token), true) = (want, retry) {
+                    let opened = Client::connect(&path, None).and_then(|mut c| {
+                        let s = c.open(StreamParams { role: Role::Notification, rate: c.device_rate, channels: 1, buffer_ms: 200, label: "Alarm".into() })?;
+                        Ok((c, s))
+                    });
+                    match opened {
+                        Ok((mut c, s)) => {
+                            let n = s.writable() as usize;
+                            s.write(&forum_shelf::chime::samples(s.rate, 0, n));
+                            match c.start(&s) {
+                                Ok(()) => playing = Some((token, c, s, n as u64)),
+                                Err(e) => eprintln!("forum-shelf: alarm sound: {e}"),
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("forum-shelf: alarm sound: {e}");
+                            failed = Some((token, Instant::now()));
+                        }
+                    }
+                }
+            }
+            if let Some((_, _, s, frame)) = playing.as_mut() {
+                let n = s.writable() as usize;
+                if n > 0 {
+                    *frame += s.write(&forum_shelf::chime::samples(s.rate, *frame, n));
+                }
+            }
+        }
+    }
+
     /// Watch live transient reminders from praecod; reconnect on empty timeout
     /// and back off on refusal or disconnect.
     fn watch_reminders(path: String, tx: mpsc::Sender<ShelfInput>, waker: Option<pergola::window::Waker>) {
@@ -258,6 +313,9 @@ mod desktop {
         }
         let watch_waker = waker.clone();
         std::thread::spawn(move || watch_reminders(path, tx, watch_waker));
+        let (sound_tx, sound_rx) = mpsc::channel();
+        std::thread::spawn(move || sound(sound_rx));
+        let mut sounding: Option<u64> = None;
         #[cfg(target_os = "freebsd")]
         if let Some(seat_waker) = waker.clone() {
             let watch_seat = seat_path.clone();
@@ -453,6 +511,12 @@ mod desktop {
             }
             changed |= !s.tick_snoozed(now()).is_empty();
             changed |= s.tick(now());
+            // The person's sounding alarm (drawn here, or by the lock screen).
+            let now_sounding = s.sounding_alarm();
+            if now_sounding != sounding {
+                sounding = now_sounding;
+                let _ = sound_tx.send(sounding);
+            }
             if changed {
                 shelf.set(s);
                 window.paint(&mut app)?;

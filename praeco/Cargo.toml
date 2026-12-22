@@ -19,6 +19,7 @@ aqueduct        = { path = "../aqueduct" }
 atrium-listen   = { path = "../atrium-listen" }
 libc            = "0.2"
 portcullis-peer = { path = "../portcullis/portcullis-peer" }
+portcullis-policy = { path = "../portcullis/portcullis-policy" }
 serde           = { version = "1", features = ["derive"] }
 postcard        = { version = "1", features = ["use-std"] }
 fresco-protocol = { path = "../fresco-protocol" }

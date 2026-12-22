@@ -7,6 +7,8 @@
 //! place, lifetime, authoritative seat check, quiet-hours suppression,
 //! and lock-screen redaction are enforced by the shell.
 
+pub mod chime;
+
 use std::collections::VecDeque;
 use std::path::Path;
 
@@ -223,18 +225,35 @@ impl Shelf {
         true
     }
 
-    /// The alarm cards this shelf draws: its person's (and persona's), only
-    /// on an unlocked seat. Locked, the lock surface draws them, without
-    /// the label (clock.md §5).
-    pub fn alarm_cards(&self) -> Vec<&AlarmCard> {
+    /// The alarm cards this shelf draws: its person's, only on an unlocked
+    /// seat (locked, the lock screen draws them). Every alarm that sounds
+    /// has a card to stop it, so another persona's shows too, with its
+    /// persona and without its label (clock.md §5).
+    pub fn alarm_cards(&self) -> Vec<AlarmCard> {
         if !self.seat_state.is_unlocked() {
             return Vec::new();
         }
         self.alarms
             .iter()
             .filter(|c| c.owner == self.user)
-            .filter(|c| self.persona_filter.as_ref().is_none_or(|p| *p == c.persona))
+            .map(|c| {
+                let mut c = c.clone();
+                if self.persona_filter.as_ref().is_some_and(|p| *p != c.persona) {
+                    c.label.clear();
+                }
+                c
+            })
             .collect()
+    }
+
+    /// The alarm this shelf sounds: its person's sounding card, on the
+    /// active seat whether or not it is locked (the lock screen shows it
+    /// then).
+    pub fn sounding_alarm(&self) -> Option<u64> {
+        if !matches!(self.seat_state, SeatState::ActiveUnlocked | SeatState::ActiveLocked) {
+            return None;
+        }
+        self.alarms.iter().find(|c| c.owner == self.user && c.sounding).map(|c| c.token)
     }
 
     /// Whether a press on `token` is one this shelf may send: a card it
@@ -725,6 +744,9 @@ impl View for ShelfView {
             ctx.set_flex(hdr, FlexStyle { align: Align::Center, ..FlexStyle::default() });
             Glyph::new(phosphor::BELL).size(14.0).color(t.brand_fg()).emit(ctx);
             Label::new(card.app.clone()).mono().size(type_size::XS).color(t.text_secondary()).emit(ctx);
+            if shelf.persona_filter.as_ref().is_some_and(|p| *p != card.persona) {
+                Label::new(format!("· {}", card.persona.as_deref().unwrap_or("Personal"))).size(type_size::XS).color(t.text_secondary()).emit(ctx);
+            }
             ctx.pop();
             Label::new(alarm_time(card.due_ms)).size(type_size::XXL).weight(Weight::Semibold).emit(ctx);
             if !card.label.is_empty() {
@@ -1460,13 +1482,19 @@ mod alarm_tests {
         assert!(s.alarm_cards().is_empty(), "locked: the lock surface draws them");
         s.set_seat_state(SeatState::ActiveUnlocked);
         let shown: Vec<u64> = s.alarm_cards().iter().map(|c| c.token).collect();
-        assert_eq!(shown, [1, 4], "this person's Personal cards only");
+        assert_eq!(shown, [1, 3, 4], "this person's cards only");
+        let work = s.alarm_cards().into_iter().find(|c| c.token == 3).unwrap();
+        assert_eq!(work.label, "", "another persona's label stays hidden");
+        assert_eq!(s.sounding_alarm(), Some(1));
         assert!(s.may_answer(&AlarmPress { token: 1, snooze: true, press: None }));
         assert!(!s.may_answer(&AlarmPress { token: 4, snooze: true, press: None }), "no Snooze where the card has none");
         assert!(s.may_answer(&AlarmPress { token: 4, snooze: false, press: None }));
         assert!(!s.may_answer(&AlarmPress { token: 2, snooze: false, press: None }), "never another person's");
         s.set_seat_state(SeatState::ActiveLocked);
         assert!(!s.may_answer(&AlarmPress { token: 1, snooze: false, press: None }));
+        assert_eq!(s.sounding_alarm(), Some(1), "locked, it still sounds");
+        s.set_seat_state(SeatState::OtherUser);
+        assert_eq!(s.sounding_alarm(), None);
     }
 
 }

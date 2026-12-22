@@ -27,6 +27,7 @@ libc = "0.2"
 fresco-client = { path = "../fresco-client" }
 pergola = { path = "../pergola" }
 forum-dock = { path = "../forum-dock" }
+lyra-protocol = { path = "../lyra-protocol" }
 
 [[bin]]
 name = "praeco-demo"
