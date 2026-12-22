@@ -166,7 +166,8 @@ What reading the core showed, and what B0 does about it:
    domain's inode records in inode order, cut into chunks of 256 records,
    each chunk a group blob (sealed under K_gblob, keyed id) and the list of
    chunks a new manifest kind `INODE_SET` (also a group blob). A version is
-   one hash: that manifest's keyed id. The stream is then a pure blob
+   one hash: that manifest's keyed id. Chunks are by inode range
+   (`ino >> 8`), not by count, so a file made or deleted changes one chunk. The stream is then a pure blob
    transport, as tessera-fs.md §16 says, and an unchanged range of inodes is
    the same chunk, so incremental sends stay small.
 3. **The stream.** Format version 2, header flag `SEALED`. Its header also
@@ -203,7 +204,28 @@ the target as it was; a resumed send sends only what was missing; an
 incremental send after a change of one file is small. Plus ASan/UBSan runs
 (scripts/core-host-tests.sh).
 
-Questions for review: is `key_uuid` (group keys portable between volumes)
+**Review taken in (2026-12-22, docs/reviews/2026-12-22-backup-design-review.md, no High):**
+
+- B0-M1, inode numbers are the source's. A version is mounted read-only with
+  its INODE_SET as a private inode table: numbers resolve there, never in
+  the volume's table (test: overlapping numbers across versions and
+  machines). A whole restore renumbers: the kernel, with the key, re-seals
+  the directory manifests and inode chunks under the new numbers; file
+  blobs open unchanged.
+- B0-M2, restored records are untrusted: the owner comes from policy (the
+  persona's uid), never from the record; setuid, setgid and sticky are
+  cleared; device nodes, fifos and sockets are refused; symlink targets are
+  bounded (1024 bytes); a version is mounted `nosuid,noexec`. Tests: a
+  setuid file of another uid, a device record.
+- B0-L2: every stream field is bounded before buffering (record length,
+  plaintext length equal to the opened length and at most the largest
+  blob, HAVE count); an older domain generation is refused.
+- `key_uuid` is immutable and under the MAC (nonces are random 192-bit, so
+  two machines sharing GK never reuse one). After restoring for a lost
+  machine Backup offers a group key rotation. The domain's salt goes to the
+  disk (not secret, needed for the ids).
+
+Questions for review (answered above): is `key_uuid` (group keys portable between volumes)
 the right fix, rather than re-sealing on restore? Is 256 records a good inode
 chunk (a changed inode resends 36 KiB of records)? Should the domain record
 on a backup disk keep its salt (it must, for keyed ids of a salted domain)?

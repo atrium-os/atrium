@@ -1271,7 +1271,7 @@ impl Compositor {
         let Some(w) = self.windows.get(&id) else { return false };
         let Some(slot) = w.slot.filter(|_| w.owner == by) else { return false };
         if self.embed_child_focused() == Some(id) {
-            self.set_embed_focus(None);
+            self.set_embed_focus(None, fresco_protocol::focus_cause::KEYBOARD);
             return true;
         }
         if self.focus != Some(id) {
@@ -1322,7 +1322,7 @@ impl Compositor {
             .map(|(&id, _)| id);
         match child {
             Some(c) => {
-                self.set_embed_focus(Some(c));
+                self.set_embed_focus(Some(c), fresco_protocol::focus_cause::KEYBOARD);
                 true
             }
             None => false,
@@ -1342,11 +1342,12 @@ impl Compositor {
         self.is_island(e) && self.shown.as_ref().is_some_and(|s| self.island_covered_in(s.iter().map(|l| (l.id, l.rect)), e))
     }
 
-    fn set_embed_focus(&mut self, to: Option<WindowId>) {
+    /// `cause`: POINTER for a press, KEYBOARD for a hand-over by Tab or F6
+    /// (`focus_parent`, `focus_embed_at`).
+    fn set_embed_focus(&mut self, to: Option<WindowId>, cause: u8) {
         if self.embed_focus == to {
             return;
         }
-        let cause = fresco_protocol::focus_cause::POINTER;
         if let Some(old) = self.embed_focus.take() {
             if self.windows.contains_key(&old) {
                 self.emit(DisplayEvent::WindowFocusChanged { window_id: old as u32, gained: false, cause });
@@ -1366,9 +1367,9 @@ impl Compositor {
     pub fn press_focus(&mut self, target: WindowId) {
         let Some(w) = self.windows.get(&target) else { return };
         if w.slot.is_some() {
-            self.set_embed_focus(Some(target));
+            self.set_embed_focus(Some(target), fresco_protocol::focus_cause::POINTER);
         } else if self.embed_focus.and_then(|e| self.windows.get(&e)).and_then(|e| e.slot).is_some_and(|s| s.parent == target) {
-            self.set_embed_focus(None);
+            self.set_embed_focus(None, fresco_protocol::focus_cause::POINTER);
         }
     }
 
@@ -2949,8 +2950,12 @@ mod notification_tests {
         assert!(c.focus_embed(p, 1), "F6: the chrome gives the page the keys");
         assert_eq!(c.keyboard_window(), e as u32);
         assert!(c.focus_parent(e, 2));
+        let (tx, rx) = mpsc::channel();
+        c.set_event_sink(tx);
         assert!(c.focus_embed_at(p, 1, Some([10.0, 50.0])), "Tab into the slot under a point");
         assert_eq!(c.keyboard_window(), e as u32);
+        let causes: Vec<u8> = rx.try_iter().filter_map(|ev| match ev { DisplayEvent::WindowFocusChanged { cause, .. } => Some(cause), _ => None }).collect();
+        assert!(!causes.is_empty() && causes.iter().all(|c| *c == fresco_protocol::focus_cause::KEYBOARD), "a Tab hand-over is a key, not a click: {causes:?}");
         c.set_focus_no_raise(Some(other));
         assert!(!c.focus_embed(p, 1), "a window without the keys can't hand them on");
     }

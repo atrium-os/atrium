@@ -467,3 +467,24 @@ key unwraps its volume key. After that, it is a trusted sealed volume
 and the kernel mounts it (that's how Conditor restores). As written, it
 reads as "FUSE only, ever". Nothing else is open, and the design is ready
 for Shankar's engine choice.
+
+## C3e second recheck (`bacb5cf51`)
+
+R-L1 and R-L2 are fixed.
+- `focus_embed_at` keeps every `focus_embed` check (owner, holds the
+  keys, no lock or key popup) and only narrows the choice to the slot
+  under a finite point.
+- In split mode the renderer's client id comes from its own connection,
+  as it does for FocusParent.
+- limend `FOCUS_IN` is refused unless the caller is the slot's parent
+  and the slot is attached, and it grants nothing.
+- `focus_from` now takes the nearest focusable and wraps.
+
+Tests: pergola lib 289, limen 49+38+2.
+
+One Low, older than this change: `set_embed_focus` always reports
+`focus_cause::POINTER`, though a Tab hand-over is a key. Nothing grants
+on the cause today. Pass KEYBOARD for `focus_embed_at` from Tab and F6,
+so a child (or anything that later keys off the cause, such as
+focus-ring visibility or a11y) never mistakes a keypress for a click.
+Contacts C3 has nothing else open.

@@ -106,3 +106,71 @@ say.)
    forbid. Sealed send also costs nothing extra in dedupe, since Tessera
    is already content-addressed. The network target in §8 fits the same
    sealed stream, so (b) buys nothing (a) can't get later.
+
+## B0 plan (`f9375d96d`, backup.md §11)
+
+The shape is right: the stream stays a blob transport, every unit is
+opened and its keyed id checked on receive without the plaintext leaving,
+and a version is recorded only after the footer and the closure check.
+No High.
+
+**B0-M1. Inode numbers don't carry over, and the plan has to say what
+replaces them.** Directory manifests name inode numbers, and
+tessera-fs.md §16 says "each volume has its own inode-number space". A
+sealed directory manifest copied as is still names the *source's*
+numbers. Two cases need an answer:
+- *Reading a version on the backup disk* (Files' single-file restore).
+  The mount has to resolve a manifest's inode numbers through that
+  version's `INODE_SET`, which works as a private, read-only inode table
+  for the version, never through the volume's table. Say so, and test
+  that two versions, and two machines' groups, whose numbers overlap
+  each read their own tree.
+- *A whole-persona restore onto a new machine.* Either the domain gets
+  its own inode-number space (inode numbers scoped by domain, so
+  received numbers can't collide), or restore renumbers and **re-seals**
+  the directory manifests and inode chunks with the key loaded (the
+  person is there with the recovery key, so that's allowed). Pick one in
+  §11. "Ciphertext opens unchanged" holds for file blobs either way, but
+  not for directories if they are renumbered.
+
+**B0-M2. Restored inode records are someone else's metadata.** They are
+authenticated, but they were written by whatever ran in that persona on
+the old machine, and uids differ between machines. On restore, and on
+the read-only mount:
+- set the owner by policy (the persona's uid, or root for the
+  directories portcullisd owns), never from the record's uid or gid;
+- clear setuid, setgid and sticky bits where policy doesn't set them;
+- refuse device nodes, and FIFOs or sockets if a domain can't hold them;
+- bound a symlink target's length, and never follow it during receive.
+The read-only snapshot mount is `nosuid,noexec` as well. Tests: a source
+file that is setuid and owned by another uid comes back owned by the
+persona with the bit cleared, and a device record is refused.
+
+**B0-L1. Chunk the inode set by number range, not by count.** "Records in
+inode order, cut into chunks of 256" shifts every later chunk when one
+inode is created or freed in the middle, so the whole rest of the set
+goes out again. Key each chunk by `ino >> 8` (a fixed range, possibly
+sparse), so a change resends only the chunk it falls in. 256 records
+(about 36 KiB) is a fine size.
+
+**B0-L2. Bound every stream field before buffering** (the review
+checklist; a restore reads a disk that has been elsewhere): record kind
+and length, plaintext length (it must equal the opened length) under
+the core's maximum blob size, the HAVE set's count, and the header's
+group and domain record sizes. Refuse a domain generation lower than
+the last one received (BK-L3).
+
+**Your questions**
+- *`key_uuid` instead of re-sealing.* Yes. Nonces are random 192-bit
+  (§3), so two machines writing under the same group keys never reuse
+  one, and re-sealing gains nothing against a thief, because the backup
+  already sits under the same GK. Keep it immutable: set at group
+  creation or by a receive with the key, and under the record's MAC
+  (whose key is derived from it, so a forged uuid fails the MAC). One
+  suggestion: after a restore because the old machine was *lost*, offer
+  to rotate the group to a new generation (BK-L2), so writes on the new
+  machine aren't under keys the lost disk also holds.
+- *256 per chunk.* Fine, with L1's range keying.
+- *The salt.* Yes, it goes to the disk. Salted keyed ids can't be
+  checked without it, it isn't a secret, and it sits in the MAC'd
+  domain record inside the sealed backup volume.
