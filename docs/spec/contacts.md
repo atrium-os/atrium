@@ -1,7 +1,9 @@
 # Contacts (`atrium-contacts`, `org.atrium.contacts`)
 
-> **Status.** Proposal 2026-12-22; design review taken in (§10); waiting
-> on Shankar's answers (§9).
+> **Status.** Accepted 2026-12-22: Shankar chose the shared store with
+> the picker and completion (§9 Q1(a), Q2(a)), CardDAV later and Mail's
+> history kept as Mail's (Q3(a), Q4(a)). Completion is drawn in a
+> `contact-field` slot per the design review (§10). C0 next.
 > Item 10 of the everyday-apps list (image-viewer.md §8). Closes Mail's
 > open D8 for contacts (mail.md §14.2, §17 D8); Calendar's CalDAV stays
 > its own (calendar.md §6).
