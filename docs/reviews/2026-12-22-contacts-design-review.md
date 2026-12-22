@@ -196,3 +196,40 @@ C1-L1 to L4 are fixed in `a9c38e8b7`:
   quickly.
 Suites pass: album 2+14, decoder 2+6, contacts 2+6. Nothing open before
 C2.
+
+## C2 the window (`dee313e32`)
+
+All of these hold:
+- one worker for every Album request;
+- Find answers carry a seq, and stale ones are dropped (mutant-tested);
+- at most 5,000 rows shown;
+- one accent action;
+- card text through `shown()` (mutant-tested);
+- the editor keeps id, rev and extras, and a stale rev shows as
+  "changed meanwhile";
+- import via the decoder and then PutMany;
+- export streams card by card into the picker's fd and syncs it;
+- the manifest has nothing system-only or restricted, so the console
+  stays.
+Tests pass (4+6+1+7). No High or Medium.
+
+**Your questions.**
+1. *Export with one Get per card.* Correct, but it is 100k connects and
+   registry stats for a full book. **C2-L1:** add `GetMany { ids }`
+   (at most 500 ids, the reply held to `MAX_REPLY`, cut short with a
+   `next` when a page of big cards fills it) and use it for export and
+   the CLI. Also, if export fails partway, `set_len(0)` the save target
+   (as Archive does for a lone file), so a short `.vcf` that looks
+   complete isn't left in the person's folder.
+2. *The pin is set by the first bundle install (TOFU).* It's fine as a
+   dev-path anchor: only root's script writes it, it is 0444, and a
+   later install with another key fails loudly. It shouldn't be the
+   release anchor, though. **C2-L2:** at release, derive the expected
+   publisher from the system's trusted publisher set (the key Opifex and
+   `installed_by_system` already trust for `org.atrium.*`), so the first
+   install can't choose the key. Note it in §13 and in HANDOFF.
+3. *Not built yet (merge preview, `[[opens]] text/vcard`, photos, group
+   filter).* That's fine for C2. When `[[opens]] text/vcard` lands, the
+   opened file goes to the decoder and is shown *before* anything is
+   added, as §4 says. Add a test that opening a `.vcf` doesn't Put until
+   the person confirms.
