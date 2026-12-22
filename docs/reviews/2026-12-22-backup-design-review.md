@@ -174,3 +174,71 @@ the last one received (BK-L3).
 - *The salt.* Yes, it goes to the disk. Salted keyed ids can't be
   checked without it, it isn't a secret, and it sits in the MAC'd
   domain record inside the sealed backup volume.
+
+## B0 steps 1 and 2 (`dcb07896b`, `4e54ac74f`)
+
+I read the code; I couldn't run it. `core-host-tests.sh` doesn't build
+on this Linux box (hash.c needs FreeBSD's libmd `sha256.h`), so the
+50/50 count is yours.
+
+**Step 1 (`key_uuid`) is right.** `K_gmeta` is derived from the key uuid,
+so zeroing or swapping it fails the MAC under the wrong key, and keeping
+an old record's MAC input unchanged when the uuid is zero is sound. The
+setter is idempotent for the same uuid and returns `EEXIST` for any
+other. Verify refuses a record whose uuid isn't the keys' (`ENOKEY`).
+
+**Step 2: no High or Medium.** What is trusted and how it is bound:
+- The whole 368-byte header, including the group and domain records,
+  is MAC'd. It is checked before any record is read, so nobody without
+  `K_gmeta` gets past byte 384.
+- Each record's header (kind, length, CRC) and id go into the chain,
+  which the footer MAC covers.
+- A BLOB's tail and sealed bytes are *not* in the chain. They don't need
+  to be: the AEAD (AAD = uuid | kind | group | id) plus the re-id bind
+  them to their id, and `slen`/`plain` are checked against `plen`.
+- The footer CRC and the header CRC aren't MAC'd, which is fine: the
+  MACs are what is trusted, and the CRC fix-up mutant showed it.
+- `used`/`limit` are under the header MAC, so ignoring them is a choice,
+  not a hole. Don't copy them into the backup volume's accounting:
+  count what was stored.
+
+**SS-L1. Records are stored before the footer proves the stream whole.**
+That's inherent to streaming, but the contract has to be explicit (it's
+in a comment today):
+- Everything `store` takes stays pending, and a failed receive drops all
+  of it.
+- `TESSERA_OK` from `tessera_ss_receive` does *not* mean the version
+  exists. Step 3 still has to walk the closure from `h.target` (set,
+  chunks, every manifest and blob they name) through `have` before
+  recording the version.
+- A test should cut a stream after a valid BLOB and confirm nothing
+  pending survives.
+
+**SS-L2. Bound the work, not only each record.** The loop runs until
+END_TARGET, so a stream that keeps sending HAS records (or valid BLOBs
+repeated from an older stream of the same group, which also pass AEAD
+and re-id) never ends. The footer MAC refuses it only at the end. Add
+`max_records` and `max_bytes` to the receive options (horreumd sets them
+from the disk's free space and the sender's declared count), and refuse
+a repeated id (a HAS or BLOB already seen in this stream). `have` is the
+caller's lookup: on a big disk make it O(1) (the pack bloom or index),
+not a scan.
+
+**SS-L3. Scratch buffers.** 2 × 16 MiB per receive is fine in userspace.
+In the kmod (B1), `malloc(M_WAITOK)` of 32 MiB per receive is heavy and
+can stall. Size the buffers to the largest blob actually seen (grow on
+demand), or take them from a UMA zone sized to the core's real maximum
+blob, and keep the full wipe of `pt` at exit.
+
+**SS-L4. Inode chunks are raw structs.** `memcpy` of
+`tessera_inode_record_t` makes the format the in-memory layout. That's
+fine across arm64 and amd64, which are both little-endian. Add
+`TESSERA_STATIC_ASSERT` on its size and key offsets, so a field change
+can't silently change the on-disk chunk format.
+
+**SS-L5. `restore_clean` and symlinks.** It checks `r->size` against
+`TESSERA_RESTORE_SYMLINK_MAX`. The writer of the symlink's *content*
+must check the target's real length the same way, because the size field
+and the blob are separate. Also refuse a target containing a NUL. Hard
+links: once inode numbers are remapped (B0-M1), a restored link count
+must match the directory entries actually seen, or be recomputed.
