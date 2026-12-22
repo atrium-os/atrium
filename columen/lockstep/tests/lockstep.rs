@@ -3457,7 +3457,8 @@ impl World {
             JoinOutcome::Busy => {
                 let kind = match op {
                     Op::Seal(..) => "Seal",
-                    Op::Map(..) => "Map",
+                    Op::Map(_, _, _, Access::Exec, _) => "Map to run",
+                    Op::Map(..) => "Map to write",
                     Op::MapTable(..) => "MapTable",
                     Op::Retype { .. } | Op::MakeDomain(..) => "Retype",
                     other => panic!("Busy from {other:?}"),
@@ -7886,6 +7887,117 @@ fn core_op(w: &World, rng: &mut Rng) -> Op {
     }
 }
 
+/// A call of one of the kinds that a record can hold back, aimed at
+/// what a waiting core's record names: `Seal`, a mapping to write, a
+/// mapping to run, `MapTable`, or `Retype` from memory that is held.
+/// The kind is chosen evenly, so that none is met at another's cost;
+/// left to chance each is met a few times in a million steps (finding
+/// L-2). Where no record names anything for the kind chosen, the call
+/// is the one that makes it so, or `None`.
+fn held_back_op(w: &World, rng: &mut Rng) -> Option<Op> {
+    let joined = &w.cored().joined;
+    let waiting: Vec<usize> = (0..CORES).filter(|c| joined.is_waiting(*c)).collect();
+    let as_frame = |o: ObjId| {
+        waiting.iter().any(|c| {
+            let (_, _, live, stale) = joined.record_names(*c, o);
+            live + stale > 0
+        })
+    };
+    let as_table = |o: ObjId| waiting.iter().any(|c| joined.record_names(*c, o).1);
+    let frames = w.slots_where(|c| c.is_some_and(|c| c.kind == Kind::Frame && as_frame(c.obj)));
+    let tables: Vec<ObjId> = (0..OBJS as u16)
+        .map(ObjId)
+        .filter(|t| w.model.obj_view(*t).unwrap().kind == Some(Kind::PageTable))
+        .collect();
+    let under = |rng: &mut Rng| rng.pick(&tables).unwrap_or(S::ROOT_CNODE);
+    // Of those, the frames something still reaches to write or to
+    // run: what holds back a seal and a mapping of the other kind.
+    let reached = |access: Access| -> Vec<SlotRef> {
+        frames
+            .iter()
+            .copied()
+            .filter(|s| {
+                let o = object(w, *s);
+                (0..CORES).any(|c| joined.holds(c, o, access)) || joined.device_holds(o, access)
+            })
+            .collect()
+    };
+    // Where nothing of the kind is to be met yet, the step before:
+    // a mapping that some processor remembers is taken away, which
+    // leaves its core waiting and the frame reached.
+    let unmap = |rng: &mut Rng, access: Access, often: u64| {
+        let live: Vec<SlotRef> = w
+            .mappings()
+            .into_iter()
+            .map(|(slot, ..)| slot)
+            .filter(|s| {
+                let o = object(w, *s);
+                (0..CORES).any(|c| joined.holds(c, o, access)) || joined.device_holds(o, access)
+            })
+            .collect();
+        // Seldom: most steps are left to every other kind of call.
+        rng.pick(&live).filter(|_| rng.chance(often)).map(Op::Unmap)
+    };
+    match rng.below(5) {
+        0 => match rng.pick(&reached(Access::Write)) {
+            Some(frame) => Some(Op::Seal(frame)),
+            None => unmap(rng, Access::Write, 35),
+        },
+        1 => {
+            let Some(frame) = rng.pick(&reached(Access::Exec)) else {
+                return unmap(rng, Access::Exec, 70);
+            };
+            Some(Op::Map(
+                frame,
+                space_slot(w, rng),
+                under(rng),
+                Access::Write,
+                None,
+            ))
+        }
+        2 => {
+            let Some(frame) = rng.pick(&reached(Access::Write)) else {
+                return unmap(rng, Access::Write, 35);
+            };
+            let grant = slot_of(w, rng, Kind::ExecGrant);
+            Some(Op::Map(
+                frame,
+                space_slot(w, rng),
+                under(rng),
+                Access::Exec,
+                Some(grant),
+            ))
+        }
+        3 => {
+            let held =
+                w.slots_where(|c| c.is_some_and(|c| c.kind == Kind::PageTable && as_table(c.obj)));
+            let at = if rng.chance(50) {
+                TableAt::Top
+            } else {
+                TableAt::Lower
+            };
+            Some(Op::MapTable(rng.pick(&held)?, space_slot(w, rng), at))
+        }
+        _ => {
+            // Memory with an object in it that a record still holds.
+            let holding = |u: ObjId| {
+                (0..OBJS as u16).any(|id| {
+                    let o = w.model.obj_view(ObjId(id)).unwrap();
+                    o.held != 0 && o.parent == Some(u)
+                })
+            };
+            let from =
+                w.slots_where(|c| c.is_some_and(|c| c.kind == Kind::Untyped && holding(c.obj)));
+            Some(Op::Retype {
+                untyped: rng.pick(&from)?,
+                kind: Kind::Frame,
+                bits: 0,
+                dsts: vec![empty_slot(w, rng)],
+            })
+        }
+    }
+}
+
 /// One thing that happens in a world with cores.
 fn core_step(w: &mut World, rng: &mut Rng) {
     let core = rng.below(CORES);
@@ -7917,13 +8029,7 @@ fn core_step(w: &mut World, rng: &mut Rng) {
             if w.cored().joined.is_waiting(core) {
                 // In the kernel: it looks again, as a waiting core does.
                 w.retire(core);
-            } else if (0..CORES).any(|other| w.cored().joined.is_waiting(other)) && rng.chance(50) {
-                // While another core waits for answers about what it
-                // took away, this one seals a frame: now and then the
-                // frame whose mapping is still remembered, which has
-                // to be held back. Left to chance that meeting is
-                // seen about once in 250,000 steps.
-                let op = Op::Seal(slot_of(w, rng, Kind::Frame));
+            } else if let Some(op) = held_back_op(w, rng).filter(|_| rng.chance(85)) {
                 w.call_on(core, &op);
             } else {
                 let op = core_op(w, rng);
@@ -8076,10 +8182,15 @@ fn three_cores_remove_wait_and_answer_alike_in_both() {
     assert!(total.served > worlds && total.iommu_served > 0 && total.asked_iommu > 0);
     assert!(total.kept_by_record > 0 && total.nothing_told > 0);
     assert!(usize::from(total.largest) >= columen_model::RECORD_FULL);
-    for call in ["Seal", "Map", "MapTable", "Retype"] {
+    // Each kind of call that a record holds back, met often enough
+    // that a change which moves the random stream cannot leave one
+    // unmet without this failing (finding L-2): 10 for the gate's
+    // 100,000 steps, where each is met 25 times or more.
+    let least = (steps() / 10_000).max(1);
+    for call in ["Seal", "Map to write", "Map to run", "MapTable", "Retype"] {
         assert!(
-            total.busy.get(call).copied().unwrap_or(0) > 0,
-            "{call} was never held back: {:?}",
+            total.busy.get(call).copied().unwrap_or(0) >= least,
+            "{call} was held back fewer than {least} times: {:?}",
             total.busy
         );
     }
@@ -8101,6 +8212,29 @@ fn slot(cnode: ObjId, index: u16) -> SlotRef {
 /// The call by the core, which must be able to make it.
 fn by(w: &mut World, core: usize, op: Op) -> JoinOutcome {
     w.call_on(core, &op).expect("the core can make the call")
+}
+
+/// The other way round: a mapping that was run and is remembered
+/// holds back a mapping to write of the same frame until every core
+/// has answered.
+#[test]
+fn a_mapping_to_write_waits_while_a_processor_may_still_run_the_frame() {
+    let (mut w, second, third) = grant_world_in(Box::new(World::boot_cores(false)));
+    let (space, leaf) = (root(2), object(&w, slot(second, 3)));
+    let frame = slot(second, 5);
+    let bound = slot(third, 1);
+    let run = Op::Map(frame, space, leaf, Access::Exec, Some(bound));
+    assert_eq!(by(&mut w, 0, run), JoinOutcome::Done);
+    assert_eq!(w.touch(1, frame), Some(true));
+    assert_eq!(by(&mut w, 0, Op::Unmap(frame)), JoinOutcome::Waiting);
+    assert!(w.cored().joined.holds(1, object(&w, frame), Access::Exec));
+    let write = Op::Map(frame, space, leaf, Access::Write, None);
+    assert_eq!(by(&mut w, 2, write.clone()), JoinOutcome::Busy);
+    assert!(w.serve(1));
+    assert!(w.serve(2));
+    assert_eq!(by(&mut w, 2, write), JoinOutcome::Done);
+    assert_eq!(w.retire(0), Some(JoinOutcome::Done));
+    assert_eq!(*w.cored().seen.busy.get("Map to write").unwrap(), 1);
 }
 
 /// A frame mapped writable and held by another core's processor; the

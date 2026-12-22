@@ -3212,9 +3212,27 @@ Review of 2de36fe (no High). Asked for and built:
   the gate's 100,000 steps, by luck. The generator now seals a frame while
   another core waits for answers, half the time it could (5 times in 100,000
   steps, 20 in 300,000); the written test of the same thing was there already.
+  The reviewer found that too thin (holds of `Map` had fallen to 2), and asked
+  for what is built now: while it can, a core's call is steered to one of the
+  five kinds a record holds back, chosen evenly (`held_back_op`: `Seal`, a
+  mapping to write, a mapping to run, `MapTable`, `Retype` from held memory;
+  where nothing is there to meet, the unmap that makes it so), and the run fails
+  if any kind is held back fewer than 10 times in 100,000 steps (each is met 25
+  times or more; before, 1, 8, 0 apart, 38 and 11). Each kind has a written test
+  as well; the one for a mapping to write was missing and is
+  `a_mapping_to_write_waits_while_a_processor_may_still_run_the_frame`.
   For H4, from the reviewer: measure the longest lock hold of one call of 32
   steps and set the budget from it; report each interrupt stack's bound on its
   own, none over half its stack.
+- **Closed before H4 (review of 90426c2): calls through pointers on the way
+  from an entry.** `uart::Log` writes text and numbers without `core::fmt`;
+  the trap path and everything the image does for a program use it; the
+  stack check fails the build if a function `columen_trap` reaches calls
+  through a pointer that is no constant of the image (planted and refused),
+  and counts each entry against its own stack with half of it allowed: 5368
+  of 16384 from a program, 1024 of 8192 on each of the four stacks of a
+  core's own, 6392 with a fault of the kernel's own inside. As built: design
+  §10m. Left assumed: the boot's formatting, on the loader's stack.
 - A fault of the first program stops the machine until faults are messages:
   accepted, the root task is in the critical set.
 

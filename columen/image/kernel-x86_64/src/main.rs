@@ -18,7 +18,7 @@ use columen_hal::features::control::Registers;
 use columen_hal::registers;
 #[cfg(feature = "test")]
 use columen_hal::uart::Ports;
-use columen_hal::uart::{Serial, COM1};
+use columen_hal::uart::{Log, Serial, COM1};
 use columen_hal::x86_64::{Cpu, Setup};
 use columen_kernel::call::{self, Went};
 use columen_kernel::first::{self, Cell};
@@ -320,7 +320,7 @@ extern "sysv64" fn on_own_stack(running: &mut Running) -> ! {
 
 /// Nothing left to do on this core.
 fn idle(core: &mut Core, serial: &mut Serial<Io>) -> ! {
-    let _ = writeln!(serial, "columen: idle");
+    serial.text("columen: idle\n");
     #[cfg(feature = "test")]
     serial.ports_mut().write(emulator::EXIT, emulator::BOOTED);
     loop {
@@ -496,13 +496,16 @@ fn finish(running: &mut Running) -> ! {
             })
             .count();
         let used = words.saturating_sub(u64::try_from(unused).unwrap_or(0)) * 8;
-        let _ = writeln!(
-            running.serial,
-            "columen: TEST the call stack was used to a depth of {used} bytes of {}",
-            words * 8
-        );
+        let serial = &mut running.serial;
+        serial.text("columen: TEST the call stack was used to a depth of ");
+        serial.decimal(used);
+        serial.text(" bytes of ");
+        serial.decimal(words * 8);
+        serial.text("\n");
     }
-    let _ = writeln!(running.serial, "columen: the first program left the core");
+    running
+        .serial
+        .text("columen: the first program left the core\n");
     idle(running.hw.cpu_mut(), &mut running.serial)
 }
 
@@ -602,16 +605,36 @@ extern "sysv64" fn columen_trap(frame: &mut Frame, own: u64) {
             // for the program at once: nothing else names it from
             // then on.
             let why = match unsafe { entered.kept::<Running>(own, frame) } {
-                Some(running) => match user(running, frame, entry, bases, exchanged, &mut serial) {
-                    Ok(()) => return,
-                    Err(why) => why,
-                },
+                Some(running) => {
+                    match from_program(running, frame, entry, bases, exchanged, &mut serial) {
+                        Ok(()) => return,
+                        Err(why) => why,
+                    }
+                }
                 None => "entry from user mode before there is any",
             };
             trap::stop(frame, told, &mut serial, why);
             stop(&mut entered, &mut serial)
         }
     }
+}
+
+/// [`user`], as a function of its own in the image: an entry from a
+/// program is always on its core's call stack (the entry code moves
+/// there what an interrupt stack took while a program ran), and the
+/// check of stack depths counts what is below here against that
+/// stack and everything else in `columen_trap` against the smallest
+/// stack an entry can be on (`scripts/columen-frames.py`).
+#[inline(never)]
+fn from_program(
+    running: &mut Running,
+    frame: &mut Frame,
+    entry: Entry,
+    bases: (u64, u64),
+    exchanged: u64,
+    serial: &mut Serial<Io>,
+) -> Result<(), &'static str> {
+    user(running, frame, entry, bases, exchanged, serial)
 }
 
 /// What only a test image's kernel does for its first program
@@ -625,9 +648,8 @@ mod test {
     use columen_arch_x86_64::Io;
     use columen_hal::descriptors::flag;
     use columen_hal::registers::Registers;
-    use columen_hal::uart::Serial;
+    use columen_hal::uart::{Log, Serial};
     use columen_kernel::call::Why;
-    use core::fmt::Write;
 
     fn register(r: &Registers, which: Register) -> u64 {
         r.general
@@ -673,9 +695,9 @@ mod test {
                     .get(..used)
                     .and_then(|said| core::str::from_utf8(said).ok())
                     .unwrap_or("?");
-                let _ = serial.write_str("COLUMEN-TEST ");
-                let _ = serial.write_str(text);
-                let _ = serial.write_str("\n");
+                serial.text("COLUMEN-TEST ");
+                serial.text(text);
+                serial.text("\n");
                 true
             }
             EXPECT => {

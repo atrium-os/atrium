@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The stack of Columen's kernel image (hardware layer design §5b, H3-1).
 
-Usage: python3 scripts/columen-frames.py KERNEL [--planted frame|cycle|move]
+Usage: python3 scripts/columen-frames.py KERNEL [--planted frame|cycle|move|pointer]
 
 A core's stack for calls and traps is 16 KiB with an unmapped page below, the
 stacks of its own that some faults are taken on are 8 KiB, and the boot runs on
@@ -24,7 +24,9 @@ constant of the image is followed. For any other, the callee is taken to be the
 deepest of the functions whose address the image keeps anywhere, and such calls
 are taken to nest at most INDIRECT_LEVELS deep, which is what formatting a line
 of text takes (the line, a value's own formatter, the writer). That is an
-assumption and not a proof: the test image prints how deep the boot core's
+assumption and not a proof, and it is made only for the boot: a function that
+an entry of the running kernel reaches (`columen_trap`) and that calls through
+such a pointer fails the build. The test image prints how deep the boot core's
 stack was actually used, and the smoke boot compares it.
 
 With --planted, a fault is added to what was read, and the image must be
@@ -107,10 +109,26 @@ CYCLES = [
       r"^<columen_core::kernel::Kernel<.*>>::destroy_step$",
       r"^<columen_core::kernel::Kernel<.*>>::slot_step$"], 2),
 ]
+# Where the kernel is entered, the stack that entry runs on, what the entry
+# code has pushed there before, and what the entry never reaches on that
+# stack. No entry may need more than half its stack.
+#
+# An entry from a program is always on its core's call stack: the entry code
+# moves there what one of the core's own stacks took while a program ran. So
+# everything the kernel does for a program (`from_program` in the image)
+# counts against the call stack, and the rest of `columen_trap` against the
+# smallest stack an entry can arrive on, which is each of the four a core
+# has for the faults that must not trust the stack they interrupt.
+TRAP = r"^columen_trap$"
+PROGRAM = r"^columen_kernel::from_program$"
 ROOTS = [
-    (r"^_start$", "the loader's stack", None, 0),
-    (r"^columen_kernel::on_own_stack$", "a core's call stack", 16384, 0),
-    (r"^columen_trap$", "a core's stack for one fault", 8192, ENTRY_PUSHED),
+    (r"^_start$", "the loader's stack", None, 0, None),
+    (r"^columen_kernel::on_own_stack$", "a core's call stack", 16384, 0, None),
+    (TRAP, "a core's call stack, for an entry from a program", 16384, ENTRY_PUSHED, None),
+    (TRAP, "the stack for a non-maskable interrupt", 8192, ENTRY_PUSHED, PROGRAM),
+    (TRAP, "the stack for a double fault", 8192, ENTRY_PUSHED, PROGRAM),
+    (TRAP, "the stack for a machine check", 8192, ENTRY_PUSHED, PROGRAM),
+    (TRAP, "the stack for a debug exception", 8192, ENTRY_PUSHED, PROGRAM),
 ]
 
 
@@ -139,6 +157,9 @@ ffffffff8ff00010 <planted_two>:
 ffffffff8ff00010:\tcall   ffffffff8ff00000 <planted_one>
 ffffffff8ff00015:\tret
 """,
+    # A call through a pointer on the way from an entry (added to what was
+    # read of the image itself, not as text).
+    "pointer": "",
     # A frame whose size is not in the instruction.
     "move": """
 ffffffff8ff00000 <planted_move>:
@@ -240,13 +261,52 @@ def constants(path: str):
     return words
 
 
+# The registers a called function need not keep.
+LOST_IN_A_CALL = ("rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11")
+
+
+def whole(register: str) -> str:
+    """The 64-bit register a register's name is a part of."""
+    found = re.match(r"^(r\d+)[dwb]?$", register)
+    if found:
+        return found.group(1)
+    parts = {"a": "rax", "b": "rbx", "c": "rcx", "d": "rdx"}
+    if re.match(r"^[re]?[abcd]x$|^[abcd][lh]$", register):
+        return parts[register.strip("re")[0]]
+    found = re.match(r"^[re]?(si|di|bp|sp)l?$", register)
+    return "r" + found.group(1) if found else register
+
+
 def calls_of(functions: dict, starts: dict, words: dict):
     """Whom each function calls or jumps to, and how often through a pointer
     that is no constant of the image."""
     direct = {name: set() for name in functions}
     pointers = {name: 0 for name in functions}
     for name, instructions in functions.items():
+        # Registers that hold a constant of the image: loaded from a word
+        # of it that is a function's address, and not written since, going
+        # down the function as it is laid out.
+        held = {}
         for text in instructions:
+            loaded = re.match(r"^mov\s+-?0x[0-9a-f]+\(%rip\),%(r\w+)\s+# ([0-9a-f]+) <", text)
+            if loaded:
+                target = starts.get(words.get(int(loaded.group(2), 16)))
+                held.pop(whole(loaded.group(1)), None)
+                if target is not None:
+                    held[whole(loaded.group(1))] = target
+                continue
+            through = re.match(r"^call\s+\*%(r\w+)$", text)
+            if through and whole(through.group(1)) in held:
+                direct[name].add(held[whole(through.group(1))])
+                for lost in LOST_IN_A_CALL:
+                    held.pop(lost, None)
+                continue
+            written = re.search(r"%(\w+)$", text.split("#")[0].strip())
+            if written and not re.match(r"^(cmp|test|push)", text):
+                held.pop(whole(written.group(1)), None)
+            if re.match(r"^call\b", text):
+                for lost in LOST_IN_A_CALL:
+                    held.pop(lost, None)
             found = re.match(r"^(call|jmp)\s+([0-9a-f]+) <", text)
             if found:
                 target = starts.get(int(found.group(2), 16))
@@ -384,7 +444,37 @@ def main() -> int:
         for name in functions:
             if re.search(ENTRY_CODE, name):
                 frames[name] = 0
+        if planted == "pointer":
+            # A call through a pointer where the kernel answers a program.
+            for name in functions:
+                if re.search(PROGRAM, name):
+                    pointers[name] += 1
         deep, plain = depths(functions, frames, direct, pointers, kept)
+        # The same without what an entry on one of a core's own stacks
+        # never reaches.
+        without = {}
+        for _, _, _, _, never in ROOTS:
+            if never is not None and never not in without:
+                cut = {
+                    name: {c for c in callees if not re.search(never, c)}
+                    for name, callees in direct.items()
+                }
+                without[never] = depths(functions, frames, cut, pointers, kept)
+        # Nothing an entry reaches calls through a pointer that is no
+        # constant of the image: there the depth would be a guess.
+        trap = [name for name in functions if re.search(TRAP, name)]
+        seen, todo = set(trap), list(trap)
+        while todo:
+            for callee in direct[todo.pop()]:
+                if callee not in seen:
+                    seen.add(callee)
+                    todo.append(callee)
+        guessed = sorted(name for name in seen if pointers[name])
+        if guessed:
+            raise Unknown(
+                f"{len(guessed)} functions an entry reaches call through a pointer: "
+                + "; ".join(name[:100] for name in guessed[:6])
+            )
     except Unknown as unknown:
         print(f"columen-frames: {unknown}", file=sys.stderr)
         return 1
@@ -414,17 +504,29 @@ def main() -> int:
     through = sum(1 for n in pointers.values() if n)
     print(f"{sum(pointers.values())} calls through pointers in {through} functions, {len(kept)} functions they can lead to")
     failed = False
-    for pattern, what, most, pushed in ROOTS:
+    needs = {}
+    for pattern, what, most, pushed, never in ROOTS:
         names = [name for name in functions if re.search(pattern, name)]
         if len(names) != 1:
             print(f"columen-frames: {len(names)} functions are the entry {pattern}", file=sys.stderr)
             return 1
+        if never is not None and sum(1 for name in functions if re.search(never, name)) != 1:
+            print(f"columen-frames: no one function is {never}", file=sys.stderr)
+            return 1
         most = stack if most is None else most
-        need = deep[names[0]] + pushed
-        print(f"{names[0]}: at most {need} bytes of {most} on {what} ({plain[names[0]] + pushed} without calls through pointers)")
-        if need > most:
-            print(f"columen-frames: {names[0]} can take {need} bytes of {what}, which has {most}", file=sys.stderr)
+        need = (deep if never is None else without[never][0])[names[0]] + pushed
+        needs[(pattern, never)] = need
+        print(f"{names[0]}: at most {need} bytes of {most} on {what}")
+        if need > most // 2:
+            print(f"columen-frames: {names[0]} can take {need} bytes of {what}, more than half of its {most}", file=sys.stderr)
             failed = True
+    # A fault of the kernel's own while it answers a program is taken on
+    # the same stack, below what the kernel has used of it by then.
+    both = needs[(TRAP, None)] + needs[(TRAP, PROGRAM)]
+    print(f"columen_trap: at most {both} bytes of 16384 with a fault of the kernel's own inside an entry from a program")
+    if both > 16384:
+        print("columen-frames: a fault inside an entry from a program can run over the call stack", file=sys.stderr)
+        failed = True
     return 1 if failed else 0
 
 

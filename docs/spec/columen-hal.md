@@ -1686,6 +1686,38 @@ Not laid out: the methods that need the IPC buffer or objects not built
 (`MapBatch`, registers of a thread, endpoints' and notifications' settings,
 interrupts, DMA domains' own methods, cores, platform, update).
 
+### 10m. As built (before H4: nothing an entry reaches calls through a pointer, 2026-12-22)
+
+The review of 90426c2 asked that the depth of an entry be read from the
+image and not assumed. It is now.
+
+- **`uart::Log`** (`hal/src/uart.rs`): `text`, `hex` (as `{:#x}`) and
+  `decimal`, each a plain loop over a small array on the stack. Everything
+  that takes text takes a log, by its `write_str` alone. `trap::trap` and
+  `trap::stop` take a `Log` and write the same lines as before, byte for
+  byte (the tests of `kernel/tests/trap.rs` compare them); in the image
+  `user`, `finish`, `idle` and the test image's lines do the same. The boot
+  (`_start`, `on_own_stack`, `first_program`, `columen_kernel::boot`) still
+  formats with `core::fmt`: it runs once, on stacks with room, and its lines
+  carry values of many types.
+- **The check** (`scripts/columen-frames.py`): a function that `columen_trap`
+  reaches and that calls through a pointer which is no constant of the image
+  fails the build (planted fault `pointer`). A constant loaded into a
+  register and called there (`memcpy` is called so) is followed.
+- **Each entry against its own stack.** What the kernel does for a program
+  is one function of the image, `from_program`, since such an entry is
+  always on the call stack. The check reports, and allows half the stack
+  for each:
+
+  | entry | bound (test image) | stack |
+  |---|---|---|
+  | from a program | 5368 | call stack, 16384 |
+  | non-maskable interrupt, double fault, machine check, debug exception: `columen_trap` without `from_program` | 1024 each | its own, 8192 |
+  | a fault of the kernel's own inside an entry from a program | 6392 | call stack, 16384 (may fill it) |
+
+  The ordinary image: 5352, 1104, 6456. Measured in the smoke boot: see
+  the `TEST the call stack was used` line, compared as before.
+
 ## 11. How it is checked
 
 - `hal` is under the workspace lints (no `unsafe`, no panics, no unchecked arithmetic,

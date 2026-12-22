@@ -34,7 +34,7 @@
 
 use columen_hal::descriptors::{debug, flag, vector, Frame, KERNEL_CODE, USER_CODE};
 use columen_hal::syscall;
-use core::fmt::Write;
+use columen_hal::uart::Log;
 
 /// What the processor's own registers said when the entry was made.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -146,12 +146,9 @@ pub fn trap(
     places: Places,
     mask: impl FnOnce() -> u64,
     core: Option<u64>,
-    log: &mut impl Write,
+    log: &mut impl Log,
     loud: bool,
 ) -> Trapped {
-    macro_rules! say {
-        ($($arg:tt)*) => { let _ = writeln!(log, $($arg)*); };
-    }
     // The entry code found the core from the stack it runs on. A
     // stack that is no core's is no state to go on from, whoever
     // made the entry.
@@ -216,14 +213,16 @@ pub fn trap(
         && masked
     {
         if loud {
-            say!("columen: TEST single step at the first instruction of the call entry: going on");
+            log.text(
+                "columen: TEST single step at the first instruction of the call entry: going on\n",
+            );
         }
         return Trapped::Return;
     }
     if from_kernel && frame.vector == GENERAL_PROTECTION && frame.rip == places.restore {
         frame.rip = places.refused;
         if loud {
-            say!("columen: TEST the processor refused a saved state: going on without it");
+            log.text("columen: TEST the processor refused a saved state: going on without it\n");
         }
         return Trapped::Return;
     }
@@ -233,46 +232,54 @@ pub fn trap(
 
 /// Write what was saved to the log, under the reason the machine
 /// stops for.
-pub fn stop(frame: &Frame, told: Told, log: &mut impl Write, why: &str) {
-    macro_rules! say {
-        ($($arg:tt)*) => { let _ = writeln!(log, $($arg)*); };
-    }
+pub fn stop(frame: &Frame, told: Told, log: &mut impl Log, why: &str) {
     let f = *frame;
-    say!(
-        "columen: STOP {why}: vector {} ({}), error {:#x}, at {:#x}",
-        f.vector,
-        name(f.vector),
-        f.error,
-        f.rip
-    );
-    say!(
-        "columen:   cs {:#x} ss {:#x} rflags {:#x} rsp {:#x} address {:#x} debug {:#x}",
-        f.cs,
-        f.ss,
-        f.rflags,
-        f.rsp,
-        told.address,
-        told.debug
-    );
-    say!(
-        "columen:   rax {:#x} rbx {:#x} rcx {:#x} rdx {:#x} rsi {:#x} rdi {:#x} rbp {:#x}",
-        f.rax,
-        f.rbx,
-        f.rcx,
-        f.rdx,
-        f.rsi,
-        f.rdi,
-        f.rbp
-    );
-    say!(
-        "columen:   r8 {:#x} r9 {:#x} r10 {:#x} r11 {:#x} r12 {:#x} r13 {:#x} r14 {:#x} r15 {:#x}",
-        f.r8,
-        f.r9,
-        f.r10,
-        f.r11,
-        f.r12,
-        f.r13,
-        f.r14,
-        f.r15
-    );
+    log.text("columen: STOP ");
+    log.text(why);
+    log.text(": vector ");
+    log.decimal(f.vector);
+    log.text(" (");
+    log.text(name(f.vector));
+    log.text("), error ");
+    log.hex(f.error);
+    log.text(", at ");
+    log.hex(f.rip);
+    log.text("\n");
+    let mut line = |words: &[(&str, u64)]| {
+        log.text("columen:  ");
+        for (name, value) in words {
+            log.text(" ");
+            log.text(name);
+            log.text(" ");
+            log.hex(*value);
+        }
+        log.text("\n");
+    };
+    line(&[
+        ("cs", f.cs),
+        ("ss", f.ss),
+        ("rflags", f.rflags),
+        ("rsp", f.rsp),
+        ("address", told.address),
+        ("debug", told.debug),
+    ]);
+    line(&[
+        ("rax", f.rax),
+        ("rbx", f.rbx),
+        ("rcx", f.rcx),
+        ("rdx", f.rdx),
+        ("rsi", f.rsi),
+        ("rdi", f.rdi),
+        ("rbp", f.rbp),
+    ]);
+    line(&[
+        ("r8", f.r8),
+        ("r9", f.r9),
+        ("r10", f.r10),
+        ("r11", f.r11),
+        ("r12", f.r12),
+        ("r13", f.r13),
+        ("r14", f.r14),
+        ("r15", f.r15),
+    ]);
 }

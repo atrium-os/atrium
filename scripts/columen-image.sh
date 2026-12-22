@@ -123,7 +123,7 @@ python3 "$ROOT/scripts/columen-frames.py" "$KERNEL" >&2 || {
 # The same check must refuse the image with a fault added to what it
 # read: a frame of 9 KiB, two functions that call each other, a frame
 # whose size it cannot read.
-for planted in frame cycle move; do
+for planted in frame cycle move pointer; do
     if python3 "$ROOT/scripts/columen-frames.py" "$KERNEL" --planted "$planted" >/dev/null 2>&1; then
         echo "the check of stack frames did not find a planted fault: $planted" >&2; exit 1
     fi

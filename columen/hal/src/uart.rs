@@ -98,6 +98,80 @@ impl<P: Ports> Serial<P> {
     }
 }
 
+/// A log written without `core::fmt`: text and numbers, each by a
+/// call that calls nothing through a pointer. Everything the kernel
+/// says on a path from a trap is said with this, so that how deep
+/// that path goes on a core's stack can be read from the image
+/// (review of 90426c2); `core::fmt` reaches its arguments through
+/// pointers and stays where the kernel boots.
+pub trait Log {
+    /// Text as it is. A line feed ends a line.
+    fn text(&mut self, text: &str);
+
+    /// A number in hexadecimal: `0x`, then its digits without
+    /// leading zeros.
+    fn hex(&mut self, value: u64) {
+        let mut digits = [b'0'; 16];
+        let mut used = 0usize;
+        for place in (0..16u32).rev() {
+            let digit = value.checked_shr(place.saturating_mul(4)).unwrap_or(0) & 15;
+            if digit == 0 && used == 0 && place != 0 {
+                continue;
+            }
+            let digit = u8::try_from(digit).unwrap_or(0);
+            let byte = if digit < 10 {
+                b'0'.saturating_add(digit)
+            } else {
+                b'a'.saturating_add(digit.saturating_sub(10))
+            };
+            if let Some(to) = digits.get_mut(used) {
+                *to = byte;
+            }
+            used = used.saturating_add(1);
+        }
+        self.text("0x");
+        self.text(
+            digits
+                .get(..used)
+                .and_then(|d| core::str::from_utf8(d).ok())
+                .unwrap_or("?"),
+        );
+    }
+
+    /// A number in decimal.
+    fn decimal(&mut self, value: u64) {
+        // The digits from the last: 20 are enough for any number.
+        let mut digits = [b'0'; 20];
+        let mut first = digits.len();
+        let mut left = value;
+        loop {
+            first = first.saturating_sub(1);
+            let digit = u8::try_from(left.checked_rem(10).unwrap_or(0)).unwrap_or(0);
+            if let Some(to) = digits.get_mut(first) {
+                *to = b'0'.saturating_add(digit);
+            }
+            left = left.checked_div(10).unwrap_or(0);
+            if left == 0 || first == 0 {
+                break;
+            }
+        }
+        self.text(
+            digits
+                .get(first..)
+                .and_then(|d| core::str::from_utf8(d).ok())
+                .unwrap_or("?"),
+        );
+    }
+}
+
+/// Whatever takes text takes a log: the serial line, and a string in
+/// a test. Only `write_str` is called, which formats nothing.
+impl<W: fmt::Write> Log for W {
+    fn text(&mut self, text: &str) {
+        let _ = self.write_str(text);
+    }
+}
+
 impl<P: Ports> fmt::Write for Serial<P> {
     /// A line feed goes out as carriage return and line feed.
     fn write_str(&mut self, s: &str) -> fmt::Result {
@@ -125,6 +199,32 @@ mod tests {
     use super::*;
     use core::fmt::Write;
     use std::vec::Vec;
+
+    /// The log's numbers are the ones `core::fmt` would write.
+    #[test]
+    fn a_log_writes_numbers_as_the_formatter_does() {
+        use std::string::String;
+        for value in [
+            0u64,
+            1,
+            9,
+            10,
+            15,
+            16,
+            255,
+            0x1000,
+            1_000_000,
+            0xffff_8000_0000_0000,
+            u64::MAX - 1,
+            u64::MAX,
+        ] {
+            let mut ours = String::new();
+            ours.hex(value);
+            ours.text(" ");
+            ours.decimal(value);
+            assert_eq!(ours, std::format!("{value:#x} {value}"));
+        }
+    }
 
     /// A port that is ready after `busy` looks at its status, every
     /// time, and records what is written.
