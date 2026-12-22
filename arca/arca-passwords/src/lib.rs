@@ -115,6 +115,23 @@ pub fn site_words(site: &str) -> String {
     site.to_string()
 }
 
+/// The link scheme Passwords takes (`[[links]]` in its manifest):
+/// `org.atrium.passwords:item/<32 hex>` opens it on that sign-in, as the
+/// Terminal's `arca-pass show|copy` asks (passwords.md §12.3).
+pub const LINK_SCHEME: &str = "org.atrium.passwords";
+
+/// The sign-in a link opens Passwords on, if it is one.
+pub fn item_link(url: &str) -> Option<[u8; 16]> {
+    let rest = url.get(..LINK_SCHEME.len() + 1).filter(|p| p.eq_ignore_ascii_case(&format!("{LINK_SCHEME}:")))
+        .and_then(|_| url.get(LINK_SCHEME.len() + 1..))?;
+    arca_pass::parse_id(rest.strip_prefix("item/")?)
+}
+
+/// The link that opens Passwords on `id`.
+pub fn link_for(id: &[u8; 16]) -> String {
+    format!("{LINK_SCHEME}:item/{}", arca_pass::hex(id))
+}
+
 /// What a person types as a site: a bare host means `https://host`.
 pub fn site_from_words(s: &str) -> String {
     let s = s.trim().trim_end_matches('/');

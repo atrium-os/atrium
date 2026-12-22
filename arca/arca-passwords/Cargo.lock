@@ -33,12 +33,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "arca-pass"
+version = "0.1.0"
+
+[[package]]
 name = "arca-passwords"
 version = "0.1.0"
 dependencies = [
+ "arca-pass",
  "arca-store",
  "arcad",
  "atrium-chrome",
+ "atrium-open",
  "fresco-client",
  "pergola",
  "tempfile",
@@ -155,6 +161,14 @@ dependencies = [
 name = "atrium-listen"
 version = "0.1.0"
 dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "atrium-open"
+version = "0.1.0"
+dependencies = [
+ "atrium-fdpass",
  "libc",
 ]
 

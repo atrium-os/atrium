@@ -401,8 +401,9 @@ window.
   never named: arcad's sheet names it), arcad's bodies, the list parsed
   and printed (TSV or JSON, store text cleaned of control and bidi
   characters), and the answer frames: `ESC ] 7770 ; ok ; status ; left ;
-  base64 BEL CR`, at most 768 bytes each (a FreeBSD pty's input queue is
-  1920 at 9600), the rest fetched with `more` without a press for 30 s.
+  token ; base64 BEL CR`. The first frame has no data; each data frame
+  (at most 768 bytes: a FreeBSD pty's input queue is 1920 at 9600) is
+  typed only for `more <token>`, without a press, for 30 s.
   arcad's tests check its constants, bodies, list reading and site
   spelling against arcad's own (`arca_pass_matches_arcad`).
 - **The Terminal** (P3c): stoa-term takes `pass` with `PassOp`;
@@ -419,7 +420,39 @@ window.
   spells a bare host as `https://host`, decodes the frames, and exits with
   arcad's status. `scripts/arca-pass-script-test.py` runs it under a real
   pty (19 checks; removing `-echo` fails one).
-- Limits: `list` gives the first page (one press is one answer; the list
-  says when Passwords has more). `show` and `copy` answer "not yet" until
-  P3d opens Passwords on the item.
+- Limits: `list` gives the first page (one press is one answer).
+
+### 12.3 P3 review taken in, and P3d (2026-12-22)
+
+Review: docs/reviews/2026-12-22-passwords-p3-review.md (no High).
+
+- **PW3c-M1, answers bound to the asker.** The Terminal (or stoad, for a
+  Stoa tab) records the pty's foreground process group when a `pass`
+  request comes, and types a frame only while that group still has the
+  pty and it reads quietly; a `more` from another group is dropped. The
+  first frame, typed when arcad answers (perhaps long after the press),
+  carries no data, and every data frame answers a `more` carrying the
+  answer's random token. So a password prompt that takes the pty over
+  (even in the same process group, as in a script) gets at most the
+  data-free first frame. `scripts/arca-pass-script-test.py` check 21 kills
+  `arca-pass` while arcad answers and puts a quiet `read` in its place
+  against a model of that rule; a Terminal that sends data in the first
+  frame fails it.
+- **PW3c-L1.** A list cut at one answer exits 100 and says so on stderr;
+  JSON has `"truncated": true`.
+- **P3d, show and copy.** Passwords declares `[[links]] schemes =
+  ["org.atrium.passwords"]` and takes `org.atrium.passwords:item/<id>` on
+  its document channel: it reads the list again, chooses that sign-in on
+  the Sign-ins tab and says "Opened from a workspace's request: Show or
+  Copy it here"; nothing is shown or copied until the person presses Show
+  or Copy there (Sigillum's sheet as always). The Terminal asks "W asks to
+  open a sign-in in Passwords (you'll see which there)" and on the press
+  asks Monstrator (`open-uri`, new in the Terminal's manifest) to open the
+  link, which spends the press. Two Cancels in a row pause those asks in
+  that tab for 10 minutes (PW3c-L2). The value never reaches the Terminal
+  or the workspace.
+- Open: an app that declares the same scheme is offered beside Passwords
+  in Monstrator's sheet (the person's choice of default, as for any
+  scheme); a link names an item id, which is no secret. Pergola has no
+  window raise: an open Passwords window is not brought to the front.
 

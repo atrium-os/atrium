@@ -17,6 +17,11 @@ clipboard = true  # Copy: a sensitive entry, cleared after 60 s
 network  = "none"
 embeds   = []
 
+# `arca-pass show|copy` in a workspace opens this window on the sign-in
+# (passwords.md §12.3): the link names the item, nothing else.
+[[links]]
+schemes = ["org.atrium.passwords"]
+
 [supervision]
 restart   = "on-crash"
 instances = "single"

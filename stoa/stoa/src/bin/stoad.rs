@@ -316,6 +316,7 @@ fn restore_sessions(reg: &Reg, store: &Arc<Store>, only: Option<(u32, &str)>) {
                 restore: Some(ps),
                 pending_clip: None,
                 pending_ask: None,
+                pass_asker: None,
             }),
         });
         map.insert(name.clone(), state.clone());
@@ -596,6 +597,10 @@ struct Inner {
     /// with the next grid-sync diff; the Terminal answers on that pane's
     /// input (homes.md §5.5).
     pending_ask: Option<String>,
+    /// The pty and foreground process group a `pass` request came from:
+    /// its answers (`Control::QuietInput`) go only there, only while that
+    /// group still has the pty.
+    pass_asker: Option<(i32, i32)>,
 }
 
 impl Inner {
@@ -1101,6 +1106,7 @@ fn adopt(reg: &Reg, name: &str, app: &str, pid: i32, procdesc: std::os::fd::Owne
                         restore: None,
                         pending_clip: None,
                         pending_ask: None,
+                pass_asker: None,
                     }),
                 });
                 map.insert(name.to_string(), state.clone());
@@ -1282,6 +1288,7 @@ fn mint(reg: &Reg, name: &str, target: &str, uid: u32, persona: &str) -> Result<
             restore: None,
             pending_clip: None,
             pending_ask: None,
+                pass_asker: None,
         }),
     });
     map.insert(name.to_string(), state.clone());
@@ -1451,9 +1458,14 @@ fn recv_loop(name: String, state: Arc<SessionState>, udp: Link, reg: Reg) {
                                 // pty that reads quietly (`stoa::quiet`), and
                                 // checked now, as it is typed.
                                 Some(Control::QuietInput(b)) => {
-                                    match inner.active_pty() {
-                                        Some(fd) if stoa::quiet(fd) => quiet_out = Some((fd, b)),
-                                        _ => eprintln!("stoad: {name:?}: a quiet answer for a pty that echoes; dropped"),
+                                    match inner.pass_asker {
+                                        Some((fd, g)) if inner.active_pty() == Some(fd) && stoa::quiet(fd) && stoa::foreground(fd) == Some(g) => {
+                                            quiet_out = Some((fd, b))
+                                        }
+                                        _ => {
+                                            eprintln!("stoad: {name:?}: a quiet answer for a pty that echoes or another program; dropped");
+                                            inner.pass_asker = None;
+                                        }
                                     }
                                 }
                                 // Client opts into grid-sync: OUTPUT becomes
@@ -1983,11 +1995,22 @@ fn reader(name: String, win_idx: usize, pane_idx: usize, pty_fd: i32, state: Arc
             // A request that carries the person's data is answered only
             // to a pty reading quietly; one asked from a shell's prompt (or
             // with echo on) is dropped here, never shown.
+            // It is also bound to the process group that asked: answers go
+            // to that pty only while that group has it, and `more` must
+            // come from the group the answer began with.
+            let fd = inner.windows[win_idx].panes[pane_idx].pty_fd;
             let ask = ask.filter(|a| {
-                let fd = inner.windows[win_idx].panes[pane_idx].pty_fd;
-                let ok = !a.starts_with("pass ") || stoa::quiet(fd);
+                if !a.starts_with("pass ") {
+                    return true;
+                }
+                let group = stoa::foreground(fd);
+                let ok = stoa::quiet(fd) && group.is_some()
+                    && (!a.starts_with("pass more ") || inner.pass_asker == group.map(|g| (fd, g)));
                 if !ok {
-                    eprintln!("stoad: a pass request from a pty that echoes; dropped");
+                    eprintln!("stoad: a pass request from a pty that echoes, or another program; dropped");
+                    inner.pass_asker = None;
+                } else if has_keys {
+                    inner.pass_asker = group.map(|g| (fd, g));
                 }
                 ok
             });

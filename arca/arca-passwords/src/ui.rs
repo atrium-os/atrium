@@ -40,6 +40,9 @@ pub enum Msg {
     Revealed { id: [u8; 16], got: Result<Secret, String> },
     /// A change came back: what to say, or why not.
     Done(Result<String, String>),
+    /// A link asked to open on this sign-in (a workspace's `arca-pass show`
+    /// or `copy`, after the person's press in the Terminal).
+    Opened([u8; 16]),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -400,11 +403,13 @@ pub struct Run {
     revealing: Option<[u8; 16]>,
     /// The row whose password `view.secret` holds.
     on_screen: Option<[u8; 16]>,
+    /// A sign-in a link asked for, chosen once the list has it.
+    wanted: Option<[u8; 16]>,
 }
 
 impl Run {
     pub fn new(view: PasswordsView) -> Run {
-        Run { view, book: Book::default(), editing: None, note: "Reading…".into(), said: String::new(), revealing: None, on_screen: None }
+        Run { view, book: Book::default(), editing: None, note: "Reading…".into(), said: String::new(), revealing: None, on_screen: None, wanted: None }
     }
 
     fn tab(&self) -> Tab {
@@ -422,6 +427,9 @@ impl Run {
                 self.book.entries = v;
                 self.book.truncated = cut;
                 self.note = "No sign-ins saved.".into();
+                if let Some(id) = self.wanted.take() {
+                    self.choose(id);
+                }
             }
             Msg::Listed(Err(why)) | Msg::DeletedListed(Err(why)) | Msg::Passkeys(Err(why)) => {
                 self.book.entries.clear();
@@ -444,6 +452,17 @@ impl Run {
                     }
                 }
             }
+            Msg::Opened(id) => {
+                // Nothing is shown: the person presses Show or Copy here.
+                self.view.tab.set(0);
+                self.book.tab = Tab::SignIns;
+                self.book.search.clear();
+                self.view.search.update(|t| t.set_text(""));
+                self.editing = None;
+                self.book.hide();
+                self.wanted = Some(id);
+                out.push(Effect::Refresh);
+            }
             Msg::Done(got) => {
                 self.said = match got {
                     Ok(words) => words,
@@ -454,6 +473,16 @@ impl Run {
         }
         self.settle();
         out
+    }
+
+    /// Choose the sign-in a link asked for, if the list has it.
+    fn choose(&mut self, id: [u8; 16]) {
+        if self.book.entries.iter().any(|e| e.id == id) {
+            self.book.selected = Some(id);
+            self.said = "Opened from a workspace's request: Show or Copy it here".into();
+        } else {
+            self.said = "The sign-in a workspace asked about isn't here".into();
+        }
     }
 
     pub fn action(&mut self, a: Action) -> Vec<Effect> {

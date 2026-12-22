@@ -291,3 +291,33 @@ fn copy_is_only_of_a_shown_password_and_marked_sensitive_by_the_copier() {
     assert!(!r.view.key(&ctrl_c), "hidden: nothing to copy");
     assert_eq!(r.copied.lock().unwrap().len(), 1);
 }
+
+#[test]
+fn a_link_opens_the_window_on_its_sign_in_and_shows_nothing() {
+    assert_eq!(arca_passwords::item_link(&arca_passwords::link_for(&[2; 16])), Some([2; 16]));
+    assert_eq!(arca_passwords::item_link("ORG.ATRIUM.PASSWORDS:item/02020202020202020202020202020202"), Some([2; 16]));
+    for bad in ["org.atrium.passwords:item/0202", "org.atrium.passwords:show/02020202020202020202020202020202",
+                "mailto:item/02020202020202020202020202020202", "org.atrium.passwords:item/02020202020202020202020202020202x", ""] {
+        assert_eq!(arca_passwords::item_link(bad), None, "{bad}");
+    }
+    let mut r = Rig::new();
+    r.act(Action::Tab(2));
+    r.effects.clear();
+    r.effects.extend(r.run.msg(Msg::Opened([2; 16])));
+    r.frame();
+    assert_eq!(r.effects, vec![Effect::Refresh], "read again first");
+    assert_eq!(r.run.book.tab, arca_passwords::Tab::SignIns);
+    // The fresh list has it: chosen, nothing shown, nothing asked of arcad.
+    r.effects.clear();
+    r.effects.extend(r.run.msg(Msg::Listed(Ok((vec![entry(1, "https://mail.example.com", "ana", 0), entry(2, "https://bank.example.com", "bo", 0)], false)))));
+    r.frame();
+    assert_eq!(r.run.book.selected, Some([2; 16]));
+    assert!(r.run.book.shown.is_none() && r.effects.is_empty());
+    assert!(r.says("Show or Copy it here"), "{:?}", r.texts());
+    // One it doesn't have: said so, nothing chosen.
+    r.act(Action::Select([1; 16]));
+    r.effects.extend(r.run.msg(Msg::Opened([7; 16])));
+    r.effects.extend(r.run.msg(Msg::Listed(Ok((vec![entry(1, "https://mail.example.com", "ana", 0)], false)))));
+    r.frame();
+    assert!(r.says("isn't here"), "{:?}", r.texts());
+}

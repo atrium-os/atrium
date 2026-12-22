@@ -9,13 +9,19 @@
 //! are not exactly canonical are refused, never repaired: what the person
 //! is shown is what arcad gets.
 //!
-//! An answer is one OSC frame on one line, `ESC ] 7770 ; ok ; <status> ;
-//! <left> ; <base64> BEL CR`, with nothing else outside the frame. A long
-//! answer is cut into frames of at most [`CHUNK`] bytes, so one line fits
-//! a pty's canonical input queue; `left` says how many follow, each fetched
-//! with `more` (no press: the person already said yes to the whole answer).
-//! The Terminal sends a frame only while the pty has ECHO off and ICANON on,
-//! as the script sets it (a shell's line editor runs with ICANON off).
+//! An answer is frames, each one OSC on one line, `ESC ] 7770 ; ok ;
+//! <status> ; <left> ; <token> ; <base64> BEL CR`, with nothing else
+//! outside the frame. The first frame carries no data: it is typed when
+//! arcad answers, perhaps long after the press, to whoever reads the pty
+//! then. Each data frame (at most [`CHUNK`] bytes, so one line fits a pty's
+//! canonical input queue) is typed only in answer to `more <token>` (no
+//! press: the person already said yes to the whole answer), so only a
+//! program that read the first frame and speaks this protocol gets data;
+//! the token is random per answer. The Terminal sends a frame
+//! only while the pty has ECHO off and ICANON on, as the script sets it (a
+//! shell's line editor runs with ICANON off), and while the foreground
+//! process group is still the one that asked: a password prompt that takes
+//! over the pty gets nothing.
 //!
 //! No dependencies, so the Terminal, stoa-term and arcad's tests share it.
 
@@ -61,8 +67,8 @@ pub enum PassOp {
     /// Open Passwords on this sign-in (its own Show and Copy do the rest).
     Show(Id),
     Copy(Id),
-    /// The next frame of the answer being given.
-    More,
+    /// The next frame of the answer with this token.
+    More(Id),
 }
 
 impl PassOp {
@@ -81,7 +87,7 @@ impl PassOp {
         Some(match (op, a, b) {
             ("list", None, None) => PassOp::List { json: false },
             ("list-json", None, None) => PassOp::List { json: true },
-            ("more", None, None) => PassOp::More,
+            ("more", Some(t), None) => PassOp::More(parse_id(t)?),
             ("delete", Some(i), None) => PassOp::Delete(parse_id(i)?),
             ("show", Some(i), None) => PassOp::Show(parse_id(i)?),
             ("copy", Some(i), None) => PassOp::Copy(parse_id(i)?),
@@ -101,7 +107,7 @@ impl PassOp {
         match self {
             PassOp::List { json: false } => "list".into(),
             PassOp::List { json: true } => "list-json".into(),
-            PassOp::More => "more".into(),
+            PassOp::More(t) => format!("more {}", hex(t)),
             PassOp::Delete(id) => format!("delete {}", hex(id)),
             PassOp::Show(id) => format!("show {}", hex(id)),
             PassOp::Copy(id) => format!("copy {}", hex(id)),
@@ -112,7 +118,7 @@ impl PassOp {
     /// Whether this needs the person's press (`more` is part of an answer
     /// they already said yes to).
     pub fn pressed(&self) -> bool {
-        !matches!(self, PassOp::More)
+        !matches!(self, PassOp::More(_))
     }
 
     /// What the person is asked, and the button that says yes. An item is
@@ -126,7 +132,7 @@ impl PassOp {
             }
             PassOp::Delete(_) => (format!("{ws} asks to delete a sign-in (you'll see which next)"), "Delete"),
             PassOp::Show(_) | PassOp::Copy(_) => (format!("{ws} asks to open a sign-in in Passwords (you'll see which there)"), "Open Passwords"),
-            PassOp::More => (String::new(), ""),
+            PassOp::More(_) => (String::new(), ""),
         }
     }
 
@@ -143,7 +149,7 @@ impl PassOp {
                 b.push(2); // generate
                 Some((wire::PW_SET, b))
             }
-            PassOp::Show(_) | PassOp::Copy(_) | PassOp::More => None,
+            PassOp::Show(_) | PassOp::Copy(_) | PassOp::More(_) => None,
         }
     }
 }
@@ -316,18 +322,19 @@ fn flag_words(f: u8) -> String {
 }
 
 /// The list as `arca-pass list` prints it: `ITEM<TAB>SITE<TAB>ACCOUNT<TAB>FLAGS`
-/// per line, and a last `#` line when Passwords has more than one answer
-/// holds.
-pub fn list_text(rows: &[Row], more: bool) -> Vec<u8> {
+/// per line. A list cut at one answer is answered with [`TRUNCATED`].
+pub fn list_text(rows: &[Row]) -> Vec<u8> {
     let mut out = String::new();
     for r in rows {
         out.push_str(&format!("{}\t{}\t{}\t{}\n", hex(&r.id), clean(&r.site), clean(&r.account), flag_words(r.flags)));
     }
-    if more {
-        out.push_str("# more sign-ins than one answer holds: see Passwords\n");
-    }
     out.into_bytes()
 }
+
+/// The status of a list that has more sign-ins than one answer holds:
+/// the rows still go to stdout, the script says so on stderr and exits
+/// with it, so a partial list is never taken for the whole.
+pub const TRUNCATED: u8 = 100;
 
 /// The list as `arca-pass list --json` prints it.
 pub fn list_json(rows: &[Row], more: bool) -> Vec<u8> {
@@ -347,7 +354,7 @@ pub fn list_json(rows: &[Row], more: bool) -> Vec<u8> {
             )
         })
         .collect();
-    format!("{{\"sign_ins\":[{}],\"complete\":{}}}\n", items.join(","), !more).into_bytes()
+    format!("{{\"sign_ins\":[{}],\"truncated\":{}}}\n", items.join(","), more).into_bytes()
 }
 
 fn json_str(s: &str) -> String {
@@ -376,20 +383,19 @@ pub fn status_words(status: u8) -> &'static str {
         6 => "Arca is full",
         10 => "that sign-in already exists",
         12 => "not supported in this workspace's persona yet",
+        TRUNCATED => "more sign-ins than one answer holds; open Passwords to see them all",
         _ => "Arca refused",
     }
 }
 
-/// The frames of an answer: `body` cut into [`CHUNK`]s (one frame for an
-/// empty body), each `ESC ] 7770 ; ok ; status ; left ; base64 BEL CR`.
-pub fn frames(status: u8, body: &[u8]) -> Vec<Vec<u8>> {
-    let parts: Vec<&[u8]> = if body.is_empty() { vec![&[][..]] } else { body.chunks(CHUNK).collect() };
+/// The frames of an answer, each `ESC ] 7770 ; ok ; status ; left ; token ;
+/// base64 BEL CR`: first one with no data, whose `left` counts the rest,
+/// then `body` in [`CHUNK`]s.
+pub fn frames(status: u8, token: &Id, body: &[u8]) -> Vec<Vec<u8>> {
+    let parts: Vec<&[u8]> = body.chunks(CHUNK).collect();
     let n = parts.len();
-    parts
-        .into_iter()
-        .enumerate()
-        .map(|(i, p)| format!("\x1b]7770;ok;{status};{};{}\x07\r", n - 1 - i, base64(p)).into_bytes())
-        .collect()
+    let frame = |left: usize, p: &[u8]| format!("\x1b]7770;ok;{status};{left};{};{}\x07\r", hex(token), base64(p)).into_bytes();
+    std::iter::once(frame(n, &[])).chain(parts.into_iter().enumerate().map(|(i, p)| frame(n - 1 - i, p))).collect()
 }
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -416,7 +422,7 @@ mod tests {
 
     #[test]
     fn words_are_canonical_or_refused() {
-        for ok in ["list", "list-json", "more", "delete 00112233445566778899aabbccddeeff", "new https://example.org me@x.org", "new https://a.example:8443 bob"] {
+        for ok in ["list", "list-json", "more 0123456789abcdef0123456789abcdef", "delete 00112233445566778899aabbccddeeff", "new https://example.org me@x.org", "new https://a.example:8443 bob"] {
             let op = PassOp::parse(ok.as_bytes()).unwrap_or_else(|| panic!("{ok}"));
             assert_eq!(op.words(), ok);
         }
@@ -427,7 +433,7 @@ mod tests {
             "new https://Example.org me", "new https://example.org:443 me", "new https://example.org/ me",
             "new https://example.org me\u{202E}gro", "new https://example.org me\tx", "new https://example.org",
             "new https://1.2.3.4 me", "new https://example.org:0 me", "new https://-a.org me", "pass list",
-            "new https://example.org a b",
+            "new https://example.org a b", "more",
         ] {
             assert_eq!(PassOp::parse(bad.as_bytes()), None, "{bad:?}");
         }
@@ -473,12 +479,12 @@ mod tests {
         let (rows, more) = parse_list(&b).expect("parses");
         assert!(more);
         assert_eq!(rows.len(), 2);
-        let t = String::from_utf8(list_text(&rows, more)).expect("utf-8");
-        assert_eq!(t.lines().count(), 3);
+        let t = String::from_utf8(list_text(&rows)).expect("utf-8");
+        assert_eq!(t.lines().count(), 2);
         assert!(t.contains("07070707070707070707070707070707\thttps://a.example\tme[2Jx\treused\n"), "{t}");
         assert!(!t.chars().any(|c| (c.is_control() && c != '\n' && c != '\t') || is_bidi_control(c)));
         let j = String::from_utf8(list_json(&rows, more)).expect("utf-8");
-        assert!(j.contains("\"account\":\"me[2Jx\"") && j.contains("\"complete\":false"), "{j}");
+        assert!(j.contains("\"account\":\"me[2Jx\"") && j.contains("\"truncated\":true"), "{j}");
         // Trailing bytes, and a count over the cap, are refused.
         let mut t2 = b.clone();
         t2.push(0);
@@ -492,11 +498,13 @@ mod tests {
     #[test]
     fn frames_are_one_line_each_with_nothing_outside() {
         let body: Vec<u8> = (0..=255u8).cycle().take(CHUNK * 2 + 5).collect();
-        let fs = frames(0, &body);
-        assert_eq!(fs.len(), 3);
+        let tok = [0x5a; 16];
+        let fs = frames(0, &tok, &body);
+        assert_eq!(fs.len(), 4);
+        assert_eq!(fs[0], format!("\x1b]7770;ok;0;3;{};\x07\r", hex(&tok)).into_bytes(), "the first frame has no data");
         let mut back = Vec::new();
         for (i, f) in fs.iter().enumerate() {
-            let head = format!("\x1b]7770;ok;0;{};", 2 - i);
+            let head = format!("\x1b]7770;ok;0;{};{};", 3 - i, hex(&tok));
             assert!(f.starts_with(head.as_bytes()));
             assert!(f.ends_with(b"\x07\r"));
             let inner = &f[head.len()..f.len() - 2];
@@ -506,7 +514,7 @@ mod tests {
             back.extend(unbase64(inner));
         }
         assert_eq!(back, body);
-        assert_eq!(frames(3, b""), vec![b"\x1b]7770;ok;3;0;\x07\r".to_vec()]);
+        assert_eq!(frames(3, &[0; 16], b""), vec![format!("\x1b]7770;ok;3;0;{};\x07\r", "0".repeat(32)).into_bytes()]);
     }
 
     fn unbase64(s: &[u8]) -> Vec<u8> {
@@ -535,7 +543,7 @@ mod tests {
         assert_eq!(b[0], 1);
         assert_eq!(*b.last().unwrap(), 2);
         assert_eq!(PassOp::Show([0; 16]).request(), None);
-        assert_eq!(PassOp::More.request(), None);
-        assert!(!PassOp::More.pressed());
+        assert_eq!(PassOp::More([0; 16]).request(), None);
+        assert!(!PassOp::More([0; 16]).pressed());
     }
 }

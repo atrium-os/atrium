@@ -23,9 +23,11 @@
 //!   portcullisd `WorkspaceAsk` for arcad with the press, off the window's
 //!   thread (a delete waits for arcad's own sheet), and answers in
 //!   `arca_pass::frames`. These answers carry the person's data, so they
-//!   are typed only while the pty reads quietly (`stoa::quiet`, checked when
-//!   the request comes and again for each frame; stoad checks for a Stoa
-//!   tab), and a request from a pty that echoes is dropped unanswered.
+//!   are typed only while the pty reads quietly (`stoa::quiet`) and the
+//!   process group that asked still has it (`stoa::foreground`), checked
+//!   when the request comes and again for each frame (stoad checks for a
+//!   Stoa tab); a request from a pty that echoes is dropped unanswered, and
+//!   `more` must carry the answer's random token.
 //!
 //! Cancel (or Esc) answers `cancel`. Answers go on the pty's input.
 
@@ -125,21 +127,68 @@ impl PassJob {
 
     /// Ask arcad, through portcullisd, for `op` of workspace `ws`, spending
     /// the press `activation`.
-    pub fn start(ws: &str, op: arca_pass::PassOp, activation: [u8; 16]) -> std::io::Result<PassJob> {
+    pub fn start(ws: &str, op: arca_pass::PassOp, activation: [u8; 16], token: [u8; 16]) -> std::io::Result<PassJob> {
         let (wake, mut tell) = std::os::unix::net::UnixStream::pair()?;
         let (tx, rx) = std::sync::mpsc::channel();
         let ws = ws.to_string();
         std::thread::spawn(move || {
-            let _ = tx.send(pass_answer(&ws, &op, activation));
+            let frames = match op {
+                arca_pass::PassOp::Show(id) | arca_pass::PassOp::Copy(id) => open_passwords(&id, activation, &token),
+                op => pass_answer(&ws, &op, activation, &token),
+            };
+            let _ = tx.send(frames);
             let _ = std::io::Write::write_all(&mut tell, b"!");
         });
         Ok(PassJob { wake, rx })
     }
 }
 
+/// Where Monstrator listens in the Terminal's jail (`open-uri`).
+const MONSTRATOR: &str = "/atrium/sockets/monstrator/monstrator.sock";
+
+/// Open Passwords on sign-in `id` (its `[[links]]` scheme, through
+/// Monstrator, spending the press): the value never comes here.
+fn open_passwords(id: &[u8; 16], activation: [u8; 16], token: &[u8; 16]) -> Vec<Vec<u8>> {
+    use std::io::{BufRead, BufReader, Write};
+    let url = format!("org.atrium.passwords:item/{}", arca_pass::hex(id));
+    let ask = serde_json::json!({ "OpenLink": { "url": url, "activation": activation, "choose": false } });
+    let asked = (|| -> std::io::Result<String> {
+        let mut s = std::os::unix::net::UnixStream::connect(MONSTRATOR)?;
+        s.set_read_timeout(Some(Duration::from_secs(130)))?;
+        let mut line = ask.to_string().into_bytes();
+        line.push(b'\n');
+        s.write_all(&line)?;
+        let mut back = String::new();
+        BufReader::new(s).take(16 * 1024).read_line(&mut back)?;
+        Ok(back)
+    })();
+    let (status, words) = match asked.as_deref().map(|l| serde_json::from_str::<serde_json::Value>(l.trim())) {
+        Ok(Ok(v)) if v == serde_json::json!("Opened") => (0, "opened in Passwords: Show or Copy it there\n".to_string()),
+        Ok(Ok(v)) => {
+            let why = v.pointer("/NotOpened/why").and_then(|w| w.as_str()).map(arca_pass::clean).unwrap_or_default();
+            (1, format!("Passwords didn't open: {why}\n"))
+        }
+        Ok(Err(_)) => (1, "Passwords didn't open: an odd answer\n".to_string()),
+        Err(e) => {
+            eprintln!("atrium-term-socket: Monstrator: {e}");
+            (1, "Passwords didn't open: links can't be opened from here\n".to_string())
+        }
+    };
+    arca_pass::frames(status, token, words.as_bytes())
+}
+
+/// A fresh random token for an answer.
+pub fn token() -> [u8; 16] {
+    let mut t = [0u8; 16];
+    // SAFETY: arc4random_buf fills exactly `t.len()` bytes of a live buffer.
+    unsafe { libc::arc4random_buf(t.as_mut_ptr().cast(), t.len()) };
+    t
+}
+
 /// The frames that answer `op`: arcad's status and what it gave, in words.
-fn pass_answer(ws: &str, op: &arca_pass::PassOp, activation: [u8; 16]) -> Vec<Vec<u8>> {
-    use arca_pass::{frames, hex, list_json, list_text, parse_list, status_words, PassOp};
+fn pass_answer(ws: &str, op: &arca_pass::PassOp, activation: [u8; 16], token: &[u8; 16]) -> Vec<Vec<u8>> {
+    use arca_pass::{hex, list_json, list_text, parse_list, status_words, PassOp, TRUNCATED};
+    let frames = |status, body: &[u8]| arca_pass::frames(status, token, body);
     let Some((code, body)) = op.request() else {
         return frames(12, b"not here: open Passwords for that\n");
     };
@@ -162,20 +211,22 @@ fn pass_answer(ws: &str, op: &arca_pass::PassOp, activation: [u8; 16]) -> Vec<Ve
     if status != arca_pass::wire::OK {
         return frames(status, format!("{}\n", status_words(status)).as_bytes());
     }
-    let text = match op {
+    let (status, text) = match op {
         PassOp::List { json } => match parse_list(&body) {
-            Some((rows, more)) if *json => list_json(&rows, more),
-            Some((rows, more)) => list_text(&rows, more),
+            Some((rows, more)) => {
+                let text = if *json { list_json(&rows, more) } else { list_text(&rows) };
+                (if more { TRUNCATED } else { 0 }, text)
+            }
             None => return frames(7, b"an odd answer from Arca\n"),
         },
         PassOp::New { .. } => match <[u8; 16]>::try_from(body.as_slice()) {
-            Ok(id) => format!("{}\n", hex(&id)).into_bytes(),
+            Ok(id) => (0, format!("{}\n", hex(&id)).into_bytes()),
             Err(_) => return frames(7, b"an odd answer from Arca\n"),
         },
-        PassOp::Delete(_) => b"deleted: it stays in Passwords' Recently deleted for 30 days\n".to_vec(),
-        _ => Vec::new(),
+        PassOp::Delete(_) => (0, b"deleted: it stays in Passwords' Recently deleted for 30 days\n".to_vec()),
+        _ => (0, Vec::new()),
     };
-    frames(0, &text)
+    frames(status, &text)
 }
 
 fn connect() -> Result<std::os::unix::net::UnixStream, String> {

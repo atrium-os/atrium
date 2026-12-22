@@ -110,8 +110,34 @@ fn main() {
     let (mtx, mrx) = mpsc::channel::<Msg>();
     {
         let wake = dirty.clone();
-        std::thread::spawn(move || worker(erx, mtx, wake));
+        let tx = mtx.clone();
+        std::thread::spawn(move || worker(erx, tx, wake));
     }
+    // Links that open this window on a sign-in (`[[links]]`, through
+    // Monstrator and portcullisd; passwords.md §12.3).
+    match atrium_open::Channel::connect() {
+        Ok(Some(mut ch)) => {
+            let (tx, wake) = (mtx.clone(), dirty.clone());
+            std::thread::spawn(move || loop {
+                match ch.recv_any(None) {
+                    Ok(Some(atrium_open::Message::Link(url))) => match arca_passwords::item_link(&url) {
+                        Some(id) => {
+                            if tx.send(Msg::Opened(id)).is_err() {
+                                return;
+                            }
+                            wake.store(true, Ordering::Release);
+                        }
+                        None => eprintln!("arca-passwords: a link refused: not a sign-in link"),
+                    },
+                    Ok(Some(_)) => eprintln!("arca-passwords: refused: Passwords opens no files"),
+                    Ok(None) | Err(_) => return,
+                }
+            });
+        }
+        Ok(None) => {}
+        Err(e) => eprintln!("arca-passwords: no link channel: {e}"),
+    }
+    drop(mtx);
     let _ = etx.send(Effect::Refresh);
     let mut was_visible = true;
 

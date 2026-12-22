@@ -105,10 +105,11 @@ pub enum Control {
     /// grid updates (self-healing on a flaky link). Triggers a full repaint.
     SyncMode,
     /// Client → server: an answer to a request that carries the person's
-    /// data (a workspace's `arca-pass`, passwords.md §12.1). stoad types it
-    /// into the active pane only while that pty has ECHO off and ICANON on
-    /// ([`quiet`]), as the asking script sets it; otherwise it is dropped,
-    /// so it can't land in a shell's line editor.
+    /// data (a workspace's `arca-pass`, passwords.md §12.2). stoad types it
+    /// into the pane that asked only while that pty has ECHO off and ICANON
+    /// on ([`quiet`]) and the process group that asked is still in the
+    /// foreground ([`foreground`]); otherwise it is dropped, so it can't
+    /// land in a shell's line editor or another program's password prompt.
     QuietInput(Vec<u8>),
 }
 
@@ -179,6 +180,16 @@ pub fn quiet(fd: i32) -> bool {
         return false;
     }
     t.c_lflag & libc::ECHO == 0 && t.c_lflag & libc::ICANON != 0
+}
+
+/// The foreground process group of the terminal on `fd` (a pty, either
+/// side): who reads it now. An answer meant for one program is typed only
+/// while the group that asked still has it (`arca-pass`, passwords.md
+/// §12.2).
+pub fn foreground(fd: i32) -> Option<i32> {
+    // SAFETY: tcgetpgrp reads only; a bad fd returns -1.
+    let g = unsafe { libc::tcgetpgrp(fd) };
+    (g > 0).then_some(g)
 }
 
 /// True if `seq` reveals a lost server→client datagram: the highest seq seen

@@ -66,6 +66,7 @@ dependencies = [
  "portcullis-ipc",
  "postcard",
  "serde",
+ "serde_json",
  "stoa",
  "stoa-proto",
  "stoa-term",
