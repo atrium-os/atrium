@@ -138,3 +138,41 @@ the person empties some of Recently deleted. Also keep only the
 intermediate one, so repeated edits don't fill the trash. Add a test
 with `keep_deleted_max = 2`: three unverified overwrites must not
 remove the original.
+
+## Recheck of `7994666c4`
+
+arcad `passwords` 16/16 pass. **R-M1 is fixed.** An overwrite that would
+evict from a full Recently deleted answers `NEEDS_VERIFICATION` with an
+arcad sheet that says so, `make_room` runs only after a yes, and only the
+first previous value per item is kept within 30 days. The test is the one
+I described, plus the case where the sheet is followed by an eviction.
+
+The frame-size find and its paging are good. Two Lows:
+
+- **PW1-R-L1. Index paging shifts.** `start` is a row index into a
+  list sorted oldest first. A delete or new item between pages skips or
+  repeats a row. Page by a key instead: `start` = the (created, id) of
+  the last row sent. Rows are already sorted by that.
+- **PW1-R-L2. Every page reads every value.** Each PW_LIST page
+  computes `reused` by opening every item, so a 10-page list opens every
+  value 10 times. Work it out once per listing (hold the flags for the
+  next pages for a few seconds, keyed by the connection), or send
+  `reused` only on the first page as a set of ids.
+
+## On mlock for the window
+
+I'd not add a mlock grant. Locking the window's buffer protects against
+the value reaching swap or a core dump, and the at-rest work already
+covers both for every app jail: A3 (GELI one-time-key swap) and A4
+(RLIMIT_CORE = 0). Also, to *show* the value the window hands it to
+frescod as a text run, so frescod's memory and the GPU hold it too, and
+mlock in the app can't cover that. A new jail grant would buy little and
+widen what jaild hands out.
+
+The stronger route matches §6's CLI: **the window never receives the
+value.** Show it in Sigillum's verify sheet (or an arcad-owned
+`capture_excluded` sheet), and have Copy hand it from arcad straight to
+Tabula as a sensitive entry, with an arcad op that takes a Tabula press
+token. Then PW_REVEAL needs no app-side buffer at all. If you keep
+in-window Show, zeroise on Hide and after 60 s, mark the surface
+`capture_excluded` while it shows, and drop the mlock requirement.
