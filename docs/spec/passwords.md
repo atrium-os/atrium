@@ -347,3 +347,37 @@ Checks: portcullisd's rule in portcullis-policy (host-tested: press
 needed, a workspace of another person refused, ops other than the five
 refused); arcad tests for the service label (owner prefix, no Put Back or
 move, persona from the prefix); and the VM check from §7.
+
+### 12.1 P3 plan review taken in (2026-12-22)
+
+Review: docs/reviews/2026-12-22-passwords-p2-review.md (P3 plan section).
+
+- **Generic relay, no Passwords code in portcullisd.** The Terminal sends
+  `WorkspaceAsk { name, service, op, body, activation }`. portcullisd
+  checks the press (APPROVE, from an app that shows the workspace's
+  consoles, or an IDE it was given), that the workspace is the caller's
+  person's, and that `service` is on its short allow list (`arca`). It then
+  forwards `op` and `body` to that service, adding the person, the
+  workspace's persona and the workspace. arcad gets that as an envelope
+  (`ws_op::WS_ASK`) only from `Label::Service("portcullisd")`, and runs the
+  inner op as `Label::Workspace { user, persona, workspace }`. arcad holds
+  the op policy: a workspace gets `PW_LIST`, a new sign-in with a
+  generated password, and `PW_DELETE` (after arcad's sheet), and nothing
+  else. The request body carries no owner.
+- **M1 answers can't be typed into a shell.** The Terminal answers `pass`
+  only while the pty has ECHO off, checked when the request arrives and
+  again before it replies. The whole answer is one OSC with the rows
+  base64-encoded: no newline or raw text outside the frame (tested).
+- **M2 the Terminal's words.** SITE is shown as arcad would spell it
+  (`parse_recipient` then `recipient_text`, or refused), ACCOUNT without
+  control or bidi characters, and ITEM as "a sign-in (you'll see which
+  next)": arcad's sheet names it.
+- **show and copy open the Passwords window** on the item, (b), and the
+  window's own Show and Copy do the rest. A workspace that raises it is
+  paused after two Cancels, as Screenshot's asks are.
+- Delete takes two yeses: the Terminal's press and arcad's sheet.
+
+Build order: P3a arcad (`WS_ASK`, `Label::Workspace`, op policy), P3b
+portcullisd's `WorkspaceAsk` (rule in portcullis-policy, host-tested),
+P3c the Terminal and `/atrium/bin/arca-pass`, P3d show/copy opening the
+window.
