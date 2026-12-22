@@ -3437,14 +3437,25 @@ Review of 2de36fe (no High). Asked for and built:
   processor has it. Not covered: `SPEC_CTRL` and range masks, which
   nothing writes yet. (9) the user's selectors at level 3: tested.
   Seven planted faults, seven found.
-  Also from the review: the lock is held up to 6.6 ms by one entry in
-  a test image because lines are written inside the hold; writes move
-  outside before the scheduler, and it is measured again (**open**).
 - **C-H4-19 (Medium, mine, fixed):** a firmware table that listed the
   number of all ones as a processor made the boot core send its reset
   and start-up commands there, which in this mode is every processor,
-  itself included. Such an entry is now refused before anything is
-  started (`the_number_that_means_every_processor_is_no_processor`).
+  itself included. Such an entry is passed over whatever its flags,
+  counted and said in a line; the table is not refused for it, since
+  boards list such entries for empty places (the review's word). A
+  boot core with that number is in no list and stops as not listed
+  (`the_number_that_means_every_processor_is_no_processor`).
+  The review of be72170 (no High) also asked, and it is done: a
+  processor that does not say its address width stops the boot
+  (`Stopped::Width`), nothing is guessed; the bits memory encryption
+  takes from an address (leaf 0x8000_001f) are taken off the width
+  where the processor has it, switched on or not; every command word
+  is asserted to carry no shorthand. be72170 ran on the box under KVM
+  with 3 and 16 processors and under Vaahana with 3.
+- **The lock's hold (review of 1a00f88), done in the image:** a test
+  image's program line is kept by the call and written by the core
+  after it gave the lock back (`test::say`), as is the line of a core
+  that runs nothing more. To be measured again on the box.
   **C-H4-1** was open until the third batch. 38 planted faults: 36 found at once, two (a caller that keeps looking with the lock; start tables taken above 4 GiB) after a test was sharpened for each.
 - A fault of the first program stops the machine until faults are messages:
   accepted, the root task is in the critical set.

@@ -196,6 +196,11 @@ struct Local {
     /// the call being made: done when the call is.
     #[cfg(feature = "test")]
     asked: Option<test::Asked>,
+    /// The line the test image's program said by the call being
+    /// made: written when the lock is given back, so that no core
+    /// waits for the serial line.
+    #[cfg(feature = "test")]
+    said: Option<test::Said>,
 }
 
 /// The kernel's lock, for the core with this number. The wait is
@@ -682,6 +687,8 @@ extern "sysv64" fn arrived(handed: u64) -> ! {
                     expected: None,
                     #[cfg(feature = "test")]
                     asked: None,
+                    #[cfg(feature = "test")]
+                    said: None,
                 },
             )
         }
@@ -1067,6 +1074,8 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
                 expected: None,
                 #[cfg(feature = "test")]
                 asked: None,
+                #[cfg(feature = "test")]
+                said: None,
             },
         )
     };
@@ -1316,14 +1325,14 @@ fn user(
     let cores = u32::try_from(local.facts.processors).unwrap_or(u32::MAX);
     #[cfg(feature = "test")]
     let went = {
-        let (expected, asked) = (&mut local.expected, &mut local.asked);
+        let (expected, asked, said) = (&mut local.expected, &mut local.asked, &mut local.said);
         call::entered(
             &mut shared.booted.kernel,
             &mut local.hw,
             local.number,
             cores,
             entry,
-            |k, r| test::call(k, r, serial, expected, asked, cell.code),
+            |k, r| test::call(k, r, said, expected, asked, cell.code),
         )
     };
     #[cfg(not(feature = "test"))]
@@ -1347,6 +1356,8 @@ fn user(
     }
     while let Ok(Went::Waiting(pending)) = went {
         drop(shared);
+        #[cfg(feature = "test")]
+        test::say(&mut local.said, serial);
         let now = local.hw.cpu().time();
         local.held = local.held.max(now.wrapping_sub(since));
         let wait = wait.get_or_insert_with(|| local.patience.begin(now));
@@ -1436,6 +1447,8 @@ fn user(
     *frame = leave_for(&mut local.hw, &shared.booted, thread)?;
     drop(shared);
     local.held = local.held.max(local.hw.cpu().time().wrapping_sub(since));
+    #[cfg(feature = "test")]
+    test::say(&mut local.said, serial);
     if !local.may_leave() {
         return Err(HELD);
     }
@@ -1446,8 +1459,10 @@ fn user(
 /// began on says so and ends a test image's run; any other waits for
 /// what it is asked next.
 fn gone(local: &mut Local, shared: Guard<'static, Shared, Halt>, serial: &mut Serial<Io>) -> ! {
+    drop(shared);
+    #[cfg(feature = "test")]
+    test::say(&mut local.said, serial);
     if local.number == local.facts.core {
-        drop(shared);
         finish(local)
     }
     #[cfg(feature = "test")]
@@ -1456,7 +1471,6 @@ fn gone(local: &mut Local, shared: Guard<'static, Shared, Halt>, serial: &mut Se
         serial.decimal(u64::from(local.number));
         serial.text(" runs no thread any more, and waits\n");
     }
-    drop(shared);
     waiting(local, serial)
 }
 
@@ -1695,6 +1709,30 @@ mod test {
         pub stack: u64,
     }
 
+    /// A line the program said, until it is written.
+    #[derive(Clone, Copy)]
+    pub struct Said {
+        line: [u8; 48],
+        used: usize,
+    }
+
+    /// Write the line that is kept, if one is. Never with the
+    /// kernel's lock: the serial line is slow, and under a hypervisor
+    /// every byte is a way out of the guest.
+    pub fn say(said: &mut Option<Said>, serial: &mut Serial<Io>) {
+        let Some(said) = said.take() else {
+            return;
+        };
+        let text = said
+            .line
+            .get(..said.used)
+            .and_then(|said| core::str::from_utf8(said).ok())
+            .unwrap_or("?");
+        serial.text("COLUMEN-TEST ");
+        serial.text(text);
+        serial.text("\n");
+    }
+
     /// A trap whose number the ABI does not know. Whether it is one
     /// of the test image's.
     ///
@@ -1705,7 +1743,7 @@ mod test {
     pub fn call<M: Mem>(
         k: &Kernel<M>,
         r: &Registers,
-        serial: &mut Serial<Io>,
+        said: &mut Option<Said>,
         expected: &mut Option<u64>,
         asked: &mut Option<Asked>,
         code: (u64, u64),
@@ -1730,13 +1768,13 @@ mod test {
                     }
                     used = used.saturating_add(1);
                 }
-                let text = line
-                    .get(..used)
-                    .and_then(|said| core::str::from_utf8(said).ok())
-                    .unwrap_or("?");
-                serial.text("COLUMEN-TEST ");
-                serial.text(text);
-                serial.text("\n");
+                // Kept, and written by the core once it has given
+                // the lock back. One call says one line; a line
+                // still kept is a call the kernel made twice.
+                if said.is_some() {
+                    return false;
+                }
+                *said = Some(Said { line, used });
                 true
             }
             EXPECT => {

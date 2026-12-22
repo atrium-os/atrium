@@ -315,9 +315,17 @@ pub struct Processors {
     io_apic_count: usize,
     overrides: [Override; MAX_OVERRIDES],
     override_count: usize,
+    passed_over: u32,
 }
 
 impl Processors {
+    /// How many entries were passed over because their number is the
+    /// one that means every processor (quirks register, Q-31b).
+    #[must_use]
+    pub fn passed_over(&self) -> u32 {
+        self.passed_over
+    }
+
     /// The interrupt controller identifier (x2APIC) of each processor
     /// that is on or can be turned on, in the table's order.
     #[must_use]
@@ -359,6 +367,7 @@ impl Processors {
             io_apic_count: 0,
             overrides: [Override::default(); MAX_OVERRIDES],
             override_count: 0,
+            passed_over: 0,
         };
         // Enabled, or can be enabled later (bits 0 and 1 of the flags).
         let usable = |flags: u32| flags & 3 != 0;
@@ -376,23 +385,26 @@ impl Processors {
                 (0, 8..) => {
                     let b: [u8; 2] = bytes(mem, field(2)?)?;
                     let [_, apic] = b;
-                    let usable = usable(u32_at(mem, field(4)?)?);
                     // In an entry of this kind the number means
-                    // every processor.
-                    if usable && apic == u8::MAX {
-                        return Err(Error::BadEntry(sig));
+                    // every processor: a place kept free by the
+                    // firmware, whatever its flags say.
+                    if apic == u8::MAX {
+                        p.passed_over = p.passed_over.saturating_add(1);
+                        None
+                    } else {
+                        usable(u32_at(mem, field(4)?)?).then_some(u32::from(apic))
                     }
-                    usable.then_some(u32::from(apic))
                 }
                 (9, 16..) => {
                     let id = u32_at(mem, field(4)?)?;
-                    let usable = usable(u32_at(mem, field(8)?)?);
                     // A command to this number goes to every
                     // processor, the sender too.
-                    if usable && id == u32::MAX {
-                        return Err(Error::BadEntry(sig));
+                    if id == u32::MAX {
+                        p.passed_over = p.passed_over.saturating_add(1);
+                        None
+                    } else {
+                        usable(u32_at(mem, field(8)?)?).then_some(id)
                     }
-                    usable.then_some(id)
                 }
                 (1, 12..) => {
                     let b: [u8; 1] = bytes(mem, field(2)?)?;
@@ -1226,25 +1238,32 @@ pub(crate) mod tests {
         assert!(root.table(&twice, b"HPET").unwrap().is_some());
     }
 
-    /// A table that lists the number meaning every processor as one
-    /// processor is refused: started, it would be a reset sent to all
-    /// of them. One that cannot be used is passed over as any other.
+    /// An entry with the number that means every processor is no
+    /// processor, whatever its flags: started, it would be a reset
+    /// sent to all of them, the sender too. Boards list such entries
+    /// for places that are empty; they are passed over and counted.
     #[test]
     fn the_number_that_means_every_processor_is_no_processor() {
-        let bad = Err(Error::BadEntry(*b"APIC"));
-        assert_eq!(
-            processors(&[x2apic(0, 1), x2apic(u32::MAX, 1)]).map(|_| ()),
-            bad
-        );
-        assert_eq!(
-            processors(&[x2apic(0, 1), x2apic(u32::MAX, 2)]).map(|_| ()),
-            bad
-        );
-        assert_eq!(processors(&[lapic(0, 1), lapic(0xff, 1)]).map(|_| ()), bad);
-        let p = processors(&[x2apic(0, 1), x2apic(u32::MAX, 0), lapic(0xff, 0)]).unwrap();
-        assert_eq!(p.count, 1);
+        for flags in [0, 1, 2, 3] {
+            let p = processors(&[
+                x2apic(0, 1),
+                x2apic(u32::MAX, flags),
+                lapic(0xff, flags),
+                x2apic(5, 1),
+            ])
+            .unwrap();
+            assert_eq!(p.ids(), [0, 5], "flags {flags}");
+            assert_eq!(p.passed_over(), 2);
+        }
+        // The numbers beside it are processors like any other.
         let p = processors(&[x2apic(0, 1), x2apic(u32::MAX - 1, 1), lapic(0xfe, 1)]).unwrap();
-        assert_eq!(p.count, 3);
+        assert_eq!(p.ids(), [0, u32::MAX - 1, 0xfe]);
+        assert_eq!(p.passed_over(), 0);
+        // Nothing but such entries: no processor is listed.
+        assert_eq!(
+            processors(&[x2apic(u32::MAX, 1)]).map(|_| ()),
+            Err(Error::Missing(*b"APIC"))
+        );
     }
 
     #[test]

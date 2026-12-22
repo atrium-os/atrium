@@ -401,10 +401,12 @@ mod tests {
                 assert_eq!(command::start(id, byte) & none, 0);
                 assert_eq!(command::fixed(id, byte) & none, 0);
             }
-            // One processor: no shorthand for all of them, and the
-            // number is a number, not a set.
+            // One processor: no shorthand for all of them in any
+            // command, and the number is a number, not a set.
             for word in [
                 command::init(id),
+                command::init_end(id),
+                command::start(id, 0x9f),
                 command::nmi(id),
                 command::fixed(id, 0xf0),
             ] {

@@ -173,6 +173,9 @@ pub enum Stopped {
     Kernel(Fault),
     /// The processor's interrupt controller could not be turned on.
     Controller(apic::Refused),
+    /// The processor does not say how many bits an address of
+    /// memory has, or says what cannot be.
+    Width,
 }
 
 /// What a boot that reached its end made.
@@ -452,7 +455,10 @@ pub fn boot<P: Platform>(
     })?;
     // Memory above what the processor has address bits for is no
     // memory: an entry that names it is a fault where it is used.
-    let width = features::physical_bits(|leaf, subleaf| p.cpuid(leaf, subleaf));
+    let Some(width) = features::physical_bits(|leaf, subleaf| p.cpuid(leaf, subleaf)) else {
+        say!("columen: STOP the processor does not say how many address bits it has");
+        return Err(Stopped::Width);
+    };
     let above = 1u64.checked_shl(width).unwrap_or(u64::MAX);
     if let Some((base, end)) = mapped.ranges().find(|(_, end)| *end > above) {
         say!(
@@ -593,6 +599,12 @@ pub fn boot<P: Platform>(
         stop_firmware(e)
     })?;
     let cores = processors.ids().len();
+    if processors.passed_over() != 0 {
+        say!(
+            "columen: firmware: {} entries with the number that means every processor are passed over",
+            processors.passed_over()
+        );
+    }
     let Ok(core_count @ 1..) = u8::try_from(cores) else {
         say!("columen: STOP no processor listed");
         return Err(Stopped::Firmware(acpi::Error::Missing(*b"APIC")));

@@ -185,25 +185,43 @@ pub fn hypervisor_hz(cpuid: impl Fn(u32, u32) -> [u32; 4]) -> Option<u64> {
 /// How many bits an address of memory has for this processor. A
 /// page-table entry with a bit above them is a fault wherever it is
 /// used (quirks register, Q-31c), so nothing above is memory or a
-/// device's registers to this kernel. Where the processor does not
-/// say, or says what cannot be, the fewest a processor in 64-bit
-/// mode has.
+/// device's registers to this kernel.
+///
+/// Where the processor can encrypt memory, the bits that takes from
+/// an address are taken off whether or not it is switched on: the
+/// bound is then never too wide.
+///
+/// None where the processor does not say, or says what cannot be:
+/// every processor with a 64-bit mode has the leaf, so that is a
+/// processor or a hypervisor not to be believed, and nothing is
+/// guessed in its place.
 #[must_use]
-pub fn physical_bits(cpuid: impl Fn(u32, u32) -> [u32; 4]) -> u32 {
+pub fn physical_bits(cpuid: impl Fn(u32, u32) -> [u32; 4]) -> Option<u32> {
     const LEAF: u32 = 0x8000_0008;
+    const ENCRYPTION: u32 = 0x8000_001f;
     const FEWEST: u32 = 36;
     const MOST: u32 = 52;
     let [highest, ..] = cpuid(0x8000_0000, 0);
     if !(LEAF..0x8001_0000).contains(&highest) {
-        return FEWEST;
+        return None;
     }
     let [sizes, ..] = cpuid(LEAF, 0);
     let bits = sizes & 0xff;
-    if (FEWEST..=MOST).contains(&bits) {
-        bits
-    } else {
-        FEWEST
+    if !(FEWEST..=MOST).contains(&bits) {
+        return None;
     }
+    let taken = if highest >= ENCRYPTION {
+        let [can, how, ..] = cpuid(ENCRYPTION, 0);
+        // Encryption of the machine's memory, or of a guest's.
+        if can & 3 != 0 {
+            (how >> 6) & 0x3f
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    bits.checked_sub(taken).filter(|left| *left >= FEWEST)
 }
 
 /// The number the processor that is asked has at its interrupt
@@ -839,27 +857,41 @@ mod tests {
     }
 
     #[test]
-    fn the_width_of_an_address_is_what_the_processor_says_within_bounds() {
-        let with = |highest: u32, sizes: u32| {
+    fn the_width_of_an_address_is_what_the_processor_says_or_nothing() {
+        let with = |highest: u32, sizes: u32, encryption: [u32; 2]| {
             physical_bits(move |l, _| match l {
                 0x8000_0000 => [highest, 0, 0, 0],
                 0x8000_0008 => [sizes, 0, 0, 0],
+                0x8000_001f => [encryption[0], encryption[1], 0, 0],
                 _ => [u32::MAX; 4],
             })
         };
-        assert_eq!(with(0x8000_0008, 0x3030), 48);
-        assert_eq!(with(0x8000_0021, 0x3934), 52);
-        assert_eq!(with(0x8000_0008, 0x3027), 39);
+        let none = [0, 0];
+        assert_eq!(with(0x8000_0008, 0x3030, none), Some(48));
+        assert_eq!(with(0x8000_0021, 0x3934, none), Some(52));
+        assert_eq!(with(0x8000_0008, 0x3027, none), Some(39));
         // Only the lowest byte is the width.
-        assert_eq!(with(0x8000_0008, 0xffff_ff28), 40);
-        // No such leaf, or a width no processor has: the fewest.
-        assert_eq!(with(0x8000_0007, 0x3030), 36);
-        assert_eq!(with(0, 0x3030), 36);
-        assert_eq!(with(u32::MAX, 0x3030), 36);
-        assert_eq!(with(0x8000_0008, 0), 36);
-        assert_eq!(with(0x8000_0008, 35), 36);
-        assert_eq!(with(0x8000_0008, 53), 36);
-        assert_eq!(with(0x8000_0008, 0xff), 36);
+        assert_eq!(with(0x8000_0008, 0xffff_ff28, none), Some(40));
+        // No such leaf, or a width no processor has: nothing, and
+        // no guess.
+        assert_eq!(with(0x8000_0007, 0x3030, none), None);
+        assert_eq!(with(0, 0x3030, none), None);
+        assert_eq!(with(u32::MAX, 0x3030, none), None);
+        for sizes in [0, 35, 53, 0xff] {
+            assert_eq!(with(0x8000_0008, sizes, none), None);
+        }
+        // A processor that can encrypt memory: the bits that takes
+        // are off, switched on or not; the leaf of one that cannot
+        // is not believed for them, and one too short to have the
+        // leaf is not asked.
+        let five = 5 << 6 | 51;
+        assert_eq!(with(0x8000_001f, 0x3030, [1, five]), Some(43));
+        assert_eq!(with(0x8000_0021, 0x3030, [2, five]), Some(43));
+        assert_eq!(with(0x8000_0021, 0x3030, [0, five]), Some(48));
+        assert_eq!(with(0x8000_001e, 0x3030, [1, five]), Some(48));
+        // What is left is no width: nothing.
+        assert_eq!(with(0x8000_001f, 0x3028, [1, five]), None);
+        assert_eq!(with(0x8000_001f, 0x3030, [1, 0x3f << 6]), None);
     }
 
     #[test]
