@@ -1126,7 +1126,8 @@ does):
   exactly a device page's bits (the processor's two marks aside), each
   address at its own place, wholly inside what the caller says is driven;
   `check_half` as before takes nothing there, so the loader's tables with a
-  device region are refused. The kernel makes the region in `own::make`, the
+  device region are refused. `check_copied_half` is the same look of the 256
+  words of a half kept by itself (C-H5-4). The kernel makes the region in `own::make`, the
   step that makes its own pages, from the units' registers and the MCFG's
   ranges (not the interrupt controllers' pages), with
   `paging::device_tables` more pages of tables in the same block; the look

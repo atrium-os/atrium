@@ -876,7 +876,7 @@ pub fn boot<P: Platform>(
     }
     if made.devices != 0 {
         say!(
-            "columen: the registers of {} iommus and {} config spaces are mapped for the kernel alone, {} pages, never cached",
+            "columen: registers of {} iommus and {} config spaces mapped for the kernel alone, {} pages, uncached",
             iommus.map_or(0, |i| i.units().len()),
             config.map_or(0, |c| c.ranges().len()),
             made.devices
@@ -907,7 +907,7 @@ pub fn boot<P: Platform>(
         calls.call
     );
     say!(
-        "columen: stacks of {cores} cores mapped with a gap around each, {} pages; segment, task and interrupt tables loaded, and the page of the stop's word",
+        "columen: stacks of {cores} cores mapped with gaps, {} pages; segment, task and interrupt tables loaded; the stop's page",
         made.pages
     );
     say!("columen: this is processor {boot_core} of the firmware's list, number {own_id:#x} at its interrupt controller");
@@ -1099,21 +1099,12 @@ pub fn boot<P: Platform>(
     // every address space will have of the kernel is looked at in
     // the copy itself: the kernel's own pages and its device region
     // are there, all of them (review finding C-H5-2).
-    // The copy is the upper half of a top table and nothing else:
-    // the look reads only that half of the table it is given.
-    let copied = template
-        .raw()
-        .checked_sub(256 * 8)
-        .ok_or(Stopped::Tables)
-        .and_then(|as_root| {
-            paging::check_half_with(
-                &Loaded(words.clone(), &mapped),
-                as_root,
-                |base, bytes| mapped.holds(base, bytes),
-                driven,
-            )
-            .map_err(|_| Stopped::Tables)
-        });
+    let copied = paging::check_copied_half(
+        &Loaded(words.clone(), &mapped),
+        template.raw(),
+        |base, bytes| mapped.holds(base, bytes),
+        driven,
+    );
     if copied.map(|half| (half.own, half.devices)).ok() != Some((made.pages, made.devices)) {
         say!("columen: STOP the kernel's half that every address space gets is not as it was made");
         return Err(Stopped::Tables);

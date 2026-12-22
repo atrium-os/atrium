@@ -735,11 +735,33 @@ pub fn check_half_with(
     ram: impl Fn(u64, u64) -> bool,
     devices: impl Fn(u64, u64) -> bool,
 ) -> Result<Half, Error> {
+    let half = root
+        .checked_add(256 * 8)
+        .ok_or(Error::Wrong(0xffff_8000_0000_0000))?;
+    check_copied_half(p, half, ram, devices)
+}
+
+/// [`check_half_with`] of the kernel's half alone: the 256 words at
+/// `half`, which are the upper half of a top table or a copy of one
+/// that is kept by itself, as the page is that every later top table
+/// is made from. Nothing but those words and what they lead to is
+/// read (review finding C-H5-4).
+///
+/// # Errors
+/// As [`check_half`].
+pub fn check_copied_half(
+    p: &impl Pages,
+    half: u64,
+    ram: impl Fn(u64, u64) -> bool,
+    devices: impl Fn(u64, u64) -> bool,
+) -> Result<Half, Error> {
     let mut seen = Half::default();
     for i in 256..512u64 {
         let virt = 0xffff_0000_0000_0000 | i.checked_shl(39).unwrap_or(0);
         let wrong = Error::Wrong(virt);
-        let entry = entry_at(root, i).and_then(|at| p.load(at)).ok_or(wrong)?;
+        let entry = entry_at(half, i.saturating_sub(256))
+            .and_then(|at| p.load(at))
+            .ok_or(wrong)?;
         if entry & bit::PRESENT == 0 {
             continue;
         }
@@ -1589,6 +1611,32 @@ mod tests {
             );
         }
         assert_eq!(map_devices(&mut a, root, MOST_DEVICES - PAGE, PAGE), Ok(1));
+        // The half by itself reads as the table does, from a copy
+        // that has nothing of a table before it.
+        let mut copy = Arena::new(1);
+        let page = copy.page().unwrap();
+        for i in 0..256 {
+            copy.store(page + i * 8, a.load(root + (256 + i) * 8).unwrap())
+                .unwrap();
+        }
+        let both = |at: u64| copy.load(at).filter(|_| at >= page).or_else(|| a.load(at));
+        struct Both<F>(F);
+        impl<F: Fn(u64) -> Option<u64>> Pages for Both<F> {
+            fn page(&mut self) -> Option<u64> {
+                None
+            }
+            fn load(&self, at: u64) -> Option<u64> {
+                (self.0)(at)
+            }
+            fn store(&mut self, _: u64, _: u64) -> Option<()> {
+                None
+            }
+        }
+        let whole = check_half_with(&a, root, ram, |_, _| true).unwrap();
+        assert_eq!(
+            check_copied_half(&Both(both), page, ram, |_, _| true),
+            Ok(whole)
+        );
         // A page of 1 GiB there is refused whatever lies in it.
         let top = entry_at(root, index(DEVICES, 4)).unwrap();
         let third = entry_at(a.load(top).unwrap() & bit::ADDRESS, 8).unwrap();

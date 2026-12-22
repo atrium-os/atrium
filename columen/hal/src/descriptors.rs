@@ -384,6 +384,29 @@ mod tests {
         words.iter().flat_map(|w| w.to_le_bytes()).collect()
     }
 
+    /// The processor marks a task segment busy in its descriptor
+    /// when the task register is loaded, and faults if it is marked
+    /// already: a table has one, made unmarked, whatever its address
+    /// (review list C-H4-18, 2).
+    #[test]
+    fn a_table_has_one_task_segment_and_it_is_not_marked_busy() {
+        for tss in [0, 0xffff_8000_0012_3460, u64::MAX] {
+            let table = gdt(tss);
+            let system: std::vec::Vec<(usize, u64)> = table
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|(_, w)| w & PRESENT != 0 && w & NOT_SYSTEM == 0)
+                .collect();
+            // The word after it is the rest of its base, which may
+            // look like anything.
+            let first = system.first().unwrap();
+            assert_eq!(first.0, 5);
+            assert_eq!(first.1 >> 40 & 0xf, 0x9, "available, not busy (0xb)");
+            assert!(system.iter().all(|(n, _)| *n >= 5));
+        }
+    }
+
     #[test]
     fn the_task_segment_has_the_stacks_at_their_places_and_no_ports() {
         let own = [0x1111, 0x2222, 0x3333, 0x4444, 0, 0, 0];

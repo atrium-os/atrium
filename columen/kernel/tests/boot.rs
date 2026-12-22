@@ -1452,7 +1452,7 @@ fn what_the_firmwares_tables_name_is_kept_out_of_the_memory_handed_on() {
     // not bus 0 and bus 3, though a page of 2 MiB would hold them.
     assert!(
         log.contains(
-            "the registers of 1 iommus and 1 config spaces are mapped for the kernel alone, 640 pages, never cached"
+            "registers of 1 iommus and 1 config spaces mapped for the kernel alone, 640 pages, uncached"
         ),
         "{log}"
     );
@@ -2028,7 +2028,7 @@ fn each_core_has_its_stacks_and_tables_before_the_kernel_proper_has_memory() {
         b.facts.stack_memory
     );
     assert_eq!(b.facts.own, 4 * STACK_PAGES + 2);
-    assert!(log.contains("columen: stacks of 4 cores mapped with a gap around each, 50 pages"));
+    assert!(log.contains("columen: stacks of 4 cores mapped with gaps, 50 pages"));
 
     let mut frames = std::collections::BTreeSet::new();
     let first = segments - paging::DIRECT;
@@ -2071,6 +2071,22 @@ fn each_core_has_its_stacks_and_tables_before_the_kernel_proper_has_memory() {
             words(task, 13),
             descriptors::tss(s.call - 16, [nmi, double, check, debug, 0, 0, 0])
         );
+        // Loading the task register writes into this table: the
+        // processor marks the task segment busy there, and refuses
+        // one that is marked already. So the table is written where
+        // the processor is told it is, it is this core's and no
+        // other's (above), it names one task segment, and that one
+        // is not marked yet (review list C-H4-18, 2). The boot core
+        // loads its tables once (above) and a processor that arrives
+        // loads its own once.
+        let told = walk(paging::DIRECT + page).unwrap();
+        assert!(told.write && !told.run && !told.user && told.phys == page);
+        let system: Vec<u64> = words(page, 7)
+            .into_iter()
+            .filter(|w| w >> 47 & 1 == 1 && w >> 44 & 1 == 0)
+            .collect();
+        assert_eq!(system.len(), 1, "core {core}");
+        assert_eq!(system[0] >> 40 & 0xf, 9, "core {core}");
         // Nothing else is in the page.
         assert!(words(page + 56, 25).iter().all(|w| *w == 0));
         assert!(words(task + 104, 512 - 32 - 13).iter().all(|w| *w == 0));
@@ -5079,4 +5095,55 @@ fn memory_above_the_processors_address_bits_stops_the_boot() {
         assert!(matches!(booted, Err(Stopped::Width)), "{log}");
         assert!(log.contains("does not say how many address bits"), "{log}");
     }
+}
+
+/// A line of the kernel's goes out whole only if it fits what a core
+/// keeps before it sends (`uart::LINE`); a longer one is cut, and
+/// the next core's line may come between its pieces. Every line the
+/// kernel and its image can say is measured here at its longest: a
+/// number as twenty digits, one in hexadecimal as eighteen letters.
+/// A line that takes anything else takes a name of a few letters or
+/// a reason, each counted as a number is.
+#[test]
+fn every_line_the_kernel_says_fits_what_is_sent_whole() {
+    let dir = env!("CARGO_MANIFEST_DIR");
+    let mut lines = 0;
+    for file in [
+        "src/lib.rs",
+        "src/trap.rs",
+        "../image/kernel-x86_64/src/main.rs",
+    ] {
+        let source = std::fs::read_to_string(format!("{dir}/{file}")).unwrap();
+        for (at, _) in source.match_indices("\"columen: ") {
+            let text = &source[at + 1..];
+            let mut longest = 0usize;
+            let mut letters = text.chars();
+            loop {
+                match letters.next().unwrap() {
+                    '"' => break,
+                    '\\' => {
+                        letters.next();
+                        longest += 1;
+                    }
+                    '{' => {
+                        let inside: String = letters.by_ref().take_while(|c| *c != '}').collect();
+                        longest += match inside.as_str() {
+                            "{" => 1,
+                            x if x.ends_with('x') || x.ends_with("x?") => 18,
+                            _ => 20,
+                        };
+                    }
+                    _ => longest += 1,
+                }
+            }
+            lines += 1;
+            let shown: String = text.chars().take(60).collect();
+            assert!(
+                longest + 2 <= columen_hal::uart::LINE,
+                "{file}: {longest} bytes at the longest: {shown}"
+            );
+        }
+    }
+    // The lines are where this looks for them.
+    assert!(lines > 100, "{lines}");
 }

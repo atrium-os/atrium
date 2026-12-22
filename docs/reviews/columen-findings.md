@@ -3526,6 +3526,19 @@ Review of 2de36fe (no High). Asked for and built:
   line; 12 of 14 found, the two others change nothing seen (as built,
   hal spec §5e). The note's 2^46 became 2^45: the room between the
   direct map and the window.
+- **The review of 873cfd4 and 73b5368 (nothing above Low):** C-H5-2
+  and C-H5-3 closed. C-H5-4 (Low, done): the look has an entry of its
+  own for the half kept by itself (`paging::check_copied_half`), so no
+  caller hands it an address that is no table; the look of a whole
+  table goes through it. 2^45 accepted; the highest register address
+  seen on the box goes into the as-built note with the first run that
+  touches one.
+- **Owed items done:** every line the kernel, its trap path and its
+  image can say is measured at its longest by a host test and fits
+  `uart::LINE` (two lines were shortened for it); C-H4-18 item 2 has
+  its tests (one task segment a table, unmarked; each core's table
+  its own page, written where the processor is told it is; tables
+  loaded once a core).
 - **C-H5-1 (Low, mine, open):** `pci::groups` takes a bus that no
   bridge leads to for a root bus (it cannot tell several host
   bridges from a bridge whose bus numbers are broken without the

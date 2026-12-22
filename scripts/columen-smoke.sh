@@ -111,7 +111,7 @@ check "the firmware's tables list the processors the machine has" 1 \
 # The machine's one range of configuration space is in the kernel's
 # device region (no IOMMU in this machine yet).
 check "configuration space was mapped for the kernel alone" 1 \
-    "$(has '^columen: the registers of 0 iommus and 1 config spaces are mapped for the kernel alone, [0-9]* pages, never cached')"
+    "$(has '^columen: registers of 0 iommus and 1 config spaces mapped for the kernel alone, [0-9]* pages, uncached')"
 check "the boot reached its end" 1 "$(has '^columen: boot ok')"
 # The machine has a random number device, so the firmware has bytes
 # to give and the kernel's key is made of both sources.
@@ -136,7 +136,7 @@ fi
 # The kernel's own stacks and tables (step H3 a): made for every
 # core the firmware lists, and the boot core goes on on its own.
 check "every core's stacks are mapped, 12 pages each, the interrupt table and the page of the stop's word" 1 \
-    "$(has "^columen: stacks of $CORES cores mapped with a gap around each, $((CORES * 12 + 2)) pages; segment, task and interrupt tables loaded, and the page of the stop's word")"
+    "$(has "^columen: stacks of $CORES cores mapped with gaps, $((CORES * 12 + 2)) pages; segment, task and interrupt tables loaded; the stop's page")"
 check "the boot core went on on its own stack" 1 "$(has "^columen: on the boot core's own stack, below 0xfffffffec0004ff0")"
 # More processors (step H4): the kernel finds the one it boots on in
 # the firmware's list, and says how long a core waits for the lock.
