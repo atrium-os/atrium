@@ -76,7 +76,7 @@ pub enum Refused {
 impl Refused {
     pub fn words(&self) -> String {
         match self {
-            Refused::Full => "Notes is full: delete some notes first".into(),
+            Refused::Full => "Notes is full: delete some notes, or empty Recently deleted".into(),
             Refused::TooLong => "A note can be at most 1 MiB".into(),
             Refused::NoSuchNote => "That note isn't here any more".into(),
             Refused::NotText(why) => format!("It isn't a note: {why}"),
@@ -177,12 +177,15 @@ fn atomic_write(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
 /// Set a file's change time to now: a note's time in Recently deleted,
 /// which a rebuilt index reads back from it.
 fn touch(p: &Path) -> io::Result<()> {
-    let f = OpenOptions::new().write(true).custom_flags(libc::O_NOFOLLOW).open(p)?;
+    let f = OpenOptions::new().write(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(p)?;
+    if !f.metadata()?.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
     // SAFETY: a null `times` sets both times to now on a live descriptor.
     if unsafe { libc::futimens(std::os::fd::AsRawFd::as_raw_fd(&f), std::ptr::null()) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(())
+    f.sync_all()
 }
 
 fn sync_dir(dir: &Path) -> io::Result<()> {
@@ -257,8 +260,13 @@ impl Store {
         let rebuilt = index.is_none();
         let index = index.unwrap_or_default();
         let mut notes = BTreeMap::new();
+        // Bounded: at most this many notes found, and this many bytes read.
+        let (mut seen, mut read) = (0usize, 0usize);
         for (sub, deleted) in [(dir.to_path_buf(), false), (dir.join(DELETED), true)] {
             for e in fs::read_dir(&sub)?.flatten() {
+                if seen >= 2 * MAX_NOTES {
+                    break;
+                }
                 let name = e.file_name();
                 let Some(name) = name.to_str() else { continue };
                 if name.starts_with(TEMP) {
@@ -273,6 +281,7 @@ impl Store {
                 if !md.is_file() || notes.contains_key(&id) {
                     continue;
                 }
+                seen += 1;
                 let mtime = u64::try_from(md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs())).unwrap_or(0);
                 let (created, changed, pinned, at) = index.get(&id).copied().unwrap_or((mtime, mtime, false, None));
                 let mut m = Meta { id, created, changed, pinned, deleted: deleted.then(|| at.unwrap_or(mtime)), bytes: 0, title: String::new(), unreadable: None };
@@ -280,12 +289,23 @@ impl Store {
                 if size > MAX_NOTE {
                     m.bytes = size;
                     m.unreadable = Some("it is over 1 MiB");
+                } else if read.saturating_add(size) > MAX_ALL {
+                    m.bytes = size;
+                    m.unreadable = Some("Notes holds more than 64 MiB");
                 } else {
-                    let b = read_bounded(&e.path())?;
-                    m.bytes = b.len();
-                    match check_text(&b) {
-                        Ok(t) => m.title = title(t),
-                        Err(why) => m.unreadable = Some(why),
+                    match read_bounded(&e.path()) {
+                        Ok(b) => {
+                            read += b.len();
+                            m.bytes = b.len();
+                            match check_text(&b) {
+                                Ok(t) => m.title = title(t),
+                                Err(why) => m.unreadable = Some(why),
+                            }
+                        }
+                        Err(_) => {
+                            m.bytes = size;
+                            m.unreadable = Some("it couldn't be read");
+                        }
                     }
                 }
                 notes.insert(id, m);
@@ -424,8 +444,10 @@ impl Store {
         }
         let from = self.path(&m);
         let to = self.dir.join(DELETED).join(format!("{}.md", hex(id)));
+        // The time first, on disk, then the move: a crash between them and a
+        // lost index still find it deleted now, not when last changed.
+        touch(&from)?;
         fs::rename(&from, &to)?;
-        touch(&to)?;
         sync_dir(&self.dir)?;
         sync_dir(&self.dir.join(DELETED))?;
         if let Some(m) = self.notes.get_mut(id) {
@@ -491,8 +513,14 @@ impl Store {
     }
 }
 
+/// A note's file: never through a link, never anything but a regular
+/// file (a FIFO put in its place can't hang the read).
 fn open_note(p: &Path) -> io::Result<File> {
-    OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(p)
+    let f = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(p)?;
+    if !f.metadata()?.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    Ok(f)
 }
 
 fn read_bounded(p: &Path) -> io::Result<Vec<u8>> {

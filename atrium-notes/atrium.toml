@@ -1,0 +1,20 @@
+# Notes (docs/spec/notes.md): quick notes in the app's own data, one
+# Markdown file each, in the persona's overlay. No network, no workers;
+# the only parsing is UTF-8, in safe Rust, bounded to 1 MiB a note.
+[app]
+id          = "org.atrium.notes"
+name        = "Notes"
+version     = "0.1.0"
+entry       = "bin/atrium-notes"
+description = "Jot things down: notes that save themselves."
+icon        = "note-pencil"
+
+[capabilities]
+graphics  = "fresco"
+network   = "none"
+# Copy and paste through Tabula, each with a press.
+clipboard = true
+
+[resources]
+# At most 64 MiB of notes, held as text for search and one open as a rope.
+memory = "384M"

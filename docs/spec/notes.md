@@ -1,7 +1,8 @@
 # Notes (`atrium-notes`, `org.atrium.notes`)
 
-> **Status.** Proposal 2026-12-22, reviewed (§9); N1 storage built;
-> waiting on Shankar's answers to §8.
+> **Status.** Accepted 2026-12-22 (§8: private store, `notes` only in
+> Notes' own console, locked notes later); reviewed (§9); N1 storage and
+> N2 the window built (§9b), not yet on frescod; N3 next.
 > Item 7 of the everyday-apps list (image-viewer.md §8).
 
 ## 1. What it is
@@ -130,6 +131,9 @@ person didn't write (the review premise, cd4703842). Three ways, §8 Q2:
 
 ## 8. Questions for Shankar
 
+Answered 2026-12-22: Q1 and Q2 as recommended (option (a) of §6: the
+private store, and `notes` only in Notes' own console); Q3 later.
+
 1. **Where notes live.** Notes' own private store, one Markdown file per
    note, with Export/Import (recommended), or a Notes folder in your home
    folder (§6 c).
@@ -150,6 +154,18 @@ N1 built: `atrium-notes/src/store.rs`, 7 host tests in `tests/store.rs`
 (a torn temporary and a bad index lose only pins; unreadable files and
 links; Recently deleted's time survives a rebuild; bounds; the lock).
 
+### 9.1 N1 review taken in (2026-12-22)
+
+N1 review (no High or Medium): L1 delete puts the time on the file and
+syncs it before the move, then syncs both folders, so a lost index never
+erases a note as 30 days old; L2 the scan stops at 2 × 4096 notes and
+64 MiB read, notes open with `O_NONBLOCK` and are checked as regular files
+after opening (a FIFO can't hang the start); L3 "full" says to empty
+Recently deleted too. Tests: `a_lost_index_still_finds_it_deleted_now`,
+`a_fifo_in_place_of_a_note_does_not_hang_the_start`. The order itself (time
+before move) can't be shown by a host test, which can't stop between the
+two.
+
 ## 9a. Build order
 
 N1 storage (`src/store.rs`: atomic write, index, bounds, Recently deleted,
@@ -157,3 +173,36 @@ rebuild; host tests with a temp dir, including a torn temporary and a
 malformed index). N2 the window (headless window tests: type, autosave,
 search, pin, delete and put back, checklist keys, bounds said). N3 Export
 and Import through the picker, `--check`, a bundle script, the HANDOFF row.
+
+## 9b. N2 as built (2026-12-22)
+
+`src/ui.rs` (`NotesView`, `Run`) and `src/bin/atrium-notes.rs`, manifest
+`atrium.toml` (graphics, clipboard, no network, 384M).
+
+- `Run` holds the store behind a mutex and the notes' texts for search
+  (bounded by the store's 64 MiB). Typing goes into a `pergola::code`
+  `CodeBuffer`; `tick` saves 1 s after the last key, and a note over 64 KiB
+  at most every 10 s while typed. A save is an `Effect::Save {id, text,
+  version}` run on the binary's worker thread in order; its answer
+  `Msg::Saved` marks the buffer saved only if it is still that version. A
+  failed save keeps the words in the window and says why; the next change
+  asks again. Switching notes, deleting, a new note, a tab change and
+  closing save the open note at once (close waits for the worker).
+- Search: `pergola::code::fold` (Text Editor's per-character folding, now
+  public) over titles and texts, at most 256 bytes.
+- Recently deleted is the second capsule tab; its notes aren't typed in
+  (Put Back first). Delete when Recently deleted is full asks in a band;
+  Empty asks in a band.
+- Keys: Ctrl+N new, Ctrl+L checklist item on/off, Ctrl+Enter tick,
+  Ctrl+1/2 tabs, Ctrl+Up/Down step; Delete and Escape when no note has the
+  keys. Command palette has every action.
+- A second Notes (the lock held elsewhere) shows the notes read-only and
+  says so; plain app data adds "Notes on this device are not encrypted".
+- AppMark uses `NOTE_PENCIL` (as Text Editor); a Phosphor "note" glyph
+  isn't in Pergola's verified set yet.
+- `tests/window.rs`, 6 headless tests: autosave after the pause and not
+  before, switching saves first, folded search inside notes, pin / delete
+  / put back / Empty with Cancel, checklist keys keep the caret, a refused
+  save keeps the words, a second Notes only reads. Positive control:
+  without the save on switching, the switching test fails.
+

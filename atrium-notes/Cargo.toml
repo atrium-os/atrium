@@ -11,10 +11,14 @@ name = "atrium_notes"
 path = "src/lib.rs"
 
 [dependencies]
+atrium-chrome = { path = "../atrium-chrome" }
+fresco-client = { path = "../fresco-client" }
 libc = "0.2"
+pergola = { path = "../pergola" }
 
 [dev-dependencies]
 tempfile = "3"
+libc = "0.2"
 
 [profile.release]
 panic = "abort"

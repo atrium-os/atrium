@@ -150,7 +150,7 @@ fn folded<'a>(hay: &'a str, needle: &'a str, case: bool) -> (std::borrow::Cow<'a
 /// `s` with each character lowercased where its lowercase is one character
 /// of the same byte length; any other (İ, ẞ, the Kelvin sign) is kept as it
 /// is. Byte and character offsets in the result are those of `s`.
-fn fold(s: &str) -> String {
+pub fn fold(s: &str) -> String {
     s.chars().map(|c| {
         let mut l = c.to_lowercase();
         match (l.next(), l.next()) {

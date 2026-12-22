@@ -149,3 +149,33 @@ fn titles() {
     assert_eq!(store::title("   \n#\n"), "");
     assert_eq!(store::title(&"é".repeat(200)).chars().count(), store::TITLE_CHARS);
 }
+
+#[test]
+fn a_lost_index_still_finds_it_deleted_now() {
+    let d = tempfile::tempdir().unwrap();
+    let mut s = Store::open(d.path(), T).unwrap();
+    let a = s.create("old note", T).unwrap();
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    let file = d.path().join(format!("{}.md", hex(&a)));
+    fs::File::options().write(true).open(&file).unwrap().set_modified(old).unwrap();
+    // The time goes on the file before the move: as if the process died
+    // right after the rename, with the index lost.
+    s.delete(&a, T).unwrap();
+    drop(s);
+    fs::remove_file(d.path().join("index")).unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let s = Store::open(d.path(), now).unwrap();
+    assert_eq!(s.list(true).len(), 1, "kept in Recently deleted, not erased as 30 days old");
+}
+
+#[test]
+fn a_fifo_in_place_of_a_note_does_not_hang_the_start() {
+    let d = tempfile::tempdir().unwrap();
+    drop(Store::open(d.path(), T).unwrap());
+    let p = d.path().join(format!("{}.md", "44".repeat(16)));
+    let c = std::ffi::CString::new(p.to_str().unwrap()).unwrap();
+    // SAFETY: a valid path string.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    let s = Store::open(d.path(), T).unwrap();
+    assert!(s.list(false).is_empty(), "not a regular file: not a note");
+}

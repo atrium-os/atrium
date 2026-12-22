@@ -2,3 +2,4 @@
 //! they are typed. [`store`] keeps them on disk.
 
 pub mod store;
+pub mod ui;
