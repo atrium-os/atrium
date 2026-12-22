@@ -17,32 +17,66 @@
 # Once, set KERNEL_BIN to a WITNESS kernel: the restore takes the folder's
 # vnode lock and then the flush gate, as vop_mkdir does.
 #
-# Usage (on the Mac, after building the kernel and tessera_fs.ko from this
-# tree; needs the shared VM lock, so ask the coordinator first):
-#   sh scripts/backup-vm-check.sh
+# Usage, after building the kernel and tessera_fs.ko from this tree for the
+# guest's architecture (ask the coordinator before booting):
+#   sh scripts/backup-vm-check.sh                      # arm64 HVF on Apple Silicon
+#   ARCH=amd64 KERNEL_BIN=... TESSERA_KO=... BASE_RAW=... \
+#       sh scripts/backup-vm-check.sh                  # x86-64 Linux, KVM (`--accel auto`)
+# ARCH defaults to the host's. On Linux the clone is `cp --reflink=auto`.
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
 . "$ROOT/scripts/lib/vaahana-env.sh"
 
+HOST_OS="$(uname -s)"
+HOST_ARCH="$(uname -m)"
+case "${ARCH:-$HOST_ARCH}" in
+    arm64|aarch64) ARCH=aarch64 ;;
+    amd64|x86_64)  ARCH=amd64 ;;
+    *) echo "backup-vm-check: ARCH must be aarch64 or amd64" >&2; exit 2 ;;
+esac
 VAAHANA_BIN="${VAAHANA_BIN:-$(vaahana_resolve_bin)}"
-VAAHANA_UEFI="${VAAHANA_UEFI:-$(vaahana_resolve_uefi vaahana-uefi.fd)}"
-BASE_RAW="${BASE_RAW:-$HOME/atrium-vm/vaahana-arm64/base.raw}"
-KLP_OBJ_ROOT="${KLP_OBJ_ROOT:-$HOME/atrium-vm/klp-obj}"
-KLP_KERNEL_OBJ="${KLP_KERNEL_OBJ:-$KLP_OBJ_ROOT/Users/girivs/src/bsd/freebsd-src/usr/src/arm64.aarch64/sys/ATRIUM-NODEBUG}"
-USER_SYSROOT="${USER_SYSROOT:-$ROOT/sysroot}"
+if [ "$ARCH" = aarch64 ]; then
+    VAAHANA_UEFI="${VAAHANA_UEFI:-$(vaahana_resolve_uefi vaahana-uefi.fd)}"
+    BASE_RAW="${BASE_RAW:-$HOME/atrium-vm/vaahana-arm64/base.raw}"
+    KLP_OBJ_ROOT="${KLP_OBJ_ROOT:-$HOME/atrium-vm/klp-obj}"
+    KLP_KERNEL_OBJ="${KLP_KERNEL_OBJ:-$KLP_OBJ_ROOT/Users/girivs/src/bsd/freebsd-src/usr/src/arm64.aarch64/sys/ATRIUM-NODEBUG}"
+    USER_SYSROOT="${USER_SYSROOT:-$ROOT/sysroot}"
+    XTARGET=aarch64-unknown-freebsd16.0
+else
+    VAAHANA_UEFI="${VAAHANA_UEFI:-$(vaahana_resolve_uefi vaahana-uefi-x86.fd)}"
+    BASE_RAW="${BASE_RAW:-$HOME/atrium-vm/vaahana-amd64/base.raw}"
+    KLP_OBJ_ROOT="${KLP_OBJ_ROOT:-$HOME/obj}"
+    KLP_KERNEL_OBJ="${KLP_KERNEL_OBJ:-$KLP_OBJ_ROOT/amd64.amd64/sys/ATRIUM-NODEBUG}"
+    USER_SYSROOT="${USER_SYSROOT:-$ROOT/sysroot-amd64}"
+    XTARGET=x86_64-unknown-freebsd16.0
+fi
 KERNEL_BIN="${KERNEL_BIN:-$KLP_KERNEL_OBJ/kernel}"
 TESSERA_KO="${TESSERA_KO:-$KLP_KERNEL_OBJ/modules/Users/girivs/src/bsd/atrium-tessera/kmod/tessera_fs.ko}"
-CLANG="${CLANG:-/opt/homebrew/opt/llvm/bin/clang}"
-VAAHANA_LOCK="${VAAHANA_LOCK:-/private/tmp/vaahana-mac-heavy.lock}"
-EVIDENCE_DIR="${EVIDENCE_DIR:-$ROOT/scratch/backup-vm-check}"
+if [ "$HOST_OS" = Darwin ]; then
+    CLANG="${CLANG:-/opt/homebrew/opt/llvm/bin/clang}"
+    VAAHANA_LOCK="${VAAHANA_LOCK:-/private/tmp/vaahana-mac-heavy.lock}"
+else
+    CLANG="${CLANG:-$(command -v clang || true)}"
+    VAAHANA_LOCK="${VAAHANA_LOCK:-/tmp/vaahana-heavy.lock}"
+fi
+EVIDENCE_DIR="${EVIDENCE_DIR:-$ROOT/scratch/backup-vm-check-$ARCH}"
 
 # host + stage + 16 guest checks + poweroff
 gate_begin backup-vm-check 19
 
-[ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "arm64" ] \
-    || gate_abort "requires Apple Silicon macOS arm64 HVF"
+if [ "$ARCH" = aarch64 ]; then
+    [ "$HOST_OS" = Darwin ] && [ "$HOST_ARCH" = arm64 ] \
+        || gate_abort "arm64 guests need Apple Silicon macOS (HVF)"
+else
+    [ "$HOST_ARCH" = x86_64 ] || [ "$HOST_OS" = Darwin ] \
+        || gate_abort "amd64 guests need an x86-64 host (KVM) or macOS"
+    if [ "$HOST_OS" = Linux ]; then
+        [ -r /dev/kvm ] && [ -w /dev/kvm ] \
+            || gate_abort "/dev/kvm not usable by this user (TCG would take hours)"
+    fi
+fi
 [ -x "$VAAHANA_BIN" ] || gate_abort "vaahana missing: $VAAHANA_BIN"
 [ -f "$VAAHANA_UEFI" ] || gate_abort "uefi missing: $VAAHANA_UEFI"
 [ -f "$BASE_RAW" ] || gate_abort "BASE_RAW missing: $BASE_RAW"
@@ -59,7 +93,7 @@ mkdir -p "$EVIDENCE_DIR/work"
 WORK="$EVIDENCE_DIR/work"
 
 # Guest helpers, cross-compiled on the host (never inside the VM).
-XCC_FLAGS="-target aarch64-unknown-freebsd16.0 --sysroot=$USER_SYSROOT -fuse-ld=lld -O2 -Wall -I$ROOT/atrium-tessera/core/include"
+XCC_FLAGS="-target $XTARGET --sysroot=$USER_SYSROOT -fuse-ld=lld -O2 -Wall -I$ROOT/atrium-tessera/core/include"
 for t in tessera-keyload tessera-quota-set tessera-gc tessera-backup; do
     "$CLANG" $XCC_FLAGS -o "$WORK/$t" "$ROOT/atrium-tessera/kmod/$t.c" \
         || gate_abort "cross-compile $t failed"
@@ -68,7 +102,7 @@ ok "host prerequisites + cross-compiled guest helpers"
 
 RESULTS_FILE="$EVIDENCE_DIR/results.tsv"
 
-python3 - "$ROOT" "$VAAHANA_BIN" "$VAAHANA_UEFI" "$BASE_RAW" "$KERNEL_BIN" "$TESSERA_KO" "$WORK" "$VAAHANA_LOCK" "$EVIDENCE_DIR" "$RESULTS_FILE" <<'PY'
+python3 - "$ROOT" "$VAAHANA_BIN" "$VAAHANA_UEFI" "$BASE_RAW" "$KERNEL_BIN" "$TESSERA_KO" "$WORK" "$VAAHANA_LOCK" "$EVIDENCE_DIR" "$RESULTS_FILE" "$ARCH" "$HOST_OS" <<'PY'
 import base64
 import fcntl
 import os
@@ -91,6 +125,8 @@ WORK = Path(sys.argv[7])
 LOCK_PATH = sys.argv[8]
 EVIDENCE_DIR = Path(sys.argv[9])
 RESULTS_FILE = Path(sys.argv[10])
+ARCH = sys.argv[11]
+HOST_OS = sys.argv[12]
 
 VM_DIR = BASE_RAW.parent
 PREP_RAW = VM_DIR / f"backup-check-{os.getpid()}.raw"
@@ -380,11 +416,19 @@ lock_fd = os.open(LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o666)
 fcntl.flock(lock_fd, fcntl.LOCK_EX)
 proc = None
 try:
-    subprocess.run(["cp", "-c", str(BASE_RAW), str(PREP_RAW)], check=True)
-    vmm = [
-        VAAHANA, "run", "--kernel", UEFI, "--mem", "2G", "--smp", "4",
-        "--disk", str(PREP_RAW), "--disk", str(STAGE_TAR),
-    ]
+    clone = ["cp", "-c"] if HOST_OS == "Darwin" else ["cp", "--reflink=auto", "--sparse=always"]
+    subprocess.run(clone + [str(BASE_RAW), str(PREP_RAW)], check=True)
+    if ARCH == "aarch64":
+        vmm = [
+            VAAHANA, "run", "--kernel", UEFI, "--mem", "2G", "--smp", "4",
+            "--disk", str(PREP_RAW), "--disk", str(STAGE_TAR),
+        ]
+    else:
+        vmm = [VAAHANA, "x86-sys"]
+        if HOST_OS == "Linux":
+            vmm += ["--accel", "auto"]
+        vmm += ["--firmware", UEFI, "--pci", "--mem", "4G", "--smp", "4",
+                "--disk", str(PREP_RAW), "--disk", f"{STAGE_TAR},ro"]
     with open(EVIDENCE_DIR / "guest-serial.log", "wb") as logf:
         proc = subprocess.Popen(vmm, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         reader = SerialReader(proc, logf)
