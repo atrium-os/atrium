@@ -1743,7 +1743,11 @@ and has one rule more.
   or taken for them.
 - **How it is mapped** (`paging::map_window`): present and never run at
   every level, not writable at any, not the user's, not global, pages of
-  4 KiB only. Its tables are 8 pages taken from free memory when the first
+  4 KiB only, and uncached (entry 3 of the page attribute table; the boot
+  refuses a machine whose table is not write-back at entry 0 and
+  uncacheable at entry 3, `features::control::pat_ok`), so that the
+  processor reads the bytes a table's reader asks for and nothing around
+  them (review of 887d188). Its tables are 8 pages taken from free memory when the first
   page is let in, zeroed, and written down for the root task as taken.
 - **How it is read** (`ram::Windowed`): the reader tries memory first; what
   is not memory is read through the window only after every page the read
@@ -1761,7 +1765,15 @@ and has one rule more.
   compared with what was let in, and the boot stops if a table lay in one.
   That is after the read: a register with an effect on being read would
   have had it. Accepted for a table pointer from the firmware itself, and
-  written in TRUSTED.md.
+  written in TRUSTED.md. Narrowed after the review of 887d188: the tables
+  are read in the order of what they can name (processors and I/O
+  interrupt controllers, then IOMMUs, then configuration space), and the
+  registers each names are closed to every later read
+  (`Window::never`); if one was let in before, the boot stops there.
+  What stays: to find a table, the first four bytes of every table the
+  root table lists are read before any is known. And what the map calls
+  reserved and also anything else, a device's registers above all, is not
+  reserved (`Free::reserved`).
 - **What the root task gets of the tables** is still what the boot
   information says (processors, configuration space); frames of the tables
   themselves are not handed out yet.
@@ -1769,7 +1781,7 @@ and has one rule more.
 Checked by: `paging` (2 tests), `ram` (1), `memory` (1), and five boots on
 the host machine of `kernel/tests/boot.rs`, whose `through_window` walks the
 real tables at every read and fails on a page that is not there or is more
-than readable; 14 planted faults, all found (two only after the tests looked
+than readable; 22 planted faults, all found (two only after the tests looked
 at each entry itself and at the window alone). For real: the smoke boot's
 `--smoke-window` loader calls the memory of ACPI's tables reserved and maps
 none of it, and the kernel under QEMU reads 8 pages through the window,
@@ -1780,9 +1792,10 @@ Owed at H4, collected: find the boot processor (C-H3d-13), the serial line
 and the boot state shared between cores (C-H3a-2, C-H3a-3), a context word
 per core and no `&mut` to one kernel from two cores (C-H3c-6, C-H3c-7), the
 measured rate of the time counter, each new core calling `start_core`
-first, the longest lock hold of a call of 32 steps. The boot's frames take
-118 KiB of the loader's 256 KiB, of which half is allowed: the next thing
-of size the boot keeps on that stack needs the limit looked at.
+first, the longest lock hold of a call of 32 steps, and the page attribute
+table looked at on each core. The loader's stack is 512 KiB since the
+review (C-H3e-5); the boot's frames take 123 KiB of the 256 KiB the check
+allows, and the check fails at the limit as before.
 
 ## 11. How it is checked
 

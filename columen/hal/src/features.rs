@@ -311,11 +311,32 @@ pub mod control {
         fn set_msr(&mut self, number: u32, value: u64);
     }
 
+    /// The number of the page attribute table's register.
+    pub const PAT: u32 = 0x277;
+    /// What the processor has there after a reset.
+    pub const PAT_RESET: u64 = 0x0007_0406_0007_0406;
+
+    /// Whether the page attribute table says what the kernel's page
+    /// tables rely on: its entry 0, which a page with neither cache
+    /// bit set gets, is write-back (6), and its entry 3, which a page
+    /// with both gets, is uncacheable (0). That is how every processor
+    /// starts and how firmware leaves it. The kernel does not write
+    /// the register: changing what the entries mean under mappings
+    /// that are in use is not a thing to do in passing, so a machine
+    /// handed over with another table is refused.
+    #[must_use]
+    pub const fn pat_ok(read: u64) -> bool {
+        read & 7 == 6 && (read >> 24) & 7 == 0
+    }
+
     /// A register that did not take its value, and what it read.
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     pub enum Refused {
         /// The machine was handed over with five levels of tables.
         FiveLevels,
+        /// The page attribute table is not as the kernel's page
+        /// tables need it ([`pat_ok`]).
+        Pat(u64),
         /// EFER.
         Efer(u64),
         /// CR4.
@@ -336,6 +357,10 @@ pub mod control {
     pub fn apply(r: &mut impl Registers) -> Result<(), Refused> {
         if r.cr4() & LEVELS_5 != 0 {
             return Err(Refused::FiveLevels);
+        }
+        let pat = r.msr(PAT);
+        if !pat_ok(pat) {
+            return Err(Refused::Pat(pat));
         }
         let efer = r.msr(EFER) | EFER_VALUE;
         r.set_msr(EFER, efer);
@@ -606,6 +631,9 @@ mod tests {
         efer: u64,
         stuck_clear: [u64; 3],
         stuck_set: [u64; 3],
+        /// The bits of the page attribute table that are not as
+        /// after a reset.
+        pat_changed: u64,
         writes: Vec<(&'static str, u64)>,
     }
 
@@ -625,6 +653,9 @@ mod tests {
             self.cr4 = value & !self.stuck_clear[1] | self.stuck_set[1];
         }
         fn msr(&self, number: u32) -> u64 {
+            if number == control::PAT {
+                return control::PAT_RESET ^ self.pat_changed;
+            }
             assert_eq!(number, control::EFER);
             self.efer
         }
@@ -703,6 +734,25 @@ mod tests {
         f.cr4 |= LEVELS_5;
         assert_eq!(apply(&mut f), Err(Refused::FiveLevels));
         assert!(f.writes.is_empty());
+        // A page attribute table whose entry 0 is not write-back or
+        // whose entry 3 is not uncacheable: the same. The other
+        // entries are nobody's business here.
+        for bit in 0..64 {
+            let mut f = firmware();
+            f.pat_changed = 1 << bit;
+            let matters = (0..3).contains(&bit) || (24..27).contains(&bit);
+            let result = apply(&mut f);
+            if matters {
+                assert_eq!(result, Err(Refused::Pat(PAT_RESET ^ 1 << bit)), "{bit}");
+                assert!(f.writes.is_empty());
+            } else {
+                assert_eq!(result, Ok(()), "{bit}");
+            }
+        }
+        // Linux's table (entry 3 uncacheable still) passes; one with
+        // write-combining at entry 3 does not.
+        assert!(pat_ok(0x0407_0106_0407_0106 & !(7 << 24)));
+        assert!(!pat_ok(0x0007_0406_0107_0406));
     }
 
     #[test]

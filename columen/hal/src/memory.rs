@@ -148,27 +148,37 @@ impl Free {
     /// [`Error::BadRegion`] for memory that does not begin and end at
     /// a page or whose end cannot be said, [`Error::TooMany`].
     pub fn mapped(map: impl Iterator<Item = Region>) -> Result<Free, Error> {
-        Free::of(map, Region::ram)
-    }
-
-    /// Every range the firmware calls reserved ([`Region::reserved`]),
-    /// in the same way: where a table of the firmware's may be read
-    /// through the window, and nothing else.
-    ///
-    /// # Errors
-    /// As [`Free::mapped`].
-    pub fn reserved(map: impl Iterator<Item = Region>) -> Result<Free, Error> {
-        Free::of(map, Region::reserved)
-    }
-
-    fn of(map: impl Iterator<Item = Region>, which: fn(&Region) -> bool) -> Result<Free, Error> {
         let mut all = Free::none();
-        for r in map.filter(|r| which(r) && r.bytes != 0) {
+        for r in map.filter(|r| r.ram() && r.bytes != 0) {
             let end = r.base.checked_add(r.bytes).ok_or(Error::BadRegion)?;
             if up(r.base) != Some(r.base) || up(end) != Some(end) || end > limit() {
                 return Err(Error::BadRegion);
             }
             all.add(r.base, end)?;
+        }
+        Ok(all)
+    }
+
+    /// Every range the firmware calls reserved ([`Region::reserved`])
+    /// and nothing else as well, in the same way: where a table of
+    /// the firmware's may be read through the window.
+    ///
+    /// # Errors
+    /// As [`Free::mapped`].
+    pub fn reserved(map: impl Iterator<Item = Region> + Clone) -> Result<Free, Error> {
+        let mut all = Free::none();
+        for r in map.clone().filter(|r| r.reserved() && r.bytes != 0) {
+            let end = r.base.checked_add(r.bytes).ok_or(Error::BadRegion)?;
+            if up(r.base) != Some(r.base) || up(end) != Some(end) || end > limit() {
+                return Err(Error::BadRegion);
+            }
+            all.add(r.base, end)?;
+        }
+        // Whatever else the map says of the same place wins, a
+        // device's registers above all: reserved alone, or not at all.
+        for r in map.filter(|r| !r.reserved() && r.bytes != 0) {
+            let end = r.base.checked_add(r.bytes).and_then(up).unwrap_or(u64::MAX);
+            all.remove(down(r.base), end)?;
         }
         Ok(all)
     }
@@ -775,6 +785,32 @@ mod tests {
             .collect();
         let r = Free::reserved(map.iter().copied()).unwrap();
         assert_eq!(r.ranges().collect::<Vec<_>>(), [(0, 0x1000)]);
+        // What the map also calls anything else is not reserved: a
+        // device's registers, memory, or a kind unheard of, wherever
+        // in the map the other entry stands.
+        let piece = |base, bytes, kind| Region {
+            base,
+            bytes,
+            kind,
+            attributes: WRITE_BACK,
+        };
+        for other in [11u32, 12, 9, 7, 0x7000_0000] {
+            for first in [true, false] {
+                let mut map = std::vec![piece(0x10_0000, 0x8000, 0)];
+                let over = piece(0x10_2800, 0x1000, other);
+                if first {
+                    map.insert(0, over);
+                } else {
+                    map.push(over);
+                }
+                let r = Free::reserved(map.iter().copied()).unwrap();
+                assert_eq!(
+                    r.ranges().collect::<Vec<_>>(),
+                    [(0x10_0000, 0x10_2000), (0x10_4000, 0x10_8000)],
+                    "{other} {first}"
+                );
+            }
+        }
         let m = Free::mapped(map.iter().copied()).unwrap();
         assert!(!m.holds(0, 0x1000));
         for (kind, region) in map.iter().enumerate() {

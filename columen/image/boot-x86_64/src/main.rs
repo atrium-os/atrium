@@ -47,7 +47,7 @@ static ROOT_SUM: &str = env!("COLUMEN_ROOT_SHA256");
 /// image's build adds up what the boot's own functions take and
 /// refuses more than half of this (`scripts/columen-frames.py`, which
 /// reads this line).
-const STACK_PAGES: u64 = 64;
+const STACK_PAGES: u64 = 128;
 /// The least the direct map covers: the first 4 GiB, where the
 /// firmware's tables and the kernel's device registers are.
 const LEAST_DIRECT: u64 = 4 * HUGE;

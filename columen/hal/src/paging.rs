@@ -91,6 +91,11 @@ pub mod bit {
     pub const USER: u64 = 1 << 2;
     /// The entry is a page, not a table (levels 3 and 2).
     pub const LARGE: u64 = 1 << 7;
+    /// With both set, a page gets entry 3 of the page attribute
+    /// table: uncacheable, which the boot has looked at
+    /// (`features::control::pat_ok`). The processor then reads
+    /// exactly what an instruction reads there and nothing around it.
+    pub const UNCACHED: u64 = 1 << 3 | 1 << 4;
     /// The translation is kept across a change of address space.
     pub const GLOBAL: u64 = 1 << 8;
     /// What it leads to may not be executed.
@@ -452,8 +457,8 @@ pub const fn window_takes(phys: u64) -> bool {
 }
 
 /// Map one page of physical memory into the window, to be read and
-/// nothing else: never written, never run, not the user's, and not
-/// global, so that loading the top table again after
+/// nothing else: never written, never run, never cached, not the
+/// user's, and not global, so that loading the top table again after
 /// [`drop_window`] leaves no trace of it in the processor. Every
 /// table above it allows no more. Mapping the same page again does
 /// nothing.
@@ -474,7 +479,10 @@ pub fn map_window(p: &mut impl Pages, root: u64, phys: u64) -> Result<(), Error>
         table = below_with(p, table, index(virt, level), virt, bit::NO_EXECUTE)?;
     }
     let place = entry_at(table, index(virt, 1)).ok_or(Error::NoMemory)?;
-    let made = phys | bit::PRESENT | bit::NO_EXECUTE;
+    // Uncached: what the firmware calls reserved may turn out to be
+    // a device's registers, and a cached view would let the processor
+    // read more of them than the bytes of a table (review of 887d188).
+    let made = phys | bit::PRESENT | bit::NO_EXECUTE | bit::UNCACHED;
     let there = p.load(place).ok_or(Error::NoMemory)?;
     if there & bit::PRESENT != 0 {
         return if there == made {
@@ -780,6 +788,16 @@ mod tests {
             .map(|(_, word)| *word)
             .collect();
         assert_eq!(made.len(), 4 + 1 + 3 + 4);
+        // The four pages are uncached; a table above them is memory
+        // like any other.
+        let uncached = made.iter().filter(|e| **e & bit::UNCACHED != 0);
+        assert!(uncached
+            .clone()
+            .all(|e| pages.contains(&(*e & bit::ADDRESS))));
+        assert!(uncached
+            .clone()
+            .all(|e| *e & bit::UNCACHED == bit::UNCACHED));
+        assert_eq!(uncached.count(), pages.len());
         for entry in made {
             assert_eq!(
                 entry & (bit::PRESENT | bit::WRITE | bit::USER | bit::GLOBAL | bit::LARGE),

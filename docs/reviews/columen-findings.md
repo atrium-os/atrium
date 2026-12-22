@@ -3250,6 +3250,18 @@ Review of 2de36fe (no High). Asked for and built:
   for real only under QEMU with a loader that relabels memory; no machine
   with such firmware has been tried. **C-H3e-4 (Low, open):** the boot's
   frames are 118 KiB of the 128 KiB allowed on the loader's stack.
+- **Review of 887d188 (step (e)): no High.** C-H3e-1 narrowed as the
+  reviewer asked: window pages are uncached (and the boot now looks at the
+  page attribute table, which nothing did before: a machine with another
+  type at entry 0 or 3 is refused); the tables are read in the order of
+  what they name and the registers each names are closed to later reads;
+  what the map calls reserved and also anything else is not reserved.
+  Found while doing it, **C-H3e-6 (Low, accepted):** finding a table by
+  its signature reads four bytes of every table the root table lists, so
+  "only three tables can land in registers unchecked" holds for whole
+  tables, not for those four bytes. **C-H3e-5 (Low, closed):** the
+  loader's stack is 128 pages, the boot's frames 123 KiB of the 256 KiB
+  allowed. Eight more planted faults, all found.
 - A fault of the first program stops the machine until faults are messages:
   accepted, the root task is in the critical set.
 

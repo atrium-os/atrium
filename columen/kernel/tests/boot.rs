@@ -78,6 +78,8 @@ struct Machine {
     direct: u64,
     /// Words read through the window on the firmware's tables.
     window_reads: Cell<u32>,
+    /// The page attribute table.
+    pat: u64,
     lacks: Option<(u32, usize, u32)>,
     cr0: u64,
     cr4: u64,
@@ -159,6 +161,7 @@ impl Registers for Machine {
     fn msr(&self, number: u32) -> u64 {
         match number {
             control::EFER => self.efer,
+            control::PAT => self.pat,
             extended::SUPERVISOR => self.supervisor,
             n if WAYS_IN.contains(&n) => self.ways_in.get(&n).map_or(0x5a5a, |w| w.0),
             _ => panic!("register {number:#x} read"),
@@ -327,6 +330,20 @@ fn table(signature: &[u8; 4], body: &[u8]) -> Vec<u8> {
     t
 }
 
+/// The table of processors and of one I/O interrupt controller with
+/// its registers at `io_apic`.
+fn processors_table(processors: u8, io_apic: u64) -> Vec<u8> {
+    let mut body = (LOCAL_APIC as u32).to_le_bytes().to_vec();
+    body.extend_from_slice(&1u32.to_le_bytes());
+    for id in 0..processors {
+        body.extend_from_slice(&[0, 8, id, id, 1, 0, 0, 0]);
+    }
+    body.extend_from_slice(&[1, 12, 0, 0]);
+    body.extend_from_slice(&(io_apic as u32).to_le_bytes());
+    body.extend_from_slice(&0u32.to_le_bytes());
+    table(b"APIC", &body)
+}
+
 /// The firmware's tables: a root pointer, a root table and, unless
 /// left out, a MADT with `processors` processors and one I/O
 /// interrupt controller; then whatever other tables are given.
@@ -340,15 +357,7 @@ fn firmware_with(memory: &Memory, processors: u8, madt: bool, others: &[Vec<u8>]
 
 /// The same tables from `base` on.
 fn firmware_at(memory: &Memory, base: u64, processors: u8, madt: bool, others: &[Vec<u8>]) {
-    let mut body = (LOCAL_APIC as u32).to_le_bytes().to_vec();
-    body.extend_from_slice(&1u32.to_le_bytes());
-    for id in 0..processors {
-        body.extend_from_slice(&[0, 8, id, id, 1, 0, 0, 0]);
-    }
-    body.extend_from_slice(&[1, 12, 0, 0]);
-    body.extend_from_slice(&(IO_APIC as u32).to_le_bytes());
-    body.extend_from_slice(&0u32.to_le_bytes());
-    let apic = table(b"APIC", &body);
+    let apic = processors_table(processors, IO_APIC);
     let (xsdt_at, apic_at) = (base + 0x40, base + 0x100);
     let mut entries: Vec<u8> = if madt {
         apic_at.to_le_bytes().to_vec()
@@ -475,6 +484,7 @@ fn machine_with_tables_at(map: &[Region], processors: u8, acpi: u64) -> Machine 
         memory,
         direct: DIRECT,
         window_reads: Cell::new(0),
+        pat: control::PAT_RESET,
         lacks: None,
         cr0: 0x8001_0033,
         cr4: 1 << 5,
@@ -956,6 +966,119 @@ fn a_table_that_lies_in_registers_the_tables_name_stops_the_boot() {
     );
 }
 
+/// Registers that a table names are let in by no read after it. To
+/// find a table the first four bytes of every table the root table
+/// lists are read, so a later table that begins in such registers
+/// has had those bytes read and the boot stops when the registers
+/// are named; one that only reaches into them is read no further.
+#[test]
+fn registers_a_table_names_are_never_let_in_afterwards() {
+    let mut map = usual_map();
+    map.push(region(ELSEWHERE, 0x20_0000, 0));
+    // The I/O interrupt controller's registers are said to be a
+    // page that the table of configuration space reaches into from
+    // the page before.
+    let registers = ELSEWHERE + 0x8000;
+    let begins = registers - 0x100;
+    let mut mcfg = vec![0u8; 8];
+    for _ in 0..0x40 {
+        mcfg.extend_from_slice(&0xe000_0000u64.to_le_bytes());
+        mcfg.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
+    }
+    let reaching = |at: u64| {
+        let mut m = machine_with_tables_at(&map, 2, ELSEWHERE);
+        m.memory
+            .put(ELSEWHERE + 0x100, &processors_table(2, registers));
+        m.memory.put(at, &table(b"MCFG", &mcfg));
+        let mut entries = (ELSEWHERE + 0x100).to_le_bytes().to_vec();
+        entries.extend_from_slice(&at.to_le_bytes());
+        m.memory.put(ELSEWHERE + 0x40, &table(b"XSDT", &entries));
+        // The machine fails a read through the window of a page
+        // that is not mapped there: a boot that only stops shows
+        // that no such read was made.
+        let (booted, log) = run(&mut m);
+        (booted.map(|_| ()), log, m)
+    };
+    let (booted, log, m) = reaching(begins);
+    assert!(
+        matches!(
+            booted,
+            Err(Stopped::Firmware(columen_hal::acpi::Error::NotMemory(a)))
+                if (begins..registers + 0x1000).contains(&a)
+        ),
+        "{log}"
+    );
+    // The tables' own page and the one the table begins on.
+    assert!(
+        log.contains("columen: 2 pages of the firmware's tables"),
+        "{log}"
+    );
+    assert!(window_entries(&m.memory).iter().all(|e| *e == 0));
+
+    // A table that begins in the registers: its first bytes were read
+    // to see what it is, and the boot stops when the registers are
+    // named.
+    let (booted, log, m) = reaching(registers);
+    assert_eq!(
+        booted,
+        Err(Stopped::Firmware(columen_hal::acpi::Error::NotMemory(
+            registers
+        ))),
+        "{log}"
+    );
+    assert!(window_entries(&m.memory).iter().all(|e| *e == 0));
+
+    // The same table elsewhere is read whole, and is refused for what
+    // it says (more ranges than the kernel keeps), not for where it is.
+    let (booted, log, _) = reaching(ELSEWHERE + 0x3000 - 0x100);
+    assert!(
+        !matches!(
+            booted,
+            Err(Stopped::Firmware(columen_hal::acpi::Error::NotMemory(_)))
+        ),
+        "{log}"
+    );
+    assert!(
+        log.contains("columen: 3 pages of the firmware's tables"),
+        "{log}"
+    );
+
+    // The controller's registers are said to be the page the tables
+    // themselves are on, which was read to learn it: stopped there.
+    let mut m = machine_with_tables_at(&map, 2, ELSEWHERE);
+    m.memory
+        .put(ELSEWHERE + 0x100, &processors_table(2, ELSEWHERE));
+    let (booted, log) = run(&mut m);
+    assert_eq!(
+        booted.err(),
+        Some(Stopped::Firmware(columen_hal::acpi::Error::NotMemory(
+            ELSEWHERE
+        ))),
+        "{log}"
+    );
+    assert!(window_entries(&m.memory).iter().all(|e| *e == 0));
+}
+
+/// A machine whose page attribute table is not the one the kernel's
+/// page tables rely on is refused before anything is written.
+#[test]
+fn a_page_attribute_table_that_is_not_the_usual_one_stops_the_boot() {
+    let mut m = machine(&usual_map(), 2);
+    // Entry 3 write-combining: an uncached page would be cached.
+    m.pat = control::PAT_RESET | 1 << 24;
+    let (booted, log) = run(&mut m);
+    assert!(
+        matches!(
+            booted,
+            Err(Stopped::Control(control::Refused::Pat(p))) if p == m.pat
+        ),
+        "{booted:?} {log}",
+        booted = booted.as_ref().err()
+    );
+    assert!(m.memory.stores.borrow().is_empty());
+    assert_eq!(m.register_writes, 0);
+}
+
 /// The window has room for so much and no more: tables in more
 /// pieces of reserved memory than it keeps note of are refused, and
 /// what was mapped until then is gone.
@@ -1011,13 +1134,13 @@ fn the_window_lets_in_reserved_pages_that_are_no_memory_up_to_its_bound() {
     use columen_kernel::window::{Window, MOST_PAGES, TABLES};
     let ram = region(0x10_0000, 0x100_0000, CONVENTIONAL);
     // The firmware says reserved of 8 MiB, the first page of which
-    // it also calls memory.
+    // it also calls memory: that page is not reserved.
     let also = region(ELSEWHERE, 0x1000, 9);
     let map = [ram, also, region(ELSEWHERE, 0x80_0000, 0)];
     let memory = Memory::default();
     let mapped = Free::mapped(map.iter().copied()).unwrap();
     let reserved = Free::reserved(map.iter().copied()).unwrap();
-    assert!(reserved.holds(ELSEWHERE, 0x1000) && mapped.holds(ELSEWHERE, 0x1000));
+    assert!(!reserved.holds(ELSEWHERE, 0x1000) && mapped.holds(ELSEWHERE, 0x1000));
     let mut free = Free::from_map(&[ram]).unwrap();
     let before = free.bytes();
     let root = free.take(0x1000, 0x1000).unwrap();
@@ -1059,6 +1182,20 @@ fn the_window_lets_in_reserved_pages_that_are_no_memory_up_to_its_bound() {
     };
     let found = paging::walk(&walker, root, paging::WINDOW + first + 0x18).unwrap();
     assert_eq!(found.phys, first + 0x18);
+    // What a table names as registers is let in no more; if it was
+    // let in already, that is said.
+    let mut small = Window::new(
+        memory.clone(),
+        &mapped,
+        Free::reserved(map.iter().copied()).unwrap(),
+        root,
+    );
+    assert!(small.never(first + 0x3000, 0x2000));
+    assert!(small.open(&mut free, first + 0x2000));
+    assert!(!small.open(&mut free, first + 0x3000));
+    assert!(!small.open(&mut free, first + 0x4000));
+    assert!(small.open(&mut free, first + 0x5000));
+    assert!(!small.never(first + 0x5800, 8));
     assert!(w.close());
     assert!(paging::walk(&walker, root, paging::WINDOW + first).is_none());
 }

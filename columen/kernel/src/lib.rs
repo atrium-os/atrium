@@ -24,6 +24,7 @@ use columen_hal::memory::{self, Block, Free, PAGE};
 use columen_hal::paging;
 use columen_hal::ram::{Firmware, Ram, Windowed, Words};
 use columen_hal::syscall;
+use core::cell::RefCell;
 use core::fmt::Write;
 
 pub mod call;
@@ -98,6 +99,8 @@ pub const MOST_LOST: u64 = 100;
 pub const RANDOM_TRIES: u32 = 64;
 /// The most ranges of the kernel's own device registers.
 const MOST_OWNED: usize = 32;
+/// The registers of an AMD IOMMU: 512 KiB.
+const IOMMU_REGISTERS: u64 = 1 << 19;
 
 /// Why the kernel stopped while booting.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -422,26 +425,56 @@ pub fn boot<P: Platform>(
     // of what was read.
     let stop_firmware = |e| Stopped::Firmware(e);
     let reserved = Free::reserved(h.regions(&firmware)).unwrap_or(Free::none());
-    let mut window = window::Window::new(words.clone(), &mapped, reserved, h.root_table);
+    let window = RefCell::new(window::Window::new(
+        words.clone(),
+        &mapped,
+        reserved,
+        h.root_table,
+    ));
     let found = (|| {
         let firmware = Windowed::new(
             firmware.clone(),
-            |page| window.open(&mut free, page),
+            |page| {
+                window
+                    .try_borrow_mut()
+                    .is_ok_and(|mut w| w.open(&mut free, page))
+            },
             |at| p.through_window(at),
         );
         let firmware = &firmware;
+        // The registers a table names are let in by no read after
+        // it, and stop the boot if one before it was among them: so
+        // the tables are read in the order of what they can name
+        // (review of 887d188).
+        let never = |base: u64, bytes: u64| {
+            if window
+                .try_borrow_mut()
+                .is_ok_and(|mut w| w.never(base, bytes))
+            {
+                Ok(())
+            } else {
+                Err(acpi::Error::NotMemory(base))
+            }
+        };
         let root = Root::find(firmware, h.acpi_root)?;
         let processors = Processors::read(firmware, &root.needed(firmware, b"APIC")?)?;
-        let config = match root.table(firmware, b"MCFG")? {
-            Some(t) => Some(ConfigSpaces::read(firmware, &t)?),
-            None => None,
-        };
+        for io in processors.io_apics() {
+            never(u64::from(io.address), PAGE)?;
+        }
         let iommus = match root.table(firmware, b"IVRS")? {
             Some(t) => Some(Iommus::read(firmware, &t)?),
             None => None,
         };
+        for unit in iommus.iter().flat_map(|i| i.units()) {
+            never(unit.base, IOMMU_REGISTERS)?;
+        }
+        let config = match root.table(firmware, b"MCFG")? {
+            Some(t) => Some(ConfigSpaces::read(firmware, &t)?),
+            None => None,
+        };
         Ok((processors, config, iommus))
     })();
+    let mut window = window.into_inner();
     // Read or refused, nothing stays mapped there.
     if window.tables().is_some() {
         if !window.close() {
@@ -488,8 +521,7 @@ pub fn boot<P: Platform>(
             own(u64::from(io.address), PAGE)?;
         }
         for unit in iommus.iter().flat_map(|i| i.units()) {
-            // The registers of an AMD IOMMU: 512 KiB.
-            own(unit.base, 1 << 19)?;
+            own(unit.base, IOMMU_REGISTERS)?;
         }
         for space in config.iter().flat_map(|c| c.ranges()) {
             let first = u64::from(space.first_bus) << 20;

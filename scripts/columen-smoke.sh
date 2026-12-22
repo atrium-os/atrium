@@ -208,7 +208,7 @@ check "an early fault: the run ended through the exit port, stopped" 35 "$code"
 check "the kernel said which fault and where, before it had a table of its own" 1 \
     "$(has "^columen: STOP an entry on a stack that is no core's: vector 6 (invalid opcode), error 0x0, at 0xffffffff8[0-9a-f]*\$")"
 check "the stack that ran then was the loader's" 1 \
-    "$(has '^columen:   cs 0x8 ss 0x10 rflags 0x[0-9a-f]* rsp 0xffffffff3ff[c-f][0-9a-f]* ')"
+    "$(has '^columen:   cs 0x8 ss 0x10 rflags 0x[0-9a-f]* rsp 0xffffffff3ff[8-f][0-9a-f]* ')"
 check "nothing ran after the early fault" 0 "$( [ "$(has 'TEST next, an instruction that is none, early')" = 1 ] && has 'TEST FAILED\|processor ok' || echo missing)"
 echo "serial log: $LOG"
 gate_end

@@ -239,8 +239,8 @@ impl Registers for Core {
     fn msr(&self, number: u32) -> u64 {
         let (low, high): (u32, u32);
         // SAFETY: RDMSR of a register the processor has changes
-        // nothing. The callers name EFER, which every 64-bit
-        // processor has, and the supervisor state register, only on
+        // nothing. The callers name EFER and the page attribute
+        // table, which every 64-bit processor has, and the supervisor state register, only on
         // a processor that has `XSAVES`.
         unsafe {
             asm!("rdmsr", in("ecx") number, out("eax") low, out("edx") high,

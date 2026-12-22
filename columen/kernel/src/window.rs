@@ -5,7 +5,8 @@
 //! A page is let in if the firmware's map calls it reserved and
 //! nothing else, and the processor's and the board's fixed registers
 //! are not there ([`paging::window_takes`]). It is mapped to be read
-//! and nothing more. When the tables have been read the boot takes
+//! and nothing more, uncached. Registers that a table names are let in
+//! by no later read ([`Window::never`]). When the tables have been read the boot takes
 //! the whole window out again and compares what was read through it
 //! with every range of registers the tables themselves name: a table
 //! that lay in one stops the boot.
@@ -65,14 +66,9 @@ impl<W: Words> Pages for Building<'_, '_, W> {
 
 impl<'a, W: Words> Window<'a, W> {
     /// A window with nothing in it, in the top table at `root`.
-    /// `reserved` is what the firmware's map calls reserved; whatever
-    /// of it the map also calls memory is not.
-    pub fn new(words: W, mapped: &'a Free, mut reserved: Free, root: u64) -> Window<'a, W> {
-        for (start, end) in mapped.ranges() {
-            if reserved.keep_out(start, end.saturating_sub(start)).is_err() {
-                reserved = Free::none();
-            }
-        }
+    /// `reserved` is what the firmware's map calls reserved and
+    /// nothing else ([`Free::reserved`]).
+    pub const fn new(words: W, mapped: &'a Free, reserved: Free, root: u64) -> Window<'a, W> {
         Window {
             words,
             mapped,
@@ -83,6 +79,22 @@ impl<'a, W: Words> Window<'a, W> {
             count: 0,
             pages: 0,
         }
+    }
+
+    /// From now on let nothing in that lies in `bytes` from `base`
+    /// on: registers a table already read has named. `false` if
+    /// something let in before lies there, or the note of it cannot
+    /// be kept; the boot stops then.
+    pub fn never(&mut self, base: u64, bytes: u64) -> bool {
+        if self.touches(base, bytes) {
+            return false;
+        }
+        if self.reserved.keep_out(base, bytes).is_err() {
+            // Without the note nothing more is let in at all.
+            self.reserved = Free::none();
+            return false;
+        }
+        true
     }
 
     /// Whether the page is in the window already.
