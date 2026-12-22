@@ -89,6 +89,8 @@ pub fn header(first_two_sectors: &[u8]) -> Header {
 /// Where backup disks are mounted (backup.md §13.1): a root-only 0700
 /// directory, never under /media, so no app or picker sees them.
 pub const BACKUP_ROOT: &str = "/var/db/horreum";
+/// horreumd's account: it lists the backup disks (and does nothing else here).
+pub const HORREUM_ACCOUNT: &str = "_horreum";
 
 /// A backup disk's mount point, by its volume uuid.
 pub fn backup_mountpoint(uuid: &[u8; 16]) -> String {

@@ -249,6 +249,11 @@ pub struct Broker {
     devices: BTreeMap<DeviceId, Device>,
 }
 
+/// A bidirectional control, which would reorder the words a sheet shows.
+fn is_bidi(c: char) -> bool {
+    matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
 fn refused(conn: ConnId, ceremony: CeremonyId, reason: Refusal) -> Action {
     Action::Reply { conn, reply: Reply::Refused { ceremony, reason } }
 }
@@ -260,6 +265,7 @@ fn requester(label: &Label, cfg: &Config) -> String {
         Label::Arca => "Arca".into(),
         Label::Ostiarius => "Lock screen".into(),
         Label::Portcullis => "Settings".into(),
+        Label::Horreum => "Backup".into(),
         Label::Unknown => "?".into(),
     }
 }
@@ -291,7 +297,7 @@ impl Broker {
                 }
             }
             Label::Unknown => Err(Refusal::UnknownPeer),
-            Label::Arca | Label::Ostiarius | Label::Portcullis => Err(Refusal::Denied),
+            Label::Arca | Label::Ostiarius | Label::Portcullis | Label::Horreum => Err(Refusal::Denied),
         }
     }
 
@@ -496,8 +502,23 @@ impl Broker {
                 self.start(conn, id, Kind::Assert(a), &rp, uv, now, limit, who, user)
             }
             Request::VerifyUser(v) => {
-                if !matches!(label, Label::Arca | Label::Ostiarius | Label::Portcullis) {
+                if !matches!(label, Label::Arca | Label::Ostiarius | Label::Portcullis | Label::Horreum) {
                     return vec![refused(conn, id, Refusal::Denied)];
+                }
+                // horreumd asks for a backup's restore or retire, and
+                // nothing else does.
+                if matches!(v.purpose, Purpose::Backup { .. }) != (*label == Label::Horreum) {
+                    return vec![refused(conn, id, Refusal::Denied)];
+                }
+                if let Purpose::Backup { persona, folder, when, .. } = &v.purpose {
+                    let words = |s: &str, max: usize| !s.is_empty() && s.len() <= max
+                        && !s.chars().any(|c| c.is_control() || is_bidi(c));
+                    let persona_ok = persona == "personal" || (persona.len() <= 32
+                        && persona.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                        && !persona.is_empty());
+                    if !persona_ok || !words(folder, 64) || !words(when, 40) {
+                        return vec![refused(conn, id, Refusal::Malformed)];
+                    }
                 }
                 if matches!(v.purpose, Purpose::ArcaItem { .. } | Purpose::ArcaSshSign { .. }) && *label != Label::Arca {
                     return vec![refused(conn, id, Refusal::Denied)];

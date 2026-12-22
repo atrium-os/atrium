@@ -463,6 +463,9 @@ pub enum Request {
     /// workspace and the person's own shell may ask; the last two see only
     /// their own persona, coarsely, at most once a second.
     Usage,
+    /// The session person's encrypted folders by persona, for Backup
+    /// (backup.md §13.11). Only horreumd (`_horreum`) may ask.
+    BackupSources,
     /// End an instance [`Request::Usage`] listed (system-monitor.md §3.2):
     /// SIGTERM, or SIGKILL with `force`. From System Monitor, `activation`
     /// is its press (spent APPROVE); a workspace or the person's shell may
@@ -1097,6 +1100,27 @@ pub struct AccessEntry {
 }
 
 /// One running app instance, for System Monitor and `portcullis apps`.
+/// One persona's encrypted folders (backup.md §13.11): the volume and key
+/// group they are in, whether its key is loaded, and each folder's quota
+/// domain with its path under the person's home.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupPersona {
+    /// `None`: Personal.
+    pub persona: Option<String>,
+    /// 32 hex digits.
+    pub volume_uuid: String,
+    pub group: u64,
+    pub open: bool,
+    pub folders: Vec<BackupFolder>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupFolder {
+    pub domain: u64,
+    /// The folder's path under the home, as `Documents` or `.atrium/apps`.
+    pub name: String,
+}
+
 /// A counter the system can't give is `None`, never 0.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppUsage {
@@ -1481,6 +1505,10 @@ pub enum Response {
 
     /// Answer to `Usage`. `truncated`: more than 256 were running.
     Usage { apps: Vec<AppUsage>, truncated: bool },
+
+    /// Answer to `BackupSources`: the person, their login uid, and each
+    /// persona's group.
+    BackupSources { person: String, login_uid: u32, personas: Vec<BackupPersona> },
 
     /// Answer to `Workspaces` (and to `WorkspaceNew`/`WorkspaceSet`: the
     /// list after the change).

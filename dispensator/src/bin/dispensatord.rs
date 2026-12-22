@@ -703,6 +703,8 @@ mod run {
         /// A backup disk (backup.md §13.1): mounted under BACKUP_ROOT for
         /// horreumd, never served to apps.
         backup: bool,
+        /// The volume's uuid (the superblock's).
+        uuid: [u8; 16],
     }
 
     /// A stick of this person's that is older than its key's high-water
@@ -1148,6 +1150,12 @@ mod run {
         /// holds, hears them come and go, and ejects them (scrinium.md §3).
         fn allowed(&self, uid: u32) -> bool {
             session_allowed(&self.session, &self.registry, uid) || self.file_manager(uid).is_some()
+        }
+
+        /// horreumd lists and hears the disks too, and does nothing else
+        /// here (backup.md §13.3).
+        fn watches(&self, uid: u32) -> bool {
+            self.allowed(uid) || portcullis_peer::account_uid(dispensator::sealed::HORREUM_ACCOUNT).ok().flatten() == Some(uid)
         }
 
         fn eject(&self, part: &str) -> (u8, String) {
@@ -2028,12 +2036,14 @@ mod run {
                 // the Backup pane, with no path.
                 let backup = self.trusted.get(&part).is_some_and(|t| t.backup);
                 let mountpoint = if backup { String::new() } else { mnt };
-                vols.push(Volume { part, mountpoint, size_bytes, free_bytes, read_only, label, persona, locked: false, recovery, older, backup });
+                // horreumd names a backup disk by its uuid in the kernel's calls.
+                let uuid = self.trusted.get(&part).filter(|t| t.backup).map(|t| dispensator::sealed::hex(&t.uuid)).unwrap_or_default();
+                vols.push(Volume { part, mountpoint, size_bytes, free_bytes, read_only, label, persona, locked: false, recovery, older, backup, uuid });
             }
             for part in self.locked.iter().filter(|p| self.media.served().any(|s| s == p.as_str())) {
                 let recovery = self.recoverable.contains(part);
                 let (older, persona, label, backup) = self.older.get(part).map_or((false, String::new(), String::new(), false), |o| (true, o.persona.clone(), o.label.clone(), o.backup));
-                vols.push(Volume { part: part.clone(), mountpoint: String::new(), size_bytes: 0, free_bytes: 0, read_only: true, label, persona, locked: true, recovery, older, backup });
+                vols.push(Volume { part: part.clone(), mountpoint: String::new(), size_bytes: 0, free_bytes: 0, read_only: true, label, persona, locked: true, recovery, older, backup, uuid: String::new() });
             }
             // A share's server answers only once it has logged in, so it is
             // never statfs'd here (that would wait on the network): its
@@ -2053,6 +2063,7 @@ mod run {
                     recovery: false,
                     older: false,
                     backup: false,
+                    uuid: String::new(),
                 });
             }
             shared.update(vols, &std::mem::take(&mut self.ejected_now));
@@ -2654,7 +2665,7 @@ mod run {
                                     Err(st) => eprintln!("atrium-dispensatord: {device}: arcad loaded no persona keys for the backup disk ({st})"),
                                 }
                             }
-                            self.trusted.insert(device.to_string(), Trusted { mnt: mnt.to_string(), user, persona, key_id, read_only: false, label, backup });
+                            self.trusted.insert(device.to_string(), Trusted { mnt: mnt.to_string(), user, persona, key_id, read_only: false, label, backup, uuid });
                             self.serve_trusted(device);
                         }
                         Err(e) => {
@@ -2910,7 +2921,7 @@ mod run {
             } else {
                 self.recoverable.remove(&f.part);
             }
-            self.trusted.insert(f.part.clone(), Trusted { mnt: mnt.clone(), user: user.clone(), persona: f.persona.clone(), key_id, read_only: false, label: f.label.clone(), backup: f.backup });
+            self.trusted.insert(f.part.clone(), Trusted { mnt: mnt.clone(), user: user.clone(), persona: f.persona.clone(), key_id, read_only: false, label: f.label.clone(), backup: f.backup, uuid });
             self.serve_trusted(&f.part);
             self.publish();
             eprintln!("atrium-dispensatord: {}: sealed {} for {user}/{}{}, mounted at {mnt}", f.part, if f.backup { "backup disk" } else { "stick" }, f.persona, if code.is_some() { " with a recovery code" } else { "" });
@@ -2950,7 +2961,7 @@ mod run {
             }
             self.locked.remove(part);
             self.older.remove(part);
-            self.trusted.insert(part.to_string(), Trusted { mnt: mnt.clone(), user: user.clone(), persona: o.persona.clone(), key_id: o.key_id, read_only: true, label: o.label.clone(), backup: o.backup });
+            self.trusted.insert(part.to_string(), Trusted { mnt: mnt.clone(), user: user.clone(), persona: o.persona.clone(), key_id: o.key_id, read_only: true, label: o.label.clone(), backup: o.backup, uuid: o.uuid });
             self.serve_trusted(part);
             self.publish();
             eprintln!("atrium-dispensatord: {part}: an older copy of {user}/{}, opened read-only at {mnt}", o.persona);
@@ -3215,7 +3226,7 @@ mod run {
             self.locked.remove(&a.part);
             // Its name, for the file manager's word that it's open.
             let named = if label.is_empty() { String::new() } else { format!("; named {label}") };
-            self.trusted.insert(a.part.clone(), Trusted { mnt: mnt.clone(), user: user.clone(), persona: a.persona.clone(), key_id, read_only: false, label, backup });
+            self.trusted.insert(a.part.clone(), Trusted { mnt: mnt.clone(), user: user.clone(), persona: a.persona.clone(), key_id, read_only: false, label, backup, uuid });
             self.serve_trusted(&a.part);
             self.publish();
             eprintln!("atrium-dispensatord: {}: opened with its recovery code for {user}/{} ({keep}), mounted at {mnt}", a.part, a.persona);

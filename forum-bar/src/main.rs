@@ -2209,7 +2209,7 @@ mod tests {
     }
 
     fn stick(p: &str) -> atrium_media::Volume {
-        atrium_media::Volume { part: p.into(), label: String::new(), mountpoint: format!("/media/{p}"), size_bytes: 80_000_000, free_bytes: 1_900_000_000 / 100, read_only: false, persona: String::new(), locked: false, recovery: false, older: false, backup: false }
+        atrium_media::Volume { part: p.into(), label: String::new(), mountpoint: format!("/media/{p}"), size_bytes: 80_000_000, free_bytes: 1_900_000_000 / 100, read_only: false, persona: String::new(), locked: false, recovery: false, older: false, backup: false, uuid: String::new() }
     }
 
     #[test]

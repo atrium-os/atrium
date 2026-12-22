@@ -11,8 +11,6 @@ pub const OP_V1: u16 = 1;
 pub const MAX_REQUEST: usize = 4 << 10;
 /// A reply: up to 4096 versions of one persona, or every disk's status.
 pub const MAX_REPLY: usize = 1 << 20;
-/// A press token, as hex (the press check's own size is 32 bytes).
-pub const PRESS_HEX: usize = 64;
 /// The shortest time between two copies of one persona asked by NOW.
 pub const NOW_SPACING_NS: u64 = 10 * 60 * 1_000_000_000;
 
@@ -31,11 +29,13 @@ pub enum Request {
     Status,
     List { disk: Disk, persona: Persona, folder: Folder },
     Now { persona: Persona },
-    /// Curia only, with the person's press bound to these four.
-    Retire { disk: Disk, persona: Persona, folder: Folder, generation: u64, press: String },
-    /// Scrinium only, with the press, and the new folder's CAP_FSTAT
-    /// descriptor as the message's one descriptor (B2-H1).
-    Restore { disk: Disk, persona: Persona, folder: Folder, generation: u64, press: String },
+    /// Curia only; horreumd then has the person confirm on Sigillum's
+    /// sheet, in words naming the folder and the version (B2-H1).
+    Retire { disk: Disk, persona: Persona, folder: Folder, generation: u64 },
+    /// Scrinium only, with the new folder's CAP_FSTAT descriptor as the
+    /// message's one descriptor, and confirmed on Sigillum's sheet as
+    /// RETIRE is (B2-H1).
+    Restore { disk: Disk, persona: Persona, folder: Folder, generation: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,10 +142,6 @@ pub fn disk_uuid(d: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
-fn press_ok(p: &str) -> bool {
-    p.len() == PRESS_HEX && p.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-}
-
 /// Whether `caller` may make `req`, and what its answer may show. The
 /// login uid sees every persona because no app code runs as it; horreumd
 /// refuses a login uid the launch registry also lists as an instance or a
@@ -175,24 +171,18 @@ pub fn allowed(caller: &Caller, req: &Request) -> Result<Scope, String> {
         Request::Status => {}
         Request::List { disk, persona, folder } => names(Some((disk, *folder)), persona)?,
         Request::Now { persona } => names(None, persona)?,
-        Request::Retire { disk, persona, folder, press, .. } => {
+        Request::Retire { disk, persona, folder, .. } => {
             if *caller != Caller::Curia {
                 return Err("a version is retired only from Settings".into());
             }
             names(Some((disk, *folder)), persona)?;
-            if !press_ok(press) {
-                return Err("not a press".into());
-            }
         }
-        Request::Restore { disk, persona, folder, press, .. } => {
+        Request::Restore { disk, persona, folder, .. } => {
             // B2-H1: the folder comes from Scrinium, never an app.
             if *caller != Caller::Scrinium {
                 return Err("a restore is started only from Files or Settings".into());
             }
             names(Some((disk, *folder)), persona)?;
-            if !press_ok(press) {
-                return Err("not a press".into());
-            }
         }
     }
     Ok(scope)
@@ -249,30 +239,26 @@ mod tests {
     use super::*;
 
     const D: &str = "00112233445566778899aabbccddeeff";
-    fn press() -> String {
-        "ab".repeat(32)
-    }
     fn work() -> Persona {
         Some("work".into())
     }
 
     #[test]
     fn restore_only_from_scrinium() {
-        let r = Request::Restore { disk: D.into(), persona: None, folder: 4, generation: 3, press: press() };
+        let r = Request::Restore { disk: D.into(), persona: None, folder: 4, generation: 3 };
         assert_eq!(allowed(&Caller::Scrinium, &r), Ok(Scope::All));
         for c in [Caller::Login, Caller::Curia, Caller::Persona(None), Caller::Other] {
             assert!(allowed(&c, &r).is_err(), "{c:?}");
         }
         assert!(takes_descriptor(&r));
         assert!(!takes_descriptor(&Request::Status));
-        // Without a press, or with a malformed one.
-        let bad = Request::Restore { disk: D.into(), persona: None, folder: 4, generation: 3, press: "x".into() };
+        let bad = Request::Restore { disk: D.into(), persona: None, folder: 0, generation: 3 };
         assert!(allowed(&Caller::Scrinium, &bad).is_err());
     }
 
     #[test]
     fn retire_only_from_curia() {
-        let r = Request::Retire { disk: D.into(), persona: work(), folder: 4, generation: 3, press: press() };
+        let r = Request::Retire { disk: D.into(), persona: work(), folder: 4, generation: 3 };
         assert_eq!(allowed(&Caller::Curia, &r), Ok(Scope::All));
         for c in [Caller::Login, Caller::Scrinium, Caller::Persona(work()), Caller::Other] {
             assert!(allowed(&c, &r).is_err(), "{c:?}");

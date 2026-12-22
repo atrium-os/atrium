@@ -31,7 +31,7 @@ use log::{info, warn};
 use crate::arca::{hex, unhex16, KeyError, Keys};
 use crate::ffi::{self, GroupInfo};
 use crate::groups::{GroupEntry, Groups};
-use crate::protocol::{EraseFoldersRequest, PersonaFoldersRequest, Response};
+use crate::protocol::{EraseFoldersRequest, GroupSource, PersonaFoldersRequest, Response, SourceFolder};
 use crate::scrub::ScrubQueue;
 
 /// The kernel side, or a stand-in for tests.
@@ -343,6 +343,49 @@ impl<'a, K: Kernel, A: Keys> Folders<'a, K, A> {
         Response::FoldersReady { encrypted: true, moved, waiting }
     }
 
+    /// The person's groups and their folders' domains, for Backup. Only
+    /// folders that are their group's own open or locked root count; the
+    /// rest are logged and left out, since a copy of them would be of
+    /// something else.
+    pub fn sources(&self, person: &str) -> Response {
+        if !name_ok(person) {
+            return error("bad person");
+        }
+        let mut groups = Vec::new();
+        for e in self.groups.groups.iter().filter(|e| e.person == person && !e.retired) {
+            let mut folders = Vec::new();
+            let mut open = true;
+            for f in &e.folders {
+                let p = Path::new(f);
+                match self.state(p, e) {
+                    Ok(State::Open) | Ok(State::Locked) => {}
+                    Ok(_) | Err(_) => {
+                        warn!("atrium-volumes: {person}'s {} folder {f} is not in its group now: not a backup source", e.persona);
+                        continue;
+                    }
+                }
+                match self.kernel.info(p) {
+                    Ok(i) if i.domain_id != 0 && i.group_id == e.group_id => {
+                        open &= i.has(GroupInfo::OPEN);
+                        folders.push(SourceFolder { path: f.clone(), domain: i.domain_id });
+                    }
+                    _ => warn!("atrium-volumes: {person}'s {f}: no domain: not a backup source"),
+                }
+            }
+            if folders.is_empty() {
+                continue;
+            }
+            groups.push(GroupSource {
+                persona: e.persona.clone(),
+                volume_uuid: e.volume_uuid.clone(),
+                group_id: e.group_id,
+                open,
+                folders,
+            });
+        }
+        Response::GroupSources { groups }
+    }
+
     /// A removed persona (personas.md §4.1): its key goes, then its group.
     pub fn erase(&mut self, req: &EraseFoldersRequest) -> Response {
         if !name_ok(&req.person) || !name_ok(&req.persona) {
@@ -593,7 +636,8 @@ mod tests {
             let mut i = GroupInfo { volume_uuid: UUID, ..Default::default() };
             let root = dir.ancestors().find(|a| w.domains.contains_key(*a));
             if let Some(r) = root {
-                i.domain_id = 1;
+                // One id per domain root, as the kernel gives.
+                i.domain_id = r.as_os_str().as_encoded_bytes().iter().fold(1u64, |h, b| h.wrapping_mul(31).wrapping_add(u64::from(*b))) | 1;
                 if r == dir {
                     i.flags |= GroupInfo::ROOT;
                 }
@@ -785,6 +829,43 @@ mod tests {
         // Already open: no call to arcad at all.
         run(&mut t, &r);
         assert_eq!(t.fake.0.borrow().loads, 1);
+    }
+
+    fn sources(t: &mut T) -> Vec<GroupSource> {
+        let fake = t.fake.clone();
+        match (Folders { kernel: &fake, keys: &fake, scrub: &fake, groups: &mut t.groups, path: &t.db }).sources("alice") {
+            Response::GroupSources { groups } => groups,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn backup_sources_are_each_groups_own_folders() {
+        let mut t = setup();
+        let r = req(&t, "personal");
+        assert!(matches!(run(&mut t, &r), Response::FoldersReady { encrypted: true, .. }));
+        let s = sources(&mut t);
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].persona, "personal");
+        assert!(s[0].open);
+        assert_eq!(s[0].folders.len(), 2);
+        assert_ne!(s[0].folders[0].domain, s[0].folders[1].domain);
+        assert!(s[0].folders.iter().all(|f| f.domain != 0));
+        assert_eq!(s[0].group_id, group_of(&t, "Documents"));
+        // Locked: still a source, not open.
+        logout(&t);
+        let s = sources(&mut t);
+        assert!(!s[0].open && s[0].folders.len() == 2);
+        // A folder stripped of its group is left out.
+        t.fake.0.borrow_mut().domains.insert(t.home.join("Downloads"), 0);
+        let s = sources(&mut t);
+        assert_eq!(s[0].folders.len(), 1);
+        assert!(s[0].folders[0].path.ends_with("Documents"));
+        // Another person's: none; a bad name: refused.
+        let fake = t.fake.clone();
+        let f = Folders { kernel: &fake, keys: &fake, scrub: &fake, groups: &mut t.groups, path: &t.db };
+        assert!(matches!(f.sources("bob"), Response::GroupSources { groups } if groups.is_empty()));
+        assert!(matches!(f.sources("../x"), Response::Error { .. }));
     }
 
     #[test]

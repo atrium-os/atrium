@@ -996,3 +996,59 @@ one name, which would break retention and restore.
   caught (one survived until the decode's root check got its own test).
   `backup-vm-check.sh` gains `nested_domain` (21 checks). The kernel is
   syntax-checked only.
+
+### 13.11 As built: B2c, part 1 (2026-12-22)
+
+horreumd's pieces outside its own binary, each host-tested where the
+crate's tests build on Linux:
+
+- **Who is asking** (`horreum::caller`). The person's login uid counts
+  only while no registry entry names it. Curia and Scrinium count only
+  as their Personal instance, and only when the installer put them there
+  (`portcullis_policy::installed_by_system`). A persona's apps and
+  consoles count as that persona. Workspaces, session parts, other people
+  and strangers count as Other.
+- **The service core** (`horreum::service`). It tracks the disks and the
+  sources and knows which copies are due. A copy is `begin`, `execute`
+  (the kernel calls, run with the state unlocked) and `finish`. A copy
+  goes folder by folder. It LISTs first, and EPERM means not adopted: no
+  copy and no status row. EACCES (locked) stops the copy, and it is asked
+  again at the unlock, spaced as NOW. EALREADY is fine. After ENOSPC the
+  rule still runs, but nothing that isn't due is retired. A read-only
+  (older) disk is only listed: never copied to, never retired on, and no
+  next time is shown. LIST, RETIRE and NOW name a folder, and the folder
+  is checked against the persona's own, so a domain id never reaches
+  another persona's folder. Sources and disks are bounded (64 personas,
+  64 folders, 8 disks; names 255 bytes with no controls) and refused
+  whole when malformed. 27 tests; 12 planted faults, all caught after one
+  test was made sharper.
+- **No press tokens: Sigillum's own sheet** (deviation from §13.7's
+  "press bound to"). RETIRE and RESTORE carry no token. horreumd, as
+  `Label::Horreum` (by `SIGILLUM_HORREUM_UID`), asks `VERIFY_USER` with
+  the new `Purpose::Backup { restore, persona, folder, when }`. The sheet
+  reads "Backup asks to restore Work’s “Documents” into a new folder /
+  Backed up <when>", or "…to delete a backup of…". The answer comes on
+  horreumd's own connection, so there is nothing to replay, as for
+  arcad's verify-each-use. Only horreumd may ask for that purpose, and
+  horreumd may ask for nothing else. The persona, folder and time are
+  checked (no controls or bidi, bounded). B2-H1 still holds: only Curia
+  (RETIRE) and Scrinium (RESTORE) may send the request, and the person
+  confirms what it names.
+- **Sources.** atrium-volumes `GroupSources { person }` (root only, read
+  only) answers each persona group with its volume, whether it is open,
+  and each folder's domain. A folder counts only if it is its group's
+  own root, as the expected-groups check says (atrium-volumes already
+  refuses a folder inside another of the group). portcullisd
+  `BackupSources` relays that, for the `_horreum` uid only, as
+  `BackupPersona { persona, volume_uuid, group, open, folders: [{domain,
+  name}] }`, with names under the home (`Documents`, `.atrium/apps`) and
+  the person's login uid. horreumd polls it, and a persona that goes from
+  locked to open is its unlock. atrium-volumes' tests (39) ran on Linux
+  in a scratch copy with sockmux's kqueue stubbed. portcullisd is only
+  type-checked for FreeBSD.
+- **Disks.** dispensatord's `Volume` gains `uuid` (hex, backup disks
+  only). The media service gains `Host::watches`: horreumd's uid may LIST
+  and SUBSCRIBE and nothing else (a test checks that it can't eject,
+  adopt or forget).
+- Still to build in B2c: the horreumd binary (socket, jail, devfs rule,
+  the worker), the `backup` command and `scripts/horreum-vm-check.sh`.

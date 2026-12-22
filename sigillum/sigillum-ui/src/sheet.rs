@@ -148,6 +148,21 @@ impl State {
                             ],
                         );
                     }
+                    Purpose::Backup { restore, persona, folder, when } => {
+                        let p = if persona == "personal" { "Personal".to_string() } else {
+                            let mut c = persona.chars();
+                            c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+                        };
+                        let what = if *restore {
+                            format!("to restore {p}\u{2019}s \u{201c}{folder}\u{201d} into a new folder")
+                        } else {
+                            format!("to delete a backup of {p}\u{2019}s \u{201c}{folder}\u{201d}")
+                        };
+                        return (
+                            "Confirm it\u{2019}s you".into(),
+                            vec![format!("{requester} asks {what}"), format!("Backed up {when}"), format!("User: {user}")],
+                        );
+                    }
                     Purpose::RemovePersona { name } => {
                         let mut c = name.chars();
                         let n: String = c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default();

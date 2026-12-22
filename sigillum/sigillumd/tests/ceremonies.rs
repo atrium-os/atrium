@@ -645,6 +645,39 @@ fn printer_sharing_is_a_settings_only_purpose() {
 }
 
 #[test]
+fn backup_restore_and_retire_are_horreumds_purposes() {
+    let mut r = Rig::new(SoftKey::new(None));
+    let verify = |persona: &str, folder: &str, when: &str| Request::VerifyUser(VerifyUser {
+        ceremony: 5,
+        user: "shankar".into(),
+        purpose: Purpose::Backup { restore: true, persona: persona.into(), folder: folder.into(), when: when.into() },
+        min_strength: Strength::BiometricSecure,
+    });
+    // Only horreumd asks for it, and horreumd asks for nothing else.
+    for l in [Label::Portcullis, Label::Arca, Label::Ostiarius, web_broker()] {
+        r.request(&l, verify("work", "Documents", "22 Dec, 14:00"));
+        assert_eq!(r.reply(), Reply::Refused { ceremony: 5, reason: Refusal::Denied }, "{l:?}");
+    }
+    r.request(&Label::Horreum, Request::VerifyUser(VerifyUser {
+        ceremony: 5,
+        user: "shankar".into(),
+        purpose: Purpose::Admin,
+        min_strength: Strength::BiometricSecure,
+    }));
+    assert_eq!(r.reply(), Reply::Refused { ceremony: 5, reason: Refusal::Denied });
+    // Words that would mislead the sheet.
+    for (p, f, w) in [("Work", "Documents", "today"), ("work", "Doc\u{202e}stnem", "today"), ("work", "Documents", "a\nb"),
+                      ("work", "", "today"), ("work", &"x".repeat(65), "today"), ("work", "Documents", "")] {
+        r.request(&Label::Horreum, verify(p, f, w));
+        assert_eq!(r.reply(), Reply::Refused { ceremony: 5, reason: Refusal::Malformed }, "{p:?} {f:?} {w:?}");
+    }
+    r.request(&Label::Horreum, verify("personal", "Documents", "22 Dec, 14:00"));
+    assert!(matches!(&r.sheets.last().unwrap().1,
+        Sheet::Verify { requester, purpose: Purpose::Backup { restore: true, folder, .. }, .. }
+        if requester == "Backup" && folder == "Documents"));
+}
+
+#[test]
 fn unplugging_ends_the_ceremony() {
     let mut r = Rig::new(SoftKey::new(Some(PIN)));
     r.pin = None;

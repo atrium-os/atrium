@@ -4,7 +4,9 @@
 
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+pub mod caller;
 pub mod dev;
 pub mod retention;
 pub mod schedule;
+pub mod service;
 pub mod wire;

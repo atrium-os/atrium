@@ -80,6 +80,11 @@ pub enum Purpose {
     SharePrinter { printer: String },
     /// Arca signing with a verify-each-use SSH key requires an enrolled security key.
     ArcaSshSign { description: String },
+    /// horreumd only (backup.md §13.7 B2-H1): restore a version of
+    /// `persona`'s `folder` as of `when` into a new folder (`restore`), or
+    /// delete that version from the backup disk. `when` is horreumd's
+    /// words for the version's time.
+    Backup { restore: bool, persona: String, folder: String, when: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

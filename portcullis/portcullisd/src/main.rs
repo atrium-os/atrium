@@ -1342,6 +1342,12 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
             write_response(&mut writer, &usage_run::handle_usage(uid, &user))?;
             continue;
         }
+        /* ★ Backup's sources (backup.md §13.11): horreumd only, by the PEER
+         * UID; atrium-volumes knows the folders. */
+        if matches!(req, Request::BackupSources) {
+            write_response(&mut writer, &portcullisd::home::backup_sources(uid, &user))?;
+            continue;
+        }
         if let Request::QuitApp { instance, force, activation } = &req {
             write_response(&mut writer, &usage_run::handle_quit(uid, &user, instance, *force, *activation))?;
             continue;
@@ -5387,7 +5393,7 @@ fn handle(req: Request, user: &str, shared: &Mutex<Tenants>) -> Response {
         | Request::SessionEnded { .. }
         | Request::StartBackground { .. }
         | Request::BackgroundApps | Request::BackgroundQuit { .. } | Request::BackgroundOff { .. }
-        | Request::Usage | Request::QuitApp { .. } => Response::Error {
+        | Request::Usage | Request::QuitApp { .. } | Request::BackupSources => Response::Error {
             /* Caught by serve() before reaching here (routed to handle_session). */
             message: "internal: session verbs must go through handle_session".into(),
         },

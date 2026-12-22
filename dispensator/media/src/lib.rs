@@ -105,6 +105,9 @@ pub struct Volume {
     /// `mountpoint` empty, never grantable or shown as a place; Eject
     /// still works.
     pub backup: bool,
+    /// A backup disk's volume uuid, 32 hex digits, for horreumd; empty
+    /// otherwise.
+    pub uuid: String,
 }
 
 /// Erase `part` and make it a sealed stick for `persona` (root or the
@@ -254,6 +257,11 @@ pub mod server {
     pub trait Host: Send + Sync {
         /// May `uid` use this service now?
         fn allowed(&self, uid: u32) -> bool;
+        /// May `uid` list the volumes and hear them change (and nothing
+        /// more, unless it is also [`Host::allowed`])?
+        fn watches(&self, uid: u32) -> bool {
+            self.allowed(uid)
+        }
         /// Eject `part`: `(status, message)`. Runs on the connection's
         /// thread; the daemon hands it to its own loop and waits.
         fn eject(&self, part: &str) -> (u8, String);
@@ -341,15 +349,15 @@ pub mod server {
             }
             st.volumes = volumes;
             let host = &self.host;
-            st.subscribers.retain(|(uid, tx)| host.allowed(*uid) && evs.iter().all(|e| tx.send(e.clone()).is_ok()));
+            st.subscribers.retain(|(uid, tx)| host.watches(*uid) && evs.iter().all(|e| tx.send(e.clone()).is_ok()));
         }
 
         pub fn list(&self, uid: u32) -> Option<Vec<Volume>> {
-            self.host.allowed(uid).then(|| self.state.lock().unwrap().volumes.clone())
+            self.host.watches(uid).then(|| self.state.lock().unwrap().volumes.clone())
         }
 
         fn subscribe(&self, uid: u32) -> Option<(Vec<Volume>, mpsc::Receiver<Event>)> {
-            if !self.host.allowed(uid) {
+            if !self.host.watches(uid) {
                 return None;
             }
             let (tx, rx) = mpsc::channel();
@@ -885,6 +893,10 @@ mod tests {
         fn allowed(&self, uid: u32) -> bool {
             uid == self.0.load(Ordering::SeqCst)
         }
+        /// 65064 stands for horreumd.
+        fn watches(&self, uid: u32) -> bool {
+            self.allowed(uid) || uid == 65064
+        }
         fn eject(&self, part: &str) -> (u8, String) {
             if part == "da1s1" { (status::BUSY, "busy".into()) } else { (status::OK, format!("{part} ejected")) }
         }
@@ -935,7 +947,7 @@ mod tests {
     }
 
     fn vol(p: &str) -> Volume {
-        Volume { part: p.into(), mountpoint: format!("/media/{p}"), size_bytes: 1 << 26, free_bytes: 1 << 25, read_only: false, label: String::new(), persona: String::new(), locked: false, recovery: false, older: false, backup: false }
+        Volume { part: p.into(), mountpoint: format!("/media/{p}"), size_bytes: 1 << 26, free_bytes: 1 << 25, read_only: false, label: String::new(), persona: String::new(), locked: false, recovery: false, older: false, backup: false, uuid: String::new() }
     }
 
     /// Over a real socket: list, subscribe, eject, a session change.
@@ -1137,6 +1149,18 @@ mod tests {
         assert_eq!(shared.backup(1000, &b("da2p1"), false).0, status::NOT_FOUND, "an older copy is only read");
         assert_eq!(shared.backup(1000, &b("da2p1"), true).0, status::OK, "but may be stopped");
         assert_eq!(shared.backup(1000, &Backup { persona: "w\nx".into(), ..b("da1p1") }, false).0, status::MALFORMED);
+    }
+
+    #[test]
+    fn a_watcher_lists_and_does_nothing_else() {
+        let shared = server::Shared::new(Box::new(H(Arc::new(AtomicU32::new(1000)))));
+        let disk = Volume { persona: "personal".into(), mountpoint: String::new(), backup: true, uuid: "ab".repeat(16), ..vol("da1p1") };
+        shared.update(vec![disk.clone()], &[]);
+        assert_eq!(shared.list(65064), Some(vec![disk]));
+        assert_eq!(shared.list(2000), None);
+        assert_eq!(shared.eject(65064, "da1p1").0, status::NOT_ALLOWED);
+        assert_eq!(shared.backup(65064, &Backup { part: "da1p1".into(), persona: "work".into() }, false).0, status::NOT_ALLOWED);
+        assert_eq!(shared.forget(65064, "da1p1").0, status::NOT_ALLOWED);
     }
 
     #[test]
