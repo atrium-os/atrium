@@ -19,6 +19,7 @@
 #include "tessera/crypt.h"
 #include "tessera/error.h"
 #include "tessera/format.h"
+#include "tessera/manifest.h"
 #include "tessera/sealsend.h"
 #include "tessera/seal.h"
 
@@ -44,6 +45,7 @@ static const uint8_t UUID[16] = { 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6,
 	0xa7, 0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf };
 static const uint8_t KEY_ID[16] = { 0x42 };
 static const uint32_t ALG = TESSERA_HASH_ALG_BLAKE3_256;
+static const uint8_t ZERO_ID[32];
 
 /* ── a growable byte stream ───────────────────────────────────────── */
 
@@ -83,7 +85,7 @@ buf_in(void *ctx, uint8_t *p, size_t n)
 
 /* ── a store of sealed blobs ──────────────────────────────────────── */
 
-#define MAXB 16
+#define MAXB 32
 typedef struct {
 	uint32_t n;
 	tessera_hash_t id[MAXB];
@@ -265,7 +267,7 @@ recv_into(buf_t *b, const tessera_group_keys_t *g, store_t *dst,
     uint64_t after, const uint8_t *source)
 {
 	tessera_ss_recv_opts_t o = { g, ALG, after, source, st_have, st_store,
-	    st_discard, dst, 0, 0 };
+	    st_discard, dst, 1000, 1u << 30 };
 	b->pos = 0;
 	dst->mark = dst->n;
 	return (tessera_ss_receive(buf_in, b, &o, NULL));
@@ -283,7 +285,7 @@ test_stream(uint32_t suite)
 	send(&w, &w.g, NULL, &s, 9);
 	{
 		tessera_ss_recv_opts_t o = { &w.g, ALG, 8, NULL, st_have,
-		    st_store, st_discard, &dst, 0, 0 };
+		    st_store, st_discard, &dst, 1000, 1u << 30 };
 		s.pos = 0;
 		CHECK(tessera_ss_receive(buf_in, &s, &o, &h) == TESSERA_OK);
 	}
@@ -346,7 +348,7 @@ test_stream(uint32_t suite)
 		store_t t = { 0 };
 		uint8_t basis[32] = { 1 };
 		tessera_ss_recv_opts_t o = { &w.g, TESSERA_HASH_ALG_SHA256, 0,
-		    NULL, st_have, st_store, st_discard, &t, 0, 0 };
+		    NULL, st_have, st_store, st_discard, &t, 1000, 1u << 30 };
 		CHECK(recv_into(&s, &w.g, &t, 9, NULL) == TESSERA_EINVAL);
 		CHECK(recv_into(&s, &w.g, &t, 8, basis) == TESSERA_EINVAL);
 		s.pos = 0;
@@ -369,12 +371,16 @@ test_stream(uint32_t suite)
 	{
 		store_t t = { 0 };
 		tessera_ss_recv_opts_t o = { &w.g, ALG, 8, NULL, st_have,
-		    st_store, st_discard, &t, 3, 0 };
+		    st_store, st_discard, &t, 3, 1u << 30 };
 		s.pos = 0;
 		CHECK(tessera_ss_receive(buf_in, &s, &o, NULL) == TESSERA_EINVAL);
 		CHECK(t.n == 0);
-		o.max_records = 0;
+		o.max_records = 1000;
 		o.max_bytes = w.src.len[0];
+		s.pos = 0;
+		CHECK(tessera_ss_receive(buf_in, &s, &o, NULL) == TESSERA_EINVAL);
+		/* A forgotten bound is no bound: refused. */
+		o.max_bytes = 0;
 		s.pos = 0;
 		CHECK(tessera_ss_receive(buf_in, &s, &o, NULL) == TESSERA_EINVAL);
 		CHECK(t.n == 0);
@@ -609,6 +615,328 @@ test_blobs(uint32_t suite)
 	tessera_group_keys_clear(&w.g);
 }
 
+
+/* ── closures over real manifests ─────────────────────────────────── */
+
+typedef struct {
+	store_t *s;
+	store_t seen;          /* ids visited, as a set */
+	uint32_t visits, inodes;
+	uint64_t last_ino[8];
+	uint8_t  last_mft[8][32];
+	int      need_present; /* a receiver's check: unknown ids fail */
+} walkctx_t;
+
+static int
+wk_fetch(void *ctx, const tessera_hash_t id, const uint8_t **b, size_t *n)
+{
+	walkctx_t *c = ctx;
+	int i = store_find(c->s, id);
+
+	if (i < 0)
+		return (TESSERA_ENOENT);
+	*b = c->s->bytes[i];
+	*n = c->s->len[i];
+	return (TESSERA_OK);
+}
+
+static int
+wk_visit(void *ctx, const tessera_hash_t id)
+{
+	walkctx_t *c = ctx;
+
+	c->visits++;
+	if (c->need_present && store_find(c->s, id) < 0)
+		return (TESSERA_ENOENT);
+	if (store_find(&c->seen, id) >= 0)
+		return (1);
+	st_store(&c->seen, id, (const uint8_t *)"", 1);
+	return (0);
+}
+
+static int
+wk_inode(void *ctx, const tessera_inode_record_t *r)
+{
+	walkctx_t *c = ctx;
+
+	if (c->inodes < 8) {
+		c->last_ino[c->inodes] = r->inode_no;
+		memcpy(c->last_mft[c->inodes], r->manifest_hash, 32);
+	}
+	c->inodes++;
+	return (TESSERA_OK);
+}
+
+/* Finalize a manifest as a group blob: its keyed id must be the one the
+ * stream's re-id computes. */
+static void
+put_manifest(store_t *s, const tessera_group_keys_t *g,
+    const tessera_quota_domain_t *d, tessera_manifest_builder_t *b,
+    uint8_t id[32])
+{
+	uint8_t buf[4096], k[32], again[32];
+	size_t n;
+
+	CHECK(tessera_group_domain_id_key(g, d, k) == TESSERA_OK);
+	CHECK(tessera_manifest_set_hash_alg(b, ALG) == TESSERA_OK);
+	CHECK(tessera_manifest_set_id_key(b, k) == TESSERA_OK);
+	CHECK(tessera_manifest_finalize(b, buf, sizeof(buf), &n, id) ==
+	    TESSERA_OK);
+	tessera_manifest_free(b);
+	put(s, g, d, buf, n, again);
+	CHECK(memcmp(again, id, 32) == 0);
+}
+
+typedef struct {
+	world_t w;            /* group, domain, store (src) */
+	tessera_hash_t set, data1, data2, xattrs;
+	uint32_t blobs;
+} tree_t;
+
+/* Root directory 2 holding 300 (a chunked file with a hole, an xattr
+ * store), 301 (a tree of chunk lists) and 302 (a symlink); `tag` changes
+ * 300's content, so two trees share numbers but not files. */
+static void
+tree(tree_t *t, uint32_t suite, uint8_t tag)
+{
+	world_t *w = &t->w;
+	tessera_manifest_builder_t *b;
+	tessera_inode_record_t r[4];
+	tessera_inode_set_entry_t e[2];
+	uint8_t d1[64], d2[64], buf[TESSERA_INODE_CHUNK_BYTES(3)], sb[256];
+	uint8_t root[32], f300[32], x300[32], leaf[32], f301[32], f302[32];
+	size_t n;
+
+	memset(t, 0, sizeof(*t));
+	CHECK(tessera_group_keys_init(&w->g, suite, GK, UUID, 7) == TESSERA_OK);
+	CHECK(tessera_key_group_make(&w->g, KEY_ID, suite, 1, &w->rec) ==
+	    TESSERA_OK);
+	w->d.domain_id = 5;
+	w->d.root_inode_no = 2;
+	CHECK(tessera_domain_seal_group(&w->g, &w->d) == TESSERA_OK);
+
+	memset(d1, 'a' + tag, sizeof(d1));
+	memset(d2, 'z', sizeof(d2));
+	put(&w->src, &w->g, &w->d, d1, sizeof(d1), t->data1);
+	put(&w->src, &w->g, &w->d, d2, sizeof(d2), t->data2);
+
+	b = tessera_manifest_begin(TESSERA_MFT_CHUNK_LIST);
+	tessera_manifest_add_chunk(b, t->data1, 0, 64, 0);
+	tessera_manifest_add_chunk(b, ZERO_ID, 64, 64, TESSERA_CHUNK_FLAG_ZERO_HOLE);
+	tessera_manifest_add_chunk(b, t->data2, 128, 64, 0);
+	put_manifest(&w->src, &w->g, &w->d, b, f300);
+	b = tessera_manifest_begin(TESSERA_MFT_XATTR_STORE);
+	tessera_manifest_add_xattr(b, "user.tag", 8, (const uint8_t *)"x", 1);
+	put_manifest(&w->src, &w->g, &w->d, b, x300);
+	memcpy(t->xattrs, x300, 32);
+	b = tessera_manifest_begin(TESSERA_MFT_CHUNK_LIST);
+	tessera_manifest_add_chunk(b, t->data2, 0, 64, 0);
+	put_manifest(&w->src, &w->g, &w->d, b, leaf);
+	b = tessera_manifest_begin(TESSERA_MFT_CHUNK_TREE);
+	tessera_manifest_add_tree_child(b, leaf, 0);
+	tessera_manifest_set_logical_size(b, 64);
+	put_manifest(&w->src, &w->g, &w->d, b, f301);
+	b = tessera_manifest_begin(TESSERA_MFT_SYMLINK);
+	tessera_manifest_set_symlink(b, "../up");
+	put_manifest(&w->src, &w->g, &w->d, b, f302);
+	b = tessera_manifest_begin(TESSERA_MFT_DIRECTORY);
+	tessera_manifest_add_dirent(b, 300, "a", 1);
+	tessera_manifest_add_dirent(b, 301, "b", 1);
+	tessera_manifest_add_dirent(b, 302, "c", 1);
+	put_manifest(&w->src, &w->g, &w->d, b, root);
+
+	memset(r, 0, sizeof(r));
+	r[0].inode_no = 2;   r[0].mode = 0040755; memcpy(r[0].manifest_hash, root, 32);
+	r[1].inode_no = 300; r[1].mode = 0100644; memcpy(r[1].manifest_hash, f300, 32);
+	memcpy(r[1].xattr_hash, x300, 32);
+	r[2].inode_no = 301; r[2].mode = 0100644; memcpy(r[2].manifest_hash, f301, 32);
+	r[3].inode_no = 302; r[3].mode = 0120777; r[3].size = 5;
+	memcpy(r[3].manifest_hash, f302, 32);
+	CHECK(tessera_inode_chunk_encode(0, &r[0], 1, buf, sizeof(buf), &n) == TESSERA_OK);
+	e[0].range = 0;
+	put(&w->src, &w->g, &w->d, buf, n, e[0].chunk);
+	CHECK(tessera_inode_chunk_encode(1, &r[1], 3, buf, sizeof(buf), &n) == TESSERA_OK);
+	e[1].range = 1;
+	put(&w->src, &w->g, &w->d, buf, n, e[1].chunk);
+	CHECK(tessera_inode_set_encode(9, 2, e, 2, sb, sizeof(sb), &n) == TESSERA_OK);
+	put(&w->src, &w->g, &w->d, sb, n, t->set);
+	t->blobs = w->src.n;
+}
+
+static int
+walk(tree_t *t, walkctx_t *c, uint32_t max)
+{
+	tessera_ss_walk_t wk = { &t->w.g, &t->w.d, ALG, wk_fetch, wk_visit,
+	    wk_inode, c, max };
+	uint64_t gen = 0;
+	int err;
+
+	c->s = &t->w.src;
+	if (max == 0)
+		wk.max_nodes = 1000;
+	err = tessera_ss_walk(&wk, t->set, &gen);
+	if (err == TESSERA_OK)
+		CHECK(gen == 9);
+	return (err);
+}
+
+static void
+test_walk(uint32_t suite)
+{
+	tree_t a, b;
+	walkctx_t c;
+
+	/* The closure is every blob of the version, each once. */
+	tree(&a, suite, 0);
+	memset(&c, 0, sizeof(c));
+	CHECK(walk(&a, &c, 0) == TESSERA_OK);
+	CHECK(c.seen.n == a.blobs);
+	CHECK(c.inodes == 4 && c.last_ino[0] == 2 && c.last_ino[3] == 302);
+	store_free(&c.seen);
+
+	/* A receiver missing one data chunk: its closure check fails. */
+	{
+		int i = store_find(&a.w.src, a.data2);
+		uint8_t *keep = a.w.src.bytes[i];
+		memset(&c, 0, sizeof(c));
+		c.need_present = 1;
+		a.w.src.id[i][0] ^= 1;         /* hide it */
+		CHECK(walk(&a, &c, 0) == TESSERA_ENOENT);
+		a.w.src.id[i][0] ^= 1;
+		a.w.src.bytes[i] = keep;
+		store_free(&c.seen);
+	}
+	/* Missing an inode's own manifest (its xattrs), named by a record. */
+	{
+		int i = store_find(&a.w.src, a.xattrs);
+		memset(&c, 0, sizeof(c));
+		c.need_present = 1;
+		a.w.src.id[i][0] ^= 1;
+		CHECK(walk(&a, &c, 0) == TESSERA_ENOENT);
+		a.w.src.id[i][0] ^= 1;
+		store_free(&c.seen);
+	}
+	/* A forgotten bound is refused; a real one holds. */
+	{
+		tessera_ss_walk_t wk = { &a.w.g, &a.w.d, ALG, wk_fetch, wk_visit,
+		    wk_inode, &c, 0 };
+		memset(&c, 0, sizeof(c));
+		c.s = &a.w.src;
+		CHECK(tessera_ss_walk(&wk, a.set, NULL) == TESSERA_EINVAL);
+	}
+	/* A bound on the closure. */
+	memset(&c, 0, sizeof(c));
+	CHECK(walk(&a, &c, 4) == TESSERA_ETOOBIG);
+	store_free(&c.seen);
+
+	/* Two versions (or machines) with the same inode numbers: each is
+	 * read through its own set, never the other's. */
+	tree(&b, suite, 1);
+	{
+		walkctx_t ca, cb;
+		memset(&ca, 0, sizeof(ca));
+		memset(&cb, 0, sizeof(cb));
+		CHECK(walk(&a, &ca, 0) == TESSERA_OK);
+		CHECK(walk(&b, &cb, 0) == TESSERA_OK);
+		CHECK(ca.last_ino[1] == 300 && cb.last_ino[1] == 300);
+		CHECK(memcmp(ca.last_mft[1], cb.last_mft[1], 32) != 0);
+		CHECK(memcmp(ca.last_mft[2], cb.last_mft[2], 32) == 0);
+		store_free(&ca.seen);
+		store_free(&cb.seen);
+	}
+	{
+		tessera_inode_set_entry_t e[3] = { { 0, { 1 } }, { 1, { 2 } },
+		    { 7, { 3 } } };
+		CHECK(tessera_inode_set_find(e, 3, 2) == 0);
+		CHECK(tessera_inode_set_find(e, 3, 300) == 1);
+		CHECK(tessera_inode_set_find(e, 3, 7 * 256 + 5) == 2);
+		CHECK(tessera_inode_set_find(e, 3, 600) == -1);
+		CHECK(tessera_inode_set_find(e, 3, 9000) == -1);
+		CHECK(tessera_inode_set_find(e, 0, 2) == -1);
+	}
+	store_free(&a.w.src);
+	store_free(&b.w.src);
+	tessera_group_keys_clear(&a.w.g);
+	tessera_group_keys_clear(&b.w.g);
+}
+
+static void
+test_walk_refusals(uint32_t suite)
+{
+	tree_t a;
+	walkctx_t c;
+	tessera_inode_set_entry_t e[2];
+	uint8_t sb[256], bad[32];
+	size_t n;
+
+	/* A set naming chunk 1's blob for range 0: refused. */
+	tree(&a, suite, 0);
+	{
+		tessera_inode_set_entry_t real[2];
+		uint64_t gen, root;
+		uint32_t k;
+		int i = store_find(&a.w.src, a.set);
+		uint8_t pt[256];
+		CHECK(tessera_ss_open_blob(&a.w.g, &a.w.d, ALG, a.set,
+		    a.w.src.bytes[i], a.w.src.len[i], pt) == TESSERA_OK);
+		CHECK(tessera_inode_set_decode(pt, a.w.src.len[i] - 40, &gen,
+		    &root, real, 2, &k) == TESSERA_OK);
+		e[0].range = 0;
+		memcpy(e[0].chunk, real[1].chunk, 32);
+		CHECK(tessera_inode_set_encode(9, 2, e, 1, sb, sizeof(sb), &n) ==
+		    TESSERA_OK);
+		put(&a.w.src, &a.w.g, &a.w.d, sb, n, a.set);
+		memset(&c, 0, sizeof(c));
+		CHECK(walk(&a, &c, 0) == TESSERA_EINVAL);
+		store_free(&c.seen);
+	}
+	/* A manifest kind no version holds. */
+	{
+		tessera_manifest_builder_t *b =
+		    tessera_manifest_begin(TESSERA_MFT_GC_ROOT_LIST);
+		tessera_inode_record_t r;
+		uint8_t buf[TESSERA_INODE_CHUNK_BYTES(1)], gc[32];
+		CHECK(b != NULL);
+		if (b != NULL) {
+			put_manifest(&a.w.src, &a.w.g, &a.w.d, b, gc);
+			memset(&r, 0, sizeof(r));
+			r.inode_no = 2;
+			r.mode = 0040755;
+			memcpy(r.manifest_hash, gc, 32);
+			CHECK(tessera_inode_chunk_encode(0, &r, 1, buf, sizeof(buf),
+			    &n) == TESSERA_OK);
+			e[0].range = 0;
+			put(&a.w.src, &a.w.g, &a.w.d, buf, n, e[0].chunk);
+			CHECK(tessera_inode_set_encode(9, 2, e, 1, sb, sizeof(sb),
+			    &n) == TESSERA_OK);
+			put(&a.w.src, &a.w.g, &a.w.d, sb, n, a.set);
+			memset(&c, 0, sizeof(c));
+			CHECK(walk(&a, &c, 0) == TESSERA_ECORRUPT);
+			store_free(&c.seen);
+		}
+	}
+	/* A blob whose bytes were swapped for another's under its id. */
+	{
+		tree_t t;
+		tree(&t, suite, 0);
+		int i = store_find(&t.w.src, t.set), j = (i == 0) ? 1 : 0;
+		uint8_t *tmp = t.w.src.bytes[i];
+		size_t tl = t.w.src.len[i];
+		t.w.src.bytes[i] = t.w.src.bytes[j];
+		t.w.src.len[i] = t.w.src.len[j];
+		memset(&c, 0, sizeof(c));
+		CHECK(walk(&t, &c, 0) == TESSERA_EAUTH);
+		t.w.src.bytes[i] = tmp;
+		t.w.src.len[i] = tl;
+		store_free(&c.seen);
+		store_free(&t.w.src);
+		tessera_group_keys_clear(&t.w.g);
+	}
+	(void)bad;
+	store_free(&a.w.src);
+	tessera_group_keys_clear(&a.w.g);
+}
+
 int
 main(void)
 {
@@ -622,6 +950,8 @@ main(void)
 		test_stream(suites[i]);
 		test_refusals(suites[i]);
 		test_inode_sets(suites[i]);
+		test_walk(suites[i]);
+		test_walk_refusals(suites[i]);
 	}
 	test_restore_clean();
 	if (failures > 0) {

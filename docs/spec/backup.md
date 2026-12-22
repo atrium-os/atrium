@@ -258,8 +258,20 @@ on a backup disk keep its salt (it must, for keyed ids of a salted domain)?
   size and offsets are static-asserted (SS-L4); `tessera_restore_symlink_ok`
   checks a target's real length and NULs (SS-L5; nlink is recomputed when
   step 3 renumbers). Five more planted faults caught.
-- Next, step 3: send from a sealed image's domain (the closure walk over
-  inode records and manifests, with the key) and receive into a second
-  image's group (pending packs, a version as a named pin), then the B0
-  tests on images (restore the same tree; private inode table per
-  version; resume; incremental size).
+- Step 3 (host side): `tessera_ss_walk` walks a version's closure (the set,
+  its chunks, every inode's content and xattr manifests, chunk lists' data,
+  trees, directory buckets and B-tree nodes), opening and re-iding each
+  blob it reads and wiping it after; iterative, bounded by `max_nodes`
+  (0 refused, as `max_records` and `max_bytes`: a forgotten bound is no
+  default). The sender uses it for what to send, the receiver to check its
+  closure before a version counts. `tessera_inode_set_find` reads a
+  version through its own set (the private inode table, B0-M1). Tests over
+  real manifests: the closure is every blob once; a missing data chunk or
+  inode manifest fails the check; a set naming another range's chunk, a
+  manifest kind no version holds, a blob swapped under another id are
+  refused; two versions with the same inode numbers resolve apart.
+- Writing a received group into a volume, and reading a domain's inodes
+  from one, are the kmod's: it is the only owner of a volume's on-disk
+  invariants (tessera-tools/src/bin/import.rs says why), so image-to-image
+  send and receive, renumbering on restore and nlink are B1, in the
+  kernel, with the VM test.

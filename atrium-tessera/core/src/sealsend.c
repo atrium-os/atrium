@@ -25,6 +25,7 @@
 #include "tessera/crypt.h"
 #include "tessera/error.h"
 #include "tessera/hash.h"
+#include "tessera/manifest.h"
 #include "tessera/sealsend.h"
 
 #define HEAD_BODY   (TESSERA_SS_HEADER_SIZE - 16u)
@@ -359,8 +360,10 @@ tessera_ss_receive(tessera_ss_in_fn in, void *in_ctx,
 	rd_t r;
 	int err, ended = 0;
 
+	/* No bound is no default: a forgotten one is refused. */
 	if (in == NULL || o == NULL || o->g == NULL || o->have == NULL ||
-	    o->store == NULL || o->discard == NULL)
+	    o->store == NULL || o->discard == NULL || o->max_records == 0 ||
+	    o->max_bytes == 0)
 		return (TESSERA_EINVAL);
 	r.in = in;
 	r.ctx = in_ctx;
@@ -382,8 +385,7 @@ tessera_ss_receive(tessera_ss_in_fn in, void *in_ctx,
 		kind = rh[0];
 		plen = get32(rh + 4);
 		if (rh[1] | rh[2] | rh[3] | rh[12] | rh[13] | rh[14] | rh[15] ||
-		    count == UINT32_MAX ||
-		    (o->max_records != 0 && count >= o->max_records)) {
+		    count >= o->max_records) {
 			err = TESSERA_EINVAL;
 			goto out;
 		}
@@ -445,7 +447,7 @@ tessera_ss_receive(tessera_ss_in_fn in, void *in_ctx,
 			goto out;
 		}
 		bytes += slen;
-		if (o->max_bytes != 0 && bytes > o->max_bytes) {
+		if (bytes > o->max_bytes) {
 			err = TESSERA_EINVAL;
 			goto out;
 		}
@@ -678,4 +680,279 @@ tessera_restore_symlink_ok(const uint8_t *target, size_t len,
 		if (target[i] == 0)
 			return (0);
 	return (1);
+}
+
+int
+tessera_inode_set_find(const tessera_inode_set_entry_t *e, uint32_t n,
+    uint64_t ino)
+{
+	uint64_t range = ino >> TESSERA_INODE_CHUNK_SHIFT;
+	uint32_t lo = 0, hi = n;
+
+	if (e == NULL)
+		return (-1);
+	while (lo < hi) {
+		uint32_t mid = lo + (hi - lo) / 2;
+		if (e[mid].range < range)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return (lo < n && e[lo].range == range ? (int)lo : -1);
+}
+
+/* ── closure walk ─────────────────────────────────────────────────── */
+
+enum { W_MANIFEST = 1, W_DATA = 2 };
+
+typedef struct {
+	tessera_hash_t id;
+	uint8_t        kind;
+} wnode_t;
+
+typedef struct {
+	wnode_t  *v;
+	uint32_t  n, cap, seen;
+	uint32_t  max;
+} wstack_t;
+
+static int
+wpush(const tessera_ss_walk_t *w, wstack_t *st, const uint8_t *id,
+    uint8_t kind)
+{
+	int r;
+
+	if (tessera_ct_eq(id, ZERO32, 32))
+		return (TESSERA_OK);           /* no manifest, a hole */
+	if (st->seen >= st->max)
+		return (TESSERA_ETOOBIG);
+	if ((r = w->visit(w->ctx, id)) < 0)
+		return (r);
+	if (r == 1)
+		return (TESSERA_OK);
+	if (r != 0)
+		return (TESSERA_EINVAL);
+	st->seen++;
+	if (kind == W_DATA)
+		return (TESSERA_OK);
+	if (st->n == st->cap) {
+		uint32_t c = st->cap ? st->cap * 2 : 64;
+		wnode_t *nv;
+		if (c < st->cap)
+			return (TESSERA_ENOMEM);
+		nv = tessera_malloc((size_t)c * sizeof(*nv));
+		if (nv == NULL)
+			return (TESSERA_ENOMEM);
+		if (st->n > 0)
+			memcpy(nv, st->v, (size_t)st->n * sizeof(*nv));
+		if (st->v != NULL)
+			tessera_free(st->v);
+		st->v = nv;
+		st->cap = c;
+	}
+	memcpy(st->v[st->n].id, id, 32);
+	st->v[st->n].kind = kind;
+	st->n++;
+	return (TESSERA_OK);
+}
+
+/* Fetch and open one blob into a fresh buffer (*pt, *len). */
+static int
+wopen(const tessera_ss_walk_t *w, const uint8_t *id, uint8_t **pt,
+    size_t *len)
+{
+	const uint8_t *sealed;
+	size_t slen;
+	int err;
+
+	*pt = NULL;
+	if ((err = w->fetch(w->ctx, id, &sealed, &slen)) != TESSERA_OK)
+		return (err);
+	if (sealed == NULL || slen < TESSERA_SEAL_OVERHEAD ||
+	    slen - TESSERA_SEAL_OVERHEAD > TESSERA_SS_MAX_PLAIN)
+		return (TESSERA_EINVAL);
+	*len = slen - TESSERA_SEAL_OVERHEAD;
+	if ((*pt = tessera_malloc(*len > 0 ? *len : 1)) == NULL)
+		return (TESSERA_ENOMEM);
+	err = tessera_ss_open_blob(w->g, w->d, w->hash_alg, id, sealed, slen,
+	    *pt);
+	if (err != TESSERA_OK) {
+		tessera_free(*pt);
+		*pt = NULL;
+	}
+	return (err);
+}
+
+static void
+wclose(uint8_t *pt, size_t len)
+{
+	if (pt != NULL) {
+		tessera_wipe(pt, len > 0 ? len : 1);
+		tessera_free(pt);
+	}
+}
+
+/* The ids a manifest names, pushed for the walk. */
+static int
+wmanifest(const tessera_ss_walk_t *w, wstack_t *st, const uint8_t *pt,
+    size_t len)
+{
+	tessera_manifest_parser_t *p = tessera_manifest_parse(pt, len);
+	uint32_t n;
+	int err = TESSERA_OK;
+
+	if (p == NULL)
+		return (TESSERA_ECORRUPT);
+	n = tessera_manifest_parser_count(p);
+	switch (tessera_manifest_parser_kind(p)) {
+	case TESSERA_MFT_INLINE:
+	case TESSERA_MFT_SYMLINK:
+	case TESSERA_MFT_XATTR_STORE:
+	case TESSERA_MFT_DIRECTORY:     /* names inodes, not blobs */
+		break;
+	case TESSERA_MFT_CHUNK_LIST:
+		for (uint32_t i = 0; i < n && err == TESSERA_OK; i++) {
+			tessera_chunk_record_t c;
+			if ((err = tessera_manifest_chunk_at(p, i, &c)) == TESSERA_OK &&
+			    (c.flags & TESSERA_CHUNK_FLAG_ZERO_HOLE) == 0)
+				err = wpush(w, st, c.chunk_hash, W_DATA);
+		}
+		break;
+	case TESSERA_MFT_CHUNK_TREE:
+		for (uint32_t i = 0; i < n && err == TESSERA_OK; i++) {
+			tessera_tree_record_t t;
+			if ((err = tessera_manifest_tree_at(p, i, &t)) == TESSERA_OK)
+				err = wpush(w, st, t.child_manifest_hash, W_MANIFEST);
+		}
+		break;
+	case TESSERA_MFT_DIRECTORY_2L:
+		for (uint32_t i = 0; i < n && err == TESSERA_OK; i++) {
+			tessera_dir_bucket_record_t b;
+			if ((err = tessera_manifest_dir_bucket_at(p, i, &b)) ==
+			    TESSERA_OK)
+				err = wpush(w, st, b.bucket_manifest_hash,
+				    W_MANIFEST);
+		}
+		break;
+	case TESSERA_MFT_DIRECTORY_BTREE:
+		if (tessera_manifest_dir_btree_is_leaf(p) == 0) {
+			for (uint32_t i = 0; err == TESSERA_OK; i++) {
+				tessera_hash_t c;
+				int r = tessera_manifest_dir_btree_inner_at(p, i, c);
+				if (r == TESSERA_ENOENT)
+					break;
+				err = r == TESSERA_OK ?
+				    wpush(w, st, c, W_MANIFEST) : r;
+			}
+		}
+		break;
+	default:
+		err = TESSERA_ECORRUPT;    /* no other kind belongs in a version */
+	}
+	tessera_manifest_parser_free(p);
+	return (err);
+}
+
+int
+tessera_ss_walk(const tessera_ss_walk_t *w, const tessera_hash_t target,
+    uint64_t *generation)
+{
+	wstack_t st = { 0 };
+	tessera_inode_set_entry_t *e = NULL;
+	tessera_inode_record_t *recs = NULL;
+	uint8_t *pt = NULL;
+	size_t len = 0;
+	uint64_t gen, root;
+	uint32_t n = 0;
+	int err, r;
+
+	if (w == NULL || w->g == NULL || w->d == NULL || w->fetch == NULL ||
+	    w->visit == NULL || target == NULL || w->max_nodes == 0)
+		return (TESSERA_EINVAL);
+	st.max = w->max_nodes;
+	/* The set itself. */
+	if ((r = w->visit(w->ctx, target)) < 0)
+		return (r);
+	if ((err = wopen(w, target, &pt, &len)) != TESSERA_OK)
+		goto out;
+	if (len < TESSERA_INODE_SET_HDR) {
+		err = TESSERA_EINVAL;
+		goto out;
+	}
+	{
+		uint32_t cap = (uint32_t)((len - TESSERA_INODE_SET_HDR) /
+		    TESSERA_INODE_SET_ENTRY);
+		e = tessera_malloc((size_t)(cap > 0 ? cap : 1) * sizeof(*e));
+		if (e == NULL) {
+			err = TESSERA_ENOMEM;
+			goto out;
+		}
+		err = tessera_inode_set_decode(pt, len, &gen, &root, e, cap, &n);
+	}
+	wclose(pt, len);
+	pt = NULL;
+	if (err != TESSERA_OK)
+		goto out;
+	if (generation != NULL)
+		*generation = gen;
+	recs = tessera_malloc(TESSERA_INODE_CHUNK_MAX * sizeof(*recs));
+	if (recs == NULL) {
+		err = TESSERA_ENOMEM;
+		goto out;
+	}
+	/* Each chunk: its records, then what each names. */
+	for (uint32_t i = 0; i < n; i++) {
+		uint32_t k;
+
+		if (st.seen >= st.max) {
+			err = TESSERA_ETOOBIG;
+			goto out;
+		}
+		if ((r = w->visit(w->ctx, e[i].chunk)) < 0) {
+			err = r;
+			goto out;
+		}
+		st.seen++;
+		if ((err = wopen(w, e[i].chunk, &pt, &len)) != TESSERA_OK)
+			goto out;
+		err = tessera_inode_chunk_decode(pt, len, e[i].range, recs,
+		    TESSERA_INODE_CHUNK_MAX, &k);
+		wclose(pt, len);
+		pt = NULL;
+		if (err != TESSERA_OK)
+			goto out;
+		for (uint32_t j = 0; j < k; j++) {
+			if (w->inode != NULL &&
+			    (err = w->inode(w->ctx, &recs[j])) != TESSERA_OK)
+				goto out;
+			if ((err = wpush(w, &st, recs[j].manifest_hash,
+			    W_MANIFEST)) != TESSERA_OK ||
+			    (err = wpush(w, &st, recs[j].xattr_hash,
+			    W_MANIFEST)) != TESSERA_OK)
+				goto out;
+		}
+		/* Drain what this chunk named before the next. */
+		while (st.n > 0) {
+			wnode_t nd = st.v[--st.n];
+			if ((err = wopen(w, nd.id, &pt, &len)) != TESSERA_OK)
+				goto out;
+			err = wmanifest(w, &st, pt, len);
+			wclose(pt, len);
+			pt = NULL;
+			if (err != TESSERA_OK)
+				goto out;
+		}
+	}
+	err = TESSERA_OK;
+out:
+	wclose(pt, len);
+	if (recs != NULL) {
+		tessera_wipe(recs, TESSERA_INODE_CHUNK_MAX * sizeof(*recs));
+		tessera_free(recs);
+	}
+	if (e != NULL)
+		tessera_free(e);
+	if (st.v != NULL)
+		tessera_free(st.v);
+	return (err);
 }

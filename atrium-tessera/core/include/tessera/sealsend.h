@@ -97,8 +97,8 @@ typedef struct {
 	tessera_ss_store_fn store;
 	tessera_ss_discard_fn discard;
 	void          *ctx;
-	uint32_t       max_records;      /* refuse a stream with more (0: none) */
-	uint64_t       max_bytes;        /* or more sealed bytes than this */
+	uint32_t       max_records;      /* refuse a stream with more; 0 is refused */
+	uint64_t       max_bytes;        /* or more sealed bytes; 0 is refused */
 } tessera_ss_recv_opts_t;
 
 /* Read and check a whole stream. TESSERA_EAUTH for anything that doesn't
@@ -159,6 +159,47 @@ int tessera_inode_set_encode(uint64_t generation, uint64_t root_inode,
 int tessera_inode_set_decode(const uint8_t *in, size_t len,
         uint64_t *generation, uint64_t *root_inode,
         tessera_inode_set_entry_t *out, uint32_t cap, uint32_t *n);
+
+/* The chunk of a version's inode set that holds `ino`: a version is read
+ * with its own inode set as a private inode table (backup.md §11,
+ * B0-M1), never the volume's, since its numbers are its origin's. -1 when
+ * no chunk covers it. */
+int tessera_inode_set_find(const tessera_inode_set_entry_t *e, uint32_t n,
+        uint64_t ino);
+
+/* ── the closure of a version ─────────────────────────────────────── */
+
+/* `fetch` gives a blob's sealed bytes (valid until the next call), or
+ * TESSERA_ENOENT. `visit` sees every id of the closure: 0 = first time
+ * (the walk goes on into it), 1 = seen already, < 0 stops the walk with
+ * that error (a receiver checking its closure answers TESSERA_ENOENT for
+ * an id it lacks). `inode` (may be NULL) sees each inode record of the
+ * set, in order. Data chunks are visited, never fetched or opened. */
+typedef int (*tessera_ss_fetch_fn)(void *ctx, const tessera_hash_t id,
+        const uint8_t **sealed, size_t *len);
+typedef int (*tessera_ss_visit_fn)(void *ctx, const tessera_hash_t id);
+typedef int (*tessera_ss_inode_fn)(void *ctx,
+        const tessera_inode_record_t *rec);
+
+typedef struct {
+	const tessera_group_keys_t   *g;
+	const tessera_quota_domain_t *d;
+	uint32_t             hash_alg;
+	tessera_ss_fetch_fn  fetch;
+	tessera_ss_visit_fn  visit;
+	tessera_ss_inode_fn  inode;
+	void                *ctx;
+	uint32_t             max_nodes;   /* refuse a closure with more ids; 0 is refused */
+} tessera_ss_walk_t;
+
+/* Walk the closure of the version whose inode set is `target`: the set,
+ * its chunks, every inode's content and xattr manifests and what they
+ * name (chunk lists' data, trees, directory buckets and B-tree nodes).
+ * Every blob it opens is checked (tag and keyed id) and wiped after; a
+ * chunk must be the one of the range the set names. `generation` (may be
+ * NULL) gets the set's. Iterative, so a deep tree uses heap, not stack. */
+int tessera_ss_walk(const tessera_ss_walk_t *w, const tessera_hash_t target,
+        uint64_t *generation);
 
 /* Restoring a record that came from another machine (backup.md §11,
  * B0-M2): the owner is the policy's, never the record's; setuid, setgid
