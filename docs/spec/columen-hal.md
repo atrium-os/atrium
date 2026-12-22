@@ -985,7 +985,35 @@ unit only when Columen boots on the box itself, which no step schedules yet.
 ATS, which stays off. Interrupt delivery. Suspend and resume of a unit. Hot
 plug: a function that appears after boot has a blocking entry and no object.
 
-**Questions for the review.** (1) Is a `Device` object per group the right
+**The review of this note (2026-12-22, no High): what it changes.**
+
+- *The Device object per group stays* (question 1): the root task can hand one
+  group to one driver manager without handing out IommuControl.
+- *Off, then on, is accepted* (question 2) under a rule: a unit the firmware left
+  on is turned off only after the walk of H5-2 has read every bus-master enable
+  back clear. So step 6's walk moves before step 2, and the order is a test of
+  the mock sequence: no write to a unit's control register before the last
+  read-back.
+- *Bus-master enable is cleared after the firmware has let go, not before*
+  (question 3): its own exit callbacks may use a device and wait for it. Never
+  on an IOMMU's function, which is skipped as its BARs are. The count line
+  stays. Who sets the bit again: the root task, in configuration space, for the
+  function and every bridge on its path, when it attaches the group; the kernel
+  does not.
+- *Groups* (question 4): one group below a switch without access control
+  services, and one for the functions of a multi-function device without it,
+  also when not below a switch. The groups are printed at boot.
+- *The event log* (question 5): polling, and an overflow is counted and the log
+  restarted, never a stop; only the unit's own errors stop.
+- *H5-8:* BARs are sized with decode off; expansion ROM BARs and IOMMU functions
+  are skipped; virtual functions (SR-IOV) are out of version 1.
+- *H5-7:* `Attach` refuses a group one of whose functions has a unity range in
+  the IVRS, which keeps "stays blocked" (§9).
+- *H5-11:* one more case, the twin of the K5 test on a unit: a write mapping is
+  unmapped while the device copies in a loop, and once the call has returned
+  no copy writes.
+
+**Questions that were asked of the review.** (1) Is a `Device` object per group the right
 carrier for `Attach`, or should `IommuControl` attach by number, with the root
 task trusted for which number? (2) Turning a firmware-enabled unit off before
 turning it on with our tables: accept the short window, or build the in-place
