@@ -1016,6 +1016,39 @@ plug: a function that appears after boot has a blocking entry and no object.
   unmapped while the device copies in a loop, and once the call has returned
   no copy writes.
 
+**H5-13. Device memory and the processor's address width** (added after
+C-H4-18). A range of a device's registers that reaches beyond the address
+bits the processor has (`features::physical_bits`) is left out and said, like
+one above the direct map: an entry that maps it is a fault at its first use.
+
+**As built so far** (hardware layer only, nothing of it is used by the boot
+yet; host tests, no run under KVM is due until the boot uses it):
+
+- `hal/src/pci.rs`, first piece (7f79638): the `Config` trait, `each`,
+  `quiet` and `all_quiet` (H5-2), `bars` (H5-8).
+- Groups (H5-3 with the review's rule): `pci::groups(config, spaces, iommus)`
+  gives every function but an IOMMU's own a group, up to `MOST_FUNCTIONS`
+  (256; with more, nothing is known of what stands between them and every
+  function listed is one group). Three things put functions together. The
+  functions of one device, unless each stands alone: it has access control
+  services, and what it can redirect of requests and completions to its
+  peers is on (what it cannot redirect it does not do, by that capability's
+  definition). A function and every bridge on the way to it that does not
+  pass: a bridge passes if it is a switch's upstream port, or a root or
+  downstream port that can check the source and send requests, completions
+  and all else up, and has all four on; a conventional bridge, a bridge to
+  or from conventional PCI and a port without all of that do not. And the
+  functions the IVRS lists under one number, with the function of that
+  number. The kernel switches the bits on where a function can do them and
+  reads them back; one that does not take the write is as one without. A
+  bridge whose buses cannot be (none, its own, backwards) is counted and has
+  nothing behind it. Both capability lists are walked with a bound and
+  within their place. Known limit (C-H5-1, Low): a bus that no bridge leads
+  to is taken for a root bus; with a broken bridge above it, functions the
+  firmware still lists there would be apart. The root task has
+  configuration space and can undo all of this: it is in the critical set
+  for what is apart from what, as it is for bus-master enable.
+
 **Questions that were asked of the review.** (1) Is a `Device` object per group the right
 carrier for `Attach`, or should `IommuControl` attach by number, with the root
 task trusted for which number? (2) Turning a firmware-enabled unit off before

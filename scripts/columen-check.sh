@@ -40,7 +40,7 @@ export CARGO_TARGET_DIR="${COLUMEN_TARGET_DIR:-${TMPDIR:-/tmp}/columen-target}"
 export RUSTFLAGS="${RUSTFLAGS:-} -C llvm-args=-enable-shrink-wrap=false"
 cd "$WORK"
 
-EXPECT=11
+EXPECT=12
 [ "$KANI" = 1 ] && EXPECT=$((EXPECT + 1))
 [ "$VERUS_ON" = 1 ] && EXPECT=$((EXPECT + 1))
 gate_begin columen-check "$EXPECT"
@@ -65,19 +65,37 @@ if [ "$LONG" = 1 ]; then
     COLUMEN_FUZZ_STEPS=${COLUMEN_FUZZ_STEPS:-100000}
     export COLUMEN_FUZZ_STEPS
 fi
-run "tests" cargo test --manifest-path "$MANIFEST" --workspace
+# The model's cores test keeps every state of three cores in memory and
+# peaks near 12 GB. Inside one run of the whole workspace the system has
+# killed it on a machine of 16 GB, and Cargo then runs nothing after it.
+# So it is a step of its own, one test at a time, after everything else.
+tests_but_cores() {
+    cargo test --manifest-path "$MANIFEST" --workspace --exclude columen-model || return 1
+    cargo test --manifest-path "$MANIFEST" -p columen-model --lib || return 1
+    cargo test --manifest-path "$MANIFEST" -p columen-model --doc || return 1
+    for target in "$ROOT"/columen/model/tests/*.rs; do
+        target=$(basename "$target" .rs)
+        [ "$target" = cores ] && continue
+        cargo test --manifest-path "$MANIFEST" -p columen-model --test "$target" || return 1
+    done
+}
+run "tests" tests_but_cores
+cp "$WORK/out.log" "$WORK/all.log"
+run "the model's cores test, alone and one test at a time" \
+    cargo test --manifest-path "$MANIFEST" -p columen-model --test cores -- --test-threads=1
+cat "$WORK/out.log" >>"$WORK/all.log"
 
 # A green run can hide tests that never ran. Every function marked #[test]
 # in the sources must show up by name as passed.
 grep -rhA2 --include='*.rs' '#\[test\]' "$ROOT/columen" \
     | sed -n 's/^ *fn \([a-z0-9_]*\)().*/\1/p' | sort -u >"$WORK/expected.txt"
-sed -n 's/^test \(.*::\)\{0,1\}\([a-z0-9_]*\) \.\.\. ok$/\2/p' "$WORK/out.log" | sort -u >"$WORK/passed.txt"
+sed -n 's/^test \(.*::\)\{0,1\}\([a-z0-9_]*\) \.\.\. ok$/\2/p' "$WORK/all.log" | sort -u >"$WORK/passed.txt"
 missing=$(comm -23 "$WORK/expected.txt" "$WORK/passed.txt" | tr '\n' ' ')
 expected=$(wc -l <"$WORK/expected.txt" | tr -d ' ')
-if [ "$expected" -ge 607 ] && [ -z "$missing" ]; then
+if [ "$expected" -ge 611 ] && [ -z "$missing" ]; then
     ok "all $expected tests in the sources ran and passed"
 else
-    bad "tests missing from the run (of $expected in the sources): ${missing:-none, but fewer than 607 exist}"
+    bad "tests missing from the run (of $expected in the sources): ${missing:-none, but fewer than 611 exist}"
 fi
 
 # The safety rules are lints in the workspace manifest. Every crate takes

@@ -996,6 +996,29 @@ pub(crate) mod tests {
         }
     }
 
+    /// The same, with a range of functions that speak under another
+    /// function's number.
+    pub(crate) fn iommus_with_alias(
+        segment: u16,
+        function: u16,
+        (first, last): (u16, u16),
+        alias: u16,
+    ) -> Iommus {
+        let mut all = iommus_with_unit(segment, function);
+        if let Some(place) = all.aliases.first_mut() {
+            *place = Alias {
+                of: Covered {
+                    segment,
+                    first,
+                    last,
+                },
+                alias,
+            };
+            all.alias_count = 1;
+        }
+        all
+    }
+
     /// Memory that begins at an address and is as long as its bytes.
     struct Image {
         base: u64,

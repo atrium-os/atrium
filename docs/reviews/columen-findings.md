@@ -3470,6 +3470,26 @@ Review of 2de36fe (no High). Asked for and built:
   core that stops the machine writes without it, as before. The
   lesson is the one of C-H4-17 again: what only shows when cores
   truly run at once is built when the box has run it.
+  The review of 6633969 (nothing above Low) asks, and it is owed in
+  the next change of the image: one rule in place of a list (once the
+  first processor is started every line that is no stop takes the
+  turn, the boot core's and `columen: idle` too); the order stated
+  and checked (the lock, then the turn, never the lock with the
+  turn); a stop's line begins with a line feed (it does).
+- **The gate and the model's cores test (review of 6633969), done:**
+  that test keeps every state of three cores and peaks near 12 GB;
+  inside the run of the whole workspace the system killed it twice on
+  the cloud machine of 16 GB, and Cargo ran nothing after it. The
+  gate now runs everything else first and that test as a step of its
+  own, one test at a time, and checks the names of both against the
+  sources as before (13 lines with the Verus proofs). Owed: a cheaper
+  set of visited states for it (hashes only, as `tests/joined.rs`
+  has) before the model grows.
+- **C-H5-1 (Low, mine, open):** `pci::groups` takes a bus that no
+  bridge leads to for a root bus (it cannot tell several host
+  bridges from a bridge whose bus numbers are broken without the
+  firmware's namespace). Functions listed behind a broken bridge
+  would be apart from it.
   **C-H4-1** was open until the third batch. 38 planted faults: 36 found at once, two (a caller that keeps looking with the lock; start tables taken above 4 GiB) after a test was sharpened for each.
 - A fault of the first program stops the machine until faults are messages:
   accepted, the root task is in the critical set.

@@ -338,6 +338,339 @@ pub fn bars<C: Config>(config: &mut C, f: &Function) -> Bars {
     out
 }
 
+/// Offsets and numbers for finding what stands between functions.
+mod apart {
+    /// The status register: bit 4 says there is a list of
+    /// capabilities.
+    pub const STATUS: u64 = 0x06;
+    pub const HAS_LIST: u16 = 1 << 4;
+    /// Where the list begins.
+    pub const LIST: u64 = 0x34;
+    /// A bridge's buses: the one behind it, and the last behind it.
+    pub const SECONDARY: u64 = 0x19;
+    /// The capability of a PCI Express function; its second word
+    /// says in bits 4 to 7 what kind of port it is.
+    pub const EXPRESS: u16 = 0x10;
+    pub const ROOT_PORT: u16 = 4;
+    pub const UPSTREAM: u16 = 5;
+    pub const DOWNSTREAM: u16 = 6;
+    /// Where the extended capabilities begin, and the one of access
+    /// control: what it can do at +4, what is switched on at +6.
+    pub const EXTENDED: u64 = 0x100;
+    pub const ACCESS_CONTROL: u32 = 0x0d;
+    pub const CAN: u64 = 4;
+    pub const DOES: u64 = 6;
+    /// A request is checked to come from behind the port.
+    pub const SOURCE: u16 = 1 << 0;
+    /// A request for a peer goes up, a completion for a peer goes
+    /// up, and so does all else that would turn round below.
+    pub const REQUEST_UP: u16 = 1 << 2;
+    pub const COMPLETION_UP: u16 = 1 << 3;
+    pub const ALL_UP: u16 = 1 << 4;
+    /// The most capabilities looked at in either list: more than a
+    /// list can hold, and a bound on one that points in a circle.
+    pub const MOST: u32 = 512;
+}
+
+/// The most functions [`groups`] keeps track of.
+pub const MOST_FUNCTIONS: usize = 256;
+
+/// One function and the group it is in.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Member {
+    /// Its PCI segment.
+    pub segment: u16,
+    /// Bus, device and function in one number.
+    pub number: u16,
+    /// The group: the place in the list of the group's first
+    /// member. Two functions are in one group if and only if this
+    /// is the same.
+    pub group: u16,
+}
+
+/// What a function is to the ones around it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+struct Stands {
+    /// A bridge: the buses behind it, first and last.
+    behind: Option<(u8, u8)>,
+    /// Requests from below it pass it only upwards and checked, so
+    /// what is below is apart from what is beside: a root port or a
+    /// downstream port with access control switched on, or an
+    /// upstream port, which only leads to such ports.
+    passes: bool,
+    /// Its own requests go up and never to another function of its
+    /// device.
+    alone: bool,
+}
+
+/// The functions there are, each in its group: the functions that
+/// can reach each other's memory or speak under each other's number
+/// without passing an IOMMU, so that one of them is given to a
+/// driver only with all of them (hardware layer design §5e, H5-3).
+#[derive(Clone, Copy, Debug)]
+pub struct Groups {
+    members: [Member; MOST_FUNCTIONS],
+    count: usize,
+    /// How many functions there were beyond [`MOST_FUNCTIONS`]. If
+    /// any, nothing is known of what stands between the functions
+    /// that are listed and these: every function listed is in one
+    /// group.
+    pub beyond: u32,
+    /// How many bridges say buses behind them that cannot be: none,
+    /// their own, or a last before the first. Nothing is behind such
+    /// a bridge as far as a request can tell.
+    pub odd: u32,
+}
+
+impl Groups {
+    /// Every function, as [`each`] finds them.
+    #[must_use]
+    pub fn members(&self) -> &[Member] {
+        self.members.get(..self.count).unwrap_or(&[])
+    }
+
+    /// The group a function is in.
+    #[must_use]
+    pub fn of(&self, segment: u16, number: u16) -> Option<u16> {
+        self.members()
+            .iter()
+            .find(|m| (m.segment, m.number) == (segment, number))
+            .map(|m| m.group)
+    }
+
+    /// How many groups there are.
+    #[must_use]
+    pub fn groups(&self) -> usize {
+        (0u16..)
+            .zip(self.members())
+            .filter(|(place, m)| m.group == *place)
+            .count()
+    }
+
+    /// Put the groups of the members at `a` and `b` together.
+    fn join(&mut self, a: usize, b: usize) {
+        let group = |at: usize, members: &[Member]| members.get(at).map(|m| m.group);
+        let (Some(one), Some(other)) = (group(a, &self.members), group(b, &self.members)) else {
+            return;
+        };
+        let (keep, go) = (one.min(other), one.max(other));
+        for m in self.members.iter_mut().take(self.count) {
+            if m.group == go {
+                m.group = keep;
+            }
+        }
+    }
+}
+
+/// Where a capability of this number is in a function's list.
+fn capability<C: Config>(config: &C, at: u64, id: u16) -> Option<u64> {
+    let word = |o: u64| at.checked_add(o).and_then(|a| config.read16(a));
+    if word(apart::STATUS)? & apart::HAS_LIST == 0 {
+        return None;
+    }
+    let mut next = u64::from(word(apart::LIST)? & 0xfc);
+    for _ in 0..apart::MOST {
+        // The list lies beyond the header and within the first 256
+        // bytes.
+        if !(0x40..0x100).contains(&next) {
+            return None;
+        }
+        let entry = word(next)?;
+        if entry & 0xff == id {
+            return at.checked_add(next);
+        }
+        next = u64::from((entry >> 8) & 0xfc);
+    }
+    None
+}
+
+/// Where an extended capability of this number is.
+fn extended<C: Config>(config: &C, at: u64, id: u32) -> Option<u64> {
+    let mut next = apart::EXTENDED;
+    for _ in 0..apart::MOST {
+        if !(apart::EXTENDED..0x1000).contains(&next) || !next.is_multiple_of(4) {
+            return None;
+        }
+        let entry = at.checked_add(next).and_then(|a| config.read32(a))?;
+        if entry == 0 || entry == u32::MAX {
+            return None;
+        }
+        if entry & 0xffff == id {
+            return at.checked_add(next);
+        }
+        next = u64::from(entry >> 20);
+    }
+    None
+}
+
+/// What the function is to the ones around it. Where it has access
+/// control, what this code relies on is switched on here and read
+/// back; a function that does not take it is as one without.
+fn stands<C: Config>(config: &mut C, f: &Function) -> (Stands, bool) {
+    let mut out = Stands::default();
+    let mut odd = false;
+    let own_bus = f.number >> 8;
+    if f.layout == 1 {
+        let buses =
+            f.at.checked_add(apart::SECONDARY)
+                .and_then(|a| config.read16(a));
+        if let Some(buses) = buses {
+            let (first, last) = (buses & 0xff, buses >> 8);
+            if first > own_bus && first <= last {
+                out.behind = u8::try_from(first).ok().zip(u8::try_from(last).ok());
+            } else {
+                odd = true;
+            }
+        } else {
+            odd = true;
+        }
+    }
+    let Some(express) = capability(config, f.at, apart::EXPRESS) else {
+        return (out, odd);
+    };
+    let kind = express
+        .checked_add(2)
+        .and_then(|a| config.read16(a))
+        .map(|flags| (flags >> 4) & 0xf);
+    let port = f.layout == 1 && matches!(kind, Some(apart::ROOT_PORT | apart::DOWNSTREAM));
+    let control = extended(config, f.at, apart::ACCESS_CONTROL);
+    let on = |config: &mut C, wanted: u16, needs_all: bool| -> bool {
+        let Some(control) = control else {
+            return false;
+        };
+        let (Some(can_at), Some(does_at)) = (
+            control.checked_add(apart::CAN),
+            control.checked_add(apart::DOES),
+        ) else {
+            return false;
+        };
+        let Some(can) = config.read16(can_at) else {
+            return false;
+        };
+        if needs_all && can & wanted != wanted {
+            return false;
+        }
+        let wanted = wanted & can;
+        let Some(does) = config.read16(does_at) else {
+            return false;
+        };
+        if does & wanted != wanted {
+            config.write16(does_at, does | wanted);
+        }
+        config
+            .read16(does_at)
+            .is_some_and(|does| does & wanted == wanted)
+    };
+    if port {
+        // A port must be able to do all of it.
+        let all = apart::SOURCE | apart::REQUEST_UP | apart::COMPLETION_UP | apart::ALL_UP;
+        out.passes = on(config, all, true);
+        out.alone = out.passes;
+    } else {
+        // Any other function: what it cannot redirect it does not
+        // do, by the specification of the capability; what it can,
+        // must be on.
+        out.alone = on(config, apart::REQUEST_UP | apart::COMPLETION_UP, false);
+        out.passes = f.layout == 1 && kind == Some(apart::UPSTREAM);
+    }
+    (out, odd)
+}
+
+/// Find the groups. Three things put functions together:
+///
+/// - the functions of one device, but for those that say their
+///   requests never go to each other;
+/// - a function and every bridge on the way to it below which
+///   requests can turn round or lose their number: a conventional
+///   bridge, a bridge to or from conventional PCI, a port without
+///   access control;
+/// - the functions the firmware's table says speak under one number,
+///   and the function of that number.
+///
+/// An IOMMU's own function is in no group: it is given to nobody.
+pub fn groups<C: Config>(config: &mut C, spaces: &ConfigSpaces, iommus: &Iommus) -> Groups {
+    let mut out = Groups {
+        members: [Member::default(); MOST_FUNCTIONS],
+        count: 0,
+        beyond: 0,
+        odd: 0,
+    };
+    let mut around = [Stands::default(); MOST_FUNCTIONS];
+    each(config, spaces, |c, f| {
+        if is_unit(iommus, &f) {
+            return;
+        }
+        let n = out.count;
+        let (Some(member), Some(place), Ok(group)) =
+            (out.members.get_mut(n), around.get_mut(n), u16::try_from(n))
+        else {
+            out.beyond = out.beyond.saturating_add(1);
+            return;
+        };
+        let (stands, odd) = stands(c, &f);
+        *member = Member {
+            segment: f.segment,
+            number: f.number,
+            group,
+        };
+        *place = stands;
+        out.count = n.saturating_add(1);
+        if odd {
+            out.odd = out.odd.saturating_add(1);
+        }
+    });
+    let (members, count) = (out.members, out.count);
+    let listed = || {
+        (0usize..)
+            .zip(members.iter().zip(around.iter()))
+            .take(count)
+    };
+    for (a, (one, one_stands)) in listed() {
+        for (b, (other, other_stands)) in listed() {
+            if a >= b || one.segment != other.segment {
+                continue;
+            }
+            // One device, and either may reach the other.
+            let same_device = one.number >> 3 == other.number >> 3;
+            if same_device && !(one_stands.alone && other_stands.alone) {
+                out.join(a, b);
+            }
+            // One is a bridge on the way to the other, and what is
+            // below it is not apart.
+            for (bridge, stands, below) in [(a, one_stands, other), (b, other_stands, one)] {
+                let bus = below.number >> 8;
+                let on_the_way = stands.behind.is_some_and(|(first, last)| {
+                    (u16::from(first)..=u16::from(last)).contains(&bus)
+                });
+                if on_the_way && !stands.passes {
+                    out.join(bridge, if bridge == a { b } else { a });
+                }
+            }
+        }
+    }
+    for alias in iommus.aliases() {
+        let mut first = None;
+        for (at, (m, _)) in listed() {
+            let named = m.segment == alias.of.segment
+                && ((alias.of.first..=alias.of.last).contains(&m.number)
+                    || m.number == alias.alias);
+            if !named {
+                continue;
+            }
+            match first {
+                None => first = Some(at),
+                Some(first) => out.join(first, at),
+            }
+        }
+    }
+    if out.beyond != 0 {
+        for at in 1..out.count {
+            out.join(0, at);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -349,7 +682,7 @@ pub fn bars<C: Config>(config: &mut C, f: &Function) -> Bars {
 mod tests {
     extern crate std;
     use super::*;
-    use crate::acpi::tests::{iommus_with_unit, one_space};
+    use crate::acpi::tests::{iommus_with_alias, iommus_with_unit, one_space};
     use std::cell::RefCell;
     use std::collections::BTreeMap;
     use std::vec::Vec;
@@ -361,14 +694,17 @@ mod tests {
     /// bus mastering.
     #[derive(Clone)]
     struct Card {
-        bytes: [u8; 64],
+        bytes: Vec<u8>,
         masks: [u32; 6],
         obeys: bool,
+        /// Registers of two bytes beyond the header that take a
+        /// write, and the bits of each that do.
+        takes: BTreeMap<usize, u16>,
     }
 
     impl Card {
         fn new(layout: u8, command: u16) -> Card {
-            let mut bytes = [0u8; 64];
+            let mut bytes = std::vec![0u8; 0x1000];
             bytes[0..2].copy_from_slice(&0x1234u16.to_le_bytes());
             bytes[4..6].copy_from_slice(&command.to_le_bytes());
             bytes[0x0e] = layout;
@@ -376,7 +712,32 @@ mod tests {
                 bytes,
                 masks: [0; 6],
                 obeys: true,
+                takes: BTreeMap::new(),
             }
+        }
+        /// A bridge with these buses behind it.
+        fn bridge(first: u8, last: u8) -> Card {
+            let mut c = Card::new(1, 0);
+            c.bytes[0x19] = first;
+            c.bytes[0x1a] = last;
+            c
+        }
+        /// A PCI Express function of this kind: 0 an endpoint, 4 a
+        /// root port, 5 and 6 a switch's ports, 7 a bridge to PCI.
+        fn express(mut self, kind: u8) -> Card {
+            self.bytes[0x06] |= 0x10;
+            self.bytes[0x34] = 0x40;
+            self.bytes[0x40] = 0x10;
+            self.bytes[0x42] = kind << 4;
+            self
+        }
+        /// Access control: what it can do, and which of those bits
+        /// stay when written.
+        fn control(mut self, can: u16, takes: u16) -> Card {
+            self.bytes[0x100..0x104].copy_from_slice(&0x0001_000du32.to_le_bytes());
+            self.bytes[0x104..0x106].copy_from_slice(&can.to_le_bytes());
+            self.takes.insert(0x106, takes);
+            self
         }
         /// A register: what it reads, and the bits the device decodes.
         fn bar(mut self, index: usize, value: u32, mask: u32) -> Card {
@@ -412,7 +773,7 @@ mod tests {
         fn read16(&self, at: u64) -> Option<u16> {
             let (number, o) = self.place(at)?;
             Some(match self.cards.get(&number) {
-                Some(c) if o + 2 <= 64 => u16::from_le_bytes([c.bytes[o], c.bytes[o + 1]]),
+                Some(c) if o + 2 <= 0x1000 => u16::from_le_bytes([c.bytes[o], c.bytes[o + 1]]),
                 Some(_) => 0,
                 None => 0xffff,
             })
@@ -420,7 +781,7 @@ mod tests {
         fn read32(&self, at: u64) -> Option<u32> {
             let (number, o) = self.place(at)?;
             Some(match self.cards.get(&number) {
-                Some(c) if o + 4 <= 64 => {
+                Some(c) if o + 4 <= 0x1000 => {
                     u32::from_le_bytes([c.bytes[o], c.bytes[o + 1], c.bytes[o + 2], c.bytes[o + 3]])
                 }
                 Some(_) => 0,
@@ -437,7 +798,12 @@ mod tests {
             let Some(c) = self.cards.get_mut(&number) else {
                 return;
             };
-            assert_eq!(o, 4, "only the command register is written as two bytes");
+            if let Some(takes) = c.takes.get(&o) {
+                let now = value & takes;
+                c.bytes[o..o + 2].copy_from_slice(&now.to_le_bytes());
+                return;
+            }
+            assert_eq!(o, 4, "{o:#x} is written and is no register that takes it");
             let value = if c.obeys {
                 value
             } else {
@@ -722,5 +1088,299 @@ mod tests {
         let f = function(&mut space, which);
         let got = bars(&mut space, &f);
         assert_eq!((got.count, got.left_out), (0, 1));
+    }
+
+    /// The groups as sets of numbers, lowest first.
+    fn grouped(space: &mut Space, iommus: &Iommus) -> (Vec<Vec<u16>>, Groups) {
+        let g = groups(space, &one_space(BASE, 0, 3), iommus);
+        let mut sets: BTreeMap<u16, Vec<u16>> = BTreeMap::new();
+        for m in g.members() {
+            sets.entry(m.group).or_default().push(m.number);
+        }
+        assert_eq!(sets.len(), g.groups());
+        for (lead, set) in &sets {
+            assert_eq!(g.members()[usize::from(*lead)].number, set[0]);
+            assert!(set.iter().all(|n| g.of(0, *n) == Some(*lead)));
+        }
+        (sets.into_values().collect(), g)
+    }
+
+    const ALL: u16 = 0x1d;
+    const NOWHERE: u16 = 0x7f00;
+
+    /// On one bus: a device of one function is alone; the functions
+    /// of one device are together unless each says its requests go
+    /// up, and says so after it was asked to.
+    #[test]
+    fn the_functions_of_a_device_are_one_group_unless_each_stands_alone() {
+        let mut space = Space::default();
+        let none = iommus_with_unit(0, NOWHERE);
+        space.cards.insert(number(0, 1, 0), Card::new(0, 0));
+        // Two functions and no word about each other.
+        space.cards.insert(number(0, 2, 0), Card::new(0x80, 0));
+        space.cards.insert(number(0, 2, 1), Card::new(0, 0));
+        // Two that redirect what they can, one that can do nothing
+        // of the kind and so does none of it.
+        space.cards.insert(
+            number(0, 3, 0),
+            Card::new(0x80, 0).express(0).control(0xc, 0xc),
+        );
+        space.cards.insert(
+            number(0, 3, 1),
+            Card::new(0, 0).express(0).control(0xc, 0xc),
+        );
+        space
+            .cards
+            .insert(number(0, 3, 2), Card::new(0, 0).express(0).control(0, 0));
+        // One of two does not take the write: both are together.
+        space.cards.insert(
+            number(0, 4, 0),
+            Card::new(0x80, 0).express(0).control(0xc, 0xc),
+        );
+        space.cards.insert(
+            number(0, 4, 1),
+            Card::new(0, 0).express(0).control(0xc, 0x4),
+        );
+        let (sets, g) = grouped(&mut space, &none);
+        assert_eq!(
+            sets,
+            [
+                std::vec![number(0, 1, 0)],
+                std::vec![number(0, 2, 0), number(0, 2, 1)],
+                std::vec![number(0, 3, 0)],
+                std::vec![number(0, 3, 1)],
+                std::vec![number(0, 3, 2)],
+                std::vec![number(0, 4, 0), number(0, 4, 1)],
+            ]
+        );
+        assert_eq!((g.beyond, g.odd), (0, 0));
+        // What was written: the control register only, with what
+        // the function can do and nothing more, and not where there
+        // is nothing to switch on.
+        let writes = space.writes.borrow().clone();
+        assert_eq!(
+            writes,
+            [
+                (number(0, 3, 0), 0x106, 0xc),
+                (number(0, 3, 1), 0x106, 0xc),
+                (number(0, 4, 0), 0x106, 0xc),
+                (number(0, 4, 1), 0x106, 0xc),
+            ]
+        );
+        // Found again with everything on already: nothing is written.
+        space.writes.borrow_mut().clear();
+        let (again, _) = grouped(&mut space, &none);
+        assert_eq!(again, sets);
+        assert_eq!(
+            space.writes.borrow().len(),
+            1,
+            "the one that never takes it"
+        );
+    }
+
+    /// Below a port: apart from the rest only if the port checks and
+    /// sends everything up. A port that cannot do all of it, a
+    /// conventional bridge and a bridge to conventional PCI are one
+    /// group with all that is behind them; a switch's upstream port
+    /// only leads to its downstream ports.
+    #[test]
+    fn what_is_behind_a_bridge_is_apart_only_below_a_port_with_access_control() {
+        let mut space = Space::default();
+        let none = iommus_with_unit(0, NOWHERE);
+        // A root port that does all of it, an endpoint below.
+        space.cards.insert(
+            number(0, 1, 0),
+            Card::bridge(1, 1).express(4).control(ALL, ALL),
+        );
+        space
+            .cards
+            .insert(number(1, 0, 0), Card::new(0, 0).express(0));
+        // A root port that cannot check where a request comes from.
+        space.cards.insert(
+            number(0, 2, 0),
+            Card::bridge(2, 2).express(4).control(0x1c, 0x1c),
+        );
+        space
+            .cards
+            .insert(number(2, 0, 0), Card::new(0, 0).express(0));
+        // A conventional bridge with two devices behind it.
+        space.cards.insert(number(0, 3, 0), Card::bridge(3, 3));
+        space.cards.insert(number(3, 0, 0), Card::new(0, 0));
+        space.cards.insert(number(3, 1, 0), Card::new(0, 0));
+        let (sets, g) = grouped(&mut space, &none);
+        assert_eq!(
+            sets,
+            [
+                std::vec![number(0, 1, 0)],
+                std::vec![number(0, 2, 0), number(2, 0, 0)],
+                std::vec![number(0, 3, 0), number(3, 0, 0), number(3, 1, 0)],
+                std::vec![number(1, 0, 0)],
+            ]
+        );
+        assert_eq!(g.odd, 0);
+        // The port that can was switched on, the one that cannot was
+        // not written.
+        assert_eq!(
+            space.writes.borrow().clone(),
+            [(number(0, 1, 0), 0x106, u32::from(ALL))]
+        );
+
+        // A switch below a root port: upstream port at bus 1, two
+        // downstream ports on bus 2, one with access control and one
+        // without, an endpoint below each.
+        let mut space = Space::default();
+        space.cards.insert(
+            number(0, 1, 0),
+            Card::bridge(1, 3).express(4).control(ALL, ALL),
+        );
+        space
+            .cards
+            .insert(number(1, 0, 0), Card::bridge(2, 3).express(5));
+        space.cards.insert(
+            number(2, 0, 0),
+            Card::bridge(3, 3).express(6).control(ALL, ALL),
+        );
+        space
+            .cards
+            .insert(number(3, 0, 0), Card::new(0, 0).express(0));
+        let (sets, _) = grouped(&mut space, &none);
+        assert_eq!(sets.len(), 4, "{sets:x?}");
+        // The same switch with a downstream port that does not take
+        // the write: the port and what is behind it are one group,
+        // and the rest stays apart.
+        {
+            let port = space.cards.get_mut(&number(2, 0, 0)).unwrap();
+            port.takes.insert(0x106, 0xc);
+            port.bytes[0x106] = 0;
+        }
+        let (sets, _) = grouped(&mut space, &none);
+        assert_eq!(
+            sets,
+            [
+                std::vec![number(0, 1, 0)],
+                std::vec![number(1, 0, 0)],
+                std::vec![number(2, 0, 0), number(3, 0, 0)],
+            ]
+        );
+        // And with the root port itself without it: everything.
+        space
+            .cards
+            .insert(number(0, 1, 0), Card::bridge(1, 3).express(4));
+        let (sets, _) = grouped(&mut space, &none);
+        assert_eq!(sets.len(), 1);
+        // A bridge to conventional PCI is no port, whatever it says
+        // of access control.
+        let mut space = Space::default();
+        space.cards.insert(
+            number(0, 1, 0),
+            Card::bridge(1, 1).express(7).control(ALL, ALL),
+        );
+        space.cards.insert(number(1, 0, 0), Card::new(0, 0));
+        let (sets, _) = grouped(&mut space, &none);
+        assert_eq!(sets.len(), 1);
+    }
+
+    /// Functions that speak under one number are one group with the
+    /// function of that number; the IOMMU's own function is in none.
+    #[test]
+    fn functions_under_one_number_are_one_group_and_the_iommu_is_in_none() {
+        let mut space = Space::default();
+        for device in 1..=4 {
+            space.cards.insert(number(0, device, 0), Card::new(0, 0));
+        }
+        // The IOMMU's function is the third of a device whose first
+        // has no word about its peers.
+        space.cards.insert(number(0, 0, 0), Card::new(0x80, 0));
+        space.cards.insert(number(0, 0, 2), Card::new(0, 0));
+        let aliased = iommus_with_alias(
+            0,
+            number(0, 0, 2),
+            (number(0, 2, 0), number(0, 3, 0)),
+            number(0, 4, 0),
+        );
+        let (sets, g) = grouped(&mut space, &aliased);
+        assert_eq!(
+            sets,
+            [
+                std::vec![number(0, 0, 0)],
+                std::vec![number(0, 1, 0)],
+                std::vec![number(0, 2, 0), number(0, 3, 0), number(0, 4, 0)],
+            ]
+        );
+        assert_eq!(found(&mut space).len(), g.members().len() + 1);
+        assert_eq!(g.of(0, number(0, 0, 2)), None);
+        assert_eq!(g.of(1, number(0, 1, 0)), None);
+    }
+
+    /// What a device says of itself is not believed past its bounds:
+    /// a list that points in a circle or out of its place ends, a
+    /// bridge whose buses cannot be is counted and has nothing behind
+    /// it, and with more functions than are kept track of nothing is
+    /// apart from anything.
+    #[test]
+    fn nonsense_from_a_device_ends_and_too_many_functions_are_one_group() {
+        let mut space = Space::default();
+        let none = iommus_with_unit(0, NOWHERE);
+        // A capability list that points at itself, one that points
+        // into the header, and an extended list in a circle.
+        let mut circle = Card::bridge(1, 1).express(4).control(ALL, ALL);
+        circle.bytes[0x40] = 0x01;
+        circle.bytes[0x41] = 0x40;
+        space.cards.insert(number(0, 1, 0), circle);
+        space.cards.insert(number(0, 2, 0), Card::new(0x80, 0));
+        // A list that begins inside the header, where bytes that
+        // read as a root port's capability lie: not followed, so no
+        // port, and its access control is not touched.
+        let mut header = Card::bridge(2, 2).express(4).control(ALL, ALL);
+        header.bytes[0x34] = 0x10;
+        header.bytes[0x10] = 0x10;
+        header.bytes[0x12] = 4 << 4;
+        space.cards.insert(number(0, 6, 0), header);
+        space.cards.insert(number(2, 0, 0), Card::new(0, 0));
+        let mut round = Card::new(0, 0).express(0);
+        round.bytes[0x100..0x104].copy_from_slice(&0x1001_0001u32.to_le_bytes());
+        space.cards.insert(number(0, 2, 1), round);
+        space.cards.insert(number(1, 0, 0), Card::new(0, 0));
+        // Bridges that lead to their own bus, to none, and backwards.
+        space.cards.insert(number(0, 3, 0), Card::bridge(0, 3));
+        space.cards.insert(number(0, 4, 0), Card::bridge(0, 0));
+        space.cards.insert(number(0, 5, 0), Card::bridge(3, 2));
+        space.cards.insert(number(3, 0, 0), Card::new(0, 0));
+        let (sets, g) = grouped(&mut space, &none);
+        assert_eq!(g.odd, 3);
+        assert_eq!(
+            sets,
+            [
+                // No port by what could be read: one with what is
+                // behind it.
+                std::vec![number(0, 1, 0), number(1, 0, 0)],
+                std::vec![number(0, 2, 0), number(0, 2, 1)],
+                std::vec![number(0, 3, 0)],
+                std::vec![number(0, 4, 0)],
+                std::vec![number(0, 5, 0)],
+                std::vec![number(0, 6, 0), number(2, 0, 0)],
+                std::vec![number(3, 0, 0)],
+            ]
+        );
+        assert!(space.writes.borrow().is_empty());
+
+        // 257 functions, each alone on its own.
+        let mut space = Space::default();
+        for device in 0..32 {
+            for function in 0..8 {
+                let more = if function == 0 { 0x80 } else { 0 };
+                space.cards.insert(
+                    number(0, device, function),
+                    Card::new(more, 0).express(0).control(0, 0),
+                );
+            }
+        }
+        let (sets, g) = grouped(&mut space, &none);
+        assert_eq!((sets.len(), g.beyond), (MOST_FUNCTIONS, 0));
+        space.cards.insert(number(1, 0, 0), Card::new(0, 0));
+        let (sets, g) = grouped(&mut space, &none);
+        assert_eq!((sets.len(), g.beyond), (1, 1));
+        assert_eq!(g.members().len(), MOST_FUNCTIONS);
+        assert_eq!(g.of(0, number(1, 0, 0)), None);
     }
 }
