@@ -136,6 +136,12 @@ int tessera_ss_open_blob(const tessera_group_keys_t *g,
 #define TESSERA_INODE_SET_ENTRY     40u
 #define TESSERA_INODE_SET_MAX \
 	((TESSERA_SS_MAX_PLAIN - TESSERA_INODE_SET_HDR) / TESSERA_INODE_SET_ENTRY)
+/* A set's boundaries (backup.md §13.10): the roots of the group's other
+ * domains. A domain's root may be moved into another domain of its group,
+ * so a version's directory can name one; it is that folder's own version,
+ * so the entry is left out of this one, and of its restore. At most one
+ * per quota domain of a volume. */
+#define TESSERA_INODE_SET_MAX_BOUNDS 256u
 
 typedef struct {
 	uint64_t       range;     /* inode_no >> TESSERA_INODE_CHUNK_SHIFT */
@@ -153,13 +159,22 @@ int tessera_inode_chunk_encode(uint64_t range,
 int tessera_inode_chunk_decode(const uint8_t *in, size_t len, uint64_t range,
         tessera_inode_record_t *out, uint32_t cap, uint32_t *n);
 
-/* Encode a set: entries ascending by range, at most TESSERA_INODE_SET_MAX. */
+/* Encode a set: entries ascending by range, at most TESSERA_INODE_SET_MAX,
+ * then the boundaries: ascending, nonzero, never the root, at most
+ * TESSERA_INODE_SET_MAX_BOUNDS. The header's word at 28 counts them; the
+ * set's size is TESSERA_INODE_SET_BYTES(n, nb). */
+#define TESSERA_INODE_SET_BYTES(n, nb) (TESSERA_INODE_SET_HDR + \
+	(size_t)(n) * TESSERA_INODE_SET_ENTRY + (size_t)(nb) * 8u)
 int tessera_inode_set_encode(uint64_t generation, uint64_t root_inode,
-        const tessera_inode_set_entry_t *e, uint32_t n, uint8_t *out,
+        const tessera_inode_set_entry_t *e, uint32_t n,
+        const uint64_t *bounds, uint32_t nb, uint8_t *out,
         size_t cap, size_t *len);
+/* `bounds` may be NULL (they are checked, not copied); else it holds
+ * TESSERA_INODE_SET_MAX_BOUNDS. `nb` may be NULL. */
 int tessera_inode_set_decode(const uint8_t *in, size_t len,
         uint64_t *generation, uint64_t *root_inode,
-        tessera_inode_set_entry_t *out, uint32_t cap, uint32_t *n);
+        tessera_inode_set_entry_t *out, uint32_t cap, uint32_t *n,
+        uint64_t *bounds, uint32_t *nb);
 
 /* The chunk of a version's inode set that holds `ino`: a version is read
  * with its own inode set as a private inode table (backup.md §11,
@@ -228,12 +243,16 @@ typedef struct {
 	uint32_t                root;     /* index of the root directory */
 	uint32_t                unreached; /* inodes no entry names (dropped) */
 	uint32_t                skipped;  /* devices, fifos, sockets (dropped) */
+	uint64_t               *bounds;   /* the set's boundaries, ascending */
+	uint32_t                nbounds;
+	uint32_t                bounded;  /* entries left out as boundaries */
 } tessera_version_t;
 
 /* Walk the version (as tessera_ss_walk, same bounds) and check its tree:
  * the set's root is in it and a directory; every entry of every directory
- * (flat, 2L buckets, B-tree leaves) names an inode of the set (ENOENT for
- * a dangling one); a directory has one parent, the root none, and every
+ * (flat, 2L buckets, B-tree leaves) names an inode of the set or one of
+ * its boundaries, which is left out (ENOENT for a dangling one; EINVAL
+ * for a boundary that is also in the set); a directory has one parent, the root none, and every
  * directory reaches the root (ELOOP for a cycle, EINVAL for two parents).
  * nlink is recounted: a file's from its entries, a directory's as 2 plus
  * its subdirectories. Free with tessera_version_free. */

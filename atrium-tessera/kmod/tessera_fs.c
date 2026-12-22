@@ -24550,7 +24550,8 @@ snap_next:
 					_se = malloc((size_t)(_cap ? _cap : 1) *
 					    sizeof(*_se), M_TESSERA, M_WAITOK);
 					_src = tessera_inode_set_decode(_sb, _sl, &_sgen,
-					    &_sroot, _se, _cap, &_sn) == TESSERA_OK ?
+					    &_sroot, _se, _cap, &_sn, NULL, NULL) ==
+					    TESSERA_OK ?
 					    0 : EINTEGRITY;
 				} else if (_src == 0)
 					_src = EINTEGRITY;
@@ -38464,6 +38465,9 @@ struct tessera_bk_job {
 	int                     srecv, recv; /* slots on src, dst; -1 none */
 	tessera_inode_record_t *all;        /* the domain's records at gen */
 	uint32_t                nall, capall;
+	/* The group's other domains' roots at gen (backup.md §13.10). */
+	uint64_t                bounds[TESSERA_INODE_SET_MAX_BOUNDS];
+	uint32_t                nbounds;
 	struct tessera_bk_chunk *ch;
 	uint32_t                nch, capch, nextch;
 	uint8_t                *setu;       /* the set, sealed */
@@ -38708,7 +38712,8 @@ tessera_bk_make_set(struct tessera_bk_job *j)
 		memcpy(e[i].chunk, j->ch[i].id, sizeof(e[i].chunk));
 	}
 	rc = tessera_inode_set_encode(j->gen, j->d.root_inode_no, e, j->nch,
-	    j->pt, TESSERA_SS_MAX_PLAIN, &len) == TESSERA_OK ? 0 : E2BIG;
+	    j->bounds, j->nbounds, j->pt, TESSERA_SS_MAX_PLAIN, &len) ==
+	    TESSERA_OK ? 0 : E2BIG;
 	free(e, M_TESSERA);
 	if (rc != 0)
 		return (rc);
@@ -39122,6 +39127,35 @@ tessera_bk_erase_versions(struct tessera_mount *t, uint64_t group)
  * or dedup policy than the kept one is refused (its ids wouldn't match).
  */
 static int
+tessera_bk_same_ids(const tessera_group_keys_t *gk,
+    const tessera_quota_domain_t *kept, const tessera_quota_domain_t *d,
+    uint64_t group, const char *what)
+{
+	uint8_t a[32], b[32];
+	int rc = 0;
+
+	/* The disk keeps one domain record per group, and every domain of the
+	 * group must give the same blob ids under it: only a salted policy
+	 * changes them (tessera_group_domain_id_key), and salted is not built.
+	 * global and deferred differ only in how the volume publishes. */
+	if (tessera_group_domain_id_key(gk, kept, a) != TESSERA_OK ||
+	    tessera_group_domain_id_key(gk, d, b) != TESSERA_OK)
+		rc = EIO;
+	else if (timingsafe_bcmp(a, b, 32) != 0) {
+		printf("tessera_fs: backup %s of group %ju refused: domain %ju "
+		    "(dedup policy %ju) has other blob ids than the disk's "
+		    "record of the group (policy %ju); a salted domain needs "
+		    "a kept record per domain\n", what, (uintmax_t)group,
+		    (uintmax_t)d->domain_id, (uintmax_t)d->dedup_policy,
+		    (uintmax_t)kept->dedup_policy);
+		rc = EINVAL;
+	}
+	explicit_bzero(a, sizeof(a));
+	explicit_bzero(b, sizeof(b));
+	return (rc);
+}
+
+static int
 tessera_bk_domain_keep(struct tessera_bk_job *j)
 {
 	struct tessera_mount *t = j->dst;
@@ -39137,9 +39171,17 @@ tessera_bk_domain_keep(struct tessera_bk_job *j)
 			break;
 		}
 	if (q != NULL) {
-		if (q->dedup_policy != j->d.dedup_policy ||
-		    timingsafe_bcmp(q->domain_salt, j->d.domain_salt, 32) != 0)
-			rc = EINVAL;
+		rc = tessera_bk_same_ids(j->sw.gk, q, &j->d, j->group, "copy");
+		goto out;
+	}
+	/* The first copy of the group: its record is the group's. A salted
+	 * one would make every other domain's copy refused, so refuse it
+	 * here, by name, until records are kept per domain. */
+	if (j->d.dedup_policy == TESSERA_DEDUP_SALTED) {
+		printf("tessera_fs: backup copy of group %ju refused: domain "
+		    "%ju is salted\n", (uintmax_t)j->group,
+		    (uintmax_t)j->d.domain_id);
+		rc = EOPNOTSUPP;
 		goto out;
 	}
 	if (t->quota_ndomains >= TESSERA_QUOTA_MAX_DOMAINS) {
@@ -39229,6 +39271,32 @@ tessera_bk_capture(struct tessera_bk_job *j)
 	lim = (sbintime_t)MAX(tessera_bk_capture_max_ms, 1) * SBT_1MS;
 	if (j->src->inode_tree == NULL)
 		return (EIO);
+	/* The group's other domains' roots, ascending: one of them may have
+	 * been moved into this domain (a domain's root moves within its
+	 * group, tessera_fs_move_ok), and its entry is then a boundary of
+	 * this version, not a dangling one. */
+	j->nbounds = 0;
+	for (uint32_t i = 0; i < j->src->quota_ndomains; i++) {
+		const tessera_quota_domain_t *od = &j->src->quota_domains[i];
+		uint64_t b = od->root_inode_no;
+		uint32_t at;
+
+		if (od->domain_id == j->domain || od->key_group != j->group ||
+		    b == 0)
+			continue;
+		if (j->nbounds == TESSERA_INODE_SET_MAX_BOUNDS)
+			return (E2BIG);
+		for (at = j->nbounds; at > 0 && j->bounds[at - 1] > b; at--)
+			j->bounds[at] = j->bounds[at - 1];
+		if (at > 0 && j->bounds[at - 1] == b) {
+			printf("tessera_fs: backup copy of group %ju: two domains "
+			    "share root inode %ju\n", (uintmax_t)j->group,
+			    (uintmax_t)b);
+			return (EINTEGRITY);
+		}
+		j->bounds[at] = b;
+		j->nbounds++;
+	}
 	c = tessera_btree_seek_first(j->src->inode_tree);
 	if (c == NULL)
 		return (tessera_btree_last_fail(j->src->inode_tree, NULL,
@@ -39769,9 +39837,9 @@ tessera_bk_restore_begin(struct tessera_bk_job *j,
 		tessera_fs_flush_gate_exit(s);
 		if (!found)
 			rc = ENOENT;
-		else if (j->d.dedup_policy != td.dedup_policy ||
-		    timingsafe_bcmp(j->d.domain_salt, td.domain_salt, 32) != 0)
-			rc = EINVAL;       /* another salt: other ids */
+		else
+			rc = tessera_bk_same_ids(j->sw.gk, &j->d, &td,
+			    j->group, "restore");
 	}
 	explicit_bzero(&td, sizeof(td));
 	if (rc == 0)

@@ -945,3 +945,54 @@ one name, which would break retention and restore.
   group's second domain copied right after the first, its own version, and
   the first's list unchanged. The kernel is syntax-checked only; the VM
   run is owed.
+
+### 13.10 Review of §13.9 taken in: folders inside folders, one record per group
+
+- **PD-M1, a domain inside another domain of its group.** A version's
+  directories may name another domain's root. The capture leaves that
+  inode out, so the load answered ENOENT and the outer folder could never
+  be copied. Today's folders are siblings (`home.rs`: the visible
+  folders, `~/.atrium/{apps,state,workspaces,cache}` and
+  `persona-apps/<p>`, under directories in no group). A domain's root
+  renames only between directories of one group, and QUOTA_SET inside a
+  domain changes that domain's limit. So nesting comes only from making the
+  inner domain first and the outer around it, but nothing stops that.
+  Of the reviewer's two fixes I took (a), boundaries, because it keeps
+  §13.9's per-folder versions:
+  - An inode set lists its **boundaries**: the roots of the group's other
+    domains at that commit, ascending, at most 256 (one per domain). The
+    count is the header's word at 28, the inode numbers follow the chunk
+    entries, and the set is `TESSERA_INODE_SET_BYTES(n, nb)` bytes. Both
+    encode and decode refuse 0, the root, disorder, too many, or a length
+    that disagrees.
+  - `tessera_version_load` skips an entry that names a boundary and counts
+    it in `bounded`, so it adds no link and no parent. A boundary that is
+    also in the set is EINVAL, and any other missing inode is still
+    ENOENT. A restore leaves the entry out, as it does a fifo.
+  - The kernel reads the group's other domains' roots under the gate in
+    the same pass as the records. Two domains with one root are
+    EINTEGRITY.
+  - Each folder is still copied and restored on its own, so an outer
+    folder's restore has no entry for the inner one. The inner one is
+    restored from its own versions.
+- **PD-L1, one kept record per group.** The disk keeps one domain record
+  per group, and every copy's and restore's blob ids come from it. Ids
+  differ only for a salted domain (`tessera_group_domain_id_key`), and
+  global and deferred differ only in how the volume publishes. A group can
+  mix those two today: portcullisd's directory-backed overlay fallback arms
+  deferred with QUOTA_SET and DEDUP_POLICY on `~/.atrium/apps/<id>`, which
+  lies inside the `apps` domain, so it sets that whole domain's limit and
+  policy. That is a separate portcullisd matter, noted here. The checks now
+  compare the two id keys and refuse with a log line that names the domain
+  and both policies. The first copy of a group refuses a salted domain
+  (EOPNOTSUPP, logged) until records are kept per domain. Before, a
+  deferred domain beside a global one was a silent EINVAL.
+- **PD-L2:** the reviewer found nothing else that should be per domain
+  (receive slots, the GC walk, the group drop, the restore target check,
+  the capture filter).
+- Host tests: set boundaries round trip; each refusal both ways; a
+  boundary entry loads, an unlisted one stays ENOENT, a listed one in the
+  set is EINVAL; a restore without the entry. ASan, 6 planted faults
+  caught (one survived until the decode's root check got its own test).
+  `backup-vm-check.sh` gains `nested_domain` (21 checks). The kernel is
+  syntax-checked only.

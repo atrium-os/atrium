@@ -64,7 +64,7 @@ fi
 EVIDENCE_DIR="${EVIDENCE_DIR:-$ROOT/scratch/backup-vm-check-$ARCH}"
 
 # host + stage + 16 guest checks + poweroff
-gate_begin backup-vm-check 20
+gate_begin backup-vm-check 21
 
 if [ "$ARCH" = aarch64 ]; then
     [ "$HOST_OS" = Darwin ] && [ "$HOST_ARCH" = arm64 ] \
@@ -424,6 +424,36 @@ if same > "$D/same3.out" && [ "$(cat $R/b.txt)" = "second words" ]; then
     rep restore_after_gc 0 "files match after a GC pass on the source"
 else
     rep restore_after_gc 1 "$(cat "$D/same3.out")"
+fi
+
+# PD-M1: a folder of the group whose own folder (another domain of the
+# group) sits inside it. A domain's root can't be renamed into another
+# group's directory (EXDEV), so here the inner domain is made first and the
+# outer around it. The outer's copy leaves the inner's entry out as a
+# boundary, its restore has no such name, and the inner restores on its own.
+mkdir -p $M/outer/inner 2>"$D/mv.err" &&
+   tessera-quota-set $M/outer/inner 16777216 2>>"$D/mv.err" &&
+   tessera-quota-set $M/outer 16777216 2>>"$D/mv.err" &&
+   tessera-keyload quota-group $M/outer/inner 101 2>>"$D/mv.err" &&
+   tessera-keyload quota-group $M/outer 101 2>>"$D/mv.err"
+echo "outer words" > $M/outer/o.txt
+echo "inner words" > $M/outer/inner/i.txt
+sync
+DO=$(tessera-backup domain $M/outer); DI=$(tessera-backup domain $M/outer/inner)
+C4=$(tessera-backup copy $SRC_UUID ${DO:-0} $DSK_UUID 2>"$D/c4.err")
+G4=$(echo "$C4" | awk '{print $2}')
+C5=$(tessera-backup copy $SRC_UUID ${DI:-0} $DSK_UUID 2>"$D/c5.err")
+G5=$(echo "$C5" | awk '{print $2}')
+mkdir -p $M/personal/r4 $M/personal/r5
+tessera-backup restore $DSK_UUID 101 ${DO:-0} ${G4:-0} $M/personal/r4 >/dev/null 2>"$D/x6.err"
+tessera-backup restore $DSK_UUID 101 ${DI:-0} ${G5:-0} $M/personal/r5 >/dev/null 2>"$D/x7.err"
+if [ -n "$G4" ] && [ -n "$G5" ] && [ "$DO" != "$DI" ] &&
+   [ "$(cat $M/personal/r4/o.txt 2>/dev/null)" = "outer words" ] &&
+   [ ! -e $M/personal/r4/inner ] &&
+   [ "$(cat $M/personal/r5/i.txt 2>/dev/null)" = "inner words" ]; then
+    rep nested_domain 0 "domain $DI inside $DO: the outer copied without it, the inner on its own"
+else
+    rep nested_domain 1 "setup: $(cat "$D/mv.err"); copy $C4 $(cat "$D/c4.err"); copy2 $C5 $(cat "$D/c5.err"); restore $(cat "$D/x6.err") $(cat "$D/x7.err"); r4: $(ls -A $M/personal/r4 2>&1 | tr '\n' ' '); r5: $(ls -A $M/personal/r5 2>&1)"
 fi
 
 dmesg | grep 'tessera_fs: backup' > "$D/dmesg-backup.txt" || true

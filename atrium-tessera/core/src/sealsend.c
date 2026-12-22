@@ -580,15 +580,27 @@ tessera_inode_chunk_decode(const uint8_t *in, size_t len, uint64_t range,
 	return (TESSERA_OK);
 }
 
+/* Boundaries ascend, are nonzero and are never the root. */
+static int
+set_bounds_ok(const uint64_t *b, uint32_t nb, uint64_t root)
+{
+	for (uint32_t i = 0; i < nb; i++)
+		if (b[i] == 0 || b[i] == root || (i > 0 && b[i] <= b[i - 1]))
+			return (0);
+	return (1);
+}
+
 int
 tessera_inode_set_encode(uint64_t generation, uint64_t root_inode,
-    const tessera_inode_set_entry_t *e, uint32_t n, uint8_t *out,
-    size_t cap, size_t *len)
+    const tessera_inode_set_entry_t *e, uint32_t n, const uint64_t *bounds,
+    uint32_t nb, uint8_t *out, size_t cap, size_t *len)
 {
-	size_t need = TESSERA_INODE_SET_HDR + (size_t)n * TESSERA_INODE_SET_ENTRY;
+	size_t need = TESSERA_INODE_SET_BYTES(n, nb);
 
-	if ((e == NULL && n > 0) || out == NULL || len == NULL ||
-	    n > TESSERA_INODE_SET_MAX || cap < need)
+	if ((e == NULL && n > 0) || (bounds == NULL && nb > 0) ||
+	    out == NULL || len == NULL || n > TESSERA_INODE_SET_MAX ||
+	    nb > TESSERA_INODE_SET_MAX_BOUNDS || cap < need ||
+	    need > TESSERA_SS_MAX_PLAIN || !set_bounds_ok(bounds, nb, root_inode))
 		return (TESSERA_EINVAL);
 	for (uint32_t i = 1; i < n; i++)
 		if (e[i].range <= e[i - 1].range)
@@ -599,12 +611,15 @@ tessera_inode_set_encode(uint64_t generation, uint64_t root_inode,
 	put64(out + 8, generation);
 	put64(out + 16, root_inode);
 	put32(out + 24, n);
+	put32(out + 28, nb);
 	for (uint32_t i = 0; i < n; i++) {
 		uint8_t *p = out + TESSERA_INODE_SET_HDR +
 		    (size_t)i * TESSERA_INODE_SET_ENTRY;
 		put64(p, e[i].range);
 		memcpy(p + 8, e[i].chunk, 32);
 	}
+	for (uint32_t i = 0; i < nb; i++)
+		put64(out + TESSERA_INODE_SET_BYTES(n, i), bounds[i]);
 	*len = need;
 	return (TESSERA_OK);
 }
@@ -612,22 +627,36 @@ tessera_inode_set_encode(uint64_t generation, uint64_t root_inode,
 int
 tessera_inode_set_decode(const uint8_t *in, size_t len, uint64_t *generation,
     uint64_t *root_inode, tessera_inode_set_entry_t *out, uint32_t cap,
-    uint32_t *n)
+    uint32_t *n, uint64_t *bounds, uint32_t *nb)
 {
-	uint32_t count;
+	uint32_t count, nbound;
+	uint64_t prev = 0, root;
 
 	if (in == NULL || generation == NULL || root_inode == NULL ||
 	    n == NULL || len < TESSERA_INODE_SET_HDR ||
 	    memcmp(in, SET_MAGIC, 4) != 0 || get32(in + 4) != FMT_VERSION)
 		return (TESSERA_EINVAL);
-	for (size_t i = 28; i < TESSERA_INODE_SET_HDR; i++)
+	for (size_t i = 32; i < TESSERA_INODE_SET_HDR; i++)
 		if (in[i] != 0)
 			return (TESSERA_EINVAL);
 	count = get32(in + 24);
+	nbound = get32(in + 28);
+	root = get64(in + 16);
 	if (count > TESSERA_INODE_SET_MAX || count > cap ||
 	    (count > 0 && out == NULL) ||
-	    len != TESSERA_INODE_SET_HDR + (size_t)count * TESSERA_INODE_SET_ENTRY)
+	    nbound > TESSERA_INODE_SET_MAX_BOUNDS ||
+	    len != TESSERA_INODE_SET_BYTES(count, nbound))
 		return (TESSERA_EINVAL);
+	for (uint32_t i = 0; i < nbound; i++) {
+		uint64_t b = get64(in + TESSERA_INODE_SET_BYTES(count, i));
+		if (b == 0 || b == root || (i > 0 && b <= prev))
+			return (TESSERA_EINVAL);
+		if (bounds != NULL)
+			bounds[i] = b;
+		prev = b;
+	}
+	if (nb != NULL)
+		*nb = nbound;
 	for (uint32_t i = 0; i < count; i++) {
 		const uint8_t *p = in + TESSERA_INODE_SET_HDR +
 		    (size_t)i * TESSERA_INODE_SET_ENTRY;
@@ -1020,7 +1049,8 @@ tessera_ss_walk(const tessera_ss_walk_t *w, const tessera_hash_t target,
 			err = TESSERA_ENOMEM;
 			goto out;
 		}
-		err = tessera_inode_set_decode(pt, len, &gen, &root, e, cap, &n);
+		err = tessera_inode_set_decode(pt, len, &gen, &root, e, cap, &n,
+		    NULL, NULL);
 	}
 	wclose(pt, len);
 	pt = NULL;
@@ -1200,6 +1230,8 @@ tessera_version_free(tessera_version_t *v)
 		tessera_free(v->parent);
 	if (v->rank != NULL)
 		tessera_free(v->rank);
+	if (v->bounds != NULL)
+		tessera_free(v->bounds);
 	memset(v, 0, sizeof(*v));
 }
 
@@ -1233,11 +1265,32 @@ vname_ok(const char *n, uint16_t nl)
  * its one parent. */
 /* Pass 1 (`count` 0): checks, and a directory gets its one parent. Pass 2
  * (`count` 1, reached directories only): links. */
+/* Is ino one of the version's boundaries? */
+static int
+vbound(const tessera_version_t *v, uint64_t ino)
+{
+	uint32_t lo = 0, hi = v->nbounds;
+
+	while (lo < hi) {
+		uint32_t mid = lo + (hi - lo) / 2;
+		if (v->bounds[mid] < ino)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return (lo < v->nbounds && v->bounds[lo] == ino);
+}
+
 static int
 ventry(tessera_version_t *v, uint32_t dir, uint64_t child, int count)
 {
 	int c = tessera_version_find(v, child);
 
+	if (c < 0 && vbound(v, child)) {
+		if (!count)
+			v->bounded++;          /* another folder's own version */
+		return (TESSERA_OK);
+	}
 	if (c < 0)
 		return (TESSERA_ENOENT);       /* dangling: never the volume's */
 	if ((uint32_t)c == v->root)
@@ -1410,7 +1463,40 @@ tessera_version_load(const tessera_ss_walk_t *w, const tessera_hash_t target,
 		if ((err = wopen(w, target, &pt, &plen)) != TESSERA_OK)
 			goto fail;
 		uint64_t root = plen >= TESSERA_INODE_SET_HDR ? get64(pt + 16) : 0;
+		uint32_t nb = plen >= TESSERA_INODE_SET_HDR ? get32(pt + 28) : 0;
+		/* The walk decoded the set, so the count is in bounds. */
+		if (nb > TESSERA_INODE_SET_MAX_BOUNDS) {
+			wclose(pt, plen);
+			err = TESSERA_EINVAL;
+			goto fail;
+		}
+		v->bounds = tessera_malloc((size_t)(nb ? nb : 1) * 8u);
+		if (v->bounds == NULL) {
+			wclose(pt, plen);
+			err = TESSERA_ENOMEM;
+			goto fail;
+		}
+		{
+			uint64_t g2, r2;
+			uint32_t n2;
+			uint32_t ecap = (uint32_t)((plen - TESSERA_INODE_SET_HDR) /
+			    TESSERA_INODE_SET_ENTRY);
+			tessera_inode_set_entry_t *e2 = tessera_malloc(
+			    (size_t)(ecap ? ecap : 1) * sizeof(*e2));
+			err = e2 == NULL ? TESSERA_ENOMEM :
+			    tessera_inode_set_decode(pt, plen, &g2, &r2, e2, ecap,
+			    &n2, v->bounds, &v->nbounds);
+			if (e2 != NULL)
+				tessera_free(e2);
+		}
 		wclose(pt, plen);
+		if (err != TESSERA_OK)
+			goto fail;
+		for (uint32_t b = 0; b < v->nbounds; b++)
+			if (tessera_version_find(v, v->bounds[b]) >= 0) {
+				err = TESSERA_EINVAL;   /* a boundary in the set */
+				goto fail;
+			}
 		ri = tessera_version_find(v, root);
 		if (ri < 0) {
 			err = TESSERA_ENOENT;
@@ -1564,6 +1650,10 @@ vr_child(const tessera_version_restore_t *r, uint64_t ino, uint64_t *out)
 {
 	int c = tessera_version_find(r->v, ino);
 
+	if (c < 0 && vbound(r->v, ino)) {
+		*out = 0;                      /* left out, as a boundary */
+		return (TESSERA_OK);
+	}
 	if (c < 0)
 		return (TESSERA_ENOENT);
 	if (!vkept(&r->v->recs[c])) {

@@ -186,7 +186,7 @@ make_chunks(world_t *w)
 	memcpy(e[0].chunk, w->chunk0, 32);
 	e[1].range = 1;
 	memcpy(e[1].chunk, w->chunk1, 32);
-	CHECK(tessera_inode_set_encode(9, 2, e, 2, set, sizeof(set), &n) ==
+	CHECK(tessera_inode_set_encode(9, 2, e, 2, NULL, 0, set, sizeof(set), &n) ==
 	    TESSERA_OK);
 	put(&w->src, &w->g, &w->d, set, n, w->set);
 }
@@ -537,16 +537,61 @@ test_inode_sets(uint32_t suite)
 		memcpy(e[0].chunk, c0, 32);
 		e[1].range = 1;
 		memcpy(e[1].chunk, c1, 32);
-		CHECK(tessera_inode_set_encode(9, 2, e, 2, sb, sizeof(sb), &len)
+		CHECK(tessera_inode_set_encode(9, 2, e, 2, NULL, 0, sb, sizeof(sb), &len)
 		    == TESSERA_OK);
-		CHECK(tessera_inode_set_decode(sb, len, &gen, &root, o, 2, &n) ==
+		CHECK(tessera_inode_set_decode(sb, len, &gen, &root, o, 2, &n, NULL, NULL) ==
 		    TESSERA_OK && n == 2 && gen == 9 && root == 2 &&
 		    o[1].range == 1 && memcmp(o[1].chunk, c1, 32) == 0);
-		CHECK(tessera_inode_set_decode(sb, len, &gen, &root, o, 1, &n) ==
+		CHECK(tessera_inode_set_decode(sb, len, &gen, &root, o, 1, &n, NULL, NULL) ==
 		    TESSERA_EINVAL);
 		e[1].range = 0;
-		CHECK(tessera_inode_set_encode(9, 2, e, 2, sb, sizeof(sb), &len)
+		CHECK(tessera_inode_set_encode(9, 2, e, 2, NULL, 0, sb, sizeof(sb), &len)
 		    == TESSERA_EINVAL);
+		/* Boundaries: kept, checked both ways. */
+		e[1].range = 1;
+		{
+			uint64_t b[3] = { 7, 900, 0 }, ob[TESSERA_INODE_SET_MAX_BOUNDS];
+			uint32_t nb = 0;
+			CHECK(tessera_inode_set_encode(9, 2, e, 2, b, 2, sb,
+			    sizeof(sb), &len) == TESSERA_OK &&
+			    len == TESSERA_INODE_SET_BYTES(2, 2));
+			CHECK(tessera_inode_set_decode(sb, len, &gen, &root, o, 2,
+			    &n, ob, &nb) == TESSERA_OK && nb == 2 && ob[0] == 7 &&
+			    ob[1] == 900);
+			/* cut off, or one more word than it says */
+			CHECK(tessera_inode_set_decode(sb, len - 8, &gen, &root, o,
+			    2, &n, ob, &nb) == TESSERA_EINVAL);
+			sb[28] = 3;
+			CHECK(tessera_inode_set_decode(sb, len, &gen, &root, o, 2,
+			    &n, NULL, NULL) == TESSERA_EINVAL);
+			sb[28] = 2;
+			sb[32] = 1;                  /* reserved */
+			CHECK(tessera_inode_set_decode(sb, len, &gen, &root, o, 2,
+			    &n, NULL, NULL) == TESSERA_EINVAL);
+			sb[32] = 0;
+			/* the root, zero, out of order: refused when written and
+			 * when read */
+			uint64_t bad[3][2] = { { 2, 9 }, { 0, 9 }, { 9, 9 } };
+			for (int k = 0; k < 3; k++) {
+				CHECK(tessera_inode_set_encode(9, 2, e, 2, bad[k], 2,
+				    sb, sizeof(sb), &len) == TESSERA_EINVAL);
+			}
+			CHECK(tessera_inode_set_encode(9, 2, e, 2, b, 2, sb,
+			    sizeof(sb), &len) == TESSERA_OK);
+			sb[TESSERA_INODE_SET_BYTES(2, 0)] = 2;   /* 7 -> the root */
+			CHECK(tessera_inode_set_decode(sb, len, &gen, &root, o, 2,
+			    &n, NULL, NULL) == TESSERA_EINVAL);
+			sb[TESSERA_INODE_SET_BYTES(2, 0)] = 7;
+			CHECK(tessera_inode_set_decode(sb, len, &gen, &root, o, 2,
+			    &n, NULL, NULL) == TESSERA_OK);
+			sb[TESSERA_INODE_SET_BYTES(2, 1)] = 7;   /* 900 -> 7 */
+			sb[TESSERA_INODE_SET_BYTES(2, 1) + 1] = 0;
+			CHECK(tessera_inode_set_decode(sb, len, &gen, &root, o, 2,
+			    &n, NULL, NULL) == TESSERA_EINVAL);
+			CHECK(tessera_inode_set_encode(9, 2, e, 2, b,
+			    TESSERA_INODE_SET_MAX_BOUNDS + 1, sb, sizeof(sb), &len)
+			    == TESSERA_EINVAL);
+		}
 	}
 	store_free(&w.src);
 	tessera_group_keys_clear(&w.g);
@@ -758,7 +803,7 @@ tree(tree_t *t, uint32_t suite, uint8_t tag)
 	CHECK(tessera_inode_chunk_encode(1, &r[1], 3, buf, sizeof(buf), &n) == TESSERA_OK);
 	e[1].range = 1;
 	put(&w->src, &w->g, &w->d, buf, n, e[1].chunk);
-	CHECK(tessera_inode_set_encode(9, 2, e, 2, sb, sizeof(sb), &n) == TESSERA_OK);
+	CHECK(tessera_inode_set_encode(9, 2, e, 2, NULL, 0, sb, sizeof(sb), &n) == TESSERA_OK);
 	put(&w->src, &w->g, &w->d, sb, n, t->set);
 	t->blobs = w->src.n;
 }
@@ -882,10 +927,10 @@ test_walk_refusals(uint32_t suite)
 		CHECK(tessera_ss_open_blob(&a.w.g, &a.w.d, ALG, a.set,
 		    a.w.src.bytes[i], a.w.src.len[i], pt) == TESSERA_OK);
 		CHECK(tessera_inode_set_decode(pt, a.w.src.len[i] - 40, &gen,
-		    &root, real, 2, &k) == TESSERA_OK);
+		    &root, real, 2, &k, NULL, NULL) == TESSERA_OK);
 		e[0].range = 0;
 		memcpy(e[0].chunk, real[1].chunk, 32);
-		CHECK(tessera_inode_set_encode(9, 2, e, 1, sb, sizeof(sb), &n) ==
+		CHECK(tessera_inode_set_encode(9, 2, e, 1, NULL, 0, sb, sizeof(sb), &n) ==
 		    TESSERA_OK);
 		put(&a.w.src, &a.w.g, &a.w.d, sb, n, a.set);
 		memset(&c, 0, sizeof(c));
@@ -915,7 +960,7 @@ test_walk_refusals(uint32_t suite)
 		    &n) == TESSERA_OK);
 		e[0].range = 0;
 		put(&a.w.src, &a.w.g, &a.w.d, buf, n, e[0].chunk);
-		CHECK(tessera_inode_set_encode(9, 2, e, 1, sb, sizeof(sb),
+		CHECK(tessera_inode_set_encode(9, 2, e, 1, NULL, 0, sb, sizeof(sb),
 		    &n) == TESSERA_OK);
 		put(&a.w.src, &a.w.g, &a.w.d, sb, n, a.set);
 		memset(&c, 0, sizeof(c));
@@ -927,7 +972,7 @@ test_walk_refusals(uint32_t suite)
 			CHECK(tessera_inode_chunk_encode(0, r, 2, buf,
 			    sizeof(buf), &n) == TESSERA_OK);
 			put(&a.w.src, &a.w.g, &a.w.d, buf, n, e[0].chunk);
-			CHECK(tessera_inode_set_encode(9, 2, e, 1, sb,
+			CHECK(tessera_inode_set_encode(9, 2, e, 1, NULL, 0, sb,
 			    sizeof(sb), &n) == TESSERA_OK);
 			put(&a.w.src, &a.w.g, &a.w.d, sb, n, a.set);
 			memset(&c, 0, sizeof(c));
@@ -952,7 +997,7 @@ test_walk_refusals(uint32_t suite)
 			    &n) == TESSERA_OK);
 			e[0].range = 0;
 			put(&a.w.src, &a.w.g, &a.w.d, buf, n, e[0].chunk);
-			CHECK(tessera_inode_set_encode(9, 2, e, 1, sb, sizeof(sb),
+			CHECK(tessera_inode_set_encode(9, 2, e, 1, NULL, 0, sb, sizeof(sb),
 			    &n) == TESSERA_OK);
 			put(&a.w.src, &a.w.g, &a.w.d, sb, n, a.set);
 			tessera_ss_walk_note_t nt;
@@ -1016,6 +1061,10 @@ vs_name(const vspec_t *sp, int k, char buf[8])
 	snprintf(buf, 8, "n%d", k);
 	return (buf);
 }
+
+/* The boundaries the next mkversion writes into its set. */
+static const uint64_t *mk_bounds;
+static uint32_t mk_nb;
 
 /* Build a version from `spec` (ascending inodes) in world w. */
 static void
@@ -1105,8 +1154,8 @@ mkversion(world_t *w, const vspec_t *spec, uint32_t n, uint64_t root,
 		ne++;
 		i = j;
 	}
-	CHECK(tessera_inode_set_encode(9, root, e, ne, sb, sizeof(sb), &len) ==
-	    TESSERA_OK);
+	CHECK(tessera_inode_set_encode(9, root, e, ne, mk_bounds, mk_nb, sb,
+	    sizeof(sb), &len) == TESSERA_OK);
 	put(&w->src, &w->g, &w->d, sb, len, set_id);
 }
 
@@ -1179,6 +1228,26 @@ test_version(uint32_t suite)
 		vspec_t sp[] = { { 2, D, { 300, 555 }, 0 }, { 300, F, { 0 }, 0 } };
 		mkversion(&w, sp, 2, 2, set);
 		CHECK(vload(&w, set, &v) == TESSERA_ENOENT);
+		/* PD-M1: 555 is another folder's root, moved in here: a
+		 * boundary, left out; still dangling when it is not one. */
+		static const uint64_t b555[] = { 555 }, b556[] = { 556 };
+		mk_bounds = b555;
+		mk_nb = 1;
+		mkversion(&w, sp, 2, 2, set);
+		CHECK(vload(&w, set, &v) == TESSERA_OK);
+		CHECK(v.bounded == 1 && v.nbounds == 1 && v.nlink[0] == 2 &&
+		    v.nlink[1] == 1);
+		tessera_version_free(&v);
+		mk_bounds = b556;
+		mkversion(&w, sp, 2, 2, set);
+		CHECK(vload(&w, set, &v) == TESSERA_ENOENT);
+		/* A boundary that is also in the set. */
+		static const uint64_t b300[] = { 300 };
+		mk_bounds = b300;
+		mkversion(&w, sp, 2, 2, set);
+		CHECK(vload(&w, set, &v) == TESSERA_EINVAL);
+		mk_bounds = NULL;
+		mk_nb = 0;
 	}
 	{
 		/* A directory with two parents. */
@@ -1470,6 +1539,32 @@ test_restore(uint32_t suite)
 		CHECK(rload(&w, set, &v) == TESSERA_ECORRUPT);
 		/* Two directories sharing one manifest is no kind error: it is
 		 * caught as two parents of what they hold. */
+	}
+	{
+		/* PD-M1: a boundary's entry is not restored. */
+		static const uint64_t b555[] = { 555 };
+		vspec_t sp[] = { { 2, D, { 300, 555 }, 0, { 0 }, 0 },
+		    { 300, F, { 0 }, 0, { 0 }, 0 } };
+		mk_bounds = b555;
+		mk_nb = 1;
+		mkversion(&w, sp, 2, 2, set);
+		mk_bounds = NULL;
+		mk_nb = 0;
+		CHECK(rload(&w, set, &v) == TESSERA_OK);
+		CHECK(tessera_version_count(&v) == 1);
+		r = (tessera_version_restore_t){ &rc_walk, &v, &pol, 77, 1000,
+		    1u << 24, st_store, &w.src };
+		CHECK(tessera_version_restore_record(&r, 0, &out) == TESSERA_OK);
+		CHECK(out.inode_no == 77 && out.nlink == 2);
+		CHECK((p = ropen(&w, out.manifest_hash, pt, sizeof(pt))) != NULL);
+		if (p != NULL) {
+			CHECK(tessera_manifest_dirent_at(p, 0, &ino, &nm, &nl) ==
+			    TESSERA_OK && ino == 1000);
+			CHECK(tessera_manifest_dirent_at(p, 1, &ino, &nm, &nl) ==
+			    TESSERA_ENOENT);
+			tessera_manifest_parser_free(p);
+		}
+		tessera_version_free(&v);
 	}
 	store_free(&rc_ctx.seen);
 	store_free(&w.src);
