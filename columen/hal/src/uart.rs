@@ -17,6 +17,11 @@ pub trait Ports {
     fn read(&mut self, port: u16) -> u8;
     /// Write a byte to a port.
     fn write(&mut self, port: u16, byte: u8);
+    /// How many looks a line waits for its turn: [`TURN_LOOKS`],
+    /// except where a look is not a processor's (threads of a host,
+    /// which the host may leave unscheduled for longer than any
+    /// number of looks).
+    const TURN_LOOKS: u32 = TURN_LOOKS;
 }
 
 /// The first serial port of a PC.
@@ -44,8 +49,6 @@ pub struct Serial<P: Ports> {
     /// ([`Serial::in_turn`]); without one every byte goes out as it
     /// comes.
     turn: Option<(&'static Stopping, u32)>,
-    /// How many looks a line waits for its turn.
-    looks: u32,
     /// The line so far, where lines go out whole.
     line: [u8; LINE],
     used: usize,
@@ -83,7 +86,6 @@ impl<P: Ports> Serial<P> {
             base,
             dropped: 0,
             turn: None,
-            looks: TURN_LOOKS,
             line: [0; LINE],
             used: 0,
         }
@@ -97,7 +99,6 @@ impl<P: Ports> Serial<P> {
             base,
             dropped: 0,
             turn: None,
-            looks: TURN_LOOKS,
             line: [0; LINE],
             used: 0,
         }
@@ -112,16 +113,7 @@ impl<P: Ports> Serial<P> {
     /// waited for with it: where a core has the kernel's lock and
     /// the turn, it took the lock first.
     pub fn in_turn(&mut self, turn: &'static Stopping, core: u32) {
-        self.in_turn_for(turn, core, TURN_LOOKS);
-    }
-
-    /// As [`Serial::in_turn`], with another bound than
-    /// [`TURN_LOOKS`] on the wait for a turn: for where a look is not
-    /// a processor's (threads of a host, which the host may leave
-    /// unscheduled for longer than any number of looks).
-    pub fn in_turn_for(&mut self, turn: &'static Stopping, core: u32, looks: u32) {
         self.turn = Some((turn, core));
-        self.looks = looks;
     }
 
     /// From now on every byte goes out as it comes, and what was
@@ -137,13 +129,12 @@ impl<P: Ports> Serial<P> {
         if self.used == 0 {
             return;
         }
-        let most = self.looks;
         let had = self.turn.map(|(turn, core)| {
             let mut looks = 0u32;
             turn.speak(core, || {
                 core::hint::spin_loop();
                 looks = looks.saturating_add(1);
-                looks < most
+                looks < P::TURN_LOOKS
             })
         });
         let line = self.line;
@@ -516,6 +507,9 @@ mod tests {
         use std::sync::{Arc, Mutex};
         struct Shared(Arc<Mutex<Vec<u8>>>);
         impl Ports for Shared {
+            // The holder of the turn is a thread the host may leave
+            // unscheduled: no bound here.
+            const TURN_LOOKS: u32 = u32::MAX;
             fn read(&mut self, _: u16) -> u8 {
                 READY
             }
@@ -531,9 +525,7 @@ mod tests {
                 let out = out.clone();
                 scope.spawn(move || {
                     let mut s = Serial::resume(Shared(out), COM1);
-                    // The holder of the turn is a thread the host may
-                    // leave unscheduled: no bound here.
-                    s.in_turn_for(turn, core, u32::MAX);
+                    s.in_turn(turn, core);
                     for n in 0..200u64 {
                         s.text("core ");
                         s.decimal(u64::from(core));
