@@ -16,6 +16,21 @@ pub fn system_default(scheme: &str) -> Option<&'static str> {
     atrium_links::WEB.contains(&scheme).then_some(crate::opens::NAVIGATOR)
 }
 
+/// Schemes in Atrium's own app namespace (`org.atrium.passwords`) belong
+/// to that one app: only the app whose id is the scheme, installed by the
+/// system, takes them, so no other app is ever offered for them (a look-
+/// alike "Passwords" can't be picked; passwords.md §12.3).
+pub const RESERVED_PREFIX: &str = "org.atrium.";
+
+/// Whether `app_id` (installed by the system or not) may take links of
+/// `scheme`, beyond declaring it.
+pub fn may_take_scheme(scheme: &str, app_id: &str, by_system: bool) -> bool {
+    if scheme.get(..RESERVED_PREFIX.len()).is_some_and(|p| p.eq_ignore_ascii_case(RESERVED_PREFIX)) {
+        return by_system && app_id == scheme;
+    }
+    true
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkDefaults {
     /// Scheme -> app id: what the person chose.
@@ -85,6 +100,17 @@ pub fn resolve_link_app(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn atrium_schemes_belong_to_their_system_app() {
+        use super::may_take_scheme;
+        assert!(may_take_scheme("org.atrium.passwords", "org.atrium.passwords", true));
+        assert!(!may_take_scheme("org.atrium.passwords", "org.atrium.passwords", false), "not installed by the system");
+        assert!(!may_take_scheme("org.atrium.passwords", "org.evil.passwords", true), "a second declarer");
+        assert!(!may_take_scheme("ORG.ATRIUM.passwords", "org.evil.passwords", true));
+        assert!(!may_take_scheme("org.atrium.passwordsx", "org.atrium.passwords", true));
+        assert!(may_take_scheme("mailto", "org.example.mail", false));
+    }
+
     use super::*;
     use crate::opens::NAVIGATOR;
 

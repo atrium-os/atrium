@@ -2143,6 +2143,10 @@ pub fn apps_taking_link(scheme: &str) -> Vec<(String, String)> {
         if atrium_links::WEB.contains(&scheme) && m.capabilities.navigator_broker != Some(true) {
             continue;
         }
+        // An org.atrium.* scheme is its own system app's only.
+        if !portcullis_policy::links::may_take_scheme(scheme, &m.app.id, installed_by_system(&m.app.id)) {
+            continue;
+        }
         out.push((m.app.id.clone(), if m.app.name.is_empty() { m.app.id.clone() } else { m.app.name.clone() }));
     }
     out.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()).then(a.0.cmp(&b.0)));

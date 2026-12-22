@@ -451,8 +451,14 @@ Review: docs/reviews/2026-12-22-passwords-p3-review.md (no High).
   link, which spends the press. Two Cancels in a row pause those asks in
   that tab for 10 minutes (PW3c-L2). The value never reaches the Terminal
   or the workspace.
-- Open: an app that declares the same scheme is offered beside Passwords
-  in Monstrator's sheet (the person's choice of default, as for any
-  scheme); a link names an item id, which is no secret. Pergola has no
-  window raise: an open Passwords window is not brought to the front.
+- **PW3d-M1 (recheck), the scheme is Passwords' own.** An `org.atrium.*`
+  scheme is taken only by the app whose id it is, installed by the system
+  (`portcullis_policy::links::may_take_scheme`, applied in portcullisd's
+  `apps_taking_link`), so a second declarer is never offered and a look-
+  alike "Passwords" can't be picked to draw a fake sheet.
+- Open: any app with `open-uri` can open Passwords on an item (the item is
+  never shown; Monstrator's per-asker rate, ten a minute, bounds it; the
+  two-Cancels pause is the Terminal's only, since a delivered link doesn't
+  say who asked). Pergola has no window raise: an open Passwords window is
+  not brought to the front.
 
