@@ -50,3 +50,39 @@ JSON.
 **PW3c-L2. show and copy say "not yet".** Gap (3) is fine until P3d.
 When P3d opens the window, use the two-Cancels pause from the plan
 review, so a script can't keep raising Passwords.
+
+## Recheck of `a116ad67e` (fixes and P3d)
+
+The script test passes 21/21 and arca-passwords passes 3 + 9.
+
+- **M1 is fixed, and goes further than I asked.** Each frame is bound to
+  the pgrp recorded at request time and to a quiet pty. The first frame
+  carries no data, and data comes only in answer to `more <token>`, so a
+  passive reader (`read -s`, or a password prompt), even in the same
+  group, gets nothing. Check 21 tests the kill-and-read case against the
+  Terminal's rule, and a model that sends data in the first frame fails
+  it. Leaving out the start time is fine with this design.
+- **L1 is fixed**: exit 100 with a stderr line, and `"truncated": true`.
+- **P3d with L2 is fine.** Passwords selects the item without showing it,
+  and two Cancels pause asks in that tab for 10 minutes.
+
+New, Medium:
+
+**PW3d-M1. Another app can answer `org.atrium.passwords:`.** You named
+this gap. It is a phishing route. When a second app declares the scheme,
+Monstrator offers it in the sheet. A fake "Passwords" that the person
+picks there gets the item id, and more importantly it can draw a fake
+"verify it's you" sheet right where the person expects arcad's real one,
+and collect the login password. Fix: reserve the `org.atrium.` link
+schemes (and app ids) for system-granted handlers. Monstrator offers a
+handler for a reserved scheme only if `installed_by_system` holds for
+it, with no chooser. Alternatively, the Terminal opens Passwords by app
+id through portcullisd's launch path, without a scheme lookup. Test that
+a second app declaring the scheme is never offered.
+
+Low: **PW3d-L1.** Any app with `open-uri` can open
+`org.atrium.passwords:item/<id>` too. That only raises Passwords with the
+item selected, never shown, so it is harmless, but the two-Cancels pause
+should count those asks as well, per caller. Not being able to raise the
+window is fine for now. Note it on the Pergola row along with the
+secret-text node.
