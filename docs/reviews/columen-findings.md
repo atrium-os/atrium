@@ -3598,6 +3598,19 @@ Review of 2de36fe (no High). Asked for and built:
   entry in a record: the groups a call changed are a bit each beside
   the record, and the hardware is told where each stands when the
   record is posted; (3) `Attach` waits for the IOMMU as `Detach` does.
+  - **C-H5-11 (Medium, mine, found while writing, closed in the same
+    change):** a group's entry in the device table holds the address
+    of its domain's top table, so a top table taken out or put in
+    under an attached device has to be told to the IOMMU like an
+    attachment. The first version told it only of `Attach` and
+    `Detach`: a unit would have gone on walking from a table that was
+    cut loose (held by its record, so no memory was reused, but the
+    device would have got through a domain the kernel thought empty,
+    and a new top table would never have been walked). Now
+    `Hardware::device_set` carries the top table, the kernel marks
+    the domain's groups when the top table changes, the model names
+    the devices, and the lockstep mock asserts at every device touch
+    that the table it was told is the domain's.
   - **C-H5-8 (Medium, mine, open):** the hardware layer's
     `device_set` writes no device table entry yet and the kernel
     boots with no groups: on a machine every device is still blocked,

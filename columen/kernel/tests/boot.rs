@@ -2560,7 +2560,7 @@ mod first_cell {
         fn forget_space<M: Mem>(&mut self, _: &M, _: u32, _: Header) {}
         fn device_forget<M: Mem>(&mut self, _: &M, _: Header, _: u64, _: u8) {}
         fn device_forget_domain<M: Mem>(&mut self, _: &M, _: Header) {}
-        fn device_set<M: Mem>(&mut self, _: &M, _: u16, _: Option<Header>) {}
+        fn device_set<M: Mem>(&mut self, _: &M, _: u16, _: Option<(Header, Header)>) {}
         fn device_wait(&mut self, _: u64) {}
         fn load_root<M: Mem>(&mut self, mem: &M, core: u32, root: Option<Header>) {
             self.roots
@@ -3656,6 +3656,64 @@ mod first_cell {
         );
         let found = w.mapped(at).unwrap();
         assert!(found.run && found.user && !found.write);
+    }
+
+    /// A program reaches the calls about devices: a DMA domain is made
+    /// by the IommuControl capability, and a machine whose kernel was
+    /// given no groups has no device to issue, whatever number is
+    /// asked for. The device named to `Attach` and `Detach` is read
+    /// from the first word as a slot.
+    #[test]
+    fn a_program_reaches_the_calls_about_devices() {
+        let mut w = runs();
+        let untyped = w.cell.from;
+        let iommu = w.b.told.controls[1];
+        let [domain, device] = w.free(2)[..] else {
+            panic!()
+        };
+        assert_eq!(
+            w.call(
+                iommu,
+                Method::IommuControlMakeDomain,
+                &[root(untyped), root(domain)]
+            ),
+            0
+        );
+        for group in [0, 1, 255, 1 << 16, u64::MAX] {
+            assert_eq!(
+                w.call(
+                    iommu,
+                    Method::IommuControlIssueDevice,
+                    &[group, root(device)]
+                ),
+                error(Error::BadArgument),
+                "group {group}"
+            );
+        }
+        // One word too few, and a slot with nothing in it.
+        assert_eq!(
+            w.call(iommu, Method::IommuControlIssueDevice, &[0]),
+            error(Error::BadArgument)
+        );
+        for method in [Method::DmaDomainAttach, Method::DmaDomainDetach] {
+            assert_eq!(
+                w.call(domain, method, &[root(device)]),
+                error(Error::EmptySlot),
+                "{method:?}"
+            );
+            assert_eq!(
+                w.call(domain, method, &[root(iommu)]),
+                error(Error::WrongKind),
+                "{method:?}"
+            );
+            assert_eq!(w.call(domain, method, &[]), error(Error::BadArgument));
+            // Made on something that is no domain.
+            assert_eq!(
+                w.call(iommu, method, &[root(device)]),
+                error(Error::BadMethod),
+                "{method:?}"
+            );
+        }
     }
 
     /// The slot a CNode's method changes is in the CNode the call is

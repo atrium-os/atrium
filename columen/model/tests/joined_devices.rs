@@ -366,6 +366,58 @@ fn explore(rules: JoinRules, depth: usize) -> Seen {
     seen
 }
 
+/// What the IOMMU read of a device's entry leads to the domain's top
+/// table. A call that changes that table under an attached device
+/// waits for the IOMMU, also one that only puts a table in; with no
+/// device attached the same call waits for nothing.
+#[test]
+fn a_top_table_put_in_under_a_device_waits_for_the_iommu() {
+    let settle = |m: &mut J| {
+        assert_eq!(
+            m.step(JoinStep::Serve { core: 1 }),
+            Ok(JoinOutcome::Stepped)
+        );
+        assert_eq!(m.step(JoinStep::IommuServe), Ok(JoinOutcome::Stepped));
+        assert_eq!(m.step(JoinStep::Resume { core: 0 }), Ok(JoinOutcome::Done));
+    };
+    let put_in = Call::MapTable {
+        table: root(TABLE),
+        space: root(DOMAIN),
+    };
+    let make = Call::Retype {
+        untyped: S::BOOT_UNTYPED_SLOT,
+        kind: Kind::PageTable,
+        size_bits: 0,
+        dst: root(TABLE),
+    };
+    for attached in [true, false] {
+        let mut s = world();
+        if !attached {
+            s.detach_from(root(DOMAIN), root(FIRST)).unwrap();
+        }
+        let mut m = J::new(s, JoinRules::SPEC);
+        let first = id(&m, FIRST);
+        assert_eq!(
+            m.step(TOUCH).is_ok_and(|o| o == JoinOutcome::Loaded),
+            attached
+        );
+        assert_eq!(call(&mut m, 0, delete(TABLE)), JoinOutcome::Waiting);
+        // The device may still get through by what the IOMMU read.
+        assert_eq!(m.device_remembers(first).is_some(), attached);
+        settle(&mut m);
+        assert_eq!(m.device_remembers(first), None);
+        assert_eq!(call(&mut m, 0, make), JoinOutcome::Done);
+        let outcome = call(&mut m, 0, put_in);
+        if attached {
+            assert_eq!(outcome, JoinOutcome::Waiting);
+            settle(&mut m);
+        } else {
+            assert_eq!(outcome, JoinOutcome::Done);
+        }
+        m.check().unwrap();
+    }
+}
+
 /// Every interleaving of that many steps keeps every invariant: the
 /// IOMMU remembers no domain for a device that a returned call took
 /// from it, holds nothing of a domain no device is attached to, and

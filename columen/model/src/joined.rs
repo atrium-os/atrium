@@ -2157,6 +2157,15 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                     .filter(|_| before.kind == Some(Kind::Device));
                 let is = now.attached.filter(|_| now.kind == Some(Kind::Device));
                 if was == is {
+                    // The device stays where it is and its domain's
+                    // top table is another, or none: what the IOMMU
+                    // read of the device's entry leads to the old one.
+                    let moved = is
+                        .is_some_and(|(domain, _)| caps.table_of(domain) != after.table_of(domain));
+                    if moved {
+                        *named = true;
+                        device = true;
+                    }
                     continue;
                 }
                 let Some((domain, born)) = was else {

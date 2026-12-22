@@ -195,6 +195,24 @@ impl<M: Mem> Kernel<M> {
         Ok(())
     }
 
+    /// The top table of an address space or DMA domain is another, or
+    /// none: for a domain, the IOMMU is told where each group attached
+    /// to it stands now. One look at each group.
+    pub(crate) fn top_changed(&mut self, d: Header) -> Result<(), Fault> {
+        if d.devices(&self.mem)? == 0 {
+            return Ok(());
+        }
+        let count = self.groups.map_or(0, |g| g.count);
+        for n in 0..count {
+            if let Some(v) = self.group(n)? {
+                if v.attached(&self.mem, self.keys)? == Some(d) {
+                    self.change(v)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The Device object of group `n`, while there is one.
     ///
     /// # Errors
