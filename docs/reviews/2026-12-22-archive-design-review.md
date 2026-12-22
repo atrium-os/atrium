@@ -234,3 +234,49 @@ shape drops the fd and keeps the pick open.
 The manifest is right: no system-only or restricted keys, `network =
 "none"`, the `archive` decoder, and the picker embed. The test for no
 warnings is good.
+
+## A2 recheck, NewFolder and A3 packing (`02c46a6a1`)
+
+A2-M1 is fixed as suggested. limend accepts one NewFolder fd per embed,
+and only after the parent's `Open(NewFolder)`. It must be an empty
+`O_RDONLY` directory, checked with a separate descriptor, then narrowed,
+and a directory sent with a File message is still `BAD_FD`. Scrinium
+makes the folder numbered, never through a link, refuses `..`/hidden/`/`
+names, and removes it with rmdir if it is refused. The mutants are
+caught. A2-L2 to L4 are fixed, and L1 is moot. Suites pass: atrium-archive
+(incl. pack), limen 45+37+2, scrinium 60+1+3+3.
+
+**Your questions.**
+- *Are the rights too wide?* `LINKAT_SOURCE/TARGET` stay: the publish
+  step needs them, and with a capability dirfd both ends are beneath it.
+  **A3-L1: drop `CAP_FCHMOD`.** Files under the fd inherit its rights,
+  so a taken-over Archive could `fchmod` a file it made to `04755`. An
+  owner may set setuid on their own file, giving a setuid-to-Archive's-uid
+  binary in the person's folder. Archive doesn't need fchmod: create the
+  part file with its final mode (`0644`/`0755`, under umask) in the
+  `openat`. It is a hidden name until it is linked, so `0600` first
+  buys nothing. Also check that the person's home and Tessera volumes
+  are mounted `nosuid`, which settles this whatever the rights are.
+  Everything else (`FTRUNCATE`, `FSYNC`, `FUTIMES`, `UNLINKAT`,
+  `RENAMEAT`, `MKDIRAT`) is what the writer uses.
+- *Is Capsicum as good as O_RESOLVE_BENEATH?* Yes, on FreeBSD. A lookup
+  relative to a rights-limited dirfd is "strictly relative" even when
+  the process is *not* in capability mode. Absolute paths, a `..` that
+  climbs above the fd, and symlinks that lead out all fail with
+  `ENOTCAPABLE`. Since the Linux host test can't show this, **A3-L2:**
+  add a FreeBSD-only test (cfg'd, run in the cross-built limen suite on
+  the VM) that narrows a new folder and asserts that `openat(fd,
+  "../x")`, `openat(fd, "/etc/passwd")`, and a link `in -> ..` followed
+  by `in/x` each fail with `ENOTCAPABLE`, and that `openat(fd, "a/b")`
+  works.
+
+**A3 packing** is fine. Inputs are picked read-only fds or stick
+folders walked with `statat(NOFOLLOW)` and `O_NOFOLLOW|O_NONBLOCK`
+followed by a regular-file `fstat`. `pread` runs from 0 under an `Exact`
+size, so a file that shrinks fails loudly instead of padding. Modes
+are masked to `0o777` in both the tar and zip writers, and links and
+devices are skipped by name. Dropping `.tar.zst` because ruzstd's
+encoder panics on a write error is the right call, so record it in §3's
+table. **A3-L3:** `MAX_ITEMS` is checked per directory listing, so make
+sure `tick()` enforces the 1M total across the walk, as §5 says, and
+add a test with two folders whose sum crosses the cap.
