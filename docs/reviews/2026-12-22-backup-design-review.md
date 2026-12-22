@@ -668,3 +668,22 @@ which can stall a small guest. Build and put the records in batches
 built before the puts), and cap total restore memory with a sysctl that
 refuses with ENOMEM up front, not mid-way. RS-L1's transaction then has
 to span the batches, or the undo list has to.
+
+## BK_RESTORE recheck (`76d4a163d`)
+
+RS-L1 is fixed. The folder's record goes last, failed puts are deleted
+under the gate, and the fault-point test covers it, including after a
+remount. For RS-L2 your pushback is right. Batching puts before the
+single gated commit would let an intervening commit make unnamed
+records durable, and that is worse than the up-front 256 MiB refusal.
+Keep the refusal.
+
+**RS-L3. Drop `CAP_LOOKUP` from the accepted rights.** A dup with
+`LOOKUP|FSTAT` can't `openat` (ENOTCAPABLE, as your check shows), but it
+can `fstatat(dup, "name")` and `faccessat`. That tells horreumd which
+names exist in the restored folder, along with their sizes, modes and
+times, unless the service EBADF rule also covers lookups. The kernel
+uses the vnode directly, so the restore doesn't need `LOOKUP`. Accept
+`FSTAT` alone (or `FSTAT|IOCTL`), and add `fstatat(dup, <a restored
+name>)` to the VM check, expecting ENOTCAPABLE. Nothing else is open in
+B1 apart from the VM run.
