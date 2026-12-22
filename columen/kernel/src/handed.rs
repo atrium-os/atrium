@@ -25,8 +25,9 @@ pub const MOST_RANGES: usize = 96;
 /// The most functions listed: every one that is in a group, and every
 /// IOMMU's own.
 pub const MOST_LISTED: usize = pci::MOST_FUNCTIONS + columen_hal::acpi::MAX_IOMMUS;
-/// The largest piece configuration space is cut into: a bus.
-const MOST_PIECE_BITS: u8 = 20;
+/// The largest piece configuration space is cut into: a segment's
+/// whole space, 256 buses of a megabyte each.
+const MOST_PIECE_BITS: u8 = 28;
 
 /// What a range is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

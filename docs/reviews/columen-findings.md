@@ -3629,7 +3629,13 @@ Review of 2de36fe (no High). Asked for and built:
     (C-H5-14, open, mine).
   - **The review of 8e6e4f6 (read, not probed under KVM).** Two points
     were raised as High from AMD's rules; both hold in the code as it
-    was, and each now has a planted fault that a test finds.
+    was, and each now has a planted fault that a test finds. The
+    reviewer read the code at 81ffda4 and withdrew both as findings;
+    the tests and planted faults stay. It accepted a function kept
+    for every unit of its segment on one condition, which is a rule
+    now: every invalidation goes to every unit (`command_all`), and
+    no path that tells one unit alone may be added without looking
+    at this again.
     - **C-H5-15 (interrupts; holds as built, the machine evidence is
       owed):** an entry with its interrupt-table bit clear lets a
       device's interrupt requests through unchanged, so a hostile
@@ -3679,6 +3685,30 @@ Review of 2de36fe (no High). Asked for and built:
       IOMMU answered", is found by the boot test only (`device-attach`
       never returns): the kernel crate's host tests have no world
       with a group (Low, open, mine: C-H5-18).
+  - **C-H5-14 (mine, built, not yet reviewed, not yet run under
+    KVM):** device memory handed to the root task and a device doing
+    transfers through a domain (hal spec §5e, "Device memory for the
+    root task", "A device does transfers"). What the first run found:
+    QEMU's unit translates nothing for QEMU's own devices by default
+    (quirk Q-33), so every earlier run with `-device amd-iommu` showed
+    commands and waits and no translation; the test's first transfer
+    failed until the emulator was told. Changed with it: the kernel
+    proper's `owned` list no longer holds configuration space, only
+    the IOMMU functions' pages of it (the rest is the root task's, as
+    H5-8 has it). Two planted faults seen through the device (in the
+    cloud's emulator, whose unit keeps translations it has walked):
+    `device_set` without its last "forget everything of this number"
+    and the device's copy arrives after `Detach` (the test stops at
+    its step 31); `device_forget` sending nothing and the copy arrives
+    after `Frame.Unmap` is back (step 25). A skipped "read this entry
+    again" is not seen there: that emulator reads the entry at every
+    walk. Open here: no interrupt from the device is tried
+    (the entry refuses them; with `intremap=on` under KVM an MSI must
+    not arrive); the root task can write any function's base address
+    registers and so move a device's registers over another range
+    after boot (the kernel's own registers are protected by the
+    IOMMU functions' pages being kept and by nothing else: to look
+    at with H5-14).
   - **C-H5-9 (Low, mine, open):** `Attach` does not yet refuse a
     group with a unity range or read the group's path again (H5-14):
     both need the groups kept after boot, which comes with C-H5-8.
