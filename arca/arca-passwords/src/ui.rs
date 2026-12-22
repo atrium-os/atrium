@@ -56,6 +56,8 @@ pub enum Action {
     Save,
     Cancel,
     ToggleStrong,
+    /// What a Copy came to (done in the press itself).
+    Copied(Result<(), String>),
 }
 
 /// What the binary asks arcad.
@@ -77,6 +79,29 @@ pub struct Editing {
     pub strong: bool,
 }
 
+/// Copy bytes to the clipboard as a sensitive entry (Tabula clears it
+/// after 60 s and keeps it from history); called inside the press.
+pub type Copier = Arc<dyn Fn(&[u8]) -> Result<(), String> + Send + Sync>;
+
+/// Copy the shown password, inside the press or key that asked: only a
+/// password already shown (after Sigillum's sheet) is copied.
+fn copy(secret: &Arc<Mutex<Option<OnScreen>>>, copier: &Copier, send: &Arc<dyn Fn(Action) + Send + Sync>) {
+    let got = match secret.lock().ok().as_deref().and_then(Option::as_ref) {
+        Some(OnScreen::Text(t)) => copier(t.as_bytes()),
+        Some(OnScreen::Unshowable) => Err("it isn't text".into()),
+        None => Err("show it first".into()),
+    };
+    send(Action::Copied(got));
+}
+
+/// A shown password as the window draws it.
+pub enum OnScreen {
+    Text(zeroize::Zeroizing<String>),
+    /// Not UTF-8: drawn as words, never as replacement characters that
+    /// could pass for the password.
+    Unshowable,
+}
+
 /// What the window draws (no password in here: see [`PasswordsView::secret`]).
 #[derive(Clone, Default)]
 pub struct Shown2 {
@@ -96,7 +121,11 @@ pub struct Shown2 {
 pub struct PasswordsView {
     pub shown: Mutable<Shown2>,
     /// The shown password's characters for this frame only, or nothing.
-    pub secret: Rc<std::cell::RefCell<Option<Secret>>>,
+    /// Made once when a password is shown and dropped (zeroed) when it
+    /// goes; each render copies it into its text node (§11).
+    pub secret: Arc<Mutex<Option<OnScreen>>>,
+    /// Puts bytes on the clipboard as a sensitive entry, inside a press.
+    pub copier: Copier,
     pub size: Mutable<(f32, f32)>,
     pub tab: Mutable<usize>,
     pub search: Mutable<TextEdit>,
@@ -122,10 +151,11 @@ fn palette_entries() -> Vec<PaletteEntry<Action>> {
 }
 
 impl PasswordsView {
-    pub fn new(size: (f32, f32), dirty: Arc<AtomicBool>) -> PasswordsView {
+    pub fn new(size: (f32, f32), dirty: Arc<AtomicBool>, copier: Copier) -> PasswordsView {
         PasswordsView {
             shown: Mutable::with_dirty(Shown2 { note: "Reading…".into(), ..Shown2::default() }, dirty.clone()),
-            secret: Rc::new(std::cell::RefCell::new(None)),
+            secret: Arc::new(Mutex::new(None)),
+            copier,
             size: Mutable::with_dirty(size, dirty.clone()),
             tab: Mutable::with_dirty(0, dirty.clone()),
             search: Mutable::with_dirty(TextEdit::new(""), dirty.clone()),
@@ -176,6 +206,10 @@ impl PasswordsView {
         let primary = (m.ctrl || m.meta) && !m.alt;
         let plain = !m.ctrl && !m.meta && !m.alt;
         let editing = self.shown.get_cloned().editing.is_some();
+        if primary && matches!(key, Key::Char) && chars.eq_ignore_ascii_case("c") && self.shown.get_cloned().showing {
+            copy(&self.secret, &self.copier, &send);
+            return true;
+        }
         let a = match key {
             Key::Escape if editing => Action::Cancel,
             Key::Escape => Action::Hide,
@@ -280,7 +314,11 @@ impl View for PasswordsView {
                 text(ctx, 30_100, "Password", type_size::SM, Weight::Medium, true, dx, dy + 10.0, 110.0);
                 // The password is in this frame's text only while shown;
                 // otherwise eight dots, never its length.
-                let shown: String = self.secret.borrow().as_ref().map(|v| String::from_utf8_lossy(v.as_ref()).into_owned()).unwrap_or_else(|| "••••••••".into());
+                let shown: String = match self.secret.lock().ok().as_deref().and_then(Option::as_ref) {
+                    Some(OnScreen::Text(t)) => t.as_str().to_owned(),
+                    Some(OnScreen::Unshowable) => "Can't be shown here".into(),
+                    None => "••••••••".into(),
+                };
                 text(ctx, 30_101, &shown, type_size::MD, Weight::Regular, false, dx + 120.0, dy + 10.0, dw - 220.0);
                 let sh = send.clone();
                 let (label, a) = if s.showing { ("Hide", Action::Hide) } else { ("Show", Action::Show) };
@@ -306,18 +344,21 @@ impl View for PasswordsView {
             }
         }
 
-        let qa = QuickAccessBar::new();
         let pal = self.palette.clone();
         let (st, sn) = (send.clone(), send.clone());
-        let _ = qa;
         HeaderBar::new(w)
             .app_mark(AppMark::new(phosphor::PASSWORD, "Passwords"))
             .capsule_tabs(self.tab.clone(), vec![CapsuleTab::new("Sign-ins").icon(phosphor::KEY), CapsuleTab::new("Passkeys").icon(phosphor::PASSWORD), CapsuleTab::new("Recently Deleted").icon(phosphor::TRASH)])
             .on_tab_change(move |i| st(Action::Tab(i)))
-            .quick_access(QuickAccessBar::new().action(QuickAction::new("Show", phosphor::EYE, "Show the password", {
-                let s2 = send.clone();
-                move || s2(Action::Show)
-            }).enabled(s.can_show && !s.showing)))
+            .quick_access(QuickAccessBar::new()
+                .action(QuickAction::new("Show", phosphor::EYE, "Show the password", {
+                    let s2 = send.clone();
+                    move || s2(Action::Show)
+                }).enabled(s.can_show && !s.showing))
+                .action(QuickAction::new("Copy", phosphor::COPY, "Copy the shown password  Ctrl+C (cleared in 60 s)", {
+                    let (c_secret, c_copier, c_send) = (self.secret.clone(), self.copier.clone(), send.clone());
+                    move || copy(&c_secret, &c_copier, &c_send)
+                }).enabled(s.showing)))
             .primary_cta(PrimaryCta::new("New", Some(phosphor::PLUS), move || sn(Action::New)).tooltip("New sign-in  Ctrl+N").enabled(s.editing.is_none()))
             .on_command_palette(move || pal.open())
             .render(ctx);
@@ -357,11 +398,13 @@ pub struct Run {
     said: String,
     /// Waiting on arcad for this Show (Sigillum's sheet may be up).
     revealing: Option<[u8; 16]>,
+    /// The row whose password `view.secret` holds.
+    on_screen: Option<[u8; 16]>,
 }
 
 impl Run {
     pub fn new(view: PasswordsView) -> Run {
-        Run { view, book: Book::default(), editing: None, note: "Reading…".into(), said: String::new(), revealing: None }
+        Run { view, book: Book::default(), editing: None, note: "Reading…".into(), said: String::new(), revealing: None, on_screen: None }
     }
 
     fn tab(&self) -> Tab {
@@ -480,6 +523,12 @@ impl Run {
                 }
             }
             Action::Cancel => self.editing = None,
+            Action::Copied(got) => {
+                self.said = match got {
+                    Ok(()) => "Copied; the clipboard lets it go in 60 s".into(),
+                    Err(why) => format!("Not copied: {why}"),
+                };
+            }
             Action::Save => {
                 if let Some(e) = self.editing.clone() {
                     let site = self.view.site.get_cloned().text().to_string();
@@ -551,7 +600,14 @@ impl Run {
             detail.push(("Saved".into(), when(p.created)));
         }
         let showing = self.book.shown.as_ref().is_some_and(|s| Some(s.id) == self.book.selected);
-        *self.view.secret.borrow_mut() = self.book.shown.as_ref().filter(|_| showing).and_then(|s| Secret::from_slice(s.value.as_ref()));
+        let want = self.book.shown.as_ref().filter(|_| showing).map(|s| s.id);
+        if want != self.on_screen {
+            *self.view.secret.lock().unwrap_or_else(|p| p.into_inner()) = self.book.shown.as_ref().filter(|_| showing).map(|s| match std::str::from_utf8(s.value.as_ref()) {
+                Ok(t) => OnScreen::Text(zeroize::Zeroizing::new(t.to_owned())),
+                Err(_) => OnScreen::Unshowable,
+            });
+            self.on_screen = want;
+        }
         let n = self.book.entries.len();
         let mut status = match n {
             1 => "1 sign-in".to_string(),

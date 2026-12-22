@@ -91,7 +91,14 @@ fn main() {
         die(format_args!("frescod would not keep the window out of screen pictures: {e}"));
     }
     let dirty = Arc::new(AtomicBool::new(true));
-    let view = PasswordsView::new((window.width as f32, window.height as f32), dirty.clone());
+    let copier: arca_passwords::ui::Copier = Arc::new(|b: &[u8]| {
+        pergola::clipboard::copy_formats(&[("text/plain", b)], true).map_err(|e| match e {
+            pergola::clipboard::Error::NoGesture => "it wasn't asked for with a press".to_string(),
+            pergola::clipboard::Error::Refused { .. } => "the clipboard refused it".to_string(),
+            pergola::clipboard::Error::Unavailable(_) => "the clipboard isn't running".to_string(),
+        })
+    });
+    let view = PasswordsView::new((window.width as f32, window.height as f32), dirty.clone(), copier);
     let mut app = App::new_with_flag(view.clone(), dirty.clone());
     if dark {
         window.follow_appearance(false);

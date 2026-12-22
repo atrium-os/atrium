@@ -99,6 +99,7 @@ fn a_long_list_is_read_in_full() {
 }
 
 struct Rig {
+    copied: Arc<Mutex<Vec<Vec<u8>>>>,
     view: PasswordsView,
     app: App<PasswordsView>,
     run: Run,
@@ -121,7 +122,13 @@ fn entry(id: u8, site: &str, account: &str, flags: u8) -> arca_passwords::Entry 
 impl Rig {
     fn new() -> Rig {
         let dirty = Arc::new(AtomicBool::new(true));
-        let view = PasswordsView::new((900.0, 600.0), dirty.clone());
+        let copied = Arc::new(Mutex::new(Vec::new()));
+        let c = copied.clone();
+        let copier: arca_passwords::ui::Copier = Arc::new(move |b: &[u8]| {
+            c.lock().unwrap().push(b.to_vec());
+            Ok(())
+        });
+        let view = PasswordsView::new((900.0, 600.0), dirty.clone(), copier);
         let app = App::new_with_flag(view.clone(), dirty);
         let mut run = Run::new(view.clone());
         let effects = run.msg(Msg::Listed(Ok((
@@ -132,7 +139,7 @@ impl Rig {
             ],
             false,
         ))));
-        let mut r = Rig { view, app, run, effects };
+        let mut r = Rig { copied, view, app, run, effects };
         r.frame();
         r
     }
@@ -189,7 +196,7 @@ fn a_shown_password_goes_after_30_seconds_on_hide_and_when_hidden() {
     assert!(r.says("pw-ana"));
     r.run.tick(t0 + SHOW_FOR + Duration::from_secs(1));
     r.frame();
-    assert!(!r.says("pw-ana") && r.run.book.shown.is_none() && r.view.secret.borrow().is_none(), "gone after 30 s");
+    assert!(!r.says("pw-ana") && r.run.book.shown.is_none() && r.view.secret.lock().unwrap().is_none(), "gone after 30 s");
 
     for leave in [Action::Hide, Action::Select([2; 16]), Action::Tab(2)] {
         r.act(Action::Tab(0));
@@ -199,7 +206,7 @@ fn a_shown_password_goes_after_30_seconds_on_hide_and_when_hidden() {
         r.frame();
         assert!(r.says("pw-ana"));
         r.act(leave.clone());
-        assert!(!r.says("pw-ana") && r.view.secret.borrow().is_none(), "{leave:?} lets it go");
+        assert!(!r.says("pw-ana") && r.view.secret.lock().unwrap().is_none(), "{leave:?} lets it go");
     }
 
     r.act(Action::Tab(0));
@@ -209,7 +216,17 @@ fn a_shown_password_goes_after_30_seconds_on_hide_and_when_hidden() {
     r.frame();
     r.run.hidden();
     r.frame();
-    assert!(!r.says("pw-ana") && r.view.secret.borrow().is_none(), "the window hidden lets it go");
+    assert!(!r.says("pw-ana") && r.view.secret.lock().unwrap().is_none(), "the window hidden lets it go");
+}
+
+#[test]
+fn a_password_that_isn_t_text_is_not_drawn_as_one() {
+    let mut r = Rig::new();
+    r.act(Action::Select([1; 16]));
+    r.act(Action::Show);
+    r.effects.extend(r.run.msg(Msg::Revealed { id: [1; 16], got: Ok(Secret::from_slice(b"pw\xff\xfe").unwrap()) }));
+    r.frame();
+    assert!(r.says("Can't be shown here") && !r.texts().iter().any(|t| t.contains('\u{fffd}') || t.contains("pw")), "{:?}", r.texts());
 }
 
 #[test]
@@ -253,4 +270,24 @@ fn new_edit_delete_and_put_back_send_what_arcad_needs() {
     assert_eq!(r.effects.len(), before, "Delete does nothing in Recently Deleted");
     r.act(Action::Restore);
     assert_eq!(r.effects.pop(), Some(Effect::Restore([1; 16])));
+}
+
+#[test]
+fn copy_is_only_of_a_shown_password_and_marked_sensitive_by_the_copier() {
+    use pergola::event::{Event, Key, KeyEventKind, Modifiers};
+    let mut r = Rig::new();
+    let ctrl_c = Event::Key { kind: KeyEventKind::Down, key: Key::Char, modifiers: Modifiers { ctrl: true, ..Modifiers::default() }, chars: "c".into() };
+    r.act(Action::Select([1; 16]));
+    assert!(!r.view.key(&ctrl_c), "nothing shown: Ctrl+C isn't Passwords'");
+    assert!(r.copied.lock().unwrap().is_empty());
+    r.act(Action::Show);
+    r.effects.extend(r.run.msg(Msg::Revealed { id: [1; 16], got: Ok(Secret::from_slice(b"pw-ana").unwrap()) }));
+    r.frame();
+    assert!(r.view.key(&ctrl_c));
+    r.frame();
+    assert_eq!(r.copied.lock().unwrap().as_slice(), &[b"pw-ana".to_vec()]);
+    assert!(r.says("Copied"), "{:?}", r.texts());
+    r.act(Action::Hide);
+    assert!(!r.view.key(&ctrl_c), "hidden: nothing to copy");
+    assert_eq!(r.copied.lock().unwrap().len(), 1);
 }

@@ -13,6 +13,7 @@ icon        = "password"
 [capabilities]
 graphics = "fresco"
 arca     = true   # the PW_* ops (arcad checks the system grant)
+clipboard = true  # Copy: a sensitive entry, cleared after 60 s
 network  = "none"
 embeds   = []
 

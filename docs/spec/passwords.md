@@ -286,3 +286,24 @@ between pages skips or repeats nothing
 (`long_lists_come_in_pages_that_fit_a_frame`; an off-by-one cursor fails
 it). Reused is worked out at a listing's first page and kept for its
 later pages for 60 s.
+
+### 11.1 P2 review taken in, and Copy (P4)
+
+Review: docs/reviews/2026-12-22-passwords-p2-review.md (no High or Medium).
+
+| Finding | Built |
+|---|---|
+| L1 a fresh unzeroed `String` of the password on every render | the text is made once, as a `Zeroizing<String>`, when the password is shown, and dropped when it goes; the view shares it (`Arc<Mutex<Option<OnScreen>>>`). Pergola still copies it into its text node on each render (renders happen only when something changes), and those copies, like the `NodeDelta` sent to frescod, are freed without zeroing: a Pergola "secret text" node that zeroes its string is the fix, not built |
+| L2 what frescod does with the text | frescod's text runs and CAS blobs are per client (no lookup by hash across clients, so no oracle on a short password), live in memory only, and go when the node is replaced on Hide |
+| L3 bad UTF-8 drawn as U+FFFD | a password that isn't UTF-8 shows "Can't be shown here". `a_password_that_isn_t_text_is_not_drawn_as_one` |
+| (1) Show in the window | kept, as §5 was accepted. Showing it only in Sigillum's sheet, so the window never holds it, is a choice for Shankar (HANDOFF) |
+
+**Copy (P4).** Tabula already had the `sensitive` flag (tabula.md §3.1:
+cleared after 60 s, no history, offered as `text/plain` only), so Copy is
+in: the Copy quick action and Ctrl+C copy the password only while it is
+shown (so after Sigillum's sheet), inside that press, through
+`pergola::clipboard::copy_formats(.., sensitive: true)`. The manifest
+gains `clipboard = true`. Nothing shown, nothing copied, and Ctrl+C is
+left to others. `copy_is_only_of_a_shown_password_and_marked_sensitive_by_the_copier`
+(dropping the shown check fails it). The VM check is still owed: a copied
+password is gone from paste after 60 s.
