@@ -98,6 +98,9 @@ struct Model {
     made: Vec<(char, u64, u8, u64, usize)>,
     /// Command registers whose bits cannot be cleared.
     deaf: Vec<u64>,
+    /// Base address registers by address: the bits of each that
+    /// take what is written. The others stay.
+    takes: BTreeMap<u64, u32>,
     /// Bits a unit's control register reads as set whatever is
     /// written.
     sticky: u64,
@@ -121,6 +124,12 @@ impl Wires {
         for (i, b) in bytes.iter().enumerate() {
             m.config.insert(at + i as u64, *b);
         }
+    }
+    /// A base address register at `at` that reads `value` and takes
+    /// the bits of `mask`.
+    fn bar(&self, at: u64, value: u32, mask: u32) {
+        self.config(at, &value.to_le_bytes());
+        self.model.borrow_mut().takes.insert(at, mask);
     }
     /// A function at `at`: its vendor and device, command register,
     /// class and header kind.
@@ -150,6 +159,11 @@ impl Wires {
                 v | u64::from(*m.config.get(&(at + i)).unwrap_or(&0xff)) << (8 * i)
             });
             value | old
+        } else if let (4, Some(mask)) = (n, m.takes.get(&at).copied()) {
+            let old = (0..4).fold(0, |v, i| {
+                v | u64::from(*m.config.get(&(at + i)).unwrap_or(&0xff)) << (8 * i)
+            });
+            (value & u64::from(mask)) | (old & u64::from(!mask))
         } else {
             value
         };
@@ -2163,7 +2177,7 @@ fn the_kernel_never_boots_without_the_cores_blocks() {
     // they are out of free memory before the kernel is told).
     assert_eq!(source.matches("kernel_half: Some(template),").count(), 1);
     assert_eq!(source.matches("kernel_half: None").count(), 0);
-    assert_eq!(source.matches("        owned,\n    };").count(), 1);
+    assert_eq!(source.matches("        owned: fenced,\n    };").count(), 1);
     assert_eq!(source.matches("owned: &[]").count(), 0);
     // The page the half is copied from is closed once it is written.
     assert_eq!(source.matches("mem.seal(template.raw(), PAGE);").count(), 1);
@@ -5609,9 +5623,40 @@ fn the_iommu_is_on_with_every_device_blocked_before_anything_is_handed_out() {
         (unit.commands, unit.answer),
         (unit.table + (2 << 20), unit.table + (2 << 20) + 0x1000)
     );
-    // Nothing was written to configuration space: not a command
-    // register, and nothing of the unit's own function.
-    assert!(!made.iter().any(|a| a.0 == 'w' && a.2 != 8), "{made:x?}");
+    // Configuration space is written only when the unit is on with
+    // every device blocked, and then only to read how large a
+    // function's ranges of registers are: its command register
+    // (decoding off, and back) and its base address registers, each
+    // left as it was. Nothing of the unit's own function is written,
+    // ever.
+    let on = unit_writes
+        .iter()
+        .find(|w| (w.1, w.2 & 1) == (0x18, 1))
+        .expect("the unit is switched on")
+        .0;
+    let config_writes: Vec<_> = made
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| a.0 == 'w' && a.2 != 8)
+        .collect();
+    assert!(!config_writes.is_empty());
+    for (i, a) in &config_writes {
+        let (page, offset) = (a.1 & !0xfff, a.1 & 0xfff);
+        assert!(*i > on, "{a:x?} before the unit was on");
+        assert_ne!(page, IOMMU_ECAM + 0x2000, "{a:x?}");
+        assert!(offset == 4 || (0x10..0x28).contains(&offset), "{a:x?}");
+    }
+    {
+        let model = m.wires.model.borrow();
+        for number in [0x00u64, 0x08, 0x10] {
+            let at = IOMMU_ECAM + (number << 12);
+            assert_eq!(
+                (model.config[&(at + 4)], model.config[&(at + 5)]),
+                (3, 0),
+                "{number:#x}: the command register is as it was"
+            );
+        }
+    }
     // The unit's memory is the kernel's, said so, and in no block.
     let taken = &b.told.taken[..b.told.taken_count];
     let said: Vec<_> = taken
@@ -5655,6 +5700,137 @@ fn the_iommu_is_on_with_every_device_blocked_before_anything_is_handed_out() {
         assert!(columen_core::Mem::load(b.kernel.mem(), at).is_err());
     }
     assert_eq!(b.facts.free, b.facts.taken + b.facts.handed + b.facts.lost);
+}
+
+/// What the root task gets of the devices (design H5-8): each range
+/// of registers of each function as an untyped object of its own,
+/// and configuration space in pieces around the page of the unit's
+/// own function. A range that lies over memory, over the unit's
+/// registers or where the processor's own registers are is in no
+/// object and is counted. The functions are listed with their groups,
+/// the unit's own with none. Every base address register reads
+/// afterwards as it did before.
+#[test]
+fn the_root_task_is_handed_the_registers_of_devices_and_configuration_space_in_pieces() {
+    use columen_abi::boot::{Config, Device, Function, Identity};
+    let mut m = one_iommu();
+    let at = |number: u64| IOMMU_ECAM + (number << 12);
+    // Device 1: 64 KiB of registers, and ports.
+    m.wires.bar(at(0x08) + 0x10, 0xfe00_0000, 0xffff_0000);
+    m.wires.bar(at(0x08) + 0x14, 0xc001, 0xffff_ff00);
+    // Device 2: 2 MiB above 4 GiB by a pair of registers; a page over
+    // memory; 16 KiB over the unit's registers; a page where the
+    // interrupt controllers are; 256 bytes.
+    m.wires.bar(at(0x10) + 0x10, 0x0000_0004, 0xffe0_0000);
+    m.wires.bar(at(0x10) + 0x14, 0x0000_0008, 0xffff_ffff);
+    m.wires.bar(at(0x10) + 0x18, 0x1000_0000, 0xffff_f000);
+    m.wires.bar(at(0x10) + 0x1c, IOMMU_UNIT as u32, 0xffff_c000);
+    m.wires.bar(at(0x10) + 0x20, 0xfec0_0000, 0xffff_f000);
+    m.wires.bar(at(0x10) + 0x24, 0xfe10_0000, 0xffff_ff00);
+    let before = m.wires.model.borrow().config.clone();
+    let (booted, log) = run(&mut m);
+    let b = booted.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
+    assert!(
+        log.contains(
+            "columen: for the root task: 10 ranges of device memory, 3 left out, 1 registers passed over"
+        ),
+        "{log}"
+    );
+    // A byte nobody set reads as all ones, before and after.
+    for (at, byte) in &m.wires.model.borrow().config {
+        assert_eq!(*byte, *before.get(at).unwrap_or(&0xff), "{at:#x}");
+    }
+
+    let t = &b.told;
+    let pci = |device: u8, bar: u8| Identity::Pci {
+        segment: 0,
+        bus: 0,
+        device,
+        function: 0,
+        bar,
+    };
+    let devices = &t.devices[..t.device_count];
+    assert_eq!(
+        devices
+            .iter()
+            .map(|d| (d.base, d.bits, d.of))
+            .collect::<Vec<_>>(),
+        [(0xfe00_0000, 16, pci(1, 0)), (0x8_0000_0000, 21, pci(2, 0)),]
+    );
+    // One bus of configuration space, without the third page.
+    let config = &t.config[..t.config_count];
+    assert_eq!(
+        config
+            .iter()
+            .map(|c| (c.base - IOMMU_ECAM, c.bits, c.segment, c.first))
+            .collect::<Vec<_>>(),
+        [
+            (0x0000, 13, 0, 0x00),
+            (0x3000, 12, 0, 0x03),
+            (0x4000, 14, 0, 0x04),
+            (0x8000, 15, 0, 0x08),
+            (0x1_0000, 16, 0, 0x10),
+            (0x2_0000, 17, 0, 0x20),
+            (0x4_0000, 18, 0, 0x40),
+            (0x8_0000, 19, 0, 0x80),
+        ]
+    );
+    let functions = &t.functions[..t.function_count];
+    let group = |number: u16| Function {
+        segment: 0,
+        number,
+        group: Some(
+            kept_functions(&m, b.facts.started.unwrap().kept)
+                .iter()
+                .find(|f| f.id == number)
+                .unwrap()
+                .group,
+        ),
+    };
+    assert_eq!(
+        functions,
+        [
+            group(0x00),
+            group(0x08),
+            group(0x10),
+            Function {
+                segment: 0,
+                number: 0x02,
+                group: None
+            }
+        ]
+    );
+    // Every range has a slot of its own with an untyped object in
+    // it, outside the slots said to be empty, which are empty.
+    let slot_of = |index: u32| {
+        let at = b
+            .kernel
+            .slot(columen_core::SlotName {
+                cnode: b.root,
+                index,
+            })
+            .unwrap();
+        b.kernel.cap(at).unwrap()
+    };
+    let mut slots: Vec<u32> = devices
+        .iter()
+        .map(|d: &Device| d.slot)
+        .chain(config.iter().map(|c: &Config| c.slot))
+        .collect();
+    for slot in &slots {
+        let cap = slot_of(*slot).expect("a capability");
+        assert_eq!(cap.kind, columen_abi::ObjectType::Untyped);
+        assert!(!(t.free_slots.0..t.free_slots.1).contains(slot));
+    }
+    slots.sort_unstable();
+    slots.dedup();
+    assert_eq!(slots.len(), 10);
+    assert!(t.free_slots.0 < t.free_slots.1);
+    for index in t.free_slots.0..t.free_slots.1 {
+        assert!(slot_of(index).is_none(), "{index}");
+    }
+    // The slot before the empty ones' end is the last range's.
+    assert!(slots.contains(&t.free_slots.1));
 }
 
 /// An IVHD block with more device entries after its own.
