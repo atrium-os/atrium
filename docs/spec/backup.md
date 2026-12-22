@@ -682,7 +682,7 @@ uses. It is built as these pieces, in this order.
 - At plug-in, dispensatord reads `TESSERA_FEATURE_BACKUP` beside the
   SEALED bit (a fixed superblock field, `sealed.rs`). It loads the VK as for
   a stick, through arcad `VK_FIND`. The disk is mounted `nosuid,noexec` at
-  `/var/db/atrium/backup/<uuid>`, in a root-only 0700 directory, not
+  `/var/db/horreum/<uuid>`, in a root-only 0700 directory, not
   `/media`. It is not listed to apps, not grantable and not in the picker:
   the ioctls name volumes by uuid, so horreumd needs no path into it.
   `Volume` gains `backup: bool`. Only Curia's Backup pane and Scrinium's
@@ -707,7 +707,7 @@ uses. It is built as these pieces, in this order.
 - The envelope for B4: arcad seals K_p to the person's recovery public
   key (arca-store `recovery_pubkey`, X25519 sealed box bound to the disk
   uuid and group). dispensatord writes it as
-  `/var/db/atrium/backup/<uuid>/.horreum/<group>.key` (root, 0600,
+  `/var/db/horreum/<uuid>/.horreum/<group>.key` (root, 0600,
   `O_EXCL`), inside the sealed layer. A persona without a recovery public key
   gets no envelope, and the pane says the disk can restore only on this machine.
 - "Stop backing up <persona> here" (a press) drops the item and the key. The
@@ -862,3 +862,15 @@ caught):
   `dispensatord --media format` command sets it. Host tests cover the
   header, the mount point, the places filter and the bar's words. Nothing
   here has run in a VM yet.
+- B2b review (no High or Medium) taken in. The mount root is
+  `/var/db/horreum`, outside `/var/db/atrium` (a nullfs source for the
+  share sheet and forum-wm). Every directory above it must be root's and
+  not group/other writable. The root itself and each disk's mount point
+  are made 0700 with `DirBuilder` and refused unless they are root's real,
+  private directories, and a mount point must be empty. A backup disk
+  brought back from elsewhere at an older generation opens read-only, as
+  an older stick does (`Volume.older`), for restore only. The bar says
+  "older copy, read-only for restore". horreumd must not copy to such a
+  disk or retire versions on it, and the Backup pane shows the newest
+  generation it holds (owed with B2c: BK_LIST says the mount is
+  read-only).

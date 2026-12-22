@@ -955,25 +955,50 @@ mod run {
 
     /// `mount -t tessera -o nosuid,noexec /dev/<dev> <mnt>`: the kernel
     /// finds the key by the superblock's key id and refuses without it.
-    /// The directory backup disks are mounted under: root's, 0700, made
-    /// if missing. A directory there owned by anyone else, or open to
-    /// others, is refused rather than used (a predictable path).
+    /// A directory root may trust as a mount point's parent: a real
+    /// directory (not a link), root's, and writable by nobody else.
+    fn root_only_dir(path: &Path, no_read: bool) -> std::io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::symlink_metadata(path)?;
+        let open = if no_read { 0o077 } else { 0o022 };
+        if !m.file_type().is_dir() || m.uid() != 0 || m.mode() & open != 0 {
+            return Err(std::io::Error::other(format!("{} is not a root-only directory", path.display())));
+        }
+        Ok(())
+    }
+
+    /// The directory backup disks are mounted under: root's, 0700, made if
+    /// missing, in a tree no jail is given. Every directory above it must
+    /// be root's and writable by nobody else, and it must allow nobody
+    /// else in; otherwise it is refused rather than used.
     fn backup_root() -> std::io::Result<()> {
-        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-        let root = dispensator::sealed::BACKUP_ROOT;
-        if let Some(parent) = std::path::Path::new(root).parent() {
-            std::fs::create_dir_all(parent)?;
+        use std::os::unix::fs::DirBuilderExt;
+        let root = Path::new(dispensator::sealed::BACKUP_ROOT);
+        for up in root.ancestors().skip(1) {
+            root_only_dir(up, false)?;
         }
         match std::fs::DirBuilder::new().mode(0o700).create(root) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
         }
-        let m = std::fs::symlink_metadata(root)?;
-        if !m.file_type().is_dir() || m.uid() != 0 || m.mode() & 0o077 != 0 {
-            return Err(std::io::Error::other("not a root-only directory"));
+        root_only_dir(root, true)
+    }
+
+    /// A backup disk's own mount point under [`backup_root`]: made 0700 if
+    /// missing, and refused unless it is root's real, private, empty
+    /// directory (nothing mounted on it, nothing planted in it).
+    fn backup_dir(mnt: &str) -> std::io::Result<()> {
+        use std::os::unix::fs::DirBuilderExt;
+        match std::fs::DirBuilder::new().mode(0o700).create(mnt) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
         }
-        let _ = std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700));
+        root_only_dir(Path::new(mnt), true)?;
+        if std::fs::read_dir(mnt)?.next().is_some() {
+            return Err(std::io::Error::other(format!("{mnt} is not empty")));
+        }
         Ok(())
     }
 
@@ -1971,8 +1996,8 @@ mod run {
             }
             for part in self.locked.iter().filter(|p| self.media.served().any(|s| s == p.as_str())) {
                 let recovery = self.recoverable.contains(part);
-                let (older, persona, label) = self.older.get(part).map_or((false, String::new(), String::new()), |o| (true, o.persona.clone(), o.label.clone()));
-                vols.push(Volume { part: part.clone(), mountpoint: String::new(), size_bytes: 0, free_bytes: 0, read_only: true, label, persona, locked: true, recovery, older, backup: false });
+                let (older, persona, label, backup) = self.older.get(part).map_or((false, String::new(), String::new(), false), |o| (true, o.persona.clone(), o.label.clone(), o.backup));
+                vols.push(Volume { part: part.clone(), mountpoint: String::new(), size_bytes: 0, free_bytes: 0, read_only: true, label, persona, locked: true, recovery, older, backup });
             }
             // A share's server answers only once it has logged in, so it is
             // never statfs'd here (that would wait on the network): its
@@ -2203,8 +2228,9 @@ mod run {
             if !backup {
                 return self.mountpoint(device);
             }
-            match backup_root() {
-                Ok(()) => Some(dispensator::sealed::backup_mountpoint(uuid)),
+            let mnt = dispensator::sealed::backup_mountpoint(uuid);
+            match backup_root().and_then(|()| backup_dir(&mnt)) {
+                Ok(()) => Some(mnt),
                 Err(e) => {
                     eprintln!("atrium-dispensatord: {device}: a backup disk, but {}: {e}", dispensator::sealed::BACKUP_ROOT);
                     None
@@ -2811,8 +2837,9 @@ mod run {
                 slot = Some(b);
                 code = Some(c);
             }
+            let backup_mnt = dispensator::sealed::backup_mountpoint(&uuid);
             if f.backup {
-                if let Err(e) = backup_root() {
+                if let Err(e) = backup_root().and_then(|()| backup_dir(&backup_mnt)) {
                     tkey_drop(&ring, key_id);
                     return (mstatus::FAILED, format!("{}: {e}", dispensator::sealed::BACKUP_ROOT));
                 }
@@ -2821,7 +2848,7 @@ mod run {
                 tkey_drop(&ring, key_id);
                 return (mstatus::FAILED, format!("format {}: {e}", f.part));
             }
-            let mnt = if f.backup { dispensator::sealed::backup_mountpoint(&uuid) } else { mnt };
+            let mnt = if f.backup { backup_mnt } else { mnt };
             let _ = std::fs::create_dir_all(&mnt);
             if let Err(e) = mount_tessera(&f.part, &mnt) {
                 tkey_drop(&ring, key_id);
