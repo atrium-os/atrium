@@ -3598,6 +3598,9 @@ Review of 2de36fe (no High). Asked for and built:
   entry in a record: the groups a call changed are a bit each beside
   the record, and the hardware is told where each stands when the
   record is posted; (3) `Attach` waits for the IOMMU as `Detach` does.
+  - 24 planted faults in the model and the kernel code (attachment
+    counts and links, the order of what the IOMMU is told, issuing,
+    rights, the top-table rule), 24 found.
   - **C-H5-11 (Medium, mine, found while writing, closed in the same
     change):** a group's entry in the device table holds the address
     of its domain's top table, so a top table taken out or put in
