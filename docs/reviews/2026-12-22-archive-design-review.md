@@ -77,3 +77,56 @@ likely. Q2: (a) is fine for CLI parity. The workspace's bsdtar already
 refuses `..` and absolute paths unless `-P` is given, and doesn't
 restore setuid as non-root; that's worth one line in §7. Q3: (a) is
 fine, because packing parses nothing untrusted.
+
+## A0 the decoder (`6f6e65063`, atrium-archive-decode)
+
+The review was taken into the spec at fac567901. Tests pass (6 + 9).
+
+**read()/walk() state, as asked.** I don't find a stale chunk. Each walk
+has its own `sync_channel(1)` pair, and replacing `o.reading` drops the
+old receiver, so the old thread's next `put.send` fails and it exits.
+Nothing from it can reach the new channel. Moving to the next entry
+needs `r.ended`, and the walk is then blocked in `wants.recv`. Skipping
+forward within an entry (`at > r.at`) restarts and passes over the
+bytes, which is correct if slow. A thread outlives its session only by
+the one `fill` of `CHUNK` it is in, which the budget bounds, and the
+process is one-shot anyway. The zip walk shares one budget across
+entries, and the zip crate checks CRC at EOF, so a damaged entry fails
+rather than ending short. Good.
+- **A0-L1.** Each restart gets a *fresh* `out_budget`. The app drives
+  restarts, so this is bounded by what the app asks. Still, keep one
+  budget for the session (an `Arc<AtomicU64>` in `Opened`) so the "1000×
+  the archive" bound holds per archive, not per walk.
+
+**detect() on tiny or odd input** is fine. Fewer than 6 bytes falls
+through to "isn't an archive". A lone stream's tar peek is
+budget-limited to 1 MiB, and its errors mean "not a tar".
+- **A0-L2.** It misses zips with a prefix (self-extracting, or `PK`
+  not at 0): `ZipArchive::new` finds the end record on its own, so try
+  it as a last resort before giving up. It also misses v7 tarballs with
+  no `ustar` magic. Both are Low, and the words should say "can't tell
+  what this is", not "isn't an archive".
+
+**A0-L3. GNU long names and pax headers are read whole.** tar 0.4.47's
+`read_all` reads a longname/pax entry up to its declared size, limited
+only by the budget. A `.tar.gz` of about 1 MiB carrying a 1 GiB
+longname of zeros passes the 1000× budget and runs into the decoder's
+256 MiB limit, so the decoder dies. Because the list is built in one
+pass before the first page, nothing is shown. The jail contains it, but
+§4's "show what could be read" is lost. Either check the header size
+yourself before `entries()` hands it over (walk the raw headers, or set
+a smaller budget for each extension header), or build the list
+incrementally so that the pages sent before the death survive. Add a
+crafted-archive test.
+
+**A0-L4. Names.** `parts` refuses `\u{FFFD}`, and `list_tar` makes
+non-UTF-8 names with `from_utf8_lossy`. So every Latin-1 or Shift-JIS
+name in an old tarball is refused, where §5 says "shown with escapes".
+Send the raw bytes, or a reversible escape, and let the app make a safe
+name from it. Separately, `is_control` doesn't cover the bidi controls
+(they are `Cf`), so a name with `U+202E` is *written* to disk as is,
+and Files will show it reversed. Replace bidi controls in written names
+(e.g. with `_`), as the label rules do elsewhere.
+
+Dropping `.` parts instead of refusing them is fine. `a/./b` and `a/b`
+then collide, and the dedupe rule (AR-L3) handles that.

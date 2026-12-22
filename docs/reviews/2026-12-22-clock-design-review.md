@@ -377,3 +377,11 @@ The CLI is fine: `asked` and `timers` are bounded and cleaned in
 `bounded()`, an `at` in the future only gives the full length, and the
 CLI never rings. clock-bundle.sh checks that both binaries and the
 manifest landed.
+
+## K4 Lows recheck (`1dc7c94dc`)
+
+L1, L2 and L3 are fixed: one `PERSON_GRANTABLE` list with Console
+Kept/Lost and its exhaustive test, `AlarmFloored` appended last and sent
+only for Alarm streams, and `TimerRefused` posted. Suites pass
+(atrium-clock, choragus lib 42, portcullis-toml 40, forum-shelf,
+lyra-protocol). Nothing open on Clock except the VM run.
