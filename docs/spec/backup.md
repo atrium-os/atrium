@@ -1294,7 +1294,7 @@ a8013127b. Evidence: `~/atrium-vm/evidence/backup-2026-12-22/` on the box.
   limit, so the inner folder never becomes a domain (EINVAL when it is
   grouped). Renaming a domain's root in gets EXDEV. So with today's
   ioctls a group's domains can't nest at all, and §13.10's boundaries are
-  a second guard. The check now asserts both refusals (still 21 checks)
-  and needs one more run.
+  a second guard. The check now asserts both refusals (still 21 checks).
+  Re-run on 858e92a1c: **21/21** (same kernel, module sha256 c8b1321c…).
 - horreumd's refusal of a restore from Settings now says "only from
   Files".
