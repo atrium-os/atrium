@@ -139,3 +139,46 @@ High or Medium.
 - **C0-L3.** The sysfil profile `album-store` is *learning*. Record in
   HANDOFF that it must become enforcing after the C2 VM run, as was done
   for the Bluetooth driver.
+
+## C0 Lows recheck and C1 the vCard decoder (`f0f03319e`, `183cd057f`)
+
+C0-L1 to L3 are taken in. The reason given for one `_album` uid (there
+is no service-uid allocator yet) is fine for now. C1: the reader is
+written here with no crate, inside the 512M decoder jail, and the file,
+card, line, property and value bounds are all there. A card that fails
+`check()` is dropped whole and counted. The writer re-checks extras, so
+a kept property can't end the card; `a_kept_property_cannot_end_the_card`
+covers `END`, CRLF in a value, and quotes in params. The import is
+`O_NOFOLLOW` and regular files only, with a declared count and rising
+`next`. Tests pass (2+5). No High or Medium.
+
+**Your questions.**
+1. *Unknown values kept escaped and written back verbatim.* Keep them
+   escaped. That is lossless and avoids double escaping, and the writer
+   refuses controls. One gap: from a **2.1** source the kept value can
+   still be quoted-printable or in another charset, and the kept params
+   can say `ENCODING=QUOTED-PRINTABLE`/`CHARSET=`, neither of which
+   means anything in 4.0. **C1-L1:** for extras from 2.1, decode QP and
+   the charset to UTF-8, re-escape the result as 4.0 text, and drop
+   `ENCODING`/`CHARSET` before storing. Then everything stored is 4.0.
+2. *One Put per card means 100k connects.* Add `PutMany` now, since
+   import is this milestone. Make it at most 500 cards or 256 KiB a
+   frame, in one redb transaction, with a per-card result (Ok id /
+   Refused why) so one bad card doesn't fail the batch. Each accept does
+   an `AppRegistry::load` (a file read and parse), and the daemon is
+   single-threaded, so 100k imports means 100k registry parses and
+   100k commits (each an fsync) while the window waits behind them
+   (**C1-L2**).
+3. *N's prefix and suffix dropped.* §3 promises "nothing is lost by
+   passing through Atrium", and a CardDAV write-back would remove "Dr."
+   and "Jr." from the server's N. **C1-L3:** keep them, either as two
+   more one-line fields, or as the raw N components in a kept extra that
+   the writer puts back into N.
+
+**C1-L4. QP soft-break scan is quadratic.** In `lines()`, each time the
+logical line grows, `qp_soft` re-runs `split_once(':')` and
+`to_ascii_uppercase()` on the head. A header of ~128 KiB that names
+`QUOTED-PRINTABLE`, followed by ~128k lines of `=`, costs about
+128K × 128 KiB ≈ 16 G byte operations before the 256 KiB cap is reached.
+The silence timeout bounds it to a decoder kill, but that loses the
+whole import. Work out the QP flag once, when the logical line starts.
