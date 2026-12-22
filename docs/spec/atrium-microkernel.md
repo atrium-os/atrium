@@ -1829,7 +1829,60 @@ mechanisms.
 A device function can reach memory only through its DMADomain. No domain, no DMA. A
 mapping names a frame capability; revoking the frame unmaps it and waits for the IOTLB
 invalidation before the memory is reused. Devices without an IOMMU in front of them are
-not supported (§15).
+not supported in version 1 (§15). Later they are, as a weaker and stated tier (§7.2a).
+
+### 7.2a Devices with no IOMMU in front of them (decided, not in version 1, not built)
+
+Most arm64 phone and tablet chips put no IOMMU before storage, USB or Ethernet. Shankar
+decided on 2026-12-22 that Columen supports such devices as a clearly weaker class
+(MK-D14). The proposal is
+[2026-12-22-columen-dma-without-iommu.md](../reviews/2026-12-22-columen-dma-without-iommu.md)
+and its review against the rules of this spec is
+[2026-12-22-columen-dma-without-iommu-review.md](../reviews/2026-12-22-columen-dma-without-iommu-review.md).
+What the kernel's part is:
+
+- **Four classes of device function**, a fact of the hardware recorded in the platform
+  description: **A** cannot write memory by itself; **B** is a bus master behind an
+  IOMMU (`DMADomain`, as above); **C** is a bus master with no IOMMU that reads and
+  writes only where its registers and descriptors point and runs no code of its own;
+  **D** is a bus master with no IOMMU that runs firmware or cannot be bounded by owning
+  some of its registers. Class D is refused unless a hardware firewall confines it.
+- **The window.** A class C function reaches a fixed set of frames, its window, and
+  data is copied in and out of it. The window is made of **exposed memory**: a third
+  kind of untyped memory beside ordinary and device memory. The kernel marks it at boot
+  from the platform description and at no other time; the mark is inherited; `Retype`
+  makes frames from it and refuses every other kind, so no kernel object is ever where
+  a device may write; it never returns to general use while the machine is up. An
+  exposed frame is zeroed at `Retype` and mapped cached, as an ordinary frame, and is
+  **never sealed, never mapped executable and never mapped into a DMA domain**
+  (`WrongKind`), as a device frame: its bytes change when the device says so, whatever
+  its holder promised (review finding N-1). The kernel takes none of its own memory
+  from it.
+- **Tier 2, a region firewall.** Where the chip has a bus firewall that can confine a
+  master to a memory region, the kernel's boot code programs it once so each master
+  reaches its window and nothing else, locks it where the hardware can, and keeps the
+  firewall's registers out of every device untyped object, as the IOMMU's. There is no
+  kernel object for it: nothing is mapped or unmapped while the device runs.
+- **Tier 3, a guard cell.** With no firewall, a small trusted cell per controller
+  family holds every register that decides where or how much the device writes, the
+  registers that choose its DMA mode and the one that starts a transfer, and writes
+  every descriptor (system spec §2). The kernel's part is the exposed mark and nothing
+  else. **What the kernel then promises is weaker**: its own memory is safe from that
+  device only as far as the guard, the controller's documentation and the boot chain
+  are right (§10). The boot record states the lowest tier in use on the machine.
+- **Boot.** On a machine whose devices are described and not enumerated, the kernel
+  cannot look for a bus master nobody described; the platform description is trusted
+  and measured. It refuses to start when a described bus master has neither an IOMMU,
+  nor a firewall entry, nor a window with a class C mark.
+- **Interrupts.** There is no interrupt remapping without an IOMMU. A wired interrupt
+  cannot be forged; a message interrupt can be raised by any device that can write the
+  interrupt controller's message register, and the window is what prevents that.
+- **Open:** GPUs that reach memory through page tables of their own (N-8); which
+  controller families are worth a guard (USB host controllers need a large one, N-4);
+  whether the firewalls of NXP's and TI's chips can confine a master (unchecked).
+
+Not in the model and not in `columen-core`. When it is built the mark goes into the
+model first, beside the device mark, with its refusals in the exhaustive worlds.
 
 ### 7.3 Faults from hardware
 
@@ -1884,6 +1937,13 @@ person-years for 6k lines. For an 8–12k-line core, expect 30–40k lines of pr
 person-years of work, even with AI writing most of it. Verus checks proofs mechanically,
 so an AI-written proof that passes is sound; human review goes into the model, because a
 proof is only as good as what it proves.
+
+**One assumption under every row: no hardware writes memory behind the kernel.** With
+an IOMMU before every device the kernel enforces that itself. On a machine with a
+device at tier 2 or tier 3 (§7.2a) it rests on the firewall's setup, or on each guard
+cell, each guarded controller's documentation and the boot loader having stopped every
+bus master. Such a machine says so in its boot record, and `columen/TRUSTED.md` will
+name each guard when one exists.
 
 **Testing beside the proofs:** the kernel and the model run in lockstep under a fuzzer
 (any divergence is a bug in one of them); syzkaller descriptions for every operation;
@@ -1991,7 +2051,9 @@ no migration can express means a reboot, and is a charter-level decision.
 - arm64 hardware. Consumer arm64 machines with UEFI, GICv3 and an SMMU in front of every
   device are rare; this is one of the reasons Solum was dropped, and it applies here too.
   SystemReady-class arm64 machines are the first candidates later.
-- Any device with no IOMMU in front of it.
+- Any device with no IOMMU in front of it. After version 1 such devices are supported as a
+  weaker, stated tier (§7.2a, MK-D14), built after the IOMMU step on x86-64 and only
+  when Columen reaches arm64 hardware.
 
 ### 15.3 Virtual machines
 
@@ -2090,6 +2152,7 @@ and answers the questions the rest depends on.
 | **MK-D11** | hardware target: x86-64 with an IOMMU first; arm64 in VMs only (§15) | accepted 2026-12-18 |
 | **MK-D13** | trap dispatch for personalities (§5.2; system spec §5.9) | accepted 2026-12-18 |
 | **MK-D12** | all MK decisions are provisional until M1's measurements | accepted 2026-12-18 |
+| **MK-D14** | DMA devices with no IOMMU are supported as a weaker, stated tier: device classes A to D, windows of exposed memory, a region firewall or a guard cell; class D with no firewall stays unsupported; not in version 1 (§7.2a) | accepted in principle 2026-12-22 ("we should then support this for columen"); the detail is provisional and nothing is built |
 
 System-level decisions (personality as a library, the memory manager, native ports of FreeBSD's
 network stack and drivers, the critical set) are SY-D1 to SY-D6 in the system spec.

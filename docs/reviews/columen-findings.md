@@ -3347,3 +3347,15 @@ Review of 2de36fe (no High). Asked for and built:
 - A fault of the first program stops the machine until faults are messages:
   accepted, the root task is in the critical set.
 
+
+## DMA devices with no IOMMU: review of the proposal (2026-12-22)
+
+The phones-and-tablets study proposed device classes and two weaker tiers
+([proposal](2026-12-22-columen-dma-without-iommu.md)); Shankar said to support it.
+The design thread's review is
+[2026-12-22-columen-dma-without-iommu-review.md](2026-12-22-columen-dma-without-iommu-review.md),
+findings N-1 to N-10. Two rank High against the proposal as written and are answered
+in the kernel spec §7.2a by one mechanism, the *exposed* mark on untyped memory: N-1
+(a window frame can be sealed and made executable, then changed by the device) and
+N-2 (the window's life depended on a cell counting right). Nothing is built; the
+mark is not in the model. The standing reviewer has not yet looked at §7.2a.

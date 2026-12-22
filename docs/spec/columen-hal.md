@@ -954,6 +954,7 @@ it.
 | H3 | the trap path and the root task: a test cell makes every kind of call and reports over serial | the same |
 | H4 | more cores: the lock, the serve interrupt, real invalidation; the test cell runs the K5 scenarios on real cores | the same, plus the timings of §6 |
 | H5 | the IOMMU: blocked at boot, a DMA domain, completion waits | needs an IOMMU model in the emulator, or the R9700 box |
+| H6 (after version 1, not scheduled) | DMA devices with no IOMMU before them: the exposed mark on untyped memory in the model and the core, the class of each bus master read from the platform description, a region firewall programmed at boot where the chip has one (kernel spec §7.2a, MK-D14) | needs arm64 hardware, and in Vaahana a device model that follows its descriptors exactly so a wrong one writes to the wrong place |
 
 ### 10a. As built (H1, part 1, 2026-12-21)
 

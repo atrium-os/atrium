@@ -48,7 +48,8 @@ was given. Nothing else. A jail becomes a cell with one sub-cell per process.
 | **verifier** | holds the unbound `ExecGrant`; checks a sealed frame's hash against a signed manifest and endorses it (kernel spec §3.5) by making an exec ticket for it. A frame maps executable only with its ticket, tickets and what was mapped with them go when the grant for that signing key is revoked, and the verifier is not in the fault path. Tickets are held by the memory manager and the loaders (spawn service, jail servers), not by application cells: a ticket lets its holder run that frame in any address space it can map into | yes (stateless) | Rust |
 | **store** | Tessera: blocks, content-addressed objects, names, encryption (§6) | yes | Tessera core + Rust |
 | **network** | one TCP/IP stack instance per persona, plus a small switch-and-filter cell (§7) | yes | Rust, ported from FreeBSD's stack |
-| **device manager** | bus enumeration, hands devices to driver cells, receives storm and IOMMU faults | yes | Rust |
+| **device manager** | bus enumeration, hands devices to driver cells, receives storm and IOMMU faults. On a machine with DMA devices that no IOMMU stands before (kernel spec §7.2a, not in version 1) it also puts every device function in a class from the platform description, refuses a driver for class D, and splits a class C device's registers between its guard and its driver | yes | Rust |
+| **DMA guard** (not in version 1) | one per controller family, for a class C device with no IOMMU and no firewall: holds every register that decides where or how much the device writes, the DMA mode and the start of a transfer; writes every descriptor after checking it stays in the device's window of exposed memory; outlives the driver cell and resets the controller when the driver ends. Trusted for the kernel's own memory, not only for its device | with its device: the device is stopped first | safe Rust, small, reviewed as trusted code |
 | **platform** | ACPI and AML, or the device tree; clocks, regulators | yes | ACPICA + Rust |
 | **power** | Moderamen and Laminar's controller; holds `Core` and `Platform` capabilities | yes | Rust |
 | **driver cells** | one device or controller each (drivers spec) | yes | Rust, ported from FreeBSD's drivers (§8) |
@@ -686,6 +687,7 @@ and firmware.
 | traffic not protected by TLS stays private | the above + that persona's stack instance, the filter cell, NIC driver | + an estimated 40–70k lines of Rust |
 | what is on screen and typed stays private | the above + frescod, Tactus, GPU and display drivers | as today |
 | an app behaves as its code says | the above + its own copy of the personality library, its jail server | + 30–50k (library), 10–15k (jail server) |
+| any of the above, on a machine with a DMA device that no IOMMU stands before (kernel spec §7.2a) | the above + the firewall's setup in the kernel (tier 2), or each DMA guard, each guarded controller behaving as documented, the platform description and the boot loader stopping every bus master (tier 3) | one guard per controller family; small for a storage controller, the size of the transfer path for a USB host controller (review N-4) |
 | the machine stays up | kernel, root task, memory manager; plus each driver's device not hanging the bus | |
 
 For comparison, on FreeBSD today every row depends on the whole kernel, every loaded

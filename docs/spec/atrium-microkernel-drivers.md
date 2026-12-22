@@ -311,6 +311,15 @@ device-tree dependencies, suspend and resume ordering, epochs, energy accounting
 watchdog on stuck transitions (a transition that overruns its table's latency by a
 margin resets the device).
 
+**Devices with no IOMMU before them** (kernel spec §7.2a; not in version 1). A driver
+for such a device never holds a register that decides where or how much the device
+writes, that chooses its DMA mode, or that starts a transfer: those belong to the
+device's DMA guard, a separate cell (system spec §2). The kit gives such a driver a
+fixed window of exposed memory and a ring to the guard; the driver copies data in and
+out of the window and asks the guard to queue "window frame, offset, length". Zero-copy
+is not offered. A controller family whose guard cannot meet the gates of §11 is
+refused, never run without the guard.
+
 ### 9.1 Drivers ported from FreeBSD
 
 Drivers are native Rust drivers on this kit. Where FreeBSD has a driver for the device,
