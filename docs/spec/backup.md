@@ -142,3 +142,68 @@ caches (left out by their manifests' `cache` folders), and a system image.
 - The engine and key model stand: sealed send loses no dedupe, and with a
   high-entropy recovery key the envelope is safe (a separate password would
   need Argon2id and a strength floor, one more reason for §9.3 (a)).
+
+## 11. B0 plan: sealed send and receive in the core (2026-12-22, for review)
+
+What reading the core showed, and what B0 does about it:
+
+1. **A group's keys are bound to its volume.** `tessera_group_keys_init`
+   derives K_gmeta, K_gblob, K_gid, K_name and K_cdc from GK *and the volume
+   uuid*, and every unit's AAD starts with that uuid. Ciphertext copied as is
+   to another volume only opens there if the reader uses the first volume's
+   uuid. B0 makes the uuid a property of the group: the key-group record
+   gains `key_uuid` (16 of its 40 reserved bytes, under the record's MAC;
+   zero = the volume's own uuid, so every existing group reads as before).
+   `tessera_group_keys_init` takes the group's key uuid. A group received on a
+   backup disk, or restored onto a new machine, keeps its key uuid, so its
+   ciphertext opens there unchanged and new writes on the new machine use the
+   same keys. Nothing else in the volume changes.
+2. **The tree is not all in blobs.** Directory manifests name inode numbers;
+   the inode records (mode, owner, times, size, content manifest) live in the
+   volume's inode table under the *machine's* K_meta. So a sealed send must
+   carry them, sealed under the group's keys instead: the sender (the kernel
+   in B1, a test in B0) builds an **inode set** from the pinned snapshot, the
+   domain's inode records in inode order, cut into chunks of 256 records,
+   each chunk a group blob (sealed under K_gblob, keyed id) and the list of
+   chunks a new manifest kind `INODE_SET` (also a group blob). A version is
+   one hash: that manifest's keyed id. The stream is then a pure blob
+   transport, as tessera-fs.md §16 says, and an unchanged range of inodes is
+   the same chunk, so incremental sends stay small.
+3. **The stream.** Format version 2, header flag `SEALED`. Its header also
+   holds the origin volume uuid, the group record and the domain record (both
+   MAC'd under K_gmeta, so the receiver checks them with the key). `BLOB` and
+   `MANIFEST` records carry the keyed id, the sealed bytes as stored (nonce,
+   ciphertext, tag) and the plaintext length; nothing is opened to send.
+   Plain mode (v1) is unchanged and is not used by backups (BK-M2 refuses it
+   in the kernel).
+4. **Receive checks every record without letting plaintext out.** The
+   receiver has the group's key loaded (the persona's K_p is on the machine;
+   on a new machine the recovery key brings it). For each blob it opens the
+   unit (the AEAD tag), recomputes the keyed id over the plaintext, compares
+   it, wipes the plaintext and stores the *sealed* bytes in a pack of that
+   group. A swapped, cut or edited record is refused, and so is a record of
+   another group or another origin (AAD). The footer CRC and
+   `END_TARGET` close the stream; the received closure is checked before the
+   version is recorded.
+5. **Resume.** Received packs are written as pending; the version becomes
+   real only after the footer checks. An interrupted send is resumed by a new
+   send whose HAVE set is the ids already received (pending packs included),
+   so nothing is sent twice. Pending packs with no version are dropped at the
+   next attach (BK Lows).
+6. **On the backup volume** received groups are kept per (key uuid, group
+   id), so two machines' groups never collide; versions are named pins
+   (`backup/<generation>`) on that group's domain.
+
+B0 (core, host tests, no kernel): `key_uuid` with a test that old records
+read the same; the inode set builder and reader; sealed stream write and
+read; receive into a second image; tests: a stream between two images
+restores the same tree (names, modes, contents); a flipped byte, a swapped
+blob, a record from another group, a cut stream are each refused and leave
+the target as it was; a resumed send sends only what was missing; an
+incremental send after a change of one file is small. Plus ASan/UBSan runs
+(scripts/core-host-tests.sh).
+
+Questions for review: is `key_uuid` (group keys portable between volumes)
+the right fix, rather than re-sealing on restore? Is 256 records a good inode
+chunk (a changed inode resends 36 KiB of records)? Should the domain record
+on a backup disk keep its salt (it must, for keyed ids of a salted domain)?
