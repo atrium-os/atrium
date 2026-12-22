@@ -362,6 +362,9 @@ mod apart {
     pub const DOES: u64 = 6;
     /// A request is checked to come from behind the port.
     pub const SOURCE: u16 = 1 << 0;
+    /// A request that says its address is translated already is
+    /// refused: nothing here lets a device translate for itself.
+    pub const NO_TRANSLATED: u16 = 1 << 1;
     /// A request for a peer goes up, a completion for a peer goes
     /// up, and so does all else that would turn round below.
     pub const REQUEST_UP: u16 = 1 << 2;
@@ -534,7 +537,10 @@ fn stands<C: Config>(config: &mut C, f: &Function) -> (Stands, bool) {
         .map(|flags| (flags >> 4) & 0xf);
     let port = f.layout == 1 && matches!(kind, Some(apart::ROOT_PORT | apart::DOWNSTREAM));
     let control = extended(config, f.at, apart::ACCESS_CONTROL);
-    let on = |config: &mut C, wanted: u16, needs_all: bool| -> bool {
+    // `must` is what the function has to be able to do; `also` is
+    // switched on too where it can.
+    let on = |config: &mut C, must: u16, also: u16, needs_all: bool| -> bool {
+        let wanted = must | also;
         let Some(control) = control else {
             return false;
         };
@@ -547,7 +553,7 @@ fn stands<C: Config>(config: &mut C, f: &Function) -> (Stands, bool) {
         let Some(can) = config.read16(can_at) else {
             return false;
         };
-        if needs_all && can & wanted != wanted {
+        if needs_all && can & must != must {
             return false;
         }
         let wanted = wanted & can;
@@ -564,13 +570,15 @@ fn stands<C: Config>(config: &mut C, f: &Function) -> (Stands, bool) {
     if port {
         // A port must be able to do all of it.
         let all = apart::SOURCE | apart::REQUEST_UP | apart::COMPLETION_UP | apart::ALL_UP;
-        out.passes = on(config, all, true);
+        out.passes = on(config, all, apart::NO_TRANSLATED, true);
         out.alone = out.passes;
     } else {
         // Any other function: what it cannot redirect it does not
         // do, by the specification of the capability; what it can,
-        // must be on.
-        out.alone = on(config, apart::REQUEST_UP | apart::COMPLETION_UP, false);
+        // must be on. This is the rule of PCI Express and what
+        // Linux does too (a bit missing from what a function can do
+        // counts as wired on): it is not an oversight to mend.
+        out.alone = on(config, apart::REQUEST_UP | apart::COMPLETION_UP, 0, false);
         out.passes = f.layout == 1 && kind == Some(apart::UPSTREAM);
     }
     (out, odd)
@@ -1224,6 +1232,23 @@ mod tests {
             space.writes.borrow().clone(),
             [(number(0, 1, 0), 0x106, u32::from(ALL))]
         );
+        // A port that can also refuse requests that say they are
+        // translated already has that switched on with the rest; one
+        // that does not take that bit is no port that passes.
+        for (takes, passes) in [(ALL | 2, true), (ALL, false)] {
+            let mut space = Space::default();
+            space.cards.insert(
+                number(0, 1, 0),
+                Card::bridge(1, 1).express(4).control(ALL | 2, takes),
+            );
+            space.cards.insert(number(1, 0, 0), Card::new(0, 0));
+            let (sets, _) = grouped(&mut space, &none);
+            assert_eq!(sets.len() == 2, passes);
+            assert_eq!(
+                space.writes.borrow().first(),
+                Some(&(number(0, 1, 0), 0x106, u32::from(ALL | 2)))
+            );
+        }
 
         // A switch below a root port: upstream port at bus 1, two
         // downstream ports on bus 2, one with access control and one

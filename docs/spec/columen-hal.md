@@ -1021,6 +1021,17 @@ C-H4-18). A range of a device's registers that reaches beyond the address
 bits the processor has (`features::physical_bits`) is left out and said, like
 one above the direct map: an entry that maps it is a fault at its first use.
 
+**H5-14. `Attach` looks again** (the review of 551bf9e). The groups are found
+once, and the root task has configuration space: it can switch access control
+off or give buses other numbers, by mistake or not, and the kernel's groups
+would be wrong in silence. `Attach` reads again, for the group it is given,
+each member's and each bridge's access control on the way and each bridge's
+bus numbers, and refuses if anything differs from what was read at boot.
+Keeping the bridges' pages of configuration space from the root task is for
+version 2 (it needs them for bus-master enable on the way and for hot plug).
+And at boot: every root bus that is inferred must be covered by the IVRS, as
+every function already must.
+
 **As built so far** (hardware layer only, nothing of it is used by the boot
 yet; host tests, no run under KVM is due until the boot uses it):
 
@@ -1033,10 +1044,16 @@ yet; host tests, no run under KVM is due until the boot uses it):
   functions of one device, unless each stands alone: it has access control
   services, and what it can redirect of requests and completions to its
   peers is on (what it cannot redirect it does not do, by that capability's
-  definition). A function and every bridge on the way to it that does not
+  definition: this is PCI Express's rule and Linux reads the capability the
+  same way, so a later reader should not "mend" it; a function with no such
+  capability at all does not stand alone). A function and every bridge on the way to it that does not
   pass: a bridge passes if it is a switch's upstream port, or a root or
   downstream port that can check the source and send requests, completions
-  and all else up, and has all four on; a conventional bridge, a bridge to
+  and all else up, and has all four on (and refuses requests that say they
+  are translated already, where it can: whether an entry of the IOMMU's
+  table without translation refuses those by itself is not confirmed from
+  the specification yet, so the port's own refusal is switched on wherever
+  there is one); a conventional bridge, a bridge to
   or from conventional PCI and a port without all of that do not. And the
   functions the IVRS lists under one number, with the function of that
   number. The kernel switches the bits on where a function can do them and

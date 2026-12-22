@@ -3485,6 +3485,23 @@ Review of 2de36fe (no High). Asked for and built:
   sources as before (13 lines with the Verus proofs). Owed: a cheaper
   set of visited states for it (hashes only, as `tests/joined.rs`
   has) before the model grows.
+- **The line's turn, as the review of 6633969 asked, done:** the
+  serial port of the hardware layer itself keeps a line and sends it
+  with the turn (`Serial::in_turn`), so there is one rule and no list
+  of places: every line of a core that has its state, from before the
+  first other processor is started. The turn is had only while one
+  line is sent and nothing is waited for with it, so the order (the
+  lock, then the turn) cannot be broken by a caller. A core that
+  stops the machine leaves the turn (`out_of_turn` in `claim_stop`):
+  what it had begun goes out and its report begins with a line feed.
+  Host tests: one core's lines, and four threads that write at once.
+- **The review of 551bf9e (groups; no High):** done: ports also
+  refuse requests that say they are translated, where they can; the
+  parallel with Linux is written where the rule is. Owed, in the
+  design note as H5-14: `Attach` reads the group's way again and
+  refuses what differs from boot; every inferred root bus covered by
+  the IVRS. Not confirmed: whether a device table entry without
+  translation refuses translated requests by itself.
 - **C-H5-1 (Low, mine, open):** `pci::groups` takes a bus that no
   bridge leads to for a root bus (it cannot tell several host
   bridges from a bridge whose bus numbers are broken without the

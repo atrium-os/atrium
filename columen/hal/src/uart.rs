@@ -9,6 +9,8 @@
 
 use core::fmt;
 
+use crate::stopping::Stopping;
+
 /// The processor's I/O ports, a byte at a time.
 pub trait Ports {
     /// Read a byte from a port.
@@ -34,11 +36,27 @@ const READY: u8 = 1 << 5;
 
 /// A serial port for output.
 #[derive(Debug)]
-pub struct Serial<P> {
+pub struct Serial<P: Ports> {
     ports: P,
     base: u16,
     dropped: u64,
+    /// Whose turn word a line waits for, and as which core
+    /// ([`Serial::in_turn`]); without one every byte goes out as it
+    /// comes.
+    turn: Option<(&'static Stopping, u32)>,
+    /// The line so far, where lines go out whole.
+    line: [u8; LINE],
+    used: usize,
 }
+
+/// The most bytes of a line that are kept to go out together; a
+/// longer line goes out in pieces of this length.
+pub const LINE: usize = 160;
+
+/// How often a core looks for the line's turn before it writes all
+/// the same: a line that falls into another is better than a core
+/// that hangs because one died with the turn.
+pub const TURN_LOOKS: u32 = 1 << 24;
 
 impl<P: Ports> Serial<P> {
     /// Set the port to 115200 baud, eight bits, no parity, one stop
@@ -59,6 +77,9 @@ impl<P: Ports> Serial<P> {
             ports,
             base,
             dropped: 0,
+            turn: None,
+            line: [0; LINE],
+            used: 0,
         }
     }
 
@@ -69,6 +90,52 @@ impl<P: Ports> Serial<P> {
             ports,
             base,
             dropped: 0,
+            turn: None,
+            line: [0; LINE],
+            used: 0,
+        }
+    }
+
+    /// From now on lines go out whole: what is written is kept up
+    /// to its line feed and then sent with the line's turn
+    /// ([`Stopping::speak`]) as the core `core`. For every core once
+    /// more than one runs, whether it has the kernel's lock or not.
+    ///
+    /// The turn is had only while one line is sent, and nothing is
+    /// waited for with it: where a core has the kernel's lock and
+    /// the turn, it took the lock first.
+    pub fn in_turn(&mut self, turn: &'static Stopping, core: u32) {
+        self.turn = Some((turn, core));
+    }
+
+    /// From now on every byte goes out as it comes, and what was
+    /// kept goes out first: for the core that stops the machine,
+    /// which waits for nobody.
+    pub fn out_of_turn(&mut self) {
+        self.turn = None;
+        self.send();
+    }
+
+    /// Send what is kept, with the turn where there is one.
+    fn send(&mut self) {
+        if self.used == 0 {
+            return;
+        }
+        let had = self.turn.map(|(turn, core)| {
+            let mut looks = 0u32;
+            turn.speak(core, || {
+                core::hint::spin_loop();
+                looks = looks.saturating_add(1);
+                looks < TURN_LOOKS
+            })
+        });
+        let line = self.line;
+        for byte in line.iter().take(self.used) {
+            self.byte(*byte);
+        }
+        self.used = 0;
+        if let (Some(true), Some((turn, core))) = (had, self.turn) {
+            turn.spoke(core);
         }
     }
 
@@ -92,9 +159,18 @@ impl<P: Ports> Serial<P> {
         self.dropped
     }
 
-    /// The ports, for whoever made the port.
+    /// The ports, for whoever made the port. What was kept of a
+    /// line goes out first.
     pub fn ports_mut(&mut self) -> &mut P {
+        self.send();
         &mut self.ports
+    }
+}
+
+impl<P: Ports> Drop for Serial<P> {
+    /// A line that was begun is not lost.
+    fn drop(&mut self) {
+        self.send();
     }
 }
 
@@ -176,10 +252,30 @@ impl<P: Ports> fmt::Write for Serial<P> {
     /// A line feed goes out as carriage return and line feed.
     fn write_str(&mut self, s: &str) -> fmt::Result {
         for b in s.bytes() {
-            if b == b'\n' {
-                self.byte(b'\r');
+            if self.turn.is_none() {
+                if b == b'\n' {
+                    self.byte(b'\r');
+                }
+                self.byte(b);
+                continue;
             }
-            self.byte(b);
+            // Kept: room is made first for a line feed's two bytes.
+            if self.used.saturating_add(2) > LINE {
+                self.send();
+            }
+            let mut keep = |byte: u8| {
+                if let Some(place) = self.line.get_mut(self.used) {
+                    *place = byte;
+                    self.used = self.used.saturating_add(1);
+                }
+            };
+            if b == b'\n' {
+                keep(b'\r');
+            }
+            keep(b);
+            if b == b'\n' {
+                self.send();
+            }
         }
         Ok(())
     }
@@ -324,5 +420,109 @@ mod tests {
             [(COM1, b'a'), (COM1, b'\r'), (COM1, b'\n')]
         );
         assert_eq!(s.dropped(), 0);
+    }
+
+    /// With a turn to take, nothing goes out before the line feed,
+    /// the line goes out with the turn and the turn is given back;
+    /// a line longer than is kept goes out in pieces; what was begun
+    /// goes out when the port is asked for, when the core leaves the
+    /// turn to stop the machine, and when the port is let go.
+    #[test]
+    fn with_a_turn_a_line_goes_out_whole_and_the_turn_is_given_back() {
+        use std::boxed::Box;
+        let turn: &'static Stopping = Box::leak(Box::new(Stopping::new()));
+        let text = |s: &mut Serial<Fake>| -> std::string::String {
+            s.ports
+                .written
+                .iter()
+                .map(|(_, b)| char::from(*b))
+                .collect()
+        };
+        let mut s = Serial::resume(fake(0), COM1);
+        s.in_turn(turn, 2);
+        s.write_str("columen: core ").unwrap();
+        s.decimal(2);
+        assert_eq!(s.ports.written, []);
+        s.write_str(" runs\nnext").unwrap();
+        assert_eq!(text(&mut s), "columen: core 2 runs\r\n");
+        // Given back: another core has it at once.
+        assert!(turn.speak(3, || false));
+        // While another core has it this one waits its looks out,
+        // and then writes all the same; the other's turn is not
+        // taken from it.
+        s.write_str(" line\n").unwrap();
+        assert_eq!(text(&mut s), "columen: core 2 runs\r\nnext line\r\n");
+        assert!(!turn.speak(4, || false));
+        turn.spoke(3);
+        // A long line: every byte once, in order, in pieces.
+        let long: std::string::String = (0..400)
+            .map(|i| char::from(b'a' + (i % 26) as u8))
+            .collect();
+        s.ports.written.clear();
+        s.write_str(&long).unwrap();
+        assert!(s.ports.written.len() >= 400 - LINE && s.ports.written.len() < 400);
+        s.write_str("\n").unwrap();
+        assert_eq!(text(&mut s), std::format!("{long}\r\n"));
+        // Begun, and the port is asked for.
+        s.ports.written.clear();
+        s.write_str("half").unwrap();
+        assert_eq!(s.ports_mut().written.len(), 4);
+        // Begun, and the core stops the machine: out at once, and
+        // from then on byte by byte with no look at the turn.
+        s.write_str("more").unwrap();
+        assert!(turn.speak(5, || false));
+        s.out_of_turn();
+        s.write_str("\nSTOP").unwrap();
+        assert_eq!(text(&mut s), "halfmore\r\nSTOP");
+        assert!(!turn.speak(2, || false));
+        turn.spoke(5);
+    }
+
+    /// Four cores that write lines at once: every line comes out
+    /// whole.
+    #[test]
+    fn lines_of_cores_that_write_at_once_do_not_fall_into_each_other() {
+        use std::boxed::Box;
+        use std::sync::{Arc, Mutex};
+        struct Shared(Arc<Mutex<Vec<u8>>>);
+        impl Ports for Shared {
+            fn read(&mut self, _: u16) -> u8 {
+                READY
+            }
+            fn write(&mut self, _: u16, byte: u8) {
+                self.0.lock().unwrap().push(byte);
+                std::thread::yield_now();
+            }
+        }
+        let turn: &'static Stopping = Box::leak(Box::new(Stopping::new()));
+        let out = Arc::new(Mutex::new(Vec::new()));
+        std::thread::scope(|scope| {
+            for core in 0..4u32 {
+                let out = out.clone();
+                scope.spawn(move || {
+                    let mut s = Serial::resume(Shared(out), COM1);
+                    s.in_turn(turn, core);
+                    for n in 0..200u64 {
+                        s.text("core ");
+                        s.decimal(u64::from(core));
+                        s.text(" says ");
+                        s.decimal(n);
+                        s.text("\n");
+                    }
+                });
+            }
+        });
+        let out = out.lock().unwrap().clone();
+        let text = std::string::String::from_utf8(out).unwrap();
+        let mut next = [0u64; 4];
+        for line in text.split("\r\n").filter(|l| !l.is_empty()) {
+            let words: Vec<&str> = line.split(' ').collect();
+            assert_eq!(words.len(), 4, "{line:?}");
+            assert_eq!((words[0], words[2]), ("core", "says"), "{line:?}");
+            let core: usize = words[1].parse().unwrap();
+            assert_eq!(words[3].parse::<u64>().unwrap(), next[core], "{line:?}");
+            next[core] += 1;
+        }
+        assert_eq!(next, [200; 4]);
     }
 }
