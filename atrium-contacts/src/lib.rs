@@ -6,3 +6,41 @@ pub mod cli;
 
 /// Where Contacts (and its console) reach the persona's Album.
 pub const SOCKET: &str = "/atrium/sockets/contacts/contacts.sock";
+
+use atrium_contacts_decode::{Answer, Ask};
+
+/// Read a vCard file through a decoder session `start` opens: the file
+/// goes over as a descriptor, the cards come back in pages, each page's
+/// JSON bounded by the decoder's frame limit.
+pub fn decode_with<S, C>(start: S, file: std::fs::File) -> Result<cli::Decoded, String>
+where
+    S: FnOnce() -> Result<C, String>,
+    C: FnMut(&Ask, Option<std::fs::File>) -> Result<Answer, String>,
+{
+    let mut call = start()?;
+    let (count, notes) = match call(&Ask::Open, Some(file))? {
+        Answer::Opened { cards, notes } => (cards, notes),
+        _ => return Err("the vCard decoder answered something else".into()),
+    };
+    let mut cards: Vec<album::card::Card> = Vec::new();
+    let mut from = 0u32;
+    loop {
+        let (page, next) = match call(&Ask::Page { from }, None)? {
+            Answer::Page { cards, next } => (cards, next),
+            _ => return Err("the vCard decoder answered something else".into()),
+        };
+        let page: Vec<album::card::Card> = serde_json::from_slice(&page).map_err(|e| format!("the vCard decoder's answer: {e}"))?;
+        cards.extend(page);
+        // The decoder said how many; more than that, or a page that
+        // doesn't move on, is a broken decoder.
+        if cards.len() > usize::try_from(count).unwrap_or(usize::MAX) {
+            return Err("the vCard decoder sent more cards than it read".into());
+        }
+        match next {
+            Some(n) if n > from => from = n,
+            Some(_) => return Err("the vCard decoder went back".into()),
+            None => break,
+        }
+    }
+    Ok(cli::Decoded { cards, notes: notes.into_iter().map(|n| (n.what, n.times)).collect() })
+}

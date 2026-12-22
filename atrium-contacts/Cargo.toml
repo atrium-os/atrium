@@ -13,9 +13,15 @@ path = "src/lib.rs"
 [dependencies]
 album = { path = "../album" }
 atrium-chrome = { path = "../atrium-chrome" }
+atrium-contacts-decode = { path = "../atrium-contacts-decode", default-features = false }
+atrium-message = { path = "../sdk/atrium-message" }
+atrium-worker = { path = "../sdk/atrium-worker" }
+serde_json = "1"
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"
+atrium-contacts-decode = { path = "../atrium-contacts-decode" }
 
 [profile.release]
 panic = "abort"

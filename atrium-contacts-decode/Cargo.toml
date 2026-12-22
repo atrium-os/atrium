@@ -1,0 +1,32 @@
+[package]
+name = "atrium-contacts-decode"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "The system's vCard decoder (contacts.md §4, §11): reads vCard files in a jail of its own for Contacts and any app naming decoders = [\"contacts\"]; and the vCard writer."
+
+[features]
+# The parser and the worker. Contacts uses only the wire and the writer,
+# with default-features = false, so it links no parser.
+default = ["decode"]
+decode = ["dep:atrium-worker"]
+
+[dependencies]
+album = { path = "../album" }
+atrium-message = { path = "../sdk/atrium-message" }
+atrium-worker = { path = "../sdk/atrium-worker", optional = true }
+serde_json = "1"
+
+[[bin]]
+name = "atrium-contacts-decode"
+path = "src/main.rs"
+required-features = ["decode"]
+
+[profile.release]
+panic = "abort"
+
+[dev-dependencies]
+tempfile = "3"
+atrium-message = { path = "../sdk/atrium-message" }
+serde_json = "1"

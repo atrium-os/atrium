@@ -1,10 +1,20 @@
 use album::store::Store;
 use album::wire::{answer, Request, Reply};
-use atrium_contacts::cli::{run, Done};
+use atrium_contacts::cli::{run, Decoded, Done, Env};
 
 struct Book {
     _d: tempfile::TempDir,
     s: Store,
+}
+
+impl Env for Book {
+    fn album(&mut self, r: &Request) -> Result<Reply, String> {
+        Ok(answer(&mut self.s, r.clone(), 1000))
+    }
+    fn decode(&mut self, file: std::fs::File) -> Result<Decoded, String> {
+        let mut d = atrium_contacts_decode::decode::Decoder::default();
+        atrium_contacts::decode_with(|| Ok(move |a: &atrium_contacts_decode::Ask, f| d.call(a.clone(), f)), file)
+    }
 }
 
 impl Book {
@@ -16,9 +26,7 @@ impl Book {
     fn run(&mut self, args: &[&str], tty: bool) -> (Done, String) {
         let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
         let mut out = Vec::new();
-        let s = &mut self.s;
-        let mut ask = |r: &Request| -> Result<Reply, String> { Ok(answer(s, r.clone(), 1000)) };
-        let done = run(&args, &mut ask, &mut out, tty);
+        let done = run(&args, self, &mut out, tty);
         (done, String::from_utf8(out).unwrap())
     }
     fn ok(&mut self, args: &[&str]) -> String {
@@ -82,4 +90,42 @@ fn what_others_wrote_reaches_a_terminal_shown_not_obeyed() {
     // Escapes never get in at all.
     let (d, _) = b.run(&["add", "--given", "a\u{1b}[2J"], false);
     assert_eq!(d.status, 1);
+}
+
+#[test]
+fn import_reads_through_the_decoder_and_leaves_out_likely_duplicates() {
+    let mut b = Book::new();
+    b.ok(&["add", "--given", "Ada", "--family", "Lovelace", "--email", "ada@example.org"]);
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("in.vcf");
+    std::fs::write(&f, "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:A. Lovelace\r\nEMAIL:ADA@example.org\r\nEND:VCARD\r\nBEGIN:VCARD\r\nVERSION:3.0\r\nN:Babbage;Charles;;;\r\nTEL;TYPE=WORK:+44 1\r\nPHOTO:abc\r\nEND:VCARD\r\n").unwrap();
+    let out = b.ok(&["import", f.to_str().unwrap()]);
+    assert!(out.starts_with("1 added\n1 look like ones you have"), "{out}");
+    assert!(out.contains("left out: photos"), "{out}");
+    assert_eq!(b.ok(&["count"]), "2\n");
+    let out = b.ok(&["import", "--keep-both", f.to_str().unwrap()]);
+    assert!(out.starts_with("2 added\n"), "{out}");
+    // Export writes what import reads.
+    let v = b.ok(&["export"]);
+    assert_eq!(v.matches("BEGIN:VCARD").count(), 4);
+    std::fs::write(&f, &v).unwrap();
+    let mut c = Book::new();
+    assert!(c.ok(&["import", "--keep-both", f.to_str().unwrap()]).starts_with("4 added"));
+    assert_eq!(c.ok(&["find", "babbage"]).lines().count(), 2);
+    // Only regular files, never through a link.
+    let link = dir.path().join("link.vcf");
+    std::os::unix::fs::symlink(&f, &link).unwrap();
+    let (d, _) = b.run(&["import", link.to_str().unwrap()], false);
+    assert_eq!(d.status, 1);
+    let (d, _) = b.run(&["import", dir.path().to_str().unwrap()], false);
+    assert_eq!(d.status, 1);
+}
+
+#[test]
+fn export_can_take_one_group() {
+    let mut b = Book::new();
+    b.ok(&["add", "--given", "A", "--group", "Family"]);
+    b.ok(&["add", "--given", "B", "--group", "Work"]);
+    let v = b.ok(&["export", "--group", "Family"]);
+    assert!(v.contains("FN:A\r\n") && !v.contains("FN:B\r\n"), "{v}");
 }

@@ -3,8 +3,8 @@
 > **Status.** Accepted 2026-12-22: Shankar chose the shared store with
 > the picker and completion (§9 Q1(a), Q2(a)), CardDAV later and Mail's
 > history kept as Mail's (Q3(a), Q4(a)). Completion is drawn in a
-> `contact-field` slot per the design review (§10). C0 built (§11),
-> not yet run in a VM; C1 next.
+> `contact-field` slot per the design review (§10). C0 (§11) and C1
+> (§12) built, not yet run in a VM; C2 the window next.
 > Item 10 of the everyday-apps list (image-viewer.md §8). Closes Mail's
 > open D8 for contacts (mail.md §14.2, §17 D8); Calendar's CalDAV stays
 > its own (calendar.md §6).
@@ -217,3 +217,46 @@ These changes replace what §2 and §4 say where the two differ.
   installed Contacts to run in. Tests: 13 store and wire, 2 card, 3
   command, on the host; album and atrium-contacts type-check for FreeBSD;
   portcullisd checks for FreeBSD (its tests don't build on Linux).
+
+## 12. C1 as built (2026-12-22): vCard in and out
+
+- **Decoder** (`atrium-contacts-decode/`, `org.atrium.contacts-decode`,
+  system worker `contacts`, `_contactsdec` 65063,
+  `scripts/contacts-decode-bundle.sh`): any app naming
+  `decoders = ["contacts"]` (Contacts; Mail later, for vCard attachments)
+  hands it the file as a descriptor; it runs in a one-shot jail with no
+  capability, in capability mode, and answers `Opened {cards, notes}`
+  then pages of cards as JSON (at most 4 MiB a page, 6 MiB a frame).
+  Written here, no vCard crate: the subset is small and every bound is
+  ours. It reads vCard 2.1 (bare types, quoted-printable, Latin-1),
+  3.0 and 4.0; Apple's grouped `X-ABLabel` labels and yearless
+  birthdays (`X-APPLE-OMIT-YEAR`); folded lines. Bounds: the file 64 MiB,
+  100,000 cards, a logical line 256 KiB, 1,024 properties a card, 32
+  values a field; a card that fails `Card::check` is left out whole,
+  never cut. What it leaves out is counted and said ("photos, logos,
+  sounds and keys (not kept yet)", "cards inside cards" (2.1 AGENT),
+  "cards with no name…", "a line too long", …). Controls are dropped
+  (newlines kept only where a field may hold them); `U+2028/9` become
+  newlines or spaces.
+- **Unknown properties** are kept as tokens with their parameters and
+  their one-line value still escaped, and written back as they came
+  (review L1); the writer checks the name and value again, so a stored
+  card that didn't pass `check` still can't end the card or start
+  another property.
+- **Writer** (`atrium-contacts-decode/src/write.rs`, without the
+  `decode` feature, so Contacts links no parser): vCard 4.0, every text
+  value escaped, parameter values quoted or stripped of `"`, lines folded
+  at 75 bytes on character boundaries, `UID:urn:uuid:` from the card's id
+  unless the card kept a UID of its own. Read back it gives the same card
+  (test).
+- **`contacts import FILE [--keep-both]`**: opens only a regular file
+  (`O_NOFOLLOW`, at most 64 MiB), sends it to the decoder, puts each
+  card through Album (which checks it again). Cards sharing an email or
+  a number with one already kept are left out unless `--keep-both`
+  (merging with a preview is the window's, C2). **`contacts export
+  [--group G]`** writes vCard 4.0 to standard output.
+- Not yet: photos (they need the image decoder and a size; later),
+  merging, Contacts' manifest naming `decoders = ["contacts"]` (C2,
+  with the window and bundle). Tests: 5 decoder and writer, 2 writer
+  unit, 5 command (import through the in-process decoder, export
+  round trip, links and folders refused).

@@ -9,6 +9,21 @@ use album::card::{Card, Day, Id, Labeled};
 use album::store::Summary;
 use album::wire::{Reply, Request};
 
+/// What the command reaches: the persona's Album, and the system's vCard
+/// decoder (for `import`; the file goes to it as a descriptor, and this
+/// process never parses it).
+pub trait Env {
+    fn album(&mut self, r: &Request) -> Result<Reply, String>;
+    fn decode(&mut self, file: std::fs::File) -> Result<Decoded, String>;
+}
+
+/// A file's cards, as the decoder read them, and what it left out.
+#[derive(Debug, Default)]
+pub struct Decoded {
+    pub cards: Vec<Card>,
+    pub notes: Vec<(String, u32)>,
+}
+
 pub const HELP: &str = "\
 usage: contacts count
        contacts list [--all]
@@ -20,6 +35,8 @@ usage: contacts count
        contacts deleted
        contacts restore ID
        contacts groups
+       contacts import FILE [--keep-both]
+       contacts export [--group GROUP]   (vCard 4.0 to standard output)
 FIELDS: --given G --family F --name SHOWN --org O --title T --note N
         --email [LABEL=]ADDRESS --phone [LABEL=]NUMBER --link [LABEL=]URL
         --nickname N --group G --birthday YYYY-MM-DD|MM-DD
@@ -44,8 +61,8 @@ fn usage(said: impl Into<String>) -> Done {
 }
 
 /// Run `args` (without the program name). `ask` reaches Album.
-pub fn run(args: &[String], ask: &mut dyn FnMut(&Request) -> Result<Reply, String>, out: &mut dyn Write, tty: bool) -> Done {
-    let mut c = Cli { ask, out, tty };
+pub fn run(args: &[String], env: &mut dyn Env, out: &mut dyn Write, tty: bool) -> Done {
+    let mut c = Cli { env, out, tty };
     let r = match args.first().map(String::as_str) {
         None | Some("help" | "--help" | "-h") => {
             return match writeln!(c.out, "{HELP}") {
@@ -74,9 +91,24 @@ impl From<std::io::Error> for Stop {
 }
 
 struct Cli<'a> {
-    ask: &'a mut dyn FnMut(&Request) -> Result<Reply, String>,
+    env: &'a mut dyn Env,
     out: &'a mut dyn Write,
     tty: bool,
+}
+
+/// Open `path` for reading only if it is a regular file (never a link,
+/// FIFO or device), at most the decoder's limit.
+fn open_regular(path: &str) -> Result<std::fs::File, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path).map_err(|e| e.to_string())?;
+    let m = f.metadata().map_err(|e| e.to_string())?;
+    if !m.is_file() {
+        return Err("not a file".into());
+    }
+    if m.len() > atrium_contacts_decode::MAX_FILE {
+        return Err("larger than 64 MiB".into());
+    }
+    Ok(f)
 }
 
 fn short(id: Id) -> String {
@@ -116,7 +148,7 @@ impl Cli<'_> {
     }
 
     fn call(&mut self, r: &Request) -> Result<Reply, Stop> {
-        match (self.ask)(r) {
+        match self.env.album(r) {
             Ok(Reply::Failed(e)) => Err(Stop::Failed(e.to_string())),
             Ok(r) => Ok(r),
             Err(e) => Err(Stop::Failed(e)),
@@ -254,7 +286,85 @@ impl Cli<'_> {
                 }
                 r => Err(unexpected(&r)),
             },
+            "import" => self.import(args),
+            "export" => {
+                let group = match args {
+                    [] => None,
+                    [f, g] if f == "--group" => Some(g.clone()),
+                    _ => return Err(Stop::Usage("export takes only --group GROUP".into())),
+                };
+                self.export(group.as_deref())
+            }
             other => Err(Stop::Usage(format!("{}: not a contacts command", self.say(other)))),
+        }
+    }
+
+    fn import(&mut self, args: &[String]) -> Result<(), Stop> {
+        let (path, keep_both) = match args {
+            [p] => (p, false),
+            [p, k] | [k, p] if k == "--keep-both" => (p, true),
+            _ => return Err(Stop::Usage("import FILE [--keep-both]".into())),
+        };
+        let file = open_regular(path).map_err(|e| Stop::Failed(format!("{}: {e}", self.say(path))))?;
+        let d = self.env.decode(file).map_err(Stop::Failed)?;
+        let (mut added, mut alike, mut refused) = (0u64, 0u64, Vec::<String>::new());
+        for card in d.cards {
+            // Album checks every card again; ids and revisions are ours.
+            let card = Card { id: 0, rev: 0, ..card };
+            if !keep_both {
+                match self.call(&Request::SamePerson { card: card.clone() })? {
+                    Reply::Ids(ids) if !ids.is_empty() => {
+                        alike += 1;
+                        continue;
+                    }
+                    Reply::Ids(_) => {}
+                    r => return Err(unexpected(&r)),
+                }
+            }
+            match self.env.album(&Request::Put { card }) {
+                Ok(Reply::Card(_)) => added += 1,
+                Ok(Reply::Failed(album::store::Error::Full)) => {
+                    refused.push("the address book is full; the rest were not added".into());
+                    break;
+                }
+                Ok(Reply::Failed(e)) => refused.push(e.to_string()),
+                Ok(r) => return Err(unexpected(&r)),
+                Err(e) => return Err(Stop::Failed(format!("{added} added, then: {e}"))),
+            }
+        }
+        writeln!(self.out, "{added} added")?;
+        if alike > 0 {
+            writeln!(self.out, "{alike} look like ones you have (same email or number): left out; --keep-both adds them")?;
+        }
+        if !refused.is_empty() {
+            writeln!(self.out, "{} not kept ({})", refused.len(), self.say(&refused[0]))?;
+        }
+        for (what, n) in &d.notes {
+            let l = self.say(&format!("left out: {what} ({n})"));
+            writeln!(self.out, "{l}")?;
+        }
+        Ok(())
+    }
+
+    fn export(&mut self, group: Option<&str>) -> Result<(), Stop> {
+        let mut after = None;
+        loop {
+            let (rows, next) = match self.call(&Request::List { after, n: 500 })? {
+                Reply::Page { rows, next } => (rows, next),
+                r => return Err(unexpected(&r)),
+            };
+            for s in &rows {
+                let c = self.get(s.id)?;
+                if group.is_none_or(|g| c.groups.iter().any(|x| x == g)) {
+                    let mut v = String::new();
+                    atrium_contacts_decode::write::card(&c, &mut v);
+                    self.out.write_all(v.as_bytes())?;
+                }
+            }
+            match next {
+                Some(n) => after = Some(n),
+                None => return Ok(()),
+            }
         }
     }
 
