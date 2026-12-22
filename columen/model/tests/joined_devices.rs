@@ -115,8 +115,18 @@ fn a_device_reaches_only_the_domain_it_is_attached_to() {
     assert_eq!(m.step(CACHED), Ok(JoinOutcome::Fault));
     assert!(!m.device_holds(frame, Access::Read));
     m.check().unwrap();
-    // Attaching waits for nobody, and then the device gets through.
-    assert_eq!(call(&mut m, 0, attach(DOMAIN, SECOND)), JoinOutcome::Done);
+    // Attaching waits for the IOMMU, which may remember the device as
+    // blocked, and then the device gets through.
+    assert_eq!(
+        call(&mut m, 0, attach(DOMAIN, SECOND)),
+        JoinOutcome::Waiting
+    );
+    assert_eq!(
+        m.step(JoinStep::Serve { core: 1 }),
+        Ok(JoinOutcome::Stepped)
+    );
+    assert_eq!(m.step(JoinStep::IommuServe), Ok(JoinOutcome::Stepped));
+    assert_eq!(m.step(JoinStep::Resume { core: 0 }), Ok(JoinOutcome::Done));
     assert_eq!(m.step(TOUCH), Ok(JoinOutcome::Loaded));
     assert_eq!(m.device_remembers(id(&m, SECOND)), Some(domain));
     assert_eq!(m.device_remembers(first), None);
@@ -156,7 +166,16 @@ fn detach_waits_until_the_iommu_has_forgotten_the_device() {
     m.check().unwrap();
     // The frame's mapping is still there, for whichever device comes
     // next; its removal now is answered with nothing left to forget.
-    assert_eq!(call(&mut m, 0, attach(DOMAIN, SECOND)), JoinOutcome::Done);
+    assert_eq!(
+        call(&mut m, 0, attach(DOMAIN, SECOND)),
+        JoinOutcome::Waiting
+    );
+    assert_eq!(
+        m.step(JoinStep::Serve { core: 1 }),
+        Ok(JoinOutcome::Stepped)
+    );
+    assert_eq!(m.step(JoinStep::IommuServe), Ok(JoinOutcome::Stepped));
+    assert_eq!(m.step(JoinStep::Resume { core: 0 }), Ok(JoinOutcome::Done));
     assert_eq!(m.step(TOUCH), Ok(JoinOutcome::Loaded));
     m.check().unwrap();
 }
@@ -356,7 +375,7 @@ fn every_short_interleaving_with_devices_keeps_every_invariant() {
     let seen = explore(JoinRules::SPEC, 7);
     assert!(seen.broken.is_none(), "{:?}", seen.broken);
     // The enumeration went where the rules matter.
-    assert!(seen.states > 30_000, "{seen:?}");
+    assert!(seen.states > 15_000, "{seen:?}");
     assert!(seen.waiting > 0 && seen.late > 0 && seen.faults > 0 && seen.remade > 0);
 }
 

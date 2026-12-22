@@ -497,6 +497,7 @@ mod tests {
             devices: &[],
             cores: None,
             kernel_half: None,
+            groups: None,
             owned: &[],
             more: &[],
         };
@@ -557,6 +558,7 @@ mod tests {
                 devices: &devices,
                 cores: None,
                 kernel_half: Some(Phys::new(half).unwrap()),
+                groups: None,
                 owned: &[],
                 more: &[],
             };
@@ -613,6 +615,7 @@ mod tests {
                 devices: regions.get(..devices).unwrap_or(&[]),
                 cores: None,
                 kernel_half: Some(at(0x9000)),
+                groups: None,
                 owned: &owned,
                 more,
             };
@@ -764,6 +767,7 @@ mod tests {
                     record_full: 2,
                 }),
                 kernel_half: half.map(|h| Phys::new(h).unwrap()),
+                groups: None,
                 owned,
                 more: &[],
             };
@@ -871,6 +875,7 @@ mod tests {
                 devices,
                 cores: None,
                 kernel_half: None,
+                groups: None,
                 owned: &[],
                 more: &[],
             };

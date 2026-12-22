@@ -1186,6 +1186,7 @@ pub fn boot<P: Platform>(
         devices: &[],
         cores: Some(core_memory(core_base)),
         kernel_half: Some(template),
+        groups: None,
         owned,
     };
     let mut told = Told {

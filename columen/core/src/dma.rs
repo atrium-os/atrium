@@ -9,8 +9,18 @@
 //! front of is the root task's to decide, so making one needs the
 //! IommuControl capability.
 
+//!
+//! Which devices a domain stands in front of is said with
+//! `DmaDomain.Attach` and a capability to a Device object: one for
+//! each group of devices the IOMMU can tell apart, issued by the
+//! group's number to whoever holds the IommuControl capability. A
+//! device is attached to one domain or to none, and to none it is
+//! blocked. The IOMMU is told when the call's record is posted, and
+//! the call is over when the IOMMU has answered.
+
+use crate::handle::{CapWord, Header, NewHeader};
 use crate::kernel::{has, Kernel, SlotName, Stop};
-use crate::mem::Mem;
+use crate::mem::{Fault, Mem};
 use columen_abi::{Error, ObjectType, Rights};
 
 impl<M: Mem> Kernel<M> {
@@ -38,5 +48,205 @@ impl<M: Mem> Kernel<M> {
             return Err(Error::NoRights.into());
         }
         self.make(untyped, ObjectType::DmaDomain, 0, &[dst])
+    }
+
+    /// `IommuControl.IssueDevice`: make the Device object of a group,
+    /// and put the capability to it in the empty slot `dst`. One for
+    /// a group at a time: the next when the last capability to this
+    /// one is gone.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind` and `NoRights` (needs
+    /// the write right) for `control`; `BadArgument` for a group the
+    /// machine does not have; `AlreadyMapped` while the group's Device
+    /// object exists; `InvalidSlot`, `OccupiedSlot` and
+    /// `RevokeInProgress` for `dst`.
+    pub fn issue_device(
+        &mut self,
+        control: SlotName,
+        group: u16,
+        dst: SlotName,
+    ) -> Result<(), Stop> {
+        self.written(control, ObjectType::IommuControl)?;
+        let at = self
+            .groups
+            .and_then(|g| g.header_of(group))
+            .ok_or(Error::BadArgument)?;
+        if self.group(group)?.is_some() {
+            return Err(Error::AlreadyMapped.into());
+        }
+        let slot = self.validate(dst)?;
+        if !slot.is_empty(&self.mem)? {
+            return Err(Error::OccupiedSlot.into());
+        }
+        if self.blocked(dst.cnode)? {
+            return Err(Error::RevokeInProgress.into());
+        }
+        // Commit. Nothing below is refused. A Device object is its
+        // header: there is nothing else to it.
+        let born = self.stamp()?;
+        let v = Header::create(
+            &mut self.mem,
+            self.keys,
+            at,
+            NewHeader {
+                kind: ObjectType::Device,
+                body: at,
+                bits: columen_abi::OBJECT_HEADER_BITS,
+                parent: None,
+                born,
+                device: false,
+                zeroed: true,
+            },
+        )?;
+        v.set_caps(&mut self.mem, 1)?;
+        slot.fill(
+            &mut self.mem,
+            self.keys,
+            CapWord {
+                object: v,
+                kind: ObjectType::Device,
+                rights: Rights::ALL,
+                zombie: false,
+                revoking: false,
+                device: None,
+            },
+            0,
+            born,
+        )?;
+        Ok(())
+    }
+
+    /// `DmaDomain.Attach`: from now on what the device asks goes
+    /// through the domain. Needs the write right on both.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`;
+    /// `AlreadyMapped` if the device is attached, to this domain or to
+    /// another.
+    pub fn attach(&mut self, domain: SlotName, device: SlotName) -> Result<(), Stop> {
+        let d = self.written(domain, ObjectType::DmaDomain)?.object;
+        let v = self.written(device, ObjectType::Device)?.object;
+        if v.attached(&self.mem, self.keys)?.is_some() {
+            return Err(Error::AlreadyMapped.into());
+        }
+        let n = d
+            .devices(&self.mem)?
+            .checked_add(1)
+            .ok_or(Fault::Corrupt(d.at()))?;
+        d.set_devices(&mut self.mem, n)?;
+        v.set_attached(&mut self.mem, Some(d))?;
+        self.change(v)?;
+        Ok(())
+    }
+
+    /// `DmaDomain.Detach`: the device is blocked again. Needs the
+    /// write right on both.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`; `NotMapped`
+    /// if the device is not attached to this domain.
+    pub fn detach_from(&mut self, domain: SlotName, device: SlotName) -> Result<(), Stop> {
+        let d = self.written(domain, ObjectType::DmaDomain)?.object;
+        let v = self.written(device, ObjectType::Device)?.object;
+        if v.attached(&self.mem, self.keys)? != Some(d) {
+            return Err(Error::NotMapped.into());
+        }
+        self.detach_device(v, true)?;
+        Ok(())
+    }
+
+    /// The device lets go of its domain, if it has one, and the domain
+    /// of it. A domain that `stays` and is left with no device is
+    /// named in the record: the IOMMU forgets all of it now, because
+    /// it is told nothing of a domain that stands in front of no
+    /// device.
+    pub(crate) fn detach_device(&mut self, v: Header, stays: bool) -> Result<(), Fault> {
+        let Some(d) = v.attached(&self.mem, self.keys)? else {
+            return Ok(());
+        };
+        let left = d
+            .devices(&self.mem)?
+            .checked_sub(1)
+            .ok_or(Fault::Corrupt(d.at()))?;
+        d.set_devices(&mut self.mem, left)?;
+        v.set_attached(&mut self.mem, None)?;
+        self.change(v)?;
+        if stays && left == 0 {
+            self.note_space(d)?;
+        }
+        Ok(())
+    }
+
+    /// The last capability to a domain is gone: every device attached
+    /// to it is blocked again. One look at each group.
+    pub(crate) fn detach_devices(&mut self, d: Header) -> Result<(), Fault> {
+        let count = self.groups.map_or(0, |g| g.count);
+        for n in 0..count {
+            if let Some(v) = self.group(n)? {
+                if v.attached(&self.mem, self.keys)? == Some(d) {
+                    self.detach_device(v, false)?;
+                }
+            }
+        }
+        if d.devices(&self.mem)? != 0 {
+            return Err(Fault::Corrupt(d.at()));
+        }
+        Ok(())
+    }
+
+    /// The Device object of group `n`, while there is one.
+    ///
+    /// # Errors
+    /// A fault if what is there is no Device object.
+    pub fn group(&self, n: u16) -> Result<Option<Header>, Fault> {
+        let Some(at) = self.groups.and_then(|g| g.header_of(n)) else {
+            return Ok(None);
+        };
+        let Some(v) = Header::find(&self.mem, self.keys, at)? else {
+            return Ok(None);
+        };
+        if v.kind(&self.mem)? != ObjectType::Device {
+            return Err(Fault::Corrupt(at));
+        }
+        Ok(Some(v))
+    }
+
+    /// Which group a Device object is of.
+    ///
+    /// # Errors
+    /// `Corrupt` if it is not at a group's place.
+    pub fn group_of(&self, v: Header) -> Result<u16, Fault> {
+        self.groups
+            .and_then(|g| g.group_of(v.at()))
+            .ok_or(Fault::Corrupt(v.at()))
+    }
+
+    /// Note that the call in progress changed what the device is
+    /// attached to. Where no record is kept there is no IOMMU to tell.
+    fn change(&mut self, v: Header) -> Result<(), Fault> {
+        let n = self.group_of(v)?;
+        if self.cores.is_none() {
+            return Ok(());
+        }
+        let bit = 1u64
+            .checked_shl(u32::from(n % 64))
+            .ok_or(Fault::Corrupt(v.at()))?;
+        let word = self
+            .changed
+            .get_mut(usize::from(n / 64))
+            .ok_or(Fault::Corrupt(v.at()))?;
+        *word |= bit;
+        Ok(())
+    }
+
+    pub(crate) fn is_changed(&self, n: u16) -> bool {
+        self.changed
+            .get(usize::from(n / 64))
+            .is_some_and(|w| w.checked_shr(u32::from(n % 64)).unwrap_or(0) & 1 == 1)
+    }
+
+    pub(crate) fn any_changed(&self) -> bool {
+        self.changed.iter().any(|w| *w != 0)
     }
 }

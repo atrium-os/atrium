@@ -2,10 +2,11 @@
 //! design §5e, H5-7).
 //!
 //! A `Device` stands for one group of functions the machine cannot
-//! tell apart. The kernel makes one for each group at boot and gives
-//! them to the root task; none is ever made from memory. A device is
-//! attached to one DMA domain at most, and while it is attached to
-//! none the IOMMU refuses everything it asks.
+//! tell apart. None is ever made from memory: the holder of the
+//! IommuControl capability has the one for a group issued, by the
+//! group's number, and there is one for a group at a time. A device
+//! is attached to one DMA domain at most, and while it is attached
+//! to none the IOMMU refuses everything it asks.
 //!
 //! - **Attaching needs both capabilities with the write right**: which
 //!   device stands behind which domain is decided by whoever holds
@@ -46,6 +47,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 })
                 .find(|slot| s.slot(*slot).is_ok_and(|x| x.cap.is_none()))
                 .ok_or(Error::BadArgument)?;
+            s.groups = s.groups.checked_add(1).ok_or(Error::BadArgument)?;
             let offset = u64::try_from(n)
                 .ok()
                 .and_then(|n| n.checked_shl(u32::from(EXEC_GRANT_BITS)))
@@ -88,6 +90,89 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                     .is_some_and(|c| c.kind == Kind::Device)
             })
             .nth(n)
+    }
+
+    /// A state whose machine has `groups` groups of devices and no
+    /// `Device` issued yet.
+    #[must_use]
+    pub fn with_group_count(mut self, groups: u16) -> Self {
+        self.groups = groups;
+        self
+    }
+
+    /// Which group the object stands for, if it is a `Device`.
+    pub fn group_of(&self, device: ObjId) -> Option<u16> {
+        let o = self.obj(device).ok()?;
+        if o.kind != Some(Kind::Device) {
+            return None;
+        }
+        let offset = o.base.checked_sub(1u64 << 53)?;
+        u16::try_from(offset.checked_shr(u32::from(EXEC_GRANT_BITS))?).ok()
+    }
+
+    /// `IommuControl.IssueDevice`: the `Device` of a group, into the
+    /// empty slot `dst`. Needs the write right on the control
+    /// capability. One for a group at a time: the next when the last
+    /// capability to this one is gone.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights` for
+    /// `control`; `BadArgument` for a group the machine does not
+    /// have; `AlreadyMapped` while the group's device exists;
+    /// `InvalidSlot`, `OccupiedSlot`, `RevokeInProgress` for `dst`;
+    /// `NoObjects`.
+    pub fn issue_device(
+        &mut self,
+        control: SlotRef,
+        group: u16,
+        dst: SlotRef,
+    ) -> Result<(), Error> {
+        self.written(control, Kind::IommuControl)?;
+        if group >= self.groups {
+            return Err(Error::BadArgument);
+        }
+        let issued = (0..OBJS)
+            .filter_map(|i| u16::try_from(i).ok().map(ObjId))
+            .any(|id| self.group_of(id) == Some(group));
+        if issued {
+            return Err(Error::AlreadyMapped);
+        }
+        self.validate(dst)?;
+        if self.slot(dst)?.cap.is_some() {
+            return Err(Error::OccupiedSlot);
+        }
+        if self.blocked(dst.cnode)? {
+            return Err(Error::RevokeInProgress);
+        }
+        let id = (0..OBJS)
+            .filter_map(|i| u16::try_from(i).ok().map(ObjId))
+            .find(|id| self.obj(*id).is_ok_and(|o| o.kind.is_none()))
+            .ok_or(Error::NoObjects)?;
+        let offset = u64::from(group)
+            .checked_shl(u32::from(EXEC_GRANT_BITS))
+            .ok_or(Error::Internal)?;
+        let born = self.stamp()?;
+        *self.obj_mut(id)? = Obj {
+            kind: Some(Kind::Device),
+            base: (1u64 << 53) | offset,
+            bits: EXEC_GRANT_BITS,
+            caps: 1,
+            born,
+            zeroed: true,
+            ..Obj::FREE
+        };
+        let slot = self.slot_mut(dst)?;
+        slot.cap = Some(Cap {
+            obj: id,
+            kind: Kind::Device,
+            rights: Rights::ALL,
+            badge: 0,
+            bound: None,
+            ticket: None,
+        });
+        slot.born = born;
+        slot.depth = 0;
+        Ok(())
     }
 
     /// `DmaDomain.Attach`: from now on what the device asks goes

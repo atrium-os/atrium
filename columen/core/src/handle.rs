@@ -150,6 +150,15 @@ impl Header {
         )
     }
 
+    /// The header at `at`, if one is there.
+    ///
+    /// # Errors
+    /// `BadAddress` if `at` is not an aligned address; `NoMemory`.
+    pub(crate) fn find<M: Mem>(m: &M, keys: Keys, at: Phys) -> Result<Option<Header>, Fault> {
+        let at = Self::aligned(at.raw())?;
+        Ok(Self::verified(m, keys, at)?.then_some(Header(at)))
+    }
+
     /// The header a stored link leads to, verified.
     ///
     /// # Errors
