@@ -24506,7 +24506,7 @@ snap_next:
 			for (uint32_t _vi = 0; _lp != NULL && !gc_walk_abort;
 			    _vi++) {
 				tessera_gc_root_t _gr;
-				uint64_t _vg = 0, _vgen = 0;
+				uint64_t _vg = 0, _vdom = 0, _vgen = 0;
 				int _grc = tessera_manifest_gc_root_at(_lp, _vi, &_gr);
 				if (_grc == TESSERA_ENOENT)
 					break;
@@ -24518,7 +24518,7 @@ snap_next:
 				if ((_gr.flags & TESSERA_GC_ROOT_VERSION) == 0)
 					continue;  /* no other kind of root yet */
 				if (!tessera_version_name_parse(_gr.name,
-				    _gr.name_len, &_vg, &_vgen)) {
+				    _gr.name_len, &_vg, &_vdom, &_vgen)) {
 					_GC_ABORT("versions-name", TESSERA_ECORRUPT);
 					break;
 				}
@@ -38453,6 +38453,7 @@ struct tessera_bk_job {
 	uint64_t                domain;
 	sbintime_t              deadline;
 	uint64_t                rgen;       /* restore: the version */
+	uint64_t                rdom;       /* restore: its origin domain */
 	struct vnode           *rvp;        /* restore: the directory, held */
 	/* The worker's. */
 	struct mount           *smp, *dmp;
@@ -38997,7 +38998,8 @@ tessera_bk_roots_done(tessera_manifest_parser_t *p, uint8_t *bytes)
 
 /* The disk's newest version of the group (0: none). */
 static int
-tessera_bk_newest(struct tessera_mount *t, uint64_t group, uint64_t *gen)
+tessera_bk_newest(struct tessera_mount *t, uint64_t group, uint64_t domain,
+    uint64_t *gen)
 {
 	tessera_inode_record_t rec;
 	tessera_manifest_parser_t *p;
@@ -39009,8 +39011,8 @@ tessera_bk_newest(struct tessera_mount *t, uint64_t group, uint64_t *gen)
 	*gen = 0;
 	rc = tessera_bk_roots_read(t, &rec, &have, &p, &bytes);
 	if (rc == 0 && p != NULL &&
-	    (rc = tessera_bk_errno(tessera_version_roots(p, group, &v, 1,
-	    &n))) == 0 && n > 0)
+	    (rc = tessera_bk_errno(tessera_version_roots(p, group, domain, &v,
+	    1, &n))) == 0 && n > 0)
 		*gen = v.generation;
 	tessera_bk_roots_done(p, bytes);
 	return (rc);
@@ -39351,9 +39353,9 @@ tessera_bk_begin(struct tessera_bk_job *j)
 	tessera_fs_flush_gate_exit(s);
 	if (rc != 0)
 		return (rc);
-	/* Generation: newer than the disk's newest of the group. */
+	/* Generation: newer than the disk's newest of the domain. */
 	sx_xlock(&tessera_bk_roots_sx);
-	rc = tessera_bk_newest(t, j->group, &newest);
+	rc = tessera_bk_newest(t, j->group, j->domain, &newest);
 	sx_xunlock(&tessera_bk_roots_sx);
 	if (rc == 0 && j->gen <= newest)
 		rc = EALREADY;
@@ -39473,7 +39475,7 @@ tessera_bk_run(struct tessera_bk_job *j)
 		break;
 	}
 
-	tessera_version_name(j->group, j->gen, name);
+	tessera_version_name(j->group, j->domain, j->gen, name);
 	memset(&root, 0, sizeof(root));
 	root.name = name;
 	root.name_len = TESSERA_VERSION_NAME_LEN;
@@ -39482,7 +39484,7 @@ tessera_bk_run(struct tessera_bk_job *j)
 	root.created_at_ns = (uint64_t)time_second * 1000000000ull;
 	sx_xlock(&tessera_bk_roots_sx);
 	/* Again under the lock: another copy may have recorded a newer one. */
-	rc = tessera_bk_newest(j->dst, j->group, &newest);
+	rc = tessera_bk_newest(j->dst, j->group, j->domain, &newest);
 	if (rc == 0 && j->gen <= newest)
 		rc = EALREADY;
 	if (rc == 0)
@@ -39533,10 +39535,10 @@ SYSCTL_UINT(_kern_tessera, OID_AUTO, backup_restore_fail_at, CTLFLAG_RW,
     &tessera_bk_restore_fail_at, 0,
     "Fail the put of this restored record (tests only; 0 off)");
 
-/* The set of version `gen` of `group` on disk t. */
+/* The set of version `gen` of (group, domain) on disk t. */
 static int
 tessera_bk_version_find(struct tessera_mount *t, uint64_t group,
-    uint64_t gen, tessera_hash_t set)
+    uint64_t domain, uint64_t gen, tessera_hash_t set)
 {
 	tessera_inode_record_t rec;
 	tessera_manifest_parser_t *p;
@@ -39548,12 +39550,12 @@ tessera_bk_version_find(struct tessera_mount *t, uint64_t group,
 	sx_xlock(&tessera_bk_roots_sx);
 	rc = tessera_bk_roots_read(t, &rec, &have, &p, &bytes);
 	if (rc == 0)
-		rc = tessera_bk_errno(tessera_version_roots(p, group, NULL, 0,
-		    &n));
+		rc = tessera_bk_errno(tessera_version_roots(p, group, domain,
+		    NULL, 0, &n));
 	if (rc == 0 && n > 0) {
 		v = malloc((size_t)n * sizeof(*v), M_TESSERA, M_WAITOK);
-		rc = tessera_bk_errno(tessera_version_roots(p, group, v, n,
-		    &k));
+		rc = tessera_bk_errno(tessera_version_roots(p, group, domain,
+		    v, n, &k));
 	}
 	tessera_bk_roots_done(p, bytes);
 	sx_xunlock(&tessera_bk_roots_sx);
@@ -39773,7 +39775,8 @@ tessera_bk_restore_begin(struct tessera_bk_job *j,
 	}
 	explicit_bzero(&td, sizeof(td));
 	if (rc == 0)
-		rc = tessera_bk_version_find(s, j->group, j->rgen, j->set);
+		rc = tessera_bk_version_find(s, j->group, j->rdom, j->rgen,
+		    j->set);
 	if (rc == 0)
 		rc = tessera_bk_recv_take(j->dst, j->group, &j->recv);
 	return (rc);
@@ -40219,7 +40222,7 @@ tessera_bk_list_ioctl(struct tessera_bk_list *a)
 	uint32_t n = 0, k;
 	int have, rc;
 
-	if (a->cap > 4096 || (a->cap > 0 && a->out == NULL))
+	if (a->cap > 4096 || (a->cap > 0 && a->out == NULL) || a->domain == 0)
 		return (EINVAL);
 	if ((rc = tessera_bk_disk(a->vol_uuid, a->group, 0, &mp)) != 0)
 		return (rc);
@@ -40229,8 +40232,8 @@ tessera_bk_list_ioctl(struct tessera_bk_list *a)
 	sx_xlock(&tessera_bk_roots_sx);
 	rc = tessera_bk_roots_read(VFSTOTESSERA(mp), &rec, &have, &p, &bytes);
 	if (rc == 0)
-		rc = tessera_bk_errno(tessera_version_roots(p, a->group, v,
-		    a->cap, &n));
+		rc = tessera_bk_errno(tessera_version_roots(p, a->group,
+		    a->domain, v, a->cap, &n));
 	tessera_bk_roots_done(p, bytes);
 	sx_xunlock(&tessera_bk_roots_sx);
 	if (rc == 0) {
@@ -40280,20 +40283,20 @@ tessera_bk_retire_ioctl(struct tessera_bk_retire *a)
 	uint32_t n = 0;
 	int have, rc;
 
-	if (a->generation == 0)
+	if (a->generation == 0 || a->domain == 0)
 		return (EINVAL);
 	if ((rc = tessera_bk_disk(a->vol_uuid, a->group, 1, &mp)) != 0)
 		return (rc);
 	sx_xlock(&tessera_bk_roots_sx);
 	rc = tessera_bk_roots_read(VFSTOTESSERA(mp), &rec, &have, &p, &bytes);
 	if (rc == 0)
-		rc = tessera_bk_errno(tessera_version_roots(p, a->group, &v, 1,
-		    &n));
+		rc = tessera_bk_errno(tessera_version_roots(p, a->group,
+		    a->domain, &v, 1, &n));
 	tessera_bk_roots_done(p, bytes);
 	if (rc == 0 && n > 0 && v.generation == a->generation)
 		rc = EBUSY;
 	if (rc == 0) {
-		tessera_version_name(a->group, a->generation, name);
+		tessera_version_name(a->group, a->domain, a->generation, name);
 		rc = tessera_bk_roots_edit(VFSTOTESSERA(mp), NULL, name,
 		    sizeof(name), 0, &cgen);
 	}
@@ -40315,6 +40318,10 @@ tessera_bk_copy_ioctl(struct tessera_bk_session *s, struct tessera_bk_copy *a)
 	mtx_lock(&tessera_bk_mtx);
 	if ((j = s->job) == NULL) {
 		mtx_unlock(&tessera_bk_mtx);
+		/* Versions are named by domain: 0 names none (and would make
+		 * a root no parser accepts). */
+		if (a->domain == 0)
+			return (EINVAL);
 		nj = malloc(sizeof(*nj), M_TESSERA, M_WAITOK | M_ZERO);
 		memcpy(nj->src_uuid, a->src_uuid, 16);
 		memcpy(nj->dst_uuid, a->dst_uuid, 16);
@@ -40438,7 +40445,7 @@ tessera_bk_restore_ioctl(struct tessera_bk_session *s,
 	if ((j = s->job) == NULL) {
 		mtx_unlock(&tessera_bk_mtx);
 		if (a->pad != 0 || a->generation == 0 || a->group == 0 ||
-		    a->group > TESSERA_KEY_GROUP_ID_MAX)
+		    a->domain == 0 || a->group > TESSERA_KEY_GROUP_ID_MAX)
 			return (EINVAL);
 		if ((err = tessera_bk_restore_dir(td, a->dir_fd, &vp, &mp)) !=
 		    0)
@@ -40448,6 +40455,7 @@ tessera_bk_restore_ioctl(struct tessera_bk_session *s,
 		memcpy(nj->src_uuid, a->vol_uuid, 16);
 		nj->group = a->group;
 		nj->rgen = a->generation;
+		nj->rdom = a->domain;
 		nj->rvp = vp;
 		nj->dmp = mp;
 		nj->deadline = s->opened + TESSERA_BK_LIFETIME;
@@ -40477,7 +40485,8 @@ undo:
 	}
 	if (j->kind != TESSERA_BK_JOB_RESTORE ||
 	    memcmp(j->src_uuid, a->vol_uuid, 16) != 0 ||
-	    j->group != a->group || j->rgen != a->generation) {
+	    j->group != a->group || j->rdom != a->domain ||
+	    j->rgen != a->generation) {
 		mtx_unlock(&tessera_bk_mtx);
 		return (EBUSY);
 	}

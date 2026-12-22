@@ -11,9 +11,10 @@
  *   tessera-backup domain DIR                  prints DIR's quota domain id
  *   tessera-backup copy SRC_UUID DOMAIN DST_UUID
  *       prints "generation N blobs N bytes N"
- *   tessera-backup list UUID GROUP             one "generation N" per line
- *   tessera-backup retire UUID GROUP GENERATION
- *   tessera-backup restore UUID GROUP GENERATION DIR [unlimited]
+ *   tessera-backup list UUID GROUP DOMAIN      one "generation N" per line
+ *   tessera-backup retire UUID GROUP DOMAIN GENERATION
+ *   tessera-backup restore UUID GROUP DOMAIN GENERATION DIR [unlimited]
+ *       DOMAIN: the origin domain's id, as copy was given it
  *       DIR is opened and limited to CAP_FSTAT (not with "unlimited"),
  *       and a dup of it kept: after the restore, opening or stat'ing a
  *       restored name through the dup must be refused; prints
@@ -91,9 +92,9 @@ usage(void)
 	    "       tessera-backup adopt DIR KEY_ID GROUP KEY_UUID\n"
 	    "       tessera-backup domain DIR\n"
 	    "       tessera-backup copy SRC_UUID DOMAIN DST_UUID\n"
-	    "       tessera-backup list UUID GROUP\n"
-	    "       tessera-backup retire UUID GROUP GENERATION\n"
-	    "       tessera-backup restore UUID GROUP GENERATION DIR "
+	    "       tessera-backup list UUID GROUP DOMAIN\n"
+	    "       tessera-backup retire UUID GROUP DOMAIN GENERATION\n"
+	    "       tessera-backup restore UUID GROUP DOMAIN GENERATION DIR "
 	    "[unlimited]\n");
 	exit(2);
 }
@@ -185,7 +186,7 @@ main(int argc, char **argv)
 		    (uintmax_t)c.bytes);
 		return (0);
 	}
-	if (strcmp(argv[1], "list") == 0 && argc == 4) {
+	if (strcmp(argv[1], "list") == 0 && argc == 5) {
 		struct tessera_bk_version v[64];
 		struct tessera_bk_list l;
 		int fd = session();
@@ -194,6 +195,7 @@ main(int argc, char **argv)
 		if (unhex16(argv[2], l.vol_uuid) != 0)
 			usage();
 		l.group = num(argv[3]);
+		l.domain = num(argv[4]);
 		l.cap = 64;
 		l.out = v;
 		if (ioctl(fd, TESSERA_BK_LIST, &l) != 0)
@@ -202,7 +204,7 @@ main(int argc, char **argv)
 			printf("generation %ju\n", (uintmax_t)v[i].generation);
 		return (0);
 	}
-	if (strcmp(argv[1], "retire") == 0 && argc == 5) {
+	if (strcmp(argv[1], "retire") == 0 && argc == 6) {
 		struct tessera_bk_retire t;
 		int fd = session();
 
@@ -210,27 +212,29 @@ main(int argc, char **argv)
 		if (unhex16(argv[2], t.vol_uuid) != 0)
 			usage();
 		t.group = num(argv[3]);
-		t.generation = num(argv[4]);
+		t.domain = num(argv[4]);
+		t.generation = num(argv[5]);
 		if (ioctl(fd, TESSERA_BK_RETIRE, &t) != 0)
 			return (refused("TESSERA_BK_RETIRE"));
 		printf("retired\n");
 		return (0);
 	}
-	if (strcmp(argv[1], "restore") == 0 && (argc == 6 || argc == 7)) {
+	if (strcmp(argv[1], "restore") == 0 && (argc == 7 || argc == 8)) {
 		struct tessera_bk_restore b;
 		cap_rights_t rights;
 		int fd, dfd, dup_fd, r, e;
 
-		if (argc == 7 && strcmp(argv[6], "unlimited") != 0)
+		if (argc == 8 && strcmp(argv[7], "unlimited") != 0)
 			usage();
 		memset(&b, 0, sizeof(b));
 		if (unhex16(argv[2], b.vol_uuid) != 0)
 			usage();
 		b.group = num(argv[3]);
-		b.generation = num(argv[4]);
-		if ((dfd = open(argv[5], O_RDONLY | O_DIRECTORY)) < 0)
-			return (refused(argv[5]));
-		if (argc == 6 && cap_rights_limit(dfd,
+		b.domain = num(argv[4]);
+		b.generation = num(argv[5]);
+		if ((dfd = open(argv[6], O_RDONLY | O_DIRECTORY)) < 0)
+			return (refused(argv[6]));
+		if (argc == 7 && cap_rights_limit(dfd,
 		    cap_rights_init(&rights, CAP_FSTAT)) != 0)
 			return (refused("cap_rights_limit"));
 		b.dir_fd = dfd;
@@ -266,7 +270,7 @@ main(int argc, char **argv)
 				e = fe;
 			r = e;
 		}
-		if (argc == 6 && r == -1) {
+		if (argc == 7 && r == -1) {
 			fprintf(stderr, "a restored name was reached through "
 			    "the dup\n");
 			return (1);

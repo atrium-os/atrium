@@ -64,7 +64,7 @@ fi
 EVIDENCE_DIR="${EVIDENCE_DIR:-$ROOT/scratch/backup-vm-check-$ARCH}"
 
 # host + stage + 16 guest checks + poweroff
-gate_begin backup-vm-check 19
+gate_begin backup-vm-check 20
 
 if [ "$ARCH" = aarch64 ]; then
     [ "$HOST_OS" = Darwin ] && [ "$HOST_ARCH" = arm64 ] \
@@ -241,14 +241,16 @@ mkdir -p "$M" "$B"
 if tessera-keyload load "$D/vk.key" $VK_ID $SRC_UUID >/dev/null &&
    tessera-keyload format $VK_ID $SRC_UUID $SDEV >/dev/null &&
    mount -t tessera $SDEV $M &&
-   mkdir -p $M/personal $M/work &&
+   mkdir -p $M/personal $M/papps $M/work &&
    tessera-quota-set $M/personal 134217728 &&
+   tessera-quota-set $M/papps 67108864 &&
    tessera-quota-set $M/work 67108864 &&
    tessera-keyload load-group "$D/pk.key" $PK_ID $SRC_UUID 101 >/dev/null &&
    tessera-keyload load-group "$D/wk.key" $WK_ID $SRC_UUID 102 >/dev/null &&
    tessera-keyload group-create $M $PK_ID 101 &&
    tessera-keyload group-create $M $WK_ID 102 &&
    tessera-keyload quota-group $M/personal 101 &&
+   tessera-keyload quota-group $M/papps 101 &&
    tessera-keyload quota-group $M/work 102; then
     P=$M/personal/docs
     mkdir -p $P/sub
@@ -260,11 +262,15 @@ if tessera-keyload load "$D/vk.key" $VK_ID $SRC_UUID >/dev/null &&
     mkfifo $P/f
     cp /bin/echo $P/su && chmod 4755 $P/su
     sync
+    echo "app data" > $M/papps/settings
+    sync
     DOM=$(tessera-backup domain $M/personal)
-    rep source_volume 0 "sealed source; Personal domain $DOM in group 101"
+    DOM2=$(tessera-backup domain $M/papps)
+    rep source_volume 0 "sealed source; Personal domains $DOM and $DOM2 in group 101"
 else
     rep source_volume 1 "source setup failed"
     DOM=0
+    DOM2=0
 fi
 
 # 2. The disk: a backup disk that adopts group 101 under the source's key uuid.
@@ -300,15 +306,28 @@ else
     rep copy_second_incremental 1 "copy: $(cat "$D/c2.err") $C2 (first $C1)"
 fi
 
+# The group's other domain (its app data), copied after the first with no
+# commit between: its own versions, not refused as an older generation of
+# the group, and the first domain's list unchanged.
+C3=$(tessera-backup copy $SRC_UUID $DOM2 $DSK_UUID 2>"$D/c3.err")
+G3=$(echo "$C3" | awk '{print $2}')
+L3=$(tessera-backup list $DSK_UUID 101 $DOM2 2>&1 | tr '\n' ' ')
+if [ -n "$G3" ] && [ "${G3:-0}" -gt 0 ] && [ "$L3" = "generation $G3 " ] &&
+   [ "$DOM2" != "$DOM" ]; then
+    rep second_domain 0 "domain $DOM2: $C3"
+else
+    rep second_domain 1 "copy of domain $DOM2: $(cat "$D/c3.err") $C3; list [$L3]"
+fi
+
 # 5-6. Both listed, newest first, and still there after a GC pass on the disk.
-L=$(tessera-backup list $DSK_UUID 101 2>&1 | tr '\n' ' ')
+L=$(tessera-backup list $DSK_UUID 101 $DOM 2>&1 | tr '\n' ' ')
 if [ "$L" = "generation $G2 generation $G1 " ]; then
     rep list_two 0 "$L"
 else
     rep list_two 1 "list: [$L] want $G2 then $G1"
 fi
 tessera-gc $B >/dev/null 2>&1
-L=$(tessera-backup list $DSK_UUID 101 2>&1 | tr '\n' ' ')
+L=$(tessera-backup list $DSK_UUID 101 $DOM 2>&1 | tr '\n' ' ')
 if [ "$L" = "generation $G2 generation $G1 " ] &&
    dmesg | grep -q "backup version backup/"; then
     rep gc_keeps_versions 0 "after GC: $L"
@@ -317,14 +336,14 @@ else
 fi
 
 # 7-8. Retire: never the newest; the oldest goes.
-tessera-backup retire $DSK_UUID 101 $G2 >/dev/null 2>"$D/r1.err"
+tessera-backup retire $DSK_UUID 101 $DOM $G2 >/dev/null 2>"$D/r1.err"
 if [ "$(why "$D/r1.err")" = "Device busy" ]; then
     rep retire_newest_refused 0 "EBUSY for the newest"
 else
     rep retire_newest_refused 1 "retire newest: $(cat "$D/r1.err")"
 fi
-if tessera-backup retire $DSK_UUID 101 $G1 >/dev/null 2>"$D/r2.err" &&
-   [ "$(tessera-backup list $DSK_UUID 101 | tr '\n' ' ')" = "generation $G2 " ]; then
+if tessera-backup retire $DSK_UUID 101 $DOM $G1 >/dev/null 2>"$D/r2.err" &&
+   [ "$(tessera-backup list $DSK_UUID 101 $DOM | tr '\n' ' ')" = "generation $G2 " ]; then
     rep retire_oldest 0 "generation $G1 retired"
 else
     rep retire_oldest 1 "retire oldest: $(cat "$D/r2.err")"
@@ -333,21 +352,21 @@ fi
 # 9-11. Restore refusals.
 mkdir -p $M/personal/r1 $M/personal/r2 $M/work/r
 touch $M/personal/r2/x
-tessera-backup restore $DSK_UUID 101 $G2 $M/personal/r1 unlimited >/dev/null 2>"$D/x1.err"
+tessera-backup restore $DSK_UUID 101 $DOM $G2 $M/personal/r1 unlimited >/dev/null 2>"$D/x1.err"
 W=$(why "$D/x1.err")
 if [ "$W" = "Capabilities insufficient" ] && [ -z "$(ls -A $M/personal/r1)" ]; then
     rep restore_refuses_unlimited 0 "ENOTCAPABLE for a descriptor with all rights"
 else
     rep restore_refuses_unlimited 1 "unlimited: [$W] $(cat "$D/x1.err")"
 fi
-tessera-backup restore $DSK_UUID 101 $G2 $M/personal/r2 >/dev/null 2>"$D/x2.err"
+tessera-backup restore $DSK_UUID 101 $DOM $G2 $M/personal/r2 >/dev/null 2>"$D/x2.err"
 W=$(why "$D/x2.err")
 if [ "$W" = "Directory not empty" ] && [ "$(ls -A $M/personal/r2)" = "x" ]; then
     rep restore_refuses_nonempty 0 "ENOTEMPTY"
 else
     rep restore_refuses_nonempty 1 "not empty: [$W] $(cat "$D/x2.err")"
 fi
-tessera-backup restore $DSK_UUID 101 $G2 $M/work/r >/dev/null 2>"$D/x3.err"
+tessera-backup restore $DSK_UUID 101 $DOM $G2 $M/work/r >/dev/null 2>"$D/x3.err"
 W=$(why "$D/x3.err")
 if [ "$W" = "Operation not permitted" ] && [ -z "$(ls -A $M/work/r)" ]; then
     rep restore_refuses_other_group 0 "EPERM for a folder in group 102"
@@ -364,7 +383,7 @@ same() {
     done
     return 0
 }
-RS=$(tessera-backup restore $DSK_UUID 101 $G2 $M/personal/r1 2>"$D/x4.err")
+RS=$(tessera-backup restore $DSK_UUID 101 $DOM $G2 $M/personal/r1 2>"$D/x4.err")
 if [ $? -eq 0 ] && same > "$D/same.out" && [ "$(cat $R/b.txt)" = "second words" ] &&
    echo "$RS" | grep -q 'dup refused$'; then
     rep restore_version 0 "$RS; files match, descriptor consumed"
@@ -383,7 +402,7 @@ fi
 # 14. A put failing halfway: every record put is taken back.
 mkdir -p $M/personal/r3
 sysctl kern.tessera.backup_restore_fail_at=3 >/dev/null
-tessera-backup restore $DSK_UUID 101 $G2 $M/personal/r3 >/dev/null 2>"$D/x5.err"
+tessera-backup restore $DSK_UUID 101 $DOM $G2 $M/personal/r3 >/dev/null 2>"$D/x5.err"
 W=$(why "$D/x5.err")
 sysctl kern.tessera.backup_restore_fail_at=0 >/dev/null
 if [ "$W" = "Input/output error" ] && [ -z "$(ls -A $M/personal/r3)" ] &&

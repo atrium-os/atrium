@@ -910,3 +910,38 @@ caught):
   persona's copies when it is unlocked. The VM check is owed with B2c:
   mount while Work is locked, unlock Work, then BK_COPY no longer answers
   EACCES.
+
+### 13.9 Versions per folder (2026-12-22, found while planning horreumd)
+
+A persona's key group is not one quota domain. portcullisd puts each of a
+persona's folders in the group as its own domain: Personal's parts of
+`~/.atrium` (root and files), a named persona's overlay folder, and its
+visible folders. Versions were named `backup/<group>/<generation>`, and
+BK_COPY refused a generation at or below the group's newest. So the second
+domain's copy at the same commit answered EALREADY, which §13.3 treats as
+fine. That domain would never have been backed up, and the failure was
+silent. Domains copied at different commits would have interleaved under
+one name, which would break retention and restore.
+
+- A version is now per (group, domain). It is named
+  `backup/<group>/<domain>/<generation>` (57 bytes; domain nonzero), with
+  the domain's id on the origin volume, as BK_COPY was given it. The core's
+  `tessera_version_roots(p, group, domain, …)` lists one domain's versions.
+  `tessera_version_domains(p, group, …)` lists the domains a group has
+  versions of, for the new machine (B4). Dropping a group (crypto-erase)
+  takes every domain's versions.
+- The kernel's newest check is per domain. BK_LIST, BK_RETIRE and
+  BK_RESTORE take `domain` (structs 64, 40 and 56 bytes), and BK_COPY
+  refuses domain 0. Nothing else changes. The salt and dedup policy check
+  against the disk's one kept domain record per group still holds, because
+  every domain of a group has the same (SALTED is not built, so salts are
+  zero).
+- horreumd copies each of a persona's domains in turn, one copy at a time,
+  and keeps versions per folder (`wire::Folder`). STATUS shows each folder's
+  newest. LIST, RETIRE and RESTORE name the folder.
+- Host tests: version names with domains, two domains at one generation,
+  domains listed, the group drop (core, ASan; 4 planted faults caught).
+  `scripts/backup-vm-check.sh` gains `second_domain` (20 checks): the
+  group's second domain copied right after the first, its own version, and
+  the first's list unchanged. The kernel is syntax-checked only; the VM
+  run is owed.

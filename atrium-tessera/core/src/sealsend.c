@@ -1914,27 +1914,33 @@ vunhex(const char *in, uint64_t *v)
 }
 
 void
-tessera_version_name(uint64_t group, uint64_t generation,
+tessera_version_name(uint64_t group, uint64_t domain, uint64_t generation,
     char out[TESSERA_VERSION_NAME_LEN])
 {
 	memcpy(out, VPREFIX, 7);
 	vhex(group, out + 7);
 	out[23] = '/';
-	vhex(generation, out + 24);
+	vhex(domain, out + 24);
+	out[40] = '/';
+	vhex(generation, out + 41);
 }
 
 int
 tessera_version_name_parse(const char *name, size_t len, uint64_t *group,
-    uint64_t *generation)
+    uint64_t *domain, uint64_t *generation)
 {
-	uint64_t g, n;
+	uint64_t g, d, n;
 
 	if (name == NULL || len != TESSERA_VERSION_NAME_LEN ||
 	    memcmp(name, VPREFIX, 7) != 0 || name[23] != '/' ||
-	    !vunhex(name + 7, &g) || !vunhex(name + 24, &n) || g == 0)
+	    name[40] != '/' || !vunhex(name + 7, &g) ||
+	    !vunhex(name + 24, &d) || !vunhex(name + 41, &n) || g == 0 ||
+	    d == 0)
 		return (0);
 	if (group != NULL)
 		*group = g;
+	if (domain != NULL)
+		*domain = d;
 	if (generation != NULL)
 		*generation = n;
 	return (1);
@@ -1998,14 +2004,14 @@ tessera_gc_roots_edit(const tessera_manifest_parser_t *old,
 
 int
 tessera_version_roots(const tessera_manifest_parser_t *p, uint64_t group,
-    tessera_version_root_t *out, uint32_t cap, uint32_t *n)
+    uint64_t domain, tessera_version_root_t *out, uint32_t cap, uint32_t *n)
 {
 	tessera_gc_root_t e;
-	uint64_t g, gen;
+	uint64_t g, d, gen;
 	uint32_t total = 0, k = 0;
 	int rc;
 
-	if (n == NULL || group == 0 || (cap > 0 && out == NULL))
+	if (n == NULL || group == 0 || domain == 0 || (cap > 0 && out == NULL))
 		return (TESSERA_EINVAL);
 	*n = 0;
 	if (p == NULL)
@@ -2024,13 +2030,13 @@ tessera_version_roots(const tessera_manifest_parser_t *p, uint64_t group,
 			if ((e.flags & TESSERA_GC_ROOT_VERSION) == 0)
 				continue;
 			if (!tessera_version_name_parse(e.name, e.name_len, &g,
-			    &gen) || gen == 0)
+			    &d, &gen) || gen == 0)
 				return (TESSERA_ECORRUPT);
-			if (g != group)
+			if (g != group || d != domain)
 				continue;
 			/* tessera_manifest_gc_root_at refuses a list out of
 			 * name order, and fixed-width hex names order one
-			 * group's roots by generation: ascending here. */
+			 * domain's roots by generation: ascending here. */
 			if (pass == 1 && total - 1 - k < cap) {
 				tessera_version_root_t *o = &out[total - 1 - k];
 				o->generation = gen;
@@ -2043,6 +2049,43 @@ tessera_version_roots(const tessera_manifest_parser_t *p, uint64_t group,
 	}
 	*n = total;
 	return (TESSERA_OK);
+}
+
+int
+tessera_version_domains(const tessera_manifest_parser_t *p, uint64_t group,
+    uint64_t *out, uint32_t cap, uint32_t *n)
+{
+	tessera_gc_root_t e;
+	uint64_t g, d, last = 0;
+	int rc;
+
+	if (n == NULL || group == 0 || (cap > 0 && out == NULL))
+		return (TESSERA_EINVAL);
+	*n = 0;
+	if (p == NULL)
+		return (TESSERA_OK);
+	if (tessera_manifest_parser_kind(p) != TESSERA_MFT_GC_ROOT_LIST)
+		return (TESSERA_ECORRUPT);
+	for (uint32_t i = 0;; i++) {
+		rc = tessera_manifest_gc_root_at(p, i, &e);
+		if (rc == TESSERA_ENOENT)
+			return (TESSERA_OK);
+		if (rc != TESSERA_OK)
+			return (rc);
+		if ((e.flags & TESSERA_GC_ROOT_VERSION) == 0)
+			continue;
+		if (!tessera_version_name_parse(e.name, e.name_len, &g, &d,
+		    NULL))
+			return (TESSERA_ECORRUPT);
+		/* Names are in order, so one group's domains come ascending
+		 * and each one's versions together. */
+		if (g != group || d == last)
+			continue;
+		if (*n < cap)
+			out[*n] = d;
+		(*n)++;
+		last = d;
+	}
 }
 
 int
@@ -2068,7 +2111,7 @@ tessera_gc_roots_drop_group(const tessera_manifest_parser_t *old,
 			return (rc);
 		if ((e.flags & TESSERA_GC_ROOT_VERSION) != 0) {
 			if (!tessera_version_name_parse(e.name, e.name_len, &g,
-			    NULL))
+			    NULL, NULL))
 				return (TESSERA_ECORRUPT);
 			if (g == group) {
 				(*dropped)++;

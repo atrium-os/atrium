@@ -20,18 +20,22 @@ pub const NOW_SPACING_NS: u64 = 10 * 60 * 1_000_000_000;
 pub type Disk = String;
 /// A persona: None is Personal.
 pub type Persona = Option<String>;
+/// One of a persona's folders (its app data, its files), by its quota
+/// domain's id on the volume it was copied from; each has its own
+/// versions. Never 0.
+pub type Folder = u64;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Request {
     Status,
-    List { disk: Disk, persona: Persona },
+    List { disk: Disk, persona: Persona, folder: Folder },
     Now { persona: Persona },
-    /// Curia only, with the person's press bound to these three.
-    Retire { disk: Disk, persona: Persona, generation: u64, press: String },
+    /// Curia only, with the person's press bound to these four.
+    Retire { disk: Disk, persona: Persona, folder: Folder, generation: u64, press: String },
     /// Scrinium only, with the press, and the new folder's CAP_FSTAT
     /// descriptor as the message's one descriptor (B2-H1).
-    Restore { disk: Disk, persona: Persona, generation: u64, press: String },
+    Restore { disk: Disk, persona: Persona, folder: Folder, generation: u64, press: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,9 +47,18 @@ pub struct Version {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct FolderStatus {
+    pub folder: Folder,
+    /// What the person calls it (from where it is), if known here.
+    pub name: Option<String>,
+    pub newest: Option<Version>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PersonaStatus {
     pub persona: Persona,
-    pub newest: Option<Version>,
+    pub folders: Vec<FolderStatus>,
     /// The last copy's failure, in words.
     pub error: Option<String>,
     /// When the next copy is due (Unix ns), if one is.
@@ -146,9 +159,9 @@ pub fn allowed(caller: &Caller, req: &Request) -> Result<Scope, String> {
         Caller::Persona(p) => Scope::Only(p.clone()),
         Caller::Other => return Err("backups answer only the person and their personas".into()),
     };
-    let names = |disk: Option<&str>, persona: &Persona| -> Result<(), String> {
-        if disk.is_some_and(|d| !disk_ok(d)) {
-            return Err("not a disk".into());
+    let names = |disk: Option<(&str, Folder)>, persona: &Persona| -> Result<(), String> {
+        if disk.is_some_and(|(d, f)| !disk_ok(d) || f == 0) {
+            return Err("not a disk and folder".into());
         }
         if !persona_ok(persona) {
             return Err("not a persona".into());
@@ -160,23 +173,23 @@ pub fn allowed(caller: &Caller, req: &Request) -> Result<Scope, String> {
     };
     match req {
         Request::Status => {}
-        Request::List { disk, persona } => names(Some(disk), persona)?,
+        Request::List { disk, persona, folder } => names(Some((disk, *folder)), persona)?,
         Request::Now { persona } => names(None, persona)?,
-        Request::Retire { disk, persona, press, .. } => {
+        Request::Retire { disk, persona, folder, press, .. } => {
             if *caller != Caller::Curia {
                 return Err("a version is retired only from Settings".into());
             }
-            names(Some(disk), persona)?;
+            names(Some((disk, *folder)), persona)?;
             if !press_ok(press) {
                 return Err("not a press".into());
             }
         }
-        Request::Restore { disk, persona, press, .. } => {
+        Request::Restore { disk, persona, folder, press, .. } => {
             // B2-H1: the folder comes from Scrinium, never an app.
             if *caller != Caller::Scrinium {
                 return Err("a restore is started only from Files or Settings".into());
             }
-            names(Some(disk), persona)?;
+            names(Some((disk, *folder)), persona)?;
             if !press_ok(press) {
                 return Err("not a press".into());
             }
@@ -245,7 +258,7 @@ mod tests {
 
     #[test]
     fn restore_only_from_scrinium() {
-        let r = Request::Restore { disk: D.into(), persona: None, generation: 3, press: press() };
+        let r = Request::Restore { disk: D.into(), persona: None, folder: 4, generation: 3, press: press() };
         assert_eq!(allowed(&Caller::Scrinium, &r), Ok(Scope::All));
         for c in [Caller::Login, Caller::Curia, Caller::Persona(None), Caller::Other] {
             assert!(allowed(&c, &r).is_err(), "{c:?}");
@@ -253,13 +266,13 @@ mod tests {
         assert!(takes_descriptor(&r));
         assert!(!takes_descriptor(&Request::Status));
         // Without a press, or with a malformed one.
-        let bad = Request::Restore { disk: D.into(), persona: None, generation: 3, press: "x".into() };
+        let bad = Request::Restore { disk: D.into(), persona: None, folder: 4, generation: 3, press: "x".into() };
         assert!(allowed(&Caller::Scrinium, &bad).is_err());
     }
 
     #[test]
     fn retire_only_from_curia() {
-        let r = Request::Retire { disk: D.into(), persona: work(), generation: 3, press: press() };
+        let r = Request::Retire { disk: D.into(), persona: work(), folder: 4, generation: 3, press: press() };
         assert_eq!(allowed(&Caller::Curia, &r), Ok(Scope::All));
         for c in [Caller::Login, Caller::Scrinium, Caller::Persona(work()), Caller::Other] {
             assert!(allowed(&c, &r).is_err(), "{c:?}");
@@ -270,8 +283,8 @@ mod tests {
     fn a_persona_sees_only_itself() {
         let me = Caller::Persona(work());
         assert_eq!(allowed(&me, &Request::Status), Ok(Scope::Only(work())));
-        assert!(allowed(&me, &Request::List { disk: D.into(), persona: work() }).is_ok());
-        assert!(allowed(&me, &Request::List { disk: D.into(), persona: None }).is_err());
+        assert!(allowed(&me, &Request::List { disk: D.into(), persona: work(), folder: 4 }).is_ok());
+        assert!(allowed(&me, &Request::List { disk: D.into(), persona: None, folder: 4 }).is_err());
         assert!(allowed(&me, &Request::Now { persona: None }).is_err());
         assert!(allowed(&Caller::Persona(None), &Request::Now { persona: None }).is_ok());
         assert!(allowed(&Caller::Login, &Request::Now { persona: work() }).is_ok());
@@ -282,8 +295,9 @@ mod tests {
 
     #[test]
     fn names_are_checked() {
-        let l = |disk: &str, persona: Persona| allowed(&Caller::Login, &Request::List { disk: disk.into(), persona });
+        let l = |disk: &str, persona: Persona| allowed(&Caller::Login, &Request::List { disk: disk.into(), persona, folder: 4 });
         assert!(l(D, None).is_ok());
+        assert!(allowed(&Caller::Login, &Request::List { disk: D.into(), persona: None, folder: 0 }).is_err(), "folder 0 names none");
         assert!(l(&D.to_uppercase(), None).is_err());
         assert!(l(&D[..30], None).is_err());
         assert!(l(D, Some("personal".into())).is_err());
@@ -303,7 +317,7 @@ mod tests {
         g.push(b' ');
         assert!(decode::<Request>(&g, REQUEST_FLAGS, MAX_REQUEST).is_err());
         // A header announcing more than the limit is refused from the header.
-        let big = Request::List { disk: "a".repeat(5000), persona: None };
+        let big = Request::List { disk: "a".repeat(5000), persona: None, folder: 4 };
         assert!(encode(&big, REQUEST_FLAGS, MAX_REQUEST).is_err());
         let f = encode(&big, REQUEST_FLAGS, usize::MAX).unwrap();
         let head: [u8; envelope::HEADER_LEN] = f[..envelope::HEADER_LEN].try_into().unwrap();

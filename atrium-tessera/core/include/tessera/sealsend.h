@@ -277,14 +277,16 @@ int tessera_restore_symlink_ok(const uint8_t *target, size_t len,
 /* ── versions on a backup disk (backup.md §12.4) ───────────────────── */
 
 /* A version is a GC root (TESSERA_GC_ROOT_VERSION) named
- * "backup/<group>/<generation>", each 16 lowercase hex digits, so names
- * sort by group, then generation. */
-#define TESSERA_VERSION_NAME_LEN 40u
-void tessera_version_name(uint64_t group, uint64_t generation,
-        char out[TESSERA_VERSION_NAME_LEN]);
-/* 1 when `name` is exactly such a name (group nonzero). */
+ * "backup/<group>/<domain>/<generation>", each 16 lowercase hex digits, so
+ * names sort by group, then domain, then generation. A persona's key group
+ * spans several quota domains (its app data and its folders); each domain
+ * has its own versions, named by its id on the origin volume. */
+#define TESSERA_VERSION_NAME_LEN 57u
+void tessera_version_name(uint64_t group, uint64_t domain,
+        uint64_t generation, char out[TESSERA_VERSION_NAME_LEN]);
+/* 1 when `name` is exactly such a name (group and domain nonzero). */
 int  tessera_version_name_parse(const char *name, size_t len,
-        uint64_t *group, uint64_t *generation);
+        uint64_t *group, uint64_t *domain, uint64_t *generation);
 
 /* Edit a GC root list (tessera-fs.md §15.4): copy the roots of `old` (NULL:
  * none) into `b`, an empty GC_ROOT_LIST builder, with `add` (NULL: none) in
@@ -305,13 +307,16 @@ typedef struct {
 	uint64_t created_at_ns;
 	uint8_t  set[32];        /* the version's INODE_SET id */
 } tessera_version_root_t;
-/* The VERSION roots of `group` in list `p` (NULL: none), newest first: the
- * newest min(cap, *n) go in out, *n gets how many there are.
- * TESSERA_ECORRUPT for a malformed root or name, or generations of one
- * group out of order. */
+/* The VERSION roots of (group, domain) in list `p` (NULL: none), newest
+ * first: the newest min(cap, *n) go in out, *n gets how many there are.
+ * TESSERA_ECORRUPT for a malformed root or name. */
 int  tessera_version_roots(const tessera_manifest_parser_t *p,
-         uint64_t group, tessera_version_root_t *out, uint32_t cap,
-         uint32_t *n);
+         uint64_t group, uint64_t domain, tessera_version_root_t *out,
+         uint32_t cap, uint32_t *n);
+/* The domains `group` has versions of in `p`, ascending: the first
+ * min(cap, *n) go in out, *n gets how many there are. */
+int  tessera_version_domains(const tessera_manifest_parser_t *p,
+         uint64_t group, uint64_t *out, uint32_t cap, uint32_t *n);
 
 /* ── a version restored (backup.md §11.1, B1) ──────────────────────── */
 

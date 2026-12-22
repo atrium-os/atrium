@@ -30,6 +30,7 @@ pub struct Version {
 pub struct List {
     pub vol_uuid: [u8; 16],
     pub group: u64,
+    pub domain: u64,
     pub cap: u32,
     pub n: u32,
     pub out: *mut Version,
@@ -43,6 +44,7 @@ pub struct List {
 pub struct Retire {
     pub vol_uuid: [u8; 16],
     pub group: u64,
+    pub domain: u64,
     pub generation: u64,
 }
 
@@ -52,6 +54,7 @@ pub struct Retire {
 pub struct Restore {
     pub vol_uuid: [u8; 16],
     pub group: u64,
+    pub domain: u64,
     pub generation: u64,
     pub dir_fd: i32,
     pub pad: u32,
@@ -60,10 +63,10 @@ pub struct Restore {
 
 const _: () = assert!(std::mem::size_of::<Copy>() == 64);
 const _: () = assert!(std::mem::size_of::<Version>() == 48);
-const _: () = assert!(std::mem::size_of::<Retire>() == 32);
-const _: () = assert!(std::mem::size_of::<Restore>() == 48);
+const _: () = assert!(std::mem::size_of::<Retire>() == 40);
+const _: () = assert!(std::mem::size_of::<Restore>() == 56);
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<List>() == 56);
+const _: () = assert!(std::mem::size_of::<List>() == 64);
 
 /// A BK_LIST answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,13 +153,15 @@ mod device {
             step(self.ioctl(BK_COPY, &mut c).map(|()| c))
         }
 
-        /// The group's versions on `vol`, newest first, and the disk's
-        /// size and free bytes.
-        pub fn list(&self, vol: [u8; 16], group: u64) -> Result<Listed, i32> {
+        /// The versions of one domain of the group on `vol` (the domain by
+        /// its id on the origin volume), newest first, and the disk's size
+        /// and free bytes.
+        pub fn list(&self, vol: [u8; 16], group: u64, domain: u64) -> Result<Listed, i32> {
             let mut buf = vec![Version::default(); LIST_MAX as usize];
             let mut l = List {
                 vol_uuid: vol,
                 group,
+                domain,
                 cap: LIST_MAX,
                 n: 0,
                 out: buf.as_mut_ptr(),
@@ -167,15 +172,15 @@ mod device {
             Ok(Listed { versions: listed(&buf, l.n)?.to_vec(), bytes: l.vol_bytes, free: l.vol_free })
         }
 
-        pub fn retire(&self, vol: [u8; 16], group: u64, generation: u64) -> Result<(), i32> {
-            let mut r = Retire { vol_uuid: vol, group, generation };
+        pub fn retire(&self, vol: [u8; 16], group: u64, domain: u64, generation: u64) -> Result<(), i32> {
+            let mut r = Retire { vol_uuid: vol, group, domain, generation };
             self.ioctl(BK_RETIRE, &mut r)
         }
 
         /// Start a restore into `dir` (CAP_FSTAT only; the kernel closes it
         /// in this process's table on the first call), or poll it with -1.
-        pub fn restore(&self, vol: [u8; 16], group: u64, generation: u64, dir: RawFd) -> Step<u64> {
-            let mut r = Restore { vol_uuid: vol, group, generation, dir_fd: dir, ..Restore::default() };
+        pub fn restore(&self, vol: [u8; 16], group: u64, domain: u64, generation: u64, dir: RawFd) -> Step<u64> {
+            let mut r = Restore { vol_uuid: vol, group, domain, generation, dir_fd: dir, ..Restore::default() };
             step(self.ioctl(BK_RESTORE, &mut r).map(|()| r.inodes))
         }
     }
@@ -186,13 +191,13 @@ mod tests {
     use super::*;
 
     /// The numbers backup.h's `_IOWR('B', 1, struct tessera_bk_copy)` and
-    /// the rest make on FreeBSD (len 64, 56, 32, 48).
+    /// the rest make on FreeBSD (len 64, 64, 40, 56).
     #[test]
     fn ioctl_numbers() {
         assert_eq!(BK_COPY, 0xc040_4201);
-        assert_eq!(BK_LIST, 0xc038_4202);
-        assert_eq!(BK_RETIRE, 0x8020_4203);
-        assert_eq!(BK_RESTORE, 0xc030_4204);
+        assert_eq!(BK_LIST, 0xc040_4202);
+        assert_eq!(BK_RETIRE, 0x8028_4203);
+        assert_eq!(BK_RESTORE, 0xc038_4204);
     }
 
     #[test]
