@@ -7,7 +7,8 @@
 > (§12) and C2 (§13) built, not yet run in a VM; C3 planned (§14) and
 > reviewed; C3a (Limen roles and wire) and C3b (portcullisd launch, read-only
 > Album socket) and C3c (the provider program)
-> built; C3d Mail's picker built; Mail's To/Cc/Bcc on the field (C3e) next.
+> built; C3d Mail's picker and C3e Mail's recipients typed in
+> the field built; a VM run of C0-C3 next.
 > Item 10 of the everyday-apps list (image-viewer.md §8). Closes Mail's
 > open D8 for contacts (mail.md §14.2, §17 D8); Calendar's CalDAV stays
 > its own (calendar.md §6).
@@ -470,3 +471,17 @@ no attendee field yet (its invitations are incoming only); when it gets one
 it uses `contact-field`. Next (C3e): Mail's recipient fields typed in a
 `contact-field` slot, with Mail's own history passed as `Candidates`, which
 replaces Mail's own completion list there.
+
+**C3e as built.** Each compose window asks limend for three `contact-field`
+slots (To, Cc, Bcc), sends `Field { kind: Email }` and Mail's own people as
+`Candidates` (`compose::mail_candidates`: most likely first, addresses Mail
+would send to, names with controls or bidi controls dropped, at most 200).
+A field whose slot came up is drawn as the chosen recipients' chips, each
+with a × that takes it out (`Composer::remove_recipient`), then the slot
+for the typing; `Chosen` adds the address, after `mail_compose::write::address`
+checks it. Without Contacts (no limend, Contacts not installed, refused, or
+the slot lost), the field is Mail's own text field with Mail's own
+completion, as before. Mail's manifest embeds `contact-field`. Owed: `Left`
+moves no focus yet (Pergola has no way to focus a node from outside a
+press), so Tab stays in the slot; Mail's Ctrl+Enter isn't heard while the
+slot has the keyboard. Test: `recipients_typed_in_contacts_show_as_chips_that_come_off`.

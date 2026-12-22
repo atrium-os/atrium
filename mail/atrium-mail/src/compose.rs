@@ -175,6 +175,10 @@ pub struct ComposeUi {
     pub want_people: Option<usize>,
     /// Contacts' picker is up, over the window.
     pub picking_people: bool,
+    /// Recipient fields (To, Cc, Bcc) typed in Contacts' `contact-field`
+    /// slot (contacts.md §14): Mail shows the recipients chosen and the slot
+    /// takes the typing. False: Mail's own text field, as without Contacts.
+    pub in_contacts: [bool; 3],
     /// The suggestion picked with the arrows, for what was typed (§14.2).
     pub pick: (String, usize),
     /// Suggestions put away with Escape, for what was typed.
@@ -227,6 +231,23 @@ pub fn people_picked(bytes: &[u8]) -> Vec<(String, String)> {
         .flat_map(|p| { let name = p.name; p.values.into_iter().filter(|v| v.field == Field::Email).map(move |v| (name.clone(), v.value)) })
         .filter(|(_, a)| mail_compose::write::address(a).is_ok())
         .collect()
+}
+
+/// The slot of recipient field `n` typed in Contacts.
+pub fn field_slot(n: usize) -> pergola::slot::SlotKey {
+    0x5045_4f60 + n as pergola::slot::SlotKey
+}
+
+/// What Mail tells a `contact-field`: Mail's own people, most likely
+/// first, as suggestions it shows beside the book's (never sent back).
+pub fn mail_candidates(people: &[mail_store::people::Person]) -> limen::contacts::ToChild {
+    use limen::contacts::{Candidate, MAX_CANDIDATES, MAX_TEXT};
+    let ok = |s: &str| s.len() <= MAX_TEXT && !s.chars().any(|c| c.is_control() || atrium_chrome::is_bidi_control(c));
+    let list = people.iter()
+        .filter(|p| !p.addr.is_empty() && ok(&p.addr) && mail_compose::write::address(&p.addr).is_ok())
+        .map(|p| Candidate { name: if ok(&p.name) { p.name.clone() } else { String::new() }, value: p.addr.clone() })
+        .take(MAX_CANDIDATES).collect();
+    limen::contacts::ToChild::Candidates { list }
 }
 
 /// What Mail asks Contacts' picker for.
@@ -474,6 +495,23 @@ impl Composer {
         let f = self.ui.get_cloned().want_people?;
         self.ui.update(|u| u.want_people = None);
         Some(f)
+    }
+
+    /// Take recipient `i` out of field `field` (its chip's ×).
+    pub fn remove_recipient(&self, field: usize, i: usize) {
+        let Some(f) = self.address_field(field) else { return };
+        let mut list = parse_list(f.get_cloned().text());
+        if i >= list.len() { return }
+        list.remove(i);
+        let text = if list.is_empty() { String::new() } else { format!("{}, ", format_list(&list)) };
+        f.set(TextEdit::new(&text));
+    }
+
+    /// Whether recipient field `n` is typed in Contacts' slot.
+    pub fn set_in_contacts(&self, n: usize, on: bool) {
+        if n < 3 && self.ui.get_cloned().in_contacts[n] != on {
+            self.ui.update(|u| u.in_contacts[n] = on);
+        }
     }
 
     /// Contacts' picker is up, or gone.
@@ -1369,15 +1407,55 @@ impl View for ComposeView {
             // A recipient field leaves room at its end for Contacts.
             let people_w = row_h - em(16.0);
             let fw = if label == "Subject" { field_w } else { field_w - people_w - em(6.0) };
-            let f = TextField::new(state.clone()).at(16.0 + label_w, fy).width(fw).autofocus(i == 0 && state.get_cloned().text().is_empty());
-            // These rows have explicit coordinates. A flow-layout slot
-            // would replace the field's frame with a slot at the origin.
-            let rect = f.rect;
-            let slot = ctx.push(Node::Rect { rect, fill: Color::TRANSPARENT, radius: 0.0 });
-            f.render(ctx);
-            ctx.pop();
-            if let Some(n) = ["To", "Cc", "Bcc"].iter().position(|l| *l == label) {
-                slots.push((n, slot, rect));
+            let which = ["To", "Cc", "Bcc"].iter().position(|l| *l == label);
+            if let Some(n) = which.filter(|n| ui.in_contacts[*n]) {
+                // Typed in Contacts: the chosen recipients as chips, each
+                // with its ×, then Contacts' slot for the typing. Mail
+                // learns a recipient only when one is chosen there.
+                let h = pergola::theme::size::input_height();
+                let mut x = 16.0 + label_w;
+                let end = 16.0 + label_w + fw;
+                let list = parse_list(state.get_cloned().text());
+                let st = sans(type_size::SM, Weight::Regular, t.text_primary());
+                let mut hidden = 0;
+                for (k, m) in list.iter().enumerate() {
+                    let word = if m.name.is_empty() { m.addr.clone() } else { m.name.clone() };
+                    let word = crate::view::fit_text(&word, type_size::SM, Weight::Regular, em(180.0));
+                    let cw = measure(&word, &st) + em(30.0);
+                    if x + cw > end - em(160.0) {
+                        hidden = list.len() - k;
+                        break;
+                    }
+                    ctx.add(Node::Rect { rect: Rect::new(x, fy + 3.0, cw, h - 6.0), fill: t.bg_surface(), radius: (h - 6.0) / 2.0 });
+                    line(ctx, x + em(10.0), fy + h / 2.0, &word, type_size::SM, Weight::Regular, t.text_primary());
+                    let c = self.c.clone();
+                    let xr = Rect::new(x + cw - em(20.0), fy + 5.0, em(16.0), h - 10.0);
+                    let xid = ctx.push(Node::Rect { rect: xr, fill: Color::TRANSPARENT, radius: 4.0 });
+                    ctx.on_click(xid, move || c.remove_recipient(n, k));
+                    line(ctx, xr.x() + em(3.0), fy + h / 2.0, "×", type_size::SM, Weight::Regular, t.text_secondary());
+                    ctx.pop();
+                    x += cw + em(4.0);
+                }
+                if hidden > 0 {
+                    let more = format!("+{hidden}");
+                    line(ctx, x + em(2.0), fy + h / 2.0, &more, type_size::SM, Weight::Medium, t.text_secondary());
+                    x += measure(&more, &st) + em(8.0);
+                }
+                let sid = ctx.add(Node::Rect { rect: Rect::new(x, fy, (end - x).max(0.0), h), fill: Color::TRANSPARENT, radius: 0.0 });
+                ctx.slot(sid, field_slot(n));
+            } else {
+                let f = TextField::new(state.clone()).at(16.0 + label_w, fy).width(fw).autofocus(i == 0 && state.get_cloned().text().is_empty());
+                // These rows have explicit coordinates. A flow-layout slot
+                // would replace the field's frame with a slot at the origin.
+                let rect = f.rect;
+                let slot = ctx.push(Node::Rect { rect, fill: Color::TRANSPARENT, radius: 0.0 });
+                f.render(ctx);
+                ctx.pop();
+                if let Some(n) = which {
+                    slots.push((n, slot, rect));
+                }
+            }
+            if let Some(n) = which {
                 // Contacts, at the field's end: its picker, for this field.
                 let c = self.c.clone();
                 let size = people_w;

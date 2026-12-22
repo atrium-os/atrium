@@ -665,3 +665,44 @@ fn people_from_contacts_go_into_the_field_they_were_chosen_for() {
     assert_eq!(cc, ["arun@acme.example", "ada@example.org", "grace@navy.mil"]);
     assert!(k.draft().to.is_empty(), "To untouched");
 }
+
+#[test]
+fn recipients_typed_in_contacts_show_as_chips_that_come_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Rc::new(Engine::new(Store::open(dir.path()).unwrap(), Parser { program: "/nonexistent".into() }));
+    let account = engine.store.add_account("priya@example.org").unwrap();
+    engine.store.set_identities(account, &[Identity { name: "Priya Raman".into(), addr: "priya@example.org".into(), signature: String::new() }]).unwrap();
+    let dirty = Arc::new(AtomicBool::new(true));
+    let view = MailView::new(engine.clone(), dirty.clone(), (1280.0, 800.0), move || NOW);
+    let mail = view.mail.clone();
+    let mut main = App::new_with_flag(view, dirty);
+    main.tick();
+    assert!(mail.key(&typed("c"), None));
+    let (c, _) = mail.take_composes().remove(0);
+    let dirty = Arc::new(AtomicBool::new(true));
+    let k = Composer::new(engine.clone(), c, None, dirty.clone(), move || NOW);
+    let mut app = App::new_with_flag(ComposeView::new(k.clone(), (760.0, 640.0)), dirty);
+    k.to.set(TextEdit::new("Ada Lovelace <ada@example.org>, grace@navy.mil, "));
+    app.tick();
+    assert!(!texts(&app).iter().any(|t| t == "Ada Lovelace"), "Mail's own field shows the text");
+    k.set_in_contacts(0, true);
+    app.tick();
+    let t = texts(&app);
+    assert!(t.iter().any(|x| x == "Ada Lovelace") && t.iter().any(|x| x == "grace@navy.mil"), "{t:?}");
+    assert_eq!(t.iter().filter(|x| *x == "×").count(), 2);
+    k.remove_recipient(0, 0);
+    assert_eq!(k.draft().to.iter().map(|m| m.addr.as_str()).collect::<Vec<_>>(), ["grace@navy.mil"]);
+    k.remove_recipient(0, 5);
+    assert_eq!(k.draft().to.len(), 1, "no such chip: nothing");
+
+    // Mail's people as suggestions: addresses Mail would send to, names
+    // without controls, at most 200.
+    let p = |name: &str, addr: &str| mail_store::people::Person { name: name.into(), addr: addr.into(), count: 1, last: 0 };
+    let mut people = vec![p("Ada", "ada@example.org"), p("evil\u{202E}", "x@y.org"), p("Bad", "not an address")];
+    people.extend((0..300).map(|i| p("", &format!("p{i}@example.org"))));
+    let limen::contacts::ToChild::Candidates { list } = atrium_mail::compose::mail_candidates(&people) else { panic!() };
+    assert_eq!(list.len(), limen::contacts::MAX_CANDIDATES);
+    assert_eq!((list[1].name.as_str(), list[1].value.as_str()), ("", "x@y.org"));
+    assert!(list.iter().all(|c| c.value != "not an address"));
+    assert!(limen::contacts::ToChild::decode(&limen::contacts::ToChild::Candidates { list }.encode()).is_some(), "limend takes it");
+}

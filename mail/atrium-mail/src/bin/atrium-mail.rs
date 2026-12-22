@@ -292,6 +292,9 @@ struct ComposeWin {
     attach: Option<limen::proto::EmbedId>,
     /// Contacts' picker, and the recipient field it fills.
     people: Option<(limen::proto::EmbedId, usize)>,
+    /// To, Cc and Bcc typed in Contacts' `contact-field` slots, once asked.
+    fields: [Option<limen::proto::EmbedId>; 3],
+    fields_asked: bool,
 }
 
 /// Open a compose window for `c` (`draft`: the stored draft it continues).
@@ -311,7 +314,7 @@ fn compose_window(engine: &Rc<Engine>, embeds: Option<&Rc<std::cell::RefCell<per
     }
     let view = ComposeView::new(k.clone(), (win.width, win.height));
     let size = view.size.clone();
-    Ok(ComposeWin { raise_after_paint: None, win, app: App::new_with_flag(view, dirty), c: k, size, quote: None, quote_failed: false, attach: None, people: None })
+    Ok(ComposeWin { raise_after_paint: None, win, app: App::new_with_flag(view, dirty), c: k, size, quote: None, quote_failed: false, attach: None, people: None, fields: [None; 3], fields_asked: false })
 }
 
 /// The settings window and Arca's password field in it.
@@ -713,6 +716,31 @@ fn main() {
                     _ => cw.c.ui.set(atrium_mail::compose::ComposeUi { error: Some("Attaching needs the system picker, which isn't running".into()), ..cw.c.ui.get_cloned() }),
                 }
             }
+            // To, Cc and Bcc typed in Contacts (contacts.md §14), with Mail's
+            // own people as suggestions; without Contacts, Mail's fields.
+            if !cw.fields_asked {
+                if let (Some(e), Some(token)) = (&embeds, cw.win.embed_token()) {
+                    cw.fields_asked = true;
+                    let people = engine.store.people(now()).unwrap_or_default();
+                    let candidates = atrium_mail::compose::mail_candidates(&people).encode();
+                    for n in 0..3 {
+                        let ask = limen::contacts::ToChild::Field { kind: limen::contacts::Kind::Email, placeholder: String::new() };
+                        let asked = e.borrow_mut().request("contact-field", token, atrium_mail::compose::field_slot(n))
+                            .and_then(|id| e.borrow_mut().send(id, ask.encode()).map(|_| id))
+                            .and_then(|id| e.borrow_mut().send(id, candidates.clone()).map(|_| id));
+                        match asked {
+                            Ok(id) => {
+                                cw.fields[n] = Some(id);
+                                cw.c.set_in_contacts(n, true);
+                            }
+                            Err(err) => {
+                                eprintln!("atrium-mail: recipients typed in Mail's own fields: {err:?}");
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             // Contacts beside a recipient field: Contacts' picker over the
             // window, on the press just made (limend spends it).
             if let Some(field) = cw.c.take_people_ask() {
@@ -762,6 +790,11 @@ fn main() {
                     }
                     if let Some((e, _)) = cw.people.take() {
                         let _ = embeds.borrow_mut().detach_embed(e);
+                    }
+                    for f in cw.fields.iter_mut() {
+                        if let Some(e) = f.take() {
+                            let _ = embeds.borrow_mut().detach_embed(e);
+                        }
                     }
                 }
             }
@@ -1245,6 +1278,25 @@ fn main() {
                             if let Some(cw) = composes.iter_mut().find(|c| c.attach == Some(embed)) {
                                 cw.attach = None;
                                 cw.c.set_attaching(false);
+                            }
+                        }
+                    }
+                    // A recipient chosen in a field typed in Contacts.
+                    Ok(Some(limen::proto::ParentEvent::Message { embed, bytes })) if composes.iter().any(|c| c.fields.contains(&Some(embed))) => {
+                        if let Some(cw) = composes.iter().find(|c| c.fields.contains(&Some(embed))) {
+                            let n = cw.fields.iter().position(|f| *f == Some(embed)).unwrap_or(0);
+                            if let Some(limen::contacts::ToParent::Chosen { name, value }) = limen::contacts::ToParent::decode(&bytes) {
+                                if mail_compose::write::address(&value).is_ok() {
+                                    cw.c.add_people(n, &[(name, value)]);
+                                }
+                            }
+                        }
+                    }
+                    Ok(Some(limen::proto::ParentEvent::ChildLost { embed } | limen::proto::ParentEvent::Detached { embed })) if composes.iter().any(|c| c.fields.contains(&Some(embed))) => {
+                        if let Some(cw) = composes.iter_mut().find(|c| c.fields.contains(&Some(embed))) {
+                            if let Some(n) = cw.fields.iter().position(|f| *f == Some(embed)) {
+                                cw.fields[n] = None;
+                                cw.c.set_in_contacts(n, false);
                             }
                         }
                     }
