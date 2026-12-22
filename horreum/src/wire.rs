@@ -33,9 +33,10 @@ pub enum Request {
     /// sheet, in words naming the folder and the version (B2-H1).
     Retire { disk: Disk, persona: Persona, folder: Folder, generation: u64 },
     /// Scrinium only, with the new folder's CAP_FSTAT descriptor as the
-    /// message's one descriptor, and confirmed on Sigillum's sheet as
-    /// RETIRE is (B2-H1).
-    Restore { disk: Disk, persona: Persona, folder: Folder, generation: u64 },
+    /// message's one descriptor and `into` the name Files gave it, and
+    /// confirmed on Sigillum's sheet as RETIRE is, the sheet naming where
+    /// it goes (B2-H1, HD-L2).
+    Restore { disk: Disk, persona: Persona, folder: Folder, generation: u64, into: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,15 +178,25 @@ pub fn allowed(caller: &Caller, req: &Request) -> Result<Scope, String> {
             }
             names(Some((disk, *folder)), persona)?;
         }
-        Request::Restore { disk, persona, folder, .. } => {
+        Request::Restore { disk, persona, folder, into, .. } => {
             // B2-H1: the folder comes from Scrinium, never an app.
             if *caller != Caller::Scrinium {
                 return Err("a restore is started only from Files or Settings".into());
             }
             names(Some((disk, *folder)), persona)?;
+            if !into_ok(into) {
+                return Err("not a folder name".into());
+            }
         }
     }
     Ok(scope)
+}
+
+/// The new folder's name as the sheet shows it: words of at most 64
+/// bytes, no controls and no direction marks (Sigillum refuses the same).
+pub fn into_ok(s: &str) -> bool {
+    let bidi = |c: char| matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    !s.is_empty() && s.len() <= 64 && !s.chars().any(|c| c.is_control() || bidi(c))
 }
 
 /// Whether a request carries the message's descriptor (only RESTORE).
@@ -245,15 +256,19 @@ mod tests {
 
     #[test]
     fn restore_only_from_scrinium() {
-        let r = Request::Restore { disk: D.into(), persona: None, folder: 4, generation: 3 };
+        let r = Request::Restore { disk: D.into(), persona: None, folder: 4, generation: 3, into: "Documents 2".into() };
         assert_eq!(allowed(&Caller::Scrinium, &r), Ok(Scope::All));
         for c in [Caller::Login, Caller::Curia, Caller::Persona(None), Caller::Other] {
             assert!(allowed(&c, &r).is_err(), "{c:?}");
         }
         assert!(takes_descriptor(&r));
         assert!(!takes_descriptor(&Request::Status));
-        let bad = Request::Restore { disk: D.into(), persona: None, folder: 0, generation: 3 };
+        let bad = Request::Restore { disk: D.into(), persona: None, folder: 0, generation: 3, into: "x".into() };
         assert!(allowed(&Caller::Scrinium, &bad).is_err());
+        for into in ["", "a\u{202e}b", "a\nb", &"x".repeat(65)] {
+            let bad = Request::Restore { disk: D.into(), persona: None, folder: 4, generation: 3, into: into.into() };
+            assert!(allowed(&Caller::Scrinium, &bad).is_err(), "{into:?}");
+        }
     }
 
     #[test]

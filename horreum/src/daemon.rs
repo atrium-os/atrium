@@ -168,21 +168,21 @@ pub fn answer(
                 Ok(v) => v,
                 Err(r) => return r,
             };
-            let purpose = Purpose::Backup { restore: false, persona: sigillum_persona(&persona), folder: name, when: at };
+            let purpose = Purpose::Backup { restore: false, persona: sigillum_persona(&persona), folder: name, when: at, into: String::new() };
             if let Err(e) = confirm.confirm(&seat.person, purpose) {
                 return Reply::Refused(e);
             }
             let Ok(mut s) = svc.lock() else { return Reply::Failed("horreumd is stopping".into()) };
             s.retire(dev, &disk, &persona, folder, generation)
         }
-        Request::Restore { disk, persona, folder, generation } => {
+        Request::Restore { disk, persona, folder, generation, into } => {
             drop(s);
             let Some(fd) = fd else { return Reply::Refused("no folder came".into()) };
             let (uuid, group, name, at) = match sheet(svc, dev, &disk, &persona, folder, generation) {
                 Ok(v) => v,
                 Err(r) => return r,
             };
-            let purpose = Purpose::Backup { restore: true, persona: sigillum_persona(&persona), folder: name, when: at };
+            let purpose = Purpose::Backup { restore: true, persona: sigillum_persona(&persona), folder: name, when: at, into };
             if let Err(e) = confirm.confirm(&seat.person, purpose) {
                 return Reply::Refused(e);
             }
@@ -229,16 +229,18 @@ pub fn write_reply(conn: &mut UnixStream, reply: &Reply) -> io::Result<()> {
 
 /// A count of live connections, in all and per uid, that refuses past the
 /// bounds; a [`Slot`] gives its place back when dropped.
+/// It is taken before a thread is made for the connection, so a flood of
+/// connections makes no threads (HD-L1).
 #[derive(Default)]
 pub struct Slots(Mutex<BTreeMap<u32, usize>>);
 
-pub struct Slot<'a> {
-    slots: &'a Slots,
+pub struct Slot {
+    slots: std::sync::Arc<Slots>,
     uid: u32,
 }
 
 impl Slots {
-    pub fn take(&self, uid: u32) -> Option<Slot<'_>> {
+    pub fn take(self: &std::sync::Arc<Self>, uid: u32) -> Option<Slot> {
         let mut m = self.0.lock().ok()?;
         let total: usize = m.values().sum();
         let mine = m.get(&uid).copied().unwrap_or(0);
@@ -246,11 +248,11 @@ impl Slots {
             return None;
         }
         m.insert(uid, mine + 1);
-        Some(Slot { slots: self, uid })
+        Some(Slot { slots: self.clone(), uid })
     }
 }
 
-impl Drop for Slot<'_> {
+impl Drop for Slot {
     fn drop(&mut self) {
         if let Ok(mut m) = self.slots.0.lock() {
             if let Some(n) = m.get_mut(&self.uid) {
@@ -403,8 +405,9 @@ mod tests {
         let (user, p) = &c.asked[0];
         assert_eq!(user, "alice");
         match p {
-            Purpose::Backup { restore, persona, folder, when: w } => {
+            Purpose::Backup { restore, persona, folder, when: w, into } => {
                 assert!(!restore);
+                assert!(into.is_empty(), "a delete names nowhere");
                 assert_eq!((persona.as_str(), folder.as_str()), ("work", "Documents"));
                 assert_eq!(w, &when(1_766_400_000_000_000_000));
             }
@@ -439,7 +442,7 @@ mod tests {
         let svc = service();
         let mut k = K::default();
         let mut c = C { asked: vec![], yes: true };
-        let req = Request::Restore { disk: DISK.into(), persona: None, folder: 3, generation: 9 };
+        let req = Request::Restore { disk: DISK.into(), persona: None, folder: 3, generation: 9, into: "Documents 2".into() };
         let r = answer(&svc, &mut k, &mut c, &seat(), &Caller::Scrinium, req.clone(), None, 0, &|| {});
         assert_eq!(r, Reply::Refused("no folder came".into()));
         let r = answer(&svc, &mut k, &mut c, &seat(), &Caller::Scrinium, Request::Status, Some(fd()), 0, &|| {});
@@ -447,7 +450,7 @@ mod tests {
         assert!(c.asked.is_empty());
         let r = answer(&svc, &mut k, &mut c, &seat(), &Caller::Scrinium, req.clone(), Some(fd()), 0, &|| {});
         assert_eq!(r, Reply::Restored { inodes: 5 });
-        assert!(matches!(&c.asked[0].1, Purpose::Backup { restore: true, persona, .. } if persona == "personal"));
+        assert!(matches!(&c.asked[0].1, Purpose::Backup { restore: true, persona, into, .. } if persona == "personal" && into == "Documents 2"));
         c.yes = false;
         k.restored = None;
         let r = answer(&svc, &mut k, &mut c, &seat(), &Caller::Scrinium, req, Some(fd()), 0, &|| {});
@@ -472,7 +475,7 @@ mod tests {
     #[test]
     fn a_request_frame_round_trips_with_its_descriptor() {
         let (mut a, mut b) = UnixStream::pair().unwrap();
-        let req = Request::Restore { disk: DISK.into(), persona: None, folder: 3, generation: 9 };
+        let req = Request::Restore { disk: DISK.into(), persona: None, folder: 3, generation: 9, into: "Documents 2".into() };
         let frame = wire::encode(&req, wire::REQUEST_FLAGS, wire::MAX_REQUEST).unwrap();
         let null = fd();
         atrium_fdpass::send(a.as_raw_fd(), &frame, &[null.as_raw_fd()]).unwrap();
@@ -488,7 +491,7 @@ mod tests {
 
     #[test]
     fn slots_are_bounded_in_all_and_per_uid() {
-        let s = Slots::default();
+        let s = std::sync::Arc::new(Slots::default());
         let mine: Vec<_> = (0..MAX_PER_UID).map(|_| s.take(5).unwrap()).collect();
         assert!(s.take(5).is_none());
         let others: Vec<_> = (0..MAX_CONNECTIONS - MAX_PER_UID).map(|i| s.take(100 + i as u32).unwrap()).collect();

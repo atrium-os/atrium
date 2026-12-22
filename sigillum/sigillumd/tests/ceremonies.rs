@@ -647,12 +647,13 @@ fn printer_sharing_is_a_settings_only_purpose() {
 #[test]
 fn backup_restore_and_retire_are_horreumds_purposes() {
     let mut r = Rig::new(SoftKey::new(None));
-    let verify = |persona: &str, folder: &str, when: &str| Request::VerifyUser(VerifyUser {
+    let backup = |restore: bool, persona: &str, folder: &str, when: &str, into: &str| Request::VerifyUser(VerifyUser {
         ceremony: 5,
         user: "shankar".into(),
-        purpose: Purpose::Backup { restore: true, persona: persona.into(), folder: folder.into(), when: when.into() },
+        purpose: Purpose::Backup { restore, persona: persona.into(), folder: folder.into(), when: when.into(), into: into.into() },
         min_strength: Strength::BiometricSecure,
     });
+    let verify = |persona: &str, folder: &str, when: &str| backup(true, persona, folder, when, "Documents (restored)");
     // Only horreumd asks for it, and horreumd asks for nothing else.
     for l in [Label::Portcullis, Label::Arca, Label::Ostiarius, web_broker()] {
         r.request(&l, verify("work", "Documents", "22 Dec, 14:00"));
@@ -671,10 +672,20 @@ fn backup_restore_and_retire_are_horreumds_purposes() {
         r.request(&Label::Horreum, verify(p, f, w));
         assert_eq!(r.reply(), Reply::Refused { ceremony: 5, reason: Refusal::Malformed }, "{p:?} {f:?} {w:?}");
     }
+    // A restore names where it goes, and only words; a delete names nowhere.
+    for (restore, into) in [(true, ""), (true, "new\u{2067}"), (true, &"x".repeat(65)[..]), (false, "Documents 2")] {
+        r.request(&Label::Horreum, backup(restore, "work", "Documents", "today", into));
+        assert_eq!(r.reply(), Reply::Refused { ceremony: 5, reason: Refusal::Malformed }, "{restore} {into:?}");
+    }
     r.request(&Label::Horreum, verify("personal", "Documents", "22 Dec, 14:00"));
     assert!(matches!(&r.sheets.last().unwrap().1,
-        Sheet::Verify { requester, purpose: Purpose::Backup { restore: true, folder, .. }, .. }
-        if requester == "Backup" && folder == "Documents"));
+        Sheet::Verify { requester, purpose: Purpose::Backup { restore: true, folder, into, .. }, .. }
+        if requester == "Backup" && folder == "Documents" && into == "Documents (restored)"));
+    // A fresh broker, since that sheet is still open.
+    let mut r = Rig::new(SoftKey::new(None));
+    r.request(&Label::Horreum, backup(false, "work", "Documents", "today", ""));
+    assert!(matches!(&r.sheets.last().unwrap().1,
+        Sheet::Verify { purpose: Purpose::Backup { restore: false, .. }, .. }));
 }
 
 #[test]

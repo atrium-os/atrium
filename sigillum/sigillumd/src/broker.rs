@@ -510,13 +510,15 @@ impl Broker {
                 if matches!(v.purpose, Purpose::Backup { .. }) != (*label == Label::Horreum) {
                     return vec![refused(conn, id, Refusal::Denied)];
                 }
-                if let Purpose::Backup { persona, folder, when, .. } = &v.purpose {
+                if let Purpose::Backup { restore, persona, folder, when, into } = &v.purpose {
                     let words = |s: &str, max: usize| !s.is_empty() && s.len() <= max
                         && !s.chars().any(|c| c.is_control() || is_bidi(c));
                     let persona_ok = persona == "personal" || (persona.len() <= 32
                         && persona.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
                         && !persona.is_empty());
-                    if !persona_ok || !words(folder, 64) || !words(when, 40) {
+                    // A restore names where it goes; a delete names nowhere.
+                    let into_ok = if *restore { words(into, 64) } else { into.is_empty() };
+                    if !persona_ok || !words(folder, 64) || !words(when, 40) || !into_ok {
                         return vec![refused(conn, id, Refusal::Malformed)];
                     }
                 }

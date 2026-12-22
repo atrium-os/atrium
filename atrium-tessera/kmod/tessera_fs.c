@@ -39284,8 +39284,12 @@ tessera_bk_capture(struct tessera_bk_job *j)
 		if (od->domain_id == j->domain || od->key_group != j->group ||
 		    b == 0)
 			continue;
-		if (j->nbounds == TESSERA_INODE_SET_MAX_BOUNDS)
+		if (j->nbounds == TESSERA_INODE_SET_MAX_BOUNDS) {
+			printf("tessera_fs: backup copy of group %ju: more than "
+			    "%d other folders in the group\n", (uintmax_t)j->group,
+			    TESSERA_INODE_SET_MAX_BOUNDS);
 			return (E2BIG);
+		}
 		for (at = j->nbounds; at > 0 && j->bounds[at - 1] > b; at--)
 			j->bounds[at] = j->bounds[at - 1];
 		if (at > 0 && j->bounds[at - 1] == b) {

@@ -148,13 +148,13 @@ impl State {
                             ],
                         );
                     }
-                    Purpose::Backup { restore, persona, folder, when } => {
+                    Purpose::Backup { restore, persona, folder, when, into } => {
                         let p = if persona == "personal" { "Personal".to_string() } else {
                             let mut c = persona.chars();
                             c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
                         };
                         let what = if *restore {
-                            format!("to restore {p}\u{2019}s \u{201c}{folder}\u{201d} into a new folder")
+                            format!("to restore {p}\u{2019}s \u{201c}{folder}\u{201d} into the new folder \u{201c}{into}\u{201d}")
                         } else {
                             format!("to delete a backup of {p}\u{2019}s \u{201c}{folder}\u{201d}")
                         };
@@ -425,6 +425,25 @@ mod tests {
         let s = State::new(1, Sheet::Register { requester: "Navigator".into(), rp_id: "a.com".into(), user_name: "x".into(), platform: false }, vec![]);
         assert_eq!(s.rows.len(), 1);
         assert!(s.notice.is_some());
+    }
+
+    #[test]
+    fn a_backup_sheet_says_what_where_and_when() {
+        let sheet = |restore: bool, into: &str| State::new(
+            3,
+            Sheet::Verify {
+                requester: "Backup".into(),
+                user: "alice".into(),
+                purpose: Purpose::Backup { restore, persona: "work".into(), folder: "Documents".into(), when: "22 Dec 2026, 14:05".into(), into: into.into() },
+                key: false,
+            },
+            vec![],
+        );
+        let (_, lines) = sheet(true, "Documents 2").text();
+        assert_eq!(lines[0], "Backup asks to restore Work\u{2019}s \u{201c}Documents\u{201d} into the new folder \u{201c}Documents 2\u{201d}");
+        assert_eq!(lines[1], "Backed up 22 Dec 2026, 14:05");
+        let (_, lines) = sheet(false, "").text();
+        assert_eq!(lines[0], "Backup asks to delete a backup of Work\u{2019}s \u{201c}Documents\u{201d}");
     }
 
     #[test]

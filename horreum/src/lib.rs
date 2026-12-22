@@ -5,6 +5,7 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod caller;
+pub mod cli;
 pub mod daemon;
 pub mod dev;
 pub mod retention;

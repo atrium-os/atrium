@@ -64,7 +64,7 @@ struct Shared {
     /// Set by NOW, an unlock or a disk change: the worker looks again.
     kick: Mutex<bool>,
     kicked: Condvar,
-    slots: Slots,
+    slots: Arc<Slots>,
     registry: Mutex<Option<(Stamp, Arc<AppRegistry>)>>,
 }
 
@@ -119,7 +119,7 @@ fn main() -> io::Result<()> {
         seat: Mutex::new(None),
         kick: Mutex::new(true),
         kicked: Condvar::new(),
-        slots: Slots::default(),
+        slots: Arc::new(Slots::default()),
         registry: Mutex::new(None),
     });
     {
@@ -254,10 +254,12 @@ fn serve(s: &Arc<Shared>, listener: &UnixListener) -> io::Result<()> {
             }
         };
         let Ok((uid, _)) = portcullis_peer::uid_gid(conn.as_raw_fd()) else { continue };
+        // Past the bounds the connection is closed unanswered, and no
+        // thread is made for it.
+        let Some(slot) = s.slots.take(uid) else { continue };
         let s = s.clone();
         let spawned = thread::Builder::new().name("conn".into()).spawn(move || {
-            // Past the bounds the connection is closed unanswered.
-            let Some(_slot) = s.slots.take(uid) else { return };
+            let _slot = slot;
             connection(&s, conn, uid);
         });
         if let Err(e) = spawned {

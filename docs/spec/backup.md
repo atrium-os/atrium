@@ -1096,3 +1096,39 @@ crate's tests build on Linux:
 - Curia's, Scrinium's and the consoles' jails don't mount
   `/atrium/sockets/horreum` yet. That comes with B3 and the `backup`
   command.
+- **Review of parts 1 and 2** (no High or Medium). The reviewer accepted
+  Sigillum's sheet in place of the press token: it verifies the user,
+  runs on horreumd's own connection, and checks the ceremony id. Its
+  three Lows are fixed:
+  - HD-L1: the connection slot is taken in the accept loop, before a
+    thread is made.
+  - HD-L2: RESTORE carries `into`, the name Files gave the new folder
+    (words, at most 64 bytes, checked by horreumd and by sigillumd). The
+    sheet says "…into the new folder “Documents 2”". A delete names
+    nowhere, and sigillumd refuses one that does.
+  - HD-L3: more than 256 other folders in the group fail the copy
+    loudly. The kernel logs it, and the status says "too much to copy at
+    once, or too many folders". The limit stays at 256 for now.
+
+### 13.13 As built: the `backup` command (2026-12-22)
+
+`horreum/src/bin/backup.rs`, with the logic in `horreum::cli`:
+
+- `backup status` shows each disk's free space and each persona it backs
+  up: the next copy, the last failure, and each folder's newest version.
+- `backup list [--persona NAME] [--disk ID] FOLDER` lists a folder's
+  versions by name, newest first. With no disk named, it uses the one
+  disk that has the folder, and asks for `--disk` when there are two.
+- `backup now [--persona NAME]` asks for a copy now.
+- `backup delete` and `backup restore` only say where to do it: Settings
+  and Files, where the person confirms on the sheet (B2-H1). This is the
+  one place where the command line does less than the window, on
+  purpose.
+- Everything horreumd says is printed with controls and direction marks
+  replaced. A reply is refused by its header past 1 MiB. horreumd answers
+  the command as the caller it is: the login shell sees every persona,
+  and a persona's console sees only its own persona.
+- Consoles reach the socket once their jails mount it (B3).
+- 40 horreum tests. 8 more planted faults were tried and all were caught
+  after one test was sharpened (a reply header past the bound must be
+  refused without waiting for the body).

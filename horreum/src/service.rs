@@ -192,6 +192,9 @@ pub fn words(e: i32) -> String {
         libc::EBUSY => "the computer was too busy to take a copy".into(),
         EINTEGRITY => "a check failed (see the system log)".into(),
         libc::EINVAL => "the kernel refused the copy (see the system log)".into(),
+        // Past the copy's byte cap, or more than 256 other folders in the
+        // persona's group (an inode set's boundaries).
+        libc::E2BIG => "too much to copy at once, or too many folders (see the system log)".into(),
         libc::ENXIO | libc::ENODEV => "the disk is gone".into(),
         e => format!("error {e}"),
     }
