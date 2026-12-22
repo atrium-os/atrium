@@ -142,6 +142,9 @@ pub enum Kind {
     Link,
     /// A device, FIFO, socket or anything else: listed, never extracted.
     Other,
+    /// A sparse file (GNU `S`, pax `GNU.sparse.*`): listed, not yet
+    /// extracted, since its bytes are a map and pieces, not the file.
+    Sparse,
 }
 
 /// Cut `s` to at most `max` bytes on a character boundary.

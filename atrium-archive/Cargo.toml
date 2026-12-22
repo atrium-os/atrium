@@ -11,8 +11,14 @@ description = "Archive (archive.md): open zip files and tarballs, take out what'
 atrium-archive-decode = { path = "../atrium-archive-decode", default-features = false }
 rustix = { version = "1", features = ["fs"] }
 crc32fast = "1.5"
+atrium-chrome = { path = "../atrium-chrome" }
+pergola = { path = "../pergola" }
+atrium-worker = { path = "../sdk/atrium-worker" }
+atrium-open = { path = "../atrium-open" }
+limen = { path = "../limen" }
 
 [dev-dependencies]
+portcullis-toml = { path = "../portcullis/portcullis-toml" }
 atrium-archive-decode = { path = "../atrium-archive-decode" }
 tempfile = "3"
 tar = { version = "0.4.47", default-features = false }

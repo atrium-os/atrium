@@ -97,6 +97,7 @@ fn a_tarball_comes_out_in_a_new_folder_with_hostile_names_left_out() {
         ("docs/a.txt", F, b"again", 0o600),
         ("tool", F, b"#!", 0o700),
         ("gpj\u{202E}.exe", F, b"x", 0o644),
+        ("two\u{2028}lines", F, b"x", 0o644),
     ]);
     let dest = tempfile::tempdir().unwrap();
     fs::create_dir(dest.path().join("sample")).unwrap();
@@ -107,7 +108,7 @@ fn a_tarball_comes_out_in_a_new_folder_with_hostile_names_left_out() {
     let skipped: Vec<&str> = o.skipped.iter().map(|(n, _)| n.as_str()).collect();
     assert_eq!(skipped, ["../evil", "/etc/evil", "lnk"]);
     let root = dest.path().join("sample 2");
-    assert_eq!(tree(&root), ["a", "a 2", "a 2/b", "docs", "docs/a 2.txt", "docs/a.txt", "gpj_.exe", "lnk", "lnk/through", "tool"]);
+    assert_eq!(tree(&root), ["a", "a 2", "a 2/b", "docs", "docs/a 2.txt", "docs/a.txt", "gpj_.exe", "lnk", "lnk/through", "tool", "two_lines"]);
     assert_eq!(fs::read(root.join("docs/a.txt")).unwrap(), b"hello");
     assert_eq!(fs::read(root.join("docs/a 2.txt")).unwrap(), b"again", "a repeated name gets a number");
     assert_eq!(fs::read(root.join("a 2/b")).unwrap(), b"under a", "a file named like the folder: the folder moves (AR-L3)");
@@ -118,7 +119,7 @@ fn a_tarball_comes_out_in_a_new_folder_with_hostile_names_left_out() {
     assert_eq!(mode("tool"), 0o755);
     assert_eq!(fs::metadata(root.join("a")).unwrap().mtime(), 1_700_000_000);
     assert!(!dest.path().join("evil").exists() && !Path::new("/etc/evil").exists());
-    assert_eq!((o.files, o.folders), (7, 1));
+    assert_eq!((o.files, o.folders), (8, 1));
 }
 
 #[test]
@@ -209,9 +210,10 @@ fn a_pick_takes_only_those() {
     let (mut src, format, entries) = opened(&t);
     let dest = tempfile::tempdir().unwrap();
     let dir = fs::File::open(dest.path()).unwrap();
-    let job = Job { archive_name: "p.tar", archive_len: t.len() as u64, format, entries: &entries, pick: Some(&[0, 2]), at_most: None, keep_free: 0 };
+    let job = Job { archive_name: "p.tar", archive_len: t.len() as u64, format, entries: &entries, pick: Some(&[0, 2, 9]), at_most: None, keep_free: 0 };
     let o = extract(dir.as_fd(), &job, &mut src, &AtomicBool::new(false), &mut |_, _| {}).unwrap();
     assert_eq!(o.files, 2);
+    assert_eq!(o.skipped, [("item 9".to_string(), "it isn't in the archive".to_string())], "never dropped silently (A1-L5)");
     assert_eq!(tree(&dest.path().join("p")), ["one", "three"]);
 }
 

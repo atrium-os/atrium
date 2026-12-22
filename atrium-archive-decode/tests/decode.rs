@@ -339,3 +339,18 @@ fn restarts_share_one_budget() {
     let again = read(&mut d, 0);
     assert!(again.is_err_and(|e| e.contains("zip bomb")), "going back doesn't get a fresh budget (A0-L1)");
 }
+
+#[test]
+fn unknown_kinds_are_skipped_whole_and_sparse_files_are_marked() {
+    let t = tarball(&[
+        (b"dumpdir", tar::EntryType::new(b'D'), b"a\0b\0\0 and more bytes".to_vec()),
+        (b"sparse", tar::EntryType::GNUSparse, vec![1; 700]),
+        (b"after", tar::EntryType::Regular, b"fine".to_vec()),
+    ]);
+    let mut d = Decoder::default();
+    open(&mut d, &t).unwrap();
+    let (all, stopped, _) = list(&mut d);
+    assert_eq!(stopped, None, "a D entry's bytes aren't read as a header");
+    assert_eq!(all.iter().map(|e| (e.name.as_str(), e.kind)).collect::<Vec<_>>(), [("dumpdir", Kind::Other), ("sparse", Kind::Sparse), ("after", Kind::File)]);
+    assert_eq!(read(&mut d, 2).unwrap(), b"fine");
+}

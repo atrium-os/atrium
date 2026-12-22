@@ -102,7 +102,10 @@ pub fn extract(dest: BorrowedFd<'_>, job: &Job<'_>, src: &mut dyn Source, cancel
             out.stopped = Some("Cancelled".into());
             break;
         }
-        let Some(e) = usize::try_from(index).ok().and_then(|i| job.entries.get(i)) else { continue };
+        let Some(e) = usize::try_from(index).ok().and_then(|i| job.entries.get(i)) else {
+            out.skipped.push((format!("item {index}"), "it isn't in the archive".into()));
+            continue;
+        };
         let shown = if e.name.is_empty() { base.clone() } else { e.name.clone() };
         let parts: Vec<String> = if lone {
             vec![base.clone()]
@@ -110,7 +113,7 @@ pub fn extract(dest: BorrowedFd<'_>, job: &Job<'_>, src: &mut dyn Source, cancel
             match names::parts(&e.name, job.format.backslash_separates()) {
                 // Bidi controls are shown in the window but never written:
                 // on the disk they'd reorder the name (review A0-L4).
-                Ok(p) => p.into_iter().map(|p| p.chars().map(|c| if is_bidi_control(c) { '_' } else { c }).collect()).collect(),
+                Ok(p) => p.into_iter().map(|p| p.chars().map(|c| if is_bidi_control(c) || matches!(c, '\u{2028}' | '\u{2029}') { '_' } else { c }).collect()).collect(),
                 Err(why) => {
                     out.skipped.push((shown, why.to_string()));
                     continue;
@@ -120,6 +123,7 @@ pub fn extract(dest: BorrowedFd<'_>, job: &Job<'_>, src: &mut dyn Source, cancel
         match e.kind {
             Kind::Link => out.skipped.push((shown, "links aren't taken out".into())),
             Kind::Other => out.skipped.push((shown, "it isn't a file or a folder".into())),
+            Kind::Sparse => out.skipped.push((shown, "sparse files aren't supported yet".into())),
             Kind::Dir => match w.dir_for(&parts) {
                 Ok(_) => out.folders += 1,
                 Err(why) => out.unfinished.push((shown, why)),
@@ -261,65 +265,74 @@ impl Writer {
         Ok(fd)
     }
 
-    /// Write one file: a placeholder holds its name (`O_EXCL`), its bytes go
-    /// to a hidden part file, which replaces the placeholder only once the
-    /// size and CRC hold (review AR-M1). On any failure both go.
+    /// Write one file (review AR-M1, A1-L1): its bytes go to a hidden
+    /// part file, which takes its name only once the size and CRC hold, by
+    /// `linkat` (which never replaces: a taken name tries the next
+    /// number) and then removing the part. A crash leaves only the hidden
+    /// part, never a file under the real name. Where the disk refuses hard
+    /// links, an `O_EXCL` placeholder holds the name and the part is
+    /// renamed over it.
     fn file(&mut self, parts: &[String], index: u32, e: &Entry, room: u64, src: &mut dyn Source, cancel: &AtomicBool) -> Result<(String, u64), Stop> {
         let Some((last, up)) = parts.split_last() else { return Err(Stop::Entry("it has no name".into())) };
         let parent = self.dir_for(up).map_err(Stop::Entry)?;
         let dir = self.dir_fd(&parent).map_err(Stop::Entry)?;
         let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let mut name = None;
-        for k in 1..=1000u32 {
-            let n = numbered(last, k, true);
-            if self.taken.get(&parent).is_some_and(|t| t.contains(&n)) {
-                continue;
-            }
-            self.taken.entry(parent.clone()).or_default().insert(n.clone());
-            match at::openat(&dir, n.as_str(), flags, Mode::from_raw_mode(0o600)) {
-                Ok(_) => {
-                    name = Some(n);
-                    break;
-                }
-                Err(Errno::EXIST) => continue,
-                Err(e) => return Err(Stop::Entry(format!("it couldn't be made: {}", words(e)))),
-            }
-        }
-        let name = name.ok_or_else(|| Stop::Entry("too many items with that name".into()))?;
-        let part = loop {
+        let (part_name, fd) = loop {
             self.serial += 1;
-            let mut stem = name.clone();
+            let mut stem = last.clone();
             atrium_archive_decode::cut(&mut stem, MAX_PART - 30);
             let p = format!(".{stem}.part-{:016x}", self.serial ^ seed());
             match at::openat(&dir, p.as_str(), flags, Mode::from_raw_mode(0o600)) {
                 Ok(fd) => break (p, fd),
                 Err(Errno::EXIST) => continue,
-                Err(e) => {
-                    let _ = at::unlinkat(&dir, name.as_str(), at::AtFlags::empty());
-                    return Err(Stop::Entry(format!("it couldn't be made: {}", words(e))));
-                }
+                Err(e) => return Err(Stop::Entry(format!("it couldn't be made: {}", words(e)))),
             }
         };
-        let (part_name, fd) = part;
-        let written = write_entry(&fd, index, e, room, src, cancel);
-        let finish = written.and_then(|n| {
+        let finish = write_entry(&fd, index, e, room, src, cancel).and_then(|n| {
             let mode = if e.mode & 0o111 != 0 { 0o755 } else { 0o644 };
             at::fchmod(&fd, Mode::from_raw_mode(mode)).map_err(|x| Stop::Entry(words(x)))?;
             if let Some(t) = e.mtime {
                 let ts = Timespec { tv_sec: t, tv_nsec: 0 };
                 let _ = at::futimens(&fd, &Timestamps { last_access: ts, last_modification: ts });
             }
-            at::renameat(&dir, part_name.as_str(), &dir, name.as_str()).map_err(|x| Stop::Entry(words(x)))?;
-            Ok(n)
+            let name = self.name_it(&dir, &parent, last, &part_name)?;
+            Ok((name, n))
         });
-        match finish {
-            Ok(n) => Ok((name, n)),
-            Err(s) => {
-                let _ = at::unlinkat(&dir, part_name.as_str(), at::AtFlags::empty());
-                let _ = at::unlinkat(&dir, name.as_str(), at::AtFlags::empty());
-                Err(s)
+        // Whether it was named or not, the part goes.
+        let _ = at::unlinkat(&dir, part_name.as_str(), at::AtFlags::empty());
+        finish
+    }
+
+    /// Give the finished part `part` the first free name from `last`.
+    fn name_it(&mut self, dir: &OwnedFd, parent: &[String], last: &str, part: &str) -> Result<String, Stop> {
+        for k in 1..=1000u32 {
+            let n = numbered(last, k, true);
+            if self.taken.get(parent).is_some_and(|t| t.contains(&n)) {
+                continue;
+            }
+            self.taken.entry(parent.to_vec()).or_default().insert(n.clone());
+            match at::linkat(dir, part, dir, n.as_str(), at::AtFlags::empty()) {
+                Ok(()) => return Ok(n),
+                Err(Errno::EXIST) => continue,
+                Err(Errno::PERM | Errno::OPNOTSUPP | Errno::MLINK | Errno::NOSYS) => {
+                    // No hard links here: hold the name, then rename over it.
+                    match at::openat(dir, n.as_str(), OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::from_raw_mode(0o600)) {
+                        Ok(_) => {}
+                        Err(Errno::EXIST) => continue,
+                        Err(x) => return Err(Stop::Entry(format!("it couldn't be named: {}", words(x)))),
+                    }
+                    return match at::renameat(dir, part, dir, n.as_str()) {
+                        Ok(()) => Ok(n),
+                        Err(x) => {
+                            let _ = at::unlinkat(dir, n.as_str(), at::AtFlags::empty());
+                            Err(Stop::Entry(format!("it couldn't be named: {}", words(x))))
+                        }
+                    };
+                }
+                Err(x) => return Err(Stop::Entry(format!("it couldn't be named: {}", words(x)))),
             }
         }
+        Err(Stop::Entry("too many items with that name".into()))
     }
 }
 

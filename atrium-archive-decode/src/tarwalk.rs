@@ -20,6 +20,9 @@ pub struct Head {
     pub size: u64,
     pub mode: u32,
     pub mtime: Option<i64>,
+    /// GNU `S` or a pax `GNU.sparse.*` record: the data is a sparse map
+    /// and pieces, not the file.
+    pub sparse: bool,
 }
 
 /// Walks a tar stream member by member.
@@ -105,22 +108,26 @@ impl<R: Read> Walker<R> {
                         name = l;
                     }
                     let mut size = size;
+                    let mut sparse = kind == b'S';
                     let mut mtime = number(&b[136..148]).and_then(|t| i64::try_from(t).ok());
                     for (k, v) in &pax {
                         match &k[..] {
                             b"path" => name = v.clone(),
                             b"size" => size = parse_dec(v).ok_or_else(|| bad("an item's size is unreadable"))?,
                             b"mtime" => mtime = parse_dec(v.split(|&c| c == b'.').next().unwrap_or(b"")).and_then(|t| i64::try_from(t).ok()),
+                            k if k.starts_with(b"GNU.sparse.") => sparse = true,
                             _ => {}
                         }
                     }
                     let mode = number(&b[100..108]).and_then(|m| u32::try_from(m & 0o7777).ok()).unwrap_or(0o644);
-                    // Directories and links carry no data, whatever they say.
-                    let data = matches!(kind, b'0' | 0 | b'7' | b'S');
+                    // Links, devices, folders and FIFOs (1 to 6) carry no
+                    // data, whatever they say; every other kind, known or
+                    // not, is followed by `size` bytes (review A1-L3).
+                    let data = !matches!(kind, b'1'..=b'6');
                     let size_read = if data { size } else { 0 };
                     self.left = size_read;
                     self.pad = padding(size_read);
-                    return Ok(Some(Head { name, kind, size: size_read, mode, mtime }));
+                    return Ok(Some(Head { name, kind, size: size_read, mode, mtime, sparse }));
                 }
             }
         }

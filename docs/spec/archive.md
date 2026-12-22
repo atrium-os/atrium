@@ -3,7 +3,8 @@
 > **Status.** Accepted 2026-12-22 as recommended (§9: Rust crates, no RAR;
 > workspace `tar` is the command; zip and `.tar.zst` packing in v1; picked
 > by the coordinator, Shankar may still change it). Design review taken in
-> (§10). A0 built (§11), its review taken in (§11.1); A1 built (§12).
+> (§10). A0 built (§11), its review taken in (§11.1); A1 built (§12, review
+> §12.1); A2 the window built (§13), not yet on frescod or in a VM.
 > Item 9 of the everyday-apps list (image-viewer.md §8), after Clock.
 
 ## 1. What it is
@@ -274,3 +275,71 @@ recommended answer to each §9 question.
   - folder names and numbering.
 
   Mutant caught: the CRC check dropped.
+
+### 12.1 A1 review (2026-12-22): no Medium; Lows taken in
+
+- **L1.** A finished part file now takes its name with `linkat`, which
+  never replaces anything; a taken name tries the next number. The part
+  is then removed. A crash leaves only the hidden part, never an empty
+  file under the real name. Tessera has hard links (`vop_link`). Where a
+  disk refuses them (`EPERM`, `EOPNOTSUPP`, `EMLINK`, `ENOSYS`), an
+  `O_EXCL` placeholder and `renameat` remain as the fallback.
+- **L2.** U+2028 and U+2029 also become `_` on the disk.
+- **L3.** In `tarwalk`, every type except `1`..`6` is followed by its
+  `size` bytes, which are skipped when not read. An unknown kind (GNU `D`,
+  vendor types) is listed as Other, and the rest of the archive still
+  reads. Test: `unknown_kinds_are_skipped_whole_and_sparse_files_are_marked`.
+  A mutant restoring the old rule is caught.
+- **L4.** Sparse files are marked with the new `Kind::Sparse` (appended
+  to the wire enum): GNU `S`, and a pax `GNU.sparse.*` record. They are
+  listed and skipped with "sparse files aren't supported yet".
+- **L5.** A pick index past the list is counted as skipped ("it isn't in
+  the archive").
+
+## 13. A2 as built (2026-12-22): the window
+
+- `src/model.rs`: `Listing` holds each entry's checked parts.
+  - `rows(at)`: folders first, natural order (`file2` before `file10`),
+    folders implied by deeper names. Refused entries come last at the top,
+    with their reason.
+  - `pick(at, chosen)`: rising indexes, a folder taken whole, refused
+    entries never picked.
+  - `file_at`, `totals`, `size_words`.
+- `src/ui.rs`: `ArchiveView` and `Run`.
+  - A header with `AppMark` `ARCHIVE`, the archive's name as its title,
+    Open and Back as quick access, and **Extract** as the one accent CTA
+    (disabled while busy or with nothing open).
+  - A path bar of crumbs, the list (icon, name, size or item count, date),
+    a band for progress with Cancel and for results with Close, the
+    status bar ("N files · size · packed"), and the command palette.
+  - Names on screen show controls and bidi controls as U+FFFD.
+  - Keys: Ctrl+O, Ctrl+E, Ctrl+A, arrows, Enter (into a folder),
+    Backspace (up), Escape (cancel or close).
+  - Extract takes, in order: the selection; else the folder you're in;
+    else everything.
+  - The result band names what didn't finish and why (AR-M1).
+- `src/bin/atrium-archive.rs`:
+  - The worker thread holds one decoder session per archive
+    (`atrium_worker::system("archive")`, 30 s silence, `MAX_ANSWER`). It
+    lists page by page, refusing pages that go backwards or run past
+    1,000,000 entries.
+  - It extracts with the session as the `Source` and sends progress;
+    Cancel sets the flag.
+  - Archives come from the document channel (Files) or the picker. The
+    destination is a picked folder, and a read-only one is refused with
+    words.
+  - Picker descriptors are taken as their message comes and dropped
+    unless they answer the open request.
+- `atrium.toml`: `graphics`, `network = "none"`, `decoders = ["archive"]`,
+  `embeds = ["picker"]`, 512M. It opens zip, tar, gzip, xz, zstd and
+  bzip2 in view mode; atrium-types gains `application/x-bzip2`. Files'
+  default for these types is unchanged, so Archive is an "Open with"
+  choice until a VM run.
+  - `tests/manifest.rs` checks it is valid with no warnings and asks for
+    nothing system-only or restricted. That test caught the `[[opens]]`
+    types atrium-types doesn't know.
+- `scripts/archive-bundle.sh` installs Archive, after
+  `archive-decode-bundle.sh`.
+- 6 + 6 + 5 + 1 host tests in the app (model, extract, window,
+  manifest).
+- Not yet: Open one file and packing (A3); a run on frescod and in a VM.

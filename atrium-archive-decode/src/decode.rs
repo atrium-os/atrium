@@ -333,6 +333,7 @@ fn list_tar(src: &Source, out: &mut Vec<Entry>, push: &mut Push<'_>) -> Option<S
 
 fn tar_entry(h: &tarwalk::Head) -> Entry {
     let kind = match h.kind {
+        _ if h.sparse => Kind::Sparse,
         b'0' | 0 | b'7' => Kind::File,
         b'5' => Kind::Dir,
         b'1' | b'2' => Kind::Link,
