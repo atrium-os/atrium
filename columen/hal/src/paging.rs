@@ -43,6 +43,17 @@ pub const WINDOW: u64 = 0xffff_c000_0000_0000;
 /// Physical memory that is never read through the window.
 pub const WINDOW_NEVER: (u64, u64) = (0xfec0_0000, 0x1_0000_0000);
 
+/// Where the kernel reaches the registers it drives itself and no
+/// one else may: physical address `a` at `DEVICES + a`, written and
+/// read, never run, never cached ([`map_devices`]). It lies between
+/// the direct map and the window, is made once while the kernel
+/// boots, before any other top table is copied from this one, and is
+/// never dropped or changed.
+pub const DEVICES: u64 = 0xffff_a000_0000_0000;
+/// The addresses that have a place there: as many as the direct map
+/// covers.
+pub const MOST_DEVICES: u64 = MOST_DIRECT;
+
 /// Where the kernel maps what it makes itself after the loader: the
 /// stacks of each core with unmapped pages between them, and the
 /// interrupt table. One gigabyte, below the stack the loader made.
@@ -436,6 +447,68 @@ pub fn map_own(
     .ok_or(Error::NoMemory)
 }
 
+/// The most pages of tables [`map_devices`] takes for `ranges`
+/// ranges when nothing of [`DEVICES`] is mapped yet: for each, one
+/// table at each of the two levels below the top, and one for the
+/// small pages at each end.
+#[must_use]
+pub const fn device_tables(ranges: u64) -> u64 {
+    ranges.saturating_mul(4)
+}
+
+/// What every page of [`DEVICES`] is: written and read, global,
+/// never run, never the user's, never cached.
+const DEVICE: u64 = bit::PRESENT | bit::WRITE | bit::GLOBAL | bit::NO_EXECUTE | bit::UNCACHED;
+
+/// Map the registers at `base`, `bytes` long, into [`DEVICES`]. A
+/// page of 2 MiB is used only where all of it lies in this range,
+/// and pages of 4 KiB at the ends (review finding C-H5-3): what lies
+/// beside the range, another device's registers perhaps, is not
+/// mapped by this.
+///
+/// The caller decides what may be reached so. How many pages of
+/// either size were mapped.
+///
+/// # Errors
+/// [`Error::BadAddress`] for a range that is empty, off a page or
+/// beyond [`MOST_DEVICES`]; [`Error::Taken`] where something is
+/// mapped already; [`Error::NoMemory`].
+pub fn map_devices(p: &mut impl Pages, root: u64, base: u64, bytes: u64) -> Result<u64, Error> {
+    let end = base
+        .checked_add(bytes)
+        .filter(|end| {
+            bytes != 0
+                && base.is_multiple_of(PAGE)
+                && bytes.is_multiple_of(PAGE)
+                && *end <= MOST_DEVICES
+        })
+        .ok_or(Error::BadAddress(base))?;
+    let mut at = base;
+    let mut pages = 0u64;
+    while at < end {
+        let virt = DEVICES.checked_add(at).ok_or(Error::BadAddress(at))?;
+        let mut table = root;
+        for level in [4, 3] {
+            table = below(p, table, index(virt, level), virt)?;
+        }
+        let large = at.is_multiple_of(LARGE) && end.saturating_sub(at) >= LARGE;
+        let (place, made, step) = if large {
+            (index(virt, 2), at | DEVICE | bit::LARGE, LARGE)
+        } else {
+            table = below(p, table, index(virt, 2), virt)?;
+            (index(virt, 1), at | DEVICE, PAGE)
+        };
+        let place = entry_at(table, place).ok_or(Error::NoMemory)?;
+        if p.load(place).ok_or(Error::NoMemory)? & bit::PRESENT != 0 {
+            return Err(Error::Taken(virt));
+        }
+        p.store(place, made).ok_or(Error::NoMemory)?;
+        at = at.saturating_add(step);
+        pages = pages.saturating_add(1);
+    }
+    Ok(pages)
+}
+
 /// Take everything out of the lower half of a top table. The caller
 /// reloads the table afterwards.
 ///
@@ -533,7 +606,12 @@ pub struct Half {
     pub image: u64,
     /// Pages the kernel mapped itself.
     pub own: u64,
+    /// Pages of either size in the device region.
+    pub devices: u64,
 }
+
+/// The two marks a processor writes into a page's entry by itself.
+const MARKS: u64 = 1 << 5 | 1 << 6;
 
 fn check_table(
     p: &impl Pages,
@@ -541,7 +619,7 @@ fn check_table(
     level: u32,
     virt: u64,
     (write, run): (bool, bool),
-    ram: &impl Fn(u64, u64) -> bool,
+    (ram, devices): (&impl Fn(u64, u64) -> bool, &impl Fn(u64, u64) -> bool),
     seen: &mut Half,
 ) -> Result<(), Error> {
     for i in 0..512u64 {
@@ -571,9 +649,26 @@ fn check_table(
                 level.saturating_sub(1),
                 here,
                 (write, run),
-                ram,
+                (ram, devices),
                 seen,
             )?;
+            continue;
+        }
+        // The device region: pages of 4 KiB and 2 MiB with exactly
+        // the bits of such a page, each address at its own place,
+        // and only what the caller says the kernel drives.
+        if (DEVICES..DEVICES.saturating_add(MOST_DEVICES)).contains(&here) {
+            let large = if level == 2 { bit::LARGE } else { 0 };
+            if level > 2
+                || entry & !(bit::ADDRESS | MARKS) != DEVICE | large
+                || !write
+                || run
+                || here.checked_sub(DEVICES) != Some(phys)
+                || !devices(phys, span(level))
+            {
+                return Err(wrong);
+            }
+            seen.devices = seen.devices.saturating_add(1);
             continue;
         }
         let direct = (DIRECT..DIRECT.saturating_add(MOST_DIRECT)).contains(&here);
@@ -610,7 +705,8 @@ fn check_table(
 /// map is never run, maps each address of memory at its own place
 /// and covers only what `ram` says is memory; and nothing is mapped
 /// outside the direct map and the last four gigabytes, where
-/// the image and the stack are in pages of 4 KiB.
+/// the image and the stack are in pages of 4 KiB. Nothing is in the
+/// device region: the loader maps nothing there.
 ///
 /// # Errors
 /// [`Error::Wrong`] with the first address that is not so, or that
@@ -619,6 +715,25 @@ pub fn check_half(
     p: &impl Pages,
     root: u64,
     ram: impl Fn(u64, u64) -> bool,
+) -> Result<Half, Error> {
+    check_half_with(p, root, ram, |_, _| false)
+}
+
+/// [`check_half`] of a top table the kernel has mapped its device
+/// region into ([`map_devices`]): the same of everything else, and
+/// in that region every page is one of 4 KiB or 2 MiB with exactly
+/// the bits such a page has, maps each address at its own place and
+/// lies wholly in what `devices` says the kernel drives. The whole
+/// half is looked at again, not the region alone: a builder that
+/// wrote outside its own entries is found too.
+///
+/// # Errors
+/// As [`check_half`].
+pub fn check_half_with(
+    p: &impl Pages,
+    root: u64,
+    ram: impl Fn(u64, u64) -> bool,
+    devices: impl Fn(u64, u64) -> bool,
 ) -> Result<Half, Error> {
     let mut seen = Half::default();
     for i in 256..512u64 {
@@ -638,7 +753,7 @@ pub fn check_half(
             3,
             virt,
             (entry & bit::WRITE != 0, entry & bit::NO_EXECUTE == 0),
-            &ram,
+            (&ram, &devices),
             &mut seen,
         )?;
     }
@@ -1344,6 +1459,144 @@ mod tests {
         map_page(&mut a, root, IMAGE + 3 * PAGE, 0x20_3000, Use::Read).unwrap();
         map_own(&mut a, root, STOPPING + PAGE, 0x50_2000, true).unwrap();
         assert_eq!(a.left, pages);
+    }
+
+    /// The device region (design point H5-15). Configuration space
+    /// is 1 MiB a bus, so a range of it may begin or end inside a
+    /// page of 2 MiB whose other half is another device's: such a
+    /// page is never made (review finding C-H5-3). The look counts
+    /// the region's pages, and refuses each way one of them could be
+    /// other than it must be.
+    #[test]
+    fn the_device_region_maps_what_it_is_given_and_nothing_beside_it() {
+        let mut a = Arena::new(64);
+        let root = new_root(&mut a).unwrap();
+        map_direct(&mut a, root, 0, HUGE).unwrap();
+        map_page(&mut a, root, IMAGE, 0x20_0000, Use::Run).unwrap();
+        let before = a.left;
+        // Configuration space from bus 1 to bus 5 where bus 0 would
+        // be at 0xe000_0000, and a unit's registers.
+        let (config, unit) = ((0xe010_0000u64, 5u64 << 20), (0xfeb8_0000u64, 1u64 << 19));
+        // One mebibyte of small pages, two large pages, and none at
+        // the end, which is on a boundary.
+        assert_eq!(map_devices(&mut a, root, config.0, config.1), Ok(256 + 2));
+        assert_eq!(map_devices(&mut a, root, unit.0, unit.1), Ok(128));
+        assert!(u64::from(before - a.left) <= device_tables(2));
+        let within =
+            |(base, bytes): (u64, u64), at: u64, size: u64| at >= base && at + size <= base + bytes;
+        let devices = |at: u64, size: u64| within(config, at, size) || within(unit, at, size);
+        let ram = |base: u64, bytes: u64| base + bytes <= HUGE;
+        let half = check_half_with(&a, root, ram, devices).unwrap();
+        assert_eq!((half.devices, half.direct, half.image), (386, 1, 1));
+        // Bus 0 and what follows the range are not reached.
+        for (at, there) in [
+            (0xe000_0000, false),
+            (0xe00f_f000, false),
+            (0xe010_0000, true),
+            (0xe05f_f000, true),
+            (0xe060_0000, false),
+            (0xfeb7_f000, false),
+            (0xfebf_f000, true),
+            (0xfec0_0000, false),
+        ] {
+            let found = walk(&a, root, DEVICES + at);
+            assert_eq!(found.is_some(), there, "{at:#x}");
+            if let Some(f) = found {
+                assert_eq!(
+                    (f.phys, f.write, f.run, f.user, f.global),
+                    (at, true, false, false, true)
+                );
+            }
+        }
+        // Every entry has the bits of its level and no other.
+        let mut all = std::vec::Vec::new();
+        entries(&a, root, 4, &mut all);
+        let leaves: std::vec::Vec<_> = all
+            .iter()
+            .filter(|(_, level, entry)| {
+                (*level == 1 || entry & bit::LARGE != 0) && entry & bit::UNCACHED != 0
+            })
+            .copied()
+            .collect();
+        assert_eq!(leaves.len(), 386);
+        for (_, level, entry) in &leaves {
+            let size = if *level == 2 { LARGE } else { PAGE };
+            assert_eq!(entry & bit::ADDRESS & (size - 1), 0);
+            assert_eq!(entry & 0x7ff0_0000_0000_0000, 0);
+        }
+
+        // A look that is told of no device region refuses it, and so
+        // does one that is told of less.
+        assert!(matches!(check_half(&a, root, ram), Err(Error::Wrong(_))));
+        let less = |at: u64, size: u64| within(config, at, size);
+        assert_eq!(
+            check_half_with(&a, root, ram, less),
+            Err(Error::Wrong(DEVICES + unit.0))
+        );
+        // The marks a processor leaves change nothing; any other bit
+        // does, and so does another address.
+        let (small, large) = (
+            leaves.iter().find(|l| l.1 == 1).unwrap(),
+            leaves.iter().find(|l| l.1 == 2).unwrap(),
+        );
+        for (at, _, entry) in [small, large] {
+            a.store(*at, entry | MARKS).unwrap();
+            assert_eq!(check_half_with(&a, root, ram, devices), Ok(half));
+            for other in [
+                entry & !bit::WRITE,
+                entry & !bit::GLOBAL,
+                entry & !bit::NO_EXECUTE,
+                entry & !bit::UNCACHED,
+                entry & !(1 << 3),
+                entry | bit::USER,
+                entry | 1 << 9,
+                entry ^ LARGE,
+            ] {
+                a.store(*at, other).unwrap();
+                assert!(
+                    matches!(
+                        check_half_with(&a, root, ram, devices),
+                        Err(Error::Wrong(_))
+                    ),
+                    "{other:#x}"
+                );
+            }
+            a.store(*at, *entry).unwrap();
+        }
+
+        // What is mapped is not mapped again, in either size.
+        assert!(matches!(
+            map_devices(&mut a, root, 0xe000_0000, 2 << 20),
+            Err(Error::Taken(_))
+        ));
+        assert!(matches!(
+            map_devices(&mut a, root, 0xe040_0000, PAGE),
+            Err(Error::Taken(_))
+        ));
+        // Nothing empty, off a page or beyond the region.
+        for (base, bytes) in [
+            (0xd000_0000, 0),
+            (0xd000_0800, PAGE),
+            (0xd000_0000, PAGE + 1),
+            (MOST_DEVICES, PAGE),
+            (MOST_DEVICES - PAGE, 2 * PAGE),
+            (u64::MAX - PAGE + 1, PAGE),
+        ] {
+            assert_eq!(
+                map_devices(&mut a, root, base, bytes),
+                Err(Error::BadAddress(base)),
+                "{base:#x} {bytes:#x}"
+            );
+        }
+        assert_eq!(map_devices(&mut a, root, MOST_DEVICES - PAGE, PAGE), Ok(1));
+        // A page of 1 GiB there is refused whatever lies in it.
+        let top = entry_at(root, index(DEVICES, 4)).unwrap();
+        let third = entry_at(a.load(top).unwrap() & bit::ADDRESS, 8).unwrap();
+        a.store(third, (8 * HUGE) | DEVICE | bit::LARGE).unwrap();
+        assert!(matches!(
+            check_half_with(&a, root, ram, |_, _| true),
+            Err(Error::Wrong(_))
+        ));
     }
 
     /// The pages of tables the kernel sets aside for its own region

@@ -19,7 +19,7 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin columen-smoke 110
+gate_begin columen-smoke 111
 
 OVMF_DIR="${OVMF_DIR:-/usr/share/OVMF}"
 QEMU="${COLUMEN_QEMU:-qemu-system-x86_64}"
@@ -108,6 +108,10 @@ check "the control registers were set and read back" 1 "$(has '^columen: process
 check "the loader's addresses were unmapped and the kernel ran on" 1 "$(has '^columen: lower half unmapped')"
 check "the firmware's tables list the processors the machine has" 1 \
     "$(has "^columen: firmware: $CORES processors, ")"
+# The machine's one range of configuration space is in the kernel's
+# device region (no IOMMU in this machine yet).
+check "configuration space was mapped for the kernel alone" 1 \
+    "$(has '^columen: the registers of 0 iommus and 1 config spaces are mapped for the kernel alone, [0-9]* pages, never cached')"
 check "the boot reached its end" 1 "$(has '^columen: boot ok')"
 # The machine has a random number device, so the firmware has bytes
 # to give and the kernel's key is made of both sources.

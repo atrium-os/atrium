@@ -1435,10 +1435,98 @@ fn what_the_firmwares_tables_name_is_kept_out_of_the_memory_handed_on() {
     // The memory before and after each is handed on: bus 0's and
     // bus 3's configuration space is not this range's.
     assert!(free.holds(ECAM, 0x10_0000) && free.holds(ECAM + 0x30_0000, 0x10_0000));
+    // One more entry of the loader's top table is written: where the
+    // device region hangs.
     let own = own_region_entry(&m.memory);
+    let devices = ROOT_TABLE + (paging::DEVICES >> 39 & 0x1ff) * 8;
     for at in m.memory.stores.borrow().iter().skip(256) {
-        assert!(free.holds(*at, 8) || *at == own, "a store to {at:x}");
+        assert!(
+            free.holds(*at, 8) || *at == own || *at == devices,
+            "a store to {at:x}"
+        );
     }
+
+    // The kernel reaches the unit's registers and that range of
+    // configuration space, each address at its own place in the
+    // device region, and nothing beside either (design point H5-15):
+    // not bus 0 and bus 3, though a page of 2 MiB would hold them.
+    assert!(
+        log.contains(
+            "the registers of 1 iommus and 1 config spaces are mapped for the kernel alone, 640 pages, never cached"
+        ),
+        "{log}"
+    );
+    let l = Loader {
+        memory: m.memory.clone(),
+        next: 0,
+    };
+    for (at, there) in [
+        (ECAM, false),
+        (ECAM + 0xf_f000, false),
+        (ECAM + 0x10_0000, true),
+        (ECAM + 0x2f_f000, true),
+        (ECAM + 0x30_0000, false),
+        (IOMMU - 0x1000, false),
+        (IOMMU, true),
+        (IOMMU + 0x7_f000, true),
+        (IOMMU + 0x8_0000, false),
+        (LOCAL_APIC, false),
+        (IO_APIC, false),
+        (ASKED, false),
+    ] {
+        let found = paging::walk(&l, ROOT_TABLE, paging::DEVICES + at);
+        assert_eq!(found.is_some(), there, "{at:#x}");
+        if let Some(f) = found {
+            assert_eq!(
+                (f.phys, f.write, f.run, f.user, f.global, f.bytes),
+                (at, true, false, false, true, 0x1000)
+            );
+        }
+    }
+    // The page every later top table is copied from has that entry:
+    // an address space made after this reaches the registers as the
+    // boot's does (review finding C-H5-2).
+    let upper = upper_half(&m.memory);
+    let entry = upper[(paging::DEVICES >> 39 & 0xff) as usize];
+    assert_ne!(entry, 0);
+    let stores = m.memory.stores.borrow();
+    let template: Vec<u64> = stores
+        .iter()
+        .copied()
+        .filter(|at| {
+            at % 0x1000 == 0 && (0..256).all(|i| m.memory.load(at + i * 8) == upper[i as usize])
+        })
+        .collect();
+    assert_eq!(template.len(), 1, "{template:x?}");
+}
+
+/// The registers the kernel drives must be registers the processor
+/// can name: a unit above its address bits stops the boot (H5-13).
+#[test]
+fn registers_above_the_processors_address_bits_stop_the_boot() {
+    let mut m = machine(&usual_map(), 2);
+    let mut ivrs = vec![0u8; 12];
+    let mut ivhd = vec![0u8; 24 + 8];
+    ivhd[0] = 0x10;
+    ivhd[2..4].copy_from_slice(&32u16.to_le_bytes());
+    ivhd[4..6].copy_from_slice(&2u16.to_le_bytes());
+    ivhd[6..8].copy_from_slice(&0x40u16.to_le_bytes());
+    // This machine's processor has 36 address bits; the unit ends
+    // just above them.
+    ivhd[8..16].copy_from_slice(&((1u64 << 36) - 0x4_0000).to_le_bytes());
+    ivrs.extend_from_slice(&ivhd);
+    firmware_with(&m.memory, 2, true, &[table(b"IVRS", &ivrs)]);
+    let (r, log) = run(&mut m);
+    assert!(
+        matches!(r, Err(Stopped::Firmware(_))),
+        "{:?}\n{log}",
+        r.err()
+    );
+    assert!(
+        log.contains("STOP the firmware names registers at 0xffffc0000, 0x80000 bytes, and the processor has 36 address bits"),
+        "{log}"
+    );
+    assert!(!log.contains("boot ok"));
 }
 
 #[test]

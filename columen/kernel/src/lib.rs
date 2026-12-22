@@ -674,6 +674,8 @@ pub fn boot<P: Platform>(
         bytes: PAGE,
     }; MOST_OWNED];
     let mut owned_count = 1usize;
+    let mut reached = [(0u64, 0u64); MOST_OWNED];
+    let mut reached_count = 0usize;
     {
         let mut own = |base: u64, bytes: u64| -> Result<(), Stopped> {
             let place = owned.get_mut(owned_count).ok_or(Stopped::NoMemory)?;
@@ -687,14 +689,36 @@ pub fn boot<P: Platform>(
         for io in processors.io_apics() {
             own(u64::from(io.address), PAGE)?;
         }
+        // Of these the kernel reaches two kinds through its device
+        // region (design point H5-15): the units it drives at every
+        // unmap, and configuration space, which it reads again
+        // whenever a device is given out.
+        let mut reach = |base: u64, bytes: u64| -> Result<(), Stopped> {
+            let place = reached.get_mut(reached_count).ok_or(Stopped::NoMemory)?;
+            *place = (base, bytes);
+            reached_count = reached_count.saturating_add(1);
+            own(base, bytes)
+        };
         for unit in iommus.iter().flat_map(|i| i.units()) {
-            own(unit.base, IOMMU_REGISTERS)?;
+            reach(unit.base, IOMMU_REGISTERS)?;
         }
         for space in config.iter().flat_map(|c| c.ranges()) {
             let first = u64::from(space.first_bus) << 20;
             let buses = u64::from(space.last_bus.saturating_sub(space.first_bus)).saturating_add(1);
-            own(space.base.saturating_add(first), buses << 20)?;
+            reach(space.base.saturating_add(first), buses << 20)?;
         }
+    }
+    let reached = reached.get(..reached_count).ok_or(Stopped::NoMemory)?;
+    // Registers above the processor's address bits, or beyond the
+    // device region, are registers of nothing (H5-13).
+    if let Some((base, bytes)) = reached.iter().find(|(base, bytes)| {
+        base.checked_add(*bytes)
+            .is_none_or(|end| end > above.min(paging::MOST_DEVICES))
+    }) {
+        say!(
+            "columen: STOP the firmware names registers at {base:#x}, {bytes:#x} bytes, and the processor has {width} address bits"
+        );
+        return Err(Stopped::Firmware(acpi::Error::NotMemory(*base)));
     }
     let owned = owned.get(..owned_count).ok_or(Stopped::NoMemory)?;
     for o in owned {
@@ -727,10 +751,13 @@ pub fn boot<P: Platform>(
     // can write them. Until they are loaded a fault resets the
     // machine.
     let core_count_64 = u64::from(core_count);
+    let own_tables = paging::own_tables(core_count_64).saturating_add(paging::device_tables(
+        u64::try_from(reached.len()).map_err(|_| Stopped::NoMemory)?,
+    ));
     let room = (|| {
         let mut take = |pages: u64| free.take(pages.checked_mul(PAGE)?, PAGE);
         Some(own::Room {
-            tables: take(paging::own_tables(core_count_64))?,
+            tables: take(own_tables)?,
             stacks: take(core_count_64.checked_mul(paging::STACK_PAGES)?)?,
             segments: take(core_count_64)?,
             interrupts: take(1)?,
@@ -780,7 +807,7 @@ pub fn boot<P: Platform>(
         }
         taken_count = taken_count.saturating_add(1);
     };
-    note(room.tables, paging::own_tables(core_count_64), Why::Tables);
+    note(room.tables, own_tables, Why::Tables);
     note(
         room.stacks,
         core_count_64.saturating_mul(paging::STACK_PAGES),
@@ -815,6 +842,7 @@ pub fn boot<P: Platform>(
         h.root_table,
         (core_count_64, u64::from(boot_core)),
         room,
+        reached,
     ) else {
         say!("columen: STOP the kernel's stacks and tables could not be made");
         return Err(Stopped::Tables);
@@ -825,14 +853,34 @@ pub fn boot<P: Platform>(
     }
     // Looked at again, as the loader's were: every page just mapped
     // is the kernel's own, never run, and nothing else changed.
-    let again = paging::check_half(
+    // The whole half, not what was added alone: a builder that
+    // wrote outside its own entries is found too.
+    let driven = |base: u64, bytes: u64| {
+        reached.iter().any(|(from, long)| {
+            base >= *from
+                && base
+                    .checked_add(bytes)
+                    .zip(from.checked_add(*long))
+                    .is_some_and(|(end, last)| end <= last)
+        })
+    };
+    let again = paging::check_half_with(
         &Loaded(words.clone(), &mapped),
         h.root_table,
         |base, bytes| mapped.holds(base, bytes),
+        driven,
     );
-    if again.map(|half| half.own).ok() != Some(made.pages) {
+    if again.map(|half| (half.own, half.devices)).ok() != Some((made.pages, made.devices)) {
         say!("columen: STOP the kernel's own pages are not as they were made");
         return Err(Stopped::Tables);
+    }
+    if made.devices != 0 {
+        say!(
+            "columen: the registers of {} iommus and {} config spaces are mapped for the kernel alone, {} pages, never cached",
+            iommus.map_or(0, |i| i.units().len()),
+            config.map_or(0, |c| c.ranges().len()),
+            made.devices
+        );
     }
     // The table of a starting processor: the kernel's half as it
     // is now, complete, and the one page.
@@ -1047,6 +1095,29 @@ pub fn boot<P: Platform>(
     }
     // Written once; every top table made later is copied from it.
     mem.seal(template.raw(), PAGE);
+    // It is never brought up to date (review finding C-H-1), so what
+    // every address space will have of the kernel is looked at in
+    // the copy itself: the kernel's own pages and its device region
+    // are there, all of them (review finding C-H5-2).
+    // The copy is the upper half of a top table and nothing else:
+    // the look reads only that half of the table it is given.
+    let copied = template
+        .raw()
+        .checked_sub(256 * 8)
+        .ok_or(Stopped::Tables)
+        .and_then(|as_root| {
+            paging::check_half_with(
+                &Loaded(words.clone(), &mapped),
+                as_root,
+                |base, bytes| mapped.holds(base, bytes),
+                driven,
+            )
+            .map_err(|_| Stopped::Tables)
+        });
+    if copied.map(|half| (half.own, half.devices)).ok() != Some((made.pages, made.devices)) {
+        say!("columen: STOP the kernel's half that every address space gets is not as it was made");
+        return Err(Stopped::Tables);
+    }
     let boot = Boot {
         root_header: header(0)?,
         root_body,

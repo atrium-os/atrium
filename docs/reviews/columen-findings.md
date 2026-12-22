@@ -3517,6 +3517,15 @@ Review of 2de36fe (no High). Asked for and built:
   of the kernel's half is taken; C-H5-3 (Low, open until built):
   pages of 2 MiB only wholly inside one owned range. Both are in the
   note with their tests.
+- **C-H5-2 and C-H5-3 built (for the review to close):** the device
+  region is made in `own::make`; the look is taken of the whole half
+  after it and again of the copy every later top table comes from,
+  and both compare the count of device pages. `map_devices` makes a
+  page of 2 MiB only wholly inside the range it is given. Planted:
+  the region's entry left out of the copy stops the boot by the new
+  line; 12 of 14 found, the two others change nothing seen (as built,
+  hal spec §5e). The note's 2^46 became 2^45: the room between the
+  direct map and the window.
 - **C-H5-1 (Low, mine, open):** `pci::groups` takes a bus that no
   bridge leads to for a root bus (it cannot tell several host
   bridges from a bridge whose bus numbers are broken without the

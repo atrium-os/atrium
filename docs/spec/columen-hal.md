@@ -1109,9 +1109,38 @@ that the IOMMU's own function can be left out of the kernel's mapping too;
 (3) is one more look enough, or should the kernel's half be looked at again
 whole after the region is built.
 
-**As built so far** (hardware layer only, nothing of it is used by the boot
-yet; host tests, no run under KVM is due until the boot uses it):
+**As built so far** (host tests; of this the boot uses only the device
+region, and touches nothing through it; no run under KVM is due until it
+does):
 
+- The device region (H5-15 with its review), the first piece the boot uses:
+  `paging::DEVICES` is `0xffff_a000_0000_0000`, between the direct map and
+  the window, for addresses below 2^45 (`MOST_DEVICES`; the note said 2^46,
+  which has no room in one piece: registers beyond it stop the boot like
+  registers above the processor's width, with a line, H5-13).
+  `paging::map_devices(pages, root, base, bytes)` maps a range with a page
+  of 2 MiB only where all of it lies in that range and pages of 4 KiB at the
+  ends (C-H5-3; host test with configuration space from bus 1), and refuses
+  what is mapped already. `paging::check_half_with(.., devices)` looks at
+  the whole half and in the region takes only pages of those two sizes with
+  exactly a device page's bits (the processor's two marks aside), each
+  address at its own place, wholly inside what the caller says is driven;
+  `check_half` as before takes nothing there, so the loader's tables with a
+  device region are refused. The kernel makes the region in `own::make`, the
+  step that makes its own pages, from the units' registers and the MCFG's
+  ranges (not the interrupt controllers' pages), with
+  `paging::device_tables` more pages of tables in the same block; the look
+  after it compares the count of device pages with what was made, and says
+  one line. C-H5-2: after the kernel's half is copied to the page every
+  later top table is made from, the look is taken of *that copy* and
+  compared with both counts; with the device region's entry left out of the
+  copy the boot stops with "the kernel's half that every address space gets
+  is not as it was made" (planted, and found by that line). Nothing reads or
+  writes through the region yet, so no processor has been asked to walk
+  these entries: the run under KVM is due with the first register touched.
+  14 planted faults: 12 found; 2 change nothing that can be seen (a page of
+  1 GiB is refused by its bits before its level is asked; the count
+  compared after the copy is the plant above, seen from its other side).
 - `hal/src/pci.rs`, first piece (7f79638): the `Config` trait, `each`,
   `quiet` and `all_quiet` (H5-2), `bars` (H5-8).
 - Groups (H5-3 with the review's rule): `pci::groups(config, spaces, iommus)`

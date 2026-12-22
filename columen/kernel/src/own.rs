@@ -24,6 +24,8 @@ pub struct Own {
     pub stacks: Stacks,
     /// Pages mapped in the kernel's own region.
     pub pages: u64,
+    /// Pages of either size mapped in the device region.
+    pub devices: u64,
     /// Where the boot core's segment table is, as the processor is
     /// told.
     pub segments: u64,
@@ -32,7 +34,8 @@ pub struct Own {
 /// The memory the making needs, in the order [`make`] takes it.
 #[derive(Clone, Copy, Debug)]
 pub struct Room {
-    /// Pages for tables: [`paging::own_tables`] of them.
+    /// Pages for tables: [`paging::own_tables`] of them, and
+    /// [`paging::device_tables`] for the ranges [`make`] is given.
     pub tables: u64,
     /// The stacks' memory: [`STACK_PAGES`] pages for each core.
     pub stacks: u64,
@@ -149,15 +152,16 @@ pub fn make<P: Platform>(
     root: u64,
     (cores, boots): (u64, u64),
     room: Room,
+    reached: &[(u64, u64)],
 ) -> Option<Own> {
     use paging::Pages;
+    let tables = paging::own_tables(cores)
+        .checked_add(paging::device_tables(u64::try_from(reached.len()).ok()?))?;
     let mut b = Building {
         words: p.words(),
         mapped,
         next: room.tables,
-        end: room
-            .tables
-            .checked_add(paging::own_tables(cores).checked_mul(PAGE)?)?,
+        end: room.tables.checked_add(tables.checked_mul(PAGE)?)?,
     };
     let mut pages = 0u64;
     let mut first = None;
@@ -222,10 +226,18 @@ pub fn make<P: Platform>(
     b.zero(room.stopping)?;
     paging::map_own(&mut b, root, paging::STOPPING, room.stopping, true).ok()?;
     pages = pages.checked_add(1)?;
+    // The device region, in the same step: every top table made
+    // later is a copy of this one as it is when the kernel proper
+    // begins, and none is brought up to date after that.
+    let mut devices = 0u64;
+    for (base, bytes) in reached {
+        devices = devices.checked_add(paging::map_devices(&mut b, root, *base, *bytes).ok()?)?;
+    }
     let (stacks, segments) = first?;
     Some(Own {
         stacks,
         pages,
+        devices,
         segments,
     })
 }
