@@ -735,3 +735,77 @@ floor, rather than let the person's writes hit ENOSPC because a backup
 is running.
 
 No High or Medium.
+
+## B2 plan (`a90104a19`, backup.md §13)
+
+**B2-H1. A restore hands a whole persona's history to whoever holds the
+folder.** §13.4 allows RESTORE from "the person's app holding the folder"
+and from a console or workspace "into a folder it already holds". The
+client *narrows a dup* to CAP_FSTAT and sends it, but it **keeps its own
+full-rights descriptor** to the same folder. Once the kernel has
+restored the version (every file of the persona, including ones deleted
+since and ones that app was never given), the client reads it all
+through the descriptor it kept. The kernel's checks don't help: the
+folder is in the person's own domain (Personal's home is owned by the
+person's uid, so the owner check passes), and a picker `NewFolder` costs
+one press that meant "make a folder", not "give this app my files".
+Consoles and workspaces run arbitrary code (this review's standing
+premise), so "no more than it could write itself" understates it: the
+caller gets more than it could *read*.
+
+Fix:
+- A whole-version restore is the person's act, so it starts only from
+  Curia's Backup pane or Files (system components), with a press token
+  bound to (disk, persona, generation). The same press goes in the CLI's
+  case, which uses a Sigillum sheet as `arca-pass` does.
+- The target folder is made by Scrinium *for horreumd*. Scrinium creates
+  the empty folder and sends the CAP_FSTAT descriptor straight to
+  horreumd with the press, and the client never holds it. That makes
+  the dup question moot.
+- RESTORE from an arbitrary app or console uid is refused.
+- `backup restore` asks for that press. It doesn't open the folder
+  itself.
+- VM check: an app that picked a NewFolder and asks for a RESTORE gets
+  refused.
+
+**B2-M1. STATUS and LIST cross personas.** A console or app uid belongs to
+one persona, but STATUS answers "each persona's last version". That
+tells a Work console that a Personal backup exists and when it last ran,
+and the reverse. Answer a persona's uid only about its own persona; only
+the person's login uid and Curia see all of them. Also bound NOW: at
+most one queued copy per persona, with repeats within, say, 10 minutes
+coalesced. Each copy holds the source gate for up to 2 s for every
+persona, so a console looping NOW would stall the desktop.
+
+**B2-M2. Bind the adoption press to the persona too.** "Token bound to
+the disk's uuid" lets a press on "Back up **Personal** to this disk"
+be replayed or relabelled as `BACKUP_ADOPT { persona: Work }`. Bind the
+token to (disk uuid, persona), and show both in the sheet's words. arcad
+`GK_ADOPT` should also accept only dispensatord's uid, and only while
+that persona is unlocked.
+
+**Your questions**
+- *Should horreumd see consoles at all?* Only for STATUS, LIST and NOW,
+  scoped by B2-M1. Not for RESTORE (B2-H1), and not RETIRE, which is
+  already Curia-only.
+- *Adoption in dispensatord*: yes, that deviation is right. It is
+  already the unjailed root media daemon that checks Sigillum presses
+  (`FORGET`), and it owns the mount. With B2-M2 the press means exactly
+  one persona on one disk. The envelope file is written root 0600,
+  `O_EXCL`, inside the sealed layer, and dispensatord never holds K_p,
+  only the sealed box. That's fine.
+- *Stateless discovery by BK_LIST EPERM*: it leaks only to horreumd,
+  which may know which of this person's personas go to which disk. It
+  probes only groups that BackupSources named for the logged-in person,
+  so it learns nothing about another person's groups on a disk. Keep
+  it.
+
+**Lows**
+- *BK2-L1.* Unmount backup disks at logout, when the VK unloads, and
+  don't keep them mounted at `/var/db/atrium/backup` across sessions.
+- *BK2-L2.* When ENOSPC stops copies because nothing is due to retire,
+  post a Praeco notice ("the backup disk is full") instead of only
+  recording a status. The same goes for "locked, waiting" lasting more
+  than a day.
+- *BK2-L3.* A persona without a recovery public key gets no envelope.
+  Say so at adoption time, before the press, not only afterwards.
