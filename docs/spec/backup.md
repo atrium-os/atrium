@@ -442,7 +442,7 @@ another jail; GC with two versions as 12.4.
   holds stream bytes. `BK_COPY` returns after a bounded slice (EAGAIN with a
   cursor kept in the session) so no ioctl holds locks long.
 - **B1-M3, restore authority.** The target dir fd is single use (consumed
-  by `BK_RESTORE`, accepted only with CAP_LOOKUP rights limited by
+  by `BK_RESTORE`, accepted only with CAP_FSTAT (was CAP_LOOKUP; RS-L3) limited by
   Capsicum before it is passed), the target must be owned by the persona's
   uid, and uid and gid come from the persona (the domain's owner), never
   from the directory or the caller. The VM check keeps the at-rest rule:
@@ -582,7 +582,7 @@ another jail; GC with two versions as 12.4.
   and sets every record's quota domain to the target's (host-tested,
   planted faults caught).
 - Step 3, BK_RESTORE (kmod, `tessera_bk_restore_*`), as §12.5 with these
-  choices. The descriptor must carry only CAP_LOOKUP (CAP_FSTAT allowed)
+  choices. The descriptor must carry only CAP_FSTAT (RS-L3, below)
   and is closed in the caller's table by the first call (a copy made with
   dup before the call stays open: single use binds this session only). The
   folder must be a live directory, not a domain root, in a domain of the
@@ -621,7 +621,9 @@ another jail; GC with two versions as 12.4.
   Records are not put in batches before the one gated commit, because a
   commit in between would make unnamed records durable. The VM check also
   shows that a dup of the folder's descriptor made before the call can't
-  open a restored file (ENOTCAPABLE), and it should run once on a WITNESS
+  open or stat a restored name (ENOTCAPABLE; RS-L3: the descriptor must
+  carry only CAP_FSTAT, since the kernel works on the vnode and needs no
+  lookup right, so a kept copy learns nothing of what is restored), and it should run once on a WITNESS
   kernel (vnode lock, then the gate, as in vop_mkdir). On a new machine the
   persona's domain is to be made from the disk's kept record, its salt and
   policy MAC-checked in the kernel, never values from horreumd (later step).

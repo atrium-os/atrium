@@ -65,8 +65,8 @@ struct tessera_bk_retire {
 #define TESSERA_BK_RETIRE   _IOW('B', 3, struct tessera_bk_retire)
 
 /* Restore a version into an empty directory the person chose (backup.md
- * §12.5). The first call takes dir_fd, which must carry only CAP_LOOKUP
- * (CAP_FSTAT may be there too), and closes it in the caller's table; it
+ * §12.5). The first call takes dir_fd, which must carry only CAP_FSTAT (a
+ * kept copy can't look up or open what is restored), and closes it in the caller's table; it
  * starts the restore and answers EAGAIN, and later calls with the same
  * vol_uuid, group and generation wait up to a second and answer EAGAIN
  * while it runs, as BK_COPY. 0: the folder holds the version (inodes:

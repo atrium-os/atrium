@@ -40298,8 +40298,9 @@ tessera_bk_copy_ioctl(struct tessera_bk_session *s, struct tessera_bk_copy *a)
 
 /*
  * The restore's directory from the caller's descriptor, which is consumed:
- * it must carry only CAP_LOOKUP (and CAP_FSTAT), so whoever handed it on
- * could do no more than name things in it; it is closed here, so this
+ * it must carry only CAP_FSTAT, so a copy kept by whoever handed it on can
+ * neither open nor look up what the restore puts there (RS-L3; the kernel
+ * works on the vnode and needs no lookup right); it is closed here, so this
  * session can use it once. A held vnode and its busied, writable Tessera
  * mount come back.
  */
@@ -40316,8 +40317,8 @@ tessera_bk_restore_dir(struct thread *td, int fd, struct vnode **vpp,
 
 	*vpp = NULL;
 	*mpp = NULL;
-	cap_rights_init_one(&need, CAP_LOOKUP);
-	cap_rights_init(&allowed, CAP_LOOKUP, CAP_FSTAT);
+	cap_rights_init_one(&need, CAP_FSTAT);
+	cap_rights_init_one(&allowed, CAP_FSTAT);
 	if ((rc = fget_cap(td, fd, &need, NULL, &fp, &fc)) != 0)
 		return (rc);
 	ok = cap_rights_contains(&allowed, &fc.fc_rights);

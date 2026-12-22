@@ -6,12 +6,13 @@
 #     (TESSERA_FEATURE_BACKUP) that adopts the group
 #   - BK_COPY twice (the second copies fewer blobs), BK_LIST, GC on the disk
 #     keeps both versions, BK_RETIRE refuses the newest and drops the oldest
-#   - BK_RESTORE refuses a descriptor with more than CAP_LOOKUP, a folder
+#   - BK_RESTORE refuses a descriptor with more than CAP_FSTAT, a folder
 #     that isn't empty and a folder of another group; restores the version
 #     into an empty folder: same bytes, setuid gone, the fifo dropped, the
 #     hard link kept, the symlink's target, the descriptor consumed; the
 #     restore survives a remount and a GC pass on the source; a dup of the
-#     folder's descriptor can't open the restored files; a put failing
+#     folder's descriptor (CAP_FSTAT only) can't open or stat what was
+#     restored; a put failing
 #     halfway (kern.tessera.backup_restore_fail_at) leaves the folder empty
 # Once, set KERNEL_BIN to a WITNESS kernel: the restore takes the folder's
 # vnode lock and then the flush gate, as vop_mkdir does.
@@ -325,7 +326,7 @@ same() {
 }
 RS=$(tessera-backup restore $DSK_UUID 101 $G2 $M/personal/r1 2>"$D/x4.err")
 if [ $? -eq 0 ] && same > "$D/same.out" && [ "$(cat $R/b.txt)" = "second words" ] &&
-   echo "$RS" | grep -q 'dup-open refused$'; then
+   echo "$RS" | grep -q 'dup refused$'; then
     rep restore_version 0 "$RS; files match, descriptor consumed"
 else
     rep restore_version 1 "restore: $RS $(cat "$D/x4.err") $(cat "$D/same.out" 2>/dev/null) $(dmesg | tail -3 | tr '\n' ' ')"

@@ -14,9 +14,10 @@
  *   tessera-backup list UUID GROUP             one "generation N" per line
  *   tessera-backup retire UUID GROUP GENERATION
  *   tessera-backup restore UUID GROUP GENERATION DIR [unlimited]
- *       DIR is opened and limited to CAP_LOOKUP (not with "unlimited"),
- *       and a dup of it kept: after the restore, opening a restored file
- *       through the dup must be refused; prints "inodes N dup-open refused"
+ *       DIR is opened and limited to CAP_FSTAT (not with "unlimited"),
+ *       and a dup of it kept: after the restore, opening or stat'ing a
+ *       restored name through the dup must be refused; prints
+ *       "inodes N dup refused"
  *
  * A refusal prints "errno N (NAME)" on stderr and exits 1.
  *
@@ -25,6 +26,7 @@
 #include <sys/types.h>
 #include <sys/capsicum.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -229,7 +231,7 @@ main(int argc, char **argv)
 		if ((dfd = open(argv[5], O_RDONLY | O_DIRECTORY)) < 0)
 			return (refused(argv[5]));
 		if (argc == 6 && cap_rights_limit(dfd,
-		    cap_rights_init(&rights, CAP_LOOKUP)) != 0)
+		    cap_rights_init(&rights, CAP_FSTAT)) != 0)
 			return (refused("cap_rights_limit"));
 		b.dir_fd = dfd;
 		if ((dup_fd = dup(dfd)) < 0)
@@ -246,18 +248,31 @@ main(int argc, char **argv)
 			    "open\n");
 			return (1);
 		}
-		/* A dup made before the call keeps only lookup: it names
-		 * the restored files but can't open them. */
-		r = openat(dup_fd, "docs/b.txt", O_RDONLY);
-		e = errno;
-		if (argc == 6 && r >= 0) {
-			fprintf(stderr, "a restored file opened through the "
-			    "dup\n");
+		/* A dup made before the call keeps only CAP_FSTAT: it can
+		 * neither open nor stat a restored name. */
+		{
+			struct stat st;
+			int o = openat(dup_fd, "docs/b.txt", O_RDONLY);
+			int oe = errno;
+			int f = fstatat(dup_fd, "docs/b.txt", &st, 0);
+			int fe = errno;
+
+			e = 0;
+			if (o >= 0 || f == 0)
+				e = -1;
+			else if (oe != ENOTCAPABLE)
+				e = oe;
+			else if (fe != ENOTCAPABLE)
+				e = fe;
+			r = e;
+		}
+		if (argc == 6 && r == -1) {
+			fprintf(stderr, "a restored name was reached through "
+			    "the dup\n");
 			return (1);
 		}
-		printf("inodes %ju dup-open %s\n", (uintmax_t)b.inodes,
-		    r >= 0 ? "allowed" : e == ENOTCAPABLE ? "refused" :
-		    strerror(e));
+		printf("inodes %ju dup %s\n", (uintmax_t)b.inodes,
+		    r == -1 ? "allowed" : r == 0 ? "refused" : strerror(r));
 		return (0);
 	}
 	usage();
