@@ -5,7 +5,8 @@
 > history kept as Mail's (Q3(a), Q4(a)). Completion is drawn in a
 > `contact-field` slot per the design review (§10). C0 (§11), C1
 > (§12) and C2 (§13) built, not yet run in a VM; C3 planned (§14) and
-> reviewed; C3a (Limen roles and wire) built, C3b next.
+> reviewed; C3a (Limen roles and wire) and C3b (portcullisd launch, read-only
+> Album socket) built, C3c (the provider program) next.
 > Item 10 of the everyday-apps list (image-viewer.md §8). Closes Mail's
 > open D8 for contacts (mail.md §14.2, §17 D8); Calendar's CalDAV stays
 > its own (calendar.md §6).
@@ -397,3 +398,24 @@ directions (limen.md §2.10). Tests: `limen` unit tests for the wire, and
 attach; the picker needs and spends a press, answers once, only asked fields);
 four mutants (no `fits`, no press, picker answering twice, Provide for Pinned)
 each fail it.
+
+**C3b as built.** portcullisd answers `ExecRoleProvider` only to limend, for
+a parent that is a launched app: `launch::role_provider` takes the parent's
+person and persona from the registry (`resolve` + `persona` of `serves`),
+requires the app pinned for the role (`org.atrium.contacts`), its publisher
+pin, `implements` naming the role and a `[roles.pinned] entry`, and returns
+the app's uid there and Album's `read/` directory for that persona (Album is
+started if need be). The jail (`portcullis_oneshot::as_role`) runs the
+pinned entry with no capability, storage, setup or workers of the app's,
+128 MiB, and `read/` read-only at `/atrium/sockets/contacts-read`; limend
+hands it the channel as for any provider. Album binds a second socket,
+`<endpoint>/read/contacts-read.sock` (owner the Contacts uid, 0600), with
+the same peer check, served by `wire::serve_read`: Count, List, Get,
+GetMany, Prefix, Find, Groups and SamePerson; every write and `Deleted`
+(which purges) is refused. Cards come back whole there; the provider keeps
+only the asked fields, and limend's `fits` lets nothing else through (no
+projection in Album yet). Tests: `album` read-only socket test (every
+write refused, store unchanged; mutant `if true` fails it), oneshot
+`a_pinned_role_runs_its_own_entry_with_no_capability` (FreeBSD only), limen
+launch exchange for `Exec::Role`. portcullisd's handler has no host test
+(portcullisd tests don't build on Linux); the VM run covers it.

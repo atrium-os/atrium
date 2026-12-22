@@ -572,7 +572,51 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
             };
             handle_exec_instance(app_id.clone(), instance.clone(), 16, (Some(PANE_MEMORY_MB), None, true), Some(rule), Vec::new(),
                                  &owner, &user, &shared, &LIMITER, &mut writer, &reader, None, Some(pane_uid), None, None, false,
-                                 Some(data), None, Some(*serves))?;
+                                 Some(Pane::Settings(data)), None, Some(*serves))?;
+            continue;
+        }
+        /* ★ A pinned role's provider (contacts.md §14): only limend asks,
+         * for an embed whose parent is a launched app. It runs as the pinned
+         * app's uid in the PARENT's person and persona, worked out here from
+         * the parent's uid alone, so Work Mail's field is Work's Contacts.
+         * limend knows it by the channel handed over below, never by uid. */
+        if let Request::ExecRoleProvider { app_id, role, instance, serves } = &req {
+            let refuse = |why: String| Response::LaunchFailed { stage: "policy".into(), message: why };
+            if !limen_peer {
+                eprintln!("portcullisd: {role} provider DENIED to uid {uid}: only limend asks");
+                write_response(&mut writer, &refuse("only limend starts a role provider".into()))?;
+                continue;
+            }
+            let reg = load_registry();
+            let Some((person, persona)) = reg.resolve(*serves).zip(reg.persona(*serves))
+                .map(|((o, _), p)| (o.to_string(), p.map(str::to_string))) else {
+                write_response(&mut writer, &refuse(format!("uid {serves} is not a launched app")))?;
+                continue;
+            };
+            static ROLE_UIDS: Mutex<()> = Mutex::new(());
+            let held = ROLE_UIDS.lock().unwrap_or_else(|e| e.into_inner());
+            let got = launch::role_provider(&person, app_id, role, persona.as_deref());
+            drop(held);
+            let (role_uid, run_as, sockets) = match got {
+                Ok(x) => x,
+                Err(e) => {
+                    write_response(&mut writer, &Response::LaunchFailed { stage: "role".into(),
+                        message: format!("{app_id}'s {role} for {person}: {e:?}") })?;
+                    continue;
+                }
+            };
+            if let Err(e) = portcullisd::provider::receipt_uid(&run_as, Some(role_uid), Some(uid)) {
+                write_response(&mut writer, &Response::LaunchFailed { stage: "role".into(), message: e })?;
+                continue;
+            }
+            eprintln!("portcullisd: {app_id}'s {role} for {person} in {} runs as {run_as}", persona.as_deref().unwrap_or("personal"));
+            let rule = portcullis_policy::WorkerRule {
+                callers: vec![portcullisd::provider::LIMEN.to_string()], caller_apps: Vec::new(), run_as,
+                per_instance: false, concurrent: Some(portcullisd::provider::PER_APP),
+            };
+            handle_exec_instance(app_id.clone(), instance.clone(), 16, (Some(ROLE_MEMORY_MB), None, true), Some(rule), Vec::new(),
+                                 &owner, &user, &shared, &LIMITER, &mut writer, &reader, None, Some(role_uid), None, None, false,
+                                 Some(Pane::Role(sockets)), None, Some(*serves))?;
             continue;
         }
         if let Request::ExecInstance { app_id, instance, tmpfs_mb, memory_mb, cpu_pct, require_memory_limit, serves, persona: into, workspace } = req {
@@ -1434,9 +1478,11 @@ fn handle_exec_instance(
      * tunnel. None: the host's own table (the portal's sign-in fetcher). */
     domain:   Option<(String, Option<String>)>,
     ordinary_fetcher: bool,
-    /* Some: the app's settings pane (`[roles.app-settings]`, curia.md §15),
-     * with this folder of the app's data; like a worker, no capability. */
-    pane:     Option<PathBuf>,
+    /* Some: the app's settings pane (`[roles.app-settings]`, curia.md §15)
+     * with this folder of the app's data, or a pinned role's provider
+     * (`[roles.pinned]`, contacts.md §14) with this directory of Album's
+     * read-only socket; like a worker, no capability. */
+    pane:     Option<Pane>,
     /* Some: an editor plugin's granted workspace `work`, read-only at
      * /work (checked by the caller, ide::plugin_work). */
     work:     Option<(PathBuf, u32)>,
@@ -1648,7 +1694,8 @@ fn handle_exec_instance(
         expected_uid: as_uid,
         extra_env,
         worker,
-        pane,
+        pane: match &pane { Some(Pane::Settings(d)) => Some(d.clone()), _ => None },
+        role: match pane { Some(Pane::Role(d)) => Some(d), _ => None },
         group: work.as_ref().map(|w| w.1),
         work: work.map(|w| w.0),
         fib,
@@ -1717,6 +1764,16 @@ fn handle_exec_instance(
 
 /// A settings pane's memory: a list and its buttons (curia.md §15).
 const PANE_MEMORY_MB: u64 = 256;
+/// A pinned role's provider: a list, a field and its suggestions.
+const ROLE_MEMORY_MB: u64 = 128;
+
+/// What a launch for limend runs in place of the app's own entry.
+enum Pane {
+    /// `[roles.app-settings]`, with that folder of the app's data.
+    Settings(PathBuf),
+    /// `[roles.pinned]`, with Album's read-only socket directory.
+    Role(PathBuf),
+}
 
 /// How many calls of one app's workers may run at once.
 const WORKER_CALLS_PER_APP: usize = 16;

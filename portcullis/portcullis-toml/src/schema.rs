@@ -135,6 +135,20 @@ pub struct RolesSection {
     /// `[roles.editor-extension]`: an Artifex plugin (dev-tools.md §3.8).
     #[serde(rename = "editor-extension")]
     pub editor_extension: Option<EditorExtensionSection>,
+    /// `[roles.pinned]`: the program that draws the app's pinned Limen
+    /// roles (`contact-picker`, `contact-field` for Contacts, contacts.md
+    /// §14), run by limend for another app's embed.
+    pub pinned: Option<PinnedSection>,
+}
+
+/// `[roles.pinned]`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PinnedSection {
+    /// Its program, a path in the bundle: run as the app's own uid in the
+    /// embedding app's persona, with no capability of the app's and only
+    /// what its role mounts.
+    pub entry: String,
 }
 
 /// `[roles.editor-extension]`.

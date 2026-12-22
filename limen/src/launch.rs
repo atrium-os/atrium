@@ -311,7 +311,8 @@ mod handoff_tests {
         // before the authenticated reply must still be visible to recvmsg.
         match read_request(&mut BufReader::with_capacity(1, &broker)).unwrap() {
             Request::ExecSettingsPane { serves: 31000, persona, .. } if pane => assert_eq!(persona, "work"),
-            Request::ExecInstance { serves: parent, .. } if !pane => assert_eq!(parent, serves),
+            Request::ExecRoleProvider { serves: parent, role, .. } => assert_eq!((Some(parent), role.as_str()), (serves, "contact-field")),
+            Request::ExecInstance { serves: parent, .. } if !pane && exec == Exec::Instance => assert_eq!(parent, serves),
             other => panic!("unexpected provider request {other:?}"),
         }
         broker.set_nonblocking(true).unwrap();
@@ -349,8 +350,18 @@ mod handoff_tests {
     }
 
     #[test]
+    fn a_role_provider_is_asked_only_for_a_pinned_role_and_a_parent() {
+        let mut launcher = Portcullis::new("_limen");
+        let (ch, _peer) = UnixStream::pair().unwrap();
+        assert!(launcher.launch_role(crate::catalogue::CONTACTS, "picker", 5, ch, 31000).unwrap_err().contains("not a pinned role"));
+        assert!(Exec::Role("contact-picker").request(crate::catalogue::CONTACTS, 5, None, None, (None, None), None).is_err(), "no parent");
+        assert!(Exec::Role("contact-picker").request(crate::catalogue::CONTACTS, 5, Some(31000), Some("work"), (None, None), None).is_err(), "limend names no persona");
+        assert!(launcher.jails.is_empty());
+    }
+
+    #[test]
     fn fixed_per_instance_and_settings_wait_for_provider_uid() {
-        for (exec, serves) in [(Exec::Instance, None), (Exec::Instance, Some(31000)), (Exec::SettingsPane, Some(31000))] {
+        for (exec, serves) in [(Exec::Instance, None), (Exec::Instance, Some(31000)), (Exec::SettingsPane, Some(31000)), (Exec::Role("contact-field"), Some(31000))] {
             exchange(exec, serves, Response::ReadyForFds, None);
             exchange(exec, serves, Response::ReadyForFdsAs { uid: 31001 }, Some(31001));
         }

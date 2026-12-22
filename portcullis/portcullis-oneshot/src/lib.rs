@@ -105,6 +105,12 @@ pub struct Spec {
     /// mounted read-write at [`PANE_DATA`]. Set only by portcullisd, for
     /// limend, for the settings app.
     pub pane: Option<PathBuf>,
+    /// ★ A pinned Limen role's provider (contacts.md §14): run `[roles.pinned]
+    /// entry` in place of the app's, with NO capability of the app's, and
+    /// this directory (Album's read-only socket for the embedding app's
+    /// persona) mounted read-only at [`ROLE_SOCKETS`]. Set only by
+    /// portcullisd, for limend.
+    pub role: Option<PathBuf>,
     /// ★ An editor plugin's read of a workspace (dev-tools.md §3.8, D28):
     /// this `work` folder, read-only and noexec at [`PLUGIN_WORK`]. Set
     /// only by portcullisd, after checking the IDE the plugin serves picked
@@ -330,6 +336,24 @@ pub const PLUGIN_WORK: &str = "/work";
 
 /// Where a settings pane finds its app's data (`ATRIUM_PANE_DATA`).
 pub const PANE_DATA: &str = "/app-data";
+/// Where a pinned role's provider finds its socket (contacts.md §14).
+pub const ROLE_SOCKETS: &str = "/atrium/sockets/contacts-read";
+
+/// The manifest a pinned role's provider runs under: `[roles.pinned]`'s
+/// entry, nothing of the app's capabilities, storage, setup or workers.
+pub fn as_role(m: &mut portcullis_toml::Manifest) -> Result<(), String> {
+    let Some(entry) = m.roles.as_ref().and_then(|r| r.pinned.as_ref()).map(|s| s.entry.clone()) else {
+        return Err(format!("{} has no [roles.pinned]", m.app.id));
+    };
+    m.app.entry = entry;
+    if let Some(b) = m.bundle.as_mut() { b.entry = None; }
+    m.capabilities = Default::default();
+    if let Some(r) = m.resources.as_mut() { r.storage = None; r.files = None; }
+    m.setup = None;
+    m.supervision = None;
+    m.workers.clear();
+    Ok(())
+}
 
 /// The app's manifest made into its settings pane's: the pane's entry, no
 /// capability, the app's `[resources]` but its storage, and no workers or
@@ -435,6 +459,10 @@ fn run_inner(spec: &Spec, stdio: Option<[std::os::fd::OwnedFd; 3]>, extra: Vec<s
             Err(e) => return OneShot::Refused(e),
         }
     }
+    if spec.role.is_some() {
+        if spec.worker.is_some() || spec.pane.is_some() { return OneShot::Refused("a role provider is neither a worker nor a pane".into()) }
+        if let Err(e) = as_role(&mut manifest) { return OneShot::Refused(e) }
+    }
 
     // ★ The jaild-lane name: jaild-valid by construction, and the last
     // component of the root — jaild trusts a one-shot's entry only when its
@@ -497,6 +525,11 @@ fn run_inner(spec: &Spec, stdio: Option<[std::os::fd::OwnedFd; 3]>, extra: Vec<s
         mounts.push(jaild::protocol::MountSpec { noexec: true,
             source: data.to_string_lossy().into_owned(), dest: PANE_DATA.into(),
             kind: jaild::protocol::MountKind::RwNullfs, size_mb: None, owner: None });
+    }
+    if let Some(dir) = &spec.role {
+        mounts.push(jaild::protocol::MountSpec { noexec: true,
+            source: dir.to_string_lossy().into_owned(), dest: ROLE_SOCKETS.into(),
+            kind: jaild::protocol::MountKind::RoNullfs, size_mb: None, owner: None });
     }
     if let Some(work) = &spec.work {
         mounts.push(jaild::protocol::MountSpec { noexec: true,
@@ -1263,6 +1296,21 @@ mod pane_tests {
         assert_eq!((r.memory.as_deref(), r.storage.as_deref()), (Some("1G"), None));
         let mut none = portcullis_toml::Manifest::from_str(&text.replace("\"app-settings\"", "").replace("[roles.app-settings]\nentry = \"bin/web-settings\"\ndata = \"var/db/web\"\n", "")).unwrap();
         assert!(super::as_pane(&mut none).is_err(), "no pane, nothing run");
+    }
+
+    #[test]
+    fn a_pinned_role_runs_its_own_entry_with_no_capability() {
+        let text = "[app]\nid = \"org.atrium.contacts\"\nname = \"Contacts\"\nversion = \"1\"\nentry = \"bin/atrium-contacts\"\n\
+                    [capabilities]\ngraphics = \"window\"\ndecoders = [\"contacts\"]\n\
+                    [resources]\nmemory = \"512M\"\nstorage = \"1G\"\n\
+                    [roles]\nimplements = [\"contact-picker\", \"contact-field\"]\n[roles.pinned]\nentry = \"bin/contacts-ui\"\n";
+        let mut m = portcullis_toml::Manifest::from_str(text).unwrap();
+        super::as_role(&mut m).unwrap();
+        assert_eq!(m.entry(), "bin/contacts-ui");
+        assert!(m.capabilities.graphics.is_none() && m.capabilities.decoders.is_none());
+        assert_eq!(m.resources.as_ref().unwrap().storage, None);
+        let mut none = portcullis_toml::Manifest::from_str(&text.replace("[roles.pinned]\nentry = \"bin/contacts-ui\"\n", "")).unwrap();
+        assert!(super::as_role(&mut none).is_err(), "no provider, nothing run");
     }
 }
 

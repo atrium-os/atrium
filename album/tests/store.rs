@@ -255,3 +255,44 @@ fn many_cards_come_back_in_replies_that_fit() {
     let too_many = vec![1u128; wire::MAX_GET_MANY + 1];
     assert!(matches!(wire::answer(&mut s, Request::GetMany { ids: too_many }, 0), Reply::Failed(_)));
 }
+
+#[test]
+fn the_read_only_socket_answers_reads_and_changes_nothing() {
+    let d = tempfile::tempdir().unwrap();
+    let sock = d.path().join("contacts-read.sock");
+    let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let dir = d.path().join("store");
+    std::fs::create_dir(&dir).unwrap();
+    let ada = {
+        let mut s = Store::open(&dir).unwrap();
+        s.put(person("Ada", "Lovelace", "ada@example.org")).unwrap()
+    };
+    let asks = [
+        Request::Put { card: person("Eve", "Mallory", "") },
+        Request::PutMany { cards: vec![person("Eve", "Mallory", "")], keep_both: true },
+        Request::Delete { id: ada.id, rev: ada.rev },
+        Request::Deleted,
+        Request::Restore { id: ada.id },
+        Request::Find { text: "love".into(), n: 5 },
+        Request::GetMany { ids: vec![ada.id] },
+    ];
+    let n = asks.len();
+    let probe = dir.clone();
+    let t = std::thread::spawn(move || {
+        let mut s = Store::open(&probe).unwrap();
+        for _ in 0..n {
+            let (mut c, _) = l.accept().unwrap();
+            wire::serve_read(&mut c, &mut s).unwrap();
+        }
+    });
+    for ask in &asks[..5] {
+        assert!(!ask.reads_only());
+        assert!(matches!(wire::call(&sock, ask).unwrap(), Reply::Failed(Error::Refused(_))), "{ask:?}");
+    }
+    assert!(matches!(wire::call(&sock, &asks[5]).unwrap(), Reply::Rows(r) if r.len() == 1));
+    assert!(matches!(wire::call(&sock, &asks[6]).unwrap(), Reply::Cards { cards, .. } if cards.len() == 1));
+    t.join().unwrap();
+    let s = Store::open(&dir).unwrap();
+    assert_eq!(s.count().unwrap(), 1, "nothing was written");
+    assert_eq!(s.get(ada.id).unwrap().rev, ada.rev);
+}

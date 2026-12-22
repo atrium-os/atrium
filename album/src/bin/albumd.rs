@@ -42,15 +42,17 @@ fn now() -> i64 {
 fn main() -> io::Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     let installed = !args.is_empty();
-    let (user, name, hex, registry, store_dir, socket) = match args.as_slice() {
+    let (user, name, hex, registry, store_dir, socket, read_socket) = match args.as_slice() {
         [mode, user, name, signer] if mode == "--installed" => (
             user.clone(), name.clone(), signer.clone(),
             "/registry".into(), "/store".into(), "/endpoint/contacts.sock".into(),
+            Some("/endpoint/read/contacts-read.sock".to_string()),
         ),
         [] => (
             required("ALBUM_USER")?, required("ALBUM_PERSONA")?, required("ALBUM_PUBLISHER")?,
             env::var("ALBUM_REGISTRY").unwrap_or_else(|_| DEFAULT_REGISTRY.into()),
             required("ALBUM_STORE")?, required("ALBUM_SOCKET")?,
+            env::var("ALBUM_READ_SOCKET").ok().filter(|s| !s.is_empty()),
         ),
         _ => return Err(io::Error::other("invalid Album launch arguments")),
     };
@@ -61,30 +63,45 @@ fn main() -> io::Result<()> {
     };
     let publisher = publisher(&hex)?;
     let mut store = Store::open(Path::new(&store_dir)).map_err(|e| io::Error::other(e.to_string()))?;
-    let listener = if installed {
-        let (listener, origin) = atrium_listen::listener(&socket)?;
-        if origin != atrium_listen::Origin::Inherited {
-            return Err(io::Error::other("Album needs its supervisor's socket"));
+    let open = |socket: &str| -> io::Result<UnixListener> {
+        if installed {
+            let (listener, origin) = atrium_listen::listener(socket)?;
+            if origin != atrium_listen::Origin::Inherited {
+                return Err(io::Error::other("Album needs its supervisor's socket"));
+            }
+            return Ok(listener);
         }
-        listener
-    } else {
         // A standalone test owns this endpoint directory and the store lock.
-        match fs::symlink_metadata(&socket) {
-            Ok(m) if m.file_type().is_socket() => fs::remove_file(&socket)?,
+        match fs::symlink_metadata(socket) {
+            Ok(m) if m.file_type().is_socket() => fs::remove_file(socket)?,
             Ok(_) => return Err(io::Error::other("expected a Contacts socket")),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        UnixListener::bind(socket)?
+        UnixListener::bind(socket)
     };
+    let listener = open(&socket)?;
+    // The read-only socket (contacts.md §14, C3-L1): the same peer check,
+    // and only requests that change nothing.
+    let reader = read_socket.as_deref().map(open).transpose()?;
     let mut purged = 0i64;
     let mut known: Option<((u64, u64, i64, i64, i64, i64), AppRegistry)> = None;
     let mut refused_said = i64::MIN / 2;
     loop {
-        let (mut conn, _) = match listener.accept() {
-            Ok(c) => c,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
+        let read_only = match &reader {
+            None => false,
+            Some(r) => match ready(&listener, r) {
+                Ok(read_only) => read_only,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            },
+        };
+        let accepted = if read_only { reader.as_ref().map(UnixListener::accept) } else { Some(listener.accept()) };
+        let (mut conn, _) = match accepted {
+            Some(Ok(c)) => c,
+            Some(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Some(Err(e)) => return Err(e),
+            None => continue,
         };
         let Ok((uid, _)) = portcullis_peer::uid_gid(conn.as_raw_fd()) else { continue };
         // Read again whenever it changed: a reinstalled Contacts changes
@@ -121,8 +138,25 @@ fn main() -> io::Result<()> {
                 eprintln!("albumd: Recently deleted not emptied: {e}");
             }
         }
-        if let Err(e) = wire::serve(&mut conn, &mut store, t) {
+        let served = if read_only { wire::serve_read(&mut conn, &mut store) } else { wire::serve(&mut conn, &mut store, t) };
+        if let Err(e) = served {
             eprintln!("albumd: reply failed ({:?})", e.kind());
         }
     }
+}
+
+/// Wait for a connection on either listener; true when it is on the
+/// read-only one. The writing socket goes first when both have one.
+fn ready(main: &UnixListener, read: &UnixListener) -> io::Result<bool> {
+    let mut fds = [
+        libc::pollfd { fd: main.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+        libc::pollfd { fd: read.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+    ];
+    // SAFETY: `fds` is a live array of two pollfd and the count says two;
+    // poll writes only their `revents`.
+    let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(fds[0].revents == 0 && fds[1].revents != 0)
 }

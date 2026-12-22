@@ -177,6 +177,31 @@ pub fn serve(s: &mut UnixStream, store: &mut Store, now: i64) -> io::Result<()> 
     send(s, flag::IS_RESPONSE, &reply, MAX_REPLY)
 }
 
+/// As [`serve`], on the read-only socket a pinned role's provider has
+/// (contacts.md §14, C3-L1): only requests that change nothing.
+pub fn serve_read(s: &mut UnixStream, store: &mut Store) -> io::Result<()> {
+    s.set_nonblocking(true)?;
+    let req: Request = read(s, flag::RESPONSE_EXPECTED, MAX_REQUEST)?;
+    let reply = if req.reads_only() {
+        // Nothing here writes; the time is only Deleted's purge, refused.
+        answer(store, req, 0)
+    } else {
+        Reply::Failed(Error::Refused("this socket only reads".into()))
+    };
+    send(s, flag::IS_RESPONSE, &reply, MAX_REPLY)
+}
+
+impl Request {
+    /// Whether answering it changes nothing in the store.
+    pub fn reads_only(&self) -> bool {
+        match self {
+            Request::Count | Request::List { .. } | Request::Get { .. } | Request::GetMany { .. }
+            | Request::Prefix { .. } | Request::Find { .. } | Request::Groups | Request::SamePerson { .. } => true,
+            Request::Put { .. } | Request::PutMany { .. } | Request::Delete { .. } | Request::Deleted | Request::Restore { .. } => false,
+        }
+    }
+}
+
 /// What Album answers to `req` (the store's part of [`serve`]).
 pub fn answer(store: &mut Store, req: Request, now: i64) -> Reply {
     let n = |n: u32| usize::try_from(n).unwrap_or(usize::MAX);

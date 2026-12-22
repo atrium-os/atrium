@@ -185,6 +185,18 @@ pub fn validate(m: &Manifest) -> Report {
                 }
             }
         }
+        /* The pinned roles' program: a separate program in the bundle. */
+        if let Some(p) = &roles.pinned {
+            let e = &p.entry;
+            if e.trim().is_empty() || e.starts_with('/') || e.split('/').any(|c| c == "..") {
+                r.errors.push(format!("[roles.pinned].entry {e:?}: a relative path in the bundle, without `..`"));
+            } else if !is_safe_entry(e) {
+                r.errors.push(format!("[roles.pinned].entry {e:?}: {ENTRY_RULE}"));
+            }
+            if e == &m.app.entry {
+                r.errors.push(format!("[roles.pinned].entry {e:?}: is the app's own entry; the provider is a separate program"));
+            }
+        }
         let pane = roles.implements.iter().any(|n| n == "app-settings");
         match &roles.app_settings {
             None if pane => r.errors.push("\"app-settings\" in [roles].implements without [roles.app-settings]".into()),

@@ -1915,6 +1915,40 @@ pub fn settings_pane(person: &str, app_id: &str, persona: Option<&str>) -> Resul
     Ok((uid, name, dir))
 }
 
+/// A pinned Limen role's provider for a parent of `person` in `persona`
+/// (contacts.md §14): the app pinned for `role`, installed by the pinned
+/// publisher, implementing the role with a `[roles.pinned]` entry. Returns
+/// the app's uid there, its account, and the directory of Album's
+/// read-only socket for that persona (Album is started if need be).
+pub fn role_provider(person: &str, app_id: &str, role: &str, persona: Option<&str>) -> Result<(u32, String, PathBuf), LaunchError> {
+    if app_id != crate::album::APP || !matches!(role, "contact-picker" | "contact-field") {
+        return Err(LaunchError::Failed("role", format!("{app_id} is not the provider of {role:?}")));
+    }
+    if persona.is_some_and(|p| !portcullis_peer::valid_person_persona(p)) {
+        return Err(LaunchError::Failed("persona", "invalid persona".into()));
+    }
+    let tree = PathBuf::from(APPS_DIR).join(app_id);
+    let text = fs::read_to_string(tree.join("atrium.toml"))
+        .map_err(|e| LaunchError::Failed("manifest", format!("{app_id}: {e}")))?;
+    let publisher = crate::manifest_trust::verify_publisher(&tree, &text)
+        .map_err(|m| LaunchError::Failed("signature", m))?;
+    let signer = crate::album::signer(publisher.as_ref()).map_err(|e| LaunchError::Failed("album", e.to_string()))?;
+    let manifest = Manifest::from_str(&text)
+        .map_err(|e| LaunchError::Failed("manifest", format!("{app_id}: {e:?}")))?;
+    let report = portcullis_toml::validate(&manifest);
+    if !report.is_ok() {
+        return Err(LaunchError::Failed("manifest", report.errors.join("; ")));
+    }
+    let roles = manifest.roles.as_ref();
+    if !roles.is_some_and(|r| r.pinned.is_some() && r.implements.iter().any(|n| n == role)) {
+        return Err(LaunchError::Failed("manifest", format!("{app_id} does not draw {role} ([roles.pinned])")));
+    }
+    let (uid, name) = resolve_launch_uid(person, app_id, publisher.as_ref(), persona, None)?;
+    let endpoint = crate::album::endpoint(person, persona, &signer, uid)
+        .map_err(|e| LaunchError::Failed("album", e.to_string()))?;
+    Ok((uid, name, endpoint.join("read")))
+}
+
 fn arm_overlay_dedup(overlay_dir: &Path) -> Result<(), LaunchError> {
     /* Not on Tessera (a dev box on ZFS, say). Nothing to arm — but do NOT
      * pass silently: the containment simply is not in place, and a warning

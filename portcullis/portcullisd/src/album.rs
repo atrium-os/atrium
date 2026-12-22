@@ -90,7 +90,7 @@ pub fn socket_mountpoint(root: &Path) -> io::Result<PathBuf> {
 }
 
 /// Start (or find) the Album for Contacts instance `app_uid`; returns the
-/// directory holding its socket.
+/// directory holding its socket, and its `read/` the read-only one.
 pub fn endpoint(owner: &str, persona: Option<&str>, signer: &str, app_uid: u32) -> io::Result<PathBuf> {
     let mut services = SERVICES.lock().map_err(|_| io::Error::other("Album services poisoned"))?;
     directory(Path::new(ENDPOINTS), 0, 0o700)?;
@@ -117,6 +117,9 @@ pub fn endpoint(owner: &str, persona: Option<&str>, signer: &str, app_uid: u32) 
     let store = store_dir(owner, persona, signer, exec.uid)?;
     exec.argv.extend([owner.into(), persona.unwrap_or("personal").into(), signer.into()]);
     directory(&endpoint, 0, 0o755)?;
+    // The read-only socket's own directory, so a pinned role's provider
+    // mounts that and nothing else (contacts.md §14).
+    directory(&endpoint.join("read"), 0, 0o755)?;
     for (source, dest) in [(&store, "store"), (&endpoint, "endpoint")] {
         manifest.mounts.push(ManifestMount {
             source: source.to_string_lossy().into_owned(),
@@ -126,6 +129,12 @@ pub fn endpoint(owner: &str, persona: Option<&str>, signer: &str, app_uid: u32) 
     }
     manifest.sockets.push(ManifestSocket {
         path: endpoint.join("contacts.sock").to_string_lossy().into_owned(),
+        owner: app_uid,
+        group: app_uid,
+        mode: "0600".into(),
+    });
+    manifest.sockets.push(ManifestSocket {
+        path: endpoint.join("read").join("contacts-read.sock").to_string_lossy().into_owned(),
         owner: app_uid,
         group: app_uid,
         mode: "0600".into(),
