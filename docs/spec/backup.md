@@ -782,3 +782,55 @@ Retiring isn't offered: it needs a press.
   hourly copy, retire by rule, a restore through the command, locked
   persona waits).
 - B3 is the Curia pane and restore in Files; B4 is the new machine.
+
+### 13.7 Plan review taken in (2026-12-22, one High)
+
+- **B2-H1, a restore is started only by a press in Curia or Files.** If
+  a client narrowed a dup and kept its own full-rights descriptor, it
+  could read the whole restored version through it, including files it
+  was never given. So `RESTORE` comes only from Curia's Backup pane or
+  Scrinium, with a press bound to `(disk, persona, generation)`.
+  Scrinium makes the new folder itself and sends only the CAP_FSTAT
+  descriptor to horreumd, so no app ever holds the folder. A RESTORE
+  from any other uid (an app, a console, a workspace) is refused, with a
+  VM check. `backup restore` asks for the press through a Sigillum sheet,
+  and Scrinium makes the folder.
+- **B2-M1, answers stay in the caller's persona.** STATUS, LIST and NOW
+  from a persona's uid (a console, an app's command) answer only that
+  persona. The login uid and Curia see every persona of the person.
+  Workspaces get nothing. NOW is coalesced to one queued copy per
+  persona and at most one every 10 minutes, since each copy holds the
+  source's gate for up to `backup_capture_max_ms`.
+- **B2-M2, the adopt press names the persona.** The press is bound to
+  `(disk uuid, persona)`. arcad answers `GK_ADOPT` only to dispensatord,
+  and only while that persona is unlocked.
+- Answers to the plan's questions: consoles get STATUS, LIST and NOW,
+  scoped. Adoption stays dispensatord's. Discovery by BK_LIST's EPERM
+  stays, since it tells only horreumd and only about this person's
+  groups.
+- Lows: backup disks are unmounted at logout, as sticks are. A full disk,
+  or a copy waiting more than a day on a locked persona, gets a Praeco
+  notice. The adopt sheet says before the press when there will be no
+  envelope, which means no restore on a new machine.
+
+### 13.8 As built: B2a (2026-12-22)
+
+`horreum/` (lib only so far, 16 host tests, 6 of 6 planted faults
+caught):
+- `retention::due(versions, now, full)` implements §5 and §13.3. It never
+  retires the newest version by generation, nor one dated in the future.
+  `full` is used past 90%. A year of hourly copies, retired after each
+  one, leaves 24 hourly, about 30 daily and about 48 weekly versions.
+- `schedule::Schedule`: hourly per persona from the last copy started, at
+  attach, and NOW coalesced (one queued copy, not within 10 minutes of the
+  last).
+- `wire`: `CLASS_BACKUP` (24, new in aqueduct) with JSON frames, requests
+  at most 4 KiB and replies at most 1 MiB, unknown fields refused, the
+  length refused from the header. `allowed(caller, request)` holds the rule
+  of §13.7: RESTORE only from Scrinium, RETIRE only from Curia, both with a
+  well-formed press token, a persona caller scoped to its own persona,
+  and workspaces refused.
+- `dev`: the backup.h structs with size asserts, the ioctl numbers
+  (tested against FreeBSD's `_IOC` encoding), and `Device` (FreeBSD only,
+  type-checked with `-Zbuild-std --target x86_64-unknown-freebsd`).
+  BK_LIST's disk sizes come with B2b.

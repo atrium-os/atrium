@@ -1,0 +1,314 @@
+//! horreumd's wire (backup.md §13.4, §13.7): one bounded request and one
+//! reply per connection, an Aqueduct envelope (`CLASS_BACKUP`) around JSON.
+//! Who may ask what is decided here, from the caller's class, so the rule
+//! is host-tested apart from the daemon.
+
+use aqueduct::{classes::CLASS_BACKUP, envelope, flag, Header};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+
+pub const OP_V1: u16 = 1;
+/// A request: no list or text in it is long.
+pub const MAX_REQUEST: usize = 4 << 10;
+/// A reply: up to 4096 versions of one persona, or every disk's status.
+pub const MAX_REPLY: usize = 1 << 20;
+/// A press token, as hex (the press check's own size is 32 bytes).
+pub const PRESS_HEX: usize = 64;
+/// The shortest time between two copies of one persona asked by NOW.
+pub const NOW_SPACING_NS: u64 = 10 * 60 * 1_000_000_000;
+
+/// A disk, by its volume uuid in hex (32 digits).
+pub type Disk = String;
+/// A persona: None is Personal.
+pub type Persona = Option<String>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum Request {
+    Status,
+    List { disk: Disk, persona: Persona },
+    Now { persona: Persona },
+    /// Curia only, with the person's press bound to these three.
+    Retire { disk: Disk, persona: Persona, generation: u64, press: String },
+    /// Scrinium only, with the press, and the new folder's CAP_FSTAT
+    /// descriptor as the message's one descriptor (B2-H1).
+    Restore { disk: Disk, persona: Persona, generation: u64, press: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Version {
+    pub generation: u64,
+    pub time_ns: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersonaStatus {
+    pub persona: Persona,
+    pub newest: Option<Version>,
+    /// The last copy's failure, in words.
+    pub error: Option<String>,
+    /// When the next copy is due (Unix ns), if one is.
+    pub next_ns: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiskStatus {
+    pub disk: Disk,
+    pub bytes: u64,
+    pub free: u64,
+    pub personas: Vec<PersonaStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum Reply {
+    Status(Vec<DiskStatus>),
+    Versions(Vec<Version>),
+    /// NOW: queued, or the time it will run (spacing).
+    Queued { at_ns: u64 },
+    Done,
+    /// A restore: records written.
+    Restored { inodes: u64 },
+    Refused(String),
+    Failed(String),
+}
+
+/// Who is asking, as horreumd tells from the peer's uid and the launch
+/// registry. Only the login uid and system components are not personas.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Caller {
+    /// The person's own login uid (their session).
+    Login,
+    /// Curia (settings), system-installed.
+    Curia,
+    /// Scrinium (Files), system-installed.
+    Scrinium,
+    /// An app instance or console of one persona.
+    Persona(Persona),
+    /// A workspace, another person, anything else.
+    Other,
+}
+
+/// Which personas a caller's answer may show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Scope {
+    All,
+    Only(Persona),
+}
+
+impl Scope {
+    pub fn shows(&self, p: &Persona) -> bool {
+        match self {
+            Scope::All => true,
+            Scope::Only(q) => q == p,
+        }
+    }
+}
+
+/// A persona name the wire accepts: Personal (None) or a valid persona.
+pub fn persona_ok(p: &Persona) -> bool {
+    p.as_deref().is_none_or(portcullis_peer::valid_persona)
+}
+
+/// A disk name: 32 lowercase hex digits.
+pub fn disk_ok(d: &str) -> bool {
+    d.len() == 32 && d.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+/// The 16 bytes a disk name stands for.
+pub fn disk_uuid(d: &str) -> Option<[u8; 16]> {
+    if !disk_ok(d) {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(d.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+fn press_ok(p: &str) -> bool {
+    p.len() == PRESS_HEX && p.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+/// Whether `caller` may make `req`, and what its answer may show. A
+/// refusal is the words to answer with. Fields are checked here too, so
+/// the daemon only ever sees well-formed names.
+pub fn allowed(caller: &Caller, req: &Request) -> Result<Scope, String> {
+    let scope = match caller {
+        Caller::Login | Caller::Curia => Scope::All,
+        Caller::Scrinium => Scope::All,
+        Caller::Persona(p) => Scope::Only(p.clone()),
+        Caller::Other => return Err("backups answer only the person and their personas".into()),
+    };
+    let names = |disk: Option<&str>, persona: &Persona| -> Result<(), String> {
+        if disk.is_some_and(|d| !disk_ok(d)) {
+            return Err("not a disk".into());
+        }
+        if !persona_ok(persona) {
+            return Err("not a persona".into());
+        }
+        if !scope.shows(persona) {
+            return Err("another persona's backups".into());
+        }
+        Ok(())
+    };
+    match req {
+        Request::Status => {}
+        Request::List { disk, persona } => names(Some(disk), persona)?,
+        Request::Now { persona } => names(None, persona)?,
+        Request::Retire { disk, persona, press, .. } => {
+            if *caller != Caller::Curia {
+                return Err("a version is retired only from Settings".into());
+            }
+            names(Some(disk), persona)?;
+            if !press_ok(press) {
+                return Err("not a press".into());
+            }
+        }
+        Request::Restore { disk, persona, press, .. } => {
+            // B2-H1: the folder comes from Scrinium, never an app.
+            if *caller != Caller::Scrinium {
+                return Err("a restore is started only from Files or Settings".into());
+            }
+            names(Some(disk), persona)?;
+            if !press_ok(press) {
+                return Err("not a press".into());
+            }
+        }
+    }
+    Ok(scope)
+}
+
+/// Whether a request carries the message's descriptor (only RESTORE).
+pub fn takes_descriptor(req: &Request) -> bool {
+    matches!(req, Request::Restore { .. })
+}
+
+/// One frame: the envelope and the JSON, refused past `limit`.
+pub fn encode<T: Serialize>(value: &T, flags: u16, limit: usize) -> Result<Vec<u8>, String> {
+    let payload = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+    if payload.len() > limit {
+        return Err("too big for horreumd's wire".into());
+    }
+    let len = u32::try_from(payload.len()).map_err(|_| "too big".to_string())?;
+    let mut frame = Vec::with_capacity(envelope::HEADER_LEN + payload.len());
+    envelope::write_message(&mut frame, Header::new(CLASS_BACKUP, OP_V1, flags, len), &payload)
+        .map_err(|e| e.to_string())?;
+    Ok(frame)
+}
+
+/// The payload length a header announces, refused past `limit` before
+/// anything is read or allocated for it.
+pub fn header(head: &[u8; envelope::HEADER_LEN], flags: u16, limit: usize) -> Result<usize, String> {
+    let h = Header::decode(head).map_err(|e| e.to_string())?;
+    let len = usize::try_from(h.length).unwrap_or(usize::MAX);
+    if h.opcode_class != CLASS_BACKUP || h.op != OP_V1 || h.flags != flags || len > limit {
+        return Err("not a backup frame".into());
+    }
+    Ok(len)
+}
+
+/// A whole frame back to its value.
+pub fn decode<T: DeserializeOwned>(frame: &[u8], flags: u16, limit: usize) -> Result<T, String> {
+    let head: &[u8; envelope::HEADER_LEN] = frame
+        .get(..envelope::HEADER_LEN)
+        .and_then(|h| h.try_into().ok())
+        .ok_or("a short frame")?;
+    let len = header(head, flags, limit)?;
+    let body = frame.get(envelope::HEADER_LEN..).ok_or("a short frame")?;
+    if body.len() != len {
+        return Err("a frame of another length".into());
+    }
+    serde_json::from_slice(body).map_err(|e| e.to_string())
+}
+
+pub const REQUEST_FLAGS: u16 = flag::RESPONSE_EXPECTED;
+pub const REPLY_FLAGS: u16 = flag::IS_RESPONSE;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const D: &str = "00112233445566778899aabbccddeeff";
+    fn press() -> String {
+        "ab".repeat(32)
+    }
+    fn work() -> Persona {
+        Some("work".into())
+    }
+
+    #[test]
+    fn restore_only_from_scrinium() {
+        let r = Request::Restore { disk: D.into(), persona: None, generation: 3, press: press() };
+        assert_eq!(allowed(&Caller::Scrinium, &r), Ok(Scope::All));
+        for c in [Caller::Login, Caller::Curia, Caller::Persona(None), Caller::Other] {
+            assert!(allowed(&c, &r).is_err(), "{c:?}");
+        }
+        assert!(takes_descriptor(&r));
+        assert!(!takes_descriptor(&Request::Status));
+        // Without a press, or with a malformed one.
+        let bad = Request::Restore { disk: D.into(), persona: None, generation: 3, press: "x".into() };
+        assert!(allowed(&Caller::Scrinium, &bad).is_err());
+    }
+
+    #[test]
+    fn retire_only_from_curia() {
+        let r = Request::Retire { disk: D.into(), persona: work(), generation: 3, press: press() };
+        assert_eq!(allowed(&Caller::Curia, &r), Ok(Scope::All));
+        for c in [Caller::Login, Caller::Scrinium, Caller::Persona(work()), Caller::Other] {
+            assert!(allowed(&c, &r).is_err(), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn a_persona_sees_only_itself() {
+        let me = Caller::Persona(work());
+        assert_eq!(allowed(&me, &Request::Status), Ok(Scope::Only(work())));
+        assert!(allowed(&me, &Request::List { disk: D.into(), persona: work() }).is_ok());
+        assert!(allowed(&me, &Request::List { disk: D.into(), persona: None }).is_err());
+        assert!(allowed(&me, &Request::Now { persona: None }).is_err());
+        assert!(allowed(&Caller::Persona(None), &Request::Now { persona: None }).is_ok());
+        assert!(allowed(&Caller::Login, &Request::Now { persona: work() }).is_ok());
+        assert!(allowed(&Caller::Other, &Request::Status).is_err());
+        assert!(Scope::Only(work()).shows(&work()));
+        assert!(!Scope::Only(work()).shows(&None));
+    }
+
+    #[test]
+    fn names_are_checked() {
+        let l = |disk: &str, persona: Persona| allowed(&Caller::Login, &Request::List { disk: disk.into(), persona });
+        assert!(l(D, None).is_ok());
+        assert!(l(&D.to_uppercase(), None).is_err());
+        assert!(l(&D[..30], None).is_err());
+        assert!(l(D, Some("personal".into())).is_err());
+        assert!(l(D, Some("../x".into())).is_err());
+        assert_eq!(disk_uuid(D).unwrap()[15], 0xff);
+        assert_eq!(disk_uuid("zz"), None);
+    }
+
+    #[test]
+    fn frames_are_bounded() {
+        let f = encode(&Request::Status, REQUEST_FLAGS, MAX_REQUEST).unwrap();
+        assert_eq!(decode::<Request>(&f, REQUEST_FLAGS, MAX_REQUEST).unwrap(), Request::Status);
+        // Wrong flags, a cut frame, a longer one.
+        assert!(decode::<Request>(&f, REPLY_FLAGS, MAX_REQUEST).is_err());
+        assert!(decode::<Request>(&f[..f.len() - 1], REQUEST_FLAGS, MAX_REQUEST).is_err());
+        let mut g = f.clone();
+        g.push(b' ');
+        assert!(decode::<Request>(&g, REQUEST_FLAGS, MAX_REQUEST).is_err());
+        // A header announcing more than the limit is refused from the header.
+        let big = Request::List { disk: "a".repeat(5000), persona: None };
+        assert!(encode(&big, REQUEST_FLAGS, MAX_REQUEST).is_err());
+        let f = encode(&big, REQUEST_FLAGS, usize::MAX).unwrap();
+        let head: [u8; envelope::HEADER_LEN] = f[..envelope::HEADER_LEN].try_into().unwrap();
+        assert!(header(&head, REQUEST_FLAGS, MAX_REQUEST).is_err());
+        // Unknown fields are refused.
+        let j = br#"{"Now":{"persona":null,"x":1}}"#;
+        let mut fr = Vec::new();
+        envelope::write_message(&mut fr, Header::new(CLASS_BACKUP, OP_V1, REQUEST_FLAGS, j.len() as u32), j).unwrap();
+        assert!(decode::<Request>(&fr, REQUEST_FLAGS, MAX_REQUEST).is_err());
+    }
+}
