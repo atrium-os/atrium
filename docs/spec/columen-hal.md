@@ -2729,6 +2729,9 @@ C-H-3); C-H4-10 and C-H4-1, with the test thread on a second core.
   out. The longest hold of the lock: 0.6 to 1 ms in four runs and 6.6 ms in
   one (a single run; the writes to the serial line inside the hold are the
   likely cause and move out of it before the scheduler, C-H4-18).
+  **86c8ce7** (the kernel's own segments marked accessed; `committed-86c8ce7/`):
+  3 and 16 processors under KVM, 3 under Vaahana, all as above; the lock held
+  0.6 to 0.7 ms at most.
 - **Numbers.** 592 tests; smoke 110 checks; unsafe lines: the first program 12
   (one names the type of the counting code's address). Planted faults: 13 on
   the host, 12 found; the one not found (a note taken for a thread whose
