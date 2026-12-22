@@ -127,3 +127,43 @@ acceptable, but say so.
 (atomically, under the per-edit lock) *before* posting the ring.
 Otherwise a crash after the post rings the alarm again within 5 min, and
 a CLI write from before the ring brings back the old `rang_on`.
+
+## K1 recheck and K2 (`8c5514287`)
+
+K1-M1, M2 and L1 are fixed: the snooze is checked before `on`,
+`once_at` is set by `arm`, and `check` walks every due in the window.
+All suites pass (1+3+8+5). The flock is per edit, with `O_NOFOLLOW`, a
+0600 `create_new` temp file named by getrandom, and fsync of the file
+and the directory. That's fine.
+
+**K2-M1. A failed write drops the ring.** `tick` sets
+`self.looked = Some(now)` before the edit. If `folder.edit` then fails
+(full disk, lock busy over 2 s, a bad file), `edit` returns `None`, no
+effect is posted, and the next tick's window starts at `looked`, so the
+alarm is never rung. Of the ways to fail, a full disk is the likeliest.
+Saving `rang_on` first was meant to stop *double* rings, but losing a
+ring is worse. Fix: on an edit error, run `check` on the in-memory book
+and post the rings anyway, with the status bar saying the file couldn't
+be saved. Set `looked` only after that. Add a test with a folder whose
+write fails.
+
+**K2-M2. `arm` reopens time that has already gone, so a restart rings
+again.** `arm` (edit, on/off, add) clears `rang_on`, while the file's
+`seen_until` moves only on rings. In-process, `looked` hides this. After
+a restart (crash with `restart = on-failure`, or the next sign-in), the
+window starts at the file's last ring, so everything armed since then
+whose time has passed comes back. Probe with the model alone: a daily
+06:30 rings, its label is edited at 06:32 (`arm`), then
+`check(06:33)` from the file's seen_until gives **Ring 06:30 again**.
+Restarting later than 5 min gives a false "Missed". Fix: have `arm` set
+a per-alarm `armed_at = now`, and have `next_after` skip dues at or
+before it. Don't fix it by stamping `seen_until` on CLI edits, which
+could jump over a due the app hasn't looked at yet. Add a test:
+ring, arm, check from the old seen_until, expect nothing.
+
+**K2-L1.** Moving a bad file aside replaces an earlier
+`clock.toml.bad`. Use a fresh name (`clock.toml.bad.<n>`, at most a few).
+
+**K2-L2.** Reload is a stat poll on wake, up to 60 s. A CLI alarm for
+"in 30 s" still rings within LATE, but it can be a minute late. That's
+acceptable until EVFILT_VNODE; note it in §12.
