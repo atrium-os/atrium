@@ -82,6 +82,8 @@ numbered! {
         Cores = 6, "cores";
         /// Pages of a test image.
         Test = 7, "test";
+        /// The IOMMUs' tables, command buffers and answer words.
+        Iommu = 8, "iommu";
     }
 }
 

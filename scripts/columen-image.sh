@@ -2,7 +2,7 @@
 # Build Columen's images for x86-64: the first program, the kernel,
 # then the UEFI loader with both inside it. Prints the loader's path.
 #
-# Usage: sh scripts/columen-image.sh [--test | --smoke | --smoke-window | --smoke-undefined | --smoke-overflow | --smoke-early | --smoke-held | --smoke-deaf | --smoke-stop | --smoke-left | --smoke-stuck]
+# Usage: sh scripts/columen-image.sh [--test | --test-no-iommu | --smoke | --smoke-window | --smoke-undefined | --smoke-overflow | --smoke-early | --smoke-held | --smoke-deaf | --smoke-stop | --smoke-left | --smoke-stuck]
 #   --test   a build that after the boot makes exceptions on purpose,
 #            says how each went and ends the run through an
 #            emulator's exit port. For a machine with every feature
@@ -67,7 +67,12 @@ for arg in "$@"; do
             FEATURES="--features test"
             NAME="test"
             ;;
-        *) echo "usage: sh scripts/columen-image.sh [--test | --smoke | --smoke-window | --smoke-undefined | --smoke-overflow | --smoke-early | --smoke-held | --smoke-deaf | --smoke-stop | --smoke-left | --smoke-stuck]" >&2; exit 2 ;;
+        --test-no-iommu)
+            # The test image for an emulator that has no IOMMU.
+            FEATURES="--features no-iommu"
+            NAME="test-no-iommu"
+            ;;
+        *) echo "usage: sh scripts/columen-image.sh [--test | --test-no-iommu | --smoke | --smoke-window | --smoke-undefined | --smoke-overflow | --smoke-early | --smoke-held | --smoke-deaf | --smoke-stop | --smoke-left | --smoke-stuck]" >&2; exit 2 ;;
     esac
 done
 
@@ -116,14 +121,18 @@ KERNEL="$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-kernel"
 # runs without features must not be taken for the kernel.
 marked=$(grep -a -c 'SMOKE IMAGE, for an emulator only' "$KERNEL" || true)
 tested=$(grep -a -c 'TEST IMAGE, never a kernel to run' "$KERNEL" || true)
+# Nor one that boots a machine with no IOMMU: the kernel does not.
+bare=$(grep -a -c 'IMAGE FOR A MACHINE WITHOUT AN IOMMU' "$KERNEL" || true)
 case "$NAME" in
-    "") want_marked=0; want_tested=0 ;;
-    test) want_marked=0; want_tested=1 ;;
-    *) want_marked=1; want_tested=1 ;;
+    "") want_marked=0; want_tested=0; want_bare=0 ;;
+    test) want_marked=0; want_tested=1; want_bare=0 ;;
+    test-no-iommu) want_marked=0; want_tested=1; want_bare=1 ;;
+    *) want_marked=1; want_tested=1; want_bare=1 ;;
 esac
 if [ "$( [ "$marked" = 0 ] && echo 0 || echo 1 )" != "$want_marked" ] \
-    || [ "$( [ "$tested" = 0 ] && echo 0 || echo 1 )" != "$want_tested" ]; then
-    echo "the image at $KERNEL is not the kind that was asked for (smoke words $marked, test words $tested)" >&2
+    || [ "$( [ "$tested" = 0 ] && echo 0 || echo 1 )" != "$want_tested" ] \
+    || [ "$( [ "$bare" = 0 ] && echo 0 || echo 1 )" != "$want_bare" ]; then
+    echo "the image at $KERNEL is not the kind that was asked for (smoke words $marked, test words $tested, no-IOMMU words $bare)" >&2
     exit 1
 fi
 

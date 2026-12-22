@@ -21,7 +21,12 @@ test = ["columen-arch-x86_64/test"]
 # A test image for an emulator that translates instructions: it also
 # runs without the processor features such an emulator lacks, and
 # saves extended registers in the standard form.
-smoke = ["test", "standard-form"]
+smoke = ["test", "standard-form", "no-iommu"]
+# A test image that also boots a machine without an IOMMU, where a
+# device that may start transfers writes where it likes: an emulator
+# that has none. It says so with every boot. A machine that has one
+# gets it started all the same.
+no-iommu = ["test"]
 # The standard form of saved extended registers. Only with `smoke`:
 # the image refuses to build otherwise.
 standard-form = ["columen-arch-x86_64/standard-form"]

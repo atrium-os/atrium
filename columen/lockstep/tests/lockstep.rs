@@ -2689,6 +2689,12 @@ impl columen_hal::x86_64::Cpu for Told {
     fn store_word(&mut self, at: u64, word: u64) {
         self.did.push(Did::Store(at, word));
     }
+    fn load_register(&self, unit: u64, offset: u64) -> u64 {
+        self.load_word(unit + offset)
+    }
+    fn store_register(&mut self, unit: u64, offset: u64, word: u64) {
+        self.store_word(unit + offset, word);
+    }
 }
 
 const UNDER_KERNEL_ROOT: u64 = 0x7fff_0000;

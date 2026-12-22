@@ -818,6 +818,7 @@ written, Q-5 and Q-13 accepted for this step).** Sources: Linux's
 | Q-31a | A processor that loads a code or data segment whose descriptor is not marked accessed writes the mark into the table. If the table lies in a page mapped read-only, with write protection on, that is a page fault. QEMU's translator does not make the write; KVM and Vaahana on a Zen 5 do. Linux's start code marks its segments beforehand for this reason. | The start page's segments are marked accessed (`start::SEGMENTS`); the page stays read and run only. Found on the Ubuntu box: every start of a second processor reset the guest at the far jump into 64-bit code, where the emulator in the cloud passed 110 of 110 (C-H4-17). | Host test `no_segment_is_left_for_the_processor_to_mark`. The smoke run cannot show it: the gate for it is the run under KVM. |
 | Q-31b | In x2APIC mode a write that sets a bit a register of the interrupt controller does not have is a general protection fault: anything but nought to the end-of-interrupt register, bits 12, 13, 16, 17 and 20 to 31 of the command, a kind in the error vector. QEMU's translator takes them. A command to the number of all ones goes to every processor, the sender too. | Host test `nothing_is_written_where_a_register_has_no_bit` over every write of `apic::on` and every command word, none with a shorthand; an entry of the firmware's table with the number of all ones (or 255 in the old kind of entry) is passed over whatever its flags, counted and said (boards list such entries for empty places; C-H4-19). | The host tests; the run under KVM for what they cannot see. |
 | Q-31c | A page-table entry with a bit set where its level has none is a page fault at its first use: an address bit above the processor's width (36 to 52, CPUID 0x8000_0008), the page-size bit in the top table, an address bit below the size of a large page (bit 12 there is a memory type). QEMU's translator does not check all of them. A processor also writes the accessed and dirty marks into entries by itself. | `features::physical_bits`, less the bits memory encryption takes where the processor has it, on or off; a processor that does not say its width stops the boot (no guess); boot stops on a memory map with memory above the width; device memory is held to the same bound when it is handed out (H5). Nothing in the kernel compares an entry word for word with what it wrote: with nought, or by bits. | Host tests `no_entry_has_a_bit_its_level_has_not_and_the_processors_marks_change_nothing` (hal, every word every builder makes, then with the marks set), `no_entry_for_a_processor_has_a_bit_its_level_has_not` (core), `memory_above_the_processors_address_bits_stops_the_boot`. |
+| Q-32 | PCI configuration space reached through memory (the MCFG's ranges) must be read and written with the accumulator as the instruction's register on AMD processors from family 10h on: their manuals say so, and the families that trap such an access to emulate it decode nothing else. A compiler picks any register for a volatile access. Linux and FreeBSD both write the instruction out for this reason (read for the fact, nothing taken). The same holds for the width: a register read wider or narrower than it is, is another access to the device. | `arch-x86_64` `Devices`: six accesses, each one `mov` of the width asked with `al`/`ax`/`eax`/`rax` named in the instruction. | None on a host (the instruction is not run there); the image's disassembly has `mov (%reg),%eax` forms at these functions; first run on the box under KVM is with the IOMMU step. |
 
 **A gate for later:** no claim about bare metal beyond the machines a
 step was run on before the errata table of Q-13 exists.
@@ -1109,9 +1110,7 @@ that the IOMMU's own function can be left out of the kernel's mapping too;
 (3) is one more look enough, or should the kernel's half be looked at again
 whole after the region is built.
 
-**As built so far** (host tests; of this the boot uses only the device
-region, and touches nothing through it; no run under KVM is due until it
-does):
+**As built so far**:
 
 - The device region (H5-15 with its review), the first piece the boot uses:
   `paging::DEVICES` is `0xffff_a000_0000_0000`, between the direct map and
@@ -1142,6 +1141,70 @@ does):
   14 planted faults: 12 found; 2 change nothing that can be seen (a page of
   1 GiB is refused by its bits before its level is asked; the count
   compared after the copy is the plant above, seen from its other side).
+- The boot step (H5-1, H5-2), as built:
+  - *One way to a device's registers.* `hal/src/devices.rs`: `Driven::of`
+    makes the one list from the IVRS and the MCFG (each unit's 512 KiB, each
+    range of configuration space); the boot maps exactly `Driven::ranges` and
+    holds its looks to `Driven::holds`. `Reach<R: Raw>` lets an access
+    through only if it is a register of a listed unit (8 bytes on a multiple
+    of 8) or lies in configuration space (2 or 4 bytes on their multiple),
+    and implements `pci::Config` and the tables' `Bytes` over it. **No write
+    reaches an IOMMU's own function, from anywhere**: the review asked that
+    only the IOMMU's own code may; that code needs none (the firmware set the
+    function up and the unit is driven by its registers), so there is no
+    such path at all, and a write that is tried is counted and stops the
+    boot (`Why::Writes`). Reads of that function are allowed: the walks need
+    its header to go on to the functions beside it.
+  - *The accesses* are in `arch-x86_64` (`Devices`, six `mov`s through the
+    accumulator, quirk Q-32), made by `Core::devices` for the boot and by
+    `Devices::as_the_firmware_maps` for the loader.
+  - *One unit's order of writes* is `hal/src/iommu.rs`, over a trait, under
+    host test: `off` (a unit the firmware left on gets its whole control
+    register cleared and must read nought), `start` (the 65 536 entries
+    blocked, the answer word, then table base, command buffer, head, tail,
+    exclusion base nought, control, read back equal), `command`, `wait`.
+    `x86_64::Machine` goes through the same functions.
+  - *The boot's order* is `kernel/src/iommu.rs` `start`, called on the boot
+    core after the kernel's own tables are loaded (a fault from here on is
+    said) and before the kernel proper's memory is taken: (1) every function
+    is looked at, nothing written, and one that may start transfers stops
+    the boot before any unit is touched; (2) every unit that was on goes
+    off; (3) each unit is started in memory of its own (2 MiB of table, a
+    page of commands, a page for the answer word; one block for all units,
+    said to the root task as `Why::Iommu`, in no untyped memory) and answers
+    one wait within `WAIT_LOOKS` (2^22 looks), after which its answer word
+    is nought again, since the numbers of waits are the kernel's from then
+    on; (4) every function is behind a unit and no unit is hidden; (5) the
+    groups are found, which switches access control on at the ports that
+    have it. Lines: "N iommus on, every device blocked; M were on and went
+    off first; answered at look L" and "F functions behind them, none may
+    start transfers, in G groups".
+  - *No IOMMU, no boot*: `Stopped::NoIommu`. `Platform::without_iommu` is
+    true only in an image built with the feature `no-iommu` (the smoke
+    images, and `scripts/columen-image.sh --test-no-iommu` for an emulator
+    that has none, such as Vaahana today); such an image says "IMAGE FOR A
+    MACHINE WITHOUT AN IOMMU" first and "NO IOMMU: a device that may start
+    transfers writes where it likes" where the step would be, and the image
+    script refuses those words in any other kind. A machine that has a unit
+    gets it started whatever the image waives.
+  - *The loader* (H5-2) reads the MCFG and the IVRS where the firmware has
+    them and, if it finds both, takes bus mastering from every function
+    (`pci::quiet`, the IOMMUs' own left alone) as its last act before it
+    reads the final memory map, says "bus mastering taken from C of F
+    functions", stops if one kept it, and does the walk again right after
+    the firmware is left. With no IVRS it does nothing: no kernel then looks.
+  - *Not in this step*: the units are not yet handed to the machine that
+    runs after the boot (every entry blocks and nothing is asked of a unit
+    until a device is given out, H5-7); the event log is not switched on
+    (H5-10); the groups are counted and said, not yet kept for `Attach`
+    (H5-14).
+  - *Runs*: QEMU 9.2.4 (translated) with `-device amd-iommu`: "bus mastering
+    taken from 6 of 6 functions", "1 iommus on, every device blocked; 0 were
+    on and went off first; answered at look 1", "6 functions behind them,
+    none may start transfers, in 4 groups", and the test program as before
+    (exit 33). A translator is no evidence for what a processor or a real
+    unit checks: the run under KVM on the box is owed before this is on
+    main (§10v gets its rows then).
 - `hal/src/pci.rs`, first piece (7f79638): the `Config` trait, `each`,
   `quiet` and `all_quiet` (H5-2), `bars` (H5-8).
 - Groups (H5-3 with the review's rule): `pci::groups(config, spaces, iommus)`

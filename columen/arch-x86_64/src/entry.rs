@@ -744,6 +744,25 @@ impl columen_hal::x86_64::Cpu for Core {
         use columen_hal::ram::Words;
         self.memory().store(at, word);
     }
+
+    // A unit's registers, for the machine that drives it after the
+    // boot: 8 bytes on a multiple of 8 inside the unit's 512 KiB.
+    // The machine's units are the ones the boot started, whose
+    // registers it mapped; it names no other address.
+    fn load_register(&self, unit: u64, offset: u64) -> u64 {
+        use columen_hal::devices::Raw;
+        match crate::Devices::unit_register(unit, offset) {
+            Some(at) => crate::Devices::of_the_boot().read64(at),
+            None => u64::MAX,
+        }
+    }
+
+    fn store_register(&mut self, unit: u64, offset: u64, word: u64) {
+        use columen_hal::devices::Raw;
+        if let Some(at) = crate::Devices::unit_register(unit, offset) {
+            crate::Devices::of_the_boot().write64(at, word);
+        }
+    }
 }
 
 // Thirty-two calls whose returns are never taken: each leaves its

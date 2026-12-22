@@ -49,6 +49,9 @@ BOOT_ONLY = {
     # The first cell's builder, which `_start` calls before it leaves the
     # loader's stack.
     r"^columen_kernel::first::build(_from)?::<": 16384,
+    # The groups of every function there is, found once while the kernel
+    # boots, on the boot core.
+    r"^columen_hal::pci::groups::<": 8192,
 }
 LOADER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "columen", "image", "boot-x86_64", "src", "main.rs")
 

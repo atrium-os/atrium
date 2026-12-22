@@ -19,7 +19,7 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin columen-smoke 111
+gate_begin columen-smoke 118
 
 OVMF_DIR="${OVMF_DIR:-/usr/share/OVMF}"
 QEMU="${COLUMEN_QEMU:-qemu-system-x86_64}"
@@ -58,7 +58,8 @@ MEMORY_MB=768
 LOG="${COLUMEN_SMOKE_LOG:-${TMPDIR:-/tmp}/columen-smoke.log}"
 
 # Boot a loader; the serial port's lines go to $RUN/serial.log and a
-# copy beside $LOG, the way the run ended to $code.
+# copy beside $LOG, the way the run ended to $code. EXTRA is more of
+# the machine, for one run.
 # -no-reboot: a fault with no handler resets the machine, and the
 # reset ends the run instead of starting it again.
 boot() {
@@ -74,7 +75,7 @@ boot() {
         -drive if=pflash,format=raw,file="$RUN/vars.fd" \
         -drive format=raw,file=fat:rw:"$RUN/esp" \
         -device isa-debug-exit,iobase=0xf4,iosize=0x01 \
-        -device virtio-rng-pci \
+        -device virtio-rng-pci ${EXTRA:-} \
         > "$RUN/serial.raw" 2>&1 || code=$?
     # The firmware colours its lines; the kernel does not.
     tr -d '\r' < "$RUN/serial.raw" | sed 's/\x1b\[[0-9;?=]*[a-zA-Z]//g' > "$RUN/serial.log"
@@ -112,6 +113,8 @@ check "the firmware's tables list the processors the machine has" 1 \
 # device region (no IOMMU in this machine yet).
 check "configuration space was mapped for the kernel alone" 1 \
     "$(has '^columen: registers of 0 iommus and 1 config spaces mapped for the kernel alone, [0-9]* pages, uncached')"
+check "this machine has no IOMMU, and the smoke build says what that means" 1 \
+    "$(has '^columen: NO IOMMU: a device that may start transfers writes where it likes$')"
 check "the boot reached its end" 1 "$(has '^columen: boot ok')"
 # The machine has a random number device, so the firmware has bytes
 # to give and the kernel's key is made of both sources.
@@ -255,6 +258,23 @@ check "the firmware's tables were in memory and no window was opened" 0 "$(has "
 # same kernel in a loader that calls the memory of ACPI's tables
 # reserved and maps none of it. The kernel reads them through its
 # window, takes the window out again and boots as before.
+# The same image on a machine with an IOMMU (hardware layer design
+# H5-1): the loader takes bus mastering from every function, the
+# kernel looks at each, switches the unit on with every device
+# blocked, has its first wait answered, finds every function behind
+# it, and goes on as before. A machine that has one gets it started
+# whatever the build waives.
+EXTRA="-device amd-iommu" boot "$LOADER" "$LOG.iommu"
+check "with an IOMMU: the run ended through the exit port, booted" 33 "$code"
+check "the loader took bus mastering from the functions it found" 1 \
+    "$(has '^columen-boot: bus mastering taken from [0-9][0-9]* of [1-9][0-9]* functions$')"
+check "the kernel switched the IOMMU on with every device blocked, and it answered" 1 \
+    "$(has '^columen: 1 iommus on, every device blocked; [0-9]* were on and went off first; answered at look [0-9]*$')"
+check "every function is behind it, none may start transfers, each is in a group" 1 \
+    "$(has '^columen: [1-9][0-9]* functions behind them, none may start transfers, in [1-9][0-9]* groups$')"
+check "the kernel did not say it runs without an IOMMU, and nothing stopped" 0 "$(has 'NO IOMMU: \|STOP')"
+check "the first program ran as before" 1 "$( [ "$(has '^COLUMEN-TEST .* ok$')" -ge 24 ] && has '^columen: idle' || echo 0)"
+
 WINDOW="$(sh "$ROOT/scripts/columen-image.sh" --smoke-window)" || gate_abort "the images did not build"
 boot "$WINDOW" "$LOG.window"
 check "tables in reserved memory: the run ended through the exit port, booted" 33 "$code"

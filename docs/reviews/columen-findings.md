@@ -3539,6 +3539,34 @@ Review of 2de36fe (no High). Asked for and built:
   its tests (one task segment a table, unmarked; each core's table
   its own page, written where the processor is told it is; tables
   loaded once a core).
+- **The boot step (H5-1, H5-2), built, not yet reviewed, not yet run
+  on a processor:** the IOMMU is on with every device blocked before
+  the kernel proper has its memory; a machine with none boots only an
+  image built to say so (as built, hal spec §5e).
+  - The review asked that only the IOMMU's own code may write to an
+    IOMMU's function. As built nobody may: `devices::Reach` refuses
+    and counts such a write, and a count other than nought stops the
+    boot. Reads are allowed, the walks need them.
+  - 21 planted faults, 20 found: a write let through to the unit's
+    own function, an access off its place or past the end of a
+    range, a register of an unlisted unit, a unit believed off that
+    stayed on, the control register not read back, the exclusion
+    range left as found, any answer taken for the wait's, the
+    functions not looked at before a unit is touched, units never
+    switched off, the answer word kept, the look for hidden units
+    skipped, one block of memory for all units, no wait, a boot
+    without a unit in an ordinary image, the memory not said to the
+    root task, a unit not started where the image waives. One test
+    was sharpened (a full command buffer is given up after the looks
+    it has). The one not found changes nothing seen.
+  - **C-H5-5 (Low, mine, open):** the units are not handed to the
+    machine after the boot, the event log is off and the groups are
+    counted but not kept: all three come with `Attach`. Until then
+    a fault a blocked device causes is counted nowhere.
+  - **C-H5-6 (Low, mine, open):** the loader's second walk, after
+    the firmware is left, says nothing: a function that took bus
+    mastering back between the two walks is caught by the kernel's
+    look, which stops the boot, not by the loader.
 - **C-H5-1 (Low, mine, open):** `pci::groups` takes a bus that no
   bridge leads to for a root bus (it cannot tell several host
   bridges from a bridge whose bus numbers are broken without the

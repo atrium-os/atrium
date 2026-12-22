@@ -17,7 +17,7 @@
 #![cfg(target_arch = "x86_64")]
 
 use columen_hal::features::control::Registers;
-use columen_hal::paging::{DIRECT, MOST_DIRECT, WINDOW};
+use columen_hal::paging::{DEVICES, DIRECT, MOST_DEVICES, MOST_DIRECT, WINDOW};
 use columen_hal::ram::Words;
 use columen_hal::uart::Ports;
 use core::arch::asm;
@@ -392,6 +392,161 @@ impl Io {
         // ring 0, by the contract of `Core::take`.
         unsafe {
             asm!("hlt", options(nomem, nostack, preserves_flags));
+        }
+    }
+}
+
+/// The registers of devices the kernel drives itself, through the
+/// device region (`columen_hal::paging::DEVICES`). Used through
+/// `columen_hal::devices::Reach` and nothing else: that is what lets
+/// through only an address of a register the boot mapped.
+///
+/// The loader has the same registers at their own addresses, where
+/// the firmware maps them ([`Devices::as_the_firmware_maps`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Devices {
+    /// What is added to a physical address.
+    base: u64,
+}
+
+impl Core {
+    /// The way to the registers the boot mapped in the device region.
+    ///
+    /// # Safety
+    /// The value is given to `columen_hal::devices::Reach::new` with
+    /// a list of registers, and to nothing else; every range of that
+    /// list is mapped, readable and writable, at its own place in
+    /// the device region, in the tables this core has loaded and in
+    /// every table it will load; and what is there are registers of
+    /// devices, no memory: nothing a Rust object lives in.
+    #[must_use]
+    pub const unsafe fn devices(&self) -> Devices {
+        Devices { base: DEVICES }
+    }
+}
+
+impl Devices {
+    /// The way to registers for a program that runs on the
+    /// firmware's page tables: each at its own address.
+    ///
+    /// # Safety
+    /// As [`Core::devices`], with "at its own address in the tables
+    /// the firmware made, which are loaded" for the place.
+    #[must_use]
+    pub const unsafe fn as_the_firmware_maps() -> Devices {
+        Devices { base: 0 }
+    }
+
+    /// The same way as [`Core::devices`] gave the boot, for the
+    /// entry code's machine: it exists only once the boot has mapped
+    /// the device region and started the units it is given.
+    #[cfg(feature = "entry")]
+    pub(crate) const fn of_the_boot() -> Devices {
+        Devices { base: DEVICES }
+    }
+
+    /// Where the register at `offset` of the unit at `unit` is, if
+    /// it is one: 8 bytes on a multiple of 8 inside the unit.
+    #[cfg(feature = "entry")]
+    pub(crate) fn unit_register(unit: u64, offset: u64) -> Option<u64> {
+        let inside =
+            offset.is_multiple_of(8) && offset.checked_add(8)? <= columen_hal::devices::UNIT_BYTES;
+        inside.then(|| unit.checked_add(offset)).flatten()
+    }
+
+    /// Where the `bytes` bytes at a physical address are in the
+    /// device region; `None` beyond it or off a multiple of `bytes`.
+    fn place(&self, at: u64, bytes: u64) -> Option<u64> {
+        let end = at.checked_add(bytes)?;
+        if !at.is_multiple_of(bytes) || end > MOST_DEVICES {
+            return None;
+        }
+        self.base.checked_add(at)
+    }
+}
+
+// Every access is one `mov` of exactly the width asked, with the
+// accumulator as its register. The width is the device's business: a
+// register read wider or narrower than it is means another thing to
+// the device. The accumulator is AMD's rule for configuration space
+// reached through memory (quirks register, Q-32): the processor
+// families that trap such an access to emulate it decode nothing
+// else. A compiler may pick any register and any instruction for a
+// volatile access, so these are written out.
+impl columen_hal::devices::Raw for Devices {
+    fn read16(&self, at: u64) -> u16 {
+        let Some(place) = self.place(at, 2) else {
+            return u16::MAX;
+        };
+        let value: u16;
+        // SAFETY: by the contract of `Core::devices`, `place` is a
+        // mapped register of a device; no Rust object is there. A
+        // register that is not there after all is a fault the kernel
+        // stops at.
+        unsafe {
+            asm!("mov ax, [{place}]", place = in(reg) place, out("ax") value,
+                options(nostack, preserves_flags, readonly));
+        }
+        value
+    }
+
+    fn read32(&self, at: u64) -> u32 {
+        let Some(place) = self.place(at, 4) else {
+            return u32::MAX;
+        };
+        let value: u32;
+        // SAFETY: as in `read16`.
+        unsafe {
+            asm!("mov eax, [{place}]", place = in(reg) place, out("eax") value,
+                options(nostack, preserves_flags, readonly));
+        }
+        value
+    }
+
+    fn read64(&self, at: u64) -> u64 {
+        let Some(place) = self.place(at, 8) else {
+            return u64::MAX;
+        };
+        let value: u64;
+        // SAFETY: as in `read16`.
+        unsafe {
+            asm!("mov rax, [{place}]", place = in(reg) place, out("rax") value,
+                options(nostack, preserves_flags, readonly));
+        }
+        value
+    }
+
+    fn write16(&mut self, at: u64, value: u16) {
+        let Some(place) = self.place(at, 2) else {
+            return;
+        };
+        // SAFETY: as in `read16`; what the write does is the
+        // device's, and the caller's to have decided.
+        unsafe {
+            asm!("mov [{place}], ax", place = in(reg) place, in("ax") value,
+                options(nostack, preserves_flags));
+        }
+    }
+
+    fn write32(&mut self, at: u64, value: u32) {
+        let Some(place) = self.place(at, 4) else {
+            return;
+        };
+        // SAFETY: as in `write16`.
+        unsafe {
+            asm!("mov [{place}], eax", place = in(reg) place, in("eax") value,
+                options(nostack, preserves_flags));
+        }
+    }
+
+    fn write64(&mut self, at: u64, value: u64) {
+        let Some(place) = self.place(at, 8) else {
+            return;
+        };
+        // SAFETY: as in `write16`.
+        unsafe {
+            asm!("mov [{place}], rax", place = in(reg) place, in("rax") value,
+                options(nostack, preserves_flags));
         }
     }
 }

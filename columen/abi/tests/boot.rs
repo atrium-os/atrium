@@ -547,7 +547,7 @@ fn every_table_and_reason_has_its_number() {
     );
     assert_eq!(
         Why::ALL.iter().map(|t| t.raw()).collect::<Vec<_>>(),
-        [1, 2, 3, 4, 5, 6, 7]
+        [1, 2, 3, 4, 5, 6, 7, 8]
     );
     assert_eq!(
         What::ALL.iter().map(|t| t.raw()).collect::<Vec<_>>(),

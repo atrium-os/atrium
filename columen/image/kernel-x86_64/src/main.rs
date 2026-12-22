@@ -82,8 +82,23 @@ impl columen_hal::extended::Extended for Machine {
 
 impl Platform for Machine {
     type Words = Direct;
+    type Raw = columen_arch_x86_64::Devices;
     fn words(&self) -> Direct {
         self.core.memory()
+    }
+    fn devices(&mut self) -> columen_arch_x86_64::Devices {
+        // SAFETY: the one caller is `columen_kernel::boot`, which
+        // gives the value to `Reach::new` with the list it mapped
+        // into the device region in the step before, range for
+        // range, and looked at there; the mapping is in the kernel's
+        // half, which every table this core loads has; and the list
+        // is made of the units' registers and configuration space as
+        // the firmware's tables name them, which the boot has kept
+        // out of all memory.
+        unsafe { self.core.devices() }
+    }
+    fn without_iommu(&self) -> bool {
+        cfg!(feature = "no-iommu")
     }
     fn direct(&self) -> u64 {
         self.core.direct()
@@ -982,6 +997,11 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
     let _ = writeln!(serial, "columen: TEST IMAGE, never a kernel to run");
     #[cfg(feature = "smoke")]
     let _ = writeln!(serial, "columen: SMOKE IMAGE, for an emulator only");
+    #[cfg(feature = "no-iommu")]
+    let _ = writeln!(
+        serial,
+        "columen: IMAGE FOR A MACHINE WITHOUT AN IOMMU, an emulator's"
+    );
     let booted = match columen_kernel::boot(&mut machine, &mut serial, handover) {
         Ok(booted) => booted,
         Err(_) => {
@@ -1009,7 +1029,8 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
         fresh: facts.first_state,
         saved_word: facts.extended.saved_word(),
         barrier: facts.barrier,
-        // No IOMMU is driven yet (H5).
+        // The units the boot started block every device and are
+        // asked nothing more until a device is given out (H5-7).
         units: &[],
     };
     let Some(hw) = Hw::new(machine.core, &setup) else {

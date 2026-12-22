@@ -1,0 +1,440 @@
+//! Driving one AMD IOMMU: which register is written when (hardware
+//! layer design §5e, H5-1). The values are `amdvi`'s; here is their
+//! order, over a trait, so that the order runs under test on a host
+//! and is the same at boot and afterwards.
+
+use crate::amdvi;
+
+/// The memory and the registers an IOMMU is driven through.
+pub trait Io {
+    /// Read a word of the hardware layer's own memory.
+    fn load(&self, at: u64) -> u64;
+    /// Write one.
+    fn store(&mut self, at: u64, word: u64);
+    /// Read the register at `offset` of the unit whose registers
+    /// begin at `unit`. `None` if there is no way to it.
+    fn register(&self, unit: u64, offset: u64) -> Option<u64>;
+    /// Write one. `false`, and nothing written, if there is no way
+    /// to it.
+    fn set_register(&mut self, unit: u64, offset: u64, word: u64) -> bool;
+}
+
+/// One IOMMU, as it is driven.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Unit {
+    /// Its registers.
+    pub registers: u64,
+    /// Its device table: [`amdvi::TABLE_BYTES`] of the hardware
+    /// layer's own memory.
+    pub table: u64,
+    /// Its command buffer: [`amdvi::COMMAND_BUFFER_BYTES`] likewise.
+    pub commands: u64,
+    /// The word it writes a record's number to when it has done what
+    /// was asked before.
+    pub answer: u64,
+}
+
+/// Why a unit cannot be used. Each stops the machine: with a unit
+/// that is not as set, some device writes where it likes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Refused {
+    /// There is no way to one of its registers.
+    Register(u64),
+    /// It stayed on when it was switched off: what its control
+    /// register read then.
+    StaysOn(u64),
+    /// Its table or its command buffer is not whole pages of memory
+    /// it can name.
+    Memory,
+    /// Its control register does not read as written: what it read.
+    Control(u64),
+    /// It did not take commands in the time it has.
+    CommandsFull,
+    /// It did not answer a wait in the time it has.
+    NoAnswer,
+}
+
+/// How often the IOMMU's read pointer is looked at before a full
+/// command buffer is given up as stuck.
+pub const COMMAND_SPINS: u32 = 1 << 20;
+
+fn read(io: &impl Io, unit: u64, offset: u64) -> Result<u64, Refused> {
+    io.register(unit, offset).ok_or(Refused::Register(offset))
+}
+
+fn write(io: &mut impl Io, unit: u64, offset: u64, word: u64) -> Result<(), Refused> {
+    io.set_register(unit, offset, word)
+        .then_some(())
+        .ok_or(Refused::Register(offset))
+}
+
+/// Switch off a unit the firmware left on, before anything of it is
+/// changed: its table's address must not change under it while it
+/// translates. Whether it was on.
+///
+/// From here until [`start`] the unit holds no device back. What
+/// holds them is that none may start a transfer: the caller has
+/// looked at every function first.
+///
+/// # Errors
+/// [`Refused::Register`]; [`Refused::StaysOn`].
+pub fn off(io: &mut impl Io, registers: u64) -> Result<bool, Refused> {
+    let control = read(io, registers, amdvi::register::CONTROL)?;
+    if control & amdvi::control::ON == 0 {
+        return Ok(false);
+    }
+    // Everything it does goes off with it: its logs and interrupts
+    // were the firmware's and point into memory that is no longer
+    // the firmware's.
+    write(io, registers, amdvi::register::CONTROL, 0)?;
+    match read(io, registers, amdvi::register::CONTROL)? {
+        0 => Ok(true),
+        still => Err(Refused::StaysOn(still)),
+    }
+}
+
+/// Bring one IOMMU up: every device blocked, then the IOMMU on, and
+/// its control register read back.
+///
+/// # Errors
+/// [`Refused::Memory`] before anything is written to a register;
+/// [`Refused::Register`]; [`Refused::Control`].
+pub fn start(io: &mut impl Io, unit: &Unit) -> Result<(), Refused> {
+    let (Some(table), Some(commands)) = (
+        amdvi::device_table(unit.table),
+        amdvi::command_buffer(unit.commands),
+    ) else {
+        return Err(Refused::Memory);
+    };
+    let blocked = amdvi::blocked();
+    let mut at = unit.table;
+    for _ in 0..amdvi::ENTRIES {
+        for word in blocked {
+            io.store(at, word);
+            at = at.wrapping_add(8);
+        }
+    }
+    io.store(unit.answer, 0);
+    let registers = unit.registers;
+    write(io, registers, amdvi::register::DEVICE_TABLE, table)?;
+    write(io, registers, amdvi::register::COMMAND_BUFFER, commands)?;
+    write(io, registers, amdvi::register::COMMAND_HEAD, 0)?;
+    write(io, registers, amdvi::register::COMMAND_TAIL, 0)?;
+    // The exclusion range is never used: its enable is bit 0 here.
+    write(io, registers, amdvi::register::EXCLUSION_BASE, 0)?;
+    write(
+        io,
+        registers,
+        amdvi::register::CONTROL,
+        amdvi::control::VALUE,
+    )?;
+    match read(io, registers, amdvi::register::CONTROL)? {
+        amdvi::control::VALUE => Ok(()),
+        other => Err(Refused::Control(other)),
+    }
+}
+
+/// Put one command at the tail of a unit's buffer and tell the unit.
+///
+/// # Errors
+/// [`Refused::CommandsFull`] if the unit has not read on after
+/// [`COMMAND_SPINS`] looks: nothing is written over a command it has
+/// not read. [`Refused::Register`].
+pub fn command(io: &mut impl Io, unit: &Unit, command: amdvi::Command) -> Result<(), Refused> {
+    let inside = amdvi::COMMAND_BUFFER_BYTES.wrapping_sub(amdvi::COMMAND_BYTES);
+    let tail = read(io, unit.registers, amdvi::register::COMMAND_TAIL)? & inside;
+    let next = amdvi::next(tail);
+    let mut spins = 0u32;
+    while read(io, unit.registers, amdvi::register::COMMAND_HEAD)? & inside == next {
+        spins = spins.saturating_add(1);
+        if spins >= COMMAND_SPINS {
+            return Err(Refused::CommandsFull);
+        }
+    }
+    let at = unit.commands.wrapping_add(tail);
+    let [first, second] = command;
+    io.store(at, first);
+    io.store(at.wrapping_add(8), second);
+    write(io, unit.registers, amdvi::register::COMMAND_TAIL, next)
+}
+
+/// Ask a unit to write `serial` to its answer word once it has done
+/// everything asked before, and look at the word up to `looks` times
+/// until it has. How many looks it took.
+///
+/// At boot, as the first command of all: a unit that does not answer
+/// this one would hang every later wait.
+///
+/// # Errors
+/// [`Refused::NoAnswer`]; what [`command`] refuses;
+/// [`Refused::Memory`] for an answer word the unit cannot be told of.
+pub fn wait(io: &mut impl Io, unit: &Unit, serial: u64, looks: u32) -> Result<u32, Refused> {
+    let asked = amdvi::completion_wait(unit.answer, serial).ok_or(Refused::Memory)?;
+    command(io, unit, asked)?;
+    for look in 1..=looks {
+        if io.load(unit.answer) == serial {
+            return Ok(look);
+        }
+        core::hint::spin_loop();
+    }
+    Err(Refused::NoAnswer)
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::unwrap_used,
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::panic
+)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::vec::Vec;
+
+    const UNIT: Unit = Unit {
+        registers: 0xfeb8_0000,
+        table: 0x7000_0000,
+        commands: 0x7020_0000,
+        answer: 0x7020_1000,
+    };
+
+    /// A unit that does what its registers are told, as far as these
+    /// tests ask: it takes commands when it is on and its buffer is
+    /// enabled, and answers a wait.
+    #[derive(Default)]
+    struct Fake {
+        memory: BTreeMap<u64, u64>,
+        registers: BTreeMap<u64, u64>,
+        /// `('m' | 'r', address or offset, word)` of every write.
+        wrote: Vec<(char, u64, u64)>,
+        /// Bits of the control register that read as set whatever
+        /// is written.
+        sticky: u64,
+        /// The unit reads no commands.
+        deaf: bool,
+        /// It reads them and answers nothing.
+        mute: bool,
+        /// How many looks at the answer word pass before it is
+        /// written.
+        slow: std::cell::Cell<u32>,
+        pending: std::cell::Cell<Option<(u64, u64)>>,
+        /// How often a register was read.
+        reads: std::cell::Cell<u32>,
+    }
+
+    impl Io for Fake {
+        fn load(&self, at: u64) -> u64 {
+            if let Some((place, word)) = self.pending.get() {
+                if place == at {
+                    if self.slow.get() == 0 {
+                        return word;
+                    }
+                    self.slow.set(self.slow.get() - 1);
+                }
+            }
+            *self.memory.get(&at).unwrap_or(&0)
+        }
+        fn store(&mut self, at: u64, word: u64) {
+            self.wrote.push(('m', at, word));
+            self.memory.insert(at, word);
+        }
+        fn register(&self, unit: u64, offset: u64) -> Option<u64> {
+            self.reads.set(self.reads.get() + 1);
+            (unit == UNIT.registers).then(|| {
+                let word = *self.registers.get(&offset).unwrap_or(&0);
+                if offset == amdvi::register::CONTROL {
+                    word | self.sticky
+                } else {
+                    word
+                }
+            })
+        }
+        fn set_register(&mut self, unit: u64, offset: u64, word: u64) -> bool {
+            if unit != UNIT.registers {
+                return false;
+            }
+            self.wrote.push(('r', offset, word));
+            self.registers.insert(offset, word);
+            let on = self.registers.get(&amdvi::register::CONTROL).unwrap_or(&0)
+                & amdvi::control::VALUE
+                == amdvi::control::VALUE;
+            if offset == amdvi::register::COMMAND_TAIL && on && !self.deaf {
+                let buffer = self.registers[&amdvi::register::COMMAND_BUFFER] & 0xf_ffff_ffff_f000;
+                let mut head = *self
+                    .registers
+                    .get(&amdvi::register::COMMAND_HEAD)
+                    .unwrap_or(&0);
+                while head != word {
+                    let first = self.memory[&(buffer + head)];
+                    let second = self.memory[&(buffer + head + 8)];
+                    // A wait that stores: kind 1, bit 0.
+                    if first >> 60 == 1 && first & 1 == 1 && !self.mute {
+                        self.pending.set(Some((first & 0xf_ffff_ffff_fff8, second)));
+                    }
+                    head = amdvi::next(head);
+                }
+                self.registers.insert(amdvi::register::COMMAND_HEAD, head);
+            }
+            true
+        }
+    }
+
+    /// A unit the firmware left on is switched off whole and read
+    /// back, before anything else of it is written; one that is off
+    /// is not written at all.
+    #[test]
+    fn a_unit_the_firmware_left_on_goes_off_first_and_must_stay_off() {
+        let mut io = Fake::default();
+        assert_eq!(off(&mut io, UNIT.registers), Ok(false));
+        assert!(io.wrote.is_empty());
+        // On, with its logs and an interrupt enabled.
+        io.registers.insert(amdvi::register::CONTROL, 0x100f);
+        assert_eq!(off(&mut io, UNIT.registers), Ok(true));
+        assert_eq!(io.wrote, [('r', amdvi::register::CONTROL, 0)]);
+        // One that reads as on afterwards is not believed, whatever
+        // else it reads.
+        for sticky in [1, 0x1001, 4] {
+            let mut io = Fake {
+                sticky,
+                ..Fake::default()
+            };
+            io.registers.insert(amdvi::register::CONTROL, 1);
+            assert_eq!(
+                off(&mut io, UNIT.registers),
+                Err(Refused::StaysOn(sticky)),
+                "{sticky:#x}"
+            );
+        }
+        // No way to its registers.
+        let mut io = Fake::default();
+        assert_eq!(
+            off(&mut io, UNIT.registers + 0x1000),
+            Err(Refused::Register(amdvi::register::CONTROL))
+        );
+    }
+
+    /// Every entry of the table is written, blocked, before the
+    /// first register; the control register is the last write and is
+    /// read back.
+    #[test]
+    fn a_unit_is_started_with_every_device_blocked_and_its_control_read_back() {
+        let mut io = Fake::default();
+        assert_eq!(start(&mut io, &UNIT), Ok(()));
+        let first = io.wrote.iter().position(|w| w.0 == 'r').unwrap();
+        assert_eq!(first, 65536 * 4 + 1);
+        for (i, w) in io.wrote[..65536 * 4].iter().enumerate() {
+            assert_eq!(
+                *w,
+                ('m', UNIT.table + 8 * i as u64, amdvi::blocked()[i % 4])
+            );
+        }
+        assert_eq!(io.wrote[65536 * 4], ('m', UNIT.answer, 0));
+        assert_eq!(
+            io.wrote[first..],
+            [
+                ('r', amdvi::register::DEVICE_TABLE, UNIT.table | 0x1ff),
+                (
+                    'r',
+                    amdvi::register::COMMAND_BUFFER,
+                    UNIT.commands | 8 << 56
+                ),
+                ('r', amdvi::register::COMMAND_HEAD, 0),
+                ('r', amdvi::register::COMMAND_TAIL, 0),
+                ('r', amdvi::register::EXCLUSION_BASE, 0),
+                ('r', amdvi::register::CONTROL, 0x1001),
+            ]
+        );
+        // A control register that reads otherwise: with a bit more,
+        // or without one that was written.
+        let mut io = Fake {
+            sticky: 4,
+            ..Fake::default()
+        };
+        assert_eq!(start(&mut io, &UNIT), Err(Refused::Control(0x1005)));
+        // Memory that is not whole pages: no register is written.
+        for odd in [
+            Unit {
+                table: UNIT.table + 8,
+                ..UNIT
+            },
+            Unit {
+                commands: UNIT.commands + 0x800,
+                ..UNIT
+            },
+        ] {
+            let mut io = Fake::default();
+            assert_eq!(start(&mut io, &odd), Err(Refused::Memory));
+            assert!(io.wrote.is_empty());
+        }
+        // No way to its registers: after the table, at the first.
+        let mut io = Fake::default();
+        let elsewhere = Unit {
+            registers: UNIT.registers + 0x8_0000,
+            ..UNIT
+        };
+        assert_eq!(
+            start(&mut io, &elsewhere),
+            Err(Refused::Register(amdvi::register::DEVICE_TABLE))
+        );
+    }
+
+    /// The first wait is answered within its looks, or the unit is
+    /// not used: one that reads no commands, one that reads them and
+    /// answers nothing, and one that answers late are told apart
+    /// from one that answers.
+    #[test]
+    fn the_first_wait_is_answered_in_its_time_or_the_unit_is_refused() {
+        let mut io = Fake::default();
+        start(&mut io, &UNIT).unwrap();
+        assert_eq!(wait(&mut io, &UNIT, 1, 100), Ok(1));
+        let asked = amdvi::completion_wait(UNIT.answer, 1).unwrap();
+        let n = io.wrote.len();
+        assert_eq!(
+            io.wrote[n - 3..],
+            [
+                ('m', UNIT.commands, asked[0]),
+                ('m', UNIT.commands + 8, asked[1]),
+                ('r', amdvi::register::COMMAND_TAIL, 16),
+            ]
+        );
+        // Late, but in time; then too late.
+        io.slow.set(40);
+        assert_eq!(wait(&mut io, &UNIT, 2, 100), Ok(41));
+        io.slow.set(100);
+        assert_eq!(wait(&mut io, &UNIT, 3, 100), Err(Refused::NoAnswer));
+        // Reads commands, answers nothing.
+        let mut io = Fake {
+            mute: true,
+            ..Fake::default()
+        };
+        start(&mut io, &UNIT).unwrap();
+        assert_eq!(wait(&mut io, &UNIT, 1, 100), Err(Refused::NoAnswer));
+        // Reads no commands: the first wait is not answered, and
+        // when the buffer is full nothing is written over it.
+        let mut io = Fake {
+            deaf: true,
+            ..Fake::default()
+        };
+        start(&mut io, &UNIT).unwrap();
+        assert_eq!(wait(&mut io, &UNIT, 1, 100), Err(Refused::NoAnswer));
+        for serial in 2..=255 {
+            assert_eq!(wait(&mut io, &UNIT, serial, 1), Err(Refused::NoAnswer));
+        }
+        let before = io.wrote.len();
+        io.reads.set(0);
+        assert_eq!(wait(&mut io, &UNIT, 256, 1), Err(Refused::CommandsFull));
+        assert_eq!(io.wrote.len(), before);
+        // Given up after the looks it has, and no later.
+        assert_eq!(io.reads.get(), COMMAND_SPINS + 1);
+        // An answer word the unit cannot be told of.
+        let mut io = Fake::default();
+        let odd = Unit {
+            answer: UNIT.answer + 4,
+            ..UNIT
+        };
+        assert_eq!(wait(&mut io, &odd, 1, 1), Err(Refused::Memory));
+    }
+}

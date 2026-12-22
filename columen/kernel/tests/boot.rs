@@ -76,8 +76,146 @@ impl Memory {
     }
 }
 
+/// The registers of devices: configuration space byte by byte, and
+/// IOMMUs that do what their registers are told as far as the boot
+/// asks, with every access in the order it was made.
+#[derive(Clone, Default)]
+struct Wires {
+    memory: Memory,
+    model: Rc<RefCell<Model>>,
+}
+
+#[derive(Default)]
+struct Model {
+    /// Configuration space by physical address; what is not here
+    /// reads as all ones.
+    config: BTreeMap<u64, u8>,
+    /// The registers of every unit by physical address.
+    registers: BTreeMap<u64, u64>,
+    /// `(what, address, bytes, value, stores)`: `what` is `'r'` or
+    /// `'w'`, and `stores` how many words of memory had been written
+    /// by then.
+    made: Vec<(char, u64, u8, u64, usize)>,
+    /// Command registers whose bits cannot be cleared.
+    deaf: Vec<u64>,
+    /// Bits a unit's control register reads as set whatever is
+    /// written.
+    sticky: u64,
+    /// The units read their commands and answer nothing.
+    mute: bool,
+}
+
+const UNIT_CONTROL: u64 = 0x18;
+const UNIT_HEAD: u64 = 0x2000;
+const UNIT_TAIL: u64 = 0x2008;
+
+impl Wires {
+    fn config(&self, at: u64, bytes: &[u8]) {
+        let mut m = self.model.borrow_mut();
+        for (i, b) in bytes.iter().enumerate() {
+            m.config.insert(at + i as u64, *b);
+        }
+    }
+    /// A function at `at`: its vendor and device, command register,
+    /// class and header kind.
+    fn function(&self, at: u64, command: u16, class: u16, header: u8) {
+        self.config(at, &0x1234_1022u32.to_le_bytes());
+        self.config(at + 4, &command.to_le_bytes());
+        self.config(at + 6, &[0, 0]);
+        self.config(at + 0x0a, &class.to_le_bytes());
+        self.config(at + 0x0e, &[header, 0]);
+        self.config(at + 0x34, &[0, 0]);
+    }
+    fn get(&self, at: u64, n: u8) -> u64 {
+        let stores = self.memory.stores.borrow().len();
+        let mut m = self.model.borrow_mut();
+        let value = (0..u64::from(n)).fold(0, |v, i| {
+            v | u64::from(*m.config.get(&(at + i)).unwrap_or(&0xff)) << (8 * i)
+        });
+        m.made.push(('r', at, n, value, stores));
+        value
+    }
+    fn put(&self, at: u64, n: u8, value: u64) {
+        let stores = self.memory.stores.borrow().len();
+        let mut m = self.model.borrow_mut();
+        m.made.push(('w', at, n, value, stores));
+        let kept = if m.deaf.contains(&at) {
+            let old = (0..u64::from(n)).fold(0, |v, i| {
+                v | u64::from(*m.config.get(&(at + i)).unwrap_or(&0xff)) << (8 * i)
+            });
+            value | old
+        } else {
+            value
+        };
+        for i in 0..u64::from(n) {
+            m.config.insert(at + i, (kept >> (8 * i)) as u8);
+        }
+    }
+    fn writes(&self) -> Vec<(u64, u8, u64, usize)> {
+        let m = self.model.borrow();
+        m.made
+            .iter()
+            .filter(|a| a.0 == 'w')
+            .map(|a| (a.1, a.2, a.3, a.4))
+            .collect()
+    }
+}
+
+impl columen_hal::devices::Raw for Wires {
+    fn read16(&self, at: u64) -> u16 {
+        self.get(at, 2) as u16
+    }
+    fn read32(&self, at: u64) -> u32 {
+        self.get(at, 4) as u32
+    }
+    fn read64(&self, at: u64) -> u64 {
+        let stores = self.memory.stores.borrow().len();
+        let mut m = self.model.borrow_mut();
+        let mut value = *m.registers.get(&at).unwrap_or(&0);
+        if at & 0x7_ffff == UNIT_CONTROL {
+            value |= m.sticky;
+        }
+        m.made.push(('r', at, 8, value, stores));
+        value
+    }
+    fn write16(&mut self, at: u64, value: u16) {
+        self.put(at, 2, value.into());
+    }
+    fn write32(&mut self, at: u64, value: u32) {
+        self.put(at, 4, value.into());
+    }
+    fn write64(&mut self, at: u64, value: u64) {
+        let stores = self.memory.stores.borrow().len();
+        let mut m = self.model.borrow_mut();
+        m.made.push(('w', at, 8, value, stores));
+        m.registers.insert(at, value);
+        let unit = at & !0x7_ffff;
+        let on = m.registers.get(&(unit + UNIT_CONTROL)).unwrap_or(&0) & 0x1001 == 0x1001;
+        if at - unit != UNIT_TAIL || !on {
+            return;
+        }
+        // The unit reads the commands up to the new tail, and
+        // answers a wait that asks for a word to be written.
+        let buffer = m.registers[&(unit + 8)] & 0xf_ffff_ffff_f000;
+        let mut head = *m.registers.get(&(unit + UNIT_HEAD)).unwrap_or(&0);
+        while head != value {
+            let first = self.memory.load(buffer + head);
+            let second = self.memory.load(buffer + head + 8);
+            if first >> 60 == 1 && first & 1 == 1 && !m.mute {
+                self.memory.put_words(first & 0xf_ffff_ffff_fff8, &[second]);
+            }
+            head = (head + 16) & 0xff0;
+        }
+        m.registers.insert(unit + UNIT_HEAD, head);
+    }
+}
+
 struct Machine {
     memory: Memory,
+    /// The devices' registers.
+    wires: Wires,
+    /// Whether this is a build that runs without an IOMMU.
+    without_iommu: bool,
     direct: u64,
     /// Words read through the window on the firmware's tables.
     window_reads: Cell<u32>,
@@ -287,8 +425,15 @@ impl Extended for Machine {
 
 impl Platform for Machine {
     type Words = Memory;
+    type Raw = Wires;
     fn words(&self) -> Memory {
         self.memory.clone()
+    }
+    fn devices(&mut self) -> Wires {
+        self.wires.clone()
+    }
+    fn without_iommu(&self) -> bool {
+        self.without_iommu
     }
     fn direct(&self) -> u64 {
         self.direct
@@ -617,6 +762,11 @@ fn machine_with_tables_at(map: &[Region], processors: u8, acpi: u64) -> Machine 
     tables(&memory, map);
     firmware_at(&memory, acpi, processors, true, &[]);
     Machine {
+        wires: Wires {
+            memory: memory.clone(),
+            model: Rc::default(),
+        },
+        without_iommu: true,
         memory,
         direct: DIRECT,
         window_reads: Cell::new(0),
@@ -1584,6 +1734,13 @@ fn a_smoke_build_says_what_it_runs_without_and_waives_nothing_else() {
         fn words(&self) -> Memory {
             self.0.words()
         }
+        type Raw = Wires;
+        fn devices(&mut self) -> Wires {
+            self.0.devices()
+        }
+        fn without_iommu(&self) -> bool {
+            self.0.without_iommu()
+        }
         fn direct(&self) -> u64 {
             self.0.direct()
         }
@@ -1753,6 +1910,13 @@ fn a_processor_without_random_numbers_stops_the_boot() {
             type Words = Memory;
             fn words(&self) -> Memory {
                 self.0.words()
+            }
+            type Raw = Wires;
+            fn devices(&mut self) -> Wires {
+                self.0.devices()
+            }
+            fn without_iommu(&self) -> bool {
+                self.0.without_iommu()
             }
             fn direct(&self) -> u64 {
                 self.0.direct()
@@ -2424,6 +2588,10 @@ mod first_cell {
             0
         }
         fn store_word(&mut self, _: u64, _: u64) {}
+        fn load_register(&self, _: u64, _: u64) -> u64 {
+            0
+        }
+        fn store_register(&mut self, _: u64, _: u64, _: u64) {}
     }
 
     const ADDRESS: u64 = 0x000f_ffff_ffff_f000;
@@ -3136,6 +3304,12 @@ mod first_cell {
         }
         fn store_word(&mut self, at: u64, word: u64) {
             self.memory.store(at, word);
+        }
+        fn load_register(&self, _: u64, _: u64) -> u64 {
+            panic!("this machine has no unit")
+        }
+        fn store_register(&mut self, _: u64, _: u64, _: u64) {
+            panic!("this machine has no unit")
         }
     }
 
@@ -4959,6 +5133,13 @@ fn ranges_that_do_not_take_leave_the_processor_out() {
         fn words(&self) -> Memory {
             self.0.words()
         }
+        type Raw = Wires;
+        fn devices(&mut self) -> Wires {
+            self.0.devices()
+        }
+        fn without_iommu(&self) -> bool {
+            self.0.without_iommu()
+        }
         fn direct(&self) -> u64 {
             self.0.direct()
         }
@@ -5146,4 +5327,332 @@ fn every_line_the_kernel_says_fits_what_is_sent_whole() {
     }
     // The lines are where this looks for them.
     assert!(lines > 100, "{lines}");
+}
+
+const IOMMU_ECAM: u64 = 0xe000_0000;
+const IOMMU_UNIT: u64 = 0xfeb8_0000;
+
+/// One block of the IVRS: a unit with its registers at `base`, its
+/// own function `function`, standing before the functions from
+/// `first` to `last`.
+fn ivhd(base: u64, function: u16, (first, last): (u16, u16)) -> Vec<u8> {
+    let mut b = vec![0u8; 24];
+    b[0] = 0x10;
+    b[2..4].copy_from_slice(&32u16.to_le_bytes());
+    b[4..6].copy_from_slice(&function.to_le_bytes());
+    b[6..8].copy_from_slice(&0x40u16.to_le_bytes());
+    b[8..16].copy_from_slice(&base.to_le_bytes());
+    for (kind, device) in [(3u8, first), (4, last)] {
+        b.push(kind);
+        b.extend_from_slice(&device.to_le_bytes());
+        b.push(0);
+    }
+    b
+}
+
+/// A machine with configuration space for bus 0, the IOMMUs of
+/// `blocks`, and four functions: a host bridge and the first unit's
+/// own function in one device, and two devices of one function.
+fn machine_with_iommus(blocks: &[Vec<u8>]) -> Machine {
+    let mut m = machine(&usual_map(), 2);
+    let mut mcfg = vec![0u8; 8];
+    mcfg.extend_from_slice(&IOMMU_ECAM.to_le_bytes());
+    mcfg.extend_from_slice(&[0; 8]);
+    let mut ivrs = vec![0u8; 12];
+    for block in blocks {
+        ivrs.extend_from_slice(block);
+    }
+    let mut tables = vec![table(b"MCFG", &mcfg)];
+    if !blocks.is_empty() {
+        tables.push(table(b"IVRS", &ivrs));
+    }
+    firmware_with(&m.memory, 2, true, &tables);
+    let at = |number: u64| IOMMU_ECAM + (number << 12);
+    m.wires.function(at(0x00), 0x0003, 0x0600, 0x80);
+    m.wires.function(at(0x02), 0x0000, 0x0806, 0x80);
+    m.wires.function(at(0x08), 0x0003, 0x0200, 0x00);
+    m.wires.function(at(0x10), 0x0003, 0x0100, 0x00);
+    m.without_iommu = false;
+    m
+}
+
+fn one_iommu() -> Machine {
+    machine_with_iommus(&[ivhd(IOMMU_UNIT, 2, (0, 0xffff))])
+}
+
+/// The boot switches the machine's IOMMU on with every device
+/// blocked, in the order that leaves no device a time to write in
+/// (design H5-1): every function is looked at and none may start a
+/// transfer; only then the unit the firmware left on goes off; its
+/// whole table is written before its registers are; its control
+/// register is the last of them; it answers one wait; and nothing is
+/// written to configuration space.
+#[test]
+fn the_iommu_is_on_with_every_device_blocked_before_anything_is_handed_out() {
+    let mut m = one_iommu();
+    // The firmware left it on, with a table of its own.
+    {
+        let mut model = m.wires.model.borrow_mut();
+        model.registers.insert(IOMMU_UNIT + UNIT_CONTROL, 0x1001);
+        model.registers.insert(IOMMU_UNIT, 0x7fff_0000 | 0x1ff);
+    }
+    let (booted, log) = run(&mut m);
+    let b = booted.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
+    assert!(
+        log.contains("columen: 1 iommus on, every device blocked; 1 were on and went off first; answered at look 1"),
+        "{log}"
+    );
+    assert!(
+        log.contains("columen: 3 functions behind them, none may start transfers, in 3 groups"),
+        "{log}"
+    );
+    assert!(!log.contains("NO IOMMU"));
+    let started = b.facts.started.unwrap();
+    let units: Vec<_> = started.units().collect();
+    assert_eq!(units.len(), 1);
+    let unit = units[0];
+    assert_eq!(unit.registers, IOMMU_UNIT);
+    assert_eq!(
+        (started.were_on, started.functions, started.groups),
+        (1, 3, 3)
+    );
+
+    let made = m.wires.model.borrow().made.clone();
+    let unit_writes: Vec<(usize, u64, u64, usize)> = made
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| a.0 == 'w' && a.2 == 8)
+        .map(|(i, a)| (i, a.1 - IOMMU_UNIT, a.3, a.4))
+        .collect();
+    // Each function's command register was read before the unit was
+    // touched at all, its own function's aside.
+    let first = unit_writes[0].0;
+    for number in [0x00u64, 0x08, 0x10] {
+        let command = IOMMU_ECAM + (number << 12) + 4;
+        assert!(
+            made[..first]
+                .iter()
+                .any(|a| (a.0, a.1, a.2, a.3) == ('r', command, 2, 3)),
+            "{number:#x}"
+        );
+    }
+    assert!(!made[..first]
+        .iter()
+        .any(|a| a.1 >= IOMMU_UNIT && a.1 < IOMMU_UNIT + 0x8_0000 && a.1 != IOMMU_UNIT + 0x18));
+    // Off, the whole table, the registers, on, one wait.
+    let offsets: Vec<(u64, u64)> = unit_writes.iter().map(|w| (w.1, w.2)).collect();
+    let wait = columen_hal::amdvi::completion_wait(unit.answer, 1).unwrap();
+    assert_eq!(
+        offsets,
+        [
+            (0x18, 0),
+            (0x00, unit.table | 0x1ff),
+            (0x08, unit.commands | 8 << 56),
+            (0x2000, 0),
+            (0x2008, 0),
+            (0x20, 0),
+            (0x18, 0x1001),
+            (0x2008, 16),
+        ]
+    );
+    assert!(unit_writes[1].3 - unit_writes[0].3 > 65536 * 4);
+    assert_eq!(unit_writes[6].3, unit_writes[1].3);
+    assert_eq!(m.memory.load(unit.commands), wait[0]);
+    assert_eq!(m.memory.load(unit.commands + 8), 1);
+    // Every entry blocks; the answer word is nought again for the
+    // kernel's own numbers.
+    for entry in [0u64, 1, 0x1234, 0xffff] {
+        let words: Vec<u64> = (0..4)
+            .map(|i| m.memory.load(unit.table + entry * 32 + i * 8))
+            .collect();
+        assert_eq!(words, columen_hal::amdvi::blocked());
+    }
+    assert_eq!(m.memory.load(unit.answer), 0);
+    assert_eq!(
+        (unit.commands, unit.answer),
+        (unit.table + (2 << 20), unit.table + (2 << 20) + 0x1000)
+    );
+    // Nothing was written to configuration space: not a command
+    // register, and nothing of the unit's own function.
+    assert!(!made.iter().any(|a| a.0 == 'w' && a.2 != 8), "{made:x?}");
+    // The unit's memory is the kernel's, said so, and in no block.
+    let taken = &b.told.taken[..b.told.taken_count];
+    let said: Vec<_> = taken
+        .iter()
+        .filter(|t| t.why == columen_abi::boot::Why::Iommu.raw())
+        .collect();
+    assert_eq!(said.len(), 1);
+    assert_eq!(
+        (said[0].base, said[0].bytes),
+        (unit.table, columen_kernel::iommu::UNIT_MEMORY)
+    );
+    for at in [unit.table, unit.commands, unit.answer] {
+        let at = columen_core::Phys::new(at).unwrap();
+        assert!(columen_core::Mem::load(b.kernel.mem(), at).is_err());
+    }
+    assert_eq!(b.facts.free, b.facts.taken + b.facts.handed + b.facts.lost);
+}
+
+/// With two units that were both on, both are off before either is
+/// given a table, and each gets memory of its own.
+#[test]
+fn every_unit_is_off_before_any_is_given_its_table() {
+    let second = IOMMU_UNIT + 0x10_0000;
+    let mut m = machine_with_iommus(&[
+        ivhd(IOMMU_UNIT, 2, (0, 0x0f)),
+        ivhd(second, 0x1a, (0x10, 0xffff)),
+    ]);
+    m.wires.function(IOMMU_ECAM + (0x1a << 12), 0, 0x0806, 0x00);
+    // Device 3 has one function, and it is the second unit's own.
+    m.wires.function(IOMMU_ECAM + (0x18 << 12), 3, 0x0600, 0x80);
+    for unit in [IOMMU_UNIT, second] {
+        m.wires
+            .model
+            .borrow_mut()
+            .registers
+            .insert(unit + UNIT_CONTROL, 0x1001);
+    }
+    let (booted, log) = run(&mut m);
+    let b = booted.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
+    assert!(
+        log.contains("columen: 2 iommus on, every device blocked; 2 were on and went off first"),
+        "{log}"
+    );
+    let made = m.wires.model.borrow().made.clone();
+    let writes: Vec<(u64, u64)> = made
+        .iter()
+        .filter(|a| a.0 == 'w' && a.2 == 8)
+        .map(|a| (a.1, a.3))
+        .collect();
+    assert_eq!(writes[0], (IOMMU_UNIT + 0x18, 0));
+    assert_eq!(writes[1], (second + 0x18, 0));
+    assert_eq!(writes[2].0, IOMMU_UNIT);
+    let units: Vec<_> = b.facts.started.unwrap().units().collect();
+    assert_eq!(units.len(), 2);
+    assert_eq!(units[1].registers, second);
+    assert_eq!(
+        units[1].table,
+        units[0].table + columen_kernel::iommu::UNIT_MEMORY
+    );
+    assert_eq!(m.memory.load(units[1].table), 3);
+    assert_eq!(m.memory.load(units[1].answer), 0);
+}
+
+/// Each way the machine's IOMMUs cannot be relied on stops the boot,
+/// with a line that says which.
+#[test]
+fn an_iommu_that_cannot_be_relied_on_stops_the_boot() {
+    use columen_hal::acpi::Error as Table;
+    use columen_hal::iommu::Refused;
+    use columen_kernel::iommu::Why;
+    let stopped = |m: &mut Machine| {
+        let (r, log) = run(m);
+        assert!(log.contains("STOP the IOMMUs cannot be used"), "{log}");
+        assert!(!log.contains("boot ok"));
+        match r.err() {
+            Some(Stopped::Iommu(why)) => why,
+            other => panic!("{other:?}\n{log}"),
+        }
+    };
+    let unit_writes = |m: &Machine| -> Vec<(u64, u64)> {
+        m.wires
+            .writes()
+            .iter()
+            .filter(|w| w.1 == 8)
+            .map(|w| (w.0 - IOMMU_UNIT, w.2))
+            .collect()
+    };
+
+    // A function that may still start transfers: the unit is not
+    // touched, although the firmware left it on, and the function's
+    // bit is not cleared here (the loader's work, looked at here).
+    let mut m = one_iommu();
+    m.wires
+        .function(IOMMU_ECAM + (0x08 << 12), 0x0007, 0x0200, 0x00);
+    m.wires
+        .model
+        .borrow_mut()
+        .registers
+        .insert(IOMMU_UNIT + UNIT_CONTROL, 0x1001);
+    assert_eq!(stopped(&mut m), Why::Loud(0, 0x08));
+    assert!(m.wires.writes().is_empty());
+
+    // A unit that stays on when it is switched off: it is given no
+    // table.
+    let mut m = one_iommu();
+    {
+        let mut model = m.wires.model.borrow_mut();
+        model.registers.insert(IOMMU_UNIT + UNIT_CONTROL, 1);
+        model.sticky = 1;
+    }
+    assert_eq!(stopped(&mut m), Why::Unit(IOMMU_UNIT, Refused::StaysOn(1)));
+    assert_eq!(unit_writes(&m), [(0x18, 0)]);
+
+    // A control register that does not read as written.
+    let mut m = one_iommu();
+    m.wires.model.borrow_mut().sticky = 4;
+    assert_eq!(
+        stopped(&mut m),
+        Why::Unit(IOMMU_UNIT, Refused::Control(0x1005))
+    );
+    assert_eq!(unit_writes(&m).last(), Some(&(0x18, 0x1001)));
+
+    // A unit that answers nothing.
+    let mut m = one_iommu();
+    m.wires.model.borrow_mut().mute = true;
+    assert_eq!(stopped(&mut m), Why::Unit(IOMMU_UNIT, Refused::NoAnswer));
+
+    // A function no unit stands before; by then the unit is on.
+    let mut m = machine_with_iommus(&[ivhd(IOMMU_UNIT, 2, (0, 0x0f))]);
+    assert_eq!(stopped(&mut m), Why::Coverage(Table::Uncovered(0, 0x10)));
+    assert!(unit_writes(&m).contains(&(0x18, 0x1001)));
+
+    // A unit the firmware's table left out.
+    let mut m = one_iommu();
+    m.wires.function(IOMMU_ECAM + (0x18 << 12), 0, 0x0806, 0x00);
+    assert_eq!(stopped(&mut m), Why::Coverage(Table::HiddenIommu(0, 0x18)));
+
+    // Units and no configuration space: nothing can be said of what
+    // is behind them, and none is touched.
+    let mut m = machine(&usual_map(), 2);
+    m.without_iommu = false;
+    let mut ivrs = vec![0u8; 12];
+    ivrs.extend_from_slice(&ivhd(IOMMU_UNIT, 2, (0, 0xffff)));
+    firmware_with(&m.memory, 2, true, &[table(b"IVRS", &ivrs)]);
+    assert_eq!(stopped(&mut m), Why::NoConfigSpace);
+    assert!(m.wires.model.borrow().made.is_empty());
+}
+
+/// A machine without an IOMMU does not boot the kernel. A build for
+/// an emulator that has none says so and goes on; with a unit there
+/// it starts it all the same.
+#[test]
+fn a_machine_without_an_iommu_boots_only_a_build_that_says_so() {
+    let mut m = machine(&usual_map(), 2);
+    m.without_iommu = false;
+    let (r, log) = run(&mut m);
+    assert_eq!(r.err(), Some(Stopped::NoIommu));
+    assert!(
+        log.contains("columen: STOP the firmware names no IOMMU"),
+        "{log}"
+    );
+    assert!(!log.contains("boot ok"));
+
+    let mut m = machine(&usual_map(), 2);
+    assert!(m.without_iommu);
+    let (r, log) = run(&mut m);
+    let b = r.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
+    assert!(
+        log.contains("columen: NO IOMMU: a device that may start transfers writes where it likes"),
+        "{log}"
+    );
+    assert_eq!(b.facts.started, None);
+    assert!(m.wires.model.borrow().made.is_empty());
+
+    let mut m = one_iommu();
+    m.without_iommu = true;
+    let (r, log) = run(&mut m);
+    let b = r.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
+    assert!(!log.contains("NO IOMMU"), "{log}");
+    assert_eq!(b.facts.started.unwrap().units().count(), 1);
 }

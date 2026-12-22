@@ -12,20 +12,31 @@
 //! the kernel never counts as free: the image, the tables and the
 //! stack stay where they are for as long as the kernel runs.
 //!
-//! The `unsafe` here is of four kinds, each a row in
+//! One thing it does to the machine: it takes from every PCI
+//! function the right to start transfers, as its last act before it
+//! leaves the firmware and again right after (hardware layer design
+//! §5e, H5-2). Until the kernel has its IOMMUs on, that is what
+//! holds a device back; the kernel looks at every function again and
+//! does not boot with one that kept the right.
+//!
+//! The `unsafe` here is of six kinds, each a row in
 //! `columen/TRUSTED.md`: the firmware's calls (all in `firmware`),
-//! words written to pages this loader was just given, the entry's
-//! name, and the jump.
+//! words written to pages this loader was just given, the firmware's
+//! tables read where they are, the way to configuration space, the
+//! entry's name, and the jump.
 #![no_std]
 #![no_main]
 
 mod firmware;
 
+use columen_hal::acpi::{self, ConfigSpaces, Iommus};
+use columen_hal::devices::{Driven, Reach};
 use columen_hal::elf::Image;
 use columen_hal::features;
 use columen_hal::handover::{entry_words, Handover, ENTRY_WORDS, MAX_ENTRIES, WORDS};
 use columen_hal::memory::{Free, Region};
 use columen_hal::paging::{self, Pages, HUGE, PAGE, STACK_TOP};
+use columen_hal::pci;
 use core::fmt::Write;
 use firmware::Firmware;
 use uefi_raw::table::boot::MemoryType;
@@ -121,6 +132,57 @@ fn copy(to: u64, from: &[u8]) {
     unsafe { place.copy_from_nonoverlapping(from.as_ptr(), from.len()) };
 }
 
+/// The firmware's tables where they are: the firmware maps every
+/// address at itself.
+struct Itself;
+
+impl acpi::Bytes for Itself {
+    fn read(&self, at: u64, into: &mut [u8]) -> Result<(), acpi::Error> {
+        let no = acpi::Error::NotMemory(at);
+        let address = usize::try_from(at).map_err(|_| no)?;
+        if address == 0 || address.checked_add(into.len()).is_none() {
+            return Err(no);
+        }
+        let place: *const u8 = core::ptr::with_exposed_provenance(address);
+        // SAFETY: the address is the firmware's ACPI root pointer or
+        // one a table of the firmware's leads to, inside the length
+        // that table gives of itself, which the reader has bounded;
+        // boot services are not left yet or their map is still
+        // loaded, and it maps the firmware's tables to be read. The
+        // bytes are copied out: nothing here keeps a reference.
+        unsafe { place.copy_to_nonoverlapping(into.as_mut_ptr(), into.len()) };
+        Ok(())
+    }
+}
+
+/// Configuration space and the IOMMUs as the firmware's tables name
+/// them, if they name both: only then does the kernel start an
+/// IOMMU and look at every function.
+fn devices(acpi_root: u64) -> Option<(ConfigSpaces, Iommus)> {
+    let root = acpi::Root::find(&Itself, acpi_root).ok()?;
+    let spaces = root.table(&Itself, b"MCFG").ok()??;
+    let iommus = root.table(&Itself, b"IVRS").ok()??;
+    Some((
+        ConfigSpaces::read(&Itself, &spaces).ok()?,
+        Iommus::read(&Itself, &iommus).ok()?,
+    ))
+}
+
+/// Take from every function the right to start transfers, bridges
+/// included, the IOMMUs' own functions left alone, and read each
+/// back.
+fn quiet((spaces, iommus): &(ConfigSpaces, Iommus)) -> pci::Quieted {
+    let driven = Driven::of(Some(spaces), Some(iommus));
+    // SAFETY: the value goes to `Reach::new` with that list and to
+    // nothing else, and `Reach` lets through configuration space as
+    // the firmware's own table places it and no other address; the
+    // firmware's page tables are loaded and map it at its own
+    // address, as they map all the firmware itself reaches; nothing
+    // there is memory.
+    let raw = unsafe { columen_arch_x86_64::Devices::as_the_firmware_maps() };
+    pci::quiet(&mut Reach::new(raw, driven), spaces, iommus)
+}
+
 /// One line of text on the stack.
 struct Line {
     bytes: [u8; 160],
@@ -182,6 +244,8 @@ struct Ready {
     /// Where the first program's file is, and how many bytes.
     task: u64,
     task_bytes: u64,
+    /// Configuration space and the IOMMUs, if the tables name both.
+    devices: Option<(ConfigSpaces, Iommus)>,
 }
 
 fn prepare(firmware: &Firmware) -> Result<Ready, &'static str> {
@@ -300,6 +364,7 @@ fn prepare(firmware: &Firmware) -> Result<Ready, &'static str> {
         seeds,
         task,
         task_bytes,
+        devices: devices(acpi_root),
     })
 }
 
@@ -345,6 +410,29 @@ extern "efiapi" fn efi_main(image: Handle, table: *const SystemTable) -> Status 
             return firmware::FAILED;
         }
     };
+    // The last act before leaving: from here until the kernel has
+    // its IOMMUs on, no device may start a transfer. The firmware is
+    // asked for nothing but its memory map after this, and its own
+    // drivers are told to stop when it is left.
+    if let Some(devices) = &ready.devices {
+        let quieted = quiet(devices);
+        say(
+            &firmware,
+            format_args!(
+                "columen-boot: bus mastering taken from {} of {} functions",
+                quieted.cleared, quieted.functions
+            ),
+        );
+        if let Some((segment, number)) = quieted.deaf {
+            say(
+                &firmware,
+                format_args!(
+                    "columen-boot: STOP function {number:#x} of segment {segment} keeps bus mastering"
+                ),
+            );
+            return firmware::FAILED;
+        }
+    }
     say(
         &firmware,
         format_args!("columen-boot: leaving the firmware"),
@@ -354,6 +442,12 @@ extern "efiapi" fn efi_main(image: Handle, table: *const SystemTable) -> Status 
         // service and the map it was asked about is stale.
         return firmware::FAILED;
     };
+    // Again, for what the firmware's drivers switched back on while
+    // they were told to stop. Nothing can be said of it here; the
+    // kernel looks at every function and says.
+    if let Some(devices) = &ready.devices {
+        let _ = quiet(devices);
+    }
     // The firmware's descriptors become the hand-over's entries in
     // place. An entry is four words and a descriptor at least five
     // (`Firmware::map` refuses less), so entry n ends before

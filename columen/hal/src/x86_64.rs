@@ -28,6 +28,7 @@
 
 use crate::amdvi;
 use crate::descriptors::Frame;
+use crate::iommu;
 use crate::registers::{self, Registers};
 use columen_core::{Hardware, Header, Mem, MAX_CORES, THREAD_EXTENDED};
 
@@ -83,11 +84,36 @@ pub trait Cpu {
     fn restore(&mut self, area: u64, mask: u64) -> bool;
     /// Overwrite the return predictor's stack.
     fn fill_return_stack(&mut self);
-    /// Read a word of the hardware layer's own memory or of a device
-    /// the kernel drives.
+    /// Read a word of the hardware layer's own memory.
     fn load_word(&self, at: u64) -> u64;
     /// Write one.
     fn store_word(&mut self, at: u64, word: u64);
+    /// Read the register at `offset` of the IOMMU whose registers
+    /// begin at `unit`, through the kernel's device region. All ones
+    /// for an offset that is no register's.
+    fn load_register(&self, unit: u64, offset: u64) -> u64;
+    /// Write one; nothing for an offset that is no register's.
+    fn store_register(&mut self, unit: u64, offset: u64, word: u64);
+}
+
+/// A processor's memory and registers as an IOMMU is driven through
+/// them.
+struct Through<'a, C>(&'a mut C);
+
+impl<C: Cpu> iommu::Io for Through<'_, C> {
+    fn load(&self, at: u64) -> u64 {
+        self.0.load_word(at)
+    }
+    fn store(&mut self, at: u64, word: u64) {
+        self.0.store_word(at, word);
+    }
+    fn register(&self, unit: u64, offset: u64) -> Option<u64> {
+        Some(self.0.load_register(unit, offset))
+    }
+    fn set_register(&mut self, unit: u64, offset: u64, word: u64) -> bool {
+        self.0.store_register(unit, offset, word);
+        true
+    }
 }
 
 /// Why a machine can no longer be trusted. Each stops it.
@@ -122,27 +148,12 @@ pub enum Depart {
     BadObject,
 }
 
-/// One IOMMU, as the machine drives it.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Unit {
-    /// Its registers.
-    pub registers: u64,
-    /// Its device table: [`amdvi::TABLE_BYTES`] of the hardware
-    /// layer's own memory.
-    pub table: u64,
-    /// Its command buffer: [`amdvi::COMMAND_BUFFER_BYTES`] likewise.
-    pub commands: u64,
-    /// The word it writes a record's number to when it has done what
-    /// was asked before.
-    pub answer: u64,
-}
+pub use crate::iommu::Unit;
 
 /// The most IOMMUs, as the firmware tables' reader allows.
 pub const MAX_UNITS: usize = crate::acpi::MAX_IOMMUS;
 
-/// How often the IOMMU's read pointer is looked at before a full
-/// command buffer is given up as stuck.
-pub const COMMAND_SPINS: u32 = 1 << 20;
+pub use crate::iommu::COMMAND_SPINS;
 
 /// What a machine is made from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -377,36 +388,7 @@ impl<C: Cpu> Machine<C> {
     /// register then reads as written; if not, the machine must not
     /// go on to run anything.
     pub fn start_iommu(&mut self, unit: &Unit) -> bool {
-        let blocked = amdvi::blocked();
-        let mut at = unit.table;
-        for _ in 0..amdvi::ENTRIES {
-            for word in blocked {
-                self.cpu.store_word(at, word);
-                at = at.wrapping_add(8);
-            }
-        }
-        self.cpu.store_word(unit.answer, 0);
-        let (Some(table), Some(commands)) = (
-            amdvi::device_table(unit.table),
-            amdvi::command_buffer(unit.commands),
-        ) else {
-            return false;
-        };
-        let register = |offset: u64| unit.registers.wrapping_add(offset);
-        self.cpu
-            .store_word(register(amdvi::register::DEVICE_TABLE), table);
-        self.cpu
-            .store_word(register(amdvi::register::COMMAND_BUFFER), commands);
-        self.cpu
-            .store_word(register(amdvi::register::COMMAND_HEAD), 0);
-        self.cpu
-            .store_word(register(amdvi::register::COMMAND_TAIL), 0);
-        // The exclusion range is never used: its enable is bit 0 here.
-        self.cpu
-            .store_word(register(amdvi::register::EXCLUSION_BASE), 0);
-        self.cpu
-            .store_word(register(amdvi::register::CONTROL), amdvi::control::VALUE);
-        self.cpu.load_word(register(amdvi::register::CONTROL)) == amdvi::control::VALUE
+        iommu::start(&mut Through(&mut self.cpu), unit).is_ok()
     }
 
     /// The newest record number every IOMMU has answered: what the
@@ -423,24 +405,9 @@ impl<C: Cpu> Machine<C> {
     }
 
     fn command(&mut self, unit: Unit, command: amdvi::Command) {
-        let register = |offset: u64| unit.registers.wrapping_add(offset);
-        let inside = amdvi::COMMAND_BUFFER_BYTES.wrapping_sub(amdvi::COMMAND_BYTES);
-        let tail = self.cpu.load_word(register(amdvi::register::COMMAND_TAIL)) & inside;
-        let next = amdvi::next(tail);
-        let mut spins = 0u32;
-        while self.cpu.load_word(register(amdvi::register::COMMAND_HEAD)) & inside == next {
-            spins = spins.saturating_add(1);
-            if spins >= COMMAND_SPINS {
-                self.fail(Broken::CommandsFull);
-                return;
-            }
+        if iommu::command(&mut Through(&mut self.cpu), &unit, command).is_err() {
+            self.fail(Broken::CommandsFull);
         }
-        let at = unit.commands.wrapping_add(tail);
-        let [first, second] = command;
-        self.cpu.store_word(at, first);
-        self.cpu.store_word(at.wrapping_add(8), second);
-        self.cpu
-            .store_word(register(amdvi::register::COMMAND_TAIL), next);
     }
 }
 
@@ -693,6 +660,12 @@ mod tests {
         fn store_word(&mut self, at: u64, word: u64) {
             self.did.push(Did::Store(at, word));
             self.words.insert(at, word);
+        }
+        fn load_register(&self, unit: u64, offset: u64) -> u64 {
+            self.load_word(unit + offset)
+        }
+        fn store_register(&mut self, unit: u64, offset: u64, word: u64) {
+            self.store_word(unit + offset, word);
         }
     }
 

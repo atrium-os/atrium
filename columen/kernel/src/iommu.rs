@@ -1,0 +1,167 @@
+//! The IOMMUs at boot (hardware layer design §5e, H5-1): on the boot
+//! core, before any other processor is started and before the first
+//! cell is built, every unit the firmware names is switched on with
+//! every device blocked, or the boot stops.
+//!
+//! The order is the point, and is what the tests of this file's one
+//! function hold:
+//!
+//! 1. no function may start a transfer (the loader took that from
+//!    each; here it is looked at, and nothing is written);
+//! 2. a unit the firmware left on is switched off, each of them,
+//!    before any is given a table: only now, when no function can
+//!    use the time it is off;
+//! 3. each unit gets its table with every entry blocked, its
+//!    registers, and is read back; the first command of all is a
+//!    wait, with a bound;
+//! 4. every function that is there is behind a unit, and no unit is
+//!    there that the firmware's table left out;
+//! 5. the functions are put into groups, which switches on what
+//!    keeps them apart where a port can.
+
+use columen_hal::acpi::{self, ConfigSpaces, Iommus, MAX_IOMMUS};
+use columen_hal::amdvi;
+use columen_hal::devices::{Raw, Reach};
+use columen_hal::iommu::{self, Io, Unit};
+use columen_hal::paging::PAGE;
+use columen_hal::pci;
+use columen_hal::ram::Words;
+
+/// The memory one unit is given: its device table, a page of
+/// commands, and a page for the word it answers in.
+pub const UNIT_MEMORY: u64 = amdvi::TABLE_BYTES + 2 * PAGE;
+
+/// How often the answer to the first wait is looked for. A unit
+/// answers within microseconds; this is a tenth of a second or more.
+pub const WAIT_LOOKS: u32 = 1 << 22;
+
+/// Why the machine's IOMMUs cannot be used. Each stops the boot.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Why {
+    /// The firmware names units and no configuration space: nothing
+    /// can be said of the functions behind them.
+    NoConfigSpace,
+    /// This function may still start transfers: its segment and
+    /// number.
+    Loud(u16, u16),
+    /// The unit with its registers here refused.
+    Unit(u64, iommu::Refused),
+    /// A function no unit stands before, or a unit the firmware's
+    /// table left out.
+    Coverage(acpi::Error),
+    /// The kernel tried this many writes there is no way for: a
+    /// fault of its own.
+    Writes(u32),
+}
+
+/// What was started.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Started {
+    units: [Option<Unit>; MAX_IOMMUS],
+    count: usize,
+    /// How many of them the firmware had left on.
+    pub were_on: u32,
+    /// The most looks any unit's first answer took.
+    pub looks: u32,
+    /// Functions that are there, the units' own not counted.
+    pub functions: u32,
+    /// How many groups they are in.
+    pub groups: usize,
+}
+
+impl Started {
+    /// The units, as the machine drives them from now on.
+    pub fn units(&self) -> impl Iterator<Item = Unit> + '_ {
+        self.units.iter().take(self.count).flatten().copied()
+    }
+}
+
+/// Memory by word and the registers by their one way, as a unit is
+/// driven through both.
+struct Both<'a, W, R>(&'a mut W, &'a mut Reach<R>);
+
+impl<W: Words, R: Raw> Io for Both<'_, W, R> {
+    fn load(&self, at: u64) -> u64 {
+        self.0.load(at)
+    }
+    fn store(&mut self, at: u64, word: u64) {
+        self.0.store(at, word);
+    }
+    fn register(&self, unit: u64, offset: u64) -> Option<u64> {
+        self.1.register(unit, offset)
+    }
+    fn set_register(&mut self, unit: u64, offset: u64, word: u64) -> bool {
+        self.1.set_register(unit, offset, word)
+    }
+}
+
+/// Start every unit of `iommus`. `memory` is [`UNIT_MEMORY`] bytes
+/// for each of them, in whole pages nobody else has or will have,
+/// reached through `words`.
+///
+/// # Errors
+/// [`Why`]. Whatever was switched on by then stays on, with every
+/// device blocked: the caller stops the machine.
+pub fn start<W: Words, R: Raw>(
+    words: &mut W,
+    reach: &mut Reach<R>,
+    spaces: Option<&ConfigSpaces>,
+    iommus: &Iommus,
+    memory: u64,
+) -> Result<Started, Why> {
+    let spaces = spaces.ok_or(Why::NoConfigSpace)?;
+    // 1. Looked at before any unit is touched: from the moment a
+    // unit that was on goes off until it is on again, this is all
+    // that holds a device back.
+    let functions =
+        pci::all_quiet(reach, spaces, iommus).map_err(|(segment, n)| Why::Loud(segment, n))?;
+    let mut io = Both(words, reach);
+    // 2.
+    let mut were_on = 0u32;
+    for unit in iommus.units() {
+        if iommu::off(&mut io, unit.base).map_err(|e| Why::Unit(unit.base, e))? {
+            were_on = were_on.saturating_add(1);
+        }
+    }
+    // 3.
+    let mut units = [None; MAX_IOMMUS];
+    let mut count = 0usize;
+    let mut looks = 0u32;
+    let mut at = memory;
+    for (found, place) in iommus.units().iter().zip(units.iter_mut()) {
+        let refused = |e| Why::Unit(found.base, e);
+        let commands = at.wrapping_add(amdvi::TABLE_BYTES);
+        let unit = Unit {
+            registers: found.base,
+            table: at,
+            commands,
+            answer: commands.wrapping_add(PAGE),
+        };
+        iommu::start(&mut io, &unit).map_err(refused)?;
+        // A unit that does not answer this would hang every later
+        // wait.
+        looks = looks.max(iommu::wait(&mut io, &unit, 1, WAIT_LOOKS).map_err(refused)?);
+        // The answer word begins at nought again: the numbers of
+        // waits are the kernel's from here on, and it has asked for
+        // none.
+        io.store(unit.answer, 0);
+        *place = Some(unit);
+        count = count.saturating_add(1);
+        at = at.wrapping_add(UNIT_MEMORY);
+    }
+    // 4.
+    acpi::every_function_is_behind_an_iommu(&*io.1, spaces, iommus).map_err(Why::Coverage)?;
+    // 5.
+    let groups = pci::groups(io.1, spaces, iommus).groups();
+    match io.1.refused() {
+        0 => Ok(Started {
+            units,
+            count,
+            were_on,
+            looks,
+            functions,
+            groups,
+        }),
+        writes => Err(Why::Writes(writes)),
+    }
+}

@@ -18,6 +18,7 @@ use columen_core::{
 };
 use columen_hal::acpi::{self, ConfigSpaces, Iommus, Processors, Root};
 use columen_hal::apic;
+use columen_hal::devices;
 use columen_hal::extended::{self, Extended};
 use columen_hal::features::{self, control};
 use columen_hal::handover::{self, Handover};
@@ -32,6 +33,7 @@ use core::fmt::Write;
 pub mod call;
 pub mod first;
 pub mod given;
+pub mod iommu;
 pub mod others;
 pub mod own;
 pub mod trap;
@@ -41,6 +43,20 @@ pub mod window;
 pub trait Platform: Extended {
     /// Physical memory by word.
     type Words: Words + Clone;
+    /// The registers of devices, through the kernel's device region.
+    type Raw: devices::Raw;
+    /// The way to them. Called once, after the boot has mapped the
+    /// device region and looked at it, and never if nothing is
+    /// mapped there.
+    fn devices(&mut self) -> Self::Raw;
+    /// Whether this build runs on a machine without an IOMMU, where
+    /// every device that may start transfers writes where it likes:
+    /// an emulator's, and said with every boot. The kernel proper is
+    /// never built so. A machine that has one gets it started
+    /// whatever this says.
+    fn without_iommu(&self) -> bool {
+        false
+    }
     /// Physical memory, below the bound the loader mapped.
     fn words(&self) -> Self::Words;
     /// How many bytes of physical memory can be reached.
@@ -176,6 +192,10 @@ pub enum Stopped {
     /// The processor does not say how many bits an address of
     /// memory has, or says what cannot be.
     Width,
+    /// The firmware names no IOMMU.
+    NoIommu,
+    /// The IOMMUs could not be used.
+    Iommu(iommu::Why),
 }
 
 /// What a boot that reached its end made.
@@ -232,6 +252,9 @@ pub struct Told {
 /// The numbers of a boot.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Facts {
+    /// The IOMMUs that were started, with every device blocked; none
+    /// on a machine a build for an emulator runs on without one.
+    pub started: Option<iommu::Started>,
     /// Bytes of free memory in the firmware's map.
     pub free: u64,
     /// Bytes the kernel took for its own objects.
@@ -674,6 +697,7 @@ pub fn boot<P: Platform>(
         bytes: PAGE,
     }; MOST_OWNED];
     let mut owned_count = 1usize;
+    let driven = devices::Driven::of(config.as_ref(), iommus.as_ref());
     let mut reached = [(0u64, 0u64); MOST_OWNED];
     let mut reached_count = 0usize;
     {
@@ -692,20 +716,13 @@ pub fn boot<P: Platform>(
         // Of these the kernel reaches two kinds through its device
         // region (design point H5-15): the units it drives at every
         // unmap, and configuration space, which it reads again
-        // whenever a device is given out.
-        let mut reach = |base: u64, bytes: u64| -> Result<(), Stopped> {
+        // whenever a device is given out. One list says which, and
+        // is what is mapped there and what an access is held to.
+        for (base, bytes) in driven.ranges() {
             let place = reached.get_mut(reached_count).ok_or(Stopped::NoMemory)?;
             *place = (base, bytes);
             reached_count = reached_count.saturating_add(1);
-            own(base, bytes)
-        };
-        for unit in iommus.iter().flat_map(|i| i.units()) {
-            reach(unit.base, IOMMU_REGISTERS)?;
-        }
-        for space in config.iter().flat_map(|c| c.ranges()) {
-            let first = u64::from(space.first_bus) << 20;
-            let buses = u64::from(space.last_bus.saturating_sub(space.first_bus)).saturating_add(1);
-            reach(space.base.saturating_add(first), buses << 20)?;
+            own(base, bytes)?;
         }
     }
     let reached = reached.get(..reached_count).ok_or(Stopped::NoMemory)?;
@@ -855,20 +872,11 @@ pub fn boot<P: Platform>(
     // is the kernel's own, never run, and nothing else changed.
     // The whole half, not what was added alone: a builder that
     // wrote outside its own entries is found too.
-    let driven = |base: u64, bytes: u64| {
-        reached.iter().any(|(from, long)| {
-            base >= *from
-                && base
-                    .checked_add(bytes)
-                    .zip(from.checked_add(*long))
-                    .is_some_and(|(end, last)| end <= last)
-        })
-    };
     let again = paging::check_half_with(
         &Loaded(words.clone(), &mapped),
         h.root_table,
         |base, bytes| mapped.holds(base, bytes),
-        driven,
+        |base, bytes| driven.holds(base, bytes),
     );
     if again.map(|half| (half.own, half.devices)).ok() != Some((made.pages, made.devices)) {
         say!("columen: STOP the kernel's own pages are not as they were made");
@@ -928,6 +936,49 @@ pub fn boot<P: Platform>(
             say!("columen: no other processor is started: no free page below 1 MiB, or no room below 4 GiB for a table");
         }
     }
+
+    // 6b. The IOMMUs, on this processor alone and before anything
+    // is handed out: every device blocked, or no boot.
+    let started = match iommus.as_ref().filter(|i| !i.units().is_empty()) {
+        Some(found) => {
+            let units = u64::try_from(found.units().len()).map_err(|_| Stopped::NoMemory)?;
+            let bytes = units.saturating_mul(iommu::UNIT_MEMORY);
+            let Some(memory) = free.take(bytes, PAGE) else {
+                say!("columen: STOP not enough free memory for the IOMMUs' tables");
+                return Err(Stopped::NoMemory);
+            };
+            note(memory, bytes / PAGE, Why::Iommu);
+            let mut reach = devices::Reach::new(p.devices(), driven);
+            let mut through = words.clone();
+            match iommu::start(&mut through, &mut reach, config.as_ref(), found, memory) {
+                Ok(started) => {
+                    say!(
+                        "columen: {units} iommus on, every device blocked; {} were on and went off first; answered at look {}",
+                        started.were_on,
+                        started.looks
+                    );
+                    say!(
+                        "columen: {} functions behind them, none may start transfers, in {} groups",
+                        started.functions,
+                        started.groups
+                    );
+                    Some(started)
+                }
+                Err(why) => {
+                    say!("columen: STOP the IOMMUs cannot be used: {why:x?}");
+                    return Err(Stopped::Iommu(why));
+                }
+            }
+        }
+        None if p.without_iommu() => {
+            say!("columen: NO IOMMU: a device that may start transfers writes where it likes");
+            None
+        }
+        None => {
+            say!("columen: STOP the firmware names no IOMMU");
+            return Err(Stopped::NoIommu);
+        }
+    };
 
     // 7. The kernel proper's memory, taken once.
     let reach = free.clone();
@@ -1103,7 +1154,7 @@ pub fn boot<P: Platform>(
         &Loaded(words.clone(), &mapped),
         template.raw(),
         |base, bytes| mapped.holds(base, bytes),
-        driven,
+        |base, bytes| driven.holds(base, bytes),
     );
     if copied.map(|half| (half.own, half.devices)).ok() != Some((made.pages, made.devices)) {
         say!("columen: STOP the kernel's half that every address space gets is not as it was made");
@@ -1213,6 +1264,7 @@ pub fn boot<P: Platform>(
         core: u32::from(boot_core),
         shared: room.shared,
         locals: room.locals,
+        started,
         start,
         segments: room.segments,
         stacks: room.stacks,
@@ -1224,7 +1276,7 @@ pub fn boot<P: Platform>(
         handed >> 20,
         lost >> 10
     );
-    say!("columen: NOT YET: IOMMU on and every device blocked (H5), calls and the root task (H3), other cores (H4)");
+    say!("columen: NOT YET: a device given to a driver (H5), interrupts from devices, a timer");
     say!("columen: boot ok");
     Ok(Booted {
         kernel,

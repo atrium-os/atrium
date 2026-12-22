@@ -996,6 +996,15 @@ pub(crate) mod tests {
         }
     }
 
+    /// The same, with its registers at `base`.
+    pub(crate) fn iommus_with_unit_at(base: u64, segment: u16, function: u16) -> Iommus {
+        let mut all = iommus_with_unit(segment, function);
+        if let Some(first) = all.units.first_mut() {
+            first.base = base;
+        }
+        all
+    }
+
     /// The same, with a range of functions that speak under another
     /// function's number.
     pub(crate) fn iommus_with_alias(
