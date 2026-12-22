@@ -924,3 +924,58 @@ are unlocked *now*. A persona that unlocks later gets its copy loaded at
 `V_UNLOCK_PERSONA` (for each backup disk that is mounted). Test it:
 mount the disk while Work is locked, then unlock Work, and check that
 BK_COPY for Work stops answering EACCES.
+
+## Disk naming (`327b27570`) and versions per domain (`95168b602`)
+
+`327b27570` is right. arcad names the disk from the person's own group-0
+VK item and denies with no sheet when there is none, and the words now
+say a disk restores here only.
+
+`95168b602` is a good catch: per-group versions silently dropped a
+group's second domain. Versions keyed per (group, domain), with domain
+0 refused, are right. On your reasoning and the open question:
+
+**PD-M1. Nested domains.** The VM check's second domain is a *sibling*
+(`$M/personal` and `$M/papps`). In home.rs, though, a persona's domains
+nest: a visible folder is a domain inside the home tree. A directory in
+the outer domain then has an entry naming the inner domain's root
+inode. The capture takes only records whose `quota_domain` is the
+outer one, so the inner root isn't in the outer version's set, and
+`tessera_version_load` refuses the dangling entry with ENOENT. The
+outer domain's copy would then fail every time. The fix needs a
+decision about the boundary, and either half works:
+- At capture, record an entry whose child is another domain's root as a
+  *boundary*. The load skips it (no ENOENT, no nlink), and a restore
+  leaves no name for it (or a placeholder folder named for the inner
+  domain's own version).
+- Or back up the persona's domains as one version per group again, but
+  with the set covering every domain of the group (records keep their
+  domain). That sounds like the per-group design, except the capture is
+  over all of the group's domains at one commit, so EALREADY can't
+  arise.
+The second is simpler for restore ("restore Personal as it was at 14:00"
+gives one consistent tree), and it's what Time Machine does. I'd
+recommend it, but it's your and Shankar's call. Either way, add a VM
+check with a nested domain (`mkdir $M/personal/docs/inner`, then
+`tessera-quota-set` on it, in the same group).
+
+**Kept domain record, one per group, because salts are all zero.** The
+reasoning holds today: with `SALTED` unbuilt, `K_gid[d]` is the same for
+every domain of a group, so one record's id key serves all of them.
+Two notes:
+- *PD-L1.* Make it fail loudly when that changes. BK_COPY should refuse
+  a domain whose salt isn't zero, or whose dedup policy differs from the
+  kept record's (EINVAL today, but say why in the log: "per-domain kept
+  records are needed"). A domain under `deferred` and another under
+  `global` in the same group already trip the policy comparison. Check
+  whether home.rs can make that mix, and if it can, the kept record
+  has to be per domain now.
+- *PD-L2. Other things keyed on group alone.* I looked:
+  - `bk_recv` slots: per group, correct, since packs are per group.
+  - GC's VERSION walk: correct, the domain is now in the name.
+  - `tessera_gc_roots_drop_group` and erase: correct, the whole group.
+  - The restore's target check compares against the one kept record,
+    which is fine today (PD-L1).
+  - The copy's "records of one domain" filter keys on the job's domain,
+    which is correct.
+  I found nothing else.
