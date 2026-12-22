@@ -1082,7 +1082,27 @@ reads a group's way again (H5-14).
 - Started processors share the region: it is in the kernel's half, which a
   started processor's table copies entry for entry.
 
-Questions for the review: (1) keep configuration space mapped for good, or map
+**The review of H5-15 (2026-12-22, no High): what it changes.**
+
+- *Order* (C-H5-2, Medium): the kernel's half is copied into every top table
+  when an address space is adopted and never brought up to date (C-H-1). So
+  the device region's top-table entries are made in the boot step that makes
+  the kernel's own region: before the template of the half is taken, before
+  any top table is adopted and before any other processor is started. The
+  look refuses a template without them. Planted fault: the region built after
+  the template is copied, and the look must fail.
+- *Mapped for good* (question 1): yes. Mapping on demand would change the
+  kernel's half at run time and need every core to forget a global entry.
+- *Pages of 2 MiB* (question 2) only where the whole 2 MiB lies inside one
+  owned range, 4 KiB at the edges (C-H5-3, Low: configuration space is 1 MiB
+  a bus, and a range that begins at an odd bus or ends off 2 MiB would
+  otherwise cover a neighbour). Host test with an MCFG that begins at bus 1.
+  `pci::Config` for the machine refuses an IOMMU's own function to every
+  caller but the IOMMU's own code.
+- *The look* (question 3): the whole half again, with the device region's
+  rules added: it also finds a builder that wrote outside its own entries.
+
+Questions that were asked: (1) keep configuration space mapped for good, or map
 a group's functions only while `Attach` looks; (2) pages of 2 MiB for
 configuration space, or 4 KiB throughout at up to 129 tables a segment, so
 that the IOMMU's own function can be left out of the kernel's mapping too;

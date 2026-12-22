@@ -3507,6 +3507,16 @@ Review of 2de36fe (no High). Asked for and built:
   mark on a piece that continues a longer line; `Attach` refuses a
   group with a root-bus function that has the ATS capability until
   the specification is read (in the note, H5-14).
+- **C-H4-18 item 6, done:** a test of its own names where the area
+  of extended registers lies and that only such an address reaches
+  the processor (`the_area_of_extended_registers_is_placed_as_the_
+  processor_needs`). A piece that goes on with a longer line begins
+  with `+`. Still owed: the check that every fixed line fits.
+- **The review of H5-15 (no High):** C-H5-2 (Medium, open until
+  built): the device region's top-table entries before the template
+  of the kernel's half is taken; C-H5-3 (Low, open until built):
+  pages of 2 MiB only wholly inside one owned range. Both are in the
+  note with their tests.
 - **C-H5-1 (Low, mine, open):** `pci::groups` takes a bus that no
   bridge leads to for a root bus (it cannot tell several host
   bridges from a bridge whose bus numbers are broken without the

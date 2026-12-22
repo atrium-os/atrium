@@ -757,6 +757,32 @@ mod tests {
     /// An area the processor refuses is the one fault the kernel
     /// goes on from: the first state is loaded in its place and the
     /// thread is named, once, for whoever stops it.
+    /// The processor saves and loads extended registers only at an
+    /// address that is a multiple of 64, and faults on any other; the
+    /// translator in the cloud does not (review list C-H4-18, 6).
+    /// The area is where the thread's body puts it, a thread's body
+    /// begins on a page, and an area that is not so placed is never
+    /// handed to the processor.
+    #[test]
+    fn the_area_of_extended_registers_is_placed_as_the_processor_needs() {
+        const _: () = assert!(THREAD_EXTENDED.is_multiple_of(64));
+        let (k, thread) = kernel();
+        let body = thread.body(k.mem()).unwrap().raw();
+        assert_eq!(body % 4096, 0);
+        let area = Machine::<Recorder>::area(k.mem(), thread).unwrap();
+        assert_eq!(area, body + THREAD_EXTENDED);
+        assert_eq!(area % 64, 0);
+        let mut m = machine(0, &[]);
+        m.unload_registers(k.mem(), 0, Some(thread));
+        m.load_registers(k.mem(), 0, thread);
+        for did in took(&mut m) {
+            let (Did::Save(at, _) | Did::Restore(at, _)) = did else {
+                continue;
+            };
+            assert_eq!(at % 64, 0, "{did:?}");
+        }
+    }
+
     #[test]
     fn registers_are_loaded_from_the_thread_or_the_first_state_and_a_refusal_is_recovered() {
         let (k, thread) = kernel();

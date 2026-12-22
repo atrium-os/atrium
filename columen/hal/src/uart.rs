@@ -53,6 +53,9 @@ pub struct Serial<P: Ports> {
 /// longer line goes out in pieces of this length.
 pub const LINE: usize = 160;
 
+/// The first byte of a piece that goes on with a line begun before.
+pub const CONTINUES: u8 = b'+';
+
 /// How often a core looks for the line's turn before it writes all
 /// the same: a line that falls into another is better than a core
 /// that hangs because one died with the turn.
@@ -260,7 +263,11 @@ impl<P: Ports> fmt::Write for Serial<P> {
                 continue;
             }
             // Kept: room is made first for a line feed's two bytes.
-            if self.used.saturating_add(2) > LINE {
+            // A line longer than is kept goes on in a piece that
+            // says so with its first byte, so that two long lines
+            // that take turns by the piece can be told apart.
+            let goes_on = self.used.saturating_add(2) > LINE;
+            if goes_on {
                 self.send();
             }
             let mut keep = |byte: u8| {
@@ -269,6 +276,9 @@ impl<P: Ports> fmt::Write for Serial<P> {
                     self.used = self.used.saturating_add(1);
                 }
             };
+            if goes_on {
+                keep(CONTINUES);
+            }
             if b == b'\n' {
                 keep(b'\r');
             }
@@ -462,7 +472,13 @@ mod tests {
         s.write_str(&long).unwrap();
         assert!(s.ports.written.len() >= 400 - LINE && s.ports.written.len() < 400);
         s.write_str("\n").unwrap();
-        assert_eq!(text(&mut s), std::format!("{long}\r\n"));
+        // Each piece after the first begins with the mark; without
+        // the marks it is the line.
+        let sent = text(&mut s);
+        let pieces: Vec<&str> = sent.split('+').collect();
+        assert_eq!(pieces.len(), 3);
+        assert!(pieces.iter().all(|p| p.len() <= LINE));
+        assert_eq!(pieces.concat(), std::format!("{long}\r\n"));
         // Begun, and the port is asked for.
         s.ports.written.clear();
         s.write_str("half").unwrap();
