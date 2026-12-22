@@ -732,6 +732,25 @@ typedef struct {
 
 static int wkind(const tessera_ss_walk_t *, const uint8_t *, uint16_t);
 
+static void
+wnote(const tessera_ss_walk_t *w, const char *step, const uint8_t *id,
+    const tessera_inode_record_t *r, int kind, uint32_t may)
+{
+	tessera_ss_walk_note_t *n = w->note;
+
+	if (n == NULL)
+		return;
+	n->step = step;
+	if (id != NULL)
+		memmove(n->id, id, 32);
+	else
+		memset(n->id, 0, 32);
+	n->ino = r != NULL ? r->inode_no : 0;
+	n->mode = r != NULL ? r->mode : 0;
+	n->kind = kind;
+	n->may = may;
+}
+
 static int
 wpush(const tessera_ss_walk_t *w, wstack_t *st, const uint8_t *id,
     uint16_t kind)
@@ -790,8 +809,10 @@ wopen(const tessera_ss_walk_t *w, const uint8_t *id, uint8_t **pt,
 	int err;
 
 	*pt = NULL;
+	wnote(w, "fetch", id, NULL, -1, 0);
 	if ((err = w->fetch(w->ctx, id, &sealed, &slen)) != TESSERA_OK)
 		return (err);
+	wnote(w, "open", id, NULL, -1, 0);
 	if (sealed == NULL || slen < TESSERA_SEAL_OVERHEAD ||
 	    slen - TESSERA_SEAL_OVERHEAD > TESSERA_SS_MAX_PLAIN)
 		return (TESSERA_EINVAL);
@@ -825,8 +846,13 @@ wmanifest(const tessera_ss_walk_t *w, wstack_t *st, const uint8_t *pt,
 	uint32_t n;
 	int err = TESSERA_OK;
 
-	if (p == NULL)
+	if (p == NULL) {
+		wnote(w, "manifest does not parse", w->note != NULL ?
+		    w->note->id : NULL, NULL, -1, may);
 		return (TESSERA_ECORRUPT);
+	}
+	wnote(w, "manifest", w->note != NULL ? w->note->id : NULL, NULL,
+	    (int)tessera_manifest_parser_kind(p), may);
 	if (tessera_manifest_parser_kind(p) >= 16 ||
 	    (may & K(tessera_manifest_parser_kind(p))) == 0) {
 		tessera_manifest_parser_free(p);
@@ -922,6 +948,7 @@ wrecord(const tessera_ss_walk_t *w, wstack_t *st,
 	case 0120000u: may = W_LINK; break;
 	default:       may = 0;      break;
 	}
+	wnote(w, "record", r->manifest_hash, r, -1, may);
 	if (may == 0 && !tessera_ct_eq(r->manifest_hash, ZERO32, 32))
 		return (TESSERA_ECORRUPT);
 	if (may != 0) {
@@ -995,6 +1022,7 @@ tessera_ss_walk(const tessera_ss_walk_t *w, const tessera_hash_t target,
 		st.seen++;
 		if ((err = wopen(w, e[i].chunk, &pt, &len)) != TESSERA_OK)
 			goto out;
+		wnote(w, "inode chunk", e[i].chunk, NULL, -1, 0);
 		err = tessera_inode_chunk_decode(pt, len, e[i].range, recs,
 		    TESSERA_INODE_CHUNK_MAX, &k);
 		wclose(pt, len);
@@ -1016,6 +1044,7 @@ tessera_ss_walk(const tessera_ss_walk_t *w, const tessera_hash_t target,
 				goto out;
 		}
 		/* Drain what this chunk named before the next. */
+		wnote(w, "drain", NULL, NULL, -1, 0);
 		while (st.n > 0) {
 			wnode_t nd = st.v[--st.n];
 			if ((err = wopen(w, nd.id, &pt, &len)) != TESSERA_OK)

@@ -182,6 +182,18 @@ typedef int (*tessera_ss_visit_fn)(void *ctx, const tessera_hash_t id);
 typedef int (*tessera_ss_inode_fn)(void *ctx,
         const tessera_inode_record_t *rec);
 
+/* Where a walk stopped, for the caller's log: the step, the blob or
+ * record it was on, and for a manifest its kind and the kinds the
+ * reference to it may name. */
+typedef struct {
+	const char     *step;
+	tessera_hash_t  id;
+	uint32_t        ino;
+	uint32_t        mode;
+	int             kind;       /* -1 when not a manifest */
+	uint32_t        may;
+} tessera_ss_walk_note_t;
+
 typedef struct {
 	const tessera_group_keys_t   *g;
 	const tessera_quota_domain_t *d;
@@ -191,6 +203,7 @@ typedef struct {
 	tessera_ss_inode_fn  inode;
 	void                *ctx;
 	uint32_t             max_nodes;   /* refuse a closure with more ids; 0 is refused */
+	tessera_ss_walk_note_t *note;     /* may be NULL; where it stopped */
 } tessera_ss_walk_t;
 
 /* Walk the closure of the version whose inode set is `target`: the set,

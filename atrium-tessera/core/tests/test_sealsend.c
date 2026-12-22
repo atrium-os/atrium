@@ -763,11 +763,13 @@ tree(tree_t *t, uint32_t suite, uint8_t tag)
 	t->blobs = w->src.n;
 }
 
+static tessera_ss_walk_note_t *walk_note;
+
 static int
 walk(tree_t *t, walkctx_t *c, uint32_t max)
 {
 	tessera_ss_walk_t wk = { &t->w.g, &t->w.d, ALG, wk_fetch, wk_visit,
-	    wk_inode, c, max };
+	    wk_inode, c, max, walk_note };
 	uint64_t gen = 0;
 	int err;
 
@@ -910,8 +912,19 @@ test_walk_refusals(uint32_t suite)
 			CHECK(tessera_inode_set_encode(9, 2, e, 1, sb, sizeof(sb),
 			    &n) == TESSERA_OK);
 			put(&a.w.src, &a.w.g, &a.w.d, sb, n, a.set);
+			tessera_ss_walk_note_t nt;
 			memset(&c, 0, sizeof(c));
+			memset(&nt, 0, sizeof(nt));
+			walk_note = &nt;
 			CHECK(walk(&a, &c, 0) == TESSERA_ECORRUPT);
+			walk_note = NULL;
+			/* The note names the manifest, its kind and the
+			 * kinds a directory may name. */
+			CHECK(nt.step != NULL && strcmp(nt.step, "manifest") == 0);
+			CHECK(nt.kind == TESSERA_MFT_GC_ROOT_LIST);
+			CHECK(memcmp(nt.id, gc, 32) == 0);
+			CHECK(nt.may != 0 &&
+			    (nt.may & (1u << TESSERA_MFT_GC_ROOT_LIST)) == 0);
 			store_free(&c.seen);
 		}
 	}

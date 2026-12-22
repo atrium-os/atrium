@@ -39360,10 +39360,33 @@ tessera_bk_begin(struct tessera_bk_job *j)
 	return (rc);
 }
 
+/* A failed walk or load, loud: where the core stopped, and the records
+ * captured (number, type bits, flags, size, manifest's first bytes). */
+static void
+tessera_bk_walk_failed(struct tessera_bk_job *j, const char *what, int rc,
+    const tessera_ss_walk_note_t *n)
+{
+	printf("tessera_fs: backup copy of group %ju: %s failed (core %d, "
+	    "errno %d) at %s %02x%02x%02x%02x%02x%02x%02x%02x.. ino %u mode "
+	    "%o kind %d may %#x\n", (uintmax_t)j->group, what, rc, j->why,
+	    n->step != NULL ? n->step : "start", n->id[0], n->id[1], n->id[2],
+	    n->id[3], n->id[4], n->id[5], n->id[6], n->id[7], n->ino, n->mode,
+	    n->kind, n->may);
+	for (uint32_t i = 0; i < j->nall && i < 32; i++)
+		printf("tessera_fs: backup record ino %u mode %o flags %#x "
+		    "size %ju nlink %u mft %02x%02x%02x%02x xattr %02x%02x\n",
+		    j->all[i].inode_no, j->all[i].mode, j->all[i].flags,
+		    (uintmax_t)j->all[i].size, j->all[i].nlink,
+		    j->all[i].manifest_hash[0], j->all[i].manifest_hash[1],
+		    j->all[i].manifest_hash[2], j->all[i].manifest_hash[3],
+		    j->all[i].xattr_hash[0], j->all[i].xattr_hash[1]);
+}
+
 /* Steps 2-4. */
 static int
 tessera_bk_run(struct tessera_bk_job *j)
 {
+	tessera_ss_walk_note_t note;
 	tessera_ss_walk_t w;
 	struct tessera_bk_dctx x;
 	tessera_version_t v;
@@ -39395,11 +39418,13 @@ tessera_bk_run(struct tessera_bk_job *j)
 		j->nextch = 0;
 		j->have_unit = 0;
 		j->why = 0;
+		memset(&note, 0, sizeof(note));
+		w.note = &note;
 		rc = tessera_ss_walk(&w, j->set, NULL);
+		w.note = NULL;
 		if (rc != TESSERA_OK) {
-			printf("tessera_fs: backup copy of group %ju: the walk "
-			    "over the source failed (core %d, errno %d)\n",
-			    (uintmax_t)j->group, rc, j->why);
+			tessera_bk_walk_failed(j, "the walk over the source",
+			    rc, &note);
 			return (j->why != 0 ? j->why : tessera_bk_errno(rc));
 		}
 		if ((rc = tessera_bk_pack_write(j)) != 0 ||
@@ -39416,7 +39441,10 @@ tessera_bk_run(struct tessera_bk_job *j)
 		w.ctx = &x;
 		memset(&v, 0, sizeof(v));
 		j->why = 0;
+		memset(&note, 0, sizeof(note));
+		w.note = &note;
 		rc = tessera_version_load(&w, j->set, &v);
+		w.note = NULL;
 		tessera_version_free(&v);
 		tessera_bk_seen_free(&x.seen);
 		if (x.unit != NULL)
@@ -39438,9 +39466,8 @@ tessera_bk_run(struct tessera_bk_job *j)
 			continue;
 		}
 		if (rc != TESSERA_OK) {
-			printf("tessera_fs: backup copy of group %ju: the load "
-			    "from the disk failed (core %d, errno %d)\n",
-			    (uintmax_t)j->group, rc, j->why);
+			tessera_bk_walk_failed(j, "the load from the disk", rc,
+			    &note);
 			return (j->why != 0 ? j->why : tessera_bk_errno(rc));
 		}
 		break;
