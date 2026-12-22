@@ -157,6 +157,10 @@ numbered! {
         /// One page of translation tables for an address space or a DMA
         /// domain. Never mappable as memory.
         PageTable = 12, "PageTable";
+        /// One group of device functions the machine cannot tell
+        /// apart, to put a DMA domain in front of. Made only by
+        /// `IommuControl.IssueDevice`.
+        Device = 13, "Device";
         /// Control object: one CPU's power controls.
         Core = 32, "Core";
         /// Control object: sleep entry and wake sources.
@@ -171,9 +175,6 @@ numbered! {
         IrqControl = 37, "IrqControl";
         /// Control object: the right to hand out processor time.
         SchedControl = 38, "SchedControl";
-        /// Control object: one group of device functions that cannot
-        /// be told apart, to attach to a DMA domain.
-        Device = 39, "Device";
     }
 }
 
@@ -353,6 +354,8 @@ numbered! {
 
         /// Make a DMA domain from untyped memory.
         IommuControlMakeDomain = 0x2400, "MakeDomain";
+        /// Make the Device object of one group of device functions.
+        IommuControlIssueDevice = 0x2401, "IssueDevice";
 
         /// Make a handler for one interrupt line or vector.
         IrqControlIssueHandler = 0x2500, "IssueHandler";
@@ -420,7 +423,9 @@ impl Method {
             | Method::UpdateConfirm
             | Method::UpdateAbandon => ObjectType::Update,
             Method::ExecGrantBind | Method::ExecGrantEndorse => ObjectType::ExecGrant,
-            Method::IommuControlMakeDomain => ObjectType::IommuControl,
+            Method::IommuControlMakeDomain | Method::IommuControlIssueDevice => {
+                ObjectType::IommuControl
+            }
             Method::IrqControlIssueHandler => ObjectType::IrqControl,
             Method::SchedControlConfigure => ObjectType::SchedControl,
         }

@@ -97,7 +97,7 @@ fn a_method_number_holds_its_object_type() {
 #[test]
 fn object_types_split_into_made_and_control() {
     let control: Vec<_> = ObjectType::ALL.iter().filter(|t| t.is_control()).collect();
-    assert_eq!(control.len(), 8);
+    assert_eq!(control.len(), 7);
     assert_eq!(ObjectType::ALL.len(), 20);
     // Nothing that stands for hardware or for authority is made from
     // memory alone (review findings C4-1, C14-1). The match has no
@@ -114,16 +114,15 @@ fn object_types_split_into_made_and_control() {
             | ObjectType::Reply
             | ObjectType::CNode
             | ObjectType::PageTable => true,
-            // An interrupt line, an IOMMU context.
-            ObjectType::IrqHandler | ObjectType::DmaDomain => false,
+            // An interrupt line, an IOMMU context, a group of devices.
+            ObjectType::IrqHandler | ObjectType::DmaDomain | ObjectType::Device => false,
             ObjectType::Core
             | ObjectType::Platform
             | ObjectType::Update
             | ObjectType::ExecGrant
             | ObjectType::IommuControl
             | ObjectType::IrqControl
-            | ObjectType::SchedControl
-            | ObjectType::Device => false,
+            | ObjectType::SchedControl => false,
         };
         assert_eq!(t.retypable(), memory_only, "{t:?}");
         assert!(!(t.is_control() && t.retypable()));
@@ -148,6 +147,7 @@ fn object_types_split_into_made_and_control() {
     for (made, maker) in [
         (ObjectType::DmaDomain, Method::IommuControlMakeDomain),
         (ObjectType::IrqHandler, Method::IrqControlIssueHandler),
+        (ObjectType::Device, Method::IommuControlIssueDevice),
     ] {
         assert!(!made.retypable() && !made.is_control());
         assert!(maker.object().is_control());

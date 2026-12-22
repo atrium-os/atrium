@@ -1110,6 +1110,52 @@ that the IOMMU's own function can be left out of the kernel's mapping too;
 (3) is one more look enough, or should the kernel's half be looked at again
 whole after the region is built.
 
+**H5-7 as built** (model, `columen-core`, lockstep; the hardware layer's part
+is not written yet). Three things differ from the note above, and each is for
+the review.
+
+- *A device is issued, not handed over at boot.* The note had the kernel make a
+  `Device` capability for each group at boot and put them in the root CNode. A
+  machine can have 256 groups and the root CNode is as large as the loader made
+  it, so the kernel now keeps only the memory for the headers
+  (`Boot.groups`: 64 bytes a group, zeroed at boot) and makes the object when
+  the holder of the IommuControl capability asks:
+  `IommuControl.IssueDevice(group, slot)`, the pattern of
+  `IrqControl.IssueHandler`. It needs the write right, refuses a number the
+  machine has no group for (`BadArgument`) and a group whose device exists
+  (`AlreadyMapped`), and takes none of the caller's memory. When the last
+  capability to a device is gone the object is gone and the group can be
+  issued again, attached to nothing. The authority is where it was: whoever
+  holds IommuControl could attach every device before, and can now. The boot
+  information has to list the groups by number (owed with the next step).
+- *An attachment is no entry in a record.* A call that changes which domain
+  stands in front of a group sets a bit for the group, kept beside the record
+  for the length of the call (`Kernel.changed`, 256 bits). When the record is
+  posted the kernel tells the hardware, for each such group, the domain the
+  group is attached to *then* (`Hardware::device_set(group, domain or none)`),
+  before anything of a domain is forgotten, and the record waits for the
+  IOMMU. So a call that destroys a domain with every group of the machine
+  attached still writes one entry (the domain), and no record's size depends
+  on the number of devices. `Attach` waits like `Detach`: the IOMMU may
+  remember that the device was blocked.
+- *A domain left with no device is forgotten whole, at once.* `Detach` of a
+  domain's last device (or that device's last capability) names the domain in
+  the record like a destroyed one, and `device_forget_domain` goes to the
+  units. That is what makes H5-6 safe: nothing is queued for a domain no group
+  is attached to, so nothing of it may be left in a unit when the last group
+  goes. The joined model checks both halves (`StaleDevice`,
+  `UnattachedEntry`).
+
+The header words: a Device keeps its domain's header and birth stamp, a DMA
+domain the number of devices attached; a domain's devices are found by one look
+at each group's header (no list). Tests: `model/tests/devices.rs`,
+`model/tests/joined_devices.rs` (every interleaving of seven steps with two
+cores, two devices and two domains), the lockstep run (devices are issued,
+attached and taken away in the random runs with one core and with three; the
+run counts calls that waited for the IOMMU both ways, a device refused for want
+of a group behind its domain and a device let through after the kernel had
+taken it away), and two cases by hand.
+
 **As built so far**:
 
 - The device region (H5-15 with its review), the first piece the boot uses:
@@ -2375,7 +2421,7 @@ kernel read only the three methods that have none.
   every method, in the methods' order). A row says what the call does with the slot
   of the capability it is made on and what each message word is: a slot with its
   reach, a slot or none, a list of slots to the end, a set of rights, or a number the
-  method judges. 23 of the 56 methods are laid out; the others say so and are
+  method judges. 26 of the 57 methods are laid out; the others say so and are
   answered `Unsupported`. `Reach` moved from the core to the ABI crate with the
   table.
 - **The kernel reads a call by it** (`columen-kernel` `call.rs`, `Message`): the

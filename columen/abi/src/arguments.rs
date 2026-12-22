@@ -251,10 +251,11 @@ pub const LAYOUTS: &[Layout] = &[
     not_yet(Method::IrqHandlerAck),
     not_yet(Method::IrqHandlerSetAffinity),
     not_yet(Method::IrqHandlerSetWake),
-    not_yet(Method::DmaDomainAttach),
+    // The device.
+    row(Method::DmaDomainAttach, Use, &[Slot(Use)]),
     not_yet(Method::DmaDomainMap),
     not_yet(Method::DmaDomainUnmap),
-    not_yet(Method::DmaDomainDetach),
+    row(Method::DmaDomainDetach, Use, &[Slot(Use)]),
     not_yet(Method::DmaDomainMapTable),
     row(Method::PageTableUnmap, Use, &[]),
     not_yet(Method::CoreSetOnline),
@@ -277,6 +278,8 @@ pub const LAYOUTS: &[Layout] = &[
         Use,
         &[Slot(Use), Slot(Place)],
     ),
+    // The number of the group; where the capability to its device goes.
+    row(Method::IommuControlIssueDevice, Use, &[Value, Slot(Place)]),
     not_yet(Method::IrqControlIssueHandler),
     // The SchedContext; whether it has time (1) or none (0).
     row(Method::SchedControlConfigure, Use, &[Slot(Use), Value]),

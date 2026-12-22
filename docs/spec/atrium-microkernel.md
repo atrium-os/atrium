@@ -101,7 +101,8 @@ later port.
 | **CNode** | a table of capability slots | the kernel's only naming structure. At most 2^14 slots (16,384), which is what one `Retype` can make and zero: 2 MiB of 128-byte capabilities. The first slot of every CNode is the kernel's own (§3.3; review finding C18-3). The first slot is the kernel's (the park slot, §3.3): index 0 names no slot, so a CNode of 2^n slots has 2^n - 1 for its holders. A larger name space is two levels of CNodes, which a slot address reaches in two lookups (§4.2). An index always fits half a word with room for the reserved value that means "none" |
 | **IRQHandler** | one interrupt line or MSI vector | bound to a notification. **Not made by `Retype`**: only `IrqControl.IssueHandler` makes one, from the caller's untyped memory. For a wired interrupt the caller names the line, and gets `AlreadyBound` if that line already has a handler. For a message-signalled interrupt the kernel picks a free vector and returns it; nobody names a vector. Tying the vector to one device function in the interrupt-remapping table needs the `Device` capability that `Attach` takes (finding C5-3: the object is there, the tying is not built). Otherwise any cell holding memory could make a handler for another driver's interrupt and take or starve it (review finding C14-1) |
 | **DMADomain** | an IOMMU context for one device function | maps only frames the holder has; made from untyped memory only with the `IommuControl` capability |
-| **Control objects** | `Core` (one CPU's power controls), `Platform` (sleep entry, wake sources), `Update` (replace the kernel), `ExecGrant` (the right to make memory executable, §3.5), `IommuControl` (the right to make DMA domains), `IrqControl` (the right to issue interrupt handlers), `SchedControl` (the right to hand out processor time), `Device` (one group of device functions the machine cannot tell apart; the kernel makes one for each group it finds at boot; `DMADomain.Attach` takes one, and a device attached to no domain is blocked: hardware layer design §5e, H5-7) | each a single-purpose capability. **The kernel makes these objects at boot and gives them to the root task; `Retype` never makes one**, or whoever held untyped memory would hold the authority (review finding C4-1) |
+| **Device** | one group of device functions the machine cannot tell apart behind the IOMMU | **Not made by `Retype`**: only `IommuControl.IssueDevice` makes one, by the group's number as the boot information lists the groups, and there is one for a group at a time (`AlreadyMapped` while it exists; the next when its last capability is gone). It takes no memory of the caller's: its header has a fixed place the kernel keeps for the group. `DMADomain.Attach` puts a domain in front of the group and `Detach` takes it away; both need the write right on the domain and on the device, and both return when the IOMMU has taken the change in. A device attached to no domain is blocked. It lets go of its domain when its last capability goes, and a domain of its devices when its last capability goes (hardware layer design §5e, H5-7) |
+| **Control objects** | `Core` (one CPU's power controls), `Platform` (sleep entry, wake sources), `Update` (replace the kernel), `ExecGrant` (the right to make memory executable, §3.5), `IommuControl` (the right to make DMA domains), `IrqControl` (the right to issue interrupt handlers), `SchedControl` (the right to hand out processor time) | each a single-purpose capability. **The kernel makes these objects at boot and gives them to the root task; `Retype` never makes one**, or whoever held untyped memory would hold the authority (review finding C4-1) |
 
 **The kernel has no memory of its own after boot.** Everything it keeps lives in an
 object that `Retype` made from someone's untyped memory, or in static data whose size
@@ -830,7 +831,7 @@ Every blocking trap takes a timeout.
 | CNode | `Copy`, `CopyOwner`, `Mint`, `Move`, `Delete`, `Revoke` |
 | Frame | `Map` (into an address space: readable, writable, or executable with a ticket for the frame or an `ExecGrant` bound to that address space), `Unmap` (the mapping made through this capability, whatever its access), `Seal` |
 | ExecGrant | `Bind` (makes a capability bound to one address space), `Endorse` (makes an exec ticket for one sealed frame) |
-| IommuControl | `MakeDomain` (a DMADomain from untyped memory) |
+| IommuControl | `MakeDomain` (a DMADomain from untyped memory), `IssueDevice` (the Device of one group of device functions, by the group's number) |
 | IrqControl | `IssueHandler` (an IRQHandler for one line or vector, from untyped memory) |
 | SchedControl | `Configure` (set the budget, period and core of a SchedContext; the only way time gets into one) |
 | AddressSpace | `AssignASID`, `SetTrapPage`, `MapTable` (install an empty `PageTable` at an address and level), `MapBatch` (many frames in one call, for the pager; each entry as `Frame.Map`), `Flush` |
@@ -843,7 +844,7 @@ Every blocking trap takes a timeout.
 | Platform | `Suspend`, `SetWakeSource` |
 | Update | `Stage`, `Commit`, `Confirm`, `Abandon` |
 
-7 traps and 56 methods: 63 operations in all. The list is the `columen-abi` crate
+7 traps and 57 methods: 64 operations in all. The list is the `columen-abi` crate
 (`columen/abi`), which also holds the object types, the rights, the error codes and the
 message header; its tests compare this table, the traps of §4.1, the object types of
 §3.2 and the faults of §4.3 with the crate word for word, so neither changes alone.
@@ -971,10 +972,10 @@ in steps and answer `Preempted` after a number of them that the kernel chooses.
 | `IRQHandler.Ack` | | not laid out yet |
 | `IRQHandler.SetAffinity` | | not laid out yet |
 | `IRQHandler.SetWake` | | not laid out yet |
-| `DMADomain.Attach` | | not laid out yet |
+| `DMADomain.Attach` | `use` | `slot use` the device |
 | `DMADomain.Map` | | not laid out yet |
 | `DMADomain.Unmap` | | not laid out yet |
-| `DMADomain.Detach` | | not laid out yet |
+| `DMADomain.Detach` | `use` | `slot use` the device |
 | `DMADomain.MapTable` | | not laid out yet |
 | `PageTable.Unmap` | `use` | none |
 | `Core.SetOnline` | | not laid out yet |
@@ -990,6 +991,7 @@ in steps and answer `Preempted` after a number of them that the kernel chooses.
 | `ExecGrant.Bind` | `use` | `slot use` the address space, `slot place` where the bound capability goes |
 | `ExecGrant.Endorse` | `use` | `slot use` the sealed frame, `slot place` where its ticket goes |
 | `IommuControl.MakeDomain` | `use` | `slot use` the untyped memory, `slot place` where the capability to the domain goes |
+| `IommuControl.IssueDevice` | `use` | `value` the number of the group, `slot place` where the capability to its device goes |
 | `IrqControl.IssueHandler` | | not laid out yet |
 | `SchedControl.Configure` | `use` | `slot use` the SchedContext, `value` 1 for time, 0 for none |
 

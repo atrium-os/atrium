@@ -192,3 +192,62 @@ fn a_device_that_goes_lets_go_of_its_domain() {
         Err(Error::WrongKind)
     );
 }
+
+/// A device comes from the IommuControl capability and the number of
+/// its group: one for a group at a time, with a stamp of its own, and
+/// the next only when the last capability to this one is gone.
+#[test]
+fn a_device_is_issued_once_for_its_group_by_the_control_capability() {
+    let mut s = S::boot_full(20).unwrap().with_group_count(2);
+    let (control, u) = (S::iommu_control_slot(), S::BOOT_UNTYPED_SLOT);
+    ok(s.make_dma_domain(u, control, root(DOMAIN)));
+    // Not by another capability, not without the write right, not for
+    // a group the machine does not have, not into a full slot; and
+    // what is refused changes nothing.
+    ok(s.copy(control, root(4), Rights::READ));
+    let before = s.clone();
+    assert_eq!(
+        s.issue_device(root(DOMAIN), 0, root(5)),
+        Err(Error::WrongKind)
+    );
+    assert_eq!(s.issue_device(root(9), 0, root(5)), Err(Error::EmptySlot));
+    assert_eq!(s.issue_device(root(4), 0, root(5)), Err(Error::NoRights));
+    assert_eq!(s.issue_device(control, 2, root(5)), Err(Error::BadArgument));
+    assert_eq!(
+        s.issue_device(control, 0, root(DOMAIN)),
+        Err(Error::OccupiedSlot)
+    );
+    assert!(s == before);
+    ok(s.delete(root(4), BIG).map(|_| ()));
+
+    ok(s.issue_device(control, 0, root(5)));
+    let first = obj_of(&s, root(5));
+    assert_eq!(s.group_of(first), Some(0));
+    assert_eq!(s.attached_to(first), None);
+    let cap = s.cap(root(5)).unwrap().unwrap();
+    assert_eq!((cap.kind, cap.rights), (Kind::Device, Rights::ALL));
+    assert_eq!(
+        s.issue_device(control, 0, root(6)),
+        Err(Error::AlreadyMapped)
+    );
+    ok(s.issue_device(control, 1, root(6)));
+    assert_eq!(s.group_of(obj_of(&s, root(6))), Some(1));
+    s.check().unwrap();
+
+    // A copy keeps the device; the last capability lets the group be
+    // issued again, attached to nothing.
+    ok(s.attach(root(DOMAIN), root(5)));
+    ok(s.copy(root(5), root(7), Rights::ALL));
+    ok(s.delete(root(5), BIG).map(|_| ()));
+    assert_eq!(
+        s.issue_device(control, 0, root(5)),
+        Err(Error::AlreadyMapped)
+    );
+    assert_eq!(s.devices_of(obj_of(&s, root(DOMAIN))), Some(1));
+    ok(s.delete(root(7), BIG).map(|_| ()));
+    assert_eq!(s.devices_of(obj_of(&s, root(DOMAIN))), Some(0));
+    ok(s.issue_device(control, 0, root(5)));
+    let again = obj_of(&s, root(5));
+    assert_eq!((s.group_of(again), s.attached_to(again)), (Some(0), None));
+    s.check().unwrap();
+}
