@@ -164,3 +164,27 @@ Low:
   that isn't on a character boundary. The current closures use ASCII
   markers, so they're safe today. Use `lt.get(..r.start)?` and return
   early, so a later closure can't panic the window.
+
+## Recheck and N3 (`5c2707d24`)
+
+atrium-notes passes (lib, window, pick and cli suites). N2-M1 is fixed:
+each note has its own folded copy in the cache, and a refilter runs
+only when the query changes. 100 edits over about 16 MiB take under 2 s
+in a debug build, where the old code ran for more than 10 minutes. L1
+(backoff from 5 s up to 60 s, reset by an edit) and L2 (`get()`) are
+fixed.
+
+N3 holds. Import reads only a regular file, up to 1 MiB, on the worker.
+Export gives a sanitized name. `notes` on a tty escapes C0, DEL, C1 and
+bidi characters, so a note can't send an OSC (7770 or otherwise) to the
+terminal, and it accepts unique id prefixes of 4 hex characters or more.
+
+**The console PATH change (`/atrium/console:/bin`) adds no reach.** The
+console already runs as the app's uid inside the app's jail, so it could
+run anything in the bundle by full path before. The PATH change only
+saves typing. The toolbox comes first, so a bundle can't shadow `sh` or
+`ls` for someone who expects the toolbox. One note for homes.md §4: a
+bundle's commands are the app's own code, so the console is exactly as
+trusted as the app. That was already true, but the text should say it.
+
+Nothing open on Notes N1–N3 apart from the VM run.

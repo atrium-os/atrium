@@ -103,7 +103,7 @@ Right-click an app's icon (the dock, the Applications grid, the overview),
   own files, use the app's network if it has one, run what is in the app's
   root. If the app's root has no shell or tools, portcullisd mounts a small
   read-only toolbox (`sh`, `ls`, `cat`, `cp`, `mv`, `rm`, `ps`, `top`, `vi`)
-  at `/atrium/console`, first on `PATH`, then the app's own `/bin` (its bundle's commands, run as the app).
+  at `/atrium/console`, first on `PATH`, then the app's own `/bin` (its bundle's commands, run as the app). A bundle's commands are the app's own code, so the console is exactly as trusted as the app.
 - **Not for every app.** System apps whose data is a secret or a
   capability (Arca, Sigillum, Vestibulum, Scrinium, dispensatord's clients)
   and session components have no console: their files are not the person's
