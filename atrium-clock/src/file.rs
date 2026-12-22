@@ -128,7 +128,12 @@ impl Folder {
         let _l = Lock::take(&self.dir)?;
         let (b, found) = read(&self.dir);
         if let Found::Bad(_) = &found {
-            let _ = fs::rename(self.path(), self.dir.join(format!("{NAME}.bad")));
+            // A fresh name each time: an earlier bad file is kept too.
+            let mut r = [0u8; 4];
+            // SAFETY: getrandom writes at most `r.len()` bytes into `r`.
+            unsafe { libc::getrandom(r.as_mut_ptr().cast(), r.len(), 0) };
+            let tag: String = r.iter().map(|b| format!("{b:02x}")).collect();
+            let _ = fs::rename(self.path(), self.dir.join(format!("{NAME}.bad-{tag}")));
         }
         Ok((b, found))
     }

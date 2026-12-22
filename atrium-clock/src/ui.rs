@@ -399,7 +399,7 @@ impl Run {
     pub fn new(view: ClockView, folder: Folder, tz: Tz, resident: bool, plain: bool) -> Run {
         let (book, said) = match folder.load() {
             Ok((b, Found::Ok | Found::New)) => (b, String::new()),
-            Ok((b, Found::Bad(why))) => (b, format!("Clock's file couldn't be read ({why}); it was kept as clock.toml.bad")),
+            Ok((b, Found::Bad(why))) => (b, format!("Clock's file couldn't be read ({why}); it was kept aside as clock.toml.bad-…")),
             Err(e) => (Book::default(), e.to_string()),
         };
         let mut r = Run { view, folder, book, timers: Timers::default(), watch: Stopwatch::default(), tz, said, resident, plain, looked: None };
@@ -449,15 +449,27 @@ impl Run {
         let since = self.looked.or(file_since).unwrap_or(now);
         // Only touch the file when something is due.
         let due = self.book.alarms.iter().filter_map(|a| a.next_after(since.min(now) - chrono::Duration::seconds(1), self.tz)).any(|t| t <= now);
-        self.looked = Some(now);
         if due {
             let tz = self.tz;
-            if let Some(fired) = self.edit(|b| {
+            let fired = match self.folder.edit(|b| {
                 // From this process's last look, or the file's if later.
                 let from = b.seen_until.and_then(|s| DateTime::from_timestamp(s, 0)).map_or(since, |f| f.max(since));
                 b.seen_until = Some(from.timestamp());
-                Ok(b.check(now, tz))
+                Ok::<_, std::io::Error>(b.check(now, tz))
             }) {
+                Ok((f, b)) => {
+                    self.book = b;
+                    Some(f)
+                }
+                // The file can't be written: ring anyway, from the book in
+                // memory, and say so. A ring is never lost to the disk.
+                Err(e) => {
+                    self.said = format!("Clock couldn't save its alarms: {e}");
+                    self.book.seen_until = Some(since.timestamp());
+                    Some(self.book.check(now, tz))
+                }
+            };
+            if let Some(fired) = fired {
                 for f in fired {
                     let label = |id| self.book.alarms.iter().find(|a| a.id == id).map(|a| a.label.clone()).unwrap_or_default();
                     out.push(match f {
@@ -467,6 +479,7 @@ impl Run {
                 }
             }
         }
+        self.looked = Some(now);
         for id in self.timers.check(mono) {
             let name = self.timers.list.iter().find(|t| t.id == id).map(|t| t.name.clone()).unwrap_or_default();
             out.push(Effect::RingTimer { id, name });

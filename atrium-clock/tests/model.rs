@@ -113,8 +113,8 @@ fn bounds_and_parsing() {
     assert_eq!(city_name(NY), "New York");
     // A damaged file is brought within bounds.
     let mut bad = Book::default();
-    bad.alarms.push(Alarm { id: 3, hour: 99, minute: 0, days: Days(0xff), label: String::new(), on: true, snooze: 7, rang_on: None, snoozed_until: None, once_at: None });
-    bad.alarms.push(Alarm { id: 3, hour: 5, minute: 0, days: Days(0xff), label: "\u{200f}x".into(), on: true, snooze: 7, rang_on: None, snoozed_until: None, once_at: None });
+    bad.alarms.push(Alarm { id: 3, hour: 99, minute: 0, days: Days(0xff), label: String::new(), on: true, snooze: 7, rang_on: None, snoozed_until: None, once_at: None, armed_at: None });
+    bad.alarms.push(Alarm { id: 3, hour: 5, minute: 0, days: Days(0xff), label: "\u{200f}x".into(), on: true, snooze: 7, rang_on: None, snoozed_until: None, once_at: None, armed_at: None });
     bad.alarms.push(bad.alarms[1].clone());
     bad.cities = vec!["Nowhere/At_All".into(), "Europe/London".into()];
     bad.recent = vec![0, u64::MAX, 60];
@@ -190,4 +190,21 @@ fn two_dues_in_one_window_ring_the_latest() {
         b.check(utc("2026-03-29T05:31:00Z"), LONDON),
         vec![Fired::Missed { id, due: utc("2026-03-28T06:30:00Z") }, Fired::Ring { id, due: utc("2026-03-29T05:30:00Z") }]
     );
+}
+
+#[test]
+fn changing_an_alarm_never_reopens_time_that_passed() {
+    let mut b = Book::default();
+    let id = b.add_alarm(6, 30, Days::EVERY, "", utc("2026-12-01T00:00:00Z"), LONDON).unwrap();
+    b.seen_until = Some(utc("2026-12-22T06:00:00Z").timestamp());
+    assert_eq!(b.check(utc("2026-12-22T06:30:05Z"), LONDON).len(), 1);
+    let old = b.seen_until;
+    // Its label changed at 06:32; a restart then looks from an older point.
+    b.alarm_mut(id).unwrap().label = "renamed".into();
+    b.arm(id, utc("2026-12-22T06:32:00Z"), LONDON).unwrap();
+    b.seen_until = Some(utc("2026-12-22T06:00:00Z").timestamp());
+    assert!(b.check(utc("2026-12-22T06:33:00Z"), LONDON).is_empty(), "no second ring");
+    b.seen_until = old;
+    assert!(b.check(utc("2026-12-22T07:40:00Z"), LONDON).is_empty(), "no false missed");
+    assert_eq!(b.next(utc("2026-12-22T07:40:00Z"), LONDON).unwrap().1, utc("2026-12-23T06:30:00Z"));
 }

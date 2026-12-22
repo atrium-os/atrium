@@ -43,11 +43,13 @@ fn a_bad_file_is_kept_aside_and_edits_refuse_until_then() {
     let (b, found) = a.load().unwrap();
     assert!(matches!(found, Found::Bad(ref w) if w.contains("format")), "{found:?}");
     assert!(b.alarms.is_empty());
-    assert!(d.path().join("clock.toml.bad").exists());
+    let kept = || std::fs::read_dir(d.path()).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("clock.toml.bad-")).count();
+    assert_eq!(kept(), 1);
     assert_eq!(a.load().unwrap().1, Found::New);
     // Too big.
     std::fs::write(a.path(), vec![b'#'; MAX_FILE as usize + 1]).unwrap();
     assert!(matches!(a.load().unwrap().1, Found::Bad(ref w) if w.contains("64 KiB")));
+    assert_eq!(kept(), 2, "an earlier bad file is kept too");
     // A link in its place is never followed.
     let outside = d.path().join("outside.toml");
     std::fs::write(&outside, "cities = [\"Europe/London\"]").unwrap();

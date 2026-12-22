@@ -9,6 +9,7 @@
 
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+pub mod alarms;
 pub mod quiet;
 pub mod reminders;
 pub mod seat;

@@ -238,3 +238,33 @@ and `two_dues_in_one_window_ring_the_latest`; mutants without them fail.
   timers and the stopwatch's keys including a held key, the world clock,
   the command's edit and a missed alarm), 1 for the bar menu.
 
+### 13.1 K2 review taken in (2026-12-22)
+
+K2-M1: a ring never waits on the disk. If the edit that records it fails
+(full disk, the lock held, a bad file), Clock checks the book in memory,
+rings anyway and says "Clock couldn't save its alarms"
+(`an_alarm_rings_even_when_the_file_cannot_be_written`). K2-M2: `arm`
+stamps `armed_at`, and an alarm is never due at or before it, so an edit
+or a switch never reopens time that has passed; a restart from an older
+`seen_until` neither rings again nor says missed
+(`changing_an_alarm_never_reopens_time_that_passed`). The command never
+stamps `seen_until`. L1: a bad file goes to a fresh `clock.toml.bad-<tag>`,
+keeping earlier ones. L2: until reload uses `EVFILT_VNODE`, the stat
+check can be up to 60 s late when the window is closed. Mutants for M1
+and M2 fail their tests.
+
+## 14. K3 (in progress)
+
+- `praeco/src/alarms.rs` (built): the rules and the queue, no I/O.
+  `admit` refuses a snooze outside 1 to 60 min (`Malformed`), a due more
+  than 2 min from Praeco's clock (`NotNow`), a second ring of one (poster,
+  id, due) (`Again`), more than 6 an hour per poster (`TooOften`), and a
+  fifth pending alarm per poster (`Full`). One sounds at a time, in order;
+  only the one sounding can be answered (Stop, or Snooze with its own
+  length). Unanswered for 10 minutes it is missed, and so is every alarm
+  of a poster not on the active seat (`drop_where`). Labels are plain, 64
+  characters. 4 tests in `praeco/tests/alarms.rs`.
+- Next: the wire (`POST_ALARM`, the answer stream), the alarm socket that
+  portcullisd mounts only for `alarms = true`, the shelf's card and
+  sound, the lock surface's alarm, `ATRIUM_RESIDENT`.
+

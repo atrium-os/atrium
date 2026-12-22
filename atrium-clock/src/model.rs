@@ -94,6 +94,11 @@ pub struct Alarm {
     /// turned on: it rings then, or is missed, never on a later day.
     #[serde(default)]
     pub once_at: Option<i64>,
+    /// When it was last made, changed or turned on (Unix seconds): it is
+    /// never due at or before this, so a change never reopens time that
+    /// has passed (a restart after an edit doesn't ring again).
+    #[serde(default)]
+    pub armed_at: Option<i64>,
 }
 
 /// Why a change was refused.
@@ -167,6 +172,10 @@ impl Alarm {
         if !self.on {
             return None;
         }
+        let after = match self.armed_at.and_then(|a| DateTime::from_timestamp(a, 0)) {
+            Some(a) if a > after => a,
+            _ => after,
+        };
         if self.days.once() {
             if let Some(at) = self.once_at {
                 return DateTime::from_timestamp(at, 0).filter(|&t| t > after);
@@ -229,7 +238,7 @@ impl Book {
         }
         let id = self.next_id.max(1);
         self.next_id = id.wrapping_add(1).max(1);
-        self.alarms.push(Alarm { id, hour, minute, days: Days(days.0 & 0x7f), label: clean(label), on: true, snooze: 10, rang_on: None, snoozed_until: None, once_at: None });
+        self.alarms.push(Alarm { id, hour, minute, days: Days(days.0 & 0x7f), label: clean(label), on: true, snooze: 10, rang_on: None, snoozed_until: None, once_at: None, armed_at: None });
         self.arm(id, now, tz)?;
         Ok(id)
     }
@@ -242,9 +251,11 @@ impl Book {
         a.rang_on = None;
         a.snoozed_until = None;
         a.once_at = None;
+        a.armed_at = Some(now.timestamp());
         if a.days.once() {
             let mut every = a.clone();
             every.days = Days::EVERY;
+            every.armed_at = None;
             a.once_at = every.next_after(now, tz).map(|t| t.timestamp());
         }
         Ok(())

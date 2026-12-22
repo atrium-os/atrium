@@ -182,3 +182,18 @@ fn the_command_edits_and_the_window_follows() {
     let e = r.at("2026-12-22T05:00:00Z", 1);
     assert!(matches!(&e[..], [Effect::Missed { .. }]), "{e:?}");
 }
+
+#[test]
+fn an_alarm_rings_even_when_the_file_cannot_be_written() {
+    let mut r = Rig::new(true);
+    r.act(Action::New);
+    r.view.time.update(|t| t.set_text("6:30"));
+    r.act(Action::SaveAlarm);
+    r.at("2026-12-22T00:30:00Z", 1);
+    // The file goes bad under Clock: edits refuse.
+    std::fs::write(r.dir.path().join("clock.toml"), "not = [ toml").unwrap();
+    let e = r.at("2026-12-22T01:00:02Z", 2);
+    assert!(matches!(&e[..], [Effect::RingAlarm { .. }]), "{e:?}");
+    assert!(r.says("Clock couldn't save its alarms"));
+    assert!(r.at("2026-12-22T01:00:30Z", 3).is_empty(), "once");
+}
