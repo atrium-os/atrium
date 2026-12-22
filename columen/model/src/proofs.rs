@@ -79,8 +79,7 @@ fn any_op(s: &mut S) -> Result<Progress, Error> {
 /// Every sequence of three operations keeps the invariants. The `cover`
 /// lines make the run report whether the interesting states were reached at
 /// all: a proof that reaches none of them proves nothing. The unwind bound
-/// has to exceed the longest loop in `check`; it is tuned when the harness
-/// is first run (see `columen/TRUSTED.md`: not yet run).
+/// has to exceed the longest loop in `check` (13 passes for `State<4, 3>`).
 #[kani::proof]
 #[kani::unwind(14)]
 fn three_operations_keep_the_invariants() {
@@ -100,14 +99,58 @@ fn three_operations_keep_the_invariants() {
     kani::cover!(third == Err(Error::RevokeInProgress));
 }
 
+/// The reduced form of the harness above that completes: one operation of
+/// any kind with any arguments, from the booted state.
+#[kani::proof]
+#[kani::unwind(14)]
+fn one_operation_keeps_the_invariants() {
+    let Ok(mut s) = S::boot(13) else {
+        panic!("boot failed");
+    };
+    let first = any_op(&mut s);
+    assert!(s.check().is_ok());
+    kani::cover!(first == Ok(Progress::Done));
+    kani::cover!(first == Ok(Progress::Preempted));
+    kani::cover!(!s.is_quiescent());
+    kani::cover!(s.object_kind(ObjId(2)).is_some());
+}
+
+/// Two operations of any kind with any arguments, from the booted state.
+#[kani::proof]
+#[kani::unwind(14)]
+fn two_operations_keep_the_invariants() {
+    let Ok(mut s) = S::boot(13) else {
+        panic!("boot failed");
+    };
+    let first = any_op(&mut s);
+    let second = any_op(&mut s);
+    assert!(s.check().is_ok());
+    kani::cover!(first == Ok(Progress::Done) && second == Ok(Progress::Done));
+    kani::cover!(second == Ok(Progress::Preempted));
+    kani::cover!(!s.is_quiescent());
+    kani::cover!(s.object_kind(ObjId(2)).is_some());
+    kani::cover!(second == Err(Error::RevokeInProgress));
+}
+
 /// Two revokes, one beneath the other, with their steps in any order and
 /// either of them given up at any point (review finding C2-1). Whatever
 /// happens: the invariants hold, nothing changes place, and when the lower
 /// revoke reports completion nothing derived from its capability is left.
-/// Not yet run.
+/// Six steps.
 #[kani::proof]
 #[kani::unwind(14)]
 fn nested_revokes_in_any_order() {
+    nested_revokes::<6>();
+}
+
+/// The same with three steps.
+#[kani::proof]
+#[kani::unwind(14)]
+fn nested_revokes_three_steps() {
+    nested_revokes::<3>();
+}
+
+fn nested_revokes<const STEPS: usize>() {
     type T = State<3, 7>;
     let Ok(mut s) = T::boot(13) else {
         panic!("boot failed");
@@ -124,7 +167,7 @@ fn nested_revokes_in_any_order() {
         .and_then(|()| s.copy_owner(at(3), at(5), Rights::ALL));
     assert!(built.is_ok());
     let mut lower_done = false;
-    for _ in 0..6 {
+    for _ in 0..STEPS {
         match kani::any::<u8>() % 4 {
             0 => {
                 let _ = s.revoke(at(2), 1);
