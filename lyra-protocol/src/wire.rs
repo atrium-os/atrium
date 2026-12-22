@@ -42,7 +42,19 @@ pub enum Role {
     Notification,
     Game,
     Pro,
+    /// A ringing alarm (clock.md §5). Only the alarm surface's app
+    /// ([`ALARM_APP`]) may open one; no per-app level or mute touches it,
+    /// and it plays at least at [`ALARM_FLOOR`] even when the master is
+    /// muted, so a muted laptop still wakes its person. Last, so older
+    /// peers' numbering of the other roles holds.
+    Alarm,
 }
+
+/// The one app that may open an [`Role::Alarm`] stream: Forum's shelf,
+/// which draws the alarm cards.
+pub const ALARM_APP: &str = "org.atrium.forum-shelf";
+/// An alarm's least level in the mix (linear), whatever the master says.
+pub const ALARM_FLOOR: f32 = 0.5;
 
 /// What a stream is, as an app asks for it. Samples in the ring are always
 /// interleaved `f32`; the client library converts `i16` for apps that have it.
@@ -211,6 +223,12 @@ pub enum ToApp {
     /// `SeekBackward`/`SeekForward`) or `seek_time` (seconds, for `SeekTo`)
     /// where it applies.
     SessionAction { action: MediaAction, seek_offset: Option<f64>, seek_time: Option<f64> },
+    /// An [`Role::Alarm`] stream only, after `Opened` and on each change:
+    /// `floored` when the person's own levels (master muted or below
+    /// [`ALARM_FLOOR`]) would have silenced it, so it plays at the floor and
+    /// the alarm card can say "Sound is muted". Appended last, so older
+    /// clients that never open an alarm stream never see it.
+    AlarmFloored { stream: u32, floored: bool },
 }
 
 // ── now-playing ⟷ choragusd (media-control/, atrium-player-pip-keys.md §4) ──

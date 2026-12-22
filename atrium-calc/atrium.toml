@@ -1,0 +1,19 @@
+# Calculator (docs/spec/calculator.md): arithmetic in a window. It asks for
+# nothing but its window: no files, no network, no clipboard, no workers.
+# History lives in memory only and is gone when the window closes.
+[app]
+id          = "org.atrium.calc"
+name        = "Calculator"
+version     = "0.1.0"
+entry       = "bin/atrium-calc"
+description = "Work out sums, functions and bit patterns."
+icon        = "math-operations"
+
+[capabilities]
+graphics = "fresco"
+network  = "none"
+# Limen roles it embeds: none.
+embeds = []
+
+[resources]
+memory = "128M"

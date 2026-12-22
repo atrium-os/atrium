@@ -313,6 +313,8 @@ an app gets, so no app may register to be it. Built: [scrinium.md](scrinium.md) 
 | child → parent | `Published` with descriptor | chosen name, size and new save grant |
 | child → parent | `Committed` | Scrinium has finished replacing and syncing the workbook |
 | child → parent | `Folder` | `at` (`/media/<part>` in the parent's jail), `name, read_only`; the folder was mounted there by dispensatord's `PICKED` |
+| parent → child | `Open(NewFolder)` | `name`, `origin`: make a new, empty folder in a folder the user picks (Archive's Extract) |
+| child → parent | `NewFolder` with descriptor | `name` as made ("photos (2)"). limend takes it only after the parent's `Open(NewFolder)`, once, and only an empty directory open read-only; it narrows it (Capsicum: lookup, create, mkdirat, write, link/rename/unlink beneath it, fchmod, futimes; no fexecve, no fchown). A directory never passes with `File`. |
 | child → parent | `Done` | `files: u32` |
 | child → parent | `Cancelled` | none |
 | child → parent | `Failed` | `why` (at most 200 bytes) |
@@ -402,6 +404,19 @@ No message carries the secret.
 
 Defined in [vestibulum.md](vestibulum.md) §7. It has `Begin { service, hints }` from parent
 to child, and `Done { result }`, `Cancelled` or `Error` from child to parent.
+
+### 2.10 `contact-picker` and `contact-field`
+
+Defined in [contacts.md](contacts.md) §14 and built as `limen::contacts`. Their provider
+kind is **pinned**: one signed app (`org.atrium.contacts`), which limend launches afresh
+for each embed through portcullisd's `ExecRoleProvider`, as that app's uid in the
+parent's own person and persona. No connection can register for a pinned role, since
+the app's console runs code as the same uid; limend knows the provider only by the
+channel it launched. Unlike other roles, limend decodes these messages: the parent's
+first message says what it asks (`Pick` or `Field`), a picker opens only on a press in
+the parent's window within `CONTACT_PRESS_MS` and answers once, a field then takes
+`Candidates` and `Clear`, and the child's messages reach the parent only when they
+answer what was asked (`ToParent::fits`) and the slot is attached.
 
 ## 3. Providers of user roles
 
@@ -672,7 +687,13 @@ instance is gone (system roles). The parent gets `Detached`.
   the keys (`Compositor::embed_focus`): a primary press in a slot child gives it the keys, a
   press on the parent itself takes them back, and they follow the parent's focus away and
   back. The child gets `WindowFocusChanged` for it; the parent's own focus does not change. Tab at the end of the child's focus order and Shift-Tab at the start send
-  `FocusOut { forward }` to limend, which tells the parent to focus its next widget. The
+  `FocusOut { forward }` to limend, which tells the parent to focus its next widget.
+  The other way (built 2026-12-22): a slot node the parent marks focusable is a Pergola
+  focus stop (`App::take_slot_entered`); Tab reaching it gives the child the keys with
+  frescod's `OP_WINDOW_FOCUS_EMBED_AT` (the slot under a point; only while the parent has
+  the keys) and sends limend's `FOCUS_IN { embed, forward }` (only the slot's parent, only
+  once attached), which the child gets as `ChildEvent::FocusIn` and lands on its first or
+  last widget. Neither grants a press. The
   child gives the parent window the focus with frescod's `OP_WINDOW_FOCUS_PARENT` (built
   2026-11-14): only for its own embedded window, only while that window has the focus, so a
   child can give focus away but never take it. The Navigator's page does this after handing

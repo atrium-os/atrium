@@ -68,7 +68,12 @@ impl LocalClock {
     /// Current local weekday and minute-of-day from the OS timezone.
     pub fn now_local() -> Option<Self> {
         let dur = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
-        let secs = libc::time_t::try_from(dur.as_secs()).ok()?;
+        Self::at_unix(dur.as_secs())
+    }
+
+    /// Local weekday and minute-of-day of Unix second `secs`.
+    pub fn at_unix(secs: u64) -> Option<Self> {
+        let secs = libc::time_t::try_from(secs).ok()?;
         let mut tm = std::mem::MaybeUninit::<libc::tm>::zeroed();
         // SAFETY: `secs` is a valid initialized `time_t` pointer and
         // `tm.as_mut_ptr()` points to writable, properly aligned `libc::tm`

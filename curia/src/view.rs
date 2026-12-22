@@ -57,13 +57,14 @@ pub enum Which {
     AppUpdates,
     Personas,
     Printers,
+    Backup,
     Vpn,
     WorkspaceCredentials,
 }
 
 impl Which {
     /// Every settings category in sidebar order.
-    pub const ALL: [Which; 13] = [
+    pub const ALL: [Which; 14] = [
         Which::Network,
         Which::Bluetooth,
         Which::Display,
@@ -75,6 +76,7 @@ impl Which {
         Which::AppUpdates,
         Which::Personas,
         Which::Printers,
+        Which::Backup,
         Which::Vpn,
         Which::WorkspaceCredentials,
     ];
@@ -93,6 +95,7 @@ impl Which {
             Which::AppUpdates => "App updates",
             Which::Personas => "Personas",
             Which::Printers => "Printers",
+            Which::Backup => "Backup",
             Which::Vpn => "VPN",
             Which::WorkspaceCredentials => "Workspace access",
         }
@@ -112,6 +115,7 @@ impl Which {
             Which::AppUpdates => ph::CLOUD_ARROW_DOWN,
             Which::Personas => ph::USERS,
             Which::Printers => ph::PRINTER,
+            Which::Backup => ph::HARD_DRIVES,
             Which::Vpn => ph::SHIELD,
             Which::WorkspaceCredentials => ph::KEY,
         }
@@ -141,6 +145,7 @@ pub fn palette_entries() -> Vec<PaletteEntry<CuriaCmd>> {
         PaletteEntry::new("App updates — Live Patches, Revisions & Security Findings", CuriaCmd::Page(Which::AppUpdates)).category("Settings"),
         PaletteEntry::new("Personas — Profiles & Crossings", CuriaCmd::Page(Which::Personas)).category("Settings"),
         PaletteEntry::new("Printers — Saved Printers & Print History", CuriaCmd::Page(Which::Printers)).category("Settings"),
+        PaletteEntry::new("Backup — Backup Disks, Personas & Versions", CuriaCmd::Page(Which::Backup)).category("Settings"),
         PaletteEntry::new("VPN — WireGuard & Corporate Tunnels", CuriaCmd::Page(Which::Vpn)).category("Settings"),
         PaletteEntry::new("Workspace access — SSH Keys & HTTPS Tokens", CuriaCmd::Page(Which::WorkspaceCredentials)).category("Settings"),
         PaletteEntry::new("Secure Boot — Status & Key Enrolment", CuriaCmd::Page(Which::Devices)).category("Devices"),
@@ -205,6 +210,9 @@ pub struct CuriaView {
     pub printers: Mutable<crate::printers::PrintersPage>,
     pub printers_scroll: Mutable<ScrollState>,
     pub printer_fields: [Mutable<TextEdit>; 2],
+    /// The Backup page (backup.rs): its model and scroll.
+    pub backup: Mutable<crate::backup::BackupPage>,
+    pub backup_scroll: Mutable<ScrollState>,
     /// The VPN page (vpn.rs): its model, scroll, and the new-tunnel form.
     pub vpn: Mutable<crate::vpn::VpnPage>,
     pub vpn_scroll: Mutable<ScrollState>,
@@ -309,6 +317,7 @@ impl CuriaView {
                 }
             }
             Which::Printers => crate::printers::with_printers(&self.printers, |p| p.refresh()),
+            Which::Backup => crate::backup::with_backup(&self.backup, |p| p.refresh()),
             Which::Vpn => crate::vpn::with_vpn(&self.vpn, |p| p.refresh()),
             Which::WorkspaceCredentials => {
                 crate::workspace_access::update(&self.workspaces, crate::workspace_access::Page::open);
@@ -444,6 +453,21 @@ impl CuriaView {
                     (format!("prelumd · {} saved {noun}", v.len()), false)
                 } else {
                     ("Connecting to prelumd…".into(), false)
+                }
+            }
+            Which::Backup => {
+                let p = self.backup.get_cloned();
+                if p.busy {
+                    ("horreumd · Working…".into(), false)
+                } else if let Some((failed, m)) = &p.note {
+                    (m.clone(), *failed)
+                } else if let Some(Err(why)) = &p.disks {
+                    (format!("horreumd unavailable · {why}"), true)
+                } else if let Some(Ok(v)) = &p.disks {
+                    let noun = if v.len() == 1 { "backup disk" } else { "backup disks" };
+                    (format!("horreumd · {} {noun}", v.len()), false)
+                } else {
+                    ("Connecting to horreumd…".into(), false)
                 }
             }
             Which::Vpn => {
@@ -743,6 +767,7 @@ impl View for CuriaView {
             Which::Personas => self.personas(ctx, x0, pw, body_y, y_end),
             Which::Printers => self.printers(ctx, x0, pw, body_y, y_end),
             Which::WorkspaceCredentials => self.workspace_credentials(ctx, x0, pw, body_y, y_end),
+            Which::Backup => self.backup(ctx, x0, pw, body_y, y_end),
             Which::Vpn => self.vpn(ctx, x0, pw, body_y, y_end),
         }
 
@@ -3316,6 +3341,8 @@ mod tests {
             size: Mutable::new((960.0, 720.0)),
             printers: Mutable::new(Default::default()),
             printers_scroll: Mutable::new(Default::default()),
+            backup: Mutable::new(Default::default()),
+            backup_scroll: Mutable::new(Default::default()),
             printer_fields: std::array::from_fn(|_| Mutable::new(Default::default())),
             vpn: Mutable::new(Default::default()),
             vpn_scroll: Mutable::new(Default::default()),
@@ -3391,7 +3418,7 @@ mod tests {
         p.apply(Got::Status(Some(Status { link: Link::Wifi, online: Online::Unknown, metered: false, bars: Some(3), ssid: Some(b"home".to_vec()), portal: None })));
         let page = m!(p.clone());
         let cred = CredentialField::wifi_passphrase(Mutable::new(Default::default()));
-        let v = CuriaView { updates: m!(Default::default()), updates_scroll: m!(Default::default()), workspaces: m!(Default::default()), workspace_scroll: m!(Default::default()), which: m!(Which::Network), page: page.clone(), devs: m!(DevPage::default()), dev_scroll: m!(Default::default()), secure_boot: m!(Default::default()), sb_confirm: m!(Default::default()), gpu_trial: m!(Default::default()), security_keys: m!(Default::default()), sk_name: m!(Default::default()), fde: m!(Default::default()), fde_pin: m!(TextEdit::new("").secret(true)), disp: m!(DispPage::default()), disp_scroll: m!(Default::default()), power: m!(Default::default()), power_scroll: m!(Default::default()), sound: m!(SoundPage::default()), sound_scroll: m!(Default::default()), game_mode: m!(GameModePage::new()), game_mode_scroll: m!(Default::default()), apps: m!(AppsPage::default()), apps_scroll: m!(Default::default()), bt: m!(BtPage::default()), bt_scroll: m!(Default::default()), bt_code: m!(Default::default()), persona_field: m!(Default::default()), persona_scroll: m!(Default::default()), net_fields: std::array::from_fn(|_| m!(Default::default())), net_scroll: m!(Default::default()), cred, size: m!((960.0, 720.0)), printers: m!(Default::default()), printers_scroll: m!(Default::default()), printer_fields: std::array::from_fn(|_| m!(Default::default())), vpn: m!(Default::default()), vpn_scroll: m!(Default::default()), vpn_fields: std::array::from_fn(|_| m!(Default::default())), vpn_cred: CredentialField::vpn_secret(Mutable::new(Default::default())), palette: CommandPaletteState::with_dirty(dirty.clone()) };
+        let v = CuriaView { updates: m!(Default::default()), updates_scroll: m!(Default::default()), workspaces: m!(Default::default()), workspace_scroll: m!(Default::default()), which: m!(Which::Network), page: page.clone(), devs: m!(DevPage::default()), dev_scroll: m!(Default::default()), secure_boot: m!(Default::default()), sb_confirm: m!(Default::default()), gpu_trial: m!(Default::default()), security_keys: m!(Default::default()), sk_name: m!(Default::default()), fde: m!(Default::default()), fde_pin: m!(TextEdit::new("").secret(true)), disp: m!(DispPage::default()), disp_scroll: m!(Default::default()), power: m!(Default::default()), power_scroll: m!(Default::default()), sound: m!(SoundPage::default()), sound_scroll: m!(Default::default()), game_mode: m!(GameModePage::new()), game_mode_scroll: m!(Default::default()), apps: m!(AppsPage::default()), apps_scroll: m!(Default::default()), bt: m!(BtPage::default()), bt_scroll: m!(Default::default()), bt_code: m!(Default::default()), persona_field: m!(Default::default()), persona_scroll: m!(Default::default()), net_fields: std::array::from_fn(|_| m!(Default::default())), net_scroll: m!(Default::default()), cred, size: m!((960.0, 720.0)), printers: m!(Default::default()), printers_scroll: m!(Default::default()), backup: m!(Default::default()), backup_scroll: m!(Default::default()), printer_fields: std::array::from_fn(|_| m!(Default::default())), vpn: m!(Default::default()), vpn_scroll: m!(Default::default()), vpn_fields: std::array::from_fn(|_| m!(Default::default())), vpn_cred: CredentialField::vpn_secret(Mutable::new(Default::default())), palette: CommandPaletteState::with_dirty(dirty.clone()) };
         let mut app = pergola::App::new_with_flag(v, dirty.clone());
         let mut s = Model::default();
         let labels = |s: &Model| s.0.values().filter_map(|v| v.0.clone()).filter(|t| t.ends_with(" details")).collect::<Vec<_>>();
@@ -3667,6 +3694,8 @@ mod tests {
             size: m!((960.0, 720.0)),
             printers: m!(Default::default()),
             printers_scroll: m!(Default::default()),
+            backup: m!(Default::default()),
+            backup_scroll: m!(Default::default()),
             printer_fields: std::array::from_fn(|_| m!(Default::default())),
             vpn: m!(Default::default()),
             vpn_scroll: m!(Default::default()),

@@ -328,3 +328,24 @@ pub fn workspaces(req: Request) -> DaemonResult<(Vec<portcullis_ipc::WorkspaceIn
         other => Err(io::Error::other(format!("unexpected workspace reply: {other:?}"))),
     }
 }
+
+/// What each app of the caller's own persona uses (`Usage`).
+pub fn usage() -> DaemonResult<(Vec<portcullis_ipc::AppUsage>, bool)> {
+    let Some(mut s) = opened()? else { return Ok(None) };
+    match round_trip(&mut s, &Request::Usage)? {
+        Response::Usage { apps, truncated } => Ok(Some((apps, truncated))),
+        Response::Error { message } => Err(io::Error::other(message)),
+        other => Err(io::Error::other(format!("unexpected usage reply: {other:?}"))),
+    }
+}
+
+/// End an app `usage` listed.
+pub fn quit_app(instance: &str, force: bool) -> DaemonResult<()> {
+    let Some(mut s) = opened()? else { return Ok(None) };
+    match round_trip(&mut s, &Request::QuitApp { instance: instance.into(), force, activation: None })? {
+        Response::Ok => Ok(Some(())),
+        Response::Error { message } => Err(io::Error::other(message)),
+        other => Err(io::Error::other(format!("unexpected quit reply: {other:?}"))),
+    }
+}
+

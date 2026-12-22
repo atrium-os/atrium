@@ -51,6 +51,12 @@ pub struct State {
     jars: crate::jar::Jars,
     /// Unix seconds; tests move it to expire cookies.
     pub clock: fn() -> u64,
+    /// The most Recently deleted keeps for one Arca persona and class, at
+    /// most `caps::ITEMS_PER_GROUP` (one group); tests lower it.
+    pub keep_deleted_max: usize,
+    /// Passwords' reused sign-ins, per person, worked out at a listing's
+    /// first page and used by its later pages for a short while.
+    pub(crate) pw_reused: HashMap<String, (std::time::Instant, std::collections::HashSet<ItemId>)>,
     /// Set only by [`State::handle_verified`], for the one request it runs:
     /// Sigillum verified the user for this use of a verify-each-use item.
     verified: bool,
@@ -197,6 +203,8 @@ impl State {
             machine: None,
             jars: Default::default(),
             clock: system_now,
+            keep_deleted_max: caps::ITEMS_PER_GROUP,
+            pw_reused: HashMap::new(),
             verified: false,
             keyring: None,
             group_keys: HashMap::new(),
@@ -443,6 +451,17 @@ impl State {
     /// `NEEDS_VERIFICATION`: the user, and the item's description for the
     /// sheet. Only an app's own verify-each-use item, by the ops that use one.
     pub fn verify_prompt(&self, who: &Label, op: u16, body: &[u8]) -> Option<(String, String)> {
+        if let Label::Passwords { user, .. } = who {
+            return self.passwords_prompt(user, op, body).map(|d| (user.clone(), d));
+        }
+        if *who == Label::PrintBroker && op == crate::proto::ws_op::WS_ASK {
+            let (label, inner, rest) = Self::read_ws_ask(body)?;
+            return self.verify_prompt(&label, inner, rest);
+        }
+        if let Label::Workspace { user, workspace, .. } = who {
+            let words = self.passwords_prompt(user, op, body)?;
+            return Some((user.clone(), format!("Workspace \u{201c}{workspace}\u{201d} asks: {words}")));
+        }
         if let Label::Courier(c) = who {
             let Recipient::Endpoint { host, .. } = &c.endpoint else { return None };
             let store = self.stores.get(&c.user)?;
@@ -471,6 +490,23 @@ impl State {
                 return (crate::ssh::is_key(meta.kind) && meta.class == Class::VerifyEachUse
                     && crate::ssh::granted(&meta.scope, workspace))
                     .then(|| (user.into(), format!("workspace {workspace}: {}", meta.account)));
+            }
+            if matches!(op, volume_op::GK_ADOPT | volume_op::GK_DROP) && name == "dispensatord" {
+                let mut r = Reader::new(body);
+                let user = r.str(caps::USER).ok()?.to_string();
+                let persona = r.str(caps::PERSONA).ok()?;
+                let disk = r.array::<16>().ok()?;
+                r.end().ok()?;
+                // The disk by arcad's own name for it, so the sheet can't
+                // name another disk than the one the copy is scoped to.
+                let disk = self.disk_name(&user, &disk)?;
+                let q = |s: &str| format!("\u{201c}{}\u{201d}", passwords::sheet_text(s));
+                return Some(if op == volume_op::GK_ADOPT {
+                    // No recovery envelope yet (B4): said before the press.
+                    (user, format!("Back up {} to the backup disk {}? It can be restored on this computer only.", q(persona), q(&disk)))
+                } else {
+                    (user, format!("Stop backing up {} to the backup disk {}", q(persona), q(&disk)))
+                });
             }
             if !matches!(op, volume_op::VK_FORGET | volume_op::VK_OLDER | volume_op::VK_CURRENT) || !crate::volume::SERVICES.contains(&name.as_str()) {
                 return None;
@@ -578,11 +614,15 @@ impl State {
             Label::Vestibulum if (0xE0..=0xE6).contains(&op) => reply(status::DENIED),
             Label::Vestibulum => self.vestibulum_op(op, body),
             Label::TrustedUi => self.ui_op(op, body, &mut item),
+            Label::Passwords { user, persona } if (crate::proto::pw_op::FIRST..=crate::proto::pw_op::LAST).contains(&op) => {
+                self.passwords_op(user, persona.as_deref(), op, body, &mut item)
+            }
+            Label::Passwords { .. } => reply(status::DENIED),
             Label::Courier(c) => self.courier_op(c, op, body, &mut item),
             Label::Service(name) if name == crate::passkey::SIGILLUM && (0x90..=0x92).contains(&op) => {
                 self.passkey_op(op, body, &mut item)
             }
-            Label::Service(name) if (0xB0..=0xBB).contains(&op) => self.volume_op(name, op, body, &mut item),
+            Label::Service(name) if (0xB0..=0xBE).contains(&op) => self.volume_op(name, op, body, &mut item),
             Label::Service(name) if name == crate::ssh::SERVICE && (0xC0..=0xC9).contains(&op) => self.ssh_op(op, body, &mut item),
             Label::Service(name) if name == sb_op::SERVICE && (0xD0..=0xD3).contains(&op) => {
                 self.secure_boot_op(op, body, &mut item)
@@ -597,6 +637,14 @@ impl State {
             Label::PrintWorker if op == op::TAKE_PRINT_PIN => self.take_print_pin(body),
             Label::PrintWorker if op == op::TAKE_PRINT_LOGIN => self.take_print_login(body),
             Label::PrintBroker if op == op::PRINT_LOGIN_GRANT => self.print_login_grant(body),
+            Label::PrintBroker if op == crate::proto::ws_op::WS_ASK => match Self::read_ws_ask(body) {
+                Some((label, inner, rest)) => return self.handle(&label, inner, rest),
+                None => malformed(),
+            },
+            Label::Workspace { user, persona, workspace } if (crate::proto::pw_op::FIRST..=crate::proto::pw_op::LAST).contains(&op) => {
+                self.workspace_pw(user, persona, workspace, op, body, &mut item)
+            }
+            Label::Workspace { .. } => reply(status::DENIED),
             Label::PrintWorker | Label::PrintBroker => reply(status::DENIED),
             Label::Unknown => reply(status::UNKNOWN_PEER),
         };
@@ -622,6 +670,7 @@ impl State {
             },
             Label::Vestibulum => "vestibulum".into(),
             Label::TrustedUi => "ui".into(),
+            Label::Passwords { user, persona } => format!("passwords:{}@{user}", persona.as_deref().unwrap_or("personal")),
             Label::Service(n) => format!("service:{n}"),
             Label::Courier(c) => match &c.endpoint {
                 Recipient::Endpoint { scheme, host, port, .. } if scheme.is_mail() => format!("courier:{}://{host}:{port}/{}@{}", scheme.name(), c.persona, c.user),
@@ -629,7 +678,8 @@ impl State {
                 _ => "courier:?".into(),
             },
             Label::PrintWorker => "prelum-ipp".into(),
-            Label::PrintBroker => "prelumd".into(),
+            Label::PrintBroker => "root".into(),
+            Label::Workspace { user, persona, workspace } => format!("workspace:{workspace}:{persona}@{user}"),
             Label::Unknown => "unknown".into(),
         };
         let item = item.map(|i| i.hex()).unwrap_or_else(|| "-".into());
@@ -1093,6 +1143,162 @@ impl State {
         }
     }
 
+    /// The name a disk's own key was minted with (its VK item, in any of
+    /// the user's personas), or None when the user holds no key for it.
+    fn disk_name(&self, user: &str, disk: &[u8; 16]) -> Option<String> {
+        let me = Recipient::service(crate::volume::RECIPIENT).ok()?;
+        let store = self.stores.get(user).filter(|s| s.state() == LockState::Unlocked)?;
+        store.personas_for(&me).into_iter().find_map(|p| {
+            store.list(&Access { persona: &p, recipient: &me }).ok()?.into_iter().find_map(|m| {
+                let (_, u, g) = crate::volume::decode_scope(&m.scope).filter(|_| m.kind == Kind::VolumeKey)?;
+                (u == *disk && g == 0).then_some(m.account)
+            })
+        })
+    }
+
+    /// GK_LOAD: the copies of the user's group keys for this backup disk,
+    /// loaded for every unlocked persona that has one.
+    fn gk_load(&mut self, name: &str, user: &str, r: &mut Reader) -> Reply {
+        use crate::volume::{decode_copy_scope, owner_label, LoadInfo, RECIPIENT, VALUE_LEN};
+        let (Ok(disk), Ok(())) = (r.array::<16>(), r.end()) else { return malformed() };
+        if name != "dispensatord" || user == MACHINE_USER || !valid_user(user) {
+            return reply(status::DENIED);
+        }
+        let me = tri!(Recipient::service(RECIPIENT));
+        let personas = match self.stores.get(user) {
+            Some(s) if s.state() == LockState::Unlocked => s.personas_for(&me),
+            Some(_) | None => return reply(status::LOCKED),
+        };
+        let mut found = Vec::new();
+        for persona in personas {
+            // A locked persona's copy stays out until it is unlocked
+            // (V_UNLOCK_PERSONA loads it then).
+            let Ok(store) = self.volume_store(user, &persona, false) else { continue };
+            let who = Access { persona: &persona, recipient: &me };
+            for m in tri!(store.list(&who)) {
+                let Some((key_id, d, group, _)) = decode_copy_scope(&m.scope).filter(|_| m.kind == Kind::VolumeKey) else { continue };
+                if d != disk {
+                    continue;
+                }
+                let (_, v) = tri!(store.release(&m.id, &who, None));
+                if v.len() != VALUE_LEN {
+                    return reply(status::INTERNAL);
+                }
+                found.push((persona.clone(), key_id, group, v));
+            }
+        }
+        let mut out = (found.len() as u32).to_le_bytes().to_vec();
+        for (persona, key_id, group, v) in found {
+            let info = LoadInfo { key_id, uuid: disk, group, high_water: 0, owner_uid: 0, owner_label: owner_label(user, &persona), older_read_only: false };
+            let key: &[u8; 32] = v.as_ref()[..32].try_into().unwrap();
+            match self.keyring.as_mut().unwrap().load(&info, key) {
+                Ok(()) => {}
+                Err(e) if e == libc::EEXIST => {}
+                Err(_) => return reply(status::INTERNAL),
+            }
+            self.note_group_key(user, &persona, key_id);
+            out.extend_from_slice(&key_id);
+            out.extend_from_slice(&group.to_le_bytes());
+        }
+        ok(out)
+    }
+
+    /// GK_ADOPT and GK_DROP (backup.md §13.2), both on the person's
+    /// verified press.
+    #[allow(clippy::too_many_arguments)]
+    fn gk_adopt_or_drop(&mut self, name: &str, op: u16, user: &str, persona: &str, disk: [u8; 16], verified: bool, item: &mut Option<ItemId>) -> Reply {
+        use crate::volume::{decode_copy_scope, decode_scope, encode_copy_scope, owner_label, LoadInfo, RECIPIENT, VALUE_LEN};
+        if name != "dispensatord" || user == MACHINE_USER {
+            return reply(status::DENIED);
+        }
+        let me = tri!(Recipient::service(RECIPIENT));
+        let store = match self.volume_store(user, persona, false) {
+            Ok(s) => s,
+            Err(r) => return r,
+        };
+        let who = Access { persona, recipient: &me };
+        let metas = tri!(store.list(&who));
+        let copy = metas.iter().filter(|m| m.kind == Kind::VolumeKey).find_map(|m| decode_copy_scope(&m.scope).filter(|&(_, d, _, _)| d == disk).map(|c| (m.clone(), c)));
+        if op == volume_op::GK_DROP {
+            let Some((m, (key_id, ..))) = copy else { return reply(status::DENIED) };
+            *item = Some(m.id);
+            if !verified {
+                return reply(status::NEEDS_VERIFICATION);
+            }
+            tri!(store.delete(&m.id, &who));
+            tri!(self.rotate_persona_wrapping_secret(user, persona));
+            if let Some(ids) = self.group_keys.get_mut(user) {
+                ids.retain(|(_, k)| k != &key_id);
+            }
+            return match self.keyring.as_mut().unwrap().drop_key(&key_id) {
+                Ok(()) => ok(Vec::new()),
+                Err(e) if e == libc::ENOENT => ok(Vec::new()),
+                Err(_) => reply(status::INTERNAL),
+            };
+        }
+        // The persona's folders' key: exactly one key group.
+        let homes: Vec<_> = metas.iter().filter(|m| m.kind == Kind::VolumeKey).filter_map(|m| decode_scope(&m.scope).filter(|&(_, _, g)| g != 0).map(|s| (m, s))).collect();
+        let [(home, (_, home_uuid, group))] = homes[..] else { return reply(status::UNSUPPORTED) };
+        *item = Some(home.id);
+        if !verified {
+            return reply(status::NEEDS_VERIFICATION);
+        }
+        let (key_id, value, new) = match copy {
+            Some((m, (k, _, g, h))) => {
+                if g != group || h != home_uuid {
+                    return reply(status::INTERNAL);
+                }
+                let (_, v) = tri!(store.release(&m.id, &who, None));
+                (k, v, None)
+            }
+            None => {
+                let mut key_id = [0u8; 16];
+                if getrandom::getrandom(&mut key_id).is_err() {
+                    return reply(status::INTERNAL);
+                }
+                let (_, hv) = tri!(store.release(&home.id, &who, None));
+                if hv.len() != VALUE_LEN {
+                    return reply(status::INTERNAL);
+                }
+                let mut v = tri!(LockedBuf::zeroed(VALUE_LEN).map_err(Error::Io));
+                v.as_mut()[..32].copy_from_slice(&hv.as_ref()[..32]);
+                let account = format!("{} (backup disk)", home.account);
+                let m = tri!(store.add(NewItem {
+                    persona,
+                    recipient: me.clone(),
+                    class: Class::AfterFirstUnlock,
+                    kind: Kind::VolumeKey,
+                    provenance: Provenance::ArcaGenerated,
+                    account: &account,
+                    scope: &encode_copy_scope(&key_id, &disk, group, &home_uuid),
+                    value: v.as_ref(),
+                }));
+                (key_id, v, Some(m.id))
+            }
+        };
+        if value.len() != VALUE_LEN {
+            return reply(status::INTERNAL);
+        }
+        let info = LoadInfo { key_id, uuid: disk, group, high_water: 0, owner_uid: 0, owner_label: owner_label(user, persona), older_read_only: false };
+        let key: &[u8; 32] = value.as_ref()[..32].try_into().unwrap();
+        match self.keyring.as_mut().unwrap().load(&info, key) {
+            Ok(()) => {}
+            Err(e) if e == libc::EEXIST => {}
+            Err(_) => {
+                // Not usable: don't keep a copy the kernel never saw.
+                if let (Some(id), Ok(s)) = (new, self.volume_store(user, persona, false)) {
+                    let _ = s.delete(&id, &Access { persona, recipient: &me });
+                }
+                return reply(status::INTERNAL);
+            }
+        }
+        self.note_group_key(user, persona, key_id);
+        let mut out = key_id.to_vec();
+        out.extend_from_slice(&group.to_le_bytes());
+        out.extend_from_slice(&home_uuid);
+        ok(out)
+    }
+
     fn volume_op(&mut self, name: &str, op: u16, body: &[u8], item: &mut Option<ItemId>) -> Reply {
         use crate::volume::{decode_scope, encode_scope, owner_label, LoadInfo, RECIPIENT, SERVICES, VALUE_LEN};
         let verified = std::mem::take(&mut self.verified);
@@ -1160,10 +1366,22 @@ impl State {
             }
             return reply(status::DENIED);
         }
+        if op == volume_op::GK_LOAD {
+            return self.gk_load(name, &user, &mut r);
+        }
         let persona = field!(r.str(caps::PERSONA)).to_string();
         let me = tri!(Recipient::service(RECIPIENT));
         let label = owner_label(&user, &persona);
         match op {
+            volume_op::GK_ADOPT | volume_op::GK_DROP => {
+                let disk = field!(r.array::<16>());
+                field!(r.end());
+                // Only a disk this person's Arca holds the key of.
+                if self.disk_name(&user, &disk).is_none() {
+                    return reply(status::DENIED);
+                }
+                self.gk_adopt_or_drop(name, op, &user, &persona, disk, verified, item)
+            }
             volume_op::VK_MINT => {
                 let uuid = field!(r.array::<16>());
                 let group = field!(r.u64());
@@ -1307,23 +1525,38 @@ impl State {
                 *item = Some(m.id);
                 // A key group's only: a stick's key goes through VK_FORGET,
                 // with the person verified.
-                if !decode_scope(&m.scope).is_some_and(|(_, _, g)| g != 0) {
+                let Some((_, home, group)) = decode_scope(&m.scope).filter(|&(_, _, g)| g != 0) else {
                     return reply(status::DENIED);
+                };
+                let who = Access { persona: &persona, recipient: &me };
+                // Its copies for backup disks go with it: the group is
+                // crypto-erased there too (backup.md §10).
+                let copies: Vec<(ItemId, [u8; 16])> = tri!(store.list(&who))
+                    .into_iter()
+                    .filter(|c| c.kind == Kind::VolumeKey)
+                    .filter_map(|c| crate::volume::decode_copy_scope(&c.scope).filter(|&(_, _, g, h)| g == group && h == home).map(|(k, ..)| (c.id, k)))
+                    .collect();
+                for (id, _) in &copies {
+                    tri!(store.delete(id, &who));
                 }
-                tri!(store.delete(&m.id, &Access { persona: &persona, recipient: &me }));
+                tri!(store.delete(&m.id, &who));
                 if user != MACHINE_USER && self.stores.get(&user).is_some_and(|s| s.state() == LockState::Unlocked) {
                     tri!(self.rotate_persona_wrapping_secret(&user, &persona));
                 } else {
                     tri!(self.bump_rollback_counter());
                 }
+                let gone: Vec<[u8; 16]> = copies.iter().map(|(_, k)| *k).chain([key_id]).collect();
                 if let Some(ids) = self.group_keys.get_mut(&user) {
-                    ids.retain(|(_, k)| k != &key_id);
+                    ids.retain(|(_, k)| !gone.contains(k));
                 }
-                match self.keyring.as_mut().unwrap().drop_key(&key_id) {
-                    Ok(()) => ok(Vec::new()),
-                    Err(e) if e == libc::ENOENT => ok(Vec::new()),
-                    Err(_) => reply(status::INTERNAL),
+                for k in &gone {
+                    match self.keyring.as_mut().unwrap().drop_key(k) {
+                        Ok(()) => {}
+                        Err(e) if e == libc::ENOENT => {}
+                        Err(_) => return reply(status::INTERNAL),
+                    }
                 }
+                ok(Vec::new())
             }
             volume_op::PERSONA_DESTROY => {
                 field!(r.end());
@@ -1341,7 +1574,7 @@ impl State {
                 let keys: Vec<[u8; 16]> = tri!(store.list(&who))
                     .into_iter()
                     .filter(|m| m.kind == Kind::VolumeKey)
-                    .filter_map(|m| decode_scope(&m.scope).map(|(k, _, _)| k))
+                    .filter_map(|m| decode_scope(&m.scope).or_else(|| crate::volume::decode_group_scope(&m.scope)).map(|(k, _, _)| k))
                     .collect();
                 if let Some(ring) = self.keyring.as_mut() {
                     for k in &keys {
@@ -2697,6 +2930,12 @@ impl State {
                         tri!(s.unlock(&a));
                     }
                 }
+                // Recently deleted sign-ins past their 30 days go at login,
+                // whether or not Passwords is opened. A failure here doesn't
+                // fail the login; the next Passwords call tries again.
+                if let Err(e) = self.purge_deleted(&user) {
+                    eprintln!("arcad: purging Recently deleted for {user}: {e:?}");
+                }
                 ok(Vec::new())
             }
             op::V_LOCK => {
@@ -2910,7 +3149,7 @@ impl State {
                     let metas = tri!(store.list(&Access { persona: &persona, recipient: &vol_recipient }));
                     for m in metas {
                         if m.kind == Kind::VolumeKey {
-                            if let Some((k, _, group)) = crate::volume::decode_scope(&m.scope) {
+                            if let Some((k, _, group)) = crate::volume::decode_group_scope(&m.scope) {
                                 if group != 0 && !key_ids.contains(&k) {
                                     key_ids.push(k);
                                 }
@@ -2977,12 +3216,10 @@ impl State {
                         if m.kind != Kind::VolumeKey {
                             continue;
                         }
-                        let Some((key_id, uuid, group)) = crate::volume::decode_scope(&m.scope) else {
+                        // Its folders' key and the copies of it on backup disks.
+                        let Some((key_id, uuid, group)) = crate::volume::decode_group_scope(&m.scope) else {
                             continue;
                         };
-                        if group == 0 {
-                            continue;
-                        }
                         let (_, v) = {
                             let store = self.stores.get(&user).unwrap();
                             tri!(store.release(&m.id, &who, None))
@@ -5052,3 +5289,5 @@ fn zeroize_array(b: &mut [u8; 32]) {
 #[cfg(all(feature = "legacy-smime-integration", any(target_os = "freebsd", all(test, feature = "host-openssl-tests"))))]
 pub use smime::integration;
 mod smime;
+pub mod passwords;
+pub use passwords::{parse_recipient, recipient_text};

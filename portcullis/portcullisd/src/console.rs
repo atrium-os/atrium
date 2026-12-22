@@ -280,7 +280,10 @@ pub fn spawn_raw(s: &Spec) -> io::Result<(OwnedFd, OwnedFd, i32)> {
         env.push(format!("USER={}", s.owner));
         env.extend(s.env.iter().cloned());
     } else {
-        env.push(format!("PATH=/{IN_JAIL}"));
+        // The toolbox first, then the app's own commands (its bundle's
+        // `bin/`, the jail's `/bin`): they run as the app, as its window
+        // does, so a console reaches nothing more (notes.md §6).
+        env.push(format!("PATH=/{IN_JAIL}:/bin"));
         // The jail has no terminal database: the toolbox carries the one
         // entry, so the shell's line editing works and doesn't complain.
         env.push(format!("TERMCAP=/{IN_JAIL}/termcap"));

@@ -1,0 +1,29 @@
+[package]
+name = "atrium-edit"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Text Editor (docs/spec/text-editor.md): plain text and Markdown, opened from Files or the picker and saved back the same way. No network."
+
+[lib]
+name = "atrium_edit"
+path = "src/lib.rs"
+
+[[bin]]
+name = "atrium-edit"
+path = "src/bin/atrium-edit.rs"
+
+[dependencies]
+atrium-chrome = { path = "../atrium-chrome" }
+atrium-open = { path = "../atrium-open" }
+fresco-client = { path = "../fresco-client" }
+libc = "0.2"
+limen = { path = "../limen" }
+pergola = { path = "../pergola" }
+
+[profile.release]
+panic = "abort"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

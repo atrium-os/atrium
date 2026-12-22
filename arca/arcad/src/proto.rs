@@ -322,6 +322,82 @@ pub mod sigillum_op {
     pub const P_LIST: u16 = 0x92;
 }
 
+/// Passwords' ops (0x100..0x10F, passwords.md §3): only
+/// [`crate::label::Label::Passwords`], for the person and persona of its
+/// connection. A sign-in is a `Kind::Password` item for an `https` site (in
+/// the web persona), an app (in the main persona), or one of an app's
+/// servers (`KEEP_FOR`/`GRANTED` copies in that app's persona, flagged
+/// [`APP_SERVER`]; listed so a delete or a reused password is never hidden
+/// in them, and never moved to another recipient); the Atrium persona
+/// Personal holds them all until sign-ins are kept per persona (another
+/// persona is answered `UNSUPPORTED`). Show, a site change, Delete, Put
+/// Back and passkey Delete each answer `NEEDS_VERIFICATION` first: Sigillum's
+/// sheet, with words arcad writes naming the item, is the person's yes for
+/// that one request.
+///
+/// A recipient on the wire is text: `https://host[:port]`,
+/// `app:<publisher hex>/<app id>`, or for an app's server
+/// `<scheme>://host:port` (shown only; `PW_SET` takes it back unchanged).
+pub mod pw_op {
+    /// (empty, or the page before's last row as `u64 created | id[16]`) →
+    /// `u32 n | u8 more | n × (id[16] | str recipient | str account | u64
+    /// created | u64 updated | u8 flags)`; flags [`REUSED`],
+    /// [`VERIFY_EACH_USE`] and [`APP_SERVER`]. One page: the rows after that
+    /// one, by (created, id), that fit one frame; `more` says ask again
+    /// after this page's last row. Reused is worked out at the first page.
+    pub const PW_LIST: u16 = 0x100;
+    /// `id[16]` → the value, after the sheet.
+    pub const PW_REVEAL: u16 = 0x101;
+    /// `u8 new | [id[16] if not new] | str recipient | str account | u8 value
+    /// (0 keep, 1 given, 2 generate) | [bytes value if given]` → `id[16]`.
+    /// Moving an existing item to another recipient, and any change to a
+    /// verify-each-use item, needs the sheet. A new value for an existing
+    /// item puts the old one in Recently deleted first.
+    pub const PW_SET: u16 = 0x102;
+    /// `id[16]` → nothing, after the sheet: the item goes to Recently
+    /// deleted, and every handle to it is dropped.
+    pub const PW_DELETE: u16 = 0x103;
+    /// (empty, or the last row's `u64 created | id[16]`) → passkeys: `u32 n
+    /// | u8 more | n × (id[16] | str rp_id | str account | u64 created)`,
+    /// metadata only, paged as [`PW_LIST`].
+    pub const PW_PASSKEYS: u16 = 0x104;
+    /// `id[16]` → nothing, after the sheet.
+    pub const PW_DELETE_PASSKEY: u16 = 0x105;
+    /// (empty, or the last row's `u64 deleted | id[16]`) → Recently
+    /// deleted, as [`PW_LIST`] but by (deleted, id); `updated` is when it
+    /// was deleted.
+    pub const PW_DELETED: u16 = 0x106;
+    /// `id[16]` → nothing, after the sheet: back with its site or app.
+    pub const PW_RESTORE: u16 = 0x107;
+    pub const FIRST: u16 = 0x100;
+    pub const LAST: u16 = 0x10F;
+    pub const REUSED: u8 = 1;
+    pub const VERIFY_EACH_USE: u8 = 2;
+    /// A password an app keeps for one of its servers.
+    pub const APP_SERVER: u8 = 4;
+    /// The most rows one page carries (fewer when they don't fit a frame).
+    pub const MAX_LIST: usize = 4096;
+    /// How long Recently deleted keeps an item, seconds. It keeps at most
+    /// `caps::ITEMS_PER_GROUP` for one Arca persona and class: one more
+    /// lets the oldest go for good.
+    pub const KEEP_DELETED: u64 = 30 * 86_400;
+    /// The service recipient Recently deleted items are moved to; no
+    /// service may be configured under this name.
+    pub const DELETED: &str = "arca-deleted";
+    /// The longest password Passwords sets.
+    pub const MAX_VALUE: usize = 1024;
+}
+
+/// A workspace's asks, relayed by portcullisd (passwords.md §12.1).
+pub mod ws_op {
+    /// Root only (portcullisd, after the person's press in the Terminal):
+    /// `str user | str persona | str workspace | u16 op | body`, run as
+    /// `Label::Workspace`. arcad decides what a workspace may do: of the
+    /// Passwords ops, `PW_LIST`, `PW_SET` for a new sign-in with a
+    /// generated password, and `PW_DELETE` after the sheet.
+    pub const WS_ASK: u16 = 0x110;
+}
+
 /// Network shares' ops (0xA0..), network-shares.md §5. A share is
 /// `crate::share::read_share`'s wire. Items for a share live in the user's
 /// main persona with the share as recipient, class while-unlocked (a lock
@@ -435,6 +511,28 @@ pub mod volume_op {
     /// secret (`tpm-boot.md` §4.5, `tessera-encryption.md` §9). Only
     /// `atrium-volumes` or `dispensatord`, user store unlocked.
     pub const PERSONA_ROTATE: u16 = 0xBB;
+    /// `owner | disk uuid[16]` → `key_id[16] | u64 group | key_uuid[16]`:
+    /// "Back up <persona> to this disk" (backup.md §13.2). Only
+    /// dispensatord, the store unlocked, for a disk whose own key the user
+    /// holds (`DENIED` otherwise), after Sigillum's `VERIFY_USER` with
+    /// words naming the persona and the disk by that key's name
+    /// (`NEEDS_VERIFICATION` first). arcad stores a copy of the persona's
+    /// one key group key scoped to the disk ([`crate::volume::COPY_SCOPE_LEN`])
+    /// and loads it for the disk's uuid; the reply is what
+    /// `TESSERA_IOC_GROUP_ADOPT` needs. Asked again for the same disk, the
+    /// same copy. `UNSUPPORTED`: the persona has no key group, or more
+    /// than one.
+    pub const GK_ADOPT: u16 = 0xBC;
+    /// `str user | disk uuid[16]` → `u32 n | n × (key_id[16] | u64 group)`:
+    /// a backup disk was mounted, or its person logged in. Only
+    /// dispensatord. arcad loads the copies it holds for that disk in each
+    /// of the user's unlocked personas (a locked persona's stays out).
+    pub const GK_LOAD: u16 = 0xBD;
+    /// `owner | disk uuid[16]` → nothing: "Stop backing
+    /// up <persona> here". Only dispensatord, after Sigillum's
+    /// `VERIFY_USER`. The copy item goes and the kernel drops its key; the
+    /// versions stay on the disk, sealed. `DENIED`: no copy for that disk.
+    pub const GK_DROP: u16 = 0xBE;
     pub const SLOT_LEN: usize = crate::recovery::SLOT_LEN;
     pub const CODE_MAX: usize = 64;
     /// Longest label.

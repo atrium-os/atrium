@@ -61,7 +61,7 @@ pub fn reserve_window(
 
 // Called only under a trusted parent. Never adopt an existing link, an
 // unexpected owner or a group-writable service directory.
-fn directory(path: &Path, uid: u32, mode: u32) -> io::Result<()> {
+pub(crate) fn directory(path: &Path, uid: u32, mode: u32) -> io::Result<()> {
     match fs::DirBuilder::new().mode(mode).create(path) {
         Ok(()) => std::os::unix::fs::chown(path, Some(uid), Some(uid))?,
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}

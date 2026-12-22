@@ -1612,7 +1612,12 @@ fn stick_menu(sticks: &[atrium_media::Volume], note: Option<&str>) -> (Vec<MenuI
         };
         // A sealed stick's name from format, else its device.
         let name = if v.label.trim().is_empty() || v.part.starts_with("share-") { v.part.as_str() } else { v.label.trim() };
-        let text = if v.locked {
+        let text = if v.backup && !v.locked {
+            // Its versions are shown in Settings, Backup; here only Eject.
+            // An older copy is only read, to restore from.
+            let older = if v.older { ", older copy, read-only for restore" } else { "" };
+            format!("{name} · {whose}backup disk, {} free{older}", human_size(v.free_bytes))
+        } else if v.locked {
             let what = if v.older { "older copy, Locked" } else { "Locked: encrypted stick from another machine or persona" };
             format!("{name} · {what}")
         } else {
@@ -2204,7 +2209,7 @@ mod tests {
     }
 
     fn stick(p: &str) -> atrium_media::Volume {
-        atrium_media::Volume { part: p.into(), label: String::new(), mountpoint: format!("/media/{p}"), size_bytes: 80_000_000, free_bytes: 1_900_000_000 / 100, read_only: false, persona: String::new(), locked: false, recovery: false, older: false }
+        atrium_media::Volume { part: p.into(), label: String::new(), mountpoint: format!("/media/{p}"), size_bytes: 80_000_000, free_bytes: 1_900_000_000 / 100, read_only: false, persona: String::new(), locked: false, recovery: false, older: false, backup: false, uuid: String::new() }
     }
 
     #[test]
@@ -2218,6 +2223,17 @@ mod tests {
         assert_eq!(labels[2], "da1p1 · Locked: encrypted stick from another machine or persona");
         assert_eq!(labels[3], "Enter its recovery code in Scrinium");
         assert_eq!(parts, [None, Some("da0p1".to_string()), None, None, Some("da1p1".to_string())]);
+    }
+
+    #[test]
+    fn backup_disks_say_so_and_only_eject() {
+        let b2 = || atrium_media::Volume { persona: "work".into(), label: "Shelf".into(), mountpoint: String::new(), recovery: true, backup: true, ..stick("da2p1") };
+        let (items, parts) = stick_menu(&[b2()], None);
+        let labels: Vec<String> = items.iter().map(|m| m.label.clone()).collect();
+        assert_eq!(labels, ["Shelf · Work, backup disk, 19 MB free", "Eject Shelf"]);
+        assert_eq!(parts, [None, Some("da2p1".to_string())]);
+        let old = atrium_media::Volume { older: true, read_only: true, ..b2() };
+        assert_eq!(stick_menu(&[old], None).0[0].label, "Shelf · Work, backup disk, 19 MB free, older copy, read-only for restore");
     }
 
     #[test]

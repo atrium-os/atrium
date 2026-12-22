@@ -239,6 +239,7 @@ impl Exec for Local {
                 object_cache: false,
                 hosts: vec![],
                 hosts_default: true,
+                screenshots: false,
             })
             .collect();
         out.sort_by(|a, b| a.name.cmp(&b.name));

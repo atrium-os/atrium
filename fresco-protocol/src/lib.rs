@@ -178,6 +178,11 @@ pub mod control {
     /// parent's owner, only while it has the keys: it can hand them to
     /// what it embeds, never take them from another app.
     pub const OP_WINDOW_FOCUS_EMBED:    u16 = 0x050c;
+    /// As `OP_WINDOW_FOCUS_EMBED`, for the child shown in the slot under
+    /// one point of the parent (limen.md §6: Tab into one of several
+    /// slots, such as Mail's recipient fields): `WindowFocusEmbedAtPayload`,
+    /// no reply, the same checks.
+    pub const OP_WINDOW_FOCUS_EMBED_AT: u16 = 0x050f;
     /// A window guards one rect of itself (navigator-ui.md §6.4: the
     /// Navigator's prompt row): `WindowGuardPayload`, no reply. frescod
     /// watches it like a credential slot (whole on screen, nothing composed
@@ -187,6 +192,13 @@ pub mod control {
     /// `credential::STILL_NS` up to the press. Only the window's owner;
     /// `rect: None` drops the guard.
     pub const OP_WINDOW_GUARD:          u16 = 0x050d;
+    /// The caller's window is kept out of every screen capture
+    /// (screenshot.md §3.3): `WindowCaptureExcludePayload`, no reply. Only
+    /// the window's owner, and one way: it can't be taken back. It never
+    /// hides the window from the screen or the person's own viewer. A new
+    /// op rather than a `WindowHints` field, so apps built before it still
+    /// decode.
+    pub const OP_WINDOW_CAPTURE_EXCLUDE: u16 = 0x050e;
 
     /// Deadline-lane sponsorship request (scheduler federation §1.1,
     /// Laminar phase J): the client asks frescod — the vblank deadline
@@ -240,6 +252,10 @@ pub mod control {
     /// auto-detect eligibility (`docs/spec/game-mode.md` §2.3); never keys on
     /// `OP_WM_SET_RENDERING`.
     pub const OP_WM_GAME_ACTIVITY:      u16 = 0x052e;
+    /// A picture of what is on screen (screenshot.md §3.1), from forum-wm
+    /// alone: `WmCapturePayload` → `WmCaptureReply`, with the picture as a
+    /// sealed memfd of BGRA rows when `ok`.
+    pub const OP_WM_CAPTURE:            u16 = 0x052f;
 
     // Async events (server → client). Sent with envelope flag
     // ASYNC_EVENT (aqueduct::envelope::flags::ASYNC_EVENT).
@@ -750,6 +766,51 @@ pub struct WmWindowActivity {
     pub high_cadence: bool,
 }
 
+/// `OP_WINDOW_CAPTURE_EXCLUDE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowCaptureExcludePayload {
+    pub window_id: u32,
+}
+
+/// What `OP_WM_CAPTURE` takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WmCaptureWhat {
+    Screen,
+    /// One window composed on its own, with its pop-ups and slots, over
+    /// an opaque fill: nothing under or over it is in the picture.
+    /// `(window, owner uid)`: frescod refuses a window whose owner is not
+    /// that uid, so a reused window id can't name another app's window.
+    Surface(u32, u32),
+    /// `[x, y, w, h]` in screen pixels.
+    Rect([i32; 4]),
+}
+
+/// `OP_WM_CAPTURE`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WmCapturePayload {
+    pub what: WmCaptureWhat,
+    /// The client windows that may show (at most [`WM_CAPTURE_MAX_KEEP`],
+    /// more is refused). Every other client window in the frame is grey,
+    /// as capture-excluded ones are, so a window that maps between Forum's
+    /// look and the frame is grey too. frescod's own surfaces are not
+    /// client windows and always show.
+    pub keep: Vec<u32>,
+}
+
+/// The most windows one `OP_WM_CAPTURE` may name to keep.
+pub const WM_CAPTURE_MAX_KEEP: usize = 1024;
+
+/// Reply to `OP_WM_CAPTURE`. With `ok`, one fd: a sealed memfd of
+/// `height` rows of `width * 4` bytes, BGRA.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct WmCaptureReply {
+    pub ok: bool,
+    pub width: u32,
+    pub height: u32,
+    /// Why not, when not `ok`.
+    pub reason: String,
+}
+
 /// Reply to `OP_WM_GAME_ACTIVITY`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct WmGameActivityReply {
@@ -1203,6 +1264,15 @@ pub struct WindowRequestClosePayload {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowFocusParentPayload {
     pub window_id: u32,
+}
+
+/// `OP_WINDOW_FOCUS_EMBED_AT`: the parent window and a point in it
+/// (window pixels) inside the slot whose child gets the keys.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct WindowFocusEmbedAtPayload {
+    pub window_id: u32,
+    pub x: f32,
+    pub y: f32,
 }
 
 /// `OP_WINDOW_GUARD`: the caller's window and the rect it guards

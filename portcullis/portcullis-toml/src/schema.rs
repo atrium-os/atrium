@@ -135,6 +135,20 @@ pub struct RolesSection {
     /// `[roles.editor-extension]`: an Artifex plugin (dev-tools.md §3.8).
     #[serde(rename = "editor-extension")]
     pub editor_extension: Option<EditorExtensionSection>,
+    /// `[roles.pinned]`: the program that draws the app's pinned Limen
+    /// roles (`contact-picker`, `contact-field` for Contacts, contacts.md
+    /// §14), run by limend for another app's embed.
+    pub pinned: Option<PinnedSection>,
+}
+
+/// `[roles.pinned]`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PinnedSection {
+    /// Its program, a path in the bundle: run as the app's own uid in the
+    /// embedding app's persona, with no capability of the app's and only
+    /// what its role mounts.
+    pub entry: String,
 }
 
 /// `[roles.editor-extension]`.
@@ -478,6 +492,32 @@ pub struct PerformanceSection {
 /// `extra` captures unknown keys for the validator to warn about
 /// without rejecting (forward compat). All known capability keys
 /// are explicit fields.
+/// Whether a person-grantable capability still leaves the app its console.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Console {
+    /// The grant only serves the app's own use (a bar item, asking for a
+    /// screenshot, posting its alarms): the app stays the person's, console
+    /// and all.
+    Kept,
+    /// The person may grant it, but an app holding it counts as the
+    /// system's and has no console: the grant reaches past the app's own
+    /// data (any site's bytes, protected media keys), so its files are not
+    /// for editing by hand (homes.md §4, H5).
+    Lost,
+}
+
+/// The system-only capabilities a person may allow an ordinary app
+/// (curia.md §13); every other system-only name is restricted. The one
+/// list both [`Capabilities::restricted`] and
+/// [`Capabilities::part_of_system`] read, so they cannot drift apart.
+pub const PERSON_GRANTABLE: &[(&str, Console)] = &[
+    ("net-fetch", Console::Lost),
+    ("protected-media", Console::Lost),
+    ("status-item", Console::Kept),
+    ("screen-capture", Console::Kept),
+    ("alarms", Console::Kept),
+];
+
 #[derive(Debug, Default, Clone, Deserialize, Serialize)]
 pub struct Capabilities {
     pub graphics:   Option<String>,             /* "fresco-socket", "vulkan-socket", "fresco" or "vulkan" */
@@ -682,11 +722,35 @@ pub struct Capabilities {
     /// socket. The app never draws in the bar.
     #[serde(rename = "status-item")]
     pub status_item: Option<bool>,
+    /// Ask Forum for a picture of the screen (screenshot.md §3.2), over
+    /// forum-wm's `forum-capture/` socket. Each picture is the person's
+    /// press on Forum's own overlay, which names this app; the app never
+    /// reads the screen.
+    #[serde(rename = "screen-capture")]
+    pub screen_capture: Option<bool>,
+    /// Ring alarms (clock.md §5): Praeco's alarm post, which sounds, stays
+    /// until Stop or Snooze and passes quiet hours, over praecod's
+    /// `praeco-alarm/` socket. Praeco takes an alarm only in its shape
+    /// (due now, once, a few an hour); the person grants it.
+    pub alarms: Option<bool>,
+    /// Show and answer ringing alarms (clock.md §5): praecod's
+    /// `praeco-alarm/` socket, where praecod knows the lock screen by the
+    /// launch registry and takes its Stop or Snooze while the seat is
+    /// locked. Restricted to the lock screen (Vestibulum).
+    #[serde(rename = "alarm-surface")]
+    pub alarm_surface: Option<bool>,
     /// The person's printers (printing.md §6.4): add, identify, rename,
     /// share and remove them, and see and clear print history, over
     /// prelumd's `print/` socket. Restricted to the settings app.
     #[serde(rename = "printers-configure")]
     pub printers_configure: Option<bool>,
+    /// The backup service (backup.md §14): horreumd's `horreum/` socket,
+    /// where horreumd knows Settings and Files by the launch registry
+    /// (delete a version from Settings, restore one into a new folder from
+    /// Files, each confirmed on Sigillum's sheet), and dispensatord lets
+    /// its holder list backup disks and choose which persona goes to one.
+    /// Restricted to Settings and Files.
+    pub backups: Option<bool>,
     /// An output device driver (vinculum-audio): add an output to choragusd
     /// and read that output's mix over `audio-device/`. It hears no app's
     /// own samples and sets no app's level (lyra-external-device.md).
@@ -754,11 +818,21 @@ impl Capabilities {
         matches!(toml::Value::try_from(self), Ok(toml::Value::Table(t)) if t.is_empty())
     }
 
+    /// Read with [`PERSON_GRANTABLE`].
     /// The system-only capabilities this asks for (homes.md §4, decision
     /// H5): an app holding any of them is part of the system, whose files
     /// are not the person's to edit by hand, so it has no console.
     pub fn system_only(&self) -> Vec<&'static str> {
-        let all = [
+        self.system_only_table().into_iter().filter(|(_, v)| *v == Some(true)).map(|(n, _)| n).collect()
+    }
+
+    /// Every system-only capability's name, held or not.
+    pub fn system_only_names() -> Vec<&'static str> {
+        Capabilities::default().system_only_table().into_iter().map(|(n, _)| n).collect()
+    }
+
+    fn system_only_table(&self) -> [(&'static str, Option<bool>); 37] {
+        [
             ("window-management", self.window_management), ("forum-control", self.forum_control),
             ("app-launch", self.app_launch), ("audio-control", self.audio_control),
             ("media-control", self.media_control), ("removable-media", self.removable_media),
@@ -768,21 +842,32 @@ impl Capabilities {
             ("network-configure", self.network_configure), ("vpn-use", self.vpn_use), ("vpn-configure", self.vpn_configure), ("navigator-page", self.navigator_page),
             ("navigator-broker", self.navigator_broker), ("notification-shelf", self.notification_shelf),
             ("removable-files", self.removable_files), ("file-picker", self.file_picker),
-            ("home-files", self.home_files), ("consoles", self.consoles), ("app-grants", self.app_grants), ("open-attachments", self.open_attachments), ("calendar-updates", self.calendar_updates), ("workspaces", self.workspaces), ("bluetooth-control", self.bluetooth_control), ("status-item", self.status_item), ("printers-configure", self.printers_configure),
+            ("home-files", self.home_files), ("consoles", self.consoles), ("app-grants", self.app_grants), ("open-attachments", self.open_attachments), ("calendar-updates", self.calendar_updates), ("workspaces", self.workspaces), ("bluetooth-control", self.bluetooth_control), ("status-item", self.status_item), ("screen-capture", self.screen_capture), ("alarms", self.alarms), ("alarm-surface", self.alarm_surface), ("printers-configure", self.printers_configure), ("backups", self.backups),
             ("audio-device", self.audio_device), ("net-fetch", self.net_fetch),
             ("protected-media", self.protected_media), ("network-portal", self.network_portal),
-        ];
-        all.into_iter().filter(|(_, v)| *v == Some(true)).map(|(n, _)| n).collect()
+        ]
+    }
+
+    /// The system-only capabilities that make an app part of the system,
+    /// so it has no console (homes.md §4, H5): `system_only` less what an
+    /// ordinary app may be granted by its person for its own use (a bar
+    /// item, asking for a screenshot), which says nothing about the app
+    /// being the system's.
+    pub fn part_of_system(&self) -> Vec<&'static str> {
+        self.system_only().into_iter()
+            .filter(|n| !PERSON_GRANTABLE.iter().any(|(g, c)| g == n && *c == Console::Kept))
+            .collect()
     }
 
     /// The restricted capabilities this asks for (curia.md §13): only the
     /// system policy grants them, never a person from Settings. The
     /// system-only set less what a person may allow an ordinary app
-    /// (`net-fetch`, `protected-media`, `status-item`), plus the
+    /// (`net-fetch`, `protected-media`, `status-item`, `screen-capture`,
+    /// `alarms`), plus the
     /// validator's other restricted keys.
     pub fn restricted(&self) -> Vec<&'static str> {
         let mut out: Vec<&'static str> = self.system_only().into_iter()
-            .filter(|n| !["net-fetch", "protected-media", "status-item"].contains(n))
+            .filter(|n| !PERSON_GRANTABLE.iter().any(|(g, _)| g == n))
             .collect();
         let more = [
             ("tessera-cas-read", self.tessera_cas_read), ("usb-hid", self.usb_hid),
@@ -1055,7 +1140,11 @@ pub fn merge_capabilities(base: &Capabilities, ovr: &Capabilities) -> Capabiliti
         workspace_exec:   ovr.workspace_exec.or(base.workspace_exec),
         bluetooth_control: ovr.bluetooth_control.or(base.bluetooth_control),
         status_item:      ovr.status_item.or(base.status_item),
+        screen_capture:   ovr.screen_capture.or(base.screen_capture),
+        alarms:           ovr.alarms.or(base.alarms),
+        alarm_surface:    ovr.alarm_surface.or(base.alarm_surface),
         printers_configure: ovr.printers_configure.or(base.printers_configure),
+        backups:          ovr.backups.or(base.backups),
         audio_device:     ovr.audio_device.or(base.audio_device),
         net_fetch:        ovr.net_fetch.or(base.net_fetch),
         net_fetch_sites:  ovr.net_fetch_sites.clone().or_else(|| base.net_fetch_sites.clone()),
@@ -1128,6 +1217,45 @@ mod merge_tests {
         assert!(!caps("network = \"full\"").declares_nothing());
         assert!(!caps("decoders = []").declares_nothing());
         assert!(!caps("a-key-from-later = true").declares_nothing(), "an unknown key counts");
+    }
+
+    #[test]
+    fn screen_capture_is_a_person_s_grant_not_restricted() {
+        let caps: Capabilities = toml::from_str("screen-capture = true").expect("caps parse");
+        assert_eq!(caps.screen_capture, Some(true));
+        assert!(caps.system_only().contains(&"screen-capture"));
+        assert!(!caps.restricted().contains(&"screen-capture"), "a person may allow it, as for status-item");
+        assert!(caps.part_of_system().is_empty(), "it doesn't cost the app its console");
+        let both: Capabilities = toml::from_str("screen-capture = true\nstatus-item = true\nwindow-management = true").expect("caps parse");
+        assert_eq!(both.part_of_system(), vec!["window-management"]);
+    }
+
+    #[test]
+    fn every_system_only_name_is_restricted_or_person_grantable_once() {
+        let names = Capabilities::system_only_names();
+        for (g, _) in PERSON_GRANTABLE {
+            assert_eq!(PERSON_GRANTABLE.iter().filter(|(n, _)| n == g).count(), 1, "{g} listed twice");
+            assert!(names.contains(g), "{g} is not a system-only capability");
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for n in &names {
+            assert!(seen.insert(*n), "{n} twice in the system-only table");
+            let caps: Capabilities = toml::from_str(&format!("{n} = true")).expect("caps parse");
+            let person = PERSON_GRANTABLE.iter().find(|(g, _)| g == n);
+            assert_eq!(caps.restricted().contains(n), person.is_none(), "{n}: restricted unless person-grantable");
+            let keeps = matches!(person, Some((_, Console::Kept)));
+            assert_eq!(caps.part_of_system().contains(n), !keeps, "{n}: console as PERSON_GRANTABLE says");
+        }
+    }
+
+    #[test]
+    fn alarms_are_a_person_s_grant_and_the_lock_screen_s_surface_is_restricted() {
+        let caps: Capabilities = toml::from_str("alarms = true").expect("caps parse");
+        assert!(!caps.restricted().contains(&"alarms"), "a person allows it on the install sheet (clock.md §5)");
+        assert!(caps.part_of_system().is_empty(), "Clock keeps its console for `clock`");
+        let lock: Capabilities = toml::from_str("alarm-surface = true").expect("caps parse");
+        assert_eq!(lock.restricted(), vec!["alarm-surface"]);
+        assert_eq!(lock.part_of_system(), vec!["alarm-surface"]);
     }
 
     #[test]

@@ -123,6 +123,14 @@ pub trait Launcher: Send {
         }
         self.launch_for(app_id, embed, channel, parent_uid)
     }
+    /// A [`catalogue::Provider::Pinned`] role's app for the parent running
+    /// as `parent_uid`: its role entry, as the app's own uid in the
+    /// parent's person and persona, which the launcher's authority works
+    /// out from `parent_uid` alone. One that can't ask refuses.
+    fn launch_role(&mut self, app_id: &str, role: &str, embed: EmbedId, channel: UnixStream, parent_uid: u32) -> Result<u32, String> {
+        let _ = (app_id, embed, channel, parent_uid);
+        Err(format!("this launcher starts no {role} providers"))
+    }
     /// End the child's jail.
     fn end(&mut self, embed: EmbedId);
     /// A way to ask how much memory the child's jail uses, outside the
@@ -174,6 +182,13 @@ pub type PaneCheck = Box<dyn Fn(&str, &str) -> bool + Send + Sync>;
 
 type ConnId = u64;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NewFolder {
+    No,
+    Asked,
+    Given,
+}
+
 struct Embed {
     role: &'static catalogue::Role,
     parent: ConnId,
@@ -198,10 +213,17 @@ struct Embed {
     /// In picture-in-picture: out of the slot, in Forum's `pip` layer.
     pip: bool,
     legacy_selection_sent: bool,
+    /// A picker asked for a new folder (`Kind::NewFolder`): its one
+    /// directory may come back, once.
+    new_folder: NewFolder,
     smime_scope: Option<Option<String>>,
     smime_picker: Option<SmimePicker>,
     /// `REQUEST_PLUGIN`: the plugin's app id.
     plugin: Option<String>,
+    /// A contact role (contacts.md §14): what the parent asked first, and
+    /// whether the picker has answered (it answers once).
+    contact: Option<crate::contacts::ToChild>,
+    contact_done: bool,
     to_child: Rate,
     to_parent: Rate,
 }
@@ -618,6 +640,18 @@ fn handle(shared: &Arc<Shared>, conn: ConnId, uid: u32, opc: u16, payload: &[u8]
                     _ => Err(Reply::Refused { reason: refusal::NOT_YOURS }),
                 }
             }
+            op::FOCUS_IN => {
+                let f: proto::FocusIn = de(payload)?;
+                let st = shared.state.lock().unwrap();
+                match st.embeds.get(&f.embed) {
+                    Some(e) if e.parent == conn && e.attached => {
+                        st.to_child(e, ChildEvent::FocusIn { embed: f.embed, forward: f.forward });
+                        Ok(Reply::Ok)
+                    }
+                    Some(e) if e.parent == conn => Err(Reply::Refused { reason: refusal::NOT_ATTACHED }),
+                    _ => Err(Reply::Refused { reason: refusal::NOT_YOURS }),
+                }
+            }
             _ => Err(Reply::Refused { reason: refusal::MALFORMED }),
         }
     })();
@@ -708,7 +742,7 @@ fn request(shared: &Arc<Shared>, conn: ConnId, uid: u32, req: proto::Request, vi
     };
     // A chosen role needs no `embeds` of its own: the choice can only come
     // from a share sheet the parent opened, which did need it.
-    if let (Provider::System(_) | Provider::Worker(_) | Provider::User | Provider::Named | Provider::Plugin, Some(check)) = (role.provider, shared.embed_check.lock().unwrap().as_ref()) {
+    if let (Provider::System(_) | Provider::Worker(_) | Provider::User | Provider::Named | Provider::Plugin | Provider::Pinned(_), Some(check)) = (role.provider, shared.embed_check.lock().unwrap().as_ref()) {
         if !print_pin && !check(&app, role.name) {
             eprintln!("limend: {app} (uid {uid}) may not embed {}: not in its manifest's embeds", role.name);
             return refuse(refusal::NOT_EMBEDDABLE);
@@ -805,9 +839,9 @@ fn request(shared: &Arc<Shared>, conn: ConnId, uid: u32, req: proto::Request, vi
             Some(&(c, u)) => (c, u, false),
             None => return refuse(refusal::NO_PROVIDER),
         },
-        Provider::Worker(_) | Provider::User | Provider::Chosen | Provider::Named | Provider::Plugin => {
+        Provider::Worker(_) | Provider::User | Provider::Chosen | Provider::Named | Provider::Plugin | Provider::Pinned(_) => {
             let provider = match role.provider {
-                Provider::Worker(app) => Some((app.to_string(), None)),
+                Provider::Worker(app) | Provider::Pinned(app) => Some((app.to_string(), None)),
                 Provider::Named => pane.clone().map(|(a, p)| (a, Some(p))),
                 Provider::Plugin => plugin.clone().map(|a| (a, None)),
                 Provider::Chosen => match st.choices.remove(&conn) {
@@ -847,6 +881,7 @@ fn request(shared: &Arc<Shared>, conn: ConnId, uid: u32, req: proto::Request, vi
             } else {
                 let theirs = theirs.expect("a cold launch has a channel");
                 match &persona {
+                    None if matches!(role.provider, Provider::Pinned(_)) => shared.launcher.lock().unwrap().launch_role(&provider, role.name, embed, theirs, uid),
                     Some(p) if pane.is_some() => shared.launcher.lock().unwrap().launch_settings(&provider, embed, theirs, uid, p),
                     Some(p) => shared.launcher.lock().unwrap().launch_in(&provider, embed, theirs, uid, p),
                     None if plugin.is_some() => shared.launcher.lock().unwrap().launch_plugin(&provider, embed, theirs, uid, workspace.as_deref()),
@@ -892,7 +927,7 @@ fn request(shared: &Arc<Shared>, conn: ConnId, uid: u32, req: proto::Request, vi
     let e = Embed {
         role, parent: conn, parent_uid: uid, parent_window: req.window, z: req.z, child, child_uid, spawned, audio_ticket: None,
         child_window: None, rect: None, visible: true, bound: false, binding_generation: 0, island: with_fetch.then(Default::default), media_ready: false, attached: false, pip: false,
-        legacy_selection_sent: false, smime_scope, smime_picker: None, plugin: plugin.clone(),
+        legacy_selection_sent: false, new_folder: NewFolder::No, smime_scope, smime_picker: None, plugin: plugin.clone(), contact: None, contact_done: false,
         to_child: Rate::default(), to_parent: Rate::default(),
     };
     st.to_child(&e, ChildEvent::Attach { embed, role: role.name.into(), parent_app: app, parent_uid: uid });
@@ -1039,8 +1074,9 @@ fn request_smime_picker(shared: &Arc<Shared>, conn: ConnId, uid: u32, sheet: Emb
         role, parent: conn, parent_uid: uid, parent_window: window, z: 0, child, child_uid,
         spawned: false, audio_ticket: None, child_window: None, rect: None, visible: true,
         bound: false, binding_generation: 0, island: None, media_ready: false, attached: false, pip: false,
-        legacy_selection_sent: false, smime_scope: None,
+        legacy_selection_sent: false, new_folder: NewFolder::No, smime_scope: None,
         smime_picker: Some(SmimePicker { sheet, opened: false, delivered: false, finished: false }), plugin: None,
+        contact: None, contact_done: false,
         to_child: Rate::default(), to_parent: Rate::default(),
     };
     st.to_child(&e, ChildEvent::Attach { embed, role: "picker".into(), parent_app: catalogue::ARCA.into(), parent_uid: uid });
@@ -1187,6 +1223,40 @@ fn send(shared: &Arc<Shared>, conn: ConnId, s: proto::Send, fd: Option<OwnedFd>)
         }
         pick.opened = true;
     }
+    if e.role.name == "picker" && fd.is_none() {
+        use crate::picker::{Kind, ToChild};
+        if let Some(ToChild::Open(filter)) = ToChild::decode(&s.bytes) {
+            if filter.kind == Kind::NewFolder && e.new_folder == NewFolder::No {
+                e.new_folder = NewFolder::Asked;
+            }
+        }
+    }
+    if matches!(e.role.provider, Provider::Pinned(_)) {
+        // The first message says what is asked and is the only one a
+        // picker takes; a field then takes suggestions and Clear. A picker
+        // opens only on the person's press in the parent's window.
+        use crate::contacts::ToChild;
+        let m = ToChild::decode(&s.bytes).ok_or(Reply::Refused { reason: refusal::MALFORMED })?;
+        let fits = match (&e.contact, &m, e.role.name) {
+            (None, ToChild::Pick { .. }, "contact-picker") | (None, ToChild::Field { .. }, "contact-field") => true,
+            (Some(ToChild::Field { .. }), ToChild::Candidates { .. } | ToChild::Clear, _) => true,
+            _ => false,
+        };
+        if fd.is_some() || !fits {
+            return Err(Reply::Refused { reason: refusal::MALFORMED });
+        }
+        if matches!(m, ToChild::Pick { .. }) {
+            let window = e.parent_window;
+            if !shared.compositor.lock().unwrap().spend_press(window, catalogue::CONTACT_PRESS_MS) {
+                return Err(Reply::Refused { reason: refusal::NO_PRESS });
+            }
+        }
+        let e = st.embeds.get_mut(&s.embed).ok_or(Reply::Refused { reason: refusal::NOT_YOURS })?;
+        if e.contact.is_none() {
+            e.contact = Some(m);
+        }
+    }
+    let Some(e) = st.embeds.get_mut(&s.embed) else { return Err(Reply::Refused { reason: refusal::NOT_YOURS }) };
     if e.role.name == "web-island" && e.island.is_none() && s.bytes != b"advance" {
         return Err(Reply::Refused { reason: refusal::MALFORMED });
     }
@@ -1248,6 +1318,22 @@ fn emit(shared: &Arc<Shared>, conn: ConnId, m: proto::Emit, fd: Option<OwnedFd>)
             _ => return Err(Reply::Refused { reason: refusal::MALFORMED }),
         }
     }
+    if matches!(e.role.provider, Provider::Pinned(_)) {
+        // Only an answer to what was asked, once the slot is on screen
+        // (the person did it there), and a picker's only once.
+        use crate::contacts::ToParent;
+        let ok = match (&e.contact, ToParent::decode(&m.bytes)) {
+            (Some(asked), Some(answer)) => answer.fits(asked),
+            _ => false,
+        };
+        if !ok || e.contact_done || fd.is_some() {
+            return Err(Reply::Refused { reason: refusal::MALFORMED });
+        }
+        if !e.attached {
+            return Err(Reply::Refused { reason: refusal::NOT_ATTACHED });
+        }
+        e.contact_done = e.role.name == "contact-picker";
+    }
     if fd.is_some() && !e.role.returns_fd {
         return Err(Reply::Refused { reason: refusal::MALFORMED });
     }
@@ -1256,7 +1342,20 @@ fn emit(shared: &Arc<Shared>, conn: ConnId, m: proto::Emit, fd: Option<OwnedFd>)
     if fd.is_some() && !e.attached {
         return Err(Reply::Refused { reason: refusal::NOT_ATTACHED });
     }
-    if let Some(f) = fd.as_ref().filter(|_| e.smime_picker.is_none()) {
+    let new_folder = e.role.name == "picker"
+        && matches!(crate::picker::ToParent::decode(&m.bytes), Some(crate::picker::ToParent::NewFolder { .. }));
+    if new_folder {
+        // The folder the parent asked for, once, as an empty directory
+        // narrowed to its own insides; never a file's message with it.
+        let Some(f) = fd.as_ref() else { return Err(Reply::Refused { reason: refusal::MALFORMED }) };
+        if e.new_folder != NewFolder::Asked {
+            return Err(Reply::Refused { reason: refusal::MALFORMED });
+        }
+        if crate::fdpass::check_new_folder(f).is_err() || crate::fdpass::narrow_new_folder(f).is_err() {
+            return Err(Reply::Refused { reason: refusal::BAD_FD });
+        }
+        e.new_folder = NewFolder::Given;
+    } else if let Some(f) = fd.as_ref().filter(|_| e.smime_picker.is_none()) {
         match crate::fdpass::check_returned(f) {
             Ok(w) if crate::fdpass::narrow_returned(f, w).is_ok() => {}
             _ => return Err(Reply::Refused { reason: refusal::BAD_FD }),

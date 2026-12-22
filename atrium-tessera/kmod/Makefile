@@ -29,6 +29,7 @@ SRCS=       tessera_fs.c \
             quota_store.c \
             crypt.c \
             seal.c \
+            sealsend.c \
             tessera_crypt_ocf.c \
             tessera_keyring.c \
             tessera_format.c \

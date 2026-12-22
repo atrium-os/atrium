@@ -61,6 +61,10 @@ pub struct Policy {
     /// Absent = none.
     #[serde(default)]
     pub tessera_keys: TesseraKeysPolicy,
+    /// Which jails may open /dev/tessera_backup (`allow.tessera_backup`).
+    /// Absent = none.
+    #[serde(default)]
+    pub tessera_backup: TesseraKeysPolicy,
     /// Which jails may run virtual machines (`allow.vmm`). Absent = none.
     #[serde(default)]
     pub vmm: VmmPolicy,
@@ -2530,6 +2534,7 @@ mod kani_proofs {
             resource_control: ResourceControl::default(),
             mlock: MlockPolicy::default(),
             tessera_keys: TesseraKeysPolicy::default(),
+            tessera_backup: TesseraKeysPolicy::default(),
             vmm: VmmPolicy::default(),
             couriers: None,
             share_servers: None,

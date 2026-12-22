@@ -174,6 +174,7 @@ pub static TYPES: &[Type] = &[
     t!("application/gzip", "Gzip archive", Archive, ["gz", "tgz"], [Bytes(&[(0, b"\x1f\x8b")])], []),
     t!("application/x-xz", "XZ archive", Archive, ["xz", "txz"], [Bytes(&[(0, b"\xfd7zXZ\x00")])], []),
     t!("application/zstd", "Zstandard archive", Archive, ["zst", "tzst"], [Bytes(&[(0, b"\x28\xb5\x2f\xfd")])], []),
+    t!("application/x-bzip2", "Bzip2 archive", Archive, ["bz2", "tbz2"], [Bytes(&[(0, b"BZh")])], []),
     t!("application/x-7z-compressed", "7-Zip archive", Archive, ["7z"], [Bytes(&[(0, b"7z\xbc\xaf\x27\x1c")])], []),
     t!("application/x-tar", "Tar archive", Archive, ["tar"], [Bytes(&[(257, b"ustar")])], []),
     // Text and markup: specific before plain.

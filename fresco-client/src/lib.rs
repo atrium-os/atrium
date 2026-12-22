@@ -832,6 +832,13 @@ impl Connection {
             &fresco_protocol::WindowFocusParentPayload { window_id })
     }
 
+    /// A window with the keys gives them to the child shown in its slot
+    /// under `(x, y)` (`OP_WINDOW_FOCUS_EMBED_AT`; Tab into a slot).
+    pub fn window_focus_embed_at(&mut self, window_id: u32, x: f32, y: f32) -> io::Result<()> {
+        self.send_window_managed(control::OP_WINDOW_FOCUS_EMBED_AT,
+            &fresco_protocol::WindowFocusEmbedAtPayload { window_id, x, y })
+    }
+
     /// Guard `rect` (`[x, y, w, h]`, window pixels) of the window, or
     /// drop its guard (`OP_WINDOW_GUARD`; the Navigator's prompt row).
     pub fn window_guard(&mut self, window_id: u32, rect: Option<[i32; 4]>) -> io::Result<()> {
@@ -970,6 +977,30 @@ impl Connection {
         let m = self.wm_response(control::OP_WM_PADS)?;
         let r: fresco_protocol::WmPadsReply = decode(&m.payload).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
         Ok(r.pads)
+    }
+
+    /// A picture of the screen, an area or one window (WM only, and
+    /// frescod answers only Forum: `OP_WM_CAPTURE`, screenshot.md §3.1).
+    /// `Ok(Err(why))` when frescod refused; otherwise its size and a
+    /// sealed memfd of `height` rows of `width * 4` bytes, BGRA.
+    /// `keep`: the client windows that may show; every other is grey.
+    pub fn wm_capture(&mut self, what: fresco_protocol::WmCaptureWhat, keep: Vec<u32>) -> io::Result<Result<(u32, u32, std::os::fd::OwnedFd), String>> {
+        self.send_window_managed(control::OP_WM_CAPTURE, &fresco_protocol::WmCapturePayload { what, keep })?;
+        let m = self.wm_response(control::OP_WM_CAPTURE)?;
+        let r: fresco_protocol::WmCaptureReply = decode(&m.payload).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        if !r.ok {
+            return Ok(Err(r.reason));
+        }
+        let mut fds = self.inner.take_fds(1).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "a picture without its memfd"))?;
+        let fd = fds.pop().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "a picture without its memfd"))?;
+        Ok(Ok((r.width, r.height, fd)))
+    }
+
+    /// Keep `window_id` (one of this client's) out of every picture of the
+    /// screen: it shows grey there (`OP_WINDOW_CAPTURE_EXCLUDE`). It can't
+    /// be undone for the window.
+    pub fn window_capture_exclude(&mut self, window_id: u32) -> io::Result<()> {
+        self.send_window_managed(control::OP_WINDOW_CAPTURE_EXCLUDE, &fresco_protocol::WindowCaptureExcludePayload { window_id })
     }
 
     /// Take pad `device_id` (0: every claimed pad) back from the window

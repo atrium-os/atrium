@@ -547,6 +547,13 @@ pub struct CreateJailRequest {
     #[serde(default)]
     pub allow_tessera_keys: bool,
 
+    /// `allow.tessera_backup` for the jail: it may open
+    /// /dev/tessera_backup (copy, list, retire and restore backup
+    /// versions). Only for jails named in `policy.tessera_backup.allow_jails`
+    /// (horreumd, backup.md §13.11).
+    #[serde(default)]
+    pub allow_tessera_backup: bool,
+
     /// `allow.vmm` for the jail: its processes may create virtual machines
     /// through /dev/vmmctl. Only for jails named in `policy.vmm.allow_jails`
     /// (the Vaahana runtime). jaild loads vmm.ko for the first such jail.
@@ -1047,6 +1054,7 @@ mod tests {
             hostuuid: None,
             allow_mlock: false,
             allow_tessera_keys: false,
+            allow_tessera_backup: false,
             allow_vmm: false,
             syscall_profile: None,
             devfs_grant: None,

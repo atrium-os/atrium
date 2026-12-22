@@ -871,9 +871,39 @@ impl Store {
 
     // ── groups on disk ───────────────────────────────────────────────────
 
-    fn insert_loaded_group(&mut self, gid: [u8; 16], g: Group) -> Result<(), Error> {
+    fn insert_loaded_group(&mut self, gid: [u8; 16], mut g: Group) -> Result<(), Error> {
         if self.groups.values().any(|o| o.persona == g.persona && o.recipient == g.recipient && o.class == g.class) {
             return Err(Error::Corrupt("duplicate group"));
+        }
+        // One id in two groups is a [`Store::rehome`] a crash cut short: the
+        // copy with the higher version is the moved one, and the other goes
+        // now. Two copies of one version can't come from a move.
+        // The version is read in the clear, so the copy kept must open
+        // (its AEAD binds the version) before the other one is dropped.
+        let mut stale_here = false;
+        let mut stale_there: Vec<([u8; 16], ItemId)> = Vec::new();
+        for it in &g.items {
+            let Some(other) = self.by_item.get(&it.id) else { continue };
+            let theirs = self.groups.get(other).and_then(|o| o.items.iter().find(|r| r.id == it.id));
+            match theirs {
+                Some(t) if it.version > t.version && self.record_opens(&gid, &g, it) => stale_there.push((*other, it.id)),
+                Some(t) if it.version < t.version && self.groups.get(other).is_some_and(|o| self.record_opens(other, o, t)) => stale_here = true,
+                _ => return Err(Error::Corrupt("duplicate item id")),
+            }
+        }
+        if stale_here {
+            let by_item = &self.by_item;
+            let groups = &self.groups;
+            g.items.retain(|it| {
+                let theirs = by_item.get(&it.id).and_then(|o| groups.get(o)).and_then(|o| o.items.iter().find(|r| r.id == it.id)).map(|r| r.version);
+                theirs.is_none_or(|v| it.version > v)
+            });
+        }
+        for (other, id) in &stale_there {
+            if let Some(o) = self.groups.get_mut(other) {
+                o.items.retain(|r| r.id != *id);
+            }
+            self.by_item.remove(id);
         }
         for it in &g.items {
             if self.by_item.insert(it.id, gid).is_some() {
@@ -881,7 +911,28 @@ impl Store {
             }
         }
         self.groups.insert(gid, g);
+        let mut touched: Vec<[u8; 16]> = stale_there.iter().map(|(o, _)| *o).collect();
+        if stale_here {
+            touched.push(gid);
+        }
+        touched.sort();
+        touched.dedup();
+        for t in touched {
+            if self.groups.get(&t).is_some_and(|o| o.items.is_empty()) {
+                self.groups.remove(&t);
+                fs::remove_file(self.dir.join("groups").join(hex16(&t)))?;
+            } else {
+                self.write_group(&t)?;
+            }
+        }
         Ok(())
+    }
+
+    /// Whether a record's metadata opens under its group's keys at its version.
+    fn record_opens(&self, gid: &[u8; 16], g: &Group, it: &ItemRec) -> bool {
+        let Ok(ck) = self.class_key_for_meta(g.class) else { return false };
+        let Ok(dk) = self.data_key(gid, g, ck.key()) else { return false };
+        open(&dk, &aad_item(&self.user, g, gid, &it.id, it.version, Part::Meta), &it.meta).is_ok()
     }
 
     fn load_groups(&mut self) -> Result<(), Error> {
@@ -1341,6 +1392,108 @@ impl Store {
             return Err(e);
         }
         Ok(meta)
+    }
+
+    /// Move an item to another recipient of its persona, with a new scope,
+    /// keeping its id: sealed again under the target group at the next
+    /// version and written there first, then dropped from the old group. A
+    /// crash between the two leaves the id in both groups, and loading keeps
+    /// only the higher version ([`Store::insert_loaded_group`]), so the item
+    /// is in exactly one group. Its kind, class, account, value and creation
+    /// time go with it. Verify-each-use items move without a fresh
+    /// verification here: the caller (Arca's own Passwords ops) asks the
+    /// person first.
+    pub fn rehome(&mut self, id: &ItemId, who: &Access<'_>, to: &Recipient, scope: &[u8]) -> Result<ItemMeta, Error> {
+        self.rehome_with(id, who, to, scope, None, None)
+    }
+
+    /// [`Store::rehome`] that also sets the account and the value, in the
+    /// same sealing, so no state has one without the other.
+    pub fn rehome_with(&mut self, id: &ItemId, who: &Access<'_>, to: &Recipient, scope: &[u8], account: Option<&str>, value: Option<&[u8]>) -> Result<ItemMeta, Error> {
+        if scope.len() > caps::SCOPE || account.is_some_and(|a| a.len() > caps::ACCOUNT) || value.is_some_and(|v| v.len() > caps::VALUE) {
+            return Err(Error::BadInput("field too long"));
+        }
+        let (from, _) = self.locate(id, who)?;
+        if self.master.is_none() {
+            return Err(Error::Locked);
+        }
+        let class = self.groups[&from].class;
+        if to == who.recipient {
+            return Err(Error::BadInput("same recipient"));
+        }
+        let verified = (class == Class::VerifyEachUse).then(UserVerified::vouched_by_vestibulum);
+        let (mut meta, old) = self.release(id, who, verified)?;
+        let value = match value {
+            Some(v) => LockedBuf::from_slice(v)?,
+            None => old,
+        };
+        meta.version += 1;
+        meta.updated = now();
+        meta.recipient = to.clone();
+        meta.scope = scope.to_vec();
+        if let Some(a) = account {
+            meta.account = a.into();
+        }
+        let (target, made) = match self.find_group(who.persona, to, class) {
+            Some(g) => (g, false),
+            None => (self.new_group(who.persona, to, class)?, true),
+        };
+        if self.groups[&target].items.len() >= caps::ITEMS_PER_GROUP {
+            return Err(Error::Full);
+        }
+        let rec = match self.seal_item(&target, &meta, value.as_ref()) {
+            Ok(r) => r,
+            Err(e) => {
+                if made {
+                    self.groups.remove(&target);
+                }
+                return Err(e);
+            }
+        };
+        drop(value);
+        self.groups.get_mut(&target).unwrap().items.push(rec);
+        if let Err(e) = self.write_group(&target) {
+            let t = self.groups.get_mut(&target).unwrap();
+            t.items.retain(|r| r.id != *id);
+            if made && t.items.is_empty() {
+                self.groups.remove(&target);
+            }
+            return Err(e);
+        }
+        // The new sealing is on disk: from here the move has happened.
+        self.by_item.insert(*id, target);
+        let g = self.groups.get_mut(&from).unwrap();
+        g.items.retain(|r| r.id != *id);
+        if g.items.is_empty() {
+            self.groups.remove(&from);
+            fs::remove_file(self.dir.join("groups").join(hex16(&from)))?;
+            File::open(self.dir.join("groups"))?.sync_all()?;
+        } else {
+            self.write_group(&from)?;
+        }
+        Ok(meta)
+    }
+
+    /// Every item of `persona` for which `want(recipient)` holds, metadata
+    /// only, for Arca's own Passwords ops. Needs the persona unlocked; a
+    /// group whose class key isn't in memory is left out.
+    pub fn list_persona(&self, persona: &str, want: &dyn Fn(&Recipient) -> bool) -> Result<Vec<ItemMeta>, Error> {
+        if self.locked_personas.contains_key(persona) || self.afu.is_none() {
+            return Err(Error::Locked);
+        }
+        let mut out = Vec::new();
+        for (gid, g) in &self.groups {
+            if g.persona != persona || !want(&g.recipient) {
+                continue;
+            }
+            let Ok(ck) = self.class_key_for_meta(g.class) else { continue };
+            let dk = self.data_key(gid, g, ck.key())?;
+            for idx in 0..g.items.len() {
+                out.push(self.meta_of(gid, idx, &dk)?);
+            }
+        }
+        out.sort_by_key(|m| (m.created, m.id));
+        Ok(out)
     }
 
     /// Delete one item.

@@ -59,3 +59,43 @@ pub use wizard::{
     PARTITION_BAR_H, PARTITION_MIN_SLIVER_PX, STEP_RAIL_COMPACT_WIDTH, STEP_RAIL_ROW_H,
     STEP_RAIL_WIDTH,
 };
+
+/// Whether `c` is a bidirectional control (U+061C, U+200E-200F,
+/// U+202A-202E, U+2066-2069). Names from elsewhere drop them before they
+/// are shown, so `evil\u{202E}txt.exe` can't read as another name.
+pub fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// `s` as a terminal may show it: control characters as `^X` or
+/// `\u{..}`, bidirectional controls as `\u{..}`, newlines and tabs kept.
+/// For command lines that print what someone else wrote (notes, cards).
+pub fn visible(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\n' | '\t' => out.push(c),
+            c if u32::from(c) < 0x20 => {
+                out.push('^');
+                out.push(char::from_u32(u32::from(c) + 0x40).unwrap_or('?'));
+            }
+            c if c.is_control() || is_bidi_control(c) => out.push_str(&format!("\\u{{{:x}}}", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod bidi_tests {
+    #[test]
+    fn bidi_controls() {
+        for c in ['\u{202E}', '\u{2066}', '\u{2069}', '\u{200F}', '\u{061C}'] {
+            assert!(super::is_bidi_control(c), "{c:?}");
+        }
+        for c in ['a', 'é', '\u{2070}', '\u{202F}', 'ש'] {
+            assert!(!super::is_bidi_control(c), "{c:?}");
+        }
+        assert_eq!(super::visible("a\x1b[2Jb\u{202E}c\u{85}\n"), "a^[[2Jb\\u{202e}c\\u{85}\n");
+    }
+}

@@ -299,6 +299,10 @@ typedef struct TESSERA_PACKED {
  * reachability sweep has freed the unflagged orphans older kmods left
  * (tessera_fs_sweep_legacy_orphans). Compat: an older kmod ignores it. */
 #define TESSERA_FEATURE_UNLINKED_FLAG   (1u << 3)
+/* A backup disk (backup.md §12): set only at format, sealed with a
+ * recovery slot. It holds received versions of adopted groups and is never
+ * the source of a backup copy. */
+#define TESSERA_FEATURE_BACKUP          (1u << 4)
 
 /* ── Journal header (4096 bytes) ─────────────────────────────────── */
 
@@ -623,7 +627,13 @@ typedef struct TESSERA_PACKED {
 	uint32_t  pad;
 	uint64_t  generation;         /* the group's generation (§8) */
 	uint8_t   mac[16];
-	uint8_t   reserved[40];
+	/* The uuid the group's keys are derived with and its units' AAD
+	 * names (tessera-encryption.md §6.3, backup.md §11): zero = the
+	 * volume's own. A group received from another volume (a backup, a
+	 * restore) keeps its origin's, so its ciphertext opens unchanged.
+	 * Set once; under the MAC when non-zero. */
+	uint8_t   key_uuid[16];
+	uint8_t   reserved[24];
 } tessera_key_group_t;
 
 #define TESSERA_QUOTA_GROUP_PREFIX  0xFFu

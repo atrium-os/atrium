@@ -10,5 +10,5 @@
 pub mod buffer;
 pub mod highlight;
 
-pub use buffer::{CodeBuffer, Edit, Motion, Point, Selection};
+pub use buffer::{fold, CodeBuffer, Edit, Motion, Point, Selection};
 pub use highlight::{Highlight, Span, Tag};

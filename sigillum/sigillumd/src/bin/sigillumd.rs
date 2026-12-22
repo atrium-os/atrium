@@ -77,6 +77,7 @@ fn main() -> ExitCode {
             Ok(_) => env_uid("SIGILLUM_PORTCULLIS_UID"),
             Err(_) => Some(0),
         },
+        horreum_uid: env_uid("SIGILLUM_HORREUM_UID"),
     };
     // `SIGILLUM_MAIL_SIGNERS`: `app_id publisher-hex` entries, `;` between.
     let mail_signers = std::env::var("SIGILLUM_MAIL_SIGNERS").map(|v| v.split(';').filter(|e| !e.trim().is_empty()).filter_map(parse_web_broker).collect()).unwrap_or_default();

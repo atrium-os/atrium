@@ -127,6 +127,7 @@ dependencies = [
  "libc",
  "p256",
  "portcullis-peer",
+ "portcullis-policy",
  "psl",
  "sha2",
  "sigillum-proto",
@@ -234,6 +235,13 @@ name = "atrium-open"
 version = "0.1.0"
 dependencies = [
  "atrium-fdpass",
+ "libc",
+]
+
+[[package]]
+name = "atrium-sysstats"
+version = "0.1.0"
+dependencies = [
  "libc",
 ]
 
@@ -1310,6 +1318,7 @@ dependencies = [
 name = "portcullis-cli"
 version = "0.1.0"
 dependencies = [
+ "atrium-sysstats",
  "jaild",
  "portcullis-identity",
  "portcullis-ipc",
@@ -1529,6 +1538,7 @@ dependencies = [
  "fresco-protocol",
  "libc",
  "portcullis-peer",
+ "portcullis-policy",
  "postcard",
  "serde",
  "tabula",

@@ -29,6 +29,8 @@ fresco-client = { path = "../fresco-client" }
 fresco-protocol = { path = "../fresco-protocol" }
 limen = { path = "../limen" }
 atrium-media = { path = "../dispensator/media" }
+horreum = { path = "../horreum" }
+portcullis-peer = { path = "../portcullis/portcullis-peer" }
 atrium-types = { path = "../atrium-types" }
 # OpenApps and OpenFile (opening-files.md §6.2).
 portcullis-ipc = { path = "../portcullis/portcullis-ipc" }

@@ -124,6 +124,34 @@ test_format_open_round_trip(void)
 	free(d);
 }
 
+/* A backup disk's flag is set only when asked for, and nothing else is let
+ * through the features field. */
+static void
+test_backup_feature(void)
+{
+	for (int want = 0; want < 3; want++) {
+		struct mem_disk *d = calloc(1, sizeof *d);
+		d->next_sector = 1;
+		tessera_block_io_t io = mk_io(d);
+		tessera_format_opts_t opts;
+		memset(&opts, 0, sizeof opts);
+		opts.total_sectors = 2048;
+		opts.journal_sectors = 64;
+		opts.features = want == 0 ? 0 : want == 1 ?
+		    TESSERA_FEATURE_BACKUP : (1u << 30);
+		CHECK(tessera_volume_format(&io, &opts) == TESSERA_OK);
+		tessera_volume_t *v = NULL;
+		CHECK(tessera_volume_open(&io, &v) == TESSERA_OK);
+		if (v != NULL) {
+			uint32_t f = tessera_volume_feature_flags(v);
+			CHECK(((f & TESSERA_FEATURE_BACKUP) != 0) == (want == 1));
+			CHECK((f & (1u << 30)) == 0);
+			tessera_volume_close(v);
+		}
+		free(d);
+	}
+}
+
 static void
 test_open_without_format(void)
 {
@@ -399,6 +427,7 @@ main(void)
 	printf("test_volume: format + open + dual-SB recovery + tree reachability\n");
 	test_format_open_round_trip();
 	test_open_without_format();
+	test_backup_feature();
 	test_sb_a_corruption();
 	test_sb_b_corruption();
 	test_dual_corruption();

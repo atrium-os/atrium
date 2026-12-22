@@ -84,6 +84,7 @@ mod freebsd {
                 share_registry: None,
                 file_manager: None,
                 services: Vec::new(),
+                passwords: None,
             },
             policy: addr::Policy { grant_private_network: grant },
             pool: Mutex::new(Pool::default()),

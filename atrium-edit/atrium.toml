@@ -1,0 +1,28 @@
+# Text Editor (docs/spec/text-editor.md): plain text and Markdown. Files come
+# only as descriptors, from Files (the document channel) or the system
+# picker; a type opened from Files is written back in place where the place
+# allows it. No network, no workers: the only parsing is UTF-8, in safe
+# Rust, bounded to 16 MB.
+[app]
+id          = "org.atrium.edit"
+name        = "Text Editor"
+version     = "0.1.0"
+entry       = "bin/atrium-edit"
+description = "Write and edit plain text and Markdown."
+icon        = "note-pencil"
+
+[capabilities]
+graphics  = "fresco"
+network   = "none"
+# Copy and paste through Tabula, each with a press.
+clipboard = true
+# The system picker, for Open and Save As.
+embeds    = ["picker"]
+
+[resources]
+# Up to 16 documents of at most 16 MB, as text and as a rope.
+memory = "512M"
+
+[[opens]]
+types = ["text/plain", "text/markdown"]
+mode  = "edit"

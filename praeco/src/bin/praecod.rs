@@ -110,6 +110,17 @@ fn main() -> ExitCode {
             shared_sweep.run_expiry_sweeper();
         });
     }
+    // The alarm socket (clock.md §5): only jails holding `alarms` see it.
+    {
+        let path = std::env::var("PRAECO_ALARM_SOCKET").unwrap_or_else(|_| praeco::alarm_desk::SOCKET.into());
+        if let Some(dir) = std::path::Path::new(&path).parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        match bind_praeco_listener_with(std::path::Path::new(&path), |p| atrium_listen::listener(p)) {
+            Ok((alarm_listener, _)) => serve_alarms(alarm_listener, registry.clone(), reminders.clone(), shared.subscribers(), act.clone()),
+            Err(e) => eprintln!("praecod: bind {path}: {e}; no alarms"),
+        }
+    }
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         let Ok((uid, _)) = portcullis_peer::uid_gid(stream.as_raw_fd()) else { continue };
@@ -122,6 +133,84 @@ fn main() -> ExitCode {
         });
     }
     ExitCode::SUCCESS
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// Seat states that ring: the person is at this seat, locked or not
+/// (locked, the lock surface draws the card).
+fn rings(state: praeco::seat::SeatState) -> bool {
+    matches!(state, praeco::seat::SeatState::ActiveUnlocked | praeco::seat::SeatState::ActiveLocked)
+}
+
+fn serve_alarms(
+    listener: std::os::unix::net::UnixListener,
+    registry: String,
+    reminders: std::sync::Arc<praeco::reminders::Mailbox>,
+    shelves: Vec<u32>,
+    activation: String,
+) {
+    let desk = std::sync::Arc::new(praeco::alarm_desk::Desk::default());
+    let shelves: std::sync::Arc<[u32]> = shelves.into();
+    {
+        let (desk, reminders) = (desk.clone(), reminders.clone());
+        std::thread::spawn(move || loop {
+            std::thread::sleep(praeco::alarm_desk::TICK);
+            desk.tick(now_ms(), &|owner| rings(reminders.seat_state(owner)));
+        });
+    }
+    let slots = std::sync::Arc::new(praeco::alarm_desk::Slots::default());
+    let gate = std::sync::Arc::new(std::sync::Mutex::new(tabula::gate::Frescod::new(&activation)));
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { continue };
+            let Ok((uid, _)) = portcullis_peer::uid_gid(stream.as_raw_fd()) else { continue };
+            if stream.set_read_timeout(Some(praeco::alarm_desk::FIRST_MESSAGE)).is_err() {
+                continue;
+            }
+            let (desk, reminders, registry, shelves, slots, gate) = (desk.clone(), reminders.clone(), registry.clone(), shelves.clone(), slots.clone(), gate.clone());
+            std::thread::spawn(move || {
+                // The person must have granted `alarms` to the installed
+                // manifest; the mount alone isn't the gate.
+                let poster = |uid: u32| {
+                    let reg = portcullis_peer::AppRegistry::load(&registry).ok()?;
+                    let (owner, app) = reg.resolve(uid)?;
+                    if owner == praeco::proto::SYSTEM_USER || app.is_empty() || app.contains('/') || app.starts_with('.') {
+                        return None;
+                    }
+                    let manifest = std::fs::read(std::path::Path::new(portcullis_policy::APPS_DIR).join(app).join("atrium.toml")).ok()?;
+                    let policy = portcullis_policy::Policy::load(&portcullis_policy::Policy::user_path(owner)).ok()?;
+                    if !policy.alarms_granted(app, &portcullis_policy::hash_manifest(&manifest)) {
+                        return None;
+                    }
+                    let persona = reg.persona(uid).flatten().unwrap_or("").to_string();
+                    Some(praeco::alarms::Poster { owner: owner.to_string(), app: app.to_string(), persona })
+                };
+                let on_seat = |owner: &str| rings(reminders.seat_state(owner));
+                let pressed = |token: [u8; 16], by: u32| {
+                    use fresco_protocol::activation::{purpose, Consume, ConsumeResult};
+                    use tabula::gate::Gate;
+                    let mut g = gate.lock().unwrap_or_else(|e| e.into_inner());
+                    matches!(g.consume(Consume { token, presenter_uid: by, purpose: purpose::ACTION }), ConsumeResult::Ok { .. })
+                };
+                // The lock screen: Vestibulum launched by Ostiarius as `_login`.
+                let lock_surface = |uid: u32| {
+                    portcullis_peer::AppRegistry::load(&registry).ok().and_then(|r| r.resolve(uid).map(|(o, a)| o == "_login" && a == "org.atrium.vestibulum")).unwrap_or(false)
+                };
+                let locked = |owner: &str| reminders.seat_state(owner) == praeco::seat::SeatState::ActiveLocked;
+                let ctx = praeco::alarm_desk::Ctx { desk: &desk, shelves: &shelves, poster: &poster, on_seat: &on_seat, now: &now_ms, pressed: &pressed, lock_surface: &lock_surface, locked: &locked };
+                let Some(_slot) = slots.take(uid, praeco::alarm_desk::is_surface(uid, &ctx)) else { return };
+                if let Ok(conn) = aqueduct::Connection::wrap(stream) {
+                    let _ = praeco::alarm_desk::serve(conn, uid, &ctx);
+                }
+            });
+        }
+    });
 }
 
 #[cfg(test)]

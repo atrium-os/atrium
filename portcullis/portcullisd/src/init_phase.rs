@@ -108,6 +108,7 @@ pub fn run_init(
         hostuuid: None,
         allow_mlock: false,
         allow_tessera_keys: false,
+        allow_tessera_backup: false,
         allow_vmm: false,
         syscall_profile: None,
         devfs_grant: None,

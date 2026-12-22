@@ -21,6 +21,8 @@
 //! | `MAKE_CURRENT` 0x0D | postcard [`Eject`] (the part) | `u8 status`, then postcard `String`: "Use this copy as current" for an older copy opened read-only (§8): Sigillum verifies the person, arcad lowers its key's high-water mark to this copy, and it is mounted writable |
 //! | `FORGET` 0x0E | postcard [`Eject`] (the part) | `u8 status`, then postcard `String`: "Forget this stick's key" for an open sealed stick of the person's (tessera-encryption.md §9): Sigillum verifies the person, arcad deletes the key and the kernel drops it; the stick is unmounted and shows Locked (openable again only with its recovery code, if it has one) |
 //! | `REMOVE_CODE` 0x0F | postcard [`Eject`] (the part) | `u8 status`, then postcard `String`: remove an open sealed stick's recovery code (tessera-encryption.md §7.4): the kernel zeroes its slot in both superblock copies, so only this machine's key opens it from then on |
+//! | `BACKUP_ADOPT` 0x11 | postcard [`Backup`] | `u8 status`, then postcard `String`: "Back up <persona> to this disk" for an open backup disk (backup.md §13.2): Sigillum verifies the person with words naming both, arcad keeps a copy of the persona's folder key for the disk, and the kernel adopts the persona's group on it |
+//! | `BACKUP_STOP` 0x12 | postcard [`Backup`] | `u8 status`, then postcard `String`: "Stop backing up <persona> here": Sigillum verifies the person, arcad deletes the disk's copy of the key and the kernel drops it; the versions stay on the disk, sealed |
 //! | `SUBSCRIBE` 0x10 | empty | `u8 status`; then `EV` 0x80 events (`ASYNC_EVENT`), postcard [`Event`]: an `Added` per volume served now, then changes |
 //!
 //! Only the session's own user and its desktop components (Forum) may ask;
@@ -56,6 +58,8 @@ pub mod op {
     pub const FORGET: u16 = 0x0E;
     pub const REMOVE_CODE: u16 = 0x0F;
     pub const SUBSCRIBE: u16 = 0x10;
+    pub const BACKUP_ADOPT: u16 = 0x11;
+    pub const BACKUP_STOP: u16 = 0x12;
     pub const EV: u16 = 0x80;
 }
 
@@ -97,6 +101,13 @@ pub struct Volume {
     /// names whose. Once opened (mounted, `read_only`), still `older`:
     /// `MAKE_CURRENT` makes it the current copy.
     pub older: bool,
+    /// A backup disk (backup.md §13.1): mounted for horreumd only,
+    /// `mountpoint` empty, never grantable or shown as a place; Eject
+    /// still works.
+    pub backup: bool,
+    /// A backup disk's volume uuid, 32 hex digits, for horreumd; empty
+    /// otherwise.
+    pub uuid: String,
 }
 
 /// Erase `part` and make it a sealed stick for `persona` (root or the
@@ -109,6 +120,16 @@ pub struct Format {
     /// Also make a recovery code (§7.4): the reply's message carries it,
     /// to be shown once.
     pub recovery: bool,
+    /// Make it a backup disk (backup.md §13.1): only with `recovery`.
+    pub backup: bool,
+}
+
+/// Back up `persona` to the backup disk `part`, or stop (backup.md §13.2).
+/// The session's user only; the person's press is Sigillum's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Backup {
+    pub part: String,
+    pub persona: String,
 }
 
 /// Open the Locked stick `part` with its recovery `code`, as `persona`'s:
@@ -236,6 +257,18 @@ pub mod server {
     pub trait Host: Send + Sync {
         /// May `uid` use this service now?
         fn allowed(&self, uid: u32) -> bool;
+        /// May `uid` list the volumes and hear them change (and nothing
+        /// more, unless it is also [`Host::allowed`])?
+        fn watches(&self, uid: u32) -> bool {
+            self.allowed(uid) || self.backups(uid)
+        }
+        /// May `uid` choose which persona is backed up to a backup disk
+        /// (`BACKUP_ADOPT`, `BACKUP_STOP`), and list and hear the volumes,
+        /// and nothing more unless it is also [`Host::allowed`]? Settings'
+        /// Backup pane (backup.md §14).
+        fn backups(&self, uid: u32) -> bool {
+            self.allowed(uid)
+        }
         /// Eject `part`: `(status, message)`. Runs on the connection's
         /// thread; the daemon hands it to its own loop and waits.
         fn eject(&self, part: &str) -> (u8, String);
@@ -279,6 +312,10 @@ pub mod server {
         /// Remove its recovery code (checked here: who, and that it's
         /// listed open, writable and with one).
         fn remove_code(&self, part: &str) -> (u8, String);
+        /// Back up a persona to a backup disk, or stop (checked here: who,
+        /// the request, and that it's listed as an open backup disk,
+        /// writable to start).
+        fn backup(&self, b: &Backup, stop: bool) -> (u8, String);
     }
 
     pub struct Shared {
@@ -319,15 +356,15 @@ pub mod server {
             }
             st.volumes = volumes;
             let host = &self.host;
-            st.subscribers.retain(|(uid, tx)| host.allowed(*uid) && evs.iter().all(|e| tx.send(e.clone()).is_ok()));
+            st.subscribers.retain(|(uid, tx)| host.watches(*uid) && evs.iter().all(|e| tx.send(e.clone()).is_ok()));
         }
 
         pub fn list(&self, uid: u32) -> Option<Vec<Volume>> {
-            self.host.allowed(uid).then(|| self.state.lock().unwrap().volumes.clone())
+            self.host.watches(uid).then(|| self.state.lock().unwrap().volumes.clone())
         }
 
         fn subscribe(&self, uid: u32) -> Option<(Vec<Volume>, mpsc::Receiver<Event>)> {
-            if !self.host.allowed(uid) {
+            if !self.host.watches(uid) {
                 return None;
             }
             let (tx, rx) = mpsc::channel();
@@ -397,6 +434,21 @@ pub mod server {
                 return (status::NOT_FOUND, format!("{part} is not an open sealed stick"));
             }
             self.host.forget(part)
+        }
+
+        pub fn backup(&self, uid: u32, b: &Backup, stop: bool) -> (u8, String) {
+            if uid != 0 && !self.host.allowed(uid) && !self.host.backups(uid) {
+                return (status::NOT_ALLOWED, "only the session's user may choose what is backed up".into());
+            }
+            if !valid_field(&b.part, 32, true) || !valid_field(&b.persona, 64, true) {
+                return (status::MALFORMED, "malformed".into());
+            }
+            // An older copy is only read (to restore from): nothing new
+            // starts on it, though a backup there may still be stopped.
+            if !self.state.lock().unwrap().volumes.iter().any(|v| v.part == b.part && v.backup && !v.locked && (stop || !v.read_only)) {
+                return (status::NOT_FOUND, format!("{} is not an open backup disk", b.part));
+            }
+            self.host.backup(b, stop)
         }
 
         pub fn remove_code(&self, uid: u32, part: &str) -> (u8, String) {
@@ -631,6 +683,13 @@ pub mod server {
                     };
                     conn.send_message(CLASS, op::REMOVE_CODE, flag::IS_RESPONSE, &enc(st, &msg))?;
                 }
+                op::BACKUP_ADOPT | op::BACKUP_STOP => {
+                    let (st, msg) = match postcard::from_bytes::<Backup>(&m.payload) {
+                        Ok(b) => shared.backup(uid, &b, m.op == op::BACKUP_STOP),
+                        Err(_) => (status::MALFORMED, "malformed".into()),
+                    };
+                    conn.send_message(CLASS, m.op, flag::IS_RESPONSE, &enc(st, &msg))?;
+                }
                 op::SUBSCRIBE => {
                     let Some((now, rx)) = shared.subscribe(uid) else {
                         conn.send_message(CLASS, op::SUBSCRIBE, flag::IS_RESPONSE, &[status::NOT_ALLOWED])?;
@@ -726,6 +785,10 @@ pub mod client {
 
     pub fn remove_code(sock: &Path, part: &Eject) -> Result<String, (u8, String)> {
         status_call(sock, op::REMOVE_CODE, part)
+    }
+
+    pub fn backup(sock: &Path, b: &Backup, stop: bool) -> Result<String, (u8, String)> {
+        status_call(sock, if stop { op::BACKUP_STOP } else { op::BACKUP_ADOPT }, b)
     }
 
     fn status_call<T: Serialize>(sock: &Path, o: u16, v: &T) -> Result<String, (u8, String)> {
@@ -837,6 +900,14 @@ mod tests {
         fn allowed(&self, uid: u32) -> bool {
             uid == self.0.load(Ordering::SeqCst)
         }
+        /// 65064 stands for horreumd.
+        fn watches(&self, uid: u32) -> bool {
+            self.allowed(uid) || uid == 65064 || self.backups(uid)
+        }
+        /// 1101 stands for Settings (the `backups` capability).
+        fn backups(&self, uid: u32) -> bool {
+            self.allowed(uid) || uid == 1101
+        }
         fn eject(&self, part: &str) -> (u8, String) {
             if part == "da1s1" { (status::BUSY, "busy".into()) } else { (status::OK, format!("{part} ejected")) }
         }
@@ -881,10 +952,13 @@ mod tests {
         fn remove_code(&self, part: &str) -> (u8, String) {
             (status::OK, format!("{part}'s recovery code is removed"))
         }
+        fn backup(&self, b: &Backup, stop: bool) -> (u8, String) {
+            (status::OK, format!("{} {} {}", if stop { "stop" } else { "adopt" }, b.persona, b.part))
+        }
     }
 
     fn vol(p: &str) -> Volume {
-        Volume { part: p.into(), mountpoint: format!("/media/{p}"), size_bytes: 1 << 26, free_bytes: 1 << 25, read_only: false, label: String::new(), persona: String::new(), locked: false, recovery: false, older: false }
+        Volume { part: p.into(), mountpoint: format!("/media/{p}"), size_bytes: 1 << 26, free_bytes: 1 << 25, read_only: false, label: String::new(), persona: String::new(), locked: false, recovery: false, older: false, backup: false, uuid: String::new() }
     }
 
     /// Over a real socket: list, subscribe, eject, a session change.
@@ -1023,7 +1097,7 @@ mod tests {
     fn format_is_the_session_users_or_roots() {
         let shared = server::Shared::new(Box::new(H(Arc::new(AtomicU32::new(1000)))));
         shared.update(vec![vol("da0p1"), Volume { mountpoint: String::new(), locked: true, ..vol("da1p1") }], &[]);
-        let f = |part: &str| Format { part: part.into(), persona: "work".into(), label: "Work stick".into(), recovery: false };
+        let f = |part: &str| Format { part: part.into(), persona: "work".into(), label: "Work stick".into(), recovery: false, backup: false };
         assert_eq!(shared.format(1000, &f("da0p1")).0, status::OK);
         assert_eq!(shared.format(0, &f("da1p1")).0, status::OK, "a locked stick can be erased");
         assert_eq!(shared.format(2000, &f("da0p1")).0, status::NOT_ALLOWED);
@@ -1068,6 +1142,50 @@ mod tests {
         assert_eq!(shared.make_current(2000, "da1p1").0, status::NOT_ALLOWED);
         assert_eq!(shared.make_current(1000, "da0p1").0, status::NOT_FOUND, "a current stick");
         assert_eq!(shared.make_current(1000, "da2p1").0, status::NOT_FOUND, "not opened yet");
+    }
+
+    #[test]
+    fn backup_needs_an_open_backup_disk() {
+        let shared = server::Shared::new(Box::new(H(Arc::new(AtomicU32::new(1000)))));
+        let disk = Volume { persona: "personal".into(), mountpoint: String::new(), backup: true, recovery: true, ..vol("da1p1") };
+        let older = Volume { read_only: true, older: true, ..disk.clone() };
+        let locked = Volume { locked: true, ..Volume { part: "da3p1".into(), ..disk.clone() } };
+        let stick = Volume { persona: "personal".into(), ..vol("da4p1") };
+        shared.update(vec![disk, Volume { part: "da2p1".into(), ..older }, locked, stick], &[]);
+        let b = |part: &str| Backup { part: part.into(), persona: "work".into() };
+        assert_eq!(shared.backup(1000, &b("da1p1"), false), (status::OK, "adopt work da1p1".into()));
+        assert_eq!(shared.backup(2000, &b("da1p1"), false).0, status::NOT_ALLOWED);
+        assert_eq!(shared.backup(1000, &b("da4p1"), false).0, status::NOT_FOUND, "a sealed stick is no backup disk");
+        assert_eq!(shared.backup(1000, &b("da3p1"), false).0, status::NOT_FOUND, "Locked");
+        assert_eq!(shared.backup(1000, &b("da2p1"), false).0, status::NOT_FOUND, "an older copy is only read");
+        assert_eq!(shared.backup(1000, &b("da2p1"), true).0, status::OK, "but may be stopped");
+        assert_eq!(shared.backup(1000, &Backup { persona: "w\nx".into(), ..b("da1p1") }, false).0, status::MALFORMED);
+    }
+
+    #[test]
+    fn a_watcher_lists_and_does_nothing_else() {
+        let shared = server::Shared::new(Box::new(H(Arc::new(AtomicU32::new(1000)))));
+        let disk = Volume { persona: "personal".into(), mountpoint: String::new(), backup: true, uuid: "ab".repeat(16), ..vol("da1p1") };
+        shared.update(vec![disk.clone()], &[]);
+        assert_eq!(shared.list(65064), Some(vec![disk]));
+        assert_eq!(shared.list(2000), None);
+        assert_eq!(shared.eject(65064, "da1p1").0, status::NOT_ALLOWED);
+        assert_eq!(shared.backup(65064, &Backup { part: "da1p1".into(), persona: "work".into() }, false).0, status::NOT_ALLOWED);
+        assert_eq!(shared.forget(65064, "da1p1").0, status::NOT_ALLOWED);
+    }
+
+    #[test]
+    fn settings_chooses_what_is_backed_up_and_does_nothing_else() {
+        let shared = server::Shared::new(Box::new(H(Arc::new(AtomicU32::new(1000)))));
+        let disk = Volume { persona: "personal".into(), mountpoint: String::new(), backup: true, uuid: "ab".repeat(16), ..vol("da1p1") };
+        shared.update(vec![disk.clone(), vol("da2p1")], &[]);
+        assert_eq!(shared.list(1101).map(|v| v.len()), Some(2));
+        let b = Backup { part: "da1p1".into(), persona: "work".into() };
+        assert_ne!(shared.backup(1101, &b, false).0, status::NOT_ALLOWED, "reaches the daemon");
+        assert_ne!(shared.backup(1101, &b, true).0, status::NOT_ALLOWED);
+        assert_eq!(shared.eject(1101, "da2p1").0, status::NOT_ALLOWED);
+        assert_eq!(shared.forget(1101, "da1p1").0, status::NOT_ALLOWED);
+        assert_eq!(shared.remove_code(1101, "da1p1").0, status::NOT_ALLOWED);
     }
 
     #[test]

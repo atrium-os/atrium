@@ -75,11 +75,24 @@ pub const PROTO_VERSION: u32 = 1;
 /// app-composition.md C6, dev-tools.md §3.5): name, the installed bundle
 /// that serves it. Each holds no capability and runs as its system worker
 /// rule's uid, in a one-shot jail per call.
-pub const SYSTEM_WORKERS: &[(&str, &str)] = &[("image", IMAGE_DECODE_APP)];
+/// Limen roles with a pinned provider (contacts.md §14): started only
+/// through `ExecRoleProvider`. Implementing one never makes an app a
+/// provider limend may start through `ExecInstance` with its whole manifest.
+pub const PINNED_ROLES: &[&str] = &["contact-picker", "contact-field"];
+
+pub const SYSTEM_WORKERS: &[(&str, &str)] = &[("image", IMAGE_DECODE_APP), ("archive", ARCHIVE_DECODE_APP), ("contacts", CONTACTS_DECODE_APP)];
 
 /// The image decoder (`SystemWorker { name: "image" }`): navigator-image's
 /// decoders in a jail of their own.
 pub const IMAGE_DECODE_APP: &str = "org.atrium.image-decode";
+
+/// The archive decoder (`SystemWorker { name: "archive" }`, archive.md):
+/// zip and tarballs listed and read in a jail of their own.
+pub const ARCHIVE_DECODE_APP: &str = "org.atrium.archive-decode";
+
+/// The vCard decoder (`SystemWorker { name: "contacts" }`, contacts.md
+/// §12): address book files read in a jail of their own.
+pub const CONTACTS_DECODE_APP: &str = "org.atrium.contacts-decode";
 
 /// The bundle that serves the system worker `name`, if there is one.
 pub fn system_worker_app(name: &str) -> Option<&'static str> {
@@ -266,6 +279,23 @@ pub enum Request {
         persona:  String,
     },
 
+    /// ★ limend only: the provider of a pinned Limen role (contacts.md
+    /// §14), `org.atrium.contacts` for `contact-picker` and
+    /// `contact-field`, for the embed's parent `serves`. portcullisd starts
+    /// it only when `serves` is a launched app, `app_id` is the pinned
+    /// app for `role` and is installed by the pinned publisher. It runs the
+    /// role's entry as `app_id`'s own uid in the **parent's** person and
+    /// persona (never a persona limend names), with only what the role
+    /// needs mounted. The handoff is `ExecInstance`'s, answered
+    /// `ReadyForFdsAs`; the channel limend hands over is how limend knows
+    /// the provider, and the jail goes when limend hangs up.
+    ExecRoleProvider {
+        app_id:   String,
+        role:     String,
+        instance: Option<String>,
+        serves:   u32,
+    },
+
     /// ★ One of the caller's own workers (app-composition.md §4.1,
     /// dev-tools-plan.md M5): `worker` names a `[[workers]]` entry of the
     /// caller's INSTALLED manifest, the caller being the launched app its
@@ -428,6 +458,28 @@ pub enum Request {
         persona: Option<String>,
     },
 
+    /// What each running app of the caller's session uses (system-monitor.md
+    /// §3.1). Only System Monitor (as the installer put it), forum-wm, a
+    /// workspace and the person's own shell may ask; the last two see only
+    /// their own persona, coarsely, at most once a second.
+    Usage,
+    /// The session person's encrypted folders by persona, for Backup
+    /// (backup.md §13.11). Only horreumd (`_horreum`) may ask.
+    BackupSources,
+    /// End an instance [`Request::Usage`] listed (system-monitor.md §3.2):
+    /// SIGTERM, or SIGKILL with `force`. From System Monitor, `activation`
+    /// is its press (spent APPROVE); a workspace or the person's shell may
+    /// quit only its own persona's apps that have no window, never force,
+    /// at most four a minute.
+    QuitApp {
+        /// The instance id from `Usage`, 32 hex digits.
+        instance: String,
+        #[serde(default)]
+        force: bool,
+        #[serde(default)]
+        activation: Option<[u8; 16]>,
+    },
+
     /// `_ostiarius` forwards a credential received from vestibulum for portcullisd
     /// to verify against PAM/shadow — which it can read as root; the hashes never
     /// leave portcullisd. Same `session_launch` gate. Returns only yes/no + the
@@ -558,6 +610,27 @@ pub enum Request {
         activation: [u8; 16],
         #[serde(default)]
         app:        Option<String>,
+    },
+
+    /// ★ Hand a picture of the screen to an app (screenshot.md §3.2). Only
+    /// from forum-wm (the `org.atrium.forum-wm` session component), after
+    /// the person pressed Take or Print Screen. `instance`: the uid of the
+    /// app instance that asked, which must run for the same person and
+    /// whose installed manifest asks for `screen-capture`; `None` for the
+    /// person's Screenshot app in `persona`, started if needed. Then `ReadyForFds` and
+    /// one descriptor: a sealed memory file of exactly `height` rows of
+    /// `width * 4` bytes, BGRA. It arrives on the app's document channel as
+    /// `image/x-atrium-bgra; width=W; height=H`. Answer: `Opened`.
+    DeliverPicture {
+        #[serde(default)]
+        instance: Option<u32>,
+        /// The app it is for, and its persona (`None`: Personal); with an
+        /// instance, what that uid must still be.
+        app:      String,
+        #[serde(default)]
+        persona:  Option<String>,
+        width:    u32,
+        height:   u32,
     },
 
     /// ★ Save a download (personas.md §4.1, navigator-ui.md §6.4). Only
@@ -791,6 +864,10 @@ pub enum Request {
         /// an empty list is the default registries.
         #[serde(default)]
         hosts: Option<Vec<String>>,
+        /// Its `screenshot` command may ask Forum for pictures
+        /// (screenshot.md §6). Off unless the person turns it on.
+        #[serde(default)]
+        screenshots: Option<bool>,
     },
     /// Stop its jail (its consoles end); its files stay.
     WorkspaceStop { name: String },
@@ -851,6 +928,13 @@ pub enum Request {
     /// needs none. Answered as [`Request::WorkspaceExec`]:
     /// `WorkspaceExecStarted`, then `[procdesc, stdin, output]`.
     WorkspaceAdmin { name: String, argv: Vec<String>, #[serde(default)] activation: [u8; 16] },
+    /// Ask system service `service` (one of
+    /// `portcullis_policy::workspace_ask::SERVICES`) op `service_op` with `body` for
+    /// workspace `name` (passwords.md §12.1), after a press in the caller's
+    /// window on what the Terminal showed (purpose APPROVE). portcullisd adds
+    /// the person, the workspace's persona and the workspace; the service
+    /// decides what a workspace may do. Answer: `WorkspaceAsked`.
+    WorkspaceAsk { name: String, service: String, service_op: u16, body: Vec<u8>, #[serde(default)] activation: [u8; 16] },
 
     /// The caller's own persona (personas.md §3), read from the launch
     /// registry by its PEER UID, never from anything it sends: an app
@@ -1015,6 +1099,51 @@ pub struct AccessEntry {
     pub listen: Option<ListenAccess>,
 }
 
+/// One running app instance, for System Monitor and `portcullis apps`.
+/// One persona's encrypted folders (backup.md §13.11): the volume and key
+/// group they are in, whether its key is loaded, and each folder's quota
+/// domain with its path under the person's home.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupPersona {
+    /// `None`: Personal.
+    pub persona: Option<String>,
+    /// 32 hex digits.
+    pub volume_uuid: String,
+    pub group: u64,
+    pub open: bool,
+    pub folders: Vec<BackupFolder>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupFolder {
+    pub domain: u64,
+    /// The folder's path under the home, as `Documents` or `.atrium/apps`.
+    pub name: String,
+}
+
+/// A counter the system can't give is `None`, never 0.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppUsage {
+    /// Random, 32 hex digits: names this instance, never a later one.
+    pub instance: String,
+    pub app_id: String,
+    /// From the installed manifest, never from the app.
+    pub name: String,
+    /// `None`: Personal.
+    pub persona: Option<String>,
+    /// Seconds it has run.
+    pub running_secs: Option<u64>,
+    pub cpu_ns: Option<u64>,
+    pub memory_bytes: Option<u64>,
+    pub swap_bytes: Option<u64>,
+    pub read_bytes: Option<u64>,
+    pub write_bytes: Option<u64>,
+    pub net_rx: Option<u64>,
+    pub net_tx: Option<u64>,
+    /// Its manifest asks for a display: it may have a window.
+    pub windowed: bool,
+}
+
 /// One row of the bar's "Running in the background" list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackgroundApp {
@@ -1117,6 +1246,9 @@ pub struct WorkspaceInfo {
     pub hosts: Vec<String>,
     #[serde(default)]
     pub hosts_default: bool,
+    /// Its `screenshot` command may ask Forum for pictures.
+    #[serde(default)]
+    pub screenshots: bool,
 }
 
 /// A toolchain New workspace offers; `available` false until its layer
@@ -1363,11 +1495,20 @@ pub enum Response {
     /// A `WorkspaceExec` started (pid in the workspace's jail); three
     /// descriptors follow.
     WorkspaceExecStarted { pid: i32 },
+    /// The service's answer to a `WorkspaceAsk`: its status and body.
+    WorkspaceAsked { status: u8, body: Vec<u8> },
     /// Access → each installed app, by name.
     Access { apps: Vec<AccessEntry> },
 
     /// Answer to `BackgroundApps`.
     BackgroundApps { apps: Vec<BackgroundApp> },
+
+    /// Answer to `Usage`. `truncated`: more than 256 were running.
+    Usage { apps: Vec<AppUsage>, truncated: bool },
+
+    /// Answer to `BackupSources`: the person, their login uid, and each
+    /// persona's group.
+    BackupSources { person: String, login_uid: u32, personas: Vec<BackupPersona> },
 
     /// Answer to `Workspaces` (and to `WorkspaceNew`/`WorkspaceSet`: the
     /// list after the change).
@@ -1428,6 +1569,31 @@ pub enum Response {
         #[serde(default)]
         build_jails: Vec<WorkerJailRef>,
     },
+}
+
+/// `OpenAttachment` from an app whose installed manifest holds
+/// `open-attachments` (mail.md §8.2, archive.md §15): hand `fd`, a sealed
+/// memory file, to portcullisd at `socket` with the press that asked. It
+/// decides the type from the name and bytes and opens it in the person's
+/// default app, or in `app` (Open with…). That app's name, or why not.
+pub fn open_attachment(socket: &std::path::Path, name: &str, activation: [u8; 16], fd: std::os::fd::RawFd, app: Option<&str>) -> Result<String, String> {
+    let mut s = UnixStream::connect(socket).map_err(|e| format!("Atrium's app launcher isn't reachable ({e})"))?;
+    match round_trip(&mut s, &Request::Hello { version: PROTO_VERSION }) {
+        Ok(Response::Hello { .. }) => {}
+        Ok(r) => return Err(format!("the app launcher answered {r:?}")),
+        Err(e) => return Err(format!("the app launcher: {e}")),
+    }
+    match round_trip(&mut s, &Request::OpenAttachment { name: name.into(), activation, app: app.map(String::from) }).map_err(|e| e.to_string())? {
+        Response::ReadyForFds => {}
+        Response::Error { message } => return Err(message),
+        r => return Err(format!("an odd answer: {r:?}")),
+    }
+    send_fds(&s, &[fd]).map_err(|e| e.to_string())?;
+    match read_response(&mut s).map_err(|e| e.to_string())? {
+        Response::Opened { app, .. } => Ok(app),
+        Response::Error { message } => Err(message),
+        r => Err(format!("an odd answer: {r:?}")),
+    }
 }
 
 /// Send one request and read one response over a connected stream.

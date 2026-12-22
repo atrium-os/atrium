@@ -1847,6 +1847,7 @@ mod tests {
             object_cache: false,
             hosts: vec![],
             hosts_default: false,
+            screenshots: false,
         }
     }
 

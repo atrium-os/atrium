@@ -401,8 +401,10 @@ pub static PAD_CLAIM: std::sync::OnceLock<PadClaimFn> = std::sync::OnceLock::new
 /// Unset in frescod itself, where the frontend handles it.
 pub type FocusParentFn = Box<dyn Fn(u8, u32) + Send + Sync>;
 pub static FOCUS_PARENT: std::sync::OnceLock<FocusParentFn> = std::sync::OnceLock::new();
-/// The same for `OP_WINDOW_FOCUS_EMBED`.
-pub static FOCUS_EMBED: std::sync::OnceLock<FocusParentFn> = std::sync::OnceLock::new();
+/// The same for `OP_WINDOW_FOCUS_EMBED` (no point) and
+/// `OP_WINDOW_FOCUS_EMBED_AT` (the slot under a point).
+pub type FocusEmbedFn = Box<dyn Fn(u8, u32, Option<[f32; 2]>) + Send + Sync>;
+pub static FOCUS_EMBED: std::sync::OnceLock<FocusEmbedFn> = std::sync::OnceLock::new();
 /// What `OP_WINDOW_GUARD` does in a renderer (split mode): it goes to
 /// frescod, which watches the screen.
 pub type GuardFn = Box<dyn Fn(u8, &fresco_protocol::WindowGuardPayload) + Send + Sync>;
@@ -420,11 +422,61 @@ pub static POPUP_GRANTED: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std
 pub static WM_PADS: std::sync::OnceLock<fn() -> Vec<fresco_protocol::WmPad>> = std::sync::OnceLock::new();
 pub static WM_PAD_RELEASE: std::sync::OnceLock<fn(u32)> = std::sync::OnceLock::new();
 /// Read-only F6 / slot-cadence snapshot for Game Mode (`OP_WM_GAME_ACTIVITY`).
+/// Take a picture of the next frame with only the named client windows
+/// shown, every other greyed
+/// (`OP_WM_CAPTURE`; crate::capture in frescod), waking the render loop
+/// with the given call. Unset: none.
+pub static WM_CAPTURE: std::sync::OnceLock<fn(fresco_scene_server::capture::What, Option<u32>, Vec<u32>, &dyn Fn()) -> Result<fresco_scene_server::capture::Picture, fresco_scene_server::capture::Refused>> = std::sync::OnceLock::new();
 pub static WM_GAME_ACTIVITY: std::sync::OnceLock<fn() -> Vec<fresco_protocol::WmWindowActivity>> = std::sync::OnceLock::new();
 /// Record genuine slot/frame commits `(window_id, owner_uid)` (never `OP_WM_SET_RENDERING`).
 pub static NOTE_FRAME_COMMIT: std::sync::OnceLock<fn(u32, u32)> = std::sync::OnceLock::new();
 /// Remove cadence tracking when a window is destroyed.
 pub static NOTE_WINDOW_DESTROYED: std::sync::OnceLock<fn(u32)> = std::sync::OnceLock::new();
+
+/// The answer to `OP_WM_CAPTURE` from `uid`: a sealed memfd of the
+/// picture, or why not. Anyone but Forum is refused before anything is
+/// taken.
+fn capture_reply(op: u16, payload: &[u8], uid: Option<u32>, redraw: &crate::redraw::Redraw) -> Outbound {
+    use fresco_protocol::{WmCaptureReply, WmCaptureWhat};
+    use fresco_scene_server::capture::{sealed_memfd, What};
+    let refuse = |reason: String| Outbound {
+        op,
+        flags: flag::IS_RESPONSE,
+        payload: fresco_protocol::encode(&WmCaptureReply { reason, ..Default::default() }).unwrap_or_default(),
+        fds: Vec::new(),
+    };
+    match (uid, crate::activation::forum_uid()) {
+        (Some(u), Some(f)) if u == f => {}
+        _ => return refuse("only Forum takes pictures of the screen".into()),
+    }
+    let (what, keep) = match fresco_protocol::decode::<fresco_protocol::WmCapturePayload>(payload) {
+        Ok(p) if p.keep.len() <= fresco_protocol::WM_CAPTURE_MAX_KEEP => (match p.what {
+            WmCaptureWhat::Screen => (What::Screen, None),
+            WmCaptureWhat::Surface(id, owner) => (What::Surface(id), Some(owner)),
+            WmCaptureWhat::Rect(r) => (What::Rect(r), None),
+        }, p.keep),
+        _ => return error_reply(op, &DispatchError::BadPayload),
+    };
+    let Some(ask) = WM_CAPTURE.get() else {
+        return refuse("this frescod takes no pictures".into());
+    };
+    let (what, owner) = what;
+    let pic = match ask(what, owner, keep, &|| redraw.wake()) {
+        Ok(p) => p,
+        Err(e) => return refuse(e.to_string()),
+    };
+    let fd = match sealed_memfd(&pic.px) {
+        Ok(fd) => fd,
+        Err(e) => return refuse(format!("couldn't hand the picture over: {e}")),
+    };
+    let reply = WmCaptureReply { ok: true, width: pic.width, height: pic.height, reason: String::new() };
+    Outbound {
+        op,
+        flags: flag::IS_RESPONSE,
+        payload: fresco_protocol::encode(&reply).unwrap_or_default(),
+        fds: vec![Arc::new(fd)],
+    }
+}
 
 /// Who an event goes to (threat model §2.5.2 "input splits the same way").
 /// Every event names a window. It reaches that window's owner and the WM
@@ -909,15 +961,28 @@ pub fn reader_loop(
 
         /* An exclusive gamepad claim (fresco-capabilities.md §4). No reply;
          * the answer is EV_GAMEPAD_CLAIM. */
-        let focus_hook = match msg.op {
-            fresco_protocol::control::OP_WINDOW_FOCUS_PARENT => FOCUS_PARENT.get(),
-            fresco_protocol::control::OP_WINDOW_FOCUS_EMBED => FOCUS_EMBED.get(),
-            _ => None,
-        };
-        if matches!(msg.op, fresco_protocol::control::OP_WINDOW_FOCUS_PARENT | fresco_protocol::control::OP_WINDOW_FOCUS_EMBED) {
-            if let Some(f) = focus_hook {
+        if msg.op == fresco_protocol::control::OP_WINDOW_FOCUS_PARENT {
+            if let Some(f) = FOCUS_PARENT.get() {
                 if let Ok(p) = fresco_protocol::decode::<fresco_protocol::WindowFocusParentPayload>(&msg.payload) {
                     f(client_id, p.window_id);
+                }
+                continue;
+            }
+        }
+        if msg.op == fresco_protocol::control::OP_WINDOW_FOCUS_EMBED {
+            if let Some(f) = FOCUS_EMBED.get() {
+                if let Ok(p) = fresco_protocol::decode::<fresco_protocol::WindowFocusParentPayload>(&msg.payload) {
+                    f(client_id, p.window_id, None);
+                }
+                continue;
+            }
+        }
+        if msg.op == fresco_protocol::control::OP_WINDOW_FOCUS_EMBED_AT {
+            if let Some(f) = FOCUS_EMBED.get() {
+                if let Ok(p) = fresco_protocol::decode::<fresco_protocol::WindowFocusEmbedAtPayload>(&msg.payload) {
+                    if p.x.is_finite() && p.y.is_finite() {
+                        f(client_id, p.window_id, Some([p.x, p.y]));
+                    }
                 }
                 continue;
             }
@@ -939,6 +1004,15 @@ pub fn reader_loop(
 
         /* The user's override of exclusive pad claims, from the WM only
          * (reaching the WM socket is the grant, as for every OP_WM_*). */
+        /* A picture of the screen (screenshot.md §3.1): forum-wm alone,
+         * which asks the person first; other window managers' clients
+         * hold the WM socket too, so the uid is checked as well. The
+         * reader waits for the next frame (at most a second): forum-wm's
+         * later requests on this connection wait with it. */
+        if wm_grant && msg.op == fresco_protocol::control::OP_WM_CAPTURE {
+            let _ = out.send(capture_reply(msg.op, &msg.payload, peer_uid, &redraw));
+            continue;
+        }
         if wm_grant && msg.op == fresco_protocol::control::OP_WM_PADS {
             let pads = WM_PADS.get().map(|f| f()).unwrap_or_default();
             let payload = fresco_protocol::encode(&fresco_protocol::WmPadsReply { pads }).unwrap_or_default();

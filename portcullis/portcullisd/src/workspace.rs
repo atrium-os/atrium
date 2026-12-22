@@ -257,12 +257,18 @@ case "$reply" in
 esac
 "#;
 
+/// `arca-pass` (passwords.md §12): the person's sign-ins, asked of the
+/// terminal it runs in (OSC 7770 `pass`, `arca_pass` has the words and the
+/// framed answers), which answers only while the tty reads quietly.
+/// Tested by scripts/arca-pass-script-test.py.
+const PASS_WRAPPER: &str = include_str!("ws-bin/arca-pass");
+
 /// Write the workspace tools (once per change), root's and read-only.
 fn ensure_ws_bin() -> Result<PathBuf, String> {
     let dir = PathBuf::from(WS_BIN);
     fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o755));
-    for (name, text) in [("pkg", PKG_WRAPPER), ("atrium-run", RUN_WRAPPER)] {
+    for (name, text) in [("pkg", PKG_WRAPPER), ("atrium-run", RUN_WRAPPER), ("arca-pass", PASS_WRAPPER)] {
         let f = dir.join(name);
         if fs::read_to_string(&f).ok().as_deref() != Some(text) {
             let tmp = dir.join(format!(".{name}.new"));
@@ -294,10 +300,11 @@ fn ensure_ws_bin() -> Result<PathBuf, String> {
 }
 
 /// Host tools copied into every workspace's tool folder: git's credential
-/// helper for Arca's HTTPS tokens (M9, scripts/ssh-agent-service.sh), and
+/// helper for Arca's HTTPS tokens (M9, scripts/ssh-agent-service.sh),
 /// opifex, which `cargo atrium bundle` and `make bundle` pack and sign with
-/// (a publisher key in Arca signs through the workspace's agent).
-const HOST_TOOLS: &[&str] = &["/usr/local/bin/git-credential-arca", "/usr/local/bin/opifex"];
+/// (a publisher key in Arca signs through the workspace's agent), and
+/// `screenshot` (screenshot.md §6).
+const HOST_TOOLS: &[&str] = &["/usr/local/bin/git-credential-arca", "/usr/local/bin/opifex", "/usr/local/bin/screenshot"];
 
 /// Files the jail's `/etc` starts with, from the host's.
 const ETC: &[&str] = &[
@@ -330,6 +337,10 @@ pub struct Record {
     /// exactly). Empty: [`DEFAULT_HOSTS`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hosts: Vec<String>,
+    /// Its `screenshot` command may ask Forum for pictures (screenshot.md
+    /// §6): the capture socket is mounted only then. Off by default.
+    #[serde(default)]
+    pub screenshots: bool,
 }
 
 /// The registries a `registries` workspace reaches when it lists none:
@@ -516,7 +527,7 @@ pub fn list(owner: &str) -> Result<Vec<(Record, bool)>, String> {
     if load(&root.join(SCRATCH)).is_none() {
         create(owner, Record {
             name: SCRATCH.into(), toolchain: "c".into(), persona: personal(),
-            network: "outbound".into(), uses: vec![], object_cache: false, layers: vec![], hosts: vec![],
+            network: "outbound".into(), uses: vec![], object_cache: false, layers: vec![], hosts: vec![], screenshots: false,
         })?;
     }
     let mut v = Vec::new();
@@ -663,13 +674,16 @@ pub fn duplicate(owner: &str, from: &str, to: &str) -> Result<Record, String> {
 
 /// Change its settings; a running one is stopped so the change applies.
 pub fn set(owner: &str, name: &str, network: Option<String>, uses: Option<Vec<String>>, object_cache: Option<bool>,
-           hosts: Option<Vec<String>>) -> Result<Record, String> {
+           hosts: Option<Vec<String>>, screenshots: Option<bool>) -> Result<Record, String> {
     let (home, gid) = person(owner)?;
     let dir = root_dir(&home, gid)?.join(name);
     let mut r = load(&dir).filter(|_| valid_name(name)).ok_or_else(|| format!("no workspace {name:?}"))?;
     let before: Vec<Record> = list(owner)?.into_iter().map(|(r, _)| r).collect();
     if let Some(o) = object_cache {
         r.object_cache = o;
+    }
+    if let Some(s) = screenshots {
+        r.screenshots = s;
     }
     if let Some(n) = network {
         r.network = n;
@@ -989,8 +1003,13 @@ pub fn start(owner: &str, name: &str) -> Result<Running, String> {
         .map_err(|e| format!("mount its root: {e}"))?;
 
     let mid = manifest_id(owner, name);
-    let text = format!("[app]\nid = {mid:?}\nname = {name:?}\nversion = \"1\"\nentry = \"usr/bin/true\"\n\n[capabilities]\nnetwork = {:?}\n",
-                       match r.network.as_str() { "outbound" => "full", "registries" => "loopback", _ => "none" });
+    // `screen-capture` only when the person turned screenshots on: its
+    // `screenshot` command then reaches forum-wm's capture socket
+    // (read-only). Each picture still needs the person's press on Forum's
+    // overlay, and comes back on that connection (screenshot.md §6).
+    let text = format!("[app]\nid = {mid:?}\nname = {name:?}\nversion = \"1\"\nentry = \"usr/bin/true\"\n\n[capabilities]\nnetwork = {:?}\n{}",
+                       match r.network.as_str() { "outbound" => "full", "registries" => "loopback", _ => "none" },
+                       if r.screenshots { "screen-capture = true\n" } else { "" });
     let manifest = portcullis_toml::Manifest::from_str(&text).map_err(|e| format!("its manifest: {e}"))?;
     let fail = |m: String| {
         launch::full_teardown(&jp, None);

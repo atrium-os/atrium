@@ -134,6 +134,7 @@ pub fn cmd_exec(args: &[String]) -> ExitCode {
         extra_env: vec![],
         worker: None,
         pane: None,
+        role: None,
         work: None,
         group: None,
         // The CLI's own lane: the host's table.

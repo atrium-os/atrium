@@ -7,6 +7,8 @@
 //! place, lifetime, authoritative seat check, quiet-hours suppression,
 //! and lock-screen redaction are enforced by the shell.
 
+pub mod chime;
+
 use std::collections::VecDeque;
 use std::path::Path;
 
@@ -20,6 +22,7 @@ use pergola::theme::{radius, stroke, type_size, Weight};
 use pergola::widgets::{button::Button, phosphor, Glyph};
 #[cfg(any(target_os = "freebsd", target_os = "linux"))]
 use pergola::{Align, Ctx, FlexStyle, Label, Node, View};
+pub use praeco::alarms::Card as AlarmCard;
 use praeco::proto::{urgency, Action, Notification};
 pub use praeco::quiet::{LocalClock, QuietPolicy, QuietWindow};
 pub use praeco::seat::SeatState;
@@ -171,7 +174,23 @@ pub struct Shelf {
     pub snoozed_queue: VecDeque<SnoozedReminder>,
     /// Pending audible-only chime alerts queued by [`Self::posted_chime_only`].
     pub pending_chimes: VecDeque<ChimeAlert>,
+    /// Praeco's alarm cards (clock.md §5), as it last sent them.
+    pub alarms: Vec<AlarmCard>,
+    /// The sounding alarm whose sound Choragus plays only at its floor
+    /// because the person's volume is muted or low (`AlarmFloored`).
+    pub alarm_floored: Option<u64>,
 }
+
+/// A press on an alarm card's Stop or Snooze.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AlarmPress {
+    pub token: u64,
+    pub snooze: bool,
+    pub press: Option<[u8; 16]>,
+}
+
+/// Praeco sends at most this many cards; more are dropped.
+pub const MAX_ALARM_CARDS: usize = 64;
 
 impl Default for Shelf {
     fn default() -> Self {
@@ -195,7 +214,70 @@ impl Shelf {
             silent_review: VecDeque::new(),
             snoozed_queue: VecDeque::new(),
             pending_chimes: VecDeque::new(),
+            alarms: Vec::new(),
+            alarm_floored: None,
         }
+    }
+
+    /// Choragus said whether alarm `token`'s sound is held up only by its
+    /// floor (None: nothing playing, or played at the person's level).
+    /// Returns whether that changed.
+    pub fn set_alarm_floored(&mut self, token: Option<u64>) -> bool {
+        let changed = self.alarm_floored != token;
+        self.alarm_floored = token;
+        changed
+    }
+
+    /// The line an alarm card shows under its time, if any.
+    pub fn alarm_sound_note(&self, card: &AlarmCard) -> Option<&'static str> {
+        (card.sounding && self.alarm_floored == Some(card.token)).then_some("Sound is muted: the alarm plays at half volume")
+    }
+
+    /// Praeco's cards changed. Returns whether they did.
+    pub fn set_alarms(&mut self, mut cards: Vec<AlarmCard>) -> bool {
+        cards.truncate(MAX_ALARM_CARDS);
+        if self.alarms == cards {
+            return false;
+        }
+        self.alarms = cards;
+        true
+    }
+
+    /// The alarm cards this shelf draws: its person's, only on an unlocked
+    /// seat (locked, the lock screen draws them). Every alarm that sounds
+    /// has a card to stop it, so another persona's shows too, with its
+    /// persona and without its label (clock.md §5).
+    pub fn alarm_cards(&self) -> Vec<AlarmCard> {
+        if !self.seat_state.is_unlocked() {
+            return Vec::new();
+        }
+        self.alarms
+            .iter()
+            .filter(|c| c.owner == self.user)
+            .map(|c| {
+                let mut c = c.clone();
+                if self.persona_filter.as_ref().is_some_and(|p| *p != c.persona) {
+                    c.label.clear();
+                }
+                c
+            })
+            .collect()
+    }
+
+    /// The alarm this shelf sounds: its person's sounding card, on the
+    /// active seat whether or not it is locked (the lock screen shows it
+    /// then).
+    pub fn sounding_alarm(&self) -> Option<u64> {
+        if !matches!(self.seat_state, SeatState::ActiveUnlocked | SeatState::ActiveLocked) {
+            return None;
+        }
+        self.alarms.iter().find(|c| c.owner == self.user && c.sounding).map(|c| c.token)
+    }
+
+    /// Whether a press on `token` is one this shelf may send: a card it
+    /// draws now, and Snooze only where the card offers it.
+    pub fn may_answer(&self, p: &AlarmPress) -> bool {
+        self.alarm_cards().iter().any(|c| c.token == p.token && (!p.snooze || c.can_snooze))
     }
 
     /// Construct a shelf scoped to one `(user, persona)` pair (`None` = Personal).
@@ -617,6 +699,14 @@ impl Shelf {
     }
 }
 
+/// An alarm's time, local `HH:MM`.
+pub fn alarm_time(due_ms: u64) -> String {
+    match LocalClock::at_unix(due_ms / 1000) {
+        Some(c) => format!("{:02}:{:02}", c.minute_of_day / 60, c.minute_of_day % 60),
+        None => "Alarm".to_string(),
+    }
+}
+
 /// A press on a toast's action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pressed {
@@ -639,6 +729,8 @@ pub struct ShelfView {
     pub acted: Mutable<Option<Pressed>>,
     /// Set by a click on Snooze on an unlocked reminder toast.
     pub snoozed: Mutable<Option<SnoozeRequest>>,
+    /// Set by a click on an alarm card's Stop or Snooze.
+    pub alarm_pressed: Mutable<Option<AlarmPress>>,
 }
 
 #[cfg(any(target_os = "freebsd", target_os = "linux"))]
@@ -659,6 +751,45 @@ impl View for ShelfView {
                 ..FlexStyle::default()
             },
         );
+        // Alarms first, larger than toasts, until stopped or snoozed.
+        for card in shelf.alarm_cards() {
+            ctx.key(u64::MAX / 2 + card.token);
+            let outer = ctx.push(Node::stack_filled(Axis::Vertical, Rect::new(0.0, 0.0, tw, 0.0), 0.0, if card.sounding { t.brand_fg() } else { t.border_default() }, radius::MD));
+            ctx.set_flex(outer, FlexStyle { padding: if card.sounding { 2.0 } else { stroke::DEFAULT }, align: Align::Stretch, ..FlexStyle::default() });
+            let body = ctx.push(Node::stack_filled(Axis::Vertical, Rect::new(0.0, 0.0, (tw - 4.0).max(0.0), 0.0), 6.0, t.bg_elevated(), (radius::MD - stroke::DEFAULT).max(0.0)));
+            ctx.set_flex(body, FlexStyle { padding: 14.0, ..FlexStyle::default() });
+            let hdr = ctx.push(Node::hstack(Rect::ZERO_SIZED, 6.0));
+            ctx.set_flex(hdr, FlexStyle { align: Align::Center, ..FlexStyle::default() });
+            Glyph::new(phosphor::BELL).size(14.0).color(t.brand_fg()).emit(ctx);
+            Label::new(card.app.clone()).mono().size(type_size::XS).color(t.text_secondary()).emit(ctx);
+            if shelf.persona_filter.as_ref().is_some_and(|p| *p != card.persona) {
+                Label::new(format!("· {}", card.persona.as_deref().unwrap_or("Personal"))).size(type_size::XS).color(t.text_secondary()).emit(ctx);
+            }
+            ctx.pop();
+            Label::new(alarm_time(card.due_ms)).size(type_size::XXL).weight(Weight::Semibold).emit(ctx);
+            if !card.label.is_empty() {
+                Label::new(card.label.clone()).size(type_size::SM).emit(ctx);
+            }
+            if let Some(note) = shelf.alarm_sound_note(&card) {
+                Label::new(note.to_string()).size(type_size::XS).color(t.text_secondary()).emit(ctx);
+            }
+            let row = ctx.push(Node::stack(Axis::Horizontal, Rect::ZERO_SIZED, 8.0));
+            ctx.set_flex(row, FlexStyle { padding: 0.0, ..FlexStyle::default() });
+            let token = card.token;
+            let p = self.alarm_pressed.clone();
+            ctx.place(Button::primary("Stop".to_string()).on_click(move || {
+                p.set(Some(AlarmPress { token, snooze: false, press: pergola::clipboard::current_activation() }));
+            }));
+            if card.can_snooze {
+                let p = self.alarm_pressed.clone();
+                ctx.place(Button::secondary("Snooze".to_string()).on_click(move || {
+                    p.set(Some(AlarmPress { token, snooze: true, press: pergola::clipboard::current_activation() }));
+                }));
+            }
+            ctx.pop();
+            ctx.pop();
+            ctx.pop();
+        }
         for (idx, toast) in shelf.display_toasts().into_iter().enumerate() {
             // Key by notification id when unlocked, or stable slot index when redacted.
             ctx.key(if toast.redacted {
@@ -1090,6 +1221,10 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn is_glyph(t: &str) -> bool {
+        t.chars().all(|c| ('\u{e000}'..='\u{f8ff}').contains(&c))
+    }
+
     #[cfg(any(target_os = "freebsd", target_os = "linux"))]
     #[test]
     fn the_view_names_the_app_from_the_registry_and_redacts_when_locked() {
@@ -1108,12 +1243,14 @@ mod tests {
             dismissed: Mutable::new(None),
             acted: Mutable::new(None),
             snoozed: Mutable::new(None),
+            alarm_pressed: Mutable::new(None),
         };
         let (tree, _) = pergola::view::render(&view, pergola::theme::Semantic::LIGHT);
         let texts: Vec<String> = tree
             .iter()
             .filter_map(|(_, n)| match n {
-                Node::Text { content, .. } => Some(content.clone()),
+                // Words only: the badge is a Phosphor glyph (private use area).
+                Node::Text { content, .. } if !is_glyph(content) => Some(content.clone()),
                 _ => None,
             })
             .collect();
@@ -1127,7 +1264,8 @@ mod tests {
         let locked_texts: Vec<String> = locked_tree
             .iter()
             .filter_map(|(_, n)| match n {
-                Node::Text { content, .. } => Some(content.clone()),
+                // Words only: the badge is a Phosphor glyph (private use area).
+                Node::Text { content, .. } if !is_glyph(content) => Some(content.clone()),
                 _ => None,
             })
             .collect();
@@ -1161,6 +1299,7 @@ mod tests {
             dismissed: Mutable::new(None),
             acted: Mutable::new(None),
             snoozed: Mutable::new(None),
+            alarm_pressed: Mutable::new(None),
         };
         let (tree, _) = pergola::view::render(&view, pergola::theme::Semantic::LIGHT);
         let texts: Vec<String> = tree
@@ -1347,6 +1486,49 @@ mod w19_tests {
     }
 }
 
+#[cfg(test)]
+mod alarm_tests {
+    use super::*;
+
+    fn card(token: u64, owner: &str, persona: Option<&str>, can_snooze: bool) -> AlarmCard {
+        AlarmCard { token, owner: owner.into(), app: "org.atrium.clock".into(), label: "wake".into(), due_ms: 0, sounding: token == 1, can_snooze, persona: persona.map(str::to_string) }
+    }
+
+    #[test]
+    fn alarm_cards_only_for_this_person_on_an_unlocked_seat() {
+        let mut s = Shelf::for_persona("mina", None);
+        s.set_alarms(vec![card(1, "mina", None, true), card(2, "ravi", None, true), card(3, "mina", Some("work"), true), card(4, "mina", None, false)]);
+        assert!(s.alarm_cards().is_empty(), "no seat, no cards");
+        s.set_seat_state(SeatState::ActiveLocked);
+        assert!(s.alarm_cards().is_empty(), "locked: the lock surface draws them");
+        s.set_seat_state(SeatState::ActiveUnlocked);
+        let shown: Vec<u64> = s.alarm_cards().iter().map(|c| c.token).collect();
+        assert_eq!(shown, [1, 3, 4], "this person's cards only");
+        let work = s.alarm_cards().into_iter().find(|c| c.token == 3).unwrap();
+        assert_eq!(work.label, "", "another persona's label stays hidden");
+        assert_eq!(s.sounding_alarm(), Some(1));
+        assert!(s.may_answer(&AlarmPress { token: 1, snooze: true, press: None }));
+        assert!(!s.may_answer(&AlarmPress { token: 4, snooze: true, press: None }), "no Snooze where the card has none");
+        assert!(s.may_answer(&AlarmPress { token: 4, snooze: false, press: None }));
+        assert!(!s.may_answer(&AlarmPress { token: 2, snooze: false, press: None }), "never another person's");
+        s.set_seat_state(SeatState::ActiveLocked);
+        assert!(!s.may_answer(&AlarmPress { token: 1, snooze: false, press: None }));
+        assert_eq!(s.sounding_alarm(), Some(1), "locked, it still sounds");
+        s.set_seat_state(SeatState::OtherUser);
+        assert_eq!(s.sounding_alarm(), None);
+        let card = s.alarms.iter().find(|c| c.sounding).cloned();
+        if let Some(card) = card {
+            assert_eq!(s.alarm_sound_note(&card), None, "said only when Choragus floors it");
+            assert!(s.set_alarm_floored(Some(card.token)));
+            assert!(s.alarm_sound_note(&card).is_some(), "a floored sounding alarm says the sound is muted");
+            assert!(!s.set_alarm_floored(Some(card.token)), "no change, no repaint");
+        } else {
+            panic!("the test's cards include a sounding one");
+        }
+    }
+
+}
+
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
@@ -1386,4 +1568,5 @@ mod kani_proofs {
             assert!(!matches!(seat, SeatState::ActiveUnlocked));
         }
     }
+
 }

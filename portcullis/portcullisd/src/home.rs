@@ -131,6 +131,55 @@ fn encrypt_dirs(person: &str, persona: &str, dirs: &[PathBuf], uid: u32, gid: u3
     }
 }
 
+/// horreumd's account (backup.md §13.3).
+pub const HORREUM_ACCOUNT: &str = "_horreum";
+
+/// `BackupSources` (backup.md §13.11): the person's encrypted folders by
+/// persona, from atrium-volumes, for horreumd only. Paths become names
+/// under the home; a folder outside it is left out.
+pub fn backup_sources(uid: u32, person: &str) -> portcullis_ipc::Response {
+    use portcullis_ipc::Response as R;
+    if portcullis_peer::account_uid(HORREUM_ACCOUNT).ok().flatten() != Some(uid) {
+        eprintln!("portcullisd: BackupSources REFUSED to uid {uid}");
+        return R::Error { message: "cap.backup.denied: only Backup asks for backup sources".into() };
+    }
+    let (Some(home), Ok(Some(login_uid))) = (portcullis_overlay::home_of(person), portcullis_peer::account_uid(person)) else {
+        return R::Error { message: format!("{person} has no home") };
+    };
+    use atrium_volumes::protocol::{GroupSourcesRequest, Request, Response};
+    let Some(mut c) = volumes() else { return R::Error { message: "atrium-volumes not reached".into() } };
+    match c.send(&Request::GroupSources(GroupSourcesRequest { person: person.into() })) {
+        Ok(Response::GroupSources { groups }) => R::BackupSources {
+            person: person.into(),
+            login_uid,
+            personas: backup_personas(&home, groups),
+        },
+        Ok(Response::Error { detail }) => R::Error { message: detail },
+        Ok(other) => R::Error { message: format!("atrium-volumes: unexpected {other:?}") },
+        Err(e) => R::Error { message: format!("atrium-volumes: {e}") },
+    }
+}
+
+fn backup_personas(home: &Path, groups: Vec<atrium_volumes::protocol::GroupSource>) -> Vec<portcullis_ipc::BackupPersona> {
+    groups
+        .into_iter()
+        .map(|g| portcullis_ipc::BackupPersona {
+            persona: Some(g.persona).filter(|p| p != "personal"),
+            volume_uuid: g.volume_uuid,
+            group: g.group_id,
+            open: g.open,
+            folders: g
+                .folders
+                .into_iter()
+                .filter_map(|f| {
+                    let name = Path::new(&f.path).strip_prefix(home).ok()?.to_str()?.to_string();
+                    (!name.is_empty()).then_some(portcullis_ipc::BackupFolder { domain: f.domain, name })
+                })
+                .collect(),
+        })
+        .collect()
+}
+
 /// A removed persona's folders, crypto-erased: `Ok(false)` if they were
 /// never encrypted.
 fn erase_folders(person: &str, persona: &str) -> Result<bool, String> {
@@ -779,6 +828,26 @@ pub fn mounts(home: &Path, root: &Path) -> Vec<(PathBuf, PathBuf)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_folders_are_named_under_the_home() {
+        use atrium_volumes::protocol::{GroupSource, SourceFolder};
+        let g = |persona: &str, paths: &[&str]| GroupSource {
+            persona: persona.into(),
+            volume_uuid: "00".repeat(16),
+            group_id: 7,
+            open: true,
+            folders: paths.iter().enumerate().map(|(i, p)| SourceFolder { path: (*p).into(), domain: i as u64 + 1 }).collect(),
+        };
+        let out = backup_personas(Path::new("/home/alice"), vec![
+            g("personal", &["/home/alice/Documents", "/home/alice/.atrium/apps", "/elsewhere/x", "/home/alice"]),
+            g("work", &["/home/alice/personas/work/Documents"]),
+        ]);
+        assert_eq!(out[0].persona, None);
+        assert_eq!(out[0].folders.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Documents", ".atrium/apps"]);
+        assert_eq!(out[1].persona.as_deref(), Some("work"));
+        assert_eq!(out[1].folders[0].name, "personas/work/Documents");
+    }
 
     #[test]
     fn names_and_places() {

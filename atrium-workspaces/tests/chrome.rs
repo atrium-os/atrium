@@ -38,6 +38,7 @@ fn ws(name: &str, network: &str, running: bool, uses: &[&str]) -> WorkspaceInfo 
             vec![]
         },
         hosts_default: true,
+        screenshots: false,
     }
 }
 

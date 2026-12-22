@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "arca-pass"
+version = "0.1.0"
+
+[[package]]
 name = "arrayvec"
 version = "0.7.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -459,6 +463,7 @@ dependencies = [
 name = "stoa-term"
 version = "0.1.0"
 dependencies = [
+ "arca-pass",
  "unicode-width",
  "vte",
 ]

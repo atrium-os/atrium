@@ -566,7 +566,11 @@ modes:
 - **plain**: blobs are decrypted and re-addressed with SHA-256 for the receiver. This is
   for moving data to another machine; refused for `salted` domains as today.
 - **sealed**: ciphertexts and keyed ids are copied as they are, and the receiver needs
-  the same key. This fits backups to a disk or server you don't trust (personas.md
+  the same key. A group's keys are derived with its record's `key_uuid` (zero =
+  the volume's own uuid; built 2026-12-22, `tessera_key_group_key_uuid`,
+  `tessera_key_group_set_key_uuid`, under the record's MAC when set), so a group
+  received on another volume keeps its origin's keys and its ciphertext opens there
+  unchanged (backup.md §11). This fits backups to a disk or server you don't trust (personas.md
   §4.2). It is designed here so the format allows it, and built with backups.
 
 ## 7. Sticks

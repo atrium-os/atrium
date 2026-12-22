@@ -1,0 +1,27 @@
+# Screenshot (docs/spec/screenshot.md): the pictures of the screen the
+# person takes (Print Screen, the `screenshot` command). Forum takes them;
+# portcullisd hands each one over on the document channel as a sealed
+# memory file. This app never reads the screen, and holds no
+# screen-capture grant (that would let it ask for pictures). It shows
+# them, saves them through the system picker and copies them through
+# Tabula.
+[app]
+id          = "org.atrium.screenshot"
+name        = "Screenshot"
+version     = "0.1.0"
+entry       = "bin/atrium-screenshot"
+description = "See, save and copy the screenshots you take."
+icon        = "camera"
+
+[capabilities]
+graphics       = "fresco"
+network        = "none"
+# Copy as PNG through Tabula, each with a press.
+clipboard      = true
+# The system picker, for Save.
+embeds         = ["picker"]
+
+[resources]
+# A picture being read (raw, PNG, preview), the 160 MiB of PNGs and
+# previews kept, an open Save's PNG: PEAK_BYTES in lib.rs.
+memory = "768M"

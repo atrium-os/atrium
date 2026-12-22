@@ -135,6 +135,31 @@ pub struct CodeBuffer {
     pub comment: Option<String>,
 }
 
+/// `hay` and `needle` as a search without case compares them: lowercased
+/// only when every character keeps its byte length, so an offset in the
+/// result is one in `hay`; otherwise as they are.
+fn folded<'a>(hay: &'a str, needle: &'a str, case: bool) -> (std::borrow::Cow<'a, str>, std::borrow::Cow<'a, str>) {
+    use std::borrow::Cow;
+    if case {
+        (Cow::Borrowed(hay), Cow::Borrowed(needle))
+    } else {
+        (Cow::Owned(fold(hay)), Cow::Owned(fold(needle)))
+    }
+}
+
+/// `s` with each character lowercased where its lowercase is one character
+/// of the same byte length; any other (İ, ẞ, the Kelvin sign) is kept as it
+/// is. Byte and character offsets in the result are those of `s`.
+pub fn fold(s: &str) -> String {
+    s.chars().map(|c| {
+        let mut l = c.to_lowercase();
+        match (l.next(), l.next()) {
+            (Some(d), None) if d.len_utf8() == c.len_utf8() => d,
+            _ => c,
+        }
+    }).collect()
+}
+
 impl CodeBuffer {
     pub fn new(text: &str) -> Self {
         CodeBuffer {
@@ -798,33 +823,51 @@ impl CodeBuffer {
         }
         let hay = self.text.to_string();
         let start_byte = self.text.char_to_byte(from.min(self.text.len_chars()));
-        let pos = if case {
-            hay[start_byte..].find(needle).map(|p| p + start_byte)
-        } else {
-            let (h, n) = (hay[start_byte..].to_lowercase(), needle.to_lowercase());
-            // Lowercasing can change lengths; fall back to an exact scan.
-            if h.len() == hay.len() - start_byte && n.len() == needle.len() {
-                h.find(&n).map(|p| p + start_byte)
-            } else {
-                hay[start_byte..].find(needle).map(|p| p + start_byte)
-            }
-        }?;
+        let (h, n) = folded(&hay[start_byte..], needle, case);
+        let pos = h.find(&*n).map(|p| p + start_byte)?;
         let a = self.text.byte_to_char(pos);
         Some(a..a + needle.chars().count())
     }
 
     /// Every match of `needle`, in order.
     pub fn find_all(&self, needle: &str, case: bool) -> Vec<Range<usize>> {
+        self.find_up_to(needle, case, usize::MAX).0
+    }
+
+    /// The first `max` matches of `needle`, in order, and whether there are
+    /// more. One pass over the text: the cost is the text's length, not its
+    /// length times the matches.
+    pub fn find_up_to(&self, needle: &str, case: bool, max: usize) -> (Vec<Range<usize>>, bool) {
         let mut out = Vec::new();
-        let mut from = 0;
-        while let Some(r) = self.find_from(needle, from, case) {
-            from = r.end.max(r.start + 1);
-            out.push(r);
-            if from > self.text.len_chars() {
-                break;
-            }
+        if needle.is_empty() {
+            return (out, false);
         }
-        out
+        let hay = self.text.to_string();
+        let (h, n) = folded(&hay, needle, case);
+        let width = needle.chars().count();
+        let (mut byte, mut chars) = (0usize, 0usize);
+        for (pos, _) in h.match_indices(n.as_ref()) {
+            if out.len() == max {
+                return (out, true);
+            }
+            chars += hay[byte..pos].chars().count();
+            byte = pos;
+            out.push(chars..chars + width);
+        }
+        (out, false)
+    }
+
+    /// The last match of `needle` that ends at or before `before`.
+    pub fn find_before(&self, needle: &str, before: usize, case: bool) -> Option<Range<usize>> {
+        if needle.is_empty() {
+            return None;
+        }
+        let end = self.text.char_to_byte(before.min(self.text.len_chars()));
+        let hay = self.text.slice(..self.text.byte_to_char(end)).to_string();
+        let (h, n) = folded(&hay, needle, case);
+        let pos = h.rfind(n.as_ref())?;
+        let a = self.text.byte_to_char(pos);
+        Some(a..a + needle.chars().count())
     }
 
     /// Select the next match after the primary selection (wrapping).

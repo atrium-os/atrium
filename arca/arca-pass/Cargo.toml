@@ -1,0 +1,13 @@
+[package]
+name = "arca-pass"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "A workspace's `arca-pass` asks (passwords.md §12): the words, arcad's bodies, and the Terminal's framed answers. No dependencies."
+
+[lib]
+name = "arca_pass"
+path = "src/lib.rs"
+
+[dependencies]

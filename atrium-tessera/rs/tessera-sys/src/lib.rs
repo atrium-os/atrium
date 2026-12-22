@@ -78,6 +78,7 @@ pub struct tessera_format_opts_t {
     pub seed_content_len:     usize,
     pub seed_chunk_size:      u32,          /* 0 = INLINE, >0 = CHUNK_LIST */
     pub hash_alg:             u32,          /* TESSERA_HASH_ALG_*: 0=sha256 1=blake3 */
+    pub features:             u32,          /* TESSERA_FEATURE_BACKUP or 0 */
 }
 
 /* Repaired roots for tessera_volume_commit_roots. Field order MUST match

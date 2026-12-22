@@ -171,6 +171,7 @@ fn services_are_configured_by_uid() {
         share_registry: None,
         file_manager: None,
         services: parse_services("vinculumd=65023"),
+        passwords: None,
     };
     assert_eq!(r.resolve(65023), vinculum());
     assert_eq!(r.resolve(65024), Label::Unknown);

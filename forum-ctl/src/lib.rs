@@ -248,6 +248,65 @@ pub const MAX_RESERVE_PT: u32 = 240;
 pub const MIN_BAR_PT: u32 = 24;
 pub const MAX_BAR_PT: u32 = 96;
 
+// ── screen capture (docs/spec/screenshot.md §3.2) ───────────────────────────
+
+/// The capture socket inside a jail (`screen-capture`; forum-wm serves it).
+pub const JAILED_CAPTURE_SOCKET: &str = "/atrium/sockets/forum-capture/forum-capture.sock";
+/// Dev fallback when running bare.
+pub const DEV_CAPTURE_SOCKET: &str = "/tmp/forum-capture.sock";
+/// How long an ask waits for the person before it is cancelled.
+pub const CAPTURE_ASK_SECS: u64 = 60;
+
+/// `$FORUM_CAPTURE_SOCKET` → the in-jail path (if mounted) → the dev fallback.
+pub fn capture_socket_path() -> std::path::PathBuf {
+    if let Ok(s) = std::env::var("FORUM_CAPTURE_SOCKET") {
+        return std::path::PathBuf::from(s);
+    }
+    if std::path::Path::new("/atrium/sockets/forum-capture").is_dir() {
+        return std::path::PathBuf::from(JAILED_CAPTURE_SOCKET);
+    }
+    std::path::PathBuf::from(DEV_CAPTURE_SOCKET)
+}
+
+/// What the overlay starts on. The person can change it there; an app's
+/// ask names no receiver and no delay (the receiver is the asking app, as
+/// the launch registry names it; delays are only for the person's own
+/// captures).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum CaptureMode {
+    /// The asking app's own window (the default for an app's ask).
+    OwnWindow,
+    Screen,
+    Area,
+}
+
+/// An app's one request on a connection: show the overlay.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ToCapture {
+    Ask { mode: CaptureMode },
+}
+
+/// forum-wm's one answer. The picture itself comes on the app's document
+/// channel, from portcullisd.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum FromCapture {
+    /// The person pressed Take; the picture is on its way.
+    Taken { width: u32, height: u32 },
+    /// The person cancelled, or didn't answer in time.
+    Cancelled,
+    /// Not asked: why, in words for the app to show.
+    Denied { message: String },
+    /// For a workspace's `screenshot` command (screenshot.md §6), which
+    /// has no document channel: the person pressed Take, and the picture
+    /// is the one descriptor sent with this frame, a sealed memfd of
+    /// `width` x `height` BGRA rows. Never sent to an app.
+    Picture { width: u32, height: u32 },
+}
+
+/// The registry ids a workspace's uid is registered under
+/// (`workspace/<name>`; `/` is in no app id).
+pub const WORKSPACE_PREFIX: &str = "workspace/";
+
 // ── status items (docs/spec/forum-status-items.md) ──────────────────────────
 
 /// The status-item socket inside a jail (`status-item`; forum-wm serves it).

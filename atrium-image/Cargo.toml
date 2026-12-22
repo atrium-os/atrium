@@ -1,0 +1,28 @@
+[package]
+name = "atrium-image"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Image (docs/spec/image-viewer.md): Atrium's picture viewer. Shows the pictures the person opens in Files; the bytes are decoded by the system's image decoder in its own jail, never here."
+
+[lib]
+name = "atrium_image"
+path = "src/lib.rs"
+
+[[bin]]
+name = "atrium-image"
+path = "src/bin/atrium-image.rs"
+
+[dependencies]
+atrium-assets = { path = "../sdk/atrium-assets" }
+atrium-chrome = { path = "../atrium-chrome" }
+atrium-open = { path = "../atrium-open" }
+fresco-client = { path = "../fresco-client" }
+pergola = { path = "../pergola" }
+
+[profile.release]
+panic = "abort"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

@@ -59,6 +59,7 @@ mod hdr;
 mod heads;
 mod outputs;
 mod video;
+mod capture;
 mod span;
 
 /// Top strip reservation in points: `0` when the unified `38 pt` top bar
@@ -243,6 +244,7 @@ fn main() -> std::io::Result<()> {
     let frontend = Arc::new(Mutex::new(EnvelopeFrontend::new(cas, comp.clone())));
     frontend.lock().unwrap().set_notification_uids(Some(notify::uids().to_vec()));
     frontend.lock().unwrap().set_chrome_may(Some(Box::new(notify::chrome_may)));
+    frontend.lock().unwrap().set_hud_may(Box::new(notify::hud_may));
     /* Publish the desktop's size, so clients can ASK (OP_DISPLAY_INFO)
      * rather than each assuming a screen size, and output 0's modes. */
     frontend.lock().unwrap().set_display_mode(dw, dh, refresh);
@@ -933,7 +935,8 @@ fn main() -> std::io::Result<()> {
         if reset_due {
             heads.iter_mut().for_each(|h| h.direct.clear());
         }
-        let compose = last_direct.is_none() || heads.iter().any(|h| h.present && !h.powered_off && !spanned(h));
+        // A picture is taken from a composed frame (screenshot.md §3.1).
+        let compose = capture::pending() || last_direct.is_none() || heads.iter().any(|h| h.present && !h.powered_off && !spanned(h));
         let mut guards_in_frame = Vec::new();
         let mut this_compose_seq = None;
         if compose {
@@ -955,6 +958,7 @@ fn main() -> std::io::Result<()> {
             if multi {
                 renderer.read_pixels(&mut framebuffer).map_err(io_other)?;
             }
+            capture::serve(&renderer, &comp, dw, dh);
         } else if let (Some(d), Some(s), Some(b)) = (&last_direct, &span, split.as_deref()) {
             /* Renderers still hear their sizes; pointer hits go to the
              * window, as compose would have shown it. */
@@ -1636,6 +1640,7 @@ fn run_headless(png: &str) -> std::io::Result<()> {
     let frontend = Arc::new(Mutex::new(EnvelopeFrontend::new(cas, comp.clone())));
     frontend.lock().unwrap().set_notification_uids(Some(notify::uids().to_vec()));
     frontend.lock().unwrap().set_chrome_may(Some(Box::new(notify::chrome_may)));
+    frontend.lock().unwrap().set_hud_may(Box::new(notify::hud_may));
     /* Headless has no connector, but clients still need an answer — the surface
      * it renders into IS the screen here. Refresh 0 says "no real mode". */
     frontend.lock().unwrap().set_display_mode(W, H, 0);
@@ -1850,6 +1855,7 @@ fn run_headless(png: &str) -> std::io::Result<()> {
         let headless_compose_seq = frame_no + 1;
         let guards = render_one_frame(&mut renderer, &frontend, &comp, split.as_deref(), W, H, Some(headless_compose_seq)).map_err(io_other)?;
         trace("composited", format!("frame={}", frame_no + 1));
+        capture::serve(&renderer, &comp, W, H);
         /* No flip here: on screen once captured. */
         video::VIDEOS.landed(video::monotonic_ns(), &comp);
         if let Some(b) = split.as_deref() {
@@ -2253,6 +2259,7 @@ pub(crate) fn render_one_frame(
      * under its window, clipped to it; a window answers clicks inside its
      * layers itself (they are part of it, §10). */
     let mut video_rects: std::collections::HashMap<u32, Vec<[i32; 4]>> = std::collections::HashMap::new();
+    let (mut protected_shown, mut video_of) = (Vec::new(), Vec::new());
     if renderer.takes_pixels() {
         let composed: std::collections::HashSet<u32> = windows.iter().map(|w| w.id).collect();
         let mut due = video::VIDEOS.take(video::monotonic_ns(), &composed);
@@ -2267,6 +2274,13 @@ pub(crate) fn render_one_frame(
                         px = video::pixels(px.width, px.height, vec![0xff00_0000; px.px.len()], px.seq);
                     }
                     video_rects.entry(w.id).or_default().push([at.0, at.1, at.0 + px.width as i32, at.1 + px.height as i32]);
+                    /* For pictures (screenshot.md §3.1): which window the
+                     * layer is part of, and where protected video shows. */
+                    video_of.push((v.id, w.id));
+                    if v.protected {
+                        let (x, y) = (w.pos.0.round() as i32 + at.0, w.pos.1.round() as i32 + at.1);
+                        protected_shown.push((w.id, [x, y, x + px.width as i32, y + px.height as i32]));
+                    }
                     out.push(WindowFrame {
                         id: v.id,
                         pos: (w.pos.0.round() + at.0 as f32, w.pos.1.round() + at.1 as f32),
@@ -2311,6 +2325,7 @@ pub(crate) fn render_one_frame(
         let pinned = b.begin_output_compose(&win_ids, seq);
         renderer.sync_retained_outputs(&pinned, |w, oid| b.clone_output_fd(w, oid));
     }
+    capture::note_frame(protected_shown, video_of);
     renderer.render(ScreenInput { windows, uploads, clears })?;
     /* Fills packed here that did not draw: their owners hear which. */
     /* A window's frame too costly to raster on the GPU (H6): its owner is

@@ -64,8 +64,19 @@ const FORM_H: f32 = 360.0;
 const FORM_X: f32 = (WIN_W as f32 - FORM_W) / 2.0;
 const FORM_Y: f32 = (WIN_H as f32 - FORM_H) / 2.0;
 
+/// The alarm band on the lock screen, above the form.
+const ALARM_Y: f32 = 48.0;
+
+/// An alarm card and what was pressed on it.
+type AlarmCard = praeco::alarms::Card;
+
 #[derive(Clone)]
 struct LoginView {
+    /// Lock mode: the ringing alarms of the locked user (labels already
+    /// left out by Praeco).
+    alarms: Mutable<Vec<AlarmCard>>,
+    /// Stop (`false`) or Snooze (`true`) pressed on alarm `token`.
+    alarm_pressed: Mutable<Option<(u64, bool)>>,
     /// Lock mode: the locked session's user.
     lock: Option<String>,
     /// Lock mode: "Use a security key" was pressed; the main loop asks
@@ -155,6 +166,33 @@ impl View for LoginView {
             .width(FORM_W)
             .render(ctx);
 
+        // A ringing alarm (clock.md §5): its time, Stop and Snooze. The
+        // sounding one first; its label never shows here.
+        let mut alarms = self.alarms.get_cloned();
+        alarms.sort_by_key(|c| !c.sounding);
+        if let (true, Some(card)) = (self.lock.is_some(), alarms.first()) {
+            ctx.tree.insert(None, Node::Text {
+                rect: Rect::new(FORM_X, ALARM_Y, 0.0, type_size::XXL),
+                content: format!("Alarm  {}", alarm_time(card.due_ms)),
+                style: TextStyle { family: font::SANS.into(), size: type_size::XXL, weight: Weight::Semibold, color: on_bg },
+            });
+            let half = (FORM_W - space::MD) / 2.0;
+            let (p, token) = (self.alarm_pressed.clone(), card.token);
+            Button::secondary("Stop")
+                .at(FORM_X, ALARM_Y + type_size::XXL + space::MD)
+                .width(if card.can_snooze { half } else { FORM_W })
+                .on_click(move || p.set(Some((token, false))))
+                .render(ctx);
+            if card.can_snooze {
+                let p = self.alarm_pressed.clone();
+                Button::secondary("Snooze")
+                    .at(FORM_X + half + space::MD, ALARM_Y + type_size::XXL + space::MD)
+                    .width(half)
+                    .on_click(move || p.set(Some((token, true))))
+                    .render(ctx);
+            }
+        }
+
         if self.lock.is_some() {
             let password = self.password.clone();
             let status = self.status.clone();
@@ -215,6 +253,72 @@ impl View for LoginView {
                 }
             })
             .render(ctx);
+    }
+}
+
+/// An alarm's local time, `HH:MM`.
+fn alarm_time(due_ms: u64) -> String {
+    match praeco::quiet::LocalClock::at_unix(due_ms / 1000) {
+        Some(c) => format!("{:02}:{:02}", c.minute_of_day / 60, c.minute_of_day % 60),
+        None => String::new(),
+    }
+}
+
+/// Praeco's alarm socket (`VESTIBULUM_ALARM_SOCKET` overrides).
+fn alarm_socket() -> String {
+    std::env::var("VESTIBULUM_ALARM_SOCKET").unwrap_or_else(|_| praeco::alarm_desk::SOCKET.into())
+}
+
+/// Lock mode: forward the locked user's alarm cards until the screen
+/// unlocks; with no socket or on a drop, none, then retry.
+fn listen_alarms(user: String, tx: std::sync::mpsc::Sender<Vec<AlarmCard>>) {
+    use aqueduct::{flag, Connection};
+    use praeco::proto::{op, status, CLASS};
+    loop {
+        if let Ok(mut c) = Connection::connect(&alarm_socket()) {
+            if c.send_message(CLASS, op::ALARM_LISTEN, flag::RESPONSE_EXPECTED, &[]).is_ok() {
+                while let Ok(m) = c.recv_message() {
+                    if m.flags & flag::IS_RESPONSE != 0 {
+                        if m.payload.first() != Some(&status::OK) {
+                            break;
+                        }
+                        continue;
+                    }
+                    if m.op != op::ALARM_CARDS {
+                        continue;
+                    }
+                    let Ok(mut cards) = postcard::from_bytes::<Vec<AlarmCard>>(&m.payload) else { break };
+                    cards.retain(|c| c.owner == user);
+                    cards.truncate(8);
+                    if tx.send(cards).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+        if tx.send(Vec::new()).is_err() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+}
+
+/// Stop or Snooze from the lock screen. Praeco takes it from this uid
+/// only while the alarm's owner is locked; frescod gives the lock
+/// screen alone input then, so no press grant is sent.
+fn answer_alarm(token: u64, snooze: bool) {
+    use aqueduct::{flag, Connection};
+    use praeco::proto::{op, CLASS};
+    let act = praeco::alarms::Act { token, snooze, press: [0; 16] };
+    let sent = Connection::connect(&alarm_socket()).and_then(|mut c| {
+        let body = postcard::to_stdvec(&act).map_err(std::io::Error::other)?;
+        c.send_message(CLASS, op::ALARM_ACT, flag::RESPONSE_EXPECTED, &body)?;
+        c.recv_message()
+    });
+    match sent.map(|m| m.payload.first().copied()) {
+        Ok(Some(0)) => {}
+        Ok(st) => log::warn!("vestibulum: Praeco refused alarm {token} ({st:?})"),
+        Err(e) => log::warn!("vestibulum: alarm {token}: {e}"),
     }
 }
 
@@ -337,7 +441,15 @@ fn main() -> std::io::Result<()> {
     let done     = Mutable::with_dirty(false, Arc::clone(&dirty));
 
     let locked = lock.is_some();
+    let alarms = Mutable::with_dirty(Vec::new(), Arc::clone(&dirty));
+    let alarm_pressed = Mutable::with_dirty(None, Arc::clone(&dirty));
+    let (alarm_tx, alarm_rx) = std::sync::mpsc::channel();
+    if let Some(user) = lock.clone() {
+        std::thread::spawn(move || listen_alarms(user, alarm_tx));
+    }
     let view = LoginView {
+        alarms: alarms.clone(),
+        alarm_pressed: alarm_pressed.clone(),
         lock,
         key_requested: key_requested.clone(),
         username: username.clone(),
@@ -355,8 +467,28 @@ fn main() -> std::io::Result<()> {
     surface.present()?;
 
     // Event loop. wait_event blocks; pass None for "no timeout."
+    // Locked, the loop also looks for alarm cards a few times a second.
+    let wait = locked.then(|| std::time::Duration::from_millis(250));
     while !done.get() {
-        let ev = match surface.connection().wait_event(None)? {
+        let mut cards = None;
+        while let Ok(c) = alarm_rx.try_recv() {
+            cards = Some(c);
+        }
+        if let Some(c) = cards {
+            if alarms.get_cloned() != c {
+                alarms.set(c);
+            }
+        }
+        if let Some((token, snooze)) = alarm_pressed.get_cloned() {
+            alarm_pressed.set(None);
+            std::thread::spawn(move || answer_alarm(token, snooze));
+        }
+        let deltas = app.tick();
+        if !deltas.is_empty() {
+            commit(&mut surface, &deltas)?;
+            surface.present()?;
+        }
+        let ev = match surface.connection().wait_event(wait)? {
             Some(ev) => ev,
             None => continue,
         };
@@ -435,6 +567,8 @@ mod tests {
         let done = Mutable::with_dirty(false, Arc::clone(&dirty));
 
         let view = LoginView {
+            alarms: Mutable::with_dirty(Vec::new(), Arc::clone(&dirty)),
+            alarm_pressed: Mutable::with_dirty(None, Arc::clone(&dirty)),
             lock: lock.map(str::to_string),
             key_requested,
             username,
@@ -443,6 +577,23 @@ mod tests {
             done: done.clone(),
         };
         (App::new_with_flag(view, dirty), done, password)
+    }
+
+    /// The view and its app, sharing state.
+    fn make_view(lock: Option<&str>) -> (App<LoginView>, LoginView) {
+        let dirty = Arc::new(AtomicBool::new(true));
+        let m = |s: &str| Mutable::with_dirty(s.to_string(), Arc::clone(&dirty));
+        let view = LoginView {
+            alarms: Mutable::with_dirty(Vec::new(), Arc::clone(&dirty)),
+            alarm_pressed: Mutable::with_dirty(None, Arc::clone(&dirty)),
+            lock: lock.map(str::to_string),
+            key_requested: Mutable::with_dirty(false, Arc::clone(&dirty)),
+            username: Mutable::with_dirty(TextEdit::default(), Arc::clone(&dirty)),
+            password: Mutable::with_dirty(TextEdit::default().secret(true), Arc::clone(&dirty)),
+            status: m(""),
+            done: Mutable::with_dirty(false, Arc::clone(&dirty)),
+        };
+        (App::new_with_flag(view.clone(), dirty), view)
     }
 
     fn assert_chrome_invariants(
@@ -599,6 +750,37 @@ mod tests {
         assert!(should_exit_on_event(&esc_down, false));
         assert!(!should_exit_on_event(&esc_up, false));
     }
+    #[test]
+    fn the_lock_screen_shows_a_ringing_alarm_with_stop_and_snooze() {
+        let (mut app, view) = make_view(Some("mina"));
+        view.alarms.set(vec![AlarmCard { token: 5, owner: "mina".into(), app: "org.atrium.clock".into(), label: String::new(), due_ms: 0, sounding: true, can_snooze: true, persona: None }]);
+        app.tick();
+        let (mut stop, mut snooze) = (false, false);
+        for y in (ALARM_Y as i32..ALARM_Y as i32 + 120).step_by(4) {
+            for x in (FORM_X as i32..(FORM_X + FORM_W) as i32).step_by(8) {
+                let at = pergola::geom::Point::new(x as f32, y as f32);
+                app.handle_event(Event::PointerDown { at });
+                app.handle_event(Event::PointerUp { at });
+                if let Some((t, sn)) = view.alarm_pressed.get_cloned() {
+                    view.alarm_pressed.set(None);
+                    assert_eq!(t, 5);
+                    if sn { snooze = true } else { stop = true }
+                }
+            }
+        }
+        assert!(stop && snooze, "stop {stop}, snooze {snooze}");
+        // Outside lock mode there is no alarm band.
+        let (mut login, v) = make_view(None);
+        v.alarms.set(view.alarms.get_cloned());
+        login.tick();
+        for x in (FORM_X as i32..(FORM_X + FORM_W) as i32).step_by(8) {
+            let at = pergola::geom::Point::new(x as f32, ALARM_Y + type_size::XXL + space::MD + 10.0);
+            login.handle_event(Event::PointerDown { at });
+            login.handle_event(Event::PointerUp { at });
+        }
+        assert_eq!(v.alarm_pressed.get_cloned(), None);
+    }
+
 }
 
 #[cfg(test)]
@@ -678,4 +860,5 @@ mod kani_proofs {
             len > 0 && len <= MAX_OSTIARIUS_REPLY_BYTES
         );
     }
+
 }

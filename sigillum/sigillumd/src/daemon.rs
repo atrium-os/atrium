@@ -537,6 +537,7 @@ fn label_kind(l: &Label) -> String {
         Label::Arca => "arca".into(),
         Label::Ostiarius => "ostiarius".into(),
         Label::Portcullis => "portcullis".into(),
+        Label::Horreum => "horreum".into(),
         Label::Unknown => "unknown".into(),
     }
 }

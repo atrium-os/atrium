@@ -116,6 +116,7 @@ fn serve_request(
     let resp = match req {
         Request::PersonaFolders(r) => folders.with(|f| f.prepare(&r)),
         Request::EraseFolders(r) => folders.with(|f| f.erase(&r)),
+        Request::GroupSources(r) => folders.with(|f| f.sources(&r.person)),
         req => dispatch(req, policy, state, state_path),
     };
     send(stream, &resp)
@@ -151,7 +152,7 @@ pub fn dispatch(
             Err(e)   => err_to_resp(e),
         },
 
-        Request::PersonaFolders(_) | Request::EraseFolders(_) => Response::Error {
+        Request::PersonaFolders(_) | Request::EraseFolders(_) | Request::GroupSources(_) => Response::Error {
             detail: "persona folders are served by serve_request".into(),
         },
 

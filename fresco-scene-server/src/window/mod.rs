@@ -503,6 +503,9 @@ pub struct Window {
     /// (`SlotBind::keep_shown`, picture-in-picture): it goes when that
     /// window does.
     pub kept_by: Option<WindowId>,
+    /// Kept out of every screen capture (`OP_WINDOW_CAPTURE_EXCLUDE`,
+    /// screenshot.md §3.3): grey in a picture. One way: set, never cleared.
+    pub capture_excluded: bool,
     /// Names the window to limend (limen.md §5); zero where none is minted.
     pub embed_token: [u8; 16],
     /// Limen retirement stream and the last routed input for this binding.
@@ -575,6 +578,7 @@ impl Window {
             hidden: false,
             embed_pending: false,
             kept_by: None,
+            capture_excluded: false,
             embed_token: [0; 16],
             island_stop: None,
             min_size: (0, 0),
@@ -602,6 +606,7 @@ impl Window {
             hidden: false,
             embed_pending: false,
             kept_by: None,
+            capture_excluded: false,
             embed_token: [0; 16],
             island_stop: None,
             min_size: (0, 0),
@@ -1266,7 +1271,7 @@ impl Compositor {
         let Some(w) = self.windows.get(&id) else { return false };
         let Some(slot) = w.slot.filter(|_| w.owner == by) else { return false };
         if self.embed_child_focused() == Some(id) {
-            self.set_embed_focus(None);
+            self.set_embed_focus(None, fresco_protocol::focus_cause::KEYBOARD);
             return true;
         }
         if self.focus != Some(id) {
@@ -1295,6 +1300,13 @@ impl Compositor {
     /// parent never: the sheet holds them). Refused for another client's
     /// window, one without the keys, or one with no child shown.
     pub fn focus_embed(&mut self, parent: WindowId, by: ClientId) -> bool {
+        self.focus_embed_at(parent, by, None)
+    }
+
+    /// `OP_WINDOW_FOCUS_EMBED_AT`: as [`Self::focus_embed`], for the
+    /// topmost child whose slot holds `at` (parent window pixels), or any
+    /// slot with `None`.
+    pub fn focus_embed_at(&mut self, parent: WindowId, by: ClientId, at: Option<[f32; 2]>) -> bool {
         let Some(w) = self.windows.get(&parent) else { return false };
         if w.owner != by || (w.slot.is_some() && !self.is_sheet(parent)) || self.base_keyboard_window() != parent || self.key_popup().is_some() || self.lock.is_some() {
             return false;
@@ -1302,12 +1314,15 @@ impl Compositor {
         let child = self
             .windows
             .iter()
-            .filter(|(_, c)| !c.hidden && c.slot.is_some_and(|s| s.parent == parent))
+            .filter(|(_, c)| !c.hidden && c.slot.is_some_and(|s| s.parent == parent && at.is_none_or(|[x, y]| {
+                let [sx, sy, sw, sh] = s.rect;
+                x >= sx && y >= sy && x < sx + sw && y < sy + sh
+            })))
             .max_by_key(|(&id, c)| (c.slot.map_or(0, |s| s.z), id))
             .map(|(&id, _)| id);
         match child {
             Some(c) => {
-                self.set_embed_focus(Some(c));
+                self.set_embed_focus(Some(c), fresco_protocol::focus_cause::KEYBOARD);
                 true
             }
             None => false,
@@ -1327,11 +1342,12 @@ impl Compositor {
         self.is_island(e) && self.shown.as_ref().is_some_and(|s| self.island_covered_in(s.iter().map(|l| (l.id, l.rect)), e))
     }
 
-    fn set_embed_focus(&mut self, to: Option<WindowId>) {
+    /// `cause`: POINTER for a press, KEYBOARD for a hand-over by Tab or F6
+    /// (`focus_parent`, `focus_embed_at`).
+    fn set_embed_focus(&mut self, to: Option<WindowId>, cause: u8) {
         if self.embed_focus == to {
             return;
         }
-        let cause = fresco_protocol::focus_cause::POINTER;
         if let Some(old) = self.embed_focus.take() {
             if self.windows.contains_key(&old) {
                 self.emit(DisplayEvent::WindowFocusChanged { window_id: old as u32, gained: false, cause });
@@ -1351,9 +1367,9 @@ impl Compositor {
     pub fn press_focus(&mut self, target: WindowId) {
         let Some(w) = self.windows.get(&target) else { return };
         if w.slot.is_some() {
-            self.set_embed_focus(Some(target));
+            self.set_embed_focus(Some(target), fresco_protocol::focus_cause::POINTER);
         } else if self.embed_focus.and_then(|e| self.windows.get(&e)).and_then(|e| e.slot).is_some_and(|s| s.parent == target) {
-            self.set_embed_focus(None);
+            self.set_embed_focus(None, fresco_protocol::focus_cause::POINTER);
         }
     }
 
@@ -1628,11 +1644,16 @@ impl Compositor {
     }
 
     /// Put shell chrome (`WmRole::Chrome`) and its own pop-ups above every
-    /// application surface so apps cannot draw over the bar or dock overlay.
+    /// application surface so apps cannot draw over the bar or dock overlay,
+    /// and Forum's `Hud` windows (only forum-wm gets the role) above those:
+    /// no app pop-up can cover the screenshot overlay's words or buttons.
     pub fn layer_chrome(&mut self) {
+        let is_hud = |s: &Self, id: WindowId| s.windows.get(&id).is_some_and(|w| w.role == WmRole::Hud);
+        let (rest, hud): (Vec<WindowId>, Vec<WindowId>) = self.z_order.iter().partition(|&&id| !is_hud(self, id));
         let (mut z, chrome): (Vec<WindowId>, Vec<WindowId>) =
-            self.z_order.iter().partition(|&&id| !self.is_chrome_layer(id));
+            rest.iter().partition(|&&id| !self.is_chrome_layer(id));
         z.extend(chrome);
+        z.extend(hud);
         if z != self.z_order {
             for (i, &id) in z.iter().enumerate() {
                 if let Some(w) = self.windows.get_mut(&id) {
@@ -2925,8 +2946,16 @@ mod notification_tests {
         c.press_focus(p);
         assert!(!c.focus_embed(p, 3), "not the caller's window");
         assert!(!c.focus_embed(e, 2), "a child has no slot of its own");
+        assert!(!c.focus_embed_at(p, 1, Some([10.0, 10.0])), "no slot under that point");
         assert!(c.focus_embed(p, 1), "F6: the chrome gives the page the keys");
         assert_eq!(c.keyboard_window(), e as u32);
+        assert!(c.focus_parent(e, 2));
+        let (tx, rx) = mpsc::channel();
+        c.set_event_sink(tx);
+        assert!(c.focus_embed_at(p, 1, Some([10.0, 50.0])), "Tab into the slot under a point");
+        assert_eq!(c.keyboard_window(), e as u32);
+        let causes: Vec<u8> = rx.try_iter().filter_map(|ev| match ev { DisplayEvent::WindowFocusChanged { cause, .. } => Some(cause), _ => None }).collect();
+        assert!(!causes.is_empty() && causes.iter().all(|c| *c == fresco_protocol::focus_cause::KEYBOARD), "a Tab hand-over is a key, not a click: {causes:?}");
         c.set_focus_no_raise(Some(other));
         assert!(!c.focus_embed(p, 1), "a window without the keys can't hand them on");
     }
@@ -3091,5 +3120,20 @@ mod notification_tests {
         c.raise(doc);
         c.raise(dlg);
         assert!(pos(&c, dlg) < pos(&c, bar) && pos(&c, dlg) < pos(&c, dock), "raise preserves chrome barrier");
+    }
+
+    #[test]
+    fn forum_s_hud_stacks_above_apps_and_chrome() {
+        let mut c = Compositor::new();
+        let overlay = c.create(9, (1280, 720));
+        c.windows.get_mut(&overlay).unwrap().role = WmRole::Hud;
+        let bar = c.create(8, (1280, 38));
+        c.windows.get_mut(&bar).unwrap().role = WmRole::Chrome;
+        let doc = c.create(3, (1280, 682));
+        c.layer_chrome();
+        c.raise(doc);
+        let pos = |c: &Compositor, id| c.z_order.iter().position(|&w| w == id).unwrap();
+        assert_eq!(c.z_order.last(), Some(&overlay), "an app raised after it stays under it");
+        assert!(pos(&c, bar) < pos(&c, overlay));
     }
 }

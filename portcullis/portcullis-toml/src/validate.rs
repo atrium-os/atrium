@@ -185,6 +185,18 @@ pub fn validate(m: &Manifest) -> Report {
                 }
             }
         }
+        /* The pinned roles' program: a separate program in the bundle. */
+        if let Some(p) = &roles.pinned {
+            let e = &p.entry;
+            if e.trim().is_empty() || e.starts_with('/') || e.split('/').any(|c| c == "..") {
+                r.errors.push(format!("[roles.pinned].entry {e:?}: a relative path in the bundle, without `..`"));
+            } else if !is_safe_entry(e) {
+                r.errors.push(format!("[roles.pinned].entry {e:?}: {ENTRY_RULE}"));
+            }
+            if e == &m.app.entry {
+                r.errors.push(format!("[roles.pinned].entry {e:?}: is the app's own entry; the provider is a separate program"));
+            }
+        }
         let pane = roles.implements.iter().any(|n| n == "app-settings");
         match &roles.app_settings {
             None if pane => r.errors.push("\"app-settings\" in [roles].implements without [roles.app-settings]".into()),
@@ -491,6 +503,11 @@ fn validate_capabilities(c: &Capabilities, ctx: &str, r: &mut Report) {
             "{ctx}.navigator-page = true: restricted to the Navigator's page child (redeems \
              page tickets at navigatord); requires explicit policy approval"));
     }
+    if c.alarm_surface == Some(true) {
+        r.warnings.push(format!(
+            "{ctx}.alarm-surface = true: restricted to the lock screen (shows ringing alarms \
+             and answers them while the seat is locked); requires explicit policy approval"));
+    }
     if c.notification_shelf == Some(true) {
         r.warnings.push(format!(
             "{ctx}.notification-shelf = true: restricted to Forum's notification shelf (frescod's \
@@ -537,6 +554,12 @@ fn validate_capabilities(c: &Capabilities, ctx: &str, r: &mut Report) {
         r.warnings.push(format!(
             "{ctx}.printers-configure = true: restricted to the settings app (adds, shares \
              and removes the person's printers, sees their print history); requires explicit policy approval"));
+    }
+    if c.backups == Some(true) {
+        r.warnings.push(format!(
+            "{ctx}.backups = true: restricted to Settings and Files (deletes and restores \
+             versions of the person's backups, chooses which persona goes to a backup disk); \
+             requires explicit policy approval"));
     }
     if c.app_grants == Some(true) {
         r.warnings.push(format!(

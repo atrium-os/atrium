@@ -29,6 +29,9 @@ pub enum Label {
     /// portcullisd, by its uid (`SIGILLUM_PORTCULLIS_UID`): Settings'
     /// crossing switches (personas.md §6), `VERIFY_USER` for those only.
     Portcullis,
+    /// horreumd, by its uid (`SIGILLUM_HORREUM_UID`): `VERIFY_USER` for a
+    /// backup's restore or retire only.
+    Horreum,
     /// No registry entry: gets nothing.
     Unknown,
 }

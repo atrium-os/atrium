@@ -24,6 +24,7 @@ pub mod window;
 pub mod text;
 pub mod video;
 pub mod span;
+pub mod capture;
 
 #[cfg(test)]
 mod w16_tests {

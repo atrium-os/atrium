@@ -19,6 +19,10 @@ portcullis-ipc  = { path = "../portcullis/portcullis-ipc" }
 stoa            = { path = "../stoa/stoa" }
 stoa-proto      = { path = "../stoa/stoa-proto" }
 stoa-term       = { path = "../stoa/stoa-term" }
+# A workspace's `arca-pass` words and framed answers (passwords.md §12).
+arca-pass       = { path = "../arca/arca-pass" }
+# Monstrator's one-line JSON ask (opening-links.md §5), for arca-pass show/copy.
+serde_json      = "1"
 vte = "0.13"
 # The clipboard (Tabula) for paste and OSC 52, as pergola/src/clipboard.rs.
 aqueduct        = { path = "../aqueduct" }

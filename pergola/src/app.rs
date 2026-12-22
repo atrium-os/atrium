@@ -54,6 +54,10 @@ pub struct App<V: View> {
     pointing: Option<NodeId>,
     /// Where focus was before an autofocus layer took it, to go back to.
     focus_return: Option<NodeId>,
+    /// Tab landed on a focusable slot node: its key, and whether going
+    /// forward. The owner gives the embedded child the keys
+    /// ([`Self::take_slot_entered`]).
+    slot_entered: Option<(crate::slot::SlotKey, bool)>,
     /// The autofocus layer that is up (a dialog, an open menu): Tab stays
     /// inside it, and keys no one in it took go to it.
     modal: Option<NodeId>,
@@ -132,6 +136,7 @@ impl<V: View> App<V> {
             dragging: None,
             pointing: None,
             focus_return: None,
+            slot_entered: None,
             modal: None,
             modal_return: None,
             hover_since: 0.0,
@@ -489,6 +494,41 @@ impl<V: View> App<V> {
     /// node whose `Handlers` satisfy `pred`. This is event bubbling: a pointer hit
     /// on a non-interactive child resolves to the interactive ancestor that owns
     /// the handler (a button's label → the button; a field's text → the field).
+    /// The node under `at` that takes what `pred` asks for: from the
+    /// topmost hit up its ancestors, and if none does and the topmost is
+    /// words, from what is drawn beneath them (a row's label must not
+    /// swallow the row's press; an opaque panel still does).
+    fn target<P: Fn(&crate::interaction::Handlers) -> bool + Copy>(&self, at: crate::geom::Point, pred: P) -> Option<NodeId> {
+        let top = hit_test(&self.prev_tree, at)?;
+        self.bubble_to(top, pred).or_else(|| {
+            if !matches!(self.prev_tree.get(top), Some(crate::node::Node::Text { .. })) {
+                return None;
+            }
+            // Only what the words were drawn over as part of the same
+            // group: a sibling added before them under their parent (a
+            // row's rect), or inside one. Words floating in an overlay
+            // never pass a press to whatever lies under the overlay.
+            let under = crate::event::hit_test_under_words(&self.prev_tree, at)?;
+            let parent = self.prev_tree.parent_of(top);
+            let siblings: Vec<NodeId> = match parent {
+                Some(p) => self.prev_tree.children_of(p).to_vec(),
+                None => self.prev_tree.roots().collect(),
+            };
+            let mine = siblings.iter().position(|&c| c == top)?;
+            let mut n = under;
+            loop {
+                if self.prev_tree.parent_of(n) == parent {
+                    break;
+                }
+                n = self.prev_tree.parent_of(n)?;
+            }
+            if !siblings[..mine].contains(&n) {
+                return None;
+            }
+            self.bubble_to(under, pred)
+        })
+    }
+
     fn bubble_to<P: Fn(&crate::interaction::Handlers) -> bool>(
         &self, mut id: NodeId, pred: P,
     ) -> Option<NodeId> {
@@ -541,11 +581,64 @@ impl<V: View> App<V> {
                 if backwards { *ids.last().unwrap() } else { ids[0] }
             }
         };
+        self.land(next, !backwards);
+    }
+
+    /// Keyboard focus to `next`. A focusable slot node (`Ctx::slot` +
+    /// `Ctx::focusable`) is a focus stop: the owner learns it from
+    /// [`Self::take_slot_entered`] and hands its child the keys.
+    fn land(&mut self, next: NodeId, forward: bool) {
+        if let Some(key) = self.interactions.get(next).and_then(|h| h.slot) {
+            self.slot_entered = Some((key, forward));
+        }
         if self.focused != Some(next) || !self.focus_visible {
             self.focused = Some(next);
             self.focus_visible = true;
             self.touch();
         }
+    }
+
+    /// The slot Tab just reached, and whether going forward: give its
+    /// child the keys (frescod `OP_WINDOW_FOCUS_EMBED_AT`, via
+    /// `Window::focus_embed_at`) and tell it where to land (limend
+    /// `FocusIn`). Grants nothing: no press.
+    pub fn take_slot_entered(&mut self) -> Option<(crate::slot::SlotKey, bool)> {
+        self.slot_entered.take()
+    }
+
+    /// Where slot `key` was last placed (window logical px).
+    pub fn slot_rect(&self, key: crate::slot::SlotKey) -> Option<crate::geom::Rect> {
+        self.slots.get(&key).copied()
+    }
+
+    /// Focus the nearest focusable after `from` in reading order (lower,
+    /// or on its line and to its right; smallest y, then x), or with
+    /// `backwards` the nearest before it, wrapping as Tab does: where Tab
+    /// goes on from something that isn't Pergola's, an embedded slot that
+    /// said focus left it. Moves focus only; it grants nothing (no press).
+    /// False when nothing is focusable.
+    pub fn focus_from(&mut self, from: crate::geom::Rect, backwards: bool) -> bool {
+        let mid = from.y() + from.h() / 2.0;
+        let line = |r: crate::geom::Rect| (r.y() + r.h() / 2.0 - mid).abs() < from.h() / 2.0;
+        let after = |r: crate::geom::Rect| r.y() > mid || (line(r) && r.x() >= from.x() + from.w());
+        let before = |r: crate::geom::Rect| r.y() + r.h() < mid || (line(r) && r.x() + r.w() <= from.x());
+        // Reading order: a node on `from`'s line counts at `from`'s y.
+        let key = |r: crate::geom::Rect| (if line(r) { mid } else { r.y() + r.h() / 2.0 }, r.x());
+        let ids: Vec<(NodeId, (f32, f32), bool, bool)> = self
+            .focusables()
+            .into_iter()
+            .filter_map(|id| self.prev_tree.get(id).map(|n| n.rect()).map(|r| (id, key(r), after(r), before(r))))
+            .filter(|(_, (y, x), ..)| y.is_finite() && x.is_finite())
+            .collect();
+        let cmp = |a: &(f32, f32), b: &(f32, f32)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal);
+        let pick = if backwards {
+            ids.iter().filter(|e| e.3).max_by(|a, b| cmp(&a.1, &b.1)).or_else(|| ids.iter().max_by(|a, b| cmp(&a.1, &b.1)))
+        } else {
+            ids.iter().filter(|e| e.2).min_by(|a, b| cmp(&a.1, &b.1)).or_else(|| ids.iter().min_by(|a, b| cmp(&a.1, &b.1)))
+        };
+        let Some(&(next, ..)) = pick else { return false };
+        self.land(next, !backwards);
+        true
     }
 
     /// `handle_event` for a press frescod minted `activation` for: the
@@ -580,9 +673,9 @@ impl<V: View> App<V> {
                 // field's text) must still target the interactive parent that holds
                 // the handler. Press-tracking uses the nearest on_click ancestor;
                 // focus uses the nearest focusable ancestor.
-                self.pending_press = hit.and_then(|id| self.bubble_to(id, |h| h.on_click.is_some() || h.on_double_click.is_some()));
+                self.pending_press = self.target(*at, |h| h.on_click.is_some() || h.on_double_click.is_some());
                 self.press_activation = crate::clipboard::current_activation();
-                self.dragging = hit.and_then(|id| self.bubble_to(id, |h| h.on_drag.is_some()));
+                self.dragging = self.target(*at, |h| h.on_drag.is_some());
                 if let Some(d) = self.dragging {
                     if let Some(cb) = self.interactions.get(d).and_then(|h| h.on_drag.as_ref()) {
                         cb(crate::interaction::DragPhase::Start, self.drag_point(d, *at));
@@ -611,8 +704,7 @@ impl<V: View> App<V> {
                         cb(crate::interaction::DragPhase::End, self.drag_point(d, *at));
                     }
                 }
-                let target = hit_test(&self.prev_tree, *at)
-                    .and_then(|id| self.bubble_to(id, |h| h.on_click.is_some() || h.on_double_click.is_some()));
+                let target = self.target(*at, |h| h.on_click.is_some() || h.on_double_click.is_some());
                 if let (Some(pressed), Some(up)) = (self.pending_press, target) {
                     if pressed == up {
                         let activation = crate::clipboard::current_activation().or(self.press_activation);
@@ -681,8 +773,7 @@ impl<V: View> App<V> {
                 }
                 // Hover target = nearest interactive ancestor (clickable
                 // or focusable) under the pointer.
-                let hover = hit_test(&self.prev_tree, *at)
-                    .and_then(|id| self.bubble_to(id, |h| h.on_click.is_some() || h.on_double_click.is_some() || h.focusable || h.tooltip));
+                let hover = self.target(*at, |h| h.on_click.is_some() || h.on_double_click.is_some() || h.focusable || h.tooltip);
                 if self.hovered != hover {
                     self.hovered = hover;
                     self.hover_since = self.now_ms;
@@ -837,6 +928,82 @@ mod tests {
     }
 
     #[test]
+    fn focus_goes_on_from_a_slot_in_reading_order() {
+        struct Rows;
+        impl View for Rows {
+            fn render(&self, ctx: &mut Ctx) {
+                for y in [0.0, 40.0, 80.0] {
+                    let id = ctx.add(Node::Rect { rect: Rect::new(0.0, y, 100.0, 30.0), fill: Color::rgba(0.0, 0.0, 0.0, 1.0), radius: 0.0 });
+                    ctx.focusable(id);
+                }
+            }
+        }
+        let mut app = App::new(Rows);
+        app.tick();
+        let ys = |app: &App<Rows>| app.focused().and_then(|f| app.tree().get(f)).map(|n| n.rect().y());
+        // A slot on the middle row's line, to the right of its field.
+        let slot = Rect::new(120.0, 40.0, 200.0, 30.0);
+        assert!(app.focus_from(slot, false));
+        assert_eq!(ys(&app), Some(80.0));
+        assert!(app.focus_from(slot, true));
+        assert_eq!(ys(&app), Some(40.0), "back: the field on its left");
+        assert!(app.focus_from(Rect::new(0.0, 40.0, 100.0, 30.0), true));
+        assert_eq!(ys(&app), Some(0.0));
+        assert!(app.focus_from(Rect::new(0.0, 200.0, 10.0, 10.0), false), "nothing after: wraps");
+        assert_eq!(ys(&app), Some(0.0));
+    }
+
+    #[test]
+    fn focus_from_takes_the_nearest_not_the_first_in_the_tree() {
+        // A footer emitted first must not beat the row right after the slot.
+        struct Rows;
+        impl View for Rows {
+            fn render(&self, ctx: &mut Ctx) {
+                for y in [300.0, 0.0, 80.0] {
+                    let id = ctx.add(Node::Rect { rect: Rect::new(0.0, y, 100.0, 30.0), fill: Color::rgba(0.0, 0.0, 0.0, 1.0), radius: 0.0 });
+                    ctx.focusable(id);
+                }
+            }
+        }
+        let mut app = App::new(Rows);
+        app.tick();
+        let ys = |app: &App<Rows>| app.focused().and_then(|f| app.tree().get(f)).map(|n| n.rect().y());
+        let slot = Rect::new(0.0, 40.0, 100.0, 30.0);
+        assert!(app.focus_from(slot, false));
+        assert_eq!(ys(&app), Some(80.0));
+        assert!(app.focus_from(slot, true));
+        assert_eq!(ys(&app), Some(0.0));
+    }
+
+    #[test]
+    fn tab_stops_at_a_focusable_slot_and_says_so() {
+        struct Form;
+        impl View for Form {
+            fn render(&self, ctx: &mut Ctx) {
+                for (y, slot) in [(0.0, None), (40.0, Some(7u64)), (80.0, None)] {
+                    let id = ctx.add(Node::Rect { rect: Rect::new(0.0, y, 100.0, 30.0), fill: Color::rgba(0.0, 0.0, 0.0, 1.0), radius: 0.0 });
+                    ctx.focusable(id);
+                    if let Some(k) = slot { ctx.slot(id, k) }
+                }
+            }
+        }
+        let mut app = App::new(Form);
+        app.tick();
+        let tab = |app: &mut App<Form>, shift: bool| app.handle_event(Event::Key { kind: crate::event::KeyEventKind::Down, key: crate::event::Key::Tab, modifiers: crate::event::Modifiers { shift, ..Default::default() }, chars: String::new() });
+        tab(&mut app, false);
+        assert_eq!(app.take_slot_entered(), None, "the first row is Pergola's");
+        tab(&mut app, false);
+        assert_eq!(app.take_slot_entered(), Some((7, true)), "Tab reached the slot");
+        assert_eq!(app.take_slot_entered(), None, "said once");
+        assert_eq!(app.slot_rect(7).map(|r| r.y()), Some(40.0));
+        // The child gives focus back past its end: on to the next row.
+        assert!(app.focus_from(app.slot_rect(7).unwrap(), false));
+        assert_eq!(app.take_slot_entered(), None);
+        tab(&mut app, true);
+        assert_eq!(app.take_slot_entered(), Some((7, false)), "Shift+Tab back into it");
+    }
+
+    #[test]
     fn a_click_runs_with_its_press_token() {
         type Seen = std::sync::Arc<std::sync::Mutex<Option<crate::clipboard::Token>>>;
         struct Tokened(Seen);
@@ -870,6 +1037,40 @@ mod tests {
         app.handle_event(Event::PointerDown { at: crate::geom::Point::new(50.0, 20.0) });
         app.handle_event(Event::PointerUp { at: crate::geom::Point::new(50.0, 20.0) });
         assert!(fired.load(Ordering::SeqCst), "on_click must fire via bubbling from a child hit");
+    }
+
+    /// A list row drawn as its hit rect, then its words as a sibling on
+    /// top; and beside it a row covered by an opaque panel with no handler.
+    struct WordsOverRow(std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>);
+    impl View for WordsOverRow {
+        fn render(&self, ctx: &mut Ctx) {
+            for (y, name) in [(0.0, "row"), (50.0, "covered")] {
+                let row = ctx.tree.insert(None, Node::Rect { rect: Rect::new(0.0, y, 200.0, 40.0), fill: Color::rgba(0.0, 0.0, 0.0, 0.0), radius: 0.0 });
+                let seen = self.0.clone();
+                ctx.on_click(row, move || seen.lock().unwrap().push(name));
+            }
+            ctx.tree.insert(None, Node::Text { rect: Rect::new(10.0, 10.0, 120.0, 20.0), content: "notes.txt".into(), style: crate::TextStyle { family: "sans".into(), size: 13.0, weight: crate::theme::Weight::Regular, color: Color::rgba(0.0, 0.0, 0.0, 1.0) } });
+            ctx.tree.insert(None, Node::Rect { rect: Rect::new(0.0, 50.0, 200.0, 40.0), fill: Color::rgba(1.0, 1.0, 1.0, 1.0), radius: 0.0 });
+            // A hint floating in a see-through overlay over the first row.
+            let overlay = ctx.tree.insert(None, Node::vstack(Rect::new(150.0, 10.0, 40.0, 20.0), 0.0));
+            ctx.tree.insert(Some(overlay), Node::Text { rect: Rect::new(150.0, 10.0, 40.0, 20.0), content: "hint".into(), style: crate::TextStyle { family: "sans".into(), size: 13.0, weight: crate::theme::Weight::Regular, color: Color::rgba(0.0, 0.0, 0.0, 1.0) } });
+            let seen = self.0.clone();
+            let dragged = ctx.tree.insert(None, Node::Rect { rect: Rect::new(0.0, 100.0, 200.0, 40.0), fill: Color::rgba(0.0, 0.0, 0.0, 0.0), radius: 0.0 });
+            ctx.on_drag(dragged, move |phase, _| if phase == crate::interaction::DragPhase::Start { seen.lock().unwrap().push("drag") });
+            ctx.tree.insert(None, Node::Text { rect: Rect::new(10.0, 110.0, 120.0, 20.0), content: "drag me".into(), style: crate::TextStyle { family: "sans".into(), size: 13.0, weight: crate::theme::Weight::Regular, color: Color::rgba(0.0, 0.0, 0.0, 1.0) } });
+        }
+    }
+
+    #[test]
+    fn a_press_on_words_reaches_their_row_but_not_through_a_panel_or_overlay() {
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<&'static str>>> = Default::default();
+        let mut app = App::new(WordsOverRow(seen.clone()));
+        app.tick();
+        for at in [crate::geom::Point::new(20.0, 20.0), crate::geom::Point::new(20.0, 70.0), crate::geom::Point::new(160.0, 20.0), crate::geom::Point::new(20.0, 120.0)] {
+            app.handle_event(Event::PointerDown { at });
+            app.handle_event(Event::PointerUp { at });
+        }
+        assert_eq!(*seen.lock().unwrap(), ["row", "drag"], "the label passes the press (and a drag) on; the panel and the overlay's hint keep it");
     }
 
     /// Two focusable rects side by side — the Tab-cycling shape.

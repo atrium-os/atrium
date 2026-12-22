@@ -1,0 +1,100 @@
+#!/bin/sh
+# arca-pass in an Atrium workspace (docs/spec/passwords.md §12): your saved
+# sign-ins, each time after you press OK in this Terminal window. Passwords
+# never come here: show and copy open Passwords on the sign-in.
+#   arca-pass list [--json]      ITEM, SITE, ACCOUNT and flags, one per line
+#                                (exit 100: more than one answer holds)
+#   arca-pass new SITE ACCOUNT   a new sign-in; Arca makes its password
+#   arca-pass delete ITEM        to Recently deleted, after Arca's own sheet
+#   arca-pass show|copy ITEM     open Passwords on it
+usage() {
+    echo "usage: arca-pass list [--json] | new SITE ACCOUNT | delete ITEM | show ITEM | copy ITEM" >&2
+    exit 64
+}
+case "${1:-}" in
+list)
+    case "$#:${2:-}" in
+    1:) w=list ;;
+    2:--json) w=list-json ;;
+    *) usage ;;
+    esac ;;
+new)
+    [ $# -eq 3 ] || usage
+    site=$2
+    case "$site" in
+    app:*) ;;
+    *) site=https://$(printf '%s' "${site#https://}" | tr A-Z a-z); site=${site%/}; site=${site%:443} ;;
+    esac
+    w="new $site $3" ;;
+delete|show|copy)
+    [ $# -eq 2 ] || usage
+    w="$1 $2" ;;
+*) usage ;;
+esac
+# The Terminal checks the words again; nothing that could end the request.
+case "$w" in
+*[[:cntrl:]]*|*\;*) echo "arca-pass: that has a character a request can't carry" >&2; exit 64 ;;
+esac
+if ! exec 3<>/dev/tty; then
+    echo "arca-pass: this needs your OK; run it in a Terminal window" >&2
+    exit 1
+fi
+dec() {
+    { printf '%s\n' "$1" | b64decode -r 2>/dev/null; } || { printf '%s\n' "$1" | base64 -d 2>/dev/null; }
+}
+old=$(stty -g <&3)
+trap 'stty "$old" <&3; echo >&3; exit 130' INT TERM
+echo "arca-pass: asking for your OK in this window (Ctrl-C to cancel)" >&3
+# The Terminal answers only a quiet reader: no echo, whole lines.
+stty -echo icanon icrnl <&3
+req="pass;$w"
+status=
+while :; do
+    printf '\033]7770;%s\007' "$req" >&3
+    if ! IFS= read -r reply <&3; then
+        stty "$old" <&3
+        echo "arca-pass: no answer" >&2
+        exit 1
+    fi
+    case "$reply" in
+    *"]7770;ok;"*) ;;
+    *"]7770;cancel"*)
+        stty "$old" <&3
+        [ -n "$status" ] || printf '\033[1A\r\033[2K' >&3
+        echo "arca-pass: cancelled" >&2
+        exit 1 ;;
+    *)
+        stty "$old" <&3
+        echo "arca-pass: this terminal can't ask for your OK" >&2
+        exit 1 ;;
+    esac
+    r=${reply#*"]7770;ok;"}
+    s=${r%%;*}
+    r=${r#*;}
+    left=${r%%;*}
+    r=${r#*;}
+    tok=${r%%;*}
+    b=${r#*;}
+    b=${b%%[!A-Za-z0-9+/=]*}
+    case "$s:$left" in
+    *[!0-9:]*|:*|*:) stty "$old" <&3; echo "arca-pass: an odd answer" >&2; exit 1 ;;
+    esac
+    case "$tok" in
+    *[!0-9a-f]*|"") stty "$old" <&3; echo "arca-pass: an odd answer" >&2; exit 1 ;;
+    esac
+    if [ -z "$status" ]; then
+        status=$s
+        printf '\033[1A\r\033[2K' >&3    # the "asking" line, answered
+    fi
+    if [ -n "$b" ]; then
+        case "$status" in
+        0|100) dec "$b" ;;
+        *) { printf 'arca-pass: '; dec "$b"; } >&2 ;;
+        esac
+    fi
+    [ "$left" -gt 0 ] || break
+    req="pass;more $tok"
+done
+stty "$old" <&3
+[ "$status" != 100 ] || echo "arca-pass: more sign-ins than one answer holds; open Passwords to see them all" >&2
+exit "$status"

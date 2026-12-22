@@ -56,6 +56,7 @@ use portcullis_policy::{decide, hash_manifest, now_iso8601, Grant, Policy, SYSTE
 mod background_run;
 mod listen_run;
 mod local_port;
+mod album;
 mod calendar;
 mod crypta;
 mod console;
@@ -67,6 +68,7 @@ mod host_dns;
 mod launch;
 mod ssh_agent;
 mod stoa_state;
+mod usage_run;
 mod workspace;
 use portcullisd::manifest_trust;
 #[cfg(feature = "pam")]
@@ -570,7 +572,51 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
             };
             handle_exec_instance(app_id.clone(), instance.clone(), 16, (Some(PANE_MEMORY_MB), None, true), Some(rule), Vec::new(),
                                  &owner, &user, &shared, &LIMITER, &mut writer, &reader, None, Some(pane_uid), None, None, false,
-                                 Some(data), None, Some(*serves))?;
+                                 Some(Pane::Settings(data)), None, Some(*serves))?;
+            continue;
+        }
+        /* ★ A pinned role's provider (contacts.md §14): only limend asks,
+         * for an embed whose parent is a launched app. It runs as the pinned
+         * app's uid in the PARENT's person and persona, worked out here from
+         * the parent's uid alone, so Work Mail's field is Work's Contacts.
+         * limend knows it by the channel handed over below, never by uid. */
+        if let Request::ExecRoleProvider { app_id, role, instance, serves } = &req {
+            let refuse = |why: String| Response::LaunchFailed { stage: "policy".into(), message: why };
+            if !limen_peer {
+                eprintln!("portcullisd: {role} provider DENIED to uid {uid}: only limend asks");
+                write_response(&mut writer, &refuse("only limend starts a role provider".into()))?;
+                continue;
+            }
+            let reg = load_registry();
+            let Some((person, persona)) = reg.resolve(*serves).zip(reg.persona(*serves))
+                .map(|((o, _), p)| (o.to_string(), p.map(str::to_string))) else {
+                write_response(&mut writer, &refuse(format!("uid {serves} is not a launched app")))?;
+                continue;
+            };
+            static ROLE_UIDS: Mutex<()> = Mutex::new(());
+            let held = ROLE_UIDS.lock().unwrap_or_else(|e| e.into_inner());
+            let got = launch::role_provider(&person, app_id, role, persona.as_deref());
+            drop(held);
+            let (role_uid, run_as, sockets) = match got {
+                Ok(x) => x,
+                Err(e) => {
+                    write_response(&mut writer, &Response::LaunchFailed { stage: "role".into(),
+                        message: format!("{app_id}'s {role} for {person}: {e:?}") })?;
+                    continue;
+                }
+            };
+            if let Err(e) = portcullisd::provider::receipt_uid(&run_as, Some(role_uid), Some(uid)) {
+                write_response(&mut writer, &Response::LaunchFailed { stage: "role".into(), message: e })?;
+                continue;
+            }
+            eprintln!("portcullisd: {app_id}'s {role} for {person} in {} runs as {run_as}", persona.as_deref().unwrap_or("personal"));
+            let rule = portcullis_policy::WorkerRule {
+                callers: vec![portcullisd::provider::LIMEN.to_string()], caller_apps: Vec::new(), run_as,
+                per_instance: false, concurrent: Some(portcullisd::provider::PER_APP),
+            };
+            handle_exec_instance(app_id.clone(), instance.clone(), 16, (Some(ROLE_MEMORY_MB), None, true), Some(rule), Vec::new(),
+                                 &owner, &user, &shared, &LIMITER, &mut writer, &reader, None, Some(role_uid), None, None, false,
+                                 Some(Pane::Role(sockets)), None, Some(*serves))?;
             continue;
         }
         if let Request::ExecInstance { app_id, instance, tmpfs_mb, memory_mb, cpu_pct, require_memory_limit, serves, persona: into, workspace } = req {
@@ -595,7 +641,8 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
             let rule_result = portcullisd::provider::worker_rule(
                 policy, &app_id, &user,
                 caller_app, serves,
-                || launch::installed_manifest(&app_id).and_then(|m| m.roles).is_some_and(|r| !r.implements.is_empty()),
+                || launch::installed_manifest(&app_id).and_then(|m| m.roles)
+                    .is_some_and(|r| r.implements.iter().any(|n| !portcullis_ipc::PINNED_ROLES.contains(&n.as_str()))),
             );
             let mut rule = match rule_result {
                 Ok(r) => r,
@@ -1030,6 +1077,13 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
             handle_open_download(uid, &owner, &name, &shared, &mut writer, &reader)?;
             continue;
         }
+        /* ★ Pictures of the screen (screenshot.md §3.2): only from
+         * forum-wm, by its session registration; a sealed memory file
+         * follows. */
+        if let Request::DeliverPicture { instance, app, persona, width, height } = req {
+            handle_deliver_picture(uid, instance, &app, persona.as_deref(), width, height, &mut writer, &reader)?;
+            continue;
+        }
         if let Request::SaveDownload { name, origin } = req {
             handle_save_download(uid, &owner, &name, &origin, &mut writer, &reader)?;
             continue;
@@ -1090,6 +1144,13 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
          * person's own CLI. */
         if let Request::WorkspaceAdmin { name, argv, activation } = req {
             handle_ws_admin(uid, &owner, &name, &argv, activation, &mut writer)?;
+            continue;
+        }
+        /* ★ A workspace's ask of a system service (passwords.md §12.1): a
+         * press in the Terminal or an IDE given the workspace. */
+        if let Request::WorkspaceAsk { name, service, service_op: op, body, activation } = req {
+            let resp = handle_ws_ask(uid, &owner, &name, &service, op, &body, activation);
+            write_response(&mut writer, &resp)?;
             continue;
         }
         if matches!(req, Request::Workspaces | Request::WorkspaceNew { .. } | Request::WorkspaceSet { .. } | Request::WorkspaceStop { .. } | Request::WorkspaceDelete { .. } | Request::WorkspaceDuplicate { .. }) {
@@ -1275,6 +1336,22 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
             write_response(&mut writer, &resp)?;
             continue;
         }
+        /* ★ System Monitor's reads and quits (system-monitor.md §3): by
+         * the PEER UID, rules in portcullis-policy::usage. */
+        if matches!(req, Request::Usage) {
+            write_response(&mut writer, &usage_run::handle_usage(uid, &user))?;
+            continue;
+        }
+        /* ★ Backup's sources (backup.md §13.11): horreumd only, by the PEER
+         * UID; atrium-volumes knows the folders. */
+        if matches!(req, Request::BackupSources) {
+            write_response(&mut writer, &portcullisd::home::backup_sources(uid, &user))?;
+            continue;
+        }
+        if let Request::QuitApp { instance, force, activation } = &req {
+            write_response(&mut writer, &usage_run::handle_quit(uid, &user, instance, *force, *activation))?;
+            continue;
+        }
         if let Request::StartBackground { owner } = &req {
             let resp = match session_launcher(uid) {
                 Err(r) => r,
@@ -1408,9 +1485,11 @@ fn handle_exec_instance(
      * tunnel. None: the host's own table (the portal's sign-in fetcher). */
     domain:   Option<(String, Option<String>)>,
     ordinary_fetcher: bool,
-    /* Some: the app's settings pane (`[roles.app-settings]`, curia.md §15),
-     * with this folder of the app's data; like a worker, no capability. */
-    pane:     Option<PathBuf>,
+    /* Some: the app's settings pane (`[roles.app-settings]`, curia.md §15)
+     * with this folder of the app's data, or a pinned role's provider
+     * (`[roles.pinned]`, contacts.md §14) with this directory of Album's
+     * read-only socket; like a worker, no capability. */
+    pane:     Option<Pane>,
     /* Some: an editor plugin's granted workspace `work`, read-only at
      * /work (checked by the caller, ide::plugin_work). */
     work:     Option<(PathBuf, u32)>,
@@ -1622,7 +1701,8 @@ fn handle_exec_instance(
         expected_uid: as_uid,
         extra_env,
         worker,
-        pane,
+        pane: match &pane { Some(Pane::Settings(d)) => Some(d.clone()), _ => None },
+        role: match pane { Some(Pane::Role(d)) => Some(d), _ => None },
         group: work.as_ref().map(|w| w.1),
         work: work.map(|w| w.0),
         fib,
@@ -1691,6 +1771,16 @@ fn handle_exec_instance(
 
 /// A settings pane's memory: a list and its buttons (curia.md §15).
 const PANE_MEMORY_MB: u64 = 256;
+/// A pinned role's provider: a list, a field and its suggestions.
+const ROLE_MEMORY_MB: u64 = 128;
+
+/// What a launch for limend runs in place of the app's own entry.
+enum Pane {
+    /// `[roles.app-settings]`, with that folder of the app's data.
+    Settings(PathBuf),
+    /// `[roles.pinned]`, with Album's read-only socket directory.
+    Role(PathBuf),
+}
 
 /// How many calls of one app's workers may run at once.
 const WORKER_CALLS_PER_APP: usize = 16;
@@ -2679,6 +2769,63 @@ fn handle_open_attachment(
     write_response(writer, &Response::Opened { app: app_name, name: name.to_string() })
 }
 
+/// DeliverPicture (screenshot.md §3.2): forum-wm's picture to the app
+/// that asked, or to the person's Screenshot. The registry is read afresh
+/// here, so an instance that went away meanwhile gets nothing.
+#[allow(clippy::too_many_arguments)]
+fn handle_deliver_picture(
+    uid:      u32,
+    instance: Option<u32>,
+    app:      &str,
+    persona:  Option<&str>,
+    width:    u32,
+    height:   u32,
+    writer:   &mut UnixStream,
+    reader:   &BufReader<UnixStream>,
+) -> std::io::Result<()> {
+    use portcullisd::{opens, pictures};
+    let refuse = |w: &mut UnixStream, why: String| {
+        eprintln!("portcullisd: picture REFUSED from uid {uid}: {why}");
+        write_response(w, &Response::Error { message: why })
+    };
+    let registry = load_registry();
+    let route = match pictures::route(&registry, uid, instance, app, persona, &|app| {
+        launch::installed_manifest(app).is_some_and(|m| m.capabilities.screen_capture == Some(true))
+    }, &launch::installed_by_system) {
+        Ok(r) => r,
+        Err(why) => return refuse(writer, why),
+    };
+    let mime = match pictures::mime(width, height) {
+        Ok(m) => m,
+        Err(why) => return refuse(writer, why),
+    };
+    write_response(writer, &Response::ReadyForFds)?;
+    if !reader.buffer().is_empty() {
+        return refuse(writer, "protocol violation: data buffered before the descriptor".into());
+    }
+    let fd = match portcullis_ipc::recv_fds(reader.get_ref(), 1) {
+        Ok(mut v) if v.len() == 1 => match v.pop() {
+            Some(fd) => fd,
+            None => return refuse(writer, "expected one descriptor".into()),
+        },
+        Ok(v) => return refuse(writer, format!("expected one descriptor, got {}", v.len())),
+        Err(e) => return refuse(writer, format!("recv_fds: {e}")),
+    };
+    if let Err(why) = opens::check_sealed(&fd).and_then(|_| pictures::check_size(&fd, width, height)) {
+        return refuse(writer, format!("the picture: {why}"));
+    }
+    if let Err(e) = opens::narrow(&fd, false) {
+        return refuse(writer, format!("cap_rights_limit: {e}"));
+    }
+    let name = "Screenshot";
+    if let Err(e) = deliver_open(&route.owner, &route.app, route.persona.as_deref(), name, &mime, false, fd, None) {
+        return refuse(writer, e.to_string());
+    }
+    eprintln!("portcullisd: a {width} x {height} picture of the screen handed to {}{} for {}",
+              route.app, route.persona.as_deref().map(|p| format!(" ({p})")).unwrap_or_default(), route.owner);
+    write_response(writer, &Response::Opened { app: route.app, name: name.into() })
+}
+
 /// LinkGrant and DeliverLink (opening-links.md §5). `user` is the
 /// caller's own user name: Monstrator's system user, or refused.
 fn handle_link(user: &str, req: Request, shared: &Mutex<Tenants>) -> Response {
@@ -3558,6 +3705,7 @@ fn handle_persona_change(uid: u32, req: Request, shared: &Mutex<Tenants>, verify
     publish_colours(&owner, &tp.policy);
     if removing {
         calendar::stop(&owner, Some(&name));
+        album::stop(&owner, Some(&name));
         // Its Stoa sessions end, unsaved: their folder goes with the group.
         console::stoad_drop(&owner, Some(&name), true);
         let gone = portcullis_overlay::remove_persona_places(&owner, &name);
@@ -3988,6 +4136,51 @@ fn handle_ws_admin(uid: u32, owner: &str, name: &str, argv: &[String], activatio
     portcullis_ipc::send_fds(writer, &[procdesc.as_raw_fd(), stdin.as_raw_fd(), output.as_raw_fd()])
 }
 
+/// Relay a workspace's ask to a system service. Every check comes before
+/// the press is spent, and the press before anything reaches the service.
+fn handle_ws_ask(uid: u32, owner: &str, name: &str, service: &str, op: u16, body: &[u8], activation: [u8; 16]) -> Response {
+    use portcullis_policy::workspace_ask as ask;
+    let refuse = |why: String| {
+        eprintln!("portcullisd: {service} ask from workspace {name} of {owner} REFUSED: {why}");
+        Response::Error { message: why }
+    };
+    let caller = load_registry().resolve(uid).map(|(_, a)| a.to_string());
+    match &caller {
+        Some(a) if launch::app_shows_consoles(a) => {}
+        Some(a) if launch::app_execs_in_workspaces(a) && ide::picked(owner, a).iter().any(|w| w == name) => {}
+        // Only a window can show the person what is asked: no CLI path.
+        _ => return refuse(format!("cap.workspace_ask.denied: {} may not ask for {name}", caller.as_deref().unwrap_or("this caller"))),
+    }
+    let Some(socket) = ask::socket_for(service) else {
+        return refuse(format!("cap.workspace_ask.denied: {service} takes no asks"));
+    };
+    let persona = match workspace::credential_persona(owner, name) {
+        Ok(p) => p,
+        Err(why) => return refuse(why),
+    };
+    let envelope = match ask::arca_envelope(owner, &persona, name, op, body) {
+        Ok(e) => e,
+        Err(why) => return refuse(why.into()),
+    };
+    if let Err(why) = portcullisd::opens::spend_press_for(&portcullisd::opens::activation_socket(), activation, uid,
+                                                          fresco_protocol::activation::purpose::APPROVE) {
+        return refuse(why);
+    }
+    let answered = std::os::unix::net::UnixStream::connect(socket).and_then(|mut s| {
+        // The person may be on arcad's sheet.
+        s.set_read_timeout(Some(std::time::Duration::from_secs(300)))?;
+        s.set_write_timeout(Some(std::time::Duration::from_secs(10)))?;
+        ask::arca_round_trip(&mut s, ask::ARCA_WS_ASK, &envelope)
+    });
+    match answered {
+        Ok((status, body)) => {
+            eprintln!("portcullisd: workspace {name} of {owner} asked {service} op {op:#x}: status {status}");
+            Response::WorkspaceAsked { status, body }
+        }
+        Err(e) => refuse(format!("{service} isn't answering: {e}")),
+    }
+}
+
 fn handle_workspace_credentials(uid: u32, req: Request) -> Response {
     use portcullisd::opens;
     let handle = || -> Result<Response, String> {
@@ -4023,6 +4216,13 @@ fn handle_workspace_credentials(uid: u32, req: Request) -> Response {
     handle().unwrap_or_else(|message| Response::Error { message })
 }
 
+/// Whether `uid` is the person `owner` themself (their login shell, a
+/// terminal of theirs): no app, workspace or session part of the registry,
+/// a person's uid range, and a home. Workspaces and Usage both ask this.
+pub(crate) fn is_person(reg: &portcullis_peer::AppRegistry, uid: u32, owner: &str) -> bool {
+    reg.resolve(uid).is_none() && uid >= 1000 && portcullis_overlay::home_of(owner).is_some()
+}
+
 fn handle_workspace(uid: u32, owner: &str, req: Request, shared: &Mutex<Tenants>) -> Response {
     let reg = load_registry();
     let caller = reg.resolve(uid).map(|(_, a)| a.to_string());
@@ -4032,8 +4232,7 @@ fn handle_workspace(uid: u32, owner: &str, req: Request, shared: &Mutex<Tenants>
         Some(app) => launch::app_may_launch_apps(app) || launch::app_manages_workspaces(app)
             || (matches!(req, Request::Workspaces) && (launch::app_shows_consoles(app) || launch::app_execs_in_workspaces(app)
                 || launch::app_manages_grants(app))),
-        // Not an app: a person, with a home, asking about their own.
-        None => portcullis_overlay::home_of(owner).is_some() && uid >= 1000,
+        None => is_person(&reg, uid, owner),
     };
     if !allowed {
         eprintln!("portcullisd: workspaces REFUSED to uid {uid} ({})", caller.as_deref().unwrap_or("?"));
@@ -4043,9 +4242,9 @@ fn handle_workspace(uid: u32, owner: &str, req: Request, shared: &Mutex<Tenants>
     let done = match req {
         Request::Workspaces => Ok(()),
         Request::WorkspaceNew { name, toolchain, network, uses } => workspace::create(owner, workspace::Record {
-            name, toolchain, persona: "personal".into(), network: network.unwrap_or_else(|| "outbound".into()), uses, object_cache: false, layers: vec![], hosts: vec![],
+            name, toolchain, persona: "personal".into(), network: network.unwrap_or_else(|| "outbound".into()), uses, object_cache: false, layers: vec![], hosts: vec![], screenshots: false,
         }).map(|_| ()),
-        Request::WorkspaceSet { name, network, uses, object_cache, hosts } => workspace::set(owner, &name, network, uses, object_cache, hosts).map(|_| ()),
+        Request::WorkspaceSet { name, network, uses, object_cache, hosts, screenshots } => workspace::set(owner, &name, network, uses, object_cache, hosts, screenshots).map(|_| ()),
         Request::WorkspaceDuplicate { name, new_name } => workspace::duplicate(owner, &name, &new_name).map(|_| ()),
         Request::WorkspaceStop { name } => {
             if workspace::valid_name(&name) {
@@ -4086,7 +4285,7 @@ fn handle_workspace(uid: u32, owner: &str, req: Request, shared: &Mutex<Tenants>
     match workspace::list(owner) {
         Ok(l) => Response::WorkspaceList {
             workspaces: l.into_iter().map(|(r, running)| portcullis_ipc::WorkspaceInfo {
-                object_cache: r.object_cache, hosts: r.egress_hosts(), hosts_default: r.hosts.is_empty(),
+                object_cache: r.object_cache, hosts: r.egress_hosts(), hosts_default: r.hosts.is_empty(), screenshots: r.screenshots,
                 name: r.name, toolchain: r.toolchain, persona: r.persona, network: r.network, uses: r.uses, running,
             }).collect(),
             toolchains: workspace::toolchains().into_iter().map(|(id, name, available)| portcullis_ipc::Toolchain {
@@ -4860,6 +5059,7 @@ fn session_ended(user: &str) -> Response {
     let uids = launch::user_uids(user);
     launch::end_processes(&uids);
     calendar::stop(user, None);
+    album::stop(user, None);
     if let Ok(list) = workspace::list(user) {
         for (r, running) in list {
             if running {
@@ -4895,6 +5095,7 @@ fn persona_ended(user: &str, persona: &str) -> Response {
     background_run::stop_persona(user, persona);
     console::stoad_drop(user, Some(persona), false);
     calendar::stop(user, Some(persona));
+    album::stop(user, Some(persona));
     let uids: Vec<u32> = load_registry()
         .persona_uids(user, persona)
         .into_iter()
@@ -5151,7 +5352,7 @@ fn handle(req: Request, user: &str, shared: &Mutex<Tenants>) -> Response {
          * socket this handler does not. Reaching here means that routing was
          * removed — refuse rather than fall through to something that cannot
          * receive the caller's descriptors. */
-        Request::ExecInstance { .. } | Request::ExecSettingsPane { .. } => Response::Error {
+        Request::ExecInstance { .. } | Request::ExecSettingsPane { .. } | Request::ExecRoleProvider { .. } => Response::Error {
             message: "ExecInstance must be routed through the fd-passing path".into(),
         },
         Request::OpenCdm { .. } => Response::Error {
@@ -5191,7 +5392,8 @@ fn handle(req: Request, user: &str, shared: &Mutex<Tenants>) -> Response {
         | Request::TeardownSessionComponent { .. }
         | Request::SessionEnded { .. }
         | Request::StartBackground { .. }
-        | Request::BackgroundApps | Request::BackgroundQuit { .. } | Request::BackgroundOff { .. } => Response::Error {
+        | Request::BackgroundApps | Request::BackgroundQuit { .. } | Request::BackgroundOff { .. }
+        | Request::Usage | Request::QuitApp { .. } | Request::BackupSources => Response::Error {
             /* Caught by serve() before reaching here (routed to handle_session). */
             message: "internal: session verbs must go through handle_session".into(),
         },
@@ -5205,7 +5407,7 @@ fn handle(req: Request, user: &str, shared: &Mutex<Tenants>) -> Response {
         Request::WorkspaceCredentials { .. } | Request::SetWorkspaceCredential { .. }
         | Request::Workspaces | Request::WorkspaceNew { .. } | Request::WorkspaceSet { .. } | Request::WorkspaceStop { .. } | Request::WorkspaceDelete { .. } | Request::WorkspaceRun { .. } | Request::WorkspaceDuplicate { .. }
         | Request::WorkspaceDebug { .. } | Request::WorkspaceInspect { .. } | Request::WorkspaceCores { .. }
-        | Request::WorkspacePick { .. } | Request::WorkspaceExec { .. } | Request::WorkspaceAdmin { .. } => Response::Error {
+        | Request::WorkspacePick { .. } | Request::WorkspaceExec { .. } | Request::WorkspaceAdmin { .. } | Request::WorkspaceAsk { .. } => Response::Error {
             message: "internal: workspaces must go through handle_workspace".into(),
         },
         Request::Console { .. } => Response::Error {
@@ -5214,7 +5416,7 @@ fn handle(req: Request, user: &str, shared: &Mutex<Tenants>) -> Response {
         Request::LinkGrant { .. } | Request::DeliverLink { .. } => Response::Error {
             message: "internal: link verbs must go through handle_link".into(),
         },
-        Request::NewWorkbook { .. } | Request::RecoverWorkbook { .. } | Request::RecoverSelectedWorkbook { .. } | Request::NameWorkbookRecovery { .. } | Request::OpenApps { .. } | Request::OpenFile { .. } | Request::WorkbookVersion { .. } | Request::WorkbookBookmark { .. } | Request::WorkbookOwner | Request::CalendarInvitation { .. } | Request::CalendarUpdate | Request::OpenAttachment { .. } | Request::SaveDownload { .. } | Request::OpenDownload { .. } => Response::Error {
+        Request::NewWorkbook { .. } | Request::RecoverWorkbook { .. } | Request::RecoverSelectedWorkbook { .. } | Request::NameWorkbookRecovery { .. } | Request::OpenApps { .. } | Request::OpenFile { .. } | Request::WorkbookVersion { .. } | Request::WorkbookBookmark { .. } | Request::WorkbookOwner | Request::CalendarInvitation { .. } | Request::CalendarUpdate | Request::OpenAttachment { .. } | Request::SaveDownload { .. } | Request::OpenDownload { .. } | Request::DeliverPicture { .. } => Response::Error {
             /* Caught by serve() before reaching here (routed to handle_open). */
             message: "internal: open verbs must go through handle_open".into(),
         },

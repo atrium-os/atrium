@@ -1,0 +1,31 @@
+[package]
+name = "atrium-archive"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Archive (archive.md): open zip files and tarballs, take out what's inside, make new ones. Parsing only in the system's archive decoder."
+
+[dependencies]
+# The wire and the name rules only: no parser in the app.
+atrium-archive-decode = { path = "../atrium-archive-decode", default-features = false }
+rustix = { version = "1", features = ["fs"] }
+crc32fast = "1.5"
+atrium-chrome = { path = "../atrium-chrome" }
+pergola = { path = "../pergola" }
+atrium-worker = { path = "../sdk/atrium-worker" }
+atrium-open = { path = "../atrium-open" }
+limen = { path = "../limen" }
+# Open one file: OpenAttachment to portcullisd.
+portcullis-ipc = { path = "../portcullis/portcullis-ipc" }
+# Writing new archives from the person's own files (never reading one).
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2"] }
+tar = { version = "0.4.47", default-features = false }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+
+[dev-dependencies]
+portcullis-toml = { path = "../portcullis/portcullis-toml" }
+atrium-archive-decode = { path = "../atrium-archive-decode" }
+tempfile = "3"
+libc = "0.2"
+crc32fast = "1.5"

@@ -78,6 +78,8 @@ fn build_app(which: Which, size: (f32, f32)) -> (App<CuriaView>, CuriaView, Arc<
         size: m!(size),
         printers: m!(PrintersPage::default()),
         printers_scroll: m!(Default::default()),
+        backup: m!(Default::default()),
+        backup_scroll: m!(Default::default()),
         printer_fields: std::array::from_fn(|_| m!(Default::default())),
         vpn: m!(VpnPage::default()),
         vpn_scroll: m!(Default::default()),
@@ -491,6 +493,21 @@ fn populate_all_pages(v: &CuriaView) {
         ..Default::default()
     });
 
+    // Backup: a disk backing up Personal (one folder's versions open, Stop
+    // asking) and offering Work, and an older read-only copy.
+    curia::backup::with_backup(&v.backup, |p| {
+        use horreum::wire::{DiskStatus, FolderStatus, PersonaStatus, Version};
+        let folder = |f: u64| FolderStatus { folder: f, name: Some(format!("Documents {f}")), newest: Some(Version { generation: 3, time_ns: 1_766_400_000_000_000_000 }) };
+        let ps = |persona: Option<&str>, adopted, folders: Vec<FolderStatus>| PersonaStatus { persona: persona.map(str::to_string), adopted, folders, error: Some("the disk is full".into()), next_ns: Some(1_766_403_600_000_000_000) };
+        p.apply(curia::backup::Got::Status(Ok(vec![
+            DiskStatus { disk: "aa".into(), part: "da1".into(), read_only: false, bytes: 1 << 40, free: 1 << 39, personas: vec![ps(None, Some(true), vec![folder(3), folder(4)]), ps(Some("work"), Some(false), Vec::new())] },
+            DiskStatus { disk: "bb".into(), part: "da2".into(), read_only: true, bytes: 0, free: 0, personas: vec![ps(Some("work"), Some(true), vec![folder(7)])] },
+        ])));
+        p.toggle("aa", &None, 3);
+        p.apply(curia::backup::Got::Versions(curia::backup::Open { disk: "aa".into(), persona: None, folder: 3 }, Ok(vec![Version { generation: 3, time_ns: 1_766_400_000_000_000_000 }, Version { generation: 2, time_ns: 1_766_300_000_000_000_000 }])));
+        p.stop("aa", &None);
+        p.take_wants();
+    });
     // 8. Printers: 2 printers, one renaming active simultaneously with Add form.
     curia::printers::with_printers(&v.printers, |p| {
         let mk_printer = |id: u32, name: &str, shared: bool| Printer {
@@ -589,6 +606,7 @@ fn populate_all_pages(v: &CuriaView) {
             object_cache: false,
             hosts: vec![],
             hosts_default: true,
+            screenshots: false,
         };
         w.apply(Ok(PortResponse::WorkspaceList {
             workspaces: vec![mk_ws("atrium", "work", true), mk_ws("notes", "personal", false)],
@@ -881,6 +899,7 @@ fn status_bar_surfaces_notices_and_limen_embeds_are_preserved() {
                 object_cache: false,
                 hosts: vec![],
                 hosts_default: true,
+                screenshots: false,
             }],
             toolchains: vec![],
         }));

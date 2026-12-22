@@ -102,12 +102,23 @@ fn layer(role: WmRole) -> i32 {
     }
 }
 
+/// A surface's layer by its role, the screenshot overlay above all.
+fn surface_layer(s: &WmSurfaceInfo) -> i32 {
+    if crate::capture::is_overlay(s.surface_id) {
+        return crate::capture::OVERLAY_LAYER;
+    }
+    layer(s.role)
+}
+
 /// The layer a surface occupies given the resolved focus and tiling mode.
 /// Stacked (default): a *document that isn't the focused surface* drops behind
 /// the focused one ([`DOC_UNFOCUSED`]) so it gets occluded + render-gated. Tiled
 /// (split intent): all documents sit at [`DOC_FOCUSED`] — they're laid out
 /// side-by-side (non-overlapping), so none should gate the others.
 fn slot_layer(s: &WmSurfaceInfo, front: u32, tiled: bool) -> i32 {
+    if crate::capture::is_overlay(s.surface_id) {
+        return crate::capture::OVERLAY_LAYER;
+    }
     match s.role {
         WmRole::Document if !tiled && s.surface_id != front => DOC_UNFOCUSED,
         r => layer(r),
@@ -312,6 +323,9 @@ fn rect_for(screen: &Screen, role: WmRole) -> WmRect {
 }
 
 fn rect_for_surface(screen: &Screen, s: &WmSurfaceInfo) -> WmRect {
+    if crate::capture::is_overlay(s.surface_id) {
+        return screen.rect;
+    }
     if s.role == WmRole::Hud && s.min_size != (0, 0) {
         let pw = screen
             .px(s.min_size.0.min(i32::MAX as u32) as i32)
@@ -528,7 +542,7 @@ pub fn arrange_snapped(
                 }
                 // unsnapped documents are omitted → render-gated by the caller.
             }
-            r => slots.push(WmSlot { surface_id: s.surface_id, rect: rect_for_surface(screen, s), layer: layer(r) }),
+            _ => slots.push(WmSlot { surface_id: s.surface_id, rect: rect_for_surface(screen, s), layer: surface_layer(s) }),
         }
     }
     WmDeclareLayoutPayload { slots, focus, focus_cause: 0 }
@@ -611,6 +625,9 @@ fn subtract(r: &WmRect, cut: &WmRect) -> Vec<WmRect> {
 /// scale <identity> <thousandths>
 /// set <identity>@<x>,<y>:<w>x<h> ... [mirror <identity>=<source> ...]
 /// ```
+pub mod capture;
+pub mod take;
+pub mod peers;
 pub mod game_mode;
 pub mod media;
 pub mod status;
@@ -2343,7 +2360,7 @@ pub mod daemon {
                 slots.push(WmSlot {
                     surface_id: s.surface_id,
                     rect: super::rect_for_surface(screen, s),
-                    layer: super::layer(s.role),
+                    layer: super::surface_layer(s),
                 });
             }
             // Place the fullscreen window below Hud (1) and Notification (-1)

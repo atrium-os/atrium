@@ -9,6 +9,8 @@
 
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+pub mod alarm_desk;
+pub mod alarms;
 pub mod quiet;
 pub mod reminders;
 pub mod seat;
@@ -59,6 +61,24 @@ pub mod proto {
         /// notification hold (`GameModeReleaseReq`, postcard).
         pub const GAME_MODE_RELEASE: u16 = 0x21;
         /// Pushed to subscribers.
+        /// App -> Praeco on the alarm socket (clock.md §5): a postcard
+        /// `alarms::AlarmPost`, at most `alarms::POST_MAX` bytes; reply
+        /// `u8 status | u64 token`. On OK the connection then carries only
+        /// that alarm's answers (`ALARM_ANSWER`), ending with Stop or
+        /// Missed.
+        pub const POST_ALARM: u16 = 0x07;
+        /// Praeco -> the posting connection: a postcard `alarms::AlarmAnswer`.
+        pub const ALARM_ANSWER: u16 = 0x84;
+        /// Shelf -> Praeco (subscribers only): from here the connection
+        /// streams `ALARM_CARDS` whenever the cards change.
+        pub const ALARM_LISTEN: u16 = 0x15;
+        /// Shelf -> Praeco: `u64 token`; the sounding card's sound couldn't
+        /// play. Its poster hears `Answer::Unheard`, once per alarm.
+        pub const ALARM_UNHEARD: u16 = 0x17;
+        /// Praeco -> shelf: a postcard `Vec<alarms::Card>`.
+        pub const ALARM_CARDS: u16 = 0x85;
+        /// Shelf -> Praeco (subscribers only): postcard `alarms::Act`.
+        pub const ALARM_ACT: u16 = 0x16;
         pub const EV: u16 = 0x80;
         /// Pushed to a listening app.
         pub const ACTED: u16 = 0x81;
@@ -492,6 +512,11 @@ pub mod server {
     }
 
     impl Shared {
+        /// The uids allowed to subscribe (Forum): also the alarm shelves.
+        pub fn subscribers(&self) -> Vec<u32> {
+            self.subscribers_allowed.clone()
+        }
+
         pub fn new(resolve: Box<Resolve>, subscribers_allowed: Vec<u32>) -> Arc<Self> {
             Arc::new(Self {
                 resolve,
@@ -1359,6 +1384,46 @@ pub mod client {
                     _ => Err(io::Error::new(io::ErrorKind::InvalidData, "short reply")),
                 };
             }
+        }
+    }
+
+    /// An alarm Praeco took: read its answers with [`Ringing::answer`].
+    pub struct Ringing {
+        conn: Connection,
+        pub token: u64,
+    }
+
+    /// Why Praeco didn't take an alarm (the app shows it as missed).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum AlarmRefused {
+        /// No alarm socket: the app lacks `alarms`, or praecod is down.
+        NoSocket,
+        /// The status Praeco answered.
+        Status(u8),
+    }
+
+    /// Post a due alarm on the alarm socket at `sock` (clock.md §5).
+    pub fn post_alarm(sock: &Path, post: &crate::alarms::AlarmPost) -> Result<Ringing, AlarmRefused> {
+        let mut conn = Connection::connect(sock).map_err(|_| AlarmRefused::NoSocket)?;
+        let p = postcard::to_stdvec(post).map_err(|_| AlarmRefused::Status(status::MALFORMED))?;
+        conn.send_message(proto::CLASS, op::POST_ALARM, flag::RESPONSE_EXPECTED, &p).map_err(|_| AlarmRefused::NoSocket)?;
+        let m = conn.recv_message().map_err(|_| AlarmRefused::NoSocket)?;
+        match (m.op, m.payload.first(), m.payload.get(1..9).and_then(|b| <[u8; 8]>::try_from(b).ok())) {
+            (op::POST_ALARM, Some(&status::OK), Some(t)) => Ok(Ringing { conn, token: u64::from_le_bytes(t) }),
+            (_, Some(&st), _) => Err(AlarmRefused::Status(st)),
+            _ => Err(AlarmRefused::Status(status::MALFORMED)),
+        }
+    }
+
+    impl Ringing {
+        /// The next answer, waiting at most `wait`; `Ok(None)` when none
+        /// came. An error means Praeco went away: the alarm is missed.
+        pub fn answer(&mut self, wait: std::time::Duration) -> io::Result<Option<crate::alarms::AlarmAnswer>> {
+            let Some(m) = self.conn.recv_message_or_timeout(wait)? else { return Ok(None) };
+            if m.opcode_class != proto::CLASS || m.op != op::ALARM_ANSWER {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "not an alarm answer"));
+            }
+            postcard::from_bytes(&m.payload).map(Some).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
         }
     }
 

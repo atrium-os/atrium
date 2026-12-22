@@ -1,0 +1,37 @@
+[package]
+name = "atrium-screenshot"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Screenshot (docs/spec/screenshot.md): receives the pictures of the screen Forum takes for the person, shows them, and saves or copies them as PNG. It never takes a picture itself."
+
+[lib]
+name = "atrium_screenshot"
+path = "src/lib.rs"
+
+[[bin]]
+name = "atrium-screenshot"
+path = "src/bin/atrium-screenshot.rs"
+
+# The workspace command (screenshot.md §6).
+[[bin]]
+name = "screenshot"
+path = "src/bin/screenshot.rs"
+
+[dependencies]
+atrium-chrome = { path = "../atrium-chrome" }
+atrium-fdpass = { path = "../atrium-fdpass" }
+forum-ctl = { path = "../forum-ctl" }
+atrium-open = { path = "../atrium-open" }
+fresco-client = { path = "../fresco-client" }
+libc = "0.2"
+limen = { path = "../limen" }
+pergola = { path = "../pergola" }
+png = "0.17"
+
+[profile.release]
+panic = "abort"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

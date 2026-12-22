@@ -620,3 +620,136 @@ fn the_palette_in_a_compose_window() {
     assert!(k.key(&press(Key::Enter), None));
     assert_eq!(k.done(), Some(Done::Discarded));
 }
+
+#[test]
+fn people_from_contacts_go_into_the_field_they_were_chosen_for() {
+    use limen::contacts::{Field, Person, ToParent, Value};
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Rc::new(Engine::new(Store::open(dir.path()).unwrap(), Parser { program: "/nonexistent".into() }));
+    let account = engine.store.add_account("priya@example.org").unwrap();
+    engine.store.set_identities(account, &[Identity { name: "Priya Raman".into(), addr: "priya@example.org".into(), signature: String::new() }]).unwrap();
+    let dirty = Arc::new(AtomicBool::new(true));
+    let view = MailView::new(engine.clone(), dirty.clone(), (1280.0, 800.0), move || NOW);
+    let mail = view.mail.clone();
+    let mut main = App::new_with_flag(view, dirty);
+    main.tick();
+    assert!(mail.key(&typed("c"), None));
+    let (c, _) = mail.take_composes().remove(0);
+    let dirty = Arc::new(AtomicBool::new(true));
+    let k = Composer::new(engine.clone(), c, None, dirty.clone(), move || NOW);
+    let mut app = App::new_with_flag(ComposeView::new(k.clone(), (760.0, 640.0)), dirty);
+    app.tick();
+
+    // The button asks once, for its field; the ask is for emails only.
+    k.ask_people(1);
+    assert_eq!(k.take_people_ask(), Some(1));
+    assert_eq!(k.take_people_ask(), None);
+    assert!(matches!(atrium_mail::compose::people_ask(1), limen::contacts::ToChild::Pick { fields, multiple: true, title } if fields == [Field::Email] && title == "Add people to Cc"));
+
+    // The answer: each email, a phone left out, a non-address left out.
+    let v = |field, value: &str| Value { field, label: String::new(), value: value.into() };
+    let picked = ToParent::Picked { people: vec![
+        Person { name: "Ada Lovelace".into(), values: vec![v(Field::Email, "ada@example.org"), v(Field::Phone, "+44 20")] },
+        Person { name: "Grace Hopper".into(), values: vec![v(Field::Email, "grace@navy.mil"), v(Field::Email, "not an address")] },
+    ] }.encode();
+    let people = atrium_mail::compose::people_picked(&picked);
+    assert_eq!(people, vec![("Ada Lovelace".into(), "ada@example.org".into()), ("Grace Hopper".into(), "grace@navy.mil".into())]);
+    assert!(atrium_mail::compose::people_picked(&ToParent::Cancelled.encode()).is_empty());
+
+    // Into Cc, after what is there, in place of a half-typed address,
+    // each once.
+    k.cc.set(TextEdit::new("arun@acme.example, gr"));
+    k.add_people(1, &people);
+    k.add_people(1, &people);
+    let cc: Vec<String> = k.draft().cc.iter().map(|m| m.addr.clone()).collect();
+    assert_eq!(cc, ["arun@acme.example", "ada@example.org", "grace@navy.mil"]);
+    assert!(k.draft().to.is_empty(), "To untouched");
+}
+
+#[test]
+fn recipients_typed_in_contacts_show_as_chips_that_come_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Rc::new(Engine::new(Store::open(dir.path()).unwrap(), Parser { program: "/nonexistent".into() }));
+    let account = engine.store.add_account("priya@example.org").unwrap();
+    engine.store.set_identities(account, &[Identity { name: "Priya Raman".into(), addr: "priya@example.org".into(), signature: String::new() }]).unwrap();
+    let dirty = Arc::new(AtomicBool::new(true));
+    let view = MailView::new(engine.clone(), dirty.clone(), (1280.0, 800.0), move || NOW);
+    let mail = view.mail.clone();
+    let mut main = App::new_with_flag(view, dirty);
+    main.tick();
+    assert!(mail.key(&typed("c"), None));
+    let (c, _) = mail.take_composes().remove(0);
+    let dirty = Arc::new(AtomicBool::new(true));
+    let k = Composer::new(engine.clone(), c, None, dirty.clone(), move || NOW);
+    let mut app = App::new_with_flag(ComposeView::new(k.clone(), (760.0, 640.0)), dirty);
+    k.to.set(TextEdit::new("Ada Lovelace <ada@example.org>, grace@navy.mil, "));
+    app.tick();
+    assert!(!texts(&app).iter().any(|t| t == "Ada Lovelace"), "Mail's own field shows the text");
+    k.set_in_contacts(0, true);
+    app.tick();
+    let t = texts(&app);
+    assert!(t.iter().any(|x| x == "Ada Lovelace") && t.iter().any(|x| x == "grace@navy.mil"), "{t:?}");
+    assert_eq!(t.iter().filter(|x| *x == "×").count(), 2);
+    k.remove_recipient(0, 0);
+    assert_eq!(k.draft().to.iter().map(|m| m.addr.as_str()).collect::<Vec<_>>(), ["grace@navy.mil"]);
+    k.remove_recipient(0, 5);
+    assert_eq!(k.draft().to.len(), 1, "no such chip: nothing");
+
+    // Mail's people as suggestions: addresses Mail would send to, names
+    // without controls, at most 200.
+    let p = |name: &str, addr: &str| mail_store::people::Person { name: name.into(), addr: addr.into(), count: 1, last: 0 };
+    let mut people = vec![p("Ada", "ada@example.org"), p("evil\u{202E}", "x@y.org"), p("Bad", "not an address")];
+    people.extend((0..300).map(|i| p("", &format!("p{i}@example.org"))));
+    let limen::contacts::ToChild::Candidates { list } = atrium_mail::compose::mail_candidates(&people) else { panic!() };
+    assert_eq!(list.len(), limen::contacts::MAX_CANDIDATES);
+    assert_eq!((list[1].name.as_str(), list[1].value.as_str()), ("", "x@y.org"));
+    assert!(list.iter().all(|c| c.value != "not an address"));
+    assert!(limen::contacts::ToChild::decode(&limen::contacts::ToChild::Candidates { list }.encode()).is_some(), "limend takes it");
+}
+
+#[test]
+fn tab_walks_into_and_out_of_the_fields_typed_in_contacts() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Rc::new(Engine::new(Store::open(dir.path()).unwrap(), Parser { program: "/nonexistent".into() }));
+    let account = engine.store.add_account("priya@example.org").unwrap();
+    engine.store.set_identities(account, &[Identity { name: "Priya Raman".into(), addr: "priya@example.org".into(), signature: String::new() }]).unwrap();
+    let dirty = Arc::new(AtomicBool::new(true));
+    let view = MailView::new(engine.clone(), dirty.clone(), (1280.0, 800.0), move || NOW);
+    let mail = view.mail.clone();
+    let mut main = App::new_with_flag(view, dirty);
+    main.tick();
+    assert!(mail.key(&typed("c"), None));
+    let (c, _) = mail.take_composes().remove(0);
+    let dirty = Arc::new(AtomicBool::new(true));
+    let k = Composer::new(engine.clone(), c, None, dirty.clone(), move || NOW);
+    let mut app = App::new_with_flag(ComposeView::new(k.clone(), (760.0, 640.0)), dirty);
+    k.set_in_contacts(0, true);
+    k.set_in_contacts(1, true);
+    app.tick();
+    let (to, cc) = (atrium_mail::compose::field_slot(0), atrium_mail::compose::field_slot(1));
+    let (to_r, cc_r) = (app.slot_rect(to).expect("To's slot"), app.slot_rect(cc).expect("Cc's slot"));
+    let tab = |app: &mut App<ComposeView>, shift: bool| {
+        app.handle_event(Event::Key { kind: KeyEventKind::Down, key: Key::Tab, modifiers: Modifiers { shift, ..Default::default() }, chars: String::new() });
+        app.tick();
+    };
+    // Tab until a slot takes it: bounded.
+    let tab_to_slot = |app: &mut App<ComposeView>, shift: bool| (0..12).find_map(|_| { tab(app, shift); app.take_slot_entered() });
+    assert_eq!(tab_to_slot(&mut app, false), Some((to, true)), "Tab reaches To");
+    // Contacts' field says Tab left it: on, never past Cc.
+    assert!(app.focus_from(to_r, false));
+    let into_cc = app.take_slot_entered().or_else(|| tab_to_slot(&mut app, false));
+    assert_eq!(into_cc, Some((cc, true)), "then Cc");
+    assert!(app.focus_from(cc_r, false));
+    assert_eq!(app.take_slot_entered(), None);
+    let y = |app: &App<ComposeView>| app.focused().and_then(|f| app.tree().get(f)).map(|n| n.rect().y()).unwrap();
+    // On past Cc's row (its Contacts button), to Subject below.
+    while y(&app) < cc_r.y() + cc_r.h() {
+        tab(&mut app, false);
+        assert_eq!(app.take_slot_entered(), None);
+    }
+    // And Shift+Tab back the same way.
+    assert_eq!(tab_to_slot(&mut app, true), Some((cc, false)), "Shift+Tab back into Cc");
+    assert!(app.focus_from(cc_r, true));
+    let into_to = app.take_slot_entered().or_else(|| tab_to_slot(&mut app, true));
+    assert_eq!(into_to, Some((to, false)), "then To");
+}

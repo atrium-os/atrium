@@ -1,0 +1,39 @@
+# Portcullis completes this template from the verified launch identity
+# (portcullisd/src/album.rs): one Album per person and persona, started on
+# Contacts' first launch in that persona, its store in that persona's data.
+name = "system-album"
+path = "/var/lib/atrium/jails/system-album"
+
+[[mounts]]
+source = "/libexec"
+dest = "libexec"
+kind = "ro_nullfs"
+
+[[mounts]]
+source = "/lib"
+dest = "lib"
+kind = "ro_nullfs"
+
+[[mounts]]
+source = "/usr/lib"
+dest = "usr/lib"
+kind = "ro_nullfs"
+
+[[mounts]]
+source = "/usr/local/libexec/atrium/album"
+dest = "usr/local/bin"
+kind = "ro_nullfs"
+
+[[mounts]]
+source = "/var/run/atrium/app-registry"
+dest = "registry"
+kind = "ro_nullfs"
+
+[exec]
+path = "/usr/local/bin/albumd"
+argv = ["albumd", "--installed"]
+uid = 65062
+gid = 65062
+
+[supervision]
+restart = "always"

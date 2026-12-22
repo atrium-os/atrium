@@ -42,6 +42,12 @@ pub enum Provider {
     /// (dev-tools.md §3.8, D29), several at once. Only through
     /// `REQUEST_PLUGIN`.
     Plugin,
+    /// One signed app, launched afresh for each embed by limend, as that
+    /// app's own uid in the **parent's** person and persona
+    /// (`ExecRoleProvider`, contacts.md §14). Never registered for: limend
+    /// knows it by the channel it launched, never by uid, since that app's
+    /// console runs code as the same uid.
+    Pinned(&'static str),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -78,6 +84,10 @@ pub const CHOICE_MS: u64 = 30_000;
 pub const CURIA: &str = "org.atrium.curia";
 /// Prelum's print sheet (printing.md §5): prelum-sheet, as `_prelum-sheet`.
 pub const PRELUM: &str = "org.atrium.prelum";
+pub const CONTACTS: &str = "org.atrium.contacts";
+/// The contact picker opens only on a press routed to the parent's window
+/// this recently, and spends it (contacts.md §14).
+pub const CONTACT_PRESS_MS: u32 = 2000;
 
 pub const ROLES: &[Role] = &[
     #[cfg(feature = "legacy-smime-integration")]
@@ -104,6 +114,10 @@ pub const ROLES: &[Role] = &[
     // The PDF comes with Print; Save as PDF goes back read-only.
     // An app's own settings, inside Curia's Apps page (curia.md §15).
     Role { name: "app-settings", provider: Provider::Named, slot: SlotKind::Plain, takes_fd: false, returns_fd: false },
+    // The person's contacts, drawn by Contacts for the parent's persona
+    // (contacts.md §14): only what is picked or committed reaches the parent.
+    Role { name: "contact-picker", provider: Provider::Pinned(CONTACTS), slot: SlotKind::Sheet { w: 560, h: 480 }, takes_fd: false, returns_fd: false },
+    Role { name: "contact-field", provider: Provider::Pinned(CONTACTS), slot: SlotKind::Plain, takes_fd: false, returns_fd: false },
     Role { name: "print", provider: Provider::System(PRELUM), slot: SlotKind::Sheet { w: 760, h: 540 }, takes_fd: true, returns_fd: true },
 ];
 
@@ -147,3 +161,15 @@ pub const PRINT_WINDOW: std::time::Duration = std::time::Duration::from_secs(60)
 pub const PRINT_SLOWED: std::time::Duration = std::time::Duration::from_secs(2);
 /// How long a child has between `Detaching` and the end of its jail.
 pub const DETACH_GRACE_MS: u64 = 500;
+
+#[cfg(test)]
+mod tests {
+    /// portcullisd knows the pinned roles by name (so implementing one
+    /// never lets an app be started with its whole manifest); the two lists
+    /// are one.
+    #[test]
+    fn portcullisd_knows_every_pinned_role() {
+        let pinned: Vec<&str> = super::ROLES.iter().filter(|r| matches!(r.provider, super::Provider::Pinned(_))).map(|r| r.name).collect();
+        assert_eq!(pinned, portcullis_ipc::PINNED_ROLES);
+    }
+}

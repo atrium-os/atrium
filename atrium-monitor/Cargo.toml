@@ -1,0 +1,28 @@
+[package]
+name = "atrium-monitor"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "System Monitor (docs/spec/system-monitor.md): what each app of the person's session uses, the machine's totals, and Quit and Force Quit."
+
+[lib]
+name = "atrium_monitor"
+path = "src/lib.rs"
+
+[[bin]]
+name = "atrium-monitor"
+path = "src/bin/atrium-monitor.rs"
+
+[dependencies]
+atrium-chrome = { path = "../atrium-chrome" }
+atrium-sysstats = { path = "../atrium-sysstats" }
+fresco-client = { path = "../fresco-client" }
+pergola = { path = "../pergola" }
+portcullis-ipc = { path = "../portcullis/portcullis-ipc" }
+
+[profile.release]
+panic = "abort"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

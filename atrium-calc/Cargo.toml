@@ -1,0 +1,33 @@
+[package]
+name = "atrium-calc"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Calculator (docs/spec/calculator.md): exact arithmetic, scientific functions and a programmer mode, as a window (atrium-calc) and a command (calc) on one engine. No capability at all."
+
+[lib]
+name = "atrium_calc"
+path = "src/lib.rs"
+
+[[bin]]
+name = "atrium-calc"
+path = "src/bin/atrium-calc.rs"
+
+[[bin]]
+name = "calc"
+path = "src/bin/calc.rs"
+
+[dependencies]
+atrium-chrome = { path = "../atrium-chrome" }
+pergola = { path = "../pergola" }
+num-bigint = "0.4"
+num-integer = "0.1"
+num-rational = "0.4"
+num-traits = "0.2"
+
+[profile.release]
+panic = "abort"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

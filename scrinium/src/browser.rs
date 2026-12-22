@@ -211,6 +211,9 @@ pub enum Outcome {
     /// A new file to make in `dir` (Scrinium's jail) named `name`, or
     /// "name (2)" when that is taken, recording `origin` (Kind::Save).
     Save { dir: PathBuf, name: String, origin: String },
+    /// A new, empty folder to make in `dir` named `name` (numbered when
+    /// taken), recording `origin`, handed over open (Kind::NewFolder).
+    NewFolder { dir: PathBuf, name: String, origin: String },
     Cancelled,
 }
 
@@ -291,6 +294,9 @@ pub struct Browser {
     /// A stick sheet's button: the app asks dispensatord and answers
     /// [`Browser::media_done`].
     pub want_media: Option<MediaAsk>,
+    /// "Restore from backup", while it is open (backup.md §14.3): the app
+    /// carries out its wants.
+    pub restore: Option<crate::restore::Restore>,
 }
 
 /// The quick look pane.
@@ -487,6 +493,7 @@ impl Browser {
             want_look_print: None,
             persona: "personal".into(),
             stick_sheet: None,
+            restore: None,
             want_media: None,
         }
     }
@@ -739,7 +746,7 @@ impl Browser {
         }
         match &self.mode {
             // Saving: a file shows what is there; it isn't a place to save.
-            Mode::Picker { filter, .. } if filter.kind == Kind::Save => self.select_only(i),
+            Mode::Picker { filter, .. } if matches!(filter.kind, Kind::Save | Kind::NewFolder) => self.select_only(i),
             Mode::Picker { .. } => {
                 self.select_only(i);
                 self.choose();
@@ -1171,6 +1178,33 @@ impl Browser {
         }
     }
 
+    /// The persona whose versions may be restored into the open folder,
+    /// if it takes any: a writable folder of the person's or a persona's.
+    pub fn restore_persona(&self) -> Option<horreum::wire::Persona> {
+        let p = self.place().filter(|p| !p.read_only && !p.stick && self.unreadable.is_none())?;
+        self.dir()?;
+        crate::restore::persona_of(&p.id)
+    }
+
+    pub fn open_restore(&mut self) {
+        if self.picker().is_some() || self.restore.is_some() {
+            return;
+        }
+        let (Some(persona), Some(dir)) = (self.restore_persona(), self.dir()) else { return };
+        let here = self.path.last().cloned().or_else(|| self.place().map(|p| p.label.clone())).unwrap_or_default();
+        self.restore = Some(crate::restore::Restore::new(persona, dir, here));
+    }
+
+    pub fn close_restore(&mut self) {
+        let done = self.restore.as_ref().is_some_and(|r| r.done.is_some());
+        if !self.restore.as_ref().is_some_and(|r| r.busy) {
+            self.restore = None;
+            if done {
+                self.reload();
+            }
+        }
+    }
+
     pub fn close_connect(&mut self) {
         self.connect = None;
     }
@@ -1293,7 +1327,7 @@ impl Browser {
         let persona = self.persona.clone();
         let Some(sh) = self.stick_sheet.as_mut().filter(|s| !s.busy) else { return };
         let ask = match &sh.ask {
-            StickAsk::Format { persona, recovery } => MediaAsk::Format(atrium_media::Format { part: sh.part.clone(), persona: persona.clone(), label: sh.label.clone(), recovery: *recovery }),
+            StickAsk::Format { persona, recovery } => MediaAsk::Format(atrium_media::Format { part: sh.part.clone(), persona: persona.clone(), label: sh.label.clone(), recovery: *recovery, backup: false }),
             StickAsk::Recovery { keep } => match handle {
                 Some(h) => MediaAsk::Adopt { part: sh.part.clone(), persona, keep: *keep, handle: h },
                 None => {
@@ -1426,7 +1460,7 @@ impl Browser {
                 let name = path.last().cloned().unwrap_or_else(|| place.label.clone());
                 Ok(Outcome::Folder { part: place.id.clone(), path: format!("/{}", path.join("/")), name })
             }
-            Kind::Save => {
+            Kind::Save | Kind::NewFolder => {
                 if place.read_only {
                     return Err("This place is read-only; choose another".into());
                 }
@@ -1438,7 +1472,8 @@ impl Browser {
                     [e] if !e.dir => {}
                     _ => return Err("Select one folder, or none to save here".into()),
                 }
-                Ok(Outcome::Save { dir: d, name: f.name.clone(), origin: f.origin.clone() })
+                let (name, origin) = (f.name.clone(), f.origin.clone());
+                Ok(if f.kind == Kind::Save { Outcome::Save { dir: d, name, origin } } else { Outcome::NewFolder { dir: d, name, origin } })
             }
         }
     }
@@ -1853,6 +1888,21 @@ mod tests {
     }
 
     #[test]
+    fn a_new_folder_goes_where_a_save_would() {
+        let (d, p) = stick("pick-newfolder");
+        let mut b = picker(Filter::new_folder("photos", "Archive: photos.zip"));
+        b.set_places(vec![p.clone()]);
+        assert_eq!(names(&b), ["Docs", "Photos"], "only folders: there's no file to orient by");
+        assert_eq!(b.pick().unwrap(), Outcome::NewFolder { dir: d.clone(), name: "photos".into(), origin: "Archive: photos.zip".into() });
+        b.press(0, Mods::default(), 0.0);
+        assert!(matches!(b.pick().unwrap(), Outcome::NewFolder { dir, .. } if dir == d.join("Docs")));
+        let mut b = picker(Filter::new_folder("photos", ""));
+        b.set_places(vec![Place { read_only: true, ..p }]);
+        assert!(b.pick().is_err(), "read-only");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn a_writer_cant_pick_from_a_read_only_stick() {
         let (d, mut p) = stick("pick-ro");
         p.read_only = true;
@@ -2030,7 +2080,7 @@ mod tests {
         b.ask_format(0);
         assert_eq!(b.format_words(), "Encrypt this stick");
         b.confirm_stick(None);
-        assert_eq!(b.want_media.take(), Some(MediaAsk::Format(atrium_media::Format { part: "da1s1".into(), persona: "personal".into(), label: "USB stick".into(), recovery: true })));
+        assert_eq!(b.want_media.take(), Some(MediaAsk::Format(atrium_media::Format { part: "da1s1".into(), persona: "personal".into(), label: "USB stick".into(), recovery: true, backup: false })));
         b.media_done(Ok("da1s1 is now personal's sealed stick; recovery code AAAAA-BBBBB".into()));
         assert_eq!(b.stick_sheet.as_ref().map(|s| s.ask.clone()), Some(StickAsk::Code { code: "AAAAA-BBBBB".into() }));
         b.confirm_stick(None);

@@ -1,0 +1,38 @@
+[package]
+name = "atrium-archive-decode"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "The system's archive decoder (archive.md): lists and reads zip, tar and compressed files in a jail of its own, for Archive and any app naming decoders = [\"archive\"]."
+
+[features]
+# The decoders themselves. Archive (the app) uses only the wire and the
+# name rules, with default-features = false, so it links no parser.
+default = ["decode"]
+decode = ["dep:atrium-worker", "dep:zip", "dep:flate2", "dep:lzma-rust2", "dep:ruzstd", "dep:bzip2"]
+
+[dependencies]
+atrium-message = { path = "../sdk/atrium-message" }
+atrium-worker = { path = "../sdk/atrium-worker", optional = true }
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2", "bzip2", "xz", "lzma"], optional = true }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"], optional = true }
+lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz"], optional = true }
+ruzstd = { version = "0.9", optional = true }
+bzip2 = { version = "0.6", optional = true }
+
+[[bin]]
+name = "atrium-archive-decode"
+required-features = ["decode"]
+
+[profile.release]
+panic = "abort"
+
+[dev-dependencies]
+tempfile = "3"
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2"] }
+tar = { version = "0.4.47", default-features = false }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz", "encoder"] }
+ruzstd = "0.9"
+bzip2 = "0.6"

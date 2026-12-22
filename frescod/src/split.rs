@@ -1063,9 +1063,9 @@ impl Broker {
                     log::info!("frescod: client {}: window {local}: guard refused", r.client_id);
                 }
             }
-            Msg::FocusEmbed { .. } => {
+            Msg::FocusEmbed { at, .. } => {
                 let global = r.wins.lock().unwrap().get(&local).map(|w| w.global).ok_or("focus from an unknown window")?;
-                if !self.comp.lock().unwrap().focus_embed(global, r.client_id as u32) {
+                if !self.comp.lock().unwrap().focus_embed_at(global, r.client_id as u32, at) {
                     log::debug!("frescod: client {}: window {local} has no keys to hand on", r.client_id);
                 }
             }

@@ -24,5 +24,12 @@ fn the_sdk_decodes_a_bundle_picture_through_it() {
         other => panic!("{other:?}"),
     }
     assert!(matches!(atrium_assets::image("missing.png", 16, 16), Err(atrium_assets::Error::Open(_))));
+    // One session answers both versions: an app built with either SDK.
+    let mut d = atrium_assets::Decoder::new().unwrap();
+    let f = || std::fs::File::open(dir.join("assets/icons/app.svg")).unwrap();
+    let (q, natural) = d.decode_sized(f(), 32, 20).unwrap();
+    assert_eq!((q.width, q.height, natural), (20, 20, Some((10, 10))));
+    assert_eq!(d.decode(f(), 32, 20).unwrap(), p);
+    assert_eq!(d.decode_sized(f(), 8, 8).unwrap().1, Some((10, 10)));
     let _ = std::fs::remove_dir_all(&dir);
 }

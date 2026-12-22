@@ -540,6 +540,7 @@ fn launch_inner(
      * user-app launch vector goes through one gate, not a per-path copy). */
     let publisher = crate::manifest_trust::verify_publisher(&tree, &text)
         .map_err(|m| LaunchError::Failed("signature", m))?;
+    let manifest_hash = portcullis_policy::hash_manifest(text.as_bytes());
     if document.as_ref().is_some_and(|d| d.publisher != publisher) {
         return Err(LaunchError::Failed("signature", "Sheets publisher changed".into()));
     }
@@ -559,6 +560,15 @@ fn launch_inner(
             return Err(LaunchError::Failed("signature", "Calendar bundle ID mismatch".into()));
         }
         Some(crate::calendar::reserve_window(publisher.as_ref(), persona)
+            .map_err(|e| LaunchError::Failed("signature", e.to_string()))?)
+    } else { None };
+    // Contacts reaches its persona's Album (contacts.md §2) only when it is
+    // the Contacts the system installed the Album grant for.
+    let album_signer = if app_id == crate::album::APP {
+        if manifest.app.id != app_id {
+            return Err(LaunchError::Failed("signature", "Contacts bundle ID mismatch".into()));
+        }
+        Some(crate::album::signer(publisher.as_ref())
             .map_err(|e| LaunchError::Failed("signature", e.to_string()))?)
     } else { None };
     let refresh_groups = files_bundle.is_some();
@@ -638,6 +648,11 @@ fn launch_inner(
         app_data: None,
         rctl: background_rctl(&manifest)?,
         listen_of,
+        // An unreadable policy grants nothing.
+        resident: manifest.resident().map(|_| {
+            portcullis_policy::Policy::load(&portcullis_policy::Policy::user_path(user))
+                .is_ok_and(|p| p.background_allowed(app_id, persona, &manifest_hash))
+        }),
     };
     let debug_tree = match &debug {
         Some(_) => Some(debug_tree().map_err(|e| LaunchError::Failed("debug", e))?),
@@ -796,7 +811,7 @@ fn launch_inner(
             ensure_mountpoints(&setup_jc)
                 .map_err(|e| { full_teardown(&jail_path, None); e })?;
             let setup_run = AppRun {
-                debug: false, inspect: false, syscall_class: portcullis_jail::sysfil_class(&setup_manifest.capabilities), rctl: None, listen_of: None, ..app_run.clone()
+                debug: false, inspect: false, syscall_class: portcullis_jail::sysfil_class(&setup_manifest.capabilities), rctl: None, listen_of: None, resident: None, ..app_run.clone()
             };
             /* The setup's output goes to the daemon's. */
             let setup_exit = run_one_jail(&setup_jc, &jail_path, None, Vec::new(), &setup_run, None, None)
@@ -858,6 +873,14 @@ fn launch_inner(
         jc.add_mount(&dir, &mountpoint, "nullfs", &["ro", "nosuid", "noexec"]);
         // Presentation only. Fasti authorizes commands from kernel credentials.
         app_run.args = vec!["--persona".into(), persona.unwrap_or("personal").into()];
+    }
+    if let Some(signer) = &album_signer {
+        let mountpoint = crate::album::socket_mountpoint(&jail_path)
+            .map_err(|e| { full_teardown(&jail_path, None); LaunchError::Failed("mount", e.to_string()) })?;
+        let dir = crate::album::endpoint(user, persona, signer, app_uid)
+            .map_err(|e| { full_teardown(&jail_path, None); LaunchError::Failed("album", e.to_string()) })?;
+        // Read-only: the socket is the way in; Album checks the peer's uid.
+        jc.add_mount(&dir, &mountpoint, "nullfs", &["ro", "nosuid", "noexec"]);
     }
     /* An app with a settings pane (curia.md §15.1): the folder its pane
      * works on is not in its overlay but in the persona's key group, at the
@@ -1323,6 +1346,10 @@ pub struct AppRun {
     pub rctl: Option<jaild::protocol::RctlLimits>,
     /// Its `listen` ports, when the manifest asks for any (background-apps.md §4).
     pub listen_of: Option<crate::listen_run::ListenOf>,
+    /// For an app that asks to run in the background: whether this person
+    /// allowed it in this persona, passed on as `ATRIUM_RESIDENT` so the app
+    /// can say what happens when its window closes (clock.md §3).
+    pub resident: Option<bool>,
 }
 
 /// A background app's `[resources]` as rctl ceilings; `None` for any other
@@ -1347,7 +1374,9 @@ pub fn background_rctl(m: &Manifest) -> Result<Option<jaild::protocol::RctlLimit
 }
 
 /// The entry's whole environment: the account's HOME, SHELL and USER, a
-/// PATH, the caller's TERM, and ATRIUM_APP_DATA (`sealed` or `plain`).
+/// PATH, the caller's TERM, ATRIUM_APP_DATA (`sealed` or `plain`), and for
+/// an app that asks to run in the background ATRIUM_RESIDENT (`allowed` or
+/// `not`).
 fn clean_env(run: &AppRun) -> Vec<jaild::protocol::EnvPair> {
     let pair = |k: &str, v: String| jaild::protocol::EnvPair { key: k.into(), value: v };
     let shell = account_shell(&run.user).unwrap_or_else(|| "/bin/sh".into());
@@ -1365,6 +1394,9 @@ fn clean_env(run: &AppRun) -> Vec<jaild::protocol::EnvPair> {
     }
     if run.inspect {
         env.push(pair("ATRIUM_INSPECT_FD", "3".into()));
+    }
+    if let Some(r) = run.resident {
+        env.push(pair("ATRIUM_RESIDENT", if r { "allowed" } else { "not" }.into()));
     }
     env
 }
@@ -1883,6 +1915,40 @@ pub fn settings_pane(person: &str, app_id: &str, persona: Option<&str>) -> Resul
     Ok((uid, name, dir))
 }
 
+/// A pinned Limen role's provider for a parent of `person` in `persona`
+/// (contacts.md §14): the app pinned for `role`, installed by the pinned
+/// publisher, implementing the role with a `[roles.pinned]` entry. Returns
+/// the app's uid there, its account, and the directory of Album's
+/// read-only socket for that persona (Album is started if need be).
+pub fn role_provider(person: &str, app_id: &str, role: &str, persona: Option<&str>) -> Result<(u32, String, PathBuf), LaunchError> {
+    if app_id != crate::album::APP || !portcullis_ipc::PINNED_ROLES.contains(&role) {
+        return Err(LaunchError::Failed("role", format!("{app_id} is not the provider of {role:?}")));
+    }
+    if persona.is_some_and(|p| !portcullis_peer::valid_person_persona(p)) {
+        return Err(LaunchError::Failed("persona", "invalid persona".into()));
+    }
+    let tree = PathBuf::from(APPS_DIR).join(app_id);
+    let text = fs::read_to_string(tree.join("atrium.toml"))
+        .map_err(|e| LaunchError::Failed("manifest", format!("{app_id}: {e}")))?;
+    let publisher = crate::manifest_trust::verify_publisher(&tree, &text)
+        .map_err(|m| LaunchError::Failed("signature", m))?;
+    let signer = crate::album::signer(publisher.as_ref()).map_err(|e| LaunchError::Failed("album", e.to_string()))?;
+    let manifest = Manifest::from_str(&text)
+        .map_err(|e| LaunchError::Failed("manifest", format!("{app_id}: {e:?}")))?;
+    let report = portcullis_toml::validate(&manifest);
+    if !report.is_ok() {
+        return Err(LaunchError::Failed("manifest", report.errors.join("; ")));
+    }
+    let roles = manifest.roles.as_ref();
+    if !roles.is_some_and(|r| r.pinned.is_some() && r.implements.iter().any(|n| n == role)) {
+        return Err(LaunchError::Failed("manifest", format!("{app_id} does not draw {role} ([roles.pinned])")));
+    }
+    let (uid, name) = resolve_launch_uid(person, app_id, publisher.as_ref(), persona, None)?;
+    let endpoint = crate::album::endpoint(person, persona, &signer, uid)
+        .map_err(|e| LaunchError::Failed("album", e.to_string()))?;
+    Ok((uid, name, endpoint.join("read")))
+}
+
 fn arm_overlay_dedup(overlay_dir: &Path) -> Result<(), LaunchError> {
     /* Not on Tessera (a dev box on ZFS, say). Nothing to arm — but do NOT
      * pass silently: the containment simply is not in place, and a warning
@@ -2050,7 +2116,7 @@ pub fn no_console(m: &Manifest) -> Option<String> {
     if system {
         return Some(format!("{name} is part of the system: it has no console"));
     }
-    let caps = m.capabilities.system_only();
+    let caps = m.capabilities.part_of_system();
     if !caps.is_empty() {
         return Some(format!("{name} is part of the system ({}): it has no console", caps.join(", ")));
     }
@@ -2101,6 +2167,13 @@ pub fn installed_texts() -> Vec<(PathBuf, String, Manifest)> {
     out
 }
 
+/// Did the installer put `app_id` there: does the root-owned system policy
+/// hold a grant for it whose hash is that of the manifest installed now?
+/// Anything unreadable says no.
+pub fn installed_by_system(app_id: &str) -> bool {
+    portcullis_policy::installed_by_system(Path::new(portcullis_policy::SYSTEM_PATH), Path::new(APPS_DIR), app_id)
+}
+
 pub fn app_has_home_files(app_id: &str) -> bool {
     installed(app_id).is_some_and(|m| m.capabilities.home_files == Some(true))
 }
@@ -2134,6 +2207,10 @@ pub fn apps_taking_link(scheme: &str) -> Vec<(String, String)> {
         }
         // Web links are the Navigator's alone, whatever a tree says (D5).
         if atrium_links::WEB.contains(&scheme) && m.capabilities.navigator_broker != Some(true) {
+            continue;
+        }
+        // An org.atrium.* scheme is its own system app's only.
+        if !portcullis_policy::links::may_take_scheme(scheme, &m.app.id, installed_by_system(&m.app.id)) {
             continue;
         }
         out.push((m.app.id.clone(), if m.app.name.is_empty() { m.app.id.clone() } else { m.app.name.clone() }));

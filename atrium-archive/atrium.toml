@@ -1,0 +1,31 @@
+# Archive (docs/spec/archive.md): opens zip files and tarballs, takes out
+# what's inside into a folder the person picks. The window never parses an
+# archive: each one goes to the system's archive decoder
+# (org.atrium.archive-decode, its own one-shot jail with no capability),
+# and every name and size it answers is checked again before writing.
+[app]
+id          = "org.atrium.archive"
+name        = "Archive"
+version     = "0.1.0"
+entry       = "bin/atrium-archive"
+description = "Open zip files and other archives, and take out what's inside."
+icon        = "archive"
+
+[capabilities]
+graphics = "fresco"
+network  = "none"
+decoders = ["archive"]
+# The system picker: the archive, and the folder to extract into.
+embeds   = ["picker"]
+# Open one file (archive.md §15): its bytes as a sealed memory file to
+# portcullisd, which picks the opener and never opens a bundle or program.
+open-attachments = true
+
+[resources]
+# The list (at most 64 MiB of names) and one 1 MiB chunk at a time.
+memory = "512M"
+
+[[opens]]
+# A .tar.gz is application/gzip to Files; the decoder tells a tarball inside.
+types = ["application/zip", "application/x-tar", "application/gzip", "application/x-xz", "application/zstd", "application/x-bzip2"]
+mode  = "view"

@@ -1,0 +1,106 @@
+# /etc/atrium/services.d/48-atrium-horreumd.toml
+#
+# Horreum, the backup service (docs/spec/backup.md §13.11), as a jailed
+# system service. It copies each persona's folders to the attached backup
+# disks that adopted it, keeps versions by rule, and answers Settings, Files
+# and the `backup` command. Numbered 48: after arcad (42) and ostiarius (45);
+# everything it connects to is a supervisor-bound socket, and it asks again
+# each minute, so it needs no `after`.
+#
+# The jail:
+#   - NO network.
+#   - runs as _horreum (65064), non-root.
+#   - the only jail shown /dev/tessera_backup (devfs ruleset 37, pinned in
+#     jaild.policy) and allowed allow.tessera_backup ([tessera_backup]).
+#     The kernel refuses every other jail even if a ruleset showed the node.
+#   - sees: libs, its binary, the sockets it asks (portcullisd for the
+#     personas' folders, dispensatord's removable-media for the disks,
+#     Sigillum for the person's confirmation), its own socket dir, the launch
+#     registry, the system policy and the installed apps (ro: whether Curia
+#     and Scrinium are the system's). It never sees a backup disk's files:
+#     the kernel copies between volumes.
+#
+# REQUIRES (commission once per host):
+#   1. The _horreum system user: `pw useradd _horreum -u 65064 -d /nonexistent
+#      -s /usr/sbin/nologin` (65064 is in jaild.policy [uid].allowed_system_uids).
+#   2. `mkdir -p /atrium/sockets/horreum && chown _horreum:_horreum
+#      /atrium/sockets/horreum && chmod 755 /atrium/sockets/horreum`
+#   3. The rootfs mountpoints: <path>/{dev,libexec,lib,usr/lib,usr/local/lib,
+#      usr/local/bin,atrium/sockets/{horreum,portcullis,removable-media,sigillum},
+#      etc/atrium,var/lib/atrium/apps,var/run/atrium} and empty files
+#      <path>/var/run/atrium/app-registry and <path>/etc/atrium/policy.toml
+#      (nullfs file mount points).
+#   4. tessera.ko built with backups (FEATURE_BACKUP): without
+#      allow.tessera_backup the jail is made without the grant and horreumd
+#      says the backup device is unavailable.
+
+enabled       = true
+name          = "atrium-horreumd"
+path          = "/var/lib/atrium/jails/horreumd"
+children_max  = 0
+devfs_ruleset = 37                                 # atrium_backup: basics + tessera_backup (horreumd only)
+allow_tessera_backup = true                        # jaild policy [tessera_backup]
+# network: none (the manifest default, `disable`).
+
+[[mounts]]
+source = "/libexec"
+dest   = "libexec"
+kind   = "ro_nullfs"
+[[mounts]]
+source = "/lib"
+dest   = "lib"
+kind   = "ro_nullfs"
+[[mounts]]
+source = "/usr/lib"
+dest   = "usr/lib"
+kind   = "ro_nullfs"
+[[mounts]]
+source = "/usr/local/lib"
+dest   = "usr/local/lib"
+kind   = "ro_nullfs"
+[[mounts]]
+source = "/usr/local/bin"
+dest   = "usr/local/bin"
+kind   = "ro_nullfs"
+[[mounts]]
+source = "/atrium/sockets/horreum"                 # horreum.sock (bound by the supervisor)
+dest   = "atrium/sockets/horreum"
+kind   = "ro_nullfs"
+[[mounts]]
+source = "/atrium/sockets/portcullis"              # BackupSources (answered to _horreum only)
+dest   = "atrium/sockets/portcullis"
+kind   = "ro_nullfs"
+[[mounts]]
+source = "/atrium/sockets/removable-media"         # LIST and SUBSCRIBE only (dispensatord's watcher rule)
+dest   = "atrium/sockets/removable-media"
+kind   = "ro_nullfs"
+[[mounts]]
+source = "/atrium/sockets/sigillum"                # VerifyUser with the Backup purpose
+dest   = "atrium/sockets/sigillum"
+kind   = "ro_nullfs"
+[[mounts]]
+source = "/var/run/atrium/app-registry"            # who each app uid is (one file)
+dest   = "var/run/atrium/app-registry"
+kind   = "ro_nullfs"
+[[mounts]]
+source = "/etc/atrium/policy.toml"                 # the system's grants (one file)
+dest   = "etc/atrium/policy.toml"
+kind   = "ro_nullfs"
+[[mounts]]
+source = "/var/lib/atrium/apps"                    # installed manifests, to check Curia's and Scrinium's
+dest   = "var/lib/atrium/apps"
+kind   = "ro_nullfs"
+
+# Mode 0666: Settings, Files, consoles and apps all connect; horreumd tells
+# who each is by its uid (backup.md §13.7) and answers each as allowed.
+[[sockets]]
+path  = "/atrium/sockets/horreum/horreum.sock"
+owner = 65064   # _horreum
+group = 65064
+mode  = "0666"
+
+[exec]
+path = "/usr/local/bin/atrium-horreumd"
+argv = ["atrium-horreumd"]
+uid  = 65064   # _horreum
+gid  = 65064

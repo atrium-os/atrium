@@ -25,6 +25,32 @@ pub enum Request {
     PersonaFolders(PersonaFoldersRequest),
     /// A removed persona's folders: crypto-erased.
     EraseFolders(EraseFoldersRequest),
+    /// A person's encrypted folders by persona, with each folder's quota
+    /// domain: what Backup copies (backup.md §13.11). Read-only.
+    GroupSources(GroupSourcesRequest),
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct GroupSourcesRequest {
+    pub person: String,
+}
+
+/// One persona's group: its volume, its folders' domains, and whether its
+/// key is loaded (every folder open).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct GroupSource {
+    /// `personal` for Personal.
+    pub persona:     String,
+    pub volume_uuid: String,
+    pub group_id:    u64,
+    pub open:        bool,
+    pub folders:     Vec<SourceFolder>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct SourceFolder {
+    pub path:   String,
+    pub domain: u64,
 }
 
 /// tessera-encryption.md §5.4, E4.6: make `folders` (absolute paths, the
@@ -155,6 +181,10 @@ pub enum Response {
     FoldersRefused { folder: String, detail: String },
     /// `erased` false: the persona had no encrypted folders.
     FoldersErased { erased: bool },
+    /// GroupSources: the person's groups that are as expected now. A
+    /// folder that is missing, plain or not its group's own root is left
+    /// out (and logged): it is not backed up as that group's.
+    GroupSources { groups: Vec<GroupSource> },
 
     PolicyDenied { rule: String, detail: String },
     Error        { detail: String },

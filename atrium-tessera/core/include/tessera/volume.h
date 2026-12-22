@@ -66,6 +66,10 @@ typedef struct {
 	 * so older implementations refuse to mount. Rust FFI mirror:
 	 * rs/tessera-sys/src/lib.rs — keep in lockstep. */
 	uint32_t       hash_alg;
+
+	/* Compat feature bits to set beyond the defaults; only
+	 * TESSERA_FEATURE_BACKUP is accepted. Rust mirror as above. */
+	uint32_t       features;
 } tessera_format_opts_t;
 
 /* Reserved metadata-zone size, in sectors, immediately after the

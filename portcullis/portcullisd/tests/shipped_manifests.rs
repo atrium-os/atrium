@@ -36,6 +36,7 @@ const MANIFEST_DIRS: &[&str] = &[
     "choragus/etc/services.d",
     "limen/etc/services.d",
     "arca/arca-ssh-agent/etc/services.d",
+    "horreum/etc/services.d",
 ];
 
 #[test]
@@ -131,6 +132,30 @@ fn limend_manifest_passes_the_shipped_policy() {
 }
 
 /// Arca's SSH agent (arca.md §9.1): jaild takes it as shipped, as _arca-ssh.
+#[test]
+fn horreumd_manifest_passes_the_shipped_policy_and_owns_the_backup_node() {
+    let p = policy();
+    let out = load_dir(&repo().join("horreum/etc/services.d")).expect("read horreum/etc/services.d");
+    assert!(out.errors.is_empty(), "unparseable: {:?}", out.errors);
+    let m = out.manifests.iter().find(|m| m.name == "atrium-horreumd").expect("atrium-horreumd manifest");
+    let req = m.to_create_request().unwrap();
+    if let Err(e) = validate_create(&req, &p) {
+        panic!("atrium-horreumd: jaild would refuse it: {e:?}");
+    }
+    assert!(req.allow_tessera_backup && req.devfs_ruleset == 37);
+    assert!(matches!(req.network, jaild::protocol::NetworkConfig::Disable), "horreumd has no network");
+    // No mount reaches a backup disk's files or a persona's.
+    for host in ["/var/db/horreum", "/home", "/var/db/atrium"] {
+        assert!(!req.mounts.iter().any(|mount| Path::new(host).starts_with(&mount.source)),
+            "horreumd would see {host}");
+    }
+    assert_eq!(m.exec.as_ref().map(|e| e.uid), Some(65064));
+    // Another jail asking for the grant is refused.
+    let mut other = req.clone();
+    other.name = "atrium-other".into();
+    assert!(validate_create(&other, &p).is_err());
+}
+
 #[test]
 fn ssh_agent_manifest_passes_the_shipped_policy() {
     let p = policy();

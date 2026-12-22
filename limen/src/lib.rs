@@ -16,6 +16,7 @@
 pub mod audio;
 pub mod catalogue;
 pub mod client;
+pub mod contacts;
 pub mod credential;
 pub mod daemon;
 pub mod doc_viewer;

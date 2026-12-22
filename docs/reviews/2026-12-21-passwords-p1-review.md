@@ -1,0 +1,108 @@
+# Passwords P1 review: arcad's PW_* ops, rehome, Recently deleted
+
+Reviewed: `caa9c04f1` on `claude/project-thread-afs7tj` (passwords.md §10,
+§10.1). Plan conditions: [2026-12-21-passwords-p1-plan-review.md](2026-12-21-passwords-p1-plan-review.md).
+
+Tests: arcad `passwords` 9/9 and arca-store `rehome` 2/2 pass.
+
+What holds:
+
+- **The label.** It requires the publisher, the app id *and*
+  `installed_by_system`. The right name and key without the grant get
+  `Unknown`. Every other op is `DENIED`.
+- **Verification.** It is one-shot and bound to the request:
+  `handle_verified` re-runs the same op and body with `verified` set,
+  and `mem::take` spends it. The sheet text comes from arcad's own reads
+  of the item (but see M2).
+- **Restore** needs verification. **Delete** moves the item to
+  `arca-deleted`, a name `parse_services` refuses, so no app or courier
+  can reach it, and the courier test shows the fill stops at once.
+- **Reused** uses a random key for each answer and skips verify-each-use
+  items.
+- `rehome` writes the new group first and seals with (gid, id, version)
+  in the AAD, so a record can't be moved between groups or have its
+  version changed without the key.
+
+No High.
+
+## Medium
+
+**PW1-M1. A delete leaves copies of the password that Passwords
+doesn't show.** `KEEP_FOR` (and a courier's `GRANTED`) copy a value
+into new items bound to an app's endpoints, such as Mail's IMAP and SMTP
+servers, under the app's Arca persona. `sign_ins()` lists only https
+endpoints in `web` and `App` recipients in `main`, so those copies never
+appear. A person who deletes a mail password in Passwords, or finds it
+in the list as reused, leaves the same password stored and usable by
+Mail's courier. That is the gap my plan condition (3) was about.
+Fix: list endpoint-bound password items under the app that owns them
+(that app's persona, the server shown as `imaps://host`), with delete
+and recently-deleted handling the same as for sign-ins. At minimum,
+state this in §1 and in the window ("Mail also keeps passwords for its
+servers; remove the account in Mail"). Add a test: KEEP_FOR from a
+sign-in, delete the sign-in, and the endpoint item is either listed or
+the spec says why not.
+
+**PW1-M2. The verify sheet for a move shows the request's raw text.**
+`passwords_prompt` for `PW_SET` puts `to` into "Use the password of …
+for {to} instead of …" exactly as the request sent it (up to HOST+128
+bytes). `parse_recipient` only checks it later. A compromised Passwords
+process can put bidi or control characters there, or any words it
+likes, in the one sheet that guards a password moving to another site.
+That breaks condition (2): the sheet's words must come from arcad. Fix:
+in the prompt, `parse_recipient(to)` and then `recipient_text`, and
+return `None` (no sheet, refused) if it doesn't parse. Also strip bidi
+from `account` in every prompt. `account` refuses only `char::is_control`
+(Cc), so an app-saved account can carry U+202E. Better still, Sigillum
+strips bidi from all sheet text.
+
+**PW1-M3. Overwriting a password needs no verification and keeps no
+copy.** `PW_SET` with a new value on an existing item (with or without
+an account change) runs with no verify, and the old value is gone. It
+doesn't go to Recently deleted. For the person, losing a password that
+was the only copy is the same as an unrecoverable delete (PW-H1's
+concern), and a compromised Passwords window could wipe every value.
+Fix: either require verification for a value change on an existing
+item, or (better for everyday use) rehome the old value into
+`arca-deleted` as a Recently deleted entry ("previous password for
+X") before writing the new one.
+
+## Low
+
+**PW1-L1. The duplicate-id recovery trusts the plaintext version.** You
+asked about this. A forged higher `version` can't be *opened* (it's in
+the AAD), but `insert_loaded_group` compares the plaintext
+`ItemRec.version` and deletes the other copy and rewrites its file
+*before* anything is opened. So whoever can write the store directory
+can make arcad destroy a good item by planting a record with a high
+version. They could delete the file anyway, so this adds no capability,
+but the recovery should still fail safe. Fix: open the higher-version
+copy's meta (AEAD check) before you drop the other. If it doesn't open,
+refuse with `Corrupt` and change nothing.
+
+**PW1-L2. A full group stops a delete.** You also asked about this.
+`find_group` returns the first group for (persona, recipient, class),
+and `rehome` fails with `Full` at 1024 items. More than 1024 deletions
+in a persona within 30 days (cleaning up after an import) would make
+Delete fail. Fix: have `find_group` choose a group with room, or make a
+new one, as `add` should too. If the target class key isn't loaded,
+`release` fails first and nothing moves, which is correct. Say so in the
+doc comment.
+
+**PW1-L3. An account change re-seals a verify-each-use value without a
+verify.** You asked about PW_SET with an account change and the same
+value. It releases the value with `vouched_by_vestibulum` and writes it
+back. The value never leaves arcad, so nothing leaks, and that is fine.
+But it means a VerifyEachUse item's metadata can change without the
+person. Ask for verification when the item is VerifyEachUse, which is
+cheap and matches its promise. Also do the rehome and the update as one
+store op, so a failure between them can't leave a moved item under its
+old account.
+
+**PW1-L4. Personal sees every persona's sign-ins.** "Sign-ins aren't
+kept per Atrium persona yet: they are all Personal's" means Work
+Navigator's saved site passwords show in Personal's Passwords window.
+That predates this change and follows Arca's model, and refusing
+non-Personal instances fails closed. But it is a persona crossing
+(personas.md) that Passwords now makes visible. Put it on the Arca
+HANDOFF row as an open at-rest and persona item.

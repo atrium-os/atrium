@@ -104,13 +104,14 @@ impl Surfaces {
         true
     }
 
-    /// The compose layer list for `windows`, bottom to top.
-    fn layers(&self, windows: &[WindowFrame]) -> Vec<Layer> {
+    /// The compose layer list for `windows`, bottom to top, each with the
+    /// window it is.
+    fn layers(&self, windows: &[WindowFrame]) -> Vec<(u32, Layer)> {
         windows
             .iter()
             .filter_map(|w| {
                 let s = *self.map.get(&w.id)?;
-                Some(Layer::at(s, w.pos.0.round() as i32, w.pos.1.round() as i32, 1.0))
+                Some((w.id, Layer::at(s, w.pos.0.round() as i32, w.pos.1.round() as i32, 1.0)))
             })
             .collect()
     }
@@ -536,7 +537,56 @@ impl<'a> Backend<'a> {
             Backend::Gpu(_) => Err("the gpu renderer draws into scanout; no read-back".into()),
         }
     }
+
+    /// Screen rect `rect` (`[x0, y0, x1, y1)`, within the screen) of the
+    /// last frame, BGRA8 rows `(x1 - x0) * 4` bytes apart. The compute
+    /// renderer reads just the rect; Vulkan reads the frame and cuts it.
+    pub fn read_region(&self, rect: [i32; 4], width: u32, height: u32) -> Result<Vec<u8>> {
+        let [x0, y0, x1, y1] = rect;
+        if x0 < 0 || y0 < 0 || x1 <= x0 || y1 <= y0 || x1 as u32 > width || y1 as u32 > height {
+            return Err("the rect is not on the screen".into());
+        }
+        let (x0, y0, x1, y1) = (x0 as usize, y0 as usize, x1 as usize, y1 as usize);
+        let mut out = Vec::with_capacity((x1 - x0) * (y1 - y0) * 4);
+        match self {
+            Backend::Compute(c) => {
+                if c.width != width || c.target.len() < width as usize * y1 {
+                    return Err("the frame is not the screen's size".into());
+                }
+                for y in y0..y1 {
+                    let row = &c.target[y * width as usize..][x0..x1];
+                    out.extend(row.iter().flat_map(|w| w.to_le_bytes()));
+                }
+            }
+            _ => {
+                let mut px = vec![0u8; width as usize * height as usize * 4];
+                self.read_pixels(&mut px)?;
+                for y in y0..y1 {
+                    out.extend_from_slice(&px[(y * width as usize + x0) * 4..(y * width as usize + x1) * 4]);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Screen rect `rect` as only the windows `keep` names show it, over
+    /// an opaque fill, BGRA8 (screenshot.md §3.1: a window's own picture
+    /// holds nothing of what is under or over it). Only the compute
+    /// renderer keeps each window's surface apart; the others refuse.
+    pub fn alone(&self, rect: [i32; 4], keep: &dyn Fn(u32) -> bool) -> Result<Vec<u8>> {
+        match self {
+            Backend::Compute(c) => {
+                let px = fresco_compute::compose::alone(ALONE_FILL, rect, &c.stack, &c.heap, keep)
+                    .ok_or("the window's surfaces are not where the last frame left them")?;
+                Ok(px.iter().flat_map(|w| w.to_le_bytes()).collect())
+            }
+            _ => Err("this renderer can't take one window on its own".into()),
+        }
+    }
 }
+
+/// What a window's own picture shows where the window shows nothing.
+const ALONE_FILL: u32 = 0xff1e_1e1e;
 
 /// The compute renderer on Tier-2: each window rastered into its own
 /// surface (skipped when its tiles' signatures are unchanged), then the
@@ -565,6 +615,9 @@ pub struct Compute {
     /// surface holds, and the frame packed from it: an unchanged window
     /// is neither packed nor rastered again.
     keys: HashMap<u32, (u64, Arc<fresco_compute::Frame>)>,
+    /// The layers of the last compose by window id, bottom to top: what a
+    /// window's own picture is composed from.
+    stack: Vec<(u32, Layer)>,
 }
 
 /// Where the installer puts frescod's precompiled Tier-2 kernels
@@ -648,6 +701,7 @@ impl Compute {
             fill_drops: Vec::new(),
             sprites: HashMap::new(),
             keys: HashMap::new(),
+            stack: Vec::new(),
         })
     }
 
@@ -787,13 +841,14 @@ impl Compute {
             self.held.insert(w.id, sig);
         }
         let t_compose = std::time::Instant::now();
-        let layers = self.surfaces.layers(&f.windows);
+        self.stack = self.surfaces.layers(&f.windows);
+        let layers: Vec<Layer> = self.stack.iter().map(|(_, l)| *l).collect();
         let c = Compose::new(&layers, self.width, self.height, self.width, self.heap.len() as u32);
         if self.composed.as_ref() == Some(&layers) {
             // The same stack: compose again only where a surface changed.
-            let rects: Vec<[u32; 4]> = f.windows.iter().zip(&layers)
-                .filter_map(|(w, l)| {
-                    let r = changed.get(&w.id)?;
+            let rects: Vec<[u32; 4]> = self.stack.iter()
+                .filter_map(|(id, l)| {
+                    let r = changed.get(id)?;
                     // The surface rect on screen, within the layer's rect.
                     let (ox, oy) = (l.origin[0], l.origin[1]);
                     let mut m = *l;

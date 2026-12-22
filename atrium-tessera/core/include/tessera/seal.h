@@ -86,6 +86,21 @@ int  tessera_key_group_make(const tessera_group_keys_t *g,
 /* Recompute the MAC after changing `generation`. */
 int  tessera_key_group_reseal(const tessera_group_keys_t *g,
          tessera_key_group_t *rec);
+/* A 16-byte MAC under K_gmeta over (label, the group's key uuid, msg):
+ * for formats that carry group data elsewhere (the sealed send stream,
+ * tessera/sealsend.h). Labels must differ per use. */
+int  tessera_group_mac16(const tessera_group_keys_t *g, const char *label,
+         const void *msg, size_t len, uint8_t out[16]);
+
+/* The uuid to derive the group's keys with (tessera_group_keys_init):
+ * the record's key_uuid, or the volume's own when that is zero. */
+void tessera_key_group_key_uuid(const tessera_key_group_t *rec,
+         const uint8_t volume_uuid[16], uint8_t out[16]);
+/* Mark a record made on `volume_uuid` for keys derived with g->uuid (a
+ * group received from another volume): sets key_uuid when the two differ,
+ * and reseals. TESSERA_EEXIST when it already names another. */
+int  tessera_key_group_set_key_uuid(const tessera_group_keys_t *g,
+         const uint8_t volume_uuid[16], tessera_key_group_t *rec);
 /* Check a group record against loaded keys: its id, then check
  * (TESSERA_ENOKEY: the wrong key), then the MAC (TESSERA_EAUTH). */
 int  tessera_key_group_verify(const tessera_group_keys_t *g,

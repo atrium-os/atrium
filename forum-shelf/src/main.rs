@@ -12,7 +12,7 @@ mod desktop {
     use std::time::{Duration, Instant};
 
     use aqueduct::{flag, Connection};
-    use forum_shelf::{LocalClock, Pressed, Shelf, ShelfView};
+    use forum_shelf::{AlarmCard, AlarmPress, LocalClock, Pressed, Shelf, ShelfView};
     use fresco_protocol::{WindowHints, WmRole};
     use pergola::reactive::Mutable;
     use pergola::{App, SizeSpec, StepResult, Window, WindowDesc};
@@ -20,6 +20,9 @@ mod desktop {
 
     enum ShelfInput {
         Event(Event),
+        Alarms(Vec<AlarmCard>),
+        /// The sounding alarm plays only at Choragus' floor.
+        Floored(Option<u64>),
         Reminder(Notification),
         Disconnected,
     }
@@ -63,6 +66,169 @@ mod desktop {
                 return;
             }
             std::thread::sleep(Duration::from_secs(2));
+        }
+    }
+
+    /// Praeco's alarm cards (clock.md §5): listen on the alarm socket and
+    /// forward each set; with no socket or on a drop, no cards, then retry.
+    fn listen_alarms(path: String, tx: mpsc::Sender<ShelfInput>, waker: Option<pergola::window::Waker>) {
+        let send = |cards: Vec<AlarmCard>| -> bool {
+            let ok = tx.send(ShelfInput::Alarms(cards)).is_ok();
+            if let Some(w) = waker.as_ref().filter(|_| ok) {
+                w.wake();
+            }
+            ok
+        };
+        loop {
+            if let Ok(mut c) = Connection::connect(&path) {
+                if c.send_message(proto::CLASS, op::ALARM_LISTEN, flag::RESPONSE_EXPECTED, &[]).is_ok() {
+                    while let Ok(m) = c.recv_message() {
+                        if m.flags & flag::IS_RESPONSE != 0 {
+                            if m.payload.first() != Some(&status::OK) {
+                                eprintln!("forum-shelf: praecod refused the alarm cards");
+                                break;
+                            }
+                            continue;
+                        }
+                        if m.op == op::ALARM_CARDS {
+                            let Ok(cards) = postcard::from_bytes::<Vec<AlarmCard>>(&m.payload) else { break };
+                            if !send(cards) {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            if !send(Vec::new()) {
+                return;
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    }
+
+    /// Stop or Snooze on an alarm card: frescod grants the click to this
+    /// shelf's own uid, and Praeco spends it with the answer.
+    fn answer_alarm(path: &str, activation: &str, p: AlarmPress) {
+        use fresco_protocol::activation::{purpose, Grant, GrantResult};
+        let Some(press) = p.press else {
+            eprintln!("forum-shelf: alarm {}: no press with the click", p.token);
+            return;
+        };
+        // SAFETY: getuid has no preconditions and cannot fail.
+        let me = unsafe { libc::getuid() };
+        let token = match tabula::gate::Frescod::new(activation).grant(Grant { token: press, for_uid: me, purpose: purpose::ACTION }) {
+            GrantResult::Ok { token } => token,
+            GrantResult::Refused { reason } => {
+                eprintln!("forum-shelf: alarm {}: frescod granted no press ({reason})", p.token);
+                return;
+            }
+        };
+        let act = praeco::alarms::Act { token: p.token, snooze: p.snooze, press: token };
+        let sent = Connection::connect(path).and_then(|mut c| {
+            let body = postcard::to_stdvec(&act).map_err(std::io::Error::other)?;
+            c.send_message(proto::CLASS, op::ALARM_ACT, flag::RESPONSE_EXPECTED, &body)?;
+            c.recv_message()
+        });
+        match sent.as_ref().map(|m| m.payload.first().copied()) {
+            Ok(Some(status::OK)) => {}
+            Ok(st) => eprintln!("forum-shelf: praecod refused alarm {} ({st:?})", p.token),
+            Err(e) => eprintln!("forum-shelf: alarm {}: {e}", p.token),
+        }
+    }
+
+    /// Tell Praeco that alarm `token`'s sound couldn't play; its app then
+    /// says so another way.
+    fn unheard(alarm_path: &str, token: u64) {
+        let sent = Connection::connect(alarm_path).and_then(|mut c| {
+            c.send_message(proto::CLASS, op::ALARM_UNHEARD, flag::RESPONSE_EXPECTED, &token.to_le_bytes())?;
+            c.recv_message()
+        });
+        if let Err(e) = sent {
+            eprintln!("forum-shelf: alarm {token} unheard, and Praeco couldn't be told: {e}");
+        }
+    }
+
+    /// The sounding alarm card's sound (clock.md §5), through Choragus as
+    /// an alarm stream (not muted by the master or the shelf's own level).
+    /// `rx` says which card sounds (None: quiet).
+    fn sound(rx: mpsc::Receiver<Option<u64>>, alarm_path: String, tx: mpsc::Sender<ShelfInput>, waker: Option<pergola::window::Waker>) {
+        use lyra_protocol::client::{Client, Stream};
+        use lyra_protocol::wire::{Role, StreamParams, ToApp};
+        let floored = |token: Option<u64>| {
+            if tx.send(ShelfInput::Floored(token)).is_ok() {
+                if let Some(w) = &waker {
+                    w.wake();
+                }
+            }
+        };
+        let path = std::env::var("SHELF_AUDIO_SOCKET").unwrap_or_else(|_| "/atrium/sockets/audio/audio.sock".into());
+        let mut want: Option<u64> = None;
+        let mut playing: Option<(u64, Client, Stream, u64)> = None;
+        let mut failed: Option<(u64, Instant)> = None;
+        let mut told: Option<u64> = None;
+        loop {
+            let got = if playing.is_some() { rx.recv_timeout(Duration::from_millis(20)) } else { rx.recv_timeout(Duration::from_secs(5)) };
+            match got {
+                Ok(w) => want = w,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+            while let Ok(w) = rx.try_recv() {
+                want = w;
+            }
+            if playing.as_ref().map(|p| p.0) != want {
+                if let Some((_, mut c, s, _)) = playing.take() {
+                    let _ = c.flush(&s);
+                    let _ = c.close(s);
+                    floored(None);
+                }
+                let retry = failed.is_none_or(|(t, at)| Some(t) != want || at.elapsed() > Duration::from_secs(5));
+                if let (Some(token), true) = (want, retry) {
+                    let opened = Client::connect(&path, None).and_then(|mut c| {
+                        let s = c.open(StreamParams { role: Role::Alarm, rate: c.device_rate, channels: 1, buffer_ms: 200, label: "Alarm".into() })?;
+                        Ok((c, s))
+                    });
+                    match opened {
+                        Ok((mut c, s)) => {
+                            let n = s.writable() as usize;
+                            s.write(&forum_shelf::chime::samples(s.rate, 0, n));
+                            match c.start(&s) {
+                                Ok(()) => playing = Some((token, c, s, n as u64)),
+                                Err(e) => {
+                                    eprintln!("forum-shelf: alarm sound: {e}");
+                                    failed = Some((token, Instant::now()));
+                                    if told != Some(token) {
+                                        told = Some(token);
+                                        unheard(&alarm_path, token);
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("forum-shelf: alarm sound: {e}");
+                            failed = Some((token, Instant::now()));
+                            if told != Some(token) {
+                                told = Some(token);
+                                unheard(&alarm_path, token);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((token, c, s, frame)) = playing.as_mut() {
+                let n = s.writable() as usize;
+                if n > 0 {
+                    *frame += s.write(&forum_shelf::chime::samples(s.rate, *frame, n));
+                }
+                // Bounded: at most a few events a tick from one stream.
+                for _ in 0..8 {
+                    match c.try_event() {
+                        Ok(Some(ToApp::AlarmFloored { stream, floored: f })) if stream == s.id => floored(f.then_some(*token)),
+                        Ok(Some(_)) => {}
+                        Ok(None) | Err(_) => break,
+                    }
+                }
+            }
         }
     }
 
@@ -183,8 +349,20 @@ mod desktop {
         let listen_tx = tx.clone();
         let listen_waker = waker.clone();
         std::thread::spawn(move || listen(listen_path, listen_tx, listen_waker));
+        let alarm_path = std::env::var("SHELF_ALARM_SOCKET").unwrap_or_else(|_| praeco::alarm_desk::SOCKET.into());
+        {
+            let (p, t, w) = (alarm_path.clone(), tx.clone(), waker.clone());
+            std::thread::spawn(move || listen_alarms(p, t, w));
+        }
         let watch_waker = waker.clone();
+        let sound_feed = tx.clone();
         std::thread::spawn(move || watch_reminders(path, tx, watch_waker));
+        let (sound_tx, sound_rx) = mpsc::channel();
+        {
+            let (p, w) = (alarm_path.clone(), waker.clone());
+            std::thread::spawn(move || sound(sound_rx, p, sound_feed, w));
+        }
+        let mut sounding: Option<u64> = None;
         #[cfg(target_os = "freebsd")]
         if let Some(seat_waker) = waker.clone() {
             let watch_seat = seat_path.clone();
@@ -219,7 +397,9 @@ mod desktop {
         let width = Mutable::with_dirty(window.width, dirty.clone());
         let acted = Mutable::with_dirty(None, dirty.clone());
         let snoozed = Mutable::with_dirty(None, dirty.clone());
+        let alarm_pressed = Mutable::with_dirty(None, dirty.clone());
         let view = ShelfView {
+            alarm_pressed: alarm_pressed.clone(),
             w: width.clone(),
             shelf: shelf.clone(),
             dismissed: dismissed.clone(),
@@ -266,6 +446,8 @@ mod desktop {
             changed |= s.refresh_quiet(quiet_path.as_deref(), LocalClock::now_local());
             while let Ok(input) = rx.try_recv() {
                 match input {
+                    ShelfInput::Alarms(cards) => changed |= s.set_alarms(cards),
+                    ShelfInput::Floored(token) => changed |= s.set_alarm_floored(token),
                     ShelfInput::Event(Event::Posted(n)) => {
                         s.posted(n, now());
                         changed = true;
@@ -327,6 +509,14 @@ mod desktop {
                     }
                 }
             }
+            if let Some(p) = alarm_pressed.get_cloned() {
+                alarm_pressed.set(None);
+                // Only a card drawn now, on an unlocked seat.
+                if s.may_answer(&p) {
+                    let (path, act_sock) = (alarm_path.clone(), activation.clone());
+                    std::thread::spawn(move || answer_alarm(&path, &act_sock, p));
+                }
+            }
             if let Some(req) = snoozed.get_cloned() {
                 snoozed.set(None);
                 // Snooze is strictly refused while locked or off the active seat.
@@ -369,6 +559,12 @@ mod desktop {
             }
             changed |= !s.tick_snoozed(now()).is_empty();
             changed |= s.tick(now());
+            // The person's sounding alarm (drawn here, or by the lock screen).
+            let now_sounding = s.sounding_alarm();
+            if now_sounding != sounding {
+                sounding = now_sounding;
+                let _ = sound_tx.send(sounding);
+            }
             if changed {
                 shelf.set(s);
                 window.paint(&mut app)?;

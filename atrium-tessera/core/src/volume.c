@@ -647,7 +647,8 @@ format_impl(const tessera_block_io_t *io, const tessera_format_opts_t *opts,
 	memcpy(sbp->magic, TESSERA_MAGIC_SUPERBLOCK, 8);
 	sbp->version_major          = 1;
 	sbp->version_minor          = 0;
-	sbp->feature_flags          = TESSERA_FEATURE_UNLINKED_FLAG;
+	sbp->feature_flags          = TESSERA_FEATURE_UNLINKED_FLAG |
+	    (opts->features & TESSERA_FEATURE_BACKUP);
 	sbp->incompat_flags         = ((opts->hash_alg != TESSERA_HASH_ALG_SHA256)
 	    ? TESSERA_INCOMPAT_HASH_ALG : 0) | extra_incompat;
 	sbp->hash_alg               = opts->hash_alg;

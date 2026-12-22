@@ -1,0 +1,26 @@
+# Clock (docs/spec/clock.md): alarms, timers, a stopwatch and world clocks.
+# Runs while the person is signed in, if they allow it, so alarms ring with
+# the window closed; its item in the bar shows the next alarm. Alarms and
+# timers are posted to Praeco. No network, no files but its own.
+[app]
+id          = "org.atrium.clock"
+name        = "Clock"
+version     = "0.1.0"
+entry       = "bin/atrium-clock"
+description = "Alarms, timers, a stopwatch and the time around the world."
+icon        = "clock"
+
+[capabilities]
+graphics    = "fresco"
+network     = "none"
+status-item = true
+# Praeco's alarm post (clock.md §5): sounds, stays, passes quiet hours.
+alarms      = true
+
+[background.resident]
+start   = "sign-in"
+restart = "on-failure"
+
+[resources]
+memory = "96M"
+cpu    = 5

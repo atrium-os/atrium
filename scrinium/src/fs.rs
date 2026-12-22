@@ -233,6 +233,21 @@ pub fn create_new(dir: &Path, name: &str) -> io::Result<(std::fs::File, String)>
     })
 }
 
+/// A new, empty folder named `name` in `dir`, for the picker's
+/// `Kind::NewFolder`: never an existing one (`photos (2)`, …), never
+/// through a link, handed back open (a directory, read-only as directories
+/// are) for Limen to return.
+pub fn create_new_folder(dir: &Path, name: &str) -> io::Result<(std::fs::File, String)> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    publish_name(name, |candidate| {
+        let path = dir.join(candidate);
+        std::fs::DirBuilder::new().mode(0o755).create(&path)?;
+        // Made just now by us; opened without following anything put there since.
+        std::fs::OpenOptions::new().read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(&path)
+    })
+}
+
 fn publish_name<T>(name: &str, mut create: impl FnMut(&str) -> io::Result<T>) -> io::Result<(T, String)> {
     if !valid_name(name) || hidden(name) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{name:?} is not a name to save as")));
@@ -721,6 +736,20 @@ mod tests {
         std::os::unix::fs::symlink("/etc/passwd", d.join("link.txt")).unwrap();
         let (_, n3) = create_new(&d, "link.txt").unwrap();
         assert_eq!(n3, "link (2).txt", "a link is never written through");
+    }
+
+    #[test]
+    fn a_new_folder_is_empty_open_and_never_an_old_one() {
+        let d = tmp("newfolder");
+        std::fs::create_dir(d.join("photos")).unwrap();
+        std::fs::write(d.join("photos/kept"), b"x").unwrap();
+        std::os::unix::fs::symlink("/etc", d.join("photos (2)")).unwrap();
+        let (f, n) = create_new_folder(&d, "photos").unwrap();
+        assert_eq!(n, "photos (3)", "the taken name and the link are both passed over");
+        assert!(f.metadata().unwrap().is_dir());
+        assert_eq!(std::fs::read_dir(d.join(&n)).unwrap().count(), 0);
+        assert_eq!(std::fs::read(d.join("photos/kept")).unwrap(), b"x");
+        assert!(create_new_folder(&d, "..").is_err() && create_new_folder(&d, ".ssh").is_err() && create_new_folder(&d, "a/b").is_err());
     }
 
     #[test]

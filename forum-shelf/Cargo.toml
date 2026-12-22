@@ -21,11 +21,13 @@ fresco-protocol = { path = "../fresco-protocol" }
 portcullis-peer = { path = "../portcullis/portcullis-peer" }
 postcard = { version = "1", features = ["use-std"] }
 tabula = { path = "../tabula" }
+libc = "0.2"
 
 [target.'cfg(any(target_os = "freebsd", target_os = "linux"))'.dependencies]
 fresco-client = { path = "../fresco-client" }
 pergola = { path = "../pergola" }
 forum-dock = { path = "../forum-dock" }
+lyra-protocol = { path = "../lyra-protocol" }
 
 [[bin]]
 name = "praeco-demo"

@@ -81,6 +81,10 @@ const ALONE_AFTER: Duration = Duration::from_millis(1500);
 /// How long after a key press a program's clipboard write (OSC 52) may
 /// spend that press (frescod keeps a press for 1 s).
 const COPY_AFTER_PRESS: Duration = Duration::from_millis(900);
+/// How long a tab that said no twice to opening Passwords isn't asked.
+const OPEN_PAUSE: Duration = Duration::from_secs(600);
+/// How long the rest of an `arca-pass` answer waits for its `more`s.
+const PASS_LEFT_FOR: Duration = Duration::from_secs(30);
 /// Points of wheel travel per step (frescod sends 8 per detent).
 const WHEEL_STEP: f32 = 8.0;
 
@@ -123,6 +127,44 @@ impl Io {
 
     fn input(&mut self, b: &[u8]) {
         self.send(MsgType::Input, b);
+    }
+
+    /// Type an answer that carries the person's data: only while the pty
+    /// reads quietly (`stoa::quiet`) and process group `asker` still has
+    /// it. For a Stoa tab stoad checks both as it types it.
+    fn quiet_input(&mut self, b: &[u8], asker: Option<i32>) -> bool {
+        match self {
+            Io::Pty { shell, .. } => {
+                let fd = shell.master.as_raw_fd();
+                if !stoa::quiet(fd) || asker.is_none() || stoa::foreground(fd) != asker {
+                    return false;
+                }
+                let _ = shell.write(b);
+                true
+            }
+            Io::Stoa { .. } => {
+                self.control(Control::QuietInput(b.to_vec()));
+                true
+            }
+        }
+    }
+
+    /// Whether a request with the person's data may be taken: for a pty,
+    /// it reads quietly now; stoad has checked a Stoa tab's.
+    fn quiet(&self) -> bool {
+        match self {
+            Io::Pty { shell, .. } => stoa::quiet(shell.master.as_raw_fd()),
+            Io::Stoa { .. } => true,
+        }
+    }
+
+    /// Who reads the pty now (its foreground process group); for a Stoa
+    /// tab stoad keeps that, so any group stands in here.
+    fn reader(&self) -> Option<i32> {
+        match self {
+            Io::Pty { shell, .. } => stoa::foreground(shell.master.as_raw_fd()),
+            Io::Stoa { .. } => Some(0),
+        }
     }
 
     fn control(&mut self, c: Control) {
@@ -250,6 +292,20 @@ struct Session {
     asking:   Option<pkgask::Ask>,
     /// pkg running (or just run) after Install, drawn over the tab.
     admin:    Option<pkgask::Admin>,
+    /// An `arca-pass` ask on its way to arcad.
+    pass_job: Option<pkgask::PassJob>,
+    /// The frames of an `arca-pass` answer not yet fetched (`more`), kept
+    /// until [`PASS_LEFT_FOR`] after the answer.
+    pass_left: std::collections::VecDeque<Vec<u8>>,
+    pass_at:  std::time::Instant,
+    /// The process group an `arca-pass` ask came from, and its answer's
+    /// token (`more` carries it).
+    pass_asker: Option<i32>,
+    pass_token: [u8; 16],
+    /// Cancels of "open Passwords" in a row, and when two of them began a
+    /// pause of [`OPEN_PAUSE`].
+    open_cancels: u8,
+    open_paused: Option<std::time::Instant>,
 }
 
 /// What the strip calls a console target.
@@ -310,7 +366,7 @@ impl Session {
 
     /// A workspace request (pkg, Run) came from this tab's program.
     fn take_ask(&mut self, raw: String) {
-        if self.asking.is_some() || self.admin.is_some() {
+        if self.asking.is_some() || self.admin.is_some() || self.pass_job.is_some() {
             eprintln!("atrium-term-socket: window {}: a pkg request while one is open; ignored", self.win);
             return;
         }
@@ -323,6 +379,49 @@ impl Session {
             self.io.input(pkgask::CANCEL);
             return;
         };
+        if let pkgask::Ask::Pass(op) = &ask {
+            // Asked from a pty that echoes (a shell's prompt, not
+            // arca-pass): no answer at all.
+            let reader = self.io.reader();
+            if !self.io.quiet() || reader.is_none() {
+                eprintln!("atrium-term-socket: window {}: a pass request from a pty that echoes; dropped", self.win);
+                return;
+            }
+            match op {
+                arca_pass::PassOp::More(token) => {
+                    // Only the program that got the first frame, with its
+                    // token, while it is still the one reading.
+                    if self.pass_at.elapsed() > PASS_LEFT_FOR || *token != self.pass_token || reader != self.pass_asker {
+                        self.pass_left.clear();
+                        eprintln!("atrium-term-socket: window {}: a pass more from another program, or late; dropped", self.win);
+                        return;
+                    }
+                    match self.pass_left.pop_front() {
+                        Some(f) => {
+                            if !self.io.quiet_input(&f, self.pass_asker) {
+                                self.pass_left.clear();
+                            }
+                        }
+                        None => self.io.input(pkgask::CANCEL),
+                    }
+                    return;
+                }
+                // Opening Passwords is asked again only after a pause once
+                // the person said no twice (passwords.md §12.3).
+                arca_pass::PassOp::Show(_) | arca_pass::PassOp::Copy(_) if self.open_paused.is_some_and(|t| t.elapsed() < OPEN_PAUSE) => {
+                    self.pass_asker = reader;
+                    self.pass_token = pkgask::token();
+                    let f = arca_pass::frames(1, &self.pass_token, b"paused: you said no twice; ask again in 10 minutes\n");
+                    self.answer(f);
+                    return;
+                }
+                _ => {
+                    self.pass_left.clear();
+                    self.pass_asker = reader;
+                    self.pass_token = pkgask::token();
+                }
+            }
+        }
         let (head, yes) = ask.question(ws);
         eprintln!("atrium-term-socket: window {}: {head}", self.win);
         self.renderer.menu_w = render::menu_width(&head);
@@ -331,9 +430,32 @@ impl Session {
         self.dirty = true;
     }
 
+    /// Begin an `arca-pass` answer: its first frame (no data) now, if the
+    /// pty still reads quietly for the group that asked; the data frames
+    /// wait for `more` with the token.
+    fn answer(&mut self, frames: Vec<Vec<u8>>) {
+        self.pass_left.clear();
+        let mut it = frames.into_iter();
+        match it.next() {
+            Some(first) if self.io.quiet_input(&first, self.pass_asker) => {
+                self.pass_left = it.collect();
+                self.pass_at = std::time::Instant::now();
+            }
+            Some(_) => eprintln!("atrium-term-socket: window {}: the pty echoes now, or another program reads it; the answer is dropped", self.win),
+            None => self.io.input(pkgask::CANCEL),
+        }
+    }
+
     /// The person said no (Cancel, Esc).
     fn cancel_ask(&mut self) {
-        if self.asking.take().is_some() {
+        if let Some(a) = self.asking.take() {
+            if let pkgask::Ask::Pass(arca_pass::PassOp::Show(_) | arca_pass::PassOp::Copy(_)) = a {
+                self.open_cancels += 1;
+                if self.open_cancels >= 2 {
+                    self.open_cancels = 0;
+                    self.open_paused = Some(std::time::Instant::now());
+                }
+            }
             self.io.input(pkgask::CANCEL);
         }
         self.close_switcher();
@@ -359,7 +481,9 @@ fn open_window(conn: &mut Connection, font: &Font, title: &str, mut io: Io, app:
     io.resize(COLS, ROWS);
     let strip = render::Strip { place: place_name(app.as_deref()), hint: "switch: click or Ctrl+Shift+O".into(), menu: None };
     Ok(Session { win, title: title.into(), app, io, renderer, shown: title.into(), press: None, offered: None, held: None,
-                 wheel: 0.0, dirty: true, traced: String::new(), strip, targets: Vec::new(), asking: None, admin: None })
+                 wheel: 0.0, dirty: true, traced: String::new(), strip, targets: Vec::new(), asking: None, admin: None,
+                 pass_job: None, pass_left: Default::default(), pass_at: std::time::Instant::now(),
+                 pass_asker: None, pass_token: [0; 16], open_cancels: 0, open_paused: None })
 }
 
 fn draw(conn: &mut Connection, s: &mut Session, trace: bool) -> io::Result<()> {
@@ -678,6 +802,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 let (cols, rows) = (s.io.grid().cols(), s.io.grid().rows());
                                 let words = match ask {
                                     Some(pkgask::Ask::Pkg(w)) => w,
+                                    Some(pkgask::Ask::Pass(op)) => {
+                                        if matches!(op, arca_pass::PassOp::Show(_) | arca_pass::PassOp::Copy(_)) {
+                                            s.open_cancels = 0;
+                                        }
+                                        match pkgask::PassJob::start(&ws, op, activation, s.pass_token) {
+                                            Ok(j) => {
+                                                register_read(kq, j.fd())?;
+                                                s.strip.hint = "asking Arca".into();
+                                                s.pass_job = Some(j);
+                                            }
+                                            Err(e) => {
+                                                eprintln!("atrium-term-socket: arca-pass in {ws}: {e}");
+                                                s.io.input(pkgask::CANCEL);
+                                            }
+                                        }
+                                        continue;
+                                    }
                                     Some(pkgask::Ask::Run(folder)) => {
                                         match pkgask::run(&ws, &folder, activation) {
                                             Ok(id) => {
@@ -876,6 +1017,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         _ => {}
                     }
                 }
+            } else if let Some(s) = sessions.iter_mut().find(|s| s.pass_job.as_ref().is_some_and(|j| j.fd() == fd)) {
+                // arcad answered an arca-pass ask: the first frame now (if
+                // the pty still reads quietly), the rest on `more`.
+                let _ = unregister(kq, fd);
+                let frames = s.pass_job.take().and_then(|j| j.rx.recv_timeout(Duration::from_secs(1)).ok()).unwrap_or_default();
+                s.answer(frames);
+                s.strip.hint = "switch: click or Ctrl+Shift+O".into();
+                s.dirty = true;
             } else if let Some(s) = sessions.iter_mut().find(|s| s.admin.as_ref().is_some_and(|a| a.fd() == fd)) {
                 let a = s.admin.as_mut().unwrap();
                 if a.read(&mut buf) {

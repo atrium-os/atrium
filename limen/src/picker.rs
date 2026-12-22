@@ -17,6 +17,12 @@
 //!   `atrium.origin` attribute, and hands it over open for writing, like a
 //!   picked file. The app learns its name, never its folder.
 //!
+//! - A **new folder** ([`Kind::NewFolder`]): as a save target, but the
+//!   picker makes an empty folder (numbered when the name is taken) and
+//!   hands it over as a directory descriptor with [`ToParent::NewFolder`]
+//!   (limend checks it is an empty directory and narrows it). The app can
+//!   make files and folders in it and nowhere else (Archive's Extract).
+//!
 //! The embed ends after [`ToParent::Done`] or [`ToParent::Cancelled`]: one
 //! pick per embed.
 
@@ -32,6 +38,8 @@ pub enum Kind {
     Save,
     /// Open a single workbook directly in a fresh Sheets jail.
     Workbook,
+    /// A new, empty folder in a folder the user picks, handed over open.
+    NewFolder,
 }
 
 /// What the app asks for. A hint about what to show, never a scope: the
@@ -78,6 +86,11 @@ impl Filter {
         Self { kind: Kind::Save, write: true, name: name.into(), origin: origin.into(), ..Self::file() }
     }
 
+    /// Make a new folder named `name` in a folder the user picks.
+    pub fn new_folder(name: &str, origin: &str) -> Self {
+        Self { kind: Kind::NewFolder, ..Self::save(name, origin) }
+    }
+
     pub fn folder() -> Self {
         Self { kind: Kind::Folder, ..Self::file() }
     }
@@ -89,8 +102,9 @@ impl Filter {
             && !self.title.chars().any(char::is_control)
             && !(matches!(self.kind, Kind::Folder | Kind::Workbook) && self.multiple)
             && match self.kind {
-                Kind::Save => {
+                Kind::Save | Kind::NewFolder => {
                     !self.multiple
+                        && (self.kind == Kind::Save || self.extensions.is_empty())
                         && !self.name.is_empty()
                         && self.name.len() <= MAX_NAME
                         && !self.name.contains(['/', '\0'])
@@ -202,6 +216,9 @@ pub enum ToParent {
     Failed { why: String },
     Published { name: String, size: u64, commit: [u8; 16] },
     Committed,
+    /// The new folder ([`Kind::NewFolder`]), its directory descriptor
+    /// with this message; `name` as made ("photos 2").
+    NewFolder { name: String },
 }
 
 pub const MAX_WHY: usize = 200;
@@ -220,7 +237,7 @@ impl ToParent {
         let m: Self = postcard::from_bytes(b).ok()?;
         let ok = match &m {
             ToParent::Committed => true,
-            ToParent::File { name, .. } | ToParent::Published { name, .. } => !name.is_empty() && clean(name, MAX_NAME) && !name.contains('/'),
+            ToParent::File { name, .. } | ToParent::Published { name, .. } | ToParent::NewFolder { name } => !name.is_empty() && clean(name, MAX_NAME) && !name.contains('/'),
             ToParent::Folder { at, name, .. } => at.starts_with("/media/") && clean(at, 64) && !at.split('/').any(|c| c == "..") && clean(name, MAX_NAME),
             ToParent::Done { files } => (*files as usize) <= MAX_FILES,
             ToParent::Cancelled => true,
@@ -241,6 +258,16 @@ mod tests {
         assert_eq!(ToChild::decode(&m.encode()), Some(m));
         let m = ToChild::Open(Filter::save("q4.csv", "mail: from priya@example.com, 2026-11-15"));
         assert_eq!(ToChild::decode(&m.encode()), Some(m));
+        let m = ToChild::Open(Filter::new_folder("photos", "Archive: photos.zip"));
+        assert_eq!(ToChild::decode(&m.encode()), Some(m));
+        for bad in ["", "..", "a/b", "x\n"] {
+            assert_eq!(ToChild::decode(&ToChild::Open(Filter::new_folder(bad, "")).encode()), None, "{bad:?}");
+        }
+        let odd = Filter { extensions: vec!["zip".into()], ..Filter::new_folder("p", "") };
+        assert_eq!(ToChild::decode(&ToChild::Open(odd).encode()), None, "a folder shows no file kinds");
+        let m = ToParent::NewFolder { name: "photos 2".into() };
+        assert_eq!(ToParent::decode(&m.encode()), Some(m));
+        assert_eq!(ToParent::decode(&ToParent::NewFolder { name: "a/b".into() }.encode()), None);
         for bad in [
             Filter { extensions: vec!["t.xt".into()], ..Filter::file() },
             Filter { extensions: vec!["".into()], ..Filter::file() },

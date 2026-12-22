@@ -517,6 +517,23 @@ fn hand_over(child: &mut Child, embed: EmbedId, e: &Embed, o: Outcome, media_soc
             eprintln!("scrinium: picker {embed}: a new file {saved} handed over to write");
             Ok(())
         }
+        Outcome::NewFolder { dir, name, origin } => {
+            let (f, made) = scrinium::fs::create_new_folder(&dir, &name).map_err(|err| format!("Couldn't make “{name}”: {}", scrinium::browser::err_text(&err)))?;
+            if !origin.is_empty() {
+                if let Err(err) = scrinium::fs::mark_origin(&f, &origin) {
+                    eprintln!("scrinium: picker {embed}: {made}: origin not recorded ({err})");
+                }
+            }
+            let msg = ToParent::NewFolder { name: made.clone() };
+            if let Err(err) = child.emit_fd(embed, msg.encode(), f.as_fd()) {
+                // Refused: the empty folder isn't left behind.
+                let _ = std::fs::remove_dir(dir.join(&made));
+                return Err(format!("limend refused the folder ({err:?})"));
+            }
+            let _ = child.emit(embed, ToParent::Done { files: 0 }.encode());
+            eprintln!("scrinium: picker {embed}: a new folder {made} handed over to fill");
+            Ok(())
+        }
         Outcome::Folder { part, path, name } => {
             let p = atrium_media::Picked { part, path: path.clone(), app_uid: e.parent_uid, read_only: !e.write };
             match atrium_media::client::picked(media_sock, &p) {
@@ -792,7 +809,10 @@ enum Job {
     /// A share's "connect at login", as dispensatord answered.
     /// `true`: the user asked to change it (a failure is shown).
     AtLogin(String, Result<bool, String>, bool),
+    /// horreumd's answer to "Restore from backup".
+    Restore(scrinium::restore::Got),
 }
+
 
 /// How often a share's free space is asked again: also how a share that
 /// lost its server finds out it is back (its server connects again on the
@@ -836,6 +856,8 @@ struct LookViewer {
 /// Embeds and background requests for the manager's window.
 struct Network {
     media: std::path::PathBuf,
+    /// The running restore's connection, for its Cancel.
+    restoring: scrinium::restore::Running,
     arca: std::path::PathBuf,
     embeds: Option<std::rc::Rc<std::cell::RefCell<pergola::embed::Embeds>>>,
     /// Arca's password field, while the form shows it.
@@ -879,7 +901,7 @@ impl Network {
             }
         };
         let (tx, rx) = mpsc::channel();
-        let n = Network { media, arca: scrinium::shares::arca_socket(), embeds, cred_embed: None, rcode_embed: None, look_embed: None, printing: None, look_pdf_pending: false, document_print: None, look_text_file: None, look_file: None, tx, rx, forget: HashMap::new(), space: HashMap::new(), asked: HashMap::new(), offline: Default::default(), asked_login: Default::default() };
+        let n = Network { media, restoring: Default::default(), arca: scrinium::shares::arca_socket(), embeds, cred_embed: None, rcode_embed: None, look_embed: None, printing: None, look_pdf_pending: false, document_print: None, look_text_file: None, look_file: None, tx, rx, forget: HashMap::new(), space: HashMap::new(), asked: HashMap::new(), offline: Default::default(), asked_login: Default::default() };
         n.refresh_saved();
         n
     }
@@ -1267,6 +1289,19 @@ impl Network {
                 let _ = tx.send(Job::Media(r.map_err(|(_, m)| m)));
             });
         }
+        // "Restore from backup": horreumd, off this thread.
+        if let Some(r) = &mut b.restore {
+            for w in r.take_wants() {
+                changed = true;
+                let (tx, running) = (self.tx.clone(), self.restoring.clone());
+                std::thread::spawn(move || {
+                    let sock = std::path::PathBuf::from(env("SCRINIUM_HORREUM_SOCK", horreum::cli::SOCKET));
+                    if let Some(g) = scrinium::restore::run(w, &sock, &running, &|d| horreum::cli::limit_to_fstat(d)) {
+                        let _ = tx.send(Job::Restore(g));
+                    }
+                });
+            }
+        }
         // A file being opened: each step off this thread.
         if let Some(step) = b.want_open.take() {
             use scrinium::browser::OpenStep;
@@ -1386,6 +1421,11 @@ impl Network {
                         }
                     } else if b.notice.as_ref().is_some_and(|n| n.text == "Preparing the text to print…") {
                         b.notice = None;
+                    }
+                }
+                Job::Restore(g) => {
+                    if let Some(r) = &mut b.restore {
+                        r.apply(g);
                     }
                 }
                 Job::Media(r) => {

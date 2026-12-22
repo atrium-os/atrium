@@ -14,6 +14,7 @@ pub mod gpu_trial;
 pub mod network;
 pub mod power;
 pub mod printers;
+pub mod backup;
 pub mod secure_boot;
 pub mod security_keys;
 pub mod sound;

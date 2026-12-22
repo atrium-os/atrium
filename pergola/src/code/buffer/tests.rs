@@ -370,3 +370,42 @@ fn replace_is_one_step_and_skips_overlaps() {
     assert!(b.undo());
     assert_eq!(b.to_string(), "let x = 1;\nx + x\n", "one undo undoes all of it");
 }
+
+#[test]
+fn find_up_to_is_one_pass_and_bounded() {
+    let b = CodeBuffer::new(&"ab".repeat(200_000));
+    let t = std::time::Instant::now();
+    let (all, more) = b.find_up_to("a", true, usize::MAX);
+    assert_eq!((all.len(), more), (200_000, false));
+    assert_eq!(all[199_999], 399_998..399_999);
+    // Was a copy of the text per match: minutes here.
+    assert!(t.elapsed() < std::time::Duration::from_secs(5), "{:?}", t.elapsed());
+    let (some, more) = b.find_up_to("B", false, 3);
+    assert_eq!((some, more), (vec![1..2, 3..4, 5..6], true));
+    // Char offsets after wide characters; the İ (whose lowercase is
+    // longer) doesn't stop the rest from folding.
+    let b = CodeBuffer::new("é x É x İ x");
+    assert_eq!(b.find_all("x", true), vec![2..3, 6..7, 10..11]);
+    assert_eq!(b.find_all("é", false), vec![0..1, 4..5]);
+    assert_eq!(b.find_before("x", 10, true), Some(6..7));
+    assert_eq!(b.find_before("x", 2, true), None);
+    let b = CodeBuffer::new("Alpha beta ALPHA");
+    assert_eq!(b.find_before("alpha", 16, false), Some(11..16));
+    assert_eq!(b.find_before("alpha", 15, false), Some(0..5));
+}
+
+#[test]
+fn case_folding_is_per_character() {
+    // A character whose lowercase changes length stays as it is, and only
+    // it: the rest of the document still folds.
+    for t in ["Hello world, İstanbul", "Hello world, ẞ", "Hello 5 \u{212A}elvin"] {
+        let b = CodeBuffer::new(t);
+        assert_eq!(b.find_from("hello", 0, false), Some(0..5), "{t}");
+        assert_eq!(b.find_up_to("HELLO", false, 10).0, vec![0..5], "{t}");
+        assert_eq!(b.find_before("hello", b.len_chars(), false), Some(0..5), "{t}");
+    }
+    let b = CodeBuffer::new("ab İSTANBUL istanbul");
+    // Offsets stay those of the text, past a multi-byte character.
+    assert_eq!(b.find_up_to("stanbul", false, 10).0, vec![4..11, 13..20]);
+    assert_eq!(b.find_up_to("hello", true, 10).0, Vec::<std::ops::Range<usize>>::new());
+}

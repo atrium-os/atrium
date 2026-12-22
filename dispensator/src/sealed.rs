@@ -20,6 +20,9 @@ pub const VK_UID: u32 = 65043;
 pub const SECTOR: usize = 4096;
 const MAGIC: &[u8; 8] = b"TESSERA1";
 const INCOMPAT_SEALED: u32 = 1 << 1;
+/// `TESSERA_FEATURE_BACKUP` (format.h): a backup disk (backup.md §12.9).
+const FEATURE_BACKUP: u32 = 1 << 4;
+const OFF_FEATURES: usize = 16;
 const OFF_INCOMPAT: usize = 20;
 const OFF_UUID: usize = 32;
 const OFF_KEY_ID: usize = 264;
@@ -35,15 +38,18 @@ pub enum Header {
     /// Tessera, not sealed: the read-only FUSE reader's (§6.9).
     Plain,
     /// Sealed: only the kernel mounts it, with the key. `recovery`: it
-    /// carries a recovery slot (§7.4).
-    Sealed { key_id: [u8; 16], uuid: [u8; 16], recovery: bool },
+    /// carries a recovery slot (§7.4). `backup`: a backup disk (backup.md
+    /// §13.1), mounted for horreumd and never served to apps; the kernel's
+    /// HMAC check at mount covers the bit, as it does the rest.
+    Sealed { key_id: [u8; 16], uuid: [u8; 16], recovery: bool, backup: bool },
 }
 
 fn one(sb: &[u8]) -> Header {
     if sb.len() < SECTOR || &sb[..8] != MAGIC {
         return Header::Other;
     }
-    let incompat = u32::from_le_bytes(sb[OFF_INCOMPAT..OFF_INCOMPAT + 4].try_into().unwrap());
+    let word = |o: usize| u32::from_le_bytes([sb[o], sb[o + 1], sb[o + 2], sb[o + 3]]);
+    let incompat = word(OFF_INCOMPAT);
     if incompat & INCOMPAT_SEALED == 0 {
         return Header::Plain;
     }
@@ -51,6 +57,7 @@ fn one(sb: &[u8]) -> Header {
         key_id: sb[OFF_KEY_ID..OFF_KEY_ID + 16].try_into().unwrap(),
         uuid: sb[OFF_UUID..OFF_UUID + 16].try_into().unwrap(),
         recovery: sb[OFF_SLOT0] == SLOT_RECOVERY,
+        backup: word(OFF_FEATURES) & FEATURE_BACKUP != 0,
     }
 }
 
@@ -77,6 +84,17 @@ pub fn header(first_two_sectors: &[u8]) -> Header {
         (Header::Plain, _) | (_, Header::Plain) => Header::Plain,
         _ => Header::Other,
     }
+}
+
+/// Where backup disks are mounted (backup.md §13.1): a root-only 0700
+/// directory, never under /media, so no app or picker sees them.
+pub const BACKUP_ROOT: &str = "/var/db/horreum";
+/// horreumd's account: it lists the backup disks (and does nothing else here).
+pub const HORREUM_ACCOUNT: &str = "_horreum";
+
+/// A backup disk's mount point, by its volume uuid.
+pub fn backup_mountpoint(uuid: &[u8; 16]) -> String {
+    format!("{BACKUP_ROOT}/{}", hex(uuid))
 }
 
 pub fn hex(b: &[u8]) -> String {
@@ -116,11 +134,15 @@ pub mod arca {
     pub const VK_ADOPT: u16 = 0xB6;
     pub const VK_OLDER: u16 = 0xB7;
     pub const VK_CURRENT: u16 = 0xB8;
+    pub const GK_ADOPT: u16 = 0xBC;
+    pub const GK_LOAD: u16 = 0xBD;
+    pub const GK_DROP: u16 = 0xBE;
     pub const OK: u8 = 0;
     pub const DENIED: u8 = 1;
     pub const LOCKED: u8 = 2;
     pub const NEEDS_VERIFICATION: u8 = 3;
     pub const MALFORMED: u8 = 4;
+    pub const UNSUPPORTED: u8 = 12;
 
     #[derive(Default)]
     pub struct Body(pub Vec<u8>);
@@ -162,8 +184,9 @@ pub mod arca {
     /// `older|current USER PERSONA KEYID UUID`, `forget USER PERSONA KEYID`,
     /// `adopt USER PERSONA KEYID UUID SLOT KEEP` (the code is `code`, which
     /// the child reads from its stdin, never its arguments; `held:HEX` is
-    /// a handle from Arca's field instead): the request
-    /// the child sends.
+    /// a handle from Arca's field instead), `gk-adopt|gk-drop USER PERSONA
+    /// DISKUUID`, `gk-load USER DISKUUID` (backup.md §13.2): the
+    /// request the child sends.
     pub fn request(args: &[String], code: &str) -> Option<(u16, Vec<u8>)> {
         let a = |i: usize| args.get(i).map(String::as_str);
         match (a(0)?, args.len()) {
@@ -191,6 +214,11 @@ pub mod arca {
             ("find", 4) => Some((VK_FIND, Body::default().str(a(1)?).raw(&super::unhex16(a(2)?)?).raw(&super::unhex16(a(3)?)?).u64(0).0)),
             ("mint", 5) => Some((VK_MINT, Body::default().str(a(1)?).str(a(2)?).raw(&super::unhex16(a(3)?)?).u64(0).str(a(4)?).0)),
             ("forget", 4) => Some((VK_FORGET, Body::default().str(a(1)?).str(a(2)?).raw(&super::unhex16(a(3)?)?).0)),
+            ("gk-adopt", 4) | ("gk-drop", 4) => {
+                let op = if a(0)? == "gk-adopt" { GK_ADOPT } else { GK_DROP };
+                Some((op, Body::default().str(a(1)?).str(a(2)?).raw(&super::unhex16(a(3)?)?).0))
+            }
+            ("gk-load", 3) => Some((GK_LOAD, Body::default().str(a(1)?).raw(&super::unhex16(a(2)?)?).0)),
             ("record", 4) => Some((VK_RECORD, Body::default().str(a(1)?).str(a(2)?).raw(&super::unhex16(a(3)?)?).0)),
             _ => None,
         }
@@ -214,13 +242,27 @@ pub mod arca {
             VK_RECOVERY if body.len() > super::SLOT_LEN && body[super::SLOT_LEN..].iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-') => {
                 format!("ok {} {}", super::hex(&body[..super::SLOT_LEN]), String::from_utf8_lossy(&body[super::SLOT_LEN..]))
             }
-            VK_OLDER | VK_FORGET if body.is_empty() => "ok".into(),
+            VK_OLDER | VK_FORGET | GK_DROP if body.is_empty() => "ok".into(),
+            // The copy's key id, its group, the key uuid its blobs use.
+            GK_ADOPT if body.len() == 40 => format!("ok {} {} {}", super::hex(&body[..16]), u64::from_le_bytes(body[16..24].try_into().unwrap()), super::hex(&body[24..])),
+            // How many copies were loaded.
+            GK_LOAD if body.len() >= 4 && (body.len() - 4) % 24 == 0 => format!("ok {}", u32::from_le_bytes(body[..4].try_into().unwrap())),
             // The stick's name from its recovery slot, in hex (any bytes).
             VK_ADOPT if body.is_empty() => "ok".into(),
             VK_ADOPT if body.len() <= 64 => format!("ok {}", super::hex(body)),
             _ => "status 255".into(),
         }
     }
+}
+
+/// `GK_ADOPT`'s answer as the child prints it (`KEYID GROUP KEYUUID`):
+/// what `TESSERA_IOC_GROUP_ADOPT` needs.
+pub fn gk_adopt_answer(a: &str) -> Option<([u8; 16], u64, [u8; 16])> {
+    let mut w = a.split(' ');
+    let key_id = unhex16(w.next()?)?;
+    let group = w.next()?.parse().ok().filter(|&g| g != 0)?;
+    let key_uuid = unhex16(w.next()?)?;
+    w.next().is_none().then_some((key_id, group, key_uuid))
 }
 
 /// `VK_FIND`'s answer as the child prints it (`PERSONA [LABELHEX]`): the
@@ -242,6 +284,31 @@ pub fn label_from_hex(h: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_key_copies_go_to_arcad_and_back() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let d = "d1".repeat(16);
+        let (op, b) = arca::request(&s(&["gk-adopt", "alice", "work", &d]), "").unwrap();
+        assert_eq!(op, arca::GK_ADOPT);
+        assert_eq!(b, arca::Body::default().str("alice").str("work").raw(&[0xd1; 16]).0);
+        assert_eq!(arca::request(&s(&["gk-drop", "alice", "work", &d]), "").unwrap().0, arca::GK_DROP);
+        assert!(arca::request(&s(&["gk-adopt", "alice", "work", "zz"]), "").is_none(), "not a uuid");
+        let (op, b) = arca::request(&s(&["gk-load", "alice", &d]), "").unwrap();
+        assert_eq!((op, b), (arca::GK_LOAD, arca::Body::default().str("alice").raw(&[0xd1; 16]).0));
+
+        let mut r = vec![0xaa; 16];
+        r.extend_from_slice(&7u64.to_le_bytes());
+        r.extend_from_slice(&[0x5a; 16]);
+        let line = arca::answer(arca::GK_ADOPT, arca::OK, &r);
+        assert_eq!(gk_adopt_answer(line.strip_prefix("ok ").unwrap()), Some(([0xaa; 16], 7, [0x5a; 16])));
+        assert_eq!(arca::answer(arca::GK_ADOPT, arca::OK, &r[..39]), "status 255");
+        assert!(gk_adopt_answer(&format!("{} 0 {}", "aa".repeat(16), "5a".repeat(16))).is_none(), "group 0 is no key group");
+        let mut l = 1u32.to_le_bytes().to_vec();
+        l.extend_from_slice(&[0; 24]);
+        assert_eq!(arca::answer(arca::GK_LOAD, arca::OK, &l), "ok 1");
+        assert_eq!(arca::answer(arca::GK_LOAD, arca::OK, &l[..20]), "status 255");
+    }
 
     fn sb(sealed: bool) -> Vec<u8> {
         let mut b = vec![0u8; SECTOR];
@@ -277,13 +344,14 @@ mod tests {
                 key_id: unhex16("00112233445566778899aabbccddeeff").unwrap(),
                 uuid: unhex16("a0a1a2a3a4a5a6a7a8a9aaabacadaeaf").unwrap(),
                 recovery: false,
+                backup: false,
             }
         );
     }
 
     #[test]
     fn either_copy_and_the_rest() {
-        let s = Header::Sealed { key_id: [0x11; 16], uuid: [0xa0; 16], recovery: false };
+        let s = Header::Sealed { key_id: [0x11; 16], uuid: [0xa0; 16], recovery: false, backup: false };
         assert_eq!(header(&[sb(true), sb(true)].concat()), s);
         assert_eq!(header(&[vec![0; SECTOR], sb(true)].concat()), s, "copy A damaged");
         assert_eq!(header(&[sb(false), sb(true)].concat()), s, "one sealed copy is enough");
@@ -291,6 +359,15 @@ mod tests {
         assert_eq!(header(&[vec![0xeb; SECTOR], vec![0; SECTOR]].concat()), Header::Other);
         assert_eq!(header(&[0u8; 100]), Header::Other, "short read");
         assert_eq!(header(&[]), Header::Other);
+        // A backup disk: feature bit 4 of the word at 16.
+        let mut b = sb(true);
+        b[OFF_FEATURES] |= 1 << 4;
+        assert!(matches!(header(&[b.clone(), b].concat()), Header::Sealed { backup: true, .. }));
+    }
+
+    #[test]
+    fn backup_mount_points() {
+        assert_eq!(backup_mountpoint(&[0xab; 16]), format!("{BACKUP_ROOT}/{}", "ab".repeat(16)));
     }
 
     #[test]

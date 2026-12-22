@@ -19,15 +19,21 @@ pub const SHEETS: &str = "org.atrium.sheets";
 pub const SLIDES: &str = "org.atrium.slides";
 pub const DIAGRAM: &str = "org.atrium.diagram";
 /// The Navigator shows documents through its document worker (limen
-/// `doc-viewer`); picture viewing goes there too until there is an image
-/// viewer (D5).
+/// `doc-viewer`), and pictures when Image is not installed.
 pub const NAVIGATOR: &str = "org.atrium.navigator";
+/// Image, the picture viewer (image-viewer.md): the pictures the system's
+/// image decoder reads (D5).
+pub const IMAGE: &str = "org.atrium.image";
+
+/// The picture types Image opens: what `org.atrium.image-decode` decodes.
+pub const IMAGE_TYPES: &[&str] = &["image/png", "image/jpeg", "image/gif", "image/webp", "image/svg+xml"];
 
 /// The system's default for a type, before the user chooses.
 pub fn system_default(mime: &str) -> Option<&'static str> {
     let t = atrium_types::by_mime(mime)?;
     match (t.mime, t.family) {
-        ("application/pdf" | "image/svg+xml", _) => Some(NAVIGATOR),
+        (m, _) if IMAGE_TYPES.contains(&m) => Some(IMAGE),
+        ("application/pdf", _) => Some(NAVIGATOR),
         (
             "application/vnd.atrium.odiagram"
             | "application/vnd.atrium.ostencil"
@@ -56,6 +62,12 @@ pub fn system_default(mime: &str) -> Option<&'static str> {
         (_, Family::WebPage | Family::Image) => Some(NAVIGATOR),
         (_, Family::Archive | Family::Program | Family::Link | Family::Bundle) => None,
     }
+}
+
+/// The system's second choice when its first is not installed: pictures go
+/// back to the Navigator's document worker.
+fn fallback(system: &str) -> Option<&'static str> {
+    (system == IMAGE).then_some(NAVIGATOR)
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,6 +139,7 @@ pub fn resolve_open_app(
     chosen
         .into_iter()
         .chain(system)
+        .chain(system.and_then(fallback))
         .find(|a| declares(a))
         .map(str::to_string)
 }
@@ -143,10 +156,24 @@ mod tests {
         assert_eq!(system_default("application/vnd.oasis.opendocument.spreadsheet"), Some(SHEETS));
         assert_eq!(system_default("text/csv"), Some(SHEETS));
         assert_eq!(system_default("application/pdf"), Some(NAVIGATOR));
-        assert_eq!(system_default("image/png"), Some(NAVIGATOR));
+        assert_eq!(system_default("image/png"), Some(IMAGE));
+        assert_eq!(system_default("image/svg+xml"), Some(IMAGE));
+        // Types the decoder doesn't read stay with the Navigator.
+        assert_eq!(system_default("image/tiff"), Some(NAVIGATOR));
         assert_eq!(system_default("application/x-executable"), None);
         assert_eq!(system_default("application/zip"), None);
         assert_eq!(system_default("nope/nope"), None);
+    }
+
+    #[test]
+    fn pictures_go_to_image_and_back_to_the_navigator_without_it() {
+        let d = Defaults::default();
+        let both = |a: &str| a == IMAGE || a == NAVIGATOR;
+        assert_eq!(d.app_for("image/jpeg", both).as_deref(), Some(IMAGE));
+        assert_eq!(d.app_for("image/jpeg", |a| a == NAVIGATOR).as_deref(), Some(NAVIGATOR));
+        assert_eq!(d.app_for("image/jpeg", |_| false), None);
+        // The fallback is for pictures only.
+        assert_eq!(d.app_for("audio/flac", |a| a == NAVIGATOR), None);
     }
 
     #[test]
@@ -173,8 +200,8 @@ mod tests {
         for mime in diagram_mimes {
             assert_eq!(system_default(mime), Some(DIAGRAM), "expected DIAGRAM for {mime}");
         }
-        // SVG stays routed to Navigator per opening-files.md D5.
-        assert_eq!(system_default("image/svg+xml"), Some(NAVIGATOR));
+        // SVG is a picture, not a diagram: Image shows it (opening-files.md D5).
+        assert_eq!(system_default("image/svg+xml"), Some(IMAGE));
         // Non-diagram Document types stay routed to Write.
         assert_eq!(
             system_default("application/vnd.openxmlformats-officedocument.wordprocessingml.document"),

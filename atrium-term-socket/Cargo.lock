@@ -12,6 +12,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "arca-pass"
+version = "0.1.0"
+
+[[package]]
 name = "arrayvec"
 version = "0.7.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -54,6 +58,7 @@ name = "atrium-term-socket"
 version = "0.1.0"
 dependencies = [
  "aqueduct",
+ "arca-pass",
  "atrium-open",
  "fresco-client",
  "fresco-protocol",
@@ -61,6 +66,7 @@ dependencies = [
  "portcullis-ipc",
  "postcard",
  "serde",
+ "serde_json",
  "stoa",
  "stoa-proto",
  "stoa-term",
@@ -730,6 +736,7 @@ dependencies = [
 name = "stoa-term"
 version = "0.1.0"
 dependencies = [
+ "arca-pass",
  "unicode-width",
  "vte",
 ]

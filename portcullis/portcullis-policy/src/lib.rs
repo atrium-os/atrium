@@ -24,9 +24,12 @@
 //! network     = "none"
 //! ```
 
+pub mod workspace_ask;
 pub mod links;
 pub mod share;
 pub mod opens;
+pub mod pictures;
+pub mod usage;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -347,6 +350,13 @@ impl Policy {
             && self.background.get(app_id).is_some_and(|g| {
                 g.manifest_hash == hash && g.personas.contains(persona.unwrap_or(PERSONAL))
             })
+    }
+
+    /// Whether the person granted `app_id` the `alarms` capability for the
+    /// installed manifest hashing to `hash` (clock.md §5). A grant for
+    /// another manifest grants nothing.
+    pub fn alarms_granted(&self, app_id: &str, hash: &str) -> bool {
+        self.grants.get(app_id).is_some_and(|g| g.manifest_hash == hash && g.capabilities.alarms == Some(true))
     }
 
     /// The personas `app_id` may run in the background in now: none when
@@ -691,7 +701,11 @@ pub struct CapabilityDelta {
     pub workspace_exec:  bool,
     pub bluetooth_control: bool,
     pub status_item:     bool,
+    pub screen_capture:  bool,
+    pub alarms:          bool,
+    pub alarm_surface:   bool,
     pub printers_configure: bool,
+    pub backups:         bool,
     pub audio_device:    bool,
     pub net_fetch:       bool,
     pub protected_media: bool,
@@ -765,7 +779,11 @@ impl CapabilityDelta {
             && !self.workspace_exec
             && !self.bluetooth_control
             && !self.status_item
+            && !self.screen_capture
+            && !self.alarms
+            && !self.alarm_surface
             && !self.printers_configure
+            && !self.backups
             && !self.audio_device
             && !self.net_fetch
             && !self.protected_media
@@ -833,7 +851,11 @@ impl CapabilityDelta {
         if self.workspace_exec  { out.push("Build and run commands in the workspaces you pick in it".into()); }
         if self.bluetooth_control { out.push("Pair, connect and forget Bluetooth devices".into()); }
         if self.status_item     { out.push("Put an icon with a menu in the bar".into()); }
+        if self.screen_capture  { out.push("Ask for a picture of the screen; you choose what, and press Take each time".into()); }
+        if self.alarms          { out.push("Ring alarms, even in quiet hours".into()); }
+        if self.alarm_surface   { out.push("Show ringing alarms on the lock screen, and stop or snooze them".into()); }
         if self.printers_configure { out.push("Add, share and remove your printers, and see what you printed".into()); }
+        if self.backups { out.push("See your backups, delete their versions and restore them".into()); }
         if self.audio_device    { out.push("Add a sound output and play the system's sound through it".into()); }
         if self.net_fetch       { out.push("Fetch from the internet through the system's fetcher (no direct network access)".into()); }
         if self.protected_media { out.push("Play protected (DRM) media through a separately jailed decryption module".into()); }
@@ -965,7 +987,11 @@ pub fn compute_delta(
     bool_cap!(workspace_exec);
     bool_cap!(bluetooth_control);
     bool_cap!(status_item);
+    bool_cap!(screen_capture);
+    bool_cap!(alarms);
+    bool_cap!(alarm_surface);
     bool_cap!(printers_configure);
+    bool_cap!(backups);
     bool_cap!(audio_device);
     bool_cap!(net_fetch);
     bool_cap!(protected_media);
@@ -1045,6 +1071,20 @@ pub fn compute_delta(
 /// components nobody is present to approve — the Navigator's fetcher, a
 /// headless service. Written by root (`portcullis policy grant --system`).
 pub const SYSTEM_PATH: &str = "/etc/atrium/policy.toml";
+/// Where installed apps live, one directory per app id.
+pub const APPS_DIR: &str = "/var/lib/atrium/apps";
+
+/// Whether the root-owned system policy at `policy` grants `app_id` with
+/// the hash of the manifest installed under `apps`: the proof that the
+/// installer, not a person, put this app there. Any read error is no.
+pub fn installed_by_system(policy: &Path, apps: &Path, app_id: &str) -> bool {
+    if app_id.is_empty() || app_id.contains(['/', '\0']) || app_id.starts_with('.') {
+        return false;
+    }
+    let Ok(text) = fs::read(apps.join(app_id).join("atrium.toml")) else { return false };
+    let Ok(system) = Policy::load_system_required(policy) else { return false };
+    system.grants.get(app_id).is_some_and(|g| g.manifest_hash == hash_manifest(&text))
+}
 
 /// Who authorized a launch — for the audit line, and so a test can tell a
 /// user grant from an installer grant.
@@ -1447,7 +1487,11 @@ run_as = "_navpage"
             workspace_exec: None,
             bluetooth_control: None,
             status_item: None,
+            screen_capture: None,
+            alarms: None,
+            alarm_surface: None,
             printers_configure: None,
+            backups: None,
             audio_device: None,
             net_fetch: None,
             net_fetch_sites: None,
@@ -1552,6 +1596,20 @@ run_as = "_navpage"
         assert_eq!(format_iso(0), "1970-01-01T00:00:00Z");
         /* Spot-check: 1776767400 = 2026-04-21T10:30:00Z */
         assert_eq!(format_iso(1_776_767_400), "2026-04-21T10:30:00Z");
+    }
+
+    #[test]
+    fn alarms_need_the_grant_for_this_manifest() {
+        let mut p = Policy::default();
+        assert!(!p.alarms_granted("org.atrium.clock", "sha256:a"));
+        let mut caps = Capabilities::default();
+        caps.alarms = Some(true);
+        p.grants.insert("org.atrium.clock".into(), Grant { manifest_hash: "sha256:a".into(), granted_at: String::new(), capabilities: caps.clone() });
+        assert!(p.alarms_granted("org.atrium.clock", "sha256:a"));
+        assert!(!p.alarms_granted("org.atrium.clock", "sha256:b"), "another manifest");
+        caps.alarms = None;
+        p.grants.insert("org.atrium.clock".into(), Grant { manifest_hash: "sha256:a".into(), granted_at: String::new(), capabilities: caps });
+        assert!(!p.alarms_granted("org.atrium.clock", "sha256:a"), "not granted");
     }
 
     #[test]

@@ -94,8 +94,11 @@ tessera_format_dev(struct thread *td, const struct tkey_format *f)
 	uint32_t suite;
 	int error, r;
 
-	if ((f->flags & ~TKEY_FORMAT_RECOVERY) != 0)
+	if ((f->flags & ~(TKEY_FORMAT_RECOVERY | TKEY_FORMAT_BACKUP)) != 0)
 		return (EINVAL);
+	if ((f->flags & TKEY_FORMAT_BACKUP) != 0 &&
+	    (f->flags & TKEY_FORMAT_RECOVERY) == 0)
+		return (EINVAL);      /* a backup disk opens by the recovery key */
 	suite = f->suite != 0 ? f->suite : TESSERA_SUITE_XAES_256_GCM;
 	if (tessera_crypt_backend() == NULL)
 		return (EOPNOTSUPP);
@@ -140,6 +143,8 @@ tessera_format_dev(struct thread *td, const struct tkey_format *f)
 	o.journal_sectors = f->journal_sectors;
 	memcpy(o.volume_uuid, f->uuid, 16);
 	o.hash_alg = f->hash_alg;
+	if ((f->flags & TKEY_FORMAT_BACKUP) != 0)
+		o.features = TESSERA_FEATURE_BACKUP;
 	memset(&io, 0, sizeof(io));
 	io.read_block = fmt_read;
 	io.write_block = fmt_write;

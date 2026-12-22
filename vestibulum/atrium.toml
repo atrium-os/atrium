@@ -12,6 +12,9 @@ icon        = "settings"
 
 [capabilities]
 graphics = "fresco"
+# Lock mode draws a ringing alarm (time only) with Stop and Snooze; Praeco
+# knows the lock screen by its uid, and answers it only while locked.
+alarm-surface = true
 network  = "none"
 # Limen roles it embeds. Without this key a platform bundle keeps every role.
 embeds = []

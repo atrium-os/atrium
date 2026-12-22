@@ -29,6 +29,7 @@ legacy-jmap-worker = ["legacy-smime-integration", "dep:mail-proto", "dep:serde",
 arca-store      = { path = "../arca-store" }
 atrium-tpm      = { path = "../atrium-tpm" }
 portcullis-peer = { path = "../../portcullis/portcullis-peer" }
+portcullis-policy = { path = "../../portcullis/portcullis-policy" }
 ed25519-dalek   = { version = "2", default-features = false, features = ["zeroize"] }
 x25519-dalek    = { version = "2", features = ["static_secrets", "zeroize"] }
 zeroize         = "1"
@@ -51,6 +52,7 @@ serde_json = { version = "1", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 
 [dev-dependencies]
+arca-pass = { path = "../arca-pass" }
 mail-proto = { path = "../../mail/mail-proto" }
 serde = "1"
 serde_json = "1"

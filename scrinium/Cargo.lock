@@ -710,6 +710,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
+name = "horreum"
+version = "0.1.0"
+dependencies = [
+ "aqueduct",
+ "atrium-fdpass",
+ "atrium-listen",
+ "atrium-media",
+ "libc",
+ "portcullis-ipc",
+ "portcullis-peer",
+ "portcullis-policy",
+ "serde",
+ "serde_json",
+ "sigillum-proto",
+]
+
+[[package]]
 name = "hyphenation"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1447,12 +1464,14 @@ dependencies = [
  "blake3",
  "fresco-client",
  "fresco-protocol",
+ "horreum",
  "libc",
  "limen",
  "log",
  "officina-pdf",
  "pergola",
  "portcullis-ipc",
+ "portcullis-peer",
  "rustix",
  "serde",
  "serde_json",
@@ -1532,6 +1551,15 @@ name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+
+[[package]]
+name = "sigillum-proto"
+version = "0.1.0"
+dependencies = [
+ "postcard",
+ "serde",
+ "zeroize",
+]
 
 [[package]]
 name = "simd-adler32"
@@ -2081,6 +2109,15 @@ dependencies = [
  "quote",
  "syn 3.0.10",
  "synstructure",
+]
+
+[[package]]
+name = "zeroize"
+version = "1.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
+dependencies = [
+ "serde",
 ]
 
 [[package]]

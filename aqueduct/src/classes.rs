@@ -174,6 +174,14 @@ pub const CLASS_CALENDAR: u8 = 21;
 /// (the `conditor-proto` crate).
 pub const CLASS_INSTALLER: u8 = 22;
 
+/// Contacts store (Album), docs/spec/contacts.md §2: one per persona,
+/// JSON payloads (the `album` crate's wire).
+pub const CLASS_CONTACTS: u8 = 23;
+
+/// Backups (Horreum), docs/spec/backup.md §13.4: horreumd's socket, JSON
+/// payloads (the `horreum` crate's wire).
+pub const CLASS_BACKUP: u8 = 24;
+
 /// Smoke-test / fuzzing service. Not part of the production
 /// surface; used by aqueduct-echo and unit tests.
 pub const CLASS_ECHO:      u8 = 63;
@@ -204,6 +212,8 @@ pub fn class_name(c: u8) -> &'static str {
         CLASS_PRINT      => "print",
         CLASS_CALENDAR   => "calendar",
         CLASS_INSTALLER  => "installer",
+        CLASS_CONTACTS   => "contacts",
+        CLASS_BACKUP     => "backup",
         CLASS_FETCH      => "fetch",
         CLASS_NET        => "net",
         CLASS_TABELLARIUS => "tabellarius",
@@ -250,6 +260,8 @@ mod tests {
             (CLASS_PRINT, "print"),
             (CLASS_CALENDAR, "calendar"),
             (CLASS_INSTALLER, "installer"),
+            (CLASS_CONTACTS, "contacts"),
+            (CLASS_BACKUP, "backup"),
             (CLASS_ECHO, "echo"),
         ];
 
@@ -261,7 +273,7 @@ mod tests {
             assert_eq!(class_name(id), expected);
         }
 
-        assert_eq!(class_name(23), "reserved");
+        assert_eq!(class_name(25), "reserved");
         assert_eq!(class_name(CLASS_VENDOR_BASE), "vendor");
     }
 }

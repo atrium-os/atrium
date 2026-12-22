@@ -127,7 +127,9 @@ pub enum Msg {
     FocusParent { window: u32 },
     /// `OP_WINDOW_FOCUS_EMBED` from the client: its window gives the keys
     /// to the window in its topmost slot (frescod checks it has them).
-    FocusEmbed { window: u32 },
+    /// `at`: from `OP_WINDOW_FOCUS_EMBED_AT`, the slot under that point
+    /// (window pixels) rather than the topmost.
+    FocusEmbed { window: u32, at: Option<[f32; 2]> },
     /// `OP_WINDOW_GUARD` from the client: the rect of its window it guards
     /// (`[x, y, w, h]`, window pixels), or none (navigator-ui.md §6.4).
     Guard { window: u32, rect: Option<[i32; 4]> },
@@ -449,7 +451,7 @@ impl Msg {
             Msg::WindowCreate { window, .. }
             | Msg::WindowDestroy { window }
             | Msg::FocusParent { window }
-            | Msg::FocusEmbed { window }
+            | Msg::FocusEmbed { window, .. }
             | Msg::Guard { window, .. }
             | Msg::WindowTitle { window, .. }
             | Msg::WindowMinSize { window, .. }
@@ -527,7 +529,16 @@ impl Msg {
                 r.put(3, *height);
                 r
             }
-            Msg::FocusEmbed { window } => Rec::new(FOCUS_EMBED, *window),
+            Msg::FocusEmbed { window, at } => {
+                let mut r = Rec::new(FOCUS_EMBED, *window);
+                // Word 4: 1 when a point follows.
+                if let Some([x, y]) = *at {
+                    r.put(2, x.to_bits());
+                    r.put(3, y.to_bits());
+                    r.put(4, 1);
+                }
+                r
+            }
             Msg::Guard { window, rect } => {
                 let mut r = Rec::new(GUARD, *window);
                 // Word 6: 1 when a rect follows.
@@ -940,7 +951,8 @@ impl Msg {
         let (args, titled) = match k {
             WINDOW_CREATE => (6, true),
             WINDOW_TITLE => (0, true),
-            WINDOW_DESTROY | CLOSE | FOCUS_PARENT | FOCUS_EMBED => (0, false),
+            WINDOW_DESTROY | CLOSE | FOCUS_PARENT => (0, false),
+            FOCUS_EMBED => (3, false),
             WINDOW_MIN_SIZE => (2, false),
             GUARD => (5, false),
             FRAME_READY => (5, false),
@@ -1048,7 +1060,14 @@ impl Msg {
                 let side = |v: u32| if v <= MAX_MIN_SIZE_PT { Ok(v) } else { Err(Refused("minimum size out of range")) };
                 Msg::WindowMinSize { window, width: side(r.get(2))?, height: side(r.get(3))? }
             }
-            FOCUS_EMBED => Msg::FocusEmbed { window },
+            FOCUS_EMBED => Msg::FocusEmbed {
+                window,
+                at: match flag(r.get(4))? {
+                    true => Some([finite(r.get(2))?, finite(r.get(3))?]),
+                    false if r.get(2) == 0 && r.get(3) == 0 => None,
+                    false => return Err(Refused("point without its flag")),
+                },
+            },
             GUARD => Msg::Guard {
                 window,
                 rect: match flag(r.get(6))? {

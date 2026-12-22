@@ -339,6 +339,7 @@ pub fn run_bootfb(device_path: &str) -> std::io::Result<()> {
             Some(seq),
         )
         .map_err(io_other)?;
+        crate::capture::serve(&renderer, &comp, dw, dh);
 
         // Remote viewing override: show the viewed screen (or black) instead of desktop.
         let need_bytes = (dw as usize)
