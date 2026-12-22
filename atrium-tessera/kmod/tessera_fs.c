@@ -35964,8 +35964,14 @@ tessera_fs_group_make(struct tessera_mount *tmp_, struct vnode *vp,
 	}
 	if (err == 0) {
 		tessera_fs_mark_dirty(tmp_);
-		printf("tessera_fs: key group %ju %s\n", (uintmax_t)group_id,
-		    key_uuid != NULL ? "adopted" : "made");
+		if (key_uuid != NULL)
+			/* Said in full, so a stray adoption shows. */
+			printf("tessera_fs: key group %ju adopted on volume "
+			    "%16D with key uuid %16D\n", (uintmax_t)group_id,
+			    tmp_->sb.volume_uuid, "", key_uuid, "");
+		else
+			printf("tessera_fs: key group %ju made\n",
+			    (uintmax_t)group_id);
 	}
 	return (err);
 }
@@ -37768,6 +37774,13 @@ static LIST_HEAD(, tessera_bk_session) tessera_bk_sessions =
 static u_int        tessera_bk_nsessions;
 static u_int        tessera_bk_allow;   /* PR_ALLOW bit of allow.tessera_backup */
 
+/* Unjailed root may use the node only when this loader tunable says so
+ * (the VM check sets it); horreumd's jail needs allow.tessera_backup. */
+static int tessera_bk_host = 0;
+SYSCTL_INT(_kern_tessera, OID_AUTO, backup_host, CTLFLAG_RDTUN,
+    &tessera_bk_host, 0,
+    "Let unjailed root use /dev/tessera_backup (tests only)");
+
 /* B1-L2: a session's hold ends after an hour, or 5 minutes unused. */
 #define TESSERA_BK_LIFETIME  (3600 * SBT_1S)
 #define TESSERA_BK_IDLE      (300 * SBT_1S)
@@ -37778,6 +37791,8 @@ tessera_bk_permitted(struct ucred *cred)
 	if (jailed(cred))
 		return (tessera_bk_allow != 0 &&
 		    prison_allow(cred, tessera_bk_allow) ? 0 : EPERM);
+	if (!tessera_bk_host)
+		return (EPERM);
 	return (priv_check_cred(cred, PRIV_VFS_ADMIN));
 }
 
@@ -37867,6 +37882,9 @@ tessera_backup_init(void)
 	make_dev_args_init(&a);
 	a.mda_flags = MAKEDEV_WAITOK | MAKEDEV_CHECKNAME;
 	a.mda_devsw = &tessera_bk_cdevsw;
+	/* 0600 on the host; horreumd's jail's devfs ruleset gives the node
+	 * group _horreum, mode 0660, so horreumd runs as its own uid
+	 * (K1-M1). */
 	a.mda_uid = UID_ROOT;
 	a.mda_gid = GID_WHEEL;
 	a.mda_mode = 0600;

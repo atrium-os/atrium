@@ -471,3 +471,14 @@ another jail; GC with two versions as 12.4.
   four operations answer EOPNOTSUPP until steps 2 and 3. `sealsend.c` is in
   the kmod's sources. Checked here against upstream FreeBSD headers
   (`clang -fsyntax-only`, arm64); not yet built with make.py or loaded.
+- Step 1 review (no High) taken in: unjailed root may use the node only
+  with the loader tunable `kern.tessera.backup_host=1` (the VM check sets
+  it); the node is root:wheel 0600 on the host and horreumd's jail's devfs
+  ruleset gives it group `_horreum`, mode 0660, so horreumd runs as its own
+  uid (K1-M1, B2 with jaild; the VM check opens it as `_horreum` and fails
+  as another uid in that jail); an adoption logs the volume and key uuids
+  in full. Owed with step 2 (K1-L1): an expired session's holds are released
+  from a callout and at the next open and GC, not only at its next call.
+  The press stays Vestibulum's to check (a spent token bound to the disk
+  uuid); the kernel's binding is that the GK must be in the keyring under
+  the backup volume's uuid, which only arcad loads after unlock.
