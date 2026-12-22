@@ -167,3 +167,46 @@ ring, arm, check from the old seen_until, expect nothing.
 **K2-L2.** Reload is a stat poll on wake, up to 60 s. A CLI alarm for
 "in 30 s" still rings within LATE, but it can be a minute late. That's
 acceptable until EVFILT_VNODE; note it in §12.
+
+## K2 recheck and K3 rules (`1c2ed4bce`, praeco/src/alarms.rs)
+
+K2-M1, M2 and L1 are fixed, each with a mutant-failing test. All praeco
+suites pass (14+1+4+3+19).
+
+**K3-M1. Praeco's window is narrower than Clock's.** Clock rings a due
+up to `LATE` (5 min) late. Praeco refuses anything more than `NEAR`
+(2 min) from its clock. After a resume or a restart, an alarm 2–5 min
+late is a `Ring` to Clock and `NotNow` to Praeco, so it is silent. Make
+`NEAR` at least `LATE` (one shared constant), and have Clock treat any
+refusal as missed: a visible post, never nothing.
+
+**K3-M2. Snoozes use up the hourly cap.** Each snooze comes back as a
+new post that counts toward `PER_HOUR = 6`. Take a person with three
+alarms ten minutes apart who presses 5-min snooze a few times. The 7th
+ring in the hour is `TooOften`: the person asked to be woken, and they
+aren't. Let Praeco own the snooze. On Snooze it re-queues the same
+`Pending` at `now + secs`, and that doesn't count as a new admit (bound
+it to, say, 12 snoozes per alarm). Then `PER_HOUR` only limits fresh
+alarms, and 6 there is fine.
+
+**K3-M3. One poster can hold the alarm queue.** One alarm sounds at a
+time, for all posters, each for up to `RING_FOR` (10 min). An app with
+`alarms` can post 6 an hour, and 6 × 10 min fills the hour, so
+another poster's alarm (Clock's, or another persona's) waits behind
+them and is late or missed. Serve the queue in turns by poster. When an
+alarm from another poster is waiting, the sounding one gives way after
+about 60 s and stays as a silent card. Each waiting alarm gets its own
+card, which the person can Stop, so one nuisance can't hide the alarm
+behind it. Add a test: poster A has 4 pending, B posts, and B sounds
+within 60 s.
+
+**K3-L1.** The `(poster, id, due)` key doesn't make "one ring each" true,
+because the poster chooses both id and due (any ms within the window).
+The real limits are `PER_HOUR` and `PENDING`. Say that in the module
+doc, so nobody relies on `Again` as a limit.
+
+**K3-L2.** For the wiring: `Poster` must come from the launch registry
+and the peer's credentials, never from the post. `POST_MAX` is checked
+before decoding, and an answer goes only to the connection that posted
+(same owner, app and persona) as the doc says. A test where another
+connection of the same app tries to answer would be worth having.
