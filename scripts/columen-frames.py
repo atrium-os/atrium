@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The stack of Columen's kernel image (hardware layer design §5b, H3-1).
 
-Usage: python3 scripts/columen-frames.py KERNEL [--planted frame|cycle|move|pointer]
+Usage: python3 scripts/columen-frames.py KERNEL [--planted frame|cycle|move|pointer|gap]
 
 A core's stack for calls and traps is 16 KiB with an unmapped page below, the
 stacks of its own that some faults are taken on are 8 KiB, and the boot runs on
@@ -160,6 +160,9 @@ ffffffff8ff00015:\tret
     # A call through a pointer on the way from an entry (added to what was
     # read of the image itself, not as text).
     "pointer": "",
+    # A jump that arrives between the load of a constant into a register
+    # and the call through that register (built from the image, not text).
+    "gap": "",
     # A frame whose size is not in the instruction.
     "move": """
 ffffffff8ff00000 <planted_move>:
@@ -174,9 +177,11 @@ class Unknown(Exception):
 
 
 def parse(text: str):
-    """The functions of a disassembly: name to instructions, and address to name."""
+    """The functions of a disassembly: name to instructions, address to
+    name, and name to the address of each instruction."""
     functions = {}
     starts = {}
+    places = {}
     name = None
     for line in text.splitlines():
         found = re.match(r"^([0-9a-f]+) <(.*)>:$", line)
@@ -185,12 +190,14 @@ def parse(text: str):
             if name in functions:
                 name = f"{name}@{found.group(1)}"
             functions[name] = []
+            places[name] = []
             starts[int(found.group(1), 16)] = name
             continue
         found = re.match(r"^\s*([0-9a-f]+):\t(.*)$", line)
         if found and name is not None:
             functions[name].append(found.group(2).strip())
-    return functions, starts
+            places[name].append(int(found.group(1), 16))
+    return functions, starts, places
 
 
 def frame_of(name: str, instructions: list) -> int:
@@ -277,9 +284,39 @@ def whole(register: str) -> str:
     return "r" + found.group(1) if found else register
 
 
-def calls_of(functions: dict, starts: dict, words: dict):
+def arrivals(instructions: list, at: list, words: dict) -> set:
+    """The places inside a function that a jump of it can arrive at: the
+    ones its jumps name, and for a jump through a table every word of the
+    image from the table's start on that is a place of the function (which
+    can only be too many)."""
+    if not at:
+        return set()
+    first, last = at[0], at[-1]
+    found = set()
+    for text in instructions:
+        named = re.match(r"^j\w+\s+([0-9a-f]+) <", text)
+        if named:
+            found.add(int(named.group(1), 16))
+            continue
+        table = re.match(r"^jmp\s+\*(-?)0x([0-9a-f]+)\(,%\w+,8\)$", text)
+        if table:
+            entry = int(table.group(2), 16)
+            entry = (1 << 64) - entry if table.group(1) else entry
+            while first <= words.get(entry, 0) <= last:
+                found.add(words[entry])
+                entry += 8
+    return found
+
+
+def calls_of(functions: dict, starts: dict, words: dict, places: dict):
     """Whom each function calls or jumps to, and how often through a pointer
-    that is no constant of the image."""
+    that is no constant of the image.
+
+    A constant of the image is a read-only word of it that is a function's
+    address, called where it is, or loaded into a register and called from
+    there in the same run of instructions: nothing writes the register in
+    between and no jump of the function arrives in between, so there is no
+    other way to the call than past the load."""
     direct = {name: set() for name in functions}
     pointers = {name: 0 for name in functions}
     for name, instructions in functions.items():
@@ -287,7 +324,10 @@ def calls_of(functions: dict, starts: dict, words: dict):
         # of it that is a function's address, and not written since, going
         # down the function as it is laid out.
         held = {}
-        for text in instructions:
+        arrive = arrivals(instructions, places[name], words)
+        for text, place in zip(instructions, places[name]):
+            if place in arrive:
+                held.clear()
             loaded = re.match(r"^mov\s+-?0x[0-9a-f]+\(%rip\),%(r\w+)\s+# ([0-9a-f]+) <", text)
             if loaded:
                 target = starts.get(words.get(int(loaded.group(2), 16)))
@@ -427,13 +467,41 @@ def main() -> int:
     if planted is not None:
         text += PLANTED[planted]
     try:
-        functions, starts = parse(text)
+        functions, starts, places = parse(text)
         # A disassembly that could not be read must not pass as "no large frame".
         if len(functions) < 50:
             raise Unknown(f"only {len(functions)} functions read")
         frames = {name: frame_of(name, instructions) for name, instructions in functions.items()}
         words = constants(sys.argv[1])
-        direct, pointers = calls_of(functions, starts, words)
+        if planted == "gap":
+            # A constant loaded into a register and called from it, with a
+            # jump of the function arriving between the two, on the way
+            # from an entry.
+            word = min(at for at, value in words.items() if value in starts)
+            functions["planted_gap"] = [
+                "je     ffffffff8ff00009 <planted_gap+0x9>",
+                f"mov    0x0(%rip),%r15        # {word:x} <planted>",
+                "call   *%r15",
+                "ret",
+            ]
+            places["planted_gap"] = [0xffffffff8ff00000 + n for n in (0, 2, 9, 12)]
+            starts[0xffffffff8ff00000] = "planted_gap"
+            frames["planted_gap"] = 0
+        direct, pointers = calls_of(functions, starts, words, places)
+        if planted == "gap":
+            if pointers["planted_gap"] != 1:
+                raise Unknown("the planted jump into a gap was not seen")
+            pointers["planted_gap"] = 0
+            functions["planted_gap"][0] = "nop"
+            again, _ = calls_of(
+                {"planted_gap": functions["planted_gap"]}, starts, words, places
+            )
+            if not again["planted_gap"]:
+                raise Unknown("the planted constant in a register was not followed")
+            pointers["planted_gap"] = 1
+            for name in functions:
+                if re.search(PROGRAM, name):
+                    direct[name].add("planted_gap")
         kept = {starts[word] for word in words.values() if word in starts}
         for instructions in functions.values():
             for line in instructions:

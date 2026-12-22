@@ -1703,7 +1703,12 @@ image and not assumed. It is now.
 - **The check** (`scripts/columen-frames.py`): a function that `columen_trap`
   reaches and that calls through a pointer which is no constant of the image
   fails the build (planted fault `pointer`). A constant loaded into a
-  register and called there (`memcpy` is called so) is followed.
+  register and called from it (`memcpy` is called so) is followed only
+  within one run of instructions: no write of the register and no place a
+  jump of the function arrives at lies between the load and the call, jump
+  tables read from the image (planted fault `gap`: a jump into the gap
+  fails the build, and the same lines without the jump are followed). The
+  constant is a word of a read-only segment that is a function's address.
 - **Each entry against its own stack.** What the kernel does for a program
   is one function of the image, `from_program`, since such an entry is
   always on the call stack. The check reports, and allows half the stack

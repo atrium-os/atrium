@@ -3228,7 +3228,9 @@ Review of 2de36fe (no High). Asked for and built:
   from an entry.** `uart::Log` writes text and numbers without `core::fmt`;
   the trap path and everything the image does for a program use it; the
   stack check fails the build if a function `columen_trap` reaches calls
-  through a pointer that is no constant of the image (planted and refused),
+  through a pointer that is no constant of the image (planted and refused;
+  a constant in a register counts only with no jump arriving between its
+  load and the call, the reviewer's condition, planted and refused too),
   and counts each entry against its own stack with half of it allowed: 5368
   of 16384 from a program, 1024 of 8192 on each of the four stacks of a
   core's own, 6392 with a fault of the kernel's own inside. As built: design
