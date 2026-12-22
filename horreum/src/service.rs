@@ -183,8 +183,13 @@ pub fn disk_name(u: &[u8; 16]) -> String {
 pub const EINTEGRITY: i32 = 97;
 
 /// An errno in words, for the status and the log.
+/// What a kernel call answers when horreumd has no backup device (not an
+/// errno, so it can't be mistaken for one the kernel gave).
+pub const NO_DEVICE: i32 = -1;
+
 pub fn words(e: i32) -> String {
     match e {
+        NO_DEVICE => "the backup device is unavailable (see horreumd's log)".into(),
         libc::EACCES => "the persona is locked".into(),
         libc::ENOSPC => "the backup disk is full".into(),
         libc::EPERM => "this disk does not back up this persona".into(),

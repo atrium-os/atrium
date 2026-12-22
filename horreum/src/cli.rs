@@ -115,7 +115,12 @@ pub fn render_status(disks: &[DiskStatus]) -> String {
     }
     let mut out = String::new();
     for d in disks {
-        let _ = writeln!(out, "Disk {}: {} free of {}", d.disk, size(d.free), size(d.bytes));
+        if d.bytes == 0 {
+            // Known from the first copy's listing on.
+            let _ = writeln!(out, "Disk {}", d.disk);
+        } else {
+            let _ = writeln!(out, "Disk {}: {} free of {}", d.disk, size(d.free), size(d.bytes));
+        }
         if d.personas.is_empty() {
             let _ = writeln!(out, "  Backs up none of your personas.");
         }

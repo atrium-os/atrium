@@ -1132,3 +1132,24 @@ crate's tests build on Linux:
 - 40 horreum tests. 8 more planted faults were tried and all were caught
   after one test was sharpened (a reply header past the bound must be
   refused without waiting for the body).
+
+**The VM check** is `scripts/horreum-vm-check.sh` (16 checks). It boots
+the kernel and module the way `backup-vm-check.sh` does, and runs horreumd
+unjailed as root against `horreum/examples/horreum-stand-in.rs`. The
+stand-in plays portcullisd (BackupSources), dispensatord (the real media
+server code with one backup disk) and Sigillum (logs each purpose and
+answers from a file). Its registry names Curia, Scrinium and a Personal
+app, and its system policy makes the first two system-installed.
+
+The check covers:
+- the copies horreumd makes on its own
+- `backup status`, `list` and `now`
+- refusals by caller
+- delete and restore both waiting on the sheet
+- a restore through Scrinium's CAP_FSTAT descriptor, with the sheet naming
+  the new folder
+
+The jail itself (the manifest, ruleset 37, `allow.tessera_backup`) is
+checked when horreumd ships in the image. It has not been run yet. A
+Linux smoke run of the daemon against the stand-ins, with no kernel, got
+the expected answers for STATUS, NOW and the refusals.

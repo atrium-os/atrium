@@ -291,7 +291,7 @@ fn connection(s: &Shared, mut conn: UnixStream, uid: u32) {
     let paths = &s.paths;
     let installed = |app: &str| portcullis_policy::installed_by_system(&paths.policy, &paths.apps, app);
     let who = caller::classify(&reg, uid, Some(&seat.person), Some(seat.login_uid), &installed);
-    // STATUS and NOW need no device; the rest say ENODEV without it.
+    // STATUS and NOW need no device; the rest say so without it.
     let mut dev = kernel::open().unwrap_or_else(|_| kernel::missing());
     let mut sheet = Sheet { path: &paths.sigillum };
     let reply = daemon::answer(&s.svc, &mut dev, &mut sheet, &seat, &who, req, fd, now_ns(), &|| s.wake());
@@ -354,7 +354,7 @@ mod kernel {
 
     impl Dev {
         fn dev(&self) -> Result<&dev::Device, i32> {
-            self.0.as_ref().ok_or(libc::ENODEV)
+            self.0.as_ref().ok_or(horreum::service::NO_DEVICE)
         }
     }
 
@@ -415,19 +415,19 @@ mod kernel {
 
     impl Kernel for Dev {
         fn copy(&mut self, _: [u8; 16], _: u64, _: [u8; 16]) -> Result<dev::Copy, i32> {
-            Err(libc::ENODEV)
+            Err(horreum::service::NO_DEVICE)
         }
         fn list(&mut self, _: [u8; 16], _: u64, _: u64) -> Result<dev::Listed, i32> {
-            Err(libc::ENODEV)
+            Err(horreum::service::NO_DEVICE)
         }
         fn retire(&mut self, _: [u8; 16], _: u64, _: u64, _: u64) -> Result<(), i32> {
-            Err(libc::ENODEV)
+            Err(horreum::service::NO_DEVICE)
         }
     }
 
     impl Device for Dev {
         fn restore(&mut self, _: [u8; 16], _: u64, _: u64, _: u64, _: OwnedFd) -> Result<u64, i32> {
-            Err(libc::ENODEV)
+            Err(horreum::service::NO_DEVICE)
         }
     }
 }
