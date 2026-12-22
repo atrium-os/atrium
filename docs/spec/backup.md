@@ -491,3 +491,15 @@ another jail; GC with two versions as 12.4.
   walk as live inodes. A version of a locked group, one whose set or chunk
   won't open, and one holding a record of a domain outside its group keep
   the whole group's packs; a damaged list or name aborts the pass.
+- Step 2a review (G-M1..M3, no High) taken in: a version's set and chunks
+  are fetched only from its own group's packs (`tessera_fs_fetch_group_blob`,
+  which answers ENOENT for a pack of any other group or of the volume key),
+  and its records are walked in that group, not in the group their quota
+  domain names on the backup volume (that id is the origin's). Leaf-trust
+  and the erased-group shortcut are off for version records. A set or chunk
+  the group's packs don't hold aborts the pass; records of more than one
+  quota domain keep the group whole. Owed with the copy: HAVE and the
+  already-held check of the pack add go through the GC barrier
+  (`tessera_fs_gc_note_hash`), so a blob dead at the GC snapshot is never
+  answered held during a pass (G-M3); and a group erase removes that
+  group's VERSION roots in the same commit.

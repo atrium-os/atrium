@@ -21576,11 +21576,21 @@ tessera_fs_sealed_pack_fetch_cached(struct tessera_mount *tmp_,
 	return (0);
 }
 
+/*
+ * tessera_fs_sealed_pack_find_ex: want_group TESSERA_FETCH_ANY_GROUP takes the
+ * blob from whichever key the pack's front opens under; any other value
+ * answers ENOENT for a pack of another group (or of the volume key, 0), so a
+ * caller that must know a blob is its group's can't be handed another's.
+ * raw 1 hands back the sealed unit (nonce, ciphertext, tag) unopened, for a
+ * copy to a volume holding the same group key (backup.md §12.3); the front
+ * still opened under the group's key, which is what places the id there.
+ */
+#define	TESSERA_FETCH_ANY_GROUP	UINT64_MAX
 static int
-tessera_fs_sealed_pack_find(struct tessera_mount *tmp_,
+tessera_fs_sealed_pack_find_ex(struct tessera_mount *tmp_,
     const tessera_registry_entry_t *re, const uint8_t front_tag[16],
     const tessera_hash_t id, uint8_t *dst, uint64_t dst_cap,
-    uint8_t **out_buf, uint32_t *out_len)
+    uint8_t **out_buf, uint32_t *out_len, uint64_t want_group, int raw)
 {
 	tessera_pack_extent_t ext = { re->start_sector, re->length_sectors };
 	tessera_pack_geom_t geom;
@@ -21596,6 +21606,10 @@ tessera_fs_sealed_pack_find(struct tessera_mount *tmp_,
 	    &fbytes, &geom, &why);
 	if (rc != 0)
 		goto out;
+	if (want_group != TESSERA_FETCH_ANY_GROUP && rk.group != want_group) {
+		rc = ENOENT;
+		goto out;
+	}
 	rc = tessera_pack_index_find(front + geom.index_off,
 	    (size_t)(geom.bloom_off - geom.index_off), &geom, id, &desc_off,
 	    &dsize);
@@ -21606,6 +21620,26 @@ tessera_fs_sealed_pack_find(struct tessera_mount *tmp_,
 	if (rc != TESSERA_OK || dsize < TESSERA_SEAL_OVERHEAD) {
 		rc = EINTEGRITY;
 		why = "index";
+		goto out;
+	}
+	if (raw) {
+		if (dsize > TESSERA_SEAL_OVERHEAD + TESSERA_SS_MAX_PLAIN) {
+			rc = EINTEGRITY;
+			why = "unit size";
+			goto out;
+		}
+		unit = malloc(dsize, M_TESSERA, M_WAITOK);
+		if (tessera_fs_pack_read_range(tmp_, &ext, 1,
+		    re->length_sectors,
+		    desc_off + sizeof(tessera_blob_descriptor_t), dsize,
+		    unit) != 0) {
+			rc = EIO;
+			goto out;
+		}
+		*out_buf = unit;
+		*out_len = dsize;
+		unit = NULL;
+		rc = 0;
 		goto out;
 	}
 	if (dst != NULL && (uint64_t)dsize <= dst_cap) {
@@ -21666,6 +21700,16 @@ out:
 	if (pt != NULL)
 		zfree(pt, M_TESSERA);
 	return (rc);
+}
+
+static int
+tessera_fs_sealed_pack_find(struct tessera_mount *tmp_,
+    const tessera_registry_entry_t *re, const uint8_t front_tag[16],
+    const tessera_hash_t id, uint8_t *dst, uint64_t dst_cap,
+    uint8_t **out_buf, uint32_t *out_len)
+{
+	return (tessera_fs_sealed_pack_find_ex(tmp_, re, front_tag, id, dst,
+	    dst_cap, out_buf, out_len, TESSERA_FETCH_ANY_GROUP, 0));
 }
 
 /* One registry entry's pack, by pack id (overlay first, then the tree). */
@@ -21923,6 +21967,154 @@ retry_reloc:
 	    atomic_load_acq_64(&tmp_->pack_reloc_gen) != reloc_gen0 &&
 	    ++reloc_retries <= 4)
 		goto retry_reloc;
+	return (rc == ENOENT && bad != 0 ? bad : rc);
+}
+
+/* One pack by id, for tessera_fs_fetch_group_blob. */
+static int
+tessera_fs_group_blob_from(struct tessera_mount *tmp_, const uint8_t pid[16],
+    uint64_t group, const tessera_hash_t id, int raw, uint8_t **out_buf,
+    uint32_t *out_len)
+{
+	uint8_t val[TESSERA_REGISTRY_ENTRY_SIZE_SEALED];
+	tessera_registry_entry_t re;
+
+	if (tessera_fs_registry_get(tmp_, pid, val) != TESSERA_OK ||
+	    tessera_decode_registry_entry(val, &re) != TESSERA_OK ||
+	    (re.flags & TESSERA_REGISTRY_FLAG_KEY_GROUP) == 0)
+		return (ENOENT);
+	return (tessera_fs_sealed_pack_find_ex(tmp_, &re,
+	    val + TESSERA_REGISTRY_ENTRY_SIZE, id, NULL, 0, out_buf, out_len,
+	    group, raw));
+}
+
+/*
+ * A blob of one key group only (backup.md §12.4): the overlay or the blob
+ * index names its pack, else the overlay's packs and every key-group pack of
+ * the registry (reg, or the live tree when NULL) are searched. A pack of any
+ * other group, or of the volume key, answers ENOENT, never its bytes, so a
+ * caller learns the blob is group's or gets nothing. No cache is used: the
+ * caches don't record a blob's group. raw as for
+ * tessera_fs_sealed_pack_find_ex. A pack that refuses is skipped and its
+ * error returned only if no pack of the group holds the id.
+ */
+static int
+tessera_fs_fetch_group_blob(struct tessera_mount *tmp_, tessera_btree_t *reg,
+    uint64_t group, const tessera_hash_t id, int raw, uint8_t **out_buf,
+    uint32_t *out_len)
+{
+	uint8_t key[16], val[TESSERA_REGISTRY_ENTRY_SIZE_SEALED], pid[16];
+	tessera_registry_entry_t re;
+	tessera_btree_cursor_t *c;
+	uint8_t *pids = NULL;
+	uint32_t npids = 0;
+	int r, have = 0, bad = 0, rc = ENOENT;
+
+	*out_buf = NULL;
+	*out_len = 0;
+	if (group == 0 || group == TESSERA_FETCH_ANY_GROUP)
+		return (EINVAL);
+	if (tmp_->pack_registry_tree == NULL)
+		return (EIO);
+	if (tmp_->flush_mtx_init) {
+		uint32_t b = ((uint32_t)id[0] | ((uint32_t)id[1] << 8)) & 63u;
+		struct tessera_blob_ov *e;
+
+		mtx_lock(&tmp_->flush_mtx);
+		LIST_FOREACH(e, &tmp_->blob_ov[b], link)
+			if (memcmp(e->hash, id, 32) == 0) {
+				memcpy(pid, e->pack_id, 16);
+				have = 1;
+				break;
+			}
+		mtx_unlock(&tmp_->flush_mtx);
+	}
+	if (!have && tmp_->blob_index_tree != NULL &&
+	    tessera_btree_get(tmp_->blob_index_tree, id, pid) == TESSERA_OK)
+		have = 1;
+	if (have) {
+		r = tessera_fs_group_blob_from(tmp_, pid, group, id, raw,
+		    out_buf, out_len);
+		if (r == 0)
+			return (0);
+		if (r != ENOENT)
+			bad = r;
+	}
+	if (tmp_->flush_mtx_init) {
+		struct tessera_reg_ov *e;
+		uint32_t cap;
+
+		mtx_lock(&tmp_->flush_mtx);
+		cap = tmp_->reg_ov_count;
+		mtx_unlock(&tmp_->flush_mtx);
+		if (cap > 0) {
+			pids = malloc((size_t)cap * 16, M_TESSERA, M_WAITOK);
+			mtx_lock(&tmp_->flush_mtx);
+			for (uint32_t b = 0; b < 64 && npids < cap; b++)
+				LIST_FOREACH(e, &tmp_->reg_ov[b], link) {
+					if (npids >= cap)
+						break;
+					memcpy(pids + (size_t)npids * 16,
+					    e->pack_id, 16);
+					npids++;
+				}
+			mtx_unlock(&tmp_->flush_mtx);
+		}
+	}
+	for (uint32_t i = 0; i < npids; i++) {
+		r = tessera_fs_group_blob_from(tmp_, pids + (size_t)i * 16,
+		    group, id, raw, out_buf, out_len);
+		if (r == 0) {
+			free(pids, M_TESSERA);
+			return (0);
+		}
+		if (r != ENOENT && bad == 0)
+			bad = r;
+	}
+	free(pids, M_TESSERA);
+	if (reg == NULL) {
+		while ((atomic_load_acq_64(&tmp_->gc_apply_gen) & 1) != 0) {
+			mtx_lock(&tmp_->flush_mtx);
+			while ((tmp_->gc_apply_gen & 1) != 0)
+				(void)msleep(__DEVOLATILE(void *,
+				    &tmp_->gc_apply_gen), &tmp_->flush_mtx,
+				    PRIBIO, "tessgca", hz);
+			mtx_unlock(&tmp_->flush_mtx);
+		}
+		reg = tmp_->pack_registry_tree;
+	}
+	c = tessera_btree_seek_first(reg);
+	if (c == NULL)
+		return (EIO);
+	for (;;) {
+		r = tessera_btree_cursor_get(c, key, val);
+		if (r == TESSERA_ENOENT)
+			break;
+		if (r != TESSERA_OK ||
+		    tessera_decode_registry_entry(val, &re) != TESSERA_OK) {
+			rc = EIO;
+			break;
+		}
+		if ((re.flags & TESSERA_REGISTRY_FLAG_KEY_GROUP) != 0) {
+			r = tessera_fs_sealed_pack_find_ex(tmp_, &re,
+			    val + TESSERA_REGISTRY_ENTRY_SIZE, id, NULL, 0,
+			    out_buf, out_len, group, raw);
+			if (r == 0) {
+				rc = 0;
+				break;
+			}
+			if (r != ENOENT && bad == 0)
+				bad = r;
+		}
+		r = tessera_btree_cursor_next(c);
+		if (r == TESSERA_ENOENT)
+			break;
+		if (r != TESSERA_OK) {
+			rc = EIO;
+			break;
+		}
+	}
+	tessera_btree_cursor_free(c);
 	return (rc == ENOENT && bad != 0 ? bad : rc);
 }
 
@@ -23616,14 +23808,22 @@ tessera_fs_gc_data_zone_ex(struct tessera_mount *tmp_,
 		}                                                         \
 		memcpy(gc_walk_stack[_sp++], (_child), TESSERA_HASH_SIZE); \
 } while (0)
-#define _GC_WALK_RECORD(_ino) do {                                       \
+/* _GC_WALK_RECORD_AS(record, group, version): version 0 walks a record of
+ * this volume, in the group its quota domain names. version 1 walks a
+ * backup version's record (backup.md §12.4) in the version's own group:
+ * its quota domain is the origin's and means nothing here, and its leaf
+ * flag is another machine's claim, so it is not trusted. The caller has
+ * already checked that group is unlocked and not skipped. */
+#define _GC_WALK_RECORD(_ino) _GC_WALK_RECORD_AS(_ino, 0, 0)
+#define _GC_WALK_RECORD_AS(_ino, _vgroup, _vers) do {                    \
 		uint32_t _sp = 0;                                        \
 		int _gw = 1;                                              \
-		uint64_t _wg = tessera_fs_gc_record_group(tmp_, &(_ino),  \
-		    gc_groups, &_gw);                                     \
+		uint64_t _wg = (_vers) ? (_vgroup) :                      \
+		    tessera_fs_gc_record_group(tmp_, &(_ino), gc_groups,  \
+		    &_gw);                                                \
 		if (!_gw) break;                                          \
 		if (!tessera_hash_is_null(_ino.manifest_hash)) {          \
-			if (tessera_gc_walk_trust_leaf &&                 \
+			if (tessera_gc_walk_trust_leaf && !(_vers) &&     \
 			    (_ino.flags & TESSERA_INODE_FLAG_MFT_LEAF)) { \
 				/* Leaf: live, and nothing beneath it to  \
 				 * walk. Push without fetching. */        \
@@ -23691,7 +23891,7 @@ tessera_fs_gc_data_zone_ex(struct tessera_mount *tmp_,
 			 * group: its domain is gone and its packs     \
 			 * don't open (no group record). They are dead \
 			 * by their preludes; don't veto the pass. */  \
-			if (_frc != 0 && (_frc == EACCES ||               \
+			if (_frc != 0 && !(_vers) && (_frc == EACCES ||   \
 			    _frc == EINTEGRITY) &&                        \
 			    (_ino).quota_domain != 0 &&                   \
 			    tessera_quota_find(tmp_,                      \
@@ -24183,12 +24383,22 @@ snap_next:
 	/*
 	 * Backup versions (backup.md §12.4): GC roots in inode 1's list
 	 * (tessera-fs.md §15). A VERSION root's INODE_SET, its chunks and the
-	 * closure of every record in them are live. A version whose group's
-	 * key isn't loaded, or whose set won't open, keeps its whole group
-	 * (all its packs, as for any locked group), and so does a version
-	 * holding a record of a domain outside its group: a record whose
-	 * blobs can't be told live must never let them be freed. Any other
+	 * closure of every record in them are live. The version belongs to
+	 * the group its name gives: the set and its chunks are fetched from
+	 * that group's packs only, and every record is walked in that group
+	 * (its quota domain is the origin's and names nothing here). A set or
+	 * chunk no pack of the group holds (lost, or in another group's pack)
+	 * aborts the pass, since some group's live set is then unknown. A
+	 * version whose group's key isn't loaded, whose set or chunks won't
+	 * open, or whose records don't all carry one quota domain, keeps its
+	 * whole group (all its packs, as for any locked group). Any other
 	 * failure aborts the pass (reclaim nothing).
+	 *
+	 * The pinned set and the chunks are pushed without a manifest walk.
+	 * That leaves the #134 duplicate skip sound: a later manifest walk
+	 * that meets one of these hashes skips bytes that are an INODE_SET or
+	 * an inode chunk (same hash, same bytes), which parse as no manifest
+	 * and have no children to walk.
 	 */
 	gc_phase = "versions";
 	if (!gc_walk_abort && scan_inode_tree != NULL) {
@@ -24246,9 +24456,15 @@ snap_next:
 				tessera_inode_set_entry_t *_se = NULL;
 				uint32_t _sn = 0;
 				uint64_t _sgen, _sroot;
-				int _src = tessera_fs_fetch_blob_ex(tmp_,
-				    scan_reg_tree, _gr.pinned_hash, NULL, 0, &_sb,
+				uint64_t _vd = 0;
+				int _vdset = 0;
+				int _src = tessera_fs_fetch_group_blob(tmp_,
+				    scan_reg_tree, _vg, _gr.pinned_hash, 0, &_sb,
 				    &_sl);
+				if (_src == ENOENT) {
+					_GC_ABORT("versions-set-group", ENOENT);
+					break;
+				}
 				if (_src == 0 && _sl >= TESSERA_INODE_SET_HDR) {
 					uint32_t _cap = (_sl - TESSERA_INODE_SET_HDR) /
 					    TESSERA_INODE_SET_ENTRY;
@@ -24268,9 +24484,14 @@ snap_next:
 					uint8_t *_cb = NULL;
 					uint32_t _cl = 0, _k = 0;
 					_GC_PUSH_HASH(_se[_ci].chunk);
-					_src = tessera_fs_fetch_blob_ex(tmp_,
-					    scan_reg_tree, _se[_ci].chunk, NULL, 0,
+					_src = tessera_fs_fetch_group_blob(tmp_,
+					    scan_reg_tree, _vg, _se[_ci].chunk, 0,
 					    &_cb, &_cl);
+					if (_src == ENOENT) {
+						_GC_ABORT("versions-chunk-group",
+						    ENOENT);
+						break;
+					}
 					if (_src == 0 && tessera_inode_chunk_decode(_cb,
 					    _cl, _se[_ci].range, _vr,
 					    TESSERA_INODE_CHUNK_MAX, &_k) != TESSERA_OK)
@@ -24281,16 +24502,15 @@ snap_next:
 					}
 					for (uint32_t _j = 0; _src == 0 && _j < _k &&
 					    !gc_walk_abort; _j++) {
-						uint64_t _d = _vr[_j].quota_domain != 0 ?
-						    _vr[_j].quota_domain :
-						    tmp_->quota_default_domain;
-						if (tessera_fs_domain_group(tmp_, _d) !=
-						    _vg) {
+						if (!_vdset) {
+							_vd = _vr[_j].quota_domain;
+							_vdset = 1;
+						} else if (_vr[_j].quota_domain != _vd) {
 							_src = EINTEGRITY;
 							break;
 						}
 						gc_cur_inode = _vr[_j].inode_no;
-						_GC_WALK_RECORD(_vr[_j]);
+						_GC_WALK_RECORD_AS(_vr[_j], _vg, 1);
 					}
 				}
 				if (_se != NULL)
@@ -24545,6 +24765,7 @@ snap_next:
 
 #undef _GC_WALK_INODE_TREE
 #undef _GC_WALK_RECORD
+#undef _GC_WALK_RECORD_AS
 #undef _GC_QUEUE_MANIFEST
 #undef _GC_PUSH_HASH
 #undef _GC_ABORT
