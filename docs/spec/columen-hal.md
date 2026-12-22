@@ -2746,6 +2746,11 @@ C-H-3); C-H4-10 and C-H4-1, with the test thread on a second core.
   the translator in the cloud never showed two cores writing at once
   (C-H4-20). Since then a line is written with the line's turn
   (`Stopping::speak`), lock or no lock.
+  **fcf0212** (the line's turn; `committed-fcf0212/`): 3 processors under KVM
+  five times, 16 twice, Vaahana twice: 25 of 25 program lines whole in every
+  run, no line that begins with anything but the kernel's or the program's
+  mark (the same check finds the three mixed lines of 8151f84), the lock held
+  0.11 to 0.15 ms at most.
 - **Numbers.** 592 tests; smoke 110 checks; unsafe lines: the first program 12
   (one names the type of the counting code's address). Planted faults: 13 on
   the host, 12 found; the one not found (a note taken for a thread whose
