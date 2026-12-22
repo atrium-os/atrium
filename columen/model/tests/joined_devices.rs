@@ -211,13 +211,16 @@ fn a_detach_that_leaves_a_device_leaves_the_domains_translations() {
 fn a_device_or_a_domain_that_goes_is_waited_for_like_a_detach() {
     let mut m = J::new(world(), JoinRules::SPEC);
     let (domain, first) = (id(&m, DOMAIN), id(&m, FIRST));
+    // The device object goes at once; what the IOMMU remembers is
+    // of its group.
+    let group = m.caps().group_of(first).unwrap();
     assert_eq!(m.step(TOUCH), Ok(JoinOutcome::Loaded));
     assert_eq!(call(&mut m, 0, delete(FIRST)), JoinOutcome::Waiting);
-    assert_eq!(m.device_remembers(first), Some(domain));
+    assert_eq!(m.group_remembers(group), Some(domain));
     assert_eq!(m.caps().devices_of(domain), Some(0));
     m.check().unwrap();
     assert_eq!(m.step(JoinStep::IommuServe), Ok(JoinOutcome::Stepped));
-    assert_eq!(m.device_remembers(first), None);
+    assert_eq!(m.group_remembers(group), None);
     m.check().unwrap();
 
     let mut m = J::new(world(), JoinRules::SPEC);

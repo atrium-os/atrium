@@ -323,6 +323,10 @@ impl columen_hal::extended::Extended for Core {
     }
 }
 
+// The machine's ports wait for a line's turn as long as the hardware
+// layer says and no longer: only a host test may raise the bound.
+const _: () = assert!(<Io as Ports>::TURN_LOOKS == 1 << 24);
+
 impl Ports for Io {
     fn read(&mut self, port: u16) -> u8 {
         let byte: u8;

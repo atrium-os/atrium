@@ -499,6 +499,14 @@ mod tests {
         turn.spoke(5);
     }
 
+    /// Ports that say nothing of their own wait for a turn as long
+    /// as a machine's do.
+    #[test]
+    fn ports_wait_for_a_turn_as_long_as_a_machine_unless_they_say_otherwise() {
+        assert_eq!(<Fake as Ports>::TURN_LOOKS, 1 << 24);
+        assert_eq!(TURN_LOOKS, 1 << 24);
+    }
+
     /// Four cores that write lines at once: every line comes out
     /// whole.
     #[test]

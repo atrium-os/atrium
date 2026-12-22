@@ -2250,6 +2250,22 @@ impl World {
                 }
             }
             cored.seen.entry_kept += kept;
+            // What the IOMMU remembers of each group, with or
+            // without its Device object, is the same domain in the
+            // model and in the machine (review finding C-H5-12).
+            for (group, entry) in cored.hw.entries.iter().enumerate() {
+                let model = cored.joined.group_remembers(group as u16).map(|d| {
+                    self.headers
+                        .get(&d.0)
+                        .map(|h| h.at().raw())
+                        .unwrap_or_else(|| panic!("group {group} remembered behind {d:?}"))
+                });
+                assert_eq!(
+                    model,
+                    entry.map(|e| e.0),
+                    "what the IOMMU remembers of group {group}"
+                );
+            }
         }
         for (slot, _, m) in self.mappings() {
             if m.uncached {
@@ -10465,6 +10481,32 @@ fn a_domain_deleted_after_its_device_left_stays_until_the_iommu_has_answered() {
     for id in [domain_obj, top_obj] {
         assert!(w.model.obj_view(id).unwrap().kind.is_none());
     }
+}
+
+/// Whoever issues a device keeps the capability it was issued and
+/// hands a copy to the driver: the copy is taken back by a revoke, and
+/// the device from its domain by deleting what was kept, with no
+/// capability to the driver's domain (review finding C-H5-13).
+#[test]
+fn a_device_handed_to_a_driver_is_taken_back_by_whoever_issued_it() {
+    let (mut w, _, third, fourth) = dma_world();
+    let (domain, device) = (slot(third, 2), slot(third, 6));
+    let control = S::iommu_control_slot();
+    let (kept, handed) = (slot(fourth, 6), device);
+    assert_eq!(w.apply(&Op::Detach(domain, device)), Ok(true));
+    assert_eq!(w.apply(&Op::Delete(device, 10)), Ok(true));
+    assert_eq!(w.apply(&Op::IssueDevice(control, 0, kept)), Ok(true));
+    assert_eq!(w.apply(&Op::Copy(kept, handed, Rights::ALL)), Ok(true));
+    assert_eq!(w.apply(&Op::Attach(domain, handed)), Ok(true));
+    let v = object(&w, kept);
+    // The copy goes; the device stands where the driver put it.
+    assert_eq!(w.apply(&Op::Revoke(kept, 10)), Ok(true));
+    assert!(w.model.slot_view(handed).unwrap().cap.is_none());
+    assert_eq!(w.model.attached_to(v), Some(object(&w, domain)));
+    // What was kept goes, and with it the attachment.
+    assert_eq!(w.apply(&Op::Delete(kept, 10)), Ok(true));
+    assert_eq!(w.model.devices_of(object(&w, domain)), Some(0));
+    assert_eq!(w.apply(&Op::IssueDevice(control, 0, kept)), Ok(true));
 }
 
 /// With one core and no record kept, the same calls change the same

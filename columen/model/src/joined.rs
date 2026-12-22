@@ -752,8 +752,11 @@ impl<const O: usize, const K: usize> Record<O, K> {
         self.tables.get(usize::from(table.0)).copied().flatten() == Some(born)
     }
 
-    fn names_device(&self, device: usize) -> bool {
-        self.devices.get(device).copied() == Some(true)
+    fn names_group(&self, group: usize) -> bool {
+        u32::try_from(group)
+            .ok()
+            .and_then(|g| self.groups.checked_shr(g))
+            .is_some_and(|bits| bits & 1 == 1)
     }
 
     /// Whether this record is the one that tells of the translation's
@@ -976,8 +979,14 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
     /// checkers.
     #[must_use]
     pub fn device_remembers(&self, device: ObjId) -> Option<ObjId> {
+        self.group_remembers(self.caps.group_of(device)?)
+    }
+
+    /// The domain the IOMMU remembers for a group of devices, whether
+    /// or not the group has a `Device` object now.
+    pub fn group_remembers(&self, group: u16) -> Option<ObjId> {
         self.iodev
-            .get(usize::from(device.0))
+            .get(usize::from(group))
             .copied()
             .flatten()
             .map(|(domain, _)| domain)
@@ -1528,10 +1537,16 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 // remembers this domain for, attached or not, gets
                 // through as well.
                 let domain = (t.space, t.space_born);
-                let attached = self.caps.objs.iter().zip(self.iodev.iter_mut());
-                for (o, remembered) in attached {
-                    if o.kind == Some(Kind::Device) && o.attached == Some(domain) {
-                        *remembered = Some(domain);
+                for id in 0..O {
+                    let id = ObjId(u16::try_from(id).map_err(|_| JoinError::Internal)?);
+                    let Some(group) = self.caps.group_of(id) else {
+                        continue;
+                    };
+                    if self.caps.obj(id).is_ok_and(|o| o.attached == Some(domain)) {
+                        *self
+                            .iodev
+                            .get_mut(usize::from(group))
+                            .ok_or(JoinError::Internal)? = Some(domain);
                     }
                 }
                 if !self.iodev.iter().flatten().any(|d| *d == domain) {
@@ -1719,14 +1734,14 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             // The entry of each device named, and of every device the
             // IOMMU remembered a domain for that the record names
             // because it is gone.
-            for (device, remembered) in self.iodev.iter_mut().enumerate() {
+            for (group, remembered) in self.iodev.iter_mut().enumerate() {
                 let gone = remembered.is_some_and(|(domain, born)| {
                     record.names_space(domain, born)
                         && !self.caps.objs.get(usize::from(domain.0)).is_some_and(|o| {
                             o.kind == Some(Kind::DmaDomain) && o.born == born && o.caps != 0
                         })
                 });
-                if record.names_device(device) || gone {
+                if record.names_group(group) || gone {
                     *remembered = None;
                 }
             }
@@ -1930,10 +1945,11 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         // then it may let the group through to where the last device
         // was attached (review finding C-H5-10).
         if let KernelCall::IssueDevice { control, group, .. } = call {
-            let told =
-                self.records.iter().flatten().any(|r| {
-                    r.iommu && r.groups.checked_shr(u32::from(group)).unwrap_or(0) & 1 == 1
-                });
+            let told = self
+                .records
+                .iter()
+                .flatten()
+                .any(|r| r.iommu && r.names_group(usize::from(group)));
             if told && self.caps.may_issue(control, group).is_ok() {
                 return Ok(JoinOutcome::Busy);
             }
@@ -2612,18 +2628,24 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             let mut records = self.records.iter().flatten();
             records.any(|r| r.iommu && r.names_space(domain, born))
         };
-        for (id, remembered) in self.iodev.iter().enumerate() {
+        for (group, remembered) in self.iodev.iter().enumerate() {
             let Some((domain, born)) = *remembered else {
                 continue;
             };
-            let attached = self.caps.objs.get(id).is_some_and(|o| {
-                o.kind == Some(Kind::Device) && o.attached == Some((domain, born))
+            let attached = (0..O).any(|id| {
+                u16::try_from(id).is_ok_and(|id| {
+                    self.caps.group_of(ObjId(id)).map(usize::from) == Some(group)
+                        && self
+                            .caps
+                            .obj(ObjId(id))
+                            .is_ok_and(|o| o.attached == Some((domain, born)))
+                })
             });
             let named = self
                 .records
                 .iter()
                 .flatten()
-                .any(|r| r.iommu && r.names_device(id));
+                .any(|r| r.iommu && r.names_group(group));
             if !attached && !named && !waited_for(domain, born) {
                 return Err(JoinBroken::StaleDevice);
             }

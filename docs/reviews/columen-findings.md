@@ -3650,11 +3650,28 @@ Review of 2de36fe (no High). Asked for and built:
     change, since a top table is always the top level and a domain's
     entry always allows reading and writing (what a device may write
     is in the tables).
-  - **C-H5-12 (Low, mine, open):** the model keeps what the IOMMU
-    remembers by Device object, the machine by group. An object
-    number given to another group's device while the old record is
-    unanswered loses the old group's memory in the model; the lockstep
-    mock keeps it by group and would disagree. Not met in any run.
+  - **C-H5-12 (Low, mine, closed):** the model kept what the IOMMU
+    remembers by Device object, the machine by group. The review
+    asked for the two views to be compared after every lockstep step;
+    the comparison failed at once in
+    `a_group_is_issued_again_only_when_the_iommu_has_answered` (an
+    object number given to another group's device took the old
+    group's memory with it). The model now keeps it by group, as the
+    machine does, and the comparison stays.
+  - **C-H5-13 (Low, by the review, closed as a rule):** a Device
+    capability is the root of its own derivation tree, so nothing
+    revoked above it takes it back. Whoever issues a device keeps the
+    capability it was issued and hands the driver a copy: a revoke of
+    what was kept takes the copy, and deleting what was kept takes
+    the device from the driver's domain, with no capability to that
+    domain. Kernel spec §3.2 (Device) says so; lockstep case
+    `a_device_handed_to_a_driver_is_taken_back_by_whoever_issued_it`.
+    The kernel does not refuse a move of the original: the root task
+    is the only issuer and the rule is its own to keep.
+  - The serial writer's bound on a line's wait for its turn
+    (`Ports::TURN_LOOKS`) is raised only in the hal's test module; the
+    machine's ports are pinned to 2^24 by a constant assertion in the
+    arch crate and the default by a hal test.
 - **C-H5-1 (Low, mine, open):** `pci::groups` takes a bus that no
   bridge leads to for a root bus (it cannot tell several host
   bridges from a bridge whose bus numbers are broken without the
