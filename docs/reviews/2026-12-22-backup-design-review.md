@@ -345,3 +345,21 @@ and since it reveals nothing beyond the source's own ordering, it leaks
 nothing. Every directory manifest is opened twice (once per pass), and
 each directory is bounded by `max_nodes` separately. That's fine for B0.
 In the kmod, cap total opens across both passes too.
+
+## Restore rewrite (`f20d40a5e`)
+
+VR-L1 to L3 are fixed. I ran the core suite here: 50 passed. I checked
+the points that could hurt and found nothing new:
+- Ranks skip both dropped and unreached inodes, so the highest number
+  is `first_free + count - 1`, inside the range `restore_check` proves.
+- `vr_child` refuses a kept child whose number comes out as 0.
+- `restore_check` bounds `ino_limit` by `UINT32_MAX` and keeps `root_to`
+  out of the range.
+- Symlinks are re-read and checked against their real target.
+- Entries naming a dropped device go with it, which leaves the parent's
+  link count right, since only directories add to it.
+
+The two surviving mutants are redundant checks, which is fine. Keep the
+B-tree key-order mutant as a known survivor in the test's comment, so it
+isn't mistaken for missing coverage later. No new findings. B1 design
+note next.
