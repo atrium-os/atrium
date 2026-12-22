@@ -144,6 +144,17 @@ still embeds the Navigator's `doc-viewer`; that is unchanged.
   `~/atrium-vm/evidence/apps-display-2026-12-23-run4/`. `IMAGE_IS_DEFAULT`
   stays false until the second half (opening from Files through
   portcullisd and the jailed decoder) passes.
+- The second half is `scripts/vm-image-open-check.sh` (written, not yet
+  run): on the cloud amd64 VM after `vm-automount-check.sh`, the real
+  Scrinium in its jail opens seven pictures from a stick (a 12 MP JPEG, PNG,
+  GIF, WebP, SVG, a 16 px PNG, a broken PNG) with portcullisd built with the
+  `image-default` feature (`opens::IMAGE_IS_DEFAULT` on for that build
+  only); forum-wm tiles Files and Image so both take presses. It checks
+  Image starts without the Open with sheet in its own jail and uid, each
+  picture lands (its colour on screen), every decode runs as `_imagedec`,
+  actual size shows the 256 px grid, the broken PNG leaves Image running,
+  and frescod refused nothing. When it passes, `IMAGE_IS_DEFAULT` becomes
+  `true` for every build.
 - No Fabrica recipe yet (`recipes/org.atrium.image/`): it pins a commit, so
   it follows the push.
 
