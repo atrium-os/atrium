@@ -1188,3 +1188,73 @@ Tests: 41 horreum (new: NOW re-asks after an adoption; read-only only is
 refused), atrium-media 14 (Settings may choose and list, and does
 nothing else), portcullis-toml/-policy/-jail. Planted faults on the NOW
 filter and the re-ask were caught.
+
+### 14.2 Settings: the Backup page (built)
+
+`curia/src/backup.rs`, a page after Printers (icon `HARD_DRIVES`, palette
+"Backup — Backup Disks, Personas & Versions"). Asked again every 10 s
+while it shows and after each change; one change at a time.
+
+- One card per attached backup disk: its partition name, free space (or
+  "known after the first copy"), and "an older copy, kept for restore"
+  for a read-only one.
+- In it, each persona horreumd lists: backed up here (with the next copy
+  and the last failure), not backed up here, or still being checked.
+  - **Back up here…** (writable disks only, a persona the disk said it
+    doesn't back up): dispensatord `BACKUP_ADOPT` by the disk's `part`,
+    with Arca's persona name (`personal` for Personal). arcad has the
+    person confirm on Sigillum's sheet. Then NOW, so the first copy
+    starts at once.
+  - **Stop…** asks again in place ("its versions stay on the disk,
+    sealed"), then `BACKUP_STOP`, confirmed on the sheet the same way.
+  - Each folder with its newest version and **Versions**: the list, newest
+    first, each with **Delete…** (horreumd RETIRE, confirmed on the
+    sheet). The newest has none: retention keeps it. A line points to
+    Files for restoring.
+- **Back Up Now**, the page's one accent button: NOW for each persona a
+  writable disk backs up.
+- Everything horreumd or dispensatord says is shown through
+  `horreum::cli::visible`; an answer of the wrong kind is a failure, not
+  a success.
+
+Tests: 5 model tests (adopt only where it can, by the disk's part; Stop
+asks twice; Back Up Now only for writable disks; versions of one folder,
+late answers dropped, delete only a listed version), and Curia's chrome
+test renders the page populated (≤ 1 accent button, header, glyphs, op
+budget). Planted faults caught: adopt on a read-only disk, a late
+versions answer, NOW for a read-only disk, a second accent button.
+
+### 14.3 Files: Restore from backup (built)
+
+`scrinium/src/restore.rs` and a sheet in `view.rs`, opened from the
+toolbar's More menu or the palette ("Restore from Backup…") in a writable
+folder of the person's or a persona's own places.
+
+- The place decides the persona: `home:*` is Personal, `persona:NAME:*`
+  is NAME. Sticks, shares and Workspaces take no restore, so a version is
+  only ever restored into its own persona's key group.
+- The sheet lists that persona's folders that have a version on any
+  attached backup disk (at most 8), then the chosen folder's versions
+  (newest first, newest picked), then **Restore…**, its one accent
+  button, which runs once until answered. Escape and Cancel don't close
+  it while a restore runs.
+- The app makes a new empty folder "NAME (restored)" in the open folder
+  (`fs::create_new_folder`, the next free name; at most 58 bytes so a
+  " (NN)" still fits the sheet's 64), opens it `O_DIRECTORY|O_NOFOLLOW`,
+  and sends RESTORE with `into` = the name it got, through
+  `horreum::cli::restore`. That cuts the descriptor to CAP_FSTAT before
+  it goes (and fails off FreeBSD) and waits at most 4 h for the answer.
+  horreumd shows the sheet. A failed restore removes the folder if it is
+  still empty.
+- `SCRINIUM_HORREUM_SOCK` overrides the socket for a development run.
+
+Tests: 3 model tests and a view test (only the place's persona is
+listed; one press restores the newest once; one accent button; the sheet
+stays while it runs). Planted faults caught: Workspaces as Personal,
+another persona's folders listed, a second press while busy, a second
+accent button. The stick check in `restore_persona` is a second guard
+(stick ids never start with `home:` or `persona:`), so no test can fail on
+it alone.
+
+Not yet: the VM check covering Settings' and Files' calls (the stand-in
+already names both in its registry), and consoles mounting the socket.

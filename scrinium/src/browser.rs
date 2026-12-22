@@ -294,6 +294,9 @@ pub struct Browser {
     /// A stick sheet's button: the app asks dispensatord and answers
     /// [`Browser::media_done`].
     pub want_media: Option<MediaAsk>,
+    /// "Restore from backup", while it is open (backup.md §14.3): the app
+    /// carries out its wants.
+    pub restore: Option<crate::restore::Restore>,
 }
 
 /// The quick look pane.
@@ -490,6 +493,7 @@ impl Browser {
             want_look_print: None,
             persona: "personal".into(),
             stick_sheet: None,
+            restore: None,
             want_media: None,
         }
     }
@@ -1171,6 +1175,33 @@ impl Browser {
     pub fn open_connect(&mut self) {
         if self.picker().is_none() && self.connect.is_none() {
             self.connect = Some(crate::connect::Form::default());
+        }
+    }
+
+    /// The persona whose versions may be restored into the open folder,
+    /// if it takes any: a writable folder of the person's or a persona's.
+    pub fn restore_persona(&self) -> Option<horreum::wire::Persona> {
+        let p = self.place().filter(|p| !p.read_only && !p.stick && self.unreadable.is_none())?;
+        self.dir()?;
+        crate::restore::persona_of(&p.id)
+    }
+
+    pub fn open_restore(&mut self) {
+        if self.picker().is_some() || self.restore.is_some() {
+            return;
+        }
+        let (Some(persona), Some(dir)) = (self.restore_persona(), self.dir()) else { return };
+        let here = self.path.last().cloned().or_else(|| self.place().map(|p| p.label.clone())).unwrap_or_default();
+        self.restore = Some(crate::restore::Restore::new(persona, dir, here));
+    }
+
+    pub fn close_restore(&mut self) {
+        let done = self.restore.as_ref().is_some_and(|r| r.done.is_some());
+        if !self.restore.as_ref().is_some_and(|r| r.busy) {
+            self.restore = None;
+            if done {
+                self.reload();
+            }
         }
     }
 

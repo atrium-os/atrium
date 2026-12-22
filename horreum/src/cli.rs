@@ -89,11 +89,11 @@ pub fn visible(s: &str) -> String {
         .collect()
 }
 
-fn persona_words(p: &Persona) -> String {
+pub fn persona_words(p: &Persona) -> String {
     p.as_deref().map(visible).unwrap_or_else(|| "Personal".into())
 }
 
-fn size(b: u64) -> String {
+pub fn size(b: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut v = b as f64;
     let mut u = 0;
@@ -178,6 +178,11 @@ pub fn render_versions(vs: &[wire::Version]) -> String {
 pub fn exchange(conn: &mut UnixStream, req: &Request) -> Result<Reply, String> {
     let frame = wire::encode(req, wire::REQUEST_FLAGS, wire::MAX_REQUEST)?;
     conn.write_all(&frame).map_err(|e| e.to_string())?;
+    reply(conn)
+}
+
+/// The reply on `conn`, refused by its header past the bound.
+fn reply(conn: &mut UnixStream) -> Result<Reply, String> {
     let mut head = [0u8; envelope::HEADER_LEN];
     conn.read_exact(&mut head).map_err(|e| e.to_string())?;
     let len = wire::header(&head, wire::REPLY_FLAGS, wire::MAX_REPLY)?;
@@ -193,6 +198,49 @@ pub fn call(path: &Path, req: &Request) -> Result<Reply, String> {
     let t = Some(Duration::from_secs(30));
     c.set_read_timeout(t).and_then(|()| c.set_write_timeout(t)).map_err(|e: io::Error| e.to_string())?;
     exchange(&mut c, req)
+}
+
+/// How long a restore may take, the person's confirmation on the sheet
+/// included: horreumd answers when the kernel's restore ended.
+pub const RESTORE_WAIT: Duration = Duration::from_secs(4 * 3600);
+
+/// RESTORE into `dir`, a new empty folder Files just made: the descriptor
+/// is cut down to CAP_FSTAT before it goes (horreumd and the kernel need
+/// nothing more, B1-M3, RS-L3), and is gone from this process after.
+pub fn restore(path: &Path, req: &Request, dir: std::fs::File) -> Result<Reply, String> {
+    use std::os::fd::AsRawFd;
+    if !wire::takes_descriptor(req) {
+        return Err("only a restore carries a folder".into());
+    }
+    limit_to_fstat(&dir)?;
+    let mut c = UnixStream::connect(path).map_err(|e| format!("Backup isn't running here ({e})"))?;
+    c.set_write_timeout(Some(Duration::from_secs(30))).and_then(|()| c.set_read_timeout(Some(RESTORE_WAIT))).map_err(|e| e.to_string())?;
+    let frame = wire::encode(req, wire::REQUEST_FLAGS, wire::MAX_REQUEST)?;
+    atrium_fdpass::send(c.as_raw_fd(), &frame, &[dir.as_raw_fd()]).map_err(|e| e.to_string())?;
+    drop(dir);
+    reply(&mut c)
+}
+
+/// Cut `d` down to CAP_FSTAT (FreeBSD Capsicum). Elsewhere it fails: a
+/// restore descriptor must never go with more.
+#[cfg(target_os = "freebsd")]
+pub fn limit_to_fstat(d: &impl std::os::fd::AsRawFd) -> Result<(), String> {
+    use libc::{__cap_rights_init, cap_rights_limit, cap_rights_t, CAP_FSTAT, CAP_RIGHTS_VERSION};
+    // SAFETY: `r` is zeroed stack memory, initialised with a 0-terminated
+    // list, and applied to a live descriptor.
+    unsafe {
+        let mut r: cap_rights_t = std::mem::zeroed();
+        __cap_rights_init(CAP_RIGHTS_VERSION, &mut r, CAP_FSTAT, 0u64);
+        if cap_rights_limit(d.as_raw_fd(), &r) != 0 {
+            return Err(format!("cap_rights_limit: {}", io::Error::last_os_error()));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "freebsd"))]
+pub fn limit_to_fstat(_: &impl std::os::fd::AsRawFd) -> Result<(), String> {
+    Err("Capsicum is FreeBSD's".into())
 }
 
 /// The command, start to end: what to print, or the error to print.

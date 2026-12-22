@@ -239,7 +239,7 @@ fn ask(a: &[String]) -> Result<(), String> {
         _ => return Err("as UID status|now|retire D F G|restore D F G PATH INTO".into()),
     };
     if let Some(d) = &dir {
-        limit_to_fstat(d)?;
+        horreum::cli::limit_to_fstat(d)?;
     }
     // SAFETY: setgid/setuid take plain numbers; a failure is checked.
     if unsafe { libc::setgid(uid) } != 0 || unsafe { libc::setuid(uid) } != 0 {
@@ -259,24 +259,4 @@ fn ask(a: &[String]) -> Result<(), String> {
     let reply: Reply = wire::decode(&frame, wire::REPLY_FLAGS, wire::MAX_REPLY)?;
     println!("REPLY {reply:?}");
     Ok(())
-}
-
-#[cfg(target_os = "freebsd")]
-fn limit_to_fstat(d: &fs::File) -> Result<(), String> {
-    use libc::{__cap_rights_init, cap_rights_limit, cap_rights_t, CAP_FSTAT, CAP_RIGHTS_VERSION};
-    // SAFETY: `r` is zeroed stack memory, initialised with a 0-terminated
-    // list, and applied to a live descriptor.
-    unsafe {
-        let mut r: cap_rights_t = std::mem::zeroed();
-        __cap_rights_init(CAP_RIGHTS_VERSION, &mut r, CAP_FSTAT, 0u64);
-        if cap_rights_limit(d.as_raw_fd(), &r) != 0 {
-            return Err(format!("cap_rights_limit: {}", io::Error::last_os_error()));
-        }
-    }
-    Ok(())
-}
-
-#[cfg(not(target_os = "freebsd"))]
-fn limit_to_fstat(_: &fs::File) -> Result<(), String> {
-    Err("Capsicum is FreeBSD's".into())
 }

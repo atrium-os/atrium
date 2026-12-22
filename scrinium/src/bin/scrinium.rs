@@ -809,6 +809,55 @@ enum Job {
     /// A share's "connect at login", as dispensatord answered.
     /// `true`: the user asked to change it (a failure is shown).
     AtLogin(String, Result<bool, String>, bool),
+    /// horreumd's answer to "Restore from backup".
+    Restore(scrinium::restore::Got),
+}
+
+/// One of the restore sheet's asks of horreumd, off the window's thread
+/// (a restore waits for the person on Sigillum's sheet, then the kernel).
+fn restore_job(w: scrinium::restore::Want) -> scrinium::restore::Got {
+    use horreum::wire::{Reply, Request};
+    use scrinium::restore::{Got, Want};
+    let sock = std::path::PathBuf::from(env("SCRINIUM_HORREUM_SOCK", horreum::cli::SOCKET));
+    let unexpected = |r: &Reply| format!("an answer Backup didn't expect: {:?}", std::mem::discriminant(r));
+    match w {
+        Want::Status => Got::Status(match horreum::cli::call(&sock, &Request::Status) {
+            Ok(Reply::Status(v)) => Ok(v),
+            Ok(Reply::Refused(m) | Reply::Failed(m)) => Err(horreum::cli::visible(&m)),
+            Ok(r) => Err(unexpected(&r)),
+            Err(e) => Err(e),
+        }),
+        Want::List { disk, persona, folder } => {
+            let r = match horreum::cli::call(&sock, &Request::List { disk: disk.clone(), persona, folder }) {
+                Ok(Reply::Versions(v)) => Ok(v),
+                Ok(Reply::Refused(m) | Reply::Failed(m)) => Err(horreum::cli::visible(&m)),
+                Ok(r) => Err(unexpected(&r)),
+                Err(e) => Err(e),
+            };
+            Got::Versions(disk, folder, r)
+        }
+        Want::Restore { disk, persona, folder, generation, name, dir } => {
+            let (f, made) = match scrinium::fs::create_new_folder(&dir, &name) {
+                Ok(v) => v,
+                Err(e) => return Got::Restored(Err(format!("Files couldn't make the new folder: {}", scrinium::browser::err_text(&e)))),
+            };
+            let req = Request::Restore { disk, persona, folder, generation, into: made.clone() };
+            let r = match horreum::cli::restore(&sock, &req, f) {
+                Ok(Reply::Restored { inodes }) => {
+                    eprintln!("scrinium: restore: {inodes} items into {made}");
+                    return Got::Restored(Ok(format!("Restored into “{made}”.")));
+                }
+                Ok(Reply::Refused(m) | Reply::Failed(m)) => horreum::cli::visible(&m),
+                Ok(r) => unexpected(&r),
+                Err(e) => e,
+            };
+            eprintln!("scrinium: restore: failed: {r}");
+            // The folder was made for this restore: it goes if nothing is
+            // in it (a failed restore leaves nothing behind it).
+            let _ = std::fs::remove_dir(dir.join(&made));
+            Got::Restored(Err(r))
+        }
+    }
 }
 
 /// How often a share's free space is asked again: also how a share that
@@ -1284,6 +1333,16 @@ impl Network {
                 let _ = tx.send(Job::Media(r.map_err(|(_, m)| m)));
             });
         }
+        // "Restore from backup": horreumd, off this thread.
+        if let Some(r) = &mut b.restore {
+            for w in r.take_wants() {
+                changed = true;
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(Job::Restore(restore_job(w)));
+                });
+            }
+        }
         // A file being opened: each step off this thread.
         if let Some(step) = b.want_open.take() {
             use scrinium::browser::OpenStep;
@@ -1403,6 +1462,11 @@ impl Network {
                         }
                     } else if b.notice.as_ref().is_some_and(|n| n.text == "Preparing the text to print…") {
                         b.notice = None;
+                    }
+                }
+                Job::Restore(g) => {
+                    if let Some(r) = &mut b.restore {
+                        r.apply(g);
                     }
                 }
                 Job::Media(r) => {

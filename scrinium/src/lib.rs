@@ -28,3 +28,4 @@ pub mod workbook;
 pub mod bookmarks;
 
 mod transfer;
+pub mod restore;

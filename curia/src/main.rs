@@ -635,6 +635,9 @@ fn main() {
     let printers = Mutable::with_dirty(curia::printers::PrintersPage::default(), dirty.clone());
     let (prtx, prrx) = channel();
     let mut next_printers = Instant::now();
+    let backup = Mutable::with_dirty(curia::backup::BackupPage::default(), dirty.clone());
+    let (bktx, bkrx) = channel();
+    let mut next_backup = Instant::now();
     let vpn = Mutable::with_dirty(curia::vpn::VpnPage::default(), dirty.clone());
     let (vtx, vrx) = channel();
     let mut next_vpn = Instant::now();
@@ -666,7 +669,7 @@ fn main() {
     let (fde_tx, fde_rx) = channel::<Result<Result<curia::fde::FdeStatus, String>, Result<String, String>>>();
     let mut next_fde = Instant::now();
     let palette = CommandPaletteState::with_dirty(dirty.clone());
-    let view = CuriaView { updates: updates.clone(), updates_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), workspaces: workspaces.clone(), workspace_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), which: which.clone(), page: page.clone(), devs: devs.clone(), dev_scroll, secure_boot: secure_boot.clone(), sb_confirm: Mutable::with_dirty(Default::default(), dirty.clone()), gpu_trial: gpu_trial.clone(), security_keys: security_keys.clone(), sk_name: Mutable::with_dirty(Default::default(), dirty.clone()), fde: fde.clone(), fde_pin: Mutable::with_dirty(pergola::text_edit::TextEdit::new("").secret(true), dirty.clone()), disp: disp.clone(), disp_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), power: power.clone(), power_scroll, sound: sound.clone(), sound_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), game_mode: game_mode.clone(), game_mode_scroll, apps: apps.clone(), apps_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), bt: bt.clone(), bt_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), bt_code: Mutable::with_dirty(Default::default(), dirty.clone()), persona_field: Mutable::with_dirty(Default::default(), dirty.clone()), persona_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), net_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), net_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), cred: cred.clone(), size: size.clone(), printers: printers.clone(), printers_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), printer_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), vpn: vpn.clone(), vpn_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), vpn_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), vpn_cred: vcred.clone(), palette };
+    let view = CuriaView { updates: updates.clone(), updates_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), workspaces: workspaces.clone(), workspace_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), which: which.clone(), page: page.clone(), devs: devs.clone(), dev_scroll, secure_boot: secure_boot.clone(), sb_confirm: Mutable::with_dirty(Default::default(), dirty.clone()), gpu_trial: gpu_trial.clone(), security_keys: security_keys.clone(), sk_name: Mutable::with_dirty(Default::default(), dirty.clone()), fde: fde.clone(), fde_pin: Mutable::with_dirty(pergola::text_edit::TextEdit::new("").secret(true), dirty.clone()), disp: disp.clone(), disp_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), power: power.clone(), power_scroll, sound: sound.clone(), sound_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), game_mode: game_mode.clone(), game_mode_scroll, apps: apps.clone(), apps_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), bt: bt.clone(), bt_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), bt_code: Mutable::with_dirty(Default::default(), dirty.clone()), persona_field: Mutable::with_dirty(Default::default(), dirty.clone()), persona_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), net_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), net_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), cred: cred.clone(), size: size.clone(), printers: printers.clone(), printers_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), printer_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), backup: backup.clone(), backup_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), vpn: vpn.clone(), vpn_scroll: Mutable::with_dirty(Default::default(), dirty.clone()), vpn_fields: std::array::from_fn(|_| Mutable::with_dirty(Default::default(), dirty.clone())), vpn_cred: vcred.clone(), palette };
     let view_keys = view.clone();
     let (ptx, prx) = channel();
     let refreshing = Arc::new(AtomicBool::new(false));
@@ -1163,6 +1166,31 @@ fn main() {
             }
             for w in wants {
                 curia::printers::work(w, names.clone(), prtx.clone());
+            }
+        }
+        // The Backup page: asked again every 10 s while it shows, and
+        // after each change.
+        {
+            let mut bp = backup.get_cloned();
+            let mut bch = false;
+            while let Ok(g) = bkrx.try_recv() {
+                bp.apply(g);
+                bch = true;
+            }
+            if which.get() == curia::view::Which::Backup {
+                if Instant::now() >= next_backup {
+                    next_backup = Instant::now() + Duration::from_secs(10);
+                    bp.refresh();
+                }
+            } else {
+                next_backup = Instant::now();
+            }
+            let wants = bp.take_wants();
+            if bch || !wants.is_empty() {
+                backup.set(bp);
+            }
+            for w in wants {
+                curia::backup::work(w, bktx.clone());
             }
         }
         let workspace_page_now = which.get() == curia::view::Which::WorkspaceCredentials;

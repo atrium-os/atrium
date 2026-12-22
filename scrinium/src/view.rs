@@ -125,6 +125,7 @@ pub enum PaletteCmd {
     ToggleInspector,
     PrintPreview,
     ConnectServer,
+    RestoreFromBackup,
     EjectCurrent,
     FormatStick(usize),
     ForgetStickKey(usize),
@@ -333,6 +334,10 @@ pub fn palette_entries(b: &Browser) -> Vec<PaletteEntry<PaletteCmd>> {
             .shortcut("Ctrl+Alt+I"),
     );
 
+    if b.restore_persona().is_some() {
+        entries.push(PaletteEntry::new("Restore from Backup…", PaletteCmd::RestoreFromBackup).category("File"));
+    }
+
     // Servers & removable devices
     entries.push(
         PaletteEntry::new("Connect to Server…", PaletteCmd::ConnectServer).category("Server"),
@@ -413,6 +418,7 @@ pub fn run_palette_cmd(
             }
         }),
         PaletteCmd::ConnectServer => with(state, Browser::open_connect),
+        PaletteCmd::RestoreFromBackup => with(state, Browser::open_restore),
         PaletteCmd::EjectCurrent => with(state, |b| {
             if let Some(i) = b.at {
                 b.eject(i);
@@ -495,6 +501,7 @@ pub fn take_key_chrome(
         && b.key_changed.is_none()
         && b.open_sheet.is_none()
         && b.stick_sheet.is_none()
+        && b.restore.is_none()
         && b.edit.is_none()
         && b.confirm_delete.is_none();
     if no_modal {
@@ -588,6 +595,12 @@ pub fn on_key(state: &Mutable<Browser>, field: &Mutable<TextEdit>, ev: &Event) -
             return true;
         }
         return false;
+    }
+    if b.restore.is_some() {
+        if *key == Key::Escape {
+            with(state, Browser::close_restore);
+        }
+        return true;
     }
     if b.key_changed.is_some() {
         if *key == Key::Escape {
@@ -971,6 +984,9 @@ impl View for ScriniumView {
                 if b.stick_sheet.is_some() {
                     self.stick_sheet(ctx, &b, w, h);
                 }
+                if b.restore.is_some() {
+                    self.restore_sheet(ctx, &b, w, h);
+                }
                 let entries = palette_entries(&b);
                 let st_pal = self.state.clone();
                 let fld_pal = self.field.clone();
@@ -1235,6 +1251,117 @@ impl ScriniumView {
         let mut x = cx - total / 2.0;
         for (label, look, on) in acts {
             x += button(ctx, x, y + em(52.0), label, look, true, on) + 8.0;
+        }
+    }
+
+    /// "Restore from backup" (backup.md §14.3): the persona's folders on
+    /// the backup disks, then one folder's versions, then Restore. At most
+    /// 1 `accent_fill` CTA.
+    fn restore_sheet(&self, ctx: &mut Ctx, b: &Browser, w: f32, h: f32) {
+        use crate::restore::Restore;
+        let t = ctx.theme;
+        let Some(r) = &b.restore else { return };
+        ctx.key(4400);
+        area(ctx, Rect::new(0.0, 0.0, w, h), 0.0, t.scrim(), t.scrim(), || {});
+        ctx.pop();
+        let pad = 24.0;
+        let (cw, ch) = (560.0_f32.min(w - 16.0), em(420.0).min(h - 16.0));
+        let (x, y) = (((w - cw) / 2.0).max(8.0), ((h - ch) / 2.0).max(8.0));
+        rect(ctx, x - 1.0, y - 1.0, cw + 2.0, ch + 2.0, t.border_strong(), 11.0);
+        rect(ctx, x, y, cw, ch, t.bg_surface(), 10.0);
+        let (lx, inner) = (x + pad, cw - 2.0 * pad);
+        let line = |ctx: &mut Ctx, at: f32, s: &str, c: Color| text(ctx, lx, at, &fit(s, type_size::SM, Weight::Regular, inner), type_size::SM, Weight::Regular, c);
+        let head = match &r.chosen {
+            Some(c) => format!("Versions of “{}”", c.name),
+            None => format!("Restore {}'s folders from backup", r.who()),
+        };
+        text(ctx, lx, y + em(32.0), &fit(&head, type_size::LG, Weight::Semibold, inner), type_size::LG, Weight::Semibold, t.text_primary());
+        line(ctx, y + em(58.0), &format!("Into a new folder in “{}”; nothing here is replaced.", r.here), t.text_secondary());
+        let mut ry = y + em(80.0);
+        let row_h = em(40.0);
+        let busy = r.busy;
+        let rows_end = y + ch - em(96.0);
+        if let Some(m) = &r.done {
+            line(ctx, ry + em(12.0), m, t.text_primary());
+        } else if r.chosen.is_none() {
+            match &r.rows {
+                None => {
+                    line(ctx, ry + em(12.0), "Asking Backup…", t.text_tertiary());
+                }
+                Some(Err(why)) => {
+                    line(ctx, ry + em(12.0), &format!("Backup is not available: {why}"), t.text_secondary());
+                }
+                Some(Ok(rows)) if rows.is_empty() => {
+                    line(ctx, ry + em(12.0), &format!("No backup disk attached has {}'s folders.", r.who()), t.text_secondary());
+                }
+                Some(Ok(rows)) => {
+                    for (i, row) in rows.iter().enumerate() {
+                        if ry + row_h > rows_end {
+                            break;
+                        }
+                        let s = self.state.clone();
+                        ctx.key(4410 + i as u64);
+                        area(ctx, Rect::new(lx - 8.0, ry, inner + 16.0, row_h - 2.0), 6.0, Color::TRANSPARENT, t.state_hover(), move || with(&s, |b| if let Some(r) = &mut b.restore { r.choose(i) }));
+                        icon(ctx, lx, ry + em(10.0), phosphor::FOLDER, 16.0, t.text_secondary());
+                        let tx = lx + 26.0;
+                        text(ctx, tx, ry + em(13.0), &fit(&row.name, type_size::SM, Weight::Medium, inner - 26.0), type_size::SM, Weight::Medium, t.text_primary());
+                        text(ctx, tx, ry + em(29.0), &fit(&Restore::row_line(row), type_size::XS, Weight::Regular, inner - 26.0), type_size::XS, Weight::Regular, t.text_tertiary());
+                        ctx.pop();
+                        ry += row_h;
+                    }
+                }
+            }
+        } else {
+            match &r.versions {
+                None => {
+                    line(ctx, ry + em(12.0), "Asking…", t.text_tertiary());
+                }
+                Some(Err(why)) => {
+                    line(ctx, ry + em(12.0), why, t.danger_fg());
+                }
+                Some(Ok(vs)) => {
+                    for (i, v) in vs.iter().enumerate() {
+                        if ry + row_h > rows_end {
+                            break;
+                        }
+                        let picked = r.version == Some(v.generation);
+                        let s = self.state.clone();
+                        let gen = v.generation;
+                        ctx.key(4430 + i as u64);
+                        area(ctx, Rect::new(lx - 8.0, ry, inner + 16.0, row_h - 4.0), 6.0, if picked { t.accent_bg() } else { Color::TRANSPARENT }, t.state_hover(), move || with(&s, |b| if let Some(r) = &mut b.restore { r.pick(gen) }));
+                        icon(ctx, lx, ry + em(10.0), if picked { phosphor::CHECK_CIRCLE } else { phosphor::CIRCLE }, 16.0, if picked { t.accent_mark() } else { t.text_tertiary() });
+                        let label = if i == 0 { format!("{} (newest)", horreum::daemon::when(v.time_ns)) } else { horreum::daemon::when(v.time_ns) };
+                        text(ctx, lx + 26.0, ry + em(18.0), &label, type_size::SM, Weight::Regular, t.text_primary());
+                        ctx.pop();
+                        ry += row_h;
+                    }
+                }
+            }
+        }
+        if let Some(e) = &r.error {
+            line(ctx, y + ch - em(84.0), e, t.danger_fg());
+        } else if busy {
+            line(ctx, y + ch - em(84.0), "Restoring… confirm on the sheet that shows.", t.text_tertiary());
+        }
+        let by = y + ch - em(32.0) - pad;
+        let mut right = x + cw - pad;
+        let mut btn = |ctx: &mut Ctx, label: &str, look: Look, enabled: bool, on: Box<dyn Fn()>| {
+            right -= button_w(label);
+            button(ctx, right, by, label, look, enabled, on);
+            right -= 8.0;
+        };
+        let s = self.state.clone();
+        let close: Box<dyn Fn()> = Box::new(move || with(&s, Browser::close_restore));
+        if r.done.is_some() {
+            btn(ctx, "Done", Look::Primary, true, close);
+        } else if r.chosen.is_some() {
+            let s = self.state.clone();
+            btn(ctx, if busy { "Restoring…" } else { "Restore…" }, Look::Primary, !busy && r.version.is_some(), Box::new(move || with(&s, |b| if let Some(r) = &mut b.restore { r.go() })));
+            let s = self.state.clone();
+            btn(ctx, "Back", Look::Ghost, !busy, Box::new(move || with(&s, |b| if let Some(r) = &mut b.restore { r.back() })));
+            btn(ctx, "Cancel", Look::Ghost, !busy, close);
+        } else {
+            btn(ctx, "Cancel", Look::Ghost, true, close);
         }
     }
 
@@ -2395,6 +2522,14 @@ impl ScriniumView {
                     .enabled(b.stick_sheet.is_none()),
             );
         }
+        if b.restore_persona().is_some() {
+            let s = self.state.clone();
+            items.push(
+                ToolItem::new("Restore from backup…", move || with(&s, Browser::open_restore))
+                    .priority(0)
+                    .enabled(b.restore.is_none()),
+            );
+        }
         if let Some(i) = b.at.filter(|_| b.place().is_some_and(|p| Browser::code_removable(p, &b.persona))) {
             let s = self.state.clone();
             items.push(
@@ -3059,6 +3194,67 @@ mod tests {
         app.set_viewport(pergola::geom::Size::new(size.0, size.1));
         app.tick();
         (app, state, field, chrome, dirty)
+    }
+
+    fn text_rect(app: &App<ScriniumView>, s: &str) -> Option<pergola::geom::Rect> {
+        app.tree().iter().find_map(|(_, n)| match n {
+            Node::Text { content, rect, .. } if content == s => Some(*rect),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn restore_sheet_lists_the_places_persona_and_restores_once_with_one_cta() {
+        use crate::restore::{Got, Want};
+        use horreum::wire::{DiskStatus, FolderStatus, PersonaStatus, Version};
+        let d = std::env::temp_dir().join(format!("scrinium-restore-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let mut b = Browser::new(Mode::Manager);
+        // A stick takes no restore; the person's Documents does.
+        b.set_places(vec![place(&d), Place { id: "home:documents".into(), label: "Documents".into(), stick: false, ..place(&d) }]);
+        b.open_place(0);
+        assert!(b.restore_persona().is_none(), "not onto a stick");
+        assert!(!palette_entries(&b).iter().any(|e| e.label.contains("Restore")));
+        b.open_place(1);
+        assert_eq!(b.restore_persona(), Some(None));
+        assert!(palette_entries(&b).iter().any(|e| e.label == "Restore from Backup…"));
+        b.open_restore();
+        let r = b.restore.as_mut().unwrap();
+        assert_eq!(r.take_wants(), vec![Want::Status]);
+        let v = |g: u64| Version { generation: g, time_ns: g * 1_000_000_000_000 };
+        let ps = |persona: Option<&str>, f: u64| PersonaStatus { persona: persona.map(str::to_string), adopted: Some(true), folders: vec![FolderStatus { folder: f, name: Some(format!("Papers {f}")), newest: Some(v(9)) }], error: None, next_ns: None };
+        r.apply(Got::Status(Ok(vec![DiskStatus { disk: "aa".into(), part: "da1".into(), read_only: false, bytes: 0, free: 0, personas: vec![ps(None, 3), ps(Some("work"), 4)] }])));
+        let (mut app, state, _, _, _) = app_with_chrome(b, (1280.0, 720.0));
+        let tx = texts(&app);
+        assert!(tx.iter().any(|t| t == "Papers 3"), "{tx:?}");
+        assert!(!tx.iter().any(|t| t == "Papers 4"), "another persona's folder");
+        assert!(count_accent_fill(app.tree(), pergola::theme::Semantic::LIGHT) <= 1);
+        let at = text_rect(&app, "Papers 3").unwrap();
+        click_at(&mut app, at.x() + 4.0, at.y() + at.h() * 0.5);
+        let wants = with_restore(&state);
+        assert_eq!(wants, vec![Want::List { disk: "aa".into(), persona: None, folder: 3 }]);
+        with(&state, |b| b.restore.as_mut().unwrap().apply(Got::Versions("aa".into(), 3, Ok(vec![v(2), v(9)]))));
+        app.tick();
+        assert!(count_accent_fill(app.tree(), pergola::theme::Semantic::LIGHT) <= 1, "Restore is the one CTA");
+        let at = text_rect(&app, "Restore…").expect("Restore button");
+        click_at(&mut app, at.x() + 2.0, at.y() + at.h() * 0.5);
+        click_at(&mut app, at.x() + 2.0, at.y() + at.h() * 0.5);
+        let wants = with_restore(&state);
+        assert_eq!(wants, vec![Want::Restore { disk: "aa".into(), persona: None, folder: 3, generation: 9, name: "Papers 3 (restored)".into(), dir: d.clone() }], "once, the newest");
+        // Escape doesn't close it while it runs.
+        with(&state, Browser::close_restore);
+        assert!(state.get_cloned().restore.is_some());
+        with(&state, |b| b.restore.as_mut().unwrap().apply(Got::Restored(Ok("Restored into “Papers 3 (restored)”.".into()))));
+        with(&state, Browser::close_restore);
+        assert!(state.get_cloned().restore.is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn with_restore(state: &Mutable<Browser>) -> Vec<crate::restore::Want> {
+        let mut out = Vec::new();
+        with(state, |b| out = b.restore.as_mut().map(|r| r.take_wants()).unwrap_or_default());
+        out
     }
 
     #[test]

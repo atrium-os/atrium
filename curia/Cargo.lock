@@ -656,12 +656,14 @@ dependencies = [
  "atrium-chrome",
  "atrium-devices",
  "atrium-fde",
+ "atrium-media",
  "atrium-netconf",
  "crypta-ctl",
  "forum-ctl",
  "fresco-client",
  "fresco-protocol",
  "fresco-scene-server",
+ "horreum",
  "libc",
  "limen",
  "lyra-protocol",
@@ -1144,6 +1146,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c49c37c09c17a53d937dfbb742eb3a961d65a994e6bcdcf37e7399d0cc8ab5e"
 dependencies = [
  "digest",
+]
+
+[[package]]
+name = "horreum"
+version = "0.1.0"
+dependencies = [
+ "aqueduct",
+ "atrium-fdpass",
+ "atrium-listen",
+ "atrium-media",
+ "libc",
+ "portcullis-ipc",
+ "portcullis-peer",
+ "portcullis-policy",
+ "serde",
+ "serde_json",
+ "sigillum-proto",
 ]
 
 [[package]]
@@ -1840,6 +1859,7 @@ dependencies = [
  "fresco-protocol",
  "libc",
  "portcullis-peer",
+ "portcullis-policy",
  "postcard",
  "serde",
  "tabula",
