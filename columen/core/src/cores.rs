@@ -1434,8 +1434,18 @@ impl<M: Mem> Kernel<M> {
             self.asked = self.posted;
             hw.device_wait(self.posted);
         }
-        if others != 0 {
-            hw.interrupt(others);
+        // Only a core that has started is told: one that has not
+        // takes no interrupt yet, and is answered for
+        // ([`Kernel::serve_for_unstarted`]).
+        let mut running = 0u64;
+        for other in 0..u32::from(config.cores) {
+            let theirs = self.block(other)?;
+            if other != core && self.block_word(theirs, cb::STARTED)? != 0 {
+                running |= 1u64.checked_shl(other).ok_or(corrupt)?;
+            }
+        }
+        if running != 0 {
+            hw.interrupt(running);
         }
         Ok(())
     }

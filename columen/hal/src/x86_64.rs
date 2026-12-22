@@ -161,6 +161,11 @@ pub struct Setup<'a> {
     /// nothing was ever saved there
     /// ([`crate::extended::State::saved_word`]).
     pub saved_word: u64,
+    /// Whether the processor has the command that makes the indirect
+    /// branch predictor forget ([`crate::features::Feature::Barrier`]).
+    /// `false` only in a build for an emulator that lacks it and
+    /// predicts nothing.
+    pub barrier: bool,
     /// The IOMMUs.
     pub units: &'a [Unit],
 }
@@ -176,6 +181,7 @@ pub struct Machine<C> {
     mask: u64,
     fresh: u64,
     saved_word: u64,
+    barrier: bool,
     /// The thread whose saved registers the processor refused, until
     /// somebody asks.
     refused: Option<Header>,
@@ -233,6 +239,7 @@ impl<C: Cpu> Machine<C> {
             mask: setup.mask,
             fresh: setup.fresh,
             saved_word: setup.saved_word,
+            barrier: setup.barrier,
             refused: None,
             general: None,
             units,
@@ -517,7 +524,9 @@ impl<C: Cpu> Hardware for Machine<C> {
             }
         };
         if self.learned != Some((body, born)) {
-            self.cpu.write_msr(msr::PREDICTOR_COMMAND, msr::BARRIER);
+            if self.barrier {
+                self.cpu.write_msr(msr::PREDICTOR_COMMAND, msr::BARRIER);
+            }
             self.cpu.fill_return_stack();
             self.learned = Some((body, born));
         }
@@ -701,6 +710,7 @@ mod tests {
                 mask: MASK,
                 fresh: FRESH,
                 saved_word: SAVED_WORD,
+                barrier: true,
                 units,
             },
         )
@@ -794,6 +804,7 @@ mod tests {
                 mask: 0x7,
                 fresh: FRESH,
                 saved_word: crate::extended::SSE_CONTROL_WORD,
+                barrier: true,
                 units: &[],
             },
         )
@@ -819,6 +830,7 @@ mod tests {
             mask: MASK,
             fresh: FRESH,
             saved_word: SAVED_WORD,
+            barrier: true,
             units: &[],
         };
         let made = |s: Setup<'_>| Machine::new(Recorder::default(), &s).is_some();

@@ -938,7 +938,7 @@ host. Everything in them that decides something is a call into the safe crates.
    `every_function_is_behind_an_iommu` is not called yet for the same reason.
 8. **The smoke build.** QEMU 8.2 without hardware virtualisation has no x2APIC, no
    TSC deadline timer, no `XSAVES` and no invariant TSC. A build with the feature
-   `smoke` runs without exactly these four (`features::SMOKE_WAIVED`), prints
+   `smoke` runs without exactly these four (`features::SMOKE_WAIVED`; five since §10k, with the predictor's command), prints
    "SMOKE BUILD, NOT A KERNEL TO RUN" for each one the processor lacks, and ends the
    run through the emulator's exit port. Nothing in H2 uses the four. The ordinary
    build refuses such a processor in the loader and again in the kernel. A smoke
@@ -1537,6 +1537,76 @@ After the review of d0275bc:
   tells no hardware anything; for a started core it is `Corrupt`. The boot
   starts core 0 right after `Kernel::boot`; `call::entered` answers for the
   cores that H4 will start.
+
+### 10k. As built (H3 step (d), part 3b: the first program runs, 2026-12-22)
+
+The kernel image leaves for a program that is a file of its own, built from the
+first cell the kernel made by its own calls. The hand-mapped test program of step
+(c) is gone (C-H3c-4).
+
+- **The first program** is the crate `columen/image/root-x86_64`: `no_std`, linked
+  for 2 MiB (`root.ld`), three parts that each begin at a page. `_start(info)` reads
+  the boot information where the kernel mapped it (`Info::length` on the header,
+  then `Info::read`), finds its trap page and its thread in the object table, and
+  makes every call by `call` to the trap page. There is no root task yet: the
+  ordinary program makes one `Yield` and then `Thread.Suspend` on itself. It depends
+  on `columen-abi` and nothing else.
+- **The loader carries the file** (`COLUMEN_ROOT`, as it carries the kernel): copied
+  into pages of its own, `task` and `task_bytes` in the hand-over, its SHA-256 said
+  on the serial line and compared by the image script.
+- **The image** (`image/kernel-x86_64`): `_start` makes the hardware layer's
+  `Machine<Core>` for the boot core (`Setup` from the boot's facts; the kernel's top
+  table is the one loaded after the boot) and builds the first cell there, on the
+  loader's stack (`first::build_from(booted, words, direct, hw)`; the builder's
+  lists are more than a core's stack is for). The processor that boots must be the
+  first the firmware lists (`features::controller_id`); otherwise the boot stops.
+  On its own stack the boot core has the kernel dispatch the cell's thread, takes
+  the frame from `Machine::depart`, loads the two bases and leaves (`Core::leave`).
+- **Every entry from the program** reaches `user()` in the image: the base the call
+  entry exchanges must be the kernel's page; `Machine::arrive` gets the registers;
+  `call::entered` makes the call; then by what it answers: back to the thread
+  through `depart`; the core idle, when it runs no thread (the program stopped
+  itself); a fault of the thread, which stops the machine with a line, since faults
+  are no messages yet; or something unbuilt, which stops it too.
+- **`impl Cpu for Core`** in the architecture crate: load a `TopTable`, `INVLPG`,
+  the two registers the machine writes, and `columen_fill_returns`, thirty-two calls
+  that overwrite the return predictor.
+- **The predictor's command is a feature** (`Feature::Barrier`, IBPB, as AMD or as
+  Intel reports it). The ordinary build refuses a processor without it. The smoke
+  build waives it, the emulator predicts nothing, and `Setup::barrier` keeps the
+  machine from writing a register that is not there; the return stack is filled
+  everywhere.
+- **Only cores that have started are interrupted** when a record is posted
+  (`cores.rs`): one that has not takes no interrupt yet and is answered for.
+- **The test image's program** (feature `test` of the first program, given by the
+  image script to a test or smoke kernel only) makes 17 kinds of entry and says each
+  result itself. Two trap numbers that only a test image's kernel answers
+  (`columen_abi::test_image`): `SAY`, a line of at most 48 bytes in six registers,
+  printed after `COLUMEN-TEST` with anything but plain text replaced; and `EXPECT`,
+  which names where the program goes on after its next fault, with the fault's code,
+  error and address in three registers. A fault nobody expected stops the machine.
+  The lines: a call; a trap number that is none; the call instruction with the trap
+  flag (outside the trap page, so also refused as that); its own single step;
+  `int 0x80`; a privileged instruction; `SYSENTER`; a base of GS of its own kept
+  over a call; the nested-task flag kept over a call; a read of the kernel's image;
+  a write to its own code; a write to the boot information; the call instruction
+  outside the trap page; a method of another kind of object; an empty slot; a page
+  unmapped by a call and then touched; the last call. Then it suspends itself and
+  the kernel says the program left the core.
+- **The stack check knows the kernel proper now** (`scripts/columen-frames.py`):
+  the image holds all of `columen-core`, and two circles of functions in it are
+  named with their bound (`CYCLES`): `clear_leaf`, `detach`, `detach_thread`, twice
+  (a thread's own two capabilities are no thread's); `revoke_step`, `destroy_step`,
+  `slot_step`, twice (a step of a destruction names its root, and a revoke step that
+  is given one starts no other). A circle is counted as one function that takes what
+  all of them take, that many times. `columen_fill_returns` is the one function that
+  may call into its own middle, and its 256 bytes are counted. The bound for an
+  entry is 3016 bytes of a core's stack; the smoke run used 2832.
+
+Not in yet: `Yield` does nothing; a fault of the first program stops the machine;
+the processor that boots is taken to be the first listed, not found; the test
+image runs under an emulator that translates instructions here, and on a processor
+that runs them itself only on the Ubuntu machine (next).
 
 ## 11. How it is checked
 

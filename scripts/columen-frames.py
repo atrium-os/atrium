@@ -41,9 +41,12 @@ import sys
 # whose size is read from the loader's source: the other half is for
 # everything they call.
 BOOT_ONLY = {
-    r"^_start$": 24576,
+    r"^_start$": 40960,
     r"^columen_kernel::boot::<": 65536,
     r"^<columen_hal::memory::Free>::(from_regions|mapped)::<": 8192,
+    # The first cell's builder, which `_start` calls before it leaves the
+    # loader's stack.
+    r"^columen_kernel::first::build(_from)?::<": 16384,
 }
 LOADER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "columen", "image", "boot-x86_64", "src", "main.rs")
 
@@ -60,9 +63,13 @@ OWN_MOVES = [
     (r"^columen_call(_32)?$", r"^mov\s+%gs:0x[0-9a-f]+,%rsp$"),
     (r"^columen_entered$", r"^lea\s+-0x[0-9a-f]+\(%rdi\),%rsp$"),
     # `Core::run_on` and `Core::leave`, inlined: each leaves the stack for good.
-    (r"^_start$", r"^mov\s+%r\d+,%rsp$"),
-    (r"^columen_kernel::user::start$", r"^mov\s+%r\d+,%rsp$"),
+    (r"^_start$", r"^mov\s+%r\w+,%rsp$"),
+    (r"^columen_kernel::first_program$", r"^mov\s+%r\w+,%rsp$"),
 ]
+# The one function that calls into its own middle: thirty-two calls whose
+# returns are never taken, to overwrite the return predictor. What they push
+# it takes off again, and is counted here.
+OWN_CALLS = {"columen_fill_returns": 32 * 8}
 # The entry code itself: the processor jumps there and no function calls it,
 # whoever keeps its address. What it pushes is counted with the trap entry.
 ENTRY_CODE = r"^columen_(stubs|call|call_32|entered)$"
@@ -80,6 +87,24 @@ INDIRECT_LEVELS = 3
 # is counted on the smallest stack it can be on, with the registers the entry
 # code pushes before it.
 ENTRY_PUSHED = 22 * 8 + 16
+# Functions that call each other in a circle, and how many times the circle
+# can be gone round before it ends. Each is counted as one function that
+# takes what all of them take together, that many times.
+CYCLES = [
+    # The last capability to a thread goes: the thread is cut loose, and the
+    # two capabilities it holds itself (its address space, its root CNode)
+    # are emptied the same way. Neither is a thread's, so the second round
+    # is the last.
+    ([r"^<columen_core::kernel::Kernel<.*>>::clear_leaf$",
+      r"^<columen_core::kernel::Kernel<.*>>::detach$",
+      r"^<columen_core::kernel::Kernel<.*>>::detach_thread$"], 2),
+    # A revoke that meets the root of a destruction finishes it; a step of a
+    # destruction that revokes names its own root, and such a step never
+    # starts another destruction (`revoke_step`, the arm without a chain).
+    ([r"^<columen_core::kernel::Kernel<.*>>::revoke_step$",
+      r"^<columen_core::kernel::Kernel<.*>>::destroy_step$",
+      r"^<columen_core::kernel::Kernel<.*>>::slot_step$"], 2),
+]
 ROOTS = [
     (r"^_start$", "the loader's stack", None, 0),
     (r"^columen_kernel::on_own_stack$", "a core's call stack", 16384, 0),
@@ -152,7 +177,7 @@ def frame_of(name: str, instructions: list) -> int:
     down to an address worked out first in r11: the size is the number
     taken from r11, and the loop's own page is not counted again.
     """
-    taken = 0
+    taken = OWN_CALLS.get(name, 0)
     loop = False
     for text in instructions:
         if re.match(r"^push", text):
@@ -224,6 +249,9 @@ def calls_of(functions: dict, starts: dict, words: dict):
             if found:
                 target = starts.get(int(found.group(2), 16))
                 if target is None:
+                    inside = re.search(r"<([^>+]+)\+0x[0-9a-f]+>$", text)
+                    if name in OWN_CALLS and inside and inside.group(1) == name:
+                        continue
                     if found.group(1) == "call":
                         raise Unknown(f"{name} calls into the middle of a function: {text}")
                     continue
@@ -254,6 +282,36 @@ def depths(functions, frames, direct, pointers, kept):
         for pattern, most in RECURSION.items():
             if re.search(pattern, name):
                 often[name] = most
+    # Each circle becomes its first member: that one takes what all take,
+    # calls whom any of them calls outside the circle, and stands for the
+    # others wherever they are called.
+    stands = {}
+    for patterns, rounds in CYCLES:
+        members = [name for name in functions if any(re.search(p, name) for p in patterns)]
+        if not members:
+            continue
+        # One of them may have been built into another; two that are the
+        # same function built twice are not known.
+        if len(members) > len(patterns):
+            raise Unknown(f"a circle of {len(patterns)} functions has {len(members)} in the image: {patterns[0]}")
+        first = members[0]
+        frames = dict(frames)
+        frames[first] = sum(frames[m] + 8 for m in members) - 8
+        often[first] = rounds
+        pointers = dict(pointers)
+        pointers[first] = sum(pointers[m] for m in members)
+        for m in members:
+            stands[m] = first
+    if stands:
+        joined = {}
+        for name, callees in direct.items():
+            to = joined.setdefault(stands.get(name, name), set())
+            for callee in callees:
+                callee = stands.get(callee, callee)
+                if callee != stands.get(name, name) or name not in stands:
+                    to.add(callee)
+        direct = joined
+        functions = [name for name in functions if stands.get(name, name) == name]
     state = {}
     order = []
     for root in functions:
@@ -285,8 +343,10 @@ def depths(functions, frames, direct, pointers, kept):
             if pointers[name]:
                 below = max(below, through)
             deep[name] = (frames[name] + 8) * often.get(name, 1) + below
+        for member, first in stands.items():
+            deep[member] = deep[first]
         levels.append(deep)
-        through = max((deep[name] for name in kept), default=0)
+        through = max((deep[name] for name in kept if name in deep), default=0)
     return levels[-1], levels[0]
 
 

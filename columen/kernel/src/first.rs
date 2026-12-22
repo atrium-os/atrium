@@ -26,7 +26,7 @@
 //! No address is drawn at random: the root task is one program,
 //! started once, and what it starts it places itself.
 
-use crate::{Booted, Platform, Told};
+use crate::{Booted, Told};
 use columen_abi::boot::{Contents, Header as InfoHeader, Object, What};
 use columen_abi::{Access, ObjectType};
 use columen_core::{
@@ -35,7 +35,7 @@ use columen_core::{
 use columen_hal::acpi::Bytes;
 use columen_hal::elf::{self, File, Image, Segment};
 use columen_hal::paging::{Use, PAGE};
-use columen_hal::ram::Firmware;
+use columen_hal::ram::{Firmware, Words};
 use columen_hal::registers::{self, Registers};
 use columen_hal::syscall;
 
@@ -639,18 +639,20 @@ impl<B: Bytes> File for Carried<'_, B> {
     }
 }
 
-/// Build the first cell of a boot from the file the loader carried.
-/// The random words go into the cell and are no longer in `booted`.
+/// Build the first cell of a boot from the file the loader carried,
+/// read through `words`, which reach `direct` bytes of memory. The
+/// random words go into the cell and are no longer in `booted`.
 ///
 /// # Errors
 /// [`Refused`].
-pub fn build_from<P: Platform, H: Hardware>(
-    booted: &mut Booted<P::Words>,
-    p: &P,
+pub fn build_from<W: Words, H: Hardware>(
+    booted: &mut Booted<W>,
+    words: W,
+    direct: u64,
     hw: &mut H,
 ) -> Result<Cell, Refused> {
     let (base, bytes) = booted.told.task.ok_or(Refused::NoFile)?;
-    let memory = Firmware::new(p.words(), p.direct());
+    let memory = Firmware::new(words, direct);
     let file = Carried::new(&memory, base, bytes).ok_or(Refused::File)?;
     let seed = core::mem::take(&mut booted.seed);
     build(

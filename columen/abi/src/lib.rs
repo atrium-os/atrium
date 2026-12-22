@@ -955,6 +955,31 @@ pub const MAX_BATCH_ENTRIES: u8 = (MAX_MESSAGE_WORDS - 1) / 2;
 
 pub mod boot;
 
+/// What a test image's kernel and its first program share, and no
+/// kernel to run knows: trap numbers the kernel answers only when it
+/// was built to test itself, made from the trap page like any other.
+pub mod test_image {
+    /// Say a line on the kernel's log. The capability register has
+    /// how many bytes, at most [`SAY_BYTES`]; the bytes are in the
+    /// registers named by [`crate::x86_64::SAY`], lowest byte first.
+    pub const SAY: u64 = 0x7e57_0001;
+    /// The most bytes one line has.
+    pub const SAY_BYTES: u64 = 48;
+    /// The next fault of this thread is expected: instead of ending
+    /// it, the kernel has it go on at the address in the capability
+    /// register, with what happened in three registers: a code in
+    /// the trap register (the exception's number, or one of the two
+    /// below), the processor's error code in the second (for the
+    /// two codes below, the flags the processor saved), and the
+    /// address of a page fault in the third
+    /// ([`crate::x86_64::FAULT`]).
+    pub const EXPECT: u64 = 0x7e57_0002;
+    /// The code of a trap made outside the trap page.
+    pub const OUTSIDE: u64 = 0x100;
+    /// The code of a trap whose number is none.
+    pub const NO_SUCH_TRAP: u64 = 0x101;
+}
+
 /// Which register carries what on x86-64 (spec §5.2). The kernel is
 /// entered by `SYSCALL`, which overwrites two registers with the
 /// return address and the flags before the kernel sees anything: those
@@ -1029,4 +1054,18 @@ pub mod x86_64 {
     pub const LOST: [Register; 2] = [Register::Rcx, Register::R11];
     /// What a trap leaves as it was.
     pub const KEPT: [Register; 3] = [Register::Rbx, Register::Rbp, Register::Rsp];
+    /// Where the bytes of a test image's line are
+    /// ([`crate::test_image::SAY`]), eight to a register.
+    pub const SAY: [Register; 6] = [
+        Register::Rsi,
+        Register::Rdx,
+        Register::R8,
+        Register::R9,
+        Register::R10,
+        Register::R12,
+    ];
+    /// Where a test image's kernel puts what an expected fault was
+    /// ([`crate::test_image::EXPECT`]): the code, the processor's
+    /// error code, the address.
+    pub const FAULT: [Register; 3] = [Register::Rax, Register::Rdx, Register::R8];
 }

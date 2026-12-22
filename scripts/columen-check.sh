@@ -74,17 +74,18 @@ grep -rhA2 --include='*.rs' '#\[test\]' "$ROOT/columen" \
 sed -n 's/^test \(.*::\)\{0,1\}\([a-z0-9_]*\) \.\.\. ok$/\2/p' "$WORK/out.log" | sort -u >"$WORK/passed.txt"
 missing=$(comm -23 "$WORK/expected.txt" "$WORK/passed.txt" | tr '\n' ' ')
 expected=$(wc -l <"$WORK/expected.txt" | tr -d ' ')
-if [ "$expected" -ge 510 ] && [ -z "$missing" ]; then
+if [ "$expected" -ge 512 ] && [ -z "$missing" ]; then
     ok "all $expected tests in the sources ran and passed"
 else
-    bad "tests missing from the run (of $expected in the sources): ${missing:-none, but fewer than 510 exist}"
+    bad "tests missing from the run (of $expected in the sources): ${missing:-none, but fewer than 512 exist}"
 fi
 
 # The safety rules are lints in the workspace manifest. Every crate takes
-# them, except the three that may hold unsafe code (the architecture
-# crate and the two images), which must instead refuse an unsafe block
+# them, except the four that may hold unsafe code (the architecture
+# crate, the two images and the first program), which must instead
+# refuse an unsafe block
 # without its reason and one that does two things.
-UNSAFE_CRATES="arch-x86_64 image/boot-x86_64 image/kernel-x86_64"
+UNSAFE_CRATES="arch-x86_64 image/boot-x86_64 image/kernel-x86_64 image/root-x86_64"
 : >"$WORK/lint.log"
 for toml in $(find "$ROOT/columen" -name Cargo.toml -not -path '*/target/*'); do
     crate=${toml#"$ROOT/columen/"}
@@ -107,7 +108,7 @@ if [ -s "$WORK/lint.log" ]; then
     cat "$WORK/lint.log"
     bad "a crate is outside the safety lints"
 else
-    ok "every crate takes the safety lints; the three with unsafe code refuse an unsafe block without its reason"
+    ok "every crate takes the safety lints; the four with unsafe code refuse an unsafe block without its reason"
 fi
 
 # columen-core: the kernel has no memory of its own after boot (kernel
@@ -199,10 +200,10 @@ done
 everywhere=$(unsafe_in "$ROOT/columen")
 planted=$(printf 'unsafe { x }\n// unsafe in a comment\n#[unsafe(no_mangle)]\n' >"$WORK/planted.rs"; unsafe_in "$WORK/planted.rs")
 if [ ! -s "$WORK/unsafe.log" ] && [ "$everywhere" = "$total" ] && [ "$total" -gt 0 ] && [ "$planted" = 2 ]; then
-    ok "unsafe code matches columen/TRUSTED.md ($total lines in three crates, none elsewhere)"
+    ok "unsafe code matches columen/TRUSTED.md ($total lines in four crates, none elsewhere)"
 else
     [ ! -f "$WORK/unsafe.log" ] || cat "$WORK/unsafe.log"
-    bad "unsafe code differs from columen/TRUSTED.md (in the three crates $total, in all of columen $everywhere, planted $planted of 2)"
+    bad "unsafe code differs from columen/TRUSTED.md (in the four crates $total, in all of columen $everywhere, planted $planted of 2)"
 fi
 
 # Proof assumptions are counted against the ledger, so one cannot slip in.

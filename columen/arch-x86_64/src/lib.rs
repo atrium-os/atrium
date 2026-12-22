@@ -55,7 +55,10 @@ impl Core {
     /// - Every [`Direct`] made from this value is written through
     ///   only by `columen_hal::ram::Ram`, whose set of free memory
     ///   holds nothing the running program is made of: not its
-    ///   image, its stacks or its page tables.
+    ///   image, its stacks or its page tables; and by the hardware
+    ///   layer's machine (`columen_hal::x86_64::Machine`), which
+    ///   writes only into objects of the kernel's that lie in that
+    ///   same memory.
     #[must_use]
     pub const unsafe fn take(direct: u64) -> Core {
         Core { direct }
@@ -319,8 +322,9 @@ impl Words for Direct {
         };
         // SAFETY: `place` is aligned and inside the direct map, which
         // by the contract of `take` is mapped writable, and the
-        // caller is `Ram`, whose addresses hold nothing the running
-        // program is made of: no Rust object lives there.
+        // caller is `Ram` or the hardware layer's machine, whose
+        // addresses hold nothing the running program is made of: no
+        // Rust object lives there.
         unsafe { place.write_volatile(word) }
     }
 }

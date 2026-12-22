@@ -622,16 +622,6 @@ impl Core {
         loaded == 1
     }
 
-    /// The program a test image runs as its first: 256 bytes that
-    /// run wherever they are put.
-    #[cfg(feature = "test")]
-    #[must_use]
-    pub fn test_program(&self) -> &'static [u8; 256] {
-        // SAFETY: the symbol is the assembly below, 256 bytes in
-        // the image's read-only data that nothing writes.
-        unsafe { &columen_user }
-    }
-
     /// Run an instruction that is none. For a smoke image, which
     /// shows that a fault of the kernel's stops the machine and says
     /// where.
@@ -648,65 +638,106 @@ impl Core {
 /// The frame type, for the image's `columen_trap`.
 pub type Saved = Frame;
 
-// What a test image runs in user mode, in the order
-// `columen-image-kernel-x86_64` expects the entries: each
-// instruction that faults is the last before a multiple of 16, where
-// the image goes on.
-#[cfg(feature = "test")]
+/// The core as the hardware layer's machine drives it.
+impl columen_hal::x86_64::Cpu for Core {
+    fn write_root(&mut self, table: columen_hal::x86_64::TopTable) {
+        // SAFETY: only the hardware layer's machine makes a
+        // `TopTable`: the kernel's own top table, or one whose upper
+        // half the kernel copied from it. The kernel's image, its
+        // stacks and the direct map are in that half, so everything
+        // the running code is made of stays mapped as it was.
+        unsafe {
+            asm!("mov cr3, {}", in(reg) table.address(), options(nostack, preserves_flags));
+        }
+    }
+
+    fn forget_page(&mut self, vaddr: u64) {
+        // SAFETY: INVLPG reads no memory and changes no state but
+        // what the processor remembers of one page's translation,
+        // which it finds again in the tables; an address that is
+        // none is no fault. Ring 0 by the contract of `take`.
+        unsafe {
+            asm!("invlpg [{}]", in(reg) vaddr, options(nostack, preserves_flags));
+        }
+    }
+
+    fn write_msr(&mut self, msr: u32, value: u64) {
+        let low = (value & 0xffff_ffff) as u32;
+        let high = (value >> 32) as u32;
+        // SAFETY: the caller is the hardware layer's machine, which
+        // writes two registers: the predictor command, only where
+        // the boot found that the processor has it, and the
+        // interrupt command of the local controller, only to tell a
+        // core that has started to look at its records. Neither
+        // changes what memory or a register of this code holds.
+        unsafe {
+            asm!("wrmsr", in("ecx") msr, in("eax") low, in("edx") high,
+                 options(nostack, preserves_flags));
+        }
+    }
+
+    fn save(&mut self, area: u64, mask: u64) {
+        Core::save(self, area, mask);
+    }
+
+    fn restore(&mut self, area: u64, mask: u64) -> bool {
+        Core::restore(self, area, mask)
+    }
+
+    fn fill_return_stack(&mut self) {
+        // SAFETY: the function is the assembly below. It changes one
+        // register the calling convention gives it and leaves the
+        // stack as it found it.
+        unsafe { columen_fill_returns() }
+    }
+
+    fn load_word(&self, at: u64) -> u64 {
+        use columen_hal::ram::Words;
+        self.memory().load(at)
+    }
+
+    fn store_word(&mut self, at: u64, word: u64) {
+        use columen_hal::ram::Words;
+        self.memory().store(at, word);
+    }
+}
+
+// Thirty-two calls whose returns are never taken: each leaves its
+// address in the return predictor, over whatever a program put there,
+// and behind each is a loop that only a wrong prediction could reach
+// and that goes nowhere. The return addresses they pushed are taken
+// off again before the one real return. A function of its own, so
+// that the check of stack frames knows where calls into the middle
+// of a function are meant (`scripts/columen-frames.py`).
 global_asm!(
-    ".pushsection .rodata.columen_user, \"a\"",
-    ".global columen_user",
-    ".balign 16",
-    "columen_user:",
-    // A call.
-    "mov eax, 1",
-    "syscall",
-    // A call with the trap flag set: the step is reported at the
-    // first instruction of the kernel's entry.
-    "mov rbx, rax",
-    "pushfq",
-    "or qword ptr [rsp], 0x100",
-    "popfq",
-    "syscall",
-    // The flag is still set: this is the program's own step.
-    "nop",
-    // Three ways in that are none.
-    "int 0x80",
-    ".balign 16",
-    "hlt",
-    ".balign 16",
-    "sysenter",
-    ".balign 16",
-    // A base of GS that is an address of the kernel's.
-    "movabs rax, 0xffff800000000000",
-    "wrgsbase rax",
-    "mov eax, 6",
-    "syscall",
-    // A call with the nested-task flag set: the kernel leaves by
-    // `IRETQ`, which faults when it finds that flag.
-    "pushfq",
-    "or qword ptr [rsp], 0x4000",
-    "popfq",
-    "mov eax, 7",
-    "syscall",
-    // The kernel's memory, read.
-    "movabs rax, 0xffffffff80000000",
-    "mov rax, [rax]",
-    ".balign 16",
-    // The program's own code, written.
-    "mov byte ptr [rip + columen_user], 0",
-    ".balign 16",
-    "mov eax, 10",
-    "syscall",
+    ".pushsection .text.columen_fill_returns, \"ax\"",
+    ".global columen_fill_returns",
+    ".type columen_fill_returns, @function",
+    "columen_fill_returns:",
+    "mov ecx, 16",
     "2:",
-    "jmp 2b",
-    ".fill 256 - (. - columen_user), 1, 0xcc",
+    "call 3f",
+    "4:",
+    "pause",
+    "lfence",
+    "jmp 4b",
+    "3:",
+    "call 5f",
+    "6:",
+    "pause",
+    "lfence",
+    "jmp 6b",
+    "5:",
+    "dec ecx",
+    "jnz 2b",
+    "add rsp, 256",
+    "ret",
+    ".size columen_fill_returns, . - columen_fill_returns",
     ".popsection",
 );
 
-#[cfg(feature = "test")]
-// SAFETY: the symbol is defined by the assembly above with exactly
-// this size.
-unsafe extern "C" {
-    static columen_user: [u8; 256];
+// SAFETY: the symbol is defined by the assembly above, which keeps
+// the calling convention: it changes RCX and the flags only.
+unsafe extern "sysv64" {
+    fn columen_fill_returns();
 }

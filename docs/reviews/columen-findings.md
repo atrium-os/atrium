@@ -3130,3 +3130,46 @@ Review of d0275bc (no High):
 Planted faults: 6 (no save; no `Busy`; a core that acts without having
 started; a core that starts twice; an answer made for a started core; a retire
 that clears the mark), all found.
+
+After 0dcac46 the reviewer asked for one named call that starts a core instead of
+a mark set by whatever a core does first (a stray act on a core that never runs
+would have left records nobody answers): built as said above, 71fac2b, closed.
+
+## Step H3 (d), part 3b: the first program runs (2026-12-22)
+
+As built: columen-hal.md §10k. Mine:
+
+- **C-H3c-4 closed.** The hand-mapped program and its 256 bytes of assembly in the
+  architecture crate are gone. The first program is a file the loader carries, in
+  the first cell the kernel builds, and judges its own entries.
+- **C-H3d-9 (mine, closed).** With the machine in the image the image holds all of
+  `columen-core`, and the stack check refused it: two circles of functions that
+  call each other. Both end after two rounds, for reasons that are in the code and
+  now in the check (`CYCLES`, each with its reason). Until this step the check had
+  never seen the kernel proper.
+- **C-H3d-10 (mine, closed).** A record was to interrupt every other core. Cores
+  that have not started take no interrupt (their controller is not even in the mode
+  the register belongs to), so the first `Unmap` in the image would have written a
+  register that faults. Only started cores are interrupted now; the test
+  `a_page_unmapped_by_a_call_is_forgotten_before_the_call_answers` asserts that no
+  interrupt command was written.
+- **C-H3d-11 (mine, closed).** The machine wrote the predictor's command register
+  without anything having asked whether the processor has it. It is a feature the
+  boot checks now (`Feature::Barrier`), waived in the smoke build, where the
+  machine does not write the register (`Setup::barrier`).
+- **C-H3d-12 (note).** The emulator used for smoke boots (QEMU 8.2, translating)
+  takes a page fault with the supervisor's error code when a program's own `IRETQ`
+  reads its stack while SMAP is on. No processor does. The test program does not
+  use `IRETQ`; nothing in the kernel depends on it.
+- **C-H3d-13 (open, H4).** The kernel takes the first processor the firmware lists
+  for the one that boots. The image compares it with the processor's own number
+  and stops if they differ; finding the right one belongs to starting the others.
+- A fault of the test program's own, found with a debugger and not a finding
+  against the kernel: the check of a trap number that is none went on without the
+  trap page's return and left a word on the stack.
+
+Planted faults: 6 on the host (every other core interrupted; the predictor's
+command written without the feature; the return stack not filled; the processor's
+number from the first leaf only; a length taken from words without the mark; the
+feature only as AMD reports it), all found. The smoke boot has 59 checks.
+

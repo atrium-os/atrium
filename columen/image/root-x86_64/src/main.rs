@@ -1,0 +1,490 @@
+//! Columen's first program for x86-64.
+//!
+//! The loader carries this file and the kernel builds the first cell
+//! from it. There is no root task yet; until there is, this program
+//! shows that one runs: it reads what the kernel tells it, makes a
+//! call through its trap page, and leaves the core. Built with the
+//! feature `test` it first makes every kind of entry into the kernel
+//! and says how each went, through calls that only a test image's
+//! kernel answers.
+//!
+//! Each use of `unsafe` is the entry's name, the reading of what the
+//! kernel mapped, or instructions the compiler does not write; each
+//! is a row in `columen/TRUSTED.md`.
+#![no_std]
+#![no_main]
+
+use columen_abi::boot::{self, Info, Object, What};
+use columen_abi::{MessageInfo, Method, SlotAddr, Trap};
+use core::arch::asm;
+
+/// The kernel as this program reaches it: the page of trap stubs,
+/// which begins with the call and a return.
+#[derive(Clone, Copy)]
+struct Kernel {
+    page: u64,
+}
+
+impl Kernel {
+    /// Make a trap and give back its status.
+    fn trap(self, number: u64, capability: u64, info: u64) -> u64 {
+        let status: u64;
+        // SAFETY: the page is the one the kernel mapped for this
+        // program to run and named in the boot information; it holds
+        // the call instruction and a return, so control comes back
+        // here with the stack as it was. The kernel changes no
+        // memory of the program's for any call made here, and every
+        // register it may write is named.
+        unsafe {
+            asm!(
+                "call {page}",
+                page = in(reg) self.page,
+                inout("rax") number => status,
+                inout("rdi") capability => _,
+                inout("rsi") info => _,
+                out("rcx") _, out("r11") _, out("rdx") _, out("r10") _,
+                out("r8") _, out("r9") _, out("r12") _, out("r13") _,
+                out("r14") _, out("r15") _,
+            );
+        }
+        status
+    }
+
+    /// Call a method that takes nothing but the capability it is made
+    /// on.
+    fn method(self, slot: u32, method: Method) -> u64 {
+        let info = MessageInfo::new(method.raw(), 0, 0).map_or(0, MessageInfo::raw);
+        self.trap(Trap::Call.raw(), SlotAddr::root(slot).raw(), info)
+    }
+}
+
+/// What the kernel says, read where it mapped it.
+fn information(at: u64) -> Option<Info<'static>> {
+    let place = usize::try_from(at).ok()?;
+    let first = core::ptr::with_exposed_provenance::<u64>(place);
+    // SAFETY: the kernel maps the boot information at the address it
+    // hands the program's entry, read-only, sealed and for as long as
+    // the program lives; it is at least its header.
+    let head = unsafe { core::slice::from_raw_parts(first, usize::from(boot::HEADER_WORDS)) };
+    let words = Info::length(head)?;
+    // SAFETY: as above; the header says how many words there are and
+    // the kernel mapped them all.
+    let all = unsafe { core::slice::from_raw_parts(first, words) };
+    Info::read(all).ok()
+}
+
+/// The first of the program's capabilities that is this.
+fn object(info: &Info<'_>, what: What) -> Option<Object> {
+    info.entries::<Object>().find(|o| o.what() == Some(what))
+}
+
+/// The kernel enters here, with the address of the boot information.
+// SAFETY: the name is the one the linker script names as the entry,
+// and no other symbol of the program has it.
+#[unsafe(no_mangle)]
+pub extern "sysv64" fn _start(at: u64) -> ! {
+    let found = information(at).and_then(|info| {
+        let page = object(&info, What::TrapPage)?.value;
+        let thread = object(&info, What::Thread)?.slot;
+        Some((info, Kernel { page }, thread))
+    });
+    let Some((info, kernel, thread)) = found else {
+        // Nothing can be said without the trap page.
+        stop()
+    };
+    #[cfg(feature = "test")]
+    test::run(kernel, &info, at);
+    #[cfg(not(feature = "test"))]
+    {
+        let _ = info;
+        kernel.trap(Trap::Yield.raw(), 0, 0);
+    }
+    // Nothing more to do: the thread stops itself, and the call does
+    // not return while nobody resumes it.
+    kernel.method(thread, Method::ThreadSuspend);
+    stop()
+}
+
+/// The program cannot go on: an instruction that is none, which is
+/// the thread's fault for the kernel to deal with.
+fn stop() -> ! {
+    loop {
+        // SAFETY: UD2 is defined to raise the invalid opcode
+        // exception and do nothing else.
+        unsafe { asm!("ud2", options(nomem, nostack)) };
+    }
+}
+
+/// Every kind of entry into the kernel, made on purpose.
+#[cfg(feature = "test")]
+mod test {
+    use super::{object, Kernel};
+    use columen_abi::boot::{Info, What};
+    use columen_abi::test_image::{EXPECT, NO_SUCH_TRAP, OUTSIDE, SAY, SAY_BYTES};
+    use columen_abi::{Error, Method, Trap};
+    use core::arch::asm;
+
+    /// Where the kernel's image is: an address this program must not
+    /// be able to read.
+    const KERNELS: u64 = 0xffff_ffff_8000_0000;
+    /// A base of GS the program gives itself: an address of the
+    /// kernel's.
+    const BASE: u64 = 0xffff_8000_0000_0000;
+    /// The trap flag and the nested-task flag.
+    const TRAP_FLAG: u64 = 1 << 8;
+    const NESTED_TASK: u64 = 1 << 14;
+    /// What the trap register has when no fault came.
+    const NONE: u64 = 0xffff;
+
+    /// What the kernel said an expected fault was.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct Fault {
+        code: u64,
+        error: u64,
+        address: u64,
+    }
+
+    /// Tell the kernel that the next fault is expected, run the
+    /// instructions, and give back what the kernel said the fault
+    /// was: the code is [`NONE`] if there was none. Instructions
+    /// after `then` run where the program goes on, fault or none.
+    macro_rules! probe {
+        ($kernel:expr, [$($line:literal),+ $(,)?] $(then [$($after:literal),+ $(,)?])? $(, $name:ident = $value:expr)* $(,)?) => {{
+            let (code, error, address): (u64, u64, u64);
+            // SAFETY: the instructions are this test's own: each
+            // either faults, and then the kernel of a test image has
+            // the program go on at the label with every register but
+            // the three named as it was, or does nothing to memory
+            // the compiler knows of. What they push they pop, or the
+            // processor does on its way to the label. The call is
+            // `Kernel::trap`'s.
+            unsafe {
+                asm!(
+                    "lea rdi, [rip + 2f]",
+                    "mov eax, {expect}",
+                    "call {page}",
+                    "mov eax, {none}",
+                    $($line,)+
+                    "2:",
+                    $($($after,)+)?
+                    expect = const EXPECT,
+                    none = const NONE,
+                    page = in(reg) $kernel.page,
+                    $($name = in(reg) $value,)*
+                    out("rax") code, out("rdx") error, out("r8") address,
+                    out("rdi") _, out("rsi") _, out("rcx") _, out("r11") _,
+                );
+            }
+            Fault { code, error, address }
+        }};
+    }
+
+    /// A line of the log: at most [`SAY_BYTES`] bytes.
+    struct Line {
+        bytes: [u8; 48],
+        used: usize,
+    }
+
+    const _: () = assert!(SAY_BYTES == 48 && NESTED_TASK == 1 << 14);
+
+    impl Line {
+        fn new() -> Line {
+            Line {
+                bytes: [0; 48],
+                used: 0,
+            }
+        }
+
+        fn text(mut self, text: &str) -> Line {
+            for byte in text.bytes() {
+                if let Some(place) = self.bytes.get_mut(self.used) {
+                    *place = byte;
+                    self.used = self.used.saturating_add(1);
+                }
+            }
+            self
+        }
+
+        fn hex(mut self, value: u64) -> Line {
+            self = self.text(" ");
+            let digits = (16 - value.leading_zeros() / 4).max(1);
+            for n in (0..digits).rev() {
+                let digit = u8::try_from(value >> (n * 4) & 15).unwrap_or(0);
+                let byte = if digit < 10 {
+                    b'0' + digit
+                } else {
+                    b'a' + (digit - 10)
+                };
+                if let Some(place) = self.bytes.get_mut(self.used) {
+                    *place = byte;
+                    self.used = self.used.saturating_add(1);
+                }
+            }
+            self
+        }
+
+        fn say(&self, kernel: Kernel) {
+            let mut words = [0u64; 6];
+            for (word, chunk) in words.iter_mut().zip(self.bytes.chunks_exact(8)) {
+                *word = u64::from_le_bytes(<[u8; 8]>::try_from(chunk).unwrap_or([0; 8]));
+            }
+            let [a, b, c, d, e, f] = words;
+            // SAFETY: as in `Kernel::trap`; the kernel of a test
+            // image reads the registers and writes the status.
+            unsafe {
+                asm!(
+                    "call {page}",
+                    page = in(reg) kernel.page,
+                    inout("rax") SAY => _,
+                    inout("rdi") self.used => _,
+                    inout("rsi") a => _, inout("rdx") b => _, inout("r8") c => _,
+                    inout("r9") d => _, inout("r10") e => _, inout("r12") f => _,
+                    out("rcx") _, out("r11") _,
+                );
+            }
+        }
+    }
+
+    /// Say how a check went, and what was seen if it went wrong.
+    fn result(kernel: Kernel, name: &str, good: bool, seen: [u64; 3]) {
+        Line::new()
+            .text(name)
+            .text(if good { " ok" } else { " FAILED" })
+            .say(kernel);
+        if !good {
+            let [a, b, c] = seen;
+            Line::new().text("  saw").hex(a).hex(b).hex(c).say(kernel);
+        }
+    }
+
+    /// Say whether the fault was the one that had to come.
+    fn faulted(kernel: Kernel, name: &str, fault: Fault, want: &[(u64, u64, u64)]) {
+        let good = want.contains(&(fault.code, fault.error, fault.address));
+        result(kernel, name, good, [fault.code, fault.error, fault.address]);
+    }
+
+    /// The base of GS set, a call made, and the base read again.
+    fn base_kept(kernel: Kernel) -> (u64, u64) {
+        let (status, after): (u64, u64);
+        // SAFETY: as in `Kernel::trap`. The program uses GS for
+        // nothing, and the base is zero again afterwards; the kernel
+        // turned the two instructions on for programs.
+        unsafe {
+            asm!(
+                "wrgsbase {base}",
+                "mov eax, {yield_}",
+                "call {page}",
+                "rdgsbase {after}",
+                "xor ecx, ecx",
+                "wrgsbase rcx",
+                yield_ = const Trap::Yield.raw(),
+                page = in(reg) kernel.page,
+                base = in(reg) BASE,
+                after = out(reg) after,
+                out("rax") status, out("rcx") _, out("r11") _,
+                out("rdi") _, out("rsi") _,
+            );
+        }
+        (status, after)
+    }
+
+    /// A call made with the nested-task flag set, and the flags
+    /// after it.
+    fn flag_kept(kernel: Kernel) -> (u64, u64) {
+        let (status, flags): (u64, u64);
+        // SAFETY: as in `Kernel::trap`. The flag means nothing to a
+        // program in 64-bit mode but for an `IRETQ` of its own, and
+        // is clear again afterwards; what is pushed is popped.
+        unsafe {
+            asm!(
+                "pushfq",
+                "or qword ptr [rsp], {flag}",
+                "popfq",
+                "mov eax, {yield_}",
+                "call {page}",
+                "pushfq",
+                "mov {flags}, [rsp]",
+                "btr qword ptr [rsp], 14",
+                "popfq",
+                flag = const NESTED_TASK,
+                yield_ = const Trap::Yield.raw(),
+                page = in(reg) kernel.page,
+                flags = out(reg) flags,
+                out("rax") status, out("rcx") _, out("r11") _,
+                out("rdi") _, out("rsi") _,
+            );
+        }
+        (status, flags)
+    }
+
+    /// A word of the program's own memory, read.
+    fn read(at: u64) -> u64 {
+        let Ok(place) = usize::try_from(at) else {
+            return 0;
+        };
+        let word = core::ptr::with_exposed_provenance::<u64>(place);
+        // SAFETY: the address is one the boot information says the
+        // kernel mapped for this program to read, and nothing writes
+        // there while it is read.
+        unsafe { word.read_volatile() }
+    }
+
+    /// Make every entry and say how each went.
+    pub fn run(kernel: Kernel, info: &Info<'_>, at: u64) {
+        let slot = |what| object(info, what).map(|o| (o.slot, o.value));
+        let ok = |status: u64| status == 0;
+        let error = |e: Error| u64::from(e.raw());
+
+        let status = kernel.trap(Trap::Yield.raw(), 0, 0);
+        result(kernel, "call", ok(status), [status, 0, 0]);
+
+        // A trap number that is none: the thread's fault.
+        // The fault is at the call instruction in the trap page, so
+        // the program goes on without the page's return: what it
+        // would have taken off the stack is taken off after either.
+        let fault = probe!(
+            kernel,
+            ["mov eax, 0x7777", "call {page}", "sub rsp, 8"] then ["add rsp, 8"],
+        );
+        result(
+            kernel,
+            "no-such-trap",
+            fault.code == NO_SUCH_TRAP,
+            [fault.code, fault.error, fault.address],
+        );
+
+        // The call instruction with the trap flag set: the kernel
+        // runs without the flag, or it would be stepped itself, and
+        // finds it in what the processor saved. The flag is set for
+        // the instruction after the one that loads the flags, so
+        // that has to be the call instruction itself and not a call
+        // to the trap page: the kernel refuses it as one made outside
+        // the page, and says which flags came with it.
+        let fault = probe!(
+            kernel,
+            [
+                "mov rax, {yield_}",
+                "pushfq",
+                "or qword ptr [rsp], {flag}",
+                "popfq",
+                "syscall",
+            ],
+            flag = TRAP_FLAG,
+            yield_ = Trap::Yield.raw(),
+        );
+        result(
+            kernel,
+            "call-with-trap-flag",
+            fault.code == OUTSIDE && fault.error & TRAP_FLAG != 0,
+            [fault.code, fault.error, fault.address],
+        );
+
+        let fault = probe!(
+            kernel,
+            ["pushfq", "or qword ptr [rsp], {flag}", "popfq", "nop"],
+            flag = TRAP_FLAG,
+        );
+        faulted(kernel, "user-single-step", fault, &[(1, 0, 0)]);
+
+        // The vector, times eight, and "of the interrupt table".
+        let fault = probe!(kernel, ["int 0x80"]);
+        faulted(kernel, "int-0x80", fault, &[(13, 0x80 * 8 + 2, 0)]);
+
+        let fault = probe!(kernel, ["hlt"]);
+        faulted(kernel, "privileged-instruction", fault, &[(13, 0, 0)]);
+
+        // Refused for want of a segment, or not an instruction at
+        // all on an AMD processor.
+        let fault = probe!(kernel, ["sysenter"]);
+        faulted(kernel, "sysenter", fault, &[(13, 0, 0), (6, 0, 0)]);
+
+        let (status, after) = base_kept(kernel);
+        result(
+            kernel,
+            "user-gs-base",
+            ok(status) && after == BASE,
+            [status, after, 0],
+        );
+
+        let (status, flags) = flag_kept(kernel);
+        result(
+            kernel,
+            "call-with-nested-task-flag",
+            ok(status) && flags & NESTED_TASK != 0,
+            [status, flags, 0],
+        );
+
+        // A read from user mode, of a page that is there or is not.
+        let fault = probe!(kernel, ["mov rcx, [{at}]"], at = KERNELS);
+        faulted(
+            kernel,
+            "kernel-read",
+            fault,
+            &[(14, 5, KERNELS), (14, 4, KERNELS)],
+        );
+
+        // Present, a write, from user mode: the program's own code,
+        // and what the kernel told it.
+        let code = u64::try_from((run as *const ()).addr()).unwrap_or(0);
+        let fault = probe!(kernel, ["mov [{at}], rcx"], at = code);
+        faulted(kernel, "code-write", fault, &[(14, 7, code)]);
+        let fault = probe!(kernel, ["mov [{at}], rcx"], at = at);
+        faulted(kernel, "information-write", fault, &[(14, 7, at)]);
+
+        // The call instruction anywhere but in the trap page.
+        let fault = probe!(
+            kernel,
+            ["mov rax, {yield_}", "syscall"],
+            yield_ = Trap::Yield.raw()
+        );
+        result(
+            kernel,
+            "call-outside-trap-page",
+            fault.code == OUTSIDE && fault.error & TRAP_FLAG == 0,
+            [fault.code, fault.error, fault.address],
+        );
+
+        // Calls the kernel refuses, each with its number.
+        let thread = slot(What::Thread).map_or(0, |(slot, _)| slot);
+        let status = kernel.method(thread, Method::FrameSeal);
+        result(
+            kernel,
+            "method-of-another-object",
+            status == error(Error::BadMethod),
+            [status, 0, 0],
+        );
+        let free = info.header().free_first;
+        let status = kernel.method(free, Method::FrameSeal);
+        result(
+            kernel,
+            "empty-slot",
+            status == error(Error::EmptySlot),
+            [status, 0, 0],
+        );
+
+        // A page unmapped by a call is gone when the call is back.
+        let (seed, place) = slot(What::Seed).unwrap_or((0, 0));
+        let before = read(place);
+        let status = kernel.method(seed, Method::FrameUnmap);
+        let fault = probe!(kernel, ["mov rcx, [{at}]"], at = place);
+        result(
+            kernel,
+            "unmap-then-touch",
+            before != 0
+                && ok(status)
+                && fault.code == 14
+                && fault.error == 4
+                && fault.address == place,
+            [status, fault.code, fault.error],
+        );
+
+        Line::new().text("last-call ok").say(kernel);
+    }
+}
+
+/// Nothing can be said from here, and the lints leave only a failed
+/// check of a debug build: the program stops.
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
+    stop()
+}

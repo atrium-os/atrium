@@ -2731,6 +2731,7 @@ impl Under {
                         mask: UNDER_MASK,
                         fresh: UNDER_FRESH,
                         saved_word: columen_hal::extended::FORMAT_WORD,
+                        barrier: true,
                         units: &[],
                     },
                 )

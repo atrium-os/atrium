@@ -223,6 +223,9 @@ pub struct Facts {
     /// The floating-point and vector registers that are on, and how
     /// they are saved.
     pub extended: extended::State,
+    /// Whether the processor can be told to forget what its branch
+    /// predictor learned. `false` only where a smoke build waived it.
+    pub barrier: bool,
     /// The page with the state those registers start in.
     pub first_state: u64,
     /// The pages set aside for a test image, if it asked:
@@ -292,6 +295,7 @@ pub fn boot<P: Platform>(
     // 1. The processor.
     let all_missing = features::missing(|leaf, subleaf| p.cpuid(leaf, subleaf));
     let missing = all_missing.without(p.waived());
+    let barrier = !all_missing.iter().any(|f| f == features::Feature::Barrier);
     for f in all_missing.iter().filter(|f| p.waived().contains(f)) {
         say!(
             "columen: SMOKE BUILD, NOT A KERNEL TO RUN: processor lacks {}, waived",
@@ -819,6 +823,7 @@ pub fn boot<P: Platform>(
         page: made.segments,
         own: made.pages,
         extended: state,
+        barrier,
         first_state: room.first_state,
         spare: room.spare,
     };

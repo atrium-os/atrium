@@ -1,6 +1,6 @@
 #!/bin/sh
-# Build Columen's images for x86-64: the kernel, then the UEFI loader
-# with the kernel inside it. Prints the loader's path.
+# Build Columen's images for x86-64: the first program, the kernel,
+# then the UEFI loader with both inside it. Prints the loader's path.
 #
 # Usage: sh scripts/columen-image.sh [--test | --smoke | --smoke-undefined | --smoke-overflow | --smoke-early]
 #   --test   a build that after the boot makes exceptions on purpose,
@@ -47,6 +47,32 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/columen-image.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT INT TERM
 export CARGO_TARGET_DIR="${COLUMEN_IMAGE_DIR:-${TMPDIR:-/tmp}/columen-image}"
 cd "$WORK"
+
+# The first program, which the loader carries beside the kernel and
+# the kernel builds the first cell from. A test or smoke kernel gets
+# the program that makes faults on purpose; no other kernel answers
+# its calls.
+case "$NAME" in
+    "") ROOT_FEATURES="" ;;
+    *) ROOT_FEATURES="--features test" ;;
+esac
+# shellcheck disable=SC2086
+RUSTFLAGS="-D warnings -C relocation-model=static" \
+    cargo build --quiet --release --manifest-path "$MANIFEST" \
+    -p columen-image-root-x86_64 --target x86_64-unknown-none $ROOT_FEATURES >&2
+PROGRAM="$CARGO_TARGET_DIR/x86_64-unknown-none/release/columen-root"
+[ -f "$PROGRAM" ] || { echo "no first program at $PROGRAM" >&2; exit 1; }
+# A program makes its calls through the trap page and nowhere else:
+# only the test program has the instruction itself, twice, to show
+# that the kernel refuses it there.
+calls=$(objdump -d --no-show-raw-insn "$PROGRAM" | grep -cE '[[:space:]]syscall[[:space:]]*$' || true)
+case "$NAME" in
+    "") want_calls=0 ;;
+    *) want_calls=2 ;;
+esac
+if [ "$calls" != "$want_calls" ]; then
+    echo "the first program at $PROGRAM has the call instruction $calls times, not $want_calls" >&2; exit 1
+fi
 
 # The kernel is linked for fixed addresses (kernel.ld). The prologue
 # stays at the entry of every function: see columen-check.sh.
@@ -114,8 +140,11 @@ fi
 INSIDE="$CARGO_TARGET_DIR/columen-kernel${NAME:+-$NAME}.inside"
 cp "$KERNEL" "$INSIDE"
 KERNEL="$INSIDE"
+PROGRAM_INSIDE="$CARGO_TARGET_DIR/columen-root${NAME:+-$NAME}.inside"
+cp "$PROGRAM" "$PROGRAM_INSIDE"
+PROGRAM="$PROGRAM_INSIDE"
 # shellcheck disable=SC2086
-RUSTFLAGS="-D warnings" COLUMEN_KERNEL="$KERNEL" cargo build --quiet --release --manifest-path "$MANIFEST" \
+RUSTFLAGS="-D warnings" COLUMEN_KERNEL="$KERNEL" COLUMEN_ROOT="$PROGRAM" cargo build --quiet --release --manifest-path "$MANIFEST" \
     -p columen-image-boot-x86_64 --target x86_64-unknown-uefi $LOADER_FEATURES >&2
 LOADER="$CARGO_TARGET_DIR/x86_64-unknown-uefi/release/columen-boot.efi"
 [ -f "$LOADER" ] || { echo "no loader at $LOADER" >&2; exit 1; }
@@ -128,6 +157,11 @@ sum=$(sha256sum "$KERNEL" | cut -d' ' -f1)
 inside=$(grep -a -c "$sum" "$LOADER" || true)
 if [ "${#sum}" != 64 ] || [ "$inside" = 0 ]; then
     echo "the loader at $LOADER does not hold the kernel that was built ($sum)" >&2; exit 1
+fi
+sum=$(sha256sum "$PROGRAM" | cut -d' ' -f1)
+inside=$(grep -a -c "$sum" "$LOADER" || true)
+if [ "${#sum}" != 64 ] || [ "$inside" = 0 ]; then
+    echo "the loader at $LOADER does not hold the first program that was built ($sum)" >&2; exit 1
 fi
 if [ -n "$FEATURES" ]; then
     # Under its own name, so that it is never the file a boot disk gets.

@@ -5,7 +5,7 @@
 # crates of the workspace above.
 [workspace]
 resolver = "2"
-members = ["boot-x86_64", "kernel-x86_64"]
+members = ["boot-x86_64", "kernel-x86_64", "root-x86_64"]
 
 [workspace.package]
 version = "0.0.1"

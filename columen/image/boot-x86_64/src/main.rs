@@ -36,6 +36,11 @@ use uefi_raw::{Handle, Status};
 static KERNEL: &[u8] = include_bytes!(env!("COLUMEN_KERNEL"));
 /// The SHA-256 of those bytes, as the build script found them.
 static KERNEL_SUM: &str = env!("COLUMEN_KERNEL_SHA256");
+/// The first program's file, built just before the kernel: the
+/// kernel builds the first cell from it.
+static ROOT: &[u8] = include_bytes!(env!("COLUMEN_ROOT"));
+/// The SHA-256 of those bytes.
+static ROOT_SUM: &str = env!("COLUMEN_ROOT_SHA256");
 
 /// How many pages the boot core's stack has. More than a core has
 /// once the kernel runs: the boot has large tables on its stack. The
@@ -111,8 +116,8 @@ fn copy(to: u64, from: &[u8]) {
         return;
     };
     let place: *mut u8 = core::ptr::with_exposed_provenance_mut(address);
-    // SAFETY: the one caller copies a segment's bytes into the pages
-    // it allocated for that segment, which are at least as long.
+    // SAFETY: each caller copies bytes into the pages it allocated
+    // for them, which are at least as long.
     unsafe { place.copy_from_nonoverlapping(from.as_ptr(), from.len()) };
 }
 
@@ -166,6 +171,9 @@ struct Ready {
     direct: u64,
     acpi_root: u64,
     seeds: Option<[u64; 8]>,
+    /// Where the first program's file is, and how many bytes.
+    task: u64,
+    task_bytes: u64,
 }
 
 fn prepare(firmware: &Firmware) -> Result<Ready, &'static str> {
@@ -243,6 +251,12 @@ fn prepare(firmware: &Firmware) -> Result<Ready, &'static str> {
         )
         .map_err(no_tables)?;
     }
+    // The first program's file goes as it is, in whole pages of its
+    // own: the kernel reads it there.
+    let task_bytes = ROOT.len() as u64;
+    let task =
+        pages(firmware, task_bytes.div_ceil(PAGE).max(1)).ok_or("no room for the first program")?;
+    copy(task, ROOT);
     let handover = pages(firmware, 1).ok_or("no room for the hand-over")?;
     let acpi_root = firmware
         .acpi_root()
@@ -271,6 +285,8 @@ fn prepare(firmware: &Firmware) -> Result<Ready, &'static str> {
         direct,
         acpi_root,
         seeds,
+        task,
+        task_bytes,
     })
 }
 
@@ -304,6 +320,10 @@ extern "efiapi" fn efi_main(image: Handle, table: *const SystemTable) -> Status 
     say(
         &firmware,
         format_args!("columen-boot: loading the kernel, sha256 {KERNEL_SUM}"),
+    );
+    say(
+        &firmware,
+        format_args!("columen-boot: carrying the first program, sha256 {ROOT_SUM}"),
     );
     let ready = match prepare(&firmware) {
         Ok(ready) => ready,
@@ -348,9 +368,8 @@ extern "efiapi" fn efi_main(image: Handle, table: *const SystemTable) -> Status 
         kernel_seed: [seeds[0], seeds[1], seeds[2], seeds[3]],
         task_seed: [seeds[4], seeds[5], seeds[6], seeds[7]],
         seeded: ready.seeds.is_some(),
-        // The root task's file comes with step (d), part 3.
-        task: 0,
-        task_bytes: 0,
+        task: ready.task,
+        task_bytes: ready.task_bytes,
     };
     let words: [u64; WORDS] = handover.words();
     for (i, word) in words.into_iter().enumerate() {

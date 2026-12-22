@@ -1,20 +1,26 @@
-//! The loader carries the kernel's image inside its own. Where the
-//! image is comes from the environment, so that the two are always
-//! built together by `scripts/columen-image.sh`. The SHA-256 of the
-//! bytes found there goes into the loader as text: the image script
-//! compares it with the kernel it built, and the loader says it on
-//! the serial port, so a boot's log names its kernel.
+//! The loader carries the kernel's image and the first program's
+//! file inside its own. Where each is comes from the environment, so
+//! that the three are always built together by
+//! `scripts/columen-image.sh`. The SHA-256 of the bytes found there
+//! goes into the loader as text: the image script compares it with
+//! what it built, and the loader says it on the serial port, so a
+//! boot's log names its kernel and its first program.
 fn main() {
-    println!("cargo:rerun-if-env-changed=COLUMEN_KERNEL");
-    let sum = match std::env::var("COLUMEN_KERNEL") {
+    carried("COLUMEN_KERNEL");
+    carried("COLUMEN_ROOT");
+}
+
+/// The file an environment variable names, as the loader takes it
+/// in: its SHA-256 as text under the variable's name with `_SHA256`.
+fn carried(variable: &str) {
+    println!("cargo:rerun-if-env-changed={variable}");
+    let sum = match std::env::var(variable) {
         Ok(path) => {
             println!("cargo:rerun-if-changed={path}");
             std::fs::read(&path).map(|bytes| sha256(&bytes)).ok()
         }
         Err(_) => {
-            println!(
-                "cargo:warning=COLUMEN_KERNEL is not set: build with scripts/columen-image.sh"
-            );
+            println!("cargo:warning={variable} is not set: build with scripts/columen-image.sh");
             None
         }
     };
@@ -22,7 +28,7 @@ fn main() {
         Some(sum) => sum.iter().map(|b| format!("{b:02x}")).collect(),
         None => String::from("none"),
     };
-    println!("cargo:rustc-env=COLUMEN_KERNEL_SHA256={text}");
+    println!("cargo:rustc-env={variable}_SHA256={text}");
 }
 
 /// SHA-256 (FIPS 180-4), written out here so that the loader's build

@@ -49,10 +49,14 @@ pub enum Feature {
     LongMode,
     /// A time stamp counter that runs at one rate in every state.
     InvariantTsc,
+    /// A command that has the indirect branch predictor forget what
+    /// it learned (IBPB), given before a core runs another address
+    /// space.
+    Barrier,
 }
 
 /// Every feature, in the order the bits of [`Missing`] are in.
-pub const ALL: [Feature; 18] = [
+pub const ALL: [Feature; 19] = [
     Feature::Basics,
     Feature::GlobalPages,
     Feature::Pat,
@@ -71,17 +75,19 @@ pub const ALL: [Feature; 18] = [
     Feature::Rdtscp,
     Feature::LongMode,
     Feature::InvariantTsc,
+    Feature::Barrier,
 ];
 
 /// What a smoke build does without: the features an emulator that
 /// translates instructions lacks, none of which the boot of one
 /// core touches. Each needs the real thing from the step that uses
 /// it on (the timer and interrupts, extended state).
-pub const SMOKE_WAIVED: [Feature; 4] = [
+pub const SMOKE_WAIVED: [Feature; 5] = [
     Feature::X2Apic,
     Feature::TscDeadline,
     Feature::Xsaves,
     Feature::InvariantTsc,
+    Feature::Barrier,
 ];
 
 impl Feature {
@@ -107,6 +113,7 @@ impl Feature {
             Feature::Rdtscp => "rdtscp",
             Feature::LongMode => "long-mode",
             Feature::InvariantTsc => "invariant-tsc",
+            Feature::Barrier => "ibpb",
         }
     }
 
@@ -139,8 +146,29 @@ impl Feature {
             Feature::Rdtscp => (0x8000_0001, 0, EDX, 1 << 27),
             Feature::LongMode => (0x8000_0001, 0, EDX, 1 << 29),
             Feature::InvariantTsc => (0x8000_0007, 0, EDX, 1 << 8),
+            // As AMD reports it; as Intel does, in leaf 7, is looked
+            // for beside it in `missing`.
+            Feature::Barrier => (0x8000_0008, 0, EBX, 1 << 12),
         }
     }
+}
+
+/// The number the processor that is asked has at its interrupt
+/// controller: the 32 bits of the topology leaf where there is one,
+/// else the 8 of the first leaf.
+#[must_use]
+pub fn controller_id(cpuid: impl Fn(u32, u32) -> [u32; 4]) -> u32 {
+    const TOPOLOGY: u32 = 0xb;
+    let [highest, ..] = cpuid(0, 0);
+    if highest >= TOPOLOGY {
+        // The leaf is there when its first level says anything.
+        let [_, levels, _, id] = cpuid(TOPOLOGY, 0);
+        if levels != 0 {
+            return id;
+        }
+    }
+    let [_, b, _, _] = cpuid(1, 0);
+    b >> 24
 }
 
 /// The features a processor lacks: one bit for each of [`ALL`].
@@ -206,6 +234,7 @@ pub fn missing(cpuid: impl Fn(u32, u32) -> [u32; 4]) -> Missing {
     for f in ALL {
         let there = match f {
             Feature::Random => has(f.place()) || has((7, 0, 1, 1 << 18)),
+            Feature::Barrier => has(f.place()) || has((7, 0, 3, 1 << 26)),
             _ => has(f.place()),
         };
         if !there {
@@ -380,10 +409,35 @@ mod tests {
             (0x8000_0000, _) => [0x8000_0008, 0, 0, 0],
             (0x8000_0001, _) => [0, 0, 0, 1 << 11 | 1 << 20 | 1 << 26 | 1 << 27 | 1 << 29],
             (0x8000_0007, _) => [0, 0, 0, 1 << 8],
+            (0x8000_0008, _) => [0, 1 << 12, 0, 0],
             // A leaf that is not there answers with all ones here, so
             // that asking for one is seen.
             _ => [u32::MAX; 4],
         }
+    }
+
+    #[test]
+    fn a_processor_says_its_number_in_the_topology_leaf_or_the_first() {
+        let old = |leaf: u32, _: u32| match leaf {
+            0 => [0xa, 0, 0, 0],
+            1 => [0, 0x2a << 24 | 0x0080_0800, 0, 0],
+            _ => [u32::MAX; 4],
+        };
+        assert_eq!(controller_id(old), 0x2a);
+        let new = |leaf: u32, _: u32| match leaf {
+            0 => [0xd, 0, 0, 0],
+            1 => [0, 0x2a << 24, 0, 0],
+            0xb => [1, 2, 0x100, 0x1_0005],
+            _ => [u32::MAX; 4],
+        };
+        assert_eq!(controller_id(new), 0x1_0005);
+        // The leaf is counted but says nothing: the first leaf's.
+        let empty = |leaf: u32, _: u32| match leaf {
+            0 => [0xd, 0, 0, 0],
+            1 => [0, 7 << 24, 0, 0],
+            _ => [0; 4],
+        };
+        assert_eq!(controller_id(empty), 7);
     }
 
     #[test]
@@ -398,7 +452,14 @@ mod tests {
     #[test]
     fn each_bit_cleared_alone_is_one_feature_missing() {
         let mut seen = Vec::new();
-        for (leaf, subleaf) in [(1, 0), (7, 0), (0xd, 1), (0x8000_0001, 0), (0x8000_0007, 0)] {
+        for (leaf, subleaf) in [
+            (1, 0),
+            (7, 0),
+            (0xd, 1),
+            (0x8000_0001, 0),
+            (0x8000_0007, 0),
+            (0x8000_0008, 0),
+        ] {
             for register in 0..4 {
                 for bit in 0..32 {
                     if full(leaf, subleaf)[register] & 1 << bit == 0 {
@@ -449,6 +510,18 @@ mod tests {
             missing(neither).iter().collect::<Vec<_>>(),
             [Feature::Random]
         );
+        // The barrier as an Intel processor reports it is as good.
+        let other = |l: u32, s: u32| {
+            let mut r = full(l, s);
+            if l == 0x8000_0008 {
+                r[1] = 0;
+            }
+            if l == 7 {
+                r[3] |= 1 << 26;
+            }
+            r
+        };
+        assert!(missing(other).none());
     }
 
     /// A leaf beyond the highest reported is not believed, whatever
@@ -476,7 +549,7 @@ mod tests {
         };
         assert_eq!(
             missing(no_extended).iter().collect::<Vec<_>>(),
-            [Feature::InvariantTsc]
+            [Feature::InvariantTsc, Feature::Barrier]
         );
         // A processor with no extended range at all answers the
         // question for its highest leaf with some other leaf's
@@ -485,7 +558,7 @@ mod tests {
             0x8000_0000 => [0xd, 0, 0, 0],
             _ => full(l, s),
         };
-        assert_eq!(missing(none).iter().count(), 6);
+        assert_eq!(missing(none).iter().count(), 7);
         let nothing = missing(|_, _| [0; 4]);
         assert_eq!(nothing.iter().count(), ALL.len());
     }
@@ -636,7 +709,7 @@ mod tests {
     fn waiving_takes_out_the_features_named_and_no_others() {
         let nothing = missing(|_, _| [0; 4]);
         let left: Vec<Feature> = nothing.without(&SMOKE_WAIVED).iter().collect();
-        assert_eq!(left.len(), ALL.len() - 4);
+        assert_eq!(left.len(), ALL.len() - 5);
         assert!(SMOKE_WAIVED.iter().all(|f| !left.contains(f)));
         assert_eq!(nothing.without(&[]), nothing);
         assert!(missing(full).without(&SMOKE_WAIVED).none());

@@ -176,6 +176,19 @@ fn what_is_written_is_what_is_read() {
         assert_eq!(info.count::<Memory>(), 3);
         assert_eq!(info.count::<Processor>(), 3);
     }
+    // What a program asks first, with only the header mapped for
+    // sure: how many words there are.
+    assert_eq!(Info::length(&words[..16]), Some(60));
+    assert_eq!(Info::length(&frame), Some(60));
+    assert_eq!(Info::length(&words[..15]), None);
+    let mut other = words.clone();
+    other[0] ^= 1;
+    assert_eq!(Info::length(&other), None);
+    let mut long = words.clone();
+    long[2] = (1 << 18) + 1;
+    assert_eq!(Info::length(&long), None);
+    long[2] = 15;
+    assert_eq!(Info::length(&long), None);
     let info = Info::read(&words).unwrap();
     let taken = all::<Taken>(&info);
     assert_eq!(taken[0].why(), Some(Why::Stacks));

@@ -15,7 +15,7 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin columen-smoke 50
+gate_begin columen-smoke 59
 
 OVMF_DIR="${OVMF_DIR:-/usr/share/OVMF}"
 command -v qemu-system-x86_64 >/dev/null 2>&1 || gate_abort "qemu-system-x86_64 is not installed"
@@ -118,16 +118,25 @@ check "the extended registers are on, saved in the standard form here" 1 \
     "$(has '^columen: extended registers on: mask 0x[0-9a-f]*[37], [0-9]* bytes saved, standard form$')"
 check "a refused saved state was gone on from, once" 1 "$(has '^columen: TEST the processor refused a saved state: going on without it')"
 check "the first state, a saved one and the one after a refusal all loaded" 1 "$(has '^COLUMEN-TEST refused-state ok')"
-# The ways in (step H3 c): the call entry is set, and a first program
-# in user mode makes every kind of entry there is. Each line is the
-# kernel's own comparison of what arrived with what had to.
+# The ways in (step H3 c): the call entry is set.
 check "the call entry is set and the other two ways in are closed" 1 \
     "$(has '^columen: calls enter at 0xffffffff8[0-9a-f]*; 32-bit calls and SYSENTER are closed$')"
-check "the kernel left for a program" 1 "$(has '^columen: TEST leaving for a program at 0x10000$')"
-for name in call call-with-trap-flag user-single-step int-0x80 privileged-instruction \
-    sysenter user-gs-base call-with-nested-task-flag kernel-read code-write last-call; do
+# The first program (step H3 d): a file of its own that the loader
+# carries; the kernel builds the first cell from it by its own calls,
+# has the boot core run its thread and leaves for it. The program
+# makes every kind of entry, reads what the kernel answered or what
+# the kernel said its fault was, and says each line itself through a
+# call only a test image's kernel answers.
+check "the loader carried the first program" 1 "$(has '^columen-boot: carrying the first program, sha256 [0-9a-f]\{64\}$')"
+check "the kernel built the first cell from it" 1 \
+    "$(has '^columen: first cell built: [0-9][0-9]* capabilities, [0-9][0-9]* words of boot information, entry 0x2[0-9a-f]\{5\}$')"
+check "the kernel left for the program" 1 "$(has '^columen: leaving for the first program at 0x2[0-9a-f]\{5\}$')"
+for name in call no-such-trap call-with-trap-flag user-single-step int-0x80 privileged-instruction \
+    sysenter user-gs-base call-with-nested-task-flag kernel-read code-write information-write \
+    call-outside-trap-page method-of-another-object empty-slot unmap-then-touch last-call; do
     check "the program's entry: $name" 1 "$(has "^COLUMEN-TEST $name ok\$")"
 done
+check "the program stopped its own thread and the core was left with none" 1 "$(has '^columen: the first program left the core$')"
 check "no line of the test image says FAILED" 0 "$(has 'FAILED')"
 # A processor reports the step of the call made with the trap flag
 # at the first instruction of the kernel's entry, once; this

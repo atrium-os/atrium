@@ -215,6 +215,7 @@ impl Platform for Machine {
             0x8000_0000 => [0x8000_0008, 0, 0, 0],
             0x8000_0001 => [0, 0, 0, 1 << 11 | 1 << 20 | 1 << 26 | 1 << 27 | 1 << 29],
             0x8000_0007 => [0, 0, 0, 1 << 8],
+            0x8000_0008 => [0, 1 << 12, 0, 0],
             _ => [0; 4],
         };
         if let Some((l, register, bit)) = self.lacks {
@@ -1688,6 +1689,7 @@ mod first_cell {
                 mask: 0,
                 fresh: 0,
                 saved_word: 0,
+                barrier: true,
                 units: &[],
             },
         )
@@ -1761,7 +1763,7 @@ mod first_cell {
     fn built() -> (Machine, Booted<Memory>, Cell, Vec<u8>) {
         let file = elf(ENTRY, &parts());
         let (m, mut b, _) = booted(&file);
-        let cell = first::build_from(&mut b, &m, &mut real()).unwrap();
+        let cell = first::build_from(&mut b, m.words(), m.direct(), &mut real()).unwrap();
         (m, b, cell, file)
     }
 
@@ -2208,7 +2210,7 @@ mod first_cell {
                 let block_end = block.base + (1 << block.bits);
                 assert!(block_end <= at || end <= block.base, "{block:x?}");
             }
-            first::build_from(&mut b, &m, &mut real()).unwrap();
+            first::build_from(&mut b, m.words(), m.direct(), &mut real()).unwrap();
             assert_eq!(bytes_at(&m.memory, at, file.len()), file, "{at:#x}");
         }
         // A file where the map has no memory stops the boot.
@@ -2267,7 +2269,7 @@ mod first_cell {
         let (m, mut b, _, _) = built();
         assert!(b.kernel.first_cell().is_none());
         assert_eq!(
-            first::build_from(&mut b, &m, &mut real()),
+            first::build_from(&mut b, m.words(), m.direct(), &mut real()),
             Err(Refused::NotFirst)
         );
     }
@@ -2281,7 +2283,7 @@ mod first_cell {
         let mut b = b.unwrap();
         assert_eq!(b.told.task, None);
         assert_eq!(
-            first::build_from(&mut b, &m, &mut real()),
+            first::build_from(&mut b, m.words(), m.direct(), &mut real()),
             Err(Refused::NoFile)
         );
         assert!(b.kernel.first_cell().is_some());
@@ -2289,7 +2291,7 @@ mod first_cell {
         let refused = |parts: &[Part], entry: u64| {
             let (m, mut b, _) = booted(&elf(entry, parts));
             let before = m.memory.words.borrow().clone();
-            let r = first::build_from(&mut b, &m, &mut real());
+            let r = first::build_from(&mut b, m.words(), m.direct(), &mut real());
             assert_eq!(*m.memory.words.borrow(), before, "nothing is written");
             assert!(b.kernel.first_cell().is_some());
             r.unwrap_err()
@@ -2323,6 +2325,8 @@ mod first_cell {
         memory: Memory,
         roots: Vec<u64>,
         pages: Vec<u64>,
+        msrs: Vec<(u32, u64)>,
+        fills: u32,
         refuses: bool,
     }
 
@@ -2333,12 +2337,16 @@ mod first_cell {
         fn forget_page(&mut self, at: u64) {
             self.pages.push(at);
         }
-        fn write_msr(&mut self, _: u32, _: u64) {}
+        fn write_msr(&mut self, msr: u32, value: u64) {
+            self.msrs.push((msr, value));
+        }
         fn save(&mut self, _: u64, _: u64) {}
         fn restore(&mut self, _: u64, _: u64) -> bool {
             !self.refuses
         }
-        fn fill_return_stack(&mut self) {}
+        fn fill_return_stack(&mut self) {
+            self.fills += 1;
+        }
         fn load_word(&self, at: u64) -> u64 {
             self.memory.load(at)
         }
@@ -2361,11 +2369,19 @@ mod first_cell {
     }
 
     fn runs() -> Runs {
+        runs_on(true)
+    }
+
+    /// The same on a processor that has the predictor's command or,
+    /// as a smoke build runs, has it not.
+    fn runs_on(barrier: bool) -> Runs {
         let (m, mut b, cell, _) = built();
         let cpu = Wired {
             memory: m.memory.clone(),
             roots: Vec::new(),
             pages: Vec::new(),
+            msrs: Vec::new(),
+            fills: 0,
             refuses: false,
         };
         let mut hw = Hw::new(
@@ -2377,6 +2393,7 @@ mod first_cell {
                 mask: b.facts.extended.mask,
                 fresh: 0x7ffe_0000,
                 saved_word: b.facts.extended.saved_word(),
+                barrier,
                 units: &[],
             },
         )
@@ -2653,6 +2670,22 @@ mod first_cell {
     /// `Frame.Unmap` made by the program: when the call has answered,
     /// the page is out of the tables and this processor was told to
     /// forget it.
+    /// Before a core runs in an address space it has not learned,
+    /// the predictors forget: by the command where the processor has
+    /// it, and by filling the return stack everywhere. A build for an
+    /// emulator without the command never writes the register, which
+    /// is not there to write.
+    #[test]
+    fn the_predictor_is_told_to_forget_only_where_it_can_be_told() {
+        use columen_hal::x86_64::msr;
+        let with = runs_on(true);
+        assert_eq!(with.hw.cpu().msrs, [(msr::PREDICTOR_COMMAND, msr::BARRIER)]);
+        assert_eq!(with.hw.cpu().fills, 1);
+        let without = runs_on(false);
+        assert_eq!(without.hw.cpu().msrs, []);
+        assert_eq!(without.hw.cpu().fills, 1);
+    }
+
     #[test]
     fn a_page_unmapped_by_a_call_is_forgotten_before_the_call_answers() {
         let mut w = runs();
@@ -2664,6 +2697,13 @@ mod first_cell {
         let (went, status) = w.method(seed, Method::FrameUnmap, 0);
         assert_eq!((went, status), (Went::Back, 0));
         assert_eq!(w.hw.cpu().pages, [first::SEED]);
+        // No core but this one has started, so none was interrupted.
+        assert!(w
+            .hw
+            .cpu()
+            .msrs
+            .iter()
+            .all(|(msr, _)| *msr != columen_hal::x86_64::msr::INTERRUPT_COMMAND));
         let left = reachable(&w.m.memory, w.top);
         assert!(left.iter().all(|(at, _)| *at != first::SEED));
         // Nothing else went, and the core still runs the thread in

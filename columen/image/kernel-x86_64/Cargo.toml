@@ -45,3 +45,4 @@ multiple_unsafe_ops_per_block = "deny"
 columen-arch-x86_64 = { path = "../../arch-x86_64", features = ["entry"] }
 columen-hal = { path = "../../hal" }
 columen-kernel = { path = "../../kernel" }
+columen-abi = { path = "../../abi" }

@@ -47,9 +47,17 @@ dependencies = [
 name = "columen-image-kernel-x86_64"
 version = "0.0.1"
 dependencies = [
+ "columen-abi",
  "columen-arch-x86_64",
  "columen-hal",
  "columen-kernel",
+]
+
+[[package]]
+name = "columen-image-root-x86_64"
+version = "0.0.1"
+dependencies = [
+ "columen-abi",
 ]
 
 [[package]]

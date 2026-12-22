@@ -633,6 +633,21 @@ struct Line {
 }
 
 impl<'a> Info<'a> {
+    /// How many words the boot information has, from its first
+    /// [`HEADER_WORDS`] words: what a program asks before it reads
+    /// the rest. `None` if those are not the beginning of one.
+    #[must_use]
+    pub fn length(header: &[u64]) -> Option<usize> {
+        if header.len() < usize::from(HEADER_WORDS) || header.first() != Some(&MAGIC) {
+            return None;
+        }
+        let total = header.get(at::WORDS).copied()?;
+        if total < u64::from(HEADER_WORDS) || total > MOST_WORDS {
+            return None;
+        }
+        usize::try_from(total).ok()
+    }
+
     /// Read `words`, which may be more than the boot information
     /// takes (the rest of its last frame).
     ///
