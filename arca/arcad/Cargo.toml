@@ -52,6 +52,7 @@ serde_json = { version = "1", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 
 [dev-dependencies]
+arca-pass = { path = "../arca-pass" }
 mail-proto = { path = "../../mail/mail-proto" }
 serde = "1"
 serde_json = "1"

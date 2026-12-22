@@ -646,6 +646,20 @@ fn osc_7770_pkg_requests() {
         t.feed(&v);
         assert_eq!(t.take_ask(), None, "{:?}", String::from_utf8_lossy(bad));
     }
+    // pass: arca-pass's words, canonical only.
+    t.feed(b"\x1b]7770;pass;list\x07");
+    assert_eq!(t.take_ask().as_deref(), Some("pass list"));
+    t.feed(b"\x1b]7770;pass;new https://example.org me\x07");
+    assert_eq!(t.take_ask().as_deref(), Some("pass new https://example.org me"));
+    assert_eq!(crate::check_ask("pass new https://example.org me").as_deref(), Some("pass new https://example.org me"));
+    for bad in [&b"list x"[..], b"new Example.org me", b"show 1234", b"reveal 00112233445566778899aabbccddeeff", b""] {
+        let mut v = b"\x1b]7770;pass;".to_vec();
+        v.extend_from_slice(bad);
+        v.push(7);
+        t.feed(&v);
+        assert_eq!(t.take_ask(), None, "{:?}", String::from_utf8_lossy(bad));
+    }
+    assert_eq!(crate::check_ask("pass new https://EXAMPLE.org me"), None, "checked again off the wire");
     t.feed(b"\x1b]7770;rm;x\x07");
     assert_eq!(t.take_ask(), None, "an unknown kind");
     // Nothing shows on the screen.

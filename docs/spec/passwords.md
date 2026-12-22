@@ -381,3 +381,45 @@ Build order: P3a arcad (`WS_ASK`, `Label::Workspace`, op policy), P3b
 portcullisd's `WorkspaceAsk` (rule in portcullis-policy, host-tested),
 P3c the Terminal and `/atrium/bin/arca-pass`, P3d show/copy opening the
 window.
+
+### 12.2 As built: P3a to P3c (2026-12-22)
+
+- **arcad** (P3a): `ws_op::WS_ASK` (0x110) only from root (the
+  `PrintBroker` label, which is root's), body `str user | str persona | str
+  workspace | u16 op | body`, run as `Label::Workspace` (never from a uid).
+  `workspace_pw` allows `PW_LIST`, `PW_DELETE` (sheet first: "Workspace
+  “W” asks: Delete the sign-in …") and `PW_SET` new with a generated
+  password, nothing else. Tests: `arca/arcad/tests/workspace_ask.rs`.
+- **portcullisd** (P3b): `Request::WorkspaceAsk { name, service,
+  service_op, body, activation }` → `WorkspaceAsked { status, body }`.
+  The caller shows the workspace's consoles (or is an IDE given it); the
+  service is on `portcullis_policy::workspace_ask::SERVICES` (`arca`); the
+  persona is the workspace's; the APPROVE press is spent last.
+- **arca-pass** (`arca/arca-pass/`, no dependencies): the words
+  (`PassOp`, canonical or refused: a site as arcad spells it, an account
+  with no control, space or bidi character), the question (an item is
+  never named: arcad's sheet names it), arcad's bodies, the list parsed
+  and printed (TSV or JSON, store text cleaned of control and bidi
+  characters), and the answer frames: `ESC ] 7770 ; ok ; status ; left ;
+  base64 BEL CR`, at most 768 bytes each (a FreeBSD pty's input queue is
+  1920 at 9600), the rest fetched with `more` without a press for 30 s.
+  arcad's tests check its constants, bodies, list reading and site
+  spelling against arcad's own (`arca_pass_matches_arcad`).
+- **The Terminal** (P3c): stoa-term takes `pass` with `PassOp`;
+  `atrium-term-socket` asks off the window's thread (`PassJob`), and types
+  an answer only while the pty reads quietly: `stoa::quiet` (ECHO off,
+  ICANON on; a shell's line editor runs with ICANON off), checked when the
+  request comes and for every frame. For a Stoa tab stoad drops a `pass`
+  request from a pty that isn't quiet and types answers sent as the new
+  `Control::QuietInput` (18) only into a quiet pty. A request from a pty
+  that echoes gets no answer at all.
+- **`/atrium/bin/arca-pass`** (`portcullis/portcullisd/src/ws-bin/arca-pass`,
+  written by portcullisd as `pkg` is): talks to `/dev/tty` so `list` can be
+  piped, sets `-echo icanon icrnl`, refuses control characters and `;`,
+  spells a bare host as `https://host`, decodes the frames, and exits with
+  arcad's status. `scripts/arca-pass-script-test.py` runs it under a real
+  pty (19 checks; removing `-echo` fails one).
+- Limits: `list` gives the first page (one press is one answer; the list
+  says when Passwords has more). `show` and `copy` answer "not yet" until
+  P3d opens Passwords on the item.
+

@@ -257,12 +257,18 @@ case "$reply" in
 esac
 "#;
 
+/// `arca-pass` (passwords.md §12): the person's sign-ins, asked of the
+/// terminal it runs in (OSC 7770 `pass`, `arca_pass` has the words and the
+/// framed answers), which answers only while the tty reads quietly.
+/// Tested by scripts/arca-pass-script-test.py.
+const PASS_WRAPPER: &str = include_str!("ws-bin/arca-pass");
+
 /// Write the workspace tools (once per change), root's and read-only.
 fn ensure_ws_bin() -> Result<PathBuf, String> {
     let dir = PathBuf::from(WS_BIN);
     fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o755));
-    for (name, text) in [("pkg", PKG_WRAPPER), ("atrium-run", RUN_WRAPPER)] {
+    for (name, text) in [("pkg", PKG_WRAPPER), ("atrium-run", RUN_WRAPPER), ("arca-pass", PASS_WRAPPER)] {
         let f = dir.join(name);
         if fs::read_to_string(&f).ok().as_deref() != Some(text) {
             let tmp = dir.join(format!(".{name}.new"));

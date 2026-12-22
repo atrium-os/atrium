@@ -17,6 +17,16 @@
 //!   program's path), or `ok;1` with the error shown. The app starts when
 //!   the debugger connects (dev-tools.md §7.3).
 //!
+//! - `ESC ] 7770 ; pass ; <words> BEL` from `/atrium/bin/arca-pass`
+//!   (passwords.md §12): "<workspace> asks to list your sign-ins" (or to
+//!   save a new one, or delete one) with the verb and Cancel. The verb sends
+//!   portcullisd `WorkspaceAsk` for arcad with the press, off the window's
+//!   thread (a delete waits for arcad's own sheet), and answers in
+//!   `arca_pass::frames`. These answers carry the person's data, so they
+//!   are typed only while the pty reads quietly (`stoa::quiet`, checked when
+//!   the request comes and again for each frame; stoad checks for a Stoa
+//!   tab), and a request from a pty that echoes is dropped unanswered.
+//!
 //! Cancel (or Esc) answers `cancel`. Answers go on the pty's input.
 
 use std::fs::File;
@@ -45,6 +55,7 @@ pub enum Ask {
     Pkg(String),
     Run(String),
     Debug(String),
+    Pass(arca_pass::PassOp),
 }
 
 impl Ask {
@@ -54,6 +65,7 @@ impl Ask {
             ("pkg", w) => Some(Ask::Pkg(w.to_string())),
             ("run", f) => Some(Ask::Run(f.to_string())),
             ("debug", f) => Some(Ask::Debug(f.to_string())),
+            ("pass", w) => Some(Ask::Pass(arca_pass::PassOp::parse(w.as_bytes())?)),
             _ => None,
         }
     }
@@ -64,6 +76,7 @@ impl Ask {
             Ask::Pkg(words) => (format!("{ws} asks to run: pkg {words}"), "Install"),
             Ask::Run(folder) => (format!("{ws} asks to Run {folder}"), "Run"),
             Ask::Debug(folder) => (format!("{ws} asks to Debug {folder}"), "Debug"),
+            Ask::Pass(op) => op.question(ws),
         }
     }
 }
@@ -96,6 +109,73 @@ pub fn debug(ws: &str, folder: &str, activation: [u8; 16]) -> Result<(String, St
         Ok(Response::Error { message }) => Err(message),
         other => Err(format!("{other:?}")),
     }
+}
+
+/// An `arca-pass` ask on its way to arcad, off the window's thread: the
+/// answer's frames come back on `rx`, and a byte on `wake` says so.
+pub struct PassJob {
+    pub wake: std::os::unix::net::UnixStream,
+    pub rx: std::sync::mpsc::Receiver<Vec<Vec<u8>>>,
+}
+
+impl PassJob {
+    pub fn fd(&self) -> i32 {
+        self.wake.as_raw_fd()
+    }
+
+    /// Ask arcad, through portcullisd, for `op` of workspace `ws`, spending
+    /// the press `activation`.
+    pub fn start(ws: &str, op: arca_pass::PassOp, activation: [u8; 16]) -> std::io::Result<PassJob> {
+        let (wake, mut tell) = std::os::unix::net::UnixStream::pair()?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ws = ws.to_string();
+        std::thread::spawn(move || {
+            let _ = tx.send(pass_answer(&ws, &op, activation));
+            let _ = std::io::Write::write_all(&mut tell, b"!");
+        });
+        Ok(PassJob { wake, rx })
+    }
+}
+
+/// The frames that answer `op`: arcad's status and what it gave, in words.
+fn pass_answer(ws: &str, op: &arca_pass::PassOp, activation: [u8; 16]) -> Vec<Vec<u8>> {
+    use arca_pass::{frames, hex, list_json, list_text, parse_list, status_words, PassOp};
+    let Some((code, body)) = op.request() else {
+        return frames(12, b"not here: open Passwords for that\n");
+    };
+    let asked = connect().and_then(|mut s| {
+        let _ = s.set_read_timeout(Some(Duration::from_secs(310)));
+        let req = Request::WorkspaceAsk { name: ws.into(), service: "arca".into(), service_op: code, body, activation };
+        match round_trip(&mut s, &req) {
+            Ok(Response::WorkspaceAsked { status, body }) => Ok((status, body)),
+            Ok(Response::Error { message }) => Err(message),
+            other => Err(format!("{other:?}")),
+        }
+    });
+    let (status, body) = match asked {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("atrium-term-socket: arca-pass in {ws}: {e}");
+            return frames(7, b"portcullisd refused the request\n");
+        }
+    };
+    if status != arca_pass::wire::OK {
+        return frames(status, format!("{}\n", status_words(status)).as_bytes());
+    }
+    let text = match op {
+        PassOp::List { json } => match parse_list(&body) {
+            Some((rows, more)) if *json => list_json(&rows, more),
+            Some((rows, more)) => list_text(&rows, more),
+            None => return frames(7, b"an odd answer from Arca\n"),
+        },
+        PassOp::New { .. } => match <[u8; 16]>::try_from(body.as_slice()) {
+            Ok(id) => format!("{}\n", hex(&id)).into_bytes(),
+            Err(_) => return frames(7, b"an odd answer from Arca\n"),
+        },
+        PassOp::Delete(_) => b"deleted: it stays in Passwords' Recently deleted for 30 days\n".to_vec(),
+        _ => Vec::new(),
+    };
+    frames(0, &text)
 }
 
 fn connect() -> Result<std::os::unix::net::UnixStream, String> {

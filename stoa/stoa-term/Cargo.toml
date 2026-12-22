@@ -17,6 +17,8 @@ path = "src/lib.rs"
 vte = "0.13"
 # Display width of a character (MIT OR Apache-2.0), for wide characters.
 unicode-width = "0.1"
+# A workspace's `arca-pass` words (no dependencies of its own).
+arca-pass = { path = "../../arca/arca-pass" }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

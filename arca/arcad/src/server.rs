@@ -5091,5 +5091,5 @@ fn zeroize_array(b: &mut [u8; 32]) {
 #[cfg(all(feature = "legacy-smime-integration", any(target_os = "freebsd", all(test, feature = "host-openssl-tests"))))]
 pub use smime::integration;
 mod smime;
-mod passwords;
+pub mod passwords;
 pub use passwords::{parse_recipient, recipient_text};

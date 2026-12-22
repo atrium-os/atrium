@@ -24,6 +24,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "arca-pass"
+version = "0.1.0"
+
+[[package]]
 name = "arca-store"
 version = "0.1.0"
 dependencies = [
@@ -38,6 +42,7 @@ dependencies = [
 name = "arcad"
 version = "0.1.0"
 dependencies = [
+ "arca-pass",
  "arca-store",
  "atrium-tpm",
  "chacha20poly1305",

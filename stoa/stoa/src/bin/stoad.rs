@@ -1355,6 +1355,7 @@ fn recv_loop(name: String, state: Arc<SessionState>, udp: Link, reg: Reg) {
         // Set when this datagram changed persisted structure (windows/panes/
         // layout/active/size) → snapshot the session table after unlocking.
         let mut structural = false;
+        let mut quiet_out: Option<(i32, Vec<u8>)> = None;
         let action: Option<(MsgType, Option<i32>, Vec<u8>)> = {
             let mut inner = state.inner.lock().unwrap();
             match Envelope::decode(&inner.key, &buf[..n]) {
@@ -1445,6 +1446,15 @@ fn recv_loop(name: String, state: Arc<SessionState>, udp: Link, reg: Reg) {
                                 Some(Control::PaneSwitch) => {
                                     pane_switch(&mut inner);
                                     structural = true;
+                                }
+                                // An answer with the person's data: only to a
+                                // pty that reads quietly (`stoa::quiet`), and
+                                // checked now, as it is typed.
+                                Some(Control::QuietInput(b)) => {
+                                    match inner.active_pty() {
+                                        Some(fd) if stoa::quiet(fd) => quiet_out = Some((fd, b)),
+                                        _ => eprintln!("stoad: {name:?}: a quiet answer for a pty that echoes; dropped"),
+                                    }
                                 }
                                 // Client opts into grid-sync: OUTPUT becomes
                                 // encoded StateDiffs. Force a full repaint.
@@ -1540,6 +1550,9 @@ fn recv_loop(name: String, state: Arc<SessionState>, udp: Link, reg: Reg) {
         }
         if let Some((MsgType::Input, Some(fd), payload)) = action {
             write_all_fd(fd, &payload);
+        }
+        if let Some((fd, b)) = quiet_out {
+            write_all_fd(fd, &b);
         }
         // Persist after the session lock is released (reg→inner order).
         if structural {
@@ -1967,6 +1980,17 @@ fn reader(name: String, win_idx: usize, pane_idx: usize, pty_fd: i32, state: Arc
             // Only from the pane that has the keys: the answer goes there.
             let has_keys = inner.active == win_idx
                 && inner.windows.get(win_idx).and_then(|w| w.active()).is_some_and(|p| p.pty_fd == inner.windows[win_idx].panes[pane_idx].pty_fd);
+            // A request that carries the person's data is answered only
+            // to a pty reading quietly; one asked from a shell's prompt (or
+            // with echo on) is dropped here, never shown.
+            let ask = ask.filter(|a| {
+                let fd = inner.windows[win_idx].panes[pane_idx].pty_fd;
+                let ok = !a.starts_with("pass ") || stoa::quiet(fd);
+                if !ok {
+                    eprintln!("stoad: a pass request from a pty that echoes; dropped");
+                }
+                ok
+            });
             if ask.is_some() && has_keys {
                 inner.pending_ask = ask;
             }

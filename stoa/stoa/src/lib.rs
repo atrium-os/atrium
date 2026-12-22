@@ -104,6 +104,12 @@ pub enum Control {
     /// this session's OUTPUT datagrams from raw bytes to encoded `StateDiff`
     /// grid updates (self-healing on a flaky link). Triggers a full repaint.
     SyncMode,
+    /// Client → server: an answer to a request that carries the person's
+    /// data (a workspace's `arca-pass`, passwords.md §12.1). stoad types it
+    /// into the active pane only while that pty has ECHO off and ICANON on
+    /// ([`quiet`]), as the asking script sets it; otherwise it is dropped,
+    /// so it can't land in a shell's line editor.
+    QuietInput(Vec<u8>),
 }
 
 impl Control {
@@ -128,6 +134,11 @@ impl Control {
             Control::SplitHorizontal => vec![15],
             Control::PaneSwitch => vec![16],
             Control::SyncMode => vec![17],
+            Control::QuietInput(b) => {
+                let mut v = vec![18];
+                v.extend_from_slice(b);
+                v
+            }
         }
     }
     pub fn decode(payload: &[u8]) -> Option<Control> {
@@ -149,9 +160,25 @@ impl Control {
             15 => Some(Control::SplitHorizontal),
             16 => Some(Control::PaneSwitch),
             17 => Some(Control::SyncMode),
+            18 => Some(Control::QuietInput(payload[1..].to_vec())),
             _ => None,
         }
     }
+}
+
+/// Whether the terminal on `fd` (a pty, either side) reads a line with
+/// nothing echoed: ECHO off and ICANON on, as a script asking for a
+/// password, or `arca-pass` waiting for its answer, sets it. A shell's line
+/// editor runs with ICANON off, so an answer never becomes a command line.
+/// `false` when the modes can't be read.
+pub fn quiet(fd: i32) -> bool {
+    // SAFETY: an all-zero termios is a valid value for tcgetattr to fill.
+    let mut t: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: `t` is a live, writable termios; a bad fd returns -1.
+    if unsafe { libc::tcgetattr(fd, &mut t) } != 0 {
+        return false;
+    }
+    t.c_lflag & libc::ECHO == 0 && t.c_lflag & libc::ICANON != 0
 }
 
 /// True if `seq` reveals a lost server→client datagram: the highest seq seen
@@ -324,12 +351,12 @@ mod verification {
                 assert_eq!(w, buf[1]);
             }
             Some(_) => {
-                assert!(len >= 1 && (4..=17).contains(&buf[0]));
+                assert!(len >= 1 && (4..=18).contains(&buf[0]));
             }
             None => {
                 assert!(
                     len == 0
-                        || !(4..=17).contains(&buf[0])
+                        || !(4..=18).contains(&buf[0])
                         || (buf[0] == 5 && len < 5)
                         || (buf[0] == 8 && len < 2)
                 );
