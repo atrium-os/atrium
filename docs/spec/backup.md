@@ -312,3 +312,113 @@ on a backup disk keep its salt (it must, for keyed ids of a salted domain)?
   caught; two that survive are checks the load already made (the
   rewrite's kind check, the B-tree key order that the range check
   subsumes).
+
+## 12. B1 plan: the kernel half (2026-12-22, for review)
+
+B1 puts the B0 core into tessera_fs behind one device node. Nothing here runs
+until a VM check passes (Shankar's OK for the run).
+
+### 12.1 The node and its sessions
+
+- `/dev/tessera_backup` (root:wheel 0600), made by tessera_fs at load. jaild
+  exposes it only in `horreumd`'s jail (a devfs ruleset named in its
+  manifest's `backup` system grant; the VM check asks the kernel that the
+  rule exists and that no other jail sees the node). Every ioctl below is
+  refused (EPERM) on any other descriptor; there is no `vop_ioctl` path.
+- A session belongs to one open of the node (`devfs_set_cdevpriv`) and dies
+  with it: a killed `horreumd` leaves no half-held snapshot. One send and one
+  receive (or one restore) per open, 4 opens at most.
+
+### 12.2 Send
+
+`BK_SEND_BEGIN {volume uuid, domain id, recv session or none}` finds the
+mounted volume by uuid, so `horreumd` needs no path into a persona. It
+refuses (BK-M2), each with a test:
+- a domain with no key group (a system or plain domain): EPERM;
+- a group whose key isn't loaded: ENOKEY (nothing is ever sent decrypted;
+  there is no plain mode in this interface at all);
+- a volume that is itself a backup volume: EINVAL.
+It commits, holds that commit's snapshot for the session (GC anchoring as a
+held snapshot), reads the domain's inode records from the snapshot's inode
+tree, and builds the version's INODE_SET (sealed chunks of 256 records by
+`ino >> 8`, then the set) in kernel memory. `BK_SEND_NEXT {buf, len <= 1 MiB}`
+fills the caller's buffer with the next stream bytes (header, then HAS or BLOB
+records in `tessera_ss_walk` order, then the footer) and returns 0 at the end.
+Blobs go as stored: their sealed bytes read from the group's packs, never
+opened to send; manifests are opened (in kernel) only to walk. When the begin
+names a receive session on the same open, the walk asks that session's
+volume whether it holds each id (HAVE in kernel: an incremental send carries
+only new blobs, and `horreumd` learns no ids of its own).
+
+### 12.3 Receive
+
+`BK_RECV_BEGIN {backup volume uuid}` refuses a target whose superblock lacks
+the new `TESSERA_COMPAT_BACKUP` flag (set only by the backup disk's format)
+with EINVAL. `BK_RECV_PUT {buf, len <= 1 MiB}` feeds `tessera_ss_receive`
+through an in-kernel queue; the receiver's key for the group must be loaded
+(the persona's K_p is on the machine), every blob is opened, re-ided and
+wiped, and its sealed bytes go to a new pre-sealed pack add (the bytes as
+they came, in a pack of that group on the backup volume, keyed by
+(key uuid, group id) so two machines' groups never meet). Packs are pending
+under an `__open_xfers` GC root until `BK_RECV_END`, which checks the
+closure (`tessera_ss_walk` with every id present), runs
+`tessera_version_load` (the tree check), and only then records the version
+as a GC root `backup/<generation>` naming the INODE_SET id. Any failure, a
+cut stream or a closed descriptor drops the pending packs. A generation at or
+below the newest version is refused (rollback, B0-L2). The group and domain
+records come from the stream header, MAC-checked with the key.
+
+### 12.4 GC learns versions
+
+A GC root whose pinned hash is an INODE_SET (a new root flag `VERSION`) is
+walked with `tessera_ss_walk` (its fetch is the volume's sealed fetch, its
+visit marks live) when its group's key is loaded; when it is locked, the
+group's packs are kept whole, as GC already does for locked groups. Dropping
+a version is removing its root; the next GC frees what no other version
+holds. Test: two versions sharing blobs, drop one, everything the other
+needs is still there and the rest is freed.
+
+### 12.5 Restore
+
+`BK_RESTORE {backup volume uuid, version id, target dir fd}`: the dir fd comes
+from the person (Files' or the picker's new folder, passed to `horreumd`),
+so `horreumd` chooses no place in a persona. The target must be an empty
+directory on a live Tessera volume, in a domain whose group is the version's
+(same group id and key uuid: the same persona, or the persona restored on a
+new machine). Then, in this order:
+1. load and check the version (`tessera_version_load`);
+2. reserve `tessera_version_count` numbers in one step under `flush_mtx`
+   (VR-L1), with `ino_limit` the volume's walk limit, and check
+   (`tessera_version_restore_check`);
+3. copy, sealed and unchanged, every closure blob the target volume lacks
+   (pre-sealed pack add again);
+4. `tessera_version_restore_record` for each kept record, its rebuilt
+   directory manifests published into the target group, the owner from the
+   target directory (the persona's uid and gid);
+5. write the records and repoint the target directory at the rebuilt root
+   manifest in one commit. Until then nothing names the new records, so a
+   failure leaves the folder empty and the reserved numbers unused.
+
+Opens are capped across steps 1 and 4 (one `max_nodes` budget, a sysctl,
+default 1 << 22). A version is restored as a whole folder; single files come
+from the version mount (B3: the INODE_SET as a private inode table,
+read-only, `nosuid,noexec`).
+
+### 12.6 Kernel stack
+
+The kmod's stack is 16 KiB and stack overflows have happened before
+(#114). `tessera_ss_walk` and the load are iterative; `vr_node` is recursive
+to depth 32 and becomes an explicit stack before it goes into the kmod
+(a host test at depth 32 stays).
+
+### 12.7 The VM check (`scripts/backup-vm-check.sh`, `gate.sh`)
+
+On an arm64 Vaahana guest booted on kernel.atrium, with two md-backed
+Tessera volumes (a persona volume with a key group, a backup volume):
+send, receive and restore a tree, and compare names, modes, sizes and
+contents; an incremental send after one file changes is small; each BK-M2
+refusal; a cut stream leaves no version and its packs go at the next GC;
+restoring twice into two folders gives disjoint numbers (overlap, B0-M1);
+a setuid file of another uid comes back owned by the persona without
+setuid, and a device record is dropped (B0-M2); the node is absent in
+another jail; GC with two versions as 12.4.
