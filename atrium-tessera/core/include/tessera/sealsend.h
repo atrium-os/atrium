@@ -213,6 +213,7 @@ typedef struct {
 	uint32_t                n;
 	uint32_t                root;     /* index of the root directory */
 	uint32_t                unreached; /* inodes no entry names (dropped) */
+	uint32_t                skipped;  /* devices, fifos, sockets (dropped) */
 } tessera_version_t;
 
 /* Walk the version (as tessera_ss_walk, same bounds) and check its tree:
@@ -232,6 +233,10 @@ int  tessera_version_find(const tessera_version_t *v, uint64_t ino);
  * rank among reached non-root inodes. 0 for an unreached or unknown one. */
 uint64_t tessera_version_renumber(const tessera_version_t *v, uint64_t ino,
          uint64_t root_to, uint64_t first_free);
+
+/* How many numbers a restore takes besides the root's: reserve
+ * [first_free, first_free + count) in one step before writing anything. */
+uint32_t tessera_version_count(const tessera_version_t *v);
 
 /* v1 xattrs are inline in XATTR_STORE manifests and there are no ACLs, so
  * the walk follows everything a version holds. Once blob-valued xattrs or
@@ -254,6 +259,43 @@ int tessera_inode_restore_clean(tessera_inode_record_t *r,
  * says, 1..TESSERA_RESTORE_SYMLINK_MAX bytes, no NUL. 1 when it passes. */
 int tessera_restore_symlink_ok(const uint8_t *target, size_t len,
         const tessera_inode_record_t *r);
+
+/* ── a version restored (backup.md §11.1, B1) ──────────────────────── */
+
+/* A rebuilt directory manifest, sealed, for the restore's store (pending
+ * until the restore commits, as tessera_ss_receive's). */
+typedef int (*tessera_vr_store_fn)(void *ctx, const tessera_hash_t id,
+        const uint8_t *sealed, size_t len);
+
+#define TESSERA_RESTORE_DIR_DEPTH   32u      /* as the kmod's B-tree walk */
+#define TESSERA_RESTORE_DIR_ENTRIES 65536u   /* entries in one node */
+
+typedef struct {
+	const tessera_ss_walk_t        *w;   /* keys, fetch, max_nodes per dir */
+	const tessera_version_t        *v;   /* loaded and checked */
+	const tessera_restore_policy_t *policy;
+	uint64_t            root_to;     /* the restore's directory */
+	uint64_t            first_free;  /* first reserved number */
+	uint64_t            ino_limit;   /* largest number the volume takes */
+	tessera_vr_store_fn store;
+	void               *ctx;
+} tessera_version_restore_t;
+
+/* VR-L1: first_free is a user number, the reserved range ends at or below
+ * ino_limit (<= UINT32_MAX: numbers are 32-bit in the volume) without
+ * wrapping, and root_to is outside it. */
+int tessera_version_restore_check(const tessera_version_restore_t *r);
+
+/* Record `i` of v as the restore writes it: its new number, recounted
+ * nlink, cleaned (tessera_inode_restore_clean), a symlink's target
+ * checked, and a directory's manifest rebuilt in the same shape (flat,
+ * 2L, B-tree; keys kept) with the new numbers, each node sealed into
+ * `store`. Entries for dropped types go; names are checked (VR-L2: no
+ * empty, ".", "..", '/', NUL, overlong or repeated name); an entry hashed
+ * outside the range its parent routes to is refused. ENOENT for a dropped
+ * record. */
+int tessera_version_restore_record(const tessera_version_restore_t *r,
+        uint32_t i, tessera_inode_record_t *out);
 
 #ifdef __cplusplus
 }

@@ -786,6 +786,23 @@ tessera_manifest_dir_btree_leaf_at(const tessera_manifest_parser_t *p,
 
 #endif /* TESSERA_RUST_DECODE */
 
+/* The idx-th key (max_name_hash) of an INNER DIRECTORY_BTREE node: the
+ * same record inner_at reads, both builds. */
+int
+tessera_manifest_dir_btree_inner_key_at(const tessera_manifest_parser_t *p,
+                                        uint32_t idx, uint64_t *out_key)
+{
+	if (p == NULL || out_key == NULL) return TESSERA_EINVAL;
+	if (p->header.manifest_kind != TESSERA_MFT_DIRECTORY_BTREE)
+		return TESSERA_EINVAL;
+	if (p->body_len < 8 || p->body[0] != 0) return TESSERA_EINVAL;
+	size_t off = 8 + (size_t)idx * (8 + TESSERA_HASH_SIZE);
+	if (off < 8 || off + 8 + TESSERA_HASH_SIZE > p->body_len)
+		return TESSERA_ENOENT;
+	memcpy(out_key, p->body + off, 8);
+	return TESSERA_OK;
+}
+
 void
 tessera_manifest_parser_free(tessera_manifest_parser_t *p)
 {

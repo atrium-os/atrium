@@ -287,3 +287,28 @@ on a backup disk keep its salt (it must, for keyed ids of a salted domain)?
   0). Flat, two-level and B-tree directories are read alike. The sealsend
   header says that xattrs and ACLs restore only after the cleaning rules
   cover them (W-L3). Seven planted faults caught.
+- B1 core, the restore's rewrite (review VR-L1..L3 taken in):
+  `tessera_version_restore_record` gives a record as the restore writes it:
+  its new number, the recounted nlink, cleaned, a symlink's target checked,
+  and a directory's manifest rebuilt in its own shape (flat, 2L buckets,
+  B-tree nodes with their keys kept) with the new numbers, each node sealed
+  and handed to the restore's store. Devices, fifos and sockets are dropped
+  with the entries naming them (`skipped`). `tessera_version_count` is how
+  many numbers to reserve besides the root's; the kmod reserves
+  [first_free, first_free + count) under flush_mtx in one step before it
+  writes anything, and `tessera_version_restore_check` refuses a first_free
+  below FIRST_USER, a range past `ino_limit` (at most UINT32_MAX, and the
+  kmod passes its walk limit) or wrapping, and a root_to inside the range
+  (VR-L1). A kept child without a number is EINVAL, never entry 0. Names: no
+  empty, ".", "..", '/', NUL or overlong name (in the load), no name twice
+  in a directory (EEXIST, in the rewrite), and every entry's name hash must
+  be in the range its bucket or B-tree key routes to (VR-L2). The walk ties
+  each reference to the manifest kinds it may name: a file's to inline or
+  chunk manifests, a directory's to directory kinds, a symlink's, xattrs',
+  a 2L bucket, a B-tree child, a chunk-tree child; a device, fifo or socket
+  has none. A blob met before under another reference is opened again for
+  its kind, within the walk's bound (VR-L3). New
+  `tessera_manifest_dir_btree_inner_key_at`. Eighteen planted faults
+  caught; two that survive are checks the load already made (the
+  rewrite's kind check, the B-tree key order that the range check
+  subsumes).

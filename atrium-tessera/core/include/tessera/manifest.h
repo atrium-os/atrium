@@ -148,6 +148,10 @@ int tessera_manifest_dir_btree_is_leaf(const tessera_manifest_parser_t *);
 int tessera_manifest_dir_btree_inner_at(const tessera_manifest_parser_t *,
                                         uint32_t idx, tessera_hash_t out_child);
 
+/* Its key: the largest name hash that child holds. Same errors. */
+int tessera_manifest_dir_btree_inner_key_at(const tessera_manifest_parser_t *,
+                                            uint32_t idx, uint64_t *out_key);
+
 /* Read the idx-th dirent (child inode + name) of a flat DIRECTORY manifest. */
 int tessera_manifest_dirent_at(const tessera_manifest_parser_t *, uint32_t idx,
                                uint64_t *out_inode, const char **out_name,

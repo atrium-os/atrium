@@ -703,22 +703,38 @@ tessera_inode_set_find(const tessera_inode_set_entry_t *e, uint32_t n,
 
 /* ── closure walk ─────────────────────────────────────────────────── */
 
-enum { W_MANIFEST = 1, W_DATA = 2 };
+/* What a reference may name, as a set of manifest kinds (VR-L3): an
+ * inode's type fixes the kinds of its manifest, and a manifest's kind the
+ * kinds of what it names. 0 is a data chunk, never opened. */
+#define K(k)       (1u << (k))
+#define W_DATA     0u
+#define W_FILE     (K(TESSERA_MFT_INLINE) | K(TESSERA_MFT_CHUNK_LIST) | \
+                    K(TESSERA_MFT_CHUNK_TREE))
+#define W_TREE     (K(TESSERA_MFT_CHUNK_LIST) | K(TESSERA_MFT_CHUNK_TREE))
+#define W_DIR      (K(TESSERA_MFT_DIRECTORY) | K(TESSERA_MFT_DIRECTORY_2L) | \
+                    K(TESSERA_MFT_DIRECTORY_BTREE))
+#define W_BUCKET   K(TESSERA_MFT_DIRECTORY)
+#define W_BTREE    K(TESSERA_MFT_DIRECTORY_BTREE)
+#define W_LINK     K(TESSERA_MFT_SYMLINK)
+#define W_XATTR    K(TESSERA_MFT_XATTR_STORE)
 
 typedef struct {
 	tessera_hash_t id;
-	uint8_t        kind;
+	uint16_t       kind;      /* the kinds it may be */
 } wnode_t;
 
 typedef struct {
 	wnode_t  *v;
 	uint32_t  n, cap, seen;
+	uint32_t  rechecks;      /* seen manifests opened again for their kind */
 	uint32_t  max;
 } wstack_t;
 
+static int wkind(const tessera_ss_walk_t *, const uint8_t *, uint16_t);
+
 static int
 wpush(const tessera_ss_walk_t *w, wstack_t *st, const uint8_t *id,
-    uint8_t kind)
+    uint16_t kind)
 {
 	int r;
 
@@ -728,8 +744,16 @@ wpush(const tessera_ss_walk_t *w, wstack_t *st, const uint8_t *id,
 		return (TESSERA_ETOOBIG);
 	if ((r = w->visit(w->ctx, id)) < 0)
 		return (r);
-	if (r == 1)
-		return (TESSERA_OK);
+	if (r == 1) {
+		/* Met before under another reference: the kind this one may
+		 * name is checked too (VR-L3), within the walk's bound. */
+		if (kind == W_DATA)
+			return (TESSERA_OK);
+		if (st->rechecks >= st->max)
+			return (TESSERA_ETOOBIG);
+		st->rechecks++;
+		return (wkind(w, id, kind));
+	}
 	if (r != 0)
 		return (TESSERA_EINVAL);
 	st->seen++;
@@ -795,7 +819,7 @@ wclose(uint8_t *pt, size_t len)
 /* The ids a manifest names, pushed for the walk. */
 static int
 wmanifest(const tessera_ss_walk_t *w, wstack_t *st, const uint8_t *pt,
-    size_t len)
+    size_t len, uint16_t may)
 {
 	tessera_manifest_parser_t *p = tessera_manifest_parse(pt, len);
 	uint32_t n;
@@ -803,6 +827,11 @@ wmanifest(const tessera_ss_walk_t *w, wstack_t *st, const uint8_t *pt,
 
 	if (p == NULL)
 		return (TESSERA_ECORRUPT);
+	if (tessera_manifest_parser_kind(p) >= 16 ||
+	    (may & K(tessera_manifest_parser_kind(p))) == 0) {
+		tessera_manifest_parser_free(p);
+		return (TESSERA_ECORRUPT);     /* a kind this reference can't name */
+	}
 	n = tessera_manifest_parser_count(p);
 	switch (tessera_manifest_parser_kind(p)) {
 	case TESSERA_MFT_INLINE:
@@ -822,7 +851,7 @@ wmanifest(const tessera_ss_walk_t *w, wstack_t *st, const uint8_t *pt,
 		for (uint32_t i = 0; i < n && err == TESSERA_OK; i++) {
 			tessera_tree_record_t t;
 			if ((err = tessera_manifest_tree_at(p, i, &t)) == TESSERA_OK)
-				err = wpush(w, st, t.child_manifest_hash, W_MANIFEST);
+				err = wpush(w, st, t.child_manifest_hash, W_TREE);
 		}
 		break;
 	case TESSERA_MFT_DIRECTORY_2L:
@@ -831,7 +860,7 @@ wmanifest(const tessera_ss_walk_t *w, wstack_t *st, const uint8_t *pt,
 			if ((err = tessera_manifest_dir_bucket_at(p, i, &b)) ==
 			    TESSERA_OK)
 				err = wpush(w, st, b.bucket_manifest_hash,
-				    W_MANIFEST);
+				    W_BUCKET);
 		}
 		break;
 	case TESSERA_MFT_DIRECTORY_BTREE:
@@ -842,7 +871,7 @@ wmanifest(const tessera_ss_walk_t *w, wstack_t *st, const uint8_t *pt,
 				if (r == TESSERA_ENOENT)
 					break;
 				err = r == TESSERA_OK ?
-				    wpush(w, st, c, W_MANIFEST) : r;
+				    wpush(w, st, c, W_BTREE) : r;
 			}
 		}
 		break;
@@ -851,6 +880,56 @@ wmanifest(const tessera_ss_walk_t *w, wstack_t *st, const uint8_t *pt,
 	}
 	tessera_manifest_parser_free(p);
 	return (err);
+}
+
+/* The kind of an already-seen manifest, opened again: a blob the walk met
+ * first under one reference (a directory's manifest) can be named by
+ * another that may not name its kind (a file's), so each is checked. */
+static int
+wkind(const tessera_ss_walk_t *w, const uint8_t *id, uint16_t may)
+{
+	tessera_manifest_parser_t *p;
+	uint8_t *pt;
+	size_t len = 0;
+	int err;
+
+	if ((err = wopen(w, id, &pt, &len)) != TESSERA_OK)
+		return (err);
+	p = tessera_manifest_parse(pt, len);
+	if (p == NULL)
+		err = TESSERA_ECORRUPT;
+	else if (tessera_manifest_parser_kind(p) >= 16 ||
+	    (may & K(tessera_manifest_parser_kind(p))) == 0)
+		err = TESSERA_ECORRUPT;
+	if (p != NULL)
+		tessera_manifest_parser_free(p);
+	wclose(pt, len);
+	return (err);
+}
+
+/* An inode's two references, each to the kinds its type may name. A
+ * device, fifo or socket has no content manifest. */
+static int
+wrecord(const tessera_ss_walk_t *w, wstack_t *st,
+    const tessera_inode_record_t *r)
+{
+	uint16_t may;
+	int err;
+
+	switch (r->mode & 0170000u) {
+	case 0100000u: may = W_FILE; break;
+	case 0040000u: may = W_DIR;  break;
+	case 0120000u: may = W_LINK; break;
+	default:       may = 0;      break;
+	}
+	if (may == 0 && !tessera_ct_eq(r->manifest_hash, ZERO32, 32))
+		return (TESSERA_ECORRUPT);
+	if (may != 0) {
+		if ((err = wpush(w, st, r->manifest_hash, may)) !=
+		    TESSERA_OK)
+			return (err);
+	}
+	return (wpush(w, st, r->xattr_hash, W_XATTR));
 }
 
 int
@@ -933,10 +1012,7 @@ tessera_ss_walk(const tessera_ss_walk_t *w, const tessera_hash_t target,
 			if (w->inode != NULL &&
 			    (err = w->inode(w->ctx, &recs[j])) != TESSERA_OK)
 				goto out;
-			if ((err = wpush(w, &st, recs[j].manifest_hash,
-			    W_MANIFEST)) != TESSERA_OK ||
-			    (err = wpush(w, &st, recs[j].xattr_hash,
-			    W_MANIFEST)) != TESSERA_OK)
+			if ((err = wrecord(w, &st, &recs[j])) != TESSERA_OK)
 				goto out;
 		}
 		/* Drain what this chunk named before the next. */
@@ -944,7 +1020,7 @@ tessera_ss_walk(const tessera_ss_walk_t *w, const tessera_hash_t target,
 			wnode_t nd = st.v[--st.n];
 			if ((err = wopen(w, nd.id, &pt, &len)) != TESSERA_OK)
 				goto out;
-			err = wmanifest(w, &st, pt, len);
+			err = wmanifest(w, &st, pt, len, nd.kind);
 			wclose(pt, len);
 			pt = NULL;
 			if (err != TESSERA_OK)
@@ -1073,6 +1149,30 @@ tessera_version_free(tessera_version_t *v)
 
 #define NO_PARENT  UINT32_MAX
 
+/* The types a restore keeps (as tessera_inode_restore_clean): devices,
+ * fifos and sockets are dropped with the entries that name them. */
+static int
+vkept(const tessera_inode_record_t *r)
+{
+	uint32_t t = r->mode & M_FMT;
+	return (t == M_REG || t == M_DIR || t == M_LNK);
+}
+
+/* A name a live directory can hold (VR-L2): 1..TESSERA_PATH_NAME_MAX
+ * bytes, no '/' or NUL, never "." or "..". */
+static int
+vname_ok(const char *n, uint16_t nl)
+{
+	if (n == NULL || nl == 0 || nl > TESSERA_PATH_NAME_MAX)
+		return (0);
+	if ((nl == 1 && n[0] == '.') || (nl == 2 && n[0] == '.' && n[1] == '.'))
+		return (0);
+	for (uint16_t i = 0; i < nl; i++)
+		if (n[i] == '/' || n[i] == 0)
+			return (0);
+	return (1);
+}
+
 /* One directory entry: the child must be in the version; a directory gets
  * its one parent. */
 /* Pass 1 (`count` 0): checks, and a directory gets its one parent. Pass 2
@@ -1145,6 +1245,8 @@ vdir(const tessera_ss_walk_t *w, tessera_version_t *v, uint32_t dir, int count)
 				int r = tessera_manifest_dirent_at(p, i, &ino, &name, &nl);
 				if (r == TESSERA_ENOENT)
 					break;
+				if (r == TESSERA_OK && !vname_ok(name, nl))
+					r = TESSERA_EINVAL;
 				err = r == TESSERA_OK ? ventry(v, dir, ino, count) : r;
 			}
 			break;
@@ -1164,6 +1266,8 @@ vdir(const tessera_ss_walk_t *w, tessera_version_t *v, uint32_t dir, int count)
 					    &name, &nl);
 					if (r == TESSERA_ENOENT)
 						break;
+					if (r == TESSERA_OK && !vname_ok(name, nl))
+						r = TESSERA_EINVAL;
 					err = r == TESSERA_OK ? ventry(v, dir, ino, count) : r;
 					continue;
 				}
@@ -1311,7 +1415,11 @@ tessera_version_load(const tessera_ss_walk_t *w, const tessera_hash_t target,
 			    v->rank[i] != 0 : v->nlink[i] > 0;
 			if (i == v->root)
 				v->rank[i] = NO_PARENT;
-			else if (!reached) {
+			else if (!vkept(&v->recs[i])) {
+				v->skipped++;
+				v->nlink[i] = 0;
+				v->rank[i] = NO_PARENT;
+			} else if (!reached) {
 				v->unreached++;
 				v->nlink[i] = 0;
 				v->rank[i] = NO_PARENT;
@@ -1341,4 +1449,369 @@ tessera_version_renumber(const tessera_version_t *v, uint64_t ino,
 		return (0);
 	rank = v->rank[i];
 	return (first_free + rank);
+}
+
+uint32_t
+tessera_version_count(const tessera_version_t *v)
+{
+	if (v == NULL || v->n == 0)
+		return (0);
+	return (v->n - v->unreached - v->skipped - 1);
+}
+
+/* ── a version restored (backup.md §11.1, B1) ─────────────────────── */
+
+int
+tessera_version_restore_check(const tessera_version_restore_t *r)
+{
+	uint64_t count, end;
+
+	if (r == NULL || r->w == NULL || r->v == NULL || r->store == NULL ||
+	    r->policy == NULL || r->v->recs == NULL || r->v->rank == NULL)
+		return (TESSERA_EINVAL);
+	count = tessera_version_count(r->v);
+	if (r->first_free < TESSERA_INODE_FIRST_USER || r->ino_limit == 0 ||
+	    r->ino_limit > UINT32_MAX)
+		return (TESSERA_EINVAL);
+	end = r->first_free + count;           /* one past the last */
+	if (end < r->first_free || end - 1 > r->ino_limit)
+		return (TESSERA_ETOOBIG);
+	if (r->root_to < TESSERA_INODE_ROOT_DIR || r->root_to > r->ino_limit ||
+	    (r->root_to >= r->first_free && r->root_to < end))
+		return (TESSERA_EINVAL);
+	return (TESSERA_OK);
+}
+
+typedef struct {
+	const char *name;
+	uint64_t    ino;      /* the restore's number; 0 dropped */
+	uint64_t    h;
+	uint16_t    nl;
+} vrent_t;
+
+static int
+vrent_cmp(const void *a, const void *b)
+{
+	const vrent_t *x = a, *y = b;
+
+	if (x->h != y->h)
+		return (x->h < y->h ? -1 : 1);
+	if (x->nl != y->nl)
+		return (x->nl < y->nl ? -1 : 1);
+	return (memcmp(x->name, y->name, x->nl));
+}
+
+/* An entry's restore number: a dropped type is left out (0); any other
+ * child that numbers to 0 is a version the load never checked. */
+static int
+vr_child(const tessera_version_restore_t *r, uint64_t ino, uint64_t *out)
+{
+	int c = tessera_version_find(r->v, ino);
+
+	if (c < 0)
+		return (TESSERA_ENOENT);
+	if (!vkept(&r->v->recs[c])) {
+		*out = 0;
+		return (TESSERA_OK);
+	}
+	*out = tessera_version_renumber(r->v, ino, r->root_to, r->first_free);
+	return (*out == 0 ? TESSERA_EINVAL : TESSERA_OK);
+}
+
+/* Finish a rebuilt manifest, seal it and hand it to the store. */
+static int
+vr_emit(const tessera_version_restore_t *r, tessera_manifest_builder_t *b,
+    tessera_hash_t out)
+{
+	const tessera_ss_walk_t *w = r->w;
+	uint8_t k[32], *buf = NULL, *sealed = NULL;
+	tessera_hash_t id, again;
+	size_t n = 0;
+	int err;
+
+	if ((err = tessera_group_domain_id_key(w->g, w->d, k)) != TESSERA_OK ||
+	    (err = tessera_manifest_set_hash_alg(b, w->hash_alg)) !=
+	    TESSERA_OK || (err = tessera_manifest_set_id_key(b, k)) !=
+	    TESSERA_OK)
+		goto out;
+	(void)tessera_manifest_finalize(b, NULL, 0, &n, id);
+	if (n == 0 || n > TESSERA_SS_MAX_PLAIN) {
+		err = TESSERA_ETOOBIG;
+		goto out;
+	}
+	buf = tessera_malloc(n);
+	sealed = tessera_malloc(n + TESSERA_SEAL_OVERHEAD);
+	if (buf == NULL || sealed == NULL) {
+		err = TESSERA_ENOMEM;
+		goto out;
+	}
+	if ((err = tessera_manifest_finalize(b, buf, n, &n, id)) != TESSERA_OK ||
+	    (err = tessera_ss_seal_blob(w->g, w->d, w->hash_alg, buf, n, sealed,
+	    again)) != TESSERA_OK)
+		goto out;
+	if (!tessera_ct_eq(id, again, 32)) {
+		err = TESSERA_EAUTH;
+		goto out;
+	}
+	if ((err = r->store(r->ctx, id, sealed, n + TESSERA_SEAL_OVERHEAD)) ==
+	    TESSERA_OK)
+		memcpy(out, id, 32);
+out:
+	tessera_wipe(k, sizeof(k));
+	if (buf != NULL) {
+		tessera_wipe(buf, n);
+		tessera_free(buf);
+	}
+	if (sealed != NULL)
+		tessera_free(sealed);
+	return (err);
+}
+
+/* One node of a directory, rebuilt with the restore's numbers. `lo`..`hi`
+ * (inclusive) is the name-hash range its parent routes to it; `may` the
+ * kinds it may be; `steps` counts every node opened. */
+static int
+vr_node(const tessera_version_restore_t *r, const uint8_t *id, uint16_t may,
+    uint32_t depth, uint64_t lo, uint64_t hi, uint32_t *steps,
+    tessera_hash_t out)
+{
+	const tessera_ss_walk_t *w = r->w;
+	tessera_manifest_parser_t *p = NULL;
+	tessera_manifest_builder_t *b = NULL;
+	vrent_t *e = NULL, *sorted = NULL;
+	uint8_t *pt = NULL;
+	size_t len = 0;
+	uint32_t n, kind;
+	int err, leaf = 0;
+
+	if (depth >= TESSERA_RESTORE_DIR_DEPTH)
+		return (TESSERA_ELOOP);
+	if (++*steps > w->max_nodes)
+		return (TESSERA_ETOOBIG);
+	if ((err = wopen(w, id, &pt, &len)) != TESSERA_OK)
+		return (err);
+	if ((p = tessera_manifest_parse(pt, len)) == NULL) {
+		err = TESSERA_ECORRUPT;
+		goto out;
+	}
+	kind = tessera_manifest_parser_kind(p);
+	if (kind >= 16 || (may & K(kind)) == 0) {
+		err = TESSERA_ECORRUPT;
+		goto out;
+	}
+	n = tessera_manifest_parser_count(p);
+	if ((b = tessera_manifest_begin(kind)) == NULL) {
+		err = TESSERA_ENOMEM;
+		goto out;
+	}
+	if (kind == TESSERA_MFT_DIRECTORY_BTREE) {
+		leaf = tessera_manifest_dir_btree_is_leaf(p);
+		if (leaf < 0 || (err = tessera_manifest_dir_btree_set_leaf(b,
+		    leaf)) != TESSERA_OK) {
+			err = err != TESSERA_OK ? err : TESSERA_ECORRUPT;
+			goto out;
+		}
+	}
+	if (kind == TESSERA_MFT_DIRECTORY_2L ||
+	    (kind == TESSERA_MFT_DIRECTORY_BTREE && !leaf)) {
+		/* Inner shapes: each child rebuilt first, keys kept. */
+		uint64_t prev = 0;
+		for (uint32_t i = 0; ; i++) {
+			tessera_hash_t child, nid;
+			uint64_t key, clo, chi;
+			if (kind == TESSERA_MFT_DIRECTORY_2L) {
+				tessera_dir_bucket_record_t bk, nx;
+				if (i >= n)
+					break;
+				if ((err = tessera_manifest_dir_bucket_at(p, i, &bk)) !=
+				    TESSERA_OK)
+					goto out;
+				key = bk.first_name_hash;
+				if (i > 0 && key <= prev) {
+					err = TESSERA_ECORRUPT;   /* buckets ascend */
+					goto out;
+				}
+				clo = i == 0 ? lo : key;
+				chi = hi;
+				if (i + 1 < n) {
+					if ((err = tessera_manifest_dir_bucket_at(p, i + 1,
+					    &nx)) != TESSERA_OK)
+						goto out;
+					if (nx.first_name_hash == 0) {
+						err = TESSERA_ECORRUPT;
+						goto out;
+					}
+					chi = nx.first_name_hash - 1;
+				}
+				memcpy(child, bk.bucket_manifest_hash, 32);
+				if ((err = vr_node(r, child, W_BUCKET, depth + 1, clo,
+				    chi, steps, nid)) != TESSERA_OK ||
+				    (err = tessera_manifest_add_dir_bucket(b, key,
+				    nid)) != TESSERA_OK)
+					goto out;
+				prev = key;
+				continue;
+			}
+			err = tessera_manifest_dir_btree_inner_at(p, i, child);
+			if (err == TESSERA_ENOENT) {
+				err = TESSERA_OK;
+				break;
+			}
+			if (err != TESSERA_OK ||
+			    (err = tessera_manifest_dir_btree_inner_key_at(p, i,
+			    &key)) != TESSERA_OK)
+				goto out;
+			if ((i > 0 && key <= prev) || key > hi ||
+			    (i == 0 && key < lo)) {
+				err = TESSERA_ECORRUPT;       /* keys ascend, in range */
+				goto out;
+			}
+			clo = i == 0 ? lo : prev + 1;
+			if ((err = vr_node(r, child, W_BTREE, depth + 1, clo, key,
+			    steps, nid)) != TESSERA_OK ||
+			    (err = tessera_manifest_dir_btree_add_inner(b, key,
+			    nid)) != TESSERA_OK)
+				goto out;
+			prev = key;
+		}
+		err = vr_emit(r, b, out);
+		goto out;
+	}
+	/* Entries: a flat directory or bucket, or a B-tree leaf. */
+	if (kind != TESSERA_MFT_DIRECTORY && kind != TESSERA_MFT_DIRECTORY_BTREE) {
+		err = TESSERA_ECORRUPT;
+		goto out;
+	}
+	if (n > TESSERA_RESTORE_DIR_ENTRIES) {
+		err = TESSERA_ETOOBIG;
+		goto out;
+	}
+	e = tessera_malloc((size_t)(n ? n : 1) * sizeof(*e));
+	sorted = tessera_malloc((size_t)(n ? n : 1) * sizeof(*e));
+	if (e == NULL || sorted == NULL) {
+		err = TESSERA_ENOMEM;
+		goto out;
+	}
+	uint32_t k = 0;
+	for (;; k++) {
+		uint64_t ino;
+		const char *name;
+		uint16_t nl;
+		if (leaf)
+			err = tessera_manifest_dir_btree_leaf_at(p, k, &ino, &name,
+			    &nl);
+		else
+			err = tessera_manifest_dirent_at(p, k, &ino, &name, &nl);
+		if (err == TESSERA_ENOENT) {
+			err = TESSERA_OK;
+			break;
+		}
+		if (err != TESSERA_OK)
+			goto out;
+		if (k >= n) {
+			err = TESSERA_ECORRUPT;       /* more than it says */
+			goto out;
+		}
+		if (!vname_ok(name, nl)) {
+			err = TESSERA_EINVAL;
+			goto out;
+		}
+		e[k].name = name;
+		e[k].nl = nl;
+		e[k].h = tessera_dir_name_hash(name, nl);
+		if (e[k].h < lo || e[k].h > hi) {
+			err = TESSERA_ECORRUPT;       /* routed elsewhere */
+			goto out;
+		}
+		if (leaf && k > 0 && e[k].h < e[k - 1].h) {
+			err = TESSERA_ECORRUPT;       /* a leaf ascends */
+			goto out;
+		}
+		if ((err = vr_child(r, ino, &e[k].ino)) != TESSERA_OK)
+			goto out;
+	}
+	memcpy(sorted, e, (size_t)k * sizeof(*e));
+	qsort(sorted, k, sizeof(*sorted), vrent_cmp);
+	for (uint32_t i = 1; i < k; i++)
+		if (vrent_cmp(&sorted[i - 1], &sorted[i]) == 0) {
+			err = TESSERA_EEXIST;         /* one name twice */
+			goto out;
+		}
+	for (uint32_t i = 0; i < k && err == TESSERA_OK; i++) {
+		if (e[i].ino == 0)
+			continue;
+		err = leaf ? tessera_manifest_dir_btree_add_leaf(b, e[i].h,
+		    e[i].ino, e[i].name, e[i].nl) :
+		    tessera_manifest_add_dirent(b, e[i].ino, e[i].name, e[i].nl);
+	}
+	if (err == TESSERA_OK)
+		err = vr_emit(r, b, out);
+out:
+	if (e != NULL)
+		tessera_free(e);
+	if (sorted != NULL)
+		tessera_free(sorted);
+	if (b != NULL)
+		tessera_manifest_free(b);
+	if (p != NULL)
+		tessera_manifest_parser_free(p);
+	wclose(pt, len);
+	return (err);
+}
+
+int
+tessera_version_restore_record(const tessera_version_restore_t *r,
+    uint32_t i, tessera_inode_record_t *out)
+{
+	const tessera_version_t *v;
+	tessera_inode_record_t rec;
+	uint32_t steps = 0;
+	int err;
+
+	if ((err = tessera_version_restore_check(r)) != TESSERA_OK)
+		return (err);
+	v = r->v;
+	if (out == NULL || i >= v->n)
+		return (TESSERA_EINVAL);
+	if (i != v->root && v->rank[i] == NO_PARENT)
+		return (TESSERA_ENOENT);           /* dropped: not restored */
+	rec = v->recs[i];
+	rec.inode_no = i == v->root ? r->root_to :
+	    r->first_free + v->rank[i];
+	rec.nlink = v->nlink[i];
+	if ((err = tessera_inode_restore_clean(&rec, r->policy)) != TESSERA_OK)
+		goto out;
+	switch (rec.mode & M_FMT) {
+	case M_DIR:
+		if (!tessera_ct_eq(rec.manifest_hash, ZERO32, 32))
+			err = vr_node(r, rec.manifest_hash, W_DIR, 0, 0,
+			    UINT64_MAX, &steps, rec.manifest_hash);
+		break;
+	case M_LNK: {
+		tessera_manifest_parser_t *p;
+		const uint8_t *t;
+		uint8_t *pt = NULL;
+		size_t len = 0, tl = 0;
+		if ((err = wopen(r->w, rec.manifest_hash, &pt, &len)) !=
+		    TESSERA_OK)
+			break;
+		p = tessera_manifest_parse(pt, len);
+		if (p == NULL ||
+		    tessera_manifest_parser_kind(p) != TESSERA_MFT_SYMLINK ||
+		    tessera_manifest_inline_data(p, &t, &tl) != TESSERA_OK ||
+		    !tessera_restore_symlink_ok(t, tl, &rec))
+			err = TESSERA_EINVAL;
+		if (p != NULL)
+			tessera_manifest_parser_free(p);
+		wclose(pt, len);
+		break;
+	}
+	default:
+		break;
+	}
+out:
+	if (err == TESSERA_OK)
+		*out = rec;
+	tessera_wipe(&rec, sizeof(rec));
+	return (err);
 }
