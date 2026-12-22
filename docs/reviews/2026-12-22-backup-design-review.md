@@ -242,3 +242,12 @@ must check the target's real length the same way, because the size field
 and the blob are separate. Also refuse a target containing a NUL. Hard
 links: once inode numbers are remapped (B0-M1), a restored link count
 must match the directory entries actually seen, or be recomputed.
+
+## B0 step 1-2 recheck (`eb2c56744`)
+
+SS-L1 to L5 are fixed. I ran the core suite here too (after installing
+`libmd-dev libssl-dev`) and got `host tests: 50 passed, 0 failed`, plain
+and under ASan/UBSan. Replays are refused through `have`, and `discard`
+runs on any failure after a store. One nit: `max_records` and `max_bytes`
+of 0 mean *unbounded*. Make 0 a refusal, or have the kmod and horreumd
+always pass a value, so a bound can't be forgotten into "off".
