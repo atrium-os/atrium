@@ -72,6 +72,8 @@ dependencies = [
  "atrium-contacts-decode",
  "atrium-message",
  "atrium-worker",
+ "fresco-client",
+ "fresco-protocol",
  "libc",
  "limen",
  "pergola",

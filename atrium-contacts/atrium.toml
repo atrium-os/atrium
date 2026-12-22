@@ -23,3 +23,13 @@ embeds   = ["picker"]
 # The first 5,000 rows of the list, one card, and an import of at most
 # 100,000 cards (64 MiB of vCard) on its way to Album.
 memory = "512M"
+
+# The contact picker and the completion field other apps embed (contacts.md
+# §14): limend starts bin/contacts-ui for each one, as Contacts' uid in the
+# embedding app's persona, with no capability of these and only Album's
+# read-only socket.
+[roles]
+implements = ["contact-picker", "contact-field"]
+
+[roles.pinned]
+entry = "bin/contacts-ui"

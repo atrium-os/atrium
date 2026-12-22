@@ -19,6 +19,8 @@ atrium-worker = { path = "../sdk/atrium-worker" }
 serde_json = "1"
 libc = "0.2"
 limen = { path = "../limen" }
+fresco-protocol = { path = "../fresco-protocol" }
+fresco-client = { path = "../fresco-client" }
 pergola = { path = "../pergola" }
 
 [dev-dependencies]

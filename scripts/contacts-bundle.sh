@@ -3,16 +3,19 @@
 # with its `contacts` command, and its store service Album (albumd), on the
 # FreeBSD guest, as root, after the current Portcullis and jaild policy:
 #
-#   sh contacts-bundle.sh <atrium-contacts> <contacts> <albumd> <atrium.toml> <signing key.pem> [opifex]
+#   sh contacts-bundle.sh <atrium-contacts> <contacts> <contacts-ui> <albumd> <atrium.toml> <signing key.pem> [opifex]
+#
+# contacts-ui draws the contact picker and field inside other apps
+# (contacts.md §14), started by limend as Contacts in the app's persona.
 #
 # The vCard decoder goes first (contacts-decode-bundle.sh). Contacts is not
 # system-granted: it keeps its console, where `contacts` runs as Contacts'
 # uid on the same Album socket. portcullisd starts one albumd per person and
 # persona, as _album, only for a Contacts signed by the publisher pinned here.
 set -eu
-[ "$#" -ge 5 ] || { echo "usage: $0 <atrium-contacts> <contacts> <albumd> <atrium.toml> <key.pem> [opifex]" >&2; exit 2; }
-BIN=$1 CLI=$2 ALBUMD=$3 MANIFEST=$4 KEY=$5 OPIFEX=${6:-./opifex}
-[ -x "$BIN" ] && [ -x "$CLI" ] && [ -x "$ALBUMD" ] && [ -f "$MANIFEST" ] && [ -f "$KEY" ] || { echo "contacts-bundle: a file is missing" >&2; exit 2; }
+[ "$#" -ge 6 ] || { echo "usage: $0 <atrium-contacts> <contacts> <contacts-ui> <albumd> <atrium.toml> <key.pem> [opifex]" >&2; exit 2; }
+BIN=$1 CLI=$2 UI=$3 ALBUMD=$4 MANIFEST=$5 KEY=$6 OPIFEX=${7:-./opifex}
+[ -x "$BIN" ] && [ -x "$CLI" ] && [ -x "$UI" ] && [ -x "$ALBUMD" ] && [ -f "$MANIFEST" ] && [ -f "$KEY" ] || { echo "contacts-bundle: a file is missing" >&2; exit 2; }
 test "$(id -u)" = 0
 [ -d /var/lib/atrium/apps/org.atrium.contacts-decode ] || { echo "contacts-bundle: FAIL: install the decoder first (contacts-decode-bundle.sh)"; exit 1; }
 
@@ -35,15 +38,16 @@ B=/root/contacts-bundle
 rm -rf $B && mkdir -p $B/bin
 cp "$BIN" $B/bin/atrium-contacts
 cp "$CLI" $B/bin/contacts
+cp "$UI" $B/bin/contacts-ui
 cp "$MANIFEST" $B/atrium.toml
 openssl dgst -sha256 -sign "$KEY" -out $B/atrium.toml.sig $B/atrium.toml
 "$OPIFEX" install $B
 I=/var/lib/atrium/apps/org.atrium.contacts
-[ -x $I/bin/atrium-contacts ] && [ -x $I/bin/contacts ] || { echo "contacts-bundle: FAIL: $I lacks bin/atrium-contacts or bin/contacts"; exit 1; }
+[ -x $I/bin/atrium-contacts ] && [ -x $I/bin/contacts ] && [ -x $I/bin/contacts-ui ] || { echo "contacts-bundle: FAIL: $I lacks bin/atrium-contacts, bin/contacts or bin/contacts-ui"; exit 1; }
 cmp -s "$MANIFEST" $I/atrium.toml || { echo "contacts-bundle: FAIL: the installed manifest isn't the one given"; exit 1; }
 
 install -d -o root -g wheel -m 0755 /usr/local/libexec/atrium/album
 install -o root -g wheel -m 0555 "$ALBUMD" /usr/local/libexec/atrium/album/albumd
 install -d -o root -g wheel -m 0755 /etc/atrium
 install -o root -g wheel -m 0444 "$stage/publisher" "$pin"
-echo "contacts-bundle: installed org.atrium.contacts, contacts, albumd; publisher pinned"
+echo "contacts-bundle: installed org.atrium.contacts, contacts, contacts-ui, albumd; publisher pinned"

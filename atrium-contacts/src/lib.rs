@@ -5,6 +5,7 @@
 pub mod cli;
 pub mod edit;
 pub mod pick;
+pub mod provide;
 pub mod ui;
 
 /// A file name for one card's export: its name with nothing a place

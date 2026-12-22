@@ -6,7 +6,8 @@
 > `contact-field` slot per the design review (§10). C0 (§11), C1
 > (§12) and C2 (§13) built, not yet run in a VM; C3 planned (§14) and
 > reviewed; C3a (Limen roles and wire) and C3b (portcullisd launch, read-only
-> Album socket) built, C3c (the provider program) next.
+> Album socket) and C3c (the provider program)
+> built; C3d (Mail and Calendar) next.
 > Item 10 of the everyday-apps list (image-viewer.md §8). Closes Mail's
 > open D8 for contacts (mail.md §14.2, §17 D8); Calendar's CalDAV stays
 > its own (calendar.md §6).
@@ -419,3 +420,28 @@ write refused, store unchanged; mutant `if true` fails it), oneshot
 `a_pinned_role_runs_its_own_entry_with_no_capability` (FreeBSD only), limen
 launch exchange for `Exec::Role`. portcullisd's handler has no host test
 (portcullisd tests don't build on Linux); the VM run covers it.
+
+**C3c as built.** `atrium-contacts/src/provide.rs` holds the rules as models
+with no window: `project` (a card leaves as its name and at most 8 values of
+the asked fields, cleaned of controls and bidi controls; a value that isn't
+clean is left out, never mended), `Picker` (List or Find of 200 rows, toggle,
+at most 64, one person asked = the press is the answer, GetMany on Done,
+`Picked` in the order chosen, `Cancelled`, nothing after either) and
+`FieldModel` (typing, moving among suggestions and Escape emit nothing;
+Enter, comma or semicolon commit the suggestion in the keyboard's place, or
+what is typed; Tab commits when there is text, else `Left`; Album asked by
+the field itself, one ask at a time and at most every 100 ms; the parent's
+`Candidates` are merged after the book's, never echoed). The field completes
+inline on its one line, so nothing it shows changes its size, and it never
+sends `Height`. `src/bin/contacts-ui.rs` is the window: a 560 x 480 sheet or
+a 480 x 32 field, Album on a worker thread (Find, then the found cards
+through `wire::fetch`), logs only counts. The manifest gains `[roles]
+implements = ["contact-picker", "contact-field"]` and `[roles.pinned] entry =
+"bin/contacts-ui"`; `scripts/contacts-bundle.sh` takes the new binary.
+Tests: 4 model tests and the manifest test; mutants (all fields leave,
+no rate, more than 64, a single pick adding a second person after a failure)
+each fail them. The side channels the review listed and where each stands:
+keys and IME reach only the focused slot (frescod's, checked in the VM run);
+no `Height` at all; `Left` only on Tab; candidates never echoed; the slot's
+accessibility nodes staying out of the parent's tree is frescod's, checked in
+the VM run.
