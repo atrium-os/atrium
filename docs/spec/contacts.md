@@ -4,7 +4,8 @@
 > the picker and completion (§9 Q1(a), Q2(a)), CardDAV later and Mail's
 > history kept as Mail's (Q3(a), Q4(a)). Completion is drawn in a
 > `contact-field` slot per the design review (§10). C0 (§11), C1
-> (§12) and C2 (§13) built, not yet run in a VM; C3 `album-ui` next.
+> (§12) and C2 (§13) built, not yet run in a VM; C3 planned (§14),
+> in review.
 > Item 10 of the everyday-apps list (image-viewer.md §8). Closes Mail's
 > open D8 for contacts (mail.md §14.2, §17 D8); Calendar's CalDAV stays
 > its own (calendar.md §6).
@@ -318,3 +319,53 @@ These changes replace what §2 and §4 say where the two differ.
   group filter in the list (groups show on the card and in `contacts
   groups`). Tests: 7 window (headless), 1 manifest, 2 picker routing,
   2 editor round trip; not run on frescod.
+
+## 14. C3 plan (2026-12-22, for review before building): the picker and the field
+
+What changes from §10: the provider is Contacts' own bundle, run in a
+provider mode, not a separate `album-ui` system bundle.
+
+- **Why not `album-ui`.** A separate provider would need its own way into
+  each persona's Album, and albumd answers one uid only, Contacts'
+  instance for that person and persona (§11). A second peer means a second
+  uid rule and a reader of every persona's book. Contacts' own uid
+  already is the one reader. The thing CT-M1 guarded, Contacts keeping its
+  console, holds when the provider is not a *system-granted* app; it can
+  be an ordinary signed app launched the way Settings panes are.
+- **Roles** (limen catalogue): `contact-picker` (a Sheet, 560 x 480) and
+  `contact-field` (Plain, pinned in the parent's field). New provider kind
+  `Provider::Pinned("org.atrium.contacts")`: limend asks portcullisd to
+  run the bundle's role entry (`bin/contacts-ui`, in `[roles]`) fresh for
+  each embed, as Contacts' instance uid **for the parent's person and
+  persona** (`ExecRoleProvider`, modelled on `ExecSettingsPane`: only
+  limend asks, the parent must be a launched app, the publisher must match
+  `/etc/atrium/contacts-publisher`). Its jail gets the Album socket of
+  that persona and nothing else of Contacts' manifest (no picker, no
+  decoder, no console). Work Mail's slot is Work's Contacts, by
+  construction; a test in portcullis-policy checks the persona chosen.
+- **Who may embed.** Apps whose manifest lists them in `embeds`
+  (`["contact-picker"]`, `["contact-field"]`), person-granted at install as
+  other embeds are; Mail and Calendar first.
+- **Picker wire** (`limen/src/contacts.rs`): `ToChild::Pick { fields,
+  multiple, title }` with fields from `Name | Email | Phone | Address`
+  (never photo or note, L2); the sheet lists what the app will get.
+  `ToParent::Picked { people }`: at most 64 people, each a name and at
+  most 8 values of the asked fields, 1 KiB each; or `Cancelled`. One pick
+  per embed. limend opens the sheet only on a press routed to the parent
+  within 2 s (as `SPEND_PRESS`).
+- **Field wire.** `ToChild::Field { kind: Email | Phone, placeholder }`,
+  `ToChild::Candidates { list }` (the parent's own history, at most 200
+  name + value pairs, shown with the book's), `ToChild::Clear`.
+  `ToParent::Chosen { name, value }` only when the person commits a value
+  (Enter, comma, Tab, or a click on a suggestion); what is typed before
+  that, and every suggestion, stay in the slot. The parent may also get
+  `ToParent::Height` (one to three lines) and `ToParent::Left` (Tab or
+  Shift+Tab out, to move focus). A test drives a slot with arbitrary
+  parent messages and checks the parent got only committed values.
+- **Bounds and rate.** The field asks Album (`Find`, 8 answers) at most 10
+  times a second, from inside the slot; the parent can't make it ask.
+- **Build order.** C3a limen roles, provider kind and wire, with host
+  tests; C3b portcullisd `ExecRoleProvider` and the Album mount for it;
+  C3c `contacts-ui` (picker sheet and field); C3d Mail's To/Cc/Bcc and
+  Calendar's attendees on the field, and Mail's "Add from Contacts" on
+  the picker.
