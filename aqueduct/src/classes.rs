@@ -273,7 +273,7 @@ mod tests {
             assert_eq!(class_name(id), expected);
         }
 
-        assert_eq!(class_name(24), "reserved");
+        assert_eq!(class_name(25), "reserved");
         assert_eq!(class_name(CLASS_VENDOR_BASE), "vendor");
     }
 }
