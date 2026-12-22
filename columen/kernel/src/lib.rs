@@ -450,6 +450,16 @@ pub fn boot<P: Platform>(
         say!("columen: STOP memory map refused: {e:?}");
         Stopped::Map(e)
     })?;
+    // Memory above what the processor has address bits for is no
+    // memory: an entry that names it is a fault where it is used.
+    let width = features::physical_bits(|leaf, subleaf| p.cpuid(leaf, subleaf));
+    let above = 1u64.checked_shl(width).unwrap_or(u64::MAX);
+    if let Some((base, end)) = mapped.ranges().find(|(_, end)| *end > above) {
+        say!(
+            "columen: STOP the memory map has memory at {base:#x} to {end:#x}, and the processor has {width} address bits"
+        );
+        return Err(Stopped::Map(memory::Error::BadRegion));
+    }
     let firmware = Firmware::within(words.clone(), p.direct(), mapped.clone());
     let half = paging::check_half(
         &Loaded(words.clone(), &mapped),

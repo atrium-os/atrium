@@ -376,11 +376,23 @@ impl Processors {
                 (0, 8..) => {
                     let b: [u8; 2] = bytes(mem, field(2)?)?;
                     let [_, apic] = b;
-                    usable(u32_at(mem, field(4)?)?).then_some(u32::from(apic))
+                    let usable = usable(u32_at(mem, field(4)?)?);
+                    // In an entry of this kind the number means
+                    // every processor.
+                    if usable && apic == u8::MAX {
+                        return Err(Error::BadEntry(sig));
+                    }
+                    usable.then_some(u32::from(apic))
                 }
                 (9, 16..) => {
                     let id = u32_at(mem, field(4)?)?;
-                    usable(u32_at(mem, field(8)?)?).then_some(id)
+                    let usable = usable(u32_at(mem, field(8)?)?);
+                    // A command to this number goes to every
+                    // processor, the sender too.
+                    if usable && id == u32::MAX {
+                        return Err(Error::BadEntry(sig));
+                    }
+                    usable.then_some(id)
                 }
                 (1, 12..) => {
                     let b: [u8; 1] = bytes(mem, field(2)?)?;
@@ -1212,6 +1224,27 @@ pub(crate) mod tests {
         let root = Root::find(&twice, BASE).unwrap();
         assert_eq!(root.table(&twice, b"APIC"), Err(Error::TooMany(*b"APIC")));
         assert!(root.table(&twice, b"HPET").unwrap().is_some());
+    }
+
+    /// A table that lists the number meaning every processor as one
+    /// processor is refused: started, it would be a reset sent to all
+    /// of them. One that cannot be used is passed over as any other.
+    #[test]
+    fn the_number_that_means_every_processor_is_no_processor() {
+        let bad = Err(Error::BadEntry(*b"APIC"));
+        assert_eq!(
+            processors(&[x2apic(0, 1), x2apic(u32::MAX, 1)]).map(|_| ()),
+            bad
+        );
+        assert_eq!(
+            processors(&[x2apic(0, 1), x2apic(u32::MAX, 2)]).map(|_| ()),
+            bad
+        );
+        assert_eq!(processors(&[lapic(0, 1), lapic(0xff, 1)]).map(|_| ()), bad);
+        let p = processors(&[x2apic(0, 1), x2apic(u32::MAX, 0), lapic(0xff, 0)]).unwrap();
+        assert_eq!(p.count, 1);
+        let p = processors(&[x2apic(0, 1), x2apic(u32::MAX - 1, 1), lapic(0xfe, 1)]).unwrap();
+        assert_eq!(p.count, 3);
     }
 
     #[test]

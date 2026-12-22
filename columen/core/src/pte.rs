@@ -290,6 +290,40 @@ mod tests {
         }
     }
 
+    /// A processor faults on an entry with a bit where its level has
+    /// none; the translator in the cloud does not look. Every entry
+    /// this code can make for a processor, at the levels a frame can
+    /// be mapped at (a page of 4 KiB, a page of 2 MiB) and for every
+    /// table: nothing between the address and the no-execute bit, the
+    /// page-size bit only in the page of 2 MiB, and in that page no
+    /// bit below its size, where bit 12 would be a memory type.
+    #[test]
+    fn no_entry_for_a_processor_has_a_bit_its_level_has_not() {
+        const BETWEEN: u64 = 0x7ff0_0000_0000_0000;
+        const FLAGS: u64 = PRESENT | WRITABLE | USER | UNCACHED | LARGE | NO_EXECUTE;
+        for at in [0x7000u64, 0x20_0000, 0x4000_0000, 0x000f_ffff_ffe0_0000] {
+            let page = Phys::new(at).unwrap();
+            for level in 2..=MAX_TABLE_LEVELS {
+                let e = Format::Cpu.table_entry(page, level).unwrap();
+                assert_eq!(e, at | PRESENT | WRITABLE | USER);
+                assert_eq!(e & (BETWEEN | LARGE | NO_EXECUTE), 0);
+            }
+            for bits in 0..8u8 {
+                let (write, exec, uncached) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+                let small = leaf_entry(at, MAX_TABLE_LEVELS, write, exec, uncached);
+                assert_eq!(small & !FLAGS, at);
+                assert_eq!(small & (BETWEEN | LARGE), 0);
+                if at.is_multiple_of(1 << 21) {
+                    let large = leaf_entry(at, LARGE_LEVEL, write, exec, uncached);
+                    assert_eq!(large & !FLAGS, at);
+                    assert_eq!(large & BETWEEN, 0);
+                    assert_eq!(large & LARGE, LARGE);
+                    assert_eq!(large & 0x1f_f000, 0);
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_devices_table_has_the_iommus_bits_and_its_whole_range() {
         let f = Format::Iommu;

@@ -118,6 +118,9 @@ struct Machine {
     /// What a hypervisor says of the time counter, in kHz, if the
     /// processor runs under one.
     hosted_khz: Option<u32>,
+    /// How many address bits the processor says it has; 0 for one
+    /// that does not say.
+    width: u32,
     /// The power management timer: its port, how often the time
     /// counter counts in a second, and how many nanoseconds a look
     /// at either clock takes.
@@ -341,7 +344,7 @@ impl Platform for Machine {
             0x8000_0000 => [0x8000_0008, 0, 0, 0],
             0x8000_0001 => [0, 0, 0, 1 << 11 | 1 << 20 | 1 << 26 | 1 << 27 | 1 << 29],
             0x8000_0007 => [0, 0, 0, 1 << 8],
-            0x8000_0008 => [0, 1 << 12, 0, 0],
+            0x8000_0008 => [self.width, 1 << 12, 0, 0],
             _ => [0; 4],
         };
         if let Some((l, register, bit)) = self.lacks {
@@ -642,6 +645,7 @@ fn machine_with_tables_at(map: &[Region], processors: u8, acpi: u64) -> Machine 
         apic: 0,
         power: None,
         hosted_khz: None,
+        width: 0,
         nanos: Cell::new(0),
         clock_looks: Cell::new(0),
         state: (0, 0),
@@ -4951,4 +4955,36 @@ fn the_start_page_is_written_whole_and_left_quiet() {
         others::quiet(&mut words, page);
     }
     assert_eq!(memory.stores.borrow().len(), 1024);
+}
+
+/// Memory the processor has no address bits for is refused before
+/// anything is built on it: an entry that names it would be a fault
+/// at its first use, on a processor and not in the translator.
+#[test]
+fn memory_above_the_processors_address_bits_stops_the_boot() {
+    let mut map = usual_map();
+    map.push(region(1 << 36, 0x20_0000, CONVENTIONAL));
+    // A processor that does not say has 36, and so has one that
+    // says so.
+    for width in [0, 36] {
+        let mut m = machine(&map, 2);
+        m.width = width;
+        let (booted, log) = run(&mut m);
+        assert!(
+            matches!(
+                booted,
+                Err(Stopped::Map(columen_hal::memory::Error::BadRegion))
+            ),
+            "{log}"
+        );
+        assert!(
+            log.contains("and the processor has 36 address bits"),
+            "{log}"
+        );
+    }
+    // One with more boots with it.
+    let mut m = machine(&map, 2);
+    m.width = 0x3028;
+    let (booted, log) = run(&mut m);
+    assert!(booted.is_ok(), "{log}");
 }

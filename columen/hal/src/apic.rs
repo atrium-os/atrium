@@ -351,6 +351,69 @@ mod tests {
         assert_eq!(command::fixed(2, 0xf0), 0x2_0000_00f0);
     }
 
+    /// What the processor refuses with a fault in this mode: a bit
+    /// set where a register has none (quirks register, Q-31b). The
+    /// translator in the cloud takes such writes; a processor does
+    /// not.
+    fn reserved(register: u32) -> u64 {
+        match register {
+            // The vector, the switch, and the bit that holds back
+            // the broadcast of an end.
+            msr::SPURIOUS => !0x11ff,
+            msr::TASK_PRIORITY => !0xff,
+            // Nothing but nought may be written.
+            msr::END => !0,
+            // The vector, the kind, how and to whom, in the lower
+            // half; a number in the upper.
+            msr::COMMAND => 0xfff3_3000,
+            // The timer has its two mode bits more.
+            0x832 => !0x7_10ff,
+            // The two pins: kind, polarity and trigger too.
+            0x835 | 0x836 => !0x1_a7ff,
+            // The error vector has no kind.
+            0x837 => !0x1_00ff,
+            0x82f | 0x833 | 0x834 => !0x1_07ff,
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn nothing_is_written_where_a_register_has_no_bit() {
+        for vectors in [4, 5, 6, 7] {
+            let mut c = controller(0xfee0_0000 | ENABLED | 1 << 8, 9, vectors);
+            assert_eq!(on(&mut c, 9), Ok(()));
+            for (register, value) in &c.writes {
+                assert_eq!(value & reserved(*register), 0, "{register:#x} {value:#x}");
+            }
+            // And none is written that this controller does not
+            // have.
+            for (register, needs) in msr::LOCAL {
+                let written = c.writes.iter().any(|w| w.0 == register);
+                assert_eq!(written, vectors > needs, "{register:#x}");
+            }
+        }
+        let none = reserved(msr::COMMAND);
+        for id in [0, 1, 7, 255, 256, 0x1_0002, u32::MAX - 1] {
+            assert_eq!(command::init(id) & none, 0);
+            assert_eq!(command::init_end(id) & none, 0);
+            assert_eq!(command::nmi(id) & none, 0);
+            for byte in 0..=255 {
+                assert_eq!(command::start(id, byte) & none, 0);
+                assert_eq!(command::fixed(id, byte) & none, 0);
+            }
+            // One processor: no shorthand for all of them, and the
+            // number is a number, not a set.
+            for word in [
+                command::init(id),
+                command::nmi(id),
+                command::fixed(id, 0xf0),
+            ] {
+                assert_eq!(word & (3 << 18 | 1 << 11), 0);
+                assert_eq!(word >> 32, u64::from(id));
+            }
+        }
+    }
+
     /// What was done to a processor, in order.
     #[derive(Debug, PartialEq, Eq, Clone, Copy)]
     enum Did {

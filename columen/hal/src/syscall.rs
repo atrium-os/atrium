@@ -282,6 +282,37 @@ mod tests {
         assert!(SCRATCH_AT >= TASK_AT + u64::from(crate::descriptors::TSS_BYTES));
     }
 
+    /// A processor refuses with a fault what the translator in the
+    /// cloud takes: an address register given what is no address, a
+    /// mask with a bit above its 32. For the ends of what `apply`
+    /// lets through.
+    #[test]
+    fn no_register_is_given_what_a_processor_refuses() {
+        let canonical = |a: u64| a >> 47 == 0 || a >> 47 == 0x1_ffff;
+        for call in [IMAGE, IMAGE + 0x1000, IMAGE_END - 1] {
+            for page in [0xffff_8000_0000_0000, PAGE_OF_CORE, 0xffff_ffff_ffff_f000] {
+                let entries = Entries {
+                    call,
+                    call_32: call,
+                };
+                let mut fake = Fake::default();
+                assert_eq!(apply(&mut fake, entries, page), Ok(()));
+                for (number, value) in list(entries, page) {
+                    match number {
+                        LSTAR | CSTAR | KERNEL_GS_BASE | SYSENTER_ESP | SYSENTER_EIP => {
+                            assert!(canonical(value), "{number:#x} {value:#x}");
+                        }
+                        FMASK => assert_eq!(value >> 32, 0),
+                        // No entry for a 32-bit call by the old way.
+                        STAR => assert_eq!(value & 0xffff_ffff, 0),
+                        SYSENTER_CS => assert_eq!(value, 0),
+                        other => panic!("{other:#x} is written and this test does not know it"),
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn every_register_is_written_once_and_read_back() {
         let mut fake = Fake::default();

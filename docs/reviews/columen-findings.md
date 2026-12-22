@@ -3408,25 +3408,43 @@ Review of 2de36fe (no High). Asked for and built:
   what a processor writes or checks and the translator does not. Each
   wants a host test over every word the builders make, and the run
   under KVM. (1) accessed bits in every descriptor of the kernel's own
-  table: **done**, all four are marked, values in the test. (2) the
-  task state segment's busy mark at `LTR`: the table must be writable
-  then, one such descriptor per table, one `LTR` per core: holds as
-  built (the box runs 3 cores), no test of its own yet. (3) accessed
-  and dirty marks in page tables against word-for-word compares:
-  **open**. (4) reserved bits by level, nothing above the processor's
-  address width, no-execute only once it is enabled, in the start code
-  before paging: **open**. (5) the start code pushes nothing before it
-  has the kernel's stack: holds as built (the first push follows the
-  load of the stack). (6) the saved area of extended registers aligned
-  to 64 bytes: **open** (runs on the box, no test names it). (7) the
-  end-of-interrupt register written as 0 only, reserved bits of the
-  command, local vector and priority registers clear: **open**. (8)
-  reserved bits of model-specific registers (the predictor's, the page
-  attribute table, range masks, the extended features register):
-  **open**. (9) the user's selectors at level 3, both: tested.
-  Also from the review: the lock is held 0.9 to 2.7 ms by one entry in
+  table: **done**, all four are marked, values in the test; ran on the
+  box (86c8ce7). (2) the task state segment's busy mark at `LTR`: the
+  table is writable then, one such descriptor per table, one `LTR` per
+  core: holds as built (the box runs 16 cores), no test of its own.
+  (3) accessed and dirty marks in page tables: nothing compares an
+  entry word for word (with nought, or by bits); **tested** in the
+  hardware layer with the marks set in every entry (the look at the
+  kernel's half, every walk, both drops, mapping beside). The kernel
+  proper's own tables are not yet tested so. (4) reserved bits by
+  level: **tested** over every word the builders of the hardware layer
+  make and every entry the kernel proper can make; the processor's
+  address width is read and boot stops on memory above it (it was not
+  read at all before: a firmware map with memory above the width would
+  have been a fault at its first use); the no-execute bit is switched
+  on in the start code before paging (read). Device memory gets the
+  same bound at H5. (5) the start code pushes nothing before it has the
+  kernel's stack: holds (read). (6) the saved area of extended
+  registers aligned to 64 bytes: checked where it is used
+  (`Machine::area`, `Entered`), runs on the box, **no test names it**.
+  (7) the interrupt controller's registers: **tested**, every write of
+  `apic::on` and every command word against the bits each register
+  has. (8) model-specific registers: the registers of the ways in are
+  **tested** (addresses canonical, the mask within 32 bits); the
+  extended features register is only ever given the three bits the
+  kernel requires as features; the page attribute table is read, not
+  written; the predictor's command is the one bit, and only where the
+  processor has it. Not covered: `SPEC_CTRL` and range masks, which
+  nothing writes yet. (9) the user's selectors at level 3: tested.
+  Seven planted faults, seven found.
+  Also from the review: the lock is held up to 6.6 ms by one entry in
   a test image because lines are written inside the hold; writes move
   outside before the scheduler, and it is measured again (**open**).
+- **C-H4-19 (Medium, mine, fixed):** a firmware table that listed the
+  number of all ones as a processor made the boot core send its reset
+  and start-up commands there, which in this mode is every processor,
+  itself included. Such an entry is now refused before anything is
+  started (`the_number_that_means_every_processor_is_no_processor`).
   **C-H4-1** was open until the third batch. 38 planted faults: 36 found at once, two (a caller that keeps looking with the lock; start tables taken above 4 GiB) after a test was sharpened for each.
 - A fault of the first program stops the machine until faults are messages:
   accepted, the root task is in the critical set.

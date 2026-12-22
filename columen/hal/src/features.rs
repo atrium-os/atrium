@@ -182,6 +182,30 @@ pub fn hypervisor_hz(cpuid: impl Fn(u32, u32) -> [u32; 4]) -> Option<u64> {
     u64::from(khz).checked_mul(1000).filter(|hz| *hz != 0)
 }
 
+/// How many bits an address of memory has for this processor. A
+/// page-table entry with a bit above them is a fault wherever it is
+/// used (quirks register, Q-31c), so nothing above is memory or a
+/// device's registers to this kernel. Where the processor does not
+/// say, or says what cannot be, the fewest a processor in 64-bit
+/// mode has.
+#[must_use]
+pub fn physical_bits(cpuid: impl Fn(u32, u32) -> [u32; 4]) -> u32 {
+    const LEAF: u32 = 0x8000_0008;
+    const FEWEST: u32 = 36;
+    const MOST: u32 = 52;
+    let [highest, ..] = cpuid(0x8000_0000, 0);
+    if !(LEAF..0x8001_0000).contains(&highest) {
+        return FEWEST;
+    }
+    let [sizes, ..] = cpuid(LEAF, 0);
+    let bits = sizes & 0xff;
+    if (FEWEST..=MOST).contains(&bits) {
+        bits
+    } else {
+        FEWEST
+    }
+}
+
 /// The number the processor that is asked has at its interrupt
 /// controller: the 32 bits of the topology leaf where there is one,
 /// else the 8 of the first leaf.
@@ -812,6 +836,30 @@ mod tests {
                 .collect::<Vec<_>>(),
             [Feature::Smap]
         );
+    }
+
+    #[test]
+    fn the_width_of_an_address_is_what_the_processor_says_within_bounds() {
+        let with = |highest: u32, sizes: u32| {
+            physical_bits(move |l, _| match l {
+                0x8000_0000 => [highest, 0, 0, 0],
+                0x8000_0008 => [sizes, 0, 0, 0],
+                _ => [u32::MAX; 4],
+            })
+        };
+        assert_eq!(with(0x8000_0008, 0x3030), 48);
+        assert_eq!(with(0x8000_0021, 0x3934), 52);
+        assert_eq!(with(0x8000_0008, 0x3027), 39);
+        // Only the lowest byte is the width.
+        assert_eq!(with(0x8000_0008, 0xffff_ff28), 40);
+        // No such leaf, or a width no processor has: the fewest.
+        assert_eq!(with(0x8000_0007, 0x3030), 36);
+        assert_eq!(with(0, 0x3030), 36);
+        assert_eq!(with(u32::MAX, 0x3030), 36);
+        assert_eq!(with(0x8000_0008, 0), 36);
+        assert_eq!(with(0x8000_0008, 35), 36);
+        assert_eq!(with(0x8000_0008, 53), 36);
+        assert_eq!(with(0x8000_0008, 0xff), 36);
     }
 
     #[test]

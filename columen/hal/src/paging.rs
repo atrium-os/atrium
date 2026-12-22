@@ -1218,6 +1218,134 @@ mod tests {
         );
     }
 
+    /// Every entry below `table`, with its level (4 for the top).
+    fn entries(a: &Arena, table: u64, level: u32, into: &mut std::vec::Vec<(u64, u32, u64)>) {
+        for i in 0..512 {
+            let at = table + i * 8;
+            let entry = a.load(at).unwrap();
+            if entry & bit::PRESENT == 0 {
+                continue;
+            }
+            into.push((at, level, entry));
+            if level > 1 && entry & bit::LARGE == 0 {
+                entries(a, entry & bit::ADDRESS, level - 1, into);
+            }
+        }
+    }
+
+    /// What a processor refuses with a fault at the first use of an
+    /// entry, and the translator in the cloud does not look at: a bit
+    /// where the level has none (quirks register, Q-31c). Checked on
+    /// every word every builder here makes. Then the two marks a
+    /// processor writes into entries by itself, set everywhere: the
+    /// look at the kernel's half and every walk answer as before, and
+    /// what is dropped is dropped.
+    #[test]
+    fn no_entry_has_a_bit_its_level_has_not_and_the_processors_marks_change_nothing() {
+        let mut a = Arena::new(128);
+        let root = new_root(&mut a).unwrap();
+        map_direct(&mut a, root, 0, 3 * HUGE).unwrap();
+        map_low(&mut a, root, 0, HUGE).unwrap();
+        for (n, to) in [Use::Read, Use::Write, Use::Run].into_iter().enumerate() {
+            let n = n as u64;
+            map_page(&mut a, root, IMAGE + n * PAGE, 0x20_0000 + n * PAGE, to).unwrap();
+        }
+        map_own(&mut a, root, INTERRUPT_TABLE, 0x50_0000, false).unwrap();
+        map_own(&mut a, root, STOPPING, 0x50_1000, true).unwrap();
+        let s = Stacks::of(1).unwrap();
+        for (n, page) in s.pages().enumerate() {
+            map_own(&mut a, root, page, 0x60_0000 + n as u64 * PAGE, true).unwrap();
+        }
+        map_window(&mut a, root, 0x7_0000_0000).unwrap();
+        let tables = a.page().unwrap();
+        for _ in 1..START_TABLES {
+            a.page().unwrap();
+        }
+        let start = start_table(&mut a, root, tables, 0x9_f000).unwrap();
+
+        let mut all = std::vec::Vec::new();
+        entries(&a, root, 4, &mut all);
+        entries(&a, start, 4, &mut all);
+        assert!(all.len() > 40);
+        let mut large = [0u32; 5];
+        for (at, level, entry) in &all {
+            let said = std::format!("{entry:#x} at {at:#x}, level {level}");
+            // Nothing between the address and the no-execute bit, and
+            // no address beyond what the narrowest processor this
+            // kernel boots on has (the boot refuses memory above its
+            // processor's own width).
+            assert_eq!(entry & 0x7ff0_0000_0000_0000, 0, "{said}");
+            let is_large = entry & bit::LARGE != 0;
+            match level {
+                // The top table has no pages, and its entries are
+                // never global.
+                4 => assert_eq!(entry & (bit::LARGE | bit::GLOBAL), 0, "{said}"),
+                // In a page of 1 GiB or 2 MiB the bits below its size
+                // are no address: bit 12 is a memory type and the
+                // rest must be nought.
+                3 | 2 if is_large => {
+                    let size = if *level == 3 { HUGE } else { LARGE };
+                    assert_eq!(entry & bit::ADDRESS & (size - 1), 0, "{said}");
+                    large[*level as usize] += 1;
+                }
+                // In a page of 4 KiB that bit is a memory type too:
+                // never set.
+                1 => assert!(!is_large, "{said}"),
+                _ => {}
+            }
+        }
+        // The direct map is in pages of 1 GiB (three, met again
+        // through the starting processor's table, and one of the low
+        // half); nothing here makes a page of 2 MiB.
+        assert_eq!(large, [0, 0, 0, 7, 0]);
+
+        let probes: std::vec::Vec<u64> = [
+            DIRECT + 0x1234_5000,
+            0x1234_5000,
+            IMAGE,
+            IMAGE + PAGE,
+            IMAGE + 2 * PAGE,
+            INTERRUPT_TABLE,
+            STOPPING,
+            WINDOW + 0x7_0000_0000,
+            s.call - PAGE,
+        ]
+        .into();
+        let answers = |a: &Arena| {
+            let walks: std::vec::Vec<_> = probes
+                .iter()
+                .map(|v| {
+                    let f = walk(a, root, *v).unwrap();
+                    (f.phys, f.write, f.run, f.user, f.global, f.bytes)
+                })
+                .collect();
+            (walks, walk(a, start, 0x9_f000).map(|f| (f.phys, f.run)))
+        };
+        let before = answers(&a);
+        // With the window and the low half the look refuses; without
+        // them it counts.
+        const ACCESSED: u64 = 1 << 5;
+        const DIRTY: u64 = 1 << 6;
+        for (at, level, entry) in &all {
+            let leaf = *level == 1 || entry & bit::LARGE != 0;
+            let marks = if leaf { ACCESSED | DIRTY } else { ACCESSED };
+            a.store(*at, entry | marks).unwrap();
+        }
+        assert_eq!(answers(&a), before);
+        drop_window(&mut a, root).unwrap();
+        drop_low(&mut a, root).unwrap();
+        assert!(walk(&a, root, WINDOW + 0x7_0000_0000).is_none());
+        assert!(walk(&a, root, 0x1234_5000).is_none());
+        let half = check_half(&a, root, |_, _| true).unwrap();
+        assert_eq!((half.direct, half.image), (3, 3));
+        // Mapping beside what is marked finds the tables that are
+        // there and takes no new one.
+        let pages = a.left;
+        map_page(&mut a, root, IMAGE + 3 * PAGE, 0x20_3000, Use::Read).unwrap();
+        map_own(&mut a, root, STOPPING + PAGE, 0x50_2000, true).unwrap();
+        assert_eq!(a.left, pages);
+    }
+
     /// The pages of tables the kernel sets aside for its own region
     /// are the pages the mapping takes: not one more, not one less.
     #[test]
