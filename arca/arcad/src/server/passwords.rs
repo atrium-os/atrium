@@ -142,6 +142,38 @@ enum Keeps {
 }
 
 impl State {
+    /// A `WS_ASK` envelope: the workspace's label, and the op it asks.
+    pub(super) fn read_ws_ask(body: &[u8]) -> Option<(Label, u16, &[u8])> {
+        let mut r = Reader::new(body);
+        let user = r.str(caps::USER).ok()?.to_string();
+        let persona = r.str(caps::PERSONA).ok()?.to_string();
+        let workspace = r.str(64).ok()?.to_string();
+        let op = r.u16().ok()?;
+        if !arca_store::model::valid_user(&user) || persona.is_empty() || !crate::ssh::valid_workspace_bytes(workspace.as_bytes()) {
+            return None;
+        }
+        let rest = &body[body.len() - r.remaining()..];
+        Some((Label::Workspace { user, persona, workspace }, op, rest))
+    }
+
+    /// What a workspace may ask of Passwords' ops: the list, a new
+    /// sign-in with a password Arca makes, and a delete after the sheet.
+    pub(super) fn workspace_pw(&mut self, user: &str, persona: &str, _workspace: &str, op: u16, body: &[u8], item: &mut Option<ItemId>) -> Reply {
+        let allowed = match op {
+            pw_op::PW_LIST | pw_op::PW_DELETE => true,
+            // `u8 new = 1 | str site | str account | u8 value = 2`.
+            pw_op::PW_SET => {
+                let mut r = Reader::new(body);
+                r.u8().ok() == Some(1) && r.str(caps::HOST + 128).is_ok() && r.str(caps::ACCOUNT).is_ok() && r.u8().ok() == Some(2) && r.end().is_ok()
+            }
+            _ => false,
+        };
+        if !allowed {
+            return reply(status::DENIED);
+        }
+        self.passwords_op(user, Some(persona), op, body, item)
+    }
+
     pub(super) fn passwords_op(&mut self, user: &str, persona: Option<&str>, op: u16, body: &[u8], item: &mut Option<ItemId>) -> Reply {
         // Sign-ins aren't kept per Atrium persona yet: they are all Personal's.
         if persona.is_some_and(|p| !p.eq_ignore_ascii_case("personal")) {

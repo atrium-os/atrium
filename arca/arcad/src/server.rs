@@ -454,6 +454,14 @@ impl State {
         if let Label::Passwords { user, .. } = who {
             return self.passwords_prompt(user, op, body).map(|d| (user.clone(), d));
         }
+        if *who == Label::PrintBroker && op == crate::proto::ws_op::WS_ASK {
+            let (label, inner, rest) = Self::read_ws_ask(body)?;
+            return self.verify_prompt(&label, inner, rest);
+        }
+        if let Label::Workspace { user, workspace, .. } = who {
+            let words = self.passwords_prompt(user, op, body)?;
+            return Some((user.clone(), format!("Workspace \u{201c}{workspace}\u{201d} asks: {words}")));
+        }
         if let Label::Courier(c) = who {
             let Recipient::Endpoint { host, .. } = &c.endpoint else { return None };
             let store = self.stores.get(&c.user)?;
@@ -612,6 +620,14 @@ impl State {
             Label::PrintWorker if op == op::TAKE_PRINT_PIN => self.take_print_pin(body),
             Label::PrintWorker if op == op::TAKE_PRINT_LOGIN => self.take_print_login(body),
             Label::PrintBroker if op == op::PRINT_LOGIN_GRANT => self.print_login_grant(body),
+            Label::PrintBroker if op == crate::proto::ws_op::WS_ASK => match Self::read_ws_ask(body) {
+                Some((label, inner, rest)) => return self.handle(&label, inner, rest),
+                None => malformed(),
+            },
+            Label::Workspace { user, persona, workspace } if (crate::proto::pw_op::FIRST..=crate::proto::pw_op::LAST).contains(&op) => {
+                self.workspace_pw(user, persona, workspace, op, body, &mut item)
+            }
+            Label::Workspace { .. } => reply(status::DENIED),
             Label::PrintWorker | Label::PrintBroker => reply(status::DENIED),
             Label::Unknown => reply(status::UNKNOWN_PEER),
         };
@@ -645,7 +661,8 @@ impl State {
                 _ => "courier:?".into(),
             },
             Label::PrintWorker => "prelum-ipp".into(),
-            Label::PrintBroker => "prelumd".into(),
+            Label::PrintBroker => "root".into(),
+            Label::Workspace { user, persona, workspace } => format!("workspace:{workspace}:{persona}@{user}"),
             Label::Unknown => "unknown".into(),
         };
         let item = item.map(|i| i.hex()).unwrap_or_else(|| "-".into());

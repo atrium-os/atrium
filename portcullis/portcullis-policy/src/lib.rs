@@ -24,6 +24,7 @@
 //! network     = "none"
 //! ```
 
+pub mod workspace_ask;
 pub mod links;
 pub mod share;
 pub mod opens;

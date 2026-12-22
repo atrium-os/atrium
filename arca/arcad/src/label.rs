@@ -40,8 +40,13 @@ pub enum Label {
     Passwords { user: String, persona: Option<String> },
     /// A reserved Prelum worker UID. May only redeem a one-use print PIN.
     PrintWorker,
-    /// The root Prelum broker, which can request opaque printer login grants.
+    /// Root (uid 0): the Prelum broker, which can request opaque printer
+    /// login grants, and portcullisd, which relays a workspace's asks
+    /// (`ws_op::WS_ASK`) after the person's press.
     PrintBroker,
+    /// A workspace of a person, as portcullisd relays it (passwords.md
+    /// §12.1); never resolved from a uid.
+    Workspace { user: String, persona: String, workspace: String },
     /// Anything else: refused every op.
     Unknown,
 }

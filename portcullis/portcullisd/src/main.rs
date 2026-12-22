@@ -1100,6 +1100,13 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
             handle_ws_admin(uid, &owner, &name, &argv, activation, &mut writer)?;
             continue;
         }
+        /* ★ A workspace's ask of a system service (passwords.md §12.1): a
+         * press in the Terminal or an IDE given the workspace. */
+        if let Request::WorkspaceAsk { name, service, service_op: op, body, activation } = req {
+            let resp = handle_ws_ask(uid, &owner, &name, &service, op, &body, activation);
+            write_response(&mut writer, &resp)?;
+            continue;
+        }
         if matches!(req, Request::Workspaces | Request::WorkspaceNew { .. } | Request::WorkspaceSet { .. } | Request::WorkspaceStop { .. } | Request::WorkspaceDelete { .. } | Request::WorkspaceDuplicate { .. }) {
             let resp = handle_workspace(uid, &owner, req, &shared);
             write_response(&mut writer, &resp)?;
@@ -4063,6 +4070,51 @@ fn handle_ws_admin(uid: u32, owner: &str, name: &str, argv: &[String], activatio
     portcullis_ipc::send_fds(writer, &[procdesc.as_raw_fd(), stdin.as_raw_fd(), output.as_raw_fd()])
 }
 
+/// Relay a workspace's ask to a system service. Every check comes before
+/// the press is spent, and the press before anything reaches the service.
+fn handle_ws_ask(uid: u32, owner: &str, name: &str, service: &str, op: u16, body: &[u8], activation: [u8; 16]) -> Response {
+    use portcullis_policy::workspace_ask as ask;
+    let refuse = |why: String| {
+        eprintln!("portcullisd: {service} ask from workspace {name} of {owner} REFUSED: {why}");
+        Response::Error { message: why }
+    };
+    let caller = load_registry().resolve(uid).map(|(_, a)| a.to_string());
+    match &caller {
+        Some(a) if launch::app_shows_consoles(a) => {}
+        Some(a) if launch::app_execs_in_workspaces(a) && ide::picked(owner, a).iter().any(|w| w == name) => {}
+        // Only a window can show the person what is asked: no CLI path.
+        _ => return refuse(format!("cap.workspace_ask.denied: {} may not ask for {name}", caller.as_deref().unwrap_or("this caller"))),
+    }
+    let Some(socket) = ask::socket_for(service) else {
+        return refuse(format!("cap.workspace_ask.denied: {service} takes no asks"));
+    };
+    let persona = match workspace::credential_persona(owner, name) {
+        Ok(p) => p,
+        Err(why) => return refuse(why),
+    };
+    let envelope = match ask::arca_envelope(owner, &persona, name, op, body) {
+        Ok(e) => e,
+        Err(why) => return refuse(why.into()),
+    };
+    if let Err(why) = portcullisd::opens::spend_press_for(&portcullisd::opens::activation_socket(), activation, uid,
+                                                          fresco_protocol::activation::purpose::APPROVE) {
+        return refuse(why);
+    }
+    let answered = std::os::unix::net::UnixStream::connect(socket).and_then(|mut s| {
+        // The person may be on arcad's sheet.
+        s.set_read_timeout(Some(std::time::Duration::from_secs(300)))?;
+        s.set_write_timeout(Some(std::time::Duration::from_secs(10)))?;
+        ask::arca_round_trip(&mut s, ask::ARCA_WS_ASK, &envelope)
+    });
+    match answered {
+        Ok((status, body)) => {
+            eprintln!("portcullisd: workspace {name} of {owner} asked {service} op {op:#x}: status {status}");
+            Response::WorkspaceAsked { status, body }
+        }
+        Err(e) => refuse(format!("{service} isn't answering: {e}")),
+    }
+}
+
 fn handle_workspace_credentials(uid: u32, req: Request) -> Response {
     use portcullisd::opens;
     let handle = || -> Result<Response, String> {
@@ -5287,7 +5339,7 @@ fn handle(req: Request, user: &str, shared: &Mutex<Tenants>) -> Response {
         Request::WorkspaceCredentials { .. } | Request::SetWorkspaceCredential { .. }
         | Request::Workspaces | Request::WorkspaceNew { .. } | Request::WorkspaceSet { .. } | Request::WorkspaceStop { .. } | Request::WorkspaceDelete { .. } | Request::WorkspaceRun { .. } | Request::WorkspaceDuplicate { .. }
         | Request::WorkspaceDebug { .. } | Request::WorkspaceInspect { .. } | Request::WorkspaceCores { .. }
-        | Request::WorkspacePick { .. } | Request::WorkspaceExec { .. } | Request::WorkspaceAdmin { .. } => Response::Error {
+        | Request::WorkspacePick { .. } | Request::WorkspaceExec { .. } | Request::WorkspaceAdmin { .. } | Request::WorkspaceAsk { .. } => Response::Error {
             message: "internal: workspaces must go through handle_workspace".into(),
         },
         Request::Console { .. } => Response::Error {

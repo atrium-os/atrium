@@ -895,6 +895,13 @@ pub enum Request {
     /// needs none. Answered as [`Request::WorkspaceExec`]:
     /// `WorkspaceExecStarted`, then `[procdesc, stdin, output]`.
     WorkspaceAdmin { name: String, argv: Vec<String>, #[serde(default)] activation: [u8; 16] },
+    /// Ask system service `service` (one of
+    /// `portcullis_policy::workspace_ask::SERVICES`) op `service_op` with `body` for
+    /// workspace `name` (passwords.md §12.1), after a press in the caller's
+    /// window on what the Terminal showed (purpose APPROVE). portcullisd adds
+    /// the person, the workspace's persona and the workspace; the service
+    /// decides what a workspace may do. Answer: `WorkspaceAsked`.
+    WorkspaceAsk { name: String, service: String, service_op: u16, body: Vec<u8>, #[serde(default)] activation: [u8; 16] },
 
     /// The caller's own persona (personas.md §3), read from the launch
     /// registry by its PEER UID, never from anything it sends: an app
@@ -1434,6 +1441,8 @@ pub enum Response {
     /// A `WorkspaceExec` started (pid in the workspace's jail); three
     /// descriptors follow.
     WorkspaceExecStarted { pid: i32 },
+    /// The service's answer to a `WorkspaceAsk`: its status and body.
+    WorkspaceAsked { status: u8, body: Vec<u8> },
     /// Access → each installed app, by name.
     Access { apps: Vec<AccessEntry> },
 

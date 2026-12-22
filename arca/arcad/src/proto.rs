@@ -388,6 +388,16 @@ pub mod pw_op {
     pub const MAX_VALUE: usize = 1024;
 }
 
+/// A workspace's asks, relayed by portcullisd (passwords.md §12.1).
+pub mod ws_op {
+    /// Root only (portcullisd, after the person's press in the Terminal):
+    /// `str user | str persona | str workspace | u16 op | body`, run as
+    /// `Label::Workspace`. arcad decides what a workspace may do: of the
+    /// Passwords ops, `PW_LIST`, `PW_SET` for a new sign-in with a
+    /// generated password, and `PW_DELETE` after the sheet.
+    pub const WS_ASK: u16 = 0x110;
+}
+
 /// Network shares' ops (0xA0..), network-shares.md §5. A share is
 /// `crate::share::read_share`'s wire. Items for a share live in the user's
 /// main persona with the share as recipient, class while-unlocked (a lock
