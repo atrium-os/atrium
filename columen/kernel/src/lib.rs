@@ -138,6 +138,10 @@ pub const TIMER_LOOKS: u32 = 1 << 21;
 
 /// How many slots the root task's first CNode has, as a power of two.
 pub const ROOT_SLOT_BITS: u8 = 9;
+// The blocks of memory take slots upwards from the first, the ranges
+// of device memory downwards from the SchedControl's: with the most
+// of each there are, and the few fixed slots, they do not meet.
+const _: () = assert!(1usize << ROOT_SLOT_BITS >= MOST_BLOCKS + handed::MOST_RANGES + 16);
 /// The most blocks of memory handed to the root task. Each has a slot
 /// in its CNode.
 pub const MOST_BLOCKS: usize = 64;

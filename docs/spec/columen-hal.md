@@ -1237,6 +1237,16 @@ the review.
   (`device_forget` sends nothing): the copy arrives after
   `Frame.Unmap` is back and the test stops at that step. Logs:
   `~/atrium-vm/columen-h4/committed-68edf2c/`.
+- *Who may have a page of configuration space (C-H5-19).* The root
+  task, and nobody it starts. A port's page undoes the groups and a
+  device's own page moves its registers anywhere, and the kernel
+  looked at both once, at boot. The rule is the root task's (system
+  spec §8.6): bridge and port pages are never handed on, and a driver
+  reaches its device's configuration space only through the root
+  task's bus service, which refuses writes to base address registers,
+  bus numbers and the capabilities isolation rests on. `Attach`
+  reading the group's path again (H5-14) is the kernel's half of this
+  and is not built.
 - Still open here (C-H5-9): a group with a unity range is not refused, and
   the group's path is not read again at `Attach` (H5-14); the boot
   information does not list the groups; device memory is not handed out, so

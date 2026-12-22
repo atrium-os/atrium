@@ -5718,6 +5718,13 @@ fn the_root_task_is_handed_the_registers_of_devices_and_configuration_space_in_p
     // Device 1: 64 KiB of registers, and ports.
     m.wires.bar(at(0x08) + 0x10, 0xfe00_0000, 0xffff_0000);
     m.wires.bar(at(0x08) + 0x14, 0xc001, 0xffff_ff00);
+    // And three pages where no driver's registers may be: the local
+    // interrupt controller's page, a page of configuration space, and
+    // the timer's page beside the other interrupt controllers.
+    m.wires.bar(at(0x08) + 0x18, 0xfee0_0000, 0xffff_f000);
+    m.wires
+        .bar(at(0x08) + 0x1c, (IOMMU_ECAM + 0x8_0000) as u32, 0xffff_f000);
+    m.wires.bar(at(0x08) + 0x20, 0xfed0_0000, 0xffff_f000);
     // Device 2: 2 MiB above 4 GiB by a pair of registers; a page over
     // memory; 16 KiB over the unit's registers; a page where the
     // interrupt controllers are; 256 bytes.
@@ -5732,7 +5739,7 @@ fn the_root_task_is_handed_the_registers_of_devices_and_configuration_space_in_p
     let b = booted.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
     assert!(
         log.contains(
-            "columen: for the root task: 10 ranges of device memory, 3 left out, 1 registers passed over"
+            "columen: for the root task: 10 ranges of device memory, 6 left out, 1 registers passed over"
         ),
         "{log}"
     );

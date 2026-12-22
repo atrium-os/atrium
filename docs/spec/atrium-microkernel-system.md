@@ -612,6 +612,36 @@ interpreter (BSD-style licence option, as FreeBSD uses it), not FreeBSD code, an
 interpreter is not something to rewrite without cause. It is confined to the platform
 cell.
 
+### 8.6 Configuration space is never handed to a driver raw
+
+Added 2026-12-23 (review finding C-H5-19; hardware layer spec §5e). The kernel
+hands the root task every function's page of PCI configuration space except the
+IOMMUs' own. The root task is trusted with them; a driver is not, and a page of
+configuration space is enough to undo what the IOMMU gives:
+
+- a bridge's or port's page switches off what keeps the devices below it apart
+  (access control, translation blocking), gives buses other numbers, or resets
+  the bus below: the groups the IOMMU's entries are written for are then wrong;
+- a device's own page moves its registers (base address registers) over another
+  device's, over the interrupt controller or over memory. The kernel looked at
+  where the registers lie once, at boot.
+
+So:
+
+1. The pages of bridges and ports stay with the root task, always. Its bus
+   service is the only code that writes them.
+2. A driver never gets a capability to a page of configuration space, not even
+   its own device's. It reaches configuration space through the bus service,
+   which reads for it and refuses writes to the base address registers, to bus
+   numbers, and to the capabilities the isolation rests on (access control,
+   address translation, page requests, process address spaces), and allows the
+   rest (command bits, power, interrupt set-up through its own interface).
+3. The bus service sets bus mastering for a device when its driver is attached
+   to a domain, and clears it before the device is detached.
+
+The kernel does not enforce this: it cannot tell one writer of a page from
+another. It is a rule of the root task's design, listed with the gates.
+
 ## 9. Restart, and what still forces a reboot
 
 ### 9.1 How restart works

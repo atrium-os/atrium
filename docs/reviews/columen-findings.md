@@ -3710,6 +3710,27 @@ Review of 2de36fe (no High). Asked for and built:
     after boot (the kernel's own registers are protected by the
     IOMMU functions' pages being kept and by nothing else: to look
     at with H5-14).
+  - **The review of 73313a3 (no High).**
+    - **C-H5-19 (Medium, by the review, a design rule, written):**
+      configuration space goes to the root task whole apart from the
+      IOMMUs' pages; handed on to a driver, a port's page breaks the
+      groups and a device's own page moves its registers over
+      anything. Rule written in the system spec §8.6 and the hal spec
+      §5e: bridge and port pages stay with the root task, a driver
+      reaches configuration space only through the root task's bus
+      service, which refuses the writes that matter. The kernel does
+      not enforce it. Stays open as a gate on the root task's design.
+    - **C-H5-20 (Low, by the review, closed):** the boot test now
+      names what `allowed` refuses: a range of registers over the
+      unit's registers, over the local interrupt controller's page,
+      in the I/O interrupt controllers' window, at the timer's page,
+      over memory, and inside configuration space; six left out, said.
+    - The slots: a constant assertion that the most blocks, the most
+      ranges and the fixed slots fit the root task's first table
+      (64 + 96 + 16 of 512); the boot stops if they meet anyway.
+    - Sizing a register of a live device: accepted, bus mastering
+      being off since before the firmware was left; nothing returns
+      between decoding off and the command word set back.
   - **C-H5-9 (Low, mine, open):** `Attach` does not yet refuse a
     group with a unity range or read the group's path again (H5-14):
     both need the groups kept after boot, which comes with C-H5-8.
