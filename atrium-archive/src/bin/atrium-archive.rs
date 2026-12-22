@@ -326,7 +326,7 @@ fn main() {
     let mut picking: Option<(EmbedId, Picking)> = None;
     loop {
         let keys = view.clone();
-        let closed = match window.step_with(&mut app, Some(TICK), |ev| pergola::input::translate(ev).is_some_and(|pev| keys.key(&pev))) {
+        let closed = match window.step_with(&mut app, Some(TICK), |ev| pergola::input::translate(ev).is_some_and(|pev| keys.key(&pev, pergola::window::activation_of(ev)))) {
             Ok(StepResult::Closed) => true,
             Ok(_) => false,
             Err(e) => {
@@ -375,10 +375,10 @@ fn main() {
                     cancel.store(true, Ordering::Relaxed);
                     continue;
                 }
-                Effect::OpenEntry { index, name } => {
-                    // The press that asked, spent by portcullisd.
-                    let activation = pergola::clipboard::current_activation().unwrap_or_default();
-                    let _ = work_tx.send(Work::OpenEntry { index, name, activation });
+                Effect::OpenEntry { index, name, press } => {
+                    // The press that asked, read while it was dispatched;
+                    // portcullisd spends it.
+                    let _ = work_tx.send(Work::OpenEntry { index, name, activation: press });
                     continue;
                 }
                 _ if picking.is_some() => continue,

@@ -38,7 +38,7 @@ fn extract_takes_everything_the_selection_or_the_folder_open() {
     r.action(Action::Click { i: 1, add: false });
     r.action(Action::Click { i: 0, add: true });
     assert_eq!(r.action(Action::Extract), [Effect::PickDestination { pick: Some(vec![0, 1, 2, 3]), name: "photos".into(), lone: false, from: "photos.zip".into() }]);
-    r.action(Action::Enter(0));
+    r.action(Action::Enter { i: 0, press: None });
     assert_eq!(r.view.shown.get_cloned().path, ["trip"]);
     assert_eq!(r.action(Action::Extract), [Effect::PickDestination { pick: Some(vec![0, 1, 2]), name: "photos".into(), lone: false, from: "photos.zip".into() }], "inside a folder with nothing chosen: that folder");
     r.action(Action::Up);
@@ -101,14 +101,52 @@ fn new_archive_asks_for_files_says_progress_and_what_was_made() {
 fn a_double_click_on_a_file_opens_it_and_says_where() {
     let mut r = opened();
     // notes.txt is the second row at the top, entry 3.
-    assert_eq!(r.action(Action::Enter(1)), [Effect::OpenEntry { index: 3, name: "notes.txt".into() }]);
+    assert_eq!(r.action(Action::Enter { i: 1, press: Some([3; 16]) }), [Effect::OpenEntry { index: 3, name: "notes.txt".into(), press: [3; 16] }]);
     assert!(matches!(r.view.shown.get_cloned().band, Some(Band::Busy(ref t, false)) if t == "Opening “notes.txt”…"));
     r.msg(Msg::OpenedIn { name: "notes.txt".into(), got: Ok("Text Editor".into()) });
     assert_eq!(r.view.shown.get_cloned().band, Some(Band::Said("Opened “notes.txt” in Text Editor".into())));
     r.msg(Msg::OpenedIn { name: "notes.txt".into(), got: Err("No app opens this kind of file.".into()) });
     assert_eq!(r.view.shown.get_cloned().band, Some(Band::Said("“notes.txt” didn't open: No app opens this kind of file.".into())));
     // A refused entry never opens; a folder is gone into.
-    assert_eq!(r.action(Action::Enter(2)), []);
-    assert_eq!(r.action(Action::Enter(0)), []);
+    assert_eq!(r.action(Action::Enter { i: 2, press: Some([3; 16]) }), []);
+    assert_eq!(r.action(Action::Enter { i: 0, press: Some([3; 16]) }), []);
     assert_eq!(r.view.shown.get_cloned().path, ["trip"]);
+}
+
+/// A dispatched double click on the row's name carries its press to the
+/// open; the same click without a press opens nothing (review A4-M1).
+#[test]
+fn the_press_is_read_while_the_double_click_is_dispatched() {
+    use pergola::event::Event;
+    use pergola::geom::Point;
+    use pergola::node::Node;
+    let dirty = Arc::new(AtomicBool::new(true));
+    let view = ArchiveView::new((900.0, 600.0), dirty.clone());
+    let mut app = pergola::App::new_with_flag(view.clone(), dirty);
+    let mut r = Run::new(view.clone());
+    let l = Listing::new(Format::Zip, vec![e("trip/a.jpg", Kind::File), e("notes.txt", Kind::File)], None);
+    r.msg(Msg::Listed { name: "photos.zip".into(), got: Ok(l) });
+    app.tick();
+    app.tick();
+    let at = app.tree().iter().find_map(|(_, n)| match n {
+        Node::Text { rect, content, .. } if content == "notes.txt" => Some(Point::new(rect.x() + 2.0, rect.y() + rect.h() / 2.0)),
+        _ => None,
+    }).expect("the row");
+    let double = |app: &mut pergola::App<ArchiveView>, press: Option<[u8; 16]>, t: f64| {
+        for k in 0..2 {
+            app.set_time(t + f64::from(k) * 100.0);
+            app.handle_event_activated(Event::PointerDown { at }, press);
+            app.handle_event_activated(Event::PointerUp { at }, press);
+        }
+        app.tick();
+    };
+    double(&mut app, Some([7; 16]), 1000.0);
+    let enter: Vec<Action> = view.take_actions().into_iter().filter(|a| matches!(a, Action::Enter { .. })).collect();
+    assert_eq!(enter, [Action::Enter { i: 1, press: Some([7; 16]) }]);
+    assert_eq!(r.action(enter[0].clone()), [Effect::OpenEntry { index: 1, name: "notes.txt".into(), press: [7; 16] }]);
+    r.msg(Msg::OpenedIn { name: "notes.txt".into(), got: Ok("Text Editor".into()) });
+    double(&mut app, None, 5000.0);
+    let enter: Vec<Action> = view.take_actions().into_iter().filter(|a| matches!(a, Action::Enter { .. })).collect();
+    assert_eq!(enter, [Action::Enter { i: 1, press: None }]);
+    assert_eq!(r.action(enter[0].clone()), [], "no press, no open");
 }

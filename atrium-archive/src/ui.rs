@@ -44,8 +44,10 @@ pub enum Action {
     New(PackFormat),
     /// A click on row `i`; `add`: Ctrl held (toggle it in the selection).
     Click { i: usize, add: bool },
-    /// A double click or Enter on row `i`: into a folder.
-    Enter(usize),
+    /// A double click or Enter on row `i`: into a folder, or open a file
+    /// with `press`, the press that asked (read while it was dispatched;
+    /// None outside a press, and then nothing opens).
+    Enter { i: usize, press: Option<[u8; 16]> },
     /// Backspace or the back button: up a folder.
     Up,
     /// The path bar's part `n` (0 is the top).
@@ -66,7 +68,7 @@ pub enum Effect {
     /// `name`, or, for a lone compressed file (`lone`), a new file.
     PickDestination { pick: Option<Vec<u32>>, name: String, lone: bool, from: String },
     /// Open entry `index` (named `name`) in the person's app for it.
-    OpenEntry { index: u32, name: String },
+    OpenEntry { index: u32, name: String, press: [u8; 16] },
     /// Ask the picker for files to put in a new archive of `format`.
     PickToPack { format: PackFormat },
     /// Stop the running extraction or packing.
@@ -170,7 +172,9 @@ impl ArchiveView {
     }
 
     /// Keys before the app's own dispatch.
-    pub fn key(&self, ev: &Event) -> bool {
+    /// `press`: the raw key event's press (`pergola::window::activation_of`),
+    /// since this runs before Pergola dispatches it.
+    pub fn key(&self, ev: &Event, press: Option<[u8; 16]>) -> bool {
         let send = self.sender();
         if atrium_chrome::palette_trigger_hit(ev) {
             self.palette.toggle();
@@ -200,7 +204,7 @@ impl ArchiveView {
             Key::Backspace => Action::Up,
             Key::Escape => Action::Cancel,
             Key::Enter => match self.shown.read(|s| s.cursor) {
-                Some(i) => Action::Enter(i),
+                Some(i) => Action::Enter { i, press },
                 None => return false,
             },
             _ => return false,
@@ -279,10 +283,7 @@ impl View for ArchiveView {
             let ry = y + (n - first) as f32 * ROW_H;
             let chosen = s.selected.contains(&r.name) || s.cursor == Some(n);
             ctx.key(10_000 + n as u64);
-            let hit = ctx.add(Node::Rect { rect: Rect::new(0.0, ry, w, ROW_H), fill: if chosen { ctx.theme.selection_bg() } else { pergola::Color::TRANSPARENT }, radius: 0.0 });
-            let (sc, sd) = (send.clone(), send.clone());
-            ctx.on_click(hit, move || sc(Action::Click { i: n, add: { let m = pergola::input::pointer_modifiers(); m.ctrl || m.meta } }));
-            ctx.on_double_click(hit, move || sd(Action::Enter(n)));
+            ctx.add(Node::Rect { rect: Rect::new(0.0, ry, w, ROW_H), fill: if chosen { ctx.theme.selection_bg() } else { pergola::Color::TRANSPARENT }, radius: 0.0 });
             let icon = if r.refused.is_some() { phosphor::WARNING } else if r.folder { phosphor::FOLDER } else { phosphor::FILE };
             ctx.key(30_000 + n as u64);
             pergola::widgets::Glyph::new(icon).size(16.0).color(ctx.theme.text_secondary()).at(space::LG, ry + 8.0).emit(ctx);
@@ -297,6 +298,13 @@ impl View for ArchiveView {
             if let Some(t) = r.mtime {
                 text(ctx, 20_002 + n as u64 * 4, &date(t), type_size::SM, Weight::Regular, true, date_x, ry + ROW_H / 2.0, 120.0);
             }
+            // The row's hit area goes over its icon and words, which
+            // would otherwise take the press themselves.
+            ctx.key(40_000 + n as u64);
+            let hit = ctx.add(Node::Rect { rect: Rect::new(0.0, ry, w, ROW_H), fill: pergola::Color::TRANSPARENT, radius: 0.0 });
+            let (sc, sd) = (send.clone(), send.clone());
+            ctx.on_click(hit, move || sc(Action::Click { i: n, add: { let m = pergola::input::pointer_modifiers(); m.ctrl || m.meta } }));
+            ctx.on_double_click(hit, move || sd(Action::Enter { i: n, press: pergola::clipboard::current_activation() }));
         }
 
         let pal = self.palette.clone();
@@ -431,16 +439,16 @@ impl Run {
                 }
                 self.cursor = Some(i);
             }
-            Action::Enter(i) if i < self.rows.len() => {
+            Action::Enter { i, press } if i < self.rows.len() => {
                 let r = &self.rows[i];
                 if r.folder {
                     self.path.push(r.name.clone());
                     self.refresh_rows();
-                } else if r.refused.is_none() && !self.busy {
+                } else if let (None, false, Some(press)) = (&r.refused, self.busy, press) {
                     let name = r.name.clone();
                     if let Some(index) = self.listing.as_ref().and_then(|l| l.file_at(&self.path, &name)) {
                         self.band = Some(Band::Busy(format!("Opening “{}”…", shown_name(&name)), false));
-                        out.push(Effect::OpenEntry { index, name });
+                        out.push(Effect::OpenEntry { index, name, press });
                     }
                 }
             }

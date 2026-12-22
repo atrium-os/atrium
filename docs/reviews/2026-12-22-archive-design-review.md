@@ -280,3 +280,39 @@ encoder panics on a write error is the right call, so record it in §3's
 table. **A3-L3:** `MAX_ITEMS` is checked per directory listing, so make
 sure `tick()` enforces the 1M total across the walk, as §5 says, and
 add a test with two folders whose sum crosses the cap.
+
+## A3 recheck and A4 Open one file (`5321a0f4b`)
+
+A3-L1 to L3 are fixed. `CAP_FCHMOD` is gone and the part file gets its
+final mode at `openat`. App-jail mounts are `nosuid`; the home volume is
+a VM check. The FreeBSD `ENOTCAPABLE` test is in (cfg'd, to be run in
+the VM), and the total item cap is tested. The sealed-file read is
+bounded (256 MiB, longer/shorter/CRC checked, Cancel per chunk), the
+name is cleaned, and `open_attachment` is shared with Mail. Suites pass.
+
+**A4-M1. The press is read after it has been put away, so Open never
+works.** pergola's `with_activation(token, f)` sets `CURRENT` only for
+the length of the input dispatch and puts the previous value (None)
+back afterwards. `Effect::OpenEntry` is handled after
+`window.step_with` returns, outside any dispatch, so
+`current_activation()` is `None`, and `unwrap_or_default()` sends an
+all-zero token. portcullisd refuses it (which fails closed, so nothing
+unsafe happens), but double-click and Enter never open anything. Every
+other caller (forum-dock, navigator-ui) reads it *inside* the click
+closure. Fix: read the token in the row's click and key handlers, carry
+it in `Action::Open { index, press }`, and pass it through `Effect`.
+Treat a `None` there as "no press", with no default. Add a headless
+test: a dispatched click yields an effect with `Some(press)`, and an
+effect produced outside dispatch carries `None` and opens nothing.
+(This is also your first question: no, reading it after the step isn't
+acceptable, because there's nothing left to read.)
+
+**System grant or person-grantable `open-attachments`?** Keep the
+system grant. `OpenAttachment` lets the holder put bytes it chose in
+front of any opener app, under a name it chose, with one press. That's
+right for Mail and Archive, whose job that is. A person-grantable
+version would hand every app a "launch another app on content I
+crafted" primitive, which is exactly the path that should stay with
+the system's own handlers. The console Archive loses has no use: §7
+chose workspace bsdtar as the CLI and Archive has no command. Say that
+in §7, so H5's "no console" is visibly a non-cost here.

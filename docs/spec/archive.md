@@ -145,6 +145,14 @@ workspace can see. bsdtar refuses `..` and absolute paths on extraction
 unless given `-P`. Archive adds no command of its own: its console would
 see only Archive's own app data, not the person's files (§9 Q2).
 
+Since A4 (§15) Archive holds `open-attachments` and is system-granted, so
+it has no console at all. That costs nothing: the command-line way is
+workspace bsdtar, and Archive has no command. `open-attachments` stays
+system-only: it puts bytes and a name the holder chose in front of any
+opener with one press, which is right for Mail and Archive but would let
+any app launch another app on crafted content if a person could grant it
+(review A4, Q2).
+
 ## 8. Build order
 
 1. A0 the decoder and wire: `archive-decode` with zip and tar(+gz/xz/zst/bz2)
@@ -450,4 +458,21 @@ recommended answer to each §9 question.
   the walk's count plus its names would pass it (`pack_bounded`; test
   `the_item_bound_is_over_the_whole_walk_not_each_folder`).
 - `.tar.zst` dropped, recorded in §3.
+
+### 15.2 A4 review (2026-12-22): A4-M1 taken in
+
+- **A4-M1**: Open never worked: the press was read after Pergola had put
+  it back (`with_activation` holds it only during dispatch), so a zero
+  token went to portcullisd. Now the row's double-click handler reads
+  `current_activation()` inside the dispatch and Enter's key handler
+  reads the raw event's press (`pergola::window::activation_of`, now
+  public, since Archive's keys are seen before dispatch). The press rides
+  in `Action::Enter { i, press }` and `Effect::OpenEntry { press }`; no
+  press, no open (no default token).
+- Found by the new test: the row's words and icon took the click
+  themselves, so only the row's bare margins answered a click. Each row
+  now ends with a transparent hit area over all of it.
+- Test `the_press_is_read_while_the_double_click_is_dispatched`
+  (dispatched double click on the name gives `Some(press)` and an
+  OpenEntry; the same without a press gives None and nothing opens).
 
