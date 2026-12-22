@@ -251,3 +251,45 @@ and under ASan/UBSan. Replays are refused through `have`, and `discard`
 runs on any failure after a store. One nit: `max_records` and `max_bytes`
 of 0 mean *unbounded*. Make 0 a refusal, or have the kmod and horreumd
 always pass a value, so a bound can't be forgotten into "off".
+
+## B0 step 3 host side (`51ebe35bc`)
+
+`tessera_ss_walk` and the bound refusals look right. The walk is
+iterative, every opened blob is re-id'd and wiped, chunks are tied to
+their named range, unknown kinds are `ECORRUPT`, and the node bound
+counts first visits. No High or Medium.
+
+**W-L1. Check the version's root.** `root` is decoded and then never
+used. Refuse a set whose root inode isn't in it, or isn't a directory,
+so a version that can't be mounted is never recorded as one.
+
+**W-L2. Directory entries aren't checked against the set.** Flat
+directories, 2L buckets and B-tree leaves name inodes, and the walk
+doesn't confirm that each one is in the version's set. The read-only
+mount (and the B1 restore) must:
+- treat a dangling entry as `ENOENT`, not as a hole into the volume's
+  own table;
+- refuse a directory named by more than one entry, or by one of its
+  own descendants (a cycle), before walking it.
+The cheapest place is a pass in the walk (collect directory inode
+numbers, count references). Otherwise B1's mount does it.
+
+**W-L3. Xattrs and ACLs on restore.** v1 xattrs are inline and v1 has
+no ACLs (tessera-vfs §7.3–7.4), so nothing is missed today. When the
+blob-valued xattr form or NFSv4 ACLs arrive:
+- the walk must follow the value blobs;
+- `restore_clean` must drop ACL entries, because their uids belong to
+  the old machine and could grant another person here access;
+- it must also drop xattrs outside the `user.` namespace.
+Put a comment at the `XATTR_STORE` case saying so.
+
+**On the deviation** (receive into an image, renumbering and nlink move
+to B1 in the kernel): accepted, since the kmod owns the on-disk
+invariants. Keep the *logic* host-testable, though:
+- Write the renumbering map (old ino to new), the directory-manifest
+  rewrite and re-seal, the nlink recount and W-L2's checks as pure
+  core functions over a walked version, with host and ASan tests.
+- The kmod then only allocates numbers and commits.
+- The VM test keeps B0-M1 and M2's cases: overlapping numbers, a setuid
+  file owned by another uid, a device record, a cut stream leaving
+  nothing pending.
