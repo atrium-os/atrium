@@ -90,6 +90,10 @@ pub struct Alarm {
     /// Snoozed until (Unix seconds), if snoozed.
     #[serde(default)]
     pub snoozed_until: Option<i64>,
+    /// A once alarm's own instant (Unix seconds), fixed when it is made or
+    /// turned on: it rings then, or is missed, never on a later day.
+    #[serde(default)]
+    pub once_at: Option<i64>,
 }
 
 /// Why a change was refused.
@@ -153,13 +157,19 @@ impl Alarm {
     /// The first time this alarm is due strictly after `after`, in `tz`,
     /// not on a date it already rang on. Looks 8 days ahead.
     pub fn next_after(&self, after: DateTime<Utc>, tz: Tz) -> Option<DateTime<Utc>> {
-        if !self.on {
-            return None;
-        }
+        // A snooze stands even for a once alarm that has rung (and so is off).
         if let Some(s) = self.snoozed_until {
             let s = DateTime::from_timestamp(s, 0)?;
             if s > after {
                 return Some(s);
+            }
+        }
+        if !self.on {
+            return None;
+        }
+        if self.days.once() {
+            if let Some(at) = self.once_at {
+                return DateTime::from_timestamp(at, 0).filter(|&t| t > after);
             }
         }
         let today = after.with_timezone(&tz).date_naive();
@@ -210,7 +220,7 @@ fn one() -> u32 {
 }
 
 impl Book {
-    pub fn add_alarm(&mut self, hour: u8, minute: u8, days: Days, label: &str) -> Result<u32, Refused> {
+    pub fn add_alarm(&mut self, hour: u8, minute: u8, days: Days, label: &str, now: DateTime<Utc>, tz: Tz) -> Result<u32, Refused> {
         if hour > 23 || minute > 59 {
             return Err(Refused::BadTime);
         }
@@ -219,8 +229,25 @@ impl Book {
         }
         let id = self.next_id.max(1);
         self.next_id = id.wrapping_add(1).max(1);
-        self.alarms.push(Alarm { id, hour, minute, days: Days(days.0 & 0x7f), label: clean(label), on: true, snooze: 10, rang_on: None, snoozed_until: None });
+        self.alarms.push(Alarm { id, hour, minute, days: Days(days.0 & 0x7f), label: clean(label), on: true, snooze: 10, rang_on: None, snoozed_until: None, once_at: None });
+        self.arm(id, now, tz)?;
         Ok(id)
+    }
+
+    /// Ready an alarm that was just made, changed or turned on: forget
+    /// where it last rang and any snooze, and fix a once alarm's instant
+    /// as the next time it reads.
+    pub fn arm(&mut self, id: u32, now: DateTime<Utc>, tz: Tz) -> Result<(), Refused> {
+        let a = self.alarm_mut(id)?;
+        a.rang_on = None;
+        a.snoozed_until = None;
+        a.once_at = None;
+        if a.days.once() {
+            let mut every = a.clone();
+            every.days = Days::EVERY;
+            a.once_at = every.next_after(now, tz).map(|t| t.timestamp());
+        }
+        Ok(())
     }
 
     pub fn alarm_mut(&mut self, id: u32) -> Result<&mut Alarm, Refused> {
@@ -229,12 +256,12 @@ impl Book {
 
     /// Turn an alarm on (forgetting where it last rang, so a once alarm
     /// can ring again) or off.
-    pub fn set_on(&mut self, id: u32, on: bool) -> Result<(), Refused> {
+    pub fn set_on(&mut self, id: u32, on: bool, now: DateTime<Utc>, tz: Tz) -> Result<(), Refused> {
         let a = self.alarm_mut(id)?;
         a.on = on;
         a.snoozed_until = None;
         if on {
-            a.rang_on = None;
+            self.arm(id, now, tz)?;
         }
         Ok(())
     }
@@ -269,7 +296,28 @@ impl Book {
         let since = since.max(now - Span::days(1));
         let mut out = Vec::new();
         for a in &mut self.alarms {
-            let Some(due) = a.next_after(since - Span::seconds(1), tz).filter(|&d| d <= now) else { continue };
+            // A once alarm: its own instant, however long ago (more than
+            // LATE is missed), then off.
+            let once_due = (a.on && a.days.once()).then_some(a.once_at).flatten().and_then(|t| DateTime::from_timestamp(t, 0)).filter(|&t| t <= now);
+            // Every due in the window, oldest first (a spring-forward day can
+            // hold two in one day's window); the latest rings, the rest are
+            // one missed.
+            let mut dues = Vec::new();
+            let mut from = since - Span::seconds(1);
+            while let Some(d) = a.next_after(from, tz).filter(|&d| d <= now) {
+                if dues.len() >= 16 || Some(d) == once_due {
+                    break;
+                }
+                dues.push(d);
+                from = d;
+            }
+            if let Some(d) = once_due {
+                dues.push(d);
+            }
+            let Some(&due) = dues.last() else { continue };
+            if dues.len() > 1 {
+                out.push(Fired::Missed { id: a.id, due: dues[0] });
+            }
             let snoozed = a.snoozed_until == Some(due.timestamp());
             a.snoozed_until = None;
             if !snoozed {
@@ -277,6 +325,7 @@ impl Book {
             }
             if a.days.once() && !snoozed {
                 a.on = false;
+                a.once_at = None;
             }
             out.push(if now - due > LATE { Fired::Missed { id: a.id, due } } else { Fired::Ring { id: a.id, due } });
         }

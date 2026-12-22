@@ -12,7 +12,7 @@ fn edits_round_trip_and_two_sides_both_land() {
     let a = Folder::open(d.path()).unwrap();
     let b = Folder::open(d.path()).unwrap();
     assert_eq!(a.load().unwrap().1, Found::New);
-    let (id, _) = a.edit(|bk| bk.add_alarm(6, 30, Days::WEEKDAYS, "gym").map_err(|e| io::Error::other(e.words()))).unwrap();
+    let (id, _) = a.edit(|bk| bk.add_alarm(6, 30, Days::WEEKDAYS, "gym", chrono::Utc::now(), chrono_tz::UTC).map_err(|e| io::Error::other(e.words()))).unwrap();
     // The other side (the command) edits while the window lives.
     b.edit(|bk| bk.add_city("Asia/Kolkata").map(|_| ()).map_err(|e| io::Error::other(e.words()))).unwrap();
     let (bk, found) = a.load().unwrap();
@@ -26,7 +26,7 @@ fn a_refused_edit_writes_nothing() {
     let d = tempfile::tempdir().unwrap();
     let a = Folder::open(d.path()).unwrap();
     let r: Result<((), _), io::Error> = a.edit(|bk| {
-        bk.add_alarm(7, 0, Days::EVERY, "").unwrap();
+        bk.add_alarm(7, 0, Days::EVERY, "", chrono::Utc::now(), chrono_tz::UTC).unwrap();
         Err(io::Error::other(Refused::BadTime.words()))
     });
     assert!(r.is_err());

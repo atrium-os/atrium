@@ -114,3 +114,17 @@ fn diagram_converts_in_a_worker_and_views_templates() {
     // SVG stays routed to Navigator (opening-files.md D5), not Diagram.
     assert_eq!(m.opens("image/svg+xml"), None);
 }
+
+#[test]
+fn notes_and_clock_ask_for_little() {
+    let n = load("atrium-notes/atrium.toml");
+    assert_eq!(n.app.id, "org.atrium.notes");
+    assert_eq!(n.capabilities.network.as_ref().map(|x| x.mode()), Some(portcullis_toml::NetworkCap::None));
+    assert!(n.opens.is_empty() && n.links.is_empty());
+    assert_eq!(n.capabilities.embeds.as_deref(), Some(&["picker".to_string()][..]), "Export and Import");
+    let c = load("atrium-clock/atrium.toml");
+    assert_eq!(c.app.id, "org.atrium.clock");
+    assert_eq!(c.capabilities.status_item, Some(true));
+    assert_eq!(c.capabilities.network.as_ref().map(|x| x.mode()), Some(portcullis_toml::NetworkCap::None));
+    assert!(c.background_lines().iter().any(|l| !l.is_empty()), "asks to run while signed in");
+}

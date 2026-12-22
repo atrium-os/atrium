@@ -11,9 +11,13 @@ name = "atrium_clock"
 path = "src/lib.rs"
 
 [dependencies]
+atrium-chrome = { path = "../atrium-chrome" }
 chrono = { version = "0.4.45", default-features = false, features = ["std", "clock", "serde"] }
 chrono-tz = "0.10.4"
 libc = "0.2"
+pergola = { path = "../pergola" }
+forum-ctl = { path = "../forum-ctl" }
+praeco = { path = "../praeco" }
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 

@@ -23,7 +23,7 @@ fn skipped_hour_rings_as_the_new_time_starts_and_repeated_hour_once() {
     let t = local_instant(NY, NaiveDate::from_ymd_opt(2026, 11, 1).unwrap(), 1, 30).unwrap();
     assert_eq!(t, utc("2026-11-01T05:30:00Z"));
     let mut b = Book::default();
-    let id = b.add_alarm(1, 30, Days::EVERY, "x").unwrap();
+    let id = b.add_alarm(1, 30, Days::EVERY, "x", utc("2026-10-01T00:00:00Z"), NY).unwrap();
     b.seen_until = Some(utc("2026-11-01T05:00:00Z").timestamp());
     assert_eq!(b.check(utc("2026-11-01T05:31:00Z"), NY), vec![Fired::Ring { id, due: utc("2026-11-01T05:30:00Z") }]);
     // The second 01:30 (06:30 UTC) doesn't ring again.
@@ -34,7 +34,7 @@ fn skipped_hour_rings_as_the_new_time_starts_and_repeated_hour_once() {
 #[test]
 fn half_hour_zone_and_the_date_line() {
     let mut b = Book::default();
-    b.add_alarm(6, 30, Days::EVERY, "").unwrap();
+    b.add_alarm(6, 30, Days::EVERY, "", utc("2026-12-01T00:00:00Z"), LONDON).unwrap();
     assert_eq!(b.next(utc("2026-12-22T00:00:00Z"), KOLKATA).unwrap().1, utc("2026-12-22T01:00:00Z"));
     // The same alarm after moving to Kiritimati (UTC+14): its own 06:30.
     let kiri: Tz = "Pacific/Kiritimati".parse().unwrap();
@@ -47,9 +47,9 @@ fn half_hour_zone_and_the_date_line() {
 fn weekdays_once_and_snooze() {
     let mut b = Book::default();
     // 2026-12-25 is a Friday.
-    let wk = b.add_alarm(7, 0, Days::WEEKDAYS, "work").unwrap();
+    let wk = b.add_alarm(7, 0, Days::WEEKDAYS, "work", utc("2026-12-01T00:00:00Z"), LONDON).unwrap();
     assert_eq!(b.next(utc("2026-12-25T08:00:00Z"), LONDON), Some((wk, utc("2026-12-28T07:00:00Z"))), "Monday next");
-    let once = b.add_alarm(7, 30, Days(0), "once").unwrap();
+    let once = b.add_alarm(7, 30, Days(0), "once", utc("2026-12-28T07:00:00Z"), LONDON).unwrap();
     b.seen_until = Some(utc("2026-12-28T07:20:00Z").timestamp());
     let f = b.check(utc("2026-12-28T07:31:00Z"), LONDON);
     assert_eq!(f, vec![Fired::Ring { id: once, due: utc("2026-12-28T07:30:00Z") }]);
@@ -66,7 +66,7 @@ fn weekdays_once_and_snooze() {
 #[test]
 fn wall_clock_jumps_and_absences() {
     let mut b = Book::default();
-    let id = b.add_alarm(6, 30, Days::EVERY, "").unwrap();
+    let id = b.add_alarm(6, 30, Days::EVERY, "", utc("2026-12-01T00:00:00Z"), LONDON).unwrap();
     b.seen_until = Some(utc("2026-12-22T06:00:00Z").timestamp());
     assert_eq!(b.check(utc("2026-12-22T06:30:10Z"), LONDON).len(), 1);
     // The clock is set back an hour: no second ring at 06:30 that date.
@@ -87,11 +87,11 @@ fn wall_clock_jumps_and_absences() {
 #[test]
 fn bounds_and_parsing() {
     let mut b = Book::default();
-    assert_eq!(b.add_alarm(24, 0, Days::EVERY, ""), Err(Refused::BadTime));
+    assert_eq!(b.add_alarm(24, 0, Days::EVERY, "", utc("2026-12-01T00:00:00Z"), LONDON), Err(Refused::BadTime));
     for _ in 0..MAX_ALARMS {
-        b.add_alarm(1, 0, Days::EVERY, "").unwrap();
+        b.add_alarm(1, 0, Days::EVERY, "", utc("2026-12-01T00:00:00Z"), LONDON).unwrap();
     }
-    assert_eq!(b.add_alarm(1, 0, Days::EVERY, ""), Err(Refused::TooMany("alarms", MAX_ALARMS)));
+    assert_eq!(b.add_alarm(1, 0, Days::EVERY, "", utc("2026-12-01T00:00:00Z"), LONDON), Err(Refused::TooMany("alarms", MAX_ALARMS)));
     assert_eq!(clean("wake\u{202e}up\x1b[31m"), "wakeup[31m");
     assert_eq!(clean(&"y".repeat(100)).len(), MAX_LABEL);
     assert_eq!(parse_time("6:30"), Some((6, 30)));
@@ -113,8 +113,8 @@ fn bounds_and_parsing() {
     assert_eq!(city_name(NY), "New York");
     // A damaged file is brought within bounds.
     let mut bad = Book::default();
-    bad.alarms.push(Alarm { id: 3, hour: 99, minute: 0, days: Days(0xff), label: String::new(), on: true, snooze: 7, rang_on: None, snoozed_until: None });
-    bad.alarms.push(Alarm { id: 3, hour: 5, minute: 0, days: Days(0xff), label: "\u{200f}x".into(), on: true, snooze: 7, rang_on: None, snoozed_until: None });
+    bad.alarms.push(Alarm { id: 3, hour: 99, minute: 0, days: Days(0xff), label: String::new(), on: true, snooze: 7, rang_on: None, snoozed_until: None, once_at: None });
+    bad.alarms.push(Alarm { id: 3, hour: 5, minute: 0, days: Days(0xff), label: "\u{200f}x".into(), on: true, snooze: 7, rang_on: None, snoozed_until: None, once_at: None });
     bad.alarms.push(bad.alarms[1].clone());
     bad.cities = vec!["Nowhere/At_All".into(), "Europe/London".into()];
     bad.recent = vec![0, u64::MAX, 60];
@@ -157,4 +157,37 @@ fn timers_and_stopwatch_on_monotonic_time() {
     assert_eq!(hms(Duration::from_millis(65_400), true), "1:05.4");
     assert_eq!(hms(Duration::from_secs(3723), false), "1:02:03");
     let _ = Utc.timestamp_opt(0, 0);
+}
+
+#[test]
+fn a_once_alarm_keeps_its_day_and_its_snooze() {
+    let mut b = Book::default();
+    // Made on Monday for "06:30": that is Tuesday's 06:30, and only that.
+    let id = b.add_alarm(6, 30, Days(0), "", utc("2026-12-21T12:00:00Z"), LONDON).unwrap();
+    b.seen_until = Some(utc("2026-12-21T12:00:00Z").timestamp());
+    // Clock away until Thursday 06:31: missed, not rung, and off.
+    assert_eq!(b.check(utc("2026-12-24T06:31:00Z"), LONDON), vec![Fired::Missed { id, due: utc("2026-12-22T06:30:00Z") }]);
+    assert!(!b.alarm_mut(id).unwrap().on);
+    assert!(b.check(utc("2026-12-25T06:31:00Z"), LONDON).is_empty());
+    // Turned on again: the next 06:30 from then. It rings, is snoozed, and
+    // rings again after the snooze although it turned off.
+    b.set_on(id, true, utc("2026-12-25T07:00:00Z"), LONDON).unwrap();
+    assert_eq!(b.check(utc("2026-12-26T06:30:30Z"), LONDON), vec![Fired::Ring { id, due: utc("2026-12-26T06:30:00Z") }]);
+    b.snooze(id, utc("2026-12-26T06:30:30Z")).unwrap();
+    assert_eq!(b.next(utc("2026-12-26T06:31:00Z"), LONDON), Some((id, utc("2026-12-26T06:40:30Z"))));
+    assert_eq!(b.check(utc("2026-12-26T06:40:31Z"), LONDON), vec![Fired::Ring { id, due: utc("2026-12-26T06:40:30Z") }]);
+    assert!(b.check(utc("2026-12-27T06:31:00Z"), LONDON).is_empty());
+}
+
+#[test]
+fn two_dues_in_one_window_ring_the_latest() {
+    // Spring forward: from Saturday 05:00 to Sunday 06:31 holds Saturday's
+    // and Sunday's 06:30 (a day's window, an hour shorter).
+    let mut b = Book::default();
+    let id = b.add_alarm(6, 30, Days::EVERY, "", utc("2026-03-01T00:00:00Z"), LONDON).unwrap();
+    b.seen_until = Some(utc("2026-03-28T05:00:00Z").timestamp());
+    assert_eq!(
+        b.check(utc("2026-03-29T05:31:00Z"), LONDON),
+        vec![Fired::Missed { id, due: utc("2026-03-28T06:30:00Z") }, Fired::Ring { id, due: utc("2026-03-29T05:30:00Z") }]
+    );
 }

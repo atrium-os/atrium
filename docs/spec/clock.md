@@ -2,7 +2,8 @@
 
 > **Status.** Accepted 2026-12-22 (§8: background with a bar item, the
 > loud alarm card, Stop/Snooze on a locked seat); design review taken in
-> (§11). K1 the model built (§12).
+> (§11). K1 the model (§12) and K2 the window, the bar item and the file
+> (§13) built, not on frescod; K3 next.
 > Item 8 of the everyday-apps list (image-viewer.md §8).
 
 ## 1. What it is
@@ -191,4 +192,49 @@ and offsets. 6 host tests (`tests/model.rs`): London and New York
 changes, Kolkata and Kiritimati, weekdays/once/snooze, a clock set back,
 a 2 h jump, three days away, bounds and parsing, timers and laps. Mutants
 without the once-a-date rule or taking the later of a repeated hour fail.
+
+### 12.1 K1 review taken in (2026-12-22)
+
+K1-M1: a snooze is looked at before `on`, so a once alarm that rang (and
+turned off) still rings after its snooze. K1-M2: a once alarm keeps its
+own instant (`once_at`), fixed when it is made, changed or turned on
+(`Book::arm`); it rings then or is missed, however late, and turns off. It
+never rings on a later day. K1-L1: `check` walks every due in its window
+and rings the latest; any older one is a single missed. A clock set back
+delays a snooze by as much. Tests `a_once_alarm_keeps_its_day_and_its_snooze`
+and `two_dues_in_one_window_ring_the_latest`; mutants without them fail.
+
+## 13. K2 as built (2026-12-22)
+
+- `src/file.rs`: `$HOME/clock.toml`, read as a regular file only, never
+  through a link, at most 64 KiB, TOML, then `bounded()`. Every change
+  is one edit under `flock` (waits at most 2 s): read, change, write a
+  0600 `O_EXCL` temporary, fsync, rename, fsync the folder. A bad file is
+  moved to `clock.toml.bad` and Clock starts empty, saying so; an edit
+  never writes over a file it can't read. 3 tests.
+- `src/ui.rs`: `ClockView` (four capsule tabs, the alarm editor band,
+  the timer length with recent lengths, the world search) and `Run`,
+  which lives with the process. `Run::tick` writes the file (rang,
+  `seen_until`) before it returns what rings, so a crash can't ring twice;
+  between rings it keeps the last look in memory, so the file is written
+  only when something is due. `wake_in` is at most 60 s.
+- `src/bar.rs`: the bar menu (Open Clock, the next three alarms with
+  switches, running timers, Quit Clock) and what each index does.
+- `src/bin/atrium-clock.rs`: one loop; the window opens and closes (a
+  resident Clock closes to the bar, any other Clock quits on close);
+  without a window it waits on the bar's messages for at most `wake_in`.
+  It reloads when the file's inode, time or size changes. It rereads
+  the device zone (`TZ`, then `/etc/localtime`) every minute. Until K3
+  an alarm is posted as an urgent Praeco notice.
+- **Owed to K3** (generic, in portcullisd): `ATRIUM_RESIDENT=allowed`
+  in a resident-asking app's environment when this person allowed it,
+  so Clock knows whether to say "Alarms ring only while this window is
+  open". It reads the variable now and assumes not allowed without it.
+  Also owed: `alarms = true` in the manifest and its parser, and the
+  question when a non-resident Clock closes with an alarm on.
+- Manifest `atrium.toml` (graphics, no network, status-item, resident at
+  sign-in, 96M, 5 % CPU), checked in portcullis-toml's `app_manifests`.
+- Tests: 5 window tests (the editor to a ring, bad input and edit/delete,
+  timers and the stopwatch's keys including a held key, the world clock,
+  the command's edit and a missed alarm), 1 for the bar menu.
 

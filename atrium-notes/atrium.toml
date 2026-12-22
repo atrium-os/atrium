@@ -14,6 +14,8 @@ graphics  = "fresco"
 network   = "none"
 # Copy and paste through Tabula, each with a press.
 clipboard = true
+# The system picker, for Export and Import.
+embeds    = ["picker"]
 
 [resources]
 # At most 64 MiB of notes, held as text for search and one open as a rope.
