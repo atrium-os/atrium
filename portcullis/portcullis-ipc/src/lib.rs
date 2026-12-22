@@ -75,6 +75,11 @@ pub const PROTO_VERSION: u32 = 1;
 /// app-composition.md C6, dev-tools.md §3.5): name, the installed bundle
 /// that serves it. Each holds no capability and runs as its system worker
 /// rule's uid, in a one-shot jail per call.
+/// Limen roles with a pinned provider (contacts.md §14): started only
+/// through `ExecRoleProvider`. Implementing one never makes an app a
+/// provider limend may start through `ExecInstance` with its whole manifest.
+pub const PINNED_ROLES: &[&str] = &["contact-picker", "contact-field"];
+
 pub const SYSTEM_WORKERS: &[(&str, &str)] = &[("image", IMAGE_DECODE_APP), ("archive", ARCHIVE_DECODE_APP), ("contacts", CONTACTS_DECODE_APP)];
 
 /// The image decoder (`SystemWorker { name: "image" }`): navigator-image's

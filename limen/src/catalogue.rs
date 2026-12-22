@@ -161,3 +161,15 @@ pub const PRINT_WINDOW: std::time::Duration = std::time::Duration::from_secs(60)
 pub const PRINT_SLOWED: std::time::Duration = std::time::Duration::from_secs(2);
 /// How long a child has between `Detaching` and the end of its jail.
 pub const DETACH_GRACE_MS: u64 = 500;
+
+#[cfg(test)]
+mod tests {
+    /// portcullisd knows the pinned roles by name (so implementing one
+    /// never lets an app be started with its whole manifest); the two lists
+    /// are one.
+    #[test]
+    fn portcullisd_knows_every_pinned_role() {
+        let pinned: Vec<&str> = super::ROLES.iter().filter(|r| matches!(r.provider, super::Provider::Pinned(_))).map(|r| r.name).collect();
+        assert_eq!(pinned, portcullis_ipc::PINNED_ROLES);
+    }
+}

@@ -641,7 +641,8 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
             let rule_result = portcullisd::provider::worker_rule(
                 policy, &app_id, &user,
                 caller_app, serves,
-                || launch::installed_manifest(&app_id).and_then(|m| m.roles).is_some_and(|r| !r.implements.is_empty()),
+                || launch::installed_manifest(&app_id).and_then(|m| m.roles)
+                    .is_some_and(|r| r.implements.iter().any(|n| !portcullis_ipc::PINNED_ROLES.contains(&n.as_str()))),
             );
             let mut rule = match rule_result {
                 Ok(r) => r,

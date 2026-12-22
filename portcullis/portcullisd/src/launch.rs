@@ -1921,7 +1921,7 @@ pub fn settings_pane(person: &str, app_id: &str, persona: Option<&str>) -> Resul
 /// the app's uid there, its account, and the directory of Album's
 /// read-only socket for that persona (Album is started if need be).
 pub fn role_provider(person: &str, app_id: &str, role: &str, persona: Option<&str>) -> Result<(u32, String, PathBuf), LaunchError> {
-    if app_id != crate::album::APP || !matches!(role, "contact-picker" | "contact-field") {
+    if app_id != crate::album::APP || !portcullis_ipc::PINNED_ROLES.contains(&role) {
         return Err(LaunchError::Failed("role", format!("{app_id} is not the provider of {role:?}")));
     }
     if persona.is_some_and(|p| !portcullis_peer::valid_person_persona(p)) {

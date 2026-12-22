@@ -445,3 +445,7 @@ keys and IME reach only the focused slot (frescod's, checked in the VM run);
 no `Height` at all; `Left` only on Tab; candidates never echoed; the slot's
 accessibility nodes staying out of the parent's tree is frescod's, checked in
 the VM run.
+Implementing a pinned role never makes an app a provider limend may start
+with its whole manifest: portcullisd's `ExecInstance` rule for a role
+provider now counts only roles outside `portcullis_ipc::PINNED_ROLES` (a
+limen test keeps that list equal to the catalogue's pinned roles).
