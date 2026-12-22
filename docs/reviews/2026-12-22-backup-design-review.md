@@ -604,3 +604,15 @@ a GC pass forced over a copy (a sysctl delay at the apply) proves it.
   RETIRE requires the key and never takes the newest. Both are right.
 - Ids met are kept by their first 16 bytes. Keyed ids can't be steered
   without the key, so a collision at 2^21 is negligible.
+
+## C-M1 recheck (`d310bd55a`)
+
+Fixed. The apply reads `bk_recv` and spares every dead candidate whose
+pack belongs to a slotted group. That closes the window only if a slot
+can't be taken between this read (under `flush_mtx`, then released) and
+the last free. That holds because slots are taken under the flush gate
+and the apply holds the gate until it's done. Put a `sx_assert` (or the
+gate's equivalent) at both places, the slot take and this read, so a
+later refactor that drops the gate here fails loudly. (b), (d) and (e)
+are done as asked. The restore record's `parent_dir_inode` and
+`quota_domain` are right. Nothing else is open before BK_RESTORE.
