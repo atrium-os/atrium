@@ -1,0 +1,526 @@
+diff --git a/hw/misc/gpusim.c b/hw/misc/gpusim.c
+index 3db30feda8..f6b5ea0baa 100644
+--- a/hw/misc/gpusim.c
++++ b/hw/misc/gpusim.c
+@@ -12,6 +12,14 @@
+  *
+  * Wire format (LE): request 20B [op,region,write,len,offset:u64,data:u64];
+  *                   response 16B [data:u64, irq_valid, irq_vector, pad].
++ *
++ * Asynchronous dispatch: a second connection (first byte C_ASYNC_HELLO) is
++ * served by its own thread. The model runs GFX12 dispatches in the background
++ * so a doorbell write returns at once, as on silicon; their DMA, MSI-X and
++ * shaping deferrals arrive over that connection. DMA is served right there
++ * (guest RAM through RCU, no BQL); MSI-X and timers go to a bottom half that
++ * runs with the BQL, so the thread never waits on a vCPU that holds the BQL
++ * while it waits on the model.
+  */
+ #include "qemu/osdep.h"
+ #include "qapi/error.h"
+@@ -24,6 +32,8 @@
+ #include "ui/console.h"
+ #include "qemu/timer.h"
+ #include "qemu/thread.h"
++#include "qemu/main-loop.h"
++#include "qemu/rcu.h"
+ 
+ #include <sys/socket.h>
+ #include <sys/un.h>
+@@ -59,20 +69,41 @@ OBJECT_DECLARE_SIMPLE_TYPE(GpusimState, GPUSIM)
+  * refresh (a no-op before SET_MODE). */
+ #define GPUSIM_APER_DISP 0x30000ull        /* matches device::regs::APER_DISP */
+ #define GPUSIM_DISP_VBLANK_TICK 0x30ull    /* matches display::regs::VBLANK_TICK */
+-#define GPUSIM_VBLANK_PERIOD_NS 16666667ull /* ~60 Hz live refresh */
++#define GPUSIM_DISP_FRAME_PERIOD_NS 0xa4ull /* matches display::regs::FRAME_PERIOD_NS */
++#define GPUSIM_DISP_VRR_EARLY_NS 0xa8ull   /* matches display::regs::VRR_EARLY_NS */
++#define GPUSIM_APER_DCN 0x60000ull         /* matches display::dcn::APER */
++#define GPUSIM_APER_DCN_SIZE 0x10000ull
++#define GPUSIM_GFX_MIN_INTERVAL_NS 33000000ll /* console refresh cap, ~30 Hz */
++/* The writes that can queue a vsync'd flip: SIM FLIP, and DCN
++ * PRIMARY_SURFACE_ADDRESS (a flip request) and FLIP_CONTROL (releasing the
++ * update lock requests a held one). Only these are checked for VRR. */
++#define GPUSIM_DISP_FLIP 0x1cull
++/* Display pipes (display::dcn::PIPES): pipe n's SIM bank is PIPE_STRIDE on
++ * from pipe 0's, its HUBPREQ registers 0xdc dwords on. */
++#define GPUSIM_PIPES 4
++#define GPUSIM_DISP_PIPE_STRIDE 0x100ull
++#define GPUSIM_DCN_HUBP_STRIDE (0xdcull * 4)
++#define GPUSIM_IDLE_PIPE_PERIOD_NS 50000000ll /* a pipe without a mode: poll at 20 Hz */
++#define GPUSIM_DCN_SURFACE_ADDRESS (GPUSIM_APER_DCN + 0x060aull * 4)
++#define GPUSIM_DCN_FLIP_CONTROL (GPUSIM_APER_DCN + 0x0613ull * 4)
++#define GPUSIM_VBLANK_PERIOD_NS 16666667ull /* ~60 Hz until a mode is lit */
+ 
+ /* framed protocol (see server/src/lib.rs) */
+ #define C_REGION 0x01
+ #define C_DMA_REPLY 0x05
+ #define C_CONFIG_WRITE 0x07
+ #define C_SCANOUT 0x08
++#define C_SCANOUT_PIPE 0x0d /* C_SCANOUT for pipe N: opcode, then pipe:u8 */
+ #define C_DELIVER_EOP 0x09   /* host -> model: deliver the oldest deferred EOP */
+ #define C_MES_RUN 0x0a       /* host -> model: MES timer fired, run ready queues */
++#define C_RESET 0x0b         /* host -> model: platform reset; FINAL acks */
++#define C_ASYNC_HELLO 0x0c   /* first byte of the asynchronous connection */
+ #define S_DMA_READ 0x81
+ #define S_DMA_WRITE 0x82
+ #define S_FINAL 0x83
+ #define S_DEFER 0x84         /* model -> host: defer this EOP by delay_ns */
+ #define S_MES_PENDING 0x85   /* model -> host: a doorbell enqueued; arm the MES tick */
++#define S_IRQ 0x86           /* model -> host, async connection: raise MSI-X vector:u8 */
+ 
+ /* Decoupled-MES coalescing window: re-armed on each doorbell, so a burst of
+  * submissions accumulates and the MES tick runs them once the burst goes idle. */
+@@ -85,10 +116,18 @@ struct GpusimState {
+     MemoryRegion bar_regs;
+     char *socket_path;
+     int fd;
+-    QemuConsole *con;        /* display console — makes the modeled scanout visible */
+-    DisplaySurface *surface; /* current presented surface */
+-    int cur_w, cur_h;        /* its dims, to re-create on a mode change */
+-    QEMUTimer *vblank_timer; /* live-tier display refresh; pulses VBLANK_TICK */
++    /* One per display pipe: its console (pipe n is QEMU console head n),
++     * its live-tier vblank timer and frame timing. */
++    struct GpusimHead {
++        struct GpusimState *s;
++        int pipe;
++        QemuConsole *con;        /* makes the pipe's modeled scanout visible */
++        DisplaySurface *surface; /* current presented surface */
++        int cur_w, cur_h;        /* its dims, to re-create on a mode change */
++        QEMUTimer *vblank_timer; /* pulses the pipe's VBLANK_TICK */
++        int64_t frame_start_ns;  /* when the current frame began (the last tick) */
++        int64_t last_gfx_ns;     /* last console refresh from the vblank tick */
++    } heads[GPUSIM_PIPES];
+     QemuMutex sock_lock;     /* serialize whole socket transactions: a vCPU MMIO
+                               * C_REGION must not interleave with the main-loop
+                               * gfx_update's C_SCANOUT (a 1 MiB+ reply) — they run
+@@ -104,6 +143,15 @@ struct GpusimState {
+      * re-armed on each doorbell, runs the ready queues once the burst goes idle. */
+     QEMUTimer *mes_timer;
+     bool mes_pending;
++    /* Asynchronous connection (background dispatches): its fd and thread,
++     * and what the thread hands the bottom half (under async_lock). */
++    int afd;
++    QemuThread async_thread;
++    bool async_running;
++    QEMUBH *async_bh;
++    QemuMutex async_lock;
++    uint32_t async_irqs;  /* MSI-X vectors to raise */
++    GQueue *async_defers; /* malloc'd uint64_t EOP delays (ns) */
+ };
+ 
+ static void put_le64(uint8_t *p, uint64_t v)
+@@ -297,6 +345,8 @@ static uint64_t gpusim_do_read(void *opaque, hwaddr addr, unsigned size, uint8_t
+     return v;
+ }
+ 
++static void gpusim_vrr_flip_check(struct GpusimHead *h);
++
+ static void gpusim_do_write(void *opaque, hwaddr addr, uint64_t val, unsigned size, uint8_t region)
+ {
+     GpusimState *s = opaque;
+@@ -316,6 +366,22 @@ static void gpusim_do_write(void *opaque, hwaddr addr, uint64_t val, unsigned si
+         timer_mod(s->mes_timer,
+                   qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + GPUSIM_MES_WINDOW_NS);
+     }
++    /* A display write may have queued a flip that ends a VRR frame early.
++     * In a span group the flip that completes the group's may be on any
++     * member, and the frame it ends is the master's: ask every head (the
++     * model answers 0 for all but a ready group's master). */
++    if (region == GPUSIM_BAR_REGS) {
++        for (int n = 0; n < GPUSIM_PIPES; n++) {
++            if (addr == GPUSIM_APER_DISP + n * GPUSIM_DISP_PIPE_STRIDE + GPUSIM_DISP_FLIP ||
++                addr == GPUSIM_DCN_SURFACE_ADDRESS + n * GPUSIM_DCN_HUBP_STRIDE ||
++                addr == GPUSIM_DCN_FLIP_CONTROL + n * GPUSIM_DCN_HUBP_STRIDE) {
++                for (int m = 0; m < GPUSIM_PIPES; m++) {
++                    gpusim_vrr_flip_check(&s->heads[m]);
++                }
++                break;
++            }
++        }
++    }
+ }
+ 
+ static uint64_t vram_read(void *o, hwaddr a, unsigned s) { return gpusim_do_read(o, a, s, GPUSIM_BAR_VRAM); }
+@@ -347,7 +413,8 @@ static const MemoryRegionOps regs_ops = {
+  * silently dropping register writes). */
+ static void gpusim_gfx_update(void *opaque)
+ {
+-    GpusimState *s = opaque;
++    struct GpusimHead *hd = opaque;
++    GpusimState *s = hd->s;
+     if (s->fd < 0) {
+         return;
+     }
+@@ -357,8 +424,8 @@ static void gpusim_gfx_update(void *opaque)
+ 
+     /* Socket transaction (request + full reply) under the lock. */
+     qemu_mutex_lock(&s->sock_lock);
+-    uint8_t op = C_SCANOUT;
+-    if (io_all(s->fd, &op, 1, true)) {
++    uint8_t req[2] = { hd->pipe == 0 ? C_SCANOUT : C_SCANOUT_PIPE, (uint8_t)hd->pipe };
++    if (io_all(s->fd, req, hd->pipe == 0 ? 1 : 2, true)) {
+         uint8_t present = 0;
+         if (io_all(s->fd, &present, 1, false) && present) {
+             uint8_t hdr[12];
+@@ -383,23 +450,23 @@ static void gpusim_gfx_update(void *opaque)
+     }
+ 
+     /* (Re)create the surface when the mode changes. */
+-    if (!s->surface || s->cur_w != (int)w || s->cur_h != (int)h) {
+-        s->surface = qemu_create_displaysurface(w, h);
+-        dpy_gfx_replace_surface(s->con, s->surface);
+-        s->cur_w = (int)w;
+-        s->cur_h = (int)h;
++    if (!hd->surface || hd->cur_w != (int)w || hd->cur_h != (int)h) {
++        hd->surface = qemu_create_displaysurface(w, h);
++        dpy_gfx_replace_surface(hd->con, hd->surface);
++        hd->cur_w = (int)w;
++        hd->cur_h = (int)h;
+     }
+ 
+     /* Blit. The QEMU surface is x8r8g8b8 (B,G,R,X in LE memory); the scanout BO
+      * is assumed to already be in that byte order (the efifb BGRA convention).
+      * If colours come out swapped at first light, swizzle R<->B here. */
+-    uint8_t *dst = surface_data(s->surface);
++    uint8_t *dst = surface_data(hd->surface);
+     size_t fb_bytes = (size_t)w * h * 4;
+     size_t n = len < fb_bytes ? len : fb_bytes;
+     memcpy(dst, fb, n);
+     g_free(fb);
+ 
+-    dpy_gfx_update_full(s->con);
++    dpy_gfx_update_full(hd->con);
+ }
+ 
+ static const GraphicHwOps gpusim_gfx_ops = {
+@@ -412,17 +479,29 @@ static const GraphicHwOps gpusim_gfx_ops = {
+  * this only makes the in-VM driver run against a real-ish refresh. */
+ static void gpusim_vblank_tick(void *opaque)
+ {
+-    GpusimState *s = opaque;
++    struct GpusimHead *h = opaque;
++    GpusimState *s = h->s;
++    hwaddr bank = GPUSIM_APER_DISP + h->pipe * GPUSIM_DISP_PIPE_STRIDE;
+     bool irq = false;
+     uint8_t vec = 0;
++    uint64_t period;
+ 
+     if (s->fd < 0) {
+         return;
+     }
+     qemu_mutex_lock(&s->sock_lock);
+     gpusim_region(s, GPUSIM_BAR_REGS, true, 4,
+-                  GPUSIM_APER_DISP + GPUSIM_DISP_VBLANK_TICK, 1, &irq, &vec);
++                  bank + GPUSIM_DISP_VBLANK_TICK, 1, &irq, &vec);
++    /* Tick at the lit mode's refresh (60, 120 Hz...), so a mode switch
++     * changes the live vblank rate the driver sees. */
++    period = gpusim_region(s, GPUSIM_BAR_REGS, false, 4,
++                           bank + GPUSIM_DISP_FRAME_PERIOD_NS, 0, NULL, NULL);
+     qemu_mutex_unlock(&s->sock_lock);
++    if (period < 1000000 || period > 100000000) {
++        /* No mode lit: pipe 0 keeps its old 60 Hz cadence, the others poll
++         * slowly (each tick is a socket round trip). */
++        period = h->pipe == 0 ? GPUSIM_VBLANK_PERIOD_NS : GPUSIM_IDLE_PIPE_PERIOD_NS;
++    }
+     if (irq) {
+         msix_notify(PCI_DEVICE(s), vec);
+     }
+@@ -431,10 +510,43 @@ static void gpusim_vblank_tick(void *opaque)
+      * wouldn't repaint it until forced (e.g. a console switch). graphic_hw_update
+      * re-runs gpusim_gfx_update (re-blit + full-dirty) so the latched frame stays
+      * on screen at ~60 Hz with no nudge. It takes sock_lock internally, so it must
+-     * be OUTSIDE the lock above. */
+-    graphic_hw_update(s->con);
+-    timer_mod(s->vblank_timer,
+-              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + GPUSIM_VBLANK_PERIOD_NS);
++     * be OUTSIDE the lock above. At most ~30 Hz: each refresh pulls the
++     * whole scanout over the socket (8 MiB at 1080p), and doing that at
++     * 120 Hz held the vblank rate itself near 60 Hz. */
++    h->frame_start_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    /* Only for a console someone is looking at: with several heads, pulling
++     * every scanout over the socket starved the vblank ticks themselves in a
++     * headless VM (a screendump refreshes on its own). */
++    if (qemu_console_is_visible(h->con) &&
++        h->frame_start_ns - h->last_gfx_ns >= GPUSIM_GFX_MIN_INTERVAL_NS) {
++        h->last_gfx_ns = h->frame_start_ns;
++        graphic_hw_update(h->con);
++    }
++    timer_mod(h->vblank_timer, h->frame_start_ns + period);
++}
++
++/* Variable refresh: with VRR on, FRAME_PERIOD_NS is the longest frame, and a
++ * vsync'd flip may end the frame early. After a display register write the
++ * model reports (VRR_EARLY_NS) the shortest frame if a flip now waits; the
++ * vblank then fires that long after the frame began, or at once if that has
++ * passed. timer_mod_anticipate only ever brings the tick earlier. */
++static void gpusim_vrr_flip_check(struct GpusimHead *h)
++{
++    GpusimState *s = h->s;
++    uint64_t early;
++    int64_t due, now;
++
++    qemu_mutex_lock(&s->sock_lock);
++    early = gpusim_region(s, GPUSIM_BAR_REGS, false, 4,
++                          GPUSIM_APER_DISP + h->pipe * GPUSIM_DISP_PIPE_STRIDE +
++                          GPUSIM_DISP_VRR_EARLY_NS, 0, NULL, NULL);
++    qemu_mutex_unlock(&s->sock_lock);
++    if (early == 0 || early > 100000000 || !h->vblank_timer) {
++        return;
++    }
++    now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    due = h->frame_start_ns + (int64_t)early;
++    timer_mod_anticipate(h->vblank_timer, due > now ? due : now);
+ }
+ 
+ /* Ask the model to deliver the oldest deferred EOP — it writes the IH cookie via
+@@ -517,11 +629,135 @@ static void gpusim_mes_fire(void *opaque)
+     }
+ }
+ 
++/* Main loop (BQL held): raise the MSI-X vectors and queue the shaping EOPs
++ * the asynchronous thread collected. */
++static void gpusim_async_bh(void *opaque)
++{
++    GpusimState *s = opaque;
++
++    qemu_mutex_lock(&s->async_lock);
++    uint32_t irqs = s->async_irqs;
++    s->async_irqs = 0;
++    GQueue *defers = s->async_defers;
++    s->async_defers = g_queue_new();
++    qemu_mutex_unlock(&s->async_lock);
++
++    uint64_t *d;
++    while ((d = g_queue_pop_head(defers)) != NULL) {
++        gpusim_eop_enqueue(s, *d);
++        g_free(d);
++    }
++    g_queue_free(defers);
++    for (int v = 0; v < GPUSIM_NUM_MSIX; v++) {
++        if (irqs & (1u << v)) {
++            msix_notify(PCI_DEVICE(s), v);
++        }
++    }
++}
++
++/* The asynchronous connection's thread: serve the model's background DMA
++ * now; hand MSI-X and deferrals to the bottom half. Ends at EOF. */
++static void *gpusim_async_loop(void *opaque)
++{
++    GpusimState *s = opaque;
++
++    rcu_register_thread();
++    for (;;) {
++        uint8_t tag;
++        if (!io_all(s->afd, &tag, 1, false)) {
++            break;
++        }
++        if (tag == S_DMA_READ || tag == S_DMA_WRITE) {
++            uint8_t hdr[12];
++            if (!io_all(s->afd, hdr, sizeof(hdr), false)) {
++                break;
++            }
++            uint64_t gpa = get_le64(hdr);
++            uint32_t l = get_le32(hdr + 8);
++            uint8_t *buf = g_malloc(l ? l : 1);
++            uint8_t rep[6] = { C_DMA_REPLY, 0, 0, 0, 0, 0 };
++            bool ok;
++            if (tag == S_DMA_READ) {
++                pci_dma_read(PCI_DEVICE(s), gpa, buf, l);
++                put_le32(rep + 2, l);
++                ok = io_all(s->afd, rep, sizeof(rep), true) && io_all(s->afd, buf, l, true);
++            } else {
++                ok = io_all(s->afd, buf, l, false);
++                if (ok) {
++                    pci_dma_write(PCI_DEVICE(s), gpa, buf, l);
++                    ok = io_all(s->afd, rep, sizeof(rep), true);
++                }
++            }
++            g_free(buf);
++            if (!ok) {
++                break;
++            }
++        } else if (tag == S_IRQ) {
++            uint8_t v;
++            if (!io_all(s->afd, &v, 1, false)) {
++                break;
++            }
++            qemu_mutex_lock(&s->async_lock);
++            if (v < GPUSIM_NUM_MSIX) {
++                s->async_irqs |= 1u << v;
++            }
++            qemu_mutex_unlock(&s->async_lock);
++            qemu_bh_schedule(s->async_bh);
++        } else if (tag == S_DEFER) {
++            uint8_t d[8];
++            if (!io_all(s->afd, d, sizeof(d), false)) {
++                break;
++            }
++            uint64_t *slot = g_new(uint64_t, 1);
++            *slot = get_le64(d);
++            qemu_mutex_lock(&s->async_lock);
++            g_queue_push_tail(s->async_defers, slot);
++            qemu_mutex_unlock(&s->async_lock);
++            qemu_bh_schedule(s->async_bh);
++        } else {
++            break; /* unknown frame: the stream is out of step */
++        }
++    }
++    rcu_unregister_thread();
++    return NULL;
++}
++
++/* Open the asynchronous connection. Without it (an older server, or
++ * GPUSIM_SYNC_DISPATCH=1 there) dispatches simply run inside the doorbell. */
++static void gpusim_async_open(GpusimState *s)
++{
++    struct sockaddr_un addr;
++
++    s->afd = socket(AF_UNIX, SOCK_STREAM, 0);
++    if (s->afd < 0) {
++        return;
++    }
++    memset(&addr, 0, sizeof(addr));
++    addr.sun_family = AF_UNIX;
++    g_strlcpy(addr.sun_path, s->socket_path, sizeof(addr.sun_path));
++    uint8_t hello = C_ASYNC_HELLO;
++    if (connect(s->afd, (struct sockaddr *)&addr, sizeof(addr)) < 0 ||
++        !io_all(s->afd, &hello, 1, true)) {
++        close(s->afd);
++        s->afd = -1;
++        return;
++    }
++    s->async_running = true;
++    qemu_thread_create(&s->async_thread, "gpusim-async", gpusim_async_loop, s,
++                       QEMU_THREAD_JOINABLE);
++}
++
+ static void gpusim_realize(PCIDevice *pdev, Error **errp)
+ {
+     GpusimState *s = GPUSIM(pdev);
+ 
+     qemu_mutex_init(&s->sock_lock);
++    qemu_mutex_init(&s->async_lock);
++    s->afd = -1;
++    s->async_running = false;
++    s->async_irqs = 0;
++    s->async_defers = g_queue_new();
++    s->async_bh = qemu_bh_new(gpusim_async_bh, s);
+     s->eop_due = g_queue_new();
+     s->render_busy_until_ns = 0;
+     s->mes_pending = false;
+@@ -566,27 +802,96 @@ static void gpusim_realize(PCIDevice *pdev, Error **errp)
+     /* Register a display console so the modeled scanout is actually presented
+      * (pulled from VRAM each refresh by gpusim_gfx_update). With -display cocoa
+      * this is the visible window; headless runs simply never call gfx_update. */
+-    s->con = graphic_console_init(DEVICE(pdev), 0, &gpusim_gfx_ops, s);
+-
+-    /* Arm the live-tier vblank: pulse the model's VBLANK_TICK at ~60 Hz so
+-     * page-flips latch + vblank counters advance in-VM (the engine tier keeps
+-     * the deterministic timing). */
+-    s->vblank_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, gpusim_vblank_tick, s);
+-    timer_mod(s->vblank_timer,
+-              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + GPUSIM_VBLANK_PERIOD_NS);
++    /* One console per pipe (head n), and arm each pipe's live-tier vblank:
++     * pulse its VBLANK_TICK so page-flips latch + vblank counters advance
++     * in-VM (the engine tier keeps the deterministic timing). */
++    for (int n = 0; n < GPUSIM_PIPES; n++) {
++        struct GpusimHead *h = &s->heads[n];
++        h->s = s;
++        h->pipe = n;
++        h->con = graphic_console_init(DEVICE(pdev), n, &gpusim_gfx_ops, h);
++        h->vblank_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, gpusim_vblank_tick, h);
++        timer_mod(h->vblank_timer,
++                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + GPUSIM_VBLANK_PERIOD_NS);
++    }
+ 
+     /* Shaping deferral timer (armed on demand by gpusim_eop_enqueue). */
+     s->eop_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, gpusim_eop_fire, s);
+     /* Decoupled-MES tick (armed on demand by a doorbell in MES mode). */
+     s->mes_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, gpusim_mes_fire, s);
++
++    /* Opened after the main connection: the server attaches it to the
++     * device that connected last. */
++    gpusim_async_open(s);
++}
++
++/* Platform reset (system_reset, warm reboot). QEMU has already cleared the
++ * config-space COMMAND register; the model must forget everything the old
++ * kernel programmed too, or its IH ring / fences keep DMA-ing into memory the
++ * next kernel has reused. Drop pending host timers, then reset the model. The
++ * vblank timer keeps running: a reset model has no mode set, so its ticks do
++ * nothing until the new driver programs the display. */
++static void gpusim_reset(DeviceState *dev)
++{
++    GpusimState *s = GPUSIM(dev);
++
++    if (s->eop_timer) {
++        timer_del(s->eop_timer);
++    }
++    if (s->mes_timer) {
++        timer_del(s->mes_timer);
++    }
++    qemu_mutex_lock(&s->sock_lock);
++    if (s->eop_due) {
++        uint64_t *slot;
++        while ((slot = g_queue_pop_head(s->eop_due)) != NULL) {
++            g_free(slot);
++        }
++    }
++    s->render_busy_until_ns = 0;
++    s->mes_pending = false;
++    /* Background completions from before the reset must not interrupt the
++     * next kernel: drop what the async thread has not delivered yet. (The
++     * model cancels its running dispatches on C_RESET.) */
++    qemu_mutex_lock(&s->async_lock);
++    s->async_irqs = 0;
++    if (s->async_defers) {
++        uint64_t *d;
++        while ((d = g_queue_pop_head(s->async_defers)) != NULL) {
++            g_free(d);
++        }
++    }
++    qemu_mutex_unlock(&s->async_lock);
++    if (s->fd >= 0) {
++        uint8_t req = C_RESET;
++        if (io_all(s->fd, &req, 1, true)) {
++            gpusim_drain(s, NULL, NULL);
++        }
++    }
++    qemu_mutex_unlock(&s->sock_lock);
+ }
+ 
+ static void gpusim_exit(PCIDevice *pdev)
+ {
+     GpusimState *s = GPUSIM(pdev);
+-    if (s->vblank_timer) {
+-        timer_free(s->vblank_timer);
+-        s->vblank_timer = NULL;
++    for (int n = 0; n < GPUSIM_PIPES; n++) {
++        if (s->heads[n].vblank_timer) {
++            timer_free(s->heads[n].vblank_timer);
++            s->heads[n].vblank_timer = NULL;
++        }
++    }
++    if (s->afd >= 0) {
++        shutdown(s->afd, SHUT_RDWR); /* unblocks the async thread's read */
++        if (s->async_running) {
++            qemu_thread_join(&s->async_thread);
++            s->async_running = false;
++        }
++        close(s->afd);
++        s->afd = -1;
++    }
++    if (s->async_bh) {
++        qemu_bh_delete(s->async_bh);
++        s->async_bh = NULL;
+     }
+     msix_uninit_exclusive_bar(pdev);
+     if (s->fd >= 0) {
+@@ -625,6 +930,7 @@ static void gpusim_class_init(ObjectClass *klass, const void *data)
+     k->class_id = PCI_CLASS_DISPLAY_VGA;
+ 
+     dc->desc = "gpusim RDNA functional model (out-of-process, clean-room)";
++    device_class_set_legacy_reset(dc, gpusim_reset);
+     device_class_set_props(dc, gpusim_properties);
+     set_bit(DEVICE_CATEGORY_MISC, dc->categories);
+ }
