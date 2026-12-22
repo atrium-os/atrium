@@ -729,8 +729,15 @@ fn mint_folders(s: &mut State, persona: &str, group: u64) -> Vec<u8> {
     r.body.bytes().to_vec()
 }
 
-fn gk_body(persona: &str, disk: [u8; 16], label: &str) -> Vec<u8> {
-    body(|w| { w.str("alice"); w.str(persona); w.raw(&disk); w.str(label); })
+/// The backup disk's own key (a stick key for the disk's uuid), named
+/// `label`, in alice's Personal.
+fn disk_key(s: &mut State, disk: [u8; 16], label: &str) {
+    let r = s.handle(&dispensatord(), volume_op::VK_MINT, &body(|w| { w.str("alice"); w.str("personal"); w.raw(&disk); w.u64(0); w.str(label); }));
+    assert_eq!(r.status, status::OK);
+}
+
+fn gk_body(persona: &str, disk: [u8; 16], _label: &str) -> Vec<u8> {
+    body(|w| { w.str("alice"); w.str(persona); w.raw(&disk); })
 }
 
 fn gk_load(s: &mut State, disk: [u8; 16]) -> (u8, Vec<u8>) {
@@ -741,16 +748,23 @@ fn gk_load(s: &mut State, disk: [u8; 16]) -> (u8, Vec<u8>) {
 #[test]
 fn a_backup_disk_gets_a_copy_of_the_persona_group_key_on_a_verified_press() {
     let (_d, mut s, k) = setup();
+    disk_key(&mut s, DISK, "Shelf\u{202e}evil");
+    disk_key(&mut s, [0xd3; 16], "Other");
+    disk_key(&mut s, [0xd4; 16], "Two");
     let home = mint_folders(&mut s, "work", 7);
     let b = gk_body("work", DISK, "Shelf\u{202e}evil");
 
     // Only dispensatord, and only after Sigillum verified the person.
     assert_eq!(s.handle(&Label::Service("atrium-volumes".into()), volume_op::GK_ADOPT, &b).status, status::DENIED);
     assert_eq!(s.handle(&dispensatord(), volume_op::GK_ADOPT, &b).status, status::NEEDS_VERIFICATION);
-    assert_eq!(k.lock().unwrap().loaded.len(), 1, "nothing loaded before the press");
+    assert_eq!(k.lock().unwrap().loaded.len(), 4, "nothing loaded before the press");
     let (user, words) = s.verify_prompt(&dispensatord(), volume_op::GK_ADOPT, &b).unwrap();
     assert_eq!(user, "alice");
-    assert_eq!(words, "Back up \u{201c}work\u{201d} to the backup disk \u{201c}Shelfevil\u{201d}");
+    assert_eq!(words, "Back up \u{201c}work\u{201d} to the backup disk \u{201c}Shelfevil\u{201d}? It can be restored on this computer only.");
+    // A disk whose own key this person doesn't hold: refused, no sheet.
+    let unknown = gk_body("work", [0xee; 16], "x");
+    assert_eq!(s.handle_verified(&dispensatord(), volume_op::GK_ADOPT, &unknown).status, status::DENIED);
+    assert!(s.verify_prompt(&dispensatord(), volume_op::GK_ADOPT, &unknown).is_none());
 
     let r = s.handle_verified(&dispensatord(), volume_op::GK_ADOPT, &b);
     assert_eq!(r.status, status::OK);
@@ -789,6 +803,9 @@ fn a_backup_disk_gets_a_copy_of_the_persona_group_key_on_a_verified_press() {
 #[test]
 fn a_persona_needs_exactly_one_key_group_to_be_backed_up() {
     let (_d, mut s, _k) = setup();
+    disk_key(&mut s, DISK, "Shelf\u{202e}evil");
+    disk_key(&mut s, [0xd3; 16], "Other");
+    disk_key(&mut s, [0xd4; 16], "Two");
     assert_eq!(s.handle_verified(&dispensatord(), volume_op::GK_ADOPT, &gk_body("work", DISK, "Shelf")).status, status::UNSUPPORTED);
     mint_folders(&mut s, "work", 7);
     mint_folders(&mut s, "work", 8);
@@ -798,6 +815,9 @@ fn a_persona_needs_exactly_one_key_group_to_be_backed_up() {
 #[test]
 fn a_disk_copy_locks_and_unlocks_with_its_persona_and_logout() {
     let (_d, mut s, k) = setup();
+    disk_key(&mut s, DISK, "Shelf\u{202e}evil");
+    disk_key(&mut s, [0xd3; 16], "Other");
+    disk_key(&mut s, [0xd4; 16], "Two");
     mint_folders(&mut s, "work", 7);
     let copy = s.handle_verified(&dispensatord(), volume_op::GK_ADOPT, &gk_body("work", DISK, "Shelf")).body.bytes()[..16].to_vec();
     let has = |k: &Arc<Mutex<MemKeyring>>| k.lock().unwrap().loaded.iter().any(|(i, _)| i.key_id.to_vec() == copy);
@@ -816,11 +836,14 @@ fn a_disk_copy_locks_and_unlocks_with_its_persona_and_logout() {
 #[test]
 fn stopping_a_backup_needs_a_press_and_retiring_the_group_takes_its_copies() {
     let (_d, mut s, k) = setup();
+    disk_key(&mut s, DISK, "Shelf\u{202e}evil");
+    disk_key(&mut s, [0xd3; 16], "Other");
+    disk_key(&mut s, [0xd4; 16], "Two");
     let home = mint_folders(&mut s, "work", 7);
     let copy = s.handle_verified(&dispensatord(), volume_op::GK_ADOPT, &gk_body("work", DISK, "Shelf")).body.bytes()[..16].to_vec();
     let d = gk_body("work", DISK, "Shelf");
     assert_eq!(s.handle(&dispensatord(), volume_op::GK_DROP, &d).status, status::NEEDS_VERIFICATION);
-    assert_eq!(s.verify_prompt(&dispensatord(), volume_op::GK_DROP, &d).unwrap().1, "Stop backing up \u{201c}work\u{201d} to the backup disk \u{201c}Shelf\u{201d}");
+    assert_eq!(s.verify_prompt(&dispensatord(), volume_op::GK_DROP, &d).unwrap().1, "Stop backing up \u{201c}work\u{201d} to the backup disk \u{201c}Shelfevil\u{201d}");
     assert_eq!(s.handle_verified(&dispensatord(), volume_op::GK_DROP, &d).status, status::OK);
     assert!(!k.lock().unwrap().loaded.iter().any(|(i, _)| i.key_id.to_vec() == copy));
     assert_eq!(gk_load(&mut s, DISK).1, 0u32.to_le_bytes());
@@ -837,6 +860,9 @@ fn stopping_a_backup_needs_a_press_and_retiring_the_group_takes_its_copies() {
 #[test]
 fn each_backup_disk_has_its_own_copy_and_a_removed_persona_drops_them() {
     let (_d, mut s, k) = setup();
+    disk_key(&mut s, DISK, "Shelf\u{202e}evil");
+    disk_key(&mut s, [0xd3; 16], "Other");
+    disk_key(&mut s, [0xd4; 16], "Two");
     mint_folders(&mut s, "work", 7);
     let one = s.handle_verified(&dispensatord(), volume_op::GK_ADOPT, &gk_body("work", DISK, "One")).body.bytes()[..16].to_vec();
     let two = s.handle_verified(&dispensatord(), volume_op::GK_ADOPT, &gk_body("work", [0xd4; 16], "Two")).body.bytes()[..16].to_vec();

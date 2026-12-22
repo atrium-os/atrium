@@ -183,7 +183,7 @@ pub mod arca {
     /// `adopt USER PERSONA KEYID UUID SLOT KEEP` (the code is `code`, which
     /// the child reads from its stdin, never its arguments; `held:HEX` is
     /// a handle from Arca's field instead), `gk-adopt|gk-drop USER PERSONA
-    /// DISKUUID LABELHEX`, `gk-load USER DISKUUID` (backup.md §13.2): the
+    /// DISKUUID`, `gk-load USER DISKUUID` (backup.md §13.2): the
     /// request the child sends.
     pub fn request(args: &[String], code: &str) -> Option<(u16, Vec<u8>)> {
         let a = |i: usize| args.get(i).map(String::as_str);
@@ -212,10 +212,9 @@ pub mod arca {
             ("find", 4) => Some((VK_FIND, Body::default().str(a(1)?).raw(&super::unhex16(a(2)?)?).raw(&super::unhex16(a(3)?)?).u64(0).0)),
             ("mint", 5) => Some((VK_MINT, Body::default().str(a(1)?).str(a(2)?).raw(&super::unhex16(a(3)?)?).u64(0).str(a(4)?).0)),
             ("forget", 4) => Some((VK_FORGET, Body::default().str(a(1)?).str(a(2)?).raw(&super::unhex16(a(3)?)?).0)),
-            ("gk-adopt", 5) | ("gk-drop", 5) => {
-                let label = String::from_utf8(super::unhex(a(4)?)?).ok()?;
+            ("gk-adopt", 4) | ("gk-drop", 4) => {
                 let op = if a(0)? == "gk-adopt" { GK_ADOPT } else { GK_DROP };
-                Some((op, Body::default().str(a(1)?).str(a(2)?).raw(&super::unhex16(a(3)?)?).str(&label).0))
+                Some((op, Body::default().str(a(1)?).str(a(2)?).raw(&super::unhex16(a(3)?)?).0))
             }
             ("gk-load", 3) => Some((GK_LOAD, Body::default().str(a(1)?).raw(&super::unhex16(a(2)?)?).0)),
             ("record", 4) => Some((VK_RECORD, Body::default().str(a(1)?).str(a(2)?).raw(&super::unhex16(a(3)?)?).0)),
@@ -288,11 +287,11 @@ mod tests {
     fn group_key_copies_go_to_arcad_and_back() {
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         let d = "d1".repeat(16);
-        let (op, b) = arca::request(&s(&["gk-adopt", "alice", "work", &d, &hex(b"Shelf")]), "").unwrap();
+        let (op, b) = arca::request(&s(&["gk-adopt", "alice", "work", &d]), "").unwrap();
         assert_eq!(op, arca::GK_ADOPT);
-        assert_eq!(b, arca::Body::default().str("alice").str("work").raw(&[0xd1; 16]).str("Shelf").0);
-        assert_eq!(arca::request(&s(&["gk-drop", "alice", "work", &d, &hex(b"Shelf")]), "").unwrap().0, arca::GK_DROP);
-        assert!(arca::request(&s(&["gk-adopt", "alice", "work", &d, "ff"]), "").is_none(), "label not UTF-8");
+        assert_eq!(b, arca::Body::default().str("alice").str("work").raw(&[0xd1; 16]).0);
+        assert_eq!(arca::request(&s(&["gk-drop", "alice", "work", &d]), "").unwrap().0, arca::GK_DROP);
+        assert!(arca::request(&s(&["gk-adopt", "alice", "work", "zz"]), "").is_none(), "not a uuid");
         let (op, b) = arca::request(&s(&["gk-load", "alice", &d]), "").unwrap();
         assert_eq!((op, b), (arca::GK_LOAD, arca::Body::default().str("alice").raw(&[0xd1; 16]).0));
 

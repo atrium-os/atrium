@@ -3107,11 +3107,12 @@ mod run {
             };
             let name = if t.label.is_empty() { b.part.clone() } else { t.label.clone() };
             let op = if stop { "gk-drop" } else { "gk-adopt" };
-            let answer = match vk_call(&[op, &user, &b.persona, &hex(&uuid), &hex(name.as_bytes())]) {
+            let answer = match vk_call(&[op, &user, &b.persona, &hex(&uuid)]) {
                 Ok(a) => a,
                 Err(st) if st == arca::NEEDS_VERIFICATION => return (mstatus::NOT_ALLOWED, "not verified".into()),
                 Err(st) if st == arca::LOCKED => return (mstatus::FAILED, format!("{user}'s Arca or {} is locked", b.persona)),
                 Err(st) if st == arca::DENIED && stop => return (mstatus::NOT_FOUND, format!("{} isn't backed up to {name}", b.persona)),
+                Err(st) if st == arca::DENIED => return (mstatus::NOT_ALLOWED, format!("{user}'s Arca holds no key for {name}")),
                 Err(st) if st == arca::UNSUPPORTED => return (mstatus::FAILED, format!("{} has no encrypted folders to back up", b.persona)),
                 Err(st) => return (mstatus::FAILED, format!("arcad refused (status {st})")),
             };

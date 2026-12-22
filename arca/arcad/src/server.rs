@@ -495,14 +495,17 @@ impl State {
                 let mut r = Reader::new(body);
                 let user = r.str(caps::USER).ok()?.to_string();
                 let persona = r.str(caps::PERSONA).ok()?;
-                r.array::<16>().ok()?;
-                let disk = r.str(volume_op::DISK_LABEL_MAX).ok()?;
+                let disk = r.array::<16>().ok()?;
                 r.end().ok()?;
+                // The disk by arcad's own name for it, so the sheet can't
+                // name another disk than the one the copy is scoped to.
+                let disk = self.disk_name(&user, &disk)?;
                 let q = |s: &str| format!("\u{201c}{}\u{201d}", passwords::sheet_text(s));
                 return Some(if op == volume_op::GK_ADOPT {
-                    (user, format!("Back up {} to the backup disk {}", q(persona), q(disk)))
+                    // No recovery envelope yet (B4): said before the press.
+                    (user, format!("Back up {} to the backup disk {}? It can be restored on this computer only.", q(persona), q(&disk)))
                 } else {
-                    (user, format!("Stop backing up {} to the backup disk {}", q(persona), q(disk)))
+                    (user, format!("Stop backing up {} to the backup disk {}", q(persona), q(&disk)))
                 });
             }
             if !matches!(op, volume_op::VK_FORGET | volume_op::VK_OLDER | volume_op::VK_CURRENT) || !crate::volume::SERVICES.contains(&name.as_str()) {
@@ -1140,6 +1143,19 @@ impl State {
         }
     }
 
+    /// The name a disk's own key was minted with (its VK item, in any of
+    /// the user's personas), or None when the user holds no key for it.
+    fn disk_name(&self, user: &str, disk: &[u8; 16]) -> Option<String> {
+        let me = Recipient::service(crate::volume::RECIPIENT).ok()?;
+        let store = self.stores.get(user).filter(|s| s.state() == LockState::Unlocked)?;
+        store.personas_for(&me).into_iter().find_map(|p| {
+            store.list(&Access { persona: &p, recipient: &me }).ok()?.into_iter().find_map(|m| {
+                let (_, u, g) = crate::volume::decode_scope(&m.scope).filter(|_| m.kind == Kind::VolumeKey)?;
+                (u == *disk && g == 0).then_some(m.account)
+            })
+        })
+    }
+
     /// GK_LOAD: the copies of the user's group keys for this backup disk,
     /// loaded for every unlocked persona that has one.
     fn gk_load(&mut self, name: &str, user: &str, r: &mut Reader) -> Reply {
@@ -1359,8 +1375,11 @@ impl State {
         match op {
             volume_op::GK_ADOPT | volume_op::GK_DROP => {
                 let disk = field!(r.array::<16>());
-                field!(r.str(volume_op::DISK_LABEL_MAX));
                 field!(r.end());
+                // Only a disk this person's Arca holds the key of.
+                if self.disk_name(&user, &disk).is_none() {
+                    return reply(status::DENIED);
+                }
                 self.gk_adopt_or_drop(name, op, &user, &persona, disk, verified, item)
             }
             volume_op::VK_MINT => {

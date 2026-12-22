@@ -899,3 +899,14 @@ caught):
   disk made now restores only on this machine. Host tests: 5 in arcad
   (5 planted faults caught), the media checks, and dispensator's
   request/answer encoding.
+- Its review (no High or Medium) taken in. arcad names the disk itself.
+  GK_ADOPT and GK_DROP take only `owner | disk uuid`, and the sheet's name
+  is the account of the user's own key item for that uuid (any persona).
+  With no such item the request is refused and no sheet is shown, so the
+  words can't disagree with the scope. The adopt sheet also says "It can
+  be restored on this computer only." (no envelope until B4). A copy's
+  high-water mark stays 0, since rollback is the disk key's job. GK_LOAD
+  loads only personas unlocked at mount, and V_UNLOCK_PERSONA loads a
+  persona's copies when it is unlocked. The VM check is owed with B2c:
+  mount while Work is locked, unlock Work, then BK_COPY no longer answers
+  EACCES.
