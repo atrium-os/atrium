@@ -3,18 +3,20 @@
 //! the registers and made; anything else is the thread's fault.
 //!
 //! **Not every call is read yet.** The traps `Call` on an object and
-//! `Yield` are, and of the methods those that take no argument beyond
-//! the capability they are made on: `Frame.Unmap`, `Frame.Seal`,
-//! `Thread.Suspend`. Every other trap and method that the ABI knows
-//! is answered `Unsupported`, which no finished kernel answers for
-//! them: where each method's arguments lie in the message words is
-//! not written down yet. A number the ABI does not know is refused as
+//! `Yield` are. Where a method's arguments lie in the message words
+//! is the ABI's table (`columen_abi::arguments`, kernel spec §4.2a),
+//! and a call is read by it: the methods the table lays out are made,
+//! with the words that fit in registers; the others, the traps on
+//! endpoints and notifications, and a message that needs the thread's
+//! IPC buffer are answered `Unsupported`, which no finished kernel
+//! answers for them. A number the ABI does not know is refused as
 //! the spec says (`BadMethod`, or the thread's fault for a trap).
 
 use crate::trap::Entry;
-use columen_abi::x86_64::{Register, CAPABILITY, INFO, TRAP};
-use columen_abi::{Error, MessageInfo, Method, ObjectType, SlotAddr, Trap};
-use columen_core::{Fault, Kernel, Mem, Progress, Ran, Reach, Stop, Trapped};
+use columen_abi::arguments::{self, Layout, Word, NO_SLOT};
+use columen_abi::x86_64::{Register, CAPABILITY, INFO, TRAP, WORDS};
+use columen_abi::{Access, Error, MessageInfo, Method, ObjectType, Rights, SlotAddr, Trap};
+use columen_core::{Fault, Header, Kernel, Mem, Progress, Ran, Reach, SlotName, Stop, Trapped};
 use columen_hal::registers::Registers;
 use columen_hal::syscall;
 use columen_hal::x86_64::{Cpu, Machine};
@@ -69,6 +71,247 @@ fn register(r: &Registers, which: Register) -> u64 {
         .unwrap_or(0)
 }
 
+/// How many steps a call that works in steps takes before it answers
+/// `Preempted` and is made again. Provisional: nothing has measured
+/// what a step costs on a processor.
+const STEPS: u32 = 32;
+
+/// The words of a method's message, each read as the ABI's table says
+/// it is ([`columen_abi::arguments`]).
+struct Message {
+    layout: &'static Layout,
+    words: [u64; WORDS.len()],
+    count: usize,
+}
+
+/// The table and the code that reads by it disagree: the kernel's own
+/// mistake, answered as a method it cannot make.
+const MISREAD: Stop = Stop::Refused(Error::Unsupported);
+
+impl Message {
+    /// The message of a call of `method`, if it is one the method
+    /// takes.
+    fn read(method: Method, info: MessageInfo, r: &Registers) -> Result<Message, Error> {
+        let layout = arguments::layout(method).ok_or(Error::Unsupported)?;
+        if layout.words.is_none() {
+            return Err(Error::Unsupported);
+        }
+        // Capabilities are carried to endpoints only: a method names
+        // the slots it works on in its words.
+        if info.caps() != 0 || !layout.takes(info.words()) {
+            return Err(Error::BadArgument);
+        }
+        // Words beyond the registers are in the thread's IPC buffer,
+        // which nothing reads yet.
+        if !info.in_registers() {
+            return Err(Error::Unsupported);
+        }
+        let count = usize::from(info.words());
+        let mut words = [0; WORDS.len()];
+        for (word, which) in words.iter_mut().zip(WORDS).take(count) {
+            *word = register(r, which);
+        }
+        let message = Message {
+            layout,
+            words,
+            count,
+        };
+        // What can be judged without the kernel's memory is judged
+        // before anything is looked up.
+        for index in 0..count {
+            if layout.word(index) == Some(Word::Rights) {
+                message.rights(index).map_err(|_| Error::BadArgument)?;
+            }
+        }
+        Ok(message)
+    }
+
+    fn raw(&self, index: usize) -> Result<u64, Stop> {
+        self.words
+            .get(index)
+            .filter(|_| index < self.count)
+            .copied()
+            .ok_or(MISREAD)
+    }
+
+    /// A number the method judges.
+    fn value(&self, index: usize) -> Result<u64, Stop> {
+        match self.layout.word(index) {
+            Some(Word::Value) => self.raw(index),
+            _ => Err(MISREAD),
+        }
+    }
+
+    /// A number that has to fit a smaller type.
+    fn small<T: TryFrom<u64>>(&self, index: usize) -> Result<T, Stop> {
+        T::try_from(self.value(index)?).map_err(|_| Error::BadArgument.into())
+    }
+
+    fn rights(&self, index: usize) -> Result<Rights, Stop> {
+        if self.layout.word(index) != Some(Word::Rights) {
+            return Err(MISREAD);
+        }
+        u8::try_from(self.raw(index)?)
+            .ok()
+            .and_then(Rights::from_raw)
+            .ok_or(Error::BadArgument.into())
+    }
+
+    /// The address of a slot the method reaches as `reach`, for a call
+    /// that looks it up itself. The table has to say the same reach.
+    fn addr(&self, index: usize, reach: Reach) -> Result<SlotAddr, Stop> {
+        match self.layout.word(index) {
+            Some(Word::Slot(said) | Word::Slots(said)) if said == reach => {
+                Ok(SlotAddr::from_raw(self.raw(index)?))
+            }
+            _ => Err(MISREAD),
+        }
+    }
+
+    /// A slot, looked up from `root` as the table says it is reached.
+    fn slot<M: Mem>(&self, k: &Kernel<M>, root: Header, index: usize) -> Result<SlotName, Stop> {
+        match self.layout.word(index) {
+            Some(Word::Slot(reach) | Word::Slots(reach)) => {
+                k.resolve(root, SlotAddr::from_raw(self.raw(index)?), reach)
+            }
+            _ => Err(MISREAD),
+        }
+    }
+
+    /// A slot or none.
+    fn slot_or_none<M: Mem>(
+        &self,
+        k: &Kernel<M>,
+        root: Header,
+        index: usize,
+    ) -> Result<Option<SlotName>, Stop> {
+        match self.layout.word(index) {
+            Some(Word::SlotOrNone(reach)) => match self.raw(index)? {
+                NO_SLOT => Ok(None),
+                word => k.resolve(root, SlotAddr::from_raw(word), reach).map(Some),
+            },
+            _ => Err(MISREAD),
+        }
+    }
+}
+
+/// Make the call of `method` on the capability in `on`, which is of
+/// the method's kind, with its message.
+fn invoke<M: Mem>(
+    k: &mut Kernel<M>,
+    root: Header,
+    on: SlotName,
+    method: Method,
+    m: &Message,
+) -> Result<Progress, Stop> {
+    let done = |()| Progress::Done;
+    match method {
+        Method::UntypedRetype => {
+            let kind = ObjectType::from_raw(m.small(0)?).ok_or(Error::BadArgument)?;
+            let size_bits = m.small(1)?;
+            let mut slots = [on; WORDS.len()];
+            let count = m.count.saturating_sub(2);
+            for (index, slot) in slots.iter_mut().enumerate().take(count) {
+                *slot = m.slot(k, root, index.saturating_add(2))?;
+            }
+            let slots = slots.get(..count).ok_or(MISREAD)?;
+            k.retype(on, kind, size_bits, slots).map(done)
+        }
+        Method::FrameMap => {
+            let space = m.slot(k, root, 0)?;
+            let word = m.value(1)?;
+            let access = u8::try_from(word & ACCESS_BITS)
+                .ok()
+                .and_then(Access::from_raw)
+                .ok_or(Error::BadArgument)?;
+            let grant = m.slot_or_none(k, root, 2)?;
+            // As an entry of `MapBatch`: a ticket or grant goes with
+            // executable access and with no other.
+            if grant.is_some() && access != Access::Exec {
+                return Err(Error::BadArgument.into());
+            }
+            k.map(on, space, word & !ACCESS_BITS, access, grant)
+                .map(done)
+        }
+        Method::FrameUnmap => k.unmap(on).map(done),
+        Method::FrameSeal => k.seal(on).map(done),
+        Method::AddressSpaceSetTrapPage => {
+            let frame = m.slot(k, root, 0)?;
+            let dispatch = match m.value(1)? {
+                u64::MAX => None,
+                _ => Some(m.small(1)?),
+            };
+            k.set_trap_page(on, frame, dispatch).map(done)
+        }
+        Method::AddressSpaceMapTable => {
+            let table = m.slot(k, root, 0)?;
+            k.map_table(table, on, m.value(1)?, m.small(2)?).map(done)
+        }
+        Method::ThreadSetSpace => k.set_space(on, m.slot(k, root, 0)?).map(done),
+        Method::ThreadSetRoot => k.set_root(on, m.slot(k, root, 0)?, STEPS),
+        Method::ThreadBindSchedContext => k.bind_sched(on, m.slot(k, root, 0)?).map(done),
+        Method::ThreadResume => k.resume(on).map(done),
+        Method::ThreadSuspend => k.suspend(on).map(done),
+        Method::SchedContextUnbind => k.unbind_sched(on).map(done),
+        Method::PageTableUnmap => k.unmap_table(on).map(done),
+        // The slots of a CNode's method are looked up by the calls
+        // themselves, which know more than a reach: what removing a
+        // capability needs depends on the capability.
+        Method::CNodeCopy => k
+            .copy_at(
+                root,
+                m.addr(0, Reach::Use)?,
+                m.addr(1, Reach::Place)?,
+                m.rights(2)?,
+            )
+            .map(done),
+        Method::CNodeCopyOwner => k
+            .copy_owner_at(
+                root,
+                m.addr(0, Reach::Own)?,
+                m.addr(1, Reach::Place)?,
+                m.rights(2)?,
+            )
+            .map(done),
+        Method::CNodeMint => k
+            .mint_at(
+                root,
+                m.addr(0, Reach::Use)?,
+                m.addr(1, Reach::Place)?,
+                m.rights(2)?,
+                m.value(3)?,
+            )
+            .map(done),
+        Method::CNodeMove => k
+            .move_at(root, m.addr(0, Reach::Take)?, m.addr(1, Reach::Place)?)
+            .map(done),
+        Method::CNodeDelete => k.delete_at(root, m.addr(0, Reach::Remove)?, STEPS),
+        Method::CNodeRevoke => k.revoke_at(root, m.addr(0, Reach::Revoke)?, STEPS),
+        Method::ExecGrantBind => k
+            .bind_grant(on, m.slot(k, root, 0)?, m.slot(k, root, 1)?)
+            .map(done),
+        Method::ExecGrantEndorse => k
+            .endorse(m.slot(k, root, 0)?, on, m.slot(k, root, 1)?)
+            .map(done),
+        Method::IommuControlMakeDomain => k
+            .make_dma_domain(m.slot(k, root, 0)?, on, m.slot(k, root, 1)?)
+            .map(done),
+        Method::SchedControlConfigure => {
+            let time = match m.value(1)? {
+                0 => false,
+                1 => true,
+                _ => return Err(Error::BadArgument.into()),
+            };
+            k.configure_sched(on, m.slot(k, root, 0)?, time).map(done)
+        }
+        // A row in the table and no call here.
+        _ => Err(MISREAD),
+    }
+}
+
+/// The two lowest bits of the address word of `Frame.Map`: the access.
+const ACCESS_BITS: u64 = 3;
+
 /// What a call that was judged one is, made on the kernel: the trap
 /// number, the capability and the message header are read from the
 /// registers once, here.
@@ -107,16 +350,15 @@ fn make<M: Mem>(
             let method = Method::from_raw(info.label())
                 .filter(|m| m.object() == cap.kind)
                 .ok_or(Error::BadMethod)?;
-            let plain = info.words() == 0 && info.caps() == 0;
-            match method {
-                Method::FrameUnmap | Method::FrameSeal | Method::ThreadSuspend if !plain => {
-                    Err(Error::BadArgument.into())
-                }
-                Method::FrameUnmap => k.unmap(name).map(|()| Progress::Done),
-                Method::FrameSeal => k.seal(name).map(|()| Progress::Done),
-                Method::ThreadSuspend => k.suspend(name).map(|()| Progress::Done),
-                _ => Err(Error::Unsupported.into()),
-            }
+            let message = Message::read(method, info, r)?;
+            // The slot is looked up as the method's row says it is
+            // used; every row says `Use` so far, which is how it was
+            // found.
+            let name = match message.layout.on {
+                Reach::Use => name,
+                on => k.resolve(root, SlotAddr::from_raw(register(r, CAPABILITY)), on)?,
+            };
+            invoke(k, root, name, method, &message)
         }
         Trap::ReplyRecv | Trap::Recv | Trap::Send | Trap::Signal | Trap::Wait => {
             Err(Error::Unsupported.into())

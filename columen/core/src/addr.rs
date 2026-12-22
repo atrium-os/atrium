@@ -28,36 +28,7 @@ use crate::kernel::{has, Kernel, Progress, SlotName, Stop, MAX_RETYPE};
 use crate::mem::Mem;
 use columen_abi::{Error, ObjectType, Rights, SlotAddr};
 
-/// What a call does with a slot it names.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Reach {
-    /// Use or copy the capability in the slot.
-    Use,
-    /// Put a capability into the slot.
-    Place,
-    /// Copy the capability in the slot, keeping the owner's right.
-    Own,
-    /// Delete the capability in the slot.
-    Remove,
-    /// Revoke through the capability in the slot.
-    Revoke,
-    /// Move the capability out of the slot.
-    Take,
-}
-
-impl Reach {
-    /// The rights a CNode capability must carry for this to be done to
-    /// a slot reached through it.
-    #[must_use]
-    pub const fn needs(self) -> Rights {
-        match self {
-            Reach::Use => Rights::READ,
-            Reach::Own => Rights::READ.union(Rights::REVOKE),
-            Reach::Place | Reach::Remove => Rights::WRITE,
-            Reach::Revoke | Reach::Take => Rights::READ.union(Rights::WRITE),
-        }
-    }
-}
+pub use columen_abi::arguments::Reach;
 
 impl<M: Mem> Kernel<M> {
     /// The capability to the second CNode that `addr` goes through.

@@ -74,10 +74,10 @@ grep -rhA2 --include='*.rs' '#\[test\]' "$ROOT/columen" \
 sed -n 's/^test \(.*::\)\{0,1\}\([a-z0-9_]*\) \.\.\. ok$/\2/p' "$WORK/out.log" | sort -u >"$WORK/passed.txt"
 missing=$(comm -23 "$WORK/expected.txt" "$WORK/passed.txt" | tr '\n' ' ')
 expected=$(wc -l <"$WORK/expected.txt" | tr -d ' ')
-if [ "$expected" -ge 512 ] && [ -z "$missing" ]; then
+if [ "$expected" -ge 515 ] && [ -z "$missing" ]; then
     ok "all $expected tests in the sources ran and passed"
 else
-    bad "tests missing from the run (of $expected in the sources): ${missing:-none, but fewer than 512 exist}"
+    bad "tests missing from the run (of $expected in the sources): ${missing:-none, but fewer than 515 exist}"
 fi
 
 # The safety rules are lints in the workspace manifest. Every crate takes
@@ -121,10 +121,23 @@ BANNED='extern crate (alloc|std)|alloc::|std::|static mut|\bBox<|\bVec<|\bString
 planted=$(printf 'static mut POOL: u8 = 0;\nuse alloc::vec::Vec;\nunsafe { x }\n' | grep -cE "$BANNED")
 found=$(grep -rnE --include='*.rs' "$BANNED" "$CORE/src" | grep -vE '^[^:]*:[0-9]+: *//' || true)
 deps=$(sed -n '/^\[dependencies\]/,/^\[/p' "$CORE/Cargo.toml" | grep -cE '^[a-z]' || true)
-if [ "$planted" = 3 ] && [ -z "$found" ] && [ "$deps" = 1 ] \
+# The two circles of functions that call themselves keep their own
+# bound: the count is passed on, never started again from inside
+# (scripts/columen-rounds.py, which must also refuse three planted
+# faults).
+rounds=yes
+python3 "$ROOT/scripts/columen-rounds.py" "$CORE/src" >"$WORK/rounds.log" 2>&1 || rounds=no
+for kind in inside literal other; do
+    if python3 "$ROOT/scripts/columen-rounds.py" "$CORE/src" --planted "$kind" >/dev/null 2>&1; then
+        echo "the check of the recursion counts did not find a planted fault: $kind" >>"$WORK/rounds.log"
+        rounds=no
+    fi
+done
+[ "$rounds" = yes ] || cat "$WORK/rounds.log"
+if [ "$planted" = 3 ] && [ -z "$found" ] && [ "$deps" = 1 ] && [ "$rounds" = yes ] \
     && grep -q '^#!\[no_std\]' "$CORE/src/lib.rs" \
     && grep -q '^columen-abi' "$CORE/Cargo.toml"; then
-    ok "columen-core: no allocation, no writable statics, no std, no unsafe, one dependency"
+    ok "columen-core: no allocation, no writable statics, no std, no unsafe, one dependency, recursion counted"
 else
     [ -z "$found" ] || echo "$found"
     bad "columen-core breaks a rule of the kernel's memory (planted $planted of 3, dependencies $deps)"

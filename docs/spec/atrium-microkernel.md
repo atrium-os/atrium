@@ -910,6 +910,84 @@ calls" was wrong by a factor of three and is amended (§19): the rule is a **fix
 enumerated ABI in which every operation has a model, a proof obligation and a fuzzer
 description, and additions need a written case**.
 
+### 4.2a Where a method's arguments are
+
+A method's arguments are the message words after the header, in this order. The table
+is `columen_abi::arguments::LAYOUTS`; the kernel reads a call by it, and a test of the
+crate compares the two word for word. `on` is what the call does with the slot of the
+capability it is made on, and each word is one of: `slot` and a reach, a slot address
+looked up with the rights that reach needs through a second CNode (the paragraph above:
+`use` read, `place` and `remove` write, `own` read and the owner's right, `revoke` and
+`take` read and write); the same `or none`, where the word of all ones names no slot;
+`slots`, every remaining word a slot, at least one; `rights`, a set of rights with no
+other bit set; `value`, a number the method judges. A message with another number of
+words, or with capabilities to transfer, is `BadArgument`; so is a ticket or grant
+given to `Frame.Map` with an access that is not executable. The capability a CNode
+method is made on says only that the call is a CNode's: the slots it works on are
+named by their own addresses, from the caller's root CNode like every slot address.
+Methods not laid out yet answer `Unsupported`, as does a message longer than the six
+words in registers until the IPC buffer is read. `Delete`, `Revoke` and `SetRoot` work
+in steps and answer `Preempted` after a number of them that the kernel chooses.
+
+| method | on | words |
+|---|---|---|
+| `Untyped.Retype` | `use` | `value` the object type, `value` the size in bits, `slots place` where the new capabilities go |
+| `Frame.Map` | `use` | `slot use` the address space, `value` the address, with the access in its two lowest bits, `slot use or none` the ticket or bound grant of an executable mapping |
+| `Frame.Unmap` | `use` | none |
+| `Frame.Seal` | `use` | none |
+| `AddressSpace.AssignASID` | | not laid out yet |
+| `AddressSpace.SetTrapPage` | `use` | `slot use` the frame, `value` the offset of the dispatch stub in it, or all ones for none |
+| `AddressSpace.MapTable` | `use` | `slot use` the table, `value` the address, `value` the level |
+| `AddressSpace.MapBatch` | | not laid out yet |
+| `AddressSpace.Flush` | | not laid out yet |
+| `Thread.Configure` | | not laid out yet |
+| `Thread.SetSpace` | `use` | `slot use` the address space |
+| `Thread.SetIPCBuffer` | | not laid out yet |
+| `Thread.SetFaultEndpoint` | | not laid out yet |
+| `Thread.SetTimeoutEndpoint` | | not laid out yet |
+| `Thread.SetPriority` | | not laid out yet |
+| `Thread.BindSchedContext` | `use` | `slot use` the SchedContext |
+| `Thread.BindNotification` | | not laid out yet |
+| `Thread.Resume` | `use` | none |
+| `Thread.Suspend` | `use` | none |
+| `Thread.ReadRegisters` | | not laid out yet |
+| `Thread.WriteRegisters` | | not laid out yet |
+| `Thread.SetRoot` | `use` | `slot use` the CNode |
+| `SchedContext.Consumed` | | not laid out yet |
+| `SchedContext.YieldTo` | | not laid out yet |
+| `SchedContext.Unbind` | `use` | none |
+| `CNode.Copy` | `use` | `slot use` from, `slot place` to, `rights` the rights to keep |
+| `CNode.CopyOwner` | `use` | `slot own` from, `slot place` to, `rights` the rights to keep |
+| `CNode.Mint` | `use` | `slot use` from, `slot place` to, `rights` the rights to keep, `value` the badge |
+| `CNode.Move` | `use` | `slot take` from, `slot place` to |
+| `CNode.Delete` | `use` | `slot remove` the slot |
+| `CNode.Revoke` | `use` | `slot revoke` the slot |
+| `IRQHandler.SetNotification` | | not laid out yet |
+| `IRQHandler.Ack` | | not laid out yet |
+| `IRQHandler.SetAffinity` | | not laid out yet |
+| `IRQHandler.SetWake` | | not laid out yet |
+| `DMADomain.Attach` | | not laid out yet |
+| `DMADomain.Map` | | not laid out yet |
+| `DMADomain.Unmap` | | not laid out yet |
+| `DMADomain.Detach` | | not laid out yet |
+| `DMADomain.MapTable` | | not laid out yet |
+| `PageTable.Unmap` | `use` | none |
+| `Core.SetOnline` | | not laid out yet |
+| `Core.SetIdleLimit` | | not laid out yet |
+| `Core.SetPerf` | | not laid out yet |
+| `Core.ReadCounters` | | not laid out yet |
+| `Platform.Suspend` | | not laid out yet |
+| `Platform.SetWakeSource` | | not laid out yet |
+| `Update.Stage` | | not laid out yet |
+| `Update.Commit` | | not laid out yet |
+| `Update.Confirm` | | not laid out yet |
+| `Update.Abandon` | | not laid out yet |
+| `ExecGrant.Bind` | `use` | `slot use` the address space, `slot place` where the bound capability goes |
+| `ExecGrant.Endorse` | `use` | `slot use` the sealed frame, `slot place` where its ticket goes |
+| `IommuControl.MakeDomain` | `use` | `slot use` the untyped memory, `slot place` where the capability to the domain goes |
+| `IrqControl.IssueHandler` | | not laid out yet |
+| `SchedControl.Configure` | `use` | `slot use` the SchedContext, `value` 1 for time, 0 for none |
+
 ### 4.3 Faults are messages
 
 A fault makes the faulting thread wait on its fault endpoint exactly as a `Call` would:

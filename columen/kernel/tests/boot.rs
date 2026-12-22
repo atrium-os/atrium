@@ -2488,8 +2488,281 @@ mod first_cell {
         }
     }
 
+    impl Runs {
+        /// A call of a method with message words: the status.
+        fn call(&mut self, slot: u32, method: Method, words: &[u64]) -> u64 {
+            use columen_abi::x86_64::WORDS;
+            let info = MessageInfo::new(method.raw(), words.len() as u8, 0).unwrap();
+            let mut set = vec![
+                (TRAP, Trap::Call.raw()),
+                (CAPABILITY, SlotAddr::root(slot).raw()),
+                (HEADER, info.raw()),
+            ];
+            set.extend(WORDS.iter().copied().zip(words.iter().copied()));
+            let (went, r) = self.enter(Entry::Call, CALL_FROM, &set, |_| panic!());
+            assert_eq!(went, Went::Back);
+            r.unwrap().general[usize::from(TRAP.raw())]
+        }
+
+        /// The slots of the root CNode that nothing is in, from the
+        /// last.
+        fn free(&self, count: usize) -> Vec<u32> {
+            let (from, to) = self.b.told.free_slots;
+            let free: Vec<u32> = (from..to)
+                .rev()
+                .filter(|i| cap(&self.b, *i).is_none())
+                .take(count)
+                .collect();
+            assert_eq!(free.len(), count);
+            free
+        }
+
+        fn mapped(&self, at: u64) -> Option<paging::Found> {
+            reachable(&self.m.memory, self.top)
+                .iter()
+                .find(|(a, _)| *a == at)
+                .map(|(_, found)| *found)
+        }
+    }
+
     fn error(e: Error) -> u64 {
         u64::from(e.raw())
+    }
+
+    fn root(slot: u32) -> u64 {
+        SlotAddr::root(slot).raw()
+    }
+
+    /// The program makes a frame from its memory, maps it, copies and
+    /// moves the capability, and takes it all back: each call read
+    /// from its message words as the ABI's table lays them out.
+    #[test]
+    fn a_program_makes_memory_maps_it_and_gives_it_up_by_calls() {
+        use columen_abi::arguments::NO_SLOT;
+        use columen_abi::{Access, Rights};
+        let mut w = runs();
+        let at = first::SEED + 0x1000;
+        assert!(w.mapped(at).is_none());
+        let untyped = w.cell.from;
+        let space = w.slot(|c| c.kind == ObjectType::AddressSpace);
+        let cnode = ROOT_CNODE_INDEX;
+        let [frame, copy, moved] = w.free(3)[..] else {
+            panic!()
+        };
+        let frame_type = u64::from(ObjectType::Frame.raw());
+        // Nowhere to put it, an object type that is none, a size no
+        // number of bits is.
+        for (words, answer) in [
+            (vec![frame_type, 12], Error::BadArgument),
+            (vec![0xff, 12, root(frame)], Error::BadArgument),
+            (vec![frame_type, 1 << 8, root(frame)], Error::BadArgument),
+        ] {
+            assert_eq!(
+                w.call(untyped, Method::UntypedRetype, &words),
+                error(answer)
+            );
+        }
+        assert!(cap(&w.b, frame).is_none());
+        assert_eq!(
+            w.call(
+                untyped,
+                Method::UntypedRetype,
+                &[frame_type, 12, root(frame)]
+            ),
+            0
+        );
+        assert_eq!(cap(&w.b, frame).unwrap().kind, ObjectType::Frame);
+        // Mapped to write: the access is the two lowest bits of the
+        // address word, and there is no ticket.
+        let write = at | u64::from(Access::Write.raw());
+        assert_eq!(
+            w.call(frame, Method::FrameMap, &[root(space), at | 3, NO_SLOT]),
+            error(Error::BadArgument)
+        );
+        assert_eq!(
+            w.call(frame, Method::FrameMap, &[root(space), write, root(frame)]),
+            error(Error::BadArgument),
+            "a ticket for a mapping that is not run"
+        );
+        assert!(w.mapped(at).is_none());
+        assert_eq!(
+            w.call(frame, Method::FrameMap, &[root(space), write, NO_SLOT]),
+            0
+        );
+        let found = w.mapped(at).unwrap();
+        assert!(found.write && found.user && !found.run);
+        // A copy with fewer rights; rights that are none are refused
+        // before anything is looked up.
+        let read = u64::from(Rights::READ.raw());
+        assert_eq!(
+            w.call(cnode, Method::CNodeCopy, &[root(frame), root(copy), 0x10]),
+            error(Error::BadArgument)
+        );
+        assert_eq!(
+            w.call(
+                cnode,
+                Method::CNodeMint,
+                &[root(frame), root(copy), 1 << 8, 7]
+            ),
+            error(Error::BadArgument)
+        );
+        assert_eq!(
+            w.call(cnode, Method::CNodeCopy, &[root(frame), root(copy), read]),
+            0
+        );
+        assert_eq!(cap(&w.b, copy).unwrap().rights, Rights::READ);
+        assert_eq!(
+            w.call(cnode, Method::CNodeMove, &[root(copy), root(moved)]),
+            0
+        );
+        assert!(cap(&w.b, copy).is_none());
+        assert_eq!(cap(&w.b, moved).unwrap().rights, Rights::READ);
+        // The copy goes with a revoke of what it was made from, and
+        // the mapping with the capability it was made through.
+        assert_eq!(w.call(cnode, Method::CNodeRevoke, &[root(frame)]), 0);
+        assert!(cap(&w.b, moved).is_none());
+        assert!(w.mapped(at).is_some());
+        assert_eq!(w.call(cnode, Method::CNodeDelete, &[root(frame)]), 0);
+        assert!(cap(&w.b, frame).is_none());
+        assert!(w.mapped(at).is_none());
+        assert_eq!(w.hw.cpu().pages, [at]);
+        // Code of its own making: a frame sealed, vouched for with a
+        // ticket from the grant, and mapped to run with that ticket.
+        // The access is cut from the address word, both bits of it.
+        let grant = w.b.told.controls[2];
+        assert_eq!(
+            w.call(
+                untyped,
+                Method::UntypedRetype,
+                &[frame_type, 12, root(frame)]
+            ),
+            0
+        );
+        let run = at | u64::from(Access::Exec.raw());
+        assert_eq!(
+            w.call(frame, Method::FrameMap, &[root(space), run, NO_SLOT]),
+            error(Error::NoRights),
+            "nothing vouches for it"
+        );
+        assert_eq!(w.call(frame, Method::FrameSeal, &[]), 0);
+        assert_eq!(
+            w.call(grant, Method::ExecGrantEndorse, &[root(frame), root(copy)]),
+            0
+        );
+        assert_eq!(
+            w.call(frame, Method::FrameMap, &[root(space), run, root(copy)]),
+            0
+        );
+        let found = w.mapped(at).unwrap();
+        assert!(found.run && found.user && !found.write);
+    }
+
+    /// A slot in a second CNode is reached with the rights the table
+    /// gives its word: to put a capability there the CNode capability
+    /// must be writable, to copy one out readable, and a message
+    /// longer than the registers is not read yet.
+    #[test]
+    fn a_slot_in_another_cnode_needs_the_rights_its_word_says() {
+        use columen_abi::arguments::{layout, Reach, Word};
+        use columen_abi::Rights;
+        let mut w = runs();
+        let untyped = w.cell.from;
+        let thread = w.thread_slot();
+        let cnode = ROOT_CNODE_INDEX;
+        let [second, reader, out] = w.free(3)[..] else {
+            panic!()
+        };
+        let kind = u64::from(ObjectType::CNode.raw());
+        assert_eq!(
+            w.call(untyped, Method::UntypedRetype, &[kind, 4, root(second)]),
+            0
+        );
+        let read = u64::from(Rights::READ.raw());
+        assert_eq!(
+            w.call(
+                cnode,
+                Method::CNodeCopy,
+                &[root(second), root(reader), read]
+            ),
+            0
+        );
+        let within = |cnode: u32, index: u32| SlotAddr::within(cnode, index).unwrap().raw();
+        let all = u64::from(Rights::ALL.raw());
+        // What the table says of the two words of a copy.
+        let copy = layout(Method::CNodeCopy).unwrap();
+        assert_eq!(copy.word(0), Some(Word::Slot(Reach::Use)));
+        assert_eq!(copy.word(1), Some(Word::Slot(Reach::Place)));
+        assert_eq!(Reach::Place.needs(), Rights::WRITE);
+        assert_eq!(Reach::Use.needs(), Rights::READ);
+        // Through the reader's capability nothing is put there.
+        assert_eq!(
+            w.call(
+                cnode,
+                Method::CNodeCopy,
+                &[root(thread), within(reader, 1), all]
+            ),
+            error(Error::NoRights)
+        );
+        assert_eq!(
+            w.call(
+                cnode,
+                Method::CNodeCopy,
+                &[root(thread), within(second, 1), all]
+            ),
+            0
+        );
+        // Through it one is copied out, and none deleted.
+        assert_eq!(
+            w.call(
+                cnode,
+                Method::CNodeCopy,
+                &[within(reader, 1), root(out), all]
+            ),
+            0
+        );
+        assert_eq!(cap(&w.b, out).unwrap().kind, ObjectType::Thread);
+        assert_eq!(
+            w.call(cnode, Method::CNodeDelete, &[within(reader, 1)]),
+            error(Error::NoRights)
+        );
+        assert_eq!(w.call(cnode, Method::CNodeDelete, &[within(second, 1)]), 0);
+        // A capability that carries the owner's right is deleted
+        // only through a CNode capability that reads and writes:
+        // write alone, a drop box, is not enough.
+        let [writer] = w.free(1)[..] else { panic!() };
+        let write = u64::from(Rights::WRITE.raw());
+        assert_eq!(
+            w.call(
+                cnode,
+                Method::CNodeCopy,
+                &[root(second), root(writer), write]
+            ),
+            0
+        );
+        assert_eq!(
+            w.call(
+                cnode,
+                Method::CNodeCopyOwner,
+                &[root(thread), within(second, 3), all]
+            ),
+            0
+        );
+        assert_eq!(
+            w.call(cnode, Method::CNodeDelete, &[within(writer, 3)]),
+            error(Error::NoRights)
+        );
+        assert_eq!(w.call(cnode, Method::CNodeDelete, &[within(second, 3)]), 0);
+        // Five places for new objects need a seventh word.
+        let before = w.m.memory.words.borrow().clone();
+        let places: Vec<u64> = [kind, 4]
+            .into_iter()
+            .chain((2..7).map(|i| within(second, i)))
+            .collect();
+        assert_eq!(
+            w.call(untyped, Method::UntypedRetype, &places),
+            error(Error::Unsupported)
+        );
+        assert_eq!(*w.m.memory.words.borrow(), before);
     }
 
     /// The core leaves for the first cell with the registers the
@@ -2620,9 +2893,12 @@ mod first_cell {
             (seed, Method::FrameUnmap, 1, Error::BadArgument),
             (seed, Method::FrameSeal, 6, Error::BadArgument),
             (thread, Method::ThreadSuspend, 240, Error::BadArgument),
-            // A method this kernel does not read yet.
-            (seed, Method::FrameMap, 3, Error::Unsupported),
-            (thread, Method::ThreadResume, 0, Error::Unsupported),
+            // Fewer words than the method has, and more.
+            (seed, Method::FrameMap, 2, Error::BadArgument),
+            (seed, Method::FrameMap, 4, Error::BadArgument),
+            // A method whose arguments are not laid out yet.
+            (thread, Method::ThreadSetPriority, 0, Error::Unsupported),
+            (thread, Method::ThreadSetPriority, 3, Error::Unsupported),
             // No capability there, and no slot.
             (free, Method::FrameUnmap, 0, Error::EmptySlot),
             (1 << 20, Method::FrameUnmap, 0, Error::InvalidSlot),
@@ -2644,6 +2920,20 @@ mod first_cell {
             (
                 vec![(TRAP, 0), (CAPABILITY, u64::from(seed)), (HEADER, 0xffff)],
                 Error::BadMethod,
+            ),
+            // A method takes no capabilities to carry along.
+            (
+                vec![
+                    (TRAP, 0),
+                    (CAPABILITY, u64::from(seed)),
+                    (
+                        HEADER,
+                        MessageInfo::new(Method::FrameUnmap.raw(), 0, 1)
+                            .unwrap()
+                            .raw(),
+                    ),
+                ],
+                Error::BadArgument,
             ),
             (vec![(TRAP, Trap::Recv.raw())], Error::Unsupported),
             (vec![(TRAP, Trap::Signal.raw())], Error::Unsupported),

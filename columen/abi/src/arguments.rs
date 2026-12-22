@@ -1,0 +1,272 @@
+//! Where the arguments of each method are (kernel spec §4.2a).
+//!
+//! A method is invoked with [`crate::Trap::Call`] on a capability, and
+//! its arguments are the message words after the header. This is the
+//! one list of what each word is, for every method: the kernel reads a
+//! call by it and a library writes one by it, and its test compares it
+//! with the spec's table word for word.
+
+use crate::{Method, Rights};
+
+/// What a call does with a slot it names. A slot reached through a
+/// capability to a second CNode ([`crate::SlotAddr`]) needs that
+/// capability to carry the rights of the reach.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Reach {
+    /// Use or copy the capability in the slot.
+    Use,
+    /// Put a capability into the slot.
+    Place,
+    /// Copy the capability in the slot, keeping the owner's right.
+    Own,
+    /// Delete the capability in the slot.
+    Remove,
+    /// Revoke through the capability in the slot.
+    Revoke,
+    /// Move the capability out of the slot.
+    Take,
+}
+
+impl Reach {
+    /// Every reach.
+    pub const ALL: &'static [Reach] = &[
+        Reach::Use,
+        Reach::Place,
+        Reach::Own,
+        Reach::Remove,
+        Reach::Revoke,
+        Reach::Take,
+    ];
+
+    /// The rights a CNode capability must carry for this to be done to
+    /// a slot reached through it.
+    #[must_use]
+    pub const fn needs(self) -> Rights {
+        match self {
+            Reach::Use => Rights::READ,
+            Reach::Own => Rights::READ.union(Rights::REVOKE),
+            Reach::Place | Reach::Remove => Rights::WRITE,
+            Reach::Revoke | Reach::Take => Rights::READ.union(Rights::WRITE),
+        }
+    }
+
+    /// The name, as the kernel spec spells it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Reach::Use => "use",
+            Reach::Place => "place",
+            Reach::Own => "own",
+            Reach::Remove => "remove",
+            Reach::Revoke => "revoke",
+            Reach::Take => "take",
+        }
+    }
+}
+
+/// What one message word of a method is.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Word {
+    /// A slot of the caller, as a [`crate::SlotAddr`], and what the
+    /// call does with it.
+    Slot(Reach),
+    /// The same, or the word of all ones for none.
+    SlotOrNone(Reach),
+    /// A number that the method reads and judges itself.
+    Value,
+    /// A set of rights ([`crate::Rights`]): any other bit set is
+    /// `BadArgument`.
+    Rights,
+    /// Every word from here to the end of the message is a slot, and
+    /// there is at least one. Only ever the last of a method's words.
+    Slots(Reach),
+}
+
+/// The word of a [`Word::SlotOrNone`] that names no slot: no slot has
+/// this address, since no CNode has an index of all ones
+/// ([`crate::NO_INDEX`]).
+pub const NO_SLOT: u64 = u64::MAX;
+
+impl Word {
+    /// The name, as the kernel spec spells it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Word::Slot(Reach::Use) => "slot use",
+            Word::Slot(Reach::Place) => "slot place",
+            Word::Slot(Reach::Own) => "slot own",
+            Word::Slot(Reach::Remove) => "slot remove",
+            Word::Slot(Reach::Revoke) => "slot revoke",
+            Word::Slot(Reach::Take) => "slot take",
+            Word::SlotOrNone(Reach::Use) => "slot use or none",
+            Word::SlotOrNone(Reach::Place) => "slot place or none",
+            Word::SlotOrNone(Reach::Own) => "slot own or none",
+            Word::SlotOrNone(Reach::Remove) => "slot remove or none",
+            Word::SlotOrNone(Reach::Revoke) => "slot revoke or none",
+            Word::SlotOrNone(Reach::Take) => "slot take or none",
+            Word::Value => "value",
+            Word::Rights => "rights",
+            Word::Slots(Reach::Use) => "slots use",
+            Word::Slots(Reach::Place) => "slots place",
+            Word::Slots(Reach::Own) => "slots own",
+            Word::Slots(Reach::Remove) => "slots remove",
+            Word::Slots(Reach::Revoke) => "slots revoke",
+            Word::Slots(Reach::Take) => "slots take",
+        }
+    }
+}
+
+/// How one method is called.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Layout {
+    /// The method.
+    pub method: Method,
+    /// What the call does with the slot of the capability it is made
+    /// on.
+    pub on: Reach,
+    /// Its message words in order, or `None` for a method whose
+    /// arguments are not laid out yet: the kernel answers
+    /// `Unsupported`.
+    pub words: Option<&'static [Word]>,
+}
+
+impl Layout {
+    /// Whether a message of `count` words is one this method takes:
+    /// exactly its words, or, with a list at the end, those before the
+    /// list and at least one word of it. `false` for a method not
+    /// laid out.
+    #[must_use]
+    pub fn takes(&self, count: u8) -> bool {
+        let Some(words) = self.words else {
+            return false;
+        };
+        let count = usize::from(count);
+        match words.last() {
+            Some(Word::Slots(_)) => count >= words.len(),
+            _ => count == words.len(),
+        }
+    }
+
+    /// What the word at `index` of a message is, the words of a list
+    /// at the end included.
+    #[must_use]
+    pub fn word(&self, index: usize) -> Option<Word> {
+        let words = self.words?;
+        words.get(index).copied().or(match words.last() {
+            Some(Word::Slots(reach)) => Some(Word::Slots(*reach)),
+            _ => None,
+        })
+    }
+}
+
+const fn row(method: Method, on: Reach, words: &'static [Word]) -> Layout {
+    Layout {
+        method,
+        on,
+        words: Some(words),
+    }
+}
+
+const fn not_yet(method: Method) -> Layout {
+    Layout {
+        method,
+        on: Reach::Use,
+        words: None,
+    }
+}
+
+use Reach::{Own, Place, Remove, Revoke, Take, Use};
+use Word::{Rights as Mask, Slot, SlotOrNone, Slots, Value};
+
+/// Every method, in the order of [`Method::ALL`].
+///
+/// The capability a CNode method is made on says only that the call is
+/// a CNode's: the slots it works on are named by their own addresses,
+/// each from the caller's root CNode like every slot address.
+pub const LAYOUTS: &[Layout] = &[
+    // The object type, the size in bits, where the new capabilities go.
+    row(Method::UntypedRetype, Use, &[Value, Value, Slots(Place)]),
+    // The address space; the address with the access in its two
+    // lowest bits; the ticket or bound grant of an executable mapping.
+    row(Method::FrameMap, Use, &[Slot(Use), Value, SlotOrNone(Use)]),
+    row(Method::FrameUnmap, Use, &[]),
+    row(Method::FrameSeal, Use, &[]),
+    not_yet(Method::AddressSpaceAssignAsid),
+    // The frame; the offset of the dispatch stub in it, or all ones.
+    row(Method::AddressSpaceSetTrapPage, Use, &[Slot(Use), Value]),
+    // The table; the address; the level.
+    row(
+        Method::AddressSpaceMapTable,
+        Use,
+        &[Slot(Use), Value, Value],
+    ),
+    not_yet(Method::AddressSpaceMapBatch),
+    not_yet(Method::AddressSpaceFlush),
+    not_yet(Method::ThreadConfigure),
+    row(Method::ThreadSetSpace, Use, &[Slot(Use)]),
+    not_yet(Method::ThreadSetIpcBuffer),
+    not_yet(Method::ThreadSetFaultEndpoint),
+    not_yet(Method::ThreadSetTimeoutEndpoint),
+    not_yet(Method::ThreadSetPriority),
+    row(Method::ThreadBindSchedContext, Use, &[Slot(Use)]),
+    not_yet(Method::ThreadBindNotification),
+    row(Method::ThreadResume, Use, &[]),
+    row(Method::ThreadSuspend, Use, &[]),
+    not_yet(Method::ThreadReadRegisters),
+    not_yet(Method::ThreadWriteRegisters),
+    row(Method::ThreadSetRoot, Use, &[Slot(Use)]),
+    not_yet(Method::SchedContextConsumed),
+    not_yet(Method::SchedContextYieldTo),
+    row(Method::SchedContextUnbind, Use, &[]),
+    // From, to, the rights to keep.
+    row(Method::CNodeCopy, Use, &[Slot(Use), Slot(Place), Mask]),
+    row(Method::CNodeCopyOwner, Use, &[Slot(Own), Slot(Place), Mask]),
+    // And the badge.
+    row(
+        Method::CNodeMint,
+        Use,
+        &[Slot(Use), Slot(Place), Mask, Value],
+    ),
+    row(Method::CNodeMove, Use, &[Slot(Take), Slot(Place)]),
+    row(Method::CNodeDelete, Use, &[Slot(Remove)]),
+    row(Method::CNodeRevoke, Use, &[Slot(Revoke)]),
+    not_yet(Method::IrqHandlerSetNotification),
+    not_yet(Method::IrqHandlerAck),
+    not_yet(Method::IrqHandlerSetAffinity),
+    not_yet(Method::IrqHandlerSetWake),
+    not_yet(Method::DmaDomainAttach),
+    not_yet(Method::DmaDomainMap),
+    not_yet(Method::DmaDomainUnmap),
+    not_yet(Method::DmaDomainDetach),
+    not_yet(Method::DmaDomainMapTable),
+    row(Method::PageTableUnmap, Use, &[]),
+    not_yet(Method::CoreSetOnline),
+    not_yet(Method::CoreSetIdleLimit),
+    not_yet(Method::CoreSetPerf),
+    not_yet(Method::CoreReadCounters),
+    not_yet(Method::PlatformSuspend),
+    not_yet(Method::PlatformSetWakeSource),
+    not_yet(Method::UpdateStage),
+    not_yet(Method::UpdateCommit),
+    not_yet(Method::UpdateConfirm),
+    not_yet(Method::UpdateAbandon),
+    // The address space; where the bound capability goes.
+    row(Method::ExecGrantBind, Use, &[Slot(Use), Slot(Place)]),
+    // The sealed frame; where its ticket goes.
+    row(Method::ExecGrantEndorse, Use, &[Slot(Use), Slot(Place)]),
+    // The untyped memory; where the capability to the domain goes.
+    row(
+        Method::IommuControlMakeDomain,
+        Use,
+        &[Slot(Use), Slot(Place)],
+    ),
+    not_yet(Method::IrqControlIssueHandler),
+    // The SchedContext; whether it has time (1) or none (0).
+    row(Method::SchedControlConfigure, Use, &[Slot(Use), Value]),
+];
+
+/// How `method` is called.
+#[must_use]
+pub fn layout(method: Method) -> Option<&'static Layout> {
+    LAYOUTS.iter().find(|l| l.method == method)
+}

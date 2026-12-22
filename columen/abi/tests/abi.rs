@@ -738,3 +738,68 @@ fn on_x86_64_every_register_has_one_job_and_syscall_destroys_no_argument() {
         );
     }
 }
+
+#[test]
+fn every_method_has_a_row_of_arguments_and_the_spec_has_the_same() {
+    use columen_abi::arguments::{layout, Reach, Word, LAYOUTS};
+    // A row for every method, in the methods' order.
+    let listed: Vec<Method> = LAYOUTS.iter().map(|l| l.method).collect();
+    assert_eq!(listed, Method::ALL);
+    for l in LAYOUTS {
+        assert_eq!(layout(l.method), Some(l));
+        let Some(words) = l.words else {
+            assert!(!l.takes(0) && l.word(0).is_none());
+            continue;
+        };
+        // A list is the last word, and the counts follow from it.
+        let fixed = u8::try_from(words.len()).unwrap();
+        for (i, word) in words.iter().enumerate() {
+            assert_eq!(l.word(i), Some(*word));
+            assert_eq!(
+                matches!(word, Word::Slots(_)),
+                i + 1 == words.len() && matches!(words.last(), Some(Word::Slots(_))),
+                "{:?}",
+                l.method
+            );
+        }
+        let list = matches!(words.last(), Some(Word::Slots(_)));
+        assert!(l.takes(fixed));
+        assert_eq!(l.takes(fixed + 1), list, "{:?}", l.method);
+        assert_eq!(l.word(words.len()).is_some(), list);
+        if fixed > 0 {
+            assert!(!l.takes(fixed - 1), "{:?}", l.method);
+        }
+    }
+    // The spec's table says the same, word for word.
+    let spec = spec();
+    let table = rows(section(&spec, "### 4.2a Where a method's arguments are"));
+    assert_eq!(table.len(), LAYOUTS.len());
+    for (row, l) in table.iter().zip(LAYOUTS) {
+        let name = format!("{}.{}", l.method.object().name(), l.method.name());
+        assert_eq!(ticked(&row[0]), std::slice::from_ref(&name));
+        match l.words {
+            None => {
+                assert_eq!(row[1], "", "{name}");
+                assert_eq!(row[2], "not laid out yet", "{name}");
+            }
+            Some(words) => {
+                assert_eq!(ticked(&row[1]), [l.on.name()], "{name}");
+                let ours: Vec<&str> = words.iter().map(|w| w.name()).collect();
+                assert_eq!(ticked(&row[2]), ours, "{name}");
+                assert_eq!(row[2] == "none", words.is_empty(), "{name}");
+            }
+        }
+    }
+    // The rights of a reach are the spec's sentence.
+    for (reach, rights) in [
+        (Reach::Use, Rights::READ),
+        (Reach::Place, Rights::WRITE),
+        (Reach::Remove, Rights::WRITE),
+        (Reach::Own, Rights::READ.union(Rights::REVOKE)),
+        (Reach::Revoke, Rights::READ.union(Rights::WRITE)),
+        (Reach::Take, Rights::READ.union(Rights::WRITE)),
+    ] {
+        assert_eq!(reach.needs(), rights);
+    }
+    assert_eq!(Reach::ALL.len(), 6);
+}

@@ -15,7 +15,7 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin columen-smoke 60
+gate_begin columen-smoke 62
 
 OVMF_DIR="${OVMF_DIR:-/usr/share/OVMF}"
 command -v qemu-system-x86_64 >/dev/null 2>&1 || gate_abort "qemu-system-x86_64 is not installed"
@@ -133,7 +133,8 @@ check "the kernel built the first cell from it" 1 \
 check "the kernel left for the program" 1 "$(has '^columen: leaving for the first program at 0x2[0-9a-f]\{5\}$')"
 for name in call no-such-trap call-with-trap-flag user-single-step int-0x80 privileged-instruction \
     sysenter user-gs-base call-with-nested-task-flag kernel-read code-write information-write \
-    call-outside-trap-page method-of-another-object empty-slot unmap-then-touch expect-outside-code last-call; do
+    call-outside-trap-page method-of-another-object empty-slot unmap-then-touch retype-map-write delete-then-touch \
+    expect-outside-code last-call; do
     check "the program's entry: $name" 1 "$(has "^COLUMEN-TEST $name ok\$")"
 done
 check "the program stopped its own thread and the core was left with none" 1 "$(has '^columen: the first program left the core$')"

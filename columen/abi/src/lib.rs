@@ -953,6 +953,7 @@ impl BatchEntry {
 /// CNode, the rest are entries.
 pub const MAX_BATCH_ENTRIES: u8 = (MAX_MESSAGE_WORDS - 1) / 2;
 
+pub mod arguments;
 pub mod boot;
 
 /// What a test image's kernel and its first program share, and no

@@ -28,6 +28,12 @@ struct Kernel {
 impl Kernel {
     /// Make a trap and give back its status.
     fn trap(self, number: u64, capability: u64, info: u64) -> u64 {
+        self.trap_with(number, capability, info, [0; 6])
+    }
+
+    /// Make a trap with message words and give back its status.
+    fn trap_with(self, number: u64, capability: u64, info: u64, words: [u64; 6]) -> u64 {
+        let [a, b, c, d, e, f] = words;
         let status: u64;
         // SAFETY: the page is the one the kernel mapped for this
         // program to run and named in the boot information; it holds
@@ -42,12 +48,33 @@ impl Kernel {
                 inout("rax") number => status,
                 inout("rdi") capability => _,
                 inout("rsi") info => _,
+                inout("r8") a => _, inout("r9") b => _, inout("r12") c => _,
+                inout("r13") d => _, inout("r14") e => _, inout("r15") f => _,
                 out("rcx") _, out("r11") _, out("rdx") _, out("r10") _,
-                out("r8") _, out("r9") _, out("r12") _, out("r13") _,
-                out("r14") _, out("r15") _,
             );
         }
         status
+    }
+
+    /// Call a method with its message words, which are at most the
+    /// six that registers carry (`columen_abi::arguments`).
+    #[cfg_attr(not(feature = "test"), allow(dead_code))]
+    fn call(self, slot: u32, method: Method, words: &[u64]) -> u64 {
+        let count = u8::try_from(words.len()).unwrap_or(u8::MAX);
+        let Some(info) = MessageInfo::new(method.raw(), count, 0).filter(|i| i.in_registers())
+        else {
+            return u64::MAX;
+        };
+        let mut carried = [0; 6];
+        for (to, from) in carried.iter_mut().zip(words) {
+            *to = *from;
+        }
+        self.trap_with(
+            Trap::Call.raw(),
+            SlotAddr::root(slot).raw(),
+            info.raw(),
+            carried,
+        )
     }
 
     /// Call a method that takes nothing but the capability it is made
@@ -119,9 +146,10 @@ fn stop() -> ! {
 #[cfg(feature = "test")]
 mod test {
     use super::{object, Kernel};
-    use columen_abi::boot::{Info, What};
+    use columen_abi::arguments::NO_SLOT;
+    use columen_abi::boot::{Info, Memory, What};
     use columen_abi::test_image::{EXPECT, NO_SUCH_TRAP, OUTSIDE, SAY, SAY_BYTES};
-    use columen_abi::{Error, Method, Trap};
+    use columen_abi::{Access, Error, Method, ObjectType, SlotAddr, Trap};
     use core::arch::asm;
 
     /// Where the kernel's image is: an address this program must not
@@ -329,6 +357,18 @@ mod test {
         unsafe { word.read_volatile() }
     }
 
+    /// A word of memory the program mapped for itself, written.
+    fn write(at: u64, value: u64) {
+        let Ok(place) = usize::try_from(at) else {
+            return;
+        };
+        let word = core::ptr::with_exposed_provenance_mut::<u64>(place);
+        // SAFETY: the address is one this program has just had the
+        // kernel map to write, from a frame nothing else names, and
+        // no reference of the program's is to it.
+        unsafe { word.write_volatile(value) }
+    }
+
     /// Make every entry and say how each went.
     pub fn run(kernel: Kernel, info: &Info<'_>, at: u64) {
         let slot = |what| object(info, what).map(|o| (o.slot, o.value));
@@ -475,6 +515,54 @@ mod test {
                 && fault.code == 14
                 && fault.error == 4
                 && fault.address == place,
+            [status, fault.code, fault.error],
+        );
+
+        // Memory of its own making: a frame from a block the kernel
+        // gave it, mapped to write beside where the seed was, written
+        // and read; and gone from the address space with the
+        // capability it was mapped through.
+        let block = info
+            .entries::<Memory>()
+            .max_by_key(|m| m.bits)
+            .map_or(0, |m| m.slot);
+        let (space, _) = slot(What::Space).unwrap_or((0, 0));
+        let (root, _) = slot(What::Root).unwrap_or((0, 0));
+        let fresh = place.wrapping_add(0x1000);
+        let to = SlotAddr::root(free).raw();
+        let made = kernel.call(
+            block,
+            Method::UntypedRetype,
+            &[u64::from(ObjectType::Frame.raw()), 12, to],
+        );
+        let mapped = kernel.call(
+            free,
+            Method::FrameMap,
+            &[
+                SlotAddr::root(space).raw(),
+                fresh | u64::from(Access::Write.raw()),
+                NO_SLOT,
+            ],
+        );
+        let kept = if ok(made) && ok(mapped) {
+            let was = read(fresh);
+            write(fresh, 0x5eed_f00d);
+            (was, read(fresh))
+        } else {
+            (1, 0)
+        };
+        result(
+            kernel,
+            "retype-map-write",
+            ok(made) && ok(mapped) && kept == (0, 0x5eed_f00d),
+            [made, mapped, kept.1],
+        );
+        let status = kernel.call(root, Method::CNodeDelete, &[to]);
+        let fault = probe!(kernel, ["mov rcx, [{at}]"], at = fresh);
+        result(
+            kernel,
+            "delete-then-touch",
+            ok(status) && fault.code == 14 && fault.error == 4 && fault.address == fresh,
             [status, fault.code, fault.error],
         );
 

@@ -1613,7 +1613,9 @@ After the review of 2de36fe (no High):
   `revoke_step` take `rounds` the same way, and `revoke_step` takes one off where
   it steps into a destruction it met (`STEP_ROUNDS` = 1). With either constant at
   0 the tests of `columen-core` and the lockstep run fail (planted, both found),
-  which shows that the second round is real and the third is not.
+  which shows that the second round is real and the third is not. What no test
+  shows, a function of a circle starting the count again, the gate reads from the
+  source (`scripts/columen-rounds.py`, with three planted faults it must refuse).
 - **`EXPECT` has four limits.** It holds for one fault (taken when the fault
   comes). Only a fault of the program's comes to it; the kernel's own stop the
   machine in a test image as in any. The kernel answers it only for an address in
@@ -1636,6 +1638,49 @@ them (Vaahana passes it through), builds the first cell, leaves for the program,
 the program leaves the core, idle. The two differ only in what the firmware hands
 over (free memory, the number of blocks, the words of boot information). The 18th
 check and the counts in the core came after that run.
+
+### 10l. As built (H3 step (d): calls read by the table of arguments, 2026-12-22)
+
+Review finding C-H3d-7: where a method's arguments lie was written nowhere, so the
+kernel read only the three methods that have none.
+
+- **The table** is `columen_abi::arguments::LAYOUTS` (kernel spec §4.2a, which has the
+  same table; a test of the crate compares them word for word and requires a row for
+  every method, in the methods' order). A row says what the call does with the slot
+  of the capability it is made on and what each message word is: a slot with its
+  reach, a slot or none, a list of slots to the end, a set of rights, or a number the
+  method judges. 23 of the 56 methods are laid out; the others say so and are
+  answered `Unsupported`. `Reach` moved from the core to the ABI crate with the
+  table.
+- **The kernel reads a call by it** (`columen-kernel` `call.rs`, `Message`): the
+  count of words must be the row's, no capabilities are carried, a set of rights has
+  no other bit, all before anything is looked up; then each slot is looked up from
+  the caller's root CNode with the reach of its word. The six methods of a CNode
+  give their slot addresses to the core's `*_at` calls, which know more than a reach
+  (what deleting or moving a capability needs depends on the capability); the code
+  names the reach it relies on and the table must say the same, else the call is
+  not made. `Frame.Map` refuses a ticket or grant with an access that is not
+  executable, as an entry of `MapBatch` does.
+- **Made now:** `Retype`; `Frame.Map`, `Unmap`, `Seal`; `SetTrapPage`, `MapTable`;
+  `Thread.SetSpace`, `SetRoot`, `BindSchedContext`, `Resume`, `Suspend`;
+  `SchedContext.Unbind`; `PageTable.Unmap`; `Copy`, `CopyOwner`, `Mint`, `Move`,
+  `Delete`, `Revoke`; `ExecGrant.Bind`, `Endorse`; `MakeDomain`;
+  `SchedControl.Configure`. Words in registers only (six): `Retype` makes at most
+  four objects in a call until the IPC buffer is read. Calls that work in steps take
+  32 before they answer `Preempted`; the number is provisional.
+- **Tests.** On the host a program's calls make a frame, map it, copy, move, revoke
+  and delete its capability, seal a second frame, have it endorsed and map it to
+  run, and reach slots of a second CNode through capabilities with fewer rights
+  (`kernel/tests/boot.rs`); eight planted faults in the reading, all found (three
+  only after tests were added for them). The test image's program has two more
+  checks (it makes a frame, maps and writes it, deletes the capability and faults on
+  the address): 20 lines, smoke boot 62 checks.
+- **The stack.** With the calls reachable from an entry the bound for one entry is
+  5496 bytes of a core's 16 KiB (it was 3016), and the smoke run used 3920.
+
+Not laid out: the methods that need the IPC buffer or objects not built
+(`MapBatch`, registers of a thread, endpoints' and notifications' settings,
+interrupts, DMA domains' own methods, cores, platform, update).
 
 ## 11. How it is checked
 

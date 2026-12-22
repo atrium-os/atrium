@@ -3178,7 +3178,10 @@ Review of 2de36fe (no High). Asked for and built:
 - **C-H3d-9 again.** The two bounds are enforced by `columen-core` itself: a
   count passed round each circle, `Corrupt` when it is spent (columen-hal.md
   §10k). Planted: each constant at 0; both make tests fail (8 or more each), so
-  the bound in the stack check is the one the code keeps.
+  the bound in the stack check is the one the code keeps. The gate refuses a
+  circle's constant inside the circle and any call of its functions with a count
+  that is neither the constant (from outside) nor what the caller was given
+  (`scripts/columen-rounds.py`; reviewer's ask on 37b8e87, which closed the rest).
 - **C-H3d-14 (reviewer, closed).** `EXPECT` in a test image: one fault only; only
   the program's faults; the address must lie in the program's own code, which the
   kernel knows from the file (`Cell::code`) and checks when it is asked; and no
@@ -3186,6 +3189,17 @@ Review of 2de36fe (no High). Asked for and built:
   bytes in the kernel and in the first program, and for a test image requires
   them, so that the check is known to read something). The program has an 18th
   check for the refused address. The smoke boot has 60 checks.
+- **C-H3d-7 (reviewer, built).** The table of every method's arguments is in
+  `columen-abi` and in the kernel spec (§4.2a), compared by a test; the kernel
+  reads calls by it and makes 23 methods (columen-hal.md §10l). Mine, on the way:
+  a ticket given to `Frame.Map` with an access that is not executable was ignored
+  by the core's call; the reading refuses it, as a `MapBatch` entry is refused.
+  Open questions for the reviewer: the capability a CNode method is made on is
+  only looked at for its kind; the step budget of 32 is a guess; the bound of the
+  stack for one entry rose from 3016 to 5496 bytes. Planted: 8, all found, three
+  after I wrote the tests they showed missing (the access bits not cut from the
+  address, a delete looked up with the reach alone, capabilities in a method's
+  header).
 - A fault of the first program stops the machine until faults are messages:
   accepted, the root task is in the critical set.
 
