@@ -195,7 +195,14 @@ These changes replace what §2 and §4 say where the two differ.
   run). Only that persona's store directory and its endpoint directory are
   mounted. It answers only the uid the launch registry gives for
   `org.atrium.contacts` of that person, persona and publisher, read on each
-  connection; any other peer is dropped without an answer. The publisher
+  connection; any other peer is dropped without an answer (and logged,
+  once a minute at most; review C0-L1). Every Album runs as the one
+  uid `_album`, as every Fasti runs as `_fasti`: what keeps them apart is
+  the jail and its mounts (each sees only its own store directory and
+  endpoint), and no Album accepts a connection from another `_album`
+  process, since it answers only a Contacts uid. A uid per instance
+  would need a uid allocator for system services, which portcullisd
+  doesn't have yet (review C0-L2). The publisher
   must match `/etc/atrium/contacts-publisher`. Stopped at logout and when
   the persona is removed.
 - **`contacts`** (`atrium-contacts/src/cli.rs`): count, list, find, show,

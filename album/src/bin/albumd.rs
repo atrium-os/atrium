@@ -78,6 +78,7 @@ fn main() -> io::Result<()> {
         UnixListener::bind(socket)?
     };
     let mut purged = 0i64;
+    let mut refused_said = i64::MIN / 2;
     loop {
         let (mut conn, _) = match listener.accept() {
             Ok(c) => c,
@@ -91,6 +92,13 @@ fn main() -> io::Result<()> {
             continue;
         };
         if bindings.uid_for_instance(&user, CONTACTS, Some(&publisher), persona) != Some(uid) {
+            // Said at most once a minute, so a registry or publisher
+            // mismatch shows in the log without a peer filling it.
+            let t = now();
+            if t - refused_said >= 60 {
+                refused_said = t;
+                eprintln!("albumd: refused uid {uid}: not this person's and persona's Contacts");
+            }
             continue;
         }
         let t = now();
