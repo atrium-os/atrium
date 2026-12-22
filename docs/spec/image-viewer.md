@@ -58,8 +58,10 @@ Ctrl+0 actual size; Ctrl+9 fit; R turn right; Shift+R turn left.
 
 ## 4. Opening pictures by default
 
-`portcullis-policy::opens::system_default` now names `org.atrium.image` for
-the five decoded types (SVG too, which was the Navigator's). When Image is
+`portcullis-policy::opens::system_default` names `org.atrium.image` for
+the five decoded types (SVG too, which was the Navigator's) once
+`opens::IMAGE_IS_DEFAULT` is true. It is false until the display run (§6)
+passes, so pictures still open in the Navigator on `main`. When Image is
 not installed, `resolve_open_app` falls back to the Navigator's document
 worker, so a guest without Image behaves as before. Other picture types
 (TIFF, HEIC, AVIF, BMP) stay with the Navigator. Scrinium's quick-look pane
@@ -108,6 +110,18 @@ still embeds the Navigator's `doc-viewer`; that is unchanged.
   open a 12 MP JPEG and six more pictures from Files, zoom to actual size,
   go back to the first, screenshot each step, and check frescod's log for
   budget refusals. The defaults change ships to `main` only with this run.
+- `scripts/everyday-apps-display-vm-check.sh` (20 checks, written, not yet
+  run) is the first half of that gate, for all the everyday apps at once:
+  frescod headless in a disposable guest, each app alone on the screen
+  (Image with a 12 MP and a 2 MP PNG through the local decoder, with a grid
+  every 256 px so a tile seam shows), Settings' Backup page and Files'
+  Restore from Backup sheet against horreumd and its stand-ins, opened from
+  the command palette with injected keys; each must draw a picture of 16 or
+  more colours and stay running without a panic, and the pictures are kept
+  for a person to look at. The command halves (`calc`, `atrium-edit --info`,
+  `atrium-image --info`, `notes list`, `clock alarms`) are checked too.
+  Opening from Files through portcullisd and the jailed decoder is the
+  second half, still owed.
 - No Fabrica recipe yet (`recipes/org.atrium.image/`): it pins a commit, so
   it follows the push.
 
