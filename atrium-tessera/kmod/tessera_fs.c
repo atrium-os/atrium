@@ -38681,6 +38681,9 @@ tessera_bk_make_set(struct tessera_bk_job *j)
 			i++;
 		ck->n = i - ck->at;
 		if (ck->n > TESSERA_INODE_CHUNK_MAX) {
+			printf("tessera_fs: backup copy of group %ju: range %ju "
+			    "holds %u records\n", (uintmax_t)j->group,
+			    (uintmax_t)range, ck->n);
 			rc = EINTEGRITY;
 			break;
 		}
@@ -38736,8 +38739,11 @@ tessera_bk_chunk_unit(struct tessera_bk_job *j, uint32_t i)
 	rc = tessera_ss_seal_blob(j->sw.gk, &j->d, j->src->sb.hash_alg, j->pt,
 	    len, j->unit, id) == TESSERA_OK ? 0 : EIO;
 	explicit_bzero(j->pt, len);
-	if (rc == 0 && memcmp(id, j->ch[i].id, sizeof(id)) != 0)
+	if (rc == 0 && memcmp(id, j->ch[i].id, sizeof(id)) != 0) {
+		printf("tessera_fs: backup copy of group %ju: chunk %u sealed "
+		    "again gave another id\n", (uintmax_t)j->group, i);
 		rc = EINTEGRITY;           /* the same bytes gave another id */
+	}
 	memcpy(j->unitid, j->ch[i].id, sizeof(j->unitid));
 	j->have_unit = (rc == 0);
 	return (rc);
@@ -38785,6 +38791,61 @@ tessera_bk_unit(struct tessera_bk_job *j, const tessera_hash_t id)
 	return (0);
 }
 
+/* Why the sealed unit of `id` from the source does not open as a blob of
+ * the domain: the AEAD under the group key, then which id key the bytes
+ * hash to. Loud on purpose: the copy fails on it. */
+static void
+tessera_bk_why_open(struct tessera_bk_job *j, const tessera_hash_t id,
+    const char *where)
+{
+	const char *why = "?";
+	tessera_hash_t h;
+	uint8_t idk[32], *pt = NULL;
+	size_t n = 0;
+
+	memset(idk, 0, sizeof(idk));
+	if (j->unit == NULL || j->unitlen < TESSERA_SEAL_OVERHEAD) {
+		why = "no unit";
+		goto out;
+	}
+	n = j->unitlen - TESSERA_SEAL_OVERHEAD;
+	pt = malloc(n + 1, M_TESSERA, M_WAITOK);
+	if (tessera_blob_open(&j->sw.gk->gblob, j->sw.gk->uuid, j->group, id,
+	    j->unit, j->unitlen, pt) != TESSERA_OK) {
+		why = "the group key does not open it";
+		goto out;
+	}
+	if (tessera_group_domain_id_key(j->sw.gk, &j->d, idk) ==
+	    TESSERA_OK && tessera_keyed_id(j->src->sb.hash_alg, idk, pt, n, h)
+	    == TESSERA_OK && memcmp(h, id, sizeof(h)) == 0)
+		why = "it opens and its id is the domain's (bad manifest?)";
+	else if (j->src->seal != NULL && tessera_keyed_id(j->src->sb.hash_alg,
+	    j->src->seal->id, pt, n, h) == TESSERA_OK &&
+	    memcmp(h, id, sizeof(h)) == 0)
+		why = "it opens but its id is keyed by the volume's K_id";
+	else if (j->sw.idkey != NULL && tessera_keyed_id(j->src->sb.hash_alg,
+	    j->sw.idkey, pt, n, h) == TESSERA_OK && memcmp(h, id, sizeof(h))
+	    == 0)
+		why = "it opens; its id is the write context's key, not the "
+		    "domain record's";
+	else {
+		tessera_content_hash(j->src->sb.hash_alg, pt, n, h);
+		why = memcmp(h, id, sizeof(h)) == 0 ?
+		    "it opens but its id is an unkeyed hash" :
+		    "it opens but its id matches no key";
+	}
+out:
+	explicit_bzero(idk, sizeof(idk));
+	if (pt != NULL) {
+		explicit_bzero(pt, n);
+		free(pt, M_TESSERA);
+	}
+	printf("tessera_fs: backup copy of group %ju: %s blob "
+	    "%02x%02x%02x%02x%02x%02x%02x%02x.. (%u bytes): %s\n",
+	    (uintmax_t)j->group, where, id[0], id[1], id[2], id[3], id[4],
+	    id[5], id[6], id[7], j->unitlen, why);
+}
+
 /* tessera_ss_walk's visit: copy each blob the disk lacks. */
 static int
 tessera_bk_visit(void *ctx, const tessera_hash_t id)
@@ -38818,6 +38879,7 @@ tessera_bk_visit(void *ctx, const tessera_hash_t id)
 	}
 	if (tessera_ss_open_blob(j->sw.gk, &j->d, j->src->sb.hash_alg, id,
 	    j->unit, j->unitlen, j->pt) != TESSERA_OK) {
+		tessera_bk_why_open(j, id, "source");
 		j->why = EINTEGRITY;
 		return (TESSERA_EBUSY);
 	}
@@ -39334,8 +39396,12 @@ tessera_bk_run(struct tessera_bk_job *j)
 		j->have_unit = 0;
 		j->why = 0;
 		rc = tessera_ss_walk(&w, j->set, NULL);
-		if (rc != TESSERA_OK)
+		if (rc != TESSERA_OK) {
+			printf("tessera_fs: backup copy of group %ju: the walk "
+			    "over the source failed (core %d, errno %d)\n",
+			    (uintmax_t)j->group, rc, j->why);
 			return (j->why != 0 ? j->why : tessera_bk_errno(rc));
+		}
 		if ((rc = tessera_bk_pack_write(j)) != 0 ||
 		    (rc = tessera_fs_flush(j->dst)) != 0)
 			return (rc);
@@ -39371,8 +39437,12 @@ tessera_bk_run(struct tessera_bk_job *j)
 			j->full = 1;
 			continue;
 		}
-		if (rc != TESSERA_OK)
+		if (rc != TESSERA_OK) {
+			printf("tessera_fs: backup copy of group %ju: the load "
+			    "from the disk failed (core %d, errno %d)\n",
+			    (uintmax_t)j->group, rc, j->why);
 			return (j->why != 0 ? j->why : tessera_bk_errno(rc));
+		}
 		break;
 	}
 
@@ -40042,6 +40112,10 @@ tessera_bk_worker(void *arg)
 		vfs_unbusy(j->smp);
 	j->smp = j->dmp = NULL;
 	j->src = j->dst = NULL;
+	if (rc != 0 && rc != EALREADY)
+		printf("tessera_fs: backup %s of group %ju failed: errno %d\n",
+		    j->kind == TESSERA_BK_JOB_RESTORE ? "restore" : "copy",
+		    (uintmax_t)j->group, rc);
 	mtx_lock(&tessera_bk_mtx);
 	j->result = rc;
 	j->running = 0;
