@@ -555,6 +555,12 @@ fn validate_capabilities(c: &Capabilities, ctx: &str, r: &mut Report) {
             "{ctx}.printers-configure = true: restricted to the settings app (adds, shares \
              and removes the person's printers, sees their print history); requires explicit policy approval"));
     }
+    if c.backups == Some(true) {
+        r.warnings.push(format!(
+            "{ctx}.backups = true: restricted to Settings and Files (deletes and restores \
+             versions of the person's backups, chooses which persona goes to a backup disk); \
+             requires explicit policy approval"));
+    }
     if c.app_grants == Some(true) {
         r.warnings.push(format!(
             "{ctx}.app-grants = true: restricted to the settings app (sees and changes \

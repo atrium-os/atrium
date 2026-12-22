@@ -40,9 +40,12 @@ pub struct Source {
 }
 
 /// An attached backup disk, as dispensatord answers it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Attached {
     pub uuid: [u8; 16],
+    /// dispensatord's name for it, which Settings' "Back up <persona> to
+    /// this disk" names (BACKUP_ADOPT).
+    pub part: String,
     /// An older copy, mounted read-only for restore (§13.8): never copied
     /// to and never retired on.
     pub read_only: bool,
@@ -160,6 +163,7 @@ struct Kept {
 
 #[derive(Debug, Default)]
 struct Disk {
+    part: String,
     read_only: bool,
     bytes: u64,
     free: u64,
@@ -216,6 +220,7 @@ impl Service {
         for a in attached {
             let d = self.disks.entry(a.uuid).or_default();
             d.read_only = a.read_only;
+            d.part.clone_from(&a.part);
             for s in &self.sources {
                 d.schedule.attach(&s.persona);
             }
@@ -359,17 +364,19 @@ impl Service {
             .iter()
             .map(|(u, d)| DiskStatus {
                 disk: disk_name(u),
+                part: d.part.clone(),
+                read_only: d.read_only,
                 bytes: d.bytes,
                 free: d.free,
                 personas: self
                     .sources
                     .iter()
                     .filter(|s| scope.shows(&s.persona))
-                    .filter(|s| d.kept.get(&s.persona).is_none_or(|k| k.adopted != Some(false)))
                     .map(|s| {
                         let k = d.kept.get(&s.persona);
                         PersonaStatus {
                             persona: s.persona.clone(),
+                            adopted: k.and_then(|k| k.adopted),
                             folders: s
                                 .folders
                                 .iter()
@@ -422,7 +429,9 @@ impl Service {
         }
     }
 
-    /// NOW: queued on every disk; the earliest time it runs.
+    /// NOW: queued on every disk that may be copied to; the earliest time
+    /// it runs. A disk that didn't back the persona up is asked again (it
+    /// may have adopted it since: Settings asks NOW after an adoption).
     pub fn now(&mut self, p: &Persona, now: u64) -> Reply {
         if self.source(p).is_none() {
             return Reply::Refused("no such persona".into());
@@ -430,8 +439,13 @@ impl Service {
         let at = self
             .disks
             .values_mut()
-            .filter(|d| !d.read_only && d.kept.get(p).is_none_or(|k| k.adopted != Some(false)))
-            .filter_map(|d| d.schedule.ask(p, now))
+            .filter(|d| !d.read_only)
+            .filter_map(|d| {
+                if let Some(k) = d.kept.get_mut(p).filter(|k| k.adopted == Some(false)) {
+                    k.adopted = None;
+                }
+                d.schedule.ask(p, now)
+            })
             .min();
         match at {
             Some(at_ns) => Reply::Queued { at_ns },
@@ -529,7 +543,7 @@ mod tests {
     fn setup() -> (Service, Fake) {
         let mut s = Service::default();
         s.set_sources(vec![src(None, 101, &[3, 4]), src(work(), 102, &[7])]).unwrap();
-        s.set_disks(&[Attached { uuid: DISK, read_only: false }]).unwrap();
+        s.set_disks(&[Attached { uuid: DISK, part: "da1".into(), read_only: false }]).unwrap();
         let k = Fake { adopted: vec![(DISK, 101)], free: 50, ..Default::default() };
         (s, k)
     }
@@ -547,14 +561,19 @@ mod tests {
         assert!(!k.calls.iter().any(|c| c == "copy 7"));
         let st = s.status(&Scope::All);
         assert_eq!(st.len(), 1);
-        assert_eq!(st[0].personas.len(), 1, "Work is not on this disk");
+        assert_eq!(st[0].personas.len(), 2);
+        assert_eq!(st[0].personas[1].adopted, Some(false), "Work is not on this disk");
+        assert_eq!(st[0].part, "da1");
         let pst = &st[0].personas[0];
+        assert_eq!(pst.adopted, Some(true));
         assert_eq!(pst.folders.len(), 2);
         assert!(pst.folders.iter().all(|f| f.newest.is_some()));
         assert_eq!(pst.error, None);
         assert_eq!(pst.next_ns, Some(HOUR_NS));
         // A persona's own scope.
-        assert!(s.status(&Scope::Only(work()))[0].personas.is_empty());
+        let own = s.status(&Scope::Only(work()));
+        assert_eq!(own[0].personas.len(), 1);
+        assert_eq!(own[0].personas[0].persona, work());
         // Hourly.
         assert!(s.due(HOUR_NS - 1).iter().all(|(_, p)| p.is_some()));
         assert!(s.due(HOUR_NS).contains(&(DISK, None)));
@@ -605,7 +624,7 @@ mod tests {
     #[test]
     fn an_older_copy_is_never_copied_to_or_retired_on() {
         let (mut s, mut k) = setup();
-        s.set_disks(&[Attached { uuid: DISK, read_only: false }, Attached { uuid: OLD, read_only: true }]).unwrap();
+        s.set_disks(&[Attached { uuid: DISK, part: "da1".into(), read_only: false }, Attached { uuid: OLD, part: "da2".into(), read_only: true }]).unwrap();
         k.adopted.push((OLD, 101));
         // Three of one day, ten days ago: the rule would retire 8.
         let v = |generation, h| dev::Version { generation, time_ns: h * HOUR_NS, set: [0; 32] };
@@ -623,7 +642,7 @@ mod tests {
         assert!(matches!(s.retire(&mut k, &d, &None, 3, 8), Reply::Refused(_)));
         assert!(k.calls.iter().all(|c| c.starts_with("list")));
         // NOW skips it.
-        s.set_disks(&[Attached { uuid: OLD, read_only: true }]).unwrap();
+        s.set_disks(&[Attached { uuid: OLD, part: "da2".into(), read_only: true }]).unwrap();
         assert!(matches!(s.now(&None, 0), Reply::Refused(_)));
     }
 
@@ -657,6 +676,27 @@ mod tests {
     }
 
     #[test]
+    fn now_asks_a_disk_again_after_an_adoption() {
+        let (mut s, mut k) = setup();
+        s.run(&mut k, DISK, &work(), 0, &Utc);
+        assert_eq!(s.status(&Scope::All)[0].personas[1].adopted, Some(false));
+        // Settings adopted Work on the disk, then asks NOW.
+        k.adopted.push((DISK, 102));
+        assert!(matches!(s.now(&work(), 1), Reply::Queued { .. }));
+        assert_eq!(s.status(&Scope::All)[0].personas[1].adopted, None, "checking again");
+        let at = wire::NOW_SPACING_NS;
+        assert!(s.due(at).contains(&(DISK, work())));
+        for (d, p) in s.due(at) {
+            s.run(&mut k, d, &p, at, &Utc);
+        }
+        assert_eq!(s.status(&Scope::All)[0].personas[1].adopted, Some(true));
+        assert!(k.calls.iter().any(|c| c == "copy 7"), "{:?}", k.calls);
+        // Only an older copy attached: nothing to queue on.
+        s.set_disks(&[Attached { uuid: OLD, part: "da2".into(), read_only: true }]).unwrap();
+        assert!(matches!(s.now(&work(), at + 1), Reply::Refused(_)));
+    }
+
+    #[test]
     fn sources_and_disks_are_bounded_and_checked() {
         let mut s = Service::default();
         assert!(s.set_sources(vec![src(None, 0, &[3])]).is_err(), "no group");
@@ -669,7 +709,7 @@ mod tests {
         assert!(s.set_sources(vec![bad]).is_err(), "a control in a name");
         let many: Vec<u64> = (1..=(MAX_FOLDERS as u64 + 1)).collect();
         assert!(s.set_sources(vec![src(None, 1, &many)]).is_err());
-        let disks: Vec<Attached> = (0..=MAX_DISKS as u8).map(|i| Attached { uuid: [i; 16], read_only: false }).collect();
+        let disks: Vec<Attached> = (0..=MAX_DISKS as u8).map(|i| Attached { uuid: [i; 16], part: format!("da{i}"), read_only: false }).collect();
         assert!(s.set_disks(&disks).is_err());
         // A persona gone: no longer due, no longer shown.
         let (mut s, mut k) = setup();

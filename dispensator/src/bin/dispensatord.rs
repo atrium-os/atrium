@@ -1155,7 +1155,20 @@ mod run {
         /// horreumd lists and hears the disks too, and does nothing else
         /// here (backup.md §13.3).
         fn watches(&self, uid: u32) -> bool {
-            self.allowed(uid) || portcullis_peer::account_uid(dispensator::sealed::HORREUM_ACCOUNT).ok().flatten() == Some(uid)
+            self.allowed(uid) || self.backups(uid) || portcullis_peer::account_uid(dispensator::sealed::HORREUM_ACCOUNT).ok().flatten() == Some(uid)
+        }
+
+        /// Settings' Backup pane: an app of the session's person whose
+        /// manifest holds the restricted `backups` (backup.md §14) may also
+        /// choose which persona goes to a backup disk; the person confirms
+        /// on Sigillum's sheet.
+        fn backups(&self, uid: u32) -> bool {
+            if self.allowed(uid) {
+                return true;
+            }
+            let Session::Active { user, .. } = self.session.lock().unwrap().clone() else { return false };
+            let Ok(reg) = portcullis_peer::AppRegistry::load(&self.registry) else { return false };
+            reg.resolve(uid).is_some_and(|(owner, app)| owner == user && !reg.is_session(uid) && has_cap(&self.apps_dir, app, "backups"))
         }
 
         fn eject(&self, part: &str) -> (u8, String) {

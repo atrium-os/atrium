@@ -1153,3 +1153,38 @@ The jail itself (the manifest, ruleset 37, `allow.tessera_backup`) is
 checked when horreumd ships in the image. It has not been run yet. A
 Linux smoke run of the daemon against the stand-ins, with no kernel, got
 the expected answers for STATUS, NOW and the refusals.
+
+## 14. B3: Settings' Backup page and restore in Files (2026-12-22)
+
+### 14.1 Who may choose and see (built)
+
+Settings is not a session component, so dispensatord refused it the
+backup disk calls (B2b). A new restricted capability fixes that without
+making Curia part of the session:
+
+- **`backups`** (portcullis-toml, system-only, approved for Settings and
+  Files): the jail mounts horreumd's `horreum/` socket and
+  `removable-media/`. jaild's socket list allows `horreum`.
+- **dispensatord** `Host::backups(uid)`: the session's own components, or
+  an app of the session's user (by the launch registry, not a session
+  uid) whose installed manifest holds `backups`. Such a caller may list
+  the disks (`watches`) and adopt or stop a persona on a backup disk
+  (`BACKUP_ADOPT`/`BACKUP_STOP`, still verified on Sigillum's sheet by
+  arcad). It gets nothing else of the removable-media socket: no sticks,
+  no grants, no formats.
+- **horreumd** answers STATUS with every persona in the caller's scope on
+  every disk, each marked adopted, not adopted, or not yet asked
+  (`PersonaStatus.adopted`). A disk says its partition name (`part`, for
+  `BACKUP_ADOPT`) and whether it is an older read-only copy.
+- **NOW after adoption**: Settings adopts a persona on a disk, then asks
+  NOW. NOW queues on every writable disk and re-asks a disk that had said
+  "not adopted", so the copy starts within the spacing rather than at the
+  next hourly look. With only an older read-only copy attached, NOW is
+  refused.
+- `backup status` shows "Not backed up here: … (choose in Settings,
+  Backup)" and marks older copies "kept for restore".
+
+Tests: 41 horreum (new: NOW re-asks after an adoption; read-only only is
+refused), atrium-media 14 (Settings may choose and list, and does
+nothing else), portcullis-toml/-policy/-jail. Planted faults on the NOW
+filter and the re-ask were caught.

@@ -66,7 +66,7 @@ pub fn attached(volumes: &[Volume]) -> Vec<Attached> {
     volumes
         .iter()
         .filter(|v| v.backup)
-        .filter_map(|v| wire::disk_uuid(&v.uuid).map(|uuid| Attached { uuid, read_only: v.read_only }))
+        .filter_map(|v| wire::disk_uuid(&v.uuid).map(|uuid| Attached { uuid, part: v.part.clone(), read_only: v.read_only }))
         .collect()
 }
 

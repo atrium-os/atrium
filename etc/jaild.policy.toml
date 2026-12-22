@@ -1071,7 +1071,7 @@ sockets = [
     "aqueduct-gpu", "arca", "arca-courier", "audio", "audio-capture",
     "audio-control", "audio-device", "audio-monitor", "bluetooth-control",
     "clipboard", "device-list", "display-settings", "forum-capture",
-    "forum-ctl", "forum-status", "fresco", "fresco-activation", "fresco-chrome",
+    "forum-ctl", "forum-status", "fresco", "fresco-activation", "fresco-chrome", "horreum",
     "fresco-wm", "limen", "media-control", "monstrator", "navigator",
     "navigator-page", "network-configure", "network-details", "network-read",
     "network-wifi", "notify", "opifex", "opifex-sheet", "ostiarius-lock", "praeco-alarm",

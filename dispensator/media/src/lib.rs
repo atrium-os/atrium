@@ -260,6 +260,13 @@ pub mod server {
         /// May `uid` list the volumes and hear them change (and nothing
         /// more, unless it is also [`Host::allowed`])?
         fn watches(&self, uid: u32) -> bool {
+            self.allowed(uid) || self.backups(uid)
+        }
+        /// May `uid` choose which persona is backed up to a backup disk
+        /// (`BACKUP_ADOPT`, `BACKUP_STOP`), and list and hear the volumes,
+        /// and nothing more unless it is also [`Host::allowed`]? Settings'
+        /// Backup pane (backup.md §14).
+        fn backups(&self, uid: u32) -> bool {
             self.allowed(uid)
         }
         /// Eject `part`: `(status, message)`. Runs on the connection's
@@ -430,7 +437,7 @@ pub mod server {
         }
 
         pub fn backup(&self, uid: u32, b: &Backup, stop: bool) -> (u8, String) {
-            if uid != 0 && !self.host.allowed(uid) {
+            if uid != 0 && !self.host.allowed(uid) && !self.host.backups(uid) {
                 return (status::NOT_ALLOWED, "only the session's user may choose what is backed up".into());
             }
             if !valid_field(&b.part, 32, true) || !valid_field(&b.persona, 64, true) {
@@ -895,7 +902,11 @@ mod tests {
         }
         /// 65064 stands for horreumd.
         fn watches(&self, uid: u32) -> bool {
-            self.allowed(uid) || uid == 65064
+            self.allowed(uid) || uid == 65064 || self.backups(uid)
+        }
+        /// 1101 stands for Settings (the `backups` capability).
+        fn backups(&self, uid: u32) -> bool {
+            self.allowed(uid) || uid == 1101
         }
         fn eject(&self, part: &str) -> (u8, String) {
             if part == "da1s1" { (status::BUSY, "busy".into()) } else { (status::OK, format!("{part} ejected")) }
@@ -1161,6 +1172,20 @@ mod tests {
         assert_eq!(shared.eject(65064, "da1p1").0, status::NOT_ALLOWED);
         assert_eq!(shared.backup(65064, &Backup { part: "da1p1".into(), persona: "work".into() }, false).0, status::NOT_ALLOWED);
         assert_eq!(shared.forget(65064, "da1p1").0, status::NOT_ALLOWED);
+    }
+
+    #[test]
+    fn settings_chooses_what_is_backed_up_and_does_nothing_else() {
+        let shared = server::Shared::new(Box::new(H(Arc::new(AtomicU32::new(1000)))));
+        let disk = Volume { persona: "personal".into(), mountpoint: String::new(), backup: true, uuid: "ab".repeat(16), ..vol("da1p1") };
+        shared.update(vec![disk.clone(), vol("da2p1")], &[]);
+        assert_eq!(shared.list(1101).map(|v| v.len()), Some(2));
+        let b = Backup { part: "da1p1".into(), persona: "work".into() };
+        assert_ne!(shared.backup(1101, &b, false).0, status::NOT_ALLOWED, "reaches the daemon");
+        assert_ne!(shared.backup(1101, &b, true).0, status::NOT_ALLOWED);
+        assert_eq!(shared.eject(1101, "da2p1").0, status::NOT_ALLOWED);
+        assert_eq!(shared.forget(1101, "da1p1").0, status::NOT_ALLOWED);
+        assert_eq!(shared.remove_code(1101, "da1p1").0, status::NOT_ALLOWED);
     }
 
     #[test]

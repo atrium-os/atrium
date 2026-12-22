@@ -115,16 +115,22 @@ pub fn render_status(disks: &[DiskStatus]) -> String {
     }
     let mut out = String::new();
     for d in disks {
+        let older = if d.read_only { " (an older copy, kept for restore)" } else { "" };
         if d.bytes == 0 {
             // Known from the first copy's listing on.
-            let _ = writeln!(out, "Disk {}", d.disk);
+            let _ = writeln!(out, "Disk {}{older}", d.disk);
         } else {
-            let _ = writeln!(out, "Disk {}: {} free of {}", d.disk, size(d.free), size(d.bytes));
+            let _ = writeln!(out, "Disk {}{older}: {} free of {}", d.disk, size(d.free), size(d.bytes));
         }
-        if d.personas.is_empty() {
+        let (backed, not): (Vec<_>, Vec<_>) = d.personas.iter().partition(|p| p.adopted != Some(false));
+        if backed.is_empty() {
             let _ = writeln!(out, "  Backs up none of your personas.");
         }
-        for p in &d.personas {
+        if !not.is_empty() {
+            let names: Vec<String> = not.iter().map(|p| persona_words(&p.persona)).collect();
+            let _ = writeln!(out, "  Not backed up here: {} (choose in Settings, Backup)", names.join(", "));
+        }
+        for p in backed {
             let next = p.next_ns.map(|n| format!(", next copy {}", when(n))).unwrap_or_default();
             let _ = writeln!(out, "  {}{next}", persona_words(&p.persona));
             if let Some(e) = &p.error {
@@ -145,7 +151,7 @@ pub fn render_status(disks: &[DiskStatus]) -> String {
 pub fn resolve(disks: &[DiskStatus], persona: &Persona, disk: Option<&str>, name: &str) -> Result<(String, Folder), String> {
     let mut found = Vec::new();
     for d in disks.iter().filter(|d| disk.is_none_or(|x| x == d.disk)) {
-        for p in d.personas.iter().filter(|p| p.persona == *persona) {
+        for p in d.personas.iter().filter(|p| p.persona == *persona && p.adopted != Some(false)) {
             if let Some(f) = p.folders.iter().find(|f| f.name.as_deref() == Some(name)) {
                 found.push((d.disk.clone(), f.folder));
             }
@@ -235,10 +241,13 @@ mod tests {
     fn disk(id: &str, persona: Persona) -> DiskStatus {
         DiskStatus {
             disk: id.into(),
+            part: "da1".into(),
+            read_only: false,
             bytes: 2_000_000_000,
             free: 500_000_000,
             personas: vec![PersonaStatus {
                 persona,
+                adopted: Some(true),
                 folders: vec![FolderStatus { folder: 3, name: Some("Documents".into()), newest: None }],
                 error: Some("disk full\u{202e}".into()),
                 next_ns: None,
@@ -268,6 +277,13 @@ mod tests {
         assert!(t.contains("  work\n") && t.contains("Documents: no version yet"), "{t}");
         assert!(t.contains("disk full\u{fffd}") && !t.contains('\u{202e}'), "{t}");
         assert_eq!(render_status(&[]), "No backup disk is attached.\n");
+        let mut not = disk(D2, Some("work".into()));
+        not.personas[0].adopted = Some(false);
+        not.read_only = true;
+        let t = render_status(&[not.clone()]);
+        assert!(t.contains("older copy") && t.contains("Not backed up here: work") && t.contains("none of your personas"), "{t}");
+        assert!(!t.contains("Documents"), "{t}");
+        assert!(resolve(&[not], &Some("work".into()), None, "Documents").is_err(), "not on that disk");
     }
 
     #[test]

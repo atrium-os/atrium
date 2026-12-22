@@ -59,6 +59,9 @@ pub struct FolderStatus {
 #[serde(deny_unknown_fields)]
 pub struct PersonaStatus {
     pub persona: Persona,
+    /// Whether the disk backs this persona up: None until its first copy
+    /// asked the disk (and again after NOW, until the copy asks).
+    pub adopted: Option<bool>,
     pub folders: Vec<FolderStatus>,
     /// The last copy's failure, in words.
     pub error: Option<String>,
@@ -70,6 +73,10 @@ pub struct PersonaStatus {
 #[serde(deny_unknown_fields)]
 pub struct DiskStatus {
     pub disk: Disk,
+    /// dispensatord's name for the disk (for BACKUP_ADOPT and Eject).
+    pub part: String,
+    /// An older copy, kept for restore: nothing is copied to it.
+    pub read_only: bool,
     pub bytes: u64,
     pub free: u64,
     pub personas: Vec<PersonaStatus>,

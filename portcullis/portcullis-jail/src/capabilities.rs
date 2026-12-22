@@ -71,10 +71,16 @@ pub fn apply_all(
         // launch registry and gives it the printers ops, never printing.
         apply_socket("print.sock", jc, opts);
     }
+    if caps.backups == Some(true) {
+        // horreumd (backup.md §14), which knows Settings and Files by the
+        // launch registry and has the person confirm every delete and
+        // restore on Sigillum's sheet. Read only: horreumd owns the dir.
+        apply_client_socket("horreum", jc, opts);
+    }
     if caps.media_control == Some(true) {
         apply_media_control(jc, opts);
     }
-    if caps.removable_media == Some(true) || caps.removable_files == Some(true) || caps.file_picker == Some(true) {
+    if caps.removable_media == Some(true) || caps.removable_files == Some(true) || caps.file_picker == Some(true) || caps.backups == Some(true) {
         // dispensatord's media socket (device-assignment.md §6.6).
         apply_socket("removable-media.sock", jc, opts);
     }
