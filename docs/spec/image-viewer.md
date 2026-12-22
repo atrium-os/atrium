@@ -132,6 +132,11 @@ still embeds the Navigator's `doc-viewer`; that is unchanged.
   a final newline as a line (now as `wc -l`, plus a last line with no
   newline). Screenshot's plain empty state failed the old 16-colour bar
   (now 8, plus the window-tone share, which would have caught the teal).
+- Second run (main 9e40da3cd): every body drawn on canvas and readable,
+  Clock says "No alarms", `--info` says 2 lines; Calculator's Back key was
+  a missing glyph (now Phosphor's `BACKSPACE`). The window-tone share
+  counted the desktop around smaller windows, which is the same teal; it
+  is now measured inside the box of everything that isn't that tone.
 - No Fabrica recipe yet (`recipes/org.atrium.image/`): it pins a commit, so
   it follows the push.
 

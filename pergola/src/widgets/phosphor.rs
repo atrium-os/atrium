@@ -98,6 +98,8 @@ pub const COPY: char = '\u{e1ca}';
 pub const CLIPBOARD_TEXT: char = '\u{e198}';
 pub const PAINT_ROLLER: char = '\u{e6f4}';
 pub const ERASER: char = '\u{e21e}';
+/// Delete the character before (a calculator's Back key).
+pub const BACKSPACE: char = '\u{e0ae}';
 pub const DOWNLOAD_SIMPLE: char = '\u{e20c}';
 pub const UPLOAD_SIMPLE: char = '\u{e4c0}';
 pub const CLOCK_COUNTER_CLOCKWISE: char = '\u{e1a0}';
@@ -443,6 +445,7 @@ pub const ALL: &[(&str, char)] = &[
     ("CLIPBOARD_TEXT", CLIPBOARD_TEXT),
     ("PAINT_ROLLER", PAINT_ROLLER),
     ("ERASER", ERASER),
+    ("BACKSPACE", BACKSPACE),
     ("DOWNLOAD_SIMPLE", DOWNLOAD_SIMPLE),
     ("UPLOAD_SIMPLE", UPLOAD_SIMPLE),
     ("CLOCK_COUNTER_CLOCKWISE", CLOCK_COUNTER_CLOCKWISE),

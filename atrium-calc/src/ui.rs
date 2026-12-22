@@ -101,7 +101,7 @@ fn k(label: &'static str, press: Press, tooltip: &'static str) -> Option<KeyCap>
 fn basic_keys(prog: bool) -> Vec<[Option<KeyCap>; 4]> {
     let (div, mul, sub, pct) = if prog { ("/", "*", "-", "%") } else { ("÷", "×", "−", "%") };
     vec![
-        [k("C", Press::Clear, "Clear  Esc"), k("⌫", Press::Back, "Back  Backspace"), if prog { t("mod", "%") } else { t(pct, "%") }, t(div, div)],
+        [k("C", Press::Clear, "Clear  Esc"), k("Back", Press::Back, "Back  Backspace"), if prog { t("mod", "%") } else { t(pct, "%") }, t(div, div)],
         [t("7", "7"), t("8", "8"), t("9", "9"), t(mul, mul)],
         [t("4", "4"), t("5", "5"), t("6", "6"), t(sub, sub)],
         [t("1", "1"), t("2", "2"), t("3", "3"), t("+", "+")],
@@ -344,6 +344,8 @@ impl View for CalcView {
                 let p = cap.press.clone();
                 let b = match (&cap.press, cap.label) {
                     (Press::Equals, _) => Button::primary(cap.label),
+                    // IBM Plex has no ⌫; the icon font has it.
+                    (Press::Back, _) => Button::ghost(cap.label).icon(phosphor::BACKSPACE),
                     (Press::Text(_), l) if l.len() == 1 && l.as_bytes()[0].is_ascii_digit() => Button::secondary(cap.label),
                     _ => Button::ghost(cap.label),
                 };

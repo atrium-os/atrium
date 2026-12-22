@@ -98,7 +98,7 @@ fn pressing_the_keypad() {
         r.click(k);
     }
     assert!(r.has("Can't divide by zero"));
-    r.click("⌫");
+    r.click(&pergola::widgets::phosphor::BACKSPACE.to_string());
     r.click("4");
     r.click("=");
     assert_eq!(r.answer(), "0.25");

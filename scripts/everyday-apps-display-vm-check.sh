@@ -243,20 +243,27 @@ def pixels_ok(data):
     if depth != 8 or len(raw) < stride * h:
         return False, f"{w}x{h} depth {depth}: short"
     rows = unfilter(raw, w, h, bpp)
-    seen, teal, n = set(), 0, 0
+    grid = {}
     for y in range(0, h, max(1, h // 64)):
         r = rows[y]
         for x in range(0, w, max(1, w // 64)):
-            px = bytes(r[x * bpp:x * bpp + 3])
-            seen.add(px)
-            n += 1
-            teal += px == WINDOW_TONE
-    share = teal * 100 // max(n, 1)
+            grid[(x, y)] = bytes(r[x * bpp:x * bpp + 3])
+    seen = set(grid.values())
+    # The desktop around a window is the same tone, so measure only inside
+    # the box of everything that isn't it: the window's header and status
+    # bar bound it even when its body is the window tone.
+    drawn = [p for p, px in grid.items() if px != WINDOW_TONE]
+    if not drawn:
+        return False, f"{w}x{h}, nothing but the window tone"
+    x0, x1 = min(p[0] for p in drawn), max(p[0] for p in drawn)
+    y0, y1 = min(p[1] for p in drawn), max(p[1] for p in drawn)
+    inside = [px for (x, y), px in grid.items() if x0 <= x <= x1 and y0 <= y <= y1]
+    share = sum(px == WINDOW_TONE for px in inside) * 100 // max(len(inside), 1)
     # A window is drawn (8 or more colours: a plain empty state has about
     # 12), and its body is a content area, not the window tone: deep teal
     # on light, which is never more than the margins.
     fine = len(seen) >= 8 and share <= TEAL_MAX
-    return fine, f"{w}x{h}, {len(seen)} colours, {share}% window tone"
+    return fine, f"{w}x{h}, {len(seen)} colours, {share}% window tone inside {x1 - x0}x{y1 - y0}"
 
 class SerialReader:
     def __init__(self, proc, logf):
