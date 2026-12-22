@@ -901,8 +901,8 @@ host. Everything in them that decides something is a call into the safe crates.
    registers included, as cached memory; the review (C-H2-5) asked for this before
    the first boot outside an emulator that translates. What follows from it: a table
    the firmware keeps where its map names no memory (some machines put ACPI's tables
-   in reserved memory) is refused with a line, not read; such a machine does not
-   boot until a decision is made for it. Image at `0xffff_ffff_8000_0000`; the
+   in reserved memory) is not read through the direct map; it is read through the
+   window of §5b, as built in §10n. Image at `0xffff_ffff_8000_0000`; the
    linker script makes two segments, code and read-only data, and the kernel has no
    writable data at all. Stack below `0xffff_ffff_4000_0000`.
    **The kernel looks at the loader's tables before it relies on them**
@@ -1722,6 +1722,67 @@ image and not assumed. It is now.
 
   The ordinary image: 5352, 1104, 6456. Measured in the smoke boot: see
   the `TEST the call stack was used` line, compared as before.
+
+### 10n. As built (H3 step (e): the window on the firmware's tables, 2026-12-22)
+
+The design is the paragraph of §5b. As built it is narrower in one place
+and has one rule more.
+
+- **Where.** `paging::WINDOW` is `0xffff_c000_0000_0000`: physical address
+  `a` is read at `WINDOW + a`, for `a` below `MOST_DIRECT`. Nothing else is
+  ever in those 64 entries of the top table.
+- **What is let in** (`columen_kernel::window::Window::open`): a page the
+  firmware's map calls reserved (type 0) and does not also call memory, that
+  is not in `0xfec0_0000..0x1_0000_0000` (`paging::window_takes`: the
+  processor's and the board's fixed registers and the flash, whatever a map
+  says), up to 1024 pages in at most 16 ranges that do not touch. ACPI's two
+  kinds of memory are in the direct map already and never come here, which
+  is the narrowing: the design said "reserved, ACPI or ACPI NVS". A device's
+  registers by the map's word, unusable or persistent memory, a kind not
+  known and a place the map does not name are refused, and nothing is mapped
+  or taken for them.
+- **How it is mapped** (`paging::map_window`): present and never run at
+  every level, not writable at any, not the user's, not global, pages of
+  4 KiB only. Its tables are 8 pages taken from free memory when the first
+  page is let in, zeroed, and written down for the root task as taken.
+- **How it is read** (`ram::Windowed`): the reader tries memory first; what
+  is not memory is read through the window only after every page the read
+  touches was let in. A read half in memory and half not is refused.
+- **How it ends.** When the tables are read, or refused, the boot clears the
+  window's entries of the top table (`paging::drop_window`) and loads the
+  table again; the pages were not global, so the processor keeps nothing.
+  The look at the kernel's half that follows (`check_half`, after the
+  stacks are made) refuses a table with anything left there. The design
+  said "before the root task's first instruction"; it is gone before the
+  kernel has made its first object.
+- **The rule more.** Reserved says little: firmware calls registers so too.
+  After the tables are read, every range of registers they name (the I/O
+  interrupt controllers, each IOMMU, each range of configuration space) is
+  compared with what was let in, and the boot stops if a table lay in one.
+  That is after the read: a register with an effect on being read would
+  have had it. Accepted for a table pointer from the firmware itself, and
+  written in TRUSTED.md.
+- **What the root task gets of the tables** is still what the boot
+  information says (processors, configuration space); frames of the tables
+  themselves are not handed out yet.
+
+Checked by: `paging` (2 tests), `ram` (1), `memory` (1), and five boots on
+the host machine of `kernel/tests/boot.rs`, whose `through_window` walks the
+real tables at every read and fails on a page that is not there or is more
+than readable; 14 planted faults, all found (two only after the tests looked
+at each entry itself and at the window alone). For real: the smoke boot's
+`--smoke-window` loader calls the memory of ACPI's tables reserved and maps
+none of it, and the kernel under QEMU reads 8 pages through the window,
+finds the same processors and runs the first program as before (smoke boot
+69 checks). No machine with such firmware has been tried.
+
+Owed at H4, collected: find the boot processor (C-H3d-13), the serial line
+and the boot state shared between cores (C-H3a-2, C-H3a-3), a context word
+per core and no `&mut` to one kernel from two cores (C-H3c-6, C-H3c-7), the
+measured rate of the time counter, each new core calling `start_core`
+first, the longest lock hold of a call of 32 steps. The boot's frames take
+118 KiB of the loader's 256 KiB, of which half is allowed: the next thing
+of size the boot keeps on that stack needs the limit looked at.
 
 ## 11. How it is checked
 

@@ -15,7 +15,7 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin columen-smoke 62
+gate_begin columen-smoke 69
 
 OVMF_DIR="${OVMF_DIR:-/usr/share/OVMF}"
 command -v qemu-system-x86_64 >/dev/null 2>&1 || gate_abort "qemu-system-x86_64 is not installed"
@@ -156,6 +156,23 @@ else
     bad "the call stack was used to [$used] bytes of 16384"
 fi
 check "the kernel reached its idle loop" 1 "$(has '^columen: idle')"
+
+check "the firmware's tables were in memory and no window was opened" 0 "$(has "pages of the firmware's tables were read")"
+
+# Firmware that keeps its tables where its map names no memory: the
+# same kernel in a loader that calls the memory of ACPI's tables
+# reserved and maps none of it. The kernel reads them through its
+# window, takes the window out again and boots as before.
+WINDOW="$(sh "$ROOT/scripts/columen-image.sh" --smoke-window)" || gate_abort "the images did not build"
+boot "$WINDOW" "$LOG.window"
+check "tables in reserved memory: the run ended through the exit port, booted" 33 "$code"
+check "the loader said what it calls reserved" 1 "$(has "^columen-boot: SMOKE: the memory of ACPI's tables is called reserved")"
+check "the kernel read the tables through the window" 1 \
+    "$(has "^columen: [1-9][0-9]* pages of the firmware's tables were read where its map names no memory")"
+check "it found the processors the machine has there" 1 "$(has "^columen: firmware: $CORES processors, ")"
+check "the tables were looked at again after the window was gone, and nothing stopped" 1 \
+    "$( [ "$(has 'STOP')" = 0 ] && has '^columen: stacks of ' || echo 0)"
+check "the first program ran as before" 1 "$( [ "$(has '^COLUMEN-TEST .* ok$')" -ge 20 ] && has '^columen: idle' || echo 0)"
 
 # A fault of the kernel's stops the machine and says where: an
 # instruction that is none.

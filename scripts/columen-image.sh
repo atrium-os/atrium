@@ -2,7 +2,7 @@
 # Build Columen's images for x86-64: the first program, the kernel,
 # then the UEFI loader with both inside it. Prints the loader's path.
 #
-# Usage: sh scripts/columen-image.sh [--test | --smoke | --smoke-undefined | --smoke-overflow | --smoke-early]
+# Usage: sh scripts/columen-image.sh [--test | --smoke | --smoke-window | --smoke-undefined | --smoke-overflow | --smoke-early]
 #   --test   a build that after the boot makes exceptions on purpose,
 #            says how each went and ends the run through an
 #            emulator's exit port. For a machine with every feature
@@ -11,6 +11,10 @@
 #            runs without the processor features such an emulator
 #            lacks, says so on the serial port, and ends the run
 #            through the emulator's exit port. Never a kernel to run.
+#   --smoke-window
+#            the smoke kernel in a loader that calls the memory of
+#            ACPI's tables reserved, so that the kernel reads the
+#            firmware's tables through its window.
 #   --smoke-undefined, --smoke-overflow, --smoke-early
 #            smoke builds that after the boot make a fault of the
 #            kernel's on purpose: an instruction that is none, a
@@ -34,11 +38,18 @@ for arg in "$@"; do
             LOADER_FEATURES="--features smoke"
             NAME="${arg#--}"
             ;;
+        --smoke-window)
+            # The smoke kernel, in a loader that calls the memory of
+            # ACPI's tables reserved.
+            FEATURES="--features smoke"
+            LOADER_FEATURES="--features smoke-window"
+            NAME="smoke-window"
+            ;;
         --test)
             FEATURES="--features test"
             NAME="test"
             ;;
-        *) echo "usage: sh scripts/columen-image.sh [--test | --smoke | --smoke-undefined | --smoke-overflow | --smoke-early]" >&2; exit 2 ;;
+        *) echo "usage: sh scripts/columen-image.sh [--test | --smoke | --smoke-window | --smoke-undefined | --smoke-overflow | --smoke-early]" >&2; exit 2 ;;
     esac
 done
 

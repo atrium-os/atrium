@@ -38,6 +38,8 @@ pub struct Region {
 /// not ACPI's tables or storage, not device registers, not
 /// persistent memory, not a type this kernel has not heard of.
 pub const CONVENTIONAL: u32 = 7;
+/// The type the firmware gives what it reserves without saying why.
+pub const RESERVED: u32 = 0;
 /// The attribute ordinary memory has: it can be cached write-back.
 pub const WRITE_BACK: u64 = 0x8;
 /// An attribute it must not have: memory the firmware sets aside for
@@ -55,6 +57,16 @@ impl Region {
     #[must_use]
     pub const fn ram(&self) -> bool {
         matches!(self.kind, 1..=7 | 9 | 10)
+    }
+
+    /// Whether the firmware calls this reserved and says no more: not
+    /// memory to use, and not a device's registers by its word. Some
+    /// firmware keeps its tables there; the kernel reads them through
+    /// a window of its own ([`crate::paging::map_window`]) and maps
+    /// nothing else of it.
+    #[must_use]
+    pub const fn reserved(&self) -> bool {
+        self.kind == RESERVED
     }
 
     /// Whether the firmware calls this memory ordinary and unused.
@@ -136,8 +148,22 @@ impl Free {
     /// [`Error::BadRegion`] for memory that does not begin and end at
     /// a page or whose end cannot be said, [`Error::TooMany`].
     pub fn mapped(map: impl Iterator<Item = Region>) -> Result<Free, Error> {
+        Free::of(map, Region::ram)
+    }
+
+    /// Every range the firmware calls reserved ([`Region::reserved`]),
+    /// in the same way: where a table of the firmware's may be read
+    /// through the window, and nothing else.
+    ///
+    /// # Errors
+    /// As [`Free::mapped`].
+    pub fn reserved(map: impl Iterator<Item = Region>) -> Result<Free, Error> {
+        Free::of(map, Region::reserved)
+    }
+
+    fn of(map: impl Iterator<Item = Region>, which: fn(&Region) -> bool) -> Result<Free, Error> {
         let mut all = Free::none();
-        for r in map.filter(|r| r.ram() && r.bytes != 0) {
+        for r in map.filter(|r| which(r) && r.bytes != 0) {
             let end = r.base.checked_add(r.bytes).ok_or(Error::BadRegion)?;
             if up(r.base) != Some(r.base) || up(end) != Some(end) || end > limit() {
                 return Err(Error::BadRegion);
@@ -732,6 +758,29 @@ mod tests {
             took > 1000 && refused > 1000 && split > 100,
             "{took} {refused} {split}"
         );
+    }
+
+    /// Reserved is the one kind the firmware gives no reason for:
+    /// not memory of any use, not a device's registers, not a kind
+    /// this code has not heard of.
+    #[test]
+    fn what_is_reserved_is_that_kind_alone() {
+        let map: Vec<Region> = (0..16u32)
+            .map(|kind| Region {
+                base: u64::from(kind) * 0x10_0000,
+                bytes: 0x1000,
+                kind,
+                attributes: WRITE_BACK,
+            })
+            .collect();
+        let r = Free::reserved(map.iter().copied()).unwrap();
+        assert_eq!(r.ranges().collect::<Vec<_>>(), [(0, 0x1000)]);
+        let m = Free::mapped(map.iter().copied()).unwrap();
+        assert!(!m.holds(0, 0x1000));
+        for (kind, region) in map.iter().enumerate() {
+            assert_eq!(region.reserved(), kind == 0);
+            assert!(!(region.reserved() && region.ram()));
+        }
     }
 
     #[test]

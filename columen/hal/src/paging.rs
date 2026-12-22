@@ -35,6 +35,13 @@ pub const STACK_TOP: u64 = 0xffff_ffff_4000_0000;
 /// The most memory the direct map covers: 512 GiB for each of 64
 /// entries of the top table.
 pub const MOST_DIRECT: u64 = 64 << 39;
+/// Where the firmware's tables are read while the kernel boots, if
+/// the firmware keeps them where its map names no memory: physical
+/// address `a` at `WINDOW + a`, a page at a time, read-only
+/// ([`map_window`]). Nothing is there once the boot has read them.
+pub const WINDOW: u64 = 0xffff_c000_0000_0000;
+/// Physical memory that is never read through the window.
+pub const WINDOW_NEVER: (u64, u64) = (0xfec0_0000, 0x1_0000_0000);
 
 /// Where the kernel maps what it makes itself after the loader: the
 /// stacks of each core with unmapped pages between them, and the
@@ -140,6 +147,18 @@ fn entry_at(table: u64, index: u64) -> Option<u64> {
 
 /// The table an entry of `table` leads to, made if it is not there.
 fn below(p: &mut impl Pages, table: u64, at: u64, virt: u64) -> Result<u64, Error> {
+    // A table entry allows everything; the page's own entry decides.
+    below_with(p, table, at, virt, bit::WRITE)
+}
+
+/// The same, with `rights` on an entry that is made.
+fn below_with(
+    p: &mut impl Pages,
+    table: u64,
+    at: u64,
+    virt: u64,
+    rights: u64,
+) -> Result<u64, Error> {
     let place = entry_at(table, at).ok_or(Error::NoMemory)?;
     let entry = p.load(place).ok_or(Error::NoMemory)?;
     if entry & bit::PRESENT != 0 {
@@ -149,8 +168,7 @@ fn below(p: &mut impl Pages, table: u64, at: u64, virt: u64) -> Result<u64, Erro
         return Ok(entry & bit::ADDRESS);
     }
     let new = p.page().ok_or(Error::NoMemory)?;
-    // A table entry allows everything; the page's own entry decides.
-    p.store(place, new | bit::PRESENT | bit::WRITE)
+    p.store(place, new | bit::PRESENT | rights)
         .ok_or(Error::NoMemory)?;
     Ok(new)
 }
@@ -421,6 +439,71 @@ pub fn drop_low(p: &mut impl Pages, root: u64) -> Result<(), Error> {
     Ok(())
 }
 
+/// Whether a page of physical memory may be read through the window:
+/// a whole page below [`MOST_DIRECT`], and not in the last 20 MiB
+/// below 4 GiB, where the processor's and the board's own registers
+/// and the firmware's flash are on every machine of this kind,
+/// whatever a memory map calls them.
+#[must_use]
+pub const fn window_takes(phys: u64) -> bool {
+    phys.is_multiple_of(PAGE)
+        && phys < MOST_DIRECT
+        && !(phys >= WINDOW_NEVER.0 && phys < WINDOW_NEVER.1)
+}
+
+/// Map one page of physical memory into the window, to be read and
+/// nothing else: never written, never run, not the user's, and not
+/// global, so that loading the top table again after
+/// [`drop_window`] leaves no trace of it in the processor. Every
+/// table above it allows no more. Mapping the same page again does
+/// nothing.
+///
+/// The caller decides what may be read so: this maps what it is
+/// given, if [`window_takes`] it.
+///
+/// # Errors
+/// [`Error::BadAddress`]; [`Error::Taken`] if the place leads
+/// elsewhere; [`Error::NoMemory`].
+pub fn map_window(p: &mut impl Pages, root: u64, phys: u64) -> Result<(), Error> {
+    if !window_takes(phys) {
+        return Err(Error::BadAddress(phys));
+    }
+    let virt = WINDOW.checked_add(phys).ok_or(Error::BadAddress(phys))?;
+    let mut table = root;
+    for level in [4, 3, 2] {
+        table = below_with(p, table, index(virt, level), virt, bit::NO_EXECUTE)?;
+    }
+    let place = entry_at(table, index(virt, 1)).ok_or(Error::NoMemory)?;
+    let made = phys | bit::PRESENT | bit::NO_EXECUTE;
+    let there = p.load(place).ok_or(Error::NoMemory)?;
+    if there & bit::PRESENT != 0 {
+        return if there == made {
+            Ok(())
+        } else {
+            Err(Error::Taken(virt))
+        };
+    }
+    p.store(place, made).ok_or(Error::NoMemory)
+}
+
+/// Take the window out of a top table: every entry of the top table
+/// that leads into it. The caller loads the table again afterwards,
+/// and from then on nothing is mapped there; the tables that were
+/// below stay the caller's pages, reached by nothing.
+///
+/// # Errors
+/// [`Error::NoMemory`] if the table cannot be reached.
+pub fn drop_window(p: &mut impl Pages, root: u64) -> Result<(), Error> {
+    let first = index(WINDOW, 4);
+    for i in first..first.saturating_add(MOST_DIRECT >> 39) {
+        let place = entry_at(root, i).ok_or(Error::NoMemory)?;
+        if p.load(place).ok_or(Error::NoMemory)? != 0 {
+            p.store(place, 0).ok_or(Error::NoMemory)?;
+        }
+    }
+    Ok(())
+}
+
 /// The most tables [`check_half`] looks into before it gives up: far
 /// more than a direct map of [`MOST_DIRECT`] in 1 GiB pages and an
 /// image need, and a bound on tables that point in a circle.
@@ -653,6 +736,106 @@ mod tests {
             *self.words.get_mut(&at)? = word;
             Some(())
         }
+    }
+
+    /// A page in the window can be read and nothing else, the look at
+    /// the kernel's half refuses a table that still has one, and
+    /// after the window is dropped nothing leads there.
+    #[test]
+    fn a_page_in_the_window_is_read_only_and_gone_when_the_window_is_dropped() {
+        let mut a = Arena::new(16);
+        let root = new_root(&mut a).unwrap();
+        map_direct(&mut a, root, 0, HUGE).unwrap();
+        let ram = |base: u64, bytes: u64| base + bytes <= HUGE;
+        let before = check_half(&a, root, ram).unwrap();
+        // Two that touch, one far off, and one under another entry of
+        // the top table.
+        let pages = [0x8000_0000u64, 0x8000_1000, 0x7_4000_0000, 0x90_0000_0000];
+        let was = a.words.clone();
+        for page in pages {
+            map_window(&mut a, root, page).unwrap();
+            // Again does nothing, and takes no page.
+            let left = a.left;
+            map_window(&mut a, root, page).unwrap();
+            assert_eq!(a.left, left);
+            let found = walk(&a, root, WINDOW + page + 0x123).unwrap();
+            assert_eq!(found.phys, page + 0x123);
+            assert_eq!(
+                (
+                    found.write,
+                    found.run,
+                    found.user,
+                    found.global,
+                    found.bytes
+                ),
+                (false, false, false, false, PAGE)
+            );
+        }
+        // Every entry made for it, at every level, says so itself:
+        // none leans on the entry above it.
+        let made: std::vec::Vec<u64> = a
+            .words
+            .iter()
+            .filter(|(at, word)| was.get(at).copied().unwrap_or(0) != **word)
+            .map(|(_, word)| *word)
+            .collect();
+        assert_eq!(made.len(), 4 + 1 + 3 + 4);
+        for entry in made {
+            assert_eq!(
+                entry & (bit::PRESENT | bit::WRITE | bit::USER | bit::GLOBAL | bit::LARGE),
+                bit::PRESENT,
+                "{entry:x}"
+            );
+            assert_ne!(entry & bit::NO_EXECUTE, 0, "{entry:x}");
+        }
+        // The pages beside them are not there.
+        assert!(walk(&a, root, WINDOW + 0x8000_2000).is_none());
+        assert!(walk(&a, root, WINDOW + 0x7fff_f000).is_none());
+        // A table with a window in it is not the kernel's half as it
+        // must be: the boot cannot go on with one open.
+        assert_eq!(
+            check_half(&a, root, ram),
+            Err(Error::Wrong(WINDOW + pages[0]))
+        );
+        drop_window(&mut a, root).unwrap();
+        for page in pages {
+            assert!(walk(&a, root, WINDOW + page).is_none());
+        }
+        assert_eq!(check_half(&a, root, ram), Ok(before));
+    }
+
+    /// What is never read through the window, whatever a map says.
+    #[test]
+    fn the_window_takes_no_fixed_registers_and_nothing_beyond_it() {
+        let mut a = Arena::new(8);
+        let root = new_root(&mut a).unwrap();
+        for bad in [
+            0xfec0_0000u64,
+            0xfee0_0000,
+            0xfed9_0000,
+            0xffff_f000,
+            0x8000_0800,
+            MOST_DIRECT,
+            !0xfff,
+        ] {
+            assert!(!window_takes(bad), "{bad:x}");
+            let left = a.left;
+            assert_eq!(map_window(&mut a, root, bad), Err(Error::BadAddress(bad)));
+            assert_eq!(a.left, left, "a refused page took a table");
+        }
+        for good in [0u64, 0xfebf_f000, 0x1_0000_0000, MOST_DIRECT - PAGE] {
+            assert!(window_takes(good), "{good:x}");
+        }
+        assert!((256..512).all(|i| a.load(root + i * 8) == Some(0)));
+        // Without a page for a table, nothing is left half made that
+        // a later walk would follow.
+        let mut none = Arena::new(2);
+        let root = new_root(&mut none).unwrap();
+        assert_eq!(
+            map_window(&mut none, root, 0x8000_0000),
+            Err(Error::NoMemory)
+        );
+        assert!(walk(&none, root, WINDOW + 0x8000_0000).is_none());
     }
 
     #[test]

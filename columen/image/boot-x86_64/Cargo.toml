@@ -17,6 +17,11 @@ bench = false
 # columen_hal::features::SMOKE_WAIVED. Goes with the kernel image's
 # feature of the same name.
 smoke = []
+# A smoke loader that calls the memory of ACPI's tables reserved, in
+# the map it hands over and in the tables it builds: the kernel then
+# reads the firmware's tables through its window, as on a machine
+# whose firmware keeps them so. It says what it does.
+smoke-window = ["smoke"]
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

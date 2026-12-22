@@ -153,11 +153,19 @@ fn say(firmware: &Firmware, text: core::fmt::Arguments<'_>) {
 /// One descriptor of a firmware memory map in this loader's pages.
 fn described(map: u64, step: u64, n: u64) -> Option<Region> {
     let at = map.checked_add(n.checked_mul(step)?)?;
+    // The kind is the descriptor's first 32 bits.
+    let kind = u32::try_from(get(at)? & 0xffff_ffff).ok()?;
+    // What holds ACPI's tables (kinds 9 and 10), called reserved.
+    #[cfg(feature = "smoke-window")]
+    let kind = if matches!(kind, 9 | 10) {
+        columen_hal::memory::RESERVED
+    } else {
+        kind
+    };
     Some(Region {
         base: get(at.checked_add(8)?)?,
         bytes: get(at.checked_add(24)?)?.saturating_mul(4096),
-        // The kind is the descriptor's first 32 bits.
-        kind: u32::try_from(get(at)? & 0xffff_ffff).ok()?,
+        kind,
         attributes: get(at.checked_add(32)?)?,
     })
 }
@@ -177,6 +185,11 @@ struct Ready {
 }
 
 fn prepare(firmware: &Firmware) -> Result<Ready, &'static str> {
+    #[cfg(feature = "smoke-window")]
+    say(
+        firmware,
+        format_args!("columen-boot: SMOKE: the memory of ACPI's tables is called reserved"),
+    );
     let missing = features::missing(|leaf, subleaf| {
         let r = core::arch::x86_64::__cpuid_count(leaf, subleaf);
         [r.eax, r.ebx, r.ecx, r.edx]

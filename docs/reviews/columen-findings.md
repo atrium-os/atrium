@@ -3235,6 +3235,21 @@ Review of 2de36fe (no High). Asked for and built:
   of 16384 from a program, 1024 of 8192 on each of the four stacks of a
   core's own, 6392 with a fault of the kernel's own inside. As built: design
   §10m. Left assumed: the boot's formatting, on the loader's stack.
+- **Step H3 (e), built: the window on the firmware's tables** (design §5b,
+  as built §10n). Closes what C-H2-5 left open: firmware that keeps ACPI's
+  tables in reserved memory boots. Mine, found while building:
+  **C-H3e-1 (Medium, accepted with a check after the fact):** a firmware
+  map calls registers reserved as readily as it calls tables so, so "the
+  map says reserved" does not keep a table pointer out of a device's
+  registers. The fixed registers below 4 GiB are never let in; everything
+  the tables name as registers is compared afterwards and stops the boot;
+  a read with an effect would still have happened. **C-H3e-2 (Low,
+  fixed):** the first tests passed with the leaf entry writable or
+  runnable, since the tables above it took the right away; the test now
+  looks at every entry made. **C-H3e-3 (Low, open):** the window is run
+  for real only under QEMU with a loader that relabels memory; no machine
+  with such firmware has been tried. **C-H3e-4 (Low, open):** the boot's
+  frames are 118 KiB of the 128 KiB allowed on the loader's stack.
 - A fault of the first program stops the machine until faults are messages:
   accepted, the root task is in the critical set.
 

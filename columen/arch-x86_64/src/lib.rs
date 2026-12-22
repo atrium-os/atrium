@@ -17,7 +17,7 @@
 #![cfg(target_arch = "x86_64")]
 
 use columen_hal::features::control::Registers;
-use columen_hal::paging::DIRECT;
+use columen_hal::paging::{DIRECT, MOST_DIRECT, WINDOW};
 use columen_hal::ram::Words;
 use columen_hal::uart::Ports;
 use core::arch::asm;
@@ -74,6 +74,32 @@ impl Core {
     #[must_use]
     pub const fn io(&self) -> Io {
         Io(())
+    }
+
+    /// The word at a physical address read through the window the
+    /// firmware's tables are read in while the kernel boots
+    /// (`columen_hal::paging::WINDOW`). All ones for an address that
+    /// is no multiple of 8 or beyond the window. The caller has
+    /// mapped the page there; where nothing is mapped the processor
+    /// faults and the kernel stops.
+    #[must_use]
+    pub fn through_window(&self, at: u64) -> u64 {
+        let place = at
+            .checked_add(8)
+            .filter(|end| at.is_multiple_of(8) && *end <= MOST_DIRECT)
+            .and_then(|_| WINDOW.checked_add(at))
+            .and_then(|address| usize::try_from(address).ok());
+        let Some(place) = place else {
+            return u64::MAX;
+        };
+        let place: *const u64 = core::ptr::with_exposed_provenance(place);
+        // SAFETY: `place` is aligned and inside the window, a part of
+        // the kernel's half of the address space that holds no Rust
+        // object and nothing but read-only pages of the firmware's
+        // tables, mapped by the boot for this read. A volatile read:
+        // an address with nothing mapped is a fault the kernel stops
+        // at, not a value.
+        unsafe { place.read_volatile() }
     }
 
     /// Physical memory.

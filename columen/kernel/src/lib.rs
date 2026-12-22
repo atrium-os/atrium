@@ -22,7 +22,7 @@ use columen_hal::features::{self, control};
 use columen_hal::handover::{self, Handover};
 use columen_hal::memory::{self, Block, Free, PAGE};
 use columen_hal::paging;
-use columen_hal::ram::{Firmware, Ram, Words};
+use columen_hal::ram::{Firmware, Ram, Windowed, Words};
 use columen_hal::syscall;
 use core::fmt::Write;
 
@@ -30,6 +30,7 @@ pub mod call;
 pub mod first;
 pub mod own;
 pub mod trap;
+pub mod window;
 
 /// What the kernel needs of the machine it runs on, beyond memory.
 pub trait Platform: Extended {
@@ -39,6 +40,10 @@ pub trait Platform: Extended {
     fn words(&self) -> Self::Words;
     /// How many bytes of physical memory can be reached.
     fn direct(&self) -> u64;
+    /// The word at a physical address, a multiple of 8, read through
+    /// the window ([`paging::WINDOW`]). The boot asks only for words
+    /// of pages it has mapped there.
+    fn through_window(&self, at: u64) -> u64;
     /// What the processor says of itself.
     fn cpuid(&self, leaf: u32, subleaf: u32) -> [u32; 4];
     /// A random number from the processor's generator (`RDRAND`), if
@@ -411,21 +416,44 @@ pub fn boot<P: Platform>(
         }
     };
 
-    // 5. The firmware's tables.
+    // 5. The firmware's tables. Where the firmware keeps one outside
+    // what its map calls memory, its pages are let into a window to
+    // be read, and the window is gone again before anything is made
+    // of what was read.
     let stop_firmware = |e| Stopped::Firmware(e);
+    let reserved = Free::reserved(h.regions(&firmware)).unwrap_or(Free::none());
+    let mut window = window::Window::new(words.clone(), &mapped, reserved, h.root_table);
     let found = (|| {
-        let root = Root::find(&firmware, h.acpi_root)?;
-        let processors = Processors::read(&firmware, &root.needed(&firmware, b"APIC")?)?;
-        let config = match root.table(&firmware, b"MCFG")? {
-            Some(t) => Some(ConfigSpaces::read(&firmware, &t)?),
+        let firmware = Windowed::new(
+            firmware.clone(),
+            |page| window.open(&mut free, page),
+            |at| p.through_window(at),
+        );
+        let firmware = &firmware;
+        let root = Root::find(firmware, h.acpi_root)?;
+        let processors = Processors::read(firmware, &root.needed(firmware, b"APIC")?)?;
+        let config = match root.table(firmware, b"MCFG")? {
+            Some(t) => Some(ConfigSpaces::read(firmware, &t)?),
             None => None,
         };
-        let iommus = match root.table(&firmware, b"IVRS")? {
-            Some(t) => Some(Iommus::read(&firmware, &t)?),
+        let iommus = match root.table(firmware, b"IVRS")? {
+            Some(t) => Some(Iommus::read(firmware, &t)?),
             None => None,
         };
         Ok((processors, config, iommus))
     })();
+    // Read or refused, nothing stays mapped there.
+    if window.tables().is_some() {
+        if !window.close() {
+            say!("columen: STOP the window on the firmware's tables could not be taken out");
+            return Err(Stopped::Tables);
+        }
+        p.reload_root();
+        say!(
+            "columen: {} pages of the firmware's tables were read where its map names no memory",
+            window.pages()
+        );
+    }
     let (processors, config, iommus) = found.map_err(|e| {
         say!("columen: STOP firmware tables refused: {e:?}");
         stop_firmware(e)
@@ -471,9 +499,23 @@ pub fn boot<P: Platform>(
     }
     let owned = owned.get(..owned_count).ok_or(Stopped::NoMemory)?;
     for o in owned {
+        // What was read as a table through the window was no
+        // register of a device the tables themselves name.
+        if window.touches(o.base.raw(), o.bytes) {
+            say!(
+                "columen: STOP a table of the firmware's lies in the registers at {:#x}",
+                o.base.raw()
+            );
+            return Err(Stopped::Firmware(acpi::Error::NotMemory(o.base.raw())));
+        }
         free.keep_out(o.base.raw(), o.bytes).map_err(stop_map)?;
     }
-    let free_bytes = free.bytes();
+    // The window's own pages were free too, and are taken.
+    let free_bytes = free.bytes().saturating_add(
+        window
+            .tables()
+            .map_or(0, |_| window::TABLES.saturating_mul(PAGE)),
+    );
     say!(
         "columen: firmware: {cores} processors, {} iommus, {} config spaces, {} MiB free",
         iommus.map_or(0, |i| i.units().len()),
@@ -534,6 +576,9 @@ pub fn boot<P: Platform>(
     note(room.first_state, 1, Why::Processor);
     if let Some(spare) = room.spare {
         note(spare, own::SPARE_PAGES, Why::Test);
+    }
+    if let Some(tables) = window.tables() {
+        note(tables, window::TABLES, Why::Tables);
     }
     let Some(made) = own::make(p, &mapped, h.root_table, core_count_64, room) else {
         say!("columen: STOP the kernel's stacks and tables could not be made");

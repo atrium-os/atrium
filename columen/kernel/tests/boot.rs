@@ -76,6 +76,8 @@ impl Memory {
 struct Machine {
     memory: Memory,
     direct: u64,
+    /// Words read through the window on the firmware's tables.
+    window_reads: Cell<u32>,
     lacks: Option<(u32, usize, u32)>,
     cr0: u64,
     cr4: u64,
@@ -194,6 +196,20 @@ impl Platform for Machine {
     }
     fn direct(&self) -> u64 {
         self.direct
+    }
+    /// As the processor reads there: through the tables as they are
+    /// now, and only what is mapped to be read and nothing else.
+    fn through_window(&self, at: u64) -> u64 {
+        let tables = Loader {
+            memory: self.memory.clone(),
+            next: 0,
+        };
+        let found = paging::walk(&tables, ROOT_TABLE, paging::WINDOW + at)
+            .unwrap_or_else(|| panic!("{at:#x} read through the window, and nothing is there"));
+        assert_eq!(found.phys, at);
+        assert!(!found.write && !found.run && !found.user && !found.global);
+        self.window_reads.set(self.window_reads.get() + 1);
+        self.memory.load(at)
     }
     fn cpuid(&self, leaf: u32, subleaf: u32) -> [u32; 4] {
         let mut r = match leaf {
@@ -319,6 +335,11 @@ fn firmware(memory: &Memory, processors: u8, madt: bool) {
 }
 
 fn firmware_with(memory: &Memory, processors: u8, madt: bool, others: &[Vec<u8>]) {
+    firmware_at(memory, ACPI, processors, madt, others);
+}
+
+/// The same tables from `base` on.
+fn firmware_at(memory: &Memory, base: u64, processors: u8, madt: bool, others: &[Vec<u8>]) {
     let mut body = (LOCAL_APIC as u32).to_le_bytes().to_vec();
     body.extend_from_slice(&1u32.to_le_bytes());
     for id in 0..processors {
@@ -328,14 +349,14 @@ fn firmware_with(memory: &Memory, processors: u8, madt: bool, others: &[Vec<u8>]
     body.extend_from_slice(&(IO_APIC as u32).to_le_bytes());
     body.extend_from_slice(&0u32.to_le_bytes());
     let apic = table(b"APIC", &body);
-    let (xsdt_at, apic_at) = (ACPI + 0x40, ACPI + 0x100);
+    let (xsdt_at, apic_at) = (base + 0x40, base + 0x100);
     let mut entries: Vec<u8> = if madt {
         apic_at.to_le_bytes().to_vec()
     } else {
         Vec::new()
     };
     for (n, other) in others.iter().enumerate() {
-        let at = ACPI + 0x1000 * (n as u64 + 1);
+        let at = base + 0x1000 * (n as u64 + 1);
         entries.extend_from_slice(&at.to_le_bytes());
         memory.put(at, other);
     }
@@ -347,7 +368,7 @@ fn firmware_with(memory: &Memory, processors: u8, madt: bool, others: &[Vec<u8>]
     root[24..32].copy_from_slice(&xsdt_at.to_le_bytes());
     root[8] = 0u8.wrapping_sub(sum(&root[..20]));
     root[32] = 0u8.wrapping_sub(sum(&root[..36]));
-    memory.put(ACPI, &root);
+    memory.put(base, &root);
     memory.put(xsdt_at, &xsdt);
     memory.put(apic_at, &apic);
 }
@@ -426,11 +447,16 @@ fn own_region_entry(memory: &Memory) -> u64 {
 }
 
 fn machine(map: &[Region], processors: u8) -> Machine {
+    machine_with_tables_at(map, processors, ACPI)
+}
+
+/// A machine whose firmware keeps its tables from `acpi` on.
+fn machine_with_tables_at(map: &[Region], processors: u8, acpi: u64) -> Machine {
     let memory = Memory::default();
     let h = Handover {
         map: MAP,
         entries: map.len() as u64,
-        acpi_root: ACPI,
+        acpi_root: acpi,
         root_table: ROOT_TABLE,
         direct: DIRECT,
         kernel_seed: [11, 12, 13, 14],
@@ -444,10 +470,11 @@ fn machine(map: &[Region], processors: u8) -> Machine {
         memory.put_words(MAP + n as u64 * 32, &entry_words(r));
     }
     tables(&memory, map);
-    firmware(&memory, processors, true);
+    firmware_at(&memory, acpi, processors, true, &[]);
     Machine {
         memory,
         direct: DIRECT,
+        window_reads: Cell::new(0),
         lacks: None,
         cr0: 0x8001_0033,
         cr4: 1 << 5,
@@ -765,6 +792,277 @@ fn a_number_the_processor_repeats_is_drawn_again() {
     }
 }
 
+/// Where the firmware of the tests below keeps its tables when it
+/// keeps them outside what its map calls memory.
+const ELSEWHERE: u64 = 0x2000_0000;
+
+/// The entries of the top table that lead into the window.
+fn window_entries(memory: &Memory) -> Vec<u64> {
+    let first = paging::WINDOW >> 39 & 0x1ff;
+    (first..first + 64)
+        .map(|i| memory.load(ROOT_TABLE + i * 8))
+        .collect()
+}
+
+/// Firmware that keeps its tables in memory its map calls reserved:
+/// they are read through the window, a page at a time and read-only
+/// (the machine's `through_window` looks at each read), and when the
+/// boot is done nothing leads there, the processor was told so, the
+/// pages of the window's tables are written down as taken, and the
+/// tables' own pages were never written and are in no block.
+#[test]
+fn tables_the_firmware_keeps_in_reserved_memory_are_read_through_a_window_that_is_gone_after() {
+    let mut map = usual_map();
+    map.push(region(ELSEWHERE, 0x1_0000, 0));
+    let mut m = machine_with_tables_at(&map, 3, ELSEWHERE);
+    // Nothing of them is where tables usually are.
+    assert_eq!(m.memory.load(ACPI), 0);
+    let upper = upper_half(&m.memory);
+    let (booted, log) = run(&mut m);
+    let b = booted.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
+    assert!(!log.contains("STOP"), "{log}");
+    assert_eq!(b.facts.processors, 3);
+    assert!(m.window_reads.get() > 36 / 8);
+    // One page: the root pointer, the root table and the one table.
+    assert!(
+        log.contains(
+            "columen: 1 pages of the firmware's tables were read where its map names no memory"
+        ),
+        "{log}"
+    );
+    assert!(window_entries(&m.memory).iter().all(|e| *e == 0));
+    assert_eq!(upper_half(&m.memory), upper);
+    let tables = Loader {
+        memory: m.memory.clone(),
+        next: 0,
+    };
+    assert!(paging::walk(&tables, ROOT_TABLE, paging::WINDOW + ELSEWHERE).is_none());
+    // Told twice: when the loader's addresses went, and when the
+    // window did, after the store that took it out.
+    assert_eq!(m.reloads, 2);
+    let stores = m.memory.stores.borrow();
+    let first = ROOT_TABLE + (paging::WINDOW >> 39 & 0x1ff) * 8;
+    let dropped = stores.iter().rposition(|s| *s == first).unwrap();
+    assert!(dropped < m.stores_at_reload);
+    assert!(!stores
+        .iter()
+        .any(|s| (ELSEWHERE..ELSEWHERE + 0x1_0000).contains(s)));
+    drop(stores);
+    // The window's tables are the kernel's for good, and said so.
+    let taken = &b.told.taken[..b.told.taken_count];
+    let window = taken
+        .iter()
+        .filter(|t| t.why == columen_abi::boot::Why::Tables.raw())
+        .find(|t| t.bytes == columen_kernel::window::TABLES * 0x1000)
+        .unwrap_or_else(|| panic!("{taken:?}"));
+    let f = b.facts;
+    assert_eq!(f.free, free_of(&map).bytes());
+    assert_eq!(f.free, f.taken + f.handed + f.lost);
+    for block in &b.told.memory[..b.told.memory_count] {
+        let (base, end) = (block.base, block.base + (1u64 << block.bits));
+        assert!(end <= window.base || base >= window.base + window.bytes);
+        assert!(end <= ELSEWHERE || base >= ELSEWHERE + 0x1_0000);
+    }
+}
+
+/// A table is read through the window only where the map says
+/// reserved. Where it names a device's registers, a kind this kernel
+/// has not heard of, nothing at all, or reserved memory among the
+/// processor's and the board's fixed registers, the boot stops, no
+/// word is read there and no table is made for it.
+#[test]
+fn a_table_among_a_devices_registers_is_refused_and_nothing_is_mapped() {
+    for (what, at, kind) in [
+        ("a device's registers", ELSEWHERE, Some(11u32)),
+        ("registers by port", ELSEWHERE, Some(12)),
+        ("unusable memory", ELSEWHERE, Some(8)),
+        ("persistent memory", ELSEWHERE, Some(14)),
+        ("a kind unheard of", ELSEWHERE, Some(0x7000_0001)),
+        ("nothing in the map", ELSEWHERE, None),
+        ("reserved among the fixed registers", 0xfed0_0000, Some(0)),
+    ] {
+        let mut map = usual_map();
+        // The usual map calls the fixed registers ordinary memory.
+        map.retain(|r| r.base != 0xfeb0_0000);
+        if let Some(kind) = kind {
+            map.push(region(at, 0x1_0000, kind));
+        }
+        let mut m = machine_with_tables_at(&map, 2, at);
+        let upper = upper_half(&m.memory);
+        let made = m.memory.stores.borrow().len();
+        let (booted, log) = run(&mut m);
+        assert!(
+            matches!(
+                booted,
+                Err(Stopped::Firmware(columen_hal::acpi::Error::NotMemory(a))) if a == at
+            ),
+            "{what}: {log}"
+        );
+        assert!(
+            log.contains("STOP firmware tables refused"),
+            "{what}: {log}"
+        );
+        assert_eq!(m.window_reads.get(), 0, "{what}");
+        assert_eq!(upper_half(&m.memory), upper, "{what}");
+        // Only the loader's addresses were taken out; no page was
+        // zeroed for a table and none taken for one.
+        assert_eq!(m.memory.stores.borrow().len(), made + 256, "{what}");
+        assert_eq!(m.reloads, 1, "{what}");
+    }
+}
+
+/// Reserved says too little: firmware calls a device's registers so
+/// as well. If what was read as a table lies in registers the tables
+/// themselves name, here a range of PCI configuration space, the boot
+/// stops, with the window gone.
+#[test]
+fn a_table_that_lies_in_registers_the_tables_name_stops_the_boot() {
+    let mut map = usual_map();
+    map.push(region(ELSEWHERE, 0x10_0000, 0));
+    let mut m = machine_with_tables_at(&map, 2, ELSEWHERE);
+    // Configuration space for bus 0 of segment 0: the megabyte the
+    // tables are in.
+    let mut mcfg = vec![0u8; 8];
+    mcfg.extend_from_slice(&ELSEWHERE.to_le_bytes());
+    mcfg.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
+    firmware_at(&m.memory, ELSEWHERE, 2, true, &[table(b"MCFG", &mcfg)]);
+    let (booted, log) = run(&mut m);
+    assert_eq!(
+        booted.err(),
+        Some(Stopped::Firmware(columen_hal::acpi::Error::NotMemory(
+            ELSEWHERE
+        ))),
+        "{log}"
+    );
+    assert!(
+        log.contains("STOP a table of the firmware's lies in the registers at 0x20000000"),
+        "{log}"
+    );
+    assert!(m.window_reads.get() > 0);
+    assert!(window_entries(&m.memory).iter().all(|e| *e == 0));
+    assert_eq!(m.reloads, 2);
+
+    // The same tables with configuration space elsewhere boot.
+    let mut m = machine_with_tables_at(&map, 2, ELSEWHERE);
+    let mut mcfg = vec![0u8; 8];
+    mcfg.extend_from_slice(&0xe000_0000u64.to_le_bytes());
+    mcfg.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
+    firmware_at(&m.memory, ELSEWHERE, 2, true, &[table(b"MCFG", &mcfg)]);
+    let (booted, log) = run(&mut m);
+    assert!(booted.is_ok(), "{log}");
+    assert!(
+        log.contains("columen: 2 pages of the firmware's tables"),
+        "{log}"
+    );
+}
+
+/// The window has room for so much and no more: tables in more
+/// pieces of reserved memory than it keeps note of are refused, and
+/// what was mapped until then is gone.
+#[test]
+fn the_window_keeps_note_of_all_it_lets_in_or_lets_no_more_in() {
+    let pieces = columen_kernel::window::MOST_RANGES as u64 + 1;
+    let mut map = usual_map();
+    map.push(region(ELSEWHERE, 0x100_0000, 0));
+    let tables: Vec<Vec<u8>> = (0..pieces).map(|_| table(b"OEMX", &[0; 8])).collect();
+    // Every other page, so that no two touch.
+    let place = |n: u64| ELSEWHERE + 0x2000 * (n + 1);
+    let run_with = |count: u64| {
+        let mut m = machine_with_tables_at(&map, 2, ELSEWHERE);
+        // The root table names the processors' table and `count`
+        // others, each on a page of its own.
+        let mut entries = (ELSEWHERE + 0x100).to_le_bytes().to_vec();
+        for n in 0..count {
+            entries.extend_from_slice(&place(n).to_le_bytes());
+            m.memory.put(place(n), &tables[n as usize]);
+        }
+        m.memory.put(ELSEWHERE + 0x40, &table(b"XSDT", &entries));
+        let (booted, log) = run(&mut m);
+        (booted.map(|_| ()), log, m)
+    };
+    // One range for the first page, one for each other table.
+    let (booted, log, m) = run_with(pieces - 2);
+    assert!(booted.is_ok(), "{log}");
+    assert!(
+        log.contains(&format!(
+            "columen: {} pages of the firmware's tables",
+            pieces - 1
+        )),
+        "{log}"
+    );
+    assert!(window_entries(&m.memory).iter().all(|e| *e == 0));
+    let (booted, log, m) = run_with(pieces - 1);
+    assert!(
+        matches!(
+            booted,
+            Err(Stopped::Firmware(columen_hal::acpi::Error::NotMemory(_)))
+        ),
+        "{log}"
+    );
+    assert!(window_entries(&m.memory).iter().all(|e| *e == 0));
+    assert_eq!(m.reloads, 2);
+}
+
+/// The window by itself: it lets in what the map calls reserved and
+/// nothing the map also calls memory, takes its own pages from free
+/// memory once, and has an end.
+#[test]
+fn the_window_lets_in_reserved_pages_that_are_no_memory_up_to_its_bound() {
+    use columen_kernel::window::{Window, MOST_PAGES, TABLES};
+    let ram = region(0x10_0000, 0x100_0000, CONVENTIONAL);
+    // The firmware says reserved of 8 MiB, the first page of which
+    // it also calls memory.
+    let also = region(ELSEWHERE, 0x1000, 9);
+    let map = [ram, also, region(ELSEWHERE, 0x80_0000, 0)];
+    let memory = Memory::default();
+    let mapped = Free::mapped(map.iter().copied()).unwrap();
+    let reserved = Free::reserved(map.iter().copied()).unwrap();
+    assert!(reserved.holds(ELSEWHERE, 0x1000) && mapped.holds(ELSEWHERE, 0x1000));
+    let mut free = Free::from_map(&[ram]).unwrap();
+    let before = free.bytes();
+    let root = free.take(0x1000, 0x1000).unwrap();
+    let mut w = Window::new(memory.clone(), &mapped, reserved, root);
+    assert!(!w.open(&mut free, ELSEWHERE), "memory let into the window");
+    assert!(!w.open(&mut free, ELSEWHERE - 0x1000));
+    assert!(!w.open(&mut free, ELSEWHERE + 0x80_0000));
+    assert!(!w.open(&mut free, 0x10_0000));
+    // Nothing was taken for a page that was not let in.
+    assert_eq!((w.tables(), w.pages()), (None, 0));
+    assert_eq!(free.bytes(), before - 0x1000);
+    assert!(memory.stores.borrow().is_empty());
+
+    let first = ELSEWHERE + 0x1000;
+    for n in 0..MOST_PAGES {
+        assert!(w.open(&mut free, first + n * 0x1000), "page {n}");
+    }
+    assert_eq!(w.pages(), MOST_PAGES);
+    assert_eq!(free.bytes(), before - 0x1000 - TABLES * 0x1000);
+    assert!(!w.open(&mut free, first + MOST_PAGES * 0x1000));
+    // One that is in already is in, and costs nothing.
+    assert!(w.open(&mut free, first));
+    assert_eq!(w.pages(), MOST_PAGES);
+    assert_eq!(
+        w.opened().collect::<Vec<_>>(),
+        [(first, first + MOST_PAGES * 0x1000)]
+    );
+    assert!(w.touches(first + 0x800, 1) && w.touches(0, first + 1));
+    assert!(!w.touches(0, first) && !w.touches(first + MOST_PAGES * 0x1000, 0x1000));
+    // Its tables lie in the pages it took, and every page it wrote
+    // is one of them or the top table.
+    let tables = w.tables().unwrap();
+    assert!(memory.stores.borrow().iter().all(
+        |s| (tables..tables + TABLES * 0x1000).contains(s) || (root..root + 0x1000).contains(s)
+    ));
+    let walker = Loader {
+        memory: memory.clone(),
+        next: 0,
+    };
+    let found = paging::walk(&walker, root, paging::WINDOW + first + 0x18).unwrap();
+    assert_eq!(found.phys, first + 0x18);
+    assert!(w.close());
+    assert!(paging::walk(&walker, root, paging::WINDOW + first).is_none());
+}
+
 /// What the firmware's tables say the kernel or the firmware uses is
 /// in no block of memory, though the map calls all of it free: the
 /// registers of an IOMMU, a range of PCI configuration space, and a
@@ -905,6 +1203,9 @@ fn a_smoke_build_says_what_it_runs_without_and_waives_nothing_else() {
         }
         fn direct(&self) -> u64 {
             self.0.direct()
+        }
+        fn through_window(&self, at: u64) -> u64 {
+            self.0.through_window(at)
         }
         fn cpuid(&self, leaf: u32, subleaf: u32) -> [u32; 4] {
             self.0.cpuid(leaf, subleaf)
@@ -1073,6 +1374,9 @@ fn a_processor_without_random_numbers_stops_the_boot() {
             fn direct(&self) -> u64 {
                 self.0.direct()
             }
+            fn through_window(&self, at: u64) -> u64 {
+                self.0.through_window(at)
+            }
             fn cpuid(&self, leaf: u32, subleaf: u32) -> [u32; 4] {
                 self.0.cpuid(leaf, subleaf)
             }
@@ -1212,17 +1516,19 @@ fn tables_that_are_not_as_they_must_be_stop_the_boot_before_anything_is_written(
     assert!(log.contains("ffff8000d0000000"), "{log}");
     assert!(m.memory.stores.borrow().is_empty());
 
-    // The firmware's tables where the map names no memory: refused,
-    // not read.
-    let mut reserved = map.clone();
-    for r in &mut reserved {
+    // The firmware's tables where the map names a device's
+    // registers: refused, not read. (Where it says reserved they
+    // are read through the window: the tests of that are above.)
+    let mut device = map.clone();
+    for r in &mut device {
         if r.base == ACPI {
-            r.kind = 0;
+            r.kind = 11;
         }
     }
-    let mut m = machine(&reserved, 2);
+    let mut m = machine(&device, 2);
     let (r, log) = run(&mut m);
     assert!(matches!(r, Err(Stopped::Firmware(_))), "{log}");
+    assert_eq!(m.window_reads.get(), 0);
 }
 
 #[test]

@@ -76,6 +76,9 @@ impl Platform for Machine {
     fn direct(&self) -> u64 {
         self.core.direct()
     }
+    fn through_window(&self, at: u64) -> u64 {
+        self.core.through_window(at)
+    }
     fn cpuid(&self, leaf: u32, subleaf: u32) -> [u32; 4] {
         self.core.cpuid(leaf, subleaf)
     }

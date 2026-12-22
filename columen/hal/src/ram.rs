@@ -17,6 +17,7 @@
 use crate::acpi;
 use crate::memory::Free;
 use columen_core::{Fault, Mem, Phys};
+use core::cell::RefCell;
 
 /// Memory by physical address, as the architecture crate gives it:
 /// one aligned word at a time through the direct map. The caller of
@@ -139,33 +140,94 @@ impl<W: Words> Firmware<W> {
     }
 }
 
+/// The words that hold `len` bytes from `at` on: where the first
+/// begins and the last ends.
+fn words_around(at: u64, len: u64) -> Option<(u64, u64)> {
+    let end = at.checked_add(len)?;
+    Some((at & !7, end.checked_add(7)? & !7))
+}
+
+/// Bytes from `at` on, out of whole words.
+fn bytes_of(load: impl Fn(u64) -> u64, at: u64, into: &mut [u8]) -> Result<(), acpi::Error> {
+    let not = acpi::Error::NotMemory(at);
+    let mut place = at;
+    for byte in into.iter_mut() {
+        let word = load(place & !7);
+        let shift = u32::try_from((place & 7).saturating_mul(8)).map_err(|_| not)?;
+        *byte = word
+            .checked_shr(shift)
+            .and_then(|w| u8::try_from(w & 0xff).ok())
+            .ok_or(not)?;
+        place = place.checked_add(1).ok_or(not)?;
+    }
+    Ok(())
+}
+
 impl<W: Words> acpi::Bytes for Firmware<W> {
     fn read(&self, at: u64, into: &mut [u8]) -> Result<(), acpi::Error> {
         let not = acpi::Error::NotMemory(at);
         let len = u64::try_from(into.len()).map_err(|_| not)?;
-        let end = at.checked_add(len).ok_or(not)?;
-        if end > self.bound {
+        // Whole words are read, so the words around the bytes count.
+        let (first, last) = words_around(at, len).ok_or(not)?;
+        if at.checked_add(len).ok_or(not)? > self.bound {
             return Err(not);
         }
-        // Whole words are read, so the words around the bytes count.
-        let first = at & !7;
-        let last = end.checked_add(7).ok_or(not)? & !7;
         if let Some(mapped) = &self.mapped {
             if len != 0 && !mapped.holds(first, last.saturating_sub(first)) {
                 return Err(not);
             }
         }
-        let mut place = at;
-        for byte in into.iter_mut() {
-            let word = self.words.load(place & !7);
-            let shift = u32::try_from((place & 7).saturating_mul(8)).map_err(|_| not)?;
-            *byte = word
-                .checked_shr(shift)
-                .and_then(|w| u8::try_from(w & 0xff).ok())
-                .ok_or(not)?;
-            place = place.checked_add(1).ok_or(not)?;
+        bytes_of(|word| self.words.load(word), at, into)
+    }
+}
+
+/// The firmware's tables where its map names no memory (hardware
+/// layer design §5b): what [`Firmware`] refuses is read through a
+/// window instead, a page at a time, if `open` lets each page in.
+///
+/// `open` is asked for every page a read touches, each time, and
+/// maps it before it says yes; `through` then reads a word of an
+/// opened page by its physical address. A read is from memory or
+/// through the window, whole: one that begins in the one and ends in
+/// the other is refused.
+pub struct Windowed<W, O, T> {
+    inside: Firmware<W>,
+    open: RefCell<O>,
+    through: T,
+}
+
+impl<W: Words, O: FnMut(u64) -> bool, T: Fn(u64) -> u64> Windowed<W, O, T> {
+    /// `inside` for what is memory, the window for the rest.
+    pub const fn new(inside: Firmware<W>, open: O, through: T) -> Windowed<W, O, T> {
+        Windowed {
+            inside,
+            open: RefCell::new(open),
+            through,
         }
-        Ok(())
+    }
+}
+
+impl<W: Words, O: FnMut(u64) -> bool, T: Fn(u64) -> u64> acpi::Bytes for Windowed<W, O, T> {
+    fn read(&self, at: u64, into: &mut [u8]) -> Result<(), acpi::Error> {
+        let not = acpi::Error::NotMemory(at);
+        if self.inside.read(at, into).is_ok() {
+            return Ok(());
+        }
+        let len = u64::try_from(into.len()).map_err(|_| not)?;
+        let (first, last) = words_around(at, len).ok_or(not)?;
+        if len == 0 {
+            return Err(not);
+        }
+        // Every page is opened before any word is read.
+        let mut open = self.open.try_borrow_mut().map_err(|_| not)?;
+        let mut page = first & !(crate::paging::PAGE.wrapping_sub(1));
+        while page < last {
+            if !open(page) {
+                return Err(not);
+            }
+            page = page.checked_add(crate::paging::PAGE).ok_or(not)?;
+        }
+        bytes_of(&self.through, at, into)
     }
 }
 
@@ -224,6 +286,74 @@ mod tests {
 
     fn at(raw: u64) -> Phys {
         Phys::new(raw).unwrap()
+    }
+
+    /// What is memory is read as before and the window is not asked;
+    /// what is not is read through the window, every page opened
+    /// first; a page that is not let in, or a read that is half in
+    /// memory, reads nothing.
+    #[test]
+    fn what_is_not_memory_is_read_through_the_window_a_page_at_a_time() {
+        let under = Anywhere::default();
+        under
+            .words
+            .borrow_mut()
+            .insert(0x10_0000, 0x0807_0605_0403_0201);
+        let asked = RefCell::new(Vec::new());
+        let read = RefCell::new(Vec::new());
+        let allowed = 0x50_0000..0x50_3000u64;
+        let w = Windowed::new(
+            Firmware::within(under.clone(), 1 << 30, free()),
+            |page: u64| {
+                asked.borrow_mut().push(page);
+                allowed.contains(&page)
+            },
+            |at: u64| {
+                assert_eq!(at % 8, 0);
+                read.borrow_mut().push(at);
+                at
+            },
+        );
+        let mut four = [0u8; 4];
+        w.read(0x10_0002, &mut four).unwrap();
+        assert_eq!(four, [3, 4, 5, 6]);
+        assert!(asked.borrow().is_empty() && read.borrow().is_empty());
+
+        // Across two pages of the window: both asked for, in order,
+        // before a word is read; each byte from its own word.
+        under.touched.borrow_mut().clear();
+        let mut bytes = [0u8; 12];
+        w.read(0x50_0ffa, &mut bytes).unwrap();
+        assert_eq!(*asked.borrow(), [0x50_0000, 0x50_1000]);
+        let word = |at: u64, n: u64| ((at & !7) >> (8 * n)) as u8;
+        assert_eq!(bytes[0], word(0x50_0ff8, 2));
+        assert_eq!(bytes[6], word(0x50_1000, 0));
+        assert_eq!(bytes[11], word(0x50_1000, 5));
+        assert!(
+            under.touched.borrow().is_empty(),
+            "read through the direct map"
+        );
+
+        // The third page is the last let in.
+        asked.borrow_mut().clear();
+        read.borrow_mut().clear();
+        assert_eq!(
+            w.read(0x50_2ffc, &mut bytes),
+            Err(acpi::Error::NotMemory(0x50_2ffc))
+        );
+        assert_eq!(*asked.borrow(), [0x50_2000, 0x50_3000]);
+        assert!(read.borrow().is_empty(), "read before every page was open");
+
+        // Half in memory, half not: the page of memory is asked for
+        // like any other, and whoever keeps the window says no.
+        asked.borrow_mut().clear();
+        assert!(w.read(0x10_3ffc, &mut bytes).is_err());
+        assert_eq!(asked.borrow().first(), Some(&0x10_3000));
+        assert!(read.borrow().is_empty());
+        // Nothing to read is nothing to open.
+        asked.borrow_mut().clear();
+        assert!(w.read(0x50_0000, &mut []).is_ok());
+        assert!(asked.borrow().is_empty());
     }
 
     #[test]
