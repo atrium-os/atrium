@@ -911,6 +911,59 @@ pub fn every_function_is_behind_an_iommu(
     Ok(())
 }
 
+/// What other modules' tests build without firmware tables.
+#[cfg(test)]
+pub(crate) mod tests_support {
+    use super::*;
+
+    /// Configuration space of segment 0 for these buses.
+    pub fn one_space(base: u64, first_bus: u8, last_bus: u8) -> ConfigSpaces {
+        let mut ranges = [ConfigSpace {
+            base: 0,
+            segment: 0,
+            first_bus: 0,
+            last_bus: 0,
+        }; MAX_SEGMENTS];
+        if let Some(first) = ranges.first_mut() {
+            *first = ConfigSpace {
+                base,
+                segment: 0,
+                first_bus,
+                last_bus,
+            };
+        }
+        ConfigSpaces { ranges, count: 1 }
+    }
+
+    /// One IOMMU whose own function is this one, standing before
+    /// every function of its segment.
+    pub fn iommus_with_unit(segment: u16, function: u16) -> Iommus {
+        let mut units = [Iommu::default(); MAX_IOMMUS];
+        if let Some(first) = units.first_mut() {
+            first.segment = segment;
+            first.function = function;
+        }
+        let mut covered = [Covered::default(); MAX_COVERED];
+        if let Some(first) = covered.first_mut() {
+            *first = Covered {
+                segment,
+                first: 0,
+                last: u16::MAX,
+            };
+        }
+        Iommus {
+            units,
+            count: 1,
+            asked: [Asked::default(); MAX_ASKED],
+            asked_count: 0,
+            covered,
+            covered_count: 1,
+            aliases: [Alias::default(); MAX_ALIASES],
+            alias_count: 0,
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
