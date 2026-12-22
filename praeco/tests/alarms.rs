@@ -23,7 +23,7 @@ fn only_alarms_due_now() {
 }
 
 #[test]
-fn one_ring_per_alarm_and_bounded_rates() {
+fn one_post_per_alarm_and_bounded_rates() {
     let mut a = Alarms::default();
     a.admit(&me(), &post(1, T), T).unwrap();
     assert_eq!(a.admit(&me(), &post(1, T), T + 1), Err(Refused::Again));
@@ -31,41 +31,69 @@ fn one_ring_per_alarm_and_bounded_rates() {
         a.admit(&me(), &post(i, T), T).unwrap();
     }
     assert_eq!(a.admit(&me(), &post(99, T), T), Err(Refused::Full));
-    // Answer them all; then the hour's count stops more.
     for _ in 0..PENDING {
-        let tok = a.sounding(T).0.unwrap().token;
-        a.act(tok, false).unwrap();
+        a.step(T);
+        let tok = a.sounding().unwrap().token;
+        a.act(tok, false, T).unwrap();
     }
     a.admit(&me(), &post(10, T), T).unwrap();
     a.admit(&me(), &post(11, T), T).unwrap();
     assert_eq!(a.admit(&me(), &post(12, T), T), Err(Refused::TooOften));
-    // Another poster isn't counted with this one.
     let other = Poster { app: "org.example.timer".into(), ..me() };
-    assert!(a.admit(&other, &post(12, T), T).is_ok());
-    // An hour on, room again.
-    let later = T + 3_600_000;
-    for _ in 0..a.waiting() {
-        let tok = a.sounding(later).0.unwrap().token;
-        a.act(tok, false);
-    }
-    assert!(a.admit(&me(), &post(13, later), later).is_ok());
+    assert!(a.admit(&other, &post(12, T), T).is_ok(), "counted per poster");
 }
 
 #[test]
-fn one_sounds_at_a_time_and_answers_go_back() {
+fn praeco_owns_the_snooze_and_it_costs_no_post() {
     let mut a = Alarms::default();
-    let first = a.admit(&me(), &post(1, T), T).unwrap();
-    let second = a.admit(&me(), &post(2, T), T).unwrap();
-    let (s, _) = a.sounding(T);
-    let s = s.unwrap();
-    assert_eq!((s.token, s.label.as_str()), (first, "wake up"));
-    assert!(a.act(second, false).is_none(), "only the one sounding can be answered");
-    let (who, ans) = a.act(first, true).unwrap();
-    assert_eq!((who, ans), (me(), AlarmAnswer { id: 1, due_ms: T, answer: Answer::Snooze { secs: 600 } }));
-    assert_eq!(a.sounding(T + 5).0.unwrap().token, second);
-    // Unanswered for ten minutes: missed, and the next sounds.
-    let (_, missed) = a.sounding(T + 5 + RING_FOR);
-    assert_eq!(missed, vec![(me(), AlarmAnswer { id: 2, due_ms: T, answer: Answer::Missed })]);
+    let tok = a.admit(&me(), &post(1, T), T).unwrap();
+    let mut now = T;
+    for n in 0..SNOOZES {
+        a.step(now);
+        assert_eq!(a.sounding().map(|p| p.token), Some(tok), "snooze {n}");
+        let (_, ans) = a.act(tok, true, now).unwrap();
+        assert_eq!(ans.answer, Answer::Snooze { secs: 600 });
+        a.step(now + 1);
+        assert!(a.sounding().is_none() && a.cards(now + 1).count() == 0, "quiet until the snooze ends");
+        now += 600_000;
+    }
+    // Twelve snoozes took no fresh post; the snoozed alarm is one of the
+    // four pending.
+    for i in 2..=PENDING as u32 {
+        a.admit(&me(), &post(i, now), now).unwrap();
+    }
+    a.step(now);
+    let (_, ans) = a.act(tok, true, now).unwrap();
+    assert_eq!(ans.answer, Answer::Stop, "past the snoozes, Snooze stops it");
+}
+
+#[test]
+fn posters_take_turns() {
+    let mut a = Alarms::default();
+    let nuisance = Poster { app: "org.example.nag".into(), ..me() };
+    for i in 1..=PENDING as u32 {
+        a.admit(&nuisance, &post(i, T), T).unwrap();
+    }
+    a.step(T);
+    assert_eq!(a.sounding().unwrap().poster, nuisance);
+    let mine = a.admit(&me(), &post(1, T + 1000), T + 1000).unwrap();
+    a.step(T + 30_000);
+    assert_eq!(a.sounding().unwrap().poster, nuisance, "its turn isn't over");
+    a.step(T + TURN);
+    assert_eq!(a.sounding().unwrap().token, mine, "within a minute, mine sounds");
+    assert_eq!(a.cards(T + TURN).count(), PENDING + 1, "the rest are silent cards");
+    // A silent card can be answered.
+    let silent = a.cards(T + TURN).find(|p| p.poster == nuisance).unwrap().token;
+    assert!(a.act(silent, false, T + TURN).is_some());
+}
+
+#[test]
+fn unanswered_alarms_end_as_missed() {
+    let mut a = Alarms::default();
+    a.admit(&me(), &post(1, T), T).unwrap();
+    a.step(T);
+    let missed = a.step(T + RING_FOR);
+    assert_eq!(missed, vec![(me(), AlarmAnswer { id: 1, due_ms: T, answer: Answer::Missed })]);
     assert_eq!(a.waiting(), 0);
 }
 
@@ -77,5 +105,6 @@ fn another_seat_takes_its_alarms_back_as_missed() {
     a.admit(&theirs, &post(1, T), T).unwrap();
     let gone = a.drop_where(|p| p.owner == "ravi");
     assert_eq!(gone, vec![(me(), AlarmAnswer { id: 1, due_ms: T, answer: Answer::Missed })]);
-    assert_eq!(a.sounding(T).0.unwrap().poster, theirs);
+    a.step(T);
+    assert_eq!(a.sounding().unwrap().poster, theirs);
 }

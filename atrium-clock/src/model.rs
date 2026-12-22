@@ -16,8 +16,10 @@ pub const MAX_LABEL: usize = 64;
 pub const MAX_LAPS: usize = 999;
 /// The longest timer: 99 h 59 min.
 pub const MAX_TIMER: Duration = Duration::from_secs(99 * 3600 + 59 * 60);
-/// A due time found later than this rings no more: it is missed.
-pub const LATE: Span = Span::minutes(5);
+/// A due time found later than this rings no more: it is missed. The
+/// same bound as Praeco's (`praeco::alarms::NEAR`), so an alarm Clock
+/// rings is one Praeco takes.
+pub const LATE: Span = Span::milliseconds(praeco::alarms::NEAR as i64);
 
 /// Days an alarm repeats on: bit 0 Monday … bit 6 Sunday; none = once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

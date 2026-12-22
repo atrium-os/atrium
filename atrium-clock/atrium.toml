@@ -14,7 +14,8 @@ icon        = "clock"
 graphics    = "fresco"
 network     = "none"
 status-item = true
-# alarms = true   # Praeco's alarm post (clock.md §5): added with K3.
+# Praeco's alarm post (clock.md §5): sounds, stays, passes quiet hours.
+alarms      = true
 
 [background.resident]
 start   = "sign-in"

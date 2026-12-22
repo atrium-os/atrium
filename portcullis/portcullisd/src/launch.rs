@@ -540,6 +540,7 @@ fn launch_inner(
      * user-app launch vector goes through one gate, not a per-path copy). */
     let publisher = crate::manifest_trust::verify_publisher(&tree, &text)
         .map_err(|m| LaunchError::Failed("signature", m))?;
+    let manifest_hash = portcullis_policy::hash_manifest(text.as_bytes());
     if document.as_ref().is_some_and(|d| d.publisher != publisher) {
         return Err(LaunchError::Failed("signature", "Sheets publisher changed".into()));
     }
@@ -638,6 +639,11 @@ fn launch_inner(
         app_data: None,
         rctl: background_rctl(&manifest)?,
         listen_of,
+        // An unreadable policy grants nothing.
+        resident: manifest.resident().map(|_| {
+            portcullis_policy::Policy::load(&portcullis_policy::Policy::user_path(user))
+                .is_ok_and(|p| p.background_allowed(app_id, persona, &manifest_hash))
+        }),
     };
     let debug_tree = match &debug {
         Some(_) => Some(debug_tree().map_err(|e| LaunchError::Failed("debug", e))?),
@@ -796,7 +802,7 @@ fn launch_inner(
             ensure_mountpoints(&setup_jc)
                 .map_err(|e| { full_teardown(&jail_path, None); e })?;
             let setup_run = AppRun {
-                debug: false, inspect: false, syscall_class: portcullis_jail::sysfil_class(&setup_manifest.capabilities), rctl: None, listen_of: None, ..app_run.clone()
+                debug: false, inspect: false, syscall_class: portcullis_jail::sysfil_class(&setup_manifest.capabilities), rctl: None, listen_of: None, resident: None, ..app_run.clone()
             };
             /* The setup's output goes to the daemon's. */
             let setup_exit = run_one_jail(&setup_jc, &jail_path, None, Vec::new(), &setup_run, None, None)
@@ -1323,6 +1329,10 @@ pub struct AppRun {
     pub rctl: Option<jaild::protocol::RctlLimits>,
     /// Its `listen` ports, when the manifest asks for any (background-apps.md §4).
     pub listen_of: Option<crate::listen_run::ListenOf>,
+    /// For an app that asks to run in the background: whether this person
+    /// allowed it in this persona, passed on as `ATRIUM_RESIDENT` so the app
+    /// can say what happens when its window closes (clock.md §3).
+    pub resident: Option<bool>,
 }
 
 /// A background app's `[resources]` as rctl ceilings; `None` for any other
@@ -1347,7 +1357,9 @@ pub fn background_rctl(m: &Manifest) -> Result<Option<jaild::protocol::RctlLimit
 }
 
 /// The entry's whole environment: the account's HOME, SHELL and USER, a
-/// PATH, the caller's TERM, and ATRIUM_APP_DATA (`sealed` or `plain`).
+/// PATH, the caller's TERM, ATRIUM_APP_DATA (`sealed` or `plain`), and for
+/// an app that asks to run in the background ATRIUM_RESIDENT (`allowed` or
+/// `not`).
 fn clean_env(run: &AppRun) -> Vec<jaild::protocol::EnvPair> {
     let pair = |k: &str, v: String| jaild::protocol::EnvPair { key: k.into(), value: v };
     let shell = account_shell(&run.user).unwrap_or_else(|| "/bin/sh".into());
@@ -1365,6 +1377,9 @@ fn clean_env(run: &AppRun) -> Vec<jaild::protocol::EnvPair> {
     }
     if run.inspect {
         env.push(pair("ATRIUM_INSPECT_FD", "3".into()));
+    }
+    if let Some(r) = run.resident {
+        env.push(pair("ATRIUM_RESIDENT", if r { "allowed" } else { "not" }.into()));
     }
     env
 }

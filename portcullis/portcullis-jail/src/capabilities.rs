@@ -58,6 +58,12 @@ pub fn apply_all(
         // only: the app connects, and can't touch forum-wm's socket file.
         apply_client_socket("forum-capture", jc, opts);
     }
+    if caps.alarms == Some(true) {
+        // praecod's alarm socket (clock.md §5): reaching it is the
+        // capability; Praeco names the app from the launch registry and
+        // bounds each alarm by its shape. Read only, as forum-capture.
+        apply_client_socket("praeco-alarm", jc, opts);
+    }
     if caps.printers_configure == Some(true) {
         // prelumd (printing.md §6.4), which knows the settings app by the
         // launch registry and gives it the printers ops, never printing.
@@ -493,6 +499,20 @@ mod tests {
         apply_all(&caps, &mut j, &opts()).unwrap();
         let m = j.mounts.iter().find(|m| m.src == dir).expect("the capture socket");
         assert_eq!(m.opts, ["ro"], "the app can't touch forum-wm's socket file");
+    }
+
+    #[test]
+    fn alarms_reach_praeco_read_only() {
+        let dir = PathBuf::from("/atrium/sockets/praeco-alarm");
+        let mut caps = Capabilities::default();
+        let mut j = jc();
+        apply_all(&caps, &mut j, &opts()).unwrap();
+        assert!(!j.mounts.iter().any(|m| m.src == dir), "no grant, no socket");
+        caps.alarms = Some(true);
+        let mut j = jc();
+        apply_all(&caps, &mut j, &opts()).unwrap();
+        let m = j.mounts.iter().find(|m| m.src == dir).expect("the alarm socket");
+        assert_eq!(m.opts, ["ro"]);
     }
 
     #[test]

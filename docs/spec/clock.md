@@ -255,15 +255,28 @@ and M2 fail their tests.
 
 ## 14. K3 (in progress)
 
-- `praeco/src/alarms.rs` (built): the rules and the queue, no I/O.
-  `admit` refuses a snooze outside 1 to 60 min (`Malformed`), a due more
-  than 2 min from Praeco's clock (`NotNow`), a second ring of one (poster,
-  id, due) (`Again`), more than 6 an hour per poster (`TooOften`), and a
-  fifth pending alarm per poster (`Full`). One sounds at a time, in order;
-  only the one sounding can be answered (Stop, or Snooze with its own
-  length). Unanswered for 10 minutes it is missed, and so is every alarm
-  of a poster not on the active seat (`drop_where`). Labels are plain, 64
-  characters. 4 tests in `praeco/tests/alarms.rs`.
+- `praeco/src/alarms.rs` (built, reworked after the K3 review): the
+  rules and the queue, no I/O. `admit` refuses a snooze outside 1 to
+  60 min (`Malformed`), a due more than 5 min from Praeco's clock
+  (`NotNow`; the same bound as Clock's "late", one constant), a repeat of
+  one (poster, id, due) (`Again`; the poster picks both, so the real
+  limits are the next two), more than 6 fresh alarms an hour per poster
+  (`TooOften`), and a fifth pending alarm per poster (`Full`). Praeco owns
+  the snooze: Snooze puts the same alarm back at now + its length, at
+  most 12 times, with no new post. One alarm sounds at a time and posters
+  take turns: when another poster's alarm waits, the one sounding gives
+  way after 60 s and stays as a silent card; every card can be answered.
+  An alarm 10 minutes past its first sound is missed, and so is every
+  alarm of a poster not on the active seat (`drop_where`). 6 tests in
+  `praeco/tests/alarms.rs`; without turns, `posters_take_turns` fails.
+- The `alarms` capability (built): `portcullis-toml` `alarms`, Curia's
+  words "Ring alarms, even in quiet hours", and `portcullis-jail` mounts
+  praecod's `praeco-alarm/` socket read-only only for it (test);
+  `etc/jaild.policy.toml` lists the socket. Clock's manifest asks for it.
+- `ATRIUM_RESIDENT` (built): portcullisd passes `allowed` or `not` to an
+  app whose manifest asks to run in the background, from the person's
+  policy for this persona and the installed manifest's hash; a policy
+  that can't be read grants nothing.
 - Next: the wire (`POST_ALARM`, the answer stream), the alarm socket that
   portcullisd mounts only for `alarms = true`, the shelf's card and
   sound, the lock surface's alarm, `ATRIUM_RESIDENT`.

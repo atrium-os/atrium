@@ -3,12 +3,18 @@
 //! capability reaches the alarm socket at all; on top of that, Praeco takes
 //! an alarm only in its shape, whoever sends it:
 //!
-//! - due within [`NEAR`] of Praeco's own clock (no alarms queued ahead);
-//! - one ring per (poster, id, due);
-//! - at most [`PER_HOUR`] rings an hour per poster;
-//! - at most [`PENDING`] alarms waiting per poster, one sounding at a time
-//!   across all posters, the rest queued behind it;
-//! - a sounding alarm stops by itself after [`RING_FOR`], as missed.
+//! - due within [`NEAR`] of Praeco's own clock (no alarms queued ahead;
+//!   the same bound as Clock's "late": later than that is missed);
+//! - at most [`PER_HOUR`] fresh alarms an hour per poster, and at most
+//!   [`PENDING`] waiting per poster: these are the real limits. "One ring
+//!   per (poster, id, due)" only stops a repeat of the same post, since
+//!   the poster picks both;
+//! - Praeco owns the snooze: Snooze puts the same alarm back at now + its
+//!   length, at most [`SNOOZES`] times, without a new post;
+//! - one sounds at a time, and posters take turns: when another poster's
+//!   alarm is waiting, the one sounding gives way after [`TURN`] and stays
+//!   as a silent card. Every card can be answered;
+//! - an alarm stops by itself [`RING_FOR`] after it first sounded, as missed.
 //!
 //! This module holds the rules and the queue; it reads no clock (the time
 //! is passed in, in Unix milliseconds) and does no I/O.
@@ -17,8 +23,13 @@ use std::collections::{HashMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
-/// How far `due` may be from Praeco's clock.
-pub const NEAR: u64 = 120_000;
+/// How far `due` may be from Praeco's clock; also how late Clock still
+/// rings an alarm rather than calling it missed.
+pub const NEAR: u64 = 5 * 60_000;
+/// How long one poster's alarm sounds while another poster's waits.
+pub const TURN: u64 = 60_000;
+/// Snoozes of one alarm.
+pub const SNOOZES: u8 = 12;
 pub const PER_HOUR: usize = 6;
 pub const PENDING: usize = 4;
 /// How long an alarm sounds before it stops by itself.
@@ -92,8 +103,18 @@ pub struct Pending {
     pub due_ms: u64,
     pub label: String,
     pub snooze_secs: u32,
-    /// When it began to sound, once it does.
+    /// When it first sounded, once it has.
+    pub first_sounded: Option<u64>,
+    /// When its current turn of sounding began; `None` while silent.
     pub sounding_since: Option<u64>,
+    pub snoozes: u8,
+}
+
+impl Pending {
+    /// Shown as a card: due, and not snoozed past now.
+    pub fn shown(&self, now: u64) -> bool {
+        self.due_ms <= now
+    }
 }
 
 /// Text from the app: controls and bidi out, at most [`MAX_LABEL`].
@@ -141,39 +162,81 @@ impl Alarms {
         // The map holds only posters that rang this hour.
         self.hour.retain(|_, t| t.back().is_some_and(|&b| now.saturating_sub(b) < HOUR));
         self.next = self.next.wrapping_add(1).max(1);
-        self.queue.push_back(Pending { token: self.next, poster: poster.clone(), id: post.id, due_ms: post.due_ms, label: clean_label(&post.label), snooze_secs: post.snooze_secs, sounding_since: None });
+        self.queue.push_back(Pending { token: self.next, poster: poster.clone(), id: post.id, due_ms: post.due_ms, label: clean_label(&post.label), snooze_secs: post.snooze_secs, first_sounded: None, sounding_since: None, snoozes: 0 });
         Ok(self.next)
     }
 
-    /// The alarm sounding now (the first in the queue), started at `now`
-    /// if it wasn't yet. Alarms that sounded for [`RING_FOR`] are dropped
-    /// first, each answered as missed.
-    pub fn sounding(&mut self, now: u64) -> (Option<&Pending>, Vec<(Poster, AlarmAnswer)>) {
+    /// Bring the queue to `now`: alarms that sounded for [`RING_FOR`] go,
+    /// each answered as missed; then pick the one alarm that sounds. The
+    /// one sounding keeps its turn unless another poster's alarm is
+    /// waiting and it has had [`TURN`]; then the longest-waiting of another
+    /// poster sounds and it goes silent (still a card).
+    pub fn step(&mut self, now: u64) -> Vec<(Poster, AlarmAnswer)> {
         let mut missed = Vec::new();
-        while let Some(p) = self.queue.front() {
-            match p.sounding_since {
-                Some(s) if now.saturating_sub(s) >= RING_FOR => {
-                    let p = self.queue.pop_front().expect("front exists");
-                    missed.push((p.poster, AlarmAnswer { id: p.id, due_ms: p.due_ms, answer: Answer::Missed }));
-                }
-                _ => break,
+        self.queue.retain(|p| match p.first_sounded {
+            Some(f) if now.saturating_sub(f) >= RING_FOR => {
+                missed.push((p.poster.clone(), AlarmAnswer { id: p.id, due_ms: p.due_ms, answer: Answer::Missed }));
+                false
             }
+            _ => true,
+        });
+        let current = self.queue.iter().position(|p| p.sounding_since.is_some());
+        let keep = current.is_some_and(|i| {
+            let c = &self.queue[i];
+            let others_wait = self.queue.iter().any(|p| p.poster != c.poster && p.shown(now) && p.sounding_since.is_none());
+            !others_wait || now.saturating_sub(c.sounding_since.unwrap_or(now)) < TURN
+        });
+        if keep {
+            return missed;
         }
-        if let Some(p) = self.queue.front_mut() {
-            p.sounding_since.get_or_insert(now);
+        let cur_poster = current.map(|i| self.queue[i].poster.clone());
+        // Next: another poster's alarm that has waited longest (never
+        // sounded first, then by due), else any shown one.
+        let pick = |q: &VecDeque<Pending>, other_only: bool| {
+            q.iter()
+                .enumerate()
+                .filter(|(_, p)| p.shown(now) && (!other_only || Some(&p.poster) != cur_poster.as_ref()))
+                .min_by_key(|(_, p)| (p.first_sounded.is_some(), p.due_ms))
+                .map(|(i, _)| i)
+        };
+        let next = pick(&self.queue, true).or_else(|| pick(&self.queue, false));
+        if let Some(i) = current {
+            self.queue[i].sounding_since = None;
         }
-        (self.queue.front(), missed)
+        if let Some(i) = next {
+            let p = &mut self.queue[i];
+            p.sounding_since = Some(now);
+            p.first_sounded.get_or_insert(now);
+        }
+        missed
     }
 
-    /// The person pressed Stop or Snooze on alarm `token`. Only the one
-    /// sounding can be answered; the answer goes to its poster.
-    pub fn act(&mut self, token: u64, snooze: bool) -> Option<(Poster, AlarmAnswer)> {
-        if self.queue.front().map(|p| (p.token, p.sounding_since.is_some())) != Some((token, true)) {
-            return None;
+    /// The alarm sounding now, if any.
+    pub fn sounding(&self) -> Option<&Pending> {
+        self.queue.iter().find(|p| p.sounding_since.is_some())
+    }
+
+    /// The cards to show at `now`, oldest first.
+    pub fn cards(&self, now: u64) -> impl Iterator<Item = &Pending> {
+        self.queue.iter().filter(move |p| p.shown(now))
+    }
+
+    /// The person pressed Stop or Snooze on the card of alarm `token`.
+    /// Stop ends it; Snooze puts it back at now + its length (Stop after
+    /// [`SNOOZES`]). The answer goes to its poster.
+    pub fn act(&mut self, token: u64, snooze: bool, now: u64) -> Option<(Poster, AlarmAnswer)> {
+        let i = self.queue.iter().position(|p| p.token == token && p.shown(now))?;
+        let p = &mut self.queue[i];
+        let ans = AlarmAnswer { id: p.id, due_ms: p.due_ms, answer: Answer::Stop };
+        if snooze && p.snoozes < SNOOZES {
+            p.snoozes += 1;
+            p.due_ms = now.saturating_add(u64::from(p.snooze_secs) * 1000);
+            p.sounding_since = None;
+            p.first_sounded = None;
+            return Some((p.poster.clone(), AlarmAnswer { answer: Answer::Snooze { secs: p.snooze_secs }, ..ans }));
         }
-        let p = self.queue.pop_front()?;
-        let answer = if snooze { Answer::Snooze { secs: p.snooze_secs } } else { Answer::Stop };
-        Some((p.poster, AlarmAnswer { id: p.id, due_ms: p.due_ms, answer }))
+        let p = self.queue.remove(i)?;
+        Some((p.poster, ans))
     }
 
     /// The seat changed hands or locked out: a poster not on the active

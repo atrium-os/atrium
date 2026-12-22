@@ -688,6 +688,11 @@ pub struct Capabilities {
     /// reads the screen.
     #[serde(rename = "screen-capture")]
     pub screen_capture: Option<bool>,
+    /// Ring alarms (clock.md §5): Praeco's alarm post, which sounds, stays
+    /// until Stop or Snooze and passes quiet hours, over praecod's
+    /// `praeco-alarm/` socket. Praeco takes an alarm only in its shape
+    /// (due now, once, a few an hour); the person grants it.
+    pub alarms: Option<bool>,
     /// The person's printers (printing.md §6.4): add, identify, rename,
     /// share and remove them, and see and clear print history, over
     /// prelumd's `print/` socket. Restricted to the settings app.
@@ -774,7 +779,7 @@ impl Capabilities {
             ("network-configure", self.network_configure), ("vpn-use", self.vpn_use), ("vpn-configure", self.vpn_configure), ("navigator-page", self.navigator_page),
             ("navigator-broker", self.navigator_broker), ("notification-shelf", self.notification_shelf),
             ("removable-files", self.removable_files), ("file-picker", self.file_picker),
-            ("home-files", self.home_files), ("consoles", self.consoles), ("app-grants", self.app_grants), ("open-attachments", self.open_attachments), ("calendar-updates", self.calendar_updates), ("workspaces", self.workspaces), ("bluetooth-control", self.bluetooth_control), ("status-item", self.status_item), ("screen-capture", self.screen_capture), ("printers-configure", self.printers_configure),
+            ("home-files", self.home_files), ("consoles", self.consoles), ("app-grants", self.app_grants), ("open-attachments", self.open_attachments), ("calendar-updates", self.calendar_updates), ("workspaces", self.workspaces), ("bluetooth-control", self.bluetooth_control), ("status-item", self.status_item), ("screen-capture", self.screen_capture), ("alarms", self.alarms), ("printers-configure", self.printers_configure),
             ("audio-device", self.audio_device), ("net-fetch", self.net_fetch),
             ("protected-media", self.protected_media), ("network-portal", self.network_portal),
         ];
@@ -1071,6 +1076,7 @@ pub fn merge_capabilities(base: &Capabilities, ovr: &Capabilities) -> Capabiliti
         bluetooth_control: ovr.bluetooth_control.or(base.bluetooth_control),
         status_item:      ovr.status_item.or(base.status_item),
         screen_capture:   ovr.screen_capture.or(base.screen_capture),
+        alarms:           ovr.alarms.or(base.alarms),
         printers_configure: ovr.printers_configure.or(base.printers_configure),
         audio_device:     ovr.audio_device.or(base.audio_device),
         net_fetch:        ovr.net_fetch.or(base.net_fetch),

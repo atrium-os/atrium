@@ -1035,7 +1035,7 @@ sockets = [
     "forum-ctl", "forum-status", "fresco", "fresco-activation", "fresco-chrome",
     "fresco-wm", "limen", "media-control", "monstrator", "navigator",
     "navigator-page", "network-configure", "network-details", "network-read",
-    "network-wifi", "notify", "opifex", "opifex-sheet", "ostiarius-lock",
+    "network-wifi", "notify", "opifex", "opifex-sheet", "ostiarius-lock", "praeco-alarm",
     "portcullis", "print", "removable-media", "sigillum", "vpn-configure",
     "vpn-read", "vpn-use", "wifi-nearby", "workers",
 ]

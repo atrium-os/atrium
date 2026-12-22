@@ -125,6 +125,7 @@ fn notes_and_clock_ask_for_little() {
     let c = load("atrium-clock/atrium.toml");
     assert_eq!(c.app.id, "org.atrium.clock");
     assert_eq!(c.capabilities.status_item, Some(true));
+    assert_eq!(c.capabilities.alarms, Some(true));
     assert_eq!(c.capabilities.network.as_ref().map(|x| x.mode()), Some(portcullis_toml::NetworkCap::None));
     assert!(c.background_lines().iter().any(|l| !l.is_empty()), "asks to run while signed in");
 }
