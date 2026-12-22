@@ -85,7 +85,7 @@ buf_in(void *ctx, uint8_t *p, size_t n)
 
 /* ── a store of sealed blobs ──────────────────────────────────────── */
 
-#define MAXB 32
+#define MAXB 96
 typedef struct {
 	uint32_t n;
 	tessera_hash_t id[MAXB];
@@ -937,6 +937,192 @@ test_walk_refusals(uint32_t suite)
 	tessera_group_keys_clear(&a.w.g);
 }
 
+/* ── a version's tree checked ─────────────────────────────────────── */
+
+typedef struct {
+	uint32_t ino, mode;
+	uint32_t kids[4];       /* entries, 0-terminated */
+	int      shape;         /* 0 flat, 1 2L, 2 B-tree leaf under an inner */
+} vspec_t;
+
+/* Build a version from `spec` (ascending inodes) in world w; root 2. */
+static void
+mkversion(world_t *w, const vspec_t *spec, uint32_t n, uint64_t root,
+    uint8_t set_id[32])
+{
+	tessera_inode_record_t r[16];
+	tessera_inode_set_entry_t e[8];
+	uint32_t ne = 0;
+	uint8_t buf[TESSERA_INODE_CHUNK_BYTES(16)], sb[512];
+	size_t len;
+
+	memset(r, 0, sizeof(r));
+	for (uint32_t i = 0; i < n; i++) {
+		r[i].inode_no = spec[i].ino;
+		r[i].mode = spec[i].mode;
+		r[i].nlink = 99;           /* the record's own count is ignored */
+		if ((spec[i].mode & 0170000) != 0040000 || spec[i].kids[0] == 0)
+			continue;
+		tessera_manifest_builder_t *b;
+		uint8_t flat[32], top[32];
+		char name[8];
+		if (spec[i].shape == 2) {
+			b = tessera_manifest_begin(TESSERA_MFT_DIRECTORY_BTREE);
+			tessera_manifest_dir_btree_set_leaf(b, 1);
+			for (int k = 0; k < 4 && spec[i].kids[k]; k++) {
+				snprintf(name, sizeof(name), "n%d", k);
+				tessera_manifest_dir_btree_add_leaf(b, (uint64_t)k + 1,
+				    spec[i].kids[k], name, strlen(name));
+			}
+			put_manifest(&w->src, &w->g, &w->d, b, flat);
+			b = tessera_manifest_begin(TESSERA_MFT_DIRECTORY_BTREE);
+			tessera_manifest_dir_btree_set_leaf(b, 0);
+			tessera_manifest_dir_btree_add_inner(b, UINT64_MAX, flat);
+			put_manifest(&w->src, &w->g, &w->d, b, top);
+		} else {
+			b = tessera_manifest_begin(TESSERA_MFT_DIRECTORY);
+			for (int k = 0; k < 4 && spec[i].kids[k]; k++) {
+				snprintf(name, sizeof(name), "n%d", k);
+				tessera_manifest_add_dirent(b, spec[i].kids[k], name,
+				    strlen(name));
+			}
+			put_manifest(&w->src, &w->g, &w->d, b, flat);
+			memcpy(top, flat, 32);
+			if (spec[i].shape == 1) {
+				b = tessera_manifest_begin(TESSERA_MFT_DIRECTORY_2L);
+				tessera_manifest_add_dir_bucket(b, 0, flat);
+				put_manifest(&w->src, &w->g, &w->d, b, top);
+			}
+		}
+		memcpy(r[i].manifest_hash, top, 32);
+	}
+	for (uint32_t i = 0; i < n;) {
+		uint64_t range = r[i].inode_no >> 8;
+		uint32_t j = i;
+		while (j < n && (r[j].inode_no >> 8) == range)
+			j++;
+		CHECK(tessera_inode_chunk_encode(range, &r[i], j - i, buf,
+		    sizeof(buf), &len) == TESSERA_OK);
+		e[ne].range = range;
+		put(&w->src, &w->g, &w->d, buf, len, e[ne].chunk);
+		ne++;
+		i = j;
+	}
+	CHECK(tessera_inode_set_encode(9, root, e, ne, sb, sizeof(sb), &len) ==
+	    TESSERA_OK);
+	put(&w->src, &w->g, &w->d, sb, len, set_id);
+}
+
+static int
+vload(world_t *w, const uint8_t set[32], tessera_version_t *v)
+{
+	static walkctx_t c;
+	tessera_ss_walk_t wk = { &w->g, &w->d, ALG, wk_fetch, wk_visit, NULL,
+	    &c, 1000 };
+
+	store_free(&c.seen);
+	memset(&c, 0, sizeof(c));
+	c.s = &w->src;
+	return (tessera_version_load(&wk, set, v));
+}
+
+#define D 0040755
+#define F 0100644
+
+static void
+test_version(uint32_t suite)
+{
+	static tree_t t;
+	tessera_version_t v;
+	uint8_t set[32];
+	int i;
+#define w (t.w)
+
+	tree(&t, suite, 0);   /* group, domain; reuse its store */
+	{
+		/* 2 { 300 file, 400 dir { 401 }, 401 again }, 402 nobody names. */
+		vspec_t sp[] = {
+			{ 2, D, { 300, 400, 401 }, 0 },
+			{ 300, F, { 0 }, 0 },
+			{ 400, D, { 401 }, 1 },
+			{ 401, F, { 0 }, 0 },
+			{ 402, F, { 0 }, 0 },
+		};
+		mkversion(&w, sp, 5, 2, set);
+		CHECK(vload(&w, set, &v) == TESSERA_OK);
+		CHECK(v.n == 5 && v.recs[v.root].inode_no == 2);
+		CHECK(v.nlink[0] == 3);              /* ., .., 400's .. */
+		CHECK(v.nlink[1] == 1);
+		CHECK(v.nlink[2] == 2);              /* its name, . */
+		CHECK(v.nlink[3] == 2);              /* two names */
+		CHECK(v.nlink[4] == 0 && v.unreached == 1);
+		CHECK(tessera_version_renumber(&v, 2, 77, 1000) == 77);
+		CHECK(tessera_version_renumber(&v, 300, 77, 1000) == 1000);
+		CHECK(tessera_version_renumber(&v, 400, 77, 1000) == 1001);
+		CHECK(tessera_version_renumber(&v, 401, 77, 1000) == 1002);
+		CHECK(tessera_version_renumber(&v, 402, 77, 1000) == 0);
+		CHECK(tessera_version_renumber(&v, 9999, 77, 1000) == 0);
+		i = tessera_version_find(&v, 401);
+		CHECK(i == 3);
+		tessera_version_free(&v);
+	}
+	{
+		/* A B-tree directory's entries count too. */
+		vspec_t sp[] = {
+			{ 2, D, { 300 }, 2 },
+			{ 300, F, { 0 }, 0 },
+		};
+		mkversion(&w, sp, 2, 2, set);
+		CHECK(vload(&w, set, &v) == TESSERA_OK);
+		CHECK(v.nlink[1] == 1 && v.unreached == 0);
+		tessera_version_free(&v);
+	}
+	{
+		/* A dangling entry: ENOENT, never the volume's table. */
+		vspec_t sp[] = { { 2, D, { 300, 555 }, 0 }, { 300, F, { 0 }, 0 } };
+		mkversion(&w, sp, 2, 2, set);
+		CHECK(vload(&w, set, &v) == TESSERA_ENOENT);
+	}
+	{
+		/* A directory with two parents. */
+		vspec_t sp[] = { { 2, D, { 400, 401 }, 0 }, { 400, D, { 402 }, 0 },
+		    { 401, D, { 402 }, 0 }, { 402, D, { 0 }, 0 } };
+		mkversion(&w, sp, 4, 2, set);
+		CHECK(vload(&w, set, &v) == TESSERA_EINVAL);
+	}
+	{
+		/* A cycle off to the side, and an entry naming the root. */
+		vspec_t sp[] = { { 2, D, { 300 }, 0 }, { 300, F, { 0 }, 0 },
+		    { 500, D, { 501 }, 0 }, { 501, D, { 500 }, 0 } };
+		mkversion(&w, sp, 4, 2, set);
+		CHECK(vload(&w, set, &v) == TESSERA_ELOOP);
+		vspec_t sq[] = { { 2, D, { 400 }, 0 }, { 400, D, { 2 }, 0 } };
+		mkversion(&w, sq, 2, 2, set);
+		CHECK(vload(&w, set, &v) == TESSERA_ELOOP);
+	}
+	{
+		/* No root, or a root that is a file (W-L1). */
+		vspec_t sp[] = { { 2, D, { 0 }, 0 }, { 300, F, { 0 }, 0 } };
+		mkversion(&w, sp, 2, 3, set);
+		CHECK(vload(&w, set, &v) == TESSERA_ENOENT);
+		/* The walk alone refuses it too: a sender never sends one. */
+		{
+			walkctx_t c;
+			tessera_ss_walk_t wk = { &w.g, &w.d, ALG, wk_fetch, wk_visit,
+			    NULL, &c, 1000 };
+			memset(&c, 0, sizeof(c));
+			c.s = &w.src;
+			CHECK(tessera_ss_walk(&wk, set, NULL) == TESSERA_ENOENT);
+			store_free(&c.seen);
+		}
+		mkversion(&w, sp, 2, 300, set);
+		CHECK(vload(&w, set, &v) == TESSERA_ENOTDIR);
+	}
+	store_free(&w.src);
+	tessera_group_keys_clear(&w.g);
+#undef w
+}
+
 int
 main(void)
 {
@@ -952,6 +1138,7 @@ main(void)
 		test_inode_sets(suites[i]);
 		test_walk(suites[i]);
 		test_walk_refusals(suites[i]);
+		test_version(suites[i]);
 	}
 	test_restore_clean();
 	if (failures > 0) {

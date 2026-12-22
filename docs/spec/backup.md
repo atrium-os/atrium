@@ -275,3 +275,15 @@ on a backup disk keep its salt (it must, for keyed ids of a salted domain)?
   invariants (tessera-tools/src/bin/import.rs says why), so image-to-image
   send and receive, renumbering on restore and nlink are B1, in the
   kernel, with the VM test.
+- Step-3 review Lows taken in (B1 core half): the walk refuses a set whose
+  root is missing (ENOENT) or not a directory (ENOTDIR) (W-L1).
+  `tessera_version_load` checks a version's tree from its own set only:
+  a dangling entry is ENOENT (never looked up in the volume's table), a
+  directory with two parents EINVAL, a cycle or an entry naming the root
+  ELOOP (W-L2). It recounts nlink from the entries (a record's own count is
+  ignored), drops inodes no directory reaches, and ranks the rest;
+  `tessera_version_renumber` maps a backed-up number to the restore's
+  (root to the target directory, others to `first_free + rank`, dropped to
+  0). Flat, two-level and B-tree directories are read alike. The sealsend
+  header says that xattrs and ACLs restore only after the cleaning rules
+  cover them (W-L3). Seven planted faults caught.

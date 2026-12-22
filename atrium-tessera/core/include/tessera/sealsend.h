@@ -201,6 +201,43 @@ typedef struct {
 int tessera_ss_walk(const tessera_ss_walk_t *w, const tessera_hash_t target,
         uint64_t *generation);
 
+/* ── a version's tree, checked (backup.md §11, W-L1, W-L2) ─────────── */
+
+/* Every inode of a version with what its directories say about it: read
+ * through the version's own set, never the volume's table. */
+typedef struct {
+	tessera_inode_record_t *recs;     /* ascending inode_no */
+	uint32_t               *nlink;    /* recounted from the entries */
+	uint32_t               *parent;   /* a directory's parent's index */
+	uint32_t               *rank;     /* order among restored inodes */
+	uint32_t                n;
+	uint32_t                root;     /* index of the root directory */
+	uint32_t                unreached; /* inodes no entry names (dropped) */
+} tessera_version_t;
+
+/* Walk the version (as tessera_ss_walk, same bounds) and check its tree:
+ * the set's root is in it and a directory; every entry of every directory
+ * (flat, 2L buckets, B-tree leaves) names an inode of the set (ENOENT for
+ * a dangling one); a directory has one parent, the root none, and every
+ * directory reaches the root (ELOOP for a cycle, EINVAL for two parents).
+ * nlink is recounted: a file's from its entries, a directory's as 2 plus
+ * its subdirectories. Free with tessera_version_free. */
+int  tessera_version_load(const tessera_ss_walk_t *w,
+         const tessera_hash_t target, tessera_version_t *v);
+void tessera_version_free(tessera_version_t *v);
+/* Index of `ino` in v, or -1. */
+int  tessera_version_find(const tessera_version_t *v, uint64_t ino);
+/* The number a restored inode gets: the root goes to `root_to` (the
+ * restore's directory), every other reached inode to first_free + its
+ * rank among reached non-root inodes. 0 for an unreached or unknown one. */
+uint64_t tessera_version_renumber(const tessera_version_t *v, uint64_t ino,
+         uint64_t root_to, uint64_t first_free);
+
+/* v1 xattrs are inline in XATTR_STORE manifests and there are no ACLs, so
+ * the walk follows everything a version holds. Once blob-valued xattrs or
+ * ACLs exist the walk must follow them, and restore must drop ACL entries
+ * (their uids are the old machine's) and every xattr outside `user.`. */
+
 /* Restoring a record that came from another machine (backup.md §11,
  * B0-M2): the owner is the policy's, never the record's; setuid, setgid
  * and sticky go; only regular files, directories and symlinks pass; a

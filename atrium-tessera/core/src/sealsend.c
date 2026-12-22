@@ -900,6 +900,7 @@ tessera_ss_walk(const tessera_ss_walk_t *w, const tessera_hash_t target,
 		err = TESSERA_ENOMEM;
 		goto out;
 	}
+	int root_seen = 0;
 	/* Each chunk: its records, then what each names. */
 	for (uint32_t i = 0; i < n; i++) {
 		uint32_t k;
@@ -922,6 +923,13 @@ tessera_ss_walk(const tessera_ss_walk_t *w, const tessera_hash_t target,
 		if (err != TESSERA_OK)
 			goto out;
 		for (uint32_t j = 0; j < k; j++) {
+			if (recs[j].inode_no == root) {
+				if ((recs[j].mode & 0170000u) != 0040000u) {
+					err = TESSERA_ENOTDIR;
+					goto out;
+				}
+				root_seen = 1;
+			}
 			if (w->inode != NULL &&
 			    (err = w->inode(w->ctx, &recs[j])) != TESSERA_OK)
 				goto out;
@@ -943,7 +951,8 @@ tessera_ss_walk(const tessera_ss_walk_t *w, const tessera_hash_t target,
 				goto out;
 		}
 	}
-	err = TESSERA_OK;
+	/* W-L1: a version without its root directory is no tree. */
+	err = root_seen ? TESSERA_OK : TESSERA_ENOENT;
 out:
 	wclose(pt, len);
 	if (recs != NULL) {
@@ -955,4 +964,381 @@ out:
 	if (st.v != NULL)
 		tessera_free(st.v);
 	return (err);
+}
+
+/* ── a version's tree ─────────────────────────────────────────────── */
+
+typedef struct {
+	tessera_version_t *v;
+	uint32_t           cap;
+	uint32_t           max;
+	int                order_bad;
+	uint64_t           root_ino;
+} vload_t;
+
+static int
+vl_inode(void *ctx, const tessera_inode_record_t *r)
+{
+	vload_t *l = ctx;
+	tessera_version_t *v = l->v;
+
+	if (v->n > 0 && r->inode_no <= v->recs[v->n - 1].inode_no) {
+		l->order_bad = 1;
+		return (TESSERA_EINVAL);
+	}
+	if (v->n == l->cap) {
+		uint32_t c = l->cap ? l->cap * 2 : 256;
+		tessera_inode_record_t *nr;
+		if (c > l->max)
+			c = l->max;
+		if (v->n >= c)
+			return (TESSERA_ETOOBIG);
+		nr = tessera_malloc((size_t)c * sizeof(*nr));
+		if (nr == NULL)
+			return (TESSERA_ENOMEM);
+		if (v->n > 0)
+			memcpy(nr, v->recs, (size_t)v->n * sizeof(*nr));
+		if (v->recs != NULL) {
+			tessera_wipe(v->recs, (size_t)v->n * sizeof(*nr));
+			tessera_free(v->recs);
+		}
+		v->recs = nr;
+		l->cap = c;
+	}
+	v->recs[v->n++] = *r;
+	return (TESSERA_OK);
+}
+
+typedef struct {
+	const tessera_ss_walk_t *w;
+	void *inner_ctx;
+} vwrap_t;
+
+/* The caller's visit, unchanged: the load needs its own inode callback. */
+static int
+vl_visit(void *ctx, const tessera_hash_t id)
+{
+	const vwrap_t *x = ((void **)ctx)[0];
+	return (x->w->visit(x->inner_ctx, id));
+}
+
+static int
+vl_fetch(void *ctx, const tessera_hash_t id, const uint8_t **b, size_t *n)
+{
+	const vwrap_t *x = ((void **)ctx)[0];
+	return (x->w->fetch(x->inner_ctx, id, b, n));
+}
+
+static int
+vl_inode_tr(void *ctx, const tessera_inode_record_t *r)
+{
+	return (vl_inode(((void **)ctx)[1], r));
+}
+
+int
+tessera_version_find(const tessera_version_t *v, uint64_t ino)
+{
+	uint32_t lo = 0, hi;
+
+	if (v == NULL)
+		return (-1);
+	hi = v->n;
+	while (lo < hi) {
+		uint32_t mid = lo + (hi - lo) / 2;
+		if (v->recs[mid].inode_no < ino)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return (lo < v->n && v->recs[lo].inode_no == ino ? (int)lo : -1);
+}
+
+void
+tessera_version_free(tessera_version_t *v)
+{
+	if (v == NULL)
+		return;
+	if (v->recs != NULL) {
+		tessera_wipe(v->recs, (size_t)v->n * sizeof(*v->recs));
+		tessera_free(v->recs);
+	}
+	if (v->nlink != NULL)
+		tessera_free(v->nlink);
+	if (v->parent != NULL)
+		tessera_free(v->parent);
+	if (v->rank != NULL)
+		tessera_free(v->rank);
+	memset(v, 0, sizeof(*v));
+}
+
+#define NO_PARENT  UINT32_MAX
+
+/* One directory entry: the child must be in the version; a directory gets
+ * its one parent. */
+/* Pass 1 (`count` 0): checks, and a directory gets its one parent. Pass 2
+ * (`count` 1, reached directories only): links. */
+static int
+ventry(tessera_version_t *v, uint32_t dir, uint64_t child, int count)
+{
+	int c = tessera_version_find(v, child);
+
+	if (c < 0)
+		return (TESSERA_ENOENT);       /* dangling: never the volume's */
+	if ((uint32_t)c == v->root)
+		return (TESSERA_ELOOP);
+	if (!count) {
+		if ((v->recs[c].mode & M_FMT) == M_DIR) {
+			if (v->parent[c] != NO_PARENT)
+				return (TESSERA_EINVAL);  /* a second parent */
+			v->parent[c] = dir;
+		}
+		return (TESSERA_OK);
+	}
+	if ((v->recs[c].mode & M_FMT) == M_DIR)
+		v->nlink[dir]++;              /* the child's ".." */
+	if (v->nlink[c] == UINT32_MAX)
+		return (TESSERA_ETOOBIG);
+	v->nlink[c]++;
+	return (TESSERA_OK);
+}
+
+/* Every entry of directory `dir`, through whatever shape its manifest is. */
+static int
+vdir(const tessera_ss_walk_t *w, tessera_version_t *v, uint32_t dir, int count)
+{
+	wnode_t *stack = NULL;
+	uint32_t sn = 0, scap = 0, steps = 0;
+	uint8_t *pt = NULL;
+	size_t len = 0;
+	int err = TESSERA_OK;
+
+	if (tessera_ct_eq(v->recs[dir].manifest_hash, ZERO32, 32))
+		return (TESSERA_OK);           /* an empty directory */
+	scap = 16;
+	if ((stack = tessera_malloc(scap * sizeof(*stack))) == NULL)
+		return (TESSERA_ENOMEM);
+	memcpy(stack[0].id, v->recs[dir].manifest_hash, 32);
+	sn = 1;
+	while (sn > 0 && err == TESSERA_OK) {
+		tessera_manifest_parser_t *p;
+		tessera_hash_t id;
+
+		if (++steps > w->max_nodes) {
+			err = TESSERA_ETOOBIG;
+			break;
+		}
+		memcpy(id, stack[--sn].id, 32);
+		if ((err = wopen(w, id, &pt, &len)) != TESSERA_OK)
+			break;
+		p = tessera_manifest_parse(pt, len);
+		if (p == NULL) {
+			err = TESSERA_ECORRUPT;
+			break;
+		}
+		uint32_t n = tessera_manifest_parser_count(p);
+		switch (tessera_manifest_parser_kind(p)) {
+		case TESSERA_MFT_DIRECTORY:
+			for (uint32_t i = 0; err == TESSERA_OK; i++) {
+				uint64_t ino;
+				const char *name;
+				uint16_t nl;
+				int r = tessera_manifest_dirent_at(p, i, &ino, &name, &nl);
+				if (r == TESSERA_ENOENT)
+					break;
+				err = r == TESSERA_OK ? ventry(v, dir, ino, count) : r;
+			}
+			break;
+		case TESSERA_MFT_DIRECTORY_2L:
+		case TESSERA_MFT_DIRECTORY_BTREE: {
+			int leaf = tessera_manifest_parser_kind(p) ==
+			    TESSERA_MFT_DIRECTORY_BTREE ?
+			    tessera_manifest_dir_btree_is_leaf(p) : 0;
+			for (uint32_t i = 0; err == TESSERA_OK; i++) {
+				tessera_hash_t child;
+				int r;
+				if (leaf) {
+					uint64_t ino;
+					const char *name;
+					uint16_t nl;
+					r = tessera_manifest_dir_btree_leaf_at(p, i, &ino,
+					    &name, &nl);
+					if (r == TESSERA_ENOENT)
+						break;
+					err = r == TESSERA_OK ? ventry(v, dir, ino, count) : r;
+					continue;
+				}
+				if (tessera_manifest_parser_kind(p) ==
+				    TESSERA_MFT_DIRECTORY_2L) {
+					tessera_dir_bucket_record_t b;
+					if (i >= n)
+						break;
+					r = tessera_manifest_dir_bucket_at(p, i, &b);
+					memcpy(child, b.bucket_manifest_hash, 32);
+				} else {
+					r = tessera_manifest_dir_btree_inner_at(p, i, child);
+					if (r == TESSERA_ENOENT)
+						break;
+				}
+				if (r != TESSERA_OK) {
+					err = r;
+					break;
+				}
+				if (sn == scap) {
+					wnode_t *ns;
+					if (scap >= w->max_nodes) {
+						err = TESSERA_ETOOBIG;
+						break;
+					}
+					ns = tessera_malloc((size_t)scap * 2 * sizeof(*ns));
+					if (ns == NULL) {
+						err = TESSERA_ENOMEM;
+						break;
+					}
+					memcpy(ns, stack, (size_t)sn * sizeof(*ns));
+					tessera_free(stack);
+					stack = ns;
+					scap *= 2;
+				}
+				memcpy(stack[sn++].id, child, 32);
+			}
+			break;
+		}
+		default:
+			err = TESSERA_ENOTDIR;     /* a directory with a file's manifest */
+		}
+		tessera_manifest_parser_free(p);
+		wclose(pt, len);
+		pt = NULL;
+	}
+	wclose(pt, len);
+	tessera_free(stack);
+	return (err);
+}
+
+int
+tessera_version_load(const tessera_ss_walk_t *w, const tessera_hash_t target,
+    tessera_version_t *v)
+{
+	vload_t l;
+	vwrap_t x;
+	void *pair[2];
+	tessera_ss_walk_t ww;
+	uint64_t gen;
+	int err, ri;
+
+	if (w == NULL || v == NULL || target == NULL || w->max_nodes == 0)
+		return (TESSERA_EINVAL);
+	memset(v, 0, sizeof(*v));
+	memset(&l, 0, sizeof(l));
+	l.v = v;
+	l.max = w->max_nodes;
+	x.w = w;
+	x.inner_ctx = w->ctx;
+	pair[0] = &x;
+	pair[1] = &l;
+	ww = *w;
+	ww.visit = vl_visit;
+	ww.fetch = vl_fetch;
+	ww.inode = vl_inode_tr;
+	ww.ctx = pair;
+	if ((err = tessera_ss_walk(&ww, target, &gen)) != TESSERA_OK)
+		goto fail;
+	/* The set's root: read it back out of the set blob's header. */
+	{
+		uint8_t *pt = NULL;
+		size_t plen = 0;
+		if ((err = wopen(w, target, &pt, &plen)) != TESSERA_OK)
+			goto fail;
+		uint64_t root = plen >= TESSERA_INODE_SET_HDR ? get64(pt + 16) : 0;
+		wclose(pt, plen);
+		ri = tessera_version_find(v, root);
+		if (ri < 0) {
+			err = TESSERA_ENOENT;
+			goto fail;
+		}
+		v->root = (uint32_t)ri;
+	}
+	v->nlink = tessera_malloc((size_t)(v->n ? v->n : 1) * sizeof(uint32_t));
+	v->parent = tessera_malloc((size_t)(v->n ? v->n : 1) * sizeof(uint32_t));
+	v->rank = tessera_malloc((size_t)(v->n ? v->n : 1) * sizeof(uint32_t));
+	if (v->nlink == NULL || v->parent == NULL || v->rank == NULL) {
+		err = TESSERA_ENOMEM;
+		goto fail;
+	}
+	for (uint32_t i = 0; i < v->n; i++) {
+		v->nlink[i] = 0;
+		v->parent[i] = NO_PARENT;
+	}
+	/* Pass 1: every entry checked, each directory's one parent. */
+	for (uint32_t i = 0; i < v->n; i++)
+		if ((v->recs[i].mode & M_FMT) == M_DIR &&
+		    (err = vdir(w, v, i, 0)) != TESSERA_OK)
+			goto fail;
+	/* Which directories reach the root; a cycle never does, in n steps.
+	 * rank[] marks reached directories for now. */
+	for (uint32_t i = 0; i < v->n; i++) {
+		uint32_t at = i, steps = 0;
+
+		v->rank[i] = 0;
+		if ((v->recs[i].mode & M_FMT) != M_DIR)
+			continue;
+		while (at != v->root && v->parent[at] != NO_PARENT) {
+			at = v->parent[at];
+			if (++steps > v->n) {
+				err = TESSERA_ELOOP;
+				goto fail;
+			}
+		}
+		v->rank[i] = at == v->root;
+	}
+	/* Pass 2: links, from reached directories only. */
+	for (uint32_t i = 0; i < v->n; i++) {
+		if (!v->rank[i])
+			continue;
+		v->nlink[i] += 2;              /* "." and its name in its parent
+		                                * (the root: its own "..") */
+		if (i != v->root)
+			v->nlink[i] -= 1;      /* its name is counted by the parent */
+		if ((err = vdir(w, v, i, 1)) != TESSERA_OK)
+			goto fail;
+	}
+	/* Numbers for a restore: reached non-root inodes in order. Unreached
+	 * ones (an unlinked-but-open file, a cut-off subtree) are dropped. */
+	{
+		uint32_t next = 0;
+		for (uint32_t i = 0; i < v->n; i++) {
+			int reached = (v->recs[i].mode & M_FMT) == M_DIR ?
+			    v->rank[i] != 0 : v->nlink[i] > 0;
+			if (i == v->root)
+				v->rank[i] = NO_PARENT;
+			else if (!reached) {
+				v->unreached++;
+				v->nlink[i] = 0;
+				v->rank[i] = NO_PARENT;
+			} else
+				v->rank[i] = next++;
+		}
+	}
+	(void)gen;
+	return (TESSERA_OK);
+fail:
+	tessera_version_free(v);
+	return (err);
+}
+
+uint64_t
+tessera_version_renumber(const tessera_version_t *v, uint64_t ino,
+    uint64_t root_to, uint64_t first_free)
+{
+	int i = tessera_version_find(v, ino);
+	uint64_t rank = 0;
+
+	if (i < 0)
+		return (0);
+	if ((uint32_t)i == v->root)
+		return (root_to);
+	if (v->rank[i] == NO_PARENT)
+		return (0);
+	rank = v->rank[i];
+	return (first_free + rank);
 }
