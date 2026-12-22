@@ -133,7 +133,10 @@ fn press_ok(p: &str) -> bool {
     p.len() == PRESS_HEX && p.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
-/// Whether `caller` may make `req`, and what its answer may show. A
+/// Whether `caller` may make `req`, and what its answer may show. The
+/// login uid sees every persona because no app code runs as it; horreumd
+/// refuses a login uid the launch registry also lists as an instance or a
+/// workspace, so that stays true. A
 /// refusal is the words to answer with. Fields are checked here too, so
 /// the daemon only ever sees well-formed names.
 pub fn allowed(caller: &Caller, req: &Request) -> Result<Scope, String> {

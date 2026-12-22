@@ -834,3 +834,16 @@ caught):
   (tested against FreeBSD's `_IOC` encoding), and `Device` (FreeBSD only,
   type-checked with `-Zbuild-std --target x86_64-unknown-freebsd`).
   BK_LIST's disk sizes come with B2b.
+- B2a review (no High or Medium) taken in. Days are the person's local
+  days (`retention::Local`, `localtime_r`, so DST is right) and weeks are
+  ISO weeks starting on Monday. A full disk with no weekly version gives up
+  its oldest daily one, then the oldest of the last day, so copies go on.
+  A time past a later version's, or past now (a clock set ahead), is taken
+  down to it, so such versions age out. The login uid's `Scope::All` holds
+  because no app code runs as it, and horreumd will refuse a login uid that
+  the registry also lists as an instance. Owed with horreumd: the press is
+  spent with Sigillum, bound to (disk, persona, generation), with a test
+  that an unspent token is refused. 19 host tests now, 9 planted faults.
+- B2b, first part: BK_LIST also answers the disk's `vol_bytes` and
+  `vol_free` (physical; a backup disk is never jail-visible), and
+  `horreum::dev::Device::list` returns them.

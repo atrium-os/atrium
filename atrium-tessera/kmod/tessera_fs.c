@@ -40233,6 +40233,18 @@ tessera_bk_list_ioctl(struct tessera_bk_list *a)
 		    a->cap, &n));
 	tessera_bk_roots_done(p, bytes);
 	sx_xunlock(&tessera_bk_roots_sx);
+	if (rc == 0) {
+		/* The disk's physical size and free space, for horreumd's
+		 * retention (backup.md §13.3); this is a backup disk, never a
+		 * jail-visible mount, so it is no dedup oracle for an app. */
+		struct tessera_mount *t = VFSTOTESSERA(mp);
+		uint64_t fr = t->extent_alloc != NULL ?
+		    tessera_extent_free_blocks(t->extent_alloc) :
+		    t->sb.pack_zone_length;
+		a->vol_bytes = t->sb.total_sectors * TESSERA_SECTOR_SIZE;
+		a->vol_free = MIN(fr, t->sb.total_sectors) *
+		    TESSERA_SECTOR_SIZE;
+	}
 	vfs_unbusy(mp);
 	k = MIN(n, a->cap);
 	if (rc == 0 && k > 0) {

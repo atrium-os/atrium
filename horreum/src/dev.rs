@@ -33,6 +33,8 @@ pub struct List {
     pub cap: u32,
     pub n: u32,
     pub out: *mut Version,
+    pub vol_bytes: u64,
+    pub vol_free: u64,
 }
 
 /// `struct tessera_bk_retire`.
@@ -61,7 +63,15 @@ const _: () = assert!(std::mem::size_of::<Version>() == 48);
 const _: () = assert!(std::mem::size_of::<Retire>() == 32);
 const _: () = assert!(std::mem::size_of::<Restore>() == 48);
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<List>() == 40);
+const _: () = assert!(std::mem::size_of::<List>() == 56);
+
+/// A BK_LIST answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listed {
+    pub versions: Vec<Version>,
+    pub bytes: u64,
+    pub free: u64,
+}
 
 /// The most versions BK_LIST answers at once (backup.h).
 pub const LIST_MAX: u32 = 4096;
@@ -140,12 +150,21 @@ mod device {
             step(self.ioctl(BK_COPY, &mut c).map(|()| c))
         }
 
-        /// The group's versions on `vol`, newest first.
-        pub fn list(&self, vol: [u8; 16], group: u64) -> Result<Vec<Version>, i32> {
+        /// The group's versions on `vol`, newest first, and the disk's
+        /// size and free bytes.
+        pub fn list(&self, vol: [u8; 16], group: u64) -> Result<Listed, i32> {
             let mut buf = vec![Version::default(); LIST_MAX as usize];
-            let mut l = List { vol_uuid: vol, group, cap: LIST_MAX, n: 0, out: buf.as_mut_ptr() };
+            let mut l = List {
+                vol_uuid: vol,
+                group,
+                cap: LIST_MAX,
+                n: 0,
+                out: buf.as_mut_ptr(),
+                vol_bytes: 0,
+                vol_free: 0,
+            };
             self.ioctl(BK_LIST, &mut l)?;
-            Ok(listed(&buf, l.n)?.to_vec())
+            Ok(Listed { versions: listed(&buf, l.n)?.to_vec(), bytes: l.vol_bytes, free: l.vol_free })
         }
 
         pub fn retire(&self, vol: [u8; 16], group: u64, generation: u64) -> Result<(), i32> {
@@ -167,11 +186,11 @@ mod tests {
     use super::*;
 
     /// The numbers backup.h's `_IOWR('B', 1, struct tessera_bk_copy)` and
-    /// the rest make on FreeBSD (len 64, 40, 32, 48).
+    /// the rest make on FreeBSD (len 64, 56, 32, 48).
     #[test]
     fn ioctl_numbers() {
         assert_eq!(BK_COPY, 0xc040_4201);
-        assert_eq!(BK_LIST, 0xc028_4202);
+        assert_eq!(BK_LIST, 0xc038_4202);
         assert_eq!(BK_RETIRE, 0x8020_4203);
         assert_eq!(BK_RESTORE, 0xc030_4204);
     }

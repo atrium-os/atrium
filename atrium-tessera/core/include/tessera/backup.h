@@ -41,7 +41,8 @@ struct tessera_bk_copy {
 };
 #define TESSERA_BK_COPY     _IOWR('B', 1, struct tessera_bk_copy)
 
-/* The versions of a group on a backup disk, newest first. */
+/* The versions of a group on a backup disk, newest first, and the disk's
+ * size and free space in bytes (for horreumd's retention). */
 struct tessera_bk_version {
 	uint64_t generation;
 	uint64_t time_ns;
@@ -53,6 +54,8 @@ struct tessera_bk_list {
 	uint32_t cap;                 /* entries `out` holds, at most 4096 */
 	uint32_t n;                   /* out */
 	struct tessera_bk_version *out;
+	uint64_t vol_bytes;           /* out */
+	uint64_t vol_free;            /* out */
 };
 #define TESSERA_BK_LIST     _IOWR('B', 2, struct tessera_bk_list)
 
