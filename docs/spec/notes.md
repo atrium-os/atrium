@@ -1,6 +1,7 @@
 # Notes (`atrium-notes`, `org.atrium.notes`)
 
-> **Status.** Proposal 2026-12-22, for review and Shankar's answers to §8.
+> **Status.** Proposal 2026-12-22, reviewed (§9); N1 storage built;
+> waiting on Shankar's answers to §8.
 > Item 7 of the everyday-apps list (image-viewer.md §8).
 
 ## 1. What it is
@@ -35,12 +36,28 @@ It is not Write (documents you name, format and print) and not Text Editor
 - Every write is atomic: a fresh `O_EXCL` temporary in the same directory,
   `write`, `fsync`, `rename`, `fsync` of the directory. Notes owns the
   directory, so unlike Text Editor it can rename (no torn notes).
-- Saving is automatic: 1 s after the last key, on switching note, on
-  hiding the window and on close. Nothing is ever asked "save?".
-- Recently deleted: Delete moves the file to `$HOME/notes/deleted/<id>.md`
-  and records when; Put Back moves it back; entries older than 30 days are
-  removed at start and once an hour. Empty Recently deleted removes all,
-  after an ask band.
+- Saving is automatic: 1 s after the last key (a note over 64 KiB at most
+  every 10 s while typing), on switching note, on hiding the window and on
+  close, on a worker thread so typing never waits on `fsync`. Nothing is
+  ever asked "save?".
+- Recently deleted: Delete moves the file to `$HOME/notes/deleted/<id>.md`,
+  records when, and sets the file's time to then (so a rebuilt index keeps
+  it); Put Back moves it back; entries older than 30 days are removed from
+  Notes at start and once an hour. Empty Recently deleted removes all,
+  after an ask band. When Recently deleted is full, Delete asks first
+  ("Recently deleted is full: its oldest note will be removed").
+- **Removed is not erased** (review M1): Tessera keeps snapshots of the
+  app's data (three, for 7 days) and shared blobs until they are
+  collected, so a note removed from Notes, and every autosaved version of
+  it, can stay on the disk that long, sealed in the persona's key group.
+  Erasure on demand comes with locked notes (§7): their key in Arca, and
+  removing the key is the erasure.
+- **One writer** (review M2): the store holds `flock` on
+  `$HOME/notes/.lock` while it is open. A second Notes (a restart racing
+  the old one, or the `notes` command in Notes' console, §6) opens it
+  read-only and says so.
+- Only regular `<32 hex>.md` files are read, opened with `O_NOFOLLOW`;
+  stale temporaries are removed by the writer at start.
 - Bounds: 4096 notes (and 4096 in Recently deleted), 1 MiB a note, 64 MiB
   in all. At a bound: "Notes is full: delete some notes first" and nothing
   is lost (typing past 1 MiB in a note is refused with words, as a paste
@@ -54,7 +71,7 @@ It is not Write (documents you name, format and print) and not Text Editor
   field, New (accent), and the palette button.
 - Left, the list: pinned notes first, then by last change; each row is the
   title and a line of "when · first words". Search filters by title and
-  text (case and accents folded, one pass over each note, as Text Editor's
+  text (Text Editor's per-character case folding, one pass over each note, as its
   find), and the matches are marked in the note.
 - Right, the note: Pergola `CodeGrid` without line numbers, wrapped, with
   Markdown shown as typed (headings larger is later, §7). Ctrl+L turns the
@@ -85,9 +102,13 @@ The notes are in Notes' own jail, so a command in a workspace can't read
 them, and should not without the person's say: a workspace runs code the
 person didn't write (the review premise, cd4703842). Three ways, §8 Q2:
 
-- **(a) None at first (recommended).** Export and Import cover moving
-  notes out and in; `atrium-notes --check DIR` (no window) checks a notes
-  directory for the bounds and format, for tests and for a backup to use.
+- **(a) The `notes` command in Notes' own console (recommended, from the
+  review).** The bundle carries `bin/notes`: `list`, `show ID`, `new
+  TEXT|-`, `export ID`, `import FILE`, `delete ID`, `restore ID`, on the
+  same store with the same lock and bounds. It runs where the window runs,
+  in Notes' jail, through the Terminal's console for Notes (H5), so it
+  adds no new trust: a workspace still reaches nothing. Notes is therefore
+  not system-granted (it holds only the person's own data).
 - (b) `notes` in a workspace, press-gated like `arca-pass`
   (passwords.md §12): the generic `WorkspaceAsk` relay, with Notes as a
   service. Needs Notes to serve a socket while it runs, or a small
@@ -112,12 +133,24 @@ person didn't write (the review premise, cd4703842). Three ways, §8 Q2:
 1. **Where notes live.** Notes' own private store, one Markdown file per
    note, with Export/Import (recommended), or a Notes folder in your home
    folder (§6 c).
-2. **A `notes` command in workspaces.** None at first (recommended), or
-   press-gated like `arca-pass` (§6 b).
+2. **The command.** `notes` in Notes' own console only (recommended), or
+   also in workspaces, press-gated like `arca-pass` (§6 b).
 3. **Locked notes** (sealed in Arca): later (recommended), or in the
    first build.
 
-## 9. Build order
+## 9. Design review taken in (2026-12-22)
+
+Review: docs/reviews/2026-12-22-notes-design-review.md (no High). M1
+retention said (§3), M2 the lock (§3, built in N1), the Lows in §3 and
+§4 (link-free scan, deletion time on the file, ask when Recently deleted
+is full, saving on a worker, bidi out of titles, Text Editor's folding for
+search), and §6 (a) as the console command.
+
+N1 built: `atrium-notes/src/store.rs`, 7 host tests in `tests/store.rs`
+(a torn temporary and a bad index lose only pins; unreadable files and
+links; Recently deleted's time survives a rebuild; bounds; the lock).
+
+## 9a. Build order
 
 N1 storage (`src/store.rs`: atomic write, index, bounds, Recently deleted,
 rebuild; host tests with a temp dir, including a torn temporary and a
