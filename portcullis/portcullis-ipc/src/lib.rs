@@ -274,6 +274,23 @@ pub enum Request {
         persona:  String,
     },
 
+    /// ★ limend only: the provider of a pinned Limen role (contacts.md
+    /// §14), `org.atrium.contacts` for `contact-picker` and
+    /// `contact-field`, for the embed's parent `serves`. portcullisd starts
+    /// it only when `serves` is a launched app, `app_id` is the pinned
+    /// app for `role` and is installed by the pinned publisher. It runs the
+    /// role's entry as `app_id`'s own uid in the **parent's** person and
+    /// persona (never a persona limend names), with only what the role
+    /// needs mounted. The handoff is `ExecInstance`'s, answered
+    /// `ReadyForFdsAs`; the channel limend hands over is how limend knows
+    /// the provider, and the jail goes when limend hangs up.
+    ExecRoleProvider {
+        app_id:   String,
+        role:     String,
+        instance: Option<String>,
+        serves:   u32,
+    },
+
     /// ★ One of the caller's own workers (app-composition.md §4.1,
     /// dev-tools-plan.md M5): `worker` names a `[[workers]]` entry of the
     /// caller's INSTALLED manifest, the caller being the launched app its

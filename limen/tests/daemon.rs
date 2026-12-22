@@ -28,6 +28,8 @@ const W_OTHER: WindowToken = [2; 16];
 const W_ARCA: WindowToken = [3; 16];
 const W_VIEWER: WindowToken = [4; 16];
 const CURIA_UID: u32 = 2100;
+const CONTACTS_WORK_UID: u32 = 2200;
+const W_CONTACTS: WindowToken = [12; 16];
 const W_CURIA: WindowToken = [11; 16];
 
 /// frescod: window tokens → owner uids; records binds.
@@ -57,7 +59,7 @@ impl Compositor for Fresco {
         self.1.lock().unwrap().pressed.contains(&w)
     }
     fn spend_press(&mut self, w: WindowToken, ms: u32) -> bool {
-        assert_eq!(ms, catalogue::ISLAND_PRESS_MS);
+        assert!([catalogue::ISLAND_PRESS_MS, catalogue::CONTACT_PRESS_MS].contains(&ms));
         let mut g = self.1.lock().unwrap();
         let before = g.pressed.len();
         g.pressed.retain(|&p| p != w);
@@ -125,6 +127,15 @@ impl Launcher for Launch {
         }
         self.launch(app, embed, ch)
     }
+    /// A pinned role: this stand-in for portcullisd starts Contacts for
+    /// the mail app (in Work) only, as Work's Contacts uid.
+    fn launch_role(&mut self, app: &str, role: &str, embed: EmbedId, ch: UnixStream, parent: u32) -> Result<u32, String> {
+        assert_eq!(app, catalogue::CONTACTS);
+        assert!(role.starts_with("contact-"));
+        if parent != APP { return Err("not a launched app".into()) }
+        self.0.send((embed, ch)).unwrap();
+        Ok(CONTACTS_WORK_UID)
+    }
     fn end(&mut self, embed: EmbedId) { self.1.lock().unwrap().push(embed) }
     /// This stand-in's jails all use 70 MiB of a 1 GiB cap.
     fn usage(&mut self, _embed: EmbedId) -> Option<Box<dyn limen::daemon::UsageProbe>> {
@@ -158,6 +169,7 @@ impl World {
             g.0.insert(W_NOTES, NOTES_UID);
             g.0.insert(W_PRINT, PRELUM_UID);
             g.0.insert(W_CURIA, CURIA_UID);
+            g.0.insert(W_CONTACTS, CONTACTS_WORK_UID);
         }
         let (tx, rx) = mpsc::channel();
         let ended = Arc::new(Mutex::new(Vec::new()));
@@ -172,6 +184,7 @@ impl World {
             SHARE_UID => Some(("ana".into(), catalogue::SHARE.into())),
             PRELUM_UID => Some(("ana".into(), catalogue::PRELUM.into())),
             CURIA_UID => Some(("ana".into(), catalogue::CURIA.into())),
+            CONTACTS_WORK_UID => Some(("ana".into(), catalogue::CONTACTS.into())),
             _ => None,
         });
         let defaults = Box::new(|_: &str, role: &str| match role {
@@ -1517,4 +1530,70 @@ fn the_next_standby_waits_until_the_island_has_started() {
     // ...and then the standby comes.
     assert!(w.launched.recv_timeout(Duration::from_secs(2)).is_ok());
     eventually("the standby is registered", || w.shared.standby_ready(4101));
+}
+
+#[test]
+fn contacts_are_drawn_by_a_launched_contacts_and_the_parent_gets_only_answers() {
+    use limen::contacts::{Field, Kind, Person, ToChild, ToParent, Value};
+    let w = World::new();
+    // Contacts' own uid can't become the provider by asking (its console
+    // runs code as that uid): only a launched one is.
+    for role in ["contact-picker", "contact-field"] {
+        assert!(matches!(provider(w.connect(CONTACTS_WORK_UID), role), Err(Error::Refused(r)) if r == refusal::NOT_PROVIDER), "{role}");
+    }
+    let mut app = w.parent(APP);
+    // The launcher decides the persona; one it won't start for gets none.
+    let mut other = w.parent(OTHER);
+    assert_eq!(refused(other.request("contact-field", W_OTHER)), refusal::LAUNCH_FAILED);
+
+    // The field.
+    let e = app.request("contact-field", W_APP).unwrap();
+    let (spawned, mut field) = w.spawned();
+    assert_eq!(e, spawned);
+    assert!(matches!(next_c(&mut field), ChildEvent::Attach { role, parent_uid: APP, .. } if role == "contact-field"));
+    let cands = ToChild::Candidates { list: vec![] }.encode();
+    assert_eq!(refused(app.send(e, cands.clone())), refusal::MALFORMED, "candidates before the field");
+    assert_eq!(refused(app.send(e, ToChild::Pick { fields: vec![Field::Email], multiple: false, title: String::new() }.encode())), refusal::MALFORMED);
+    assert_eq!(refused(app.send(e, b"junk".to_vec())), refusal::MALFORMED);
+    app.send(e, ToChild::Field { kind: Kind::Email, placeholder: "To".into() }.encode()).unwrap();
+    assert!(matches!(next_c(&mut field), ChildEvent::Message { .. }));
+    app.send(e, cands).unwrap();
+    assert!(matches!(next_c(&mut field), ChildEvent::Message { .. }));
+    assert_eq!(refused(app.send(e, ToChild::Field { kind: Kind::Phone, placeholder: String::new() }.encode())), refusal::MALFORMED, "asked once");
+    let chosen = ToParent::Chosen { name: "Ada".into(), value: "ada@example.org".into() };
+    assert_eq!(refused(field.emit(e, chosen.encode())), refusal::NOT_ATTACHED, "not before it is on screen");
+    field.ready(e, W_CONTACTS).unwrap();
+    app.place(e, RECT).unwrap();
+    assert_eq!(next_p(&mut app), ParentEvent::Attached { embed: e });
+    let book = ToParent::Picked { people: vec![Person { name: "Ada".into(), values: vec![Value { field: Field::Email, label: String::new(), value: "ada@example.org".into() }] }] };
+    assert_eq!(refused(field.emit(e, book.encode())), refusal::MALFORMED, "the book through a field");
+    assert_eq!(refused(field.emit(e, b"ada@ex".to_vec())), refusal::MALFORMED, "typing");
+    field.emit(e, chosen.encode()).unwrap();
+    field.emit(e, chosen.encode()).unwrap();
+    for _ in 0..2 {
+        assert!(matches!(next_p(&mut app), ParentEvent::Message { bytes, .. } if bytes == chosen.encode()));
+    }
+    app.detach(e).unwrap();
+    assert_eq!(next_p(&mut app), ParentEvent::Detached { embed: e });
+
+    // The picker: opens only on a press in the parent's window, spends it,
+    // and answers once with only the fields asked.
+    let e = app.request("contact-picker", W_APP).unwrap();
+    let (_, mut picker) = w.spawned();
+    let _ = next_c(&mut picker);
+    let pick = ToChild::Pick { fields: vec![Field::Email], multiple: false, title: "Add people".into() };
+    assert_eq!(refused(app.send(e, pick.encode())), refusal::NO_PRESS);
+    w.fresco.1.lock().unwrap().pressed.push(W_APP);
+    app.send(e, pick.encode()).unwrap();
+    assert!(matches!(next_c(&mut picker), ChildEvent::Message { .. }));
+    assert_eq!(refused(app.send(e, pick.encode())), refusal::MALFORMED, "one pick per sheet");
+    picker.ready(e, W_CONTACTS).unwrap();
+    app.place(e, RECT).unwrap();
+    assert_eq!(next_p(&mut app), ParentEvent::Attached { embed: e });
+    let phone = ToParent::Picked { people: vec![Person { name: "Ada".into(), values: vec![Value { field: Field::Phone, label: String::new(), value: "+44".into() }] }] };
+    assert_eq!(refused(picker.emit(e, phone.encode())), refusal::MALFORMED, "a field not asked for");
+    assert_eq!(refused(picker.emit(e, chosen.encode())), refusal::MALFORMED);
+    picker.emit(e, book.encode()).unwrap();
+    assert!(matches!(next_p(&mut app), ParentEvent::Message { bytes, .. } if bytes == book.encode()));
+    assert_eq!(refused(picker.emit(e, ToParent::Cancelled.encode())), refusal::MALFORMED, "answered once");
 }

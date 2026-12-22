@@ -4,8 +4,8 @@
 > the picker and completion (§9 Q1(a), Q2(a)), CardDAV later and Mail's
 > history kept as Mail's (Q3(a), Q4(a)). Completion is drawn in a
 > `contact-field` slot per the design review (§10). C0 (§11), C1
-> (§12) and C2 (§13) built, not yet run in a VM; C3 planned (§14),
-> in review.
+> (§12) and C2 (§13) built, not yet run in a VM; C3 planned (§14) and
+> reviewed; C3a (Limen roles and wire) built, C3b next.
 > Item 10 of the everyday-apps list (image-viewer.md §8). Closes Mail's
 > open D8 for contacts (mail.md §14.2, §17 D8); Calendar's CalDAV stays
 > its own (calendar.md §6).
@@ -364,8 +364,36 @@ provider mode, not a separate `album-ui` system bundle.
   parent messages and checks the parent got only committed values.
 - **Bounds and rate.** The field asks Album (`Find`, 8 answers) at most 10
   times a second, from inside the slot; the parent can't make it ask.
+- **Review of this plan** (7e2eb6bc6, accepted; no High):
+  - C3-M1: limend knows the provider by the channel it launched, never
+    by uid; the console runs code as the same uid. `ExecRoleProvider`
+    hands the child one end of a socketpair; limend binds the embed to
+    the other end and refuses `Provide` for a Pinned role on its
+    listener; frescod binds the slot surface to that connection. Test: a
+    connection of the matching uid that limend didn't start is refused
+    for both roles.
+  - C3-L1: provider mode mounts `contacts-read.sock`, which albumd serves
+    only `Find` and `GetMany` on (told apart by listener), so a bug in the
+    provider can't write the book or keep Mail's candidates in it.
+  - Side channels of the field: frescod sends keys and IME only to the
+    focused slot, the parent gets no key event or wake meanwhile (test);
+    `Height` counts committed chips only, never wrapped typing; `Height`
+    and `Left` go only on a commit or Tab; the slot's accessibility nodes
+    stay out of the parent's tree; candidates are never echoed, so the
+    parent can't tell which of its own matched.
 - **Build order.** C3a limen roles, provider kind and wire, with host
   tests; C3b portcullisd `ExecRoleProvider` and the Album mount for it;
   C3c `contacts-ui` (picker sheet and field); C3d Mail's To/Cc/Bcc and
   Calendar's attendees on the field, and Mail's "Add from Contacts" on
   the picker.
+
+**C3a as built.** `limen/src/contacts.rs` (messages, bounds, `ToParent::fits`),
+`catalogue::Provider::Pinned`, the two roles and `CONTACT_PRESS_MS`, the
+`Launcher::launch_role` hook and portcullis-ipc `ExecRoleProvider { app_id, role,
+instance, serves }` (portcullisd still refuses it: C3b). limend checks both
+directions (limen.md §2.10). Tests: `limen` unit tests for the wire, and
+`contacts_are_drawn_by_a_launched_contacts_and_the_parent_gets_only_answers` in
+`tests/daemon.rs` (Contacts' uid can't Provide; field order; no answer before
+attach; the picker needs and spends a press, answers once, only asked fields);
+four mutants (no `fits`, no press, picker answering twice, Provide for Pinned)
+each fail it.

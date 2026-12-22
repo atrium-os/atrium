@@ -5288,7 +5288,7 @@ fn handle(req: Request, user: &str, shared: &Mutex<Tenants>) -> Response {
          * socket this handler does not. Reaching here means that routing was
          * removed — refuse rather than fall through to something that cannot
          * receive the caller's descriptors. */
-        Request::ExecInstance { .. } | Request::ExecSettingsPane { .. } => Response::Error {
+        Request::ExecInstance { .. } | Request::ExecSettingsPane { .. } | Request::ExecRoleProvider { .. } => Response::Error {
             message: "ExecInstance must be routed through the fd-passing path".into(),
         },
         Request::OpenCdm { .. } => Response::Error {

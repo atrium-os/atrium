@@ -112,6 +112,13 @@ impl Launcher for Portcullis {
         self.start_as(Exec::SettingsPane, app, embed, channel, Some(parent_uid), Some(persona), None, None)
     }
 
+    /// A pinned role's provider (contacts.md §14): portcullisd checks the
+    /// parent, the publisher pin and the role, and runs the role's entry
+    /// as the app's uid in the parent's own person and persona.
+    fn launch_role(&mut self, app: &str, role: &str, embed: EmbedId, channel: UnixStream, parent_uid: u32) -> Result<u32, String> {
+        self.start_as(Exec::Role(role_id(role)?), app, embed, channel, Some(parent_uid), None, None, None)
+    }
+
     fn launch_island(&mut self, embed: EmbedId, channel: UnixStream, parent_uid: u32, fetch: UnixStream, memory_mb: Option<u64>) -> Result<u32, String> {
         self.start_as(Exec::Instance, crate::catalogue::NAVIGATOR_ENGINE, embed, channel, Some(parent_uid), None, Some(fetch), memory_mb)
     }
@@ -175,6 +182,17 @@ enum Exec {
     /// `ExecSettingsPane`: an app's settings pane, which portcullisd runs
     /// with no capability of the app's, so with no app socket.
     SettingsPane,
+    /// `ExecRoleProvider`: a pinned role's entry, in the parent's persona.
+    Role(&'static str),
+}
+
+/// The catalogue's own name for a pinned role, so the request carries a
+/// `'static` the catalogue checked.
+fn role_id(role: &str) -> Result<&'static str, String> {
+    match crate::catalogue::role(role) {
+        Some(r) if matches!(r.provider, crate::catalogue::Provider::Pinned(_)) => Ok(r.name),
+        _ => Err(format!("{role} is not a pinned role")),
+    }
 }
 
 impl Exec {
@@ -186,6 +204,9 @@ impl Exec {
             (Exec::SettingsPane, Some(serves), Some(persona)) =>
                 Request::ExecSettingsPane { app_id: app.to_string(), instance, serves, persona: persona.to_string() },
             (Exec::SettingsPane, ..) => return Err(io::Error::other("a settings pane serves a parent in a persona")),
+            (Exec::Role(role), Some(serves), None) =>
+                Request::ExecRoleProvider { app_id: app.to_string(), role: role.to_string(), instance, serves },
+            (Exec::Role(_), ..) => return Err(io::Error::other("a role provider serves a parent, in the parent's persona")),
             (Exec::Instance, ..) => Request::ExecInstance {
                 app_id: app.to_string(),
                 instance,

@@ -405,6 +405,19 @@ No message carries the secret.
 Defined in [vestibulum.md](vestibulum.md) §7. It has `Begin { service, hints }` from parent
 to child, and `Done { result }`, `Cancelled` or `Error` from child to parent.
 
+### 2.10 `contact-picker` and `contact-field`
+
+Defined in [contacts.md](contacts.md) §14 and built as `limen::contacts`. Their provider
+kind is **pinned**: one signed app (`org.atrium.contacts`), which limend launches afresh
+for each embed through portcullisd's `ExecRoleProvider`, as that app's uid in the
+parent's own person and persona. No connection can register for a pinned role, since
+the app's console runs code as the same uid; limend knows the provider only by the
+channel it launched. Unlike other roles, limend decodes these messages: the parent's
+first message says what it asks (`Pick` or `Field`), a picker opens only on a press in
+the parent's window within `CONTACT_PRESS_MS` and answers once, a field then takes
+`Candidates` and `Clear`, and the child's messages reach the parent only when they
+answer what was asked (`ToParent::fits`) and the slot is attached.
+
 ## 3. Providers of user roles
 
 ### 3.1 In the app manifest
