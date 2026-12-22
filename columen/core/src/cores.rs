@@ -141,9 +141,12 @@ pub trait Hardware {
     /// Tell the IOMMU to forget everything of the DMA domain.
     fn device_forget_domain<M: Mem>(&mut self, mem: &M, domain: Header);
     /// Tell the IOMMU that what the devices of this group ask goes
-    /// through the DMA domain from now on, or with none that all of it
-    /// is refused, and to forget which it was before.
-    fn device_set<M: Mem>(&mut self, mem: &M, group: u16, domain: Option<Header>);
+    /// through the DMA domain from now on, walked from the domain's
+    /// top table, which is the second; or with none (the group is
+    /// attached to no domain, or to one that has no top table) that
+    /// all of it is refused. And to forget what it had read of the
+    /// group before.
+    fn device_set<M: Mem>(&mut self, mem: &M, group: u16, to: Option<(Header, Header)>);
     /// Queue, behind everything asked of the IOMMU so far, a request to
     /// report completion with this number: the serial number of the
     /// record that waits. The report comes back as
@@ -177,7 +180,7 @@ impl Hardware for Never {
     fn forget_space<M: Mem>(&mut self, _: &M, _: u32, _: Header) {}
     fn device_forget<M: Mem>(&mut self, _: &M, _: Header, _: u64, _: u8) {}
     fn device_forget_domain<M: Mem>(&mut self, _: &M, _: Header) {}
-    fn device_set<M: Mem>(&mut self, _: &M, _: u16, _: Option<Header>) {}
+    fn device_set<M: Mem>(&mut self, _: &M, _: u16, _: Option<(Header, Header)>) {}
     fn device_wait(&mut self, _: u64) {}
     fn load_root<M: Mem>(&mut self, _: &M, _: u32, _: Option<Header>) {}
     fn load_registers<M: Mem>(&mut self, _: &M, _: u32, _: Header) {}
@@ -1507,7 +1510,11 @@ impl<M: Mem> Kernel<M> {
                 Some(device) => device.attached(&self.mem, self.keys)?,
                 None => None,
             };
-            hw.device_set(&self.mem, n, domain);
+            let to = match domain {
+                Some(d) => d.top(&self.mem, self.keys)?.map(|top| (d, top)),
+                None => None,
+            };
+            hw.device_set(&self.mem, n, to);
         }
         self.changed = Default::default();
         Ok(())

@@ -2707,10 +2707,10 @@ struct Hw {
     /// Commands the IOMMU has not completed.
     pending: Vec<DeviceCommand>,
     /// The device table, as the kernel had it written: the domain in
-    /// front of each group, by header. And what the IOMMU has read of
-    /// it and remembers.
-    table: [Option<u64>; GROUPS],
-    entries: [Option<u64>; GROUPS],
+    /// front of each group and its top table, by header. And what the
+    /// IOMMU has read of it and remembers.
+    table: [Option<(u64, u64)>; GROUPS],
+    entries: [Option<(u64, u64)>; GROUPS],
     device_sets: u64,
     /// The top table each core walks from, and the thread whose
     /// registers each has loaded, by header; as the kernel said.
@@ -2962,15 +2962,19 @@ impl Hardware for Hw {
         self.pending.push(DeviceCommand::Domain(domain.at().raw()));
     }
 
-    fn device_set<M: Mem>(&mut self, mem: &M, group: u16, domain: Option<Header>) {
+    fn device_set<M: Mem>(&mut self, mem: &M, group: u16, to: Option<(Header, Header)>) {
         self.device_sets += 1;
         if let Some(under) = &mut self.under {
-            let did = under.told(0, |m| m.device_set(mem, group, domain));
+            let did = under.told(0, |m| m.device_set(mem, group, to));
             assert_eq!(did, []);
         }
-        // Only a domain that still stands is put in front of a group.
-        assert!(domain.is_none_or(|d| d.kind(mem).unwrap() == ObjectType::DmaDomain));
-        self.table[usize::from(group)] = domain.map(|d| d.at().raw());
+        // Only a domain that still stands is put in front of a group,
+        // with the top table it has.
+        if let Some((domain, top)) = to {
+            assert_eq!(domain.kind(mem).unwrap(), ObjectType::DmaDomain);
+            assert_eq!(domain.top(mem, KEYS).unwrap(), Some(top));
+        }
+        self.table[usize::from(group)] = to.map(|(d, top)| (d.at().raw(), top.at().raw()));
         self.pending.push(DeviceCommand::Entry(group));
     }
 
@@ -3083,6 +3087,9 @@ struct CoreSeen {
     /// a group the kernel had already taken from the domain.
     attach_waited: u64,
     detach_waited: u64,
+    /// A top table went into a domain with a device attached, and the
+    /// call waited for the IOMMU.
+    top_waited: u64,
     device_blocked: u64,
     device_late: u64,
     trap_calls: u64,
@@ -3591,6 +3598,7 @@ impl World {
             match op {
                 Op::Attach(..) => cored.seen.attach_waited += 1,
                 Op::Detach(..) => cored.seen.detach_waited += 1,
+                Op::MapTable(_, _, TableAt::Top) => cored.seen.top_waited += 1,
                 _ => {}
             }
         }
@@ -4017,6 +4025,11 @@ impl World {
     /// capability in the slot.
     fn device_touch(&mut self, slot: SlotRef) -> bool {
         let found = self.walk_to(slot, true);
+        let top_now = found.and_then(|(held, _)| {
+            let mem = self.kernel.mem();
+            let domain = self.headers.values().find(|h| h.at().raw() == held.space)?;
+            domain.top(mem, KEYS).unwrap().map(|t| t.at().raw())
+        });
         let cored = self.cored.as_deref_mut().unwrap();
         // The IOMMU reads the entry of each group the domain stands in
         // front of, and lets through a device it remembers the domain
@@ -4025,15 +4038,21 @@ impl World {
         let found = found.filter(|(held, _)| {
             let hw = &mut cored.hw;
             for (read, written) in hw.entries.iter_mut().zip(hw.table) {
-                if written == Some(held.space) {
-                    *read = written;
+                if let Some((domain, top)) = written {
+                    if domain == held.space {
+                        // The walk that found the mapping began at the
+                        // domain's top table: the kernel has told the
+                        // IOMMU of that one and of no other.
+                        assert_eq!(Some(top), top_now, "the top table of {slot:?}");
+                        *read = written;
+                    }
                 }
             }
-            hw.entries.contains(&Some(held.space))
+            hw.entries.iter().flatten().any(|e| e.0 == held.space)
         });
         cored.seen.device_blocked += u64::from(walked && found.is_none());
         if let Some((held, _)) = found {
-            let stands = cored.hw.table.contains(&Some(held.space));
+            let stands = cored.hw.table.iter().flatten().any(|e| e.0 == held.space);
             cored.seen.device_late += u64::from(!stands);
         }
         let m = match cored.joined.step(JoinStep::DeviceTouch { slot }) {
@@ -4085,7 +4104,9 @@ impl World {
             }
             _ => None,
         };
-        let found = found.filter(|held| core.is_some() || hw.entries.contains(&Some(held.space)));
+        let found = found.filter(|held| {
+            core.is_some() || hw.entries.iter().flatten().any(|e| e.0 == held.space)
+        });
         let cored = self.cored.as_deref_mut().unwrap();
         let m = match cored.joined.step(JoinStep::CachedTouch { core, slot }) {
             Err(JoinError::NotEnabled) => return None,
@@ -8369,6 +8390,7 @@ fn three_cores_remove_wait_and_answer_alike_in_both() {
         total.device_loaded += s.device_loaded;
         total.attach_waited += s.attach_waited;
         total.detach_waited += s.detach_waited;
+        total.top_waited += s.top_waited;
         total.device_blocked += s.device_blocked;
         total.device_late += s.device_late;
         total.served += s.served;
@@ -8398,6 +8420,7 @@ fn three_cores_remove_wait_and_answer_alike_in_both() {
     assert!(
         total.attach_waited > 0
             && total.detach_waited > 0
+            && total.top_waited > 0
             && total.device_blocked > 0
             && total.device_late > 0,
         "{total:?}"
@@ -10222,7 +10245,7 @@ fn a_device_gets_through_while_the_iommu_has_its_group_behind_the_domain() {
         JoinOutcome::Waiting
     );
     let domain_at = w.headers[&object(&w, domain).0].at().raw();
-    assert_eq!(w.cored().hw.table[0], Some(domain_at));
+    assert_eq!(w.cored().hw.table[0].map(|e| e.0), Some(domain_at));
     assert_eq!(w.settle_one(2), Ok(true));
     assert!(w.device_touch(frame));
 
@@ -10244,6 +10267,55 @@ fn a_device_gets_through_while_the_iommu_has_its_group_behind_the_domain() {
     );
     assert_eq!(w.settle_one(1), Ok(true));
     assert!(w.device_touch(frame));
+
+    // The domain's top table goes under the device: the IOMMU is told
+    // that the group is blocked, since what it read of the group leads
+    // to that table; and told again when a top table goes in, by a
+    // call that waits for it though it takes nothing away.
+    let top = slot(fourth, 0);
+    let table = |top| Op::Retype {
+        untyped: S::BOOT_UNTYPED_SLOT,
+        kind: Kind::PageTable,
+        bits: 0,
+        dsts: vec![top],
+    };
+    let sets = w.cored().hw.device_sets;
+    assert_eq!(by(&mut w, 1, Op::Delete(top, 10)), JoinOutcome::Waiting);
+    assert_eq!(w.cored().hw.device_sets, sets + 1);
+    assert_eq!(w.cored().hw.table[0], None);
+    assert_eq!(w.settle_one(1), Ok(true));
+    assert!(!w.device_touch(frame));
+    assert_eq!(by(&mut w, 0, table(top)), JoinOutcome::Done);
+    assert_eq!(
+        by(&mut w, 0, Op::MapTable(top, domain, TableAt::Top)),
+        JoinOutcome::Waiting
+    );
+    let top_at = w.headers[&object(&w, top).0].at().raw();
+    assert_eq!(w.cored().hw.table[0], Some((domain_at, top_at)));
+    assert_eq!(w.settle_one(0), Ok(true));
+    // In a domain with no device attached the same calls tell the
+    // IOMMU nothing about any group.
+    assert_eq!(
+        by(&mut w, 2, Op::Detach(domain, device)),
+        JoinOutcome::Waiting
+    );
+    assert_eq!(w.settle_one(2), Ok(true));
+    let sets = w.cored().hw.device_sets;
+    assert_eq!(by(&mut w, 1, Op::Delete(top, 10)), JoinOutcome::Waiting);
+    assert_eq!(w.settle_one(1), Ok(true));
+    assert_eq!(by(&mut w, 0, table(top)), JoinOutcome::Done);
+    assert_eq!(
+        by(&mut w, 0, Op::MapTable(top, domain, TableAt::Top)),
+        JoinOutcome::Done
+    );
+    assert_eq!(w.cored().hw.device_sets, sets);
+    assert_eq!(
+        by(&mut w, 2, Op::Attach(domain, device)),
+        JoinOutcome::Waiting
+    );
+    assert_eq!(w.settle_one(2), Ok(true));
+    let top_at = w.headers[&object(&w, top).0].at().raw();
+    assert_eq!(w.cored().hw.table[0], Some((domain_at, top_at)));
 
     // The domain's last capability goes: its device is blocked, the
     // IOMMU is told so before it is told to forget the domain, and

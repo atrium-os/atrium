@@ -1146,6 +1146,16 @@ the review.
   goes. The joined model checks both halves (`StaleDevice`,
   `UnattachedEntry`).
 
+- *A domain's top table is part of what the IOMMU is told.* What a unit reads
+  of a group's entry leads to the top table of the group's domain. So
+  `device_set` names the domain and its top table together (or neither: a
+  group attached to a domain with no top table is blocked like one attached
+  to nothing), and a call that changes the top table of a domain with a
+  device attached tells the IOMMU again and waits for it: taking the table
+  out, which waited already, and putting one in, which is the one call that
+  adds something and still waits. The lockstep run checks at every touch by
+  a device that the table the kernel named is the one the domain has.
+
 The header words: a Device keeps its domain's header and birth stamp, a DMA
 domain the number of devices attached; a domain's devices are found by one look
 at each group's header (no list). Tests: `model/tests/devices.rs`,

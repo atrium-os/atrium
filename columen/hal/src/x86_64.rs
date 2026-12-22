@@ -472,7 +472,7 @@ impl<C: Cpu> Hardware for Machine<C> {
     /// "units handed to the running machine"): a group stays blocked
     /// whatever domain is named. What a unit remembers is dropped all
     /// the same, so that the order of commands is the final one.
-    fn device_set<M: Mem>(&mut self, _mem: &M, _group: u16, _domain: Option<Header>) {
+    fn device_set<M: Mem>(&mut self, _mem: &M, _group: u16, _to: Option<(Header, Header)>) {
         self.device_forget_any();
     }
 

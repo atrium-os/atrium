@@ -151,6 +151,7 @@ impl<M: Mem> Kernel<M> {
                 }),
             )?;
             s.set_top(&mut self.mem, Some((t, born)))?;
+            self.top_changed(s)?;
             return Ok(());
         }
         let upper = level.checked_sub(1).ok_or(corrupt)?;
@@ -309,6 +310,7 @@ impl<M: Mem> Kernel<M> {
                     return Err(Fault::Corrupt(p.at()));
                 }
                 p.set_top(&mut self.mem, None)?;
+                self.top_changed(p)?;
                 return h.set_place(&mut self.mem, None);
             }
         }
