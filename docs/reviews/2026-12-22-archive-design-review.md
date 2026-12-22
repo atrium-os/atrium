@@ -333,3 +333,32 @@ but its VM run.
 The row-hit lesson (a hit `Rect` drawn *before* the row's texts loses
 clicks to them) should be checked across the other apps' list views.
 I'll look at the earlier everyday apps when they are next re-run in the VM.
+
+## Pergola: presses on words (`58030b22e`)
+
+The generic fix is the right place for this. A non-Text node without a
+handler still keeps the press, as before; a Text node with its own
+handler, or with a clickable ancestor, behaves as before; and the
+test covers both the case that falls through and the panel case.
+
+*Is a Text node used to block a press anywhere?* I found none either.
+There is one shape where the change does move a press, though: words
+inside a `Stack { fill: None }` drawn as an *overlay*, such as a
+tooltip, a hint or empty-state line, a drag label, or a banner over a
+list. A transparent Stack was already see-through, so before this
+change the words were the only thing that kept the press, and now the
+press reaches whatever is drawn under the overlay. This is not a
+security issue: one window's tree belongs to one app, and embeds are
+separate surfaces in frescod. It is a UX trap all the same: a click on
+a tooltip's text opens the row under it.
+- **PG-L1.** Narrow the fall-through to what the row pattern needs:
+  take the node beneath the words only if it is a *sibling drawn
+  earlier under the same parent* as the Text node (or that parent
+  itself). For the row, that is exactly the hit Rect. For an overlay,
+  the content beneath is in another subtree, so nothing falls through.
+  Add a test case: text in a `Stack{fill:None}` overlay over a clickable
+  row does not click the row.
+- **PG-L2.** `dragging` still uses the plain `hit`, so a drag that
+  starts on a row's label doesn't drag the row (for example, reordering
+  alarms or moving files in a list). Use `target` there too, so press,
+  click, hover and drag all agree.
