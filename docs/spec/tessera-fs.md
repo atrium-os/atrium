@@ -803,6 +803,9 @@ offset   size   field
    6       2    flags                bit 0 = HAS_EXPIRY
                                      bit 1 = SIGNED  (signature follows; v2)
                                      bit 2 = SYSTEM  (managed by FS, e.g. recent-snapshot pin)
+                                     bit 3 = VERSION (pinned_hash is a backup version's
+                                             INODE_SET; GC walks its closure,
+                                             backup.md §12.4)
    8      32    pinned_hash          manifest hash to retain reachability for
   40       8    expires_at_ns        Unix nanos; ignored if HAS_EXPIRY clear
   48       8    created_at_ns        Unix nanos

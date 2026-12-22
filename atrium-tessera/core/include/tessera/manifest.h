@@ -88,6 +88,26 @@ int tessera_manifest_dir_btree_add_inner(tessera_manifest_builder_t *,
                                          uint64_t max_name_hash,
                                          const tessera_hash_t child_hash);
 
+/* GC_ROOT_LIST entries (tessera-fs.md §15.2): names strictly ascending
+ * (1..127 bytes, no NUL); flags TESSERA_GC_ROOT_*. Add in name order. */
+#define TESSERA_GC_ROOT_HAS_EXPIRY  0x1u
+#define TESSERA_GC_ROOT_SIGNED      0x2u    /* v2: refused */
+#define TESSERA_GC_ROOT_SYSTEM      0x4u
+#define TESSERA_GC_ROOT_VERSION     0x8u    /* pinned_hash is an INODE_SET
+                                             * (backup.md §12.4) */
+#define TESSERA_GC_ROOT_NAME_MAX    127u
+#define TESSERA_GC_ROOT_MAX         16384u
+typedef struct {
+	const char *name;          /* into the parser's body */
+	uint16_t    name_len;
+	uint16_t    flags;
+	uint8_t     pinned_hash[32];
+	uint64_t    expires_at_ns;
+	uint64_t    created_at_ns;
+} tessera_gc_root_t;
+int tessera_manifest_add_gc_root(tessera_manifest_builder_t *,
+                                 const tessera_gc_root_t *);
+
 /* SHA-256 over `name`, return first 8 bytes as a u64 — the hash key
  * used by DIRECTORY_2L bucket selection. Stable + uniformly
  * distributed; cost is microseconds even for long names. */
@@ -147,6 +167,12 @@ int tessera_manifest_dir_btree_is_leaf(const tessera_manifest_parser_t *);
  * ENOENT past the end; EINVAL if not an inner DIRECTORY_BTREE node. */
 int tessera_manifest_dir_btree_inner_at(const tessera_manifest_parser_t *,
                                         uint32_t idx, tessera_hash_t out_child);
+
+/* The idx-th GC root, checked: record length, alignment, name bounds,
+ * known flags, and names strictly ascending up to it (ECORRUPT
+ * otherwise). ENOENT past the end. */
+int tessera_manifest_gc_root_at(const tessera_manifest_parser_t *,
+                                uint32_t idx, tessera_gc_root_t *out);
 
 /* Its key: the largest name hash that child holds. Same errors. */
 int tessera_manifest_dir_btree_inner_key_at(const tessera_manifest_parser_t *,

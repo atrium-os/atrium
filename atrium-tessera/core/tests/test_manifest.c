@@ -278,6 +278,91 @@ test_xattr(void)
 	tessera_manifest_parser_free(p);
 }
 
+/* GC roots (tessera-fs.md §15.2): round trip in name order, the builder
+ * refuses out-of-order, duplicate, empty, NUL-holding and unknown-flag
+ * entries, and the reader refuses a body that breaks the layout. */
+static void
+test_gc_roots(void)
+{
+	tessera_manifest_builder_t *b = tessera_manifest_begin(TESSERA_MFT_GC_ROOT_LIST);
+	tessera_gc_root_t e;
+	uint8_t buf[2048];
+	size_t n = 0;
+	tessera_hash_t h;
+
+	memset(&e, 0, sizeof(e));
+	const char *names[] = { "backup/1/0001", "backup/1/0002", "pin" };
+	for (int i = 0; i < 3; i++) {
+		e.name = names[i];
+		e.name_len = (uint16_t)strlen(names[i]);
+		e.flags = i < 2 ? TESSERA_GC_ROOT_VERSION : 0;
+		memset(e.pinned_hash, 0x40 + i, 32);
+		e.created_at_ns = 1000u + (uint64_t)i;
+		CHECK(tessera_manifest_add_gc_root(b, &e) == TESSERA_OK);
+	}
+	e.name = "backup/1/0002";                 /* again */
+	e.name_len = 13;
+	CHECK(tessera_manifest_add_gc_root(b, &e) == TESSERA_EINVAL);
+	e.name = "a";                             /* before the last */
+	e.name_len = 1;
+	CHECK(tessera_manifest_add_gc_root(b, &e) == TESSERA_EINVAL);
+	e.name = "z\0z";
+	e.name_len = 3;
+	CHECK(tessera_manifest_add_gc_root(b, &e) == TESSERA_EINVAL);
+	e.name = "z";
+	e.name_len = 0;
+	CHECK(tessera_manifest_add_gc_root(b, &e) == TESSERA_EINVAL);
+	e.name_len = 1;
+	e.flags = TESSERA_GC_ROOT_SIGNED;
+	CHECK(tessera_manifest_add_gc_root(b, &e) == TESSERA_EINVAL);
+	CHECK(tessera_manifest_finalize(b, buf, sizeof(buf), &n, h) == TESSERA_OK);
+	tessera_manifest_free(b);
+
+	tessera_manifest_parser_t *p = tessera_manifest_parse(buf, n);
+	CHECK(p != NULL);
+	if (p == NULL)
+		return;
+	for (uint32_t i = 0; i < 3; i++) {
+		tessera_gc_root_t g;
+		CHECK(tessera_manifest_gc_root_at(p, i, &g) == TESSERA_OK);
+		CHECK(g.name_len == strlen(names[i]) &&
+		    memcmp(g.name, names[i], g.name_len) == 0);
+		CHECK(g.pinned_hash[0] == 0x40 + i && g.created_at_ns == 1000u + i);
+		CHECK(((g.flags & TESSERA_GC_ROOT_VERSION) != 0) == (i < 2));
+	}
+	{
+		tessera_gc_root_t g;
+		CHECK(tessera_manifest_gc_root_at(p, 3, &g) == TESSERA_ENOENT);
+	}
+	tessera_manifest_parser_free(p);
+
+	/* Damaged bodies: the reader says so, never reads past. The body
+	 * starts after the 32-byte header; flip fields of the second record
+	 * (its record_length is 72). */
+	const size_t r1 = 32 + 72;
+	struct { size_t at; uint8_t v; } bad[] = {
+		{ r1 + 0, 3 },          /* record_length not 8-aligned */
+		{ r1 + 1, 0x7f },       /* record_length past the body */
+		{ r1 + 4, 0 },          /* name_length 0 */
+		{ r1 + 6, 0x12 },       /* SIGNED + an unknown flag */
+		{ r1 + 56 + 12, '0' },  /* name now equal to the first's */
+	};
+	int reached = 0;
+	for (size_t k = 0; k < sizeof(bad) / sizeof(bad[0]); k++) {
+		uint8_t c[2048];
+		memcpy(c, buf, n);
+		c[bad[k].at] = bad[k].v;
+		p = tessera_manifest_parse(c, n);
+		if (p == NULL)
+			continue;             /* refused by the header's own check */
+		reached++;
+		tessera_gc_root_t g;
+		CHECK(tessera_manifest_gc_root_at(p, 2, &g) == TESSERA_ECORRUPT);
+		tessera_manifest_parser_free(p);
+	}
+	CHECK(reached > 0);                   /* the reader was the one asked */
+}
+
 int
 main(void)
 {
@@ -289,6 +374,7 @@ main(void)
 	test_symlink();
 	test_directory_sorted();
 	test_xattr();
+	test_gc_roots();
 	test_einval_etoobig();
 	if (failures > 0) {
 		fprintf(stderr, "%d failure(s)\n", failures);

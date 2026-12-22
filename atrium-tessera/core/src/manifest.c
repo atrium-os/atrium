@@ -348,6 +348,74 @@ tessera_manifest_add_xattr(tessera_manifest_builder_t *b,
 	return TESSERA_OK;
 }
 
+/* GC_ROOT_LIST (tessera-fs.md §15.2): [u32 record_length][u16 name_length]
+ * [u16 flags][32 pinned_hash][u64 expires_at_ns][u64 created_at_ns][name]
+ * zero-padded to 8 bytes. Names strictly ascending. */
+#define GC_ROOT_FIXED   56u
+#define GC_ROOT_FLAGS   (TESSERA_GC_ROOT_HAS_EXPIRY | TESSERA_GC_ROOT_SYSTEM | \
+                         TESSERA_GC_ROOT_VERSION)
+
+static int
+gc_name_ok(const char *n, size_t nl)
+{
+	if (n == NULL || nl == 0 || nl > TESSERA_GC_ROOT_NAME_MAX)
+		return 0;
+	for (size_t i = 0; i < nl; i++)
+		if (n[i] == 0)
+			return 0;
+	return 1;
+}
+
+static int
+gc_name_cmp(const char *a, size_t al, const char *b, size_t bl)
+{
+	int c = memcmp(a, b, al < bl ? al : bl);
+	if (c != 0) return c;
+	return al < bl ? -1 : al > bl ? 1 : 0;
+}
+
+int
+tessera_manifest_add_gc_root(tessera_manifest_builder_t *b,
+                             const tessera_gc_root_t *e)
+{
+	if (b == NULL || e == NULL) return TESSERA_EINVAL;
+	if (b->kind != TESSERA_MFT_GC_ROOT_LIST) return TESSERA_EINVAL;
+	if (!gc_name_ok(e->name, e->name_len) || (e->flags & ~GC_ROOT_FLAGS))
+		return TESSERA_EINVAL;
+	if (b->entry_count >= TESSERA_GC_ROOT_MAX) return TESSERA_ETOOBIG;
+	if (b->entry_count > 0) {
+		/* the last record's name: walk to it */
+		size_t pos = 0, last = 0;
+		while (pos < b->body_len) {
+			uint32_t rl;
+			memcpy(&rl, b->body + pos, 4);
+			last = pos;
+			pos += rl;
+		}
+		uint16_t ln;
+		memcpy(&ln, b->body + last + 4, 2);
+		if (gc_name_cmp((const char *)b->body + last + GC_ROOT_FIXED, ln,
+		    e->name, e->name_len) >= 0)
+			return TESSERA_EINVAL;           /* not after the last */
+	}
+	size_t rl = (GC_ROOT_FIXED + e->name_len + 7u) & ~(size_t)7u;
+	if (body_reserve(b, b->body_len + rl) != 0) return TESSERA_ENOMEM;
+	uint8_t *r = b->body + b->body_len;
+	memset(r, 0, rl);
+	uint32_t rl32 = (uint32_t)rl;
+	uint16_t nl = e->name_len, fl = e->flags;
+	memcpy(r, &rl32, 4);
+	memcpy(r + 4, &nl, 2);
+	memcpy(r + 6, &fl, 2);
+	memcpy(r + 8, e->pinned_hash, 32);
+	memcpy(r + 40, &e->expires_at_ns, 8);
+	memcpy(r + 48, &e->created_at_ns, 8);
+	memcpy(r + GC_ROOT_FIXED, e->name, e->name_len);
+	b->body_len += rl;
+	b->entry_count++;
+	return TESSERA_OK;
+}
+
 /* DIRECTORY_BTREE — body layout is [u8 leaf_flag][u8 reserved×3]
  * [u32 reserved] then a stream of records. Builder appends bytes
  * verbatim; caller is responsible for adding records in ascending
@@ -785,6 +853,50 @@ tessera_manifest_dir_btree_leaf_at(const tessera_manifest_parser_t *p,
 }
 
 #endif /* TESSERA_RUST_DECODE */
+
+/* Both builds: the GC root list is read in C (the Rust decoder has no
+ * GC_ROOT_LIST yet). */
+int
+tessera_manifest_gc_root_at(const tessera_manifest_parser_t *p, uint32_t idx,
+                            tessera_gc_root_t *out)
+{
+	if (p == NULL || out == NULL) return TESSERA_EINVAL;
+	if (p->header.manifest_kind != TESSERA_MFT_GC_ROOT_LIST)
+		return TESSERA_EINVAL;
+	size_t pos = 0;
+	const char *prev = NULL;
+	uint16_t prevl = 0;
+	for (uint32_t i = 0; pos < p->body_len; i++) {
+		uint32_t rl;
+		uint16_t nl, fl;
+		if (p->body_len - pos < GC_ROOT_FIXED) return TESSERA_ECORRUPT;
+		memcpy(&rl, p->body + pos, 4);
+		memcpy(&nl, p->body + pos + 4, 2);
+		memcpy(&fl, p->body + pos + 6, 2);
+		if (rl % 8 != 0 || rl < GC_ROOT_FIXED + (size_t)nl ||
+		    rl > p->body_len - pos || nl == 0 ||
+		    nl > TESSERA_GC_ROOT_NAME_MAX || (fl & ~GC_ROOT_FLAGS) ||
+		    i >= TESSERA_GC_ROOT_MAX)
+			return TESSERA_ECORRUPT;
+		const char *nm = (const char *)p->body + pos + GC_ROOT_FIXED;
+		if (!gc_name_ok(nm, nl) ||
+		    (prev != NULL && gc_name_cmp(prev, prevl, nm, nl) >= 0))
+			return TESSERA_ECORRUPT;
+		if (i == idx) {
+			out->name = nm;
+			out->name_len = nl;
+			out->flags = fl;
+			memcpy(out->pinned_hash, p->body + pos + 8, 32);
+			memcpy(&out->expires_at_ns, p->body + pos + 40, 8);
+			memcpy(&out->created_at_ns, p->body + pos + 48, 8);
+			return TESSERA_OK;
+		}
+		prev = nm;
+		prevl = nl;
+		pos += rl;
+	}
+	return TESSERA_ENOENT;
+}
 
 /* The idx-th key (max_name_hash) of an INNER DIRECTORY_BTREE node: the
  * same record inner_at reads, both builds. */
