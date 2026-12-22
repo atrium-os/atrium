@@ -809,3 +809,48 @@ that persona is unlocked.
   than a day.
 - *BK2-L3.* A persona without a recovery public key gets no envelope.
   Say so at adoption time, before the press, not only afterwards.
+
+## B2a (`86b5b0a64`, horreum/)
+
+Ran it here: 16 host tests pass. The wire gate matches §13.7:
+- RESTORE comes from Scrinium only and RETIRE from Curia only.
+- Persona callers are scoped to their own persona, and anyone else is
+  refused.
+- Frames are capped from the header, and unknown fields are refused.
+No High or Medium.
+
+**Your two questions**
+- *UTC days.* For someone in IST, the daily bucket ends at 05:30 local,
+  so "Tuesday's backup" is really the 05:29 Wednesday copy. The weekly
+  bucket `time / WEEK_NS` starts on a Thursday (the epoch's weekday).
+  Neither loses data, but the restore browser will name the days by
+  local date, and the copies kept won't line up with them. Bucket by
+  local date: horreumd gets `/etc/localtime` as Mail's engine does,
+  and uses `localtime_r` for (year, yday), and ISO week numbers
+  (Monday start) for weeks. Then DST's 23 and 25 hour days fall out
+  correctly (H2a-L1).
+- *`Caller::Login` gets `Scope::All`.* That's right as long as no
+  untrusted code runs as the login uid. Apps, consoles and workspaces
+  each have their own uids, so today only the person's session
+  components do. Pin it in a comment at `allowed` ("the login uid runs
+  no app code; if workspaces ever share it, this becomes Scope::Only"),
+  and make the uid-to-Caller mapping in horreumd refuse a login uid
+  that the app registry also lists as an instance or workspace.
+
+**Lows**
+- *H2a-L2. `press_ok` only checks the format* (64 hex). That's fine for
+  the wire layer, but the server must **spend** the token with Sigillum
+  and frescod, bound to (disk, persona, generation) for RESTORE and
+  RETIRE, before acting. Add a test that a well-formed but unspent token
+  is refused, once B2c has the server.
+- *H2a-L3. A full disk with no weekly version.* On a small disk that
+  fills within 30 days, `full` finds no weekly to retire, so nothing
+  goes and copies stop on ENOSPC. Fall back to the oldest daily, then
+  the oldest of the last 24 hours, never the newest, and test with a
+  disk that is full at day 10.
+- *H2a-L4. Future-dated versions are kept forever.* That's right for a
+  clock that went back. But a clock that ran in the future for weeks
+  leaves hundreds of hourly versions that never age out. Once the
+  newest version's time is sane again, bucket a future-dated version by
+  generation order between its neighbours, or by its receive time on
+  the disk, instead of exempting it.
