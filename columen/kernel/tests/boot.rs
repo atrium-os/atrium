@@ -1776,6 +1776,8 @@ mod first_cell {
         assert_eq!(b.kernel.thread_root(cell.thread), Ok(Some(b.root)));
         let space = b.kernel.thread_space(cell.thread).unwrap().unwrap();
         assert_eq!(cell.entry, ENTRY);
+        // The part that is run and holds the entry, and no more.
+        assert_eq!(cell.code, (LOW, LOW + 0x1800));
         // A core takes it, and is given its top table.
         let mut hw = Loads::default();
         assert_eq!(b.kernel.dispatch(0, &mut hw, cell.thread), Ok(true));

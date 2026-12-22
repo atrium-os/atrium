@@ -22,6 +22,21 @@ use columen_abi::{Error, ObjectType, Rights, MAX_FRAME_BITS};
 
 /// The most capabilities above any capability in the derivation tree.
 pub const MAX_DEPTH: u16 = 64;
+
+/// How many more times `clear_leaf` may be reached from itself. Once:
+/// the last capability to a thread empties the thread's own two slots,
+/// and those hold an address space and a CNode, never a thread. The
+/// functions of that circle (`clear_leaf`, `detach`, `detach_thread`)
+/// pass the count on and stop as `Corrupt` when it is spent, so the
+/// kernel's stack is bounded by the code and not by an argument about
+/// it (`scripts/columen-frames.py` counts the circle twice).
+pub(crate) const LEAF_ROUNDS: u8 = 1;
+
+/// How many destructions a revoke may step into from inside another
+/// step. Once: a step of a destruction names its root wherever it
+/// revokes, and a revoke that is given a root finishes nobody else's
+/// destruction (`revoke_step`, `destroy_step`, `slot_step`).
+pub(crate) const STEP_ROUNDS: u8 = 1;
 /// The most objects one `Retype` makes.
 pub const MAX_RETYPE: usize = 8;
 /// The smallest untyped object, as a power of two.
@@ -990,7 +1005,12 @@ impl<M: Mem> Kernel<M> {
     /// once, or, for a CNode, for a thread whose root CNode takes
     /// steps to let go and for an endpoint with threads waiting, by
     /// turning the slot into a zombie.
-    pub(crate) fn clear_leaf(&mut self, node: SlotAt) -> Result<(), Fault> {
+    ///
+    /// `rounds` is how many more times this may be reached from
+    /// itself: emptying a thread's last slot empties the thread's own
+    /// two slots the same way. Whoever is not part of that circle
+    /// passes [`LEAF_ROUNDS`]; the circle passes on what it was given.
+    pub(crate) fn clear_leaf(&mut self, node: SlotAt, rounds: u8) -> Result<(), Fault> {
         let cap = self.cap(node)?.ok_or(Fault::Corrupt(node.at()))?;
         if self.first(node)?.is_some() || cap.zombie {
             return Err(Fault::Corrupt(node.at()));
@@ -1010,7 +1030,7 @@ impl<M: Mem> Kernel<M> {
             // A thread stops being one at once: only its root slot is
             // left to empty.
             if rooted {
-                self.detach_thread(o)?;
+                self.detach_thread(o, rounds)?;
             }
             // And if this was a thread's root CNode, the thread has
             // none.
@@ -1048,7 +1068,7 @@ impl<M: Mem> Kernel<M> {
         // The last capability to a page table, an address space or a
         // DMA domain is gone: the table comes out as it is.
         if left == 0 {
-            self.detach(o)?;
+            self.detach(o, rounds)?;
         }
         // An untyped object with live objects in it stays until they
         // go, and what a record names until the record is retired.
@@ -1186,7 +1206,11 @@ impl<M: Mem> Kernel<M> {
 
     /// One step of the destruction rooted at `root`. Returns whether it
     /// is finished, in which case the root's slot is empty.
-    fn destroy_step(&mut self, root: Header) -> Result<bool, Fault> {
+    ///
+    /// `rounds` is how many more destructions a revoke met on the way
+    /// may step into ([`STEP_ROUNDS`] from outside the circle of
+    /// `destroy_step`, `slot_step` and `revoke_step`).
+    fn destroy_step(&mut self, root: Header, rounds: u8) -> Result<bool, Fault> {
         let corrupt = Fault::Corrupt(root.at());
         let root_slot = root.zombie_slot(&self.mem, self.keys)?.ok_or(corrupt)?;
         if !root.is_dying(&self.mem)? {
@@ -1261,9 +1285,9 @@ impl<M: Mem> Kernel<M> {
                         return Err(Fault::Corrupt(at.at()));
                     }
                     self.hoist_children(at)?;
-                    self.clear_leaf(at)?;
+                    self.clear_leaf(at, LEAF_ROUNDS)?;
                 }
-                Some(_) => self.slot_step(at, Some(root))?,
+                Some(_) => self.slot_step(at, Some(root), rounds)?,
             }
             return Ok(false);
         }
@@ -1297,7 +1321,12 @@ impl<M: Mem> Kernel<M> {
     /// One step of deleting the descendants of `node`, which has a
     /// child: remove one descendant that has no children of its own.
     /// Leaves go first and nothing changes place.
-    fn revoke_step(&mut self, node: SlotAt, chain: Option<Header>) -> Result<(), Fault> {
+    fn revoke_step(
+        &mut self,
+        node: SlotAt,
+        chain: Option<Header>,
+        rounds: u8,
+    ) -> Result<(), Fault> {
         let corrupt = Fault::Corrupt(node.at());
         let mut child = self.first(node)?.ok_or(corrupt)?;
         let mut links = 0u16;
@@ -1310,7 +1339,7 @@ impl<M: Mem> Kernel<M> {
         }
         let cap = self.cap(child)?.ok_or(corrupt)?;
         if !cap.zombie {
-            return self.clear_leaf(child);
+            return self.clear_leaf(child, LEAF_ROUNDS);
         }
         // The child is the root of a destruction.
         let other = cap.object;
@@ -1323,31 +1352,36 @@ impl<M: Mem> Kernel<M> {
             }
             // Someone else's, met while destroying: part of ours now.
             Some(root) => self.adopt(root, child),
-            // Met by a revoke: the revoker finishes it.
-            None => self.destroy_step(other).map(|_| ()),
+            // Met by a revoke: the revoker finishes it. A step of that
+            // destruction names its root wherever it revokes, so it
+            // never comes here again; the count says so.
+            None => {
+                let fewer = rounds.checked_sub(1).ok_or(corrupt)?;
+                self.destroy_step(other, fewer).map(|_| ())
+            }
         }
     }
 
     /// One step towards emptying an occupied slot that is not a zombie.
-    fn slot_step(&mut self, node: SlotAt, chain: Option<Header>) -> Result<(), Fault> {
+    fn slot_step(&mut self, node: SlotAt, chain: Option<Header>, rounds: u8) -> Result<(), Fault> {
         let cap = self.cap(node)?.ok_or(Fault::Corrupt(node.at()))?;
         if cap.zombie {
             return Err(Fault::Corrupt(node.at()));
         }
         if self.first(node)?.is_none() {
-            self.clear_leaf(node)
+            self.clear_leaf(node, LEAF_ROUNDS)
         } else if cap.kind == ObjectType::Untyped && has(cap.rights, Rights::REVOKE) {
             // What was made through an owner's untyped capability goes
             // with it.
             if !cap.revoking {
                 self.begin_revoke(node)?;
             }
-            self.revoke_step(node, chain)
+            self.revoke_step(node, chain, rounds)
         } else {
             // Both in one step, so that no capability is seen beside
             // one it was copied from while that one still exists.
             self.hoist_children(node)?;
-            self.clear_leaf(node)
+            self.clear_leaf(node, LEAF_ROUNDS)
         }
     }
 
@@ -1358,9 +1392,9 @@ impl<M: Mem> Kernel<M> {
             };
             self.tick(budget)?;
             if cap.zombie {
-                self.destroy_step(cap.object)?;
+                self.destroy_step(cap.object, STEP_ROUNDS)?;
             } else {
-                self.slot_step(node, None)?;
+                self.slot_step(node, None, STEP_ROUNDS)?;
             }
         }
     }
@@ -1379,7 +1413,7 @@ impl<M: Mem> Kernel<M> {
             if !cap.revoking {
                 self.begin_revoke(node)?;
             }
-            self.revoke_step(node, None)?;
+            self.revoke_step(node, None, STEP_ROUNDS)?;
         }
     }
 

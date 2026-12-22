@@ -16,7 +16,7 @@
 //! place at all.
 
 use crate::handle::Header;
-use crate::kernel::{has, Kernel, SlotName, Stop};
+use crate::kernel::{has, Kernel, SlotName, Stop, LEAF_ROUNDS};
 use crate::mem::{Fault, Mem};
 use crate::object::Place;
 use crate::pte;
@@ -239,7 +239,7 @@ impl<M: Mem> Kernel<M> {
         if t.entries(&self.mem)? != 0 || t.tables(&self.mem)? != 0 {
             return Err(Error::NotEmpty.into());
         }
-        Ok(self.detach(t)?)
+        Ok(self.detach(t, LEAF_ROUNDS)?)
     }
 
     /// Clear a page table's record of where it is installed and, if
@@ -273,7 +273,7 @@ impl<M: Mem> Kernel<M> {
     /// address space or DMA domain from its top table. What a table
     /// holds stays in it; the tables installed in it are not visited.
     /// Any other kind of object has nothing to cut.
-    pub(crate) fn detach(&mut self, h: Header) -> Result<(), Fault> {
+    pub(crate) fn detach(&mut self, h: Header, rounds: u8) -> Result<(), Fault> {
         let kind = h.kind(&self.mem)?;
         if is_space(kind) {
             // Destroyed: every core forgets all of it, and its
@@ -288,7 +288,7 @@ impl<M: Mem> Kernel<M> {
             return Ok(());
         }
         if matches!(kind, ObjectType::Thread | ObjectType::SchedContext) {
-            return self.detach_thread(h);
+            return self.detach_thread(h, rounds);
         }
         if kind == ObjectType::Reply {
             return self.detach_reply(h);

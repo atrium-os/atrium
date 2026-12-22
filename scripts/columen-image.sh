@@ -98,6 +98,22 @@ if [ "$( [ "$marked" = 0 ] && echo 0 || echo 1 )" != "$want_marked" ] \
     exit 1
 fi
 
+# The two trap numbers that only a test image's kernel answers
+# (columen_abi::test_image: a line to say, and where to go on after a
+# fault) are in a test image's kernel and its program, and in no
+# other: the kernel to run sends no program on after a fault because
+# the program asked.
+numbers() {
+    od -An -v -tx1 "$1" | tr '\n' ' ' | tr -s ' ' | grep -c -e ' 01 00 57 7e ' -e ' 02 00 57 7e ' || true
+}
+for file in "$KERNEL" "$PROGRAM"; do
+    found=$(numbers "$file")
+    case "$NAME" in
+        "") [ "$found" = 0 ] || { echo "$file has a test image's trap numbers and is no test image" >&2; exit 1; } ;;
+        *) [ "$found" != 0 ] || { echo "$file is a test image without its trap numbers: the check for them reads nothing" >&2; exit 1; } ;;
+    esac
+done
+
 # No function may take more than a page of a core's 16 KiB stack,
 # but the few that only run on the loader's stack while the kernel
 # boots (design H3-1; the list and its limits are in the script).

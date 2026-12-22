@@ -478,6 +478,25 @@ mod test {
             [status, fault.code, fault.error],
         );
 
+        // The kernel sends the program on only into the program's
+        // own code: naming the stack is a trap number that is none,
+        // and what was said before is what that fault goes on from.
+        let fault = probe!(
+            kernel,
+            [
+                "mov rdi, rsp",
+                "mov eax, {expect}",
+                "call {page}",
+                "sub rsp, 8"
+            ] then ["add rsp, 8"],
+        );
+        result(
+            kernel,
+            "expect-outside-code",
+            fault.code == NO_SUCH_TRAP,
+            [fault.code, fault.error, fault.address],
+        );
+
         Line::new().text("last-call ok").say(kernel);
     }
 }

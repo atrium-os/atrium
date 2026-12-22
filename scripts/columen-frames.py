@@ -94,13 +94,15 @@ CYCLES = [
     # The last capability to a thread goes: the thread is cut loose, and the
     # two capabilities it holds itself (its address space, its root CNode)
     # are emptied the same way. Neither is a thread's, so the second round
-    # is the last.
+    # is the last, and the kernel counts it (LEAF_ROUNDS in columen-core:
+    # a third round answers Corrupt).
     ([r"^<columen_core::kernel::Kernel<.*>>::clear_leaf$",
       r"^<columen_core::kernel::Kernel<.*>>::detach$",
       r"^<columen_core::kernel::Kernel<.*>>::detach_thread$"], 2),
     # A revoke that meets the root of a destruction finishes it; a step of a
     # destruction that revokes names its own root, and such a step never
     # starts another destruction (`revoke_step`, the arm without a chain).
+    # Counted by the kernel too (STEP_ROUNDS).
     ([r"^<columen_core::kernel::Kernel<.*>>::revoke_step$",
       r"^<columen_core::kernel::Kernel<.*>>::destroy_step$",
       r"^<columen_core::kernel::Kernel<.*>>::slot_step$"], 2),

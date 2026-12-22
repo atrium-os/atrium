@@ -3173,3 +3173,19 @@ command written without the feature; the return stack not filled; the processor'
 number from the first leaf only; a length taken from words without the mark; the
 feature only as AMD reports it), all found. The smoke boot has 59 checks.
 
+Review of 2de36fe (no High). Asked for and built:
+
+- **C-H3d-9 again.** The two bounds are enforced by `columen-core` itself: a
+  count passed round each circle, `Corrupt` when it is spent (columen-hal.md
+  §10k). Planted: each constant at 0; both make tests fail (8 or more each), so
+  the bound in the stack check is the one the code keeps.
+- **C-H3d-14 (reviewer, closed).** `EXPECT` in a test image: one fault only; only
+  the program's faults; the address must lie in the program's own code, which the
+  kernel knows from the file (`Cell::code`) and checks when it is asked; and no
+  ordinary image may hold the two trap numbers (the image script looks for their
+  bytes in the kernel and in the first program, and for a test image requires
+  them, so that the check is known to read something). The program has an 18th
+  check for the refused address. The smoke boot has 60 checks.
+- A fault of the first program stops the machine until faults are messages:
+  accepted, the root task is in the critical set.
+

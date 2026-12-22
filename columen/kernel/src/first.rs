@@ -139,6 +139,9 @@ pub struct Cell {
     pub thread: Header,
     /// Where it begins to run.
     pub entry: u64,
+    /// The part of its image that is run and holds the entry: from
+    /// the first address up to the second. Empty if no part does.
+    pub code: (u64, u64),
     /// How many capabilities were made for it.
     pub objects: usize,
     /// How many words the boot information has.
@@ -595,9 +598,16 @@ pub fn build<M: Mem, F: File + ?Sized, H: Hardware>(
     let thread_object = call(Step::Resume, b.k.cap(at).map_err(Stop::from))?
         .ok_or(Refused::Objects)?
         .object;
+    let code = image
+        .segments()
+        .filter(|s| s.to == Use::Run)
+        .map(|s| (s.at, s.at.saturating_add(s.bytes)))
+        .find(|(low, high)| (*low..*high).contains(&image.entry))
+        .unwrap_or((0, 0));
     Ok(Cell {
         thread: thread_object,
         entry: image.entry,
+        code,
         objects: b.object_count,
         info_words,
         from,

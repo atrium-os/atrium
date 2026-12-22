@@ -436,7 +436,7 @@ fn user(
             0,
             cores,
             entry,
-            |r| test::call(r, serial, expected),
+            |r| test::call(r, serial, expected, cell.code),
         )
     };
     #[cfg(not(feature = "test"))]
@@ -638,7 +638,17 @@ mod test {
 
     /// A trap whose number the ABI does not know. Whether it is one
     /// of the test image's.
-    pub fn call(r: &Registers, serial: &mut Serial<Io>, expected: &mut Option<u64>) -> bool {
+    ///
+    /// `EXPECT` is answered only for an address in `code`, the part
+    /// of the program's own image that is run: the kernel sends a
+    /// program nowhere else, whatever the program asks. Any other
+    /// address is a trap number that is none.
+    pub fn call(
+        r: &Registers,
+        serial: &mut Serial<Io>,
+        expected: &mut Option<u64>,
+        code: (u64, u64),
+    ) -> bool {
         match register(r, TRAP) {
             SAY => {
                 // The program's bytes are a program's: as many as a
@@ -669,7 +679,11 @@ mod test {
                 true
             }
             EXPECT => {
-                *expected = Some(register(r, CAPABILITY));
+                let at = register(r, CAPABILITY);
+                if !(code.0..code.1).contains(&at) {
+                    return false;
+                }
+                *expected = Some(at);
                 true
             }
             _ => false,
@@ -677,7 +691,11 @@ mod test {
     }
 
     /// The program's fault: if it said it would make one, it goes on
-    /// where it said, with what happened in its registers.
+    /// where it said, with what happened in its registers. Once: what
+    /// it said is taken here, and the fault after that stops the
+    /// machine unless the program said so again. Only a fault of the
+    /// program's comes here (`user`); the kernel's own stop at the
+    /// trap handler, in a test image as in any.
     pub fn resume(hw: &mut Hw, expected: &mut Option<u64>, why: Why) -> bool {
         let (Some(at), Some(r)) = (expected.take(), hw.registers_mut()) else {
             return false;

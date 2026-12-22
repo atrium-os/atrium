@@ -18,7 +18,9 @@
 //! Waiting is in `wait.rs`. Not here yet: which core runs what (K5).
 
 use crate::handle::{CapWord, Header, SlotAt};
-use crate::kernel::{finish, has, Budget, Halt, Kernel, Progress, SlotName, Stop, MAX_DEPTH};
+use crate::kernel::{
+    finish, has, Budget, Halt, Kernel, Progress, SlotName, Stop, LEAF_ROUNDS, MAX_DEPTH,
+};
 use crate::layout::thread;
 use crate::mem::{Fault, Mem};
 use columen_abi::{Error, ObjectType, Rights};
@@ -80,7 +82,12 @@ impl<M: Mem> Kernel<M> {
     /// other, and the thread's revoke is given up. A thread also lets
     /// go of its address space, and of its root CNode unless that
     /// takes steps: then it stays as a zombie until they are done.
-    pub(crate) fn detach_thread(&mut self, h: Header) -> Result<(), Fault> {
+    ///
+    /// `rounds` is the count [`Kernel::clear_leaf`] was given: each of
+    /// the thread's own slots that is emptied takes one from it, and
+    /// with none left the kernel's memory is not what it must be,
+    /// since neither slot ever holds a thread.
+    pub(crate) fn detach_thread(&mut self, h: Header, rounds: u8) -> Result<(), Fault> {
         let kind = h.kind(&self.mem)?;
         let other = h.sched(&self.mem, self.keys)?;
         let thread = match kind {
@@ -95,11 +102,13 @@ impl<M: Mem> Kernel<M> {
             self.cancel_wait(h, Error::Cancelled)?;
             let space = SlotAt::in_thread(&self.mem, h, thread::SPACE)?;
             if !space.is_empty(&self.mem)? {
-                self.clear_leaf(space)?;
+                let fewer = rounds.checked_sub(1).ok_or(Fault::Corrupt(h.at()))?;
+                self.clear_leaf(space, fewer)?;
             }
             let root = SlotAt::in_thread(&self.mem, h, thread::ROOT)?;
             if !root.is_empty(&self.mem)? && !self.root_stays(h)? {
-                self.clear_leaf(root)?;
+                let fewer = rounds.checked_sub(1).ok_or(Fault::Corrupt(h.at()))?;
+                self.clear_leaf(root, fewer)?;
             }
         }
         if let Some(o) = other {
@@ -141,7 +150,7 @@ impl<M: Mem> Kernel<M> {
         // C47-1).
         self.cancel_wait(t, Error::Cancelled)?;
         if !own.is_empty(&self.mem)? {
-            self.clear_leaf(own)?;
+            self.clear_leaf(own, LEAF_ROUNDS)?;
         }
         let mask = Rights::READ.union(Rights::WRITE);
         match self.derive_into(src, own, t, mask, None, None) {
@@ -237,7 +246,7 @@ impl<M: Mem> Kernel<M> {
         if s.sched(&self.mem, self.keys)?.is_none() {
             return Err(Error::NotMapped.into());
         }
-        self.detach_thread(s)?;
+        self.detach_thread(s, LEAF_ROUNDS)?;
         Ok(())
     }
 

@@ -1579,7 +1579,7 @@ first cell the kernel made by its own calls. The hand-mapped test program of ste
 - **Only cores that have started are interrupted** when a record is posted
   (`cores.rs`): one that has not takes no interrupt yet and is answered for.
 - **The test image's program** (feature `test` of the first program, given by the
-  image script to a test or smoke kernel only) makes 17 kinds of entry and says each
+  image script to a test or smoke kernel only) makes 18 kinds of entry and says each
   result itself. Two trap numbers that only a test image's kernel answers
   (`columen_abi::test_image`): `SAY`, a line of at most 48 bytes in six registers,
   printed after `COLUMEN-TEST` with anything but plain text replaced; and `EXPECT`,
@@ -1591,7 +1591,8 @@ first cell the kernel made by its own calls. The hand-mapped test program of ste
   over a call; the nested-task flag kept over a call; a read of the kernel's image;
   a write to its own code; a write to the boot information; the call instruction
   outside the trap page; a method of another kind of object; an empty slot; a page
-  unmapped by a call and then touched; the last call. Then it suspends itself and
+  unmapped by a call and then touched; `EXPECT` with an address on its stack, which
+  is refused; the last call. Then it suspends itself and
   the kernel says the program left the core.
 - **The stack check knows the kernel proper now** (`scripts/columen-frames.py`):
   the image holds all of `columen-core`, and two circles of functions in it are
@@ -1603,10 +1604,38 @@ first cell the kernel made by its own calls. The hand-mapped test program of ste
   may call into its own middle, and its 256 bytes are counted. The bound for an
   entry is 3016 bytes of a core's stack; the smoke run used 2832.
 
+After the review of 2de36fe (no High):
+
+- **The two bounds are counts in the code.** `clear_leaf`, `detach` and
+  `detach_thread` take `rounds` and pass it on; `detach_thread` takes one off for
+  each of the thread's own slots it empties and answers `Corrupt` with none left
+  (`LEAF_ROUNDS` = 1 from everywhere else). `destroy_step`, `slot_step` and
+  `revoke_step` take `rounds` the same way, and `revoke_step` takes one off where
+  it steps into a destruction it met (`STEP_ROUNDS` = 1). With either constant at
+  0 the tests of `columen-core` and the lockstep run fail (planted, both found),
+  which shows that the second round is real and the third is not.
+- **`EXPECT` has four limits.** It holds for one fault (taken when the fault
+  comes). Only a fault of the program's comes to it; the kernel's own stop the
+  machine in a test image as in any. The kernel answers it only for an address in
+  the part of the program's image that is run and holds its entry (`Cell::code`,
+  from the file the kernel built the cell from); any other address is a trap
+  number that is none, and the program's 18th check makes that fault. And the image
+  script refuses an ordinary kernel or first program that holds either of the two
+  numbers, and a test image that holds neither.
+
 Not in yet: `Yield` does nothing; a fault of the first program stops the machine;
-the processor that boots is taken to be the first listed, not found; the test
-image runs under an emulator that translates instructions here, and on a processor
-that runs them itself only on the Ubuntu machine (next).
+the processor that boots is taken to be the first listed, not found.
+
+**On a processor (2026-12-22, 2de36fe, Ryzen 9 9900X, logs `~/atrium-vm/columen-h3d/`
+on the Ubuntu machine).** The test image under QEMU with KVM (`-cpu host,+invtsc`,
+3 cores) and under Vaahana (`x86-sys`, 3 cores): all 17 lines of the program ok on
+both, the same lines in the same order, the call stack used to 2832 bytes on both
+(as under the translating emulator), the program left the core, no stop. The
+ordinary image on both: boots with every feature, the predictor's command among
+them (Vaahana passes it through), builds the first cell, leaves for the program,
+the program leaves the core, idle. The two differ only in what the firmware hands
+over (free memory, the number of blocks, the words of boot information). The 18th
+check and the counts in the core came after that run.
 
 ## 11. How it is checked
 
