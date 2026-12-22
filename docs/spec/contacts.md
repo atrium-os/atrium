@@ -1,6 +1,7 @@
 # Contacts (`atrium-contacts`, `org.atrium.contacts`)
 
-> **Status.** Proposal 2026-12-22, for review and Shankar's answers (§9).
+> **Status.** Proposal 2026-12-22; design review taken in (§10); waiting
+> on Shankar's answers (§9).
 > Item 10 of the everyday-apps list (image-viewer.md §8). Closes Mail's
 > open D8 for contacts (mail.md §14.2, §17 D8); Calendar's CalDAV stays
 > its own (calendar.md §6).
@@ -101,7 +102,8 @@ worker per account, no network for the window or Album.
 1. C0 Album store + wire + `contacts` command (local only), host tests.
 2. C1 decoder jail and vCard import/export.
 3. C2 the window.
-4. C3 the picker role and completion; Mail and Calendar switched to them.
+4. C3 `album-ui`: the picker role and the `contact-field` slot (§10);
+   Mail and Calendar switched to them.
 5. C4 CardDAV read, then write.
 
 ## 9. Questions for Shankar
@@ -118,3 +120,42 @@ worker per account, no network for the window or Album.
 4. **Mail's existing address book.** (a) Stays Mail's history, merged in
    completion (recommended); (b) moved into Contacts once, then Mail
    keeps none.
+
+## 10. Design review (2026-12-22, `docs/reviews/2026-12-22-contacts-design-review.md`)
+
+These changes replace what §2 and §4 say where the two differ.
+
+- **CT-H1 (completion could walk the book).** At 10 queries a second and
+  8 answers each, an app given `contacts-complete` could read every card
+  in minutes, even when gated on focus. So no app ever sees a
+  suggestion. Instead:
+  - Completion is drawn by the provider. Mail's To field (and
+    Calendar's attendee field) embeds a Limen slot, `contact-field`,
+    drawn by Contacts' UI provider.
+  - Suggestions appear inside the slot as the person types. The app
+    gets only the value the person chose, and the typing happens in the
+    slot, not the app.
+  - Mail passes its own "people you wrote to" in as candidates, so its
+    history and Contacts are suggested together.
+  - The `contacts-complete` capability and the prefix query are
+    dropped. A test checks that a parent learns nothing but the chosen
+    value, whatever it sends the slot.
+- **CT-M1 (provider vs console).** A system role's provider is a system
+  uid, and that would leave Contacts without the console its `contacts`
+  command needs. So the picker and the `contact-field` slot are drawn
+  by a small `album-ui` beside Album (as `arca-ui` is for Arca). Contacts
+  stays an ordinary app with its console.
+- **CT-M2.** One `albumd` per persona, with only that persona's directory
+  mounted, as Fasti. portcullisd picks the Album socket from the asking
+  instance's persona. A test checks that Work Mail's field suggests
+  nothing from Personal.
+- **L1.** Unknown vCard properties are kept as parsed tokens and escaped
+  again on export, never as raw lines. This stops an `END:VCARD` being
+  carried into a sync write.
+- **L2.** The picker opens only on a press and never offers the photo or
+  notes fields. The values it returns are bounded, and the sheet lists
+  the fields the request asked for.
+- **L3.** Imports are paged through the decoder, and duplicates are
+  found by index, not by comparing every card with every card.
+- **L4.** CardDAV deletes keep tombstones until the server confirms them.
+
