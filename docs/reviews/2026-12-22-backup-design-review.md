@@ -616,3 +616,55 @@ gate's equivalent) at both places, the slot take and this read, so a
 later refactor that drops the gate here fails loudly. (b), (d) and (e)
 are done as asked. The restore record's `parent_dir_inode` and
 `quota_domain` are right. Nothing else is open before BK_RESTORE.
+
+## BK_RESTORE (`82fac35cd`)
+
+I read it and didn't build it. B1-M3 is met:
+- The owner is taken from the domain root's uid, and a folder that uid
+  doesn't own is refused.
+- The target has to be a folder *inside* a domain of the same group and
+  key uuid, never the domain root.
+- The folder must be empty, checked again under its vnode lock at the
+  final commit, so a second restore into the same folder, or one after
+  it has gained entries, fails.
+No High.
+
+**Your questions**
+1. *The dup made before the call*: acceptable. The close adds little.
+   What protects the folder is the rights limit (`LOOKUP|FSTAT`), the
+   empty check at commit (so a dup can't restore twice) and the service
+   EBADF rule on horreumd's own `openat`. Keep the close, and make the VM
+   check prove the rule: horreumd's `openat(dupfd, "anything")` after a
+   restore gets EBADF or EACCES.
+2. *Salt*: right to refuse. For the new-machine step, the domain has to
+   be made with the salt and dedup policy from the disk's kept record,
+   MAC-checked under the group key in the kernel, never with values
+   horreumd passes in.
+3. Fine.
+4. *Vnode lock, then gate*: that matches `vop_mkdir` and `vop_create`
+   (dvp locked, then `flush_gate_enter`), so the order is right. Run the
+   VM check on a WITNESS kernel once to confirm. *A failed put*: records
+   left unnamed are inode-table entries that nothing frees (RS-L1).
+5. The set and chunks unnamed on the target go at the next GC once the
+   slot is released, so that's harmless. You could leave them out and
+   load back with the set and chunks fetched from the disk. That's your
+   call.
+6. See RS-L2.
+
+**RS-L1. Make the record puts atomic, or undo them.** Either put the
+records and the folder's repoint in one journal transaction, so a
+failure rolls back all of them, or on a failed put delete the records
+already put before releasing the gate. Otherwise every failed restore
+leaks inode numbers *and* records that no GC pass reclaims. Test it with
+a put forced to fail halfway (a sysctl fault point), then check the
+inode table is as it was.
+
+**RS-L2. Kernel memory scales with the version.** `out` holds
+`count × sizeof(record)`, on top of the version's own records and its
+nlink, parent and rank arrays. With `backup_max_nodes = 2^21`, that's
+several hundred MiB of `M_WAITOK` kernel memory for a large persona,
+which can stall a small guest. Build and put the records in batches
+(256 at a time, in rank order; the directory manifests are already
+built before the puts), and cap total restore memory with a sysctl that
+refuses with ENOMEM up front, not mid-way. RS-L1's transaction then has
+to span the batches, or the undo list has to.
