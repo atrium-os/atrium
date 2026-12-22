@@ -127,6 +127,16 @@ group_mac(const tessera_group_keys_t *g, const char *label,
 	return (err);
 }
 
+int
+tessera_group_mac16(const tessera_group_keys_t *g, const char *label,
+    const void *msg, size_t len, uint8_t out[16])
+{
+	if (g == NULL || label == NULL || (msg == NULL && len > 0) ||
+	    out == NULL)
+		return (TESSERA_EINVAL);
+	return (group_mac(g, label, msg, len, out));
+}
+
 #define GROUP_REC_MAC_LEN  offsetof(tessera_key_group_t, mac)
 
 static int

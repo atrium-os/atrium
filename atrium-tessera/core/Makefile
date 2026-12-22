@@ -18,7 +18,7 @@ SRCS=       error.c hash.c crc.c codec.c cdc.c btree.c \
             manifest.c pack.c journal.c extent.c gc.c volume.c quota.c quota_store.c \
             b3_blake3.c b3_blake3_portable.c b3_shim.c \
             b3_blake3_sse41.c b3_blake3_avx2.c \
-            tessera_reader.c crypt.c seal.c
+            tessera_reader.c crypt.c seal.c sealsend.c
 INCS=       include/tessera/tessera.h \
             include/tessera/error.h \
             include/tessera/format.h \
@@ -35,7 +35,8 @@ INCS=       include/tessera/tessera.h \
             include/tessera/volume.h \
             include/tessera/quota.h \
             include/tessera/crypt.h \
-            include/tessera/seal.h
+            include/tessera/seal.h \
+            include/tessera/sealsend.h
 INCSDIR=    /usr/local/include
 
 WARNS?=     6
@@ -113,6 +114,10 @@ ${.OBJDIR}/test_volume_sealed: lib${LIB}.a ${.CURDIR}/tests/test_volume_sealed.c
 TEST_BINS+= ${.OBJDIR}/test_keygroup
 ${.OBJDIR}/test_keygroup: lib${LIB}.a ${.CURDIR}/tests/test_keygroup.c ${.CURDIR}/src/crypt_openssl.c
 	${CC} ${CFLAGS} -o ${.TARGET} ${.CURDIR}/tests/test_keygroup.c \
+	    ${.CURDIR}/src/crypt_openssl.c ${.OBJDIR}/libtessera_core.a -lmd -lcrypto
+TEST_BINS+= ${.OBJDIR}/test_sealsend
+${.OBJDIR}/test_sealsend: lib${LIB}.a ${.CURDIR}/tests/test_sealsend.c ${.CURDIR}/src/crypt_openssl.c
+	${CC} ${CFLAGS} -o ${.TARGET} ${.CURDIR}/tests/test_sealsend.c \
 	    ${.CURDIR}/src/crypt_openssl.c ${.OBJDIR}/libtessera_core.a -lmd -lcrypto
 TEST_BINS+= ${.OBJDIR}/test_btree_sealed
 ${.OBJDIR}/test_btree_sealed: lib${LIB}.a ${.CURDIR}/tests/test_btree_sealed.c ${.CURDIR}/src/crypt_openssl.c

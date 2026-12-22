@@ -229,3 +229,28 @@ Questions for review (answered above): is `key_uuid` (group keys portable betwee
 the right fix, rather than re-sealing on restore? Is 256 records a good inode
 chunk (a changed inode resends 36 KiB of records)? Should the domain record
 on a backup disk keep its salt (it must, for keyed ids of a salted domain)?
+
+### 11.1 As built (B0, steps 1 and 2, 2026-12-22)
+
+- Step 1 (dcb07896b): `tessera_key_group_t.key_uuid`, `tessera_key_group_key_uuid`,
+  `tessera_key_group_set_key_uuid` (seal.c); the kmod derives a group's keys
+  with it. The MAC covers it only when set, so old records keep theirs.
+- Step 2: `core/src/sealsend.c`, `include/tessera/sealsend.h`. The stream
+  header (384 bytes) carries target, basis, origin uuid, generation, id
+  algorithm, the group and domain records and a MAC under K_gmeta; records
+  are HAS, BLOB (id, lengths, the sealed bytes) and END_TARGET; the footer has
+  the count, a CRC and a MAC over the header's MAC, the count and a chain
+  hash of every record header and id. `tessera_ss_receive` bounds each
+  length before reading it, opens and re-ids every blob, wipes the
+  plaintext and hands the sealed bytes to the caller's store, which keeps
+  them pending until it returns OK. Inode chunks (`TINC`, by `ino >> 8`)
+  and sets (`TISM`), and `tessera_inode_restore_clean` (B0-M2).
+  `tests/test_sealsend.c` (both suites, plain and ASan/UBSan): round trip,
+  resume, and the refusals of §11; nine planted faults (no id check, no
+  header MAC, no footer MAC, no chain, no HAS check, no generation check,
+  setuid kept, ...) each fail it.
+- Next, step 3: send from a sealed image's domain (the closure walk over
+  inode records and manifests, with the key) and receive into a second
+  image's group (pending packs, a version as a named pin), then the B0
+  tests on images (restore the same tree; private inode table per
+  version; resume; incremental size).

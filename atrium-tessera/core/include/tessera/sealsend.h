@@ -1,0 +1,172 @@
+/*
+ * sealsend.h — the sealed send stream and inode sets
+ * (docs/spec/backup.md §11, tessera-fs.md §16, tessera-encryption.md §6.3).
+ *
+ * A sealed stream copies one key group's ciphertext as stored, so a backup
+ * disk never holds a person's plaintext. A version is an *inode set*: the
+ * domain's inode records at a snapshot, in chunks by inode range, each a
+ * sealed group blob, listed by a set blob whose keyed id names the version.
+ *
+ * Writing needs nothing but the group's K_gmeta (the stream's MACs); the
+ * blobs are passed in sealed. Receiving needs the group's keys: every blob is
+ * opened (its AEAD tag), its keyed id recomputed over the plaintext and
+ * compared, and the plaintext wiped before the *sealed* bytes go to the
+ * caller's store. Every length is bounded before anything is buffered.
+ */
+#ifndef TESSERA_SEALSEND_H_
+#define TESSERA_SEALSEND_H_
+
+#include "tessera/format.h"
+#include "tessera/seal.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define TESSERA_SS_VERSION        2u
+#define TESSERA_SS_FLAG_SEALED    (1u << 2)
+/* The largest plaintext blob a stream carries. */
+#define TESSERA_SS_MAX_PLAIN      (16u << 20)
+#define TESSERA_SS_HEADER_SIZE    384u
+#define TESSERA_SS_RECORD_HEADER  16u
+#define TESSERA_SS_FOOTER_SIZE    32u
+
+/* Record kinds (tessera-fs.md §16.4). */
+#define TESSERA_SS_HAS            1u
+#define TESSERA_SS_BLOB           2u
+#define TESSERA_SS_END_TARGET     4u
+
+typedef struct {
+	tessera_hash_t        target;       /* the inode set's keyed id */
+	tessera_hash_t        source;       /* the version it builds on; zero = full */
+	uint8_t               origin_uuid[16]; /* the group's key uuid */
+	uint64_t              generation;   /* the snapshot's generation */
+	uint32_t              hash_alg;     /* TESSERA_HASH_ALG_* of the keyed ids */
+	tessera_key_group_t   group;        /* MAC'd under K_gmeta */
+	tessera_quota_domain_t domain;      /* MAC'd under K_gmeta (salt for ids) */
+} tessera_ss_header_t;
+
+/* Where a writer puts bytes and a reader gets them: all `len` bytes, or an
+ * error (TESSERA_EIO for a stream that ends early). */
+typedef int (*tessera_ss_out_fn)(void *ctx, const uint8_t *buf, size_t len);
+typedef int (*tessera_ss_in_fn)(void *ctx, uint8_t *buf, size_t len);
+
+typedef struct {
+	const tessera_group_keys_t *g;
+	tessera_ss_out_fn out;
+	void          *ctx;
+	uint8_t        head_mac[16];
+	tessera_hash_t chain;     /* over every record header and id, in order */
+	uint32_t       count;
+	uint32_t       crc;
+	int            ended;
+} tessera_ss_writer_t;
+
+/* Begin a stream: the header, with its MAC. TESSERA_EINVAL when the group
+ * record is another group's or the origin isn't the keys' uuid. */
+int tessera_ss_write_begin(tessera_ss_writer_t *w, const tessera_group_keys_t *g,
+        const tessera_ss_header_t *h, tessera_ss_out_fn out, void *ctx);
+/* A blob as stored: nonce | ciphertext | tag. */
+int tessera_ss_write_blob(tessera_ss_writer_t *w, const tessera_hash_t id,
+        const uint8_t *sealed, size_t sealed_len);
+/* A blob the receiver said it holds (HAVE). */
+int tessera_ss_write_has(tessera_ss_writer_t *w, const tessera_hash_t id);
+/* END_TARGET and the footer. */
+int tessera_ss_write_end(tessera_ss_writer_t *w, const tessera_hash_t target);
+
+/* The receiver's side. `have` answers 1 when the receiver already holds an
+ * id (a HAS record naming one it doesn't is refused). `store` takes a
+ * checked blob, still sealed; the caller keeps what it stored pending until
+ * tessera_ss_receive returns TESSERA_OK. */
+typedef int (*tessera_ss_have_fn)(void *ctx, const tessera_hash_t id);
+typedef int (*tessera_ss_store_fn)(void *ctx, const tessera_hash_t id,
+        const uint8_t *sealed, size_t len);
+
+typedef struct {
+	const tessera_group_keys_t *g;   /* the group's keys, loaded */
+	uint32_t       hash_alg;         /* the ids' algorithm the receiver uses */
+	uint64_t       after_generation; /* refuse a snapshot not newer than this */
+	const uint8_t *source;           /* the version this must build on, or
+	                                  * NULL for a full stream */
+	tessera_ss_have_fn  have;
+	tessera_ss_store_fn store;
+	void          *ctx;
+} tessera_ss_recv_opts_t;
+
+/* Read and check a whole stream. TESSERA_EAUTH for anything that doesn't
+ * hold (a MAC, a tag, an id, a count, the chain), TESSERA_EINVAL for a
+ * malformed or out-of-bounds field, TESSERA_ENOKEY for another group's
+ * stream, TESSERA_EIO for a cut one. `hdr_out` (may be NULL) is filled once
+ * the header checked. */
+int tessera_ss_receive(tessera_ss_in_fn in, void *in_ctx,
+        const tessera_ss_recv_opts_t *o, tessera_ss_header_t *hdr_out);
+
+/* ── blobs of a group ─────────────────────────────────────────────── */
+
+/* Seal `pt` as a blob of the group in domain `d`: out = len + 40 bytes,
+ * id = its keyed id under K_gid[d]. */
+int tessera_ss_seal_blob(const tessera_group_keys_t *g,
+        const tessera_quota_domain_t *d, uint32_t hash_alg,
+        const uint8_t *pt, size_t len, uint8_t *out, tessera_hash_t id);
+/* Open a sealed blob and check its keyed id: pt gets len - 40 bytes,
+ * zeroed on any failure (TESSERA_EAUTH). */
+int tessera_ss_open_blob(const tessera_group_keys_t *g,
+        const tessera_quota_domain_t *d, uint32_t hash_alg,
+        const tessera_hash_t id, const uint8_t *in, size_t len, uint8_t *pt);
+
+/* ── inode sets ───────────────────────────────────────────────────── */
+
+/* A chunk holds the inodes whose number >> SHIFT is its range, so making
+ * or deleting a file changes one chunk. */
+#define TESSERA_INODE_CHUNK_SHIFT   8u
+#define TESSERA_INODE_CHUNK_MAX     (1u << TESSERA_INODE_CHUNK_SHIFT)
+#define TESSERA_INODE_CHUNK_HDR     32u
+#define TESSERA_INODE_CHUNK_BYTES(n) \
+	(TESSERA_INODE_CHUNK_HDR + (size_t)(n) * sizeof(tessera_inode_record_t))
+#define TESSERA_INODE_SET_HDR       40u
+#define TESSERA_INODE_SET_ENTRY     40u
+#define TESSERA_INODE_SET_MAX \
+	((TESSERA_SS_MAX_PLAIN - TESSERA_INODE_SET_HDR) / TESSERA_INODE_SET_ENTRY)
+
+typedef struct {
+	uint64_t       range;     /* inode_no >> TESSERA_INODE_CHUNK_SHIFT */
+	tessera_hash_t chunk;     /* the chunk blob's keyed id */
+} tessera_inode_set_entry_t;
+
+/* Encode a chunk: `recs` ascending by inode_no, every one in `range`,
+ * 1..TESSERA_INODE_CHUNK_MAX of them; out holds
+ * TESSERA_INODE_CHUNK_BYTES(n). */
+int tessera_inode_chunk_encode(uint64_t range,
+        const tessera_inode_record_t *recs, uint32_t n, uint8_t *out,
+        size_t cap, size_t *len);
+/* Decode one, checking it is the chunk of `range` the set named: order,
+ * range, count and size. */
+int tessera_inode_chunk_decode(const uint8_t *in, size_t len, uint64_t range,
+        tessera_inode_record_t *out, uint32_t cap, uint32_t *n);
+
+/* Encode a set: entries ascending by range, at most TESSERA_INODE_SET_MAX. */
+int tessera_inode_set_encode(uint64_t generation, uint64_t root_inode,
+        const tessera_inode_set_entry_t *e, uint32_t n, uint8_t *out,
+        size_t cap, size_t *len);
+int tessera_inode_set_decode(const uint8_t *in, size_t len,
+        uint64_t *generation, uint64_t *root_inode,
+        tessera_inode_set_entry_t *out, uint32_t cap, uint32_t *n);
+
+/* Restoring a record that came from another machine (backup.md §11,
+ * B0-M2): the owner is the policy's, never the record's; setuid, setgid
+ * and sticky go; only regular files, directories and symlinks pass; a
+ * symlink's target is at most TESSERA_RESTORE_SYMLINK_MAX bytes.
+ * TESSERA_EINVAL refuses the record. */
+#define TESSERA_RESTORE_SYMLINK_MAX 1024u
+typedef struct {
+	uint32_t uid;
+	uint32_t gid;
+} tessera_restore_policy_t;
+int tessera_inode_restore_clean(tessera_inode_record_t *r,
+        const tessera_restore_policy_t *p);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* TESSERA_SEALSEND_H_ */
