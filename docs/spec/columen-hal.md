@@ -1203,8 +1203,26 @@ whole after the region is built.
     on and went off first; answered at look 1", "6 functions behind them,
     none may start transfers, in 4 groups", and the test program as before
     (exit 33). A translator is no evidence for what a processor or a real
-    unit checks: the run under KVM on the box is owed before this is on
-    main (§10v gets its rows then).
+    unit checks, so the step went to the branch first (b485f96) and was run
+    on the Ubuntu box (QEMU 11.0.3 under KVM, `-machine q35 -device
+    amd-iommu`, OVMF; Vaahana 0.1.0; logs
+    `~/atrium-vm/columen-h4/committed-b485f96/`), 9 runs, all as expected:
+    - the test image with the unit, 3 processors three times and 16 once:
+      the same four lines with the same numbers (6 of 6, look 1, 6
+      functions, 4 groups), 25 of 25 program lines, "columen: idle", exit
+      33; the lock's longest hold 0.12 ms in three runs and 0.41 ms in one;
+    - the test image with no unit, under KVM and under Vaahana: "columen:
+      STOP the firmware names no IOMMU", no program line;
+    - the image built with `--test-no-iommu`, under KVM once and Vaahana
+      twice: its two lines, 25 of 25, "columen: idle".
+    The run found that `scripts/columen-image.sh --test-no-iommu` refused
+    its own image (the check of the form extended registers are saved in
+    took the kind for a smoke kind); corrected. The unit's registers are at
+    QEMU's fixed 0xfed8_0000 there, by the emulator's source and not by a
+    line of ours: **no line says where a unit's registers are**, which the
+    review asked to see for the highest address met; owed with the next
+    change to the boot's lines. A real unit has not been driven yet: the
+    box's own (the R9700 machine's) is the first, with H2's bare-metal run.
 - `hal/src/pci.rs`, first piece (7f79638): the `Config` trait, `each`,
   `quiet` and `all_quiet` (H5-2), `bars` (H5-8).
 - Groups (H5-3 with the review's rule): `pci::groups(config, spaces, iommus)`

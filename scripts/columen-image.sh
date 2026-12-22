@@ -206,7 +206,7 @@ bytes() { od -An -v -tx1 "$KERNEL" | tr '\n' ' ' | tr -s ' ' | grep -c -- "$1" |
 compacted=$(bytes ' 48 0f c7 1f ')
 standard=$(bytes ' 48 0f ae 2f ')
 case "$NAME" in
-    "" | test) want_compacted=1; want_standard=0 ;;
+    "" | test | test-no-iommu) want_compacted=1; want_standard=0 ;;
     *) want_compacted=0; want_standard=1 ;;
 esac
 if [ "$( [ "$compacted" = 0 ] && echo 0 || echo 1 )" != "$want_compacted" ] \
