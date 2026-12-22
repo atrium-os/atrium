@@ -317,6 +317,32 @@ impl Ports for Io {
     }
 }
 
+impl Io {
+    /// Read the four bytes of a port. For the power management
+    /// timer, whose count is read so and changed by no read.
+    #[must_use]
+    pub fn read_word(&mut self, port: u16) -> u32 {
+        let word: u32;
+        // SAFETY: IN reads a device's register and no memory; the
+        // one port the kernel reads so is a counter's.
+        unsafe {
+            asm!("in eax, dx", in("dx") port, out("eax") word,
+                 options(nomem, nostack, preserves_flags));
+        }
+        word
+    }
+
+    /// Stop this core until an interrupt. Whoever has the ports is
+    /// the kernel on a core (`Core::take`).
+    pub fn halt(&mut self) {
+        // SAFETY: HLT changes no state; the ports are had only in
+        // ring 0, by the contract of `Core::take`.
+        unsafe {
+            asm!("hlt", options(nomem, nostack, preserves_flags));
+        }
+    }
+}
+
 impl Direct {
     fn place(&self, at: u64) -> Option<*mut u64> {
         let end = at.checked_add(8)?;

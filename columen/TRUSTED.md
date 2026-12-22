@@ -81,12 +81,12 @@ these crates an unsafe block without a `SAFETY:` comment, or one that does two u
 things, does not build (`clippy::undocumented_unsafe_blocks`,
 `multiple_unsafe_ops_per_block`).
 
-**Unsafe in `columen/arch-x86_64`: 60** lines.
+**Unsafe in `columen/arch-x86_64`: 62** lines.
 **Unsafe in `columen/image/boot-x86_64`: 23** lines.
 **Unsafe in `columen/image/kernel-x86_64`: 9** lines.
 **Unsafe in `columen/image/root-x86_64`: 11** lines (6 of them only in the test program).
 
-Of the architecture crate's, six came with more processors (step H4): `lock.rs`
+Of the architecture crate's, eight came with more processors (step H4; two of them are `Io::halt`, for a core that stops where it has only the ports, and `Io::read_word`, which reads the power management timer's count): `lock.rs`
 shares a value between cores (`unsafe impl Sync`) and makes a reference to it from
 the guard, to read and to write, only between a take and a give of the ticket lock
 (the algorithm is `columen_hal::lock`, tested with threads; the guard itself is

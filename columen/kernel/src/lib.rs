@@ -24,6 +24,7 @@ use columen_hal::memory::{self, Block, Free, PAGE};
 use columen_hal::paging;
 use columen_hal::ram::{Firmware, Ram, Windowed, Words};
 use columen_hal::syscall;
+use columen_hal::time;
 use core::cell::RefCell;
 use core::fmt::Write;
 
@@ -84,6 +85,18 @@ pub trait Platform: Extended {
     fn spare(&self) -> bool {
         false
     }
+    /// The power management timer's count, read at `port`, or none
+    /// where the platform reads no ports.
+    fn power_timer(&mut self, port: u16) -> Option<u32> {
+        let _ = port;
+        None
+    }
+    /// The processor's time counter, for measuring its rate. Apart
+    /// from [`Platform::time`], which is read at fixed places for
+    /// the key.
+    fn counter(&mut self) -> u64 {
+        0
+    }
     /// How many pages the image wants for what all cores share, and
     /// how many for each core's own state. The boot takes them
     /// before the kernel proper is given any memory and says where
@@ -93,6 +106,11 @@ pub trait Platform: Extended {
         (0, 0)
     }
 }
+
+/// How many looks at the power management timer one wait of the
+/// rate's measurement may take: ten times what 50 ms take where a
+/// look is fastest. A timer that stands costs this many, six times.
+pub const TIMER_LOOKS: u32 = 1 << 21;
 
 /// How many slots the root task's first CNode has, as a power of two.
 pub const ROOT_SLOT_BITS: u8 = 7;
@@ -250,6 +268,10 @@ pub struct Facts {
     /// The pages set aside for a test image, if it asked:
     /// [`own::SPARE_PAGES`] of them.
     pub spare: Option<u64>,
+    /// How often the time counter counts in a second, if that is
+    /// known, and whether it was measured (true) or the processor
+    /// said it.
+    pub time: Option<(u64, bool)>,
     /// The number of the core that boots: where the firmware lists
     /// the processor this code runs on.
     pub core: u32,
@@ -492,7 +514,14 @@ pub fn boot<P: Platform>(
             Some(t) => Some(ConfigSpaces::read(firmware, &t)?),
             None => None,
         };
-        Ok((processors, config, iommus))
+        // The fixed description table last: it names a timer by
+        // its port, and is read through the same reader, with the
+        // registers named above closed to it.
+        let power = match root.table(firmware, b"FACP")? {
+            Some(t) => acpi::PowerTimer::read(firmware, &t)?,
+            None => None,
+        };
+        Ok((processors, config, iommus, power))
     })();
     let mut window = window.into_inner();
     // Read or refused, nothing stays mapped there.
@@ -507,7 +536,7 @@ pub fn boot<P: Platform>(
             window.pages()
         );
     }
-    let (processors, config, iommus) = found.map_err(|e| {
+    let (processors, config, iommus, power) = found.map_err(|e| {
         say!("columen: STOP firmware tables refused: {e:?}");
         stop_firmware(e)
     })?;
@@ -525,6 +554,43 @@ pub fn boot<P: Platform>(
         say!("columen: STOP the processor that boots has the number {own_id:#x}, and the firmware does not list it");
         return Err(Stopped::NotListed(own_id));
     };
+    // How fast the time counter counts: what the processor says,
+    // else measured against the power management timer, else not
+    // known. Never a guess.
+    let said = features::time_hz(|leaf, subleaf| p.cpuid(leaf, subleaf));
+    let measured = match (said, power) {
+        (None, Some(timer)) => {
+            struct Two<'a, P>(&'a mut P, u16);
+            impl<P: Platform> time::Clocks for Two<'_, P> {
+                fn timer(&mut self) -> u32 {
+                    self.0.power_timer(self.1).unwrap_or(0)
+                }
+                fn counter(&mut self) -> u64 {
+                    self.0.counter()
+                }
+            }
+            time::measure(&mut Two(&mut *p, timer.port), timer.wide, TIMER_LOOKS)
+        }
+        _ => None,
+    };
+    let time_hz = said.or(measured);
+    match (said, measured, power) {
+        (Some(hz), _, _) => {
+            say!("columen: the time counter counts {hz} times a second, the processor says");
+        }
+        (None, Some(hz), _) => {
+            say!("columen: the time counter counts {hz} times a second, measured against the power management timer");
+        }
+        (None, None, Some(timer)) => {
+            say!(
+                "columen: the time counter's rate is not known: the power management timer at port {:#x} gave no two measurements that agree",
+                timer.port
+            );
+        }
+        (None, None, None) => {
+            say!("columen: the time counter's rate is not known: the processor does not say, and the firmware names no timer read by port");
+        }
+    }
     // Memory a device may write whatever the kernel does is nobody's.
     for asked in iommus.iter().flat_map(|i| i.asked()) {
         free.keep_out(asked.start, asked.length).map_err(stop_map)?;
@@ -898,7 +964,7 @@ pub fn boot<P: Platform>(
             boot: false,
         }; acpi::MAX_PROCESSORS],
         processor_count: cores,
-        time_hz: features::time_hz(|leaf, subleaf| p.cpuid(leaf, subleaf)).unwrap_or(0),
+        time_hz: time_hz.unwrap_or(0),
         lost,
         task,
         free_slots: (
@@ -960,6 +1026,7 @@ pub fn boot<P: Platform>(
         barrier,
         first_state: room.first_state,
         spare: room.spare,
+        time: time_hz.map(|hz| (hz, said.is_none())),
         core: u32::from(boot_core),
         shared: room.shared,
         locals: room.locals,

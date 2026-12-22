@@ -112,6 +112,13 @@ struct Machine {
     time_leaf: Option<[u32; 4]>,
     /// The number this processor has at its interrupt controller.
     apic: u32,
+    /// The power management timer: its port, how often the time
+    /// counter counts in a second, and how many nanoseconds a look
+    /// at either clock takes.
+    power: Option<(u16, u64, u64)>,
+    /// Nanoseconds gone by on those clocks, and looks at them.
+    nanos: Cell<u64>,
+    clock_looks: Cell<u64>,
     /// The pages the image asks for: shared, and for each core.
     state: (u64, u64),
     /// Each time the processor was told of its tables: where the
@@ -282,6 +289,27 @@ impl Platform for Machine {
     }
     fn state(&self) -> (u64, u64) {
         self.state
+    }
+    fn power_timer(&mut self, port: u16) -> Option<u32> {
+        let (at, _, step) = self.power?;
+        self.clock_looks.set(self.clock_looks.get() + 1);
+        self.nanos.set(self.nanos.get() + step);
+        // Another port is no timer: it reads as a wire with nothing
+        // on it.
+        if port != at {
+            return Some(u32::MAX);
+        }
+        // 24 bits, and it goes round inside the first measurement.
+        let count = u128::from(self.nanos.get()) * 3_579_545 / 1_000_000_000;
+        Some((count as u32).wrapping_add(0x00ff_ffff - 100_000) & 0x00ff_ffff)
+    }
+    fn counter(&mut self) -> u64 {
+        let Some((_, hz, step)) = self.power else {
+            return 0;
+        };
+        self.clock_looks.set(self.clock_looks.get() + 1);
+        self.nanos.set(self.nanos.get() + step);
+        (u128::from(self.nanos.get()) * u128::from(hz) / 1_000_000_000) as u64
     }
     fn calls(&self) -> syscall::Entries {
         CALLS
@@ -513,6 +541,9 @@ fn machine_with_tables_at(map: &[Region], processors: u8, acpi: u64) -> Machine 
         spare: false,
         time_leaf: None,
         apic: 0,
+        power: None,
+        nanos: Cell::new(0),
+        clock_looks: Cell::new(0),
         state: (0, 0),
         ways_in: std::collections::BTreeMap::new(),
         way_in_stuck: None,
@@ -3845,4 +3876,83 @@ fn the_images_state_has_pages_nobody_else_has() {
     }
     assert!(shared + 3 * 0x1000 <= locals || locals + 8 * 0x1000 <= shared);
     assert_eq!(b.facts.free, plain.facts.free);
+}
+
+/// A fixed description table that names a power management timer of
+/// 24 bits at `port`, in the long form (`space` 1 is ports, 0 is
+/// memory) or, with no long form, in the short one.
+fn fixed_table(port: u32, long: Option<u8>) -> Vec<u8> {
+    let mut whole = vec![0u8; 276];
+    whole[91] = 4;
+    match long {
+        Some(space) => {
+            whole[208] = space;
+            whole[209] = 32;
+            whole[212..220].copy_from_slice(&u64::from(port).to_le_bytes());
+        }
+        None => whole[76..80].copy_from_slice(&port.to_le_bytes()),
+    }
+    table(b"FACP", &whole[36..])
+}
+
+/// Where the processor does not say how fast its time counter
+/// counts, the kernel measures it against the power management timer
+/// the firmware names, by port only, and tells the root task; where
+/// the processor says, nothing is measured; where neither, the rate
+/// is 0 and the boot says so.
+#[test]
+fn the_time_counters_rate_is_measured_where_the_processor_does_not_say() {
+    let map = usual_map();
+    let hz = 4_400_000_123u64;
+    let with = |table: Option<Vec<u8>>, power: Option<(u16, u64, u64)>, leaf: bool| {
+        let mut m = machine(&map, 2);
+        if let Some(table) = table {
+            firmware_with(&m.memory, 2, true, &[table]);
+        }
+        m.power = power;
+        if leaf {
+            m.time_leaf = Some([2, 250, 24_000_000, 0]);
+        }
+        let (booted, log) = run(&mut m);
+        let b = booted.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
+        (b.facts.time, b.told.time_hz, m.clock_looks.get(), log)
+    };
+    // Measured: within a part in ten thousand, in two windows.
+    for table in [fixed_table(0x608, None), fixed_table(0x608, Some(1))] {
+        let (time, told, looks, log) = with(Some(table), Some((0x608, hz, 300)), false);
+        let Some((measured, true)) = time else {
+            panic!("{time:?}\n{log}")
+        };
+        assert!(measured.abs_diff(hz) * 10_000 <= hz, "{measured}");
+        assert_eq!(told, measured);
+        assert!(looks > 300_000 && looks < 340_000, "{looks}");
+        assert!(log.contains(&format!(
+            "columen: the time counter counts {measured} times a second, measured against the power management timer"
+        )));
+    }
+    // The processor says: that, and no look at any clock.
+    let (time, told, looks, log) =
+        with(Some(fixed_table(0x608, None)), Some((0x608, hz, 300)), true);
+    assert_eq!(
+        (time, told, looks),
+        (Some((3_000_000_000, false)), 3_000_000_000, 0)
+    );
+    assert!(log.contains("times a second, the processor says"));
+    // A timer in memory, or no table: not looked at, no rate.
+    for table in [Some(fixed_table(0x608, Some(0))), None] {
+        let (time, told, looks, log) = with(table, Some((0x608, hz, 300)), false);
+        assert_eq!((time, told, looks), (None, 0, 0), "{log}");
+        assert!(log.contains("the firmware names no timer read by port"));
+    }
+    // The table names a port where nothing counts: the waits end,
+    // and there is no rate.
+    let (time, told, looks, log) = with(
+        Some(fixed_table(0x808, None)),
+        Some((0x608, hz, 300)),
+        false,
+    );
+    assert_eq!((time, told), (None, 0), "{log}");
+    assert!(looks <= 9 * (u64::from(columen_kernel::TIMER_LOOKS) + 40));
+    assert!(log
+        .contains("the power management timer at port 0x808 gave no two measurements that agree"));
 }

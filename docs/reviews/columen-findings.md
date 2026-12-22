@@ -3292,6 +3292,16 @@ Review of 2de36fe (no High). Asked for and built:
   stays open for part 4 (a stopping core writes the serial line without
   the lock until there is a word that says who stops). 11 planted
   faults, all found.
+- **Step H4, part 2, reviewed (2509f98): no High. C-H3d-13, C-H3a-3,
+  C-H3c-6, C-H3c-7 closed by the review.** Two points, both built:
+  **C-H4-4 (the review's, Medium, fixed):** a guard that is not tied to a
+  stack frame can be kept, and the core leave the kernel with the lock;
+  now asked on every way out, with a smoke image that keeps it.
+  **C-H4-5 (the review's, Low, fixed):** a refused give was silent in
+  `Drop`; now the giving core stops the machine there.
+- **Step H4, part 3, first half (design §10q):** the rate of the time
+  counter, measured. **C-H4-6 (Low, open, mine):** a measured rate is not
+  marked as measured in the boot information (no header word for it).
 - A fault of the first program stops the machine until faults are messages:
   accepted, the root task is in the critical set.
 

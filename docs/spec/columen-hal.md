@@ -755,6 +755,67 @@ the kernel's: is leaving it mapped there for good (with the halt loop)
 better than freeing the start table? (3) One second for the lock's bound.
 (4) A processor that differs is left out rather than stopping the machine.
 
+## 5d. Quirks register: what other kernels learned, and what Columen does (2026-12-22)
+
+Platforms to test on are the scarce thing, so what can be learned without
+them is taken from FreeBSD's sources (BSD licence; files under `sys/`, read
+at `main` on 2026-12-22) before the code is written. Each row names where
+it was learned, what Columen does, and how that is tested without the
+machine: a host test on the recorded test machine, a smoke check, or "not
+yet". A row is a decision; a quirk met on a real run is added here with the
+run that showed it. Nothing here is worked around silently: a quirk either
+has a row or stops the boot.
+
+**Starting processors (x86-64).** `x86/x86/mp_x86.c` `ipi_startup`,
+`amd64/amd64/mp_machdep.c` `start_ap`, `amd64/amd64/mpboot.S`.
+
+| # | What was learned | Columen | Tested by |
+|---|---|---|---|
+| Q-1 | The sequence is INIT (level, assert), INIT de-assert, 10 ms, start-up, 200 µs, start-up again, 200 µs. The second start-up is for a processor whose INIT was latched (an old Pentium fault): it is ignored where the first was taken. | The same order and waits. In x2APIC mode the command register is one write and has no "delivery pending" bit to wait on, so the 20 µs delivery waits fall away. The de-assert is sent, as FreeBSD sends it: modern processors ignore it. | host: the order of the commands and the waits against a recorded controller (H4 note) |
+| Q-2 | FreeBSD waits up to 5 seconds for a started processor to say it is there. | The note said 100 ms. Changed: 100 ms on a machine, 5 s where the processor says it runs under a hypervisor, since a virtual processor may not be given time at once. | host; smoke with 3 processors |
+| Q-3 | A second start-up taken by a processor that already runs would restart it in the middle of the start code. | The start page's parameters are written once per processor and the answer word is that processor's own; a processor that comes through the start code twice finds its word already written and halts (it has a number and a stack only once). | host: the start page's words; planted fault |
+| Q-4 | The start code must not rely on what the firmware left: A20, segment limits, the cache-disable bits in CR0. | The start code sets every bit it needs itself (protected mode, PAE, long mode and no-execute, paging and write protect) and clears CD and NW; the Rust entry then applies `features::control::apply`, the same function the boot core used, and reads back. | host for `apply`; smoke |
+| Q-5 | Some Sandy Bridge notebook firmware (three vendors) cannot start processors in x2APIC mode; a DMAR table can opt out of x2APIC; VMware without interrupt redirection cannot use it. FreeBSD then falls back to xAPIC. | Columen has no xAPIC path (H-D decision: x2APIC is required). The boot reads the DMAR opt-out flag when the Intel IOMMU is read (H5) and refuses with that reason; until then a machine that cannot start a processor in x2APIC mode leaves it out and says so, and runs with fewer. No vendor list. | not yet (H5); left-out path: host |
+| Q-6 | AMD machines with identifiers above 254 need the IOMMU's interrupt remapping to route device interrupts to them. | Device interrupts are H5 and later. The start-up itself addresses by the 32-bit identifier and has no such limit. Recorded for H5. | not yet |
+| Q-7 | The firmware may hand over with x2APIC already on (it must, above 254). Turning it off and on again is forbidden without a reset of the controller. | The controller is turned on by setting bits only (enable, x2APIC), never by clearing; where it is on already nothing is written to the base register. Its identifier read from the controller is compared with CPUID's. | host: a controller already in x2APIC mode |
+
+**The time counter.** `x86/x86/tsc.c`.
+
+| # | What was learned | Columen | Tested by |
+|---|---|---|---|
+| Q-8 | KVM, VMware and Hyper-V say the counter's rate in hypervisor leaf 0x4000_0010 (EAX, in kHz), where the highest hypervisor leaf (0x4000_0000 EAX) reaches it. | Taken before measuring, where the processor says it runs under a hypervisor: exact, and no 100 ms of boot. The measurement stays for the rest, and is still made once under a hypervisor on a test image to compare (one part in a thousand, else the boot says they differ). | host; the Ubuntu run under KVM |
+| Q-9 | CPUID leaf 0x16 (MHz, as printed on the box) may be off by as much as 1 %. | Not used, as before (never a guess). | host (already) |
+| Q-10 | The counter is only good for time where it is invariant (CPUID 0x8000_0007 EDX bit 8); under a hypervisor that bit may be absent though the counter is steady. | Invariance is on the required list already; a smoke image waives it. Under KVM the flag must be passed (`+invtsc`), which the run recipes do. No model list. | host, smoke (already) |
+| Q-11 | Counters of different processors may be out of step (firmware that writes the counter, or `TSC_ADJUST`). FreeBSD compares them across processors and demotes the counter. | Columen's waits read one processor's counter at both ends, so a step between processors cannot shorten or lengthen a wait. A started processor's `TSC_ADJUST` is read and said if it is not the boot processor's; nothing depends on it until there is a clock for programs (the scheduler's step). | host: said, not acted on |
+| Q-12 | The legacy interval timer (8254) is missing or dead on newer machines; FreeBSD no longer trusts it for calibration. | Never used. The power management timer by port, the hypervisor's leaf, or CPUID 0x15; else no rate, no further processors, said. HPET is the next source to add if a machine has none of those (hardware-reduced ACPI). | host (already) |
+
+**Processors that differ, and errata.** `amd64/amd64/initcpu.c`,
+`x86/x86/identcpu.c`.
+
+| # | What was learned | Columen | Tested by |
+|---|---|---|---|
+| Q-13 | Errata are fixed by model: write an MSR bit on family, model and stepping (AMD 721, 793, the Ryzen 1 list, Zenbleed's chicken bit; Intel's per-microcode fixes). Under a hypervisor the errata registers fault, so FreeBSD skips them all there. | There is no errata table yet, and this is the largest known gap for bare metal. The rule when it comes: a table in `columen-hal` of (vendor, family, model range, stepping range, register, bits), applied on every processor before it runs anything of a program's, never under a hypervisor, each row naming the vendor's document, each tested on the recorded machine. Zenbleed (Zen 2) is the one that matters for isolation and goes first. | not yet |
+| Q-14 | Hybrid processors (performance and efficiency cores) differ in features between cores. | A processor that lacks what the boot processor required is left out (H4-4). Where an efficiency core boots, the performance cores pass; where it is the other way round they may not. Said on the serial line, counted in the boot information. A product decision for later: required features are the intersection, found before any is turned on. | host: a second processor that lacks a feature |
+| Q-15 | Stopping processors with `MWAIT` is broken on some models (Apollo Lake); FreeBSD keeps a flag. | Columen stops with `hlt` in a loop with interrupts off, after an NMI; no `MWAIT` anywhere yet. Recorded for the idle states' step. | smoke (part 4) |
+| Q-16 | The local controller's page is kept mapped uncached even in x2APIC mode, "to work around errata present on all Intel processors". | The kernel maps nothing at the controller's address and that address is in the list the firmware window never opens (`WINDOW_NEVER`); the direct map covers memory only. So no cached mapping of it exists. | host (already: the window's tests) |
+
+**Under a hypervisor.**
+
+| # | What was learned | Columen | Tested by |
+|---|---|---|---|
+| Q-17 | A virtual processor can be taken away for long between any two instructions. | Bounds ten times longer under a hypervisor; looks at two clocks are bracketed (§10o); waits read one processor's counter. | host, smoke |
+| Q-18 | KVM offers paravirtual help (a clock page, a "stolen time" count, end-of-interrupt without an exit). | None is used: one more interface to trust per hypervisor. To be looked at when numbers under KVM matter. | - |
+| Q-19 | HVF (Apple Silicon) differs from KVM in how PSCI is called, which interrupt controller a guest gets, and whether EL2 is offered. This row is from memory and not from a source read on this date: to be checked against Vaahana's own HVF code when the arm64 crate begins. | For the arm64 crate: the PSCI conduit (HVC or SMC) is read from the firmware's tables, never assumed; the counter's rate is read from `CNTFRQ_EL0`. Vaahana is ours and is the first arm64 platform. | not yet |
+
+**Starting processors (arm64), notes for that crate.**
+`arm64/arm64/mp_machdep.c`.
+
+| # | What was learned | Columen |
+|---|---|---|
+| Q-20 | PSCI `CPU_ON` is the way; a spin table is the fallback on boards without PSCI. Some firmware's processor list names processors that do not exist, and `CPU_ON` fails for them (FreeBSD has a quirk flag by board name). | PSCI only at first. A processor whose `CPU_ON` fails or that does not answer is left out and said, as on x86: the same rule covers the bad list without a board table. |
+| Q-21 | Some older U-Boot PSCI passes the wrong context to the started processor, so FreeBSD checks the processor's own `MPIDR` against what it expected and searches for the right one. | Every processor finds its own number from its own identifier (H4-3) and never from what it was passed: the same rule as on x86, and the reason it is a rule. |
+| Q-22 | `CPU_ON` may answer "already on" for a processor the firmware left running. | Treated as not started by us: left out, said. |
+
 ## 6. The lock, and serving records
 
 - One ticket lock, a word in boot memory (kernel spec §5.4: fair, one lock, measured
@@ -2096,9 +2157,59 @@ Not yet: serving on taking the lock is still inside the kernel's `run`
 (one core runs, so there is nothing to serve for itself); a smoke image
 that shows the lock's stop line needs a second core and comes with part 4.
 
+After the review of this part (2026-12-22, no High; C-H3d-13, C-H3a-3,
+C-H3c-6 and C-H3c-7 closed):
+
+- **No way out with the lock.** The guard is not tied to a stack frame, so
+  it could be kept past the entry. On every way out of the kernel (back to
+  a program, to the first program, to idling) the core asks the lock
+  whether its own name is on it (`Local::may_leave`) and stops the machine
+  if so. A smoke image (`--smoke-held`) keeps the guard on purpose and
+  must stop with that line; with the check taken out, the smoke run fails
+  two checks.
+- **A lock that does not take back what was given stops the core that
+  gives.** `Locked::lock` takes what to do then (`Stop`, by type: no call
+  through a pointer on the trap path); the image's `Halt` says the line
+  and halts. Tested on the host over a lock whose words the test writes
+  (`Locked::over`, `Counter for &C`). `Io::halt` is one more unsafe line
+  (61 in the architecture crate).
+
 Checked: 11 planted faults, all found (the first core taken for the one
 that boots, in five places; the pages not said or too few; the wait's two
 bounds; a guard that does not give). Emulator boot: 71 checks.
+
+### 10q. As built (H4, part 3, first half: the time counter's rate, 2026-12-22)
+
+- The boot reads the fixed description table (`FACP`) last of the
+  firmware's tables, through the same reader, and takes the power
+  management timer from it only where it is read by port
+  (`acpi::PowerTimer`, C-H4-2).
+- Where the processor does not say its time counter's rate (CPUID leaf
+  0x15: no AMD processor, no emulator) the boot measures it:
+  `hal::time::measure` over `Platform::power_timer(port)` and
+  `Platform::counter()`, each wait bounded by `TIMER_LOOKS` = 2^21 looks.
+  About 100 ms of boot time. The image reads the port with `Io::read_word`
+  (one unsafe line; 62 in the architecture crate).
+- The rate goes to the root task in the boot information's `time_hz` and
+  to the lock's wait (`Patience`), which is then by the time counter. The
+  boot says which of the three it is: said by the processor, measured, or
+  not known (then nothing is guessed, the wait is counted in looks, and
+  no further processor is started).
+- **C-H4-6 (Low, open, mine):** the note said the boot information marks a
+  measured rate as measured. It does not: the header has no word for it.
+  `Facts::time` says it inside the kernel, the boot line says it on the
+  serial line, and the ABI's text for `time_hz` now says the rate may be
+  a measurement to a part in a thousand. A flag wants a header word and
+  goes in with the next change to the boot information's layout.
+
+Checked: host test of the whole boot with a machine whose two clocks
+advance at each look (measured to a part in ten thousand in two windows
+with a 24-bit timer that goes round in the first; nothing looked at where
+the processor says; a timer in memory or no table gives no rate; a port
+where nothing counts ends its waits). 6 planted faults, all found, one
+after the test's timer was made to go round. Emulator: 2,100,00x,xxx
+counts a second in five boots of one run, within 5 parts in a million of
+each other (TCG; not a product number).
 
 ## 11. How it is checked
 

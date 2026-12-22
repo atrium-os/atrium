@@ -32,6 +32,9 @@ smoke-undefined = ["smoke"]
 # own: the first tables of the image take the fault.
 smoke-early = ["smoke"]
 smoke-overflow = ["smoke"]
+# The boot core keeps the kernel's lock when it leaves for the first
+# program: the check on the way out stops the machine.
+smoke-held = ["smoke"]
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

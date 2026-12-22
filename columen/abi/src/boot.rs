@@ -459,8 +459,10 @@ pub struct Header {
     /// The slot after the last one with nothing in it: every slot
     /// from the first to here is empty.
     pub free_end: u32,
-    /// How often the processor's time counter counts in a second, or
-    /// 0 where the processor does not say. Never a guess.
+    /// How often the processor's time counter counts in a second:
+    /// what the processor says, else what the kernel measured against
+    /// the power management timer (two measurements within a part in
+    /// a thousand), else 0. Never a guess.
     pub time_hz: u64,
     /// Bytes of free memory that fit in no block and went to nobody.
     pub lost: u64,

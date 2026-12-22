@@ -45,6 +45,18 @@ impl Counter for AtomicU32 {
     }
 }
 
+impl<C: Counter> Counter for &C {
+    fn add(&self) -> u32 {
+        (*self).add()
+    }
+    fn put(&self, word: u32) {
+        (*self).put(word);
+    }
+    fn now(&self) -> u32 {
+        (*self).now()
+    }
+}
+
 /// The lock: the next number to hand out, the number that has it
 /// now, and who that is. Free when the two numbers are equal. The
 /// numbers have 32 bits and go round after four thousand million

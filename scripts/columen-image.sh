@@ -2,7 +2,7 @@
 # Build Columen's images for x86-64: the first program, the kernel,
 # then the UEFI loader with both inside it. Prints the loader's path.
 #
-# Usage: sh scripts/columen-image.sh [--test | --smoke | --smoke-window | --smoke-undefined | --smoke-overflow | --smoke-early]
+# Usage: sh scripts/columen-image.sh [--test | --smoke | --smoke-window | --smoke-undefined | --smoke-overflow | --smoke-early | --smoke-held]
 #   --test   a build that after the boot makes exceptions on purpose,
 #            says how each went and ends the run through an
 #            emulator's exit port. For a machine with every feature
@@ -15,6 +15,9 @@
 #            the smoke kernel in a loader that calls the memory of
 #            ACPI's tables reserved, so that the kernel reads the
 #            firmware's tables through its window.
+#   --smoke-held
+#            a smoke build whose boot core keeps the kernel's lock
+#            when it leaves for the first program: it must stop.
 #   --smoke-undefined, --smoke-overflow, --smoke-early
 #            smoke builds that after the boot make a fault of the
 #            kernel's on purpose: an instruction that is none, a
@@ -33,7 +36,7 @@ LOADER_FEATURES=""
 NAME=""
 for arg in "$@"; do
     case "$arg" in
-        --smoke | --smoke-undefined | --smoke-overflow | --smoke-early)
+        --smoke | --smoke-undefined | --smoke-overflow | --smoke-early | --smoke-held)
             FEATURES="--features ${arg#--}"
             LOADER_FEATURES="--features smoke"
             NAME="${arg#--}"
@@ -49,7 +52,7 @@ for arg in "$@"; do
             FEATURES="--features test"
             NAME="test"
             ;;
-        *) echo "usage: sh scripts/columen-image.sh [--test | --smoke | --smoke-window | --smoke-undefined | --smoke-overflow | --smoke-early]" >&2; exit 2 ;;
+        *) echo "usage: sh scripts/columen-image.sh [--test | --smoke | --smoke-window | --smoke-undefined | --smoke-overflow | --smoke-early | --smoke-held]" >&2; exit 2 ;;
     esac
 done
 

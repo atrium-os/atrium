@@ -12,7 +12,7 @@
 #![no_main]
 
 use columen_arch_x86_64::entry::Entered;
-use columen_arch_x86_64::lock::{Guard, Locked};
+use columen_arch_x86_64::lock::{Guard, Locked, Stop};
 use columen_arch_x86_64::{Core, Direct, Io};
 use columen_hal::descriptors::{vector, Early, Frame};
 use columen_hal::features::control::Registers;
@@ -115,6 +115,12 @@ impl Platform for Machine {
     fn state(&self) -> (u64, u64) {
         (SHARED_PAGES, LOCAL_PAGES)
     }
+    fn power_timer(&mut self, port: u16) -> Option<u32> {
+        Some(self.core.io().read_word(port))
+    }
+    fn counter(&mut self) -> u64 {
+        self.core.time()
+    }
 }
 
 /// The port an emulator ends the run on, and the two codes.
@@ -160,13 +166,25 @@ struct Local {
 impl Local {
     /// The kernel's lock, for this core. The wait is bounded; a
     /// core that does not get it stops the machine.
-    fn lock(&self) -> Result<Guard<'static, Shared>, Lost> {
+    fn lock(&self) -> Result<Guard<'static, Shared, Halt>, Lost> {
         let core = self.hw.cpu();
         let mut wait = self.patience.begin(core.time());
-        self.shared.lock(self.number, || {
-            core::hint::spin_loop();
-            wait.goes_on(core.time())
-        })
+        self.shared.lock(
+            self.number,
+            || {
+                core::hint::spin_loop();
+                wait.goes_on(core.time())
+            },
+            Halt(core.io()),
+        )
+    }
+
+    /// Whether this core may leave the kernel: only without the
+    /// lock. Asked on every way out, to a program and to idling
+    /// (review of 2509f98): a guard kept somewhere would have every
+    /// other core wait out its bound.
+    fn may_leave(&self) -> bool {
+        !self.shared.held_by(self.number)
     }
 
     /// The serial line. A core writes it while it has the lock, or
@@ -175,6 +193,26 @@ impl Local {
         Serial::resume(self.hw.cpu().io(), COM1)
     }
 }
+
+/// What a core does when the lock does not take back what it gave.
+struct Halt(Io);
+
+impl Stop for Halt {
+    fn stop(self, core: u32) -> ! {
+        let mut serial = Serial::resume(self.0, COM1);
+        serial.text("columen: STOP the kernel's lock did not take back what core ");
+        serial.decimal(u64::from(core));
+        serial.text(" gave: its words were written over\n");
+        #[cfg(feature = "test")]
+        serial.ports_mut().write(emulator::EXIT, emulator::STOPPED);
+        loop {
+            serial.ports_mut().halt();
+        }
+    }
+}
+
+/// The line when a core would leave the kernel with its lock.
+const HELD: &str = "the core would leave the kernel with the kernel's lock held";
 
 /// Why the lock was not had, for the line that stops the machine;
 /// who waited and who had it is said here.
@@ -426,11 +464,18 @@ extern "sysv64" fn on_own_stack(local: &mut Local) -> ! {
         let _ = writeln!(serial, "columen: TEST FAILED the stack had no end, {depth}");
     }
     first_program(local, &mut serial);
-    idle(local.hw.cpu_mut(), &mut serial)
+    idle(local, &mut serial)
 }
 
 /// Nothing left to do on this core.
-fn idle(core: &mut Core, serial: &mut Serial<Io>) -> ! {
+fn idle(local: &mut Local, serial: &mut Serial<Io>) -> ! {
+    if !local.may_leave() {
+        serial.text("columen: STOP ");
+        serial.text(HELD);
+        serial.text("\n");
+        stopped(local.hw.cpu_mut(), serial)
+    }
+    let core = local.hw.cpu_mut();
     serial.text("columen: idle\n");
     #[cfg(feature = "test")]
     serial.ports_mut().write(emulator::EXIT, emulator::BOOTED);
@@ -469,8 +514,18 @@ fn first_program(local: &mut Local, serial: &mut Serial<Io>) {
         (Ok(true), None) => leave_for(&mut local.hw, &shared.booted, built),
         _ => Err("it was not given the core"),
     };
-    // The kernel is left here: the lock with it.
+    // The kernel is left here: the lock with it. A smoke image
+    // keeps it, to show that the core is then not let out.
+    #[cfg(feature = "smoke-held")]
+    core::mem::forget(shared);
+    #[cfg(not(feature = "smoke-held"))]
     drop(shared);
+    if !local.may_leave() {
+        serial.text("columen: STOP ");
+        serial.text(HELD);
+        serial.text("\n");
+        stopped(local.hw.cpu_mut(), serial)
+    }
     let frame = match frame {
         Ok(frame) => frame,
         Err(why) => {
@@ -599,6 +654,9 @@ fn user(
     }
     *frame = leave_for(&mut local.hw, &shared.booted, cell)?;
     drop(shared);
+    if !local.may_leave() {
+        return Err(HELD);
+    }
     Ok(())
 }
 
@@ -627,7 +685,7 @@ fn finish(local: &mut Local) -> ! {
         serial.text("\n");
     }
     serial.text("columen: the first program left the core\n");
-    idle(local.hw.cpu_mut(), &mut serial)
+    idle(local, &mut serial)
 }
 
 /// The extended registers, as a thread's are loaded and saved: the
