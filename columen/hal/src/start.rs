@@ -55,13 +55,22 @@ pub mod selector {
 }
 
 /// The four segments: flat, the second and fourth to run, the third
-/// to read and write.
+/// to read and write. Each is marked accessed already ([`ACCESSED`]):
+/// a processor that loads a segment not so marked writes the mark
+/// into the table, and the table lies in the start page, which the
+/// start table maps to be read and run only. The write would be a
+/// fault with nothing to take it: the machine resets (quirks
+/// register, Q-31a).
 pub const SEGMENTS: [u64; 4] = [
     0,
-    0x00cf_9a00_0000_ffff,
-    0x00cf_9200_0000_ffff,
-    0x00af_9a00_0000_ffff,
+    0x00cf_9b00_0000_ffff,
+    0x00cf_9300_0000_ffff,
+    0x00af_9b00_0000_ffff,
 ];
+
+/// The bit of a code or data segment's descriptor that says it has
+/// been loaded.
+pub const ACCESSED: u64 = 1 << 40;
 
 /// A page that halts whoever begins on it: `CLI`, `HLT`, and a jump
 /// back, over and over. What the start page holds whenever no
@@ -201,6 +210,23 @@ mod tests {
 
     fn bytes<const N: usize>(page: &[u8], at: u64) -> [u8; N] {
         page[at as usize..at as usize + N].try_into().unwrap()
+    }
+
+    /// The processor never has to write to the table of segments,
+    /// which it reaches through a page it may only read: every
+    /// segment that is one says it was loaded before. The emulator's
+    /// translator does not make that write and so does not show the
+    /// fault; a processor does, and resets.
+    #[test]
+    fn no_segment_is_left_for_the_processor_to_mark() {
+        assert_eq!(SEGMENTS.first(), Some(&0));
+        for (n, segment) in SEGMENTS.iter().enumerate().skip(1) {
+            // Present, and a code or data segment (bit 44), not one
+            // of the system's.
+            assert_ne!(segment & (1 << 47), 0, "{n}");
+            assert_ne!(segment & (1 << 44), 0, "{n}");
+            assert_ne!(segment & ACCESSED, 0, "{n}");
+        }
     }
 
     #[test]

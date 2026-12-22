@@ -349,7 +349,7 @@ pub fn bars<C: Config>(config: &mut C, f: &Function) -> Bars {
 mod tests {
     extern crate std;
     use super::*;
-    use crate::acpi::tests_support::{iommus_with_unit, one_space};
+    use crate::acpi::tests::{iommus_with_unit, one_space};
     use std::cell::RefCell;
     use std::collections::BTreeMap;
     use std::vec::Vec;

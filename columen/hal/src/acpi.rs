@@ -911,13 +911,22 @@ pub fn every_function_is_behind_an_iommu(
     Ok(())
 }
 
-/// What other modules' tests build without firmware tables.
 #[cfg(test)]
-pub(crate) mod tests_support {
+#[allow(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::panic
+)]
+pub(crate) mod tests {
+    extern crate std;
     use super::*;
+    use std::vec;
+    use std::vec::Vec;
 
     /// Configuration space of segment 0 for these buses.
-    pub fn one_space(base: u64, first_bus: u8, last_bus: u8) -> ConfigSpaces {
+    pub(crate) fn one_space(base: u64, first_bus: u8, last_bus: u8) -> ConfigSpaces {
         let mut ranges = [ConfigSpace {
             base: 0,
             segment: 0,
@@ -937,7 +946,7 @@ pub(crate) mod tests_support {
 
     /// One IOMMU whose own function is this one, standing before
     /// every function of its segment.
-    pub fn iommus_with_unit(segment: u16, function: u16) -> Iommus {
+    pub(crate) fn iommus_with_unit(segment: u16, function: u16) -> Iommus {
         let mut units = [Iommu::default(); MAX_IOMMUS];
         if let Some(first) = units.first_mut() {
             first.segment = segment;
@@ -962,21 +971,6 @@ pub(crate) mod tests_support {
             alias_count: 0,
         }
     }
-}
-
-#[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::indexing_slicing,
-    clippy::arithmetic_side_effects,
-    clippy::as_conversions,
-    clippy::panic
-)]
-mod tests {
-    extern crate std;
-    use super::*;
-    use std::vec;
-    use std::vec::Vec;
 
     /// Memory that begins at an address and is as long as its bytes.
     struct Image {

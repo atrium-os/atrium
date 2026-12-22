@@ -815,6 +815,7 @@ written, Q-5 and Q-13 accepted for this step).** Sources: Linux's
 | Q-29 | QEMU's translator has the controller's register mode (x2APIC) from 9.0 on only; 8.2 (Ubuntu 24.04) has not. | The mode is no longer waived in a smoke build (Q-5 stands: no fallback), so the smoke boot needs QEMU 9.0 or later, says so when it meets an older one, and takes the binary from `COLUMEN_QEMU`. | smoke |
 | Q-30 | Between the first instruction of a started processor and its own tables in the kernel, a non-maskable interrupt has no handler: the machine resets. FreeBSD and Linux have the same window. | Accepted (review of 1572c7c), and kept short: the start code loads no interrupt table at all, and the first thing the processor does in the kernel after loading the kernel's top table is to load its own segment, task and interrupt tables (`others::arrive`). The kernel itself sends a non-maskable interrupt only to stop cores, and from part 4 on only to a core that has said it runs. What is left is a platform's own (a watchdog, a bus error). | host: the tables are loaded before any register is written |
 | Q-31 | A masked 8259 still raises the lowest line of each controller when a line goes away before it is taken (the spurious IRQ 7 and 15), at whatever vectors the firmware left: from 8 on if it never set the controllers up, which are the processor's exceptions. | `columen_hal::legacy::quiet`: both controllers are set up in full with vectors 0x20 to 0x2f and then masked; 0x27 and 0x2f are passed over with nothing told to either controller, where a core waits and while a program runs; any other of their vectors is a stop (C-H4-15). A machine with no such controller (the firmware's table can say so) ignores the writes. | Host tests against a model of the controller's set-up words; the two vectors in the trap and call tests. Not seen in the emulator. |
+| Q-31a | A processor that loads a code or data segment whose descriptor is not marked accessed writes the mark into the table. If the table lies in a page mapped read-only, with write protection on, that is a page fault. QEMU's translator does not make the write; KVM and Vaahana on a Zen 5 do. Linux's start code marks its segments beforehand for this reason. | The start page's segments are marked accessed (`start::SEGMENTS`); the page stays read and run only. Found on the Ubuntu box: every start of a second processor reset the guest at the far jump into 64-bit code, where the emulator in the cloud passed 110 of 110 (C-H4-17). | Host test `no_segment_is_left_for_the_processor_to_mark`. The smoke run cannot show it: the gate for it is the run under KVM. |
 
 **A gate for later:** no claim about bare metal beyond the machines a
 step was run on before the errata table of Q-13 exists.
@@ -2708,6 +2709,19 @@ C-H-3); C-H4-10 and C-H4-1, with the test thread on a second core.
   test and wrong for a scheduler. A wake-up that reaches a core in a program
   has to be acted on at that serve, as a decision to preempt: with no timer,
   "until the thread blocks" can be for ever.
+- **On the Ubuntu box** (Ryzen 9 9900X, QEMU 11.0.3 with KVM, Vaahana 0.1.0 with
+  three processors; logs in `~/atrium-vm/columen-h4/`). f516297 as it was: every
+  boot with more than one processor reset the guest when the second was
+  started, under both, with no line (C-H4-17, quirk Q-31a: an unmarked segment
+  in a read-only page). With the segments marked: three runs of the test image
+  under KVM and one under Vaahana, every line of the program ok, 3 of 3
+  processors, core 1 took and left the thread twice, both cores answered each
+  of the 4 calls that waited. Vaahana lacked nothing the kernel asked for.
+  The longest hold of the lock by one entry: 3.8, 8.2 and 11.8 million counts
+  under KVM at 4.4 thousand million a second (0.9 to 2.7 ms), 2.6 million
+  under Vaahana. That is under a hypervisor on the processor, with page-sized
+  zeroing and a serial line written inside the hold in a test image; it is the
+  first number, not one to quote for the product.
 - **Numbers.** 592 tests; smoke 110 checks; unsafe lines: the first program 12
   (one names the type of the counting code's address). Planted faults: 13 on
   the host, 12 found; the one not found (a note taken for a thread whose

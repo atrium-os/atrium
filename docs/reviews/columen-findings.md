@@ -3394,6 +3394,16 @@ Review of 2de36fe (no High). Asked for and built:
   with the core its stack is; **C-H4-16 closed** by a smoke image whose
   third processor keeps the lock; for the scheduler, a wake-up that
   reaches a core in a program is acted on at that serve (design §10v).
+- **C-H4-17 (High, found by the run on the Ubuntu box, fixed):** the
+  start page's segments were not marked accessed and the page is mapped
+  read-only, so a processor's load of the 64-bit code segment faulted
+  with no handler and reset the machine: no second processor ever
+  started under KVM or Vaahana. The emulator's translator does not make
+  that write, so the smoke run passed. Fixed by marking the segments
+  (quirk Q-31a, host test). What it says about the checks: the smoke
+  run under the translator is not evidence for anything the processor
+  checks and the translator does not; a step that touches processor
+  state is closed only by the run under KVM.
   **C-H4-1** was open until the third batch. 38 planted faults: 36 found at once, two (a caller that keeps looking with the lock; start tables taken above 4 GiB) after a test was sharpened for each.
 - A fault of the first program stops the machine until faults are messages:
   accepted, the root task is in the critical set.
