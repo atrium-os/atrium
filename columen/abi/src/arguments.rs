@@ -256,7 +256,8 @@ pub const LAYOUTS: &[Layout] = &[
     not_yet(Method::DmaDomainMap),
     not_yet(Method::DmaDomainUnmap),
     row(Method::DmaDomainDetach, Use, &[Slot(Use)]),
-    not_yet(Method::DmaDomainMapTable),
+    // As `AddressSpace.MapTable`: the table; the address; the level.
+    row(Method::DmaDomainMapTable, Use, &[Slot(Use), Value, Value]),
     row(Method::PageTableUnmap, Use, &[]),
     not_yet(Method::CoreSetOnline),
     not_yet(Method::CoreSetIdleLimit),

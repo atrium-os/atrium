@@ -5618,11 +5618,38 @@ fn the_iommu_is_on_with_every_device_blocked_before_anything_is_handed_out() {
         .iter()
         .filter(|t| t.why == columen_abi::boot::Why::Iommu.raw())
         .collect();
-    assert_eq!(said.len(), 1);
+    assert_eq!(said.len(), 2);
     assert_eq!(
         (said[0].base, said[0].bytes),
-        (unit.table, columen_kernel::iommu::UNIT_MEMORY)
+        (
+            unit.table,
+            columen_kernel::iommu::UNIT_MEMORY + columen_kernel::iommu::FUNCTION_MEMORY
+        )
     );
+    // What is kept of the functions, after the unit's memory: every
+    // function that is there once, behind the one unit, each in a
+    // group there is a place for. The places are the kernel's own
+    // memory, and the unit's is not.
+    let started = b.facts.started.unwrap();
+    let (kept, count) = started.kept;
+    assert_eq!(kept, unit.table + columen_kernel::iommu::UNIT_MEMORY);
+    assert_eq!(u64::from(count), u64::from(started.functions));
+    assert!(count > 0 && started.places as u32 == count);
+    let mut ids = Vec::new();
+    for n in 0..u64::from(count) {
+        let f = columen_hal::iommu::Function::read(m.memory.load(kept + 8 * n)).unwrap();
+        assert!(f.unit == 0 && f.group < started.places, "{f:?}");
+        ids.push(f.id);
+    }
+    ids.dedup();
+    assert_eq!(ids.len() as u32, count);
+    assert_eq!(m.memory.load(kept + 8 * u64::from(count)), 0);
+    assert_eq!(said[1].bytes, 0x1000);
+    let place = columen_core::Phys::new(said[1].base).unwrap();
+    assert_eq!(columen_core::Mem::load(b.kernel.mem(), place), Ok(0));
+    let (units, n, functions) = columen_kernel::iommu::driven(b.facts.started.as_ref());
+    assert_eq!((units[0], n, functions), (unit, 1, Some(started.kept)));
+    assert_eq!(columen_kernel::iommu::driven(None).1, 0);
     for at in [unit.table, unit.commands, unit.answer] {
         let at = columen_core::Phys::new(at).unwrap();
         assert!(columen_core::Mem::load(b.kernel.mem(), at).is_err());

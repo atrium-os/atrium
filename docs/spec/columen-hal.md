@@ -1146,6 +1146,36 @@ the review.
   goes. The joined model checks both halves (`StaleDevice`,
   `UnattachedEntry`).
 
+- *The device table is written (C-H5-8).* At boot the kernel keeps, after the
+  units' memory, one word for each number a unit may know a function by
+  (`iommu::Function`: unit, number, group): every function once for each unit
+  of its segment, and once more under each number the firmware's table says it
+  also speaks under. A group's number is the place of its first function, and
+  each group has a 128-byte place in the kernel's memory. Every core's machine
+  is made with the units and that list. `device_set(group, to)` writes the
+  entry of each of the group's numbers (`iommu::set_entry`): the first word,
+  which says whether and from where addresses are translated, as a blocked
+  one first and as the new one last, the domain's number between; then
+  INVALIDATE_DEVTAB_ENTRY for that number; and when all are written,
+  INVALIDATE_IOMMU_PAGES for the whole of the group's domain number on every
+  unit. The words about interrupts stay as the boot wrote them.
+- *A unit knows a domain by its groups.* The domain number in an entry is the
+  group's number plus one (zero is what a blocked entry says). So no numbers
+  are handed out or taken back, a number never stands for two domains' tables
+  without a flush between (every `device_set` flushes it), and a domain with
+  several groups costs one command for each when something of it is
+  forgotten: the kernel passes `device_forget` and `device_forget_domain` the
+  set of groups attached to the domain now. A group taken away by the same
+  call was flushed whole by its `device_set`, which comes first.
+- *Who answers.* A core that looks at a call that waits first reads what
+  every unit has answered (`Machine::answered`, the least of the units'
+  answer words) and passes it to `Kernel::iommu_answered`.
+- Still open here (C-H5-9): a group with a unity range is not refused, and
+  the group's path is not read again at `Attach` (H5-14); the boot
+  information does not list the groups; device memory is not handed out, so
+  no test yet has a device do DMA through a domain (the test image puts the
+  first group, the host bridge's, behind a domain and takes it away, which
+  shows the entries written, the commands taken and the waits answered).
 - *A group is issued again only when the IOMMU has answered.* The kernel
   keeps, beside each group's header, the number of the record that last told
   the IOMMU where the group stands. While the IOMMU has yet to answer that
@@ -2436,7 +2466,7 @@ kernel read only the three methods that have none.
   every method, in the methods' order). A row says what the call does with the slot
   of the capability it is made on and what each message word is: a slot with its
   reach, a slot or none, a list of slots to the end, a set of rights, or a number the
-  method judges. 26 of the 57 methods are laid out; the others say so and are
+  method judges. 27 of the 57 methods are laid out; the others say so and are
   answered `Unsupported`. `Reach` moved from the core to the ABI crate with the
   table.
 - **The kernel reads a call by it** (`columen-kernel` `call.rs`, `Message`): the

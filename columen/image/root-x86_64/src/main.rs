@@ -731,6 +731,64 @@ mod test {
             Line::new().text("second-core none-to-run-on").say(kernel);
         }
 
+        // A device given out and taken back (hardware layer design
+        // H5-7): the first group's Device object, a domain with a
+        // top table, the group put behind it and taken away again.
+        // Each of the two calls is back only when every IOMMU has
+        // read the group's entries again and answered. No device of
+        // the group does anything meanwhile: the first group is the
+        // host bridge's.
+        let (control, _) = slot(What::IommuControl).unwrap_or((0, 0));
+        let (device, domain, table) = (free, free.wrapping_add(1), free.wrapping_add(2));
+        let at = |slot: u32| SlotAddr::root(slot).raw();
+        let issued = kernel.call(control, Method::IommuControlIssueDevice, &[0, at(device)]);
+        if ok(issued) {
+            let made = [
+                kernel.call(
+                    control,
+                    Method::IommuControlMakeDomain,
+                    &[at(block), at(domain)],
+                ),
+                kernel.call(
+                    block,
+                    Method::UntypedRetype,
+                    &[u64::from(ObjectType::PageTable.raw()), 0, at(table)],
+                ),
+                kernel.call(domain, Method::DmaDomainMapTable, &[at(table), 0, 1]),
+                kernel.call(domain, Method::DmaDomainAttach, &[at(device)]),
+                kernel.call(domain, Method::DmaDomainAttach, &[at(device)]),
+                kernel.call(domain, Method::DmaDomainDetach, &[at(device)]),
+                kernel.call(domain, Method::DmaDomainAttach, &[at(device)]),
+                // The domain goes with the device behind it.
+                kernel.call(root, Method::CNodeDelete, &[u64::from(domain)]),
+                kernel.call(root, Method::CNodeDelete, &[u64::from(table)]),
+                kernel.call(root, Method::CNodeDelete, &[u64::from(device)]),
+                kernel.call(control, Method::IommuControlIssueDevice, &[0, at(device)]),
+                kernel.call(root, Method::CNodeDelete, &[u64::from(device)]),
+            ];
+            let twice = u64::from(Error::AlreadyMapped.raw());
+            let expected = [0, 0, 0, 0, twice, 0, 0, 0, 0, 0, 0, 0];
+            let first_bad = made
+                .iter()
+                .zip(expected)
+                .position(|(got, want)| *got != want);
+            result(
+                kernel,
+                "device-attach",
+                first_bad.is_none(),
+                [
+                    first_bad.map_or(0, |n| u64::try_from(n).unwrap_or(0) + 1),
+                    first_bad.and_then(|n| made.get(n).copied()).unwrap_or(0),
+                    issued,
+                ],
+            );
+        } else {
+            Line::new()
+                .text("device-attach none-to-give ")
+                .hex(issued)
+                .say(kernel);
+        }
+
         Line::new().text("last-call ok").say(kernel);
     }
 }

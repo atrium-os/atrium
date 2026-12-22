@@ -31,6 +31,13 @@ use columen_hal::ram::Words;
 /// commands, and a page for the word it answers in.
 pub const UNIT_MEMORY: u64 = amdvi::TABLE_BYTES + 2 * PAGE;
 
+/// The memory for what is kept of the functions behind the units: a
+/// word for each number a unit may know one by.
+pub const FUNCTION_MEMORY: u64 = 2 * PAGE;
+/// The most such words.
+pub const MOST_KEPT: u32 = 1024;
+const _: () = assert!(FUNCTION_MEMORY / 8 == 1024 && MOST_KEPT == 1024);
+
 /// How often the answer to the first wait is looked for. A unit
 /// answers within microseconds; this is a tenth of a second or more.
 pub const WAIT_LOOKS: u32 = 1 << 22;
@@ -52,6 +59,8 @@ pub enum Why {
     /// The kernel tried this many writes there is no way for: a
     /// fault of its own.
     Writes(u32),
+    /// More numbers of functions than there is room to keep.
+    Functions,
 }
 
 /// What was started.
@@ -71,6 +80,32 @@ pub struct Started {
     pub functions: u32,
     /// How many groups they are in.
     pub groups: usize,
+    /// One more than the highest number a group has: a group's
+    /// number is the place of its first function among them all.
+    pub places: u16,
+    /// Where the functions are kept for the machine that runs
+    /// ([`iommu::Function::word`]), and how many words.
+    pub kept: (u64, u32),
+}
+
+/// What a core's machine is made with ([`columen_hal::x86_64::Setup`]):
+/// the units, how many of them, and where the functions are kept.
+/// With no IOMMU started, none of either.
+#[must_use]
+pub fn driven(started: Option<&Started>) -> ([Unit; MAX_IOMMUS], usize, Option<(u64, u32)>) {
+    let mut units = [Unit {
+        registers: 0,
+        table: 0,
+        commands: 0,
+        answer: 0,
+    }; MAX_IOMMUS];
+    let Some(started) = started else {
+        return (units, 0, None);
+    };
+    for (to, from) in units.iter_mut().zip(started.units()) {
+        *to = from;
+    }
+    (units, started.count, Some(started.kept))
 }
 
 impl Started {
@@ -100,8 +135,8 @@ impl<W: Words, R: Raw> Io for Both<'_, W, R> {
 }
 
 /// Start every unit of `iommus`. `memory` is [`UNIT_MEMORY`] bytes
-/// for each of them, in whole pages nobody else has or will have,
-/// reached through `words`.
+/// for each of them and then [`FUNCTION_MEMORY`], in whole pages
+/// nobody else has or will have, reached through `words`.
 ///
 /// # Errors
 /// [`Why`]. Whatever was switched on by then stays on, with every
@@ -159,7 +194,54 @@ pub fn start<W: Words, R: Raw>(
     // 4.
     acpi::every_function_is_behind_an_iommu(&*io.1, spaces, iommus).map_err(Why::Coverage)?;
     // 5.
-    let groups = pci::groups(io.1, spaces, iommus).groups();
+    let found = pci::groups(io.1, spaces, iommus);
+    let groups = found.groups();
+    let places = u16::try_from(found.members().len()).map_err(|_| Why::Functions)?;
+    // What the machine that runs needs of them: for each function,
+    // and each number it also speaks under, the entry to write in the
+    // table of every unit of its segment. A unit a function is not
+    // behind never looks at that entry.
+    let mut kept = 0u32;
+    let mut keep = |io: &mut Both<'_, W, R>, function: iommu::Function| {
+        if kept >= MOST_KEPT {
+            return Err(Why::Functions);
+        }
+        io.store(
+            at.wrapping_add(u64::from(kept).wrapping_mul(8)),
+            function.word(),
+        );
+        kept = kept.saturating_add(1);
+        Ok(())
+    };
+    for member in found.members() {
+        for (unit, described) in (0u8..).zip(iommus.units()) {
+            if described.segment != member.segment {
+                continue;
+            }
+            let function = iommu::Function {
+                unit,
+                id: member.number,
+                group: member.group,
+            };
+            keep(&mut io, function)?;
+            for alias in iommus.aliases() {
+                let of = alias.of;
+                if of.segment == member.segment
+                    && (of.first..=of.last).contains(&member.number)
+                    && alias.alias != member.number
+                {
+                    keep(
+                        &mut io,
+                        iommu::Function {
+                            id: alias.alias,
+                            ..function
+                        },
+                    )?;
+                }
+            }
+        }
+    }
+    let kept = (at, kept);
     match io.1.refused() {
         0 => Ok(Started {
             units,
@@ -169,6 +251,8 @@ pub fn start<W: Words, R: Raw>(
             looks,
             functions,
             groups,
+            places,
+            kept,
         }),
         writes => Err(Why::Writes(writes)),
     }

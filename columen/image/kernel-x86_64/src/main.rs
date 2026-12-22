@@ -678,6 +678,7 @@ extern "sysv64" fn arrived(handed: u64) -> ! {
             }
         }
     };
+    let (units, unit_count, functions) = columen_kernel::iommu::driven(facts.started.as_ref());
     let setup = Setup {
         core: wake.number,
         cores: wake.ids.get(..wake.count).unwrap_or(&[]),
@@ -686,8 +687,8 @@ extern "sysv64" fn arrived(handed: u64) -> ! {
         fresh: facts.first_state,
         saved_word: facts.extended.saved_word(),
         barrier: facts.barrier,
-        units: &[],
-        functions: None,
+        units: units.get(..unit_count).unwrap_or(&[]),
+        functions,
     };
     let memory = machine.core.memory();
     let local = Hw::new(machine.core, &setup).and_then(|hw| {
@@ -1022,6 +1023,7 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
         *to = from.apic;
     }
     let facts = booted.facts;
+    let (units, unit_count, functions) = columen_kernel::iommu::driven(facts.started.as_ref());
     let setup = Setup {
         core: facts.core,
         cores: ids.get(..count).unwrap_or(&[]),
@@ -1030,10 +1032,11 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
         fresh: facts.first_state,
         saved_word: facts.extended.saved_word(),
         barrier: facts.barrier,
-        // The units the boot started block every device and are
-        // asked nothing more until a device is given out (H5-7).
-        units: &[],
-        functions: None,
+        // The units the boot started, and the functions behind them:
+        // what a group's entries are written from when a device is
+        // given out (H5-7).
+        units: units.get(..unit_count).unwrap_or(&[]),
+        functions,
     };
     let Some(hw) = Hw::new(machine.core, &setup) else {
         let _ = writeln!(serial, "columen: STOP no machine for the boot core");

@@ -13,8 +13,8 @@
 
 use columen_abi::boot::{left, Memory, Processor, Taken, Why};
 use columen_core::{
-    Boot, CoreMemory, Fault, Header, Kernel, Keys, MoreMemory, Owned, Phys, BOOT_UNTYPED_INDEX,
-    HEADER_BYTES, MAX_UNTYPED_BITS, RECORD_FULL, SLOT_BYTES,
+    Boot, CoreMemory, Fault, Groups, Header, Kernel, Keys, MoreMemory, Owned, Phys,
+    BOOT_UNTYPED_INDEX, HEADER_BYTES, MAX_UNTYPED_BITS, RECORD_FULL, SLOT_BYTES,
 };
 use columen_hal::acpi::{self, ConfigSpaces, Iommus, Processors, Root};
 use columen_hal::apic;
@@ -942,7 +942,9 @@ pub fn boot<P: Platform>(
     let started = match iommus.as_ref().filter(|i| !i.units().is_empty()) {
         Some(found) => {
             let units = u64::try_from(found.units().len()).map_err(|_| Stopped::NoMemory)?;
-            let bytes = units.saturating_mul(iommu::UNIT_MEMORY);
+            let bytes = units
+                .saturating_mul(iommu::UNIT_MEMORY)
+                .saturating_add(iommu::FUNCTION_MEMORY);
             let Some(memory) = free.take(bytes, PAGE) else {
                 say!("columen: STOP not enough free memory for the IOMMUs' tables");
                 return Err(Stopped::NoMemory);
@@ -1012,23 +1014,36 @@ pub fn boot<P: Platform>(
     let core_bytes = core_memory(Phys::new(0).ok_or(Stopped::NoMemory)?)
         .words()
         .saturating_mul(8);
+    // A place for each group of devices: its Device object's header
+    // and what the kernel keeps of the group beside it.
+    let places = started.as_ref().map_or(0, |s| s.places);
+    let group_bytes = u64::from(places).saturating_mul(2 * HEADER_BYTES);
     let taken = (|| {
         Ok((
             take(PAGE)?,
             take(root_bytes)?,
             take(header_room)?,
             take(core_bytes)?,
+            if places == 0 {
+                None
+            } else {
+                Some(take(group_bytes)?)
+            },
         ))
     })();
-    let (template, root_body, headers, core_base) = taken.inspect_err(|_: &Stopped| {
-        say!("columen: STOP not enough free memory for the kernel's objects");
-    })?;
+    let (template, root_body, headers, core_base, group_base) =
+        taken.inspect_err(|_: &Stopped| {
+            say!("columen: STOP not enough free memory for the kernel's objects");
+        })?;
     let taken_bytes = free_bytes.saturating_sub(free.bytes());
     let pages = |bytes: u64| bytes.div_ceil(PAGE);
     note(template.raw(), 1, Why::Tables);
     note(root_body.raw(), pages(root_bytes), Why::Objects);
     note(headers.raw(), pages(header_room), Why::Objects);
     note(core_base.raw(), pages(core_bytes), Why::Cores);
+    if let Some(base) = group_base {
+        note(base.raw(), pages(group_bytes), Why::Iommu);
+    }
     if taken_count > MOST_TAKEN {
         say!("columen: STOP the kernel took more ranges than it has room to say");
         return Err(Stopped::NoMemory);
@@ -1186,7 +1201,10 @@ pub fn boot<P: Platform>(
         devices: &[],
         cores: Some(core_memory(core_base)),
         kernel_half: Some(template),
-        groups: None,
+        groups: group_base.map(|base| Groups {
+            base,
+            count: places,
+        }),
         owned,
     };
     let mut told = Told {
