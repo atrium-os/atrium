@@ -174,6 +174,13 @@ pub type PaneCheck = Box<dyn Fn(&str, &str) -> bool + Send + Sync>;
 
 type ConnId = u64;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NewFolder {
+    No,
+    Asked,
+    Given,
+}
+
 struct Embed {
     role: &'static catalogue::Role,
     parent: ConnId,
@@ -198,6 +205,9 @@ struct Embed {
     /// In picture-in-picture: out of the slot, in Forum's `pip` layer.
     pip: bool,
     legacy_selection_sent: bool,
+    /// A picker asked for a new folder (`Kind::NewFolder`): its one
+    /// directory may come back, once.
+    new_folder: NewFolder,
     smime_scope: Option<Option<String>>,
     smime_picker: Option<SmimePicker>,
     /// `REQUEST_PLUGIN`: the plugin's app id.
@@ -892,7 +902,7 @@ fn request(shared: &Arc<Shared>, conn: ConnId, uid: u32, req: proto::Request, vi
     let e = Embed {
         role, parent: conn, parent_uid: uid, parent_window: req.window, z: req.z, child, child_uid, spawned, audio_ticket: None,
         child_window: None, rect: None, visible: true, bound: false, binding_generation: 0, island: with_fetch.then(Default::default), media_ready: false, attached: false, pip: false,
-        legacy_selection_sent: false, smime_scope, smime_picker: None, plugin: plugin.clone(),
+        legacy_selection_sent: false, new_folder: NewFolder::No, smime_scope, smime_picker: None, plugin: plugin.clone(),
         to_child: Rate::default(), to_parent: Rate::default(),
     };
     st.to_child(&e, ChildEvent::Attach { embed, role: role.name.into(), parent_app: app, parent_uid: uid });
@@ -1039,7 +1049,7 @@ fn request_smime_picker(shared: &Arc<Shared>, conn: ConnId, uid: u32, sheet: Emb
         role, parent: conn, parent_uid: uid, parent_window: window, z: 0, child, child_uid,
         spawned: false, audio_ticket: None, child_window: None, rect: None, visible: true,
         bound: false, binding_generation: 0, island: None, media_ready: false, attached: false, pip: false,
-        legacy_selection_sent: false, smime_scope: None,
+        legacy_selection_sent: false, new_folder: NewFolder::No, smime_scope: None,
         smime_picker: Some(SmimePicker { sheet, opened: false, delivered: false, finished: false }), plugin: None,
         to_child: Rate::default(), to_parent: Rate::default(),
     };
@@ -1187,6 +1197,14 @@ fn send(shared: &Arc<Shared>, conn: ConnId, s: proto::Send, fd: Option<OwnedFd>)
         }
         pick.opened = true;
     }
+    if e.role.name == "picker" && fd.is_none() {
+        use crate::picker::{Kind, ToChild};
+        if let Some(ToChild::Open(filter)) = ToChild::decode(&s.bytes) {
+            if filter.kind == Kind::NewFolder && e.new_folder == NewFolder::No {
+                e.new_folder = NewFolder::Asked;
+            }
+        }
+    }
     if e.role.name == "web-island" && e.island.is_none() && s.bytes != b"advance" {
         return Err(Reply::Refused { reason: refusal::MALFORMED });
     }
@@ -1256,7 +1274,20 @@ fn emit(shared: &Arc<Shared>, conn: ConnId, m: proto::Emit, fd: Option<OwnedFd>)
     if fd.is_some() && !e.attached {
         return Err(Reply::Refused { reason: refusal::NOT_ATTACHED });
     }
-    if let Some(f) = fd.as_ref().filter(|_| e.smime_picker.is_none()) {
+    let new_folder = e.role.name == "picker"
+        && matches!(crate::picker::ToParent::decode(&m.bytes), Some(crate::picker::ToParent::NewFolder { .. }));
+    if new_folder {
+        // The folder the parent asked for, once, as an empty directory
+        // narrowed to its own insides; never a file's message with it.
+        let Some(f) = fd.as_ref() else { return Err(Reply::Refused { reason: refusal::MALFORMED }) };
+        if e.new_folder != NewFolder::Asked {
+            return Err(Reply::Refused { reason: refusal::MALFORMED });
+        }
+        if crate::fdpass::check_new_folder(f).is_err() || crate::fdpass::narrow_new_folder(f).is_err() {
+            return Err(Reply::Refused { reason: refusal::BAD_FD });
+        }
+        e.new_folder = NewFolder::Given;
+    } else if let Some(f) = fd.as_ref().filter(|_| e.smime_picker.is_none()) {
         match crate::fdpass::check_returned(f) {
             Ok(w) if crate::fdpass::narrow_returned(f, w).is_ok() => {}
             _ => return Err(Reply::Refused { reason: refusal::BAD_FD }),

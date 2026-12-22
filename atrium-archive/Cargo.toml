@@ -16,12 +16,14 @@ pergola = { path = "../pergola" }
 atrium-worker = { path = "../sdk/atrium-worker" }
 atrium-open = { path = "../atrium-open" }
 limen = { path = "../limen" }
+# Writing new archives from the person's own files (never reading one).
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2"] }
+tar = { version = "0.4.47", default-features = false }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 
 [dev-dependencies]
 portcullis-toml = { path = "../portcullis/portcullis-toml" }
 atrium-archive-decode = { path = "../atrium-archive-decode" }
 tempfile = "3"
-tar = { version = "0.4.47", default-features = false }
-zip = { version = "9.10", default-features = false, features = ["deflate-flate2"] }
-flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+libc = "0.2"
 crc32fast = "1.5"

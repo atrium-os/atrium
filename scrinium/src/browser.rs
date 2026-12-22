@@ -211,6 +211,9 @@ pub enum Outcome {
     /// A new file to make in `dir` (Scrinium's jail) named `name`, or
     /// "name (2)" when that is taken, recording `origin` (Kind::Save).
     Save { dir: PathBuf, name: String, origin: String },
+    /// A new, empty folder to make in `dir` named `name` (numbered when
+    /// taken), recording `origin`, handed over open (Kind::NewFolder).
+    NewFolder { dir: PathBuf, name: String, origin: String },
     Cancelled,
 }
 
@@ -739,7 +742,7 @@ impl Browser {
         }
         match &self.mode {
             // Saving: a file shows what is there; it isn't a place to save.
-            Mode::Picker { filter, .. } if filter.kind == Kind::Save => self.select_only(i),
+            Mode::Picker { filter, .. } if matches!(filter.kind, Kind::Save | Kind::NewFolder) => self.select_only(i),
             Mode::Picker { .. } => {
                 self.select_only(i);
                 self.choose();
@@ -1426,7 +1429,7 @@ impl Browser {
                 let name = path.last().cloned().unwrap_or_else(|| place.label.clone());
                 Ok(Outcome::Folder { part: place.id.clone(), path: format!("/{}", path.join("/")), name })
             }
-            Kind::Save => {
+            Kind::Save | Kind::NewFolder => {
                 if place.read_only {
                     return Err("This place is read-only; choose another".into());
                 }
@@ -1438,7 +1441,8 @@ impl Browser {
                     [e] if !e.dir => {}
                     _ => return Err("Select one folder, or none to save here".into()),
                 }
-                Ok(Outcome::Save { dir: d, name: f.name.clone(), origin: f.origin.clone() })
+                let (name, origin) = (f.name.clone(), f.origin.clone());
+                Ok(if f.kind == Kind::Save { Outcome::Save { dir: d, name, origin } } else { Outcome::NewFolder { dir: d, name, origin } })
             }
         }
     }
@@ -1848,6 +1852,21 @@ mod tests {
         let ro = Place { read_only: true, ..p };
         let mut b = picker(Filter::save("q4.csv", ""));
         b.set_places(vec![ro]);
+        assert!(b.pick().is_err(), "read-only");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_new_folder_goes_where_a_save_would() {
+        let (d, p) = stick("pick-newfolder");
+        let mut b = picker(Filter::new_folder("photos", "Archive: photos.zip"));
+        b.set_places(vec![p.clone()]);
+        assert_eq!(names(&b), ["Docs", "Photos"], "only folders: there's no file to orient by");
+        assert_eq!(b.pick().unwrap(), Outcome::NewFolder { dir: d.clone(), name: "photos".into(), origin: "Archive: photos.zip".into() });
+        b.press(0, Mods::default(), 0.0);
+        assert!(matches!(b.pick().unwrap(), Outcome::NewFolder { dir, .. } if dir == d.join("Docs")));
+        let mut b = picker(Filter::new_folder("photos", ""));
+        b.set_places(vec![Place { read_only: true, ..p }]);
         assert!(b.pick().is_err(), "read-only");
         let _ = std::fs::remove_dir_all(&d);
     }

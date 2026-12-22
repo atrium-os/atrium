@@ -172,6 +172,85 @@ pub fn narrow_returned(fd: &OwnedFd, writable: bool) -> io::Result<()> {
     Ok(())
 }
 
+/// What the picker hands over for [`crate::picker::Kind::NewFolder`]: a
+/// directory, open for reading only (a directory can't be opened for
+/// writing), with nothing in it but `.` and `..`: the folder it just made.
+/// Anything with entries could be a folder the user never picked for this.
+pub fn check_new_folder(fd: &OwnedFd) -> Result<(), &'static str> {
+    // SAFETY: fstat and fcntl(F_GETFL) on a descriptor we own.
+    let (mode, flags) = unsafe {
+        let mut st: libc::stat = std::mem::zeroed();
+        if libc::fstat(fd.as_raw_fd(), &mut st) != 0 {
+            return Err("fstat failed");
+        }
+        (st.st_mode, libc::fcntl(fd.as_raw_fd(), libc::F_GETFL))
+    };
+    if mode & libc::S_IFMT != libc::S_IFDIR {
+        return Err("not a directory");
+    }
+    if flags < 0 || flags & libc::O_ACCMODE != libc::O_RDONLY {
+        return Err("not open for reading");
+    }
+    // A fresh descriptor of our own to list it with, so the child's offset
+    // is left alone.
+    let dot = c".";
+    // SAFETY: openat on a descriptor we own with a NUL-terminated name;
+    // fdopendir takes the new descriptor (closedir closes it); readdir's
+    // entries are read before the next call and closedir.
+    unsafe {
+        let own = libc::openat(fd.as_raw_fd(), dot.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC);
+        if own < 0 {
+            return Err("can't be listed");
+        }
+        let d = libc::fdopendir(own);
+        if d.is_null() {
+            libc::close(own);
+            return Err("can't be listed");
+        }
+        let mut seen = 0usize;
+        loop {
+            let e = libc::readdir(d);
+            if e.is_null() {
+                break;
+            }
+            let name = std::ffi::CStr::from_ptr((*e).d_name.as_ptr()).to_bytes();
+            if name != b"." && name != b".." {
+                seen += 1;
+                break;
+            }
+        }
+        libc::closedir(d);
+        if seen > 0 {
+            return Err("not empty");
+        }
+    }
+    Ok(())
+}
+
+/// Narrow a new folder to making and writing files and folders beneath
+/// it (FreeBSD Capsicum: lookups stay beneath the descriptor, no `..` out
+/// of it, no `fexecve`, no `fchown`). Elsewhere a no-op.
+pub fn narrow_new_folder(fd: &OwnedFd) -> io::Result<()> {
+    #[cfg(target_os = "freebsd")]
+    // SAFETY: as in `narrow`.
+    unsafe {
+        let mut r: libc::cap_rights_t = std::mem::zeroed();
+        libc::__cap_rights_init(
+            libc::CAP_RIGHTS_VERSION, &mut r,
+            libc::CAP_LOOKUP, libc::CAP_READ, libc::CAP_WRITE, libc::CAP_SEEK, libc::CAP_FSTAT, libc::CAP_FSTATAT,
+            libc::CAP_FSTATFS, libc::CAP_CREATE, libc::CAP_MKDIRAT, libc::CAP_FTRUNCATE, libc::CAP_FSYNC,
+            libc::CAP_FCHMOD, libc::CAP_FUTIMES, libc::CAP_LINKAT_SOURCE, libc::CAP_LINKAT_TARGET,
+            libc::CAP_RENAMEAT_SOURCE, libc::CAP_RENAMEAT_TARGET, libc::CAP_UNLINKAT, 0u64,
+        );
+        if libc::cap_rights_limit(fd.as_raw_fd(), &r) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    #[cfg(not(target_os = "freebsd"))]
+    let _ = fd;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,5 +270,21 @@ mod tests {
         // SAFETY: `raw >= 0` is a newly created descriptor nothing else owns.
         let open = unsafe { OwnedFd::from_raw_fd(raw) };
         assert_eq!(check(&open), Err("not read-only"));
+    }
+
+    #[test]
+    fn only_an_empty_directory_passes_as_a_new_folder() {
+        let d = std::env::temp_dir().join(format!("limen-newfolder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let open = |p: &std::path::Path| -> OwnedFd { std::fs::File::open(p).unwrap().into() };
+        assert_eq!(check_new_folder(&open(&d)), Ok(()));
+        let f = open(&d);
+        assert_eq!(check_new_folder(&f), Ok(()), "a second look lists again from the start");
+        std::fs::write(d.join(".hidden"), b"x").unwrap();
+        assert_eq!(check_new_folder(&open(&d)), Err("not empty"), "a folder with anything in it");
+        assert_eq!(check_new_folder(&open(&d.join(".hidden"))), Err("not a directory"));
+        assert!(check_returned(&open(&d)).is_err(), "and a folder never passes as a file");
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

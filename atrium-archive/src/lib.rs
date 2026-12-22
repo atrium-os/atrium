@@ -6,6 +6,7 @@
 
 pub mod extract;
 pub mod model;
+pub mod pack;
 pub mod ui;
 
 pub use atrium_archive_decode::{Answer, Ask, Entry, Format, Kind};

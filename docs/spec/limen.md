@@ -313,6 +313,8 @@ an app gets, so no app may register to be it. Built: [scrinium.md](scrinium.md) 
 | child → parent | `Published` with descriptor | chosen name, size and new save grant |
 | child → parent | `Committed` | Scrinium has finished replacing and syncing the workbook |
 | child → parent | `Folder` | `at` (`/media/<part>` in the parent's jail), `name, read_only`; the folder was mounted there by dispensatord's `PICKED` |
+| parent → child | `Open(NewFolder)` | `name`, `origin`: make a new, empty folder in a folder the user picks (Archive's Extract) |
+| child → parent | `NewFolder` with descriptor | `name` as made ("photos (2)"). limend takes it only after the parent's `Open(NewFolder)`, once, and only an empty directory open read-only; it narrows it (Capsicum: lookup, create, mkdirat, write, link/rename/unlink beneath it, fchmod, futimes; no fexecve, no fchown). A directory never passes with `File`. |
 | child → parent | `Done` | `files: u32` |
 | child → parent | `Cancelled` | none |
 | child → parent | `Failed` | `why` (at most 200 bytes) |

@@ -1653,7 +1653,7 @@ impl ScriniumView {
                 (Some(why), _) => why.clone(),
                 (None, None) => "Nothing to show".into(),
                 (None, Some(_)) if b.picker().is_some_and(|f| f.kind == Kind::Folder) => "No folders here".into(),
-                (None, Some(_)) if b.picker().is_some_and(|f| f.kind == Kind::Save) => "This folder is empty: save here".into(),
+                (None, Some(_)) if b.picker().is_some_and(|f| matches!(f.kind, Kind::Save | Kind::NewFolder)) => "This folder is empty: save here".into(),
                 (None, Some(_)) => "This folder is empty".into(),
             };
             let tw = width(&msg, type_size::SM, Weight::Regular);
@@ -2602,6 +2602,7 @@ impl ScriniumView {
                 (Kind::File | Kind::Workbook, true) => "Choose files".into(),
                 (Kind::File | Kind::Workbook, false) => "Choose a file".into(),
                 (Kind::Save, _) => format!("Save “{}”", filter.name),
+                (Kind::NewFolder, _) => format!("Make the folder “{}”", filter.name),
             }
         };
         // Two lines in em, so they stay apart as the text grows.
@@ -2611,6 +2612,8 @@ impl ScriniumView {
         let who = match filter.kind {
             Kind::Save if filter.origin.is_empty() => format!("a new file from {app}"),
             Kind::Save => format!("a new file from {app} ({})", filter.origin),
+            Kind::NewFolder if filter.origin.is_empty() => format!("a new folder that {app} fills"),
+            Kind::NewFolder => format!("a new folder that {app} fills ({})", filter.origin),
             _ if filter.write => format!("for {app}, which may change it"),
             _ => format!("for {app}, to read"),
         };
@@ -2635,6 +2638,7 @@ impl ScriniumView {
             Kind::File | Kind::Workbook => "Open",
             Kind::Folder => "Choose folder",
             Kind::Save => "Save",
+            Kind::NewFolder => "Make folder",
         };
         // As wide as `button` draws them (their padding is em too).
         let (gw, cw) = (button_w(go), button_w("Cancel"));
@@ -2651,7 +2655,7 @@ impl ScriniumView {
             (_, Ok(Outcome::Files(f)), _) if f.len() == 1 => (format!("“{}”", f[0].0), t.text_primary()),
             (_, Ok(Outcome::Files(f)), _) => (format!("{} files", f.len()), t.text_primary()),
             (_, Ok(Outcome::Folder { name, .. }), _) => (format!("The folder “{name}”"), t.text_primary()),
-            (_, Ok(Outcome::Save { dir, name, .. }), _) => {
+            (_, Ok(Outcome::Save { dir, name, .. } | Outcome::NewFolder { dir, name, .. }), _) => {
                 let into = dir.file_name().and_then(|n| n.to_str()).map_or_else(|| "here".to_string(), |d| format!("in “{d}”"));
                 (format!("“{name}” {into}"), t.text_primary())
             }

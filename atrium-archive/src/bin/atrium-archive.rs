@@ -21,8 +21,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
-use atrium_archive::extract::{extract, Job, Source, KEEP_FREE};
+use atrium_archive::extract::{Target, extract, Job, Source, KEEP_FREE};
 use atrium_archive::model::Listing;
+use atrium_archive::pack::{pack, Input, PackFormat};
 use atrium_archive::ui::{ArchiveView, Effect, Msg, Run, PICK_SLOT};
 use atrium_archive::{Answer, Ask};
 use atrium_archive_decode::{MAX_ANSWER, MAX_ENTRIES};
@@ -49,7 +50,8 @@ fn die(msg: impl std::fmt::Display) -> ! {
 /// What the worker does, in order.
 enum Work {
     Open { name: String, file: File },
-    Extract { dest: File, pick: Option<Vec<u32>> },
+    Extract { dest: File, pick: Option<Vec<u32>>, into: Target },
+    Pack { name: String, inputs: Vec<Input>, format: PackFormat, out: File },
 }
 
 /// The decoder session, as `extract` reads it.
@@ -90,13 +92,17 @@ fn list(s: &mut Session, file: File) -> Result<Listing, String> {
     loop {
         match s.ask(&Ask::List { from }, None)? {
             Answer::Page { entries: page, next, stopped } => {
+                let n = page.len();
                 entries.extend(page);
                 if entries.len() > MAX_ENTRIES {
                     return Err("the decoder sent more than it may".into());
                 }
+                // Each page starts where the last ended: no gap and no
+                // overlap, or an index would name the wrong entry (A2-L2).
+                let end = u32::try_from(entries.len()).map_err(|_| "the decoder sent more than it may")?;
                 match next {
-                    Some(n) if n > from => from = n,
-                    Some(_) => return Err("the decoder's pages went backwards".into()),
+                    Some(nx) if n > 0 && nx == end => from = nx,
+                    Some(_) => return Err("the decoder's pages don't follow on".into()),
                     None => return Ok(Listing::new(format, entries, stopped)),
                 }
             }
@@ -133,14 +139,27 @@ fn worker(rx: mpsc::Receiver<Work>, tx: mpsc::Sender<Msg>, cancel: Arc<AtomicBoo
                     return;
                 }
             }
-            Work::Extract { dest, pick } => {
+            Work::Pack { name, inputs, format, out } => {
+                cancel.store(false, Ordering::Relaxed);
+                let got = pack(inputs, format, out, &cancel, &mut |bytes, files| {
+                    let _ = tx.send(Msg::Packing { bytes, files });
+                    wake.store(true, Ordering::Release);
+                });
+                if !say(Msg::Packed { name, got }) {
+                    return;
+                }
+            }
+            Work::Extract { dest, pick, into } => {
                 cancel.store(false, Ordering::Relaxed);
                 let (Some(s), Some((name, len, l))) = (session.as_mut(), open.as_ref()) else {
                     say(Msg::Extracted { got: Err("no archive is open".into()) });
                     continue;
                 };
-                let format = l.format.unwrap_or(atrium_archive::Format::Zip);
-                let job = Job { archive_name: name, archive_len: *len, format, entries: &l.entries, pick: pick.as_deref(), at_most: None, keep_free: KEEP_FREE };
+                let Some(format) = l.format else {
+                    say(Msg::Extracted { got: Err("the archive's kind isn't known".into()) });
+                    continue;
+                };
+                let job = Job { archive_name: name, archive_len: *len, format, entries: &l.entries, pick: pick.as_deref(), at_most: None, keep_free: KEEP_FREE, into };
                 let got = extract(dest.as_fd(), &job, s, &cancel, &mut |bytes, items| {
                     let _ = tx.send(Msg::Progress { bytes, items });
                     wake.store(true, Ordering::Release);
@@ -175,8 +194,28 @@ fn opener(work: mpsc::Sender<Work>) {
 /// What the picker is up for.
 enum Picking {
     Archive,
-    Destination(Option<Vec<u32>>),
+    /// The new folder (or, for a lone compressed file, the new file).
+    Destination(Option<Vec<u32>>, Target),
+    /// Files to pack, as they come.
+    ToPack(PackFormat, Vec<(String, File)>),
+    /// The new archive for these files.
+    PackInto(PackFormat, Vec<(String, File)>),
     Spent,
+}
+
+/// The new archive's name: the one file's, or "Archive".
+fn archive_name(files: &[(String, File)], format: PackFormat) -> String {
+    let stem = match files {
+        [(n, _)] => n.rsplit_once('.').filter(|(s, _)| !s.is_empty()).map_or(n.as_str(), |(s, _)| s),
+        _ => "Archive",
+    };
+    let ext = match format {
+        PackFormat::Zip => ".zip",
+        PackFormat::TarGz => ".tar.gz",
+    };
+    let mut stem = stem.to_string();
+    atrium_archive_decode::cut(&mut stem, limen::picker::MAX_NAME - ext.len());
+    format!("{stem}{ext}")
 }
 
 fn main() {
@@ -204,10 +243,10 @@ fn main() {
     let (work_tx, work_rx) = mpsc::channel::<Work>();
     let (msg_tx, msg_rx) = mpsc::channel::<Msg>();
     let cancel = Arc::new(AtomicBool::new(false));
-    {
+    let worker = {
         let (c, w) = (cancel.clone(), dirty.clone());
-        std::thread::spawn(move || worker(work_rx, msg_tx, c, w));
-    }
+        std::thread::spawn(move || worker(work_rx, msg_tx, c, w))
+    };
     {
         let w = work_tx.clone();
         std::thread::spawn(move || opener(w));
@@ -225,7 +264,13 @@ fn main() {
             }
         };
         if closed {
+            // Let a running job stop and remove its part file (A2-L3).
             cancel.store(true, Ordering::Relaxed);
+            drop(work_tx);
+            let until = std::time::Instant::now() + Duration::from_secs(2);
+            while !worker.is_finished() && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(20));
+            }
             return;
         }
         let size = (window.width, window.height);
@@ -239,18 +284,40 @@ fn main() {
         while let Ok(m) = msg_rx.try_recv() {
             run.msg(m);
         }
+        let mut then = None;
         if let Some(em) = &embeds {
-            picked(em, &mut picking, &view, &mut run, &work_tx);
+            then = picked(em, &mut picking, &view, &mut run, &work_tx);
         }
-        for e in effects {
+        // The files are in: the picker again, for the archive to make.
+        let mut then = then.map(|(format, files)| {
+            let name = archive_name(&files, format);
+            (Filter { title: "Save the new archive".into(), ..Filter::save(&name, "Archive") }, Picking::PackInto(format, files))
+        });
+        for e in effects.into_iter().map(Some).chain([None]) {
             let (filter, what) = match e {
+                None => match then.take() {
+                    Some(t) if picking.is_none() => t,
+                    _ => continue,
+                },
+                Some(e) => match e {
                 Effect::Cancel => {
                     cancel.store(true, Ordering::Relaxed);
                     continue;
                 }
                 _ if picking.is_some() => continue,
+                Effect::PickToPack { format } => (Filter { title: "Choose files for a new archive".into(), multiple: true, ..Filter::file() }, Picking::ToPack(format, Vec::new())),
                 Effect::PickArchive => (Filter { title: "Open an archive".into(), extensions: EXTENSIONS.iter().map(|s| s.to_string()).collect(), ..Filter::file() }, Picking::Archive),
-                Effect::PickDestination { pick } => (Filter { title: "Extract into".into(), write: true, ..Filter::folder() }, Picking::Destination(pick)),
+                Effect::PickDestination { pick, name, lone, from } => {
+                    let origin = format!("Archive: from {from}");
+                    let mut origin = origin.chars().filter(|c| !c.is_control()).collect::<String>();
+                    atrium_archive_decode::cut(&mut origin, limen::picker::MAX_ORIGIN);
+                    if lone {
+                        (Filter { title: "Extract to".into(), ..Filter::save(&name, &origin) }, Picking::Destination(pick, Target::File))
+                    } else {
+                        (Filter { title: "Extract into a new folder".into(), ..Filter::new_folder(&name, &origin) }, Picking::Destination(pick, Target::Folder))
+                    }
+                }
+                },
             };
             let asked = match (&embeds, window.embed_token()) {
                 (Some(em), Some(token)) => em
@@ -274,7 +341,8 @@ fn main() {
 /// The picker's answers: an archive to open, or the folder to extract
 /// into. Every descriptor is taken off the queue as its message comes, so
 /// a stray one is never paired with a later answer.
-fn picked(em: &Rc<RefCell<Embeds>>, picking: &mut Option<(EmbedId, Picking)>, view: &ArchiveView, run: &mut Run, work: &mpsc::Sender<Work>) {
+fn picked(em: &Rc<RefCell<Embeds>>, picking: &mut Option<(EmbedId, Picking)>, view: &ArchiveView, run: &mut Run, work: &mpsc::Sender<Work>) -> Option<(PackFormat, Vec<(String, File)>)> {
+    let mut then = None;
     loop {
         let ev = em.borrow_mut().poll(Duration::from_millis(0));
         let Ok(Some(ev)) = ev else { break };
@@ -300,19 +368,29 @@ fn picked(em: &Rc<RefCell<Embeds>>, picking: &mut Option<(EmbedId, Picking)>, vi
             (Some(ToParent::File { name, .. }), Some(file), Picking::Archive) => {
                 let _ = work.send(Work::Open { name, file: File::from(file) });
             }
-            (Some(ToParent::Folder { at, read_only: false, .. }), fd, Picking::Destination(pick)) => {
-                drop(fd);
-                match File::open(&at) {
-                    Ok(dest) => {
-                        run.extracting();
-                        let _ = work.send(Work::Extract { dest, pick });
-                    }
-                    Err(e) => run.msg(Msg::Picker(format!("The folder chosen can't be opened: {e}"))),
+            (Some(ToParent::File { name, write: false, .. }), Some(file), Picking::ToPack(format, mut files)) => {
+                if files.len() < limen::picker::MAX_FILES {
+                    files.push((name, File::from(file)));
                 }
+                *what = Picking::ToPack(format, files);
             }
-            (Some(ToParent::Folder { read_only: true, .. }), fd, Picking::Destination(_)) => {
+            (Some(ToParent::Done { .. }), fd, Picking::ToPack(format, files)) if !files.is_empty() => {
                 drop(fd);
-                run.msg(Msg::Picker("The folder chosen can't be written".into()));
+                then = Some((format, files));
+                end = true;
+            }
+            (Some(ToParent::File { name, write: true, .. }), Some(out), Picking::PackInto(format, files)) => {
+                run.packing();
+                let inputs = files.into_iter().map(|(name, file)| Input::File { name, file }).collect();
+                let _ = work.send(Work::Pack { name, inputs, format, out: File::from(out) });
+            }
+            (Some(ToParent::NewFolder { .. }), Some(dir), Picking::Destination(pick, Target::Folder)) => {
+                run.extracting();
+                let _ = work.send(Work::Extract { dest: File::from(dir), pick, into: Target::Folder });
+            }
+            (Some(ToParent::File { write: true, .. }), Some(file), Picking::Destination(pick, Target::File)) => {
+                run.extracting();
+                let _ = work.send(Work::Extract { dest: File::from(file), pick, into: Target::File });
             }
             (Some(ToParent::Done { .. } | ToParent::Cancelled), fd, w) => {
                 drop(fd);
@@ -337,4 +415,5 @@ fn picked(em: &Rc<RefCell<Embeds>>, picking: &mut Option<(EmbedId, Picking)>, vi
             view.picking.set(false);
         }
     }
+    then
 }

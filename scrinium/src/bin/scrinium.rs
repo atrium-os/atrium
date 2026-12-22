@@ -517,6 +517,23 @@ fn hand_over(child: &mut Child, embed: EmbedId, e: &Embed, o: Outcome, media_soc
             eprintln!("scrinium: picker {embed}: a new file {saved} handed over to write");
             Ok(())
         }
+        Outcome::NewFolder { dir, name, origin } => {
+            let (f, made) = scrinium::fs::create_new_folder(&dir, &name).map_err(|err| format!("Couldn't make “{name}”: {}", scrinium::browser::err_text(&err)))?;
+            if !origin.is_empty() {
+                if let Err(err) = scrinium::fs::mark_origin(&f, &origin) {
+                    eprintln!("scrinium: picker {embed}: {made}: origin not recorded ({err})");
+                }
+            }
+            let msg = ToParent::NewFolder { name: made.clone() };
+            if let Err(err) = child.emit_fd(embed, msg.encode(), f.as_fd()) {
+                // Refused: the empty folder isn't left behind.
+                let _ = std::fs::remove_dir(dir.join(&made));
+                return Err(format!("limend refused the folder ({err:?})"));
+            }
+            let _ = child.emit(embed, ToParent::Done { files: 0 }.encode());
+            eprintln!("scrinium: picker {embed}: a new folder {made} handed over to fill");
+            Ok(())
+        }
         Outcome::Folder { part, path, name } => {
             let p = atrium_media::Picked { part, path: path.clone(), app_uid: e.parent_uid, read_only: !e.write };
             match atrium_media::client::picked(media_sock, &p) {

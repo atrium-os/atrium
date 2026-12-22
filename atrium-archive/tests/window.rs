@@ -34,13 +34,13 @@ fn opening_lists_the_top_and_says_the_totals() {
 #[test]
 fn extract_takes_everything_the_selection_or_the_folder_open() {
     let mut r = opened();
-    assert_eq!(r.action(Action::Extract), [Effect::PickDestination { pick: None }], "nothing chosen at the top: all");
+    assert_eq!(r.action(Action::Extract), [Effect::PickDestination { pick: None, name: "photos".into(), lone: false, from: "photos.zip".into() }], "nothing chosen at the top: all");
     r.action(Action::Click { i: 1, add: false });
     r.action(Action::Click { i: 0, add: true });
-    assert_eq!(r.action(Action::Extract), [Effect::PickDestination { pick: Some(vec![0, 1, 2, 3]) }]);
+    assert_eq!(r.action(Action::Extract), [Effect::PickDestination { pick: Some(vec![0, 1, 2, 3]), name: "photos".into(), lone: false, from: "photos.zip".into() }]);
     r.action(Action::Enter(0));
     assert_eq!(r.view.shown.get_cloned().path, ["trip"]);
-    assert_eq!(r.action(Action::Extract), [Effect::PickDestination { pick: Some(vec![0, 1, 2]) }], "inside a folder with nothing chosen: that folder");
+    assert_eq!(r.action(Action::Extract), [Effect::PickDestination { pick: Some(vec![0, 1, 2]), name: "photos".into(), lone: false, from: "photos.zip".into() }], "inside a folder with nothing chosen: that folder");
     r.action(Action::Up);
     r.action(Action::Click { i: 2, add: false });
     assert!(r.action(Action::Extract).is_empty(), "a refused entry alone: nothing to take out");
@@ -76,4 +76,23 @@ fn a_refused_archive_is_said() {
 fn outcome_words_name_what_did_not_finish() {
     let o = Outcome { folder: "a\u{202E}b".into(), files: 1, ..Outcome::default() };
     assert_eq!(outcome_words(&o), "Took out 1 file into “a\u{FFFD}b”", "bidi shown, not obeyed");
+}
+
+#[test]
+fn new_archive_asks_for_files_says_progress_and_what_was_made() {
+    use atrium_archive::pack::{PackFormat, Packed};
+    let mut r = opened();
+    assert_eq!(r.action(Action::New(PackFormat::TarGz)), [Effect::PickToPack { format: PackFormat::TarGz }]);
+    r.packing();
+    assert_eq!(r.action(Action::New(PackFormat::Zip)), [], "not while one runs");
+    assert_eq!(r.action(Action::Cancel), [Effect::Cancel]);
+    r.msg(Msg::Packing { bytes: 2048, files: 3 });
+    assert!(matches!(r.view.shown.get_cloned().band, Some(Band::Busy(ref t, true)) if t.starts_with("Packing… 3 files")));
+    let p = Packed { files: 3, folders: 0, bytes: 2048, skipped: vec![("pick/link".into(), "links aren't packed".into())] };
+    r.msg(Msg::Packed { name: "Archive.zip".into(), got: Ok(p) });
+    let Some(Band::Said(t)) = r.view.shown.get_cloned().band else { panic!() };
+    assert!(t.starts_with("Made “Archive.zip”: 3 files") && t.contains("1 left out (“pick/link”"), "{t}");
+    r.msg(Msg::Packed { name: "Archive.zip".into(), got: Err("Cancelled".into()) });
+    assert_eq!(r.view.shown.get_cloned().band, Some(Band::Said("“Archive.zip” wasn't made: Cancelled".into())));
+    assert_eq!(r.action(Action::New(PackFormat::Zip)), [Effect::PickToPack { format: PackFormat::Zip }], "and again once it ended");
 }

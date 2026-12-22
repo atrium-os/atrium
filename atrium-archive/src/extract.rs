@@ -36,6 +36,22 @@ pub struct Job<'a> {
     pub at_most: Option<u64>,
     /// Space to leave free on the destination's disk ([`KEEP_FREE`]).
     pub keep_free: u64,
+    /// What `dest` is.
+    pub into: Target,
+}
+
+/// Where the entries go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    /// `dest` is a folder to make a new one in, named after the archive
+    /// (a removable stick's folder, which the app holds whole).
+    NewFolderIn,
+    /// `dest` is the new, empty folder the picker made for this (its
+    /// `NewFolder` kind): everything goes straight in.
+    Folder,
+    /// `dest` is the new, empty file the picker made (its `Save` kind),
+    /// for a lone compressed file. On failure it is left empty.
+    File,
 }
 
 /// How it went. Nothing in it is a failure the person doesn't hear of.
@@ -83,8 +99,12 @@ pub fn extract(dest: BorrowedFd<'_>, job: &Job<'_>, src: &mut dyn Source, cancel
     let lone = matches!(job.format, Format::Gz | Format::Xz | Format::Zst | Format::Bz2);
     let base = folder_name(job.archive_name);
     let mut out = Outcome::default();
-    let mut w = if lone {
-        Writer::new(at::openat(dest, ".", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()).map_err(words)?)
+    if job.into == Target::File {
+        return into_file(dest, job, src, cancel, progress, base);
+    }
+    let mut w = if lone || job.into == Target::Folder {
+        // A duplicate keeps whatever the descriptor may reach, and no more.
+        Writer::new(rustix::io::fcntl_dupfd_cloexec(dest, 0).map_err(words)?)
     } else {
         let (fd, name) = new_folder(dest, &base)?;
         out.folder = name;
@@ -151,6 +171,36 @@ pub fn extract(dest: BorrowedFd<'_>, job: &Job<'_>, src: &mut dyn Source, cancel
         done += 1;
         progress(out.bytes, done);
     }
+    Ok(out)
+}
+
+/// A lone compressed file into the file the picker made.
+fn into_file(dest: BorrowedFd<'_>, job: &Job<'_>, src: &mut dyn Source, cancel: &AtomicBool, progress: &mut dyn FnMut(u64, u32), base: String) -> Result<Outcome, String> {
+    let lone = matches!(job.format, Format::Gz | Format::Xz | Format::Zst | Format::Bz2);
+    let (true, [e]) = (lone, job.entries) else {
+        return Err("only a lone compressed file goes into one file".into());
+    };
+    if e.kind != Kind::File {
+        return Err("only a lone compressed file goes into one file".into());
+    }
+    let free = at::fstatvfs(dest).map(|v| v.f_bavail.saturating_mul(v.f_frsize)).unwrap_or(u64::MAX);
+    let limit = out_budget(job.archive_len).min(free.saturating_sub(job.keep_free)).min(job.at_most.unwrap_or(u64::MAX));
+    let mut out = Outcome { folder: base.clone(), ..Outcome::default() };
+    match write_entry(dest, 0, e, limit, src, cancel) {
+        Ok(n) => {
+            out.files = 1;
+            out.bytes = n;
+        }
+        Err(Stop::Entry(why) | Stop::Job(why)) => {
+            // Nothing that looks whole is left behind.
+            let _ = at::ftruncate(dest, 0);
+            if why == "Cancelled" {
+                out.stopped = Some(why.clone());
+            }
+            out.unfinished.push((base, why));
+        }
+    }
+    progress(out.bytes, 1);
     Ok(out)
 }
 
@@ -288,7 +338,7 @@ impl Writer {
                 Err(e) => return Err(Stop::Entry(format!("it couldn't be made: {}", words(e)))),
             }
         };
-        let finish = write_entry(&fd, index, e, room, src, cancel).and_then(|n| {
+        let finish = write_entry(fd.as_fd(), index, e, room, src, cancel).and_then(|n| {
             let mode = if e.mode & 0o111 != 0 { 0o755 } else { 0o644 };
             at::fchmod(&fd, Mode::from_raw_mode(mode)).map_err(|x| Stop::Entry(words(x)))?;
             if let Some(t) = e.mtime {
@@ -345,7 +395,7 @@ fn seed() -> u64 {
 }
 
 /// Copy entry `index` into `fd`, checking it against what it declared.
-fn write_entry(fd: &OwnedFd, index: u32, e: &Entry, room: u64, src: &mut dyn Source, cancel: &AtomicBool) -> Result<u64, Stop> {
+fn write_entry(fd: BorrowedFd<'_>, index: u32, e: &Entry, room: u64, src: &mut dyn Source, cancel: &AtomicBool) -> Result<u64, Stop> {
     let mut crc = crc32fast::Hasher::new();
     let mut n = 0u64;
     loop {

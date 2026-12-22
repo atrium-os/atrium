@@ -48,6 +48,7 @@ dependencies = [
  "atrium-worker",
  "crc32fast",
  "flate2",
+ "libc",
  "limen",
  "pergola",
  "portcullis-toml",

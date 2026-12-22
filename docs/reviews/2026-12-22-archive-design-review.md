@@ -77,3 +77,160 @@ likely. Q2: (a) is fine for CLI parity. The workspace's bsdtar already
 refuses `..` and absolute paths unless `-P` is given, and doesn't
 restore setuid as non-root; that's worth one line in §7. Q3: (a) is
 fine, because packing parses nothing untrusted.
+
+## A0 the decoder (`6f6e65063`, atrium-archive-decode)
+
+The review was taken into the spec at fac567901. Tests pass (6 + 9).
+
+**read()/walk() state, as asked.** I don't find a stale chunk. Each walk
+has its own `sync_channel(1)` pair, and replacing `o.reading` drops the
+old receiver, so the old thread's next `put.send` fails and it exits.
+Nothing from it can reach the new channel. Moving to the next entry
+needs `r.ended`, and the walk is then blocked in `wants.recv`. Skipping
+forward within an entry (`at > r.at`) restarts and passes over the
+bytes, which is correct if slow. A thread outlives its session only by
+the one `fill` of `CHUNK` it is in, which the budget bounds, and the
+process is one-shot anyway. The zip walk shares one budget across
+entries, and the zip crate checks CRC at EOF, so a damaged entry fails
+rather than ending short. Good.
+- **A0-L1.** Each restart gets a *fresh* `out_budget`. The app drives
+  restarts, so this is bounded by what the app asks. Still, keep one
+  budget for the session (an `Arc<AtomicU64>` in `Opened`) so the "1000×
+  the archive" bound holds per archive, not per walk.
+
+**detect() on tiny or odd input** is fine. Fewer than 6 bytes falls
+through to "isn't an archive". A lone stream's tar peek is
+budget-limited to 1 MiB, and its errors mean "not a tar".
+- **A0-L2.** It misses zips with a prefix (self-extracting, or `PK`
+  not at 0): `ZipArchive::new` finds the end record on its own, so try
+  it as a last resort before giving up. It also misses v7 tarballs with
+  no `ustar` magic. Both are Low, and the words should say "can't tell
+  what this is", not "isn't an archive".
+
+**A0-L3. GNU long names and pax headers are read whole.** tar 0.4.47's
+`read_all` reads a longname/pax entry up to its declared size, limited
+only by the budget. A `.tar.gz` of about 1 MiB carrying a 1 GiB
+longname of zeros passes the 1000× budget and runs into the decoder's
+256 MiB limit, so the decoder dies. Because the list is built in one
+pass before the first page, nothing is shown. The jail contains it, but
+§4's "show what could be read" is lost. Either check the header size
+yourself before `entries()` hands it over (walk the raw headers, or set
+a smaller budget for each extension header), or build the list
+incrementally so that the pages sent before the death survive. Add a
+crafted-archive test.
+
+**A0-L4. Names.** `parts` refuses `\u{FFFD}`, and `list_tar` makes
+non-UTF-8 names with `from_utf8_lossy`. So every Latin-1 or Shift-JIS
+name in an old tarball is refused, where §5 says "shown with escapes".
+Send the raw bytes, or a reversible escape, and let the app make a safe
+name from it. Separately, `is_control` doesn't cover the bidi controls
+(they are `Cf`), so a name with `U+202E` is *written* to disk as is,
+and Files will show it reversed. Replace bidi controls in written names
+(e.g. with `_`), as the label rules do elsewhere.
+
+Dropping `.` parts instead of refusing them is fine. `a/./b` and `a/b`
+then collide, and the dedupe rule (AR-L3) handles that.
+
+## A0 recheck and A1 the extractor (`0e3c2d37e`)
+
+A0-L1 to L4 are fixed: one budget per session, a last-resort zip open,
+the bounded `tarwalk.rs` (extension headers at most 64 KiB, data only
+streamed or skipped, tar now only a dev-dependency), `%XX` names, and
+bidi written as `_`. Tests pass: decoder 8+12, app 2+6. No Medium.
+
+**Your questions.**
+- *Placeholder then rename.* This is sound against the hazards that
+  matter. Both names are `O_EXCL|O_NOFOLLOW`, `renameat` replaces only
+  our own placeholder, and failures remove both. The crash case leaves
+  an empty file under the real name, which is exactly the "looks whole"
+  problem from AR-M1, now only on a crash. **A1-L1:** prefer
+  `linkat(part → name)`. It fails with `EEXIST`, so it reserves and
+  publishes in one step: try the next number, then `unlinkat(part)`.
+  After that, a crash leaves only the hidden part file. Keep the
+  placeholder as the fallback where the file system refuses hard links
+  (check Tessera).
+- *The cached dir fd* is fine. It names the inode we made and walked to
+  with `O_NOFOLLOW`, so if the person's workspace renames or swaps a
+  folder mid-job, writes still land in the folder we made and never
+  follow a link. The cache is keyed by made parts, and those are unique.
+- *Bidi as `_`* is right. **A1-L2:** also replace U+2028 and U+2029
+  (line and paragraph separators). They aren't `Cc`, so `parts` lets them
+  through, and Files would draw such a name on two lines. Leave
+  ZWJ/ZWNJ alone, since emoji and Indic scripts need them.
+
+**tarwalk.**
+- **A1-L3.** Data is kept only for kinds `0`, NUL, `7` and `S`.
+  Anything else gets `left = 0`, so a member of an unknown kind with
+  data (GNU `D` dumpdir in incremental archives, `N`, vendor types) is
+  followed by its data being parsed as a header. The checksum then
+  fails, the archive reads as "damaged", and the rest of the archive is
+  lost. Skip `size` bytes for every kind except `1`, `2`, `3`, `4`, `5`
+  and `6` (POSIX says unknown types are read as regular files). List
+  those members as `Other`.
+- **A1-L4.** GNU sparse (`S`) is stored as data. The stored bytes are
+  the sparse map plus the pieces, not the file, so writing them gives a
+  wrong file that still passes the size check. pax-format sparse
+  (`GNU.sparse.*` keys, `GNUSparseFile.0/` names) does the same through
+  `0`. Until sparse is supported, list both as `Other` ("sparse files
+  aren't supported yet").
+
+**Extractor, small.**
+- **A1-L5.** A `pick` index past the list is `continue`d silently.
+  Count it as skipped ("no such item"), or refuse the job.
+- Picking a folder entry makes only the folder. The window has to turn
+  a folder pick into its entries (A2), so note that in §4.
+
+## A1 recheck and A2 the window (`702e480ab`)
+
+A1-L1 to L5 are fixed. linkat publish, with the placeholder only as a
+fallback; Tessera has `vop_link`. U+2028/9 become `_`. Unknown tar
+kinds have their data skipped (the `D` test and its mutant). There is
+`Kind::Sparse`, and out-of-range picks are counted. Tests pass:
+decoder 8+13, app 6+6+1+5.
+
+**A2-M1. The picker hands over only *removable-media* folders.** The
+Folder branch of `ToParent::decode` requires `at.starts_with("/media/")`.
+Scrinium's `Outcome::Folder` goes through `atrium_media::client::picked`
+with a partition (`part`), that is, a Capsa/dispensatord grant on a
+stick. So "Extract → pick a folder" can only target a USB stick. It
+can't target Documents or Downloads, which is where nearly every
+extraction goes. As built, the main action doesn't work for the
+ordinary case.
+Suggestion (least privilege, and it also removes the `File::open(at)`
+path): add a picker kind **`NewFolder { name }`**, next to `Save`.
+- The person picks a folder in Scrinium.
+- Scrinium makes `<name>` there with `mkdirat`, numbered if the name is
+  taken (it already does that for Save: "q4 (2).csv").
+- It records the origin and hands over the new folder's **directory
+  descriptor** with `EMIT_FD` (limend checks that it is a directory and
+  that it is new).
+Archive then extracts under that descriptor. It never sees the
+siblings, can't write anywhere else in the person's folder, and the "a
+new folder, never spilling into what's there" rule from §4 is enforced
+by Scrinium, not only by Archive. Keep the `/media` mount route for
+sticks if you want it. Test: the descriptor is a directory, it is
+empty, and `openat(fd, "..")` is refused or stays inside (capability
+mode in the app is optional; `O_RESOLVE_BENEATH` on FreeBSD 13+ is enough).
+
+**picked() routing, as asked.** It's sound. A descriptor is taken with
+its own message, a message from another embed has its fd dropped, and
+`Spent` stops a second File pairing with a used pick. A message out of
+shape drops the fd and keeps the pick open.
+- **A2-L1.** On the `/media` route, open `at` with
+  `O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC` rather than `File::open`. Today a
+  non-directory or a link at that path is opened and fails only later.
+- **A2-L2. Listing indexes.** `list()` checks `next > from`, but not
+  `next == from + page.len()` (or a non-empty page). A decoder bug that
+  overlaps or skips makes the app's index *i* a different entry from
+  the decoder's *i*, so bytes would be written under another entry's
+  name. That's not a security issue (a hostile decoder can lie anyway),
+  but it's a silent corruption path. Refuse a page that doesn't line up.
+- **A2-L3. Closing mid-extract** sets `cancel` and returns at once, so
+  the process exits with a part file left behind. Wait (bounded, say
+  2 s) for the worker to clean up and send `Extracted`, then exit.
+- **A2-L4.** `l.format.unwrap_or(Zip)` treats an unknown format as zip
+  for the backslash rule. Refuse extraction with no format instead.
+
+The manifest is right: no system-only or restricted keys, `network =
+"none"`, the `archive` decoder, and the picker embed. The test for no
+warnings is good.

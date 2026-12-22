@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use atrium_chrome::{
-    truncate_to_width, AppMark, CommandPalette, CommandPaletteState, HeaderBar, PaletteEntry, PrimaryCta, QuickAccessBar, StatusBar,
+    truncate_to_width, AppMark, CommandPalette, CommandPaletteState, HeaderBar, PaletteEntry, PrimaryCta, QuickAccessBar, QuickAction, StatusBar,
     HEADER_BAR_H, STATUS_BAR_H,
 };
 use pergola::event::{Event, Key};
@@ -23,6 +23,8 @@ use pergola::widgets::{phosphor, Button};
 use pergola::TextStyle;
 
 use crate::extract::Outcome;
+use crate::pack::{PackFormat, Packed};
+use crate::Format;
 use crate::model::{size_words, Listing, Row};
 
 pub const ROW_H: f32 = 32.0;
@@ -38,6 +40,8 @@ pub enum Action {
     Open,
     /// Ctrl+E: take out the selection (or everything) into a picked folder.
     Extract,
+    /// Ctrl+N: a new archive of picked files, in this format.
+    New(PackFormat),
     /// A click on row `i`; `add`: Ctrl held (toggle it in the selection).
     Click { i: usize, add: bool },
     /// A double click or Enter on row `i`: into a folder.
@@ -57,10 +61,13 @@ pub enum Action {
 pub enum Effect {
     /// Ask the picker for an archive.
     PickArchive,
-    /// Ask the picker for the folder to extract into; `pick` as for
-    /// [`Effect::Extract`].
-    PickDestination { pick: Option<Vec<u32>> },
-    /// Stop the running extraction.
+    /// Ask the picker for the place to extract into; `pick` as for
+    /// [`Effect::Extract`]. The picker makes a new folder there named
+    /// `name`, or, for a lone compressed file (`lone`), a new file.
+    PickDestination { pick: Option<Vec<u32>>, name: String, lone: bool, from: String },
+    /// Ask the picker for files to put in a new archive of `format`.
+    PickToPack { format: PackFormat },
+    /// Stop the running extraction or packing.
     Cancel,
 }
 
@@ -77,6 +84,10 @@ pub enum Msg {
     Extracted { got: Result<Outcome, String> },
     /// The picker couldn't be asked, or failed.
     Picker(String),
+    /// Packing: bytes and files so far.
+    Packing { bytes: u64, files: u32 },
+    /// The new archive `name` is made, or why not (it is then left empty).
+    Packed { name: String, got: Result<Packed, String> },
 }
 
 /// The band under the header.
@@ -118,6 +129,8 @@ fn palette_entries() -> Vec<PaletteEntry<Action>> {
     vec![
         PaletteEntry::new("Open Archive…", Action::Open).category("Archive").shortcut("Ctrl+O"),
         PaletteEntry::new("Extract…", Action::Extract).category("Archive").shortcut("Ctrl+E"),
+        PaletteEntry::new("New Zip Archive…", Action::New(PackFormat::Zip)).category("Archive").shortcut("Ctrl+N"),
+        PaletteEntry::new("New .tar.gz Archive…", Action::New(PackFormat::TarGz)).category("Archive"),
         PaletteEntry::new("Select All", Action::SelectAll).category("Selection").shortcut("Ctrl+A"),
         PaletteEntry::new("Up a Folder", Action::Up).category("Go").shortcut("Backspace"),
     ]
@@ -176,6 +189,7 @@ impl ArchiveView {
         let a = match key {
             Key::Char if primary && chars.eq_ignore_ascii_case("o") => Action::Open,
             Key::Char if primary && chars.eq_ignore_ascii_case("e") => Action::Extract,
+            Key::Char if primary && chars.eq_ignore_ascii_case("n") => Action::New(PackFormat::Zip),
             Key::Char if primary && chars.eq_ignore_ascii_case("a") => Action::SelectAll,
             Key::Up => Action::Step(-1),
             Key::Down => Action::Step(1),
@@ -282,10 +296,15 @@ impl View for ArchiveView {
         }
 
         let pal = self.palette.clone();
-        let (so, sb, se) = (send.clone(), send.clone(), send.clone());
+        let (so, sb, se, sn) = (send.clone(), send.clone(), send.clone(), send.clone());
         let mut header = HeaderBar::new(w)
             .app_mark(AppMark::new(phosphor::ARCHIVE, "Archive"))
-            .quick_access(QuickAccessBar::new().open(move || so(Action::Open)).back(!s.path.is_empty(), move || sb(Action::Up)))
+            .quick_access(
+                QuickAccessBar::new()
+                    .open(move || so(Action::Open))
+                    .action(QuickAction::new("New", phosphor::PLUS, "New archive of files  Ctrl+N", move || sn(Action::New(PackFormat::Zip))))
+                    .back(!s.path.is_empty(), move || sb(Action::Up)),
+            )
             .on_command_palette(move || pal.open());
         if !s.title.is_empty() {
             header = header.title(shown_name(&s.title), false);
@@ -321,6 +340,19 @@ pub fn date(secs: i64) -> String {
 
 /// The band's words for a finished extraction (review AR-M1: what didn't
 /// finish is named).
+/// What packing did, in a sentence.
+pub fn packed_words(name: &str, p: &Packed) -> String {
+    let mut s = match p.files {
+        1 => format!("Made “{}”: 1 file, {}", shown_name(name), size_words(p.bytes)),
+        n => format!("Made “{}”: {n} files, {}", shown_name(name), size_words(p.bytes)),
+    };
+    if let Some((first, why)) = p.skipped.first() {
+        let n = p.skipped.len();
+        s.push_str(&format!("; {n} left out (“{}”: {why}{})", shown_name(first), if n > 1 { ", …" } else { "" }));
+    }
+    s
+}
+
 pub fn outcome_words(o: &Outcome) -> String {
     let mut s = match (o.files, o.folders) {
         (1, _) => format!("Took out 1 file into “{}”", shown_name(&o.folder)),
@@ -352,19 +384,22 @@ pub struct Run {
     cursor: Option<usize>,
     rows: Vec<Row>,
     title: String,
+    /// The open archive's own name, for the new folder's origin.
+    archive: String,
     band: Option<Band>,
     busy: bool,
 }
 
 impl Run {
     pub fn new(view: ArchiveView) -> Run {
-        Run { view, listing: None, path: Vec::new(), selected: BTreeSet::new(), cursor: None, rows: Vec::new(), title: String::new(), band: None, busy: false }
+        Run { view, listing: None, path: Vec::new(), selected: BTreeSet::new(), cursor: None, rows: Vec::new(), title: String::new(), archive: String::new(), band: None, busy: false }
     }
 
     pub fn action(&mut self, a: Action) -> Vec<Effect> {
         let mut out = Vec::new();
         match a {
             Action::Open if !self.busy => out.push(Effect::PickArchive),
+            Action::New(format) if !self.busy => out.push(Effect::PickToPack { format }),
             Action::Extract if !self.busy && self.listing.is_some() => {
                 let pick = if self.selected.is_empty() && self.path.is_empty() {
                     None
@@ -379,7 +414,7 @@ impl Run {
                     };
                     return self.extract_pick(&self.path.clone(), &chosen);
                 };
-                out.push(Effect::PickDestination { pick });
+                out.push(self.destination(pick));
             }
             Action::Click { i, add } if i < self.rows.len() => {
                 let name = self.rows[i].name.clone();
@@ -440,7 +475,12 @@ impl Run {
             self.publish();
             return Vec::new();
         }
-        vec![Effect::PickDestination { pick: Some(pick) }]
+        vec![self.destination(Some(pick))]
+    }
+
+    fn destination(&self, pick: Option<Vec<u32>>) -> Effect {
+        let lone = self.listing.as_ref().and_then(|l| l.format).is_some_and(|f| matches!(f, Format::Gz | Format::Xz | Format::Zst | Format::Bz2));
+        Effect::PickDestination { pick, name: self.title.clone(), lone, from: self.archive.clone() }
     }
 
     pub fn msg(&mut self, m: Msg) {
@@ -455,6 +495,7 @@ impl Run {
                     Ok(l) => {
                         self.band = l.stopped.clone().map(Band::Said);
                         self.title = crate::extract::folder_name(&name);
+                        self.archive = name;
                         self.listing = Some(l);
                         self.path.clear();
                         self.refresh_rows();
@@ -474,7 +515,25 @@ impl Run {
                 }));
             }
             Msg::Picker(why) => self.band = Some(Band::Said(why)),
+            Msg::Packing { bytes, files } => {
+                self.busy = true;
+                self.band = Some(Band::Busy(format!("Packing… {files} files, {}", size_words(bytes)), true));
+            }
+            Msg::Packed { name, got } => {
+                self.busy = false;
+                self.band = Some(Band::Said(match got {
+                    Ok(p) => packed_words(&name, &p),
+                    Err(why) => format!("“{}” wasn't made: {why}", shown_name(&name)),
+                }));
+            }
         }
+        self.publish();
+    }
+
+    /// Packing is starting (the new archive was made by the picker).
+    pub fn packing(&mut self) {
+        self.busy = true;
+        self.band = Some(Band::Busy("Packing…".into(), true));
         self.publish();
     }
 

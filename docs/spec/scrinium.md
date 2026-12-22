@@ -261,6 +261,18 @@ in the app's jail, a second pick from it is refused `BUSY` ("already has
 CLI for tests: `atrium-dispensatord --picked PART PATH APP_UID`
 (`PICKED_RO=1` for read-only).
 
+### 4.3a New folders (`Kind::NewFolder`, 2026-12-22)
+
+For an app that fills a folder of its own making (Archive's Extract). The
+user picks where, as for Save (only folders shown, button "Make folder",
+any writable place, not only sticks). Scrinium makes the folder named as
+the app asked, numbered when taken (`photos (2)`), never through a link
+(`fs::create_new_folder`), records `atrium.origin`, and hands it over open
+with `NewFolder { name }`. limend checks it is an empty directory and
+narrows it to making things beneath it ([limen.md](limen.md) picker
+table); if limend refuses, Scrinium removes the empty folder. The app
+gets that folder and nothing around it: no mount, no path.
+
 ### 4.4 The picker window: a sheet
 
 Shankar 2026-11-14: modal to the app that asked, not to the system. The

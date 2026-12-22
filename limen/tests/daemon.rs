@@ -758,6 +758,56 @@ fn the_picker_is_scriniums_and_hands_back_one_regular_file() {
 }
 
 #[test]
+fn a_new_folder_comes_back_once_empty_and_only_when_asked() {
+    use std::os::fd::AsFd;
+    use limen::picker::{Filter, ToChild, ToParent};
+    let w = World::new();
+    let mut app = w.parent(APP);
+    let mut picker = provider(w.connect(SCRINIUM_UID), "picker").unwrap();
+    let base = std::env::temp_dir().join(format!("limen-newfolder-d-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join("full")).unwrap();
+    std::fs::write(base.join("full/x"), b"x").unwrap();
+    std::fs::create_dir_all(base.join("photos")).unwrap();
+    std::fs::create_dir_all(base.join("photos 2")).unwrap();
+    let dir = |n: &str| std::fs::File::open(base.join(n)).unwrap();
+    let made = ToParent::NewFolder { name: "photos".into() };
+
+    // Asked for a file: a folder can't come back, however it's labelled.
+    let e = app.request("picker", W_APP).unwrap();
+    let _ = (next_c(&mut picker), next_c(&mut picker));
+    app.send(e, ToChild::Open(Filter::file()).encode()).unwrap();
+    let _ = next_c(&mut picker);
+    picker.ready(e, W_PICKER).unwrap();
+    app.place(e, RECT).unwrap();
+    let _ = next_p(&mut app);
+    assert_eq!(refused(picker.emit_fd(e, made.encode(), dir("photos").as_fd())), refusal::MALFORMED);
+
+    let e = app.request("picker", W_APP).unwrap();
+    let _ = (next_c(&mut picker), next_c(&mut picker));
+    app.send(e, ToChild::Open(Filter::new_folder("photos", "Archive: photos.zip")).encode()).unwrap();
+    let _ = next_c(&mut picker);
+    picker.ready(e, W_PICKER).unwrap();
+    app.place(e, RECT).unwrap();
+    let _ = next_p(&mut app);
+    // Not without its descriptor, not a folder with things in it, not a file.
+    assert_eq!(refused(picker.emit(e, made.encode())), refusal::MALFORMED);
+    assert_eq!(refused(picker.emit_fd(e, made.encode(), dir("full").as_fd())), refusal::BAD_FD);
+    assert_eq!(refused(picker.emit_fd(e, made.encode(), dir("full/x").as_fd())), refusal::BAD_FD);
+    // A folder never passes with a file's message.
+    let file = ToParent::File { name: "photos".into(), size: 0, write: false };
+    assert_eq!(refused(picker.emit_fd(e, file.encode(), dir("photos").as_fd())), refusal::BAD_FD);
+    picker.emit_fd(e, made.encode(), dir("photos").as_fd()).unwrap();
+    assert_eq!(next_p(&mut app), ParentEvent::MessageFd { embed: e, bytes: made.encode() });
+    let got = std::fs::File::from(app.take_fd().expect("the new folder"));
+    assert!(got.metadata().unwrap().is_dir());
+    // Once.
+    let again = ToParent::NewFolder { name: "photos 2".into() };
+    assert_eq!(refused(picker.emit_fd(e, again.encode(), dir("photos 2").as_fd())), refusal::MALFORMED);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
 fn a_parent_embeds_only_the_roles_its_manifest_names() {
     let w = World::new();
     // As limend's check would answer for a manifest with embeds = ["doc-viewer"].

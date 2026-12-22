@@ -49,11 +49,12 @@ handed.
   a path bar to go into them. A damaged archive shows what could be read,
   and a band says where it stopped ("The archive is damaged after 1,180
   items; those can still be taken out").
-- **Extract** (all, or the selection): the picker asks for a folder (the
-  last one used is offered first). Archive makes a new folder in it named
-  after the archive (`photos`, then `photos 2` if taken) and puts
-  everything inside, so an archive can never spill into or overwrite
-  what's there. The name is one component (AR-L4): the archive's name
+- **Extract** (all, or the selection): the picker asks where, and makes a
+  new, empty folder there named after the archive (`photos`, then
+  `photos (2)` if taken), handing Archive only that folder (the picker's
+  `NewFolder` kind, §14). Everything goes inside, so an archive can never
+  spill into or overwrite what's there. A lone compressed file goes into
+  a new file the picker makes instead (its `Save` kind). The name is one component (AR-L4): the archive's name
   less its archive suffixes, with no `/`, no control or bidi characters,
   no leading `.`, cut at 255 bytes on a character boundary, and "Archive"
   when nothing is left. Progress band with Cancel. Files that finished
@@ -67,9 +68,12 @@ handed.
   descriptor is handed over, and anything left is removed at start. A
   bundle (`.insula`) is never handed to an opener: it goes only through
   Opifex's install sheet.
-- **New archive**: the picker for files and folders, then a sheet: name,
-  zip or `.tar.zst`, then Save through the picker. Symlinks inside picked
-  folders are stored as links, never followed.
+- **New archive** (v1, §14): the picker for files (several at once), then
+  Save through the picker (`<file>.zip` for one file, `Archive.zip` for
+  several). Zip by default; `.tar.gz` from the command palette (not
+  `.tar.zst`: §14). Folders inside picked stick folders are walked without
+  following links; links, devices and pipes are left out and named.
+  Folders from your own places wait for a Files "Compress" action.
 - Keys: Ctrl+O open, Ctrl+E extract, Ctrl+N new, Enter opens, Backspace
   goes up, Ctrl+A select all.
 
@@ -343,3 +347,68 @@ recommended answer to each §9 question.
 - 6 + 6 + 5 + 1 host tests in the app (model, extract, window,
   manifest).
 - Not yet: Open one file and packing (A3); a run on frescod and in a VM.
+
+### 13.1 A2 review (2026-12-22, `docs/reviews/2026-12-22-archive-design-review.md`, A2 section)
+
+- **A2-M1** (the picker handed over folders only on removable sticks, so
+  Extract couldn't reach Documents): new picker kind `NewFolder`
+  ([limen.md](limen.md) picker table, [scrinium.md](scrinium.md) §4).
+  - `limen::picker`: `Kind::NewFolder`, `Filter::new_folder(name, origin)`
+    (name rules as Save, no extensions), `ToParent::NewFolder { name }`,
+    both appended so older wire values keep their numbers.
+  - limend records the parent's `Open(NewFolder)` per embed and takes
+    one `NewFolder` back, with a descriptor, only then:
+    `fdpass::check_new_folder` (a directory, read-only, nothing in it but
+    `.` and `..`, listed through a fresh `openat(".")`) and
+    `fdpass::narrow_new_folder` (Capsicum rights to make and write
+    beneath it). A directory never passes with `File`.
+  - Scrinium: `Outcome::NewFolder`, chosen where Save would be (only
+    folders shown, "Make folder"); `fs::create_new_folder` makes it
+    numbered (`photos (2)`), never through a link, opens it
+    `O_DIRECTORY | O_NOFOLLOW`, records `atrium.origin`, hands it over,
+    and removes it again if limend refuses.
+  - Archive: `extract::Target { NewFolderIn, Folder, File }`. Extract asks
+    for `NewFolder` (origin "Archive: from photos.zip") and fills it
+    through a duplicate of the descriptor; a lone `.gz`/`.xz`/`.zst`/`.bz2`
+    asks for `Save` and writes into that file, left empty on failure.
+    The stick-folder path is gone from Archive.
+  - Tests: limend `a_new_folder_comes_back_once_empty_and_only_when_asked`
+    (mutants: skipping the asked check, counting entries wrongly, both
+    caught), fdpass `only_an_empty_directory_passes_as_a_new_folder`,
+    Scrinium `a_new_folder_goes_where_a_save_would`,
+    `a_new_folder_is_empty_open_and_never_an_old_one`, Archive
+    `into_the_pickers_new_folder_and_new_file`.
+- **L1**: moot (no `/media` folder is opened any more).
+- **L2**: `list()` takes a page only when it is non-empty and `next` is
+  exactly the count so far.
+- **L3**: on close the window cancels, then waits up to 2 s for the
+  worker, so a part file is removed.
+- **L4**: an unknown format is refused, never taken as zip.
+
+## 14. A3 as built (2026-12-22): packing
+
+- `src/pack.rs`: `pack(inputs, format, out, cancel, progress)`.
+  - `PackFormat::Zip` (deflate) and `PackFormat::TarGz`. Not `.tar.zst` as
+    §3 planned: the Rust zstd encoder panics on a write error, so a full
+    disk would end the app. `.tar.gz` opens everywhere.
+  - `Input::File { name, file }` (a picked descriptor) or
+    `Input::Folder { name, dir }`. Top-level names are made unique
+    (`a.txt 2`); at most 1,000,000 items and 64 levels.
+  - Folders are listed through their descriptor; each child is looked at
+    with `statat(SYMLINK_NOFOLLOW)` and files opened
+    `O_NOFOLLOW | O_NONBLOCK`, then `fstat` must say regular file. Links,
+    devices, pipes and sockets are left out and named in `skipped`.
+  - Bytes are read with `pread`, checking Cancel per chunk; a file that
+    grows or shrinks while read fails the archive.
+  - On any failure or Cancel the output is truncated to empty, so nothing
+    half-made looks whole.
+- The window: **New** in quick access and Ctrl+N (zip), "New .tar.gz
+  Archive…" in the palette. The picker for files (`multiple`, read-only),
+  then the picker's Save for the archive (origin "Archive"); progress
+  band with Cancel; the result names how many files and what was left out.
+- Tests: `tests/pack.rs` (both formats read back through the real
+  decoder, links and FIFOs left out, duplicate names; Cancel leaves an
+  empty file), `new_archive_asks_for_files_says_progress_and_what_was_made`.
+- Not yet: Open one file (A4), packing folders from your own places
+  (a Files "Compress" action), 7z read; a run on frescod and in a VM.
+

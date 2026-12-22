@@ -8,7 +8,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use atrium_archive::extract::{extract, Job, Outcome, Source};
+use atrium_archive::extract::{Target, extract, Job, Outcome, Source};
 use atrium_archive::{Answer, Ask, Entry, Format, Kind};
 use atrium_archive_decode::decode::Decoder;
 
@@ -35,7 +35,7 @@ fn opened(bytes: &[u8]) -> (Local, Format, Vec<Entry>) {
 fn run(dest: &Path, name: &str, bytes: &[u8]) -> Outcome {
     let (mut src, format, entries) = opened(bytes);
     let dir = fs::File::open(dest).unwrap();
-    let job = Job { archive_name: name, archive_len: bytes.len() as u64, format, entries: &entries, pick: None, at_most: None, keep_free: 0 };
+    let job = Job { archive_name: name, archive_len: bytes.len() as u64, format, entries: &entries, pick: None, at_most: None, keep_free: 0, into: Target::NewFolderIn };
     extract(dir.as_fd(), &job, &mut src, &AtomicBool::new(false), &mut |_, _| {}).unwrap()
 }
 
@@ -152,7 +152,7 @@ fn lied(entry: Entry, bytes: &[u8], at_most: Option<u64>) -> (tempfile::TempDir,
     let dest = tempfile::tempdir().unwrap();
     let dir = fs::File::open(dest.path()).unwrap();
     let entries = [entry];
-    let job = Job { archive_name: "x.zip", archive_len: 100, format: Format::Zip, entries: &entries, pick: None, at_most, keep_free: 0 };
+    let job = Job { archive_name: "x.zip", archive_len: 100, format: Format::Zip, entries: &entries, pick: None, at_most, keep_free: 0, into: Target::NewFolderIn };
     let o = extract(dir.as_fd(), &job, &mut Lying(bytes.to_vec()), &AtomicBool::new(false), &mut |_, _| {}).unwrap();
     (dest, o)
 }
@@ -192,7 +192,7 @@ fn cancel_stops_between_items() {
     let (mut src, format, entries) = opened(&t);
     let dest = tempfile::tempdir().unwrap();
     let dir = fs::File::open(dest.path()).unwrap();
-    let job = Job { archive_name: "c.tar", archive_len: t.len() as u64, format, entries: &entries, pick: None, at_most: None, keep_free: 0 };
+    let job = Job { archive_name: "c.tar", archive_len: t.len() as u64, format, entries: &entries, pick: None, at_most: None, keep_free: 0, into: Target::NewFolderIn };
     let cancel = AtomicBool::new(false);
     let o = extract(dir.as_fd(), &job, &mut src, &cancel, &mut |_, done| {
         if done == 1 {
@@ -210,7 +210,7 @@ fn a_pick_takes_only_those() {
     let (mut src, format, entries) = opened(&t);
     let dest = tempfile::tempdir().unwrap();
     let dir = fs::File::open(dest.path()).unwrap();
-    let job = Job { archive_name: "p.tar", archive_len: t.len() as u64, format, entries: &entries, pick: Some(&[0, 2, 9]), at_most: None, keep_free: 0 };
+    let job = Job { archive_name: "p.tar", archive_len: t.len() as u64, format, entries: &entries, pick: Some(&[0, 2, 9]), at_most: None, keep_free: 0, into: Target::NewFolderIn };
     let o = extract(dir.as_fd(), &job, &mut src, &AtomicBool::new(false), &mut |_, _| {}).unwrap();
     assert_eq!(o.files, 2);
     assert_eq!(o.skipped, [("item 9".to_string(), "it isn't in the archive".to_string())], "never dropped silently (A1-L5)");
@@ -228,4 +228,38 @@ fn a_lone_compressed_file_comes_out_as_one_new_file() {
     assert_eq!(o.folder, "notes 2.txt", "never over what's there");
     assert_eq!(fs::read(dest.path().join("notes.txt")).unwrap(), b"mine");
     assert_eq!(fs::read(dest.path().join("notes 2.txt")).unwrap(), b"notes");
+}
+
+#[test]
+fn into_the_pickers_new_folder_and_new_file() {
+    // A folder the picker made: everything goes straight in, no folder in it.
+    let t = tarball(&[("one", tar::EntryType::Regular, b"1", 0o644), ("d/two", tar::EntryType::Regular, b"2", 0o644)]);
+    let (mut src, format, entries) = opened(&t);
+    let dest = tempfile::tempdir().unwrap();
+    let dir = fs::File::open(dest.path()).unwrap();
+    let job = Job { archive_name: "p.tar", archive_len: t.len() as u64, format, entries: &entries, pick: None, at_most: None, keep_free: 0, into: Target::Folder };
+    let o = extract(dir.as_fd(), &job, &mut src, &AtomicBool::new(false), &mut |_, _| {}).unwrap();
+    assert_eq!((o.files, o.folder.as_str()), (2, ""));
+    assert_eq!(tree(dest.path()), ["d", "d/two", "one"]);
+
+    // A lone compressed file into the file the picker made.
+    let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    e.write_all(b"notes").unwrap();
+    let g = e.finish().unwrap();
+    let (mut src, format, entries) = opened(&g);
+    let out = tempfile::tempfile().unwrap();
+    let job = Job { archive_name: "notes.txt.gz", archive_len: g.len() as u64, format, entries: &entries, pick: None, at_most: None, keep_free: 0, into: Target::File };
+    let o = extract(out.as_fd(), &job, &mut src, &AtomicBool::new(false), &mut |_, _| {}).unwrap();
+    assert_eq!((o.files, o.bytes), (1, 5));
+    assert_eq!(fs::read(format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&out))).unwrap(), b"notes");
+    // Over its room: the file is left empty, not half there.
+    let (mut src, ..) = opened(&g);
+    let job = Job { at_most: Some(3), ..job };
+    let o = extract(out.as_fd(), &job, &mut src, &AtomicBool::new(false), &mut |_, _| {}).unwrap();
+    assert_eq!(o.files, 0);
+    assert_eq!(out.metadata().unwrap().len(), 0);
+    // A tarball has no one file to go into.
+    let (mut src, format, entries) = opened(&t);
+    let job = Job { archive_name: "p.tar", archive_len: t.len() as u64, format, entries: &entries, pick: None, at_most: None, keep_free: 0, into: Target::File };
+    assert!(extract(out.as_fd(), &job, &mut src, &AtomicBool::new(false), &mut |_, _| {}).is_err());
 }
