@@ -18,6 +18,29 @@ const OP_V1: u16 = 1;
 const WAIT: Duration = Duration::from_secs(2);
 /// A request: one card at most, with room for JSON's escaping.
 pub const MAX_REQUEST: usize = 256 << 10;
+/// Ids in one GetMany, at most.
+pub const MAX_GET_MANY: usize = 500;
+
+/// GetMany's answer, kept under [`MAX_REPLY`] with room for one more card.
+fn get_many(store: &Store, ids: &[Id]) -> Result<Reply, Error> {
+    let room = MAX_REPLY - (256 << 10);
+    let (mut cards, mut size) = (Vec::new(), 0usize);
+    for (i, id) in ids.iter().enumerate() {
+        if size > room {
+            return Ok(Reply::Cards { cards, next: u32::try_from(i).ok() });
+        }
+        match store.get(*id) {
+            Ok(c) => {
+                size += serde_json::to_vec(&c).map_or(room, |v| v.len());
+                cards.push(c);
+            }
+            Err(Error::NotFound) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Reply::Cards { cards, next: None })
+}
+
 /// Cards in one PutMany, at most; the request's own bound (256 KiB)
 /// holds too.
 pub const MAX_PUT_MANY: usize = 500;
@@ -30,6 +53,8 @@ pub enum Request {
     Count,
     List { after: Option<Id>, n: u32 },
     Get { id: Id },
+    /// Several cards, at most [`MAX_GET_MANY`] ids (export).
+    GetMany { ids: Vec<Id> },
     /// The cards (live or deleted) an id prefix names, at most two.
     Prefix { hex: String },
     Find { text: String, n: u32 },
@@ -54,6 +79,10 @@ pub enum Reply {
     Deleted(Vec<(i64, Summary)>),
     Groups(Vec<(String, u64)>),
     Ids(Vec<Id>),
+    /// GetMany's cards, in order, ids gone meanwhile left out; `next`:
+    /// the index in the ids to ask again from, when the reply's room ran
+    /// out first.
+    Cards { cards: Vec<Card>, next: Option<u32> },
     /// One answer for each card of a PutMany, in order.
     Each(Vec<Result<Id, Error>>),
     Failed(Error),
@@ -155,6 +184,8 @@ pub fn answer(store: &mut Store, req: Request, now: i64) -> Reply {
         Request::Count => store.count().map(Reply::Count),
         Request::List { after, n: k } => store.list(after, n(k)).map(|(rows, next)| Reply::Page { rows, next }),
         Request::Get { id } => store.get(id).map(Reply::Card),
+        Request::GetMany { ids } if ids.len() <= MAX_GET_MANY => get_many(store, &ids),
+        Request::GetMany { .. } => Err(Error::Refused(format!("at most {MAX_GET_MANY} cards at once"))),
         Request::Prefix { hex } => store.with_prefix(&hex).map(Reply::Ids),
         Request::Find { text, n: k } if text.len() <= 256 => store.find(&text, n(k)).map(Reply::Rows),
         Request::Find { .. } => Err(Error::Refused("the search is too long".into())),
@@ -168,4 +199,29 @@ pub fn answer(store: &mut Store, req: Request, now: i64) -> Reply {
         Request::SamePerson { card } => store.same_person(&card).map(Reply::Ids),
     };
     r.unwrap_or_else(Reply::Failed)
+}
+
+/// Every card of `ids` that still exists, in order, by GetMany calls
+/// through `ask` (each at most [`MAX_GET_MANY`], following `next`).
+pub fn fetch(ids: &[Id], ask: &mut dyn FnMut(&Request) -> Result<Reply, String>) -> Result<Vec<Card>, String> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < ids.len() {
+        let end = (at + MAX_GET_MANY).min(ids.len());
+        let asked = ids.get(at..end).ok_or("past the ids")?;
+        match ask(&Request::GetMany { ids: asked.to_vec() })? {
+            Reply::Cards { cards, next } => {
+                out.extend(cards);
+                // A next that doesn't move on is a broken Album.
+                at = match next.and_then(|n| usize::try_from(n).ok()) {
+                    Some(n) if n > 0 && n <= asked.len() => at + n,
+                    Some(_) => return Err("Album's answer went nowhere".into()),
+                    None => end,
+                };
+            }
+            Reply::Failed(e) => return Err(e.to_string()),
+            _ => return Err("Album answered something else".into()),
+        }
+    }
+    Ok(out)
 }

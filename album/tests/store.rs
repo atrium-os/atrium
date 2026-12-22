@@ -231,3 +231,27 @@ fn many_new_cards_go_in_together_each_answered() {
     let too_many: Vec<Card> = (0..501).map(|i| person(&format!("P{i}"), "", "")).collect();
     assert!(matches!(wire::answer(&mut s, Request::PutMany { cards: too_many, keep_both: true }, 0), Reply::Failed(Error::Refused(_))));
 }
+
+#[test]
+fn many_cards_come_back_in_replies_that_fit() {
+    let (_d, mut s) = store();
+    let mut ids = Vec::new();
+    for i in 0..40 {
+        let mut c = person(&format!("P{i}"), "", "");
+        c.note = "\"".repeat(album::card::MAX_NOTE);
+        ids.push(s.put(c).unwrap().id);
+    }
+    s.delete(ids[3], 1, 0).unwrap();
+    let mut calls = 0;
+    let got = wire::fetch(&ids, &mut |r: &Request| {
+        calls += 1;
+        let reply = wire::answer(&mut s, r.clone(), 0);
+        assert!(serde_json::to_vec(&reply).unwrap().len() <= wire::MAX_REPLY, "a reply fits the frame");
+        Ok(reply)
+    }).unwrap();
+    assert_eq!(got.len(), 39, "the deleted one left out");
+    assert_eq!(got[3].given, "P4", "in order");
+    assert!(calls > 1, "40 notes of 32 KiB JSON don't fit one reply");
+    let too_many = vec![1u128; wire::MAX_GET_MANY + 1];
+    assert!(matches!(wire::answer(&mut s, Request::GetMany { ids: too_many }, 0), Reply::Failed(_)));
+}

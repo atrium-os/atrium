@@ -113,20 +113,29 @@ fn export(file: &mut File, only: Option<album::card::Id>) -> Result<u64, String>
         }
     }
     let mut n = 0;
-    for id in ids {
-        let c = match call(&Request::Get { id })? {
-            Reply::Card(c) => c,
-            // Deleted meanwhile: not written.
-            Reply::Failed(album::store::Error::NotFound) => continue,
-            _ => return Err("Album answered something else".into()),
-        };
-        let mut v = String::new();
-        atrium_contacts_decode::write::card(&c, &mut v);
-        file.write_all(v.as_bytes()).map_err(|e| e.to_string())?;
-        n += 1;
+    // A page of cards at a time (deleted meanwhile: left out).
+    for chunk in ids.chunks(album::wire::MAX_GET_MANY) {
+        let cards = album::wire::fetch(chunk, &mut |r: &Request| call(r))?;
+        for c in &cards {
+            let mut v = String::new();
+            atrium_contacts_decode::write::card(c, &mut v);
+            file.write_all(v.as_bytes()).map_err(|e| e.to_string())?;
+            n += 1;
+        }
     }
     file.sync_all().map_err(|e| e.to_string())?;
     Ok(n)
+}
+
+/// Export, and on any failure empty the file the picker made, so a cut
+/// short .vcf that looks whole isn't left behind (review C2-L1).
+fn export_whole(file: &mut File, only: Option<album::card::Id>) -> Result<u64, String> {
+    let got = export(file, only);
+    if got.is_err() {
+        let _ = file.set_len(0);
+        let _ = file.sync_all();
+    }
+    got
 }
 
 /// Runs the jobs in the order asked, and answers each.
@@ -135,7 +144,7 @@ fn worker(rx: mpsc::Receiver<Job>, tx: mpsc::Sender<Msg>, wake: Arc<AtomicBool>)
         let m = match j {
             Job::Album { req, why } => Msg::Album { why, got: call(&req) },
             Job::Import { file, keep_both } => import(file, keep_both),
-            Job::Export { mut file, name, only } => Msg::Exported { name, got: export(&mut file, only) },
+            Job::Export { mut file, name, only } => Msg::Exported { name, got: export_whole(&mut file, only) },
         };
         if tx.send(m).is_err() {
             return;

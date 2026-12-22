@@ -139,3 +139,97 @@ High or Medium.
 - **C0-L3.** The sysfil profile `album-store` is *learning*. Record in
   HANDOFF that it must become enforcing after the C2 VM run, as was done
   for the Bluetooth driver.
+
+## C0 Lows recheck and C1 the vCard decoder (`f0f03319e`, `183cd057f`)
+
+C0-L1 to L3 are taken in. The reason given for one `_album` uid (there
+is no service-uid allocator yet) is fine for now. C1: the reader is
+written here with no crate, inside the 512M decoder jail, and the file,
+card, line, property and value bounds are all there. A card that fails
+`check()` is dropped whole and counted. The writer re-checks extras, so
+a kept property can't end the card; `a_kept_property_cannot_end_the_card`
+covers `END`, CRLF in a value, and quotes in params. The import is
+`O_NOFOLLOW` and regular files only, with a declared count and rising
+`next`. Tests pass (2+5). No High or Medium.
+
+**Your questions.**
+1. *Unknown values kept escaped and written back verbatim.* Keep them
+   escaped. That is lossless and avoids double escaping, and the writer
+   refuses controls. One gap: from a **2.1** source the kept value can
+   still be quoted-printable or in another charset, and the kept params
+   can say `ENCODING=QUOTED-PRINTABLE`/`CHARSET=`, neither of which
+   means anything in 4.0. **C1-L1:** for extras from 2.1, decode QP and
+   the charset to UTF-8, re-escape the result as 4.0 text, and drop
+   `ENCODING`/`CHARSET` before storing. Then everything stored is 4.0.
+2. *One Put per card means 100k connects.* Add `PutMany` now, since
+   import is this milestone. Make it at most 500 cards or 256 KiB a
+   frame, in one redb transaction, with a per-card result (Ok id /
+   Refused why) so one bad card doesn't fail the batch. Each accept does
+   an `AppRegistry::load` (a file read and parse), and the daemon is
+   single-threaded, so 100k imports means 100k registry parses and
+   100k commits (each an fsync) while the window waits behind them
+   (**C1-L2**).
+3. *N's prefix and suffix dropped.* §3 promises "nothing is lost by
+   passing through Atrium", and a CardDAV write-back would remove "Dr."
+   and "Jr." from the server's N. **C1-L3:** keep them, either as two
+   more one-line fields, or as the raw N components in a kept extra that
+   the writer puts back into N.
+
+**C1-L4. QP soft-break scan is quadratic.** In `lines()`, each time the
+logical line grows, `qp_soft` re-runs `split_once(':')` and
+`to_ascii_uppercase()` on the head. A header of ~128 KiB that names
+`QUOTED-PRINTABLE`, followed by ~128k lines of `=`, costs about
+128K × 128 KiB ≈ 16 G byte operations before the 256 KiB cap is reached.
+The silence timeout bounds it to a decoder kill, but that loses the
+whole import. Work out the QP flag once, when the logical line starts.
+
+C1-L1 to L4 are fixed in `a9c38e8b7`:
+- 2.1 extras are stored as 4.0 text, and there is a round-trip test.
+- `put_new` (PutMany) refuses a set id, counts against `MAX_CARDS`
+  inside the transaction, checks `Alike` against the words index
+  (including earlier cards in the same batch), and answers per card,
+  with a test that batches fit `MAX_REQUEST`.
+- The registry is re-read only when its (ino, len, ctime, mtime)
+  changes. The registry is replaced atomically, so a new inode is seen.
+- N's prefix and suffix are kept.
+- The QP flag is computed once, and the 100 KB head × 200k test passes
+  quickly.
+Suites pass: album 2+14, decoder 2+6, contacts 2+6. Nothing open before
+C2.
+
+## C2 the window (`dee313e32`)
+
+All of these hold:
+- one worker for every Album request;
+- Find answers carry a seq, and stale ones are dropped (mutant-tested);
+- at most 5,000 rows shown;
+- one accent action;
+- card text through `shown()` (mutant-tested);
+- the editor keeps id, rev and extras, and a stale rev shows as
+  "changed meanwhile";
+- import via the decoder and then PutMany;
+- export streams card by card into the picker's fd and syncs it;
+- the manifest has nothing system-only or restricted, so the console
+  stays.
+Tests pass (4+6+1+7). No High or Medium.
+
+**Your questions.**
+1. *Export with one Get per card.* Correct, but it is 100k connects and
+   registry stats for a full book. **C2-L1:** add `GetMany { ids }`
+   (at most 500 ids, the reply held to `MAX_REPLY`, cut short with a
+   `next` when a page of big cards fills it) and use it for export and
+   the CLI. Also, if export fails partway, `set_len(0)` the save target
+   (as Archive does for a lone file), so a short `.vcf` that looks
+   complete isn't left in the person's folder.
+2. *The pin is set by the first bundle install (TOFU).* It's fine as a
+   dev-path anchor: only root's script writes it, it is 0444, and a
+   later install with another key fails loudly. It shouldn't be the
+   release anchor, though. **C2-L2:** at release, derive the expected
+   publisher from the system's trusted publisher set (the key Opifex and
+   `installed_by_system` already trust for `org.atrium.*`), so the first
+   install can't choose the key. Note it in §13 and in HANDOFF.
+3. *Not built yet (merge preview, `[[opens]] text/vcard`, photos, group
+   filter).* That's fine for C2. When `[[opens]] text/vcard` lands, the
+   opened file goes to the decoder and is shown *before* anything is
+   added, as §4 says. Add a test that opening a `.vcf` doesn't Put until
+   the person confirms.

@@ -352,11 +352,13 @@ impl Cli<'_> {
                 Reply::Page { rows, next } => (rows, next),
                 r => return Err(unexpected(&r)),
             };
-            for s in &rows {
-                let c = self.get(s.id)?;
+            let ids: Vec<Id> = rows.iter().map(|r| r.id).collect();
+            let env = &mut *self.env;
+            let cards = album::wire::fetch(&ids, &mut |r: &Request| env.album(r)).map_err(Stop::Failed)?;
+            for c in &cards {
                 if group.is_none_or(|g| c.groups.iter().any(|x| x == g)) {
                     let mut v = String::new();
-                    atrium_contacts_decode::write::card(&c, &mut v);
+                    atrium_contacts_decode::write::card(c, &mut v);
                     self.out.write_all(v.as_bytes())?;
                 }
             }

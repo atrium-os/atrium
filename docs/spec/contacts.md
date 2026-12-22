@@ -304,6 +304,16 @@ These changes replace what §2 and §4 say where the two differ.
   makes `_album` (65062), installs albumd under
   `/usr/local/libexec/atrium/album` and pins the publisher in
   `/etc/atrium/contacts-publisher`; the decoder bundle must be in first.
+- **Review C2 taken in**: Export (window and command) reads cards with
+  `GetMany` (at most 500 ids, a reply under 1 MiB with `next`), and a
+  failed export empties the file the picker made (L1). The publisher pin
+  is trust on first install, root-written 0444, a mismatch fails loudly:
+  fine for development; before release the expected publisher must come
+  from the system's trusted publisher set for `org.atrium.*` (what Opifex
+  and `installed_by_system` use), so a first install can't choose it
+  (L2). When `[[opens]] text/vcard` comes, an opened file goes through
+  the decoder and is shown before anything is added, with a test that
+  opening does no Put until the person says so.
 - Not yet: photos, merge, `[[opens]] text/vcard`, the share sheet, a
   group filter in the list (groups show on the card and in `contacts
   groups`). Tests: 7 window (headless), 1 manifest, 2 picker routing,
