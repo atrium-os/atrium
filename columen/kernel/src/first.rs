@@ -546,8 +546,8 @@ pub fn build<M: Mem, F: File + ?Sized, H: Hardware>(
     let contents = Contents {
         header,
         memory: told.memory.get(..told.memory_count).ok_or(Refused::Info)?,
-        devices: &[],
-        config: &[],
+        devices: told.devices.get(..told.device_count).ok_or(Refused::Info)?,
+        config: told.config.get(..told.config_count).ok_or(Refused::Info)?,
         processors: told
             .processors
             .get(..told.processor_count)
@@ -555,6 +555,10 @@ pub fn build<M: Mem, F: File + ?Sized, H: Hardware>(
         taken: told.taken.get(..told.taken_count).ok_or(Refused::Info)?,
         objects: objects.get(..b.object_count).ok_or(Refused::Info)?,
         firmware: &[],
+        functions: told
+            .functions
+            .get(..told.function_count)
+            .ok_or(Refused::Info)?,
     };
     let info_words = contents.words().ok_or(Refused::Info)?;
     let bits = info_words

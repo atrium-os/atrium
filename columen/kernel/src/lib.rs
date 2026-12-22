@@ -11,9 +11,9 @@
 //! kernel goes on with something it could not check.
 #![no_std]
 
-use columen_abi::boot::{left, Memory, Processor, Taken, Why};
+use columen_abi::boot::{self as told, left, Memory, Processor, Taken, Why};
 use columen_core::{
-    Boot, CoreMemory, Fault, Groups, Header, Kernel, Keys, MoreMemory, Owned, Phys,
+    Boot, CoreMemory, DeviceMemory, Fault, Groups, Header, Kernel, Keys, MoreMemory, Owned, Phys,
     BOOT_UNTYPED_INDEX, HEADER_BYTES, MAX_UNTYPED_BITS, RECORD_FULL, SLOT_BYTES,
 };
 use columen_hal::acpi::{self, ConfigSpaces, Iommus, Processors, Root};
@@ -33,6 +33,7 @@ use core::fmt::Write;
 pub mod call;
 pub mod first;
 pub mod given;
+pub mod handed;
 pub mod iommu;
 pub mod others;
 pub mod own;
@@ -136,7 +137,7 @@ pub trait Platform: Extended {
 pub const TIMER_LOOKS: u32 = 1 << 21;
 
 /// How many slots the root task's first CNode has, as a power of two.
-pub const ROOT_SLOT_BITS: u8 = 7;
+pub const ROOT_SLOT_BITS: u8 = 9;
 /// The most blocks of memory handed to the root task. Each has a slot
 /// in its CNode.
 pub const MOST_BLOCKS: usize = 64;
@@ -247,6 +248,19 @@ pub struct Told {
     /// The slots of the SchedControl, the IommuControl and the
     /// ExecGrant.
     pub controls: [u32; 3],
+    /// The ranges of registers of devices, each with the slot of its
+    /// untyped object.
+    pub devices: [told::Device; handed::MOST_RANGES],
+    /// How many of them there are.
+    pub device_count: usize,
+    /// The pieces of configuration space, likewise.
+    pub config: [told::Config; handed::MOST_RANGES],
+    /// How many of them there are.
+    pub config_count: usize,
+    /// The PCI functions and their groups.
+    pub functions: [told::Function; handed::MOST_LISTED],
+    /// How many of them there are.
+    pub function_count: usize,
 }
 
 /// The numbers of a boot.
@@ -750,6 +764,42 @@ pub fn boot<P: Platform>(
         }
         free.keep_out(o.base.raw(), o.bytes).map_err(stop_map)?;
     }
+    // What the kernel proper is told nobody else has. Configuration
+    // space is the root task's too, in pieces (H5-8), all but the
+    // page of each IOMMU's own function: that page is the kernel's
+    // alone, as the unit's registers are.
+    let mut fenced = [Owned {
+        base: Phys::new(0).ok_or(Stopped::NoMemory)?,
+        bytes: 0,
+    }; MOST_OWNED];
+    let mut fenced_count = 0usize;
+    for o in owned {
+        let space = config.as_ref().and_then(|c| {
+            c.ranges()
+                .iter()
+                .find(|c| c.function(c.first_bus, 0, 0) == Some(o.base.raw()))
+        });
+        let mut fence = |owned: Owned| -> Result<(), Stopped> {
+            *fenced.get_mut(fenced_count).ok_or(Stopped::NoMemory)? = owned;
+            fenced_count = fenced_count.saturating_add(1);
+            Ok(())
+        };
+        let Some(space) = space else {
+            fence(*o)?;
+            continue;
+        };
+        for unit in iommus.as_ref().map_or(&[][..], |i| i.units()) {
+            let [bus, low] = unit.function.to_be_bytes();
+            let page = (unit.segment == space.segment)
+                .then(|| space.function(bus, low >> 3, low & 7))
+                .flatten()
+                .and_then(Phys::new);
+            if let Some(base) = page {
+                fence(Owned { base, bytes: PAGE })?;
+            }
+        }
+    }
+    let fenced = fenced.get(..fenced_count).ok_or(Stopped::NoMemory)?;
     // The window's own pages were free too, and are taken.
     let free_bytes = free.bytes().saturating_add(
         window
@@ -994,6 +1044,38 @@ pub fn boot<P: Platform>(
         }
     };
 
+    // 6c. What the root task gets of the devices: only behind an
+    // IOMMU, where a driver's device reaches nothing it was not
+    // given. Each range is looked at against everything that is
+    // memory or the kernel's own.
+    let mut found = handed::Handed::none();
+    if let (Some(_), Some(spaces), Some(units)) =
+        (started.as_ref(), config.as_ref(), iommus.as_ref())
+    {
+        let apart = |base: u64, bytes: u64, other: u64, other_bytes: u64| {
+            base.checked_add(bytes).is_some_and(|end| end <= other)
+                || other
+                    .checked_add(other_bytes)
+                    .is_some_and(|end| end <= base)
+        };
+        let never = paging::WINDOW_NEVER;
+        let allowed = |base: u64, bytes: u64| {
+            base.checked_add(bytes).is_some_and(|end| end <= above)
+                && apart(base, bytes, never.0, never.1.saturating_sub(never.0))
+                && reached.iter().all(|(r, n)| apart(base, bytes, *r, *n))
+                && h.regions(&firmware)
+                    .all(|r| apart(base, bytes, r.base, r.bytes))
+        };
+        let mut reach = devices::Reach::new(p.devices(), driven);
+        handed::find(&mut reach, spaces, units, allowed, &mut found);
+        say!(
+            "columen: for the root task: {} ranges of device memory, {} left out, {} registers passed over",
+            found.ranges().len(),
+            found.left_out,
+            found.unread
+        );
+    }
+
     // 7. The kernel proper's memory, taken once.
     let reach = free.clone();
     let mut take = |bytes: u64| -> Result<Phys, Stopped> {
@@ -1010,6 +1092,7 @@ pub fn boot<P: Platform>(
     let header_room = u64::try_from(MOST_BLOCKS)
         .unwrap_or(u64::MAX)
         .saturating_add(8)
+        .saturating_add(u64::try_from(handed::MOST_RANGES).unwrap_or(u64::MAX))
         .saturating_mul(HEADER_BYTES);
     let core_bytes = core_memory(Phys::new(0).ok_or(Stopped::NoMemory)?)
         .words()
@@ -1085,6 +1168,22 @@ pub fn boot<P: Platform>(
         };
     }
     let more = more.get(..rest.len()).ok_or(Stopped::NoMemory)?;
+    // The headers of the device ranges come after those of the blocks.
+    let mut device_memory = [DeviceMemory {
+        header: headers,
+        base: headers,
+        bits: 0,
+    }; handed::MOST_RANGES];
+    for (n, (place, range)) in device_memory.iter_mut().zip(found.ranges()).enumerate() {
+        *place = DeviceMemory {
+            header: header(n.saturating_add(MOST_BLOCKS).saturating_add(8))?,
+            base: Phys::new(range.base).ok_or(Stopped::NoMemory)?,
+            bits: range.bits,
+        };
+    }
+    let device_memory = device_memory
+        .get(..found.ranges().len())
+        .ok_or(Stopped::NoMemory)?;
 
     // 9. The key.
     // The processor's entropy source itself where it has one, its
@@ -1197,15 +1296,14 @@ pub fn boot<P: Platform>(
         more,
         controls: Some([header(2)?, header(3)?]),
         sched_control: Some(header(4)?),
-        // Device memory is handed out when the IOMMU is up (step H5).
-        devices: &[],
+        devices: device_memory,
         cores: Some(core_memory(core_base)),
         kernel_half: Some(template),
         groups: group_base.map(|base| Groups {
             base,
             count: places,
         }),
-        owned,
+        owned: fenced,
     };
     let mut told = Told {
         memory: [Memory {
@@ -1225,16 +1323,88 @@ pub fn boot<P: Platform>(
         time_hz: time_hz.unwrap_or(0),
         lost,
         task,
+        // The ranges of device memory after the first take the slots
+        // downwards from the one before the SchedControl's.
         free_slots: (
             boot.memory_index_of(u32::try_from(more.len()).map_err(|_| Stopped::NoMemory)?),
-            boot.sched_control_index(),
+            boot.sched_control_index().saturating_sub(
+                u32::try_from(device_memory.len().saturating_sub(1))
+                    .map_err(|_| Stopped::NoMemory)?,
+            ),
         ),
         controls: [
             boot.sched_control_index(),
             boot.iommu_control_index(),
             boot.exec_grant_index(),
         ],
+        devices: [told::Device {
+            base: 0,
+            bits: 0,
+            slot: 0,
+            of: told::Identity::Platform,
+        }; handed::MOST_RANGES],
+        device_count: 0,
+        config: [told::Config {
+            base: 0,
+            bits: 12,
+            slot: 0,
+            segment: 0,
+            first: 0,
+        }; handed::MOST_RANGES],
+        config_count: 0,
+        functions: [told::Function {
+            segment: 0,
+            number: 0,
+            group: None,
+        }; handed::MOST_LISTED],
+        function_count: found.functions().len(),
     };
+    if told.free_slots.0 >= told.free_slots.1 {
+        say!("columen: STOP the root task's first table has no room for the devices' ranges");
+        return Err(Stopped::NoMemory);
+    }
+    for (to, from) in told.functions.iter_mut().zip(found.functions()) {
+        *to = *from;
+    }
+    for (n, range) in (0u32..).zip(found.ranges()) {
+        let slot = boot.device_index_of(n);
+        match range.of {
+            handed::Of::Registers {
+                segment,
+                number,
+                bar,
+            } => {
+                let [bus, low] = number.to_be_bytes();
+                if let Some(place) = told.devices.get_mut(told.device_count) {
+                    *place = told::Device {
+                        base: range.base,
+                        bits: range.bits,
+                        slot,
+                        of: told::Identity::Pci {
+                            segment,
+                            bus,
+                            device: low >> 3,
+                            function: low & 7,
+                            bar,
+                        },
+                    };
+                    told.device_count = told.device_count.saturating_add(1);
+                }
+            }
+            handed::Of::Config { segment, first } => {
+                if let Some(place) = told.config.get_mut(told.config_count) {
+                    *place = told::Config {
+                        base: range.base,
+                        bits: range.bits,
+                        slot,
+                        segment,
+                        first,
+                    };
+                    told.config_count = told.config_count.saturating_add(1);
+                }
+            }
+        }
+    }
     for (slot, (to, from)) in (BOOT_UNTYPED_INDEX..).zip(told.memory.iter_mut().zip(blocks)) {
         *to = Memory {
             base: from.base,

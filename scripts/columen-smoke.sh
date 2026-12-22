@@ -19,7 +19,7 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin columen-smoke 123
+gate_begin columen-smoke 126
 
 OVMF_DIR="${OVMF_DIR:-/usr/share/OVMF}"
 QEMU="${COLUMEN_QEMU:-qemu-system-x86_64}"
@@ -228,6 +228,7 @@ done
 # With no IOMMU there is no group of devices, and the program is told
 # so when it asks for the first one's.
 check "with no IOMMU no device is given out" 1 "$(has '^COLUMEN-TEST device-attach none-to-give  *[0-9a-f][0-9a-f]*$')"
+check "and there is no device for the program to drive" 1 "$(has '^COLUMEN-TEST device-dma none-to-drive$')"
 # A thread of the program's on a second core (a test image's own
 # trap; there is no scheduler): the core takes it and runs it, the
 # program stops it from the first core and the second idles, never
@@ -275,7 +276,13 @@ check "the firmware's tables were in memory and no window was opened" 0 "$(has "
 # blocked, has its first wait answered, finds every function behind
 # it, and goes on as before. A machine that has one gets it started
 # whatever the build waives.
-EXTRA="-device amd-iommu" boot "$LOADER" "$LOG.iommu"
+# QEMU's unit translates nothing for its own devices unless it is told
+# it cannot pass them through (`pt=off`; from QEMU 10.1 the word is
+# `dma-remap=on`): without it a device's transfers go to the address
+# they name, as if no unit were there (quirk Q-33). `edu` is QEMU's
+# device for teaching, which copies to and from memory when told.
+IOMMU="${COLUMEN_SMOKE_IOMMU:--device amd-iommu,pt=off}"
+EXTRA="$IOMMU -device edu" boot "$LOADER" "$LOG.iommu"
 check "with an IOMMU: the run ended through the exit port, booted" 33 "$code"
 check "the loader took bus mastering from the functions it found" 1 \
     "$(has '^columen-boot: bus mastering taken from [0-9][0-9]* of [1-9][0-9]* functions$')"
@@ -294,6 +301,16 @@ check "the kernel did not say it runs without an IOMMU, and nothing stopped" 0 "
 # (hardware layer design H5-7).
 check "a group of devices is put behind a domain and taken away, and the IOMMU answers each time" 1 \
     "$(has '^COLUMEN-TEST device-attach ok$')"
+# A device does transfers through its driver's domain and nowhere
+# else (H5-8, H5-11): the program finds the device in configuration
+# space, maps its registers, puts its group behind a domain holding
+# one page, and the device copies from the page and back. With the
+# page out of the domain, or the group away from it, a copy writes
+# nothing.
+check "the kernel handed out the devices' registers and configuration space" 1 \
+    "$(has '^columen: for the root task: [1-9][0-9]* ranges of device memory, 0 left out, [0-9]* registers passed over$')"
+check "a device copies to and from the one page its domain holds, and not when the page or the device is taken out" 1 \
+    "$(has '^COLUMEN-TEST device-dma ok$')"
 check "the first program ran as before" 1 "$( [ "$(has '^COLUMEN-TEST .* ok$')" -ge 24 ] && has '^columen: idle' || echo 0)"
 
 WINDOW="$(sh "$ROOT/scripts/columen-image.sh" --smoke-window)" || gate_abort "the images did not build"

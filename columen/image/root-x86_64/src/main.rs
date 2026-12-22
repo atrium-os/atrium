@@ -147,7 +147,7 @@ fn stop() -> ! {
 mod test {
     use super::{object, Kernel};
     use columen_abi::arguments::NO_SLOT;
-    use columen_abi::boot::{Info, Memory, Processor, What};
+    use columen_abi::boot::{Config, Device, Function, Identity, Info, Memory, Processor, What};
     use columen_abi::test_image::{EXPECT, NO_SUCH_TRAP, OUTSIDE, RUN_ON, SAY, SAY_BYTES};
     use columen_abi::{Access, Error, Method, ObjectType, SlotAddr, Trap};
     use core::arch::asm;
@@ -401,6 +401,308 @@ mod test {
         // kernel map to write, from a frame nothing else names, and
         // no reference of the program's is to it.
         unsafe { word.write_volatile(value) }
+    }
+
+    /// Four bytes of a device's configuration space, read as the
+    /// one access it has to be (quirk Q-32: this width, this
+    /// register).
+    fn read32(at: u64) -> u32 {
+        let value: u32;
+        // SAFETY: the address is in a page of configuration space
+        // this program has just had the kernel map, and reading a
+        // register there changes nothing of the program's.
+        unsafe {
+            asm!("mov eax, dword ptr [{at}]", at = in(reg) at, out("eax") value,
+                options(nostack, readonly, preserves_flags));
+        }
+        value
+    }
+
+    /// Two bytes of a device's configuration space, written likewise.
+    fn write16(at: u64, value: u16) {
+        // SAFETY: the address is in a page of configuration space
+        // this program has just had the kernel map to write, and no
+        // memory of the program's is there.
+        unsafe {
+            asm!("mov word ptr [{at}], ax", at = in(reg) at, in("ax") value,
+                options(nostack, preserves_flags));
+        }
+    }
+
+    /// QEMU's `edu` device: its vendor and device, the address of its
+    /// own buffer as its transfers name it, and its registers.
+    const EDU: u32 = 0x11e8_1234;
+    const EDU_BUFFER: u64 = 0x4_0000;
+    const EDU_FROM: u64 = 0x80;
+    const EDU_TO: u64 = 0x88;
+    const EDU_COUNT: u64 = 0x90;
+    const EDU_COMMAND: u64 = 0x98;
+    /// Where the device reaches the program's page: an address of
+    /// the domain's, below the 28 bits the device keeps of one.
+    const REACHED_AT: u64 = 0x0100_0000;
+    /// How often the command register is read for a transfer to end.
+    /// The device takes a tenth of a second of the machine's time.
+    const EDU_LOOKS: u32 = 1 << 28;
+
+    /// What the transfer test has to work with.
+    struct Driver {
+        kernel: Kernel,
+        root: u32,
+        space: u32,
+        block: u32,
+        control: u32,
+        /// The next slot with nothing in it, and the end of them.
+        next: u32,
+        end: u32,
+        /// Three pages of the program's addresses with nothing at
+        /// them: for configuration space, the registers, the buffer.
+        pages: u64,
+    }
+
+    impl Driver {
+        fn slot(&mut self) -> Result<u32, (u64, u64)> {
+            let slot = self.next;
+            if slot >= self.end {
+                return Err((0xff, 0));
+            }
+            self.next = slot.wrapping_add(1);
+            Ok(slot)
+        }
+
+        /// One call; its step and status if it was refused.
+        fn did(
+            &self,
+            step: u64,
+            slot: u32,
+            method: Method,
+            words: &[u64],
+        ) -> Result<(), (u64, u64)> {
+            match self.kernel.call(slot, method, words) {
+                0 => Ok(()),
+                status => Err((step, status)),
+            }
+        }
+
+        /// An object of `kind` from the untyped object at `from`.
+        fn make(
+            &mut self,
+            step: u64,
+            from: u32,
+            kind: ObjectType,
+            bits: u64,
+        ) -> Result<u32, (u64, u64)> {
+            let to = self.slot()?;
+            self.did(
+                step,
+                from,
+                Method::UntypedRetype,
+                &[u64::from(kind.raw()), bits, SlotAddr::root(to).raw()],
+            )?;
+            Ok(to)
+        }
+
+        /// One transfer of eight bytes by the device, and whether it
+        /// said it was done.
+        fn transfer(&self, registers: u64, from: u64, to: u64, to_memory: bool) -> bool {
+            write(registers.wrapping_add(EDU_FROM), from);
+            write(registers.wrapping_add(EDU_TO), to);
+            write(registers.wrapping_add(EDU_COUNT), 8);
+            write(
+                registers.wrapping_add(EDU_COMMAND),
+                1 | u64::from(to_memory) << 1,
+            );
+            (0..EDU_LOOKS).any(|_| read(registers.wrapping_add(EDU_COMMAND)) & 1 == 0)
+        }
+
+        /// A device does what its driver's domain lets it and
+        /// nothing else (hardware layer design H5-11). The program
+        /// finds the device in configuration space, lets it start
+        /// transfers, puts its group behind a domain with one page
+        /// of the program's in it, and has the device copy from the
+        /// page and back to it: that works. The page is taken out of
+        /// the domain, and when that call is back a copy to it
+        /// writes nothing; put in again, a copy arrives; the group
+        /// taken away from the domain, none does.
+        ///
+        /// `Ok(false)` if there is no such device to drive.
+        fn run(&mut self, info: &Info<'_>) -> Result<bool, (u64, u64)> {
+            let at = |slot: u32| SlotAddr::root(slot).raw();
+            let write_access = u64::from(Access::Write.raw());
+            let (config_at, registers, buffer) = (
+                self.pages,
+                self.pages.wrapping_add(0x1000),
+                self.pages.wrapping_add(0x2000),
+            );
+            // The functions come in the order of their numbers, and
+            // so do the pieces of configuration space: pages are
+            // taken from a piece's front until the function's own.
+            let mut piece: Option<(Config, u64)> = None;
+            let mut found = None;
+            for function in info.entries::<Function>() {
+                let Some(group) = function.group else {
+                    continue;
+                };
+                let holds = |c: &Config| {
+                    let pages = 1u64 << (u32::from(c.bits).saturating_sub(12));
+                    c.segment == function.segment
+                        && c.first <= function.number
+                        && u64::from(function.number) < u64::from(c.first) + pages
+                };
+                let (inside, mut taken) = match piece {
+                    Some((c, taken)) if holds(&c) => (c, taken),
+                    _ => match info.entries::<Config>().find(holds) {
+                        Some(c) => (c, 0),
+                        None => continue,
+                    },
+                };
+                let target = u64::from(function.number.wrapping_sub(inside.first));
+                while taken < target {
+                    let aligned = if taken == 0 {
+                        9
+                    } else {
+                        taken.trailing_zeros()
+                    };
+                    let fits = 63u32.saturating_sub((target - taken).leading_zeros());
+                    let bits = aligned.min(fits).min(9);
+                    self.make(1, inside.slot, ObjectType::Frame, u64::from(bits) + 12)?;
+                    taken += 1 << bits;
+                }
+                let page = self.make(2, inside.slot, ObjectType::Frame, 12)?;
+                piece = Some((inside, taken + 1));
+                self.did(
+                    3,
+                    page,
+                    Method::FrameMap,
+                    &[at(self.space), config_at | write_access, NO_SLOT],
+                )?;
+                if read32(config_at) == EDU {
+                    found = Some((function, group));
+                    break;
+                }
+                self.did(4, page, Method::FrameUnmap, &[])?;
+            }
+            let Some((function, group)) = found else {
+                return Ok(false);
+            };
+            let [bus, low] = function.number.to_be_bytes();
+            let first = Identity::Pci {
+                segment: function.segment,
+                bus,
+                device: low >> 3,
+                function: low & 7,
+                bar: 0,
+            };
+            let Some(range) = info.entries::<Device>().find(|d| d.of == first) else {
+                return Err((5, 0));
+            };
+            let page = self.make(6, range.slot, ObjectType::Frame, 12)?;
+            self.did(
+                7,
+                page,
+                Method::FrameMap,
+                &[at(self.space), registers | write_access, NO_SLOT],
+            )?;
+            // The registers are the device's: it says what it is.
+            let says = read32(registers);
+            if says >> 24 != 1 || says & 0xff != 0xed {
+                return Err((34, u64::from(says)));
+            }
+            // The device answers at its registers and may start
+            // transfers: the loader took the second from it.
+            let command = config_at.wrapping_add(4);
+            let was = read32(command).to_le_bytes();
+            write16(command, u16::from_le_bytes([was[0] | 0b110, was[1]]));
+
+            let device = self.slot()?;
+            let domain = self.slot()?;
+            self.did(
+                8,
+                self.control,
+                Method::IommuControlIssueDevice,
+                &[u64::from(group), at(device)],
+            )?;
+            self.did(
+                9,
+                self.control,
+                Method::IommuControlMakeDomain,
+                &[at(self.block), at(domain)],
+            )?;
+            for level in 1..=4u64 {
+                let table = self.make(10, self.block, ObjectType::PageTable, 0)?;
+                // A table is named by the first address it is for.
+                let span = 1u64 << (57 - 9 * level);
+                let place = REACHED_AT & !(span - 1);
+                self.did(
+                    10 + level,
+                    domain,
+                    Method::DmaDomainMapTable,
+                    &[at(table), place, level],
+                )?;
+            }
+            // One page, mapped for the program and, through a copy
+            // of its capability, for the device.
+            let own = self.make(15, self.block, ObjectType::Frame, 12)?;
+            self.did(
+                16,
+                own,
+                Method::FrameMap,
+                &[at(self.space), buffer | write_access, NO_SLOT],
+            )?;
+            let theirs = self.slot()?;
+            self.did(
+                17,
+                self.root,
+                Method::CNodeCopy,
+                &[at(own), u64::from(theirs), 3],
+            )?;
+            let reach = [at(domain), REACHED_AT | write_access, NO_SLOT];
+            self.did(18, theirs, Method::FrameMap, &reach)?;
+            self.did(19, domain, Method::DmaDomainAttach, &[at(device)])?;
+
+            // From the page to the device, and back.
+            const SENT: u64 = 0x0dd5_eed5_c01d_cafe;
+            write(buffer, SENT);
+            if !self.transfer(registers, REACHED_AT, EDU_BUFFER, false) {
+                return Err((20, 0));
+            }
+            write(buffer, 0);
+            let back = |d: &Driver, step: u64, before: u64| {
+                write(buffer, before);
+                if d.transfer(registers, EDU_BUFFER, REACHED_AT, true) {
+                    Ok(read(buffer))
+                } else {
+                    Err((step, 0))
+                }
+            };
+            let arrived = back(self, 21, 0)?;
+            if arrived != SENT {
+                return Err((22, arrived));
+            }
+            // Out of the domain: when the call is back, nothing the
+            // device sends arrives.
+            self.did(23, theirs, Method::FrameUnmap, &[])?;
+            let kept = back(self, 24, 0x1111)?;
+            if kept != 0x1111 {
+                return Err((25, kept));
+            }
+            // In again: it arrives, so the device still sends.
+            self.did(26, theirs, Method::FrameMap, &reach)?;
+            let arrived = back(self, 27, 0x2222)?;
+            if arrived != SENT {
+                return Err((28, arrived));
+            }
+            // The group away from the domain: nothing arrives.
+            self.did(29, domain, Method::DmaDomainDetach, &[at(device)])?;
+            let kept = back(self, 30, 0x3333)?;
+            if kept != 0x3333 {
+                return Err((31, kept));
+            }
+            // As it was: the device may start nothing.
+            write16(command, u16::from_le_bytes([was[0] & !0b100, was[1]]));
+            self.did(32, self.root, Method::CNodeDelete, &[u64::from(domain)])?;
+            self.did(33, self.root, Method::CNodeDelete, &[u64::from(device)])?;
+            Ok(true)
+        }
     }
 
     /// Make every entry and say how each went.
@@ -787,6 +1089,23 @@ mod test {
                 .text("device-attach none-to-give ")
                 .hex(issued)
                 .say(kernel);
+        }
+
+        // A device driven through a domain.
+        let mut driver = Driver {
+            kernel,
+            root,
+            space,
+            block,
+            control,
+            next: free.wrapping_add(3),
+            end: info.header().free_end,
+            pages: fresh.wrapping_add(0x1000),
+        };
+        match driver.run(info) {
+            Ok(true) => result(kernel, "device-dma", true, [0, 0, 0]),
+            Ok(false) => Line::new().text("device-dma none-to-drive").say(kernel),
+            Err((step, status)) => result(kernel, "device-dma", false, [step, status, 0]),
         }
 
         Line::new().text("last-call ok").say(kernel);

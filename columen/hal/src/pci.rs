@@ -235,6 +235,65 @@ impl Bars {
     }
 }
 
+/// Cut the pages from `base` on, `bytes` of them, into pieces that are
+/// each a power of two in size and begin at a multiple of it, the
+/// largest first that fits, leaving out the pages at the addresses in
+/// `without`. `piece` gets each one's address and size, lowest first.
+/// This is how a segment's configuration space becomes objects with
+/// the pages of the kernel's own functions in none of them.
+///
+/// Nothing is cut of a range that is not whole pages or runs past
+/// the end of all addresses.
+pub fn pieces(
+    base: u64,
+    bytes: u64,
+    without: &[u64],
+    most_bits: u8,
+    mut piece: impl FnMut(u64, u8),
+) {
+    let page = 1u64 << LEAST_BITS;
+    let Some(end) = base.checked_add(bytes) else {
+        return;
+    };
+    if !base.is_multiple_of(page) || !bytes.is_multiple_of(page) {
+        return;
+    }
+    let clear = |from: u64, to: u64| !without.iter().any(|w| (from..to).contains(w));
+    let mut at = base;
+    while at < end {
+        let Some(next) = at.checked_add(page) else {
+            return;
+        };
+        if !clear(at, next) {
+            at = next;
+            continue;
+        }
+        let mut bits = LEAST_BITS;
+        while bits < most_bits {
+            let Some(wider) = bits.checked_add(1) else {
+                break;
+            };
+            let fits = 1u64
+                .checked_shl(u32::from(wider))
+                .filter(|size| at.is_multiple_of(*size))
+                .and_then(|size| at.checked_add(size))
+                .is_some_and(|to| to <= end && clear(at, to));
+            if !fits {
+                break;
+            }
+            bits = wider;
+        }
+        piece(at, bits);
+        let Some(next) = 1u64
+            .checked_shl(u32::from(bits))
+            .and_then(|size| at.checked_add(size))
+        else {
+            return;
+        };
+        at = next;
+    }
+}
+
 /// Where the registers of a function lie in memory, and how large
 /// each range is. The size is read as the specification has it:
 /// all ones are written to the register and what comes back has zeros
@@ -853,6 +912,75 @@ mod tests {
         let mut seen = Vec::new();
         each(space, &one_space(BASE, 0, 3), |_, f| seen.push(f));
         seen
+    }
+
+    #[test]
+    fn configuration_space_is_cut_around_the_pages_that_are_left_out() {
+        let cut = |base: u64, bytes: u64, without: &[u64], most: u8| {
+            let mut got = Vec::new();
+            pieces(base, bytes, without, most, |at, bits| got.push((at, bits)));
+            got
+        };
+        // One bus, the third function's page left out.
+        let base = 0xb000_0000u64;
+        let got = cut(base, 1 << 20, &[base + 0x2000], 40);
+        assert_eq!(
+            got,
+            [
+                (base, 13),
+                (base + 0x3000, 12),
+                (base + 0x4000, 14),
+                (base + 0x8000, 15),
+                (base + 0x1_0000, 16),
+                (base + 0x2_0000, 17),
+                (base + 0x4_0000, 18),
+                (base + 0x8_0000, 19),
+            ]
+        );
+        // Every piece is a power of two at a multiple of itself, none
+        // holds a page left out, none overlaps, and together they
+        // are everything else.
+        for (base, bytes, without, most) in [
+            (0x1000u64, 0x7000u64, &[0x3000u64, 0x4000][..], 40u8),
+            (0xe000_0000, 256 << 20, &[0xe000_2000, 0xe00d_0000][..], 40),
+            (0xe000_0000, 256 << 20, &[][..], 21),
+            (0x3000, 0x1000, &[0x3000][..], 40),
+            (0x3000, 0x2000, &[0x9000][..], 12),
+        ] {
+            let got = cut(base, bytes, without, most);
+            let mut at = base;
+            let mut pages = 0;
+            for (piece, bits) in got {
+                let size = 1u64 << bits;
+                assert!((12..=most).contains(&bits));
+                assert_eq!(piece % size, 0);
+                assert!(piece >= at, "{piece:#x} after {at:#x}");
+                // What lies between two pieces is left out, every page.
+                for skipped in (at..piece).step_by(4096) {
+                    assert!(without.contains(&skipped), "{skipped:#x}");
+                }
+                assert!(!without.iter().any(|w| (piece..piece + size).contains(w)));
+                at = piece + size;
+                pages += size / 4096;
+            }
+            for skipped in (at..base + bytes).step_by(4096) {
+                assert!(without.contains(&skipped), "{skipped:#x}");
+            }
+            assert!(at <= base + bytes);
+            let left = without
+                .iter()
+                .filter(|w| (base..base + bytes).contains(w))
+                .count() as u64;
+            assert_eq!(pages + left, bytes / 4096);
+        }
+        // The largest piece is as large as it may be and no larger.
+        assert!(cut(0xe000_0000, 256 << 20, &[], 21)
+            .iter()
+            .all(|p| p.1 == 21));
+        // Not whole pages, or past the end of all addresses: nothing.
+        assert_eq!(cut(0x1800, 0x1000, &[], 40), []);
+        assert_eq!(cut(0x1000, 0x1800, &[], 40), []);
+        assert_eq!(cut(u64::MAX - 0xfff, 0x2000, &[], 40), []);
     }
 
     #[test]

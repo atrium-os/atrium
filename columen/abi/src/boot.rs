@@ -60,6 +60,8 @@ numbered! {
         /// Memory the firmware keeps, which exists and is not handed
         /// out ([`Firmware`]).
         Firmware = 7, "firmware";
+        /// The PCI functions and their groups ([`Function`]).
+        Function = 8, "functions";
     }
 }
 
@@ -286,44 +288,94 @@ impl Entry for Device {
     }
 }
 
-/// A range of PCI configuration space.
+/// A piece of PCI configuration space: an untyped object only frames
+/// are made from, like [`Device`]. A page of 4 KiB for each function,
+/// in the order of their numbers; the pages of the functions the
+/// kernel keeps to itself are in no piece, which is why a segment's
+/// space comes in several.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Config {
-    /// Where the configuration space of bus 0 of the segment would
-    /// begin.
+    /// Where the piece begins.
     pub base: u64,
-    /// The segment group.
-    pub segment: u16,
-    /// The first bus the range has.
-    pub first_bus: u8,
-    /// The last.
-    pub last_bus: u8,
+    /// Its size as a power of two, 12 at least.
+    pub bits: u8,
     /// The slot of its capability in the root task's CNode.
     pub slot: u32,
+    /// The segment group.
+    pub segment: u16,
+    /// The function its first page is of: bus, device and function in
+    /// one number.
+    pub first: u16,
 }
 
 impl Entry for Config {
     const TABLE: Table = Table::Config;
-    const WORDS: u16 = 2;
+    const WORDS: u16 = 3;
     fn put(&self) -> [u64; 3] {
         [
             self.base,
-            u64::from(self.segment)
-                | u64::from(self.first_bus) << 16
-                | u64::from(self.last_bus) << 24
-                | u64::from(self.slot) << 32,
+            u64::from(self.bits) | u64::from(self.slot) << 32,
+            u64::from(self.segment) | u64::from(self.first) << 16,
+        ]
+    }
+    fn get([base, w, of]: [u64; 3]) -> Option<Self> {
+        let c = Config {
+            base,
+            bits: low8(w, 0),
+            slot: low32(w, 32),
+            segment: low16(of, 0),
+            first: low16(of, 16),
+        };
+        // The piece is pages, begins at a multiple of its size, and
+        // ends within the segment's 65536 functions.
+        let pages = 1u64.checked_shl(u32::from(c.bits).checked_sub(12)?)?;
+        let fits = u64::from(c.first).checked_add(pages)? <= 1 << 16;
+        (fits && base.trailing_zeros() >= u32::from(c.bits) && of >> 32 == 0).then_some(c)
+    }
+}
+
+/// A PCI function the kernel found, and the group it is in: what
+/// [`crate::Method::IommuControlIssueDevice`] is asked for by number.
+/// The functions of a group cannot be told apart by the IOMMU, so a
+/// domain is put before all of them or none.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Function {
+    /// The segment group.
+    pub segment: u16,
+    /// Bus, device and function in one number.
+    pub number: u16,
+    /// Its group; `None` for a function the kernel keeps to itself
+    /// (an IOMMU's own), which is in none and has no page in
+    /// [`Config`].
+    pub group: Option<u16>,
+}
+
+/// The bit of a function's word that says it has a group.
+const HAS_GROUP: u64 = 1 << 48;
+
+impl Entry for Function {
+    const TABLE: Table = Table::Function;
+    const WORDS: u16 = 1;
+    fn put(&self) -> [u64; 3] {
+        let group = self
+            .group
+            .map_or(0, |group| HAS_GROUP | u64::from(group) << 32);
+        [
+            u64::from(self.segment) | u64::from(self.number) << 16 | group,
+            0,
             0,
         ]
     }
-    fn get([base, w, _]: [u64; 3]) -> Option<Self> {
-        let c = Config {
-            base,
+    fn get([w, ..]: [u64; 3]) -> Option<Self> {
+        let grouped = w & HAS_GROUP != 0;
+        if w >> 49 != 0 || (!grouped && low16(w, 32) != 0) {
+            return None;
+        }
+        Some(Function {
             segment: low16(w, 0),
-            first_bus: low8(w, 16),
-            last_bus: low8(w, 24),
-            slot: low32(w, 32),
-        };
-        (c.first_bus <= c.last_bus).then_some(c)
+            number: low16(w, 16),
+            group: grouped.then_some(low16(w, 32)),
+        })
     }
 }
 
@@ -530,10 +582,12 @@ pub struct Contents<'a> {
     pub objects: &'a [Object],
     /// What the firmware keeps.
     pub firmware: &'a [Firmware],
+    /// The PCI functions.
+    pub functions: &'a [Function],
 }
 
 /// How many tables [`Contents`] writes.
-const TABLES: u16 = 7;
+const TABLES: u16 = 8;
 
 fn table_words<E: Entry>(entries: &[E]) -> Option<u64> {
     u64::try_from(entries.len())
@@ -555,6 +609,7 @@ impl Contents<'_> {
             table_words(self.taken),
             table_words(self.objects),
             table_words(self.firmware),
+            table_words(self.functions),
         ]
         .into_iter()
         .try_fold(fixed, |sum, n| sum.checked_add(n?))?;
@@ -594,6 +649,7 @@ impl Contents<'_> {
             line(self.taken)?,
             line(self.objects)?,
             line(self.firmware)?,
+            line(self.functions)?,
         ];
         let mut next = first;
         let mut entry = u64::from(HEADER_WORDS);
@@ -611,6 +667,7 @@ impl Contents<'_> {
         next = entries(self.taken, next, &mut put)?;
         next = entries(self.objects, next, &mut put)?;
         next = entries(self.firmware, next, &mut put)?;
+        next = entries(self.functions, next, &mut put)?;
         (next == total).then_some(total)
     }
 }

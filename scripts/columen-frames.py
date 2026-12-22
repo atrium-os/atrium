@@ -44,7 +44,8 @@ import sys
 # everything they call.
 BOOT_ONLY = {
     r"^_start$": 40960,
-    r"^columen_kernel::boot::<": 65536,
+    # With what the root task is told of the devices (three lists).
+    r"^columen_kernel::boot::<": 98304,
     r"^<columen_hal::memory::Free>::(from_regions|between|mapped|reserved)::<": 8192,
     # The first cell's builder, which `_start` calls before it leaves the
     # loader's stack.
@@ -56,6 +57,9 @@ BOOT_ONLY = {
     # them: a compiler may put the list in this frame instead (one
     # did), and it is on the boot core's stack once, like the list.
     r"^columen_kernel::iommu::keep::<": 8192,
+    # What the root task is handed of the devices, found once on the
+    # boot core: the same list of groups, and the ranges.
+    r"^columen_kernel::handed::find::<": 16384,
 }
 LOADER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "columen", "image", "boot-x86_64", "src", "main.rs")
 
