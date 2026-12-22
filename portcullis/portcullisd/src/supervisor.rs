@@ -2126,6 +2126,7 @@ mod tests {
             network: ManifestNetwork::Disable,
             allow_mlock: false,
             allow_tessera_keys: false,
+            allow_tessera_backup: false,
             exec: Some(ManifestExec {
                 path: "/usr/local/bin/atrium-jaild".into(),
                 argv: vec!["atrium-jaild".into()],
@@ -2372,6 +2373,7 @@ mod reload_tests {
             network: ManifestNetwork::Disable,
             allow_mlock: false,
             allow_tessera_keys: false,
+            allow_tessera_backup: false,
             exec: Some(ManifestExec {
                 path: format!("/usr/local/bin/{name}"),
                 argv: vec![name.into()],

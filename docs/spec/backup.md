@@ -1050,5 +1050,49 @@ crate's tests build on Linux:
   only). The media service gains `Host::watches`: horreumd's uid may LIST
   and SUBSCRIBE and nothing else (a test checks that it can't eject,
   adopt or forget).
-- Still to build in B2c: the horreumd binary (socket, jail, devfs rule,
-  the worker), the `backup` command and `scripts/horreum-vm-check.sh`.
+- Still to build in B2c: the `backup` command and
+  `scripts/horreum-vm-check.sh`.
+
+### 13.12 As built: B2c, part 2, horreumd (2026-12-22)
+
+- **The jail.** `horreum/etc/services.d/48-atrium-horreumd.toml`: _horreum
+  (65064), no network, devfs ruleset 37 `atrium_backup` (basics plus
+  `tessera_backup`, 0600 to 65064, pinned to the horreumd jail), and the new
+  jail grant `allow.tessera_backup`. jaild gains `allow_tessera_backup`
+  (request, spec, validator) and the policy's `[tessera_backup]`
+  allowlist, which names only `atrium-horreumd`. A build jail may have
+  neither grant, and no service class without devices may have it. The
+  jail sees its socket dir, portcullisd's, removable-media's and
+  Sigillum's sockets, the launch registry, `/etc/atrium/policy.toml` and
+  the installed apps, all read-only. It never sees a backup disk's files
+  or a persona's files, and a test checks that.
+- **The daemon** (`horreum/src/bin/horreumd.rs`, glue in
+  `horreum::daemon`). Three threads:
+  - *Disks.* dispensatord's SUBSCRIBE stream; at each event LIST again, and
+    the backup disks with a uuid become the service's disks.
+  - *Worker.* Every minute it asks portcullisd `BackupSources`. A persona
+    that goes from locked to open is its unlock. No one logged in means no
+    sources and no answers. Then it runs the due copies (`begin`, then
+    `execute` on its own device session with the state unlocked, then
+    `finish`), and sleeps until the next copy, the next minute, or a kick
+    (NOW, a disk change).
+  - *Connections.* One thread each, 16 at once and 4 per uid; past that
+    the connection is closed unanswered. 10 s to send the request, which
+    is one frame of at most 4 KiB with at most one descriptor. The caller
+    is told from the peer uid (§13.11). The fields are checked by
+    `wire::allowed`, and only RESTORE may carry a descriptor.
+- **Delete and restore.** horreumd looks up the version on the disk (no
+  sheet for a version that isn't there). Then it asks Sigillum
+  `VERIFY_USER` for the seat's person, with `Purpose::Backup` naming the
+  persona, the folder's name and the version's local time ("22 Dec 2026,
+  14:05"), at `BiometricSecure` or stronger. Only then does it RETIRE or
+  RESTORE. A restore hands the kernel the new folder's descriptor on the
+  first call and polls; copies are polled once a second, for at most a day.
+- Without the node (no FEATURE_BACKUP) STATUS and NOW still answer, and
+  every kernel call says the backup device is unavailable.
+- 35 horreum tests (8 for the glue; 8 planted faults all caught). jaild's
+  validator test and the shipped-manifest test are type-checked for
+  FreeBSD only: jaild's tests don't build on Linux.
+- Curia's, Scrinium's and the consoles' jails don't mount
+  `/atrium/sockets/horreum` yet. That comes with B3 and the `backup`
+  command.

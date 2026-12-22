@@ -290,6 +290,11 @@ impl Service {
         self.sources.iter().find(|s| s.persona == *p)
     }
 
+    /// What the person calls one of a persona's folders.
+    pub fn folder_name(&self, p: &Persona, folder: Folder) -> Option<String> {
+        self.source(p)?.folders.iter().find(|f| f.domain == folder).map(|f| f.name.clone())
+    }
+
     /// One persona's copy to one disk: [`Service::begin`], [`execute`]
     /// and [`Service::finish`] in turn. The daemon runs `execute` with the
     /// state unlocked, since a copy can take minutes.

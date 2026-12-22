@@ -172,6 +172,16 @@ add path 'tesserakeys' mode 0600 user 65020
 add path 'tpm0' unhide
 add path 'tpm0' mode 0600 user 65020
 
+# Backups (horreumd, backup.md §13.11): the basics plus the backup node,
+# which horreumd alone opens. The host's stays root:wheel 0600, and the
+# kernel refuses a jail without allow.tessera_backup.
+[atrium_backup=37]
+add include $devfsrules_hide_all
+add include $devfsrules_unhide_basic
+add path 'tessera_backup' unhide
+# user 65064 = _horreum
+add path 'tessera_backup' mode 0600 user 65064
+
 # The package catalog's drivers (opifex.md §8.2): the basics and nothing
 # else; each driver jail is shown its own device through devfs_grant.
 [atrium_driver=33]

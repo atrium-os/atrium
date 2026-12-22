@@ -254,6 +254,7 @@ pub fn to_create_request(jc: &JailConfig, parts: RequestParts) -> Result<CreateJ
         hostuuid,
         allow_mlock: false,
         allow_tessera_keys: false,
+        allow_tessera_backup: false,
         allow_vmm: false,
         syscall_profile: parts.syscall_profile,
         devfs_grant: None,

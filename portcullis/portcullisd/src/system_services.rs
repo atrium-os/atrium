@@ -104,6 +104,11 @@ pub struct ServiceManifest {
     /// volume keys into the kernel.
     #[serde(default)]
     pub allow_tessera_keys: bool,
+    /// `allow.tessera_backup` for the jail (jaild allowlists it per jail
+    /// name in `policy.tessera_backup.allow_jails`). horreumd sets it to
+    /// open /dev/tessera_backup (backup.md §13.11).
+    #[serde(default)]
+    pub allow_tessera_backup: bool,
 
     pub exec: Option<ManifestExec>,
     /// Listening sockets the supervisor binds BEFORE starting anything and
@@ -636,6 +641,7 @@ impl ServiceManifest {
             hostuuid: None,
             allow_mlock: self.allow_mlock,
             allow_tessera_keys: self.allow_tessera_keys,
+            allow_tessera_backup: self.allow_tessera_backup,
             allow_vmm: false,
             syscall_profile: None,
             devfs_grant: None,
@@ -1027,6 +1033,7 @@ mod tests {
             network: ManifestNetwork::Disable,
             allow_mlock: false,
             allow_tessera_keys: false,
+            allow_tessera_backup: false,
             exec: None,
             sockets: vec![],
             after: vec![],

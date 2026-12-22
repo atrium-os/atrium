@@ -47,6 +47,7 @@ pub fn validate_create(
     validate_tag(req, policy)?;
     validate_mlock(req, policy)?;
     validate_tessera_keys(req, policy)?;
+    validate_tessera_backup(req, policy)?;
     validate_vmm(req, policy)?;
     for m in &req.mounts {
         if is_owned_mount(m, policy) {
@@ -206,6 +207,7 @@ fn without_devices_or_children(req: &CreateJailRequest) -> bool {
         && req.devfs_grants.is_empty()
         && req.children_max == 0
         && !req.allow_tessera_keys
+        && !req.allow_tessera_backup
         && !req.allow_vmm
 }
 
@@ -245,6 +247,7 @@ pub fn is_share_server(req: &CreateJailRequest, policy: &Policy) -> bool {
         && req.devfs_grants.is_empty()
         && req.children_max == 0
         && !req.allow_tessera_keys
+        && !req.allow_tessera_backup
         && !req.allow_vmm
 }
 
@@ -290,6 +293,7 @@ pub fn is_stick_server(req: &CreateJailRequest, policy: &Policy) -> bool {
         && req.children_max == 0
         && !req.allow_mlock
         && !req.allow_tessera_keys
+        && !req.allow_tessera_backup
         && !req.allow_vmm
         && std::path::Path::new(&req.path) == std::path::Path::new(dir).join(&req.name)
 }
@@ -455,7 +459,8 @@ pub fn validate_build_jail(
         devfs_ruleset: req.devfs_ruleset,
         network_isolated: matches!(req.network, NetworkConfig::Isolated),
         allow_mlock: req.allow_mlock,
-        allow_tessera_keys: req.allow_tessera_keys,
+        // A build jail may have neither: one refusal covers both.
+        allow_tessera_keys: req.allow_tessera_keys || req.allow_tessera_backup,
         allow_vmm: req.allow_vmm,
         has_fuse: req.fuse.is_some(),
         has_devfs_grants: req.devfs_grant.is_some() || !req.devfs_grants.is_empty(),
@@ -553,6 +558,18 @@ fn validate_tessera_keys(req: &CreateJailRequest, policy: &Policy) -> Result<(),
     Err(JaildError::PolicyViolation {
         rule:   "tessera_keys.not_allowed",
         detail: format!("jail {:?} not in policy.tessera_keys.allow_jails", req.name),
+    })
+}
+
+/// `allow.tessera_backup` reaches every persona's backup versions on every
+/// attached backup disk, so it is allowlisted per jail: horreumd alone.
+fn validate_tessera_backup(req: &CreateJailRequest, policy: &Policy) -> Result<(), JaildError> {
+    if !req.allow_tessera_backup || policy.tessera_backup.allow_jails.iter().any(|n| n == &req.name) {
+        return Ok(());
+    }
+    Err(JaildError::PolicyViolation {
+        rule:   "tessera_backup.not_allowed",
+        detail: format!("jail {:?} not in policy.tessera_backup.allow_jails", req.name),
     })
 }
 
@@ -1609,6 +1626,7 @@ mod tests {
             hostuuid: None,
             allow_mlock: false,
             allow_tessera_keys: false,
+            allow_tessera_backup: false,
             allow_vmm: false,
             syscall_profile: None,
             devfs_grant: None,
@@ -1667,6 +1685,7 @@ mod tests {
             hostuuid: None,
             allow_mlock: false,
             allow_tessera_keys: false,
+            allow_tessera_backup: false,
             allow_vmm: false,
             syscall_profile: None,
             devfs_grant: None,
@@ -2286,6 +2305,7 @@ mod tests {
             hostuuid: None,
             allow_mlock: false,
             allow_tessera_keys: false,
+            allow_tessera_backup: false,
             allow_vmm: false,
             syscall_profile: None,
             devfs_grant: None,
@@ -2316,6 +2336,7 @@ mod tests {
             hostuuid: None,
             allow_mlock: false,
             allow_tessera_keys: false,
+            allow_tessera_backup: false,
             allow_vmm: false,
             syscall_profile: None,
             devfs_grant: None,
@@ -2654,6 +2675,23 @@ mod tests {
         req.allow_tessera_keys = false;
         p.tessera_keys.allow_jails.clear();
         assert!(validate_tessera_keys(&req, &p).is_ok());
+    }
+
+    #[test]
+    fn tessera_backup_is_horreumds_alone() {
+        let mut p = load_sample_policy();
+        assert_eq!(p.tessera_backup.allow_jails, vec!["atrium-horreumd".to_string()]);
+        let mut req = req_default();
+        req.allow_tessera_backup = true;
+        assert!(matches!(validate_tessera_backup(&req, &p),
+            Err(JaildError::PolicyViolation { rule: "tessera_backup.not_allowed", .. })));
+        // The keyring's allowlist is not this one.
+        p.tessera_keys.allow_jails.push(req.name.clone());
+        assert!(validate_tessera_backup(&req, &p).is_err());
+        p.tessera_backup.allow_jails.push(req.name.clone());
+        assert!(validate_tessera_backup(&req, &p).is_ok());
+        // And no class of service may carry it without devices.
+        assert!(!without_devices_or_children(&req));
     }
 
     #[test]
@@ -3593,6 +3631,7 @@ mod kani_proofs {
             hostuuid: None,
             allow_mlock: false,
             allow_tessera_keys: false,
+            allow_tessera_backup: false,
             allow_vmm: false,
             syscall_profile: None,
             devfs_grant: None,

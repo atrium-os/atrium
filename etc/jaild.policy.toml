@@ -322,9 +322,10 @@ allowed = [
 #      device, each shown its own device through devfs_grant (pinned below).
 # 34 = atrium_moderamen — basics (+ optional laminar-ctl, group 65059): moderamend's alone (pinned below).
 # 35 = atrium_ostiarius — basics + /dev/backlight/*: atrium-ostiarius's alone (pinned below).
+# 37 = atrium_backup   — basics + tessera_backup: horreumd's alone (pinned below).
 # 36 = atrium_vmm      — basics + vmmctl: the Vaahana runtime's alone. NOT allowed
 #      yet: add it here, pinned to that jail, with its name in [vmm].
-allowed_ids = [4, 20, 22, 23, 24, 25, 26, 27, 28, 29, 31, 32, 33, 34, 35]
+allowed_ids = [4, 20, 22, 23, 24, 25, 26, 27, 28, 29, 31, 32, 33, 34, 35, 37]
 
 # The display belongs to frescod. Only the frescod service may mount the
 # ruleset that shows /dev/atrium-display0, and before it starts jaild writes
@@ -408,6 +409,14 @@ id        = 29
 jail_name = "atrium-aura-keys"
 exec_path = "/usr/local/bin/atrium-aura-keys"
 uid       = 65032
+
+# Backups belong to horreumd (backup.md §13.11): only the horreumd service
+# may mount the ruleset that shows /dev/tessera_backup.
+[[devfs_rulesets.pinned]]
+id        = 37
+jail_name = "atrium-horreumd"
+exec_path = "/usr/local/bin/atrium-horreumd"
+uid       = 65064
 
 # The Tessera keyring belongs to arcad (tessera-encryption.md §4.3): only the
 # arcad service may mount the ruleset that shows /dev/tesserakeys.
@@ -715,6 +724,7 @@ max_user_uid        = 65000
 allowed_system_uids = [
     65055,   # _fasti: Calendar store service
     65062,   # _album: Contacts store service, one jail per persona (contacts.md §2)
+    65064,   # _horreum: horreumd, the backup service (backup.md §13.11)
     65057,   # _fenestra: fenestrad's unprivileged side, in its own jail
              # ([fenestra_daemon])
     65058,   # _fabrica: disposable air-gapped build jails ([build_jails];
@@ -849,6 +859,16 @@ allow_jails = ["atrium-arcad", "atrium-ssh-agent"]
 # ---------------------------------------------------------------
 [tessera_keys]
 allow_jails = ["atrium-arcad"]
+
+
+# ---------------------------------------------------------------
+# Backups (allow.tessera_backup, registered by tessera.ko). A jail with it
+# may open /dev/tessera_backup: copy each persona's folders to an attached
+# backup disk, list, retire and restore versions (docs/spec/backup.md
+# §13.11). horreumd alone; shown the node only through ruleset 37.
+# ---------------------------------------------------------------
+[tessera_backup]
+allow_jails = ["atrium-horreumd"]
 
 
 # ---------------------------------------------------------------

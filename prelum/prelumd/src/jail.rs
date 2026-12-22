@@ -236,6 +236,7 @@ impl Jailed {
             hostuuid: Some(id.hostuuid.clone()),
             allow_mlock: false,
             allow_tessera_keys: false,
+            allow_tessera_backup: false,
             allow_vmm: false,
             syscall_profile: Some(profile.into()),
             devfs_grant: None,

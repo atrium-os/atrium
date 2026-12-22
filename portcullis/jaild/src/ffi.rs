@@ -134,6 +134,10 @@ pub struct JailCreateSpec<'a> {
     /// (/dev/tesserakeys, tessera-encryption.md §4.3). Validator-gated to
     /// `policy.tessera_keys.allow_jails`: arcad's jail alone.
     pub allow_tessera_keys: bool,
+    /// `allow.tessera_backup`: the jail may open /dev/tessera_backup
+    /// (backup.md §13.11). Validator-gated to
+    /// `policy.tessera_backup.allow_jails`: horreumd's jail alone.
+    pub allow_tessera_backup: bool,
     /// `allow.vmm`: the jail may create virtual machines (/dev/vmmctl).
     /// Validator-gated to `policy.vmm.allow_jails`: the Vaahana runtime.
     /// `allow.vmm_ppt` (PCI passthrough) is never set.
@@ -226,6 +230,12 @@ pub fn create_persistent_jail(spec: &JailCreateSpec) -> io::Result<CreatedJail> 
         // jail (arcad's) is made without it rather than not at all.
         iob.add_i32("allow.tessera_keys", 1);
     }
+    if spec.allow_tessera_backup && tessera_backup_supported() {
+        // Registered by tessera.ko with backups in it; without it there is
+        // no node to allow, so horreumd's jail is made without the grant
+        // and horreumd says it can't reach the kernel.
+        iob.add_i32("allow.tessera_backup", 1);
+    }
     if spec.allow_vmm {
         // Registered by vmm.ko. Unlike the keyring above, a jail asked to
         // run VMs is refused rather than made without the grant.
@@ -295,6 +305,21 @@ pub fn tessera_keys_supported() -> bool {
 
 #[cfg(not(target_os = "freebsd"))]
 pub fn tessera_keys_supported() -> bool { false }
+
+/// Is tessera.ko loaded, with its `allow.tessera_backup` jail parameter?
+#[cfg(target_os = "freebsd")]
+pub fn tessera_backup_supported() -> bool {
+    let name = c"security.jail.param.allow.tessera_backup";
+    let mut len: libc::size_t = 0;
+    // SAFETY: a size query; no output buffer is written.
+    unsafe {
+        libc::sysctlbyname(name.as_ptr(), std::ptr::null_mut(), &mut len,
+                           std::ptr::null(), 0) == 0
+    }
+}
+
+#[cfg(not(target_os = "freebsd"))]
+pub fn tessera_backup_supported() -> bool { false }
 
 /// Is vmm.ko loaded, with its `allow.vmm` jail parameter?
 #[cfg(target_os = "freebsd")]
@@ -476,6 +501,12 @@ pub fn jail_create_and_attach(spec: &JailCreateSpec) -> io::Result<i32> {
         // to allow, and jail_set would refuse the unknown parameter, so the
         // jail (arcad's) is made without it rather than not at all.
         iob.add_i32("allow.tessera_keys", 1);
+    }
+    if spec.allow_tessera_backup && tessera_backup_supported() {
+        // Registered by tessera.ko with backups in it; without it there is
+        // no node to allow, so horreumd's jail is made without the grant
+        // and horreumd says it can't reach the kernel.
+        iob.add_i32("allow.tessera_backup", 1);
     }
     if spec.allow_vmm {
         // Registered by vmm.ko. Unlike the keyring above, a jail asked to
@@ -2205,7 +2236,7 @@ jail:system-fabrica-1:readbps:throttle=2000000\n";
         let spec = JailCreateSpec {
             name: &name, path: "/", persist: 1, children_max: 0, devfs_ruleset: 0,
             ip4_addr: None, ip4_inherit: false, isolated: false, hostname: "sysfil-test",
-            hostid: None, hostuuid: None, allow_mlock: false, allow_tessera_keys: false, allow_vmm: false, classed: false, allow_proc_debug: false,
+            hostid: None, hostuuid: None, allow_mlock: false, allow_tessera_keys: false, allow_tessera_backup: false, allow_vmm: false, classed: false, allow_proc_debug: false,
             sysfil: Some(&f),
         };
         let jid = create_persistent_jail(&spec).expect("jail_set with sysfil").jid;
