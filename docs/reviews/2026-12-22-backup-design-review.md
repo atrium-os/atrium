@@ -491,3 +491,68 @@ runs.
   - Keep the kernel's "adopted" log line, and add the key uuid and the
     volume to it, so an adoption without a matching Vestibulum log entry
     is visible.
+
+## B1 step 2, first half (`484e1f705`, `13d526750`)
+
+The GC_ROOT_LIST codec is strict, and the GC pass fails safe on every
+error it sees: a locked group is kept whole, an unreadable set or chunk
+keeps the group whole, and a damaged list or name aborts the pass. As
+before, I read it but didn't build it. You asked whether a version blob
+can be freed while its version is still listed. Three paths can:
+
+**G-M1. Record domains belong to the origin, not to the backup volume.**
+`tessera_fs_domain_group(tmp_, _vr[_j].quota_domain)` looks up a domain
+id from the *source machine* in the *backup volume's* domain table, and
+`quota_domain == 0` falls to the backup volume's default domain. Two
+machines (or a machine and the backup disk itself) number domains
+independently. So:
+- The normal case maps to no group, or to the wrong one. That gives
+  `EINTEGRITY`, and the group is kept whole on every pass, so GC never
+  frees anything and §5 retention stalls (as in B1-L1).
+- If two adopted groups' domain ids collide the wrong way, the
+  mismatch handling (next point) frees the other group's blobs.
+Fix: a version's records are checked against the *version's* domain,
+the one received in the stream header and stored with the version
+(group, domain id, salt), not against the volume's quota table. Test:
+two machines' versions on one disk whose origins use the same domain
+ids.
+
+**G-M2. On a mismatch, keep every group involved, or abort.** When a
+record's group isn't `_vg`, the code keeps only `_vg`. Suppose the name
+says group X, but the set opened under Y's keys (the fetch picks the
+group by pack): Y's blobs reachable only through this version are then
+never marked, and they get freed. Make it `_GC_ABORT("versions-group")`,
+or skip both X and the record's group. "Never free what can't be told
+live" has to cover the group you didn't expect too. In the same spirit,
+check that the set's own pack group is `_vg` before walking it.
+
+**G-M3. HAVE against a blob that is garbage in the frozen scan.** A
+receive that runs during a GC pass says `have() = 1` for a blob B that
+no root held at the snapshot (dead, waiting to be swept). The new
+version then names B without sending it, and the sweep frees it, so the
+version is broken the moment it's recorded. The dedup path already has
+the SATB touch barrier (#72) for exactly this. HAVE and the pre-sealed
+pack add's "already held" check must go through
+`tessera_fs_gc_note_hash` too. Test: start GC, drop the only version
+holding B, receive a version that HAS B, finish GC, and check that B is
+still there.
+
+**Your three specific paths**
+- *The erased-group branch in `_GC_WALK_RECORD`*: not reachable for
+  versions once the domain check passes, since the group is loaded.
+  Crypto-erase has to remove the persona's VERSION roots in the same
+  commit (BK-L1), though, or restore and List will show versions whose
+  blobs are gone.
+- *Leaf trust*: `TESSERA_INODE_FLAG_MFT_LEAF` comes from the origin's
+  record. It's authenticated, but it is still another machine's claim.
+  Version walks are rare, so turn leaf trust off for VERSION records
+  and pay the fetch.
+- *Dedup skip (#134)*: `_gc_push_dup` skips the descent when a hash was
+  pushed earlier. That's only sound if every earlier push of a
+  *manifest* hash also walked it. The new `_GC_PUSH_HASH(_gr.pinned_hash)`
+  for non-VERSION roots pushes without walking. Today that's harmless,
+  because those roots are walked elsewhere, or there are none. Add an
+  assertion, or a comment at that line, that a root's hash is pushed
+  only if its walk is guaranteed.
+- *The frozen registry*: fine for blobs written after the snapshot (they
+  aren't sweep candidates). G-M3 is the one hole.
