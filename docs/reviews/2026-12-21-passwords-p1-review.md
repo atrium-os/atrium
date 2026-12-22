@@ -106,3 +106,35 @@ That predates this change and follows Arca's model, and refusing
 non-Personal instances fails closed. But it is a persona crossing
 (personas.md) that Passwords now makes visible. Put it on the Arca
 HANDOFF row as an open at-rest and persona item.
+
+## Recheck of `0a56d0012`
+
+arcad `passwords` 14/14 and arca-store `rehome` 3/3 pass.
+
+M1 (endpoint copies listed with APP_SERVER, deleted and put back), M2
+(canonical site text, bidi stripped), M3 (the old value goes to Recently
+deleted), L1 (AEAD-checked recovery), L3 (verify for any change to a
+verify-each-use item, one sealing for a move) and L4 (on the row) are
+fixed. Choosing one group per (persona, recipient, class) for L2 is
+fine.
+
+New, Medium:
+
+**PW1-R-M1. An unverified overwrite can empty Recently deleted for
+good.** A value change on an ordinary item needs no verify (by design,
+after M3, since the old value is kept). But `make_room` runs on that path,
+and once Recently deleted holds 1024 entries for the persona and class,
+it *permanently* deletes the oldest. So a compromised Passwords window
+can overwrite one item 1024 times without any verify and get two
+results. First, it pushes every genuinely deleted sign-in out of Recently
+deleted. Second, it evicts that item's own original value, since each
+overwrite trashes the previous one. Together those undo the M3 safety
+net and PW-H1. Fix: only a *verified* op may evict. When `make_room` would
+drop something on an unverified path, answer `NEEDS_VERIFICATION` with
+arcad's sheet ("Saving this permanently removes the oldest deleted
+sign-in, ACCOUNT for SITE"). Alternatively, refuse the overwrite until
+the person empties some of Recently deleted. Also keep only the
+*first* previous value per item within the 30 days, not every
+intermediate one, so repeated edits don't fill the trash. Add a test
+with `keep_deleted_max = 2`: three unverified overwrites must not
+remove the original.
