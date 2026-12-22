@@ -892,6 +892,49 @@ test_walk_refusals(uint32_t suite)
 		CHECK(walk(&a, &c, 0) == TESSERA_EINVAL);
 		store_free(&c.seen);
 	}
+	/* A fifo names the empty INLINE manifest (as the kmod makes it), and
+	 * nothing with a body. */
+	for (int body = 0; body < 2; body++) {
+		tessera_manifest_builder_t *b =
+		    tessera_manifest_begin(TESSERA_MFT_INLINE);
+		tessera_inode_record_t r[2];
+		uint8_t buf[TESSERA_INODE_CHUNK_BYTES(2)], em[32];
+		CHECK(b != NULL);
+		if (b == NULL)
+			continue;
+		CHECK(tessera_manifest_set_inline(b, (const uint8_t *)"x",
+		    body ? 1 : 0) == TESSERA_OK);
+		put_manifest(&a.w.src, &a.w.g, &a.w.d, b, em);
+		memset(r, 0, sizeof(r));
+		r[0].inode_no = 2;
+		r[0].mode = 0040755;
+		r[1].inode_no = 3;
+		r[1].mode = 0010644;
+		memcpy(r[1].manifest_hash, em, 32);
+		CHECK(tessera_inode_chunk_encode(0, r, 2, buf, sizeof(buf),
+		    &n) == TESSERA_OK);
+		e[0].range = 0;
+		put(&a.w.src, &a.w.g, &a.w.d, buf, n, e[0].chunk);
+		CHECK(tessera_inode_set_encode(9, 2, e, 1, sb, sizeof(sb),
+		    &n) == TESSERA_OK);
+		put(&a.w.src, &a.w.g, &a.w.d, sb, n, a.set);
+		memset(&c, 0, sizeof(c));
+		CHECK(walk(&a, &c, 0) == (body ? TESSERA_ECORRUPT : TESSERA_OK));
+		store_free(&c.seen);
+		/* A record with no POSIX type still names nothing. */
+		if (!body) {
+			r[1].mode = 0000644;
+			CHECK(tessera_inode_chunk_encode(0, r, 2, buf,
+			    sizeof(buf), &n) == TESSERA_OK);
+			put(&a.w.src, &a.w.g, &a.w.d, buf, n, e[0].chunk);
+			CHECK(tessera_inode_set_encode(9, 2, e, 1, sb,
+			    sizeof(sb), &n) == TESSERA_OK);
+			put(&a.w.src, &a.w.g, &a.w.d, sb, n, a.set);
+			memset(&c, 0, sizeof(c));
+			CHECK(walk(&a, &c, 0) == TESSERA_ECORRUPT);
+			store_free(&c.seen);
+		}
+	}
 	/* A manifest kind no version holds. */
 	{
 		tessera_manifest_builder_t *b =

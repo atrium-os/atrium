@@ -717,6 +717,24 @@ tessera_inode_set_find(const tessera_inode_set_entry_t *e, uint32_t n,
 #define W_BTREE    K(TESSERA_MFT_DIRECTORY_BTREE)
 #define W_LINK     K(TESSERA_MFT_SYMLINK)
 #define W_XATTR    K(TESSERA_MFT_XATTR_STORE)
+/* A device, fifo or socket: the kmod points it at the empty INLINE
+ * manifest every empty file shares, or at nothing. W_EMPTY (no kind's
+ * bit) says the INLINE body must be empty. */
+#define W_EMPTY    (1u << 15)
+#define W_SPECIAL  (K(TESSERA_MFT_INLINE) | W_EMPTY)
+
+/* An INLINE manifest a W_EMPTY reference names must have no body. */
+static int
+wempty_ok(const tessera_manifest_parser_t *p, uint16_t may)
+{
+	const uint8_t *d;
+	size_t dl = 0;
+
+	if ((may & W_EMPTY) == 0)
+		return (1);
+	return (tessera_manifest_inline_data(p, &d, &dl) == TESSERA_OK &&
+	    dl == 0);
+}
 
 typedef struct {
 	tessera_hash_t id;
@@ -858,6 +876,10 @@ wmanifest(const tessera_ss_walk_t *w, wstack_t *st, const uint8_t *pt,
 		tessera_manifest_parser_free(p);
 		return (TESSERA_ECORRUPT);     /* a kind this reference can't name */
 	}
+	if (!wempty_ok(p, may)) {
+		tessera_manifest_parser_free(p);
+		return (TESSERA_ECORRUPT);     /* a special with a body */
+	}
 	n = tessera_manifest_parser_count(p);
 	switch (tessera_manifest_parser_kind(p)) {
 	case TESSERA_MFT_INLINE:
@@ -925,7 +947,8 @@ wkind(const tessera_ss_walk_t *w, const uint8_t *id, uint16_t may)
 	if (p == NULL)
 		err = TESSERA_ECORRUPT;
 	else if (tessera_manifest_parser_kind(p) >= 16 ||
-	    (may & K(tessera_manifest_parser_kind(p))) == 0)
+	    (may & K(tessera_manifest_parser_kind(p))) == 0 ||
+	    !wempty_ok(p, may))
 		err = TESSERA_ECORRUPT;
 	if (p != NULL)
 		tessera_manifest_parser_free(p);
@@ -934,7 +957,7 @@ wkind(const tessera_ss_walk_t *w, const uint8_t *id, uint16_t may)
 }
 
 /* An inode's two references, each to the kinds its type may name. A
- * device, fifo or socket has no content manifest. */
+ * device, fifo or socket names no manifest or the empty INLINE one. */
 static int
 wrecord(const tessera_ss_walk_t *w, wstack_t *st,
     const tessera_inode_record_t *r)
@@ -946,6 +969,10 @@ wrecord(const tessera_ss_walk_t *w, wstack_t *st,
 	case 0100000u: may = W_FILE; break;
 	case 0040000u: may = W_DIR;  break;
 	case 0120000u: may = W_LINK; break;
+	case 0020000u:                 /* character device */
+	case 0060000u:                 /* block device */
+	case 0010000u:                 /* fifo */
+	case 0140000u: may = W_SPECIAL; break;  /* socket */
 	default:       may = 0;      break;
 	}
 	wnote(w, "record", r->manifest_hash, r, -1, may);

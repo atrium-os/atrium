@@ -67,6 +67,7 @@ body_reserve(tessera_manifest_builder_t *b, size_t need)
 static int
 body_append(tessera_manifest_builder_t *b, const void *data, size_t n)
 {
+	if (n == 0) return 0;          /* an empty INLINE body: no buffer yet */
 	if (body_reserve(b, b->body_len + n) != 0) return -1;
 	memcpy(b->body + b->body_len, data, n);
 	b->body_len += n;

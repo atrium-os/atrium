@@ -654,3 +654,9 @@ another jail; GC with two versions as 12.4.
   Open (Low): end or refuse a copy when the source falls below a free-space
   floor, because the source slot stops the persona's reclaim for up to the
   session's hour. Later: walk a pinned copy-on-write root without the gate.
+- Run 4 (with the walk's new note) found the next refusal. The kmod
+  points a fifo (and any device or socket) at the empty INLINE manifest
+  that every empty file shares, and the closure walk refused any special
+  that names a manifest. A special may now name an INLINE manifest only if
+  its body is empty (`W_SPECIAL`, checked on revisits too). Restores still
+  drop specials.
