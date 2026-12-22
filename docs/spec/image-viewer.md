@@ -137,6 +137,9 @@ still embeds the Navigator's `doc-viewer`; that is unchanged.
   a missing glyph (now Phosphor's `BACKSPACE`). The window-tone share
   counted the desktop around smaller windows, which is the same teal; it
   is now measured inside the box of everything that isn't that tone.
+- Third run (main 3427a3295): 18 of 20. The Back key draws its icon. Notes'
+  and Contacts' list sidebars were the window tone (their root fill, now
+  canvas, with a host test each); a fourth run checks them.
 - No Fabrica recipe yet (`recipes/org.atrium.image/`): it pins a commit, so
   it follows the push.
 
