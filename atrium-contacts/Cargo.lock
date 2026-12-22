@@ -73,6 +73,9 @@ dependencies = [
  "atrium-message",
  "atrium-worker",
  "libc",
+ "limen",
+ "pergola",
+ "portcullis-toml",
  "serde_json",
  "tempfile",
 ]

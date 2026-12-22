@@ -3,8 +3,8 @@
 > **Status.** Accepted 2026-12-22: Shankar chose the shared store with
 > the picker and completion (§9 Q1(a), Q2(a)), CardDAV later and Mail's
 > history kept as Mail's (Q3(a), Q4(a)). Completion is drawn in a
-> `contact-field` slot per the design review (§10). C0 (§11) and C1
-> (§12) built, not yet run in a VM; C2 the window next.
+> `contact-field` slot per the design review (§10). C0 (§11), C1
+> (§12) and C2 (§13) built, not yet run in a VM; C3 `album-ui` next.
 > Item 10 of the everyday-apps list (image-viewer.md §8). Closes Mail's
 > open D8 for contacts (mail.md §14.2, §17 D8); Calendar's CalDAV stays
 > its own (calendar.md §6).
@@ -270,3 +270,41 @@ These changes replace what §2 and §4 say where the two differ.
   with the window and bundle). Tests: 5 decoder and writer, 2 writer
   unit, 5 command (import through the in-process decoder, export
   round trip, links and folders refused).
+
+## 13. C2 as built (2026-12-22): the window
+
+- **Window** (`atrium-contacts/src/ui.rs`, `src/bin/atrium-contacts.rs`):
+  HeaderBar with Contacts / Recently Deleted tabs and New as the one
+  accent action (Save takes its place while editing); search on the
+  left (Album's word-start search, answers to an older search dropped);
+  the first 5,000 cards listed in name order, search finding the rest;
+  the card on the right; Edit, Delete, Put Back; command palette with
+  Import, Import keeping look-alikes, Export All, Export This Contact.
+  Keys: Ctrl+N, Ctrl+E, Ctrl+S, Escape, Delete, arrows, Ctrl+1/2.
+- **Album only off the window's thread**: every request is an effect run
+  in order on one worker; the window never waits on the socket.
+- **Editing** is the card as lines of text (`src/edit.rs`): `Field
+  (label): value`, the note last and running to the end, addresses as
+  `street; city; region; code; country`. A line Contacts can't read is
+  named by number and nothing is sent; Album's own refusal (no name,
+  out of shape, changed meanwhile) shows in the editor. Unknown
+  properties are kept as they were. This is a choice for C2 (one editor
+  that scrolls and holds any number of values, the same words as the
+  command); a field-by-field form can replace it later.
+- **Import / Export** through the system picker: the picked file goes to
+  the vCard decoder, then to Album in PutMany batches, look-alikes left
+  out unless asked; Export writes vCard 4.0 to the file the picker made.
+  Merging look-alikes with a preview is not built yet.
+- **Text from cards** reaches the screen with bidi and other controls
+  removed (test).
+- **Manifest** (`atrium-contacts/atrium.toml`): graphics, no network,
+  `decoders = ["contacts"]`, the picker; nothing system-only or
+  restricted, so Contacts keeps its console (test).
+  **`scripts/contacts-bundle.sh`** installs the app with `contacts`,
+  makes `_album` (65062), installs albumd under
+  `/usr/local/libexec/atrium/album` and pins the publisher in
+  `/etc/atrium/contacts-publisher`; the decoder bundle must be in first.
+- Not yet: photos, merge, `[[opens]] text/vcard`, the share sheet, a
+  group filter in the list (groups show on the card and in `contacts
+  groups`). Tests: 7 window (headless), 1 manifest, 2 picker routing,
+  2 editor round trip; not run on frescod.

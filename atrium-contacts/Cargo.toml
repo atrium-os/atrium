@@ -18,10 +18,13 @@ atrium-message = { path = "../sdk/atrium-message" }
 atrium-worker = { path = "../sdk/atrium-worker" }
 serde_json = "1"
 libc = "0.2"
+limen = { path = "../limen" }
+pergola = { path = "../pergola" }
 
 [dev-dependencies]
 tempfile = "3"
 atrium-contacts-decode = { path = "../atrium-contacts-decode" }
+portcullis-toml = { path = "../portcullis/portcullis-toml" }
 
 [profile.release]
 panic = "abort"

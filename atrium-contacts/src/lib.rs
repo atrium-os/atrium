@@ -4,6 +4,20 @@
 
 pub mod cli;
 pub mod edit;
+pub mod pick;
+pub mod ui;
+
+/// A file name for one card's export: its name with nothing a place
+/// could take as a path or a control, at most 60 characters, and `.vcf`.
+pub fn export_name(name: &str) -> String {
+    let t: String = name
+        .chars()
+        .map(|c| if c == '/' || c == '\\' || c == ':' || c.is_control() || atrium_chrome::is_bidi_control(c) { '-' } else { c })
+        .take(60)
+        .collect();
+    let t = t.trim().trim_start_matches('.').trim();
+    if t.is_empty() { "Contact.vcf".into() } else { format!("{t}.vcf") }
+}
 
 /// Where Contacts (and its console) reach the persona's Album.
 pub const SOCKET: &str = "/atrium/sockets/contacts/contacts.sock";

@@ -1,0 +1,25 @@
+# Contacts (docs/spec/contacts.md): the person's address book for one
+# persona. The cards are the persona's Album's (albumd, a jail of its own,
+# the store in the persona's data); this window reaches it only through the
+# one socket portcullisd mounts for a signed Contacts whose publisher is
+# the installed Album grant's. vCard files are read only by the system's
+# vCard decoder (org.atrium.contacts-decode, its own one-shot jail).
+[app]
+id          = "org.atrium.contacts"
+name        = "Contacts"
+version     = "0.1.0"
+entry       = "bin/atrium-contacts"
+description = "The people you know: names, emails, numbers and addresses."
+icon        = "users"
+
+[capabilities]
+graphics = "fresco"
+network  = "none"
+decoders = ["contacts"]
+# The system picker, for Import and Export.
+embeds   = ["picker"]
+
+[resources]
+# The first 5,000 rows of the list, one card, and an import of at most
+# 100,000 cards (64 MiB of vCard) on its way to Album.
+memory = "512M"
