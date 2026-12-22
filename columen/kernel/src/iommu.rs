@@ -61,6 +61,10 @@ pub struct Started {
     count: usize,
     /// How many of them the firmware had left on.
     pub were_on: u32,
+    /// The first unit the firmware left with events it had not read:
+    /// its registers, where the reader was and where the unit wrote
+    /// next. They went with the unit's switching off.
+    pub unread: Option<(u64, u64, u64)>,
     /// The most looks any unit's first answer took.
     pub looks: u32,
     /// Functions that are there, the units' own not counted.
@@ -118,7 +122,10 @@ pub fn start<W: Words, R: Raw>(
     let mut io = Both(words, reach);
     // 2.
     let mut were_on = 0u32;
+    let mut unread = None;
     for unit in iommus.units() {
+        let left = iommu::left_unread(&io, unit.base).map_err(|e| Why::Unit(unit.base, e))?;
+        unread = unread.or(left.map(|(head, tail)| (unit.base, head, tail)));
         if iommu::off(&mut io, unit.base).map_err(|e| Why::Unit(unit.base, e))? {
             were_on = were_on.saturating_add(1);
         }
@@ -158,6 +165,7 @@ pub fn start<W: Words, R: Raw>(
             units,
             count,
             were_on,
+            unread,
             looks,
             functions,
             groups,

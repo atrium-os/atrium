@@ -76,6 +76,23 @@ fn write(io: &mut impl Io, unit: u64, offset: u64, word: u64) -> Result<(), Refu
         .ok_or(Refused::Register(offset))
 }
 
+/// What the firmware left unread in a unit's event log: where the
+/// reader is and where the unit writes next, if the unit was doing
+/// anything and the two differ. Read before [`off`], which throws
+/// the log away; nothing of the log itself is read, it is in memory
+/// that was the firmware's.
+///
+/// # Errors
+/// [`Refused::Register`].
+pub fn left_unread(io: &impl Io, registers: u64) -> Result<Option<(u64, u64)>, Refused> {
+    if read(io, registers, amdvi::register::CONTROL)? == 0 {
+        return Ok(None);
+    }
+    let head = read(io, registers, amdvi::register::EVENT_HEAD)?;
+    let tail = read(io, registers, amdvi::register::EVENT_TAIL)?;
+    Ok((head != tail).then_some((head, tail)))
+}
+
 /// Switch off a unit the firmware left on, before anything of it is
 /// changed: its table's address must not change under it while it
 /// translates, nor its command buffer's while it reads a command.
@@ -389,6 +406,25 @@ mod tests {
         let mut io = Fake::default();
         io.registers.insert(amdvi::register::STATUS, 0b111);
         assert_eq!(off(&mut io, UNIT.registers), Ok(false));
+    }
+
+    /// What the firmware left unread is seen before the unit goes
+    /// off, and only on a unit that was doing something.
+    #[test]
+    fn events_the_firmware_left_unread_are_seen_before_the_unit_goes_off() {
+        let mut io = Fake::default();
+        io.registers.insert(amdvi::register::EVENT_HEAD, 0x10);
+        io.registers.insert(amdvi::register::EVENT_TAIL, 0x40);
+        assert_eq!(left_unread(&io, UNIT.registers), Ok(None));
+        io.registers.insert(amdvi::register::CONTROL, 5);
+        assert_eq!(left_unread(&io, UNIT.registers), Ok(Some((0x10, 0x40))));
+        assert!(io.wrote.is_empty());
+        io.registers.insert(amdvi::register::EVENT_HEAD, 0x40);
+        assert_eq!(left_unread(&io, UNIT.registers), Ok(None));
+        assert_eq!(
+            left_unread(&io, UNIT.registers + 0x1000),
+            Err(Refused::Register(amdvi::register::CONTROL))
+        );
     }
 
     /// Every entry of the table is written, blocked, before the

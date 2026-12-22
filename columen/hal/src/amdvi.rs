@@ -37,11 +37,18 @@ pub mod register {
     pub const COMMAND_HEAD: u64 = 0x2000;
     /// Where the kernel writes them.
     pub const COMMAND_TAIL: u64 = 0x2008;
+    /// Where the unit writes its next event.
+    pub const EVENT_TAIL: u64 = 0x2018;
+    /// Where the events' reader is.
+    pub const EVENT_HEAD: u64 = 0x2010;
     /// Status.
     pub const STATUS: u64 = 0x2020;
 }
 
-/// Status register bits.
+/// Status register bits. The positions agree with two independent
+/// readings of AMD's specification, read for the fact and nothing
+/// taken: Linux's `amd_iommu_types.h` (events 3, page requests 7,
+/// guest log 8) and QEMU's `amd_iommu.h` (commands 4, events 3).
 pub mod status {
     /// The event log is being written.
     pub const EVENTS_RUN: u64 = 1 << 3;

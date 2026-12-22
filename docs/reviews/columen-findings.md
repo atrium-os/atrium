@@ -3570,6 +3570,17 @@ Review of 2de36fe (no High). Asked for and built:
     walks with or without an IVRS; its second walk says its count
     on the serial port (C-H5-6 closed); the boot says where each
     unit's registers are.
+  - **The review of 56b77da (nothing above Low; C-H5-6 closed):**
+    the four status bits were checked by the reviewer against two
+    sources, which the code now names. **C-H5-7 (Low, done):**
+    switching off a unit the firmware left running throws its event
+    log away; where its reader and its writer stood is read first
+    and said if they differ, nothing of the log is read. The wait's
+    bound: each look is one register read and nothing else, so 2^20
+    of them are a tenth of a second on a processor and a second or
+    two where each read leaves a guest; **no time has been measured**,
+    the box's firmware (OVMF) leaves the unit off. Owed with the
+    first machine whose firmware leaves one on.
   - **C-H5-5 (Low, mine, open):** the units are not handed to the
     machine after the boot, the event log is off and the groups are
     counted but not kept: all three come with `Attach`. Until then

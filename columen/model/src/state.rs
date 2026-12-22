@@ -129,6 +129,13 @@ pub enum Kind {
     /// memory and named in its receive; holds the caller from the
     /// moment its message is delivered until it is answered.
     Reply,
+    /// The functions of a machine that cannot be told apart by where
+    /// their transfers come from: one group, attached to one DMA domain
+    /// at most, and blocked while attached to none. A control object:
+    /// made by the kernel at boot, one for each group it found, never
+    /// from untyped memory, or whoever holds memory could name any
+    /// device (the pattern of review finding C14-1).
+    Device,
 }
 
 impl Kind {
@@ -145,7 +152,9 @@ impl Kind {
             Kind::AddressSpace => Some(ADDRESS_SPACE_BITS),
             Kind::DmaDomain => Some(DMA_DOMAIN_BITS),
             Kind::PageTable => Some(PAGE_TABLE_BITS),
-            Kind::ExecGrant | Kind::IommuControl | Kind::SchedControl => Some(EXEC_GRANT_BITS),
+            Kind::ExecGrant | Kind::IommuControl | Kind::SchedControl | Kind::Device => {
+                Some(EXEC_GRANT_BITS)
+            }
             Kind::Thread => Some(THREAD_BITS),
             Kind::SchedContext => Some(SCHED_CONTEXT_BITS),
             Kind::Reply => Some(REPLY_BITS),
@@ -158,7 +167,7 @@ impl Kind {
     pub const fn is_control(self) -> bool {
         matches!(
             self,
-            Kind::ExecGrant | Kind::IommuControl | Kind::SchedControl
+            Kind::ExecGrant | Kind::IommuControl | Kind::SchedControl | Kind::Device
         )
     }
 
@@ -528,6 +537,10 @@ pub(crate) struct Obj {
     /// Reply: the thread it holds and when that was made: a receiver
     /// waiting with it, or a caller to be answered.
     pub(crate) holds: Option<(ObjId, u64)>,
+    /// Device: the DMA domain it is attached to and when that was made.
+    pub(crate) attached: Option<(ObjId, u64)>,
+    /// DMA domain: how many devices are attached to it.
+    pub(crate) devices: u32,
 }
 
 impl Obj {
@@ -574,6 +587,8 @@ impl Obj {
         wait: None,
         answer: None,
         holds: None,
+        attached: None,
+        devices: 0,
     };
 }
 

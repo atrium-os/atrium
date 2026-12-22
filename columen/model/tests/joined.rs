@@ -52,6 +52,8 @@ const DEVICE_FRAME: u16 = 9;
 const TABLE: u16 = 10;
 const OTHER_TABLE: u16 = 11;
 const DEVICE_TABLE: u16 = 12;
+/// The device, where the kernel puts it at boot.
+const GROUP: u16 = 13;
 const BIG: u32 = u32::MAX;
 
 /// Make a page table and install it.
@@ -82,7 +84,8 @@ fn world() -> S {
 /// The second world: the frame sealed, endorsed and run in the first
 /// address space, and another frame that a device writes.
 fn exec_world() -> S {
-    let mut s = S::boot_full(16).unwrap();
+    let mut s = S::boot_full(16).unwrap().with_groups(1).unwrap();
+    assert_eq!(s.group_slot(0), Some(root(GROUP)));
     let u = S::BOOT_UNTYPED_SLOT;
     s.retype(u, Kind::Frame, 0, &[root(OWNER), root(DEVICE_FRAME)])
         .unwrap();
@@ -101,6 +104,8 @@ fn exec_world() -> S {
         .unwrap();
     s.map(root(DEVICE_FRAME), root(DEVICE), Access::Write, None)
         .unwrap();
+    // The one device of the machine is attached to the domain.
+    s.attach(root(DEVICE), root(GROUP)).unwrap();
     s.check().unwrap();
     s
 }

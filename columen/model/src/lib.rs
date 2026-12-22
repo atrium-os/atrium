@@ -77,6 +77,7 @@
 
 mod addr;
 mod cores;
+mod devices;
 mod frames;
 mod invariants;
 mod ipc;
