@@ -1117,6 +1117,7 @@ mod tests {
             devices: &[],
             cores: None,
             kernel_half: None,
+            groups: None,
             owned: &[],
             more: &[],
         };

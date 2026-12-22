@@ -142,6 +142,13 @@ pub(crate) mod header {
     /// that table's birth stamp.
     pub(crate) const TOP: u64 = KIND_A;
     pub(crate) const TOP_BORN: u64 = KIND_B;
+    /// DMA domain: how many devices are attached to it.
+    pub(crate) const ATTACHED_DEVICES: u64 = KIND_C;
+
+    /// Device: the header of the DMA domain it is attached to, 0 for
+    /// none, and that domain's birth stamp.
+    pub(crate) const ATTACHED: u64 = KIND_A;
+    pub(crate) const ATTACHED_BORN: u64 = KIND_B;
 
     /// Page table: where it is installed. The header of what is above
     /// it (a table, an address space or a DMA domain), its own level

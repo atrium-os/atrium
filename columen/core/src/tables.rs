@@ -280,6 +280,9 @@ impl<M: Mem> Kernel<M> {
             // identifier and root stay until then, whether or not
             // anything was in it.
             self.note_space(h)?;
+            if kind == ObjectType::DmaDomain {
+                self.detach_devices(h)?;
+            }
             if let Some(top) = h.top(&self.mem, self.keys)? {
                 self.note_table(top)?;
                 top.set_place(&mut self.mem, None)?;
@@ -292,6 +295,9 @@ impl<M: Mem> Kernel<M> {
         }
         if kind == ObjectType::Reply {
             return self.detach_reply(h);
+        }
+        if kind == ObjectType::Device {
+            return self.detach_device(h, true);
         }
         if kind != ObjectType::PageTable {
             return Ok(());

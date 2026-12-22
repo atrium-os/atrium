@@ -676,6 +676,9 @@ pub struct State<const OBJS: usize, const CN: usize> {
     /// unless the state was booted with [`State::boot_sized`], which the
     /// lockstep run uses to give the model the kernel's sizes.
     pub(crate) cnode_bits: u8,
+    /// How many groups of devices the machine has: a `Device` is
+    /// issued for a group below this number, and for no other.
+    pub(crate) groups: u16,
 }
 
 impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
@@ -734,6 +737,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             parks: [Slot::EMPTY; OBJS],
             clock: 1,
             cnode_bits: CNODE_BITS,
+            groups: 0,
         };
         *s.obj_mut(Self::ROOT_CNODE)? = Obj {
             kind: Some(Kind::CNode),

@@ -215,6 +215,14 @@ pub struct Boot<'a> {
     /// hand out. No range may overlap another, or the memory the
     /// system is made from.
     pub devices: &'a [DeviceMemory],
+    /// The devices that can be told apart behind the IOMMU, as the
+    /// hardware layer grouped them: memory for one Device object for
+    /// each group, which is made there and nowhere else when the
+    /// holder of the IommuControl capability has it issued (kernel
+    /// spec §3.2), and through which alone a DMA domain is put in
+    /// front of the group. `None` for a system that hands no device to
+    /// anyone.
+    pub groups: Option<Groups>,
     /// The memory for the cores' blocks: [`CoreMemory::words`] words
     /// that lie in no untyped object. `None` for one core and no
     /// IOMMU: nothing then holds a translation the kernel has not
@@ -244,6 +252,52 @@ pub struct Owned {
     pub base: Phys,
     /// How many bytes: more than none.
     pub bytes: u64,
+}
+
+/// The memory for the Device objects, for [`Boot`]: 64 bytes of
+/// ordinary memory for each group, one after the other. The number of
+/// a group, which is what the hardware layer knows it by, is its
+/// place in the row.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Groups {
+    /// Where the first header is.
+    pub base: Phys,
+    /// How many groups: 1 to [`MOST_GROUPS`].
+    pub count: u16,
+}
+
+/// The most groups of devices a system has.
+pub const MOST_GROUPS: u16 = 256;
+/// The words of a bit for each group.
+const GROUP_WORDS: usize = 4;
+const _: () = assert!(MOST_GROUPS as usize == GROUP_WORDS * 64);
+
+impl Groups {
+    fn bytes(&self) -> Option<u64> {
+        u64::from(self.count).checked_mul(HEADER_BYTES)
+    }
+
+    /// Where the header of group `n` is.
+    pub(crate) fn header_of(&self, n: u16) -> Option<Phys> {
+        if n >= self.count {
+            return None;
+        }
+        u64::from(n)
+            .checked_mul(HEADER_BYTES)
+            .and_then(|offset| self.base.raw().checked_add(offset))
+            .and_then(Phys::new)
+    }
+
+    /// Which group the header at `at` is of.
+    pub(crate) fn group_of(&self, at: Phys) -> Option<u16> {
+        let offset = at.raw().checked_sub(self.base.raw())?;
+        if offset % HEADER_BYTES != 0 {
+            return None;
+        }
+        u16::try_from(offset / HEADER_BYTES)
+            .ok()
+            .filter(|n| *n < self.count)
+    }
 }
 
 /// A further range of the memory the system is made from, for
@@ -405,6 +459,12 @@ pub struct Kernel<M: Mem> {
     /// Whether the right to build the first cell is still to be
     /// given out ([`crate::First`]).
     pub(crate) first: bool,
+    /// Where the Device objects are.
+    pub(crate) groups: Option<Groups>,
+    /// The groups whose attachment the call in progress has changed:
+    /// the IOMMU is told when the record is posted. Not state: empty
+    /// between calls.
+    pub(crate) changed: [u64; GROUP_WORDS],
 }
 
 impl<M: Mem> Kernel<M> {
@@ -606,6 +666,7 @@ impl<M: Mem> Kernel<M> {
             b.controls.map(|c| (c[1], Some(HEADER_BYTES))),
             b.kernel_half.map(|at| (at, KERNEL_HALF.checked_mul(8))),
             b.cores.map(|c| (c.base, c.words().checked_mul(8))),
+            b.groups.map(|g| (g.base, g.bytes())),
         ];
         let pieces = fixed
             .into_iter()
@@ -638,6 +699,20 @@ impl<M: Mem> Kernel<M> {
         for (index, object, kind) in made.into_iter().flatten() {
             Self::boot_cap(&mut mem, keys, root, index, object, kind)?;
         }
+        // No Device object yet: one is issued for a group when the
+        // holder of the IommuControl capability asks. Until then
+        // nothing at a group's place reads as a header.
+        if let Some(g) = b.groups {
+            if !(1..=MOST_GROUPS).contains(&g.count)
+                || !g.base.aligned(u32::from(columen_abi::OBJECT_HEADER_BITS))
+            {
+                return Err(bad);
+            }
+            mem.zero(
+                g.base,
+                u64::from(g.count).saturating_mul(crate::layout::HEADER_WORDS),
+            )?;
+        }
         Ok((
             Kernel {
                 mem,
@@ -652,6 +727,8 @@ impl<M: Mem> Kernel<M> {
                 step_from: 0,
                 most: 0,
                 first: true,
+                groups: b.groups,
+                changed: [0; GROUP_WORDS],
             },
             root,
         ))

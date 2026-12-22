@@ -467,6 +467,15 @@ impl<C: Cpu> Hardware for Machine<C> {
         self.device_forget_any();
     }
 
+    /// Every group's entry in the device table says "refuse" from
+    /// boot, and this layer does not write the table yet (step H5,
+    /// "units handed to the running machine"): a group stays blocked
+    /// whatever domain is named. What a unit remembers is dropped all
+    /// the same, so that the order of commands is the final one.
+    fn device_set<M: Mem>(&mut self, _mem: &M, _group: u16, _domain: Option<Header>) {
+        self.device_forget_any();
+    }
+
     fn device_wait(&mut self, serial: u64) {
         self.asked = self.asked.max(serial);
         for unit in self.units {
@@ -719,6 +728,7 @@ mod tests {
             devices: &[],
             cores: None,
             kernel_half: None,
+            groups: None,
             owned: &[],
             more: &[],
         };

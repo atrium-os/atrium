@@ -2560,6 +2560,7 @@ mod first_cell {
         fn forget_space<M: Mem>(&mut self, _: &M, _: u32, _: Header) {}
         fn device_forget<M: Mem>(&mut self, _: &M, _: Header, _: u64, _: u8) {}
         fn device_forget_domain<M: Mem>(&mut self, _: &M, _: Header) {}
+        fn device_set<M: Mem>(&mut self, _: &M, _: u16, _: Option<Header>) {}
         fn device_wait(&mut self, _: u64) {}
         fn load_root<M: Mem>(&mut self, mem: &M, core: u32, root: Option<Header>) {
             self.roots

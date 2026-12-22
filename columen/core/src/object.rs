@@ -396,6 +396,62 @@ impl Header {
         }
     }
 
+    /// Device: the DMA domain it is attached to. `None` for one that
+    /// is attached to none, and for any other kind.
+    ///
+    /// # Errors
+    /// `Corrupt` if the link does not lead to the domain it was
+    /// written for: a domain that goes lets go of its devices first.
+    pub fn attached<M: Mem>(self, m: &M, keys: Keys) -> Result<Option<Header>, Fault> {
+        if self.kind(m)? != ObjectType::Device {
+            return Ok(None);
+        }
+        let corrupt = Fault::Corrupt(self.at());
+        match ADDRESS.get(get(m, self, header::ATTACHED)?) {
+            0 => Ok(None),
+            raw => {
+                let born = get(m, self, header::ATTACHED_BORN)?;
+                let domain = Header::lookup(m, keys, raw, born)?.ok_or(corrupt)?;
+                if domain.kind(m)? != ObjectType::DmaDomain {
+                    return Err(corrupt);
+                }
+                Ok(Some(domain))
+            }
+        }
+    }
+
+    /// Device: write the link to its domain, or clear it.
+    pub(crate) fn set_attached<M: Mem>(
+        self,
+        m: &mut M,
+        domain: Option<Header>,
+    ) -> Result<(), Fault> {
+        self.expect(m, ObjectType::Device)?;
+        let (raw, born) = match domain {
+            Some(d) => (d.at().raw(), d.born(m)?),
+            None => (0, 0),
+        };
+        put_field(m, self, header::ATTACHED, ADDRESS, raw)?;
+        put(m, self, header::ATTACHED_BORN, born)
+    }
+
+    /// DMA domain: how many devices are attached to it. 0 for any
+    /// other kind.
+    ///
+    /// # Errors
+    /// `Corrupt` if the word is not a count; `NoMemory`.
+    pub fn devices<M: Mem>(self, m: &M) -> Result<u32, Fault> {
+        if self.kind(m)? != ObjectType::DmaDomain {
+            return Ok(0);
+        }
+        small(self, get(m, self, header::ATTACHED_DEVICES)?)
+    }
+
+    pub(crate) fn set_devices<M: Mem>(self, m: &mut M, n: u32) -> Result<(), Fault> {
+        self.expect(m, ObjectType::DmaDomain)?;
+        put(m, self, header::ATTACHED_DEVICES, u64::from(n))
+    }
+
     /// Address space: its page of trap stubs, once registered. `None`
     /// before, and for any other kind.
     ///

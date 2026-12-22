@@ -25,8 +25,8 @@
 
 use columen_abi::ObjectType;
 use columen_core::{
-    ArrayMem, Boot, CoreMemory, DeviceMemory, DevicePlace, Hardware, Header, Kernel, Keys, Mem,
-    MoreMemory, Phys, Ran, SlotAt, SlotName, Stop, Waiting, BOOT_UNTYPED_INDEX, HEADER_BYTES,
+    ArrayMem, Boot, CoreMemory, DeviceMemory, DevicePlace, Groups, Hardware, Header, Kernel, Keys,
+    Mem, MoreMemory, Phys, Ran, SlotAt, SlotName, Stop, Waiting, BOOT_UNTYPED_INDEX, HEADER_BYTES,
     HEADER_WORDS, ROOT_CNODE_INDEX, SLOT_BYTES, SLOT_WORDS,
 };
 use columen_model::{
@@ -83,7 +83,12 @@ const CORE_WORDS: u64 = 3 * (12 + 6 * (columen_model::RECORD_ROOM as u64) + 2 * 
 /// object, each unlike any other word in the world.
 const KERNEL_HALF_BASE: u64 = CORE_BASE + CORE_WORDS * 8;
 const KERNEL_HALF_WORDS: u64 = 256;
-const _: () = assert!(KERNEL_HALF_BASE + KERNEL_HALF_WORDS * 8 <= MEMORY2_BASE);
+/// The Device objects of a world with the control objects: a header
+/// for each group of devices, after the kernel's half.
+const GROUP_HEADERS: u64 =
+    (KERNEL_HALF_BASE + KERNEL_HALF_WORDS * 8 + HEADER_BYTES - 1) / HEADER_BYTES * HEADER_BYTES;
+const GROUPS: usize = 2;
+const _: () = assert!(GROUP_HEADERS + GROUPS as u64 * HEADER_BYTES <= MEMORY2_BASE);
 const WORDS: usize = ((MEMORY2_BASE + (1 << MEMORY2_BITS) - BASE) / 8) as usize;
 
 /// Entry `i` of the kernel's half.
@@ -131,6 +136,12 @@ enum Op {
     /// A DMA domain from the memory, by the control capability, into
     /// the third slot.
     MakeDomain(SlotRef, SlotRef, SlotRef),
+    /// The Device of the group with this number, by the control
+    /// capability, into the last slot.
+    IssueDevice(SlotRef, u16, SlotRef),
+    /// The DMA domain in front of the device, and no longer.
+    Attach(SlotRef, SlotRef),
+    Detach(SlotRef, SlotRef),
     Unmap(SlotRef),
     Seal(SlotRef),
     /// The page of trap stubs of the space: the frame, and whether a
@@ -200,7 +211,8 @@ fn addr(a: A) -> columen_abi::SlotAddr {
     }
 }
 
-const ALL_KINDS: [Kind; 14] = [
+const ALL_KINDS: [Kind; 15] = [
+    Kind::Device,
     Kind::Untyped,
     Kind::CNode,
     Kind::Endpoint,
@@ -241,6 +253,12 @@ fn accepts(a: Accept) -> columen_core::Accept {
 
 #[derive(Default, Debug)]
 struct Seen {
+    /// Devices issued, issued for a group that had one before,
+    /// attached and taken away by a call.
+    devices_issued: u64,
+    devices_again: u64,
+    attached: u64,
+    detached: u64,
     /// Waiting: states seen with a caller in a queue, a receiver in a
     /// queue, a caller held for its answer; with a thread whose wait
     /// was ended from outside, whose endpoint or Reply object went,
@@ -608,6 +626,11 @@ impl World {
         } else {
             model
         };
+        let model = if full {
+            model.with_group_count(GROUPS as u16)
+        } else {
+            model
+        };
         let mut mem = Memory::new(Phys::new(BASE).unwrap(), JUNK);
         let template = Phys::new(KERNEL_HALF_BASE).unwrap();
         for i in 0..KERNEL_HALF_WORDS {
@@ -633,6 +656,10 @@ impl World {
         }];
         let boot = Boot {
             kernel_half: Some(template),
+            groups: full.then(|| Groups {
+                base: Phys::new(GROUP_HEADERS).unwrap(),
+                count: GROUPS as u16,
+            }),
             owned: &[],
             more: &second[..usize::from(more)],
             root_header: Phys::new(ROOT_HEADER).unwrap(),
@@ -1287,6 +1314,43 @@ impl World {
                     .endorse(self.name(*frame), self.name(*grant), self.name(*dst));
                 (from_model(m, |()| true), from_kernel(k, |()| true))
             }
+            Op::IssueDevice(control, group, dst) => {
+                let m = self.model.issue_device(*control, *group, *dst);
+                let k = self
+                    .kernel
+                    .issue_device(self.name(*control), *group, self.name(*dst));
+                if m.is_ok() && k.is_ok() {
+                    let obj = self.model.slot_view(*dst).unwrap().cap.unwrap().obj;
+                    let h = self.kernel.cap(self.slot_at(*dst)).unwrap().unwrap().object;
+                    assert_eq!(self.kernel.group(*group).unwrap(), Some(h));
+                    assert_eq!(self.kernel.group_of(h).unwrap(), *group);
+                    assert_eq!(self.model.group_of(obj), Some(*group));
+                    if self.old_headers.remove(&h.at().raw()) {
+                        self.seen.devices_again += 1;
+                    }
+                    assert!(self.headers.insert(obj.0, h).is_none());
+                    self.seen.devices_issued += 1;
+                }
+                (from_model(m, |()| true), from_kernel(k, |()| true))
+            }
+            Op::Attach(domain, device) => {
+                let m = self.model.attach(*domain, *device);
+                let k = self.kernel.attach(self.name(*domain), self.name(*device));
+                if m.is_ok() {
+                    self.seen.attached += 1;
+                }
+                (from_model(m, |()| true), from_kernel(k, |()| true))
+            }
+            Op::Detach(domain, device) => {
+                let m = self.model.detach_from(*domain, *device);
+                let k = self
+                    .kernel
+                    .detach_from(self.name(*domain), self.name(*device));
+                if m.is_ok() {
+                    self.seen.detached += 1;
+                }
+                (from_model(m, |()| true), from_kernel(k, |()| true))
+            }
             Op::MakeDomain(untyped, control, dst) => {
                 let m = self.model.make_dma_domain(*untyped, *control, *dst);
                 let k = self.kernel.make_dma_domain(
@@ -1740,7 +1804,7 @@ impl World {
             assert_eq!(h.kind(mem).unwrap(), kind_of(kind), "{ctx}");
             if matches!(
                 kind,
-                Kind::ExecGrant | Kind::IommuControl | Kind::SchedControl
+                Kind::ExecGrant | Kind::IommuControl | Kind::SchedControl | Kind::Device
             ) {
                 // A control object is its header and nothing else; the
                 // model gives it a size only to have one.
@@ -1922,6 +1986,15 @@ impl World {
                     }
                 }
                 Kind::Frame | Kind::ExecGrant | Kind::IommuControl | Kind::SchedControl => {}
+                Kind::Device => {
+                    assert_eq!(
+                        h.attached(mem, KEYS).unwrap(),
+                        self.model
+                            .attached_to(ObjId(id))
+                            .map(|d| self.headers[&d.0]),
+                        "domain: {ctx}"
+                    );
+                }
                 Kind::Reply => {
                     assert_eq!(
                         h.held(mem, KEYS).unwrap(),
@@ -1941,6 +2014,11 @@ impl World {
                     }
                 }
                 Kind::AddressSpace | Kind::DmaDomain => {
+                    assert_eq!(
+                        h.devices(mem).unwrap(),
+                        self.model.devices_of(ObjId(id)).unwrap_or(0),
+                        "devices: {ctx}"
+                    );
                     assert_eq!(
                         h.top(mem, KEYS).unwrap(),
                         self.model.table_of(ObjId(id)).map(|t| self.headers[&t.0]),
@@ -2612,6 +2690,8 @@ struct Pointer {
 enum DeviceCommand {
     Pages(u64, u64, u8),
     Domain(u64),
+    /// Forget what was read of the group's entry in the device table.
+    Entry(u16),
     /// Report completion with this number.
     Wait(u64),
 }
@@ -2626,6 +2706,12 @@ struct Hw {
     iowalk: Option<Pointer>,
     /// Commands the IOMMU has not completed.
     pending: Vec<DeviceCommand>,
+    /// The device table, as the kernel had it written: the domain in
+    /// front of each group, by header. And what the IOMMU has read of
+    /// it and remembers.
+    table: [Option<u64>; GROUPS],
+    entries: [Option<u64>; GROUPS],
+    device_sets: u64,
     /// The top table each core walks from, and the thread whose
     /// registers each has loaded, by header; as the kernel said.
     roots: [Option<u64>; CORES],
@@ -2876,6 +2962,18 @@ impl Hardware for Hw {
         self.pending.push(DeviceCommand::Domain(domain.at().raw()));
     }
 
+    fn device_set<M: Mem>(&mut self, mem: &M, group: u16, domain: Option<Header>) {
+        self.device_sets += 1;
+        if let Some(under) = &mut self.under {
+            let did = under.told(0, |m| m.device_set(mem, group, domain));
+            assert_eq!(did, []);
+        }
+        // Only a domain that still stands is put in front of a group.
+        assert!(domain.is_none_or(|d| d.kind(mem).unwrap() == ObjectType::DmaDomain));
+        self.table[usize::from(group)] = domain.map(|d| d.at().raw());
+        self.pending.push(DeviceCommand::Entry(group));
+    }
+
     fn device_wait(&mut self, serial: u64) {
         assert!(self
             .pending
@@ -2979,6 +3077,14 @@ impl Hardware for Hw {
 /// What the run with cores saw.
 #[derive(Default, Debug)]
 struct CoreSeen {
+    /// Calls that attached a device or took one away and waited for
+    /// the IOMMU; a device refused though its mapping was there,
+    /// because no group stood behind the domain; one let through for
+    /// a group the kernel had already taken from the domain.
+    attach_waited: u64,
+    detach_waited: u64,
+    device_blocked: u64,
+    device_late: u64,
     trap_calls: u64,
     trap_dispatches: u64,
     trap_faults: u64,
@@ -3359,6 +3465,34 @@ impl World {
                     Note::Nothing,
                 )
             }
+            Op::IssueDevice(control, group, dst) => {
+                let (c, d) = (self.name(control), self.name(dst));
+                (
+                    KernelCall::IssueDevice {
+                        control,
+                        group,
+                        dst,
+                    },
+                    Box::new(move |k: &mut K| done(k.issue_device(c, group, d))),
+                    Note::Domain(dst),
+                )
+            }
+            Op::Attach(domain, device) => {
+                let (d, v) = (self.name(domain), self.name(device));
+                (
+                    KernelCall::Attach { domain, device },
+                    Box::new(move |k: &mut K| done(k.attach(d, v))),
+                    Note::Nothing,
+                )
+            }
+            Op::Detach(domain, device) => {
+                let (d, v) = (self.name(domain), self.name(device));
+                (
+                    KernelCall::Detach { domain, device },
+                    Box::new(move |k: &mut K| done(k.detach_from(d, v))),
+                    Note::Nothing,
+                )
+            }
             Op::MakeDomain(untyped, control, dst) => {
                 let (u, c, d) = (self.name(untyped), self.name(control), self.name(dst));
                 (
@@ -3453,6 +3587,13 @@ impl World {
         );
         cored.say(format!("  {m:?}"));
         cored.seen.calls += 1;
+        if m == JoinOutcome::Waiting {
+            match op {
+                Op::Attach(..) => cored.seen.attach_waited += 1,
+                Op::Detach(..) => cored.seen.detach_waited += 1,
+                _ => {}
+            }
+        }
         match m {
             JoinOutcome::Waiting => {
                 cored.seen.waited += 1;
@@ -3877,6 +4018,24 @@ impl World {
     fn device_touch(&mut self, slot: SlotRef) -> bool {
         let found = self.walk_to(slot, true);
         let cored = self.cored.as_deref_mut().unwrap();
+        // The IOMMU reads the entry of each group the domain stands in
+        // front of, and lets through a device it remembers the domain
+        // for, whether or not it still stands there.
+        let walked = found.is_some();
+        let found = found.filter(|(held, _)| {
+            let hw = &mut cored.hw;
+            for (read, written) in hw.entries.iter_mut().zip(hw.table) {
+                if written == Some(held.space) {
+                    *read = written;
+                }
+            }
+            hw.entries.contains(&Some(held.space))
+        });
+        cored.seen.device_blocked += u64::from(walked && found.is_none());
+        if let Some((held, _)) = found {
+            let stands = cored.hw.table.contains(&Some(held.space));
+            cored.seen.device_late += u64::from(!stands);
+        }
         let m = match cored.joined.step(JoinStep::DeviceTouch { slot }) {
             Ok(JoinOutcome::Loaded) => true,
             Ok(JoinOutcome::Fault) => false,
@@ -3926,6 +4085,7 @@ impl World {
             }
             _ => None,
         };
+        let found = found.filter(|held| core.is_some() || hw.entries.contains(&Some(held.space)));
         let cored = self.cored.as_deref_mut().unwrap();
         let m = match cored.joined.step(JoinStep::CachedTouch { core, slot }) {
             Err(JoinError::NotEnabled) => return None,
@@ -3994,6 +4154,7 @@ impl World {
                 DeviceCommand::Domain(domain) => {
                     drop_space(&mut hw.iotlb, &mut hw.iowalk, domain);
                 }
+                DeviceCommand::Entry(group) => hw.entries[usize::from(group)] = None,
                 DeviceCommand::Wait(serial) => reported = Some(serial),
             }
         }
@@ -4426,6 +4587,9 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
             | Op::Endorse(..)
             | Op::Bind(..)
             | Op::MakeDomain(..)
+            | Op::IssueDevice(..)
+            | Op::Attach(..)
+            | Op::Detach(..)
             | Op::SetSpace(..)
             | Op::SetRoot(..)
             | Op::BindSched(..)
@@ -4483,6 +4647,9 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
         | Op::Endorse(..)
         | Op::Bind(..)
         | Op::MakeDomain(..)
+        | Op::IssueDevice(..)
+        | Op::Attach(..)
+        | Op::Detach(..)
         | Op::SetSpace(..)
         | Op::SetRoot(..)
         | Op::BindSched(..)
@@ -4520,6 +4687,23 @@ fn space_slot(w: &World, rng: &mut Rng) -> SlotRef {
 
 /// A call about page tables, for a world that has memory for them.
 fn table_op(w: &World, rng: &mut Rng) -> Op {
+    if w.full && rng.chance(6) {
+        let domain = slot_of(w, rng, Kind::DmaDomain);
+        let device = slot_of(w, rng, Kind::Device);
+        return match rng.below(10) {
+            0..=3 => Op::IssueDevice(
+                if rng.chance(85) {
+                    slot_of(w, rng, Kind::IommuControl)
+                } else {
+                    full_slot(w, rng)
+                },
+                rng.below(GROUPS + 1) as u16,
+                empty_slot(w, rng),
+            ),
+            4..=7 => Op::Attach(domain, device),
+            _ => Op::Detach(domain, device),
+        };
+    }
     if w.full && rng.chance(3) {
         return Op::MakeDomain(
             untyped_slot(w, rng),
@@ -5534,6 +5718,10 @@ fn executable_mappings_come_and_go_alike_in_both() {
         total.trap_page_kept += s.trap_page_kept;
         total.mapped += s.mapped;
         total.endorsed += s.endorsed;
+        total.devices_issued += s.devices_issued;
+        total.devices_again += s.devices_again;
+        total.attached += s.attached;
+        total.detached += s.detached;
         total.bound += s.bound;
         total.ran_by_ticket += s.ran_by_ticket;
         total.ran_by_grant += s.ran_by_grant;
@@ -5555,6 +5743,15 @@ fn executable_mappings_come_and_go_alike_in_both() {
         "executable mappings were rare"
     );
     assert!(total.running > 0 && total.withdrawn > worlds / 8);
+    // Devices: issued, issued again for a group whose last one was
+    // gone, attached and taken away.
+    assert!(
+        total.devices_issued > 0
+            && total.devices_again > 0
+            && total.attached > 0
+            && total.detached > 0,
+        "devices: {total:?}"
+    );
     // Trap pages: registered beyond the ones each second world begins
     // with, seen mapped, and kept clear of a mapping that asked for
     // their address; and the page itself mapped there again.
@@ -5746,6 +5943,11 @@ fn dma_world_in(w: Box<World>) -> (Box<World>, ObjId, ObjId, ObjId) {
         domain,
     ))
     .unwrap();
+    // The first group's device stands behind the domain.
+    let device = at(third, 6);
+    w.apply(&Op::IssueDevice(S::iommu_control_slot(), 0, device))
+        .unwrap();
+    w.apply(&Op::Attach(domain, device)).unwrap();
     let make = |w: &mut World, kind, dsts: Vec<SlotRef>| {
         w.apply(&Op::Retype {
             untyped: S::BOOT_UNTYPED_SLOT,
@@ -8165,6 +8367,10 @@ fn three_cores_remove_wait_and_answer_alike_in_both() {
         total.faulted += s.faulted;
         total.loaded_by_pointer += s.loaded_by_pointer;
         total.device_loaded += s.device_loaded;
+        total.attach_waited += s.attach_waited;
+        total.detach_waited += s.detach_waited;
+        total.device_blocked += s.device_blocked;
+        total.device_late += s.device_late;
         total.served += s.served;
         total.iommu_served += s.iommu_served;
         total.retired += s.retired;
@@ -8186,6 +8392,16 @@ fn three_cores_remove_wait_and_answer_alike_in_both() {
     assert!(total.waited > worlds && total.retired > worlds);
     assert!(total.retired_preempted > 0 && total.still_waiting > 0);
     assert!(total.loaded > worlds && total.loaded_by_pointer > 0 && total.device_loaded > 0);
+    // Devices came and went: calls waited for the IOMMU both ways, a
+    // device was refused for want of a group behind its domain, and
+    // one got through after the kernel had taken it away.
+    assert!(
+        total.attach_waited > 0
+            && total.detach_waited > 0
+            && total.device_blocked > 0
+            && total.device_late > 0,
+        "{total:?}"
+    );
     assert!(total.served > worlds && total.iommu_served > 0 && total.asked_iommu > 0);
     assert!(total.kept_by_record > 0 && total.nothing_told > 0);
     assert!(usize::from(total.largest) >= columen_model::RECORD_FULL);

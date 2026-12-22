@@ -222,6 +222,12 @@ pub enum KernelCall {
         control: SlotRef,
         dst: SlotRef,
     },
+    /// `IommuControl.IssueDevice`.
+    IssueDevice {
+        control: SlotRef,
+        group: u16,
+        dst: SlotRef,
+    },
     /// `DMADomain.Attach`.
     Attach {
         domain: SlotRef,
@@ -862,11 +868,12 @@ impl<const O: usize> Naming<O> {
             *have |= *new;
         }
         self.device |= step.device;
+        // A device takes no room in a record: which groups a call
+        // changed is kept beside it, a bit for each group there is.
         let count = |list: &[Option<u64>; O]| list.iter().flatten().count();
         self.weight = count(&self.spaces)
             .saturating_add(count(&self.tables))
-            .saturating_add(self.mappings.iter().flatten().count())
-            .saturating_add(self.devices.iter().filter(|d| **d).count());
+            .saturating_add(self.mappings.iter().flatten().count());
         Ok(())
     }
 }
@@ -1210,6 +1217,11 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 control,
                 dst,
             } => done(caps.make_dma_domain(untyped, control, dst)),
+            KernelCall::IssueDevice {
+                control,
+                group,
+                dst,
+            } => done(caps.issue_device(control, group, dst)),
             KernelCall::Attach { domain, device } => done(caps.attach(domain, device)),
             KernelCall::Detach { domain, device } => done(caps.detach_from(domain, device)),
             KernelCall::Bind { grant, space, dst } => done(caps.bind_grant(grant, space, dst)),
@@ -2125,33 +2137,44 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 }
             }
         }
-        // Devices the call takes from a domain that stays: by
-        // `Detach`, or with the device's last capability. The IOMMU
-        // may remember the domain for each, and is told to forget it.
-        // (A domain that goes is named itself, and with it everything
-        // the IOMMU remembers of it.) A domain left with no device is
-        // named as well: all the IOMMU holds of it goes now, because
-        // nothing is sent to a unit for a domain no device is attached
-        // to (H5-6), so nothing could take it out later.
+        // Devices whose attachment the call changes. One taken from a
+        // domain that stays (by `Detach`, or with the device's last
+        // capability): the IOMMU may remember the domain for it, and
+        // is told to forget it. One attached: the IOMMU may remember
+        // that it is blocked, and the call is over only when the
+        // device gets through. (A domain that goes is named itself,
+        // and with it everything the IOMMU remembers of it.) A domain
+        // left with no device is named as well: all the IOMMU holds of
+        // it goes now, because nothing is sent to a unit for a domain
+        // no device is attached to (H5-6), so nothing could take it
+        // out later.
         let mut devices = [false; O];
         if self.rules.detach_waits {
             let pairs = caps.objs.iter().zip(after.objs.iter());
             for ((before, now), named) in pairs.zip(devices.iter_mut()) {
-                let Some((domain, born)) = before.attached else {
+                let was = before
+                    .attached
+                    .filter(|_| before.kind == Some(Kind::Device));
+                let is = now.attached.filter(|_| now.kind == Some(Kind::Device));
+                if was == is {
+                    continue;
+                }
+                let Some((domain, born)) = was else {
+                    *named = true;
+                    device = true;
                     continue;
                 };
-                let same = now.kind == Some(Kind::Device) && now.attached == before.attached;
                 let Some(left) = after.objs.get(usize::from(domain.0)) else {
                     return Err(JoinError::Internal);
                 };
                 let stays =
                     left.kind == Some(Kind::DmaDomain) && left.born == born && left.caps != 0;
-                if same || !stays {
+                if !stays && is.is_none() {
                     continue;
                 }
                 *named = true;
                 device = true;
-                if left.devices == 0 {
+                if stays && left.devices == 0 {
                     *spaces
                         .get_mut(usize::from(domain.0))
                         .ok_or(JoinError::Internal)? = Some(born);
@@ -2161,7 +2184,6 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         let count = |list: &[Option<u64>; O]| list.iter().flatten().count();
         let weight = count(&spaces).saturating_add(count(&tables));
         let weight = weight.saturating_add(mappings.iter().flatten().count());
-        let weight = weight.saturating_add(devices.iter().filter(|d| **d).count());
         if removed > ROOM {
             return Err(JoinError::Internal);
         }

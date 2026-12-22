@@ -140,6 +140,10 @@ pub trait Hardware {
     fn device_forget<M: Mem>(&mut self, mem: &M, domain: Header, vaddr: u64, bits: u8);
     /// Tell the IOMMU to forget everything of the DMA domain.
     fn device_forget_domain<M: Mem>(&mut self, mem: &M, domain: Header);
+    /// Tell the IOMMU that what the devices of this group ask goes
+    /// through the DMA domain from now on, or with none that all of it
+    /// is refused, and to forget which it was before.
+    fn device_set<M: Mem>(&mut self, mem: &M, group: u16, domain: Option<Header>);
     /// Queue, behind everything asked of the IOMMU so far, a request to
     /// report completion with this number: the serial number of the
     /// record that waits. The report comes back as
@@ -173,6 +177,7 @@ impl Hardware for Never {
     fn forget_space<M: Mem>(&mut self, _: &M, _: u32, _: Header) {}
     fn device_forget<M: Mem>(&mut self, _: &M, _: Header, _: u64, _: u8) {}
     fn device_forget_domain<M: Mem>(&mut self, _: &M, _: Header) {}
+    fn device_set<M: Mem>(&mut self, _: &M, _: u16, _: Option<Header>) {}
     fn device_wait(&mut self, _: u64) {}
     fn load_root<M: Mem>(&mut self, _: &M, _: u32, _: Option<Header>) {}
     fn load_registers<M: Mem>(&mut self, _: &M, _: u32, _: Header) {}
@@ -1405,6 +1410,8 @@ impl<M: Mem> Kernel<M> {
         self.count_step(entries);
         self.step_from = 0;
         let entries = entries.saturating_add(cb::THREADS.get(state));
+        // A device attached or taken away is told like a removal.
+        let entries = entries.saturating_add(u64::from(self.any_changed()));
         let progress = match result {
             // No refusal follows a removal.
             Err(Stop::Refused(_)) if entries != 0 => return Err(Fault::Corrupt(block).into()),
@@ -1431,6 +1438,13 @@ impl<M: Mem> Kernel<M> {
         let corrupt = Fault::Corrupt(block);
         let config = self.cores.ok_or(corrupt)?;
         let state = self.block_word(block, cb::STATE)?;
+        // A device attached or taken away is the IOMMU's to answer.
+        let state = cb::DEVICE
+            .set(
+                state,
+                u64::from(cb::DEVICE.get(state) != 0 || self.any_changed()),
+            )
+            .ok_or(corrupt)?;
         let then = match progress {
             Progress::Done => cb::THEN_DONE,
             Progress::Preempted => cb::THEN_PREEMPTED,
@@ -1438,6 +1452,12 @@ impl<M: Mem> Kernel<M> {
         self.set_block_word(block, cb::STATE, cb::THEN.set(state, then).ok_or(corrupt)?)?;
         self.posted = self.posted.checked_add(1).ok_or(corrupt)?;
         self.set_block_word(block, cb::SERIAL, self.posted)?;
+        // What each group whose attachment the call changed is
+        // attached to now, before anything of a domain is forgotten:
+        // a device that is blocked first brings nothing back.
+        if self.any_changed() {
+            self.tell_groups(hw)?;
+        }
         // This core forgets at once; the IOMMU is told now and answers
         // in its own time.
         self.forget_all(core, block, hw, true)?;
@@ -1471,6 +1491,25 @@ impl<M: Mem> Kernel<M> {
         if running != 0 {
             hw.interrupt(running);
         }
+        Ok(())
+    }
+
+    /// Tell the IOMMU where each group stands whose attachment the
+    /// call changed. A group whose Device object is gone is attached
+    /// to nothing.
+    fn tell_groups<H: Hardware>(&mut self, hw: &mut H) -> Result<(), Fault> {
+        let count = self.groups.map_or(0, |g| g.count);
+        for n in 0..count {
+            if !self.is_changed(n) {
+                continue;
+            }
+            let domain = match self.group(n)? {
+                Some(device) => device.attached(&self.mem, self.keys)?,
+                None => None,
+            };
+            hw.device_set(&self.mem, n, domain);
+        }
+        self.changed = Default::default();
         Ok(())
     }
 
@@ -1715,6 +1754,7 @@ mod tests {
                 record_full: 2,
             }),
             kernel_half: None,
+            groups: None,
             owned: &[],
             more: &[],
         };
