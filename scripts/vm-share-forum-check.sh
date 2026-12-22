@@ -51,7 +51,7 @@ g "uname -m | grep -qxE 'arm64|aarch64' || grep -q AVX2 /var/run/dmesg.boot" || 
 
 if [ "${BUILD:-1}" = 1 ]; then
   echo "== cross-build"
-  RF=$(cd "$ROOT" && sh -c '. ./scripts/cloud-vm.sh >/dev/null 2>&1; printf %s "$CROSS_RUSTFLAGS"' sh env)
+  RF=$(cd "$ROOT" && sh -c '. ./scripts/cloud-vm.sh >/dev/null 2>&1; printf %s "$CROSS_RUSTFLAGS"' "$ROOT/scripts/cloud-vm.sh" env)
   [ -n "$RF" ] || die "no CROSS_RUSTFLAGS (cloud-vm.sh setup first)"
   (cd "$ROOT/portcullis" && TESSERA_CORE_LIB="$ROOT/atrium-tessera/core" RUSTFLAGS="$RF" \
       cargo build --quiet --release --target $T) || die "portcullis cross-build"

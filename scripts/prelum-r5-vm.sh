@@ -99,7 +99,7 @@ if [ "$(uname -s)" = Darwin ]; then
     unset RUSTFLAGS
 else
     SYSROOT="${SYSROOT:-$VMDIR/sysroot}"
-    CROSS_RUSTFLAGS=$(cd "$ROOT" && sh -c '. ./scripts/cloud-vm.sh >/dev/null 2>&1; printf %s "$CROSS_RUSTFLAGS"' sh env)
+    CROSS_RUSTFLAGS=$(cd "$ROOT" && sh -c '. ./scripts/cloud-vm.sh >/dev/null 2>&1; printf %s "$CROSS_RUSTFLAGS"' "$ROOT/scripts/cloud-vm.sh" env)
     [ -n "$CROSS_RUSTFLAGS" ] || die "cloud-vm.sh env"
     export CC_aarch64_unknown_freebsd=clang AR_aarch64_unknown_freebsd=llvm-ar
 fi

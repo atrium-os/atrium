@@ -32,7 +32,7 @@ V() { "$ROOT/scripts/vssh" "$@"; }
 K="-i $HOME/.ssh/fresco_bsd_ed25519 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
 
 echo "== build"
-CROSS_RUSTFLAGS=$(cd "$ROOT" && ARCH=amd64 sh -c '. ./scripts/cloud-vm.sh >/dev/null; printf %s "$CROSS_RUSTFLAGS"' sh env)
+CROSS_RUSTFLAGS=$(cd "$ROOT" && ARCH=amd64 sh -c '. ./scripts/cloud-vm.sh >/dev/null; printf %s "$CROSS_RUSTFLAGS"' "$ROOT/scripts/cloud-vm.sh" env)
 ( cd "$ROOT/capsa" && RUSTFLAGS="$CROSS_RUSTFLAGS" cargo build -q --release --target $TRIPLE -p capsa-fuse --no-default-features --bin atrium-fuse-hostile ) || { echo "build failed"; exit 1; }
 B="$ROOT/capsa/target/$TRIPLE/release/atrium-fuse-hostile"
 V true || { echo "the VM does not answer"; exit 1; }

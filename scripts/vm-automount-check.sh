@@ -50,7 +50,7 @@ V true >/dev/null 2>&1 || { echo "the VM does not answer over ssh (scripts/cloud
 V 'usbconfig list >/dev/null 2>&1' || { echo "the VM has no USB controller (VAAHANA_EXTRA=\"--xhci\")"; echo "automount: 1 failed"; exit 1; }
 
 echo "== cross-build"
-CROSS_RUSTFLAGS=$(cd "$ROOT" && ARCH=amd64 sh -c '. ./scripts/cloud-vm.sh >/dev/null; printf %s "$CROSS_RUSTFLAGS"' sh env)
+CROSS_RUSTFLAGS=$(cd "$ROOT" && ARCH=amd64 sh -c '. ./scripts/cloud-vm.sh >/dev/null; printf %s "$CROSS_RUSTFLAGS"' "$ROOT/scripts/cloud-vm.sh" env)
 ( cd "$ROOT/portcullis" && RUSTFLAGS="$CROSS_RUSTFLAGS" cargo build -q --release --target $TRIPLE -p jaild -p portcullisd --bin atrium-jaild --bin atrium-portcullisd-jclient ) || { echo "jaild build failed"; exit 1; }
 ( cd "$ROOT/dispensator" && RUSTFLAGS="$CROSS_RUSTFLAGS" cargo build -q --release --target $TRIPLE --bins ) || { echo "dispensator build failed"; exit 1; }
 # The Tessera core (Tessera sticks, read-only) for the guest, from core/Makefile's SRCS.

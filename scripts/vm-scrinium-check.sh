@@ -46,7 +46,7 @@ V true >/dev/null 2>&1 || { echo "the VM does not answer over ssh"; echo "scrini
 V 'test -x /usr/local/bin/atrium-dispensatord && test -x /root/am/atrium-portcullisd-jclient' || { echo "run scripts/vm-automount-check.sh first"; echo "scrinium: 1 failed"; exit 1; }
 
 echo "== cross-build"
-CROSS_RUSTFLAGS=$(cd "$ROOT" && ARCH=amd64 sh -c '. ./scripts/cloud-vm.sh >/dev/null; printf %s "$CROSS_RUSTFLAGS"' sh env)
+CROSS_RUSTFLAGS=$(cd "$ROOT" && ARCH=amd64 sh -c '. ./scripts/cloud-vm.sh >/dev/null; printf %s "$CROSS_RUSTFLAGS"' "$ROOT/scripts/cloud-vm.sh" env)
 xb() { (cd "$ROOT/$1" && RUSTFLAGS="$CROSS_RUSTFLAGS" cargo build -q --release --target $TRIPLE $2) || { echo "build of $1 failed"; echo "scrinium: 1 failed"; exit 1; }; }
 xb frescod "--bin frescod"
 xb limen "--bin limend"

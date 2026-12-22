@@ -75,7 +75,7 @@ V true >/dev/null 2>&1 || { echo "the VM does not answer over ssh (scripts/cloud
 
 echo "== cross-build"
 # (cloud-vm.sh reads its verb from $1, so source it with "env" as $1.)
-CROSS_RUSTFLAGS=$(cd "$ROOT" && ARCH=$ARCH VMDIR=$VMDIR sh -c '. ./scripts/cloud-vm.sh >/dev/null; printf %s "$CROSS_RUSTFLAGS"' sh env)
+CROSS_RUSTFLAGS=$(cd "$ROOT" && ARCH=$ARCH VMDIR=$VMDIR sh -c '. ./scripts/cloud-vm.sh >/dev/null; printf %s "$CROSS_RUSTFLAGS"' "$ROOT/scripts/cloud-vm.sh" env)
 ( cd "$ROOT/sigillum" && RUSTFLAGS="$CROSS_RUSTFLAGS" cargo build -q --release --target $TRIPLE \
     -p sigillumd -p sigillum-fido --bins --example sigillum-probe ) || { echo "build failed"; exit 1; }
 B=$ROOT/sigillum/target/$TRIPLE/release

@@ -75,7 +75,7 @@ trap cleanup EXIT INT TERM
 
 STAGE=build
 say "$STAGE (cross, on this host)"
-CROSS_RUSTFLAGS=$(cd "$ROOT" && sh -c '. ./scripts/cloud-vm.sh >/dev/null 2>&1; printf %s "$CROSS_RUSTFLAGS"' sh env)
+CROSS_RUSTFLAGS=$(cd "$ROOT" && sh -c '. ./scripts/cloud-vm.sh >/dev/null 2>&1; printf %s "$CROSS_RUSTFLAGS"' "$ROOT/scripts/cloud-vm.sh" env)
 [ -n "$CROSS_RUSTFLAGS" ] || die "cloud-vm.sh env"
 export CC_aarch64_unknown_freebsd=clang AR_aarch64_unknown_freebsd=llvm-ar
 export CFLAGS_aarch64_unknown_freebsd="--target=aarch64-unknown-freebsd --sysroot=$VMDIR/sysroot"
