@@ -3404,6 +3404,29 @@ Review of 2de36fe (no High). Asked for and built:
   run under the translator is not evidence for anything the processor
   checks and the translator does not; a step that touches processor
   state is closed only by the run under KVM.
+- **C-H4-18: siblings of C-H4-17** (the review's list, 2026-12-22):
+  what a processor writes or checks and the translator does not. Each
+  wants a host test over every word the builders make, and the run
+  under KVM. (1) accessed bits in every descriptor of the kernel's own
+  table: **done**, all four are marked, values in the test. (2) the
+  task state segment's busy mark at `LTR`: the table must be writable
+  then, one such descriptor per table, one `LTR` per core: holds as
+  built (the box runs 3 cores), no test of its own yet. (3) accessed
+  and dirty marks in page tables against word-for-word compares:
+  **open**. (4) reserved bits by level, nothing above the processor's
+  address width, no-execute only once it is enabled, in the start code
+  before paging: **open**. (5) the start code pushes nothing before it
+  has the kernel's stack: holds as built (the first push follows the
+  load of the stack). (6) the saved area of extended registers aligned
+  to 64 bytes: **open** (runs on the box, no test names it). (7) the
+  end-of-interrupt register written as 0 only, reserved bits of the
+  command, local vector and priority registers clear: **open**. (8)
+  reserved bits of model-specific registers (the predictor's, the page
+  attribute table, range masks, the extended features register):
+  **open**. (9) the user's selectors at level 3, both: tested.
+  Also from the review: the lock is held 0.9 to 2.7 ms by one entry in
+  a test image because lines are written inside the hold; writes move
+  outside before the scheduler, and it is measured again (**open**).
   **C-H4-1** was open until the third batch. 38 planted faults: 36 found at once, two (a caller that keeps looking with the lock; start tables taken above 4 GiB) after a test was sharpened for each.
 - A fault of the first program stops the machine until faults are messages:
   accepted, the root task is in the critical set.

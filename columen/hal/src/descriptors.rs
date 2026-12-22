@@ -183,6 +183,8 @@ const EXECUTABLE: u64 = 1 << 43;
 const USABLE: u64 = 1 << 41;
 const LONG: u64 = 1 << 53;
 const USER: u64 = 3 << 45;
+/// A code or data segment has been loaded before.
+const ACCESSED: u64 = 1 << 40;
 
 /// The segment table of one core, whose task state segment is at
 /// `tss`: nothing, kernel code, kernel data, user data, user code,
@@ -192,8 +194,12 @@ const USER: u64 = 3 << 45;
 /// flag.
 #[must_use]
 pub fn gdt(tss: u64) -> [u64; GDT_WORDS] {
-    let code = PRESENT | NOT_SYSTEM | EXECUTABLE | USABLE | LONG;
-    let data = PRESENT | NOT_SYSTEM | USABLE;
+    // Marked accessed from the start: a processor that loads a
+    // segment not so marked writes the mark into this table, which
+    // must then be writable wherever it is mapped (quirks register,
+    // Q-31a).
+    let code = PRESENT | NOT_SYSTEM | EXECUTABLE | USABLE | LONG | ACCESSED;
+    let data = PRESENT | NOT_SYSTEM | USABLE | ACCESSED;
     // An available 64-bit task state segment: kind 9, its limit the
     // last byte, its base in three pieces and the word after.
     let limit = u64::from(TSS_BYTES).saturating_sub(1);
@@ -339,10 +345,10 @@ mod tests {
     fn the_segments_are_64_bit_code_and_data_for_the_kernel_and_the_user() {
         let g = gdt(0);
         assert_eq!(g[0], 0);
-        assert_eq!(g[1], 0x0020_9a00_0000_0000);
-        assert_eq!(g[2], 0x0000_9200_0000_0000);
-        assert_eq!(g[3], 0x0000_f200_0000_0000);
-        assert_eq!(g[4], 0x0020_fa00_0000_0000);
+        assert_eq!(g[1], 0x0020_9b00_0000_0000);
+        assert_eq!(g[2], 0x0000_9300_0000_0000);
+        assert_eq!(g[3], 0x0000_f300_0000_0000);
+        assert_eq!(g[4], 0x0020_fb00_0000_0000);
         // Each selector names its entry, the user's with level 3.
         assert_eq!(usize::from(KERNEL_CODE >> 3), 1);
         assert_eq!(usize::from(KERNEL_DATA >> 3), 2);
