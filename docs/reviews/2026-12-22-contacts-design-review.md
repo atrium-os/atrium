@@ -182,3 +182,17 @@ logical line grows, `qp_soft` re-runs `split_once(':')` and
 128K × 128 KiB ≈ 16 G byte operations before the 256 KiB cap is reached.
 The silence timeout bounds it to a decoder kill, but that loses the
 whole import. Work out the QP flag once, when the logical line starts.
+
+C1-L1 to L4 are fixed in `a9c38e8b7`:
+- 2.1 extras are stored as 4.0 text, and there is a round-trip test.
+- `put_new` (PutMany) refuses a set id, counts against `MAX_CARDS`
+  inside the transaction, checks `Alike` against the words index
+  (including earlier cards in the same batch), and answers per card,
+  with a test that batches fit `MAX_REQUEST`.
+- The registry is re-read only when its (ino, len, ctime, mtime)
+  changes. The registry is replaced atomically, so a new inode is seen.
+- N's prefix and suffix are kept.
+- The QP flag is computed once, and the 100 KB head × 200k test passes
+  quickly.
+Suites pass: album 2+14, decoder 2+6, contacts 2+6. Nothing open before
+C2.
