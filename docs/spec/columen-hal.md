@@ -2510,9 +2510,19 @@ C-H-3); C-H4-10 and C-H4-1, with the test thread on a second core.
   the one of a run under a hypervisor on the processor, not the emulator's.
   The stacks: at most 1120 of 8192 bytes on each interrupt stack, 6664 of 16384
   on the call stack with a fault of the kernel's own inside an entry.
-- **Not built:** a smoke boot of a core that gives up waiting for the lock
-  (`Stuck`); the host tests of the lock cover the words, no image shows them.
-- **Numbers.** 592 tests; smoke 106 checks; unsafe lines: the first program 12
+- **A core that gives up the lock** (C-H4-16, closed after the review of
+  5c74a9c). A smoke image (`--smoke-stuck`) has the third processor take the
+  lock and spin: the boot core waits its bound, says which number waited, which
+  was served and on which core, and stops the machine, once.
+- **Whose state an entry uses** (the same review). The state an entry from a
+  program works on is found from the stack the entry is on; its number is
+  compared with the core that stack is, and anything else is a stop.
+- **For the scheduler** (the same review, not built): a thread given to a core
+  that runs a program waits here until that core idles, which is right for a
+  test and wrong for a scheduler. A wake-up that reaches a core in a program
+  has to be acted on at that serve, as a decision to preempt: with no timer,
+  "until the thread blocks" can be for ever.
+- **Numbers.** 592 tests; smoke 110 checks; unsafe lines: the first program 12
   (one names the type of the counting code's address). Planted faults: 13 on
   the host, 12 found; the one not found (a note taken for a thread whose
   capabilities are gone) is refused a second time by `dispatch`. One in the

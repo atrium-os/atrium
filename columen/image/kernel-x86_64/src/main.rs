@@ -735,7 +735,7 @@ extern "sysv64" fn arrived(handed: u64) -> ! {
     // the core halts until it is asked, and takes the lock only then
     // (the review's point on 91f1795). A smoke image whose first
     // started core stops the machine has it go on at once.
-    #[cfg(not(feature = "smoke-stop"))]
+    #[cfg(not(any(feature = "smoke-stop", feature = "smoke-stuck")))]
     local.hw.cpu_mut().idle();
     waiting(local, &mut serial)
 }
@@ -761,6 +761,18 @@ fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
             core::hint::spin_loop();
         }
         stopped(local.hw.cpu_mut(), serial)
+    }
+    // A smoke image has the last processor of three take the
+    // kernel's lock and keep it: the boot core, which comes for it
+    // next, gives up after its wait and says who had it.
+    #[cfg(feature = "smoke-stuck")]
+    if local.number == 2 {
+        if let Ok(shared) = local.lock() {
+            core::mem::forget(shared);
+        }
+        loop {
+            core::hint::spin_loop();
+        }
     }
     loop {
         let why = match local.lock() {
@@ -1609,6 +1621,12 @@ extern "sysv64" fn columen_trap(frame: &mut Frame, own: u64) {
             // the program at once: nothing else names it from then
             // on.
             let why = match unsafe { entered.kept::<Local>(own, frame) } {
+                // The state is this core's only if the stack the
+                // entry is on says the same core: nothing else
+                // chooses it (the review's point on 5c74a9c).
+                Some(local) if Some(local.number) != number => {
+                    "an entry found the state of another core"
+                }
                 Some(local) => {
                     match from_program(local, frame, entry, bases, exchanged, &mut serial) {
                         Ok(()) => return,

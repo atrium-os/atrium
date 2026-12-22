@@ -19,7 +19,7 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin columen-smoke 106
+gate_begin columen-smoke 110
 
 OVMF_DIR="${OVMF_DIR:-/usr/share/OVMF}"
 QEMU="${COLUMEN_QEMU:-qemu-system-x86_64}"
@@ -354,5 +354,18 @@ check "the first program was told which processor does not run, and why" 1 \
 check "nothing else of the program failed, and a call still waited for the core that runs" 1 \
     "$( [ "$(has 'FAILED')" = 1 ] && [ "$(has '^COLUMEN-TEST last-call ok$')" = 1 ] \
         && has '^columen: TEST [0-9]* calls waited for other cores to forget what they took away; core 1 answered [1-9]' || echo 0)"
+
+# A core that keeps the kernel's lock: the last processor takes it
+# and spins. The boot core, which comes for it next, waits as long as
+# a core waits, gives up, says which number waited, which was served
+# and on which core, and stops the machine: once, with nothing after.
+STUCK="$(sh "$ROOT/scripts/columen-image.sh" --smoke-stuck)" || gate_abort "the images did not build"
+boot "$STUCK" "$LOG.stuck"
+check "a core that keeps the lock: the run ended through the exit port, stopped" 35 "$code"
+check "the core that gave up said who waited and who had the lock: core 2" 1 \
+    "$(has "^columen: the kernel's lock: number [1-9][0-9]* waited while number [0-9][0-9]* had it, on core 2\$")"
+check "and stopped the machine, once, after saying that it does" 1,1 \
+    "$(has '^columen: STOP .*the wait for the kernel.s lock was given up'),$(has '^columen: STOP')"
+check "nothing went on: no first program" 0 "$(has '^columen: leaving for the first program\|^columen: idle')"
 echo "serial log: $LOG"
 gate_end

@@ -3387,8 +3387,13 @@ Review of 2de36fe (no High). Asked for and built:
   back to a program when it runs none (host test with two machines;
   image test on a second core; planted in the image and found).
   **C-H4-15 closed** (quirk Q-31). H4-7 built for test images only.
-  **C-H4-16 (Low, open, mine):** no image shows a core giving up its
-  wait for the lock.
+  **C-H4-16 (Low, mine):** no image showed a core giving up its wait
+  for the lock.
+- **5c74a9c reviewed (2026-12-22): no High.** C-H4-1 and C-H4-15
+  closed. Taken: an entry compares the number of the state it found
+  with the core its stack is; **C-H4-16 closed** by a smoke image whose
+  third processor keeps the lock; for the scheduler, a wake-up that
+  reaches a core in a program is acted on at that serve (design §10v).
   **C-H4-1** was open until the third batch. 38 planted faults: 36 found at once, two (a caller that keeps looking with the lock; start tables taken above 4 GiB) after a test was sharpened for each.
 - A fault of the first program stops the machine until faults are messages:
   accepted, the root task is in the critical set.
