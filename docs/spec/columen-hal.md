@@ -2801,6 +2801,10 @@ C-H-3); C-H4-10 and C-H4-1, with the test thread on a second core.
   run, no line that begins with anything but the kernel's or the program's
   mark (the same check finds the three mixed lines of 8151f84), the lock held
   0.11 to 0.15 ms at most.
+  **f961a3d** (the serial port itself keeps a line and sends it with the turn;
+  `committed-f961a3d/`): the same nine runs, every line whole, each log ending
+  with `columen: idle` and nothing left unsent, the lock held 0.11 to 0.20 ms
+  at most.
 - **Numbers.** 592 tests; smoke 110 checks; unsafe lines: the first program 12
   (one names the type of the counting code's address). Planted faults: 13 on
   the host, 12 found; the one not found (a note taken for a thread whose
