@@ -1182,6 +1182,17 @@ the review.
   function the same 8192 bytes. What the run does not show: no device
   did DMA, so a wrong entry or a skipped invalidation would not be seen
   yet (C-H5-14).
+- *What an entry never allows (C-H5-15, C-H5-16).* The third and
+  fourth words of every entry are 1 and 0, as the boot wrote them:
+  interrupt requests of the device are refused, not passed (no
+  remapping yet; a driver gets interrupts when that is built). The
+  second word is the number alone: the device may not ask the unit for
+  translations, so it keeps none. A group has one number in every
+  domain, so each `device_set`, to a domain or to blocked, ends with
+  every unit told to forget all it holds under the number; the wait
+  that answers the record goes on the same buffer after it. The list
+  of covered ranges names no unit, so a function is kept for every
+  unit of its segment and its entry is the same in each table.
 - Still open here (C-H5-9): a group with a unity range is not refused, and
   the group's path is not read again at `Attach` (H5-14); the boot
   information does not list the groups; device memory is not handed out, so

@@ -3614,7 +3614,7 @@ Review of 2de36fe (no High). Asked for and built:
     the domain's groups when the top table changes, the model names
     the devices, and the lockstep mock asserts at every device touch
     that the table it was told is the domain's.
-  - **C-H5-8 (Medium, mine, built, run under KVM at 2e1548d with QEMU's AMD IOMMU, not yet reviewed, no planted faults yet):** the hardware
+  - **C-H5-8 (Medium, mine, built, run under KVM at 2e1548d with QEMU's AMD IOMMU, reviewed at 8e6e4f6, see below):** the hardware
     layer now writes the device table (hal spec §5e, "The device table
     is written"): `iommu::set_entry` (blocked first word, the number,
     the new first word, then the unit told to read the entry again),
@@ -3627,6 +3627,58 @@ Review of 2de36fe (no High). Asked for and built:
     unit every call returns. Not yet shown: a device doing DMA
     through a domain, which needs device memory handed out
     (C-H5-14, open, mine).
+  - **The review of 8e6e4f6 (read, not probed under KVM).** Two points
+    were raised as High from AMD's rules; both hold in the code as it
+    was, and each now has a planted fault that a test finds.
+    - **C-H5-15 (interrupts; holds as built, the machine evidence is
+      owed):** an entry with its interrupt-table bit clear lets a
+      device's interrupt requests through unchanged, so a hostile
+      driver's device could raise any vector on any core. Every entry
+      the kernel makes, blocked or translating, has the third word 1
+      and the fourth 0: the interrupt table valid, of length 0, its
+      control "abort", and none of the pass bits (`amdvi::blocked`,
+      `amdvi::translating`; both pinned whole in `amdvi`'s tests).
+      `set_entry` writes the first two words only, and the boot wrote
+      the other two of all 65536. Planted "an entry lets interrupts
+      through": found. Owed with the `edu` test (C-H5-14): under KVM
+      with `intremap=on`, an MSI from the device is refused.
+    - **C-H5-16 (what a unit holds under a number that is used again;
+      holds as built):** a group's number is the same in every domain
+      it is put behind, and telling a unit to read an entry again does
+      not drop the translations it holds under the number.
+      `Machine::device_set` therefore ends, for an attach and for a
+      detach alike, with "forget everything of this number" to every
+      unit (`amdvi::invalidate_domain`: all addresses, tables too),
+      after the entries; the wait the record is answered by is asked
+      after that, on the same command buffer, which a unit reads in
+      order. Planted "units keep what they held under the number":
+      found. No entry says the device may ask for translations (the
+      second word is the number alone, pinned; planted and found), so
+      no device holds translations of its own and there is none to
+      call back. The lockstep mock remembers by group, which is the
+      number less one; it does not tell an entry's re-read from a
+      forget (Low, open, mine: C-H5-17).
+    - The smaller points: turning an entry off through a blocked word
+      is harmless. A function listed under two units: the list does
+      not say which unit stands before which function (`Covered` has
+      no unit), so a function is kept for every unit of its segment
+      and its entry written in each table, the same in all; a unit it
+      is not behind never looks at it. Said in the spec; not a stop.
+      Past `MOST_KEPT` the boot stops (`Why::Functions`), tested at
+      exactly 1024 and at 1056. The frame of `iommu::keep`: the list
+      comes back by value, so it is in the caller's frame whatever is
+      inlined; both functions are named boot-only with 8192 bytes in
+      the frame check, which the gate's boot test runs on every kind
+      of image now.
+    - 15 planted faults for this step: 13 found by host tests (5 after
+      three tests were added: pages forgotten for every group of a
+      domain, a function kept under every number and unit and for no
+      unit of another segment, the list's end). One is no fault (a
+      refused entry command unsaid: the forget that follows is
+      refused and said). One, "a waiting call never reads what the
+      IOMMU answered", is found by the boot test only (`device-attach`
+      never returns): the kernel crate's host tests have no world
+      with a group (Low, open, mine: C-H5-18).
   - **C-H5-9 (Low, mine, open):** `Attach` does not yet refuse a
     group with a unity range or read the group's path again (H5-14):
     both need the groups kept after boot, which comes with C-H5-8.

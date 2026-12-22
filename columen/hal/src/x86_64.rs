@@ -1237,7 +1237,31 @@ mod tests {
         assert_eq!(did[0], Did::Store(UNIT.commands + 16, first[0]));
         assert_eq!(did[3], Did::Store(UNIT.commands + 32, second[0]));
         assert_eq!(did.len(), 6);
+        // Pages too are forgotten under the number of every group.
+        m.device_forget(k.mem(), any, &both, 0x20_0000, 21);
+        let did = took(&mut m);
+        let first = amdvi::invalidate_pages(4, 0x20_0000, 21).unwrap();
+        let second = amdvi::invalidate_pages(65, 0x20_0000, 21).unwrap();
+        assert_eq!(did[0], Did::Store(UNIT.commands + 48, first[0]));
+        assert_eq!(did[1], Did::Store(UNIT.commands + 56, first[1]));
+        assert_eq!(did[3], Did::Store(UNIT.commands + 64, second[0]));
+        assert_eq!(did.len(), 6);
         assert_eq!(m.broken(), None);
+    }
+
+    /// A unit that reads no commands any more: the entry may be
+    /// written, but the unit was not told, and the machine says so
+    /// instead of going on as if the device were where it was put.
+    #[test]
+    fn a_unit_that_takes_no_command_for_an_entry_is_a_broken_machine() {
+        let (k, _) = kernel();
+        let mut m = machine(0, &[UNIT]);
+        with_functions(&mut m);
+        // The unit's head stands just past the tail: the buffer is full.
+        m.cpu_mut().words.insert(UNIT.registers + 0x2000, 16);
+        m.cpu_mut().words.remove(&(UNIT.registers + 0x2008));
+        m.device_set(k.mem(), 3, None);
+        assert_eq!(m.broken(), Some(Broken::CommandsFull));
     }
 
     /// The first word of an entry says whether the device's addresses

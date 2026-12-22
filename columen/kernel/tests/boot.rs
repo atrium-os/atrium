@@ -5657,6 +5657,121 @@ fn the_iommu_is_on_with_every_device_blocked_before_anything_is_handed_out() {
     assert_eq!(b.facts.free, b.facts.taken + b.facts.handed + b.facts.lost);
 }
 
+/// An IVHD block with more device entries after its own.
+fn with_entries(mut block: Vec<u8>, entries: &[u8]) -> Vec<u8> {
+    block.extend_from_slice(entries);
+    let bytes = u16::try_from(block.len()).unwrap();
+    block[2..4].copy_from_slice(&bytes.to_le_bytes());
+    block
+}
+
+/// "Every function from here to the next end entry speaks under the
+/// number `alias`", and that end entry at the last function.
+fn alias_all(alias: u16) -> Vec<u8> {
+    let mut b = vec![0x43, 0, 0, 0, 0];
+    b.extend_from_slice(&alias.to_le_bytes());
+    b.push(0);
+    b.extend_from_slice(&[0x04, 0xff, 0xff, 0]);
+    b
+}
+
+/// What the boot kept of the functions, as it stands in memory.
+fn kept_functions(m: &Machine, kept: (u64, u32)) -> Vec<columen_hal::iommu::Function> {
+    let (kept, count) = kept;
+    (0..u64::from(count))
+        .map(|n| columen_hal::iommu::Function::read(m.memory.load(kept + 8 * n)).unwrap())
+        .collect()
+}
+
+/// The entry a unit looks at is the one of the number a request
+/// comes under. So the list has a function under its own number and
+/// under every number the firmware says it speaks under, in the same
+/// group, once for each unit of its segment: with two units, whose
+/// ranges the list does not tell apart, the entry is written in both
+/// tables. And a list longer than its memory stops the boot: a
+/// function left out would keep an entry nobody changes.
+#[test]
+fn a_function_is_kept_under_every_number_it_speaks_under_for_every_unit() {
+    let second = IOMMU_UNIT + 0x10_0000;
+    let two = |aliases: &[u16], devices: u64| {
+        let entries: Vec<u8> = aliases.iter().flat_map(|a| alias_all(*a)).collect();
+        let m = machine_with_iommus(&[
+            with_entries(ivhd(IOMMU_UNIT, 2, (0, 0x0f)), &entries),
+            ivhd(second, 0x1a, (0x10, 0xffff)),
+        ]);
+        m.wires.function(IOMMU_ECAM + (0x1a << 12), 0, 0x0806, 0x00);
+        m.wires.function(IOMMU_ECAM + (0x18 << 12), 3, 0x0600, 0x80);
+        // More devices of one function, from device 4 on.
+        for device in 4..devices {
+            m.wires
+                .function(IOMMU_ECAM + (device << 15), 3, 0x0200, 0x00);
+        }
+        m
+    };
+    let mut m = two(&[0x0100], 4);
+    let (booted, log) = run(&mut m);
+    let b = booted.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
+    let kept = kept_functions(&m, b.facts.started.unwrap().kept);
+    let places = b.facts.started.unwrap().places;
+    // Four functions that are no unit's own, each under two numbers,
+    // for two units.
+    assert_eq!((places, kept.len()), (4, 16), "{kept:?}");
+    for id in [0x00u16, 0x08, 0x10, 0x18] {
+        for unit in [0u8, 1] {
+            let own: Vec<_> = kept
+                .iter()
+                .filter(|f| f.unit == unit && f.id == id)
+                .collect();
+            assert_eq!(own.len(), 1, "{id:#x} for unit {unit}: {kept:?}");
+            assert!(own[0].group < places);
+        }
+    }
+    // The number they all speak under makes them one group, and it
+    // is kept for each of them in that group.
+    for unit in [0u8, 1] {
+        let under: Vec<_> = kept
+            .iter()
+            .filter(|f| f.unit == unit && f.id == 0x0100)
+            .collect();
+        assert_eq!(under.len(), 4, "{kept:?}");
+        assert!(under.iter().all(|f| f.group == kept[0].group));
+    }
+
+    // A unit of another segment stands before none of them.
+    let third = IOMMU_UNIT + 0x20_0000;
+    let mut far = ivhd(third, 0x22, (0, 0xffff));
+    far[16..18].copy_from_slice(&1u16.to_le_bytes());
+    let mut m = machine_with_iommus(&[ivhd(IOMMU_UNIT, 2, (0, 0xffff)), far]);
+    let (booted, log) = run(&mut m);
+    let b = booted.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
+    let started = b.facts.started.unwrap();
+    assert_eq!(started.units().count(), 2);
+    let kept = kept_functions(&m, started.kept);
+    assert_eq!(kept.len(), 3, "{kept:?}");
+    assert!(kept.iter().all(|f| f.unit == 0));
+
+    // Sixteen functions under 32 numbers each for two units fill the
+    // list to its last word; under 33 numbers they are 32 words more
+    // than it holds.
+    let aliases: Vec<u16> = (0..32).map(|n| 0x0100 + n).collect();
+    let mut m = two(&aliases[..31], 16);
+    let (booted, log) = run(&mut m);
+    let b = booted.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
+    let kept = kept_functions(&m, b.facts.started.unwrap().kept);
+    assert_eq!(kept.len() as u32, columen_kernel::iommu::MOST_KEPT);
+    let mut m = two(&aliases, 16);
+    let (r, log) = run(&mut m);
+    assert!(log.contains("STOP the IOMMUs cannot be used"), "{log}");
+    assert!(!log.contains("boot ok"));
+    assert!(
+        matches!(
+            r.err(),
+            Some(Stopped::Iommu(columen_kernel::iommu::Why::Functions))
+        ),
+        "{log}"
+    );
+}
+
 /// With two units that were both on, both are off before either is
 /// given a table, and each gets memory of its own.
 #[test]
