@@ -555,6 +555,178 @@ this note: C-H3-1 (High, the debug stack), C-H3-2, C-H3-3, C-H3-4, all written i
 above; a ninth test line is added: (9) a user sets the trap flag, makes a call, and
 the call returns normally.
 
+## 5c. Step H4: more processors (design note, before code)
+
+What H3 left: one core runs, the others have stacks and tables and load
+nothing. The kernel is one `Kernel` on the loader's stack, reached by one
+`&mut`. This step starts the other processors, puts the lock of §6 in, and
+makes the serve interrupt real. No scheduler: a core runs the thread it is
+given.
+
+**H4-1. What is shared, and how it is reached.** Three kinds of state:
+
+| state | whose | where | reached by |
+|---|---|---|---|
+| `Kernel<Ram<Direct>>`, the serial line, the first cell's facts | all cores | pages taken at boot (`Why::Cores`), no longer the loader's stack (C-H3a-3) | only through the lock's guard |
+| `Machine<Core>` (what is loaded, learned, refused; the registers of the thread that entered), the test image's `expected` | one core | that core's own pages | the core itself, through its context word |
+| what the boot found (`Facts`) | all, read-only | with the shared state | a shared reference, made before the second core starts |
+
+The context word above each core's call stack (C-H3c-6) points to that
+core's own state, and that holds a pointer to the shared state. There is no
+`&mut Kernel` outside the guard (C-H3c-7): the image has
+`Shared::lock(&self, core) -> Guard`, the guard derefs to the kernel and the
+serial line, and dropping it releases. The one unsafe step, a `&mut` from
+the pointer while the lock is held, is in the architecture crate beside the
+lock, with the lock's algorithm in `columen-hal` and tested on the host with
+real threads. The kernel's image keeps no writable data, as now.
+
+**H4-2. The lock.** A ticket lock: one word, two halves (next ticket, now
+serving), `lock xadd` to take a ticket, `pause` until served, an add to
+release. Interrupts are off whenever the kernel runs, so a holder is never
+interrupted except by an NMI or a machine check, both of which stop the
+machine. `hal::lock::Ticket<W: Word>` holds the algorithm over a trait for
+the atomic word; the host test runs it on `AtomicU64` with 8 threads, counts
+that the protected counter never tears, and that tickets are served in the
+order taken. Taking the lock **serves first** (§6): the guard is only handed
+out after `Kernel::serve(core)`.
+
+**The wait is bounded and loud.** A core that spins for the lock longer than
+a bound (1 second by its time counter, far above any locked section
+measured) stops the machine with a line naming the ticket it waited for and
+the one being served. A SIGKILL is a bug report; so is a core that never
+gets the lock.
+
+**H4-3. Which processor is this (C-H3d-13).** Every core reads its x2APIC
+identifier from the processor (MSR 0x802) and looks it up in the list the
+firmware gave; its index there is its number, as the boot information
+already says. The boot core does this before it makes anything per core,
+and stops if it is not listed. Until now it assumed it was the first.
+
+**H4-4. Starting a processor.** One at a time, by number, never by
+broadcast (§9: one the firmware does not list stays asleep).
+
+1. *The page it wakes on.* One page below 1 MiB, taken from free memory
+   before the blocks are made (`Why::Processor`), and a start table of four
+   pages: a top table with the kernel's half and one entry that maps that
+   page at its own address, to run and nothing else beside it. The code for
+   it is in the architecture crate (16-bit, then 32-bit, then 64-bit, at
+   most 256 bytes), copied in with four numbers: the start table, the
+   kernel's own top table, the entry in the image, and the core's number.
+   A waking processor turns on what it must for long mode (PAE, EFER.LME
+   and NXE, paging), jumps to the image through the start table, loads the
+   kernel's own table there, and takes its call stack from its number. From
+   then on it is in Rust.
+2. *The sequence.* x2APIC: INIT to the one identifier, 10 ms, start-up with
+   the page's number, 200 µs, start-up again. Then the boot core waits for
+   the word the new core writes, up to 100 ms. Times are by the time
+   counter, whose rate is measured first (H4-6).
+3. *What the new core does before it says it is there*, on its own stack
+   with its own `Core`: checks that it has every feature the boot core
+   required (`features::missing`, the same list) and the same page
+   attribute table, sets the control registers and reads them back
+   (`features::control::apply`), turns the extended registers on with the
+   boot core's mask and compares the sizes, loads its segment, task and
+   interrupt tables (written at boot), writes the registers of the ways in,
+   turns its x2APIC on with the spurious vector and every local vector
+   masked, sets the speculation controls the boot core set. Anything that
+   differs: it writes why into its word and halts for good, and the boot
+   goes on without it, said on the serial line.
+4. *Then*, under the lock: `Kernel::start_core(n)` first, before any other
+   call (the rule from 71fac2b). Then it idles: `sti; hlt`.
+5. *A processor that does not answer* is sent INIT again and left out. When
+   every listed processor has been tried, the page's code is overwritten
+   with a loop of `cli; hlt` and the page and the start table stay the
+   kernel's: a processor that wakes late for any reason halts.
+
+Until a core has started, the boot core answers for it
+(`serve_for_unstarted`), as now.
+
+**H4-5. Interrupts in this step.** Three vectors beyond the faults: serve
+(`SERVE_VECTOR`), spurious, and nothing else; the legacy controllers are
+masked at boot (ports 0x21 and 0xa1) and every I/O interrupt controller
+entry is masked. The serve handler acknowledges (MSR 0x80b), takes the lock,
+which serves, releases, and returns: from a program, by the way out as any
+entry; from idle, to the idle loop, which then looks whether it has been
+given a thread. No timer yet: nothing preempts a program, and a program that
+spins holds its core. That is a hole a test image can live with and a
+product cannot; the timer and `Kernel::tick` come with the scheduler.
+
+**H4-6. The rate of the time counter.** From CPUID leaf 0x15 where it has
+all three numbers (Intel). Otherwise measured against the ACPI power
+management timer (3.579545 MHz, its port from the FADT, 24 or 32 bits by
+the FADT's flag) over 50 ms, twice, and refused if the two differ by more
+than one part in a thousand. No HPET in this step. A machine with neither
+does not start further processors and says so. The measured rate goes into
+the boot information in place of 0, marked as measured.
+
+**H4-7. Giving a core a thread.** There is no scheduler and this step adds
+none. `Thread.Resume` on a thread whose scheduling context names another
+core leaves a note for that core in the shared state (one slot per core:
+the thread's object and its birth stamp) and sends it the serve interrupt.
+The core, when idle and after serving, takes the note and calls
+`Kernel::dispatch`, which already refuses a thread that cannot run, has no
+space, or is loaded elsewhere; the birth stamp is compared under the lock
+before the header is used, so a thread deleted in between is not looked at.
+A second resume for a core that still has a note replaces it. This is the
+smallest thing that lets a test program run code on another core, and it
+is to be replaced by the scheduler, not grown.
+
+**H4-8. A call that waits.** `Ran::Waiting`: the core drops the lock and
+loops, taking the lock (which serves), trying `retire`, dropping it,
+`pause`, as §6 says. The loop is bounded like the lock's wait, and loud.
+With more than one core `Ran::Stopped` can now happen (a thread suspended
+from another core between its trap and the lock): the entry is made again
+from the instruction, as §5 says and as nothing has yet tested (H3-8 point
+6).
+
+**H4-9. Stopping with more than one core.** The core that stops claims a
+word (compare and exchange); if it gets it, it sends every started core an
+NMI and prints. A core that takes an NMI while the word is claimed halts
+without a line. A core that stops and finds the word claimed halts too. So
+one stop is one report, and the serial line, which is otherwise used only
+under the lock, is written without it only by the one core that holds the
+word.
+
+**H4-10. Stacks.** Unchanged: the entry from a program on the call stack,
+the four others at 8 KiB. The serve interrupt arrives on the call stack
+(from a program) or on the idle core's call stack; its depth joins the
+check's report as an entry of its own, at most half the stack as the others.
+
+**What is measured** (not product numbers under an emulator): the longest
+locked section of one call of `STEPS` = 32 steps, the lock's wait with 2, 4
+and 8 cores taking it in turn, the time from the interrupt command to the
+other core's answer. On the Ubuntu machine under KVM and Vaahana; under TCG
+only that it works.
+
+**What is tested.** Host: the lock (threads), the start page's numbers and
+tables (`paging` walks: the page runs at its own address and nothing else
+is below the kernel's half), the PM timer arithmetic with wrap at 24 bits,
+the start sequence against a recorded processor (order of the commands and
+the waits), a core that reports a difference is left out, the note for
+another core with a thread deleted in between. Image, smoke boot with 3
+processors: all three say they are there, each by its own identifier; the
+test program resumes a thread on core 1 and on core 2 and each says its
+line from there; an unmap while the other core runs the thread makes that
+core serve before the call returns (the K5 scenario, on real cores); a
+thread suspended from another core between trap and lock is entered again;
+a smoke image whose second core is made to lack a feature boots with two;
+a smoke image that takes the lock and never releases stops with the lock's
+line. Planted faults for each.
+
+**What this step does not do.** No timer, no preemption, no scheduler, no
+idle states beyond `hlt`, no hot-plug, no starting of processors the
+firmware does not list, no per-core measurement of anything a product would
+quote. The IOMMU is still off (H5), so the hole of §9 between boot and H5
+stays as it is.
+
+**Questions for the review.** (1) Is the note of H4-7 acceptable as a
+stand-in, or should this step stop at "all cores idle and serve" and leave
+running code on another core to the scheduler's step? (2) The start page is
+executable and mapped at its own address in a table of its own, never in
+the kernel's: is leaving it mapped there for good (with the halt loop)
+better than freeing the start table? (3) One second for the lock's bound.
+(4) A processor that differs is left out rather than stopping the machine.
+
 ## 6. The lock, and serving records
 
 - One ticket lock, a word in boot memory (kernel spec §5.4: fair, one lock, measured
