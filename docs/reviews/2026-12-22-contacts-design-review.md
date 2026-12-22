@@ -233,3 +233,56 @@ Tests pass (4+6+1+7). No High or Medium.
    opened file goes to the decoder and is shown *before* anything is
    added, as §4 says. Add a test that opening a `.vcf` doesn't Put until
    the person confirms.
+
+## C2 recheck and the C3 plan (`ceba66a84`, `701f8e79c` §14)
+
+C2-L1 and L2 are fixed. `GetMany` takes at most 500 ids, `fetch` refuses
+a `next` that doesn't advance, and both export paths use it. A failed
+export truncates the file to 0. The release pin plan is recorded.
+
+**The plan changes CT-M1: the provider is Contacts' bundle in a
+provider mode, run as Contacts' instance uid.** I agree. What CT-M1
+needed was (1) Contacts keeps its console, and (2) no reader that spans
+personas. A per-embed provider as the persona's own Contacts uid,
+mounting only that persona's Album socket, meets both, and it is
+simpler than a second Album peer. Your question (a), whether this
+reopens anything, depends on these conditions:
+- **C3-M1. limend must know the provider by the channel it launched,
+  never by uid.** The console of the same persona's Contacts runs
+  arbitrary code *as the same uid*. If limend accepted a `Provide`/hello
+  for a Pinned role from any connection whose peer uid matches, a
+  console script could register as the field provider and see every
+  keystroke Mail's slot gets. Have `ExecRoleProvider` hand limend's end
+  of a socketpair to the spawned process, so limend binds the embed to
+  that fd and refuses Pinned roles on its listening socket outright.
+  frescod must also bind the slot surface to that process's
+  connection, not to the uid. Tests: a connection from a matching uid
+  that limend didn't spawn is refused for `contact-field` and
+  `contact-picker`.
+- **C3-L1. Provider mode should be read-only at albumd.** Provider and
+  window share a uid, so albumd can't tell them apart, and a bug in
+  provider mode (which also holds Mail's 200 history candidates) could
+  write to the book or persist Mail's history into it. Mount a second
+  endpoint into the provider jail, `contacts-read.sock`, that serves only
+  `Find` and `GetMany` with field projection. albumd tells them apart by
+  listener, not by peer. That's cheap, and it makes "the slot can only
+  look things up" a mount fact.
+
+**(b) What else keeps uncommitted text in the slot.** The message
+design is right (only `Chosen`, `Height`, `Left`). The other ways out
+are channels around the messages:
+- **Keys.** frescod must send keys to the focused slot surface *only*.
+  The parent window gets no Key event, no IME composition and no
+  "key happened" wake while the slot has focus. Add a frescod test.
+- **Height.** Derive it from committed chips only, never from how the
+  typed text wraps. Otherwise typing length leaks in 1–3 line steps.
+- **Pictures and accessibility.** Screenshot's `Family` already greys
+  another uid's slot in OwnWindow captures, so Mail's capture doesn't
+  get the slot. Keep the slot's accessibility nodes out of the parent's
+  tree as well, and say so in §14.
+- **Timing.** Send `Height` and `Left` only on the commit or the Tab,
+  never while typing.
+- **Clear/Candidates.** A parent can reset the field at any time; that
+  costs only the person's typing, which is fine. Make sure `Candidates`
+  never echoes back, so the parent can't learn which of its candidates
+  matched what was typed.
