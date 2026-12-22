@@ -16,6 +16,8 @@ pergola = { path = "../pergola" }
 atrium-worker = { path = "../sdk/atrium-worker" }
 atrium-open = { path = "../atrium-open" }
 limen = { path = "../limen" }
+# Open one file: OpenAttachment to portcullisd.
+portcullis-ipc = { path = "../portcullis/portcullis-ipc" }
 # Writing new archives from the person's own files (never reading one).
 zip = { version = "9.10", default-features = false, features = ["deflate-flate2"] }
 tar = { version = "0.4.47", default-features = false }

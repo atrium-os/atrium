@@ -290,23 +290,6 @@ pub fn apps_for(mime: &str) -> Result<Vec<(String, String, bool)>, String> {
 /// the person's default app, or in `app` (Open with…). That app's name,
 /// or why not. Called off the window's thread.
 pub fn open_in_app(name: &str, activation: [u8; 16], fd: &std::os::fd::OwnedFd, app: Option<&str>) -> Result<String, String> {
-    use portcullis_ipc::{round_trip, send_fds, Request, Response, PROTO_VERSION};
     use std::os::fd::AsRawFd;
-    let mut s = std::os::unix::net::UnixStream::connect(portcullis_socket()).map_err(|e| format!("Atrium's app launcher isn't reachable ({e})"))?;
-    match round_trip(&mut s, &Request::Hello { version: PROTO_VERSION }) {
-        Ok(Response::Hello { .. }) => {}
-        Ok(r) => return Err(format!("the app launcher answered {r:?}")),
-        Err(e) => return Err(format!("the app launcher: {e}")),
-    }
-    match round_trip(&mut s, &Request::OpenAttachment { name: name.into(), activation, app: app.map(String::from) }).map_err(|e| e.to_string())? {
-        Response::ReadyForFds => {}
-        Response::Error { message } => return Err(message),
-        r => return Err(format!("an odd answer: {r:?}")),
-    }
-    send_fds(&s, &[fd.as_raw_fd()]).map_err(|e| e.to_string())?;
-    match portcullis_ipc::read_response(&mut s).map_err(|e| e.to_string())? {
-        Response::Opened { app, .. } => Ok(app),
-        Response::Error { message } => Err(message),
-        r => Err(format!("an odd answer: {r:?}")),
-    }
+    portcullis_ipc::open_attachment(&portcullis_socket(), name, activation, fd.as_raw_fd(), app)
 }

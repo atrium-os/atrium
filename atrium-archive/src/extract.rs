@@ -327,20 +327,22 @@ impl Writer {
         let parent = self.dir_for(up).map_err(Stop::Entry)?;
         let dir = self.dir_fd(&parent).map_err(Stop::Entry)?;
         let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        // The final mode now: no fchmod later (a picker folder's
+        // descriptor doesn't allow it, review A3-L1). The part is hidden
+        // until it is linked in.
+        let mode = if e.mode & 0o111 != 0 { 0o755 } else { 0o644 };
         let (part_name, fd) = loop {
             self.serial += 1;
             let mut stem = last.clone();
             atrium_archive_decode::cut(&mut stem, MAX_PART - 30);
             let p = format!(".{stem}.part-{:016x}", self.serial ^ seed());
-            match at::openat(&dir, p.as_str(), flags, Mode::from_raw_mode(0o600)) {
+            match at::openat(&dir, p.as_str(), flags, Mode::from_raw_mode(mode)) {
                 Ok(fd) => break (p, fd),
                 Err(Errno::EXIST) => continue,
                 Err(e) => return Err(Stop::Entry(format!("it couldn't be made: {}", words(e)))),
             }
         };
         let finish = write_entry(fd.as_fd(), index, e, room, src, cancel).and_then(|n| {
-            let mode = if e.mode & 0o111 != 0 { 0o755 } else { 0o644 };
-            at::fchmod(&fd, Mode::from_raw_mode(mode)).map_err(|x| Stop::Entry(words(x)))?;
             if let Some(t) = e.mtime {
                 let ts = Timespec { tv_sec: t, tv_nsec: 0 };
                 let _ = at::futimens(&fd, &Timestamps { last_access: ts, last_modification: ts });

@@ -33,7 +33,7 @@ person's own files (no untrusted input to parse).
 | Format | Read | Write | Crate (licence) |
 |---|---|---|---|
 | zip (stored, deflate; deflate64, bzip2, zstd, lzma where the crate reads them) | yes | yes (deflate) | `zip` 9.x (MIT), `flate2` with `rust_backend` (MIT/Apache) |
-| tar, and tar inside gzip, xz, zstd, bzip2 | yes | `.tar.zst` | `tar` 0.4 (MIT/Apache), `flate2`, `lzma-rs` (MIT), `ruzstd` (MIT), `bzip2` 0.6 with its Rust backend (MIT/Apache) |
+| tar, and tar inside gzip, xz, zstd, bzip2 | yes | `.tar.gz` (not `.tar.zst`: the Rust zstd encoder panics on a write error, §14) | `tar` 0.4 (MIT/Apache), `flate2`, `lzma-rs` (MIT), `ruzstd` (MIT), `bzip2` 0.6 with its Rust backend (MIT/Apache) |
 | a lone `.gz`, `.xz`, `.zst`, `.bz2` | yes (one file out) | no | as above |
 | 7z | read (§9 Q1) | no | `sevenz-rust2` (Apache-2.0) |
 | RAR | no: unRAR's licence isn't permissive; Files says "Archive can't open RAR files" | no | none |
@@ -60,14 +60,13 @@ handed.
   when nothing is left. Progress band with Cancel. Files that finished
   stay; a file that didn't is never left half-written (§5 Writing), and
   the band names what didn't finish.
-- **Open one file** (double-click, AR-L5): extracted to a private
-  temporary in Archive's app data, then opened read-only and that
-  descriptor (never the path) handed to its opener through the document
-  channel, the way Files does, with Files' open-with rules choosing the
-  opener from the entry's name. The temporary is removed as soon as the
-  descriptor is handed over, and anything left is removed at start. A
-  bundle (`.insula`) is never handed to an opener: it goes only through
-  Opifex's install sheet.
+- **Open one file** (double-click, AR-L5; as built §15): the entry's
+  bytes go into a sealed memory file (at most 256 MiB, size and CRC
+  checked as for Extract), never a file on disk, and that descriptor goes
+  to portcullisd's `OpenAttachment` with the press, as Mail's attachments
+  do. portcullisd decides the type from the name and bytes, opens it in
+  the person's default app, and never opens a bundle (`.insula`), a
+  program or a link: those families aren't declarable.
 - **New archive** (v1, §14): the picker for files (several at once), then
   Save through the picker (`<file>.zip` for one file, `Archive.zip` for
   several). Zip by default; `.tar.gz` from the command palette (not
@@ -411,4 +410,44 @@ recommended answer to each §9 question.
   empty file), `new_archive_asks_for_files_says_progress_and_what_was_made`.
 - Not yet: Open one file (A4), packing folders from your own places
   (a Files "Compress" action), 7z read; a run on frescod and in a VM.
+
+## 15. A4 as built (2026-12-22): Open one file
+
+- A double-click (or Enter) on a file row: `Effect::OpenEntry { index,
+  name }`; the band says "Opening “x”…", then "Opened “x” in App" or why
+  not. Refused rows never open.
+- The worker reads the entry through the decoder session into
+  `limen::fdpass::sealed_file_with` (sealed against shrink, grow and
+  write), refusing past 256 MiB, longer or shorter than listed, or a
+  wrong CRC, and checking Cancel per chunk. Nothing touches the disk, so
+  there is no temporary to clean up (the spec's private temporary is not
+  needed).
+- The name handed over is the last part only, with controls and bidi
+  controls as `_`. `portcullis_ipc::open_attachment` is now the shared
+  client of `OpenAttachment` (Mail's `open_in_app` calls it too).
+- `open-attachments` is system-only and not person-grantable, so Archive
+  is now granted `--system` by `scripts/archive-bundle.sh` (which checks
+  the grant names the installed manifest) and has no console; it has no
+  command of its own (§7). `tests/manifest.rs` asserts that is the only
+  system-only capability.
+- Tests: `a_double_click_on_a_file_opens_it_and_says_where`. The memory
+  file and portcullisd's side are for the VM run.
+
+### 15.1 A3 review (2026-12-22, design review file, A3 section): no Medium
+
+- **A3-L1**: `narrow_new_folder` no longer grants `CAP_FCHMOD` (files
+  made beneath inherit the rights, so a compromised Archive could have
+  set a setuid bit on its own file in the person's folder). Extract makes
+  each part file with its final mode (0644 or 0755) in the `openat`, and
+  never calls `fchmod`. App-jail mounts are `nosuid` (jaild
+  `resolve_mounts`); the person's home volume itself is a VM check.
+- **A3-L2**: FreeBSD-only limen test
+  `a_narrowed_new_folder_reaches_nothing_above_it` (`../outside`,
+  `/etc/passwd`, a link `in -> ..` then `in/outside` all `ENOTCAPABLE`;
+  `a/b` works; `fchmod 04755` refused), for the VM run.
+- **A3-L3**: the item bound is over the whole walk: every top input and
+  every listed name (left out or not) counts, and a listing is cut when
+  the walk's count plus its names would pass it (`pack_bounded`; test
+  `the_item_bound_is_over_the_whole_walk_not_each_folder`).
+- `.tar.zst` dropped, recorded in §3.
 

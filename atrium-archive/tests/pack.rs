@@ -80,3 +80,25 @@ fn a_cancelled_or_failed_pack_leaves_an_empty_file() {
     assert_eq!(r, Err("Cancelled".into()));
     assert_eq!(out.metadata().unwrap().len(), 0, "no half archive that looks whole");
 }
+
+#[test]
+fn the_item_bound_is_over_the_whole_walk_not_each_folder() {
+    use atrium_archive::pack::pack_bounded;
+    let root = tempfile::tempdir().unwrap();
+    for d in ["one", "two"] {
+        fs::create_dir(root.path().join(d)).unwrap();
+        for i in 0..4 {
+            fs::write(root.path().join(d).join(format!("f{i}")), b"x").unwrap();
+        }
+    }
+    let both = || -> Vec<Input> {
+        ["one", "two"].iter().map(|d| Input::Folder { name: (*d).into(), dir: File::open(root.path().join(d)).unwrap().into() }).collect()
+    };
+    // 2 folders + 8 files = 10 items; each folder alone (5) is under 8.
+    let out = tempfile::tempfile().unwrap();
+    let r = pack_bounded(both(), PackFormat::Zip, out.try_clone().unwrap(), &AtomicBool::new(false), &mut |_, _| {}, 8);
+    assert_eq!(r, Err("more than 8 items were picked".into()));
+    assert_eq!(out.metadata().unwrap().len(), 0);
+    let p = pack_bounded(both(), PackFormat::Zip, tempfile::tempfile().unwrap(), &AtomicBool::new(false), &mut |_, _| {}, 10).unwrap();
+    assert_eq!((p.files, p.folders), (8, 2));
+}

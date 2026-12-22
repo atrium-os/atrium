@@ -149,12 +149,18 @@ impl Sink for TarSink {
 /// Pack `inputs` into `out` (a new file from the picker's Save). On a
 /// failure the half-made archive is emptied, and the person is told.
 pub fn pack(inputs: Vec<Input>, format: PackFormat, out: File, cancel: &AtomicBool, progress: &mut dyn FnMut(u64, u32)) -> Result<Packed, String> {
+    pack_bounded(inputs, format, out, cancel, progress, MAX_ITEMS)
+}
+
+/// [`pack`] with at most `max_items` items (files, folders and what is
+/// left out) over the whole walk, not per folder (review A3-L3).
+pub fn pack_bounded(inputs: Vec<Input>, format: PackFormat, out: File, cancel: &AtomicBool, progress: &mut dyn FnMut(u64, u32), max_items: usize) -> Result<Packed, String> {
     let keep = out.try_clone().map_err(|e| e.to_string())?;
     let sink: Box<dyn Sink> = match format {
         PackFormat::Zip => Box::new(ZipSink(zip::ZipWriter::new(out))),
         PackFormat::TarGz => Box::new(TarSink(tar::Builder::new(flate2::write::GzEncoder::new(out, flate2::Compression::default())))),
     };
-    let mut w = Walk { sink, cancel, progress, done: Packed::default(), items: 0, names: Default::default() };
+    let mut w = Walk { sink, cancel, progress, done: Packed::default(), items: 0, max_items, names: Default::default() };
     let r = w.all(inputs);
     let (sink, done) = (w.sink, w.done);
     let r = r.and_then(|()| sink.finish().map_err(|e| format!("the archive couldn't be written: {e}")));
@@ -171,6 +177,7 @@ struct Walk<'a> {
     progress: &'a mut dyn FnMut(u64, u32),
     done: Packed,
     items: usize,
+    max_items: usize,
     /// Top-level names used, so two picks named alike don't collide.
     names: std::collections::HashSet<String>,
 }
@@ -181,10 +188,12 @@ impl Walk<'_> {
             match i {
                 Input::File { name, file } => {
                     let n = self.top(&name);
+                    self.tick()?;
                     self.add_file(&n, &file)?;
                 }
                 Input::Folder { name, dir } => {
                     let n = self.top(&name);
+                    self.tick()?;
                     let mtime = at::fstat(&dir).map(|s| s.st_mtime).unwrap_or(0);
                     self.sink.folder(&n, mtime).map_err(|e| format!("the archive couldn't be written: {e}"))?;
                     self.done.folders += 1;
@@ -213,15 +222,15 @@ impl Walk<'_> {
             return Err("Cancelled".into());
         }
         self.items += 1;
-        if self.items > MAX_ITEMS {
-            return Err(format!("more than {MAX_ITEMS} items were picked"));
+        if self.items > self.max_items {
+            return Err(format!("more than {} items were picked", self.max_items));
         }
         (self.progress)(self.done.bytes, self.done.files);
         Ok(())
     }
 
+    /// One file, already counted by `tick`.
     fn add_file(&mut self, path: &str, f: &File) -> Result<(), String> {
-        self.tick()?;
         let st = at::fstat(f).map_err(|e| format!("{path}: {}", io::Error::from(e)))?;
         if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
             self.done.skipped.push((path.into(), "it isn't a file".into()));
@@ -249,13 +258,17 @@ impl Walk<'_> {
             if raw == b"." || raw == b".." {
                 continue;
             }
-            if names.len() >= MAX_ITEMS {
-                return Err(format!("more than {MAX_ITEMS} items were picked"));
+            // What's listed is held until walked: bounded by what the
+            // whole walk may still take.
+            if self.items + names.len() >= self.max_items {
+                return Err(format!("more than {} items were picked", self.max_items));
             }
             names.push(raw.to_vec());
         }
         names.sort();
         for raw in names {
+            // Everything counts, what's left out too: `skipped` is bounded.
+            self.tick()?;
             let Ok(name) = String::from_utf8(raw.clone()) else {
                 self.done.skipped.push((format!("{prefix}/{}", String::from_utf8_lossy(&raw)), "its name isn't text".into()));
                 continue;
@@ -270,7 +283,6 @@ impl Walk<'_> {
             };
             match FileType::from_raw_mode(st.st_mode) {
                 FileType::Directory => {
-                    self.tick()?;
                     let sub = match at::openat(dir, name.as_str(), OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()) {
                         Ok(d) => d,
                         Err(e) => {

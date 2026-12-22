@@ -65,6 +65,8 @@ pub enum Effect {
     /// [`Effect::Extract`]. The picker makes a new folder there named
     /// `name`, or, for a lone compressed file (`lone`), a new file.
     PickDestination { pick: Option<Vec<u32>>, name: String, lone: bool, from: String },
+    /// Open entry `index` (named `name`) in the person's app for it.
+    OpenEntry { index: u32, name: String },
     /// Ask the picker for files to put in a new archive of `format`.
     PickToPack { format: PackFormat },
     /// Stop the running extraction or packing.
@@ -86,6 +88,8 @@ pub enum Msg {
     Picker(String),
     /// Packing: bytes and files so far.
     Packing { bytes: u64, files: u32 },
+    /// Entry `name` was handed to an app (its name), or why not.
+    OpenedIn { name: String, got: Result<String, String> },
     /// The new archive `name` is made, or why not (it is then left empty).
     Packed { name: String, got: Result<Packed, String> },
 }
@@ -428,9 +432,16 @@ impl Run {
                 self.cursor = Some(i);
             }
             Action::Enter(i) if i < self.rows.len() => {
-                if self.rows[i].folder {
-                    self.path.push(self.rows[i].name.clone());
+                let r = &self.rows[i];
+                if r.folder {
+                    self.path.push(r.name.clone());
                     self.refresh_rows();
+                } else if r.refused.is_none() && !self.busy {
+                    let name = r.name.clone();
+                    if let Some(index) = self.listing.as_ref().and_then(|l| l.file_at(&self.path, &name)) {
+                        self.band = Some(Band::Busy(format!("Opening “{}”…", shown_name(&name)), false));
+                        out.push(Effect::OpenEntry { index, name });
+                    }
                 }
             }
             Action::Up => {
@@ -515,6 +526,12 @@ impl Run {
                 }));
             }
             Msg::Picker(why) => self.band = Some(Band::Said(why)),
+            Msg::OpenedIn { name, got } => {
+                self.band = Some(Band::Said(match got {
+                    Ok(app) => format!("Opened “{}” in {}", shown_name(&name), shown_name(&app)),
+                    Err(why) => format!("“{}” didn't open: {why}", shown_name(&name)),
+                }));
+            }
             Msg::Packing { bytes, files } => {
                 self.busy = true;
                 self.band = Some(Band::Busy(format!("Packing… {files} files, {}", size_words(bytes)), true));

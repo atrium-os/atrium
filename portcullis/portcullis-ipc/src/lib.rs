@@ -1517,6 +1517,31 @@ pub enum Response {
     },
 }
 
+/// `OpenAttachment` from an app whose installed manifest holds
+/// `open-attachments` (mail.md §8.2, archive.md §15): hand `fd`, a sealed
+/// memory file, to portcullisd at `socket` with the press that asked. It
+/// decides the type from the name and bytes and opens it in the person's
+/// default app, or in `app` (Open with…). That app's name, or why not.
+pub fn open_attachment(socket: &std::path::Path, name: &str, activation: [u8; 16], fd: std::os::fd::RawFd, app: Option<&str>) -> Result<String, String> {
+    let mut s = UnixStream::connect(socket).map_err(|e| format!("Atrium's app launcher isn't reachable ({e})"))?;
+    match round_trip(&mut s, &Request::Hello { version: PROTO_VERSION }) {
+        Ok(Response::Hello { .. }) => {}
+        Ok(r) => return Err(format!("the app launcher answered {r:?}")),
+        Err(e) => return Err(format!("the app launcher: {e}")),
+    }
+    match round_trip(&mut s, &Request::OpenAttachment { name: name.into(), activation, app: app.map(String::from) }).map_err(|e| e.to_string())? {
+        Response::ReadyForFds => {}
+        Response::Error { message } => return Err(message),
+        r => return Err(format!("an odd answer: {r:?}")),
+    }
+    send_fds(&s, &[fd]).map_err(|e| e.to_string())?;
+    match read_response(&mut s).map_err(|e| e.to_string())? {
+        Response::Opened { app, .. } => Ok(app),
+        Response::Error { message } => Err(message),
+        r => Err(format!("an odd answer: {r:?}")),
+    }
+}
+
 /// Send one request and read one response over a connected stream.
 /// Convenience for synchronous client code.
 pub fn round_trip(stream: &mut UnixStream, req: &Request) -> io::Result<Response> {

@@ -52,6 +52,56 @@ enum Work {
     Open { name: String, file: File },
     Extract { dest: File, pick: Option<Vec<u32>>, into: Target },
     Pack { name: String, inputs: Vec<Input>, format: PackFormat, out: File },
+    OpenEntry { index: u32, name: String, activation: [u8; 16] },
+}
+
+/// The most one file opened from an archive may be: it is held in memory
+/// (a sealed memory file) on its way to the app.
+const MAX_OPEN: u64 = 256 << 20;
+
+/// Entry `index`'s bytes into a sealed memory file, checked against the
+/// list's size and CRC as an extracted file is.
+fn entry_file(s: &mut Session, e: &atrium_archive::Entry, index: u32, cancel: &AtomicBool) -> Result<std::os::fd::OwnedFd, String> {
+    use std::io::Write;
+    if e.size.is_some_and(|n| n > MAX_OPEN) {
+        return Err(format!("it is over {} MiB; extract it instead", MAX_OPEN >> 20));
+    }
+    let mut why = None;
+    let fd = limen::fdpass::sealed_file_with("archive-entry", |f| {
+        let mut crc = crc32fast::Hasher::new();
+        let mut n = 0u64;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                why = Some("Cancelled".to_string());
+                return Err(std::io::Error::other("cancelled"));
+            }
+            let (data, end) = s.read(index, n).map_err(|w| { why = Some(w); std::io::Error::other("read") })?;
+            n += data.len() as u64;
+            if n > MAX_OPEN || e.size.is_some_and(|s| n > s) {
+                why = Some("it is longer than the archive says".into());
+                return Err(std::io::Error::other("long"));
+            }
+            crc.update(&data);
+            f.write_all(&data)?;
+            if end {
+                break;
+            }
+        }
+        if e.size.is_some_and(|s| n != s) {
+            why = Some("it was cut short".into());
+            return Err(std::io::Error::other("short"));
+        }
+        if e.crc32.is_some_and(|c| c != crc.finalize()) {
+            why = Some("its checksum is wrong".into());
+            return Err(std::io::Error::other("crc"));
+        }
+        Ok(())
+    });
+    fd.map_err(|x| why.unwrap_or_else(|| x.to_string()))
+}
+
+fn portcullis_socket() -> std::path::PathBuf {
+    std::env::var_os("ARCHIVE_PORTCULLIS_SOCKET").map(Into::into).unwrap_or_else(|| "/atrium/sockets/portcullis/portcullis.sock".into())
 }
 
 /// The decoder session, as `extract` reads it.
@@ -136,6 +186,27 @@ fn worker(rx: mpsc::Receiver<Work>, tx: mpsc::Sender<Msg>, cancel: Arc<AtomicBoo
                     open = Some((name.clone(), len, l.clone()));
                 }
                 if !say(Msg::Listed { name, got }) {
+                    return;
+                }
+            }
+            Work::OpenEntry { index, name, activation } => {
+                cancel.store(false, Ordering::Relaxed);
+                let got = match (session.as_mut(), open.as_ref()) {
+                    (Some(s), Some((_, _, l))) => match usize::try_from(index).ok().and_then(|i| l.entries.get(i)) {
+                        Some(e) => entry_file(s, e, index, &cancel).and_then(|fd| {
+                            use std::os::fd::AsRawFd;
+                            // The file's own name: never a path in the archive.
+                            // and with nothing that would reorder or break it.
+                            let own: String = name.rsplit('/').next().unwrap_or(&name).chars()
+                                .map(|c| if c.is_control() || atrium_archive::extract::is_bidi_control(c) || matches!(c, '\u{2028}' | '\u{2029}') { '_' } else { c })
+                                .collect();
+                            portcullis_ipc::open_attachment(&portcullis_socket(), &own, activation, fd.as_raw_fd(), None)
+                        }),
+                        None => Err("it isn't in the archive".into()),
+                    },
+                    _ => Err("no archive is open".into()),
+                };
+                if !say(Msg::OpenedIn { name, got }) {
                     return;
                 }
             }
@@ -302,6 +373,12 @@ fn main() {
                 Some(e) => match e {
                 Effect::Cancel => {
                     cancel.store(true, Ordering::Relaxed);
+                    continue;
+                }
+                Effect::OpenEntry { index, name } => {
+                    // The press that asked, spent by portcullisd.
+                    let activation = pergola::clipboard::current_activation().unwrap_or_default();
+                    let _ = work_tx.send(Work::OpenEntry { index, name, activation });
                     continue;
                 }
                 _ if picking.is_some() => continue,

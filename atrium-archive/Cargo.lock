@@ -51,6 +51,7 @@ dependencies = [
  "libc",
  "limen",
  "pergola",
+ "portcullis-ipc",
  "portcullis-toml",
  "rustix",
  "tar",

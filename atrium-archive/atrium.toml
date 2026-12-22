@@ -17,6 +17,9 @@ network  = "none"
 decoders = ["archive"]
 # The system picker: the archive, and the folder to extract into.
 embeds   = ["picker"]
+# Open one file (archive.md §15): its bytes as a sealed memory file to
+# portcullisd, which picks the opener and never opens a bundle or program.
+open-attachments = true
 
 [resources]
 # The list (at most 64 MiB of names) and one 1 MiB chunk at a time.

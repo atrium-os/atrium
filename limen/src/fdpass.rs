@@ -229,7 +229,9 @@ pub fn check_new_folder(fd: &OwnedFd) -> Result<(), &'static str> {
 
 /// Narrow a new folder to making and writing files and folders beneath
 /// it (FreeBSD Capsicum: lookups stay beneath the descriptor, no `..` out
-/// of it, no `fexecve`, no `fchown`). Elsewhere a no-op.
+/// of it, no `fexecve`, no `fchown`, and no `fchmod`: files made beneath
+/// inherit these rights, so a setuid bit could never be set on one; the
+/// mode is given when the file is made). Elsewhere a no-op.
 pub fn narrow_new_folder(fd: &OwnedFd) -> io::Result<()> {
     #[cfg(target_os = "freebsd")]
     // SAFETY: as in `narrow`.
@@ -239,7 +241,7 @@ pub fn narrow_new_folder(fd: &OwnedFd) -> io::Result<()> {
             libc::CAP_RIGHTS_VERSION, &mut r,
             libc::CAP_LOOKUP, libc::CAP_READ, libc::CAP_WRITE, libc::CAP_SEEK, libc::CAP_FSTAT, libc::CAP_FSTATAT,
             libc::CAP_FSTATFS, libc::CAP_CREATE, libc::CAP_MKDIRAT, libc::CAP_FTRUNCATE, libc::CAP_FSYNC,
-            libc::CAP_FCHMOD, libc::CAP_FUTIMES, libc::CAP_LINKAT_SOURCE, libc::CAP_LINKAT_TARGET,
+            libc::CAP_FUTIMES, libc::CAP_LINKAT_SOURCE, libc::CAP_LINKAT_TARGET,
             libc::CAP_RENAMEAT_SOURCE, libc::CAP_RENAMEAT_TARGET, libc::CAP_UNLINKAT, 0u64,
         );
         if libc::cap_rights_limit(fd.as_raw_fd(), &r) != 0 {
@@ -285,6 +287,46 @@ mod tests {
         assert_eq!(check_new_folder(&open(&d)), Err("not empty"), "a folder with anything in it");
         assert_eq!(check_new_folder(&open(&d.join(".hidden"))), Err("not a directory"));
         assert!(check_returned(&open(&d)).is_err(), "and a folder never passes as a file");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// The narrowed folder keeps every lookup beneath it (FreeBSD: a
+    /// rights-limited directory descriptor resolves strictly relative,
+    /// even outside capability mode). Runs in the VM (review A3-L2).
+    #[cfg(target_os = "freebsd")]
+    #[test]
+    fn a_narrowed_new_folder_reaches_nothing_above_it() {
+        use std::os::fd::FromRawFd;
+        let d = std::env::temp_dir().join(format!("limen-beneath-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("made")).unwrap();
+        std::fs::write(d.join("outside"), b"x").unwrap();
+        let fd: OwnedFd = std::fs::File::open(d.join("made")).unwrap().into();
+        assert_eq!(check_new_folder(&fd), Ok(()));
+        narrow_new_folder(&fd).unwrap();
+        let open = |path: &str, flags: i32| -> Result<OwnedFd, i32> {
+            let c = std::ffi::CString::new(path).unwrap();
+            // SAFETY: openat on a descriptor we own with a NUL-terminated name.
+            let r = unsafe { libc::openat(fd.as_raw_fd(), c.as_ptr(), flags | libc::O_CLOEXEC, 0o644) };
+            // SAFETY: a new descriptor nothing else owns.
+            if r >= 0 { Ok(unsafe { OwnedFd::from_raw_fd(r) }) } else { Err(io::Error::last_os_error().raw_os_error().unwrap_or(0)) }
+        };
+        let mk = |path: &str| {
+            let c = std::ffi::CString::new(path).unwrap();
+            // SAFETY: as above.
+            unsafe { libc::mkdirat(fd.as_raw_fd(), c.as_ptr(), 0o755) }
+        };
+        assert_eq!(open("../outside", libc::O_RDONLY).err(), Some(libc::ENOTCAPABLE));
+        assert_eq!(open("/etc/passwd", libc::O_RDONLY).err(), Some(libc::ENOTCAPABLE));
+        let up = std::ffi::CString::new("..").unwrap();
+        let link = std::ffi::CString::new("in").unwrap();
+        // SAFETY: symlinkat with NUL-terminated strings on our descriptor.
+        assert_eq!(unsafe { libc::symlinkat(up.as_ptr(), fd.as_raw_fd(), link.as_ptr()) }, 0);
+        assert_eq!(open("in/outside", libc::O_RDONLY).err(), Some(libc::ENOTCAPABLE), "a link out is refused");
+        assert_eq!(mk("a"), 0);
+        let f = open("a/b", libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL).expect("beneath it works");
+        // SAFETY: fchmod on a descriptor we own.
+        assert_eq!(unsafe { libc::fchmod(f.as_raw_fd(), 0o4755) }, -1, "no setuid through it (A3-L1)");
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

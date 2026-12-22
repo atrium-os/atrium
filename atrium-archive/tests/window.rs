@@ -96,3 +96,19 @@ fn new_archive_asks_for_files_says_progress_and_what_was_made() {
     assert_eq!(r.view.shown.get_cloned().band, Some(Band::Said("“Archive.zip” wasn't made: Cancelled".into())));
     assert_eq!(r.action(Action::New(PackFormat::Zip)), [Effect::PickToPack { format: PackFormat::Zip }], "and again once it ended");
 }
+
+#[test]
+fn a_double_click_on_a_file_opens_it_and_says_where() {
+    let mut r = opened();
+    // notes.txt is the second row at the top, entry 3.
+    assert_eq!(r.action(Action::Enter(1)), [Effect::OpenEntry { index: 3, name: "notes.txt".into() }]);
+    assert!(matches!(r.view.shown.get_cloned().band, Some(Band::Busy(ref t, false)) if t == "Opening “notes.txt”…"));
+    r.msg(Msg::OpenedIn { name: "notes.txt".into(), got: Ok("Text Editor".into()) });
+    assert_eq!(r.view.shown.get_cloned().band, Some(Band::Said("Opened “notes.txt” in Text Editor".into())));
+    r.msg(Msg::OpenedIn { name: "notes.txt".into(), got: Err("No app opens this kind of file.".into()) });
+    assert_eq!(r.view.shown.get_cloned().band, Some(Band::Said("“notes.txt” didn't open: No app opens this kind of file.".into())));
+    // A refused entry never opens; a folder is gone into.
+    assert_eq!(r.action(Action::Enter(2)), []);
+    assert_eq!(r.action(Action::Enter(0)), []);
+    assert_eq!(r.view.shown.get_cloned().path, ["trip"]);
+}
