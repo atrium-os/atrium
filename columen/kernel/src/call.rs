@@ -53,6 +53,19 @@ pub enum Went {
     /// Something this kernel does not do yet, and must not pretend
     /// to: the machine stops.
     Unbuilt(&'static str),
+    /// The call took something away and has not returned: a core
+    /// that has started has yet to forget it, and does so only with
+    /// the kernel's lock. The caller lets the lock go, takes it
+    /// again and asks with [`waited`].
+    Waiting(Pending),
+}
+
+/// A call that waits for other cores, kept between the looks.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Pending {
+    at: u64,
+    judged: Trapped,
+    unknown: Option<u64>,
 }
 
 /// How often a core that waits for the answers to its record looks
@@ -433,25 +446,93 @@ pub fn entered<M: Mem, C: Cpu>(
             Trapped::Dispatch(_) | Trapped::Fault => Ok(Progress::Done),
         }
     });
-    let mut ran = match ran {
+    let ran = match ran {
         Ok(ran) => Ok(ran),
         Err(Stop::Refused(error)) => Err(error),
         Err(Stop::Fault(fault)) => return Err(fault),
     };
-    // A call that took something away has returned when every core
-    // has forgotten it. This one answers the others' records while it
-    // waits for the answers to its own.
-    let mut looks = 0u32;
-    while ran == Ok(Ran::Waiting) {
-        if looks >= MOST_LOOKS {
-            return Ok(Went::Unbuilt("a record nobody answers"));
-        }
-        looks = looks.saturating_add(1);
-        for asleep in (0..cores).filter(|other| *other != core) {
-            k.serve_for_unstarted(asleep)?;
-        }
-        ran = Ok(k.retire(core, hw)?);
+    let pending = Pending {
+        at,
+        judged,
+        unknown,
+    };
+    match ran {
+        Ok(Ran::Waiting) => waited(k, hw, core, cores, pending),
+        ran => answer(k, hw, core, ran, pending),
     }
+}
+
+/// What a look at a call that waits found.
+enum Looked {
+    /// It waits no more.
+    Ran(Ran),
+    /// It waits for a core that has started, which answers for
+    /// itself, when the lock is free.
+    Others,
+    /// It waits, and for no core that could answer.
+    Nobody,
+}
+
+/// A call that took something away has returned when every core has
+/// forgotten it. This core answers the records for those that have
+/// not started, for as long as that alone can end the wait.
+fn look<M: Mem, C: Cpu>(
+    k: &mut Kernel<M>,
+    hw: &mut Machine<C>,
+    core: u32,
+    cores: u32,
+) -> Result<Looked, Fault> {
+    for _ in 0..MOST_LOOKS {
+        let mut others = false;
+        for other in (0..cores).filter(|other| *other != core) {
+            if k.has_started(other)? {
+                others = true;
+            } else {
+                k.serve_for_unstarted(other)?;
+            }
+        }
+        match k.retire(core, hw)? {
+            Ran::Waiting if others => return Ok(Looked::Others),
+            Ran::Waiting => {}
+            ran => return Ok(Looked::Ran(ran)),
+        }
+    }
+    Ok(Looked::Nobody)
+}
+
+/// Look at a call that waits ([`Went::Waiting`]), with the lock: the
+/// first time by [`entered`], and again by whoever let the lock go
+/// in between.
+///
+/// # Errors
+/// A fault of the kernel's own: the machine stops.
+pub fn waited<M: Mem, C: Cpu>(
+    k: &mut Kernel<M>,
+    hw: &mut Machine<C>,
+    core: u32,
+    cores: u32,
+    pending: Pending,
+) -> Result<Went, Fault> {
+    match look(k, hw, core, cores)? {
+        Looked::Others => Ok(Went::Waiting(pending)),
+        Looked::Nobody => Ok(Went::Unbuilt("a record nobody answers")),
+        Looked::Ran(ran) => answer(k, hw, core, Ok(ran), pending),
+    }
+}
+
+/// Where a call that has returned leaves the thread and the core.
+fn answer<M: Mem, C: Cpu>(
+    k: &mut Kernel<M>,
+    hw: &mut Machine<C>,
+    core: u32,
+    ran: Result<Ran, Error>,
+    pending: Pending,
+) -> Result<Went, Fault> {
+    let Pending {
+        at,
+        judged,
+        unknown,
+    } = pending;
     let status = match ran {
         // The thread was stopped before the call was made: the call
         // was not made, and is made again if the thread runs again.

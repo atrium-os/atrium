@@ -2,7 +2,7 @@
 # Build Columen's images for x86-64: the first program, the kernel,
 # then the UEFI loader with both inside it. Prints the loader's path.
 #
-# Usage: sh scripts/columen-image.sh [--test | --smoke | --smoke-window | --smoke-undefined | --smoke-overflow | --smoke-early | --smoke-held]
+# Usage: sh scripts/columen-image.sh [--test | --smoke | --smoke-window | --smoke-undefined | --smoke-overflow | --smoke-early | --smoke-held | --smoke-deaf]
 #   --test   a build that after the boot makes exceptions on purpose,
 #            says how each went and ends the run through an
 #            emulator's exit port. For a machine with every feature
@@ -18,6 +18,10 @@
 #   --smoke-held
 #            a smoke build whose boot core keeps the kernel's lock
 #            when it leaves for the first program: it must stop.
+#   --smoke-deaf
+#            a smoke build whose started cores never answer what the
+#            others ask of them: a call that waits for them must
+#            give up and stop.
 #   --smoke-undefined, --smoke-overflow, --smoke-early
 #            smoke builds that after the boot make a fault of the
 #            kernel's on purpose: an instruction that is none, a
@@ -36,7 +40,7 @@ LOADER_FEATURES=""
 NAME=""
 for arg in "$@"; do
     case "$arg" in
-        --smoke | --smoke-undefined | --smoke-overflow | --smoke-early | --smoke-held)
+        --smoke | --smoke-undefined | --smoke-overflow | --smoke-early | --smoke-held | --smoke-deaf)
             FEATURES="--features ${arg#--}"
             LOADER_FEATURES="--features smoke"
             NAME="${arg#--}"
@@ -52,7 +56,7 @@ for arg in "$@"; do
             FEATURES="--features test"
             NAME="test"
             ;;
-        *) echo "usage: sh scripts/columen-image.sh [--test | --smoke | --smoke-window | --smoke-undefined | --smoke-overflow | --smoke-early | --smoke-held]" >&2; exit 2 ;;
+        *) echo "usage: sh scripts/columen-image.sh [--test | --smoke | --smoke-window | --smoke-undefined | --smoke-overflow | --smoke-early | --smoke-held | --smoke-deaf]" >&2; exit 2 ;;
     esac
 done
 
@@ -127,6 +131,35 @@ for file in "$KERNEL" "$PROGRAM"; do
         *) [ "$found" != 0 ] || { echo "$file is a test image without its trap numbers: the check for them reads nothing" >&2; exit 1; } ;;
     esac
 done
+
+# The code another processor begins in is copied to a page and never
+# run where it is linked: it lies among what is only read, it fits
+# before the words the page ends with (columen_hal::start::TABLE),
+# and it reaches its 64-bit part (LONG).
+python3 - "$KERNEL" >&2 <<'PY' || exit 1
+import subprocess, sys
+kernel = sys.argv[1]
+names = {}
+for line in subprocess.run(["nm", kernel], capture_output=True, text=True, check=True).stdout.splitlines():
+    parts = line.split()
+    if len(parts) == 3:
+        names[parts[2]] = int(parts[0], 16)
+begin, finish = names.get("columen_start_code"), names.get("columen_start_code_end")
+if begin is None or finish is None:
+    sys.exit(f"the image at {kernel} has no start code")
+size = finish - begin
+if not 0xc0 < size <= 0xf80:
+    sys.exit(f"the start code in {kernel} is {size} bytes: not a size a start page holds")
+held = []
+for line in subprocess.run(["readelf", "-lW", kernel], capture_output=True, text=True, check=True).stdout.splitlines():
+    parts = line.split()
+    if parts[:1] == ["LOAD"]:
+        at, length = int(parts[2], 16), int(parts[5], 16)
+        if at <= begin and finish <= at + length:
+            held.append(" ".join(parts[6:-1]))
+if held != ["R"]:
+    sys.exit(f"the start code in {kernel} is in a part of the image that is {held}: it must be read and nothing else")
+PY
 
 # No function may take more than a page of a core's 16 KiB stack,
 # but the few that only run on the loader's stack while the kernel

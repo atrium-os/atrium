@@ -805,11 +805,15 @@ written, Q-5 and Q-13 accepted for this step).** Sources: Linux's
 
 | # | What was learned | Columen | Tested by |
 |---|---|---|---|
-| Q-23 | Firmware sometimes leaves a started processor's memory type ranges (MTRRs) unlike the boot processor's. The window on the firmware's tables and the rule that the same memory has the same caching everywhere (C-H2-5) rest on MTRRs and the page attribute table agreeing on every core. | A started processor reads its MTRR default type, its variable ranges and its fixed ranges and compares them with the boot processor's, read at boot; one that differs is left out, with the first register that differs said. Nothing is copied over. | host: a second processor with one range changed |
+| Q-23 | Firmware sometimes leaves a started processor's memory type ranges (MTRRs) unlike the boot processor's. The window on the firmware's tables and the rule that the same memory has the same caching everywhere (C-H2-5) rest on MTRRs and the page attribute table agreeing on every core. FreeBSD does not compare: it writes the boot processor's ranges to every processor it starts (`x86/x86/x86_mem.c`, `x86_mrAPinit` and `x86_mrstoreone`). | A started processor reads its ranges and compares them with the boot processor's. Since §10s: where it differs in the ranges and in nothing else (the same microcode, page attributes and count of ranges), it is given the boot processor's in FreeBSD's order, which is the manuals' (global translations off, cache off, caches emptied, ranges off, each written, emptied again, default and switches as the boot processor's, control registers back), then read and compared again; it says in its line that this was done. One that still differs, or differs in anything else, is left out with the first register said. | host: ranges lost and given, in order; ranges that do not take; other microcode or count never given. Smoke: Q-28 |
 | Q-24 | Mitigations come with microcode the firmware loads, and firmware has updated only the boot processor. | Each processor's microcode revision (MSR 0x8b) is read and said; one whose revision is not the boot processor's is left out. The errata table (Q-13), when it exists, names a least revision per row. | host |
 | Q-25 | Threads of one core (SMT) share predictors and caches. The kernel spec says no two personas share a core's threads. | Decided for this step: every listed thread is started, and nothing co-schedules, so two cells on sibling threads can share a predictor until the scheduler's step, which is where the rule is enforced (a core's threads go to one persona or stay idle). Said in the boot line that counts the processors. Only a test image runs code on a second processor in this step (H4-7). | - |
 | Q-26 | Firmware may leave no usable page below 1 MiB. | Then no further processor is started, said, and the boot goes on with one. Not a stop. | host: a map with nothing free below 1 MiB |
 | Q-27 | AMD reported in 2025 that `RDSEED` on Zen 5 can return 0 while saying it succeeded. | The rule that passes over 0, all ones and a repeat (H2) covers it and is kept for that reason: it is not a nicety to simplify away. | host (already: the key's tests) |
+
+| Q-28 | QEMU's translator clears a processor's memory type ranges when it resets it by `INIT` (`target/i386/cpu.c`: the ranges are outside what `do_cpu_init` keeps). A processor keeps them, and KVM does. Found by the first start under the emulator: both started processors were unlike the boot processor in the default type. | Q-23's giving covers it. Every smoke boot therefore runs that path, and checks that each started processor said so. | smoke |
+| Q-29 | QEMU's translator has the controller's register mode (x2APIC) from 9.0 on only; 8.2 (Ubuntu 24.04) has not. | The mode is no longer waived in a smoke build (Q-5 stands: no fallback), so the smoke boot needs QEMU 9.0 or later, says so when it meets an older one, and takes the binary from `COLUMEN_QEMU`. | smoke |
+| Q-30 | Between the first instruction of a started processor and its own tables in the kernel, a non-maskable interrupt has no handler: the machine resets. FreeBSD and Linux have the same window. | Accepted (review of 1572c7c), and kept short: the start code loads no interrupt table at all, and the first thing the processor does in the kernel after loading the kernel's top table is to load its own segment, task and interrupt tables (`others::arrive`). The kernel itself sends a non-maskable interrupt only to stop cores, and from part 4 on only to a core that has said it runs. What is left is a platform's own (a watchdog, a bus error). | host: the tables are loaded before any register is written |
 
 **A gate for later:** no claim about bare metal beyond the machines a
 step was run on before the errata table of Q-13 exists.
@@ -1214,7 +1218,7 @@ host. Everything in them that decides something is a call into the safe crates.
    `every_function_is_behind_an_iommu` is not called yet for the same reason.
 8. **The smoke build.** QEMU 8.2 without hardware virtualisation has no x2APIC, no
    TSC deadline timer, no `XSAVES` and no invariant TSC. A build with the feature
-   `smoke` runs without exactly these four (`features::SMOKE_WAIVED`; five since §10k, with the predictor's command), prints
+   `smoke` runs without exactly these four (`features::SMOKE_WAIVED`; five since §10k, with the predictor's command; four again since §10s, where x2APIC is no longer waived), prints
    "SMOKE BUILD, NOT A KERNEL TO RUN" for each one the processor lacks, and ends the
    run through the emulator's exit port. Nothing in H2 uses the four. The ordinary
    build refuses such a processor in the loader and again in the kernel. A smoke
@@ -2262,6 +2266,103 @@ processor. The image uses none of it yet.
   registers the processor does not have are not read.
 
 Checked: 25 planted faults, all found.
+
+### 10s. As built (H4, part 3: the other processors run, 2026-12-22)
+
+Every processor the firmware lists is started, set up and compared like
+the one that booted, starts with the kernel, and waits; a call that takes
+a page away now waits for cores that have started, which answer for
+themselves when they are interrupted.
+
+- **The start page** (`hal::start`, `arch::start`). The code is the
+  architecture crate's, linked among what is only read and never run
+  there: 16-bit code that holds no address. It is copied to a page below
+  1 MiB whose last 128 bytes hold everything it reads (`hal::start::at`):
+  four flat segments, what `LGDT` reads, the two far jumps' targets, the
+  start table, the stack, the entry, one argument, and a word the
+  processor exchanges for 1 before anything else (Q-3: one that finds 1
+  halts). The parts for 32 and for 64 bits begin at fixed places
+  (`PROTECTED`, `LONG`), so the words can be written without knowing the
+  code. `Start::check` refuses a page not below 1 MiB, a table not below
+  4 GiB, a stack that is no multiple of 16 in the kernel's half, an entry
+  outside the image, and code that would lie over the words;
+  `others::write_start` writes all 512 words or none. In real mode the
+  processor turns the cache on as every other has it (a reset turns it
+  off, Q-4), goes to 32 bits, turns on four-level tables, long mode and
+  no-execute, loads the start table, goes to 64 bits, takes its stack and
+  jumps to the image's `arrived` with the address of its `Wake`. When all
+  are started the page is filled with `CLI; HLT; JMP` (`others::quiet`):
+  whoever begins there afterwards halts.
+- **The boot** takes that page from `Free::low` and four pages below
+  4 GiB for the table, makes the table after the kernel's own pages are
+  mapped and looked at (so its upper half is the complete one), says
+  both, and notes the table's pages as taken. Without either, said, it
+  runs alone. It turns its own controller on (`apic::on`) once its tables
+  are loaded; a controller that is not as set stops the boot.
+- **Arriving** (`kernel::others::arrive`), the same functions in the same
+  order as the boot: the processor's own segment, task and interrupt
+  tables first (from here a fault is said, Q-30), the features, the
+  control registers with the page attribute table, the comparison of
+  Q-23 and Q-24 with the giving of ranges, the extended registers (the
+  state must be the boot processor's), the ways in with its own page as
+  the base the call entry exchanges, its controller with its number
+  compared. A processor that fails any of them says why, under the lock,
+  and halts with interrupts off; nothing of the kernel's was touched, and
+  the others go on. The kernel proper still counts it as a core that has
+  not started, and answers records for it as before.
+- **The image.** Each core's pages (`Platform::state`) now hold two
+  things: what it is started with (`Wake`: its numbers, the kernel's top
+  table, the boot's facts, the boot processor's likeness, where the
+  shared state is, and one atomic word it answers in), written by the
+  boot core and from then on only read by both; and its own state
+  (`Local`), which it makes itself. `start_others` masks the legacy
+  controller, then for each processor writes the page, sends the commands
+  of `apic::start` with waits counted on the time counter (no rate known:
+  nobody is started, said), and waits, bounded as a wait for the lock is,
+  for the processor to say that it runs or is left out; one that arrived
+  and says no more stops the machine. While it waits the boot core writes
+  nothing: the serial line is the started processor's, under the lock.
+  The first thing a started processor does with the kernel is
+  `Kernel::start_core`.
+- **Waiting with interrupts on** (`arch::start` `columen_idle`): `STI;
+  HLT; CLI; RET`. The one place in the kernel where an interrupt is
+  taken, and since `STI` lets none in before the instruction after it,
+  only once the core has halted: what the processor saves is the address
+  of the `CLI`. `trap()` returns from an interrupt in kernel code only
+  when the saved address is that one and interrupts were on in the saved
+  flags, and only for two vectors: the one another core sends to have
+  records looked at (the controller is told it was handled) and the one
+  the controller raises for an interrupt that went away (it is not). Any
+  other vector there, and either anywhere else, stops. After the `CLI`
+  the core takes the lock, answers its records (`Kernel::serve`) and
+  halts again, so an interrupt that arrives between the look and the halt
+  is taken as soon as it halts. The boot core waits the same way once the
+  first program has left it.
+- **A call that waits** (C-H3d-6 becomes H4-8). `call::entered` no longer
+  loops with the lock while a started core has not answered: it answers
+  for the cores that have not started (`Kernel::has_started`), and if the
+  call is still waiting returns `Went::Waiting` with what it needs to go
+  on. The image lets the lock go, takes it again and asks `call::waited`,
+  for as long as a core waits for the lock; then the machine stops with
+  "other cores did not forget what a call took away".
+
+Measured under QEMU 9.2 (translated, three processors; no product
+number): two of the test program's calls waited for the other cores, and
+each of the two answered both times.
+
+Checked: 12 new host tests; the smoke boot has 88 checks, 13 of them new:
+every processor runs, in order, each was given the boot processor's
+ranges (Q-28), the calls that waited and the answers of each core, and an
+image whose started cores never answer (`--smoke-deaf`) stops at the
+first such call. 38 planted faults: 36 found at once, two (a caller that keeps looking with the lock; start tables taken above 4 GiB) after a test was sharpened for each.
+
+Not built yet: a core that stops does not stop the others (part 4, with
+the stop word and the non-maskable interrupt, C-H3a-2); nothing runs a
+thread on a started core, so C-H4-1 (look at what the core runs after the
+guard drops) has nothing to bite on until part 4; an interrupt that
+arrives while a program runs is still not said to be handled, which is
+right only while no core sends one to a core that runs a program (true
+now: only cores that run programs post records, and one core does).
 
 ## 11. How it is checked
 

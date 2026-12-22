@@ -124,6 +124,8 @@ PROGRAM = r"^columen_kernel::from_program$"
 ROOTS = [
     (r"^_start$", "the loader's stack", None, 0, None),
     (r"^columen_kernel::on_own_stack$", "a core's call stack", 16384, 0, None),
+    # Where a started processor goes on, with nothing on its stack yet.
+    (r"^columen_kernel::arrived$", "a started core's call stack", 16384, 0, None),
     (TRAP, "a core's call stack, for an entry from a program", 16384, ENTRY_PUSHED, None),
     (TRAP, "the stack for a non-maskable interrupt", 8192, ENTRY_PUSHED, PROGRAM),
     (TRAP, "the stack for a double fault", 8192, ENTRY_PUSHED, PROGRAM),
@@ -589,7 +591,10 @@ def main() -> int:
             print(f"columen-frames: {names[0]} can take {need} bytes of {what}, more than half of its {most}", file=sys.stderr)
             failed = True
     # A fault of the kernel's own while it answers a program is taken on
-    # the same stack, below what the kernel has used of it by then.
+    # the same stack, below what the kernel has used of it by then. So is
+    # the one interrupt the kernel lets in: where a core waits
+    # (`columen_idle`, which returns to `columen_idled`), which for the
+    # core that ran the first program is inside its last entry from it.
     both = needs[(TRAP, None)] + needs[(TRAP, PROGRAM)]
     print(f"columen_trap: at most {both} bytes of 16384 with a fault of the kernel's own inside an entry from a program")
     if both > 16384:

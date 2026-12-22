@@ -13,20 +13,24 @@
 
 use columen_arch_x86_64::entry::Entered;
 use columen_arch_x86_64::lock::{Guard, Locked, Stop};
+use columen_arch_x86_64::start;
 use columen_arch_x86_64::{Core, Direct, Io};
+use columen_hal::alike::Likeness;
+use columen_hal::apic;
 use columen_hal::descriptors::{vector, Early, Frame};
 use columen_hal::features::control::Registers;
 use columen_hal::lock::{Lost, Patience};
 use columen_hal::registers;
-#[cfg(feature = "test")]
 use columen_hal::uart::Ports;
 use columen_hal::uart::{Log, Serial, COM1};
 use columen_hal::x86_64::{Cpu, Setup};
 use columen_kernel::call::{self, Went};
 use columen_kernel::first::{self, Cell};
+use columen_kernel::others::{self, Expect};
 use columen_kernel::trap::{self, trap, Entry, Places, Told, Trapped};
 use columen_kernel::{Booted, Facts, Platform};
 use core::fmt::Write;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 /// One core's hardware as the kernel proper drives it.
 type Hw = columen_hal::x86_64::Machine<Core>;
@@ -121,6 +125,9 @@ impl Platform for Machine {
     fn counter(&mut self) -> u64 {
         self.core.time()
     }
+    fn flush_caches(&mut self) {
+        self.core.flush_caches();
+    }
 }
 
 /// The port an emulator ends the run on, and the two codes.
@@ -134,7 +141,11 @@ mod emulator {
 /// The pages the boot is asked for: for what all cores share, and
 /// for each core's own state.
 const SHARED_PAGES: u64 = 4;
-const LOCAL_PAGES: u64 = 2;
+const LOCAL_PAGES: u64 = WAKE_PAGES + OWN_PAGES;
+/// Of a core's pages, the first are for what it is started with,
+/// the rest for its own state.
+const WAKE_PAGES: u64 = 2;
+const OWN_PAGES: u64 = 2;
 
 /// What all cores share: the kernel, and what the boot made beside
 /// it. It lies in pages the boot took for it, and a core reaches it
@@ -143,6 +154,9 @@ struct Shared {
     booted: Booted<Direct>,
     /// The first cell, once it is built.
     cell: Option<Cell>,
+    /// How often each core found records to answer when it looked,
+    /// for a test image to say.
+    answered: [u32; 64],
 }
 
 /// One core's own: its hardware, its number, and where the shared
@@ -157,26 +171,38 @@ struct Local {
     shared: &'static Locked<Shared>,
     /// How long this core waits for the lock.
     patience: Patience,
+    /// How many calls of this core's programs waited for other
+    /// cores, for a test image to say.
+    waited: u32,
     /// Where the test image's program goes on after the fault it
     /// said it would make.
     #[cfg(feature = "test")]
     expected: Option<u64>,
 }
 
+/// The kernel's lock, for the core with this number. The wait is
+/// bounded; a core that does not get it stops the machine.
+fn take_lock(
+    shared: &'static Locked<Shared>,
+    number: u32,
+    patience: &Patience,
+    core: &Core,
+) -> Result<Guard<'static, Shared, Halt>, Lost> {
+    let mut wait = patience.begin(core.time());
+    shared.lock(
+        number,
+        || {
+            core::hint::spin_loop();
+            wait.goes_on(core.time())
+        },
+        Halt(core.io()),
+    )
+}
+
 impl Local {
-    /// The kernel's lock, for this core. The wait is bounded; a
-    /// core that does not get it stops the machine.
+    /// The kernel's lock, for this core.
     fn lock(&self) -> Result<Guard<'static, Shared, Halt>, Lost> {
-        let core = self.hw.cpu();
-        let mut wait = self.patience.begin(core.time());
-        self.shared.lock(
-            self.number,
-            || {
-                core::hint::spin_loop();
-                wait.goes_on(core.time())
-            },
-            Halt(core.io()),
-        )
+        take_lock(self.shared, self.number, &self.patience, self.hw.cpu())
     }
 
     /// Whether this core may leave the kernel: only without the
@@ -191,6 +217,420 @@ impl Local {
     /// when it stops the machine.
     fn serial(&self) -> Serial<Io> {
         Serial::resume(self.hw.cpu().io(), COM1)
+    }
+}
+
+/// What a processor is started with: one of these for each, in that
+/// core's pages, written by the core that boots before it starts
+/// the processor and only read afterwards, but for the one word the
+/// started processor answers in.
+struct Wake {
+    /// What the processor has said of itself: nothing (0), that it
+    /// arrived, that it runs, or that it is left out.
+    said: AtomicU32,
+    /// Its number, as the firmware lists the processors, and its
+    /// number at its interrupt controller.
+    number: u32,
+    id: u32,
+    /// How many bytes of physical memory the direct map covers.
+    direct: u64,
+    /// The kernel's own top table.
+    root: u64,
+    facts: Facts,
+    /// Every processor's number at its interrupt controller.
+    ids: [u32; 64],
+    count: usize,
+    shared: &'static Locked<Shared>,
+    patience: Patience,
+    /// What the boot processor holds in the registers the firmware
+    /// set.
+    alike: Likeness,
+    /// The pages for its own state.
+    own: u64,
+}
+
+/// What [`Wake::said`] holds.
+mod said {
+    pub const ARRIVED: u32 = 1;
+    pub const RUNS: u32 = 2;
+    pub const LEFT_OUT: u32 = 3;
+}
+
+/// The legacy interrupt controller's two mask registers.
+const LEGACY_MASKS: [u16; 2] = [0x21, 0xa1];
+
+/// The boot core as it starts one other: the commands go to its own
+/// interrupt controller, and time is its time counter's.
+struct Starting<'a> {
+    core: &'a mut Core,
+    /// How often the time counter counts in a second.
+    hz: u64,
+    wake: &'a Wake,
+}
+
+impl apic::Starter for Starting<'_> {
+    fn command(&mut self, word: u64) {
+        self.core.write_msr(apic::msr::COMMAND, word);
+    }
+    fn wait(&mut self, micros: u64) {
+        let counts = self.hz.saturating_mul(micros) / 1_000_000;
+        let from = self.core.time();
+        while self.core.time().wrapping_sub(from) < counts {
+            core::hint::spin_loop();
+        }
+    }
+    fn answered(&mut self) -> bool {
+        self.wake.said.load(Ordering::Acquire) != 0
+    }
+}
+
+/// Start every other processor the firmware lists, one after the
+/// other, and wait for each to say that it runs or is left out.
+/// While one is being started this core writes nothing to the
+/// serial line: the line is the started processor's, under the
+/// lock.
+fn start_others(local: &mut Local, serial: &mut Serial<Io>) {
+    let facts = local.facts;
+    // Nothing comes from the legacy controller: its pin is masked
+    // at this core's controller, and every line at its own.
+    let mut io = local.hw.cpu().io();
+    for port in LEGACY_MASKS {
+        io.write(port, 0xff);
+    }
+    if facts.processors <= 1 {
+        return;
+    }
+    // Why not, if not, the boot said.
+    let Some((page, root)) = facts.start else {
+        return;
+    };
+    let Some((hz, _)) = facts.time else {
+        serial.text("columen: no other processor is started: the time counter's rate is not known, and the waits of a start cannot be kept\n");
+        return;
+    };
+    let alike = match Likeness::read(local.hw.cpu_mut(), |core, leaf, subleaf| {
+        core.cpuid(leaf, subleaf)
+    }) {
+        Ok(alike) => alike,
+        Err(many) => {
+            let _ = writeln!(
+                serial,
+                "columen: no other processor is started: {} memory type ranges are more than are compared",
+                many.0
+            );
+            return;
+        }
+    };
+    let mut ids = [0u32; 64];
+    let count = {
+        let shared = match local.lock() {
+            Ok(shared) => shared,
+            Err(why) => {
+                let why = lost(serial, why);
+                let _ = writeln!(serial, "columen: STOP {why}");
+                stopped(local.hw.cpu_mut(), serial)
+            }
+        };
+        for (to, from) in ids.iter_mut().zip(shared.booted.told.processors) {
+            *to = from.apic;
+        }
+        shared.booted.told.processor_count.min(ids.len())
+    };
+    let hosted =
+        columen_hal::features::hypervisor(|leaf, subleaf| local.hw.cpu().cpuid(leaf, subleaf));
+    let code = start::code();
+    let mut memory = local.hw.cpu().memory();
+    let kernel_root = local.hw.cpu().root();
+    let mut running = 1usize;
+    for (number, id) in (0u32..).zip(ids.iter().copied().take(count)) {
+        if number == local.number {
+            continue;
+        }
+        let own = u64::from(number)
+            .checked_mul(LOCAL_PAGES)
+            .and_then(|pages| pages.checked_mul(columen_hal::paging::PAGE))
+            .and_then(|bytes| facts.locals.checked_add(bytes))
+            .filter(|_| facts.locals != 0);
+        let after = own.and_then(|own| own.checked_add(WAKE_PAGES * columen_hal::paging::PAGE));
+        let (Some(own), Some(after)) = (own, after) else {
+            continue;
+        };
+        // SAFETY: the pages are that core's own of the ones the
+        // boot took for the image (`Platform::state`), the first
+        // part of them: free memory given to nothing else and not
+        // written before. From here on this core only reads what
+        // is there, and the started one is handed the same.
+        let wake = unsafe {
+            memory.keep(
+                own,
+                WAKE_PAGES,
+                Wake {
+                    said: AtomicU32::new(0),
+                    number,
+                    id,
+                    direct: local.hw.cpu().direct(),
+                    root: kernel_root,
+                    facts,
+                    ids,
+                    count,
+                    shared: local.shared,
+                    patience: local.patience,
+                    alike,
+                    own: after,
+                },
+            )
+        };
+        let Some(wake) = wake else {
+            serial.text("columen: STOP no place for what a processor is started with\n");
+            stopped(local.hw.cpu_mut(), serial)
+        };
+        let wake: &'static Wake = wake;
+        let argument = u64::try_from(core::ptr::from_ref(wake).addr()).unwrap_or(0);
+        let stack = columen_hal::paging::Stacks::of(u64::from(number)).map(|stacks| stacks.enter());
+        let Some(stack) = stack else { continue };
+        let begin = columen_hal::start::Start {
+            page,
+            root,
+            stack,
+            entry: start::entry_of(arrived),
+            argument,
+        };
+        if let Err(refused) = others::write_start(&mut memory, code, &begin) {
+            let _ = writeln!(
+                serial,
+                "columen: processor {number} is not started: its page cannot be written: {refused:x?}"
+            );
+            continue;
+        }
+        let answered = apic::start(
+            &mut Starting {
+                core: local.hw.cpu_mut(),
+                hz,
+                wake,
+            },
+            id,
+            page,
+            hosted,
+        );
+        match answered {
+            Ok(true) => {
+                // It runs kernel code now, and says how that ended.
+                let mut wait = local.patience.begin(local.hw.cpu().time());
+                loop {
+                    match wake.said.load(Ordering::Acquire) {
+                        said::RUNS => {
+                            running = running.saturating_add(1);
+                            break;
+                        }
+                        said::LEFT_OUT => break,
+                        _ => {}
+                    }
+                    if !wait.goes_on(local.hw.cpu().time()) {
+                        serial.text("columen: STOP processor ");
+                        serial.decimal(u64::from(number));
+                        serial.text(" arrived in the kernel and said no more\n");
+                        stopped(local.hw.cpu_mut(), serial)
+                    }
+                    core::hint::spin_loop();
+                }
+            }
+            Ok(false) => {
+                let _ = writeln!(
+                    serial,
+                    "columen: processor {number} (number {id:#x} at its interrupt controller) did not answer and is left out"
+                );
+            }
+            Err(bad) => {
+                let _ = writeln!(
+                    serial,
+                    "columen: processor {number} is not started: no start can name the page at {:#x}",
+                    bad.0
+                );
+            }
+        }
+    }
+    // Whoever begins on the page from now on halts there.
+    others::quiet(&mut memory, page);
+    let _ = writeln!(
+        serial,
+        "columen: {running} of {count} processors run; processors that share a core are started like any other"
+    );
+}
+
+/// Where a started processor goes on: on its own stack, on the
+/// table made for its start, with the address of its [`Wake`].
+extern "sysv64" fn arrived(handed: u64) -> ! {
+    // SAFETY: this function is entered only by the start code
+    // (`columen_arch_x86_64::start`), with the word the boot core
+    // wrote into the start page for this processor: the address of
+    // the `Wake` it put in this core's pages with `Direct::keep`,
+    // which the start table maps as the kernel's own does.
+    let Some(wake) = (unsafe { start::handed::<Wake>(handed) }) else {
+        // Nothing to say and nothing to say it with. The core that
+        // started this one gets no answer and resets it.
+        loop {
+            core::hint::spin_loop();
+        }
+    };
+    wake.said.store(said::ARRIVED, Ordering::Release);
+    // SAFETY: the start code's state: ring 0, 64-bit mode,
+    // interrupts off, on this core, for which nothing else made a
+    // `Core`. The kernel's half of the loaded table is the boot
+    // core's, the direct map in it; the writers through it are the
+    // ones named at `_start`.
+    let mut core = unsafe { Core::take(wake.direct) };
+    // SAFETY: the table is the one the boot core runs on, read from
+    // its register; the start table's upper half is a copy of its,
+    // so the image, this stack and the direct map are where they
+    // are now.
+    unsafe { core.load_root(wake.root) };
+    let facts = wake.facts;
+    let mut machine = Machine { core };
+    let arrived = facts.page_of(wake.number).map(|segments| {
+        others::arrive(
+            &mut machine,
+            &Expect {
+                id: wake.id,
+                segments,
+                calls: facts.calls,
+                extended: facts.extended,
+                alike: &wake.alike,
+            },
+        )
+    });
+    let mut serial = Serial::resume(machine.core.io(), COM1);
+    // The line is this processor's while it starts: the core that
+    // started it waits, and writes nothing.
+    let lock = |core: &Core| take_lock(wake.shared, wake.number, &wake.patience, core);
+    let ranges_given = match arrived {
+        Some(Ok(arrived)) => arrived.ranges_given,
+        left => {
+            if let Ok(shared) = lock(&machine.core) {
+                let _ = writeln!(
+                    serial,
+                    "columen: processor {} is left out: {left:x?}",
+                    wake.number
+                );
+                drop(shared);
+            }
+            wake.said.store(said::LEFT_OUT, Ordering::Release);
+            loop {
+                machine.core.halt();
+            }
+        }
+    };
+    let setup = Setup {
+        core: wake.number,
+        cores: wake.ids.get(..wake.count).unwrap_or(&[]),
+        kernel_root: wake.root,
+        mask: facts.extended.mask,
+        fresh: facts.first_state,
+        saved_word: facts.extended.saved_word(),
+        barrier: facts.barrier,
+        units: &[],
+    };
+    let memory = machine.core.memory();
+    let local = Hw::new(machine.core, &setup).and_then(|hw| {
+        // SAFETY: the pages are the rest of this core's own of the
+        // ones the boot took for the image: free memory given to
+        // nothing else, and no other core is told of them.
+        unsafe {
+            memory.keep(
+                wake.own,
+                OWN_PAGES,
+                Local {
+                    hw,
+                    number: wake.number,
+                    facts,
+                    shared: wake.shared,
+                    patience: wake.patience,
+                    waited: 0,
+                    #[cfg(feature = "test")]
+                    expected: None,
+                },
+            )
+        }
+    });
+    let Some(local) = local else {
+        serial.text("columen: STOP no machine or no place for a started processor\n");
+        spin(&mut serial)
+    };
+    // The first thing a core does with the kernel.
+    let started = match local.lock() {
+        Ok(mut shared) => {
+            let started = shared.booted.kernel.start_core(local.number);
+            if started.is_ok() {
+                serial.text("columen: processor ");
+                serial.decimal(u64::from(local.number));
+                serial.text(" runs, number ");
+                serial.hex(u64::from(wake.id));
+                serial.text(" at its interrupt controller");
+                if ranges_given {
+                    serial.text("; its memory type ranges were not the boot processor's and were written as those");
+                }
+                serial.text("\n");
+            }
+            started.is_ok()
+        }
+        Err(why) => {
+            let why = lost(&mut serial, why);
+            let _ = writeln!(serial, "columen: STOP {why}");
+            false
+        }
+    };
+    if !started {
+        serial.text("columen: STOP a started processor could not start with the kernel\n");
+        stopped(local.hw.cpu_mut(), &mut serial)
+    }
+    wake.said.store(said::RUNS, Ordering::Release);
+    waiting(local, &mut serial)
+}
+
+/// A core with nothing to run: it answers what the others ask of
+/// it, and halts until it is asked again. Interrupts are on only
+/// while it is halted.
+fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
+    loop {
+        let why = match local.lock() {
+            Ok(mut shared) => {
+                // A smoke image has the started cores answer nothing,
+                // to show that a call then gives up and stops.
+                let served = if cfg!(feature = "smoke-deaf") && local.number != local.facts.core {
+                    Ok(false)
+                } else {
+                    shared.booted.kernel.serve(local.number, &mut local.hw)
+                };
+                if served == Ok(true) {
+                    let place = usize::try_from(local.number)
+                        .ok()
+                        .and_then(|n| shared.answered.get_mut(n));
+                    if let Some(count) = place {
+                        *count = count.saturating_add(1);
+                    }
+                }
+                drop(shared);
+                match (served, local.hw.broken()) {
+                    (Ok(_), None) => None,
+                    (Err(_), _) => Some("the kernel found its own memory wrong"),
+                    (_, Some(_)) => Some("the machine did what it must not"),
+                }
+            }
+            Err(why) => Some(lost(serial, why)),
+        };
+        let why = match why {
+            None if local.may_leave() => None,
+            None => Some(HELD),
+            why => why,
+        };
+        if let Some(why) = why {
+            serial.text("columen: STOP ");
+            serial.text(why);
+            serial.text(", on core ");
+            serial.decimal(u64::from(local.number));
+            serial.text("\n");
+            stopped(local.hw.cpu_mut(), serial)
+        }
+        local.hw.cpu_mut().idle();
     }
 }
 
@@ -387,7 +827,11 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
         memory.keep(
             facts.shared,
             SHARED_PAGES,
-            Locked::new(Shared { booted, cell }),
+            Locked::new(Shared {
+                booted,
+                cell,
+                answered: [0; 64],
+            }),
         )
     };
     let Some(shared) = shared else {
@@ -412,6 +856,7 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
                 facts,
                 shared,
                 patience,
+                waited: 0,
                 #[cfg(feature = "test")]
                 expected: None,
             },
@@ -463,6 +908,7 @@ extern "sysv64" fn on_own_stack(local: &mut Local) -> ! {
         let depth = sink(0);
         let _ = writeln!(serial, "columen: TEST FAILED the stack had no end, {depth}");
     }
+    start_others(local, &mut serial);
     first_program(local, &mut serial);
     idle(local, &mut serial)
 }
@@ -475,13 +921,10 @@ fn idle(local: &mut Local, serial: &mut Serial<Io>) -> ! {
         serial.text("\n");
         stopped(local.hw.cpu_mut(), serial)
     }
-    let core = local.hw.cpu_mut();
     serial.text("columen: idle\n");
     #[cfg(feature = "test")]
     serial.ports_mut().write(emulator::EXIT, emulator::BOOTED);
-    loop {
-        core.halt();
-    }
+    waiting(local, serial)
 }
 
 /// The machine stops, after a line that said why.
@@ -625,12 +1068,37 @@ fn user(
             |_| false,
         )
     };
+    // A call that waits for other cores lets them have the lock
+    // between its looks, for as long as a core waits for the lock.
+    let mut went = went;
+    let mut wait = None;
+    if matches!(went, Ok(Went::Waiting(_))) {
+        local.waited = local.waited.saturating_add(1);
+    }
+    while let Ok(Went::Waiting(pending)) = went {
+        drop(shared);
+        let now = local.hw.cpu().time();
+        let wait = wait.get_or_insert_with(|| local.patience.begin(now));
+        if !wait.goes_on(now) {
+            return Err("other cores did not forget what a call took away");
+        }
+        core::hint::spin_loop();
+        shared = local.lock().map_err(|why| lost(serial, why))?;
+        went = call::waited(
+            &mut shared.booted.kernel,
+            &mut local.hw,
+            local.number,
+            cores,
+            pending,
+        );
+    }
     if local.hw.broken().is_some() {
         return Err("the machine did what it must not");
     }
     match went {
         Err(_) => return Err("the kernel found its own memory wrong"),
         Ok(Went::Unbuilt(what)) => return Err(what),
+        Ok(Went::Waiting(_)) => return Err("a call that waits and was not waited for"),
         Ok(Went::Idle) => {
             drop(shared);
             finish(local)
@@ -683,6 +1151,22 @@ fn finish(local: &mut Local) -> ! {
         serial.text(" bytes of ");
         serial.decimal(words * 8);
         serial.text("\n");
+        // What the other cores did for this one's calls. No call
+        // of the program is under way, so nothing is asked of them
+        // now.
+        if let Ok(shared) = local.lock() {
+            serial.text("columen: TEST ");
+            serial.decimal(u64::from(local.waited));
+            serial.text(" calls waited for other cores to forget what they took away");
+            for (core, count) in (0u64..).zip(shared.answered).filter(|(_, n)| *n != 0) {
+                serial.text("; core ");
+                serial.decimal(core);
+                serial.text(" answered ");
+                serial.decimal(u64::from(count));
+                serial.text(" times");
+            }
+            serial.text("\n");
+        }
     }
     serial.text("columen: the first program left the core\n");
     idle(local, &mut serial)
@@ -753,6 +1237,7 @@ extern "sysv64" fn columen_trap(frame: &mut Frame, own: u64) {
         refused: restore.failed,
         call: calls.call,
         call_32: calls.call_32,
+        idle: start::idled(),
     };
     let mut serial = Serial::resume(entered.io(), COM1);
     let stop = |entered: &mut Entered, serial: &mut Serial<Io>| -> ! {
@@ -774,6 +1259,7 @@ extern "sysv64" fn columen_trap(frame: &mut Frame, own: u64) {
         cfg!(feature = "test"),
     ) {
         Trapped::Return => {}
+        Trapped::Asked => entered.handled(),
         Trapped::Stop => stop(&mut entered, &mut serial),
         Trapped::User(entry) => {
             let (bases, exchanged) = (entered.bases(), entered.exchanged_base());

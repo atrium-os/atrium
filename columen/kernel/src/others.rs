@@ -1,0 +1,141 @@
+//! The other processors: what the one that boots writes for each to
+//! begin on, and what each does to itself when it arrives, before it
+//! touches anything of the kernel's (hardware layer design §5c, H4-4
+//! and H4-5).
+//!
+//! A processor that arrives is set up as the boot processor was, in
+//! the same order and by the same functions, and compared with it:
+//! one that lacks a feature, refuses a register or was left
+//! otherwise by the firmware is left out. It says so itself and
+//! halts; the others go on without it.
+
+use crate::Platform;
+use columen_hal::alike::{Likeness, TooMany, Unlike};
+use columen_hal::extended;
+use columen_hal::features::{self, control};
+use columen_hal::memory::PAGE;
+use columen_hal::ram::Words;
+use columen_hal::start::{self, Start};
+use columen_hal::{apic, paging, syscall};
+
+/// What a processor that arrives must turn out to be.
+#[derive(Clone, Copy, Debug)]
+pub struct Expect<'a> {
+    /// Its number at its interrupt controller, as the firmware
+    /// lists it.
+    pub id: u32,
+    /// Its page of tables, as the kernel reaches it
+    /// ([`crate::Facts::page_of`]).
+    pub segments: u64,
+    /// Where the processor enters at `SYSCALL`.
+    pub calls: syscall::Entries,
+    /// The floating-point and vector registers the boot processor
+    /// turned on.
+    pub extended: extended::State,
+    /// What the boot processor holds in the registers the firmware
+    /// set.
+    pub alike: &'a Likeness,
+}
+
+/// Why a processor is left out.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Left {
+    /// It lacks features the kernel needs.
+    Features(features::Missing),
+    /// A control register did not take its value.
+    Control(control::Refused),
+    /// It has more memory type ranges than are compared.
+    Ranges(TooMany),
+    /// The firmware left a register otherwise than on the boot
+    /// processor.
+    Unlike(Unlike),
+    /// The floating-point and vector registers could not be turned
+    /// on.
+    Extended(extended::Refused),
+    /// They are not the boot processor's: the mask it has.
+    OtherRegisters(u64),
+    /// The registers of the ways into the kernel did not take their
+    /// values.
+    Calls(syscall::Refused),
+    /// Its interrupt controller is not as set, or says another
+    /// number than the firmware lists.
+    Controller(apic::Refused),
+}
+
+/// How a processor arrived.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Arrived {
+    /// Whether its memory type ranges were not the boot processor's
+    /// and were written as that has them.
+    pub ranges_given: bool,
+}
+
+/// What a processor does to itself when it arrives, on the kernel's
+/// own top table and its own stack. Its tables are loaded first, so
+/// that a fault in anything after is said.
+///
+/// # Errors
+/// [`Left`]: the caller says why and halts the processor, with
+/// nothing of the kernel's touched.
+pub fn arrive<P: Platform>(p: &mut P, expect: &Expect<'_>) -> Result<Arrived, Left> {
+    p.load_tables(expect.segments, paging::INTERRUPT_TABLE);
+    let missing = features::missing(|leaf, subleaf| p.cpuid(leaf, subleaf)).without(p.waived());
+    if !missing.none() {
+        return Err(Left::Features(missing));
+    }
+    control::apply(p).map_err(Left::Control)?;
+    let read = |p: &mut P| {
+        Likeness::read(p, |p, leaf, subleaf| p.cpuid(leaf, subleaf)).map_err(Left::Ranges)
+    };
+    let own = read(p)?;
+    let mut ranges_given = false;
+    if let Some(unlike) = expect.alike.differs(&own) {
+        // Only the memory type ranges can be made alike.
+        if !expect.alike.ranges_only(&own) {
+            return Err(Left::Unlike(unlike));
+        }
+        expect.alike.give(p, |p| p.flush_caches());
+        if let Some(still) = expect.alike.differs(&read(p)?) {
+            return Err(Left::Unlike(still));
+        }
+        ranges_given = true;
+    }
+    let compact = !p.waived().contains(&features::Feature::Xsaves);
+    let state = extended::apply(p, |p, leaf, subleaf| p.cpuid(leaf, subleaf), compact)
+        .map_err(Left::Extended)?;
+    if state != expect.extended {
+        return Err(Left::OtherRegisters(state.mask));
+    }
+    syscall::apply(p, expect.calls, expect.segments).map_err(Left::Calls)?;
+    apic::on(p, expect.id).map_err(Left::Controller)?;
+    Ok(Arrived { ranges_given })
+}
+
+/// Write the page a processor begins on: the code, and the words it
+/// reads.
+///
+/// # Errors
+/// [`start::Refused`], and nothing written.
+pub fn write_start(
+    words: &mut impl Words,
+    code: &[u8],
+    start: &Start,
+) -> Result<(), start::Refused> {
+    start.check(code)?;
+    for at in (0..PAGE).step_by(8) {
+        words.store(start.page.wrapping_add(at), start.word(code, at));
+    }
+    Ok(())
+}
+
+/// Leave nothing on the page a processor could begin with: whoever
+/// begins there halts (quirks register, Q-3). Nothing is written for
+/// an address that is no page's below 1 MiB.
+pub fn quiet(words: &mut impl Words, page: u64) {
+    if page == 0 || !page.is_multiple_of(PAGE) || page >= 1 << 20 {
+        return;
+    }
+    for at in (0..PAGE).step_by(8) {
+        words.store(page.wrapping_add(at), start::QUIET);
+    }
+}

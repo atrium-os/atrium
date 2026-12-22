@@ -17,6 +17,7 @@ use columen_core::{
     HEADER_BYTES, MAX_UNTYPED_BITS, RECORD_FULL, SLOT_BYTES,
 };
 use columen_hal::acpi::{self, ConfigSpaces, Iommus, Processors, Root};
+use columen_hal::apic;
 use columen_hal::extended::{self, Extended};
 use columen_hal::features::{self, control};
 use columen_hal::handover::{self, Handover};
@@ -30,6 +31,7 @@ use core::fmt::Write;
 
 pub mod call;
 pub mod first;
+pub mod others;
 pub mod own;
 pub mod trap;
 pub mod window;
@@ -105,6 +107,10 @@ pub trait Platform: Extended {
     fn state(&self) -> (u64, u64) {
         (0, 0)
     }
+    /// Empty this processor's caches, writing back what they hold.
+    /// Asked only around a change of how memory is cached, on a
+    /// processor that is being started.
+    fn flush_caches(&mut self) {}
 }
 
 /// How many looks at the power management timer one wait of the
@@ -164,6 +170,8 @@ pub enum Stopped {
     NoRandom,
     /// The kernel proper refused its boot.
     Kernel(Fault),
+    /// The processor's interrupt controller could not be turned on.
+    Controller(apic::Refused),
 }
 
 /// What a boot that reached its end made.
@@ -281,6 +289,39 @@ pub struct Facts {
     /// The pages for each core's own state, core after core; 0 if
     /// the image asked for none.
     pub locals: u64,
+    /// The page another processor begins on, below 1 MiB, and the
+    /// top table it loads there; `None` if there was no such page
+    /// or no room for the table, and no other processor is started.
+    pub start: Option<(u64, u64)>,
+    /// The physical address of the first core's page of tables;
+    /// each core's follows, by its number.
+    pub segments: u64,
+    /// The physical address of the first core's stacks; each core's
+    /// follow, [`paging::STACK_PAGES`] pages each.
+    pub stacks: u64,
+}
+
+impl Facts {
+    /// The page of tables of core `core` as the kernel reaches it:
+    /// what [`Facts::page`] is for the core that booted.
+    #[must_use]
+    pub fn page_of(&self, core: u32) -> Option<u64> {
+        u64::from(core)
+            .checked_mul(PAGE)
+            .and_then(|at| self.segments.checked_add(at))
+            .and_then(|at| paging::DIRECT.checked_add(at))
+    }
+
+    /// The physical address of the lowest page of core `core`'s
+    /// stack for calls: what [`Facts::stack_memory`] is for the core
+    /// that booted.
+    #[must_use]
+    pub fn stack_memory_of(&self, core: u32) -> Option<u64> {
+        u64::from(core)
+            .checked_mul(paging::STACK_PAGES)
+            .and_then(|pages| pages.checked_mul(PAGE))
+            .and_then(|at| self.stacks.checked_add(at))
+    }
 }
 
 /// The page tables as [`paging::drop_low`] needs them: the words of
@@ -690,6 +731,13 @@ pub fn boot<P: Platform>(
         say!("columen: STOP not enough free memory for the kernel's stacks and tables");
         return Err(Stopped::NoMemory);
     };
+    // Where another processor begins: one page below 1 MiB, which
+    // is in no free memory and handed to nobody, and tables it can
+    // name with 32 bits. Without either, this processor runs alone.
+    let start_page = Free::low(h.regions(&firmware))
+        .ok()
+        .and_then(|mut low| low.take_below(1 << 20, 1));
+    let start_tables = start_page.and_then(|_| free.take_below(1 << 32, paging::START_TABLES));
     // What is taken of the free memory is written down for the root
     // task, with the reason.
     let mut told_taken = [Taken {
@@ -722,6 +770,9 @@ pub fn boot<P: Platform>(
     }
     if let Some(tables) = window.tables() {
         note(tables, window::TABLES, Why::Tables);
+    }
+    if let Some(tables) = start_tables {
+        note(tables, paging::START_TABLES, Why::Tables);
     }
     if room.shared != 0 {
         note(room.shared, p.state().0, Why::Cores);
@@ -758,6 +809,18 @@ pub fn boot<P: Platform>(
         say!("columen: STOP the kernel's own pages are not as they were made");
         return Err(Stopped::Tables);
     }
+    // The table of a starting processor: the kernel's half as it
+    // is now, complete, and the one page.
+    let start = match (start_page, start_tables) {
+        (Some(page), Some(tables)) => {
+            let Some(root) = own::start_table(p, &mapped, h.root_table, tables, page) else {
+                say!("columen: STOP the table for starting processors could not be made");
+                return Err(Stopped::Tables);
+            };
+            Some((page, root))
+        }
+        _ => None,
+    };
     p.load_tables(made.segments, paging::INTERRUPT_TABLE);
     // The one way in that is not an exception or interrupt, and the
     // two that are closed.
@@ -775,6 +838,23 @@ pub fn boot<P: Platform>(
         made.pages
     );
     say!("columen: this is processor {boot_core} of the firmware's list, number {own_id:#x} at its interrupt controller");
+    // The interrupt controller, in the mode whose registers are the
+    // processor's own. Every local vector is masked and nothing is
+    // asked of it yet, so no interrupt comes of this.
+    if let Err(refused) = apic::on(p, own_id) {
+        say!("columen: STOP the interrupt controller is not as set: {refused:x?}");
+        return Err(Stopped::Controller(refused));
+    }
+    say!("columen: interrupt controller on, every local vector masked");
+    match (start, cores) {
+        (_, 1) => {}
+        (Some((page, root)), _) => {
+            say!("columen: other processors begin on the page at {page:#x}, with the table at {root:#x}");
+        }
+        (None, _) => {
+            say!("columen: no other processor is started: no free page below 1 MiB, or no room below 4 GiB for a table");
+        }
+    }
 
     // 7. The kernel proper's memory, taken once.
     let reach = free.clone();
@@ -1038,6 +1118,9 @@ pub fn boot<P: Platform>(
         core: u32::from(boot_core),
         shared: room.shared,
         locals: room.locals,
+        start,
+        segments: room.segments,
+        stacks: room.stacks,
     };
     say!(
         "columen: kernel took {} KiB; {} blocks, {} MiB to the root task, {} KiB in none",

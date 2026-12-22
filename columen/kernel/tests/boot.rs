@@ -13,6 +13,8 @@
 )]
 
 use columen_core::{Boot, Fault, SlotName, BOOT_UNTYPED_INDEX, ROOT_CNODE_INDEX};
+use columen_hal::alike::{Likeness, Unlike};
+use columen_hal::apic;
 use columen_hal::extended::{self, Extended};
 use columen_hal::features::control::{self, Registers};
 use columen_hal::features::Feature;
@@ -21,6 +23,7 @@ use columen_hal::memory::{Free, Region, CONVENTIONAL, WRITE_BACK};
 use columen_hal::paging::{self, Pages, Use, HUGE};
 use columen_hal::ram::Words;
 use columen_hal::syscall;
+use columen_kernel::others::{self, Arrived, Expect, Left};
 use columen_kernel::{boot, Booted, Platform, Stopped, MOST_BLOCKS, ROOT_SLOT_BITS};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -133,6 +136,56 @@ struct Machine {
     /// value.
     ways_in: std::collections::BTreeMap<u32, (u64, usize)>,
     way_in_stuck: Option<u32>,
+    /// The interrupt controller's registers, and every write to
+    /// them with how many tables had been loaded then; bits of its
+    /// base register that do not stay set.
+    controller: std::collections::BTreeMap<u32, u64>,
+    controller_writes: Vec<(u32, u64, usize)>,
+    controller_lost: u64,
+    /// The microcode's revision and the memory type ranges, where
+    /// the processor has them (it says so in leaf 1).
+    ranges: std::collections::BTreeMap<u32, u64>,
+    has_ranges: bool,
+    /// How often the caches were emptied.
+    flushes: u32,
+}
+
+/// The interrupt controller's registers: its base, and those it has
+/// as registers once it is in that mode.
+fn controllers(number: u32) -> bool {
+    number == apic::msr::BASE || (0x800..0x900).contains(&number)
+}
+
+/// The registers [`columen_hal::alike`] compares, but the page
+/// attribute table.
+fn compared(number: u32) -> bool {
+    use columen_hal::alike::msr;
+    number == msr::REVISION
+        || number == msr::CAPABILITY
+        || number == msr::DEFAULT
+        || msr::FIXED.contains(&number)
+        || (msr::VARIABLE..msr::VARIABLE + 64).contains(&number)
+}
+
+/// The microcode's revision and the memory type ranges as firmware
+/// sets them on a small machine: two variable ranges, the fixed
+/// ones, everything else written back.
+fn usual_ranges() -> std::collections::BTreeMap<u32, u64> {
+    use columen_hal::alike::msr;
+    let mut ranges = std::collections::BTreeMap::new();
+    ranges.insert(msr::REVISION, 0x0b40_4023);
+    ranges.insert(msr::CAPABILITY, 1 << 10 | 1 << 8 | 2);
+    ranges.insert(msr::DEFAULT, 0xc06);
+    for (n, register) in msr::FIXED.into_iter().enumerate() {
+        ranges.insert(register, 0x0606_0606_0606_0606 ^ n as u64);
+    }
+    for (n, word) in [0xc000_0000u64, 0xf_c000_0800, 0x8000_0000, 0xf_8000_0800]
+        .into_iter()
+        .enumerate()
+    {
+        ranges.insert(msr::VARIABLE + n as u32, word);
+    }
+    ranges
 }
 
 /// Where the machine's entry code for calls is.
@@ -178,6 +231,18 @@ impl Registers for Machine {
             control::PAT => self.pat,
             extended::SUPERVISOR => self.supervisor,
             n if WAYS_IN.contains(&n) => self.ways_in.get(&n).map_or(0x5a5a, |w| w.0),
+            // The controller says its number only in the mode that
+            // has registers.
+            apic::msr::ID => {
+                let base = self.controller.get(&apic::msr::BASE).copied().unwrap_or(0);
+                assert_eq!(base & (apic::ENABLED | apic::X2), apic::ENABLED | apic::X2);
+                u64::from(self.apic)
+            }
+            n if controllers(n) => self.controller.get(&n).copied().unwrap_or(0),
+            n if compared(n) => *self
+                .ranges
+                .get(&n)
+                .unwrap_or_else(|| panic!("register {n:#x} read, and the processor has none")),
             _ => panic!("register {number:#x} read"),
         }
     }
@@ -190,6 +255,18 @@ impl Registers for Machine {
                 if self.way_in_stuck != Some(n) {
                     assert!(self.ways_in.insert(n, (value, self.loaded.len())).is_none());
                 }
+            }
+            n if controllers(n) => {
+                self.controller_writes.push((n, value, self.loaded.len()));
+                let lost = if n == apic::msr::BASE {
+                    self.controller_lost
+                } else {
+                    0
+                };
+                self.controller.insert(n, value & !lost);
+            }
+            n if compared(n) && n != columen_hal::alike::msr::CAPABILITY => {
+                assert!(self.ranges.insert(n, value).is_some(), "{n:#x} written");
             }
             _ => panic!("register {number:#x} written"),
         }
@@ -247,7 +324,12 @@ impl Platform for Machine {
                     } else {
                         0
                     },
-                1 << 4 | 1 << 5 | 1 << 9 | 1 << 13 | 1 << 16,
+                1 << 4
+                    | 1 << 5
+                    | 1 << 9
+                    | 1 << 13
+                    | 1 << 16
+                    | if self.has_ranges { 1 << 12 } else { 0 },
             ],
             7 => [0, 1 << 0 | 1 << 7 | 1 << 16 | 1 << 18 | 1 << 20, 1 << 2, 0],
             // What can be saved (x87, SSE, AVX, AVX-512, and
@@ -293,6 +375,9 @@ impl Platform for Machine {
     }
     fn entry(&self, vector: u8) -> u64 {
         ENTRY + u64::from(vector) * ENTRY_EACH
+    }
+    fn flush_caches(&mut self) {
+        self.flushes += 1;
     }
     fn load_tables(&mut self, segments: u64, interrupts: u64) {
         let stores = self.memory.stores.borrow().len();
@@ -562,6 +647,19 @@ fn machine_with_tables_at(map: &[Region], processors: u8, acpi: u64) -> Machine 
         state: (0, 0),
         ways_in: std::collections::BTreeMap::new(),
         way_in_stuck: None,
+        // As firmware leaves it: on, in the mode that is memory,
+        // six local vectors.
+        controller: [
+            (apic::msr::BASE, apic::ENABLED | 1 << 8 | 0xfee0_0000),
+            (apic::msr::VERSION, 5 << 16 | 0x14),
+        ]
+        .into_iter()
+        .collect(),
+        controller_writes: Vec::new(),
+        controller_lost: 0,
+        ranges: usual_ranges(),
+        has_ranges: true,
+        flushes: 0,
     }
 }
 
@@ -610,8 +708,10 @@ fn a_usual_machine_boots_to_a_kernel_with_its_first_objects() {
     assert_eq!(m.reloads, 1);
     assert_eq!(m.stores_at_reload, 256);
     // EFER, CR4, CR0, then XCR0 and the supervisor state register,
-    // then the eight of the ways in.
-    assert_eq!(m.register_writes, 5 + 8);
+    // then the eight of the ways in, then the interrupt
+    // controller's nine: its base, six local vectors, the priority
+    // and the spurious vector.
+    assert_eq!(m.register_writes, 5 + 8 + 9);
     assert_eq!((m.xcr0, m.supervisor), (0xe7, 0));
     assert_eq!(
         f.extended,
@@ -1422,10 +1522,10 @@ fn a_smoke_build_says_what_it_runs_without_and_waives_nothing_else() {
         }
     }
     let mut m = Smoke(machine(&usual_map(), 2));
-    m.0.lacks = Some((1, 2, 1 << 21));
+    m.0.lacks = Some((1, 2, 1 << 24));
     let mut log = String::new();
     let b = boot(&mut m, &mut log, HANDOVER).unwrap_or_else(|e| panic!("{e:?}\n{log}"));
-    assert!(log.contains("SMOKE BUILD, NOT A KERNEL TO RUN: processor lacks x2apic, waived"));
+    assert!(log.contains("SMOKE BUILD, NOT A KERNEL TO RUN: processor lacks tsc-deadline, waived"));
     // A build that runs without the compacted form of saved
     // registers never uses it, whether or not the processor has it:
     // the standard form's size, its first state without the mark,
@@ -3506,6 +3606,82 @@ mod first_cell {
         assert_eq!(without.hw.cpu().fills, 1);
     }
 
+    /// With another core started, a call that takes a page away has
+    /// not returned until that core has forgotten it: the core is
+    /// interrupted, the caller is told to look again, and looking
+    /// again changes nothing until the other has answered for
+    /// itself. A core that has not started is answered for.
+    #[test]
+    fn a_call_waits_for_a_started_core_until_that_core_has_answered() {
+        use columen_hal::x86_64::{msr::INTERRUPT_COMMAND, SERVE_VECTOR};
+        let mut w = runs();
+        assert_eq!(w.b.kernel.start_core(1), Ok(()));
+        let seed = w.frame_slot(first::SEED);
+        let info = MessageInfo::new(Method::FrameUnmap.raw(), 0, 0).unwrap();
+        let (went, r) = w.enter(
+            Entry::Call,
+            CALL_FROM,
+            &[
+                (TRAP, Trap::Call.raw()),
+                (CAPABILITY, SlotAddr::root(seed).raw()),
+                (HEADER, info.raw()),
+            ],
+            |_| panic!("asked about a trap the kernel knows"),
+        );
+        let Went::Waiting(pending) = went else {
+            panic!("{went:?}")
+        };
+        // The started core was interrupted, by its number at its
+        // controller; the one that has not started was not.
+        let asked: Vec<u64> =
+            w.hw.cpu()
+                .msrs
+                .iter()
+                .filter(|(msr, _)| *msr == INTERRUPT_COMMAND)
+                .map(|(_, word)| *word)
+                .collect();
+        assert_eq!(asked, [1 << 32 | u64::from(SERVE_VECTOR)]);
+        // No answer was written for the thread yet.
+        assert_eq!(
+            r.unwrap().general[usize::from(TRAP.raw())],
+            Trap::Call.raw()
+        );
+        for _ in 0..3 {
+            assert_eq!(
+                call::waited(&mut w.b.kernel, &mut w.hw, 0, 3, pending),
+                Ok(Went::Waiting(pending))
+            );
+        }
+        assert_eq!(w.hw.broken(), None);
+        // Nobody answers for a core that has started but itself.
+        assert_eq!(w.b.kernel.serve(1, &mut Loads::default()), Ok(true));
+        assert_eq!(
+            call::waited(&mut w.b.kernel, &mut w.hw, 0, 3, pending),
+            Ok(Went::Back)
+        );
+        let r = w.hw.registers_mut().copied().unwrap();
+        assert_eq!(
+            (r.general[usize::from(TRAP.raw())], r.instruction),
+            (0, CALL_FROM)
+        );
+        assert_eq!(w.hw.cpu().pages, [first::SEED]);
+        // It was asked once, and the third core's records are
+        // answered: nothing is left for it.
+        assert_eq!(
+            w.hw.cpu()
+                .msrs
+                .iter()
+                .filter(|(msr, _)| *msr == INTERRUPT_COMMAND)
+                .count(),
+            1
+        );
+        assert_eq!(w.b.kernel.serve_for_unstarted(2), Ok(false));
+        assert_eq!(w.b.kernel.serve(1, &mut Loads::default()), Ok(false));
+        assert_eq!(w.b.kernel.has_started(1), Ok(true));
+        assert_eq!(w.b.kernel.has_started(2), Ok(false));
+        assert!(w.b.kernel.has_started(3).is_err());
+    }
+
     #[test]
     fn a_page_unmapped_by_a_call_is_forgotten_before_the_call_answers() {
         let mut w = runs();
@@ -3985,4 +4161,413 @@ fn the_time_counters_rate_is_measured_where_the_processor_does_not_say() {
     assert!(looks <= 9 * (u64::from(columen_kernel::TIMER_LOOKS) + 40));
     assert!(log
         .contains("the power management timer at port 0x808 gave no two measurements that agree"));
+}
+
+/// The boot processor turns its interrupt controller on once its
+/// tables are loaded, and sets aside what another processor begins
+/// with: a page below 1 MiB that is in no free memory, and a table
+/// below 4 GiB with the kernel's half and that one page.
+#[test]
+fn the_boot_sets_aside_a_page_and_a_table_for_other_processors_to_begin_with() {
+    let map = usual_map();
+    let mut m = machine(&map, 3);
+    let (booted, log) = run(&mut m);
+    let b = booted.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
+    // The controller: the mode that has registers, set after the
+    // tables were loaded, the number compared.
+    assert!(log.contains("columen: interrupt controller on, every local vector masked"));
+    let both = apic::ENABLED | apic::X2;
+    assert_eq!(m.controller[&apic::msr::BASE] & both, both);
+    assert_eq!(m.controller[&apic::msr::SPURIOUS], 0x1ff);
+    assert!(m.controller_writes.iter().all(|w| w.2 == 1));
+    assert_eq!(m.controller_writes.len(), 9);
+
+    let (page, root) = b.facts.start.unwrap();
+    assert!(log.contains(&format!(
+        "columen: other processors begin on the page at {page:#x}, with the table at {root:#x}"
+    )));
+    // The highest free page below 1 MiB of this map: the one below
+    // the loader's tables.
+    assert_eq!(page, ROOT_TABLE - 0x1000);
+
+    assert!(root % 0x1000 == 0 && root + 4 * 0x1000 <= 1 << 32);
+    let l = Loader {
+        memory: m.memory.clone(),
+        next: 0,
+    };
+    let found = paging::walk(&l, root, page).unwrap();
+    assert_eq!((found.phys, found.bytes), (page, 0x1000));
+    assert!(found.run && !found.write && !found.user);
+    // Nothing else below, and the kernel's half as the boot core's.
+    assert_eq!(paging::walk(&l, root, page - 0x1000), None);
+    assert_eq!(paging::walk(&l, root, page + 0x1000), None);
+    for i in 1..256 {
+        assert_eq!(m.memory.load(root + i * 8), 0);
+    }
+    for i in 256..512 {
+        assert_eq!(
+            m.memory.load(root + i * 8),
+            m.memory.load(ROOT_TABLE + i * 8)
+        );
+    }
+    // The table's pages were free memory, are said to be taken, and
+    // are in nothing the root task is given; the page is in none of
+    // its blocks either.
+    let tables = columen_abi::boot::Why::Tables.raw();
+    let taken = &b.told.taken[..b.told.taken_count];
+    assert!(taken
+        .iter()
+        .any(|t| (t.base, t.bytes, t.why) == (root, 4 * 0x1000, tables)));
+    assert!(free_of(&map).holds(root, 4 * 0x1000));
+    for block in &b.told.memory[..b.told.memory_count] {
+        let end = block.base + (1u64 << block.bits);
+        assert!(root + 4 * 0x1000 <= block.base || end <= root);
+        assert!(page + 0x1000 <= block.base || end <= page);
+    }
+    let at = columen_core::Phys::new(root).unwrap();
+    assert!(columen_core::Mem::load(b.kernel.mem(), at).is_err());
+    // Each core's tables and stacks are where the facts say.
+    assert_eq!(b.facts.page_of(0), Some(b.facts.page));
+    assert_eq!(b.facts.page_of(2), Some(b.facts.page + 2 * 0x1000));
+    assert_eq!(b.facts.stack_memory_of(0), Some(b.facts.stack_memory));
+    assert_eq!(
+        b.facts.stack_memory_of(1),
+        Some(b.facts.stack_memory + paging::STACK_PAGES * 0x1000)
+    );
+
+    // With memory above 4 GiB, which everything else is taken from
+    // first, the table is still below: a processor that has not yet
+    // 64 bits must be able to name it.
+    let mut big = usual_map();
+    big.push(region(0x1_0000_0000, 0x1000_0000, CONVENTIONAL));
+    let mut m = machine(&big, 3);
+    m.state = (3, 2);
+    let (booted, log) = run(&mut m);
+    let high = booted.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
+    let (_, root) = high.facts.start.unwrap();
+    assert!(root + 4 * 0x1000 <= 1 << 32, "{root:#x}");
+    assert!(high.facts.shared >= 1 << 32 && high.facts.stack_memory >= 1 << 32);
+
+    // With no free page down there this processor runs alone, and
+    // says so; the table's pages are not taken.
+    let mut high = usual_map();
+    high[0] = region(0, 0xa_0000, 2);
+    let mut m = machine(&high, 3);
+    let (booted, log) = run(&mut m);
+    let alone = booted.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
+    assert_eq!(alone.facts.start, None);
+    assert!(log.contains("columen: no other processor is started: no free page below 1 MiB"));
+    assert_eq!(alone.told.taken_count + 1, b.told.taken_count);
+    // One processor: nothing to say.
+    let mut m = machine(&map, 1);
+    let (booted, log) = run(&mut m);
+    booted.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
+    assert!(!log.contains("other processor"));
+}
+
+/// A controller that does not go into the mode with registers, or
+/// says another number than the processor, stops the boot.
+#[test]
+fn an_interrupt_controller_that_is_not_as_set_stops_the_boot() {
+    let mut m = machine(&usual_map(), 2);
+    m.controller_lost = apic::X2;
+    let (booted, log) = run(&mut m);
+    assert!(matches!(
+        booted.map(|_| ()),
+        Err(Stopped::Controller(apic::Refused::Mode(_)))
+    ));
+    assert!(log.contains("columen: STOP the interrupt controller is not as set"));
+    assert!(!log.contains("boot ok"));
+}
+
+/// The boot core, and a second processor of the same machine as it
+/// is when it arrives.
+fn two(change: impl FnOnce(&mut Machine)) -> (Booted<Memory>, Machine, Likeness) {
+    let map = usual_map();
+    let mut m = machine(&map, 3);
+    let (booted, log) = run(&mut m);
+    let b = booted.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
+    let alike = Likeness::read(&mut m, |m, leaf, subleaf| m.cpuid(leaf, subleaf)).unwrap();
+    let mut other = machine(&map, 3);
+    other.apic = 1;
+    change(&mut other);
+    (b, other, alike)
+}
+
+fn expect<'a>(b: &Booted<Memory>, alike: &'a Likeness) -> Expect<'a> {
+    Expect {
+        id: 1,
+        segments: b.facts.page_of(1).unwrap(),
+        calls: b.facts.calls,
+        extended: b.facts.extended,
+        alike,
+    }
+}
+
+/// A processor that arrives does to itself what the boot processor
+/// did, its own tables first, and ends as that one is.
+#[test]
+fn a_processor_that_arrives_is_set_up_as_the_boot_processor_was() {
+    let (b, mut ap, alike) = two(|_| {});
+    let arrived = others::arrive(&mut ap, &expect(&b, &alike));
+    assert_eq!(
+        arrived,
+        Ok(Arrived {
+            ranges_given: false
+        })
+    );
+    // Its own tables, before any register was written.
+    assert_eq!(
+        ap.loaded,
+        [(b.facts.page_of(1).unwrap(), paging::INTERRUPT_TABLE, 0)]
+    );
+    assert_ne!(b.facts.page_of(1), Some(b.facts.page));
+    // The same registers as the boot: control, extended, the ways
+    // in with its own page as the base the call entry exchanges,
+    // the controller.
+    assert_eq!(ap.register_writes, 5 + 8 + 9);
+    assert_eq!((ap.xcr0, ap.supervisor), (0xe7, 0));
+    assert_eq!(
+        ap.ways_in[&syscall::KERNEL_GS_BASE].0,
+        b.facts.page_of(1).unwrap()
+    );
+    assert_eq!(ap.ways_in[&syscall::LSTAR].0, b.facts.calls.call);
+    let both = apic::ENABLED | apic::X2;
+    assert_eq!(ap.controller[&apic::msr::BASE] & both, both);
+    assert_eq!(ap.flushes, 0);
+    assert_eq!(ap.ranges, usual_ranges());
+}
+
+/// A processor whose memory type ranges are not the boot
+/// processor's (an emulator's reset clears them) gets them, and is
+/// then compared again.
+#[test]
+fn a_processor_that_lost_its_memory_type_ranges_is_given_them_and_goes_on() {
+    use columen_hal::alike::msr;
+    let (b, mut ap, alike) = two(|ap| {
+        for (register, word) in ap.ranges.iter_mut() {
+            if *register != msr::REVISION && *register != msr::CAPABILITY {
+                *word = 0;
+            }
+        }
+    });
+    let arrived = others::arrive(&mut ap, &expect(&b, &alike));
+    assert_eq!(arrived, Ok(Arrived { ranges_given: true }));
+    assert_eq!(ap.ranges, usual_ranges());
+    // The caches were emptied before and after, and the control
+    // registers are as the boot processor's again.
+    assert_eq!(ap.flushes, 2);
+    let (_, plain, _) = two(|_| {});
+    let mut plain = plain;
+    others::arrive(&mut plain, &expect(&b, &alike)).unwrap();
+    assert_eq!(
+        (ap.cr0, ap.cr4, ap.efer),
+        (plain.cr0, plain.cr4, plain.efer)
+    );
+}
+
+/// What cannot be made alike leaves the processor out, with nothing
+/// written that was to make it alike: other microcode, another
+/// count of ranges, a feature it lacks, another number at its
+/// controller, registers it cannot turn on.
+#[test]
+fn a_processor_that_is_not_like_the_boot_processor_is_left_out() {
+    use columen_hal::alike::msr;
+    let left = |change: fn(&mut Machine)| {
+        let (b, mut ap, alike) = two(change);
+        let left = others::arrive(&mut ap, &expect(&b, &alike)).unwrap_err();
+        (left, ap)
+    };
+    let (why, ap) = left(|ap| {
+        ap.ranges.insert(msr::REVISION, 0x0b40_4000);
+        // Its ranges differ too: they are not written.
+        ap.ranges.insert(msr::DEFAULT, 0);
+    });
+    assert_eq!(
+        why,
+        Left::Unlike(Unlike {
+            register: msr::REVISION,
+            boot: 0x0b40_4023,
+            own: 0x0b40_4000
+        })
+    );
+    assert_eq!((ap.flushes, ap.ranges[&msr::DEFAULT]), (0, 0));
+    // Nothing after the comparison was done: no way in, no
+    // controller.
+    assert!(ap.ways_in.is_empty() && ap.controller_writes.is_empty());
+    // It has its tables, so a fault would have been said.
+    assert_eq!(ap.loaded.len(), 1);
+
+    let (why, ap) = left(|ap| {
+        ap.ranges.insert(msr::CAPABILITY, 1 << 10 | 1 << 8 | 3);
+        ap.ranges.insert(msr::VARIABLE + 4, 0);
+        ap.ranges.insert(msr::VARIABLE + 5, 0);
+    });
+    assert!(matches!(why, Left::Unlike(u) if u.register == msr::CAPABILITY));
+    assert_eq!(ap.flushes, 0);
+
+    // The page attribute table is looked at with the control
+    // registers, as on the boot processor.
+    let (why, _) = left(|ap| ap.pat = 0x0007_0406_0007_0400);
+    assert!(matches!(why, Left::Control(_)), "{why:?}");
+
+    let (why, ap) = left(|ap| ap.lacks = Some((7, 1, 1 << 7)));
+    assert!(matches!(why, Left::Features(missing) if missing.iter().eq([Feature::Smep])));
+    assert_eq!(ap.register_writes, 0);
+
+    let (why, _) = left(|ap| ap.apic = 2);
+    assert_eq!(
+        why,
+        Left::Controller(apic::Refused::Number { said: 1, read: 2 })
+    );
+
+    let (why, _) = left(|ap| ap.xcr0_lost = 1 << 2);
+    assert!(
+        matches!(why, Left::Extended(_) | Left::OtherRegisters(_)),
+        "{why:?}"
+    );
+    let (why, _) = left(|ap| ap.way_in_stuck = Some(syscall::LSTAR));
+    assert!(matches!(why, Left::Calls(_)));
+}
+
+/// Ranges that do not take what they are given: compared again, the
+/// processor still differs and is left out.
+#[test]
+fn ranges_that_do_not_take_leave_the_processor_out() {
+    use columen_hal::alike::msr;
+    struct Deaf(Machine);
+    impl Registers for Deaf {
+        fn cr0(&self) -> u64 {
+            self.0.cr0()
+        }
+        fn set_cr0(&mut self, value: u64) {
+            self.0.set_cr0(value);
+        }
+        fn cr4(&self) -> u64 {
+            self.0.cr4()
+        }
+        fn set_cr4(&mut self, value: u64) {
+            self.0.set_cr4(value);
+        }
+        fn msr(&self, number: u32) -> u64 {
+            self.0.msr(number)
+        }
+        fn set_msr(&mut self, number: u32, value: u64) {
+            if number != msr::VARIABLE + 2 {
+                self.0.set_msr(number, value);
+            }
+        }
+    }
+    impl Extended for Deaf {
+        fn extended(&self) -> u64 {
+            self.0.extended()
+        }
+        fn set_extended(&mut self, mask: u64) {
+            self.0.set_extended(mask);
+        }
+    }
+    impl Platform for Deaf {
+        type Words = Memory;
+        fn words(&self) -> Memory {
+            self.0.words()
+        }
+        fn direct(&self) -> u64 {
+            self.0.direct()
+        }
+        fn through_window(&self, at: u64) -> u64 {
+            self.0.through_window(at)
+        }
+        fn cpuid(&self, leaf: u32, subleaf: u32) -> [u32; 4] {
+            self.0.cpuid(leaf, subleaf)
+        }
+        fn random(&mut self) -> Option<u64> {
+            self.0.random()
+        }
+        fn reload_root(&mut self) {
+            self.0.reload_root();
+        }
+        fn entry(&self, vector: u8) -> u64 {
+            self.0.entry(vector)
+        }
+        fn load_tables(&mut self, segments: u64, interrupts: u64) {
+            self.0.load_tables(segments, interrupts);
+        }
+        fn calls(&self) -> syscall::Entries {
+            self.0.calls()
+        }
+        fn flush_caches(&mut self) {
+            self.0.flush_caches();
+        }
+    }
+    let (b, mut ap, alike) = two(|ap| {
+        ap.ranges.insert(msr::VARIABLE + 2, 0);
+    });
+    ap.apic = 1;
+    let mut ap = Deaf(ap);
+    assert_eq!(
+        others::arrive(&mut ap, &expect(&b, &alike)),
+        Err(Left::Unlike(Unlike {
+            register: msr::VARIABLE + 2,
+            boot: 0x8000_0000,
+            own: 0
+        }))
+    );
+    assert_eq!(ap.0.flushes, 2);
+    assert!(ap.0.ways_in.is_empty());
+}
+
+/// The page a processor begins on is written whole, and only it;
+/// afterwards it halts whoever begins there.
+#[test]
+fn the_start_page_is_written_whole_and_left_quiet() {
+    use columen_hal::start::{self, Start};
+    let memory = Memory::default();
+    let code: Vec<u8> = (0..0x140u32).map(|n| n as u8 | 1).collect();
+    let begin = Start {
+        page: 0x9_f000,
+        root: 0x7ffe_0000,
+        stack: paging::Stacks::of(1).unwrap().enter(),
+        entry: paging::IMAGE + 0x4000,
+        argument: paging::DIRECT + 0x1234_5000,
+    };
+    let mut words = memory.clone();
+    assert_eq!(others::write_start(&mut words, &code, &begin), Ok(()));
+    let stores = memory.stores.borrow().clone();
+    assert_eq!(stores.len(), 512);
+    assert!(stores
+        .iter()
+        .enumerate()
+        .all(|(n, at)| *at == begin.page + n as u64 * 8));
+    for at in (0..0x1000).step_by(8) {
+        assert_eq!(
+            memory.load(begin.page + at),
+            begin.word(&code, at),
+            "{at:#x}"
+        );
+    }
+    assert_eq!(
+        memory.load(begin.page + start::at::ARGUMENT),
+        begin.argument
+    );
+    assert_eq!(memory.load(begin.page + start::at::ONCE), 0);
+    // What cannot be begun with writes nothing.
+    let bad = Start {
+        root: 1 << 32,
+        ..begin
+    };
+    assert_eq!(
+        others::write_start(&mut words, &code, &bad),
+        Err(start::Refused::Root(1 << 32))
+    );
+    assert_eq!(memory.stores.borrow().len(), 512);
+    // Quiet: every word of the page, the table's with them.
+    others::quiet(&mut words, begin.page);
+    assert_eq!(memory.stores.borrow().len(), 1024);
+    for at in (0..0x1000).step_by(8) {
+        assert_eq!(memory.load(begin.page + at), start::QUIET);
+    }
+    for page in [0, 0x9_f800, 1 << 20, 0x7ffe_0000] {
+        others::quiet(&mut words, page);
+    }
+    assert_eq!(memory.stores.borrow().len(), 1024);
 }

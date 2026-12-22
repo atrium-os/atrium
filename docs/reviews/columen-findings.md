@@ -3315,6 +3315,35 @@ Review of 2de36fe (no High). Asked for and built:
   table, the page below 1 MiB, the comparison of processors, the
   hypervisor's rate leaf. Not used by the image yet. 25 planted faults,
   all found.
+- **1572c7c reviewed: no findings; Q-23 to Q-27 closed as rows.** Two
+  answers for the machine side: a non-maskable interrupt during a start
+  is accepted as a row (Q-30), with the tables loaded first and no such
+  interrupt sent to a core that has not said it runs; the return from an
+  interrupt in kernel code is accepted only at the address after the
+  halt, with a planted fault for the halt's own address.
+- **Step H4, part 3, the other processors run (design §10s).**
+  **C-H4-7 (mine, found by the first start under the emulator, fixed):**
+  comparing memory type ranges and leaving out whoever differs (Q-23 as
+  first written) left out every started processor under QEMU's
+  translator, which clears the ranges at `INIT` (Q-28). The ranges are
+  now given as FreeBSD gives them, then compared again; other microcode
+  or another count of ranges is still left out, never given.
+  **C-H4-8 (mine, fixed):** the smoke boot waived x2APIC because the
+  installed emulator lacks it; with the waiver every multi-processor
+  path was unreachable in the smoke boot. The waiver is gone and the
+  smoke boot needs QEMU 9.0 or later (Q-29). **C-H4-9 (Low, open,
+  mine):** a processor that is left out halts with interrupts off but
+  is not reset: it keeps the kernel's top table loaded. Nothing sends
+  it anything; part 4's stop reaches it like any other. **C-H4-10
+  (Low, open, mine):** an interrupt that arrives while a program runs
+  returns to the program without the controller being told it was
+  handled. No core sends one to a core that runs a program yet; it has
+  to be handled before part 4 runs a thread on a second core. The same
+  holds for a line the firmware left unmasked at an I/O interrupt
+  controller: in a program it returns unanswered, where a core waits it
+  stops the machine, said. Those controllers' entries are masked when
+  they are first driven (H5); none was seen under the emulator.
+  **C-H4-1** stays open for the same reason. 38 planted faults: 36 found at once, two (a caller that keeps looking with the lock; start tables taken above 4 GiB) after a test was sharpened for each.
 - A fault of the first program stops the machine until faults are messages:
   accepted, the root task is in the critical set.
 

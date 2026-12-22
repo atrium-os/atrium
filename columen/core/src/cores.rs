@@ -1525,6 +1525,15 @@ impl<M: Mem> Kernel<M> {
         self.answer(core, &mut Never)
     }
 
+    /// Whether a core has started ([`Kernel::start_core`]).
+    ///
+    /// # Errors
+    /// A fault if there is no such core.
+    pub fn has_started(&self, core: u32) -> Result<bool, Fault> {
+        let block = self.block(core)?;
+        Ok(self.block_word(block, cb::STARTED)? != 0)
+    }
+
     /// A core starts: from now on it answers for itself and nobody
     /// answers for it. The first thing a core does, once.
     ///

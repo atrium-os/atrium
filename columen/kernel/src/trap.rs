@@ -29,12 +29,22 @@
 //! (`columen_hal::x86_64::Machine`). There is one such address,
 //! given by the architecture crate, and no table of them.
 //!
+//! An interrupt taken where a core waits for one
+//! (`columen_arch_x86_64::start`): the one address in the kernel
+//! where interrupts are on. It is the interrupt another core sends
+//! to have its records looked at, or the one the controller raises
+//! for an interrupt that went away; the first is said to have been
+//! handled, and both return. Any other vector there, and either
+//! anywhere else in the kernel, stops.
+//!
 //! An entry from a program is not decided here but named
 //! ([`Entry`]): the caller has the thread it belongs to.
 
+use columen_hal::apic;
 use columen_hal::descriptors::{debug, flag, vector, Frame, KERNEL_CODE, USER_CODE};
 use columen_hal::syscall;
 use columen_hal::uart::Log;
+use columen_hal::x86_64::SERVE_VECTOR;
 
 /// What the processor's own registers said when the entry was made.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -59,6 +69,9 @@ pub struct Places {
     /// The first instruction of the entry of `SYSCALL` from 32-bit
     /// code.
     pub call_32: u64,
+    /// The instruction after the one a core halts at while it
+    /// waits for an interrupt.
+    pub idle: u64,
 }
 
 /// The vector of the invalid opcode exception.
@@ -92,6 +105,10 @@ pub enum Entry {
 pub enum Trapped {
     /// Restore the saved words and go on.
     Return,
+    /// Another core asked this one, which was waiting, to look at
+    /// its records: tell the controller the interrupt was handled,
+    /// restore the saved words and go on.
+    Asked,
     /// Go no further: the machine stops. The registers were written
     /// to the log.
     Stop,
@@ -225,6 +242,20 @@ pub fn trap(
             log.text("columen: TEST the processor refused a saved state: going on without it\n");
         }
         return Trapped::Return;
+    }
+    // Interrupts are on at one place in the kernel, so one that was
+    // taken anywhere else, or with them off in what was saved, was
+    // not taken where the kernel waits.
+    let waiting = from_kernel && frame.rip == places.idle && frame.rflags & flag::INTERRUPTS != 0;
+    if waiting && frame.vector == u64::from(SERVE_VECTOR) {
+        return Trapped::Asked;
+    }
+    if waiting && frame.vector == u64::from(apic::SPURIOUS_VECTOR) {
+        return Trapped::Return;
+    }
+    if from_kernel && frame.vector >= 32 && frame.vector < 256 {
+        stop(frame, told, log, "an interrupt the kernel did not ask for");
+        return Trapped::Stop;
     }
     stop(frame, told, log, "kernel fault");
     Trapped::Stop

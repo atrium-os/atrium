@@ -8,17 +8,22 @@
 # an emulated machine with real firmware. It is not a test of the
 # kernel proper: the emulator translates instructions and lacks
 # features the kernel needs, which the smoke build runs without and
-# names. Timings mean nothing. Needs qemu-system-x86_64 and the OVMF
-# firmware (apt: qemu-system-x86 ovmf); set OVMF_DIR if it is not in
-# /usr/share/OVMF.
+# names. Timings mean nothing. Needs the OVMF firmware (apt: ovmf; set
+# OVMF_DIR if it is not in /usr/share/OVMF) and a QEMU from 9.0 on:
+# the first whose translator has the interrupt controller's register
+# mode (x2APIC), through which the kernel starts the other processors.
+# COLUMEN_QEMU names the binary where the installed one is older, and
+# COLUMEN_QEMU_ARGS what it needs besides (-L for one run from its
+# build tree).
 set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin columen-smoke 75
+gate_begin columen-smoke 88
 
 OVMF_DIR="${OVMF_DIR:-/usr/share/OVMF}"
-command -v qemu-system-x86_64 >/dev/null 2>&1 || gate_abort "qemu-system-x86_64 is not installed"
+QEMU="${COLUMEN_QEMU:-qemu-system-x86_64}"
+command -v "$QEMU" >/dev/null 2>&1 || gate_abort "$QEMU is not installed"
 [ -f "$OVMF_DIR/OVMF_CODE_4M.fd" ] || gate_abort "no firmware at $OVMF_DIR/OVMF_CODE_4M.fd"
 
 LOADER="$(sh "$ROOT/scripts/columen-image.sh" --smoke)" || gate_abort "the images did not build"
@@ -54,7 +59,8 @@ boot() {
     cp "$1" "$RUN/esp/EFI/BOOT/BOOTX64.EFI"
     cp "$OVMF_DIR/OVMF_VARS_4M.fd" "$RUN/vars.fd"
     code=0
-    timeout 180 qemu-system-x86_64 -machine q35 -cpu "$CPU" -m "$MEMORY_MB" -smp "$CORES" \
+    # shellcheck disable=SC2086
+    timeout 180 "$QEMU" ${COLUMEN_QEMU_ARGS:-} -machine q35 -cpu "$CPU" -m "$MEMORY_MB" -smp "$CORES" \
         -nographic -no-reboot -net none \
         -drive if=pflash,format=raw,readonly=on,file="$OVMF_DIR/OVMF_CODE_4M.fd" \
         -drive if=pflash,format=raw,file="$RUN/vars.fd" \
@@ -74,6 +80,9 @@ line() { grep -a -- "$1" "$RUN/serial.log" | head -1; }
 where() { grep -a -n -- "$1" "$RUN/serial.log" | head -1 | cut -d: -f1; }
 
 boot "$LOADER" "$LOG"
+if [ "$(has '^columen: STOP processor lacks x2apic')" != 0 ]; then
+    gate_abort "$QEMU does not emulate the interrupt controller's register mode: a QEMU from 9.0 on is needed (COLUMEN_QEMU)"
+fi
 
 # The exit port gives (code << 1) | 1: 0x10 for a boot that reached
 # its end is 33; 0x11 for one that stopped is 35; 124 is the timeout.
@@ -117,6 +126,46 @@ check "the kernel found the processor it boots on in the firmware's list" 1 \
     "$(has "^columen: this is processor 0 of the firmware's list, number 0x0 at its interrupt controller")"
 check "a core's wait for the lock is bounded, longer under a hypervisor, and by the time counter" 1 \
     "$(has "^columen: a core waits 10 s for the kernel's lock, under a hypervisor\$")"
+# The interrupt controller is on in the mode whose registers are the
+# processor's own, and the other processors are started through it:
+# each begins on a page below 1 MiB, arrives in the kernel on its
+# own stack, is set up and compared like the boot processor, and
+# starts with the kernel. This emulator clears a processor's memory
+# type ranges when it resets it for the start, which no processor
+# does: each gets the boot processor's.
+check "the boot processor's interrupt controller is on" 1 \
+    "$(has '^columen: interrupt controller on, every local vector masked$')"
+check "a page below 1 MiB and a table below 4 GiB were set aside for the others to begin with" 1 \
+    "$(has '^columen: other processors begin on the page at 0x[0-9a-f]\{4,5\}, with the table at 0x[0-9a-f]\{5,8\}$')"
+for n in 1 2; do
+    check "processor $n arrived, was made like the boot processor and runs" 1 \
+        "$(has "^columen: processor $n runs, number 0x$n at its interrupt controller; its memory type ranges were not the boot processor's and were written as those\$")"
+done
+check "every processor runs" 1 "$(has "^columen: $CORES of $CORES processors run; ")"
+check "no processor was left out" 0 "$(has 'is left out\|did not answer\|is not started')"
+# The lines of a processor that starts are whole: it writes under
+# the kernel's lock while the core that started it waits.
+check "the processors' lines came one after the other, before the first program" 1 \
+    "$( [ "$(where '^columen: processor 1 runs')" -lt "$(where '^columen: processor 2 runs')" ] \
+        && [ "$(where '^columen: processor 2 runs')" -lt "$(where '^columen: leaving for the first program')" ] && echo 1 || echo 0)"
+# A call that takes a page away returns when every core has
+# forgotten it: the started cores are interrupted where they wait,
+# and answer for themselves.
+answers="$(line '^columen: TEST [0-9]* calls waited for other cores')"
+waited="$(printf '%s\n' "$answers" | sed -n 's/^columen: TEST \([0-9][0-9]*\) calls waited.*/\1/p')"
+if [ -n "$waited" ] && [ "$waited" -ge 1 ]; then
+    ok "$waited calls of the first program waited for the other cores"
+else
+    bad "calls of the first program that waited for the other cores: [$waited]"
+fi
+for n in 1 2; do
+    times="$(printf '%s\n' "$answers" | sed -n "s/.*; core $n answered \([0-9][0-9]*\) times.*/\1/p")"
+    if [ -n "$times" ] && [ "$times" = "$waited" ]; then
+        ok "core $n was interrupted where it waited and answered each of them"
+    else
+        bad "core $n answered [$times] times of [$waited]"
+    fi
+done
 # No emulated processor says its time counter's rate: it is measured
 # against the power management timer the firmware names.
 check "the time counter's rate was measured against the power management timer" 1 \
@@ -229,5 +278,17 @@ check "a core that keeps the lock: the run ended through the exit port, stopped"
 check "the kernel said the core would leave with the lock held" 1 \
     "$(has "^columen: STOP the core would leave the kernel with the kernel's lock held\$")"
 check "the first program was not left for" 0 "$( [ "$(has '^columen: first cell built')" = 1 ] && has '^columen: leaving for the first program\|^columen: idle' || echo missing)"
+
+# Started cores that never look at what is asked of them: a call
+# that waits for them gives up when a core's wait for the lock would
+# have, and the machine stops. The control of the answers above.
+DEAF="$(sh "$ROOT/scripts/columen-image.sh" --smoke-deaf)" || gate_abort "the images did not build"
+boot "$DEAF" "$LOG.deaf"
+check "cores that never answer: the run ended through the exit port, stopped" 35 "$code"
+check "the call that waited for them gave up, and said so" 1 \
+    "$(has '^columen: STOP other cores did not forget what a call took away: vector 256 (call), ')"
+check "every processor had started, and the program ran up to that call" 1 \
+    "$( [ "$(has "^columen: $CORES of $CORES processors run; ")" = 1 ] && [ "$(has '^COLUMEN-TEST empty-slot ok$')" = 1 ] \
+        && [ "$(has '^COLUMEN-TEST unmap-then-touch ok$')" = 0 ] && echo 1 || echo 0)"
 echo "serial log: $LOG"
 gate_end

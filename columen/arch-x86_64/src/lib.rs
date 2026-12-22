@@ -25,6 +25,8 @@ use core::arch::asm;
 #[cfg(feature = "entry")]
 pub mod entry;
 pub mod lock;
+#[cfg(feature = "entry")]
+pub mod start;
 
 /// One processor core, in the kernel's hands.
 #[derive(Debug)]
@@ -182,6 +184,15 @@ impl Core {
         // SAFETY: RDTSC reads a counter into two registers and
         // touches nothing else; in ring 0 it cannot be refused.
         unsafe { core::arch::x86_64::_rdtsc() }
+    }
+
+    /// Empty this core's caches, writing back what they hold.
+    pub fn flush_caches(&mut self) {
+        // SAFETY: WBINVD changes no register and nothing memory
+        // holds; ring 0 by the contract of `take`.
+        unsafe {
+            asm!("wbinvd", options(nostack, preserves_flags));
+        }
     }
 
     /// Stop this core until an interrupt, which with interrupts off
@@ -360,8 +371,10 @@ impl Direct {
     ///
     /// # Safety
     /// The pages are memory, and from now on nothing reaches them
-    /// but through what is returned: the kernel proper was not given
-    /// them, and no other value was or will be put there.
+    /// but through what is returned, or through what a started core
+    /// is handed of it (`start::handed`) once the caller holds it
+    /// only to read: the kernel proper was not given them, and no
+    /// other value was or will be put there.
     #[must_use]
     pub unsafe fn keep<T>(&self, at: u64, pages: u64, value: T) -> Option<&'static mut T> {
         const PAGE: u64 = 4096;

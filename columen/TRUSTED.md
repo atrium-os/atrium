@@ -81,9 +81,9 @@ these crates an unsafe block without a `SAFETY:` comment, or one that does two u
 things, does not build (`clippy::undocumented_unsafe_blocks`,
 `multiple_unsafe_ops_per_block`).
 
-**Unsafe in `columen/arch-x86_64`: 62** lines.
+**Unsafe in `columen/arch-x86_64`: 73** lines.
 **Unsafe in `columen/image/boot-x86_64`: 23** lines.
-**Unsafe in `columen/image/kernel-x86_64`: 9** lines.
+**Unsafe in `columen/image/kernel-x86_64`: 14** lines.
 **Unsafe in `columen/image/root-x86_64`: 11** lines (6 of them only in the test program).
 
 Of the architecture crate's, eight came with more processors (step H4; two of them are `Io::halt`, for a core that stops where it has only the ports, and `Io::read_word`, which reads the power management timer's count): `lock.rs`
@@ -96,6 +96,23 @@ The kernel's image uses `keep` twice, for what the cores share and for the boot
 core's own state, in pages the boot took for exactly that
 (`Platform::state`, `Facts::shared`, `Facts::locals`). Trusted there: that the image
 asks for no page twice.
+
+Eleven more of the architecture crate's came with the start of the other processors
+(`start.rs`, and one each in `lib.rs` and `entry.rs`): the code a started processor
+begins in is assembly that is never run where it is linked (16, 32 and 64 bits; what
+it reads is laid out and tested in `columen_hal::start`, but the instructions
+themselves are trusted, and are run by every smoke boot); `code` makes a slice of
+it between two symbols; `Core::idle` is the one place interrupts are on in the
+kernel (`STI; HLT; CLI`), and what may return there is decided in
+`columen_kernel::trap`, on the host; `Core::load_root` loads the kernel's top
+table on a started processor; `handed` makes a shared reference of the one word a
+started processor is given; `Core::flush_caches` is `WBINVD`; `Entered::handled`
+tells the controller an interrupt was handled. The kernel's image has five more:
+`keep` for each started processor's `Wake` and for its `Local`, and in `arrived`
+the three promises of a started processor (`handed`, `Core::take`,
+`Core::load_root`). Trusted there: that the start code leaves the processor as
+`arrived` says it found it, and that a `Wake` is not written after its processor
+was started, except the word it answers in.
 
 The loader's count includes four lines that only name the type of a firmware function
 (`unsafe extern "efiapi" fn`).

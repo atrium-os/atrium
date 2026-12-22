@@ -49,6 +49,7 @@ const PLACES: Places = Places {
     refused: 0xffff_ffff_8000_2230,
     call: 0xffff_ffff_8000_3000,
     call_32: 0xffff_ffff_8000_3040,
+    idle: 0xffff_ffff_8000_4002,
 };
 
 /// The mask register as the boot wrote it.
@@ -324,7 +325,12 @@ fn every_other_fault_of_the_kernels_stops_with_the_registers_written_out() {
         assert_eq!(
             lines[0],
             format!(
-                "columen: STOP kernel fault: vector {vector} ({}), error 0xe7, at 0xffffffff80001234",
+                "columen: STOP {}: vector {vector} ({}), error 0xe7, at 0xffffffff80001234",
+                if (32..256).contains(&vector) {
+                    "an interrupt the kernel did not ask for"
+                } else {
+                    "kernel fault"
+                },
                 name(vector)
             )
         );
@@ -558,4 +564,100 @@ fn an_entry_on_a_stack_that_is_no_cores_stops() {
             Trapped::Stop
         );
     }
+}
+
+/// The one place in the kernel an interrupt returns to: the
+/// instruction after the halt of a core that waits, with interrupts
+/// on in what was saved. Another core's asking is said to have been
+/// handled; an interrupt that went away is not; anything else there,
+/// and both anywhere else in the kernel, stop.
+#[test]
+fn a_core_that_waits_is_asked_only_where_it_halted() {
+    use columen_hal::apic::SPURIOUS_VECTOR;
+    use columen_hal::x86_64::SERVE_VECTOR;
+    let (asks, gone) = (u64::from(SERVE_VECTOR), u64::from(SPURIOUS_VECTOR));
+    let told = Told::default();
+    let never = || -> u64 { panic!("the mask register is not asked for an interrupt") };
+    let waiting = |vector: u64, rip: u64| {
+        let mut f = at(vector, rip, KERNEL_CODE);
+        f.rflags = 0x2 | flag::INTERRUPTS;
+        f
+    };
+    for (vector, expected) in [(asks, Trapped::Asked), (gone, Trapped::Return)] {
+        let mut f = waiting(vector, PLACES.idle);
+        let before = f;
+        let mut log = String::new();
+        assert_eq!(
+            trap(&mut f, told, PLACES, never, Some(1), &mut log, true),
+            expected
+        );
+        // Nothing is changed and nothing is said: the core goes on
+        // where it was.
+        assert_eq!(f, before);
+        assert_eq!(log, "");
+    }
+    let stops = |f: &mut Frame, core: Option<u64>| {
+        let mut log = String::new();
+        assert_eq!(
+            trap(f, told, PLACES, never, core, &mut log, false),
+            Trapped::Stop
+        );
+        log
+    };
+    for vector in [asks, gone] {
+        // At the halt itself, which is the byte before: an
+        // interrupt is taken there only if they were on before the
+        // core halted.
+        let log = stops(&mut waiting(vector, PLACES.idle - 1), Some(1));
+        assert!(
+            log.starts_with("columen: STOP an interrupt the kernel did not ask for"),
+            "{log}"
+        );
+        // Anywhere else in the kernel.
+        for rip in [
+            PLACES.idle + 1,
+            PLACES.call,
+            PLACES.restore,
+            0xffff_ffff_8000_1234,
+        ] {
+            stops(&mut waiting(vector, rip), Some(1));
+        }
+        // With interrupts off in what was saved, it was not taken
+        // where the core waits.
+        let mut f = waiting(vector, PLACES.idle);
+        f.rflags = 0x2;
+        stops(&mut f, Some(1));
+        // On a stack that is no core's.
+        stops(&mut waiting(vector, PLACES.idle), None);
+    }
+    // Any other interrupt where the core waits: nothing asks for
+    // one yet.
+    for vector in [32u64, 0x80, asks - 1, asks + 1, gone - 1] {
+        let log = stops(&mut waiting(vector, PLACES.idle), Some(1));
+        assert!(
+            log.starts_with("columen: STOP an interrupt the kernel did not ask for"),
+            "{vector}: {log}"
+        );
+    }
+    // An exception there is the kernel's fault as anywhere.
+    for vector in [0u64, 6, 13, 14] {
+        let log = stops(&mut waiting(vector, PLACES.idle), Some(1));
+        assert!(log.starts_with("columen: STOP kernel fault"), "{log}");
+    }
+    // From a program the same two vectors are the program's
+    // interruption, whatever the address.
+    let mut f = at(asks, PLACES.idle, USER_CODE);
+    f.ss = u64::from(USER_DATA);
+    assert_eq!(
+        trap(
+            &mut f,
+            told,
+            PLACES,
+            never,
+            Some(1),
+            &mut String::new(),
+            false
+        ),
+        Trapped::User(Entry::Interrupt(SERVE_VECTOR))
+    );
 }

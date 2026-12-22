@@ -35,6 +35,10 @@ smoke-overflow = ["smoke"]
 # The boot core keeps the kernel's lock when it leaves for the first
 # program: the check on the way out stops the machine.
 smoke-held = ["smoke"]
+# The started cores never look at what the others ask of them: a
+# call that takes something away must give up its wait and stop the
+# machine.
+smoke-deaf = ["smoke"]
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

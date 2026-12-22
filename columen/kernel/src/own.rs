@@ -113,6 +113,26 @@ impl<W: Words> paging::Pages for Building<'_, W> {
     }
 }
 
+/// Make the table a starting processor loads
+/// ([`paging::start_table`]) in the four pages at `tables`. `None`
+/// when a page could not be reached or an address is not one the
+/// table can be made for.
+pub fn start_table<P: Platform>(
+    p: &P,
+    mapped: &Free,
+    root: u64,
+    tables: u64,
+    page: u64,
+) -> Option<u64> {
+    let mut b = Building {
+        words: p.words(),
+        mapped,
+        next: 0,
+        end: 0,
+    };
+    paging::start_table(&mut b, root, tables, page).ok()
+}
+
 /// Map every core's stacks, write every core's segment table and
 /// task state segment and the one interrupt table, and map that
 /// read-only. Nothing is loaded here. `cores` is how many there are

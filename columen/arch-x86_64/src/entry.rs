@@ -382,6 +382,20 @@ impl Entered {
         unsafe { core::ptr::with_exposed_provenance_mut::<T>(address as usize).as_mut() }
     }
 
+    /// Tell the interrupt controller that the interrupt being
+    /// handled was: it holds back every other of that priority or
+    /// lower until then.
+    pub fn handled(&mut self) {
+        // SAFETY: the register takes only 0 and changes nothing but
+        // which interrupt the controller holds back; the boot put
+        // the controller in the mode that has it as a register
+        // before any interrupt could be taken.
+        unsafe {
+            asm!("wrmsr", in("ecx") columen_hal::apic::msr::END, in("eax") 0u32, in("edx") 0u32,
+                 options(nomem, nostack, preserves_flags));
+        }
+    }
+
     /// Stop this core for good.
     pub fn halt(&mut self) {
         // SAFETY: HLT changes no state; the entry code runs in ring 0.
@@ -664,12 +678,14 @@ impl columen_hal::x86_64::Cpu for Core {
     fn write_msr(&mut self, msr: u32, value: u64) {
         let low = (value & 0xffff_ffff) as u32;
         let high = (value >> 32) as u32;
-        // SAFETY: the caller is the hardware layer's machine, which
-        // writes two registers: the predictor command, only where
-        // the boot found that the processor has it, and the
-        // interrupt command of the local controller, only to tell a
-        // core that has started to look at its records. Neither
-        // changes what memory or a register of this code holds.
+        // SAFETY: the callers are the hardware layer's machine,
+        // which writes two registers: the predictor command, only
+        // where the boot found that the processor has it, and the
+        // interrupt command of the local controller, to tell a core
+        // that has started to look at its records; and the image,
+        // which writes that same command to start another
+        // processor (`columen_hal::apic::start`). Neither changes
+        // what memory or a register of this code holds.
         unsafe {
             asm!("wrmsr", in("ecx") msr, in("eax") low, in("edx") high,
                  options(nostack, preserves_flags));

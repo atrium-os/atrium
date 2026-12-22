@@ -4,8 +4,15 @@
 //! is cached, and the microcode's revision. Firmware has been seen to
 //! leave a started processor with other memory type ranges than the
 //! boot processor's, and to update the microcode of the boot
-//! processor only. One that differs is left out; nothing is copied
-//! from one processor to another.
+//! processor only.
+//!
+//! The memory type ranges of a processor that differs in them and in
+//! nothing else are written as the boot processor has them, in the
+//! order FreeBSD writes them (`x86_mrstoreone`, which is the
+//! processor manuals' order), and compared again (quirks register,
+//! Q-28: an emulator that translates clears them when a processor is
+//! reset to be started). One that differs in anything else, or still
+//! differs, is left out.
 
 use crate::features::control::{Registers, PAT};
 
@@ -66,8 +73,8 @@ pub struct Unlike {
     pub own: u64,
 }
 
-fn intel(cpuid: &impl Fn(u32, u32) -> [u32; 4]) -> bool {
-    let [_, b, c, d] = cpuid(0, 0);
+fn intel<R>(r: &R, cpuid: &impl Fn(&R, u32, u32) -> [u32; 4]) -> bool {
+    let [_, b, c, d] = cpuid(r, 0, 0);
     // "GenuineIntel".
     (b, d, c) == (0x756e_6547, 0x4965_6e69, 0x6c65_746e)
 }
@@ -82,15 +89,15 @@ impl Likeness {
     ///
     /// # Errors
     /// [`TooMany`].
-    pub fn read(
-        r: &mut impl Registers,
-        cpuid: impl Fn(u32, u32) -> [u32; 4],
+    pub fn read<R: Registers>(
+        r: &mut R,
+        cpuid: impl Fn(&R, u32, u32) -> [u32; 4],
     ) -> Result<Likeness, TooMany> {
         const HAS_RANGES: u32 = 1 << 12;
         const HAS_FIXED: u64 = 1 << 8;
-        if intel(&cpuid) {
+        if intel(r, &cpuid) {
             r.set_msr(msr::REVISION, 0);
-            let _ = cpuid(1, 0);
+            let _ = cpuid(r, 1, 0);
         }
         let mut like = Likeness {
             revision: r.msr(msr::REVISION),
@@ -100,7 +107,7 @@ impl Likeness {
             fixed: [0; 11],
             variable: [(0, 0); MOST_RANGES],
         };
-        let [_, _, _, d] = cpuid(1, 0);
+        let [_, _, _, d] = cpuid(r, 1, 0);
         if d & HAS_RANGES == 0 {
             return Ok(like);
         }
@@ -166,6 +173,66 @@ impl Likeness {
     }
 }
 
+/// The switch of the memory type ranges in their default's register.
+const RANGES_ON: u64 = 1 << 11;
+/// In CR0: the cache is not filled, and (never set here) writes are
+/// not passed through.
+const CACHE_OFF: u64 = 1 << 30;
+const NOT_WRITE_THROUGH: u64 = 1 << 29;
+/// In CR4: translations that outlast a change of address space.
+const GLOBAL_PAGES: u64 = 1 << 7;
+
+impl Likeness {
+    /// Whether `own` differs from this only in what the memory type
+    /// ranges hold: it has as many, and the same microcode and page
+    /// attributes.
+    #[must_use]
+    pub fn ranges_only(&self, own: &Likeness) -> bool {
+        self.revision == own.revision
+            && self.attributes == own.attributes
+            && self.capability == own.capability
+    }
+
+    /// Write the memory type ranges of the processor this runs on as
+    /// this has them, which is the boot processor's. `flush` empties
+    /// the processor's caches.
+    ///
+    /// The order is the one the processors' manuals give and FreeBSD
+    /// keeps: global translations off, which forgets every
+    /// translation; the cache no longer filled; caches emptied; the
+    /// ranges switched off; each written; caches emptied again; the
+    /// default and its switches as the boot processor has them; the
+    /// two control registers as they were. Interrupts are off, and
+    /// no other processor is touched: theirs are as they are to be.
+    ///
+    /// Only for a processor [`Likeness::ranges_only`] is true of.
+    pub fn give<R: Registers>(&self, r: &mut R, mut flush: impl FnMut(&mut R)) {
+        const HAS_FIXED: u64 = 1 << 8;
+        let (cr0, cr4) = (r.cr0(), r.cr4());
+        r.set_cr4(cr4 & !GLOBAL_PAGES);
+        r.set_cr0((cr0 & !NOT_WRITE_THROUGH) | CACHE_OFF);
+        flush(r);
+        let default = r.msr(msr::DEFAULT);
+        r.set_msr(msr::DEFAULT, default & !RANGES_ON);
+        if self.capability & HAS_FIXED != 0 {
+            for (word, register) in self.fixed.iter().zip(msr::FIXED) {
+                r.set_msr(register, *word);
+            }
+        }
+        let count = usize::try_from(self.capability & 0xff).unwrap_or(0);
+        let mut register = msr::VARIABLE;
+        for (base, mask) in self.variable.iter().take(count) {
+            r.set_msr(register, *base);
+            r.set_msr(register.wrapping_add(1), *mask);
+            register = register.wrapping_add(2);
+        }
+        flush(r);
+        r.set_msr(msr::DEFAULT, self.default);
+        r.set_cr0(cr0);
+        r.set_cr4(cr4);
+    }
+}
+
 #[cfg(test)]
 #[allow(
     clippy::indexing_slicing,
@@ -226,16 +293,7 @@ mod tests {
         }
         fn like(&mut self) -> Result<Likeness, TooMany> {
             self.did.borrow_mut().clear();
-            let held = self.held.clone();
-            let (intel, ranges) = (self.intel, self.ranges);
-            let did = RefCell::new(Vec::new());
-            let ask = Processor {
-                held,
-                did,
-                intel,
-                ranges,
-            };
-            Likeness::read(self, |leaf, _| ask.cpuid(leaf))
+            Likeness::read(self, |p, leaf, _| p.cpuid(leaf))
         }
     }
 
@@ -324,12 +382,17 @@ mod tests {
         let mut p = processor(true, 2, true);
         p.like().unwrap();
         assert_eq!(
-            p.did.borrow()[..2],
-            [("write", msr::REVISION), ("read", msr::REVISION)]
+            p.did.borrow()[..4],
+            [
+                ("cpuid", 0),
+                ("write", msr::REVISION),
+                ("cpuid", 1),
+                ("read", msr::REVISION)
+            ]
         );
         let mut p = processor(false, 2, true);
         p.like().unwrap();
-        assert!(p.did.borrow().iter().all(|d| d.0 == "read"));
+        assert!(p.did.borrow().iter().all(|d| d.0 != "write"));
         // No fixed ranges: none of their registers is there.
         let mut p = processor(false, 2, false);
         let like = p.like().unwrap();
@@ -347,5 +410,128 @@ mod tests {
         assert_eq!(p.like(), Err(TooMany(33)));
         let mut p = processor(false, 32, true);
         assert!(p.like().is_ok());
+    }
+
+    /// A processor whose every register can be written, and what was
+    /// done to it in order.
+    #[derive(Default)]
+    struct Written {
+        cr0: u64,
+        cr4: u64,
+        held: BTreeMap<u32, u64>,
+        did: Vec<(&'static str, u64, u64)>,
+    }
+
+    impl Registers for Written {
+        fn cr0(&self) -> u64 {
+            self.cr0
+        }
+        fn set_cr0(&mut self, value: u64) {
+            self.did.push(("cr0", 0, value));
+            self.cr0 = value;
+        }
+        fn cr4(&self) -> u64 {
+            self.cr4
+        }
+        fn set_cr4(&mut self, value: u64) {
+            self.did.push(("cr4", 0, value));
+            self.cr4 = value;
+        }
+        fn msr(&self, number: u32) -> u64 {
+            *self.held.get(&number).unwrap_or(&0)
+        }
+        fn set_msr(&mut self, number: u32, value: u64) {
+            self.did.push(("msr", u64::from(number), value));
+            self.held.insert(number, value);
+        }
+    }
+
+    /// A processor an emulator reset: no range, the switch off. It
+    /// gets the boot processor's, in the order the manuals give, and
+    /// is then like it.
+    #[test]
+    fn a_processor_that_lost_its_ranges_is_given_the_boot_processors() {
+        let boot = processor(false, 3, true).like().unwrap();
+        let mut reset = processor(false, 3, true);
+        for register in msr::FIXED {
+            reset.held.insert(register, 0);
+        }
+        for n in 0..6 {
+            reset.held.insert(msr::VARIABLE + n, 0);
+        }
+        reset.held.insert(msr::DEFAULT, 0);
+        let own = reset.like().unwrap();
+        assert_eq!(boot.differs(&own).unwrap().register, msr::DEFAULT);
+        assert!(boot.ranges_only(&own));
+
+        let before = (0x8005_0033u64, 0x0035_06a0u64);
+        let mut p = Written {
+            cr0: before.0,
+            cr4: before.1,
+            ..Written::default()
+        };
+        // Its switch is on with another default, to show it goes
+        // off first.
+        p.held.insert(msr::DEFAULT, 0x800);
+        p.held.insert(msr::CAPABILITY, boot.capability);
+        boot.give(&mut p, |p| p.did.push(("flush", 0, 0)));
+        let did = p.did.clone();
+        // Global translations off, then the cache, then the flush.
+        assert_eq!(did[0], ("cr4", 0, before.1 & !(1 << 7)));
+        assert_eq!(did[1], ("cr0", 0, before.0 | 1 << 30));
+        assert_eq!(did[2], ("flush", 0, 0));
+        // The ranges are switched off before one is written.
+        assert_eq!(did[3], ("msr", u64::from(msr::DEFAULT), 0));
+        let ranges = &did[4..did.len() - 4];
+        assert_eq!(ranges.len(), 11 + 6);
+        for (n, register) in msr::FIXED.into_iter().enumerate() {
+            assert_eq!(ranges[n], ("msr", u64::from(register), boot.fixed[n]));
+        }
+        for n in 0..3 {
+            let (base, mask) = boot.variable[n];
+            let register = u64::from(msr::VARIABLE) + 2 * n as u64;
+            assert_eq!(ranges[11 + 2 * n], ("msr", register, base));
+            assert_eq!(ranges[12 + 2 * n], ("msr", register + 1, mask));
+        }
+        // Flushed again, switched on as the boot processor has it,
+        // and the control registers as they were, the cache last
+        // off and first on.
+        let end = &did[did.len() - 4..];
+        assert_eq!(end[0], ("flush", 0, 0));
+        assert_eq!(end[1], ("msr", u64::from(msr::DEFAULT), boot.default));
+        assert_eq!(end[2], ("cr0", 0, before.0));
+        assert_eq!(end[3], ("cr4", 0, before.1));
+        assert_eq!((p.cr0, p.cr4), before);
+        // Read again, it is like the boot processor.
+        for (register, value) in &p.held {
+            reset.held.insert(*register, *value);
+        }
+        assert_eq!(boot.differs(&reset.like().unwrap()), None);
+    }
+
+    /// No fixed ranges: none of their registers is written. And what
+    /// cannot be given is told apart from what can.
+    #[test]
+    fn only_ranges_that_are_there_are_written_and_nothing_else_is_given() {
+        let boot = processor(false, 2, false).like().unwrap();
+        let mut p = Written::default();
+        boot.give(&mut p, |_| {});
+        let written: Vec<u64> = p.did.iter().filter(|d| d.0 == "msr").map(|d| d.1).collect();
+        assert_eq!(written, [0x2ff, 0x200, 0x201, 0x202, 0x203, 0x2ff]);
+        // Another revision, other page attributes, another count:
+        // not a matter of the ranges.
+        let mut other = boot;
+        other.revision += 1;
+        assert!(!boot.ranges_only(&other));
+        let mut other = boot;
+        other.attributes = 0;
+        assert!(!boot.ranges_only(&other));
+        let mut other = boot;
+        other.capability = 3;
+        assert!(!boot.ranges_only(&other));
+        let mut other = boot;
+        other.variable[1] = (0, 0);
+        other.default = 0;
+        assert!(boot.ranges_only(&other));
     }
 }

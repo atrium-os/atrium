@@ -79,11 +79,12 @@ pub const ALL: [Feature; 19] = [
 ];
 
 /// What a smoke build does without: the features an emulator that
-/// translates instructions lacks, none of which the boot of one
-/// core touches. Each needs the real thing from the step that uses
-/// it on (the timer and interrupts, extended state).
-pub const SMOKE_WAIVED: [Feature; 5] = [
-    Feature::X2Apic,
+/// translates instructions lacks (QEMU from 9.0 on, the first that
+/// has the interrupt controller's register mode, which is not
+/// waived: other processors are started through it). Each needs the
+/// real thing from the step that uses it on (the timer, extended
+/// state).
+pub const SMOKE_WAIVED: [Feature; 4] = [
     Feature::TscDeadline,
     Feature::Xsaves,
     Feature::InvariantTsc,
@@ -787,7 +788,7 @@ mod tests {
     fn waiving_takes_out_the_features_named_and_no_others() {
         let nothing = missing(|_, _| [0; 4]);
         let left: Vec<Feature> = nothing.without(&SMOKE_WAIVED).iter().collect();
-        assert_eq!(left.len(), ALL.len() - 5);
+        assert_eq!(left.len(), ALL.len() - 4);
         assert!(SMOKE_WAIVED.iter().all(|f| !left.contains(f)));
         assert_eq!(nothing.without(&[]), nothing);
         assert!(missing(full).without(&SMOKE_WAIVED).none());
@@ -795,7 +796,7 @@ mod tests {
         let emulator = |l: u32, s: u32| {
             let mut r = full(l, s);
             match l {
-                1 => r[2] &= !(1 << 21 | 1 << 24),
+                1 => r[2] &= !(1 << 24),
                 7 => r[1] &= !(1 << 20),
                 0xd => r[0] = 0,
                 0x8000_0007 => r[3] = 0,
@@ -803,7 +804,7 @@ mod tests {
             }
             r
         };
-        assert_eq!(missing(emulator).iter().count(), 5);
+        assert_eq!(missing(emulator).iter().count(), 4);
         assert_eq!(
             missing(emulator)
                 .without(&SMOKE_WAIVED)
