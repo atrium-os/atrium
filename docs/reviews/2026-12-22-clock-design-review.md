@@ -84,3 +84,86 @@ Q1: run in the background with the bar item, as you recommend, since it
 reuses §3. Q2: a Praeco alarm post, but gated by a capability and by
 shape (M1, M2) rather than by "is Clock". Q3: Stop and Snooze without
 unlocking, as you recommend, drawn by the lock screen (M3).
+
+## K1 model review (`b6aec28b5`, atrium-clock/src/model.rs)
+
+Design changes taken in at b6aec28b5: the `alarms` capability, shape
+bounds, the lock surface, the 60 s cap, a per-edit flock and missed on
+seat-active. That's fine. The 6 host tests pass. I probed `check()`
+with throwaway tests (not committed) and found the three cases below.
+
+**K1-M1. Snoozing a once alarm never rings again.** The first ring of a
+once alarm sets `on = false`. `snooze()` sets `snoozed_until` but leaves
+`on` false, and `next_after` returns `None` when `!on`. Probe: a once
+alarm at 06:30 rang, was snoozed at 06:31, and `next()` gave `None`;
+`check(06:41)` gave `[]`. The person pressed Snooze, so an alarm that
+stays silent is the worst outcome. Fix: check `snoozed_until` before
+`on` in `next_after` (or keep a once alarm on until Stop). Add a test.
+
+**K1-M2. A once alarm has no date, so it rings days late.** "Once" means
+the next hh:mm after the window start, and the window start is at most a
+day back. A once alarm made Monday for Tuesday 06:30, with Clock away
+until Thursday 06:31, *rings* on Thursday (probe: `Ring` at 06-04
+05:30Z). Fix: keep the once alarm's due instant (or local date) when it
+is made or turned on, and match only that. If that date is more than a
+day back, mark it missed and turn it off.
+
+**K1-L1. Only the first due in the window is looked at.** `check()`
+takes one `next_after(since)` per alarm. If the window holds two dues of
+a daily alarm, the older one is reported (missed), and today's one is
+lost: the next check starts at `now`. With the 1-day lookback this needs
+a short local day. Probe: Europe/London, `seen_until` 2026-03-28 05:00,
+`check(03-29 06:31 BST)` gave `Missed(03-28)`, and today's 06:30 (one
+minute ago) never rang. Fix: walk to the *latest* due ≤ now, report the
+earlier ones as one missed, and set `rang_on` from the latest.
+
+**Snooze and `rang_on` together** are otherwise sound. A snoozed ring
+doesn't touch `rang_on` (already that day), `snoozed_until` is cleared
+on the snoozed ring, and `set_on` clears both. Snooze is an absolute UTC
+instant, so a clock set back an hour delays it by that hour. That's
+acceptable, but say so.
+
+**For K2/K3 (not in K1):** write `rang_on`/`seen_until` to disk
+(atomically, under the per-edit lock) *before* posting the ring.
+Otherwise a crash after the post rings the alarm again within 5 min, and
+a CLI write from before the ring brings back the old `rang_on`.
+
+## K1 recheck and K2 (`8c5514287`)
+
+K1-M1, M2 and L1 are fixed: the snooze is checked before `on`,
+`once_at` is set by `arm`, and `check` walks every due in the window.
+All suites pass (1+3+8+5). The flock is per edit, with `O_NOFOLLOW`, a
+0600 `create_new` temp file named by getrandom, and fsync of the file
+and the directory. That's fine.
+
+**K2-M1. A failed write drops the ring.** `tick` sets
+`self.looked = Some(now)` before the edit. If `folder.edit` then fails
+(full disk, lock busy over 2 s, a bad file), `edit` returns `None`, no
+effect is posted, and the next tick's window starts at `looked`, so the
+alarm is never rung. Of the ways to fail, a full disk is the likeliest.
+Saving `rang_on` first was meant to stop *double* rings, but losing a
+ring is worse. Fix: on an edit error, run `check` on the in-memory book
+and post the rings anyway, with the status bar saying the file couldn't
+be saved. Set `looked` only after that. Add a test with a folder whose
+write fails.
+
+**K2-M2. `arm` reopens time that has already gone, so a restart rings
+again.** `arm` (edit, on/off, add) clears `rang_on`, while the file's
+`seen_until` moves only on rings. In-process, `looked` hides this. After
+a restart (crash with `restart = on-failure`, or the next sign-in), the
+window starts at the file's last ring, so everything armed since then
+whose time has passed comes back. Probe with the model alone: a daily
+06:30 rings, its label is edited at 06:32 (`arm`), then
+`check(06:33)` from the file's seen_until gives **Ring 06:30 again**.
+Restarting later than 5 min gives a false "Missed". Fix: have `arm` set
+a per-alarm `armed_at = now`, and have `next_after` skip dues at or
+before it. Don't fix it by stamping `seen_until` on CLI edits, which
+could jump over a due the app hasn't looked at yet. Add a test:
+ring, arm, check from the old seen_until, expect nothing.
+
+**K2-L1.** Moving a bad file aside replaces an earlier
+`clock.toml.bad`. Use a fresh name (`clock.toml.bad.<n>`, at most a few).
+
+**K2-L2.** Reload is a stat poll on wake, up to 60 s. A CLI alarm for
+"in 30 s" still rings within LATE, but it can be a minute late. That's
+acceptable until EVFILT_VNODE; note it in §12.
