@@ -179,3 +179,58 @@ bidi written as `_`. Tests pass: decoder 8+12, app 2+6. No Medium.
   Count it as skipped ("no such item"), or refuse the job.
 - Picking a folder entry makes only the folder. The window has to turn
   a folder pick into its entries (A2), so note that in §4.
+
+## A1 recheck and A2 the window (`702e480ab`)
+
+A1-L1 to L5 are fixed. linkat publish, with the placeholder only as a
+fallback; Tessera has `vop_link`. U+2028/9 become `_`. Unknown tar
+kinds have their data skipped (the `D` test and its mutant). There is
+`Kind::Sparse`, and out-of-range picks are counted. Tests pass:
+decoder 8+13, app 6+6+1+5.
+
+**A2-M1. The picker hands over only *removable-media* folders.** The
+Folder branch of `ToParent::decode` requires `at.starts_with("/media/")`.
+Scrinium's `Outcome::Folder` goes through `atrium_media::client::picked`
+with a partition (`part`), that is, a Capsa/dispensatord grant on a
+stick. So "Extract → pick a folder" can only target a USB stick. It
+can't target Documents or Downloads, which is where nearly every
+extraction goes. As built, the main action doesn't work for the
+ordinary case.
+Suggestion (least privilege, and it also removes the `File::open(at)`
+path): add a picker kind **`NewFolder { name }`**, next to `Save`.
+- The person picks a folder in Scrinium.
+- Scrinium makes `<name>` there with `mkdirat`, numbered if the name is
+  taken (it already does that for Save: "q4 (2).csv").
+- It records the origin and hands over the new folder's **directory
+  descriptor** with `EMIT_FD` (limend checks that it is a directory and
+  that it is new).
+Archive then extracts under that descriptor. It never sees the
+siblings, can't write anywhere else in the person's folder, and the "a
+new folder, never spilling into what's there" rule from §4 is enforced
+by Scrinium, not only by Archive. Keep the `/media` mount route for
+sticks if you want it. Test: the descriptor is a directory, it is
+empty, and `openat(fd, "..")` is refused or stays inside (capability
+mode in the app is optional; `O_RESOLVE_BENEATH` on FreeBSD 13+ is enough).
+
+**picked() routing, as asked.** It's sound. A descriptor is taken with
+its own message, a message from another embed has its fd dropped, and
+`Spent` stops a second File pairing with a used pick. A message out of
+shape drops the fd and keeps the pick open.
+- **A2-L1.** On the `/media` route, open `at` with
+  `O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC` rather than `File::open`. Today a
+  non-directory or a link at that path is opened and fails only later.
+- **A2-L2. Listing indexes.** `list()` checks `next > from`, but not
+  `next == from + page.len()` (or a non-empty page). A decoder bug that
+  overlaps or skips makes the app's index *i* a different entry from
+  the decoder's *i*, so bytes would be written under another entry's
+  name. That's not a security issue (a hostile decoder can lie anyway),
+  but it's a silent corruption path. Refuse a page that doesn't line up.
+- **A2-L3. Closing mid-extract** sets `cancel` and returns at once, so
+  the process exits with a part file left behind. Wait (bounded, say
+  2 s) for the worker to clean up and send `Extracted`, then exit.
+- **A2-L4.** `l.format.unwrap_or(Zip)` treats an unknown format as zip
+  for the backslash rule. Refuse extraction with no format instead.
+
+The manifest is right: no system-only or restricted keys, `network =
+"none"`, the `archive` decoder, and the picker embed. The test for no
+warnings is good.
