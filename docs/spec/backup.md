@@ -665,3 +665,120 @@ another jail; GC with two versions as 12.4.
   and once on the ATRIUM (WITNESS) kernel, with no lock order reversals and
   no panics. That run also found that the "version recorded" log line
   printed past the end of the unterminated name, which is now fixed.
+
+## 13. B2 plan: horreumd, backup disks and the `backup` command (2026-12-22, for review)
+
+B1 gave the kernel half (§12.9). This step makes it a service a person
+uses. It is built as these pieces, in this order.
+
+### 13.1 The disk (dispensatord)
+
+- `FORMAT { part, persona, label, recovery, backup: true }`: as a sealed
+  stick (tessera-encryption.md §7.2a), with `TKEY_FORMAT_BACKUP`. A backup
+  disk always has a recovery slot (BK-M1). v1 uses the stick's type-3
+  recovery code. The person's own recovery key (an X25519 slot sealed to
+  arca-store's `recovery_pubkey`, so nothing new to remember, §9.3) comes
+  with B4, which is the step that reads it.
+- At plug-in, dispensatord reads `TESSERA_FEATURE_BACKUP` beside the
+  SEALED bit (a fixed superblock field, `sealed.rs`). It loads the VK as for
+  a stick, through arcad `VK_FIND`. The disk is mounted `nosuid,noexec` at
+  `/var/db/atrium/backup/<uuid>`, in a root-only 0700 directory, not
+  `/media`. It is not listed to apps, not grantable and not in the picker:
+  the ioctls name volumes by uuid, so horreumd needs no path into it.
+  `Volume` gains `backup: bool`. Only Curia's Backup pane and Scrinium's
+  eject see these disks.
+- With the VK, arcad also loads each group key it holds for that disk's
+  uuid (13.2), so a copy finds the group's key loaded on both volumes
+  while the persona is unlocked. A locked persona's key isn't loaded, and
+  its copy answers EACCES and waits.
+
+### 13.2 Choosing a disk for a persona (BK-M3)
+
+- Curia's Backup pane shows "Back up <persona> to this disk" for an
+  attached backup disk. The press goes to dispensatord as the new media op
+  `BACKUP_ADOPT { part, persona }`, with the press token bound to the
+  disk's uuid (the Sigillum press check, as `FORGET`).
+- dispensatord (unjailed root) has arcad `GK_ADOPT { persona, disk uuid }`
+  store a key item scoped `(group key id, disk uuid, group)` and load it.
+  Then dispensatord issues `TESSERA_IOC_GROUP_ADOPT` on the disk's root, with
+  the group's key uuid. Deviation from §12.8: the ioctl is dispensatord's,
+  not Vestibulum's, because it needs unjailed root and the mount, and the
+  press is checked the same way.
+- The envelope for B4: arcad seals K_p to the person's recovery public
+  key (arca-store `recovery_pubkey`, X25519 sealed box bound to the disk
+  uuid and group). dispensatord writes it as
+  `/var/db/atrium/backup/<uuid>/.horreum/<group>.key` (root, 0600,
+  `O_EXCL`), inside the sealed layer. A persona without a recovery public key
+  gets no envelope, and the pane says the disk can restore only on this machine.
+- "Stop backing up <persona> here" (a press) drops the item and the key. The
+  versions stay until the person erases them (Lows of §10: a removed persona
+  crypto-erases its group on the disk).
+
+### 13.3 horreumd
+
+- `horreum/` (Rust): `horreum-core` (the retention rule, the schedule, the
+  wire and the `/dev/tessera_backup` calls, host-tested), `horreumd` and
+  `backup`. It runs as `_horreum` (65064) in its own jail via jaild
+  `[services.horreumd]`: network disabled, children 0, no mounts beyond its
+  binary, libs and its socket directory, devfs ruleset `atrium_backup`
+  (`tessera_backup` unhidden, group `_horreum`, 0660), `allow.tessera_backup`.
+  It keeps no state on disk. The disks hold the versions, and which persona
+  goes where is the adoption on the disk.
+- Its sources: portcullisd `BackupSources { user }` answers the logged-in
+  person's personas as `(persona, volume uuid, domain, group)`, from
+  atrium-volumes. dispensatord `LIST`/`SUBSCRIBE` answer the attached
+  backup disks (horreumd is a desktop component for these two ops only).
+- Schedule: with a disk attached, each adopted persona is copied hourly,
+  at attach and on Back Up Now. Adoption is learned from BK_LIST answering
+  (EPERM means not adopted). One copy runs at a time, on one session. EACCES
+  (locked) waits for the next unlock event. EALREADY is fine. A failure is
+  kept for the status, and retried at the next hour.
+- Versions kept (§5): after each copy horreumd retires by rule. It keeps
+  every version from the last 24 hours, the newest of each day for 30 days,
+  and the newest of each week beyond. When the disk is over 90% full it
+  retires the oldest weekly. It never retires the newest version, and the
+  kernel refuses that anyway. BK_LIST gains `vol_bytes` and `vol_free` (out),
+  so horreumd needs no path to `statfs`. If a copy fails ENOSPC, it is not
+  made room for by retiring anything that isn't due.
+
+### 13.4 The wire and who may ask
+
+The socket is `/atrium/sockets/horreum/horreum.sock` (peer uid by
+`getpeereid`, frames bounded at 64 KiB):
+
+| op | who | what |
+|---|---|---|
+| `STATUS` | the person's login uid, Curia, a console | disks, each persona's last version, last error, next time |
+| `LIST { disk, persona }` | the same | versions (generation, time) |
+| `NOW { persona }` | the same | start a copy (harmless: the same copy the hour makes) |
+| `RETIRE { disk, persona, generation }` | Curia only, with a press token | drop a version (the newest is refused) |
+| `RESTORE { disk, persona, generation }` + a descriptor | the person's app holding the folder | BK_RESTORE into it |
+
+Restore: the person picks a new folder in the picker (`Kind::NewFolder`,
+scrinium.md §4.3a), so the client holds an empty directory's descriptor in
+the right persona. It narrows it to CAP_FSTAT and sends it with the
+version. horreumd checks the descriptor's rights (`cap_rights_get`) and
+passes it on. The kernel does the rest (domain, owner, emptiness, §12.9). A
+console or workspace uid can restore only into a folder it already holds,
+which is no more than it could write itself.
+
+### 13.5 The `backup` command
+
+`backup status`, `backup now [persona]`, `backup list [persona]`,
+`backup restore <persona> <generation> <new empty folder>`. The last one
+opens the folder `O_DIRECTORY`, checks it is empty and narrows it itself.
+Retiring isn't offered: it needs a press.
+
+### 13.6 Build order and checks
+
+- B2a: `horreum-core`, the retention rule, the wire and the ioctl FFI,
+  with host tests (retention across a year of hourly versions, a 91% disk,
+  the newest never retired, bounded frames).
+- B2b: the kernel's BK_LIST `vol_bytes`/`vol_free`; dispensatord
+  `backup` format and mount; arcad `GK_ADOPT` and loading at mount;
+  `BACKUP_ADOPT`.
+- B2c: horreumd and its jail, portcullisd `BackupSources`, the `backup`
+  command; `scripts/horreum-vm-check.sh` (format a disk, adopt by press, an
+  hourly copy, retire by rule, a restore through the command, locked
+  persona waits).
+- B3 is the Curia pane and restore in Files; B4 is the new machine.
