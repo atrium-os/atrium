@@ -363,3 +363,86 @@ The two surviving mutants are redundant checks, which is fine. Keep the
 B-tree key-order mutant as a known survivor in the test's comment, so it
 isn't mistaken for missing coverage later. No new findings. B1 design
 note next.
+
+## B1 kernel plan (`4c1a788d6`, backup.md §12)
+
+The shape is good. There is one node, sessions live in cdevpriv and die
+with the open, plain mode doesn't exist, and HAVE stays in the kernel.
+Pending packs sit under `__open_xfers`, and a version is recorded only
+after the closure walk and `version_load`. The restore commits once into
+an empty folder. No High.
+
+**B1-M1. The kernel has to enforce adoption (BK-M3), not horreumd.**
+Today `RECV_BEGIN` checks only `COMPAT_BACKUP`, so a taken-over horreumd
+can send any persona to any attached backup disk, including one that
+belongs to another person or a Work-only disk.
+- Make adoption a kernel fact. When Vestibulum writes the envelope on
+  the person's press, it also registers `(key uuid, group id)` on that
+  backup volume (a record under the volume's VK).
+- `RECV_BEGIN` names the group, and refuses one the volume hasn't
+  adopted. `SEND_BEGIN` with a recv session refuses a group mismatch.
+- That also answers the HAVE-oracle question. HAVE then only ever runs
+  against a volume adopted for the *same* group. Keyed ids differ
+  between groups anyway, so the stream size can reveal only what the
+  person's own backup of that persona already holds.
+
+**B1-M2. Don't let the stream pass through horreumd in v1.** With
+`SEND_NEXT` filling a userspace buffer, horreumd holds the sealed stream
+and can write it anywhere it can write. BK-M2's "target must be a
+backup volume" is then horreumd's promise, not the kernel's. Until
+network targets exist, either:
+- make SEND require a recv session and move the bytes kernel to kernel
+  (`BK_COPY {volume, domain, backup volume}`, with horreumd only driving
+  and polling progress), or
+- keep SEND_NEXT but jail horreumd with no writable storage outside the
+  node, and have the VM check prove it (no writable mount, no network).
+The first is simpler and smaller. Add a send-to-file mode later for §8's
+servers, under its own grant.
+
+**B1-M3. Restore authority.**
+- The person's dir fd should carry Capsicum rights limited to what the
+  ioctl needs (`CAP_IOCTL`, `CAP_FSTAT`, `CAP_LOOKUP`), and the service
+  EBADF rule must still apply to horreumd's own `openat` through it, so
+  it can't list or read the folder.
+- The fd is single-use: the kernel marks the target directory "restore
+  in progress", and a second `BK_RESTORE` on it, or one on a folder
+  that has since gained entries, is refused.
+- "Owner from the target directory" fails when the directory is
+  root-owned (portcullisd's 0700 `persona-apps/*`), because everything
+  would come back as root. Require the target to be owned by the
+  persona's uid, and take uid and gid from the persona, not the
+  directory.
+- The VM check needs a case where horreumd's `openat(dirfd, …)` gets
+  EBADF.
+
+**B1-L1. GC of a locked group's versions.** On a backup disk most groups
+are locked most of the time, so keeping their packs whole means
+dropping a version frees nothing until the person unlocks. That isn't
+an attacker lever (packs come only from receives, which need the key),
+but it breaks §5's retention: the disk hits 90%, the oldest weekly is
+dropped, space doesn't come back, and backups stall. Either:
+- have horreumd retire versions only while the key is loaded (a backup
+  runs then anyway) and count space as freed only after that GC, or
+- record each version's pack list (under the volume's VK, no key
+  needed) and refcount packs per version, so GC frees whole packs
+  without opening manifests.
+Test: drop a version while locked, unlock, and confirm the space returns.
+
+**B1-L2. Session bounds.** A send holds a snapshot on the live volume
+for as long as the descriptor is open, so a stuck horreumd pins space
+forever. Give each session a sysctl lifetime (say 6 hours) and an idle
+timeout, and log the drop. Bound the in-kernel `INODE_SET` build too (a
+sysctl cap on records and bytes, with ETOOBIG), because a domain with
+tens of millions of inodes shouldn't be built in kernel memory all at
+once. Stream the chunks instead.
+
+**Your questions**
+- *HAVE oracle*: covered by B1-M1. With a group match and adoption, HAVE
+  answers only within the person's own backup of that persona.
+- *Restore authority*: B1-M3.
+- *GC lever*: not a space attack. It's a retention bug (B1-L1).
+- *Generation check at SEND*: yes. With a recv session, SEND_BEGIN should
+  refuse a snapshot generation at or below the target's newest version,
+  and set the stream's `source` to that newest version itself, so the
+  incremental chain is the kernel's choice. Receive keeps its own check
+  as well.
