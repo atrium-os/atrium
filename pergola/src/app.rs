@@ -499,7 +499,28 @@ impl<V: View> App<V> {
             if !matches!(self.prev_tree.get(top), Some(crate::node::Node::Text { .. })) {
                 return None;
             }
-            crate::event::hit_test_under_words(&self.prev_tree, at).and_then(|id| self.bubble_to(id, pred))
+            // Only what the words were drawn over as part of the same
+            // group: a sibling added before them under their parent (a
+            // row's rect), or inside one. Words floating in an overlay
+            // never pass a press to whatever lies under the overlay.
+            let under = crate::event::hit_test_under_words(&self.prev_tree, at)?;
+            let parent = self.prev_tree.parent_of(top);
+            let siblings: Vec<NodeId> = match parent {
+                Some(p) => self.prev_tree.children_of(p).to_vec(),
+                None => self.prev_tree.roots().collect(),
+            };
+            let mine = siblings.iter().position(|&c| c == top)?;
+            let mut n = under;
+            loop {
+                if self.prev_tree.parent_of(n) == parent {
+                    break;
+                }
+                n = self.prev_tree.parent_of(n)?;
+            }
+            if !siblings[..mine].contains(&n) {
+                return None;
+            }
+            self.bubble_to(under, pred)
         })
     }
 
@@ -596,7 +617,7 @@ impl<V: View> App<V> {
                 // focus uses the nearest focusable ancestor.
                 self.pending_press = self.target(*at, |h| h.on_click.is_some() || h.on_double_click.is_some());
                 self.press_activation = crate::clipboard::current_activation();
-                self.dragging = hit.and_then(|id| self.bubble_to(id, |h| h.on_drag.is_some()));
+                self.dragging = self.target(*at, |h| h.on_drag.is_some());
                 if let Some(d) = self.dragging {
                     if let Some(cb) = self.interactions.get(d).and_then(|h| h.on_drag.as_ref()) {
                         cb(crate::interaction::DragPhase::Start, self.drag_point(d, *at));
@@ -896,19 +917,26 @@ mod tests {
             }
             ctx.tree.insert(None, Node::Text { rect: Rect::new(10.0, 10.0, 120.0, 20.0), content: "notes.txt".into(), style: crate::TextStyle { family: "sans".into(), size: 13.0, weight: crate::theme::Weight::Regular, color: Color::rgba(0.0, 0.0, 0.0, 1.0) } });
             ctx.tree.insert(None, Node::Rect { rect: Rect::new(0.0, 50.0, 200.0, 40.0), fill: Color::rgba(1.0, 1.0, 1.0, 1.0), radius: 0.0 });
+            // A hint floating in a see-through overlay over the first row.
+            let overlay = ctx.tree.insert(None, Node::vstack(Rect::new(150.0, 10.0, 40.0, 20.0), 0.0));
+            ctx.tree.insert(Some(overlay), Node::Text { rect: Rect::new(150.0, 10.0, 40.0, 20.0), content: "hint".into(), style: crate::TextStyle { family: "sans".into(), size: 13.0, weight: crate::theme::Weight::Regular, color: Color::rgba(0.0, 0.0, 0.0, 1.0) } });
+            let seen = self.0.clone();
+            let dragged = ctx.tree.insert(None, Node::Rect { rect: Rect::new(0.0, 100.0, 200.0, 40.0), fill: Color::rgba(0.0, 0.0, 0.0, 0.0), radius: 0.0 });
+            ctx.on_drag(dragged, move |phase, _| if phase == crate::interaction::DragPhase::Start { seen.lock().unwrap().push("drag") });
+            ctx.tree.insert(None, Node::Text { rect: Rect::new(10.0, 110.0, 120.0, 20.0), content: "drag me".into(), style: crate::TextStyle { family: "sans".into(), size: 13.0, weight: crate::theme::Weight::Regular, color: Color::rgba(0.0, 0.0, 0.0, 1.0) } });
         }
     }
 
     #[test]
-    fn a_press_on_words_reaches_the_row_beneath_but_not_through_a_panel() {
+    fn a_press_on_words_reaches_their_row_but_not_through_a_panel_or_overlay() {
         let seen: std::sync::Arc<std::sync::Mutex<Vec<&'static str>>> = Default::default();
         let mut app = App::new(WordsOverRow(seen.clone()));
         app.tick();
-        for at in [crate::geom::Point::new(20.0, 20.0), crate::geom::Point::new(20.0, 70.0)] {
+        for at in [crate::geom::Point::new(20.0, 20.0), crate::geom::Point::new(20.0, 70.0), crate::geom::Point::new(160.0, 20.0), crate::geom::Point::new(20.0, 120.0)] {
             app.handle_event(Event::PointerDown { at });
             app.handle_event(Event::PointerUp { at });
         }
-        assert_eq!(*seen.lock().unwrap(), ["row"], "the label passes the press on; the panel keeps it");
+        assert_eq!(*seen.lock().unwrap(), ["row", "drag"], "the label passes the press (and a drag) on; the panel and the overlay's hint keep it");
     }
 
     /// Two focusable rects side by side — the Tab-cycling shape.

@@ -96,14 +96,18 @@ walks the dirty subtree, emits the wire deltas, and sends a single
 **Where a press goes (2026-12-22).** A press goes to the topmost node
 under the pointer that takes it, or the nearest ancestor that does. If
 neither does and the topmost node is words (`Node::Text`), Pergola looks
-again with words see-through (`event::hit_test_under_words`). So a list
-row drawn as a rect with its label added after it, as a sibling, still
-takes a press on the label. Any other node without a handler, such as an
-opaque panel or a sheet's backdrop, still keeps the press. This applies
-to press, release, double click and hover. Before this, a press on a
+again with words see-through (`event::hit_test_under_words`), and takes
+what it finds only if that lies in a sibling drawn before the words
+under the same parent (review PG-L1). So a list row drawn as a rect with
+its label added after it, as a sibling, still takes a press on the
+label, but words floating in an overlay (a hint, a tooltip, a banner in
+a see-through stack) never pass a press to what lies under the overlay.
+Any other node without a handler, such as an opaque panel or a sheet's
+backdrop, still keeps the press. This applies to press, release, double
+click, hover and the start of a drag (PG-L2). Before this, a press on a
 row's words was lost in every app that drew rows that way (Archive's
 review found it). Test:
-`a_press_on_words_reaches_the_row_beneath_but_not_through_a_panel`.
+`a_press_on_words_reaches_their_row_but_not_through_a_panel_or_overlay`.
 
 ---
 
