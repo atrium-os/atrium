@@ -59,7 +59,8 @@ pub enum Action {
 /// What the binary does: ring through Praeco, say a missed alarm.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
-    RingAlarm { id: u32, label: String, due: DateTime<Utc> },
+    /// `snooze`: the alarm's snooze length in minutes, for Praeco's card.
+    RingAlarm { id: u32, label: String, due: DateTime<Utc>, snooze: u8 },
     RingTimer { id: u32, name: String },
     Missed { id: u32, label: String, due: DateTime<Utc> },
 }
@@ -472,8 +473,9 @@ impl Run {
             if let Some(fired) = fired {
                 for f in fired {
                     let label = |id| self.book.alarms.iter().find(|a| a.id == id).map(|a| a.label.clone()).unwrap_or_default();
+                    let snooze = |id| self.book.alarms.iter().find(|a| a.id == id).map_or(10, |a| a.snooze);
                     out.push(match f {
-                        Fired::Ring { id, due } => Effect::RingAlarm { id, label: label(id), due },
+                        Fired::Ring { id, due } => Effect::RingAlarm { id, label: label(id), due, snooze: snooze(id) },
                         Fired::Missed { id, due } => Effect::Missed { id, label: label(id), due },
                     });
                 }

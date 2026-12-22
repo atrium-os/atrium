@@ -151,6 +151,8 @@ pub fn apply_all(
         // Forum's shelf grants a press on a toast's action (tabula.md §5.5);
         // frescod lets only Forum's uid grant.
         apply_socket("fresco-activation.sock", jc, opts);
+        // And draws the alarm cards and answers them (clock.md §5).
+        apply_client_socket("praeco-alarm", jc, opts);
     }
     if caps.audio_device == Some(true) {
         apply_audio_device(jc, opts);
@@ -513,6 +515,11 @@ mod tests {
         apply_all(&caps, &mut j, &opts()).unwrap();
         let m = j.mounts.iter().find(|m| m.src == dir).expect("the alarm socket");
         assert_eq!(m.opts, ["ro"]);
+        // The shelf draws the cards.
+        let shelf = Capabilities { notification_shelf: Some(true), ..Capabilities::default() };
+        let mut j = jc();
+        apply_all(&shelf, &mut j, &opts()).unwrap();
+        assert!(j.mounts.iter().any(|m| m.src == dir && m.opts == ["ro"]), "the shelf reaches the alarm socket");
     }
 
     #[test]

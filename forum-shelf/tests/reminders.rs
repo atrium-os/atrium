@@ -542,6 +542,7 @@ fn mail_reply_action_button_hit_region() {
         dismissed: Mutable::with_dirty(None, dirty.clone()),
         acted: acted.clone(),
         snoozed: Mutable::with_dirty(None, dirty.clone()),
+        alarm_pressed: Mutable::with_dirty(None, dirty.clone()),
     };
     let mut app = App::new_with_flag(view, dirty);
     app.tick();
@@ -571,4 +572,42 @@ fn mail_reply_action_button_hit_region() {
         ys.iter().copied().min().unwrap(),
         ys.iter().copied().max().unwrap(),
     );
+}
+
+#[cfg(any(target_os = "freebsd", target_os = "linux"))]
+#[test]
+fn alarm_card_stop_and_snooze_are_pressable() {
+    use forum_shelf::{AlarmCard, AlarmPress, ShelfView};
+    use pergola::geom::Point;
+    use pergola::reactive::Mutable;
+    use pergola::{App, Event};
+    let mut s = Shelf::new("mina");
+    s.set_seat_state(SeatState::ActiveUnlocked);
+    s.set_alarms(vec![AlarmCard { token: 9, owner: "mina".into(), app: "org.atrium.clock".into(), label: "Gym".into(), due_ms: 0, sounding: true, can_snooze: true, persona: None }]);
+    let dirty = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let pressed: Mutable<Option<AlarmPress>> = Mutable::with_dirty(None, dirty.clone());
+    let view = ShelfView {
+        w: Mutable::new(fresco_protocol::NOTIFICATION_BAND_W as f32),
+        shelf: Mutable::new(s),
+        dismissed: Mutable::with_dirty(None, dirty.clone()),
+        acted: Mutable::with_dirty(None, dirty.clone()),
+        snoozed: Mutable::with_dirty(None, dirty.clone()),
+        alarm_pressed: pressed.clone(),
+    };
+    let mut app = App::new_with_flag(view, dirty);
+    app.tick();
+    let (mut stop, mut snooze) = (false, false);
+    for y in (8..=220).step_by(3) {
+        for x in (10..=(fresco_protocol::NOTIFICATION_BAND_W as i32 - 10)).step_by(3) {
+            let pt = Point::new(x as f32, y as f32);
+            app.handle_event(Event::PointerDown { at: pt });
+            app.handle_event(Event::PointerUp { at: pt });
+            if let Some(p) = pressed.get_cloned() {
+                pressed.set(None);
+                assert_eq!(p.token, 9);
+                if p.snooze { snooze = true } else { stop = true }
+            }
+        }
+    }
+    assert!(stop && snooze, "the card has Stop and Snooze (stop {stop}, snooze {snooze})");
 }

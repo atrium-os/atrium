@@ -110,6 +110,17 @@ fn main() -> ExitCode {
             shared_sweep.run_expiry_sweeper();
         });
     }
+    // The alarm socket (clock.md §5): only jails holding `alarms` see it.
+    {
+        let path = std::env::var("PRAECO_ALARM_SOCKET").unwrap_or_else(|_| praeco::alarm_desk::SOCKET.into());
+        if let Some(dir) = std::path::Path::new(&path).parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        match bind_praeco_listener_with(std::path::Path::new(&path), |p| atrium_listen::listener(p)) {
+            Ok((alarm_listener, _)) => serve_alarms(alarm_listener, registry.clone(), reminders.clone(), shared.subscribers(), act.clone()),
+            Err(e) => eprintln!("praecod: bind {path}: {e}; no alarms"),
+        }
+    }
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         let Ok((uid, _)) = portcullis_peer::uid_gid(stream.as_raw_fd()) else { continue };
@@ -123,6 +134,78 @@ fn main() -> ExitCode {
     }
     ExitCode::SUCCESS
 }
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// Seat states that ring: the person is at this seat, locked or not
+/// (locked, the lock surface draws the card).
+fn rings(state: praeco::seat::SeatState) -> bool {
+    matches!(state, praeco::seat::SeatState::ActiveUnlocked | praeco::seat::SeatState::ActiveLocked)
+}
+
+fn serve_alarms(
+    listener: std::os::unix::net::UnixListener,
+    registry: String,
+    reminders: std::sync::Arc<praeco::reminders::Mailbox>,
+    shelves: Vec<u32>,
+    activation: String,
+) {
+    let desk = std::sync::Arc::new(praeco::alarm_desk::Desk::default());
+    let shelves: std::sync::Arc<[u32]> = shelves.into();
+    {
+        let (desk, reminders) = (desk.clone(), reminders.clone());
+        std::thread::spawn(move || loop {
+            std::thread::sleep(praeco::alarm_desk::TICK);
+            desk.tick(now_ms(), &|owner| rings(reminders.seat_state(owner)));
+        });
+    }
+    // At most this many alarm connections at once (each an alarm or a shelf).
+    let open = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let gate = std::sync::Arc::new(std::sync::Mutex::new(tabula::gate::Frescod::new(&activation)));
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { continue };
+            let Ok((uid, _)) = portcullis_peer::uid_gid(stream.as_raw_fd()) else { continue };
+            if open.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= ALARM_CONNECTIONS {
+                open.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                continue;
+            }
+            let (desk, reminders, registry, shelves, open, gate) = (desk.clone(), reminders.clone(), registry.clone(), shelves.clone(), open.clone(), gate.clone());
+            std::thread::spawn(move || {
+                let poster = |uid: u32| {
+                    let reg = portcullis_peer::AppRegistry::load(&registry).ok()?;
+                    let (owner, app) = reg.resolve(uid)?;
+                    if owner == praeco::proto::SYSTEM_USER {
+                        return None;
+                    }
+                    let persona = reg.persona(uid).flatten().unwrap_or("").to_string();
+                    Some(praeco::alarms::Poster { owner: owner.to_string(), app: app.to_string(), persona })
+                };
+                let on_seat = |owner: &str| rings(reminders.seat_state(owner));
+                let pressed = |token: [u8; 16], by: u32| {
+                    use fresco_protocol::activation::{purpose, Consume, ConsumeResult};
+                    use tabula::gate::Gate;
+                    let mut g = gate.lock().unwrap_or_else(|e| e.into_inner());
+                    matches!(g.consume(Consume { token, presenter_uid: by, purpose: purpose::ACTION }), ConsumeResult::Ok { .. })
+                };
+                let ctx = praeco::alarm_desk::Ctx { desk: &desk, shelves: &shelves, poster: &poster, on_seat: &on_seat, now: &now_ms, pressed: &pressed };
+                if let Ok(conn) = aqueduct::Connection::wrap(stream) {
+                    let _ = praeco::alarm_desk::serve(conn, uid, &ctx);
+                }
+                open.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            });
+        }
+    });
+}
+
+/// Open alarm connections at most: PENDING + SNOOZED per poster bounds
+/// the alarms; this bounds the threads.
+const ALARM_CONNECTIONS: usize = 256;
 
 #[cfg(test)]
 mod tests {

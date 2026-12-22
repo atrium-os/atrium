@@ -300,6 +300,7 @@ dependencies = [
  "forum-dock",
  "fresco-client",
  "fresco-protocol",
+ "libc",
  "pergola",
  "portcullis-peer",
  "postcard",

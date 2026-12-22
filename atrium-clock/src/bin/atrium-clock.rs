@@ -72,18 +72,60 @@ impl Bar {
     }
 }
 
-/// Posts what is due. Until Praeco's alarm post (clock.md §5, K3) an alarm
-/// is an urgent notice.
+/// Timer ids on Praeco's alarm socket, apart from alarm ids.
+const TIMER_IDS: u32 = 0x8000_0000;
+
+/// Where Praeco takes alarms: the jail's mount, present only with `alarms`.
+fn alarm_socket() -> PathBuf {
+    std::env::var_os("PRAECO_ALARM_SOCKET").filter(|p| !p.is_empty()).map(PathBuf::from).unwrap_or_else(|| praeco::alarm_desk::SOCKET.into())
+}
+
+/// An ordinary notice, for what Praeco's alarm card can't show.
+fn notice(urgency: u8, title: &str, body: &str) {
+    if let Err(e) = praeco::client::post(&praeco::client::socket(), urgency, title, body.trim()) {
+        eprintln!("atrium-clock: praecod: {e}");
+    }
+}
+
+/// Posts what is due (clock.md §5). An alarm or timer goes to Praeco's
+/// alarm card, which owns Stop and Snooze; Clock only hears how it ended
+/// and says so when it was missed. Without the `alarms` capability it is
+/// an urgent notice; a refusal is a missed alarm, said, never silent.
 fn post(effects: Vec<Effect>, tz: chrono_tz::Tz) {
-    let sock = praeco::client::socket();
+    let at = move |due: chrono::DateTime<Utc>, f: &str| due.with_timezone(&tz).format(f).to_string();
     for e in effects {
-        let (urgency, title, body) = match e {
-            Effect::RingAlarm { label, due, .. } => (praeco::proto::urgency::HIGH, "Alarm".to_string(), format!("{} {label}", due.with_timezone(&tz).format("%H:%M"))),
-            Effect::RingTimer { name, .. } => (praeco::proto::urgency::HIGH, "Timer done".to_string(), name),
-            Effect::Missed { label, due, .. } => (praeco::proto::urgency::LOW, "Missed alarm".to_string(), format!("{} {label}", due.with_timezone(&tz).format("%a %H:%M"))),
+        let (id, label, due, snooze_min, title) = match e {
+            Effect::RingAlarm { id, label, due, snooze } => (id, label, due, snooze, "Alarm"),
+            Effect::RingTimer { id, name } => (id | TIMER_IDS, name, Utc::now(), 1, "Timer done"),
+            Effect::Missed { label, due, .. } => {
+                notice(praeco::proto::urgency::LOW, "Missed alarm", &format!("{} {label}", at(due, "%a %H:%M")));
+                continue;
+            }
         };
-        if let Err(e) = praeco::client::post(&sock, urgency, &title, body.trim()) {
-            eprintln!("atrium-clock: praecod: {e}");
+        let Ok(due_ms) = u64::try_from(due.timestamp_millis()) else { continue };
+        let ask = praeco::alarms::AlarmPost { id, due_ms, label: label.clone(), snooze_secs: u32::from(snooze_min.max(1)) * 60 };
+        let missed = move || notice(praeco::proto::urgency::LOW, &format!("Missed: {}", title.to_lowercase()), &format!("{} {label}", at(due, "%a %H:%M")));
+        match praeco::client::post_alarm(&alarm_socket(), &ask) {
+            Ok(mut ringing) => {
+                // How it ends: Stop says nothing; Snooze is Praeco's to
+                // bring back; Missed (or Praeco gone) is said.
+                std::thread::spawn(move || loop {
+                    match ringing.answer(Duration::from_secs(60)) {
+                        Ok(None) => continue,
+                        Ok(Some(a)) => match a.answer {
+                            praeco::alarms::Answer::Snooze { .. } => continue,
+                            praeco::alarms::Answer::Stop => return,
+                            praeco::alarms::Answer::Missed => return missed(),
+                        },
+                        Err(_) => return missed(),
+                    }
+                });
+            }
+            Err(praeco::client::AlarmRefused::NoSocket) => notice(praeco::proto::urgency::HIGH, title, &format!("{} {}", at(due, "%H:%M"), ask.label)),
+            Err(praeco::client::AlarmRefused::Status(st)) => {
+                eprintln!("atrium-clock: Praeco refused alarm {id} (status {st})");
+                missed();
+            }
         }
     }
 }

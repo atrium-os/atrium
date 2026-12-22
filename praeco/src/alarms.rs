@@ -10,7 +10,8 @@
 //!   per (poster, id, due)" only stops a repeat of the same post, since
 //!   the poster picks both;
 //! - Praeco owns the snooze: Snooze puts the same alarm back at now + its
-//!   length, at most [`SNOOZES`] times, without a new post;
+//!   length, at most [`SNOOZES`] times, without a new post; snoozed alarms
+//!   don't count as pending (at most [`SNOOZED`] apart);
 //! - one sounds at a time, and posters take turns: when another poster's
 //!   alarm is waiting, the one sounding gives way after [`TURN`] and stays
 //!   as a silent card. Every card can be answered;
@@ -28,8 +29,11 @@ use serde::{Deserialize, Serialize};
 pub const NEAR: u64 = 5 * 60_000;
 /// How long one poster's alarm sounds while another poster's waits.
 pub const TURN: u64 = 60_000;
-/// Snoozes of one alarm.
+/// Snoozes of one alarm; after that its card has no Snooze (Snooze never
+/// becomes Stop: a half-asleep press must not silence it).
 pub const SNOOZES: u8 = 12;
+/// Snoozed alarms a poster may hold, counted apart from [`PENDING`].
+pub const SNOOZED: usize = 16;
 pub const PER_HOUR: usize = 6;
 pub const PENDING: usize = 4;
 /// How long an alarm sounds before it stops by itself.
@@ -115,6 +119,10 @@ impl Pending {
     pub fn shown(&self, now: u64) -> bool {
         self.due_ms <= now
     }
+
+    pub fn can_snooze(&self) -> bool {
+        self.snoozes < SNOOZES
+    }
 }
 
 /// Text from the app: controls and bidi out, at most [`MAX_LABEL`].
@@ -151,7 +159,7 @@ impl Alarms {
         if times.len() >= PER_HOUR {
             return Err(Refused::TooOften);
         }
-        if self.queue.iter().filter(|p| p.poster == *poster).count() >= PENDING {
+        if self.queue.iter().filter(|p| p.poster == *poster && p.snoozes == 0).count() >= PENDING {
             return Err(Refused::Full);
         }
         times.push_back(now);
@@ -171,11 +179,11 @@ impl Alarms {
     /// one sounding keeps its turn unless another poster's alarm is
     /// waiting and it has had [`TURN`]; then the longest-waiting of another
     /// poster sounds and it goes silent (still a card).
-    pub fn step(&mut self, now: u64) -> Vec<(Poster, AlarmAnswer)> {
+    pub fn step(&mut self, now: u64) -> Vec<(u64, Poster, AlarmAnswer)> {
         let mut missed = Vec::new();
         self.queue.retain(|p| match p.first_sounded {
             Some(f) if now.saturating_sub(f) >= RING_FOR => {
-                missed.push((p.poster.clone(), AlarmAnswer { id: p.id, due_ms: p.due_ms, answer: Answer::Missed }));
+                missed.push((p.token, p.poster.clone(), AlarmAnswer { id: p.id, due_ms: p.due_ms, answer: Answer::Missed }));
                 false
             }
             _ => true,
@@ -222,13 +230,20 @@ impl Alarms {
     }
 
     /// The person pressed Stop or Snooze on the card of alarm `token`.
-    /// Stop ends it; Snooze puts it back at now + its length (Stop after
-    /// [`SNOOZES`]). The answer goes to its poster.
+    /// Stop ends it; Snooze puts it back at now + its length. A Snooze it
+    /// can't take (snoozed [`SNOOZES`] times, or its poster holds
+    /// [`SNOOZED`]) does nothing and it keeps ringing. The answer goes to
+    /// its poster.
     pub fn act(&mut self, token: u64, snooze: bool, now: u64) -> Option<(Poster, AlarmAnswer)> {
         let i = self.queue.iter().position(|p| p.token == token && p.shown(now))?;
+        let poster = self.queue[i].poster.clone();
+        let held = self.queue.iter().filter(|q| q.poster == poster && q.snoozes > 0 && q.token != token).count();
         let p = &mut self.queue[i];
         let ans = AlarmAnswer { id: p.id, due_ms: p.due_ms, answer: Answer::Stop };
-        if snooze && p.snoozes < SNOOZES {
+        if snooze && (!p.can_snooze() || held >= SNOOZED) {
+            return None;
+        }
+        if snooze {
             p.snoozes += 1;
             p.due_ms = now.saturating_add(u64::from(p.snooze_secs) * 1000);
             p.sounding_since = None;
@@ -242,13 +257,40 @@ impl Alarms {
     /// The seat changed hands or locked out: a poster not on the active
     /// seat has its alarms taken back as missed (it posts the missed
     /// alarm itself when its seat is active again).
-    pub fn drop_where(&mut self, keep: impl Fn(&Poster) -> bool) -> Vec<(Poster, AlarmAnswer)> {
+    pub fn drop_where(&mut self, keep: impl Fn(&Poster) -> bool) -> Vec<(u64, Poster, AlarmAnswer)> {
         let (kept, gone): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut self.queue).into_iter().partition(|p| keep(&p.poster));
         self.queue = kept;
-        gone.into_iter().map(|p| (p.poster, AlarmAnswer { id: p.id, due_ms: p.due_ms, answer: Answer::Missed })).collect()
+        gone.into_iter().map(|p| (p.token, p.poster, AlarmAnswer { id: p.id, due_ms: p.due_ms, answer: Answer::Missed })).collect()
     }
 
     pub fn waiting(&self) -> usize {
         self.queue.len()
     }
+}
+
+/// One card as the shelf draws it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Card {
+    pub token: u64,
+    /// Whose it is: the shelf shows only its own person's cards.
+    pub owner: String,
+    pub app: String,
+    pub label: String,
+    pub due_ms: u64,
+    /// This one sounds; the others are silent.
+    pub sounding: bool,
+    /// Whether the card shows Snooze.
+    pub can_snooze: bool,
+    /// The poster's persona (None: Personal), for a persona's shelf.
+    pub persona: Option<String>,
+}
+
+/// Shelf -> Praeco: Stop or Snooze on a card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Act {
+    pub token: u64,
+    pub snooze: bool,
+    /// frescod's grant of the click, for the shelf's own uid
+    /// (`purpose::ACTION`): the shelf can't answer an alarm unpressed.
+    pub press: [u8; 16],
 }

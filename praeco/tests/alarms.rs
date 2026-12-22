@@ -57,14 +57,16 @@ fn praeco_owns_the_snooze_and_it_costs_no_post() {
         assert!(a.sounding().is_none() && a.cards(now + 1).count() == 0, "quiet until the snooze ends");
         now += 600_000;
     }
-    // Twelve snoozes took no fresh post; the snoozed alarm is one of the
-    // four pending.
-    for i in 2..=PENDING as u32 {
+    // Twelve snoozes took no fresh post, and a snoozed alarm isn't one
+    // of the four pending.
+    for i in 2..=PENDING as u32 + 1 {
         a.admit(&me(), &post(i, now), now).unwrap();
     }
     a.step(now);
-    let (_, ans) = a.act(tok, true, now).unwrap();
-    assert_eq!(ans.answer, Answer::Stop, "past the snoozes, Snooze stops it");
+    assert!(!a.cards(now).find(|p| p.token == tok).unwrap().can_snooze());
+    assert!(a.act(tok, true, now).is_none(), "past the snoozes, Snooze does nothing");
+    assert!(a.cards(now).any(|p| p.token == tok), "and it keeps ringing until Stop");
+    assert_eq!(a.act(tok, false, now).unwrap().1.answer, Answer::Stop);
 }
 
 #[test]
@@ -93,7 +95,7 @@ fn unanswered_alarms_end_as_missed() {
     a.admit(&me(), &post(1, T), T).unwrap();
     a.step(T);
     let missed = a.step(T + RING_FOR);
-    assert_eq!(missed, vec![(me(), AlarmAnswer { id: 1, due_ms: T, answer: Answer::Missed })]);
+    assert_eq!(missed, vec![(1, me(), AlarmAnswer { id: 1, due_ms: T, answer: Answer::Missed })]);
     assert_eq!(a.waiting(), 0);
 }
 
@@ -104,7 +106,7 @@ fn another_seat_takes_its_alarms_back_as_missed() {
     let theirs = Poster { owner: "ravi".into(), ..me() };
     a.admit(&theirs, &post(1, T), T).unwrap();
     let gone = a.drop_where(|p| p.owner == "ravi");
-    assert_eq!(gone, vec![(me(), AlarmAnswer { id: 1, due_ms: T, answer: Answer::Missed })]);
+    assert_eq!(gone, vec![(1, me(), AlarmAnswer { id: 1, due_ms: T, answer: Answer::Missed })]);
     a.step(T);
     assert_eq!(a.sounding().unwrap().poster, theirs);
 }

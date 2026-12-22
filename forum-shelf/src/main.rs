@@ -12,7 +12,7 @@ mod desktop {
     use std::time::{Duration, Instant};
 
     use aqueduct::{flag, Connection};
-    use forum_shelf::{LocalClock, Pressed, Shelf, ShelfView};
+    use forum_shelf::{AlarmCard, AlarmPress, LocalClock, Pressed, Shelf, ShelfView};
     use fresco_protocol::{WindowHints, WmRole};
     use pergola::reactive::Mutable;
     use pergola::{App, SizeSpec, StepResult, Window, WindowDesc};
@@ -20,6 +20,7 @@ mod desktop {
 
     enum ShelfInput {
         Event(Event),
+        Alarms(Vec<AlarmCard>),
         Reminder(Notification),
         Disconnected,
     }
@@ -63,6 +64,73 @@ mod desktop {
                 return;
             }
             std::thread::sleep(Duration::from_secs(2));
+        }
+    }
+
+    /// Praeco's alarm cards (clock.md §5): listen on the alarm socket and
+    /// forward each set; with no socket or on a drop, no cards, then retry.
+    fn listen_alarms(path: String, tx: mpsc::Sender<ShelfInput>, waker: Option<pergola::window::Waker>) {
+        let send = |cards: Vec<AlarmCard>| -> bool {
+            let ok = tx.send(ShelfInput::Alarms(cards)).is_ok();
+            if let Some(w) = waker.as_ref().filter(|_| ok) {
+                w.wake();
+            }
+            ok
+        };
+        loop {
+            if let Ok(mut c) = Connection::connect(&path) {
+                if c.send_message(proto::CLASS, op::ALARM_LISTEN, flag::RESPONSE_EXPECTED, &[]).is_ok() {
+                    while let Ok(m) = c.recv_message() {
+                        if m.flags & flag::IS_RESPONSE != 0 {
+                            if m.payload.first() != Some(&status::OK) {
+                                eprintln!("forum-shelf: praecod refused the alarm cards");
+                                break;
+                            }
+                            continue;
+                        }
+                        if m.op == op::ALARM_CARDS {
+                            let Ok(cards) = postcard::from_bytes::<Vec<AlarmCard>>(&m.payload) else { break };
+                            if !send(cards) {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            if !send(Vec::new()) {
+                return;
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    }
+
+    /// Stop or Snooze on an alarm card: frescod grants the click to this
+    /// shelf's own uid, and Praeco spends it with the answer.
+    fn answer_alarm(path: &str, activation: &str, p: AlarmPress) {
+        use fresco_protocol::activation::{purpose, Grant, GrantResult};
+        let Some(press) = p.press else {
+            eprintln!("forum-shelf: alarm {}: no press with the click", p.token);
+            return;
+        };
+        // SAFETY: getuid has no preconditions and cannot fail.
+        let me = unsafe { libc::getuid() };
+        let token = match tabula::gate::Frescod::new(activation).grant(Grant { token: press, for_uid: me, purpose: purpose::ACTION }) {
+            GrantResult::Ok { token } => token,
+            GrantResult::Refused { reason } => {
+                eprintln!("forum-shelf: alarm {}: frescod granted no press ({reason})", p.token);
+                return;
+            }
+        };
+        let act = praeco::alarms::Act { token: p.token, snooze: p.snooze, press: token };
+        let sent = Connection::connect(path).and_then(|mut c| {
+            let body = postcard::to_stdvec(&act).map_err(std::io::Error::other)?;
+            c.send_message(proto::CLASS, op::ALARM_ACT, flag::RESPONSE_EXPECTED, &body)?;
+            c.recv_message()
+        });
+        match sent.as_ref().map(|m| m.payload.first().copied()) {
+            Ok(Some(status::OK)) => {}
+            Ok(st) => eprintln!("forum-shelf: praecod refused alarm {} ({st:?})", p.token),
+            Err(e) => eprintln!("forum-shelf: alarm {}: {e}", p.token),
         }
     }
 
@@ -183,6 +251,11 @@ mod desktop {
         let listen_tx = tx.clone();
         let listen_waker = waker.clone();
         std::thread::spawn(move || listen(listen_path, listen_tx, listen_waker));
+        let alarm_path = std::env::var("SHELF_ALARM_SOCKET").unwrap_or_else(|_| praeco::alarm_desk::SOCKET.into());
+        {
+            let (p, t, w) = (alarm_path.clone(), tx.clone(), waker.clone());
+            std::thread::spawn(move || listen_alarms(p, t, w));
+        }
         let watch_waker = waker.clone();
         std::thread::spawn(move || watch_reminders(path, tx, watch_waker));
         #[cfg(target_os = "freebsd")]
@@ -219,7 +292,9 @@ mod desktop {
         let width = Mutable::with_dirty(window.width, dirty.clone());
         let acted = Mutable::with_dirty(None, dirty.clone());
         let snoozed = Mutable::with_dirty(None, dirty.clone());
+        let alarm_pressed = Mutable::with_dirty(None, dirty.clone());
         let view = ShelfView {
+            alarm_pressed: alarm_pressed.clone(),
             w: width.clone(),
             shelf: shelf.clone(),
             dismissed: dismissed.clone(),
@@ -266,6 +341,7 @@ mod desktop {
             changed |= s.refresh_quiet(quiet_path.as_deref(), LocalClock::now_local());
             while let Ok(input) = rx.try_recv() {
                 match input {
+                    ShelfInput::Alarms(cards) => changed |= s.set_alarms(cards),
                     ShelfInput::Event(Event::Posted(n)) => {
                         s.posted(n, now());
                         changed = true;
@@ -325,6 +401,14 @@ mod desktop {
                         s.dismiss(t.n.id, now());
                         changed = true;
                     }
+                }
+            }
+            if let Some(p) = alarm_pressed.get_cloned() {
+                alarm_pressed.set(None);
+                // Only a card drawn now, on an unlocked seat.
+                if s.may_answer(&p) {
+                    let (path, act_sock) = (alarm_path.clone(), activation.clone());
+                    std::thread::spawn(move || answer_alarm(&path, &act_sock, p));
                 }
             }
             if let Some(req) = snoozed.get_cloned() {

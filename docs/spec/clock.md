@@ -277,7 +277,35 @@ and M2 fail their tests.
   app whose manifest asks to run in the background, from the person's
   policy for this persona and the installed manifest's hash; a policy
   that can't be read grants nothing.
-- Next: the wire (`POST_ALARM`, the answer stream), the alarm socket that
-  portcullisd mounts only for `alarms = true`, the shelf's card and
-  sound, the lock surface's alarm, `ATRIUM_RESIDENT`.
-
+- K3 recheck Lows (taken in): past 12 snoozes the card has no Snooze and
+  a Snooze press does nothing (the alarm keeps ringing until Stop); a
+  poster's snoozed alarms don't count toward the 4 pending, and are
+  capped apart at 16.
+- The wire (built, `praeco/src/alarm_desk.rs`): praecod listens on
+  `/atrium/sockets/praeco-alarm/praeco-alarm.sock` (`PRAECO_ALARM_SOCKET`).
+  The poster is the launch registry's answer for the peer's uid, never
+  what it sends; `POST_ALARM` is bounded (`POST_MAX`) before it is
+  decoded; an owner not on the seat (locked counts as on) is refused.
+  On OK the reply carries a token and from then the connection carries
+  only that alarm's `ALARM_ANSWER`s (Snooze, then Stop or Missed); no
+  other connection, even the same app's, hears them. A ticker brings
+  the queue to the time and the seat each second; at most 256 alarm
+  connections at once. The shelf (a subscriber uid) sends `ALARM_LISTEN`
+  for a stream of `ALARM_CARDS` and `ALARM_ACT {token, snooze, press}`;
+  Praeco spends the press (frescod's `ACTION` grant to the shelf's own
+  uid) before it acts, else `NO_PRESS`. 5 tests in
+  `praeco/tests/alarm_wire.rs`; without the size check or the seat sweep
+  a test fails.
+- The shelf's card (built, `forum-shelf`): the shelf jail
+  (`notification-shelf`) reaches the alarm socket read-only; cards are
+  drawn above the toasts, larger, with the time, the label, Stop and
+  Snooze (Snooze only while the card offers it), only for the shelf's
+  person and persona and only on an unlocked seat. A click is granted
+  by frescod and sent off the drawing thread.
+- Clock (built): a due alarm or timer goes to `POST_ALARM` with its own
+  snooze length (timers: 1 min, ids apart); Clock never snoozes in its
+  own model, so nothing rings twice. Without the socket (no `alarms`)
+  it is an urgent ordinary notice; a refusal, a Missed answer, or
+  Praeco going away is a "Missed" notice, never silence.
+- Next: Praeco's sound through Lyra (rising, 10 min), the lock
+  surface's alarm, then K4 (`clock` command, bundle script).
