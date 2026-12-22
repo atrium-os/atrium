@@ -2022,9 +2022,83 @@ image uses them yet.
   twice as long as asked (the timer may have gone round unseen) or two
   measurements that differ give no rate.
 
+After the review of this part (2026-12-22, nothing above Low):
+
+- The lock has a third word, **who holds it** (the core's number and one
+  more, 0 for nobody; only the holder writes it). `take(core, wait)` by
+  the core that holds it is `Lost::Again` at once, with no wait and no
+  number used up; `give` also refuses a name that is not its core's.
+  `Stuck` says which core held the lock. A wait given up leaves the lock
+  dead, and that is meant: the way that stops the machine never takes it,
+  and the others give up in their turn.
+- `Counter` says what each use must promise where memory is ordered less
+  strictly than on x86: handing out numbers promises nothing else
+  (relaxed), the holder's writes carry what it wrote before (release), a
+  look sees it (acquire). The host test runs in release mode on 8
+  threads, on an x86 machine: that does not test those orderings, which
+  wait for a checker (loom) or an arm64 run. Open, Low: C-H4-3.
+- The numbers go round after 2^32 takes and are only compared for being
+  the same; tested from just below the top.
+- **Each look at the timer is bracketed** by two readings of the time
+  counter. `measure` first makes 32 looks and takes four times the
+  shortest as the longest a look may take; an edge is used only from a
+  look no longer than that, so a processor taken away between a reading
+  of one clock and the other spoils no measurement. Then up to three
+  windows, the mean of the first two that agree.
+
 16 planted faults: 15 found, one after a test was added (a small address
 in memory space taken as a port); two of them by a test that never ended
 and was killed, which is the way a lock that is never given back shows.
+After the review: 12 more, 9 found, the other 3 after tests were added
+(a look not bracketed at either end, which three windows had hidden, and
+a pair that differs taken).
+
+### 10p. As built (H4, part 2: shared state behind the lock, one core still, 2026-12-22)
+
+- **Which processor boots (H4-3, C-H3d-13).** `columen_kernel::boot` reads
+  the processor's own number (`features::controller_id`) and finds it in
+  the firmware's list; the place there is the core's number
+  (`Facts::core`). The stack the image goes on on, the tables loaded, the
+  core started and the processor marked as booting in the boot information
+  are that core's. A processor the firmware does not list stops the boot
+  (`Stopped::NotListed`). The identifier is read by CPUID here; the read
+  from the controller itself (MSR 0x802) comes with the controller in part
+  3, and the two are compared then.
+- **Pages for the image's state (H4-1).** `Platform::state()` says how
+  many pages the image wants for what all cores share and for each core;
+  the boot takes them before the kernel proper is given memory, says them
+  to the root task as the cores' (`Why::Cores`) and writes nothing there
+  (`Facts::shared`, `Facts::locals`). The image asks for 4 and 2.
+- **`columen_arch_x86_64::lock::Locked<T>`** holds the ticket lock and the
+  value; `lock(core, wait)` gives a `Guard` that derefs to the value and
+  gives the lock back when dropped. Three unsafe lines; tested with 8
+  threads on the host. `Direct::keep(at, pages, value)` moves a value into
+  such pages for good (three more).
+- **The image.** `Shared { booted, cell }` lies in the shared pages inside
+  a `Locked`; `Local { hw, number, facts, shared, patience, expected }`
+  lies in the core's own pages, and the word above the core's call stack
+  names it (C-H3c-6). Nothing of the boot stays on the loader's stack
+  (C-H3a-3) and there is no `&mut` to the kernel outside a guard
+  (C-H3c-7). An entry from a program takes the lock before it looks at
+  anything shared and drops it before the way out; the boot core takes it
+  to dispatch the first program. The serial line is written by a core that
+  has the lock, by the boot core while it is the only one, and by a core
+  that stops the machine (C-H3a-2: the last still without the word that
+  says who stops, which is part 4).
+- **The wait (H4-2).** `hal::lock::Patience`: 1 second, 10 where the
+  processor says it runs under a hypervisor (`features::hypervisor`), by
+  the time counter where its rate is known and else by a count of looks
+  (2^27 for a second). The boot says which. A wait given up, or a core
+  that comes for the lock while it has it, stops the machine with a line
+  that names the numbers and the holding core.
+
+Not yet: serving on taking the lock is still inside the kernel's `run`
+(one core runs, so there is nothing to serve for itself); a smoke image
+that shows the lock's stop line needs a second core and comes with part 4.
+
+Checked: 11 planted faults, all found (the first core taken for the one
+that boots, in five places; the pages not said or too few; the wait's two
+bounds; a guard that does not give). Emulator boot: 71 checks.
 
 ## 11. How it is checked
 

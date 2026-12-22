@@ -45,6 +45,12 @@ pub struct Room {
     /// [`SPARE_PAGES`] pages for a test image's own use, if it
     /// asked for them.
     pub spare: Option<u64>,
+    /// The pages for what all cores share, if the image asked for
+    /// any, else 0.
+    pub shared: u64,
+    /// The pages for each core's own state, if the image asked for
+    /// any, else 0.
+    pub locals: u64,
 }
 
 /// Write the state a thread's floating-point and vector registers
@@ -109,11 +115,19 @@ impl<W: Words> paging::Pages for Building<'_, W> {
 
 /// Map every core's stacks, write every core's segment table and
 /// task state segment and the one interrupt table, and map that
-/// read-only. Nothing is loaded here.
+/// read-only. Nothing is loaded here. `cores` is how many there are
+/// and which of them boots: what is said of the boot core in [`Own`]
+/// is that one's.
 ///
 /// `None` when a page could not be reached or the tables' pages did
 /// not suffice: the caller stops.
-pub fn make<P: Platform>(p: &P, mapped: &Free, root: u64, cores: u64, room: Room) -> Option<Own> {
+pub fn make<P: Platform>(
+    p: &P,
+    mapped: &Free,
+    root: u64,
+    (cores, boots): (u64, u64),
+    room: Room,
+) -> Option<Own> {
     use paging::Pages;
     let mut b = Building {
         words: p.words(),
@@ -166,7 +180,7 @@ pub fn make<P: Platform>(p: &P, mapped: &Free, root: u64, cores: u64, room: Room
                 b.store(at.checked_add(i.checked_mul(8)?)?, *word)?;
             }
         }
-        if core == 0 {
+        if core == boots {
             first = Some((stacks, DIRECT.checked_add(page)?));
         }
     }

@@ -110,6 +110,10 @@ struct Machine {
     /// What the processor says of its time counter (leaf 0x15), if
     /// it has that leaf.
     time_leaf: Option<[u32; 4]>,
+    /// The number this processor has at its interrupt controller.
+    apic: u32,
+    /// The pages the image asks for: shared, and for each core.
+    state: (u64, u64),
     /// Each time the processor was told of its tables: where the
     /// segment table and the interrupt table are, and how many
     /// stores had been made.
@@ -220,7 +224,7 @@ impl Platform for Machine {
             0x15 if self.time_leaf.is_some() => self.time_leaf.unwrap_or([0; 4]),
             1 => [
                 0,
-                0,
+                self.apic << 24,
                 1 << 21 | 1 << 24 | 1 << 26 | 1 << 28 | 1 << 30,
                 1 << 4 | 1 << 5 | 1 << 9 | 1 << 13 | 1 << 16,
             ],
@@ -275,6 +279,9 @@ impl Platform for Machine {
     }
     fn spare(&self) -> bool {
         self.spare
+    }
+    fn state(&self) -> (u64, u64) {
+        self.state
     }
     fn calls(&self) -> syscall::Entries {
         CALLS
@@ -505,6 +512,8 @@ fn machine_with_tables_at(map: &[Region], processors: u8, acpi: u64) -> Machine 
         supervisor: 0x1800,
         spare: false,
         time_leaf: None,
+        apic: 0,
+        state: (0, 0),
         ways_in: std::collections::BTreeMap::new(),
         way_in_stuck: None,
     }
@@ -3740,4 +3749,100 @@ mod first_cell {
         assert_eq!(frame.rbx, 0x1234_5678);
         assert_eq!(w.hw.broken(), None);
     }
+}
+
+/// The processor that boots is the third the firmware lists: the
+/// kernel goes on on that core's stack, with that core's tables,
+/// starts that core and no other, and tells the root task which it
+/// is. One the firmware does not list stops the boot.
+#[test]
+fn the_core_that_boots_is_found_in_the_firmwares_list() {
+    let map = usual_map();
+    let mut m = machine(&map, 4);
+    m.apic = 2;
+    let (booted, log) = run(&mut m);
+    let mut b = booted.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
+    assert!(log.contains("columen: this is processor 2 of the firmware's list, number 0x2"));
+    assert_eq!(b.facts.core, 2);
+    let l = Loader {
+        memory: m.memory.clone(),
+        next: 0,
+    };
+    let stacks = paging::Stacks::of(2).unwrap();
+    assert_eq!(
+        (b.facts.stack, b.facts.kept),
+        (stacks.call - 16, stacks.call - 8)
+    );
+    assert_eq!(
+        paging::walk(&l, ROOT_TABLE, stacks.call - paging::CALL_PAGES * 0x1000)
+            .unwrap()
+            .phys,
+        b.facts.stack_memory
+    );
+    // The tables it was told of are the third core's: the first
+    // core's page and two more.
+    let (segments, _, _) = m.loaded[0];
+    assert_eq!(b.facts.page, segments);
+    let mut other = machine(&map, 4);
+    let (first, _) = run(&mut other);
+    assert_eq!(segments, first.unwrap().facts.page + 2 * 0x1000);
+    let boots: Vec<bool> = b.told.processors[..4].iter().map(|p| p.boot).collect();
+    assert_eq!(boots, [false, false, true, false]);
+    // Started: starting it again is refused, and the others are
+    // still answered for.
+    assert!(b.kernel.start_core(2).is_err());
+    for core in [0, 1, 3] {
+        assert_eq!(b.kernel.serve_for_unstarted(core), Ok(false));
+    }
+    assert!(b.kernel.serve_for_unstarted(2).is_err());
+
+    let mut m = machine(&map, 4);
+    m.apic = 7;
+    let (booted, log) = run(&mut m);
+    assert_eq!(booted.err(), Some(Stopped::NotListed(7)), "{log}");
+    assert!(log.contains(
+        "STOP the processor that boots has the number 0x7, and the firmware does not list it"
+    ));
+}
+
+/// The pages the image asks for, for what all cores share and for
+/// each core: taken from free memory, said to the root task as the
+/// cores', out of the kernel proper's reach and nobody else's.
+#[test]
+fn the_images_state_has_pages_nobody_else_has() {
+    let map = usual_map();
+    let mut m = machine(&map, 4);
+    let (booted, _) = run(&mut m);
+    let plain = booted.unwrap();
+    assert_eq!((plain.facts.shared, plain.facts.locals), (0, 0));
+
+    let mut m = machine(&map, 4);
+    m.state = (3, 2);
+    let (booted, log) = run(&mut m);
+    let b = booted.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
+    let (shared, locals) = (b.facts.shared, b.facts.locals);
+    assert!(shared != 0 && locals != 0 && shared % 0x1000 == 0 && locals % 0x1000 == 0);
+    let taken = &b.told.taken[..b.told.taken_count];
+    let cores = columen_abi::boot::Why::Cores.raw();
+    for (base, pages) in [(shared, 3u64), (locals, 2 * 4)] {
+        assert!(
+            taken
+                .iter()
+                .any(|t| (t.base, t.bytes, t.why) == (base, pages * 0x1000, cores)),
+            "{base:x} in {taken:x?}"
+        );
+        let free = free_of(&map);
+        assert!(free.holds(base, pages * 0x1000));
+        for page in 0..pages {
+            let at = columen_core::Phys::new(base + page * 0x1000).unwrap();
+            assert!(columen_core::Mem::load(b.kernel.mem(), at).is_err());
+        }
+        // In no block the root task is given.
+        for block in &b.told.memory[..b.told.memory_count] {
+            let end = block.base + (1u64 << block.bits);
+            assert!(base + pages * 0x1000 <= block.base || end <= base);
+        }
+    }
+    assert!(shared + 3 * 0x1000 <= locals || locals + 8 * 0x1000 <= shared);
+    assert_eq!(b.facts.free, plain.facts.free);
 }

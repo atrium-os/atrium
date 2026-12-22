@@ -15,7 +15,7 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin columen-smoke 69
+gate_begin columen-smoke 71
 
 OVMF_DIR="${OVMF_DIR:-/usr/share/OVMF}"
 command -v qemu-system-x86_64 >/dev/null 2>&1 || gate_abort "qemu-system-x86_64 is not installed"
@@ -111,6 +111,12 @@ fi
 check "every core's stacks are mapped, 12 pages each, and the interrupt table" 1 \
     "$(has "^columen: stacks of $CORES cores mapped with a gap around each, $((CORES * 12 + 1)) pages; segment, task and interrupt tables loaded")"
 check "the boot core went on on its own stack" 1 "$(has "^columen: on the boot core's own stack, below 0xfffffffec0004ff0")"
+# More processors (step H4): the kernel finds the one it boots on in
+# the firmware's list, and says how long a core waits for the lock.
+check "the kernel found the processor it boots on in the firmware's list" 1 \
+    "$(has "^columen: this is processor 0 of the firmware's list, number 0x0 at its interrupt controller")"
+check "a core's wait for the lock is bounded, and longer under a hypervisor" 1 \
+    "$(has "^columen: a core waits 10 s for the kernel's lock, under a hypervisor")"
 # The floating-point and vector registers (step H3 b): turned on and
 # read back; a saved state the processor refuses is the one fault the
 # kernel goes on from, once, and the first state loads after it.

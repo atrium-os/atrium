@@ -84,6 +84,14 @@ pub trait Platform: Extended {
     fn spare(&self) -> bool {
         false
     }
+    /// How many pages the image wants for what all cores share, and
+    /// how many for each core's own state. The boot takes them
+    /// before the kernel proper is given any memory and says where
+    /// they are ([`Facts::shared`], [`Facts::locals`]); it writes
+    /// nothing there.
+    fn state(&self) -> (u64, u64) {
+        (0, 0)
+    }
 }
 
 /// How many slots the root task's first CNode has, as a power of two.
@@ -107,6 +115,9 @@ const IOMMU_REGISTERS: u64 = 1 << 19;
 pub enum Stopped {
     /// The processor lacks features.
     Features(features::Missing),
+    /// The processor that boots is not in the firmware's list: its
+    /// number at its interrupt controller.
+    NotListed(u32),
     /// A control register did not take its value.
     Control(control::Refused),
     /// The floating-point and vector registers could not be turned
@@ -239,6 +250,15 @@ pub struct Facts {
     /// The pages set aside for a test image, if it asked:
     /// [`own::SPARE_PAGES`] of them.
     pub spare: Option<u64>,
+    /// The number of the core that boots: where the firmware lists
+    /// the processor this code runs on.
+    pub core: u32,
+    /// The pages for what all cores share, as many as the image
+    /// asked for ([`Platform::state`]); 0 if it asked for none.
+    pub shared: u64,
+    /// The pages for each core's own state, core after core; 0 if
+    /// the image asked for none.
+    pub locals: u64,
 }
 
 /// The page tables as [`paging::drop_low`] needs them: the words of
@@ -496,6 +516,15 @@ pub fn boot<P: Platform>(
         say!("columen: STOP no processor listed");
         return Err(Stopped::Firmware(acpi::Error::Missing(*b"APIC")));
     };
+    // Which of them this is. The kernel numbers the processors as
+    // the firmware lists them, and everything a core has of its own
+    // (stacks, tables, state) goes by that number.
+    let own_id = features::controller_id(|leaf, subleaf| p.cpuid(leaf, subleaf));
+    let listed = processors.ids().iter().position(|id| *id == own_id);
+    let Some(boot_core) = listed.and_then(|n| u8::try_from(n).ok()) else {
+        say!("columen: STOP the processor that boots has the number {own_id:#x}, and the firmware does not list it");
+        return Err(Stopped::NotListed(own_id));
+    };
     // Memory a device may write whatever the kernel does is nobody's.
     for asked in iommus.iter().flat_map(|i| i.asked()) {
         free.keep_out(asked.start, asked.length).map_err(stop_map)?;
@@ -573,6 +602,14 @@ pub fn boot<P: Platform>(
             } else {
                 None
             },
+            shared: match p.state().0 {
+                0 => 0,
+                pages => take(pages)?,
+            },
+            locals: match p.state().1 {
+                0 => 0,
+                pages => take(pages.checked_mul(core_count_64)?)?,
+            },
         })
     })();
     let Some(room) = room else {
@@ -612,7 +649,23 @@ pub fn boot<P: Platform>(
     if let Some(tables) = window.tables() {
         note(tables, window::TABLES, Why::Tables);
     }
-    let Some(made) = own::make(p, &mapped, h.root_table, core_count_64, room) else {
+    if room.shared != 0 {
+        note(room.shared, p.state().0, Why::Cores);
+    }
+    if room.locals != 0 {
+        note(
+            room.locals,
+            p.state().1.saturating_mul(core_count_64),
+            Why::Cores,
+        );
+    }
+    let Some(made) = own::make(
+        p,
+        &mapped,
+        h.root_table,
+        (core_count_64, u64::from(boot_core)),
+        room,
+    ) else {
         say!("columen: STOP the kernel's stacks and tables could not be made");
         return Err(Stopped::Tables);
     };
@@ -647,6 +700,7 @@ pub fn boot<P: Platform>(
         "columen: stacks of {cores} cores mapped with a gap around each, {} pages; segment, task and interrupt tables loaded",
         made.pages
     );
+    say!("columen: this is processor {boot_core} of the firmware's list, number {own_id:#x} at its interrupt controller");
 
     // 7. The kernel proper's memory, taken once.
     let reach = free.clone();
@@ -867,7 +921,7 @@ pub fn boot<P: Platform>(
     for (n, (to, from)) in told.processors.iter_mut().zip(processors.ids()).enumerate() {
         *to = Processor {
             apic: *from,
-            boot: n == 0,
+            boot: n == usize::from(boot_core),
         };
     }
     const _: () = assert!(BOOT_UNTYPED_INDEX == 2);
@@ -875,10 +929,9 @@ pub fn boot<P: Platform>(
         say!("columen: STOP the kernel refused its boot: {f:?}");
         Stopped::Kernel(f)
     })?;
-    // The core that boots is the first: it starts here, before it
-    // does anything else with the kernel, and every other core when
-    // it is started.
-    kernel.start_core(0).map_err(|f| {
+    // The core that boots starts here, before it does anything else
+    // with the kernel, and every other core when it is started.
+    kernel.start_core(u32::from(boot_core)).map_err(|f| {
         say!("columen: STOP the boot core could not start: {f:?}");
         Stopped::Kernel(f)
     })?;
@@ -895,7 +948,11 @@ pub fn boot<P: Platform>(
         from_seed,
         stack: made.stacks.enter(),
         kept: made.stacks.kept(),
-        stack_memory: room.stacks,
+        stack_memory: room.stacks.saturating_add(
+            u64::from(boot_core)
+                .saturating_mul(paging::STACK_PAGES)
+                .saturating_mul(PAGE),
+        ),
         calls,
         page: made.segments,
         own: made.pages,
@@ -903,6 +960,9 @@ pub fn boot<P: Platform>(
         barrier,
         first_state: room.first_state,
         spare: room.spare,
+        core: u32::from(boot_core),
+        shared: room.shared,
+        locals: room.locals,
     };
     say!(
         "columen: kernel took {} KiB; {} blocks, {} MiB to the root task, {} KiB in none",

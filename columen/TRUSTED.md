@@ -81,10 +81,21 @@ these crates an unsafe block without a `SAFETY:` comment, or one that does two u
 things, does not build (`clippy::undocumented_unsafe_blocks`,
 `multiple_unsafe_ops_per_block`).
 
-**Unsafe in `columen/arch-x86_64`: 54** lines.
+**Unsafe in `columen/arch-x86_64`: 60** lines.
 **Unsafe in `columen/image/boot-x86_64`: 23** lines.
-**Unsafe in `columen/image/kernel-x86_64`: 7** lines.
+**Unsafe in `columen/image/kernel-x86_64`: 9** lines.
 **Unsafe in `columen/image/root-x86_64`: 11** lines (6 of them only in the test program).
+
+Of the architecture crate's, six came with more processors (step H4): `lock.rs`
+shares a value between cores (`unsafe impl Sync`) and makes a reference to it from
+the guard, to read and to write, only between a take and a give of the ticket lock
+(the algorithm is `columen_hal::lock`, tested with threads; the guard itself is
+tested with threads in the architecture crate, on the host); `Direct::keep` moves a
+value into pages the caller promises are nobody else's and hands it back for good.
+The kernel's image uses `keep` twice, for what the cores share and for the boot
+core's own state, in pages the boot took for exactly that
+(`Platform::state`, `Facts::shared`, `Facts::locals`). Trusted there: that the image
+asks for no page twice.
 
 The loader's count includes four lines that only name the type of a firmware function
 (`unsafe extern "efiapi" fn`).

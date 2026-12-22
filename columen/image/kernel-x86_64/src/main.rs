@@ -12,9 +12,11 @@
 #![no_main]
 
 use columen_arch_x86_64::entry::Entered;
+use columen_arch_x86_64::lock::{Guard, Locked};
 use columen_arch_x86_64::{Core, Direct, Io};
 use columen_hal::descriptors::{vector, Early, Frame};
 use columen_hal::features::control::Registers;
+use columen_hal::lock::{Lost, Patience};
 use columen_hal::registers;
 #[cfg(feature = "test")]
 use columen_hal::uart::Ports;
@@ -23,7 +25,7 @@ use columen_hal::x86_64::{Cpu, Setup};
 use columen_kernel::call::{self, Went};
 use columen_kernel::first::{self, Cell};
 use columen_kernel::trap::{self, trap, Entry, Places, Told, Trapped};
-use columen_kernel::{Booted, Platform};
+use columen_kernel::{Booted, Facts, Platform};
 use core::fmt::Write;
 
 /// One core's hardware as the kernel proper drives it.
@@ -110,6 +112,9 @@ impl Platform for Machine {
     fn spare(&self) -> bool {
         cfg!(feature = "test")
     }
+    fn state(&self) -> (u64, u64) {
+        (SHARED_PAGES, LOCAL_PAGES)
+    }
 }
 
 /// The port an emulator ends the run on, and the two codes.
@@ -120,18 +125,77 @@ mod emulator {
     pub const STOPPED: u8 = 0x11;
 }
 
-/// What the boot made, for the code that goes on on the boot core's
-/// own stack and for every entry from a program.
-struct Running {
-    hw: Hw,
-    serial: Serial<Io>,
+/// The pages the boot is asked for: for what all cores share, and
+/// for each core's own state.
+const SHARED_PAGES: u64 = 4;
+const LOCAL_PAGES: u64 = 2;
+
+/// What all cores share: the kernel, and what the boot made beside
+/// it. It lies in pages the boot took for it, and a core reaches it
+/// only while it has the kernel's lock.
+struct Shared {
     booted: Booted<Direct>,
     /// The first cell, once it is built.
     cell: Option<Cell>,
+}
+
+/// One core's own: its hardware, its number, and where the shared
+/// state is. It lies in that core's pages; the word above the core's
+/// call stack says where, for every entry from a program.
+struct Local {
+    hw: Hw,
+    /// Which core this is, as the firmware lists the processors.
+    number: u32,
+    /// What the boot found. Nothing changes it.
+    facts: Facts,
+    shared: &'static Locked<Shared>,
+    /// How long this core waits for the lock.
+    patience: Patience,
     /// Where the test image's program goes on after the fault it
     /// said it would make.
     #[cfg(feature = "test")]
     expected: Option<u64>,
+}
+
+impl Local {
+    /// The kernel's lock, for this core. The wait is bounded; a
+    /// core that does not get it stops the machine.
+    fn lock(&self) -> Result<Guard<'static, Shared>, Lost> {
+        let core = self.hw.cpu();
+        let mut wait = self.patience.begin(core.time());
+        self.shared.lock(self.number, || {
+            core::hint::spin_loop();
+            wait.goes_on(core.time())
+        })
+    }
+
+    /// The serial line. A core writes it while it has the lock, or
+    /// when it stops the machine.
+    fn serial(&self) -> Serial<Io> {
+        Serial::resume(self.hw.cpu().io(), COM1)
+    }
+}
+
+/// Why the lock was not had, for the line that stops the machine;
+/// who waited and who had it is said here.
+fn lost(serial: &mut Serial<Io>, lost: Lost) -> &'static str {
+    match lost {
+        Lost::Again => "this core has the kernel's lock and came for it again",
+        Lost::Unnamed => "a core with no number came for the kernel's lock",
+        Lost::Stuck(stuck) => {
+            serial.text("columen: the kernel's lock: number ");
+            serial.decimal(u64::from(stuck.waited));
+            serial.text(" waited while number ");
+            serial.decimal(u64::from(stuck.serving));
+            serial.text(" had it, on core ");
+            match stuck.holder {
+                Some(core) => serial.decimal(u64::from(core)),
+                None => serial.text("none"),
+            }
+            serial.text("\n");
+            "the wait for the kernel's lock was given up"
+        }
+    }
 }
 
 /// Nothing can go on, and there is no core to halt with.
@@ -204,26 +268,16 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
             }
         }
     };
-    // The machine of the boot core. The kernel numbers the
-    // processors as the firmware lists them and takes the first for
-    // the one that boots: that has to be this one.
+    // The machine of the boot core, by the number the boot found
+    // for it in the firmware's list.
     let mut ids = [0u32; 64];
     let count = booted.told.processor_count.min(ids.len());
     for (to, from) in ids.iter_mut().zip(booted.told.processors) {
         *to = from.apic;
     }
-    let own =
-        columen_hal::features::controller_id(|leaf, subleaf| machine.core.cpuid(leaf, subleaf));
-    if ids.first() != Some(&own) {
-        let _ = writeln!(
-            serial,
-            "columen: STOP the processor that boots has the number {own:#x}, and is not the first the firmware lists"
-        );
-        spin(&mut serial);
-    }
     let facts = booted.facts;
     let setup = Setup {
-        core: 0,
+        core: facts.core,
         cores: ids.get(..count).unwrap_or(&[]),
         kernel_root: machine.core.root(),
         mask: facts.extended.mask,
@@ -265,60 +319,114 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
         let _ = writeln!(serial, "columen: the loader carried no first program");
         None
     };
-    let mut running = Running {
-        hw,
+    let hosted = columen_hal::features::hypervisor(|leaf, subleaf| hw.cpu().cpuid(leaf, subleaf));
+    let patience = Patience::new(
+        match booted.told.time_hz {
+            0 => None,
+            hz => Some(hz),
+        },
+        hosted,
+    );
+    let _ = writeln!(
         serial,
-        booted,
-        cell,
-        #[cfg(feature = "test")]
-        expected: None,
+        "columen: a core waits {} s for the kernel's lock{}{}",
+        patience.seconds(),
+        if hosted { ", under a hypervisor" } else { "" },
+        if patience.timed() {
+            ""
+        } else {
+            ", counted in looks: the time counter's rate is not known"
+        }
+    );
+    // What the cores share and what is this core's own leave the
+    // loader's stack for the pages the boot took for them.
+    let memory = hw.cpu().memory();
+    // SAFETY: the pages are the ones the boot took for the image's
+    // shared state (`Platform::state`): free memory that it gave to
+    // nothing else, the kernel proper included, and wrote nothing
+    // to. Nothing was put there before, and nothing is after.
+    let shared = unsafe {
+        memory.keep(
+            facts.shared,
+            SHARED_PAGES,
+            Locked::new(Shared { booted, cell }),
+        )
+    };
+    let Some(shared) = shared else {
+        let _ = writeln!(serial, "columen: STOP no place for what the cores share");
+        stopped(hw.cpu_mut(), &mut serial)
+    };
+    let own = u64::from(facts.core)
+        .checked_mul(LOCAL_PAGES)
+        .and_then(|pages| pages.checked_mul(columen_hal::paging::PAGE))
+        .and_then(|bytes| facts.locals.checked_add(bytes))
+        .filter(|_| facts.locals != 0)
+        .unwrap_or(0);
+    // SAFETY: as above, for the pages of this core's own state:
+    // each core's are apart, by its number.
+    let local = unsafe {
+        memory.keep(
+            own,
+            LOCAL_PAGES,
+            Local {
+                hw,
+                number: facts.core,
+                facts,
+                shared,
+                patience,
+                #[cfg(feature = "test")]
+                expected: None,
+            },
+        )
+    };
+    let Some(local) = local else {
+        let _ = writeln!(
+            serial,
+            "columen: STOP no place for the boot core's own state"
+        );
+        spin(&mut serial)
     };
     // SAFETY: the address is the top of the boot core's stack for
     // calls, which `columen_kernel::boot` mapped writable with
     // nothing mapped below it, looked at again in the tables, and
-    // gave to nobody else. `running` stays where it is, on the
-    // loader's stack, which stays mapped; this function does nothing
-    // more.
-    unsafe { Core::run_on(facts.stack, &mut running, on_own_stack) }
+    // gave to nobody else. `local` is in pages of its own, which
+    // stay; this function does nothing more.
+    unsafe { Core::run_on(facts.stack, local, on_own_stack) }
 }
 
-/// The boot core after its boot, on the stack made for it.
-extern "sysv64" fn on_own_stack(running: &mut Running) -> ! {
+/// The boot core after its boot, on the stack made for it. No other
+/// core runs yet, so the serial line is this one's.
+extern "sysv64" fn on_own_stack(local: &mut Local) -> ! {
+    let mut serial = local.serial();
+    let _ = writeln!(
+        serial,
+        "columen: on the boot core's own stack, below {:#x}",
+        local.facts.stack
+    );
+    #[cfg(feature = "test")]
     {
-        let Running {
-            hw, serial, booted, ..
-        } = &mut *running;
-        let _ = writeln!(
-            serial,
-            "columen: on the boot core's own stack, below {:#x}",
-            booted.facts.stack
-        );
-        #[cfg(feature = "test")]
-        {
-            let result = if extended_registers(hw.cpu_mut(), booted) {
-                "ok"
-            } else {
-                "FAILED"
-            };
-            let _ = writeln!(serial, "COLUMEN-TEST refused-state {result}");
-        }
-        #[cfg(feature = "smoke-undefined")]
-        {
-            let _ = writeln!(serial, "columen: TEST next, an instruction that is none");
-            hw.cpu_mut().undefined();
-            let _ = writeln!(serial, "columen: TEST FAILED the kernel went on after it");
-        }
-        #[cfg(feature = "smoke-overflow")]
-        {
-            let _ = writeln!(serial, "columen: TEST next, a stack that runs over");
-            let depth = sink(0);
-            let _ = writeln!(serial, "columen: TEST FAILED the stack had no end, {depth}");
-        }
-        #[cfg(not(feature = "test"))]
-        let _ = (hw, booted);
+        let facts = local.facts;
+        let result = if extended_registers(local.hw.cpu_mut(), &facts) {
+            "ok"
+        } else {
+            "FAILED"
+        };
+        let _ = writeln!(serial, "COLUMEN-TEST refused-state {result}");
     }
-    first_program(running);
-    idle(running.hw.cpu_mut(), &mut running.serial)
+    #[cfg(feature = "smoke-undefined")]
+    {
+        let _ = writeln!(serial, "columen: TEST next, an instruction that is none");
+        local.hw.cpu_mut().undefined();
+        let _ = writeln!(serial, "columen: TEST FAILED the kernel went on after it");
+    }
+    #[cfg(feature = "smoke-overflow")]
+    {
+        let _ = writeln!(serial, "columen: TEST next, a stack that runs over");
+        let depth = sink(0);
+        let _ = writeln!(serial, "columen: TEST FAILED the stack had no end, {depth}");
+    }
+    first_program(local, &mut serial);
+    idle(local.hw.cpu_mut(), &mut serial)
 }
 
 /// Nothing left to do on this core.
@@ -343,29 +451,35 @@ fn stopped(core: &mut Core, serial: &mut Serial<Io>) -> ! {
 
 /// Have the boot core run the first cell's thread, and leave for
 /// it. Returns only if there is no first cell.
-fn first_program(running: &mut Running) {
-    let Running {
-        hw,
-        serial,
-        booted,
-        cell,
-        ..
-    } = &mut *running;
-    let Some(built) = *cell else { return };
-    let runs = booted.kernel.dispatch(0, hw, built.thread);
-    let frame = match (runs, hw.broken()) {
-        (Ok(true), None) => leave_for(hw, booted, built),
+fn first_program(local: &mut Local, serial: &mut Serial<Io>) {
+    let mut shared = match local.lock() {
+        Ok(shared) => shared,
+        Err(why) => {
+            let why = lost(serial, why);
+            let _ = writeln!(serial, "columen: STOP {why}");
+            stopped(local.hw.cpu_mut(), serial)
+        }
+    };
+    let Some(built) = shared.cell else { return };
+    let runs = shared
+        .booted
+        .kernel
+        .dispatch(local.number, &mut local.hw, built.thread);
+    let frame = match (runs, local.hw.broken()) {
+        (Ok(true), None) => leave_for(&mut local.hw, &shared.booted, built),
         _ => Err("it was not given the core"),
     };
+    // The kernel is left here: the lock with it.
+    drop(shared);
     let frame = match frame {
         Ok(frame) => frame,
         Err(why) => {
             let _ = writeln!(
                 serial,
                 "columen: STOP the boot core cannot run the first program: {why} ({runs:?}, {:?})",
-                hw.broken()
+                local.hw.broken()
             );
-            stopped(hw.cpu_mut(), serial)
+            stopped(local.hw.cpu_mut(), serial)
         }
     };
     let _ = writeln!(
@@ -375,20 +489,20 @@ fn first_program(running: &mut Running) {
     );
     // The last word of the call stack: where the entries find what
     // they work on.
-    let kept = booted
+    let kept = local
         .facts
         .stack_memory
         .wrapping_add(columen_hal::paging::CALL_PAGES * columen_hal::paging::PAGE)
         .wrapping_sub(8);
-    let address = core::ptr::from_mut(running).expose_provenance();
-    running
+    let address = core::ptr::from_mut(local).expose_provenance();
+    local
         .hw
         .cpu_mut()
         .store_word(kept, u64::try_from(address).unwrap_or(0));
     // SAFETY: the frame is the hardware layer's for the thread the
     // kernel has this core run, in the address space the machine
     // loaded for it, which maps the program with the user's bit at
-    // every level. `running` is not used again by this function or
+    // every level. `local` is not used again by this function or
     // its callers, which do not go on: the entries reach it through
     // the word just written.
     unsafe { Core::leave(&frame) }
@@ -412,31 +526,33 @@ fn leave_for(hw: &mut Hw, booted: &Booted<Direct>, cell: Cell) -> Result<Frame, 
 /// An entry from the program. `Err` with the reason if the machine
 /// has to stop; otherwise `frame` is what the entry code restores.
 fn user(
-    running: &mut Running,
+    local: &mut Local,
     frame: &mut Frame,
     entry: Entry,
     (fs, gs): (u64, u64),
     exchanged: u64,
     serial: &mut Serial<Io>,
 ) -> Result<(), &'static str> {
-    let Some(cell) = running.cell else {
-        return Err("entry from user mode before there is any");
-    };
     // The kernel got here without the base of GS, and its own is
     // where the call entry looks for it, whatever the program
     // loaded.
-    if exchanged != running.booted.facts.page {
+    if exchanged != local.facts.page {
         return Err("the base the call entry exchanges is not the kernel's");
     }
-    running.hw.arrive(registers::taken(frame, fs, gs));
-    let cores = u32::try_from(running.booted.facts.processors).unwrap_or(u32::MAX);
+    // Everything from here to the way out is done with the lock.
+    let mut shared = local.lock().map_err(|why| lost(serial, why))?;
+    let Some(cell) = shared.cell else {
+        return Err("entry from user mode before there is any");
+    };
+    local.hw.arrive(registers::taken(frame, fs, gs));
+    let cores = u32::try_from(local.facts.processors).unwrap_or(u32::MAX);
     #[cfg(feature = "test")]
     let went = {
-        let expected = &mut running.expected;
+        let expected = &mut local.expected;
         call::entered(
-            &mut running.booted.kernel,
-            &mut running.hw,
-            0,
+            &mut shared.booted.kernel,
+            &mut local.hw,
+            local.number,
             cores,
             entry,
             |r| test::call(r, serial, expected, cell.code),
@@ -446,28 +562,31 @@ fn user(
     let went = {
         let _ = &serial;
         call::entered(
-            &mut running.booted.kernel,
-            &mut running.hw,
-            0,
+            &mut shared.booted.kernel,
+            &mut local.hw,
+            local.number,
             cores,
             entry,
             |_| false,
         )
     };
-    if running.hw.broken().is_some() {
+    if local.hw.broken().is_some() {
         return Err("the machine did what it must not");
     }
     match went {
         Err(_) => return Err("the kernel found its own memory wrong"),
         Ok(Went::Unbuilt(what)) => return Err(what),
-        Ok(Went::Idle) => finish(running),
+        Ok(Went::Idle) => {
+            drop(shared);
+            finish(local)
+        }
         Ok(Went::Back) => {}
         Ok(Went::Fault(why)) => {
             // Faults are no messages yet and nobody would hear of
             // one: only a test image's program, which said it would
             // make it, goes on.
             #[cfg(feature = "test")]
-            let goes_on = test::resume(&mut running.hw, &mut running.expected, why);
+            let goes_on = test::resume(&mut local.hw, &mut local.expected, why);
             #[cfg(not(feature = "test"))]
             let goes_on = {
                 let _ = why;
@@ -478,20 +597,22 @@ fn user(
             }
         }
     }
-    *frame = leave_for(&mut running.hw, &running.booted, cell)?;
+    *frame = leave_for(&mut local.hw, &shared.booted, cell)?;
+    drop(shared);
     Ok(())
 }
 
 /// The first program has left the core for good.
-fn finish(running: &mut Running) -> ! {
+fn finish(local: &mut Local) -> ! {
+    let mut serial = local.serial();
     #[cfg(feature = "test")]
     {
         use columen_hal::paging::{CALL_PAGES, PAGE, STACK_FILL};
-        let facts = running.booted.facts;
+        let facts = local.facts;
         let words = CALL_PAGES * PAGE / 8;
         let unused = (0..words)
             .take_while(|i| {
-                running
+                local
                     .hw
                     .cpu()
                     .load_word(facts.stack_memory.wrapping_add(i * 8))
@@ -499,17 +620,14 @@ fn finish(running: &mut Running) -> ! {
             })
             .count();
         let used = words.saturating_sub(u64::try_from(unused).unwrap_or(0)) * 8;
-        let serial = &mut running.serial;
         serial.text("columen: TEST the call stack was used to a depth of ");
         serial.decimal(used);
         serial.text(" bytes of ");
         serial.decimal(words * 8);
         serial.text("\n");
     }
-    running
-        .serial
-        .text("columen: the first program left the core\n");
-    idle(running.hw.cpu_mut(), &mut running.serial)
+    serial.text("columen: the first program left the core\n");
+    idle(local.hw.cpu_mut(), &mut serial)
 }
 
 /// The extended registers, as a thread's are loaded and saved: the
@@ -517,9 +635,8 @@ fn finish(running: &mut Running) -> ! {
 /// processor must refuse is refused, the kernel goes on, and the
 /// first state loads after it.
 #[cfg(feature = "test")]
-fn extended_registers(core: &mut Core, booted: &Booted<Direct>) -> bool {
+fn extended_registers(core: &mut Core, facts: &Facts) -> bool {
     use columen_hal::ram::Words;
-    let facts = &booted.facts;
     let (Some(spare), mask) = (facts.spare, facts.extended.mask) else {
         return false;
     };
@@ -603,13 +720,13 @@ extern "sysv64" fn columen_trap(frame: &mut Frame, own: u64) {
         Trapped::User(entry) => {
             let (bases, exchanged) = (entered.bases(), entered.exchanged_base());
             // SAFETY: the word is zero until `first_program` writes
-            // the address of the boot core's `Running` there, which
-            // lives on the loader's stack for good, and it leaves
-            // for the program at once: nothing else names it from
-            // then on.
-            let why = match unsafe { entered.kept::<Running>(own, frame) } {
-                Some(running) => {
-                    match from_program(running, frame, entry, bases, exchanged, &mut serial) {
+            // the address of this core's `Local` there, which lies
+            // in the core's own pages for good, and it leaves for
+            // the program at once: nothing else names it from then
+            // on.
+            let why = match unsafe { entered.kept::<Local>(own, frame) } {
+                Some(local) => {
+                    match from_program(local, frame, entry, bases, exchanged, &mut serial) {
                         Ok(()) => return,
                         Err(why) => why,
                     }
@@ -630,14 +747,14 @@ extern "sysv64" fn columen_trap(frame: &mut Frame, own: u64) {
 /// stack an entry can be on (`scripts/columen-frames.py`).
 #[inline(never)]
 fn from_program(
-    running: &mut Running,
+    local: &mut Local,
     frame: &mut Frame,
     entry: Entry,
     bases: (u64, u64),
     exchanged: u64,
     serial: &mut Serial<Io>,
 ) -> Result<(), &'static str> {
-    user(running, frame, entry, bases, exchanged, serial)
+    user(local, frame, entry, bases, exchanged, serial)
 }
 
 /// What only a test image's kernel does for its first program

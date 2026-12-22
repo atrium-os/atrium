@@ -153,6 +153,14 @@ impl Feature {
     }
 }
 
+/// Whether the processor says it runs under a hypervisor, which may
+/// take it away for longer than any machine does.
+#[must_use]
+pub fn hypervisor(cpuid: impl Fn(u32, u32) -> [u32; 4]) -> bool {
+    let [_, _, c, _] = cpuid(1, 0);
+    c & (1 << 31) != 0
+}
+
 /// The number the processor that is asked has at its interrupt
 /// controller: the 32 bits of the topology leaf where there is one,
 /// else the 8 of the first leaf.

@@ -3273,6 +3273,25 @@ Review of 2de36fe (no High). Asked for and built:
 - **Step H4, part 1 (design §10o):** the ticket lock, the power timer's
   table entry and the rate measurement, host only. C-H4-2 is built here
   (ports only). 16 planted faults, all found in the end.
+- **Step H4, part 1, reviewed (ba0ecbf): nothing above Low; C-H4-2
+  closed.** Asked for and built: the lock's holder word (a second take
+  by the holder is `Again` at once), the orderings written down in
+  `Counter`, the dead lock after a given-up wait written down, looks at
+  the timer bracketed by two counter readings, three windows of which two
+  agree. **C-H4-3 (Low, open, mine):** the lock's memory orderings are
+  not tested by anything: the host test runs on x86, which hides a wrong
+  one. Owed with the arm64 port: a run under a checker (loom is MIT) or
+  on arm64 hardware.
+- **Step H4, part 2 (design §10p):** the boot finds its own processor;
+  shared state in its own pages behind the lock's guard; each core's
+  state in its own pages. With it, built and waiting for the review to
+  close them: **C-H3d-13** (the boot core is found, not assumed),
+  **C-H3a-3** (nothing of the boot stays on the loader's stack),
+  **C-H3c-6** (the context word names the core's own state),
+  **C-H3c-7** (no `&mut` to the kernel outside the guard). **C-H3a-2**
+  stays open for part 4 (a stopping core writes the serial line without
+  the lock until there is a word that says who stops). 11 planted
+  faults, all found.
 - A fault of the first program stops the machine until faults are messages:
   accepted, the root task is in the critical set.
 

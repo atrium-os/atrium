@@ -24,6 +24,7 @@ use core::arch::asm;
 
 #[cfg(feature = "entry")]
 pub mod entry;
+pub mod lock;
 
 /// One processor core, in the kernel's hands.
 #[derive(Debug)]
@@ -324,6 +325,36 @@ impl Direct {
         }
         let address = usize::try_from(DIRECT.checked_add(at)?).ok()?;
         Some(core::ptr::with_exposed_provenance_mut(address))
+    }
+
+    /// Move `value` into the `pages` pages of physical memory at
+    /// `at`, and have it there for as long as the kernel runs. None,
+    /// and nothing written, if it does not fit there or the pages
+    /// are not under the direct map.
+    ///
+    /// # Safety
+    /// The pages are memory, and from now on nothing reaches them
+    /// but through what is returned: the kernel proper was not given
+    /// them, and no other value was or will be put there.
+    #[must_use]
+    pub unsafe fn keep<T>(&self, at: u64, pages: u64, value: T) -> Option<&'static mut T> {
+        const PAGE: u64 = 4096;
+        let bytes = pages.checked_mul(PAGE)?;
+        let fits = u64::try_from(size_of::<T>()).ok()? <= bytes
+            && u64::try_from(align_of::<T>()).ok()? <= PAGE;
+        if at == 0 || !at.is_multiple_of(PAGE) || !fits || at.checked_add(bytes)? > self.bytes {
+            return None;
+        }
+        let address = usize::try_from(DIRECT.checked_add(at)?).ok()?;
+        let to = core::ptr::with_exposed_provenance_mut::<T>(address);
+        // SAFETY: the address is a page's, so aligned for `T`; the
+        // value fits in pages that are under the direct map, which
+        // is mapped writable (`Core::take`), and are nobody else's
+        // (this function's contract).
+        unsafe { to.write(value) };
+        // SAFETY: a `T` was just written there, and by the contract
+        // nothing else names the memory, for good.
+        unsafe { to.as_mut() }
     }
 }
 
