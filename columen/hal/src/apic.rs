@@ -1,0 +1,443 @@
+//! The processor's own interrupt controller in x2APIC mode: turning
+//! it on, and the commands that start another processor (hardware
+//! layer design §5c, H4-3 to H4-5; quirks register §5d, Q-1, Q-2,
+//! Q-7). What is written where and in which order; the registers and
+//! the waiting are the caller's.
+
+use crate::features::control::Registers;
+
+/// The registers, by number.
+pub mod msr {
+    /// Where the controller is, and whether it is on and in which
+    /// mode.
+    pub const BASE: u32 = 0x1b;
+    /// The processor's number at the controller.
+    pub const ID: u32 = 0x802;
+    /// The controller's version, and how many local vectors it has.
+    pub const VERSION: u32 = 0x803;
+    /// Below which priority interrupts are held back.
+    pub const TASK_PRIORITY: u32 = 0x808;
+    /// Written to say an interrupt was handled.
+    pub const END: u32 = 0x80b;
+    /// The spurious vector, and the controller's software switch.
+    pub const SPURIOUS: u32 = 0x80f;
+    /// The command that interrupts another processor.
+    pub const COMMAND: u32 = 0x830;
+    /// The local vectors, with the lowest number of local vectors a
+    /// controller must say it has (less one) for each to be there:
+    /// the timer, the two pins and the error vector are always
+    /// there.
+    pub const LOCAL: [(u32, u64); 7] = [
+        (0x832, 0),
+        (0x835, 0),
+        (0x836, 0),
+        (0x837, 0),
+        (0x834, 4),
+        (0x833, 5),
+        (0x82f, 6),
+    ];
+}
+
+/// The controller is on.
+pub const ENABLED: u64 = 1 << 11;
+/// It is in x2APIC mode: registers, not memory.
+pub const X2: u64 = 1 << 10;
+/// A local vector that delivers nothing.
+pub const MASKED: u64 = 1 << 16;
+/// The software switch in the spurious vector's register.
+pub const SWITCH: u64 = 1 << 8;
+/// The vector the controller raises when an interrupt went away
+/// before it was delivered. The handler does nothing, and does not
+/// say it was handled.
+pub const SPURIOUS_VECTOR: u8 = 0xff;
+
+/// Why the controller is not on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Refused {
+    /// The base register did not take the two bits: what it holds.
+    Mode(u64),
+    /// The controller says another number for this processor than
+    /// the processor does.
+    Number {
+        /// What CPUID said.
+        said: u32,
+        /// What the controller's register holds.
+        read: u64,
+    },
+    /// The spurious vector's register did not take its value.
+    Spurious(u64),
+}
+
+/// Turn the controller on for the processor whose number is `said`:
+/// x2APIC mode, every local vector masked, no priority held back,
+/// the spurious vector set and the switch on.
+///
+/// Bits of the base register are only ever set (quirks register,
+/// Q-7): where the firmware left the controller in x2APIC mode
+/// nothing is written there.
+///
+/// # Errors
+/// [`Refused`] where a register does not hold what was written or
+/// the controller's number is not the processor's.
+pub fn on(r: &mut impl Registers, said: u32) -> Result<(), Refused> {
+    let both = ENABLED | X2;
+    let base = r.msr(msr::BASE);
+    if base & both != both {
+        r.set_msr(msr::BASE, base | both);
+        let now = r.msr(msr::BASE);
+        if now & both != both {
+            return Err(Refused::Mode(now));
+        }
+    }
+    let read = r.msr(msr::ID);
+    if read != u64::from(said) {
+        return Err(Refused::Number { said, read });
+    }
+    let most = (r.msr(msr::VERSION) >> 16) & 0xff;
+    for (register, needs) in msr::LOCAL {
+        if most >= needs {
+            r.set_msr(register, MASKED);
+        }
+    }
+    r.set_msr(msr::TASK_PRIORITY, 0);
+    let spurious = SWITCH | u64::from(SPURIOUS_VECTOR);
+    r.set_msr(msr::SPURIOUS, spurious);
+    let now = r.msr(msr::SPURIOUS);
+    if now & (SWITCH | 0xff) != spurious {
+        return Err(Refused::Spurious(now));
+    }
+    Ok(())
+}
+
+/// The command words. The processor that is meant is in the upper
+/// half; always one processor by its number, never a group.
+pub mod command {
+    const ASSERT: u64 = 1 << 14;
+    const LEVEL: u64 = 1 << 15;
+    const INIT: u64 = 5 << 8;
+    const START: u64 = 6 << 8;
+    const NMI: u64 = 4 << 8;
+
+    fn to(id: u32) -> u64 {
+        u64::from(id) << 32
+    }
+
+    /// Reset the processor: it stops and waits for a start-up.
+    #[must_use]
+    pub fn init(id: u32) -> u64 {
+        to(id) | INIT | LEVEL | ASSERT
+    }
+
+    /// The end of that reset, for the processors that want to be
+    /// told.
+    #[must_use]
+    pub fn init_end(id: u32) -> u64 {
+        to(id) | INIT | LEVEL
+    }
+
+    /// Start at the page of this number, which is below 256.
+    #[must_use]
+    pub fn start(id: u32, page: u8) -> u64 {
+        to(id) | START | ASSERT | u64::from(page)
+    }
+
+    /// The interrupt nothing holds back: for stopping the machine.
+    #[must_use]
+    pub fn nmi(id: u32) -> u64 {
+        to(id) | NMI | ASSERT
+    }
+
+    /// An interrupt at a vector.
+    #[must_use]
+    pub fn fixed(id: u32, vector: u8) -> u64 {
+        to(id) | u64::from(vector)
+    }
+}
+
+/// What starting a processor needs of the machine.
+pub trait Starter {
+    /// Write the command register.
+    fn command(&mut self, word: u64);
+    /// Let this many microseconds pass.
+    fn wait(&mut self, micros: u64);
+    /// Whether the processor has written its word.
+    fn answered(&mut self) -> bool;
+}
+
+/// Microseconds after the reset before the start-up.
+pub const AFTER_INIT: u64 = 10_000;
+/// Microseconds after each start-up.
+pub const AFTER_START: u64 = 200;
+/// Microseconds between looks for the answer.
+pub const LOOK: u64 = 100;
+/// Microseconds a processor has to answer, on a machine.
+pub const ANSWER: u64 = 100_000;
+/// And where a hypervisor may not run it at once (quirks register,
+/// Q-2).
+pub const ANSWER_HOSTED: u64 = 5_000_000;
+
+/// The start page cannot be named in a start-up: not below 1 MiB, or
+/// not a page's address.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BadPage(pub u64);
+
+/// Start the processor `id` at the page at `page`: reset, the end of
+/// the reset, 10 ms, start-up, 200 µs, start-up again, 200 µs, then
+/// looks for its answer. Whether it answered. One that did not is
+/// reset once more, so that it waits for a start-up with nothing
+/// running, and is left so.
+///
+/// # Errors
+/// [`BadPage`], and nothing sent.
+pub fn start(s: &mut impl Starter, id: u32, page: u64, hosted: bool) -> Result<bool, BadPage> {
+    let number = u8::try_from(page >> 12).map_err(|_| BadPage(page))?;
+    if page & 0xfff != 0 || number == 0 {
+        return Err(BadPage(page));
+    }
+    s.command(command::init(id));
+    s.command(command::init_end(id));
+    s.wait(AFTER_INIT);
+    for _ in 0..2 {
+        s.command(command::start(id, number));
+        s.wait(AFTER_START);
+    }
+    let looks = if hosted { ANSWER_HOSTED } else { ANSWER }.wrapping_div(LOOK);
+    for _ in 0..looks {
+        if s.answered() {
+            return Ok(true);
+        }
+        s.wait(LOOK);
+    }
+    if s.answered() {
+        return Ok(true);
+    }
+    s.command(command::init(id));
+    Ok(false)
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::panic
+)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::vec::Vec;
+
+    /// A controller: its registers, every write in order, and bits
+    /// that do not stay.
+    #[derive(Default)]
+    struct Controller {
+        held: BTreeMap<u32, u64>,
+        writes: Vec<(u32, u64)>,
+        /// Bits of a register that are lost when written.
+        lost: BTreeMap<u32, u64>,
+    }
+
+    impl Registers for Controller {
+        fn cr0(&self) -> u64 {
+            0
+        }
+        fn set_cr0(&mut self, _: u64) {}
+        fn cr4(&self) -> u64 {
+            0
+        }
+        fn set_cr4(&mut self, _: u64) {}
+        fn msr(&self, number: u32) -> u64 {
+            *self.held.get(&number).unwrap_or(&0)
+        }
+        fn set_msr(&mut self, number: u32, value: u64) {
+            self.writes.push((number, value));
+            let lost = *self.lost.get(&number).unwrap_or(&0);
+            self.held.insert(number, value & !lost);
+        }
+    }
+
+    fn controller(base: u64, id: u64, local_vectors: u64) -> Controller {
+        let mut c = Controller::default();
+        c.held.insert(msr::BASE, base);
+        c.held.insert(msr::ID, id);
+        c.held
+            .insert(msr::VERSION, 0x15 | (local_vectors - 1) << 16);
+        c
+    }
+
+    #[test]
+    fn the_controller_is_turned_on_masked_with_its_number_checked() {
+        // As a processor leaves reset: on, not in x2APIC mode, six
+        // local vectors.
+        let mut c = controller(0xfee0_0000 | ENABLED | 1 << 8, 3, 6);
+        assert_eq!(on(&mut c, 3), Ok(()));
+        assert_eq!(
+            c.writes,
+            [
+                (msr::BASE, 0xfee0_0000 | ENABLED | X2 | 1 << 8),
+                (0x832, MASKED),
+                (0x835, MASKED),
+                (0x836, MASKED),
+                (0x837, MASKED),
+                (0x834, MASKED),
+                (0x833, MASKED),
+                (msr::TASK_PRIORITY, 0),
+                (msr::SPURIOUS, 0x1ff),
+            ]
+        );
+        // A controller with fewer local vectors is not written where
+        // it has none (that would be a fault), one with all seven is
+        // masked in all.
+        let mut c = controller(ENABLED | X2, 0, 4);
+        assert_eq!(on(&mut c, 0), Ok(()));
+        let local: Vec<u32> = c
+            .writes
+            .iter()
+            .map(|w| w.0)
+            .filter(|n| *n != 0x808 && *n != 0x80f)
+            .collect();
+        assert_eq!(local, [0x832, 0x835, 0x836, 0x837]);
+        let mut c = controller(ENABLED | X2, 0, 7);
+        assert_eq!(on(&mut c, 0), Ok(()));
+        assert!(c.writes.contains(&(0x82f, MASKED)));
+    }
+
+    /// Left in x2APIC mode by the firmware: the base register is not
+    /// written at all.
+    #[test]
+    fn a_controller_already_in_its_mode_is_not_switched_again() {
+        let mut c = controller(0xfee0_0000 | ENABLED | X2, 300, 7);
+        assert_eq!(on(&mut c, 300), Ok(()));
+        assert!(c.writes.iter().all(|w| w.0 != msr::BASE));
+    }
+
+    #[test]
+    fn a_controller_that_does_not_take_its_values_is_refused() {
+        // The mode bit does not stay.
+        let mut c = controller(ENABLED, 0, 6);
+        c.lost.insert(msr::BASE, X2);
+        assert_eq!(on(&mut c, 0), Err(Refused::Mode(ENABLED)));
+        assert_eq!(c.writes.len(), 1);
+        // Another number than the processor's own: nothing more is
+        // written.
+        let mut c = controller(ENABLED | X2, 5, 6);
+        assert_eq!(on(&mut c, 4), Err(Refused::Number { said: 4, read: 5 }));
+        assert!(c.writes.is_empty());
+        // The switch does not stay on.
+        let mut c = controller(ENABLED | X2, 0, 6);
+        c.lost.insert(msr::SPURIOUS, SWITCH);
+        assert_eq!(on(&mut c, 0), Err(Refused::Spurious(0xff)));
+    }
+
+    #[test]
+    fn the_commands_are_the_processors_manuals() {
+        assert_eq!(command::init(7), 0x7_0000_c500);
+        assert_eq!(command::init_end(7), 0x7_0000_8500);
+        assert_eq!(command::start(0x1_0002, 0x9f), 0x1_0002_0000_469f);
+        assert_eq!(command::nmi(1), 0x1_0000_4400);
+        assert_eq!(command::fixed(2, 0xf0), 0x2_0000_00f0);
+    }
+
+    /// What was done to a processor, in order.
+    #[derive(Debug, PartialEq, Eq, Clone, Copy)]
+    enum Did {
+        Command(u64),
+        Wait(u64),
+    }
+
+    struct Machine {
+        did: Vec<Did>,
+        /// The processor answers once this many microseconds have
+        /// passed since the first start-up, if ever.
+        answers_after: Option<u64>,
+        since_start: Option<u64>,
+    }
+
+    impl Starter for Machine {
+        fn command(&mut self, word: u64) {
+            if word & 0x700 == 0x600 && self.since_start.is_none() {
+                self.since_start = Some(0);
+            }
+            self.did.push(Did::Command(word));
+        }
+        fn wait(&mut self, micros: u64) {
+            if let Some(since) = &mut self.since_start {
+                *since += micros;
+            }
+            self.did.push(Did::Wait(micros));
+        }
+        fn answered(&mut self) -> bool {
+            matches!((self.answers_after, self.since_start), (Some(after), Some(since)) if since >= after)
+        }
+    }
+
+    fn machine(answers_after: Option<u64>) -> Machine {
+        Machine {
+            did: Vec::new(),
+            answers_after,
+            since_start: None,
+        }
+    }
+
+    #[test]
+    fn a_processor_is_started_by_reset_and_two_start_ups_and_waited_for() {
+        let mut m = machine(Some(1_000));
+        assert_eq!(start(&mut m, 2, 0x8000, false), Ok(true));
+        let first = [
+            Did::Command(command::init(2)),
+            Did::Command(command::init_end(2)),
+            Did::Wait(10_000),
+            Did::Command(command::start(2, 8)),
+            Did::Wait(200),
+            Did::Command(command::start(2, 8)),
+            Did::Wait(200),
+        ];
+        assert_eq!(m.did[..7], first);
+        // It answered 1 ms after the first start-up: six looks of
+        // 100 µs after the 400 µs of the two waits, and no more.
+        assert_eq!(m.did[7..], [Did::Wait(100); 6]);
+    }
+
+    #[test]
+    fn a_processor_that_does_not_answer_is_reset_and_left() {
+        for (hosted, micros) in [(false, 100_000u64), (true, 5_000_000)] {
+            let mut m = machine(None);
+            assert_eq!(start(&mut m, 9, 0x1000, hosted), Ok(false));
+            let waited: u64 = m.did[7..]
+                .iter()
+                .map(|d| match d {
+                    Did::Wait(micros) => *micros,
+                    Did::Command(_) => 0,
+                })
+                .sum();
+            assert_eq!(waited, micros);
+            assert_eq!(m.did.last(), Some(&Did::Command(command::init(9))));
+            // That reset is the only command after the start-ups.
+            let commands = m
+                .did
+                .iter()
+                .filter(|d| matches!(d, Did::Command(_)))
+                .count();
+            assert_eq!(commands, 5);
+            // One that answers just inside its time is taken.
+            let mut m = machine(Some(micros + 400));
+            assert_eq!(start(&mut m, 9, 0x1000, hosted), Ok(true));
+            assert_ne!(m.did.last(), Some(&Did::Command(command::init(9))));
+        }
+    }
+
+    #[test]
+    fn a_start_page_that_cannot_be_named_sends_nothing() {
+        for page in [0u64, 0x10_0000, 0x8001, 0x1_0000_8000] {
+            let mut m = machine(Some(0));
+            assert_eq!(start(&mut m, 1, page, false), Err(BadPage(page)));
+            assert!(m.did.is_empty());
+        }
+        let mut m = machine(Some(0));
+        assert_eq!(start(&mut m, 1, 0xf_f000, false), Ok(true));
+        assert_eq!(m.did[3], Did::Command(command::start(1, 0xff)));
+    }
+}

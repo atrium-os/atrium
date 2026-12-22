@@ -10,7 +10,9 @@
 #![no_std]
 
 pub mod acpi;
+pub mod alike;
 pub mod amdvi;
+pub mod apic;
 pub mod descriptors;
 pub mod elf;
 pub mod extended;

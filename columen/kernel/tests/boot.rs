@@ -112,6 +112,9 @@ struct Machine {
     time_leaf: Option<[u32; 4]>,
     /// The number this processor has at its interrupt controller.
     apic: u32,
+    /// What a hypervisor says of the time counter, in kHz, if the
+    /// processor runs under one.
+    hosted_khz: Option<u32>,
     /// The power management timer: its port, how often the time
     /// counter counts in a second, and how many nanoseconds a look
     /// at either clock takes.
@@ -229,10 +232,21 @@ impl Platform for Machine {
         let mut r = match leaf {
             0 => [if self.time_leaf.is_some() { 0x15 } else { 0xd }, 0, 0, 0],
             0x15 if self.time_leaf.is_some() => self.time_leaf.unwrap_or([0; 4]),
+            0x4000_0000 if self.hosted_khz.is_some() => [0x4000_0010, 0, 0, 0],
+            0x4000_0010 => [self.hosted_khz.unwrap_or(0), 0, 0, 0],
             1 => [
                 0,
                 self.apic << 24,
-                1 << 21 | 1 << 24 | 1 << 26 | 1 << 28 | 1 << 30,
+                1 << 21
+                    | 1 << 24
+                    | 1 << 26
+                    | 1 << 28
+                    | 1 << 30
+                    | if self.hosted_khz.is_some() {
+                        1 << 31
+                    } else {
+                        0
+                    },
                 1 << 4 | 1 << 5 | 1 << 9 | 1 << 13 | 1 << 16,
             ],
             7 => [0, 1 << 0 | 1 << 7 | 1 << 16 | 1 << 18 | 1 << 20, 1 << 2, 0],
@@ -542,6 +556,7 @@ fn machine_with_tables_at(map: &[Region], processors: u8, acpi: u64) -> Machine 
         time_leaf: None,
         apic: 0,
         power: None,
+        hosted_khz: None,
         nanos: Cell::new(0),
         clock_looks: Cell::new(0),
         state: (0, 0),
@@ -3938,6 +3953,21 @@ fn the_time_counters_rate_is_measured_where_the_processor_does_not_say() {
         (Some((3_000_000_000, false)), 3_000_000_000, 0)
     );
     assert!(log.contains("times a second, the processor says"));
+    // Under a hypervisor that says the rate: that, said so, and no
+    // look at any clock; the root task is told it like any other.
+    let mut m = machine(&map, 2);
+    firmware_with(&m.memory, 2, true, &[fixed_table(0x608, None)]);
+    m.power = Some((0x608, hz, 300));
+    m.hosted_khz = Some(4_400_000);
+    let (booted, log) = run(&mut m);
+    let b = booted.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
+    assert_eq!(
+        (b.facts.time, b.told.time_hz, m.clock_looks.get()),
+        (Some((4_400_000_000, false)), 4_400_000_000, 0)
+    );
+    assert!(log.contains(
+        "columen: the time counter counts 4400000000 times a second, the hypervisor says"
+    ));
     // A timer in memory, or no table: not looked at, no rate.
     for table in [Some(fixed_table(0x608, Some(0))), None] {
         let (time, told, looks, log) = with(table, Some((0x608, hz, 300)), false);

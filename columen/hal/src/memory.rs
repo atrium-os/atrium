@@ -198,11 +198,30 @@ impl Free {
     /// # Errors
     /// As [`Free::from_map`].
     pub fn from_regions(map: impl Iterator<Item = Region> + Clone) -> Result<Free, Error> {
+        Free::between(map, LOWEST, limit())
+    }
+
+    /// What the map calls free in the first megabyte, but for the
+    /// first page: never handed to anybody, and looked at only for
+    /// the one page a processor must start on, which has to be down
+    /// there (hardware layer design §5c, H4-4).
+    ///
+    /// # Errors
+    /// As [`Free::from_map`].
+    pub fn low(map: impl Iterator<Item = Region> + Clone) -> Result<Free, Error> {
+        Free::between(map, PAGE, LOWEST)
+    }
+
+    fn between(
+        map: impl Iterator<Item = Region> + Clone,
+        lowest: u64,
+        highest: u64,
+    ) -> Result<Free, Error> {
         let mut free = Free::none();
         for r in map.clone().filter(|r| r.free() && r.bytes != 0) {
             let end = r.base.checked_add(r.bytes).ok_or(Error::BadRegion)?;
-            let start = up(r.base).ok_or(Error::BadRegion)?.max(LOWEST);
-            let end = down(end).min(limit());
+            let start = up(r.base).ok_or(Error::BadRegion)?.max(lowest);
+            let end = down(end).min(highest);
             if start < end {
                 free.add(start, end)?;
             }
@@ -325,6 +344,33 @@ impl Free {
             let end = at.checked_add(bytes)?;
             // A piece above and a piece below may both remain: one
             // more range than before, for which there must be room.
+            if s < at && end < e && self.count >= MAX_RANGES {
+                continue;
+            }
+            self.remove(at, end).ok()?;
+            return Some(at);
+        }
+        None
+    }
+
+    /// Take `pages` whole pages that end at or below `limit`, as high
+    /// as there are any, and say where. For the few things a
+    /// processor must find low down: the page it starts on, below
+    /// 1 MiB, and tables it loads with 32 bits. `None`, and nothing
+    /// taken, if there is no such room.
+    pub fn take_below(&mut self, limit: u64, pages: u64) -> Option<u64> {
+        let bytes = pages.checked_mul(PAGE).filter(|bytes| *bytes != 0)?;
+        let mut i = self.count;
+        while i > 0 {
+            i = i.saturating_sub(1);
+            let &(s, e) = self.ranges.get(i)?;
+            let Some(at) = e.min(limit).checked_sub(bytes).map(|at| at & !(PAGE - 1)) else {
+                continue;
+            };
+            if at < s {
+                continue;
+            }
+            let end = at.checked_add(bytes)?;
             if s < at && end < e && self.count >= MAX_RANGES {
                 continue;
             }
@@ -571,6 +617,37 @@ mod tests {
         assert_eq!(Free::from_map(&map).unwrap().ranges().count(), MAX_RANGES);
         map.push(kept(40 * M, 1));
         assert_eq!(Free::from_map(&map), Err(Error::TooMany));
+    }
+
+    /// What the map calls free in the first megabyte is never in the
+    /// free memory, and is found apart, without the first page and
+    /// without what anything else in the map touches. What is taken
+    /// below a limit ends at or below it, is as high as that allows,
+    /// and is free no more.
+    #[test]
+    fn the_first_megabyte_is_looked_at_apart_and_taken_from_the_top() {
+        let map = [
+            free(0, 0x8_f000),
+            kept(0x8_f000, 0x7_1000),
+            kept(0x3000, 0x1000),
+            free(M, 63 * M),
+        ];
+        let mut f = Free::from_map(&map).unwrap();
+        assert_eq!(f.take_below(M, 1), None);
+        let mut low = Free::low(map.iter().copied()).unwrap();
+        assert_eq!(ranges(&low), [(0x1000, 0x3000), (0x4000, 0x8_f000)]);
+        assert_eq!(low.take_below(M, 1), Some(0x8_e000));
+        assert!(!low.holds(0x8_e000, PAGE) && low.holds(0x8_d000, PAGE));
+        assert_eq!(low.take_below(0x3800, 2), Some(0x1000));
+        assert_eq!(low.take_below(0x3800, 1), None);
+        assert_eq!(low.take_below(M, 0), None);
+        // A limit inside a range, and nothing where nothing is free.
+        let before = f.bytes();
+        assert_eq!(f.take_below(2 * M + 0x800, 4), Some(2 * M - 0x4000));
+        assert_eq!(f.bytes(), before - 4 * PAGE);
+        assert_eq!(f.take_below(M + 0x800, 1), None);
+        let none = Free::low([kept(0, M), free(M, M)].into_iter()).unwrap();
+        assert_eq!(none.bytes(), 0);
     }
 
     #[test]

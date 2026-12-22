@@ -657,6 +657,66 @@ pub struct Found {
     pub bytes: u64,
 }
 
+/// How many pages the table a starting processor loads takes: one
+/// of each level.
+pub const START_TABLES: u64 = 4;
+
+/// Make the table a processor loads while it starts (hardware layer
+/// design §5c, H4-4): the kernel's half as `kernel_root` has it, and
+/// below it one page and nothing else, the start page at its own
+/// address, to read and run and not to write. The four pages at
+/// `tables` become the table; all of them are written whole. Returns
+/// the top table, which is the first.
+///
+/// # Errors
+/// [`Error::BadAddress`] unless `page` is a page's address below
+/// 1 MiB and not 0, and the tables lie below 4 GiB, where a processor
+/// that has not yet 64 bits can name them; [`Error::NoMemory`] where a
+/// word cannot be reached.
+pub fn start_table(
+    p: &mut impl Pages,
+    kernel_root: u64,
+    tables: u64,
+    page: u64,
+) -> Result<u64, Error> {
+    const LOW: u64 = 1 << 20;
+    const NAMED_IN_32_BITS: u64 = 1 << 32;
+    if page == 0 || !page.is_multiple_of(PAGE) || page >= LOW {
+        return Err(Error::BadAddress(page));
+    }
+    let end = START_TABLES
+        .checked_mul(PAGE)
+        .and_then(|bytes| tables.checked_add(bytes));
+    if !tables.is_multiple_of(PAGE) || tables == 0 || end.is_none_or(|end| end > NAMED_IN_32_BITS) {
+        return Err(Error::BadAddress(tables));
+    }
+    let level = |n: u64| n.checked_mul(PAGE).and_then(|at| tables.checked_add(at));
+    let (Some(top), Some(third), Some(second), Some(first)) =
+        (level(0), level(1), level(2), level(3))
+    else {
+        return Err(Error::BadAddress(tables));
+    };
+    for table in [top, third, second, first] {
+        for i in 0..512 {
+            let at = entry_at(table, i).ok_or(Error::NoMemory)?;
+            p.store(at, 0).ok_or(Error::NoMemory)?;
+        }
+    }
+    for i in 256..512 {
+        let from = entry_at(kernel_root, i).ok_or(Error::NoMemory)?;
+        let to = entry_at(top, i).ok_or(Error::NoMemory)?;
+        let word = p.load(from).ok_or(Error::NoMemory)?;
+        p.store(to, word).ok_or(Error::NoMemory)?;
+    }
+    for (table, next) in [(top, third), (third, second), (second, first)] {
+        p.store(table, next | bit::PRESENT | bit::WRITE)
+            .ok_or(Error::NoMemory)?;
+    }
+    let leaf = entry_at(first, index(page, 1)).ok_or(Error::NoMemory)?;
+    p.store(leaf, page | bit::PRESENT).ok_or(Error::NoMemory)?;
+    Ok(top)
+}
+
 /// Walk the tables as the processor does. `None` if nothing is
 /// mapped at `virt`, or the address is not one the processor takes.
 #[must_use]
@@ -744,6 +804,67 @@ mod tests {
             *self.words.get_mut(&at)? = word;
             Some(())
         }
+    }
+
+    /// The table a starting processor loads has the kernel's half
+    /// and, below it, the start page at its own address to run and
+    /// read, and not one other page.
+    #[test]
+    fn a_starting_processors_table_maps_its_page_and_the_kernel_and_nothing_else() {
+        let mut a = Arena::new(16);
+        let root = new_root(&mut a).unwrap();
+        map_direct(&mut a, root, 0, HUGE).unwrap();
+        let tables = a.page().unwrap();
+        for _ in 1..START_TABLES {
+            a.page().unwrap();
+        }
+        // The pages hold what was there before.
+        for i in 0..START_TABLES * 512 {
+            a.store(tables + i * 8, 0xdead_beef_dead_beef).unwrap();
+        }
+        let page = 0x9_f000;
+        let top = start_table(&mut a, root, tables, page).unwrap();
+        assert_eq!(top, tables);
+        let found = walk(&a, top, page).unwrap();
+        assert_eq!(
+            (found.phys, found.write, found.run, found.user, found.bytes),
+            (page, false, true, false, PAGE)
+        );
+        // The kernel's half is the kernel's, word for word.
+        for i in 256..512 {
+            assert_eq!(a.load(top + i * 8), a.load(root + i * 8));
+        }
+        assert_eq!(
+            walk(&a, top, DIRECT + 0x1234_5000).map(|f| f.phys),
+            Some(0x1234_5000)
+        );
+        // Below it: one entry in each table, and that is all.
+        for (n, at) in [(0u64, 0u64), (1, 0), (2, 0), (3, page >> 12)] {
+            let table = tables + n * PAGE;
+            let half = if n == 0 { 256 } else { 512 };
+            let present: std::vec::Vec<u64> = (0..half)
+                .filter(|i| a.load(table + i * 8).unwrap() & bit::PRESENT != 0)
+                .collect();
+            assert_eq!(present, [at], "table {n}");
+        }
+        for near in [page - PAGE, page + PAGE, 0, 0x10_0000] {
+            assert!(walk(&a, top, near).is_none());
+        }
+        // A page that cannot be started on, or tables a processor
+        // cannot name yet: nothing is written.
+        let before = a.words.clone();
+        for bad in [0u64, 0x10_0000, 0x9_f800] {
+            assert_eq!(
+                start_table(&mut a, root, tables, bad),
+                Err(Error::BadAddress(bad))
+            );
+        }
+        let high = (1u64 << 32) - 3 * PAGE;
+        assert_eq!(
+            start_table(&mut a, root, high, page),
+            Err(Error::BadAddress(high))
+        );
+        assert_eq!(a.words, before);
     }
 
     /// A page in the window can be read and nothing else, the look at

@@ -45,7 +45,7 @@ import sys
 BOOT_ONLY = {
     r"^_start$": 40960,
     r"^columen_kernel::boot::<": 65536,
-    r"^<columen_hal::memory::Free>::(from_regions|mapped|reserved)::<": 8192,
+    r"^<columen_hal::memory::Free>::(from_regions|between|mapped|reserved)::<": 8192,
     # The first cell's builder, which `_start` calls before it leaves the
     # loader's stack.
     r"^columen_kernel::first::build(_from)?::<": 16384,

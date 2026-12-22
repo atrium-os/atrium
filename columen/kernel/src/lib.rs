@@ -558,6 +558,11 @@ pub fn boot<P: Platform>(
     // else measured against the power management timer, else not
     // known. Never a guess.
     let said = features::time_hz(|leaf, subleaf| p.cpuid(leaf, subleaf));
+    // Under a hypervisor that says it, the hypervisor's word (quirks
+    // register, Q-8): it is trusted with everything anyway.
+    let hosted = features::hypervisor_hz(|leaf, subleaf| p.cpuid(leaf, subleaf));
+    let from_host = said.is_none() && hosted.is_some();
+    let said = said.or(hosted);
     let measured = match (said, power) {
         (None, Some(timer)) => {
             struct Two<'a, P>(&'a mut P, u16);
@@ -575,6 +580,9 @@ pub fn boot<P: Platform>(
     };
     let time_hz = said.or(measured);
     match (said, measured, power) {
+        (Some(hz), _, _) if from_host => {
+            say!("columen: the time counter counts {hz} times a second, the hypervisor says");
+        }
         (Some(hz), _, _) => {
             say!("columen: the time counter counts {hz} times a second, the processor says");
         }

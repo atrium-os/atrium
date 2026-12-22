@@ -3298,10 +3298,23 @@ Review of 2de36fe (no High). Asked for and built:
   stack frame can be kept, and the core leave the kernel with the lock;
   now asked on every way out, with a smoke image that keeps it.
   **C-H4-5 (the review's, Low, fixed):** a refused give was silent in
-  `Drop`; now the giving core stops the machine there.
+  `Drop`; now the giving core stops the machine there. Both closed by
+  the review of c874d89.
+- **The quirks register (design §5d), reviewed 2026-12-22:** nothing
+  wrong as written; Q-5 (no xAPIC fallback) and Q-13 (no errata table
+  yet) accepted for this step, the table being a gate before any claim
+  about bare metal beyond the machines run on. Five rows added at the
+  review's word: MTRRs and microcode revision compared per processor,
+  SMT siblings (decided: started, not co-scheduled, enforced by the
+  scheduler), no page below 1 MiB, Zen 5 `RDSEED`.
 - **Step H4, part 3, first half (design §10q):** the rate of the time
   counter, measured. **C-H4-6 (Low, open, mine):** a measured rate is not
   marked as measured in the boot information (no header word for it).
+- **Step H4, part 3, the host side of starting processors (design
+  §10r):** the controller's switch-on, the start sequence, the start
+  table, the page below 1 MiB, the comparison of processors, the
+  hypervisor's rate leaf. Not used by the image yet. 25 planted faults,
+  all found.
 - A fault of the first program stops the machine until faults are messages:
   accepted, the root task is in the critical set.
 

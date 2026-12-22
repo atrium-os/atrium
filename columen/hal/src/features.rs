@@ -161,6 +161,26 @@ pub fn hypervisor(cpuid: impl Fn(u32, u32) -> [u32; 4]) -> bool {
     c & (1 << 31) != 0
 }
 
+/// The rate of the time counter as a hypervisor says it (quirks
+/// register, Q-8): KVM, VMware and Hyper-V give it in kHz in leaf
+/// 0x4000_0010, where the highest hypervisor leaf reaches that far.
+/// None on a machine, and where the hypervisor does not say.
+#[must_use]
+pub fn hypervisor_hz(cpuid: impl Fn(u32, u32) -> [u32; 4]) -> Option<u64> {
+    const FIRST: u32 = 0x4000_0000;
+    const TIMING: u32 = 0x4000_0010;
+    if !hypervisor(&cpuid) {
+        return None;
+    }
+    let [highest, ..] = cpuid(FIRST, 0);
+    // A highest leaf far from the first is not a count of leaves.
+    if !(TIMING..FIRST.saturating_add(0x1_0000)).contains(&highest) {
+        return None;
+    }
+    let [khz, ..] = cpuid(TIMING, 0);
+    u64::from(khz).checked_mul(1000).filter(|hz| *hz != 0)
+}
+
 /// The number the processor that is asked has at its interrupt
 /// controller: the 32 bits of the topology leaf where there is one,
 /// else the 8 of the first leaf.
@@ -791,6 +811,30 @@ mod tests {
                 .collect::<Vec<_>>(),
             [Feature::Smap]
         );
+    }
+
+    #[test]
+    fn a_hypervisor_says_the_time_counters_rate_in_its_own_leaf() {
+        let with = |hosted: bool, highest: u32, khz: u32| {
+            hypervisor_hz(move |l, _| match l {
+                1 => [0, 0, if hosted { 1 << 31 } else { 0 }, 0],
+                0x4000_0000 => [highest, 0, 0, 0],
+                0x4000_0010 => [khz, 1_000_000, 0, 0],
+                _ => [0; 4],
+            })
+        };
+        assert_eq!(with(true, 0x4000_0010, 4_400_000), Some(4_400_000_000));
+        assert_eq!(with(true, 0x4000_0020, 2_100_001), Some(2_100_001_000));
+        // On a machine those leaves are whatever the processor
+        // answers for a leaf it does not have: not read.
+        assert_eq!(with(false, 0x4000_0010, 4_400_000), None);
+        // The hypervisor's leaves do not reach it, or say nothing,
+        // or the highest leaf is no hypervisor's count.
+        assert_eq!(with(true, 0x4000_000f, 4_400_000), None);
+        assert_eq!(with(true, 0x4000_0001, 4_400_000), None);
+        assert_eq!(with(true, 0x4000_0010, 0), None);
+        assert_eq!(with(true, 0, 4_400_000), None);
+        assert_eq!(with(true, u32::MAX, 4_400_000), None);
     }
 
     #[test]

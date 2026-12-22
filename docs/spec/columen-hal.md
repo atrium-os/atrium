@@ -799,6 +799,21 @@ has a row or stops the boot.
 | Q-15 | Stopping processors with `MWAIT` is broken on some models (Apollo Lake); FreeBSD keeps a flag. | Columen stops with `hlt` in a loop with interrupts off, after an NMI; no `MWAIT` anywhere yet. Recorded for the idle states' step. | smoke (part 4) |
 | Q-16 | The local controller's page is kept mapped uncached even in x2APIC mode, "to work around errata present on all Intel processors". | The kernel maps nothing at the controller's address and that address is in the list the firmware window never opens (`WINDOW_NEVER`); the direct map covers memory only. So no cached mapping of it exists. | host (already: the window's tests) |
 
+**Added by the review of this register (2026-12-22; nothing wrong as
+written, Q-5 and Q-13 accepted for this step).** Sources: Linux's
+"inconsistent MTRRs" warning, vendor notices.
+
+| # | What was learned | Columen | Tested by |
+|---|---|---|---|
+| Q-23 | Firmware sometimes leaves a started processor's memory type ranges (MTRRs) unlike the boot processor's. The window on the firmware's tables and the rule that the same memory has the same caching everywhere (C-H2-5) rest on MTRRs and the page attribute table agreeing on every core. | A started processor reads its MTRR default type, its variable ranges and its fixed ranges and compares them with the boot processor's, read at boot; one that differs is left out, with the first register that differs said. Nothing is copied over. | host: a second processor with one range changed |
+| Q-24 | Mitigations come with microcode the firmware loads, and firmware has updated only the boot processor. | Each processor's microcode revision (MSR 0x8b) is read and said; one whose revision is not the boot processor's is left out. The errata table (Q-13), when it exists, names a least revision per row. | host |
+| Q-25 | Threads of one core (SMT) share predictors and caches. The kernel spec says no two personas share a core's threads. | Decided for this step: every listed thread is started, and nothing co-schedules, so two cells on sibling threads can share a predictor until the scheduler's step, which is where the rule is enforced (a core's threads go to one persona or stay idle). Said in the boot line that counts the processors. Only a test image runs code on a second processor in this step (H4-7). | - |
+| Q-26 | Firmware may leave no usable page below 1 MiB. | Then no further processor is started, said, and the boot goes on with one. Not a stop. | host: a map with nothing free below 1 MiB |
+| Q-27 | AMD reported in 2025 that `RDSEED` on Zen 5 can return 0 while saying it succeeded. | The rule that passes over 0, all ones and a repeat (H2) covers it and is kept for that reason: it is not a nicety to simplify away. | host (already: the key's tests) |
+
+**A gate for later:** no claim about bare metal beyond the machines a
+step was run on before the errata table of Q-13 exists.
+
 **Under a hypervisor.**
 
 | # | What was learned | Columen | Tested by |
@@ -2210,6 +2225,43 @@ where nothing counts ends its waits). 6 planted faults, all found, one
 after the test's timer was made to go round. Emulator: 2,100,00x,xxx
 counts a second in five boots of one run, within 5 parts in a million of
 each other (TCG; not a product number).
+
+### 10r. As built (H4, part 3, the host side of starting processors, 2026-12-22)
+
+What decides, written and tested on the host before any of it runs on a
+processor. The image uses none of it yet.
+
+- **`features::hypervisor_hz`** (Q-8): the time counter's rate from leaf
+  0x4000_0010 where the processor says it runs under a hypervisor and the
+  hypervisor's leaves reach that far. The boot takes it after CPUID 0x15
+  and before measuring, and says "the hypervisor says". QEMU's software
+  emulation has no such leaf, so the smoke boot still measures.
+- **`hal::apic`**: `on(registers, number)` puts the controller in x2APIC
+  mode by setting bits only and not at all where the firmware left it so
+  (Q-7), compares the controller's number with the processor's (H4-3),
+  masks the local vectors the controller says it has and no others (a
+  write to one that is not there is a fault), and sets the spurious
+  vector with the switch on, read back. `command::{init, init_end, start,
+  nmi, fixed}` are the command words. `start(starter, id, page, hosted)`
+  is the sequence of Q-1 and the wait of Q-2 over a trait for the command
+  register, the waiting and the answer; a processor that does not answer
+  is reset once more and left.
+- **`paging::start_table`**: the four pages a starting processor loads:
+  the kernel's half word for word, and below it the start page at its own
+  address, to read and run, not written, and no other page. Refuses a
+  page not below 1 MiB and tables not below 4 GiB.
+- **`Free::low`, `Free::take_below`**: what the map calls free in the
+  first megabyte is still never in the free memory; it is looked at apart
+  (without the first page, without what anything else in the map
+  touches) for the one page a processor starts on (Q-26).
+- **`hal::alike::Likeness`** (Q-23, Q-24): the microcode's revision, the
+  page attribute table, and the memory type ranges (capability, default,
+  fixed, variable) of one processor; `differs` names the first register in
+  which another is unlike. The revision is read as each maker says (a
+  write of zero and the signature first on Intel's, no write elsewhere);
+  registers the processor does not have are not read.
+
+Checked: 25 planted faults, all found.
 
 ## 11. How it is checked
 
