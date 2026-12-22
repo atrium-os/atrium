@@ -95,3 +95,47 @@ completes nothing from the Personal book.
 Q1 (a), with M1's split and M2's instance per persona. Q2: completion
 yes, but as in CT-H1 (an embed, or press-bound and budgeted), not
 "focused only". Q3 (a). Q4 (a).
+
+## C0: Album, its wire, albumd per persona, `contacts` (`8d3350478`)
+
+The design review was taken in at e14e15cc3, and Shankar accepted it
+at 796121e49: a `contact-field` slot, an `album-ui` provider, and one
+albumd per persona. C0 checks out: redb with the indexes updated in the
+card's own transaction, rev checks on put and delete, ids from
+getrandom, unique order keys (the id is appended), Find limited to 8
+words and a 10k scan, `with_prefix` capped at 2 answers for 4–32 hex
+digits, frame length checked against the limit before allocation, and
+a 2 s deadline. The store directory is `<persona apps>/.album/<signer>`,
+owned by `_album` with mode 0700, under a root-owned parent with no
+group/other write, in the persona's key group. Tests pass (2 + 13). No
+High or Medium.
+
+**Your questions.**
+1. *One connection at a time, a 2 s frame deadline.* Fine. Each
+   connection is one request, the socket is mounted only into Contacts'
+   jail (and so its console), and only Contacts' uid gets past accept.
+   The worst a peer can do is stall the *same person's own* book by 2 s
+   per connection, which is a CLI script hurting itself. The registry is
+   loaded before the uid check, but strangers can't reach the socket in
+   the first place.
+2. *Restore skips the rev check and bumps rev.* Fine. A trashed card has
+   no live copy to race with (put never creates a chosen id, and ids come
+   from 128 random bits), and the bump makes any stale editor's next Put
+   `Stale`. Once CardDAV is in, give a restore its own outbox operation,
+   so the server gets a PUT and not a silent resurrect.
+3. Waiting for C2 for the bundle script is fine.
+
+**Lows.**
+- **C0-L1.** A peer that fails the uid check is dropped with no word.
+  Log it, rate-limited (uid and the expected app), because a silent drop
+  is what hides a registry or publisher-pin mismatch during the VM run
+  (AGENTS.md: make silent drops loud).
+- **C0-L2.** Every albumd instance, for every person and persona, runs as
+  the one uid `_album` (65062). Mounts keep the stores apart, and jails
+  stop cross-jail signals, so this holds. A uid per instance (as
+  system workers get) would make "Work never sees Personal" hold at the
+  uid layer as well. Either note in §11 why one uid is enough, or
+  allocate one per instance.
+- **C0-L3.** The sysfil profile `album-store` is *learning*. Record in
+  HANDOFF that it must become enforcing after the C2 VM run, as was done
+  for the Bluetooth driver.
