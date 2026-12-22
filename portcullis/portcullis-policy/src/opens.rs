@@ -25,6 +25,11 @@ pub const NAVIGATOR: &str = "org.atrium.navigator";
 /// image decoder reads (D5).
 pub const IMAGE: &str = "org.atrium.image";
 
+/// Whether pictures open in Image before the person chooses. Off until
+/// Image's display run passes (image-viewer.md §6, review M3): until then
+/// the Navigator stays the default and Image is a choice in Open with.
+pub const IMAGE_IS_DEFAULT: bool = false;
+
 /// The picture types Image opens: what `org.atrium.image-decode` decodes.
 pub const IMAGE_TYPES: &[&str] = &["image/png", "image/jpeg", "image/gif", "image/webp", "image/svg+xml"];
 
@@ -32,7 +37,7 @@ pub const IMAGE_TYPES: &[&str] = &["image/png", "image/jpeg", "image/gif", "imag
 pub fn system_default(mime: &str) -> Option<&'static str> {
     let t = atrium_types::by_mime(mime)?;
     match (t.mime, t.family) {
-        (m, _) if IMAGE_TYPES.contains(&m) => Some(IMAGE),
+        (m, _) if IMAGE_TYPES.contains(&m) => Some(if IMAGE_IS_DEFAULT { IMAGE } else { NAVIGATOR }),
         ("application/pdf", _) => Some(NAVIGATOR),
         (
             "application/vnd.atrium.odiagram"
@@ -156,8 +161,9 @@ mod tests {
         assert_eq!(system_default("application/vnd.oasis.opendocument.spreadsheet"), Some(SHEETS));
         assert_eq!(system_default("text/csv"), Some(SHEETS));
         assert_eq!(system_default("application/pdf"), Some(NAVIGATOR));
-        assert_eq!(system_default("image/png"), Some(IMAGE));
-        assert_eq!(system_default("image/svg+xml"), Some(IMAGE));
+        let picture = if IMAGE_IS_DEFAULT { IMAGE } else { NAVIGATOR };
+        assert_eq!(system_default("image/png"), Some(picture));
+        assert_eq!(system_default("image/svg+xml"), Some(picture));
         // Types the decoder doesn't read stay with the Navigator.
         assert_eq!(system_default("image/tiff"), Some(NAVIGATOR));
         assert_eq!(system_default("application/x-executable"), None);
@@ -169,7 +175,8 @@ mod tests {
     fn pictures_go_to_image_and_back_to_the_navigator_without_it() {
         let d = Defaults::default();
         let both = |a: &str| a == IMAGE || a == NAVIGATOR;
-        assert_eq!(d.app_for("image/jpeg", both).as_deref(), Some(IMAGE));
+        let picture = if IMAGE_IS_DEFAULT { IMAGE } else { NAVIGATOR };
+        assert_eq!(d.app_for("image/jpeg", both).as_deref(), Some(picture));
         assert_eq!(d.app_for("image/jpeg", |a| a == NAVIGATOR).as_deref(), Some(NAVIGATOR));
         assert_eq!(d.app_for("image/jpeg", |_| false), None);
         // The fallback is for pictures only.
@@ -201,7 +208,7 @@ mod tests {
             assert_eq!(system_default(mime), Some(DIAGRAM), "expected DIAGRAM for {mime}");
         }
         // SVG is a picture, not a diagram: Image shows it (opening-files.md D5).
-        assert_eq!(system_default("image/svg+xml"), Some(IMAGE));
+        assert_ne!(system_default("image/svg+xml"), Some(DIAGRAM));
         // Non-diagram Document types stay routed to Write.
         assert_eq!(
             system_default("application/vnd.openxmlformats-officedocument.wordprocessingml.document"),

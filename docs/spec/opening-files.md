@@ -380,7 +380,7 @@ Files over that limit show an error and queue no job. Image previews print the d
 | D2 | May apps add their own types? | Not in v1; a new type is a system table update |
 | D3 | When extension and content disagree | Stop and ask, offering the type the bytes show and text; never open silently |
 | D4 | Wildcards in `[[opens]]` (`audio/*`) | No: the install screen lists exactly what an app opens |
-| D5 | Pictures until there is an image viewer | The Navigator's document worker; since 2026-12-21 Image ([image-viewer.md](image-viewer.md)) opens PNG, JPEG, GIF, WebP and SVG, and the Navigator stays the fallback when Image isn't installed |
+| D5 | Pictures until there is an image viewer | The Navigator's document worker; Image ([image-viewer.md](image-viewer.md)) opens PNG, JPEG, GIF, WebP and SVG. It becomes their default (`opens::IMAGE_IS_DEFAULT`) once its display run passes; until then the Navigator stays the default and Image is a choice in Open with |
 | D6 | Quick look in the first build | After T3: it needs `OpenFd` for embeds and is not needed to open files |
 | D7 | Who may change defaults | Scrinium's Open with sheet and Curia, each with a press token; never an app |
 | D8 | A file opened in an editor | Read-write descriptor only for `edit` types on a writable place; else read-only, and the editor offers Save As |
