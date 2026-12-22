@@ -210,3 +210,31 @@ and the peer's credentials, never from the post. `POST_MAX` is checked
 before decoding, and an answer goes only to the connection that posted
 (same owner, app and persona) as the doc says. A test where another
 connection of the same app tries to answer would be worth having.
+
+## K3 recheck and the capability (`5615b6c8c`)
+
+K3-M1, M2 and M3 are fixed. `NEAR` is one bound, now 5 min. Praeco owns
+the snooze. Posters take turns, and `posters_take_turns` fails with the
+keep-always mutant. The `alarms` capability is shown to the person
+("Ring alarms, even in quiet hours"), isn't in `part_of_system`, mounts
+only `praeco-alarm` read-only, and is in jaild's socket list.
+`ATRIUM_RESIDENT` comes from `background_allowed` on the installed
+manifest's hash, and an unreadable policy grants nothing. All suites
+pass: praeco 14+1+6+3+19, portcullis-jail, -policy 53, -toml.
+
+No new Medium. Lows:
+- **K3r-L1. The 13th Snooze stops the alarm.** After `SNOOZES`, `act`
+  treats Snooze as Stop, so someone half asleep who presses Snooze
+  silences it for good. Once snoozes run out, remove Snooze from the
+  card (or have it do nothing and keep the alarm sounding). Never make
+  it Stop.
+- **K3r-L2. Snoozed alarms count towards `PENDING`.** A snoozed
+  `Pending` stays in the queue, so a person with several alarms
+  snoozed at once can make Clock's next fresh alarm `Full`, which now
+  shows only as missed. Count snoozed ones on their own (bounded by
+  PENDING × SNOOZES, or 16), or leave them out of `PENDING`.
+- **For the wiring:** now that Praeco owns the snooze, Clock must not
+  snooze in its own model as well, or it rings twice. Clock's
+  `Book::snooze` should be used only for the ordinary-post fallback.
+  K3-L2 (Poster from the registry, POST_MAX before decode, answers only
+  to the posting connection) still applies.
