@@ -86,18 +86,24 @@ fn deleted_recipient() -> Recipient {
 
 const DELETED_MAGIC: &[u8; 4] = b"ADL1";
 
-/// What a Recently deleted item's scope keeps: when, where from, and the
-/// scope it had.
-fn deleted_scope(at: u64, from: &Recipient, scope: &[u8]) -> Vec<u8> {
+/// The most bytes of rows one list reply carries (one frame, with room).
+const PAGE_BYTES: usize = crate::proto::MAX_FRAME - 64;
+
+/// What a Recently deleted item's scope keeps: when, where from, the
+/// scope it had, and for a previous password the item it was replaced in.
+fn deleted_scope(at: u64, from: &Recipient, scope: &[u8], prev_of: Option<&ItemId>) -> Vec<u8> {
     let mut w = Writer::new();
     w.raw(DELETED_MAGIC);
     w.u64(at);
     from.encode(&mut w);
     w.bytes(scope);
+    if let Some(id) = prev_of {
+        w.raw(&id.0);
+    }
     w.buf
 }
 
-fn read_deleted(scope: &[u8]) -> Option<(u64, Recipient, Vec<u8>)> {
+fn read_deleted(scope: &[u8]) -> Option<(u64, Recipient, Vec<u8>, Option<ItemId>)> {
     let mut r = Reader::new(scope);
     if r.raw(4).ok()? != DELETED_MAGIC {
         return None;
@@ -105,8 +111,9 @@ fn read_deleted(scope: &[u8]) -> Option<(u64, Recipient, Vec<u8>)> {
     let at = r.u64().ok()?;
     let from = Recipient::decode(&mut r).ok()?;
     let scope = r.bytes(caps::SCOPE).ok()?.to_vec();
+    let prev_of = if r.remaining() == 0 { None } else { Some(ItemId(r.array::<16>().ok()?)) };
     r.end().ok()?;
-    Some((at, from, scope))
+    Some((at, from, scope, prev_of))
 }
 
 use arca_store::ItemMeta;
@@ -117,6 +124,18 @@ struct Deleted {
     at: u64,
     from: Recipient,
     scope: Vec<u8>,
+    prev_of: Option<ItemId>,
+}
+
+/// What a `PW_SET` on an existing item would do to Recently deleted.
+#[derive(PartialEq)]
+enum Keeps {
+    /// Nothing: no new value, or a previous one is kept already.
+    Nothing,
+    /// The old value goes there.
+    Old,
+    /// The old value goes there and the oldest item there goes for good.
+    OldAndEvicts,
 }
 
 impl State {
@@ -133,13 +152,15 @@ impl State {
         let mut r = Reader::new(body);
         match op {
             pw_op::PW_LIST | pw_op::PW_DELETED | pw_op::PW_PASSKEYS => {
-                if r.end().is_err() {
+                // Empty, or the row to start from.
+                let start = if r.remaining() == 0 { 0 } else { r.u32().map(|n| n as usize).unwrap_or(usize::MAX) };
+                if start == usize::MAX || r.end().is_err() {
                     return malformed();
                 }
                 match op {
-                    pw_op::PW_LIST => self.pw_list(user),
-                    pw_op::PW_DELETED => self.pw_deleted(user),
-                    _ => self.pw_passkeys(user),
+                    pw_op::PW_LIST => self.pw_list(user, start),
+                    pw_op::PW_DELETED => self.pw_deleted(user, start),
+                    _ => self.pw_passkeys(user, start),
                 }
             }
             pw_op::PW_REVEAL | pw_op::PW_DELETE | pw_op::PW_RESTORE | pw_op::PW_DELETE_PASSKEY => {
@@ -168,7 +189,7 @@ impl State {
                         tri!(self.make_room(user, &m.persona, m.class));
                         let Some(store) = self.stores.get_mut(user) else { return reply(status::LOCKED) };
                         let who = Access { persona: &m.persona, recipient: &m.recipient };
-                        let scope = deleted_scope((self.clock)(), &m.recipient, &m.scope);
+                        let scope = deleted_scope((self.clock)(), &m.recipient, &m.scope, None);
                         tri!(store.rehome(&id, &who, &deleted_recipient(), &scope));
                         self.handles.drop_item(&id);
                         ok(Vec::new())
@@ -202,15 +223,20 @@ impl State {
         let site = |m: &ItemMeta| sheet_text(&recipient_text(&m.recipient).unwrap_or_default());
         match op {
             pw_op::PW_SET => {
-                let (id, to) = Self::read_set_move(&mut r)?;
+                let (id, to, new_value) = Self::read_set_move(&mut r)?;
                 let m = self.find_sign_in(user, &id)?;
                 let now = recipient_text(&m.recipient)?;
+                let evicts = if self.keeps(user, &m, new_value) == Keeps::OldAndEvicts {
+                    ". Recently deleted is full, so the oldest item in it is erased"
+                } else {
+                    ""
+                };
                 if to == now {
-                    return Some(format!("Change the sign-in {} for {}", q(&m.account), site(&m)));
+                    return Some(format!("Change the sign-in {} for {}{evicts}", q(&m.account), site(&m)));
                 }
                 // The new site in arcad's own spelling, or no sheet at all.
                 let to = sheet_text(&recipient_text(&parse_recipient(&to)?)?);
-                Some(format!("Use the password of {} for {} instead of {}", q(&m.account), to, site(&m)))
+                Some(format!("Use the password of {} for {} instead of {}{evicts}", q(&m.account), to, site(&m)))
             }
             _ => {
                 let id = ItemId(r.array::<16>().ok()?);
@@ -229,14 +255,17 @@ impl State {
         }
     }
 
-    /// A `PW_SET` that moves an existing item: its id and the new recipient's text.
-    fn read_set_move(r: &mut Reader<'_>) -> Option<(ItemId, String)> {
+    /// A `PW_SET` on an existing item: its id, the recipient's text, and
+    /// whether it sets a new value.
+    fn read_set_move(r: &mut Reader<'_>) -> Option<(ItemId, String, bool)> {
         if r.u8().ok()? != 0 {
             return None;
         }
         let id = ItemId(r.array::<16>().ok()?);
-        let to = r.str(caps::HOST + 128).ok()?;
-        Some((id, to.to_string()))
+        let to = r.str(caps::HOST + 128).ok()?.to_string();
+        r.str(caps::ACCOUNT).ok()?;
+        let new_value = r.u8().ok()? != 0;
+        Some((id, to, new_value))
     }
 
     /// The Arca personas that hold passwords Passwords shows.
@@ -272,9 +301,9 @@ impl State {
         for p in self.personas(user) {
             let Ok(v) = store.list_persona(&p, &|r| *r == trash) else { continue };
             for meta in v {
-                if let Some((at, from, scope)) = read_deleted(&meta.scope) {
+                if let Some((at, from, scope, prev_of)) = read_deleted(&meta.scope) {
                     if meta.kind == Kind::Password && shown_in(&p, &from) {
-                        out.push(Deleted { meta, at, from, scope });
+                        out.push(Deleted { meta, at, from, scope, prev_of });
                     }
                 }
             }
@@ -315,14 +344,23 @@ impl State {
 
     /// Recently deleted keeps one group's worth for a persona and class:
     /// the oldest goes for good to make room for one more.
-    fn make_room(&mut self, user: &str, persona: &str, class: Class) -> Result<(), Error> {
-        let mut here: Vec<(u64, ItemId)> = self
-            .deleted_items(user)
+    fn trash_of(&self, user: &str, persona: &str, class: Class) -> Vec<(u64, ItemId)> {
+        self.deleted_items(user)
             .into_iter()
             .filter(|d| d.meta.persona == persona && d.meta.class == class)
             .map(|d| (d.at, d.meta.id))
-            .collect();
-        let max = self.keep_deleted_max.clamp(1, caps::ITEMS_PER_GROUP);
+            .collect()
+    }
+
+    fn trash_max(&self) -> usize {
+        self.keep_deleted_max.clamp(1, caps::ITEMS_PER_GROUP)
+    }
+
+    /// Only after the person's yes (a delete, or a change whose sheet said
+    /// so): an unverified op never erases anything.
+    fn make_room(&mut self, user: &str, persona: &str, class: Class) -> Result<(), Error> {
+        let mut here = self.trash_of(user, persona, class);
+        let max = self.trash_max();
         if here.len() < max {
             return Ok(());
         }
@@ -335,22 +373,58 @@ impl State {
         Ok(())
     }
 
-    fn write_list(w: &mut Writer, rows: &[(ItemId, String, String, u64, u64, u8)], truncated: bool) {
-        w.u32(rows.len() as u32);
-        w.u8(u8::from(truncated));
-        for (id, rcp, account, created, updated, flags) in rows {
-            w.raw(&id.0);
-            w.str(rcp);
-            w.str(account);
-            w.u64(*created);
-            w.u64(*updated);
-            w.u8(*flags);
+    /// A new value for `m` keeps the old one in Recently deleted, once in
+    /// 30 days: the first previous value is the one kept.
+    fn keeps(&self, user: &str, m: &ItemMeta, new_value: bool) -> Keeps {
+        if !new_value {
+            return Keeps::Nothing;
         }
+        let trash = self.deleted_items(user);
+        if trash.iter().any(|d| d.prev_of == Some(m.id)) {
+            return Keeps::Nothing;
+        }
+        let here = trash.iter().filter(|d| d.meta.persona == m.persona && d.meta.class == m.class).count();
+        if here >= self.trash_max() { Keeps::OldAndEvicts } else { Keeps::Old }
     }
 
-    fn pw_list(&self, user: &str) -> Reply {
+    /// One page of rows: from `start`, as many as fit in one reply frame.
+    /// `truncated` says more follow; the next page starts after these.
+    fn write_page<T>(rows: &[T], start: usize, row: impl Fn(&mut Writer, &T)) -> Vec<u8> {
+        let mut body = Writer::new();
+        let mut n = 0u32;
+        let mut more = false;
+        for t in rows.iter().skip(start).take(pw_op::MAX_LIST) {
+            let mut one = Writer::new();
+            row(&mut one, t);
+            if 5 + body.buf.len() + one.buf.len() > PAGE_BYTES {
+                more = true;
+                break;
+            }
+            body.raw(&one.buf);
+            n += 1;
+        }
+        more |= rows.len() > start.saturating_add(n as usize);
+        let mut w = Writer::new();
+        w.u32(n);
+        w.u8(u8::from(more));
+        w.raw(&body.buf);
+        w.buf
+    }
+
+    fn list_row(w: &mut Writer, (id, rcp, account, created, updated, flags): &(ItemId, String, String, u64, u64, u8)) {
+        w.raw(&id.0);
+        w.str(rcp);
+        w.str(account);
+        w.u64(*created);
+        w.u64(*updated);
+        w.u8(*flags);
+    }
+
+    fn pw_list(&self, user: &str, start: usize) -> Reply {
         let Some(store) = self.stores.get(user) else { return reply(status::LOCKED) };
-        let items = self.sign_ins(user);
+        let mut items = self.sign_ins(user);
+        // One order for every page.
+        items.sort_by_key(|m| (m.created, m.id.0));
         // Reused: equal values, compared by a hash under a key made for this
         // answer only; values are dropped (and zeroed) as soon as hashed.
         let key = tri!(LockedBuf::random(32).map_err(Error::Io));
@@ -368,48 +442,46 @@ impl State {
                 h.finalize().into()
             }));
         }
-        let truncated = items.len() > pw_op::MAX_LIST;
-        let rows: Vec<_> = items.iter().zip(&hashes).take(pw_op::MAX_LIST).filter_map(|(m, h)| {
+        let rows: Vec<_> = items.iter().zip(&hashes).filter_map(|(m, h)| {
             let reused = h.is_some_and(|h| hashes.iter().filter(|o| **o == Some(h)).count() > 1);
             let flags = if reused { pw_op::REUSED } else { 0 }
                 | if m.class == Class::VerifyEachUse { pw_op::VERIFY_EACH_USE } else { 0 }
                 | if is_app_persona(&m.persona) { pw_op::APP_SERVER } else { 0 };
             Some((m.id, recipient_text(&m.recipient)?, m.account.clone(), m.created, m.updated, flags))
         }).collect();
-        let mut w = Writer::new();
-        Self::write_list(&mut w, &rows, truncated);
-        ok(w.buf)
+        ok(Self::write_page(&rows, start, Self::list_row))
     }
 
-    fn pw_deleted(&self, user: &str) -> Reply {
-        let items = self.deleted_items(user);
-        let truncated = items.len() > pw_op::MAX_LIST;
-        let rows: Vec<_> = items.iter().take(pw_op::MAX_LIST).filter_map(|d| {
+    fn pw_deleted(&self, user: &str, start: usize) -> Reply {
+        let mut items = self.deleted_items(user);
+        items.sort_by_key(|d| (d.at, d.meta.id.0));
+        let rows: Vec<_> = items.iter().filter_map(|d| {
             let flags = if is_app_persona(&d.meta.persona) { pw_op::APP_SERVER } else { 0 };
             Some((d.meta.id, recipient_text(&d.from)?, d.meta.account.clone(), d.meta.created, d.at, flags))
         }).collect();
-        let mut w = Writer::new();
-        Self::write_list(&mut w, &rows, truncated);
-        ok(w.buf)
+        ok(Self::write_page(&rows, start, Self::list_row))
     }
 
-    fn pw_passkeys(&self, user: &str) -> Reply {
+    fn pw_passkeys(&self, user: &str, start: usize) -> Reply {
         let Some(store) = self.stores.get(user) else { return reply(status::LOCKED) };
-        let keys: Vec<ItemMeta> = tri!(store.list_persona(PERSONA, &|r| matches!(r, Recipient::RpId(_))))
+        let mut keys: Vec<(ItemMeta, String)> = tri!(store.list_persona(PERSONA, &|r| matches!(r, Recipient::RpId(_))))
             .into_iter()
             .filter(|m| matches!(m.kind, Kind::P256 | Kind::DeviceBoundP256))
-            .take(pw_op::MAX_LIST)
+            .filter_map(|m| match &m.recipient {
+                Recipient::RpId(rp) => {
+                    let rp = rp.clone();
+                    Some((m, rp))
+                }
+                _ => None,
+            })
             .collect();
-        let mut w = Writer::new();
-        w.u32(keys.len() as u32);
-        for m in keys {
-            let Recipient::RpId(rp) = &m.recipient else { continue };
+        keys.sort_by_key(|(m, _)| (m.created, m.id.0));
+        ok(Self::write_page(&keys, start, |w, (m, rp)| {
             w.raw(&m.id.0);
             w.str(rp);
             w.str(&m.account);
             w.u64(m.created);
-        }
-        ok(w.buf)
+        }))
     }
 
     fn pw_set(&mut self, user: &str, r: &mut Reader<'_>, verified: bool, item: &mut Option<ItemId>) -> Reply {
@@ -476,17 +548,18 @@ impl State {
         if value.is_none() && !moving && account == m.account {
             return ok(id.0.to_vec());
         }
-        if (moving || m.class == Class::VerifyEachUse) && !verified {
+        let keeps = self.keeps(user, &m, value.is_some());
+        if (moving || m.class == Class::VerifyEachUse || keeps == Keeps::OldAndEvicts) && !verified {
             return reply(status::NEEDS_VERIFICATION);
         }
         let who = Access { persona: &m.persona, recipient: &m.recipient };
-        if value.is_some() {
+        if keeps != Keeps::Nothing {
             // The old password goes to Recently deleted, not away.
             tri!(self.make_room(user, &m.persona, m.class));
             let Some(store) = self.stores.get_mut(user) else { return reply(status::LOCKED) };
             let uv = (m.class == Class::VerifyEachUse).then(arca_store::UserVerified::vouched_by_vestibulum);
             let (_, old) = tri!(store.release(&id, &who, uv));
-            let scope = deleted_scope((self.clock)(), &m.recipient, &m.scope);
+            let scope = deleted_scope((self.clock)(), &m.recipient, &m.scope, Some(&id));
             tri!(store.add(NewItem {
                 persona: &m.persona, recipient: deleted_recipient(), class: m.class, kind: Kind::Password,
                 provenance: m.provenance, account: &m.account, scope: &scope, value: old.as_ref(),
@@ -527,8 +600,10 @@ mod tests {
             assert!(parse_recipient(bad).is_none(), "{bad}");
         }
         assert!(Recipient::service(pw_op::DELETED).is_ok(), "Recently deleted's recipient is a valid service name");
-        let s = deleted_scope(5, &site, b"sc");
-        assert_eq!(read_deleted(&s), Some((5, site, b"sc".to_vec())));
+        let s = deleted_scope(5, &site, b"sc", None);
+        assert_eq!(read_deleted(&s), Some((5, site.clone(), b"sc".to_vec(), None)));
+        let s = deleted_scope(5, &site, b"sc", Some(&ItemId([3; 16])));
+        assert_eq!(read_deleted(&s), Some((5, site, b"sc".to_vec(), Some(ItemId([3; 16])))));
         assert_eq!(read_deleted(b"scope"), None);
     }
 }

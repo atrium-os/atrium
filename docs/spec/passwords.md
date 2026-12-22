@@ -223,5 +223,8 @@ Review: docs/reviews/2026-12-21-passwords-p1-review.md (no High).
 | L3 account change on a verify-each-use item without the person | any change to a verify-each-use item asks ("Change the sign-in …"); a move with a new account or value is one sealing (`Store::rehome_with`). `any_change_to_a_verify_each_use_sign_in_waits_for_the_sheet` |
 | L4 Personal sees every persona's sign-ins | on the Arca HANDOFF row as an open persona item |
 
-Positive controls: undoing each fix fails its test (five mutants, one
+| Recheck R-M1: an unverified overwrite could evict from a full Recently deleted, 1024 times over | only a verified op erases: an overwrite whose copy would push the oldest out answers `NEEDS_VERIFICATION`, and the sheet says so ("… Recently deleted is full, so the oldest item in it is erased"). Only the first previous value of an item is kept within the 30 days (the copy's scope names the item it came from). `unverified_overwrites_never_erase_anything` |
+| (found while building P2) a list longer than one 64 KiB frame made `write_reply` fail and drop the connection | `PW_LIST`, `PW_DELETED` and `PW_PASSKEYS` take an optional `u32 start` and answer one page that fits a frame, oldest first, with `u8 more` (passkeys gained that byte). `long_lists_come_in_pages_that_fit_a_frame` |
+
+Positive controls: undoing each fix fails its test (eight mutants, one
 failure each; the L1 mutant fails the rehome test).

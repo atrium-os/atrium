@@ -226,7 +226,7 @@ fn generated_and_app_sign_ins() {
     assert_eq!(r.status, status::OK);
     assert!(r.body.bytes().windows(16).any(|w| w == id), "the app's own LIST names it");
     let r = s.handle(&pw(), pw_op::PW_PASSKEYS, &[]);
-    assert_eq!((r.status, r.body.bytes()), (status::OK, &[0u8, 0, 0, 0][..]), "no passkeys");
+    assert_eq!((r.status, r.body.bytes()), (status::OK, &[0u8, 0, 0, 0, 0][..]), "no passkeys");
 }
 
 #[test]
@@ -241,12 +241,13 @@ fn passkeys_are_listed_and_deleted_after_the_sheet() {
     let r = s.handle(&pw(), pw_op::PW_PASSKEYS, &[]);
     let mut rd = Reader::new(r.body.bytes());
     assert_eq!(rd.u32().unwrap(), 1);
+    assert_eq!(rd.u8().unwrap(), 0, "no more");
     assert_eq!(rd.array::<16>().unwrap(), id);
     assert_eq!(rd.str(255).unwrap(), "example.com");
     assert_eq!(s.handle(&pw(), pw_op::PW_DELETE_PASSKEY, &id).status, status::NEEDS_VERIFICATION);
     assert!(s.verify_prompt(&pw(), pw_op::PW_DELETE_PASSKEY, &id).unwrap().1.starts_with("Delete the passkey \u{201c}"));
     assert_eq!(s.handle_verified(&pw(), pw_op::PW_DELETE_PASSKEY, &id).status, status::OK);
-    assert_eq!(s.handle(&pw(), pw_op::PW_PASSKEYS, &[]).body.bytes(), &[0, 0, 0, 0]);
+    assert_eq!(s.handle(&pw(), pw_op::PW_PASSKEYS, &[]).body.bytes(), &[0, 0, 0, 0, 0]);
     // A passkey id is no sign-in, and a sign-in id no passkey.
     assert_eq!(s.handle_verified(&pw(), pw_op::PW_DELETE, &id).status, status::DENIED);
 }
@@ -367,4 +368,68 @@ fn a_full_recently_deleted_lets_the_oldest_go() {
     assert_eq!(gone.len(), 8);
     assert!(!gone.contains(&ids[0]) && !gone.contains(&ids[1]), "the two oldest went for good");
     assert!(ids[2..].iter().all(|i| gone.contains(i)));
+}
+
+#[test]
+fn unverified_overwrites_never_erase_anything() {
+    let (_d, mut s) = setup();
+    s.keep_deleted_max = 2;
+    let a = new(&mut s, "https://mail.example.com", "ana", b"original");
+    let b = new(&mut s, "https://bank.example.com", "bo", b"pw-b");
+    assert_eq!(s.handle_verified(&pw(), pw_op::PW_DELETE, &b).status, status::OK, "a real delete");
+    let set = |v: &[u8]| body(|w| { w.u8(0); w.raw(&a); w.str("https://mail.example.com"); w.str("ana"); w.u8(1); w.bytes(v); });
+    for v in [&b"two"[..], b"three", b"four"] {
+        assert_eq!(s.handle(&pw(), pw_op::PW_SET, &set(v)).status, status::OK);
+    }
+    let gone = list(&mut s, pw_op::PW_DELETED);
+    assert_eq!(gone.len(), 2, "the deleted sign-in and one previous value");
+    assert!(gone.iter().any(|r| r.0 == b), "the real delete is still there");
+    let prev = gone.iter().find(|r| r.0 != b).unwrap().0;
+    assert_eq!(s.handle_verified(&pw(), pw_op::PW_RESTORE, &prev).status, status::OK);
+    assert_eq!(s.handle_verified(&pw(), pw_op::PW_REVEAL, &prev).body.bytes(), b"original", "the first previous value is the one kept");
+    // Now full again only if a new copy would push one out: that asks.
+    let c = new(&mut s, "https://c.example.com", "cy", b"pw-c");
+    assert_eq!(s.handle_verified(&pw(), pw_op::PW_DELETE, &c).status, status::OK);
+    assert_eq!(list(&mut s, pw_op::PW_DELETED).len(), 2);
+    assert_eq!(s.handle(&pw(), pw_op::PW_SET, &set(b"five")).status, status::NEEDS_VERIFICATION, "would erase: the sheet first");
+    let (_, words) = s.verify_prompt(&pw(), pw_op::PW_SET, &set(b"five")).unwrap();
+    assert!(words.ends_with("Recently deleted is full, so the oldest item in it is erased"), "{words}");
+    assert_eq!(list(&mut s, pw_op::PW_DELETED).len(), 2);
+    assert_eq!(s.handle_verified(&pw(), pw_op::PW_SET, &set(b"five")).status, status::OK);
+    let after: Vec<[u8; 16]> = list(&mut s, pw_op::PW_DELETED).into_iter().map(|r| r.0).collect();
+    assert!(!after.contains(&b) && after.contains(&c), "after the yes, the oldest went");
+}
+
+#[test]
+fn long_lists_come_in_pages_that_fit_a_frame() {
+    let (_d, mut s) = setup();
+    let long = "a".repeat(200);
+    let mut ids = Vec::new();
+    for i in 0..400 {
+        ids.push(new(&mut s, &format!("https://s{i}.example.com"), &format!("{long}{i}"), b"v"));
+    }
+    let mut seen = Vec::new();
+    let mut pages = 0;
+    loop {
+        let start = seen.len() as u32;
+        let r = s.handle(&pw(), pw_op::PW_LIST, &start.to_le_bytes());
+        assert_eq!(r.status, status::OK);
+        assert!(r.body.bytes().len() < arcad::proto::MAX_FRAME, "fits one frame");
+        let mut rd = Reader::new(r.body.bytes());
+        let n = rd.u32().unwrap();
+        let more = rd.u8().unwrap() != 0;
+        seen.extend(rows(r.body.bytes()).into_iter().map(|r| r.0));
+        assert_eq!(seen.len() as u32, start + n);
+        pages += 1;
+        if !more {
+            break;
+        }
+        assert!(pages < 100);
+    }
+    assert!(pages > 1, "{pages} pages");
+    let mut want = ids.clone();
+    want.sort();
+    seen.sort();
+    assert_eq!(seen, want, "every row once");
+    assert_eq!(s.handle(&pw(), pw_op::PW_LIST, &[1, 2, 3]).status, status::MALFORMED);
 }
