@@ -26,6 +26,7 @@ Canonical vocabulary for the Atrium platform. Every component in this table has 
 | **Audio server** | **Lyra** | stringed instrument | per-stream submission, content-addressed sample buffers |
 | **Audio policy / session layer** | **Choragus** | the citizen who organised, arranged & directed the chorus in Greek theatre | the "audio window manager" — routing, ducking, per-app volume, hotplug-follow, exclusive-claim; mechanism/policy split from lyrad (the RT engine). *Lyra plays; the Choragus arranges who plays.* |
 | **Calendar store** | **Fasti** | Roman calendar | Per-persona local appointments and holds for Calendar. [Calendar spec](spec/calendar.md) |
+| **Contacts store** | **Album** (proposed) | Roman public list of names | Per-persona contacts; the window, the contact picker and completion go through it. [Contacts spec](spec/contacts.md) |
 | **Clipboard** | **Tabula** | wax tablet | clipboard service; entries are CAS blobs, multi-format |
 | **Notifications** | **Praeco** | town crier / herald | toast notifications + history |
 | **Package manager** | **Opifex** | craftsman / maker | fetch + verify + install + rollback of jail trees |
