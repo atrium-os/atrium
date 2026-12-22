@@ -478,6 +478,32 @@ pub struct PerformanceSection {
 /// `extra` captures unknown keys for the validator to warn about
 /// without rejecting (forward compat). All known capability keys
 /// are explicit fields.
+/// Whether a person-grantable capability still leaves the app its console.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Console {
+    /// The grant only serves the app's own use (a bar item, asking for a
+    /// screenshot, posting its alarms): the app stays the person's, console
+    /// and all.
+    Kept,
+    /// The person may grant it, but an app holding it counts as the
+    /// system's and has no console: the grant reaches past the app's own
+    /// data (any site's bytes, protected media keys), so its files are not
+    /// for editing by hand (homes.md §4, H5).
+    Lost,
+}
+
+/// The system-only capabilities a person may allow an ordinary app
+/// (curia.md §13); every other system-only name is restricted. The one
+/// list both [`Capabilities::restricted`] and
+/// [`Capabilities::part_of_system`] read, so they cannot drift apart.
+pub const PERSON_GRANTABLE: &[(&str, Console)] = &[
+    ("net-fetch", Console::Lost),
+    ("protected-media", Console::Lost),
+    ("status-item", Console::Kept),
+    ("screen-capture", Console::Kept),
+    ("alarms", Console::Kept),
+];
+
 #[derive(Debug, Default, Clone, Deserialize, Serialize)]
 pub struct Capabilities {
     pub graphics:   Option<String>,             /* "fresco-socket", "vulkan-socket", "fresco" or "vulkan" */
@@ -771,11 +797,21 @@ impl Capabilities {
         matches!(toml::Value::try_from(self), Ok(toml::Value::Table(t)) if t.is_empty())
     }
 
+    /// Read with [`PERSON_GRANTABLE`].
     /// The system-only capabilities this asks for (homes.md §4, decision
     /// H5): an app holding any of them is part of the system, whose files
     /// are not the person's to edit by hand, so it has no console.
     pub fn system_only(&self) -> Vec<&'static str> {
-        let all = [
+        self.system_only_table().into_iter().filter(|(_, v)| *v == Some(true)).map(|(n, _)| n).collect()
+    }
+
+    /// Every system-only capability's name, held or not.
+    pub fn system_only_names() -> Vec<&'static str> {
+        Capabilities::default().system_only_table().into_iter().map(|(n, _)| n).collect()
+    }
+
+    fn system_only_table(&self) -> [(&'static str, Option<bool>); 36] {
+        [
             ("window-management", self.window_management), ("forum-control", self.forum_control),
             ("app-launch", self.app_launch), ("audio-control", self.audio_control),
             ("media-control", self.media_control), ("removable-media", self.removable_media),
@@ -788,8 +824,7 @@ impl Capabilities {
             ("home-files", self.home_files), ("consoles", self.consoles), ("app-grants", self.app_grants), ("open-attachments", self.open_attachments), ("calendar-updates", self.calendar_updates), ("workspaces", self.workspaces), ("bluetooth-control", self.bluetooth_control), ("status-item", self.status_item), ("screen-capture", self.screen_capture), ("alarms", self.alarms), ("alarm-surface", self.alarm_surface), ("printers-configure", self.printers_configure),
             ("audio-device", self.audio_device), ("net-fetch", self.net_fetch),
             ("protected-media", self.protected_media), ("network-portal", self.network_portal),
-        ];
-        all.into_iter().filter(|(_, v)| *v == Some(true)).map(|(n, _)| n).collect()
+        ]
     }
 
     /// The system-only capabilities that make an app part of the system,
@@ -798,7 +833,9 @@ impl Capabilities {
     /// item, asking for a screenshot), which says nothing about the app
     /// being the system's.
     pub fn part_of_system(&self) -> Vec<&'static str> {
-        self.system_only().into_iter().filter(|n| !["status-item", "screen-capture", "alarms"].contains(n)).collect()
+        self.system_only().into_iter()
+            .filter(|n| !PERSON_GRANTABLE.iter().any(|(g, c)| g == n && *c == Console::Kept))
+            .collect()
     }
 
     /// The restricted capabilities this asks for (curia.md §13): only the
@@ -809,7 +846,7 @@ impl Capabilities {
     /// validator's other restricted keys.
     pub fn restricted(&self) -> Vec<&'static str> {
         let mut out: Vec<&'static str> = self.system_only().into_iter()
-            .filter(|n| !["net-fetch", "protected-media", "status-item", "screen-capture", "alarms"].contains(n))
+            .filter(|n| !PERSON_GRANTABLE.iter().any(|(g, _)| g == n))
             .collect();
         let more = [
             ("tessera-cas-read", self.tessera_cas_read), ("usb-hid", self.usb_hid),
@@ -1169,6 +1206,24 @@ mod merge_tests {
         assert!(caps.part_of_system().is_empty(), "it doesn't cost the app its console");
         let both: Capabilities = toml::from_str("screen-capture = true\nstatus-item = true\nwindow-management = true").expect("caps parse");
         assert_eq!(both.part_of_system(), vec!["window-management"]);
+    }
+
+    #[test]
+    fn every_system_only_name_is_restricted_or_person_grantable_once() {
+        let names = Capabilities::system_only_names();
+        for (g, _) in PERSON_GRANTABLE {
+            assert_eq!(PERSON_GRANTABLE.iter().filter(|(n, _)| n == g).count(), 1, "{g} listed twice");
+            assert!(names.contains(g), "{g} is not a system-only capability");
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for n in &names {
+            assert!(seen.insert(*n), "{n} twice in the system-only table");
+            let caps: Capabilities = toml::from_str(&format!("{n} = true")).expect("caps parse");
+            let person = PERSON_GRANTABLE.iter().find(|(g, _)| g == n);
+            assert_eq!(caps.restricted().contains(n), person.is_none(), "{n}: restricted unless person-grantable");
+            let keeps = matches!(person, Some((_, Console::Kept)));
+            assert_eq!(caps.part_of_system().contains(n), !keeps, "{n}: console as PERSON_GRANTABLE says");
+        }
     }
 
     #[test]

@@ -374,3 +374,24 @@ and M2 fail their tests.
   policy and the bundle, the shelf's `audio` and `Alarm` stream, the lock
   screen's `alarm-surface` mount, `clock` in the console).
 
+
+### 15.1 K4 review (2026-12-22, `docs/reviews/2026-12-22-clock-design-review.md`)
+
+No High or Medium. The three Lows, taken in:
+
+- **K4-L1.** portcullis-toml now has one `PERSON_GRANTABLE` list, which
+  both `restricted()` and `part_of_system()` read, and each entry says
+  whether it keeps the console (`Console::Kept`: status-item,
+  screen-capture, alarms) or costs it (`Console::Lost`: net-fetch,
+  protected-media). A test checks that every system-only name is either
+  restricted or listed there once, and that the console follows the list.
+- **K4-L2.** Choragus tells an alarm stream's app `AlarmFloored { stream,
+  floored }` after `Opened` and on each change. It is appended last to
+  `ToApp`, and only for `Role::Alarm` streams. `floored` is set when the
+  master is muted or below `ALARM_FLOOR` on a Digital or Hardware output
+  (never on a Fixed one). The shelf's card then says "Sound is muted: the
+  alarm plays at half volume".
+- **K4-L3.** A timer the `clock` command asked for that the running
+  Clock can't start (16 timers, none finished) becomes
+  `Effect::TimerRefused`. That is posted as a notice ("Timer Eggs didn't
+  start"), so the person hears of it even when the window is closed.

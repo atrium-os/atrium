@@ -176,6 +176,9 @@ pub struct Shelf {
     pub pending_chimes: VecDeque<ChimeAlert>,
     /// Praeco's alarm cards (clock.md §5), as it last sent them.
     pub alarms: Vec<AlarmCard>,
+    /// The sounding alarm whose sound Choragus plays only at its floor
+    /// because the person's volume is muted or low (`AlarmFloored`).
+    pub alarm_floored: Option<u64>,
 }
 
 /// A press on an alarm card's Stop or Snooze.
@@ -212,7 +215,22 @@ impl Shelf {
             snoozed_queue: VecDeque::new(),
             pending_chimes: VecDeque::new(),
             alarms: Vec::new(),
+            alarm_floored: None,
         }
+    }
+
+    /// Choragus said whether alarm `token`'s sound is held up only by its
+    /// floor (None: nothing playing, or played at the person's level).
+    /// Returns whether that changed.
+    pub fn set_alarm_floored(&mut self, token: Option<u64>) -> bool {
+        let changed = self.alarm_floored != token;
+        self.alarm_floored = token;
+        changed
+    }
+
+    /// The line an alarm card shows under its time, if any.
+    pub fn alarm_sound_note(&self, card: &AlarmCard) -> Option<&'static str> {
+        (card.sounding && self.alarm_floored == Some(card.token)).then_some("Sound is muted: the alarm plays at half volume")
     }
 
     /// Praeco's cards changed. Returns whether they did.
@@ -751,6 +769,9 @@ impl View for ShelfView {
             Label::new(alarm_time(card.due_ms)).size(type_size::XXL).weight(Weight::Semibold).emit(ctx);
             if !card.label.is_empty() {
                 Label::new(card.label.clone()).size(type_size::SM).emit(ctx);
+            }
+            if let Some(note) = shelf.alarm_sound_note(&card) {
+                Label::new(note.to_string()).size(type_size::XS).color(t.text_secondary()).emit(ctx);
             }
             let row = ctx.push(Node::stack(Axis::Horizontal, Rect::ZERO_SIZED, 8.0));
             ctx.set_flex(row, FlexStyle { padding: 0.0, ..FlexStyle::default() });
@@ -1495,6 +1516,15 @@ mod alarm_tests {
         assert_eq!(s.sounding_alarm(), Some(1), "locked, it still sounds");
         s.set_seat_state(SeatState::OtherUser);
         assert_eq!(s.sounding_alarm(), None);
+        let card = s.alarms.iter().find(|c| c.sounding).cloned();
+        if let Some(card) = card {
+            assert_eq!(s.alarm_sound_note(&card), None, "said only when Choragus floors it");
+            assert!(s.set_alarm_floored(Some(card.token)));
+            assert!(s.alarm_sound_note(&card).is_some(), "a floored sounding alarm says the sound is muted");
+            assert!(!s.set_alarm_floored(Some(card.token)), "no change, no repaint");
+        } else {
+            panic!("the test's cards include a sounding one");
+        }
     }
 
 }

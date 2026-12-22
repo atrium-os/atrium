@@ -223,6 +223,12 @@ pub enum ToApp {
     /// `SeekBackward`/`SeekForward`) or `seek_time` (seconds, for `SeekTo`)
     /// where it applies.
     SessionAction { action: MediaAction, seek_offset: Option<f64>, seek_time: Option<f64> },
+    /// An [`Role::Alarm`] stream only, after `Opened` and on each change:
+    /// `floored` when the person's own levels (master muted or below
+    /// [`ALARM_FLOOR`]) would have silenced it, so it plays at the floor and
+    /// the alarm card can say "Sound is muted". Appended last, so older
+    /// clients that never open an alarm stream never see it.
+    AlarmFloored { stream: u32, floored: bool },
 }
 
 // ── now-playing ⟷ choragusd (media-control/, atrium-player-pip-keys.md §4) ──

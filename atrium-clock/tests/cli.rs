@@ -87,3 +87,23 @@ fn world_and_time() {
     assert_eq!(zone("america").err().map(|e| e.contains("more than one")), Some(true));
     assert_eq!(clock(&f, now, "time nowhere").0, 1);
 }
+
+#[test]
+fn a_timer_the_running_clock_has_no_room_for_is_posted_not_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = Folder::open(dir.path()).unwrap();
+    let now = utc("2026-12-22T00:00:00Z");
+    let dirty = Arc::new(AtomicBool::new(true));
+    let mut r = Run::new(ClockView::new((760.0, 560.0), dirty), Folder::open(dir.path()).unwrap(), KOLKATA, true, false);
+    let mono = Instant::now();
+    for i in 0..atrium_clock::model::MAX_TIMERS {
+        r.timers.start(&format!("t{i}"), Duration::from_secs(3600), mono).unwrap();
+    }
+    assert_eq!(clock(&f, now, "timer 5m Eggs").0, 0);
+    r.reload();
+    let fx = r.tick(now + chrono::Duration::seconds(60), mono);
+    assert!(
+        matches!(&fx[..], [Effect::TimerRefused { name, .. }] if name == "Eggs"),
+        "the refusal reaches the person even with no window: {fx:?}"
+    );
+}

@@ -21,6 +21,8 @@ mod desktop {
     enum ShelfInput {
         Event(Event),
         Alarms(Vec<AlarmCard>),
+        /// The sounding alarm plays only at Choragus' floor.
+        Floored(Option<u64>),
         Reminder(Notification),
         Disconnected,
     }
@@ -149,9 +151,16 @@ mod desktop {
     /// The sounding alarm card's sound (clock.md §5), through Choragus as
     /// an alarm stream (not muted by the master or the shelf's own level).
     /// `rx` says which card sounds (None: quiet).
-    fn sound(rx: mpsc::Receiver<Option<u64>>, alarm_path: String) {
+    fn sound(rx: mpsc::Receiver<Option<u64>>, alarm_path: String, tx: mpsc::Sender<ShelfInput>, waker: Option<pergola::window::Waker>) {
         use lyra_protocol::client::{Client, Stream};
-        use lyra_protocol::wire::{Role, StreamParams};
+        use lyra_protocol::wire::{Role, StreamParams, ToApp};
+        let floored = |token: Option<u64>| {
+            if tx.send(ShelfInput::Floored(token)).is_ok() {
+                if let Some(w) = &waker {
+                    w.wake();
+                }
+            }
+        };
         let path = std::env::var("SHELF_AUDIO_SOCKET").unwrap_or_else(|_| "/atrium/sockets/audio/audio.sock".into());
         let mut want: Option<u64> = None;
         let mut playing: Option<(u64, Client, Stream, u64)> = None;
@@ -171,6 +180,7 @@ mod desktop {
                 if let Some((_, mut c, s, _)) = playing.take() {
                     let _ = c.flush(&s);
                     let _ = c.close(s);
+                    floored(None);
                 }
                 let retry = failed.is_none_or(|(t, at)| Some(t) != want || at.elapsed() > Duration::from_secs(5));
                 if let (Some(token), true) = (want, retry) {
@@ -205,10 +215,18 @@ mod desktop {
                     }
                 }
             }
-            if let Some((_, _, s, frame)) = playing.as_mut() {
+            if let Some((token, c, s, frame)) = playing.as_mut() {
                 let n = s.writable() as usize;
                 if n > 0 {
                     *frame += s.write(&forum_shelf::chime::samples(s.rate, *frame, n));
+                }
+                // Bounded: at most a few events a tick from one stream.
+                for _ in 0..8 {
+                    match c.try_event() {
+                        Ok(Some(ToApp::AlarmFloored { stream, floored: f })) if stream == s.id => floored(f.then_some(*token)),
+                        Ok(Some(_)) => {}
+                        Ok(None) | Err(_) => break,
+                    }
                 }
             }
         }
@@ -337,11 +355,12 @@ mod desktop {
             std::thread::spawn(move || listen_alarms(p, t, w));
         }
         let watch_waker = waker.clone();
+        let sound_feed = tx.clone();
         std::thread::spawn(move || watch_reminders(path, tx, watch_waker));
         let (sound_tx, sound_rx) = mpsc::channel();
         {
-            let p = alarm_path.clone();
-            std::thread::spawn(move || sound(sound_rx, p));
+            let (p, w) = (alarm_path.clone(), waker.clone());
+            std::thread::spawn(move || sound(sound_rx, p, sound_feed, w));
         }
         let mut sounding: Option<u64> = None;
         #[cfg(target_os = "freebsd")]
@@ -428,6 +447,7 @@ mod desktop {
             while let Ok(input) = rx.try_recv() {
                 match input {
                     ShelfInput::Alarms(cards) => changed |= s.set_alarms(cards),
+                    ShelfInput::Floored(token) => changed |= s.set_alarm_floored(token),
                     ShelfInput::Event(Event::Posted(n)) => {
                         s.posted(n, now());
                         changed = true;

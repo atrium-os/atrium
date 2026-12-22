@@ -110,6 +110,8 @@ struct StreamRec {
     sent_db: Option<f32>,
     /// Whether lyrad was told the stream goes through virtual surround.
     sent_spatial: Option<bool>,
+    /// For an alarm stream, the `AlarmFloored` last sent to its app.
+    sent_floored: Option<bool>,
     open: bool,
 }
 
@@ -184,6 +186,16 @@ pub fn alarm_in_mix(mode: VolumeMode, master: f32, muted: bool) -> f32 {
     }
 }
 
+/// Whether an alarm plays only because of the floor: the person's master
+/// (muted, or below [`wire::ALARM_FLOOR`]) would have left it quieter. A
+/// Fixed output's level is the amplifier's, unknown here, so never.
+pub fn alarm_floored(mode: VolumeMode, master: f32, muted: bool) -> bool {
+    match mode {
+        VolumeMode::Digital | VolumeMode::Hardware => muted || master < wire::ALARM_FLOOR,
+        VolumeMode::Fixed => false,
+    }
+}
+
 /// The master's share of a stream's gain in the mix: all of it on a Digital
 /// output, none on a Hardware one (the device applies it) or a Fixed one
 /// (the amplifier's knob is the volume), except that mute still silences a
@@ -255,6 +267,18 @@ impl State {
             let mode = self.current_volume_mode();
             let v = self.volumes.user(&user);
             let alarm = self.streams.get(&id).is_some_and(|r| r.role == WireRole::Alarm);
+            if alarm {
+                let floored = alarm_floored(mode, v.master_gain(), v.master_muted);
+                let _ = v;
+                if let Some(r) = self.streams.get_mut(&id) {
+                    if r.open && r.sent_floored != Some(floored) {
+                        r.sent_floored = Some(floored);
+                        let conn = r.conn;
+                        self.to_app(conn, &ToApp::AlarmFloored { stream: id, floored });
+                    }
+                }
+            }
+            let v = self.volumes.user(&user);
             let g = if alarm {
                 alarm_in_mix(mode, v.master_gain(), v.master_muted)
             } else {
@@ -908,7 +932,7 @@ fn serve_app(mut app: UnixStream, state: Shared, cfg: Arc<Config>, socket_caps: 
                     conn, uid, user: v.user.clone(), app_id: v.app_id.clone(), label: params.label.clone(),
                     role: params.role, tag, rate: params.rate, ring_frames, ring_bytes: params.ring_bytes(),
                     baseline_fill_frames, target_fill_frames, duck_protected: gm_active,
-                    policy_db: 0.0, app_gain: 1.0, user_gain: 1.0, held, sent_db: None, sent_spatial: None, open: false,
+                    policy_db: 0.0, app_gain: 1.0, user_gain: 1.0, held, sent_db: None, sent_spatial: None, sent_floored: None, open: false,
                 });
                 st.apps.get_mut(&conn).unwrap().streams.push(id);
                 let open = ToEngine::Open { stream: id, rate: params.rate, channels: params.channels, ring_frames: params.ring_frames() };
@@ -1583,6 +1607,10 @@ fn serve_lyrad(mut rd: UnixStream, state: Shared) -> io::Error {
                 if st.streams.get(&stream).is_some_and(|r| r.held) {
                     st.to_app(conn, &ToApp::Held { stream, held: true });
                 }
+                // An alarm's first AlarmFloored goes now that it is open.
+                if st.streams.get(&stream).is_some_and(|r| r.role == WireRole::Alarm) {
+                    st.recompute();
+                }
                 let user = st.streams[&stream].user.clone();
                 st.notify_controls(Some(&user));
             }
@@ -1902,6 +1930,16 @@ mod gamemode_tests {
         assert_eq!(note.user_gain, 0.0, "a notification stays muted");
         assert_eq!(alarm_in_mix(VolumeMode::Digital, 0.9, false), 0.9, "above the floor the master holds");
         assert!(st.alarm_sent, "a Hardware output is lifted while it rings");
+        assert_eq!(st.streams[&1].sent_floored, Some(true), "the shelf is told the alarm plays only at the floor");
+        assert_eq!(st.streams[&2].sent_floored, None, "only alarm streams are told");
+        st.volumes.update("alice", |u| {
+            u.master_muted = false;
+            u.master = 0.9;
+        }).unwrap();
+        st.recompute();
+        assert_eq!(st.streams[&1].sent_floored, Some(false), "unmuted at 90%: the card says nothing");
+        assert!(alarm_floored(VolumeMode::Hardware, 0.2, false));
+        assert!(!alarm_floored(VolumeMode::Fixed, 0.0, true), "a Fixed output's level is unknown");
     }
 
     fn test_state() -> State {
@@ -1973,6 +2011,7 @@ mod gamemode_tests {
                 held: false,
                 sent_db: None,
                 sent_spatial: None,
+                sent_floored: None,
                 open,
             },
         );

@@ -63,6 +63,9 @@ pub enum Effect {
     RingAlarm { id: u32, label: String, due: DateTime<Utc>, snooze: u8 },
     RingTimer { id: u32, name: String },
     Missed { id: u32, label: String, due: DateTime<Utc> },
+    /// A timer the `clock` command asked for couldn't start (the window may
+    /// be closed, so it is posted as a notice, not only said here).
+    TimerRefused { name: String, why: String },
 }
 
 /// A row of a list.
@@ -484,7 +487,7 @@ impl Run {
             }
         }
         self.looked = Some(now);
-        self.take_asked(now, mono);
+        out.extend(self.take_asked(now, mono));
         for id in self.timers.check(mono) {
             let name = self.timers.list.iter().find(|t| t.id == id).map(|t| t.name.clone()).unwrap_or_default();
             out.push(Effect::RingTimer { id, name });
@@ -496,18 +499,21 @@ impl Run {
 
     /// Start the timers the command asked for, from when it asked: one
     /// whose time passed while Clock was away ends at once.
-    fn take_asked(&mut self, now: DateTime<Utc>, mono: Instant) {
+    fn take_asked(&mut self, now: DateTime<Utc>, mono: Instant) -> Vec<Effect> {
+        let mut out = Vec::new();
         if self.book.asked.is_empty() {
-            return;
+            return out;
         }
-        let Some(asked) = self.edit(|b| Ok(std::mem::take(&mut b.asked))) else { return };
+        let Some(asked) = self.edit(|b| Ok(std::mem::take(&mut b.asked))) else { return out };
         for a in asked {
             let gone = u64::try_from(now.timestamp().saturating_sub(a.at)).unwrap_or(0);
             let left = Duration::from_secs(a.secs.saturating_sub(gone).max(1));
             if let Err(e) = self.timers.start(&a.name, left, mono) {
                 self.said = e.words();
+                out.push(Effect::TimerRefused { name: a.name, why: e.words() });
             }
         }
+        out
     }
 
     /// Write the timers for `clock timers` when they changed.

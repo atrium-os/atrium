@@ -339,3 +339,41 @@ say so on the card.
    grant, and the shelf is already the trusted surface. Fix M1 and L1,
    and update clock.md §5's "Praeco's own sound" (it already says the
    shelf does in §14, but §5 still says Praeco).
+
+## K3r2 recheck and K4 (`0a99da4d3`)
+
+K3r2-M1 is fixed. `Role::Alarm` is appended last, so the wire numbers
+are kept. choragusd refuses it to any registry app but forum-shelf.
+`alarm_in_mix` skips the app level and mute and keeps the 0.5 floor,
+and a Hardware output is lifted while an alarm stream is open.
+`an_alarm_plays_through_mute_and_app_levels` passes. K3r2-L1 is fixed:
+`Unheard` is sent once, it isn't terminal, and Clock posts an urgent
+notice. `alarm-surface` is restricted and system-only, and vestibulum
+uses it. Suites pass: atrium-clock (incl. cli 3), choragus lib 42,
+praeco (alarm_wire 9), portcullis-toml 39, lyra-protocol 23. The choragus
+gamemode/probe failures predate this change, as you said; I didn't chase
+them.
+
+No new Medium. Lows:
+- **K4-L1. Two exemption lists to keep in step.** The `alarms` slip
+  happened because `part_of_system` and `restricted` each keep their own
+  hand-written list of exempt capabilities, and they already differ:
+  `net-fetch` and `protected-media` are person-grantable but still make
+  an app part of the system, with no console. That may be on purpose,
+  but nothing says so. Use one `PERSON_GRANTABLE` list for both, and add
+  a test that walks `system_only()` names and asserts each is in exactly
+  one of {restricted, person-grantable}. For each person-grantable one,
+  state on purpose whether it costs the console.
+- **K4-L2. "Sound is muted" without `audio-control`.** choragusd knows
+  when an Alarm stream plays at the floor because of mute. Put a flag on
+  the stream-opened reply (`floored: bool`), so the shelf can show the
+  line without reading the master.
+- **K4-L3.** `take_asked` drops an ask that `Timers::start` refuses
+  (more than 16 running) and only sets `said`, which nobody sees when
+  there's no window. Leave it in `asked` until there is room, or post a
+  notice. The `clock` command can't see the refusal either.
+
+The CLI is fine: `asked` and `timers` are bounded and cleaned in
+`bounded()`, an `at` in the future only gives the full length, and the
+CLI never rings. clock-bundle.sh checks that both binaries and the
+manifest landed.

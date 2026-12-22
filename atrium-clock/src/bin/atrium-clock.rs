@@ -99,6 +99,10 @@ fn post(effects: Vec<Effect>, tz: chrono_tz::Tz) {
         let (id, label, due, snooze_min, title) = match e {
             Effect::RingAlarm { id, label, due, snooze } => (id, label, due, snooze, "Alarm"),
             Effect::RingTimer { id, name } => (id | TIMER_IDS, name, Utc::now(), 1, "Timer done"),
+            Effect::TimerRefused { name, why } => {
+                notice(praeco::proto::urgency::NORMAL, &format!("Timer {name} didn't start"), &why);
+                continue;
+            }
             Effect::Missed { label, due, .. } => {
                 notice(praeco::proto::urgency::LOW, "Missed alarm", &format!("{} {label}", at(due, "%a %H:%M")));
                 continue;
