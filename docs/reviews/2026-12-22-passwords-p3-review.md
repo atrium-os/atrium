@@ -86,3 +86,14 @@ item selected, never shown, so it is harmless, but the two-Cancels pause
 should count those asks as well, per caller. Not being able to raise the
 window is fine for now. Note it on the Pergola row along with the
 secret-text node.
+
+## Recheck of `dae362dc2`
+
+PW3d-M1 is fixed. `links::may_take_scheme` gives an `org.atrium.` scheme
+(prefix matched case-insensitively) only to the system-installed app
+whose id is that scheme, and `apps_taking_link` filters with it before
+both LinkGranted and DeliverLink, so a stored `LinkDefaults.chosen` entry
+can't bring a fake back. The links tests pass 3/3. The answer on the Low
+(no caller on a delivered link, so the Terminal pause plus Monstrator's
+10 a minute per asker) is acceptable. Nothing open on Passwords P1–P3
+apart from the VM checks.
