@@ -10,7 +10,11 @@
 #     that isn't empty and a folder of another group; restores the version
 #     into an empty folder: same bytes, setuid gone, the fifo dropped, the
 #     hard link kept, the symlink's target, the descriptor consumed; the
-#     restore survives a remount and a GC pass on the source
+#     restore survives a remount and a GC pass on the source; a dup of the
+#     folder's descriptor can't open the restored files; a put failing
+#     halfway (kern.tessera.backup_restore_fail_at) leaves the folder empty
+# Once, set KERNEL_BIN to a WITNESS kernel: the restore takes the folder's
+# vnode lock and then the flush gate, as vop_mkdir does.
 #
 # Usage (on the Mac, after building the kernel and tessera_fs.ko from this
 # tree; needs the shared VM lock, so ask the coordinator first):
@@ -33,8 +37,8 @@ CLANG="${CLANG:-/opt/homebrew/opt/llvm/bin/clang}"
 VAAHANA_LOCK="${VAAHANA_LOCK:-/private/tmp/vaahana-mac-heavy.lock}"
 EVIDENCE_DIR="${EVIDENCE_DIR:-$ROOT/scratch/backup-vm-check}"
 
-# host + stage + 15 guest checks + poweroff
-gate_begin backup-vm-check 18
+# host + stage + 16 guest checks + poweroff
+gate_begin backup-vm-check 19
 
 [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "arm64" ] \
     || gate_abort "requires Apple Silicon macOS arm64 HVF"
@@ -320,7 +324,8 @@ same() {
     return 0
 }
 RS=$(tessera-backup restore $DSK_UUID 101 $G2 $M/personal/r1 2>"$D/x4.err")
-if [ $? -eq 0 ] && same > "$D/same.out" && [ "$(cat $R/b.txt)" = "second words" ]; then
+if [ $? -eq 0 ] && same > "$D/same.out" && [ "$(cat $R/b.txt)" = "second words" ] &&
+   echo "$RS" | grep -q 'dup-open refused$'; then
     rep restore_version 0 "$RS; files match, descriptor consumed"
 else
     rep restore_version 1 "restore: $RS $(cat "$D/x4.err") $(cat "$D/same.out" 2>/dev/null) $(dmesg | tail -3 | tr '\n' ' ')"
@@ -334,10 +339,23 @@ else
     rep restore_cleaned 1 "mode=$MODE fifo=$(ls -l $R/f 2>&1) nlink=$LINKS target=$TGT owner=$OWN"
 fi
 
-# 14-15. It was committed, and GC keeps what it names.
+# 14. A put failing halfway: every record put is taken back.
+mkdir -p $M/personal/r3
+sysctl kern.tessera.backup_restore_fail_at=3 >/dev/null
+tessera-backup restore $DSK_UUID 101 $G2 $M/personal/r3 >/dev/null 2>"$D/x5.err"
+W=$(why "$D/x5.err")
+sysctl kern.tessera.backup_restore_fail_at=0 >/dev/null
+if [ "$W" = "Input/output error" ] && [ -z "$(ls -A $M/personal/r3)" ] &&
+   dmesg | grep -q 'records taken back; the folder stays empty'; then
+    rep restore_undo 0 "EIO at the 3rd put; folder empty; $(dmesg | grep 'records taken back' | tail -1)"
+else
+    rep restore_undo 1 "fault point: [$W] $(ls -A $M/personal/r3 | head -3) $(dmesg | tail -2 | tr '\n' ' ')"
+fi
+
+# 15-16. It was committed, and GC keeps what it names.
 umount $M && mount -t tessera $SDEV $M
-if same > "$D/same2.out"; then
-    rep restore_survives_remount 0 "files match after umount/mount"
+if same > "$D/same2.out" && [ -z "$(ls -A $M/personal/r3)" ]; then
+    rep restore_survives_remount 0 "files match after umount/mount; r3 still empty"
 else
     rep restore_survives_remount 1 "$(cat "$D/same2.out")"
 fi

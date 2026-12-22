@@ -14,8 +14,9 @@
  *   tessera-backup list UUID GROUP             one "generation N" per line
  *   tessera-backup retire UUID GROUP GENERATION
  *   tessera-backup restore UUID GROUP GENERATION DIR [unlimited]
- *       DIR is opened and limited to CAP_LOOKUP (not with "unlimited");
- *       prints "inodes N"
+ *       DIR is opened and limited to CAP_LOOKUP (not with "unlimited"),
+ *       and a dup of it kept: after the restore, opening a restored file
+ *       through the dup must be refused; prints "inodes N dup-open refused"
  *
  * A refusal prints "errno N (NAME)" on stderr and exits 1.
  *
@@ -216,7 +217,7 @@ main(int argc, char **argv)
 	if (strcmp(argv[1], "restore") == 0 && (argc == 6 || argc == 7)) {
 		struct tessera_bk_restore b;
 		cap_rights_t rights;
-		int fd, dfd, r;
+		int fd, dfd, dup_fd, r, e;
 
 		if (argc == 7 && strcmp(argv[6], "unlimited") != 0)
 			usage();
@@ -231,6 +232,8 @@ main(int argc, char **argv)
 		    cap_rights_init(&rights, CAP_LOOKUP)) != 0)
 			return (refused("cap_rights_limit"));
 		b.dir_fd = dfd;
+		if ((dup_fd = dup(dfd)) < 0)
+			return (refused("dup"));
 		fd = session();
 		while ((r = ioctl(fd, TESSERA_BK_RESTORE, &b)) != 0 &&
 		    errno == EAGAIN)
@@ -243,7 +246,18 @@ main(int argc, char **argv)
 			    "open\n");
 			return (1);
 		}
-		printf("inodes %ju\n", (uintmax_t)b.inodes);
+		/* A dup made before the call keeps only lookup: it names
+		 * the restored files but can't open them. */
+		r = openat(dup_fd, "docs/b.txt", O_RDONLY);
+		e = errno;
+		if (argc == 6 && r >= 0) {
+			fprintf(stderr, "a restored file opened through the "
+			    "dup\n");
+			return (1);
+		}
+		printf("inodes %ju dup-open %s\n", (uintmax_t)b.inodes,
+		    r >= 0 ? "allowed" : e == ENOTCAPABLE ? "refused" :
+		    strerror(e));
 		return (0);
 	}
 	usage();

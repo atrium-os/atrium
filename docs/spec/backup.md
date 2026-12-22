@@ -608,6 +608,21 @@ another jail; GC with two versions as 12.4.
   there; one chunk per 256 records), and a failed record put inside the
   final gate leaves the records put before it unnamed (logged; EIO).
   `kmod/tessera-backup.c` drives the ioctls for `scripts/backup-vm-check.sh`
-  (18 checks: copy twice with fewer blobs the second time, list, GC on the
+  (19 checks after the review: copy twice with fewer blobs the second time, list, GC on the
   disk, retire, the three restore refusals, restored bytes and cleaning,
   remount, GC on the source). Syntax-checked only; not yet run.
+- Step 3 review (no High; B1-M3 met) taken in. RS-L1: the folder's
+  own record is put last, and a put that fails takes back every record put
+  before it, still under the gate, so no commit sees them (the reserved
+  numbers stay unused). The VM check drives this through the test sysctl
+  `kern.tessera.backup_restore_fail_at`. RS-L2: a restore over
+  `kern.tessera.backup_restore_max_bytes` (default 256 MiB, counting the
+  version's arrays and the rebuilt records) is refused up front with ENOMEM.
+  Records are not put in batches before the one gated commit, because a
+  commit in between would make unnamed records durable. The VM check also
+  shows that a dup of the folder's descriptor made before the call can't
+  open a restored file (ENOTCAPABLE), and it should run once on a WITNESS
+  kernel (vnode lock, then the gate, as in vop_mkdir). On a new machine the
+  persona's domain is to be made from the disk's kept record, its salt and
+  policy MAC-checked in the kernel, never values from horreumd (later step).
+  19 checks.

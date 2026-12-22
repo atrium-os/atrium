@@ -39467,6 +39467,22 @@ tessera_bk_run(struct tessera_bk_job *j)
  * folder empty and the reserved numbers unused.
  */
 
+/* A restore keeps the version (records and their counts) and the rebuilt
+ * records in memory until one gated commit names them all: refused up front
+ * past this many bytes (ENOMEM). Records are not put in batches before that
+ * commit, because a commit in between would make unnamed records durable. */
+static u_long tessera_bk_restore_max_bytes = 256ul << 20;
+SYSCTL_ULONG(_kern_tessera, OID_AUTO, backup_restore_max_bytes, CTLFLAG_RWTUN,
+    &tessera_bk_restore_max_bytes, 0,
+    "Largest memory a backup restore holds for its records");
+
+/* Test fault point (backup-vm-check): the put of the Nth restored record
+ * fails, so the undo runs; 0 is off. */
+static u_int tessera_bk_restore_fail_at = 0;
+SYSCTL_UINT(_kern_tessera, OID_AUTO, backup_restore_fail_at, CTLFLAG_RW,
+    &tessera_bk_restore_fail_at, 0,
+    "Fail the put of this restored record (tests only; 0 off)");
+
 /* The set of version `gen` of `group` on disk t. */
 static int
 tessera_bk_version_find(struct tessera_mount *t, uint64_t group,
@@ -39828,6 +39844,15 @@ tessera_bk_restore_run(struct tessera_bk_job *j)
 	r.quota_domain = j->domain;
 	if ((rc = tessera_bk_errno(tessera_version_restore_check(&r))) != 0)
 		goto out;
+	/* The version's arrays (a record and three counts each) and out. */
+	if ((uint64_t)v.n * (2 * sizeof(*out) + 3 * sizeof(uint32_t)) >
+	    tessera_bk_restore_max_bytes) {
+		printf("tessera_fs: backup restore of %u records needs more "
+		    "than kern.tessera.backup_restore_max_bytes (%lu)\n", v.n,
+		    tessera_bk_restore_max_bytes);
+		rc = ENOMEM;
+		goto out;
+	}
 	out = malloc((size_t)v.n * sizeof(*out), M_TESSERA,
 	    M_WAITOK | M_ZERO);
 	for (uint32_t i = 0; i < v.n; i++) {
@@ -39891,8 +39916,13 @@ tessera_bk_restore_run(struct tessera_bk_job *j)
 		goto out;
 	}
 	t->quota_dirty = 1;
-	for (uint32_t i = 0; i < v.n; i++) {
-		if (out[i].inode_no == 0)
+	/* Every new record, then the folder's own last: until that put
+	 * nothing names them, and the gate keeps any commit out until all are
+	 * in or all are taken back. */
+	for (uint32_t step = 0, nput = 0; step <= v.n; step++) {
+		uint32_t i = step < v.n ? step : v.root;
+
+		if ((step < v.n && i == v.root) || out[i].inode_no == 0)
 			continue;
 		if (i == v.root) {
 			/* The folder keeps its own mode and birth; the rest
@@ -39901,14 +39931,33 @@ tessera_bk_restore_run(struct tessera_bk_job *j)
 			out[i].btime_ns = cur.btime_ns;
 			out[i].gen = cur.gen + 1;
 		}
-		if (tessera_fs_inode_put(t, out[i].inode_no, &out[i]) !=
+		nput++;
+		if ((tessera_bk_restore_fail_at != 0 &&
+		    nput == tessera_bk_restore_fail_at) ||
+		    tessera_fs_inode_put(t, out[i].inode_no, &out[i]) !=
 		    TESSERA_OK) {
-			/* Records already put name nothing until the root's
-			 * is; they stay as unreached records. */
+			/* Take back the records put so far, so the commit
+			 * after the gate sees none. The reserved numbers stay
+			 * unused. */
+			uint32_t undone = 0, left = 0;
+			for (uint32_t k = 0; k < MIN(step, v.n); k++) {
+				if (out[k].inode_no == 0 || k == v.root)
+					continue;
+				if (tessera_fs_inode_delete(t,
+				    out[k].inode_no) == TESSERA_OK)
+					undone++;
+				else
+					left++;
+			}
 			printf("tessera_fs: backup restore into inode %u: "
-			    "writing record %u failed; the folder stays "
-			    "empty\n", ino, out[i].inode_no);
+			    "writing record %u failed; %u records taken back"
+			    "%s; the folder stays empty\n", ino,
+			    out[i].inode_no, undone, left != 0 ?
+			    ", some could not be and stay unnamed" : "");
 			tessera_quota_release(qd, bytes);
+			mtx_lock(&tessera_bk_mtx);
+			j->inodes = 0;
+			mtx_unlock(&tessera_bk_mtx);
 			rc = EIO;
 			goto out;
 		}
