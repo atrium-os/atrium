@@ -75,11 +75,15 @@ pub const PROTO_VERSION: u32 = 1;
 /// app-composition.md C6, dev-tools.md §3.5): name, the installed bundle
 /// that serves it. Each holds no capability and runs as its system worker
 /// rule's uid, in a one-shot jail per call.
-pub const SYSTEM_WORKERS: &[(&str, &str)] = &[("image", IMAGE_DECODE_APP)];
+pub const SYSTEM_WORKERS: &[(&str, &str)] = &[("image", IMAGE_DECODE_APP), ("archive", ARCHIVE_DECODE_APP)];
 
 /// The image decoder (`SystemWorker { name: "image" }`): navigator-image's
 /// decoders in a jail of their own.
 pub const IMAGE_DECODE_APP: &str = "org.atrium.image-decode";
+
+/// The archive decoder (`SystemWorker { name: "archive" }`, archive.md):
+/// zip and tarballs listed and read in a jail of their own.
+pub const ARCHIVE_DECODE_APP: &str = "org.atrium.archive-decode";
 
 /// The bundle that serves the system worker `name`, if there is one.
 pub fn system_worker_app(name: &str) -> Option<&'static str> {

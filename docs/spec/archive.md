@@ -3,7 +3,7 @@
 > **Status.** Accepted 2026-12-22 as recommended (§9: Rust crates, no RAR;
 > workspace `tar` is the command; zip and `.tar.zst` packing in v1; picked
 > by the coordinator, Shankar may still change it). Design review taken in
-> (§10). Building A0.
+> (§10). A0 built (§11).
 > Item 9 of the everyday-apps list (image-viewer.md §8), after Clock.
 
 ## 1. What it is
@@ -78,8 +78,9 @@ Checked in the decoder and again in the app; anything over a bound stops
 that entry or the whole job with words, never truncates silently.
 
 - **Names** (AR-L3 for repeats): UTF-8 (zip's CP437 names are decoded; anything else is shown
-  with escapes), at most 1,024 bytes and 64 parts; `\` is a separator only
-  in zip; no empty, `.`, `..`, absolute or drive-letter parts; no NUL, no
+  with escapes), at most 1,024 bytes, 64 parts and 255 bytes a part; `\`
+  is a separator only in zip; empty and `.` parts are dropped (`./a` is
+  `a`, as tarballs often have); no `..`, absolute or drive-letter names; no NUL, no
   control characters, bidi controls shown, not obeyed. A refused name is
   listed with its reason and skipped. The list holds at most 64 MiB of
   names in all (AR-L1); past that it stops with words.
@@ -170,3 +171,49 @@ No High. AR-M1 (truncated files looking complete) is taken into §5 as
 part files renamed in only when size and CRC match. AR-L1 to AR-L7 are
 in §4, §5, §6 and §3 where marked. The reviewer agreed with the
 recommended answer to each §9 question.
+
+## 11. A0 as built (2026-12-22)
+
+- `atrium-archive-decode/`: the library is the wire (`Ask::{Open, List,
+  Read}`, `Answer::{Opened, Page, Bytes}`, `Entry`, `Format`, `Kind`) and
+  the name rules (`names::parts`), which the app uses with
+  `default-features = false` so it links no parser. The `decode` feature
+  is the decoder; the binary is `atrium_worker::serve` over a
+  `Decoder`.
+- One archive per session. `Open` gets the descriptor and the format, by
+  its magic (zip; tar by a ustar header whose checksum holds; gzip, xz,
+  zstd, bzip2, as a tarball when the first decompressed block is a tar
+  header, else one nameless entry). 7z and RAR are refused with words.
+- The archive is read only with `pread` from offset 0, so the caller's
+  descriptor offset never matters.
+- `List` makes the whole list in one pass at the first call, and keeps
+  it, within 1,000,000 entries and 64 MiB of names. It answers pages of
+  at most 4,096 entries or 1 MiB of names. Damage or a bound ends the
+  list with `stopped`, and what came before is kept.
+- `Read { index, at }` answers 1 MiB chunks from a walk thread that goes
+  through the archive in order. Rising indexes read a tarball once; going
+  back starts a new walk, which skips to `at`. An entry longer or shorter
+  than its declared size fails, so it never reaches the app as whole.
+- Every pass (the list, each walk) is held to `out_budget(len)`: 1,000
+  times the archive, at least 1 GiB, at most 64 GiB. Past that it fails
+  as a likely zip bomb.
+- Crates: zip 9.10 (deflate via flate2's Rust backend, bzip2, xz, lzma;
+  no zstd-in-zip and no AES yet), tar 0.4, flate2, lzma-rust2, ruzstd,
+  bzip2 0.6 (libbz2-rs-sys). `licence-audit` passes.
+- portcullis-ipc `SYSTEM_WORKERS` gains `("archive",
+  "org.atrium.archive-decode")`. `scripts/archive-decode-bundle.sh`
+  installs it as `_archivedec` (65061), which is added to jaild's
+  allowed system uids and gids.
+- 15 host tests (6 unit, 9 against crafted archives):
+  - each compression;
+  - zip read in any order;
+  - traversal, link and repeated names;
+  - damage kept up to where it starts, and a cut entry never handed over;
+  - a bomb held to the budget;
+  - pages;
+  - a lone `.gz`;
+  - non-archives;
+  - a shared descriptor offset.
+
+  Mutants caught: dropping the cut-short check, and dropping the budget.
+- Not yet: AES zip, 7z, a VM run under portcullisd.

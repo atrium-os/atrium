@@ -712,6 +712,8 @@ allowed_system_uids = [
     65056,   # _imagedec: the system's image decoder, started per call by
              # portcullisd (SystemWorker) under the system worker rule
              # (image-decode-bundle.sh; app-composition.md C6)
+    65061,   # _archivedec: the system's archive decoder, as _imagedec
+             # (archive-decode-bundle.sh; archive.md §6)
     # Atrium's system uids sit above the user range and below nobody
     # (65534), clear of base and ports: 65 and 66, reserved here at first,
     # are FreeBSD's _dhcp and uucp.
@@ -779,6 +781,7 @@ allowed_system_uids = [
 allowed_system_gids = [
     65055,   # _fasti
     65056,   # _imagedec
+    65061,   # _archivedec
     65057,   # _fenestra
     65058,   # _fabrica
     65059,   # _moderamen
