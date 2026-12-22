@@ -16,8 +16,9 @@
 #define TESSERA_BACKUP_SESSIONS  4u      /* opens at once */
 
 /* Copy one persona's domain from a live volume to a backup disk that has
- * adopted its group (TESSERA_IOC_GROUP_ADOPT): a held snapshot of the source
- * copied in the kernel, sealed, against the disk's newest version
+ * adopted its group (TESSERA_IOC_GROUP_ADOPT): one commit of the source (its
+ * records copied out under the gate, its packs kept from GC) copied in the
+ * kernel, sealed, against the disk's newest version
  * (backup.md §12.9). The first call starts the copy and answers EAGAIN;
  * later calls with the same arguments wait up to a second and answer
  * EAGAIN while it runs (out fields are written only with 0). 0: the version
@@ -27,8 +28,8 @@
  * the target isn't one, or the disk keeps the group's domain with another
  * salt; EALREADY: the snapshot is no newer than the disk's newest version;
  * EBUSY: other arguments while a copy runs on this open, or no free slot;
- * ESTALE: the held snapshot was retired (retention past its ceiling);
- * ETIMEDOUT: the session's hour; E2BIG: past kern.tessera.backup_max_nodes;
+ * ETIMEDOUT: the session's hour; E2BIG: past kern.tessera.backup_max_nodes,
+ * or the domain's records past kern.tessera.backup_max_bytes;
  * ENXIO: a volume is being unmounted. Closing the descriptor cancels it. */
 struct tessera_bk_copy {
 	uint8_t  src_uuid[16];

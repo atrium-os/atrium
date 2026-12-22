@@ -217,7 +217,11 @@ D=/var/tmp/bkchk
 PATH="$D:$PATH"
 M=/mnt/bksrc
 B=/mnt/bkdisk
-rep() { printf 'RESULT|%s|%s|%s\n' "$1" "$2" "$3"; }
+# Results go to a file and are printed at the end, twice: kernel messages on
+# the serial console can cut into a line, and the host keeps the first whole
+# copy of each.
+: > "$D/results"
+rep() { printf 'RESULT|%s|%s|%s|END\n' "$1" "$2" "$(printf '%s' "$3" | tr -d '|\r\n' | cut -c1-400)" >> "$D/results"; }
 # errno name a refusal printed, or "none"
 why() { sed -n 's/.*errno [0-9]* (\(.*\))$/\1/p' "$1" | tail -1; }
 
@@ -405,6 +409,10 @@ fi
 
 dmesg | grep 'tessera_fs: backup' > "$D/dmesg-backup.txt" || true
 cat "$D/dmesg-backup.txt"
+sleep 2
+cat "$D/results"
+sleep 1
+cat "$D/results"
 umount $M; umount $B
 mdconfig -d -u "${SDEV#/dev/md}"; mdconfig -d -u "${BDEV#/dev/md}"
 for id in $PK_ID $PKD_ID $WK_ID $VK_ID $DK_ID; do
@@ -452,11 +460,14 @@ try:
         b64t = base64.b64encode(TEST_SH.encode()).decode()
         out2 = send_cmd(proc, reader, f"printf '%s' '{b64t}' | b64decode -r > /var/tmp/test_bk.sh && sh /var/tmp/test_bk.sh", "ENDBK", 900)
         (EVIDENCE_DIR / "guest-test.out").write_text(out2)
-        for line in out2.splitlines():
-            line = line.strip()
-            if line.startswith("RESULT|"):
-                _, name, rcs, msg = line.split("|", 3)
-                add_row(name, int(rcs), msg)
+        seen, cut = set(), 0
+        for m in re.finditer(r"RESULT\|([a-z_]+)\|([01])\|([^|\r\n]*)\|END", out2):
+            if m.group(1) not in seen:
+                seen.add(m.group(1))
+                add_row(m.group(1), int(m.group(2)), m.group(3))
+        cut = out2.count("RESULT|") - 2 * len(seen)
+        if cut > 0:
+            print(f"backup-vm-check: {cut} result line(s) cut by console output", file=sys.stderr)
 
         proc.stdin.write(b"poweroff\r")
         proc.stdin.flush()

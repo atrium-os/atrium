@@ -628,3 +628,19 @@ another jail; GC with two versions as 12.4.
   persona's domain is to be made from the disk's kept record, its salt and
   policy MAC-checked in the kernel, never values from horreumd (later step).
   19 checks.
+- First VM run (2026-12-22, Ubuntu box, amd64 KVM) found that BK_COPY
+  answered EOPNOTSUPP on every sealed source, because sealed volumes keep
+  no snapshots (their roots would need their tags kept). Fixed with the
+  coordinator's pick, "a backup-only hold of one commit". No snapshot is
+  held: the copy takes a bk_recv slot for the group on the source too, so
+  GC frees none of the group's packs while the copy runs. It commits the
+  source and, under its gate, copies the domain's records out of the
+  committed inode tree into memory (bounded by `kern.tessera.backup_max_bytes`,
+  E2BIG). The chunks are sealed from those records twice, once for the ids
+  and once in the walk. The bk_hold slots, their retention exception and
+  ESTALE are gone. This changes no on-disk format, and sealed volumes still
+  keep no history. Cost: the source's gate is held for one pass over its
+  inode tree.
+  The check's results now go to a file in the guest and are printed twice
+  at the end. The host keeps the first whole copy of each, since kernel
+  console lines had cut into one.
