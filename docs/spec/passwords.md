@@ -307,3 +307,43 @@ gains `clipboard = true`. Nothing shown, nothing copied, and Ctrl+C is
 left to others. `copy_is_only_of_a_shown_password_and_marked_sensitive_by_the_copier`
 (dropping the shown check fails it). The VM check is still owed: a copied
 password is gone from paste after 60 s.
+
+## 12. P3 plan: `arca-pass` (for review before building)
+
+The pieces follow `pkg` and `atrium-run` (homes.md §5.5):
+
+1. **`/atrium/bin/arca-pass`** is a read-only host script on the workspace's
+   `PATH`. It writes `ESC ] 7770 ; pass ; <op> <words> BEL` to its terminal,
+   where op is `list`, `list-json`, `show ITEM`, `copy ITEM`,
+   `new SITE ACCOUNT` or `delete ITEM`, and ITEM is 32 hex characters (an
+   id from `list`). It refuses without a terminal.
+2. **The Terminal** (`atrium-term-socket`'s `pkgask`, stoa-term) shows
+   "<workspace> asks to list your sign-ins" (or "… to delete the sign-in
+   ITEM", "… to show …", "… to save a new sign-in for SITE") with the verb
+   and Cancel. The workspace comes from the tab, never the request. On the
+   press it sends portcullisd `WorkspacePass { name, op, words,
+   activation }` and answers `ok;<status>`. For `list` the answer is
+   followed by the rows, so the script can print them: the person pressed
+   to give that program the list.
+3. **portcullisd** checks the press (purpose APPROVE, the Terminal's or an
+   IDE's that was given the workspace) and that the workspace is the
+   caller's person's. It then asks arcad over its own connection as
+   `Label::Service("portcullisd")` (ARCA_SERVICES). The PW ops gain an
+   owner prefix (`str user | str persona`) for that label, as `ssh_op`
+   has. arcad serves only list, show, delete, new (generate) and, later,
+   copy to it, never Put Back or a site change. The persona is the
+   workspace's.
+4. **show and copy** never send the value to portcullisd or the
+   terminal. arcad asks Sigillum with words that name the item, and either
+   (a) Sigillum's sheet shows the value itself, which needs a new Sigillum
+   op, or (b) portcullisd opens the Passwords window on that item, so the
+   window's own Show and Copy do the rest. (b) needs nothing new outside
+   Passwords and portcullisd's launch path. I recommend (b) for now and
+   (a) together with the window choice in HANDOFF.
+5. **delete** still waits for arcad's Sigillum sheet after the Terminal's
+   press: two yeses, the second with arcad's words.
+
+Checks: portcullisd's rule in portcullis-policy (host-tested: press
+needed, a workspace of another person refused, ops other than the five
+refused); arcad tests for the service label (owner prefix, no Put Back or
+move, persona from the prefix); and the VM check from §7.
