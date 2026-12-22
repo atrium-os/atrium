@@ -556,3 +556,51 @@ still there.
   only if its walk is guaranteed.
 - *The frozen registry*: fine for blobs written after the snapshot (they
   aren't sweep candidates). G-M3 is the one hole.
+
+## B1 step 2 rest (`43ebce99b`, `b5e52e0ad`)
+
+G-M1 and G-M2 are fixed. The set and chunks are fetched only from the
+group's own packs, records are walked in that group with leaf-trust and
+the erased shortcut off, a missing set or chunk aborts, and mixed
+domains keep the group. The copy meets B1-M1: it requires the disk's
+group record with the source's key uuid and suite. It goes beyond B1-M2,
+since nothing passes through horreumd. Again I read it and didn't build
+it.
+
+**C-M1. A pass's slot check happens once, so the window you name is real
+and the load-back doesn't close it.** `tessera_fs_bk_protect` reads
+`bk_recv` once per pass. A copy that takes its slot *after* that relies
+only on the touch filter, and the filter is checked at the gated apply.
+The order that breaks it:
+1. the apply checks touches for B and finds none;
+2. the copy's probe answers "held" for B and notes the touch, too late;
+3. the copy's load-back reads B, which still exists;
+4. the version is recorded;
+5. the same apply then frees B's pack.
+The load-back catches the free only if the free lands before it. Fix:
+have the apply re-read `bk_recv` under the same gate it frees under
+(the slot is taken under the flush gate too), and skip a group that has
+gained a slot since the pass's protect. Then a slot taken before the
+apply makes it skip the group, and a slot taken after means the frees
+are already done, so the probe answers "not held" and the copy sends B.
+A cheaper alternative: once the slot is taken, the copy waits for any
+in-flight pass to end before its first probe. Either way, a VM test with
+a GC pass forced over a copy (a sysctl delay at the apply) proves it.
+
+**On your other points**
+- (b) The hold broken past `max_retention` with ESTALE: fine. Make sure
+  ESTALE also drops the pending packs at once, not only at the next
+  pass, and say in the CLI and Curia "the backup restarted because the
+  disk is very busy", rather than a raw error.
+- (c) No stream between the halves is accepted. Every blob is still
+  opened and re-ided, and B1-M2's concern is gone because the bytes
+  never leave the kernel.
+- (d) The kept domain record is fine. Refuse that local id as a quota
+  domain for anything created on the backup volume itself (a new inode,
+  or QUOTA_SET), so nothing else lives under it.
+- (e) A retry once, then fail: fine. Log both loads' missing count.
+- (f) Erase dropping versions first, in their own commit: right.
+- LIST without a key reveals generations and count, and nothing more.
+  RETIRE requires the key and never takes the newest. Both are right.
+- Ids met are kept by their first 16 bytes. Keyed ids can't be steered
+  without the key, so a collision at 2^21 is negligible.
