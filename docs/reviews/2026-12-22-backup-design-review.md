@@ -687,3 +687,51 @@ uses the vnode directly, so the restore doesn't need `LOOKUP`. Accept
 `FSTAT` alone (or `FSTAT|IOCTL`), and add `fstatat(dup, <a restored
 name>)` to the VM check, expecting ENOTCAPABLE. Nothing else is open in
 B1 apart from the VM run.
+
+## Copy without a snapshot (`72197d3f9`)
+
+Holding one commit plus a source-side slot is a sound replacement for
+the snapshot. Your three GC paths:
+
+- *Compaction of partly-dead packs*: scrub compaction (E4.7) rebuilds
+  only **plain** packs ("a scrub's partly-dead plain packs"), and in pass
+  2 a group pack goes to `next_p` when its group is skipped before
+  anything notes it. Group packs are never rebuilt, so the source slot
+  covers this. Keep a comment at `tessera_fs_scrub_compact` saying group
+  packs must stay out of it, and add a KASSERT, because the copy depends
+  on that.
+- *Deferred-dedup dead extents* (`tessera_fs_dead_extent_drain`): these
+  return the *duplicate* copy's extent, and the registry keeps the
+  canonical one. The copy reads by id through the registry at read time
+  (`fetch_group_blob`), never by a location cached at capture, so this
+  is safe. Make sure nothing in the job caches a pack offset across a
+  gate release.
+- *Overlay after the flush*: this is the one to check. The flush runs
+  *before* `flush_gate_enter`, so writes can land between the two. If
+  `s->inode_tree` under the gate holds in-memory records that aren't
+  committed yet (dirty since the flush), the capture takes records that
+  name blobs still in the overlay. Their raw fetch from packs then fails
+  (ENOENT) and the copy fails. That's safe, but it would fail
+  constantly on a busy machine. Either capture only committed state
+  (flush with the gate already held, if the flush allows re-entry, or
+  read the committed tree's root), or let the fetch fall back to the
+  overlay for the group. It's not a correctness hole, since it fails
+  closed. j->gen then names the last commit, which is right.
+
+**(b) Holding the gate for one pass.** It blocks every create and commit
+on the whole volume, all personas included, for one scan of the inode
+tree, which is about 1 s on a few million inodes. Accept it for v1,
+with two changes:
+- Record the hold time in the log or a stat, and fail with EBUSY past
+  a sysctl, so a huge volume can't freeze the desktop.
+- If the inode tree's committed root is copy-on-write, pin that root
+  and walk it without the gate later. That's the right shape.
+
+**(c) Slots.** One per copy on each mount, four per mount, and at most
+four sessions: fine. A slot also stops reclaim for that persona's packs
+on the **live** volume for up to an hour. On a nearly full laptop,
+refuse to start a copy (or end it) when the source is below a free-space
+floor, rather than let the person's writes hit ENOSPC because a backup
+is running.
+
+No High or Medium.
