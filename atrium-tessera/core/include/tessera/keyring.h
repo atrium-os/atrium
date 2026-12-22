@@ -67,6 +67,9 @@ struct tkey_format {
 	uint8_t  recovery_slot[256];
 };
 #define TKEY_FORMAT_RECOVERY 0x1u
+/* A backup disk (backup.md §12): TESSERA_FEATURE_BACKUP in the superblock.
+ * Only with TKEY_FORMAT_RECOVERY, so a new machine opens it (BK-M1). */
+#define TKEY_FORMAT_BACKUP   0x2u
 
 /* Key-group ioctls on the mounted volume (not the keyring device; see
  * tessera_fs.c TESSERA_IOC_GROUP_CREATE): a directory's descriptor. */
@@ -105,6 +108,23 @@ struct tessera_ioc_group_info {
 #define TESSERA_GROUP_INFO_NO_RECORD 0x10u /* names a group with no record */
 #define TESSERA_GROUP_INFO_VOLUME_GROUPS 0x20u /* the volume has key groups */
 #define TESSERA_IOC_GROUP_INFO   _IOWR('T', 10, struct tessera_ioc_group_info)
+
+/* Adopt a persona's group on a backup disk (backup.md §12.8, B1-M1):
+ * Vestibulum, on the person's press, with the group's key loaded in the
+ * keyring for (key_id, this volume, group_id). The record is made for keys
+ * derived with `key_uuid` (the group's home volume, or its own key uuid),
+ * so the group's sealed blobs open here unchanged. Only on a volume with
+ * TESSERA_FEATURE_BACKUP (EINVAL otherwise); a copy into the disk is
+ * refused for a group it hasn't adopted. Unjailed root, as GROUP_CREATE.
+ * EEXIST: adopted already. */
+struct tessera_ioc_group_adopt {
+	uint8_t  key_id[16];
+	uint64_t group_id;
+	uint32_t suite;
+	uint32_t pad;
+	uint8_t  key_uuid[16];
+};
+#define TESSERA_IOC_GROUP_ADOPT  _IOW('T', 13, struct tessera_ioc_group_adopt)
 
 /* Scrub (E4.7, tessera-encryption.md §13.1): make deleted file contents
  * unreadable from the disk. Retires every retained snapshot, runs a GC pass

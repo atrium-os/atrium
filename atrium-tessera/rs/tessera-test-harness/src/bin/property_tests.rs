@@ -50,6 +50,7 @@ fn scenario_volume_round_trip() -> Result<(), String> {
             seed_content_data: std::ptr::null(), seed_content_len: 0,
             seed_chunk_size: 0,
             hash_alg: 1, // BLAKE3, the default since 2026-07-09
+            features: 0,
         };
         // SAFETY: `io` and `opts` are valid initialized references for this format call.
         let r = unsafe { tessera_volume_format(&io, &opts) };
@@ -605,6 +606,7 @@ fn scenario_format_crash_partial() -> Result<(), String> {
             seed_content_data: std::ptr::null(), seed_content_len: 0,
             seed_chunk_size: 0,
             hash_alg: 1, // BLAKE3, the default since 2026-07-09
+            features: 0,
     };
     // SAFETY: `io` points to a live `WriteRecorder` and `opts` is valid.
     let r = unsafe { tessera_volume_format(&io, &opts) };
@@ -1156,6 +1158,7 @@ fn scenario_format_size_boundary() -> Result<(), String> {
             seed_content_data: std::ptr::null(), seed_content_len: 0,
             seed_chunk_size: 0,
             hash_alg: 1, // BLAKE3, the default since 2026-07-09
+            features: 0,
         };
         // SAFETY: `io` points to live `disk` and `opts` is valid.
         unsafe { tessera_volume_format(&io, &opts) }

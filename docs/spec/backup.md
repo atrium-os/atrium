@@ -456,3 +456,18 @@ another jail; GC with two versions as 12.4.
   walks (no whole-domain buffer).
 - **Generation.** `BK_COPY` reads the target's newest version of the group
   itself, sends against it and refuses a snapshot at or below it.
+
+### 12.9 As built
+
+- Step 1: `TESSERA_FEATURE_BACKUP` (format.h; `tessera_format_opts_t.features`,
+  only that bit passes, host test), set by `TKEY_FORMAT_BACKUP` (only with
+  `TKEY_FORMAT_RECOVERY`) and `mkfs-tessera --sealed --backup`.
+  `TESSERA_IOC_GROUP_ADOPT` (keyring.h; unjailed root, only on a backup disk)
+  makes a group record for keys derived with the given key uuid, through
+  the same `tessera_fs_group_make` as GROUP_CREATE. `/dev/tessera_backup`
+  (tessera/backup.h: COPY, LIST, RETIRE, RESTORE) answers unjailed root or
+  a jail with `allow.tessera_backup`, at most 4 sessions (one per open,
+  cdevpriv), each ending after 1 hour or 5 minutes idle (ETIMEDOUT); the
+  four operations answer EOPNOTSUPP until steps 2 and 3. `sealsend.c` is in
+  the kmod's sources. Checked here against upstream FreeBSD headers
+  (`clang -fsyntax-only`, arm64); not yet built with make.py or loaded.

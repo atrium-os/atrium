@@ -299,6 +299,10 @@ typedef struct TESSERA_PACKED {
  * reachability sweep has freed the unflagged orphans older kmods left
  * (tessera_fs_sweep_legacy_orphans). Compat: an older kmod ignores it. */
 #define TESSERA_FEATURE_UNLINKED_FLAG   (1u << 3)
+/* A backup disk (backup.md §12): set only at format, sealed with a
+ * recovery slot. It holds received versions of adopted groups and is never
+ * the source of a backup copy. */
+#define TESSERA_FEATURE_BACKUP          (1u << 4)
 
 /* ── Journal header (4096 bytes) ─────────────────────────────────── */
 

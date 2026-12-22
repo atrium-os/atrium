@@ -89,7 +89,12 @@
 #include "tessera/keyring.h"
 #include "tessera/crypt.h"
 #include "tessera/seal.h"
+#include "tessera/sealsend.h"
+#include "tessera/backup.h"
 #include "tessera_rs.h"	/* D3: Rust on-disk decoders (core/src) */
+
+static int  tessera_backup_init(void);
+static void tessera_backup_fini(void);
 
 MALLOC_DEFINE(M_TESSERA, "tessera", "Tessera filesystem");
 
@@ -10668,6 +10673,7 @@ tessera_init_impl(struct vfsconf *vfsp)
 	/* Sealed volumes need both; plain ones mount either way. */
 	(void)tessera_crypt_ocf_install();
 	(void)tessera_keyring_init();
+	(void)tessera_backup_init();
 	tessera_power_suspend_tag = EVENTHANDLER_REGISTER(power_suspend,
 	    tessera_power_suspend_cb, NULL, EVENTHANDLER_PRI_ANY);
 	return (0);
@@ -10682,6 +10688,7 @@ tessera_uninit_impl(struct vfsconf *vfsp)
 		    tessera_power_suspend_tag);
 		tessera_power_suspend_tag = NULL;
 	}
+	tessera_backup_fini();
 	tessera_keyring_fini();
 	tessera_crypt_ocf_remove();
 	printf("tessera_fs: VFS unregistered\n");
@@ -35897,6 +35904,72 @@ tessera_vop_pathconf(struct vop_pathconf_args *ap)
 /* struct tessera_ioc_group and the two commands are in tessera/keyring.h,
  * for tessera-keyload and atrium-volumes. */
 
+/* Make a key group whose GK is in the keyring for (key_id, this volume,
+ * group_id): TESSERA_IOC_GROUP_CREATE, or with `key_uuid` a group adopted
+ * from another volume (TESSERA_IOC_GROUP_ADOPT): its keys derive with that
+ * uuid and its record says so. Written at the next commit. */
+static int
+tessera_fs_group_make(struct tessera_mount *tmp_, struct vnode *vp,
+    const uint8_t key_id[16], uint64_t group_id, uint32_t suite_in,
+    const uint8_t *key_uuid)
+{
+	uint32_t suite = suite_in != 0 ? suite_in : TESSERA_SUITE_XAES_256_GCM;
+
+	/* On a directory, so it runs under the flush gate (the commit reads
+	 * the group table and the superblock). */
+	if ((vp->v_mount->mnt_flag & MNT_RDONLY) != 0 ||
+	    tmp_->inode_tree == NULL)
+		return (EROFS);
+	if (group_id == 0 || group_id > TESSERA_KEY_GROUP_ID_MAX)
+		return (EINVAL);
+	uint8_t gk[32];
+	if (tessera_keyring_get(key_id, tmp_->sb.volume_uuid, group_id,
+	    gk, NULL, NULL) != 0)
+		return (ENOENT);
+	tessera_group_keys_t *k = malloc(sizeof(*k), M_TESSERA,
+	    M_WAITOK | M_ZERO);
+	int r = tessera_group_keys_init(k, suite, gk,
+	    key_uuid != NULL ? key_uuid : tmp_->sb.volume_uuid, group_id);
+	explicit_bzero(gk, sizeof(gk));
+	int err = 0;
+	sx_xlock(&tmp_->groups_sx);
+	if (r != TESSERA_OK)
+		err = EINVAL;
+	else if (tessera_fs_group_find(tmp_, group_id) != NULL)
+		err = EEXIST;
+	else if (tmp_->ngroups >= TESSERA_FS_MAX_GROUPS)
+		err = ENOSPC;
+	if (err == 0) {
+		struct tessera_fs_group *g = &tmp_->groups[tmp_->ngroups];
+		memset(g, 0, sizeof(*g));
+		if (tessera_key_group_make(k, key_id, suite, 0, &g->rec) !=
+		    TESSERA_OK ||
+		    (key_uuid != NULL && tessera_key_group_set_key_uuid(k,
+		    tmp_->sb.volume_uuid, &g->rec) != TESSERA_OK)) {
+			explicit_bzero(&g->rec, sizeof(g->rec));
+			err = EIO;
+		} else {
+			g->keys = k;
+			k = NULL;
+			tmp_->ngroups++;
+			tmp_->groups_dirty = 1;
+			tmp_->sb.incompat_flags |= TESSERA_INCOMPAT_KEY_GROUPS;
+			tmp_->sb.encryption_flags |= TESSERA_ENC_KEY_GROUPS;
+		}
+	}
+	sx_xunlock(&tmp_->groups_sx);
+	if (k != NULL) {
+		tessera_group_keys_clear(k);
+		zfree(k, M_TESSERA);
+	}
+	if (err == 0) {
+		tessera_fs_mark_dirty(tmp_);
+		printf("tessera_fs: key group %ju %s\n", (uintmax_t)group_id,
+		    key_uuid != NULL ? "adopted" : "made");
+	}
+	return (err);
+}
+
 /*
  * TESSERA_IOC_GROUP_INFO (E4.6): what a directory is, for atrium-volumes'
  * expected groups (§5.4). The state is tessera_fs_domain_keys' answer, so
@@ -36441,6 +36514,7 @@ tessera_vop_ioctl(struct vop_ioctl_args *ap)
 	case TESSERA_IOC_QUOTA_DETACH:
 	case TESSERA_IOC_CLEAR_RECOVERY:
 	case TESSERA_IOC_GROUP_CREATE:
+	case TESSERA_IOC_GROUP_ADOPT:
 	case TESSERA_IOC_QUOTA_GROUP:
 	case TESSERA_IOC_GROUP_ERASE:
 	case TESSERA_IOC_GROUP_INFO:
@@ -36718,62 +36792,22 @@ tessera_vop_ioctl_impl(struct vop_ioctl_args *ap)
 	case TESSERA_IOC_GROUP_CREATE: {
 		struct tessera_ioc_group *a =
 		    (struct tessera_ioc_group *)ap->a_data;
-		uint32_t suite = a->suite != 0 ? a->suite :
-		    TESSERA_SUITE_XAES_256_GCM;
-		/* On a directory, so it runs under the flush gate (the
-		 * commit reads the group table and the superblock). */
 		if (vp->v_type != VDIR)
 			return (ENOTDIR);
-		if ((vp->v_mount->mnt_flag & MNT_RDONLY) != 0 ||
-		    tmp_->inode_tree == NULL)
-			return (EROFS);
-		if (a->group_id == 0 || a->group_id > TESSERA_KEY_GROUP_ID_MAX)
+		return (tessera_fs_group_make(tmp_, vp, a->key_id, a->group_id,
+		    a->suite, NULL));
+	}
+	case TESSERA_IOC_GROUP_ADOPT: {
+		struct tessera_ioc_group_adopt *a =
+		    (struct tessera_ioc_group_adopt *)ap->a_data;
+		static const uint8_t zero16[16];
+		if (vp->v_type != VDIR)
+			return (ENOTDIR);
+		if ((tmp_->sb.feature_flags & TESSERA_FEATURE_BACKUP) == 0 ||
+		    memcmp(a->key_uuid, zero16, 16) == 0 || a->pad != 0)
 			return (EINVAL);
-		uint8_t gk[32];
-		if (tessera_keyring_get(a->key_id, tmp_->sb.volume_uuid, a->group_id,
-		    gk, NULL, NULL) != 0)
-			return (ENOENT);
-		tessera_group_keys_t *k = malloc(sizeof(*k), M_TESSERA,
-		    M_WAITOK | M_ZERO);
-		int r = tessera_group_keys_init(k, suite, gk, tmp_->sb.volume_uuid,
-		    a->group_id);
-		explicit_bzero(gk, sizeof(gk));
-		int err = 0;
-		sx_xlock(&tmp_->groups_sx);
-		if (r != TESSERA_OK)
-			err = EINVAL;
-		else if (tessera_fs_group_find(tmp_, a->group_id) != NULL)
-			err = EEXIST;
-		else if (tmp_->ngroups >= TESSERA_FS_MAX_GROUPS)
-			err = ENOSPC;
-		if (err == 0) {
-			struct tessera_fs_group *g = &tmp_->groups[tmp_->ngroups];
-			memset(g, 0, sizeof(*g));
-			if (tessera_key_group_make(k, a->key_id, suite, 0,
-			    &g->rec) != TESSERA_OK) {
-				err = EIO;
-			} else {
-				g->keys = k;
-				k = NULL;
-				tmp_->ngroups++;
-				tmp_->groups_dirty = 1;
-				tmp_->sb.incompat_flags |=
-				    TESSERA_INCOMPAT_KEY_GROUPS;
-				tmp_->sb.encryption_flags |=
-				    TESSERA_ENC_KEY_GROUPS;
-			}
-		}
-		sx_xunlock(&tmp_->groups_sx);
-		if (k != NULL) {
-			tessera_group_keys_clear(k);
-			zfree(k, M_TESSERA);
-		}
-		if (err == 0) {
-			tessera_fs_mark_dirty(tmp_);
-			printf("tessera_fs: key group %ju made\n",
-			    (uintmax_t)a->group_id);
-		}
-		return (err);
+		return (tessera_fs_group_make(tmp_, vp, a->key_id, a->group_id,
+		    a->suite, a->key_uuid));
 	}
 	case TESSERA_IOC_QUOTA_GROUP: {
 		if (vp->v_type != VDIR) return (ENOTDIR);
@@ -37715,6 +37749,143 @@ tessera_fs_group_loaded(const uint8_t uuid[16], uint64_t group)
 		vfs_unbusy(mp);
 	}
 	mtx_unlock(&mountlist_mtx);
+}
+
+/* ── /dev/tessera_backup: backup copies (backup.md §12) ──────────────── */
+
+/* A session is one open of the device (cdevpriv): what it holds goes when
+ * the descriptor closes, so a killed horreumd leaves no held snapshot. */
+struct tessera_bk_session {
+	LIST_ENTRY(tessera_bk_session) link;
+	sbintime_t  opened;
+	sbintime_t  used;
+};
+
+static struct cdev *tessera_bk_dev;
+static struct mtx   tessera_bk_mtx;
+static LIST_HEAD(, tessera_bk_session) tessera_bk_sessions =
+    LIST_HEAD_INITIALIZER(tessera_bk_sessions);
+static u_int        tessera_bk_nsessions;
+static u_int        tessera_bk_allow;   /* PR_ALLOW bit of allow.tessera_backup */
+
+/* B1-L2: a session's hold ends after an hour, or 5 minutes unused. */
+#define TESSERA_BK_LIFETIME  (3600 * SBT_1S)
+#define TESSERA_BK_IDLE      (300 * SBT_1S)
+
+static int
+tessera_bk_permitted(struct ucred *cred)
+{
+	if (jailed(cred))
+		return (tessera_bk_allow != 0 &&
+		    prison_allow(cred, tessera_bk_allow) ? 0 : EPERM);
+	return (priv_check_cred(cred, PRIV_VFS_ADMIN));
+}
+
+static void
+tessera_bk_session_free(void *arg)
+{
+	struct tessera_bk_session *s = arg;
+
+	mtx_lock(&tessera_bk_mtx);
+	LIST_REMOVE(s, link);
+	tessera_bk_nsessions--;
+	mtx_unlock(&tessera_bk_mtx);
+	zfree(s, M_TESSERA);
+}
+
+static int
+tessera_bk_open(struct cdev *dev __unused, int oflags __unused,
+    int devtype __unused, struct thread *td)
+{
+	struct tessera_bk_session *s;
+	int err;
+
+	if ((err = tessera_bk_permitted(td->td_ucred)) != 0)
+		return (err);
+	s = malloc(sizeof(*s), M_TESSERA, M_WAITOK | M_ZERO);
+	s->opened = s->used = sbinuptime();
+	mtx_lock(&tessera_bk_mtx);
+	if (tessera_bk_nsessions >= TESSERA_BACKUP_SESSIONS) {
+		mtx_unlock(&tessera_bk_mtx);
+		zfree(s, M_TESSERA);
+		return (EBUSY);
+	}
+	tessera_bk_nsessions++;
+	LIST_INSERT_HEAD(&tessera_bk_sessions, s, link);
+	mtx_unlock(&tessera_bk_mtx);
+	if ((err = devfs_set_cdevpriv(s, tessera_bk_session_free)) != 0)
+		tessera_bk_session_free(s);
+	return (err);
+}
+
+static int
+tessera_bk_ioctl(struct cdev *dev __unused, u_long cmd, caddr_t data __unused,
+    int fflag __unused, struct thread *td)
+{
+	struct tessera_bk_session *s;
+	sbintime_t now = sbinuptime();
+	int err;
+
+	/* The open was checked; the descriptor may have been passed on. */
+	if ((err = tessera_bk_permitted(td->td_ucred)) != 0)
+		return (err);
+	if ((err = devfs_get_cdevpriv((void **)&s)) != 0)
+		return (err);
+	if (now - s->opened > TESSERA_BK_LIFETIME ||
+	    now - s->used > TESSERA_BK_IDLE)
+		return (ETIMEDOUT);        /* open the device again */
+	s->used = now;
+	switch (cmd) {
+	case TESSERA_BK_COPY:
+	case TESSERA_BK_LIST:
+	case TESSERA_BK_RETIRE:
+	case TESSERA_BK_RESTORE:
+		return (EOPNOTSUPP);       /* B1 steps 2 and 3 */
+	default:
+		return (ENOTTY);
+	}
+}
+
+static struct cdevsw tessera_bk_cdevsw = {
+	.d_version = D_VERSION,
+	.d_open    = tessera_bk_open,
+	.d_ioctl   = tessera_bk_ioctl,
+	.d_name    = TESSERA_BACKUP_DEV,
+};
+
+static int
+tessera_backup_init(void)
+{
+	struct make_dev_args a;
+	int error;
+
+	mtx_init(&tessera_bk_mtx, "tessera_bk", NULL, MTX_DEF);
+	/* Registered for good: the kernel can't remove a jail parameter, and
+	 * a reload finds the same bit. */
+	tessera_bk_allow = prison_add_allow(NULL, "tessera_backup", NULL,
+	    "Allow /dev/tessera_backup (horreumd) in the jail");
+	make_dev_args_init(&a);
+	a.mda_flags = MAKEDEV_WAITOK | MAKEDEV_CHECKNAME;
+	a.mda_devsw = &tessera_bk_cdevsw;
+	a.mda_uid = UID_ROOT;
+	a.mda_gid = GID_WHEEL;
+	a.mda_mode = 0600;
+	error = make_dev_s(&a, &tessera_bk_dev, TESSERA_BACKUP_DEV);
+	if (error != 0) {
+		printf("tessera_fs: /dev/%s: %d\n", TESSERA_BACKUP_DEV, error);
+		tessera_bk_dev = NULL;
+	}
+	return (error);
+}
+
+static void
+tessera_backup_fini(void)
+{
+	if (tessera_bk_dev != NULL) {
+		destroy_dev(tessera_bk_dev);   /* waits out ioctls, closes */
+		tessera_bk_dev = NULL;
+	}
+	mtx_destroy(&tessera_bk_mtx);
 }
 
 MODULE_VERSION(tessera_fs, 1);

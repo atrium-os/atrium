@@ -20,6 +20,8 @@ use tessera_sys::{
     tessera_volume_format_sealed_opts, tessera_volume_seal_keys_free,
 };
 const TESSERA_INCOMPAT_KEY_GROUPS: u32 = 1u32 << 2;
+/// format.h TESSERA_FEATURE_BACKUP: a backup disk (backup.md §12).
+const TESSERA_FEATURE_BACKUP: u32 = 1u32 << 4;
 use tessera_tools::{
     fd_of, file_size, format_uuid, make_io, open_file_rw, random_uuid_v4,
     DiskCtx, SECTOR_SIZE,
@@ -29,7 +31,7 @@ fn usage() -> ! {
     eprintln!(
         "usage: mkfs-tessera [-j JOURNAL_SECTORS] [--create -s SIZE_MIB] \\\n\
          \x20             [--seed-file NAME [--seed-inode N]] \\\n\
-         \x20             [--sealed --key-fd FD [--suite xaes|xchacha] [--key-groups] \\\n\
+         \x20             [--sealed --key-fd FD [--suite xaes|xchacha] [--key-groups] [--backup] \\\n\
          \x20              [--key-id HEX32] [--uuid HEX32]] \\\n\
          \x20             [--hash-alg sha256|blake3] PATH"
     );
@@ -60,6 +62,7 @@ struct Args {
     hash_alg: u32,
     sealed: bool,
     key_groups: bool,
+    backup: bool,
     suite: u32,
     key_fd: Option<i32>,
     key_id: Option<[u8; 16]>,
@@ -71,7 +74,7 @@ fn parse_args() -> Args {
         path: String::new(), journal_sectors: 256, create: None,
         seed_name: None, seed_inode: 1000, seed_content: None,
         seed_chunk_size: 0, hash_alg: 1, /* default blake3 (2026-07-09) */
-        sealed: false, key_groups: false, suite: 1, key_fd: None,
+        sealed: false, key_groups: false, backup: false, suite: 1, key_fd: None,
         key_id: None, uuid: None,
     };
     let argv: Vec<_> = std::env::args().skip(1).collect();
@@ -121,6 +124,7 @@ fn parse_args() -> Args {
             }
             "--sealed" => a.sealed = true,
             "--key-groups" => a.key_groups = true,
+            "--backup" => a.backup = true,
             "--suite" => {
                 i += 1;
                 if i >= argv.len() { usage(); }
@@ -227,7 +231,11 @@ fn run() -> Result<(), String> {
         seed_content_len:     content_len,
         seed_chunk_size:      args.seed_chunk_size,
         hash_alg:             args.hash_alg,
+        features:             if args.backup { TESSERA_FEATURE_BACKUP } else { 0 },
     };
+    if args.backup && !args.sealed {
+        return Err("--backup needs --sealed (a backup disk is a sealed volume)".into());
+    }
     if args.sealed {
         tessera_tools::crypt::install();
         let fd = args.key_fd.ok_or("--sealed requires --key-fd FD")?;
