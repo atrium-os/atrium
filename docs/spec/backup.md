@@ -1258,3 +1258,24 @@ it alone.
 
 Not yet: the VM check covering Settings' and Files' calls (the stand-in
 already names both in its registry), and consoles mounting the socket.
+
+### 14.4 Review of B3 (2026-12-22), taken in
+
+- **B3-M1** (Medium): `Host::backups` trusted a manifest's declaration of
+  `backups`; an app the person installed with `removable-files` that
+  declared it could list disks and adopt or stop any persona. Now only
+  Settings' Personal instance, put there by the installer, chooses
+  (`horreum::caller::chooses_backups`, the same rule as horreumd's
+  `classify`; dispensatord reads the system policy, `DISPENSATOR_POLICY`).
+  Files lists the disks through `removable-files` as before. Test: a
+  declaring app, Files, Work's Settings, another person's, a workspace and
+  a session part are refused.
+- `into` is the name `create_new_folder` returned (≤ 64 bytes).
+- A failed restore's folder is removed with `unlinkat` on the parent's
+  descriptor, held from before the folder was made.
+- Cancel while a restore runs (button or Escape) shuts its connection.
+  horreumd looks after the sheet's yes (`daemon::WhileAsked`,
+  `peer_gone`) and starts nothing for a caller that left. Tests: a fake
+  horreumd sees the request and then the close, the empty folder goes,
+  and a yes after the caller left restores nothing. Once the kernel's
+  restore has started it runs to its end.

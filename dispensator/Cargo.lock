@@ -211,10 +211,12 @@ dependencies = [
  "atrium-devices",
  "atrium-listen",
  "atrium-media",
+ "horreum",
  "jaild",
  "libc",
  "portcullis-identity",
  "portcullis-peer",
+ "portcullis-policy",
  "praeco",
  "serde",
  "toml",
@@ -335,6 +337,23 @@ name = "hex"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
+
+[[package]]
+name = "horreum"
+version = "0.1.0"
+dependencies = [
+ "aqueduct",
+ "atrium-fdpass",
+ "atrium-listen",
+ "atrium-media",
+ "libc",
+ "portcullis-ipc",
+ "portcullis-peer",
+ "portcullis-policy",
+ "serde",
+ "serde_json",
+ "sigillum-proto",
+]
 
 [[package]]
 name = "icu_collections"
@@ -592,6 +611,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "portcullis-ipc"
+version = "0.1.0"
+dependencies = [
+ "atrium-fdpass",
+ "libc",
+ "portcullis-policy",
+ "portcullis-toml",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "portcullis-peer"
 version = "0.1.0"
 dependencies = [
@@ -654,6 +685,7 @@ dependencies = [
  "fresco-protocol",
  "libc",
  "portcullis-peer",
+ "portcullis-policy",
  "postcard",
  "serde",
  "tabula",
@@ -788,6 +820,15 @@ dependencies = [
  "cfg-if",
  "cpufeatures",
  "digest",
+]
+
+[[package]]
+name = "sigillum-proto"
+version = "0.1.0"
+dependencies = [
+ "postcard",
+ "serde",
+ "zeroize",
 ]
 
 [[package]]
@@ -1079,6 +1120,15 @@ dependencies = [
  "quote",
  "syn 3.0.10",
  "synstructure",
+]
+
+[[package]]
+name = "zeroize"
+version = "1.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
+dependencies = [
+ "serde",
 ]
 
 [[package]]

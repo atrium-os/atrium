@@ -207,17 +207,33 @@ pub const RESTORE_WAIT: Duration = Duration::from_secs(4 * 3600);
 /// RESTORE into `dir`, a new empty folder Files just made: the descriptor
 /// is cut down to CAP_FSTAT before it goes (horreumd and the kernel need
 /// nothing more, B1-M3, RS-L3), and is gone from this process after.
-pub fn restore(path: &Path, req: &Request, dir: std::fs::File) -> Result<Reply, String> {
+/// `on_sent` gets the connection once the request is on it: shutting it
+/// down is Cancel (horreumd starts nothing after a yes on the sheet if the
+/// asker is gone).
+pub fn restore(path: &Path, req: &Request, dir: std::fs::File, on_sent: &dyn Fn(&UnixStream)) -> Result<Reply, String> {
+    restore_with(path, req, dir, &|d| limit_to_fstat(d), on_sent)
+}
+
+/// [`restore`] with the descriptor cut by `limit` (a test's stand-in off
+/// FreeBSD).
+pub fn restore_with(
+    path: &Path,
+    req: &Request,
+    dir: std::fs::File,
+    limit: &dyn Fn(&std::fs::File) -> Result<(), String>,
+    on_sent: &dyn Fn(&UnixStream),
+) -> Result<Reply, String> {
     use std::os::fd::AsRawFd;
     if !wire::takes_descriptor(req) {
         return Err("only a restore carries a folder".into());
     }
-    limit_to_fstat(&dir)?;
+    limit(&dir)?;
     let mut c = UnixStream::connect(path).map_err(|e| format!("Backup isn't running here ({e})"))?;
     c.set_write_timeout(Some(Duration::from_secs(30))).and_then(|()| c.set_read_timeout(Some(RESTORE_WAIT))).map_err(|e| e.to_string())?;
     let frame = wire::encode(req, wire::REQUEST_FLAGS, wire::MAX_REQUEST)?;
     atrium_fdpass::send(c.as_raw_fd(), &frame, &[dir.as_raw_fd()]).map_err(|e| e.to_string())?;
     drop(dir);
+    on_sent(&c);
     reply(&mut c)
 }
 

@@ -598,7 +598,10 @@ pub fn on_key(state: &Mutable<Browser>, field: &Mutable<TextEdit>, ev: &Event) -
     }
     if b.restore.is_some() {
         if *key == Key::Escape {
-            with(state, Browser::close_restore);
+            with(state, |b| match &mut b.restore {
+                Some(r) if r.busy => r.cancel(),
+                _ => b.close_restore(),
+            });
         }
         return true;
     }
@@ -1359,7 +1362,14 @@ impl ScriniumView {
             btn(ctx, if busy { "Restoring…" } else { "Restore…" }, Look::Primary, !busy && r.version.is_some(), Box::new(move || with(&s, |b| if let Some(r) = &mut b.restore { r.go() })));
             let s = self.state.clone();
             btn(ctx, "Back", Look::Ghost, !busy, Box::new(move || with(&s, |b| if let Some(r) = &mut b.restore { r.back() })));
-            btn(ctx, "Cancel", Look::Ghost, !busy, close);
+            if busy {
+                // Closes the connection: a yes on the sheet after this
+                // starts nothing, and the empty folder goes.
+                let s = self.state.clone();
+                btn(ctx, if r.cancelling { "Cancelling…" } else { "Cancel" }, Look::Ghost, !r.cancelling, Box::new(move || with(&s, |b| if let Some(r) = &mut b.restore { r.cancel() })));
+            } else {
+                btn(ctx, "Cancel", Look::Ghost, true, close);
+            }
         } else {
             btn(ctx, "Cancel", Look::Ghost, true, close);
         }
@@ -3242,9 +3252,12 @@ mod tests {
         click_at(&mut app, at.x() + 2.0, at.y() + at.h() * 0.5);
         let wants = with_restore(&state);
         assert_eq!(wants, vec![Want::Restore { disk: "aa".into(), persona: None, folder: 3, generation: 9, name: "Papers 3 (restored)".into(), dir: d.clone() }], "once, the newest");
-        // Escape doesn't close it while it runs.
+        // Escape doesn't close it while it runs: it cancels.
         with(&state, Browser::close_restore);
         assert!(state.get_cloned().restore.is_some());
+        let at = text_rect(&app, "Cancel").expect("Cancel while it runs");
+        click_at(&mut app, at.x() + 2.0, at.y() + at.h() * 0.5);
+        assert_eq!(with_restore(&state), vec![Want::Cancel]);
         with(&state, |b| b.restore.as_mut().unwrap().apply(Got::Restored(Ok("Restored into “Papers 3 (restored)”.".into()))));
         with(&state, Browser::close_restore);
         assert!(state.get_cloned().restore.is_none());

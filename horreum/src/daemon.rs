@@ -90,6 +90,34 @@ pub trait Confirm {
     fn confirm(&mut self, user: &str, purpose: Purpose) -> Result<(), String>;
 }
 
+/// The sheet, then a look at whether the caller still waits: a person who
+/// pressed Cancel in Files while the sheet showed closed the connection, so
+/// a yes on the sheet starts nothing (backup.md §14.3, B3 review).
+pub struct WhileAsked<'a> {
+    pub inner: &'a mut dyn Confirm,
+    pub gone: &'a dyn Fn() -> bool,
+}
+
+impl Confirm for WhileAsked<'_> {
+    fn confirm(&mut self, user: &str, purpose: Purpose) -> Result<(), String> {
+        self.inner.confirm(user, purpose)?;
+        if (self.gone)() {
+            return Err("cancelled where it was asked".into());
+        }
+        Ok(())
+    }
+}
+
+/// Has the peer on `c` closed its end? Nothing more may come on it after
+/// the request, so anything readable is a hang-up or a misbehaving peer:
+/// both are gone.
+pub fn peer_gone(c: &UnixStream) -> bool {
+    let mut p = libc::pollfd { fd: c.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // SAFETY: one pollfd on the stack, for a descriptor `c` keeps open.
+    let n = unsafe { libc::poll(&mut p, 1, 0) };
+    n != 0
+}
+
 /// The kernel, with the restore (which takes the new folder's descriptor).
 pub trait Device: Kernel {
     /// Restore one version into `dir`; ends when the restore ended. The
@@ -456,6 +484,24 @@ mod tests {
         let r = answer(&svc, &mut k, &mut c, &seat(), &Caller::Scrinium, req, Some(fd()), 0, &|| {});
         assert!(matches!(r, Reply::Refused(_)));
         assert_eq!(k.restored, None, "refused on the sheet: nothing restored");
+    }
+
+    #[test]
+    fn a_caller_gone_by_the_time_of_the_yes_starts_nothing() {
+        let svc = service();
+        let mut k = K::default();
+        let mut c = C { asked: vec![], yes: true };
+        let (mine, theirs) = UnixStream::pair().unwrap();
+        assert!(!peer_gone(&mine), "still waiting");
+        drop(theirs);
+        assert!(peer_gone(&mine), "Cancel closed it");
+        let gone = || peer_gone(&mine);
+        let mut w = WhileAsked { inner: &mut c, gone: &gone };
+        let req = Request::Restore { disk: DISK.into(), persona: None, folder: 3, generation: 9, into: "Documents 2".into() };
+        let r = answer(&svc, &mut k, &mut w, &seat(), &Caller::Scrinium, req, Some(fd()), 0, &|| {});
+        assert!(matches!(&r, Reply::Refused(m) if m.contains("cancelled")), "{r:?}");
+        assert_eq!(k.restored, None, "nothing restored");
+        assert_eq!(c.asked.len(), 1, "the sheet was asked");
     }
 
     #[test]

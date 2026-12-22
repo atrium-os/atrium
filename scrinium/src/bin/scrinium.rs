@@ -813,52 +813,6 @@ enum Job {
     Restore(scrinium::restore::Got),
 }
 
-/// One of the restore sheet's asks of horreumd, off the window's thread
-/// (a restore waits for the person on Sigillum's sheet, then the kernel).
-fn restore_job(w: scrinium::restore::Want) -> scrinium::restore::Got {
-    use horreum::wire::{Reply, Request};
-    use scrinium::restore::{Got, Want};
-    let sock = std::path::PathBuf::from(env("SCRINIUM_HORREUM_SOCK", horreum::cli::SOCKET));
-    let unexpected = |r: &Reply| format!("an answer Backup didn't expect: {:?}", std::mem::discriminant(r));
-    match w {
-        Want::Status => Got::Status(match horreum::cli::call(&sock, &Request::Status) {
-            Ok(Reply::Status(v)) => Ok(v),
-            Ok(Reply::Refused(m) | Reply::Failed(m)) => Err(horreum::cli::visible(&m)),
-            Ok(r) => Err(unexpected(&r)),
-            Err(e) => Err(e),
-        }),
-        Want::List { disk, persona, folder } => {
-            let r = match horreum::cli::call(&sock, &Request::List { disk: disk.clone(), persona, folder }) {
-                Ok(Reply::Versions(v)) => Ok(v),
-                Ok(Reply::Refused(m) | Reply::Failed(m)) => Err(horreum::cli::visible(&m)),
-                Ok(r) => Err(unexpected(&r)),
-                Err(e) => Err(e),
-            };
-            Got::Versions(disk, folder, r)
-        }
-        Want::Restore { disk, persona, folder, generation, name, dir } => {
-            let (f, made) = match scrinium::fs::create_new_folder(&dir, &name) {
-                Ok(v) => v,
-                Err(e) => return Got::Restored(Err(format!("Files couldn't make the new folder: {}", scrinium::browser::err_text(&e)))),
-            };
-            let req = Request::Restore { disk, persona, folder, generation, into: made.clone() };
-            let r = match horreum::cli::restore(&sock, &req, f) {
-                Ok(Reply::Restored { inodes }) => {
-                    eprintln!("scrinium: restore: {inodes} items into {made}");
-                    return Got::Restored(Ok(format!("Restored into “{made}”.")));
-                }
-                Ok(Reply::Refused(m) | Reply::Failed(m)) => horreum::cli::visible(&m),
-                Ok(r) => unexpected(&r),
-                Err(e) => e,
-            };
-            eprintln!("scrinium: restore: failed: {r}");
-            // The folder was made for this restore: it goes if nothing is
-            // in it (a failed restore leaves nothing behind it).
-            let _ = std::fs::remove_dir(dir.join(&made));
-            Got::Restored(Err(r))
-        }
-    }
-}
 
 /// How often a share's free space is asked again: also how a share that
 /// lost its server finds out it is back (its server connects again on the
@@ -902,6 +856,8 @@ struct LookViewer {
 /// Embeds and background requests for the manager's window.
 struct Network {
     media: std::path::PathBuf,
+    /// The running restore's connection, for its Cancel.
+    restoring: scrinium::restore::Running,
     arca: std::path::PathBuf,
     embeds: Option<std::rc::Rc<std::cell::RefCell<pergola::embed::Embeds>>>,
     /// Arca's password field, while the form shows it.
@@ -945,7 +901,7 @@ impl Network {
             }
         };
         let (tx, rx) = mpsc::channel();
-        let n = Network { media, arca: scrinium::shares::arca_socket(), embeds, cred_embed: None, rcode_embed: None, look_embed: None, printing: None, look_pdf_pending: false, document_print: None, look_text_file: None, look_file: None, tx, rx, forget: HashMap::new(), space: HashMap::new(), asked: HashMap::new(), offline: Default::default(), asked_login: Default::default() };
+        let n = Network { media, restoring: Default::default(), arca: scrinium::shares::arca_socket(), embeds, cred_embed: None, rcode_embed: None, look_embed: None, printing: None, look_pdf_pending: false, document_print: None, look_text_file: None, look_file: None, tx, rx, forget: HashMap::new(), space: HashMap::new(), asked: HashMap::new(), offline: Default::default(), asked_login: Default::default() };
         n.refresh_saved();
         n
     }
@@ -1337,9 +1293,12 @@ impl Network {
         if let Some(r) = &mut b.restore {
             for w in r.take_wants() {
                 changed = true;
-                let tx = self.tx.clone();
+                let (tx, running) = (self.tx.clone(), self.restoring.clone());
                 std::thread::spawn(move || {
-                    let _ = tx.send(Job::Restore(restore_job(w)));
+                    let sock = std::path::PathBuf::from(env("SCRINIUM_HORREUM_SOCK", horreum::cli::SOCKET));
+                    if let Some(g) = scrinium::restore::run(w, &sock, &running, &|d| horreum::cli::limit_to_fstat(d)) {
+                        let _ = tx.send(Job::Restore(g));
+                    }
                 });
             }
         }

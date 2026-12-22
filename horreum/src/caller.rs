@@ -55,6 +55,15 @@ pub fn classify(
     }
 }
 
+/// May peer `uid` choose which persona goes to a backup disk at
+/// dispensatord (`BACKUP_ADOPT`/`BACKUP_STOP`) and list the disks
+/// (backup.md §14.1, B3-M1)? Only Settings' Personal instance, put there by
+/// the installer: a manifest that declares `backups` proves nothing, and a
+/// persona's Settings is that persona's app.
+pub fn chooses_backups(reg: &AppRegistry, uid: u32, person: Option<&str>, system_installed: &dyn Fn(&str) -> bool) -> bool {
+    classify(reg, uid, person, None, system_installed) == Caller::Curia
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -97,5 +106,23 @@ mod tests {
         assert_eq!(classify(&r, 1000, None, Some(1000), &yes), Caller::Other);
         // A login uid the registry also lists is that entry, not the person.
         assert_eq!(classify(&r, 1001, Some("alice"), Some(1001), &yes), Caller::Persona(None));
+    }
+
+    #[test]
+    fn only_settings_personal_instance_chooses_backups() {
+        let r = reg();
+        let curia_only = |a: &str| a == CURIA;
+        let everything = |_: &str| true;
+        assert!(chooses_backups(&r, 2001, Some("alice"), &curia_only));
+        // Installed by the person, whatever its manifest declares.
+        assert!(!chooses_backups(&r, 2001, Some("alice"), &|_: &str| false));
+        // System-installed apps that aren't Settings, Files included.
+        assert!(!chooses_backups(&r, 2003, Some("alice"), &everything));
+        assert!(!chooses_backups(&r, 2002, Some("alice"), &everything));
+        // Work's Settings, another person's, a workspace, a session part.
+        for uid in [2007, 2005, 2006, 2008, 4242] {
+            assert!(!chooses_backups(&r, uid, Some("alice"), &everything), "{uid}");
+        }
+        assert!(!chooses_backups(&r, 2001, None, &everything), "no one at the seat");
     }
 }

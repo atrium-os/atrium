@@ -1109,6 +1109,8 @@ mod run {
         session: Arc<Mutex<Session>>,
         registry: String,
         apps_dir: String,
+        /// The system policy: which apps the installer put there.
+        policy: String,
         tx: Mutex<mpsc::Sender<EjectReq>>,
         wake: Mutex<UnixStream>,
     }
@@ -1158,17 +1160,18 @@ mod run {
             self.allowed(uid) || self.backups(uid) || portcullis_peer::account_uid(dispensator::sealed::HORREUM_ACCOUNT).ok().flatten() == Some(uid)
         }
 
-        /// Settings' Backup pane: an app of the session's person whose
-        /// manifest holds the restricted `backups` (backup.md §14) may also
-        /// choose which persona goes to a backup disk; the person confirms
-        /// on Sigillum's sheet.
+        /// Settings' Backup pane (backup.md §14.1, B3-M1): Settings' Personal
+        /// instance, put there by the installer, may also choose which
+        /// persona goes to a backup disk; the person confirms on Sigillum's
+        /// sheet. A manifest declaring `backups` is not enough.
         fn backups(&self, uid: u32) -> bool {
             if self.allowed(uid) {
                 return true;
             }
             let Session::Active { user, .. } = self.session.lock().unwrap().clone() else { return false };
             let Ok(reg) = portcullis_peer::AppRegistry::load(&self.registry) else { return false };
-            reg.resolve(uid).is_some_and(|(owner, app)| owner == user && !reg.is_session(uid) && has_cap(&self.apps_dir, app, "backups"))
+            let installed = |app: &str| portcullis_policy::installed_by_system(Path::new(&self.policy), Path::new(&self.apps_dir), app);
+            horreum::caller::chooses_backups(&reg, uid, Some(&user), &installed)
         }
 
         fn eject(&self, part: &str) -> (u8, String) {
@@ -1970,6 +1973,7 @@ mod run {
                 session: self.session_shared.clone(),
                 registry: portcullis_peer::DEFAULT_REGISTRY.into(),
                 apps_dir: std::env::var("DISPENSATOR_APPS_DIR").unwrap_or_else(|_| "/var/lib/atrium/apps".into()),
+                policy: std::env::var("DISPENSATOR_POLICY").unwrap_or_else(|_| portcullis_policy::SYSTEM_PATH.into()),
                 tx: Mutex::new(tx),
                 wake: Mutex::new(wake_wr),
             };

@@ -294,7 +294,9 @@ fn connection(s: &Shared, mut conn: UnixStream, uid: u32) {
     // STATUS and NOW need no device; the rest say so without it.
     let mut dev = kernel::open().unwrap_or_else(|_| kernel::missing());
     let mut sheet = Sheet { path: &paths.sigillum };
-    let reply = daemon::answer(&s.svc, &mut dev, &mut sheet, &seat, &who, req, fd, now_ns(), &|| s.wake());
+    let gone = || daemon::peer_gone(&conn);
+    let mut asked = daemon::WhileAsked { inner: &mut sheet, gone: &gone };
+    let reply = daemon::answer(&s.svc, &mut dev, &mut asked, &seat, &who, req, fd, now_ns(), &|| s.wake());
     if let Err(e) = daemon::write_reply(&mut conn, &reply) {
         eprintln!("horreumd: uid {uid}: reply not sent ({:?})", e.kind());
     }
