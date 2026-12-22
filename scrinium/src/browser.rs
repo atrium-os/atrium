@@ -1296,7 +1296,7 @@ impl Browser {
         let persona = self.persona.clone();
         let Some(sh) = self.stick_sheet.as_mut().filter(|s| !s.busy) else { return };
         let ask = match &sh.ask {
-            StickAsk::Format { persona, recovery } => MediaAsk::Format(atrium_media::Format { part: sh.part.clone(), persona: persona.clone(), label: sh.label.clone(), recovery: *recovery }),
+            StickAsk::Format { persona, recovery } => MediaAsk::Format(atrium_media::Format { part: sh.part.clone(), persona: persona.clone(), label: sh.label.clone(), recovery: *recovery, backup: false }),
             StickAsk::Recovery { keep } => match handle {
                 Some(h) => MediaAsk::Adopt { part: sh.part.clone(), persona, keep: *keep, handle: h },
                 None => {
@@ -2049,7 +2049,7 @@ mod tests {
         b.ask_format(0);
         assert_eq!(b.format_words(), "Encrypt this stick");
         b.confirm_stick(None);
-        assert_eq!(b.want_media.take(), Some(MediaAsk::Format(atrium_media::Format { part: "da1s1".into(), persona: "personal".into(), label: "USB stick".into(), recovery: true })));
+        assert_eq!(b.want_media.take(), Some(MediaAsk::Format(atrium_media::Format { part: "da1s1".into(), persona: "personal".into(), label: "USB stick".into(), recovery: true, backup: false })));
         b.media_done(Ok("da1s1 is now personal's sealed stick; recovery code AAAAA-BBBBB".into()));
         assert_eq!(b.stick_sheet.as_ref().map(|s| s.ask.clone()), Some(StickAsk::Code { code: "AAAAA-BBBBB".into() }));
         b.confirm_stick(None);

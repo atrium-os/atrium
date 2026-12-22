@@ -137,6 +137,12 @@ pub fn distinct(mut v: Vec<Place>) -> Vec<Place> {
     v
 }
 
+/// The served volumes that are places. A backup disk is horreumd's,
+/// never a place: no path of it is shown or opened (backup.md §13.1).
+pub fn sticks(list: &[atrium_media::Volume], media: &Path) -> Vec<Place> {
+    list.iter().filter(|v| !v.backup).map(|v| stick(v, media)).collect()
+}
+
 /// The stick list as it changes, as places, on `tx`; runs until `tx` is
 /// dropped by the receiver.
 pub fn watch(tx: mpsc::Sender<Vec<Place>>) {
@@ -158,7 +164,7 @@ pub fn watch(tx: mpsc::Sender<Vec<Place>>) {
                         Err(_) => break,
                     }
                     list.sort_by(|a, b| a.part.cmp(&b.part));
-                    if tx.send(list.iter().map(|v| stick(v, &media)).collect()).is_err() {
+                    if tx.send(sticks(&list, &media)).is_err() {
                         return;
                     }
                 }
@@ -202,7 +208,7 @@ pub fn scan(media: &Path) -> Vec<Place> {
             continue;
         }
         let (size, free, ro) = statvfs(&e.path()).unwrap_or((0, 0, false));
-        out.push(stick(&atrium_media::Volume { part: name, mountpoint: String::new(), size_bytes: size, free_bytes: free, read_only: ro, label: String::new(), persona: String::new(), locked: false, recovery: false, older: false }, media));
+        out.push(stick(&atrium_media::Volume { part: name, mountpoint: String::new(), size_bytes: size, free_bytes: free, read_only: ro, label: String::new(), persona: String::new(), locked: false, recovery: false, older: false, backup: false }, media));
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
     out
@@ -228,8 +234,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn backup_disks_are_no_place() {
+        let v = |part: &str, backup| atrium_media::Volume { part: part.into(), mountpoint: String::new(), size_bytes: 1, free_bytes: 1, read_only: false, label: String::new(), persona: "work".into(), locked: false, recovery: true, older: false, backup };
+        let got = sticks(&[v("da0s1", false), v("da1s1", true)], Path::new("/media"));
+        assert_eq!(got.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["da0s1"]);
+    }
+
+    #[test]
     fn sticks_and_configured_places() {
-        let v = atrium_media::Volume { part: "da0s1".into(), mountpoint: "/media/da0s1".into(), size_bytes: 16_000_000_000, free_bytes: 1, read_only: false, label: String::new(), persona: String::new(), locked: false, recovery: false, older: false };
+        let v = atrium_media::Volume { part: "da0s1".into(), mountpoint: "/media/da0s1".into(), size_bytes: 16_000_000_000, free_bytes: 1, read_only: false, label: String::new(), persona: String::new(), locked: false, recovery: false, older: false, backup: false };
         let p = stick(&v, Path::new("/media"));
         assert_eq!((p.label.as_str(), p.root.as_path(), p.stick), ("16 GB stick", Path::new("/media/da0s1"), true));
         let two = distinct(vec![p.clone(), Place { id: "da1s1".into(), ..p.clone() }]);

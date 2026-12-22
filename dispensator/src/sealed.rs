@@ -20,6 +20,9 @@ pub const VK_UID: u32 = 65043;
 pub const SECTOR: usize = 4096;
 const MAGIC: &[u8; 8] = b"TESSERA1";
 const INCOMPAT_SEALED: u32 = 1 << 1;
+/// `TESSERA_FEATURE_BACKUP` (format.h): a backup disk (backup.md §12.9).
+const FEATURE_BACKUP: u32 = 1 << 4;
+const OFF_FEATURES: usize = 16;
 const OFF_INCOMPAT: usize = 20;
 const OFF_UUID: usize = 32;
 const OFF_KEY_ID: usize = 264;
@@ -35,15 +38,18 @@ pub enum Header {
     /// Tessera, not sealed: the read-only FUSE reader's (§6.9).
     Plain,
     /// Sealed: only the kernel mounts it, with the key. `recovery`: it
-    /// carries a recovery slot (§7.4).
-    Sealed { key_id: [u8; 16], uuid: [u8; 16], recovery: bool },
+    /// carries a recovery slot (§7.4). `backup`: a backup disk (backup.md
+    /// §13.1), mounted for horreumd and never served to apps; the kernel's
+    /// HMAC check at mount covers the bit, as it does the rest.
+    Sealed { key_id: [u8; 16], uuid: [u8; 16], recovery: bool, backup: bool },
 }
 
 fn one(sb: &[u8]) -> Header {
     if sb.len() < SECTOR || &sb[..8] != MAGIC {
         return Header::Other;
     }
-    let incompat = u32::from_le_bytes(sb[OFF_INCOMPAT..OFF_INCOMPAT + 4].try_into().unwrap());
+    let word = |o: usize| u32::from_le_bytes([sb[o], sb[o + 1], sb[o + 2], sb[o + 3]]);
+    let incompat = word(OFF_INCOMPAT);
     if incompat & INCOMPAT_SEALED == 0 {
         return Header::Plain;
     }
@@ -51,6 +57,7 @@ fn one(sb: &[u8]) -> Header {
         key_id: sb[OFF_KEY_ID..OFF_KEY_ID + 16].try_into().unwrap(),
         uuid: sb[OFF_UUID..OFF_UUID + 16].try_into().unwrap(),
         recovery: sb[OFF_SLOT0] == SLOT_RECOVERY,
+        backup: word(OFF_FEATURES) & FEATURE_BACKUP != 0,
     }
 }
 
@@ -77,6 +84,15 @@ pub fn header(first_two_sectors: &[u8]) -> Header {
         (Header::Plain, _) | (_, Header::Plain) => Header::Plain,
         _ => Header::Other,
     }
+}
+
+/// Where backup disks are mounted (backup.md §13.1): a root-only 0700
+/// directory, never under /media, so no app or picker sees them.
+pub const BACKUP_ROOT: &str = "/var/db/atrium/backup";
+
+/// A backup disk's mount point, by its volume uuid.
+pub fn backup_mountpoint(uuid: &[u8; 16]) -> String {
+    format!("{BACKUP_ROOT}/{}", hex(uuid))
 }
 
 pub fn hex(b: &[u8]) -> String {
@@ -277,13 +293,14 @@ mod tests {
                 key_id: unhex16("00112233445566778899aabbccddeeff").unwrap(),
                 uuid: unhex16("a0a1a2a3a4a5a6a7a8a9aaabacadaeaf").unwrap(),
                 recovery: false,
+                backup: false,
             }
         );
     }
 
     #[test]
     fn either_copy_and_the_rest() {
-        let s = Header::Sealed { key_id: [0x11; 16], uuid: [0xa0; 16], recovery: false };
+        let s = Header::Sealed { key_id: [0x11; 16], uuid: [0xa0; 16], recovery: false, backup: false };
         assert_eq!(header(&[sb(true), sb(true)].concat()), s);
         assert_eq!(header(&[vec![0; SECTOR], sb(true)].concat()), s, "copy A damaged");
         assert_eq!(header(&[sb(false), sb(true)].concat()), s, "one sealed copy is enough");
@@ -291,6 +308,15 @@ mod tests {
         assert_eq!(header(&[vec![0xeb; SECTOR], vec![0; SECTOR]].concat()), Header::Other);
         assert_eq!(header(&[0u8; 100]), Header::Other, "short read");
         assert_eq!(header(&[]), Header::Other);
+        // A backup disk: feature bit 4 of the word at 16.
+        let mut b = sb(true);
+        b[OFF_FEATURES] |= 1 << 4;
+        assert!(matches!(header(&[b.clone(), b].concat()), Header::Sealed { backup: true, .. }));
+    }
+
+    #[test]
+    fn backup_mount_points() {
+        assert_eq!(backup_mountpoint(&[0xab; 16]), format!("{BACKUP_ROOT}/{}", "ab".repeat(16)));
     }
 
     #[test]

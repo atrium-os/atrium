@@ -97,6 +97,10 @@ pub struct Volume {
     /// names whose. Once opened (mounted, `read_only`), still `older`:
     /// `MAKE_CURRENT` makes it the current copy.
     pub older: bool,
+    /// A backup disk (backup.md §13.1): mounted for horreumd only,
+    /// `mountpoint` empty, never grantable or shown as a place; Eject
+    /// still works.
+    pub backup: bool,
 }
 
 /// Erase `part` and make it a sealed stick for `persona` (root or the
@@ -109,6 +113,8 @@ pub struct Format {
     /// Also make a recovery code (§7.4): the reply's message carries it,
     /// to be shown once.
     pub recovery: bool,
+    /// Make it a backup disk (backup.md §13.1): only with `recovery`.
+    pub backup: bool,
 }
 
 /// Open the Locked stick `part` with its recovery `code`, as `persona`'s:
@@ -884,7 +890,7 @@ mod tests {
     }
 
     fn vol(p: &str) -> Volume {
-        Volume { part: p.into(), mountpoint: format!("/media/{p}"), size_bytes: 1 << 26, free_bytes: 1 << 25, read_only: false, label: String::new(), persona: String::new(), locked: false, recovery: false, older: false }
+        Volume { part: p.into(), mountpoint: format!("/media/{p}"), size_bytes: 1 << 26, free_bytes: 1 << 25, read_only: false, label: String::new(), persona: String::new(), locked: false, recovery: false, older: false, backup: false }
     }
 
     /// Over a real socket: list, subscribe, eject, a session change.
@@ -1023,7 +1029,7 @@ mod tests {
     fn format_is_the_session_users_or_roots() {
         let shared = server::Shared::new(Box::new(H(Arc::new(AtomicU32::new(1000)))));
         shared.update(vec![vol("da0p1"), Volume { mountpoint: String::new(), locked: true, ..vol("da1p1") }], &[]);
-        let f = |part: &str| Format { part: part.into(), persona: "work".into(), label: "Work stick".into(), recovery: false };
+        let f = |part: &str| Format { part: part.into(), persona: "work".into(), label: "Work stick".into(), recovery: false, backup: false };
         assert_eq!(shared.format(1000, &f("da0p1")).0, status::OK);
         assert_eq!(shared.format(0, &f("da1p1")).0, status::OK, "a locked stick can be erased");
         assert_eq!(shared.format(2000, &f("da0p1")).0, status::NOT_ALLOWED);

@@ -847,3 +847,18 @@ caught):
 - B2b, first part: BK_LIST also answers the disk's `vol_bytes` and
   `vol_free` (physical; a backup disk is never jail-visible), and
   `horreum::dev::Device::list` returns them.
+- B2b, second part: dispensatord's backup disks. `sealed::header` reads
+  `TESSERA_FEATURE_BACKUP` (`Header::Sealed { backup, .. }`). A backup disk
+  is mounted (always `nosuid,noexec`) at `sealed::backup_mountpoint(uuid)`
+  under `BACKUP_ROOT`, which dispensatord makes root-owned 0700 and refuses
+  to use if it is anything else (not a directory, another owner, open to
+  others). This covers plug-in, format, the recovery-code open and the
+  older-copy open. The disk's top stays root's. `serve_trusted` refuses
+  it, so no stick server, grant or picker ever has a path into it. Its
+  `Volume` is published with `backup: true` and an empty `mountpoint`.
+  Scrinium leaves it out of its places (`places::sticks`), and the bar
+  shows it as "backup disk" with Eject only. `FORMAT { backup: true }`
+  without `recovery` is refused, and `--backup` on the
+  `dispensatord --media format` command sets it. Host tests cover the
+  header, the mount point, the places filter and the bar's words. Nothing
+  here has run in a VM yet.
