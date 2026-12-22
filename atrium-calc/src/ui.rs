@@ -289,7 +289,8 @@ impl View for CalcView {
         let send = self.sender();
         let theme = ctx.theme;
 
-        ctx.add(Node::Rect { rect: Rect::new(0.0, 0.0, w, h), fill: theme.bg_window(), radius: 0.0 });
+        // The body is a content area: canvas, never the window tone (deep teal on light).
+        ctx.add(Node::Rect { rect: Rect::new(0.0, 0.0, w, h), fill: theme.bg_canvas(), radius: 0.0 });
 
         let history = w >= HISTORY_MIN_WINDOW;
         let pad_w = if history { w - HISTORY_W } else { w };
@@ -443,5 +444,28 @@ impl View for CalcView {
         CommandPalette::new(self.palette.clone(), &self.palette_entries, w, h, move |a| s_pal(a))
             .placeholder("Search Calculator commands…")
             .render(ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The body is a content area: drawn on canvas, so text and keys never
+    /// sit on the window tone (deep teal on light), which the display run
+    /// caught.
+    #[test]
+    fn the_body_sits_on_canvas_not_the_window_tone() {
+        let dirty = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let v = CalcView::new((900.0, 600.0), dirty);
+        let t = pergola::theme::Semantic::LIGHT;
+        let (tree, _) = pergola::view::render(&v, t);
+        let whole = |r: pergola::geom::Rect| r.x() <= 0.0 && r.y() <= 0.0 && r.w() >= 900.0 && r.h() >= 600.0;
+        let fills: Vec<_> = tree.iter().filter_map(|(_, n)| match n {
+            pergola::node::Node::Rect { rect, fill, .. } if whole(*rect) => Some(*fill),
+            _ => None,
+        }).collect();
+        assert!(fills.contains(&t.bg_canvas()), "no whole-window canvas fill: {fills:?}");
+        assert!(!fills.contains(&t.bg_window()), "the body is on the window tone: {fills:?}");
     }
 }

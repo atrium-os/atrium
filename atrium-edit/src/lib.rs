@@ -212,7 +212,9 @@ pub fn clean_name(name: &str) -> String {
 
 /// Lines, words and characters, for the status bar.
 pub fn counts(text: &str) -> (usize, usize, usize) {
-    let lines = text.split('\n').count();
+    // As `wc -l` counts, plus a last line with no newline: the empty place
+    // after a final newline is where the caret can go, not a line.
+    let lines = text.matches('\n').count() + usize::from(!text.is_empty() && !text.ends_with('\n'));
     (lines, text.split_whitespace().count(), text.chars().count())
 }
 
@@ -418,7 +420,9 @@ mod tests {
         assert_eq!(clean_name(""), "Untitled");
         assert_eq!(clean_name(&"é".repeat(300)).len(), 254);
         assert_eq!(counts("one two\nthree"), (2, 3, 13));
-        assert_eq!(counts(""), (1, 0, 0));
+        assert_eq!(counts(""), (0, 0, 0));
+        assert_eq!(counts("Notes.\nSecond line.\n"), (2, 3, 20));
+        assert_eq!(counts("\n"), (1, 0, 1));
         assert_eq!(bounded(&"é".repeat(600)).len(), 1024);
         assert!(is_markdown("text/plain", "README.MD"));
     }

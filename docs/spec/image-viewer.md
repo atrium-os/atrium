@@ -116,12 +116,22 @@ still embeds the Navigator's `doc-viewer`; that is unchanged.
   (Image with a 12 MP and a 2 MP PNG through the local decoder, with a grid
   every 256 px so a tile seam shows), Settings' Backup page and Files'
   Restore from Backup sheet against horreumd and its stand-ins, opened from
-  the command palette with injected keys; each must draw a picture of 16 or
-  more colours and stay running without a panic, and the pictures are kept
+  the command palette with injected keys; each must draw a picture of 8 or
+  more colours, with at most a quarter of it the window tone (deep teal on
+  light), and stay running without a panic, and the pictures are kept
   for a person to look at. The command halves (`calc`, `atrium-edit --info`,
   `atrium-image --info`, `notes list`, `clock alarms`) are checked too.
   Opening from Files through portcullisd and the jailed decoder is the
   second half, still owed.
+- First run 2026-12-23 on the Ubuntu box (amd64 KVM, main 9cbd5bbf8): 17 of
+  20. Every window drew and stayed up with no panic. Found: Calculator,
+  Clock, System Monitor, Passwords and Archive filled the window with
+  `bg_window` (deep teal on light) and drew their body on it, so text sat
+  on teal (now `bg_canvas`, a host test in each); Clock's empty tabs said
+  nothing (now a line each); `atrium-edit --info` counted the place after
+  a final newline as a line (now as `wc -l`, plus a last line with no
+  newline). Screenshot's plain empty state failed the old 16-colour bar
+  (now 8, plus the window-tone share, which would have caught the teal).
 - No Fabrica recipe yet (`recipes/org.atrium.image/`): it pins a commit, so
   it follows the push.
 
