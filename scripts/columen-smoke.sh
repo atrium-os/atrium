@@ -34,6 +34,12 @@ mkdir -p "$(dirname "$LOCK")"
 mkdir "$LOCK" 2>/dev/null || gate_abort "another smoke run holds $LOCK (remove it if none runs)"
 trap 'rmdir "$LOCK" 2>/dev/null' EXIT INT TERM
 
+# The images the Ubuntu box boots under KVM are other builds than the
+# ones booted here, and each is held to the same bounds on its own
+# (a frame that fits in one build was too large in another).
+sh "$ROOT/scripts/columen-image.sh" --test > /dev/null \
+    && sh "$ROOT/scripts/columen-image.sh" --test-no-iommu > /dev/null \
+    || gate_abort "the test images that run under KVM did not build"
 LOADER="$(sh "$ROOT/scripts/columen-image.sh" --smoke)" || gate_abort "the images did not build"
 # What the linker made: no part of the kernel's image may be written
 # (it has no writable data in H2), so none is both written and run.

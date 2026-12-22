@@ -66,7 +66,7 @@ pub enum Why {
 /// What was started.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Started {
-    units: [Option<Unit>; MAX_IOMMUS],
+    units: [Unit; MAX_IOMMUS],
     count: usize,
     /// How many of them the firmware had left on.
     pub were_on: u32,
@@ -89,29 +89,24 @@ pub struct Started {
 }
 
 /// What a core's machine is made with ([`columen_hal::x86_64::Setup`]):
-/// the units, how many of them, and where the functions are kept.
-/// With no IOMMU started, none of either.
+/// the units and where the functions are kept. With no IOMMU started,
+/// none of either. Nothing is copied: a core that arrives has little
+/// stack.
 #[must_use]
-pub fn driven(started: Option<&Started>) -> ([Unit; MAX_IOMMUS], usize, Option<(u64, u32)>) {
-    let mut units = [Unit {
-        registers: 0,
-        table: 0,
-        commands: 0,
-        answer: 0,
-    }; MAX_IOMMUS];
-    let Some(started) = started else {
-        return (units, 0, None);
-    };
-    for (to, from) in units.iter_mut().zip(started.units()) {
-        *to = from;
+pub fn driven(started: Option<&Started>) -> (&[Unit], Option<(u64, u32)>) {
+    match started {
+        Some(started) => (
+            started.units.get(..started.count).unwrap_or(&[]),
+            Some(started.kept),
+        ),
+        None => (&[], None),
     }
-    (units, started.count, Some(started.kept))
 }
 
 impl Started {
     /// The units, as the machine drives them from now on.
     pub fn units(&self) -> impl Iterator<Item = Unit> + '_ {
-        self.units.iter().take(self.count).flatten().copied()
+        self.units.iter().take(self.count).copied()
     }
 }
 
@@ -166,7 +161,12 @@ pub fn start<W: Words, R: Raw>(
         }
     }
     // 3.
-    let mut units = [None; MAX_IOMMUS];
+    let mut units = [Unit {
+        registers: 0,
+        table: 0,
+        commands: 0,
+        answer: 0,
+    }; MAX_IOMMUS];
     let mut count = 0usize;
     let mut looks = 0u32;
     let mut at = memory;
@@ -187,22 +187,50 @@ pub fn start<W: Words, R: Raw>(
         // waits are the kernel's from here on, and it has asked for
         // none.
         io.store(unit.answer, 0);
-        *place = Some(unit);
+        *place = unit;
         count = count.saturating_add(1);
         at = at.wrapping_add(UNIT_MEMORY);
     }
     // 4.
     acpi::every_function_is_behind_an_iommu(&*io.1, spaces, iommus).map_err(Why::Coverage)?;
     // 5.
+    let (groups, places, kept) = keep(&mut io, spaces, iommus, at)?;
+    match io.1.refused() {
+        0 => Ok(Started {
+            units,
+            count,
+            were_on,
+            unread,
+            looks,
+            functions,
+            groups,
+            places,
+            kept,
+        }),
+        writes => Err(Why::Writes(writes)),
+    }
+}
+
+/// Put the functions into groups and keep, at `at`, what the machine
+/// that runs needs of them: for each function, and each number it
+/// also speaks under, the entry to write in the table of every unit
+/// of its segment. A unit a function is not behind never looks at
+/// that entry. Returns how many groups, one more than the highest
+/// number a group has, and where the words are and how many.
+///
+/// A function of its own, so that the list of all functions is on
+/// the stack only while it is made.
+#[inline(never)]
+fn keep<W: Words, R: Raw>(
+    io: &mut Both<'_, W, R>,
+    spaces: &ConfigSpaces,
+    iommus: &Iommus,
+    at: u64,
+) -> Result<(usize, u16, (u64, u32)), Why> {
     let found = pci::groups(io.1, spaces, iommus);
-    let groups = found.groups();
     let places = u16::try_from(found.members().len()).map_err(|_| Why::Functions)?;
-    // What the machine that runs needs of them: for each function,
-    // and each number it also speaks under, the entry to write in the
-    // table of every unit of its segment. A unit a function is not
-    // behind never looks at that entry.
     let mut kept = 0u32;
-    let mut keep = |io: &mut Both<'_, W, R>, function: iommu::Function| {
+    let mut put = |io: &mut Both<'_, W, R>, function: iommu::Function| {
         if kept >= MOST_KEPT {
             return Err(Why::Functions);
         }
@@ -223,15 +251,15 @@ pub fn start<W: Words, R: Raw>(
                 id: member.number,
                 group: member.group,
             };
-            keep(&mut io, function)?;
+            put(io, function)?;
             for alias in iommus.aliases() {
                 let of = alias.of;
                 if of.segment == member.segment
                     && (of.first..=of.last).contains(&member.number)
                     && alias.alias != member.number
                 {
-                    keep(
-                        &mut io,
+                    put(
+                        io,
                         iommu::Function {
                             id: alias.alias,
                             ..function
@@ -241,19 +269,5 @@ pub fn start<W: Words, R: Raw>(
             }
         }
     }
-    let kept = (at, kept);
-    match io.1.refused() {
-        0 => Ok(Started {
-            units,
-            count,
-            were_on,
-            unread,
-            looks,
-            functions,
-            groups,
-            places,
-            kept,
-        }),
-        writes => Err(Why::Writes(writes)),
-    }
+    Ok((found.groups(), places, (at, kept)))
 }

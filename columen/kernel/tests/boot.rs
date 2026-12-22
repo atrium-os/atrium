@@ -5647,9 +5647,9 @@ fn the_iommu_is_on_with_every_device_blocked_before_anything_is_handed_out() {
     assert_eq!(said[1].bytes, 0x1000);
     let place = columen_core::Phys::new(said[1].base).unwrap();
     assert_eq!(columen_core::Mem::load(b.kernel.mem(), place), Ok(0));
-    let (units, n, functions) = columen_kernel::iommu::driven(b.facts.started.as_ref());
-    assert_eq!((units[0], n, functions), (unit, 1, Some(started.kept)));
-    assert_eq!(columen_kernel::iommu::driven(None).1, 0);
+    let (units, functions) = columen_kernel::iommu::driven(b.facts.started.as_ref());
+    assert_eq!((units, functions), (&[unit][..], Some(started.kept)));
+    assert_eq!(columen_kernel::iommu::driven(None), (&[][..], None));
     for at in [unit.table, unit.commands, unit.answer] {
         let at = columen_core::Phys::new(at).unwrap();
         assert!(columen_core::Mem::load(b.kernel.mem(), at).is_err());
