@@ -168,6 +168,22 @@ impl Message {
         }
     }
 
+    /// The address of the slot at an index in the CNode the call is
+    /// made on, whose capability is at `on`: looked up through that
+    /// capability, which therefore has to carry the rights of what is
+    /// done, and to lie in the root CNode (an address goes through
+    /// one other CNode at most).
+    fn index(&self, index: usize, reach: Reach, on: SlotAddr) -> Result<SlotAddr, Stop> {
+        if self.layout.word(index) != Some(Word::Index(reach)) {
+            return Err(MISREAD);
+        }
+        let within = u32::try_from(self.raw(index)?).map_err(|_| Error::BadArgument)?;
+        if on.cnode().is_some() {
+            return Err(Error::InvalidSlot.into());
+        }
+        SlotAddr::within(on.index(), within).ok_or(Error::InvalidSlot.into())
+    }
+
     /// A slot, looked up from `root` as the table says it is reached.
     fn slot<M: Mem>(&self, k: &Kernel<M>, root: Header, index: usize) -> Result<SlotName, Stop> {
         match self.layout.word(index) {
@@ -196,11 +212,11 @@ impl Message {
 }
 
 /// Make the call of `method` on the capability in `on`, which is of
-/// the method's kind, with its message.
+/// the method's kind and was named by `at`, with its message.
 fn invoke<M: Mem>(
     k: &mut Kernel<M>,
     root: Header,
-    on: SlotName,
+    (on, at): (SlotName, SlotAddr),
     method: Method,
     m: &Message,
 ) -> Result<Progress, Stop> {
@@ -225,11 +241,6 @@ fn invoke<M: Mem>(
                 .and_then(Access::from_raw)
                 .ok_or(Error::BadArgument)?;
             let grant = m.slot_or_none(k, root, 2)?;
-            // As an entry of `MapBatch`: a ticket or grant goes with
-            // executable access and with no other.
-            if grant.is_some() && access != Access::Exec {
-                return Err(Error::BadArgument.into());
-            }
             k.map(on, space, word & !ACCESS_BITS, access, grant)
                 .map(done)
         }
@@ -256,12 +267,14 @@ fn invoke<M: Mem>(
         Method::PageTableUnmap => k.unmap_table(on).map(done),
         // The slots of a CNode's method are looked up by the calls
         // themselves, which know more than a reach: what removing a
-        // capability needs depends on the capability.
+        // capability needs depends on the capability. The slot that
+        // changes is in the CNode the call is made on, reached
+        // through that capability and so with its rights.
         Method::CNodeCopy => k
             .copy_at(
                 root,
                 m.addr(0, Reach::Use)?,
-                m.addr(1, Reach::Place)?,
+                m.index(1, Reach::Place, at)?,
                 m.rights(2)?,
             )
             .map(done),
@@ -269,7 +282,7 @@ fn invoke<M: Mem>(
             .copy_owner_at(
                 root,
                 m.addr(0, Reach::Own)?,
-                m.addr(1, Reach::Place)?,
+                m.index(1, Reach::Place, at)?,
                 m.rights(2)?,
             )
             .map(done),
@@ -277,16 +290,16 @@ fn invoke<M: Mem>(
             .mint_at(
                 root,
                 m.addr(0, Reach::Use)?,
-                m.addr(1, Reach::Place)?,
+                m.index(1, Reach::Place, at)?,
                 m.rights(2)?,
                 m.value(3)?,
             )
             .map(done),
         Method::CNodeMove => k
-            .move_at(root, m.addr(0, Reach::Take)?, m.addr(1, Reach::Place)?)
+            .move_at(root, m.addr(0, Reach::Take)?, m.index(1, Reach::Place, at)?)
             .map(done),
-        Method::CNodeDelete => k.delete_at(root, m.addr(0, Reach::Remove)?, STEPS),
-        Method::CNodeRevoke => k.revoke_at(root, m.addr(0, Reach::Revoke)?, STEPS),
+        Method::CNodeDelete => k.delete_at(root, m.index(0, Reach::Remove, at)?, STEPS),
+        Method::CNodeRevoke => k.revoke_at(root, m.index(0, Reach::Revoke, at)?, STEPS),
         Method::ExecGrantBind => k
             .bind_grant(on, m.slot(k, root, 0)?, m.slot(k, root, 1)?)
             .map(done),
@@ -354,11 +367,12 @@ fn make<M: Mem>(
             // The slot is looked up as the method's row says it is
             // used; every row says `Use` so far, which is how it was
             // found.
+            let at = SlotAddr::from_raw(register(r, CAPABILITY));
             let name = match message.layout.on {
                 Reach::Use => name,
-                on => k.resolve(root, SlotAddr::from_raw(register(r, CAPABILITY)), on)?,
+                on => k.resolve(root, at, on)?,
             };
-            invoke(k, root, name, method, &message)
+            invoke(k, root, (name, at), method, &message)
         }
         Trap::ReplyRecv | Trap::Recv | Trap::Send | Trap::Signal | Trap::Wait => {
             Err(Error::Unsupported.into())

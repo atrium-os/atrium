@@ -94,6 +94,12 @@ impl<M: Mem> Kernel<M> {
         if fcap.kind != ObjectType::Frame {
             return Err(Error::WrongKind.into());
         }
+        // A ticket or grant vouches for an executable mapping and
+        // goes with no other: one given beside another access is a
+        // call that says two things.
+        if grant.is_some() && access != Access::Exec {
+            return Err(Error::BadArgument.into());
+        }
         let needed = match access {
             Access::Write => Rights::READ.union(Rights::WRITE),
             Access::Read | Access::Exec => Rights::READ,

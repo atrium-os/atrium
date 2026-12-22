@@ -119,6 +119,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if fcap.kind != Kind::Frame {
             return Err(Error::WrongKind);
         }
+        // A ticket or grant goes with an executable mapping and with
+        // no other.
+        if grant.is_some() && access != Access::Exec {
+            return Err(Error::BadArgument);
+        }
         let needed = match access {
             Access::Write => Rights::READ.union(Rights::WRITE),
             Access::Read | Access::Exec => Rights::READ,

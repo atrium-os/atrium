@@ -557,7 +557,7 @@ mod test {
             ok(made) && ok(mapped) && kept == (0, 0x5eed_f00d),
             [made, mapped, kept.1],
         );
-        let status = kernel.call(root, Method::CNodeDelete, &[to]);
+        let status = kernel.call(root, Method::CNodeDelete, &[u64::from(free)]);
         let fault = probe!(kernel, ["mov rcx, [{at}]"], at = fresh);
         result(
             kernel,

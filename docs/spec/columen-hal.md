@@ -1659,8 +1659,12 @@ kernel read only the three methods that have none.
   give their slot addresses to the core's `*_at` calls, which know more than a reach
   (what deleting or moving a capability needs depends on the capability); the code
   names the reach it relies on and the table must say the same, else the call is
-  not made. `Frame.Map` refuses a ticket or grant with an access that is not
-  executable, as an entry of `MapBatch` does.
+  not made. **A CNode method is made on the CNode that holds the slot it changes**
+  (review finding C-H3d-15): that slot is an index in it (`Word::Index`), turned
+  into the address that goes through the capability the call was made on, so that
+  capability's rights decide, and it must be one of the root CNode's (for the root
+  CNode's own slots, its own capability there). A ticket or grant beside an access
+  that is not executable is `BadArgument` from the core's `map` and the model's.
 - **Made now:** `Retype`; `Frame.Map`, `Unmap`, `Seal`; `SetTrapPage`, `MapTable`;
   `Thread.SetSpace`, `SetRoot`, `BindSchedContext`, `Resume`, `Suspend`;
   `SchedContext.Unbind`; `PageTable.Unmap`; `Copy`, `CopyOwner`, `Mint`, `Move`,
@@ -1670,7 +1674,7 @@ kernel read only the three methods that have none.
   32 before they answer `Preempted`; the number is provisional.
 - **Tests.** On the host a program's calls make a frame, map it, copy, move, revoke
   and delete its capability, seal a second frame, have it endorsed and map it to
-  run, and reach slots of a second CNode through capabilities with fewer rights
+  run, and change slots of a second CNode through capabilities with fewer rights
   (`kernel/tests/boot.rs`); eight planted faults in the reading, all found (three
   only after tests were added for them). The test image's program has two more
   checks (it makes a frame, maps and writes it, deletes the capability and faults on

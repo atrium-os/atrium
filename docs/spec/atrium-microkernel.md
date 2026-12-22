@@ -919,12 +919,17 @@ capability it is made on, and each word is one of: `slot` and a reach, a slot ad
 looked up with the rights that reach needs through a second CNode (the paragraph above:
 `use` read, `place` and `remove` write, `own` read and the owner's right, `revoke` and
 `take` read and write); the same `or none`, where the word of all ones names no slot;
-`slots`, every remaining word a slot, at least one; `rights`, a set of rights with no
+`index` and a reach, an index in the CNode the call is made on, reached through that
+capability and so with its rights; `slots`, every remaining word a slot, at least one; `rights`, a set of rights with no
 other bit set; `value`, a number the method judges. A message with another number of
 words, or with capabilities to transfer, is `BadArgument`; so is a ticket or grant
-given to `Frame.Map` with an access that is not executable. The capability a CNode
-method is made on says only that the call is a CNode's: the slots it works on are
-named by their own addresses, from the caller's root CNode like every slot address.
+given to `Frame.Map` with an access that is not executable. A CNode method is made
+on a capability to the CNode that holds the slot it changes (where a copy or a move
+goes, what is deleted or revoked through), and that capability must be one of the
+caller's root CNode's: for a slot of the root CNode itself, the root CNode's own
+capability there. The capability a method is made on is thus never without meaning:
+its rights decide (review finding C-H3d-15). Where a copy or move comes from is a
+slot address like any other.
 Methods not laid out yet answer `Unsupported`, as does a message longer than the six
 words in registers until the IPC buffer is read. `Delete`, `Revoke` and `SetRoot` work
 in steps and answer `Preempted` after a number of them that the kernel chooses.
@@ -956,12 +961,12 @@ in steps and answer `Preempted` after a number of them that the kernel chooses.
 | `SchedContext.Consumed` | | not laid out yet |
 | `SchedContext.YieldTo` | | not laid out yet |
 | `SchedContext.Unbind` | `use` | none |
-| `CNode.Copy` | `use` | `slot use` from, `slot place` to, `rights` the rights to keep |
-| `CNode.CopyOwner` | `use` | `slot own` from, `slot place` to, `rights` the rights to keep |
-| `CNode.Mint` | `use` | `slot use` from, `slot place` to, `rights` the rights to keep, `value` the badge |
-| `CNode.Move` | `use` | `slot take` from, `slot place` to |
-| `CNode.Delete` | `use` | `slot remove` the slot |
-| `CNode.Revoke` | `use` | `slot revoke` the slot |
+| `CNode.Copy` | `use` | `slot use` from, `index place` to, `rights` the rights to keep |
+| `CNode.CopyOwner` | `use` | `slot own` from, `index place` to, `rights` the rights to keep |
+| `CNode.Mint` | `use` | `slot use` from, `index place` to, `rights` the rights to keep, `value` the badge |
+| `CNode.Move` | `use` | `slot take` from, `index place` to |
+| `CNode.Delete` | `use` | `index remove` the slot |
+| `CNode.Revoke` | `use` | `index revoke` the slot |
 | `IRQHandler.SetNotification` | | not laid out yet |
 | `IRQHandler.Ack` | | not laid out yet |
 | `IRQHandler.SetAffinity` | | not laid out yet |

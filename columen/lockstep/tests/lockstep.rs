@@ -4617,13 +4617,13 @@ fn table_op(w: &World, rng: &mut Rng) -> Op {
                 6..=8 => Some(slot_of(w, rng, Kind::ExecGrant)),
                 _ => Some(any_slot(w, rng)),
             };
-            Op::Map(
-                slot_of(w, rng, Kind::Frame),
-                space,
-                under,
-                if rng.chance(8) { Access::Exec } else { access },
-                grant,
-            )
+            let frame = slot_of(w, rng, Kind::Frame);
+            let access = if rng.chance(8) { Access::Exec } else { access };
+            // A ticket or grant beside an access that is not
+            // executable is refused whatever else is true: seldom,
+            // so that the other mappings are made.
+            let grant = grant.filter(|_| access == Access::Exec || rng.chance(5));
+            Op::Map(frame, space, under, access, grant)
         }
         50..=55 => Op::Unmap(slot_of(w, rng, Kind::Frame)),
         56 => Op::Seal(slot_of(w, rng, Kind::Frame)),
@@ -7917,6 +7917,14 @@ fn core_step(w: &mut World, rng: &mut Rng) {
             if w.cored().joined.is_waiting(core) {
                 // In the kernel: it looks again, as a waiting core does.
                 w.retire(core);
+            } else if (0..CORES).any(|other| w.cored().joined.is_waiting(other)) && rng.chance(50) {
+                // While another core waits for answers about what it
+                // took away, this one seals a frame: now and then the
+                // frame whose mapping is still remembered, which has
+                // to be held back. Left to chance that meeting is
+                // seen about once in 250,000 steps.
+                let op = Op::Seal(slot_of(w, rng, Kind::Frame));
+                w.call_on(core, &op);
             } else {
                 let op = core_op(w, rng);
                 w.call_on(core, &op);

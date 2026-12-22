@@ -72,6 +72,11 @@ pub enum Word {
     Slot(Reach),
     /// The same, or the word of all ones for none.
     SlotOrNone(Reach),
+    /// An index in the CNode the call is made on, and what the call
+    /// does with that slot: the capability the call is made on has to
+    /// carry the rights of the reach, and to lie in the caller's root
+    /// CNode.
+    Index(Reach),
     /// A number that the method reads and judges itself.
     Value,
     /// A set of rights ([`crate::Rights`]): any other bit set is
@@ -104,6 +109,12 @@ impl Word {
             Word::SlotOrNone(Reach::Remove) => "slot remove or none",
             Word::SlotOrNone(Reach::Revoke) => "slot revoke or none",
             Word::SlotOrNone(Reach::Take) => "slot take or none",
+            Word::Index(Reach::Use) => "index use",
+            Word::Index(Reach::Place) => "index place",
+            Word::Index(Reach::Own) => "index own",
+            Word::Index(Reach::Remove) => "index remove",
+            Word::Index(Reach::Revoke) => "index revoke",
+            Word::Index(Reach::Take) => "index take",
             Word::Value => "value",
             Word::Rights => "rights",
             Word::Slots(Reach::Use) => "slots use",
@@ -176,13 +187,15 @@ const fn not_yet(method: Method) -> Layout {
 }
 
 use Reach::{Own, Place, Remove, Revoke, Take, Use};
-use Word::{Rights as Mask, Slot, SlotOrNone, Slots, Value};
+use Word::{Index, Rights as Mask, Slot, SlotOrNone, Slots, Value};
 
 /// Every method, in the order of [`Method::ALL`].
 ///
-/// The capability a CNode method is made on says only that the call is
-/// a CNode's: the slots it works on are named by their own addresses,
-/// each from the caller's root CNode like every slot address.
+/// A CNode method is made on a capability to the CNode that holds the
+/// slot it changes: where a copy goes, what is deleted or revoked
+/// through. That slot is an index in it, and what is done there needs
+/// the rights on that capability. Where a copy comes from is a slot
+/// address like any other.
 pub const LAYOUTS: &[Layout] = &[
     // The object type, the size in bits, where the new capabilities go.
     row(Method::UntypedRetype, Use, &[Value, Value, Slots(Place)]),
@@ -219,17 +232,21 @@ pub const LAYOUTS: &[Layout] = &[
     not_yet(Method::SchedContextYieldTo),
     row(Method::SchedContextUnbind, Use, &[]),
     // From, to, the rights to keep.
-    row(Method::CNodeCopy, Use, &[Slot(Use), Slot(Place), Mask]),
-    row(Method::CNodeCopyOwner, Use, &[Slot(Own), Slot(Place), Mask]),
+    row(Method::CNodeCopy, Use, &[Slot(Use), Index(Place), Mask]),
+    row(
+        Method::CNodeCopyOwner,
+        Use,
+        &[Slot(Own), Index(Place), Mask],
+    ),
     // And the badge.
     row(
         Method::CNodeMint,
         Use,
-        &[Slot(Use), Slot(Place), Mask, Value],
+        &[Slot(Use), Index(Place), Mask, Value],
     ),
-    row(Method::CNodeMove, Use, &[Slot(Take), Slot(Place)]),
-    row(Method::CNodeDelete, Use, &[Slot(Remove)]),
-    row(Method::CNodeRevoke, Use, &[Slot(Revoke)]),
+    row(Method::CNodeMove, Use, &[Slot(Take), Index(Place)]),
+    row(Method::CNodeDelete, Use, &[Index(Remove)]),
+    row(Method::CNodeRevoke, Use, &[Index(Revoke)]),
     not_yet(Method::IrqHandlerSetNotification),
     not_yet(Method::IrqHandlerAck),
     not_yet(Method::IrqHandlerSetAffinity),

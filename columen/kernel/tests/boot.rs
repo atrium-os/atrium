@@ -2595,34 +2595,42 @@ mod first_cell {
         // before anything is looked up.
         let read = u64::from(Rights::READ.raw());
         assert_eq!(
-            w.call(cnode, Method::CNodeCopy, &[root(frame), root(copy), 0x10]),
+            w.call(
+                cnode,
+                Method::CNodeCopy,
+                &[root(frame), u64::from(copy), 0x10]
+            ),
             error(Error::BadArgument)
         );
         assert_eq!(
             w.call(
                 cnode,
                 Method::CNodeMint,
-                &[root(frame), root(copy), 1 << 8, 7]
+                &[root(frame), u64::from(copy), 1 << 8, 7]
             ),
             error(Error::BadArgument)
         );
         assert_eq!(
-            w.call(cnode, Method::CNodeCopy, &[root(frame), root(copy), read]),
+            w.call(
+                cnode,
+                Method::CNodeCopy,
+                &[root(frame), u64::from(copy), read]
+            ),
             0
         );
         assert_eq!(cap(&w.b, copy).unwrap().rights, Rights::READ);
         assert_eq!(
-            w.call(cnode, Method::CNodeMove, &[root(copy), root(moved)]),
+            w.call(cnode, Method::CNodeMove, &[root(copy), u64::from(moved)]),
             0
         );
         assert!(cap(&w.b, copy).is_none());
         assert_eq!(cap(&w.b, moved).unwrap().rights, Rights::READ);
         // The copy goes with a revoke of what it was made from, and
         // the mapping with the capability it was made through.
-        assert_eq!(w.call(cnode, Method::CNodeRevoke, &[root(frame)]), 0);
+        assert_eq!(w.call(cnode, Method::CNodeRevoke, &[u64::from(frame)]), 0);
         assert!(cap(&w.b, moved).is_none());
         assert!(w.mapped(at).is_some());
-        assert_eq!(w.call(cnode, Method::CNodeDelete, &[root(frame)]), 0);
+        assert_eq!(w.call(cnode, Method::CNodeDelete, &[u64::from(frame)]), 0);
         assert!(cap(&w.b, frame).is_none());
         assert!(w.mapped(at).is_none());
         assert_eq!(w.hw.cpu().pages, [at]);
@@ -2657,19 +2665,21 @@ mod first_cell {
         assert!(found.run && found.user && !found.write);
     }
 
-    /// A slot in a second CNode is reached with the rights the table
-    /// gives its word: to put a capability there the CNode capability
-    /// must be writable, to copy one out readable, and a message
-    /// longer than the registers is not read yet.
+    /// The slot a CNode's method changes is in the CNode the call is
+    /// made on, and the capability it is made on must carry the
+    /// rights for that: to put a capability there it must be
+    /// writable, to copy one out readable, to delete one that
+    /// carries the owner's right both. A capability that only names
+    /// the kind of call gives nothing (review finding C-H3d-15).
     #[test]
-    fn a_slot_in_another_cnode_needs_the_rights_its_word_says() {
+    fn a_cnodes_method_needs_the_rights_on_the_capability_it_is_made_on() {
         use columen_abi::arguments::{layout, Reach, Word};
         use columen_abi::Rights;
         let mut w = runs();
         let untyped = w.cell.from;
         let thread = w.thread_slot();
         let cnode = ROOT_CNODE_INDEX;
-        let [second, reader, out] = w.free(3)[..] else {
+        let [second, reader, writer, out] = w.free(4)[..] else {
             panic!()
         };
         let kind = u64::from(ObjectType::CNode.raw());
@@ -2677,29 +2687,44 @@ mod first_cell {
             w.call(untyped, Method::UntypedRetype, &[kind, 4, root(second)]),
             0
         );
-        let read = u64::from(Rights::READ.raw());
-        assert_eq!(
-            w.call(
-                cnode,
-                Method::CNodeCopy,
-                &[root(second), root(reader), read]
-            ),
-            0
+        let (read, write) = (
+            u64::from(Rights::READ.raw()),
+            u64::from(Rights::WRITE.raw()),
         );
+        for (to, rights) in [(reader, read), (writer, write)] {
+            assert_eq!(
+                w.call(
+                    cnode,
+                    Method::CNodeCopy,
+                    &[root(second), u64::from(to), rights]
+                ),
+                0
+            );
+        }
         let within = |cnode: u32, index: u32| SlotAddr::within(cnode, index).unwrap().raw();
         let all = u64::from(Rights::ALL.raw());
-        // What the table says of the two words of a copy.
+        // What the table says of the two slots of a copy.
         let copy = layout(Method::CNodeCopy).unwrap();
         assert_eq!(copy.word(0), Some(Word::Slot(Reach::Use)));
-        assert_eq!(copy.word(1), Some(Word::Slot(Reach::Place)));
-        assert_eq!(Reach::Place.needs(), Rights::WRITE);
-        assert_eq!(Reach::Use.needs(), Rights::READ);
-        // Through the reader's capability nothing is put there.
+        assert_eq!(copy.word(1), Some(Word::Index(Reach::Place)));
+        // Made on the reader's capability a copy puts nothing there,
+        // wherever it comes from; made on the root CNode it does not
+        // reach the second CNode at all.
+        assert_eq!(
+            w.call(reader, Method::CNodeCopy, &[root(thread), 1, all]),
+            error(Error::NoRights)
+        );
+        assert_eq!(
+            w.call(second, Method::CNodeCopy, &[root(thread), 1, all]),
+            0
+        );
+        // A capability is copied out through the reader's, into the
+        // root CNode, and not through the writer's.
         assert_eq!(
             w.call(
                 cnode,
                 Method::CNodeCopy,
-                &[root(thread), within(reader, 1), all]
+                &[within(writer, 1), u64::from(out), all]
             ),
             error(Error::NoRights)
         );
@@ -2707,51 +2732,56 @@ mod first_cell {
             w.call(
                 cnode,
                 Method::CNodeCopy,
-                &[root(thread), within(second, 1), all]
-            ),
-            0
-        );
-        // Through it one is copied out, and none deleted.
-        assert_eq!(
-            w.call(
-                cnode,
-                Method::CNodeCopy,
-                &[within(reader, 1), root(out), all]
+                &[within(reader, 1), u64::from(out), all]
             ),
             0
         );
         assert_eq!(cap(&w.b, out).unwrap().kind, ObjectType::Thread);
         assert_eq!(
-            w.call(cnode, Method::CNodeDelete, &[within(reader, 1)]),
+            w.call(reader, Method::CNodeDelete, &[1]),
             error(Error::NoRights)
         );
-        assert_eq!(w.call(cnode, Method::CNodeDelete, &[within(second, 1)]), 0);
+        assert_eq!(w.call(writer, Method::CNodeDelete, &[1]), 0);
         // A capability that carries the owner's right is deleted
         // only through a CNode capability that reads and writes:
         // write alone, a drop box, is not enough.
-        let [writer] = w.free(1)[..] else { panic!() };
-        let write = u64::from(Rights::WRITE.raw());
         assert_eq!(
-            w.call(
-                cnode,
-                Method::CNodeCopy,
-                &[root(second), root(writer), write]
-            ),
+            w.call(second, Method::CNodeCopyOwner, &[root(thread), 3, all]),
             0
         );
         assert_eq!(
-            w.call(
-                cnode,
-                Method::CNodeCopyOwner,
-                &[root(thread), within(second, 3), all]
-            ),
-            0
-        );
-        assert_eq!(
-            w.call(cnode, Method::CNodeDelete, &[within(writer, 3)]),
+            w.call(writer, Method::CNodeDelete, &[3]),
             error(Error::NoRights)
         );
-        assert_eq!(w.call(cnode, Method::CNodeDelete, &[within(second, 3)]), 0);
+        assert_eq!(
+            w.call(writer, Method::CNodeRevoke, &[3]),
+            error(Error::NoRights)
+        );
+        assert_eq!(w.call(second, Method::CNodeDelete, &[3]), 0);
+        // The capability the call is made on is one of the root
+        // CNode's, and the index is one: an address goes through one
+        // other CNode at most.
+        let info = MessageInfo::new(Method::CNodeDelete.raw(), 1, 0).unwrap();
+        let set = [
+            (TRAP, Trap::Call.raw()),
+            (CAPABILITY, within(second, 5)),
+            (HEADER, info.raw()),
+            (columen_abi::x86_64::WORDS[0], 1),
+        ];
+        assert_eq!(
+            w.call(second, Method::CNodeCopy, &[root(second), 5, all]),
+            0
+        );
+        let (went, r) = w.enter(Entry::Call, CALL_FROM, &set, |_| panic!());
+        assert_eq!(went, Went::Back);
+        assert_eq!(
+            r.unwrap().general[usize::from(TRAP.raw())],
+            error(Error::InvalidSlot)
+        );
+        assert_eq!(
+            w.call(second, Method::CNodeDelete, &[1 << 32]),
+            error(Error::BadArgument)
+        );
         // Five places for new objects need a seventh word.
         let before = w.m.memory.words.borrow().clone();
         let places: Vec<u64> = [kind, 4]

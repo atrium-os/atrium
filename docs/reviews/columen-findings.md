@@ -3200,6 +3200,21 @@ Review of 2de36fe (no High). Asked for and built:
   after I wrote the tests they showed missing (the access bits not cut from the
   address, a delete looked up with the reach alone, capabilities in a method's
   header).
+- **Review of a5dc8e6 (no High).** C-H3d-15 (Low, closed): the capability a
+  CNode method was made on carried no authority. Now it is the CNode that holds
+  the slot the call changes, and its rights decide (test
+  `a_cnodes_method_needs_the_rights_on_the_capability_it_is_made_on`: a
+  read-only one places and deletes nothing, a write-only one gives nothing out
+  and deletes no owner's capability). A ticket beside an access that is not
+  executable is refused in the core and the model, not only where a call is
+  read. **L-2 (mine):** that change moved the random three-core run's stream and
+  its check "`Seal` was held back at least once" failed: it had been met once in
+  the gate's 100,000 steps, by luck. The generator now seals a frame while
+  another core waits for answers, half the time it could (5 times in 100,000
+  steps, 20 in 300,000); the written test of the same thing was there already.
+  For H4, from the reviewer: measure the longest lock hold of one call of 32
+  steps and set the budget from it; report each interrupt stack's bound on its
+  own, none over half its stack.
 - A fault of the first program stops the machine until faults are messages:
   accepted, the root task is in the critical set.
 
