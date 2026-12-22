@@ -395,3 +395,37 @@ Mail already knows every committed value. Three conditions:
   value *into* the slot, since Mail already has it. The edited result
   comes back only as a new `Chosen`. Mail's old completion popup on the
   To field must be removed, not left running beside the slot.
+
+## C3e Mail's recipient fields in `contact-field` (`4b6349528`)
+
+C3e-1 to C3e-3 (above) are met. Candidates go one way, sent once:
+`mail_candidates` takes the most likely first, at most 200, addresses
+that pass `write::address`, and drops names with control or bidi
+characters. There is no prefix request from the slot. Committed values
+are Mail's own chips with a `×`. `Chosen` goes through `write::address`
+and then `add_people`. Mail's old completion stays only as the fallback
+when there is no slot. No High or Medium.
+
+**Your questions.**
+- **(a) Three slots, so three provider jails per compose.** Safe: each is
+  one-shot, read-only on Album, and in the same persona. It costs memory,
+  though, since a provider jail for every field of every open compose
+  window adds up. **C3e-L1:** ask for the Cc and Bcc slots only when those
+  rows are shown (most mails never open them), and check whether limend
+  caps live embeds per parent. If it doesn't, cap them (16, say), so a
+  window that keeps re-asking can't fill memory with provider jails.
+- **(b) 200 of Mail's people sent once per slot.** Fine. It is Mail's own
+  data going to the same persona's Contacts uid, which is read-only on
+  Album and can't store it, and the parent learns nothing back. Send them
+  only after the slot attaches, and not again on every Clear.
+
+**C3e-L2. Keyboard focus.** With `Left` not moving focus yet, Tab stays
+in the To slot, so a keyboard-only person can't get from To to Subject
+or send (Ctrl+Enter isn't heard either). That's an accessibility
+regression next to the old TextField. Until Pergola can move focus
+outside a press, keep the fallback TextField as the default for anyone
+who uses keyboard navigation, or let `Left` carry `Next`/`Prev` and have
+Mail move focus on the next frame through a Pergola focus request
+(that's a small Pergola addition: `App::focus(node)` outside a press, which
+moves focus and grants nothing). Also forward Ctrl+Enter from the slot
+as a bare `Submit` message with no text.
