@@ -1023,3 +1023,50 @@ Read only, not run. No High or Medium.
 (visible folders) fails its copy. Make the refusal say why ("too many
 folders of their own") in the status, and consider 4096, since a
 boundary is one inode number.
+
+## B3 (`f0378339d`, `2e760fa9e`): Settings page and restore in Files
+
+**B3-M1. `Host::backups` trusts a declaration.** `has_cap` reads
+`capabilities.backups = true` from the app's *installed manifest*. That
+is what the publisher wrote, not what the system granted. "System-only"
+is enforced where portcullisd grants and mounts, not here. The
+`removable-media/` socket is also mounted for any app the person grants
+`removable-files`, so a user-installed app that has `removable-files`
+and declares `backups` in its own manifest gets past `Host::backups`.
+It can then list backup disks and send BACKUP_ADOPT and BACKUP_STOP for
+any of the person's personas, including from a Work instance. arcad's
+sheet still has to be confirmed, so the person would see it, but the
+authority check itself is a declaration, which the review checklist
+rules out. Fix: require `portcullis_policy::installed_by_system(app)`
+and a Personal instance, as horreumd's `caller::classify` already does
+(and share that helper rather than writing it twice). Test it with a
+non-system app that declares `backups` and holds `removable-files`, and
+check it's refused.
+
+**Your questions**
+- **(a)** Too broad as written (B3-M1). With the system-install and
+  Personal checks, and the ops limited to list, ADOPT and STOP, it's
+  right.
+- **(b)** Fine. `into` should be the name `create_new_folder` actually
+  returned (with any " 2" suffix), not the name asked for. Your note
+  says it is. Keep `visible()` and the `/` replacement, and also cap the
+  length (say 64 characters) so the sheet can't be pushed off screen.
+- **(c)** Yes, the place should decide the persona. It's where the data
+  lands, and the kernel refuses a folder whose group isn't the version's
+  anyway, so a mismatch fails closed. The mapping from place to persona
+  must be Scrinium's own (from its place table), never a string a
+  client sent. That's how it reads.
+
+**Lows**
+- *B3-L1.* "A failed restore rmdirs the folder if it's empty" is right,
+  since the restore is one commit and the folder is either empty or
+  full. Use `unlinkat(AT_REMOVEDIR)` on the parent's descriptor that
+  `create_new_folder` used, not a path, so a rename in between can't
+  remove another folder.
+- *B3-L2.* The 4-hour wait has to run off Files' UI thread, with a
+  progress row and a Cancel button. Cancel closes the connection, and
+  horreumd's job ends with the session, so the kernel restore is
+  abandoned and the folder stays empty. Test that a Cancel leaves an
+  empty folder, which is then removed.
+- Not done but owed: the Curia and Scrinium VM checks, and consoles
+  getting no socket. Both are fine to defer.
