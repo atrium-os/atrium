@@ -1815,3 +1815,63 @@ out:
 	tessera_wipe(&rec, sizeof(rec));
 	return (err);
 }
+
+/* ── versions on a backup disk ────────────────────────────────────── */
+
+static const char VPREFIX[] = "backup/";
+
+static void
+vhex(uint64_t v, char *out)
+{
+	static const char d[] = "0123456789abcdef";
+	for (int i = 15; i >= 0; i--) {
+		out[i] = d[v & 15];
+		v >>= 4;
+	}
+}
+
+static int
+vunhex(const char *in, uint64_t *v)
+{
+	uint64_t x = 0;
+	for (int i = 0; i < 16; i++) {
+		char c = in[i];
+		uint64_t n;
+		if (c >= '0' && c <= '9')
+			n = (uint64_t)(c - '0');
+		else if (c >= 'a' && c <= 'f')
+			n = (uint64_t)(c - 'a' + 10);
+		else
+			return (0);
+		x = (x << 4) | n;
+	}
+	*v = x;
+	return (1);
+}
+
+void
+tessera_version_name(uint64_t group, uint64_t generation,
+    char out[TESSERA_VERSION_NAME_LEN])
+{
+	memcpy(out, VPREFIX, 7);
+	vhex(group, out + 7);
+	out[23] = '/';
+	vhex(generation, out + 24);
+}
+
+int
+tessera_version_name_parse(const char *name, size_t len, uint64_t *group,
+    uint64_t *generation)
+{
+	uint64_t g, n;
+
+	if (name == NULL || len != TESSERA_VERSION_NAME_LEN ||
+	    memcmp(name, VPREFIX, 7) != 0 || name[23] != '/' ||
+	    !vunhex(name + 7, &g) || !vunhex(name + 24, &n) || g == 0)
+		return (0);
+	if (group != NULL)
+		*group = g;
+	if (generation != NULL)
+		*generation = n;
+	return (1);
+}

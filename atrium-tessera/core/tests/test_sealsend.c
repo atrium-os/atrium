@@ -1414,6 +1414,38 @@ test_restore(uint32_t suite)
 #undef w
 }
 
+static void
+test_version_names(void)
+{
+	char n[TESSERA_VERSION_NAME_LEN + 1];
+	uint64_t g = 0, gen = 0;
+
+	tessera_version_name(0x1234, 0xabcdef0012345678ull, n);
+	n[TESSERA_VERSION_NAME_LEN] = 0;
+	CHECK(strcmp(n, "backup/0000000000001234/abcdef0012345678") == 0);
+	CHECK(tessera_version_name_parse(n, TESSERA_VERSION_NAME_LEN, &g, &gen) &&
+	    g == 0x1234 && gen == 0xabcdef0012345678ull);
+	/* names sort by group, then generation */
+	char a[TESSERA_VERSION_NAME_LEN], b[TESSERA_VERSION_NAME_LEN];
+	tessera_version_name(2, 9, a);
+	tessera_version_name(2, 10, b);
+	CHECK(memcmp(a, b, sizeof(a)) < 0);
+	tessera_version_name(3, 0, b);
+	CHECK(memcmp(a, b, sizeof(a)) < 0);
+	/* refusals: length, prefix, upper case, separator, group 0 */
+	CHECK(!tessera_version_name_parse(n, TESSERA_VERSION_NAME_LEN - 1, &g, &gen));
+	n[0] = 'B';
+	CHECK(!tessera_version_name_parse(n, TESSERA_VERSION_NAME_LEN, &g, &gen));
+	n[0] = 'b';
+	n[30] = 'A';
+	CHECK(!tessera_version_name_parse(n, TESSERA_VERSION_NAME_LEN, &g, &gen));
+	n[30] = '0';
+	n[23] = '-';
+	CHECK(!tessera_version_name_parse(n, TESSERA_VERSION_NAME_LEN, &g, &gen));
+	tessera_version_name(0, 1, a);
+	CHECK(!tessera_version_name_parse(a, TESSERA_VERSION_NAME_LEN, &g, &gen));
+}
+
 int
 main(void)
 {
@@ -1422,6 +1454,7 @@ main(void)
 
 	printf("test_sealsend: sealed streams, inode sets, restore cleaning\n");
 	tessera_crypt_openssl_install();
+	test_version_names();
 	for (unsigned i = 0; i < 2; i++) {
 		test_blobs(suites[i]);
 		test_stream(suites[i]);

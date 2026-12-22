@@ -24181,6 +24181,140 @@ snap_next:
 		}
 	}
 	/*
+	 * Backup versions (backup.md §12.4): GC roots in inode 1's list
+	 * (tessera-fs.md §15). A VERSION root's INODE_SET, its chunks and the
+	 * closure of every record in them are live. A version whose group's
+	 * key isn't loaded, or whose set won't open, keeps its whole group
+	 * (all its packs, as for any locked group), and so does a version
+	 * holding a record of a domain outside its group: a record whose
+	 * blobs can't be told live must never let them be freed. Any other
+	 * failure aborts the pass (reclaim nothing).
+	 */
+	gc_phase = "versions";
+	if (!gc_walk_abort && scan_inode_tree != NULL) {
+		uint8_t _ak[4] = { 0, 0, 0, TESSERA_INODE_GC_ROOT_ANCHOR };
+		tessera_inode_record_t _anc;
+		uint8_t *_lb = NULL;
+		uint32_t _ll = 0;
+		uint32_t _nver = 0, _nkept = 0;
+		int _arc = tessera_btree_get(scan_inode_tree, _ak, &_anc);
+
+		if (_arc != TESSERA_OK && _arc != TESSERA_ENOENT)
+			_GC_ABORT("versions-anchor", _arc);
+		else if (_arc == TESSERA_OK &&
+		    !tessera_hash_is_null(_anc.manifest_hash)) {
+			int _frc = tessera_fs_fetch_blob_ex(tmp_, scan_reg_tree,
+			    _anc.manifest_hash, NULL, 0, &_lb, &_ll);
+			tessera_manifest_parser_t *_lp = _frc == 0 ?
+			    tessera_manifest_parse(_lb, _ll) : NULL;
+			if (_lp == NULL || tessera_manifest_parser_kind(_lp) !=
+			    TESSERA_MFT_GC_ROOT_LIST)
+				_GC_ABORT("versions-list", _frc != 0 ? _frc :
+				    TESSERA_ECORRUPT);
+			tessera_inode_record_t *_vr = malloc(
+			    TESSERA_INODE_CHUNK_MAX * sizeof(*_vr), M_TESSERA,
+			    M_WAITOK);
+			for (uint32_t _vi = 0; _lp != NULL && !gc_walk_abort;
+			    _vi++) {
+				tessera_gc_root_t _gr;
+				uint64_t _vg = 0, _vgen = 0;
+				int _grc = tessera_manifest_gc_root_at(_lp, _vi, &_gr);
+				if (_grc == TESSERA_ENOENT)
+					break;
+				if (_grc != TESSERA_OK) {
+					_GC_ABORT("versions-entry", _grc);
+					break;
+				}
+				_GC_PUSH_HASH(_gr.pinned_hash);
+				if ((_gr.flags & TESSERA_GC_ROOT_VERSION) == 0)
+					continue;  /* no other kind of root yet */
+				if (!tessera_version_name_parse(_gr.name,
+				    _gr.name_len, &_vg, &_vgen)) {
+					_GC_ABORT("versions-name", TESSERA_ECORRUPT);
+					break;
+				}
+				_nver++;
+				if (tessera_gc_groups_skipped(gc_groups, _vg))
+					continue;
+				if (tessera_fs_group_state(tmp_, _vg) != 0) {
+					tessera_gc_groups_skip(gc_groups, _vg);
+					_nkept++;
+					continue;
+				}
+				uint8_t *_sb = NULL;
+				uint32_t _sl = 0;
+				tessera_inode_set_entry_t *_se = NULL;
+				uint32_t _sn = 0;
+				uint64_t _sgen, _sroot;
+				int _src = tessera_fs_fetch_blob_ex(tmp_,
+				    scan_reg_tree, _gr.pinned_hash, NULL, 0, &_sb,
+				    &_sl);
+				if (_src == 0 && _sl >= TESSERA_INODE_SET_HDR) {
+					uint32_t _cap = (_sl - TESSERA_INODE_SET_HDR) /
+					    TESSERA_INODE_SET_ENTRY;
+					_se = malloc((size_t)(_cap ? _cap : 1) *
+					    sizeof(*_se), M_TESSERA, M_WAITOK);
+					_src = tessera_inode_set_decode(_sb, _sl, &_sgen,
+					    &_sroot, _se, _cap, &_sn) == TESSERA_OK ?
+					    0 : EINTEGRITY;
+				} else if (_src == 0)
+					_src = EINTEGRITY;
+				if (_sb != NULL) {
+					explicit_bzero(_sb, _sl);
+					free(_sb, M_TESSERA);
+				}
+				for (uint32_t _ci = 0; _src == 0 && _ci < _sn &&
+				    !gc_walk_abort; _ci++) {
+					uint8_t *_cb = NULL;
+					uint32_t _cl = 0, _k = 0;
+					_GC_PUSH_HASH(_se[_ci].chunk);
+					_src = tessera_fs_fetch_blob_ex(tmp_,
+					    scan_reg_tree, _se[_ci].chunk, NULL, 0,
+					    &_cb, &_cl);
+					if (_src == 0 && tessera_inode_chunk_decode(_cb,
+					    _cl, _se[_ci].range, _vr,
+					    TESSERA_INODE_CHUNK_MAX, &_k) != TESSERA_OK)
+						_src = EINTEGRITY;
+					if (_cb != NULL) {
+						explicit_bzero(_cb, _cl);
+						free(_cb, M_TESSERA);
+					}
+					for (uint32_t _j = 0; _src == 0 && _j < _k &&
+					    !gc_walk_abort; _j++) {
+						uint64_t _d = _vr[_j].quota_domain != 0 ?
+						    _vr[_j].quota_domain :
+						    tmp_->quota_default_domain;
+						if (tessera_fs_domain_group(tmp_, _d) !=
+						    _vg) {
+							_src = EINTEGRITY;
+							break;
+						}
+						gc_cur_inode = _vr[_j].inode_no;
+						_GC_WALK_RECORD(_vr[_j]);
+					}
+				}
+				if (_se != NULL)
+					free(_se, M_TESSERA);
+				if (_src != 0 && !gc_walk_abort) {
+					/* Can't enumerate it: keep the group. */
+					tessera_gc_groups_skip(gc_groups, _vg);
+					_nkept++;
+				}
+			}
+			explicit_bzero(_vr, TESSERA_INODE_CHUNK_MAX * sizeof(*_vr));
+			free(_vr, M_TESSERA);
+			if (_lp != NULL)
+				tessera_manifest_parser_free(_lp);
+			if (_lb != NULL)
+				free(_lb, M_TESSERA);
+			if (_nver > 0)
+				printf("tessera_fs: gc pass1 — %u backup version(s), "
+				    "%u kept whole by group; %u total live hashes\n",
+				    _nver, _nkept, live_count);
+		}
+	}
+
+	/*
 	 * If any committed-tree or snapshot walk hit a read/corruption error
 	 * (not a clean end-of-tree), the live set is incomplete — reclaiming
 	 * on it would free packs whose only references are inodes we failed

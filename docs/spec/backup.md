@@ -482,3 +482,12 @@ another jail; GC with two versions as 12.4.
   The press stays Vestibulum's to check (a spent token bound to the disk
   uuid); the kernel's binding is that the GK must be in the keyring under
   the backup volume's uuid, which only arcad loads after unlock.
+- Step 2, first half: versions are GC roots in inode 1's GC_ROOT_LIST
+  (tessera-fs.md §15, now with entries that `tessera_manifest_gc_root_at`
+  reads and checks, and a VERSION flag), named
+  `backup/<group>/<generation>` (16 hex digits each,
+  `tessera_version_name`). GC's pass 1 walks each VERSION root after the
+  snapshots: the set, its chunks and every record through the same record
+  walk as live inodes. A version of a locked group, one whose set or chunk
+  won't open, and one holding a record of a domain outside its group keep
+  the whole group's packs; a damaged list or name aborts the pass.

@@ -260,6 +260,18 @@ int tessera_inode_restore_clean(tessera_inode_record_t *r,
 int tessera_restore_symlink_ok(const uint8_t *target, size_t len,
         const tessera_inode_record_t *r);
 
+/* ── versions on a backup disk (backup.md §12.4) ───────────────────── */
+
+/* A version is a GC root (TESSERA_GC_ROOT_VERSION) named
+ * "backup/<group>/<generation>", each 16 lowercase hex digits, so names
+ * sort by group, then generation. */
+#define TESSERA_VERSION_NAME_LEN 40u
+void tessera_version_name(uint64_t group, uint64_t generation,
+        char out[TESSERA_VERSION_NAME_LEN]);
+/* 1 when `name` is exactly such a name (group nonzero). */
+int  tessera_version_name_parse(const char *name, size_t len,
+        uint64_t *group, uint64_t *generation);
+
 /* ── a version restored (backup.md §11.1, B1) ──────────────────────── */
 
 /* A rebuilt directory manifest, sealed, for the restore's store (pending
