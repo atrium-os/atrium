@@ -2737,6 +2737,15 @@ C-H-3); C-H4-10 and C-H4-1, with the test thread on a second core.
   **be72170** (the tests of C-H4-18, the address width read at boot;
   `committed-be72170/`): the same three runs, all as above, no line about the
   width; the lock held 0.6 to 0.7 ms at most.
+  **8151f84** (a program's lines written after the lock is given back;
+  `committed-8151f84/`): 3 processors under KVM three times, 16 once, Vaahana
+  once, every processor running and nothing stopped; the lock held 0.11 to
+  0.16 ms at most (565 136 to 684 024 counts at 4.4 GHz), a fifth of before.
+  But two of the 25 program lines came out letter by letter inside a line of
+  core 1's in every run: the kernel's lock had been what kept lines whole, and
+  the translator in the cloud never showed two cores writing at once
+  (C-H4-20). Since then a line is written with the line's turn
+  (`Stopping::speak`), lock or no lock.
 - **Numbers.** 592 tests; smoke 110 checks; unsafe lines: the first program 12
   (one names the type of the counting code's address). Planted faults: 13 on
   the host, 12 found; the one not found (a note taken for a thread whose

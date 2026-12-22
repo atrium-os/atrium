@@ -3455,7 +3455,21 @@ Review of 2de36fe (no High). Asked for and built:
 - **The lock's hold (review of 1a00f88), done in the image:** a test
   image's program line is kept by the call and written by the core
   after it gave the lock back (`test::say`), as is the line of a core
-  that runs nothing more. To be measured again on the box.
+  that runs nothing more. Measured on the box at 8151f84: 0.11 to
+  0.16 ms at most in five runs, from 0.6 to 0.7 ms (and 6.6 ms once).
+- **C-H4-20 (Low, mine, found by the run on the box, fixed):** with
+  the lines out of the lock nothing ordered two cores that write the
+  serial line at once, and in every run under KVM and Vaahana two
+  program lines fell letter by letter into a line of another core's;
+  the smoke run in the cloud passed 110 of 110. No test failed, but a
+  check that looks for whole lines would have. A core now takes the
+  line's turn for each line it writes while others run
+  (`Stopping::speak` and `spoke`, a word in the page of the stop
+  word; host test with four threads), with a bound after which it
+  writes all the same, and it waits for no lock with the turn. A
+  core that stops the machine writes without it, as before. The
+  lesson is the one of C-H4-17 again: what only shows when cores
+  truly run at once is built when the box has run it.
   **C-H4-1** was open until the third batch. 38 planted faults: 36 found at once, two (a caller that keeps looking with the lock; start tables taken above 4 GiB) after a test was sharpened for each.
 - A fault of the first program stops the machine until faults are messages:
   accepted, the root task is in the critical set.

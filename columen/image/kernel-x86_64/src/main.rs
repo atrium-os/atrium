@@ -236,8 +236,9 @@ impl Local {
         !self.shared.held_by(self.number)
     }
 
-    /// The serial line. A core writes it while it has the lock, or
-    /// when it stops the machine.
+    /// The serial line. Once other cores run, a core writes it a
+    /// line at a time with the line's turn ([`Turn`]), or when it
+    /// stops the machine.
     fn serial(&self) -> Serial<Io> {
         Serial::resume(self.hw.cpu().io(), COM1)
     }
@@ -293,6 +294,32 @@ fn stopping() -> &'static Stopping {
     // page (`columen_kernel::own::make`); a started core's table
     // is a copy of their upper half.
     unsafe { columen_arch_x86_64::stopping() }
+}
+
+/// A core's turn to write the serial line, given back when this
+/// goes. Taken for every line a core writes while others run, with
+/// the kernel's lock or without: the lock no longer orders the
+/// lines, since what a program says is written after the lock is
+/// given back. A core that does not get the turn in about the time a
+/// few lines take writes all the same.
+struct Turn(u32);
+
+impl Turn {
+    fn take(core: u32) -> Turn {
+        let mut tries = 0u32;
+        let _ = stopping().speak(core, || {
+            core::hint::spin_loop();
+            tries = tries.saturating_add(1);
+            tries < 1 << 24
+        });
+        Turn(core)
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        stopping().spoke(self.0);
+    }
 }
 
 /// Claim the machine's stop for this core before anything is said
@@ -703,6 +730,7 @@ extern "sysv64" fn arrived(handed: u64) -> ! {
         Ok(mut shared) => {
             let started = shared.booted.kernel.start_core(local.number);
             if started.is_ok() {
+                let _turn = Turn::take(local.number);
                 serial.text("columen: processor ");
                 serial.decimal(u64::from(local.number));
                 serial.text(" runs, number ");
@@ -820,6 +848,7 @@ fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
                             .flatten()
                             .ok_or("a core runs no thread after it took one")?;
                         let frame = leave_for(&mut local.hw, &shared.booted, thread)?;
+                        let _turn = Turn::take(local.number);
                         serial.text("columen: TEST core ");
                         serial.decimal(u64::from(local.number));
                         serial.text(" runs a thread it was given\n");
@@ -1357,7 +1386,7 @@ fn user(
     while let Ok(Went::Waiting(pending)) = went {
         drop(shared);
         #[cfg(feature = "test")]
-        test::say(&mut local.said, serial);
+        test::say(local.number, &mut local.said, serial);
         let now = local.hw.cpu().time();
         local.held = local.held.max(now.wrapping_sub(since));
         let wait = wait.get_or_insert_with(|| local.patience.begin(now));
@@ -1448,7 +1477,7 @@ fn user(
     drop(shared);
     local.held = local.held.max(local.hw.cpu().time().wrapping_sub(since));
     #[cfg(feature = "test")]
-    test::say(&mut local.said, serial);
+    test::say(local.number, &mut local.said, serial);
     if !local.may_leave() {
         return Err(HELD);
     }
@@ -1461,12 +1490,13 @@ fn user(
 fn gone(local: &mut Local, shared: Guard<'static, Shared, Halt>, serial: &mut Serial<Io>) -> ! {
     drop(shared);
     #[cfg(feature = "test")]
-    test::say(&mut local.said, serial);
+    test::say(local.number, &mut local.said, serial);
     if local.number == local.facts.core {
         finish(local)
     }
     #[cfg(feature = "test")]
     {
+        let _turn = Turn::take(local.number);
         serial.text("columen: TEST core ");
         serial.decimal(u64::from(local.number));
         serial.text(" runs no thread any more, and waits\n");
@@ -1477,6 +1507,13 @@ fn gone(local: &mut Local, shared: Guard<'static, Shared, Halt>, serial: &mut Se
 /// The first program has left the core for good.
 fn finish(local: &mut Local) -> ! {
     let mut serial = local.serial();
+    // What the other cores did for this one's calls, read before the
+    // line's turn is taken: no lock is waited for with the turn. No
+    // call of the program is under way, so nothing is asked of them
+    // now.
+    #[cfg(feature = "test")]
+    let answered = local.lock().ok().map(|shared| shared.answered);
+    let turn = Turn::take(local.number);
     #[cfg(feature = "test")]
     {
         use columen_hal::paging::{CALL_PAGES, PAGE, STACK_FILL};
@@ -1500,14 +1537,11 @@ fn finish(local: &mut Local) -> ! {
         serial.text("columen: TEST the kernel's lock was held for at most ");
         serial.decimal(local.held);
         serial.text(" counts of the time counter by one entry from the program\n");
-        // What the other cores did for this one's calls. No call
-        // of the program is under way, so nothing is asked of them
-        // now.
-        if let Ok(shared) = local.lock() {
+        if let Some(answered) = answered {
             serial.text("columen: TEST ");
             serial.decimal(u64::from(local.waited));
             serial.text(" calls waited for other cores to forget what they took away");
-            for (core, count) in (0u64..).zip(shared.answered).filter(|(_, n)| *n != 0) {
+            for (core, count) in (0u64..).zip(answered).filter(|(_, n)| *n != 0) {
                 serial.text("; core ");
                 serial.decimal(core);
                 serial.text(" answered ");
@@ -1518,6 +1552,7 @@ fn finish(local: &mut Local) -> ! {
         }
     }
     serial.text("columen: the first program left the core\n");
+    drop(turn);
     idle(local, &mut serial)
 }
 
@@ -1718,11 +1753,13 @@ mod test {
 
     /// Write the line that is kept, if one is. Never with the
     /// kernel's lock: the serial line is slow, and under a hypervisor
-    /// every byte is a way out of the guest.
-    pub fn say(said: &mut Option<Said>, serial: &mut Serial<Io>) {
+    /// every byte is a way out of the guest. With the line's turn,
+    /// so that it does not fall into another core's.
+    pub fn say(core: u32, said: &mut Option<Said>, serial: &mut Serial<Io>) {
         let Some(said) = said.take() else {
             return;
         };
+        let _turn = super::Turn::take(core);
         let text = said
             .line
             .get(..said.used)

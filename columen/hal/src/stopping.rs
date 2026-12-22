@@ -6,7 +6,8 @@
 //! nothing holds back, and then says why. A core that takes that
 //! interrupt while the word is claimed halts without a line, and so
 //! does a core that would stop and finds the word claimed. The
-//! serial line, otherwise written only under the kernel's lock, is
+//! serial line, otherwise written a line at a time by the core that has its turn
+//! ([`Stopping::speak`]), is
 //! written without it by the one core that has the word.
 //!
 //! A core that begins to run while another claims the stop must
@@ -41,6 +42,9 @@ pub struct Stopping {
     running: AtomicU64,
     /// Each such core's number at its interrupt controller.
     ids: [AtomicU32; MOST],
+    /// 0, or one more than the number of the core whose turn it is
+    /// to write a line to the serial line.
+    speaks: AtomicU32,
 }
 
 /// What the core that has the word does next.
@@ -67,6 +71,7 @@ impl Stopping {
             by: AtomicU32::new(0),
             running: AtomicU64::new(0),
             ids: [const { AtomicU32::new(0) }; MOST],
+            speaks: AtomicU32::new(0),
         }
     }
 
@@ -83,6 +88,45 @@ impl Stopping {
         place.store(id, Ordering::SeqCst);
         self.running.fetch_or(bit, Ordering::SeqCst);
         true
+    }
+
+    /// Take the turn to write the serial line, for one line or a
+    /// few: every core that writes while others run takes it,
+    /// whether or not it has the kernel's lock, so that lines come
+    /// out whole. Nothing else is done with the turn, and no lock is
+    /// taken with it. `wait` is asked between tries whether to try
+    /// again.
+    ///
+    /// Whether the turn was had. A core that did not get it writes
+    /// all the same: a line that falls into another is better than
+    /// a core that hangs because one died with the turn.
+    pub fn speak(&self, core: u32, mut wait: impl FnMut() -> bool) -> bool {
+        let Some(word) = core.checked_add(1) else {
+            return false;
+        };
+        loop {
+            match self
+                .speaks
+                .compare_exchange(0, word, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return true,
+                // A core that comes again has it still.
+                Err(has) if has == word => return true,
+                Err(_) => {}
+            }
+            if !wait() {
+                return false;
+            }
+        }
+    }
+
+    /// Give the turn back, if `core` has it.
+    pub fn spoke(&self, core: u32) {
+        if let Some(word) = core.checked_add(1) {
+            let _ = self
+                .speaks
+                .compare_exchange(word, 0, Ordering::SeqCst, Ordering::SeqCst);
+        }
     }
 
     /// Whether a core has claimed the stop.
@@ -176,6 +220,53 @@ mod tests {
 
     /// The kernel never calls `new`: it maps a page of zeros, and
     /// every part of the type is an integer that `new` makes zero.
+    /// Cores that write at once write one after another, and a core
+    /// that does not get the turn in its bound is told so and holds
+    /// nothing; only its holder gives a turn back.
+    #[test]
+    fn the_serial_lines_turn_is_one_cores_at_a_time() {
+        use core::sync::atomic::AtomicU32;
+        let s = Stopping::new();
+        let inside = AtomicU32::new(0);
+        let together = AtomicU32::new(0);
+        std::thread::scope(|scope| {
+            for core in 0..4u32 {
+                let (s, inside, together) = (&s, &inside, &together);
+                scope.spawn(move || {
+                    for _ in 0..20_000 {
+                        assert!(s.speak(core, || {
+                            std::hint::spin_loop();
+                            true
+                        }));
+                        if inside.swap(1, Ordering::SeqCst) != 0 {
+                            together.fetch_add(1, Ordering::SeqCst);
+                        }
+                        std::hint::spin_loop();
+                        inside.store(0, Ordering::SeqCst);
+                        s.spoke(core);
+                    }
+                });
+            }
+        });
+        assert_eq!(together.load(Ordering::SeqCst), 0);
+        // Free again; had, and had again by the same core; not by
+        // another within its bound, which then cannot give it back.
+        assert!(s.speak(2, || false));
+        assert!(s.speak(2, || false));
+        let mut asked = 0;
+        assert!(!s.speak(3, || {
+            asked += 1;
+            asked < 5
+        }));
+        assert_eq!(asked, 5);
+        s.spoke(3);
+        assert!(!s.speak(3, || false));
+        s.spoke(2);
+        assert!(s.speak(3, || false));
+        // The core with no number there is has no turn.
+        assert!(!s.speak(u32::MAX, || true));
+    }
+
     #[test]
     fn it_fits_the_page_the_kernel_maps_for_it() {
         assert!(core::mem::size_of::<Stopping>() <= 4096);
