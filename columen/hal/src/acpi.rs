@@ -219,6 +219,62 @@ impl Root {
     }
 }
 
+/// The power management timer, a counter that runs at
+/// [`crate::time::PM_HZ`] whatever the processor does: what the rate
+/// of the processor's own time counter is measured against where the
+/// processor does not say it (hardware layer design §5c, H4-6).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PowerTimer {
+    /// The I/O port its four bytes are read at.
+    pub port: u16,
+    /// Whether it counts with 32 bits; 24 otherwise.
+    pub wide: bool,
+}
+
+impl PowerTimer {
+    /// The timer a fixed description table (`FACP`) names, if it
+    /// names one that is read by port. None where the firmware says
+    /// the machine has no such hardware, names no timer, or names one
+    /// in memory or anywhere else that is not port space: that one is
+    /// not read in this step (review finding C-H4-2).
+    ///
+    /// # Errors
+    /// [`Error::BadEntry`] for a table too short to say, [`Error::NotMemory`].
+    pub fn read(mem: &impl Bytes, t: &Table) -> Result<Option<PowerTimer>, Error> {
+        const REDUCED: u32 = 1 << 20;
+        const WIDE: u32 = 1 << 8;
+        const PORTS: u8 = 1;
+        let flags = u32_at(mem, t.within(112, 4)?)?;
+        if flags & REDUCED != 0 {
+            return Ok(None);
+        }
+        let wide = flags & WIDE != 0;
+        let port = |address: u64| {
+            // Four bytes of ports, all of them ports.
+            u16::try_from(address)
+                .ok()
+                .filter(|p| *p != 0 && *p <= u16::MAX.saturating_sub(3))
+                .map(|port| PowerTimer { port, wide })
+        };
+        // The longer form wins where the table has it and it says
+        // anything, as the specification has it.
+        if let Ok(at) = t.within(208, 12) {
+            let [space]: [u8; 1] = bytes(mem, at)?;
+            let address = u64_at(mem, at.checked_add(4).ok_or(Error::NotMemory(at))?)?;
+            if address != 0 {
+                return Ok(if space == PORTS { port(address) } else { None });
+            }
+        }
+        let [length]: [u8; 1] = bytes(mem, t.within(91, 1)?)?;
+        let block = u32_at(mem, t.within(76, 4)?)?;
+        Ok(if length == 4 {
+            port(u64::from(block))
+        } else {
+            None
+        })
+    }
+}
+
 /// How many processors the kernel has room for: a core's bit in a word
 /// of the record (`columen-core`).
 pub const MAX_PROCESSORS: usize = 63;
@@ -903,6 +959,83 @@ mod tests {
     }
 
     const BASE: u64 = 0x7f00_0000;
+
+    /// A fixed description table of `len` bytes with the timer's
+    /// fields set.
+    fn fixed(len: usize, block: u32, length: u8, flags: u32, long: Option<(u8, u64)>) -> Image {
+        let mut body = vec![0u8; len - 36];
+        body[76 - 36..80 - 36].copy_from_slice(&block.to_le_bytes());
+        body[91 - 36] = length;
+        if let Some(place) = body.get_mut(112 - 36..116 - 36) {
+            place.copy_from_slice(&flags.to_le_bytes());
+        }
+        if let Some((space, address)) = long {
+            body[208 - 36] = space;
+            body[208 - 36 + 1] = 32;
+            body[212 - 36..220 - 36].copy_from_slice(&address.to_le_bytes());
+        }
+        Image {
+            base: BASE,
+            bytes: table(b"FACP", &body),
+        }
+    }
+
+    #[test]
+    fn the_power_timer_is_taken_only_where_it_is_read_by_port() {
+        let read = |image: &Image| {
+            let t = Table::at(image, BASE).unwrap();
+            PowerTimer::read(image, &t)
+        };
+        let timer = |port, wide| Ok(Some(PowerTimer { port, wide }));
+        // The short table of the first version, 24 bits and 32.
+        assert_eq!(read(&fixed(116, 0x608, 4, 0, None)), timer(0x608, false));
+        assert_eq!(
+            read(&fixed(116, 0x608, 4, 1 << 8, None)),
+            timer(0x608, true)
+        );
+        // A long table whose long form says nothing: the short one.
+        assert_eq!(read(&fixed(276, 0x608, 4, 0, None)), timer(0x608, false));
+        assert_eq!(
+            read(&fixed(276, 0x608, 4, 0, Some((0, 0)))),
+            timer(0x608, false)
+        );
+        // The long form wins.
+        assert_eq!(
+            read(&fixed(276, 0x608, 4, 1 << 8, Some((1, 0xb008)))),
+            timer(0xb008, true)
+        );
+        // In memory, in configuration space, in anything but ports:
+        // not taken, and the short form is not fallen back on.
+        for space in [0u8, 2, 3, 0x7f] {
+            assert_eq!(
+                read(&fixed(276, 0x608, 4, 0, Some((space, 0xfed0_0000)))),
+                Ok(None),
+                "{space}"
+            );
+        }
+        // A small number in memory is still not a port.
+        assert_eq!(read(&fixed(276, 0x608, 4, 0, Some((0, 0x608)))), Ok(None));
+        // No timer: none named, another length, no such hardware, a
+        // port that is none or has no room for four bytes.
+        assert_eq!(read(&fixed(116, 0, 4, 0, None)), Ok(None));
+        assert_eq!(read(&fixed(116, 0x608, 0, 0, None)), Ok(None));
+        assert_eq!(read(&fixed(116, 0x608, 3, 0, None)), Ok(None));
+        assert_eq!(
+            read(&fixed(276, 0x608, 4, 1 << 20, Some((1, 0xb008)))),
+            Ok(None)
+        );
+        assert_eq!(read(&fixed(116, 0x1_0608, 4, 0, None)), Ok(None));
+        assert_eq!(read(&fixed(116, 0xfffd, 4, 0, None)), Ok(None));
+        assert_eq!(read(&fixed(116, 0xfffc, 4, 0, None)), timer(0xfffc, false));
+        assert_eq!(read(&fixed(276, 0, 0, 0, Some((1, 0x1_0000)))), Ok(None));
+        // A table that ends before its flags cannot say.
+        assert_eq!(
+            read(&fixed(112, 0x608, 4, 0, None)),
+            Err(Error::BadEntry(*b"FACP"))
+        );
+        // One that ends inside the long form has none.
+        assert_eq!(read(&fixed(216, 0x608, 4, 0, None)), timer(0x608, false));
+    }
 
     /// The root pointer at `BASE`, then the root table, then the
     /// tables, each at a multiple of 16.

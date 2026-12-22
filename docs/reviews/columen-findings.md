@@ -3262,6 +3262,17 @@ Review of 2de36fe (no High). Asked for and built:
   tables, not for those four bytes. **C-H3e-5 (Low, closed):** the
   loader's stack is 128 pages, the boot's frames 123 KiB of the 256 KiB
   allowed. Eight more planted faults, all found.
+- **Step H4, design note (hardware layer design §5c), reviewed 2026-12-22:
+  no High.** To build with it: **C-H4-1 (Medium, open until built):** a
+  serve interrupt taken from a program can stop that very thread; every
+  way out of the kernel looks at what the core runs after the lock is
+  dropped and idles if nothing. **C-H4-2 (Low, open until built):** the PM
+  timer only where the FADT names a port. The note for another core
+  (H4-7) is a test image's only. Left-out and late processors get INIT.
+  Lock and wait bounds are 10 s under a hypervisor.
+- **Step H4, part 1 (design §10o):** the ticket lock, the power timer's
+  table entry and the rate measurement, host only. C-H4-2 is built here
+  (ports only). 16 planted faults, all found in the end.
 - A fault of the first program stops the machine until faults are messages:
   accepted, the root task is in the critical set.
 

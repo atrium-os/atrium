@@ -1,0 +1,270 @@
+//! The rate of the processor's time counter, measured against the
+//! power management timer where the processor does not say it
+//! (hardware layer design §5c, H4-6). The arithmetic and the loop;
+//! the two clocks are the caller's.
+
+/// How often the power management timer counts in a second, on every
+/// machine that has one.
+pub const PM_HZ: u64 = 3_579_545;
+
+/// How long one measurement lasts, in counts of that timer: 50 ms.
+pub const WINDOW: u32 = 178_977;
+
+/// How far apart two measurements may be and still be believed: one
+/// part in this many.
+pub const AGREE: u64 = 1000;
+
+/// How many counts the timer made from `before` to `after`, counting
+/// with 32 bits or with 24, where it goes round.
+#[must_use]
+pub const fn counted(before: u32, after: u32, wide: bool) -> u32 {
+    let gone = after.wrapping_sub(before);
+    if wide {
+        gone
+    } else {
+        gone & 0x00ff_ffff
+    }
+}
+
+/// The rate of a counter that made `counter` counts while the power
+/// management timer made `timer`. None for no time at all or a rate
+/// too large to say.
+#[must_use]
+pub fn rate(timer: u32, counter: u64) -> Option<u64> {
+    let scaled = u128::from(counter).checked_mul(u128::from(PM_HZ))?;
+    let hz = scaled.checked_div(u128::from(timer))?;
+    u64::try_from(hz).ok().filter(|hz| *hz != 0)
+}
+
+/// Whether two rates are within one part in [`AGREE`] of each other.
+#[must_use]
+pub fn agree(a: u64, b: u64) -> bool {
+    let apart = a.abs_diff(b);
+    apart
+        .checked_mul(AGREE)
+        .is_some_and(|scaled| scaled <= a.max(b))
+}
+
+/// The two clocks, as the processor reads them.
+pub trait Clocks {
+    /// The power management timer's count.
+    fn timer(&mut self) -> u32;
+    /// The time counter.
+    fn counter(&mut self) -> u64;
+}
+
+/// One measurement: from a count of the timer just made to the first
+/// count at least [`WINDOW`] later, how far the time counter went.
+/// `looks` bounds each of the two waits: a timer that does not count
+/// gives none.
+fn once(clocks: &mut impl Clocks, wide: bool, looks: u32) -> Option<u64> {
+    // Begin at a count's edge, so that the timer's own grain is not
+    // counted at both ends.
+    let first = clocks.timer();
+    let mut from = first;
+    let mut left = looks;
+    while from == first {
+        left = left.checked_sub(1)?;
+        from = clocks.timer();
+    }
+    let began = clocks.counter();
+    let mut left = looks;
+    loop {
+        left = left.checked_sub(1)?;
+        let now = clocks.timer();
+        let ended = clocks.counter();
+        let gone = counted(from, now, wide);
+        if gone >= WINDOW {
+            // More than twice the window: the timer was not looked at
+            // for so long that it may have gone round unseen.
+            if gone >= WINDOW.saturating_mul(2) {
+                return None;
+            }
+            return rate(gone, ended.checked_sub(began)?);
+        }
+    }
+}
+
+/// The rate of the time counter: two measurements that agree, and
+/// their mean. None if the timer does not count, the time counter
+/// went backwards, or the two differ (something took the processor
+/// away in one of them): the caller then has no rate, and says so.
+#[must_use]
+pub fn measure(clocks: &mut impl Clocks, wide: bool, looks: u32) -> Option<u64> {
+    let a = once(clocks, wide, looks)?;
+    let b = once(clocks, wide, looks)?;
+    if !agree(a, b) {
+        return None;
+    }
+    Some(a.midpoint(b))
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::panic
+)]
+mod tests {
+    extern crate std;
+    use super::*;
+
+    /// A machine whose time counter makes `hz` counts a second and
+    /// where each look at a clock takes `step` nanoseconds.
+    struct Machine {
+        nanos: u64,
+        step: u64,
+        hz: u64,
+        /// Where the timer's count began.
+        offset: u32,
+        wide: bool,
+        /// The timer stands still.
+        stuck: bool,
+        /// From this time on, for this long, nothing looks at any
+        /// clock: the processor was taken away.
+        away: Option<(u64, u64)>,
+        looks: u64,
+    }
+
+    impl Machine {
+        fn new(hz: u64, step: u64, wide: bool, offset: u32) -> Machine {
+            Machine {
+                nanos: 0,
+                step,
+                hz,
+                offset,
+                wide,
+                stuck: false,
+                away: None,
+                looks: 0,
+            }
+        }
+        fn pass(&mut self) {
+            self.looks += 1;
+            self.nanos += self.step;
+            if let Some((at, long)) = self.away {
+                if self.nanos >= at {
+                    self.nanos += long;
+                    self.away = None;
+                }
+            }
+        }
+    }
+
+    impl Clocks for Machine {
+        fn timer(&mut self) -> u32 {
+            self.pass();
+            if self.stuck {
+                return self.offset;
+            }
+            let count = (u128::from(self.nanos) * u128::from(PM_HZ) / 1_000_000_000) as u64;
+            let count = (count as u32).wrapping_add(self.offset);
+            if self.wide {
+                count
+            } else {
+                count & 0x00ff_ffff
+            }
+        }
+        fn counter(&mut self) -> u64 {
+            self.pass();
+            (u128::from(self.nanos) * u128::from(self.hz) / 1_000_000_000) as u64
+        }
+    }
+
+    #[test]
+    fn counts_go_round_at_the_timers_width() {
+        assert_eq!(counted(5, 9, true), 4);
+        assert_eq!(counted(0xffff_fff0, 0x10, true), 0x20);
+        assert_eq!(counted(0x00ff_fff0, 0x10, false), 0x20);
+        // A timer of 24 bits has nothing above them, whatever is read.
+        assert_eq!(counted(0xab00_0005, 0xcd00_0009, false), 4);
+        assert_eq!(counted(9, 5, false), 0x00ff_fffc);
+    }
+
+    #[test]
+    fn the_rate_is_the_counters_counts_for_the_timers_time() {
+        // One second of the timer.
+        assert_eq!(rate(PM_HZ as u32, 4_400_000_000), Some(4_400_000_000));
+        assert_eq!(
+            rate(WINDOW, 150_000_000),
+            Some(150_000_000 * PM_HZ / u64::from(WINDOW))
+        );
+        assert_eq!(rate(0, 1), None);
+        assert_eq!(rate(1, 0), None);
+        assert_eq!(rate(1, u64::MAX), None);
+        assert!(agree(3_000_000_000, 3_000_000_000));
+        assert!(agree(3_000_000_000, 3_002_999_999));
+        assert!(agree(3_002_999_999, 3_000_000_000));
+        assert!(!agree(3_000_000_000, 3_003_100_000));
+        assert!(!agree(1, u64::MAX));
+    }
+
+    #[test]
+    fn the_measured_rate_is_the_machines_within_a_part_in_ten_thousand() {
+        for hz in [1_000_000_000u64, 2_994_373_000, 4_400_000_123] {
+            for (wide, offset) in [
+                (true, 0u32),
+                (true, u32::MAX - 100_000),
+                (false, 0),
+                // Goes round in the first measurement, and in the
+                // second.
+                (false, 0x00ff_ffff - 100_000),
+                (false, 0x00ff_ffff - WINDOW - 100_000),
+            ] {
+                for step in [40u64, 300, 2_000] {
+                    let mut m = Machine::new(hz, step, wide, offset);
+                    let measured = measure(&mut m, wide, u32::MAX)
+                        .unwrap_or_else(|| panic!("{hz} {wide} {offset} {step}"));
+                    assert!(
+                        measured.abs_diff(hz) * 10_000 <= hz,
+                        "{measured} for {hz} ({wide}, {offset}, {step})"
+                    );
+                    // Two windows of 50 ms and no more.
+                    assert!(
+                        m.nanos > 100_000_000 && m.nanos < 101_000_000,
+                        "{}",
+                        m.nanos
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_timer_that_stands_or_a_processor_taken_away_gives_no_rate() {
+        let mut m = Machine::new(3_000_000_000, 300, true, 0);
+        m.stuck = true;
+        assert_eq!(measure(&mut m, true, 10_000), None);
+        assert_eq!(m.looks, 10_001);
+        // Too few looks for a window: none, and it ends.
+        let mut m = Machine::new(3_000_000_000, 300, true, 0);
+        assert_eq!(measure(&mut m, true, 1_000), None);
+        // Taken away for 2 ms inside the first window, or the
+        // second: the two measurements would differ, by the time
+        // between the timer's look and the counter's.
+        for at in [20_000_000u64, 70_000_000] {
+            let mut m = Machine::new(3_000_000_000, 300, true, 0);
+            // Between a look at the timer and the look at the
+            // counter that goes with it.
+            m.away = Some((at, 2_000_000));
+            let measured = measure(&mut m, true, u32::MAX);
+            if let Some(hz) = measured {
+                assert!(
+                    hz.abs_diff(3_000_000_000) * 1000 <= 3_000_000_000 * 2,
+                    "{hz}"
+                );
+            }
+        }
+        // Taken away for longer than two windows: the timer may have
+        // gone round unseen.
+        let mut m = Machine::new(3_000_000_000, 300, false, 0);
+        m.away = Some((20_000_000, 4_700_000_000));
+        assert_eq!(measure(&mut m, false, u32::MAX), None);
+        let mut m = Machine::new(3_000_000_000, 300, true, 0);
+        m.away = Some((20_000_000, 150_000_000));
+        assert_eq!(measure(&mut m, true, u32::MAX), None);
+    }
+}

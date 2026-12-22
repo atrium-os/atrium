@@ -719,7 +719,35 @@ firmware does not list, no per-core measurement of anything a product would
 quote. The IOMMU is still off (H5), so the hole of §9 between boot and H5
 stays as it is.
 
-**Questions for the review.** (1) Is the note of H4-7 acceptable as a
+**The review of this note (2026-12-22, no High): what it adds.**
+
+- *H4-7 is a test image's only.* The note for another core is compiled
+  out of an ordinary image, as the test traps are, and the image script
+  refuses an ordinary image that has it. The scheduler replaces it. The
+  lockstep run claims nothing about it.
+- *C-H4-1 (Medium): a serve can stop the thread it interrupted.* Serving
+  may answer a record that stops this core's thread: the core then runs
+  nothing and has the kernel's own table loaded. So after the guard is
+  dropped, on every way out of the kernel and not only after calls, the
+  core looks at what it runs; if nothing, it goes to idle and never
+  returns to the program. Planted fault: return after a stop. Image test:
+  core 1 suspends the thread that spins on core 2, and core 2 idles.
+- *A processor left out, or late, is sent INIT* and stays unstarted for
+  good, so that the boot core's `serve_for_unstarted` answers for it. INIT
+  leaves it waiting for a start-up with nothing running; `hlt` could be
+  woken. A core that fails its checks does so before it loads its own
+  segment, task and interrupt tables.
+- *The bounds of H4-2 and H4-8 are 1 second on a machine and 10 seconds
+  under a hypervisor* (CPUID leaf 1, ECX bit 31), where a processor can be
+  taken away for longer than that by the host; the boot says which.
+- *C-H4-2 (Low): the PM timer only by port.* The FADT's extended address
+  for it may name memory; only I/O space is taken in this step, anything
+  else is "no such timer". The FADT is read through the same reader as the
+  other tables, after the table of configuration space, with the registers
+  named before it closed to it.
+- Text from a lock holder cut by a stopping core's lines is accepted.
+
+**Questions that were asked of the review.** (1) Is the note of H4-7 acceptable as a
 stand-in, or should this step stop at "all cores idle and serve" and leave
 running code on another core to the scheduler's step? (2) The start page is
 executable and mapped at its own address in a table of its own, never in
@@ -1968,6 +1996,35 @@ first, the longest lock hold of a call of 32 steps, and the page attribute
 table looked at on each core. The loader's stack is 512 KiB since the
 review (C-H3e-5); the boot's frames take 123 KiB of the 256 KiB the check
 allows, and the check fails at the limit as before.
+
+### 10o. As built (H4, part 1: the lock and the clock arithmetic, on the host, 2026-12-22)
+
+Three pieces of §5c that decide and touch no hardware. Nothing in the
+image uses them yet.
+
+- **`hal::lock::Ticket<C: Counter>`** (H4-2): two counters, the next number
+  and the one served; `take(wait)` takes a number and looks until it is
+  served, asking `wait` each time whether to go on, and gives `Stuck
+  { waited, serving }` when told no; `give(Held)` serves the next and
+  refuses a lock that is not the one served. `Counter` is implemented for
+  `AtomicU32`. Tested with 8 threads of 5,000 turns each on a counter
+  written in two steps: none lost, the lock had in the order of the
+  numbers, also where the numbers go round.
+- **`acpi::PowerTimer::read`** (H4-6, C-H4-2): the timer's port and width
+  from the fixed description table. The long form wins where it says
+  anything; a timer anywhere but in port space is none, and the short form
+  is not fallen back on; none where the firmware says the machine has no
+  such hardware. Offsets checked against ACPICA's `actbl.h` in FreeBSD.
+- **`hal::time`** (H4-6): `counted` (24 or 32 bits, going round), `rate`,
+  `agree` (one part in a thousand), and `measure` over a trait of the two
+  clocks: from an edge of the timer, 50 ms, twice, the mean if they agree.
+  Each wait is bounded by a number of looks; a timer that stands, a window
+  twice as long as asked (the timer may have gone round unseen) or two
+  measurements that differ give no rate.
+
+16 planted faults: 15 found, one after a test was added (a small address
+in memory space taken as a port); two of them by a test that never ended
+and was killed, which is the way a lock that is never given back shows.
 
 ## 11. How it is checked
 
