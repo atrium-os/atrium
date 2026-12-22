@@ -1159,8 +1159,11 @@ whole after the region is built.
     accumulator, quirk Q-32), made by `Core::devices` for the boot and by
     `Devices::as_the_firmware_maps` for the loader.
   - *One unit's order of writes* is `hal/src/iommu.rs`, over a trait, under
-    host test: `off` (a unit the firmware left on gets its whole control
-    register cleared and must read nought), `start` (the 65 536 entries
+    host test: `off` (a unit the firmware left with anything set in its
+    control register gets the whole register cleared, must read nought,
+    and is then waited for, `OFF_LOOKS` looks at most, until its status
+    says that no command is read and no log written; no other register
+    of it is written before that: the review of b485f96), `start` (the 65 536 entries
     blocked, the answer word, then table base, command buffer, head, tail,
     exclusion base nought, control, read back equal), `command`, `wait`.
     `x86_64::Machine` goes through the same functions.
@@ -1188,11 +1191,20 @@ whole after the region is built.
     script refuses those words in any other kind. A machine that has a unit
     gets it started whatever the image waives.
   - *The loader* (H5-2) reads the MCFG and the IVRS where the firmware has
-    them and, if it finds both, takes bus mastering from every function
-    (`pci::quiet`, the IOMMUs' own left alone) as its last act before it
-    reads the final memory map, says "bus mastering taken from C of F
-    functions", stops if one kept it, and does the walk again right after
-    the firmware is left. With no IVRS it does nothing: no kernel then looks.
+    them and takes bus mastering from every function (`pci::quiet`, the
+    IOMMUs' own left alone) as its last act before it reads the final
+    memory map, says "bus mastering taken from C of F functions", stops
+    if one kept it, and does the walk again right after the firmware is
+    left, saying "after the firmware, bus mastering taken from C more of
+    F functions" on the serial port (the firmware's console is gone by
+    then). It does so with or without an IVRS (the review of b485f96):
+    an image for a machine with no IOMMU starts from the state the real
+    one starts from.
+  - *The units' memory is out of the kernel proper's reach*: it leaves
+    free memory before the kernel's `Ram` is made from what is free, and
+    a host test holds that a load or a store of a unit's table, command
+    page or answer word through the kernel's memory is refused. The boot
+    says where each unit's registers and table are.
   - *Not in this step*: the units are not yet handed to the machine that
     runs after the boot (every entry blocks and nothing is asked of a unit
     until a device is given out, H5-7); the event log is not switched on

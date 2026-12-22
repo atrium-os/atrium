@@ -19,7 +19,7 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin columen-smoke 118
+gate_begin columen-smoke 121
 
 OVMF_DIR="${OVMF_DIR:-/usr/share/OVMF}"
 QEMU="${COLUMEN_QEMU:-qemu-system-x86_64}"
@@ -115,6 +115,8 @@ check "configuration space was mapped for the kernel alone" 1 \
     "$(has '^columen: registers of 0 iommus and 1 config spaces mapped for the kernel alone, [0-9]* pages, uncached')"
 check "this machine has no IOMMU, and the smoke build says what that means" 1 \
     "$(has '^columen: NO IOMMU: a device that may start transfers writes where it likes$')"
+check "without an IOMMU the loader took bus mastering all the same, before and after the firmware" 2 \
+    "$(has '^columen-boot: \(after the firmware, \)\?bus mastering taken from [0-9][0-9]* \(more \)\?of [1-9][0-9]* functions$')"
 check "the boot reached its end" 1 "$(has '^columen: boot ok')"
 # The machine has a random number device, so the firmware has bytes
 # to give and the kernel's key is made of both sources.
@@ -268,6 +270,10 @@ EXTRA="-device amd-iommu" boot "$LOADER" "$LOG.iommu"
 check "with an IOMMU: the run ended through the exit port, booted" 33 "$code"
 check "the loader took bus mastering from the functions it found" 1 \
     "$(has '^columen-boot: bus mastering taken from [0-9][0-9]* of [1-9][0-9]* functions$')"
+check "it walked again after the firmware was left, and found nothing switched back on" 1 \
+    "$(has '^columen-boot: after the firmware, bus mastering taken from 0 more of [1-9][0-9]* functions$')"
+check "the kernel said where the unit is" 1 \
+    "$(has "^columen: an iommu's registers are at 0x[0-9a-f]*, its table at 0x[0-9a-f]*$")"
 check "the kernel switched the IOMMU on with every device blocked, and it answered" 1 \
     "$(has '^columen: 1 iommus on, every device blocked; [0-9]* were on and went off first; answered at look [0-9]*$')"
 check "every function is behind it, none may start transfers, each is in a group" 1 \

@@ -43,6 +43,10 @@ pub enum Refused {
     /// It stayed on when it was switched off: what its control
     /// register read then.
     StaysOn(u64),
+    /// It went on reading commands or writing a log after it was
+    /// switched off, for all the looks it has: what its status
+    /// register read last.
+    StillRuns(u64),
     /// Its table or its command buffer is not whole pages of memory
     /// it can name.
     Memory,
@@ -58,6 +62,10 @@ pub enum Refused {
 /// command buffer is given up as stuck.
 pub const COMMAND_SPINS: u32 = 1 << 20;
 
+/// How often a unit's status is looked at for it to have stopped
+/// what the firmware had it doing.
+pub const OFF_LOOKS: u32 = 1 << 20;
+
 fn read(io: &impl Io, unit: u64, offset: u64) -> Result<u64, Refused> {
     io.register(unit, offset).ok_or(Refused::Register(offset))
 }
@@ -70,26 +78,39 @@ fn write(io: &mut impl Io, unit: u64, offset: u64, word: u64) -> Result<(), Refu
 
 /// Switch off a unit the firmware left on, before anything of it is
 /// changed: its table's address must not change under it while it
-/// translates. Whether it was on.
+/// translates, nor its command buffer's while it reads a command.
+/// Whether it was on. It has stopped when its control register reads
+/// nought and its status says that no command is read and no log
+/// written; only then is any other register of it written.
 ///
 /// From here until [`start`] the unit holds no device back. What
 /// holds them is that none may start a transfer: the caller has
 /// looked at every function first.
 ///
 /// # Errors
-/// [`Refused::Register`]; [`Refused::StaysOn`].
+/// [`Refused::Register`]; [`Refused::StaysOn`]; [`Refused::StillRuns`].
 pub fn off(io: &mut impl Io, registers: u64) -> Result<bool, Refused> {
     let control = read(io, registers, amdvi::register::CONTROL)?;
-    if control & amdvi::control::ON == 0 {
-        return Ok(false);
+    if control != 0 {
+        // Everything it does goes off with it: its logs and
+        // interrupts were the firmware's and point into memory that
+        // is no longer the firmware's.
+        write(io, registers, amdvi::register::CONTROL, 0)?;
+        match read(io, registers, amdvi::register::CONTROL)? {
+            0 => {}
+            still => return Err(Refused::StaysOn(still)),
+        }
     }
-    // Everything it does goes off with it: its logs and interrupts
-    // were the firmware's and point into memory that is no longer
-    // the firmware's.
-    write(io, registers, amdvi::register::CONTROL, 0)?;
-    match read(io, registers, amdvi::register::CONTROL)? {
-        0 => Ok(true),
-        still => Err(Refused::StaysOn(still)),
+    let mut looks = 0u32;
+    loop {
+        let status = read(io, registers, amdvi::register::STATUS)?;
+        if status & amdvi::status::RUNS == 0 {
+            return Ok(control & amdvi::control::ON != 0);
+        }
+        looks = looks.saturating_add(1);
+        if looks >= OFF_LOOKS {
+            return Err(Refused::StillRuns(status));
+        }
     }
 }
 
@@ -223,6 +244,9 @@ mod tests {
         pending: std::cell::Cell<Option<(u64, u64)>>,
         /// How often a register was read.
         reads: std::cell::Cell<u32>,
+        /// How many looks at the status pass before the unit has
+        /// stopped what it was doing when it was switched off.
+        winds_down: std::cell::Cell<u32>,
     }
 
     impl Io for Fake {
@@ -247,6 +271,9 @@ mod tests {
                 let word = *self.registers.get(&offset).unwrap_or(&0);
                 if offset == amdvi::register::CONTROL {
                     word | self.sticky
+                } else if offset == amdvi::register::STATUS && self.winds_down.get() > 0 {
+                    self.winds_down.set(self.winds_down.get() - 1);
+                    word | amdvi::status::COMMANDS_RUN | amdvi::status::EVENTS_RUN
                 } else {
                     word
                 }
@@ -314,6 +341,54 @@ mod tests {
             off(&mut io, UNIT.registers + 0x1000),
             Err(Refused::Register(amdvi::register::CONTROL))
         );
+    }
+
+    /// A unit switched off may still be reading a command or
+    /// writing a log: it is waited for, for the looks it has, and no
+    /// other register is written before it has stopped.
+    #[test]
+    fn a_unit_switched_off_is_waited_for_until_it_has_stopped() {
+        let mut io = Fake::default();
+        io.registers.insert(amdvi::register::CONTROL, 0x1005);
+        io.winds_down.set(1000);
+        assert_eq!(off(&mut io, UNIT.registers), Ok(true));
+        assert_eq!(io.winds_down.get(), 0);
+        assert_eq!(io.wrote, [('r', amdvi::register::CONTROL, 0)]);
+        // One that was reading commands without translating goes off
+        // the same way, and was not on.
+        let mut io = Fake::default();
+        io.registers.insert(amdvi::register::CONTROL, 0x1000);
+        io.winds_down.set(3);
+        assert_eq!(off(&mut io, UNIT.registers), Ok(false));
+        assert_eq!(io.wrote, [('r', amdvi::register::CONTROL, 0)]);
+        assert_eq!(io.winds_down.get(), 0);
+        // One that never stops is given up after its looks, with what
+        // it said last.
+        let mut io = Fake::default();
+        io.registers.insert(amdvi::register::CONTROL, 1);
+        io.winds_down.set(u32::MAX);
+        io.reads.set(0);
+        assert_eq!(
+            off(&mut io, UNIT.registers),
+            Err(Refused::StillRuns(
+                amdvi::status::COMMANDS_RUN | amdvi::status::EVENTS_RUN
+            ))
+        );
+        assert_eq!(io.reads.get(), OFF_LOOKS + 2);
+        // Each of the four marks alone holds it back.
+        for bit in [3, 4, 7, 8] {
+            let mut io = Fake::default();
+            io.registers.insert(amdvi::register::STATUS, 1 << bit);
+            assert_eq!(
+                off(&mut io, UNIT.registers),
+                Err(Refused::StillRuns(1 << bit)),
+                "{bit}"
+            );
+        }
+        // The marks of an interrupt or an overflow do not.
+        let mut io = Fake::default();
+        io.registers.insert(amdvi::register::STATUS, 0b111);
+        assert_eq!(off(&mut io, UNIT.registers), Ok(false));
     }
 
     /// Every entry of the table is written, blocked, before the

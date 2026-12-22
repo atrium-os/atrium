@@ -41,6 +41,21 @@ pub mod register {
     pub const STATUS: u64 = 0x2020;
 }
 
+/// Status register bits.
+pub mod status {
+    /// The event log is being written.
+    pub const EVENTS_RUN: u64 = 1 << 3;
+    /// Commands are being read.
+    pub const COMMANDS_RUN: u64 = 1 << 4;
+    /// The log of page requests is being written.
+    pub const REQUESTS_RUN: u64 = 1 << 7;
+    /// The log of guests' interrupts is being written.
+    pub const GUEST_LOG_RUN: u64 = 1 << 8;
+    /// Everything a unit can still be doing after its control
+    /// register reads nought.
+    pub const RUNS: u64 = EVENTS_RUN | COMMANDS_RUN | REQUESTS_RUN | GUEST_LOG_RUN;
+}
+
 /// Control register bits.
 pub mod control {
     /// The IOMMU is on.

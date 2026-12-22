@@ -962,6 +962,13 @@ pub fn boot<P: Platform>(
                         started.functions,
                         started.groups
                     );
+                    for unit in started.units() {
+                        say!(
+                            "columen: an iommu's registers are at {:#x}, its table at {:#x}",
+                            unit.registers,
+                            unit.table
+                        );
+                    }
                     Some(started)
                 }
                 Err(why) => {
