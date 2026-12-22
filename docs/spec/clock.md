@@ -21,7 +21,7 @@ those) and not the bar's clock (Forum shows the time).
 | Data at rest | Alarms, timers' names and the chosen cities in the app's own data (`$HOME/clock.toml`, one file, atomic replace as in Notes), in the persona's key group. Each persona's Clock is its own instance with its own alarms. |
 | Untrusted input | None from outside. Its own file is read with bounds (§6) since a crash or full disk can leave anything; a file that fails is kept aside as `clock.toml.bad` and the app starts empty, saying so. |
 | Time zones | `chrono-tz` (MIT/Apache-2.0, IANA 2025b embedded, already used by Calendar): no `/usr/share/zoneinfo` in the jail, the same answers as Calendar. Alarms are in wall time of the device's zone (or a zone chosen per alarm, later), recomputed when the zone or the clock changes. |
-| Look | `atrium-chrome`: `AppMark` (Phosphor `ALARM`), `HeaderBar` with capsule tabs Alarms · Timers · Stopwatch · World, one `accent_fill` action per tab (New alarm, Start, Start, Add city), `StatusBar` ("Next alarm Tue 06:30, in 9 h 12 min"), `CommandPalette`. |
+| Look | `atrium-chrome`: `AppMark` (Phosphor "alarm", added to Pergola's verified icons in K2 with "timer" and "stopwatch"; `GLOBE` exists), `HeaderBar` with capsule tabs Alarms · Timers · Stopwatch · World, one `accent_fill` action per tab (New alarm, Start, Start, Add city), `StatusBar` ("Next alarm Tue 06:30, in 9 h 12 min"), `CommandPalette`. |
 | CLI parity | §7. |
 
 ## 3. Running when the window is closed
