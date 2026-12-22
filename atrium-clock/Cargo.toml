@@ -1,0 +1,23 @@
+[package]
+name = "atrium-clock"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Clock (docs/spec/clock.md): alarms, timers, a stopwatch and world clocks. No network."
+
+[lib]
+name = "atrium_clock"
+path = "src/lib.rs"
+
+[dependencies]
+chrono = { version = "0.4.45", default-features = false, features = ["std", "clock", "serde"] }
+chrono-tz = "0.10.4"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+panic = "abort"
