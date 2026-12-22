@@ -52,6 +52,10 @@ BOOT_ONLY = {
     # The groups of every function there is, found once while the kernel
     # boots, on the boot core.
     r"^columen_hal::pci::groups::<": 8192,
+    # Its one caller, which keeps what the running machine needs of
+    # them: a compiler may put the list in this frame instead (one
+    # did), and it is on the boot core's stack once, like the list.
+    r"^columen_kernel::iommu::keep::<": 8192,
 }
 LOADER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "columen", "image", "boot-x86_64", "src", "main.rs")
 
