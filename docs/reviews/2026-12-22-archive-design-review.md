@@ -316,3 +316,20 @@ crafted" primitive, which is exactly the path that should stay with
 the system's own handlers. The console Archive loses has no use: §7
 chose workspace bsdtar as the CLI and Archive has no command. Say that
 in §7, so H5's "no console" is visibly a non-cost here.
+
+## A4-M1 recheck (`273eff0aa`)
+
+Fixed. The double click reads the press inside dispatch. Enter is
+handled before dispatch, so it takes the raw event's press through
+`activation_of`, which is now public. The function is unchanged, and
+the token is already in the event it is given, so this widens nothing.
+The press is carried as `Option` all the way through, there is no
+default token, and a `None` opens nothing. The headless test sends a
+real double click through `handle_event_activated`, and it found the A2
+row-hit bug as well, which shows the test exercises the real dispatch
+path. Suites pass (atrium-archive 6+7+1+3+8). Archive has nothing open
+but its VM run.
+
+The row-hit lesson (a hit `Rect` drawn *before* the row's texts loses
+clicks to them) should be checked across the other apps' list views.
+I'll look at the earlier everyday apps when they are next re-run in the VM.
