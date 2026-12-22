@@ -3,7 +3,8 @@
 > **Status.** Accepted 2026-12-22: Shankar chose the shared store with
 > the picker and completion (§9 Q1(a), Q2(a)), CardDAV later and Mail's
 > history kept as Mail's (Q3(a), Q4(a)). Completion is drawn in a
-> `contact-field` slot per the design review (§10). C0 next.
+> `contact-field` slot per the design review (§10). C0 built (§11),
+> not yet run in a VM; C1 next.
 > Item 10 of the everyday-apps list (image-viewer.md §8). Closes Mail's
 > open D8 for contacts (mail.md §14.2, §17 D8); Calendar's CalDAV stays
 > its own (calendar.md §6).
@@ -89,9 +90,9 @@ worker per account, no network for the window or Album.
 
 ## 7. Pieces
 
-- `album/` the store service (`albumd`, own uid, SQLite in the persona
-  directory, as Fasti), wire crate `album-proto` (Aqueduct, versioned,
-  bounded frames).
+- `album/` the store service (`albumd`, own uid, redb in the persona
+  directory, as Fasti) and its wire module (Aqueduct, versioned, bounded
+  frames); see §11.
 - `atrium-contacts-decode/` the vCard decoder (system worker
   `contacts`). A vCard crate is chosen at C0 after a licence and
   maintenance check, or the parser is written here.
@@ -161,3 +162,51 @@ These changes replace what §2 and §4 say where the two differ.
   found by index, not by comparing every card with every card.
 - **L4.** CardDAV deletes keep tombstones until the server confirms them.
 
+## 11. C0 as built (2026-12-22)
+
+- **Store** (`album/src/store.rs`): redb 2, not SQLite (pure Rust, no C
+  build, MIT/Apache, as Mail's store). One file `contacts.redb` in
+  `<persona's app data>/.album/<Contacts publisher>/`, made by portcullisd
+  as root 0700, then the leaf owned by `_album` 0700: the persona's key
+  group, never `/var/db`. One writer (`flock` on `writer.lock`). Tables:
+  cards by random 128-bit id (JSON), the list order (sort key + id), a
+  multimap of words (`w:` word starts, `e:` emails, `p:` last 9 phone
+  digits, `g:` groups) and Recently deleted (30 days). Indexes change in
+  the card's transaction. A put carries the revision it was read at;
+  another edit meanwhile gets `Stale`. At most 1,000,000 cards, 500 rows
+  a page, a search scans at most 10,000 cards for its first word.
+  Duplicates for import (review L3) by `same_person`: shared email or
+  number, through the index.
+- **Card** (`album/src/card.rs`): §3's fields with bounds (64 KiB a card,
+  1 KiB a field, 16 KiB the note, 32 values a list); one-line fields hold
+  no controls or line separators, so a card can't break a line of the
+  command's output or of a vCard; unknown properties are kept as tokens
+  whose names are letters, digits and `-`, never BEGIN/END/VERSION
+  (review L1).
+- **Wire** (`album/src/wire.rs`): one request and reply per connection,
+  Aqueduct envelope class `CLASS_CONTACTS` (23), JSON, request at most
+  256 KiB and reply 1 MiB, length checked before anything is allocated,
+  2 s for each whole frame. Count, List, Get, Prefix, Find, Put, Delete,
+  Deleted, Restore, Groups, SamePerson.
+- **albumd** (`album/src/bin/albumd.rs`): launched by portcullisd
+  (`portcullisd/src/album.rs`, template `album/album-service.toml`) on
+  Contacts' launch, one jail per person and persona (review CT-M2), as
+  `_album` (65062), sysfil profile `album-store` (learning until a VM
+  run). Only that persona's store directory and its endpoint directory are
+  mounted. It answers only the uid the launch registry gives for
+  `org.atrium.contacts` of that person, persona and publisher, read on each
+  connection; any other peer is dropped without an answer. The publisher
+  must match `/etc/atrium/contacts-publisher`. Stopped at logout and when
+  the persona is removed.
+- **`contacts`** (`atrium-contacts/src/cli.rs`): count, list, find, show,
+  add, edit, delete, deleted, restore, groups, with field flags; ids are
+  shown as 8 hex digits and any 4 or more name a card. It runs in
+  Contacts' own console, as Contacts' uid, on the same socket
+  (`/atrium/sockets/contacts/contacts.sock`). Text from cards reaches a
+  terminal through `atrium_chrome::visible` (moved there from Notes).
+- **Not yet**: the bundle script (with the window, C2: it must make
+  `_album`, write the publisher pin and install albumd under
+  `/usr/local/libexec/atrium/album`); until then the command has no
+  installed Contacts to run in. Tests: 13 store and wire, 2 card, 3
+  command, on the host; album and atrium-contacts type-check for FreeBSD;
+  portcullisd checks for FreeBSD (its tests don't build on Linux).

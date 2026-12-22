@@ -34,6 +34,7 @@ ro_paths = [
     # process).
     "/usr/local/lib",
     "/usr/local/libexec/atrium/fasti",
+    "/usr/local/libexec/atrium/album",
     "/usr/local/share/atrium",
     "/usr/local/etc/fonts",
     "/usr/local/share/fonts",
@@ -193,6 +194,15 @@ rw_patterns = [
     "/root/.atrium/apps/.fasti/*",
     "/root/.atrium/persona-apps/*/.fasti/*",
     "/var/run/atrium/fasti/*",
+    # Album (contacts.md §2) likewise: one persona's contacts store and the
+    # directory for its supervisor-bound Contacts socket (peer uid checked).
+    "/usr/home/*/.atrium/apps/.album/*",
+    "/usr/home/*/.atrium/persona-apps/*/.album/*",
+    "/home/*/.atrium/apps/.album/*",
+    "/home/*/.atrium/persona-apps/*/.album/*",
+    "/root/.atrium/apps/.album/*",
+    "/root/.atrium/persona-apps/*/.album/*",
+    "/var/run/atrium/album/*",
 
 
     # A folder of a USB stick granted into an app's jail: dispensatord's
@@ -704,6 +714,7 @@ min_user_uid        = 1000
 max_user_uid        = 65000
 allowed_system_uids = [
     65055,   # _fasti: Calendar store service
+    65062,   # _album: Contacts store service, one jail per persona (contacts.md §2)
     65057,   # _fenestra: fenestrad's unprivileged side, in its own jail
              # ([fenestra_daemon])
     65058,   # _fabrica: disposable air-gapped build jails ([build_jails];
@@ -780,6 +791,7 @@ allowed_system_uids = [
 [gid]
 allowed_system_gids = [
     65055,   # _fasti
+    65062,   # _album
     65056,   # _imagedec
     65061,   # _archivedec
     65057,   # _fenestra
@@ -1020,6 +1032,7 @@ class_rw_subtrees = [
 ]
 class_ro_subtrees = [
     "/var/run/atrium/fasti",
+    "/var/run/atrium/album",
     "/var/run/atrium/ide/{owner}",
     "/atrium/sockets/ssh-agent",
     "/var/lib/atrium/apps",
@@ -1138,6 +1151,13 @@ families = ["unix"]
 
 # Fasti validates its inherited listener with getsockopt(SO_ACCEPTCONN).
 [sysfil.profiles.calendar-store]
+include = ["base"]
+sockopts = ["0xffff:2"]
+
+# Album (contacts.md §2) as Fasti: unix sockets, checks its inherited
+# listener (SO_ACCEPTCONN). Learning until a VM run; then into
+# [sysfil_class_modes] like calendar-store.
+[sysfil.profiles.album-store]
 include = ["base"]
 sockopts = ["0xffff:2"]
 

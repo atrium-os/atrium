@@ -562,6 +562,15 @@ fn launch_inner(
         Some(crate::calendar::reserve_window(publisher.as_ref(), persona)
             .map_err(|e| LaunchError::Failed("signature", e.to_string()))?)
     } else { None };
+    // Contacts reaches its persona's Album (contacts.md §2) only when it is
+    // the Contacts the system installed the Album grant for.
+    let album_signer = if app_id == crate::album::APP {
+        if manifest.app.id != app_id {
+            return Err(LaunchError::Failed("signature", "Contacts bundle ID mismatch".into()));
+        }
+        Some(crate::album::signer(publisher.as_ref())
+            .map_err(|e| LaunchError::Failed("signature", e.to_string()))?)
+    } else { None };
     let refresh_groups = files_bundle.is_some();
     if let Some(pinned) = files_bundle {
         // A changed manifest or publisher must go through a new launch
@@ -864,6 +873,14 @@ fn launch_inner(
         jc.add_mount(&dir, &mountpoint, "nullfs", &["ro", "nosuid", "noexec"]);
         // Presentation only. Fasti authorizes commands from kernel credentials.
         app_run.args = vec!["--persona".into(), persona.unwrap_or("personal").into()];
+    }
+    if let Some(signer) = &album_signer {
+        let mountpoint = crate::album::socket_mountpoint(&jail_path)
+            .map_err(|e| { full_teardown(&jail_path, None); LaunchError::Failed("mount", e.to_string()) })?;
+        let dir = crate::album::endpoint(user, persona, signer, app_uid)
+            .map_err(|e| { full_teardown(&jail_path, None); LaunchError::Failed("album", e.to_string()) })?;
+        // Read-only: the socket is the way in; Album checks the peer's uid.
+        jc.add_mount(&dir, &mountpoint, "nullfs", &["ro", "nosuid", "noexec"]);
     }
     /* An app with a settings pane (curia.md §15.1): the folder its pane
      * works on is not in its overlay but in the persona's key group, at the

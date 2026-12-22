@@ -56,6 +56,7 @@ use portcullis_policy::{decide, hash_manifest, now_iso8601, Grant, Policy, SYSTE
 mod background_run;
 mod listen_run;
 mod local_port;
+mod album;
 mod calendar;
 mod crypta;
 mod console;
@@ -3640,6 +3641,7 @@ fn handle_persona_change(uid: u32, req: Request, shared: &Mutex<Tenants>, verify
     publish_colours(&owner, &tp.policy);
     if removing {
         calendar::stop(&owner, Some(&name));
+        album::stop(&owner, Some(&name));
         // Its Stoa sessions end, unsaved: their folder goes with the group.
         console::stoad_drop(&owner, Some(&name), true);
         let gone = portcullis_overlay::remove_persona_places(&owner, &name);
@@ -4993,6 +4995,7 @@ fn session_ended(user: &str) -> Response {
     let uids = launch::user_uids(user);
     launch::end_processes(&uids);
     calendar::stop(user, None);
+    album::stop(user, None);
     if let Ok(list) = workspace::list(user) {
         for (r, running) in list {
             if running {
@@ -5028,6 +5031,7 @@ fn persona_ended(user: &str, persona: &str) -> Response {
     background_run::stop_persona(user, persona);
     console::stoad_drop(user, Some(persona), false);
     calendar::stop(user, Some(persona));
+    album::stop(user, Some(persona));
     let uids: Vec<u32> = load_registry()
         .persona_uids(user, persona)
         .into_iter()

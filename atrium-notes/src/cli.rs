@@ -36,23 +36,7 @@ impl Done {
     }
 }
 
-/// `s` with every control character but newline and tab shown as `^X` or
-/// `\u{…}`, and bidi controls shown too.
-pub fn visible(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '\n' | '\t' => out.push(c),
-            c if (c as u32) < 0x20 => {
-                out.push('^');
-                out.push(char::from(b'@' + c as u8));
-            }
-            c if c.is_control() || atrium_chrome::is_bidi_control(c) => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out
-}
+pub use atrium_chrome::visible;
 
 /// The one note, live or deleted, whose id starts with `p`.
 fn find(store: &Store, p: &str) -> Result<Id, String> {
