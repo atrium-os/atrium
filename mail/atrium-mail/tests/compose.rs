@@ -706,3 +706,50 @@ fn recipients_typed_in_contacts_show_as_chips_that_come_off() {
     assert!(list.iter().all(|c| c.value != "not an address"));
     assert!(limen::contacts::ToChild::decode(&limen::contacts::ToChild::Candidates { list }.encode()).is_some(), "limend takes it");
 }
+
+#[test]
+fn tab_walks_into_and_out_of_the_fields_typed_in_contacts() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Rc::new(Engine::new(Store::open(dir.path()).unwrap(), Parser { program: "/nonexistent".into() }));
+    let account = engine.store.add_account("priya@example.org").unwrap();
+    engine.store.set_identities(account, &[Identity { name: "Priya Raman".into(), addr: "priya@example.org".into(), signature: String::new() }]).unwrap();
+    let dirty = Arc::new(AtomicBool::new(true));
+    let view = MailView::new(engine.clone(), dirty.clone(), (1280.0, 800.0), move || NOW);
+    let mail = view.mail.clone();
+    let mut main = App::new_with_flag(view, dirty);
+    main.tick();
+    assert!(mail.key(&typed("c"), None));
+    let (c, _) = mail.take_composes().remove(0);
+    let dirty = Arc::new(AtomicBool::new(true));
+    let k = Composer::new(engine.clone(), c, None, dirty.clone(), move || NOW);
+    let mut app = App::new_with_flag(ComposeView::new(k.clone(), (760.0, 640.0)), dirty);
+    k.set_in_contacts(0, true);
+    k.set_in_contacts(1, true);
+    app.tick();
+    let (to, cc) = (atrium_mail::compose::field_slot(0), atrium_mail::compose::field_slot(1));
+    let (to_r, cc_r) = (app.slot_rect(to).expect("To's slot"), app.slot_rect(cc).expect("Cc's slot"));
+    let tab = |app: &mut App<ComposeView>, shift: bool| {
+        app.handle_event(Event::Key { kind: KeyEventKind::Down, key: Key::Tab, modifiers: Modifiers { shift, ..Default::default() }, chars: String::new() });
+        app.tick();
+    };
+    // Tab until a slot takes it: bounded.
+    let tab_to_slot = |app: &mut App<ComposeView>, shift: bool| (0..12).find_map(|_| { tab(app, shift); app.take_slot_entered() });
+    assert_eq!(tab_to_slot(&mut app, false), Some((to, true)), "Tab reaches To");
+    // Contacts' field says Tab left it: on, never past Cc.
+    assert!(app.focus_from(to_r, false));
+    let into_cc = app.take_slot_entered().or_else(|| tab_to_slot(&mut app, false));
+    assert_eq!(into_cc, Some((cc, true)), "then Cc");
+    assert!(app.focus_from(cc_r, false));
+    assert_eq!(app.take_slot_entered(), None);
+    let y = |app: &App<ComposeView>| app.focused().and_then(|f| app.tree().get(f)).map(|n| n.rect().y()).unwrap();
+    // On past Cc's row (its Contacts button), to Subject below.
+    while y(&app) < cc_r.y() + cc_r.h() {
+        tab(&mut app, false);
+        assert_eq!(app.take_slot_entered(), None);
+    }
+    // And Shift+Tab back the same way.
+    assert_eq!(tab_to_slot(&mut app, true), Some((cc, false)), "Shift+Tab back into Cc");
+    assert!(app.focus_from(cc_r, true));
+    let into_to = app.take_slot_entered().or_else(|| tab_to_slot(&mut app, true));
+    assert_eq!(into_to, Some((to, false)), "then To");
+}

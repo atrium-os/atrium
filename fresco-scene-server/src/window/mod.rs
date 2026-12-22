@@ -1300,6 +1300,13 @@ impl Compositor {
     /// parent never: the sheet holds them). Refused for another client's
     /// window, one without the keys, or one with no child shown.
     pub fn focus_embed(&mut self, parent: WindowId, by: ClientId) -> bool {
+        self.focus_embed_at(parent, by, None)
+    }
+
+    /// `OP_WINDOW_FOCUS_EMBED_AT`: as [`Self::focus_embed`], for the
+    /// topmost child whose slot holds `at` (parent window pixels), or any
+    /// slot with `None`.
+    pub fn focus_embed_at(&mut self, parent: WindowId, by: ClientId, at: Option<[f32; 2]>) -> bool {
         let Some(w) = self.windows.get(&parent) else { return false };
         if w.owner != by || (w.slot.is_some() && !self.is_sheet(parent)) || self.base_keyboard_window() != parent || self.key_popup().is_some() || self.lock.is_some() {
             return false;
@@ -1307,7 +1314,10 @@ impl Compositor {
         let child = self
             .windows
             .iter()
-            .filter(|(_, c)| !c.hidden && c.slot.is_some_and(|s| s.parent == parent))
+            .filter(|(_, c)| !c.hidden && c.slot.is_some_and(|s| s.parent == parent && at.is_none_or(|[x, y]| {
+                let [sx, sy, sw, sh] = s.rect;
+                x >= sx && y >= sy && x < sx + sw && y < sy + sh
+            })))
             .max_by_key(|(&id, c)| (c.slot.map_or(0, |s| s.z), id))
             .map(|(&id, _)| id);
         match child {
@@ -2935,7 +2945,11 @@ mod notification_tests {
         c.press_focus(p);
         assert!(!c.focus_embed(p, 3), "not the caller's window");
         assert!(!c.focus_embed(e, 2), "a child has no slot of its own");
+        assert!(!c.focus_embed_at(p, 1, Some([10.0, 10.0])), "no slot under that point");
         assert!(c.focus_embed(p, 1), "F6: the chrome gives the page the keys");
+        assert_eq!(c.keyboard_window(), e as u32);
+        assert!(c.focus_parent(e, 2));
+        assert!(c.focus_embed_at(p, 1, Some([10.0, 50.0])), "Tab into the slot under a point");
         assert_eq!(c.keyboard_window(), e as u32);
         c.set_focus_no_raise(Some(other));
         assert!(!c.focus_embed(p, 1), "a window without the keys can't hand them on");

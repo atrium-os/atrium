@@ -495,3 +495,11 @@ and sends its people once, when the slot is attached; a refused or lost slot
 means Mail's own fields from then on in that window (limend already caps a
 parent at 16 embeds). C3e-L2: above. The chip conditions hold: candidates go
 one way, once; the slot sends nothing but committed values and focus.
+
+**Recheck 92cef9e4e taken in.** R-L1: Tab also goes *into* a field slot: Mail marks
+each field slot focusable, so it is a Pergola focus stop; landing on it, Mail gives
+Contacts' field the keys (frescod `OP_WINDOW_FOCUS_EMBED_AT`) and sends limend's
+`FocusIn` (limen.md §6). From, To, Cc, Subject and back walk in order (test
+`tab_walks_into_and_out_of_the_fields_typed_in_contacts`). R-L2: `focus_from` takes the
+nearest focusable in reading order (smallest y, then x) and wraps, not the first in
+tree order. contacts-ui has one widget, so `FocusIn` needs nothing more there.

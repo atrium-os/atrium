@@ -687,7 +687,13 @@ instance is gone (system roles). The parent gets `Detached`.
   the keys (`Compositor::embed_focus`): a primary press in a slot child gives it the keys, a
   press on the parent itself takes them back, and they follow the parent's focus away and
   back. The child gets `WindowFocusChanged` for it; the parent's own focus does not change. Tab at the end of the child's focus order and Shift-Tab at the start send
-  `FocusOut { forward }` to limend, which tells the parent to focus its next widget. The
+  `FocusOut { forward }` to limend, which tells the parent to focus its next widget.
+  The other way (built 2026-12-22): a slot node the parent marks focusable is a Pergola
+  focus stop (`App::take_slot_entered`); Tab reaching it gives the child the keys with
+  frescod's `OP_WINDOW_FOCUS_EMBED_AT` (the slot under a point; only while the parent has
+  the keys) and sends limend's `FOCUS_IN { embed, forward }` (only the slot's parent, only
+  once attached), which the child gets as `ChildEvent::FocusIn` and lands on its first or
+  last widget. Neither grants a press. The
   child gives the parent window the focus with frescod's `OP_WINDOW_FOCUS_PARENT` (built
   2026-11-14): only for its own embedded window, only while that window has the focus, so a
   child can give focus away but never take it. The Navigator's page does this after handing

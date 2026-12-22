@@ -640,6 +640,18 @@ fn handle(shared: &Arc<Shared>, conn: ConnId, uid: u32, opc: u16, payload: &[u8]
                     _ => Err(Reply::Refused { reason: refusal::NOT_YOURS }),
                 }
             }
+            op::FOCUS_IN => {
+                let f: proto::FocusIn = de(payload)?;
+                let st = shared.state.lock().unwrap();
+                match st.embeds.get(&f.embed) {
+                    Some(e) if e.parent == conn && e.attached => {
+                        st.to_child(e, ChildEvent::FocusIn { embed: f.embed, forward: f.forward });
+                        Ok(Reply::Ok)
+                    }
+                    Some(e) if e.parent == conn => Err(Reply::Refused { reason: refusal::NOT_ATTACHED }),
+                    _ => Err(Reply::Refused { reason: refusal::NOT_YOURS }),
+                }
+            }
             _ => Err(Reply::Refused { reason: refusal::MALFORMED }),
         }
     })();

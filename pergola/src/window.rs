@@ -512,6 +512,16 @@ impl Window {
         self.binder = Some(b);
     }
 
+    /// Give the keys to the child shown in this window's slot at `rect`
+    /// (window logical px, as `App::slot_rect`): Tab reached the slot
+    /// (frescod `OP_WINDOW_FOCUS_EMBED_AT`; only while this window has the
+    /// keys).
+    pub fn focus_embed_at(&mut self, rect: crate::geom::Rect) -> std::io::Result<()> {
+        let s = self.surface.scale;
+        let (id, x, y) = (self.main, (rect.x() + rect.w() / 2.0) * s, (rect.y() + rect.h() / 2.0) * s);
+        self.surface.connection().window_focus_embed_at(id, x, y)
+    }
+
     /// Release the slot binder when its embed connection is lost.
     pub fn clear_slot_binder(&mut self) {
         self.binder = None;

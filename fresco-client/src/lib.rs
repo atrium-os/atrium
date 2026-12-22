@@ -832,6 +832,13 @@ impl Connection {
             &fresco_protocol::WindowFocusParentPayload { window_id })
     }
 
+    /// A window with the keys gives them to the child shown in its slot
+    /// under `(x, y)` (`OP_WINDOW_FOCUS_EMBED_AT`; Tab into a slot).
+    pub fn window_focus_embed_at(&mut self, window_id: u32, x: f32, y: f32) -> io::Result<()> {
+        self.send_window_managed(control::OP_WINDOW_FOCUS_EMBED_AT,
+            &fresco_protocol::WindowFocusEmbedAtPayload { window_id, x, y })
+    }
+
     /// Guard `rect` (`[x, y, w, h]`, window pixels) of the window, or
     /// drop its guard (`OP_WINDOW_GUARD`; the Navigator's prompt row).
     pub fn window_guard(&mut self, window_id: u32, rect: Option<[i32; 4]>) -> io::Result<()> {

@@ -911,6 +911,7 @@ impl EnvelopeFrontend {
             control::OP_WINDOW_REQUEST_CLOSE => self.handle_window_request_close(msg),
             control::OP_WINDOW_FOCUS_PARENT  => self.handle_window_focus_parent(msg),
             control::OP_WINDOW_FOCUS_EMBED   => self.handle_window_focus_embed(msg),
+            control::OP_WINDOW_FOCUS_EMBED_AT => self.handle_window_focus_embed_at(msg),
             control::OP_WINDOW_GUARD         => self.handle_window_guard(msg),
             control::OP_WINDOW_CAPTURE_EXCLUDE => self.handle_window_capture_exclude(msg),
             control::OP_WINDOW_PRESENT       => self.handle_window_present(msg),
@@ -2263,6 +2264,20 @@ impl EnvelopeFrontend {
         let id = u16::try_from(p.window_id).map_err(|_| DispatchError::UnknownWindow)?;
         if !self.compositor.lock().unwrap().focus_embed(id, self.current_client as u32) {
             eprintln!("frescod: client {} may not give the keys to what window {} embeds", self.current_client, p.window_id);
+        }
+        Ok(Vec::new())
+    }
+
+    fn handle_window_focus_embed_at(&mut self, msg: &Message)
+        -> Result<Vec<Outbound>, DispatchError>
+    {
+        let p: fresco_protocol::WindowFocusEmbedAtPayload = decode(&msg.payload)
+            .map_err(|_| DispatchError::BadPayload)?;
+        let id = u16::try_from(p.window_id).map_err(|_| DispatchError::UnknownWindow)?;
+        if !(p.x.is_finite() && p.y.is_finite())
+            || !self.compositor.lock().unwrap().focus_embed_at(id, self.current_client as u32, Some([p.x, p.y]))
+        {
+            eprintln!("frescod: client {} may not give the keys to a slot of window {}", self.current_client, p.window_id);
         }
         Ok(Vec::new())
     }

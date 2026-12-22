@@ -401,8 +401,10 @@ pub static PAD_CLAIM: std::sync::OnceLock<PadClaimFn> = std::sync::OnceLock::new
 /// Unset in frescod itself, where the frontend handles it.
 pub type FocusParentFn = Box<dyn Fn(u8, u32) + Send + Sync>;
 pub static FOCUS_PARENT: std::sync::OnceLock<FocusParentFn> = std::sync::OnceLock::new();
-/// The same for `OP_WINDOW_FOCUS_EMBED`.
-pub static FOCUS_EMBED: std::sync::OnceLock<FocusParentFn> = std::sync::OnceLock::new();
+/// The same for `OP_WINDOW_FOCUS_EMBED` (no point) and
+/// `OP_WINDOW_FOCUS_EMBED_AT` (the slot under a point).
+pub type FocusEmbedFn = Box<dyn Fn(u8, u32, Option<[f32; 2]>) + Send + Sync>;
+pub static FOCUS_EMBED: std::sync::OnceLock<FocusEmbedFn> = std::sync::OnceLock::new();
 /// What `OP_WINDOW_GUARD` does in a renderer (split mode): it goes to
 /// frescod, which watches the screen.
 pub type GuardFn = Box<dyn Fn(u8, &fresco_protocol::WindowGuardPayload) + Send + Sync>;
@@ -959,15 +961,28 @@ pub fn reader_loop(
 
         /* An exclusive gamepad claim (fresco-capabilities.md §4). No reply;
          * the answer is EV_GAMEPAD_CLAIM. */
-        let focus_hook = match msg.op {
-            fresco_protocol::control::OP_WINDOW_FOCUS_PARENT => FOCUS_PARENT.get(),
-            fresco_protocol::control::OP_WINDOW_FOCUS_EMBED => FOCUS_EMBED.get(),
-            _ => None,
-        };
-        if matches!(msg.op, fresco_protocol::control::OP_WINDOW_FOCUS_PARENT | fresco_protocol::control::OP_WINDOW_FOCUS_EMBED) {
-            if let Some(f) = focus_hook {
+        if msg.op == fresco_protocol::control::OP_WINDOW_FOCUS_PARENT {
+            if let Some(f) = FOCUS_PARENT.get() {
                 if let Ok(p) = fresco_protocol::decode::<fresco_protocol::WindowFocusParentPayload>(&msg.payload) {
                     f(client_id, p.window_id);
+                }
+                continue;
+            }
+        }
+        if msg.op == fresco_protocol::control::OP_WINDOW_FOCUS_EMBED {
+            if let Some(f) = FOCUS_EMBED.get() {
+                if let Ok(p) = fresco_protocol::decode::<fresco_protocol::WindowFocusParentPayload>(&msg.payload) {
+                    f(client_id, p.window_id, None);
+                }
+                continue;
+            }
+        }
+        if msg.op == fresco_protocol::control::OP_WINDOW_FOCUS_EMBED_AT {
+            if let Some(f) = FOCUS_EMBED.get() {
+                if let Ok(p) = fresco_protocol::decode::<fresco_protocol::WindowFocusEmbedAtPayload>(&msg.payload) {
+                    if p.x.is_finite() && p.y.is_finite() {
+                        f(client_id, p.window_id, Some([p.x, p.y]));
+                    }
                 }
                 continue;
             }

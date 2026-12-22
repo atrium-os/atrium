@@ -62,6 +62,8 @@ pub mod op {
     /// [`ShowPress`](super::ShowPress): Files spends the press that came
     /// with a "Show in Files" ask (scrinium.md §4.5).
     pub const SPEND_SHOW: u16 = 0x17;
+    /// [`FocusIn`](super::FocusIn): Tab in the parent reached this slot.
+    pub const FOCUS_IN: u16 = 0x18;
     // events
     pub const EV_PARENT: u16 = 0x80;
     pub const EV_CHILD: u16 = 0x81;
@@ -173,6 +175,13 @@ pub struct Emit { pub embed: EmbedId, pub bytes: Vec<u8> }
 /// Tab left the child's focus order: the parent focuses its next widget.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FocusOut { pub embed: EmbedId, pub forward: bool }
+
+/// Tab in the parent reached the slot (the parent gave its child the keys
+/// with frescod's `OP_WINDOW_FOCUS_EMBED_AT`): the child focuses its first
+/// widget, or its last with `forward` false. Moves focus only; grants
+/// nothing (no press).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FocusIn { pub embed: EmbedId, pub forward: bool }
 
 /// The child asks for picture-in-picture (`on`), or to go back into its
 /// slot. `aspect` is its video's width:height, for Forum's sizing; going
@@ -298,4 +307,7 @@ pub enum ChildEvent {
     /// Personal). Personas.md §4.1: a Work app's picker shows Work's
     /// folders. Added 2026-11-18 at the end of the enum.
     ParentPersona { embed: EmbedId, persona: Option<String> },
+    /// Tab in the parent reached this slot: focus the first widget, or the
+    /// last with `forward` false ([`FocusIn`]). Added at the end of the enum.
+    FocusIn { embed: EmbedId, forward: bool },
 }

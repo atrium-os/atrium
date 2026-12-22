@@ -1562,9 +1562,14 @@ fn contacts_are_drawn_by_a_launched_contacts_and_the_parent_gets_only_answers() 
     assert_eq!(refused(app.send(e, ToChild::Field { kind: Kind::Phone, placeholder: String::new() }.encode())), refusal::MALFORMED, "asked once");
     let chosen = ToParent::Chosen { name: "Ada".into(), value: "ada@example.org".into() };
     assert_eq!(refused(field.emit(e, chosen.encode())), refusal::NOT_ATTACHED, "not before it is on screen");
+    assert_eq!(refused(app.focus_in(e, true)), refusal::NOT_ATTACHED, "no Tab into a slot not on screen");
     field.ready(e, W_CONTACTS).unwrap();
     app.place(e, RECT).unwrap();
     assert_eq!(next_p(&mut app), ParentEvent::Attached { embed: e });
+    // Tab in Mail reaches the slot; only the slot's parent can say so.
+    assert_eq!(refused(other.focus_in(e, true)), refusal::NOT_YOURS);
+    app.focus_in(e, false).unwrap();
+    assert_eq!(next_c(&mut field), ChildEvent::FocusIn { embed: e, forward: false });
     let book = ToParent::Picked { people: vec![Person { name: "Ada".into(), values: vec![Value { field: Field::Email, label: String::new(), value: "ada@example.org".into() }] }] };
     assert_eq!(refused(field.emit(e, book.encode())), refusal::MALFORMED, "the book through a field");
     assert_eq!(refused(field.emit(e, b"ada@ex".to_vec())), refusal::MALFORMED, "typing");

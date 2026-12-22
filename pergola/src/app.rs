@@ -54,6 +54,10 @@ pub struct App<V: View> {
     pointing: Option<NodeId>,
     /// Where focus was before an autofocus layer took it, to go back to.
     focus_return: Option<NodeId>,
+    /// Tab landed on a focusable slot node: its key, and whether going
+    /// forward. The owner gives the embedded child the keys
+    /// ([`Self::take_slot_entered`]).
+    slot_entered: Option<(crate::slot::SlotKey, bool)>,
     /// The autofocus layer that is up (a dialog, an open menu): Tab stays
     /// inside it, and keys no one in it took go to it.
     modal: Option<NodeId>,
@@ -132,6 +136,7 @@ impl<V: View> App<V> {
             dragging: None,
             pointing: None,
             focus_return: None,
+            slot_entered: None,
             modal: None,
             modal_return: None,
             hover_since: 0.0,
@@ -576,6 +581,16 @@ impl<V: View> App<V> {
                 if backwards { *ids.last().unwrap() } else { ids[0] }
             }
         };
+        self.land(next, !backwards);
+    }
+
+    /// Keyboard focus to `next`. A focusable slot node (`Ctx::slot` +
+    /// `Ctx::focusable`) is a focus stop: the owner learns it from
+    /// [`Self::take_slot_entered`] and hands its child the keys.
+    fn land(&mut self, next: NodeId, forward: bool) {
+        if let Some(key) = self.interactions.get(next).and_then(|h| h.slot) {
+            self.slot_entered = Some((key, forward));
+        }
         if self.focused != Some(next) || !self.focus_visible {
             self.focused = Some(next);
             self.focus_visible = true;
@@ -583,28 +598,46 @@ impl<V: View> App<V> {
         }
     }
 
-    /// Focus the first focusable, in Tab order, that comes after `from` in
-    /// reading order (lower, or on its line and to its right), or with
-    /// `backwards` the last one before it: where Tab goes on from something
-    /// that isn't Pergola's, an embedded slot that said focus left it.
-    /// Moves focus only; it grants nothing (no press). False when nothing
-    /// is there.
+    /// The slot Tab just reached, and whether going forward: give its
+    /// child the keys (frescod `OP_WINDOW_FOCUS_EMBED_AT`, via
+    /// `Window::focus_embed_at`) and tell it where to land (limend
+    /// `FocusIn`). Grants nothing: no press.
+    pub fn take_slot_entered(&mut self) -> Option<(crate::slot::SlotKey, bool)> {
+        self.slot_entered.take()
+    }
+
+    /// Where slot `key` was last placed (window logical px).
+    pub fn slot_rect(&self, key: crate::slot::SlotKey) -> Option<crate::geom::Rect> {
+        self.slots.get(&key).copied()
+    }
+
+    /// Focus the nearest focusable after `from` in reading order (lower,
+    /// or on its line and to its right; smallest y, then x), or with
+    /// `backwards` the nearest before it, wrapping as Tab does: where Tab
+    /// goes on from something that isn't Pergola's, an embedded slot that
+    /// said focus left it. Moves focus only; it grants nothing (no press).
+    /// False when nothing is focusable.
     pub fn focus_from(&mut self, from: crate::geom::Rect, backwards: bool) -> bool {
         let mid = from.y() + from.h() / 2.0;
         let line = |r: crate::geom::Rect| (r.y() + r.h() / 2.0 - mid).abs() < from.h() / 2.0;
         let after = |r: crate::geom::Rect| r.y() > mid || (line(r) && r.x() >= from.x() + from.w());
         let before = |r: crate::geom::Rect| r.y() + r.h() < mid || (line(r) && r.x() + r.w() <= from.x());
-        let ids = self.focusables();
-        let rect = |id: NodeId| self.prev_tree.get(id).map(|n| n.rect());
+        // Reading order: a node on `from`'s line counts at `from`'s y.
+        let key = |r: crate::geom::Rect| (if line(r) { mid } else { r.y() + r.h() / 2.0 }, r.x());
+        let ids: Vec<(NodeId, (f32, f32), bool, bool)> = self
+            .focusables()
+            .into_iter()
+            .filter_map(|id| self.prev_tree.get(id).map(|n| n.rect()).map(|r| (id, key(r), after(r), before(r))))
+            .filter(|(_, (y, x), ..)| y.is_finite() && x.is_finite())
+            .collect();
+        let cmp = |a: &(f32, f32), b: &(f32, f32)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal);
         let pick = if backwards {
-            ids.iter().rev().copied().find(|id| rect(*id).is_some_and(before))
+            ids.iter().filter(|e| e.3).max_by(|a, b| cmp(&a.1, &b.1)).or_else(|| ids.iter().max_by(|a, b| cmp(&a.1, &b.1)))
         } else {
-            ids.iter().copied().find(|id| rect(*id).is_some_and(after))
+            ids.iter().filter(|e| e.2).min_by(|a, b| cmp(&a.1, &b.1)).or_else(|| ids.iter().min_by(|a, b| cmp(&a.1, &b.1)))
         };
-        let Some(next) = pick else { return false };
-        self.focused = Some(next);
-        self.focus_visible = true;
-        self.touch();
+        let Some(&(next, ..)) = pick else { return false };
+        self.land(next, !backwards);
         true
     }
 
@@ -916,7 +949,58 @@ mod tests {
         assert_eq!(ys(&app), Some(40.0), "back: the field on its left");
         assert!(app.focus_from(Rect::new(0.0, 40.0, 100.0, 30.0), true));
         assert_eq!(ys(&app), Some(0.0));
-        assert!(!app.focus_from(Rect::new(0.0, 200.0, 10.0, 10.0), false), "nothing after");
+        assert!(app.focus_from(Rect::new(0.0, 200.0, 10.0, 10.0), false), "nothing after: wraps");
+        assert_eq!(ys(&app), Some(0.0));
+    }
+
+    #[test]
+    fn focus_from_takes_the_nearest_not_the_first_in_the_tree() {
+        // A footer emitted first must not beat the row right after the slot.
+        struct Rows;
+        impl View for Rows {
+            fn render(&self, ctx: &mut Ctx) {
+                for y in [300.0, 0.0, 80.0] {
+                    let id = ctx.add(Node::Rect { rect: Rect::new(0.0, y, 100.0, 30.0), fill: Color::rgba(0.0, 0.0, 0.0, 1.0), radius: 0.0 });
+                    ctx.focusable(id);
+                }
+            }
+        }
+        let mut app = App::new(Rows);
+        app.tick();
+        let ys = |app: &App<Rows>| app.focused().and_then(|f| app.tree().get(f)).map(|n| n.rect().y());
+        let slot = Rect::new(0.0, 40.0, 100.0, 30.0);
+        assert!(app.focus_from(slot, false));
+        assert_eq!(ys(&app), Some(80.0));
+        assert!(app.focus_from(slot, true));
+        assert_eq!(ys(&app), Some(0.0));
+    }
+
+    #[test]
+    fn tab_stops_at_a_focusable_slot_and_says_so() {
+        struct Form;
+        impl View for Form {
+            fn render(&self, ctx: &mut Ctx) {
+                for (y, slot) in [(0.0, None), (40.0, Some(7u64)), (80.0, None)] {
+                    let id = ctx.add(Node::Rect { rect: Rect::new(0.0, y, 100.0, 30.0), fill: Color::rgba(0.0, 0.0, 0.0, 1.0), radius: 0.0 });
+                    ctx.focusable(id);
+                    if let Some(k) = slot { ctx.slot(id, k) }
+                }
+            }
+        }
+        let mut app = App::new(Form);
+        app.tick();
+        let tab = |app: &mut App<Form>, shift: bool| app.handle_event(Event::Key { kind: crate::event::KeyEventKind::Down, key: crate::event::Key::Tab, modifiers: crate::event::Modifiers { shift, ..Default::default() }, chars: String::new() });
+        tab(&mut app, false);
+        assert_eq!(app.take_slot_entered(), None, "the first row is Pergola's");
+        tab(&mut app, false);
+        assert_eq!(app.take_slot_entered(), Some((7, true)), "Tab reached the slot");
+        assert_eq!(app.take_slot_entered(), None, "said once");
+        assert_eq!(app.slot_rect(7).map(|r| r.y()), Some(40.0));
+        // The child gives focus back past its end: on to the next row.
+        assert!(app.focus_from(app.slot_rect(7).unwrap(), false));
+        assert_eq!(app.take_slot_entered(), None);
+        tab(&mut app, true);
+        assert_eq!(app.take_slot_entered(), Some((7, false)), "Shift+Tab back into it");
     }
 
     #[test]

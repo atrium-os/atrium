@@ -348,9 +348,6 @@ pub struct Composer {
     pub signer: Rc<RefCell<Option<SignWith>>>,
     /// The suggestions showing, as last drawn.
     pub completing: Rc<RefCell<Completing>>,
-    /// Where each recipient field's Contacts slot was last drawn, for
-    /// where Tab goes on from it.
-    pub slot_rects: Rc<RefCell<[Option<Rect>; 3]>>,
     /// Atrium Command Palette state (`Ctrl+K` and `Ctrl+Shift+P`), wired to `dirty`.
     pub palette_state: CommandPaletteState,
     /// `CapsuleTabs` active index (`0 = Rich`, `1 = Plain`), wired to `dirty`.
@@ -411,7 +408,6 @@ impl Composer {
             now: Rc::new(now),
             signer: Rc::default(),
             completing: Rc::default(),
-            slot_rects: Rc::default(),
             rich: Rc::default(),
             original: Rc::new(RefCell::new(c.original.clone().map(Rc::new))),
         };
@@ -1445,10 +1441,10 @@ impl View for ComposeView {
                     line(ctx, x + em(2.0), fy + h / 2.0, &more, type_size::SM, Weight::Medium, t.text_secondary());
                     x += measure(&more, &st) + em(8.0);
                 }
-                let srect = Rect::new(x, fy, (end - x).max(0.0), h);
-                self.c.slot_rects.borrow_mut()[n] = Some(srect);
-                let sid = ctx.add(Node::Rect { rect: srect, fill: Color::TRANSPARENT, radius: 0.0 });
+                let sid = ctx.add(Node::Rect { rect: Rect::new(x, fy, (end - x).max(0.0), h), fill: Color::TRANSPARENT, radius: 0.0 });
                 ctx.slot(sid, field_slot(n));
+                // A focus stop: Tab into it gives Contacts' field the keys.
+                ctx.focusable(sid);
             } else {
                 let f = TextField::new(state.clone()).at(16.0 + label_w, fy).width(fw).autofocus(i == 0 && state.get_cloned().text().is_empty());
                 // These rows have explicit coordinates. A flow-layout slot

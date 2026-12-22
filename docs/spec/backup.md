@@ -1,7 +1,7 @@
 # Backup (Horreum): proposal
 
 > Status: **proposal, 2026-12-22**, reviewed (§10, no High; taken in),
-> waiting on Shankar's decisions (§9).
+> engine chosen by Shankar 2026-12-22: sealed Tessera copies (§9.1).
 > Nothing is built. The everyday-apps list's last tier-1 app
 > ([image-viewer.md](image-viewer.md) §8).
 
@@ -125,7 +125,8 @@ caches (left out by their manifests' `cache` folders), and a system image.
   version list and K_p envelope is inside the sealed layer: a thief sees
   size, fullness and, between two images of the disk, how much changed and
   when; no persona or machine names, counts or version times. A disk from
-  another machine is opened only through the FUSE probe. One person per disk.
+  another machine goes through the FUSE probe until the recovery key unwraps
+  its volume key; after that the kernel mounts it as a trusted sealed volume. One person per disk.
 - **BK-M2, the gate is the kernel's.** The SEND ioctl behind the devfs node
   refuses plain mode (it would decrypt), a domain that has no key group (not
   a persona's), and a target that isn't a mounted backup volume; each

@@ -117,6 +117,13 @@ impl Embeds {
         self.parent.send(embed, bytes)
     }
 
+    /// Tab reached the slot of `embed`: its child focuses its first widget
+    /// (its last with `forward` false). Give it the keys with
+    /// `Window::focus_embed_at` too.
+    pub fn focus_in(&mut self, embed: EmbedId, forward: bool) -> Result<(), Error> {
+        self.parent.focus_in(embed, forward)
+    }
+
     /// A role message with one descriptor, for a role that takes one
     /// (a viewer's file, opening-files.md §7). limend refuses it for any
     /// other role.

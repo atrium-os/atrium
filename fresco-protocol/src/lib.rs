@@ -178,6 +178,11 @@ pub mod control {
     /// parent's owner, only while it has the keys: it can hand them to
     /// what it embeds, never take them from another app.
     pub const OP_WINDOW_FOCUS_EMBED:    u16 = 0x050c;
+    /// As `OP_WINDOW_FOCUS_EMBED`, for the child shown in the slot under
+    /// one point of the parent (limen.md §6: Tab into one of several
+    /// slots, such as Mail's recipient fields): `WindowFocusEmbedAtPayload`,
+    /// no reply, the same checks.
+    pub const OP_WINDOW_FOCUS_EMBED_AT: u16 = 0x050f;
     /// A window guards one rect of itself (navigator-ui.md §6.4: the
     /// Navigator's prompt row): `WindowGuardPayload`, no reply. frescod
     /// watches it like a credential slot (whole on screen, nothing composed
@@ -1259,6 +1264,15 @@ pub struct WindowRequestClosePayload {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowFocusParentPayload {
     pub window_id: u32,
+}
+
+/// `OP_WINDOW_FOCUS_EMBED_AT`: the parent window and a point in it
+/// (window pixels) inside the slot whose child gets the keys.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct WindowFocusEmbedAtPayload {
+    pub window_id: u32,
+    pub x: f32,
+    pub y: f32,
 }
 
 /// `OP_WINDOW_GUARD`: the caller's window and the rect it guards

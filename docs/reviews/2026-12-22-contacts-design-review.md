@@ -429,3 +429,41 @@ Mail move focus on the next frame through a Pergola focus request
 (that's a small Pergola addition: `App::focus(node)` outside a press, which
 moves focus and grants nothing). Also forward Ctrl+Enter from the slot
 as a bare `Submit` message with no text.
+
+## C3e recheck (`825dd75a6`)
+
+C3e-L1 is fixed. Mail asks for a slot only for a row on screen, sends
+candidates once on `Attached`, and a refused or lost slot leaves Mail's own
+fields for the rest of the window. On Ctrl+Enter, the bare Submit was
+rightly dropped, because a child's message can't carry the parent's press
+for Send. limend's `FOCUS_OUT` checks `e.child == conn`, so a child can
+only move focus out of its own slot, which grants nothing.
+
+**C3e-R-L1. Focus can leave a slot but can't enter one.** Pergola's slot
+nodes aren't focus stops, and nothing goes from parent to child (`FocusOut`
+only). So:
+- Tab from the To slot runs `focus_from` past the Cc slot to Subject, which
+  leaves Cc out of keyboard reach.
+- Shift+Tab from Subject, and Tab from the widgets before To, skip every
+  field slot, so a keyboard user gets into To only by clicking it.
+
+Fix: add a limend `FOCUS_IN {embed, forward}` from parent to child, which
+lands on the child's first or last focusable and grants nothing. Make a
+`Node::Slot` that the parent marks focusable a Pergola focus stop that
+sends it (from `cycle_focus` and `focus_from` alike). Test: Tab from From
+reaches To, To then Cc then Subject, and Shift+Tab walks it back.
+
+**C3e-R-L2.** `focus_from` takes the first focusable *in tree order* that
+lies after the slot, not the nearest one. A footer button pushed into the
+tree before the body would win over Subject. Pick the minimum by (y, x)
+among the candidates. When nothing is after the slot, wrap as
+`cycle_focus` does rather than leave focus nowhere.
+
+## Backup recheck (`825dd75a6`)
+
+backup.md §10 takes in BK-M1 to M3 and the Lows. One wording fix: a disk
+from another machine goes through the FUSE probe *until* the recovery
+key unwraps its volume key. After that, it is a trusted sealed volume
+and the kernel mounts it (that's how Conditor restores). As written, it
+reads as "FUSE only, ever". Nothing else is open, and the design is ready
+for Shankar's engine choice.

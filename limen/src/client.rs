@@ -217,6 +217,13 @@ impl Parent {
         self.0.ok(op::SPEND_PRESS, &proto::SpendPress { embed })
     }
 
+    /// Tab reached the slot of `embed`: its child focuses its first widget
+    /// (its last with `forward` false). Give it the keys with frescod's
+    /// `window_focus_embed_at` too.
+    pub fn focus_in(&mut self, embed: EmbedId, forward: bool) -> Result<(), Error> {
+        self.0.ok(op::FOCUS_IN, &proto::FocusIn { embed, forward })
+    }
+
     /// How much memory our embed's jail uses now: (resident bytes, the
     /// smallest cap on it). Only for an embed limend started; refused with
     /// `NO_USAGE` when its jail can't say.

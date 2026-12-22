@@ -717,6 +717,15 @@ fn main() {
                     _ => cw.c.ui.set(atrium_mail::compose::ComposeUi { error: Some("Attaching needs the system picker, which isn't running".into()), ..cw.c.ui.get_cloned() }),
                 }
             }
+            // Tab reached a field typed in Contacts: its child gets the keys
+            // and lands on its first (or, going back, last) widget.
+            if let Some((key, forward)) = cw.app.take_slot_entered() {
+                let n = (0..3).find(|n| atrium_mail::compose::field_slot(*n) == key);
+                if let (Some(e), Some(embed), Some(r)) = (&embeds, n.and_then(|n| cw.fields[n]), cw.app.slot_rect(key)) {
+                    if let Err(err) = cw.win.focus_embed_at(r) { eprintln!("atrium-mail: frescod: {err}") }
+                    let _ = e.borrow_mut().focus_in(embed, forward);
+                }
+            }
             // To, Cc and Bcc typed in Contacts (contacts.md §14), with Mail's
             // own people as suggestions; without Contacts, Mail's fields.
             // A slot only for a row on screen: Bcc once it is shown (C3e-L1).
@@ -1293,8 +1302,7 @@ fn main() {
                     Ok(Some(limen::proto::ParentEvent::FocusOut { embed, forward })) if composes.iter().any(|c| c.fields.contains(&Some(embed))) => {
                         if let Some(cw) = composes.iter_mut().find(|c| c.fields.contains(&Some(embed))) {
                             let n = cw.fields.iter().position(|f| *f == Some(embed)).unwrap_or(0);
-                            let at = cw.c.slot_rects.borrow()[n];
-                            if let Some(r) = at {
+                            if let Some(r) = cw.app.slot_rect(atrium_mail::compose::field_slot(n)) {
                                 cw.app.focus_from(r, !forward);
                             }
                         }
