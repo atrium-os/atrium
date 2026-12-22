@@ -889,3 +889,38 @@ a safe). But it should never look current:
   refuses that anyway).
 - Curia and Files say "an older copy of this disk: read-only, for
   restore", along with the newest generation it holds.
+
+## B2b part 3 (`58b94254d`, arcad GK_ADOPT/LOAD/DROP), and `84cd1138e`
+
+`84cd1138e` takes in B2b-L1, B2b-L2 and (2). For the arcad part, the
+design is right:
+- Only dispensatord may call.
+- ADOPT and DROP answer NEEDS_VERIFICATION first. That's a Sigillum
+  user verification, which is stronger than a bare press, and it binds
+  the persona and the disk through the item's scope.
+- The 56-byte scope keeps the copy out of `VK_*` matching.
+- Lock, unlock, destroy and VK_RETIRE all treat the copy as the
+  folder key.
+I read it and didn't run it. No High or Medium.
+
+**Your questions**
+1. *high_water 0 for the copy*: fine. Rollback of the disk is the VK's
+   job (arcad's highest generation per volume key). A rolled-back disk
+   opens only as an older copy, read-only, and loading the group key
+   for that is right, because it's how a restore reads it. The group
+   record's own generation lives inside that volume, so the VK's check
+   covers it.
+2. *The label in the sheet*: have arcad look it up itself. arcad already
+   holds the disk's VK item (the source of `Trusted.label`), so
+   `GK_ADOPT { persona, disk uuid }` should take no label, and arcad
+   should name the disk from its own item for that uuid, refusing if
+   there is none. Then the words in the sheet can't disagree with the
+   uuid the item is scoped to, even if dispensatord is wrong or taken
+   over. Keep the `sheet_text` strip, since the label is the person's
+   own text.
+
+**B2b-L3.** GK_LOAD at mount should load copies only for personas that
+are unlocked *now*. A persona that unlocks later gets its copy loaded at
+`V_UNLOCK_PERSONA` (for each backup disk that is mounted). Test it:
+mount the disk while Work is locked, then unlock Work, and check that
+BK_COPY for Work stops answering EACCES.
