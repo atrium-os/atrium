@@ -2863,6 +2863,7 @@ impl Under {
                         saved_word: columen_hal::extended::FORMAT_WORD,
                         barrier: true,
                         units: &[],
+                        functions: None,
                     },
                 )
                 .unwrap()
@@ -2980,20 +2981,32 @@ impl Hardware for Hw {
         );
     }
 
-    fn device_forget<M: Mem>(&mut self, mem: &M, domain: Header, vaddr: u64, bits: u8) {
+    fn device_forget<M: Mem>(
+        &mut self,
+        mem: &M,
+        domain: Header,
+        groups: &columen_core::GroupSet,
+        vaddr: u64,
+        bits: u8,
+    ) {
         self.device_forgets += 1;
         if let Some(under) = &mut self.under {
-            let did = under.told(0, |m| m.device_forget(mem, domain, vaddr, bits));
+            let did = under.told(0, |m| m.device_forget(mem, domain, groups, vaddr, bits));
             assert_eq!(did, []);
         }
         self.pending
             .push(DeviceCommand::Pages(domain.at().raw(), vaddr, bits));
     }
 
-    fn device_forget_domain<M: Mem>(&mut self, mem: &M, domain: Header) {
+    fn device_forget_domain<M: Mem>(
+        &mut self,
+        mem: &M,
+        domain: Header,
+        groups: &columen_core::GroupSet,
+    ) {
         self.device_forgets += 1;
         if let Some(under) = &mut self.under {
-            let did = under.told(0, |m| m.device_forget_domain(mem, domain));
+            let did = under.told(0, |m| m.device_forget_domain(mem, domain, groups));
             assert_eq!(did, []);
         }
         self.pending.push(DeviceCommand::Domain(domain.at().raw()));

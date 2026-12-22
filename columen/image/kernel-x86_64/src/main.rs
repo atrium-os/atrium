@@ -687,6 +687,7 @@ extern "sysv64" fn arrived(handed: u64) -> ! {
         saved_word: facts.extended.saved_word(),
         barrier: facts.barrier,
         units: &[],
+        functions: None,
     };
     let memory = machine.core.memory();
     let local = Hw::new(machine.core, &setup).and_then(|hw| {
@@ -1032,6 +1033,7 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
         // The units the boot started block every device and are
         // asked nothing more until a device is given out (H5-7).
         units: &[],
+        functions: None,
     };
     let Some(hw) = Hw::new(machine.core, &setup) else {
         let _ = writeln!(serial, "columen: STOP no machine for the boot core");

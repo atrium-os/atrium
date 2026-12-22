@@ -243,8 +243,8 @@ mod tests {
         fn interrupt(&mut self, _: u64) {}
         fn forget<N: Mem>(&mut self, _: &N, _: u32, _: Header, _: u64, _: u8) {}
         fn forget_space<N: Mem>(&mut self, _: &N, _: u32, _: Header) {}
-        fn device_forget<N: Mem>(&mut self, _: &N, _: Header, _: u64, _: u8) {}
-        fn device_forget_domain<N: Mem>(&mut self, _: &N, _: Header) {}
+        fn device_forget<N: Mem>(&mut self, _: &N, _: Header, _: &crate::GroupSet, _: u64, _: u8) {}
+        fn device_forget_domain<N: Mem>(&mut self, _: &N, _: Header, _: &crate::GroupSet) {}
         fn device_set<N: Mem>(&mut self, _: &N, _: u16, _: Option<(Header, Header)>) {}
         fn device_wait(&mut self, _: u64) {}
         fn load_root<N: Mem>(&mut self, _: &N, _: u32, _: Option<Header>) {}

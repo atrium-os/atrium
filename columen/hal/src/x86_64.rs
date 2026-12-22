@@ -30,7 +30,14 @@ use crate::amdvi;
 use crate::descriptors::Frame;
 use crate::iommu;
 use crate::registers::{self, Registers};
-use columen_core::{Hardware, Header, Mem, MAX_CORES, THREAD_EXTENDED};
+use columen_core::{
+    GroupSet, Hardware, Header, Mem, Phys, MAX_CORES, MOST_GROUPS, THREAD_EXTENDED,
+};
+
+/// How deep a DMA domain's tables are: its top table is always the
+/// top level, and its addresses are [`columen_core::DMA_BITS`] wide.
+const DMA_LEVELS: u8 = 4;
+const _: () = assert!(columen_core::DMA_BITS == 12 + 9 * 4);
 
 /// The address of a top table that has the kernel's half. Only this
 /// module makes one, so no other table can be loaded.
@@ -128,9 +135,6 @@ pub enum Broken {
     BadObject,
     /// The IOMMU did not take commands in the time it has.
     CommandsFull,
-    /// Asked to have the IOMMU forget translations of a domain, while
-    /// domains have no numbers yet. Nothing translates until they do.
-    NoDomainNumbers,
     /// The processor refused the kernel's own area with the state a
     /// thread starts in.
     NoFirstState,
@@ -179,6 +183,10 @@ pub struct Setup<'a> {
     pub barrier: bool,
     /// The IOMMUs.
     pub units: &'a [Unit],
+    /// Where the device functions behind them are kept, a word each
+    /// ([`iommu::Function::word`]), and how many words. `None` where
+    /// no group of devices is ever attached to a domain.
+    pub functions: Option<(u64, u32)>,
 }
 
 /// One core's hardware, as the kernel sees it.
@@ -210,9 +218,7 @@ pub struct Machine<C> {
     learned: Option<(u64, u64)>,
     /// The highest number a wait was queued with.
     asked: u64,
-    /// How many device table entries translate. None: nothing in
-    /// this crate writes one yet.
-    translating: u32,
+    functions: Option<(u64, u32)>,
     broken: Option<Broken>,
 }
 
@@ -257,7 +263,7 @@ impl<C: Cpu> Machine<C> {
             loaded: None,
             learned: None,
             asked: 0,
-            translating: 0,
+            functions: setup.functions,
             broken: None,
         })
     }
@@ -409,6 +415,24 @@ impl<C: Cpu> Machine<C> {
             self.fail(Broken::CommandsFull);
         }
     }
+
+    /// The same command to every unit.
+    fn command_all(&mut self, command: amdvi::Command) {
+        for unit in self.units {
+            let Some(unit) = unit else { continue };
+            self.command(unit, command);
+        }
+    }
+
+    /// Each group of a set, lowest first.
+    fn each_group(groups: &GroupSet) -> impl Iterator<Item = u16> + '_ {
+        (0..MOST_GROUPS).filter(|n| {
+            groups
+                .get(usize::from(*n / 64))
+                .and_then(|word| word.checked_shr(u32::from(*n % 64)))
+                .is_some_and(|bits| bits & 1 == 1)
+        })
+    }
 }
 
 impl<C: Cpu> Hardware for Machine<C> {
@@ -459,21 +483,87 @@ impl<C: Cpu> Hardware for Machine<C> {
         self.reload();
     }
 
-    fn device_forget<M: Mem>(&mut self, _mem: &M, _domain: Header, _vaddr: u64, _bits: u8) {
-        self.device_forget_any();
+    /// A unit knows a domain by the number of each group attached to
+    /// it ([`iommu::domain_number`]): one command for each group, to
+    /// every unit.
+    fn device_forget<M: Mem>(
+        &mut self,
+        _mem: &M,
+        _domain: Header,
+        groups: &GroupSet,
+        vaddr: u64,
+        bits: u8,
+    ) {
+        for group in Self::each_group(groups) {
+            let command = iommu::domain_number(group)
+                .and_then(|number| amdvi::invalidate_pages(number, vaddr, bits));
+            match command {
+                Some(command) => self.command_all(command),
+                None => self.fail(Broken::BadObject),
+            }
+        }
     }
 
-    fn device_forget_domain<M: Mem>(&mut self, _mem: &M, _domain: Header) {
-        self.device_forget_any();
+    fn device_forget_domain<M: Mem>(&mut self, _mem: &M, _domain: Header, groups: &GroupSet) {
+        for group in Self::each_group(groups) {
+            match iommu::domain_number(group) {
+                Some(number) => self.command_all(amdvi::invalidate_domain(number)),
+                None => self.fail(Broken::BadObject),
+            }
+        }
     }
 
-    /// Every group's entry in the device table says "refuse" from
-    /// boot, and this layer does not write the table yet (step H5,
-    /// "units handed to the running machine"): a group stays blocked
-    /// whatever domain is named. What a unit remembers is dropped all
-    /// the same, so that the order of commands is the final one.
-    fn device_set<M: Mem>(&mut self, _mem: &M, _group: u16, _to: Option<(Header, Header)>) {
-        self.device_forget_any();
+    /// The entry of every function of the group, and of every number
+    /// one of them is also known by, is written and its unit told to
+    /// read it again; then every unit forgets all it holds under the
+    /// group's number, which was of where the group stood before.
+    /// The order is the order the units take it in: a device that is
+    /// blocked first brings nothing back.
+    fn device_set<M: Mem>(&mut self, mem: &M, group: u16, to: Option<(Header, Header)>) {
+        let Some(number) = iommu::domain_number(group) else {
+            self.fail(Broken::BadObject);
+            return;
+        };
+        let entry = match to {
+            None => amdvi::blocked(),
+            Some((_, top)) => {
+                let root = top.body(mem).ok().map(Phys::raw);
+                match root.and_then(|root| amdvi::translating(root, DMA_LEVELS, number)) {
+                    Some(entry) => entry,
+                    None => {
+                        self.fail(Broken::BadObject);
+                        return;
+                    }
+                }
+            }
+        };
+        let (at, count) = self.functions.unwrap_or((0, 0));
+        for n in 0..u64::from(count) {
+            let word = n
+                .checked_mul(8)
+                .and_then(|offset| at.checked_add(offset))
+                .map(|at| self.cpu.load_word(at));
+            let Some(function) = word.and_then(iommu::Function::read) else {
+                self.fail(Broken::BadObject);
+                return;
+            };
+            if function.group != group {
+                continue;
+            }
+            let Some(unit) = self
+                .units
+                .get(usize::from(function.unit))
+                .copied()
+                .flatten()
+            else {
+                self.fail(Broken::BadObject);
+                return;
+            };
+            if iommu::set_entry(&mut Through(&mut self.cpu), &unit, function.id, entry).is_err() {
+                self.fail(Broken::CommandsFull);
+            }
+        }
+        self.command_all(amdvi::invalidate_domain(number));
     }
 
     fn device_wait(&mut self, serial: u64) {
@@ -588,18 +678,6 @@ impl<C: Cpu> Hardware for Machine<C> {
     }
 }
 
-impl<C: Cpu> Machine<C> {
-    /// Every device table entry blocks, so no IOMMU holds a
-    /// translation and there is nothing to forget. The day an entry
-    /// translates, the command needs the domain's number, which
-    /// domains do not have yet: refuse to go on without it.
-    fn device_forget_any(&mut self) {
-        if self.translating != 0 {
-            self.fail(Broken::NoDomainNumbers);
-        }
-    }
-}
-
 #[cfg(test)]
 #[allow(
     clippy::indexing_slicing,
@@ -703,6 +781,7 @@ mod tests {
                 saved_word: SAVED_WORD,
                 barrier: true,
                 units,
+                functions: None,
             },
         )
         .unwrap()
@@ -824,6 +903,7 @@ mod tests {
                 saved_word: crate::extended::SSE_CONTROL_WORD,
                 barrier: true,
                 units: &[],
+                functions: None,
             },
         )
         .unwrap();
@@ -850,6 +930,7 @@ mod tests {
             saved_word: SAVED_WORD,
             barrier: true,
             units: &[],
+            functions: None,
         };
         let made = |s: Setup<'_>| Machine::new(Recorder::default(), &s).is_some();
         assert!(made(setup(2, &IDS, KERNEL_ROOT)));
@@ -862,6 +943,7 @@ mod tests {
         let units = [UNIT; 9];
         let with = |n: usize| Setup {
             units: &units[..n],
+            functions: None,
             ..setup(0, &IDS, KERNEL_ROOT)
         };
         assert!(Machine::new(Recorder::default(), &with(8)).is_some());
@@ -1090,22 +1172,142 @@ mod tests {
         assert_eq!(took(&mut m), vec![]);
     }
 
+    /// What is kept of the functions, for a machine to read: two of
+    /// group 3 behind the first unit, one of group 4.
+    const FUNCTIONS: u64 = 0x7200_0000;
+    fn with_functions(m: &mut Machine<Recorder>) {
+        let kept = [
+            iommu::Function {
+                unit: 0,
+                id: 0x0810,
+                group: 3,
+            },
+            iommu::Function {
+                unit: 0,
+                id: 0x0900,
+                group: 4,
+            },
+            iommu::Function {
+                unit: 0,
+                id: 0x0811,
+                group: 3,
+            },
+        ];
+        for (n, function) in kept.iter().enumerate() {
+            m.cpu_mut()
+                .words
+                .insert(FUNCTIONS + 8 * n as u64, function.word());
+        }
+        m.functions = Some((FUNCTIONS, 3));
+        m.cpu_mut().words.insert(UNIT.registers + 0x2000, 4096 - 16);
+    }
+
+    fn set(n: u16) -> GroupSet {
+        let mut set = GroupSet::default();
+        set[usize::from(n / 64)] |= 1 << (n % 64);
+        set
+    }
+
     #[test]
-    fn forgetting_for_a_device_needs_nothing_while_every_device_is_blocked() {
+    fn forgetting_for_a_device_is_a_command_for_each_group_attached_to_the_domain() {
         let (k, any) = kernel();
         let mut m = machine(0, &[UNIT]);
-        m.device_forget(k.mem(), any, 0x1000, 12);
-        m.device_forget_domain(k.mem(), any);
+        with_functions(&mut m);
+        // No group attached: nothing a unit holds is of this domain.
+        m.device_forget(k.mem(), any, &GroupSet::default(), 0x1000, 12);
+        m.device_forget_domain(k.mem(), any, &GroupSet::default());
         assert_eq!(took(&mut m), []);
+        // Group 3 is domain 4 to a unit.
+        m.device_forget(k.mem(), any, &set(3), 0x1000, 12);
+        let pages = amdvi::invalidate_pages(4, 0x1000, 12).unwrap();
+        let tail = UNIT.registers + 0x2008;
+        assert_eq!(
+            took(&mut m),
+            [
+                Did::Store(UNIT.commands, pages[0]),
+                Did::Store(UNIT.commands + 8, pages[1]),
+                Did::Store(tail, 16),
+            ]
+        );
+        let mut both = set(3);
+        both[1] = 1;
+        m.device_forget_domain(k.mem(), any, &both);
+        let did = took(&mut m);
+        let (first, second) = (amdvi::invalidate_domain(4), amdvi::invalidate_domain(65));
+        assert_eq!(did[0], Did::Store(UNIT.commands + 16, first[0]));
+        assert_eq!(did[3], Did::Store(UNIT.commands + 32, second[0]));
+        assert_eq!(did.len(), 6);
         assert_eq!(m.broken(), None);
-        // Once anything translates, forgetting without a number for
-        // the domain would be forgetting nothing: the machine stops.
-        m.translating = 1;
-        m.device_forget(k.mem(), any, 0x1000, 12);
-        assert_eq!(m.broken(), Some(Broken::NoDomainNumbers));
+    }
+
+    /// The first word of an entry says whether the device's addresses
+    /// are translated and from where: it is written as a blocked one
+    /// first and as the new one last, the unit is then told to read
+    /// the entry again, each function of the group and no other, and
+    /// last to forget what it holds under the group's number.
+    #[test]
+    fn a_groups_entries_are_written_blocked_first_and_the_units_told_in_order() {
+        let (k, any) = kernel();
+        let root = any.body(k.mem()).unwrap().raw();
+        assert_eq!(
+            root & 0xfff,
+            0,
+            "the test needs an object that begins a page"
+        );
         let mut m = machine(0, &[UNIT]);
-        m.translating = 1;
-        m.device_forget_domain(k.mem(), any);
-        assert_eq!(m.broken(), Some(Broken::NoDomainNumbers));
+        with_functions(&mut m);
+        let tail = UNIT.registers + 0x2008;
+        let [blocked, ..] = amdvi::blocked();
+        let entry = amdvi::translating(root, 4, 4).unwrap();
+        assert_ne!(entry[0], blocked);
+        for (to, [first, number, ..]) in [(Some((any, any)), entry), (None, amdvi::blocked())] {
+            m.cpu_mut().words.remove(&tail);
+            m.device_set(k.mem(), 3, to);
+            let did = took(&mut m);
+            let mut expected = Vec::new();
+            let mut at = 0;
+            for id in [0x0810u64, 0x0811] {
+                let place = UNIT.table + id * 32;
+                let read_again = amdvi::invalidate_entry(id as u16);
+                expected.extend([
+                    Did::Store(place, blocked),
+                    Did::Store(place + 8, number),
+                    Did::Store(place, first),
+                    Did::Store(UNIT.commands + at, read_again[0]),
+                    Did::Store(UNIT.commands + at + 8, read_again[1]),
+                    Did::Store(tail, at + 16),
+                ]);
+                at += 16;
+            }
+            let forget = amdvi::invalidate_domain(4);
+            expected.extend([
+                Did::Store(UNIT.commands + at, forget[0]),
+                Did::Store(UNIT.commands + at + 8, forget[1]),
+                Did::Store(tail, at + 16),
+            ]);
+            assert_eq!(did, expected);
+        }
+        assert_eq!(m.broken(), None);
+        // A group with no function: only the forgetting.
+        m.device_set(k.mem(), 9, None);
+        assert_eq!(took(&mut m).len(), 3);
+        // A kept word that is no function's, or names a unit there is
+        // none of: the machine stops and writes no entry.
+        m.cpu_mut().words.insert(FUNCTIONS + 8, 7);
+        m.device_set(k.mem(), 3, None);
+        assert_eq!(m.broken(), Some(Broken::BadObject));
+        let mut m = machine(0, &[UNIT]);
+        with_functions(&mut m);
+        let elsewhere = iommu::Function {
+            unit: 1,
+            id: 1,
+            group: 3,
+        };
+        m.cpu_mut().words.insert(FUNCTIONS, elsewhere.word());
+        m.device_set(k.mem(), 3, None);
+        assert_eq!(m.broken(), Some(Broken::BadObject));
+        assert!(!took(&mut m)
+            .iter()
+            .any(|d| matches!(d, Did::Store(at, _) if (UNIT.table..UNIT.commands).contains(at))));
     }
 }

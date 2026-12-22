@@ -48,8 +48,8 @@ pub use cores::{
 pub use first::{First, REGISTER_WORDS};
 pub use handle::{CapWord, DevicePlace, GrantFor, Header, MapRecord, NewHeader, SlotAt};
 pub use kernel::{
-    Boot, DeviceMemory, Groups, Kernel, MoreMemory, Owned, Progress, SlotLinks, SlotName, Stop,
-    BOOT_UNTYPED_INDEX, ENDPOINT_BITS, MAX_CNODE_SLOT_BITS, MAX_DEPTH, MAX_RETYPE,
+    Boot, DeviceMemory, GroupSet, Groups, Kernel, MoreMemory, Owned, Progress, SlotLinks, SlotName,
+    Stop, BOOT_UNTYPED_INDEX, ENDPOINT_BITS, MAX_CNODE_SLOT_BITS, MAX_DEPTH, MAX_RETYPE,
     MAX_UNTYPED_BITS, MIN_UNTYPED_BITS, MOST_GROUPS, REPLY_BITS, ROOT_CNODE_INDEX,
     SCHED_CONTEXT_BITS, THREAD_BITS, THREAD_EXTENDED, THREAD_REGISTERS,
 };

@@ -2558,8 +2558,16 @@ mod first_cell {
         fn interrupt(&mut self, _: u64) {}
         fn forget<M: Mem>(&mut self, _: &M, _: u32, _: Header, _: u64, _: u8) {}
         fn forget_space<M: Mem>(&mut self, _: &M, _: u32, _: Header) {}
-        fn device_forget<M: Mem>(&mut self, _: &M, _: Header, _: u64, _: u8) {}
-        fn device_forget_domain<M: Mem>(&mut self, _: &M, _: Header) {}
+        fn device_forget<M: Mem>(
+            &mut self,
+            _: &M,
+            _: Header,
+            _: &columen_core::GroupSet,
+            _: u64,
+            _: u8,
+        ) {
+        }
+        fn device_forget_domain<M: Mem>(&mut self, _: &M, _: Header, _: &columen_core::GroupSet) {}
         fn device_set<M: Mem>(&mut self, _: &M, _: u16, _: Option<(Header, Header)>) {}
         fn device_wait(&mut self, _: u64) {}
         fn load_root<M: Mem>(&mut self, mem: &M, core: u32, root: Option<Header>) {
@@ -2592,6 +2600,7 @@ mod first_cell {
                 saved_word: 0,
                 barrier: true,
                 units: &[],
+                functions: None,
             },
         )
         .unwrap()
@@ -3375,6 +3384,7 @@ mod first_cell {
                 saved_word: b.facts.extended.saved_word(),
                 barrier,
                 units: &[],
+                functions: None,
             },
         )
         .unwrap();
@@ -4198,6 +4208,7 @@ mod first_cell {
                 saved_word: w.b.facts.extended.saved_word(),
                 barrier: true,
                 units: &[],
+                functions: None,
             },
         )
         .unwrap()
@@ -4379,6 +4390,7 @@ mod first_cell {
                 saved_word: w.b.facts.extended.saved_word(),
                 barrier: true,
                 units: &[],
+                functions: None,
             },
         )
         .unwrap();

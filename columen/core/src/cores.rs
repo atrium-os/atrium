@@ -53,7 +53,7 @@
 //! architecture layer, where the lock is.
 
 use crate::handle::{CapWord, Header, MapRecord};
-use crate::kernel::{Budget, Halt, Kernel, Progress, Stop};
+use crate::kernel::{Budget, GroupSet, Halt, Kernel, Progress, Stop};
 use crate::layout::{core_block as cb, slot, ADDRESS, MAX_CORES};
 use crate::mem::{Fault, Mem, Phys};
 use crate::object::TrapPage;
@@ -137,9 +137,19 @@ pub trait Hardware {
     /// from `vaddr` in the DMA domain. It has when it says so, which
     /// the architecture layer passes on with
     /// [`Kernel::iommu_answered`].
-    fn device_forget<M: Mem>(&mut self, mem: &M, domain: Header, vaddr: u64, bits: u8);
+    /// `groups` are the groups of devices attached to the domain
+    /// now, a bit each: a group taken from it by the same call was
+    /// told of first ([`Hardware::device_set`]).
+    fn device_forget<M: Mem>(
+        &mut self,
+        mem: &M,
+        domain: Header,
+        groups: &GroupSet,
+        vaddr: u64,
+        bits: u8,
+    );
     /// Tell the IOMMU to forget everything of the DMA domain.
-    fn device_forget_domain<M: Mem>(&mut self, mem: &M, domain: Header);
+    fn device_forget_domain<M: Mem>(&mut self, mem: &M, domain: Header, groups: &GroupSet);
     /// Tell the IOMMU that what the devices of this group ask goes
     /// through the DMA domain from now on, walked from the domain's
     /// top table, which is the second; or with none (the group is
@@ -178,8 +188,8 @@ impl Hardware for Never {
     fn interrupt(&mut self, _: u64) {}
     fn forget<M: Mem>(&mut self, _: &M, _: u32, _: Header, _: u64, _: u8) {}
     fn forget_space<M: Mem>(&mut self, _: &M, _: u32, _: Header) {}
-    fn device_forget<M: Mem>(&mut self, _: &M, _: Header, _: u64, _: u8) {}
-    fn device_forget_domain<M: Mem>(&mut self, _: &M, _: Header) {}
+    fn device_forget<M: Mem>(&mut self, _: &M, _: Header, _: &GroupSet, _: u64, _: u8) {}
+    fn device_forget_domain<M: Mem>(&mut self, _: &M, _: Header, _: &GroupSet) {}
     fn device_set<M: Mem>(&mut self, _: &M, _: u16, _: Option<(Header, Header)>) {}
     fn device_wait(&mut self, _: u64) {}
     fn load_root<M: Mem>(&mut self, _: &M, _: u32, _: Option<Header>) {}
@@ -1580,9 +1590,15 @@ impl<M: Mem> Kernel<M> {
                 Header::lookup(&self.mem, self.keys, space, born)?.ok_or(Fault::Corrupt(block))?;
             match (e.what, e.dma) {
                 (What::Space, false) => hw.forget_space(&self.mem, core, space),
-                (What::Space, true) if devices => hw.device_forget_domain(&self.mem, space),
+                (What::Space, true) if devices => {
+                    let groups = self.groups_of(space)?;
+                    hw.device_forget_domain(&self.mem, space, &groups);
+                }
                 (_, false) => hw.forget(&self.mem, core, space, e.vaddr, e.bits),
-                (_, true) if devices => hw.device_forget(&self.mem, space, e.vaddr, e.bits),
+                (_, true) if devices => {
+                    let groups = self.groups_of(space)?;
+                    hw.device_forget(&self.mem, space, &groups, e.vaddr, e.bits);
+                }
                 (_, true) => {}
             }
         }
