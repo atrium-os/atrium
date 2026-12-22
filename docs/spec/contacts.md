@@ -482,6 +482,16 @@ for the typing; `Chosen` adds the address, after `mail_compose::write::address`
 checks it. Without Contacts (no limend, Contacts not installed, refused, or
 the slot lost), the field is Mail's own text field with Mail's own
 completion, as before. Mail's manifest embeds `contact-field`. Owed: `Left`
-moves no focus yet (Pergola has no way to focus a node from outside a
-press), so Tab stays in the slot; Mail's Ctrl+Enter isn't heard while the
-slot has the keyboard. Test: `recipients_typed_in_contacts_show_as_chips_that_come_off`.
+(review C3e-L2, fixed): Tab out of the slot gives the keys back to Mail's
+window (`OP_WINDOW_FOCUS_PARENT`) and sends limend's `FocusOut`, and Mail
+focuses the widget after (or before) the slot with Pergola's new
+`App::focus_from(rect, backwards)` (moves focus only, grants nothing);
+Ctrl+Enter in the slot commits a whole value and gives the keys back, so
+the next Ctrl+Enter is Mail's Send with its own press. Test: `recipients_typed_in_contacts_show_as_chips_that_come_off`.
+
+**Review C3d/C3e taken in** (1a366bf66, d4096413d; no High or Medium).
+C3e-L1: Mail asks for a field slot only for a row on screen (Bcc once shown)
+and sends its people once, when the slot is attached; a refused or lost slot
+means Mail's own fields from then on in that window (limend already caps a
+parent at 16 embeds). C3e-L2: above. The chip conditions hold: candidates go
+one way, once; the slot sends nothing but committed values and focus.

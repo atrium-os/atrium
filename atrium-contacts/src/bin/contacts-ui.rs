@@ -335,6 +335,15 @@ fn main() {
             }
             Mode::Field(f) => {
                 for (key, shift, primary, chars) in typed {
+                    // Ctrl+Enter is the parent's (Mail's Send): what is typed
+                    // goes in if whole, then the keys go back to the parent,
+                    // where the next Ctrl+Enter is heard with its own press.
+                    if key == Key::Enter && primary {
+                        effects.extend(f.press(Press::Commit));
+                        let id = win.id();
+                        if let Err(e) = win.connection().window_focus_parent(id) { eprintln!("contacts-ui: frescod: {e}") }
+                        continue;
+                    }
                     if let Some(press) = field_press(key, shift, primary, &chars) { effects.extend(f.press(press)) }
                 }
                 for c in clicks {
@@ -351,6 +360,13 @@ fn main() {
             match e {
                 Effect::Album(req @ Request::Find { .. }) if !is_picker => { let _ = job_tx.send(Job::Find(req)); }
                 Effect::Album(req) => { let _ = job_tx.send(Job::Album(req)); }
+                // Tab out: the keys go back to the parent's window, and the
+                // parent focuses its next widget (limen.md §6).
+                Effect::Emit(ToParent::Left { back }) => {
+                    let id = win.id();
+                    if let Err(e) = win.connection().window_focus_parent(id) { eprintln!("contacts-ui: frescod: {e}") }
+                    if child.focus_out(embed, !back).is_err() { die("limend refused focus out") }
+                }
                 Effect::Emit(m) => {
                     if let ToParent::Picked { people } = &m { eprintln!("contacts-ui: picker answered {}", people.len()) }
                     if child.emit(embed, m.encode()).is_err() { die("limend refused our answer") }

@@ -233,3 +233,199 @@ Tests pass (4+6+1+7). No High or Medium.
    opened file goes to the decoder and is shown *before* anything is
    added, as §4 says. Add a test that opening a `.vcf` doesn't Put until
    the person confirms.
+
+## C2 recheck and the C3 plan (`ceba66a84`, `701f8e79c` §14)
+
+C2-L1 and L2 are fixed. `GetMany` takes at most 500 ids, `fetch` refuses
+a `next` that doesn't advance, and both export paths use it. A failed
+export truncates the file to 0. The release pin plan is recorded.
+
+**The plan changes CT-M1: the provider is Contacts' bundle in a
+provider mode, run as Contacts' instance uid.** I agree. What CT-M1
+needed was (1) Contacts keeps its console, and (2) no reader that spans
+personas. A per-embed provider as the persona's own Contacts uid,
+mounting only that persona's Album socket, meets both, and it is
+simpler than a second Album peer. Your question (a), whether this
+reopens anything, depends on these conditions:
+- **C3-M1. limend must know the provider by the channel it launched,
+  never by uid.** The console of the same persona's Contacts runs
+  arbitrary code *as the same uid*. If limend accepted a `Provide`/hello
+  for a Pinned role from any connection whose peer uid matches, a
+  console script could register as the field provider and see every
+  keystroke Mail's slot gets. Have `ExecRoleProvider` hand limend's end
+  of a socketpair to the spawned process, so limend binds the embed to
+  that fd and refuses Pinned roles on its listening socket outright.
+  frescod must also bind the slot surface to that process's
+  connection, not to the uid. Tests: a connection from a matching uid
+  that limend didn't spawn is refused for `contact-field` and
+  `contact-picker`.
+- **C3-L1. Provider mode should be read-only at albumd.** Provider and
+  window share a uid, so albumd can't tell them apart, and a bug in
+  provider mode (which also holds Mail's 200 history candidates) could
+  write to the book or persist Mail's history into it. Mount a second
+  endpoint into the provider jail, `contacts-read.sock`, that serves only
+  `Find` and `GetMany` with field projection. albumd tells them apart by
+  listener, not by peer. That's cheap, and it makes "the slot can only
+  look things up" a mount fact.
+
+**(b) What else keeps uncommitted text in the slot.** The message
+design is right (only `Chosen`, `Height`, `Left`). The other ways out
+are channels around the messages:
+- **Keys.** frescod must send keys to the focused slot surface *only*.
+  The parent window gets no Key event, no IME composition and no
+  "key happened" wake while the slot has focus. Add a frescod test.
+- **Height.** Derive it from committed chips only, never from how the
+  typed text wraps. Otherwise typing length leaks in 1–3 line steps.
+- **Pictures and accessibility.** Screenshot's `Family` already greys
+  another uid's slot in OwnWindow captures, so Mail's capture doesn't
+  get the slot. Keep the slot's accessibility nodes out of the parent's
+  tree as well, and say so in §14.
+- **Timing.** Send `Height` and `Left` only on the commit or the Tab,
+  never while typing.
+- **Clear/Candidates.** A parent can reset the field at any time; that
+  costs only the person's typing, which is fine. Make sure `Candidates`
+  never echoes back, so the parent can't learn which of its candidates
+  matched what was typed.
+
+## C3a and C3b (`a372d5a87`, `4a5bb4eff`)
+
+**C3-M1 holds.** A Pinned role takes the same cold-launch path as
+workers and panes. limend makes a socketpair, hands `theirs` to
+`launch_role`, binds the embed to `ours`, and passes the frescod
+embed-only connection down that channel. `provide()` still accepts only
+System roles, so a console with Contacts' uid has no way in; the daemon
+test and the Provide-for-Pinned mutant cover this. The two-way checks
+are right:
+- the first message must match the role;
+- the field takes only Candidates and Clear;
+- Pick spends a parent press within 2 s;
+- child answers must `fits()` and need the slot attached;
+- the picker answers once.
+
+**C3-L1 holds, without projection.** `serve_read` uses an exhaustive
+`reads_only()` match, so a new request variant has to be classified
+before it compiles. Writes and `Deleted` (the purge) are refused. The
+socket is mounted read-only and only in the provider jail. Sending whole
+cards over it is acceptable: the reader is Contacts' own code in its
+own uid, and `fits()` plus `Value` having no note or photo variant keep
+those out of the parent. ExecRoleProvider answers only limend, takes the
+persona from the registry entry of `serves`, checks the pin, `implements`
+and `[roles.pinned]`, and `as_role` drops every capability, storage and
+worker. Suites pass: limen 48+38+2, album 2+16. The portcullisd handler
+is a VM check.
+
+No new findings. For C3c, the side-channel list in the C3-plan section
+above is the checklist.
+
+## C3c contacts-ui (`358992b7a`)
+
+The rules are models you can test without a window, and they do what
+§14 says:
+- `project` keeps only the asked fields, at most 8 values, and drops a
+  value that isn't clean rather than mending it.
+- The picker answers once, with at most 64 people.
+- In the field, typing, Up/Down and Escape send nothing. Enter, comma
+  or semicolon commit; Tab commits text or sends `Left`.
+- Album is asked one request at a time, at most every 100 ms.
+- Candidates are merged after the book's and never echoed.
+- `Height` is never sent, because the field is a single line.
+
+Tests pass (8+1+6+1+7). No High or Medium.
+
+**Your questions.**
+1. *Is suggestion timing a leak?* Not through Limen. What's left is
+   frescod. **C3c-L1:** check that the parent gets no event at all when
+   the child's surface commits: no frame callback, no damage or
+   "slot changed" notice, and no change in the parent's own frame
+   pacing that it can observe. Otherwise keystroke timing reaches the
+   parent, and that alone can reveal much of what is typed. Add this to
+   the VM list next to the keys and a11y items, with a probe: a parent
+   that logs every event it gets while a person types in the slot
+   should log nothing.
+2. *Does `implements` open another launch path?* Not today, but only
+   because of limend. portcullisd's `worker_rule` lets an ExecInstance
+   with `serves` launch *any* app whose `implements` is non-empty, and
+   Contacts' full instance (Album's read-write socket, console grants)
+   would come up that way. limend's `admit_provider` →
+   `no_app_socket` refuses an app with `graphics`, and limend never
+   sends ExecInstance for a Pinned role, so it doesn't happen.
+   **C3c-L2:** make that hold in portcullisd as well. In
+   `worker_rule`'s implements closure, count only roles that are *not*
+   pinned (`[roles.pinned]` lists them), so an app whose only roles are
+   pinned is never started by ExecInstance-with-serves. Add a test.
+
+**C3c-L3.** Tab with typed text commits it as a value. That is what
+mail clients do, but it means a half-typed "jo" followed by Tab (to
+reach Subject) gives Mail a recipient "jo". For a value that isn't a
+valid address (Email) or number (Phone), send `Left` and keep the text
+in the slot instead of committing it. Then a value reaches the parent
+only when it is a real address the person meant to enter.
+
+## C3c Lows recheck, C3d Mail's picker (`b799866c9`, `2efccd94f`)
+
+C3c-L2 is fixed. `declares_role` ignores `PINNED_ROLES`, and a limen
+test keeps that list equal to the catalogue (the portcullisd closure is
+a VM or FreeBSD-host check). C3c-L3 is fixed: only `plausible` hand-typed
+values commit, and anything else on Tab sends `Left` and keeps the
+text. C3c-L1 is on the VM list.
+
+C3d is right. The picker is requested and `Pick` is sent in the same
+pass as the press, so limend can spend it. `people_picked` takes emails
+only, each through `write::address`. `add_people` replaces only the
+half-typed tail, removes duplicate addresses, and `format_list` quotes a
+name containing `, ; < > "` (dropping `"`), so a contact named
+`Evil, <x@y>` can't add a second recipient when the field is parsed
+again. A one-shot answer, Detached, or ChildLost ends the pick. The
+compose tests pass. No findings.
+
+**Your C3e question: Mail keeps the committed chips, and the slot holds
+only what is being typed.** That's the right split, and it doesn't leak.
+Mail already knows every committed value. Three conditions:
+- **C3e-1. Candidates go one way.** Mail sends its history once, in a
+  fixed order (frequency or recency), at most 200. Never add a
+  slot→parent "candidates for this prefix" request, because that hands
+  the prefix to Mail. If 200 isn't enough later, have Mail send more
+  (bounded), still with no prefix.
+- **C3e-2. Edge messages carry no text and fire only on an empty slot.**
+  Backspace at the start (delete the last chip) and Left-arrow at the
+  start (go into the chips) are things the slot reports. Send them only
+  when the slot's text is *empty*, as bare events like `Left`, so they
+  can't show whether anything is being typed.
+- **C3e-3. Editing a chip.** Clicking a chip to edit it can move that
+  value *into* the slot, since Mail already has it. The edited result
+  comes back only as a new `Chosen`. Mail's old completion popup on the
+  To field must be removed, not left running beside the slot.
+
+## C3e Mail's recipient fields in `contact-field` (`4b6349528`)
+
+C3e-1 to C3e-3 (above) are met. Candidates go one way, sent once:
+`mail_candidates` takes the most likely first, at most 200, addresses
+that pass `write::address`, and drops names with control or bidi
+characters. There is no prefix request from the slot. Committed values
+are Mail's own chips with a `×`. `Chosen` goes through `write::address`
+and then `add_people`. Mail's old completion stays only as the fallback
+when there is no slot. No High or Medium.
+
+**Your questions.**
+- **(a) Three slots, so three provider jails per compose.** Safe: each is
+  one-shot, read-only on Album, and in the same persona. It costs memory,
+  though, since a provider jail for every field of every open compose
+  window adds up. **C3e-L1:** ask for the Cc and Bcc slots only when those
+  rows are shown (most mails never open them), and check whether limend
+  caps live embeds per parent. If it doesn't, cap them (16, say), so a
+  window that keeps re-asking can't fill memory with provider jails.
+- **(b) 200 of Mail's people sent once per slot.** Fine. It is Mail's own
+  data going to the same persona's Contacts uid, which is read-only on
+  Album and can't store it, and the parent learns nothing back. Send them
+  only after the slot attaches, and not again on every Clear.
+
+**C3e-L2. Keyboard focus.** With `Left` not moving focus yet, Tab stays
+in the To slot, so a keyboard-only person can't get from To to Subject
+or send (Ctrl+Enter isn't heard either). That's an accessibility
+regression next to the old TextField. Until Pergola can move focus
+outside a press, keep the fallback TextField as the default for anyone
+who uses keyboard navigation, or let `Left` carry `Next`/`Prev` and have
+Mail move focus on the next frame through a Pergola focus request
+(that's a small Pergola addition: `App::focus(node)` outside a press, which
+moves focus and grants nothing). Also forward Ctrl+Enter from the slot
+as a bare `Submit` message with no text.

@@ -583,6 +583,31 @@ impl<V: View> App<V> {
         }
     }
 
+    /// Focus the first focusable, in Tab order, that comes after `from` in
+    /// reading order (lower, or on its line and to its right), or with
+    /// `backwards` the last one before it: where Tab goes on from something
+    /// that isn't Pergola's, an embedded slot that said focus left it.
+    /// Moves focus only; it grants nothing (no press). False when nothing
+    /// is there.
+    pub fn focus_from(&mut self, from: crate::geom::Rect, backwards: bool) -> bool {
+        let mid = from.y() + from.h() / 2.0;
+        let line = |r: crate::geom::Rect| (r.y() + r.h() / 2.0 - mid).abs() < from.h() / 2.0;
+        let after = |r: crate::geom::Rect| r.y() > mid || (line(r) && r.x() >= from.x() + from.w());
+        let before = |r: crate::geom::Rect| r.y() + r.h() < mid || (line(r) && r.x() + r.w() <= from.x());
+        let ids = self.focusables();
+        let rect = |id: NodeId| self.prev_tree.get(id).map(|n| n.rect());
+        let pick = if backwards {
+            ids.iter().rev().copied().find(|id| rect(*id).is_some_and(before))
+        } else {
+            ids.iter().copied().find(|id| rect(*id).is_some_and(after))
+        };
+        let Some(next) = pick else { return false };
+        self.focused = Some(next);
+        self.focus_visible = true;
+        self.touch();
+        true
+    }
+
     /// `handle_event` for a press frescod minted `activation` for: the
     /// handlers it reaches can spend it on a copy or paste
     /// ([`crate::clipboard`]).
@@ -867,6 +892,31 @@ mod tests {
             let fired = self.fired.clone();
             ctx.on_click(bg, move || fired.store(true, Ordering::SeqCst));
         }
+    }
+
+    #[test]
+    fn focus_goes_on_from_a_slot_in_reading_order() {
+        struct Rows;
+        impl View for Rows {
+            fn render(&self, ctx: &mut Ctx) {
+                for y in [0.0, 40.0, 80.0] {
+                    let id = ctx.add(Node::Rect { rect: Rect::new(0.0, y, 100.0, 30.0), fill: Color::rgba(0.0, 0.0, 0.0, 1.0), radius: 0.0 });
+                    ctx.focusable(id);
+                }
+            }
+        }
+        let mut app = App::new(Rows);
+        app.tick();
+        let ys = |app: &App<Rows>| app.focused().and_then(|f| app.tree().get(f)).map(|n| n.rect().y());
+        // A slot on the middle row's line, to the right of its field.
+        let slot = Rect::new(120.0, 40.0, 200.0, 30.0);
+        assert!(app.focus_from(slot, false));
+        assert_eq!(ys(&app), Some(80.0));
+        assert!(app.focus_from(slot, true));
+        assert_eq!(ys(&app), Some(40.0), "back: the field on its left");
+        assert!(app.focus_from(Rect::new(0.0, 40.0, 100.0, 30.0), true));
+        assert_eq!(ys(&app), Some(0.0));
+        assert!(!app.focus_from(Rect::new(0.0, 200.0, 10.0, 10.0), false), "nothing after");
     }
 
     #[test]

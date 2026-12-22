@@ -1,6 +1,7 @@
 # Backup (Horreum): proposal
 
-> Status: **proposal, 2026-12-22**, for review and Shankar's decisions (§9).
+> Status: **proposal, 2026-12-22**, reviewed (§10, no High; taken in),
+> waiting on Shankar's decisions (§9).
 > Nothing is built. The everyday-apps list's last tier-1 app
 > ([image-viewer.md](image-viewer.md) §8).
 
@@ -115,3 +116,28 @@ caches (left out by their manifests' `cache` folders), and a system image.
    server too in v1.
 3. **Restore key.** The recovery key wraps the persona keys on the disk
    (recommended, nothing new to remember), or a separate backup password.
+
+## 10. Review taken in (2026-12-22, docs/reviews/2026-12-22-backup-design-review.md)
+
+- **BK-M1, the disk's own keys.** A backup disk is a sealed Tessera volume
+  whose volume key has, besides the machine's Arca slot, a **recovery slot**
+  under the person's recovery key, so a new machine opens it. Every name,
+  version list and K_p envelope is inside the sealed layer: a thief sees
+  size, fullness and, between two images of the disk, how much changed and
+  when; no persona or machine names, counts or version times. A disk from
+  another machine is opened only through the FUSE probe. One person per disk.
+- **BK-M2, the gate is the kernel's.** The SEND ioctl behind the devfs node
+  refuses plain mode (it would decrypt), a domain that has no key group (not
+  a persona's), and a target that isn't a mounted backup volume; each
+  refusal has a test (B1).
+- **BK-M3, a disk is chosen by a press.** A disk gets a persona's K_p
+  envelope only when the person presses to use it for that persona, bound to
+  the disk's volume uuid, with the persona switches kept per disk.
+  `horreumd` never adopts a disk on its own.
+- Lows: removing a persona crypto-erases its backups (the envelopes and the
+  received group); every key generation a kept version still uses is kept;
+  stale pending sends are cleaned at the next attach; a disk whose versions
+  went backwards (an older image put back) is flagged, not written over.
+- The engine and key model stand: sealed send loses no dedupe, and with a
+  high-entropy recovery key the envelope is safe (a separate password would
+  need Argon2id and a strength floor, one more reason for §9.3 (a)).
