@@ -3559,14 +3559,24 @@ Review of 2de36fe (no High). Asked for and built:
     root task, a unit not started where the image waives. One test
     was sharpened (a full command buffer is given up after the looks
     it has). The one not found changes nothing seen.
+  - **The review of b485f96 and b4ba9d1 (no High; C-H5-4 closed):**
+    reads of an IOMMU's own function are fine. Taken: `off` waits,
+    bounded, until the unit's status says it reads no command and
+    writes no log before any other register is written (a unit the
+    firmware left with commands in flight must not have its table
+    moved under it), with a recorded unit that goes on running as
+    the test; a store into a unit's table through the kernel's
+    memory is refused, under test (owed since C-H2-6(a)); the loader
+    walks with or without an IVRS; its second walk says its count
+    on the serial port (C-H5-6 closed); the boot says where each
+    unit's registers are.
   - **C-H5-5 (Low, mine, open):** the units are not handed to the
     machine after the boot, the event log is off and the groups are
     counted but not kept: all three come with `Attach`. Until then
     a fault a blocked device causes is counted nowhere.
-  - **C-H5-6 (Low, mine, open):** the loader's second walk, after
-    the firmware is left, says nothing: a function that took bus
-    mastering back between the two walks is caught by the kernel's
-    look, which stops the boot, not by the loader.
+  - **C-H5-6 (Low, closed):** the loader's second walk, after the
+    firmware is left, said nothing. It says its count now; a
+    function that keeps the bit is still the kernel's to stop for.
 - **C-H5-1 (Low, mine, open):** `pci::groups` takes a bus that no
   bridge leads to for a root bus (it cannot tell several host
   bridges from a bridge whose bus numbers are broken without the

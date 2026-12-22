@@ -138,10 +138,10 @@ fn is_unit(iommus: &Iommus, f: &Function) -> bool {
 /// For the time between the firmware letting go and the IOMMU being
 /// on. It binds a device that obeys the bit; one that does not is
 /// what stays trusted for that time.
-pub fn quiet<C: Config>(config: &mut C, spaces: &ConfigSpaces, iommus: &Iommus) -> Quieted {
+pub fn quiet<C: Config>(config: &mut C, spaces: &ConfigSpaces, iommus: Option<&Iommus>) -> Quieted {
     let mut found = Quieted::default();
     each(config, spaces, |c, f| {
-        if is_unit(iommus, &f) {
+        if iommus.is_some_and(|iommus| is_unit(iommus, &f)) {
             return;
         }
         found.functions = found.functions.saturating_add(1);
@@ -904,7 +904,7 @@ mod tests {
             Err((0, number(0, 0, 0)))
         );
         assert!(space.writes.borrow().is_empty());
-        let quieted = quiet(&mut space, &spaces, &iommus);
+        let quieted = quiet(&mut space, &spaces, Some(&iommus));
         assert_eq!(
             quieted,
             Quieted {
@@ -937,7 +937,7 @@ mod tests {
         space.cards.insert(number(0, 6, 0), Card::new(0, 0x0004));
         let spaces = one_space(BASE, 0, 0);
         let iommus = iommus_with_unit(0, number(0, 31, 7));
-        let quieted = quiet(&mut space, &spaces, &iommus);
+        let quieted = quiet(&mut space, &spaces, Some(&iommus));
         assert_eq!(
             quieted,
             Quieted {

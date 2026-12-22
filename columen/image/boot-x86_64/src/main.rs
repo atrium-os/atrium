@@ -37,6 +37,7 @@ use columen_hal::handover::{entry_words, Handover, ENTRY_WORDS, MAX_ENTRIES, WOR
 use columen_hal::memory::{Free, Region};
 use columen_hal::paging::{self, Pages, HUGE, PAGE, STACK_TOP};
 use columen_hal::pci;
+use columen_hal::uart;
 use core::fmt::Write;
 use firmware::Firmware;
 use uefi_raw::table::boot::MemoryType;
@@ -155,24 +156,26 @@ impl acpi::Bytes for Itself {
     }
 }
 
-/// Configuration space and the IOMMUs as the firmware's tables name
-/// them, if they name both: only then does the kernel start an
-/// IOMMU and look at every function.
-fn devices(acpi_root: u64) -> Option<(ConfigSpaces, Iommus)> {
+/// Configuration space as the firmware's tables name it, and the
+/// IOMMUs if they name any. Without an IOMMU the walk is the same:
+/// an image for a machine that has none starts from the state the
+/// real one starts from, and a fault of the walk shows in both.
+fn devices(acpi_root: u64) -> Option<(ConfigSpaces, Option<Iommus>)> {
     let root = acpi::Root::find(&Itself, acpi_root).ok()?;
     let spaces = root.table(&Itself, b"MCFG").ok()??;
-    let iommus = root.table(&Itself, b"IVRS").ok()??;
-    Some((
-        ConfigSpaces::read(&Itself, &spaces).ok()?,
-        Iommus::read(&Itself, &iommus).ok()?,
-    ))
+    let iommus = match root.table(&Itself, b"IVRS") {
+        Ok(Some(iommus)) => Some(Iommus::read(&Itself, &iommus).ok()?),
+        Ok(None) => None,
+        Err(_) => return None,
+    };
+    Some((ConfigSpaces::read(&Itself, &spaces).ok()?, iommus))
 }
 
 /// Take from every function the right to start transfers, bridges
 /// included, the IOMMUs' own functions left alone, and read each
 /// back.
-fn quiet((spaces, iommus): &(ConfigSpaces, Iommus)) -> pci::Quieted {
-    let driven = Driven::of(Some(spaces), Some(iommus));
+fn quiet((spaces, iommus): &(ConfigSpaces, Option<Iommus>)) -> pci::Quieted {
+    let driven = Driven::of(Some(spaces), iommus.as_ref());
     // SAFETY: the value goes to `Reach::new` with that list and to
     // nothing else, and `Reach` lets through configuration space as
     // the firmware's own table places it and no other address; the
@@ -180,7 +183,7 @@ fn quiet((spaces, iommus): &(ConfigSpaces, Iommus)) -> pci::Quieted {
     // address, as they map all the firmware itself reaches; nothing
     // there is memory.
     let raw = unsafe { columen_arch_x86_64::Devices::as_the_firmware_maps() };
-    pci::quiet(&mut Reach::new(raw, driven), spaces, iommus)
+    pci::quiet(&mut Reach::new(raw, driven), spaces, iommus.as_ref())
 }
 
 /// One line of text on the stack.
@@ -244,8 +247,8 @@ struct Ready {
     /// Where the first program's file is, and how many bytes.
     task: u64,
     task_bytes: u64,
-    /// Configuration space and the IOMMUs, if the tables name both.
-    devices: Option<(ConfigSpaces, Iommus)>,
+    /// Configuration space, if the tables name it, and the IOMMUs.
+    devices: Option<(ConfigSpaces, Option<Iommus>)>,
 }
 
 fn prepare(firmware: &Firmware) -> Result<Ready, &'static str> {
@@ -443,10 +446,22 @@ extern "efiapi" fn efi_main(image: Handle, table: *const SystemTable) -> Status 
         return firmware::FAILED;
     };
     // Again, for what the firmware's drivers switched back on while
-    // they were told to stop. Nothing can be said of it here; the
-    // kernel looks at every function and says.
+    // they were told to stop. The firmware's console went with the
+    // firmware: this is said on the port the kernel speaks on next.
+    // A function that keeps the bit is the kernel's to stop for,
+    // which looks at every one before it touches an IOMMU.
     if let Some(devices) = &ready.devices {
-        let _ = quiet(devices);
+        let quieted = quiet(devices);
+        // SAFETY: of the value only the I/O ports are used, which
+        // need no map; boot services are left, so no driver of the
+        // firmware writes to the port between these bytes.
+        let io = unsafe { columen_arch_x86_64::Core::take(0) }.io();
+        let mut serial = uart::Serial::start(io, uart::COM1);
+        let _ = writeln!(
+            serial,
+            "columen-boot: after the firmware, bus mastering taken from {} more of {} functions",
+            quieted.cleared, quieted.functions
+        );
     }
     // The firmware's descriptors become the hand-over's entries in
     // place. An entry is four words and a descriptor at least five

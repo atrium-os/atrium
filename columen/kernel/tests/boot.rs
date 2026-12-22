@@ -103,9 +103,15 @@ struct Model {
     sticky: u64,
     /// The units read their commands and answer nothing.
     mute: bool,
+    /// How many looks at its status a unit that was reading commands
+    /// takes to stop once it is switched off.
+    winds: u32,
+    /// How many of them are left.
+    winding: u32,
 }
 
 const UNIT_CONTROL: u64 = 0x18;
+const UNIT_STATUS: u64 = 0x2020;
 const UNIT_HEAD: u64 = 0x2000;
 const UNIT_TAIL: u64 = 0x2008;
 
@@ -175,6 +181,15 @@ impl columen_hal::devices::Raw for Wires {
         if at & 0x7_ffff == UNIT_CONTROL {
             value |= m.sticky;
         }
+        if at & 0x7_ffff == UNIT_STATUS {
+            let control = at - UNIT_STATUS + UNIT_CONTROL;
+            if m.registers.get(&control).unwrap_or(&0) & 0x1000 != 0 {
+                value |= 0x10;
+            } else if m.winding > 0 {
+                m.winding -= 1;
+                value |= 0x10;
+            }
+        }
         m.made.push(('r', at, 8, value, stores));
         value
     }
@@ -188,8 +203,14 @@ impl columen_hal::devices::Raw for Wires {
         let stores = self.memory.stores.borrow().len();
         let mut m = self.model.borrow_mut();
         m.made.push(('w', at, 8, value, stores));
-        m.registers.insert(at, value);
         let unit = at & !0x7_ffff;
+        if at - unit == UNIT_CONTROL
+            && value & 0x1000 == 0
+            && m.registers.get(&at).unwrap_or(&0) & 0x1000 != 0
+        {
+            m.winding = m.winds;
+        }
+        m.registers.insert(at, value);
         let on = m.registers.get(&(unit + UNIT_CONTROL)).unwrap_or(&0) & 0x1001 == 0x1001;
         if at - unit != UNIT_TAIL || !on {
             return;
@@ -5395,6 +5416,8 @@ fn the_iommu_is_on_with_every_device_blocked_before_anything_is_handed_out() {
         let mut model = m.wires.model.borrow_mut();
         model.registers.insert(IOMMU_UNIT + UNIT_CONTROL, 0x1001);
         model.registers.insert(IOMMU_UNIT, 0x7fff_0000 | 0x1ff);
+        // It takes a while to stop reading the firmware's commands.
+        model.winds = 1000;
     }
     let (booted, log) = run(&mut m);
     let b = booted.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
@@ -5412,6 +5435,27 @@ fn the_iommu_is_on_with_every_device_blocked_before_anything_is_handed_out() {
     assert_eq!(units.len(), 1);
     let unit = units[0];
     assert_eq!(unit.registers, IOMMU_UNIT);
+    assert!(
+        log.contains(&format!(
+            "columen: an iommu's registers are at {IOMMU_UNIT:#x}, its table at {:#x}",
+            unit.table
+        )),
+        "{log}"
+    );
+    // What the unit reads is out of the kernel proper's reach: a
+    // fault there cannot write an entry that lets a device through.
+    for at in [
+        unit.table,
+        unit.table + columen_hal::amdvi::TABLE_BYTES - 8,
+        unit.commands,
+        unit.commands + 0xff8,
+        unit.answer,
+    ] {
+        let at = columen_core::Phys::new(at).unwrap();
+        assert!(columen_core::Mem::load(b.kernel.mem(), at).is_err());
+        let mut mem = b.kernel.mem().clone();
+        assert!(columen_core::Mem::store(&mut mem, at, 0).is_err());
+    }
     assert_eq!(
         (started.were_on, started.functions, started.groups),
         (1, 3, 3)
@@ -5456,6 +5500,16 @@ fn the_iommu_is_on_with_every_device_blocked_before_anything_is_handed_out() {
         ]
     );
     assert!(unit_writes[1].3 - unit_writes[0].3 > 65536 * 4);
+    // It was waited for until it had stopped, before its table's
+    // address was changed.
+    let waited = made[unit_writes[0].0..unit_writes[1].0]
+        .iter()
+        .filter(|a| (a.0, a.1) == ('r', IOMMU_UNIT + UNIT_STATUS))
+        .map(|a| a.3)
+        .collect::<Vec<_>>();
+    assert_eq!(waited.len(), 1001);
+    assert_eq!(waited.last(), Some(&0));
+    assert!(waited[..1000].iter().all(|status| *status == 0x10));
     assert_eq!(unit_writes[6].3, unit_writes[1].3);
     assert_eq!(m.memory.load(unit.commands), wait[0]);
     assert_eq!(m.memory.load(unit.commands + 8), 1);
@@ -5588,14 +5642,27 @@ fn an_iommu_that_cannot_be_relied_on_stops_the_boot() {
     assert_eq!(stopped(&mut m), Why::Unit(IOMMU_UNIT, Refused::StaysOn(1)));
     assert_eq!(unit_writes(&m), [(0x18, 0)]);
 
-    // A control register that does not read as written.
+    // A control register that does not read as written: a unit
+    // with anything set is switched off first, and this one keeps
+    // the bit.
     let mut m = one_iommu();
     m.wires.model.borrow_mut().sticky = 4;
+    assert_eq!(stopped(&mut m), Why::Unit(IOMMU_UNIT, Refused::StaysOn(4)));
+    assert_eq!(unit_writes(&m), [(0x18, 0)]);
+
+    // A unit the firmware left reading commands, which goes on
+    // after it is switched off: no other register of it is written.
+    let mut m = one_iommu();
+    {
+        let mut model = m.wires.model.borrow_mut();
+        model.registers.insert(IOMMU_UNIT + UNIT_CONTROL, 0x1001);
+        model.winds = u32::MAX;
+    }
     assert_eq!(
         stopped(&mut m),
-        Why::Unit(IOMMU_UNIT, Refused::Control(0x1005))
+        Why::Unit(IOMMU_UNIT, Refused::StillRuns(0x10))
     );
-    assert_eq!(unit_writes(&m).last(), Some(&(0x18, 0x1001)));
+    assert_eq!(unit_writes(&m), [(0x18, 0)]);
 
     // A unit that answers nothing.
     let mut m = one_iommu();
