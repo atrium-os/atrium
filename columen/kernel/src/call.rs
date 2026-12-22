@@ -322,6 +322,12 @@ fn invoke<M: Mem>(
         Method::IommuControlMakeDomain => k
             .make_dma_domain(m.slot(k, root, 0)?, on, m.slot(k, root, 1)?)
             .map(done),
+        Method::IommuControlIssueDevice => {
+            let group = u16::try_from(m.value(0)?).map_err(|_| Error::BadArgument)?;
+            k.issue_device(on, group, m.slot(k, root, 1)?).map(done)
+        }
+        Method::DmaDomainAttach => k.attach(on, m.slot(k, root, 0)?).map(done),
+        Method::DmaDomainDetach => k.detach_from(on, m.slot(k, root, 0)?).map(done),
         Method::SchedControlConfigure => {
             let time = match m.value(1)? {
                 0 => false,

@@ -266,11 +266,11 @@ pub struct Groups {
     pub count: u16,
 }
 
-/// The most groups of devices a system has.
-pub const MOST_GROUPS: u16 = 256;
 /// The words of a bit for each group.
 const GROUP_WORDS: usize = 4;
-const _: () = assert!(MOST_GROUPS as usize == GROUP_WORDS * 64);
+/// The most groups of devices a system has: a bit each in that many
+/// words.
+pub const MOST_GROUPS: u16 = 64 * 4;
 
 impl Groups {
     fn bytes(&self) -> Option<u64> {

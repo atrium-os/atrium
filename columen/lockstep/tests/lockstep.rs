@@ -86,7 +86,7 @@ const KERNEL_HALF_WORDS: u64 = 256;
 /// The Device objects of a world with the control objects: a header
 /// for each group of devices, after the kernel's half.
 const GROUP_HEADERS: u64 =
-    (KERNEL_HALF_BASE + KERNEL_HALF_WORDS * 8 + HEADER_BYTES - 1) / HEADER_BYTES * HEADER_BYTES;
+    (KERNEL_HALF_BASE + KERNEL_HALF_WORDS * 8).div_ceil(HEADER_BYTES) * HEADER_BYTES;
 const GROUPS: usize = 2;
 const _: () = assert!(GROUP_HEADERS + GROUPS as u64 * HEADER_BYTES <= MEMORY2_BASE);
 const WORDS: usize = ((MEMORY2_BASE + (1 << MEMORY2_BITS) - BASE) / 8) as usize;
@@ -10149,4 +10149,159 @@ fn a_mapping_of_a_destroyed_space_is_named_though_its_table_left_before() {
     ));
     assert_eq!(w.model.obj_view(object(&w, frame)).unwrap().held, 1);
     w.settle();
+}
+
+/// A device gets through to a domain only while the IOMMU has it that
+/// the device's group stands behind the domain. The calls that change
+/// that return when the IOMMU has taken the change in, and until then
+/// the IOMMU may go by what it read before: a device taken away still
+/// gets through, in the model and on the hardware alike.
+#[test]
+fn a_device_gets_through_while_the_iommu_has_its_group_behind_the_domain() {
+    let (mut w, second, third, fourth) = dma_world_in(Box::new(World::boot_cores(false)));
+    let (domain, device) = (slot(third, 2), slot(third, 6));
+    let leaf_obj = object(&w, slot(fourth, 3));
+    let frame = slot(second, 5);
+    let map = Op::Map(frame, domain, leaf_obj, Access::Read, None);
+    assert_eq!(by(&mut w, 0, map), JoinOutcome::Done);
+    assert!(w.device_touch(frame));
+    let sets = w.cored().hw.device_sets;
+
+    // What is refused changes nothing and tells the IOMMU nothing.
+    let control = S::iommu_control_slot();
+    for (op, error) in [
+        (Op::Attach(domain, device), Error::AlreadyMapped),
+        (
+            Op::IssueDevice(control, 0, slot(fourth, 6)),
+            Error::AlreadyMapped,
+        ),
+        (
+            Op::IssueDevice(control, GROUPS as u16, slot(fourth, 6)),
+            Error::BadArgument,
+        ),
+        (Op::IssueDevice(control, 1, device), Error::OccupiedSlot),
+        (
+            Op::IssueDevice(domain, 1, slot(fourth, 6)),
+            Error::WrongKind,
+        ),
+        (Op::Attach(device, domain), Error::WrongKind),
+        (Op::Detach(domain, frame), Error::WrongKind),
+    ] {
+        assert_eq!(by(&mut w, 2, op), JoinOutcome::Refused(error));
+    }
+    assert_eq!(w.cored().hw.device_sets, sets);
+
+    // Taken away: the call waits for the IOMMU and for nobody else's
+    // sake, and the device gets through until the IOMMU has answered.
+    assert_eq!(
+        by(&mut w, 1, Op::Detach(domain, device)),
+        JoinOutcome::Waiting
+    );
+    assert_eq!(w.cored().hw.device_sets, sets + 1);
+    assert_eq!(w.cored().hw.table[0], None);
+    assert!(w.kernel.record(1).unwrap().waiting >> 63 == 1);
+    for core in 0..CORES {
+        w.serve(core);
+    }
+    assert_eq!(w.retire(1), Some(JoinOutcome::Waiting));
+    assert!(w.device_touch(frame));
+    assert_eq!(w.cached_touch(None, frame), Some(true));
+    assert!(w.iommu_serve());
+    assert_eq!(w.retire(1), Some(JoinOutcome::Done));
+    assert!(!w.device_touch(frame));
+    assert_eq!(w.cached_touch(None, frame), Some(false));
+    assert_eq!(
+        by(&mut w, 0, Op::Detach(domain, device)),
+        JoinOutcome::Refused(Error::NotMapped)
+    );
+
+    // Attached again: the same wait, and then it gets through. The
+    // mapping was there all along.
+    assert_eq!(
+        by(&mut w, 2, Op::Attach(domain, device)),
+        JoinOutcome::Waiting
+    );
+    let domain_at = w.headers[&object(&w, domain).0].at().raw();
+    assert_eq!(w.cored().hw.table[0], Some(domain_at));
+    assert_eq!(w.settle_one(2), Ok(true));
+    assert!(w.device_touch(frame));
+
+    // The device's last capability goes: the same as taking it away,
+    // and the group can be issued again, attached to nothing.
+    assert_eq!(by(&mut w, 0, Op::Delete(device, 10)), JoinOutcome::Waiting);
+    assert_eq!(w.cored().hw.table[0], None);
+    assert!(w.device_touch(frame));
+    assert_eq!(w.settle_one(0), Ok(true));
+    assert!(!w.device_touch(frame));
+    assert_eq!(
+        by(&mut w, 1, Op::IssueDevice(control, 0, device)),
+        JoinOutcome::Done
+    );
+    assert!(!w.device_touch(frame));
+    assert_eq!(
+        by(&mut w, 1, Op::Attach(domain, device)),
+        JoinOutcome::Waiting
+    );
+    assert_eq!(w.settle_one(1), Ok(true));
+    assert!(w.device_touch(frame));
+
+    // The domain's last capability goes: its device is blocked, the
+    // IOMMU is told so before it is told to forget the domain, and
+    // the device object stays, to stand behind another domain.
+    assert_eq!(by(&mut w, 2, Op::Delete(domain, 10)), JoinOutcome::Waiting);
+    assert_eq!(w.cored().hw.table[0], None);
+    let pending = &w.cored().hw.pending;
+    let entry = pending
+        .iter()
+        .position(|c| matches!(c, DeviceCommand::Entry(0)))
+        .unwrap();
+    let forgot = pending
+        .iter()
+        .position(|c| matches!(c, DeviceCommand::Domain(d) if *d == domain_at))
+        .unwrap();
+    assert!(entry < forgot, "{pending:?}");
+    assert_eq!(w.settle_one(2), Ok(true));
+    assert_eq!(w.model.attached_to(object(&w, device)), None);
+    assert_eq!(w.cored().hw.entries, [None; GROUPS]);
+}
+
+/// With one core and no record kept, the same calls change the same
+/// things and wait for nothing.
+#[test]
+fn devices_are_issued_attached_and_taken_away_alike_in_both() {
+    let (mut w, _, third, fourth) = dma_world();
+    let (domain, device) = (slot(third, 2), slot(third, 6));
+    let control = S::iommu_control_slot();
+    let other = slot(fourth, 6);
+    assert_eq!(w.apply(&Op::Attach(domain, device)), Err("AlreadyMapped"));
+    assert_eq!(
+        w.apply(&Op::IssueDevice(control, 0, other)),
+        Err("AlreadyMapped")
+    );
+    assert_eq!(w.apply(&Op::IssueDevice(control, 1, other)), Ok(true));
+    assert_eq!(
+        w.apply(&Op::IssueDevice(control, 2, other)),
+        Err("BadArgument")
+    );
+    assert_eq!(w.apply(&Op::Detach(domain, other)), Err("NotMapped"));
+    assert_eq!(w.apply(&Op::Attach(domain, other)), Ok(true));
+    assert_eq!(w.model.devices_of(object(&w, domain)), Some(2));
+    // A copy without the write right attaches and detaches nothing.
+    assert_eq!(w.apply(&Op::Detach(domain, device)), Ok(true));
+    assert_eq!(w.apply(&Op::Delete(device, 10)), Ok(true));
+    assert_eq!(w.apply(&Op::Copy(other, device, Rights::READ)), Ok(true));
+    assert_eq!(w.apply(&Op::Detach(domain, device)), Err("NoRights"));
+    assert_eq!(w.apply(&Op::Attach(domain, device)), Err("NoRights"));
+    // The domain goes, and its device is attached to nothing; the
+    // device goes when both capabilities have, and comes again.
+    assert_eq!(w.apply(&Op::Delete(domain, 10)), Ok(true));
+    assert_eq!(w.model.attached_to(object(&w, other)), None);
+    assert_eq!(w.apply(&Op::Delete(other, 10)), Ok(true));
+    assert_eq!(
+        w.apply(&Op::IssueDevice(control, 1, other)),
+        Err("AlreadyMapped")
+    );
+    assert_eq!(w.apply(&Op::Delete(device, 10)), Ok(true));
+    assert_eq!(w.apply(&Op::IssueDevice(control, 1, other)), Ok(true));
+    assert!(w.seen.devices_again > 0);
 }

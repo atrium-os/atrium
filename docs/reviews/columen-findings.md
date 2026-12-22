@@ -3588,6 +3588,31 @@ Review of 2de36fe (no High). Asked for and built:
   - **C-H5-6 (Low, closed):** the loader's second walk, after the
     firmware is left, said nothing. It says its count now; a
     function that keeps the bit is still the kernel's to stop for.
+- **`Attach` and `Detach` in the model and the kernel code (H5-7),
+  built, not yet reviewed.** Hal spec §5e, "H5-7 as built". Three
+  departures from the reviewed note, each mine and open for the
+  review: (1) a Device is issued by `IommuControl.IssueDevice(group)`
+  and not handed over at boot (the root CNode cannot be counted on to
+  hold 256 capabilities; found when the lockstep worlds, whose root
+  has seven slots, had no room for one); (2) an attachment takes no
+  entry in a record: the groups a call changed are a bit each beside
+  the record, and the hardware is told where each stands when the
+  record is posted; (3) `Attach` waits for the IOMMU as `Detach` does.
+  - **C-H5-8 (Medium, mine, open):** the hardware layer's
+    `device_set` writes no device table entry yet and the kernel
+    boots with no groups: on a machine every device is still blocked,
+    and nothing but the lockstep mock has checked the order "entry
+    first, then the domain forgotten". Next step.
+  - **C-H5-9 (Low, mine, open):** `Attach` does not yet refuse a
+    group with a unity range or read the group's path again (H5-14):
+    both need the groups kept after boot, which comes with C-H5-8.
+  - **C-H5-10 (Low, mine, open):** a Device that is issued again while
+    a record that took the old one away is unanswered can be attached
+    at once. The IOMMU may then still go by the old entry until that
+    record is answered; the model lets it (a touch through the old
+    domain is still enabled), and the old domain's memory is held by
+    its record. Named so the review can say whether `IssueDevice`
+    should wait instead.
 - **C-H5-1 (Low, mine, open):** `pci::groups` takes a bus that no
   bridge leads to for a root bus (it cannot tell several host
   bridges from a bridge whose bus numbers are broken without the
