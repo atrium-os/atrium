@@ -1,8 +1,9 @@
 # Notes (`atrium-notes`, `org.atrium.notes`)
 
 > **Status.** Accepted 2026-12-22 (§8: private store, `notes` only in
-> Notes' own console, locked notes later); reviewed (§9); N1 storage and
-> N2 the window built (§9b), not yet on frescod; N3 next.
+> Notes' own console, locked notes later); reviewed (§9); N1 storage, N2
+> the window (§9b) and N3 Export/Import and the `notes` command (§9c)
+> built, not yet on frescod or in a VM.
 > Item 7 of the everyday-apps list (image-viewer.md §8).
 
 ## 1. What it is
@@ -205,4 +206,48 @@ and Import through the picker, `--check`, a bundle script, the HANDOFF row.
   / put back / Empty with Cancel, checklist keys keep the caret, a refused
   save keeps the words, a second Notes only reads. Positive control:
   without the save on switching, the switching test fails.
+
+### 9b.1 N2 review taken in (2026-12-22)
+
+M1: search no longer refolds every note on each edit. `Run` keeps each
+note's folded text (at most 64 MiB more) and the set of notes that match;
+a changed note is refolded alone (`set_text`), and every note is filtered
+again only when the search changes. Test
+`searching_while_typing_stays_quick_over_many_notes` (100 edits with a
+search over about 16 MiB of notes, under 2 s in a debug build); the old
+code ran for more than 10 minutes on it. L1: a refused save waits 5 s,
+then 10, doubling to a minute, before trying again unless the note is
+edited (`a_refused_save_waits_before_trying_again`, which fails without
+the wait). L2: `edit_line` slices with `get` and gives up on a bad range.
+A second Notes says "read-only, may be out of date". The list shows a
+note's title as typed, not as last saved.
+
+## 9c. N3 as built (2026-12-22)
+
+- Export and Import (palette, `pick.rs`): the system picker, as in Text
+  Editor; each descriptor is paired only with its own answer. Export
+  writes the note as it is in the window (saved or not), named from its
+  title with no `/`, `\`, `:`, controls or bidi, at most 60 characters,
+  `.md`. Import reads a regular file only, at most 1 MiB, UTF-8 without
+  NUL, as a new note. Both run on the worker. File names are shown with
+  their control characters visible.
+- `notes` (`src/cli.rs`, `src/bin/notes.rs`): `list [--deleted]`, `show`,
+  `new TEXT…|-`, `import FILE…`, `export`, `delete`, `restore`; ids by a
+  unique start of at least 4 hex digits. Same store, lock and bounds as
+  the window. To a terminal, a note's control and bidi characters are
+  shown, never sent (a note can't drive the terminal or ask it for
+  anything); to a file or pipe, the text as is.
+- portcullisd: an app console's `PATH` is the toolbox, then the app's own
+  `/bin` (homes.md §4), so `notes` runs by name. Generic: any app's
+  bundle commands, as the app's uid.
+- `scripts/notes-bundle.sh` installs the window and `bin/notes`; no system
+  grant.
+- Known limit: while the window is open it holds the lock, so `notes`
+  only reads (`list`, `show`, `export`) and says why. Later, if wanted:
+  the window takes the lock only to write and rereads the index when it
+  changed.
+- Tests: 5 for the command (`tests/cli.rs`; a note with OSC and bidi
+  shown to a terminal, which fails without `visible`), 3 more window
+  tests (Export and Import, the backoff, the search timing), 2 for the
+  picker's routing and names.
 

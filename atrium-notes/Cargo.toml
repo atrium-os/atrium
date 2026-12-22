@@ -14,6 +14,7 @@ path = "src/lib.rs"
 atrium-chrome = { path = "../atrium-chrome" }
 fresco-client = { path = "../fresco-client" }
 libc = "0.2"
+limen = { path = "../limen" }
 pergola = { path = "../pergola" }
 
 [dev-dependencies]

@@ -81,7 +81,7 @@ impl Refused {
             Refused::NoSuchNote => "That note isn't here any more".into(),
             Refused::NotText(why) => format!("It isn't a note: {why}"),
             Refused::Io(e) => format!("Couldn't save: {e}"),
-            Refused::ReadOnly => "Notes is open elsewhere, so this one only reads".into(),
+            Refused::ReadOnly => "Notes is open elsewhere, so this one only reads and may be out of date".into(),
         }
     }
 }

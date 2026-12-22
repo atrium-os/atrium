@@ -87,6 +87,7 @@ dependencies = [
  "atrium-chrome",
  "fresco-client",
  "libc",
+ "limen",
  "pergola",
  "tempfile",
 ]

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use atrium_notes::store::{Refused, Store};
-use atrium_notes::ui::{Action, Effect, Msg, NotesView, Run, SAVE_AFTER};
+use atrium_notes::ui::{Action, Effect, Msg, NotesView, Run, RETRY_FIRST, SAVE_AFTER};
 use pergola::node::Node;
 use pergola::App;
 
@@ -19,6 +19,10 @@ struct Rig {
     view: NotesView,
     app: App<NotesView>,
     run: Run,
+    /// Picker asks, as the binary would get them.
+    picks: Vec<Effect>,
+    /// When saves are refused, as with a full disk.
+    refuse: bool,
 }
 
 impl Rig {
@@ -39,18 +43,23 @@ impl Rig {
         let view = NotesView::new((960.0, 640.0), dirty.clone());
         let app = App::new_with_flag(view.clone(), dirty);
         let run = Run::new(view.clone(), store.clone(), false);
-        let mut r = Rig { _dir: dir, store, view, app, run };
+        let mut r = Rig { _dir: dir, store, view, app, run, picks: Vec::new(), refuse: false };
         r.frame();
         r
     }
 
     /// Run what the binary's worker would, at once.
     fn effects(&mut self, es: Vec<Effect>) -> usize {
-        let n = es.len();
+        let mut n = 0;
         for e in es {
-            let Effect::Save { id, text, version } = e;
-            let got = self.store.lock().unwrap().write(&id, &text, T + 100);
-            self.run.msg(Msg::Saved { id, version, got });
+            let Effect::Save { id, text, version } = e else {
+                self.picks.push(e);
+                continue;
+            };
+            n += 1;
+            let got = if self.refuse { Err(Refused::Io("No space left on device".into())) } else { self.store.lock().unwrap().write(&id, &text, T + 100) };
+            let more = self.run.msg(Msg::Saved { id, version, got });
+            n += self.effects(more);
         }
         n
     }
@@ -217,4 +226,79 @@ fn a_second_notes_only_reads() {
     r.act(Action::New);
     assert!(r.says(&Refused::ReadOnly.words()));
     drop(owner);
+}
+
+#[test]
+fn a_refused_save_waits_before_trying_again() {
+    let mut r = Rig::with(&["note"]);
+    r.refuse = true;
+    r.typing("x");
+    let t0 = Instant::now();
+    r.tick(t0);
+    assert_eq!(r.tick(t0 + SAVE_AFTER), 1);
+    assert!(r.says("No space left"));
+    // Not every frame: nothing for the next few seconds.
+    let tried: usize = (1..200).map(|i| r.tick(t0 + SAVE_AFTER + Duration::from_millis(16 * i))).sum();
+    assert_eq!(tried, 0, "a refused save isn't retried every frame");
+    // After 5 s, again; refused again, the pause doubles to 10 s.
+    let t1 = t0 + SAVE_AFTER + RETRY_FIRST;
+    assert_eq!(r.tick(t1), 1);
+    assert_eq!(r.tick(t1 + Duration::from_secs(9)), 0);
+    assert_eq!(r.tick(t1 + Duration::from_secs(10)), 1);
+    // An edit tries again after the usual pause, and it goes through.
+    r.typing("y");
+    let t2 = t1 + Duration::from_secs(11);
+    r.tick(t2);
+    r.refuse = false;
+    assert_eq!(r.tick(t2 + SAVE_AFTER), 1);
+    assert_eq!(r.on_disk(), vec!["xynote"]);
+}
+
+#[test]
+fn searching_while_typing_stays_quick_over_many_notes() {
+    // About 16 MiB of notes, and a short one being typed in.
+    let big = "lorem ipsum dolor sit amet ".repeat(31_000);
+    let mut notes: Vec<String> = (0..20).map(|i| format!("Big {i}\n{big}")).collect();
+    notes.push("Short".into());
+    let refs: Vec<&str> = notes.iter().map(String::as_str).collect();
+    let mut r = Rig::with(&refs);
+    r.view.search.update(|t| t.set_text("short"));
+    r.tick(Instant::now());
+    assert_eq!(r.titles(), vec!["Short"]);
+    let short = r.view.shown.read(|s| s.rows[0].id);
+    r.act(Action::Select(short));
+    let start = Instant::now();
+    for _ in 0..100 {
+        r.typing("k");
+        r.tick(Instant::now());
+    }
+    let took = start.elapsed();
+    assert_eq!(r.titles(), vec!["kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkShort".to_string()]
+        .into_iter().map(|t| t.chars().take(80).collect::<String>()).collect::<Vec<_>>(), "still found as it changes");
+    assert!(took < Duration::from_secs(2), "100 edits took {took:?}: the search refolds every note");
+}
+
+#[test]
+fn import_and_export_through_the_picker() {
+    let mut r = Rig::with(&["Trip: Goa/Kerala\nbook"]);
+    r.act(Action::Export);
+    let Some(Effect::PickExport { name, text, .. }) = r.picks.pop() else { panic!("no export asked") };
+    assert_eq!(name, "Trip- Goa-Kerala.md");
+    assert_eq!(text, "Trip: Goa/Kerala\nbook");
+    r.run.msg(Msg::Exported { name: name.clone(), got: Ok(()) });
+    r.frame();
+    assert!(r.says("Exported to Trip- Goa-Kerala.md"));
+    r.typing("unsaved ");
+    r.act(Action::Import);
+    assert_eq!(r.picks.pop(), Some(Effect::PickImport));
+    let es = r.run.msg(Msg::Imported { name: "list\u{1b}.md".into(), got: Ok("Imported list\n- [ ] a".into()) });
+    assert!(r.says("Imported list^[.md"), "the file name's controls are shown, not sent");
+    assert_eq!(r.effects(es), 1, "the note being typed is saved before the switch");
+    r.frame();
+    assert_eq!(r.text(), "Imported list\n- [ ] a");
+    assert!(r.on_disk().contains(&"unsaved Trip: Goa/Kerala\nbook".to_string()));
+    let es = r.run.msg(Msg::Imported { name: "bad.bin".into(), got: Err("it isn't UTF-8 text".into()) });
+    assert!(es.is_empty());
+    r.frame();
+    assert!(r.says("bad.bin wasn't imported: it isn't UTF-8 text"));
 }

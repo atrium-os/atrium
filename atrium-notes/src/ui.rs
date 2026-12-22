@@ -3,7 +3,7 @@
 //! window never waits on the disk: a save is an [`Effect`] the binary runs
 //! on its worker, and its answer comes back as a [`Msg`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -35,6 +35,10 @@ pub const SAVE_AFTER: Duration = Duration::from_secs(1);
 /// A note over [`BIG`] bytes is saved at most this often while typed.
 pub const BIG_EVERY: Duration = Duration::from_secs(10);
 pub const BIG: usize = 64 << 10;
+/// After a refused save, the first pause before trying again, and the
+/// longest.
+pub const RETRY_FIRST: Duration = Duration::from_secs(5);
+pub const RETRY_MOST: Duration = Duration::from_secs(60);
 /// The longest search, in bytes.
 pub const MAX_SEARCH: usize = 256;
 
@@ -56,6 +60,10 @@ pub enum Action {
     Checklist,
     /// Ctrl+Enter: tick or untick the line's item.
     Tick,
+    /// A text file chosen in the picker becomes a new note.
+    Import,
+    /// The open note to a file chosen in the picker.
+    Export,
 }
 
 /// What the binary does off the window's thread.
@@ -63,12 +71,25 @@ pub enum Action {
 pub enum Effect {
     /// Save `text` as note `id`; `version` is the buffer's, for the answer.
     Save { id: Id, text: String, version: u64 },
+    /// Ask the picker for a file to import.
+    PickImport,
+    /// Ask the picker where to export note `id`, named `name`.
+    PickExport { id: Id, name: String, text: String },
 }
 
 /// What the worker answers.
 pub enum Msg {
     Saved { id: Id, version: u64, got: Result<(), Refused> },
+    /// A file read for Import: its name and its text, or why not.
+    Imported { name: String, got: Result<String, String> },
+    /// An export written, or why not.
+    Exported { name: String, got: Result<(), String> },
+    /// The picker couldn't be asked, or failed.
+    Picker(String),
 }
+
+/// The picker's slot in the window.
+pub const PICK_SLOT: pergola::slot::SlotKey = 0x4e4f_5450;
 
 /// The ask band: a question with Yes and Cancel.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,6 +142,8 @@ pub struct NotesView {
     pub palette_entries: Rc<Vec<PaletteEntry<Action>>>,
     pub actions: Arc<Mutex<Vec<Action>>>,
     pub dirty: Arc<AtomicBool>,
+    /// The picker is showing (its slot covers the window).
+    pub picking: Mutable<bool>,
 }
 
 fn palette_entries() -> Vec<PaletteEntry<Action>> {
@@ -130,6 +153,8 @@ fn palette_entries() -> Vec<PaletteEntry<Action>> {
         PaletteEntry::new("Checklist Item", Action::Checklist).category("Note").shortcut("Ctrl+L"),
         PaletteEntry::new("Tick Item", Action::Tick).category("Note").shortcut("Ctrl+Enter"),
         PaletteEntry::new("Delete", Action::Delete).category("Note"),
+        PaletteEntry::new("Export…", Action::Export).category("Note"),
+        PaletteEntry::new("Import…", Action::Import).category("Note"),
         PaletteEntry::new("Put Back", Action::Restore).category("Recently Deleted"),
         PaletteEntry::new("Empty Recently Deleted…", Action::EmptyDeleted).category("Recently Deleted"),
         PaletteEntry::new("Show Notes", Action::Tab(0)).category("View").shortcut("Ctrl+1"),
@@ -165,6 +190,7 @@ impl NotesView {
             palette: CommandPaletteState::with_dirty(dirty.clone()),
             palette_entries: Rc::new(palette_entries()),
             actions: Arc::new(Mutex::new(Vec::new())),
+            picking: Mutable::with_dirty(false, dirty.clone()),
             dirty,
         }
     }
@@ -318,6 +344,10 @@ impl View for NotesView {
         CommandPalette::new(self.palette.clone(), &self.palette_entries, w, h, move |a| s_pal(a))
             .placeholder("Search Notes commands…")
             .render(ctx);
+        if self.picking.get() {
+            let id = ctx.add(Node::Rect { rect: Rect::new(0.0, 0.0, w, h), fill: pergola::Color::TRANSPARENT, radius: 0.0 });
+            ctx.slot(id, PICK_SLOT);
+        }
     }
 }
 
@@ -355,14 +385,22 @@ struct Open {
     /// The version saved (or being saved), and when a save was last asked.
     saving: u64,
     saved_at: Instant,
+    /// After a refused save: not before this, and the next pause after it
+    /// (5 s, doubling to a minute) until an edit.
+    retry_at: Option<(Instant, Duration)>,
 }
 
 /// The window's side of the work, over the store.
 pub struct Run {
     pub view: NotesView,
     pub store: Arc<Mutex<Store>>,
-    /// The notes' texts, for search (bounded by the store's 64 MiB).
+    /// The notes' texts and folded texts, for search (each bounded by the
+    /// store's 64 MiB), changed one note at a time through [`Run::set_text`].
     texts: HashMap<Id, String>,
+    folded: HashMap<Id, String>,
+    /// The notes that match the search, kept as notes change; refiltered
+    /// over every note only when the search changes.
+    hits: HashSet<Id>,
     open: Option<Open>,
     selected: Option<Id>,
     ask: Option<Ask>,
@@ -374,7 +412,7 @@ pub struct Run {
 
 impl Run {
     pub fn new(view: NotesView, store: Arc<Mutex<Store>>, plain: bool) -> Run {
-        let texts = {
+        let texts: Vec<(Id, String)> = {
             let s = store.lock().unwrap_or_else(|e| e.into_inner());
             s.list(false).iter().filter(|m| m.unreadable.is_none()).filter_map(|m| s.read(&m.id).ok().map(|t| (m.id, t))).collect()
         };
@@ -388,7 +426,10 @@ impl Run {
                 String::new()
             }
         };
-        let mut r = Run { view, store, texts, open: None, selected: None, ask: None, search: String::new(), said, plain };
+        let mut r = Run { view, store, texts: HashMap::new(), folded: HashMap::new(), hits: HashSet::new(), open: None, selected: None, ask: None, search: String::new(), said, plain };
+        for (id, t) in texts {
+            r.set_text(id, Some(t));
+        }
         let first = r.rows().first().map(|x| x.id);
         if let Some(id) = first {
             r.choose(id, Instant::now());
@@ -401,6 +442,33 @@ impl Run {
         self.store.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// A note's text changed (or went, with `None`): refold it alone.
+    fn set_text(&mut self, id: Id, text: Option<String>) {
+        match text {
+            Some(t) => {
+                let f = fold(&t);
+                if !self.search.is_empty() && f.contains(&fold(&self.search)) {
+                    self.hits.insert(id);
+                } else {
+                    self.hits.remove(&id);
+                }
+                self.folded.insert(id, f);
+                self.texts.insert(id, t);
+            }
+            None => {
+                self.texts.remove(&id);
+                self.folded.remove(&id);
+                self.hits.remove(&id);
+            }
+        }
+    }
+
+    /// The search changed: which notes match it, over every note once.
+    fn refilter(&mut self) {
+        let q = fold(&self.search);
+        self.hits = if q.is_empty() { HashSet::new() } else { self.folded.iter().filter(|(_, f)| f.contains(&q)).map(|(id, _)| *id).collect() };
+    }
+
     fn tab(&self) -> usize {
         self.view.tab.get().min(1)
     }
@@ -408,12 +476,12 @@ impl Run {
     /// The current tab's rows that match the search.
     fn rows(&self) -> Vec<Row> {
         let deleted = self.tab() == 1;
-        let q = fold(&self.search);
+        let q = if self.search.is_empty() { String::new() } else { fold(&self.search) };
         let s = self.lock();
         s.list(deleted)
             .into_iter()
             .filter(|m| {
-                q.is_empty() || fold(&m.title).contains(&q) || self.texts.get(&m.id).is_some_and(|t| fold(t).contains(&q))
+                q.is_empty() || self.hits.contains(&m.id) || fold(&m.title).contains(&q)
             })
             .map(|m| self.row(m))
             .collect()
@@ -422,10 +490,10 @@ impl Run {
     fn row(&self, m: &Meta) -> Row {
         let title = if let Some(why) = m.unreadable {
             format!("Can't be opened: {why}")
-        } else if m.title.is_empty() {
-            "New note".into()
         } else {
-            m.title.clone()
+            // As typed, not as last saved.
+            let t = self.texts.get(&m.id).map_or_else(|| m.title.clone(), |t| crate::store::title(t));
+            if t.is_empty() { "New note".into() } else { t }
         };
         let words = self.texts.get(&m.id).map(|t| first_words(t)).unwrap_or_default();
         let at = m.deleted.unwrap_or(m.changed);
@@ -442,7 +510,11 @@ impl Run {
         }
         o.saving = v;
         o.saved_at = Instant::now();
-        vec![Effect::Save { id: o.id, text: o.buffer.read(|b| b.to_string()), version: v }]
+        o.seen = v;
+        let (id, text) = (o.id, o.buffer.read(|b| b.to_string()));
+        // Search and the list see what is saved, even with no tick between.
+        self.set_text(id, Some(text.clone()));
+        vec![Effect::Save { id, text, version: v }]
     }
 
     fn choose(&mut self, id: Id, now: Instant) -> Vec<Effect> {
@@ -457,12 +529,13 @@ impl Run {
             let text = self.texts.get(&id).cloned().unwrap_or_default();
             let buffer = Mutable::with_dirty(CodeBuffer::new(&text), self.view.dirty.clone());
             let v = buffer.read(|b| b.version());
-            self.open = Some(Open { id, buffer, view: Mutable::with_dirty(CodeView::default(), self.view.dirty.clone()), seen: v, changed_at: now, saving: v, saved_at: now });
+            self.open = Some(Open { id, buffer, view: Mutable::with_dirty(CodeView::default(), self.view.dirty.clone()), seen: v, changed_at: now, saving: v, saved_at: now, retry_at: None });
         }
         out
     }
 
-    pub fn msg(&mut self, m: Msg) {
+    pub fn msg(&mut self, m: Msg) -> Vec<Effect> {
+        let mut out = Vec::new();
         match m {
             Msg::Saved { id, version, got } => {
                 match got {
@@ -477,13 +550,40 @@ impl Run {
                         // next change asks again.
                         if let Some(o) = self.open.as_mut().filter(|o| o.id == id) {
                             o.saving = u64::MAX;
+                            let pause = o.retry_at.map_or(RETRY_FIRST, |(_, p)| (p * 2).min(RETRY_MOST));
+                            o.retry_at = Some((o.saved_at + pause, pause));
                         }
                         self.said = e.words();
                     }
                 }
             }
+            Msg::Imported { name, got } => {
+                let name = crate::cli::visible(&name).replace('\n', " ");
+                let now_s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                let made = got.and_then(|t| self.lock().create(&t, now_s).map(|id| (id, t)).map_err(|e| e.words()));
+                match made {
+                    Ok((id, t)) => {
+                        self.set_text(id, Some(t));
+                        self.view.tab.set(0);
+                        self.view.search.update(|t| t.set_text(""));
+                        self.search.clear();
+                        out.extend(self.choose(id, Instant::now()));
+                        self.said = format!("Imported {name}");
+                    }
+                    Err(e) => self.said = format!("{name} wasn't imported: {e}"),
+                }
+            }
+            Msg::Exported { name, got } => {
+                let name = crate::cli::visible(&name).replace('\n', " ");
+                self.said = match got {
+                    Ok(()) => format!("Exported to {name}"),
+                    Err(e) => format!("Not exported: {e}"),
+                };
+            }
+            Msg::Picker(why) => self.said = crate::cli::visible(&why).replace('\n', " "),
         }
         self.settle();
+        out
     }
 
     /// Once a frame: follow the search, and save after a pause in typing.
@@ -502,23 +602,32 @@ impl Run {
         let mut changed = q != self.search;
         if changed {
             self.search = q;
+            self.refilter();
+        }
+        let edited = self.open.as_mut().and_then(|o| {
+            let v = o.buffer.read(|b| b.version());
+            (v != o.seen).then(|| {
+                o.seen = v;
+                o.changed_at = now;
+                // A new edit tries a refused save again.
+                o.retry_at = None;
+                (o.id, o.buffer.read(|b| b.to_string()))
+            })
+        });
+        if let Some((id, text)) = edited {
+            if text.len() > MAX_NOTE {
+                self.said = Refused::TooLong.words();
+            }
+            self.set_text(id, Some(text));
+            changed = true;
         }
         if let Some(o) = self.open.as_mut() {
             let v = o.buffer.read(|b| b.version());
-            if v != o.seen {
-                o.seen = v;
-                o.changed_at = now;
-                let text = o.buffer.read(|b| b.to_string());
-                if text.len() > MAX_NOTE {
-                    self.said = Refused::TooLong.words();
-                }
-                self.texts.insert(o.id, text);
-                changed = true;
-            }
+            let waiting = o.retry_at.is_some_and(|(at, _)| now < at);
             let big = o.buffer.read(|b| b.len_chars()) > BIG;
             let due = now.duration_since(o.changed_at) >= SAVE_AFTER || (big && now.duration_since(o.saved_at) >= BIG_EVERY);
             let pace = !big || now.duration_since(o.saved_at) >= BIG_EVERY;
-            if v != o.saving && due && pace {
+            if v != o.saving && due && pace && !waiting {
                 o.saving = v;
                 o.saved_at = now;
                 self.said = "Saving…".into();
@@ -571,7 +680,7 @@ impl Run {
                 let got = self.lock().create("", now_s);
                 match got {
                     Ok(id) => {
-                        self.texts.insert(id, String::new());
+                        self.set_text(id, Some(String::new()));
                         self.open = None;
                         out.extend(self.choose(id, now));
                         self.said.clear();
@@ -595,7 +704,7 @@ impl Run {
                         Ok(()) => {
                             let t = self.lock().read(&id);
                             if let Ok(t) = t {
-                                self.texts.insert(id, t);
+                                self.set_text(id, Some(t));
                             }
                             self.said = "Put back in Notes".into();
                             self.selected = self.rows().first().map(|r| r.id);
@@ -635,6 +744,25 @@ impl Run {
                 None => {}
             },
             Action::Cancel => self.ask = None,
+            Action::Import => {
+                if self.lock().read_only() {
+                    self.said = Refused::ReadOnly.words();
+                } else if !self.view.picking.get() {
+                    out.push(Effect::PickImport);
+                }
+            }
+            Action::Export => {
+                let id = self.selected.filter(|_| self.tab() == 0);
+                if let (Some(id), false) = (id, self.view.picking.get()) {
+                    // What's in the window, saved or not.
+                    let text = match self.open.as_ref().filter(|o| o.id == id) {
+                        Some(o) => o.buffer.read(|b| b.to_string()),
+                        None => self.texts.get(&id).cloned().unwrap_or_default(),
+                    };
+                    let name = crate::pick::export_name(&crate::store::title(&text));
+                    out.push(Effect::PickExport { id, name, text });
+                }
+            }
             Action::Checklist => self.edit_line(|line| {
                 for p in ["- [ ] ", "- [x] ", "- [X] "] {
                     if line.starts_with(p) {
@@ -663,7 +791,7 @@ impl Run {
         let got = self.lock().delete(&id, now_s);
         match got {
             Ok(()) => {
-                self.texts.remove(&id);
+                self.set_text(id, None);
                 self.open = None;
                 self.said = "Moved to Recently deleted".into();
                 self.selected = None;
@@ -687,8 +815,11 @@ impl Run {
             let Some((r, with)) = f(&lt) else { return };
             // Byte offsets in the line to char offsets in the buffer.
             let start = b.at_line_col(line, 0);
-            let cs = lt[..r.start].chars().count();
-            let ce = lt[..r.end].chars().count();
+            let (Some(a), Some(z)) = (lt.get(..r.start), lt.get(..r.end)) else { return };
+            let (cs, ce) = (a.chars().count(), z.chars().count());
+            if ce < cs {
+                return;
+            }
             b.set_selections(vec![Selection { anchor: start + cs, head: start + ce, goal: None }], 0);
             if with.is_empty() {
                 b.delete(false);
@@ -743,7 +874,7 @@ impl Run {
             status.push_str(" · Notes on this device are not encrypted");
         }
         if read_only && !self.said.contains("elsewhere") {
-            status.push_str(" · read-only");
+            status.push_str(" · read-only, may be out of date");
         }
         let buffer = self.open.as_ref().map(|o| (o.id, o.buffer.clone(), o.view.clone()));
         let tab = self.tab();
