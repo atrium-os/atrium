@@ -1230,10 +1230,13 @@ whole after the region is built.
     The run found that `scripts/columen-image.sh --test-no-iommu` refused
     its own image (the check of the form extended registers are saved in
     took the kind for a smoke kind); corrected. The unit's registers are at
-    QEMU's fixed 0xfed8_0000 there, by the emulator's source and not by a
-    line of ours: **no line says where a unit's registers are**, which the
-    review asked to see for the highest address met; owed with the next
-    change to the boot's lines. A real unit has not been driven yet: the
+    QEMU's fixed 0xfed8_0000 there. The follow-up (7c53980: the wait in
+    `off`, the loader's walk without an IVRS and its second line, the
+    line that says where a unit is) ran there too, 7 runs, all as
+    expected (logs `committed-7c53980/`): "an iommu's registers are at
+    0xfed80000", the highest register address met so far; the loader's
+    second line whole and on its own in every run, "0 more of 6"; under
+    Vaahana "3 of 4" and "0 more of 4". A real unit has not been driven yet: the
     box's own (the R9700 machine's) is the first, with H2's bare-metal run.
 - `hal/src/pci.rs`, first piece (7f79638): the `Config` trait, `each`,
   `quiet` and `all_quiet` (H5-2), `bars` (H5-8).
