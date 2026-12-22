@@ -407,9 +407,11 @@ read-only, `nosuid,noexec`).
 ### 12.6 Kernel stack
 
 The kmod's stack is 16 KiB and stack overflows have happened before
-(#114). `tessera_ss_walk` and the load are iterative; `vr_node` is recursive
-to depth 32 and becomes an explicit stack before it goes into the kmod
-(a host test at depth 32 stays).
+(#114). `tessera_ss_walk` and the load are iterative; `vr_node` recurses
+about 420 bytes a level, so a restore walks at most
+`TESSERA_RESTORE_DIR_DEPTH` 8 levels of directory nodes (fanout 32..64:
+10^13 names) and refuses a deeper, hand-made tree with ELOOP (host test at
+8 and 9 levels).
 
 ### 12.7 The VM check (`scripts/backup-vm-check.sh`, `gate.sh`)
 
@@ -422,3 +424,35 @@ restoring twice into two folders gives disjoint numbers (overlap, B0-M1);
 a setuid file of another uid comes back owned by the persona without
 setuid, and a device record is dropped (B0-M2); the node is absent in
 another jail; GC with two versions as 12.4.
+
+### 12.8 Review taken in (2026-12-22, no High)
+
+- **B1-M1, adoption is a kernel fact.** When the person presses to use a
+  disk for a persona (BK-M3), Vestibulum writes the K_p envelope and
+  registers (key uuid, group id) as adopted on that volume, under its VK
+  (`BK_ADOPT`, Vestibulum's uid only, not on the node). A copy names the
+  group, and is refused (EPERM) unless the target volume has adopted it; the
+  source's group must be the same. So HAVE is answered only from the
+  person's own backup of that group (keyed ids differ across groups anyway).
+- **B1-M2, the stream doesn't pass through `horreumd` in v1.** `SEND_NEXT`
+  and `RECV_PUT` go; one `BK_COPY {source volume uuid, domain, target
+  volume uuid}` runs send and receive in the kernel (the stream format
+  between them, in kernel memory, so receive's checks run as written and a
+  network target later reuses it). `horreumd` drives and waits; it never
+  holds stream bytes. `BK_COPY` returns after a bounded slice (EAGAIN with a
+  cursor kept in the session) so no ioctl holds locks long.
+- **B1-M3, restore authority.** The target dir fd is single use (consumed
+  by `BK_RESTORE`, accepted only with CAP_LOOKUP rights limited by
+  Capsicum before it is passed), the target must be owned by the persona's
+  uid, and uid and gid come from the persona (the domain's owner), never
+  from the directory or the caller. The VM check keeps the at-rest rule:
+  `horreumd`'s own `openat` on that fd gets EBADF.
+- **B1-L1, retention while locked.** Versions are retired only while the
+  group's key is loaded (GC can then free what no other version holds); a
+  locked group's packs are kept whole, and a full disk asks for the
+  person's unlock rather than stalling quietly.
+- **B1-L2, sessions end.** A session holds its snapshot for at most 1 hour
+  and 5 minutes idle; the INODE_SET is built chunk by chunk as the copy
+  walks (no whole-domain buffer).
+- **Generation.** `BK_COPY` reads the target's newest version of the group
+  itself, sends against it and refuses a snapshot at or below it.

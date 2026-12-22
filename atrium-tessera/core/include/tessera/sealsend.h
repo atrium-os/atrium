@@ -267,7 +267,11 @@ int tessera_restore_symlink_ok(const uint8_t *target, size_t len,
 typedef int (*tessera_vr_store_fn)(void *ctx, const tessera_hash_t id,
         const uint8_t *sealed, size_t len);
 
-#define TESSERA_RESTORE_DIR_DEPTH   32u      /* as the kmod's B-tree walk */
+/* A rebuilt directory's nodes are walked by recursion, about 420 bytes of
+ * stack a level, so the depth is kept within a kernel stack: 8 levels of
+ * B-tree nodes of fanout 32..64 hold 10^13 names; a deeper tree can only be
+ * made by hand and is refused (ELOOP). */
+#define TESSERA_RESTORE_DIR_DEPTH   8u
 #define TESSERA_RESTORE_DIR_ENTRIES 65536u   /* entries in one node */
 
 typedef struct {

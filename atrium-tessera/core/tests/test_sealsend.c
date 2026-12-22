@@ -948,6 +948,10 @@ typedef struct {
 	uint32_t same;          /* take this inode's manifest (a kind test) */
 } vspec_t;
 
+/* mkversion gives inode vs_over_ino this manifest, when set. */
+static uint32_t vs_over_ino;
+static uint8_t  vs_over[32];
+
 static const char *
 vs_name(const vspec_t *sp, int k, char buf[8])
 {
@@ -1026,6 +1030,9 @@ mkversion(world_t *w, const vspec_t *spec, uint32_t n, uint64_t root,
 		}
 		memcpy(r[i].manifest_hash, top, 32);
 	}
+	for (uint32_t i = 0; i < n; i++)
+		if (vs_over_ino != 0 && spec[i].ino == vs_over_ino)
+			memcpy(r[i].manifest_hash, vs_over, 32);
 	for (uint32_t i = 0; i < n; i++)
 		for (uint32_t j = 0; spec[i].same && j < n; j++)
 			if (spec[j].ino == spec[i].same)
@@ -1335,7 +1342,41 @@ test_restore(uint32_t suite)
 		tessera_version_free(&v);
 	}
 	{
-		/* A B-tree key below its leaf's names: routed elsewhere. */
+		/* B-tree depth: a leaf under 7 inner nodes is 8 levels, the most
+		 * a restore walks; one more is refused. */
+		for (int levels = 7; levels <= 8; levels++) {
+			tessera_manifest_builder_t *b;
+			uint8_t id[32];
+			b = tessera_manifest_begin(TESSERA_MFT_DIRECTORY_BTREE);
+			tessera_manifest_dir_btree_set_leaf(b, 1);
+			tessera_manifest_dir_btree_add_leaf(b,
+			    tessera_dir_name_hash("n0", 2), 300, "n0", 2);
+			put_manifest(&w.src, &w.g, &w.d, b, id);
+			for (int k = 0; k < levels; k++) {
+				b = tessera_manifest_begin(TESSERA_MFT_DIRECTORY_BTREE);
+				tessera_manifest_dir_btree_set_leaf(b, 0);
+				tessera_manifest_dir_btree_add_inner(b, UINT64_MAX, id);
+				put_manifest(&w.src, &w.g, &w.d, b, id);
+			}
+			vspec_t sp[] = { { 2, D, { 0 }, 0, { 0 }, 0 },
+			    { 300, F, { 0 }, 0, { 0 }, 0 } };
+			vs_over_ino = 2;
+			memcpy(vs_over, id, 32);
+			mkversion(&w, sp, 2, 2, set);
+			vs_over_ino = 0;
+			CHECK(rload(&w, set, &v) == TESSERA_OK);
+			r = (tessera_version_restore_t){ &rc_walk, &v, &pol, 77, 1000,
+			    1u << 24, st_store, &w.src };
+			CHECK(tessera_version_restore_record(&r, 0, &out) ==
+			    (levels == 7 ? TESSERA_OK : TESSERA_ELOOP));
+			tessera_version_free(&v);
+		}
+	}
+	{
+		/* A B-tree key below its leaf's names: routed elsewhere. (Key
+		 * order between siblings is checked too, but a key out of order
+		 * always also puts some name outside its child's range, so that
+		 * check is a second line and no planted fault in it is seen.) */
 		vspec_t sp[] = { { 2, D, { 300 }, 3, { 0 }, 0 },
 		    { 300, F, { 0 }, 0, { 0 }, 0 } };
 		mkversion(&w, sp, 2, 2, set);
