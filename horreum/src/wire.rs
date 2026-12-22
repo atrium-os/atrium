@@ -188,7 +188,7 @@ pub fn allowed(caller: &Caller, req: &Request) -> Result<Scope, String> {
         Request::Restore { disk, persona, folder, into, .. } => {
             // B2-H1: the folder comes from Scrinium, never an app.
             if *caller != Caller::Scrinium {
-                return Err("a restore is started only from Files or Settings".into());
+                return Err("a restore is started only from Files".into());
             }
             names(Some((disk, *folder)), persona)?;
             if !into_ok(into) {

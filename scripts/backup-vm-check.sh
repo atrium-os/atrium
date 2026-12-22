@@ -426,34 +426,31 @@ else
     rep restore_after_gc 1 "$(cat "$D/same3.out")"
 fi
 
-# PD-M1: a folder of the group whose own folder (another domain of the
-# group) sits inside it. A domain's root can't be renamed into another
-# group's directory (EXDEV), so here the inner domain is made first and the
-# outer around it. The outer's copy leaves the inner's entry out as a
-# boundary, its restore has no such name, and the inner restores on its own.
-mkdir -p $M/outer/inner 2>"$D/mv.err" &&
-   tessera-quota-set $M/outer/inner 16777216 2>>"$D/mv.err" &&
-   tessera-quota-set $M/outer 16777216 2>>"$D/mv.err" &&
-   tessera-keyload quota-group $M/outer/inner 101 2>>"$D/mv.err" &&
-   tessera-keyload quota-group $M/outer 101 2>>"$D/mv.err"
-echo "outer words" > $M/outer/o.txt
-echo "inner words" > $M/outer/inner/i.txt
-sync
-DO=$(tessera-backup domain $M/outer); DI=$(tessera-backup domain $M/outer/inner)
-C4=$(tessera-backup copy $SRC_UUID ${DO:-0} $DSK_UUID 2>"$D/c4.err")
-G4=$(echo "$C4" | awk '{print $2}')
-C5=$(tessera-backup copy $SRC_UUID ${DI:-0} $DSK_UUID 2>"$D/c5.err")
-G5=$(echo "$C5" | awk '{print $2}')
-mkdir -p $M/personal/r4 $M/personal/r5
-tessera-backup restore $DSK_UUID 101 ${DO:-0} ${G4:-0} $M/personal/r4 >/dev/null 2>"$D/x6.err"
-tessera-backup restore $DSK_UUID 101 ${DI:-0} ${G5:-0} $M/personal/r5 >/dev/null 2>"$D/x7.err"
-if [ -n "$G4" ] && [ -n "$G5" ] && [ "$DO" != "$DI" ] &&
-   [ "$(cat $M/personal/r4/o.txt 2>/dev/null)" = "outer words" ] &&
-   [ ! -e $M/personal/r4/inner ] &&
-   [ "$(cat $M/personal/r5/i.txt 2>/dev/null)" = "inner words" ]; then
-    rep nested_domain 0 "domain $DI inside $DO: the outer copied without it, the inner on its own"
+# PD-M1: can one of a group's domains end up inside another of its domains?
+# The kernel refuses both ways there are. A folder is put in a group only
+# while empty, so an outer folder around a grouped inner one is refused
+# (ENOTEMPTY). A quota set inside a domain only changes that domain's limit,
+# so the inner folder never becomes a domain to group (EINVAL). A domain's
+# root can't be renamed in either (EXDEV). The copy's boundaries
+# (§13.10) are a second guard. First VM run 2026-12-22 found the old
+# version of this check could not be set up for exactly these reasons.
+mkdir -p $M/outer/inner &&
+   tessera-quota-set $M/outer/inner 16777216 &&
+   tessera-quota-set $M/outer 16777216 &&
+   tessera-keyload quota-group $M/outer/inner 101 2>"$D/n1.err"
+N1=$?
+tessera-keyload quota-group $M/outer 101 2>"$D/n2.err"; N2=$?
+mkdir -p $M/outer2 && tessera-quota-set $M/outer2 16777216 &&
+   tessera-keyload quota-group $M/outer2 101 2>"$D/n3.err"; N3=$?
+mkdir $M/outer2/inner && tessera-quota-set $M/outer2/inner 16777216 2>"$D/n4.err"
+DO2=$(tessera-backup domain $M/outer2); DI2=$(tessera-backup domain $M/outer2/inner)
+tessera-keyload quota-group $M/outer2/inner 101 2>"$D/n5.err"; N5=$?
+if [ $N1 -eq 0 ] && [ $N2 -ne 0 ] && grep -q "Directory not empty" "$D/n2.err" &&
+   [ $N3 -eq 0 ] && [ -n "$DO2" ] && [ "$DO2" = "$DI2" ] &&
+   [ $N5 -ne 0 ] && grep -q "Invalid argument" "$D/n5.err"; then
+    rep nested_domain 0 "refused: outer around a grouped domain (ENOTEMPTY); quota inside domain $DO2 makes no new domain, grouping it EINVAL"
 else
-    rep nested_domain 1 "setup: $(cat "$D/mv.err"); copy $C4 $(cat "$D/c4.err"); copy2 $C5 $(cat "$D/c5.err"); restore $(cat "$D/x6.err") $(cat "$D/x7.err"); r4: $(ls -A $M/personal/r4 2>&1 | tr '\n' ' '); r5: $(ls -A $M/personal/r5 2>&1)"
+    rep nested_domain 1 "inner $N1 $(cat "$D/n1.err"); outer $N2 $(cat "$D/n2.err"); outer2 $N3 $(cat "$D/n3.err"); domains $DO2/$DI2 $(cat "$D/n4.err"); inner2 $N5 $(cat "$D/n5.err")"
 fi
 
 dmesg | grep 'tessera_fs: backup' > "$D/dmesg-backup.txt" || true

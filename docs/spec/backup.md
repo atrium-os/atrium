@@ -1279,3 +1279,22 @@ already names both in its registry), and consoles mounting the socket.
   horreumd sees the request and then the close, the empty folder goes,
   and a yes after the caller left restores nothing. Once the kernel's
   restore has started it runs to its end.
+
+### 14.5 First VM runs (2026-12-22, Ubuntu box, amd64 KVM under Vaahana)
+
+Kernel ATRIUM-NODEBUG (freebsd-src 0f17f096a1f), tessera_fs.ko from
+a8013127b. Evidence: `~/atrium-vm/evidence/backup-2026-12-22/` on the box.
+
+- `horreum-vm-check.sh`: **16/16** on its first run, with no script
+  changes.
+- `backup-vm-check.sh`: **20/21**. The failure was `nested_domain`, whose
+  setup could not be built. A folder joins a group only while it is
+  empty, so an outer folder around a grouped domain is refused
+  (ENOTEMPTY). A quota set inside a domain only changes that domain's
+  limit, so the inner folder never becomes a domain (EINVAL when it is
+  grouped). Renaming a domain's root in gets EXDEV. So with today's
+  ioctls a group's domains can't nest at all, and §13.10's boundaries are
+  a second guard. The check now asserts both refusals (still 21 checks)
+  and needs one more run.
+- horreumd's refusal of a restore from Settings now says "only from
+  Files".
