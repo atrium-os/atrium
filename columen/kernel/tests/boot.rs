@@ -2375,6 +2375,73 @@ mod first_cell {
         (m, b, cell, file)
     }
 
+    /// The other processors are started before the first cell is
+    /// built, so that it is told which of them run: the cell builds
+    /// the same with them started, and its boot information says of
+    /// each what the image wrote down, and "not started" where it
+    /// wrote nothing.
+    #[test]
+    fn the_first_cell_is_built_after_the_others_started_and_told_which_run() {
+        use columen_abi::boot::left;
+        use columen_kernel::others::Left;
+        let file = elf(ENTRY, &parts());
+        let (m, mut b, _) = booted(&file);
+        assert_eq!(
+            b.told.processors[..3]
+                .iter()
+                .map(|p| (p.boot, p.left))
+                .collect::<Vec<_>>(),
+            [
+                (true, left::RUNS),
+                (false, left::NOT_STARTED),
+                (false, left::NOT_STARTED)
+            ]
+        );
+        // Core 1 runs; core 2 arrived and was left out.
+        assert_eq!(b.kernel.start_core(1), Ok(()));
+        b.told.processors[1].left = left::RUNS;
+        let why = Left::NotGiven(columen_hal::alike::Unlike {
+            register: 0x2ff,
+            boot: 0xc06,
+            own: 0,
+        });
+        b.told.processors[2].left = why.code();
+        let cell = first::build_from(&mut b, m.words(), m.direct(), &mut real()).unwrap();
+        assert_eq!(b.kernel.can_run(cell.thread), Ok(true));
+        let mut hw = Loads::default();
+        assert_eq!(b.kernel.dispatch(0, &mut hw, cell.thread), Ok(true));
+        let found = reachable(&m.memory, hw.roots[0].1.unwrap());
+        let (_, info_page) = *found.iter().find(|(a, _)| *a == first::INFO).unwrap();
+        let words: Vec<u64> = (0..512)
+            .map(|i| m.memory.load(info_page.phys + i * 8))
+            .collect();
+        let info = Info::read(&words).unwrap();
+        let processors: Vec<Processor> = info.entries().collect();
+        assert_eq!(
+            processors.iter().map(|p| p.left).collect::<Vec<_>>(),
+            [left::RUNS, left::RUNS, left::NOT_GIVEN]
+        );
+        // Every reason has a number of its own that is not "runs".
+        let unlike = columen_hal::alike::Unlike {
+            register: 0,
+            boot: 0,
+            own: 0,
+        };
+        let codes = [
+            Left::Unlike(unlike).code(),
+            Left::NotGiven(unlike).code(),
+            Left::OtherRegisters(0).code(),
+            Left::Ranges(columen_hal::alike::TooMany(33)).code(),
+        ];
+        assert_eq!(
+            codes,
+            [left::UNLIKE, left::NOT_GIVEN, left::EXTENDED, left::RANGES]
+        );
+        assert!(codes
+            .iter()
+            .all(|c| *c != left::RUNS && *c != left::NOT_STARTED));
+    }
+
     #[test]
     fn the_first_cell_is_the_image_a_stack_and_four_things_from_the_kernel() {
         let (m, mut b, cell, _) = built();
@@ -3504,12 +3571,48 @@ mod first_cell {
                 address: 0x1234
             })
         );
-        let (went, _) = w.enter(Entry::Interrupt(40), ENTRY, &[], |_| panic!());
+        // An interrupt that went away before it was taken: the
+        // thread goes on and the controller is told nothing.
+        let told = w.hw.cpu().msrs.len();
+        let (went, _) = w.enter(
+            Entry::Interrupt(columen_hal::apic::SPURIOUS_VECTOR),
+            ENTRY,
+            &[],
+            |_| panic!(),
+        );
         assert_eq!(went, Went::Back);
         // None of this wrote a word of memory or told the processor
         // anything.
         assert_eq!(*w.m.memory.words.borrow(), before);
         assert_eq!((w.hw.cpu().roots.len(), w.hw.cpu().pages.len()), (1, 0));
+        assert_eq!(w.hw.cpu().msrs.len(), told);
+        // Any other interrupt was asked for by nothing, and is not
+        // passed over: the machine stops.
+        for vector in [32u8, 40, 0x80, 0xef, 0xf1, 0xfe] {
+            let (went, _) = w.enter(Entry::Interrupt(vector), ENTRY, &[], |_| panic!());
+            assert!(
+                matches!(went, Went::Unbuilt(why) if why.contains("nothing asked for")),
+                "{vector}: {went:?}"
+            );
+            assert_eq!(w.hw.cpu().msrs.len(), told);
+        }
+    }
+
+    /// Another core asks this one, which runs a program, to look at
+    /// its records: it looks, tells its interrupt controller that the
+    /// interrupt was handled, once and after it looked, and the
+    /// program goes on.
+    #[test]
+    fn a_core_that_runs_a_program_answers_when_it_is_asked() {
+        use columen_hal::x86_64::SERVE_VECTOR;
+        let mut w = runs();
+        let before = w.hw.cpu().msrs.len();
+        let (went, _) = w.enter(Entry::Interrupt(SERVE_VECTOR), ENTRY, &[], |_| panic!());
+        assert_eq!(went, Went::Back);
+        assert_eq!(
+            w.hw.cpu().msrs[before..],
+            [(columen_hal::apic::msr::END, 0)]
+        );
     }
 
     /// What a call names is looked up and judged before anything is
@@ -3690,6 +3793,78 @@ mod first_cell {
         assert_eq!(w.b.kernel.has_started(1), Ok(true));
         assert_eq!(w.b.kernel.has_started(2), Ok(false));
         assert!(w.b.kernel.has_started(3).is_err());
+    }
+
+    /// The started core answers from an interrupt as well: asked
+    /// while it is in an entry of its own, it looks at its records,
+    /// tells its controller, and since it runs no thread it has
+    /// nothing to go back to. The caller's wait then ends.
+    #[test]
+    fn a_started_core_answers_from_the_interrupt_that_asks_it() {
+        use columen_hal::x86_64::SERVE_VECTOR;
+        let mut w = runs();
+        assert_eq!(w.b.kernel.start_core(1), Ok(()));
+        let mut other = Hw::new(
+            Wired {
+                memory: w.m.memory.clone(),
+                roots: Vec::new(),
+                pages: Vec::new(),
+                msrs: Vec::new(),
+                fills: 0,
+                refuses: false,
+            },
+            &Setup {
+                core: 1,
+                cores: &[0, 1, 2],
+                kernel_root: KERNEL_ROOT,
+                mask: w.b.facts.extended.mask,
+                fresh: 0x7ffe_0000,
+                saved_word: w.b.facts.extended.saved_word(),
+                barrier: true,
+                units: &[],
+            },
+        )
+        .unwrap();
+        let seed = w.frame_slot(first::SEED);
+        let info = MessageInfo::new(Method::FrameUnmap.raw(), 0, 0).unwrap();
+        let (went, _) = w.enter(
+            Entry::Call,
+            CALL_FROM,
+            &[
+                (TRAP, Trap::Call.raw()),
+                (CAPABILITY, SlotAddr::root(seed).raw()),
+                (HEADER, info.raw()),
+            ],
+            |_| panic!("asked about a trap the kernel knows"),
+        );
+        let Went::Waiting(pending) = went else {
+            panic!("{went:?}")
+        };
+        assert_eq!(
+            call::waited(&mut w.b.kernel, &mut w.hw, 0, 3, pending),
+            Ok(Went::Waiting(pending))
+        );
+        // The interrupt, on the core that was asked.
+        assert_eq!(
+            call::entered(
+                &mut w.b.kernel,
+                &mut other,
+                1,
+                3,
+                Entry::Interrupt(SERVE_VECTOR),
+                |_| panic!()
+            ),
+            Ok(Went::Idle)
+        );
+        assert_eq!(other.cpu().msrs, [(columen_hal::apic::msr::END, 0)]);
+        assert_eq!(other.broken(), None);
+        // It has answered: there is nothing left for it, and the
+        // caller's call returns.
+        assert_eq!(w.b.kernel.serve(1, &mut Loads::default()), Ok(false));
+        assert_eq!(
+            call::waited(&mut w.b.kernel, &mut w.hw, 0, 3, pending),
+            Ok(Went::Back)
+        );
     }
 
     #[test]

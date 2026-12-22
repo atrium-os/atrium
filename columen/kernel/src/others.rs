@@ -65,6 +65,25 @@ pub enum Left {
     Controller(apic::Refused),
 }
 
+impl Left {
+    /// The reason as the boot information says it
+    /// (`columen_abi::boot::left`).
+    #[must_use]
+    pub const fn code(&self) -> u8 {
+        use columen_abi::boot::left;
+        match self {
+            Left::Features(_) => left::FEATURES,
+            Left::Control(_) => left::CONTROL,
+            Left::Ranges(_) => left::RANGES,
+            Left::Unlike(_) => left::UNLIKE,
+            Left::NotGiven(_) => left::NOT_GIVEN,
+            Left::Extended(_) | Left::OtherRegisters(_) => left::EXTENDED,
+            Left::Calls(_) => left::CALLS,
+            Left::Controller(_) => left::CONTROLLER,
+        }
+    }
+}
+
 /// How a processor arrived.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Arrived {

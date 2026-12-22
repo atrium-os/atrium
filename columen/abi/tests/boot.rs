@@ -74,14 +74,17 @@ const PROCESSORS: [Processor; 3] = [
     Processor {
         apic: 4,
         boot: false,
+        left: 0,
     },
     Processor {
         apic: u32::MAX,
         boot: false,
+        left: columen_abi::boot::left::NOT_GIVEN,
     },
     Processor {
         apic: 0,
         boot: true,
+        left: 0,
     },
 ];
 

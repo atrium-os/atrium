@@ -3363,6 +3363,20 @@ Review of 2de36fe (no High). Asked for and built:
   **C-H4-13 (Low, open, mine):** a core that claims the stop and then
   hangs before or while it writes leaves the machine halted with no
   line, or half of one; nothing watches the reporter.
+- **4faec2f reviewed (2026-12-22): no High.** **C-H4-14 (Medium):** the
+  bit a new core sets and the word a stopping core claims are a
+  store-then-load on each side, and need sequentially consistent
+  orderings, else a core that starts during a stop is neither told nor
+  sees it. An entry with no core should claim whenever the word's page
+  is mapped. C-H4-13: a short first line before the telling narrows it.
+  C-H4-12: start the processors before the first cell is built.
+- **Step H4, part 4, second batch (design §10u).** **C-H4-14 closed**
+  (orderings, two host tests with threads). **C-H4-10 closed** (the
+  asking vector is served and answered, a spurious one returns, any
+  other stops). **C-H4-12 closed** (processors start first; a reason
+  byte per processor in the boot information; the test program reads
+  it; a smoke image leaves one out as the control). **C-H4-13 stays
+  Low, narrowed:** one short line is written before any core is told.
   **C-H4-1** stays open for the same reason. 38 planted faults: 36 found at once, two (a caller that keeps looking with the lock; start tables taken above 4 GiB) after a test was sharpened for each.
 - A fault of the first program stops the machine until faults are messages:
   accepted, the root task is in the critical set.

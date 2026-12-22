@@ -332,18 +332,59 @@ pub struct Processor {
     pub apic: u32,
     /// Whether it is the one the root task starts on.
     pub boot: bool,
+    /// Zero if it runs. Otherwise why it does not, one of [`left`]:
+    /// nothing can be run on it, and a number this reader does not
+    /// know means the same.
+    pub left: u8,
+}
+
+/// Why a processor the firmware lists does not run
+/// ([`Processor::left`]).
+pub mod left {
+    /// It runs.
+    pub const RUNS: u8 = 0;
+    /// The kernel started no other processor, or not this one.
+    pub const NOT_STARTED: u8 = 1;
+    /// It was started and did not answer.
+    pub const NO_ANSWER: u8 = 2;
+    /// It lacks features the kernel needs.
+    pub const FEATURES: u8 = 3;
+    /// A control register did not take its value.
+    pub const CONTROL: u8 = 4;
+    /// It has more memory type ranges than are compared.
+    pub const RANGES: u8 = 5;
+    /// The firmware left a register otherwise than on the boot
+    /// processor.
+    pub const UNLIKE: u8 = 6;
+    /// Its memory type ranges were written as the boot processor's
+    /// and did not take.
+    pub const NOT_GIVEN: u8 = 7;
+    /// Its floating-point and vector registers could not be turned
+    /// on, or are not the boot processor's.
+    pub const EXTENDED: u8 = 8;
+    /// The registers of the ways into the kernel did not take.
+    pub const CALLS: u8 = 9;
+    /// Its interrupt controller is not as set.
+    pub const CONTROLLER: u8 = 10;
+    /// It arrived and nothing could be made of it.
+    pub const NO_PLACE: u8 = 11;
 }
 
 impl Entry for Processor {
     const TABLE: Table = Table::Processor;
     const WORDS: u16 = 1;
     fn put(&self) -> [u64; 3] {
-        [u64::from(self.apic) | u64::from(self.boot) << 32, 0, 0]
+        [
+            u64::from(self.apic) | u64::from(self.boot) << 32 | u64::from(self.left) << 40,
+            0,
+            0,
+        ]
     }
     fn get([w, ..]: [u64; 3]) -> Option<Self> {
         Some(Processor {
             apic: low32(w, 0),
             boot: w >> 32 & 1 == 1,
+            left: u8::try_from(w >> 40 & 0xff).ok()?,
         })
     }
 }

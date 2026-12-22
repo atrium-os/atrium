@@ -147,7 +147,7 @@ fn stop() -> ! {
 mod test {
     use super::{object, Kernel};
     use columen_abi::arguments::NO_SLOT;
-    use columen_abi::boot::{Info, Memory, What};
+    use columen_abi::boot::{Info, Memory, Processor, What};
     use columen_abi::test_image::{EXPECT, NO_SUCH_TRAP, OUTSIDE, SAY, SAY_BYTES};
     use columen_abi::{Access, Error, Method, ObjectType, SlotAddr, Trap};
     use core::arch::asm;
@@ -377,6 +377,27 @@ mod test {
 
         let status = kernel.trap(Trap::Yield.raw(), 0, 0);
         result(kernel, "call", ok(status), [status, 0, 0]);
+
+        // What the kernel says of the processors: every one the
+        // firmware lists runs, and one of them is the one this
+        // program started on. A test image is for machines where
+        // that is so; one that is left out fails here, with its
+        // number and the reason's.
+        let (mut listed, mut boots, mut out) = (0u64, 0u64, None);
+        for (number, processor) in (0u64..).zip(info.entries::<Processor>()) {
+            listed += 1;
+            boots += u64::from(processor.boot);
+            if processor.left != 0 && out.is_none() {
+                out = Some((number, u64::from(processor.left)));
+            }
+        }
+        let (number, why) = out.unwrap_or((0, 0));
+        result(
+            kernel,
+            "processors-run",
+            listed >= 1 && boots == 1 && out.is_none(),
+            [listed, number, why],
+        );
 
         // A trap number that is none: the thread's fault.
         // The fault is at the call instruction in the trap page, so

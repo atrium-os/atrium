@@ -11,7 +11,7 @@
 //! kernel goes on with something it could not check.
 #![no_std]
 
-use columen_abi::boot::{Memory, Processor, Taken, Why};
+use columen_abi::boot::{left, Memory, Processor, Taken, Why};
 use columen_core::{
     Boot, CoreMemory, Fault, Header, Kernel, Keys, MoreMemory, Owned, Phys, BOOT_UNTYPED_INDEX,
     HEADER_BYTES, MAX_UNTYPED_BITS, RECORD_FULL, SLOT_BYTES,
@@ -1052,6 +1052,7 @@ pub fn boot<P: Platform>(
         processors: [Processor {
             apic: 0,
             boot: false,
+            left: left::NOT_STARTED,
         }; acpi::MAX_PROCESSORS],
         processor_count: cores,
         time_hz: time_hz.unwrap_or(0),
@@ -1078,6 +1079,13 @@ pub fn boot<P: Platform>(
         *to = Processor {
             apic: *from,
             boot: n == usize::from(boot_core),
+            // The image starts the others, and says here how that
+            // went before the first cell is told.
+            left: if n == usize::from(boot_core) {
+                left::RUNS
+            } else {
+                left::NOT_STARTED
+            },
         };
     }
     const _: () = assert!(BOOT_UNTYPED_INDEX == 2);

@@ -2,7 +2,7 @@
 # Build Columen's images for x86-64: the first program, the kernel,
 # then the UEFI loader with both inside it. Prints the loader's path.
 #
-# Usage: sh scripts/columen-image.sh [--test | --smoke | --smoke-window | --smoke-undefined | --smoke-overflow | --smoke-early | --smoke-held | --smoke-deaf | --smoke-stop]
+# Usage: sh scripts/columen-image.sh [--test | --smoke | --smoke-window | --smoke-undefined | --smoke-overflow | --smoke-early | --smoke-held | --smoke-deaf | --smoke-stop | --smoke-left]
 #   --test   a build that after the boot makes exceptions on purpose,
 #            says how each went and ends the run through an
 #            emulator's exit port. For a machine with every feature
@@ -26,6 +26,10 @@
 #            a smoke build whose first started core stops the
 #            machine as soon as it runs: the boot core must halt
 #            with nothing more said.
+#   --smoke-left
+#            a smoke build that leaves the third processor out
+#            whatever it is: the boot goes on without it and the
+#            first program is told so.
 #   --smoke-undefined, --smoke-overflow, --smoke-early
 #            smoke builds that after the boot make a fault of the
 #            kernel's on purpose: an instruction that is none, a
@@ -44,7 +48,7 @@ LOADER_FEATURES=""
 NAME=""
 for arg in "$@"; do
     case "$arg" in
-        --smoke | --smoke-undefined | --smoke-overflow | --smoke-early | --smoke-held | --smoke-deaf | --smoke-stop)
+        --smoke | --smoke-undefined | --smoke-overflow | --smoke-early | --smoke-held | --smoke-deaf | --smoke-stop | --smoke-left)
             FEATURES="--features ${arg#--}"
             LOADER_FEATURES="--features smoke"
             NAME="${arg#--}"
@@ -60,7 +64,7 @@ for arg in "$@"; do
             FEATURES="--features test"
             NAME="test"
             ;;
-        *) echo "usage: sh scripts/columen-image.sh [--test | --smoke | --smoke-window | --smoke-undefined | --smoke-overflow | --smoke-early | --smoke-held | --smoke-deaf | --smoke-stop]" >&2; exit 2 ;;
+        *) echo "usage: sh scripts/columen-image.sh [--test | --smoke | --smoke-window | --smoke-undefined | --smoke-overflow | --smoke-early | --smoke-held | --smoke-deaf | --smoke-stop | --smoke-left]" >&2; exit 2 ;;
     esac
 done
 

@@ -42,6 +42,9 @@ smoke-deaf = ["smoke"]
 # The first started core stops the machine as soon as it runs: the
 # boot core must halt with nothing more said.
 smoke-stop = ["smoke"]
+# The third processor is left out whatever it is: it is reset, the
+# boot goes on without it, and the first program is told.
+smoke-left = ["smoke"]
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

@@ -19,7 +19,7 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin columen-smoke 93
+gate_begin columen-smoke 100
 
 OVMF_DIR="${OVMF_DIR:-/usr/share/OVMF}"
 QEMU="${COLUMEN_QEMU:-qemu-system-x86_64}"
@@ -86,6 +86,12 @@ has() { grep -a -c -- "$1" "$RUN/serial.log" || true; }
 line() { grep -a -- "$1" "$RUN/serial.log" | head -1; }
 # The number of the first line that has the words, or nothing.
 where() { grep -a -n -- "$1" "$RUN/serial.log" | head -1 | cut -d: -f1; }
+# 1 if the first words are on one line only and the second words
+# follow on the very next line, else 0.
+has_before() {
+    a="$(where "$1")"; b="$(where "$2")"
+    [ "$(has "$1")" = 1 ] && [ -n "$a" ] && [ -n "$b" ] && [ "$b" = "$((a + 1))" ] && echo 1 || echo 0
+}
 
 boot "$LOADER" "$LOG"
 if [ "$(has '^columen: STOP processor lacks x2apic')" != 0 ]; then
@@ -198,7 +204,7 @@ check "the loader carried the first program" 1 "$(has '^columen-boot: carrying t
 check "the kernel built the first cell from it" 1 \
     "$(has '^columen: first cell built: [0-9][0-9]* capabilities, [0-9][0-9]* words of boot information, entry 0x2[0-9a-f]\{5\}$')"
 check "the kernel left for the program" 1 "$(has '^columen: leaving for the first program at 0x2[0-9a-f]\{5\}$')"
-for name in call no-such-trap call-with-trap-flag user-single-step int-0x80 privileged-instruction \
+for name in call processors-run no-such-trap call-with-trap-flag user-single-step int-0x80 privileged-instruction \
     sysenter user-gs-base call-with-nested-task-flag kernel-read code-write information-write \
     call-outside-trap-page method-of-another-object empty-slot unmap-then-touch retype-map-write delete-then-touch \
     expect-outside-code last-call; do
@@ -239,7 +245,7 @@ check "the kernel read the tables through the window" 1 \
 check "it found the processors the machine has there" 1 "$(has "^columen: firmware: $CORES processors, ")"
 check "the tables were looked at again after the window was gone, and nothing stopped" 1 \
     "$( [ "$(has 'STOP')" = 0 ] && has '^columen: stacks of ' || echo 0)"
-check "the first program ran as before" 1 "$( [ "$(has '^COLUMEN-TEST .* ok$')" -ge 20 ] && has '^columen: idle' || echo 0)"
+check "the first program ran as before" 1 "$( [ "$(has '^COLUMEN-TEST .* ok$')" -ge 21 ] && has '^columen: idle' || echo 0)"
 
 # A fault of the kernel's stops the machine and says where: an
 # instruction that is none.
@@ -299,6 +305,8 @@ check "every processor had started, and the program ran up to that call" 1 \
     "$( [ "$(has "^columen: $CORES of $CORES processors run; ")" = 1 ] && [ "$(has '^COLUMEN-TEST empty-slot ok$')" = 1 ] \
         && [ "$(has '^COLUMEN-TEST unmap-then-touch ok$')" = 0 ] && echo 1 || echo 0)"
 check "one stop is one report: the cores that were told said nothing" 1 "$(has '^columen: STOP')"
+check "the core that stops says so before it tells the others" 1 \
+    "$(has_before '^columen: the machine is stopped by core 0$' '^columen: STOP other cores did not forget')"
 
 # A started core stops the machine while the boot core is starting
 # the next one. The boot core is sent the interrupt nothing holds
@@ -310,7 +318,26 @@ boot "$STOPS" "$LOG.stop"
 check "a started core that stops the machine: the run ended through the exit port, stopped" 35 "$code"
 check "it said so" 1 "$(has '^columen: STOP a smoke image stops the machine from core 1$')"
 check "and it was the only one to say anything of a stop" 1 "$(has '^columen: STOP')"
+check "and said first that it stops the machine" 1 \
+    "$(has_before '^columen: the machine is stopped by core 1$' '^columen: STOP a smoke image stops')"
 check "the boot core halted where it was: no processor after it, no first program" 0 \
     "$( [ "$(has '^columen: processor 1 runs, ')" = 1 ] && has 'processors run; \|^columen: processor 2 \|^columen: leaving for the first program\|^columen: idle' || echo missing)"
+
+# A processor that is left out: this image leaves the third out
+# whatever it is. It says why and is reset, the others go on, and the
+# first program reads in its boot information that one does not run:
+# the control of its check above, which must fail here and nowhere
+# else.
+LEFT="$(sh "$ROOT/scripts/columen-image.sh" --smoke-left)" || gate_abort "the images did not build"
+boot "$LEFT" "$LOG.left"
+check "a processor that is left out: the run ended through the exit port, booted" 33 "$code"
+check "it said why, and the boot core counted without it" 1 \
+    "$( [ "$(has '^columen: processor 2 is left out: Some(Err(OtherRegisters(0)))$')" = 1 ] \
+        && has "^columen: $((CORES - 1)) of $CORES processors run; " || echo 0)"
+check "the first program was told which processor does not run, and why" 1 \
+    "$( [ "$(has '^COLUMEN-TEST processors-run FAILED$')" = 1 ] && has '^COLUMEN-TEST   saw 3 2 8$' || echo 0)"
+check "nothing else of the program failed, and a call still waited for the core that runs" 1 \
+    "$( [ "$(has 'FAILED')" = 1 ] && [ "$(has '^COLUMEN-TEST last-call ok$')" = 1 ] \
+        && has '^columen: TEST [0-9]* calls waited for other cores to forget what they took away; core 1 answered [1-9]' || echo 0)"
 echo "serial log: $LOG"
 gate_end

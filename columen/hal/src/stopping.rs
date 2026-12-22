@@ -9,6 +9,15 @@
 //! serial line, otherwise written only under the kernel's lock, is
 //! written without it by the one core that has the word.
 //!
+//! A core that begins to run while another claims the stop must
+//! either be told or see the claim. It sets its bit and then reads
+//! the word; the claimer writes the word and then reads the bits.
+//! That holds only if neither read can come before the other side's
+//! write is seen by all, so every access here is sequentially
+//! consistent (on x86 the two writes are locked instructions): with
+//! anything weaker each side may read the old value, and the core
+//! runs on, never told (review finding C-H4-14).
+//!
 //! Only a core that said it runs is sent the interrupt: one that is
 //! still being started may not have its interrupt table loaded, and
 //! the interrupt would reset the machine instead of halting the core
@@ -32,6 +41,16 @@ pub struct Stopping {
     running: AtomicU64,
     /// Each such core's number at its interrupt controller.
     ids: [AtomicU32; MOST],
+}
+
+/// What the core that has the word does next.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Step {
+    /// It has the word: say so, shortly.
+    Had,
+    /// Send the core with this number at its interrupt controller
+    /// the interrupt nothing holds back.
+    Tell(u32),
 }
 
 impl Default for Stopping {
@@ -61,21 +80,21 @@ impl Stopping {
             return false;
         };
         // The number first: whoever sees the bit finds it there.
-        place.store(id, Ordering::Release);
-        self.running.fetch_or(bit, Ordering::AcqRel);
+        place.store(id, Ordering::SeqCst);
+        self.running.fetch_or(bit, Ordering::SeqCst);
         true
     }
 
     /// Whether a core has claimed the stop.
     #[must_use]
     pub fn claimed(&self) -> bool {
-        self.by.load(Ordering::Acquire) != 0
+        self.by.load(Ordering::SeqCst) != 0
     }
 
     /// Which core claimed it, where that core knew its number.
     #[must_use]
     pub fn by(&self) -> Option<u32> {
-        match self.by.load(Ordering::Acquire) {
+        match self.by.load(Ordering::SeqCst) {
             0 | u32::MAX => None,
             more => more.checked_sub(1),
         }
@@ -90,21 +109,35 @@ impl Stopping {
     /// stops the machine already, or this one does and came here
     /// again, and the caller halts with nothing said.
     pub fn claim(&self, core: Option<u32>, mut tell: impl FnMut(u32)) -> bool {
+        self.claim_saying(core, |step| {
+            if let Step::Tell(id) = step {
+                tell(id);
+            }
+        })
+    }
+
+    /// As [`Stopping::claim`], in steps: [`Step::Had`] once the word
+    /// is had and before any core is told, for one short line, so
+    /// that a core that hangs while it tells the others or says why
+    /// has said at least that it stops the machine (review finding
+    /// C-H4-13); then [`Step::Tell`] for each core to tell.
+    pub fn claim_saying(&self, core: Option<u32>, mut step: impl FnMut(Step)) -> bool {
         let word = core.and_then(|n| n.checked_add(1)).unwrap_or(u32::MAX);
         if self
             .by
-            .compare_exchange(0, word, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(0, word, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
         {
             return false;
         }
-        let running = self.running.load(Ordering::Acquire);
+        step(Step::Had);
+        let running = self.running.load(Ordering::SeqCst);
         for (number, id) in (0u32..).zip(self.ids.iter()) {
             let runs = 1u64
                 .checked_shl(number)
                 .is_some_and(|bit| running & bit != 0);
             if runs && core != Some(number) {
-                tell(id.load(Ordering::Acquire));
+                step(Step::Tell(id.load(Ordering::SeqCst)));
             }
         }
         true
@@ -212,6 +245,71 @@ mod tests {
                 .collect();
             assert_eq!(told, expected);
             assert_eq!(s.by(), Some(winner));
+        }
+    }
+
+    /// The short line comes after the word is had and before anyone
+    /// is told, and not at all where the word is not had.
+    #[test]
+    fn the_first_line_is_said_before_any_core_is_told() {
+        let s = Stopping::new();
+        s.runs(0, 10);
+        s.runs(1, 11);
+        let mut did = Vec::new();
+        assert!(s.claim_saying(Some(0), |step| did.push(step)));
+        assert_eq!(did, [Step::Had, Step::Tell(11)]);
+        assert!(!s.claim_saying(Some(1), |_| panic!("said or told")));
+    }
+
+    /// A core that begins to run while another claims the stop is
+    /// told, or sees the claim: never neither (review finding
+    /// C-H4-14). Two threads, many times, started together.
+    #[test]
+    fn a_core_that_begins_to_run_during_a_claim_is_told_or_sees_it() {
+        use std::sync::Barrier;
+        for round in 0..20_000u32 {
+            let s = Stopping::new();
+            s.runs(0, 100);
+            let gate = Barrier::new(2);
+            let (saw, told) = std::thread::scope(|scope| {
+                let begins = scope.spawn(|| {
+                    gate.wait();
+                    s.runs(1, 101);
+                    s.claimed()
+                });
+                let stops = scope.spawn(|| {
+                    gate.wait();
+                    let mut told = false;
+                    assert!(s.claim(Some(0), |id| told |= id == 101));
+                    told
+                });
+                (begins.join().unwrap(), stops.join().unwrap())
+            });
+            assert!(saw || told, "round {round}: neither told nor saw the claim");
+        }
+    }
+
+    /// Cores that begin to run at the same moment are all noted:
+    /// none writes over what another wrote. Four threads, many
+    /// times, started together; a stop then tells every one.
+    #[test]
+    fn cores_that_begin_to_run_together_are_all_noted() {
+        use std::sync::Barrier;
+        for round in 0..5_000u32 {
+            let s = Stopping::new();
+            let gate = Barrier::new(4);
+            std::thread::scope(|scope| {
+                for core in 1..=4u32 {
+                    let (s, gate) = (&s, &gate);
+                    scope.spawn(move || {
+                        gate.wait();
+                        assert!(s.runs(core, 100 + core));
+                    });
+                }
+            });
+            let mut told = Vec::new();
+            assert!(s.claim(Some(0), |id| told.push(id)));
+            assert_eq!(told, [101, 102, 103, 104], "round {round}");
         }
     }
 }

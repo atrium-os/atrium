@@ -382,6 +382,28 @@ impl Entered {
         unsafe { core::ptr::with_exposed_provenance_mut::<T>(address as usize).as_mut() }
     }
 
+    /// Whether the interrupt table the processor has loaded is the
+    /// kernel's own (`columen_hal::paging::INTERRUPT_TABLE`) and not
+    /// the first one of the boot. The boot maps the page of the
+    /// stop's word in the same step as that table, so where this is
+    /// true the word can be reached, whatever stack the entry is on.
+    #[must_use]
+    pub fn own_tables(&self) -> bool {
+        let mut said = [0u8; 10];
+        // SAFETY: SIDT stores ten bytes, the limit and the base of
+        // the loaded interrupt table, at the address given, which is
+        // this array's; it changes nothing else and is allowed in
+        // ring 0 whatever the processor's settings.
+        unsafe {
+            asm!("sidt [{}]", in(reg) said.as_mut_ptr(), options(nostack, preserves_flags));
+        }
+        let mut base = [0u8; 8];
+        for (to, from) in base.iter_mut().zip(said.iter().skip(2)) {
+            *to = *from;
+        }
+        u64::from_le_bytes(base) == columen_hal::paging::INTERRUPT_TABLE
+    }
+
     /// Tell the interrupt controller that the interrupt being
     /// handled was: it holds back every other of that priority or
     /// lower until then.
@@ -679,10 +701,12 @@ impl columen_hal::x86_64::Cpu for Core {
         let low = (value & 0xffff_ffff) as u32;
         let high = (value >> 32) as u32;
         // SAFETY: the callers are the hardware layer's machine,
-        // which writes two registers: the predictor command, only
-        // where the boot found that the processor has it, and the
+        // which writes three registers: the predictor command, only
+        // where the boot found that the processor has it, the
         // interrupt command of the local controller, to tell a core
-        // that has started to look at its records; and the image,
+        // that has started to look at its records, and the same
+        // controller's end-of-interrupt register, which takes only
+        // 0; and the image,
         // which writes that same command to start another
         // processor (`columen_hal::apic::start`). Neither changes
         // what memory or a register of this code holds.

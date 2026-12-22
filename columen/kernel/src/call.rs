@@ -18,8 +18,8 @@ use columen_abi::x86_64::{Register, CAPABILITY, INFO, TRAP, WORDS};
 use columen_abi::{Access, Error, MessageInfo, Method, ObjectType, Rights, SlotAddr, Trap};
 use columen_core::{Fault, Header, Kernel, Mem, Progress, Ran, Reach, SlotName, Stop, Trapped};
 use columen_hal::registers::Registers;
-use columen_hal::syscall;
-use columen_hal::x86_64::{Cpu, Machine};
+use columen_hal::x86_64::{Cpu, Machine, SERVE_VECTOR};
+use columen_hal::{apic, syscall};
 
 /// Why a thread cannot go on as it is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -423,9 +423,29 @@ pub fn entered<M: Mem, C: Cpu>(
                 address,
             }))
         }
-        // Nothing is asked of any device yet, so nothing is owed for
-        // an interrupt: the thread goes on.
-        Entry::Interrupt(_) => return Ok(Went::Back),
+        // Another core asks this one to look at its records: it
+        // does, tells its controller so, and goes on with what it
+        // runs then, which the records may have changed.
+        Entry::Interrupt(SERVE_VECTOR) => {
+            k.serve(core, hw)?;
+            hw.handled();
+            return Ok(if k.running(core)?.thread.is_some() {
+                Went::Back
+            } else {
+                Went::Idle
+            });
+        }
+        // An interrupt that went away before it was taken: nothing
+        // is owed for it, and the controller is not told.
+        Entry::Interrupt(apic::SPURIOUS_VECTOR) => return Ok(Went::Back),
+        // Nothing else is asked of any device or timer yet. One that
+        // arrives all the same is not passed over in silence: the
+        // controller would hold back every later one.
+        Entry::Interrupt(_) => {
+            return Ok(Went::Unbuilt(
+                "an interrupt nothing asked for, while a program ran",
+            ))
+        }
         Entry::Call => {
             let Some(r) = hw.registers_mut() else {
                 return Ok(Went::Unbuilt("a call with no registers of the caller"));

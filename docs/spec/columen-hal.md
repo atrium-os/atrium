@@ -2432,6 +2432,47 @@ is sealed before the others start; the root task will ask the kernel which cores
 run); `TSC_ADJUST` and `SPEC_CTRL` are compared when something sets them (Q-11,
 C-H-3); C-H4-10 and C-H4-1, with the test thread on a second core.
 
+### 10u. As built (H4, part 4, second batch: the review of the stop, 2026-12-22)
+
+- **Told or sees it** (review finding C-H4-14, Medium, closed). A core that
+  begins to run sets its bit and then reads the stop word; a core that stops
+  writes the word and then reads the bits. Each stores and then loads the
+  other's word, so every one of those four is sequentially consistent: with
+  anything weaker both may read the old value on a machine whose stores wait in
+  a buffer, and the new core would be neither told nor see the stop. Host
+  tests: two threads started together 20 000 times, never neither; four cores
+  that begin together are all noted (a plain store in place of the locked one
+  loses one).
+- **One short line first** (C-H4-13, narrowed). `claim_saying` gives the caller
+  a step once the word is had and before any core is told; the image writes
+  "the machine is stopped by core N" there. A core that then hangs while it
+  tells the others or writes why has said at least that. Nothing watches the
+  reporter still: that needs a second clock, and stays open as Low.
+- **An entry with no core** (the reviewer's second point). An entry whose stack
+  is no core's claims the stop whenever the page of the word is mapped, which
+  the entry reads from the interrupt table's address (`Entered::own_tables`):
+  only with the kernel's own table loaded is the page there. Before that, no
+  other core runs.
+- **An interrupt while a program runs** (C-H4-10, closed). The vector another
+  core asks with: the core looks at its records, tells its controller, and
+  goes on with what it runs then, or idles if that is nothing. A spurious one:
+  back, the controller not told. Any other: a stop, said, since nothing asked
+  for one and passing over it would hold back every later one.
+- **Which processors run, in the boot information** (C-H4-12, closed). The
+  other processors are started before the first cell is built, on the loader's
+  stack still. Each entry of the processors table has a byte: zero if it runs,
+  otherwise why not (`columen_abi::boot::left`: not started, no answer, the
+  features, control registers, memory type ranges, unlike the boot processor,
+  ranges not taken, extended state, call registers, interrupt controller, no
+  place for it). A processor that is left out writes its reason before it says
+  so. The test program reads the table: every listed processor runs and one of
+  them is the boot processor. A smoke image (`--smoke-left`) leaves the third
+  out whatever it is, as the control: that check fails there with the
+  processor's number and reason, and nothing else does.
+- **Numbers.** 588 tests; smoke 100 checks; unsafe lines: architecture 77
+  (the read of the interrupt table's address). Planted faults: 15, 14 found at
+  once, one (a plain store for a core's bit) after a test was added.
+
 ## 11. How it is checked
 
 - `hal` is under the workspace lints (no `unsafe`, no panics, no unchecked arithmetic,

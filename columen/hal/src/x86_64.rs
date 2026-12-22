@@ -309,6 +309,15 @@ impl<C: Cpu> Machine<C> {
         self.refused.take()
     }
 
+    /// Tell the interrupt controller that the interrupt this core
+    /// took was handled: it holds back every other of that priority
+    /// or lower until then. For an interrupt taken while a program
+    /// ran; one taken where the core waits is answered by the entry
+    /// code's caller.
+    pub fn handled(&mut self) {
+        self.cpu.write_msr(crate::apic::msr::END, 0);
+    }
+
     /// A thread entered the kernel on this core with these registers
     /// (the entry code's frame and the two bases). They are the
     /// machine's until the thread goes on with them ([`Self::depart`])
