@@ -325,15 +325,19 @@ pub mod sigillum_op {
 /// Passwords' ops (0x100..0x10F, passwords.md §3): only
 /// [`crate::label::Label::Passwords`], for the person and persona of its
 /// connection. A sign-in is a `Kind::Password` item for an `https` site (in
-/// the web persona) or an app (in the main persona); the Atrium persona
+/// the web persona), an app (in the main persona), or one of an app's
+/// servers (`KEEP_FOR`/`GRANTED` copies in that app's persona, flagged
+/// [`APP_SERVER`]; listed so a delete or a reused password is never hidden
+/// in them, and never moved to another recipient); the Atrium persona
 /// Personal holds them all until sign-ins are kept per persona (another
 /// persona is answered `UNSUPPORTED`). Show, a site change, Delete, Put
 /// Back and passkey Delete each answer `NEEDS_VERIFICATION` first: Sigillum's
 /// sheet, with words arcad writes naming the item, is the person's yes for
 /// that one request.
 ///
-/// A recipient on the wire is text: `https://host[:port]` or
-/// `app:<publisher hex>/<app id>`.
+/// A recipient on the wire is text: `https://host[:port]`,
+/// `app:<publisher hex>/<app id>`, or for an app's server
+/// `<scheme>://host:port` (shown only; `PW_SET` takes it back unchanged).
 pub mod pw_op {
     /// (empty) → `u32 n | u8 truncated | n × (id[16] | str recipient | str
     /// account | u64 created | u64 updated | u8 flags)`; flags
@@ -343,7 +347,9 @@ pub mod pw_op {
     pub const PW_REVEAL: u16 = 0x101;
     /// `u8 new | [id[16] if not new] | str recipient | str account | u8 value
     /// (0 keep, 1 given, 2 generate) | [bytes value if given]` → `id[16]`.
-    /// Moving an existing item to another recipient needs the sheet.
+    /// Moving an existing item to another recipient, and any change to a
+    /// verify-each-use item, needs the sheet. A new value for an existing
+    /// item puts the old one in Recently deleted first.
     pub const PW_SET: u16 = 0x102;
     /// `id[16]` → nothing, after the sheet: the item goes to Recently
     /// deleted, and every handle to it is dropped.
@@ -362,9 +368,13 @@ pub mod pw_op {
     pub const LAST: u16 = 0x10F;
     pub const REUSED: u8 = 1;
     pub const VERIFY_EACH_USE: u8 = 2;
+    /// A password an app keeps for one of its servers.
+    pub const APP_SERVER: u8 = 4;
     /// The most items one list carries.
     pub const MAX_LIST: usize = 4096;
-    /// How long Recently deleted keeps an item, seconds.
+    /// How long Recently deleted keeps an item, seconds. It keeps at most
+    /// `caps::ITEMS_PER_GROUP` for one Arca persona and class: one more
+    /// lets the oldest go for good.
     pub const KEEP_DELETED: u64 = 30 * 86_400;
     /// The service recipient Recently deleted items are moved to; no
     /// service may be configured under this name.

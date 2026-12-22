@@ -208,3 +208,20 @@ Review: docs/reviews/2026-12-21-passwords-p1-plan-review.md.
 | `rehome` exactly one copy after a crash | same id, higher version wins at load; `a_move_cut_short_leaves_the_item_in_one_place` |
 | purge drops the sealed record | `Store::delete` rewrites or removes the group file |
 | reused: random key, within the persona, flag only, values wiped | a key per answer, per person's sign-ins |
+
+### 10.2 P1 review taken in
+
+Review: docs/reviews/2026-12-21-passwords-p1-review.md (no High).
+
+| Finding | Built |
+|---|---|
+| M1 an app's server copies (`KEEP_FOR`, `GRANTED`) hidden, so a delete left the password usable | they are listed: `Kind::Password` items for any endpoint in an app's Arca persona (`app-` + 32 hex), shown as `imaps://host:993` with the `APP_SERVER` flag, counted for reused, deleted to and put back from Recently deleted like sign-ins. They never move to another recipient. The window says the app keeps it for its server. `an_apps_server_passwords_are_listed_and_a_delete_reaches_them` |
+| M2 the move sheet showed the request's `to` | the sheet names `to` only as arcad spells it after `parse_recipient`, and there is no sheet (and the request is refused) if it doesn't parse. All sheet text drops control and direction-changing characters. `the_sheets_words_are_arcads_own` |
+| M3 a new value overwrote the old with no copy | the old value goes to Recently deleted first, as its own item (same site and account); Put Back brings it back as a second sign-in. `a_new_password_keeps_the_old_one_in_recently_deleted` |
+| L1 duplicate recovery trusted the clear version | the copy kept must open (its AEAD binds the version) before the other is dropped; otherwise loading fails `Corrupt` and nothing on disk changes. `a_forged_higher_copy_destroys_nothing` |
+| L2 a full Recently deleted stopped Delete | it keeps one group's worth (1024) per Arca persona and class; one more lets the oldest go for good. `a_full_recently_deleted_lets_the_oldest_go` |
+| L3 account change on a verify-each-use item without the person | any change to a verify-each-use item asks ("Change the sign-in …"); a move with a new account or value is one sealing (`Store::rehome_with`). `any_change_to_a_verify_each_use_sign_in_waits_for_the_sheet` |
+| L4 Personal sees every persona's sign-ins | on the Arca HANDOFF row as an open persona item |
+
+Positive controls: undoing each fix fails its test (five mutants, one
+failure each; the L1 mutant fails the rehome test).

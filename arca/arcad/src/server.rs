@@ -51,6 +51,9 @@ pub struct State {
     jars: crate::jar::Jars,
     /// Unix seconds; tests move it to expire cookies.
     pub clock: fn() -> u64,
+    /// The most Recently deleted keeps for one Arca persona and class, at
+    /// most `caps::ITEMS_PER_GROUP` (one group); tests lower it.
+    pub keep_deleted_max: usize,
     /// Set only by [`State::handle_verified`], for the one request it runs:
     /// Sigillum verified the user for this use of a verify-each-use item.
     verified: bool,
@@ -197,6 +200,7 @@ impl State {
             machine: None,
             jars: Default::default(),
             clock: system_now,
+            keep_deleted_max: caps::ITEMS_PER_GROUP,
             verified: false,
             keyring: None,
             group_keys: HashMap::new(),

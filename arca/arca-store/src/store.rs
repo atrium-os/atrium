@@ -878,14 +878,16 @@ impl Store {
         // One id in two groups is a [`Store::rehome`] a crash cut short: the
         // copy with the higher version is the moved one, and the other goes
         // now. Two copies of one version can't come from a move.
+        // The version is read in the clear, so the copy kept must open
+        // (its AEAD binds the version) before the other one is dropped.
         let mut stale_here = false;
         let mut stale_there: Vec<([u8; 16], ItemId)> = Vec::new();
         for it in &g.items {
             let Some(other) = self.by_item.get(&it.id) else { continue };
-            let theirs = self.groups.get(other).and_then(|o| o.items.iter().find(|r| r.id == it.id)).map(|r| r.version);
+            let theirs = self.groups.get(other).and_then(|o| o.items.iter().find(|r| r.id == it.id));
             match theirs {
-                Some(v) if it.version > v => stale_there.push((*other, it.id)),
-                Some(v) if it.version < v => stale_here = true,
+                Some(t) if it.version > t.version && self.record_opens(&gid, &g, it) => stale_there.push((*other, it.id)),
+                Some(t) if it.version < t.version && self.groups.get(other).is_some_and(|o| self.record_opens(other, o, t)) => stale_here = true,
                 _ => return Err(Error::Corrupt("duplicate item id")),
             }
         }
@@ -924,6 +926,13 @@ impl Store {
             }
         }
         Ok(())
+    }
+
+    /// Whether a record's metadata opens under its group's keys at its version.
+    fn record_opens(&self, gid: &[u8; 16], g: &Group, it: &ItemRec) -> bool {
+        let Ok(ck) = self.class_key_for_meta(g.class) else { return false };
+        let Ok(dk) = self.data_key(gid, g, ck.key()) else { return false };
+        open(&dk, &aad_item(&self.user, g, gid, &it.id, it.version, Part::Meta), &it.meta).is_ok()
     }
 
     fn load_groups(&mut self) -> Result<(), Error> {
@@ -1395,7 +1404,13 @@ impl Store {
     /// verification here: the caller (Arca's own Passwords ops) asks the
     /// person first.
     pub fn rehome(&mut self, id: &ItemId, who: &Access<'_>, to: &Recipient, scope: &[u8]) -> Result<ItemMeta, Error> {
-        if scope.len() > caps::SCOPE {
+        self.rehome_with(id, who, to, scope, None, None)
+    }
+
+    /// [`Store::rehome`] that also sets the account and the value, in the
+    /// same sealing, so no state has one without the other.
+    pub fn rehome_with(&mut self, id: &ItemId, who: &Access<'_>, to: &Recipient, scope: &[u8], account: Option<&str>, value: Option<&[u8]>) -> Result<ItemMeta, Error> {
+        if scope.len() > caps::SCOPE || account.is_some_and(|a| a.len() > caps::ACCOUNT) || value.is_some_and(|v| v.len() > caps::VALUE) {
             return Err(Error::BadInput("field too long"));
         }
         let (from, _) = self.locate(id, who)?;
@@ -1407,11 +1422,18 @@ impl Store {
             return Err(Error::BadInput("same recipient"));
         }
         let verified = (class == Class::VerifyEachUse).then(UserVerified::vouched_by_vestibulum);
-        let (mut meta, value) = self.release(id, who, verified)?;
+        let (mut meta, old) = self.release(id, who, verified)?;
+        let value = match value {
+            Some(v) => LockedBuf::from_slice(v)?,
+            None => old,
+        };
         meta.version += 1;
         meta.updated = now();
         meta.recipient = to.clone();
         meta.scope = scope.to_vec();
+        if let Some(a) = account {
+            meta.account = a.into();
+        }
         let (target, made) = match self.find_group(who.persona, to, class) {
             Some(g) => (g, false),
             None => (self.new_group(who.persona, to, class)?, true),

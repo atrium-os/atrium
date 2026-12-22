@@ -7,8 +7,8 @@ use sha2::{Digest, Sha256};
 use super::*;
 use crate::proto::pw_op;
 
-/// A sign-in's Arca persona, by what it is for: web sign-ins are the web
-/// couriers' (`broker_op::WEB_PERSONA`), app sign-ins the main persona's.
+/// A new sign-in's Arca persona, by what it is for: web sign-ins are the
+/// web couriers' (`broker_op::WEB_PERSONA`), app sign-ins the main persona's.
 fn persona_of(r: &Recipient) -> Option<&'static str> {
     match r {
         Recipient::Endpoint { scheme: Scheme::Https, .. } => Some(broker_op::WEB_PERSONA),
@@ -17,12 +17,35 @@ fn persona_of(r: &Recipient) -> Option<&'static str> {
     }
 }
 
+/// An app's own Arca persona (`courier::app_persona`): `app-` and 32 hex.
+fn is_app_persona(p: &str) -> bool {
+    p.len() == 36 && p.strip_prefix("app-").is_some_and(|h| h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+}
+
+/// Whether a password for `r` in Arca persona `p` is one Passwords shows:
+/// a sign-in, or one an app keeps for one of its servers.
+fn shown_in(p: &str, r: &Recipient) -> bool {
+    match r {
+        Recipient::Endpoint { .. } if is_app_persona(p) => true,
+        _ => persona_of(r) == Some(p),
+    }
+}
+
+/// Text from the store, as it goes on Sigillum's sheet: no control or
+/// direction-changing characters, so the words read as written.
+fn sheet_text(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_control() && !matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'))
+        .collect()
+}
+
 /// The recipient as the wire and the window show it.
 pub fn recipient_text(r: &Recipient) -> Option<String> {
     match r {
         Recipient::Endpoint { scheme: Scheme::Https, host, port: 443, .. } => Some(format!("https://{host}")),
         Recipient::Endpoint { scheme: Scheme::Https, host, port, .. } => Some(format!("https://{host}:{port}")),
         Recipient::App { publisher, app_id } => Some(format!("app:{}/{app_id}", publisher.iter().map(|b| format!("{b:02x}")).collect::<String>())),
+        Recipient::Endpoint { scheme, host, port, .. } => Some(format!("{}://{host}:{port}", scheme.name())),
         _ => None,
     }
 }
@@ -53,7 +76,7 @@ pub fn parse_recipient(s: &str) -> Option<Recipient> {
 }
 
 fn is_sign_in(m: &ItemMeta) -> bool {
-    m.kind == Kind::Password && persona_of(&m.recipient) == Some(m.persona.as_str())
+    m.kind == Kind::Password && shown_in(&m.persona, &m.recipient)
 }
 
 fn deleted_recipient() -> Recipient {
@@ -142,6 +165,8 @@ impl State {
                         Reply { status: status::OK, body: Body::Secret(v) }
                     }
                     pw_op::PW_DELETE => {
+                        tri!(self.make_room(user, &m.persona, m.class));
+                        let Some(store) = self.stores.get_mut(user) else { return reply(status::LOCKED) };
                         let who = Access { persona: &m.persona, recipient: &m.recipient };
                         let scope = deleted_scope((self.clock)(), &m.recipient, &m.scope);
                         tri!(store.rehome(&id, &who, &deleted_recipient(), &scope));
@@ -173,12 +198,18 @@ impl State {
     /// `NEEDS_VERIFICATION`, written here from the store, never the request.
     pub(super) fn passwords_prompt(&self, user: &str, op: u16, body: &[u8]) -> Option<String> {
         let mut r = Reader::new(body);
-        let q = |s: &str| format!("\u{201c}{s}\u{201d}");
-        let site = |m: &ItemMeta| recipient_text(&m.recipient).unwrap_or_default();
+        let q = |s: &str| format!("\u{201c}{}\u{201d}", sheet_text(s));
+        let site = |m: &ItemMeta| sheet_text(&recipient_text(&m.recipient).unwrap_or_default());
         match op {
             pw_op::PW_SET => {
                 let (id, to) = Self::read_set_move(&mut r)?;
                 let m = self.find_sign_in(user, &id)?;
+                let now = recipient_text(&m.recipient)?;
+                if to == now {
+                    return Some(format!("Change the sign-in {} for {}", q(&m.account), site(&m)));
+                }
+                // The new site in arcad's own spelling, or no sheet at all.
+                let to = sheet_text(&recipient_text(&parse_recipient(&to)?)?);
                 Some(format!("Use the password of {} for {} instead of {}", q(&m.account), to, site(&m)))
             }
             _ => {
@@ -187,9 +218,9 @@ impl State {
                 match op {
                     pw_op::PW_REVEAL => self.find_sign_in(user, &id).map(|m| format!("Show the password of {} for {}", q(&m.account), site(&m))),
                     pw_op::PW_DELETE => self.find_sign_in(user, &id).map(|m| format!("Delete the sign-in {} for {}", q(&m.account), site(&m))),
-                    pw_op::PW_RESTORE => self.find_deleted(user, &id).map(|d| format!("Put back the sign-in {} for {}", q(&d.meta.account), recipient_text(&d.from).unwrap_or_default())),
+                    pw_op::PW_RESTORE => self.find_deleted(user, &id).map(|d| format!("Put back the sign-in {} for {}", q(&d.meta.account), sheet_text(&recipient_text(&d.from).unwrap_or_default()))),
                     pw_op::PW_DELETE_PASSKEY => self.find_passkey(user, &id).map(|m| {
-                        let rp = match &m.recipient { Recipient::RpId(rp) => rp.clone(), _ => String::new() };
+                        let rp = match &m.recipient { Recipient::RpId(rp) => sheet_text(rp), _ => String::new() };
                         format!("Delete the passkey {} for {}", q(&m.account), rp)
                     }),
                     _ => None,
@@ -208,11 +239,22 @@ impl State {
         Some((id, to.to_string()))
     }
 
+    /// The Arca personas that hold passwords Passwords shows.
+    fn personas(&self, user: &str) -> Vec<String> {
+        let mut out = vec![broker_op::WEB_PERSONA.to_string(), PERSONA.to_string()];
+        if let Some(store) = self.stores.get(user) {
+            out.extend(store.recipients().unwrap_or_default().into_iter().map(|(p, _)| p).filter(|p| is_app_persona(p)));
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
     fn sign_ins(&self, user: &str) -> Vec<ItemMeta> {
         let Some(store) = self.stores.get(user) else { return Vec::new() };
         let mut out = Vec::new();
-        for p in [broker_op::WEB_PERSONA, PERSONA] {
-            if let Ok(v) = store.list_persona(p, &|r| persona_of(r) == Some(p)) {
+        for p in self.personas(user) {
+            if let Ok(v) = store.list_persona(&p, &|r| shown_in(&p, r)) {
                 out.extend(v.into_iter().filter(is_sign_in));
             }
         }
@@ -227,11 +269,11 @@ impl State {
         let Some(store) = self.stores.get(user) else { return Vec::new() };
         let trash = deleted_recipient();
         let mut out = Vec::new();
-        for p in [broker_op::WEB_PERSONA, PERSONA] {
-            let Ok(v) = store.list_persona(p, &|r| *r == trash) else { continue };
+        for p in self.personas(user) {
+            let Ok(v) = store.list_persona(&p, &|r| *r == trash) else { continue };
             for meta in v {
                 if let Some((at, from, scope)) = read_deleted(&meta.scope) {
-                    if meta.kind == Kind::Password && persona_of(&from) == Some(p) {
+                    if meta.kind == Kind::Password && shown_in(&p, &from) {
                         out.push(Deleted { meta, at, from, scope });
                     }
                 }
@@ -267,6 +309,28 @@ impl State {
         let Some(store) = self.stores.get_mut(user) else { return Ok(()) };
         for (persona, id) in old {
             store.delete(&id, &Access { persona: &persona, recipient: &trash })?;
+        }
+        Ok(())
+    }
+
+    /// Recently deleted keeps one group's worth for a persona and class:
+    /// the oldest goes for good to make room for one more.
+    fn make_room(&mut self, user: &str, persona: &str, class: Class) -> Result<(), Error> {
+        let mut here: Vec<(u64, ItemId)> = self
+            .deleted_items(user)
+            .into_iter()
+            .filter(|d| d.meta.persona == persona && d.meta.class == class)
+            .map(|d| (d.at, d.meta.id))
+            .collect();
+        let max = self.keep_deleted_max.clamp(1, caps::ITEMS_PER_GROUP);
+        if here.len() < max {
+            return Ok(());
+        }
+        here.sort();
+        let trash = deleted_recipient();
+        let Some(store) = self.stores.get_mut(user) else { return Err(Error::Locked) };
+        for (_, id) in &here[..=here.len() - max] {
+            store.delete(id, &Access { persona, recipient: &trash })?;
         }
         Ok(())
     }
@@ -307,7 +371,9 @@ impl State {
         let truncated = items.len() > pw_op::MAX_LIST;
         let rows: Vec<_> = items.iter().zip(&hashes).take(pw_op::MAX_LIST).filter_map(|(m, h)| {
             let reused = h.is_some_and(|h| hashes.iter().filter(|o| **o == Some(h)).count() > 1);
-            let flags = if reused { pw_op::REUSED } else { 0 } | if m.class == Class::VerifyEachUse { pw_op::VERIFY_EACH_USE } else { 0 };
+            let flags = if reused { pw_op::REUSED } else { 0 }
+                | if m.class == Class::VerifyEachUse { pw_op::VERIFY_EACH_USE } else { 0 }
+                | if is_app_persona(&m.persona) { pw_op::APP_SERVER } else { 0 };
             Some((m.id, recipient_text(&m.recipient)?, m.account.clone(), m.created, m.updated, flags))
         }).collect();
         let mut w = Writer::new();
@@ -319,7 +385,8 @@ impl State {
         let items = self.deleted_items(user);
         let truncated = items.len() > pw_op::MAX_LIST;
         let rows: Vec<_> = items.iter().take(pw_op::MAX_LIST).filter_map(|d| {
-            Some((d.meta.id, recipient_text(&d.from)?, d.meta.account.clone(), d.meta.created, d.at, 0))
+            let flags = if is_app_persona(&d.meta.persona) { pw_op::APP_SERVER } else { 0 };
+            Some((d.meta.id, recipient_text(&d.from)?, d.meta.account.clone(), d.meta.created, d.at, flags))
         }).collect();
         let mut w = Writer::new();
         Self::write_list(&mut w, &rows, truncated);
@@ -364,8 +431,7 @@ impl State {
             r.end()?;
             Ok::<_, Error>((id, to, account, value))
         })();
-        let Ok((id, to, account, value)) = parsed else { return malformed() };
-        let Some(to) = parse_recipient(&to) else { return malformed() };
+        let Ok((id, to_text, account, value)) = parsed else { return malformed() };
         if account.is_empty() || account.chars().any(char::is_control) {
             return malformed();
         }
@@ -374,13 +440,14 @@ impl State {
                 return malformed();
             }
         }
-        let Some(persona) = persona_of(&to) else { return malformed() };
         let value = match value {
             Some(None) => Some(tri!(generate_password())),
             Some(Some(v)) => Some(v),
             None => None,
         };
         let Some(id) = id else {
+            let Some(to) = parse_recipient(&to_text) else { return malformed() };
+            let Some(persona) = persona_of(&to) else { return malformed() };
             let Some(v) = value else { return malformed() };
             tri!(self.ensure_persona_secret(user, persona));
             let Some(store) = self.stores.get_mut(user) else { return reply(status::LOCKED) };
@@ -393,33 +460,53 @@ impl State {
         };
         *item = Some(id);
         let Some(m) = self.find_sign_in(user, &id) else { return reply(status::DENIED) };
-        // A new site is a way to fill the password somewhere else.
+        // The same text keeps the recipient; anything else is a new site,
+        // which is a way to fill the password somewhere else.
+        let to = if recipient_text(&m.recipient).as_deref() == Some(to_text.as_str()) {
+            m.recipient.clone()
+        } else {
+            match parse_recipient(&to_text) {
+                // A site's sign-in can't become an app's, or an app server's
+                // anything else.
+                Some(to) if persona_of(&to) == Some(m.persona.as_str()) => to,
+                _ => return malformed(),
+            }
+        };
         let moving = m.recipient != to;
-        if moving && persona_of(&m.recipient) != Some(persona) {
-            return malformed(); // a site's sign-in can't become an app's, or back
+        if value.is_none() && !moving && account == m.account {
+            return ok(id.0.to_vec());
         }
-        if moving && !verified {
+        if (moving || m.class == Class::VerifyEachUse) && !verified {
             return reply(status::NEEDS_VERIFICATION);
         }
-        let Some(store) = self.stores.get_mut(user) else { return reply(status::LOCKED) };
-        let mut at = m.recipient.clone();
-        if moving {
-            tri!(store.rehome(&id, &Access { persona: &m.persona, recipient: &m.recipient }, &to, &m.scope));
-            self.handles.drop_item(&id);
-            at = to;
+        let who = Access { persona: &m.persona, recipient: &m.recipient };
+        if value.is_some() {
+            // The old password goes to Recently deleted, not away.
+            tri!(self.make_room(user, &m.persona, m.class));
+            let Some(store) = self.stores.get_mut(user) else { return reply(status::LOCKED) };
+            let uv = (m.class == Class::VerifyEachUse).then(arca_store::UserVerified::vouched_by_vestibulum);
+            let (_, old) = tri!(store.release(&id, &who, uv));
+            let scope = deleted_scope((self.clock)(), &m.recipient, &m.scope);
+            tri!(store.add(NewItem {
+                persona: &m.persona, recipient: deleted_recipient(), class: m.class, kind: Kind::Password,
+                provenance: m.provenance, account: &m.account, scope: &scope, value: old.as_ref(),
+            }));
         }
         let Some(store) = self.stores.get_mut(user) else { return reply(status::LOCKED) };
-        let who = Access { persona: &m.persona, recipient: &at };
-        match value {
-            Some(v) => {
-                tri!(store.update(&id, &who, v.as_ref(), Some(&account)));
+        if moving {
+            tri!(store.rehome_with(&id, &who, &to, &m.scope, Some(&account), value.as_ref().map(|v| v.as_ref())));
+            self.handles.drop_item(&id);
+        } else {
+            match value {
+                Some(v) => {
+                    tri!(store.update(&id, &who, v.as_ref(), Some(&account)));
+                }
+                None => {
+                    let uv = (m.class == Class::VerifyEachUse).then(arca_store::UserVerified::vouched_by_vestibulum);
+                    let (_, v) = tri!(store.release(&id, &who, uv));
+                    tri!(store.update(&id, &who, v.as_ref(), Some(&account)));
+                }
             }
-            None if account != m.account => {
-                let uv = (m.class == Class::VerifyEachUse).then(arca_store::UserVerified::vouched_by_vestibulum);
-                let (_, v) = tri!(store.release(&id, &who, uv));
-                tri!(store.update(&id, &who, v.as_ref(), Some(&account)));
-            }
-            None => {}
         }
         ok(id.0.to_vec())
     }

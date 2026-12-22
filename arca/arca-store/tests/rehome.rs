@@ -70,3 +70,31 @@ fn a_move_cut_short_leaves_the_item_in_one_place() {
     s.unlock(&root()).unwrap();
     assert_eq!(s.list_persona("main", &|_| true).unwrap().len(), 2, "and the stale copy is gone from disk");
 }
+
+/// The version that decides between two copies is read in the clear: a
+/// planted higher version that doesn't open stops loading, and the good
+/// copy stays on disk untouched.
+#[test]
+fn a_forged_higher_copy_destroys_nothing() {
+    let d = tempfile::tempdir().unwrap();
+    let mut s = Store::create(d.path(), "alice", &root()).unwrap();
+    let (a, b) = (site("mail.example"), site("new.example"));
+    let m = s.add(NewItem { persona: "main", recipient: a.clone(), class: Class::WhileUnlocked, kind: Kind::Password, provenance: Provenance::UserTyped, account: "ana", scope: b"", value: b"v" }).unwrap();
+    s.add(NewItem { persona: "main", recipient: a.clone(), class: Class::WhileUnlocked, kind: Kind::Password, provenance: Provenance::UserTyped, account: "bo", scope: b"", value: b"w" }).unwrap();
+    let groups = d.path().join("groups");
+    let files = |g: &std::path::Path| -> Vec<std::path::PathBuf> { std::fs::read_dir(g).unwrap().map(|e| e.unwrap().path()).collect() };
+    let old = files(&groups)[0].clone();
+    let old_bytes = std::fs::read(&old).unwrap();
+    s.rehome(&m.id, &Access { persona: "main", recipient: &a }, &b, b"").unwrap();
+    drop(s);
+    std::fs::write(&old, &old_bytes).unwrap();
+    // Raise the moved copy's version in the clear: its seal no longer opens.
+    let new = files(&groups).into_iter().find(|p| *p != old).unwrap();
+    let mut nb = std::fs::read(&new).unwrap();
+    let at = nb.windows(16).position(|w| w == m.id.0).unwrap() + 16;
+    nb[at..at + 8].copy_from_slice(&[0x7f; 8]);
+    std::fs::write(&new, &nb).unwrap();
+    let mut s = Store::open(d.path(), "alice").unwrap();
+    assert!(matches!(s.unlock(&root()), Err(Error::Corrupt(_))), "refused, not resolved");
+    assert_eq!(std::fs::read(&old).unwrap(), old_bytes, "the good copy is untouched");
+}

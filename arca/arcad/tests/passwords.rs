@@ -250,3 +250,121 @@ fn passkeys_are_listed_and_deleted_after_the_sheet() {
     // A passkey id is no sign-in, and a sign-in id no passkey.
     assert_eq!(s.handle_verified(&pw(), pw_op::PW_DELETE, &id).status, status::DENIED);
 }
+
+const MAIL: &str = "org.example.mail";
+
+fn mail_app() -> Label {
+    Label::App { user: "alice".into(), publisher: [7; 32], app_id: MAIL.into(), persona: None }
+}
+
+fn imap_courier() -> Label {
+    Label::Courier(CourierLabel { user: "alice".into(), persona: arcad::courier::app_persona(&[7; 32], MAIL), endpoint: Recipient::endpoint(Scheme::Imaps, "imap.example.org", 993, None).unwrap() })
+}
+
+#[test]
+fn an_apps_server_passwords_are_listed_and_a_delete_reaches_them() {
+    let (_d, mut s) = setup();
+    new(&mut s, "https://mail.example.org", "priya", b"one-password");
+    // Mail keeps the same password for its IMAP server (as KEEP_FOR does).
+    let r = s.handle(&mail_app(), op::STORE_FOR, &body(|w| {
+        w.u16(1);
+        w.u8(2);
+        w.str("priya");
+        arcad::proto::write_endpoint_scheme(w, Scheme::Imaps, "imap.example.org", 993);
+        w.bytes(b"one-password");
+    }));
+    assert_eq!(r.status, status::OK);
+    let imap: [u8; 16] = r.body.bytes().try_into().unwrap();
+    let login = |s: &mut State| s.handle(&imap_courier(), cop::LOGIN, &body(|w| { w.u8(cop::SOURCE_ITEM); w.raw(&imap); })).status;
+    assert_eq!(login(&mut s), status::OK, "positive control");
+    let l = list(&mut s, pw_op::PW_LIST);
+    let row = l.iter().find(|r| r.0 == imap).expect("the server's copy is listed");
+    assert_eq!(row.1, "imaps://imap.example.org:993");
+    assert_eq!(row.3 & (pw_op::APP_SERVER | pw_op::REUSED), pw_op::APP_SERVER | pw_op::REUSED, "and seen as the same password");
+    assert_eq!(s.verify_prompt(&pw(), pw_op::PW_DELETE, &imap).unwrap().1, "Delete the sign-in \u{201c}priya\u{201d} for imaps://imap.example.org:993");
+    assert_eq!(s.handle_verified(&pw(), pw_op::PW_DELETE, &imap).status, status::OK);
+    assert_eq!(login(&mut s), status::DENIED, "Mail's courier has it no more");
+    let gone = list(&mut s, pw_op::PW_DELETED);
+    assert_eq!((gone[0].0, gone[0].3), (imap, pw_op::APP_SERVER));
+    assert_eq!(s.handle_verified(&pw(), pw_op::PW_RESTORE, &imap).status, status::OK);
+    assert_eq!(login(&mut s), status::OK, "put back for the same server");
+    // It stays that server's: no move to a site.
+    let mv = body(|w| { w.u8(0); w.raw(&imap); w.str("https://imap.example.org"); w.str("priya"); w.u8(0); });
+    assert_eq!(s.handle_verified(&pw(), pw_op::PW_SET, &mv).status, status::MALFORMED);
+    // Its own text keeps it where it is.
+    let keep = body(|w| { w.u8(0); w.raw(&imap); w.str("imaps://imap.example.org:993"); w.str("priya2"); w.u8(0); });
+    assert_eq!(s.handle(&pw(), pw_op::PW_SET, &keep).status, status::OK);
+}
+
+#[test]
+fn the_sheets_words_are_arcads_own() {
+    let (_d, mut s) = setup();
+    let a = new(&mut s, "https://mail.example.com", "ana\u{202e}moc.live", b"pw-a");
+    let (_, words) = s.verify_prompt(&pw(), pw_op::PW_REVEAL, &a).unwrap();
+    assert_eq!(words, "Show the password of \u{201c}anamoc.live\u{201d} for https://mail.example.com", "no direction change on the sheet");
+    for to in ["https://evil.example\u{202e}moc.elpmaxe", "https://EVIL.example", "the bank you trust", "https://evil.example/x"] {
+        let mv = body(|w| { w.u8(0); w.raw(&a); w.str(to); w.str("ana"); w.u8(0); });
+        assert_eq!(s.verify_prompt(&pw(), pw_op::PW_SET, &mv), None, "no sheet for {to:?}");
+        assert_eq!(s.handle_verified(&pw(), pw_op::PW_SET, &mv).status, status::MALFORMED);
+    }
+    // A site written another way is shown as arcad spells it.
+    let mv = body(|w| { w.u8(0); w.raw(&a); w.str("https://new.example:443"); w.str("ana"); w.u8(0); });
+    assert_eq!(s.verify_prompt(&pw(), pw_op::PW_SET, &mv).unwrap().1, "Use the password of \u{201c}anamoc.live\u{201d} for https://new.example instead of https://mail.example.com");
+}
+
+#[test]
+fn a_new_password_keeps_the_old_one_in_recently_deleted() {
+    let (_d, mut s) = setup();
+    let a = new(&mut s, "https://mail.example.com", "ana", b"old-pw");
+    let set = body(|w| { w.u8(0); w.raw(&a); w.str("https://mail.example.com"); w.str("ana"); w.u8(1); w.bytes(b"new-pw"); });
+    assert_eq!(s.handle(&pw(), pw_op::PW_SET, &set).status, status::OK);
+    assert_eq!(s.handle_verified(&pw(), pw_op::PW_REVEAL, &a).body.bytes(), b"new-pw");
+    let gone = list(&mut s, pw_op::PW_DELETED);
+    assert_eq!(gone.iter().map(|r| (r.1.as_str(), r.2.as_str())).collect::<Vec<_>>(), vec![("https://mail.example.com", "ana")]);
+    let old = gone[0].0;
+    assert_ne!(old, a);
+    assert_eq!(s.handle_verified(&pw(), pw_op::PW_RESTORE, &old).status, status::OK);
+    assert_eq!(s.handle_verified(&pw(), pw_op::PW_REVEAL, &old).body.bytes(), b"old-pw", "the old password, back as its own sign-in");
+    // Generating one does the same.
+    let gen = body(|w| { w.u8(0); w.raw(&a); w.str("https://mail.example.com"); w.str("ana"); w.u8(2); });
+    assert_eq!(s.handle(&pw(), pw_op::PW_SET, &gen).status, status::OK);
+    assert_eq!(list(&mut s, pw_op::PW_DELETED).len(), 1);
+}
+
+#[test]
+fn any_change_to_a_verify_each_use_sign_in_waits_for_the_sheet() {
+    let (_d, mut s) = setup();
+    // The app saves it as verify-each-use (class 3).
+    let r = s.handle(&mail_app(), op::STORE, &body(|w| { w.u16(1); w.u8(3); w.str("ana"); w.bytes(b"pw"); }));
+    assert_eq!(r.status, status::OK);
+    let id: [u8; 16] = r.body.bytes().try_into().unwrap();
+    let app = format!("app:{}/{MAIL}", "07".repeat(32));
+    let l = list(&mut s, pw_op::PW_LIST);
+    assert_eq!(l[0].3 & pw_op::VERIFY_EACH_USE, pw_op::VERIFY_EACH_USE);
+    let rename = body(|w| { w.u8(0); w.raw(&id); w.str(&app); w.str("ana2"); w.u8(0); });
+    assert_eq!(s.handle(&pw(), pw_op::PW_SET, &rename).status, status::NEEDS_VERIFICATION);
+    assert_eq!(s.verify_prompt(&pw(), pw_op::PW_SET, &rename).unwrap().1, format!("Change the sign-in \u{201c}ana\u{201d} for {app}"));
+    assert_eq!(list(&mut s, pw_op::PW_LIST)[0].2, "ana", "unchanged before the yes");
+    assert_eq!(s.handle_verified(&pw(), pw_op::PW_SET, &rename).status, status::OK);
+    assert_eq!(list(&mut s, pw_op::PW_LIST)[0].2, "ana2");
+}
+
+#[test]
+fn a_full_recently_deleted_lets_the_oldest_go() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NOW: AtomicU64 = AtomicU64::new(2_000_000_000);
+    fn tick() -> u64 { NOW.fetch_add(1, Ordering::Relaxed) }
+    let (_d, mut s) = setup();
+    s.clock = tick;
+    s.keep_deleted_max = 8;
+    let mut ids = Vec::new();
+    for i in 0..10 {
+        let id = new(&mut s, "https://a.example.com", &format!("x{i}"), b"v");
+        assert_eq!(s.handle_verified(&pw(), pw_op::PW_DELETE, &id).status, status::OK, "delete {i}");
+        ids.push(id);
+    }
+    let gone: Vec<[u8; 16]> = list(&mut s, pw_op::PW_DELETED).into_iter().map(|r| r.0).collect();
+    assert_eq!(gone.len(), 8);
+    assert!(!gone.contains(&ids[0]) && !gone.contains(&ids[1]), "the two oldest went for good");
+    assert!(ids[2..].iter().all(|i| gone.contains(i)));
+}
