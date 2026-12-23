@@ -1,0 +1,111 @@
+#!/bin/sh
+# Ludus on a FreeBSD guest, first step of M3 (docs/spec/ludus.md §9): the
+# yard and its worker, cross-built on the host, run on a booted guest from
+# its local disk. Not jailed yet: this finds a Vulkan the worker can use in
+# the guest and proves the game, the worker and the cooked bundle run there.
+#
+# Run against a booted guest (VM_SSH_PORT), or on a disposable one:
+#   ARCH=amd64 sh scripts/cloud-vm.sh test ludus [EVIDENCE_DIR]
+# Needs on the host: the cross sysroot (SYSROOT, as cloud-vm.sh exports it),
+# glslang (GLSLANG names it) and python3. The guest needs a Vulkan loader
+# and driver; if it has none this installs the software one from packages
+# (vulkan-loader, mesa-devel), which is a development guest's convenience
+# and not what ships.
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+. "$root/scripts/lib/gate.sh"
+gate_begin ludus-guest 7
+evidence=${1:-$(mktemp -d "${TMPDIR:-/tmp}/ludus-guest.XXXXXX")}
+mkdir -p "$evidence"
+printf 'Evidence: %s\n' "$evidence"
+target=${LUDUS_GUEST_TARGET:-x86_64-unknown-freebsd}
+jobs=${LUDUS_BUILD_JOBS:-6}
+VSSH_CONNECT_TIMEOUT=${VSSH_CONNECT_TIMEOUT:-30}
+export VSSH_CONNECT_TIMEOUT
+vssh() { "$root/scripts/vssh" "$@"; }
+
+[ -f "${SYSROOT:-}/usr/lib/Scrt1.o" ] || gate_abort "SYSROOT does not name a FreeBSD sysroot"
+S=$SYSROOT
+cross="-C link-arg=--sysroot=$S -C link-arg=-L$S/lib -C link-arg=-L$S/usr/lib -C link-arg=--dynamic-linker=/libexec/ld-elf.so.1 -C link-arg=$S/usr/lib/Scrt1.o -C link-arg=$S/usr/lib/crti.o -C link-arg=$S/usr/lib/crtbeginS.o -C link-arg=-lc -C link-arg=$S/usr/lib/crtendS.o -C link-arg=$S/usr/lib/crtn.o"
+
+# Host side: shaders, the two guest programs, and the cooked yard.
+sh "$root/ludus-render/shaders/build.sh" || gate_abort "shaders did not compile"
+for crate in ludus-render ludus-yard; do
+    (cd "$root/$crate" && RUSTFLAGS="$cross" nice -n 19 cargo build --locked --release -j "$jobs" --target "$target") \
+        >"$evidence/build-$crate.log" 2>&1 || gate_abort "$crate did not cross-build (see $evidence/build-$crate.log)"
+done
+(cd "$root/ludus-cook" && nice -n 19 cargo build --locked --release -j "$jobs") >"$evidence/build-ludus-cook.log" 2>&1 ||
+    gate_abort "ludus-cook did not build"
+stage=$(mktemp -d "${TMPDIR:-/tmp}/ludus-stage.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+mkdir "$stage/kit" "$stage/kit/shaders"
+python3 "$root/ludus-cook/fixtures/make-yard.py" "$stage/authoring" >/dev/null
+"$root/ludus-cook/target/release/ludus-cook" "$stage/authoring/yard.gltf" "$stage/kit/bundle" >"$evidence/cook.log" ||
+    gate_abort "the yard did not cook"
+cp "$root/ludus-render/target/$target/release/ludus-worker" "$root/ludus-yard/target/$target/release/ludus-yard" "$stage/kit/"
+cp "$root"/ludus-render/shaders/*.spv "$stage/kit/shaders/"
+: >"$stage/kit/still.input"
+printf '60 press right\n150 release right\n' >"$stage/kit/pushed.input"
+ok "shaders, guest programs and the cooked yard built on the host"
+
+# Stage onto the guest's local disk, and check every byte arrived.
+tar -C "$stage" -cf "$stage/kit.tar" kit
+want=$(sha256sum "$stage/kit.tar" | awk '{ print $1 }')
+vssh 'rm -rf /root/ludus-guest && mkdir -p /root/ludus-guest && cat >/root/ludus-guest/kit.tar' <"$stage/kit.tar"
+got=$(vssh 'sha256 -q /root/ludus-guest/kit.tar && cd /root/ludus-guest && tar -xf kit.tar' | head -1)
+check "the kit arrived on the guest whole" "$want" "$got"
+
+# A Vulkan loader and at least one driver manifest in the guest.
+vulkan='ls /usr/local/lib/libvulkan.so.1 >/dev/null 2>&1 && ls /usr/local/share/vulkan/icd.d/*.json /usr/local/etc/vulkan/icd.d/*.json 2>/dev/null | head -5'
+drivers=$(vssh "$vulkan" || true)
+if [ -z "$drivers" ]; then
+    echo "  no Vulkan in the guest; installing the software one from packages"
+    vssh 'env ASSUME_ALWAYS_YES=yes timeout 600 pkg install -y vulkan-loader mesa-devel' >"$evidence/pkg.log" 2>&1 || true
+    drivers=$(vssh "$vulkan" || true)
+fi
+printf '%s\n' "$drivers" >"$evidence/vulkan-drivers.txt"
+if [ -n "$drivers" ]; then ok "the guest has a Vulkan loader and driver: $(echo "$drivers" | tr '\n' ' ')"; else
+    gate_abort "the guest has no Vulkan loader and driver (see $evidence/pkg.log)"
+fi
+
+# The game, from the guest's own disk, twice: nothing held, and right held.
+for run in still pushed; do
+    vssh "cd /root/ludus-guest/kit && timeout 300 ./ludus-yard --bundle bundle --worker ./ludus-worker --shaders shaders \
+        --frames 300 --extent 640x360 --input $run.input --dump-last $run.frame >$run.out 2>$run.err; echo \$? >$run.rc" || true
+    for part in out err rc frame; do
+        vssh "cat /root/ludus-guest/kit/$run.$part" >"$evidence/$run.$part" 2>/dev/null || true
+    done
+done
+check "the game ran to the end with nothing held" 0 "$(cat "$evidence/still.rc" 2>/dev/null || echo none)"
+check "the game ran to the end with right held" 0 "$(cat "$evidence/pushed.rc" 2>/dev/null || echo none)"
+
+# What the two runs say, read the same way the host test reads them.
+verdict=$(python3 - "$evidence" <<'PY'
+import sys
+def read(path):
+    at, counts = {}, {}
+    for line in open(path):
+        words = line.split()
+        if words and words[0] == "at":
+            at[words[1]] = [float(w) for w in words[2:5]]
+        elif len(words) == 2:
+            counts[words[0]] = int(words[1])
+    return at, counts
+try:
+    (still, sc), (pushed, pc) = read(sys.argv[1] + "/still.out"), read(sys.argv[1] + "/pushed.out")
+    physics = all(abs(r["ball"][1] - 0.5) < 0.01 and abs(r["crate-b"][1] - 1.375) < 0.01 for r in (still, pushed))
+    moved = abs(still["ball"][0]) < 0.01 and pushed["ball"][0] > 1.5 and pushed["crate-a"][0] > 3.05
+    retained = all(c["device-bytes-at-open"] == c["device-bytes-at-end"] > 0
+                   and c["move-bytes"] == 64 * c["placements"] + 42 * (c["commits"] - 1)
+                   and c["presented"] == c["commits"] == c["shown"] for c in (sc, pc))
+    print(int(physics), int(moved), int(retained))
+except Exception as e:
+    print("0 0 0", e)
+PY
+)
+set -- $verdict
+check "bodies come to rest where they should on the guest" 1 "${1:-0}"
+check "held input moves the ball and no input does not" 1 "${2:-0}"
+check "moves send placements alone and every commit is drawn" 1 "${3:-0}"
+vssh 'uname -srm; freebsd-version' >"$evidence/guest.txt" 2>&1 || true
+gate_end
