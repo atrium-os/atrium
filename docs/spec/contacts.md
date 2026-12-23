@@ -523,3 +523,22 @@ Passed 30/30 on run 4 (main 4f019eb2d, amd64 KVM guest; evidence
 and 2 found Album's service exec path and argv[0] outside jaild's rules
 (acb70d6fe, d341f88ba); run 3's failures were the check's own (a card with
 only a phone is one Album keeps).
+
+## 16. C3 in Mail, the VM check (2026-12-23, PASSED 19/19)
+
+`scripts/vm-contacts-mail-check.sh` (after `vm-automount-check.sh`, on the
+amd64 Vaahana guest) installs Contacts, its decoder and Mail signed, makes
+alice's Personal book of three through the decoder, runs frescod, limend as
+`_limen` and forum-wm, seeds a Mail account and opens a compose window. It
+passed 19/19 on a9fdd001e (run 5): Mail's To and Cc are typed in Contacts'
+`contact-field` slots; `contacts-ui` runs as Contacts' uid in alice's
+Personal, in a jail whose only extra mount is Album's read-only socket from
+Personal Contacts' own folder; the Contacts button opens the picker
+("Add people to To", tagged `system: org.atrium.contacts`), and Enter Enter
+gives Mail one person; typing "pri" in To's slot tells Mail nothing, and
+Enter adds Priya from the book (To shows "Ana Okafor" and "Priya Raman",
+names only); no log but the vCard's own names an address; nothing
+panicked. The runs fixed jaild refusing the read-only mount of
+`/var/run/atrium/album/*/read` (now in `ro_patterns`), and the check itself
+(the book is made before limend starts the providers, a fresh Mail store
+each run, Mail's lines read from its launch's own output).
