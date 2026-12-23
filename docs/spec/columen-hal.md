@@ -4107,8 +4107,21 @@ Kernel spec §8.2, `columen-core.md` §4f. What this layer adds to the budgets t
   core for the tail of its queue, or for its period's end.
 - **An interrupt's time is nobody's.** `call::entered` reads the count when it is
   entered and, for an interrupt it has handled, again as it goes back to the
-  thread: `Kernel::uncounted` moves the count from which the thread is charged
-  forward by what lay between and sets the timer for where the budget ends now.
+  thread: `Kernel::uncount` adds what lay between to the core's count of what
+  is not the thread's (the core block's `UNCOUNTED` word), which the next
+  charge leaves out and clears. It is never more than the time since the core
+  last counted, and nothing on a core that counts for no budget or waits in a
+  call. This is a step of the model (`JoinStep::Uncount`) and compared with
+  it after every step of the budget walk (review finding C-B-4). The timer is
+  not written on the way out (C-B-5; the first form moved the count's start
+  and set the timer again, one write of the timer's register for every
+  interrupt, which under a hypervisor is an exit): it fires where the budget
+  would have ended, the core finds as much of it left as was left out and sets
+  the timer for that. A budget that met interrupts costs one timer interrupt
+  more in a period, and each of those finds less left than the one before, so
+  they end. Such an interrupt is one that finds nothing due, by design: a
+  count of timer interrupts with nothing due does not show a wrong rate by
+  itself where budgets run.
   A call's time is the caller's. Nobody is charged for an interrupt: a storm of
   them is bounded by the storm rules (§5e), not by a budget.
 - **The boot line** is now `columen: nothing moves it to another core; its

@@ -548,7 +548,10 @@ pub(crate) mod core_block {
     /// core: time that no clock takes back, so each of them can keep
     /// the core for good (kernel spec §8.2).
     pub(crate) const ENDLESS: u64 = 24;
-    pub(crate) const FIRST_ENTRY: u64 = 25;
+    /// Of the counts since `SINCE`, those the kernel spent on
+    /// interrupts: not the thread's, and not taken from its budget.
+    pub(crate) const UNCOUNTED: u64 = 25;
+    pub(crate) const FIRST_ENTRY: u64 = 26;
     pub(crate) const NAME_WORDS: u64 = 2;
     /// After the names, and no part of the record: for each of the
     /// core's vectors for interrupt handlers the handler that
@@ -592,7 +595,7 @@ pub(crate) mod core_block {
     const _: () = assert!(REGISTERS + 2 == READY_HEAD && IDLE < FIRST_ENTRY && THREADS.end() <= 64);
     const _: () = assert!(VECTOR_TURN < TIMER_ROOT && ARMED < COUNT_SCHED);
     const _: () = assert!(COUNT_SCHED + 2 == COUNT_BUDGET && SINCE < ENDLESS);
-    const _: () = assert!(ENDLESS < FIRST_ENTRY);
+    const _: () = assert!(ENDLESS < UNCOUNTED && UNCOUNTED < FIRST_ENTRY);
     // Two names for each other core fit the count.
     const _: () = assert!(super::MAX_CORES <= 64);
     const _: () = assert!(IOMMU.end() == 64 && super::MAX_CORES == 63);

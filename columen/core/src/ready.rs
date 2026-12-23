@@ -322,6 +322,7 @@ impl<M: Mem> Kernel<M> {
             let counted = self.counted(t)?;
             self.set_count(block, counted)?;
             self.set_block_word(block, cb::SINCE, self.time)?;
+            self.set_block_word(block, cb::UNCOUNTED, 0)?;
             self.requeue(t)?;
             match self.registers_of(block)? {
                 Some(before) if before != me => {

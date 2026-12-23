@@ -2190,7 +2190,9 @@ way).
 
 1. *Charged as the core leaves the kernel*, not as it enters: the same count in the
    model, where an entry takes no time. In the kernel this is where the time in the
-   kernel for another's interrupt is left out (point 2), which the model cannot say.
+   kernel for another's interrupt is left out (point 2): a step of the model
+   since review finding C-B-4 (`JoinStep::Uncount`), bounded by the time since the
+   core last counted.
 2. *Time without an end is kept* (`Configure` with only "time: yes", as before
    budgets): such a context is never counted and its thread is never taken off its
    core. It is what every test before budgets uses. Whether the ABI keeps it (all
