@@ -1,12 +1,11 @@
 # Ludus: Atrium's native game engine
 
-Status: **proposed 2026-12-23**, nothing built. The direction in §0 is Shankar's; the rest
-is a proposal for him to accept, with the open decisions in §11. Owner: the "Design a
-native Atrium game engine" thread (spec and engine), the Fresco thread (`fresco-3d`,
-the compositor), the GPU thread (driver, compiler, Vulkan ICD).
+Status: **accepted 2026-12-23** (Shankar accepted D1 to D7 as recommended, §11; D8 was
+added afterwards and is still open). Nothing built. The direction in §0 is Shankar's.
+Owner: the "Design a native Atrium game engine" thread (spec and engine), the Fresco thread
+(`fresco-3d`, the compositor), the GPU thread (driver, compiler, Vulkan ICD).
 
-*Ludus* is Latin for a game, and for the school where one trains. The name is a working
-name until D1 is decided. Names used below: `ludus` (the engine runtime a game links),
+*Ludus* is Latin for a game, and for the school where one trains. Names: `ludus` (the engine runtime a game links),
 `ludus-scene` (the scene API client, Rust and C ABI), `ludus-cook` (the asset cooker run by
 `cargo atrium`). The renderer keeps its accepted name, `fresco-3d`.
 
@@ -370,7 +369,7 @@ renderer directly.
 - **Kept:** `fresco-3d`, its tests and gates, the extension bundle work, and the headless
   Godot fixture (`scripts/fresco-godot-host-check.sh`), which stays as a second producer
   proving the scene API is engine-neutral.
-- **Retired, if D4 is accepted:** the Godot parity backlog (G01 to G39 as "match Godot",
+- **Retired (D4):** the Godot parity backlog (G01 to G39 as "match Godot",
   [fresco-3d-godot-features.md](fresco-3d-godot-features.md) and its coverage index), and
   the parts of the [Godot port](godot-pergola-port.md) that route Godot's drawing through
   Fresco (R03, P05, P06). Their feature lists remain useful as a checklist for §4.2.
@@ -411,7 +410,9 @@ M0 and M1 can start now on a development host. M4 waits on the compiler gate in 
 - **Team-scale content.** Without an editor, authoring is Blender plus code. That suits
   small games first.
 
-## 11. Decisions wanted
+## 11. Decisions
+
+D1 to D7 accepted as recommended by Shankar, 2026-12-23. D8 is open.
 
 | | Question | Recommendation |
 |---|---|---|
