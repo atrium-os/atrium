@@ -373,7 +373,9 @@ fn peer_eid(stream: &UnixStream) -> std::io::Result<(u32, u32)> {
 
 /// The jail the peer connected to `stream` runs in (0: the host), from its
 /// pid (`LOCAL_PEERCRED`) and `kern.proc.pid`. None when either read fails,
-/// so a caller that needs the host denies.
+/// so a caller that needs the host denies. cr_pid is the process that
+/// connected: if it passed the socket on and exited, and a host process got
+/// its pid, this reads jid 0 (hard to time; kern.randompid makes it harder).
 #[cfg(target_os = "freebsd")]
 fn peer_jid(stream: &UnixStream) -> Option<i32> {
     // SAFETY: xucred is plain data; zeroed is a valid value to be overwritten.

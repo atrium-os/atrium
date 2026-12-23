@@ -165,7 +165,7 @@ change later.
 entry, each `[[workers]]` entry, `[roles.pinned]` and `[roles.app-settings]`, and
 `[app].commands` (a console's commands and helpers the app runs itself). Install refuses
 a bundle with anything else in `bin/`, indexed or not, so the manifest a person or a
-reviewer reads lists every program the bundle can run (`opifex/src/app.rs` `bin_named`).
+reviewer reads lists every program the bundle can run (`opifex/src/app.rs` `bin_named`). A helper named in `[app].commands` is also on the app console's PATH, so it can be run from there too.
 
 ### 4.3 Ids and versions
 

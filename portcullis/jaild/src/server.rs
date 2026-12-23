@@ -1875,8 +1875,11 @@ fn fuse_prepare(f: &crate::protocol::FuseServe, disk: Option<OwnedFd>) -> Result
     } else if f.device.is_empty() {
         None
     } else if let Some(d) = disk {
-        Some(sent_disk(d, &f.device, f.read_only)?)
+        let d = sent_disk(d, &f.device, f.read_only)?;
+        warn!("jaild: /dev/{}: the caller's descriptor (fuse.disk)", f.device);
+        Some(d)
     } else {
+        warn!("jaild: /dev/{}: opened here (no fuse.disk)", f.device);
         Some(open_disk(&format!("/dev/{}", f.device), !f.read_only).map_err(|e| sys("open device", e))?)
     };
     let fusefd = std::fs::OpenOptions::new().read(true).write(true).open("/dev/fuse")
