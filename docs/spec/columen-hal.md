@@ -1277,6 +1277,32 @@ refused in the first version.
   2048 later; (c) `SetAffinity` on a live handler is refused in this
   version.
 
+**A change to point 3 before building, and its review (2026-12-23).** The
+model has no tree of objects below a Device (a Device is a root of the
+derivation tree, made by `IssueDevice`), so "a handler is a child of that
+Device" was to become: the handler is an ordinary object from the caller's
+untyped memory that names its Device by an object link, with the core named
+at `IssueHandler`. The review refused the link:
+
+- *C-H5-32 (High, design; nothing was built).* The root task hands a driver
+  a copy of a Device and keeps the original (the rule of C-H5-13); to take
+  the device back it revokes the copy. The Device object lives on, so a
+  handler that only names the object stays bound, and the driver goes on
+  receiving the interrupts of a device it has lost. The pattern of C39-2
+  and C7-1 again. **Taken:** a handler holds a *child copy of the caller's
+  Device capability in a slot of its own*, as a thread holds its address
+  space (`derive_into`; no slot address reaches it). Revoking or deleting
+  the capability the handler was issued through takes the handler's copy
+  with it and unbinds the handler in that step: its entry is written
+  disabled, the units are told, and the record holds what the entry named
+  until they have answered. A Device that goes takes every copy and so
+  unbinds them all. An unbound handler stays an object its owner deletes;
+  it delivers nothing and cannot be bound again.
+- The core named at `IssueHandler`, and the per-core slot cleared only
+  through a record that core answers: accepted.
+- Plant asked for: revoke the driver's copy of the Device while a handler is
+  bound through it, then fire. Nothing may reach the notification.
+
 **H5-7 as built** (model, `columen-core`, lockstep; the hardware layer's part
 is not written yet). Three things differ from the note above, and each is for
 the review.
