@@ -41,14 +41,27 @@ fn die(msg: impl std::fmt::Display) -> ! {
 /// (the memory bound, `PEAK_BYTES`).
 fn opener(tx: mpsc::SyncSender<Msg>, wake: Arc<AtomicBool>) {
     let mut channel = match atrium_open::Channel::connect() {
-        Ok(Some(c)) => c,
-        Ok(None) => return,
+        Ok(Some(c)) => {
+            eprintln!("atrium-screenshot: the document channel is open");
+            c
+        }
+        Ok(None) => {
+            eprintln!("atrium-screenshot: no document channel: no picture can come");
+            return;
+        }
         Err(e) => {
             eprintln!("atrium-screenshot: the document channel: {e}");
             return;
         }
     };
-    while let Ok(next) = channel.recv(None) {
+    loop {
+        let next = match channel.recv(None) {
+            Ok(n) => n,
+            Err(e) => {
+                eprintln!("atrium-screenshot: the document channel ended: {e}");
+                return;
+            }
+        };
         let Some(o) = next else { continue };
         let m = match take_in(&o.mime, &o.file) {
             Ok((w, h, rgba)) => match Taken::make(name_now(), w, h, rgba) {
@@ -133,9 +146,12 @@ fn main() {
             }
             let Some(png) = run.png_of(id) else { continue };
             let asked = match (&embeds, window.embed_token()) {
-                (Some(em), Some(token)) => em.borrow_mut().request("picker", token, PICK_SLOT)
-                    .and_then(|eid| em.borrow_mut().send(eid, ToChild::Open(Filter::save(&name, "Screenshot")).encode()).map(|_| eid))
-                    .map_err(|e| format!("the picker didn't open: {e:?}")),
+                (Some(em), Some(token)) => {
+                    // One borrow at a time: the request's borrow ends before the send's.
+                    let eid = em.borrow_mut().request("picker", token, PICK_SLOT);
+                    eid.and_then(|eid| em.borrow_mut().send(eid, ToChild::Open(Filter::save(&name, "Screenshot")).encode()).map(|_| eid))
+                        .map_err(|e| format!("the picker didn't open: {e:?}"))
+                }
                 _ => Err("the system picker isn't running".into()),
             };
             match asked {

@@ -736,8 +736,9 @@ fn main() {
                     let wanted: Vec<usize> = (0..rows).filter(|n| cw.fields[*n].is_none()).collect();
                     for n in wanted {
                         let ask = limen::contacts::ToChild::Field { kind: limen::contacts::Kind::Email, placeholder: String::new() };
-                        let asked = e.borrow_mut().request("contact-field", token, atrium_mail::compose::field_slot(n))
-                            .and_then(|id| e.borrow_mut().send(id, ask.encode()).map(|_| id));
+                        // One borrow at a time: the request's borrow ends before the send's.
+                        let asked = e.borrow_mut().request("contact-field", token, atrium_mail::compose::field_slot(n));
+                        let asked = asked.and_then(|id| e.borrow_mut().send(id, ask.encode()).map(|_| id));
                         match asked {
                             Ok(id) => {
                                 cw.fields[n] = Some(id);

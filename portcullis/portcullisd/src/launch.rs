@@ -904,7 +904,8 @@ fn launch_inner(
         let option = if doc.recover { "--recover-document" } else if doc.blank { "--blank-document" } else { "--document" };
         app_run.args = vec![option.into(), recovery_id.to_string()];
     } else if calendar_window.is_some() || (app_id != portcullis_policy::opens::SHEETS && !manifest.opens.is_empty())
-        || !manifest.links.is_empty() || manifest.capabilities.consoles == Some(true) {
+        || !manifest.links.is_empty() || manifest.capabilities.consoles == Some(true)
+        || receives_pictures(app_id, manifest.capabilities.screen_capture == Some(true)) {
         let dir = portcullisd::opens::Hub::global().listen(&portcullisd::opens::channel_key(app_id, persona))
             .map_err(|e| { full_teardown(&jail_path, None); LaunchError::Failed("opens", format!("document channel: {e}")) })?;
         jc.add_mount(&dir, &jail_path.join("atrium/sockets/opens"), "nullfs", &["rw"]);
@@ -2464,6 +2465,26 @@ pub fn is_single_instance(app_id: &str) -> bool {
         m.supervision.as_ref().and_then(|s| s.instances),
         Some(portcullis_toml::InstancesPolicy::Multi)
     )
+}
+
+/// Whether pictures of the screen can be routed to this app (screenshot.md
+/// §3.2): the person's Screenshot, or an app granted `screen-capture` that
+/// asks for its own. Each comes on the document channel, so such an app
+/// gets one even when it opens no file types.
+pub fn receives_pictures(app_id: &str, screen_capture: bool) -> bool {
+    app_id == portcullis_policy::pictures::SCREENSHOT || screen_capture
+}
+
+#[cfg(test)]
+mod picture_channel_tests {
+    use super::receives_pictures;
+
+    #[test]
+    fn screenshot_and_capturing_apps_get_the_document_channel() {
+        assert!(receives_pictures("org.atrium.screenshot", false));
+        assert!(receives_pictures("org.example.recorder", true));
+        assert!(!receives_pictures("org.example.notes", false));
+    }
 }
 
 #[cfg(test)]

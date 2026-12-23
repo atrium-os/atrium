@@ -173,9 +173,12 @@ fn main() {
                         _ => (Filter { title: "Import a text file as a note".into(), extensions: EXTENSIONS.iter().map(|s| s.to_string()).collect(), ..Filter::file() }, Picking::Import),
                     };
                     let asked = match (&embeds, window.embed_token()) {
-                        (Some(em), Some(token)) => em.borrow_mut().request("picker", token, PICK_SLOT)
-                            .and_then(|id| em.borrow_mut().send(id, ToChild::Open(filter).encode()).map(|_| id))
-                            .map_err(|e| format!("The picker didn't open: {e:?}")),
+                        (Some(em), Some(token)) => {
+                            // One borrow at a time: the request's borrow ends before the send's.
+                            let id = em.borrow_mut().request("picker", token, PICK_SLOT);
+                            id.and_then(|id| em.borrow_mut().send(id, ToChild::Open(filter).encode()).map(|_| id))
+                                .map_err(|e| format!("The picker didn't open: {e:?}"))
+                        }
                         _ => Err("The system picker isn't running".into()),
                     };
                     match asked {
