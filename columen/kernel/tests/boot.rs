@@ -2734,6 +2734,7 @@ mod first_cell {
                 barrier: true,
                 units: &[],
                 functions: None,
+                watches: None,
             },
         )
         .unwrap()
@@ -2753,6 +2754,9 @@ mod first_cell {
         }
         fn store_word(&mut self, _: u64, _: u64) {}
         fn load_register(&self, _: u64, _: u64) -> u64 {
+            0
+        }
+        fn load_config(&self, _: u64) -> u32 {
             0
         }
         fn store_register(&mut self, _: u64, _: u64, _: u64) {}
@@ -3472,6 +3476,9 @@ mod first_cell {
         fn load_register(&self, _: u64, _: u64) -> u64 {
             panic!("this machine has no unit")
         }
+        fn load_config(&self, _: u64) -> u32 {
+            panic!("this machine has no unit")
+        }
         fn store_register(&mut self, _: u64, _: u64, _: u64) {
             panic!("this machine has no unit")
         }
@@ -3518,6 +3525,7 @@ mod first_cell {
                 barrier,
                 units: &[],
                 functions: None,
+                watches: None,
             },
         )
         .unwrap();
@@ -4342,6 +4350,7 @@ mod first_cell {
                 barrier: true,
                 units: &[],
                 functions: None,
+                watches: None,
             },
         )
         .unwrap()
@@ -4524,6 +4533,7 @@ mod first_cell {
                 barrier: true,
                 units: &[],
                 functions: None,
+                watches: None,
             },
         )
         .unwrap();
@@ -5808,7 +5818,9 @@ fn the_iommu_is_on_with_every_device_blocked_before_anything_is_handed_out() {
         (said[0].base, said[0].bytes),
         (
             unit.table,
-            columen_kernel::iommu::UNIT_MEMORY + columen_kernel::iommu::FUNCTION_MEMORY
+            columen_kernel::iommu::UNIT_MEMORY
+                + columen_kernel::iommu::FUNCTION_MEMORY
+                + columen_kernel::iommu::WATCH_MEMORY
         )
     );
     // What is kept of the functions, after the unit's memory: every
@@ -5832,9 +5844,27 @@ fn the_iommu_is_on_with_every_device_blocked_before_anything_is_handed_out() {
     assert_eq!(said[1].bytes, 0x1000);
     let place = columen_core::Phys::new(said[1].base).unwrap();
     assert_eq!(columen_core::Mem::load(b.kernel.mem(), place), Ok(0));
-    let (units, functions) = columen_kernel::iommu::driven(b.facts.started.as_ref());
+    let (units, functions, watches) = columen_kernel::iommu::driven(b.facts.started.as_ref());
     assert_eq!((units, functions), (&[unit][..], Some(started.kept)));
-    assert_eq!(columen_kernel::iommu::driven(None), (&[][..], None));
+    assert_eq!(watches, Some(started.watched));
+    // What is read again of each group's path, after the functions'
+    // words: for every group that is given out its functions' own
+    // words at the least, each as configuration space reads now,
+    // and nothing for a group there is none of.
+    let (watched, watches) = started.watched;
+    assert_eq!(watched, kept + columen_kernel::iommu::FUNCTION_MEMORY);
+    let mut seen = vec![0u32; usize::from(started.places)];
+    for n in 0..u64::from(watches) {
+        let words = [0, 8].map(|o| m.memory.load(watched + 16 * n + o));
+        let watch = columen_hal::pci::Watch::read(words).unwrap();
+        seen[usize::from(watch.group)] += 1;
+        use columen_hal::devices::Raw;
+        assert!(watch.holds(m.wires.read32(watch.at)), "{watch:x?}");
+        assert!((IOMMU_ECAM..IOMMU_ECAM + (4 << 20)).contains(&watch.at));
+    }
+    assert!(seen.iter().all(|n| (2..=128).contains(n)), "{seen:?}");
+    assert_eq!(m.memory.load(watched + 16 * u64::from(watches)), 0);
+    assert_eq!(columen_kernel::iommu::driven(None), (&[][..], None, None));
     for at in [unit.table, unit.commands, unit.answer] {
         let at = columen_core::Phys::new(at).unwrap();
         assert!(columen_core::Mem::load(b.kernel.mem(), at).is_err());
@@ -6023,7 +6053,7 @@ fn a_function_the_firmware_wants_memory_mapped_for_is_never_given_out() {
     let (booted, log) = run(&mut m);
     let b = booted.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
     assert!(
-        log.contains("columen: 1 functions are never given to a driver, the firmware wants memory mapped as it is for them; 2 groups are given"),
+        log.contains("columen: 1 functions are never given to a driver: memory mapped as is, or a path not read again; 2 groups are given"),
         "{log}"
     );
     let started = b.facts.started.unwrap();
@@ -6063,7 +6093,7 @@ fn a_function_the_firmware_wants_memory_mapped_for_is_never_given_out() {
         assert_eq!((started.places, started.withheld), (given, held), "{log}");
         assert!(
             log.contains(&format!(
-                "columen: {held} functions are never given to a driver, the firmware wants memory mapped as it is for them; {given} groups are given"
+                "columen: {held} functions are never given to a driver: memory mapped as is, or a path not read again; {given} groups are given"
             )),
             "{log}"
         );

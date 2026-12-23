@@ -100,6 +100,30 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         self
     }
 
+    /// The machine's doing, not a call: what stands between the
+    /// devices of `group` and the others changed since boot (a
+    /// device put in or taken out, a bridge set up anew), or is as
+    /// it was again. The kernel learns of it only when it looks, at
+    /// [`State::attach`].
+    pub fn path_moved(&mut self, group: u16, moved: bool) {
+        let bit = 1u64 << (group % 64);
+        if let Some(word) = self.moved.get_mut(usize::from(group / 64)) {
+            if moved {
+                *word |= bit;
+            } else {
+                *word &= !bit;
+            }
+        }
+    }
+
+    /// Whether the path of `group` is not as it was at boot.
+    #[must_use]
+    pub fn path_has_moved(&self, group: u16) -> bool {
+        self.moved
+            .get(usize::from(group / 64))
+            .is_some_and(|word| word & 1u64 << (group % 64) != 0)
+    }
+
     /// Which group the object stands for, if it is a `Device`.
     pub fn group_of(&self, device: ObjId) -> Option<u16> {
         let o = self.obj(device).ok()?;
@@ -194,12 +218,18 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// # Errors
     /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`;
     /// `AlreadyMapped` if the device is attached, to this domain or to
-    /// another.
+    /// another; then `PathChanged` if what stands between the
+    /// device's group and the other devices is not as it was at boot
+    /// ([`State::path_moved`]). Nothing changes on an error.
     pub fn attach(&mut self, domain: SlotRef, device: SlotRef) -> Result<(), Error> {
         let dcap = self.written(domain, Kind::DmaDomain)?;
         let vcap = self.written(device, Kind::Device)?;
         if self.obj(vcap.obj)?.attached.is_some() {
             return Err(Error::AlreadyMapped);
+        }
+        let group = self.group_of(vcap.obj).ok_or(Error::Internal)?;
+        if self.path_has_moved(group) {
+            return Err(Error::PathChanged);
         }
         let d = self.obj_mut(dcap.obj)?;
         d.devices = d.devices.checked_add(1).ok_or(Error::Internal)?;

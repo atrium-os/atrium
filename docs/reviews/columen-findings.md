@@ -3801,8 +3801,8 @@ Review of 2de36fe (no High). Asked for and built:
     The second KVM run (c116780) shows it take: the pins' routes
     are asked for again and refused. The pin still arrives there, by
     QEMU's fault (Q-37).
-  - **C-H5-25 (Medium, by the review of fc4ddee, built, run under
-    KVM, not yet reviewed):** nothing masked the I/O interrupt
+  - **C-H5-25 (Medium, by the review of fc4ddee, closed by the
+    review of 4779fb2):** nothing masked the I/O interrupt
     controllers' pins: from the firmware until the unit was on with
     the kernel's tables a pin's interrupt was judged by nobody, and
     the test's own unmasking in the loader made routes that a
@@ -3828,6 +3828,31 @@ Review of 2de36fe (no High). Asked for and built:
     `~/atrium-vm/columen-h4/committed-29ffa78/`. That the boot core
     takes no interrupt in that time is said, not tested: nothing in
     the boot sets the flag.
+  - **C-H5-9, the second half (built, not yet reviewed):** `Attach`
+    reads the group's path again (hal spec §5e, "`Attach` reads the
+    group's path again"). As the reviewer asked: the reads are in the
+    hardware layer (`pci::watches` at boot, `Machine::path_stands` at
+    the call), the core's `attach` takes the answer through an
+    argument and asks once, after every other refusal and before any
+    change; the model has the fact per group (`State::path_moved`)
+    and refuses with the new `PathChanged` (33), and the lockstep run
+    changes paths at random (asked and refused counts must both be
+    above nought). At most 128 reads for a group, or the group is not
+    given out; ARI forwarding on a port keeps what is below it back
+    (reviewer's addition) rather than walking functions 8 to 255.
+    Planted: the core ignoring the answer (lockstep: four tests
+    fail), the header's bits not watched (the hal test names the
+    change it misses). Not shown: a path changing on a running
+    machine; no emulator run changes one.
+  - **C-H5-26 (Low, by the review of 4779fb2, open):** "the boot core
+    takes no interrupt until the units have answered" is said, not
+    checked. Asked for: the flag read at `forget_all`'s return, a
+    boot-state word set after the wait that the first enabling of
+    interrupts needs, and a planted enabling before `start`.
+  - **C-H5-27 (Low, by the same review, open):** the local interrupt
+    controller's own two pins are not set by the kernel: LINT0 to be
+    masked on every core, LINT1 an NMI only where the firmware's
+    table says so and masked otherwise, both read back.
   - **C-H5-10 (Medium by the review, closed):** a Device issued again
     while a record that changed where its group stands was unanswered
     could be attached at once, while the IOMMU might still go by the

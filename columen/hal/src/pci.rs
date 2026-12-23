@@ -432,6 +432,19 @@ mod apart {
     /// The most capabilities looked at in either list: more than a
     /// list can hold, and a bound on one that points in a circle.
     pub const MOST: u32 = 512;
+    /// In the PCI Express capability, the second device control
+    /// register; its bit 5 has a port take the device below it for
+    /// one with up to 256 functions (ARI).
+    pub const CONTROL_2: u64 = 0x28;
+    pub const MANY_FUNCTIONS: u32 = 1 << 5;
+    /// The word of the header that holds its layout, in bits 16 to
+    /// 23, the bit for "more functions" among them.
+    pub const HEADER_WORD: u64 = 0x0c;
+    pub const HEADER_BITS: u32 = 0x00ff_0000;
+    pub const MORE_FUNCTIONS: u32 = 1 << 23;
+    /// The word of a bridge's header with its three bus numbers.
+    pub const BUSES_WORD: u64 = 0x18;
+    pub const BUSES_BITS: u32 = 0x00ff_ffff;
 }
 
 /// The most functions [`groups`] keeps track of.
@@ -520,6 +533,39 @@ impl Groups {
             .count()
     }
 
+    /// Keep back every group whose first member's place `unfit`
+    /// names, as the groups the firmware asks memory for are kept
+    /// back, and number the others anew from nought with none left
+    /// out. For the boot alone, before a number is used.
+    pub fn withhold(&mut self, unfit: impl Fn(u16) -> bool) {
+        self.given = 0;
+        self.withheld = 0;
+        for place in (0u16..).take(self.count) {
+            let first = self
+                .members
+                .get(usize::from(place))
+                .filter(|m| m.group == place)
+                .copied();
+            let Some(first) = first else { continue };
+            let number = match first.given {
+                Some(_) if !unfit(place) => {
+                    let number = self.given;
+                    self.given = self.given.saturating_add(1);
+                    Some(number)
+                }
+                _ => None,
+            };
+            for m in self.members.iter_mut().take(self.count) {
+                if m.group == place {
+                    m.given = number;
+                    if number.is_none() {
+                        self.withheld = self.withheld.saturating_add(1);
+                    }
+                }
+            }
+        }
+    }
+
     /// Put the groups of the members at `a` and `b` together.
     fn join(&mut self, a: usize, b: usize) {
         let group = |at: usize, members: &[Member]| members.get(at).map(|m| m.group);
@@ -578,8 +624,9 @@ fn extended<C: Config>(config: &C, at: u64, id: u32) -> Option<u64> {
 
 /// What the function is to the ones around it. Where it has access
 /// control, what this code relies on is switched on here and read
-/// back; a function that does not take it is as one without.
-fn stands<C: Config>(config: &mut C, f: &Function) -> (Stands, bool) {
+/// back; a function that does not take it is as one without. With
+/// `switch` false nothing is written: what is not on is not on.
+fn stands<C: Config>(config: &mut C, f: &Function, switch: bool) -> (Stands, bool) {
     let mut out = Stands::default();
     let mut odd = false;
     let own_bus = f.number >> 8;
@@ -631,6 +678,10 @@ fn stands<C: Config>(config: &mut C, f: &Function) -> (Stands, bool) {
             return false;
         };
         if does & wanted != wanted {
+            // Looked at again, it is as it was found or it is not.
+            if !switch {
+                return false;
+            }
             config.write16(does_at, does | wanted);
         }
         config
@@ -687,7 +738,7 @@ pub fn groups<C: Config>(config: &mut C, spaces: &ConfigSpaces, iommus: &Iommus)
             out.beyond = out.beyond.saturating_add(1);
             return;
         };
-        let (stands, odd) = stands(c, &f);
+        let (stands, odd) = stands(c, &f, true);
         *member = Member {
             segment: f.segment,
             number: f.number,
@@ -789,6 +840,259 @@ pub fn groups<C: Config>(config: &mut C, spaces: &ConfigSpaces, iommus: &Iommus)
             }
         }
     }
+    // And a group whose path cannot be looked at again when a device
+    // of it is attached is not given out either.
+    let watched = watches(config, spaces, iommus, &out, |_| {});
+    out.withhold(|place| watched.unfit(place));
+    out
+}
+
+/// The most reads of configuration space one group's path is looked
+/// at again with when a device of it is attached. A group that would
+/// need more is not given out.
+pub const MOST_WATCHED: u16 = 128;
+
+/// One thing read at boot of what stands between a group's devices
+/// and the others, to be read again whenever a device of the group
+/// is put behind a domain (hardware layer design §5e, H5-14): four
+/// bytes of configuration space, and what the bits of `mask` were.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Watch {
+    /// The group: for [`watches`] the place of its first member, for
+    /// what is kept the number it is given out under.
+    pub group: u16,
+    /// Where the four bytes are: a multiple of 4.
+    pub at: u64,
+    /// The bits that count.
+    pub mask: u32,
+    /// What they were.
+    pub value: u32,
+}
+
+impl Watch {
+    /// The two words one is kept as: the address with the group
+    /// above it, and the mask above the value. `None` for a group or
+    /// an address there is no room for.
+    #[must_use]
+    pub fn words(&self) -> Option<[u64; 2]> {
+        if self.group >= 1 << 12 || self.at >= 1 << 52 || self.at == 0 {
+            return None;
+        }
+        Some([
+            u64::from(self.group) << 52 | self.at,
+            u64::from(self.mask) << 32 | u64::from(self.value),
+        ])
+    }
+
+    /// One from its two words; `None` for words that are none.
+    #[must_use]
+    pub fn read(words: [u64; 2]) -> Option<Watch> {
+        let [first, second] = words;
+        let at = first & ((1 << 52) - 1);
+        if at == 0 || !at.is_multiple_of(4) {
+            return None;
+        }
+        Some(Watch {
+            group: u16::try_from(first >> 52).ok()?,
+            at,
+            mask: u32::try_from(second >> 32).ok()?,
+            value: u32::try_from(second & 0xffff_ffff).ok()?,
+        })
+    }
+
+    /// Whether what was read at boot is what `now` reads.
+    #[must_use]
+    pub const fn holds(&self, now: u32) -> bool {
+        now & self.mask == self.value & self.mask
+    }
+}
+
+/// What [`watches`] found for each group, by the place of the
+/// group's first member.
+#[derive(Clone, Copy, Debug)]
+pub struct Watched {
+    counts: [u16; MOST_FUNCTIONS],
+    unfit: [bool; MOST_FUNCTIONS],
+}
+
+impl Watched {
+    /// How many reads the group's path takes.
+    #[must_use]
+    pub fn count(&self, place: u16) -> u16 {
+        self.counts.get(usize::from(place)).copied().unwrap_or(0)
+    }
+
+    /// Whether the group cannot be given out: its path takes more
+    /// than [`MOST_WATCHED`] reads, part of it cannot be read, or a
+    /// port on it takes the device below for one of many functions.
+    #[must_use]
+    pub fn unfit(&self, place: u16) -> bool {
+        self.unfit.get(usize::from(place)).copied().unwrap_or(true)
+            || self.count(place) > MOST_WATCHED
+    }
+}
+
+/// Everything that puts a group's devices apart from the others, as
+/// it reads now, for every group: `keep` gets each as a [`Watch`]
+/// whose group is the place of the group's first member. What is
+/// watched for a group:
+///
+/// - of each of its functions, of each function of the same devices,
+///   and of each bridge on the way to one: which function it is, its
+///   header's layout with the bit for more functions, a bridge's bus
+///   numbers, what its access control has switched on, and that a
+///   port does not take the device below it for one of many
+///   functions;
+/// - that the functions of its devices that are not there are not
+///   there;
+/// - that nothing is there behind a bridge of the group below which
+///   requests turn round, where nothing was.
+///
+/// A function that appears where one of these says none is, a bridge
+/// set up anew, access control switched off: each changes a word
+/// that is watched. Nothing is written.
+///
+/// A function of its own: its lists are on the boot core's stack
+/// only while it runs, and not on top of the ones [`groups`] has.
+#[inline(never)]
+pub fn watches<C: Config>(
+    config: &mut C,
+    spaces: &ConfigSpaces,
+    iommus: &Iommus,
+    groups: &Groups,
+    mut keep: impl FnMut(Watch),
+) -> Watched {
+    let mut out = Watched {
+        counts: [0; MOST_FUNCTIONS],
+        unfit: [false; MOST_FUNCTIONS],
+    };
+    let unit = |segment: u16, number: u16| {
+        iommus
+            .units()
+            .iter()
+            .any(|u| (u.segment, u.function) == (segment, number))
+    };
+    let mut put =
+        |out: &mut Watched, place: u16, at: Option<u64>, mask: u32, value: Option<u32>| {
+            let fits = at.filter(|at| at.is_multiple_of(4)).zip(value);
+            let Some((at, value)) = fits else {
+                if let Some(unfit) = out.unfit.get_mut(usize::from(place)) {
+                    *unfit = true;
+                }
+                return;
+            };
+            if let Some(count) = out.counts.get_mut(usize::from(place)) {
+                *count = count.saturating_add(1);
+            }
+            keep(Watch {
+                group: place,
+                at,
+                mask,
+                value: value & mask,
+            });
+        };
+    each(config, spaces, |c, f| {
+        if unit(f.segment, f.number) || groups.of(f.segment, f.number).is_none() {
+            return;
+        }
+        let (stands, _) = stands(c, &f, false);
+        let behind = |m: &Member| {
+            stands.behind.is_some_and(|(first, last)| {
+                (u16::from(first)..=u16::from(last)).contains(&(m.number >> 8))
+            })
+        };
+        // The groups this function is watched for: its own, those of
+        // the other functions of its device, and those of whatever is
+        // behind it.
+        let mut done = [false; MOST_FUNCTIONS];
+        let mut targets = [0u16; MOST_FUNCTIONS];
+        let mut target_count = 0usize;
+        for m in groups.members() {
+            let near = m.segment == f.segment && (m.number >> 3 == f.number >> 3 || behind(m));
+            let fresh = done.get_mut(usize::from(m.group));
+            if let (true, Some(fresh)) = (near, fresh) {
+                if !*fresh {
+                    *fresh = true;
+                    if let Some(place) = targets.get_mut(target_count) {
+                        *place = m.group;
+                        target_count = target_count.saturating_add(1);
+                    }
+                }
+            }
+        }
+        let targets = targets.get(..target_count).unwrap_or(&[]);
+        let read = |c: &C, at: Option<u64>| at.and_then(|at| c.read32(at));
+        let header_at = f.at.checked_add(apart::HEADER_WORD);
+        let header = read(c, header_at);
+        let buses_at = f.at.checked_add(apart::BUSES_WORD);
+        let control_at =
+            extended(c, f.at, apart::ACCESS_CONTROL).and_then(|a| a.checked_add(apart::CAN));
+        let many_at = if f.layout == 1 {
+            capability(c, f.at, apart::EXPRESS).and_then(|a| a.checked_add(apart::CONTROL_2))
+        } else {
+            None
+        };
+        for place in targets {
+            put(&mut out, *place, Some(f.at), u32::MAX, read(c, Some(f.at)));
+            put(&mut out, *place, header_at, apart::HEADER_BITS, header);
+            if f.layout == 1 {
+                put(
+                    &mut out,
+                    *place,
+                    buses_at,
+                    apart::BUSES_BITS,
+                    read(c, buses_at),
+                );
+            }
+            if control_at.is_some() {
+                // What is switched on is the upper half of the word.
+                put(
+                    &mut out,
+                    *place,
+                    control_at,
+                    0xffff_0000,
+                    read(c, control_at),
+                );
+            }
+            if many_at.is_some() {
+                let now = read(c, many_at);
+                // A port that does: what is below it is not what
+                // this code took it for.
+                let plain = now.filter(|now| now & apart::MANY_FUNCTIONS == 0);
+                put(&mut out, *place, many_at, apart::MANY_FUNCTIONS, plain);
+            }
+        }
+        // The functions of this device that are not there.
+        let more = header.is_some_and(|h| h & apart::MORE_FUNCTIONS != 0);
+        if f.number & 7 == 0 && more {
+            for function in 1..8u16 {
+                let number = f.number | function;
+                if unit(f.segment, number) || groups.of(f.segment, number).is_some() {
+                    continue;
+                }
+                let at = f.at.checked_add(u64::from(function) << 12);
+                for place in targets {
+                    put(&mut out, *place, at, 0xffff, read(c, at));
+                }
+            }
+        }
+        // Nothing behind a bridge of the group that everything
+        // behind is in the group of.
+        let own = groups.of(f.segment, f.number);
+        if let (Some(own), Some((first, last)), false) = (own, stands.behind, stands.passes) {
+            let space = spaces.ranges().iter().find(|s| s.segment == f.segment);
+            for bus in first..=last {
+                for device in 0..32u8 {
+                    let number = u16::from(bus) << 8 | u16::from(device) << 3;
+                    if unit(f.segment, number) || groups.of(f.segment, number).is_some() {
+                        continue;
+                    }
+                    let at = space.and_then(|s| s.function(bus, device, 0));
+                    put(&mut out, own, at, 0xffff, read(c, at));
+                }
+            }
+        }
+    });
     out
 }
 
@@ -1600,6 +1904,234 @@ mod tests {
             given(&asking(under, &[(0x21, number(0, 9, 0), 0)])),
             (std::vec![Some(0), Some(0), Some(1), None, None], 2, 2)
         );
+    }
+
+    /// The groups of `space`, and what is watched of each group's
+    /// path, by the number of the group's first function.
+    fn watched(space: &mut Space) -> (Groups, BTreeMap<u16, Vec<Watch>>) {
+        let none = iommus_with_unit(0, NOWHERE);
+        let spaces = one_space(BASE, 0, 15);
+        let g = groups(space, &spaces, &none);
+        let mut kept: BTreeMap<u16, Vec<Watch>> = BTreeMap::new();
+        let before = space.writes.borrow().len();
+        let found = watches(space, &spaces, &none, &g, |w| {
+            let lead = g.members()[usize::from(w.group)].number;
+            kept.entry(lead).or_default().push(w);
+        });
+        assert_eq!(space.writes.borrow().len(), before, "nothing is written");
+        for (place, m) in g.members().iter().enumerate() {
+            if usize::from(m.group) == place {
+                let count = kept.get(&m.number).map_or(0, Vec::len);
+                assert_eq!(usize::from(found.count(m.group)), count);
+                // A group is given out only if its path can be
+                // looked at again.
+                assert!(m.given.is_none() || !found.unfit(m.group), "{m:?}");
+            }
+        }
+        (g, kept)
+    }
+
+    /// Whether everything watched for the group reads as it did.
+    fn stands_now(space: &Space, kept: &BTreeMap<u16, Vec<Watch>>, lead: u16) -> bool {
+        kept[&lead].iter().all(|w| {
+            assert!(w.at % 4 == 0 && w.words().and_then(Watch::read) == Some(*w));
+            w.holds(space.read32(w.at).unwrap())
+        })
+    }
+
+    /// A port that keeps what is below it apart with an endpoint
+    /// below, a port that does not, a conventional bridge with two
+    /// devices behind, and a device of two functions.
+    fn machine_with_paths() -> Space {
+        let mut space = Space::default();
+        space.cards.insert(
+            number(0, 1, 0),
+            Card::bridge(1, 1).express(4).control(ALL, ALL),
+        );
+        space
+            .cards
+            .insert(number(1, 0, 0), Card::new(0, 0).express(0));
+        space.cards.insert(
+            number(0, 2, 0),
+            Card::bridge(2, 2).express(4).control(0x1c, 0x1c),
+        );
+        space
+            .cards
+            .insert(number(2, 0, 0), Card::new(0, 0).express(0));
+        space.cards.insert(number(0, 3, 0), Card::bridge(3, 3));
+        space.cards.insert(number(3, 0, 0), Card::new(0, 0));
+        space.cards.insert(number(3, 1, 0), Card::new(0, 0));
+        space.cards.insert(number(0, 4, 0), Card::new(0x80, 0));
+        space.cards.insert(number(0, 4, 1), Card::new(0x80, 0));
+        space
+    }
+
+    /// What stands between a group's devices and the others is read
+    /// again word by word, and every change that would have made the
+    /// groups other than they are changes a word of the group it
+    /// matters to, and of no group it does not (hardware layer design
+    /// H5-14, review finding C-H5-9).
+    #[test]
+    fn a_groups_path_is_read_again_and_any_change_of_it_is_seen() {
+        let (port, below) = (number(0, 1, 0), number(1, 0, 0));
+        let (weak, bridge, pair) = (number(0, 2, 0), number(0, 3, 0), number(0, 4, 0));
+        let leads = [port, weak, bridge, pair, below];
+        let mut space = machine_with_paths();
+        let (g, kept) = watched(&mut space);
+        assert_eq!(kept.keys().copied().collect::<Vec<_>>(), {
+            let mut sorted = leads;
+            sorted.sort_unstable();
+            sorted
+        });
+        assert_eq!((g.given, g.withheld), (5, 0));
+        for lead in leads {
+            assert!(stands_now(&space, &kept, lead), "{lead:#x}");
+        }
+        // How many words each takes: the endpoint below the port its
+        // own two and the port's five; the port its five; the weak
+        // port's group the port's five, the endpoint's two and the 31
+        // places on its bus where nothing is; the bridge's group its
+        // three, two each for the two devices and 30 empty places;
+        // the pair two each and six functions that are not there.
+        let counts: Vec<usize> = leads.iter().map(|l| kept[l].len()).collect();
+        assert_eq!(counts, [5, 5 + 2 + 31, 3 + 4 + 30, 4 + 6, 2 + 5]);
+
+        // Each change, and the groups whose path no longer stands.
+        type Change = fn(&mut Space);
+        let cases: [(&str, Change, &[u16]); 12] = [
+            (
+                "another device in the endpoint's place",
+                |s| s.cards.get_mut(&number(1, 0, 0)).unwrap().bytes[2] = 0x77,
+                &[below],
+            ),
+            (
+                "the endpoint says it has more functions",
+                |s| s.cards.get_mut(&number(1, 0, 0)).unwrap().bytes[0x0e] = 0x80,
+                &[below],
+            ),
+            (
+                "the port's access control is off",
+                |s| s.cards.get_mut(&number(0, 1, 0)).unwrap().bytes[0x106] = 0,
+                &[port, below],
+            ),
+            (
+                "the port no longer refuses translated requests' kin",
+                |s| s.cards.get_mut(&number(0, 1, 0)).unwrap().bytes[0x106] = 0x1c,
+                &[port, below],
+            ),
+            (
+                "the port leads to other buses",
+                |s| s.cards.get_mut(&number(0, 1, 0)).unwrap().bytes[0x1a] = 2,
+                &[port, below],
+            ),
+            (
+                "the port takes what is below for many functions",
+                |s| s.cards.get_mut(&number(0, 1, 0)).unwrap().bytes[0x40 + 0x28] = 0x20,
+                &[port, below],
+            ),
+            (
+                "the port is another",
+                |s| s.cards.get_mut(&number(0, 1, 0)).unwrap().bytes[0] = 0x35,
+                &[port, below],
+            ),
+            (
+                "a third function of the pair's device appears",
+                |s| {
+                    s.cards.insert(number(0, 4, 5), Card::new(0, 0));
+                },
+                &[pair],
+            ),
+            (
+                "one of the pair is gone",
+                |s| {
+                    s.cards.remove(&number(0, 4, 1));
+                },
+                &[pair],
+            ),
+            (
+                "a device appears behind the bridge",
+                |s| {
+                    s.cards.insert(number(3, 31, 0), Card::new(0, 0));
+                },
+                &[bridge],
+            ),
+            (
+                "a second device appears below the weak port",
+                |s| {
+                    s.cards.insert(number(2, 1, 0), Card::new(0, 0));
+                },
+                &[weak],
+            ),
+            (
+                "a device appears on the first bus, beside them all",
+                |s| {
+                    s.cards.insert(number(0, 9, 0), Card::new(0, 0));
+                },
+                &[],
+            ),
+        ];
+        for (what, change, broken) in cases {
+            let mut changed = machine_with_paths();
+            let (_, kept) = watched(&mut changed);
+            change(&mut changed);
+            for lead in leads {
+                assert_eq!(
+                    stands_now(&changed, &kept, lead),
+                    !broken.contains(&lead),
+                    "{what}: {lead:#x}"
+                );
+            }
+        }
+    }
+
+    /// A group whose path cannot be looked at again in the reads
+    /// there are for it is not given out: too much behind a bridge,
+    /// a bus behind a bridge that configuration space does not
+    /// reach, a port that takes the device below it for one of many
+    /// functions. The other groups are numbered without it.
+    #[test]
+    fn a_group_whose_path_cannot_be_read_again_is_not_given_out() {
+        let given = |space: &mut Space, lead: u16| {
+            let (g, _) = watched(space);
+            let m = g.members().iter().find(|m| m.number == lead).copied();
+            (m.unwrap().given, g.given, g.withheld)
+        };
+        let bridge = number(0, 3, 0);
+        let mut space = machine_with_paths();
+        assert_eq!(given(&mut space, bridge), (Some(2), 5, 0));
+        // Five buses behind the bridge: 160 places to look at.
+        let mut space = machine_with_paths();
+        space.cards.insert(number(0, 3, 0), Card::bridge(3, 7));
+        assert_eq!(given(&mut space, bridge), (None, 4, 3));
+        assert_eq!(given(&mut space, number(0, 4, 0)).0, Some(2));
+        // Four are 124 places, with what is there: within the reads.
+        let mut space = machine_with_paths();
+        space.cards.remove(&number(3, 1, 0));
+        space.cards.insert(number(0, 3, 0), Card::bridge(3, 6));
+        let (_, kept) = watched(&mut space);
+        assert_eq!(kept[&bridge].len(), 3 + 2 + 31 + 3 * 32);
+        assert!(kept[&bridge].len() > usize::from(MOST_WATCHED));
+        assert_eq!(given(&mut space, bridge), (None, 4, 2));
+        let mut space = machine_with_paths();
+        space.cards.remove(&number(3, 1, 0));
+        space.cards.insert(number(0, 3, 0), Card::bridge(3, 5));
+        let (_, kept) = watched(&mut space);
+        assert_eq!(kept[&bridge].len(), 3 + 2 + 31 + 2 * 32);
+        assert_eq!(given(&mut space, bridge), (Some(2), 5, 0));
+        // One bus behind it that configuration space does not reach.
+        let mut space = machine_with_paths();
+        space.cards.remove(&number(3, 1, 0));
+        space.cards.insert(number(0, 3, 0), Card::bridge(15, 16));
+        let (_, kept) = watched(&mut space);
+        assert_eq!(kept[&bridge].len(), 3 + 32);
+        assert_eq!(given(&mut space, bridge), (None, 5, 1));
+        // A port with the bit for many functions set: the port and
+        // what is below it.
+        let mut space = machine_with_paths();
+        space.cards.get_mut(&number(0, 1, 0)).unwrap().bytes[0x68] = 0x20;
+        assert_eq!(given(&mut space, number(0, 1, 0)), (None, 3, 2));
+        assert_eq!(given(&mut space, number(1, 0, 0)).0, None);
+        assert_eq!(given(&mut space, number(0, 4, 0)).0, Some(2));
     }
 
     /// What a device says of itself is not believed past its bounds:

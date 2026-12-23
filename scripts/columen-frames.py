@@ -53,6 +53,10 @@ BOOT_ONLY = {
     # The groups of every function there is, found once while the kernel
     # boots, on the boot core.
     r"^columen_hal::pci::groups::<": 8192,
+    # What is read again of each group's path at `Attach`, found by the
+    # same walk a second time, with a list of the groups a function is
+    # watched for.
+    r"^columen_hal::pci::watches::<": 8192,
     # Its one caller, which keeps what the running machine needs of
     # them: a compiler may put the list in this frame instead (one
     # did), and it is on the boot core's stack once, like the list.

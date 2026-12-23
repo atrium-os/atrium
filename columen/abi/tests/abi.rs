@@ -216,7 +216,7 @@ fn a_status_word_is_success_or_one_error() {
     for e in Error::ALL {
         assert_eq!(status(u64::from(e.raw())), Some(Err(*e)));
     }
-    assert_eq!(status(33), None);
+    assert_eq!(status(34), None);
     assert_eq!(status(0x1_0001), None);
     assert_eq!(status(u64::MAX), None);
     let retryable: Vec<_> = Error::ALL.iter().filter(|e| e.retryable()).collect();
@@ -262,6 +262,7 @@ fn the_models_errors_have_abi_codes() {
         M::PeerGone => Some(Error::PeerGone),
         M::ReplyUsed => Some(Error::ReplyUsed),
         M::Cancelled => Some(Error::Cancelled),
+        M::PathChanged => Some(Error::PathChanged),
         // A limit of the model's object table, not of the kernel.
         M::NoObjects => None,
         // Never returned to anyone: the kernel stops instead.
@@ -292,6 +293,7 @@ fn the_models_errors_have_abi_codes() {
         M::PeerGone,
         M::ReplyUsed,
         M::Cancelled,
+        M::PathChanged,
         M::Internal,
     ] {
         if let Some(abi) = code(e) {

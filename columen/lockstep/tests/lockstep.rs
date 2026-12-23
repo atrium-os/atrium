@@ -142,6 +142,9 @@ enum Op {
     /// The DMA domain in front of the device, and no longer.
     Attach(SlotRef, SlotRef),
     Detach(SlotRef, SlotRef),
+    /// Not a call: the machine changes what stands between a group's
+    /// devices and the others, or puts it back.
+    PathMoved(u16, bool),
     Unmap(SlotRef),
     Seal(SlotRef),
     /// The page of trap stubs of the space: the frame, and whether a
@@ -256,6 +259,10 @@ struct Seen {
     /// Devices issued, issued for a group that had one before,
     /// attached and taken away by a call.
     devices_issued: u64,
+    /// How often the kernel asked whether a group's path stands, and
+    /// how often an attach was refused because it does not.
+    path_asked: u64,
+    path_refused: u64,
     devices_again: u64,
     attached: u64,
     detached: u64,
@@ -473,6 +480,7 @@ fn error_name(e: columen_abi::Error) -> &'static str {
         E::NotMapped => "NotMapped",
         E::NotConfigured => "NotConfigured",
         E::NotEmpty => "NotEmpty",
+        E::PathChanged => "PathChanged",
         E::Sealed => "Sealed",
         E::MappingConflict => "MappingConflict",
         E::NotSealed => "NotSealed",
@@ -503,6 +511,7 @@ fn model_error_name(e: Error) -> &'static str {
         Error::NotMapped => "NotMapped",
         Error::NotConfigured => "NotConfigured",
         Error::NotEmpty => "NotEmpty",
+        Error::PathChanged => "PathChanged",
         Error::Sealed => "Sealed",
         Error::MappingConflict => "MappingConflict",
         Error::NotSealed => "NotSealed",
@@ -533,6 +542,27 @@ fn from_kernel<T>(r: Result<T, Stop>, done: impl Fn(T) -> bool) -> Answer {
 }
 
 impl World {
+    /// The machine changes a group's path, for the model and for
+    /// what the kernel is told when it asks.
+    fn path_moved(&mut self, group: u16, moved: bool) {
+        self.model.path_moved(group, moved);
+        if let Some(cored) = self.cored.as_deref_mut() {
+            cored.joined.path_moved(group, moved);
+        }
+    }
+
+    /// What the machine says when the kernel asks whether a group's
+    /// path stands: as things are now.
+    fn paths(&self) -> impl Fn(u16) -> bool + 'static {
+        let moved: Vec<bool> = (0..=GROUPS as u16)
+            .map(|group| match self.cored.as_deref() {
+                Some(cored) => cored.joined.path_has_moved(group),
+                None => self.model.path_has_moved(group),
+            })
+            .collect();
+        move |group| !moved[usize::from(group)]
+    }
+
     fn boot() -> World {
         World::boot_with(UNTYPED_BITS)
     }
@@ -1333,11 +1363,32 @@ impl World {
                 }
                 (from_model(m, |()| true), from_kernel(k, |()| true))
             }
+            Op::PathMoved(group, moved) => {
+                self.path_moved(*group, *moved);
+                (Ok(true), Ok(true))
+            }
             Op::Attach(domain, device) => {
                 let m = self.model.attach(*domain, *device);
-                let k = self.kernel.attach(self.name(*domain), self.name(*device));
+                // The kernel asks the machine, once at most and for
+                // the group of the device it was given.
+                let stands = self.paths();
+                let asked = std::cell::Cell::new(None);
+                let k = self
+                    .kernel
+                    .attach(self.name(*domain), self.name(*device), |group| {
+                        assert_eq!(asked.replace(Some(group)), None, "asked twice");
+                        stands(group)
+                    });
+                if let Some(group) = asked.get() {
+                    let device = self.model.cap(*device).unwrap().unwrap().obj;
+                    assert_eq!(self.model.group_of(device), Some(group));
+                    self.seen.path_asked += 1;
+                }
                 if m.is_ok() {
                     self.seen.attached += 1;
+                }
+                if m == Err(Error::PathChanged) {
+                    self.seen.path_refused += 1;
                 }
                 (from_model(m, |()| true), from_kernel(k, |()| true))
             }
@@ -2816,6 +2867,9 @@ impl columen_hal::x86_64::Cpu for Told {
     fn load_register(&self, unit: u64, offset: u64) -> u64 {
         self.load_word(unit + offset)
     }
+    fn load_config(&self, at: u64) -> u32 {
+        self.load_word(at) as u32
+    }
     fn store_register(&mut self, unit: u64, offset: u64, word: u64) {
         self.store_word(unit + offset, word);
     }
@@ -2864,6 +2918,7 @@ impl Under {
                         barrier: true,
                         units: &[],
                         functions: None,
+                        watches: None,
                     },
                 )
                 .unwrap()
@@ -3539,9 +3594,10 @@ impl World {
             }
             Op::Attach(domain, device) => {
                 let (d, v) = (self.name(domain), self.name(device));
+                let stands = self.paths();
                 (
                     KernelCall::Attach { domain, device },
-                    Box::new(move |k: &mut K| done(k.attach(d, v))),
+                    Box::new(move |k: &mut K| done(k.attach(d, v, stands))),
                     Note::Nothing,
                 )
             }
@@ -3612,6 +3668,10 @@ impl World {
     fn call_on(&mut self, core: usize, op: &Op) -> Option<JoinOutcome> {
         if self.cored().joined.is_waiting(core) {
             return None;
+        }
+        if let Op::PathMoved(group, moved) = op {
+            self.path_moved(*group, *moved);
+            return Some(JoinOutcome::Done);
         }
         self.serve_before(core);
         let (call, kernel_side, note) = self.prepare(op)?;
@@ -4665,6 +4725,7 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
             | Op::IssueDevice(..)
             | Op::Attach(..)
             | Op::Detach(..)
+            | Op::PathMoved(..)
             | Op::SetSpace(..)
             | Op::SetRoot(..)
             | Op::BindSched(..)
@@ -4725,6 +4786,7 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
         | Op::IssueDevice(..)
         | Op::Attach(..)
         | Op::Detach(..)
+        | Op::PathMoved(..)
         | Op::SetSpace(..)
         | Op::SetRoot(..)
         | Op::BindSched(..)
@@ -4775,7 +4837,8 @@ fn table_op(w: &World, rng: &mut Rng) -> Op {
                 rng.below(GROUPS + 1) as u16,
                 empty_slot(w, rng),
             ),
-            4..=7 => Op::Attach(domain, device),
+            4..=6 => Op::Attach(domain, device),
+            7 => Op::PathMoved(rng.below(GROUPS) as u16, rng.chance(40)),
             _ => Op::Detach(domain, device),
         };
     }
@@ -5794,6 +5857,8 @@ fn executable_mappings_come_and_go_alike_in_both() {
         total.mapped += s.mapped;
         total.endorsed += s.endorsed;
         total.devices_issued += s.devices_issued;
+        total.path_asked += s.path_asked;
+        total.path_refused += s.path_refused;
         total.devices_again += s.devices_again;
         total.attached += s.attached;
         total.detached += s.detached;
@@ -5822,6 +5887,8 @@ fn executable_mappings_come_and_go_alike_in_both() {
     // gone, attached and taken away.
     assert!(
         total.devices_issued > 0
+            && total.path_asked > total.path_refused
+            && total.path_refused > 0
             && total.devices_again > 0
             && total.attached > 0
             && total.detached > 0,
@@ -10228,6 +10295,57 @@ fn a_mapping_of_a_destroyed_space_is_named_though_its_table_left_before() {
     ));
     assert_eq!(w.model.obj_view(object(&w, frame)).unwrap().held, 1);
     w.settle();
+}
+
+/// A device whose group's path changed since boot is not put behind a
+/// domain, in the model and the kernel alike: the kernel asks the
+/// machine once, for that group, the call is refused, nothing is told
+/// to the IOMMU and the device reaches nothing. With the path as it
+/// was the same call goes through (hardware layer design H5-14).
+#[test]
+fn a_device_whose_path_changed_is_not_put_behind_a_domain() {
+    let (mut w, second, third, fourth) = dma_world_in(Box::new(World::boot_cores(false)));
+    let (domain, device) = (slot(third, 2), slot(third, 6));
+    let leaf_obj = object(&w, slot(fourth, 3));
+    let frame = slot(second, 5);
+    let map = Op::Map(frame, domain, leaf_obj, Access::Read, None);
+    assert_eq!(by(&mut w, 0, map), JoinOutcome::Done);
+    assert!(w.device_touch(frame));
+    // Attached already: its path changing takes nothing away.
+    assert_eq!(by(&mut w, 0, Op::PathMoved(0, true)), JoinOutcome::Done);
+    assert!(w.device_touch(frame));
+    assert_eq!(
+        by(&mut w, 1, Op::Attach(domain, device)),
+        JoinOutcome::Refused(Error::AlreadyMapped)
+    );
+    assert_eq!(
+        by(&mut w, 1, Op::Detach(domain, device)),
+        JoinOutcome::Waiting
+    );
+    assert_eq!(w.settle_one(1), Ok(true));
+    assert!(!w.device_touch(frame));
+    // Not attached again while the path is not as it was.
+    let sets = w.cored().hw.device_sets;
+    let kernel = w.kernel.clone();
+    for core in [0, 2] {
+        assert_eq!(
+            by(&mut w, core, Op::Attach(domain, device)),
+            JoinOutcome::Refused(Error::PathChanged)
+        );
+    }
+    assert_eq!(w.cored().hw.device_sets, sets);
+    assert_eq!(w.cored().hw.table[0], None);
+    assert!(w.kernel == kernel, "a refusal changes nothing");
+    assert!(!w.device_touch(frame));
+    // Another group's path is another group's.
+    assert_eq!(by(&mut w, 0, Op::PathMoved(1, true)), JoinOutcome::Done);
+    assert_eq!(by(&mut w, 0, Op::PathMoved(0, false)), JoinOutcome::Done);
+    assert_eq!(
+        by(&mut w, 2, Op::Attach(domain, device)),
+        JoinOutcome::Waiting
+    );
+    assert_eq!(w.settle_one(2), Ok(true));
+    assert!(w.device_touch(frame));
 }
 
 /// A device gets through to a domain only while the IOMMU has it that

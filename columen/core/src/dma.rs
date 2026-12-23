@@ -128,14 +128,33 @@ impl<M: Mem> Kernel<M> {
     /// through the domain. Needs the write right on both.
     ///
     /// # Errors
+    ///
+    /// `stands` is asked, for the device's group, whether what stands
+    /// between its devices and the others is still as it was found
+    /// at boot (hardware layer design §5e, H5-14): the hardware layer
+    /// reads that from the devices themselves. It is asked once, when
+    /// nothing else refuses the call and before anything is changed,
+    /// in the one step the call is.
+    ///
+    /// # Errors
     /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`;
     /// `AlreadyMapped` if the device is attached, to this domain or to
-    /// another.
-    pub fn attach(&mut self, domain: SlotName, device: SlotName) -> Result<(), Stop> {
+    /// another; then `PathChanged` if `stands` says no. Nothing is
+    /// changed on an error.
+    pub fn attach(
+        &mut self,
+        domain: SlotName,
+        device: SlotName,
+        stands: impl FnOnce(u16) -> bool,
+    ) -> Result<(), Stop> {
         let d = self.written(domain, ObjectType::DmaDomain)?.object;
         let v = self.written(device, ObjectType::Device)?.object;
         if v.attached(&self.mem, self.keys)?.is_some() {
             return Err(Error::AlreadyMapped.into());
+        }
+        let group = self.group_of(v)?;
+        if !stands(group) {
+            return Err(Error::PathChanged.into());
         }
         let n = d
             .devices(&self.mem)?

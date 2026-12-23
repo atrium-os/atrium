@@ -982,6 +982,18 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         self.group_remembers(self.caps.group_of(device)?)
     }
 
+    /// The machine's doing: the path of `group` changed since boot,
+    /// or is as it was again ([`State::path_moved`]).
+    pub fn path_moved(&mut self, group: u16, moved: bool) {
+        self.caps.path_moved(group, moved);
+    }
+
+    /// Whether the path of `group` is not as it was at boot.
+    #[must_use]
+    pub fn path_has_moved(&self, group: u16) -> bool {
+        self.caps.path_has_moved(group)
+    }
+
     /// The domain the IOMMU remembers for a group of devices, whether
     /// or not the group has a `Device` object now.
     pub fn group_remembers(&self, group: u16) -> Option<ObjId> {

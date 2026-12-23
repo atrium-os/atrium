@@ -757,6 +757,14 @@ impl columen_hal::x86_64::Cpu for Core {
         }
     }
 
+    // Configuration space, for the machine that reads a group's path
+    // again: the addresses are the ones the boot read there and
+    // kept, inside what it mapped.
+    fn load_config(&self, at: u64) -> u32 {
+        use columen_hal::devices::Raw;
+        crate::Devices::of_the_boot().read32(at)
+    }
+
     fn store_register(&mut self, unit: u64, offset: u64, word: u64) {
         use columen_hal::devices::Raw;
         if let Some(at) = crate::Devices::unit_register(unit, offset) {

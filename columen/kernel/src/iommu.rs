@@ -36,6 +36,19 @@ pub const UNIT_MEMORY: u64 = amdvi::TABLE_BYTES + 2 * PAGE;
 pub const FUNCTION_MEMORY: u64 = 2 * PAGE;
 /// The most such words.
 pub const MOST_KEPT: u32 = 1024;
+
+/// The memory for what is read again of each group's path when a
+/// device of it is attached: two words for each read, and room for
+/// the most reads of the most groups.
+pub const WATCH_MEMORY: u64 = 16 * MOST_WATCHES;
+/// The most such reads.
+pub const MOST_WATCHES: u64 = 256 * 128;
+const _: () = assert!(pci::MOST_FUNCTIONS == 256 && pci::MOST_WATCHED == 128);
+const _: () = assert!(WATCH_MEMORY.is_multiple_of(PAGE));
+
+/// Where something is kept for the machine that runs, and how many
+/// of it.
+pub type Kept = (u64, u32);
 const _: () = assert!(FUNCTION_MEMORY / 8 == 1024 && MOST_KEPT == 1024);
 
 /// How often the answer to the first wait is looked for. A unit
@@ -84,11 +97,16 @@ pub struct Started {
     /// ones below this, each a group's.
     pub places: u16,
     /// How many functions are in groups that are not given out: the
-    /// firmware asks for memory mapped as it is for one of theirs.
+    /// firmware asks for memory mapped as it is for one of theirs,
+    /// or the group's path cannot be read again when a device of it
+    /// is attached.
     pub withheld: u32,
     /// Where the functions are kept for the machine that runs
     /// ([`iommu::Function::word`]), and how many words.
     pub kept: (u64, u32),
+    /// Where what is read again of each group's path is kept
+    /// ([`pci::Watch::words`]), and how many.
+    pub watched: (u64, u32),
 }
 
 /// What a core's machine is made with ([`columen_hal::x86_64::Setup`]):
@@ -96,13 +114,14 @@ pub struct Started {
 /// none of either. Nothing is copied: a core that arrives has little
 /// stack.
 #[must_use]
-pub fn driven(started: Option<&Started>) -> (&[Unit], Option<(u64, u32)>) {
+pub fn driven(started: Option<&Started>) -> (&[Unit], Option<Kept>, Option<Kept>) {
     match started {
         Some(started) => (
             started.units.get(..started.count).unwrap_or(&[]),
             Some(started.kept),
+            Some(started.watched),
         ),
-        None => (&[], None),
+        None => (&[], None, None),
     }
 }
 
@@ -199,7 +218,7 @@ pub fn start<W: Words, R: Raw>(
     // 4.
     acpi::every_function_is_behind_an_iommu(&*io.1, spaces, iommus).map_err(Why::Coverage)?;
     // 5.
-    let (groups, places, withheld, kept) = keep(&mut io, spaces, iommus, at)?;
+    let (groups, places, withheld, kept, watched) = keep(&mut io, spaces, iommus, at)?;
     match io.1.refused() {
         0 => Ok(Started {
             units,
@@ -212,6 +231,7 @@ pub fn start<W: Words, R: Raw>(
             places,
             withheld,
             kept,
+            watched,
         }),
         writes => Err(Why::Writes(writes)),
     }
@@ -233,7 +253,7 @@ fn keep<W: Words, R: Raw>(
     spaces: &ConfigSpaces,
     iommus: &Iommus,
     at: u64,
-) -> Result<(usize, u16, u32, (u64, u32)), Why> {
+) -> Result<(usize, u16, u32, Kept, Kept), Why> {
     let found = pci::groups(io.1, spaces, iommus);
     let places = found.given;
     let mut kept = 0u32;
@@ -281,5 +301,39 @@ fn keep<W: Words, R: Raw>(
             }
         }
     }
-    Ok((found.groups(), places, found.withheld, (at, kept)))
+    // What is read again of each given group's path, after the
+    // functions' words.
+    let watches_at = at.wrapping_add(FUNCTION_MEMORY);
+    let mut watched = 0u32;
+    let mut lost = false;
+    let (words, registers) = (&mut *io.0, &mut *io.1);
+    pci::watches(registers, spaces, iommus, &found, |watch| {
+        let given = found
+            .members()
+            .get(usize::from(watch.group))
+            .and_then(|first| first.given);
+        let Some(group) = given else {
+            return;
+        };
+        let kept = pci::Watch { group, ..watch }.words();
+        match kept {
+            Some([first, second]) if u64::from(watched) < MOST_WATCHES => {
+                let place = watches_at.wrapping_add(u64::from(watched).wrapping_mul(16));
+                words.store(place, first);
+                words.store(place.wrapping_add(8), second);
+                watched = watched.saturating_add(1);
+            }
+            _ => lost = true,
+        }
+    });
+    if lost {
+        return Err(Why::Functions);
+    }
+    Ok((
+        found.groups(),
+        places,
+        found.withheld,
+        (at, kept),
+        (watches_at, watched),
+    ))
 }
