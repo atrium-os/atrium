@@ -13,7 +13,7 @@ license = "MIT OR Apache-2.0"
 [source]
 url = "https://github.com/atrium-os/atrium.git"
 commit = "5c8c82a1755b2f37b5495fecd0bbdba0001958a3"
-lock_sha256 = "4aafdcda8bd234c3890a4a7c91d55801cd1faecaccd015ccb3ec0aec8e6e54d4"
+lock_sha256 = "906fb6a87bb9dd2fde719400e32ac9e45d33d713da734e6150f894255fb8a0c2"
 subdir = "portcullis"
 source_date_epoch = 1796757481
 
