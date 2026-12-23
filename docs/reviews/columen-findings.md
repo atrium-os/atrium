@@ -3801,6 +3801,33 @@ Review of 2de36fe (no High). Asked for and built:
     The second KVM run (c116780) shows it take: the pins' routes
     are asked for again and refused. The pin still arrives there, by
     QEMU's fault (Q-37).
+  - **C-H5-25 (Medium, by the review of fc4ddee, built, run under
+    KVM, not yet reviewed):** nothing masked the I/O interrupt
+    controllers' pins: from the firmware until the unit was on with
+    the kernel's tables a pin's interrupt was judged by nobody, and
+    the test's own unmasking in the loader made routes that a
+    hypervisor kept (Q-37). Now the boot core masks both old
+    controllers and every pin of every I/O interrupt controller the
+    firmware names, and reads each back, before any unit is touched
+    (hal spec §5e); a pin or line not known to be masked stops the
+    boot. The test's unmasking moved into the kernel's boot, after
+    every unit has answered (`pins`, test and smoke images only), and
+    the loader's unsafe block for it is gone (boot image 26 lines).
+    Host tests: `hal/src/ioapic.rs` (4), `Reach` reaches a
+    controller's two registers alone, the boot test
+    `every_pin_is_masked_before_an_iommu_is_touched` (order against
+    the unit's first write; a pin that stays open, a controller of
+    200 pins, an old controller's line that reads open: each stops
+    with no unit written). KVM run of 29ffa78 on the Ubuntu box:
+    `--test` and `--test-pins` four times run to `columen: idle`; in
+    the pin runs all 64 requests with vector 86 under the
+    controller's number are refused and none is passed on, where the
+    two runs before stopped at vector 86; `--smoke-open` stops at
+    vector 81 as it must; without interrupt remapping (`intremap=off`)
+    the pin arrives, as nothing is there to refuse it. Logs
+    `~/atrium-vm/columen-h4/committed-29ffa78/`. That the boot core
+    takes no interrupt in that time is said, not tested: nothing in
+    the boot sets the flag.
   - **C-H5-10 (Medium by the review, closed):** a Device issued again
     while a record that changed where its group stands was unanswered
     could be attached at once, while the IOMMU might still go by the

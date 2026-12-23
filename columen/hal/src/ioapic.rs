@@ -20,7 +20,7 @@ pub const WORD: u64 = 0x10;
 /// The highest word there is.
 pub const LAST_INDEX: u32 = 0xff;
 /// The most pins one controller can have: two words each from
-/// [`FIRST`] up to [`LAST_INDEX`].
+/// word 16 up to [`LAST_INDEX`].
 pub const MOST_PINS: u32 = 120;
 
 /// The word that says, in bits 16 to 23, the number of the last pin.
