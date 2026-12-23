@@ -195,6 +195,7 @@ pub const NO_DEVICE: i32 = -1;
 pub fn restore_words(e: i32) -> String {
     match e {
         libc::EPERM => "the kernel refused this restore: the folder isn't the person's, or this disk doesn't back up this persona".into(),
+        libc::ENOTEMPTY => "the folder isn't empty any more".into(),
         e => words(e),
     }
 }

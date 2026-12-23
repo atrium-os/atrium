@@ -39761,6 +39761,23 @@ tessera_bk_rstore(void *ctx, const tessera_hash_t id, const uint8_t *sealed,
 	return (TESSERA_OK);
 }
 
+/*
+ * The person's folder: the uid the domain belongs to (ouid, ogid: its
+ * root's owner) owns it, or it is in that owner's group and the group may
+ * write it (a folder Files made for the person: its own uid in the
+ * person's files group, scrinium.md H1). Never a folder of root's group.
+ * Checked at step 1 and again under the lock at step 5.
+ */
+static int
+tessera_bk_restore_target_ok(const tessera_inode_record_t *d, uint32_t ouid,
+    uint32_t ogid)
+{
+
+	if (d->uid == ouid)
+		return (1);
+	return (ogid != 0 && d->gid == ogid && (d->mode & S_IWGRP) != 0);
+}
+
 /* Step 1. The policy gets the domain root's owner. */
 static int
 tessera_bk_restore_begin(struct tessera_bk_job *j,
@@ -39800,15 +39817,8 @@ tessera_bk_restore_begin(struct tessera_bk_job *j,
 		explicit_bzero(&td, sizeof(td));
 		return (EIO);
 	}
-	/*
-	 * The person's folder: the uid the domain belongs to owns it, or it
-	 * is in the domain owner's group and that group may write it (a
-	 * folder Files made for the person: its own uid in the person's files
-	 * group, scrinium.md H1). Never a folder of root's group.
-	 */
-	if (dino->uid != root.uid &&
-	    (root.gid == 0 || dino->gid != root.gid ||
-	    (dino->mode & S_IWGRP) == 0)) {
+	/* The person's folder (tessera_bk_restore_target_ok). */
+	if (!tessera_bk_restore_target_ok(dino, root.uid, root.gid)) {
 		explicit_bzero(&td, sizeof(td));
 		return (EPERM);
 	}
@@ -40034,7 +40044,8 @@ tessera_bk_restore_run(struct tessera_bk_job *j)
 		goto out;
 	}
 	if ((cur.quota_domain != 0 ? cur.quota_domain :
-	    t->quota_default_domain) != j->domain || cur.uid != pol.uid) {
+	    t->quota_default_domain) != j->domain ||
+	    !tessera_bk_restore_target_ok(&cur, pol.uid, pol.gid)) {
 		rc = EPERM;                   /* changed since step 1 */
 		goto out;
 	}

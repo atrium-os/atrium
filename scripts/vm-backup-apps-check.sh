@@ -39,7 +39,7 @@ V() { VSSH_CONNECT_TIMEOUT=30 "$ROOT/scripts/vssh" "$@"; }
 get() { scp -q $K -P 2222 "root@localhost:$1" "$2"; }
 put() { scp -q $K -P 2222 "$1" "root@localhost:$2"; }
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin backup-apps 16
+gate_begin backup-apps 17
 T=/tmp/hka          # frescod, logs, the stand-ins' run files
 HS=/var/db/hkapps   # the stand-ins' directory: root's, no writable ancestor
 B=/var/tmp/hka      # binaries
@@ -263,7 +263,12 @@ V "cmp -s $D/docs/a.bin '$RD/docs/a.bin'" && ok "and its bytes" || bad "a.bin: $
 V "grep -q 'restore: true, persona: \"personal\", folder: \"Documents\", when: \".*\", into: \"Documents (restored)\"' $HS/sheets.log" \
     && ok "the sheet named the folder it restores into" || bad "the sheet: $(V "tail -2 $HS/sheets.log" | tr '\n' ';')"
 shot 3 restore-4-done
-V "pkill -x scrinium"; sheet no
+V "pkill -x scrinium"
+# The control: a folder in Documents that isn't in the person's group.
+R=$(V "mkdir -m 0770 $D/notours && chown root:wheel $D/notours && HORREUM_SOCKET=$HS/horreum.sock $B/horreum-stand-in as 1102 restore $DSK $DOM $G1 $D/notours notours 2>&1")
+echo "$R" | grep -q "the folder isn't the person's" && [ -z "$(V "ls -A $D/notours")" ] \
+    && ok "a folder outside the person's group is refused, and stays empty" || bad "the control: $R"
+sheet no
 
 echo "=== the second version"
 # Back Up Now is spaced 10 minutes after the last copy.
