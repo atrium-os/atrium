@@ -1831,6 +1831,10 @@ mod run {
             let dev: Vec<String> = std::fs::read_dir("/dev").map(|d| d.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect()).unwrap_or_default();
             let ops = a.planner.disks_present(dev.iter().map(String::as_str));
             a.run(ops);
+            match w.recv_room() {
+                Ok(n) => eprintln!("atrium-dispensatord: devd events: {n} bytes of receive buffer"),
+                Err(e) => eprintln!("atrium-dispensatord: devd events: SO_RCVBUF: {e}"),
+            }
             a.serve(&w, reshow);
             eprintln!("atrium-dispensatord: devd connection lost; reconnecting");
         }
@@ -2436,6 +2440,13 @@ mod run {
                         self.act(acts);
                     }
                     Op::StopDriver { driver, device, .. } if self.media.has(&driver, &device) => {
+                        // The disk is gone: its grants end and its mount
+                        // goes by force, as after an eject, before the
+                        // server does (nothing of it is left to save).
+                        if let Some(mnt) = self.mount_of(&device) {
+                            self.end_grants(|g| g.part == device);
+                            let _ = jaild::ffi::unmount_at(&mnt, libc::MNT_FORCE);
+                        }
                         let acts = self.media.remove(&driver, &device);
                         self.act(acts);
                     }

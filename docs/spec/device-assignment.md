@@ -639,9 +639,14 @@ start the partition names already in `/dev`. devd drops events for a
 client slow to read, so the daemon asks for a 1 MiB receive buffer and,
 every reshow tick, compares `/dev`'s disk names with what it holds: a
 disagreement seen at two ticks in a row is taken as the lost CREATE or
-DESTROY, and logged. A CREATE for a name it still holds means the DESTROY
-was lost: the old server stops and a new one starts, which also ends an
-eject (it lasts until the stick is unplugged). Placeholders `{part}` (the
+DESTROY, and logged. A disk is told from another under the same name by
+its node's identity (devfs gives every new cdev a new inode and device
+number), kept when it is taken: a CREATE for a held name with the same
+identity is a duplicate, with another it means the DESTROY was lost, and a
+held name whose identity changed at two ticks is a replug whose events
+were both lost. Then its grants end, its mount goes by force and its
+server stops, and a new one starts, which also ends an eject (it lasts
+until the stick is unplugged). The granted buffer size is logged. Placeholders `{part}` (the
 instance) and `{disk}`. A disk goes only to a driver with `fuse_mount`
 (`/media/{part}`), never to a service, and such a driver serves only
 disks: its node becomes the request's `fuse`, not a devfs grant. A whole

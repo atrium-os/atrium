@@ -71,6 +71,17 @@ impl DeviceWatcher {
         Ok(Self { sock })
     }
 
+    /// The receive buffer the kernel granted (it caps the 1 MiB asked
+    /// for at kern.ipc.maxsockbuf), for the daemon's log.
+    pub fn recv_room(&self) -> io::Result<usize> {
+        let mut v: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: `v` and `len` are live locals of the sizes passed.
+        let r = unsafe { libc::getsockopt(self.sock.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVBUF, (&mut v as *mut libc::c_int).cast(), &mut len) };
+        if r < 0 { return Err(io::Error::last_os_error()); }
+        usize::try_from(v).map_err(|_| io::Error::other("negative SO_RCVBUF"))
+    }
+
     /// Block for the next event. Use `as_raw_fd` + `kqueue(EVFILT_READ)`
     /// to multiplex with other fds.
     pub fn recv(&self) -> io::Result<Event> {

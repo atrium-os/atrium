@@ -53,6 +53,30 @@ struct Assignment {
     vars: Vars,
 }
 
+/// What tells one disk from another under the same name: devfs gives
+/// every new cdev a new inode (and device number). `None`: no node (yet).
+pub type DiskId = (u64, u64);
+
+/// How the planner looks a disk's identity up: `/dev/<name>`'s inode and
+/// device number by default; tests put their own.
+pub struct Identify(pub Box<dyn Fn(&str) -> Option<DiskId> + Send>);
+
+impl std::fmt::Debug for Identify {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Identify")
+    }
+}
+
+impl Default for Identify {
+    fn default() -> Self {
+        Identify(Box::new(|name| {
+            use std::os::unix::fs::MetadataExt;
+            let m = std::fs::symlink_metadata(std::path::Path::new("/dev").join(name)).ok()?;
+            Some((m.ino(), m.rdev()))
+        }))
+    }
+}
+
 #[derive(Debug)]
 pub struct Planner {
     rules: Rules,
@@ -76,6 +100,10 @@ pub struct Planner {
     /// Disk names /dev and our view disagreed on at the last
     /// [`Planner::reconcile_disks`]: acted on if they still do at the next.
     suspect: std::collections::BTreeSet<String>,
+    /// Each disk or partition we hold, by the identity it had when we took
+    /// it (`None` if its node wasn't there yet).
+    idents: BTreeMap<String, Option<DiskId>>,
+    pub identify: Identify,
 }
 
 /// A USB interface's attach or nomatch: `(ugen, bus, addr, interface, ids
@@ -187,7 +215,7 @@ fn vars(pairs: &[(&str, Option<String>)]) -> Vars {
 
 impl Planner {
     pub fn new(rules: Rules) -> Self {
-        Self { rules, hid: Classifier::default(), owned: BTreeMap::new(), registry: Registry::default(), whole: Default::default(), parts: Default::default(), why: BTreeMap::new(), catalog: None, scanning: false, suspect: Default::default() }
+        Self { rules, hid: Classifier::default(), owned: BTreeMap::new(), registry: Registry::default(), whole: Default::default(), parts: Default::default(), why: BTreeMap::new(), catalog: None, scanning: false, suspect: Default::default(), idents: BTreeMap::new(), identify: Identify::default() }
     }
 
     /// Look devices nobody drives up in this devices.idx.
@@ -332,8 +360,17 @@ impl Planner {
         // an eject that was meant to last only until it was unplugged.
         let mut out = Vec::new();
         if !self.scanning && self.owned.contains_key(name) {
-            out.push(Op::Log(format!("{name} created again without its DESTROY: taken as a new disk")));
-            out.extend(self.release(name));
+            let now = (self.identify.0)(name);
+            match (self.idents.get(name).copied().flatten(), now) {
+                (Some(old), Some(new)) if old != new => {
+                    out.push(Op::Log(format!("{name} created again without its DESTROY, as another disk: the old one's server ends")));
+                    out.extend(self.release(name));
+                }
+                // The same disk (an event seen twice, or one reconcile_disks
+                // took up first), or no node to tell by yet:
+                // reconcile_disks looks again.
+                _ => return out,
+            }
         }
         if self.rules.match_whole_disk(name).is_some() {
             self.whole.insert(name.to_string());
@@ -372,6 +409,8 @@ impl Planner {
         let filled: Vec<String> = rule.nodes.iter().filter_map(|t| fill(t, pairs)).collect();
         let nodes = if rule.all_nodes { filled } else { filled.into_iter().take(1).collect() };
         let a = Assignment { rule: rule.name, owner, nodes, vars: vars(pairs) };
+        let id = (self.identify.0)(part);
+        self.idents.insert(part.to_string(), id);
         self.assign(part, a, String::new(), Vec::new())
     }
 
@@ -409,9 +448,20 @@ impl Planner {
             .filter(|n| self.rules.match_whole_disk(n).is_some() || self.rules.match_partition(n).is_some())
             .collect();
         let known: std::collections::BTreeSet<String> = self.whole.iter().chain(&self.parts).cloned().collect();
-        let missed: Vec<(String, &str)> = present.iter().filter(|n| !known.contains(**n)).map(|n| (n.to_string(), "CREATE"))
+        let mut missed: Vec<(String, &str)> = present.iter().filter(|n| !known.contains(**n)).map(|n| (n.to_string(), "CREATE"))
             .chain(known.iter().filter(|n| !present.contains(n.as_str())).map(|n| (n.clone(), "DESTROY")))
             .collect();
+        // Held and present, but another disk now (unplugged and plugged
+        // again with both events lost): its DESTROY, then its CREATE.
+        let held: Vec<String> = self.idents.keys().filter(|n| present.contains(n.as_str())).cloned().collect();
+        for n in held {
+            let now = (self.identify.0)(&n);
+            match (self.idents.get(&n).copied().flatten(), now) {
+                (None, Some(id)) => { self.idents.insert(n, Some(id)); }
+                (Some(old), Some(new)) if old != new => missed.push((n, "REPLACED")),
+                _ => {}
+            }
+        }
         let mut out = Vec::new();
         let mut settle = Vec::new();
         let mut now = std::collections::BTreeSet::new();
@@ -420,11 +470,17 @@ impl Planner {
                 now.insert(name);
                 continue;
             }
-            out.push(Op::Log(format!("{name}: devd's {kind} never came; /dev says so")));
-            for op in self.line(&format!("!system=GEOM subsystem=DEV type={kind} cdev={name}")) {
-                match op {
-                    Op::Settle { disk } => settle.push(disk),
-                    op => out.push(op),
+            let kinds: &[&str] = if kind == "REPLACED" { &["DESTROY", "CREATE"] } else { std::slice::from_ref(&kind) };
+            out.push(Op::Log(match kind {
+                "REPLACED" => format!("{name}: another disk under its name, and devd said nothing; /dev says so"),
+                _ => format!("{name}: devd's {kind} never came; /dev says so"),
+            }));
+            for k in kinds {
+                for op in self.line(&format!("!system=GEOM subsystem=DEV type={k} cdev={name}")) {
+                    match op {
+                        Op::Settle { disk } => settle.push(disk),
+                        op => out.push(op),
+                    }
                 }
             }
         }
@@ -520,6 +576,7 @@ impl Planner {
 
     /// `device` is gone (or is about to change owner).
     fn release(&mut self, device: &str) -> Vec<Op> {
+        self.idents.remove(device);
         match self.owned.remove(device) {
             Some(Assignment { owner: Owner::Driver(driver), vars, rule, .. }) => {
                 let inst = self.rules.rules.iter().find(|(r, _)| r.name == rule).map_or("hidraw", |(r, _)| crate::rules::instance_var(&r.class));
@@ -853,10 +910,40 @@ fuse_mount     = "/media/{part}"
         assert!(p.line(&ev("DESTROY", "da0p1")).is_empty());
         let ops = p.disks_present(["null", "md99", "md99p1", "ada0p2", "da1s2"]);
         assert_eq!(ops.len(), 1, "md99p1 is new, da1s2 already running: {ops:?}");
-        // devd's CREATE for a name we still hold: its DESTROY was lost, so
-        // the old server stops and a new one starts (loudly).
-        let ops = p.line(&ev("CREATE", "da1s2"));
-        assert!(matches!(ops.as_slice(), [Op::Log(_), Op::StopDriver { device: a, .. }, Op::StartDriver { device: b, .. }] if a == "da1s2" && b == "da1s2"), "{ops:?}");
+    }
+
+    /// Disk identities the tests set: name -> (inode, device number).
+    fn ids(p: &mut Planner) -> std::sync::Arc<std::sync::Mutex<BTreeMap<String, DiskId>>> {
+        let m = std::sync::Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+        let seen = m.clone();
+        p.identify = Identify(Box::new(move |n| seen.lock().unwrap().get(n).copied()));
+        m
+    }
+
+    /// A CREATE for a name we hold: the same disk is a duplicate; another
+    /// disk (its DESTROY lost) ends the old server and starts a new one.
+    #[test]
+    fn create_again_goes_by_identity() {
+        let mut r = Rules::default();
+        r.add_toml("t", DISK_RULES).unwrap();
+        let mut p = Planner::new(r.finish().unwrap());
+        let id = ids(&mut p);
+        let ev = |k: &str, n: &str| format!("!system=GEOM subsystem=DEV type={k} cdev={n}");
+        id.lock().unwrap().insert("da0s1".into(), (100, 7));
+        assert!(matches!(p.line(&ev("CREATE", "da0s1")).as_slice(), [Op::StartDriver { .. }]));
+        assert!(p.line(&ev("CREATE", "da0s1")).is_empty(), "the same disk twice: nothing");
+        id.lock().unwrap().insert("da0s1".into(), (205, 9));
+        let ops = p.line(&ev("CREATE", "da0s1"));
+        assert!(matches!(ops.as_slice(), [Op::Log(_), Op::StopDriver { device: a, .. }, Op::StartDriver { device: b, .. }] if a == "da0s1" && b == "da0s1"), "{ops:?}");
+        assert!(p.line(&ev("CREATE", "da0s1")).is_empty(), "and that one is held now");
+        // Taken while its node wasn't there yet: a later CREATE can't tell,
+        // so it does nothing; the reconcile records what it finds.
+        id.lock().unwrap().remove("da1s1");
+        assert!(matches!(p.line(&ev("CREATE", "da1s1")).as_slice(), [Op::StartDriver { .. }]));
+        id.lock().unwrap().insert("da1s1".into(), (300, 3));
+        assert!(p.line(&ev("CREATE", "da1s1")).is_empty());
+        assert!(p.reconcile_disks(["da0s1", "da1s1"]).is_empty());
+        assert!(p.reconcile_disks(["da0s1", "da1s1"]).is_empty(), "recorded, not replaced");
     }
 
     /// Events devd dropped: /dev disagreeing twice in a row is acted on.
@@ -865,6 +952,10 @@ fuse_mount     = "/media/{part}"
         let mut r = Rules::default();
         r.add_toml("t", DISK_RULES).unwrap();
         let mut p = Planner::new(r.finish().unwrap());
+        let id = ids(&mut p);
+        for (n, i) in [("da0s1", 1), ("da1s1", 2), ("da2s1", 3)] {
+            id.lock().unwrap().insert(n.into(), (i, i));
+        }
         let ev = |k: &str, n: &str| format!("!system=GEOM subsystem=DEV type={k} cdev={n}");
         assert!(matches!(p.line(&ev("CREATE", "da0s1")).as_slice(), [Op::StartDriver { .. }]));
         // In agreement: nothing.
@@ -882,6 +973,19 @@ fuse_mount     = "/media/{part}"
         assert!(p.reconcile_disks(["da1", "da1s1", "da2s1"]).is_empty());
         assert!(matches!(p.line(&ev("CREATE", "da2s1")).as_slice(), [Op::StartDriver { .. }]));
         assert!(p.reconcile_disks(["da1", "da1s1", "da2s1"]).is_empty(), "the event came: no second start");
+        // devd more than two ticks late: the reconcile took da3s1 up, and
+        // its CREATE when it comes is the same disk, not a restart.
+        id.lock().unwrap().insert("da3s1".into(), (4, 4));
+        assert!(p.reconcile_disks(["da1s1", "da2s1", "da3s1"]).is_empty());
+        assert!(p.reconcile_disks(["da1s1", "da2s1", "da3s1"]).iter().any(|o| matches!(o, Op::StartDriver { device, .. } if device == "da3s1")));
+        assert!(p.line(&ev("CREATE", "da3s1")).is_empty(), "a late CREATE of the same disk");
+        // Unplugged and plugged again within a tick, both events lost:
+        // the same name, another disk. Seen twice, the old server ends.
+        id.lock().unwrap().insert("da2s1".into(), (99, 99));
+        assert!(p.reconcile_disks(["da1s1", "da2s1", "da3s1"]).is_empty(), "once is not enough");
+        let ops = p.reconcile_disks(["da1s1", "da2s1", "da3s1"]);
+        assert!(matches!(ops.as_slice(), [Op::Log(m), Op::StopDriver { device: a, .. }, Op::StartDriver { device: b, .. }] if m.contains("another disk") && a == "da2s1" && b == "da2s1"), "{ops:?}");
+        assert!(p.reconcile_disks(["da1s1", "da2s1", "da3s1"]).is_empty(), "settled");
     }
 
     /// A stick with FAT straight on the disk (no partition table): served
