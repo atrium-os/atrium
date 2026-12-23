@@ -1074,6 +1074,21 @@ pub const SYSTEM_PATH: &str = "/etc/atrium/policy.toml";
 /// Where installed apps live, one directory per app id.
 pub const APPS_DIR: &str = "/var/lib/atrium/apps";
 
+/// The most of an installed manifest [`installed_by_system`] reads: a
+/// larger one is no app's, and is not granted.
+pub const MAX_INSTALLED_MANIFEST: u64 = 1 << 20;
+
+/// The file, if it is at most `max` bytes.
+fn read_capped(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    fs::File::open(path)?.take(max + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max {
+        return Err(std::io::Error::other("larger than the cap"));
+    }
+    Ok(buf)
+}
+
 /// Whether the root-owned system policy at `policy` grants `app_id` with
 /// the hash of the manifest installed under `apps`: the proof that the
 /// installer, not a person, put this app there. Any read error is no.
@@ -1081,7 +1096,7 @@ pub fn installed_by_system(policy: &Path, apps: &Path, app_id: &str) -> bool {
     if app_id.is_empty() || app_id.contains(['/', '\0']) || app_id.starts_with('.') {
         return false;
     }
-    let Ok(text) = fs::read(apps.join(app_id).join("atrium.toml")) else { return false };
+    let Ok(text) = read_capped(&apps.join(app_id).join("atrium.toml"), MAX_INSTALLED_MANIFEST) else { return false };
     let Ok(system) = Policy::load_system_required(policy) else { return false };
     system.grants.get(app_id).is_some_and(|g| g.manifest_hash == hash_manifest(&text))
 }
@@ -1243,6 +1258,16 @@ mod listen_grant_tests {
 
 #[cfg(test)]
 mod tests {
+    /// An installed manifest is read up to the cap and no further.
+    #[test]
+    fn an_installed_manifest_is_read_only_up_to_the_cap() {
+        let f = std::env::temp_dir().join(format!("capped-manifest-{}", std::process::id()));
+        std::fs::write(&f, vec![b'#'; 64]).unwrap();
+        assert_eq!(super::read_capped(&f, 64).unwrap().len(), 64);
+        assert!(super::read_capped(&f, 63).is_err());
+        let _ = std::fs::remove_file(&f);
+    }
+
     #[test]
     fn background_grants_are_per_persona_and_per_manifest() {
         let mut p = Policy::default();
