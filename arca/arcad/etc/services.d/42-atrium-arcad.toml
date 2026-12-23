@@ -11,7 +11,9 @@
 #   - runs as _arca (65020), non-root; refuses to start if it can't disable
 #     core dumps and tracing for itself.
 #   - sees: libs, its binary, its own socket dir (rw), its store dir (rw),
-#     and the launch registry (ro, one file). Nothing else of the host.
+#     the launch registry (ro, one file), and read-only the system policy
+#     and the installed manifests (to tell the system-granted Passwords app,
+#     passwords.md §10). Nothing else of the host.
 #
 # REQUIRES (commission once per host; scripts/arca-commission.sh does all):
 #   1. The _arca system user: `pw useradd _arca -u 65020 -d /nonexistent
@@ -74,6 +76,14 @@ kind   = "ro_nullfs"
 source = "/var/run/atrium/courier-registry"       # ro: each courier uid's (user, persona, endpoint)
 dest   = "var/run/atrium/courier-registry"
 kind   = "ro_nullfs"
+[[mounts]]
+source = "/etc/atrium"                            # ro: the system policy (policy.toml): is Passwords system-granted
+dest   = "etc/atrium"
+kind   = "ro_nullfs"
+[[mounts]]
+source = "/var/lib/atrium/apps"                   # ro: installed manifests, hashed against that grant
+dest   = "var/lib/atrium/apps"
+kind   = "ro_nullfs"
 
 [exec]
 path = "/usr/local/bin/atrium-arcad"
@@ -84,6 +94,9 @@ gid  = 65020
 # ARCA_WEB_BROKER = "<app id> <publisher hex>" names the Navigator's broker,
 # the one app that issues web tickets (arca.md §8.2); without it no web
 # courier gets a cookie. Set once the Navigator ships signed.
+# ARCA_PASSWORDS = "org.atrium.passwords <publisher hex>" names the Passwords
+# app (passwords.md §10); it gets the PW_* ops only while the system policy
+# grants its installed manifest. Set once Passwords ships signed.
 # ARCA_SERVICES names the system services the machine store serves
 # (arca.md §6.4): vinculumd (_vinculum, 65024) for Bluetooth bonds, usable
 # at the login screen; sigillumd (_sigillum, 65028) for the passkey ops

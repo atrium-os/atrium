@@ -20,6 +20,8 @@
 # tessera_fs loaded (/dev/tesserakeys; scripts/tessera-sealed-vm.sh deploy
 # puts the module and tools in /root/sealed). It must be loaded before arcad
 # starts, and the guest's jaild must be current (allow.tessera_keys).
+# §10 Passwords' label over the real socket: the registry, ARCA_PASSWORDS
+# and the system grant, read through arcad's jail (passwords.md §10).
 # VK_ONLY=1 skips §4–§8.
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -31,6 +33,9 @@ set --
 # Homebrew's LLVM first; they are kept.)
 export CC_aarch64_unknown_freebsd="${CC_aarch64_unknown_freebsd:-clang}" AR_aarch64_unknown_freebsd="${AR_aarch64_unknown_freebsd:-llvm-ar}"
 export CFLAGS_aarch64_unknown_freebsd="--target=aarch64-unknown-freebsd --sysroot=$VMDIR/sysroot"
+# The same for an amd64 guest (ARCH=amd64).
+export CC_x86_64_unknown_freebsd="${CC_x86_64_unknown_freebsd:-clang}" AR_x86_64_unknown_freebsd="${AR_x86_64_unknown_freebsd:-llvm-ar}"
+export CFLAGS_x86_64_unknown_freebsd="${CFLAGS_x86_64_unknown_freebsd:---target=x86_64-unknown-freebsd --sysroot=${SYSROOT:-$VMDIR/sysroot}}"
 KEY="$HOME/.ssh/fresco_bsd_ed25519"
 SSHOPT="-i $KEY -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
 g() { ssh $SSHOPT -o ConnectTimeout=30 -p 2222 root@localhost "$@"; }
@@ -74,9 +79,13 @@ fi
 # The jailed couriers' TLS server runs here, on the machine running the VM.
 (cd "$ROOT/arca/arca-courier" && cargo build -q --example courier-test-server)
 
+# §10: the portcullis command, for Passwords' system grant.
+(cd "$ROOT/portcullis" && RUSTFLAGS="$CROSS_RUSTFLAGS" cargo build -q --release --target "$TARGET" -p portcullis-cli --bin portcullis)
+PCLI="$ROOT/portcullis/target/$TARGET/release/portcullis"
+
 echo "=== deploy"
 g "mkdir -p /root/arca-test && rm -f /root/arca-test/*"
-for b in $BINS "$REL/arcad" "$REL/arca-probe" "$UREL/arca-ui" "$CREL/arca-courier" "$CREL/examples/courier-vm-probe" "$DREL/arca-courierd" "$DREL/examples/courierd-vm-probe" "$NREL/examples/cookies-vm-probe" ${NAVBINS:-}; do
+for b in $BINS "$PCLI" "$REL/arcad" "$REL/arca-probe" "$UREL/arca-ui" "$CREL/arca-courier" "$CREL/examples/courier-vm-probe" "$DREL/arca-courierd" "$DREL/examples/courierd-vm-probe" "$NREL/examples/cookies-vm-probe" ${NAVBINS:-}; do
     put "$b" /root/arca-test/
     h=$(sha256sum "$b" | cut -d' ' -f1)
     gh=$(g "sha256 -q /root/arca-test/$(basename "$b")")
@@ -128,7 +137,9 @@ BROKER_PUB=$(printf 'b%.0s' $(seq 64))
 # And a test system service for the machine store (§3, uid 50804).
 # §9: atrium-volumes' own uid (_volumes-vk, 65053), a volume service;
 # dispensatord keeps its own (65043, scripts/tessera-sticks-vm.sh).
-sed -e "s|^env  = \[|env  = [{ key = \"ARCA_WEB_BROKER\", value = \"org.atrium.navigator $BROKER_PUB\" }, |" -e "s|vinculumd=65024|vinculumd=50804|" \
+# §10: a test publisher for Passwords, as its signed bundle's will be.
+PW_PUB=$(printf 'c%.0s' $(seq 64))
+sed -e "s|^env  = \[|env  = [{ key = \"ARCA_WEB_BROKER\", value = \"org.atrium.navigator $BROKER_PUB\" }, { key = \"ARCA_PASSWORDS\", value = \"org.atrium.passwords $PW_PUB\" }, |" -e "s|vinculumd=65024|vinculumd=50804|" \
     "$ROOT/arca/arcad/etc/services.d/42-atrium-arcad.toml" > "$tmpd/42-atrium-arcad.toml"
 put "$tmpd/42-atrium-arcad.toml" /etc/atrium/services.d/42-atrium-arcad.toml
 # However the run ends, forget the test bond key (it sits under the
@@ -140,6 +151,7 @@ cleanup() {
     [ -n "$SPID" ] && kill "$SPID" 2>/dev/null
     [ -n "$BID" ] && as arcabt "delete $BID" >/dev/null 2>&1
     put "$ROOT/arca/arcad/etc/services.d/42-atrium-arcad.toml" /etc/atrium/services.d/42-atrium-arcad.toml
+    type pwdone >/dev/null 2>&1 && pwdone
 }
 trap cleanup EXIT
 # Only Arca's manifest: the smoke manifests would churn the bootstrap log.
@@ -507,6 +519,43 @@ fi
 check "a service forgets its bond key" "status=0 body=" "$(as arcabt "delete $BID")"
 check "and it is gone" gone "$(as arcabt "release $BID" | grep -q '^status=0' && echo present || echo gone)"
 BID=""
+
+echo "=== 10. Passwords over the socket (passwords.md §10)"
+# arcad labels a connection Passwords only for the registry's
+# org.atrium.passwords under ARCA_PASSWORDS's publisher whose installed
+# manifest the system policy grants: arcad reads both through its jail.
+g "pw usershow arcapw >/dev/null 2>&1 || pw useradd arcapw -u 50805 -d /nonexistent -s /usr/sbin/nologin"
+g "pw usershow arcapw2 >/dev/null 2>&1 || pw useradd arcapw2 -u 50806 -d /nonexistent -s /usr/sbin/nologin"
+g "grep -q '^50805 ' /var/run/atrium/app-registry || printf '50805 alice org.atrium.passwords $PW_PUB\n50806 alice org.atrium.passwords $PUB\n' >> /var/run/atrium/app-registry"
+A=/var/lib/atrium/apps/org.atrium.passwords
+put "$ROOT/arca/arca-passwords/atrium.toml" /tmp/passwords-atrium.toml
+g "test -e $A || { mkdir -p $A && install -m 644 /tmp/passwords-atrium.toml $A/atrium.toml && touch $A/.arca-vm-test; }"
+g "cp -p /etc/atrium/policy.toml /tmp/policy.toml.arca-vm-test 2>/dev/null || rm -f /tmp/policy.toml.arca-vm-test"
+pwdone() {
+    g "if [ -e /tmp/policy.toml.arca-vm-test ]; then cp -p /tmp/policy.toml.arca-vm-test /etc/atrium/policy.toml; else rm -f /etc/atrium/policy.toml; fi; test -e $A/.arca-vm-test && rm -rf $A; true"
+}
+r=$(g "/root/arca-test/portcullis policy grant --system org.atrium.passwords" 2>&1)
+case "$r" in granted*) check "Passwords granted by the system" ok ok ;; *) check "Passwords granted by the system" ok "$r" ;; esac
+check "arcad's jail sees the system policy" yes "$(g "test -f $J/etc/atrium/policy.toml && echo yes || echo no")"
+check "and the installed manifest" yes "$(g "test -f $J$A/atrium.toml && echo yes || echo no")"
+g "su -m _ostiarius -c '$P $S unlock alice correct-horse'" >/dev/null
+r=$(as arcapw 'pw-new https://mail.example.com ana pw-s3cret-42')
+PWID=$(echo "$r" | sed -n 's/^status=0 body=//p')
+check "Passwords saves a sign-in" 32 "${#PWID}"
+ANA=$(printf 'ana' | od -An -tx1 | tr -d ' \n')
+case "$(as arcapw pw-list)" in "status=0 body="*"$ANA"*) check "and lists it" ok ok ;; *) check "and lists it" ok "$(as arcapw pw-list)" ;; esac
+r=$(as arcapw "pw-reveal $PWID")
+check "Show waits for Sigillum's sheet (none here), and says no value" "status=3 body=" "$r"
+check "Delete waits for the sheet too" "status=3 body=" "$(as arcapw "pw-delete $PWID")"
+check "and the sign-in is still there" ok "$(as arcapw pw-list | grep -q "$ANA" && echo ok || echo gone)"
+check "Passwords gets no app op" "status=1 body=" "$(as arcapw list)"
+check "an app gets no Passwords op" "status=1 body=" "$(as arcaapp1 pw-list)"
+check "the name under another publisher: nothing" "status=1 body=" "$(as arcapw2 pw-list)"
+g "/root/arca-test/portcullis policy revoke --system org.atrium.passwords" >/dev/null 2>&1
+check "without the system grant: nothing" "status=1 body=" "$(as arcapw pw-list)"
+check "the value is in no log" 0 "$(g 'grep -c pw-s3cret-42 /var/db/arca/audit.log' || true)"
+check "nor in clear on disk" 0 "$(g 'grep -rl pw-s3cret-42 /var/db/arca | wc -l' | tr -d ' ')"
+pwdone
 
 echo "=== $pass passed, $fail failed"
 [ "$fail" = 0 ]

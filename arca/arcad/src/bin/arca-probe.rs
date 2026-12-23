@@ -28,6 +28,10 @@
 //! arca-probe SOCK vk-sweep USER PERSONA KEYID UUIDHEX      # every op: the longest reply
 //! arca-probe SOCK vk-find USER KEYID UUIDHEX               # as a volume service: whose stick
 //! arca-probe SOCK web-ticket HOST[:PORT] PARTITION METHOD PATH REASON INITIATOR  # as the web broker
+//! arca-probe SOCK pw-new SITE ACCOUNT VALUE   # as Passwords: a new sign-in; prints its id
+//! arca-probe SOCK pw-list                      # as Passwords: the first page of sign-ins
+//! arca-probe SOCK pw-reveal ID                 # as Passwords: Show (waits for the sheet)
+//! arca-probe SOCK pw-delete ID                 # as Passwords: Delete (waits for the sheet)
 //! arca-probe SOCK web-set-cookie TICKET METHOD PATH NAME VALUE ATTRS  # as a web courier: redeem, then Set-Cookie
 //! ```
 //!
@@ -40,7 +44,7 @@ use std::process::ExitCode;
 
 use arca_store::codec::Writer;
 use arcad::client::VestibulumLink;
-use arcad::proto::{self, broker_op, op, sb_op, share_op, sigillum_op, volume_op};
+use arcad::proto::{self, broker_op, op, pw_op, sb_op, share_op, sigillum_op, volume_op};
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -131,6 +135,17 @@ fn main() -> ExitCode {
             }
             return ExitCode::SUCCESS;
         }
+        "pw-new" => {
+            w.u8(1);
+            w.str(arg(3));
+            w.str(arg(4));
+            w.u8(1);
+            w.bytes(arg(5).as_bytes());
+            call(sock, pw_op::PW_SET, &w.buf)
+        }
+        "pw-list" => call(sock, pw_op::PW_LIST, &[]),
+        "pw-reveal" => call(sock, pw_op::PW_REVEAL, &unhex(arg(3))),
+        "pw-delete" => call(sock, pw_op::PW_DELETE, &unhex(arg(3))),
         "lock" => {
             w.str(arg(3));
             call(sock, op::V_LOCK, &w.buf)
