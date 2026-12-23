@@ -2,7 +2,7 @@
 # Build Columen's images for x86-64: the first program, the kernel,
 # then the UEFI loader with both inside it. Prints the loader's path.
 #
-# Usage: sh scripts/columen-image.sh [--test | --test-no-iommu | --smoke | --smoke-window | --smoke-undefined | --smoke-overflow | --smoke-early | --smoke-held | --smoke-deaf | --smoke-stop | --smoke-left | --smoke-stuck | --smoke-open]
+# Usage: sh scripts/columen-image.sh [--test | --test-pins | --test-no-iommu | --smoke | --smoke-window | --smoke-undefined | --smoke-overflow | --smoke-early | --smoke-held | --smoke-deaf | --smoke-stop | --smoke-left | --smoke-stuck | --smoke-open]
 #   --test   a build that after the boot makes exceptions on purpose,
 #            says how each went and ends the run through an
 #            emulator's exit port. For a machine with every feature
@@ -71,12 +71,21 @@ for arg in "$@"; do
             FEATURES="--features test"
             NAME="test"
             ;;
+        --test-pins)
+            # The test image in a loader that unmasks the pins of PCI
+            # devices at an emulator's I/O interrupt controller: for
+            # the test of a pin interrupt under a hypervisor. Not for
+            # a real machine.
+            FEATURES="--features test"
+            LOADER_FEATURES="--features pins"
+            NAME="test-pins"
+            ;;
         --test-no-iommu)
             # The test image for an emulator that has no IOMMU.
             FEATURES="--features no-iommu"
             NAME="test-no-iommu"
             ;;
-        *) echo "usage: sh scripts/columen-image.sh [--test | --test-no-iommu | --smoke | --smoke-window | --smoke-undefined | --smoke-overflow | --smoke-early | --smoke-held | --smoke-deaf | --smoke-stop | --smoke-left | --smoke-stuck | --smoke-open]" >&2; exit 2 ;;
+        *) echo "usage: sh scripts/columen-image.sh [--test | --test-pins | --test-no-iommu | --smoke | --smoke-window | --smoke-undefined | --smoke-overflow | --smoke-early | --smoke-held | --smoke-deaf | --smoke-stop | --smoke-left | --smoke-stuck | --smoke-open]" >&2; exit 2 ;;
     esac
 done
 

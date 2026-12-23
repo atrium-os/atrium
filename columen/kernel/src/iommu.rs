@@ -80,9 +80,12 @@ pub struct Started {
     pub functions: u32,
     /// How many groups they are in.
     pub groups: usize,
-    /// One more than the highest number a group has: a group's
-    /// number is the place of its first function among them all.
+    /// How many of the groups are given out: their numbers are the
+    /// ones below this, each a group's.
     pub places: u16,
+    /// How many functions are in groups that are not given out: the
+    /// firmware asks for memory mapped as it is for one of theirs.
+    pub withheld: u32,
     /// Where the functions are kept for the machine that runs
     /// ([`iommu::Function::word`]), and how many words.
     pub kept: (u64, u32),
@@ -194,7 +197,7 @@ pub fn start<W: Words, R: Raw>(
     // 4.
     acpi::every_function_is_behind_an_iommu(&*io.1, spaces, iommus).map_err(Why::Coverage)?;
     // 5.
-    let (groups, places, kept) = keep(&mut io, spaces, iommus, at)?;
+    let (groups, places, withheld, kept) = keep(&mut io, spaces, iommus, at)?;
     match io.1.refused() {
         0 => Ok(Started {
             units,
@@ -205,6 +208,7 @@ pub fn start<W: Words, R: Raw>(
             functions,
             groups,
             places,
+            withheld,
             kept,
         }),
         writes => Err(Why::Writes(writes)),
@@ -215,8 +219,9 @@ pub fn start<W: Words, R: Raw>(
 /// that runs needs of them: for each function, and each number it
 /// also speaks under, the entry to write in the table of every unit
 /// of its segment. A unit a function is not behind never looks at
-/// that entry. Returns how many groups, one more than the highest
-/// number a group has, and where the words are and how many.
+/// that entry. Returns how many groups, how many of them are given
+/// out, how many functions are in the others, and where the words
+/// are and how many.
 ///
 /// A function of its own, so that the list of all functions is on
 /// the stack only while it is made.
@@ -226,9 +231,9 @@ fn keep<W: Words, R: Raw>(
     spaces: &ConfigSpaces,
     iommus: &Iommus,
     at: u64,
-) -> Result<(usize, u16, (u64, u32)), Why> {
+) -> Result<(usize, u16, u32, (u64, u32)), Why> {
     let found = pci::groups(io.1, spaces, iommus);
-    let places = u16::try_from(found.members().len()).map_err(|_| Why::Functions)?;
+    let places = found.given;
     let mut kept = 0u32;
     let mut put = |io: &mut Both<'_, W, R>, function: iommu::Function| {
         if kept >= MOST_KEPT {
@@ -242,6 +247,11 @@ fn keep<W: Words, R: Raw>(
         Ok(())
     };
     for member in found.members() {
+        // A group that is not given out has no entry but the one
+        // every function begins with, which blocks.
+        let Some(group) = member.given else {
+            continue;
+        };
         for (unit, described) in (0u8..).zip(iommus.units()) {
             if described.segment != member.segment {
                 continue;
@@ -249,7 +259,7 @@ fn keep<W: Words, R: Raw>(
             let function = iommu::Function {
                 unit,
                 id: member.number,
-                group: member.group,
+                group,
             };
             put(io, function)?;
             for alias in iommus.aliases() {
@@ -269,5 +279,5 @@ fn keep<W: Words, R: Raw>(
             }
         }
     }
-    Ok((found.groups(), places, (at, kept)))
+    Ok((found.groups(), places, found.withheld, (at, kept)))
 }

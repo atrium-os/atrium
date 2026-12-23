@@ -52,6 +52,9 @@ pub enum Refused {
     Memory,
     /// Its control register does not read as written: what it read.
     Control(u64),
+    /// Its exclusion range stays in use when it is switched off:
+    /// what the range's base read.
+    Exclusion(u64),
     /// It did not take commands in the time it has.
     CommandsFull,
     /// It did not answer a wait in the time it has.
@@ -136,7 +139,7 @@ pub fn off(io: &mut impl Io, registers: u64) -> Result<bool, Refused> {
 ///
 /// # Errors
 /// [`Refused::Memory`] before anything is written to a register;
-/// [`Refused::Register`]; [`Refused::Control`].
+/// [`Refused::Register`]; [`Refused::Exclusion`]; [`Refused::Control`].
 pub fn start(io: &mut impl Io, unit: &Unit) -> Result<(), Refused> {
     let (Some(table), Some(commands)) = (
         amdvi::device_table(unit.table),
@@ -158,8 +161,16 @@ pub fn start(io: &mut impl Io, unit: &Unit) -> Result<(), Refused> {
     write(io, registers, amdvi::register::COMMAND_BUFFER, commands)?;
     write(io, registers, amdvi::register::COMMAND_HEAD, 0)?;
     write(io, registers, amdvi::register::COMMAND_TAIL, 0)?;
-    // The exclusion range is never used: its enable is bit 0 here.
+    // The exclusion range is never used, whatever the firmware had
+    // there: a transfer to it would pass the unit as it is (review
+    // finding C-H5-23). Off, and read to be off, before the unit is
+    // on.
     write(io, registers, amdvi::register::EXCLUSION_BASE, 0)?;
+    write(io, registers, amdvi::register::EXCLUSION_LIMIT, 0)?;
+    let exclusion = read(io, registers, amdvi::register::EXCLUSION_BASE)?;
+    if exclusion & amdvi::EXCLUSION_USED != 0 {
+        return Err(Refused::Exclusion(exclusion));
+    }
     write(
         io,
         registers,
@@ -330,6 +341,8 @@ mod tests {
         /// Bits of the control register that read as set whatever
         /// is written.
         sticky: u64,
+        /// The same of the exclusion range's base.
+        excludes: u64,
         /// The unit reads no commands.
         deaf: bool,
         /// It reads them and answers nothing.
@@ -367,6 +380,8 @@ mod tests {
                 let word = *self.registers.get(&offset).unwrap_or(&0);
                 if offset == amdvi::register::CONTROL {
                     word | self.sticky
+                } else if offset == amdvi::register::EXCLUSION_BASE {
+                    word | self.excludes
                 } else if offset == amdvi::register::STATUS && self.winds_down.get() > 0 {
                     self.winds_down.set(self.winds_down.get() - 1);
                     word | amdvi::status::COMMANDS_RUN | amdvi::status::EVENTS_RUN
@@ -534,9 +549,45 @@ mod tests {
                 ('r', amdvi::register::COMMAND_HEAD, 0),
                 ('r', amdvi::register::COMMAND_TAIL, 0),
                 ('r', amdvi::register::EXCLUSION_BASE, 0),
+                ('r', amdvi::register::EXCLUSION_LIMIT, 0),
                 ('r', amdvi::register::CONTROL, 0x1001),
             ]
         );
+        // An exclusion range the firmware left in use, for every
+        // device: gone before the unit is on.
+        let mut io = Fake::default();
+        io.registers
+            .insert(amdvi::register::EXCLUSION_BASE, 0xc000_0003);
+        io.registers
+            .insert(amdvi::register::EXCLUSION_LIMIT, 0xcfff_f000);
+        assert_eq!(start(&mut io, &UNIT), Ok(()));
+        assert_eq!(io.registers[&amdvi::register::EXCLUSION_BASE], 0);
+        assert_eq!(io.registers[&amdvi::register::EXCLUSION_LIMIT], 0);
+        let at = |offset| {
+            io.wrote
+                .iter()
+                .position(|w| *w == ('r', offset, 0))
+                .unwrap()
+        };
+        let on = io
+            .wrote
+            .iter()
+            .position(|w| w.0 == 'r' && w.1 == amdvi::register::CONTROL)
+            .unwrap();
+        assert!(at(amdvi::register::EXCLUSION_BASE) < on);
+        // One that stays in use, either way, is no unit to switch
+        // on: the control register is not written.
+        for stays in [1, 2] {
+            let mut io = Fake {
+                excludes: stays,
+                ..Fake::default()
+            };
+            assert_eq!(start(&mut io, &UNIT), Err(Refused::Exclusion(stays)));
+            assert!(!io
+                .wrote
+                .iter()
+                .any(|w| w.0 == 'r' && w.1 == amdvi::register::CONTROL));
+        }
         // A control register that reads otherwise: with a bit more,
         // or without one that was written.
         let mut io = Fake {

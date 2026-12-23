@@ -824,6 +824,15 @@ written, Q-5 and Q-13 accepted for this step).** Sources: Linux's
 | Q-34 | QEMU's AMD IOMMU (9.2.4), for a device table entry whose interrupt control says "pass unmapped", hands on a message built from an empty record (vector 0) and not the device's own: the interrupt is lost where a real unit delivers it. Read in QEMU's `hw/i386/amd_iommu.c` for the fact, nothing taken. | Nothing in the kernel, which never writes "pass". A test that an interrupt is refused must not take "no interrupt arrived" under QEMU as its proof. | The boot test reads the emulator's trace for what the unit did with each message; a planted "pass" shows there and nowhere else (seen 2026-12-23). |
 | Q-33 | QEMU's AMD IOMMU does not translate the transfers of QEMU's own devices unless told to: while it offers pass-through (`pt`, on by default, to 9.2 at least) each device's address space is plain memory and the unit's tables are never walked; from QEMU 10.1 the switch is `dma-remap=on`. Commands, waits and the device table all work meanwhile, so a kernel that only writes entries and waits looks right. Read in QEMU's `hw/i386/amd_iommu.c` for the fact, nothing taken. | Nothing in the kernel: a real unit translates. The emulator is started with `-device amd-iommu,pt=off` (or `dma-remap=on`) wherever a device does transfers. | The boot test's `device-dma`: without the switch the device's copy does not arrive in the page its domain holds, and the test fails at its first transfer (seen 2026-12-23). |
 
+**Owed on a real machine (the box's own hardware, not an emulator on
+it):** what an emulator cannot show. So far: a device that copies to
+the interrupt addresses is judged under its own number (Q-35), which
+decides whether a pin interrupt can be forged once the interrupt
+controller's entry has a table; transfers to the ranges below 1 TiB
+that are the bus's own are refused (no emulator models them); an
+exclusion range the firmware left in use is gone after `start`
+(C-H5-23).
+
 **A gate for later:** no claim about bare metal beyond the machines a
 step was run on before the errata table of Q-13 exists.
 
@@ -1291,12 +1300,33 @@ the review.
   bus numbers and the capabilities isolation rests on. `Attach`
   reading the group's path again (H5-14) is the kernel's half of this
   and is not built.
-- Still open here (C-H5-9): a group with a unity range is not refused, and
-  the group's path is not read again at `Attach` (H5-14); the boot
-  information does not list the groups; device memory is not handed out, so
-  no test yet has a device do DMA through a domain (the test image puts the
-  first group, the host bridge's, behind a domain and takes it away, which
-  shows the entries written, the commands taken and the waits answered).
+- *Which groups are given out, and under which numbers (H5-14, C-H5-9,
+  C-H5-22).* The groups that may be given to a driver are numbered from
+  nought with none left out, in the order of their first functions:
+  every number below the count the core is told is a group's, and
+  `IssueDevice` refuses any other. (Until 2026-12-23 a group's number
+  was the place of its first function among all functions, so a number
+  that was no group's could be issued, and attaching it wrote nothing.)
+  A group is **not given out** if the firmware asks, for any function
+  of it, that memory be mapped as it is or left out of translation (an
+  IVMD block: for that function, for a range with it, for every
+  device, or for a number the function also speaks under; a block of a
+  kind that is not known counts for every device). Such a group has no
+  number, nothing of it is kept for the machine that runs, its entries
+  stay as every function's begin, blocked, and the root task is told
+  its functions have no group. The boot says how many functions that
+  is and how many groups are given; on a machine whose firmware asks
+  it for every device nothing can be driven, and that line is how it
+  is known.
+- *The exclusion range (C-H5-23).* A unit has a range of memory that
+  transfers reach untranslated, for the devices whose entry allows it
+  or, with one bit, for all. No entry the kernel makes allows it (the
+  entry test), and `start` writes the range's base and limit as nought
+  and reads the base back before the unit is switched on: a unit whose
+  range stays in use is refused (`Exclusion`). The boot test has the
+  firmware leave a range in use for every device and finds it gone.
+- Still open here (C-H5-9): the group's path is not read again at
+  `Attach` (H5-14).
 - *A group is issued again only when the IOMMU has answered.* The kernel
   keeps, beside each group's header, the number of the record that last told
   the IOMMU where the group stands. While the IOMMU has yet to answer that

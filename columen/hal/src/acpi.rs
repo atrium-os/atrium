@@ -628,6 +628,21 @@ pub struct Asked {
     pub length: u64,
 }
 
+impl Asked {
+    /// Whether the block is about the function of this number: every
+    /// block for all devices, one for that device, a range with it.
+    /// A kind that is none of the three names every function: what
+    /// is not understood is not given out.
+    #[must_use]
+    pub fn names(&self, number: u16) -> bool {
+        match self.kind {
+            0x21 => self.device == number,
+            0x22 => (self.device..=self.last).contains(&number),
+            _ => true,
+        }
+    }
+}
+
 /// What the IVRS says.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Iommus {
@@ -1024,6 +1039,33 @@ pub(crate) mod tests {
                 alias,
             };
             all.alias_count = 1;
+        }
+        all
+    }
+
+    /// The same, with blocks that ask for memory mapped as it is:
+    /// the kind of each (0x20 for every device, 0x21 for one, 0x22
+    /// for a range), the device and the last of a range.
+    pub(crate) fn iommus_with_asked(
+        segment: u16,
+        function: u16,
+        blocks: &[(u8, u16, u16)],
+    ) -> Iommus {
+        asking(iommus_with_unit(segment, function), blocks)
+    }
+
+    /// `all`, with such blocks.
+    pub(crate) fn asking(mut all: Iommus, blocks: &[(u8, u16, u16)]) -> Iommus {
+        for (place, (kind, device, last)) in all.asked.iter_mut().zip(blocks) {
+            *place = Asked {
+                kind: *kind,
+                flags: 0x0d,
+                device: *device,
+                last: *last,
+                start: 0x7000_0000,
+                length: 0x1000,
+            };
+            all.asked_count += 1;
         }
         all
     }

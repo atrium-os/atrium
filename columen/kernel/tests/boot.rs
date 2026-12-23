@@ -5506,9 +5506,18 @@ fn the_iommu_is_on_with_every_device_blocked_before_anything_is_handed_out() {
         // And the firmware left three events unread.
         model.registers.insert(IOMMU_UNIT + 0x2010, 0x20);
         model.registers.insert(IOMMU_UNIT + 0x2018, 0x50);
+        // And a range of memory every device may reach as it is.
+        model.registers.insert(IOMMU_UNIT + 0x20, 0xc000_0003);
+        model.registers.insert(IOMMU_UNIT + 0x28, 0xcfff_f000);
     }
     let (booted, log) = run(&mut m);
     let b = booted.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
+    // The range is gone (review finding C-H5-23).
+    {
+        let model = m.wires.model.borrow();
+        assert_eq!(model.registers.get(&(IOMMU_UNIT + 0x20)), Some(&0));
+        assert_eq!(model.registers.get(&(IOMMU_UNIT + 0x28)), Some(&0));
+    }
     assert!(
         log.contains("columen: 1 iommus on, every device blocked; 1 were on and went off first; answered at look 1"),
         "{log}"
@@ -5592,6 +5601,7 @@ fn the_iommu_is_on_with_every_device_blocked_before_anything_is_handed_out() {
             (0x2000, 0),
             (0x2008, 0),
             (0x20, 0),
+            (0x28, 0),
             (0x18, 0x1001),
             (0x2008, 16),
         ]
@@ -5607,7 +5617,7 @@ fn the_iommu_is_on_with_every_device_blocked_before_anything_is_handed_out() {
     assert_eq!(waited.len(), 1001);
     assert_eq!(waited.last(), Some(&0));
     assert!(waited[..1000].iter().all(|status| *status == 0x10));
-    assert_eq!(unit_writes[6].3, unit_writes[1].3);
+    assert_eq!(unit_writes[7].3, unit_writes[1].3);
     assert_eq!(m.memory.load(unit.commands), wait[0]);
     assert_eq!(m.memory.load(unit.commands + 8), 1);
     // Every entry blocks; the answer word is nought again for the
@@ -5858,6 +5868,84 @@ fn alias_all(alias: u16) -> Vec<u8> {
     b
 }
 
+/// A function the firmware wants memory mapped for as it is, is
+/// never given to a driver: its group has no number, nothing of it
+/// is kept for the machine that runs, the root task is told it has
+/// no group, and the boot says so. The other groups are numbered
+/// with none left out. With such a wish for every device there is
+/// nothing to give, and the boot goes on and says that (design
+/// H5-14, review finding C-H5-9).
+#[test]
+fn a_function_the_firmware_wants_memory_mapped_for_is_never_given_out() {
+    let ivmd = |kind: u8, device: u16, last: u16| {
+        let mut block = vec![0u8; 32];
+        block[0] = kind;
+        block[1] = 0x0d;
+        block[2..4].copy_from_slice(&32u16.to_le_bytes());
+        block[4..6].copy_from_slice(&device.to_le_bytes());
+        block[6..8].copy_from_slice(&last.to_le_bytes());
+        block[16..24].copy_from_slice(&0x1400_0000u64.to_le_bytes());
+        block[24..32].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        block
+    };
+    let unit = || ivhd(IOMMU_UNIT, 2, (0, 0xffff));
+    let mut m = machine_with_iommus(&[unit(), ivmd(0x21, 0x08, 0)]);
+    let (booted, log) = run(&mut m);
+    let b = booted.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
+    assert!(
+        log.contains("columen: 1 functions are never given to a driver, the firmware wants memory mapped as it is for them; 2 groups are given"),
+        "{log}"
+    );
+    let started = b.facts.started.unwrap();
+    assert_eq!(
+        (
+            started.functions,
+            started.groups,
+            started.places,
+            started.withheld
+        ),
+        (3, 3, 2, 1)
+    );
+    let kept = kept_functions(&m, started.kept);
+    let of: Vec<_> = kept.iter().map(|f| (f.id, f.group)).collect();
+    assert_eq!(of, [(0x00, 0), (0x10, 1)]);
+    let told = &b.told.functions[..b.told.function_count];
+    let groups: Vec<_> = told.iter().map(|f| (f.number, f.group)).collect();
+    assert_eq!(
+        groups,
+        [(0x00, Some(0)), (0x08, None), (0x10, Some(1)), (0x02, None)]
+    );
+    // Its entry is the one every function begins with.
+    let table = started.units().next().unwrap().table;
+    for word in 0..4 {
+        assert_eq!(
+            m.memory.load(table + 0x08 * 32 + 8 * word),
+            columen_hal::amdvi::blocked()[word as usize]
+        );
+    }
+
+    // For a range, and for every device.
+    for (block, given, held) in [(ivmd(0x22, 0x08, 0x17), 1, 2), (ivmd(0x20, 0, 0), 0, 3)] {
+        let mut m = machine_with_iommus(&[unit(), block]);
+        let (booted, log) = run(&mut m);
+        let b = booted.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
+        let started = b.facts.started.unwrap();
+        assert_eq!((started.places, started.withheld), (given, held), "{log}");
+        assert!(
+            log.contains(&format!(
+                "columen: {held} functions are never given to a driver, the firmware wants memory mapped as it is for them; {given} groups are given"
+            )),
+            "{log}"
+        );
+        assert_eq!(kept_functions(&m, started.kept).len(), usize::from(given));
+        let told = &b.told.functions[..b.told.function_count];
+        assert_eq!(
+            told.iter().filter(|f| f.group.is_some()).count(),
+            usize::from(given)
+        );
+    }
+}
+
 /// What the boot kept of the functions, as it stands in memory.
 fn kept_functions(m: &Machine, kept: (u64, u32)) -> Vec<columen_hal::iommu::Function> {
     let (kept, count) = kept;
@@ -5897,8 +5985,9 @@ fn a_function_is_kept_under_every_number_it_speaks_under_for_every_unit() {
     let kept = kept_functions(&m, b.facts.started.unwrap().kept);
     let places = b.facts.started.unwrap().places;
     // Four functions that are no unit's own, each under two numbers,
-    // for two units.
-    assert_eq!((places, kept.len()), (4, 16), "{kept:?}");
+    // for two units; one group, since they speak under one number,
+    // and so one number to give out.
+    assert_eq!((places, kept.len()), (1, 16), "{kept:?}");
     for id in [0x00u16, 0x08, 0x10, 0x18] {
         for unit in [0u8, 1] {
             let own: Vec<_> = kept
@@ -5918,6 +6007,12 @@ fn a_function_is_kept_under_every_number_it_speaks_under_for_every_unit() {
             .collect();
         assert_eq!(under.len(), 4, "{kept:?}");
         assert!(under.iter().all(|f| f.group == kept[0].group));
+    }
+
+    // Every number below the count is a group's: none can be issued
+    // that would attach nothing (review finding C-H5-22).
+    for number in 0..places {
+        assert!(kept.iter().any(|f| f.group == number), "{number}");
     }
 
     // A unit of another segment stands before none of them.

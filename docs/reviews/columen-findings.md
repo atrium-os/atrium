@@ -3759,9 +3759,29 @@ Review of 2de36fe (no High). Asked for and built:
     - Sizing a register of a live device: accepted, bus mastering
       being off since before the firmware was left; nothing returns
       between decoding off and the command word set back.
-  - **C-H5-9 (Low, mine, open):** `Attach` does not yet refuse a
-    group with a unity range or read the group's path again (H5-14):
-    both need the groups kept after boot, which comes with C-H5-8.
+  - **C-H5-9 (Low, mine, half closed):** a group with a function the
+    firmware wants memory mapped for as it is, is never given out (hal
+    spec §5e, "Which groups are given out"): done in the hardware
+    layer's grouping, so that neither the core nor the model changed.
+    Open: `Attach` reads the group's path again (H5-14), with what the
+    review added to watch (each member's identity and its header's
+    multi-function bit, translation blocking on ports, functions that
+    were absent still absent, nothing new behind the path), the reads
+    of one `Attach` bounded and the bound said.
+  - **C-H5-22 (Low, by the review, closed):** a number that was no
+    group's first place could be issued and attached nothing. Groups
+    are now numbered with none left out; every grouping test checks
+    it, and the boot test that each number below the count has a
+    function kept under it. A test that issues such a number through
+    a call needs a test world with a group, which the kernel crate
+    does not have (C-H5-18).
+  - **C-H5-23 (Medium, by the review, closed in code, owed on a real
+    unit):** the exclusion range. `start` wrote the base as nought
+    already; now the limit too, and the base is read back, before the
+    unit is on. Planted: the unit keeps the range in use either way:
+    refused, the control register not written. The boot test's
+    firmware leaves one in use for all devices. An IVMD that asks for
+    exclusion keeps its group back like one that asks for unity.
   - **C-H5-10 (Medium by the review, closed):** a Device issued again
     while a record that changed where its group stands was unanswered
     could be attached at once, while the IOMMU might still go by the

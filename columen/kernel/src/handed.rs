@@ -204,7 +204,7 @@ pub fn find<C: pci::Config>(
         out.list(Function {
             segment: member.segment,
             number: member.number,
-            group: Some(member.group),
+            group: member.given,
         });
     }
     for unit in iommus.units() {
