@@ -993,7 +993,7 @@ in steps and answer `Preempted` after a number of them that the kernel chooses.
 | `IommuControl.MakeDomain` | `use` | `slot use` the untyped memory, `slot place` where the capability to the domain goes |
 | `IommuControl.IssueDevice` | `use` | `value` the number of the group, `slot place` where the capability to its device goes |
 | `IrqControl.IssueHandler` | `use` | `slot use` the untyped memory, `slot use` the device, `value` the first entry of the group's table, `value` how many entries (a power of two up to 32), `value` the core, `slot place` where the capability to the handler goes |
-| `SchedControl.Configure` | `use` | `slot use` the SchedContext, `value` 1 for time, 0 for none, `value` the core the time is on, which is the core its thread runs on; a core there is none of is a bad argument |
+| `SchedControl.Configure` | `use` | `slot use` the SchedContext, `value` the budget and `value` the period in counts of the time counter (a budget of nought takes the time away; a budget above its period, or a period above 2^62, is a bad argument; a budget of all ones, which the ABI names ENDLESS, with a period of nought is time without an end: the thread is never preempted and keeps its core until it waits, yields or is stopped, and the kernel counts such contexts for each core), `value` the core the time is on, which is the core its thread runs on; a core there is none of is a bad argument |
 
 ### 4.3 Faults are messages
 

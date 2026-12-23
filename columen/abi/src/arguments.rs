@@ -289,12 +289,14 @@ pub const LAYOUTS: &[Layout] = &[
         Use,
         &[Slot(Use), Slot(Use), Value, Value, Value, Slot(Place)],
     ),
-    // The SchedContext; whether it has time (1) or none (0); the
-    // core the time is on, which is the core its thread runs on.
+    // The SchedContext; the budget and the period, in counts of the
+    // time counter (a budget of nought for no time, of `ENDLESS` with
+    // a period of nought for time without an end); the core the time
+    // is on, which is the core its thread runs on.
     row(
         Method::SchedControlConfigure,
         Use,
-        &[Slot(Use), Value, Value],
+        &[Slot(Use), Value, Value, Value],
     ),
 ];
 

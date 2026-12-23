@@ -79,7 +79,7 @@ const CORE_BASE: u64 = MEMORY2_HEADER + HEADER_BYTES;
 const CORES: usize = 3;
 const VECTORS: u8 = 2;
 const CORE_WORDS: u64 =
-    3 * (24 + 6 * (columen_model::RECORD_ROOM as u64) + 2 * 2 * 2 + 2 * VECTORS as u64);
+    3 * (25 + 6 * (columen_model::RECORD_ROOM as u64) + 2 * 2 * 2 + 2 * VECTORS as u64);
 /// The kernel's half of a top table as the hardware layer would have
 /// made it at boot: 256 words after the cores' blocks, in no untyped
 /// object, each unlike any other word in the world.
@@ -4579,6 +4579,11 @@ impl World {
                 self.kernel.wants(core as u32).unwrap(),
                 j.wants(core),
                 "what the timer is to be set for: {ctx}"
+            );
+            assert_eq!(
+                self.kernel.endless_on(core as u32).unwrap(),
+                j.caps().endless_on(core as u8) as u64,
+                "how many have time without an end there: {ctx}"
             );
             assert_eq!(
                 self.kernel.armed(core as u32).unwrap(),

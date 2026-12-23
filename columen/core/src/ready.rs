@@ -265,8 +265,10 @@ impl<M: Mem> Kernel<M> {
         if self.cores.is_none_or(|c| core >= u32::from(c.cores)) {
             return Err(Error::BadArgument.into());
         }
+        let was = self.endless_of(s)?;
         s.set_sched_core(&mut self.mem, core)?;
-        self.configure_sched(control, sched, time)
+        self.sched_time(s, time)?;
+        Ok(self.endless_moved(s, was)?)
     }
 
     /// A core that runs nothing looks at its queue. The thread at the

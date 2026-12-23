@@ -698,6 +698,7 @@ fn on_x86_64_every_register_has_one_job_and_syscall_destroys_no_argument() {
     // The two timeouts that are no count: nought only asks, all ones
     // never comes. A register left at nought polls.
     assert_eq!((columen_abi::NO_WAIT, columen_abi::FOREVER), (0, u64::MAX));
+    assert_eq!(columen_abi::ENDLESS, u64::MAX);
     assert_eq!(TIMEOUT, Register::R10);
     let mut carries = vec![TRAP, CAPABILITY, INFO, SECOND, TIMEOUT];
     carries.extend(WORDS);

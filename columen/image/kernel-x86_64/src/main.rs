@@ -1485,7 +1485,7 @@ fn first_program(local: &mut Local, serial: &mut Serial<Io>) {
     };
     serial.text("columen: a thread runs on the core its time is on, from that core's queue;\n");
     serial.text(
-        "columen: nothing moves it to another core and no clock takes the core from it yet\n",
+        "columen: nothing moves it to another core; its budget's end takes the core from it\n",
     );
     let _ = writeln!(
         serial,
@@ -1799,6 +1799,20 @@ fn finish(local: &mut Local) -> ! {
     // now.
     #[cfg(feature = "test")]
     let answered = local.lock().ok().map(|shared| shared.answered);
+    // How many SchedContexts have time without an end on each core:
+    // each is a core that can be kept for good.
+    #[cfg(feature = "test")]
+    let endless = {
+        let cores = u32::try_from(local.facts.processors).unwrap_or(u32::MAX);
+        local.lock().ok().map(|shared| {
+            let mut counts = [0u8; 64];
+            for (core, count) in (0..cores).zip(counts.iter_mut()) {
+                let n = shared.booted.kernel.endless_on(core).unwrap_or(u64::MAX);
+                *count = u8::try_from(n).unwrap_or(u8::MAX);
+            }
+            counts
+        })
+    };
     #[cfg(feature = "test")]
     {
         use columen_hal::paging::{CALL_PAGES, PAGE, STACK_FILL};
@@ -1839,6 +1853,17 @@ fn finish(local: &mut Local) -> ! {
                 serial.text(" times");
             }
             serial.text("\n");
+        }
+        if let Some(endless) = endless {
+            serial.text("columen: TEST time without an end is in");
+            for (core, count) in (0u64..).zip(endless).filter(|(_, n)| *n != 0) {
+                serial.text(" ");
+                serial.decimal(u64::from(count));
+                serial.text(" on core ");
+                serial.decimal(core);
+                serial.text(";");
+            }
+            serial.text(" no more\n");
         }
     }
     serial.text("columen: the first program left the core\n");

@@ -1540,7 +1540,7 @@ mod test {
                 kernel.call(
                     control,
                     Method::SchedControlConfigure,
-                    &[at(sched), 1, core],
+                    &[at(sched), columen_abi::ENDLESS, 0, core],
                 ),
                 kernel.call(thread, Method::ThreadSetSpace, &[at(space)]),
                 kernel.call(thread, Method::ThreadSetRoot, &[at(root)]),
@@ -1643,7 +1643,11 @@ mod test {
             }
             words
         };
+        // The time such a thread has: without an end, until a test
+        // says a budget and a period.
+        let time = core::cell::Cell::new((columen_abi::ENDLESS, 0u64));
         let begin = |kernel: Kernel, core: u64, code: u64, words: &[AtomicU64; 16]| {
+            let (budget, period) = time.get();
             let stack = words
                 .get(8)
                 .map_or(0, |word| core::ptr::from_ref(word).expose_provenance());
@@ -1661,7 +1665,7 @@ mod test {
                 kernel.call(
                     control,
                     Method::SchedControlConfigure,
-                    &[at(sched), 1, core],
+                    &[at(sched), budget, period, core],
                 ),
                 kernel.call(thread, Method::ThreadSetSpace, &[at(space)]),
                 kernel.call(thread, Method::ThreadSetRoot, &[at(root)]),
@@ -1815,6 +1819,82 @@ mod test {
                 [u64::from(counted), last, 0],
             );
         }
+        // A thread with a budget that never calls the kernel (kernel
+        // spec §8.2), on this thread's core: a fiftieth of a second
+        // in every fifth. This thread yields, and has the core back
+        // when the budget has ended and not before: the timer took
+        // it. Out of time, the other does not run when this one
+        // yields again, nor while this one runs on past the end of
+        // the period; it runs again when this one yields after it.
+        let (budget, period) = (hz / 50, hz / 5);
+        time.set((budget, period));
+        // It counts in the first word its stack register points at.
+        let spun = |words: &[AtomicU64; 16]| words.get(8).map_or(0, |w| w.load(Ordering::Relaxed));
+        let words = block_of(0);
+        let none = spun(&words);
+        let begun = begin(kernel, here, begins_at(columen_test_count), &words);
+        let before = now();
+        let first = yields(kernel);
+        let away = now().wrapping_sub(before);
+        let ran = spun(&words);
+        let second = yields(kernel);
+        let still = spun(&words);
+        let until = before.wrapping_add(period.saturating_mul(2));
+        while now() < until {
+            core::hint::spin_loop();
+        }
+        let waited = spun(&words);
+        let third = yields(kernel);
+        let again = spun(&words);
+        let ended = end(kernel);
+        result(
+            kernel,
+            "budget-ends",
+            begun
+                && ended
+                && [first, second, third] == [0, 0, 0]
+                && ran != none
+                && away >= budget
+                && away < hz.saturating_mul(30)
+                && still == ran
+                && waited == ran
+                && again != ran,
+            [away, ran, again.wrapping_sub(ran)],
+        );
+        if let Some(core) = other {
+            // The same on the other core, where it is alone: it runs
+            // for its budget of every period and stands still for
+            // the rest, whoever looks on. Over three periods the
+            // longest it was seen to stand still is at least half of
+            // what a period leaves.
+            let words = block_of(0);
+            let none = spun(&words);
+            let begun = begin(kernel, core, begins_at(columen_test_count), &words);
+            let moved = words.get(8).is_some_and(|w| moves(w, none).0);
+            let start = now();
+            let (mut last, mut since, mut longest) = (spun(&words), start, 0u64);
+            loop {
+                let seen = spun(&words);
+                let at = now();
+                if seen != last {
+                    longest = longest.max(at.wrapping_sub(since));
+                    (last, since) = (seen, at);
+                }
+                if at.wrapping_sub(start) >= period.saturating_mul(3) {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            let ended = end(kernel);
+            let rest = period.saturating_sub(budget);
+            result(
+                kernel,
+                "other-core-budget",
+                begun && ended && moved && longest >= rest / 2,
+                [longest, rest, last.wrapping_sub(none)],
+            );
+        }
+        time.set((columen_abi::ENDLESS, 0));
         let gone = kernel.call(root, Method::CNodeDelete, &[u64::from(bell)]);
         result(kernel, "notification-deleted", ok(gone), [gone, 0, 0]);
 
