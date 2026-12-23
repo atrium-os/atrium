@@ -28,6 +28,8 @@ struct Config {
     token: [u8; 16],
     generation: u64,
     limit: usize,
+    /// The title's cooked assets, if it was started with any.
+    assets: Option<fresco_3d::Assets>,
 }
 fn configuration(path: PathBuf, token: &str, generation: &str, limit: &str) -> io::Result<Config> {
     if token.len() != 32 || !token.bytes().all(|c| c.is_ascii_hexdigit()) {
@@ -47,6 +49,7 @@ fn configuration(path: PathBuf, token: &str, generation: &str, limit: &str) -> i
         token,
         generation,
         limit,
+        assets: None,
     })
 }
 fn private(path: &Path) -> io::Result<File> {
@@ -338,6 +341,9 @@ fn serve(
     let mut replies = Capture::new(replies, evidence.replies.try_clone()?);
     let mut scene =
         Session::new_for_connection(config.limit, config.token, config.generation).map_err(err)?;
+    if let Some(assets) = config.assets.take() {
+        scene.set_assets(assets);
+    }
     let mut negotiated = false;
     let mut buf = [0; MAX_RECORD];
     // Bounded diagnostic captures. At most 64 completed output pairs.
@@ -653,6 +659,7 @@ fn main() -> io::Result<()> {
                     | "--token"
                     | "--generation"
                     | "--scene-limit"
+                    | "--assets"
                     | "--bundle"
                     | "--digest"
                     | "--storage-limit"
@@ -671,6 +678,14 @@ fn main() -> io::Result<()> {
             opt("--generation")?,
             opts.get("--scene-limit").copied().unwrap_or("65536"),
         )?;
+        let mut config = config;
+        if let Some(dir) = opts.get("--assets") {
+            let dir = File::open(dir)?;
+            if !dir.metadata()?.is_dir() {
+                return Err(err("assets is not a directory"));
+            }
+            config.assets = Some(fresco_3d::Assets::new(dir.into()));
+        }
         let config = if ["--bundle", "--digest", "--storage-limit"]
             .iter()
             .any(|key| opts.contains_key(key))
@@ -863,6 +878,7 @@ mod tests {
             token: [1; 16],
             generation: 1,
             limit: 65536,
+            assets: None,
         };
         let evidence = Evidence::open(dir.0.clone()).unwrap();
         let (mut app, mut worker) = UnixStream::pair().unwrap();
@@ -1028,6 +1044,7 @@ mod tests {
             token: [0x51; 16],
             generation: 1,
             limit: 1 << 20,
+            assets: None,
         };
         let evidence = Evidence::open(dir.0.clone()).unwrap();
         let (mut app, worker) = UnixStream::pair().unwrap();
@@ -1099,6 +1116,63 @@ mod tests {
     }
 
     #[test]
+    fn worker_wire_loads_a_geometry_by_hash_from_its_asset_directory() {
+        use fresco_3d::{
+            cook_geometry, GeometryAssetParams, PhysicalSurfaceParams, GEOMETRY_ASSET, SURFACE,
+        };
+        use std::time::Duration;
+
+        let store = TestDir::new();
+        let cooked = cook_geometry(
+            &[[2., 0., 0.], [3., 0., 0.], [2., 1., 0.], [3., 1., 0.]],
+            &[[0, 1, 2], [1, 3, 2]],
+            None,
+            None,
+        )
+        .unwrap();
+        let hash = aqueduct::cas::hash(&cooked);
+        let name: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+        fs::write(store.0.join(name), &cooked).unwrap();
+
+        let dir = TestDir::new();
+        let config = Config {
+            extensions: Extensions::default(),
+            path: dir.0.clone(),
+            token: [0x53; 16],
+            generation: 1,
+            limit: 65536,
+            assets: Some(fresco_3d::Assets::new(File::open(&store.0).unwrap().into())),
+        };
+        let evidence = Evidence::open(dir.0.clone()).unwrap();
+        let (mut app, worker) = UnixStream::pair().unwrap();
+        app.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let t = std::thread::spawn(move || {
+            serve_socket(worker, Duration::from_secs(20), config, evidence).unwrap();
+        });
+        let handle: [u8; 24] = wire_rpc(&mut app, HELLO, &[], false).try_into().unwrap();
+
+        // The seed scene's mesh node 1 is left unused; the surface names the asset.
+        wire_seed_scene(&mut app, [1.; 3]);
+        wire_set(&mut app, 7, GEOMETRY_ASSET, GeometryAssetParams { hash });
+        wire_set(&mut app, 2, SURFACE, PhysicalSurfaceParams { mesh: 7, reflectance: [0.5; 3] });
+        let ack = wire_commit(&mut app, &handle, 0, false);
+        assert_eq!(&ack[..8], &1u64.to_le_bytes());
+        // The record that asked for it is 37 bytes of parameters, not the mesh.
+        let graph = fs::read(dir.0.join("graph-1.aq")).unwrap();
+        assert!(graph.windows(32).any(|w| w == hash));
+        assert!(graph.len() < 600, "{}", graph.len());
+
+        // A hash the directory does not hold fails that commit only.
+        wire_set(&mut app, 8, GEOMETRY_ASSET, GeometryAssetParams { hash: [9; 32] });
+        assert_eq!(wire_commit(&mut app, &handle, 1, true), b"unavailable");
+        let ack = wire_commit(&mut app, &handle, 1, false);
+        assert_eq!(&ack[..8], &2u64.to_le_bytes());
+
+        wire_rpc(&mut app, QUIT, &[], false);
+        t.join().unwrap();
+    }
+
+    #[test]
     fn worker_wire_acknowledges_an_accept_before_its_frame() {
         use fresco_3d::{PhysicalEnvironmentParams, ACCEPT, ENVIRONMENT, FRAME};
         use std::time::Duration;
@@ -1110,6 +1184,7 @@ mod tests {
             token: [0x52; 16],
             generation: 1,
             limit: 65536,
+            assets: None,
         };
         let evidence = Evidence::open(dir.0.clone()).unwrap();
         let (mut app, worker) = UnixStream::pair().unwrap();
@@ -1235,6 +1310,7 @@ mod tests {
             token: owner_token,
             generation: 1,
             limit: 65536,
+            assets: None,
         };
         let evidence1 = Evidence::open(dir1.0.clone()).unwrap();
         let (mut app1, worker1) = UnixStream::pair().unwrap();
@@ -1323,6 +1399,7 @@ mod tests {
             token: owner_token,
             generation: 2,
             limit: 65536,
+            assets: None,
         };
         let evidence2 = Evidence::open(dir2.0.clone()).unwrap();
         let (mut app2, worker2) = UnixStream::pair().unwrap();
