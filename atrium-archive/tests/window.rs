@@ -16,6 +16,8 @@ fn opened() -> Run {
     let mut r = Run::new(ArchiveView::new((900.0, 600.0), Arc::new(AtomicBool::new(true))));
     r.msg(Msg::Opening { name: "photos.zip".into() });
     let l = Listing::new(Format::Zip, vec![e("trip/", Kind::Dir), e("trip/a.jpg", Kind::File), e("trip/b.jpg", Kind::File), e("notes.txt", Kind::File), e("../x", Kind::File)], None);
+    // The log's count (atrium-archive's "listed N entries (R refused)").
+    assert_eq!(l.refused(), 1);
     r.msg(Msg::Listed { name: "photos.zip".into(), got: Ok(l) });
     r
 }

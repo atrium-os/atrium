@@ -771,22 +771,22 @@ fn the_picker_is_scriniums_and_hands_back_one_regular_file() {
 }
 
 #[test]
-fn a_new_folder_comes_back_once_empty_and_only_when_asked() {
+fn a_new_folder_is_filled_through_the_picker_one_step_at_a_time() {
     use std::os::fd::AsFd;
-    use limen::picker::{Filter, ToChild, ToParent};
+    use limen::picker::{Fill, Filter, ToChild, ToParent};
     let w = World::new();
     let mut app = w.parent(APP);
     let mut picker = provider(w.connect(SCRINIUM_UID), "picker").unwrap();
-    let base = std::env::temp_dir().join(format!("limen-newfolder-d-{}", std::process::id()));
+    let base = std::env::temp_dir().join(format!("limen-fill-d-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
-    std::fs::create_dir_all(base.join("full")).unwrap();
-    std::fs::write(base.join("full/x"), b"x").unwrap();
     std::fs::create_dir_all(base.join("photos")).unwrap();
-    std::fs::create_dir_all(base.join("photos 2")).unwrap();
-    let dir = |n: &str| std::fs::File::open(base.join(n)).unwrap();
-    let made = ToParent::NewFolder { name: "photos".into() };
+    std::fs::write(base.join("someones.txt"), b"theirs").unwrap();
+    let rw = |n: &str| std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(base.join(n)).unwrap();
+    let filling = ToParent::Filling { name: "photos".into(), free: 1 << 30 };
+    let part = |id| ToChild::Fill { id, step: Fill::Part { at: Vec::new(), part: ".a.jpg.part-1".into(), exec: false } };
+    let folder = |id| ToChild::Fill { id, step: Fill::Folder { at: Vec::new(), name: "trip".into() } };
 
-    // Asked for a file: a folder can't come back, however it's labelled.
+    // Asked for a file: no filling, and no step can be asked.
     let e = app.request("picker", W_APP).unwrap();
     let _ = (next_c(&mut picker), next_c(&mut picker));
     app.send(e, ToChild::Open(Filter::file()).encode()).unwrap();
@@ -794,7 +794,8 @@ fn a_new_folder_comes_back_once_empty_and_only_when_asked() {
     picker.ready(e, W_PICKER).unwrap();
     app.place(e, RECT).unwrap();
     let _ = next_p(&mut app);
-    assert_eq!(refused(picker.emit_fd(e, made.encode(), dir("photos").as_fd())), refusal::MALFORMED);
+    assert_eq!(refused(picker.emit(e, filling.encode())), refusal::MALFORMED);
+    assert_eq!(refused(app.send(e, folder(1).encode())), refusal::MALFORMED);
 
     let e = app.request("picker", W_APP).unwrap();
     let _ = (next_c(&mut picker), next_c(&mut picker));
@@ -803,20 +804,46 @@ fn a_new_folder_comes_back_once_empty_and_only_when_asked() {
     picker.ready(e, W_PICKER).unwrap();
     app.place(e, RECT).unwrap();
     let _ = next_p(&mut app);
-    // Not without its descriptor, not a folder with things in it, not a file.
-    assert_eq!(refused(picker.emit(e, made.encode())), refusal::MALFORMED);
-    assert_eq!(refused(picker.emit_fd(e, made.encode(), dir("full").as_fd())), refusal::BAD_FD);
-    assert_eq!(refused(picker.emit_fd(e, made.encode(), dir("full/x").as_fd())), refusal::BAD_FD);
-    // A folder never passes with a file's message.
-    let file = ToParent::File { name: "photos".into(), size: 0, write: false };
-    assert_eq!(refused(picker.emit_fd(e, file.encode(), dir("photos").as_fd())), refusal::BAD_FD);
-    picker.emit_fd(e, made.encode(), dir("photos").as_fd()).unwrap();
-    assert_eq!(next_p(&mut app), ParentEvent::MessageFd { embed: e, bytes: made.encode() });
-    let got = std::fs::File::from(app.take_fd().expect("the new folder"));
-    assert!(got.metadata().unwrap().is_dir());
-    // Once.
-    let again = ToParent::NewFolder { name: "photos 2".into() };
-    assert_eq!(refused(picker.emit_fd(e, again.encode(), dir("photos 2").as_fd())), refusal::MALFORMED);
+    // Not before the picker says it fills; the folder itself never comes back.
+    assert_eq!(refused(app.send(e, folder(1).encode())), refusal::MALFORMED);
+    let old = ToParent::NewFolder { name: "photos".into() };
+    assert_eq!(refused(picker.emit_fd(e, old.encode(), std::fs::File::open(base.join("photos")).unwrap().as_fd())), refusal::MALFORMED);
+    assert_eq!(refused(picker.emit_fd(e, filling.encode(), rw(".x.part-0").as_fd())), refusal::MALFORMED);
+    picker.emit(e, filling.encode()).unwrap();
+    assert_eq!(next_p(&mut app), ParentEvent::Message { embed: e, bytes: filling.encode() });
+    assert_eq!(refused(picker.emit(e, filling.encode())), refusal::MALFORMED, "once");
+    // No answer before a step is asked.
+    assert_eq!(refused(picker.emit(e, ToParent::Filled { id: 1 }.encode())), refusal::MALFORMED);
+
+    // A folder: answered without a descriptor, for that step only.
+    app.send(e, folder(1).encode()).unwrap();
+    assert_eq!(next_c(&mut picker), ChildEvent::Message { embed: e, bytes: folder(1).encode() });
+    assert_eq!(refused(app.send(e, folder(2).encode())), refusal::MALFORMED, "one step at a time");
+    assert_eq!(refused(picker.emit(e, ToParent::Filled { id: 9 }.encode())), refusal::MALFORMED, "not another step's answer");
+    assert_eq!(refused(picker.emit_fd(e, ToParent::Filled { id: 1 }.encode(), rw(".y.part-0").as_fd())), refusal::MALFORMED);
+    picker.emit(e, ToParent::Filled { id: 1 }.encode()).unwrap();
+    assert!(matches!(next_p(&mut app), ParentEvent::Message { .. }));
+
+    // A part: its empty file comes with the answer, never someone's file.
+    app.send(e, part(2).encode()).unwrap();
+    let _ = next_c(&mut picker);
+    assert_eq!(refused(picker.emit(e, ToParent::Filled { id: 2 }.encode())), refusal::MALFORMED, "a part needs its file");
+    assert_eq!(refused(picker.emit_fd(e, ToParent::Filled { id: 2 }.encode(), rw("someones.txt").as_fd())), refusal::BAD_FD);
+    let ro = std::fs::File::open(base.join("someones.txt")).unwrap();
+    assert_eq!(refused(picker.emit_fd(e, ToParent::Filled { id: 2 }.encode(), ro.as_fd())), refusal::BAD_FD);
+    picker.emit_fd(e, ToParent::Filled { id: 2 }.encode(), rw(".a.jpg.part-1").as_fd()).unwrap();
+    assert!(matches!(next_p(&mut app), ParentEvent::MessageFd { .. }));
+    let got = std::fs::File::from(app.take_fd().expect("the part file"));
+    assert!(got.metadata().unwrap().is_file());
+
+    // A refusal answers a step too; then Finish, and no step after it.
+    app.send(e, folder(3).encode()).unwrap();
+    let _ = next_c(&mut picker);
+    picker.emit(e, ToParent::FillRefused { id: 3, why: "taken".into(), taken: true }.encode()).unwrap();
+    let _ = next_p(&mut app);
+    app.send(e, ToChild::Finish.encode()).unwrap();
+    assert_eq!(next_c(&mut picker), ChildEvent::Message { embed: e, bytes: ToChild::Finish.encode() });
+    assert_eq!(refused(app.send(e, folder(4).encode())), refusal::MALFORMED);
     let _ = std::fs::remove_dir_all(&base);
 }
 

@@ -1,7 +1,11 @@
-//! Taking entries out (archive.md §4 Extract, §5): every name checked
-//! again, every file and folder made with `openat`/`mkdirat` under one new
-//! folder, one level at a time with `O_NOFOLLOW`, each file written as a
-//! hidden part file and renamed in only when its size and CRC hold.
+//! Taking entries out (archive.md §4 Extract, §5, §16): every name checked
+//! again, every file and folder made under one new folder through a
+//! [`Maker`], one level at a time, each file written as a hidden part file
+//! and given its name only when its size and CRC hold. The picker's new
+//! folder is filled by the picker itself (the app may not write in the
+//! person's folders), so the window passes its own `Maker`; [`Local`]
+//! makes them with `openat`/`mkdirat` and `O_NOFOLLOW` in a folder the app
+//! holds.
 
 use std::collections::{HashMap, HashSet};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -16,6 +20,119 @@ use rustix::io::Errno;
 pub trait Source {
     /// Entry `index`'s bytes from `at`, and whether they are the last.
     fn read(&mut self, index: u32, at: u64) -> Result<(Vec<u8>, bool), String>;
+}
+
+/// Why a [`Maker`] step didn't happen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refused {
+    /// The name is already there: try the next number.
+    Taken,
+    Failed(String),
+}
+
+/// What makes the folders and files: `at` is a made folder's parts from
+/// the new folder (empty: the new folder itself), each name one part.
+pub trait Maker {
+    /// Make folder `name` in `at`.
+    fn folder(&mut self, at: &[String], name: &str) -> Result<(), Refused>;
+    /// Make the empty hidden part file `part` in `at`, open to write;
+    /// `exec`: a program.
+    fn part(&mut self, at: &[String], part: &str, exec: bool) -> Result<OwnedFd, Refused>;
+    /// Give the finished `part` the name `name`, never replacing anything,
+    /// and remove the part. On `Taken` the part stays, for the next name.
+    fn place(&mut self, at: &[String], part: &str, name: &str) -> Result<(), Refused>;
+    /// Remove the unfinished `part`.
+    fn discard(&mut self, at: &[String], part: &str);
+    /// Bytes free on the disk.
+    fn free(&self) -> u64;
+}
+
+/// A [`Maker`] in a folder this process holds (a stick's folder, a test's).
+pub struct Local {
+    root: OwnedFd,
+    /// The last folder opened, kept for the next file in it.
+    open: Option<(Vec<String>, OwnedFd)>,
+}
+
+impl Local {
+    pub fn new(root: OwnedFd) -> Local {
+        Local { root, open: None }
+    }
+
+    /// An open descriptor for made folder `made`, walked from the root one
+    /// level at a time, never through a link.
+    fn dir(&mut self, made: &[String]) -> Result<OwnedFd, Refused> {
+        if let Some((p, fd)) = &self.open {
+            if p == made {
+                return fd.try_clone().map_err(|e| Refused::Failed(e.to_string()));
+            }
+        }
+        let mut fd = self.root.try_clone().map_err(|e| Refused::Failed(e.to_string()))?;
+        for part in made {
+            fd = open_dir(fd.as_fd(), part).map_err(Refused::Failed)?;
+        }
+        self.open = Some((made.to_vec(), fd.try_clone().map_err(|e| Refused::Failed(e.to_string()))?));
+        Ok(fd)
+    }
+}
+
+impl Maker for Local {
+    fn folder(&mut self, at: &[String], name: &str) -> Result<(), Refused> {
+        let dir = self.dir(at)?;
+        match at::mkdirat(&dir, name, Mode::from_raw_mode(0o755)) {
+            Ok(()) => Ok(()),
+            Err(Errno::EXIST) => Err(Refused::Taken),
+            Err(e) => Err(Refused::Failed(words(e))),
+        }
+    }
+
+    fn part(&mut self, at: &[String], part: &str, exec: bool) -> Result<OwnedFd, Refused> {
+        let dir = self.dir(at)?;
+        // The final mode now: no fchmod later (review A3-L1).
+        let mode = if exec { 0o755 } else { 0o644 };
+        let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        match at::openat(&dir, part, flags, Mode::from_raw_mode(mode)) {
+            Ok(fd) => Ok(fd),
+            Err(Errno::EXIST) => Err(Refused::Taken),
+            Err(e) => Err(Refused::Failed(words(e))),
+        }
+    }
+
+    /// `linkat` (which never replaces), then the part goes. Where the disk
+    /// refuses hard links, an `O_EXCL` placeholder holds the name and the
+    /// part is renamed over it.
+    fn place(&mut self, at: &[String], part: &str, name: &str) -> Result<(), Refused> {
+        let dir = self.dir(at)?;
+        match at::linkat(&dir, part, &dir, name, at::AtFlags::empty()) {
+            Ok(()) => {
+                let _ = at::unlinkat(&dir, part, at::AtFlags::empty());
+                Ok(())
+            }
+            Err(Errno::EXIST) => Err(Refused::Taken),
+            Err(Errno::PERM | Errno::OPNOTSUPP | Errno::MLINK | Errno::NOSYS) => {
+                match at::openat(&dir, name, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::from_raw_mode(0o600)) {
+                    Ok(_) => {}
+                    Err(Errno::EXIST) => return Err(Refused::Taken),
+                    Err(x) => return Err(Refused::Failed(words(x))),
+                }
+                at::renameat(&dir, part, &dir, name).map_err(|x| {
+                    let _ = at::unlinkat(&dir, name, at::AtFlags::empty());
+                    Refused::Failed(words(x))
+                })
+            }
+            Err(x) => Err(Refused::Failed(words(x))),
+        }
+    }
+
+    fn discard(&mut self, at: &[String], part: &str) {
+        if let Ok(dir) = self.dir(at) {
+            let _ = at::unlinkat(&dir, part, at::AtFlags::empty());
+        }
+    }
+
+    fn free(&self) -> u64 {
+        at::fstatvfs(&self.root).map(|v| v.f_bavail.saturating_mul(v.f_frsize)).unwrap_or(u64::MAX)
+    }
 }
 
 /// Space left free on the disk after extracting, at least.
@@ -102,15 +219,28 @@ pub fn extract(dest: BorrowedFd<'_>, job: &Job<'_>, src: &mut dyn Source, cancel
     if job.into == Target::File {
         return into_file(dest, job, src, cancel, progress, base);
     }
-    let mut w = if lone || job.into == Target::Folder {
+    let mut local = if lone || job.into == Target::Folder {
         // A duplicate keeps whatever the descriptor may reach, and no more.
-        Writer::new(rustix::io::fcntl_dupfd_cloexec(dest, 0).map_err(words)?)
+        Local::new(rustix::io::fcntl_dupfd_cloexec(dest, 0).map_err(words)?)
     } else {
         let (fd, name) = new_folder(dest, &base)?;
         out.folder = name;
-        Writer::new(fd)
+        Local::new(fd)
     };
-    let free = at::fstatvfs(&w.root).map(|v| v.f_bavail.saturating_mul(v.f_frsize)).unwrap_or(u64::MAX);
+    let mut got = extract_into(&mut local, job, src, cancel, progress)?;
+    if got.folder.is_empty() {
+        got.folder = out.folder;
+    }
+    Ok(got)
+}
+
+/// Take the entries out into the new folder `maker` makes things in.
+pub fn extract_into(maker: &mut dyn Maker, job: &Job<'_>, src: &mut dyn Source, cancel: &AtomicBool, progress: &mut dyn FnMut(u64, u32)) -> Result<Outcome, String> {
+    let lone = matches!(job.format, Format::Gz | Format::Xz | Format::Zst | Format::Bz2);
+    let base = folder_name(job.archive_name);
+    let mut out = Outcome::default();
+    let free = maker.free();
+    let mut w = Writer::new(maker);
     let limit = out_budget(job.archive_len).min(free.saturating_sub(job.keep_free)).min(job.at_most.unwrap_or(u64::MAX));
     let mut done = 0u32;
     let indexes: Box<dyn Iterator<Item = u32>> = match job.pick {
@@ -249,22 +379,20 @@ fn numbered(name: &str, k: u32, file: bool) -> String {
 }
 
 /// The folders made so far, and the names used in each.
-struct Writer {
-    root: OwnedFd,
+struct Writer<'m> {
+    maker: &'m mut dyn Maker,
     /// Archive folder parts to the parts it was made as.
     dirs: HashMap<Vec<String>, Vec<String>>,
     /// Names taken in each made folder (by its made parts).
     taken: HashMap<Vec<String>, HashSet<String>>,
-    /// The last folder opened, kept for the next file in it.
-    open: Option<(Vec<String>, OwnedFd)>,
     serial: u64,
 }
 
-impl Writer {
-    fn new(root: OwnedFd) -> Writer {
+impl<'m> Writer<'m> {
+    fn new(maker: &'m mut dyn Maker) -> Writer<'m> {
         let mut dirs = HashMap::new();
         dirs.insert(Vec::new(), Vec::new());
-        Writer { root, dirs, taken: HashMap::new(), open: None, serial: 0 }
+        Writer { maker, dirs, taken: HashMap::new(), serial: 0 }
     }
 
     /// The made folder for archive folder `arch`, making it and its
@@ -276,13 +404,12 @@ impl Writer {
         }
         let Some((last, up)) = arch.split_last() else { return Ok(Vec::new()) };
         let parent = self.dir_for(up)?;
-        let pfd = self.dir_fd(&parent)?;
         for k in 1..=1000u32 {
             let name = numbered(last, k, false);
             if self.taken.get(&parent).is_some_and(|t| t.contains(&name)) {
                 continue;
             }
-            match at::mkdirat(&pfd, name.as_str(), Mode::from_raw_mode(0o755)) {
+            match self.maker.folder(&parent, &name) {
                 Ok(()) => {
                     self.taken.entry(parent.clone()).or_default().insert(name.clone());
                     let mut made = parent.clone();
@@ -290,56 +417,34 @@ impl Writer {
                     self.dirs.insert(arch.to_vec(), made.clone());
                     return Ok(made);
                 }
-                Err(Errno::EXIST) => {
+                Err(Refused::Taken) => {
                     self.taken.entry(parent.clone()).or_default().insert(name);
                 }
-                Err(e) => return Err(format!("the folder couldn't be made: {}", words(e))),
+                Err(Refused::Failed(e)) => return Err(format!("the folder couldn't be made: {e}")),
             }
         }
         Err("too many items with that name".into())
     }
 
-    /// An open descriptor for made folder `made`, walked from the root one
-    /// level at a time, never through a link.
-    fn dir_fd(&mut self, made: &[String]) -> Result<OwnedFd, String> {
-        if let Some((p, fd)) = &self.open {
-            if p == made {
-                return fd.try_clone().map_err(|e| e.to_string());
-            }
-        }
-        let mut fd = self.root.try_clone().map_err(|e| e.to_string())?;
-        for part in made {
-            fd = open_dir(fd.as_fd(), part)?;
-        }
-        self.open = Some((made.to_vec(), fd.try_clone().map_err(|e| e.to_string())?));
-        Ok(fd)
-    }
-
     /// Write one file (review AR-M1, A1-L1): its bytes go to a hidden
-    /// part file, which takes its name only once the size and CRC hold, by
-    /// `linkat` (which never replaces: a taken name tries the next
-    /// number) and then removing the part. A crash leaves only the hidden
-    /// part, never a file under the real name. Where the disk refuses hard
-    /// links, an `O_EXCL` placeholder holds the name and the part is
-    /// renamed over it.
+    /// part file, which takes its name only once the size and CRC hold
+    /// (never replacing: a taken name tries the next number). A crash
+    /// leaves only the hidden part, never a file under the real name.
     fn file(&mut self, parts: &[String], index: u32, e: &Entry, room: u64, src: &mut dyn Source, cancel: &AtomicBool) -> Result<(String, u64), Stop> {
         let Some((last, up)) = parts.split_last() else { return Err(Stop::Entry("it has no name".into())) };
         let parent = self.dir_for(up).map_err(Stop::Entry)?;
-        let dir = self.dir_fd(&parent).map_err(Stop::Entry)?;
-        let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        // The final mode now: no fchmod later (a picker folder's
-        // descriptor doesn't allow it, review A3-L1). The part is hidden
-        // until it is linked in.
-        let mode = if e.mode & 0o111 != 0 { 0o755 } else { 0o644 };
+        let exec = e.mode & 0o111 != 0;
+        let mut tries = 0;
         let (part_name, fd) = loop {
             self.serial += 1;
             let mut stem = last.clone();
             atrium_archive_decode::cut(&mut stem, MAX_PART - 30);
             let p = format!(".{stem}.part-{:016x}", self.serial ^ seed());
-            match at::openat(&dir, p.as_str(), flags, Mode::from_raw_mode(mode)) {
+            match self.maker.part(&parent, &p, exec) {
                 Ok(fd) => break (p, fd),
-                Err(Errno::EXIST) => continue,
-                Err(e) => return Err(Stop::Entry(format!("it couldn't be made: {}", words(e)))),
+                Err(Refused::Taken) if tries < 100 => tries += 1,
+                Err(Refused::Taken) => return Err(Stop::Entry("it couldn't be made: too many part files".into())),
+                Err(Refused::Failed(e)) => return Err(Stop::Entry(format!("it couldn't be made: {e}"))),
             }
         };
         let finish = write_entry(fd.as_fd(), index, e, room, src, cancel).and_then(|n| {
@@ -347,41 +452,28 @@ impl Writer {
                 let ts = Timespec { tv_sec: t, tv_nsec: 0 };
                 let _ = at::futimens(&fd, &Timestamps { last_access: ts, last_modification: ts });
             }
-            let name = self.name_it(&dir, &parent, last, &part_name)?;
+            drop(fd);
+            let name = self.name_it(&parent, last, &part_name)?;
             Ok((name, n))
         });
-        // Whether it was named or not, the part goes.
-        let _ = at::unlinkat(&dir, part_name.as_str(), at::AtFlags::empty());
+        if finish.is_err() {
+            self.maker.discard(&parent, &part_name);
+        }
         finish
     }
 
     /// Give the finished part `part` the first free name from `last`.
-    fn name_it(&mut self, dir: &OwnedFd, parent: &[String], last: &str, part: &str) -> Result<String, Stop> {
+    fn name_it(&mut self, parent: &[String], last: &str, part: &str) -> Result<String, Stop> {
         for k in 1..=1000u32 {
             let n = numbered(last, k, true);
             if self.taken.get(parent).is_some_and(|t| t.contains(&n)) {
                 continue;
             }
             self.taken.entry(parent.to_vec()).or_default().insert(n.clone());
-            match at::linkat(dir, part, dir, n.as_str(), at::AtFlags::empty()) {
+            match self.maker.place(parent, part, &n) {
                 Ok(()) => return Ok(n),
-                Err(Errno::EXIST) => continue,
-                Err(Errno::PERM | Errno::OPNOTSUPP | Errno::MLINK | Errno::NOSYS) => {
-                    // No hard links here: hold the name, then rename over it.
-                    match at::openat(dir, n.as_str(), OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::from_raw_mode(0o600)) {
-                        Ok(_) => {}
-                        Err(Errno::EXIST) => continue,
-                        Err(x) => return Err(Stop::Entry(format!("it couldn't be named: {}", words(x)))),
-                    }
-                    return match at::renameat(dir, part, dir, n.as_str()) {
-                        Ok(()) => Ok(n),
-                        Err(x) => {
-                            let _ = at::unlinkat(dir, n.as_str(), at::AtFlags::empty());
-                            Err(Stop::Entry(format!("it couldn't be named: {}", words(x))))
-                        }
-                    };
-                }
-                Err(x) => return Err(Stop::Entry(format!("it couldn't be named: {}", words(x)))),
+                Err(Refused::Taken) => continue,
+                Err(Refused::Failed(x)) => return Err(Stop::Entry(format!("it couldn't be named: {x}"))),
             }
         }
         Err(Stop::Entry("too many items with that name".into()))

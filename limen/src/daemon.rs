@@ -182,11 +182,18 @@ pub type PaneCheck = Box<dyn Fn(&str, &str) -> bool + Send + Sync>;
 
 type ConnId = u64;
 
+/// A picker asked for a new folder (`Kind::NewFolder`, picker.rs): the
+/// folder stays the picker's, and the parent asks for what goes in it one
+/// step at a time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NewFolder {
     No,
     Asked,
-    Given,
+    /// The picker said `Filling`. `pending`: the step asked and not yet
+    /// answered, and whether it is a `Part` (answered with a descriptor).
+    Filling { pending: Option<(u32, bool)> },
+    /// The parent said `Finish`.
+    Finished,
 }
 
 struct Embed {
@@ -1224,11 +1231,25 @@ fn send(shared: &Arc<Shared>, conn: ConnId, s: proto::Send, fd: Option<OwnedFd>)
         pick.opened = true;
     }
     if e.role.name == "picker" && fd.is_none() {
-        use crate::picker::{Kind, ToChild};
-        if let Some(ToChild::Open(filter)) = ToChild::decode(&s.bytes) {
-            if filter.kind == Kind::NewFolder && e.new_folder == NewFolder::No {
-                e.new_folder = NewFolder::Asked;
+        use crate::picker::{Fill, Kind, ToChild};
+        match ToChild::decode(&s.bytes) {
+            Some(ToChild::Open(filter)) => {
+                if filter.kind == Kind::NewFolder && e.new_folder == NewFolder::No {
+                    e.new_folder = NewFolder::Asked;
+                }
             }
+            // Filling: one step at a time, only while the picker fills.
+            Some(ToChild::Fill { id, step }) => match e.new_folder {
+                NewFolder::Filling { pending: None } => {
+                    e.new_folder = NewFolder::Filling { pending: Some((id, matches!(step, Fill::Part { .. }))) };
+                }
+                _ => return Err(Reply::Refused { reason: refusal::MALFORMED }),
+            },
+            Some(ToChild::Finish) => match e.new_folder {
+                NewFolder::Filling { pending: None } => e.new_folder = NewFolder::Finished,
+                _ => return Err(Reply::Refused { reason: refusal::MALFORMED }),
+            },
+            _ => {}
         }
     }
     if matches!(e.role.provider, Provider::Pinned(_)) {
@@ -1342,19 +1363,42 @@ fn emit(shared: &Arc<Shared>, conn: ConnId, m: proto::Emit, fd: Option<OwnedFd>)
     if fd.is_some() && !e.attached {
         return Err(Reply::Refused { reason: refusal::NOT_ATTACHED });
     }
-    let new_folder = e.role.name == "picker"
-        && matches!(crate::picker::ToParent::decode(&m.bytes), Some(crate::picker::ToParent::NewFolder { .. }));
-    if new_folder {
-        // The folder the parent asked for, once, as an empty directory
-        // narrowed to its own insides; never a file's message with it.
-        let Some(f) = fd.as_ref() else { return Err(Reply::Refused { reason: refusal::MALFORMED }) };
-        if e.new_folder != NewFolder::Asked {
-            return Err(Reply::Refused { reason: refusal::MALFORMED });
+    let fill = if e.role.name == "picker" {
+        use crate::picker::ToParent;
+        match ToParent::decode(&m.bytes) {
+            // The folder stays the picker's (never a descriptor of it), once.
+            Some(ToParent::NewFolder { .. }) => return Err(Reply::Refused { reason: refusal::MALFORMED }),
+            Some(ToParent::Filling { .. }) => {
+                if e.new_folder != NewFolder::Asked || fd.is_some() {
+                    return Err(Reply::Refused { reason: refusal::MALFORMED });
+                }
+                e.new_folder = NewFolder::Filling { pending: None };
+                true
+            }
+            // Only the answer to the step asked; a part's comes with its
+            // empty file, narrowed to writing it.
+            Some(ToParent::Filled { id } | ToParent::FillRefused { id, .. }) => {
+                let NewFolder::Filling { pending: Some((asked, part)) } = e.new_folder else {
+                    return Err(Reply::Refused { reason: refusal::MALFORMED });
+                };
+                let filled = matches!(ToParent::decode(&m.bytes), Some(ToParent::Filled { .. }));
+                if asked != id || fd.is_some() != (filled && part) {
+                    return Err(Reply::Refused { reason: refusal::MALFORMED });
+                }
+                if let Some(f) = fd.as_ref() {
+                    if crate::fdpass::check_new_part(f).is_err() || crate::fdpass::narrow_part(f).is_err() {
+                        return Err(Reply::Refused { reason: refusal::BAD_FD });
+                    }
+                }
+                e.new_folder = NewFolder::Filling { pending: None };
+                true
+            }
+            _ => false,
         }
-        if crate::fdpass::check_new_folder(f).is_err() || crate::fdpass::narrow_new_folder(f).is_err() {
-            return Err(Reply::Refused { reason: refusal::BAD_FD });
-        }
-        e.new_folder = NewFolder::Given;
+    } else {
+        false
+    };
+    if fill {
     } else if let Some(f) = fd.as_ref().filter(|_| e.smime_picker.is_none()) {
         match crate::fdpass::check_returned(f) {
             Ok(w) if crate::fdpass::narrow_returned(f, w).is_ok() => {}

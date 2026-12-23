@@ -57,6 +57,12 @@ impl Listing {
         Listing { format: Some(format), entries, parts, stopped }
     }
 
+    /// How many entries were refused (a bad name, a path out of the
+    /// folder): they are listed with why, and never written or opened.
+    pub fn refused(&self) -> usize {
+        self.parts.iter().filter(|p| p.is_err()).count()
+    }
+
     /// Files and their bytes, and packed bytes where known.
     pub fn totals(&self) -> (usize, u64, u64) {
         let files = self.entries.iter().filter(|e| e.kind == Kind::File).count();

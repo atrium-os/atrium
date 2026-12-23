@@ -476,3 +476,51 @@ recommended answer to each §9 question.
   (dispatched double click on the name gives `Some(press)` and an
   OpenEntry; the same without a press gives None and nothing opens).
 
+## 16. Extract through the picker's steps (2026-12-23)
+
+Found while writing the VM check, before it ran: the picker's new folder
+in Documents is made by Files (mode 0755, the person's files group), and
+Archive runs as its own uid, which is not in that group (scrinium.md H1).
+The kernel refuses every file Archive makes there, even through the
+folder's descriptor (Capsicum only narrows; checked with two uids on
+Linux, which has the same rule). Coordinator's call, Shankar may change
+it: Files makes each file for Archive.
+
+- limen picker: `ToParent::Filling { name, free }` replaces `NewFolder`
+  with a descriptor (refused now). The parent asks `ToChild::Fill { id,
+  step }` one step at a time (`Folder`, `Part`, `Place`, `Discard`), and
+  `Finish` at the end; the picker answers `Filled { id }` (a part's empty
+  file with it) or `FillRefused { id, why, taken }`. limend
+  (`NewFolder::Filling { pending }`) passes a step only while filling with
+  none unanswered, and an answer only for that step; a part's descriptor
+  must be an empty regular file open read-write (`fdpass::check_new_part`)
+  and is narrowed to write, seek, fstat, ftruncate, fsync and futimes
+  (`narrow_part`).
+- Scrinium: `fill::Filler` (scrinium.md §4.3a) makes what is asked as
+  Files, 0660/0770, never through a link or over a name.
+- Archive: `extract::Maker` (folder, part, place, discard, free);
+  `extract_into` writes through one. `Local` is the old dirfd code (a
+  folder the app holds, tests); `Remote` in the binary sends each step to
+  the window's thread (`FillLink`), which holds the embed, sends steps
+  (tried again while limend's rate refuses them) and routes answers back;
+  when the worker drops `Remote`, the window sends `Finish`. While
+  filling, the window waits 1 ms per pass, not 16. The picker's slot is
+  hidden once filling starts; the embed stays until `Done`.
+- Cost: two picker round trips per file (part, place), one per folder,
+  under limend's 256 messages a second each way: about 100 small files a
+  second.
+- Archive logs counts only (never names) for listing, extract and open,
+  for the VM check: "listed N entries (R refused)", "extracted F files,
+  D folders, B bytes; S left out, U unfinished", "an entry opened in APP".
+- Tests: limen `fill_steps_name_plain_parts_and_parts_look_like_parts`,
+  `only_an_empty_writable_file_passes_as_a_part`, daemon
+  `a_new_folder_is_filled_through_the_picker_one_step_at_a_time` (replaces
+  the descriptor test); Scrinium `fill::tests` (4: made as ours with no
+  setuid bit, names never replaced and only our parts touched, nothing
+  outside reached through `..` or links, parts removed at the end and
+  bounded); Archive
+  `through_the_pickers_steps_each_file_is_a_part_then_a_name`.
+- A3-L2's FreeBSD test of the narrowed folder went with the folder
+  descriptor; the part file's narrowing is checked on FreeBSD in the VM
+  run.
+- Not yet: the VM run (`scripts/vm-archive-check.sh`).

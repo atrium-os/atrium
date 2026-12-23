@@ -267,11 +267,21 @@ For an app that fills a folder of its own making (Archive's Extract). The
 user picks where, as for Save (only folders shown, button "Make folder",
 any writable place, not only sticks). Scrinium makes the folder named as
 the app asked, numbered when taken (`photos (2)`), never through a link
-(`fs::create_new_folder`), records `atrium.origin`, and hands it over open
-with `NewFolder { name }`. limend checks it is an empty directory and
-narrows it to making things beneath it ([limen.md](limen.md) picker
-table); if limend refuses, Scrinium removes the empty folder. The app
-gets that folder and nothing around it: no mount, no path.
+(`fs::create_new_folder`), records `atrium.origin`, and says `Filling {
+name, free }`; if limend refuses, Scrinium removes the empty folder.
+
+The folder stays Scrinium's (2026-12-23, archive.md §16): the app runs as
+its own uid, which H1 keeps out of the person's folders, so a directory
+descriptor would let it make nothing there. Instead the app asks for each
+step (`Fill`: a folder, an empty hidden part file, placing a finished part
+under its name, removing one; [limen.md](limen.md) picker table) and
+`fill::Filler` does it: every path walked from the new folder one level at
+a time with `O_NOFOLLOW`, folders 0770 (keeping the parent's setgid bit),
+files 0660 or 0770, never replacing a name (`linkat`, or an `O_EXCL`
+placeholder and `renameat` where there are no hard links), only parts it
+made for this embed placed or removed, at most 16 parts open and
+1,000,000 items. What the app made is the person's, as a Save is. Parts
+not placed go at `Finish` or when the embed goes.
 
 ### 4.4 The picker window: a sheet
 

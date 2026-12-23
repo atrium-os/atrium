@@ -4,8 +4,10 @@
 //! channel, or from the picker. This process never parses one: a worker
 //! thread holds a session with the system's archive decoder
 //! (`org.atrium.archive-decode`, a jail with no capability), lists the
-//! archive through it, and extracts into the folder the person picks
-//! (mounted in this jail by the picker) with `extract`.
+//! archive through it, and extracts into the new folder the person picks.
+//! That folder stays the picker's (this uid may not write in the person's
+//! folders): each folder and file is a picker step ([`Remote`]), and only
+//! the bytes are written here (archive.md §16).
 //!
 //!   atrium-archive            # the app
 //!   atrium-archive --dark
@@ -15,19 +17,19 @@
 
 use std::cell::RefCell;
 use std::fs::File;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
-use atrium_archive::extract::{Target, extract, Job, Source, KEEP_FREE};
+use atrium_archive::extract::{extract, extract_into, Job, Maker, Refused, Source, Target, KEEP_FREE};
 use atrium_archive::model::Listing;
 use atrium_archive::pack::{pack, Input, PackFormat};
 use atrium_archive::ui::{ArchiveView, Effect, Msg, Run, PICK_SLOT};
 use atrium_archive::{Answer, Ask};
 use atrium_archive_decode::{MAX_ANSWER, MAX_ENTRIES};
-use limen::picker::{Filter, ToChild, ToParent};
+use limen::picker::{Fill, Filter, ToChild, ToParent};
 use limen::proto::{EmbedId, ParentEvent};
 use pergola::embed::Embeds;
 use pergola::theme::Semantic;
@@ -51,6 +53,8 @@ fn die(msg: impl std::fmt::Display) -> ! {
 enum Work {
     Open { name: String, file: File },
     Extract { dest: File, pick: Option<Vec<u32>>, into: Target },
+    /// Into the picker's new folder, step by step through `maker`.
+    Fill { maker: Remote, pick: Option<Vec<u32>> },
     Pack { name: String, inputs: Vec<Input>, format: PackFormat, out: File },
     OpenEntry { index: u32, name: String, activation: [u8; 16] },
 }
@@ -102,6 +106,120 @@ fn entry_file(s: &mut Session, e: &atrium_archive::Entry, index: u32, cancel: &A
 
 fn portcullis_socket() -> std::path::PathBuf {
     std::env::var_os("ARCHIVE_PORTCULLIS_SOCKET").map(Into::into).unwrap_or_else(|| "/atrium/sockets/portcullis/portcullis.sock".into())
+}
+
+/// How long the picker may take over one step.
+const STEP_WAIT: Duration = Duration::from_secs(30);
+
+/// The picker's answer to one step.
+enum Filled {
+    Done,
+    Part(OwnedFd),
+    Refused { why: String, taken: bool },
+}
+
+/// The picker's new folder as a [`Maker`]: each step goes to the window's
+/// thread, which holds the embed, and its answer comes back.
+struct Remote {
+    name: String,
+    free: u64,
+    asks: mpsc::Sender<Fill>,
+    answers: mpsc::Receiver<Filled>,
+}
+
+impl Remote {
+    fn call(&mut self, step: Fill) -> Result<Option<OwnedFd>, Refused> {
+        let gone = || Refused::Failed("the picker went".into());
+        self.asks.send(step).map_err(|_| gone())?;
+        match self.answers.recv_timeout(STEP_WAIT) {
+            Ok(Filled::Done) => Ok(None),
+            Ok(Filled::Part(fd)) => Ok(Some(fd)),
+            Ok(Filled::Refused { taken: true, .. }) => Err(Refused::Taken),
+            Ok(Filled::Refused { why, .. }) => Err(Refused::Failed(why)),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(Refused::Failed("the picker didn't answer".into())),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(gone()),
+        }
+    }
+}
+
+impl Maker for Remote {
+    fn folder(&mut self, at: &[String], name: &str) -> Result<(), Refused> {
+        self.call(Fill::Folder { at: at.to_vec(), name: name.into() }).map(drop)
+    }
+
+    fn part(&mut self, at: &[String], part: &str, exec: bool) -> Result<OwnedFd, Refused> {
+        self.call(Fill::Part { at: at.to_vec(), part: part.into(), exec })?.ok_or_else(|| Refused::Failed("no file came".into()))
+    }
+
+    fn place(&mut self, at: &[String], part: &str, name: &str) -> Result<(), Refused> {
+        self.call(Fill::Place { at: at.to_vec(), part: part.into(), name: name.into() }).map(drop)
+    }
+
+    fn discard(&mut self, at: &[String], part: &str) {
+        let _ = self.call(Fill::Discard { at: at.to_vec(), part: part.into() });
+    }
+
+    fn free(&self) -> u64 {
+        self.free
+    }
+}
+
+/// The window's end of a filling: steps from the worker go to the picker
+/// one at a time, answers go back.
+struct FillLink {
+    embed: EmbedId,
+    asks: mpsc::Receiver<Fill>,
+    answers: mpsc::Sender<Filled>,
+    next_id: u32,
+    /// The step sent and not yet answered.
+    waiting: Option<u32>,
+    /// A step limend didn't take yet (its rate), and how often it tried.
+    held: Option<(Fill, u32)>,
+    finishing: bool,
+}
+
+/// How often a step limend refuses is tried again (about 2 s at 1 ms).
+const STEP_TRIES: u32 = 2000;
+
+impl FillLink {
+    /// Send the next step, or `Finish` once the worker is done with it.
+    fn pump(&mut self, em: &Rc<RefCell<Embeds>>) {
+        if self.waiting.is_some() || self.finishing {
+            return;
+        }
+        let (step, tries) = match self.held.take() {
+            Some(h) => h,
+            None => match self.asks.try_recv() {
+                Ok(step) => (step, 0),
+                Err(mpsc::TryRecvError::Empty) => return,
+                // The worker is done: tried again next pass if limend
+                // doesn't take it now (a lost picker ends the link).
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.finishing = em.borrow_mut().send(self.embed, ToChild::Finish.encode()).is_ok();
+                    return;
+                }
+            },
+        };
+        let id = self.next_id;
+        match em.borrow_mut().send(self.embed, ToChild::Fill { id, step: step.clone() }.encode()) {
+            Ok(()) => {
+                self.next_id = self.next_id.wrapping_add(1);
+                self.waiting = Some(id);
+            }
+            Err(_) if tries < STEP_TRIES => self.held = Some((step, tries + 1)),
+            Err(e) => {
+                let _ = self.answers.send(Filled::Refused { why: format!("the picker didn't take it ({e:?})"), taken: false });
+            }
+        }
+    }
+
+    /// The picker's answer to step `id`.
+    fn answer(&mut self, id: u32, a: Filled) {
+        if self.waiting == Some(id) {
+            self.waiting = None;
+            let _ = self.answers.send(a);
+        }
+    }
 }
 
 /// The decoder session, as `extract` reads it.
@@ -182,8 +300,13 @@ fn worker(rx: mpsc::Receiver<Work>, tx: mpsc::Sender<Msg>, cancel: Arc<AtomicBoo
                     session = Some(s);
                     Ok(l)
                 });
-                if let Ok(l) = &got {
-                    open = Some((name.clone(), len, l.clone()));
+                // Counts only, never names: this goes to the system's log.
+                match &got {
+                    Ok(l) => {
+                        eprintln!("atrium-archive: listed {} entries ({} refused){}", l.entries.len(), l.refused(), if l.stopped.is_some() { ", stopped early" } else { "" });
+                        open = Some((name.clone(), len, l.clone()));
+                    }
+                    Err(why) => eprintln!("atrium-archive: not listed: {why}"),
                 }
                 if !say(Msg::Listed { name, got }) {
                     return;
@@ -206,6 +329,10 @@ fn worker(rx: mpsc::Receiver<Work>, tx: mpsc::Sender<Msg>, cancel: Arc<AtomicBoo
                     },
                     _ => Err("no archive is open".into()),
                 };
+                match &got {
+                    Ok(app) => eprintln!("atrium-archive: an entry opened in {app}"),
+                    Err(why) => eprintln!("atrium-archive: an entry didn't open: {why}"),
+                }
                 if !say(Msg::OpenedIn { name, got }) {
                     return;
                 }
@@ -217,6 +344,35 @@ fn worker(rx: mpsc::Receiver<Work>, tx: mpsc::Sender<Msg>, cancel: Arc<AtomicBoo
                     wake.store(true, Ordering::Release);
                 });
                 if !say(Msg::Packed { name, got }) {
+                    return;
+                }
+            }
+            Work::Fill { mut maker, pick } => {
+                cancel.store(false, Ordering::Relaxed);
+                let (Some(s), Some((name, len, l))) = (session.as_mut(), open.as_ref()) else {
+                    say(Msg::Extracted { got: Err("no archive is open".into()) });
+                    continue;
+                };
+                let Some(format) = l.format else {
+                    say(Msg::Extracted { got: Err("the archive's kind isn't known".into()) });
+                    continue;
+                };
+                let job = Job { archive_name: name, archive_len: *len, format, entries: &l.entries, pick: pick.as_deref(), at_most: None, keep_free: KEEP_FREE, into: Target::Folder };
+                let got = extract_into(&mut maker, &job, s, &cancel, &mut |bytes, items| {
+                    let _ = tx.send(Msg::Progress { bytes, items });
+                    wake.store(true, Ordering::Release);
+                })
+                .map(|mut o| {
+                    o.folder = maker.name.clone();
+                    o
+                });
+                // The picker finishes once this end is gone.
+                drop(maker);
+                match &got {
+                    Ok(o) => eprintln!("atrium-archive: extracted {} files, {} folders, {} bytes; {} left out, {} unfinished{}", o.files, o.folders, o.bytes, o.skipped.len(), o.unfinished.len(), if o.stopped.is_some() { ", stopped early" } else { "" }),
+                    Err(why) => eprintln!("atrium-archive: not extracted: {why}"),
+                }
+                if !say(Msg::Extracted { got }) {
                     return;
                 }
             }
@@ -235,6 +391,10 @@ fn worker(rx: mpsc::Receiver<Work>, tx: mpsc::Sender<Msg>, cancel: Arc<AtomicBoo
                     let _ = tx.send(Msg::Progress { bytes, items });
                     wake.store(true, Ordering::Release);
                 });
+                match &got {
+                    Ok(o) => eprintln!("atrium-archive: extracted {} files, {} folders, {} bytes; {} left out, {} unfinished{}", o.files, o.folders, o.bytes, o.skipped.len(), o.unfinished.len(), if o.stopped.is_some() { ", stopped early" } else { "" }),
+                    Err(why) => eprintln!("atrium-archive: not extracted: {why}"),
+                }
                 if !say(Msg::Extracted { got }) {
                     return;
                 }
@@ -267,6 +427,8 @@ enum Picking {
     Archive,
     /// The new folder (or, for a lone compressed file, the new file).
     Destination(Option<Vec<u32>>, Target),
+    /// The picker's new folder is being filled.
+    Filling,
     /// Files to pack, as they come.
     ToPack(PackFormat, Vec<(String, File)>),
     /// The new archive for these files.
@@ -324,9 +486,12 @@ fn main() {
     }
 
     let mut picking: Option<(EmbedId, Picking)> = None;
+    let mut filling: Option<FillLink> = None;
     loop {
         let keys = view.clone();
-        let closed = match window.step_with(&mut app, Some(TICK), |ev| pergola::input::translate(ev).is_some_and(|pev| keys.key(&pev, pergola::window::activation_of(ev)))) {
+        // A filling waits on the picker's answers, not on the screen.
+        let tick = if filling.is_some() { Duration::from_millis(1) } else { TICK };
+        let closed = match window.step_with(&mut app, Some(tick), |ev| pergola::input::translate(ev).is_some_and(|pev| keys.key(&pev, pergola::window::activation_of(ev)))) {
             Ok(StepResult::Closed) => true,
             Ok(_) => false,
             Err(e) => {
@@ -357,7 +522,10 @@ fn main() {
         }
         let mut then = None;
         if let Some(em) = &embeds {
-            then = picked(em, &mut picking, &view, &mut run, &work_tx);
+            then = picked(em, &mut picking, &mut filling, &view, &mut run, &work_tx);
+            if let Some(f) = filling.as_mut() {
+                f.pump(em);
+            }
         }
         // The files are in: the picker again, for the archive to make.
         let mut then = then.map(|(format, files)| {
@@ -406,6 +574,7 @@ fn main() {
             };
             match asked {
                 Ok(id) => {
+                    eprintln!("atrium-archive: the picker is up (embed {id:?})");
                     picking = Some((id, what));
                     view.picking.set(true);
                 }
@@ -418,7 +587,7 @@ fn main() {
 /// The picker's answers: an archive to open, or the folder to extract
 /// into. Every descriptor is taken off the queue as its message comes, so
 /// a stray one is never paired with a later answer.
-fn picked(em: &Rc<RefCell<Embeds>>, picking: &mut Option<(EmbedId, Picking)>, view: &ArchiveView, run: &mut Run, work: &mpsc::Sender<Work>) -> Option<(PackFormat, Vec<(String, File)>)> {
+fn picked(em: &Rc<RefCell<Embeds>>, picking: &mut Option<(EmbedId, Picking)>, filling: &mut Option<FillLink>, view: &ArchiveView, run: &mut Run, work: &mpsc::Sender<Work>) -> Option<(PackFormat, Vec<(String, File)>)> {
     let mut then = None;
     loop {
         let ev = em.borrow_mut().poll(Duration::from_millis(0));
@@ -428,6 +597,8 @@ fn picked(em: &Rc<RefCell<Embeds>>, picking: &mut Option<(EmbedId, Picking)>, vi
             ParentEvent::MessageFd { embed, bytes } => (*embed, bytes.clone(), em.borrow_mut().take_fd()),
             ParentEvent::Message { embed, bytes } => (*embed, bytes.clone(), None),
             ParentEvent::ChildLost { embed } if Some(*embed) == pid => {
+                // A filling's worker hears the picker went.
+                *filling = None;
                 *picking = None;
                 view.picking.set(false);
                 continue;
@@ -461,9 +632,28 @@ fn picked(em: &Rc<RefCell<Embeds>>, picking: &mut Option<(EmbedId, Picking)>, vi
                 let inputs = files.into_iter().map(|(name, file)| Input::File { name, file }).collect();
                 let _ = work.send(Work::Pack { name, inputs, format, out: File::from(out) });
             }
-            (Some(ToParent::NewFolder { .. }), Some(dir), Picking::Destination(pick, Target::Folder)) => {
+            (Some(ToParent::Filling { name, free }), None, Picking::Destination(pick, Target::Folder)) => {
+                let (ask_tx, ask_rx) = mpsc::channel();
+                let (ans_tx, ans_rx) = mpsc::channel();
                 run.extracting();
-                let _ = work.send(Work::Extract { dest: File::from(dir), pick, into: Target::Folder });
+                let _ = work.send(Work::Fill { maker: Remote { name, free, asks: ask_tx, answers: ans_rx }, pick });
+                *filling = Some(FillLink { embed, asks: ask_rx, answers: ans_tx, next_id: 1, waiting: None, held: None, finishing: false });
+                *what = Picking::Filling;
+                // Its own window shows the progress; the picker stays until Done.
+                view.picking.set(false);
+            }
+            (Some(ToParent::Filled { id }), fd, Picking::Filling) => {
+                if let Some(f) = filling.as_mut() {
+                    f.answer(id, fd.map_or(Filled::Done, Filled::Part));
+                }
+                *what = Picking::Filling;
+            }
+            (Some(ToParent::FillRefused { id, why, taken }), fd, Picking::Filling) => {
+                drop(fd);
+                if let Some(f) = filling.as_mut() {
+                    f.answer(id, Filled::Refused { why, taken });
+                }
+                *what = Picking::Filling;
             }
             (Some(ToParent::File { write: true, .. }), Some(file), Picking::Destination(pick, Target::File)) => {
                 run.extracting();
@@ -487,6 +677,7 @@ fn picked(em: &Rc<RefCell<Embeds>>, picking: &mut Option<(EmbedId, Picking)>, vi
             }
         }
         if end {
+            *filling = None;
             let _ = em.borrow_mut().detach_embed(embed);
             *picking = None;
             view.picking.set(false);

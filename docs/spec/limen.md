@@ -314,7 +314,10 @@ an app gets, so no app may register to be it. Built: [scrinium.md](scrinium.md) 
 | child → parent | `Committed` | Scrinium has finished replacing and syncing the workbook |
 | child → parent | `Folder` | `at` (`/media/<part>` in the parent's jail), `name, read_only`; the folder was mounted there by dispensatord's `PICKED` |
 | parent → child | `Open(NewFolder)` | `name`, `origin`: make a new, empty folder in a folder the user picks (Archive's Extract) |
-| child → parent | `NewFolder` with descriptor | `name` as made ("photos (2)"). limend takes it only after the parent's `Open(NewFolder)`, once, and only an empty directory open read-only; it narrows it (Capsicum: lookup, create, mkdirat, write, link/rename/unlink beneath it, fchmod, futimes; no fexecve, no fchown). A directory never passes with `File`. |
+| child → parent | `Filling` | `name` as made ("photos (2)"), `free` bytes on its disk. limend takes it only after the parent's `Open(NewFolder)`, once, with no descriptor: the folder stays the picker's, since the app's uid may not write in the person's folders (archive.md §16). The old `NewFolder` with a directory descriptor is refused. |
+| parent → child | `Fill` | `id`, `step`: `Folder {at, name}`, `Part {at, part, exec}`, `Place {at, part, name}`, `Discard {at, part}`. `at` is at most 63 plain names below the new folder; a part is a hidden `.….part-…` name and a placed name never is one. limend takes a step only while the picker fills and none is unanswered. |
+| child → parent | `Filled` (with descriptor for a `Part`) / `FillRefused` | `id` of the step asked, nothing else; `FillRefused {why, taken}`. A part's descriptor must be an empty regular file open read-write, and limend narrows it to write, seek, fstat, ftruncate, fsync and futimes. |
+| parent → child | `Finish` | the filling is over; the picker removes parts not placed and answers `Done` |
 | child → parent | `Done` | `files: u32` |
 | child → parent | `Cancelled` | none |
 | child → parent | `Failed` | `why` (at most 200 bytes) |

@@ -19,9 +19,13 @@
 //!
 //! - A **new folder** ([`Kind::NewFolder`]): as a save target, but the
 //!   picker makes an empty folder (numbered when the name is taken) and
-//!   hands it over as a directory descriptor with [`ToParent::NewFolder`]
-//!   (limend checks it is an empty directory and narrows it). The app can
-//!   make files and folders in it and nowhere else (Archive's Extract).
+//!   says [`ToParent::Filling`]. The folder stays the picker's: the app
+//!   runs as its own uid, which may not write in the person's folders, so
+//!   it asks the picker to make each folder and file inside
+//!   ([`ToChild::Fill`], one step at a time) and only writes the bytes of
+//!   the empty part files it is handed. Everything made is the person's,
+//!   as a Save is (Archive's Extract, archive.md §16). [`ToChild::Finish`]
+//!   ends it.
 //!
 //! The embed ends after [`ToParent::Done`] or [`ToParent::Cancelled`]: one
 //! pick per embed.
@@ -152,6 +156,58 @@ pub enum ToChild {
     /// once the window is asked for, or `Failed`: the app learns neither the
     /// folder's contents nor whether the file is there.
     Show { folder: Folder, name: String, press: [u8; 16] },
+    /// One step of filling the new folder, once the picker said
+    /// [`ToParent::Filling`]: answered by [`ToParent::Filled`] (with the
+    /// part file's descriptor for [`Fill::Part`]) or
+    /// [`ToParent::FillRefused`], both naming `id`. One step at a time.
+    Fill { id: u32, step: Fill },
+    /// The filling is over: parts not placed are removed, and the picker
+    /// answers `Done`.
+    Finish,
+}
+
+/// What the app asks the picker to make in the new folder. `at` is the
+/// folder's path inside the new folder, part by part (empty: the new
+/// folder itself), at most [`MAX_FILL_DEPTH`] parts, each a
+/// [`plain_name`]. The picker walks it one level at a time and never
+/// follows a link.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Fill {
+    /// Make the folder `name` in `at`. Refused with `taken` if the name is.
+    Folder { at: Vec<String>, name: String },
+    /// Make the empty, hidden part file `part` ([`is_part_name`]) in `at`
+    /// and hand it over to write; `exec`: a program (0770, else 0660).
+    Part { at: Vec<String>, part: String, exec: bool },
+    /// Give the finished part `part` the name `name`, never replacing
+    /// anything (refused with `taken` if the name is), and remove the part.
+    Place { at: Vec<String>, part: String, name: String },
+    /// Remove the unfinished part `part`.
+    Discard { at: Vec<String>, part: String },
+}
+
+/// How deep a [`Fill`] may reach under the new folder.
+pub const MAX_FILL_DEPTH: usize = 64;
+
+/// A part file's name, as [`Fill::Part`] makes and [`Fill::Place`] and
+/// [`Fill::Discard`] take: hidden, with `.part-` in it. A placed name may
+/// not look like one.
+pub fn is_part_name(name: &str) -> bool {
+    plain_name(name) && name.starts_with('.') && name.contains(".part-")
+}
+
+impl Fill {
+    fn sane(&self) -> bool {
+        let at = match self {
+            Fill::Folder { at, .. } | Fill::Part { at, .. } | Fill::Place { at, .. } | Fill::Discard { at, .. } => at,
+        };
+        at.len() < MAX_FILL_DEPTH
+            && at.iter().all(|p| plain_name(p))
+            && match self {
+                Fill::Folder { name, .. } => plain_name(name) && !is_part_name(name),
+                Fill::Part { part, .. } | Fill::Discard { part, .. } => is_part_name(part),
+                Fill::Place { part, name, .. } => is_part_name(part) && plain_name(name) && !is_part_name(name),
+            }
+    }
 }
 
 /// One of the person's own folders, by name: the app never names a path.
@@ -196,6 +252,7 @@ impl ToChild {
             Self::OpenInPersona { filter, persona } if !filter.sane() || filter.kind != Kind::File
                 || filter.write || filter.multiple || (persona != "personal" && !portcullis_peer::valid_person_persona(persona)) => None,
             Self::Show { name, .. } if !plain_name(name) => None,
+            Self::Fill { step, .. } if !step.sane() => None,
             _ => Some(m),
         }
     }
@@ -216,9 +273,18 @@ pub enum ToParent {
     Failed { why: String },
     Published { name: String, size: u64, commit: [u8; 16] },
     Committed,
-    /// The new folder ([`Kind::NewFolder`]), its directory descriptor
-    /// with this message; `name` as made ("photos 2").
+    /// No longer sent: the new folder stays the picker's ([`ToParent::Filling`]).
+    /// Kept so later variants keep their wire numbers; limend refuses it.
     NewFolder { name: String },
+    /// The new folder ([`Kind::NewFolder`]) is made, named `name` as made
+    /// ("photos 2"), with `free` bytes free on its disk: ask for what goes
+    /// in it with [`ToChild::Fill`].
+    Filling { name: String, free: u64 },
+    /// Step `id` is done; for [`Fill::Part`], the part file's descriptor
+    /// (empty, open to write) comes with it.
+    Filled { id: u32 },
+    /// Step `id` was refused; `taken`: the name is already there.
+    FillRefused { id: u32, why: String, taken: bool },
 }
 
 pub const MAX_WHY: usize = 200;
@@ -237,7 +303,9 @@ impl ToParent {
         let m: Self = postcard::from_bytes(b).ok()?;
         let ok = match &m {
             ToParent::Committed => true,
-            ToParent::File { name, .. } | ToParent::Published { name, .. } | ToParent::NewFolder { name } => !name.is_empty() && clean(name, MAX_NAME) && !name.contains('/'),
+            ToParent::File { name, .. } | ToParent::Published { name, .. } | ToParent::NewFolder { name } | ToParent::Filling { name, .. } => !name.is_empty() && clean(name, MAX_NAME) && !name.contains('/'),
+            ToParent::Filled { .. } => true,
+            ToParent::FillRefused { why, .. } => clean(why, MAX_WHY),
             ToParent::Folder { at, name, .. } => at.starts_with("/media/") && clean(at, 64) && !at.split('/').any(|c| c == "..") && clean(name, MAX_NAME),
             ToParent::Done { files } => (*files as usize) <= MAX_FILES,
             ToParent::Cancelled => true,
@@ -265,9 +333,9 @@ mod tests {
         }
         let odd = Filter { extensions: vec!["zip".into()], ..Filter::new_folder("p", "") };
         assert_eq!(ToChild::decode(&ToChild::Open(odd).encode()), None, "a folder shows no file kinds");
-        let m = ToParent::NewFolder { name: "photos 2".into() };
+        let m = ToParent::Filling { name: "photos 2".into(), free: 9 };
         assert_eq!(ToParent::decode(&m.encode()), Some(m));
-        assert_eq!(ToParent::decode(&ToParent::NewFolder { name: "a/b".into() }.encode()), None);
+        assert_eq!(ToParent::decode(&ToParent::Filling { name: "a/b".into(), free: 9 }.encode()), None);
         for bad in [
             Filter { extensions: vec!["t.xt".into()], ..Filter::file() },
             Filter { extensions: vec!["".into()], ..Filter::file() },
@@ -350,5 +418,40 @@ mod scoped_open_tests {
             let msg = ToChild::OpenInPersona { persona: persona.into(), filter };
             assert_eq!(ToChild::decode(&msg.encode()).is_some(), allowed);
         }
+    }
+}
+
+#[cfg(test)]
+mod fill_tests {
+    use super::*;
+
+    fn ok(step: Fill) -> bool {
+        ToChild::decode(&ToChild::Fill { id: 1, step }.encode()).is_some()
+    }
+
+    #[test]
+    fn fill_steps_name_plain_parts_and_parts_look_like_parts() {
+        let at = || vec!["docs".to_string(), "2024".to_string()];
+        assert!(ok(Fill::Folder { at: at(), name: "notes".into() }));
+        assert!(ok(Fill::Part { at: Vec::new(), part: ".a.txt.part-00ff".into(), exec: false }));
+        assert!(ok(Fill::Place { at: at(), part: ".a.txt.part-00ff".into(), name: ".bashrc".into() }));
+        assert!(ok(Fill::Discard { at: at(), part: ".a.part-1".into() }));
+        // Nothing that walks out, no part that isn't one, no name that is one.
+        assert!(!ok(Fill::Folder { at: vec!["..".into()], name: "x".into() }));
+        assert!(!ok(Fill::Folder { at: vec!["a/b".into()], name: "x".into() }));
+        assert!(!ok(Fill::Folder { at: Vec::new(), name: "".into() }));
+        assert!(!ok(Fill::Folder { at: Vec::new(), name: ".x.part-1".into() }));
+        assert!(!ok(Fill::Part { at: Vec::new(), part: "a.txt".into(), exec: false }));
+        assert!(!ok(Fill::Part { at: Vec::new(), part: "../.a.part-1".into(), exec: false }));
+        assert!(!ok(Fill::Place { at: Vec::new(), part: "victim.txt".into(), name: "b".into() }));
+        assert!(!ok(Fill::Place { at: Vec::new(), part: ".a.part-1".into(), name: ".b.part-2".into() }));
+        assert!(!ok(Fill::Discard { at: Vec::new(), part: "victim.txt".into() }));
+        assert!(!ok(Fill::Folder { at: vec!["a".into(); MAX_FILL_DEPTH], name: "x".into() }));
+        assert!(ok(Fill::Folder { at: vec!["a".into(); MAX_FILL_DEPTH - 1], name: "x".into() }));
+        for m in [ToParent::Filled { id: 3 }, ToParent::FillRefused { id: 3, why: "taken".into(), taken: true }] {
+            assert_eq!(ToParent::decode(&m.encode()), Some(m));
+        }
+        assert_eq!(ToParent::decode(&ToParent::FillRefused { id: 3, why: "\u{7}".into(), taken: false }.encode()), None);
+        assert!(ToChild::decode(&ToChild::Finish.encode()).is_some());
     }
 }

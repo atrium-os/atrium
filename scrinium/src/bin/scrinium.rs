@@ -361,6 +361,8 @@ struct Embed {
     staged: Option<std::fs::File>,
     versions: Option<scrinium::workbook::Versions>,
     requested: bool,
+    /// The new folder an app fills through us (picker `Fill`).
+    fill: Option<scrinium::fill::Filler>,
 }
 
 /// The most "Show in Files" windows open at once, across apps.
@@ -432,7 +434,7 @@ fn shown_window(fresco: String, places: SharedPlaces, persona: String, rx: Recei
 
 /// Hand the pick over: files as descriptors, a folder as a grant into the
 /// app's jail (dispensatord finds the jail from the app's uid).
-fn hand_over(child: &mut Child, embed: EmbedId, e: &Embed, o: Outcome, media_sock: &std::path::Path) -> Result<(), String> {
+fn hand_over(child: &mut Child, embed: EmbedId, e: &mut Embed, o: Outcome, media_sock: &std::path::Path) -> Result<(), String> {
     use std::os::fd::AsFd;
     use std::os::unix::fs::OpenOptionsExt;
     match o {
@@ -524,14 +526,16 @@ fn hand_over(child: &mut Child, embed: EmbedId, e: &Embed, o: Outcome, media_soc
                     eprintln!("scrinium: picker {embed}: {made}: origin not recorded ({err})");
                 }
             }
-            let msg = ToParent::NewFolder { name: made.clone() };
-            if let Err(err) = child.emit_fd(embed, msg.encode(), f.as_fd()) {
+            // The folder stays ours: the app asks for what goes in it.
+            let filler = scrinium::fill::Filler::new(f);
+            let msg = ToParent::Filling { name: made.clone(), free: filler.free() };
+            if let Err(err) = child.emit(embed, msg.encode()) {
                 // Refused: the empty folder isn't left behind.
                 let _ = std::fs::remove_dir(dir.join(&made));
                 return Err(format!("limend refused the folder ({err:?})"));
             }
-            let _ = child.emit(embed, ToParent::Done { files: 0 }.encode());
-            eprintln!("scrinium: picker {embed}: a new folder {made} handed over to fill");
+            e.fill = Some(filler);
+            eprintln!("scrinium: picker {embed}: a new folder {made} made, filling it for the app");
             Ok(())
         }
         Outcome::Folder { part, path, name } => {
@@ -587,7 +591,7 @@ fn serve_picker(limen_sock: String, fresco: String, places: SharedPlaces, media_
                 Some(ChildEvent::Attach { embed, role, parent_app, parent_uid }) if role == "picker" => {
                     eprintln!("scrinium: picker {embed} for {parent_app} (uid {parent_uid})");
                     let (ptx, prx) = mpsc::channel();
-                    embeds.insert(embed, Embed { to_pane: ptx, parent_uid, sheets: parent_app == "org.atrium.sheets", persona_scoped: false, persona: None, recent: false, write: false, staged: None, versions: None, requested: false });
+                    embeds.insert(embed, Embed { to_pane: ptx, parent_uid, sheets: parent_app == "org.atrium.sheets", persona_scoped: false, persona: None, recent: false, write: false, staged: None, versions: None, requested: false, fill: None });
                     let (f, pl, t) = (fresco.clone(), places.clone(), tx.clone());
                     std::thread::spawn(move || picker_pane(embed, parent_app, f, pl, prx, t));
                 }
@@ -626,6 +630,41 @@ fn serve_picker(limen_sock: String, fresco: String, places: SharedPlaces, media_
                     }
                 }
                 Some(ChildEvent::Message { embed, bytes }) => {
+                    match ToChild::decode(&bytes) {
+                        Some(ToChild::Fill { id, step }) => {
+                            let Some(e) = embeds.get_mut(&embed) else { continue };
+                            let reply = match e.fill.as_mut().map(|f| f.step(&step)) {
+                                None => (ToParent::FillRefused { id, why: "no folder is being filled".into(), taken: false }, None),
+                                Some(scrinium::fill::Answer::Done) => (ToParent::Filled { id }, None),
+                                Some(scrinium::fill::Answer::Part(file)) => (ToParent::Filled { id }, Some(file)),
+                                Some(scrinium::fill::Answer::Refused { why, taken }) => {
+                                    let why: String = why.chars().filter(|c| !c.is_control()).take(limen::picker::MAX_WHY / 4).collect();
+                                    (ToParent::FillRefused { id, why, taken }, None)
+                                }
+                            };
+                            let sent = match reply {
+                                (m, Some(file)) => {
+                                    use std::os::fd::AsFd;
+                                    child.emit_fd(embed, m.encode(), file.as_fd())
+                                }
+                                (m, None) => child.emit(embed, m.encode()),
+                            };
+                            if let Err(err) = sent {
+                                eprintln!("scrinium: picker {embed}: a fill answer refused ({err:?})");
+                            }
+                            continue;
+                        }
+                        Some(ToChild::Finish) => {
+                            let Some(e) = embeds.get_mut(&embed) else { continue };
+                            if let Some(f) = e.fill.take() {
+                                let made = f.finish();
+                                eprintln!("scrinium: picker {embed}: filled with {made} items");
+                                let _ = child.emit(embed, ToParent::Done { files: 0 }.encode());
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
                     if let Some(ToChild::Show { folder, name, press }) = ToChild::decode(&bytes) {
                         let Some(e) = embeds.get_mut(&embed) else { continue };
                         if e.requested { continue; }

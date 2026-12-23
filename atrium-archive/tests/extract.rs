@@ -263,3 +263,83 @@ fn into_the_pickers_new_folder_and_new_file() {
     let job = Job { archive_name: "p.tar", archive_len: t.len() as u64, format, entries: &entries, pick: None, at_most: None, keep_free: 0, into: Target::File };
     assert!(extract(out.as_fd(), &job, &mut src, &AtomicBool::new(false), &mut |_, _| {}).is_err());
 }
+
+/// The picker's side as a test sees it: every step recorded, made in a
+/// folder this process holds, and a name that is taken refused.
+struct Steps {
+    inner: atrium_archive::extract::Local,
+    said: Vec<String>,
+}
+
+impl atrium_archive::extract::Maker for Steps {
+    fn folder(&mut self, at: &[String], name: &str) -> Result<(), atrium_archive::extract::Refused> {
+        self.said.push(format!("folder {}/{name}", at.join("/")));
+        self.inner.folder(at, name)
+    }
+    fn part(&mut self, at: &[String], part: &str, exec: bool) -> Result<std::os::fd::OwnedFd, atrium_archive::extract::Refused> {
+        assert!(limen::picker::is_part_name(part), "{part}");
+        self.said.push(format!("part {}{}", at.join("/"), if exec { " exec" } else { "" }));
+        self.inner.part(at, part, exec)
+    }
+    fn place(&mut self, at: &[String], part: &str, name: &str) -> Result<(), atrium_archive::extract::Refused> {
+        self.said.push(format!("place {}/{name}", at.join("/")));
+        self.inner.place(at, part, name)
+    }
+    fn discard(&mut self, at: &[String], part: &str) {
+        self.said.push(format!("discard {}", at.join("/")));
+        self.inner.discard(at, part)
+    }
+    fn free(&self) -> u64 {
+        u64::MAX
+    }
+}
+
+#[test]
+fn through_the_pickers_steps_each_file_is_a_part_then_a_name() {
+    use atrium_archive::extract::extract_into;
+    type Held = atrium_archive::extract::Local;
+    let t = tarball(&[
+        ("one", tar::EntryType::Regular, b"1", 0o644),
+        ("d/two", tar::EntryType::Regular, b"2", 0o4755),
+        ("../out", tar::EntryType::Regular, b"x", 0o644),
+        ("ln", tar::EntryType::Symlink, b"", 0o777),
+    ]);
+    let (mut src, format, entries) = opened(&t);
+    let dest = tempfile::tempdir().unwrap();
+    // Already there: the picker refuses the name and the next is asked.
+    fs::write(dest.path().join("one"), b"theirs").unwrap();
+    let mut m = Steps { inner: Held::new(fs::File::open(dest.path()).unwrap().into()), said: Vec::new() };
+    let job = Job { archive_name: "p.tar", archive_len: t.len() as u64, format, entries: &entries, pick: None, at_most: None, keep_free: 0, into: Target::Folder };
+    let o = extract_into(&mut m, &job, &mut src, &AtomicBool::new(false), &mut |_, _| {}).unwrap();
+    assert_eq!(o.files, 2);
+    assert_eq!(m.said, ["part ", "place /one", "place /one 2", "folder /d", "part d exec", "place d/two"]);
+    assert_eq!(fs::read(dest.path().join("one")).unwrap(), b"theirs");
+    assert_eq!(fs::read(dest.path().join("one 2")).unwrap(), b"1");
+    assert_eq!(fs::metadata(dest.path().join("d/two")).unwrap().permissions().mode() & 0o7000, 0, "never setuid");
+    assert_eq!(tree(dest.path()), ["d", "d/two", "one", "one 2"], "nothing outside, no link, no part left");
+
+    // A file that isn't what the archive says: its part is discarded.
+    struct Lying(Local);
+    impl Source for Lying {
+        fn read(&mut self, index: u32, at: u64) -> Result<(Vec<u8>, bool), String> {
+            self.0.read(index, at).map(|(mut d, end)| {
+                d.iter_mut().for_each(|b| *b ^= 1);
+                (d, end)
+            })
+        }
+    }
+    let z = {
+        let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        w.start_file("a.txt", zip::write::SimpleFileOptions::default()).unwrap();
+        w.write_all(b"hello").unwrap();
+        w.finish().unwrap().into_inner()
+    };
+    let (src, format, entries) = opened(&z);
+    let dest = tempfile::tempdir().unwrap();
+    let mut m = Steps { inner: Held::new(fs::File::open(dest.path()).unwrap().into()), said: Vec::new() };
+    let job = Job { archive_name: "z.zip", archive_len: z.len() as u64, format, entries: &entries, pick: None, at_most: None, keep_free: 0, into: Target::Folder };
+    let o = extract_into(&mut m, &job, &mut Lying(src), &AtomicBool::new(false), &mut |_, _| {}).unwrap();
+    assert_eq!((o.files, o.unfinished.len()), (0, 1));
+    assert_eq!(m.said, ["part ", "discard "]);
+    assert_eq!(tree(dest.path()), Vec::<String>::new());
+}
