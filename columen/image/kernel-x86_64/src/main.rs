@@ -981,6 +981,18 @@ fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
             stopped(local.hw.cpu_mut(), serial)
         }
         if !again {
+            // What the core took of a device before it came here has
+            // been handled by now, or the interrupt controller holds
+            // back every interrupt of a handler from this core for
+            // good and whoever waits for one waits without end
+            // (review finding C-H5-36): that is said, not waited out.
+            if local.hw.in_service().is_some() {
+                claim_stop(serial, Some(local.number));
+                serial.text("columen: STOP an interrupt was taken and never handled, on core ");
+                serial.decimal(u64::from(local.number));
+                serial.text("\n");
+                stopped(local.hw.cpu_mut(), serial)
+            }
             local.hw.cpu_mut().idle();
         }
     }

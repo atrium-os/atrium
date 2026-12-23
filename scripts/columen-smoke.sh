@@ -9,65 +9,38 @@
 # check of the script and the boot and no evidence of what a
 # processor does. Vaahana is found as scripts/lib/vaahana-env.sh
 # finds it (VAAHANA_BIN, VAAHANA_HOME, the sibling checkout), its
-# firmware by VAAHANA_UEFI_X86 or beside it. Only where no Vaahana is
-# found and there is no KVM does the run fall back to QEMU's
-# translator, and says so. COLUMEN_VMM=vaahana or =qemu and
-# COLUMEN_ACCEL=kvm or =soft choose by hand.
+# firmware by VAAHANA_UEFI_X86 or beside it. COLUMEN_ACCEL=kvm or =soft
+# chooses by hand.
 #
-# What follows is about the QEMU run.
+# There was a run under QEMU's translator before. It was taken out
+# with the step that delivers a device's interrupt, when it could no
+# longer be run where the script is checked: an unrun path is worse
+# than none. What that costs is said in the hardware layer design
+# (§5d): QEMU's AMD IOMMU was a second reading of the specification.
+#
 # A smoke boot shows that the loader and the kernel's boot work on
 # an emulated machine with real firmware. It is not a test of the
-# kernel proper: the emulator translates instructions and lacks
-# features the kernel needs, which the smoke build runs without and
-# names. Timings mean nothing. Needs the OVMF firmware (apt: ovmf; set
-# OVMF_DIR if it is not in /usr/share/OVMF) and a QEMU from 9.0 on:
-# the first whose translator has the interrupt controller's register
-# mode (x2APIC), through which the kernel starts the other processors.
-# COLUMEN_QEMU names the binary where the installed one is older, and
-# COLUMEN_QEMU_ARGS what it needs besides (-L for one run from its
-# build tree).
+# kernel proper, and on the software machine timings mean nothing.
 set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
 gate_begin columen-smoke 155
 
-VMM="${COLUMEN_VMM:-}"
-if [ -z "$VMM" ]; then
-    if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
-        VMM=vaahana
-    elif [ -n "${VAAHANA_BIN:-}" ] || (. "$ROOT/scripts/lib/vaahana-env.sh" && vaahana_resolve_bin >/dev/null 2>&1); then
-        VMM=vaahana
-    else
-        VMM=qemu
-    fi
-fi
 ACCEL="${COLUMEN_ACCEL:-}"
 if [ -z "$ACCEL" ]; then
     if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then ACCEL=kvm; else ACCEL=soft; fi
 fi
-case "$VMM" in
-    vaahana)
-        . "$ROOT/scripts/lib/vaahana-env.sh"
-        VAAHANA_BIN="${VAAHANA_BIN:-$(vaahana_resolve_bin)}" || gate_abort "no vaahana binary found (VAAHANA_BIN, VAAHANA_HOME)"
-        [ -x "$VAAHANA_BIN" ] || gate_abort "no vaahana binary at $VAAHANA_BIN"
-        VAAHANA_UEFI_X86="${VAAHANA_UEFI_X86:-$(vaahana_resolve_uefi vaahana-uefi-x86.fd)}" \
-            || gate_abort "no vaahana-uefi-x86.fd found (VAAHANA_UEFI_X86, VAAHANA_UEFI_DIR)"
-        [ -f "$VAAHANA_UEFI_X86" ] || gate_abort "no firmware at $VAAHANA_UEFI_X86"
-        case "$ACCEL" in
-            kvm) echo "columen-smoke: Vaahana under KVM: $VAAHANA_BIN" ;;
-            soft) echo "columen-smoke: Vaahana's software machine, a check and not evidence of a processor: $VAAHANA_BIN" ;;
-            *) gate_abort "COLUMEN_ACCEL is kvm or soft, not $ACCEL" ;;
-        esac
-        ;;
-    qemu)
-        OVMF_DIR="${OVMF_DIR:-/usr/share/OVMF}"
-        QEMU="${COLUMEN_QEMU:-qemu-system-x86_64}"
-        command -v "$QEMU" >/dev/null 2>&1 || gate_abort "$QEMU is not installed"
-        [ -f "$OVMF_DIR/OVMF_CODE_4M.fd" ] || gate_abort "no firmware at $OVMF_DIR/OVMF_CODE_4M.fd"
-        echo "columen-smoke: QEMU's translator: a check before the run under Vaahana, not evidence"
-        ;;
-    *) gate_abort "COLUMEN_VMM is vaahana or qemu, not $VMM" ;;
+. "$ROOT/scripts/lib/vaahana-env.sh"
+VAAHANA_BIN="${VAAHANA_BIN:-$(vaahana_resolve_bin)}" || gate_abort "no vaahana binary found (VAAHANA_BIN, VAAHANA_HOME)"
+[ -x "$VAAHANA_BIN" ] || gate_abort "no vaahana binary at $VAAHANA_BIN"
+VAAHANA_UEFI_X86="${VAAHANA_UEFI_X86:-$(vaahana_resolve_uefi vaahana-uefi-x86.fd)}" \
+    || gate_abort "no vaahana-uefi-x86.fd found (VAAHANA_UEFI_X86, VAAHANA_UEFI_DIR)"
+[ -f "$VAAHANA_UEFI_X86" ] || gate_abort "no firmware at $VAAHANA_UEFI_X86"
+case "$ACCEL" in
+    kvm) echo "columen-smoke: Vaahana under KVM: $VAAHANA_BIN" ;;
+    soft) echo "columen-smoke: Vaahana's software machine, a check and not evidence of a processor: $VAAHANA_BIN" ;;
+    *) gate_abort "COLUMEN_ACCEL is kvm or soft, not $ACCEL" ;;
 esac
 
 # One run at a time: two share the images' build directory and the
@@ -119,27 +92,14 @@ boot() {
     mkdir -p "$RUN/esp/EFI/BOOT"
     cp "$1" "$RUN/esp/EFI/BOOT/BOOTX64.EFI"
     code=0
-    if [ "$VMM" = vaahana ]; then
-        # The loader as the one file of the boot volume; the exit port
-        # as QEMU has it; a reset ends the run; Vaahana's own timeout
-        # ends a run that hangs with 124, as `timeout` does.
-        # shellcheck disable=SC2086
-        timeout 180 "$VAAHANA_BIN" x86-sys --accel "$ACCEL" --firmware "$VAAHANA_UEFI_X86" \
-            --pci --smp "$CORES" --mem "${MEMORY_MB}M" --serial stdio --esp "$1" \
-            --exit-port --no-reboot --timeout 150 --cpu="$CPU" ${EXTRA:-} \
-            < /dev/null > "$RUN/serial.raw" 2>&1 || code=$?
-    else
-        cp "$OVMF_DIR/OVMF_VARS_4M.fd" "$RUN/vars.fd"
-        # shellcheck disable=SC2086
-        timeout 180 "$QEMU" ${COLUMEN_QEMU_ARGS:-} -machine q35 -cpu "$CPU" -m "$MEMORY_MB" -smp "$CORES" \
-            -nographic -no-reboot -net none \
-            -drive if=pflash,format=raw,readonly=on,file="$OVMF_DIR/OVMF_CODE_4M.fd" \
-            -drive if=pflash,format=raw,file="$RUN/vars.fd" \
-            -drive format=raw,file=fat:rw:"$RUN/esp" \
-            -device isa-debug-exit,iobase=0xf4,iosize=0x01 \
-            -device virtio-rng-pci ${EXTRA:-} \
-            > "$RUN/serial.raw" 2>&1 || code=$?
-    fi
+    # The loader as the one file of the boot volume; the exit port
+    # as QEMU has it; a reset ends the run; Vaahana's own timeout
+    # ends a run that hangs with 124, as `timeout` does.
+    # shellcheck disable=SC2086
+    timeout 180 "$VAAHANA_BIN" x86-sys --accel "$ACCEL" --firmware "$VAAHANA_UEFI_X86" \
+        --pci --smp "$CORES" --mem "${MEMORY_MB}M" --serial stdio --esp "$1" \
+        --exit-port --no-reboot --timeout 150 --cpu="$CPU" ${EXTRA:-} \
+        < /dev/null > "$RUN/serial.raw" 2>&1 || code=$?
     # The firmware colours its lines; the kernel does not.
     tr -d '\r' < "$RUN/serial.raw" | sed 's/\x1b\[[0-9;?=]*[a-zA-Z]//g' > "$RUN/serial.log"
     cp "$RUN/serial.log" "$2"
@@ -171,9 +131,6 @@ has_before() {
 }
 
 boot "$LOADER" "$LOG"
-if [ "$VMM" = qemu ] && [ "$(has '^columen: STOP processor lacks x2apic')" != 0 ]; then
-    gate_abort "$QEMU does not emulate the interrupt controller's register mode: a QEMU from 9.0 on is needed (COLUMEN_QEMU)"
-fi
 
 # The exit port gives (code << 1) | 1: 0x10 for a boot that reached
 # its end is 33; 0x11 for one that stopped is 35; 124 is the timeout.
@@ -205,12 +162,8 @@ check "the firmware's random bytes reached the kernel" 1 "$(has "^columen: key f
 check "the image said it is a smoke image" 1 "$(has '^columen: SMOKE IMAGE')"
 check "the kernel looked at the loader's page tables" 1 "$(has '^columen: page tables checked')"
 check "nothing stopped" 0 "$(has 'STOP')"
-if [ "$VMM" = vaahana ]; then
-    # A real processor under KVM has all the kernel asks for.
-    check "the processor lacks nothing: the smoke build waived nothing" 0 "$(has 'SMOKE BUILD, NOT A KERNEL TO RUN')"
-else
-    check "the smoke build said what it is" 1 "$( [ "$(has 'SMOKE BUILD, NOT A KERNEL TO RUN')" -ge 1 ] && echo 1 || echo 0)"
-fi
+# A real processor under KVM has all the kernel asks for.
+check "the processor lacks nothing: the smoke build waived nothing" 0 "$(has 'SMOKE BUILD, NOT A KERNEL TO RUN')"
 # Most of the machine's memory is free and all of it is accounted for.
 free_mb="$(line '^columen: firmware: ' | sed -n 's/.* \([0-9][0-9]*\) MiB free$/\1/p')"
 handed_mb="$(line '^columen: kernel took ' | sed -n 's/.* blocks, \([0-9][0-9]*\) MiB to the root task.*/\1/p')"
@@ -243,11 +196,7 @@ check "a core's wait for the lock is bounded, longer under a hypervisor, and by 
 # memory type ranges when it resets it for the start, which no
 # processor does: each gets the boot processor's. Vaahana leaves them,
 # and nothing is written.
-if [ "$VMM" = vaahana ]; then
-    RANGES=''
-else
-    RANGES="; its memory type ranges were not the boot processor's and were written as those"
-fi
+RANGES=''
 check "the boot processor's interrupt controller is on" 1 \
     "$(has '^columen: interrupt controller on, every local vector masked$')"
 check "a page below 1 MiB and a table below 4 GiB were set aside for the others to begin with" 1 \
@@ -284,15 +233,10 @@ done
 # QEMU's translator does not say its time counter's rate: it is
 # measured against the power management timer the firmware names.
 # Under KVM the hypervisor says it.
-if [ "$VMM" = vaahana ]; then
-    # The software machine also gives the rate as a processor does,
-    # which the kernel takes first.
-    check "the time counter's rate is the one the machine says" 1 \
-        "$(has '^columen: the time counter counts [1-9][0-9]\{7,10\} times a second, the \(hypervisor\|processor\) says$')"
-else
-    check "the time counter's rate was measured against the power management timer" 1 \
-        "$(has '^columen: the time counter counts [1-9][0-9]\{7,10\} times a second, measured against the power management timer$')"
-fi
+# The software machine also gives the rate as a processor does,
+# which the kernel takes first.
+check "the time counter's rate is the one the machine says" 1 \
+    "$(has '^columen: the time counter counts [1-9][0-9]\{7,10\} times a second, the \(hypervisor\|processor\) says$')"
 # The floating-point and vector registers (step H3 b): turned on and
 # read back; a saved state the processor refuses is the one fault the
 # kernel goes on from, once, and the first state loads after it.
@@ -405,46 +349,26 @@ TRACE="$LOG.iommu.trace"
 rm -f "$TRACE"
 # `edu` keeps 28 bits of an address unless told: the test has it
 # write where message interrupts are written, which is above them.
-if [ "$VMM" = vaahana ]; then
-    MACHINE="--amd-iommu=pins --edu dma_mask=0xffffffff"
-    MACHINE_TRACED="--amd-iommu=pins,trace=$TRACE --edu dma_mask=0xffffffff"
-else
-    MACHINE="$IOMMU -device edu,dma_mask=0xffffffff"
-    MACHINE_TRACED="$MACHINE -trace amdvi_ir_* -D $TRACE"
-fi
+MACHINE="--amd-iommu=pins --edu dma_mask=0xffffffff"
+MACHINE_TRACED="--amd-iommu=pins,trace=$TRACE --edu dma_mask=0xffffffff"
 EXTRA="$MACHINE_TRACED" boot "$LOADER" "$LOG.iommu"
 traced() { grep -c -e "$1" "$TRACE" 2>/dev/null || true; }
-if [ "$VMM" = vaahana ]; then
-    # A line is `amdvi-ir unit=N device=XXXX address=0x.. data=0x..`
-    # and then ` passed address=.. data=..` or ` refused code=N why=..`.
-    # The device's number depends on the machine's other devices: it
-    # is the one the test's first message came under, and every other
-    # message of the device must name the same.
-    EDU="$(sed -n 's/^amdvi-ir unit=[0-9]* device=\([0-9a-f]*\) address=0xfee00000 data=0xb1 .*/\1/p' "$TRACE" 2>/dev/null | head -1)"
-    PINS=00a0
-    sent() { traced "^amdvi-ir unit=[0-9]* device=$3 address=$1 data=$2 "; }
-    # From the test's first message on: how many requests, how many
-    # of them refused, how many passed on.
-    requests() {
-        awk -v edu="device=$EDU" '$3 == edu && $4 == "address=0xfee00000" && $5 == "data=0xb1" { on = 1 }
-             $3 == edu && $5 == "data=0x0" { on = 0 }
-             on { n++; if ($6 == "refused") r++; if ($6 == "passed") p++ }
-             END { print n + 0 "," r + 0 "," p + 0 }' "$TRACE" 2>/dev/null || echo missing
-    }
-else
-    EDU=0x20
-    PINS=0xa0
-    # How often a message with this address and data reached the unit
-    # under this number.
-    sent() { traced "^amdvi_ir_remap_msi_req addr $1 data $2 devid $3\$"; }
-    # How many messages the unit passed on, from the test's first on
-    # (the firmware's own, before the kernel switched the unit on,
-    # pass).
-    passed_on() {
-        awk '/^amdvi_ir_remap_msi_req addr 0xfee00000 data 0xb1 devid 0x20$/ { on = 1 }
-             on && /^amdvi_ir_remap_msi \(/ { n++ } END { print n + 0 }' "$TRACE" 2>/dev/null || echo missing
-    }
-fi
+# A line is `amdvi-ir unit=N device=XXXX address=0x.. data=0x..`
+# and then ` passed address=.. data=..` or ` refused code=N why=..`.
+# The device's number depends on the machine's other devices: it
+# is the one the test's first message came under, and every other
+# message of the device must name the same.
+EDU="$(sed -n 's/^amdvi-ir unit=[0-9]* device=\([0-9a-f]*\) address=0xfee00000 data=0xb1 .*/\1/p' "$TRACE" 2>/dev/null | head -1)"
+PINS=00a0
+sent() { traced "^amdvi-ir unit=[0-9]* device=$3 address=$1 data=$2 "; }
+# From the test's first message on: how many requests, how many
+# of them refused, how many passed on.
+requests() {
+    awk -v edu="device=$EDU" '$3 == edu && $4 == "address=0xfee00000" && $5 == "data=0xb1" { on = 1 }
+         $3 == edu && $5 == "data=0x0" { on = 0 }
+         on { n++; if ($6 == "refused") r++; if ($6 == "passed") p++ }
+         END { print n + 0 "," r + 0 "," p + 0 }' "$TRACE" 2>/dev/null || echo missing
+}
 check "with an IOMMU: the run ended through the exit port, booted" 33 "$code"
 check "the loader took bus mastering from the functions it found" 1 \
     "$(has '^columen-boot: bus mastering taken from [0-9][0-9]* of [1-9][0-9]* functions$')"
@@ -484,32 +408,20 @@ check "the device was told to interrupt twice, and the program ran on" 1 \
     "$(has '^COLUMEN-TEST device-interrupt none-arrived ok$')"
 check "each kind of message the device sent reached the IOMMU under the device's number" 1,1,1,1,1,1,1 \
     "$(sent 0xfee00000 0xb1 "$EDU"),$(sent 0xfee00000 0x1b1 "$EDU"),$(sent 0xfee00000 0x2b1 "$EDU"),$(sent 0xfee00000 0x4b1 "$EDU"),$(sent 0xfee00000 0x5b1 "$EDU"),$(sent 0xfee00000 0x7b1 "$EDU"),$(sent 0xfee00010 0xb5 "$EDU")"
-if [ "$VMM" = vaahana ]; then
-    # The pin's message carries the level bit, and the device raises
-    # its pin again whenever its status stands with messages switched
-    # off, as a real one does: once at least.
-    check "the device's pin interrupted through the interrupt controller, under that one's number" 1 \
-        "$([ "$(sent 0xfee00000 0x4056 "$PINS")" -ge 1 ] && echo 1 || echo 0)"
-    # A copy to where interrupts are written is a transfer of the
-    # device's own, and a real unit judges it under the device's
-    # number.
-    check "what the device copied to where interrupts are written was taken for two messages" 1,1 \
-        "$(sent 0xfee00000 0xb3 "$EDU"),$(sent 0xfee00004 0xb4 "$EDU")"
-    all="$(requests)"
-    check "the IOMMU refused every request from the test's first on, ten at least, and passed none on" 1 \
-        "$(echo "$all" | awk -F, '$1 >= 10 && $2 == $1 && $3 == 0 { print 1; exit } { print 0 }')"
-    ok "requests, refused, passed: $all; by reason: $(sed -n 's/.* why=\([a-z-]*\)$/\1/p' "$TRACE" 2>/dev/null | sort | uniq -c | tr -s ' \n' ' ')"
-else
-    check "the device's pin interrupted through the interrupt controller, under that one's number" 1 \
-        "$(sent 0xfee00000 0x56 "$PINS")"
-    # The emulator judges a copy to that address under the interrupt
-    # controller's number, not the device's (quirk Q-35).
-    check "what the device copied to where interrupts are written was taken for two messages" 1,1 \
-        "$(sent 0xfee00000 0xb3 0xa0),$(sent 0xfee00004 0xb4 0xa0)"
-    check "the IOMMU refused every one: six by the entry's interrupt control, three for want of a pass bit, none passed on" 6,3,0 \
-        "$(traced '^amdvi_ir_target_abort '),$(traced '^amdvi_ir_err passthrough is not enabled'),$(passed_on)"
-    ok "the translator's trace was read"
-fi
+# The pin's message carries the level bit, and the device raises
+# its pin again whenever its status stands with messages switched
+# off, as a real one does: once at least.
+check "the device's pin interrupted through the interrupt controller, under that one's number" 1 \
+    "$([ "$(sent 0xfee00000 0x4056 "$PINS")" -ge 1 ] && echo 1 || echo 0)"
+# A copy to where interrupts are written is a transfer of the
+# device's own, and a real unit judges it under the device's
+# number.
+check "what the device copied to where interrupts are written was taken for two messages" 1,1 \
+    "$(sent 0xfee00000 0xb3 "$EDU"),$(sent 0xfee00004 0xb4 "$EDU")"
+all="$(requests)"
+check "the IOMMU refused every request from the test's first on, ten at least, and passed none on" 1 \
+    "$(echo "$all" | awk -F, '$1 >= 10 && $2 == $1 && $3 == 0 { print 1; exit } { print 0 }')"
+ok "requests, refused, passed: $all; by reason: $(sed -n 's/.* why=\([a-z-]*\)$/\1/p' "$TRACE" 2>/dev/null | sort | uniq -c | tr -s ' \n' ' ')"
 # A handler's interrupts arrive (hardware layer design H5-16): the test
 # program takes a handler for the device's first entry on its own
 # core, and with a second processor one for the second entry there;
@@ -517,41 +429,24 @@ fi
 # and again while the kernel measures its lock.
 check "the device's interrupts reached the program that held their handler, and the storms ended" 1 \
     "$(has '^COLUMEN-TEST device-interrupt handled ok$')"
-if [ "$VMM" = vaahana ]; then
-    measured() { sed -n "/^COLUMEN-TEST device-interrupt measured-$1\$/,\$p" "$LOG.iommu" | grep -a "^columen: TEST measured: [0-9]* $2" | head -1; }
-    check "the kernel said what it measured with the device quiet and in the storm" 1,1,1,1 \
-        "$(measured quiet 'interrupts of devices' | grep -c .),$(measured quiet 'entries from programs' | grep -c .),$(measured storm 'interrupts of devices' | grep -c .),$(measured storm 'entries from programs' | grep -c .)"
-    check "with the device quiet no interrupt of a device was counted, and in the storm some were" 1 \
-        "$( [ "$(measured quiet 'interrupts of devices' | sed 's/^columen: TEST measured: \([0-9]*\) .*/\1/')" = 0 ] && [ "$(measured storm 'interrupts of devices' | sed 's/^columen: TEST measured: \([0-9]*\) .*/\1/')" -ge 1 ] && echo 1 || echo 0)"
-    ok "quiet: $(measured quiet 'entries from programs' | sed 's/^columen: TEST measured: //')"
-    ok "storm: $(measured storm 'interrupts of devices' | sed 's/^columen: TEST measured: //')"
-    ok "storm: $(measured storm 'entries from programs' | sed 's/^columen: TEST measured: //')"
-    ok "$(grep -a -m1 '^columen: TEST measured: the time counter makes' "$LOG.iommu" | sed 's/^columen: TEST measured: //')"
-else
-    # QEMU's device has no register to storm with: the program says so.
-    check "the program found no way to make a storm" 1 "$(has '^COLUMEN-TEST device-interrupt no-storm-to-make$')"
-    ok "QEMU has no device that storms: not measured"
-    ok "QEMU has no device that storms: not measured"
-    ok "QEMU has no device that storms: not measured"
-    ok "QEMU has no device that storms: not measured"
-    ok "QEMU has no device that storms: not measured"
-    ok "QEMU has no device that storms: not measured"
-fi
-if [ "$VMM" = vaahana ]; then
-    # What the IOMMU did with each message, by the entry it named:
-    # 0 and 1 are the handlers the program waited on, 2 the storm
-    # nobody answered, 3 the storm that was answered.
-    became() { traced "^amdvi-ir unit=[0-9]* device=$EDU address=0xfee00000 data=$1 $2"; }
-    check "the IOMMU passed on what the program waited for: twice to its own core, once to the other" 1 \
-        "$( [ "$(became 0x0 passed)" -ge 2 ] && [ "$(became 0x1 passed)" -ge 1 ] && echo 1 || echo 0)"
-    check "of the storm nobody answered, 200000 messages, the IOMMU refused most: the kernel had switched the entries off" 1 \
-        "$( [ "$(( $(became 0x2 passed) + $(became 0x2 refused) ))" -ge 200000 ] && [ "$(became 0x2 passed)" -ge 1 ] && [ "$(( $(became 0x2 passed) * 4 ))" -lt "$(became 0x2 refused)" ] && echo 1 || echo 0)"
-    ok "storm nobody answered: $(became 0x2 passed) passed, $(became 0x2 refused) refused; storm answered 512 times: $(became 0x3 passed) passed, $(became 0x3 refused) refused"
-else
-    ok "QEMU has no device that storms: not run"
-    ok "QEMU has no device that storms: not run"
-    ok "QEMU has no device that storms: not run"
-fi
+measured() { sed -n "/^COLUMEN-TEST device-interrupt measured-$1\$/,\$p" "$LOG.iommu" | grep -a "^columen: TEST measured: [0-9]* $2" | head -1; }
+check "the kernel said what it measured with the device quiet and in the storm" 1,1,1,1 \
+    "$(measured quiet 'interrupts of devices' | grep -c .),$(measured quiet 'entries from programs' | grep -c .),$(measured storm 'interrupts of devices' | grep -c .),$(measured storm 'entries from programs' | grep -c .)"
+check "with the device quiet no interrupt of a device was counted, and in the storm some were" 1 \
+    "$( [ "$(measured quiet 'interrupts of devices' | sed 's/^columen: TEST measured: \([0-9]*\) .*/\1/')" = 0 ] && [ "$(measured storm 'interrupts of devices' | sed 's/^columen: TEST measured: \([0-9]*\) .*/\1/')" -ge 1 ] && echo 1 || echo 0)"
+ok "quiet: $(measured quiet 'entries from programs' | sed 's/^columen: TEST measured: //')"
+ok "storm: $(measured storm 'interrupts of devices' | sed 's/^columen: TEST measured: //')"
+ok "storm: $(measured storm 'entries from programs' | sed 's/^columen: TEST measured: //')"
+ok "$(grep -a -m1 '^columen: TEST measured: the time counter makes' "$LOG.iommu" | sed 's/^columen: TEST measured: //')"
+# What the IOMMU did with each message, by the entry it named:
+# 0 and 1 are the handlers the program waited on, 2 the storm
+# nobody answered, 3 the storm that was answered.
+became() { traced "^amdvi-ir unit=[0-9]* device=$EDU address=0xfee00000 data=$1 $2"; }
+check "the IOMMU passed on what the program waited for: twice to its own core, once to the other" 1 \
+    "$( [ "$(became 0x0 passed)" -ge 2 ] && [ "$(became 0x1 passed)" -ge 1 ] && echo 1 || echo 0)"
+check "of the storm nobody answered, 200000 messages, the IOMMU refused most: the kernel had switched the entries off" 1 \
+    "$( [ "$(( $(became 0x2 passed) + $(became 0x2 refused) ))" -ge 200000 ] && [ "$(became 0x2 passed)" -ge 1 ] && [ "$(( $(became 0x2 passed) * 4 ))" -lt "$(became 0x2 refused)" ] && echo 1 || echo 0)"
+ok "storm nobody answered: $(became 0x2 passed) passed, $(became 0x2 refused) refused; storm answered 512 times: $(became 0x3 passed) passed, $(became 0x3 refused) refused"
 check "the first program ran as before" 1 "$( [ "$(has '^COLUMEN-TEST .* ok$')" -ge 24 ] && has '^columen: idle' || echo 0)"
 
 WINDOW="$(sh "$ROOT/scripts/columen-image.sh" --smoke-window)" || gate_abort "the images did not build"

@@ -838,7 +838,20 @@ exclusion range the firmware left in use is gone after `start`
 (C-H5-23); a pin interrupt is refused by the interrupt controller's
 entry with the unit judging it (shown under KVM since C-H5-25);
 a unit the firmware left on goes by nothing of the firmware's tables
-after `forget_all` (C-H5-24).
+after `forget_all` (C-H5-24); the layout of the device table entry's interrupt word
+and of an interrupt table entry (H5-16), which only Vaahana's unit has
+read.
+
+**One emulator, since 2026-12-23.** The boot test ran under QEMU as well
+until the step that delivers a device's interrupt; QEMU's AMD IOMMU was a
+second, independent reading of AMD's specification, and it is what found
+Q-33 to Q-37. The QEMU run is taken out (Shankar's word is Vaahana; the
+path could no longer be run where the script is checked, and an unrun path
+is worse than none; agreed with the review). The cost: where Vaahana and
+this kernel misread the specification alike, nothing shows it until
+hardware. The list above is the only check against that. It is kept
+current with every step that touches the unit, and it is run on the box's
+own AMD unit as soon as the kernel boots there natively.
 
 **A gate for later:** no claim about bare metal beyond the machines a
 step was run on before the errata table of Q-13 exists.
