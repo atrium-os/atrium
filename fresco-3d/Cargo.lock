@@ -496,10 +496,12 @@ dependencies = [
  "atrium-devices",
  "atrium-listen",
  "atrium-media",
+ "horreum",
  "jaild",
  "libc",
  "portcullis-identity",
  "portcullis-peer",
+ "portcullis-policy",
  "praeco",
  "serde",
  "toml",
@@ -810,6 +812,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c49c37c09c17a53d937dfbb742eb3a961d65a994e6bcdcf37e7399d0cc8ab5e"
 dependencies = [
  "digest",
+]
+
+[[package]]
+name = "horreum"
+version = "0.1.0"
+dependencies = [
+ "aqueduct",
+ "atrium-fdpass",
+ "atrium-listen",
+ "atrium-media",
+ "libc",
+ "portcullis-ipc",
+ "portcullis-peer",
+ "portcullis-policy",
+ "serde",
+ "serde_json",
+ "sigillum-proto",
 ]
 
 [[package]]
@@ -1361,6 +1380,7 @@ dependencies = [
  "fresco-protocol",
  "libc",
  "portcullis-peer",
+ "portcullis-policy",
  "postcard",
  "serde",
  "tabula",
@@ -1599,6 +1619,15 @@ name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+
+[[package]]
+name = "sigillum-proto"
+version = "0.1.0"
+dependencies = [
+ "postcard",
+ "serde",
+ "zeroize",
+]
 
 [[package]]
 name = "signature"
@@ -2000,6 +2029,9 @@ name = "zeroize"
 version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "zerotrie"
