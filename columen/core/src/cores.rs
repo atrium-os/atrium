@@ -632,6 +632,13 @@ impl<M: Mem> Kernel<M> {
             .ok_or(bad)
     }
 
+    /// How many vectors each core has for handlers: none on a
+    /// machine where no device's interrupt is delivered.
+    #[must_use]
+    pub fn handler_vectors(&self) -> u8 {
+        self.cores.map_or(0, |c| c.vectors)
+    }
+
     /// The handler that interrupts arriving at the core's vector are
     /// for, as the core's block names it: by header and birth stamp.
     ///

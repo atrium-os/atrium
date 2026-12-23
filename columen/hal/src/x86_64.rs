@@ -69,6 +69,27 @@ pub mod msr {
 /// wait for it.
 pub const SERVE_VECTOR: u8 = 0xf0;
 
+/// The first vector of a core that a device's interrupt can be sent
+/// to: above the processor's own 32 and the 16 the old interrupt
+/// controllers' lines would arrive at.
+pub const FIRST_HANDLER_VECTOR: u8 = 0x30;
+/// How many vectors of each core are for devices: the kernel
+/// proper's vector `n` of a core is the processor's vector
+/// [`FIRST_HANDLER_VECTOR`]` + n`. They end below the kernel's own
+/// (`0xf0` and above).
+pub const HANDLER_VECTORS: u8 = columen_core::MOST_VECTORS;
+const _: () = assert!(HANDLER_VECTORS == 128 && FIRST_HANDLER_VECTOR == 0x30);
+
+/// The kernel proper's number of a vector for devices, if the
+/// processor's vector is one.
+#[must_use]
+pub fn handler_vector(vector: u64) -> Option<u8> {
+    u8::try_from(vector)
+        .ok()
+        .and_then(|v| v.checked_sub(FIRST_HANDLER_VECTOR))
+        .filter(|n| *n < HANDLER_VECTORS)
+}
+
 /// A range is forgotten page by page up to this many pages, as a
 /// power of two; a larger one by loading the root again.
 pub const MOST_PAGES_BITS: u8 = 5;
@@ -83,6 +104,9 @@ pub trait Cpu {
     fn forget_page(&mut self, vaddr: u64);
     /// Write a model-specific register.
     fn write_msr(&mut self, msr: u32, value: u64);
+    /// Read one. The machine asks only for the registers of the
+    /// interrupt controller that say what is in service.
+    fn read_msr(&self, msr: u32) -> u64;
     /// Save the extended registers named by `mask` into the area at
     /// this physical address (`xsaves`).
     fn save(&mut self, area: u64, mask: u64);
@@ -203,6 +227,11 @@ pub struct Setup<'a> {
     /// each ([`crate::pci::Watch::words`]), and how many. `None`
     /// where no group is ever attached.
     pub watches: Option<(u64, u32)>,
+    /// Where the groups' interrupt tables are
+    /// ([`iommu::interrupt_table`]). `None` where no device's
+    /// interrupt is ever delivered: the kernel is then given no
+    /// vectors for handlers.
+    pub interrupts: Option<core::num::NonZeroU64>,
 }
 
 /// One core's hardware, as the kernel sees it.
@@ -236,6 +265,7 @@ pub struct Machine<C> {
     asked: u64,
     functions: Option<(u64, u32)>,
     watches: Option<(u64, u32)>,
+    interrupts: Option<core::num::NonZeroU64>,
     broken: Option<Broken>,
 }
 
@@ -282,6 +312,7 @@ impl<C: Cpu> Machine<C> {
             asked: 0,
             functions: setup.functions,
             watches: setup.watches,
+            interrupts: setup.interrupts,
             broken: None,
         })
     }
@@ -351,6 +382,37 @@ impl<C: Cpu> Machine<C> {
     /// code's caller.
     pub fn handled(&mut self) {
         self.cpu.write_msr(crate::apic::msr::END, 0);
+    }
+
+    /// The highest of the vectors for devices whose interrupt this
+    /// core has taken and not yet said was handled, by the kernel
+    /// proper's number. A core that waits takes such an interrupt,
+    /// returns to where it waited without telling the controller,
+    /// and asks here once it has the kernel's lock: the controller
+    /// is the list, and holds back every other interrupt of that
+    /// priority or lower until [`Machine::handled`], which answers
+    /// for exactly this one as long as the kernel's own interrupts
+    /// are answered where they are taken.
+    #[must_use]
+    pub fn in_service(&self) -> Option<u8> {
+        let last = FIRST_HANDLER_VECTOR.saturating_add(HANDLER_VECTORS.saturating_sub(1));
+        let words = (FIRST_HANDLER_VECTOR / 32)..=(last / 32);
+        for word in words.rev() {
+            let register = crate::apic::msr::IN_SERVICE.saturating_add(u32::from(word));
+            // The low half is the register; nothing is in the high.
+            let mut bits = self.cpu.read_msr(register) & 0xffff_ffff;
+            while bits != 0 {
+                let bit = 63u32.saturating_sub(bits.leading_zeros());
+                let vector = u64::from(word)
+                    .saturating_mul(32)
+                    .saturating_add(u64::from(bit));
+                if let Some(n) = handler_vector(vector) {
+                    return Some(n);
+                }
+                bits &= !1u64.checked_shl(bit).unwrap_or(0);
+            }
+        }
+        None
     }
 
     /// A thread entered the kernel on this core with these registers
@@ -834,13 +896,68 @@ impl<C: Cpu> Hardware for Machine<C> {
         registers::from_words(words).is_some_and(|given| registers::clean(&given).is_ok())
     }
 
-    // The interrupt table of a group and the vectors of a core are
-    // the next step of the hardware layer (design §5e, H5-16): until
-    // then the kernel is given no vectors, so no handler is made and
-    // neither of these is reached.
-    fn irq_set(&mut self, _: &columen_core::Irq, _: bool) {}
+    /// The entries are written into the group's table at once: on,
+    /// each sends what names it to the handler's core at the
+    /// handler's vector; off, each refuses. A core whose number at
+    /// the interrupt controller a narrow entry cannot hold is never
+    /// named here: the boot gives the kernel no vectors then.
+    fn irq_set(&mut self, irq: &columen_core::Irq, on: bool) {
+        let entry = if on {
+            let vector = FIRST_HANDLER_VECTOR.checked_add(irq.vector);
+            let to = self.cores.get(usize::from(irq.core)).copied();
+            let entry = to
+                .filter(|_| u32::from(irq.core) < self.count && irq.vector < HANDLER_VECTORS)
+                .zip(vector)
+                .and_then(|(to, vector)| amdvi::interrupt_entry(to, vector));
+            match entry {
+                Some(entry) => entry,
+                None => {
+                    self.fail(Broken::BadObject);
+                    return;
+                }
+            }
+        } else {
+            amdvi::INTERRUPT_REFUSED
+        };
+        let table = self
+            .interrupts
+            .and_then(|base| iommu::interrupt_table(base.get(), irq.group));
+        let Some(table) = table else {
+            self.fail(Broken::BadObject);
+            return;
+        };
+        for n in 0..irq.count {
+            let index = irq.index.checked_add(n);
+            let written = index.is_some_and(|i| {
+                iommu::set_interrupt(&mut Through(&mut self.cpu), table, i, entry)
+            });
+            if !written {
+                self.fail(Broken::BadObject);
+                return;
+            }
+        }
+    }
 
-    fn irq_forget(&mut self, _: &columen_core::Irq) {}
+    /// Every unit is told to read again the table of every number
+    /// the group's functions speak under. A function is kept once
+    /// for each unit of its segment, and every unit is told each
+    /// time: no command goes to one unit alone (review of 81ffda4).
+    fn irq_forget(&mut self, irq: &columen_core::Irq) {
+        let (at, count) = self.functions.unwrap_or((0, 0));
+        for n in 0..u64::from(count) {
+            let word = n
+                .checked_mul(8)
+                .and_then(|offset| at.checked_add(offset))
+                .map(|at| self.cpu.load_word(at));
+            let Some(function) = word.and_then(iommu::Function::read) else {
+                self.fail(Broken::BadObject);
+                return;
+            };
+            if function.group == irq.group {
+                self.command_all(amdvi::invalidate_interrupts(function.id));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -858,6 +975,10 @@ mod tests {
     use std::collections::BTreeMap;
     use std::vec;
     use std::vec::Vec;
+
+    /// Where the recorder keeps what a model-specific register
+    /// reads as, among its words.
+    const MSRS: u64 = 0xffff_0000_0000_0000;
 
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     enum Did {
@@ -891,6 +1012,9 @@ mod tests {
         }
         fn write_msr(&mut self, msr: u32, value: u64) {
             self.did.push(Did::Msr(msr, value));
+        }
+        fn read_msr(&self, msr: u32) -> u64 {
+            self.load_word(MSRS + u64::from(msr))
         }
         fn save(&mut self, area: u64, mask: u64) {
             self.did.push(Did::Save(area, mask));
@@ -953,6 +1077,7 @@ mod tests {
                 units,
                 functions: None,
                 watches: None,
+                interrupts: None,
             },
         )
         .unwrap()
@@ -1077,6 +1202,7 @@ mod tests {
                 units: &[],
                 functions: None,
                 watches: None,
+                interrupts: None,
             },
         )
         .unwrap();
@@ -1124,6 +1250,7 @@ mod tests {
                     units: &[UNIT],
                     functions: None,
                     watches: Some((KEPT, count)),
+                    interrupts: None,
                 },
             )
             .unwrap();
@@ -1214,6 +1341,7 @@ mod tests {
             units: &[],
             functions: None,
             watches: None,
+            interrupts: None,
         };
         let made = |s: Setup<'_>| Machine::new(Recorder::default(), &s).is_some();
         assert!(made(setup(2, &IDS, KERNEL_ROOT)));
@@ -1228,6 +1356,7 @@ mod tests {
             units: &units[..n],
             functions: None,
             watches: None,
+            interrupts: None,
             ..setup(0, &IDS, KERNEL_ROOT)
         };
         assert!(Machine::new(Recorder::default(), &with(8)).is_some());
@@ -1751,5 +1880,183 @@ mod tests {
         assert!(!took(&mut m)
             .iter()
             .any(|d| matches!(d, Did::Store(at, _) if (UNIT.table..UNIT.commands).contains(at))));
+    }
+    const TABLES: u64 = 0x7300_0000;
+
+    /// A handler's entries of its group's table name the handler's
+    /// core by its number at the interrupt controller and the
+    /// processor's vector for the kernel's, each entry in its own
+    /// half of a word with the other half as it was; off, they
+    /// refuse. A core a narrow entry cannot name, a machine without
+    /// tables and an entry beyond the table are faults of the
+    /// kernel's, and nothing is written for the first two.
+    #[test]
+    fn a_handlers_entries_name_its_core_and_vector_and_refuse_when_off() {
+        use columen_core::Irq;
+        let mut m = machine(0, &[UNIT]);
+        m.interrupts = core::num::NonZeroU64::new(TABLES);
+        let table = TABLES + 3 * 256;
+        let other = 0x1111_2222_3333_4444u64;
+        for word in 0..32 {
+            m.cpu_mut().words.insert(table + 8 * word, other);
+        }
+        let span = Irq {
+            group: 3,
+            index: 4,
+            count: 4,
+            core: 1,
+            vector: 5,
+        };
+        let entry = u64::from(amdvi::interrupt_entry(0x21, 0x35).unwrap());
+        assert_eq!(entry, 0x0035_2101);
+        m.irq_set(&span, true);
+        let words = |m: &Machine<Recorder>| -> Vec<u64> {
+            (0..32).map(|w| m.cpu().load_word(table + 8 * w)).collect()
+        };
+        let mut expected = vec![other; 32];
+        expected[2] = entry << 32 | entry;
+        expected[3] = entry << 32 | entry;
+        assert_eq!(words(&m), expected);
+        // One entry, the upper half of its word.
+        let one = Irq {
+            group: 3,
+            index: 63,
+            count: 1,
+            core: 0,
+            vector: 127,
+        };
+        m.irq_set(&one, true);
+        expected[31] = 0x00af_0001 << 32 | (other & 0xffff_ffff);
+        assert_eq!(words(&m), expected);
+        // And the lower half beside it, which leaves the upper.
+        let beside = Irq {
+            index: 62,
+            vector: 0,
+            ..one
+        };
+        m.irq_set(&beside, true);
+        expected[31] = 0x00af_0001 << 32 | 0x0030_0001;
+        assert_eq!(words(&m), expected);
+        m.irq_set(&span, false);
+        expected[2] = 0;
+        expected[3] = 0;
+        assert_eq!(words(&m), expected);
+        assert_eq!(m.broken(), None);
+        // Nothing but the group's table was written.
+        assert!(took(&mut m)
+            .iter()
+            .all(|d| matches!(d, Did::Store(at, _) if (table..table + 256).contains(at))));
+
+        // The third core's number is beyond a narrow entry.
+        let far = Irq { core: 2, ..span };
+        m.irq_set(&far, true);
+        assert_eq!(m.broken(), Some(Broken::BadObject));
+        assert!(took(&mut m).is_empty());
+        // Off needs no core's number.
+        let mut m = machine(0, &[UNIT]);
+        m.interrupts = core::num::NonZeroU64::new(TABLES);
+        m.irq_set(&far, false);
+        assert_eq!(m.broken(), None);
+        // A core there is none of, a vector there is none of.
+        for bad in [
+            Irq { core: 3, ..span },
+            Irq {
+                vector: 128,
+                ..span
+            },
+        ] {
+            let mut m = machine(0, &[UNIT]);
+            m.interrupts = core::num::NonZeroU64::new(TABLES);
+            m.irq_set(&bad, true);
+            assert_eq!(m.broken(), Some(Broken::BadObject), "{bad:?}");
+            assert!(took(&mut m).is_empty());
+        }
+        // Beyond the table.
+        let mut m = machine(0, &[UNIT]);
+        m.interrupts = core::num::NonZeroU64::new(TABLES);
+        let beyond = Irq {
+            index: 63,
+            count: 2,
+            ..span
+        };
+        m.irq_set(&beyond, true);
+        assert_eq!(m.broken(), Some(Broken::BadObject));
+        // No tables.
+        let mut m = machine(0, &[UNIT]);
+        m.irq_set(&span, true);
+        assert_eq!(m.broken(), Some(Broken::BadObject));
+        assert!(took(&mut m).is_empty());
+    }
+
+    /// Every unit is told to read the interrupt table again under
+    /// each number the group's functions speak under, and under no
+    /// other group's.
+    #[test]
+    fn the_units_are_told_to_read_a_groups_interrupt_table_again() {
+        use columen_core::Irq;
+        let mut m = machine(0, &[UNIT]);
+        with_functions(&mut m);
+        let tail = UNIT.registers + 0x2008;
+        let irq = Irq {
+            group: 3,
+            index: 0,
+            count: 1,
+            core: 0,
+            vector: 0,
+        };
+        m.irq_forget(&irq);
+        let mut expected = Vec::new();
+        for (n, id) in [0x0810u16, 0x0811].into_iter().enumerate() {
+            let command = amdvi::invalidate_interrupts(id);
+            let at = UNIT.commands + 16 * n as u64;
+            expected.extend([
+                Did::Store(at, command[0]),
+                Did::Store(at + 8, command[1]),
+                Did::Store(tail, 16 * (n as u64 + 1)),
+            ]);
+        }
+        assert_eq!(took(&mut m), expected);
+        m.irq_forget(&Irq { group: 9, ..irq });
+        assert!(took(&mut m).is_empty());
+        assert_eq!(m.broken(), None);
+        // A kept word that is no function's.
+        m.cpu_mut().words.insert(FUNCTIONS + 8, 7);
+        m.irq_forget(&irq);
+        assert_eq!(m.broken(), Some(Broken::BadObject));
+    }
+
+    /// What the interrupt controller has in service of the vectors
+    /// for handlers, highest first, by the kernel's number; the
+    /// processor's own vectors, the old controllers' and the
+    /// kernel's are not such.
+    #[test]
+    fn the_controller_says_which_handler_vector_is_in_service() {
+        let in_service = |vectors: &[u8]| {
+            let mut m = machine(0, &[]);
+            for v in vectors {
+                let register = MSRS + 0x810 + u64::from(v / 32);
+                let was = m.cpu().load_word(register);
+                m.cpu_mut().words.insert(register, was | 1 << (v % 32));
+            }
+            let found = m.in_service();
+            assert!(took(&mut m).is_empty());
+            found
+        };
+        assert_eq!(in_service(&[]), None);
+        assert_eq!(in_service(&[0x30]), Some(0));
+        assert_eq!(in_service(&[0xaf]), Some(127));
+        assert_eq!(in_service(&[0x30, 0x41, 0x40]), Some(0x11));
+        assert_eq!(in_service(&[0x5f, 0x60, 0x7f, 0x80]), Some(0x50));
+        for other in [0u8, 0x1f, 0x20, 0x27, 0x2f, 0xb0, 0xbf, 0xef, 0xf0, 0xff] {
+            assert_eq!(in_service(&[other]), None, "{other:#x}");
+            assert_eq!(in_service(&[other, 0x33]), Some(3), "{other:#x}");
+        }
+        for v in 0x30..=0xafu8 {
+            assert_eq!(in_service(&[v]), Some(v - 0x30));
+            assert_eq!(handler_vector(u64::from(v)), Some(v - 0x30));
+        }
+        assert_eq!(handler_vector(0x2f), None);
+        assert_eq!(handler_vector(0xb0), None);
+        assert_eq!(handler_vector(0x130), None);
     }
 }

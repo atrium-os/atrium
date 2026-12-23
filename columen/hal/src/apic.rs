@@ -19,6 +19,10 @@ pub mod msr {
     pub const TASK_PRIORITY: u32 = 0x808;
     /// Written to say an interrupt was handled.
     pub const END: u32 = 0x80b;
+    /// The first of the eight registers that say which vectors'
+    /// interrupts the processor has taken and not yet said were
+    /// handled: 32 vectors each, the lowest in the lowest bit.
+    pub const IN_SERVICE: u32 = 0x810;
     /// The spurious vector, and the controller's software switch.
     pub const SPURIOUS: u32 = 0x80f;
     /// The command that interrupts another processor.

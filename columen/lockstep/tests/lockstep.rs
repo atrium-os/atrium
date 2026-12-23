@@ -3075,6 +3075,9 @@ impl columen_hal::x86_64::Cpu for Told {
     fn write_msr(&mut self, msr: u32, value: u64) {
         self.did.push(Did::Msr(msr, value));
     }
+    fn read_msr(&self, _: u32) -> u64 {
+        0
+    }
     fn save(&mut self, area: u64, mask: u64) {
         self.did.push(Did::Save(area, mask));
     }
@@ -3149,6 +3152,7 @@ impl Under {
                         units: &[],
                         functions: None,
                         watches: None,
+                        interrupts: None,
                     },
                 )
                 .unwrap()
@@ -12494,4 +12498,32 @@ fn a_device_revoked_with_many_handlers_unbinds_them_a_record_at_a_time() {
         }
     }
     assert_eq!(w.cored().seen.arrived_delivered, before);
+}
+
+/// The handler's copy as the last capability to its Device: whoever
+/// issued the Device deletes its own capability, and the copy is the
+/// only one left (no other handler can be bound then, each holds a
+/// copy). Deleting the handler ends the Device in the same call,
+/// which only takes it out of its domain: one record, the group
+/// issued again when the IOMMU has answered.
+#[test]
+fn a_handlers_copy_that_is_the_last_capability_takes_the_device_with_it() {
+    let (mut w, first, second) = irq_world();
+    let (device, handler) = (slot(first, 0), slot(first, 2));
+    let device_object = object(&w, device);
+    assert_eq!(by(&mut w, 0, Op::Delete(device, 100)), JoinOutcome::Done);
+    assert!(w.headers.contains_key(&device_object.0));
+    assert!(w.fire(0, 0));
+    assert_eq!(
+        by(&mut w, 0, Op::Delete(handler, 100)),
+        JoinOutcome::Waiting
+    );
+    assert!(!w.headers.contains_key(&device_object.0));
+    assert!(!w.fire(0, 0));
+    let again = Op::IssueDevice(S::iommu_control_slot(), 0, slot(second, 0));
+    assert_eq!(by(&mut w, 1, again.clone()), JoinOutcome::Busy);
+    assert!(w.settle_one(0).unwrap());
+    assert_eq!(by(&mut w, 1, again), JoinOutcome::Done);
+    assert!(w.arrive(1, 0));
+    assert_eq!(w.cored().seen.arrived_delivered, 0);
 }

@@ -285,8 +285,12 @@ impl Registers for Core {
         let (low, high): (u32, u32);
         // SAFETY: RDMSR of a register the processor has changes
         // nothing. The callers name EFER and the page attribute
-        // table, which every 64-bit processor has, and the supervisor state register, only on
-        // a processor that has `XSAVES`.
+        // table, which every 64-bit processor has, the supervisor
+        // state register, only on a processor that has `XSAVES`,
+        // and the in-service registers of the local interrupt
+        // controller (`Cpu::read_msr` in `entry.rs`), only after
+        // the boot has put the controller in the mode that has its
+        // registers there.
         unsafe {
             asm!("rdmsr", in("ecx") number, out("eax") low, out("edx") high,
                  options(nomem, nostack, preserves_flags));

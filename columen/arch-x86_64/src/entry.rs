@@ -701,6 +701,13 @@ impl columen_hal::x86_64::Cpu for Core {
         }
     }
 
+    fn read_msr(&self, msr: u32) -> u64 {
+        // The hardware layer's machine reads the registers of the
+        // local interrupt controller that say what is in service,
+        // which the controller has in the mode the boot put it in.
+        columen_hal::features::control::Registers::msr(self, msr)
+    }
+
     fn write_msr(&mut self, msr: u32, value: u64) {
         let low = (value & 0xffff_ffff) as u32;
         let high = (value >> 32) as u32;

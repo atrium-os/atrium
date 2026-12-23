@@ -4032,6 +4032,55 @@ Review of 2de36fe (no High). Asked for and built:
     the record is retired, with the group rule left on) was found
     only after a hand case was added for it. The model's 21 plants
     are found again after its changes.
+    **Reviewed at 497be7a (arrive and arrived read; no High).** The
+    lock on every arrival is accepted, with no unlocked word: a
+    driver makes its device take the lock about 1 + 3 times for each
+    `Ack`, plus what was on its way before the IOMMU forgot, a small
+    constant over what any program gets by making calls. **C-H5-31
+    closes on the storm run under KVM**, which has to measure
+    `arrive`'s hold of the lock (worst and median), the wait for the
+    lock another core's calls see during the storm against a run
+    without it, and the arrivals counted after the storm mark is set,
+    which must stay small and not grow with the storm's length.
+    **Measured 2026-12-23** (Vaahana with KVM on the box, commit
+    4089177, three runs with three processors and one with 16; table
+    in the hal spec §5e, "Under KVM"): of 20,000 unanswered messages
+    18 to 46 passed before the entries were off; `arrive`'s hold of
+    the lock was at most 14,608 to 43,956 counts of the time counter,
+    half under 4,096 to 8,192; the wait for the lock by another
+    core's 514 entries was at most 308 to 880 counts with the device
+    quiet and 19,492 to 48,576 in the storm, half under 64 to 256 in
+    both. The box was loaded (3.5 to 8). For the review to close.
+    - **C-H5-34 (Medium, a check).** `arrive` answers a fault when
+      the core has a record of its own. That is right only if no
+      interrupt is taken while a core has a record. It is so by how
+      the image is built: the one place the kernel sets the interrupt
+      flag is the halt of a core with nothing to do
+      (`columen_idle`), and a call that waits for answers polls with
+      the flag clear until its record is retired, never reaching
+      that halt. Owed with the hardware layer's step, where a
+      device's interrupt first arrives: the invariant in the spec
+      (a core has a record only with its interrupt flag clear), a
+      check of the flag where the wait polls, and the plant (the
+      flag set in the wait loop: the machine must stop with that
+      said, not at `arrive`).
+      **Built with the hardware layer's step** (hal spec §5e, "H5-16
+      as built in the hardware layer"): the invariant is in the spec,
+      the image checks the flag each time a waiting call takes the
+      lock again, and with the flag set in the wait loop six boots of
+      the smoke run stop with "interrupts were on where a call waits
+      for other cores", none at `arrive`. For the review to close.
+    - **C-H5-35 (Low, a check): closed by the count.** A handler's
+      copy can be the last capability to its Device only when no
+      other handler is bound to it, since each bound handler holds a
+      copy; what the leaf round then does is take the Device out of
+      its domain, which does not go round again. Test: the issuer
+      deletes its Device capability, then the handler is deleted
+      (`a_handlers_copy_that_is_the_last_capability_takes_the_device_with_it`).
+    - **Least privilege (taken).** The handler's copy of the Device
+      capability carries no right at all (it had read and write);
+      its copy of the notification's carried the write right alone
+      already.
   - **The smoke run under Vaahana (mine, 2026-12-23; Shankar: Columen
     uses Vaahana instead of QEMU).** `scripts/columen-smoke.sh`
     boots under Vaahana with KVM where there is KVM and falls back

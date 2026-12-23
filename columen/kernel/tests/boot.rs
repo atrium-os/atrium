@@ -2827,6 +2827,7 @@ mod first_cell {
                 units: &[],
                 functions: None,
                 watches: None,
+                interrupts: None,
             },
         )
         .unwrap()
@@ -2836,6 +2837,9 @@ mod first_cell {
         fn write_root(&mut self, _: columen_hal::x86_64::TopTable) {}
         fn forget_page(&mut self, _: u64) {}
         fn write_msr(&mut self, _: u32, _: u64) {}
+        fn read_msr(&self, _: u32) -> u64 {
+            0
+        }
         fn save(&mut self, _: u64, _: u64) {}
         fn restore(&mut self, _: u64, _: u64) -> bool {
             true
@@ -3563,6 +3567,9 @@ mod first_cell {
         fn write_msr(&mut self, msr: u32, value: u64) {
             self.msrs.push((msr, value));
         }
+        fn read_msr(&self, _: u32) -> u64 {
+            0
+        }
         fn save(&mut self, _: u64, _: u64) {}
         fn restore(&mut self, _: u64, _: u64) -> bool {
             !self.refuses
@@ -3634,7 +3641,8 @@ mod first_cell {
         cores: &[u32],
     ) -> Runs {
         let started = b.facts.started;
-        let (units, functions, watches) = columen_kernel::iommu::driven(started.as_ref());
+        let (units, functions, watches, interrupts) =
+            columen_kernel::iommu::driven(started.as_ref());
         let cpu = Wired {
             memory: m.memory.clone(),
             roots: Vec::new(),
@@ -3657,6 +3665,7 @@ mod first_cell {
                 units,
                 functions,
                 watches,
+                interrupts,
             },
         )
         .unwrap();
@@ -4060,20 +4069,25 @@ mod first_cell {
         (domain, device, number)
     }
 
-    /// A program reaches the calls about interrupts. The IrqControl
-    /// capability is among those the root task is told of. Each word
-    /// of `IssueHandler` is read as its row says; with everything
-    /// else right the answer is `NoVector`, because this kernel gives
-    /// its cores no vectors until the hardware layer delivers a
-    /// device's interrupt. So no handler exists, and the two calls
-    /// made on one are refused by kind.
+    /// A device's interrupt from the table to the driver, by the calls
+    /// a program makes. The IrqControl capability is among those the
+    /// root task is told of. A handler's entry of its group's table
+    /// refuses until the handler has a notification, then names the
+    /// handler's core and a vector for handlers; an arrival there
+    /// sets the notification's bit and the interrupt controller is
+    /// told; arrivals nobody answers are counted, and at the limit
+    /// the entry refuses again and the unit is told to read the
+    /// table, until `Ack`. Revoking the device ends it: the entry
+    /// refuses, the unit is told and waited for, and what still
+    /// arrives at the vector is nobody's and passed over.
     #[test]
-    fn a_program_reaches_the_calls_about_interrupts() {
+    fn a_devices_interrupt_goes_from_its_groups_table_to_its_handlers_notification() {
+        use columen_hal::amdvi;
         let mut w = runs_with_an_iommu();
-        let (_, device, _) = with_a_device(&mut w);
+        let (_, device, number) = with_a_device(&mut w);
         let untyped = w.cell.from;
         let [control, iommu] = [w.b.told.controls[3], w.b.told.controls[1]];
-        let [handler, bell] = w.free(2)[..] else {
+        let [handler, bell, other] = w.free(3)[..] else {
             panic!()
         };
         let kind = u64::from(ObjectType::Notification.raw());
@@ -4084,10 +4098,10 @@ mod first_cell {
         let issue =
             |w: &mut Runs, words: &[u64]| w.call(control, Method::IrqControlIssueHandler, words);
         let right = [root(untyped), root(device), 0, 1, 0, root(handler)];
-        assert_eq!(issue(&mut w, &right), error(Error::NoVector));
-        // One word too few.
+        // One word too few, and each word wrong in turn.
         assert_eq!(issue(&mut w, &right[..5]), error(Error::BadArgument));
         for (word, with, answer) in [
+            (0, root(bell), Error::WrongKind),
             (1, root(bell), Error::WrongKind),
             (1, root(handler), Error::EmptySlot),
             (2, 64, Error::BadArgument),
@@ -4095,8 +4109,9 @@ mod first_cell {
             (3, 0, Error::BadArgument),
             (3, 3, Error::BadArgument),
             (3, 64, Error::BadArgument),
+            (4, 2, Error::BadArgument),
             (4, 1 << 8, Error::BadArgument),
-            (4, 255, Error::BadArgument),
+            (5, root(bell), Error::OccupiedSlot),
         ] {
             let mut words = right;
             words[word] = with;
@@ -4106,13 +4121,6 @@ mod first_cell {
         let mut odd = right;
         (odd[2], odd[3]) = (1, 2);
         assert_eq!(issue(&mut w, &odd), error(Error::BadArgument));
-        // The vector is looked for before the memory and the slot the
-        // handler would go to are judged, as in the model.
-        for word in [0, 5] {
-            let mut words = right;
-            words[word] = root(bell);
-            assert_eq!(issue(&mut w, &words), error(Error::NoVector));
-        }
         // Made on something that is not the control, and the calls of
         // a handler made on something that is no handler.
         assert_eq!(
@@ -4126,6 +4134,128 @@ mod first_cell {
             assert_eq!(w.call(control, method, words), error(Error::BadMethod));
             assert_eq!(w.call(bell, method, words), error(Error::BadMethod));
         }
+
+        let started = w.b.facts.started.unwrap();
+        let unit = started.units().next().unwrap();
+        // Entry `index` of group 0's table.
+        let entry = |w: &Runs, index: u64| {
+            let word = w.m.memory.load(started.interrupts + 8 * (index / 2));
+            (word >> (32 * (index % 2))) as u32
+        };
+        // How often the unit was told to read the function's table
+        // again.
+        let told = |w: &Runs| {
+            (0..256u64)
+                .filter(|n| {
+                    let at = unit.commands + 16 * n;
+                    [w.m.memory.load(at), w.m.memory.load(at + 8)]
+                        == amdvi::invalidate_interrupts(number)
+                })
+                .count()
+        };
+        let arrives = |w: &mut Runs, vector: u8| {
+            let before = w.hw.cpu().msrs.len();
+            let (went, _) = w.enter(Entry::Interrupt(vector), ENTRY, &[], |_| panic!());
+            assert_eq!(went, Went::Back);
+            // The controller is told, once, whatever came of it.
+            assert_eq!(
+                w.hw.cpu().msrs[before..],
+                [(columen_hal::apic::msr::END, 0)]
+            );
+        };
+        let waits = |w: &mut Runs| {
+            let set = [(TRAP, Trap::Wait.raw()), (CAPABILITY, root(bell))];
+            let (went, r) = w.enter(Entry::Call, CALL_FROM, &set, |_| panic!());
+            assert_eq!(went, Went::Back);
+            let r = r.unwrap();
+            (
+                r.general[usize::from(TRAP.raw())],
+                r.general[usize::from(CAPABILITY.raw())],
+            )
+        };
+        let state = |w: &Runs| {
+            let h = cap(&w.b, handler).unwrap().object;
+            let s = h.irq_state(w.b.kernel.mem()).unwrap();
+            (s.pending, s.arrivals, s.stormed)
+        };
+
+        // Bound, with no notification: the entry refuses still.
+        let before = told(&w);
+        assert_eq!(issue(&mut w, &right), 0);
+        // The entry has its handler; another entry does not go into
+        // a slot that is taken.
+        let mut elsewhere = right;
+        elsewhere[5] = root(other);
+        assert_eq!(issue(&mut w, &elsewhere), error(Error::AlreadyBound));
+        let mut next = right;
+        next[2] = 1;
+        assert_eq!(issue(&mut w, &next), error(Error::OccupiedSlot));
+        assert_eq!(entry(&w, 0), amdvi::INTERRUPT_REFUSED);
+        assert_eq!(
+            w.call(handler, Method::IrqHandlerSetNotification, &[root(bell)]),
+            0
+        );
+        // Core 0 is the processor numbered 0 at the controllers; the
+        // first vector of a core for handlers is 0x30.
+        assert_eq!(Some(entry(&w, 0)), amdvi::interrupt_entry(0, 0x30));
+        assert_eq!(entry(&w, 0), 0x0030_0001);
+        assert_eq!(entry(&w, 1), amdvi::INTERRUPT_REFUSED);
+        assert_eq!(
+            w.call(handler, Method::IrqHandlerSetNotification, &[root(bell)]),
+            error(Error::AlreadyBound)
+        );
+        assert_eq!(told(&w), before);
+
+        // It arrives while the program runs: the bit is there.
+        arrives(&mut w, 0x30);
+        assert_eq!(state(&w), (true, 0, false));
+        assert_eq!(waits(&mut w), (0, 1));
+        // Nobody answers: the next are counted and set nothing, and
+        // at the limit the entry is off and the unit told.
+        for n in 1..columen_core::MOST_UNANSWERED {
+            arrives(&mut w, 0x30);
+            assert_eq!(state(&w), (true, n, false));
+            assert_eq!(entry(&w, 0), 0x0030_0001);
+        }
+        arrives(&mut w, 0x30);
+        assert_eq!(state(&w), (true, columen_core::MOST_UNANSWERED, true));
+        assert_eq!(entry(&w, 0), amdvi::INTERRUPT_REFUSED);
+        assert_eq!(told(&w), before + 1);
+        // What the unit still sends from what it had read counts no
+        // further.
+        arrives(&mut w, 0x30);
+        assert_eq!(state(&w), (true, columen_core::MOST_UNANSWERED, true));
+        // The driver answers: the entry is on again, and the next
+        // arrival is delivered.
+        assert_eq!(w.call(handler, Method::IrqHandlerAck, &[]), 0);
+        assert_eq!(state(&w), (false, 0, false));
+        assert_eq!(entry(&w, 0), 0x0030_0001);
+        arrives(&mut w, 0x30);
+        assert_eq!(waits(&mut w), (0, 1));
+        assert_eq!(w.call(handler, Method::IrqHandlerAck, &[]), 0);
+        // A vector for handlers that no handler has: passed over.
+        arrives(&mut w, 0x31);
+        arrives(&mut w, 0xaf);
+        assert_eq!(state(&w), (false, 0, false));
+
+        // The device is taken back: the handler's copy goes, the
+        // entry refuses, the unit is told and has answered when the
+        // call returns.
+        let cnode = columen_core::ROOT_CNODE_INDEX;
+        assert_eq!(w.call(cnode, Method::CNodeRevoke, &[u64::from(device)]), 0);
+        assert_eq!(entry(&w, 0), amdvi::INTERRUPT_REFUSED);
+        assert_eq!(told(&w), before + 2);
+        assert_eq!(
+            w.call(handler, Method::IrqHandlerAck, &[]),
+            error(Error::NotMapped)
+        );
+        arrives(&mut w, 0x30);
+        assert_eq!(
+            w.b.kernel.vector_names(0, 0),
+            Ok(None),
+            "the core names the handler no more"
+        );
+        assert_eq!(w.hw.broken(), None);
     }
 
     /// The first two words of a function's entry in the unit's table.
@@ -4736,6 +4866,7 @@ mod first_cell {
                 units: &[],
                 functions: None,
                 watches: None,
+                interrupts: None,
             },
         )
         .unwrap()
@@ -5130,6 +5261,7 @@ mod first_cell {
                 units: &[],
                 functions: None,
                 watches: None,
+                interrupts: None,
             },
         )
         .unwrap();
@@ -6332,8 +6464,24 @@ fn the_iommu_is_on_with_every_device_blocked_before_anything_is_handed_out() {
             (0x18, 0x1005),
             (0x2008, 16),
             (0x2008, 32),
+            // The three functions' interrupts are looked up: for each
+            // its entry and its table read again, then one wait.
+            (0x2008, 48),
+            (0x2008, 64),
+            (0x2008, 80),
+            (0x2008, 96),
+            (0x2008, 112),
+            (0x2008, 128),
+            (0x2008, 144),
         ]
     );
+    for (n, number) in [0x00u64, 0x08, 0x10].into_iter().enumerate() {
+        let at = unit.commands + 32 + 32 * n as u64;
+        assert_eq!(m.memory.load(at), 2 << 60 | number, "{number:#x}");
+        assert_eq!(m.memory.load(at + 16), 5 << 60 | number, "{number:#x}");
+    }
+    assert_eq!(m.memory.load(unit.commands + 128), wait[0]);
+    assert_eq!(m.memory.load(unit.commands + 136), 1);
     assert!(unit_writes[1].3 - unit_writes[0].3 > 65536 * 4);
     // It was waited for until it had stopped, before its table's
     // address was changed.
@@ -6353,12 +6501,17 @@ fn the_iommu_is_on_with_every_device_blocked_before_anything_is_handed_out() {
     assert_eq!(m.memory.load(unit.commands + 16), wait[0]);
     assert_eq!(m.memory.load(unit.commands + 24), 1);
     // Every entry blocks; the answer word is nought again for the
-    // kernel's own numbers.
+    // kernel's own numbers. (A function that is there has its
+    // interrupts looked up in a table that refuses them all: below.)
     for entry in [0u64, 1, 0x1234, 0xffff] {
         let words: Vec<u64> = (0..4)
             .map(|i| m.memory.load(unit.table + entry * 32 + i * 8))
             .collect();
-        assert_eq!(words, columen_hal::amdvi::blocked());
+        assert_eq!(words[..2], columen_hal::amdvi::blocked()[..2]);
+        assert_eq!(words[3], 0);
+        if entry != 0 {
+            assert_eq!(words, columen_hal::amdvi::blocked());
+        }
     }
     assert_eq!(m.memory.load(unit.answer), 0);
     assert_eq!(
@@ -6413,6 +6566,7 @@ fn the_iommu_is_on_with_every_device_blocked_before_anything_is_handed_out() {
             columen_kernel::iommu::UNIT_MEMORY
                 + columen_kernel::iommu::FUNCTION_MEMORY
                 + columen_kernel::iommu::WATCH_MEMORY
+                + columen_kernel::iommu::INTERRUPT_MEMORY
         )
     );
     // What is kept of the functions, after the unit's memory: every
@@ -6436,9 +6590,39 @@ fn the_iommu_is_on_with_every_device_blocked_before_anything_is_handed_out() {
     assert_eq!(said[1].bytes, 0x1000);
     let place = columen_core::Phys::new(said[1].base).unwrap();
     assert_eq!(columen_core::Mem::load(b.kernel.mem(), place), Ok(0));
-    let (units, functions, watches) = columen_kernel::iommu::driven(b.facts.started.as_ref());
+    let (units, functions, watches, interrupts) =
+        columen_kernel::iommu::driven(b.facts.started.as_ref());
     assert_eq!((units, functions), (&[unit][..], Some(started.kept)));
     assert_eq!(watches, Some(started.watched));
+    // The groups' interrupt tables, after what is read again: every
+    // function of a given group has its interrupts looked up in its
+    // group's table, by the third word of its entry, and every entry
+    // of every table refuses. Every other entry of the unit's table
+    // refuses without a table. The unit was told of each function
+    // and has answered: its answer word is back at nought.
+    let tables = interrupts.unwrap().get();
+    assert_eq!(
+        tables,
+        started.watched.0 + columen_kernel::iommu::WATCH_MEMORY
+    );
+    for n in 0..columen_kernel::iommu::INTERRUPT_MEMORY / 8 {
+        assert_eq!(m.memory.load(tables + 8 * n), 0);
+    }
+    let mut looked_up = std::collections::BTreeMap::new();
+    for n in 0..u64::from(count) {
+        let f = columen_hal::iommu::Function::read(m.memory.load(kept + 8 * n)).unwrap();
+        let table = tables + 256 * u64::from(f.group);
+        let third = m.memory.load(unit.table + 32 * u64::from(f.id) + 16);
+        assert_eq!(third, 1 | 6 << 1 | table | 2 << 60, "{f:?}");
+        assert_eq!(Some(third), columen_hal::amdvi::looked_up(table));
+        looked_up.insert(f.id, third);
+    }
+    for id in 0..=u16::MAX {
+        if !looked_up.contains_key(&id) {
+            assert_eq!(m.memory.load(unit.table + 32 * u64::from(id) + 16), 1);
+        }
+    }
+    assert_eq!(m.memory.load(unit.answer), 0);
     // What is read again of each group's path, after the functions'
     // words: for every group that is given out its functions' own
     // words at the least, each as configuration space reads now,
@@ -6456,7 +6640,10 @@ fn the_iommu_is_on_with_every_device_blocked_before_anything_is_handed_out() {
     }
     assert!(seen.iter().all(|n| (2..=128).contains(n)), "{seen:?}");
     assert_eq!(m.memory.load(watched + 16 * u64::from(watches)), 0);
-    assert_eq!(columen_kernel::iommu::driven(None), (&[][..], None, None));
+    assert_eq!(
+        columen_kernel::iommu::driven(None),
+        (&[][..], None, None, None)
+    );
     for at in [unit.table, unit.commands, unit.answer] {
         let at = columen_core::Phys::new(at).unwrap();
         assert!(columen_core::Mem::load(b.kernel.mem(), at).is_err());

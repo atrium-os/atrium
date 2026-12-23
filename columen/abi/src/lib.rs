@@ -1007,6 +1007,14 @@ pub mod test_image {
     /// read. A program is told this of every device, which only a
     /// test image's program may be.
     pub const EVENTS: u64 = 0x7e57_0040;
+    /// Say what the kernel measured since this was last asked, on
+    /// its log, and begin again: how many interrupts of devices the
+    /// kernel was told of and how long the kernel's lock was held
+    /// for one, and how many entries from programs there were and
+    /// how long one waited for the lock; of each the longest, and a
+    /// power of two that half of them were under, in counts of the
+    /// time counter. There is no answer.
+    pub const MEASURE: u64 = 0x7e57_0041;
     /// The code of a trap made outside the trap page.
     pub const OUTSIDE: u64 = 0x100;
     /// The code of a trap whose number is none.
