@@ -27,7 +27,7 @@
 #     says Monitor quit it;
 #   - with Monitor's system grant revoked, Usage refuses Monitor;
 #   - no panic.
-# Screenshots and logs land in out-dir. Ends "monitor: N ok, M failed"
+# The host needs python3 with Pillow. Screenshots and logs land in out-dir. Ends "monitor: N ok, M failed"
 # (scripts/lib/gate.sh).
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -40,7 +40,7 @@ K="-i $HOME/.ssh/fresco_bsd_ed25519 -o StrictHostKeyChecking=no -o UserKnownHost
 V() { VSSH_CONNECT_TIMEOUT=30 "$ROOT/scripts/vssh" "$@"; }
 get() { scp -q $K -P 2222 "root@localhost:$1" "$2"; }
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin monitor 24
+gate_begin monitor 25
 T=/tmp/mon
 PLOG=/var/log/atrium/portcullisd-monitor.log
 logs() {
@@ -51,6 +51,7 @@ die() { logs; gate_abort "$1"; }
 mkdir -p "$OUT"
 rm -f "$OUT"/*.png
 
+python3 -c 'import PIL' 2>/dev/null || die "the host needs python3 with Pillow"
 V 'test -x /root/am/atrium-portcullisd-jclient && id alice >/dev/null' || die "run vm-automount-check.sh first"
 V 'pgrep -qf atrium-jaild || service atrium-jaild start; sleep 2; pgrep -qf atrium-jaild' >/dev/null 2>&1 || die "jaild is not running"
 V "pkill -x atrium-monitor; pkill -x atrium-clock; pkill -x forum-wm; pkill -x frescod; pkill -x portcullisd; sleep 2; true"
@@ -172,7 +173,7 @@ check "Clock's own uid is refused Usage, and portcullisd says so" $(( r0 + 1 )) 
 Q=$(AS quit $CI)
 echo "$Q" | grep -qi 'window' && ok "from alice's shell, Clock (a window) isn't quit ($Q)" || bad "quit from a shell: [$Q]"
 Q=$(AS quit $CI --force)
-[ -n "$Q" ] && V "pgrep -x atrium-clock >/dev/null" && ok "nor force quit ($Q)" || bad "force quit from a shell: [$Q]"
+echo "$Q" | grep -q 'force quit only from System Monitor' && V "pgrep -x atrium-clock >/dev/null" && ok "nor force quit ($Q)" || bad "force quit from a shell: [$Q]"
 check "Clock still runs" "$CPID" "$(V "pgrep -x atrium-clock | head -1")"
 S=$(V "su -m alice -c 'portcullis stats --json'" 2>&1)
 echo "  $S" | head -c 400; echo
@@ -190,20 +191,34 @@ MJ=$(V "ps -o jid= -p $MPID" | tr -d ' ')
 CJ=$(V "ps -o jid= -p $CPID" | tr -d ' ')
 case "$MU:$MJ" in :*|0:*|$ALICE:*|*:0|*:|*:$CJ) bad "Monitor runs as uid [$MU] in jail [$MJ] (Clock's is $CJ)" ;; *) ok "Monitor in a jail of its own ($MJ) as its own uid ($MU)" ;; esac
 sleep 6
-check "Usage answers Monitor (no refusal)" 0 "$(V "grep -c 'Usage REFUSED to uid $MU:' $PLOG" | tr -d ' ')"
 shot 4 monitor-0-window
 ML=$(surfs | sort -n -k1 | tail -1)
 set -- $(geom "$ML")
 [ -n "${4:-}" ] || die "no Monitor window: $(surfs | tr '\n' ';')"
 MX=$3; MY=$4
+# Offsets are Pergola points; the output's scale turns them into pixels.
+SCALE=$(V "grep -o 'at scale [0-9]*' $T/frescod.log | tail -1 | awk '{print \$3}'"); SCALE=${SCALE:-1000}
+px() { echo $(( $1 * SCALE / 1000 )); }
 focus_line "$ML"
 # Sort by App (its heading, under the 38 high header): Clock comes before
 # System Monitor. Then Clock's row, the first under the 30 high heading row.
-press $(( MX + 60 )) $(( MY + 38 + 15 ))
-press $(( MX + 60 )) $(( MY + 38 + 30 + 14 ))
+press $(( MX + $(px 60) )) $(( MY + $(px 53) ))
+press $(( MX + $(px 60) )) $(( MY + $(px 82) ))
 shot 3 monitor-1-clock-chosen
 key 0x4C 2                                   # Shift+Delete: Force Quit asks
 shot 2 monitor-2-asks
+# The band (40 high under the 38 high header) shows only with a row
+# chosen: the row click landed. Compared over the heading row's place,
+# which nothing else changes (the rows' numbers change every second).
+BAND=$(python3 -I - "$OUT/monitor-1-clock-chosen.png" "$OUT/monitor-2-asks.png" $MX $(( MY + $(px 40) )) $(( MX + $(px 400) )) $(( MY + $(px 66) )) <<'PY' 2>&1
+import sys
+from PIL import Image, ImageChops
+a, b = (Image.open(f).convert("RGB") for f in sys.argv[1:3])
+box = tuple(int(v) for v in sys.argv[3:7])
+print("yes" if ImageChops.difference(a.crop(box), b.crop(box)).convert("L").point(lambda v: 255 if v > 24 else 0).getbbox() else "no")
+PY
+)
+check "Shift+Delete on the chosen row asks first (the band shows)" yes "$BAND"
 key 0x29                                     # Escape
 sleep 2
 check "Shift+Delete then Escape quits nothing" "$CPID" "$(V "pgrep -x atrium-clock | head -1")"
@@ -212,6 +227,9 @@ logwait $PLOG "quit org.atrium.clock (personal) for uid $MU" 20 && ok "Delete on
     || bad "no quit: $(V "grep -E 'QuitApp|quit' $PLOG | tail -3" | tr '\n' ';')"
 i=0; while [ $i -lt 10 ] && V "pgrep -x atrium-clock >/dev/null"; do sleep 1; i=$((i+1)); done
 check "and Clock has ended" "" "$(V "pgrep -x atrium-clock")"
+# The quit is the positive control: Monitor could only name Clock's
+# instance from a Usage answer.
+check "Usage answered Monitor and never refused it" "1 0" "$(V "grep -c 'quit org.atrium.clock (personal) for uid $MU' $PLOG; grep -c 'Usage REFUSED to uid $MU:' $PLOG" | tr -d ' ' | tr '\n' ' ' | sed 's/ $//')"
 check "Monitor didn't quit itself" "$MPID" "$(V "pgrep -x atrium-monitor | head -1")"
 shot 4 monitor-3-after-quit
 
