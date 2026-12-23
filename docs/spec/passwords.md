@@ -481,7 +481,7 @@ in a real arcad (both are mounted read-only now: `/etc/atrium`, not the
 one file, so arcad starts where no grant exists yet); and jaild refused
 arcad's `ARCA_PASSWORDS`. Review Lows: the manifest read is capped at
 1 MiB (8a85aeb82); the system grants could move to their own directory so
-arcad needn't see the rest of `/etc/atrium` (not done). Section 10 now also
+arcad needn't see the rest of `/etc/atrium` (open: `/etc/atrium/policy.toml` is written or read by some 32 scripts and crates, so the move waits for a change that touches them all; what arcad sees there is policy and public keys, no secret). Section 10 now also
 answers Sigillum's request (a stand-in, `arca/arcad/examples/sigillum-stand-in.rs`,
 on sigillumd's socket, answering yes, no or a too-weak yes from a file and
 logging the asking uid and the words): Show, Delete and Put Back each wait
