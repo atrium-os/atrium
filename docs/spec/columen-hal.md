@@ -4066,6 +4066,18 @@ deadline is 30 seconds off) and `other-core-times-out` (a thread on another core
 times out there). On Vaahana's software machine in the cloud: 160 of 160, which is
 a check and not evidence of the processor's timer.
 
+**Under KVM** (the Ubuntu box, Vaahana 1187ad3 with KVM, ab108fe, 2026-12-23; logs
+`~/atrium-vm/columen-h4/committed-ab108fe/`; load about 5): the boot test three
+times, 160 of 160 each, the four timeout cases ok in every boot of every run. The
+counter makes 4,399,999,000 counts a second there. The storm that was owed at
+200,000 messages (C-H5-31's follow-up): 42, 39 and 22 of 200,000 passed before the
+switch-off, against 18, 34 and 46 of 20,000 before, so what passes does not grow
+with the storm's length; the lock was held for one device's interrupt 18,216,
+42,636 and 24,288 counts at most (half under 8,192), and an entry from a program
+waited for it 25,476, 47,608 and 35,816 counts at most (half under 64 to 128).
+Not measured: how late a timeout is (the test bounds it by a second), and the
+lateness of a deadline on a core that waits in a call (C-T-6).
+
 ## 11. How it is checked
 
 - `hal` is under the workspace lints (no `unsafe`, no panics, no unchecked arithmetic,

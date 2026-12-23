@@ -4015,7 +4015,9 @@ Review of 2de36fe (no High). Asked for and built:
     `retime` is the interrupt a record sends, the kernel is told
     the time at every entry, the `Wait` trap's deadline is in R10.
     13 of 13 planted faults found in `hal` and `kernel`, one in
-    the image by the boot test (160 checks). Owed: the rate page
+    the image by the boot test (160 checks). Under KVM on the box:
+    160 of 160 three times; the 200,000-message storm that was
+    owed passed 42, 39 and 22 messages. Owed: the rate page
     (C-T-2), the lateness of C-T-6 measured, a timer where
     TSC-deadline is absent.
   - **Budgets, a design note (mine, 2026-12-23; reviewed).** Kernel
