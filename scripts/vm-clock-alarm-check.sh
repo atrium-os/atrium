@@ -118,7 +118,7 @@ echo "$G" | grep -q 'manifest_hash' && ok "Clock installed, signed; alice allowe
 echo "=== frescod, praecod, the shelf, portcullisd"
 V "cd /tmp/clk && env FRESCOD_SPLIT=0 FRESCOD_HEADLESS_PNG=/tmp/clk/screen FRESCOD_SOCK=/atrium/sockets/fresco/fresco.sock FRESCOD_WM_SOCK=/tmp/clk/wm.sock \
    FRESCOD_INPUT_SOCK=/tmp/clk/inject.sock FRESCOD_ACTIVATION_SOCK=/tmp/clk/activation.sock FRESCOD_DEV_CAPS=all \
-   FRESCOD_INJECT_ACTIVATION=1 FRESCOD_ACTIVATION_UIDS=0 FRESCOD_NOTIFY_UIDS=$ALICE \
+   FRESCOD_INJECT_ACTIVATION=1 FRESCOD_ACTIVATION_UIDS=0 FRESCOD_NOTIFY_UIDS=$ALICE FRESCOD_FORUM_UID=$ALICE \
    daemon -f -o /tmp/clk/frescod.log $B/frescod </dev/null"
 i=0; while [ $i -lt 60 ] && ! V "test -S /atrium/sockets/fresco/fresco.sock"; do sleep 2; i=$((i+1)); done
 V "chmod 666 /tmp/clk/*.sock /atrium/sockets/fresco/fresco.sock" || die "frescod: $(V 'tail -3 /tmp/clk/frescod.log' | tr '\n' ';')"
@@ -215,12 +215,13 @@ idle=$(echo "$c0 $c1" | awk '{printf "%.2f", $2 - $1}')
 [ "$(echo "$idle" | awk '{print ($1 < 0.1)}')" = 1 ] && ok "idle, Clock waits (${idle} s of CPU in 10 s)" || bad "idle, Clock used ${idle} s of CPU in 10 s"
 
 # An alarm at the next whole minute at least 40 s off, guest time.
-due() { V "date -v+\$(( 100 - \$(date +%S) ))S +%H:%M"; }
+# 1SS - 100 is the seconds without a leading zero (sh reads 08 and 09 as bad octal).
+due() { V "date -v+\$(( 200 - 1\$(date +%S) ))S +%H:%M"; }
 
 echo "=== an alarm: Snooze on its card"
 D1=$(due)
 out=$(CL alarm add "$D1" --label Tea)
-echo "$out" | grep -qi "error\|refus" && bad "clock alarm add $D1: $out" || ok "clock alarm add $D1 ($out)"
+echo "$out" | grep -q "^Alarm [0-9]* at $D1" && ok "clock alarm add $D1 ($out)" || die "clock alarm add [$D1]: $out"
 CL alarms | grep -q "$D1" && ok "clock alarms lists it" || bad "clock alarms: $(CL alarms | tr '\n' ';')"
 wait_alog "from org.atrium.clock for alice taken" 150 && ok "Clock posted it and praecod took it from org.atrium.clock for alice" \
     || die "praecod took nothing: $(V "tail -5 $ALOG" | tr '\n' ';') clock: $(V "tail -3 $PLOG" | tr '\n' ';')"
@@ -244,8 +245,10 @@ shot 4 clock-3-snoozed
 
 echo "=== a second alarm: Stop on its card"
 D2=$(due)
-CL alarm add "$D2" --label Train >/dev/null
-wait_alog "from org.atrium.clock for alice taken" 150
+out=$(CL alarm add "$D2" --label Train)
+echo "$out" | grep -q "^Alarm [0-9]* at $D2" || bad "clock alarm add [$D2]: $out"
+taken() { V "grep -c 'from org.atrium.clock for alice taken' $ALOG" | tr -d ' '; }
+i=0; while [ $i -lt 150 ] && [ "$(taken)" -lt 2 ]; do sleep 3; i=$((i+3)); done
 T2=$(V "sed -n 's/.*praecod: alarm \([0-9]*\) from org.atrium.clock for alice taken.*/\1/p' $ALOG | tail -1")
 [ -n "$T2" ] && [ "$T2" != "$T1" ] && ok "the second alarm taken ($T2)" || bad "no second alarm: $(V "tail -3 $ALOG" | tr '\n' ';')"
 shot 4 clock-4-card
