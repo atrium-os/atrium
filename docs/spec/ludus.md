@@ -1,7 +1,7 @@
 # Ludus: Atrium's native game engine
 
-Status: **accepted 2026-12-23** (Shankar accepted D1 to D7 as recommended, §11; D8 was
-added afterwards and is still open). Nothing built. The direction in §0 is Shankar's.
+Status: **accepted 2026-12-23** (Shankar accepted D1 to D7 as recommended, then D8 as two
+stages, §11). M0 has started (§9). The direction in §0 is Shankar's.
 Owner: the "Design a native Atrium game engine" thread (spec and engine), the Fresco thread
 (`fresco-3d`, the compositor), the GPU thread (driver, compiler, Vulkan ICD).
 
@@ -412,7 +412,7 @@ M0 and M1 can start now on a development host. M4 waits on the compiler gate in 
 
 ## 11. Decisions
 
-D1 to D7 accepted as recommended by Shankar, 2026-12-23. D8 is open.
+D1 to D7 accepted as recommended by Shankar, 2026-12-23, and D8 as two stages the same day.
 
 | | Question | Recommendation |
 |---|---|---|
