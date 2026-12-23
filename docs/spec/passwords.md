@@ -491,4 +491,7 @@ Recently deleted and put back), the words name the sign-in and its site,
 and only arcad's uid asked. A strong yes for another ceremony gives nothing, and a yes isn't kept
 (Show again on no gives no value). The sheet's drawing, its passcode and
 that it shows these words are Sigillum's half, covered by its own VM gate
-(`scripts/vm-sigillum-check.sh`). Not yet VM-run.
+(`scripts/vm-sigillum-check.sh`). Passed 2026-12-23 on the Ubuntu box (amd64,
+d042786b3): 72 passed, 0 failed, 9 sheets all from arcad's uid (run 1's
+one failure was the check matching an earlier run's sign-in by name; it
+now matches by id).
