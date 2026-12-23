@@ -1261,8 +1261,9 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
              * verb grants neither (review LB-H1). */
             let reg = load_registry();
             let caller = reg.resolve(uid).map(|(_, app)| app.to_string());
+            let person = uid == 0 || is_person(&reg, uid, &owner);
             if let Err(message) = portcullis_policy::launch_gate::may_launch(
-                caller.as_deref(), caller.as_deref().is_some_and(launch::app_may_launch_apps), bypass_policy) {
+                caller.as_deref(), caller.as_deref().is_some_and(launch::app_may_launch_apps), person, bypass_policy) {
                 eprintln!("portcullisd: Launch {app_id} REFUSED to uid {uid}: {message}");
                 write_response(&mut writer, &Response::LaunchFailed { stage: "policy".into(), message })?;
                 continue;
