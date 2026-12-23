@@ -398,6 +398,12 @@ pub enum KernelCall {
     Wait {
         at: SlotAddr,
     },
+    /// The `Wait` trap with a deadline (kernel spec §8.1): nought
+    /// only looks, [`crate::FOREVER`] waits without one.
+    WaitUntil {
+        at: SlotAddr,
+        deadline: u64,
+    },
     /// `Thread.SetRoot`.
     SetRoot {
         thread: SlotRef,
@@ -598,6 +604,26 @@ pub enum JoinStep {
         /// is the same either way.
         from_page: bool,
     },
+    /// Time passes: the counter every core reads comes to `to`
+    /// (kernel spec §8.1). No core does anything.
+    Advance {
+        /// What the counter reads from now on.
+        to: u64,
+    },
+    /// With queues: a core's timer, whose time has come, interrupts
+    /// it. Under the lock the core ends the waits whose deadlines
+    /// have passed, at most [`crate::MOST_EXPIRED`] of them, and sets
+    /// its timer again.
+    Expire {
+        /// The core.
+        core: usize,
+    },
+    /// With queues: the interrupt that tells a core to set its timer
+    /// again reaches it.
+    Retime {
+        /// The core.
+        core: usize,
+    },
 }
 
 /// What a step did.
@@ -716,6 +742,14 @@ pub struct JoinRules {
     /// where the group stands is unanswered by the IOMMU: what the
     /// IOMMU remembers of an index would stand for the new handler.
     pub entry_waits: bool,
+    /// With queues: a core that has been in the kernel leaves with
+    /// its timer set to the earliest deadline among the waits it
+    /// keeps the time of (kernel spec §8.1).
+    pub arm_own: bool,
+    /// With queues: a core whose earliest deadline another core's
+    /// call made earlier (the time of a thread that waits was moved
+    /// to it) is told to set its timer again.
+    pub tell_timer: bool,
 }
 
 impl JoinRules {
@@ -740,6 +774,8 @@ impl JoinRules {
         irq_waits: true,
         vector_waits: true,
         entry_waits: true,
+        arm_own: true,
+        tell_timer: true,
     };
 }
 
@@ -834,6 +870,10 @@ pub enum JoinBroken {
     /// With queues: one step stopped more threads with nowhere to
     /// run than [`MOST_STOOD_DOWN`].
     LongTake,
+    /// With queues: a wait has a deadline that its core's timer is
+    /// not set for (it is set for a later time, or not at all), and
+    /// nothing is on its way to have the core set it.
+    LostDeadline,
 }
 
 /// How many threads with nowhere to run one look at a queue stops:
@@ -1124,6 +1164,12 @@ pub struct Joined<const O: usize, const CN: usize, const K: usize> {
     /// With queues: the interrupt that tells a core to look at its
     /// queue is on its way to it.
     told: [bool; K],
+    /// With queues: what each core's timer is set to; none is a
+    /// timer that will not fire.
+    armed: [Option<u64>; K],
+    /// With queues: the interrupt that tells a core to set its timer
+    /// again is on its way to it.
+    retime: [bool; K],
     /// With queues: how many threads the last step stopped for having
     /// nowhere to run.
     stood_down: u8,
@@ -1182,6 +1228,8 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             queues: false,
             idle: [Idle::Awake; K],
             told: [false; K],
+            armed: [None; K],
+            retime: [false; K],
             stood_down: 0,
         }
     }
@@ -1206,6 +1254,19 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
     #[must_use]
     pub fn is_idle(&self, core: usize) -> bool {
         self.idle.get(core).is_some_and(|i| *i != Idle::Awake)
+    }
+
+    /// What the core's timer is set to.
+    #[must_use]
+    pub fn armed(&self, core: usize) -> Option<u64> {
+        self.armed.get(core).copied().flatten()
+    }
+
+    /// Whether the core has been told to set its timer again and has
+    /// yet to.
+    #[must_use]
+    pub fn is_retimed(&self, core: usize) -> bool {
+        self.retime.get(core).copied().unwrap_or(false)
     }
 
     /// Whether the interrupt that tells the core to look at its queue
@@ -1717,6 +1778,10 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 let waiter = by.ok_or(Error::NotConfigured)?;
                 done(caps.wait_at(waiter, at).map(|_| ()))
             }
+            KernelCall::WaitUntil { at, deadline } => {
+                let waiter = by.ok_or(Error::NotConfigured)?;
+                done(caps.wait_until(waiter, at, deadline).map(|_| ()))
+            }
             KernelCall::SetRoot {
                 thread,
                 cnode,
@@ -1814,6 +1879,33 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 }
                 (Some(core), self.step_as_told(step)?)
             }
+            // The timer's interrupt, and the one that has the timer
+            // set again, end a halt like any other; neither is taken
+            // between the idle word and the halt.
+            JoinStep::Expire { core } | JoinStep::Retime { core } => {
+                let at = idle(self, core)?;
+                let due = match step {
+                    JoinStep::Expire { .. } => {
+                        self.armed(core).is_some_and(|a| a <= self.caps.now())
+                    }
+                    _ => self.is_retimed(core),
+                };
+                if at == Idle::Set || !due || self.is_waiting(core) {
+                    return Err(JoinError::NotEnabled);
+                }
+                if matches!(step, JoinStep::Expire { .. }) {
+                    let mine = u8::try_from(core).map_err(|_| JoinError::Internal)?;
+                    self.caps.expire(mine).map_err(|_| JoinError::Internal)?;
+                    // It has fired: it fires again only when set.
+                    *self.armed.get_mut(core).ok_or(JoinError::Internal)? = None;
+                }
+                *self.retime.get_mut(core).ok_or(JoinError::Internal)? = false;
+                if at == Idle::Halted {
+                    *self.idle.get_mut(core).ok_or(JoinError::Internal)? = Idle::Awake;
+                    *self.told.get_mut(core).ok_or(JoinError::Internal)? = false;
+                }
+                (Some(core), JoinOutcome::Stepped)
+            }
             step => (None, self.step_as_told(step)?),
         };
         // A thread a core stopped running joins behind whatever the
@@ -1875,6 +1967,20 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             let has = bit.is_some_and(|bit| gained & bit != 0);
             if has && self.rules.tell_idle && self.is_idle(core) {
                 *self.told.get_mut(core).ok_or(JoinError::Internal)? = true;
+            }
+        }
+        // The timers. The core that was in the kernel sets its own
+        // before it leaves; another whose earliest deadline this step
+        // made earlier is told, and sets its own when it hears.
+        for core in 0..K {
+            let want = u8::try_from(core).ok().and_then(|c| self.caps.timer_of(c));
+            let armed = self.armed.get_mut(core).ok_or(JoinError::Internal)?;
+            if actor == Some(core) {
+                if self.rules.arm_own {
+                    *armed = want;
+                }
+            } else if want.is_some_and(|w| armed.is_none_or(|a| w < a)) && self.rules.tell_timer {
+                *self.retime.get_mut(core).ok_or(JoinError::Internal)? = true;
             }
         }
         Ok(())
@@ -1972,7 +2078,14 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
     /// A step of the cores as they are told what to run.
     fn step_as_told(&mut self, step: JoinStep) -> Result<JoinOutcome, JoinError> {
         match step {
-            JoinStep::Take { .. } | JoinStep::Halt { .. } => Err(JoinError::NotEnabled),
+            JoinStep::Take { .. }
+            | JoinStep::Halt { .. }
+            | JoinStep::Expire { .. }
+            | JoinStep::Retime { .. } => Err(JoinError::NotEnabled),
+            JoinStep::Advance { to } => {
+                self.caps.advance(to).map_err(|_| JoinError::NotEnabled)?;
+                Ok(JoinOutcome::Stepped)
+            }
             JoinStep::Call { core, call } => {
                 if core >= K || self.is_waiting(core) {
                     return Err(JoinError::NotEnabled);
@@ -3060,6 +3173,16 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             let elsewhere = self.fpu.iter().flatten().any(|(owner, _)| *owner == head);
             if !self.is_told(core) && !record && !elsewhere {
                 return Err(JoinBroken::LostWakeUp);
+            }
+        }
+        // A timer that is set early only costs an interrupt; one set
+        // late, with nothing on its way to the core, is a deadline
+        // nobody keeps.
+        for core in 0..K {
+            let want = u8::try_from(core).ok().and_then(|c| self.caps.timer_of(c));
+            let late = want.is_some_and(|w| self.armed(core).is_none_or(|a| w < a));
+            if late && !self.is_retimed(core) {
+                return Err(JoinBroken::LostDeadline);
             }
         }
         Ok(())
