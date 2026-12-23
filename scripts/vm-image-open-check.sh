@@ -171,7 +171,7 @@ opifex install \$O >/dev/null
 cmp -s $B/atrium.toml $APPS/org.atrium.image/atrium.toml
 # alice approves Image once, as from Applications (its first launch): her
 # own policy file, which her CLI writes, before portcullisd reads it.
-install -d -o alice -m 0700 /var/db/atrium/alice
+install -d -o alice -m 0700 /var/db/atrium/alice; chown alice /var/db/atrium/alice
 chown alice /var/db/atrium/alice/policy.toml 2>/dev/null || true
 su -m alice -c 'portcullis policy grant org.atrium.image' >/dev/null
 su -m alice -c 'portcullis policy show org.atrium.image' >/dev/null
