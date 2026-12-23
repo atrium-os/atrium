@@ -85,6 +85,20 @@ pub fn validate(m: &Manifest) -> Report {
     } else if !is_safe_entry(e) {
         r.errors.push(format!("[app].entry {e:?}: {ENTRY_RULE}"));
     }
+    /* [app].commands: separate programs under bin/, each named once. */
+    if m.app.commands.len() > crate::schema::MAX_COMMANDS {
+        r.errors.push(format!("[app].commands: at most {}", crate::schema::MAX_COMMANDS));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for c in &m.app.commands {
+        if !c.strip_prefix("bin/").is_some_and(|n| !n.contains('/')) || !is_safe_entry(c) {
+            r.errors.push(format!("[app].commands {c:?}: `bin/` and a program's name ({ENTRY_RULE})"));
+        } else if c == e {
+            r.errors.push(format!("[app].commands {c:?}: is the app's own entry"));
+        } else if !seen.insert(c.as_str()) {
+            r.errors.push(format!("[app].commands {c:?}: named twice"));
+        }
+    }
     /* [bundle].entry overrides [app].entry (Manifest::entry) and becomes the
      * jail's exec.start, so it gets every check [app].entry gets. */
     if let Some(be) = m.bundle.as_ref().and_then(|b| b.entry.as_deref()) {
@@ -713,6 +727,20 @@ implements = ["share-target"]
 provides = ["com.example.photos.library/1"]
 uses     = ["org.atrium.notify/1"]
 "#;
+
+    #[test]
+    fn app_commands_are_programs_under_bin() {
+        let with = |c: &str| PHOTOS.replace("entry = \"bin/photos\"", &format!("entry = \"bin/photos\"\ncommands = [{c}]"));
+        let m = Manifest::from_str(&with("\"bin/photos-cli\", \"bin/p2\"")).unwrap();
+        assert!(crate::validate(&m).is_ok(), "{:?}", crate::validate(&m));
+        assert_eq!(m.app.commands, ["bin/photos-cli", "bin/p2"]);
+        for bad in ["\"photos-cli\"", "\"bin/a/b\"", "\"bin/../x\"", "\"bin/a b\"", "\"bin/photos\"", "\"bin/x\", \"bin/x\"", "\"/bin/x\""] {
+            assert!(!crate::validate(&Manifest::from_str(&with(bad)).unwrap()).is_ok(), "{bad}");
+        }
+        let many: Vec<String> = (0..17).map(|i| format!("\"bin/c{i}\"")).collect();
+        assert!(!crate::validate(&Manifest::from_str(&with(&many.join(", "))).unwrap()).is_ok(), "17 commands");
+        assert!(Manifest::from_str(PHOTOS).unwrap().app.commands.is_empty(), "none by default");
+    }
 
     #[test]
     fn editor_extension_section() {

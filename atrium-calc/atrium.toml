@@ -6,6 +6,8 @@ id          = "org.atrium.calc"
 name        = "Calculator"
 version     = "0.1.0"
 entry       = "bin/atrium-calc"
+# Its command, on the console's PATH.
+commands    = ["bin/calc"]
 description = "Work out sums, functions and bit patterns."
 icon        = "math-operations"
 

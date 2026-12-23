@@ -467,7 +467,16 @@ pub struct AppSection {
     /// Optional app category hint (e.g. `"game"`, game-mode.md §2.3).
     /// Advisory only; never grants privileges or bypasses user consent.
     pub category:    Option<String>,
+    /// The bundle's command-line programs (`bin/calc`): what the app's
+    /// console finds on its PATH. Declarative only, it grants nothing; it is
+    /// here so the signed manifest names every program the bundle ships and
+    /// a build recipe can be held to it.
+    #[serde(default)]
+    pub commands:    Vec<String>,
 }
+
+/// At most this many `[app].commands`.
+pub const MAX_COMMANDS: usize = 16;
 
 /// The update timing classes [`AppSection::updates`] may name.
 pub const UPDATE_CLASSES: [&str; 3] = ["auto", "notify", "required"];

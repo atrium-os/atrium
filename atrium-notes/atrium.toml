@@ -6,6 +6,8 @@ id          = "org.atrium.notes"
 name        = "Notes"
 version     = "0.1.0"
 entry       = "bin/atrium-notes"
+# Its command, on the console's PATH.
+commands    = ["bin/notes"]
 description = "Jot things down: notes that save themselves."
 icon        = "note-pencil"
 

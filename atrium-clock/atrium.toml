@@ -7,6 +7,8 @@ id          = "org.atrium.clock"
 name        = "Clock"
 version     = "0.1.0"
 entry       = "bin/atrium-clock"
+# Its command, on the console's PATH.
+commands    = ["bin/clock"]
 description = "Alarms, timers, a stopwatch and the time around the world."
 icon        = "clock"
 

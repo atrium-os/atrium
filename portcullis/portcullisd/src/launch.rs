@@ -1284,6 +1284,7 @@ fn clone_manifest_with(
             icon:        base.app.icon.clone(),
             updates:     base.app.updates.clone(),
             category:    base.app.category.clone(),
+            commands:    Vec::new(),
         },
         /* The setup phase runs a script entry, not the bundled app — bundle/arch
          * facts don't apply, so it carries no [bundle] section. */

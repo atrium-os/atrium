@@ -729,6 +729,9 @@ Capabilities declared at install time, enforced by Portcullis:
 name = "example.com.weather"
 version = "1.2.3"
 sdk-version = "1.x"
+commands = ["bin/weather-cli"] # its console's commands under bin/; grants
+                               # nothing, but the signed manifest names
+                               # every program the bundle ships (≤ 16)
 
 [bundle]
 form = "native"                # or "wasm"

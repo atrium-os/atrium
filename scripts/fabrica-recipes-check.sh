@@ -340,9 +340,12 @@ else:
         expected_bins.append(w_entry.rsplit("/", 1)[-1])
     roles = atrium.get("roles", {})
     if isinstance(roles, dict):
-        app_settings = roles.get("app-settings")
-        if isinstance(app_settings, dict) and app_settings.get("entry"):
-            expected_bins.append(app_settings["entry"].rsplit("/", 1)[-1])
+        for role in ("pinned", "app-settings"):
+            sec = roles.get(role)
+            if isinstance(sec, dict) and sec.get("entry"):
+                expected_bins.append(sec["entry"].rsplit("/", 1)[-1])
+    for c in app.get("commands", []):
+        expected_bins.append(c.rsplit("/", 1)[-1])
 
     if all_recipe_bins != expected_bins:
         raise SystemExit(f"bins mismatch: recipe={all_recipe_bins!r} {manifest_rel}={expected_bins!r}")

@@ -9,6 +9,8 @@ id          = "org.atrium.contacts"
 name        = "Contacts"
 version     = "0.1.0"
 entry       = "bin/atrium-contacts"
+# Its command, on the console's PATH.
+commands    = ["bin/contacts"]
 description = "The people you know: names, emails, numbers and addresses."
 icon        = "users"
 
