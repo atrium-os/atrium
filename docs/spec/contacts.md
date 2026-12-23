@@ -305,8 +305,10 @@ These changes replace what §2 and §4 say where the two differ.
   `decoders = ["contacts"]`, the picker; nothing system-only or
   restricted, so Contacts keeps its console (test).
   **`scripts/contacts-bundle.sh`** installs the app with `contacts`,
-  makes `_album` (65062), installs albumd under
-  `/usr/local/libexec/atrium/album` and pins the publisher in
+  makes `_album` (65062), installs albumd as `atrium-albumd` under
+  `/usr/local/libexec/atrium/album` (jaild execs only `/usr/local/bin/atrium-*`
+  in a service jail, where that folder is mounted; the first VM run found
+  the plain name refused) and pins the publisher in
   `/etc/atrium/contacts-publisher`; the decoder bundle must be in first.
 - **Review C2 taken in**: Export (window and command) reads cards with
   `GetMany` (at most 500 ids, a reply under 1 MiB with `next`), and a

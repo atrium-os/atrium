@@ -30,7 +30,7 @@ dest = "registry"
 kind = "ro_nullfs"
 
 [exec]
-path = "/usr/local/bin/albumd"
+path = "/usr/local/bin/atrium-albumd"
 argv = ["albumd", "--installed"]
 uid = 65062
 gid = 65062

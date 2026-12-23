@@ -53,7 +53,7 @@ rm -f "$OUT"/*.png
 
 V 'test -x /root/am/atrium-portcullisd-jclient && id alice >/dev/null' || die "run vm-automount-check.sh first"
 V 'pgrep -qf atrium-jaild || service atrium-jaild start; sleep 2; pgrep -qf atrium-jaild' >/dev/null 2>&1 || die "jaild is not running"
-V "pkill -x atrium-contacts; pkill -x albumd; pkill -x frescod; pkill -x portcullisd; sleep 2; true"
+V "pkill -x atrium-contacts; pkill -x atrium-albumd; pkill -x frescod; pkill -x portcullisd; sleep 2; true"
 
 echo "=== cross-build"
 xb() { (cd "$ROOT/$1" && RUSTFLAGS="$CROSS_RUSTFLAGS" cargo build -q --release --target "$TARGET" $2) || die "build of $1"; }
@@ -147,7 +147,7 @@ mkdir -p /atrium/sockets/fresco; chmod 755 /atrium/sockets/fresco; rm -f /atrium
 printf 'alice\n' > /atrium/sockets/ostiarius/active-session; : > /atrium/sockets/ostiarius/session-locked
 EOS
 [ $? = 0 ] || die "setup: $(V "tail -3 $PLOG 2>/dev/null")"
-V "test -s /etc/atrium/contacts-publisher && test -x /usr/local/libexec/atrium/album/albumd && id -u _album" | grep -qx 65062 \
+V "test -s /etc/atrium/contacts-publisher && test -x /usr/local/libexec/atrium/album/atrium-albumd && id -u _album" | grep -qx 65062 \
     && ok "Contacts and its decoder installed, signed; Album installed and its publisher pinned" || bad "the bundle: $(V "ls -la /etc/atrium/contacts-publisher /usr/local/libexec/atrium/album; id _album" 2>&1 | tr '\n' ';')"
 M=$(V "cat $APPS/org.atrium.contacts/atrium.toml")
 if echo "$M" | grep -q '^decoders *= *\["contacts"\]' && echo "$M" | grep -q '^network *= *"none"'; then ok "Contacts asks for the contacts decoder and no network"
@@ -173,8 +173,8 @@ CJ=$(V "ps -o jid= -p $CPID" | tr -d ' ')
 CU=$(V "ps -o uid= -p $CPID" | tr -d ' ')
 ALICE=$(V "id -u alice")
 case "$CU" in ''|0|"$ALICE"|65062) bad "Contacts' uid [$CU] jail [$CJ]" ;; *) ok "Contacts in jail $CJ as its own uid ($CU)" ;; esac
-i=0; while [ $i -lt 30 ] && ! V "pgrep -x albumd >/dev/null"; do sleep 1; i=$((i+1)); done
-APID=$(V "pgrep -x albumd | head -1")
+i=0; while [ $i -lt 30 ] && ! V "pgrep -x atrium-albumd >/dev/null"; do sleep 1; i=$((i+1)); done
+APID=$(V "pgrep -x atrium-albumd | head -1")
 [ -n "$APID" ] && ok "Album started" || die "no Album: $(V "grep -iE 'album' $PLOG | tail -4" | tr '\n' ';')"
 AJ=$(V "ps -o jid= -p $APID" | tr -d ' ')
 check "Album as _album" 65062 "$(V "ps -o uid= -p $APID" | tr -d ' ')"
@@ -248,5 +248,5 @@ check "no panic" 0 "$(V "grep -c panicked $PLOG $T/frescod.log | awk -F: '{s+=\$
 logs
 
 echo "=== clean up"
-V "pkill -x atrium-contacts; pkill -x frescod; pkill -x portcullisd; sleep 2; pkill -x albumd; rm -rf $T; true"
+V "pkill -x atrium-contacts; pkill -x frescod; pkill -x portcullisd; sleep 2; pkill -x atrium-albumd; rm -rf $T; true"
 gate_end

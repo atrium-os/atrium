@@ -47,7 +47,7 @@ I=/var/lib/atrium/apps/org.atrium.contacts
 cmp -s "$MANIFEST" $I/atrium.toml || { echo "contacts-bundle: FAIL: the installed manifest isn't the one given"; exit 1; }
 
 install -d -o root -g wheel -m 0755 /usr/local/libexec/atrium/album
-install -o root -g wheel -m 0555 "$ALBUMD" /usr/local/libexec/atrium/album/albumd
+install -o root -g wheel -m 0555 "$ALBUMD" /usr/local/libexec/atrium/album/atrium-albumd
 install -d -o root -g wheel -m 0755 /etc/atrium
 install -o root -g wheel -m 0444 "$stage/publisher" "$pin"
 echo "contacts-bundle: installed org.atrium.contacts, contacts, contacts-ui, albumd; publisher pinned"
