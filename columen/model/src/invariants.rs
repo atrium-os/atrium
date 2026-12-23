@@ -776,10 +776,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(())
     }
 
-    /// A handler is bound exactly while it holds its copy of the
-    /// capability of the device it is bound to; no two share an entry
-    /// or a vector of a core; and only one with a notification has
-    /// anything pending.
+    /// A bound handler holds its copy of the capability of the
+    /// device it is bound to; no two share an entry or a vector of a
+    /// core; and only one with a notification has anything pending.
     fn check_handler(&self, id: ObjId, o: &Obj) -> Check {
         let bad = Err(Violation::Interrupt(id));
         if o.kind != Some(Kind::IrqHandler) {
@@ -796,7 +795,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         };
         let device = own(0);
         match (o.irq, device) {
-            (None, None) => {}
+            // Unbound, it may still hold the copy: one that lost its
+            // notification does.
+            (None, _) => {}
             (Some(irq), Some(cap)) => {
                 if self.group_of(cap.obj) != Some(irq.group)
                     || irq.vector >= self.vectors

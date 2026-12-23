@@ -1320,10 +1320,12 @@ nothing in `columen-core` or the hardware layer yet).
   copy of the Device capability it was issued through, and a child copy of
   the notification's capability that `set_notification` puts there (write
   right on both, the badge is the bits an arrival sets, bit 0 without one;
-  a second call replaces the first copy and counts as an answer). The step
-  that empties the first slot unbinds the handler for good (`NotMapped`
-  from `Ack` and `SetNotification` afterwards); the step that empties the
-  second leaves it bound and delivering nothing. The handler's last
+  once: a second call is `AlreadyBound`). The step that empties either slot
+  unbinds the handler for good (`NotMapped` from `Ack` and
+  `SetNotification` afterwards): whoever revokes the device or the
+  notification ends the interrupt, and a driver that wants it again has a
+  new handler issued (review of 4ae7ffc; as first built, a handler that
+  lost its notification stayed bound and took another). The handler's last
   capability going empties both. `fire(group, index)` is the machine's
   step: refused without a bound handler that has a notification and is not
   switched off; else the notification is signalled and *pending* set, or,
@@ -1347,9 +1349,13 @@ nothing in `columen-core` or the hardware layer yet).
   own page when it answers, the IOMMU forgets the handler's entries when
   it answers, the handler's memory is held until the record is retired.
   `IssueHandler` is `Busy` while a record the IOMMU has yet to answer
-  names the group, and while any record not yet retired keeps the vector
-  the call would get. That second rule is stronger than "until its core
-  has answered" and the model shows why: the core answers first, the
+  names the group, while a record that took a handler out of the group's
+  table is not retired (review of 4ae7ffc: the index is kept as long as
+  the vector; with the rule off the IOMMU's remembered entry stands for
+  the new handler of the same index, `CrossedInterrupt`), and while any
+  record not yet retired keeps the vector the call would get. That last
+  rule is stronger than "until its core has answered" and the model shows
+  why: the core answers first, the
   vector goes to a handler of another group, and the IOMMU, which has not
   answered, sends the first group's interrupt to it
   (`JoinBroken::CrossedInterrupt`, found in three steps with the rule

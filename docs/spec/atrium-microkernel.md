@@ -1960,7 +1960,7 @@ current period. The compositor and audio get guaranteed budgets. Laminar's contr
 Moderamen's game mode become user-space policy that sets budgets and priorities. The
 kernel has no tick: each core's timer is set for its next real deadline.
 
-### 8.1 Time for programs: a design note (2026-12-23; not built, not reviewed)
+### 8.1 Time for programs: a design note (2026-12-23; not built; reviewed, no High)
 
 Shankar asked what a program that needs timing gets from the kernel. This is the
 proposal, to be reviewed before the clock is built. It adds no object type.
@@ -1972,19 +1972,28 @@ proposal, to be reviewed before the clock is built. It adds no object type.
    start or the machine does not use it (quirk Q-11 becomes a rule with this step).
 2. **Reading it costs no trap.** A program reads the counter with the processor's own
    instruction. To turn counts into nanoseconds it needs the rate, which the kernel
-   publishes in one read-only page: a multiplier and a shift, the count at boot, and a
-   version word that is odd while the kernel writes the page (it writes it once, at
-   boot, in this version; the word is there so that a later kernel can change the rate).
+   publishes in one read-only page: a multiplier and a shift, an offset that is added to
+   the count, and a version word that is odd while the kernel writes the page. The kernel
+   writes it at boot and again whenever the counter itself has jumped, which it does
+   across suspend-to-RAM on most machines: at resume the offset takes up the difference,
+   so that the time a program computes never goes back (review finding C-T-2).
    The page is a frame of the kernel's own memory, handed to the root task at boot as a
    capability that can only be mapped for reading and never retyped, and the root task
    hands copies on.
 3. **Waiting for a time.** Every blocking trap takes a deadline (§4: `Wait`, `Recv`,
    `Call`): an absolute count, not a length, so that a wait that is started again after
    a signal or a preemption does not drift; zero polls and all ones waits for good. The
-   kernel keeps, for each core, the waiting threads of that core in order of deadline
-   and sets the core's timer for the earliest one or the end of the running thread's
-   budget, whichever is first (§8: no tick). A deadline that has passed ends the wait
-   with `TimedOut` in the same step a cancellation does (§6.1).
+   kernel sets each core's timer for the earliest deadline of the threads waiting on that
+   core or the end of the running thread's budget, whichever is first (§8: no tick). A
+   deadline that has passed ends the wait with `TimedOut` in the same step a
+   cancellation does (§6.1); where the bits arrive and the deadline passes in one step,
+   the wait returns the bits. How many threads wait with a deadline is the users' to
+   choose, so the structure that finds the earliest must take a bounded step for each
+   wait begun, ended or timed out, whatever their number, and the bound is asserted like
+   the other bounds of work under the lock (review finding C-T-1): a heap whose links are
+   in the thread objects, or a wheel of buckets as wide as the slack, decided when it is
+   built. A thread whose time moves to another core takes its deadline along in that
+   step.
 4. **Timers.** Not an object. A program with several things to wait for waits on its
    notification with the deadline of its earliest timer; that is one trap for interrupts,
    messages from other cores and time together. A service that wants to wake others at
@@ -2005,12 +2014,17 @@ Open, for the review:
   and the bit is kept per thread in the hardware layer's saved state so that a later
   right ("may read fine time") costs no change of layout. A thread without it would
   get time from a trap, at a coarser grain.
-- *Sleep.* Whether the count stands still across suspend-to-RAM (the counter stops on
-  most machines) or the kernel adds the time slept. Proposed: the count is "time the
-  machine ran"; the time service knows the date on both sides and publishes it.
+- *Sleep.* Decided with the review: time is "time the machine ran". The kernel's
+  offset (point 2) hides the counter's jump at resume and adds nothing for the time
+  slept; the time service knows the date on both sides and publishes it.
 - *A machine whose counter cannot be trusted* (a hypervisor that moves the guest to a
   host with another rate). Not supported in this version: such a machine does not pass
-  the required list.
+  the required list. The list has to say what a hypervisor must guarantee for this: a
+  counter that does not stop or jump while the guest runs, and its rate stated. Vaahana
+  is the first to be held to it.
+- *The performance counters* are never readable by programs (`CR4.PCE` stays clear):
+  they are a finer side channel than the time counter and no program needs them for
+  time.
 - *The deadline's width.* 64 bits of counts last for centuries at any real rate; the
   message registers have room (§5.3 gives the timeout one register).
 

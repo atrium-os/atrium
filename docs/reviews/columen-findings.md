@@ -3939,8 +3939,19 @@ Review of 2de36fe (no High). Asked for and built:
     review before the clock is built).** Kernel spec §8.1: one
     monotonic count read without a trap, its rate in a read-only
     page, an absolute deadline on every blocking trap, no timer
-    object, the date kept by a service. Open in it: who may read a
-    fine counter, the count across sleep.
+    object, the date kept by a service. **Reviewed (no High):**
+    C-T-1 (Medium): waiters in order of deadline must not be a list
+    a user can make long and the kernel inserts into under its
+    lock: a structure with a bounded step, the bound asserted;
+    moving a thread to another core moves its deadline. C-T-2
+    (Medium): the counter restarts or jumps across suspend-to-RAM,
+    so the page has an offset the kernel updates at resume under
+    the version word. Also: programs never read the performance
+    counters (`CR4.PCE` stays clear); bits and a passed deadline in
+    one step return the bits; the required list says what a
+    hypervisor, Vaahana first, must guarantee of the counter. A
+    fine counter for every thread now, the per-thread bit kept:
+    agreed. All taken into §8.1.
   - **Interrupts for drivers in the model (mine, 2026-12-23; not
     reviewed).** `model/src/irq.rs` and the joined model: hal spec
     §5e, "H5-16 as built in the model". C-H5-32 is built as taken:
@@ -3960,7 +3971,18 @@ Review of 2de36fe (no High). Asked for and built:
     vector is given to nobody until the record is retired, not just
     until its core has answered (off: with the IOMMU still to
     answer, the old group's device fires the next group's handler,
-    found in three steps). Plants: 18 of 18 found. Not in the model:
+    found in three steps). Plants: 18 of 18 found.
+    **Reviewed at 4ae7ffc: no High; C-H5-32 closed.** Taken from the
+    review: a group's index is kept until the record is retired, as
+    the vector is (rule `entry_waits`, shown necessary); a handler
+    takes one notification, once, and losing it unbinds the handler
+    for good like losing the device; plants for both found (20 of
+    20). Conditions for `columen-core`: lockstep maps the per-core
+    slot (pending, count, stormed) to the model's handler state and
+    takes the arrival without the lock one memory operation a step;
+    an arrival that delivers nothing, a stormed one included, still
+    acknowledges the interrupt controller and never stops the
+    machine. Not in the model:
     spans longer than one entry under the IOMMU's memory (each index
     is remembered alone), `SetAffinity`, pins of the I/O controller.
   - **The smoke run under Vaahana (mine, 2026-12-23; Shankar: Columen
