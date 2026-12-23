@@ -158,7 +158,13 @@ impl<M: Mem> Kernel<M> {
     /// queue it is in if it cannot or its core is another now, and
     /// stays where it is otherwise.
     pub(crate) fn requeue(&mut self, t: Header) -> Result<(), Fault> {
-        if !self.queues() || t.kind(&self.mem)? != ObjectType::Thread {
+        if t.kind(&self.mem)? != ObjectType::Thread {
+            return Ok(());
+        }
+        // The core its time is on may be another now: a deadline of
+        // its wait goes there with it.
+        self.timer_follows(t)?;
+        if !self.queues() {
             return Ok(());
         }
         let now = t.ready_on(&self.mem)?;
@@ -345,7 +351,7 @@ impl<M: Mem> Kernel<M> {
         if wake != 0 {
             hw.wake(wake);
         }
-        Ok(())
+        self.set_timers(actor, hw)
     }
 
     /// The last step of everything a core does in the kernel, for a

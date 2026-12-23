@@ -25,6 +25,7 @@
 
 mod addr;
 mod check;
+mod clock;
 mod cores;
 mod dma;
 mod first;
@@ -41,10 +42,12 @@ mod pte;
 mod ready;
 mod tables;
 mod threads;
+mod tree;
 mod wait;
 
 pub use addr::Reach;
 pub use check::Keys;
+pub use clock::{FOREVER, MOST_EXPIRED};
 pub use cores::{
     CoreMemory, Hardware, Named, Ran, RecordView, RunView, Trapped, MOST_VECTORS, RECORD_FULL,
     STEP_MOST,

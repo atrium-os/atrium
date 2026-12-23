@@ -206,6 +206,17 @@ pub trait Hardware {
         thread: Header,
         answer: Result<u64, columen_abi::Error>,
     );
+    /// Set the core's timer to interrupt it when the time counter
+    /// reaches this count (at once if it already has), or with none
+    /// so that it does not fire. Called on the core itself, before
+    /// it leaves the kernel. The interrupt comes back as
+    /// [`Kernel::expire`].
+    fn timer(&mut self, core: u32, at: Option<u64>);
+    /// Interrupt each core whose bit is set, so that it sets its
+    /// timer again: a call of another core has given it a deadline
+    /// earlier than its timer is set for. It comes back as
+    /// [`Kernel::retimed`].
+    fn retime(&mut self, cores: u64);
     /// Whether a thread may be given these registers: whether the
     /// machine can leave for a thread that has them without a fault
     /// of the kernel's. The kernel proper keeps the words and does
@@ -241,6 +252,8 @@ impl Hardware for Never {
     fn load_registers<M: Mem>(&mut self, _: &M, _: u32, _: Header) {}
     fn unload_registers<M: Mem>(&mut self, _: &M, _: u32, _: Option<Header>) {}
     fn wake(&mut self, _: u64) {}
+    fn timer(&mut self, _: u32, _: Option<u64>) {}
+    fn retime(&mut self, _: u64) {}
     fn deliver<M: Mem>(&mut self, _: &M, _: u32, _: Header, _: Result<u64, columen_abi::Error>) {}
     fn registers_ok(_: &[u64]) -> bool {
         false

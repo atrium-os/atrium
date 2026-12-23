@@ -830,6 +830,12 @@ impl<C: Cpu> Hardware for Machine<C> {
         }
     }
 
+    // No call of this kernel takes a deadline yet (the traps pass
+    // none), so no core has one to set its timer for: the timer
+    // comes with the hardware layer's step of the clock.
+    fn timer(&mut self, _: u32, _: Option<u64>) {}
+    fn retime(&mut self, _: u64) {}
+
     fn wake(&mut self, cores: u64) {
         if cores.checked_shr(self.count).unwrap_or(0) != 0 {
             self.fail(Broken::WrongCore);

@@ -192,11 +192,11 @@ fn nth(first: u64, i: usize) -> Option<u64> {
 }
 
 impl<M: Mem> Kernel<M> {
-    fn thread_load(&self, t: Header, n: u64) -> Result<u64, Fault> {
+    pub(crate) fn thread_load(&self, t: Header, n: u64) -> Result<u64, Fault> {
         self.mem.load(t.thread_word(&self.mem, n)?)
     }
 
-    fn thread_store(&mut self, t: Header, n: u64, value: u64) -> Result<(), Fault> {
+    pub(crate) fn thread_store(&mut self, t: Header, n: u64, value: u64) -> Result<(), Fault> {
         let at = t.thread_word(&self.mem, n)?;
         self.mem.store(at, value)
     }
@@ -469,6 +469,7 @@ impl<M: Mem> Kernel<M> {
             Waiting::Notified(notification) => notification.set_waiter(&mut self.mem, None)?,
         }
         t.set_wait(&mut self.mem, None)?;
+        self.timer_end(t)?;
         for n in thread::WAIT_ROOT..=thread::WAIT_ACCEPT {
             self.thread_store(t, n, 0)?;
         }
