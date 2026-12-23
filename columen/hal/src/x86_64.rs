@@ -1555,7 +1555,15 @@ mod tests {
         // nothing gives none.
         assert_eq!(crate::apic::once_rate(0, 4000), None);
         assert_eq!(crate::apic::once_rate(1000, 0), None);
-        assert_eq!(crate::apic::once_rate(1, u64::MAX), None);
+        assert_eq!(
+            crate::apic::once_rate(1, u64::MAX).map(core::num::NonZeroU64::get),
+            Some(1)
+        );
+        // Rounded up.
+        assert_eq!(
+            crate::apic::once_rate(1, 3).map(core::num::NonZeroU64::get),
+            Some((1 << 32) / 3 + 1)
+        );
         // Late, never early: the count times the rate's inverse
         // reaches what was asked, for rates that do not divide.
         let rate = crate::apic::once_rate(62_500_000, 4_399_999_000).unwrap();

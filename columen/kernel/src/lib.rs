@@ -163,7 +163,10 @@ pub const TIMER_LOOKS: u32 = 1 << 21;
 pub const ONCE_LOOKS: u32 = 1 << 28;
 /// Within one part in how many three measurements of that timer
 /// must agree.
-pub const ONCE_AGREE: u64 = 64;
+pub const ONCE_AGREE: u64 = 1024;
+/// How often three measurements are made at most before the boot
+/// gives up: one that was interrupted by a hypervisor is made again.
+pub const ONCE_ROUNDS: u32 = 4;
 
 /// Set the core's timer to interrupt at the kernel's vector, with no
 /// count yet: by a count of the time counter, or `once`, by a count
@@ -183,12 +186,46 @@ pub fn timer_on<P: Platform>(p: &mut P, once: bool) -> Result<(), apic::Refused>
     Ok(())
 }
 
-/// The rate of a timer that counts down ([`apic::once_rate`]),
-/// measured three times over a hundredth of a second each of a time
-/// counter that makes `hz` counts a second, with the timer masked.
-/// The lowest of the three, so that a timer set by it is late and
-/// not early; `None` where they are further apart than one part in
-/// [`ONCE_AGREE`], or one says nothing.
+/// One measurement of a timer that counts down against a time
+/// counter that makes `hz` counts a second, over a hundredth of a
+/// second, with the timer masked ([`apic::once_rate`]). The timer's
+/// count is read after the counter's last reading, so that the rate
+/// comes out higher, never lower: a timer set by it is late, never
+/// early. `None` for a timer that ran down or did not count.
+fn once_measure<P: Platform>(p: &mut P, hz: u64) -> Option<u64> {
+    let span = (hz / 100).max(1);
+    p.set_msr(apic::msr::INITIAL, u64::from(u32::MAX));
+    let from = p.time();
+    let mut counted = 0;
+    for _ in 0..ONCE_LOOKS {
+        counted = p.time().wrapping_sub(from);
+        if counted >= span {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    let left = u32::try_from(p.msr(apic::msr::CURRENT)).unwrap_or(0);
+    p.set_msr(apic::msr::INITIAL, 0);
+    if left == 0 || counted < span {
+        return None;
+    }
+    apic::once_rate(u32::MAX.wrapping_sub(left), counted).map(core::num::NonZeroU64::get)
+}
+
+/// Whether two rates are within one part in [`ONCE_AGREE`].
+fn once_agree(a: u64, b: u64) -> bool {
+    a.abs_diff(b)
+        .checked_mul(ONCE_AGREE)
+        .is_some_and(|scaled| scaled <= a.max(b))
+}
+
+/// The rate of a timer that counts down, measured three times on
+/// the boot processor. The highest of three that agree, so that a
+/// timer set by it is late and not early (review finding C-T-9). A
+/// measurement that a hypervisor took the processor away in the
+/// middle of does not agree with the others: three are made again,
+/// [`ONCE_ROUNDS`] times at most. `None` where none of those rounds
+/// agrees, or a measurement says nothing.
 ///
 /// # Errors
 /// What the controller did not take.
@@ -197,44 +234,43 @@ pub fn once_measured<P: Platform>(
     hz: u64,
 ) -> Result<Option<core::num::NonZeroU64>, apic::Refused> {
     apic::timer_once(p, columen_hal::x86_64::TIMER_VECTOR, true)?;
-    let span = (hz / 100).max(1);
-    let mut rates = [0u64; 3];
-    for rate in &mut rates {
-        p.set_msr(apic::msr::INITIAL, u64::from(u32::MAX));
-        let from = p.time();
-        for _ in 0..ONCE_LOOKS {
-            if p.time().wrapping_sub(from) >= span {
-                break;
+    for _ in 0..ONCE_ROUNDS {
+        let mut rates = [0u64; 3];
+        for rate in &mut rates {
+            match once_measure(p, hz) {
+                Some(measured) => *rate = measured,
+                None => return Ok(None),
             }
-            core::hint::spin_loop();
         }
-        // The count is read before the counter is read for the last
-        // time: the rate comes out lower, never higher.
-        let left = u32::try_from(p.msr(apic::msr::CURRENT)).unwrap_or(0);
-        let after = p.time();
-        p.set_msr(apic::msr::INITIAL, 0);
-        let made = u32::MAX.wrapping_sub(left);
-        let counted = after.wrapping_sub(from);
-        if left == 0 || counted < span {
-            return Ok(None);
-        }
-        match apic::once_rate(made, counted) {
-            Some(measured) => *rate = measured.get(),
-            None => return Ok(None),
+        let (low, high) = rates
+            .iter()
+            .fold((u64::MAX, 0), |(low, high), r| (low.min(*r), high.max(*r)));
+        if once_agree(low, high) {
+            return Ok(core::num::NonZeroU64::new(high));
         }
     }
-    let (low, high) = rates
-        .iter()
-        .fold((u64::MAX, 0), |(low, high), r| (low.min(*r), high.max(*r)));
-    let agree = high
-        .saturating_sub(low)
-        .checked_mul(ONCE_AGREE)
-        .is_some_and(|scaled| scaled <= high);
-    Ok(if agree {
-        core::num::NonZeroU64::new(low)
-    } else {
-        None
-    })
+    Ok(None)
+}
+
+/// Whether this processor's timer counts down at the rate the boot
+/// processor measured: one measurement, again where it does not
+/// agree, [`ONCE_ROUNDS`] times at most. The timers of one machine
+/// count from one clock; this is what says so of this machine.
+///
+/// # Errors
+/// What the controller did not take.
+pub fn once_alike<P: Platform>(
+    p: &mut P,
+    hz: u64,
+    rate: core::num::NonZeroU64,
+) -> Result<bool, apic::Refused> {
+    apic::timer_once(p, columen_hal::x86_64::TIMER_VECTOR, true)?;
+    for _ in 0..ONCE_ROUNDS {
+        if once_measure(p, hz).is_some_and(|own| once_agree(own, rate.get())) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// How many slots the root task's first CNode has, as a power of two.

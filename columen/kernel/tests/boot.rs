@@ -365,7 +365,7 @@ struct Machine {
     time_reads: Cell<usize>,
     /// A processor whose count of time goes on by the first at every
     /// reading, and whose timer that counts down makes the second
-    /// counts in a thousand of those, and in every measurement after
+    /// counts in a million of those, and in every measurement after
     /// the first the third more.
     ticks: Option<(u64, u64, u64)>,
     ticked: Cell<u64>,
@@ -514,7 +514,7 @@ impl Registers for Machine {
             apic::msr::CURRENT if self.ticks.is_some() => {
                 let (_, per, more) = self.ticks.unwrap_or((0, 0, 0));
                 let (since, starts) = self.ticking.get();
-                let gone = (self.ticked.get() - since) * (per + more * (starts - 1)) / 1000;
+                let gone = (self.ticked.get() - since) * (per + more * (starts - 1)) / 1_000_000;
                 u64::from(u32::MAX) - gone
             }
             n if controllers(n) => self.controller.get(&n).copied().unwrap_or(0),
@@ -1896,12 +1896,13 @@ fn a_processor_whose_timer_counts_down_has_its_rate_measured_or_stops_the_boot()
         (booted, log, m)
     };
     // Twenty counts of the timer in a thousand of the counter.
-    let (booted, log, m) = with(Some((1000, 20, 0)), true);
+    let (booted, log, m) = with(Some((1000, 20_000, 0)), true);
     let b = booted.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
     let rate = b.facts.once.expect("a rate").get();
-    let exact = (20u64 << 32) / 1000;
+    // Never below the exact rate, which would set a timer early.
+    let exact = (20u64 << 32).div_ceil(1000);
     assert!(
-        rate <= exact && exact - rate < exact / 10_000,
+        rate >= exact && rate - exact < exact / 10_000,
         "{rate} {exact}"
     );
     assert!(log.contains(&format!(
@@ -1948,24 +1949,26 @@ fn a_processor_whose_timer_counts_down_has_its_rate_measured_or_stops_the_boot()
     want.extend([top, stop, top, stop, top, stop]);
     want.extend(set(0));
     assert_eq!(timer, want);
-    // The lowest of three that agree.
-    let (booted, log, _) = with(Some((1000, 2000, 10)), true);
+    // The highest of three that agree: a timer set by it is late,
+    // never early (review finding C-T-9).
+    let (booted, log, _) = with(Some((1000, 2_000_000, 300)), true);
     let b = booted.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
     let rate = b.facts.once.expect("a rate").get();
-    let exact = (2000u64 << 32) / 1000;
+    let exact = (2_000_600u64 << 32).div_ceil(1_000_000);
     assert!(
-        rate <= exact && exact - rate < exact / 10_000,
+        rate >= exact && rate - exact < exact / 10_000,
         "{rate} {exact}"
     );
-    // Three that do not: one part in forty apart.
-    let (booted, log, _) = with(Some((1000, 2000, 50)), true);
+    // Three that do not, in any of the rounds: one part in forty
+    // apart.
+    let (booted, log, _) = with(Some((1000, 2_000_000, 50_000)), true);
     assert!(matches!(booted, Err(Stopped::NoTimer)), "{log}");
     assert!(log.contains("STOP the timer's rate does not measure the same three times"));
     // A timer that does not count at all.
     let (booted, log, _) = with(Some((1000, 0, 0)), true);
     assert!(matches!(booted, Err(Stopped::NoTimer)), "{log}");
     // And a counter whose rate nobody says.
-    let (booted, log, _) = with(Some((1000, 20, 0)), false);
+    let (booted, log, _) = with(Some((1000, 20_000, 0)), false);
     assert!(matches!(booted, Err(Stopped::NoTimer)), "{log}");
     assert!(log.contains("STOP the timer counts down and the time counter's rate is not known"));
 }
@@ -6383,7 +6386,7 @@ fn expect<'a>(b: &Booted<Memory>, alike: &'a Likeness) -> Expect<'a> {
         calls: b.facts.calls,
         extended: b.facts.extended,
         alike,
-        once: false,
+        once: None,
     }
 }
 
@@ -6447,6 +6450,64 @@ fn a_processor_that_lost_its_memory_type_ranges_is_given_them_and_goes_on() {
         (ap.cr0, ap.cr4, ap.efer),
         (plain.cr0, plain.cr4, plain.efer)
     );
+}
+
+/// Where the cores' timers count down, a processor that arrives
+/// measures its own against the boot processor's rate: alike, it is
+/// set as the boot processor's is, though it has the other kind of
+/// timer itself; at another rate it is left out, since one rate
+/// sets them all. And a processor without the other kind is left
+/// out where the boot processor uses that.
+#[test]
+fn a_processor_whose_timer_counts_at_another_rate_is_left_out() {
+    let hz = 3_000_000_000;
+    let rate = core::num::NonZeroU64::new((20u64 << 32).div_ceil(1000)).unwrap();
+    let arrive = |ticks: (u64, u64, u64), lacks: bool| {
+        let (b, mut ap, alike) = two(|_| {});
+        ap.ticks = Some(ticks);
+        if lacks {
+            ap.lacks = Some((1, 2, 1 << 24));
+        }
+        let before = ap.controller_writes.len();
+        let arrived = others::arrive(
+            &mut ap,
+            &Expect {
+                once: Some((rate, hz)),
+                ..expect(&b, &alike)
+            },
+        );
+        let wrote: Vec<(u32, u64)> = ap.controller_writes[before..]
+            .iter()
+            .filter(|w| [apic::msr::TIMER, apic::msr::DEADLINE].contains(&w.0))
+            .map(|w| (w.0, w.1))
+            .collect();
+        (arrived.map(|_| ()), wrote)
+    };
+    let vector = u64::from(columen_hal::x86_64::TIMER_VECTOR);
+    let masked = (apic::msr::TIMER, apic::MASKED);
+    for lacks in [true, false] {
+        let (arrived, wrote) = arrive((1000, 20_000, 0), lacks);
+        assert_eq!(arrived, Ok(()));
+        // Masked for the measurement, then at the vector, once: no
+        // deadline mode, no deadline.
+        assert_eq!(
+            wrote,
+            [
+                masked,
+                (apic::msr::TIMER, vector | apic::MASKED),
+                (apic::msr::TIMER, vector)
+            ]
+        );
+    }
+    // One part in five hundred faster, in every measurement.
+    let (arrived, wrote) = arrive((1000, 20_040, 0), true);
+    assert_eq!(arrived, Err(Left::Timer));
+    assert_eq!(wrote, [masked, (apic::msr::TIMER, vector | apic::MASKED)]);
+    // The boot processor's timer is set by a count, and this one
+    // has no such timer.
+    let (b, mut ap, alike) = two(|ap| ap.lacks = Some((1, 2, 1 << 24)));
+    let left = others::arrive(&mut ap, &expect(&b, &alike)).unwrap_err();
+    assert!(matches!(left, Left::Features(_)), "{left:?}");
 }
 
 /// What cannot be made alike leaves the processor out, with nothing

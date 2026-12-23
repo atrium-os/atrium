@@ -35,10 +35,11 @@ pub struct Expect<'a> {
     /// What the boot processor holds in the registers the firmware
     /// set.
     pub alike: &'a Likeness,
-    /// Whether the cores' timers count down ([`crate::Facts::once`]):
-    /// the boot processor's timer cannot be set by a count of the
-    /// time counter, and every core's timer is set as its is.
-    pub once: bool,
+    /// Where the cores' timers count down ([`crate::Facts::once`]):
+    /// the rate the boot processor measured, and the time counter's
+    /// own rate. The boot processor's timer cannot be set by a count
+    /// of the time counter, and every core's timer is set as its is.
+    pub once: Option<(core::num::NonZeroU64, u64)>,
 }
 
 /// Why a processor is left out.
@@ -46,6 +47,9 @@ pub struct Expect<'a> {
 pub enum Left {
     /// It lacks features the kernel needs.
     Features(features::Missing),
+    /// Its timer counts down at another rate than the boot
+    /// processor's.
+    Timer,
     /// A control register did not take its value.
     Control(control::Refused),
     /// It has more memory type ranges than are compared.
@@ -83,7 +87,7 @@ impl Left {
             Left::NotGiven(_) => left::NOT_GIVEN,
             Left::Extended(_) | Left::OtherRegisters(_) => left::EXTENDED,
             Left::Calls(_) => left::CALLS,
-            Left::Controller(_) => left::CONTROLLER,
+            Left::Controller(_) | Left::Timer => left::CONTROLLER,
         }
     }
 }
@@ -108,7 +112,11 @@ pub fn arrive<P: Platform>(p: &mut P, expect: &Expect<'_>) -> Result<Arrived, Le
     // The timer that is set by a count of the time counter is needed
     // only where the boot processor has it: all cores' timers are
     // set one way.
-    let unused: &[features::Feature] = if expect.once { &features::UNASKED } else { &[] };
+    let unused: &[features::Feature] = if expect.once.is_some() {
+        &features::UNASKED
+    } else {
+        &[]
+    };
     let missing = features::missing(|leaf, subleaf| p.cpuid(leaf, subleaf))
         .without(p.waived())
         .without(unused);
@@ -144,7 +152,14 @@ pub fn arrive<P: Platform>(p: &mut P, expect: &Expect<'_>) -> Result<Arrived, Le
     }
     syscall::apply(p, expect.calls, expect.segments).map_err(Left::Calls)?;
     apic::on(p, expect.id).map_err(Left::Controller)?;
-    crate::timer_on(p, expect.once).map_err(Left::Controller)?;
+    // A timer that counts down counts here as fast as on the boot
+    // processor, or this one is left out: one rate sets them all.
+    if let Some((rate, hz)) = expect.once {
+        if !crate::once_alike(p, hz, rate).map_err(Left::Controller)? {
+            return Err(Left::Timer);
+        }
+    }
+    crate::timer_on(p, expect.once.is_some()).map_err(Left::Controller)?;
     Ok(Arrived { ranges_given })
 }
 
