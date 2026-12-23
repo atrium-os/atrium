@@ -253,13 +253,18 @@ the bar quits at once with its click.
 
 ### 10.0 The VM check
 
-`scripts/vm-monitor-check.sh` (24 checks, written, not yet run) drives the
+`scripts/vm-monitor-check.sh` (25 checks) PASSED 25/25 on 2026-12-23
+(run 3, main b7f08c584, amd64 KVM guest; evidence
+`~/atrium-vm/evidence/monitor-2026-12-23-run3/` on girivs-ubuntu). Runs 1
+and 2 found that Monitor had no portcullisd socket (the `app-usage`
+capability, 7d546d77f) and that Delete's press can never approve a quit
+(§10.0a, 33dfc067b). It drives the
 §6 checks that need no second session or workspace: `portcullis apps` as
 the person (Clock listed, coarse, uncounted values null, memory agreeing
 with `ps`), Clock's uid refused, quit and Force Quit refused from a shell
 for a windowed app, `portcullis stats --json`, Monitor's own jail and uid,
 its window, Shift+Delete then Escape quitting nothing, Delete quitting
-Clock with the key's press, and Usage refusing Monitor once its system
+Clock with the band's Enter, and Usage refusing Monitor once its system
 grant is revoked. Still owed: workspaces and personas, a 5th quit in a
 minute, more than 256 instances, and the CPU-burning positive control.
 
