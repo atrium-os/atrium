@@ -1070,3 +1070,53 @@ check it's refused.
   empty folder, which is then removed.
 - Not done but owed: the Curia and Scrinium VM checks, and consoles
   getting no socket. Both are fine to defer.
+
+## Side reviews (2026-12-23): Image default, `[app].commands`, dispensatord lost devd events
+
+These aren't Backup, but they're logged here to keep them in one place.
+
+**Image as the default (`ad470ed3a`, check `8c0bdac87`).** This closes
+Image M3 and L6: seven pictures opened from a stick through Scrinium,
+portcullisd and one `_imagedec` session, the jail went away at quit, and
+the 12 MP picture shows no seams at fit or at 1:1. Nothing open.
+
+**`[app].commands` (`fcbe5e06e`, recipes `695ae133d`).** Declarative is
+fine as a grant, since it grants nothing. Still, have Opifex refuse at
+install a bundle whose `bin/` holds an executable the manifest doesn't
+name (entry, workers, pinned role entry, app-settings, commands). It
+isn't a security boundary, because the console runs the app's own uid
+either way. It does keep "the signed manifest says what the bundle
+runs" true for every later audit, and Fabrica's check already holds
+recipes to it, so the install side costs almost nothing.
+
+**Lost devd events (`bfe4c6a11`).**
+- *Can a local user make /dev names?* No. devfs nodes are made by the
+  kernel. md, ggate and fuse device creation are root's, and
+  dispensatord reads the host's /dev, not a jail's. The way in is a
+  physical device, which is the case it exists for.
+- **DE-M1. The two new rules can fight, and a late CREATE restarts a
+  stick in use.** Say devd is slow for more than two ticks. Reconcile
+  synthesizes the CREATE and starts the server. Then the *real* CREATE
+  arrives for a name now held, which "created again without its
+  DESTROY" takes as a new disk, so it stops and restarts the server
+  under an app that may be writing. The test covers an event arriving
+  *between* ticks, not after the reconcile acted. The reverse gap:
+  unplug and replug within one tick with both events lost, and the name
+  is present at both looks, so the stale server keeps serving a
+  different disk. Fix both with an identity check, not names alone.
+  devfs gives every new cdev a new inode, so record
+  `stat("/dev/<name>").st_ino` (with `st_rdev`) when a disk is started.
+  On a CREATE for a held name, or at each reconcile, treat it as a new
+  disk only if that identity changed. A same-identity CREATE is a
+  duplicate and gets dropped quietly. Tests: a late CREATE after a
+  reconcile start makes no restart, and a quick replug with the same
+  name and a new inode gets one restart.
+- *Restarting a server that's in use*: when the DESTROY really was lost,
+  the old disk is gone and its I/O fails anyway, so a restart is right.
+  With DE-M1's identity check, that's the only case left. Make the
+  release force-unmount the old mount first (through the usual eject
+  path, with its "open files lose writes" log line), so the new mount
+  never stacks on a dead one.
+- `SO_RCVBUF` is best effort, with the result ignored: fine. Log the
+  value actually granted once (`getsockopt`), so a capped
+  `kern.ipc.maxsockbuf` is visible.
