@@ -254,7 +254,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let mut next = self.clone();
         next.retype_inner(untyped, Kind::IrqHandler, 0, &[dst])?;
         let handler = next.cap(dst)?.ok_or(Error::Internal)?.obj;
-        let mask = Rights::READ.union(Rights::WRITE);
+        let mask = Rights::NONE;
         next.derive_into(
             device,
             Self::handler_device_slot(handler),
