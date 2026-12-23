@@ -371,6 +371,35 @@ fn peer_eid(stream: &UnixStream) -> std::io::Result<(u32, u32)> {
     }
 }
 
+/// The jail the peer connected to `stream` runs in (0: the host), from its
+/// pid (`LOCAL_PEERCRED`) and `kern.proc.pid`. None when either read fails,
+/// so a caller that needs the host denies.
+#[cfg(target_os = "freebsd")]
+fn peer_jid(stream: &UnixStream) -> Option<i32> {
+    // SAFETY: xucred is plain data; zeroed is a valid value to be overwritten.
+    let mut xu: libc::xucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::xucred>() as libc::socklen_t;
+    // SAFETY: `xu` and `len` are valid out-pointers sized for LOCAL_PEERCRED.
+    let r = unsafe { libc::getsockopt(stream.as_raw_fd(), 0, libc::LOCAL_PEERCRED, (&mut xu as *mut libc::xucred).cast(), &mut len) };
+    if r != 0 || xu.cr_version != libc::XUCRED_VERSION {
+        return None;
+    }
+    // SAFETY: with XUCRED_VERSION the kernel fills cr_pid in the union.
+    let pid = unsafe { xu.cr_pid__c_anonymous_union.cr_pid };
+    let mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
+    // SAFETY: kinfo_proc is plain data; zeroed is a valid value to be overwritten.
+    let mut k: libc::kinfo_proc = unsafe { std::mem::zeroed() };
+    let mut klen = std::mem::size_of::<libc::kinfo_proc>();
+    // SAFETY: `k` has room for one entry of `klen` bytes; the kernel writes at most that.
+    let r = unsafe { libc::sysctl(mib.as_ptr(), 4, (&mut k as *mut libc::kinfo_proc).cast(), &mut klen, std::ptr::null(), 0) };
+    (r == 0 && klen == std::mem::size_of::<libc::kinfo_proc>() && k.ki_pid == pid).then_some(k.ki_jid)
+}
+
+#[cfg(not(target_os = "freebsd"))]
+fn peer_jid(_stream: &UnixStream) -> Option<i32> {
+    None
+}
+
 /// Resolve a uid to its login name via getpwuid_r. Returns an
 /// io::Error with Other kind if the uid isn't in passwd (which
 /// means the connecting process is somehow attached to a uid we
@@ -418,6 +447,8 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
      * can't, refuse the connection — we have no way to know whose
      * policy to consult. */
     let (uid, _gid) = peer_eid(&stream)?;
+    // Root on the host, not a jail's root (whose uid is 0 as well).
+    let host_root = uid == 0 && peer_jid(&stream) == Some(0);
     let user = username_for_uid(uid)?;
     eprintln!("portcullisd: conn from uid={uid} ({user})");
 
@@ -1261,7 +1292,10 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
              * verb grants neither (review LB-H1). */
             let reg = load_registry();
             let caller = reg.resolve(uid).map(|(_, app)| app.to_string());
-            let person = uid == 0 || is_person(&reg, uid, &owner);
+            let person = host_root || is_person(&reg, uid, &owner);
+            if uid == 0 && !host_root {
+                eprintln!("portcullisd: Launch {app_id}: uid 0 in a jail is no person");
+            }
             if let Err(message) = portcullis_policy::launch_gate::may_launch(
                 caller.as_deref(), caller.as_deref().is_some_and(launch::app_may_launch_apps), person, bypass_policy) {
                 eprintln!("portcullisd: Launch {app_id} REFUSED to uid {uid}: {message}");
