@@ -295,6 +295,7 @@ wait_alog "alarm $T4 snooze from .* uid 50890: status 0" 10 && ok "Snooze on the
 wait_alog "alarm $T4: Snooze" 10 && ok "and answered Clock Snooze" || bad "Clock's answer: $(V "grep 'alarm $T4' $ALOG" | tr '\n' ';')"
 shot 4 clock-9-lock-snoozed
 check "the alarm went from the lock screen" no "$(band "$OUT/clock-7-lockscreen.png" "$OUT/clock-9-lock-snoozed.png")"
+check "the label (Secret) is in no lock-screen log" 0 "$(V "grep -c Secret /tmp/clk/vest.log; grep 50890 $ALOG | grep -c Secret" | awk '{s+=$1} END {print s+0}')"
 V "pkill -x vestibulum; : > /atrium/sockets/ostiarius/session-locked; sed -i '' '/^50890 /d' $REG"
 
 echo "=== without the grant"
