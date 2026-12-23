@@ -23,7 +23,7 @@ use horreum::caller;
 use horreum::daemon::{self, Confirm, Device, Seat, Slots};
 use horreum::retention::Local;
 use horreum::service::{Kernel, Service};
-use horreum::wire::{Persona, Reply};
+use horreum::wire::{Persona, Reply, Request};
 use portcullis_peer::AppRegistry;
 use sigillum_proto::client::{Purpose, Reply as SReply, Request as SRequest, Strength, VerifyUser, MAX_MESSAGE};
 
@@ -296,7 +296,26 @@ fn connection(s: &Shared, mut conn: UnixStream, uid: u32) {
     let mut sheet = Sheet { path: &paths.sigillum };
     let gone = || daemon::peer_gone(&conn);
     let mut asked = daemon::WhileAsked { inner: &mut sheet, gone: &gone };
+    // Each change asked, and how it went (STATUS and LIST are asked every
+    // few seconds by a page that shows: not logged).
+    let asked_for = match &req {
+        Request::Status | Request::List { .. } => None,
+        Request::Now { .. } => Some("now"),
+        Request::Retire { .. } => Some("delete a version"),
+        Request::Restore { .. } => Some("restore"),
+    };
     let reply = daemon::answer(&s.svc, &mut dev, &mut asked, &seat, &who, req, fd, now_ns(), &|| s.wake());
+    if let Some(what) = asked_for {
+        let how = match &reply {
+            Reply::Queued { .. } => "queued".to_string(),
+            Reply::Done => "done".to_string(),
+            Reply::Restored { inodes } => format!("restored {inodes} items"),
+            Reply::Refused(w) => format!("refused: {w}"),
+            Reply::Failed(w) => format!("failed: {w}"),
+            Reply::Status(_) | Reply::Versions(_) => "answered".to_string(),
+        };
+        eprintln!("horreumd: uid {uid} ({who:?}) asked to {what}: {how}");
+    }
     if let Err(e) = daemon::write_reply(&mut conn, &reply) {
         eprintln!("horreumd: uid {uid}: reply not sent ({:?})", e.kind());
     }

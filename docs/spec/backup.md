@@ -1256,8 +1256,15 @@ accent button. The stick check in `restore_persona` is a second guard
 (stick ids never start with `home:` or `persona:`), so no test can fail on
 it alone.
 
-Not yet: the VM check covering Settings' and Files' calls (the stand-in
-already names both in its registry), and consoles mounting the socket.
+The VM check covering Settings' and Files' calls is
+`scripts/vm-backup-apps-check.sh` (16 checks, written 2026-12-23, not yet
+run): this tree's kernel and tessera_fs.ko booted once in the apps VM, a
+sealed Personal folder as alice's Documents, a disk that adopted its
+group, the real horreumd (now logging each now, delete and restore it is
+asked for and how it went), and Settings and Files on a headless frescod
+as their registry uids: Back Up Now, Restore refused then confirmed on the
+sheet into "Documents (restored)", and Delete… of the older version
+refused then confirmed. Not yet: consoles mounting the socket.
 
 ### 14.4 Review of B3 (2026-12-22), taken in
 
