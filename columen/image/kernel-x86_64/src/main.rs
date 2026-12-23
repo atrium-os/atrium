@@ -636,6 +636,63 @@ fn start_others(local: &mut Local, serial: &mut Serial<Io>) {
     );
 }
 
+/// A started core's own state, made in its own pages.
+///
+/// Not part of [`arrived`]: what is built here on the way to those
+/// pages is as large as a frame may be, and that function's frame is
+/// a started core's first.
+#[inline(never)]
+fn own(core: Core, wake: &'static Wake) -> Option<&'static mut Local> {
+    let facts = wake.facts;
+    let (units, functions, watches, interrupts) =
+        columen_kernel::iommu::driven(facts.started.as_ref());
+    let setup = Setup {
+        core: wake.number,
+        cores: wake.ids.get(..wake.count).unwrap_or(&[]),
+        kernel_root: wake.root,
+        mask: facts.extended.mask,
+        fresh: facts.first_state,
+        saved_word: facts.extended.saved_word(),
+        barrier: facts.barrier,
+        units,
+        functions,
+        watches,
+        interrupts,
+    };
+    let memory = core.memory();
+    Hw::new(core, &setup).and_then(|hw| {
+        // SAFETY: the pages are the rest of this core's own of the
+        // ones the boot took for the image: free memory given to
+        // nothing else, and no other core is told of them.
+        unsafe {
+            memory.keep(
+                wake.own,
+                OWN_PAGES,
+                Local {
+                    hw,
+                    number: wake.number,
+                    facts,
+                    shared: wake.shared,
+                    patience: wake.patience,
+                    waited: 0,
+                    held: 0,
+                    held_by: (0, 0),
+                    #[cfg(feature = "test")]
+                    expected: None,
+                    #[cfg(feature = "test")]
+                    asked: None,
+                    #[cfg(feature = "test")]
+                    looks: false,
+                    #[cfg(feature = "test")]
+                    measures: false,
+                    #[cfg(feature = "test")]
+                    said: None,
+                },
+            )
+        }
+    })
+}
+
 /// Where a started processor goes on: on its own stack, on the
 /// table made for its start, with the address of its [`Wake`].
 extern "sysv64" fn arrived(handed: u64) -> ! {
@@ -712,53 +769,7 @@ extern "sysv64" fn arrived(handed: u64) -> ! {
             }
         }
     };
-    let (units, functions, watches, interrupts) =
-        columen_kernel::iommu::driven(facts.started.as_ref());
-    let setup = Setup {
-        core: wake.number,
-        cores: wake.ids.get(..wake.count).unwrap_or(&[]),
-        kernel_root: wake.root,
-        mask: facts.extended.mask,
-        fresh: facts.first_state,
-        saved_word: facts.extended.saved_word(),
-        barrier: facts.barrier,
-        units,
-        functions,
-        watches,
-        interrupts,
-    };
-    let memory = machine.core.memory();
-    let local = Hw::new(machine.core, &setup).and_then(|hw| {
-        // SAFETY: the pages are the rest of this core's own of the
-        // ones the boot took for the image: free memory given to
-        // nothing else, and no other core is told of them.
-        unsafe {
-            memory.keep(
-                wake.own,
-                OWN_PAGES,
-                Local {
-                    hw,
-                    number: wake.number,
-                    facts,
-                    shared: wake.shared,
-                    patience: wake.patience,
-                    waited: 0,
-                    held: 0,
-                    held_by: (0, 0),
-                    #[cfg(feature = "test")]
-                    expected: None,
-                    #[cfg(feature = "test")]
-                    asked: None,
-                    #[cfg(feature = "test")]
-                    looks: false,
-                    #[cfg(feature = "test")]
-                    measures: false,
-                    #[cfg(feature = "test")]
-                    said: None,
-                },
-            )
-        }
-    });
+    let local = own(machine.core, wake);
     let Some(local) = local else {
         claim_stop(&mut serial, Some(wake.number));
         serial.text("columen: STOP no machine or no place for a started processor\n");
