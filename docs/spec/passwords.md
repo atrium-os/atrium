@@ -462,3 +462,24 @@ Review: docs/reviews/2026-12-22-passwords-p3-review.md (no High).
   say who asked). Pergola has no window raise: an open Passwords window is
   not brought to the front.
 
+
+## 13. The VM run (2026-12-23)
+
+`scripts/arca-vm-test.sh` section 10 (run with `NAV=0 VK_ONLY=1` on the
+amd64 Vaahana guest) checks Passwords' label on a real jailed arcad, with
+the launch registry, `ARCA_PASSWORDS` and the system grant: a sign-in is
+saved and listed, Show and Delete answer `NEEDS_VERIFICATION` (no Sigillum
+runs, so nothing is shown or deleted), Passwords gets no app op, an app
+gets no `PW_*` op, the name under another publisher is `DENIED`, without
+the system grant it is `UNKNOWN_PEER`, and the value is in no log and not
+in clear on disk. Passed with the whole Arca suite, 122 passed, 0 failed
+(5dc595f95; TPM suites skipped without swtpm).
+
+It found two faults, fixed: arcad's jail mounted neither the system policy
+nor the installed manifests, so `installed_by_system` could never be true
+in a real arcad (both are mounted read-only now: `/etc/atrium`, not the
+one file, so arcad starts where no grant exists yet); and jaild refused
+arcad's `ARCA_PASSWORDS`. Review Lows: the manifest read is capped at
+1 MiB (8a85aeb82); the system grants could move to their own directory so
+arcad needn't see the rest of `/etc/atrium` (not done). Still only
+host-tested: a yes on Sigillum's sheet re-running exactly that request.
