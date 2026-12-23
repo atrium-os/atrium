@@ -4129,9 +4129,24 @@ least half of what a period leaves). The boot test has 163 checks. Planted:
 **On Vaahana's software machine** 163 of 163, which is a check and not evidence
 of a processor's timer.
 
+**Under KVM** (the Ubuntu box, Vaahana 1187ad3 with KVM, c66f995, 2026-12-24;
+logs `~/atrium-vm/columen-h4/committed-c66f995/`; load about 3): the boot test
+three times, 163 of 163 each, `budget-ends` and `other-core-budget` ok in every
+boot of every run, and the count of time without an end back at the program's
+own in each. One boot of the test image with 16 processors and the IOMMU: every
+case ok, ended through the exit port. The lock was held for one device's
+interrupt 105,468, 268,224 and 255,332 counts at most in the three runs (half
+under 16,384), more than the 18,216 to 42,636 of the run before; single runs on a
+host that was not idle, and `uncounted` now sets every core's want again on the
+way out of an interrupt, so the next run measures that path apart before
+anything is said of it.
+
 **Not built here.** A timer for a processor without TSC-deadline (C-T-7): such a
 processor is refused at boot by name (`tsc-deadline` is a feature the loader
-asks for), so nothing runs wrongly on it, and nothing runs. Next step.
+asks for), so nothing runs wrongly on it, and nothing runs. The box's own
+processor (Ryzen 9 9900X) does not list `tsc_deadline_timer`; KVM gives it to
+the guest. So Columen does not boot on that machine itself until the one-shot
+timer is built. Next step.
 
 ## 11. How it is checked
 
