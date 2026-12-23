@@ -10,7 +10,7 @@
 #   ARCH=amd64 TPM=1 sh scripts/cloud-vm.sh up   # attach software TPM 2.0 (--tpm-state $TPM_STATE_DIR)
 #   TESSERA_ROOT=1 sh scripts/cloud-vm.sh up   # boot from $VMDIR/devroot.img
 #   sh scripts/cloud-vm.sh down      # clean poweroff
-#   sh scripts/cloud-vm.sh test sheets|navigator-ui|navigator-live|mail
+#   sh scripts/cloud-vm.sh test sheets|navigator-ui|navigator-live|mail|ludus
 #                                    # run a gate on a disposable raw clone
 #   sh scripts/cloud-vm.sh e2e       # navigator-jail-e2e.sh --quick on a synthetic page
 #   . scripts/cloud-vm.sh env        # (sourced) export CROSS_RUSTFLAGS for cross-builds
@@ -385,7 +385,8 @@ disposable_test() {
         navigator-ui) gate=navigator-ui-vm.sh ;;
         navigator-live) gate=navigator-live-vm.sh ;;
         mail) gate=mail-vm-check.sh ;;
-        *) die "usage: $0 test sheets|navigator-ui|navigator-live|mail [gate arguments]" ;;
+        ludus) gate=ludus-guest-vm.sh ;;
+        *) die "usage: $0 test sheets|navigator-ui|navigator-live|mail|ludus [gate arguments]" ;;
     esac
     shift
     if [ "$HOST_OS" = Darwin ] && [ "${_VAAHANA_LOCKED:-0}" != 1 ]; then
@@ -429,6 +430,7 @@ PY
         case "$gate" in
             sheets-vm.sh) set -- "$VMDIR/sheets.png" ;;
             navigator-*) set -- "$VMDIR/screenshots" ;;
+            ludus-guest-vm.sh) set -- "$VMDIR/ludus" ;;
         esac
     fi
     sh "$ROOT/scripts/$gate" "$@" >"$VMDIR/gate.log" 2>&1
