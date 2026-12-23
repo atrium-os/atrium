@@ -1960,7 +1960,7 @@ current period. The compositor and audio get guaranteed budgets. Laminar's contr
 Moderamen's game mode become user-space policy that sets budgets and priorities. The
 kernel has no tick: each core's timer is set for its next real deadline.
 
-### 8.1 Time for programs: a design note (2026-12-23; reviewed, no High; built in the model for `Wait`)
+### 8.1 Time for programs: a design note (2026-12-23; reviewed, no High; built in the model and the kernel code for `Wait`)
 
 Shankar asked what a program that needs timing gets from the kernel. This is the
 proposal, to be reviewed before the clock is built. It adds no object type.
@@ -2052,7 +2052,9 @@ one count that only goes forward (`advance`); nothing in the model reads a rate.
   lock, not one long one.
 - **Among several cores** (with the queues of ready threads). Each core has what its
   timer is set to (`armed`). A core that has been in the kernel leaves with its timer
-  set to `timer_of` (rule `arm_own`): the wait it took is its own running thread's,
+  set to `timer_of` (rule `arm_own`; one that stays, waiting in its call for the other
+  cores, sets it when that is over, and the rule below does not hold it to a deadline
+  until then, since it takes no interrupt there): the wait it took is its own running thread's,
   whose time is on this core, so the core that makes a deadline is the core that keeps
   it. Another core's earliest deadline becomes earlier by a call of this one only when
   the time of a thread that waits is moved there (`SchedControl.Configure` on its
@@ -2078,7 +2080,7 @@ one count that only goes forward (`advance`); nothing in the model reads a rate.
   machine's memory can hold; every operation counts its steps and a count over the
   bound stops the kernel (C-T-1). A heap with leftist links was planned first and
   dropped at the review: taking an arbitrary node out of one has no clean worst-case
-  bound (C-T-4).
+  bound (C-T-4). Built: kernel code design §4e.
 
 **Reviewed (2026-12-23), no High.** Taken: after a look the timer is set for the
 earliest deadline the core keeps or for none, which the enumeration now asserts at

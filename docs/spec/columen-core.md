@@ -905,6 +905,81 @@ note, for the review:
   processor's; the software machine in the cloud is no evidence for them, the run
   under KVM is (hardware layer spec, §10).
 
+## 4e. Time: the deadlines of waits (kernel spec §8.1; built for `Wait`)
+
+`core/src/clock.rs` and `core/src/tree.rs`. The kernel is told the count of the time
+counter at each entry (`advance`; a count below the last one told changes nothing, since
+two cores may read theirs and then take the lock the other way round) and keeps how
+many waits ever had a deadline, which orders deadlines that are alike.
+
+**Words.** A thread has six more (70 to 75, before the saved registers): its deadline
+and the number of its wait; one word with whether it is in a tree, which core's, how
+high the tree below it is, and the core its time was on when it last lost its
+SchedContext; and the threads to its left, to its right and above it. A core's block
+has three more (16 to 18; the record's entries begin at 19): the root of its tree, the
+thread whose deadline is the earliest, and what its timer is set for (one more than
+the count, nought for a timer that will not fire).
+
+**The tree** is an AVL tree through those words, ordered by deadline and then by the
+number of the wait (review findings C-T-1 and C-T-4). `tree.rs` knows nothing of
+threads: it sees nodes through a trait (`Links`), which the kernel implements over
+thread words, every link verified as it is followed, and the tests over a table.
+Putting a node in goes once down and once back up to the root; taking any node out
+goes down to the node after it and back up; the height of a tree of n nodes is under
+1.45 log2(n + 2), under 60 for every thread 52 bits of address could hold. Every
+operation counts its steps and stops the kernel at 128 (`MOST_STEPS`), so links that
+are no tree (a circle) are a fault and not a hang. Tests: 60,000 random insertions and
+removals among 4,096 nodes with many deadlines alike, checked against the links alone
+(order, heights, balance, the node above each) and against the bound for the number of
+nodes there are; nodes that come in order; a key that is there already and broken
+links.
+
+**Where a wait ends.** `leave` is the one place a thread stops waiting, whatever ended
+the wait, and takes the thread out of its tree there. `requeue`, which every change of
+what a thread's readiness is read from already calls, moves a deadline to the tree of
+the core the thread's time is on now (review finding C-T-3: binding time that is on
+another core to a waiting thread, and `Configure` naming another core). A thread that
+loses its SchedContext keeps its deadline on the core that was on.
+
+**The timer.** `Hardware::timer(core, count)` sets a core's timer, `expire(core)` is
+its interrupt: the waits whose deadline the time has reached end with `TimedOut`, the
+earliest first, two at most (`MOST_EXPIRED`), and the core, if it had set its idle
+word, looks at its queue. The end of every entry (`settle`) sets the timer of the core
+that leaves the kernel for its earliest deadline, if that is not what it is set for
+already, and tells every other core whose earliest deadline is earlier than its timer
+is set for (`Hardware::retime`, which comes back as `retimed`). The hardware layer's
+two functions do nothing yet: no trap passes a deadline, so no image has one.
+
+**Compared with the model** (`time_and_threads_on_queues_go_alike_in_both`): a random
+walk of waits with deadlines at three notifications, signals, time passing, timers
+firing, cores hearing, halts, and the calls that stop a thread or move, take and give
+its time, beside the joined model. After every step each thread's deadline and the
+core it is on, each core's earliest deadline, what its timer is set for as the kernel
+keeps it and as the hardware was told, and who has been told are the model's. 4
+million steps agree; at the usual 400,000 it sees 239 looks that end a wait, 43 that
+end as many as one look may, 3 timers that fire for nothing, 122 that end a halt and
+11 cores told. Two cases by hand beside it: three waits with one deadline on one core
+(the timer that fired is set again for the same count,
+`a_timer_that_fired_is_set_again_for_what_is_left`) and
+`a_core_that_waits_in_a_call_sets_its_timer_when_it_leaves`. Planted faults: 24 (6 in
+the tree, 18 in the clock and where it is called, among them "bind without the
+telling" of C-T-3), 24 found; three of them only once the walk had a third
+notification and the two hand cases existed.
+
+**What the comparison found.**
+
+- *A core that waits in a call does not set its timer until it leaves.* The model set
+  it at every step of the core, the kernel at every entry, and the two disagreed about
+  a core that looks again while the others have yet to answer. Both now say: a core
+  that stays in the kernel sets its timer when it leaves, and the rule "a deadline has
+  a timer set for it" does not hold a waiting core to it (it takes no interrupt there).
+- *Suspending a waiting thread woke its idle core for nothing* (older than the clock;
+  the walk with time reached it). `Suspend` ended the wait and then stopped the thread:
+  for the length of the call the thread was ready and in its core's queue, and a core
+  that had set its idle word was sent an interrupt for a thread that had left the queue
+  again. Harmless but not what the model says; `Suspend` stops the thread first. Test:
+  the end of `threads_go_between_their_queue_and_what_they_wait_in`.
+
 ## 5. Order of building
 
 Each step is a change set that goes to the reviewer, with the model's tests for that

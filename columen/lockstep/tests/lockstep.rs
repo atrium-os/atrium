@@ -12588,21 +12588,17 @@ fn interrupts_and_threads_on_queues_go_alike_in_both() {
 }
 
 /// What a thread, or whoever holds its capabilities, does about time:
-/// waits with deadlines at two notifications, signals, and the calls
+/// waits with deadlines at three notifications, signals, and the calls
 /// that move a waiting thread's time, take it or stop the thread.
-fn clock_op(w: &World, rng: &mut Rng, bells: &[SlotRef; 2]) -> Op {
+fn clock_op(w: &World, rng: &mut Rng, bells: &[(SlotRef, A); 3]) -> Op {
     let now = w.model.now();
-    // Through the threads' root to the CNode the notifications are in.
-    let there = |rng: &mut Rng| A {
-        via: Some(3),
-        index: bells[rng.below(2)].index,
-    };
+    let there = |rng: &mut Rng| bells[rng.below(3)].1;
     let sched = |w: &World, rng: &mut Rng| slot_of(w, rng, Kind::SchedContext);
     match rng.below(22) {
         // The present count (which is too late) or a little ahead.
         0..=8 => Op::WaitUntil(there(rng), (now + rng.below(6) as u64).max(1)),
         9 => Op::WaitUntil(there(rng), [0, u64::MAX][rng.below(2)]),
-        10..=12 => Op::Signal(bells[rng.below(2)]),
+        10..=12 => Op::Signal(bells[rng.below(3)].0),
         13 => Op::Suspend(slot_of(w, rng, Kind::Thread)),
         14..=15 => Op::Resume(slot_of(w, rng, Kind::Thread)),
         16 => Op::UnbindSched(sched(w, rng)),
@@ -12613,17 +12609,133 @@ fn clock_op(w: &World, rng: &mut Rng, bells: &[SlotRef; 2]) -> Op {
             if rng.chance(30) {
                 Op::Delete(slot_of(w, rng, kind), any_budget(rng))
             } else {
-                Op::Signal(bells[rng.below(2)])
+                Op::Signal(bells[rng.below(3)].0)
             }
         }
     }
+}
+
+/// The world of threads that run, with three notifications, so that
+/// three threads can wait on one core at once: two in the third
+/// CNode, which the threads reach through slot 3 of their root, and
+/// one in the root. Returns them, each with its address from a
+/// thread's root, and the first and the third CNode.
+fn clock_world() -> (Box<World>, [(SlotRef, A); 3], ObjId, ObjId) {
+    let (mut w, a, b, c, _) = run_world();
+    let free = |w: &World, cnode: ObjId| -> Vec<SlotRef> {
+        (0..8)
+            .map(|i| slot(cnode, i))
+            .filter(|s| w.model.slot_view(*s).is_ok_and(|v| v.cap.is_none()))
+            .collect()
+    };
+    let (far, near) = (free(&w, c), free(&w, b));
+    let through = |s: SlotRef| A {
+        via: Some(3),
+        index: s.index,
+    };
+    let last = near[near.len() - 1];
+    let direct = A {
+        via: None,
+        index: last.index,
+    };
+    let bells = [
+        (far[0], through(far[0])),
+        (far[1], through(far[1])),
+        (last, direct),
+    ];
+    let make = Op::Retype {
+        untyped: S::BOOT_UNTYPED_SLOT,
+        kind: Kind::Notification,
+        bits: 0,
+        dsts: bells.iter().map(|(s, _)| *s).collect(),
+    };
+    assert_eq!(w.apply(&make), Ok(true));
+    (w, bells, a, c)
+}
+
+/// Three waits with one deadline on one core: the look ends two, and
+/// the timer, which has fired, is set again for the count it was set
+/// for before, where the third still stands; the next look ends
+/// that.
+#[test]
+fn a_timer_that_fired_is_set_again_for_what_is_left() {
+    let (mut w, bells, ..) = clock_world();
+    w.keep_queues();
+    for (_, there) in bells {
+        assert_eq!(by(&mut w, 0, Op::WaitUntil(there, 5)), JoinOutcome::Done);
+    }
+    assert!(w.kernel.is_idle(0).unwrap());
+    assert_eq!(w.cored().hw.armed, [Some(5), None, None]);
+    assert!(w.halt(0));
+    w.advance(4);
+    assert!(!w.expire(0));
+    w.advance(1);
+    assert!(w.expire(0));
+    assert_eq!(w.cored().seen.expired_most, 1);
+    assert_eq!(w.cored().hw.armed[0], Some(5));
+    assert_eq!(w.kernel.timer_of(0), Ok(Some(5)));
+    assert!(w.expire(0));
+    assert_eq!(w.cored().hw.armed[0], None);
+    assert_eq!(w.kernel.timer_of(0), Ok(None));
+    assert_eq!(w.cored().seen.timed_out, 2);
+    assert!(!w.expire(0));
+}
+
+/// A core that waits in a call for the others does not set its
+/// timer at each look: it sets it when the call is over and it
+/// leaves the kernel. The deadline it gains meanwhile (a waiting
+/// thread's time is moved to it) is kept from then on.
+#[test]
+fn a_core_that_waits_in_a_call_sets_its_timer_when_it_leaves() {
+    let (mut w, bells, a, c) = clock_world();
+    w.keep_queues();
+    let control = S::sched_control_slot();
+    // The second thread's time goes to core 1 and the third's to
+    // core 2, and each core takes its thread.
+    for (sched, core) in [(slot(a, 3), 1u8), (slot(c, 4), 2)] {
+        w.cored_mut().on = Some(core);
+        let moved = Op::Configure(control, sched, true);
+        assert_eq!(by(&mut w, 0, moved), JoinOutcome::Done);
+        w.serve(usize::from(core));
+        w.take(usize::from(core));
+        assert!(w.kernel.running(u32::from(core)).unwrap().thread.is_some());
+    }
+    // The first waits with a deadline: core 0 keeps it.
+    assert_eq!(
+        by(&mut w, 0, Op::WaitUntil(bells[0].1, 9)),
+        JoinOutcome::Done
+    );
+    assert_eq!(w.cored().hw.armed, [Some(9), None, None]);
+    // Core 1 takes a mapping away and waits for the others.
+    assert_eq!(by(&mut w, 1, Op::Unmap(slot(c, 0))), JoinOutcome::Waiting);
+    // Meanwhile the waiting thread's time is moved to core 1.
+    w.cored_mut().on = Some(1);
+    let moved = Op::Configure(control, slot(a, 2), true);
+    assert_eq!(by(&mut w, 2, moved), JoinOutcome::Done);
+    assert_eq!(w.kernel.timer_of(1), Ok(Some(9)));
+    assert!(w.cored().hw.retime[1]);
+    // It looks again and still waits: its timer is as it was.
+    assert_eq!(w.retire(1), Some(JoinOutcome::Waiting));
+    assert_eq!(w.kernel.armed(1), Ok(None));
+    assert_eq!(w.cored().hw.armed[1], None);
+    // Core 0 has set its idle word: it answers when it has halted
+    // and the interrupt ends the halt.
+    assert!(w.halt(0));
+    assert!(w.serve(0));
+    assert!(w.serve(2));
+    assert_eq!(w.retire(1), Some(JoinOutcome::Done));
+    assert_eq!(w.kernel.armed(1), Ok(Some(9)));
+    assert_eq!(w.cored().hw.armed[1], Some(9));
+    w.advance(9);
+    assert!(w.expire(1));
+    assert_eq!(w.kernel.timer_of(1), Ok(None));
 }
 
 /// One step of a world with time: a call about it, time passing, a
 /// timer firing (most often one whose time has come), a core hearing
 /// that it is to set its timer again, a core idling, or a step of
 /// any world with cores.
-fn clock_step(w: &mut World, rng: &mut Rng, bells: &[SlotRef; 2]) {
+fn clock_step(w: &mut World, rng: &mut Rng, bells: &[(SlotRef, A); 3]) {
     let core = rng.below(CORES);
     match rng.below(100) {
         0..=44 => {
@@ -12685,19 +12797,7 @@ fn time_and_threads_on_queues_go_alike_in_both() {
         if std::env::var_os("COLUMEN_SHOW_CALLS").is_some() {
             eprintln!("world {seed}");
         }
-        let (mut w, _, _, c, _) = run_world();
-        let free: Vec<SlotRef> = (0..8)
-            .map(|i| slot(c, i))
-            .filter(|s| w.model.slot_view(*s).is_ok_and(|v| v.cap.is_none()))
-            .collect();
-        let bells = [free[0], free[1]];
-        let make = Op::Retype {
-            untyped: S::BOOT_UNTYPED_SLOT,
-            kind: Kind::Notification,
-            bits: 0,
-            dsts: bells.to_vec(),
-        };
-        assert_eq!(w.apply(&make), Ok(true));
+        let (mut w, bells, _, _) = clock_world();
         w.cored_mut().serve_first = seed % 2 == 0;
         w.keep_queues();
         for _ in 0..PER_WORLD {

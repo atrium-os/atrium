@@ -3984,6 +3984,23 @@ Review of 2de36fe (no High). Asked for and built:
     node out has no clean worst-case bound): an AVL tree through
     thread words, its steps counted and bounded. 21 plants, 21
     found.
+  - **Time in the kernel code: the deadlines of waits (mine,
+    2026-12-23; not reviewed).** Kernel code design §4e:
+    `core/src/tree.rs` (an AVL tree through the nodes' own words,
+    steps counted, 128 at most), `core/src/clock.rs`, six words in
+    a thread and three in a core's block. C-T-4 is built as taken.
+    C-T-3 is built in one place: `requeue`, which every change of a
+    thread's time already calls, moves the deadline, and the end of
+    the entry tells the core. The comparison with the model
+    (`time_and_threads_on_queues_go_alike_in_both`, 4 million steps
+    clean) found two things. **C-T-6 (Low, mine, fixed in both):**
+    a core that waits in a call sets its timer when it leaves, not
+    at each look; the model's rule exempts a waiting core.
+    **C-S1-5 (Low, mine, older than the clock, fixed):** `Suspend`
+    ended a thread's wait before it stopped the thread, so an idle
+    core was woken for a thread that had left its queue again by
+    the end of the call. The hardware layer's timer does nothing
+    yet: no trap passes a deadline.
   - **Budgets, a design note (mine, 2026-12-23; reviewed).** Kernel
     spec §8.2. The seam of two budgets back to back is taken for
     this version; a thread pays for its own calls and not for an
