@@ -460,3 +460,172 @@ fn a_random_walk_keeps_the_notification_invariants() {
         "{woke} {away} {had} {bound}"
     );
 }
+
+/// One call of the enumeration below.
+#[derive(Clone, Copy, Debug)]
+enum Op {
+    Wait(usize, u16),
+    Signal(u16),
+    Delete(u16),
+    DeleteOriginal,
+    Revoke(u32),
+    Copy(u16, bool),
+    Suspend(u16),
+    Resume(u16),
+}
+
+/// Every sequence of signals, waits and what takes a capability or
+/// stops a thread, up to a depth, from the world above: two threads
+/// that may wait, each with its own read copy, a badged and a plain
+/// write copy, and a revoke of the original among the calls. After
+/// every call: the invariants, a refused call changed nothing, and
+/// the rules of a signal and of a wait. The random walk may miss the
+/// short sequence that matters (a waiter whose own copy went while
+/// the other reader waits, then a signal); this does not.
+#[test]
+fn every_short_sequence_of_signals_waits_and_revokes_keeps_the_rules() {
+    use std::collections::HashSet;
+    let depth: usize = std::env::var("COLUMEN_NOTIFY_DEPTH")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(7);
+    let w = world();
+    let (bx, n) = (w.bx, w.n);
+    let threads = [w.a, w.b];
+    let at = |i: u16| slot(bx, i);
+    let mut ops = Vec::new();
+    for (who, via) in [(0, WAIT_A), (1, WAIT_B), (1, WAIT_A)] {
+        ops.push(Op::Wait(who, via));
+    }
+    ops.extend([Op::Signal(BIT_2), Op::Signal(PLAIN), Op::Signal(WAIT_A)]);
+    ops.extend([Op::Delete(WAIT_A), Op::Delete(WAIT_B), Op::DeleteOriginal]);
+    ops.extend([Op::Revoke(1), Op::Revoke(1_000)]);
+    ops.extend([Op::Copy(WAIT_A, true), Op::Copy(WAIT_A, false)]);
+    ops.extend([Op::Suspend(A), Op::Resume(A)]);
+
+    let mut seen: HashSet<S> = HashSet::new();
+    let mut level = vec![w.s.clone()];
+    seen.insert(w.s);
+    let (mut woke, mut away, mut kept, mut had, mut bound, mut displaced) = (0, 0, 0, 0, 0, 0);
+    let mut calls = 0_u64;
+    for _ in 0..depth {
+        let mut next = Vec::new();
+        for before in &level {
+            for op in &ops {
+                let mut s = before.clone();
+                calls += 1;
+                let waits = |s: &S| threads.map(|t| (s.wait_of(t), s.answer(t)));
+                let changed = |s: &S| {
+                    waits(before)
+                        .iter()
+                        .zip(&waits(s))
+                        .filter(|(b, a)| b != a)
+                        .count()
+                };
+                let held = before.bits_of(n);
+                let r = match *op {
+                    Op::Signal(via) => {
+                        let bits = before.cap(at(via)).unwrap().map_or(0, |c| c.badge.max(1));
+                        s.signal(at(via)).map(|how| match how {
+                            Signalled::Kept => {
+                                kept += 1;
+                                assert_eq!(changed(&s), 0, "{op:?}");
+                                assert_eq!(s.bits_of(n), held | bits);
+                                assert_eq!(before.waiter_of(n), None);
+                            }
+                            Signalled::Woke(t) => {
+                                woke += 1;
+                                assert_eq!(changed(&s), 1);
+                                assert_eq!(before.waiter_of(n), Some(t));
+                                assert_eq!((held, s.bits_of(n)), (0, 0));
+                                assert_eq!(s.answer(t), Some(Ok(bits)));
+                                assert_eq!(s.waiter_of(n), None);
+                                // It still had its capability, to read.
+                                let Some(Wait::Notified { at: named, .. }) = before.wait_of(t)
+                                else {
+                                    panic!()
+                                };
+                                let cap = before
+                                    .cap(slot(named.root, named.addr.index))
+                                    .unwrap()
+                                    .unwrap();
+                                assert!(cap.obj == n && cap.rights.contains(Rights::READ));
+                            }
+                            Signalled::SentAway(t) => {
+                                away += 1;
+                                assert_eq!(changed(&s), 1);
+                                assert_eq!(before.waiter_of(n), Some(t));
+                                assert!(matches!(s.answer(t), Some(Err(_))));
+                                assert_eq!(s.bits_of(n), held | bits);
+                                assert_eq!(s.waiter_of(n), None);
+                            }
+                        })
+                    }
+                    Op::Wait(who, via) => {
+                        let t = threads[who];
+                        let was = before.waiter_of(n);
+                        let r = s.wait_on(t, at(via));
+                        bound += usize::from(r == Err(Error::AlreadyBound));
+                        if r.is_ok() {
+                            // Only through a capability to read it.
+                            let cap = before.cap(at(via)).unwrap().unwrap();
+                            assert!(cap.obj == n && cap.rights.contains(Rights::READ));
+                        }
+                        r.map(|how| match how {
+                            Waited::Had(word) => {
+                                had += 1;
+                                assert!(word != 0 && word == held && s.bits_of(n) == 0);
+                                assert_eq!(s.waiter_of(n), was);
+                                assert_eq!(s.answer(t), Some(Ok(word)));
+                            }
+                            Waited::Waits => {
+                                assert_eq!(held, 0);
+                                assert_eq!(s.waiter_of(n), Some(t));
+                                // Whoever waited before was sent away,
+                                // and only that thread besides.
+                                if let Some(other) = was {
+                                    displaced += 1;
+                                    assert!(other != t);
+                                    assert!(matches!(s.answer(other), Some(Err(_))));
+                                    assert_eq!(s.wait_of(other), None);
+                                }
+                            }
+                        })
+                    }
+                    Op::Delete(i) => s.delete(at(i), 1).map(|_| ()),
+                    Op::DeleteOriginal => s.delete(root(NTFN), 1).map(|_| ()),
+                    Op::Revoke(budget) => s.revoke(root(NTFN), budget).map(|_| ()),
+                    Op::Copy(i, read) => {
+                        let rights = if read { Rights::READ } else { Rights::WRITE };
+                        s.copy(root(NTFN), at(i), rights)
+                    }
+                    Op::Suspend(t) => s.suspend(root(t)),
+                    Op::Resume(t) => s.resume(root(t)),
+                };
+                match r {
+                    Ok(()) => {}
+                    Err(Error::Internal) => panic!("{op:?}: internal"),
+                    Err(_) => assert!(s == *before, "{op:?}: a refused call changed something"),
+                }
+                if let Err(v) = s.check() {
+                    panic!("{op:?}: {v:?}");
+                }
+                // A thread waits only with the place its own, and the
+                // word is empty while one waits.
+                if let Some(t) = s.waiter_of(n) {
+                    assert!(matches!(s.wait_of(t), Some(Wait::Notified { .. })));
+                    assert_eq!(s.bits_of(n), 0);
+                }
+                if seen.insert(s.clone()) {
+                    next.push(s);
+                }
+            }
+        }
+        level = next;
+    }
+    assert!(seen.len() > 500, "{} states", seen.len());
+    assert!(
+        woke > 0 && away > 0 && kept > 0 && had > 0 && bound > 0 && displaced > 0,
+        "{woke} {away} {kept} {had} {bound} {displaced} in {calls} calls"
+    );
+}
