@@ -395,13 +395,57 @@ pub(crate) mod thread {
     pub(crate) const TIMER_LEFT: u64 = 73;
     pub(crate) const TIMER_RIGHT: u64 = 74;
     pub(crate) const TIMER_UP: u64 = 75;
+    /// The number of the kernel entry in which it last joined a
+    /// queue of ready threads: a thread that joins as its core stops
+    /// running it and whose budget is found ended at the end of that
+    /// entry gives the queue's core nothing to look at.
+    pub(crate) const JOINED: u64 = 76;
     const _: () = assert!(SCHED == 3 * SLOT_WORDS && REVOKING < STARTED);
-    const _: () = assert!((TIMER_UP + 1) * 8 <= crate::kernel::THREAD_REGISTERS);
+    const _: () = assert!((JOINED + 1) * 8 <= crate::kernel::THREAD_REGISTERS);
     const _: () = assert!(crate::tree::MOST_HEIGHT < u8::MAX && LAST_CORE.end() <= 64);
     const _: () = assert!(WAIT_ITEMS + 3 == WAIT_GIVES && WAIT_INTO + 3 == WAIT_ACCEPT);
     const _: () = assert!(WAIT_STATE.end() <= 64 && ACCEPT_KINDS.end() == 64);
     const _: () = assert!((READY + 1) * 8 <= crate::kernel::THREAD_REGISTERS);
     const _: () = assert!(super::MAX_CORES < 1 << 6);
+}
+
+/// The words of a SchedContext's body (kernel spec §8.2).
+pub(crate) mod sched {
+    use super::{flag, thread, Field};
+
+    /// The budget and the period the SchedControl gave it, in counts
+    /// of the time counter, and how much of the budget is left.
+    /// Meaningful while `SLICED` is set.
+    pub(crate) const BUDGET: u64 = 0;
+    pub(crate) const PERIOD: u64 = 1;
+    pub(crate) const LEFT: u64 = 2;
+    /// The count at which the period that runs ends (while
+    /// `PERIOD_RUNS` is set), which is the key by which a context
+    /// out of time is in its core's tree of deadlines; and the number
+    /// that orders it among deadlines that are alike.
+    pub(crate) const UNTIL: u64 = 3;
+    pub(crate) const UNTIL_NUMBER: u64 = 4;
+    /// As a thread's word of the same name, with the same fields:
+    /// whether it is in a core's tree of deadlines (it is out of
+    /// time), which core's, and the height. And whether it has a
+    /// budget and a period at all, and whether a period runs.
+    pub(crate) const TIMER: u64 = 5;
+    pub(crate) const SLICED: Field = flag(32);
+    pub(crate) const PERIOD_RUNS: Field = flag(33);
+    pub(crate) const TIMER_LEFT: u64 = 6;
+    pub(crate) const TIMER_RIGHT: u64 = 7;
+    pub(crate) const TIMER_UP: u64 = 8;
+    /// A node of the tree is a thread or a SchedContext: the words
+    /// are these many apart, in the same order.
+    const _: () = assert!(
+        thread::UNTIL_NUMBER - thread::UNTIL == UNTIL_NUMBER - UNTIL
+            && thread::TIMER - thread::UNTIL == TIMER - UNTIL
+            && thread::TIMER_LEFT - thread::UNTIL == TIMER_LEFT - UNTIL
+            && thread::TIMER_RIGHT - thread::UNTIL == TIMER_RIGHT - UNTIL
+            && thread::TIMER_UP - thread::UNTIL == TIMER_UP - UNTIL
+    );
+    const _: () = assert!((TIMER_UP + 1) * 8 <= 1 << crate::kernel::SCHED_CONTEXT_BITS);
+    const _: () = assert!(thread::LAST_CORE.end() <= 32);
 }
 
 /// An interrupt handler's body: the kernel's own slot, the slot of
@@ -490,7 +534,17 @@ pub(crate) mod core_block {
     pub(crate) const TIMER_ROOT: u64 = 16;
     pub(crate) const TIMER_FIRST: u64 = 17;
     pub(crate) const ARMED: u64 = 18;
-    pub(crate) const FIRST_ENTRY: u64 = 19;
+    /// Words 19 to 23, which stay: the SchedContext with a budget
+    /// that the core read when it took the thread it runs, by header
+    /// and birth stamp (0 for a thread whose time has no end, and
+    /// for no thread), the budget and the period it read there, and
+    /// the count from which what the thread runs has yet to be taken
+    /// from that budget.
+    pub(crate) const COUNT_SCHED: u64 = 19;
+    pub(crate) const COUNT_BUDGET: u64 = 21;
+    pub(crate) const COUNT_PERIOD: u64 = 22;
+    pub(crate) const SINCE: u64 = 23;
+    pub(crate) const FIRST_ENTRY: u64 = 24;
     pub(crate) const NAME_WORDS: u64 = 2;
     /// After the names, and no part of the record: for each of the
     /// core's vectors for interrupt handlers the handler that
@@ -532,7 +586,8 @@ pub(crate) mod core_block {
     const _: () = assert!(ADDRESS.end() <= 52 && HOLDS.end() <= 64 && SIZE_BITS.end() <= 64);
     const _: () = assert!(DEVICE_PLACE < ENTRY_WORDS && SERIAL < STARTED && STARTED < RUN_THREAD);
     const _: () = assert!(REGISTERS + 2 == READY_HEAD && IDLE < FIRST_ENTRY && THREADS.end() <= 64);
-    const _: () = assert!(VECTOR_TURN < TIMER_ROOT && ARMED < FIRST_ENTRY);
+    const _: () = assert!(VECTOR_TURN < TIMER_ROOT && ARMED < COUNT_SCHED);
+    const _: () = assert!(COUNT_SCHED + 2 == COUNT_BUDGET && SINCE < FIRST_ENTRY);
     // Two names for each other core fit the count.
     const _: () = assert!(super::MAX_CORES <= 64);
     const _: () = assert!(IOMMU.end() == 64 && super::MAX_CORES == 63);

@@ -4045,6 +4045,16 @@ Review of 2de36fe (no High). Asked for and built:
     interrupt both in service where a core waits is answered in
     the image's loop, timer first, and is checked by no test on
     the host (owed: a boot test case).
+  - **Budgets in the kernel code (mine, 2026-12-23; not
+    reviewed).** `docs/spec/columen-core.md` §4f. Words in the
+    SchedContext's body and in each core's block; a context out
+    of time is a node of the core's tree of deadlines beside the
+    waits; `count` at the start of `settle`. The comparison with
+    the model found five things, three of them the model's (a
+    waiting core charged in the middle of its call; a timer set
+    at a touch of memory; the rule that a thread with a revoke
+    can run, which a thread out of time need not). 21 of 22
+    planted faults found; the one not found is named there.
   - **C-B-2 (Medium, mine, 2026-12-23; closed in the model, not
     reviewed).** The charge went to the SchedContext the thread
     was bound to when its core counted: unbind just before the

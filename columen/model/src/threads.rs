@@ -332,13 +332,28 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// For checkers and for the kernel's own steps.
     #[must_use]
     pub fn can_run(&self, thread: ObjId) -> bool {
+        let spent = self
+            .objs
+            .get(usize::from(thread.0))
+            .and_then(|t| t.sched)
+            .and_then(|(s, _)| self.objs.get(usize::from(s.0)))
+            .is_some_and(|s| s.slice.is_some() && s.left == 0);
+        self.runs_in_time(thread) && !spent
+    }
+
+    /// Whether the thread can run now or will when its budget is
+    /// filled: [`State::can_run`] but for a budget of which nothing
+    /// is left. A thread out of time keeps what a thread in a queue
+    /// keeps (its revoke): its period ends.
+    #[must_use]
+    pub fn runs_in_time(&self, thread: ObjId) -> bool {
         let Some(t) = self.objs.get(usize::from(thread.0)) else {
             return false;
         };
         let time = t
             .sched
             .and_then(|(s, _)| self.objs.get(usize::from(s.0)))
-            .is_some_and(|s| s.budget && (s.slice.is_none() || s.left != 0));
+            .is_some_and(|s| s.budget);
         t.kind == Some(Kind::Thread)
             && t.caps != 0
             && !t.dying

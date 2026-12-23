@@ -292,6 +292,11 @@ impl<M: Mem> Kernel<M> {
             return Ok(());
         }
         if matches!(kind, ObjectType::Thread | ObjectType::SchedContext) {
+            // A SchedContext that goes while it is out of time leaves
+            // nothing on its core's timer.
+            if kind == ObjectType::SchedContext {
+                self.timer_remove(h)?;
+            }
             return self.detach_thread(h, rounds);
         }
         if kind == ObjectType::Reply {

@@ -18,7 +18,7 @@ use columen_abi::{Error, ObjectType};
 use crate::cores::{Hardware, Run};
 use crate::handle::Header;
 use crate::kernel::{Kernel, SlotName, Stop};
-use crate::layout::core_block as cb;
+use crate::layout::{core_block as cb, thread};
 use crate::mem::{Fault, Mem, Phys};
 
 /// How many threads with nowhere to run one look at a queue stops:
@@ -115,6 +115,12 @@ impl<M: Mem> Kernel<M> {
         }
         self.set_block_word(block, cb::READY_TAIL, raw)?;
         t.set_ready_on(&mut self.mem, Some(core))?;
+        self.thread_store(t, thread::JOINED, self.entry)?;
+        let n = self
+            .joined
+            .get_mut(usize::try_from(core).map_err(|_| Fault::Corrupt(block))?)
+            .ok_or(Fault::Corrupt(block))?;
+        *n = n.checked_add(1).ok_or(Fault::Corrupt(block))?;
         self.gained |= Self::bit(core)?;
         Ok(())
     }
@@ -182,6 +188,32 @@ impl<M: Mem> Kernel<M> {
         }
         if let Some(core) = want {
             self.ready_append(core, t)?;
+        }
+        Ok(())
+    }
+
+    /// The thread's budget has ended as its core counted, at the end
+    /// of the step: it leaves the queue it is in. Had it joined that
+    /// queue in this very step (the core stopped running it), it
+    /// counts as never having joined: its budget ended while it ran,
+    /// and the queue's core has nothing new to look at for it.
+    pub(crate) fn out_of_time(&mut self, t: Header) -> Result<(), Fault> {
+        let was = if self.queues() && t.kind(&self.mem)? == ObjectType::Thread {
+            t.ready_on(&self.mem)?
+        } else {
+            None
+        };
+        let fresh = was.is_some() && self.thread_load(t, thread::JOINED)? == self.entry;
+        self.requeue(t)?;
+        if let (Some(core), true, None) = (was, fresh, t.ready_on(&self.mem)?) {
+            let n = usize::try_from(core)
+                .ok()
+                .and_then(|c| self.joined.get_mut(c))
+                .ok_or(Fault::BadAddress(u64::from(core)))?;
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.gained &= !Self::bit(core)?;
+            }
         }
         Ok(())
     }
@@ -280,6 +312,14 @@ impl<M: Mem> Kernel<M> {
                 root: self.stamped(root)?,
             };
             self.set_run(block, Some(run))?;
+            // A period of its budget starts, if none runs, and the
+            // core counts from now, by the words it reads here.
+            if let Some(s) = t.sched(&self.mem, self.keys)? {
+                self.begins(s)?;
+            }
+            let counted = self.counted(t)?;
+            self.set_count(block, counted)?;
+            self.set_block_word(block, cb::SINCE, self.time)?;
             self.requeue(t)?;
             match self.registers_of(block)? {
                 Some(before) if before != me => {
@@ -320,6 +360,7 @@ impl<M: Mem> Kernel<M> {
         }
         if let Some(core) = actor {
             let block = self.block(core)?;
+            self.count(core, hw)?;
             if self.block_word(block, cb::IDLE)? == 0
                 && self.run_of(block)?.is_none()
                 && !self.has_record(block)?
@@ -341,6 +382,8 @@ impl<M: Mem> Kernel<M> {
         }
         let gained = self.gained;
         self.gained = 0;
+        self.joined = [0; 64];
+        self.entry = self.entry.checked_add(1).ok_or(Fault::BadAddress(0))?;
         let mut wake = 0u64;
         for core in self.telling() {
             let bit = Self::bit(core)?;

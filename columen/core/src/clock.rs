@@ -10,13 +10,27 @@
 //! and C-T-4). A core leaves the kernel with its timer set for its
 //! earliest deadline; a core whose earliest deadline a call of
 //! another core made earlier is told ([`Hardware::retime`]).
+//!
+//! **Budgets (kernel spec §8.2).** A SchedContext may have a budget
+//! and a period ([`Kernel::configure_budget`]). A core that takes a
+//! thread remembers the SchedContext it read and counts from then;
+//! whenever it is in the kernel, what the thread ran since it last
+//! counted is taken from that context's budget, whatever the thread
+//! is bound to by then. A thread whose budget has ended leaves the
+//! core. A context whose budget ended before its period is out of
+//! time: it is in its core's tree of deadlines beside the waits, by
+//! the count at which its period ends, and the look that finds it
+//! there fills it. A core's timer is set for the earliest of what
+//! its tree holds and the end of the budget of the thread it runs.
 
 use columen_abi::Error;
 
 use crate::cores::Hardware;
+use columen_abi::ObjectType;
+
 use crate::handle::Header;
-use crate::kernel::Kernel;
-use crate::layout::{core_block as cb, thread};
+use crate::kernel::{Kernel, SlotName, Stop};
+use crate::layout::{core_block as cb, sched, thread};
 use crate::mem::{Fault, Mem, Phys};
 use crate::tree::{self, Links};
 
@@ -28,19 +42,50 @@ pub const FOREVER: u64 = u64::MAX;
 /// at a count that has passed fires again at once.
 pub const MOST_EXPIRED: u8 = 2;
 
-/// One core's tree of deadlines, in the words of the threads in it.
+/// The longest period of a budget, in counts: a period's end is a
+/// count that is reached.
+pub const MOST_PERIOD: u64 = 1 << 62;
+
+/// Where a node of a tree of deadlines keeps its words: a thread
+/// (the deadline of its wait) or a SchedContext (the end of the
+/// period it is out of time in). The words are laid out alike from
+/// here on.
+fn node_base<M: Mem>(k: &Kernel<M>, n: Header) -> Result<Phys, Fault> {
+    match n.kind(&k.mem)? {
+        ObjectType::Thread => n.thread_word(&k.mem, thread::UNTIL),
+        ObjectType::SchedContext => n.sched_word(&k.mem, sched::UNTIL),
+        _ => Err(Fault::Corrupt(n.at())),
+    }
+}
+
+/// A node's word, named as a thread's.
+fn node_load<M: Mem>(k: &Kernel<M>, n: Header, word: u64) -> Result<u64, Fault> {
+    let corrupt = Fault::Corrupt(n.at());
+    let at = word.checked_sub(thread::UNTIL).ok_or(corrupt)?;
+    k.mem.load(node_base(k, n)?.word(at).ok_or(corrupt)?)
+}
+
+fn node_store<M: Mem>(k: &mut Kernel<M>, n: Header, word: u64, to: u64) -> Result<(), Fault> {
+    let corrupt = Fault::Corrupt(n.at());
+    let at = word.checked_sub(thread::UNTIL).ok_or(corrupt)?;
+    let at = node_base(k, n)?.word(at).ok_or(corrupt)?;
+    k.mem.store(at, to)
+}
+
+/// One core's tree of deadlines, in the words of the threads and
+/// SchedContexts in it.
 struct Timers<'a, M: Mem> {
     k: &'a mut Kernel<M>,
     block: Phys,
 }
 
-/// The thread a link word names.
+/// The thread or SchedContext a link word names.
 fn linked<M: Mem>(k: &Kernel<M>, raw: u64) -> Result<Option<Header>, Fault> {
     if raw == 0 {
         return Ok(None);
     }
     let t = Header::from_link(&k.mem, k.keys, raw)?;
-    t.thread_word(&k.mem, thread::TIMER)?;
+    node_base(k, t)?;
     Ok(Some(t))
 }
 
@@ -61,32 +106,32 @@ impl<M: Mem> Links for Timers<'_, M> {
 
     fn key(&self, n: Header) -> Result<(u64, u64), Fault> {
         Ok((
-            self.k.thread_load(n, thread::UNTIL)?,
-            self.k.thread_load(n, thread::UNTIL_NUMBER)?,
+            node_load(self.k, n, thread::UNTIL)?,
+            node_load(self.k, n, thread::UNTIL_NUMBER)?,
         ))
     }
     fn child(&self, n: Header, right: bool) -> Result<Option<Header>, Fault> {
-        linked(self.k, self.k.thread_load(n, side(right))?)
+        linked(self.k, node_load(self.k, n, side(right))?)
     }
     fn set_child(&mut self, n: Header, right: bool, to: Option<Header>) -> Result<(), Fault> {
-        self.k.thread_store(n, side(right), raw(to))
+        node_store(self.k, n, side(right), raw(to))
     }
     fn up(&self, n: Header) -> Result<Option<Header>, Fault> {
-        linked(self.k, self.k.thread_load(n, thread::TIMER_UP)?)
+        linked(self.k, node_load(self.k, n, thread::TIMER_UP)?)
     }
     fn set_up(&mut self, n: Header, to: Option<Header>) -> Result<(), Fault> {
-        self.k.thread_store(n, thread::TIMER_UP, raw(to))
+        node_store(self.k, n, thread::TIMER_UP, raw(to))
     }
     fn height(&self, n: Header) -> Result<u8, Fault> {
-        let w = self.k.thread_load(n, thread::TIMER)?;
+        let w = node_load(self.k, n, thread::TIMER)?;
         u8::try_from(thread::TIMER_HEIGHT.get(w)).map_err(|_| Fault::Corrupt(n.at()))
     }
     fn set_height(&mut self, n: Header, to: u8) -> Result<(), Fault> {
-        let w = self.k.thread_load(n, thread::TIMER)?;
+        let w = node_load(self.k, n, thread::TIMER)?;
         let w = thread::TIMER_HEIGHT
             .set(w, u64::from(to))
             .ok_or(Fault::Corrupt(n.at()))?;
-        self.k.thread_store(n, thread::TIMER, w)
+        node_store(self.k, n, thread::TIMER, w)
     }
     fn root(&self) -> Result<Option<Header>, Fault> {
         linked(self.k, self.k.block_word(self.block, cb::TIMER_ROOT)?)
@@ -141,18 +186,21 @@ impl<M: Mem> Kernel<M> {
         u32::try_from(thread::LAST_CORE.get(w)).map_err(|_| Fault::Corrupt(t.at()))
     }
 
-    /// The thread whose deadline is the earliest on the core's timer.
+    /// The thread or SchedContext whose count is the earliest on the
+    /// core's timer.
     fn timer_first(&self, core: u32) -> Result<Option<Header>, Fault> {
         linked(self, self.block_word(self.block(core)?, cb::TIMER_FIRST)?)
     }
 
-    /// Where the core's timer stands: the earliest deadline on it.
+    /// Where the core's timer stands: the earliest deadline on it,
+    /// or the earliest count at which a SchedContext out of time on
+    /// the core has its budget again.
     ///
     /// # Errors
     /// A fault if there is no such core or a link does not verify.
     pub fn timer_of(&self, core: u32) -> Result<Option<u64>, Fault> {
         match self.timer_first(core)? {
-            Some(t) => self.thread_load(t, thread::UNTIL).map(Some),
+            Some(t) => node_load(self, t, thread::UNTIL).map(Some),
             None => Ok(None),
         }
     }
@@ -180,18 +228,18 @@ impl<M: Mem> Kernel<M> {
         if earlier {
             self.set_block_word(block, cb::TIMER_FIRST, raw(Some(t)))?;
         }
-        let w = self.thread_load(t, thread::TIMER)?;
+        let w = node_load(self, t, thread::TIMER)?;
         let w = thread::TIMED
             .set(w, 1)
             .and_then(|w| thread::TIMER_CORE.set(w, u64::from(core)))
             .ok_or(Fault::Corrupt(t.at()))?;
-        self.thread_store(t, thread::TIMER, w)
+        node_store(self, t, thread::TIMER, w)
     }
 
     /// Out of the tree it is in, if it is in one; its deadline stays
     /// in its words.
-    fn timer_remove(&mut self, t: Header) -> Result<(), Fault> {
-        let w = self.thread_load(t, thread::TIMER)?;
+    pub(crate) fn timer_remove(&mut self, t: Header) -> Result<(), Fault> {
+        let w = node_load(self, t, thread::TIMER)?;
         if thread::TIMED.get(w) == 0 {
             return Ok(());
         }
@@ -204,12 +252,12 @@ impl<M: Mem> Kernel<M> {
             timers.k.set_block_word(block, cb::TIMER_FIRST, raw(next))?;
         }
         tree::remove(&mut timers, t)?;
-        let w = self.thread_load(t, thread::TIMER)?;
+        let w = node_load(self, t, thread::TIMER)?;
         let w = thread::TIMED
             .set(w, 0)
             .and_then(|w| thread::TIMER_CORE.set(w, 0))
             .ok_or(Fault::Corrupt(t.at()))?;
-        self.thread_store(t, thread::TIMER, w)
+        node_store(self, t, thread::TIMER, w)
     }
 
     /// The wait the thread has just begun has this deadline.
@@ -271,7 +319,7 @@ impl<M: Mem> Kernel<M> {
         let mut retime = 0u64;
         for core in self.telling() {
             let block = self.block(core)?;
-            let want = match self.timer_of(core)? {
+            let want = match self.wants(core)? {
                 Some(until) => until.checked_add(1).ok_or(Fault::Corrupt(block))?,
                 None => 0,
             };
@@ -296,8 +344,9 @@ impl<M: Mem> Kernel<M> {
     }
 
     /// The core's timer has interrupted it. The waits on it whose
-    /// deadline the time has reached end with `TimedOut`, the
-    /// earliest first, [`MOST_EXPIRED`] at most; the core, if it had
+    /// deadline the time has reached end with `TimedOut` and the
+    /// SchedContexts whose period has ended have their budget again,
+    /// the earliest first, [`MOST_EXPIRED`] of both at most; the core, if it had
     /// set its idle word, looks at its queue; and its timer is set
     /// for what is left, which fires at once if that has passed too.
     /// Returns how many waits ended. Tell the kernel the time first
@@ -316,10 +365,14 @@ impl<M: Mem> Kernel<M> {
             let Some(t) = self.timer_first(core)? else {
                 break;
             };
-            if self.thread_load(t, thread::UNTIL)? > self.time {
+            if node_load(self, t, thread::UNTIL)? > self.time {
                 break;
             }
-            self.cancel_wait(t, Error::TimedOut)?;
+            if t.kind(&self.mem)? == ObjectType::SchedContext {
+                self.fill(t)?;
+            } else {
+                self.cancel_wait(t, Error::TimedOut)?;
+            }
             ended = ended.saturating_add(1);
         }
         self.settle(Some(core), hw)?;
@@ -350,4 +403,326 @@ impl<M: Mem> Kernel<M> {
         }
         Ok(own)
     }
+
+    fn sched_load(&self, s: Header, n: u64) -> Result<u64, Fault> {
+        self.mem.load(s.sched_word(&self.mem, n)?)
+    }
+
+    fn sched_store(&mut self, s: Header, n: u64, to: u64) -> Result<(), Fault> {
+        let at = s.sched_word(&self.mem, n)?;
+        self.mem.store(at, to)
+    }
+
+    fn sched_flag(&self, s: Header, flag: crate::layout::Field) -> Result<bool, Fault> {
+        Ok(flag.get(self.sched_load(s, sched::TIMER)?) != 0)
+    }
+
+    fn set_sched_flag(
+        &mut self,
+        s: Header,
+        flag: crate::layout::Field,
+        on: bool,
+    ) -> Result<(), Fault> {
+        let w = self.sched_load(s, sched::TIMER)?;
+        let w = flag.set(w, u64::from(on)).ok_or(Fault::Corrupt(s.at()))?;
+        self.sched_store(s, sched::TIMER, w)
+    }
+
+    /// The budget and the period of the SchedContext, if it has a
+    /// budget.
+    ///
+    /// # Errors
+    /// `Corrupt` if it is not a SchedContext; `NotAnObject`,
+    /// `NoMemory`.
+    pub fn slice_of(&self, s: Header) -> Result<Option<(u64, u64)>, Fault> {
+        if !self.sched_flag(s, sched::SLICED)? {
+            return Ok(None);
+        }
+        Ok(Some((
+            self.sched_load(s, sched::BUDGET)?,
+            self.sched_load(s, sched::PERIOD)?,
+        )))
+    }
+
+    /// What is left of the SchedContext's budget; none for one
+    /// without a budget.
+    ///
+    /// # Errors
+    /// As [`Kernel::slice_of`].
+    pub fn left_of(&self, s: Header) -> Result<Option<u64>, Fault> {
+        if !self.sched_flag(s, sched::SLICED)? {
+            return Ok(None);
+        }
+        self.sched_load(s, sched::LEFT).map(Some)
+    }
+
+    /// The count at which the SchedContext, which is out of time,
+    /// has its budget again.
+    ///
+    /// # Errors
+    /// As [`Kernel::slice_of`].
+    pub fn filled_at(&self, s: Header) -> Result<Option<u64>, Fault> {
+        if !self.sched_flag(s, thread::TIMED)? {
+            return Ok(None);
+        }
+        self.sched_load(s, sched::UNTIL).map(Some)
+    }
+
+    /// Whether the SchedContext has a budget of which nothing is
+    /// left: a thread bound to it cannot run.
+    pub(crate) fn spent(&self, s: Header) -> Result<bool, Fault> {
+        Ok(self.sched_flag(s, sched::SLICED)? && self.sched_load(s, sched::LEFT)? == 0)
+    }
+
+    /// The SchedContext has no budget and no period from here on,
+    /// and is on no timer: what [`Kernel::configure_sched`] leaves,
+    /// and what `Configure` with other words starts from.
+    pub(crate) fn unslice(&mut self, s: Header) -> Result<(), Fault> {
+        self.timer_remove(s)?;
+        for word in [
+            sched::BUDGET,
+            sched::PERIOD,
+            sched::LEFT,
+            sched::UNTIL,
+            sched::UNTIL_NUMBER,
+        ] {
+            self.sched_store(s, word, 0)?;
+        }
+        self.set_sched_flag(s, sched::SLICED, false)?;
+        self.set_sched_flag(s, sched::PERIOD_RUNS, false)
+    }
+
+    /// `SchedControl.Configure` with a budget (kernel spec §8.2): the
+    /// SchedContext has `budget` counts of every `period` on `core`.
+    /// Nought takes its time. The budget is whole and no period runs
+    /// afterwards. The same words again change nothing. Other words
+    /// reach a core that runs the thread before the call is over:
+    /// that core stops running it, as for a `Suspend`, and takes it
+    /// again by the new words.
+    ///
+    /// # Errors
+    /// As [`Kernel::configure_sched`]; `BadArgument` for a budget
+    /// above its period, a period above [`MOST_PERIOD`], and a core
+    /// there is not.
+    pub fn configure_budget(
+        &mut self,
+        control: SlotName,
+        sched: SlotName,
+        budget: u64,
+        period: u64,
+        core: u32,
+    ) -> Result<(), Stop> {
+        self.written(control, ObjectType::SchedControl)?;
+        let s = self.written(sched, ObjectType::SchedContext)?.object;
+        if budget > period || period > MOST_PERIOD {
+            return Err(Error::BadArgument.into());
+        }
+        if self.cores.is_none_or(|c| core >= u32::from(c.cores)) {
+            return Err(Error::BadArgument.into());
+        }
+        let same = s.has_time(&self.mem)? == (budget != 0)
+            && self.slice_of(s)? == Some((budget, period))
+            && s.sched_core(&self.mem)? == core;
+        if same {
+            return Ok(());
+        }
+        s.set_sched_core(&mut self.mem, core)?;
+        self.configure_sched(control, sched, budget != 0)?;
+        self.sched_store(s, sched::BUDGET, budget)?;
+        self.sched_store(s, sched::PERIOD, period)?;
+        self.sched_store(s, sched::LEFT, budget)?;
+        self.set_sched_flag(s, sched::SLICED, true)?;
+        if let Some(t) = s.sched(&self.mem, self.keys)? {
+            self.requeue(t)?;
+        }
+        Ok(())
+    }
+
+    /// A core begins to run a thread on this SchedContext, which has
+    /// a budget. Where no period runs, or the one that ran has ended,
+    /// a period starts now with the whole budget: a thread that did
+    /// not run through periods has one budget, never theirs summed.
+    pub(crate) fn begins(&mut self, s: Header) -> Result<(), Fault> {
+        let Some((budget, period)) = self.slice_of(s)? else {
+            return Ok(());
+        };
+        let runs = self.sched_flag(s, sched::PERIOD_RUNS)?;
+        if !runs || self.time >= self.sched_load(s, sched::UNTIL)? {
+            self.sched_store(s, sched::LEFT, budget)?;
+            self.sched_store(s, sched::UNTIL, self.time.saturating_add(period))?;
+            self.set_sched_flag(s, sched::PERIOD_RUNS, true)?;
+        }
+        Ok(())
+    }
+
+    /// A core ran a thread for `used` counts on the SchedContext it
+    /// read when it took the thread, whatever the thread is bound to
+    /// by now (review finding C-B-2). The counts are taken from what
+    /// is left of the budget. Returns whether the budget has ended,
+    /// and the thread is to leave the core. If the period has ended
+    /// as well the budget is whole again; otherwise the context is
+    /// out of time until the period ends, on its core's timer.
+    /// Nothing is done for a context that is gone or has no budget
+    /// any more.
+    pub(crate) fn charge(&mut self, sched: (u64, u64), used: u64) -> Result<bool, Fault> {
+        let Some(s) = Header::lookup(&self.mem, self.keys, sched.0, sched.1)? else {
+            return Ok(false);
+        };
+        if s.kind(&self.mem)? != ObjectType::SchedContext || self.slice_of(s)?.is_none() {
+            return Ok(false);
+        }
+        let left = self.sched_load(s, sched::LEFT)?.saturating_sub(used);
+        self.sched_store(s, sched::LEFT, left)?;
+        if left != 0 {
+            return Ok(false);
+        }
+        // Out of time already: another core ran it out.
+        if self.sched_flag(s, thread::TIMED)? {
+            return Ok(true);
+        }
+        let runs = self.sched_flag(s, sched::PERIOD_RUNS)?;
+        if runs && self.time < self.sched_load(s, sched::UNTIL)? {
+            let number = self.timed_waits;
+            self.timed_waits = number.checked_add(1).ok_or(Fault::Corrupt(s.at()))?;
+            self.sched_store(s, sched::UNTIL_NUMBER, number)?;
+            let core = s.sched_core(&self.mem)?;
+            self.timer_insert(core, s)?;
+            // A thread bound to it cannot run from here on.
+            if let Some(t) = s.sched(&self.mem, self.keys)? {
+                self.out_of_time(t)?;
+            }
+        } else {
+            self.fill(s)?;
+        }
+        Ok(true)
+    }
+
+    /// The SchedContext has its budget again; the next period starts
+    /// when a thread next runs on it.
+    fn fill(&mut self, s: Header) -> Result<(), Fault> {
+        let (budget, _) = self.slice_of(s)?.ok_or(Fault::Corrupt(s.at()))?;
+        self.timer_remove(s)?;
+        self.sched_store(s, sched::LEFT, budget)?;
+        self.sched_store(s, sched::UNTIL, 0)?;
+        self.sched_store(s, sched::UNTIL_NUMBER, 0)?;
+        self.set_sched_flag(s, sched::PERIOD_RUNS, false)?;
+        match s.sched(&self.mem, self.keys)? {
+            Some(t) => self.requeue(t),
+            None => Ok(()),
+        }
+    }
+
+    /// The SchedContext with a budget that a thread runs on, as a
+    /// core reads it when it takes the thread: the context, its
+    /// budget and period, and the core its time is on.
+    pub(crate) fn counted(&self, t: Header) -> Result<Option<Counted>, Fault> {
+        let Some(s) = t.sched(&self.mem, self.keys)? else {
+            return Ok(None);
+        };
+        let Some((budget, period)) = self.slice_of(s)? else {
+            return Ok(None);
+        };
+        Ok(Some(Counted {
+            sched: self.stamped(s)?,
+            budget,
+            period,
+            core: s.sched_core(&self.mem)?,
+        }))
+    }
+
+    /// What the core read when it took the thread it runs.
+    pub(crate) fn count_of(&self, core: u32, block: Phys) -> Result<Option<Counted>, Fault> {
+        let at = self.block_word(block, cb::COUNT_SCHED)?;
+        if at == 0 {
+            return Ok(None);
+        }
+        Ok(Some(Counted {
+            sched: (
+                at,
+                self.block_word(block, cb::COUNT_SCHED.saturating_add(1))?,
+            ),
+            budget: self.block_word(block, cb::COUNT_BUDGET)?,
+            period: self.block_word(block, cb::COUNT_PERIOD)?,
+            core,
+        }))
+    }
+
+    pub(crate) fn set_count(&mut self, block: Phys, to: Option<Counted>) -> Result<(), Fault> {
+        let (sched, budget, period) = to.map_or(((0, 0), 0, 0), |c| (c.sched, c.budget, c.period));
+        self.set_block_word(block, cb::COUNT_SCHED, sched.0)?;
+        self.set_block_word(block, cb::COUNT_SCHED.saturating_add(1), sched.1)?;
+        self.set_block_word(block, cb::COUNT_BUDGET, budget)?;
+        self.set_block_word(block, cb::COUNT_PERIOD, period)
+    }
+
+    /// What the core's timer is to be set for: the earliest of the
+    /// counts its tree holds and the count at which the budget of
+    /// the thread it runs ends. None for neither. A thread that the
+    /// core runs by words that are its SchedContext's no longer has
+    /// no end here: the core has been told and stops running it.
+    ///
+    /// # Errors
+    /// A fault if there is no such core or a link does not verify.
+    pub fn wants(&self, core: u32) -> Result<Option<u64>, Fault> {
+        let block = self.block(core)?;
+        let kept = self.timer_of(core)?;
+        let mut ends = None;
+        if let (Some(r), Some(c)) = (self.run_of(block)?, self.count_of(core, block)?) {
+            let t = Header::lookup(&self.mem, self.keys, r.thread.0, r.thread.1)?;
+            let now = match t {
+                Some(t) if t.kind(&self.mem)? == ObjectType::Thread => self.counted(t)?,
+                _ => None,
+            };
+            if now == Some(c) {
+                let s = Header::lookup(&self.mem, self.keys, c.sched.0, c.sched.1)?
+                    .ok_or(Fault::Corrupt(block))?;
+                let since = self.block_word(block, cb::SINCE)?;
+                ends = Some(since.saturating_add(self.sched_load(s, sched::LEFT)?));
+            }
+        }
+        Ok(match (kept, ends) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        })
+    }
+
+    /// The first thing a core does at the end of everything it does
+    /// under the lock: what the thread it ran has run since the core
+    /// last counted is taken from the budget the core took it with,
+    /// and a thread whose budget has ended leaves the core as by
+    /// `Yield`.
+    pub(crate) fn count<H: Hardware>(&mut self, core: u32, hw: &mut H) -> Result<(), Fault> {
+        let block = self.block(core)?;
+        // A core that waits in a call counts when it leaves.
+        if self.has_record(block)? {
+            return Ok(());
+        }
+        let Some(c) = self.count_of(core, block)? else {
+            return Ok(());
+        };
+        let since = self.block_word(block, cb::SINCE)?;
+        let used = self.time.saturating_sub(since);
+        self.set_block_word(block, cb::SINCE, self.time)?;
+        let ended = self.charge(c.sched, used)?;
+        match self.run_of(block)? {
+            Some(r) if ended => {
+                self.set_run(block, None)?;
+                hw.load_root(&self.mem, core, None);
+                self.set_count(block, None)?;
+                self.left_core(r.thread)
+            }
+            Some(_) => Ok(()),
+            // It stopped running the thread in this entry.
+            None => self.set_count(block, None),
+        }
+    }
+}
+
+/// A SchedContext with a budget as a core read it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Counted {
+    pub(crate) sched: (u64, u64),
+    pub(crate) budget: u64,
+    pub(crate) period: u64,
+    pub(crate) core: u32,
 }

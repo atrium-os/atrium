@@ -38,6 +38,12 @@ export CARGO_TARGET_DIR="${COLUMEN_TARGET_DIR:-${TMPDIR:-/tmp}/columen-target}"
 # it (rust-lang/rust#165204, open). The model's states are that large.
 # Keep the prologue at the entry until the fix is in the pinned compiler.
 export RUSTFLAGS="${RUSTFLAGS:-} -C llvm-args=-enable-shrink-wrap=false"
+# The harnesses that compare the kernel code with the model are built
+# without optimisation here, and their frames (not the kernel's: those
+# are checked where the image is built) grow with every call they
+# learn: the 2 MiB a test thread has by default ran out with budgets.
+# 8 MiB is what a main thread has.
+export RUST_MIN_STACK="${RUST_MIN_STACK:-8388608}"
 cd "$WORK"
 
 EXPECT=12
@@ -92,7 +98,7 @@ grep -rhA2 --include='*.rs' '#\[test\]' "$ROOT/columen" \
 sed -n 's/^test \(.*::\)\{0,1\}\([a-z0-9_]*\) \.\.\. ok$/\2/p' "$WORK/all.log" | sort -u >"$WORK/passed.txt"
 missing=$(comm -23 "$WORK/expected.txt" "$WORK/passed.txt" | tr '\n' ' ')
 expected=$(wc -l <"$WORK/expected.txt" | tr -d ' ')
-if [ "$expected" -ge 781 ] && [ -z "$missing" ]; then
+if [ "$expected" -ge 784 ] && [ -z "$missing" ]; then
     ok "all $expected tests in the sources ran and passed"
 else
     bad "tests missing from the run (of $expected in the sources): ${missing:-none, but fewer than 655 exist}"

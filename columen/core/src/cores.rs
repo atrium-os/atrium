@@ -1111,13 +1111,22 @@ impl<M: Mem> Kernel<M> {
     /// same thread object, able to run, with a capability to that
     /// address space, whose top table is still the one the core
     /// loaded.
-    fn still_runs(&self, r: Run) -> Result<bool, Fault> {
+    fn still_runs(&self, core: u32, r: Run) -> Result<bool, Fault> {
         let thread = Header::lookup(&self.mem, self.keys, r.thread.0, r.thread.1)?;
         let space = Header::lookup(&self.mem, self.keys, r.space.0, r.space.1)?;
         let (Some(t), Some(s)) = (thread, space) else {
             return Ok(false);
         };
-        if !self.can_run(t)? || self.thread_space(t)? != Some(s) {
+        // A budget of which nothing is left is no stop: the core
+        // finds that when it counts, and its timer has it count.
+        if !self.runs_in_time(t)? || self.thread_space(t)? != Some(s) {
+            return Ok(false);
+        }
+        // Its budget is the one the core read: other words (another
+        // budget, period or core, or another SchedContext) are told
+        // to the core like a stop, so that it counts and sets its
+        // timer by them (review finding C-T-5).
+        if self.queues() && self.counted(t)? != self.count_of(core, self.block(core)?)? {
             return Ok(false);
         }
         match s.top(&self.mem, self.keys)? {
@@ -1240,7 +1249,7 @@ impl<M: Mem> Kernel<M> {
             let block = self.block(core)?;
             let corrupt = Fault::Corrupt(block);
             if let Some(r) = self.run_of(block)? {
-                if !self.still_runs(r)? && !self.told_to_stop(core, r.thread)? {
+                if !self.still_runs(core, r)? && !self.told_to_stop(core, r.thread)? {
                     // What a core runs is held until it has stopped.
                     let t = Header::lookup(&self.mem, self.keys, r.thread.0, r.thread.1)?
                         .ok_or(corrupt)?;
@@ -1595,7 +1604,7 @@ impl<M: Mem> Kernel<M> {
         // makes no call of its own. The core stops running it, which
         // is what it was asked to do (review finding C41-1).
         if let Some(r) = self.run_of(block)? {
-            if !self.still_runs(r)? {
+            if !self.still_runs(core, r)? {
                 self.set_run(block, None)?;
                 hw.load_root(&self.mem, core, None);
                 self.left_core(r.thread)?;
@@ -1622,7 +1631,7 @@ impl<M: Mem> Kernel<M> {
         // (it waits, it stopped itself), leaves the core here, with no
         // record; registers of a thread that is gone are dropped.
         if let Some(r) = self.run_of(block)? {
-            if !self.still_runs(r)? {
+            if !self.still_runs(core, r)? {
                 self.set_run(block, None)?;
                 hw.load_root(&self.mem, core, None);
                 self.left_core(r.thread)?;

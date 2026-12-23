@@ -1004,6 +1004,84 @@ closed).** Taken:
   clock's steps at about one in eight, so removals, records and answers meet waits
   with deadlines. The older walks keep their own worlds and random streams.
 
+## 4f. Budgets (kernel spec §8.2; built in `columen-core`, not in the hardware layer)
+
+As built 2026-12-23, not reviewed. `core/src/clock.rs` beside the deadlines.
+
+**The words.** A SchedContext's body, which was empty, has nine words
+(`layout::sched`): budget, period, what is left, the count at which the running
+period ends, the number that orders it on a timer, a word of flags (has a budget;
+a period runs; is on a timer, which core's, the height of the tree below it), and
+three links. The last six are laid out as a thread's deadline words are, so the
+tree of §4e holds both kinds of node through one pair of functions
+(`node_load`, `node_store`): a context out of time is in its core's tree by the
+count at which its period ends, among the waits. Each core's block has five more
+words that stay: the context the core read when it took the thread it runs (header
+and birth stamp), the budget and period it read, and the count from which what
+the thread runs has yet to be charged. A thread has one more word, the number of
+the kernel entry in which it last joined a queue.
+
+**The calls.** `Kernel::configure_budget(control, sched, budget, period, core)`
+as in the model: `BadArgument` for a budget above its period, a period above
+`MOST_PERIOD` (2^62) or a core there is not; the same words again change nothing.
+`configure_sched` and `configure_sched_on` leave a context with time without an
+end, or none, and no budget (`unslice`). The hardware layer's `Configure` still
+calls the latter: the ABI changes with the hardware step.
+
+**Where a core counts.** `Kernel::count`, the first thing in `settle`: once for
+everything a core does under the lock, as it leaves. A core that waits in a call
+counts when the call is over. What is charged is the context in the core's block,
+whatever the thread is bound to by then (C-B-2), and the words are cleared once the
+core has counted after it stopped running the thread. `take` reads the context,
+starts a period if none runs (`begins`) and sets the count. `set_timers` asks
+`Kernel::wants`: the earliest of the tree's and the end of the running thread's
+budget.
+
+**Other words (C-T-5).** `still_runs` compares what the thread is bound to now
+(context, budget, period, core) with the words in the core's block; `stop_others`
+names the thread in the caller's record as for any thread that can no longer run
+where it runs.
+
+**What the comparison with the model found** (walk
+`budgets_and_threads_on_queues_go_alike_in_both`: 300 steps a world of
+`Configure` with small budgets on any core, `Yield`, time, timers, deletions of
+contexts out of time, and the calls of the walk with time; 6 million steps run by
+hand, 1,250 worlds, 937 budgets filled by a timer, 1,814 contexts out of time, 607
+calls that waited for a core to hear other words):
+
+1. *Kernel:* a thread whose budget ended as its core counted stayed in the queue it
+   had joined when the core stopped running it. It leaves (`out_of_time`), and
+   counts as never having joined, so that its core is not woken for it.
+2. *Model:* a core that waits in a call was charged at each step of the wait, and
+   could lose the thread whose call it was in the middle. It counts when it
+   leaves, like its timer (C-T-6). With that the model keeps, as the kernel does,
+   what a core is counting apart from what it runs (`Joined::counting`).
+3. *Model:* a core set its timer when its thread touched memory, which is no entry
+   into the kernel. Only an entry sets it.
+4. *Model, a rule:* "a thread with a revoke in progress can run" did not hold for a
+   thread out of time. It need not: such a thread is as one in a queue, its period
+   ends (`State::runs_in_time`). The longest a revoke's mark is held for this is
+   one period, which is `SchedControl`'s to choose.
+5. *Both:* two cores can come to count on one context (it was unbound from a thread
+   that still ran and bound to another). When one runs it out the other's thread
+   is not stopped by a record: an empty budget is no stop. That core's timer stands
+   at the end of the budget as it last knew it, or it is told to set it again
+   because the end is earlier now, and it finds the budget empty when it counts.
+   The model's rule for it: a core that runs a thread on an empty budget has been
+   told, or its timer's count has come, or it waits (`StaleBudget` otherwise).
+
+**Planted faults in the kernel code:** 22, of which 21 are found by the walk. Not
+found: clearing a core's "something new" bit when one of two threads that joined
+its queue in one entry leaves because its budget ended; the walk has no step in
+which two threads join one queue and one of them is out of time at the end.
+
+**Not built.** The hardware layer: `Configure` with a budget and a period in the
+ABI; leaving out of the charge the time a core spent in the kernel for another's
+interrupt (review of §8.2, point 2: needs the count at entry and at exit, which
+only the hardware layer has); a boot test with a thread that never yields. And
+the two conditions for time without an end (the ABI says such a context owns its
+core; the boot lines count them).
+
 ## 5. Order of building
 
 Each step is a change set that goes to the reviewer, with the model's tests for that

@@ -507,6 +507,12 @@ pub struct Kernel<M: Mem> {
     /// has given something to look at, a bit each. Not state: empty
     /// between steps.
     pub(crate) gained: u64,
+    /// For each core, how many threads joined its queue in the step
+    /// in progress and are still in it; and the number of that step,
+    /// which the threads that join are marked with. The first is
+    /// not state: nought between steps.
+    pub(crate) joined: [u8; 64],
+    pub(crate) entry: u64,
     /// The count of the time counter the kernel was last told.
     pub(crate) time: u64,
     /// How many waits ever had a deadline.
@@ -793,6 +799,8 @@ impl<M: Mem> Kernel<M> {
                 groups: b.groups,
                 changed: [0; GROUP_WORDS],
                 gained: 0,
+                joined: [0; 64],
+                entry: 1,
                 time: 0,
                 timed_waits: 0,
                 #[cfg(any(test, feature = "free-dispatch"))]

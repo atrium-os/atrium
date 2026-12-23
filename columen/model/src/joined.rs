@@ -1191,6 +1191,11 @@ pub struct Joined<const O: usize, const CN: usize, const K: usize> {
     /// The count from which each core has yet to take what its
     /// thread ran from that thread's budget.
     since: [u64; K],
+    /// For each core, the SchedContext with a budget that it read
+    /// when it took the thread it runs, by object and birth stamp:
+    /// what it charges. Kept until the core has counted after it
+    /// stopped running the thread.
+    counting: [Option<(ObjId, u64)>; K],
     /// With queues: how many threads the last step stopped for having
     /// nowhere to run.
     stood_down: u8,
@@ -1252,6 +1257,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             armed: [None; K],
             retime: [false; K],
             since: [0; K],
+            counting: [None; K],
             stood_down: 0,
         }
     }
@@ -1937,30 +1943,31 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             }
             step => (None, self.step_as_told(step)?),
         };
-        // The core was in the kernel: what the thread it ran has run
-        // since the core last counted is taken from its budget
-        // (kernel spec §8.2), whether it still runs there or not. A
-        // thread whose budget has ended leaves the core as by
-        // `Yield`. A touch of memory is no entry.
+        // The core was in the kernel and leaves it: what the thread
+        // it took has run since the core last counted is taken from
+        // the budget the core took it with (kernel spec §8.2),
+        // whether the thread still runs there, and whatever it is
+        // bound to by now. A thread whose budget has ended leaves
+        // the core as by `Yield`. A touch of memory is no entry, and
+        // a core that waits in a call counts when it leaves.
         let entered = !matches!(step, JoinStep::Touch { .. } | JoinStep::CachedTouch { .. });
-        if let Some((core, was)) = core
-            .filter(|_| entered)
-            .and_then(|c| Some((c, (*ran.get(c)?)?)))
-        {
-            let now = self.caps.now();
-            let since = self.since.get_mut(core).ok_or(JoinError::Internal)?;
-            let used = now.saturating_sub(*since);
-            *since = now;
-            // On the SchedContext the core read when it took the
-            // thread, whatever the thread is bound to by now.
-            if let Some((sched, born, ..)) = was.time {
+        if let Some(core) = core.filter(|c| entered && !self.is_waiting(*c)) {
+            let counting = self.counting.get(core).copied().flatten();
+            if let Some((sched, born)) = counting {
+                let now = self.caps.now();
+                let since = self.since.get_mut(core).ok_or(JoinError::Internal)?;
+                let used = now.saturating_sub(*since);
+                *since = now;
                 let ended = self
                     .caps
                     .charge_context(sched, born, used)
                     .map_err(|_| JoinError::Internal)?;
                 let run = self.running.get_mut(core).ok_or(JoinError::Internal)?;
-                if ended && run.is_some_and(|r| r.thread == was.thread) {
+                if ended {
                     *run = None;
+                }
+                if run.is_none() {
+                    *self.counting.get_mut(core).ok_or(JoinError::Internal)? = None;
                 }
             }
         }
@@ -1978,7 +1985,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 }
             }
         }
-        self.settle(core, &fpu)?;
+        self.settle(core, &fpu, entered)?;
         Ok(outcome)
     }
 
@@ -1990,13 +1997,19 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         &mut self,
         actor: Option<usize>,
         before: &[Option<(ObjId, u64)>; K],
+        entered: bool,
     ) -> Result<(), JoinError> {
         let mut gained = self.make_ready()?;
+        // Whether the core was in the kernel: for what it did, or to
+        // look at its queue after touching memory with nothing to
+        // run.
+        let mut entered = entered;
         if let Some(core) = actor {
             let awake = self.idle.get(core).is_some_and(|i| *i == Idle::Awake);
             let runs = self.running.get(core).is_some_and(Option::is_some);
             if awake && !runs && !self.is_waiting(core) {
                 self.take(core)?;
+                entered = true;
             }
             // A call that did not have to wait left its answer with
             // the thread that made it, which is on the core: it goes
@@ -2026,7 +2039,8 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             }
         }
         // The timers. The core that was in the kernel sets its own
-        // before it leaves (one that stays, waiting in its call for
+        // before it leaves (a touch of memory by a thread is no
+        // entry, and sets nothing) (one that stays, waiting in its call for
         // the others, sets it when that is over); another whose
         // earliest deadline this step made earlier is told, and sets
         // its own when it hears.
@@ -2034,7 +2048,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             let want = self.wants(core);
             let stays = self.is_waiting(core);
             let armed = self.armed.get_mut(core).ok_or(JoinError::Internal)?;
-            if actor == Some(core) {
+            if actor == Some(core) && entered {
                 if self.rules.arm_own && !stays {
                     *armed = want;
                 }
@@ -2132,6 +2146,8 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         // counts from now.
         self.caps.begins(t).map_err(|_| JoinError::Internal)?;
         *self.since.get_mut(core).ok_or(JoinError::Internal)? = self.caps.now();
+        *self.counting.get_mut(core).ok_or(JoinError::Internal)? =
+            run.time.map(|(sched, born, ..)| (sched, born));
         *self.running.get_mut(core).ok_or(JoinError::Internal)? = Some(run);
         // The registers of whatever ran here before are saved to
         // its thread, and this thread's are loaded.
@@ -3302,9 +3318,12 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         // budget, period or core, or another SchedContext) are told
         // to the core like a stop, so that it counts and sets its
         // timer by them (review finding C-T-5).
+        // A budget of which nothing is left is no stop: the core
+        // that runs the thread finds that when it counts, and its
+        // timer, which stands at the end of the budget, has it count.
         same(r.thread, r.thread_born)
             && same(r.space, r.space_born)
-            && caps.can_run(r.thread)
+            && caps.runs_in_time(r.thread)
             && caps.thread_space(r.thread) == Some(r.space)
             && Self::counted(caps, r.thread) == r.time
     }
@@ -3673,6 +3692,17 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             // a run out): it has been told, always (review finding
             // C-B-1).
             if Self::counted(&self.caps, r.thread) != r.time && !told {
+                return Err(JoinBroken::StaleBudget);
+            }
+            // And one whose budget another core ran out (the context
+            // was bound to a thread there before) is on its way into
+            // the kernel to count: its timer stands at a count that
+            // has come, or it has been told to set it.
+            let late = self.armed(core).is_some_and(|a| a <= self.caps.now());
+            if !self.caps.can_run(r.thread)
+                && self.caps.runs_in_time(r.thread)
+                && !(told || late || self.is_retimed(core) || self.is_waiting(core))
+            {
                 return Err(JoinBroken::StaleBudget);
             }
             // The root it has loaded is a table that exists, and is the

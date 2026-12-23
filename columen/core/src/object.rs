@@ -753,6 +753,12 @@ impl Header {
         self.body(m)?.word(n).ok_or(Fault::Corrupt(self.at()))
     }
 
+    /// Where word `n` of a SchedContext's body is.
+    pub(crate) fn sched_word<M: Mem>(self, m: &M, n: u64) -> Result<Phys, Fault> {
+        self.expect(m, ObjectType::SchedContext)?;
+        self.body(m)?.word(n).ok_or(Fault::Corrupt(self.at()))
+    }
+
     /// Thread: its SchedContext. SchedContext: its thread. `None` for
     /// any other kind. Each names the other and both ends are written
     /// together, so a link whose other end does not name this object

@@ -282,6 +282,9 @@ impl<M: Mem> Kernel<M> {
                 self.give_up(t)?;
             }
         }
+        // Time without an end, or none: no budget, no period, and
+        // on no timer.
+        self.unslice(s)?;
         s.set_time(&mut self.mem, time)?;
         if let Some(t) = s.sched(&self.mem, self.keys)? {
             self.requeue(t)?;
@@ -326,6 +329,22 @@ impl<M: Mem> Kernel<M> {
     /// # Errors
     /// A `Fault` if a link does not verify.
     pub fn can_run(&self, thread: Header) -> Result<bool, Fault> {
+        if !self.runs_in_time(thread)? {
+            return Ok(false);
+        }
+        match thread.sched(&self.mem, self.keys)? {
+            Some(s) => Ok(!self.spent(s)?),
+            None => Ok(false),
+        }
+    }
+
+    /// Whether the thread can run now or will when its budget is
+    /// filled: [`Kernel::can_run`] but for a budget of which nothing
+    /// is left.
+    ///
+    /// # Errors
+    /// A `Fault` if a link does not verify.
+    pub fn runs_in_time(&self, thread: Header) -> Result<bool, Fault> {
         if thread.kind(&self.mem)? != ObjectType::Thread
             || thread.caps(&self.mem)? == 0
             || thread.is_dying(&self.mem)?

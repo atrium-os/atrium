@@ -979,7 +979,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             let named = self.slot(slot).is_ok_and(|s| {
                 s.revoking && s.cap.is_some() && !s.zombie && s.revoker == Some((id, o.born))
             });
-            if !named || !self.can_run(id) || self.thread_space(id).is_none() {
+            if !named || !self.runs_in_time(id) || self.thread_space(id).is_none() {
                 return bad;
             }
         }

@@ -79,7 +79,7 @@ const CORE_BASE: u64 = MEMORY2_HEADER + HEADER_BYTES;
 const CORES: usize = 3;
 const VECTORS: u8 = 2;
 const CORE_WORDS: u64 =
-    3 * (19 + 6 * (columen_model::RECORD_ROOM as u64) + 2 * 2 * 2 + 2 * VECTORS as u64);
+    3 * (24 + 6 * (columen_model::RECORD_ROOM as u64) + 2 * 2 * 2 + 2 * VECTORS as u64);
 /// The kernel's half of a top table as the hardware layer would have
 /// made it at boot: 256 words after the cores' blocks, in no untyped
 /// object, each unlike any other word in the world.
@@ -202,6 +202,8 @@ enum Op {
     /// The same by the thread its core runs, with a deadline: nought
     /// only looks.
     WaitUntil(A, u64),
+    /// `SchedControl.Configure` with a budget, a period and a core.
+    ConfigureBudget(SlotRef, SlotRef, u64, u64, u8),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1766,7 +1768,11 @@ impl World {
             ),
             // A handler is bound to a core's vector: only a world
             // with cores has any.
-            Op::IssueHandler { .. } | Op::SetNotification(..) | Op::Ack(..) | Op::WaitUntil(..) => {
+            Op::IssueHandler { .. }
+            | Op::SetNotification(..)
+            | Op::Ack(..)
+            | Op::WaitUntil(..)
+            | Op::ConfigureBudget(..) => {
                 unreachable!("{op:?} in a world without cores")
             }
             // The answer is whether the thread waits now.
@@ -2250,6 +2256,24 @@ impl World {
                         "thread: {ctx}"
                     );
                     assert_eq!(h.has_time(mem).unwrap(), o.budget, "time: {ctx}");
+                    // Its budget and period, what is left of the
+                    // budget, and until when it is out of time.
+                    let id = ObjId(id);
+                    assert_eq!(
+                        self.kernel.slice_of(h).unwrap(),
+                        self.model.slice_of(id),
+                        "budget and period: {ctx}"
+                    );
+                    assert_eq!(
+                        self.kernel.left_of(h).unwrap(),
+                        self.model.left_of(id),
+                        "left of the budget: {ctx}"
+                    );
+                    assert_eq!(
+                        self.kernel.filled_at(h).unwrap(),
+                        self.model.filled_at(id),
+                        "out of time until: {ctx}"
+                    );
                     if o.sched.is_some() {
                         self.seen.sched_bound += 1;
                     }
@@ -3640,6 +3664,8 @@ struct CoreSeen {
     expired_for_nothing: u64,
     expired_idle: u64,
     retimed: u64,
+    /// Budgets a timer filled.
+    filled: u64,
     handlers_made: u64,
     handlers_unbound: u64,
     acks_after_storm: u64,
@@ -3846,6 +3872,22 @@ impl World {
                         Note::Nothing,
                     ),
                 }
+            }
+            Op::ConfigureBudget(control, sched, budget, period, core) => {
+                let (c, sc) = (self.name(control), self.name(sched));
+                (
+                    KernelCall::ConfigureBudget {
+                        control,
+                        sched,
+                        budget,
+                        period,
+                        core,
+                    },
+                    Box::new(move |k: &mut K, _: &mut Hw| {
+                        done(k.configure_budget(c, sc, budget, period, u32::from(core)))
+                    }),
+                    Note::Nothing,
+                )
             }
             Op::Resume(thread) => {
                 let t = self.name(thread);
@@ -4324,7 +4366,8 @@ impl World {
     fn after_step(&mut self, what: &str) {
         if let Err(broken) = self.cored().joined.check() {
             self.dump();
-            panic!("the joined model's invariants broke after {what}: {broken:?}");
+            let why = self.cored().joined.caps().check();
+            panic!("the joined model's invariants broke after {what}: {broken:?} ({why:?})");
         }
         self.model = self.cored().joined.caps().clone();
         self.compare_cores(what);
@@ -4531,6 +4574,11 @@ impl World {
                 self.kernel.timer_of(core as u32).unwrap(),
                 j.caps().timer_of(core as u8),
                 "the earliest deadline: {ctx}"
+            );
+            assert_eq!(
+                self.kernel.wants(core as u32).unwrap(),
+                j.wants(core),
+                "what the timer is to be set for: {ctx}"
             );
             assert_eq!(
                 self.kernel.armed(core as u32).unwrap(),
@@ -5200,6 +5248,10 @@ impl World {
             .filter(|t| cored.joined.caps().timer_core(*t) == Some(core as u8))
             .filter_map(|t| Some((t, cored.joined.caps().deadline_of(t)?)))
             .collect();
+        let empty: Vec<ObjId> = (0..OBJS as u16)
+            .map(ObjId)
+            .filter(|s| cored.joined.caps().filled_at(*s).is_some())
+            .collect();
         match cored.joined.step(JoinStep::Expire { core }) {
             Ok(JoinOutcome::Stepped) => {}
             Err(JoinError::NotEnabled) => return false,
@@ -5219,7 +5271,16 @@ impl World {
             .iter()
             .filter(|(t, _)| cored.joined.caps().deadline_of(*t).is_none())
             .count();
-        assert_eq!(usize::from(ended), gone, "waits the timer ended");
+        let filled = empty
+            .iter()
+            .filter(|s| cored.joined.caps().filled_at(**s).is_none())
+            .count();
+        assert_eq!(
+            usize::from(ended),
+            gone + filled,
+            "waits the timer ended and budgets it filled"
+        );
+        cored.seen.filled += filled as u64;
         let seen = &mut cored.seen;
         seen.expired += 1;
         seen.timed_out += u64::from(ended > 0);
@@ -5650,6 +5711,7 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
             | Op::BindSched(..)
             | Op::UnbindSched(..)
             | Op::Configure(..)
+            | Op::ConfigureBudget(..)
             | Op::Resume(..)
             | Op::Suspend(..)
             | Op::Fault(..)
@@ -5717,6 +5779,7 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
         | Op::BindSched(..)
         | Op::UnbindSched(..)
         | Op::Configure(..)
+        | Op::ConfigureBudget(..)
         | Op::Resume(..)
         | Op::Suspend(..)
         | Op::Fault(..)
@@ -12831,6 +12894,139 @@ fn time_and_threads_on_queues_go_alike_in_both() {
             "{total:?}"
         );
         assert!(total.retimed > 0 && total.halted > 0, "{total:?}");
+    }
+}
+
+/// A step of the walk with budgets: `SchedControl.Configure` with
+/// small budgets and periods on any core, a thread that gives up its
+/// core, or a step of the walk with time.
+fn budget_step(w: &mut World, rng: &mut Rng, bells: &[(SlotRef, A); 3]) -> Option<JoinOutcome> {
+    match rng.below(100) {
+        // A SchedContext goes, as often as not while it is out of
+        // time and on a timer.
+        0..=2 => {
+            let core = rng.below(CORES);
+            let out = w.slots_where(|c| {
+                c.is_some_and(|c| {
+                    c.kind == Kind::SchedContext && w.model.filled_at(c.obj).is_some()
+                })
+            });
+            let op = match rng.pick(&out) {
+                Some(s) => Op::Delete(s, any_budget(rng)),
+                None => Op::Delete(slot_of(w, rng, Kind::SchedContext), any_budget(rng)),
+            };
+            w.call_on(core, &op);
+            None
+        }
+        3..=21 => {
+            let core = rng.below(CORES);
+            if w.cored().joined.is_waiting(core) {
+                w.retire(core);
+                return None;
+            }
+            let budget = rng.below(5) as u64;
+            let period = budget + rng.below(6) as u64;
+            let op = Op::ConfigureBudget(
+                S::sched_control_slot(),
+                slot_of(w, rng, Kind::SchedContext),
+                budget,
+                period,
+                rng.below(CORES) as u8,
+            );
+            w.call_on(core, &op)
+        }
+        22..=31 => {
+            w.yield_core(rng.below(CORES));
+            None
+        }
+        32..=45 => {
+            w.advance(1 + rng.below(2) as u64);
+            None
+        }
+        // A timer whose count has come, most often.
+        46..=62 => {
+            let now = w.model.now();
+            let due: Vec<usize> = (0..CORES)
+                .filter(|c| w.cored().joined.armed(*c).is_some_and(|a| a <= now))
+                .collect();
+            match rng.pick(&due) {
+                Some(c) => w.expire(c),
+                None => w.halt(rng.below(CORES)),
+            };
+            None
+        }
+        _ => {
+            clock_step(w, rng, bells);
+            None
+        }
+    }
+}
+
+/// Budgets beside threads that run from their cores' queues (kernel
+/// spec §8.2): contexts are given budgets, periods and cores while
+/// their threads run, wait and are stopped; cores charge what their
+/// threads ran; budgets end at a timer and at other entries, with
+/// the period and before it; contexts out of time are filled by the
+/// timer; and after every step each context's budget, what is left
+/// of it and until when it is out of time, each core's earliest
+/// count, what its timer is to be set for and is set for, and who
+/// runs and who is ready are the model's.
+#[test]
+fn budgets_and_threads_on_queues_go_alike_in_both() {
+    const PER_WORLD: u64 = 300;
+    let worlds = steps() / 16 / PER_WORLD;
+    let mut total = CoreSeen::default();
+    let (mut out, mut told, mut ran_on_budget) = (0u64, 0u64, 0u64);
+    let only: Option<u64> = std::env::var("COLUMEN_WORLD")
+        .ok()
+        .and_then(|s| s.parse().ok());
+    for seed in (1..=worlds).filter(|s| only.is_none_or(|o| o == *s)) {
+        let mut rng = Rng(seed.wrapping_mul(0xa24b_aed4_963e_e407) | 1);
+        if std::env::var_os("COLUMEN_SHOW_CALLS").is_some() {
+            eprintln!("world {seed}");
+        }
+        let (mut w, bells, _, _) = clock_world();
+        w.cored_mut().serve_first = seed % 2 == 0;
+        w.keep_queues();
+        for _ in 0..PER_WORLD {
+            if w.cnodes().is_empty() {
+                break;
+            }
+            let empty = |w: &World| -> Vec<bool> {
+                (0..OBJS as u16)
+                    .map(|s| w.model.filled_at(ObjId(s)).is_some())
+                    .collect()
+            };
+            let before = empty(&w);
+            let outcome = budget_step(&mut w, &mut rng, &bells);
+            told += u64::from(outcome == Some(JoinOutcome::Waiting));
+            let after = empty(&w);
+            out += before
+                .iter()
+                .zip(&after)
+                .filter(|(b, a)| !**b && **a)
+                .count() as u64;
+            let j = &w.cored().joined;
+            ran_on_budget += (0..CORES)
+                .filter(|c| j.running(*c).is_some() && j.wants(*c) != j.caps().timer_of(*c as u8))
+                .count() as u64;
+        }
+        w.settle();
+        let s = &w.cored().seen;
+        total.expired += s.expired;
+        total.timed_out += s.timed_out;
+        total.filled += s.filled;
+        total.expired_idle += s.expired_idle;
+        total.retimed += s.retimed;
+        total.halted += s.halted;
+    }
+    println!(
+        "{total:?}; out of time {out}, told {told}, steps with a budget running {ran_on_budget}"
+    );
+    if only.is_none() {
+        assert!(total.filled * 2 > worlds && out > worlds, "{total:?} {out}");
+        assert!(told > 0 && ran_on_budget > worlds, "{told} {ran_on_budget}");
+        assert!(total.timed_out > 0 && total.expired_idle > 0, "{total:?}");
     }
 }
 

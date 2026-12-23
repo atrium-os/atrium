@@ -4636,9 +4636,14 @@ mod first_cell {
             |_| panic!(),
         );
         assert_eq!(went, Went::Back);
-        // None of this wrote a word of memory or told the processor
-        // anything.
-        assert_eq!(*w.m.memory.words.borrow(), before);
+        // None of this told the processor anything, and it wrote one
+        // word of memory: in the thread, the number of the kernel
+        // entry in which it last joined its queue (it yielded).
+        {
+            let now = w.m.memory.words.borrow();
+            let changed = now.iter().filter(|(k, v)| before.get(*k) != Some(*v));
+            assert_eq!((changed.count(), now.len()), (1, before.len()));
+        }
         // (A thread that yields leaves the core and is taken from
         // the queue again: the kernel's table and then its own, for
         // each of the two calls that were made.)
