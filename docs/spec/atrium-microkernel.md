@@ -102,7 +102,7 @@ later port.
 | **IRQHandler** | one interrupt line or MSI vector | bound to a notification. **Not made by `Retype`**: only `IrqControl.IssueHandler` makes one, from the caller's untyped memory. For a wired interrupt the caller names the line, and gets `AlreadyBound` if that line already has a handler. For a message-signalled interrupt the caller names an index of its device group's table and a core; the kernel picks a free vector of that core (`NoVector` when the core has none) and nobody else names or sees it. The handler holds a copy of the `Device` capability it was issued through: revoking that capability unbinds the handler. Tying the vector to one device function in the interrupt-remapping table needs the `Device` capability that `Attach` takes (finding C5-3: the object is there, the tying is not built). Otherwise any cell holding memory could make a handler for another driver's interrupt and take or starve it (review finding C14-1) |
 | **DMADomain** | an IOMMU context for one device function | maps only frames the holder has; made from untyped memory only with the `IommuControl` capability |
 | **Device** | one group of device functions the machine cannot tell apart behind the IOMMU | **Not made by `Retype`**: only `IommuControl.IssueDevice` makes one, by the group's number as the boot information lists the groups, and there is one for a group at a time (`AlreadyMapped` while it exists; the next when its last capability is gone and the IOMMU has taken that in, `Busy` until then). It takes no memory of the caller's: its header has a fixed place the kernel keeps for the group. `DMADomain.Attach` puts a domain in front of the group and `Detach` takes it away; both need the write right on the domain and on the device, and both return when the IOMMU has taken the change in. `Attach` is refused with `PathChanged` if what stands between the group's devices and the others (bridges, bus numbers, access control, which functions are there) no longer reads as it did at boot: nothing is changed then, and the device stays blocked. A device attached to no domain is blocked. The capability `IssueDevice` gives is the root of its own derivation tree: whoever issues a device keeps that capability and hands a driver a copy, so that a revoke takes the copy back and deleting what was kept takes the device from the driver's domain. It lets go of its domain when its last capability goes, and a domain of its devices when its last capability goes (hardware layer design §5e, H5-7) |
-| **Control objects** | `Core` (one CPU's power controls), `Platform` (sleep entry, wake sources), `Update` (replace the kernel), `ExecGrant` (the right to make memory executable, §3.5), `IommuControl` (the right to make DMA domains), `IrqControl` (the right to issue interrupt handlers), `SchedControl` (the right to hand out processor time) | each a single-purpose capability. **The kernel makes these objects at boot and gives them to the root task; `Retype` never makes one**, or whoever held untyped memory would hold the authority (review finding C4-1) |
+| **Control objects** | `Core` (one CPU's power controls), `Platform` (sleep entry, wake sources), `Update` (replace the kernel), `ExecGrant` (the right to make memory executable, §3.5), `IommuControl` (the right to make DMA domains), `IrqControl` (the right to issue interrupt handlers, and with it to take the interrupt vectors of any core: the call that issues one names the core, so whoever holds this can use up every core's vectors; it is for the device manager, and a driver is handed handlers, never the control), `SchedControl` (the right to hand out processor time) | each a single-purpose capability. **The kernel makes these objects at boot and gives them to the root task; `Retype` never makes one**, or whoever held untyped memory would hold the authority (review finding C4-1) |
 
 **The kernel has no memory of its own after boot.** Everything it keeps lives in an
 object that `Retype` made from someone's untyped memory, or in static data whose size
@@ -968,8 +968,8 @@ in steps and answer `Preempted` after a number of them that the kernel chooses.
 | `CNode.Move` | `use` | `slot take` from, `index place` to |
 | `CNode.Delete` | `use` | `index remove` the slot |
 | `CNode.Revoke` | `use` | `index revoke` the slot |
-| `IRQHandler.SetNotification` | | not laid out yet |
-| `IRQHandler.Ack` | | not laid out yet |
+| `IRQHandler.SetNotification` | `use` | `slot use` the notification; once: a handler that has one answers that it is already bound |
+| `IRQHandler.Ack` | `use` | none |
 | `IRQHandler.SetAffinity` | | not laid out yet |
 | `IRQHandler.SetWake` | | not laid out yet |
 | `DMADomain.Attach` | `use` | `slot use` the device |
@@ -992,7 +992,7 @@ in steps and answer `Preempted` after a number of them that the kernel chooses.
 | `ExecGrant.Endorse` | `use` | `slot use` the sealed frame, `slot place` where its ticket goes |
 | `IommuControl.MakeDomain` | `use` | `slot use` the untyped memory, `slot place` where the capability to the domain goes |
 | `IommuControl.IssueDevice` | `use` | `value` the number of the group, `slot place` where the capability to its device goes |
-| `IrqControl.IssueHandler` | | not laid out yet |
+| `IrqControl.IssueHandler` | `use` | `slot use` the untyped memory, `slot use` the device, `value` the first entry of the group's table, `value` how many entries (a power of two up to 32), `value` the core, `slot place` where the capability to the handler goes |
 | `SchedControl.Configure` | `use` | `slot use` the SchedContext, `value` 1 for time, 0 for none, `value` the core the time is on, which is the core its thread runs on; a core there is none of is a bad argument |
 
 ### 4.3 Faults are messages

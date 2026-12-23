@@ -742,7 +742,9 @@ errors. Neither has a method row: they are traps of their own.
 
 **S-1h. An interrupt's signal** (for H5-16) is `signal_object` made by the core the
 interrupt arrives on, under the lock; a woken handler thread whose home is that core
-runs at once if the core was idle, by S-1d.
+runs at once if the core was idle, by S-1d. As built: `Kernel::arrive` (`core/src/irq.rs`;
+hal spec §5e, "H5-16 as built in `columen-core`"), which clears the core's idle word and
+ends in `settle` like every other entry.
 
 Questions for the review. (1) Is a home core that nothing moves acceptable for this
 step, given that it makes a busy core's queue wait while others idle? (2) S-1e leaves

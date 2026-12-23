@@ -1371,6 +1371,81 @@ nothing in `columen-core` or the hardware layer yet).
   vector it can still get an interrupt at, except the late arrival the
   note accepts.
 
+**H5-16 as built in `columen-core`** (`core/src/irq.rs`, `core/src/cores.rs`;
+the calls have numbers and the kernel crate answers them, the hardware
+layer's part is the next step: until it is built the image gives its cores
+no vectors and `IssueHandler` answers `NoVector`). One thing is simpler than
+the shape the review saw, and the review's two conditions for the core
+change with it.
+
+- *Every arrival takes the kernel's lock.* The note had a core's own page
+  of slots that the core reads without the lock, with a stamp checked
+  before the lock is taken. As built there is no such page and no
+  unlocked read: `Kernel::arrive(core, vector, hw)` is one entry like a
+  call, under the lock, and does all of it. What it reads are the core's
+  *vector words*: two words for each vector (the handler's header place
+  and the stamp it was born with) at the end of the core's own block,
+  which is kernel memory no capability reaches, is not part of the core's
+  record and is not zeroed when a record is retired. They are written
+  under the lock by `IssueHandler` and cleared under the lock when that
+  core serves a record that names the handler. The review's condition (1),
+  the page out of every Frame's reach, holds because the words are in the
+  core block; condition (2), the stamp check before the lock, has no
+  unlocked reader left to protect and is the comparison `arrive` makes
+  under the lock: a vector whose words name a handler that is gone, born
+  again, or no longer bound there is `Arrived::Unbound` and delivers
+  nothing. The cost is the lock on every interrupt; the lock's hold was
+  0.11 to 0.20 ms at worst on the box, and the clock step measures it
+  again with interrupts arriving.
+- *What an arrival answers.* `Nobodys` (no words for the vector),
+  `Unbound`, `Counted` (pending was set), `Stormed` (the third unanswered
+  arrival: the handler's entries are switched off through
+  `Hardware::irq_set(.., false)` and forgotten through `irq_forget`, until
+  `Ack`), `Delivered` (the notification is signalled, with what the signal
+  did). An arrival on a core that has a record to answer is a fault of the
+  caller: the entry path serves first. An arrival clears the core's idle
+  word and settles the queues, so a thread it wakes is taken on this core
+  at once or its core is told. Pending, the count of unanswered arrivals
+  and the storm mark are in the handler's header; `Ack` clears them and
+  says whether the entries were off.
+- *The object.* Header word A: bound, group, first entry, count, core,
+  vector. Three slots like a thread's: the kernel's, the Device copy, the
+  notification copy; a capability held there names its holder as a
+  thread's does, and the step that empties either slot calls
+  `handler_lost`.
+- *Records.* A handler that is unbound is an entry of the call's record
+  (`What::Handler`): it counts against the record's room (64 handlers
+  revoked with their Device go through `Preempted` like 64 mappings), it
+  marks the record as one the IOMMU must answer, and the handler's memory
+  is held until the record is retired. At post the caller's hardware layer
+  switches the entries off and forgets them; each core that serves the
+  record clears the vector's words if they still name that handler.
+- *`Busy`.* `IssueHandler` is `Busy` while the group's last telling of the
+  IOMMU is unanswered, and while any record that is not retired has a
+  handler entry of the same group or of the vector the call would get.
+  This is the model's three rules; the model's own rule was made exact for
+  it (it had counted an unbound handler's group as a group whose Device
+  was told, which made `IssueDevice` busy where the kernel is not).
+- *Who may take vectors.* `IssueHandler` names any core and takes one of
+  its vectors: the IrqControl capability is the right to use up the
+  vectors of every core, and whoever holds it (the device manager) is
+  trusted with that. A driver gets handlers, never the control.
+- *Found by the comparison.* `IssueDevice` for a group whose Device and
+  domain went in one call: the kernel answered `Busy` until the IOMMU had
+  answered, the model `Done` (the model did not name the group in that
+  record). The kernel is right; the model now names it. `AlreadyBound` is
+  found by looking at every vector of every core, cores times vectors
+  lookups under the lock (Low: a per-group list would make it the span).
+- *Lockstep.* The mock machine keeps the IOMMU's table and what it has
+  read, the interrupts on their way, and compares after every step: the
+  table with the model's `handler_for`, each core's vector words with the
+  model's, every remembered entry justified by the table or by a record
+  not yet answered. Runs: a random one of handlers issued, bound, fired,
+  stormed, acked, revoked and deleted on three cores (4 million steps
+  agree), one with threads on ready queues, and hand cases for the kept
+  entry and vector, the storm, and a thread woken by an arrival on another
+  core and on its own halted core.
+
 **H5-7 as built** (model, `columen-core`, lockstep; the hardware layer's part
 is not written yet). Three things differ from the note above, and each is for
 the review.

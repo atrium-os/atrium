@@ -1,0 +1,382 @@
+//! Interrupts for drivers (kernel spec §3.2; hardware layer design
+//! §5e, H5-16).
+//!
+//! A device's interrupt reaches a driver as a signal to a
+//! notification. An interrupt handler stands between: it is bound to
+//! some entries of the interrupt table of the device's group, to a
+//! core and to one of that core's vectors, which the kernel picks. It
+//! is made with `IrqControl.IssueHandler` from memory and a
+//! capability to the group's Device object, of which it keeps a child
+//! copy in a slot of its own; `SetNotification` gives it, once, a
+//! child copy of a notification's capability. Whoever revokes either
+//! unbinds it, for good.
+//!
+//! The IrqControl capability is the right to take vectors of cores: a
+//! core has only so many, and whoever holds a Device capability alone
+//! must not be able to use them up.
+//!
+//! An arrival signals once; what arrives before `Ack` is counted, and
+//! at [`MOST_UNANSWERED`] the handler's entries are switched off until
+//! `Ack`. Every arrival takes the kernel's lock: there is no path
+//! beside it, so that what a core's block says of a vector is read
+//! and written under the lock alone.
+
+use crate::cores::Hardware;
+use crate::handle::{CapWord, Header, SlotAt};
+use crate::kernel::{has, Kernel, SlotName, Stop, MAX_DEPTH};
+use crate::layout::{core_block as cb, handler};
+use crate::mem::{Fault, Mem};
+use crate::notify::Signalled;
+use crate::object::{Irq, IrqState};
+use columen_abi::{Error, ObjectType, Rights};
+
+/// The entries of a group's interrupt table.
+pub const IRQ_ENTRIES: u8 = 64;
+/// The most entries one handler is bound to.
+pub const MOST_SPAN: u8 = 32;
+/// How many arrivals after the one that signalled, with no `Ack`,
+/// switch a handler's entries off.
+pub const MOST_UNANSWERED: u8 = 3;
+
+/// What became of an interrupt that arrived on a core.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Arrived {
+    /// The vector is no handler's: acknowledged to the interrupt
+    /// controller and nothing else.
+    Nobodys,
+    /// The handler the vector was for is bound to it no longer, or has
+    /// no notification: nothing else either.
+    Unbound,
+    /// Counted: an earlier arrival has yet to be acknowledged, or the
+    /// entries are switched off and this one was on its way.
+    Counted(Header),
+    /// Counted, and the entries are switched off from now until `Ack`.
+    Stormed(Header),
+    /// The handler's notification was signalled.
+    Delivered(Header, Signalled),
+}
+
+impl<M: Mem> Kernel<M> {
+    /// The handler that is bound to the core's vector.
+    fn bound_at(&self, core: u32, vector: u8) -> Result<Option<(Header, Irq)>, Fault> {
+        let Some((at, born)) = self.vector_names(core, vector)? else {
+            return Ok(None);
+        };
+        let Some(h) = Header::lookup(&self.mem, self.keys, at, born)? else {
+            return Ok(None);
+        };
+        Ok(h.irq(&self.mem)?
+            .filter(|i| u32::from(i.core) == core && i.vector == vector)
+            .map(|i| (h, i)))
+    }
+
+    /// The vector the next handler on `core` gets: the first from
+    /// where the core's turn stands that no handler is bound to.
+    fn free_vector(&self, core: u8) -> Result<u8, Stop> {
+        let config = self.cores.ok_or(Error::BadArgument)?;
+        if core >= config.cores {
+            return Err(Error::BadArgument.into());
+        }
+        let block = self.block(u32::from(core))?;
+        let turn = self.block_word(block, cb::VECTOR_TURN)?;
+        for n in 0..config.vectors {
+            let vector = turn
+                .checked_add(u64::from(n))
+                .and_then(|v| v.checked_rem(u64::from(config.vectors)))
+                .and_then(|v| u8::try_from(v).ok())
+                .ok_or(Fault::Corrupt(block))?;
+            if self.bound_at(u32::from(core), vector)?.is_none() {
+                return Ok(vector);
+            }
+        }
+        Err(Error::NoVector.into())
+    }
+
+    /// Whether a handler is bound to an entry of the group's table
+    /// that `irq` would have. Every bound handler is the one some
+    /// core's block names for a vector, so those are looked at.
+    fn entries_taken(&self, irq: &Irq) -> Result<bool, Fault> {
+        let Some(config) = self.cores else {
+            return Ok(false);
+        };
+        for core in 0..u32::from(config.cores) {
+            for vector in 0..config.vectors {
+                if let Some((_, has)) = self.bound_at(core, vector)? {
+                    if has.meets(irq) {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// `IrqControl.IssueHandler`: a handler for `count` entries from
+    /// `index` of the interrupt table of the group whose Device
+    /// capability is in `device`, made from `untyped` into the empty
+    /// slot `dst`, with its interrupts arriving on `core`. Needs the
+    /// write right on the control and on the device capability, and
+    /// what `Retype` needs on the memory. The handler signals nothing
+    /// until it is given a notification.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`;
+    /// `BadArgument` for a span that is no power of two up to
+    /// [`MOST_SPAN`], an index that is no multiple of it, a span
+    /// beyond the table, or a core the machine does not have;
+    /// `AlreadyBound` if a handler has one of the entries; `NoVector`
+    /// if the core has none left; `RevokeInProgress` and `TooDeep` if
+    /// the device's capability cannot be copied; `Busy` while the
+    /// machine has yet to forget an earlier handler of the group or
+    /// of the vector, or where the group stood; then as `retype`. A
+    /// refused call changes nothing.
+    pub fn issue_handler(
+        &mut self,
+        control: SlotName,
+        untyped: SlotName,
+        device: SlotName,
+        (index, count): (u8, u8),
+        core: u8,
+        dst: SlotName,
+    ) -> Result<(), Stop> {
+        self.written(control, ObjectType::IrqControl)?;
+        let vcap = self.written(device, ObjectType::Device)?;
+        let group = self
+            .groups
+            .and_then(|g| g.group_of(vcap.object.at()))
+            .ok_or(Fault::Corrupt(vcap.object.at()))?;
+        if !count.is_power_of_two()
+            || count > MOST_SPAN
+            || index.checked_rem(count) != Some(0)
+            || u16::from(index).saturating_add(u16::from(count)) > u16::from(IRQ_ENTRIES)
+        {
+            return Err(Error::BadArgument.into());
+        }
+        let mut irq = Irq {
+            group,
+            index,
+            count,
+            core,
+            vector: 0,
+        };
+        if self.entries_taken(&irq)? {
+            return Err(Error::AlreadyBound.into());
+        }
+        irq.vector = self.free_vector(core)?;
+        // The handler gets a copy of the device's capability.
+        if self.blocked(vcap.object)? {
+            return Err(Error::RevokeInProgress.into());
+        }
+        if self.depth(self.validate(device)?)? >= MAX_DEPTH {
+            return Err(Error::TooDeep.into());
+        }
+        if vcap.object.caps(&self.mem)? == u32::MAX {
+            return Err(Error::NoMemory.into());
+        }
+        // What the IOMMU has read of the group's table, and what is
+        // on its way to the vector, is an earlier handler's until the
+        // record that unbound it is retired; and the group stands
+        // where the IOMMU was last told only when it has answered.
+        if self.told_waits(group)? || self.irq_kept(&irq)? {
+            return Err(Error::Busy.into());
+        }
+        self.make(untyped, ObjectType::IrqHandler, 0, &[dst])?;
+        // Commit. Nothing below is refused.
+        let made = self.validate(dst).and_then(|at| Ok(self.cap(at)?));
+        let h = match made {
+            Ok(Some(cap)) if cap.kind == ObjectType::IrqHandler => cap.object,
+            Ok(_) | Err(Stop::Refused(_)) => return Err(Fault::Corrupt(vcap.object.at()).into()),
+            Err(fault) => return Err(fault),
+        };
+        let own = SlotAt::in_handler(&self.mem, h, handler::DEVICE)?;
+        let mask = Rights::READ.union(Rights::WRITE);
+        match self.derive_into(device, own, h, mask, None, None) {
+            Ok(()) => {}
+            Err(Stop::Refused(_)) => return Err(Fault::Corrupt(own.at()).into()),
+            Err(fault) => return Err(fault),
+        }
+        h.set_irq(&mut self.mem, Some(irq))?;
+        self.set_vector(u32::from(core), irq.vector, Some(h))?;
+        let block = self.block(u32::from(core))?;
+        let vectors = self.cores.map_or(0, |c| u64::from(c.vectors));
+        let turn = u64::from(irq.vector)
+            .checked_add(1)
+            .and_then(|v| v.checked_rem(vectors))
+            .ok_or(Fault::Corrupt(block))?;
+        self.set_block_word(block, cb::VECTOR_TURN, turn)?;
+        Ok(())
+    }
+
+    /// The handler in `name`, written, and what it is bound to.
+    fn bound_handler(&self, name: SlotName) -> Result<(CapWord, Irq), Stop> {
+        let hcap = self.written(name, ObjectType::IrqHandler)?;
+        let irq = hcap.object.irq(&self.mem)?.ok_or(Error::NotMapped)?;
+        Ok((hcap, irq))
+    }
+
+    /// Whether the handler has a notification to signal.
+    fn delivers(&self, h: Header) -> Result<bool, Fault> {
+        Ok(!SlotAt::in_handler(&self.mem, h, handler::NOTIFICATION)?.is_empty(&self.mem)?)
+    }
+
+    /// `IRQHandler.SetNotification`: arrivals signal this
+    /// notification from now on, with the bits of the capability's
+    /// badge. Needs the write right on both. The handler gets a child
+    /// copy of the capability, once: whoever revokes it unbinds the
+    /// handler.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`;
+    /// `NotMapped` for a handler that is bound to nothing any more;
+    /// `AlreadyBound` for one that has a notification;
+    /// `RevokeInProgress` and `TooDeep` as for a copy. A refused call
+    /// changes nothing.
+    pub fn set_notification<H: Hardware>(
+        &mut self,
+        hw: &mut H,
+        handler: SlotName,
+        notification: SlotName,
+    ) -> Result<(), Stop> {
+        let hcap = self.written(handler, ObjectType::IrqHandler)?;
+        self.written(notification, ObjectType::Notification)?;
+        let h = hcap.object;
+        let irq = h.irq(&self.mem)?.ok_or(Error::NotMapped)?;
+        let own = SlotAt::in_handler(&self.mem, h, handler::NOTIFICATION)?;
+        if !own.is_empty(&self.mem)? {
+            return Err(Error::AlreadyBound.into());
+        }
+        self.derive_into(notification, own, h, Rights::WRITE, None, None)?;
+        if !h.irq_state(&self.mem)?.stormed {
+            hw.irq_set(&irq, true);
+        }
+        Ok(())
+    }
+
+    /// `IRQHandler.Ack`: the driver has seen to its device; the next
+    /// arrival signals again. Returns whether the entries had been
+    /// switched off for want of this and are on again. Needs the
+    /// write right.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`;
+    /// `NotMapped` for a handler that is bound to nothing any more.
+    pub fn ack<H: Hardware>(&mut self, hw: &mut H, handler: SlotName) -> Result<bool, Stop> {
+        let (hcap, irq) = self.bound_handler(handler)?;
+        let h = hcap.object;
+        let was = h.irq_state(&self.mem)?.stormed;
+        h.set_irq_state(&mut self.mem, IrqState::default())?;
+        if was && self.delivers(h)? {
+            hw.irq_set(&irq, true);
+        }
+        Ok(was)
+    }
+
+    /// One of a handler's own slots is being emptied: without the
+    /// device's capability, or the notification's, it is bound to
+    /// nothing, for good. The machine is told when the call's record
+    /// is posted, and the handler stays until that is retired.
+    pub(crate) fn handler_lost(&mut self, h: Header) -> Result<(), Fault> {
+        let Some(irq) = h.irq(&self.mem)? else {
+            return Ok(());
+        };
+        h.set_irq(&mut self.mem, None)?;
+        h.set_irq_state(&mut self.mem, IrqState::default())?;
+        self.note_handler(h, &irq)
+    }
+
+    /// The last capability to a handler is gone: so are its copies of
+    /// the device's and the notification's. `rounds` as for
+    /// [`Kernel::detach_thread`]: neither slot ever holds a handler
+    /// or a thread.
+    pub(crate) fn detach_handler(&mut self, h: Header, rounds: u8) -> Result<(), Fault> {
+        for index in [handler::DEVICE, handler::NOTIFICATION] {
+            let own = SlotAt::in_handler(&self.mem, h, index)?;
+            if !own.is_empty(&self.mem)? {
+                let fewer = rounds.checked_sub(1).ok_or(Fault::Corrupt(h.at()))?;
+                self.clear_leaf(own, fewer)?;
+            }
+        }
+        self.handler_lost(h)
+    }
+
+    /// An interrupt arrived on `core` at one of its vectors for
+    /// handlers, and the core has taken the kernel's lock for it. The
+    /// hardware layer acknowledges it to the interrupt controller
+    /// whatever this returns. As an interrupt for a record does, it
+    /// ends the halt of a core that had set its idle word, and the
+    /// core looks at its queue of ready threads.
+    ///
+    /// # Errors
+    /// A fault if there is no such core or vector, if the core waits
+    /// (it takes no interrupt then), or if the kernel's memory is not
+    /// what it must be.
+    pub fn arrive<H: Hardware>(
+        &mut self,
+        core: u32,
+        vector: u8,
+        hw: &mut H,
+    ) -> Result<Arrived, Fault> {
+        let own = self.block(core)?;
+        self.started(own)?;
+        if self.has_record(own)? {
+            return Err(Fault::Corrupt(own));
+        }
+        if self.queues() && self.block_word(own, cb::IDLE)? != 0 {
+            self.set_block_word(own, cb::IDLE, 0)?;
+        }
+        let arrived = match self.vector_names(core, vector)? {
+            None => Arrived::Nobodys,
+            Some((at, born)) => {
+                // The handler is there: a record that unbound it holds
+                // it until this core has answered, and this core
+                // names it no longer when it has.
+                let h =
+                    Header::lookup(&self.mem, self.keys, at, born)?.ok_or(Fault::Corrupt(own))?;
+                let bound = h
+                    .irq(&self.mem)?
+                    .filter(|i| u32::from(i.core) == core && i.vector == vector);
+                match bound {
+                    Some(irq) if self.delivers(h)? => self.arrived(h, &irq, hw)?,
+                    _ => Arrived::Unbound,
+                }
+            }
+        };
+        self.settle(Some(core), hw)?;
+        Ok(arrived)
+    }
+
+    fn arrived<H: Hardware>(&mut self, h: Header, irq: &Irq, hw: &mut H) -> Result<Arrived, Fault> {
+        let mut state = h.irq_state(&self.mem)?;
+        // Switched off, it counts no further: the IOMMU was told, and
+        // what still arrives is what it had on its way.
+        if state.stormed {
+            return Ok(Arrived::Counted(h));
+        }
+        if state.pending {
+            state.arrivals = state.arrivals.saturating_add(1);
+            state.stormed = state.arrivals >= MOST_UNANSWERED;
+            h.set_irq_state(&mut self.mem, state)?;
+            if state.stormed {
+                hw.irq_set(irq, false);
+                hw.irq_forget(irq);
+                return Ok(Arrived::Stormed(h));
+            }
+            return Ok(Arrived::Counted(h));
+        }
+        let own = SlotAt::in_handler(&self.mem, h, handler::NOTIFICATION)?;
+        let cap = self.cap(own)?.ok_or(Fault::Corrupt(own.at()))?;
+        if cap.kind != ObjectType::Notification || !has(cap.rights, Rights::WRITE) {
+            return Err(Fault::Corrupt(own.at()));
+        }
+        let badge = own.badge(&self.mem)?;
+        let bits = if badge == 0 { 1 } else { badge };
+        let signalled = match self.signal_object(cap.object, bits) {
+            Ok(signalled) => signalled,
+            Err(Stop::Refused(_)) => return Err(Fault::Corrupt(own.at())),
+            Err(Stop::Fault(fault)) => return Err(fault),
+        };
+        state.pending = true;
+        h.set_irq_state(&mut self.mem, state)?;
+        Ok(Arrived::Delivered(h, signalled))
+    }
+}

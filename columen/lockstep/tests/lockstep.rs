@@ -77,7 +77,9 @@ const MEMORY2_BITS: u8 = 14;
 const MEMORY2_BASE: u64 = ROOT_BODY + (1 << MEMORY2_BITS);
 const CORE_BASE: u64 = MEMORY2_HEADER + HEADER_BYTES;
 const CORES: usize = 3;
-const CORE_WORDS: u64 = 3 * (16 + 6 * (columen_model::RECORD_ROOM as u64) + 2 * 2 * 2);
+const VECTORS: u8 = 2;
+const CORE_WORDS: u64 =
+    3 * (16 + 6 * (columen_model::RECORD_ROOM as u64) + 2 * 2 * 2 + 2 * VECTORS as u64);
 /// The kernel's half of a top table as the hardware layer would have
 /// made it at boot: 256 words after the cores' blocks, in no untyped
 /// object, each unlike any other word in the world.
@@ -88,7 +90,9 @@ const KERNEL_HALF_WORDS: u64 = 256;
 const GROUP_HEADERS: u64 =
     (KERNEL_HALF_BASE + KERNEL_HALF_WORDS * 8).div_ceil(HEADER_BYTES) * HEADER_BYTES;
 const GROUPS: usize = 2;
-const _: () = assert!(GROUP_HEADERS + GROUPS as u64 * 2 * HEADER_BYTES <= MEMORY2_BASE);
+/// The IrqControl object's header, in a world that has one.
+const IRQ_HEADER: u64 = GROUP_HEADERS + GROUPS as u64 * 2 * HEADER_BYTES;
+const _: () = assert!(IRQ_HEADER + HEADER_BYTES <= MEMORY2_BASE);
 const WORDS: usize = ((MEMORY2_BASE + (1 << MEMORY2_BITS) - BASE) / 8) as usize;
 
 /// Entry `i` of the kernel's half.
@@ -177,6 +181,21 @@ enum Op {
     SendNow(SlotRef, Vec<(SlotRef, Give)>, u32),
     /// A signal through the notification capability in the slot.
     Signal(SlotRef),
+    /// An interrupt handler by the control capability, from the
+    /// memory, for the entries (first, how many) of the table of the
+    /// device's group, on the core, into the last slot.
+    IssueHandler {
+        control: SlotRef,
+        untyped: SlotRef,
+        device: SlotRef,
+        span: (u8, u8),
+        core: u8,
+        dst: SlotRef,
+    },
+    /// The handler signals the notification.
+    SetNotification(SlotRef, SlotRef),
+    /// The driver has seen to the handler's device.
+    Ack(SlotRef),
     /// A wait by this thread at the notification its capability
     /// names, or only a look.
     Wait(ObjId, A, bool),
@@ -657,6 +676,26 @@ impl World {
         cores: bool,
         more: bool,
     ) -> World {
+        World::boot_whole(untyped_bits, full, sched, devices, cores, more, false)
+    }
+
+    /// A world with the control objects, three cores and the
+    /// IrqControl object: interrupt handlers can be made in it.
+    fn boot_handlers() -> World {
+        World::boot_whole(BIG_BITS, true, false, 0, true, false, true)
+    }
+
+    /// With `irq` the world has the IrqControl object, which takes
+    /// the slot a second range of memory or of device memory would.
+    fn boot_whole(
+        untyped_bits: u8,
+        full: bool,
+        sched: bool,
+        devices: usize,
+        cores: bool,
+        more: bool,
+        irq: bool,
+    ) -> World {
         let device = devices != 0;
         let model = if sched {
             S::boot_with_sched_sized(untyped_bits, CNODE_BITS).unwrap()
@@ -679,6 +718,15 @@ impl World {
         };
         let model = if full {
             model.with_group_count(GROUPS as u16)
+        } else {
+            model
+        };
+        let model = if irq {
+            model
+                .with_irq_control()
+                .unwrap()
+                .with_vectors(VECTORS)
+                .with_handler_cores(CORES as u8)
         } else {
             model
         };
@@ -707,6 +755,7 @@ impl World {
         }];
         let boot = Boot {
             kernel_half: Some(template),
+            irq_control: irq.then(|| Phys::new(IRQ_HEADER).unwrap()),
             groups: full.then(|| Groups {
                 base: Phys::new(GROUP_HEADERS).unwrap(),
                 count: GROUPS as u16,
@@ -731,9 +780,11 @@ impl World {
                 base: Phys::new(CORE_BASE).unwrap(),
                 cores: CORES as u8,
                 record_full: columen_model::RECORD_FULL as u8,
+                vectors: VECTORS,
             }),
         };
         assert!(boot.cores.is_none_or(|c| c.words() == CORE_WORDS));
+        let irq_index = boot.irq_control_index();
         let device_indexes = [boot.device_index_of(0), boot.device_index_of(1)];
         let (grant_index, iommu_index) = (boot.exec_grant_index(), boot.iommu_control_index());
         let sched_index = boot.sched_control_index();
@@ -827,6 +878,9 @@ impl World {
             if sched {
                 controls.push((S::sched_control_slot(), sched_index));
             }
+            if irq {
+                controls.push((w.model.irq_control_slot().unwrap(), irq_index));
+            }
             for (slot, index) in controls {
                 assert_eq!(u32::from(slot.index) + 1, index);
                 let at = w.slot_at(slot);
@@ -859,6 +913,10 @@ impl World {
         } else if cnode.kind(self.kernel.mem()).unwrap() == ObjectType::Thread {
             self.kernel
                 .thread_slot(cnode, u32::from(r.index) + 1)
+                .unwrap()
+        } else if cnode.kind(self.kernel.mem()).unwrap() == ObjectType::IrqHandler {
+            self.kernel
+                .handler_slot(cnode, u32::from(r.index) + 1)
                 .unwrap()
         } else {
             SlotAt::in_cnode(self.kernel.mem(), cnode, u32::from(r.index) + 1)
@@ -1701,6 +1759,11 @@ impl World {
                     matches!(how, columen_core::Signalled::Woke(_))
                 }),
             ),
+            // A handler is bound to a core's vector: only a world
+            // with cores has any.
+            Op::IssueHandler { .. } | Op::SetNotification(..) | Op::Ack(..) => {
+                unreachable!("{op:?} in a world without cores")
+            }
             // The answer is whether the thread waits now.
             Op::Wait(t, at, block) => (
                 if *block {
@@ -1925,7 +1988,11 @@ impl World {
             assert_eq!(h.kind(mem).unwrap(), kind_of(kind), "{ctx}");
             if matches!(
                 kind,
-                Kind::ExecGrant | Kind::IommuControl | Kind::SchedControl | Kind::Device
+                Kind::ExecGrant
+                    | Kind::IommuControl
+                    | Kind::SchedControl
+                    | Kind::Device
+                    | Kind::IrqControl
             ) {
                 // A control object is its header and nothing else; the
                 // model gives it a size only to have one.
@@ -2111,10 +2178,29 @@ impl World {
                         self.seen.set_aside += 1;
                     }
                 }
-                Kind::Frame | Kind::ExecGrant | Kind::IommuControl | Kind::SchedControl => {}
-                // The kernel has no interrupt handlers yet, and no world
-                // here makes one.
-                Kind::IrqControl | Kind::IrqHandler => unreachable!("{ctx}"),
+                Kind::Frame
+                | Kind::ExecGrant
+                | Kind::IommuControl
+                | Kind::SchedControl
+                | Kind::IrqControl => {}
+                Kind::IrqHandler => {
+                    assert_eq!(h.slots(mem).unwrap(), 3, "{ctx}");
+                    self.compare_slots(ObjId(id), h, kind, &ctx);
+                    let bound = self.model.irq_of(ObjId(id));
+                    assert_eq!(
+                        h.irq(mem)
+                            .unwrap()
+                            .map(|i| (i.group, i.index, i.count, i.core, i.vector)),
+                        bound.map(|i| (i.group, i.index, i.count, i.core, i.vector)),
+                        "bound to: {ctx}"
+                    );
+                    let state = h.irq_state(mem).unwrap();
+                    assert_eq!(
+                        Some((state.pending, state.arrivals, state.stormed)),
+                        self.model.irq_state(ObjId(id)),
+                        "arrivals: {ctx}"
+                    );
+                }
                 Kind::Device => {
                     assert_eq!(
                         h.attached(mem, KEYS).unwrap(),
@@ -2647,7 +2733,7 @@ impl World {
     fn compare_slots(&self, id: ObjId, h: Header, kind: Kind, ctx: &str) {
         let mem = self.kernel.mem();
         let own = match kind {
-            Kind::Thread => 2,
+            Kind::Thread | Kind::IrqHandler => 2,
             Kind::Endpoint => 0,
             _ => CN as u16,
         };
@@ -2694,7 +2780,8 @@ impl World {
             // the kernel's own slot of either say nothing.
             assert_eq!(
                 at.holder(mem, KEYS).unwrap(),
-                (kind == Kind::Thread && index != S::PARK_INDEX).then_some(h),
+                (matches!(kind, Kind::Thread | Kind::IrqHandler) && index != S::PARK_INDEX)
+                    .then_some(h),
                 "holder: {ctx}"
             );
             assert_eq!(
@@ -2852,7 +2939,7 @@ impl World {
 
 type J = Joined<OBJS, CN, CORES>;
 type CP = columen_core::Progress;
-type KernelSide = Box<dyn FnOnce(&mut K) -> Result<CP, Stop>>;
+type KernelSide = Box<dyn FnOnce(&mut K, &mut Hw) -> Result<CP, Stop>>;
 
 /// A translation a processor or the IOMMU holds: what it read from a
 /// page table, and where.
@@ -2895,6 +2982,9 @@ enum DeviceCommand {
     Entry(u16),
     /// Forget everything held under the group's number.
     Number(u16),
+    /// Forget what was read of these entries (first, how many) of
+    /// the group's interrupt table.
+    Interrupts(u16, u8, u8),
     /// Report completion with this number.
     Wait(u64),
 }
@@ -2937,6 +3027,17 @@ struct Hw {
     forgets_that_dropped: u64,
     space_forgets: u64,
     device_forgets: u64,
+    /// The interrupt tables, as the kernel had them written: the
+    /// core and the vector that an entry (by group and index) leads
+    /// to. And what the IOMMU has read of them and remembers.
+    irq_table: HashMap<(u16, u8), (u8, u8)>,
+    irq_read: HashMap<(u16, u8), (u8, u8)>,
+    /// The interrupts on their way to each core, a bit a vector.
+    flying: [u8; CORES],
+    irq_sets: u64,
+    /// A fault planted in the harness: entries are switched off and
+    /// the IOMMU is not told to forget them.
+    plant_interrupts_kept: bool,
     /// The real hardware layer, told everything the kernel says here.
     under: Option<Under>,
 }
@@ -3150,6 +3251,26 @@ fn load(tlb: &mut [Option<Held>; 2], h: Held) {
 }
 
 impl Hw {
+    fn irq_set(&mut self, irq: &columen_core::Irq, on: bool) {
+        self.irq_sets += 1;
+        assert!(usize::from(irq.core) < CORES && irq.vector < VECTORS);
+        for index in irq.index..irq.index + irq.count {
+            if on {
+                self.irq_table
+                    .insert((irq.group, index), (irq.core, irq.vector));
+            } else {
+                self.irq_table.remove(&(irq.group, index));
+            }
+        }
+    }
+
+    fn irq_forget(&mut self, irq: &columen_core::Irq) {
+        if !self.plant_interrupts_kept {
+            self.pending
+                .push(DeviceCommand::Interrupts(irq.group, irq.index, irq.count));
+        }
+    }
+
     /// The groups whose entry the IOMMU has read as leading to this
     /// domain: the numbers a device's access to it is held under.
     fn read_for(&self, domain: u64) -> u8 {
@@ -3395,6 +3516,14 @@ impl Hardware for Hw {
     fn registers_ok(_: &[u64]) -> bool {
         true
     }
+
+    fn irq_set(&mut self, irq: &columen_core::Irq, on: bool) {
+        self.irq_set(irq, on);
+    }
+
+    fn irq_forget(&mut self, irq: &columen_core::Irq) {
+        self.irq_forget(irq);
+    }
 }
 
 /// What the run with cores saw.
@@ -3451,6 +3580,22 @@ struct CoreSeen {
     looked_again: u64,
     halted: u64,
     woken: u64,
+    /// Interrupts: read from a table and sent, refused by the table,
+    /// sent by what the IOMMU remembered of an entry that no longer
+    /// said so; and what became of those that arrived.
+    fired: u64,
+    fire_refused: u64,
+    fired_stale: u64,
+    arrived_nobodys: u64,
+    arrived_unbound: u64,
+    arrived_counted: u64,
+    arrived_stormed: u64,
+    arrived_delivered: u64,
+    arrived_woke: u64,
+    arrived_idle: u64,
+    handlers_made: u64,
+    handlers_unbound: u64,
+    acks_after_storm: u64,
 }
 
 struct Cored {
@@ -3543,7 +3688,9 @@ impl World {
                         size_bits: model_bits,
                         dst,
                     },
-                    Box::new(move |k: &mut K| done(k.retype(u, kind_of(kind), kernel_bits, &[d]))),
+                    Box::new(move |k: &mut K, _: &mut Hw| {
+                        done(k.retype(u, kind_of(kind), kernel_bits, &[d]))
+                    }),
                     Note::Made(dst),
                 )
             }
@@ -3551,7 +3698,7 @@ impl World {
                 let (s, d) = (self.name(src), self.name(dst));
                 (
                     KernelCall::Copy { src, dst, mask },
-                    Box::new(move |k: &mut K| done(k.copy(s, d, rights(mask)))),
+                    Box::new(move |k: &mut K, _: &mut Hw| done(k.copy(s, d, rights(mask)))),
                     Note::Nothing,
                 )
             }
@@ -3559,7 +3706,7 @@ impl World {
                 let (s, d) = (self.name(src), self.name(dst));
                 (
                     KernelCall::CopyOwner { src, dst, mask },
-                    Box::new(move |k: &mut K| done(k.copy_owner(s, d, rights(mask)))),
+                    Box::new(move |k: &mut K, _: &mut Hw| done(k.copy_owner(s, d, rights(mask)))),
                     Note::Nothing,
                 )
             }
@@ -3567,7 +3714,7 @@ impl World {
                 let (s, d) = (self.name(src), self.name(dst));
                 (
                     KernelCall::Move { src, dst },
-                    Box::new(move |k: &mut K| done(k.move_cap(s, d))),
+                    Box::new(move |k: &mut K, _: &mut Hw| done(k.move_cap(s, d))),
                     Note::Nothing,
                 )
             }
@@ -3575,7 +3722,7 @@ impl World {
                 let s = self.name(slot);
                 (
                     KernelCall::Delete { slot, budget },
-                    Box::new(move |k: &mut K| k.delete(s, budget)),
+                    Box::new(move |k: &mut K, _: &mut Hw| k.delete(s, budget)),
                     Note::Nothing,
                 )
             }
@@ -3584,7 +3731,7 @@ impl World {
                 (
                     KernelCall::Revoke { slot, budget },
                     // A revoke belongs to the thread that makes it.
-                    Box::new(move |k: &mut K| match k.current()? {
+                    Box::new(move |k: &mut K, _: &mut Hw| match k.current()? {
                         Some(thread) => k.revoke_as(thread, s, budget),
                         None => k.revoke(s, budget),
                     }),
@@ -3595,7 +3742,7 @@ impl World {
                 let (t, sp) = (self.name(thread), self.name(space));
                 (
                     KernelCall::SetSpace { thread, space },
-                    Box::new(move |k: &mut K| done(k.set_space(t, sp))),
+                    Box::new(move |k: &mut K, _: &mut Hw| done(k.set_space(t, sp))),
                     Note::Nothing,
                 )
             }
@@ -3607,7 +3754,7 @@ impl World {
                         cnode,
                         budget,
                     },
-                    Box::new(move |k: &mut K| k.set_root(t, c, budget)),
+                    Box::new(move |k: &mut K, _: &mut Hw| k.set_root(t, c, budget)),
                     Note::Nothing,
                 )
             }
@@ -3615,7 +3762,7 @@ impl World {
                 let (t, sc) = (self.name(thread), self.name(sched));
                 (
                     KernelCall::BindSched { thread, sched },
-                    Box::new(move |k: &mut K| done(k.bind_sched(t, sc))),
+                    Box::new(move |k: &mut K, _: &mut Hw| done(k.bind_sched(t, sc))),
                     Note::Nothing,
                 )
             }
@@ -3623,7 +3770,7 @@ impl World {
                 let sc = self.name(sched);
                 (
                     KernelCall::Unbind { sched },
-                    Box::new(move |k: &mut K| done(k.unbind_sched(sc))),
+                    Box::new(move |k: &mut K, _: &mut Hw| done(k.unbind_sched(sc))),
                     Note::Nothing,
                 )
             }
@@ -3637,7 +3784,7 @@ impl World {
                             time,
                             core,
                         },
-                        Box::new(move |k: &mut K| {
+                        Box::new(move |k: &mut K, _: &mut Hw| {
                             done(k.configure_sched_on(c, sc, time, u32::from(core)))
                         }),
                         Note::Nothing,
@@ -3648,7 +3795,7 @@ impl World {
                             sched,
                             time,
                         },
-                        Box::new(move |k: &mut K| done(k.configure_sched(c, sc, time))),
+                        Box::new(move |k: &mut K, _: &mut Hw| done(k.configure_sched(c, sc, time))),
                         Note::Nothing,
                     ),
                 }
@@ -3657,7 +3804,7 @@ impl World {
                 let t = self.name(thread);
                 (
                     KernelCall::ResumeThread { thread },
-                    Box::new(move |k: &mut K| done(k.resume(t))),
+                    Box::new(move |k: &mut K, _: &mut Hw| done(k.resume(t))),
                     Note::Nothing,
                 )
             }
@@ -3665,7 +3812,7 @@ impl World {
                 let t = self.name(thread);
                 (
                     KernelCall::Suspend { thread },
-                    Box::new(move |k: &mut K| done(k.suspend(t))),
+                    Box::new(move |k: &mut K, _: &mut Hw| done(k.suspend(t))),
                     Note::Nothing,
                 )
             }
@@ -3691,7 +3838,7 @@ impl World {
                         into,
                         budget,
                     },
-                    Box::new(move |k: &mut K| {
+                    Box::new(move |k: &mut K, _: &mut Hw| {
                         let caller = k.current()?.ok_or(columen_abi::Error::NotConfigured)?;
                         k.call(
                             caller,
@@ -3719,7 +3866,7 @@ impl World {
                         more: [slots.get(1).copied(), slots.get(2).copied()],
                         budget,
                     },
-                    Box::new(move |k: &mut K| {
+                    Box::new(move |k: &mut K, _: &mut Hw| {
                         let receiver = k.current()?.ok_or(columen_abi::Error::NotConfigured)?;
                         k.recv(
                             receiver,
@@ -3745,7 +3892,7 @@ impl World {
                     .collect();
                 (
                     KernelCall::Reply { reply, item },
-                    Box::new(move |k: &mut K| k.reply(r, &given).map(|_| CP::Done)),
+                    Box::new(move |k: &mut K, _: &mut Hw| k.reply(r, &given).map(|_| CP::Done)),
                     Note::Nothing,
                 )
             }
@@ -3756,7 +3903,7 @@ impl World {
                 let v = self.name(via);
                 (
                     KernelCall::SendNow { via, budget },
-                    Box::new(move |k: &mut K| k.send_now(v, &[], budget)),
+                    Box::new(move |k: &mut K, _: &mut Hw| k.send_now(v, &[], budget)),
                     Note::Nothing,
                 )
             }
@@ -3764,7 +3911,7 @@ impl World {
                 let v = self.name(via);
                 (
                     KernelCall::Signal { via },
-                    Box::new(move |k: &mut K| k.signal(v).map(|_| CP::Done)),
+                    Box::new(move |k: &mut K, _: &mut Hw| k.signal(v).map(|_| CP::Done)),
                     Note::Nothing,
                 )
             }
@@ -3774,7 +3921,7 @@ impl World {
                 }
                 (
                     KernelCall::Wait { at },
-                    Box::new(move |k: &mut K| {
+                    Box::new(move |k: &mut K, _: &mut Hw| {
                         let waiter = k.current()?.ok_or(columen_abi::Error::NotConfigured)?;
                         k.wait_on(waiter, addr(at), true).map(|_| CP::Done)
                     }),
@@ -3795,7 +3942,7 @@ impl World {
                 let (t, s) = (self.name(table), self.name(space));
                 (
                     call,
-                    Box::new(move |k: &mut K| done(k.map_table(t, s, vaddr, level))),
+                    Box::new(move |k: &mut K, _: &mut Hw| done(k.map_table(t, s, vaddr, level))),
                     Note::Table(table, index, level),
                 )
             }
@@ -3803,7 +3950,7 @@ impl World {
                 let t = self.name(table);
                 (
                     KernelCall::UnmapTable { table },
-                    Box::new(move |k: &mut K| done(k.unmap_table(t))),
+                    Box::new(move |k: &mut K, _: &mut Hw| done(k.unmap_table(t))),
                     Note::Nothing,
                 )
             }
@@ -3827,7 +3974,9 @@ impl World {
                         access,
                         grant,
                     },
-                    Box::new(move |k: &mut K| done(k.map(f, s, vaddr, kernel_access, g))),
+                    Box::new(move |k: &mut K, _: &mut Hw| {
+                        done(k.map(f, s, vaddr, kernel_access, g))
+                    }),
                     Note::Mapped(frame),
                 )
             }
@@ -3835,7 +3984,51 @@ impl World {
                 let (f, g, d) = (self.name(frame), self.name(grant), self.name(dst));
                 (
                     KernelCall::Endorse { frame, grant, dst },
-                    Box::new(move |k: &mut K| done(k.endorse(f, g, d))),
+                    Box::new(move |k: &mut K, _: &mut Hw| done(k.endorse(f, g, d))),
+                    Note::Nothing,
+                )
+            }
+            Op::IssueHandler {
+                control,
+                untyped,
+                device,
+                span,
+                core,
+                dst,
+            } => {
+                let (c, u) = (self.name(control), self.name(untyped));
+                let (v, d) = (self.name(device), self.name(dst));
+                (
+                    KernelCall::IssueHandler {
+                        control,
+                        untyped,
+                        device,
+                        span,
+                        core,
+                        dst,
+                    },
+                    Box::new(move |k: &mut K, _: &mut Hw| {
+                        done(k.issue_handler(c, u, v, span, core, d))
+                    }),
+                    Note::Made(dst),
+                )
+            }
+            Op::SetNotification(handler, notification) => {
+                let (h, n) = (self.name(handler), self.name(notification));
+                (
+                    KernelCall::SetNotification {
+                        handler,
+                        notification,
+                    },
+                    Box::new(move |k: &mut K, hw: &mut Hw| done(k.set_notification(hw, h, n))),
+                    Note::Nothing,
+                )
+            }
+            Op::Ack(handler) => {
+                let h = self.name(handler);
+                (
+                    KernelCall::Ack { handler },
+                    Box::new(move |k: &mut K, hw: &mut Hw| k.ack(hw, h).map(|_| CP::Done)),
                     Note::Nothing,
                 )
             }
@@ -3847,7 +4040,7 @@ impl World {
                         group,
                         dst,
                     },
-                    Box::new(move |k: &mut K| done(k.issue_device(c, group, d))),
+                    Box::new(move |k: &mut K, _: &mut Hw| done(k.issue_device(c, group, d))),
                     Note::Domain(dst),
                 )
             }
@@ -3856,7 +4049,7 @@ impl World {
                 let stands = self.paths();
                 (
                     KernelCall::Attach { domain, device },
-                    Box::new(move |k: &mut K| done(k.attach(d, v, stands))),
+                    Box::new(move |k: &mut K, _: &mut Hw| done(k.attach(d, v, stands))),
                     Note::Nothing,
                 )
             }
@@ -3864,7 +4057,7 @@ impl World {
                 let (d, v) = (self.name(domain), self.name(device));
                 (
                     KernelCall::Detach { domain, device },
-                    Box::new(move |k: &mut K| done(k.detach_from(d, v))),
+                    Box::new(move |k: &mut K, _: &mut Hw| done(k.detach_from(d, v))),
                     Note::Nothing,
                 )
             }
@@ -3876,7 +4069,7 @@ impl World {
                         control,
                         dst,
                     },
-                    Box::new(move |k: &mut K| done(k.make_dma_domain(u, c, d))),
+                    Box::new(move |k: &mut K, _: &mut Hw| done(k.make_dma_domain(u, c, d))),
                     Note::Domain(dst),
                 )
             }
@@ -3884,7 +4077,7 @@ impl World {
                 let (g, s, d) = (self.name(grant), self.name(space), self.name(dst));
                 (
                     KernelCall::Bind { grant, space, dst },
-                    Box::new(move |k: &mut K| done(k.bind_grant(g, s, d))),
+                    Box::new(move |k: &mut K, _: &mut Hw| done(k.bind_grant(g, s, d))),
                     Note::Nothing,
                 )
             }
@@ -3892,7 +4085,7 @@ impl World {
                 let f = self.name(frame);
                 (
                     KernelCall::Unmap { frame },
-                    Box::new(move |k: &mut K| done(k.unmap(f))),
+                    Box::new(move |k: &mut K, _: &mut Hw| done(k.unmap(f))),
                     Note::Nothing,
                 )
             }
@@ -3904,7 +4097,7 @@ impl World {
                         frame,
                         dispatch,
                     },
-                    Box::new(move |k: &mut K| {
+                    Box::new(move |k: &mut K, _: &mut Hw| {
                         done(k.set_trap_page(s, f, dispatch.then_some(TRAP_ENTRY)))
                     }),
                     Note::Trap(space, frame),
@@ -3914,7 +4107,7 @@ impl World {
                 let f = self.name(frame);
                 (
                     KernelCall::Seal { frame },
-                    Box::new(move |k: &mut K| done(k.seal(f))),
+                    Box::new(move |k: &mut K, _: &mut Hw| done(k.seal(f))),
                     Note::Nothing,
                 )
             }
@@ -3952,7 +4145,9 @@ impl World {
             Ok(outcome) => outcome,
             Err(e) => panic!("the joined model: {e:?} on {op:?}"),
         };
-        let k = self.kernel.run(core as u32, &mut cored.hw, kernel_side);
+        let k = self
+            .kernel
+            .run_with(core as u32, &mut cored.hw, kernel_side);
         let k_answer: Result<JoinOutcome, &'static str> = match k {
             Ok(Ran::Done) => Ok(JoinOutcome::Done),
             Ok(Ran::Preempted) => Ok(JoinOutcome::Preempted),
@@ -3996,6 +4191,7 @@ impl World {
                     Op::MapTable(..) => "MapTable",
                     Op::Retype { .. } | Op::MakeDomain(..) => "Retype",
                     Op::IssueDevice(..) => "IssueDevice",
+                    Op::IssueHandler { .. } => "IssueHandler",
                     other => panic!("Busy from {other:?}"),
                 };
                 *cored.seen.busy.entry(kind).or_default() += 1;
@@ -4174,10 +4370,14 @@ impl World {
             let mut model_names: HashMap<columen_core::Named, usize> = HashMap::new();
             for id in 0..OBJS as u16 {
                 let (space, table, live, dead) = j.record_names(core, ObjId(id));
-                if !(space || table || live + dead > 0) {
+                let handler = j.record_unbinds(core, ObjId(id));
+                if !(space || table || handler || live + dead > 0) {
                     continue;
                 }
                 let of = self.object_of(ObjId(id)).0.at().raw();
+                if handler {
+                    model_names.insert(columen_core::Named::Handler(of), 1);
+                }
                 if space {
                     model_names.insert(columen_core::Named::Space(of), 1);
                 }
@@ -4264,6 +4464,23 @@ impl World {
                 "idle: {ctx}"
             );
             assert_eq!(hw.told[core], j.is_told(core), "told: {ctx}");
+            // The handler each of the core's vectors is for, and the
+            // interrupts on their way to it.
+            for vector in 0..VECTORS {
+                assert_eq!(
+                    self.kernel
+                        .vector_names(core as u32, vector)
+                        .unwrap()
+                        .map(|(at, _)| at),
+                    raw(j.vector_names(core, vector)),
+                    "vector {vector}: {ctx}"
+                );
+                assert_eq!(
+                    hw.flying[core] >> vector & 1 == 1,
+                    j.is_flying(core, vector),
+                    "on its way to vector {vector}: {ctx}"
+                );
+            }
             let kernel_threads: HashSet<u64> = (0..r.threads)
                 .map(|i| self.kernel.record_thread(core as u32, i).unwrap())
                 .collect();
@@ -4293,6 +4510,33 @@ impl World {
         let ctx = format!("the IOMMU after {after}");
         for (t, h) in j.device_tlb().into_iter().zip(hw.iotlb) {
             same(t, h, &ctx);
+        }
+        // The interrupt tables say what the handlers are bound to,
+        // for those that deliver; and what the IOMMU remembers of an
+        // entry that says otherwise now, it has been told to forget.
+        for group in 0..GROUPS as u16 {
+            for index in 0..columen_core::IRQ_ENTRIES {
+                let wanted = j
+                    .caps()
+                    .handler_for(group, index)
+                    .and_then(|h| j.caps().irq_of(h))
+                    .map(|i| (i.core, i.vector));
+                assert_eq!(
+                    hw.irq_table.get(&(group, index)).copied(),
+                    wanted,
+                    "entry {index} of group {group}: {ctx}"
+                );
+            }
+        }
+        for ((group, index), to) in &hw.irq_read {
+            let told = hw.pending.iter().any(|c| {
+                matches!(c, DeviceCommand::Interrupts(g, i, n)
+                    if g == group && (*i..*i + *n).contains(index))
+            });
+            assert!(
+                hw.irq_table.get(&(*group, *index)) == Some(to) || told,
+                "entry {index} of group {group} is remembered and nothing says to forget it: {ctx}"
+            );
         }
         pointer(j.walk(None), hw.iowalk, &ctx);
         assert!(
@@ -4579,6 +4823,103 @@ impl World {
     }
 
     /// A core answers the records that wait for it. Whether any did.
+    /// A device of the group raises the interrupt it names by the
+    /// index: the IOMMU reads the entry and sends it, or refuses.
+    /// Whether it was sent.
+    fn fire(&mut self, group: u16, index: u8) -> bool {
+        let cored = self.cored.as_deref_mut().unwrap();
+        let target = cored.hw.irq_table.get(&(group, index)).copied();
+        // The model's IOMMU remembers only so many entries.
+        if !cored.joined.irq_room(group, index) {
+            return false;
+        }
+        match cored.joined.step(JoinStep::Fire { group, index }) {
+            Ok(JoinOutcome::Stepped) => {}
+            Err(JoinError::NotEnabled) => {
+                assert_eq!(
+                    target, None,
+                    "the table lets {index} of group {group} through"
+                );
+                cored.seen.fire_refused += 1;
+                return false;
+            }
+            other => panic!("{other:?} from an interrupt"),
+        }
+        let (core, vector) =
+            target.unwrap_or_else(|| panic!("the table refuses {index} of group {group}"));
+        cored.hw.irq_read.insert((group, index), (core, vector));
+        cored.hw.flying[usize::from(core)] |= 1 << vector;
+        cored.seen.fired += 1;
+        cored.say(format!(
+            "interrupt {index} of group {group} to core {core} at {vector}"
+        ));
+        self.after_step(&format!("interrupt {index} of group {group}"));
+        true
+    }
+
+    /// The same by what the IOMMU remembers of the entry, whatever
+    /// the table says now.
+    fn cached_fire(&mut self, group: u16, index: u8) -> bool {
+        let cored = self.cored.as_deref_mut().unwrap();
+        let Some((core, vector)) = cored.hw.irq_read.get(&(group, index)).copied() else {
+            return false;
+        };
+        assert_eq!(
+            cored.joined.irq_remembered(group, index),
+            Some((core, vector)),
+            "the IOMMU remembers entry {index} of group {group} and the model's does not"
+        );
+        match cored.joined.step(JoinStep::CachedFire { group, index }) {
+            Ok(JoinOutcome::Stepped) => {}
+            other => panic!("{other:?} from a remembered interrupt"),
+        }
+        let stale = cored.hw.irq_table.get(&(group, index)) != Some(&(core, vector));
+        cored.seen.fired_stale += u64::from(stale);
+        cored.hw.flying[usize::from(core)] |= 1 << vector;
+        cored.say(format!(
+            "remembered interrupt {index} of group {group} to core {core} at {vector}"
+        ));
+        self.after_step(&format!("remembered interrupt {index} of group {group}"));
+        true
+    }
+
+    /// An interrupt on its way to the core's vector arrives. Whether
+    /// one did.
+    fn arrive(&mut self, core: usize, vector: u8) -> bool {
+        self.serve_before(core);
+        let cored = self.cored.as_deref_mut().unwrap();
+        let idle = cored.joined.is_idle(core);
+        match cored.joined.step(JoinStep::Arrive { core, vector }) {
+            Ok(JoinOutcome::Stepped) => {}
+            Err(JoinError::NotEnabled) => return false,
+            other => panic!("{other:?} from an arrival"),
+        }
+        if idle {
+            cored.seen.woken += u64::from(cored.hw.told[core]);
+            cored.hw.told[core] = false;
+            cored.seen.arrived_idle += 1;
+        }
+        cored.hw.flying[core] &= !(1 << vector);
+        let arrived = self
+            .kernel
+            .arrive(core as u32, vector, &mut cored.hw)
+            .unwrap();
+        let seen = &mut cored.seen;
+        match arrived {
+            columen_core::Arrived::Nobodys => seen.arrived_nobodys += 1,
+            columen_core::Arrived::Unbound => seen.arrived_unbound += 1,
+            columen_core::Arrived::Counted(_) => seen.arrived_counted += 1,
+            columen_core::Arrived::Stormed(_) => seen.arrived_stormed += 1,
+            columen_core::Arrived::Delivered(_, how) => {
+                seen.arrived_delivered += 1;
+                seen.arrived_woke += u64::from(matches!(how, columen_core::Signalled::Woke(_)));
+            }
+        }
+        cored.say(format!("core {core} takes vector {vector}: {arrived:?}"));
+        self.after_step(&format!("core {core} took vector {vector}"));
+        true
+    }
+
     fn serve(&mut self, core: usize) -> bool {
         let cored = self.cored.as_deref_mut().unwrap();
         let idle = cored.joined.is_idle(core);
@@ -4639,6 +4980,10 @@ impl World {
                     let number = 1u8 << group;
                     drop_numbered(&mut hw.iotlb, number, |_| true);
                     hw.forget_pointer(number);
+                }
+                DeviceCommand::Interrupts(group, index, count) => {
+                    hw.irq_read
+                        .retain(|(g, i), _| !(*g == group && (index..index + count).contains(i)));
                 }
                 DeviceCommand::Wait(serial) => reported = Some(serial),
             }
@@ -5162,6 +5507,9 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
             | Op::Reply(..)
             | Op::SendNow(..)
             | Op::Signal(..)
+            | Op::IssueHandler { .. }
+            | Op::SetNotification(..)
+            | Op::Ack(..)
             | Op::Wait(..)
     );
     if by_slot_only || !rng.chance(40) {
@@ -5225,6 +5573,9 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
         | Op::Reply(..)
         | Op::SendNow(..)
         | Op::Signal(..)
+        | Op::IssueHandler { .. }
+        | Op::SetNotification(..)
+        | Op::Ack(..)
         | Op::Wait(..) => unreachable!(),
     };
     Op::At(root, at)
@@ -7786,8 +8137,14 @@ fn wait_world_in(mut w: Box<World>) -> (Box<World>, ObjId, ObjId, ObjId) {
     };
     let u = S::BOOT_UNTYPED_SLOT;
     let at = |cnode, index| SlotRef { cnode, index };
-    make(&mut w, u, Kind::CNode, 0, vec![root(2)]);
-    let a = object(&w, root(2));
+    // The first free slot of the root CNode: the third, unless the
+    // world has an IrqControl object there.
+    let home = (2..CN as u16)
+        .map(root)
+        .find(|r| w.model.slot_view(*r).unwrap().cap.is_none())
+        .unwrap();
+    make(&mut w, u, Kind::CNode, 0, vec![home]);
+    let a = object(&w, home);
     make(&mut w, u, Kind::CNode, 0, vec![at(a, 5), at(a, 6)]);
     let (b, c) = (object(&w, at(a, 5)), object(&w, at(a, 6)));
     make(
@@ -7806,13 +8163,19 @@ fn wait_world_in(mut w: Box<World>) -> (Box<World>, ObjId, ObjId, ObjId) {
     );
     make(&mut w, u, Kind::AddressSpace, 0, vec![at(a, 4)]);
     make(&mut w, u, Kind::Frame, 0, vec![at(c, 0)]);
-    make(
-        &mut w,
-        S::device_untyped_slot(),
-        Kind::Frame,
-        0,
-        vec![at(c, 1)],
-    );
+    // A frame of device memory, where the world has any.
+    let has_device = w
+        .model
+        .slot_view(S::device_untyped_slot())
+        .ok()
+        .and_then(|v| v.cap)
+        .is_some_and(|c| w.model.is_device(c.obj));
+    let region = if has_device {
+        S::device_untyped_slot()
+    } else {
+        u
+    };
+    make(&mut w, region, Kind::Frame, 0, vec![at(c, 1)]);
     make(&mut w, u, Kind::Untyped, 11, vec![at(c, 2)]);
     make(&mut w, u, Kind::Endpoint, 0, vec![at(b, 0)]);
     make(
@@ -9895,7 +10258,12 @@ fn a_table_under_the_iommus_pointer_waits_for_the_iommu() {
 /// `wait_world` and a fourth with the tables: the top one in slot 0,
 /// the last in slot 3.
 fn run_world() -> (Box<World>, ObjId, ObjId, ObjId, ObjId) {
-    let booted = Box::new(World::boot_inner(BIG_BITS, true, true, true, true));
+    run_world_in(Box::new(World::boot_inner(
+        BIG_BITS, true, true, true, true,
+    )))
+}
+
+fn run_world_in(booted: Box<World>) -> (Box<World>, ObjId, ObjId, ObjId, ObjId) {
     let (mut w, a, b, c) = wait_world_in(booted);
     let at = |cnode, index| SlotRef { cnode, index };
     let make = |w: &mut World, kind, dsts: Vec<SlotRef>| {
@@ -11525,4 +11893,605 @@ fn devices_are_issued_attached_and_taken_away_alike_in_both() {
     assert_eq!(w.apply(&Op::Delete(device, 10)), Ok(true));
     assert_eq!(w.apply(&Op::IssueDevice(control, 1, other)), Ok(true));
     assert!(w.seen.devices_again > 0);
+}
+
+/// A world with cores in which the interrupts of the first group's
+/// device reach a notification: two CNodes in the root CNode's free
+/// slots; in the first the group's Device capability, a DMA domain
+/// the device is attached to, a notification, and a handler for the
+/// first entry of the group's table on core 1 that signals it.
+fn irq_world() -> (Box<World>, ObjId, ObjId) {
+    let mut w = Box::new(World::boot_handlers());
+    let make = |w: &mut World, kind, dsts: Vec<SlotRef>| {
+        w.apply(&Op::Retype {
+            untyped: S::BOOT_UNTYPED_SLOT,
+            kind,
+            bits: 0,
+            dsts,
+        })
+        .unwrap();
+    };
+    make(&mut w, Kind::CNode, vec![root(3), root(4)]);
+    let (first, second) = (object(&w, root(3)), object(&w, root(4)));
+    let (device, bell, handler, domain) = (
+        slot(first, 0),
+        slot(first, 1),
+        slot(first, 2),
+        slot(first, 3),
+    );
+    w.apply(&Op::IssueDevice(S::iommu_control_slot(), 0, device))
+        .unwrap();
+    make(&mut w, Kind::Notification, vec![bell]);
+    w.apply(&Op::MakeDomain(
+        S::BOOT_UNTYPED_SLOT,
+        S::iommu_control_slot(),
+        domain,
+    ))
+    .unwrap();
+    w.apply(&Op::Attach(domain, device)).unwrap();
+    let control = w.model.irq_control_slot().unwrap();
+    w.apply(&Op::IssueHandler {
+        control,
+        untyped: S::BOOT_UNTYPED_SLOT,
+        device,
+        span: (0, 1),
+        core: 1,
+        dst: handler,
+    })
+    .unwrap();
+    w.apply(&Op::SetNotification(handler, bell)).unwrap();
+    (w, first, second)
+}
+
+/// A call about interrupt handlers, or one that takes from a handler
+/// what it holds.
+fn irq_op(w: &World, rng: &mut Rng) -> Op {
+    let handler = slot_of(w, rng, Kind::IrqHandler);
+    match rng.below(22) {
+        0..=5 => Op::IssueHandler {
+            control: if rng.chance(90) {
+                slot_of(w, rng, Kind::IrqControl)
+            } else {
+                full_slot(w, rng)
+            },
+            untyped: untyped_slot(w, rng),
+            device: slot_of(w, rng, Kind::Device),
+            span: (
+                [0, 0, 1, 2, 4, 8, 3, 32, 60, 62][rng.below(10)],
+                [1, 1, 1, 2, 2, 4, 3, 32, 64][rng.below(9)],
+            ),
+            core: rng.below(CORES + 1) as u8,
+            dst: empty_slot(w, rng),
+        },
+        6..=8 => Op::SetNotification(handler, slot_of(w, rng, Kind::Notification)),
+        9..=12 => Op::Ack(handler),
+        13 => Op::Revoke(slot_of(w, rng, Kind::Device), any_budget(rng)),
+        14 => Op::Revoke(slot_of(w, rng, Kind::Notification), any_budget(rng)),
+        15 => Op::Delete(handler, any_budget(rng)),
+        16 => Op::Delete(slot_of(w, rng, Kind::Device), any_budget(rng)),
+        17 => Op::Retype {
+            untyped: untyped_slot(w, rng),
+            kind: Kind::Notification,
+            bits: 0,
+            dsts: vec![empty_slot(w, rng)],
+        },
+        18 => {
+            let kind = [Kind::Device, Kind::IrqHandler, Kind::Notification][rng.below(3)];
+            Op::Copy(slot_of(w, rng, kind), empty_slot(w, rng), any_rights(rng))
+        }
+        19 => Op::Detach(
+            slot_of(w, rng, Kind::DmaDomain),
+            slot_of(w, rng, Kind::Device),
+        ),
+        20 => Op::Attach(
+            slot_of(w, rng, Kind::DmaDomain),
+            slot_of(w, rng, Kind::Device),
+        ),
+        _ => Op::IssueDevice(
+            slot_of(w, rng, Kind::IommuControl),
+            rng.below(GROUPS) as u16,
+            empty_slot(w, rng),
+        ),
+    }
+}
+
+/// One step of a world with interrupt handlers: a call about them, a
+/// device's interrupt, one sent by what the IOMMU remembers, an
+/// arrival, or any other step of a world with cores.
+fn irq_step(w: &mut World, rng: &mut Rng) {
+    let core = rng.below(CORES);
+    match rng.below(100) {
+        0..=24 => {
+            if w.cored().joined.is_waiting(core) {
+                w.retire(core);
+                return;
+            }
+            let op = irq_op(w, rng);
+            let stormed = match op {
+                Op::Ack(h) => w
+                    .model
+                    .slot_view(h)
+                    .ok()
+                    .and_then(|v| v.cap)
+                    .and_then(|c| w.model.irq_state(c.obj))
+                    .is_some_and(|(_, _, stormed)| stormed),
+                _ => false,
+            };
+            let bound = |w: &World| {
+                (0..OBJS as u16)
+                    .filter(|id| w.model.irq_of(ObjId(*id)).is_some())
+                    .count() as u64
+            };
+            let before = bound(w);
+            let outcome = w.call_on(core, &op);
+            let after = bound(w);
+            let seen = &mut w.cored_mut().seen;
+            if matches!(outcome, Some(JoinOutcome::Done)) {
+                seen.acks_after_storm += u64::from(stormed);
+            }
+            seen.handlers_made += after.saturating_sub(before);
+            seen.handlers_unbound += before.saturating_sub(after);
+        }
+        25..=44 => {
+            let bound: Vec<(u16, u8, u8)> = (0..OBJS as u16)
+                .filter_map(|id| w.model.irq_of(ObjId(id)))
+                .map(|i| (i.group, i.index, i.count))
+                .collect();
+            let (group, index) = match rng.pick(&bound) {
+                Some((g, i, n)) if rng.chance(85) => (g, i + rng.below(usize::from(n)) as u8),
+                _ => (rng.below(GROUPS) as u16, rng.below(64) as u8),
+            };
+            w.fire(group, index);
+        }
+        45..=54 => {
+            let mut read: Vec<(u16, u8)> = w.cored().hw.irq_read.keys().copied().collect();
+            read.sort_unstable();
+            if let Some((group, index)) = rng.pick(&read) {
+                w.cached_fire(group, index);
+            }
+        }
+        55..=74 => {
+            let flying: Vec<(usize, u8)> = (0..CORES)
+                .flat_map(|c| (0..VECTORS).map(move |v| (c, v)))
+                .filter(|(c, v)| w.cored().hw.flying[*c] >> v & 1 == 1)
+                .collect();
+            match rng.pick(&flying) {
+                Some((c, v)) if rng.chance(85) => w.arrive(c, v),
+                _ => w.arrive(core, rng.below(usize::from(VECTORS)) as u8),
+            };
+        }
+        _ => core_step(w, rng),
+    }
+}
+
+/// Interrupts in the random run: handlers are made, given their
+/// notifications, acknowledged and unbound, by calls of three cores;
+/// devices raise interrupts that the IOMMU sends by its tables or by
+/// what it remembers of them; they arrive, signal, are counted, and
+/// switch a handler's entries off. The handlers, the cores' vectors,
+/// the tables and every answer are the model's at each step.
+#[test]
+fn interrupts_reach_their_handlers_alike_in_both() {
+    const PER_WORLD: u64 = 300;
+    let worlds = steps() / 8 / PER_WORLD;
+    let mut total = CoreSeen::default();
+    let mut sets = 0;
+    let only: Option<u64> = std::env::var("COLUMEN_WORLD")
+        .ok()
+        .and_then(|s| s.parse().ok());
+    for seed in (1..=worlds).filter(|s| only.is_none_or(|o| o == *s)) {
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        if std::env::var_os("COLUMEN_SHOW_CALLS").is_some() {
+            eprintln!("world {seed}");
+        }
+        let mut w = irq_world().0;
+        w.cored_mut().serve_first = seed % 2 == 0;
+        for _ in 0..PER_WORLD {
+            if w.cnodes().is_empty() {
+                break;
+            }
+            irq_step(&mut w, &mut rng);
+        }
+        w.settle();
+        let c = w.cored();
+        let s = &c.seen;
+        total.fired += s.fired;
+        total.fire_refused += s.fire_refused;
+        total.fired_stale += s.fired_stale;
+        total.arrived_nobodys += s.arrived_nobodys;
+        total.arrived_unbound += s.arrived_unbound;
+        total.arrived_counted += s.arrived_counted;
+        total.arrived_stormed += s.arrived_stormed;
+        total.arrived_delivered += s.arrived_delivered;
+        total.handlers_made += s.handlers_made;
+        total.handlers_unbound += s.handlers_unbound;
+        total.acks_after_storm += s.acks_after_storm;
+        total.waited += s.waited;
+        total.retired += s.retired;
+        for (name, n) in &s.busy {
+            *total.busy.entry(name).or_default() += n;
+        }
+        sets += c.hw.irq_sets;
+    }
+    println!("{total:?} table writes {sets}");
+    if only.is_none() {
+        assert!(total.fired > worlds && total.fire_refused > 0 && total.fired_stale > 0);
+        assert!(total.arrived_delivered > worlds && total.arrived_counted > 0);
+        assert!(total.arrived_stormed > 0 && total.acks_after_storm > 0);
+        assert!(total.arrived_nobodys > 0 && total.arrived_unbound > 0);
+        assert!(total.handlers_made > 0 && total.handlers_unbound > 0);
+        assert!(
+            total.busy.get("IssueHandler").copied().unwrap_or(0) > 0,
+            "{:?}",
+            total.busy
+        );
+        assert!(sets > 0);
+    }
+}
+
+/// A handler that loses its device's capability is bound to nothing
+/// at once, and the machine goes on by what it remembers until each
+/// party has answered: the IOMMU still sends by the entry it read,
+/// the handler's core takes that for nobody's, and neither the entry
+/// nor the vector is another handler's until the record is retired.
+#[test]
+fn an_unbound_handler_keeps_its_entry_and_its_vector_until_all_have_answered() {
+    let (mut w, first, second) = irq_world();
+    let (device, bell, handler) = (slot(first, 0), slot(first, 1), slot(first, 2));
+    let control = w.model.irq_control_slot().unwrap();
+    let bell_object = object(&w, bell);
+    assert!(w.fire(0, 0));
+    assert!(w.arrive(1, 0));
+    assert_eq!(w.model.bits_of(bell_object), 1);
+    assert_eq!(w.cored().seen.arrived_delivered, 1);
+    // Whoever issued the Device capability takes back what was made
+    // from it: the handler's copy.
+    assert_eq!(by(&mut w, 0, Op::Revoke(device, 100)), JoinOutcome::Waiting);
+    let h = object(&w, handler);
+    assert_eq!(w.model.irq_of(h), None);
+    assert!(!w.fire(0, 0));
+    assert!(w.cached_fire(0, 0));
+    assert!(w.arrive(1, 0));
+    assert_eq!(w.cored().seen.arrived_unbound, 1);
+    let again = |dst| Op::IssueHandler {
+        control,
+        untyped: S::BOOT_UNTYPED_SLOT,
+        device,
+        span: (0, 1),
+        core: 1,
+        dst,
+    };
+    assert_eq!(by(&mut w, 2, again(slot(second, 0))), JoinOutcome::Busy);
+    // Another entry of the same group, and another group's on the
+    // same vector, wait as well; another core's vector does not help
+    // the first.
+    let elsewhere = Op::IssueHandler {
+        control,
+        untyped: S::BOOT_UNTYPED_SLOT,
+        device,
+        span: (8, 1),
+        core: 2,
+        dst: slot(second, 0),
+    };
+    assert_eq!(by(&mut w, 2, elsewhere), JoinOutcome::Busy);
+    // Another group's handler takes the core's other vector, and the
+    // next would get the one the unbound handler had: not before the
+    // record is retired, though the core has answered by then and
+    // names nothing at the vector, because the IOMMU may still send
+    // the first group's interrupt there.
+    let other = slot(second, 1);
+    let issue = Op::IssueDevice(S::iommu_control_slot(), 1, other);
+    assert_eq!(by(&mut w, 2, issue), JoinOutcome::Done);
+    let others = |index, dst| Op::IssueHandler {
+        control,
+        untyped: S::BOOT_UNTYPED_SLOT,
+        device: other,
+        span: (index, 1),
+        core: 1,
+        dst,
+    };
+    assert_eq!(by(&mut w, 2, others(0, slot(second, 2))), JoinOutcome::Done);
+    assert_eq!(by(&mut w, 2, others(1, slot(second, 3))), JoinOutcome::Busy);
+    assert!(w.serve(1));
+    assert!(w.serve(2));
+    assert_eq!(by(&mut w, 2, others(1, slot(second, 3))), JoinOutcome::Busy);
+    assert_eq!(by(&mut w, 2, again(slot(second, 0))), JoinOutcome::Busy);
+    assert!(w.iommu_serve());
+    assert!(!w.cached_fire(0, 0));
+    assert_eq!(by(&mut w, 2, again(slot(second, 0))), JoinOutcome::Busy);
+    assert_eq!(by(&mut w, 2, others(1, slot(second, 3))), JoinOutcome::Busy);
+    assert_eq!(w.retire(0), Some(JoinOutcome::Done));
+    assert_eq!(by(&mut w, 2, again(slot(second, 0))), JoinOutcome::Done);
+    assert_eq!(
+        by(&mut w, 2, others(1, slot(second, 3))),
+        JoinOutcome::Refused(Error::NoVector)
+    );
+    // The handler that was unbound stays so, whatever is asked of it.
+    assert_eq!(
+        by(&mut w, 2, Op::Ack(handler)),
+        JoinOutcome::Refused(Error::NotMapped)
+    );
+    assert_eq!(
+        by(&mut w, 2, Op::SetNotification(handler, bell)),
+        JoinOutcome::Refused(Error::NotMapped)
+    );
+}
+
+/// What arrives before `Ack` is counted, and at the limit the
+/// handler's entries are switched off: the table refuses, what the
+/// IOMMU had read still comes and counts no further, and `Ack` puts
+/// the entries back.
+#[test]
+fn unanswered_arrivals_switch_a_handlers_entries_off_until_ack() {
+    let (mut w, first, _) = irq_world();
+    let (bell, handler) = (slot(first, 1), slot(first, 2));
+    let (h, bell_object) = (object(&w, handler), object(&w, bell));
+    for n in 0..=columen_core::MOST_UNANSWERED {
+        assert!(w.fire(0, 0), "interrupt {n}");
+        assert!(w.arrive(1, 0));
+    }
+    assert_eq!(
+        w.model.irq_state(h),
+        Some((true, columen_core::MOST_UNANSWERED, true))
+    );
+    assert_eq!(w.model.bits_of(bell_object), 1);
+    let seen = &w.cored().seen;
+    assert_eq!(
+        (
+            seen.arrived_delivered,
+            seen.arrived_counted,
+            seen.arrived_stormed
+        ),
+        (1, u64::from(columen_core::MOST_UNANSWERED) - 1, 1)
+    );
+    assert!(!w.fire(0, 0));
+    assert!(w.cached_fire(0, 0));
+    assert!(w.arrive(1, 0));
+    assert_eq!(
+        w.model.irq_state(h),
+        Some((true, columen_core::MOST_UNANSWERED, true))
+    );
+    // The IOMMU forgets when it comes to it; nothing waits for that.
+    assert!(!w.iommu_serve());
+    assert!(!w.cached_fire(0, 0));
+    assert_eq!(by(&mut w, 2, Op::Ack(handler)), JoinOutcome::Done);
+    assert_eq!(w.model.irq_state(h), Some((false, 0, false)));
+    assert!(w.fire(0, 0));
+    assert!(w.arrive(1, 0));
+    assert_eq!(w.cored().seen.arrived_delivered, 2);
+}
+
+/// A driver's thread waits at its notification and its core halts
+/// with nothing to run. The device's interrupt arrives on another
+/// core: the thread is ready, and its core is told. Or it arrives on
+/// the halted core itself: that ends the halt, and the core takes
+/// the thread at once. Either way the thread goes on with the bits.
+#[test]
+fn an_interrupt_wakes_the_thread_that_waits_for_it() {
+    let (mut w, a, c) = driver_world();
+    let ids = [slot(a, 0), slot(a, 1), slot(c, 3)].map(|t| object(&w, t));
+    let headers = ids.map(|t| w.headers[&t.0].at().raw());
+    w.keep_queues();
+    let at = |index| A { via: None, index };
+    let runs = |w: &World, core: u32| w.kernel.running(core).unwrap().thread;
+    // The other two threads wait at the endpoint for good.
+    assert_eq!(runs(&w, 0), Some(headers[0]));
+    let there = A {
+        via: Some(3),
+        index: 5,
+    };
+    let wait = Op::Wait(ids[0], there, true);
+    assert_eq!(by(&mut w, 0, wait.clone()), JoinOutcome::Done);
+    for (thread, reply) in [(1, 2), (2, 2)] {
+        assert_eq!(runs(&w, 0), Some(headers[thread]));
+        let recv = Op::Recv(ids[thread], at(0), at(reply), vec![at(6)], Accept::ANY, 10);
+        let outcome = by(&mut w, 0, recv);
+        assert!(
+            matches!(outcome, JoinOutcome::Done | JoinOutcome::Refused(_)),
+            "{outcome:?}"
+        );
+        if runs(&w, 0) == Some(headers[thread]) {
+            // Its receive was refused: it stops another way.
+            let stop = Op::Suspend(slot_of_thread(&w, ids[thread]));
+            assert_eq!(by(&mut w, 1, stop), JoinOutcome::Waiting);
+            w.settle();
+        }
+    }
+    assert!(runs(&w, 0).is_none() && w.kernel.is_idle(0).unwrap());
+    assert!(w.halt(0));
+    // On another core, which had halted as well.
+    assert!(w.halt(1));
+    assert!(w.fire(0, 0));
+    assert!(w.arrive(1, 0));
+    assert_eq!(w.cored().seen.arrived_woke, 1);
+    assert_eq!(w.cored().hw.wakes, 1);
+    assert!(w.serve(0));
+    assert_eq!(runs(&w, 0), Some(headers[0]));
+    let answers = w.cored().hw.answers;
+    // On the core that halted.
+    assert_eq!(by(&mut w, 0, wait), JoinOutcome::Done);
+    assert!(runs(&w, 0).is_none() && w.kernel.is_idle(0).unwrap());
+    assert!(w.halt(0));
+    assert!(w.fire(0, 1));
+    assert!(w.arrive(0, 0));
+    assert_eq!(w.cored().seen.arrived_woke, 2);
+    assert_eq!(w.cored().seen.arrived_idle, 2);
+    assert_eq!(w.cored().hw.wakes, 1);
+    assert_eq!(runs(&w, 0), Some(headers[0]));
+    assert_eq!(w.cored().hw.answers, answers + 1);
+}
+
+/// A slot of a live CNode with a capability to the thread.
+fn slot_of_thread(w: &World, thread: ObjId) -> SlotRef {
+    w.slots_where(|c| c.is_some_and(|c| c.obj == thread))
+        .into_iter()
+        .next()
+        .unwrap()
+}
+
+/// `run_world` without device memory and with the IrqControl object:
+/// three threads that can run, a notification in slot 5 of the third
+/// CNode, the first group's Device capability in slot 4 of the
+/// fourth, and two handlers that signal the notification: for entry
+/// 0 on core 1, for entry 1 on core 0. Returns the first and the
+/// third CNode.
+fn driver_world() -> (Box<World>, ObjId, ObjId) {
+    let booted = Box::new(World::boot_whole(
+        BIG_BITS, true, true, 0, true, false, true,
+    ));
+    let (mut w, a, _, c, d) = run_world_in(booted);
+    let (bell, device) = (slot(c, 5), slot(d, 4));
+    let make = Op::Retype {
+        untyped: S::BOOT_UNTYPED_SLOT,
+        kind: Kind::Notification,
+        bits: 0,
+        dsts: vec![bell],
+    };
+    assert_eq!(w.apply(&make), Ok(true));
+    let issue = Op::IssueDevice(S::iommu_control_slot(), 0, device);
+    assert_eq!(w.apply(&issue), Ok(true));
+    let control = w.model.irq_control_slot().unwrap();
+    // One handler on a core that runs nothing of the driver's, one on
+    // the core its thread runs on.
+    for (index, core, dst) in [(0, 1, slot(d, 5)), (1, 0, slot(d, 6))] {
+        let handler = Op::IssueHandler {
+            control,
+            untyped: S::BOOT_UNTYPED_SLOT,
+            device,
+            span: (index, 1),
+            core,
+            dst,
+        };
+        assert_eq!(w.apply(&handler), Ok(true));
+        assert_eq!(w.apply(&Op::SetNotification(dst, bell)), Ok(true));
+    }
+    (w, a, c)
+}
+
+/// Interrupts beside threads that run from their cores' queues, wait
+/// and are woken: an arrival wakes a thread on its own core or on
+/// another, ends a core's halt, and meets a core between its idle
+/// word and its halt not at all.
+#[test]
+fn interrupts_and_threads_on_queues_go_alike_in_both() {
+    const PER_WORLD: u64 = 300;
+    let worlds = steps() / 16 / PER_WORLD;
+    let mut total = CoreSeen::default();
+    let only: Option<u64> = std::env::var("COLUMEN_WORLD")
+        .ok()
+        .and_then(|s| s.parse().ok());
+    for seed in (1..=worlds).filter(|s| only.is_none_or(|o| o == *s)) {
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        if std::env::var_os("COLUMEN_SHOW_CALLS").is_some() {
+            eprintln!("world {seed}");
+        }
+        let mut w = driver_world().0;
+        w.cored_mut().serve_first = seed % 2 == 0;
+        w.keep_queues();
+        for _ in 0..PER_WORLD {
+            if w.cnodes().is_empty() {
+                break;
+            }
+            irq_step(&mut w, &mut rng);
+        }
+        w.settle();
+        let s = &w.cored().seen;
+        total.arrived_delivered += s.arrived_delivered;
+        total.arrived_woke += s.arrived_woke;
+        total.arrived_idle += s.arrived_idle;
+        total.arrived_counted += s.arrived_counted;
+        total.halted += s.halted;
+        total.woken += s.woken;
+    }
+    println!("{total:?}");
+    if only.is_none() {
+        assert!(total.arrived_delivered > worlds && total.arrived_idle > 0);
+        assert!(total.halted > 0 && total.woken > 0);
+        if steps() >= 400_000 {
+            assert!(total.arrived_woke > 0, "{total:?}");
+        }
+    }
+}
+
+/// A Device taken back with a handler on every vector of every core:
+/// the handlers count against the record's room like mappings, so the
+/// revoke is made in pieces, each answered by every core and the
+/// IOMMU before the next, and in the end no handler is bound, no
+/// vector names one and the table has no entry.
+#[test]
+fn a_device_revoked_with_many_handlers_unbinds_them_a_record_at_a_time() {
+    let (mut w, first, second) = irq_world();
+    let (device, bell) = (slot(first, 0), slot(first, 1));
+    let control = w.model.irq_control_slot().unwrap();
+    // The world has one, entry 0 on core 1.
+    let mut handlers = vec![slot(first, 2)];
+    for (index, core) in [(1, 1), (2, 0), (3, 0), (4, 2), (5, 2)] {
+        let dst = slot(second, u16::from(index));
+        let issue = Op::IssueHandler {
+            control,
+            untyped: S::BOOT_UNTYPED_SLOT,
+            device,
+            span: (index, 1),
+            core,
+            dst,
+        };
+        assert_eq!(by(&mut w, 0, issue), JoinOutcome::Done);
+        assert_eq!(
+            by(&mut w, 0, Op::SetNotification(dst, bell)),
+            JoinOutcome::Done
+        );
+        handlers.push(dst);
+    }
+    // Every vector is taken.
+    let one_more = Op::IssueHandler {
+        control,
+        untyped: S::BOOT_UNTYPED_SLOT,
+        device,
+        span: (6, 1),
+        core: 1,
+        dst: slot(second, 6),
+    };
+    assert_eq!(
+        by(&mut w, 0, one_more),
+        JoinOutcome::Refused(Error::NoVector)
+    );
+    // As many on their way as the machine holds at once.
+    let mut flying = 0;
+    for index in 0..6 {
+        flying += u32::from(w.fire(0, index));
+    }
+    assert!(flying >= 2);
+    let mut rounds = 0;
+    loop {
+        rounds += 1;
+        assert!(rounds <= 6);
+        assert_eq!(
+            by(&mut w, 0, Op::Revoke(device, 1000)),
+            JoinOutcome::Waiting
+        );
+        let r = w.kernel.record(0).unwrap();
+        assert!(usize::from(r.entries) <= columen_model::RECORD_ROOM);
+        match w.settle_one(0) {
+            Ok(true) => break,
+            Ok(false) => {}
+            Err(e) => panic!("{e}"),
+        }
+    }
+    assert_eq!(rounds, 3, "six handlers, two to a record");
+    assert_eq!(w.cored().seen.retired_preempted, 2);
+    for h in handlers {
+        assert_eq!(w.model.irq_of(object(&w, h)), None);
+    }
+    for index in 0..6 {
+        assert!(!w.fire(0, index) && !w.cached_fire(0, index));
+    }
+    // The interrupts that were on their way arrive at nobody's vector
+    // or an unbound handler, never at the notification again.
+    let before = w.cored().seen.arrived_delivered;
+    for core in 0..CORES {
+        for vector in 0..VECTORS {
+            w.arrive(core, vector);
+        }
+    }
+    assert_eq!(w.cored().seen.arrived_delivered, before);
 }

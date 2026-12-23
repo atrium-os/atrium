@@ -16,7 +16,9 @@ use crate::trap::Entry;
 use columen_abi::arguments::{self, Layout, Word, NO_SLOT};
 use columen_abi::x86_64::{Register, CAPABILITY, INFO, TRAP, WORDS};
 use columen_abi::{Access, Error, MessageInfo, Method, ObjectType, Rights, SlotAddr, Trap};
-use columen_core::{Fault, Header, Kernel, Mem, Progress, Ran, Reach, SlotName, Stop, Trapped};
+use columen_core::{
+    Fault, Hardware, Header, Kernel, Mem, Progress, Ran, Reach, SlotName, Stop, Trapped,
+};
 use columen_hal::registers::Registers;
 use columen_hal::x86_64::{Cpu, Machine, SERVE_VECTOR};
 use columen_hal::{apic, legacy, syscall};
@@ -229,13 +231,14 @@ impl Message {
 
 /// Make the call of `method` on the capability in `on`, which is of
 /// the method's kind and was named by `at`, with its message.
-fn invoke<M: Mem>(
+fn invoke<M: Mem, H: Hardware>(
     k: &mut Kernel<M>,
+    hw: &mut H,
     root: Header,
     (on, at): (SlotName, SlotAddr),
     method: Method,
     m: &Message,
-    stands: impl FnOnce(u16) -> bool,
+    stands: impl FnOnce(&mut H, u16) -> bool,
 ) -> Result<Progress, Stop> {
     let done = |()| Progress::Done;
     match method {
@@ -333,7 +336,9 @@ fn invoke<M: Mem>(
         // Whether the group's path is as it was at boot is read from
         // the devices inside the call, when nothing else refuses it
         // (H5-14).
-        Method::DmaDomainAttach => k.attach(on, m.slot(k, root, 0)?, stands).map(done),
+        Method::DmaDomainAttach => k
+            .attach(on, m.slot(k, root, 0)?, |group| stands(hw, group))
+            .map(done),
         Method::DmaDomainDetach => k.detach_from(on, m.slot(k, root, 0)?).map(done),
         Method::SchedControlConfigure => {
             let time = match m.value(1)? {
@@ -345,6 +350,19 @@ fn invoke<M: Mem>(
             k.configure_sched_on(on, m.slot(k, root, 0)?, time, core)
                 .map(done)
         }
+        Method::IrqControlIssueHandler => {
+            let (untyped, device) = (m.slot(k, root, 0)?, m.slot(k, root, 1)?);
+            let span = (m.small(2)?, m.small(3)?);
+            k.issue_handler(on, untyped, device, span, m.small(4)?, m.slot(k, root, 5)?)
+                .map(done)
+        }
+        Method::IrqHandlerSetNotification => {
+            let notification = m.slot(k, root, 0)?;
+            k.set_notification(hw, on, notification).map(done)
+        }
+        // Whether the entries had been switched off is not said: a
+        // call has no word for its answer but the status yet.
+        Method::IrqHandlerAck => k.ack(hw, on).map(|_| Progress::Done),
         // A row in the table and no call here.
         _ => Err(MISREAD),
     }
@@ -356,12 +374,13 @@ const ACCESS_BITS: u64 = 3;
 /// What a call that was judged one is, made on the kernel: the trap
 /// number, the capability and the message header are read from the
 /// registers once, here.
-fn make<M: Mem>(
+fn make<M: Mem, H: Hardware>(
     k: &mut Kernel<M>,
+    hw: &mut H,
     r: &Registers,
     other: &mut impl FnMut(&Kernel<M>, &Registers) -> bool,
     (unknown, yields): (&mut Option<u64>, &mut bool),
-    stands: impl FnOnce(u16) -> bool,
+    stands: impl FnOnce(&mut H, u16) -> bool,
 ) -> Result<Progress, Stop> {
     let number = register(r, TRAP);
     let Some(trap) = Trap::from_raw(number) else {
@@ -404,7 +423,7 @@ fn make<M: Mem>(
                 Reach::Use => name,
                 on => k.resolve(root, at, on)?,
             };
-            invoke(k, root, (name, at), method, &message, stands)
+            invoke(k, hw, root, (name, at), method, &message, stands)
         }
         Trap::Signal => {
             let thread = k.current()?.ok_or(Fault::BadAddress(0))?;
@@ -509,10 +528,11 @@ pub fn entered<M: Mem, C: Cpu>(
         match judged {
             Trapped::Call => make(
                 k,
+                hw,
                 &registers,
                 &mut other,
                 (&mut unknown, &mut yields),
-                |group| hw.path_stands(group),
+                |hw: &mut Machine<C>, group| hw.path_stands(group),
             ),
             Trapped::Dispatch(_) | Trapped::Fault => Ok(Progress::Done),
         }

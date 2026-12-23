@@ -29,7 +29,9 @@
 
 use crate::check::Keys;
 use crate::kernel::PAGE_BITS;
-use crate::layout::{header, slot, thread, Field, ADDRESS, HEADER_WORDS, SLOT_BITS, SLOT_WORDS};
+use crate::layout::{
+    handler, header, slot, thread, Field, ADDRESS, HEADER_WORDS, SLOT_BITS, SLOT_WORDS,
+};
 use crate::mem::{Fault, Mem, Phys};
 use columen_abi::{Access, ObjectType, Rights, MAX_FRAME_BITS};
 
@@ -406,6 +408,9 @@ impl SlotAt {
             // An endpoint's body begins with the kernel's own slot and
             // has no other.
             ObjectType::Endpoint => 1,
+            // An interrupt handler's body begins like a thread's: the
+            // kernel's own slot and its two.
+            ObjectType::IrqHandler => u64::from(handler::SLOTS),
             _ => return Err(corrupt),
         };
         if u64::from(index) >= slots {
@@ -433,6 +438,20 @@ impl SlotAt {
             return Err(Fault::Corrupt(thread.at()));
         }
         Self::holding(m, thread, index)?.ok_or(Fault::Corrupt(thread.at()))
+    }
+
+    /// One of an interrupt handler's own two slots:
+    /// `handler::DEVICE` or `handler::NOTIFICATION`. The index is the
+    /// kernel's, never a user's.
+    ///
+    /// # Errors
+    /// `Corrupt` if `at` is not a handler's header or has no such
+    /// slot.
+    pub(crate) fn in_handler<M: Mem>(m: &M, at: Header, index: u32) -> Result<SlotAt, Fault> {
+        if at.kind(m)? != ObjectType::IrqHandler {
+            return Err(Fault::Corrupt(at.at()));
+        }
+        Self::holding(m, at, index)?.ok_or(Fault::Corrupt(at.at()))
     }
 
     /// The occupied slot a stored link leads to, verified.
@@ -902,9 +921,11 @@ impl SlotAt {
 }
 
 impl SlotAt {
-    /// The thread this slot is one of the two own slots of; `None` for
-    /// a slot of a CNode. Both ends are checked: the word names a
-    /// thread, and this slot lies where that thread's slots are.
+    /// The thread or the interrupt handler this slot is one of the
+    /// two own slots of; `None` for a slot of a CNode. Both ends are
+    /// checked: the word names a thread or a handler, the capability
+    /// is of a kind such a slot holds, and this slot lies where that
+    /// object's slots are.
     ///
     /// # Errors
     /// `Corrupt` if the word names anything else; `NoMemory`.
@@ -912,10 +933,10 @@ impl SlotAt {
         let corrupt = Fault::Corrupt(self.0);
         let cap = word(m, self.0, slot::CAP)?;
         let kind = slot::KIND.get(cap);
-        if cap == 0
-            || (kind != u64::from(ObjectType::AddressSpace.raw())
-                && kind != u64::from(ObjectType::CNode.raw()))
-        {
+        let is = |k: ObjectType| kind == u64::from(k.raw());
+        let of_thread = is(ObjectType::AddressSpace) || is(ObjectType::CNode);
+        let of_handler = is(ObjectType::Device) || is(ObjectType::Notification);
+        if cap == 0 || !(of_thread || of_handler) {
             return Ok(None);
         }
         let raw = word(m, self.0, slot::HELD_BY)?;
@@ -923,19 +944,22 @@ impl SlotAt {
             return Ok(None);
         }
         let t = Header::from_link(m, keys, raw)?;
-        if t.kind(m)? != ObjectType::Thread {
-            return Err(corrupt);
-        }
-        let space = Self::in_thread(m, t, thread::SPACE)?;
-        let root = Self::in_thread(m, t, thread::ROOT)?;
-        if self != space && self != root {
+        let (first, second) = match t.kind(m)? {
+            ObjectType::Thread if of_thread => (thread::SPACE, thread::ROOT),
+            ObjectType::IrqHandler if of_handler => (handler::DEVICE, handler::NOTIFICATION),
+            _ => return Err(corrupt),
+        };
+        let first = Self::holding(m, t, first)?.ok_or(corrupt)?;
+        let second = Self::holding(m, t, second)?.ok_or(corrupt)?;
+        if self != first && self != second {
             return Err(corrupt);
         }
         Ok(Some(t))
     }
 
-    /// Say that this occupied slot is one of `thread`'s own, or (`None`)
-    /// that it is not.
+    /// Say that this occupied slot is one of `thread`'s own (a
+    /// thread's or an interrupt handler's), or (`None`) that it is
+    /// not.
     pub(crate) fn set_holder<M: Mem>(self, m: &mut M, thread: Option<Header>) -> Result<(), Fault> {
         if self.is_empty(m)? || Self::is_grant(m, self.0)? {
             return Err(Fault::Corrupt(self.0));

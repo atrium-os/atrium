@@ -28,7 +28,9 @@
 //!   entry that was taken out belongs to the joined model.
 
 use crate::notify::Signalled;
-use crate::state::{Cap, Error, Kind, Obj, ObjId, Rights, SlotRef, State, EXEC_GRANT_BITS};
+use crate::state::{
+    Cap, Error, Kind, Obj, ObjId, Rights, SlotRef, State, EXEC_GRANT_BITS, MAX_DEPTH,
+};
 
 /// How many entries a group's table has.
 pub const ENTRIES: u8 = 64;
@@ -42,6 +44,8 @@ pub const MOST_UNANSWERED: u8 = 3;
 pub(crate) const VECTORS: u8 = 2;
 /// The most cores a handler can name here.
 pub(crate) const MOST_CORES: usize = 8;
+pub(crate) const MOST_CORES_U8: u8 = 8;
+const _: () = assert!(MOST_CORES == 8);
 
 /// What a bound handler is bound to.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -113,7 +117,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// Give a freshly booted state the IrqControl: the one object
     /// through which interrupt handlers are made. Its capability
     /// goes into the free slot of the root CNode furthest from the
-    /// start, the object into the free place furthest from the start.
+    /// start among those before the SchedControl's (where the kernel
+    /// puts it), the object into the free place furthest from the
+    /// start.
     ///
     /// # Errors
     /// `BadArgument` if the tables have no room.
@@ -124,7 +130,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             .filter_map(|i| u16::try_from(i).ok().map(ObjId))
             .find(|id| s.obj(*id).is_ok_and(|o| o.kind.is_none()))
             .ok_or(Error::BadArgument)?;
-        let slot = (0..CN)
+        let slot = (0..usize::from(Self::sched_control_slot().index))
             .rev()
             .filter_map(|i| u16::try_from(i).ok())
             .map(|index| SlotRef {
@@ -156,6 +162,14 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     #[must_use]
     pub fn with_vectors(mut self, vectors: u8) -> Self {
         self.vectors = vectors;
+        self
+    }
+
+    /// A state with `cores` cores for interrupts to arrive on: up to
+    /// the most this model can name.
+    #[must_use]
+    pub fn with_handler_cores(mut self, cores: u8) -> Self {
+        self.handler_cores = cores.min(MOST_CORES_U8);
         self
     }
 
@@ -199,6 +213,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let turn = *self
             .vector_turn
             .get(usize::from(core))
+            .filter(|_| core < self.handler_cores)
             .ok_or(Error::BadArgument)?;
         (0..self.vectors)
             .map(|n| Self::round(turn, n, self.vectors))
@@ -225,16 +240,54 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// `AlreadyBound` if a handler has one of the entries; `NoVector`
     /// if the core has none left; what `Retype` and a copy refuse
     /// with. A refused call changes nothing.
-    #[allow(clippy::too_many_arguments)]
     pub fn issue_handler(
         &mut self,
         control: SlotRef,
         untyped: SlotRef,
         device: SlotRef,
-        (index, count): (u8, u8),
+        span: (u8, u8),
         core: u8,
         dst: SlotRef,
     ) -> Result<(), Error> {
+        let irq = self.may_issue_handler(control, device, span, core)?;
+        // Tried on a copy, so that a refusal leaves nothing made.
+        let mut next = self.clone();
+        next.retype_inner(untyped, Kind::IrqHandler, 0, &[dst])?;
+        let handler = next.cap(dst)?.ok_or(Error::Internal)?.obj;
+        let mask = Rights::READ.union(Rights::WRITE);
+        next.derive_into(
+            device,
+            Self::handler_device_slot(handler),
+            mask,
+            None,
+            None,
+            None,
+        )?;
+        next.obj_mut(handler)?.irq = Some(irq);
+        if let Some(turn) = next.vector_turn.get_mut(usize::from(core)) {
+            *turn = Self::round(irq.vector, 1, next.vectors);
+        }
+        *self = next;
+        Ok(())
+    }
+
+    /// What [`State::issue_handler`] checks before it looks at the
+    /// memory the handler is made from or the slot it goes to, and
+    /// what the handler would be bound to. With all of this in order
+    /// the kernel says `Busy` where the machine has yet to forget an
+    /// earlier handler.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`,
+    /// `BadArgument`, `AlreadyBound`, `NoVector`; `RevokeInProgress`
+    /// and `TooDeep` if the device's capability cannot be copied.
+    pub fn may_issue_handler(
+        &self,
+        control: SlotRef,
+        device: SlotRef,
+        (index, count): (u8, u8),
+        core: u8,
+    ) -> Result<Irq, Error> {
         self.written(control, Kind::IrqControl)?;
         let vcap = self.written(device, Kind::Device)?;
         let group = self.group_of(vcap.obj).ok_or(Error::Internal)?;
@@ -259,25 +312,14 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             return Err(Error::AlreadyBound);
         }
         irq.vector = self.free_vector(core)?;
-        // Tried on a copy, so that a refusal leaves nothing made.
-        let mut next = self.clone();
-        next.retype_inner(untyped, Kind::IrqHandler, 0, &[dst])?;
-        let handler = next.cap(dst)?.ok_or(Error::Internal)?.obj;
-        let mask = Rights::READ.union(Rights::WRITE);
-        next.derive_into(
-            device,
-            Self::handler_device_slot(handler),
-            mask,
-            None,
-            None,
-            None,
-        )?;
-        next.obj_mut(handler)?.irq = Some(irq);
-        if let Some(turn) = next.vector_turn.get_mut(usize::from(core)) {
-            *turn = Self::round(irq.vector, 1, next.vectors);
+        // The handler gets a copy of the device's capability.
+        if self.blocked(vcap.obj)? {
+            return Err(Error::RevokeInProgress);
         }
-        *self = next;
-        Ok(())
+        if self.slot(device)?.depth >= MAX_DEPTH {
+            return Err(Error::TooDeep);
+        }
+        Ok(irq)
     }
 
     /// `IRQHandler.SetNotification`: arrivals signal this notification

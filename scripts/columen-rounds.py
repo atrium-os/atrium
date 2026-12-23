@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """The two circles of functions in columen-core keep their own bound.
 
-`clear_leaf`, `detach`, `detach_thread` (the last capability to a thread
-empties the thread's own slots) and `destroy_step`, `slot_step`,
+`clear_leaf`, `detach`, `detach_thread`, `detach_handler` (the last
+capability to a thread or an interrupt handler empties its own slots) and `destroy_step`, `slot_step`,
 `revoke_step` (a revoke that meets a destruction) each pass a count
 round and answer Corrupt when it is spent. A test shows that the count
 is needed and enough; it cannot show a function of a circle starting
@@ -21,7 +21,7 @@ import re
 import sys
 
 CIRCLES = [
-    ("LEAF_ROUNDS", ["clear_leaf", "detach", "detach_thread"]),
+    ("LEAF_ROUNDS", ["clear_leaf", "detach", "detach_thread", "detach_handler"]),
     ("STEP_ROUNDS", ["destroy_step", "slot_step", "revoke_step"]),
 ]
 HEAD = re.compile(r"^    (?:pub(?:\([a-z]+\))? )?fn ([a-z_0-9]+)\b")

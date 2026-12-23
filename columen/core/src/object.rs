@@ -192,6 +192,7 @@ impl Header {
     pub fn slots<M: Mem>(self, m: &M) -> Result<u32, Fault> {
         match self.kind(m)? {
             ObjectType::Thread => return Ok(thread::SLOTS),
+            ObjectType::IrqHandler => return Ok(crate::layout::handler::SLOTS),
             // The kernel's own slot and no other.
             ObjectType::Endpoint => return Ok(1),
             _ => {}
@@ -1265,6 +1266,134 @@ pub struct TrapPage {
     /// Where in the page a trap from elsewhere goes on, if the address
     /// space asked for that; otherwise such a trap is a fault.
     pub dispatch: Option<u16>,
+}
+
+/// What an interrupt handler is bound to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Irq {
+    /// The group of devices.
+    pub group: u16,
+    /// The first entry of the group's interrupt table.
+    pub index: u8,
+    /// How many entries: a power of two.
+    pub count: u8,
+    /// The core its interrupts arrive on.
+    pub core: u8,
+    /// Which of that core's vectors for handlers they arrive at.
+    pub vector: u8,
+}
+
+impl Irq {
+    /// The word a handler's header and a record's entry keep it in.
+    pub(crate) fn word(&self) -> Option<u64> {
+        header::IRQ_BOUND
+            .set(0, 1)
+            .and_then(|w| header::IRQ_GROUP.set(w, u64::from(self.group)))
+            .and_then(|w| header::IRQ_INDEX.set(w, u64::from(self.index)))
+            .and_then(|w| header::IRQ_COUNT.set(w, u64::from(self.count)))
+            .and_then(|w| header::IRQ_CORE.set(w, u64::from(self.core)))
+            .and_then(|w| header::IRQ_VECTOR.set(w, u64::from(self.vector)))
+    }
+
+    /// What the word says: `None` for 0, which is "bound to nothing".
+    ///
+    /// # Errors
+    /// The word is none this code wrote.
+    pub(crate) fn of_word(w: u64) -> Result<Option<Irq>, ()> {
+        if w == 0 {
+            return Ok(None);
+        }
+        let irq = Irq {
+            group: u16::try_from(header::IRQ_GROUP.get(w)).map_err(|_| ())?,
+            index: u8::try_from(header::IRQ_INDEX.get(w)).map_err(|_| ())?,
+            count: u8::try_from(header::IRQ_COUNT.get(w)).map_err(|_| ())?,
+            core: u8::try_from(header::IRQ_CORE.get(w)).map_err(|_| ())?,
+            vector: u8::try_from(header::IRQ_VECTOR.get(w)).map_err(|_| ())?,
+        };
+        if irq.word() == Some(w) {
+            Ok(Some(irq))
+        } else {
+            Err(())
+        }
+    }
+
+    /// Whether the two have an entry of one group's table in common.
+    pub(crate) fn meets(&self, other: &Irq) -> bool {
+        let end = |i: &Irq| u16::from(i.index).saturating_add(u16::from(i.count));
+        self.group == other.group
+            && u16::from(self.index) < end(other)
+            && u16::from(other.index) < end(self)
+    }
+}
+
+/// An interrupt handler's arrivals: whether one is unacknowledged,
+/// how many more came since, and whether its entries are switched off
+/// for that.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct IrqState {
+    /// An arrival signalled and `Ack` has not been called since.
+    pub pending: bool,
+    /// How many more arrived since.
+    pub arrivals: u8,
+    /// The entries are switched off until `Ack`.
+    pub stormed: bool,
+}
+
+impl Header {
+    /// Interrupt handler: what it is bound to. `None` for one that is
+    /// bound to nothing, and for any other kind.
+    ///
+    /// # Errors
+    /// `Corrupt` if the word is none the kernel wrote; `NoMemory`.
+    pub fn irq<M: Mem>(self, m: &M) -> Result<Option<Irq>, Fault> {
+        if self.kind(m)? != ObjectType::IrqHandler {
+            return Ok(None);
+        }
+        Irq::of_word(get(m, self, header::IRQ)?).map_err(|()| Fault::Corrupt(self.at()))
+    }
+
+    pub(crate) fn set_irq<M: Mem>(self, m: &mut M, irq: Option<Irq>) -> Result<(), Fault> {
+        self.expect(m, ObjectType::IrqHandler)?;
+        let w = match irq {
+            Some(irq) => irq.word().ok_or(Fault::Corrupt(self.at()))?,
+            None => 0,
+        };
+        put(m, self, header::IRQ, w)
+    }
+
+    /// Interrupt handler: its arrivals. Nothing for any other kind.
+    ///
+    /// # Errors
+    /// `Corrupt` if the word is none the kernel wrote; `NoMemory`.
+    pub fn irq_state<M: Mem>(self, m: &M) -> Result<IrqState, Fault> {
+        if self.kind(m)? != ObjectType::IrqHandler {
+            return Ok(IrqState::default());
+        }
+        let w = get(m, self, header::IRQ_STATE)?;
+        let state = IrqState {
+            pending: header::IRQ_PENDING.get(w) != 0,
+            arrivals: u8::try_from(header::IRQ_ARRIVALS.get(w))
+                .map_err(|_| Fault::Corrupt(self.at()))?,
+            stormed: header::IRQ_STORMED.get(w) != 0,
+        };
+        if Self::irq_state_word(state) != Some(w) {
+            return Err(Fault::Corrupt(self.at()));
+        }
+        Ok(state)
+    }
+
+    fn irq_state_word(state: IrqState) -> Option<u64> {
+        header::IRQ_PENDING
+            .set(0, u64::from(state.pending))
+            .and_then(|w| header::IRQ_STORMED.set(w, u64::from(state.stormed)))
+            .and_then(|w| header::IRQ_ARRIVALS.set(w, u64::from(state.arrivals)))
+    }
+
+    pub(crate) fn set_irq_state<M: Mem>(self, m: &mut M, state: IrqState) -> Result<(), Fault> {
+        self.expect(m, ObjectType::IrqHandler)?;
+        let w = Self::irq_state_word(state).ok_or(Fault::Corrupt(self.at()))?;
+        put(m, self, header::IRQ_STATE, w)
+    }
 }
 
 impl TrapPage {

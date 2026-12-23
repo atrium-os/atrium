@@ -439,7 +439,7 @@ pub fn build<M: Mem, F: File + ?Sized, H: Hardware>(
     let from = block(told, need).ok_or(Refused::Memory)?;
     let from = told.memory.get(from).ok_or(Refused::Memory)?.slot;
     let name = |index: u32| SlotName { cnode: root, index };
-    let [sched_control, iommu_control, exec_grant] = told.controls;
+    let [sched_control, iommu_control, exec_grant, irq_control] = told.controls;
     let mut b = Building {
         k,
         first,
@@ -463,6 +463,7 @@ pub fn build<M: Mem, F: File + ?Sized, H: Hardware>(
     b.note(What::SchedControl, name(sched_control), 0)?;
     b.note(What::IommuControl, name(iommu_control), 0)?;
     b.note(What::ExecGrant, name(exec_grant), 0)?;
+    b.note(What::IrqControl, name(irq_control), 0)?;
     b.space = b.make(ObjectType::AddressSpace, 0)?;
     b.note(What::Space, b.space, 0)?;
 

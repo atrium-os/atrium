@@ -58,6 +58,7 @@ impl<M: Mem> Kernel<M> {
     /// revoke nor a wait: both end here.
     pub(crate) fn bereave(&mut self, node: SlotAt) -> Result<(), Fault> {
         match node.holder(&self.mem, self.keys)? {
+            Some(h) if h.kind(&self.mem)? == ObjectType::IrqHandler => self.handler_lost(h),
             Some(thread) => {
                 self.give_up(thread)?;
                 self.cancel_wait(thread, Error::Cancelled)
@@ -355,6 +356,20 @@ impl<M: Mem> Kernel<M> {
         SlotAt::in_thread(&self.mem, thread, index)
     }
 
+    /// One of an interrupt handler's own slots, for whoever checks
+    /// the kernel's memory from outside: 0 the kernel's own, 1 its
+    /// device's capability, 2 its notification's. No call takes what
+    /// this returns.
+    ///
+    /// # Errors
+    /// `Corrupt` if `handler` is not a handler or has no such slot.
+    pub fn handler_slot(&self, handler: Header, index: u32) -> Result<SlotAt, Fault> {
+        if index == columen_abi::PARK_INDEX {
+            return self.park_slot(handler);
+        }
+        SlotAt::in_handler(&self.mem, handler, index)
+    }
+
     /// The root CNode of the thread: the one its own capability names.
     ///
     /// # Errors
@@ -508,6 +523,7 @@ mod tests {
             devices: &[],
             cores: None,
             kernel_half: None,
+            irq_control: None,
             groups: None,
             owned: &[],
             more: &[],
@@ -569,6 +585,7 @@ mod tests {
                 devices: &devices,
                 cores: None,
                 kernel_half: Some(Phys::new(half).unwrap()),
+                irq_control: None,
                 groups: None,
                 owned: &[],
                 more: &[],
@@ -626,6 +643,7 @@ mod tests {
                 devices: regions.get(..devices).unwrap_or(&[]),
                 cores: None,
                 kernel_half: Some(at(0x9000)),
+                irq_control: None,
                 groups: None,
                 owned: &owned,
                 more,
@@ -776,8 +794,10 @@ mod tests {
                     base: Phys::new(base).unwrap(),
                     cores: 2,
                     record_full: 2,
+                    vectors: 2,
                 }),
                 kernel_half: half.map(|h| Phys::new(h).unwrap()),
+                irq_control: None,
                 groups: None,
                 owned,
                 more: &[],
@@ -792,6 +812,7 @@ mod tests {
             base: at(0xa000),
             cores: 2,
             record_full: 2,
+            vectors: 2,
         }
         .words()
             * 8;
@@ -886,6 +907,7 @@ mod tests {
                 devices,
                 cores: None,
                 kernel_half: None,
+                irq_control: None,
                 groups: None,
                 owned: &[],
                 more: &[],

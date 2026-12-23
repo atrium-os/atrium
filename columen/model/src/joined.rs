@@ -874,6 +874,9 @@ struct Record<const O: usize, const K: usize> {
     /// gone, and its group issued again, before the record is
     /// answered.
     groups: u64,
+    /// The groups whose interrupt table a handler unbound here had
+    /// entries of, a bit each.
+    irq_groups: u64,
     /// The interrupt handlers unbound, by object, with their birth
     /// stamps: held until the record is retired.
     handlers: [Option<u64>; O],
@@ -917,6 +920,14 @@ impl<const O: usize, const K: usize> Record<O, K> {
         self.vectors
             .get(usize::from(core))
             .and_then(|bits| bits.checked_shr(u32::from(vector)))
+            .is_some_and(|bits| bits & 1 == 1)
+    }
+
+    /// Whether the record unbound a handler of the group.
+    fn unbinds_in(&self, group: usize) -> bool {
+        u32::try_from(group)
+            .ok()
+            .and_then(|g| self.irq_groups.checked_shr(g))
             .is_some_and(|bits| bits & 1 == 1)
     }
 
@@ -967,6 +978,7 @@ struct Naming<const O: usize> {
     threads: [Option<u64>; O],
     devices: [bool; O],
     groups: u64,
+    irq_groups: u64,
     handlers: [Option<u64>; O],
     vectors: [u8; MOST_CORES],
     device: bool,
@@ -1008,6 +1020,7 @@ impl<const O: usize> Naming<O> {
         threads: [None; O],
         devices: [false; O],
         groups: 0,
+        irq_groups: 0,
         handlers: [None; O],
         vectors: [0; MOST_CORES],
         device: false,
@@ -1050,6 +1063,7 @@ impl<const O: usize> Naming<O> {
             *have |= *new;
         }
         self.groups |= step.groups;
+        self.irq_groups |= step.irq_groups;
         for (have, new) in self.vectors.iter_mut().zip(step.vectors.iter()) {
             *have |= *new;
         }
@@ -1321,6 +1335,29 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         self.fpu.get(core).copied().flatten().map(|(t, _)| t)
     }
 
+    /// Whether the core's record names the handler as unbound. For
+    /// checkers.
+    #[must_use]
+    pub fn record_unbinds(&self, core: usize, handler: ObjId) -> bool {
+        self.records
+            .get(core)
+            .and_then(Option::as_ref)
+            .is_some_and(|r| {
+                r.handlers
+                    .get(usize::from(handler.0))
+                    .copied()
+                    .flatten()
+                    .is_some()
+            })
+    }
+
+    /// Whether the IOMMU remembers the entry or has room to: this
+    /// model's IOMMU remembers only so many. For checkers.
+    #[must_use]
+    pub fn irq_room(&self, group: u16, index: u8) -> bool {
+        self.irq_remembered(group, index).is_some() || self.ioirq.iter().any(Option::is_none)
+    }
+
     /// Whether the core's record names the thread, to be stopped or
     /// its registers let go wherever they are. For checkers.
     #[must_use]
@@ -1355,7 +1392,8 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 .flatten()
                 .count()
                 .saturating_add(count(&r.spaces))
-                .saturating_add(count(&r.tables)),
+                .saturating_add(count(&r.tables))
+                .saturating_add(count(&r.handlers)),
         )
     }
 
@@ -2607,19 +2645,22 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         // retired, and its vector is one that no record keeps: until
         // a record is retired the IOMMU may send to the vector what
         // was the old handler's.
-        if let KernelCall::IssueHandler { dst, .. } = call {
-            let mut tried = self.caps.clone();
-            let made = Self::apply(&mut tried, call, by)
-                .ok()
-                .and_then(|_| tried.cap(dst).ok().flatten())
-                .and_then(|c| tried.irq_of(c.obj));
-            if let Some(irq) = made {
+        if let KernelCall::IssueHandler {
+            control,
+            device,
+            span,
+            core: on,
+            ..
+        } = call
+        {
+            // Said before the memory and the slot are looked at.
+            if let Ok(irq) = self.caps.may_issue_handler(control, device, span, on) {
                 let mut records = self.records.iter().flatten();
                 let waits = self.rules.vector_waits;
                 let entry = self.rules.entry_waits;
                 if records.any(|r| {
-                    let unbinds = r.handlers.iter().any(Option::is_some);
-                    (entry && (r.iommu || unbinds) && r.names_group(usize::from(irq.group)))
+                    let group = usize::from(irq.group);
+                    (entry && ((r.iommu && r.names_group(group)) || r.unbinds_in(group)))
                         || (waits && r.keeps_vector(irq.core, irq.vector))
                 }) {
                     return Ok(JoinOutcome::Busy);
@@ -2650,6 +2691,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             threads,
             devices,
             groups,
+            irq_groups,
             handlers,
             vectors,
             device,
@@ -2704,7 +2746,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             core,
             (mappings, placed),
             ([spaces, tables, threads], devices, groups),
-            (handlers, vectors),
+            (handlers, vectors, irq_groups),
             device,
             progress,
         )
@@ -2866,9 +2908,10 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         // no device is attached to (H5-6), so nothing could take it
         // out later.
         let mut devices = [false; O];
+        let mut gone_groups = 0u64;
         if self.rules.detach_waits {
             let pairs = caps.objs.iter().zip(after.objs.iter());
-            for ((before, now), named) in pairs.zip(devices.iter_mut()) {
+            for (id, ((before, now), named)) in pairs.zip(devices.iter_mut()).enumerate() {
                 let was = before
                     .attached
                     .filter(|_| before.kind == Some(Kind::Device));
@@ -2896,6 +2939,17 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 let stays =
                     left.kind == Some(Kind::DmaDomain) && left.born == born && left.caps != 0;
                 if !stays && is.is_none() {
+                    // The device goes with its domain, which is named
+                    // itself. The group is told of all the same: its
+                    // next device is issued only when the IOMMU has
+                    // answered this.
+                    let id = ObjId(u16::try_from(id).map_err(|_| JoinError::Internal)?);
+                    if let Some(group) = caps.group_of(id) {
+                        gone_groups |= 1u64
+                            .checked_shl(u32::from(group))
+                            .ok_or(JoinError::Internal)?;
+                        device = true;
+                    }
                     continue;
                 }
                 *named = true;
@@ -2913,7 +2967,8 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         // names them for a vector.
         let mut handlers = [None; O];
         let mut vectors = [0u8; MOST_CORES];
-        let mut groups = 0u64;
+        let mut groups = gone_groups;
+        let mut irq_groups = 0u64;
         if self.rules.irq_waits {
             let pairs = caps.objs.iter().zip(after.objs.iter());
             for ((before, now), named) in pairs.zip(handlers.iter_mut()) {
@@ -2928,7 +2983,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 }
                 *named = Some(before.born);
                 device = true;
-                groups |= 1u64
+                irq_groups |= 1u64
                     .checked_shl(u32::from(irq.group))
                     .ok_or(JoinError::Internal)?;
                 if let Some(bits) = vectors.get_mut(usize::from(irq.core)) {
@@ -2965,6 +3020,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             threads,
             devices,
             groups,
+            irq_groups,
             handlers,
             vectors,
             device,
@@ -3155,12 +3211,12 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         core: usize,
         mappings: ([Option<Translation>; ROOM], [bool; ROOM]),
         objects: ([[Option<u64>; O]; 3], [bool; O], u64),
-        irq: ([Option<u64>; O], [u8; MOST_CORES]),
+        irq: ([Option<u64>; O], [u8; MOST_CORES], u64),
         device: bool,
         then: Progress,
     ) -> Result<JoinOutcome, JoinError> {
         let ([spaces, tables, threads], devices, groups) = objects;
-        let (handlers, vectors) = irq;
+        let (handlers, vectors, irq_groups) = irq;
         let mut waiting = [true; K];
         *waiting.get_mut(core).ok_or(JoinError::Internal)? = false;
         self.posted = self.posted.checked_add(1).ok_or(JoinError::Internal)?;
@@ -3173,6 +3229,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             threads,
             devices,
             groups,
+            irq_groups,
             handlers,
             vectors,
             waiting,

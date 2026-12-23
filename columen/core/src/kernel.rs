@@ -83,6 +83,9 @@ pub const REPLY_BITS: u8 = 6;
 /// Size of a Notification object, as a power of two: its word of bits
 /// and the thread waiting there.
 pub const NOTIFICATION_BITS: u8 = 4;
+/// Size of an interrupt handler, as a power of two: the kernel's own
+/// slot and its two.
+pub const IRQ_HANDLER_BITS: u8 = 9;
 
 /// The most memory one `Retype` zeroes.
 const MAX_RETYPE_BYTES: u64 = 1 << MAX_FRAME_BITS;
@@ -208,6 +211,12 @@ pub struct Boot<'a> {
     /// processor time is handed out (kernel spec §3.2). `None` for a
     /// system in which no thread but the root task's ever runs.
     pub sched_control: Option<Phys>,
+    /// 64 bytes for the IrqControl object: the right to take vectors
+    /// of cores for interrupt handlers, which a core has only so many
+    /// of (kernel spec §3.2). Its capability is at
+    /// [`Boot::irq_control_index`]. `None` for a system in which no
+    /// device's interrupt reaches anyone.
+    pub irq_control: Option<Phys>,
     /// The memory of devices that drivers are to reach: for each
     /// range (one for each range of registers of each device, as the
     /// hardware layer found them) one untyped object that only frames
@@ -396,6 +405,17 @@ impl Boot<'_> {
     }
 }
 
+impl Boot<'_> {
+    /// The index, in the root CNode, of the capability to the
+    /// IrqControl object: the slot before those of the device memory
+    /// that lie before the SchedControl's.
+    #[must_use]
+    pub fn irq_control_index(&self) -> u32 {
+        let ranges = u32::try_from(self.devices.len()).unwrap_or(u32::MAX);
+        self.sched_control_index().saturating_sub(ranges.max(1))
+    }
+}
+
 /// The index of the root CNode's capability to itself.
 pub const ROOT_CNODE_INDEX: u32 = 1;
 /// The index, in the root CNode, of the capability to the untyped
@@ -549,6 +569,7 @@ impl<M: Mem> Kernel<M> {
             None,
             None,
             None,
+            None,
         ];
         // Whether two ranges, each a power of two of bytes, are apart.
         let apart = |a: Phys, a_bits: u8, c: Phys, c_bits: u8| {
@@ -671,7 +692,19 @@ impl<M: Mem> Kernel<M> {
                     ObjectType::IommuControl,
                 )),
                 made[4],
+                made[5],
             ];
+        }
+        if let Some(at) = b.irq_control {
+            let index = b.irq_control_index();
+            if index <= BOOT_UNTYPED_INDEX {
+                return Err(bad);
+            }
+            made[5] = Some((
+                index,
+                control(at, ObjectType::IrqControl)?,
+                ObjectType::IrqControl,
+            ));
         }
         // Everything named is apart from everything else named: what
         // a user can come to write (the memory the system is made
@@ -687,6 +720,7 @@ impl<M: Mem> Kernel<M> {
             Some((b.untyped_header, Some(HEADER_BYTES))),
             Some((b.untyped_base, size(b.untyped_bits))),
             b.sched_control.map(|at| (at, Some(HEADER_BYTES))),
+            b.irq_control.map(|at| (at, Some(HEADER_BYTES))),
             b.controls.map(|c| (c[0], Some(HEADER_BYTES))),
             b.controls.map(|c| (c[1], Some(HEADER_BYTES))),
             b.kernel_half.map(|at| (at, KERNEL_HALF.checked_mul(8))),
@@ -1729,7 +1763,10 @@ impl<M: Mem> Kernel<M> {
             make.or(is),
         )?;
         self.set_word(d, slot::DEPTH, u64::from(depth))?;
-        if inside.kind(&self.mem)? == ObjectType::Thread {
+        if matches!(
+            inside.kind(&self.mem)?,
+            ObjectType::Thread | ObjectType::IrqHandler
+        ) {
             d.set_holder(&mut self.mem, Some(inside))?;
         }
         self.link_first_child(s, d)?;
@@ -1962,6 +1999,7 @@ impl<M: Mem> Kernel<M> {
             ObjectType::Endpoint if size_bits == 0 => ENDPOINT_BITS,
             ObjectType::Reply if size_bits == 0 => REPLY_BITS,
             ObjectType::Notification if size_bits == 0 => NOTIFICATION_BITS,
+            ObjectType::IrqHandler if size_bits == 0 => IRQ_HANDLER_BITS,
             _ => return Err(Error::BadArgument.into()),
         };
         if bits > ubits {

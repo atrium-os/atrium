@@ -130,6 +130,7 @@ impl World {
                 devices: &[],
                 cores: None,
                 kernel_half: None,
+                irq_control: None,
                 groups: None,
                 owned: &[],
                 more: &[],

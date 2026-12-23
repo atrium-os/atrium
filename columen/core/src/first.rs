@@ -255,6 +255,8 @@ mod tests {
         fn registers_ok(words: &[u64]) -> bool {
             words.first() != Some(&REFUSED)
         }
+        fn irq_set(&mut self, _: &crate::object::Irq, _: bool) {}
+        fn irq_forget(&mut self, _: &crate::object::Irq) {}
     }
 
     struct World {
@@ -299,6 +301,7 @@ mod tests {
             devices: &[],
             cores: None,
             kernel_half: None,
+            irq_control: None,
             groups: None,
             owned: &[],
             more: &[],

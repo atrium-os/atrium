@@ -833,6 +833,14 @@ impl<C: Cpu> Hardware for Machine<C> {
     fn registers_ok(words: &[u64]) -> bool {
         registers::from_words(words).is_some_and(|given| registers::clean(&given).is_ok())
     }
+
+    // The interrupt table of a group and the vectors of a core are
+    // the next step of the hardware layer (design §5e, H5-16): until
+    // then the kernel is given no vectors, so no handler is made and
+    // neither of these is reached.
+    fn irq_set(&mut self, _: &columen_core::Irq, _: bool) {}
+
+    fn irq_forget(&mut self, _: &columen_core::Irq) {}
 }
 
 #[cfg(test)]
@@ -970,6 +978,7 @@ mod tests {
             devices: &[],
             cores: None,
             kernel_half: None,
+            irq_control: None,
             groups: None,
             owned: &[],
             more: &[],

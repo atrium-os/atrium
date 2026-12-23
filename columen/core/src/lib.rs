@@ -31,6 +31,7 @@ mod first;
 mod frames;
 mod grants;
 mod handle;
+mod irq;
 mod kernel;
 mod layout;
 mod mem;
@@ -45,14 +46,16 @@ mod wait;
 pub use addr::Reach;
 pub use check::Keys;
 pub use cores::{
-    CoreMemory, Hardware, Named, Ran, RecordView, RunView, Trapped, RECORD_FULL, STEP_MOST,
+    CoreMemory, Hardware, Named, Ran, RecordView, RunView, Trapped, MOST_VECTORS, RECORD_FULL,
+    STEP_MOST,
 };
 pub use first::{First, REGISTER_WORDS};
 pub use handle::{CapWord, DevicePlace, GrantFor, Header, MapRecord, NewHeader, SlotAt};
+pub use irq::{Arrived, IRQ_ENTRIES, MOST_SPAN, MOST_UNANSWERED};
 pub use kernel::{
     Boot, DeviceMemory, GroupSet, Groups, Kernel, MoreMemory, Owned, Progress, SlotLinks, SlotName,
-    Stop, BOOT_UNTYPED_INDEX, ENDPOINT_BITS, MAX_CNODE_SLOT_BITS, MAX_DEPTH, MAX_RETYPE,
-    MAX_UNTYPED_BITS, MIN_UNTYPED_BITS, MOST_GROUPS, NOTIFICATION_BITS, REPLY_BITS,
+    Stop, BOOT_UNTYPED_INDEX, ENDPOINT_BITS, IRQ_HANDLER_BITS, MAX_CNODE_SLOT_BITS, MAX_DEPTH,
+    MAX_RETYPE, MAX_UNTYPED_BITS, MIN_UNTYPED_BITS, MOST_GROUPS, NOTIFICATION_BITS, REPLY_BITS,
     ROOT_CNODE_INDEX, SCHED_CONTEXT_BITS, THREAD_BITS, THREAD_EXTENDED, THREAD_REGISTERS,
 };
 pub use layout::{
@@ -60,7 +63,7 @@ pub use layout::{
 };
 pub use mem::{ArrayMem, Fault, Fenced, Mem, Phys};
 pub use notify::{Signalled, Waited};
-pub use object::{Place, TrapPage, Waiting};
+pub use object::{Irq, IrqState, Place, TrapPage, Waiting};
 pub use ready::MOST_STOOD_DOWN;
 
 /// Whether this build has the calls that put a thread a caller

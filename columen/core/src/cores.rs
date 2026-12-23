@@ -56,6 +56,7 @@ use crate::handle::{CapWord, Header, MapRecord};
 use crate::kernel::{Budget, GroupSet, Halt, Kernel, Progress, Stop};
 use crate::layout::{core_block as cb, slot, ADDRESS, MAX_CORES};
 use crate::mem::{Fault, Mem, Phys};
+use crate::object::Irq;
 use crate::object::TrapPage;
 use crate::pte;
 use columen_abi::{Access, ObjectType, MAX_TABLE_LEVELS};
@@ -68,6 +69,8 @@ pub const STEP_MOST: u8 = 3;
 /// The number of entries at which a record is full, unless boot says
 /// otherwise.
 pub const RECORD_FULL: u8 = 16;
+/// The most vectors a core has for interrupt handlers.
+pub const MOST_VECTORS: u8 = 128;
 
 /// The memory for the cores' blocks, for [`Boot`](crate::Boot).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -78,6 +81,10 @@ pub struct CoreMemory {
     pub cores: u8,
     /// How many entries make a record full: at least 1.
     pub record_full: u8,
+    /// How many vectors each core has for interrupt handlers: up to
+    /// [`MOST_VECTORS`], and 0 where no device's interrupt reaches
+    /// anyone.
+    pub vectors: u8,
 }
 
 impl CoreMemory {
@@ -101,9 +108,16 @@ impl CoreMemory {
         cb::FIRST_ENTRY.saturating_add(self.room().saturating_mul(cb::ENTRY_WORDS))
     }
 
-    fn block_words(&self) -> u64 {
+    /// Where in a block the words of the core's vectors begin: the
+    /// record ends here.
+    fn first_vector(&self) -> u64 {
         self.first_name()
             .saturating_add(self.names().saturating_mul(cb::NAME_WORDS))
+    }
+
+    fn block_words(&self) -> u64 {
+        self.first_vector()
+            .saturating_add(u64::from(self.vectors).saturating_mul(cb::VECTOR_WORDS))
     }
 
     /// How many words the blocks of all the cores take.
@@ -113,7 +127,10 @@ impl CoreMemory {
     }
 
     pub(crate) fn valid(&self) -> bool {
-        (1..=MAX_CORES).contains(&self.cores) && self.record_full >= 1 && self.room() < 256
+        (1..=MAX_CORES).contains(&self.cores)
+            && self.record_full >= 1
+            && self.room() < 256
+            && self.vectors <= MOST_VECTORS
     }
 }
 
@@ -195,6 +212,17 @@ pub trait Hardware {
     /// not know what they mean; it asks here before it keeps any
     /// (`Thread.WriteRegisters`), whoever makes the call.
     fn registers_ok(words: &[u64]) -> bool;
+    /// From now on what a device of the group asks for by the entries
+    /// `irq.index` and the `irq.count - 1` after it of the group's
+    /// interrupt table arrives at `irq.vector` of core `irq.core`
+    /// (`on`), or is refused (not `on`). Written to the table at
+    /// once. What the IOMMU has read of the entries before, it may go
+    /// by until it is told to forget ([`Hardware::irq_forget`]).
+    fn irq_set(&mut self, irq: &Irq, on: bool);
+    /// Tell the IOMMU to forget what it has read of these entries of
+    /// the group's interrupt table. It has when it says so, as for
+    /// [`Hardware::device_forget`].
+    fn irq_forget(&mut self, irq: &Irq);
 }
 
 /// The hardware of a core that has not started: there is nothing to
@@ -217,6 +245,8 @@ impl Hardware for Never {
     fn registers_ok(_: &[u64]) -> bool {
         false
     }
+    fn irq_set(&mut self, _: &Irq, _: bool) {}
+    fn irq_forget(&mut self, _: &Irq) {}
 }
 
 /// How a call made by a core ended.
@@ -302,6 +332,7 @@ pub enum Named {
     Mapping { of: u64, placed: bool },
     Table(u64),
     Space(u64),
+    Handler(u64),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -309,6 +340,9 @@ enum What {
     Mapping,
     Table,
     Space,
+    /// An interrupt handler that was unbound: `vaddr` is what it was
+    /// bound to, as its header said it.
+    Handler,
 }
 
 /// One entry of a record.
@@ -384,6 +418,7 @@ impl<M: Mem> Kernel<M> {
             cb::MAPPING => What::Mapping,
             cb::TABLE => What::Table,
             cb::SPACE => What::Space,
+            cb::HANDLER => What::Handler,
             _ => return Err(corrupt),
         };
         let space = self.block_word(at, cb::IN_SPACE)?;
@@ -413,6 +448,7 @@ impl<M: Mem> Kernel<M> {
             What::Mapping => cb::MAPPING,
             What::Table => cb::TABLE,
             What::Space => cb::SPACE,
+            What::Handler => cb::HANDLER,
         };
         let w = ADDRESS
             .set(0, e.object)
@@ -568,6 +604,98 @@ impl<M: Mem> Kernel<M> {
             self.release(h)?;
         }
         Ok(())
+    }
+
+    // ---- a core's vectors ----
+
+    /// The vector the core's next interrupt handler is looked for
+    /// from, to read from outside.
+    ///
+    /// # Errors
+    /// `BadAddress` if there is no such core.
+    pub fn vector_turn(&self, core: u32) -> Result<u64, Fault> {
+        let block = self.block(core)?;
+        self.block_word(block, cb::VECTOR_TURN)
+    }
+
+    fn vector_at(&self, core: u32, vector: u8) -> Result<Phys, Fault> {
+        let block = self.block(core)?;
+        let bad = Fault::BadAddress(u64::from(vector));
+        let config = self.cores.ok_or(bad)?;
+        if vector >= config.vectors {
+            return Err(bad);
+        }
+        u64::from(vector)
+            .checked_mul(cb::VECTOR_WORDS)
+            .and_then(|n| n.checked_add(config.first_vector()))
+            .and_then(|n| block.word(n))
+            .ok_or(bad)
+    }
+
+    /// The handler that interrupts arriving at the core's vector are
+    /// for, as the core's block names it: by header and birth stamp.
+    ///
+    /// # Errors
+    /// `BadAddress` if there is no such core or vector.
+    pub fn vector_names(&self, core: u32, vector: u8) -> Result<Option<(u64, u64)>, Fault> {
+        let at = self.vector_at(core, vector)?;
+        let h = self.mem.load(at)?;
+        let born = self.block_word(at, 1)?;
+        Ok((h != 0).then_some((h, born)))
+    }
+
+    pub(crate) fn set_vector(
+        &mut self,
+        core: u32,
+        vector: u8,
+        to: Option<Header>,
+    ) -> Result<(), Fault> {
+        let at = self.vector_at(core, vector)?;
+        let (h, born) = match to {
+            Some(h) => (h.at().raw(), h.born(&self.mem)?),
+            None => (0, 0),
+        };
+        self.mem.store(at, h)?;
+        self.set_block_word(at, 1, born)
+    }
+
+    /// A handler is unbound: the IOMMU may remember its entries, and
+    /// its core takes what arrives at its vector for its, until each
+    /// has answered. The handler stays until then.
+    pub(crate) fn note_handler(&mut self, h: Header, irq: &Irq) -> Result<(), Fault> {
+        if self.cores.is_none() {
+            return Ok(());
+        }
+        let born = h.born(&self.mem)?;
+        let mut e = Self::bare(What::Handler, h, born, true);
+        e.vaddr = irq.word().ok_or(Fault::Corrupt(h.at()))?;
+        self.name(e)
+    }
+
+    /// Whether a record that is not yet retired keeps the core's
+    /// vector, or an entry of the group's interrupt table: it names a
+    /// handler that was bound to it.
+    pub(crate) fn irq_kept(&self, irq: &Irq) -> Result<bool, Fault> {
+        for core in self.telling() {
+            let block = self.block(core)?;
+            if !self.has_record(block)? {
+                continue;
+            }
+            for i in 0..self.entries(block)? {
+                let e = self.entry(block, i)?;
+                if e.what != What::Handler {
+                    continue;
+                }
+                let was = Irq::of_word(e.vaddr)
+                    .ok()
+                    .flatten()
+                    .ok_or(Fault::Corrupt(block))?;
+                if was.group == irq.group || (was.core == irq.core && was.vector == irq.vector) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     // ---- writing the record ----
@@ -887,6 +1015,7 @@ impl<M: Mem> Kernel<M> {
             },
             What::Table => Named::Table(e.object),
             What::Space => Named::Space(e.object),
+            What::Handler => Named::Handler(e.object),
         })
     }
 
@@ -1631,7 +1760,7 @@ impl<M: Mem> Kernel<M> {
     /// `devices`, tell the IOMMU instead of nothing for what is a
     /// device's.
     fn forget_all<H: Hardware>(
-        &self,
+        &mut self,
         core: u32,
         block: Phys,
         hw: &mut H,
@@ -1639,12 +1768,31 @@ impl<M: Mem> Kernel<M> {
     ) -> Result<(), Fault> {
         for i in 0..self.entries(block)? {
             let e = self.entry(block, i)?;
+            if e.what == What::Handler {
+                let irq = Irq::of_word(e.vaddr)
+                    .ok()
+                    .flatten()
+                    .ok_or(Fault::Corrupt(block))?;
+                // The core the handler's interrupts arrived on no
+                // longer takes what arrives at the vector for the
+                // handler's.
+                if u32::from(irq.core) == core
+                    && self.vector_names(core, irq.vector)? == Some((e.object, e.born))
+                {
+                    self.set_vector(core, irq.vector, None)?;
+                }
+                if devices {
+                    hw.irq_set(&irq, false);
+                    hw.irq_forget(&irq);
+                }
+                continue;
+            }
             // A table's removal is told by the entry for its address
             // space. A table with no such entry was cut loose earlier:
             // whoever answers this record has answered that removal.
             // The same holds for a mapping that led nowhere.
             let (space, born) = match e.what {
-                What::Table => continue,
+                What::Table | What::Handler => continue,
                 What::Space => (e.object, e.born),
                 What::Mapping if !e.placed => continue,
                 What::Mapping => (e.space, e.space_born),
@@ -1912,7 +2060,7 @@ impl<M: Mem> Kernel<M> {
         self.mem.zero(block, cb::STARTED)?;
         let first = block.word(cb::FIRST_ENTRY).ok_or(corrupt)?;
         let rest = config
-            .block_words()
+            .first_vector()
             .checked_sub(cb::FIRST_ENTRY)
             .ok_or(corrupt)?;
         self.mem.zero(first, rest)?;
@@ -1954,8 +2102,10 @@ mod tests {
                 base: at(cores),
                 cores: 2,
                 record_full: 2,
+                vectors: 2,
             }),
             kernel_half: None,
+            irq_control: None,
             groups: None,
             owned: &[],
             more: &[],

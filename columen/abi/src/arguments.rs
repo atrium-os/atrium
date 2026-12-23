@@ -247,8 +247,9 @@ pub const LAYOUTS: &[Layout] = &[
     row(Method::CNodeMove, Use, &[Slot(Take), Index(Place)]),
     row(Method::CNodeDelete, Use, &[Index(Remove)]),
     row(Method::CNodeRevoke, Use, &[Index(Revoke)]),
-    not_yet(Method::IrqHandlerSetNotification),
-    not_yet(Method::IrqHandlerAck),
+    // The notification.
+    row(Method::IrqHandlerSetNotification, Use, &[Slot(Use)]),
+    row(Method::IrqHandlerAck, Use, &[]),
     not_yet(Method::IrqHandlerSetAffinity),
     not_yet(Method::IrqHandlerSetWake),
     // The device.
@@ -281,7 +282,13 @@ pub const LAYOUTS: &[Layout] = &[
     ),
     // The number of the group; where the capability to its device goes.
     row(Method::IommuControlIssueDevice, Use, &[Value, Slot(Place)]),
-    not_yet(Method::IrqControlIssueHandler),
+    // The untyped memory; the device; the first entry of the group's
+    // table; how many; the core; where the capability goes.
+    row(
+        Method::IrqControlIssueHandler,
+        Use,
+        &[Slot(Use), Slot(Use), Value, Value, Value, Slot(Place)],
+    ),
     // The SchedContext; whether it has time (1) or none (0); the
     // core the time is on, which is the core its thread runs on.
     row(

@@ -40,6 +40,9 @@ pub const EXEC_GRANT_BITS: u8 = 4;
 /// log2 of the size of a thread: registers and floating-point state,
 /// two pages.
 pub const THREAD_BITS: u8 = 13;
+/// An interrupt handler is 512 bytes: the kernel's own slot and its
+/// two, as a thread has them.
+pub const IRQ_HANDLER_BITS: u8 = 9;
 /// log2 of the size of a SchedContext.
 pub const SCHED_CONTEXT_BITS: u8 = 7;
 /// Size of a Reply object, as a power of two.
@@ -164,7 +167,7 @@ impl Kind {
             | Kind::SchedControl
             | Kind::Device
             | Kind::IrqControl => Some(EXEC_GRANT_BITS),
-            Kind::IrqHandler => Some(NOTIFICATION_BITS),
+            Kind::IrqHandler => Some(IRQ_HANDLER_BITS),
             Kind::Thread => Some(THREAD_BITS),
             Kind::SchedContext => Some(SCHED_CONTEXT_BITS),
             Kind::Reply => Some(REPLY_BITS),
@@ -741,6 +744,9 @@ pub struct State<const OBJS: usize, const CN: usize> {
     /// given out: they go round, so one given back is the last to be
     /// given again.
     pub(crate) vector_turn: [u8; crate::irq::MOST_CORES],
+    /// How many cores there are for a handler's interrupts to arrive
+    /// on.
+    pub(crate) handler_cores: u8,
     /// The next turn to give out in a queue of ready threads.
     pub(crate) turn: u64,
     /// Whether the queues of ready threads are kept
@@ -810,6 +816,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             moved: [0; 4],
             vectors: crate::irq::VECTORS,
             vector_turn: [0; crate::irq::MOST_CORES],
+            handler_cores: crate::irq::MOST_CORES_U8,
             turn: 0,
             queues: false,
         };

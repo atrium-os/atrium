@@ -303,6 +303,9 @@ impl<M: Mem> Kernel<M> {
         if kind == ObjectType::Device {
             return self.detach_device(h, true);
         }
+        if kind == ObjectType::IrqHandler {
+            return self.detach_handler(h, rounds);
+        }
         if kind != ObjectType::PageTable {
             return Ok(());
         }

@@ -172,6 +172,25 @@ pub(crate) mod header {
     pub(crate) const EXECUTORS_WORD: u64 = KIND_B;
     pub(crate) const EXECUTORS: Field = Field::new(0, 32);
 
+    /// Interrupt handler: what it is bound to (all zero for nothing):
+    /// the group of devices, the first entry of the group's table and
+    /// how many entries, the core its interrupts arrive on and which
+    /// of that core's vectors they arrive at.
+    pub(crate) const IRQ: u64 = KIND_A;
+    pub(crate) const IRQ_BOUND: Field = flag(0);
+    pub(crate) const IRQ_GROUP: Field = Field::new(1, 12);
+    pub(crate) const IRQ_INDEX: Field = Field::new(13, 7);
+    pub(crate) const IRQ_COUNT: Field = Field::new(20, 6);
+    pub(crate) const IRQ_CORE: Field = Field::new(26, 6);
+    pub(crate) const IRQ_VECTOR: Field = Field::new(32, 8);
+    /// Interrupt handler: whether an arrival is unacknowledged, how
+    /// many more came since, and whether its entries are switched off
+    /// for that.
+    pub(crate) const IRQ_STATE: u64 = KIND_B;
+    pub(crate) const IRQ_PENDING: Field = flag(0);
+    pub(crate) const IRQ_STORMED: Field = flag(1);
+    pub(crate) const IRQ_ARRIVALS: Field = Field::new(8, 8);
+
     /// SchedContext: the header of the thread it is bound to, and
     /// whether the SchedControl has put time in it.
     pub(crate) const BOUND_THREAD: u64 = KIND_A;
@@ -364,6 +383,21 @@ pub(crate) mod thread {
     const _: () = assert!(super::MAX_CORES < 1 << 6);
 }
 
+/// An interrupt handler's body: the kernel's own slot, the slot of
+/// its copy of the capability to its device and the slot of its copy
+/// of the capability to its notification, as the first three slots of
+/// a CNode would lie. The rest is spare.
+pub(crate) mod handler {
+    use super::SLOT_WORDS;
+    /// The slots a handler has, the kernel's own included.
+    pub(crate) const SLOTS: u32 = 3;
+    /// The index of the slot that holds its device's capability.
+    pub(crate) const DEVICE: u32 = 1;
+    /// The index of the slot that holds its notification's.
+    pub(crate) const NOTIFICATION: u32 = 2;
+    const _: () = assert!(3 * SLOT_WORDS * 8 <= 1 << crate::kernel::IRQ_HANDLER_BITS);
+}
+
 /// An endpoint's body: the kernel's own slot, as the first slot of a
 /// CNode, and the two ends of its queue.
 pub(crate) mod endpoint {
@@ -422,11 +456,19 @@ pub(crate) mod core_block {
     pub(crate) const READY_HEAD: u64 = 12;
     pub(crate) const READY_TAIL: u64 = 13;
     pub(crate) const IDLE: u64 = 14;
+    /// Word 15, which stays too: the vector the core's next interrupt
+    /// handler is looked for from.
+    pub(crate) const VECTOR_TURN: u64 = 15;
     /// The entries follow, each of this many words. After the room
     /// for entries come the threads the record names: for each, its
     /// header and its birth stamp.
     pub(crate) const FIRST_ENTRY: u64 = 16;
     pub(crate) const NAME_WORDS: u64 = 2;
+    /// After the names, and no part of the record: for each of the
+    /// core's vectors for interrupt handlers the handler that
+    /// interrupts arriving there are for, by header and birth stamp, 0
+    /// for none.
+    pub(crate) const VECTOR_WORDS: u64 = 2;
     pub(crate) const ENTRY_WORDS: u64 = 6;
     /// An entry's word 0: the header of the object it holds (a frame,
     /// or for a frame of device memory its device untyped object; a
@@ -434,6 +476,9 @@ pub(crate) mod core_block {
     /// and for a mapping how the frame was mapped.
     pub(crate) const OBJECT: u64 = 0;
     pub(crate) const WHAT: Field = Field::new(52, 2);
+    /// An interrupt handler that was unbound: its word 4 says from
+    /// what, as the handler's own header said it.
+    pub(crate) const HANDLER: u64 = 0;
     pub(crate) const MAPPING: u64 = 1;
     pub(crate) const TABLE: u64 = 2;
     pub(crate) const SPACE: u64 = 3;

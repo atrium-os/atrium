@@ -2804,6 +2804,8 @@ mod first_cell {
         fn registers_ok(_: &[u64]) -> bool {
             true
         }
+        fn irq_set(&mut self, _: &columen_core::Irq, _: bool) {}
+        fn irq_forget(&mut self, _: &columen_core::Irq) {}
     }
 
     /// The machine as the image has it, for what it says of a
@@ -3204,6 +3206,7 @@ mod first_cell {
                 What::SchedControl => ObjectType::SchedControl,
                 What::ExecGrant | What::Ticket => ObjectType::ExecGrant,
                 What::IommuControl => ObjectType::IommuControl,
+                What::IrqControl => ObjectType::IrqControl,
                 What::PageTable => ObjectType::PageTable,
                 What::Image | What::Stack | What::Info | What::TrapPage | What::Seed => {
                     ObjectType::Frame
@@ -3263,6 +3266,7 @@ mod first_cell {
             What::SchedControl,
             What::ExecGrant,
             What::IommuControl,
+            What::IrqControl,
             What::Info,
             What::TrapPage,
             What::Seed,
@@ -4054,6 +4058,74 @@ mod first_cell {
         let kept = super::kept_functions(&w.m, w.b.facts.started.unwrap().kept);
         let number = kept.iter().find(|f| f.group == 0).unwrap().id;
         (domain, device, number)
+    }
+
+    /// A program reaches the calls about interrupts. The IrqControl
+    /// capability is among those the root task is told of. Each word
+    /// of `IssueHandler` is read as its row says; with everything
+    /// else right the answer is `NoVector`, because this kernel gives
+    /// its cores no vectors until the hardware layer delivers a
+    /// device's interrupt. So no handler exists, and the two calls
+    /// made on one are refused by kind.
+    #[test]
+    fn a_program_reaches_the_calls_about_interrupts() {
+        let mut w = runs_with_an_iommu();
+        let (_, device, _) = with_a_device(&mut w);
+        let untyped = w.cell.from;
+        let [control, iommu] = [w.b.told.controls[3], w.b.told.controls[1]];
+        let [handler, bell] = w.free(2)[..] else {
+            panic!()
+        };
+        let kind = u64::from(ObjectType::Notification.raw());
+        assert_eq!(
+            w.call(untyped, Method::UntypedRetype, &[kind, 0, root(bell)]),
+            0
+        );
+        let issue =
+            |w: &mut Runs, words: &[u64]| w.call(control, Method::IrqControlIssueHandler, words);
+        let right = [root(untyped), root(device), 0, 1, 0, root(handler)];
+        assert_eq!(issue(&mut w, &right), error(Error::NoVector));
+        // One word too few.
+        assert_eq!(issue(&mut w, &right[..5]), error(Error::BadArgument));
+        for (word, with, answer) in [
+            (1, root(bell), Error::WrongKind),
+            (1, root(handler), Error::EmptySlot),
+            (2, 64, Error::BadArgument),
+            (2, 1 << 8, Error::BadArgument),
+            (3, 0, Error::BadArgument),
+            (3, 3, Error::BadArgument),
+            (3, 64, Error::BadArgument),
+            (4, 1 << 8, Error::BadArgument),
+            (4, 255, Error::BadArgument),
+        ] {
+            let mut words = right;
+            words[word] = with;
+            assert_eq!(issue(&mut w, &words), error(answer), "word {word} = {with}");
+        }
+        // An entry that is no multiple of the count.
+        let mut odd = right;
+        (odd[2], odd[3]) = (1, 2);
+        assert_eq!(issue(&mut w, &odd), error(Error::BadArgument));
+        // The vector is looked for before the memory and the slot the
+        // handler would go to are judged, as in the model.
+        for word in [0, 5] {
+            let mut words = right;
+            words[word] = root(bell);
+            assert_eq!(issue(&mut w, &words), error(Error::NoVector));
+        }
+        // Made on something that is not the control, and the calls of
+        // a handler made on something that is no handler.
+        assert_eq!(
+            w.call(iommu, Method::IrqControlIssueHandler, &right),
+            error(Error::BadMethod)
+        );
+        for (method, words) in [
+            (Method::IrqHandlerSetNotification, &[root(bell)][..]),
+            (Method::IrqHandlerAck, &[][..]),
+        ] {
+            assert_eq!(w.call(control, method, words), error(Error::BadMethod));
+            assert_eq!(w.call(bell, method, words), error(Error::BadMethod));
+        }
     }
 
     /// The first two words of a function's entry in the unit's table.
@@ -6526,8 +6598,14 @@ fn the_root_task_is_handed_the_registers_of_devices_and_configuration_space_in_p
     for index in t.free_slots.0..t.free_slots.1 {
         assert!(slot_of(index).is_none(), "{index}");
     }
-    // The slot before the empty ones' end is the last range's.
-    assert!(slots.contains(&t.free_slots.1));
+    // The slot at the empty ones' end is the IrqControl's, and the
+    // one after it the last range's.
+    assert_eq!(t.free_slots.1, t.controls[3]);
+    assert_eq!(
+        slot_of(t.controls[3]).unwrap().kind,
+        columen_abi::ObjectType::IrqControl
+    );
+    assert!(slots.contains(&(t.free_slots.1 + 1)));
 }
 
 /// An IVHD block with more device entries after its own.

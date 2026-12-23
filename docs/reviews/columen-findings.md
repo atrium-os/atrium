@@ -3985,6 +3985,46 @@ Review of 2de36fe (no High). Asked for and built:
     machine. Not in the model:
     spans longer than one entry under the IOMMU's memory (each index
     is remembered alone), `SetAffinity`, pins of the I/O controller.
+  - **Interrupts for drivers in `columen-core` (mine, 2026-12-23; not
+    reviewed).** `core/src/irq.rs`, `core/src/cores.rs`, the three
+    calls in `kernel/src/call.rs`: hal spec §5e, "H5-16 as built in
+    `columen-core`". **A change from the shape the review saw, for the
+    review to judge:** there is no per-core page read without the
+    lock. Every arrival takes the kernel's lock (`Kernel::arrive`);
+    the handler a vector is for is two words in the core's own block,
+    written and cleared under the lock; pending, the count and the
+    storm mark are in the handler's header. The review's conditions
+    (1) and (2) were about the unlocked reader and are met by there
+    being none; the lockstep refinement map the review asked for is
+    then the plain comparison of handler state and vector words after
+    every step. Condition (3) holds and is tested: six handlers
+    revoked with their Device go two to a record. Condition (4):
+    `IrqControl` is the right to take the vectors of any core (kernel
+    spec §3.2). **Found by the comparison, in the model:** (a) the
+    model named an unbound handler's group among the groups whose
+    Device the IOMMU was told of, so `IssueDevice` was `Busy` where
+    the kernel is not: the model keeps the two apart now
+    (`irq_groups`); (b) a Device that goes together with its domain
+    in one call: the kernel marks the group told and `IssueDevice` is
+    `Busy` until the IOMMU has answered, the model answered `Done`:
+    the kernel is right, the model names the group now; (c) the
+    model's record weight did not count handlers; (d) the model
+    checked nothing of the core named at `IssueHandler`
+    (`handler_cores`). **Open, Low:** `AlreadyBound` looks at every
+    vector of every core under the lock; `Ack` answers with the
+    status alone, since a call has no word for an answer yet, so a
+    driver is not told that its entries had been off; the kernel
+    crate gives its cores no vectors until the hardware layer
+    delivers a device's interrupt, so in an image `IssueHandler`
+    answers `NoVector` (tested as that). **Plants:** 26 in the
+    kernel's code and the mock machine, 25 found by the lockstep
+    tests; the one not found takes away the comparison of the core
+    and vector in `arrive`, which nothing reaches (a vector's words
+    name a handler only while it is bound there or a record holds
+    it): kept as a second check. One plant (a vector given before
+    the record is retired, with the group rule left on) was found
+    only after a hand case was added for it. The model's 21 plants
+    are found again after its changes.
   - **The smoke run under Vaahana (mine, 2026-12-23; Shankar: Columen
     uses Vaahana instead of QEMU).** `scripts/columen-smoke.sh`
     boots under Vaahana with KVM where there is KVM and falls back

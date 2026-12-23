@@ -276,9 +276,9 @@ pub struct Told {
     /// The first slot of the root CNode with nothing in it, and the
     /// slot after the last such.
     pub free_slots: (u32, u32),
-    /// The slots of the SchedControl, the IommuControl and the
-    /// ExecGrant.
-    pub controls: [u32; 3],
+    /// The slots of the SchedControl, the IommuControl, the
+    /// ExecGrant and the IrqControl.
+    pub controls: [u32; 4],
     /// The ranges of registers of devices, each with the slot of its
     /// untyped object.
     pub devices: [told::Device; handed::MOST_RANGES],
@@ -1192,6 +1192,7 @@ pub fn boot<P: Platform>(
         base,
         cores: core_count,
         record_full: RECORD_FULL,
+        vectors: 0,
     };
     let root_bytes = bytes_of(ROOT_SLOT_BITS).saturating_mul(SLOT_BYTES);
     let header_room = u64::try_from(MOST_BLOCKS)
@@ -1404,6 +1405,9 @@ pub fn boot<P: Platform>(
         devices: device_memory,
         cores: Some(core_memory(core_base)),
         kernel_half: Some(template),
+        // After the headers of the blocks, before those of the
+        // device ranges.
+        irq_control: Some(header(MOST_BLOCKS.saturating_add(5))?),
         groups: group_base.map(|base| Groups {
             base,
             count: places,
@@ -1429,18 +1433,17 @@ pub fn boot<P: Platform>(
         lost,
         task,
         // The ranges of device memory after the first take the slots
-        // downwards from the one before the SchedControl's.
+        // downwards from the one before the SchedControl's, and the
+        // IrqControl the one below them.
         free_slots: (
             boot.memory_index_of(u32::try_from(more.len()).map_err(|_| Stopped::NoMemory)?),
-            boot.sched_control_index().saturating_sub(
-                u32::try_from(device_memory.len().saturating_sub(1))
-                    .map_err(|_| Stopped::NoMemory)?,
-            ),
+            boot.irq_control_index(),
         ),
         controls: [
             boot.sched_control_index(),
             boot.iommu_control_index(),
             boot.exec_grant_index(),
+            boot.irq_control_index(),
         ],
         devices: [told::Device {
             base: 0,

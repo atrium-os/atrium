@@ -131,6 +131,8 @@ numbered! {
         /// capability to it, and the words are nowhere else: they
         /// share no input with the kernel's own key.
         Seed = 14, "seed";
+        /// The IrqControl object.
+        IrqControl = 15, "irq control";
     }
 }
 
