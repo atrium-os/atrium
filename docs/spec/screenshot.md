@@ -474,3 +474,17 @@ app's switch: turning a grant on through an app (screenshots, network,
 hosts) should spend an APPROVE press, as Delete does; today only
 launcher apps and the person's own uid may send `WorkspaceSet`.
 
+
+### The VM check (2026-12-23)
+
+`scripts/vm-screenshot-check.sh` (17 checks) PASSED 17/17 on run 4 (main
+4f019eb2d, amd64 KVM guest; evidence
+`~/atrium-vm/evidence/screenshot-2026-12-23-run4/` on girivs-ubuntu):
+Print Screen, Alt+Print Screen and the Shift+Print Screen overlay's Take
+(with its half-second hold-off and Cancel) each reach Screenshot in its own
+jail, and with its system grant revoked portcullisd refuses the picture and
+starts nothing. Runs 1 to 3 found: frescod gave forum-wm no press for
+presses over app windows, so Print Screen over an app never fired (WM
+subscribers now get `REAL_ELSEWHERE`, 997fa03ef); portcullisd mounted the
+document channel only for apps that open file types, so the pictures it
+handed over never arrived (`launch::receives_pictures`, 4082ee85b).
