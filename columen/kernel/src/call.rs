@@ -341,14 +341,18 @@ fn invoke<M: Mem, H: Hardware>(
             .map(done),
         Method::DmaDomainDetach => k.detach_from(on, m.slot(k, root, 0)?).map(done),
         Method::SchedControlConfigure => {
-            let time = match m.value(1)? {
-                0 => false,
-                1 => true,
-                _ => return Err(Error::BadArgument.into()),
-            };
-            let core = m.small::<u32>(2)?;
-            k.configure_sched_on(on, m.slot(k, root, 0)?, time, core)
-                .map(done)
+            let (budget, period) = (m.value(1)?, m.value(2)?);
+            let core = m.small::<u32>(3)?;
+            let sched = m.slot(k, root, 0)?;
+            // Time without an end is asked for by its name and by
+            // nothing else: a budget that is merely large is a
+            // budget, and is refused above its period.
+            match (budget, period) {
+                (columen_abi::ENDLESS, 0) => k.configure_sched_on(on, sched, true, core),
+                (columen_abi::ENDLESS, _) => Err(Error::BadArgument.into()),
+                _ => k.configure_budget(on, sched, budget, period, core),
+            }
+            .map(done)
         }
         Method::IrqControlIssueHandler => {
             let (untyped, device) = (m.slot(k, root, 0)?, m.slot(k, root, 1)?);
@@ -471,7 +475,8 @@ pub fn entered<M: Mem, C: Cpu>(
     mut other: impl FnMut(&Kernel<M>, &Registers) -> bool,
 ) -> Result<Went, Fault> {
     // The time, for every deadline the entry may look at or set.
-    k.advance(hw.time());
+    let began = hw.time();
+    k.advance(began);
     let at = match entry {
         Entry::Fault {
             vector,
@@ -496,11 +501,7 @@ pub fn entered<M: Mem, C: Cpu>(
             k.serve(core, hw)?;
             k.retimed(core, hw)?;
             hw.handled();
-            return Ok(if k.running(core)?.thread.is_some() {
-                Went::Back
-            } else {
-                Went::Idle
-            });
+            return interrupted(k, hw, core, began);
         }
         // The core's timer: the waits whose deadline has come end,
         // as many as one look may, and the timer is set for what is
@@ -509,11 +510,7 @@ pub fn entered<M: Mem, C: Cpu>(
         Entry::Interrupt(TIMER_VECTOR) => {
             k.expire(core, hw)?;
             hw.handled();
-            return Ok(if k.running(core)?.thread.is_some() {
-                Went::Back
-            } else {
-                Went::Idle
-            });
+            return interrupted(k, hw, core, began);
         }
         // An interrupt that went away before it was taken: nothing
         // is owed for it, and the controller is not told.
@@ -538,11 +535,7 @@ pub fn entered<M: Mem, C: Cpu>(
             };
             k.arrive(core, n, hw)?;
             hw.handled();
-            return Ok(if k.running(core)?.thread.is_some() {
-                Went::Back
-            } else {
-                Went::Idle
-            });
+            return interrupted(k, hw, core, began);
         }
         // Nothing else is asked of any device. One that
         // arrives all the same is not passed over in silence: the
@@ -597,6 +590,25 @@ pub fn entered<M: Mem, C: Cpu>(
         Ok(Ran::Waiting) => waited(k, hw, core, cores, pending),
         ran => answer(k, hw, core, ran, pending),
     }
+}
+
+/// Where an interrupt that the kernel has handled leaves the core.
+/// What the kernel did for it is not counted against the thread the
+/// core goes back to (kernel spec §8.2): the interrupt was a device's,
+/// another core's or the clock's, and a thread that is interrupted
+/// often would otherwise pay for its neighbours.
+fn interrupted<M: Mem, C: Cpu>(
+    k: &mut Kernel<M>,
+    hw: &mut Machine<C>,
+    core: u32,
+    began: u64,
+) -> Result<Went, Fault> {
+    if k.running(core)?.thread.is_none() {
+        return Ok(Went::Idle);
+    }
+    let now = hw.time();
+    k.uncounted(core, began, now, hw)?;
+    Ok(Went::Back)
 }
 
 /// What a look at a call that waits found.

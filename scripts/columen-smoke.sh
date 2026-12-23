@@ -25,7 +25,7 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin columen-smoke 160
+gate_begin columen-smoke 163
 
 ACCEL="${COLUMEN_ACCEL:-}"
 if [ -z "$ACCEL" ]; then
@@ -266,7 +266,8 @@ for name in call processors-run no-such-trap call-with-trap-flag user-single-ste
     call-outside-trap-page method-of-another-object empty-slot unmap-then-touch retype-map-write delete-then-touch \
     expect-outside-code second-core-runs second-core-stopped second-core-again signal-then-wait \
     same-core-yield-wait other-core-waits wait-for-other-core wait-times-out wait-deadline-passed \
-    signal-before-deadline other-core-times-out notification-deleted last-call; do
+    signal-before-deadline other-core-times-out budget-ends other-core-budget notification-deleted \
+    last-call; do
     check "the program's entry: $name" 1 "$(has "^COLUMEN-TEST $name ok\$")"
 done
 # With no IOMMU there is no group of devices, and the program is told
@@ -279,7 +280,13 @@ check "and there is no device for the program to drive" 1 "$(has '^COLUMEN-TEST 
 # going back to it; started again it runs again. Line by line in that
 # order.
 check "the kernel says how threads get a core" 1,1 \
-    "$(has "^columen: a thread runs on the core its time is on, from that core's queue;\$"),$(has '^columen: nothing moves it to another core and no clock takes the core from it yet$')"
+    "$(has "^columen: a thread runs on the core its time is on, from that core's queue;\$"),$(has "^columen: nothing moves it to another core; its budget's end takes the core from it\$")"
+# Time without an end is a core that can be kept for good, and the
+# kernel counts it for each core: when the program has ended, its own
+# thread's on the boot core and no other, whatever the tests made and
+# took away in between.
+check "time without an end is counted for each core, and only the program's own is left" 1 \
+    "$(has '^columen: TEST time without an end is in 1 on core 0; no more$')"
 a="$(where '^columen: TEST core 1 runs a thread from its queue$')"
 b="$(where '^COLUMEN-TEST second-core-runs ok$')"
 c="$(where '^columen: TEST core 1 runs no thread any more, and waits$')"

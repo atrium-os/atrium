@@ -4055,6 +4055,16 @@ Review of 2de36fe (no High). Asked for and built:
     at a touch of memory; the rule that a thread with a revoke
     can run, which a thread out of time need not). 21 of 22
     planted faults found; the one not found is named there.
+  - **Budgets in the hardware layer (mine, 2026-12-24; not
+    reviewed).** Hal spec §10y. `Configure(sched, budget,
+    period, core)`; time without an end only by its name
+    (`ENDLESS`, period nought), said in the ABI to be never
+    preempted, and counted for each core (the two conditions of
+    the model's review). An interrupt's time in the kernel is
+    charged to nobody. Root test with a thread that never
+    yields, on the program's core and on another. C-T-7 (no
+    TSC-deadline) is not in it: such a processor is refused at
+    boot by name; a timer for it is the next step.
   - **C-B-3 (Medium, reviewer, 2026-12-24; closed in the model
     and the kernel, not yet closed by the reviewer).** A thread
     out of time kept its revoke: the subtree stayed marked for a

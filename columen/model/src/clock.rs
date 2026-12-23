@@ -194,6 +194,21 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(())
     }
 
+    /// How many SchedContexts have time without an end on the core,
+    /// bound to a thread or not: time that no clock takes back.
+    #[must_use]
+    pub fn endless_on(&self, core: u8) -> usize {
+        self.objs
+            .iter()
+            .filter(|s| {
+                s.kind == Some(Kind::SchedContext)
+                    && s.budget
+                    && s.slice.is_none()
+                    && s.core == core
+            })
+            .count()
+    }
+
     /// The budget and the period of the SchedContext, if it has a
     /// budget.
     #[must_use]
