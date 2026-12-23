@@ -1515,9 +1515,19 @@ the review.
   accesses (said, counted, nothing stopped). In the emulator the test
   program has the device write to a page just taken out of its domain
   and then asks for the log: code 2, the device's number, and that
-  address or none. QEMU 11.0.3 logs the one refused transfer of eight
-  bytes twice and writes no address, so the test takes one to four
-  events and an address of nought (quirks Q-38 to Q-40).
+  address or none. QEMU's device writes its eight bytes as two
+  accesses of four, so there are two events, and the cloud's build of
+  QEMU writes no address, so the test takes one to four events and an
+  address of nought (quirks Q-38 to Q-40).
+  On the Ubuntu box under KVM (412578d, logs
+  `~/atrium-vm/columen-h4/committed-412578d/`): the test image with
+  the pins opened four times (3 processors three times, 16 once),
+  each to idle with `device-dma ok` and no line of events at boot;
+  QEMU's trace has the two refused accesses, at 0x1000000 and
+  0x1000004. The lock's longest hold by one entry in those runs was
+  2.2 to 2.7 million counts of the time counter; which entry it was
+  (an `Attach` with its configuration reads is the likely one) is
+  not yet measured apart.
 - *A group is issued again only when the IOMMU has answered.* The kernel
   keeps, beside each group's header, the number of the record that last told
   the IOMMU where the group stands. While the IOMMU has yet to answer that
