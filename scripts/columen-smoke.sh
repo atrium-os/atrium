@@ -19,7 +19,7 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin columen-smoke 126
+gate_begin columen-smoke 129
 
 OVMF_DIR="${OVMF_DIR:-/usr/share/OVMF}"
 QEMU="${COLUMEN_QEMU:-qemu-system-x86_64}"
@@ -282,7 +282,13 @@ check "the firmware's tables were in memory and no window was opened" 0 "$(has "
 # they name, as if no unit were there (quirk Q-33). `edu` is QEMU's
 # device for teaching, which copies to and from memory when told.
 IOMMU="${COLUMEN_SMOKE_IOMMU:--device amd-iommu,pt=off}"
-EXTRA="$IOMMU -device edu" boot "$LOADER" "$LOG.iommu"
+# The emulator writes down every message interrupt that reaches its
+# IOMMU and what became of it: that the device interrupted at all is
+# read there, since the program can only see that nothing arrived.
+TRACE="$LOG.iommu.trace"
+rm -f "$TRACE"
+EXTRA="$IOMMU -device edu -trace amdvi_ir_* -D $TRACE" boot "$LOADER" "$LOG.iommu"
+traced() { grep -c -e "$1" "$TRACE" 2>/dev/null || true; }
 check "with an IOMMU: the run ended through the exit port, booted" 33 "$code"
 check "the loader took bus mastering from the functions it found" 1 \
     "$(has '^columen-boot: bus mastering taken from [0-9][0-9]* of [1-9][0-9]* functions$')"
@@ -311,6 +317,12 @@ check "the kernel handed out the devices' registers and configuration space" 1 \
     "$(has '^columen: for the root task: [1-9][0-9]* ranges of device memory, 0 left out, [0-9]* registers passed over$')"
 check "a device copies to and from the one page its domain holds, and not when the page or the device is taken out" 1 \
     "$(has '^COLUMEN-TEST device-dma ok$')"
+check "the device was told to interrupt twice, and the program ran on" 1 \
+    "$(has '^COLUMEN-TEST device-interrupt none-arrived ok$')"
+check "both interrupts reached the IOMMU: one with a vector, one that cannot be masked" 1,1 \
+    "$(traced '^amdvi_ir_remap_msi_req addr 0xfee00000 data 0x51 '),$(traced '^amdvi_ir_remap_msi_req addr 0xfee00000 data 0x451 ')"
+check "the IOMMU refused both and let no interrupt through" 1,1,0 \
+    "$(traced '^amdvi_ir_target_abort '),$(traced '^amdvi_ir_err passthrough is not enabled'),$(traced '^amdvi_ir_remap_msi ')"
 check "the first program ran as before" 1 "$( [ "$(has '^COLUMEN-TEST .* ok$')" -ge 24 ] && has '^columen: idle' || echo 0)"
 
 WINDOW="$(sh "$ROOT/scripts/columen-image.sh" --smoke-window)" || gate_abort "the images did not build"

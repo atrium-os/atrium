@@ -443,6 +443,17 @@ mod test {
     /// How often the command register is read for a transfer to end.
     /// The device takes a tenth of a second of the machine's time.
     const EDU_LOOKS: u32 = 1 << 28;
+    /// In the command register: interrupt when the transfer is done.
+    const EDU_INTERRUPTS: u64 = 1 << 2;
+    /// The vector the device is told to interrupt with. Nothing in
+    /// the kernel serves it: one that arrives stops the machine.
+    const EDU_VECTOR: u16 = 0x51;
+    /// In a message interrupt's data: delivered as the interrupt
+    /// that cannot be masked, whatever the vector.
+    const UNMASKABLE: u16 = 4 << 8;
+    /// How often a register is read after the device interrupted,
+    /// for the interrupt to arrive if anything lets it.
+    const INTERRUPT_LOOKS: u32 = 1 << 12;
 
     /// What the transfer test has to work with.
     struct Driver {
@@ -504,14 +515,72 @@ mod test {
         /// One transfer of eight bytes by the device, and whether it
         /// said it was done.
         fn transfer(&self, registers: u64, from: u64, to: u64, to_memory: bool) -> bool {
+            self.transfer_with(registers, from, to, u64::from(to_memory) << 1)
+        }
+
+        fn transfer_with(&self, registers: u64, from: u64, to: u64, how: u64) -> bool {
             write(registers.wrapping_add(EDU_FROM), from);
             write(registers.wrapping_add(EDU_TO), to);
             write(registers.wrapping_add(EDU_COUNT), 8);
-            write(
-                registers.wrapping_add(EDU_COMMAND),
-                1 | u64::from(to_memory) << 1,
-            );
+            write(registers.wrapping_add(EDU_COMMAND), 1 | how);
             (0..EDU_LOOKS).any(|_| read(registers.wrapping_add(EDU_COMMAND)) & 1 == 0)
+        }
+
+        /// Have the device interrupt: its message interrupt is set
+        /// to `data` for the first processor and switched on, and
+        /// it copies eight bytes out of memory with an interrupt at
+        /// the end. Back when the interrupt has had its time to
+        /// arrive, with the message interrupt off again.
+        ///
+        /// The device must be allowed to start transfers: a message
+        /// interrupt is a write of the device's.
+        fn interrupt(&self, config_at: u64, registers: u64, data: u16) -> Result<(), (u64, u64)> {
+            // The list of what the device can do, for the entry
+            // that is the message interrupt (5).
+            if read32(config_at.wrapping_add(4)) >> 16 & 0x10 == 0 {
+                return Err((40, 0));
+            }
+            let mut at = u64::from(read32(config_at.wrapping_add(0x34)) & 0xfc);
+            let mut found = None;
+            for _ in 0..48 {
+                if at < 0x40 {
+                    break;
+                }
+                let head = read32(config_at.wrapping_add(at));
+                if head & 0xff == 5 {
+                    found = Some((config_at.wrapping_add(at), head >> 16));
+                    break;
+                }
+                at = u64::from(head >> 8 & 0xfc);
+            }
+            let Some((entry, control)) = found else {
+                return Err((41, 0));
+            };
+            let [low, high] = u16::try_from(control & 0xffff).unwrap_or(0).to_le_bytes();
+            let wide = low & 0x80 != 0;
+            // To the first processor, at the fixed address of
+            // message interrupts; what it carries, on an edge.
+            write16(entry.wrapping_add(4), 0);
+            write16(entry.wrapping_add(6), 0xfee0);
+            if wide {
+                write16(entry.wrapping_add(8), 0);
+                write16(entry.wrapping_add(10), 0);
+            }
+            write16(entry.wrapping_add(if wide { 12 } else { 8 }), data);
+            write16(entry.wrapping_add(2), u16::from_le_bytes([low | 1, high]));
+            if read32(entry) >> 16 & 1 == 0 {
+                return Err((42, u64::from(read32(entry))));
+            }
+            let done = self.transfer_with(registers, REACHED_AT, EDU_BUFFER, EDU_INTERRUPTS);
+            for _ in 0..INTERRUPT_LOOKS {
+                let _ = read(registers.wrapping_add(EDU_COMMAND));
+            }
+            write16(entry.wrapping_add(2), u16::from_le_bytes([low & !1, high]));
+            if done {
+                Ok(())
+            } else {
+                Err((43, 0))
+            }
         }
 
         /// A device does what its driver's domain lets it and
@@ -523,6 +592,11 @@ mod test {
         /// the domain, and when that call is back a copy to it
         /// writes nothing; put in again, a copy arrives; the group
         /// taken away from the domain, none does.
+        ///
+        /// Then the device is told to interrupt, and no interrupt
+        /// arrives: the entry of its group lets none through (H5-9).
+        /// That the device did interrupt is not seen from in here:
+        /// the smoke test reads it in the emulator's own trace.
         ///
         /// `Ok(false)` if there is no such device to drive.
         fn run(&mut self, info: &Info<'_>) -> Result<bool, (u64, u64)> {
@@ -691,6 +765,14 @@ mod test {
             if arrived != SENT {
                 return Err((28, arrived));
             }
+            // The device interrupts, with a vector and then as the
+            // interrupt that cannot be masked, and the program runs
+            // on: nothing of a device's gets past its group's entry.
+            self.interrupt(config_at, registers, EDU_VECTOR)?;
+            self.interrupt(config_at, registers, EDU_VECTOR | UNMASKABLE)?;
+            Line::new()
+                .text("device-interrupt none-arrived ok")
+                .say(self.kernel);
             // The group away from the domain: nothing arrives.
             self.did(29, domain, Method::DmaDomainDetach, &[at(device)])?;
             let kept = back(self, 30, 0x3333)?;
