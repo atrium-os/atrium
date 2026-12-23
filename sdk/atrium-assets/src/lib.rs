@@ -85,6 +85,63 @@ pub struct PictureSized {
     pub natural_height: u32,
 }
 
+/// [`DecodeSized`], asking also for what the picture's own data says of
+/// it (photos.md §3): when it was taken and how it is turned. A frame of
+/// version 3; a decoder older than this refuses it.
+#[derive(Message, Debug, Clone, PartialEq, Eq)]
+#[message(version = 3)]
+pub struct DecodeFacts {
+    #[message(min = 1, max = 4096)]
+    pub max_width: u32,
+    #[message(min = 1, max = 4096)]
+    pub max_height: u32,
+}
+
+/// The answer to [`DecodeFacts`]: a [`PictureSized`], the pixels as
+/// stored (not yet turned), with `taken`, the EXIF date and time it was
+/// taken, `YYYY:MM:DD HH:MM:SS` in the camera's own time or empty, and
+/// `orientation`, EXIF's 1 to 8 or 0 for none.
+#[derive(Message, Clone, PartialEq, Eq)]
+#[message(version = 3)]
+pub struct PictureFacts {
+    #[message(min = 1, max = 4096)]
+    pub width: u32,
+    #[message(min = 1, max = 4096)]
+    pub height: u32,
+    #[message(max_len = 67108864)]
+    pub rgba: Vec<u8>,
+    #[message(min = 1, max = 1048576)]
+    pub natural_width: u32,
+    #[message(min = 1, max = 1048576)]
+    pub natural_height: u32,
+    #[message(max_len = 19)]
+    pub taken: String,
+    #[message(min = 0, max = 8)]
+    pub orientation: u32,
+}
+
+impl std::fmt::Debug for PictureFacts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PictureFacts {}x{} of {}x{} taken {:?} orientation {} ({} bytes)",
+            self.width, self.height, self.natural_width, self.natural_height, self.taken, self.orientation, self.rgba.len())
+    }
+}
+
+/// Whether `t` is EXIF's date and time, `YYYY:MM:DD HH:MM:SS`, digits in
+/// range (a month 01 to 12, a day 01 to 31, an hour 00 to 23, ...).
+pub fn is_exif_time(t: &str) -> bool {
+    let b = t.as_bytes();
+    if b.len() != 19 || b[4] != b':' || b[7] != b':' || b[10] != b' ' || b[13] != b':' || b[16] != b':' {
+        return false;
+    }
+    let num = |i: usize, n: usize| -> Option<u32> {
+        b[i..i + n].iter().try_fold(0u32, |a, c| c.is_ascii_digit().then(|| a * 10 + u32::from(c - b'0')))
+    };
+    matches!((num(0, 4), num(5, 2), num(8, 2), num(11, 2), num(14, 2), num(17, 2)),
+        (Some(y), Some(mo), Some(d), Some(h), Some(mi), Some(s))
+            if y >= 1800 && (1..=12).contains(&mo) && (1..=31).contains(&d) && h < 24 && mi < 60 && s < 61)
+}
+
 impl PictureSized {
     /// The picture, and its own size.
     pub fn split(self) -> (Picture, (u32, u32)) {
@@ -264,6 +321,75 @@ impl Decoder {
             }
             Err(e) => Err(Error::Decoder(e)),
         }
+    }
+}
+
+/// What a picture's own data says of it, from [`Decoder::decode_facts`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Facts {
+    /// EXIF's `YYYY:MM:DD HH:MM:SS`, checked by [`is_exif_time`].
+    pub taken: Option<String>,
+    /// EXIF's 1 to 8.
+    pub orientation: Option<u8>,
+}
+
+impl Decoder {
+    /// As [`decode_sized`](Self::decode_sized), with the [`Facts`]. From
+    /// a decoder older than [`DecodeFacts`] the facts are empty.
+    pub fn decode_facts(&mut self, file: File, max_width: u32, max_height: u32) -> Result<(Picture, Option<(u32, u32)>, Facts), Error> {
+        sized(max_width, max_height)?;
+        let again = file.try_clone().map_err(Error::Open)?;
+        match self.session.call::<DecodeFacts, PictureFacts>(&DecodeFacts { max_width, max_height }, Some(file)) {
+            Ok(a) => {
+                let natural = (a.natural_width, a.natural_height);
+                let taken = match a.taken.as_str() {
+                    "" => None,
+                    t if is_exif_time(t) => Some(a.taken.clone()),
+                    t => return Err(Error::Answer(format!("taken {t:?} is not a date and time"))),
+                };
+                let orientation = match a.orientation {
+                    0 => None,
+                    o => Some(o as u8), // 1..=8 by the message's bounds
+                };
+                let p = Picture { width: a.width, height: a.height, rgba: a.rgba };
+                check(&p, max_width, max_height)?;
+                check_natural(natural)?;
+                Ok((p, Some(natural), Facts { taken, orientation }))
+            }
+            Err(WorkerError::Worker(why)) if is_version_refusal_of(&why, 3) => {
+                let (p, n) = self.decode_sized(again, max_width, max_height)?;
+                Ok((p, n, Facts::default()))
+            }
+            Err(e) => Err(Error::Decoder(e)),
+        }
+    }
+}
+
+/// A decoder older than version `v`'s words for it: a version it doesn't
+/// know, expecting a lower one.
+fn is_version_refusal_of(why: &str, v: u64) -> bool {
+    why.strip_prefix("call: version ").and_then(|r| r.split_once(", expected ")).is_some_and(|(_, e)| e.parse::<u64>().is_ok_and(|e| e < v))
+}
+
+#[cfg(test)]
+mod facts_tests {
+    use super::*;
+
+    #[test]
+    fn exif_times_are_checked_digit_by_digit() {
+        assert!(is_exif_time("2024:07:14 18:03:59"));
+        for t in ["2024:07:14 18:03:5", "2024-07-14 18:03:59", "2024:00:14 18:03:59", "2024:07:32 18:03:59",
+                  "2024:07:14 24:03:59", "0000:07:14 18:03:59", "2024:07:14 18:0\u{1}:59", "２024:07:14 18:03:5"] {
+            assert!(!is_exif_time(t), "{t:?}");
+        }
+    }
+
+    #[test]
+    fn an_older_decoder_is_told_by_its_refusal() {
+        assert!(is_version_refusal_of("call: version 3, expected 1", 3));
+        assert!(is_version_refusal_of("call: version 3, expected 2", 3));
+        assert!(!is_version_refusal_of("call: version 3, expected 3", 3));
+        assert!(!is_version_refusal_of("decoded to nothing", 3));
     }
 }
 

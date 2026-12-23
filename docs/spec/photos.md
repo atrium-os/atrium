@@ -21,9 +21,13 @@ places, with on-device or cloud models.
    (EXIF) come from the jailed `org.atrium.image-decode` worker, as Image
    gets them (image-viewer.md). The app holds decoded, screen-sized pixels
    and small numbers only.
-3. **One folder, granted.** A new person-grantable capability, `pictures`,
-   mounts the persona's `Pictures` (and nothing else of the home) in Photos'
-   jail. Without it Photos shows only pictures the person picks.
+3. **One folder, granted, read-only.** A new person-grantable capability,
+   `pictures`, mounts the persona's `Pictures` (and nothing else of the
+   home) read-only in Photos' jail. Without it Photos shows only pictures
+   the person picks. What changes a picture (Delete, rotate as a copy) goes
+   through Files (Scrinium), spending the press that asked for it, so an app
+   the person granted, or code in its console, can read the pictures but not
+   delete or rewrite them (review PH-M1).
 4. **Persona-scoped.** Work's Photos sees Work's Pictures only.
 5. **CLI parity.** `photos` in Photos' console: `list`, `albums`, `album
    add/remove`, `show ID` (path and date), `thumbs --rebuild`.
@@ -32,11 +36,22 @@ places, with on-device or cloud models.
 
 | Piece | What it does |
 |---|---|
-| `atrium-photos/` (org.atrium.photos) | The window: a timeline grid by month, albums, a full-size viewer (Image's tiled drawing), Show in Files, Open with Image, Delete (confirmed on a band; Files has no trash yet). |
-| `pictures` capability | portcullisd mounts `<persona home>/Pictures` read-write at `/atrium/home/Pictures` through the persona's files group, as `home-files` does for Files, for this one folder. Person-granted, listed in the consent sheet as "Your Pictures folder". |
-| image-decode, `Thumb` + `Meta` | Two new calls on the existing worker: a thumbnail at a given box (≤ 512 px), and the date taken, the size and the orientation from EXIF, bounded (64 KiB of EXIF read, words cut and controls stripped). |
-| The index | `$HOME/.local/share/atrium-photos/index` in Photos' overlay: one record per file (inode, size, mtime, date taken, size), thumbnails as PNG files beside it, a 256 MiB cap with oldest-first eviction. Rebuilt from the files at any time. |
-| Albums | `albums.toml` in the same folder: names and file identities (path + inode). Exported as a folder of links in Files on request. |
+| `atrium-photos/` (org.atrium.photos) | The window: a timeline grid by month, albums, a full-size viewer (Image's tiled drawing), Show in Files, Open with Image, Delete (asked of Files on a confirmed band that says "Only Backup can bring it back" until Files has a trash, PH-L3). One instance per persona (PH-L1). |
+| `pictures` capability | portcullisd mounts `<persona home>/Pictures` **read-only** at `/atrium/home/Pictures` through the persona's files group, as `home-files` does for Files, for this one folder. Person-granted, listed in the consent sheet as "Your Pictures folder (to look at)". |
+| image-decode, `DecodeFacts` | One new call on the existing worker (frame version 3, built in P0): a decode into a box, as `DecodeSized`, plus the date taken and the orientation from EXIF. A thumbnail is this call with a box of at most 512 px. |
+| The index | `$HOME/.local/share/atrium-photos/index` in Photos' overlay: one record per file (identity, size, mtime, date taken, size), thumbnails as PNG files beside it, a 256 MiB cap with oldest-first eviction. Rebuilt from the files at any time. |
+| Albums | `albums.toml` in the same folder: names and file identities. Exported as a folder of links in Files on request. |
+
+**Identity of a file** (PH-M4) is `(st_dev, st_ino, st_birthtime)`, plus
+Tessera's content id where the file has one. A record whose identity no
+longer matches the file at its path is dropped, never adopted: a reused
+inode can't swap another picture into an album.
+
+**Derived copies go with the picture** (PH-M2). Each walk drops records and
+thumbnails of files that are gone; Photos' own Delete removes both at once;
+`thumbs --rebuild` starts from an empty index. Backups of Photos' overlay
+keep old thumbnails until those backup versions are retired (backup.md
+§5): that is said in the consent sheet's line for Photos.
 
 ## 4. Bounds
 
@@ -46,6 +61,23 @@ places, with on-device or cloud models.
   most 32 levels, one thumbnail job in the decoder at a time, newest first.
 - A file that the decoder refuses is shown as a grey tile with its name and
   the decoder's words; it never stops the walk.
+- Names are attacker text (a download names itself): shown with control and
+  bidirectional characters removed and cut to 255 bytes (PH-L2).
+- Thumbnails: the decoder's existing ceilings (4096 px box, 64 MiB of
+  pixels, 96 MiB file, its 20 s call timeout, the worker jail's rlimits);
+  one job at a time.
+- EXIF (PH-M3, `atrium-image-decode/src/exif.rs`): JPEG segments walked
+  only to the first scan, at most 64; the first APP1 `Exif` block (a
+  segment, so at most 64 KiB); IFD0 and the EXIF directory only (depth 2;
+  a pointer back to IFD0 is refused); at most 512 entries a directory;
+  every offset checked against the block with checked arithmetic; only
+  three tags read, each with its exact type and count (Orientation SHORT×1,
+  DateTimeOriginal and DateTime ASCII×20), so no count×size product is
+  formed. MakerNote, the interop directory, the embedded thumbnail and GPS
+  are never read or returned. An orientation outside 1..8 is none (drawn
+  upright); a date must match `YYYY:MM:DD HH:MM:SS` digit by digit with
+  every field in range, or there is no date. Malformed EXIF is no facts,
+  never an error.
 
 ## 5. Not in v1
 
@@ -55,7 +87,7 @@ development, video (Player plays those), import from cameras and phones
 
 ## 6. Build order
 
-- P0 the decoder's `Thumb` and `Meta` calls, host-tested, with bounds tests.
+- P0 the decoder's call, host-tested, with bounds tests. **Built**: §9.
 - P1 the `pictures` capability in portcullis-toml, portcullis-policy and
   portcullisd's mounts; consent words; jaild policy entry.
 - P2 the index and walk (`atrium-photos/src/library.rs`), host-tested on a
@@ -63,7 +95,8 @@ development, video (Player plays those), import from cameras and phones
 - P3 the window, albums and viewer; `scripts/photos-bundle.sh`.
 - P4 the `photos` command; Fabrica recipe.
 - P5 a VM check: grant, walk, thumbnails through the decoder, an album,
-  delete, Work's Photos sees none of Personal's.
+  delete through Files, a write to the mount refused, Work's index holds
+  none of Personal's names.
 
 ## 7. Questions for Shankar
 
@@ -75,3 +108,25 @@ development, video (Player plays those), import from cameras and phones
    copies.
 3. **Faces and places.** Left out (recommended: no model and no network);
    or planned for later with an on-device model in its own jail.
+
+## 8. Review
+
+Design review: docs/reviews/2026-12-23-photos-design-review.md. Taken in:
+PH-M1 (read-only mount, changes through Files), PH-M2 (derived copies
+dropped with the picture), PH-M3 (EXIF bounds above, fuzz stand-in test),
+PH-M4 (identity with birth time), PH-L1..L3.
+
+## 9. As built: P0
+
+`DecodeFacts` / `PictureFacts` (sdk/atrium-assets, frame version 3; v1 and
+v2 unchanged, so apps built before keep working) and
+`Decoder::decode_facts`, which falls back to `decode_sized` with empty
+facts on a decoder older than version 3. The client checks the answer
+again: the date by `is_exif_time`, the orientation by the message's 0..=8
+bound, the pixels by the box. The decoder's EXIF reader is
+`atrium-image-decode/src/exif.rs`. Host tests: both byte orders,
+orientation 9, month 13, a control in the date, lengths past the end and
+under 2, an EXIF pointer back to IFD0, a date offset past the block, a
+directory of 65 535 entries, 64 segments before the block, and every byte
+of a good block changed to 5 values and every cut of it (the stand-in for
+a fuzz target until the tree has cargo-fuzz).

@@ -14,7 +14,9 @@
 
 use std::fs::File;
 
-use atrium_assets::{Decode, DecodeSized, Picture, PictureSized};
+use atrium_assets::{Decode, DecodeFacts, DecodeSized, Picture, PictureFacts, PictureSized};
+
+pub mod exif;
 use atrium_message::{Bounds, Message, Reader, Registry, Ty, Wire};
 use navigator_image::image::{decode_unaddressed, Ceilings, MAX_ENCODED_IMAGE_BYTES};
 
@@ -33,6 +35,15 @@ pub fn decode(req: Call, file: Option<File>) -> Result<Reply, String> {
     match req {
         Call::Plain(d) => decode_bytes(&bytes, d.max_width, d.max_height).map(|p| Reply::Plain(p.split().0)),
         Call::Sized(d) => decode_bytes(&bytes, d.max_width, d.max_height).map(Reply::Sized),
+        Call::Facts(d) => {
+            let p = decode_bytes(&bytes, d.max_width, d.max_height)?;
+            let f = exif::facts(&bytes);
+            Ok(Reply::Facts(PictureFacts {
+                width: p.width, height: p.height, rgba: p.rgba,
+                natural_width: p.natural_width, natural_height: p.natural_height,
+                taken: f.taken.unwrap_or_default(), orientation: f.orientation.map_or(0, u32::from),
+            }))
+        }
     }
 }
 
@@ -41,6 +52,7 @@ pub fn decode(req: Call, file: Option<File>) -> Result<Reply, String> {
 pub enum Call {
     Plain(Decode),
     Sized(DecodeSized),
+    Facts(DecodeFacts),
 }
 
 /// The answer, in the version the call was.
@@ -48,13 +60,14 @@ pub enum Call {
 pub enum Reply {
     Plain(Picture),
     Sized(PictureSized),
+    Facts(PictureFacts),
 }
 
 // A call is read only as a frame (its version says which), and a reply is
 // only written as one; the bare `Wire` forms are the newest version's.
 impl Wire for Call {
     fn put(&self, w: &mut Vec<u8>) {
-        match self { Call::Plain(d) => d.put(w), Call::Sized(d) => d.put(w) }
+        match self { Call::Plain(d) => d.put(w), Call::Sized(d) => d.put(w), Call::Facts(d) => d.put(w) }
     }
     fn get(r: &mut Reader<'_>, b: &Bounds) -> Result<Self, atrium_message::Error> {
         DecodeSized::get(r, b).map(Call::Sized)
@@ -67,12 +80,14 @@ impl Message for Call {
     const VERSION: u32 = DecodeSized::VERSION;
 
     fn to_frame(&self) -> Vec<u8> {
-        match self { Call::Plain(d) => d.to_frame(), Call::Sized(d) => d.to_frame() }
+        match self { Call::Plain(d) => d.to_frame(), Call::Sized(d) => d.to_frame(), Call::Facts(d) => d.to_frame() }
     }
     fn from_frame(b: &[u8], max: usize) -> Result<Self, atrium_message::Error> {
         let v = Reader::new(b).varint(32)?;
         if v == Decode::VERSION as u64 {
             Decode::from_frame(b, max).map(Call::Plain)
+        } else if v == DecodeFacts::VERSION as u64 {
+            DecodeFacts::from_frame(b, max).map(Call::Facts)
         } else {
             DecodeSized::from_frame(b, max).map(Call::Sized)
         }
@@ -81,7 +96,7 @@ impl Message for Call {
 
 impl Wire for Reply {
     fn put(&self, w: &mut Vec<u8>) {
-        match self { Reply::Plain(p) => p.put(w), Reply::Sized(p) => p.put(w) }
+        match self { Reply::Plain(p) => p.put(w), Reply::Sized(p) => p.put(w), Reply::Facts(p) => p.put(w) }
     }
     fn get(r: &mut Reader<'_>, b: &Bounds) -> Result<Self, atrium_message::Error> {
         PictureSized::get(r, b).map(Reply::Sized)
@@ -94,12 +109,14 @@ impl Message for Reply {
     const VERSION: u32 = PictureSized::VERSION;
 
     fn to_frame(&self) -> Vec<u8> {
-        match self { Reply::Plain(p) => p.to_frame(), Reply::Sized(p) => p.to_frame() }
+        match self { Reply::Plain(p) => p.to_frame(), Reply::Sized(p) => p.to_frame(), Reply::Facts(p) => p.to_frame() }
     }
     fn from_frame(b: &[u8], max: usize) -> Result<Self, atrium_message::Error> {
         let v = Reader::new(b).varint(32)?;
         if v == Picture::VERSION as u64 {
             Picture::from_frame(b, max).map(Reply::Plain)
+        } else if v == PictureFacts::VERSION as u64 {
+            PictureFacts::from_frame(b, max).map(Reply::Facts)
         } else {
             PictureSized::from_frame(b, max).map(Reply::Sized)
         }
@@ -290,6 +307,16 @@ mod tests {
         }
     }
 
+    /// An open file holding [`SVG`].
+    fn svg_file() -> std::fs::File {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!("image-decode-facts-{}.svg", std::process::id()));
+        std::fs::File::create(&path).unwrap().write_all(SVG).unwrap();
+        let f = std::fs::File::open(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        f
+    }
+
     #[test]
     fn the_same_descriptor_decodes_twice() {
         use std::io::{Seek, SeekFrom, Write};
@@ -315,7 +342,9 @@ mod tests {
         assert_eq!(plain, Call::Plain(Decode { max_width: 8, max_height: 8 }));
         let sized = Call::from_frame(&DecodeSized { max_width: 8, max_height: 8 }.to_frame(), max).unwrap();
         assert_eq!(sized, Call::Sized(DecodeSized { max_width: 8, max_height: 8 }));
-        assert!(Call::from_frame(&[3, 8, 8], max).is_err());
+        let facts = Call::from_frame(&DecodeFacts { max_width: 8, max_height: 8 }.to_frame(), max).unwrap();
+        assert_eq!(facts, Call::Facts(DecodeFacts { max_width: 8, max_height: 8 }));
+        assert!(Call::from_frame(&[4, 8, 8], max).is_err());
         assert!(Call::from_frame(&[], max).is_err());
 
         // An app built before DecodeSized reads its answer as a Picture v1.
@@ -325,6 +354,12 @@ mod tests {
         let new = Reply::Sized(p.clone()).to_frame();
         assert_eq!(PictureSized::from_frame(&new, 1 << 20).unwrap(), p);
         assert!(Picture::from_frame(&new, 1 << 20).is_err());
+        // A facts call on a picture with no EXIF: the facts are empty.
+        let Reply::Facts(f) = decode(Call::Facts(DecodeFacts { max_width: 8, max_height: 8 }), Some(svg_file())).unwrap() else {
+            panic!("a facts call answered otherwise")
+        };
+        assert_eq!((f.width, f.taken.as_str(), f.orientation), (p.width, "", 0));
+        assert!(PictureSized::from_frame(&Reply::Facts(f).to_frame(), 1 << 20).is_err());
     }
 
     #[test]
