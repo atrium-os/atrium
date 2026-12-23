@@ -1,13 +1,13 @@
 #version 450
 // One placement of one mesh. `clip_from_mesh` carries the camera; the `rel`
-// rows map a mesh position to world space relative to the eye, so the
-// fragment stage can report the distance a primary ray would have travelled.
+// rows map a mesh position to world space relative to the eye, which is the
+// space the fragment stage lights in.
 layout(push_constant) uniform Draw {
     mat4 clip_from_mesh;
     vec4 rel0;
     vec4 rel1;
     vec4 rel2;
-    vec3 colour;
+    vec3 reflectance;
     uint id;
 } d;
 layout(location = 0) in vec3 position;

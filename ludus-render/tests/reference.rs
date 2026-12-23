@@ -1,11 +1,12 @@
-//! The first pass against the reference renderer's primary rays, on whatever
-//! Vulkan adapter this host has. Needs `sh shaders/build.sh` first.
+//! The renderer against the reference renderer's primary rays and direct
+//! lighting, on whatever Vulkan adapter this host has. Needs
+//! `sh shaders/build.sh` first.
 
 use std::sync::Arc;
 use std::time::Instant;
 
 use fresco_3d::{
-    primary_at, Geometry, GeometryParams, GeometrySurface, PhysicalCameraParams,
+    primary_at, shaded_at, SunParams, Geometry, GeometryParams, GeometrySurface, PhysicalCameraParams,
     PhysicalEnvironmentParams, PhysicalSurfaceParams, Snapshot,
 };
 use fresco_protocol::mesh::MeshParams;
@@ -28,10 +29,11 @@ fn spirv(name: &str) -> Vec<u32> {
 }
 
 fn renderer() -> Renderer<Vulkan> {
-    let (vertex, fragment) = (spirv("visibility.vert"), spirv("visibility.frag"));
+    let (vertex, fragment, shadow) = (spirv("scene.vert"), spirv("scene.frag"), spirv("shadow.vert"));
     let device = Vulkan::new(WIDTH as u32, HEIGHT as u32).expect("a Vulkan adapter");
-    Renderer::new(device, &Shaders { visibility_vertex: &vertex, visibility_fragment: &fragment })
-        .unwrap()
+    let shaders =
+        Shaders { scene_vertex: &vertex, scene_fragment: &fragment, shadow_vertex: &shadow };
+    Renderer::new(device, &shaders, 4096).unwrap()
 }
 
 fn geometry(positions: Vec<[f32; 3]>, triangles: Vec<[u32; 3]>) -> Arc<Geometry> {
@@ -130,6 +132,7 @@ fn scenes() -> Vec<(&'static str, Snapshot)> {
                 geometry: vec![placed(&wall, 0.7, Some([[2., 0., 0., 0.], [0., 1.2, 0., 0.], [0., 0., 1., -1.]]))],
                 camera: camera(),
                 environment: environment(),
+                sun: None,
             },
         ),
         (
@@ -145,6 +148,7 @@ fn scenes() -> Vec<(&'static str, Snapshot)> {
                 ],
                 camera: camera(),
                 environment: environment(),
+                sun: None,
             },
         ),
         (
@@ -154,9 +158,114 @@ fn scenes() -> Vec<(&'static str, Snapshot)> {
                 geometry: vec![placed(&waves, 0.4, Some([[2.2, 0., 0., 0.], [0., 0.9, -0.9, 0.], [0., 0.9, 0.9, 0.]]))],
                 camera: camera(),
                 environment: environment(),
+                sun: None,
             },
         ),
     ]
+}
+
+/// Lit pixels that may differ from the reference by more than
+/// `LIGHT_ERROR`: those within a texel or two of a shadow's edge, where a
+/// shadow map is coarser than the reference's exact shadow rays.
+const LIGHT_TOLERATED: f64 = 0.005;
+/// The largest error in any colour channel that counts as agreement, as a
+/// share of the brightest light in the scene.
+const LIGHT_ERROR: f32 = 0.02;
+
+/// A sun towards `d`, which need not be of length one.
+fn sun(d: [f32; 3]) -> SunParams {
+    let length = d.iter().map(|x| x * x).sum::<f32>().sqrt();
+    SunParams { direction: d.map(|x| x / length), irradiance: [3.0, 2.8, 2.5] }
+}
+
+/// Of the pixels where both see the same placement, how many differ in
+/// colour by more than the stated error, and how many the reference has in
+/// the sun's shadow though they face it.
+fn lighting(frame: &Frame, snapshot: &Snapshot) -> (usize, usize, usize) {
+    let reference = shaded_at(snapshot, WIDTH, HEIGHT).unwrap();
+    let seen = primary_at(snapshot, WIDTH, HEIGHT).unwrap();
+    // The reference with no sun at all: a pixel it leaves unchanged is one
+    // the sun does not reach, in shadow or facing away.
+    let unshadowed = shaded_at(&Snapshot { sun: None, ..take(snapshot) }, WIDTH, HEIGHT).unwrap();
+    let sun = snapshot.sun.as_ref().unwrap();
+    let scale = (0..3)
+        .map(|c| snapshot.environment.radiance[c] + sun.irradiance[c] / std::f32::consts::PI)
+        .fold(0.0, f32::max);
+    let (mut compared, mut wrong, mut unlit) = (0, 0, 0);
+    for i in 0..reference.len() {
+        if seen[i].map(|s| s.0) != frame.visibility[i].map(|s| s.0) || seen[i].is_none() {
+            continue;
+        }
+        compared += 1;
+        if reference[i] == unshadowed[i] {
+            unlit += 1;
+        }
+        let error = (0..3)
+            .map(|c| (frame.colour[i][c] - reference[i][c]).abs())
+            .fold(0.0, f32::max);
+        if error > LIGHT_ERROR * scale {
+            wrong += 1;
+        }
+    }
+    (compared, wrong, unlit)
+}
+
+#[test]
+fn sunlit_scenes_match_the_reference_lighting_and_its_shadows() {
+    let mut renderer = renderer();
+    // Placed for the first scene so that the quad's shadow falls on the wall
+    // beside it, where the eye can see it; lower over the others.
+    let suns = [[0.7, 0.1, 1.0], [0.5, 0.7, 0.6], [0.5, 0.7, 0.6]];
+    for ((name, mut snapshot), towards) in scenes().into_iter().zip(suns) {
+        snapshot.sun = Some(sun(towards));
+        let mut times = Vec::new();
+        let mut frame = renderer.render(&snapshot).unwrap();
+        for _ in 0..3 {
+            let start = Instant::now();
+            frame = renderer.render(&snapshot).unwrap();
+            times.push(start.elapsed().as_secs_f64() * 1e3);
+        }
+        let (compared, wrong, unlit) = lighting(&frame, &snapshot);
+        let share = wrong as f64 / compared as f64;
+        println!(
+            "{name}, sunlit: {compared} px compared, {unlit} not reached by the sun, {wrong} differ ({:.3}%), frame ms {:.1} {:.1} {:.1} (two passes and readback, not a product number)",
+            share * 100.0, times[0], times[1], times[2]
+        );
+        // Each scene must have both sunlit and unlit surface in view, or it
+        // says nothing about shadows.
+        assert!(unlit > compared / 50 && unlit < compared * 49 / 50, "{name}: {unlit} of {compared}");
+        assert!(share <= LIGHT_TOLERATED, "{name}: {wrong} of {compared} pixels differ");
+
+        // The comparison notices a sun that has moved a few degrees, and one
+        // that casts no shadow.
+        let nudged = [towards[0] + 0.15, towards[1] - 0.1, towards[2]];
+        let mut moved = Snapshot { sun: Some(sun(nudged)), ..take(&snapshot) };
+        let (compared, wrong, _) = lighting(&frame, &moved);
+        assert!(wrong as f64 > 5.0 * LIGHT_TOLERATED * compared as f64, "{name}: a moved sun went unnoticed");
+        moved.sun = None;
+        let flat = renderer.render(&moved).unwrap();
+        let (compared, wrong, _) = lighting(&flat, &snapshot);
+        assert!(wrong as f64 > 5.0 * LIGHT_TOLERATED * compared as f64, "{name}: a missing sun went unnoticed");
+    }
+}
+
+/// A copy of a snapshot, which holds no `Clone` of its own.
+fn take(s: &Snapshot) -> Snapshot {
+    Snapshot {
+        surfaces: s.surfaces.clone(),
+        geometry: s
+            .geometry
+            .iter()
+            .map(|g| GeometrySurface {
+                geometry: g.geometry.clone(),
+                surface: g.surface.clone(),
+                world_from_mesh: g.world_from_mesh,
+            })
+            .collect(),
+        camera: s.camera.clone(),
+        environment: s.environment.clone(),
+        sun: s.sun.clone(),
+    }
 }
 
 /// Pixels where the frame and the reference disagree on what is seen, or

@@ -10,7 +10,7 @@ use fresco_protocol::{scene_ops::ATRIUM_CORE_MESH, SceneNodeSetPayload};
 use serde::{Deserialize, Serialize};
 
 mod render;
-pub use render::{frame_at, primary_at, HEIGHT, MAX_EXTENT, WIDTH};
+pub use render::{frame_at, primary_at, shaded_at, HEIGHT, MAX_EXTENT, WIDTH};
 
 pub const HELLO: u16 = 1;
 pub const QUIT: u16 = 2;
@@ -296,6 +296,8 @@ pub const SURFACE: u32 = 0x100a;
 pub const ENVIRONMENT: u32 = 0x100b;
 pub const CAMERA: u32 = 0x100c;
 pub const INSTANCE: u32 = 0x100d;
+/// The scene's one distant light.
+pub const SUN: u32 = 0x1010;
 pub const MAX_RECORD: usize = 4096;
 /// Largest logical scene grant a launch authority may give one connection.
 pub const MAX_SCENE_BYTES: usize = 256 << 20;
@@ -656,6 +658,25 @@ impl PhysicalInstanceParams {
 pub struct PhysicalEnvironmentParams {
     pub radiance: [f32; 3],
 }
+/// A light so far away that its rays are parallel. A scene has at most one.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct SunParams {
+    /// From the scene towards the light. Any length from a thousandth to a
+    /// thousand; the resolved scene holds it at length one.
+    pub direction: [f32; 3],
+    /// What it delivers to a surface facing it, per colour channel.
+    pub irradiance: [f32; 3],
+}
+impl SunParams {
+    fn length(&self) -> f32 {
+        self.direction.iter().map(|x| x * x).sum::<f32>().sqrt()
+    }
+    fn valid(&self) -> bool {
+        self.direction.iter().all(|x| x.abs() <= 1e3)
+            && (1e-3..=1e3).contains(&self.length())
+            && self.irradiance.iter().all(|v| (0.0..=1e6).contains(v))
+    }
+}
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct PhysicalCameraParams {
     pub origin: [f32; 3],
@@ -674,11 +695,16 @@ pub struct Snapshot {
     pub geometry: Vec<GeometrySurface>,
     pub camera: PhysicalCameraParams,
     pub environment: PhysicalEnvironmentParams,
+    /// The sun, its direction at length one. Not part of the captured scene
+    /// file: the captured graph carries it.
+    #[serde(skip)]
+    pub sun: Option<SunParams>,
 }
 
 impl Snapshot {
     fn resolve(nodes: &Nodes) -> Result<Self, &'static str> {
         let (mut camera, mut environment) = (None, None);
+        let mut sun = None;
         let mut surfaces = Vec::new();
         let mut geometry = Vec::new();
         let mut triangle_count = 0;
@@ -702,6 +728,17 @@ impl Snapshot {
                 }
                 Node::Environment(e) => {
                     if environment.replace(e.clone()).is_some() {
+                        return Err("invalid");
+                    }
+                    continue;
+                }
+                Node::Sun(given) => {
+                    let length = given.length();
+                    let unit = SunParams {
+                        direction: given.direction.map(|x| x / length),
+                        irradiance: given.irradiance,
+                    };
+                    if sun.replace(unit).is_some() {
                         return Err("invalid");
                     }
                     continue;
@@ -744,6 +781,7 @@ impl Snapshot {
             geometry,
             camera: camera.ok_or("invalid")?,
             environment: environment.ok_or("invalid")?,
+            sun,
         })
     }
 }
@@ -823,6 +861,7 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<Snapshot, &'static str> {
         geometry: Vec::new(),
         camera,
         environment,
+        sun: None,
     })
 }
 
@@ -885,6 +924,7 @@ enum Node {
     Instance(PhysicalInstanceParams),
     Colour(ColourParams),
     Environment(PhysicalEnvironmentParams),
+    Sun(SunParams),
     Camera(PhysicalCameraParams),
 }
 impl Node {
@@ -938,6 +978,13 @@ impl Node {
                 }
                 Self::Environment(e)
             }
+            SUN => {
+                let sun: SunParams = decode_exact(&p.params)?;
+                if !sun.valid() {
+                    return Err("invalid");
+                }
+                Self::Sun(sun)
+            }
             CAMERA => {
                 let c: PhysicalCameraParams = decode_exact(&p.params)?;
                 if !c.valid() {
@@ -965,6 +1012,7 @@ fn graph_bytes(nodes: &Nodes) -> Result<Vec<u8>, &'static str> {
             Node::Surface(s) => (SURFACE, fresco_protocol::encode(s)),
             Node::Camera(c) => (CAMERA, fresco_protocol::encode(c)),
             Node::Environment(e) => (ENVIRONMENT, fresco_protocol::encode(e)),
+            Node::Sun(sun) => (SUN, fresco_protocol::encode(sun)),
         };
         let payload = fresco_protocol::encode(&SceneNodeSetPayload {
             node_id: id,
@@ -1365,8 +1413,8 @@ impl Session {
     }
 }
 
-/// At most one effect node, and none beside geometry: the admitted effect
-/// programs read the small-mesh layout.
+/// At most one effect node, and none beside geometry or a sun: the admitted
+/// effect programs read the small-mesh layout and know no light.
 fn effect_gain(nodes: &Nodes, snapshot: &Snapshot) -> Result<Option<f32>, &'static str> {
     let mut effects = nodes.values().filter_map(|node| match node {
         Node::Colour(c) => Some(c),
@@ -1374,7 +1422,9 @@ fn effect_gain(nodes: &Nodes, snapshot: &Snapshot) -> Result<Option<f32>, &'stat
     });
     match (effects.next(), effects.next()) {
         (None, _) => Ok(None),
-        (Some(_), None) if !snapshot.geometry.is_empty() => Err("unsupported"),
+        (Some(_), None) if !snapshot.geometry.is_empty() || snapshot.sun.is_some() => {
+            Err("unsupported")
+        }
         (Some(c), None) => Ok(Some(c.gain)),
         _ => Err("invalid"),
     }
@@ -2292,6 +2342,45 @@ mod geometry_tests {
         set(&mut s, 2, SURFACE, PhysicalSurfaceParams { mesh: 1, reflectance: [0.5; 3] }).unwrap();
         assert_eq!(s.commit(1, |_, snapshot, _, _| {
             assert_eq!(snapshot.geometry.len(), 1);
+            Ok(())
+        }), Ok(2));
+    }
+
+    #[test]
+    fn a_scene_takes_one_valid_sun_and_holds_its_direction_at_length_one() {
+        let mut s = Session::new(4096).unwrap();
+        view(&mut s);
+        let sun = SunParams { direction: [0., 3., 4.], irradiance: [1., 2., 3.] };
+        set(&mut s, 50, SUN, sun.clone()).unwrap();
+        let mut graph = Vec::new();
+        s.commit(0, |_, snapshot, bytes, _| {
+            let held = snapshot.sun.as_ref().unwrap();
+            assert_eq!(held.direction, [0., 0.6, 0.8]);
+            assert_eq!(held.irradiance, [1., 2., 3.]);
+            graph = bytes.to_vec();
+            Ok(())
+        })
+        .unwrap();
+        // The capture carries the record as it was sent.
+        let sent = fresco_protocol::encode(&sun).unwrap();
+        assert!(graph.windows(sent.len()).any(|w| w == sent));
+
+        for bad in [
+            SunParams { direction: [0.; 3], irradiance: [1.; 3] },
+            SunParams { direction: [f32::NAN, 0., 1.], irradiance: [1.; 3] },
+            SunParams { direction: [0., 0., 1e4], irradiance: [1.; 3] },
+            SunParams { direction: [0., 0., 1.], irradiance: [-1., 0., 0.] },
+            SunParams { direction: [0., 0., 1.], irradiance: [f32::INFINITY; 3] },
+        ] {
+            assert_eq!(set(&mut s, 50, SUN, bad), Err("invalid"));
+            assert_eq!(s.commit(1, |_, _, _, _| panic!("bad sun drawn")), Err("invalid"));
+        }
+        // A second sun fails the commit and leaves the first.
+        set(&mut s, 51, SUN, sun).unwrap();
+        assert_eq!(s.commit(1, |_, _, _, _| panic!("two suns drawn")), Err("invalid"));
+        s.clear(50).unwrap();
+        assert_eq!(s.commit(1, |_, snapshot, _, _| {
+            assert!(snapshot.sun.is_none());
             Ok(())
         }), Ok(2));
     }

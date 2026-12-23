@@ -237,6 +237,55 @@ pub(super) fn frame(snapshot: &Snapshot) -> Result<Vec<[f32; 4]>, &'static str> 
 /// Largest view edge the reference renderer accepts.
 pub const MAX_EXTENT: usize = 4096;
 
+/// What the sun adds at `o` on a diffuse surface facing `n`, before the
+/// surface's reflectance: irradiance by the cosine over pi, or nothing in
+/// shadow or facing away.
+fn sunlight(accel: &Accel, sun: &crate::SunParams, o: V, n: V) -> V {
+    let cos = dot(n, sun.direction);
+    if cos <= 0. || accel.nearest(o, sun.direction).is_some() {
+        return [0.; 3];
+    }
+    scale(sun.irradiance, cos / std::f32::consts::PI)
+}
+
+/// The lighting a real-time renderer is checked against, through the centre
+/// of each pixel: the surface's reflectance times the environment with
+/// nothing in the way, plus the sun with its exact shadow. Flat shading from
+/// the triangle's own normal, turned to face the eye. No light bounces.
+pub fn shaded_at(
+    snapshot: &Snapshot,
+    width: usize,
+    height: usize,
+) -> Result<Vec<[f32; 4]>, &'static str> {
+    if !(1..=MAX_EXTENT).contains(&width) || !(1..=MAX_EXTENT).contains(&height) {
+        return Err("invalid");
+    }
+    let accel = Accel::new(triangles(snapshot)?);
+    let c = &snapshot.camera;
+    let env = snapshot.environment.radiance;
+    Ok((0..width * height)
+        .map(|pixel| {
+            let u = ((pixel % width) as f32 + 0.5) / width as f32;
+            let v = 1. - ((pixel / width) as f32 + 0.5) / height as f32;
+            let dir = unit(add(
+                add(sub(c.lower_left, c.origin), scale(c.horizontal, u)),
+                scale(c.vertical, v),
+            ));
+            let Some((tri, t)) = accel.nearest(c.origin, dir) else {
+                return [env[0], env[1], env[2], 1.];
+            };
+            let n = if dot(tri.n, dir) > 0. { scale(tri.n, -1.) } else { tri.n };
+            let o = add(add(c.origin, scale(dir, t)), scale(n, 0.0002));
+            let mut light = env;
+            if let Some(sun) = &snapshot.sun {
+                light = add(light, sunlight(&accel, sun, o, n));
+            }
+            let [r, g, b] = mul(tri.r, light);
+            [r, g, b, 1.]
+        })
+        .collect())
+}
+
 /// Every triangle of the scene in world space.
 fn triangles(snapshot: &Snapshot) -> Result<Vec<Triangle>, &'static str> {
     let mut tris = Vec::new();
@@ -351,6 +400,9 @@ pub fn frame_at(
                 };
                 o = add(add(o, scale(dir, t)), scale(n, 0.0002));
                 throughput = mul(throughput, tri.r);
+                if let Some(sun) = &snapshot.sun {
+                    total = add(total, mul(throughput, sunlight(&accel, sun, o, n)));
+                }
                 // Wrapping keeps the sequence defined for views past 8 million pixels.
                 let key = (pixel as u32)
                     .wrapping_mul(SAMPLES)
@@ -456,6 +508,7 @@ mod tests {
                 vertical: [0., 2., 0.],
             },
             environment: PhysicalEnvironmentParams { radiance: [1.; 3] },
+            sun: None,
         }
     }
 
@@ -474,5 +527,55 @@ mod tests {
         }
         assert_eq!(frame_at(&scene, 0, 8), Err("invalid"));
         assert_eq!(frame_at(&scene, 8, MAX_EXTENT + 1), Err("invalid"));
+    }
+
+    #[test]
+    fn the_sun_lights_by_the_cosine_and_a_blocker_casts_an_exact_shadow() {
+        let mut scene = quad_scene();
+        // Sixty degrees off the quad's normal: half the irradiance arrives.
+        let sun = crate::SunParams {
+            direction: [0., 0.75f32.sqrt(), 0.5],
+            irradiance: [2., 1., 0.],
+        };
+        scene.sun = Some(sun.clone());
+        let (w, h) = (32, 32);
+        let lit = shaded_at(&scene, w, h).unwrap();
+        let pi = std::f32::consts::PI;
+        let on_quad = lit[5 * w + 4];
+        for (got, want) in on_quad.iter().zip([0.5 * (1. + 1. / pi), 0.5 * (1. + 0.5 / pi), 0.5]) {
+            assert!((got - want).abs() < 1e-6, "{on_quad:?}");
+        }
+        assert_eq!(lit[5 * w + 28], [1., 1., 1., 1.]); // the environment, right of the quad
+
+        // The path tracer agrees: one quad alone receives no bounced light.
+        let traced = frame_at(&scene, w, h).unwrap();
+        for (a, b) in traced.iter().zip(&lit) {
+            assert!(a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-4), "{a:?} {b:?}");
+        }
+
+        // A small panel between the sun and the quad shades part of it.
+        scene.surfaces.push((
+            MeshParams {
+                positions: vec![[-1.6, 0.6, 0.5], [-0.4, 0.6, 0.5], [-0.4, 1.4, 0.5], [-1.6, 1.4, 0.5]],
+                triangles: vec![[0, 1, 2], [0, 2, 3]],
+            },
+            PhysicalSurfaceParams { mesh: 2, reflectance: [0.5; 3] },
+        ));
+        let shadowed = shaded_at(&scene, w, h).unwrap();
+        let seen = primary_at(&scene, w, h).unwrap();
+        let on_floor = |px: &[f32; 4], lit: bool| {
+            (px[0] - if lit { 0.5 * (1. + 1. / pi) } else { 0.5 }).abs() < 1e-6
+        };
+        let floor: Vec<_> =
+            (0..w * h).filter(|i| matches!(seen[*i], Some((0, _)))).collect();
+        let dark = floor.iter().filter(|i| on_floor(&shadowed[**i], false)).count();
+        let bright = floor.iter().filter(|i| on_floor(&shadowed[**i], true)).count();
+        assert_eq!(dark + bright, floor.len());
+        assert!(dark > 20 && bright > 100, "{dark} dark, {bright} bright");
+        // A sun below the quad's far side lights nothing the eye sees of it.
+        scene.sun = Some(crate::SunParams { direction: [0., 0., -1.], ..sun });
+        assert!(shaded_at(&scene, w, h).unwrap().iter().zip(&seen).all(|(px, s)| {
+            s.is_none() || px[0] == 0.5
+        }));
     }
 }

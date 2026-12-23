@@ -1,0 +1,46 @@
+#version 450
+layout(push_constant) uniform Draw {
+    mat4 clip_from_mesh;
+    vec4 rel0;
+    vec4 rel1;
+    vec4 rel2;
+    vec3 reflectance;
+    uint id;
+} d;
+layout(set = 0, binding = 0) uniform Frame {
+    // From eye-relative world space to the sun's shadow map.
+    mat4 shadow_from_rel;
+    vec4 environment;
+    // Towards the sun, length one; w is zero when there is no sun.
+    vec4 sun_direction;
+    // Already divided by pi.
+    vec4 sun_irradiance;
+    // x: how far along the normal to step before the lookup, in metres.
+    // y: how much nearer the sun a texel may be without casting a shadow.
+    vec4 shadow_bias;
+} f;
+layout(set = 0, binding = 1) uniform sampler2D shadow;
+layout(location = 0) in vec3 rel;
+layout(location = 0) out vec4 colour;
+// x: the placement, counted from one so that zero is the environment.
+// y: the bits of the distance from the eye.
+layout(location = 1) out uvec2 visibility;
+void main() {
+    // The triangle's own normal, turned to face the eye: surfaces have two
+    // sides and are shaded flat, as the reference shades them.
+    vec3 n = normalize(cross(dFdx(rel), dFdy(rel)));
+    if (dot(n, rel) > 0.0) {
+        n = -n;
+    }
+    vec3 light = f.environment.rgb;
+    float cosine = dot(n, f.sun_direction.xyz);
+    if (f.sun_direction.w > 0.0 && cosine > 0.0) {
+        vec4 s = f.shadow_from_rel * vec4(rel + n * f.shadow_bias.x, 1.0);
+        float nearest = textureLod(shadow, s.xy * 0.5 + 0.5, 0.0).r;
+        if (s.z - f.shadow_bias.y <= nearest) {
+            light += f.sun_irradiance.rgb * cosine;
+        }
+    }
+    colour = vec4(d.reflectance * light, 1.0);
+    visibility = uvec2(d.id, floatBitsToUint(length(rel)));
+}
