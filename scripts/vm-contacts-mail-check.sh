@@ -11,8 +11,8 @@
 #   sh scripts/cloud-vm.sh down
 #
 # Checks:
-#   - Mail's compose window asks limend for To, Cc and Bcc typed in
-#     Contacts' field (Mail logs each), and portcullisd starts contacts-ui
+#   - Mail's compose window asks limend for To and Cc typed in Contacts'
+#     field (Mail logs each; Bcc only once shown), and portcullisd starts contacts-ui
 #     for them as Contacts' uid in alice's Personal, in a jail with Album's
 #     read-only socket and none of Contacts' own mounts;
 #   - the Contacts button beside To opens the picker over the window
@@ -20,7 +20,8 @@
 #     answers: Mail logs one person for To, and To holds one recipient;
 #   - typing "pri" in To's field and Enter commits Priya from the book:
 #     Mail logs a recipient chosen for To, and To holds two;
-#   - Mail never got the typing (it logs nothing for the keys), nothing
+#   - Mail never got the typing (it logs nothing for the keys), no log
+#     names an address (the vCard does: the control), nothing
 #     panicked.
 # Ends "contacts-mail: N ok, M failed" (scripts/lib/gate.sh).
 set -u
@@ -34,7 +35,7 @@ K="-i $HOME/.ssh/fresco_bsd_ed25519 -o StrictHostKeyChecking=no -o UserKnownHost
 V() { VSSH_CONNECT_TIMEOUT=30 "$ROOT/scripts/vssh" "$@"; }
 get() { scp -q $K -P 2222 "root@localhost:$1" "$2"; }
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin contacts-mail 16
+gate_begin contacts-mail 18
 T=/tmp/ctm
 PLOG=/var/log/atrium/portcullisd-contacts-mail.log
 logs() {
@@ -134,7 +135,7 @@ sh contacts-bundle.sh $B/atrium-contacts $B/contacts $B/contacts-ui $B/albumd $B
 O=$B/mail-bundle; rm -rf \$O; mkdir -p \$O/bin
 cp $B/atrium-mail $B/mail-parse-jail $B/mail-sync-worker $B/mail-office-copy \$O/bin/; cp $B/mail.toml \$O/atrium.toml
 openssl dgst -sha256 -sign /root/ctm-key.pem -out \$O/atrium.toml.sig \$O/atrium.toml
-opifex install \$O >/dev/null
+opifex install \$O >/dev/null; rm -rf \$O
 install -d -o alice -m 0700 /var/db/atrium/alice; chown alice /var/db/atrium/alice
 chown alice /var/db/atrium/alice/policy.toml 2>/dev/null || true
 su -m alice -c 'portcullis policy grant org.atrium.contacts' >/dev/null
@@ -149,22 +150,6 @@ PORTCULLISD_FRESCO_ACTIVATION=$T/activation.sock daemon -f -o $PLOG /usr/local/b
 sleep 3; test -S $PSOCK
 EOS
 [ $? = 0 ] && ok "portcullisd up; Contacts, its decoder and Mail installed and signed" || die "setup: $(V "tail -3 $PLOG")"
-
-echo "=== Contacts' book"
-V "daemon -f -o $T/contacts.log su -m alice -c 'portcullis launch org.atrium.contacts' </dev/null"
-i=0; while [ $i -lt 60 ] && ! V "pgrep -x atrium-contacts >/dev/null"; do sleep 2; i=$((i+2)); done
-CPID=$(V "pgrep -x atrium-contacts | head -1")
-[ -n "$CPID" ] || die "no Contacts: $(V "tail -3 $T/contacts.log; grep -iE 'refus|error|album' $PLOG | tail -4" | tr '\n' ';')"
-CJ=$(V "ps -o jid= -p $CPID" | tr -d ' '); CU=$(V "ps -o uid= -p $CPID" | tr -d ' '); CN=$(V "id -nu $CU")
-CROOT=$(V "jls -j $CJ path")
-CHOME=$(V "procstat -e $CPID" | tr ' ' '\n' | sed -n 's/^HOME=//p' | head -1)
-V "install -m 0644 $B/people.vcf $CROOT/tmp/people.vcf"
-CL() { V "env HOME=$CHOME jexec -u $CN $CJ /bin/contacts $*" 2>&1; }
-i=0; while [ $i -lt 30 ] && ! V "pgrep -x atrium-albumd >/dev/null"; do sleep 1; i=$((i+1)); done
-for id in $(CL list --all | awk '{print $1}' | grep -E '^[0-9a-f]{8}$'); do CL delete $id >/dev/null; done
-CL import /tmp/people.vcf >/dev/null
-check "three people in alice's Personal book" 3 "$(CL count)"
-V "pkill -x atrium-contacts"; sleep 2
 
 echo "=== frescod, limend as _limen, forum-wm"
 LU=$(V "id -u _limen")
@@ -194,6 +179,22 @@ logwait() { # file pattern [secs]
     i=0; while [ $i -lt ${3:-30} ] && ! V "grep -q -- \"$2\" $1"; do sleep 2; i=$((i+2)); done
     V "grep -q -- \"$2\" $1"
 }
+
+echo "=== Contacts' book"
+V "daemon -f -o $T/contacts.log su -m alice -c 'portcullis launch org.atrium.contacts' </dev/null"
+i=0; while [ $i -lt 60 ] && ! V "pgrep -x atrium-contacts >/dev/null"; do sleep 2; i=$((i+2)); done
+CPID=$(V "pgrep -x atrium-contacts | head -1")
+[ -n "$CPID" ] || die "no Contacts: $(V "tail -3 $T/contacts.log; grep -iE 'refus|error|album' $PLOG | tail -4" | tr '\n' ';')"
+CJ=$(V "ps -o jid= -p $CPID" | tr -d ' '); CU=$(V "ps -o uid= -p $CPID" | tr -d ' '); CN=$(V "id -nu $CU")
+CROOT=$(V "jls -j $CJ path")
+CHOME=$(V "procstat -e $CPID" | tr ' ' '\n' | sed -n 's/^HOME=//p' | head -1)
+V "install -m 0644 $B/people.vcf $CROOT/tmp/people.vcf"
+CL() { V "env HOME=$CHOME jexec -u $CN $CJ /bin/contacts $*" 2>&1; }
+i=0; while [ $i -lt 30 ] && ! V "pgrep -x atrium-albumd >/dev/null"; do sleep 1; i=$((i+1)); done
+for id in $(CL list --all | awk '{print $1}' | grep -E '^[0-9a-f]{8}$'); do CL delete $id >/dev/null; done
+CL import /tmp/people.vcf >/dev/null
+check "three people in alice's Personal book" 3 "$(CL count)"
+V "pkill -x atrium-contacts"; sleep 2
 
 echo "=== Mail, with a seeded account"
 # A first launch gives Mail its uid and overlay; the store is seeded there.
@@ -266,6 +267,9 @@ check "Enter chose a recipient for To from the book" "atrium-mail: Contacts' fie
 shot 3 mail-5-chosen
 
 echo "=== after"
+ADDR='ana@example.com|priya@example.org|tobi@example.net|reader@example.org'
+check "the pattern finds the vCard's three (the control)" 3 "$(V "grep -cE '$ADDR' $B/people.vcf" | tr -d ' ')"
+check "no other log names one" 0 "$(V "cat $PLOG $T/limend.log $T/mail.log 2>/dev/null | grep -cE '$ADDR'" | tr -d ' ')"
 check "no panic" 0 "$(V "grep -c panicked $PLOG $T/frescod.log $T/limend.log | awk -F: '{s+=\$2} END {print s}'" | tr -d ' ')"
 V "pgrep -x atrium-mail >/dev/null" && ok "Mail still runs" || bad "Mail is gone"
 logs
