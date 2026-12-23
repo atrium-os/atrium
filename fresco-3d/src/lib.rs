@@ -347,6 +347,24 @@ pub struct Limits {
 }
 pub const LIMITS_WIRE: usize = 28;
 impl Limits {
+    /// Read a [`LIMITS`] reply. `None` for another length or version.
+    pub fn from_wire(bytes: &[u8]) -> Option<Self> {
+        let wire: &[u8; LIMITS_WIRE] = bytes.try_into().ok()?;
+        let u32_at = |at: usize| -> Option<u32> {
+            Some(u32::from_le_bytes(wire.get(at..at + 4)?.try_into().ok()?))
+        };
+        if u32_at(0)? != 1 {
+            return None;
+        }
+        Some(Self {
+            record_bytes: u32_at(4)?,
+            scene_bytes: u64::from_le_bytes(wire.get(8..16)?.try_into().ok()?),
+            nodes: u32_at(16)?,
+            geometry_triangles: u32_at(20)?,
+            view_extent: u32_at(24)?,
+        })
+    }
+
     /// Version 1: five little-endian fields after a u32 version.
     pub fn to_wire(&self) -> [u8; LIMITS_WIRE] {
         let mut out = [0; LIMITS_WIRE];
@@ -2751,5 +2769,10 @@ mod geometry_tests {
         assert_eq!(u32::from_le_bytes(wire[20..24].try_into().unwrap()), MAX_GEOMETRY_TRIANGLES);
         assert_eq!(u32::from_le_bytes(wire[24..28].try_into().unwrap()), MAX_EXTENT as u32);
         assert!(Session::new(MAX_SCENE_BYTES + 1).is_err());
+        assert_eq!(Limits::from_wire(&wire), Some(s.limits()));
+        assert_eq!(Limits::from_wire(&wire[..27]), None);
+        let mut other = wire;
+        other[0] = 2;
+        assert_eq!(Limits::from_wire(&other), None);
     }
 }

@@ -1,0 +1,216 @@
+//! The whole road, with the real programs: the yard is written as glTF,
+//! cooked, its authoring files deleted, and the game run from the cooked
+//! bundle alone against a `ludus-worker` process.
+//!
+//! `scripts/ludus-m2-check.sh` builds the programs and names them:
+//!   LUDUS_COOK, LUDUS_WORKER   the binaries
+//!   LUDUS_SHADERS              ludus-render's compiled shaders
+//!   LUDUS_YARD_FIXTURE         ludus-cook/fixtures/make-yard.py
+//!   LUDUS_EVIDENCE             (optional) a directory to keep the last frames in
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use ludus::Index;
+
+fn env(name: &str) -> PathBuf {
+    PathBuf::from(std::env::var_os(name).unwrap_or_else(|| panic!("{name} is not set; run scripts/ludus-m2-check.sh")))
+}
+
+struct Dir(PathBuf);
+impl Dir {
+    fn new(tag: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("ludus-yard-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+impl Drop for Dir {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+/// Write the yard, cook it, and delete what it was cooked from.
+fn bundle(dir: &Path) -> PathBuf {
+    let (source, cooked) = (dir.join("authoring"), dir.join("bundle"));
+    assert!(Command::new("python3").arg(env("LUDUS_YARD_FIXTURE")).arg(&source).status().unwrap().success());
+    let cook = Command::new(env("LUDUS_COOK")).arg(source.join("yard.gltf")).arg(&cooked).output().unwrap();
+    assert!(cook.status.success(), "{}", String::from_utf8_lossy(&cook.stderr));
+    assert!(!String::from_utf8_lossy(&cook.stdout).contains("left out"), "the yard cooks whole");
+    std::fs::remove_dir_all(&source).unwrap();
+    assert!(!source.exists());
+    cooked
+}
+
+struct Played {
+    at: BTreeMap<String, [f32; 3]>,
+    counts: BTreeMap<String, u64>,
+    /// The worker's last frame: width, height, linear RGBA.
+    frame: (usize, usize, Vec<[f32; 4]>),
+}
+
+fn play(dir: &Path, bundle: &Path, tag: &str, input: &str) -> Played {
+    let (script, dump) = (dir.join(format!("{tag}.input")), dir.join(format!("{tag}.frame")));
+    std::fs::write(&script, input).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_ludus-yard"))
+        .arg("--bundle").arg(bundle)
+        .arg("--worker").arg(env("LUDUS_WORKER"))
+        .arg("--shaders").arg(env("LUDUS_SHADERS"))
+        .args(["--frames", "300", "--extent", "640x360"])
+        .arg("--input").arg(&script)
+        .arg("--dump-last").arg(&dump)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{tag}: {}", String::from_utf8_lossy(&out.stderr));
+    let (mut at, mut counts) = (BTreeMap::new(), BTreeMap::new());
+    for line in String::from_utf8(out.stdout).unwrap().lines() {
+        let words: Vec<&str> = line.split(' ').collect();
+        match words.as_slice() {
+            ["at", name, x, y, z] => {
+                at.insert(name.to_string(), [x.parse().unwrap(), y.parse().unwrap(), z.parse().unwrap()]);
+            }
+            [name, count] => {
+                counts.insert(name.to_string(), count.parse().unwrap());
+            }
+            other => panic!("unexpected line {other:?}"),
+        }
+    }
+    let bytes = std::fs::read(&dump).unwrap();
+    let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    let (width, height) = (word(0) as usize, word(4) as usize);
+    let pixels: Vec<[f32; 4]> = bytes[8..]
+        .chunks_exact(16)
+        .map(|p| std::array::from_fn(|c| f32::from_le_bytes(p[c * 4..c * 4 + 4].try_into().unwrap())))
+        .collect();
+    assert_eq!(pixels.len(), width * height);
+    if let Some(keep) = std::env::var_os("LUDUS_EVIDENCE") {
+        std::fs::copy(&dump, Path::new(&keep).join(format!("yard-{tag}.frame"))).unwrap();
+    }
+    Played { at, counts, frame: (width, height, pixels) }
+}
+
+/// The colour the yard's camera sees towards a point in the world: the
+/// camera stands at (0, 4, 11), tipped down 0.3 radians, 0.7 radians tall.
+fn seen(frame: &(usize, usize, Vec<[f32; 4]>), world: [f32; 3]) -> [f32; 4] {
+    let (width, height, pixels) = frame;
+    let v = [world[0], world[1] - 4.0, world[2] - 11.0];
+    // Undo the camera's turn about x.
+    let (sin, cos) = 0.3f32.sin_cos();
+    let (y, z) = (v[1] * cos - v[2] * sin, v[1] * sin + v[2] * cos);
+    let half = (0.7f32 / 2.0).tan();
+    let (sx, sy) = (v[0] / -z / (half * 16.0 / 9.0), y / -z / half);
+    assert!(sx.abs() < 1.0 && sy.abs() < 1.0, "{world:?} is out of view");
+    let (px, py) = (((sx + 1.0) / 2.0 * *width as f32) as usize, ((1.0 - sy) / 2.0 * *height as f32) as usize);
+    pixels[py * width + px]
+}
+
+fn red(colour: [f32; 4]) -> bool {
+    colour[0] > 2.0 * colour[1] && colour[0] > 2.0 * colour[2]
+}
+
+#[test]
+fn the_yard_runs_from_its_cooked_bundle_alone() {
+    let dir = Dir::new("whole");
+    let bundle = bundle(&dir.0);
+    let index = Index::decode(&std::fs::read(bundle.join("scene.ludus")).unwrap()).unwrap();
+
+    // What the worker must put on its device for this level, from the
+    // cooked blobs' own headers: 20 bytes a vertex, 12 a triangle, 4 a texel.
+    let blob = |hash: &[u8; 32]| {
+        let name: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+        std::fs::read(bundle.join("assets").join(name)).unwrap()
+    };
+    let word = |blob: &[u8], at: usize| u64::from(u32::from_le_bytes(blob[at..at + 4].try_into().unwrap()));
+    let mut device = 0;
+    for hash in &index.geometries {
+        let blob = blob(hash);
+        device += word(&blob, 12) * 20 + word(&blob, 16) * 12;
+    }
+    for hash in &index.textures {
+        let blob = blob(hash);
+        device += word(&blob, 12) * word(&blob, 16) * 4;
+    }
+
+    let still = play(&dir.0, &bundle, "still", "");
+    let pushed = play(&dir.0, &bundle, "pushed", "60 press right\n150 release right\n");
+
+    for (tag, run) in [("still", &still), ("pushed", &pushed)] {
+        let count = |name: &str| *run.counts.get(name).unwrap_or_else(|| panic!("{tag}: no {name}"));
+        // The level went to the device once, when it opened; three hundred
+        // frames of movement added nothing.
+        assert_eq!(count("device-bytes-at-open"), device, "{tag}");
+        assert_eq!(count("device-bytes-at-end"), device, "{tag}");
+        // The channel carried placements and commits and nothing else: 64
+        // bytes a placement, 42 a commit, after the commit that opened.
+        assert_eq!(count("move-bytes"), 64 * count("placements") + 42 * (count("commits") - 1), "{tag}");
+        assert!(count("level-bytes") < 1024, "{tag}: five models are named in {} bytes", count("level-bytes"));
+        // Every commit was drawn, and frames in which nothing moved were
+        // not committed.
+        assert_eq!(count("presented"), count("commits"), "{tag}");
+        assert_eq!(count("shown"), count("commits"), "{tag}");
+        assert!(count("commits") > 60 && count("commits") < 300, "{tag}: {} commits", count("commits"));
+        // Physics: everything dynamic came to rest on what is under it. The
+        // ball's radius is 0.5; crate-a is 1 tall and crate-b 0.75.
+        assert!((run.at["ball"][1] - 0.5).abs() < 0.01, "{tag}: ball at {:?}", run.at["ball"]);
+        assert!((run.at["crate-a"][1] - 0.5).abs() < 0.01, "{tag}: crate-a at {:?}", run.at["crate-a"]);
+        assert!((run.at["crate-b"][1] - 1.375).abs() < 0.01, "{tag}: crate-b at {:?}", run.at["crate-b"]);
+        assert_eq!(run.at["post"], [-4.0, 1.5, -3.0], "{tag}");
+        assert_eq!(run.at["ground"], [0.0, -0.5, 0.0], "{tag}");
+    }
+
+    // Input: untouched, the ball stays where it fell; held right for a
+    // second and a half it rolls into the crates and shoves them.
+    assert!(still.at["ball"][0].abs() < 0.01, "{:?}", still.at["ball"]);
+    assert!((still.at["crate-a"][0] - 3.0).abs() < 0.02, "{:?}", still.at["crate-a"]);
+    assert!(pushed.at["ball"][0] > 1.5, "{:?}", pushed.at["ball"]);
+    assert!(pushed.at["crate-a"][0] > 3.05, "{:?}", pushed.at["crate-a"]);
+    assert!(pushed.counts["placements"] > still.counts["placements"]);
+
+    // And the picture shows it: the red ball is where the game says it is
+    // in each run, and not where the other run has it.
+    assert!(red(seen(&still.frame, still.at["ball"])), "{:?}", seen(&still.frame, still.at["ball"]));
+    assert!(red(seen(&pushed.frame, pushed.at["ball"])), "{:?}", seen(&pushed.frame, pushed.at["ball"]));
+    assert!(!red(seen(&pushed.frame, still.at["ball"])));
+    assert!(!red(seen(&still.frame, pushed.at["ball"])));
+}
+
+#[test]
+fn a_bundle_with_a_blob_missing_or_changed_does_not_open() {
+    let dir = Dir::new("damaged");
+    let bundle = bundle(&dir.0);
+    let run = |bundle: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_ludus-yard"))
+            .arg("--bundle").arg(bundle)
+            .arg("--worker").arg(env("LUDUS_WORKER"))
+            .arg("--shaders").arg(env("LUDUS_SHADERS"))
+            .args(["--frames", "1", "--extent", "64x36"])
+            .output()
+            .unwrap()
+    };
+    assert!(run(&bundle).status.success(), "the bundle opens before it is damaged");
+
+    let mut blobs: Vec<PathBuf> =
+        std::fs::read_dir(bundle.join("assets")).unwrap().map(|e| e.unwrap().path()).collect();
+    blobs.sort();
+    let mut bytes = std::fs::read(&blobs[0]).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    std::fs::write(&blobs[0], &bytes).unwrap();
+    let changed = run(&bundle);
+    assert!(!changed.status.success(), "a blob that is not what its name says was accepted");
+    assert!(String::from_utf8_lossy(&changed.stderr).contains("refused"), "{}", String::from_utf8_lossy(&changed.stderr));
+
+    std::fs::remove_file(&blobs[0]).unwrap();
+    let missing = run(&bundle);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("refused"), "{}", String::from_utf8_lossy(&missing.stderr));
+
+    let mut index = std::fs::read(bundle.join("scene.ludus")).unwrap();
+    index.push(0);
+    std::fs::write(bundle.join("scene.ludus"), &index).unwrap();
+    let padded = run(&bundle);
+    assert!(String::from_utf8_lossy(&padded.stderr).contains("scene.ludus: index has bytes left over"));
+}

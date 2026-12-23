@@ -1,0 +1,303 @@
+//! Ludus, the game engine runtime (docs/spec/ludus.md §7).
+//!
+//! A game is entities and systems. The runtime gives them time, physics and
+//! input, and draws the world by describing it: once a frame, a system turns
+//! every placement that changed into a scene edit and commits them together
+//! (`ludus-scene`). Nothing here parses glTF or an image, opens a window or
+//! holds a GPU handle; a level arrives cooked, as a scene index naming
+//! assets by hash.
+//!
+//! ```text
+//! FixedUpdate   Simulate::Control   the game's own systems: read Input, push bodies
+//!               Simulate::Physics   one physics step
+//!               Simulate::Settle    bodies' poses written to their Transforms
+//! PostUpdate    Draw                changed Transforms and View to scene edits, one commit
+//! ```
+
+pub mod host;
+mod level;
+mod physics;
+
+use std::collections::BTreeSet;
+
+use bevy_app::{App, FixedUpdate, PostUpdate};
+use bevy_ecs::prelude::*;
+use bevy_math::{Mat4, Quat, Vec3};
+use bevy_time::{Fixed, Time, TimePlugin, TimeUpdateStrategy};
+use bevy_transform::components::Transform;
+use ludus_scene::{Camera, Placement, Scene};
+
+pub use level::Level;
+pub use ludus_scene::index::Index;
+pub use physics::{Body, Physics};
+
+/// What a game needs in scope.
+pub mod prelude {
+    pub use crate::{Body, Button, Clock, Drawn, Game, Input, Physics, Simulate, View};
+    pub use bevy_app::{App, FixedUpdate, Update};
+    pub use bevy_ecs::prelude::*;
+    pub use bevy_math::{Quat, Vec3};
+    pub use bevy_time::{Fixed, Time};
+    pub use bevy_transform::components::Transform;
+}
+
+/// The simulation steps a second.
+pub const TICK_RATE: f64 = 60.0;
+
+#[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Simulate {
+    Control,
+    Physics,
+    Settle,
+}
+
+/// The system set that sends the frame's edits.
+#[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Draw;
+
+/// An entity the worker draws. Its `Transform` is where.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct Drawn {
+    model: ludus_scene::Model,
+    /// Where the worker has it, so that a placement goes once.
+    sent: Placement,
+}
+impl Drawn {
+    /// A model already placed at `at` in the scene.
+    pub fn new(model: ludus_scene::Model, at: &Transform) -> Self {
+        Self { model, sent: placement(at) }
+    }
+    pub fn model(&self) -> ludus_scene::Model {
+        self.model
+    }
+}
+
+/// Something a player can hold down. The numbers are Ludus's own; whatever
+/// delivers input maps its keys and pads onto them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Button(pub u16);
+impl Button {
+    pub const LEFT: Self = Self(1);
+    pub const RIGHT: Self = Self(2);
+    pub const UP: Self = Self(3);
+    pub const DOWN: Self = Self(4);
+    pub const ACTION: Self = Self(5);
+}
+
+/// What is held down now. Whoever owns the game's input sets it between
+/// frames; systems read it.
+#[derive(Resource, Default, Debug)]
+pub struct Input {
+    held: BTreeSet<Button>,
+}
+impl Input {
+    pub fn press(&mut self, button: Button) {
+        self.held.insert(button);
+    }
+    pub fn release(&mut self, button: Button) {
+        self.held.remove(&button);
+    }
+    pub fn held(&self, button: Button) -> bool {
+        self.held.contains(&button)
+    }
+    /// -1, 0 or 1: `positive` held against `negative`.
+    pub fn axis(&self, negative: Button, positive: Button) -> f32 {
+        f32::from(i8::from(self.held(positive)) - i8::from(self.held(negative)))
+    }
+}
+
+/// Where the scene is seen from.
+#[derive(Resource, Clone, Copy, Debug, PartialEq)]
+pub struct View {
+    pub origin: Vec3,
+    /// Unrotated, the view looks along -z with +y up.
+    pub rotation: Quat,
+    /// Top to bottom, in radians.
+    pub field_of_view: f32,
+    /// Width over height.
+    pub aspect: f32,
+}
+impl View {
+    /// The image plane one metre in front of the eye.
+    fn camera(&self) -> Camera {
+        let (right, up, forward) = (self.rotation * Vec3::X, self.rotation * Vec3::Y, self.rotation * Vec3::NEG_Z);
+        let half_height = (self.field_of_view / 2.0).tan();
+        let half_width = half_height * self.aspect;
+        Camera {
+            origin: self.origin.into(),
+            lower_left: (self.origin + forward - right * half_width - up * half_height).into(),
+            horizontal: (right * 2.0 * half_width).into(),
+            vertical: (up * 2.0 * half_height).into(),
+        }
+    }
+}
+
+/// How the game's time moves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Clock {
+    /// By the wall clock: a frame runs as many simulation steps as are due.
+    Wall,
+    /// One simulation step every frame, whatever the wall clock says. The
+    /// same inputs then give the same game.
+    Stepped,
+}
+
+/// The game's end of its scene, and what has gone over it.
+#[derive(Resource)]
+pub struct Link {
+    scene: Scene,
+    /// The view the worker has.
+    view: Option<View>,
+    /// Set by the first failure; nothing is sent after it.
+    fault: Option<String>,
+    /// Placements sent, in all and in the last frame that sent any.
+    pub placements: u64,
+    pub last_placements: u64,
+    pub commits: u64,
+    /// Bytes the last committed frame put on the channel.
+    pub last_bytes: u64,
+}
+impl Link {
+    pub fn scene(&mut self) -> &mut Scene {
+        &mut self.scene
+    }
+    pub fn sent_bytes(&self) -> u64 {
+        self.scene.sent_bytes()
+    }
+}
+
+pub(crate) fn placement(transform: &Transform) -> Placement {
+    let m = Mat4::from_scale_rotation_translation(transform.scale, transform.rotation, transform.translation);
+    let row = |i: usize| [m.x_axis[i], m.y_axis[i], m.z_axis[i], m.w_axis[i]];
+    [row(0), row(1), row(2)]
+}
+
+/// Send what changed since the last frame, and commit it as one version.
+fn draw(
+    mut link: ResMut<Link>,
+    mut moved: Query<(&mut Drawn, &Transform), Changed<Transform>>,
+    view: Option<Res<View>>,
+) {
+    let link = &mut *link;
+    if link.fault.is_some() {
+        return;
+    }
+    let before = link.scene.sent_bytes();
+    let mut sent = 0u64;
+    let result = (|| {
+        for (mut drawn, transform) in &mut moved {
+            let at = placement(transform);
+            if at != drawn.sent {
+                link.scene.place(drawn.model, at)?;
+                drawn.sent = at;
+                sent += 1;
+            }
+        }
+        let mut staged = sent != 0;
+        if let Some(view) = view.filter(|v| link.view != Some(**v)) {
+            link.scene.set_camera(&view.camera())?;
+            link.view = Some(*view);
+            staged = true;
+        }
+        if staged {
+            link.scene.commit()?;
+        }
+        Ok::<bool, ludus_scene::Error>(staged)
+    })();
+    match result {
+        Ok(false) => {}
+        Ok(true) => {
+            link.placements += sent;
+            link.last_placements = sent;
+            link.commits += 1;
+            link.last_bytes = link.scene.sent_bytes() - before;
+        }
+        Err(e) => link.fault = Some(e.to_string()),
+    }
+}
+
+/// A running game: a level's entities, their physics, and the scene they
+/// are drawn through.
+pub struct Game {
+    pub app: App,
+}
+
+impl Game {
+    /// Build the world of `index` and describe it to the worker behind
+    /// `scene`. The first version is committed before this returns.
+    pub fn open(scene: Scene, index: &Index, clock: Clock) -> Result<Self, ludus_scene::Error> {
+        let mut app = App::new();
+        app.add_plugins(TimePlugin);
+        app.insert_resource(Time::<Fixed>::from_hz(TICK_RATE));
+        app.insert_resource(match clock {
+            Clock::Wall => TimeUpdateStrategy::Automatic,
+            Clock::Stepped => TimeUpdateStrategy::FixedTimesteps(1),
+        });
+        if clock == Clock::Stepped {
+            // The first update of a new app measures no time and so runs no
+            // step. Spend it here, before any system exists, so that every
+            // frame of the game is one step.
+            app.update();
+        }
+        app.init_resource::<Input>();
+        app.configure_sets(FixedUpdate, (Simulate::Control, Simulate::Physics, Simulate::Settle).chain());
+        app.add_systems(FixedUpdate, physics::step.in_set(Simulate::Physics));
+        app.add_systems(FixedUpdate, physics::settle.in_set(Simulate::Settle));
+        app.add_systems(PostUpdate, draw.in_set(Draw));
+
+        let mut link =
+            Link { scene, view: None, fault: None, placements: 0, last_placements: 0, commits: 0, last_bytes: 0 };
+        let mut physics = Physics::default();
+        Level::build(index, &mut link.scene, &mut physics, app.world_mut())?;
+        link.view = app.world().get_resource::<View>().copied();
+        link.scene.commit()?;
+        link.commits = 1;
+        app.insert_resource(link);
+        app.insert_resource(physics);
+        Ok(Self { app })
+    }
+
+    /// Run one frame: input as it stands, the simulation steps that are
+    /// due, then the frame's edits. `Err` once the scene is lost.
+    pub fn frame(&mut self) -> Result<(), String> {
+        self.app.update();
+        match &self.link().fault {
+            Some(fault) => Err(fault.clone()),
+            None => Ok(()),
+        }
+    }
+
+    pub fn link(&self) -> &Link {
+        self.app.world().resource::<Link>()
+    }
+    pub fn link_mut(&mut self) -> Mut<'_, Link> {
+        self.app.world_mut().resource_mut::<Link>()
+    }
+    pub fn input(&mut self) -> Mut<'_, Input> {
+        self.app.world_mut().resource_mut::<Input>()
+    }
+
+    /// The entity a level named `name`, if exactly one has that name.
+    pub fn named(&mut self, name: &str) -> Option<Entity> {
+        let world = self.app.world_mut();
+        let mut query = world.query::<(Entity, &Name)>();
+        let mut found = query.iter(world).filter(|(_, n)| n.as_str() == name).map(|(e, _)| e);
+        match (found.next(), found.next()) {
+            (Some(entity), None) => Some(entity),
+            _ => None,
+        }
+    }
+
+    pub fn transform(&self, entity: Entity) -> Option<Transform> {
+        self.app.world().get::<Transform>(entity).copied()
+    }
+
+    /// Leave the scene. Returns the frames the worker announced and the
+    /// version the last one showed.
+    pub fn quit(mut self) -> Result<(u64, u64), ludus_scene::Error> {
+        match self.app.world_mut().remove_resource::<Link>() {
+            Some(link) => link.scene.quit(),
+            None => Err(ludus_scene::Error::Protocol("the scene is already gone")),
+        }
+    }
+}

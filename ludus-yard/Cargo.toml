@@ -1,0 +1,10 @@
+[package]
+name        = "ludus-yard"
+version     = "0.1.0"
+edition     = "2021"
+license     = "MIT OR Apache-2.0"
+publish     = false
+description = "The yard: the smallest Ludus game. A cooked level, a ball the player pushes, crates it knocks about."
+
+[dependencies]
+ludus = { path = "../ludus" }

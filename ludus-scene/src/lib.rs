@@ -1,0 +1,307 @@
+//! Layer 1 of Ludus (docs/spec/ludus.md §4): a retained scene, described by
+//! a game to the worker that draws it. The game names assets by content
+//! hash, makes materials and models, moves them, and commits. It never sees
+//! a GPU handle, a shader or a pixel.
+//!
+//! Edits are staged at the worker and take effect together at `commit`,
+//! which returns as soon as the worker has checked them: it does not wait
+//! for a frame. A refused commit drops everything staged since the last
+//! one, at the worker, and the scene on show stays as it was.
+
+pub mod index;
+
+use std::fmt;
+use std::io::{self, Write};
+use std::os::unix::net::UnixStream;
+
+use aqueduct::{envelope, flag, Header};
+use fresco_3d::{
+    GeometryAssetParams, Limits, MaterialParams, ModelParams, TextureAssetParams, ACCEPT, CAMERA,
+    ENVIRONMENT, FRAME, GEOMETRY_ASSET, HELLO, LIMITS, MATERIAL, MAX_RECORD, MODEL, QUIT, SUN,
+    TEXTURE_ASSET,
+};
+pub use fresco_3d::{PhysicalCameraParams as Camera, PhysicalEnvironmentParams as Environment, SunParams as Sun};
+use fresco_protocol::{control, SceneNodeClearPayload, SceneNodeSetPayload, CLASS_DISPLAY};
+
+/// Ask a long-lived worker for its counts.
+const STATS: u16 = 8;
+/// How long the worker may take to answer, or to read what it is sent.
+const STALL: std::time::Duration = std::time::Duration::from_secs(30);
+/// The most frame events read while waiting for one reply.
+const MAX_EVENTS_PER_REPLY: u32 = 4096;
+
+#[derive(Debug)]
+pub enum Error {
+    /// The channel to the worker failed; the scene is gone.
+    Io(io::Error),
+    /// The worker refused, with its one-word reason.
+    Refused(String),
+    /// The worker answered with something this client does not understand.
+    Protocol(&'static str),
+}
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "scene channel: {e}"),
+            Self::Refused(why) => write!(f, "refused: {why}"),
+            Self::Protocol(what) => write!(f, "worker protocol: {what}"),
+        }
+    }
+}
+impl std::error::Error for Error {}
+impl From<io::Error> for Error {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Rows that map a mesh position `[x, y, z, 1]` to world metres.
+pub type Placement = [[f32; 4]; 3];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Geometry(u32);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Texture(u32);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Material(u32);
+/// A geometry with a material at a place. Moving it sends its place alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Model {
+    node: u32,
+    geometry: Geometry,
+    material: Material,
+}
+
+/// What a long-lived worker has done for this scene so far.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stats {
+    pub frames: u64,
+    /// The scene version the last frame showed.
+    pub shown: u64,
+    /// Vertex, index and texel bytes the worker has sent to its device.
+    pub device_bytes: u64,
+}
+
+pub struct Scene {
+    stream: UnixStream,
+    /// The capability and generation every commit must carry.
+    handle: [u8; 24],
+    limits: Limits,
+    version: u64,
+    next_node: u32,
+    /// The fixed nodes, made on first use.
+    camera: Option<u32>,
+    environment: Option<u32>,
+    sun: Option<u32>,
+    frames: u64,
+    shown: u64,
+    sent: u64,
+}
+
+impl Scene {
+    /// Greet the worker at the other end of `stream` and learn its limits.
+    pub fn connect(stream: UnixStream) -> Result<Self> {
+        // A worker that stops answering fails the call that waits on it.
+        stream.set_read_timeout(Some(STALL))?;
+        stream.set_write_timeout(Some(STALL))?;
+        let mut scene = Self {
+            stream,
+            handle: [0; 24],
+            limits: Limits { record_bytes: 0, scene_bytes: 0, nodes: 0, geometry_triangles: 0, view_extent: 0 },
+            version: 0,
+            next_node: 1,
+            camera: None,
+            environment: None,
+            sun: None,
+            frames: 0,
+            shown: 0,
+            sent: 0,
+        };
+        let hello = scene.ask(HELLO, &[])?;
+        scene.handle = hello.as_slice().try_into().map_err(|_| Error::Protocol("greeting"))?;
+        let limits = scene.ask(LIMITS, &[])?;
+        scene.limits = Limits::from_wire(&limits).ok_or(Error::Protocol("limits"))?;
+        Ok(scene)
+    }
+
+    pub fn limits(&self) -> &Limits {
+        &self.limits
+    }
+    /// The version the last accepted commit made.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+    /// Every byte this scene has sent the worker, headers included.
+    pub fn sent_bytes(&self) -> u64 {
+        self.sent
+    }
+    /// Frames the worker has announced, and the version the last one showed.
+    pub fn frames(&self) -> (u64, u64) {
+        (self.frames, self.shown)
+    }
+
+    fn node(&mut self) -> Result<u32> {
+        let id = self.next_node;
+        self.next_node = id.checked_add(1).ok_or(Error::Protocol("node ids exhausted"))?;
+        Ok(id)
+    }
+
+    fn set<T: serde::Serialize>(&mut self, node_id: u32, op_id: u32, value: &T) -> Result<()> {
+        let params = fresco_protocol::encode(value).map_err(|_| Error::Protocol("encode"))?;
+        let payload = fresco_protocol::encode(&SceneNodeSetPayload { node_id, op_id, params })
+            .map_err(|_| Error::Protocol("encode"))?;
+        self.send(control::OP_SCENE_NODE_SET, 0, &payload)
+    }
+
+    fn send(&mut self, op: u16, flags: u16, payload: &[u8]) -> Result<()> {
+        let len = u32::try_from(payload.len()).map_err(|_| Error::Protocol("record size"))?;
+        envelope::write_message(&mut self.stream, Header::new(CLASS_DISPLAY, op, flags, len), payload)?;
+        self.sent = self.sent.saturating_add(envelope::HEADER_LEN as u64 + u64::from(len));
+        Ok(())
+    }
+
+    /// Send a request and read up to its reply, noting frame events.
+    fn ask(&mut self, op: u16, payload: &[u8]) -> Result<Vec<u8>> {
+        self.send(op, flag::RESPONSE_EXPECTED, payload)?;
+        self.stream.flush()?;
+        let mut buf = [0u8; MAX_RECORD];
+        for _ in 0..=MAX_EVENTS_PER_REPLY {
+            let (h, p) = envelope::read_message(&mut self.stream, &mut buf)?;
+            if h.opcode_class != CLASS_DISPLAY {
+                return Err(Error::Protocol("class"));
+            }
+            if h.op == FRAME && h.flags == 0 {
+                let shown = p.get(..8).and_then(|b| <[u8; 8]>::try_from(b).ok());
+                let count = p.get(8..16).and_then(|b| <[u8; 8]>::try_from(b).ok());
+                let (Some(shown), Some(count)) = (shown, count) else {
+                    return Err(Error::Protocol("frame event"));
+                };
+                self.shown = u64::from_le_bytes(shown);
+                self.frames = u64::from_le_bytes(count);
+                continue;
+            }
+            if h.op != op {
+                return Err(Error::Protocol("reply to another request"));
+            }
+            return if h.flags == flag::IS_RESPONSE {
+                Ok(p.to_vec())
+            } else if h.flags == flag::IS_RESPONSE | flag::IS_ERROR {
+                Err(Error::Refused(String::from_utf8_lossy(p).into_owned()))
+            } else {
+                Err(Error::Protocol("reply flags"))
+            };
+        }
+        Err(Error::Protocol("events without end"))
+    }
+
+    /// A cooked geometry from the title's assets, by its SHA-256.
+    pub fn geometry_asset(&mut self, hash: [u8; 32]) -> Result<Geometry> {
+        let node = self.node()?;
+        self.set(node, GEOMETRY_ASSET, &GeometryAssetParams { hash })?;
+        Ok(Geometry(node))
+    }
+
+    /// A cooked texture from the title's assets, by its SHA-256.
+    pub fn texture_asset(&mut self, hash: [u8; 32]) -> Result<Texture> {
+        let node = self.node()?;
+        self.set(node, TEXTURE_ASSET, &TextureAssetParams { hash })?;
+        Ok(Texture(node))
+    }
+
+    /// A surface: a base colour, each channel from zero to one, multiplied
+    /// by a texture if one is given.
+    pub fn material(&mut self, base_colour: [f32; 3], texture: Option<Texture>) -> Result<Material> {
+        let node = self.node()?;
+        let params = MaterialParams { base_colour, base_colour_texture: texture.map_or(0, |t| t.0) };
+        self.set(node, MATERIAL, &params)?;
+        Ok(Material(node))
+    }
+
+    pub fn model(&mut self, geometry: Geometry, material: Material, at: Placement) -> Result<Model> {
+        let model = Model { node: self.node()?, geometry, material };
+        self.place(model, at)?;
+        Ok(model)
+    }
+
+    /// Move a model. Its geometry and material are named again; none of
+    /// their bytes are sent.
+    pub fn place(&mut self, model: Model, at: Placement) -> Result<()> {
+        let params = ModelParams {
+            geometry: model.geometry.0,
+            material: model.material.0,
+            world_from_mesh: at,
+        };
+        self.set(model.node, MODEL, &params)
+    }
+
+    pub fn remove(&mut self, model: Model) -> Result<()> {
+        let payload = fresco_protocol::encode(&SceneNodeClearPayload { node_id: model.node })
+            .map_err(|_| Error::Protocol("encode"))?;
+        self.send(control::OP_SCENE_NODE_CLEAR, 0, &payload)
+    }
+
+    pub fn set_camera(&mut self, camera: &Camera) -> Result<()> {
+        let node = match self.camera {
+            Some(node) => node,
+            None => self.node()?,
+        };
+        self.camera = Some(node);
+        self.set(node, CAMERA, camera)
+    }
+
+    pub fn set_environment(&mut self, environment: &Environment) -> Result<()> {
+        let node = match self.environment {
+            Some(node) => node,
+            None => self.node()?,
+        };
+        self.environment = Some(node);
+        self.set(node, ENVIRONMENT, environment)
+    }
+
+    pub fn set_sun(&mut self, sun: &Sun) -> Result<()> {
+        let node = match self.sun {
+            Some(node) => node,
+            None => self.node()?,
+        };
+        self.sun = Some(node);
+        self.set(node, SUN, sun)
+    }
+
+    /// Make everything staged since the last commit the scene, together. It
+    /// returns the new version once the worker has checked the edits, before
+    /// any frame of it exists.
+    pub fn commit(&mut self) -> Result<u64> {
+        let mut payload = self.handle.to_vec();
+        payload.extend_from_slice(&self.version.to_le_bytes());
+        let reply = self.ask(ACCEPT, &payload)?;
+        let version = reply.get(..8).and_then(|b| <[u8; 8]>::try_from(b).ok());
+        self.version = u64::from_le_bytes(version.ok_or(Error::Protocol("commit reply"))?);
+        Ok(self.version)
+    }
+
+    /// Close the channel. Every later call fails; the worker sees its
+    /// owner leave.
+    pub fn shutdown(&mut self) {
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+    }
+
+    /// A long-lived worker's counts. The diagnostic worker refuses this.
+    pub fn stats(&mut self) -> Result<Stats> {
+        let reply = self.ask(STATS, &[])?;
+        let word = |at: usize| -> Option<u64> {
+            Some(u64::from_le_bytes(reply.get(at..at + 8)?.try_into().ok()?))
+        };
+        match (word(0), word(8), word(16)) {
+            (Some(frames), Some(shown), Some(device_bytes)) => Ok(Stats { frames, shown, device_bytes }),
+            _ => Err(Error::Protocol("stats reply")),
+        }
+    }
+
+    /// Leave. The worker draws the last committed version first; the frames
+    /// announced and the version last shown are returned.
+    pub fn quit(mut self) -> Result<(u64, u64)> {
+        self.ask(QUIT, &[])?;
+        Ok((self.frames, self.shown))
+    }
+}

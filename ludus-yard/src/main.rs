@@ -1,0 +1,189 @@
+//! ludus-yard --bundle DIR --worker FILE --shaders DIR
+//!            [--frames N] [--input FILE] [--extent WxH] [--dump-last FILE]
+//!
+//! The yard, on a development host. `--bundle` is what `ludus-cook` wrote:
+//! `scene.ludus` and `assets/`. The game reads the index and never opens an
+//! asset; the worker it starts (`--worker`, `--shaders`) loads them by hash.
+//!
+//! With `--frames` the game runs that many simulation steps, one a frame,
+//! and stops; without, it runs by the wall clock until its input ends.
+//! `--input` is a script of what the player holds, one change a line:
+//!
+//! ```text
+//! 30 press right
+//! 90 release right
+//! ```
+//!
+//! On leaving it prints where every named model is, and what went over the
+//! scene channel.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use ludus::host::{spawn_worker, WorkerOptions};
+use ludus::prelude::*;
+use ludus::Index;
+
+/// The largest index or input script the game will read.
+const MAX_FILE: u64 = 16 << 20;
+/// How hard a held direction pushes the ball each step, in newton seconds.
+const PUSH: f32 = 0.05;
+
+/// The yard's one rule: the held direction pushes the ball.
+fn steer(input: Res<Input>, mut physics: ResMut<Physics>, bodies: Query<(&Body, &Name)>) {
+    let push = Vec3::new(input.axis(Button::LEFT, Button::RIGHT), 0.0, input.axis(Button::UP, Button::DOWN));
+    if push == Vec3::ZERO {
+        return;
+    }
+    for (body, name) in &bodies {
+        if name.as_str() == "ball" {
+            physics.push(*body, push * PUSH);
+        }
+    }
+}
+
+fn read(path: &Path) -> Result<Vec<u8>, String> {
+    let size = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?.len();
+    if size > MAX_FILE {
+        return Err(format!("{}: too large", path.display()));
+    }
+    std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The input script: frame number to the changes made before that frame.
+fn script(text: &str) -> Result<BTreeMap<u64, Vec<(bool, Button)>>, String> {
+    let mut changes: BTreeMap<u64, Vec<(bool, Button)>> = BTreeMap::new();
+    for (n, line) in text.lines().enumerate() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let bad = || format!("input line {}: expected FRAME press|release BUTTON", n + 1);
+        let [frame, change, button] = words.as_slice() else {
+            if words.is_empty() {
+                continue;
+            }
+            return Err(bad());
+        };
+        let frame: u64 = frame.parse().map_err(|_| bad())?;
+        let press = match *change {
+            "press" => true,
+            "release" => false,
+            _ => return Err(bad()),
+        };
+        let button = match *button {
+            "left" => Button::LEFT,
+            "right" => Button::RIGHT,
+            "up" => Button::UP,
+            "down" => Button::DOWN,
+            "action" => Button::ACTION,
+            _ => return Err(bad()),
+        };
+        changes.entry(frame).or_default().push((press, button));
+    }
+    Ok(changes)
+}
+
+fn run() -> Result<(), String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut options: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut pairs = args.chunks_exact(2);
+    for pair in &mut pairs {
+        let known = ["--bundle", "--worker", "--shaders", "--frames", "--input", "--extent", "--dump-last"];
+        if !known.contains(&pair[0].as_str()) || options.insert(&pair[0], &pair[1]).is_some() {
+            return Err(format!("{}: not an option, or given twice", pair[0]));
+        }
+    }
+    if !pairs.remainder().is_empty() {
+        return Err("an option lacks its value".into());
+    }
+    let need = |key: &str| options.get(key).copied().ok_or(format!("{key} is needed"));
+    let bundle = PathBuf::from(need("--bundle")?);
+    let frames: Option<u64> = match options.get("--frames") {
+        Some(n) => Some(n.parse().map_err(|_| "--frames takes a number".to_string())?),
+        None => None,
+    };
+    let (width, height) = match options.get("--extent") {
+        None => (1280, 720),
+        Some(extent) => {
+            let parsed = extent.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
+            parsed.ok_or("--extent takes WIDTHxHEIGHT".to_string())?
+        }
+    };
+    let changes = match options.get("--input") {
+        Some(path) => script(&String::from_utf8(read(Path::new(path))?).map_err(|_| "input is not text".to_string())?)?,
+        None => BTreeMap::new(),
+    };
+
+    let index = Index::decode(&read(&bundle.join("scene.ludus"))?).map_err(|e| format!("scene.ludus: {e}"))?;
+    let (scene, mut worker) = spawn_worker(&WorkerOptions {
+        worker: Path::new(need("--worker")?),
+        shaders: Path::new(need("--shaders")?),
+        assets: &bundle.join("assets"),
+        width,
+        height,
+        scene_limit: 64 << 20,
+        dump_last: options.get("--dump-last").map(PathBuf::from),
+    })
+    .map_err(|e| e.to_string())?;
+
+    let clock = if frames.is_some() { Clock::Stepped } else { Clock::Wall };
+    let mut game = Game::open(scene, &index, clock).map_err(|e| e.to_string())?;
+    game.app.add_systems(FixedUpdate, steer.in_set(Simulate::Control));
+    let device_bytes = game.link_mut().scene().stats().map_err(|e| e.to_string())?.device_bytes;
+    let opened_bytes = game.link().sent_bytes();
+
+    let last = frames.or_else(|| changes.keys().next_back().copied()).unwrap_or(0);
+    let pace = std::time::Duration::from_secs_f64(1.0 / ludus::TICK_RATE);
+    for frame in 0..last {
+        for (press, button) in changes.get(&frame).into_iter().flatten() {
+            if *press {
+                game.input().press(*button);
+            } else {
+                game.input().release(*button);
+            }
+        }
+        game.frame()?;
+        if clock == Clock::Wall {
+            std::thread::sleep(pace);
+        }
+    }
+
+    let mut names: Vec<(String, Entity)> = Vec::new();
+    {
+        let world = game.app.world_mut();
+        let mut query = world.query::<(Entity, &Name)>();
+        names.extend(query.iter(world).map(|(e, n)| (n.as_str().to_owned(), e)));
+    }
+    names.sort();
+    for (name, entity) in &names {
+        if let Some(t) = game.transform(*entity) {
+            println!("at {name} {:.4} {:.4} {:.4}", t.translation.x, t.translation.y, t.translation.z);
+        }
+    }
+    let (commits, placements, sent) = (game.link().commits, game.link().placements, game.link().sent_bytes());
+    let stats = game.link_mut().scene().stats().map_err(|e| e.to_string())?;
+    println!("frames {last}");
+    println!("commits {commits}");
+    println!("placements {placements}");
+    println!("level-bytes {opened_bytes}");
+    println!("move-bytes {}", sent - opened_bytes);
+    println!("device-bytes-at-open {device_bytes}");
+    println!("device-bytes-at-end {}", stats.device_bytes);
+    let (presented, shown) = game.quit().map_err(|e| e.to_string())?;
+    println!("presented {presented}");
+    println!("shown {shown}");
+    let status = worker.wait().map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err(format!("the worker ended with {status}"));
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("ludus-yard: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
