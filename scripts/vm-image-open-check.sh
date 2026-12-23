@@ -205,8 +205,14 @@ ctl "usb-attach storage id=img$RUN file=$IMG" 2>&1 | grep -iE "error|fail" | sed
 sleep 12
 DA=$(V "sysctl -n kern.disks" | tr ' ' '\n' | grep '^da' | while read d; do echo " $before " | grep -q " $d " || echo $d; done | head -1)
 PART=${DA}s1
-i=0; while [ $i -lt 20 ] && ! V "test -f /media/$PART/a-wide.png"; do sleep 2; i=$((i+1)); done
-V "test -f /media/$PART/a-wide.png" && ok "the stick is /media/$PART for alice" || bad "no stick at /media/$PART"
+i=0; while [ $i -lt 45 ] && ! V "test -f /media/$PART/a-wide.png"; do sleep 2; i=$((i+1)); done
+if V "test -f /media/$PART/a-wide.png"; then ok "the stick is /media/$PART for alice"
+else
+    # Nothing after this can pass: say what the guest saw and stop.
+    echo "  disks: $(V "sysctl -n kern.disks") (new: ${DA:-none})"
+    V "dmesg | tail -15; gpart show $DA; ls -la /media; service atrium-dispensatord status; tail -30 /var/log/atrium/dispensatord.log; cat /atrium/sockets/ostiarius/active-session" 2>&1 | sed 's/^/  guest: /'
+    die "no stick at /media/$PART"
+fi
 out=$(V "jexec -u grantfm $JF /bin/dd --media-socket /sock/removable-media.sock --attach-all" 2>&1)
 case "$out" in "ok "*) ok "the file manager's jail has the stick ($out)" ;; *) bad "attach-all: $out" ;; esac
 
