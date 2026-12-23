@@ -206,11 +206,13 @@ pub fn apply_all(
     // The terminal asks for more consoles (Console, homes.md §4) the same way,
     // and Settings lists and changes apps' access (`app-grants`, curia.md §13);
     // an IDE asks for workspace picks and commands (`workspace-exec`).
+    // System Monitor asks Usage and QuitApp (`app-usage`), which portcullisd
+    // answers only for the system-granted Monitor.
     // Whoever may join Wi-Fi (`network-wifi`: the bar, Settings) may open
     // the network's sign-in window (PortalWindow, atrium-net.md §8.1).
     if (caps.net_fetch == Some(true) || caps.protected_media == Some(true) || caps.removable_files == Some(true)
         || caps.consoles == Some(true) || caps.app_grants == Some(true) || caps.workspaces == Some(true)
-        || caps.workspace_exec == Some(true) || caps.network_wifi == Some(true))
+        || caps.workspace_exec == Some(true) || caps.network_wifi == Some(true) || caps.app_usage == Some(true))
         && caps.app_launch != Some(true) {
         apply_app_launch(jc, opts);
     }
@@ -617,6 +619,15 @@ mod tests {
 
     /// The chrome caps must NOT drag the launcher grant in with them: a bar that
     /// only drives the WM has no business reaching portcullisd.
+    #[test]
+    fn app_usage_reaches_portcullisd() {
+        let mut j = jc();
+        let mut caps = Capabilities::default();
+        caps.app_usage = Some(true);
+        apply_all(&caps, &mut j, &opts()).expect("apply");
+        assert!(j.mounts.iter().any(|m| m.src == PathBuf::from("/atrium/sockets/portcullis")));
+    }
+
     #[test]
     fn forum_control_alone_does_not_reach_portcullisd() {
         let mut j = jc();

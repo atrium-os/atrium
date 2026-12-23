@@ -760,6 +760,12 @@ pub struct Capabilities {
     /// its holder list backup disks and choose which persona goes to one.
     /// Restricted to Settings and Files.
     pub backups: Option<bool>,
+    /// What each of the person's apps uses, and quitting one
+    /// (system-monitor.md §2): portcullisd's own socket, where `Usage` and
+    /// `QuitApp` serve System Monitor only when the system policy grants
+    /// its installed manifest. Restricted to System Monitor.
+    #[serde(rename = "app-usage")]
+    pub app_usage: Option<bool>,
     /// An output device driver (vinculum-audio): add an output to choragusd
     /// and read that output's mix over `audio-device/`. It hears no app's
     /// own samples and sets no app's level (lyra-external-device.md).
@@ -840,7 +846,7 @@ impl Capabilities {
         Capabilities::default().system_only_table().into_iter().map(|(n, _)| n).collect()
     }
 
-    fn system_only_table(&self) -> [(&'static str, Option<bool>); 37] {
+    fn system_only_table(&self) -> [(&'static str, Option<bool>); 38] {
         [
             ("window-management", self.window_management), ("forum-control", self.forum_control),
             ("app-launch", self.app_launch), ("audio-control", self.audio_control),
@@ -851,7 +857,7 @@ impl Capabilities {
             ("network-configure", self.network_configure), ("vpn-use", self.vpn_use), ("vpn-configure", self.vpn_configure), ("navigator-page", self.navigator_page),
             ("navigator-broker", self.navigator_broker), ("notification-shelf", self.notification_shelf),
             ("removable-files", self.removable_files), ("file-picker", self.file_picker),
-            ("home-files", self.home_files), ("consoles", self.consoles), ("app-grants", self.app_grants), ("open-attachments", self.open_attachments), ("calendar-updates", self.calendar_updates), ("workspaces", self.workspaces), ("bluetooth-control", self.bluetooth_control), ("status-item", self.status_item), ("screen-capture", self.screen_capture), ("alarms", self.alarms), ("alarm-surface", self.alarm_surface), ("printers-configure", self.printers_configure), ("backups", self.backups),
+            ("home-files", self.home_files), ("consoles", self.consoles), ("app-grants", self.app_grants), ("open-attachments", self.open_attachments), ("calendar-updates", self.calendar_updates), ("workspaces", self.workspaces), ("bluetooth-control", self.bluetooth_control), ("status-item", self.status_item), ("screen-capture", self.screen_capture), ("alarms", self.alarms), ("alarm-surface", self.alarm_surface), ("printers-configure", self.printers_configure), ("backups", self.backups), ("app-usage", self.app_usage),
             ("audio-device", self.audio_device), ("net-fetch", self.net_fetch),
             ("protected-media", self.protected_media), ("network-portal", self.network_portal),
         ]
@@ -1154,6 +1160,7 @@ pub fn merge_capabilities(base: &Capabilities, ovr: &Capabilities) -> Capabiliti
         alarm_surface:    ovr.alarm_surface.or(base.alarm_surface),
         printers_configure: ovr.printers_configure.or(base.printers_configure),
         backups:          ovr.backups.or(base.backups),
+        app_usage:        ovr.app_usage.or(base.app_usage),
         audio_device:     ovr.audio_device.or(base.audio_device),
         net_fetch:        ovr.net_fetch.or(base.net_fetch),
         net_fetch_sites:  ovr.net_fetch_sites.clone().or_else(|| base.net_fetch_sites.clone()),
@@ -1226,6 +1233,14 @@ mod merge_tests {
         assert!(!caps("network = \"full\"").declares_nothing());
         assert!(!caps("decoders = []").declares_nothing());
         assert!(!caps("a-key-from-later = true").declares_nothing(), "an unknown key counts");
+    }
+
+    #[test]
+    fn app_usage_is_restricted_to_the_system_policy() {
+        let caps: Capabilities = toml::from_str("app-usage = true").expect("caps parse");
+        assert_eq!(caps.app_usage, Some(true));
+        assert!(caps.restricted().contains(&"app-usage"), "only the system policy grants it");
+        assert!(caps.part_of_system().contains(&"app-usage"), "System Monitor has no console");
     }
 
     #[test]

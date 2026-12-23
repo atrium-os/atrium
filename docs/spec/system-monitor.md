@@ -202,9 +202,13 @@ Review: docs/reviews/2026-12-21-system-monitor-m1-m2-review.md. No High.
 `atrium-monitor/` (`org.atrium.monitor`). Not yet on frescod; the VM
 screenshot of §6 is owed.
 
-- The manifest asks for no capability beyond `graphics`: what it sees
-  comes from portcullisd's viewer rule, which treats it as Monitor only
-  when the system policy grants its installed manifest.
+- The manifest asks for `graphics` and `app-usage`, a restricted
+  capability (only the system policy grants it) whose one effect is the
+  mount of portcullisd's socket; what Monitor sees still comes from
+  portcullisd's viewer rule, which treats it as Monitor only when the
+  system policy grants its installed manifest. The first VM run
+  (2026-12-23) found that without a capability that mounts the socket
+  Monitor never reached portcullisd at all.
   `scripts/monitor-bundle.sh` installs it, runs `portcullis policy grant
   --system org.atrium.monitor`, and checks the grant's hash against the
   installed manifest (as `screenshot-bundle.sh` does).

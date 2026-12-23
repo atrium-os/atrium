@@ -575,6 +575,11 @@ fn validate_capabilities(c: &Capabilities, ctx: &str, r: &mut Report) {
              versions of the person's backups, chooses which persona goes to a backup disk); \
              requires explicit policy approval"));
     }
+    if c.app_usage == Some(true) {
+        r.warnings.push(format!(
+            "{ctx}.app-usage = true: restricted to System Monitor (sees what every app of the \
+             person's uses, and quits one); requires explicit policy approval"));
+    }
     if c.app_grants == Some(true) {
         r.warnings.push(format!(
             "{ctx}.app-grants = true: restricted to the settings app (sees and changes \

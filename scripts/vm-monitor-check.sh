@@ -173,7 +173,7 @@ check "Clock's own uid is refused Usage, and portcullisd says so" $(( r0 + 1 )) 
 Q=$(AS quit $CI)
 echo "$Q" | grep -qi 'window' && ok "from alice's shell, Clock (a window) isn't quit ($Q)" || bad "quit from a shell: [$Q]"
 Q=$(AS quit $CI --force)
-echo "$Q" | grep -q 'force quit only from System Monitor' && V "pgrep -x atrium-clock >/dev/null" && ok "nor force quit ($Q)" || bad "force quit from a shell: [$Q]"
+echo "$Q" | grep -qE 'force quit only from System Monitor|has a window: quit it there' && V "pgrep -x atrium-clock >/dev/null" && ok "nor force quit ($Q)" || bad "force quit from a shell: [$Q]"
 check "Clock still runs" "$CPID" "$(V "pgrep -x atrium-clock | head -1")"
 S=$(V "su -m alice -c 'portcullis stats --json'" 2>&1)
 echo "  $S" | head -c 400; echo

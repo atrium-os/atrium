@@ -706,6 +706,7 @@ pub struct CapabilityDelta {
     pub alarm_surface:   bool,
     pub printers_configure: bool,
     pub backups:         bool,
+    pub app_usage:       bool,
     pub audio_device:    bool,
     pub net_fetch:       bool,
     pub protected_media: bool,
@@ -784,6 +785,7 @@ impl CapabilityDelta {
             && !self.alarm_surface
             && !self.printers_configure
             && !self.backups
+            && !self.app_usage
             && !self.audio_device
             && !self.net_fetch
             && !self.protected_media
@@ -856,6 +858,7 @@ impl CapabilityDelta {
         if self.alarm_surface   { out.push("Show ringing alarms on the lock screen, and stop or snooze them".into()); }
         if self.printers_configure { out.push("Add, share and remove your printers, and see what you printed".into()); }
         if self.backups { out.push("See your backups, delete their versions and restore them".into()); }
+        if self.app_usage { out.push("See what each of your apps uses, and quit one".into()); }
         if self.audio_device    { out.push("Add a sound output and play the system's sound through it".into()); }
         if self.net_fetch       { out.push("Fetch from the internet through the system's fetcher (no direct network access)".into()); }
         if self.protected_media { out.push("Play protected (DRM) media through a separately jailed decryption module".into()); }
@@ -992,6 +995,7 @@ pub fn compute_delta(
     bool_cap!(alarm_surface);
     bool_cap!(printers_configure);
     bool_cap!(backups);
+    bool_cap!(app_usage);
     bool_cap!(audio_device);
     bool_cap!(net_fetch);
     bool_cap!(protected_media);
@@ -1517,6 +1521,7 @@ run_as = "_navpage"
             alarm_surface: None,
             printers_configure: None,
             backups: None,
+            app_usage: None,
             audio_device: None,
             net_fetch: None,
             net_fetch_sites: None,
