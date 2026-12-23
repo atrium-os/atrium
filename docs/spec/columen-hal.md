@@ -4201,8 +4201,23 @@ deadline.
 thousand million, about a part in five hundred low). A check, not evidence of
 a processor's timer.
 
-**Not shown anywhere yet:** this timer on a processor itself (§5d list). Under
-KVM the image shows the hypervisor's emulation of it.
+**Under KVM** (the Ubuntu box, Vaahana 1187ad3 with KVM, 1a0c354, 2026-12-24;
+logs `~/atrium-vm/columen-h4/committed-1a0c354/`; load about 4): the boot test
+three times, 169 of 169 each. The image without TSC-deadline measured
+61,009,949, 61,009,131 and 61,004,532 counts for 2^32 of the counter's in the
+three runs (a clock of a thousand million a second divided by 16, against a
+counter of 4,399,999,000; the runs within a part in ten thousand of each
+other), and its five timer cases are ok in each. This is the hypervisor's
+emulation of the timer, not a processor's.
+
+In the same runs the lock was held for one device's interrupt 714,428, 603,196
+and 603,064 counts at most in the first group of eight interrupts (half under
+16,384 to 32,768), against 105,468 to 268,224 one commit before and 18,216 to
+42,636 before budgets; the later groups are as before (20,636 to 29,040 at
+most). Not explained yet: C-B-5 (the timer's register written on every way out
+of an interrupt) is the first thing to look at, and the next step.
+
+**Not shown anywhere yet:** this timer on a processor itself (§5d list).
 
 ## 11. How it is checked
 
