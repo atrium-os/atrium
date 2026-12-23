@@ -192,7 +192,7 @@ pub struct Outcome {
 /// and no leading `.`, at most 255 bytes; "Archive" when nothing is left.
 pub fn folder_name(archive: &str) -> String {
     const SUFFIXES: [&str; 14] = [".tar.gz", ".tar.xz", ".tar.zst", ".tar.bz2", ".tgz", ".txz", ".tzst", ".tbz2", ".zip", ".tar", ".gz", ".xz", ".zst", ".bz2"];
-    let mut s: String = archive.chars().filter(|&c| !c.is_control() && !is_bidi_control(c) && c != '/' && c != '\\').collect();
+    let mut s: String = archive.chars().filter(|&c| !c.is_control() && !is_bidi_control(c) && !limen::picker::is_format_char(c) && c != '/' && c != '\\').collect();
     let lower = s.to_ascii_lowercase();
     if let Some(suf) = SUFFIXES.iter().find(|x| lower.ends_with(*x) && lower.len() > x.len()) {
         s.truncate(s.len() - suf.len());
@@ -263,7 +263,7 @@ pub fn extract_into(maker: &mut dyn Maker, job: &Job<'_>, src: &mut dyn Source, 
             match names::parts(&e.name, job.format.backslash_separates()) {
                 // Bidi controls are shown in the window but never written:
                 // on the disk they'd reorder the name (review A0-L4).
-                Ok(p) => p.into_iter().map(|p| p.chars().map(|c| if is_bidi_control(c) || matches!(c, '\u{2028}' | '\u{2029}') { '_' } else { c }).collect()).collect(),
+                Ok(p) => p.into_iter().map(|p| p.chars().map(|c| if is_bidi_control(c) || limen::picker::is_format_char(c) { '_' } else { c }).collect()).collect(),
                 Err(why) => {
                     out.skipped.push((shown, why.to_string()));
                     continue;

@@ -523,4 +523,14 @@ it: Files makes each file for Archive.
 - A3-L2's FreeBSD test of the narrowed folder went with the folder
   descriptor; the part file's narrowing is checked on FreeBSD in the VM
   run.
+- Review (2026-12-23, no High or Medium): an app can make Files do only
+  this, inside the one folder the person pressed for. **AF-L1** taken in:
+  `plain_name` let format characters through (`invoice\u{202E}fdp.exe`
+  shows as `invoiceexe.pdf`), so Fill names must pass `fill_name` (no
+  Unicode Cf character, no U+2028/9; `picker::is_format_char`), and
+  Archive writes those characters as `_`, so it never sends one (tests in
+  `fill_tests` and the extract test). **AF-L2**: a step already waits at
+  most 30 s (`STEP_WAIT`), and Cancel is looked at per chunk and between
+  entries. The rate is fine for v1; a one-message `Small` step for little
+  files is the way if it ever matters.
 - Not yet: the VM run (`scripts/vm-archive-check.sh`).

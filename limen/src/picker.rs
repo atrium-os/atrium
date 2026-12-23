@@ -185,6 +185,24 @@ pub enum Fill {
     Discard { at: Vec<String>, part: String },
 }
 
+/// A character that changes how a name reads without being seen: Unicode
+/// format characters (Cf: bidi overrides and isolates, zero-width marks,
+/// the soft hyphen, tags) and the line and paragraph separators. A name
+/// with one could show `invoice\u{202E}fdp.exe` as `invoiceexe.pdf` in the
+/// person's folder (review AF-L1).
+pub fn is_format_char(c: char) -> bool {
+    matches!(c,
+        '\u{00AD}' | '\u{0600}'..='\u{0605}' | '\u{061C}' | '\u{06DD}' | '\u{070F}' | '\u{0890}'..='\u{0891}'
+        | '\u{08E2}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{206F}' | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}' | '\u{110BD}' | '\u{110CD}'
+        | '\u{13430}'..='\u{1343F}' | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}' | '\u{E0001}' | '\u{E0020}'..='\u{E007F}')
+}
+
+/// A name a [`Fill`] may make: a [`plain_name`] with no [`is_format_char`].
+pub fn fill_name(name: &str) -> bool {
+    plain_name(name) && !name.chars().any(is_format_char)
+}
+
 /// How deep a [`Fill`] may reach under the new folder.
 pub const MAX_FILL_DEPTH: usize = 64;
 
@@ -192,7 +210,7 @@ pub const MAX_FILL_DEPTH: usize = 64;
 /// [`Fill::Discard`] take: hidden, with `.part-` in it. A placed name may
 /// not look like one.
 pub fn is_part_name(name: &str) -> bool {
-    plain_name(name) && name.starts_with('.') && name.contains(".part-")
+    fill_name(name) && name.starts_with('.') && name.contains(".part-")
 }
 
 impl Fill {
@@ -201,11 +219,11 @@ impl Fill {
             Fill::Folder { at, .. } | Fill::Part { at, .. } | Fill::Place { at, .. } | Fill::Discard { at, .. } => at,
         };
         at.len() < MAX_FILL_DEPTH
-            && at.iter().all(|p| plain_name(p))
+            && at.iter().all(|p| fill_name(p))
             && match self {
-                Fill::Folder { name, .. } => plain_name(name) && !is_part_name(name),
+                Fill::Folder { name, .. } => fill_name(name) && !is_part_name(name),
                 Fill::Part { part, .. } | Fill::Discard { part, .. } => is_part_name(part),
-                Fill::Place { part, name, .. } => is_part_name(part) && plain_name(name) && !is_part_name(name),
+                Fill::Place { part, name, .. } => is_part_name(part) && fill_name(name) && !is_part_name(name),
             }
     }
 }
@@ -453,5 +471,12 @@ mod fill_tests {
         }
         assert_eq!(ToParent::decode(&ToParent::FillRefused { id: 3, why: "\u{7}".into(), taken: false }.encode()), None);
         assert!(ToChild::decode(&ToChild::Finish.encode()).is_some());
+        // Nothing that reads otherwise than it is (review AF-L1).
+        for odd in ["invoice\u{202E}fdp.exe", "a\u{2066}b", "a\u{200B}b", "soft\u{00AD}hyphen", "a\u{2028}b", "a\u{FEFF}"] {
+            assert!(!ok(Fill::Place { at: Vec::new(), part: ".a.part-1".into(), name: odd.into() }), "{odd:?}");
+            assert!(!ok(Fill::Folder { at: vec![odd.into()], name: "x".into() }), "{odd:?}");
+            assert!(!ok(Fill::Folder { at: Vec::new(), name: odd.into() }), "{odd:?}");
+        }
+        assert!(ok(Fill::Place { at: Vec::new(), part: ".a.part-1".into(), name: "Jürgen – notes 東京.txt".into() }));
     }
 }

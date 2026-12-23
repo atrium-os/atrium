@@ -303,6 +303,7 @@ fn through_the_pickers_steps_each_file_is_a_part_then_a_name() {
         ("d/two", tar::EntryType::Regular, b"2", 0o4755),
         ("../out", tar::EntryType::Regular, b"x", 0o644),
         ("ln", tar::EntryType::Symlink, b"", 0o777),
+        ("inv\u{202E}fdp.exe\u{200B}", tar::EntryType::Regular, b"3", 0o644),
     ]);
     let (mut src, format, entries) = opened(&t);
     let dest = tempfile::tempdir().unwrap();
@@ -311,12 +312,15 @@ fn through_the_pickers_steps_each_file_is_a_part_then_a_name() {
     let mut m = Steps { inner: Held::new(fs::File::open(dest.path()).unwrap().into()), said: Vec::new() };
     let job = Job { archive_name: "p.tar", archive_len: t.len() as u64, format, entries: &entries, pick: None, at_most: None, keep_free: 0, into: Target::Folder };
     let o = extract_into(&mut m, &job, &mut src, &AtomicBool::new(false), &mut |_, _| {}).unwrap();
-    assert_eq!(o.files, 2);
-    assert_eq!(m.said, ["part ", "place /one", "place /one 2", "folder /d", "part d exec", "place d/two"]);
+    assert_eq!(o.files, 3);
+    // A name that would read otherwise is written with `_` (review AF-L1),
+    // which the picker's own check would refuse.
+    assert_eq!(m.said, ["part ", "place /one", "place /one 2", "folder /d", "part d exec", "place d/two", "part ", "place /inv_fdp.exe_"]);
+    assert!(limen::picker::fill_name("inv_fdp.exe_") && !limen::picker::fill_name("inv\u{202E}fdp.exe"));
     assert_eq!(fs::read(dest.path().join("one")).unwrap(), b"theirs");
     assert_eq!(fs::read(dest.path().join("one 2")).unwrap(), b"1");
     assert_eq!(fs::metadata(dest.path().join("d/two")).unwrap().permissions().mode() & 0o7000, 0, "never setuid");
-    assert_eq!(tree(dest.path()), ["d", "d/two", "one", "one 2"], "nothing outside, no link, no part left");
+    assert_eq!(tree(dest.path()), ["d", "d/two", "inv_fdp.exe_", "one", "one 2"], "nothing outside, no link, no part left");
 
     // A file that isn't what the archive says: its part is discarded.
     struct Lying(Local);

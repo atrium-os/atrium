@@ -503,3 +503,15 @@ Contacts' field the keys (frescod `OP_WINDOW_FOCUS_EMBED_AT`) and sends limend's
 `tab_walks_into_and_out_of_the_fields_typed_in_contacts`). R-L2: `focus_from` takes the
 nearest focusable in reading order (smallest y, then x) and wraps, not the first in
 tree order. contacts-ui has one widget, so `FocusIn` needs nothing more there.
+
+## 15. The deeper-path VM check (2026-12-23, not yet run)
+
+`scripts/vm-contacts-check.sh`: Contacts launched by the real portcullisd;
+Album in its own jail as `_album` with only `store` and `endpoint`
+writable and the store under alice's data (`.album/`, 0700); `contacts
+import` of five cards (3.0, 2.1 quoted-printable, 4.0 with an Apple
+label, a look-alike, a nameless one) giving 3 added, the look-alike and
+the nameless card said, decoded as `_contactsdec`; count, find, show,
+edit, export (vCard 4.0), delete and restore; root in Contacts' jail
+gets no answer from Album. The picker and the field (C3) need Mail in
+the VM and come in a second check.
