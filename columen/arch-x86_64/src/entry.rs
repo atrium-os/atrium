@@ -708,16 +708,22 @@ impl columen_hal::x86_64::Cpu for Core {
         columen_hal::features::control::Registers::msr(self, msr)
     }
 
+    fn time(&self) -> u64 {
+        Core::time(self)
+    }
+
     fn write_msr(&mut self, msr: u32, value: u64) {
         let low = (value & 0xffff_ffff) as u32;
         let high = (value >> 32) as u32;
         // SAFETY: the callers are the hardware layer's machine,
-        // which writes three registers: the predictor command, only
+        // which writes four registers: the predictor command, only
         // where the boot found that the processor has it, the
         // interrupt command of the local controller, to tell a core
-        // that has started to look at its records, and the same
+        // that has started to look at its records, the same
         // controller's end-of-interrupt register, which takes only
-        // 0; and the image,
+        // 0, and the count at which this core's timer interrupts,
+        // which the boot found the processor has and which takes
+        // any count; and the image,
         // which writes that same command to start another
         // processor (`columen_hal::apic::start`). Neither changes
         // what memory or a register of this code holds.

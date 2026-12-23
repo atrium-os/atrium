@@ -610,6 +610,9 @@ fn a_core_that_waits_is_asked_only_where_it_halted() {
         (0x30, Trapped::Return),
         (0x7f, Trapped::Return),
         (0xaf, Trapped::Return),
+        // The core's own timer, likewise: there it asks the
+        // controller whether the timer fired.
+        (0xf1, Trapped::Return),
     ] {
         let mut f = waiting(vector, PLACES.idle);
         let before = f;
@@ -634,14 +637,14 @@ fn a_core_that_waits_is_asked_only_where_it_halted() {
     // Any other line of theirs is one that is not masked: a stop,
     // also where the core waits.
     // So is a vector above the handlers' that is not the kernel's.
-    for vector in [0x20, 0x26, 0x28, 0x2e, 0xb0, 0xef, 0xf1, 0xfe] {
+    for vector in [0x20, 0x26, 0x28, 0x2e, 0xb0, 0xef, 0xf2, 0xfe] {
         let log = stops(&mut waiting(vector, PLACES.idle), Some(1));
         assert!(
             log.starts_with("columen: STOP an interrupt the kernel did not ask for"),
             "{log}"
         );
     }
-    for vector in [asks, gone, 0x27, 0x2f, 0x30, 0xaf] {
+    for vector in [asks, gone, 0x27, 0x2f, 0x30, 0xaf, 0xf1] {
         // At the halt itself, which is the byte before: an
         // interrupt is taken there only if they were on before the
         // core halted.
@@ -669,7 +672,7 @@ fn a_core_that_waits_is_asked_only_where_it_halted() {
     }
     // Any other interrupt where the core waits: nothing asks for
     // one yet.
-    for vector in [32u64, 0xb0, asks - 1, asks + 1, gone - 1] {
+    for vector in [32u64, 0xb0, asks - 1, asks + 2, gone - 1] {
         let log = stops(&mut waiting(vector, PLACES.idle), Some(1));
         assert!(
             log.starts_with("columen: STOP an interrupt the kernel did not ask for"),

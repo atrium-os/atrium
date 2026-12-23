@@ -134,6 +134,7 @@ pub fn arrive<P: Platform>(p: &mut P, expect: &Expect<'_>) -> Result<Arrived, Le
     }
     syscall::apply(p, expect.calls, expect.segments).map_err(Left::Calls)?;
     apic::on(p, expect.id).map_err(Left::Controller)?;
+    apic::timer(p, columen_hal::x86_64::TIMER_VECTOR).map_err(Left::Controller)?;
     Ok(Arrived { ranges_given })
 }
 

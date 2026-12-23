@@ -25,6 +25,14 @@ pub mod msr {
     pub const IN_SERVICE: u32 = 0x810;
     /// The spurious vector, and the controller's software switch.
     pub const SPURIOUS: u32 = 0x80f;
+    /// The timer's local vector.
+    pub const TIMER: u32 = 0x832;
+    /// The count of the time stamp counter at which the timer
+    /// interrupts, in the mode [`super::timer`] puts it in; nought
+    /// for never. Not one of the controller's own registers: the
+    /// processor has it where it says so
+    /// ([`crate::features::Feature::TscDeadline`]).
+    pub const DEADLINE: u32 = 0x6e0;
     /// The command that interrupts another processor.
     pub const COMMAND: u32 = 0x830;
     /// The local vectors, with the lowest number of local vectors a
@@ -125,6 +133,30 @@ pub fn on(r: &mut impl Registers, said: u32) -> Result<(), Refused> {
     if now & (SWITCH | 0xff) != spurious {
         return Err(Refused::Spurious(now));
     }
+    Ok(())
+}
+
+/// The timer's mode in its local vector's register: it interrupts
+/// once, when the time stamp counter reaches the count in
+/// [`msr::DEADLINE`].
+const BY_DEADLINE: u64 = 0b10 << 17;
+
+/// Set the controller's timer to interrupt at `vector` when the time
+/// stamp counter reaches a count that is written later, and to no
+/// count yet. After [`on`], on a processor that has the mode
+/// ([`crate::features::Feature::TscDeadline`]).
+///
+/// # Errors
+/// [`Refused::Local`] where the register does not hold what was
+/// written: the timer would be masked, or count in another way.
+pub fn timer(r: &mut impl Registers, vector: u8) -> Result<(), Refused> {
+    let want = BY_DEADLINE | u64::from(vector);
+    r.set_msr(msr::TIMER, want);
+    let now = r.msr(msr::TIMER);
+    if now & !STANDING != want {
+        return Err(Refused::Local(msr::TIMER, now));
+    }
+    r.set_msr(msr::DEADLINE, 0);
     Ok(())
 }
 
@@ -298,6 +330,26 @@ mod tests {
         c.held
             .insert(msr::VERSION, 0x15 | (local_vectors - 1) << 16);
         c
+    }
+
+    #[test]
+    fn the_timer_is_set_to_a_deadline_at_its_vector_and_read_back() {
+        let mut c = controller(0xfee0_0000 | ENABLED | 1 << 8, 3, 6);
+        assert_eq!(on(&mut c, 3), Ok(()));
+        c.writes.clear();
+        assert_eq!(timer(&mut c, 0xf1), Ok(()));
+        assert_eq!(c.writes, [(0x832, 0x4_00f1), (0x6e0, 0)]);
+        // A controller that keeps the timer masked, or does not
+        // take the mode, is refused.
+        let mut c = controller(0xfee0_0000 | ENABLED | 1 << 8, 3, 6);
+        c.sticks.insert(0x832, MASKED);
+        assert_eq!(
+            timer(&mut c, 0xf1),
+            Err(Refused::Local(0x832, MASKED | 0x4_00f1))
+        );
+        let mut c = controller(0xfee0_0000 | ENABLED | 1 << 8, 3, 6);
+        c.lost.insert(0x832, 0b11 << 17);
+        assert_eq!(timer(&mut c, 0xf1), Err(Refused::Local(0x832, 0xf1)));
     }
 
     #[test]

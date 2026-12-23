@@ -890,7 +890,22 @@ fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
                 // kernel is told of each, highest first, and then the
                 // controller, which may let the next one in only
                 // when the core waits again.
+                //
+                // Before them, the core's own timer, whose vector is
+                // above every device's: the kernel is told the time,
+                // looks at the deadlines the core keeps, and the
+                // controller is told.
+                let now = local.hw.time();
+                shared.booted.kernel.advance(now);
+                let timed = if local.hw.timer_fired() {
+                    let ended = shared.booted.kernel.expire(local.number, &mut local.hw);
+                    local.hw.handled();
+                    ended.map(|_| ())
+                } else {
+                    Ok(())
+                };
                 let (arrived, strayed) = devices(local, &mut shared);
+                let arrived = timed.and(arrived);
                 stray = strayed;
                 let served = if cfg!(feature = "smoke-deaf") && local.number != local.facts.core {
                     arrived.map(|()| (false, false))
@@ -919,8 +934,13 @@ fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
                 // set before the queue is looked at for the last
                 // time, and interrupts are off from there to the
                 // halt: no wake-up is lost between the two.
+                //
+                // Whatever woke the core, it sets its timer for the
+                // earliest deadline it keeps before it leaves or
+                // halts: another core may have given it one.
                 let k = &mut shared.booted.kernel;
                 let next = served.and_then(|_| {
+                    k.retimed(local.number, &mut local.hw)?;
                     Ok(match k.thread_on(local.number)? {
                         Some(thread) => Next::Runs(thread),
                         None if k.is_idle(local.number)? => Next::Halts,

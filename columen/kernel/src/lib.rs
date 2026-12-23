@@ -1010,6 +1010,13 @@ pub fn boot<P: Platform>(
         return Err(Stopped::Controller(refused));
     }
     say!("columen: interrupt controller on, every local vector masked");
+    // The core's timer: it interrupts when the time counter reaches
+    // a count, and has no count yet.
+    if let Err(refused) = apic::timer(p, columen_hal::x86_64::TIMER_VECTOR) {
+        say!("columen: STOP the interrupt controller's timer is not as set: {refused:x?}");
+        return Err(Stopped::Controller(refused));
+    }
+    say!("columen: each core's timer interrupts at a count of the time counter; none is set yet");
     match (start, cores) {
         (_, 1) => {}
         (Some((page, root)), _) => {
