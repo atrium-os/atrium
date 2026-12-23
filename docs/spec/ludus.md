@@ -668,6 +668,25 @@ What M2 does not have: animation, sound, saves, a HUD, real input devices
 removal of a despawned entity's model from the scene, more than one level, and `cargo atrium` templates. Presentation is
 still a frame read back in the worker.
 
+### 9.4 On a hardware GPU
+
+2026-12-24, girivs-ubuntu, AMD Radeon AI PRO R9700 through RADV (Mesa
+26.2.4) on Linux, the M1 and M2 checks run once each from a scratch worktree
+with `LUDUS_VK_DEVICE=R9700`: **both 9 of 9**. The comparison counts match
+the software adapter's to within three pixels (visibility 17, 2 and 5 of
+921,600; lighting 9, 171 and 298; textured 4). This is the Linux driver, not
+Atrium's.
+
+The first run took about 100 ms a frame whatever the scene. The backend took
+the first host-visible memory type for its readback buffers, which on RADV is
+uncached, and reading 22 MB a frame out of it was the whole cost. Host
+buffers now prefer cached memory: 5 to 11 ms a frame for render plus readback
+of colour and visibility at 1280×720, three frames a scene. Those are not
+product numbers; a game's frame will not be read back at all.
+
+RADV prints a warning into the test output, which the M2 script first
+miscounted as four tests not run; it now accepts a result on a later line.
+
 ## 10. Where it will not work
 
 - **Existing games and engines.** They are not Ludus games. Texture road.
