@@ -31,8 +31,10 @@
 #   - the picture is on screen (its colour covers part of the screen, and
 #     didn't before); a 12 MP JPEG, a GIF, a WebP, an SVG and a 16 px PNG
 #     go to the running Image the same way, each on screen in turn;
-#   - every decode ran as _imagedec in a jail of its own, never as Image,
-#     and no decoder jail is left after;
+#   - the decodes ran as _imagedec in a decoder jail of their own, never
+#     as Image: one decoder session serves the run (image-viewer.md §3,
+#     review L2), at most PER_CALLER (4) are started, and its jail goes
+#     when Image quits;
 #   - Left goes back through them to the JPEG; Ctrl+0 shows it at actual
 #     size (its grid lines 256 px apart on screen), Ctrl+9 fits it again,
 #     Right is the GIF;
@@ -245,7 +247,14 @@ waitfor() { # pattern [secs]
     i=0; while [ $i -lt ${2:-30} ] && ! V "grep 'scrinium: window:' /tmp/imo/scrinium.log | tail -1 | grep -q -- '$1'"; do sleep 2; i=$((i+2)); done
     V "grep 'scrinium: window:' /tmp/imo/scrinium.log | tail -1 | grep -q -- '$1'"
 }
+# Decoder sessions started, and whether one runs now as _imagedec (65056)
+# in a decoder jail.
 decodes() { V "grep -c 'system worker org.atrium.image-decode .* runs as _imagedec' $PLOG" | tr -d ' '; }
+decoding() { [ "$(V "for j in \$(jls jid name | awk '\$2 ~ /image-decode/ {print \$1}'); do ps -ax -o uid= -o jid= | awk -v j=\$j '\$1 == 65056 && \$2 == j'; done | wc -l" | tr -d ' ')" -ge 1 ]; }
+by_decoder() { # name
+    if decoding && [ "$(decodes)" -ge 1 ] && [ "$(decodes)" -le 4 ]; then ok "$1 decoded in the decoder jail as _imagedec ($(decodes) session(s))"
+    else bad "$1: decoder sessions $(decodes), one running as _imagedec: $(decoding && echo yes || echo no)"; fi
+}
 # The share of a screenshot in one colour (each channel within 28), in %.
 share() { # png r g b
     python3 -I - "$@" <<'PY'
@@ -331,7 +340,7 @@ focus_image
 shot 8 image-1-png
 s1=$(share "$OUT/image-1-png.png" 220 40 200)
 [ "${s0:-100}" -lt 2 ] && [ "${s1:-0}" -ge 4 ] && ok "the PNG is on screen (magenta: $s0% before, $s1% after)" || bad "the PNG on screen? magenta $s0% before, $s1% after"
-[ "$(decodes)" -gt "$d0" ] && ok "decoded as _imagedec" || bad "no decode as _imagedec: $(V "grep -i 'system worker' $PLOG | tail -3" | tr '\n' ';')"
+[ "$(decodes)" -gt "$d0" ] && decoding && ok "decoded as _imagedec" || bad "no decode as _imagedec: $(V "grep -i 'system worker' $PLOG | tail -3" | tr '\n' ';')"
 
 # name, row, colour, its share at least
 # (Image has the whole window: the shares below are floors; the
@@ -340,7 +349,6 @@ for p in "b-big.jpg 1 240 140 20 12" "c-tall.gif 2 40 200 60 4" "d-photo.webp 3 
     set -- $p
     name=$1; r=$2; col="$3 $4 $5"; least=$6
     echo "=== $name: to the running Image"
-    d0=$(decodes)
     open_row $r
     waitfor "notice=Opened “$name” in Image" 20 && ok "Files opened it in Image" || bad "$name: $(trace | cut -c1-260)"
     focus_image
@@ -349,7 +357,7 @@ for p in "b-big.jpg 1 240 140 20 12" "c-tall.gif 2 40 200 60 4" "d-photo.webp 3 
     if [ "$least" = 0 ]; then echo "  $name: $s% of the screen its colour (too small to check)"
     elif [ "${s:-0}" -ge "$least" ]; then ok "$name is on screen ($s% of the screen its colour)"
     else bad "$name on screen? its colour covers $s%"; fi
-    [ "$(decodes)" -gt "$d0" ] && ok "decoded as _imagedec" || bad "$name not decoded as _imagedec"
+    by_decoder "$name"
 done
 check "one Image for all of them" 1 "$(V "pgrep -x atrium-image | wc -l" | tr -d ' ')"
 echo "  windows: $(surfs | tr '\n' ';')"
@@ -378,19 +386,17 @@ s=$(share "$OUT/image-10-next.png" 40 200 60)
 [ "${s:-0}" -ge 3 ] && ok "Right is the GIF ($s%)" || bad "Right: green $s%"
 
 echo "=== a broken PNG"
-d0=$(decodes)
 open_row 6
 waitfor 'notice=Opened “g-broken.png” in Image' 20 && ok "Files handed it to Image" || bad "broken: $(trace | cut -c1-260)"
 sleep 10
 focus_image
 shot 4 image-11-broken
-[ "$(decodes)" -gt "$d0" ] && ok "the decoder was asked, not Image" || bad "no decode for the broken PNG"
+by_decoder "the broken PNG"
 V "pgrep -x atrium-image >/dev/null" && ok "Image keeps running after the refusal" || bad "Image died: $(V "grep atrium-image $PLOG | tail -3" | tr '\n' ';')"
-echo "  what was said: $(V "grep -i 'atrium-image:\|image-decode.*refus' $PLOG | tail -1" | cut -c1-160)"
 
 echo "=== after"
-sleep 3
-check "no decoder jail is left" 0 "$(V "jls name | grep -c image-decode" | tr -d ' ')"
+V "pkill -x atrium-image"; sleep 4
+check "Image quit: no decoder jail is left" 0 "$(V "jls name | grep -c image-decode" | tr -d ' ')"
 check "Image never ran the decoder as itself" 0 "$(V "grep -c 'system worker org.atrium.image-decode .* runs as [^_]' $PLOG" | tr -d ' ')"
 FR=$(V "grep -iE 'refus|too large|exceed|budget|drop' /tmp/imo/frescod.log | grep -v FRESCOD_DEV_CAPS | head -3")
 [ -z "$FR" ] && ok "frescod refused nothing" || bad "frescod: $FR"
