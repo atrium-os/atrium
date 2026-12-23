@@ -1565,6 +1565,25 @@ longest hold for one arrival is some thousand times below the longest hold
 by one call of the program in the same runs (about 11 to 14 million counts,
 the test image's own line). For the review to judge (C-H5-31).
 
+**After the review of this step** (no High; C-H5-31 and C-H5-34 closed on
+the above). The measured lines now end with the time counter's rate, so the
+numbers read as time (if the box's counter is its processor's 4.4 thousand
+million a second, as the review took it, the longest hold for one arrival
+was about 10 microseconds and another core's longest wait went from about
+0.2 to about 11). The unanswered storm is 200,000 messages: on Vaahana's
+software machine 192 passed, as with 20,000; **the run under KVM with the
+longer storm is owed**, and is what shows there that the count does not
+grow. The refused messages reach the unit's log as code 2, the kind that is
+counted for the device and never stops the kernel. Planted: a core that
+waits again without telling the kernel of what it took (the waiting loop
+without `devices`): the program's wait never ends and the boot test fails
+seven checks at its time limit. The table's length in a device table entry
+is pinned by the boot test of the kept functions (the third word, whole).
+Where the device has no storm register (QEMU's `edu`) the program says so
+and makes none; **the QEMU fallback of the boot test could not be run** in
+the cloud session this was written in (its QEMU build was gone, the
+installed one is too old), so that path is unverified since this step.
+
 On the box the compiler gave a started core's first function a frame of
 4104 bytes where the cloud's gave 4088 (the limit is a page): the state
 built there now has a function of its own (`own`, 3784 bytes), and the first
@@ -1574,8 +1593,8 @@ Trusted here: the bit positions of the device table entry's third word and
 of the table entry, read in two independent sources and exercised by
 Vaahana's unit, not checked against AMD's specification or hardware; that a
 unit caches table entries only until `INVALIDATE_INTERRUPT_TABLE` (Vaahana's
-does, on purpose). QEMU's `edu` has no storm register: the QEMU fallback of
-the boot test was not run again with this step and fails there.
+does, on purpose). QEMU's `edu` has no storm register (see "After the review"
+below).
 
 
 **H5-7 as built** (model, `columen-core`, lockstep; the hardware layer's part
