@@ -478,9 +478,29 @@ second fails the commit. The reference path tracer adds it at every bounce
 with an exact shadow ray; with no sun its frames are unchanged. A scene with
 a sun and an extension colour node is `unsupported`.
 
+Textures, materials and models:
+
+- **Texture asset, node op 0x1011**: a cooked image by SHA-256 from the asset
+  store, loaded, bounded and checked as a geometry asset is. The cooked form
+  is 8-byte magic `LUDUSTEX`, `u32` format (1), width, height, texel format
+  (1: four bytes a texel, sRGB-encoded red, green and blue, then alpha), then
+  the texels, rows top to bottom, nothing after. Sides up to 4096.
+  `cook_texture` writes it. Alpha is carried and not used.
+- **Material, node op 0x1012**: a base colour in zero to one and a texture
+  node id, or zero for none.
+- **Model, node op 0x1013**: a geometry node, a material node and a world
+  transform. A textured material needs a geometry with UVs; a missing or
+  wrong-kind node fails the commit.
+- **The sampling rule**, which every renderer of the scene follows
+  (`Texture::sample`): the image repeats, UV (0, 0) is the top left, texel
+  centres sit at half-texel offsets, and the four nearest texels are decoded
+  from sRGB and then blended by distance. There are no smaller levels yet, so
+  a texture seen from far away aliases, identically in both renderers.
+
 **Oracles** (`fresco-3d/src/render.rs`): `primary_at` gives what the ray
 through each pixel centre sees, and how far away. `shaded_at` gives the
-lighting a real-time renderer is held to: reflectance times the environment
+lighting a real-time renderer is held to: reflectance, textured where it
+is, times the environment
 with nothing in the way, plus the sun by the cosine over pi with its exact
 shadow, flat-shaded from the triangle's own normal turned to the eye, no
 bounced light. For one surface alone the path tracer and `shaded_at` agree.
@@ -489,8 +509,9 @@ bounced light. For one surface alone the path tracer and `shaded_at` agree.
 
 - **Device interface** (`src/device.rs`): the trait of §6 as far as two
   passes need it. Buffers by id, pipelines from SPIR-V words, a square depth
-  target for shadows, a pass of indexed draws with up to 128 bytes of
-  constants each and up to 256 bytes for the pass, and readback. The renderer
+  target for shadows, sRGB textures, a pass of indexed draws with up to 128
+  bytes of constants and one texture each and up to 256 bytes for the pass,
+  and readback. The renderer
   holds no GPU handle.
 - **Vulkan backend** (`src/vulkan.rs`): Vulkan 1.0 core, no extensions,
   headless. The target is 32-bit float colour, a two-word integer visibility
@@ -505,11 +526,13 @@ bounced light. For one surface alone the path tracer and `shaded_at` agree.
   image-plane camera folded into its constants. The fragment stage lights by
   the same rule as `shaded_at`, stepping 1.5 texels along the normal before
   the shadow lookup, and writes per pixel which placement is seen and how
-  far away. A geometry is uploaded once and kept while the scene places it: a
-  frame that only moves things uploads no geometry bytes.
+  far away. A vertex is a position and a UV. A geometry or a texture is
+  uploaded once and kept while the scene places it: a frame that only moves
+  things uploads nothing.
 - **Checked by** `cd ludus-render && sh shaders/build.sh && cargo test
   --release`, at 1280 by 720 on three scenes (a small mesh over a wall, one
-  sphere placed five times, 131,072 triangles), each with and without a sun.
+  sphere placed five times, 131,072 triangles), each with and without a sun,
+  and on a textured wall and floor seen at a slant with a shadow across them.
 
 **Published tolerances**, and what llvmpipe (a software adapter) showed on
 2026-12-23:
@@ -517,13 +540,14 @@ bounced light. For one surface alone the path tracer and `shaded_at` agree.
 | | Tolerance | Seen |
 |---|---|---|
 | Visibility: pixels whose placement, or distance by more than a part in a thousand, differs from `primary_at` | 0.02% | 17, 2 and 5 of 921,600 |
-| Lighting: pixels seeing the same placement whose colour differs from `shaded_at` by more than 2% of the brightest light | 0.5% | 9, 172 and 300 (at most 0.09%) |
+| Lighting: pixels seeing the same placement whose colour differs from `shaded_at` by more than 2% of the brightest light | 0.5% | 9, 172 and 300 (at most 0.09%); textured scene 4 of 312,016 |
 
 Both comparisons are shown to fail: a camera nudged by 0.02, a sun turned a
-few degrees, and a sun left out are each caught. Unlit colour is bit-exact.
+few degrees, a sun left out, a tinted texture and a texture turned upside
+down are each caught. Unlit, untextured colour is bit-exact.
 
-Not yet: textures, normals and UVs in the vertex format (so no smooth
-shading), bounced light or ambient occlusion (the path tracer has both, so
+Not yet: smaller texture levels, normals in the vertex format (so no smooth
+shading), the rest of the material model, bounced light or ambient occlusion (the path tracer has both, so
 the full reference is darker in corners than this renderer), more than one
 light, device-local buffers with patching, presentation to the compositor,
 and the worker using any of it. Shaders are GLSL built by `shaders/build.sh`
