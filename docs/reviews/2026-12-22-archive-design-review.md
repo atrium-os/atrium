@@ -418,3 +418,31 @@ cap is the right bound. If it matters later, add a `Small { at, name,
 bytes ≤ 64 KiB }` step that makes, writes and places a small file in a
 single message, which roughly triples small-file speed without a new fd
 path.
+
+## VM-run change sets: f5acfcce9, e7635734a, 2da1560a1, 859bda5cd, 4f019eb2d — 2026-12-23
+
+f5acfcce9 (`open-attachments` mounts portcullisd's socket) is fine. OpenAttachment
+still checks the caller's manifest, and since b02f7f7df a socket holder can no
+longer Launch. e7635734a, 2da1560a1 and 4f019eb2d raise nothing.
+
+**AX-M1 (Medium): 859bda5cd's floor is relative to what is free, so it isn't a
+floor.** `room(free, keep)` keeps `min(keep, free/4)`, and `free` is measured
+once per job (`extract.rs:250`, `:324`). Each job may therefore use three
+quarters of what is left. Extract four archives one after another on the 604 MiB
+guest and free space falls 604 → 151 → 38 → 9 → 2 MiB. Two jobs that start
+together both see the same `free`. On a guest where the destination shares a
+filesystem with the system, that ends in exactly the full-disk failure the floor
+was there to prevent.
+Fix:
+- Derive the floor from the filesystem's size, not from its free space. For
+  example, `keep = clamp(f_blocks*f_frsize / 20, 64 MiB, 1 GiB)`. That stays the
+  same from job to job and from one concurrent job to another, and a small test
+  disk still gets a small floor.
+- When an item is refused for space, say so loudly, with the size: "needs N MB
+  more free; M MB is kept free for the system".
+- Add a test that runs several jobs one after another and checks the floor holds.
+
+**AX-L3 (Low, predates this change): an unknown free space means no limit.**
+`free()` and the `:324` path map an `fstatvfs` error to `u64::MAX`, so a failure
+of the bound check fails open. Refuse the job instead ("can't tell how much
+room the disk has").
