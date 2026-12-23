@@ -26,6 +26,8 @@ pub mod register {
     pub const DEVICE_TABLE: u64 = 0x0000;
     /// Command buffer base and size.
     pub const COMMAND_BUFFER: u64 = 0x0008;
+    /// Event log base and size.
+    pub const EVENT_LOG: u64 = 0x0010;
     /// Control.
     pub const CONTROL: u64 = 0x0018;
     /// Exclusion range base. Never programmed: bit 0, its enable, and
@@ -59,6 +61,12 @@ pub const EXCLUSION_USED: u64 = 0b11;
 /// taken: Linux's `amd_iommu_types.h` (events 3, page requests 7,
 /// guest log 8) and QEMU's `amd_iommu.h` (commands 4, events 3).
 pub mod status {
+    /// The event log was full and an event was lost. Written as one
+    /// to clear it.
+    pub const OVERFLOW: u64 = 1 << 0;
+    /// An event was written and its interrupt is owed. The kernel
+    /// never enables that interrupt; written as one to clear it.
+    pub const EVENT_INTERRUPT: u64 = 1 << 1;
     /// The event log is being written.
     pub const EVENTS_RUN: u64 = 1 << 3;
     /// Commands are being read.
@@ -78,10 +86,13 @@ pub mod control {
     pub const ON: u64 = 1 << 0;
     /// Commands are read.
     pub const COMMANDS: u64 = 1 << 12;
+    /// The event log is written.
+    pub const EVENTS: u64 = 1 << 2;
     /// What the kernel writes, and reads back: on, commands read,
-    /// and nothing else. No event log or interrupts of its own in the
-    /// first version, no guest translation, no page requests.
-    pub const VALUE: u64 = ON | COMMANDS;
+    /// the event log written, and nothing else. No interrupts of
+    /// its own (the log is looked at, hardware layer design H5-10),
+    /// no guest translation, no page requests.
+    pub const VALUE: u64 = ON | COMMANDS | EVENTS;
 }
 
 /// Bytes of one device table entry.
@@ -98,6 +109,13 @@ pub const COMMAND_BYTES: u64 = 16;
 pub const COMMAND_ENTRIES_BITS: u8 = 8;
 /// Bytes of the command buffer.
 pub const COMMAND_BUFFER_BYTES: u64 = COMMAND_BYTES << COMMAND_ENTRIES_BITS;
+/// Bytes of one event.
+pub const EVENT_BYTES: u64 = 16;
+/// Entries of the event log, as a power of two: one page, the
+/// smallest a unit takes.
+pub const EVENT_ENTRIES_BITS: u8 = 8;
+/// Bytes of the event log.
+pub const EVENT_LOG_BYTES: u64 = EVENT_BYTES << EVENT_ENTRIES_BITS;
 /// The most levels of table an entry can name. The value 7 in that
 /// field means something else and is never written.
 pub const MAX_LEVELS: u8 = 6;
@@ -166,6 +184,82 @@ pub fn device_table(base: u64) -> Option<u64> {
 pub fn command_buffer(base: u64) -> Option<u64> {
     let size = u64::from(COMMAND_ENTRIES_BITS).checked_shl(56)?;
     (base & !ADDRESS == 0).then_some(base | size)
+}
+
+/// What goes into the event log register for the log at `base`.
+/// `None` if `base` is not the address of a page.
+#[must_use]
+pub fn event_log(base: u64) -> Option<u64> {
+    let size = u64::from(EVENT_ENTRIES_BITS).checked_shl(56)?;
+    (base & !ADDRESS == 0).then_some(base | size)
+}
+
+/// Where the event after the one at `head` is: both are byte offsets
+/// into the log.
+#[must_use]
+pub fn next_event(head: u64) -> u64 {
+    head.wrapping_add(EVENT_BYTES) & EVENT_LOG_BYTES.wrapping_sub(1) & !0xf
+}
+
+/// Whose doing an event is. Nothing else of an event is acted on:
+/// the rest of it is said or counted, never followed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    /// A device's access was refused: it read or wrote where its
+    /// entry and its domain's tables do not let it (code 2).
+    Refused,
+    /// A device asked for something no device may here (codes 8 and
+    /// 9: a request that is not valid, a page request).
+    Device,
+    /// The unit's own: an entry or a command it could not take as
+    /// written, a fault of the hardware while it read a table or a
+    /// command, a device that did not answer an invalidation (codes
+    /// 1, 3, 4, 5, 6, 7). The kernel wrote what it read, or the
+    /// machine is faulty; either way nothing it holds back can be
+    /// relied on.
+    Unit,
+    /// A code this code does not know.
+    Unknown,
+}
+
+/// One event of a unit's log, as far as it is read: the code picks
+/// the kind, and the device number and the address are for saying.
+/// The positions (code in the top four bits of the first word, the
+/// device's number in its lowest sixteen, an address in the second
+/// word) agree with two independent readings of AMD's specification,
+/// read for the fact and nothing taken: Linux's `amd_iommu_types.h`
+/// and QEMU's `amd_iommu.c`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Event {
+    /// Whose doing.
+    pub kind: Kind,
+    /// The unit's code for it.
+    pub code: u8,
+    /// The number the unit knows the device by; for some of the
+    /// unit's own events, nothing.
+    pub device: u16,
+    /// The address the event is about: the one a device asked for,
+    /// or where the unit read what it could not take.
+    pub address: u64,
+}
+
+/// What two words of the log say.
+#[must_use]
+pub fn event(words: [u64; 2]) -> Event {
+    let [first, address] = words;
+    let code = u8::try_from(first >> 60 & 0xf).unwrap_or(0);
+    let kind = match code {
+        2 => Kind::Refused,
+        8 | 9 => Kind::Device,
+        1 | 3..=7 => Kind::Unit,
+        _ => Kind::Unknown,
+    };
+    Event {
+        kind,
+        code,
+        device: u16::try_from(first & 0xffff).unwrap_or(0),
+        address,
+    }
 }
 
 const fn op(code: u64) -> u64 {
@@ -379,9 +473,12 @@ mod tests {
             assert_eq!(device_table(bad), None);
             assert_eq!(command_buffer(bad), None);
         }
-        // On, commands read, and no bit the kernel has not decided:
-        // above all not the event interrupt or guest translation.
-        assert_eq!(control::VALUE, 0x1001);
+        assert_eq!(event_log(0x9000), Some(0x0800_0000_0000_9000));
+        assert_eq!(event_log(0x9800), None);
+        // On, commands read, the event log written, and no bit the
+        // kernel has not decided: above all not the event interrupt
+        // (bit 3) or guest translation.
+        assert_eq!(control::VALUE, 0x1005);
         // The exclusion range's enable is bit 0 of its base register,
         // which is written as zero.
         assert_eq!(register::EXCLUSION_BASE, 0x20);

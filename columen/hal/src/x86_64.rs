@@ -143,6 +143,13 @@ pub enum Broken {
     /// The processor refused the kernel's own area with the state a
     /// thread starts in.
     NoFirstState,
+    /// An IOMMU's log says a fault of the unit's own: what it reads
+    /// of the kernel's tables or commands it could not take, or the
+    /// machine is faulty.
+    UnitFault,
+    /// An IOMMU's log could not be read or, once full, started
+    /// again.
+    EventLog,
 }
 
 /// Why a core cannot leave for a thread ([`Machine::depart`]).
@@ -427,6 +434,41 @@ impl<C: Cpu> Machine<C> {
         }
     }
 
+    /// Look at every unit's log (hardware layer design H5-10): at
+    /// most [`iommu::MOST_EVENTS`] events of each are read, counted
+    /// and handed to `said` with the unit's place. How many were
+    /// read. A fault of a unit's own breaks the machine; a device's
+    /// refused access and a log that was full do not.
+    ///
+    /// The kernel looks whenever it queues a wait on the units, and
+    /// a test image when its program asks.
+    pub fn events(&mut self, mut said: impl FnMut(u8, amdvi::Event)) -> u32 {
+        let mut read = 0u32;
+        for (place, unit) in (0u8..).zip(self.units) {
+            let Some(unit) = unit else { continue };
+            match iommu::events(&mut Through(&mut self.cpu), &unit, |e| said(place, e)) {
+                Ok(count) => read = read.saturating_add(count),
+                Err(iommu::Refused::Fault(..)) => self.fail(Broken::UnitFault),
+                Err(_) => self.fail(Broken::EventLog),
+            }
+        }
+        read
+    }
+
+    /// What the units' logs have said since boot, all units together.
+    #[must_use]
+    pub fn seen(&self) -> iommu::Seen {
+        let mut all = iommu::Seen::default();
+        for unit in self.units.iter().flatten() {
+            let one = iommu::Seen::read(unit, |at| self.cpu.load_word(at));
+            all.refused = all.refused.saturating_add(one.refused);
+            all.devices = all.devices.saturating_add(one.devices);
+            all.unknown = all.unknown.saturating_add(one.unknown);
+            all.overflows = all.overflows.saturating_add(one.overflows);
+        }
+        all
+    }
+
     /// The same command to every unit.
     fn command_all(&mut self, command: amdvi::Command) {
         for unit in self.units {
@@ -616,6 +658,10 @@ impl<C: Cpu> Hardware for Machine<C> {
     }
 
     fn device_wait(&mut self, serial: u64) {
+        // Whenever something is asked of the units their logs are
+        // looked at: a unit that says it could not take what the
+        // kernel wrote is not asked for more.
+        self.events(|_, _| {});
         self.asked = self.asked.max(serial);
         for unit in self.units {
             let Some(unit) = unit else { continue };
@@ -818,6 +864,8 @@ mod tests {
         table: 0x7100_0000,
         commands: 0x7140_0000,
         answer: 0x7140_1008,
+        events: 0x7140_2000,
+        seen: 0x7140_1100,
     };
     const BASE: u64 = 0x10_0000;
 
@@ -1210,7 +1258,7 @@ mod tests {
         let did = took(&mut m);
         let on = did
             .iter()
-            .position(|d| *d == Did::Store(UNIT.registers + 0x18, 0x1001))
+            .position(|d| *d == Did::Store(UNIT.registers + 0x18, 0x1005))
             .unwrap();
         assert_eq!(on, did.len() - 1, "something is done after it is on");
         // All of the table, and all of it before.
@@ -1244,6 +1292,8 @@ mod tests {
             assert!(
                 (UNIT.table..UNIT.table + (2 << 20)).contains(at)
                     || *at == UNIT.answer
+                    || (UNIT.events..UNIT.events + 4096).contains(at)
+                    || (UNIT.seen..UNIT.seen + 32).contains(at)
                     || (UNIT.registers..UNIT.registers + 0x4000).contains(at),
                 "{at:#x}"
             );
@@ -1262,7 +1312,71 @@ mod tests {
         assert!(!m
             .cpu()
             .did
-            .contains(&Did::Store(UNIT.registers + 0x18, 0x1001)));
+            .contains(&Did::Store(UNIT.registers + 0x18, 0x1005)));
+    }
+
+    /// The units' logs are looked at whenever a wait is queued on
+    /// them and whenever the machine is asked: a refused access is
+    /// counted and said with its unit, a fault of a unit's own breaks
+    /// the machine before the unit is asked for anything more
+    /// (hardware layer design H5-10).
+    #[test]
+    fn the_units_logs_are_looked_at_with_every_wait_and_a_units_own_fault_breaks_the_machine() {
+        let second = Unit {
+            registers: 0xfeb9_0000,
+            table: 0x7200_0000,
+            commands: 0x7240_0000,
+            answer: 0x7240_1008,
+            events: 0x7240_2000,
+            seen: 0x7240_1100,
+        };
+        let log = |m: &mut Machine<Recorder>, unit: &Unit, at: u64, code: u64, device: u64| {
+            let words = &mut m.cpu_mut().words;
+            words.insert(unit.events + at, code << 60 | device);
+            words.insert(unit.events + at + 8, 0x1234_5000);
+            words.insert(unit.registers + 0x2018, at + 16);
+        };
+        let mut m = machine(0, &[UNIT, second]);
+        assert_eq!(m.events(|_, _| panic!("nothing was logged")), 0);
+        assert!(took(&mut m).is_empty());
+        // The second unit refused a device: said with the unit's
+        // place, counted, and the unit told how far it was read.
+        log(&mut m, &second, 0, 2, 0xa0);
+        let mut said = Vec::new();
+        assert_eq!(
+            m.events(|unit, e| said.push((unit, e.kind, e.device, e.address))),
+            1
+        );
+        assert_eq!(said, [(1, amdvi::Kind::Refused, 0xa0, 0x1234_5000)]);
+        assert_eq!(m.seen().refused, 1);
+        assert!(took(&mut m).contains(&Did::Store(second.registers + 0x2010, 16)));
+        // A wait looks first: what the first unit logged meanwhile is
+        // counted before the command is written.
+        log(&mut m, &UNIT, 0, 2, 0xa8);
+        m.device_wait(5);
+        let did = took(&mut m);
+        let read = did
+            .iter()
+            .position(|d| *d == Did::Store(UNIT.registers + 0x2010, 16))
+            .unwrap();
+        let asked = did
+            .iter()
+            .position(|d| matches!(d, Did::Store(at, _) if *at == UNIT.commands))
+            .unwrap();
+        assert!(read < asked);
+        assert_eq!(m.seen().refused, 2);
+        assert_eq!(m.broken(), None);
+        // A log that was full: counted, started again, nothing broken.
+        m.cpu_mut().words.insert(UNIT.registers + 0x2020, 1);
+        assert_eq!(m.events(|_, _| {}), 0);
+        assert_eq!(m.seen().overflows, 1);
+        assert_eq!(m.broken(), None);
+        m.cpu_mut().words.insert(UNIT.registers + 0x2020, 0);
+        // The unit says it could not take a command: the machine is
+        // broken.
+        log(&mut m, &UNIT, 16, 5, 0);
+        m.device_wait(6);
+        assert_eq!(m.broken(), Some(Broken::UnitFault));
     }
 
     #[test]
@@ -1313,6 +1427,8 @@ mod tests {
             table: 0x7200_0000,
             commands: 0x7240_0000,
             answer: 0x7240_1008,
+            events: 0x7240_2000,
+            seen: 0x7240_1100,
         };
         let mut m = machine(0, &[UNIT, second]);
         m.device_wait(3);

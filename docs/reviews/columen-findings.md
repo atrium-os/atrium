@@ -3857,6 +3857,26 @@ Review of 2de36fe (no High). Asked for and built:
     review: what the check is for and what it costs, said in §5e;
     the lock's longest hold with an `Attach` is owed from the next
     box run.
+  - **C-H5-28: closed by the review of aab5945.**
+  - **C-H5-29 (Low, by that review, holds as built; made plain and
+    tested, not yet reviewed):** a bridge whose own group is kept
+    back must still be watched for the groups behind it. It was:
+    every function there is has a group, given out or not, so the
+    walk passed none over. The walk now passes over only a unit's own
+    function, whatever the groups say, and
+    `a_bridge_that_is_kept_back_is_still_watched_for_what_is_behind_it`
+    has a root port the firmware asks memory for above an endpoint
+    that is given out.
+  - **The unit's log (H5-10), built, not yet reviewed:** hal spec
+    §5e, "The unit's log". What the review said it will check:
+    overflow is counted and never a stop (hal test
+    `a_full_log_is_counted_and_started_again_and_is_no_error`);
+    events are bounded (32 a look, the writer's place only as an
+    offset inside the log) and parsed by kind only
+    (`amdvi::event`); the log's page is out of `Ram`'s reach (the
+    kernel boot test loads and stores it and is refused). Not
+    shown: an overflow in an emulator (quirk Q-38); a fault of a
+    unit's own on a machine.
   - **C-H5-26 (Low, by the review of 4779fb2, open):** "the boot core
     takes no interrupt until the units have answered" is said, not
     checked. Asked for: the flag read at `forget_all`'s return, a

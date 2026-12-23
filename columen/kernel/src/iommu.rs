@@ -29,7 +29,15 @@ use columen_hal::ram::Words;
 
 /// The memory one unit is given: its device table, a page of
 /// commands, and a page for the word it answers in.
-pub const UNIT_MEMORY: u64 = amdvi::TABLE_BYTES + 2 * PAGE;
+pub const UNIT_MEMORY: u64 = amdvi::TABLE_BYTES + 3 * PAGE;
+
+/// How often each unit's log is looked at while the kernel boots:
+/// enough to read a full log to its end.
+const BOOT_LOOKS: u32 = 16;
+
+/// Where in the page of a unit's answer word what its log said is
+/// counted ([`iommu::Seen`]).
+const SEEN: u64 = 0x100;
 
 /// The memory for what is kept of the functions behind the units: a
 /// word for each number a unit may know one by.
@@ -87,6 +95,8 @@ pub struct Started {
     /// its registers, where the reader was and where the unit wrote
     /// next. They went with the unit's switching off.
     pub unread: Option<(u64, u64, u64)>,
+    /// How many events the units logged while they were started.
+    pub events: u32,
     /// The most looks any unit's first answer took.
     pub looks: u32,
     /// Functions that are there, the units' own not counted.
@@ -188,6 +198,8 @@ pub fn start<W: Words, R: Raw>(
         table: 0,
         commands: 0,
         answer: 0,
+        events: 0,
+        seen: 0,
     }; MAX_IOMMUS];
     let mut count = 0usize;
     let mut looks = 0u32;
@@ -200,6 +212,8 @@ pub fn start<W: Words, R: Raw>(
             table: at,
             commands,
             answer: commands.wrapping_add(PAGE),
+            events: commands.wrapping_add(2 * PAGE),
+            seen: commands.wrapping_add(PAGE).wrapping_add(SEEN),
         };
         iommu::start(&mut io, &unit).map_err(refused)?;
         // Nothing it read of the firmware's tables is to be used.
@@ -215,6 +229,20 @@ pub fn start<W: Words, R: Raw>(
         count = count.saturating_add(1);
         at = at.wrapping_add(UNIT_MEMORY);
     }
+    // What the units logged while they were started: nothing is
+    // expected, since no device may start a transfer yet. A fault of
+    // a unit's own stops the boot; anything else is counted and
+    // said.
+    let mut events = 0u32;
+    for unit in units.iter().take(count) {
+        for _ in 0..BOOT_LOOKS {
+            match iommu::events(&mut io, unit, |_| {}) {
+                Ok(0) => break,
+                Ok(read) => events = events.saturating_add(read),
+                Err(e) => return Err(Why::Unit(unit.registers, e)),
+            }
+        }
+    }
     // 4.
     acpi::every_function_is_behind_an_iommu(&*io.1, spaces, iommus).map_err(Why::Coverage)?;
     // 5.
@@ -225,6 +253,7 @@ pub fn start<W: Words, R: Raw>(
             count,
             were_on,
             unread,
+            events,
             looks,
             functions,
             groups,

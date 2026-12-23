@@ -997,6 +997,14 @@ pub mod test_image {
     /// a program runs code on a second core, and a kernel to run has
     /// none.
     pub const RUN_ON: u64 = 0x7e57_0003;
+    /// Look at the IOMMUs' logs (hardware layer design H5-10). The
+    /// answer is how many events were read by this look, in the trap
+    /// register, and of the last of them its code, the number its
+    /// unit knows the device by, and its address, in the first three
+    /// message words ([`crate::x86_64::WORDS`]); noughts if none was
+    /// read. A program is told this of every device, which only a
+    /// test image's program may be.
+    pub const EVENTS: u64 = 0x7e57_0040;
     /// The code of a trap made outside the trap page.
     pub const OUTSIDE: u64 = 0x100;
     /// The code of a trap whose number is none.

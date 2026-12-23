@@ -819,6 +819,9 @@ written, Q-5 and Q-13 accepted for this step).** Sources: Linux's
 | Q-31b | In x2APIC mode a write that sets a bit a register of the interrupt controller does not have is a general protection fault: anything but nought to the end-of-interrupt register, bits 12, 13, 16, 17 and 20 to 31 of the command, a kind in the error vector. QEMU's translator takes them. A command to the number of all ones goes to every processor, the sender too. | Host test `nothing_is_written_where_a_register_has_no_bit` over every write of `apic::on` and every command word, none with a shorthand; an entry of the firmware's table with the number of all ones (or 255 in the old kind of entry) is passed over whatever its flags, counted and said (boards list such entries for empty places; C-H4-19). | The host tests; the run under KVM for what they cannot see. |
 | Q-31c | A page-table entry with a bit set where its level has none is a page fault at its first use: an address bit above the processor's width (36 to 52, CPUID 0x8000_0008), the page-size bit in the top table, an address bit below the size of a large page (bit 12 there is a memory type). QEMU's translator does not check all of them. A processor also writes the accessed and dirty marks into entries by itself. | `features::physical_bits`, less the bits memory encryption takes where the processor has it, on or off; a processor that does not say its width stops the boot (no guess); boot stops on a memory map with memory above the width; device memory is held to the same bound when it is handed out (H5). Nothing in the kernel compares an entry word for word with what it wrote: with nought, or by bits. | Host tests `no_entry_has_a_bit_its_level_has_not_and_the_processors_marks_change_nothing` (hal, every word every builder makes, then with the marks set), `no_entry_for_a_processor_has_a_bit_its_level_has_not` (core), `memory_above_the_processors_address_bits_stops_the_boot`. |
 | Q-32 | PCI configuration space reached through memory (the MCFG's ranges) must be read and written with the accumulator as the instruction's register on AMD processors from family 10h on: their manuals say so, and the families that trap such an access to emulate it decode nothing else. A compiler picks any register for a volatile access. Linux and FreeBSD both write the instruction out for this reason (read for the fact, nothing taken). The same holds for the width: a register read wider or narrower than it is, is another access to the device. | `arch-x86_64` `Devices`: six accesses, each one `mov` of the width asked with `al`/`ax`/`eax`/`rax` named in the instruction. | None on a host (the instruction is not run there); the image's disassembly has `mov (%reg),%eax` forms at these functions; first run on the box under KVM is with the IOMMU step. |
+| Q-40 | QEMU's AMD IOMMU writes nought for the address of every event (seen with 11.0.3 as built in the cloud): `amdvi_encode_event` sets the address with a mask made by shifting a 64-bit word by 64, which C does not define, and the compiler made the mask nought. A real unit gives the address. Read in `hw/i386/amd_iommu.c` for the fact, nothing taken. | Nothing in the kernel: the address is said, never followed. | The emulator test takes an address of nought or the right page; that an address is read from the second word is held by the host tests. Not reported upstream. |
+| Q-39 | QEMU's AMD IOMMU names the device of a refused access in its event log by device and function only: the bus number is left out (`amdvi_page_fault` is given `devfn`). A real unit gives the whole number. Read in QEMU's `hw/i386/amd_iommu.c` (11.0.3) for the fact, nothing taken. | Nothing in the kernel: the number is said and counted, never followed. | The emulator test has its device on bus 0, where the two agree; a device on another bus would read wrong there. |
+| Q-38 | QEMU's AMD IOMMU marks an overflow of its event log only when the log's interrupt is enabled; with it off, as the kernel has it, events that do not fit are dropped with no mark. A real unit sets the mark and stops writing the log. Read in the same file (`amdvi_log_event`). | Nothing in the kernel: an overflow that is not marked is not counted, and the log goes on when it is read. | The restart of a full log is shown by host tests only; no emulator run shows it. |
 | Q-37 | Under KVM with a split interrupt controller, QEMU keeps a route for each unmasked pin of the I/O interrupt controller in the host kernel, made through the IOMMU's interrupt remapping when the pin is unmasked or the unit says its tables changed. When the remapping *refuses* the pin, QEMU leaves the route as it was: a pin unmasked while the unit was off goes on being delivered after the unit is on and refuses it. Read in QEMU's `accel/kvm/kvm-all.c` and `hw/intc/ioapic.c` (11.0.3) for the fact, nothing taken. A real unit judges each interrupt as it passes. | Nothing in the kernel. The kernel masks every pin before a unit is on and a test opens its pins only afterwards (C-H5-25), so no route is made while the unit is off; `--test-pins` then passes under KVM. | Seen 2026-12-23 on the Ubuntu box: 64 routes passed while the unit was off, 8 asked again and refused after `forget_all`, the pin delivered all the same at vector 86. |
 | Q-36 | In QEMU before 10.1 the interrupts of the I/O interrupt controller do not pass the AMD IOMMU at all: the controller's way to memory is made before the unit's region for interrupt messages, so its part of that region is empty, and the unit's translation lets the interrupt addresses through as they are. A pin interrupt arrives although the controller's entry in the device table refuses it. Read in QEMU's `hw/i386/amd_iommu.c` (9.2.4 against 10.1) for the fact, nothing taken. | Nothing in the kernel. The boot test needs QEMU 10.1 or later. | Seen 2026-12-23: with 9.2.4 the test's pin interrupt stopped the kernel at vector 86 with no line of the unit's in the trace; with 11.0.3 the trace shows it refused. |
 | Q-35 | QEMU's AMD IOMMU judges a device's *copy* to the interrupt addresses (a transfer to 0xfee0_0000, not a message interrupt) under the I/O interrupt controller's number, not the device's: the write carries no requester. A real unit knows who wrote. Read in QEMU's `hw/i386/amd_iommu.c` for the fact, nothing taken. | Nothing in the kernel now. When the controller's entry gets an interrupt table (pins in use), a test under QEMU of "a device cannot forge a pin interrupt by copying" would show the forgery passing, wrongly for real hardware: that test needs a real unit. | The boot test's trace: the two messages of the copy carry number 0xa0. |
@@ -1466,6 +1469,55 @@ the review.
   words kept at boot read the same through real configuration space
   at the call; 7 functions in 5 groups, none held back. This box's
   compiler passed the frames check too.
+- *The unit's log (H5-10), as built.* Each unit gets a page for its
+  event log (256 events, the smallest a unit takes) beside its command
+  page, in the units' memory, which the kernel proper cannot load or
+  store. `iommu::start` clears the page, names it to the unit, sets
+  where the reader and the writer stand to nought and clears the marks
+  of an overflow and of an owed interrupt, all before the unit is on;
+  the control register is then on, commands, log (0x1005), and still no
+  interrupt of the unit's own. `iommu::events` is one look: where the
+  unit writes is taken only as an offset into the log on an event's
+  boundary, at most 32 events are read, and of an event only the code
+  is acted on, and only to pick whose doing it is
+  (`amdvi::Kind`): a device's refused access (2), a device's request
+  that no device may make (8, 9), the unit's own (1, 3 to 7), or
+  unknown. The device number and the address are said or counted,
+  never followed. The first three are counted in four words beside the
+  unit's answer word (`iommu::Seen`), with how often the log was full.
+  A full log is never an error, since a device can fill it at will: it
+  is counted, and when it has been read to its end the log is switched
+  off, the mark cleared, and switched on again with the control
+  register read back. A fault of the unit's own is one
+  (`Refused::Fault`): at boot it stops the boot, afterwards it breaks
+  the machine (`Broken::UnitFault`), because the unit says it could not
+  take what the kernel wrote or the hardware is faulty. An invalidation
+  a device did not answer in time (7) is counted with those: no device
+  is given address translation of its own yet (H5-14), so it cannot
+  happen, and if it does the wait the kernel relies on did not hold.
+  *When it is looked at.* At boot once every unit is started (up to 16
+  looks each; anything found is said in one line), by the running
+  machine whenever it queues a wait on the units
+  (`Machine::device_wait`, so with every `Attach`, `Detach` and
+  removal from a domain), and in a test image when the program asks
+  (`test_image::EVENTS`, answered with the count and the last event).
+  A device refused as fast as it can ask costs each look 32 events and
+  no more. Nobody is told of a device's refused access yet beyond the
+  counts; who hears of it (the driver's supervisor) is with interrupts
+  for drivers.
+  Tests: `what_a_unit_logged_is_read_counted_by_kind_and_given_back`,
+  `one_look_at_a_log_is_bounded_and_the_log_goes_round`,
+  `a_full_log_is_counted_and_started_again_and_is_no_error`,
+  `a_fault_of_the_units_own_is_returned_and_nothing_after_it_is_read`,
+  `the_units_logs_are_looked_at_with_every_wait_and_a_units_own_fault_breaks_the_machine`,
+  and in the kernel's boot tests a unit that logs a fault of its own
+  when its log goes on (the boot stops) and one that logs 40 refused
+  accesses (said, counted, nothing stopped). In the emulator the test
+  program has the device write to a page just taken out of its domain
+  and then asks for the log: code 2, the device's number, and that
+  address or none. QEMU 11.0.3 logs the one refused transfer of eight
+  bytes twice and writes no address, so the test takes one to four
+  events and an address of nought (quirks Q-38 to Q-40).
 - *A group is issued again only when the IOMMU has answered.* The kernel
   keeps, beside each group's header, the number of the record that last told
   the IOMMU where the group stands. While the IOMMU has yet to answer that
@@ -1591,7 +1643,7 @@ taken it away), and two cases by hand.
   - *Not in this step*: the units are not yet handed to the machine that
     runs after the boot (every entry blocks and nothing is asked of a unit
     until a device is given out, H5-7); the event log is not switched on
-    (H5-10); the groups are counted and said, not yet kept for `Attach`
+    (H5-10; it is now, see "The unit's log" above); the groups are counted and said, not yet kept for `Attach`
     (H5-14).
   - *Runs*: QEMU 9.2.4 (translated) with `-device amd-iommu`: "bus mastering
     taken from 6 of 6 functions", "1 iommus on, every device blocked; 0 were

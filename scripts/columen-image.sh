@@ -147,13 +147,13 @@ if [ "$( [ "$marked" = 0 ] && echo 0 || echo 1 )" != "$want_marked" ] \
     exit 1
 fi
 
-# The two trap numbers that only a test image's kernel answers
+# The trap numbers that only a test image's kernel answers
 # (columen_abi::test_image: a line to say, and where to go on after a
 # fault) are in a test image's kernel and its program, and in no
 # other: the kernel to run sends no program on after a fault because
 # the program asked.
 numbers() {
-    od -An -v -tx1 "$1" | tr '\n' ' ' | tr -s ' ' | grep -c -e ' 01 00 57 7e ' -e ' 02 00 57 7e ' -e ' 03 00 57 7e ' || true
+    od -An -v -tx1 "$1" | tr '\n' ' ' | tr -s ' ' | grep -c -e ' 01 00 57 7e ' -e ' 02 00 57 7e ' -e ' 03 00 57 7e ' -e ' 40 00 57 7e ' || true
 }
 for file in "$KERNEL" "$PROGRAM"; do
     found=$(numbers "$file")
