@@ -436,3 +436,32 @@ parents root's, so the person can't swap the top. Three findings:
 - **RH-L1 (Low): MOST bounds pops, not the stack.** `read_dir` pushes a whole
   directory before the count is checked. Count pushes instead, or check
   `stack.len() + seen`.
+
+### Recheck: fea7b7266 (descriptor walk, root last, stray_owner) and the album ro_pattern
+
+RH-M1, RH-M2 and RH-L1 are closed. The walk is by descriptor with NOFOLLOW
+everywhere, the root is chowned last, and MOST is counted as entries are read.
+
+**`stray_owner` is an inference, and the argument for it has a gap (RH-M3,
+Medium).** That the overlay is 0700 under root's parents shows the person and
+other apps can't put a foreign uid there. It doesn't show that nothing else
+does. Root-run code that writes into the overlay as a service's uid would also
+leave a foreign uid. Examples would be a settings pane's data, a service's
+per-persona folder put in the app's overlay under the at-rest rule, or a future
+one of either. `stray_owner` would then pick that uid (the first one it
+meets, in readdir order), and rehome would give that service's data to the app.
+Repeated launches don't make it deterministic either: whichever stray it sees
+first wins. Know the old uid instead of guessing it:
+- Best: record it. Keep a root-owned 0600 marker at the overlay root holding
+  the uid the overlay was last handed to, or have the registry keep the app's
+  previous uid when it rebinds. Rehome then runs from exactly that uid.
+- At least: before acting, refuse a stray that is outside `APP_UID_BASE..`,
+  that has a passwd name starting with `_`, or that `registry.resolve(stray)`
+  binds to any app other than this one. Log the refusal loudly.
+
+**`/var/run/atrium/album/*/read` (Low, RO-L1).** `matches_glob` takes one plain
+segment (not empty, `.` or `..`), so the pattern can't escape. But jaild can't
+bind that `*` to the requesting jail's persona. Mounting only the instance's own
+persona's read socket is left entirely to portcullisd. Make sure a portcullisd
+host test asserts that a Work contacts-ui gets only `album/<work key>/read`,
+and the C3b VM check could assert the same through `mount -p`.
