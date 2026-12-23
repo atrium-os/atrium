@@ -138,7 +138,7 @@ tested=$(grep -a -c 'TEST IMAGE, never a kernel to run' "$KERNEL" || true)
 bare=$(grep -a -c 'IMAGE FOR A MACHINE WITHOUT AN IOMMU' "$KERNEL" || true)
 case "$NAME" in
     "") want_marked=0; want_tested=0; want_bare=0 ;;
-    test) want_marked=0; want_tested=1; want_bare=0 ;;
+    test | test-pins) want_marked=0; want_tested=1; want_bare=0 ;;
     test-no-iommu) want_marked=0; want_tested=1; want_bare=1 ;;
     *) want_marked=1; want_tested=1; want_bare=1 ;;
 esac
@@ -219,7 +219,7 @@ bytes() { od -An -v -tx1 "$KERNEL" | tr '\n' ' ' | tr -s ' ' | grep -c -- "$1" |
 compacted=$(bytes ' 48 0f c7 1f ')
 standard=$(bytes ' 48 0f ae 2f ')
 case "$NAME" in
-    "" | test | test-no-iommu) want_compacted=1; want_standard=0 ;;
+    "" | test | test-pins | test-no-iommu) want_compacted=1; want_standard=0 ;;
     *) want_compacted=0; want_standard=1 ;;
 esac
 if [ "$( [ "$compacted" = 0 ] && echo 0 || echo 1 )" != "$want_compacted" ] \

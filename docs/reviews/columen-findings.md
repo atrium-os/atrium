@@ -3782,6 +3782,19 @@ Review of 2de36fe (no High). Asked for and built:
     refused, the control register not written. The boot test's
     firmware leaves one in use for all devices. An IVMD that asks for
     exclusion keeps its group back like one that asks for unity.
+  - **C-H5-24 (High by my reading, mine, found by the KVM run of
+    8edf4a7, fixed, not yet reviewed):** `start` switched a unit on
+    with new tables and told it of nothing: a unit that the firmware
+    had on could go by entries, interrupt tables and translations it
+    read from the firmware's tables. Every earlier run passed, since
+    the cloud's emulator keeps nothing across the switch. Under KVM
+    with a split interrupt controller the routes of the I/O interrupt
+    controller's pins, made by the test loader while the unit was
+    off, stayed, and the pin interrupt arrived: the kernel stopped at
+    vector 86 in all four runs. Now `iommu::forget_all` after every
+    `start` (hal spec §5e). Host tests for both ways of saying it and
+    for a unit that takes no commands; the boot test sees the command
+    before the first wait.
   - **C-H5-10 (Medium by the review, closed):** a Device issued again
     while a record that changed where its group stands was unanswered
     could be attached at once, while the IOMMU might still go by the

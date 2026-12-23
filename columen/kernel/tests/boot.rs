@@ -192,6 +192,11 @@ impl columen_hal::devices::Raw for Wires {
         let stores = self.memory.stores.borrow().len();
         let mut m = self.model.borrow_mut();
         let mut value = *m.registers.get(&at).unwrap_or(&0);
+        // The unit has the command that forgets everything, unless
+        // a test says what it can do.
+        if at & 0x7_ffff == 0x30 && !m.registers.contains_key(&at) {
+            value = 1 << 6;
+        }
         if at & 0x7_ffff == UNIT_CONTROL {
             value |= m.sticky;
         }
@@ -5604,6 +5609,7 @@ fn the_iommu_is_on_with_every_device_blocked_before_anything_is_handed_out() {
             (0x28, 0),
             (0x18, 0x1001),
             (0x2008, 16),
+            (0x2008, 32),
         ]
     );
     assert!(unit_writes[1].3 - unit_writes[0].3 > 65536 * 4);
@@ -5618,8 +5624,12 @@ fn the_iommu_is_on_with_every_device_blocked_before_anything_is_handed_out() {
     assert_eq!(waited.last(), Some(&0));
     assert!(waited[..1000].iter().all(|status| *status == 0x10));
     assert_eq!(unit_writes[7].3, unit_writes[1].3);
-    assert_eq!(m.memory.load(unit.commands), wait[0]);
-    assert_eq!(m.memory.load(unit.commands + 8), 1);
+    // On, it is told to forget whatever it read of the firmware's
+    // tables, and then waited for.
+    assert_eq!(m.memory.load(unit.commands), 8 << 60);
+    assert_eq!(m.memory.load(unit.commands + 8), 0);
+    assert_eq!(m.memory.load(unit.commands + 16), wait[0]);
+    assert_eq!(m.memory.load(unit.commands + 24), 1);
     // Every entry blocks; the answer word is nought again for the
     // kernel's own numbers.
     for entry in [0u64, 1, 0x1234, 0xffff] {
