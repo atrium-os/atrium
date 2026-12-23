@@ -1278,6 +1278,15 @@ folder 0770 (the person's group writes it), as for any New Folder. The folder mu
 be empty at step 5 (ENOTEMPTY otherwise). horreumd words a restore's EPERM as the
 folder or the disk (`service::restore_words`).
 
+**Passed 2026-12-23, run 6: 17 of 17** on the Ubuntu box (amd64 KVM,
+ATRIUM-NODEBUG, main 303240160, tessera_fs.ko from 3084db2d7): Files'
+restore "restored 3 items" with the first version's words and bytes, a
+root:wheel folder in Documents refused and left empty, the older version
+deleted and the newest kept. Run 5 found the last refusal: Files made the
+folder 0755 (no group write); every folder Files makes is now 0770
+(99086b02c). Evidence on the box:
+`~/atrium-vm/evidence/backup-apps-2026-12-23-run6/`.
+
 ### 14.4 Review of B3 (2026-12-22), taken in
 
 - **B3-M1** (Medium): `Host::backups` trusted a manifest's declaration of
