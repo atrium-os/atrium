@@ -535,4 +535,14 @@ it: Files makes each file for Archive.
   most 30 s (`STEP_WAIT`), and Cancel is looked at per chunk and between
   entries. The rate is fine for v1; a one-message `Small` step for little
   files is the way if it ever matters.
-- Not yet: the VM run (`scripts/vm-archive-check.sh`).
+- The VM run: `scripts/vm-archive-check.sh` PASSED 39/39 on 2026-12-23
+  (run 5, main 859bda5cd, amd64 KVM guest; evidence
+  `~/atrium-vm/evidence/archive-2026-12-23-run5/` on girivs-ubuntu):
+  listing through the decoder, Extract into a new folder in Documents
+  that Files makes and fills (files Files' uid, alice's files group),
+  open one entry in Image, a `.tar.gz` from Files. The runs found: Files'
+  uid must be registered as `org.atrium.scrinium` for limend; a doubled
+  `RefCell` borrow panicked at Ctrl+E (d30ebca20); `open-attachments` had
+  no portcullisd socket (f5acfcce9); Files' window didn't show the filled
+  folder (2da1560a1); the 1 GiB free floor refused every file on a disk
+  with 604 MiB free (859bda5cd).
