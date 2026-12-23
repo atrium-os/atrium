@@ -307,10 +307,13 @@ impl Vulkan {
         unsafe {
             out.buffer = self.device.create_buffer(&info, None).map_err(failed("create buffer"))?;
             let needs = self.device.get_buffer_memory_requirements(out.buffer);
-            let kind = self.memory_type(
-                needs.memory_type_bits,
-                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-            )?;
+            // Cached memory where there is any: frames are read back from
+            // these buffers, and a read of uncached memory is many times
+            // slower than the copy it stands for.
+            let coherent = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+            let kind = self
+                .memory_type(needs.memory_type_bits, coherent | vk::MemoryPropertyFlags::HOST_CACHED)
+                .or_else(|_| self.memory_type(needs.memory_type_bits, coherent))?;
             let info = vk::MemoryAllocateInfo::default()
                 .allocation_size(needs.size)
                 .memory_type_index(kind);
