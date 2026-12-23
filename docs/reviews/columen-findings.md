@@ -3916,6 +3916,23 @@ Review of 2de36fe (no High). Asked for and built:
       on the box under Vaahana with KVM (f49508c) 145 of 145 three
       times and four boots with 16 processors, nothing hung (hal
       spec §10w).
+      Reviewed at 347d984 (the call path: `answer`, `settled`): no
+      High; the status written before the core settles and the later
+      answer written over it by `deliver` is the right order. Asked:
+      the plants again on the final code. Done on 347d984: the 19
+      found again, and a twentieth (the answer taken from the thread
+      and not written) found. Not yet read by the review: `serve` on
+      an idle core, the call sites of `requeue`, the image's `gone`.
+  - **Interrupts for drivers, a change to the note before building
+    (2026-12-23). C-H5-32 (High, by the review, design only, taken):**
+    a handler that names its Device by an object link stays bound
+    when the root task revokes the driver's copy of the Device, so
+    the driver keeps a lost device's interrupts (C39-2, C7-1 again).
+    The handler holds a child copy of the caller's Device capability
+    in a slot of its own; revoking the capability it was issued
+    through unbinds it in that step, through the record. Hal spec
+    §5e, "A change to point 3". Plant owed: revoke the driver's copy
+    with a handler bound, then fire.
     - Open: `Busy` is not used (a second waiter gets `AlreadyBound`);
       a bound notification. (The two traps are built: see S-1.)
   - **The smoke run under Vaahana (mine, 2026-12-23; Shankar: Columen
