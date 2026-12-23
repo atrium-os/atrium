@@ -44,7 +44,9 @@ T=/tmp/hka          # frescod, logs, the stand-ins' run files
 HS=/var/db/hkapps   # the stand-ins' directory: root's, no writable ancestor
 B=/var/tmp/hka      # binaries
 M=/mnt/hksrc; BK=/mnt/hkdisk
-H=$T/home; D=$H/Documents
+# Files' home is the source volume, so Documents is its Personal domain
+# (ATRIUM-NODEBUG has no nullfs to mount it elsewhere).
+H=$M; D=$H/Documents
 HLOG=$T/horreumd.log
 logs() {
     for f in frescod.log horreumd.log serve.log curia.log curia2.log scrinium.log; do get $T/$f "$OUT/$f" 2>/dev/null; done
@@ -104,7 +106,8 @@ done
 SRC=deadbeef0102030405060708090a0b0c; DSK=cafebabe0102030405060708090a0b0c
 SU=$(V 'sh -s' <<EOS
 set -e
-exec 3>&1 >/dev/null 2>&1
+exec 3>&1 >$T-setup.log 2>&1
+set -x
 chmod 755 $B/*
 PATH=$B:\$PATH
 id alice || pw useradd alice -m -s /bin/sh
@@ -113,7 +116,7 @@ pw groupshow files-alice || pw groupadd files-alice
 id 1101 || pw useradd hkcuria -u 1101 -d /nonexistent -s /usr/sbin/nologin
 id 1102 || pw useradd hkfiles -u 1102 -d /nonexistent -s /usr/sbin/nologin
 pw groupmod files-alice -m \$(id -un 1102)
-rm -rf $T; mkdir -p $T $D $T/apphome; chmod 755 $T $H; chmod 1777 $T/apphome
+rm -rf $T; mkdir -p $T $T/apphome; chmod 755 $T; chmod 1777 $T/apphome
 for k in vk dk pk; do head -c 32 /dev/random > $T/\$k.key; done
 # The source: sealed, Personal group 101, Documents and the app data.
 truncate -s 256M $T/src.img; S=/dev/\$(mdconfig -a -t vnode -f $T/src.img); echo \$S > $T/mds
@@ -121,20 +124,19 @@ mkdir -p $M $BK
 tessera-keyload load $T/vk.key 11223344556677889900aabbccddeeff $SRC
 tessera-keyload format 11223344556677889900aabbccddeeff $SRC \$S
 mount -t tessera \$S $M
-mkdir -p $M/personal $M/papps
-tessera-quota-set $M/personal 134217728; tessera-quota-set $M/papps 67108864
+mkdir -p $D $M/papps
+tessera-quota-set $D 134217728; tessera-quota-set $M/papps 67108864
 tessera-keyload load-group $T/pk.key a1111111111111111111111111111111 $SRC 101
 tessera-keyload group-create $M a1111111111111111111111111111111 101
-tessera-keyload quota-group $M/personal 101; tessera-keyload quota-group $M/papps 101
-mkdir -p $M/personal/docs
-dd if=/dev/urandom of=$M/personal/docs/a.bin bs=65536 count=4
-echo "first words" > $M/personal/docs/b.txt
+tessera-keyload quota-group $D 101; tessera-keyload quota-group $M/papps 101
+mkdir -p $D/docs
+dd if=/dev/urandom of=$D/docs/a.bin bs=65536 count=4
+echo "first words" > $D/docs/b.txt
 echo "app data" > $M/papps/settings
-chown -R alice:files-alice $M/personal; chmod 2770 $M/personal $M/personal/docs
-chmod 0660 $M/personal/docs/*
+chown -R alice:files-alice $D; chmod 2770 $D $D/docs
+chmod 0660 $D/docs/*
 sync
-# Her Documents is the Personal folder, as at login.
-mount_nullfs $M/personal $D
+chmod 755 $M
 # The disk, adopting group 101.
 truncate -s 256M $T/disk.img; K2=/dev/\$(mdconfig -a -t vnode -f $T/disk.img); echo \$K2 >> $T/mds
 tessera-keyload load $T/dk.key 22223344556677889900aabbccddeeff $DSK
@@ -142,7 +144,7 @@ tessera-backup format 22223344556677889900aabbccddeeff $DSK \$K2
 mount -t tessera \$K2 $BK
 tessera-keyload load-group $T/pk.key a2222222222222222222222222222222 $DSK 101
 tessera-backup adopt $BK a2222222222222222222222222222222 101 $SRC
-DOM=\$(tessera-backup domain $M/personal); DOM2=\$(tessera-backup domain $M/papps)
+DOM=\$(tessera-backup domain $D); DOM2=\$(tessera-backup domain $M/papps)
 # The stand-ins and horreumd.
 rm -rf $HS; mkdir -m 755 $HS
 horreum-stand-in setup $HS alice > $T/setup.out 2>&1
@@ -161,14 +163,14 @@ EOS
 set -- $SU
 DOM=${1:-}; DOM2=${2:-}
 [ -n "$DOM" ] && [ -n "$DOM2" ] && V "test -S $HS/horreum.sock" && ok "a sealed source (Documents = domain $DOM) and a backup disk; horreumd up" \
-    || die "setup: $(V "tail -3 $T/setup.out; tail -3 $HLOG; dmesg | tail -3" | tr '\n' ';')"
+    || die "setup: $(V "tail -4 $T-setup.log; tail -3 $HLOG" | tr '\n' ';')"
 gens() { V "$B/tessera-backup list $DSK 101 $1 2>/dev/null | awk '{print \$2}'" | tr '\n' ' '; }
 i=0; while [ $i -lt 90 ] && [ -z "$(gens $DOM)" -o -z "$(gens $DOM2)" ]; do sleep 3; i=$((i+3)); done
 G1=$(gens $DOM | awk '{print $1}')
 [ -n "$G1" ] && [ -n "$(gens $DOM2)" ] && ok "horreumd made the first version of both folders (Documents at $G1)" \
     || die "no first version: [$(gens $DOM)] [$(gens $DOM2)] $(V "tail -3 $HLOG" | tr '\n' ';')"
 # What the second version holds.
-V "echo 'second words' > $M/personal/docs/b.txt; sync"
+V "echo 'second words' > $D/docs/b.txt; sync"
 
 echo "=== frescod"
 V "cd $T && env FRESCOD_SPLIT=0 FRESCOD_HEADLESS_PNG=$T/screen FRESCOD_HEADLESS_EVERY_FRAME=1 FRESCOD_SOCK=$T/fresco.sock \
@@ -255,7 +257,7 @@ logwait $HLOG 'uid 1102 (Scrinium) asked to restore: restored [1-9]' 60 \
     || bad "restore, sheet yes: $(V "grep 'asked to' $HLOG | tail -2; tail -2 $T/scrinium.log" | tr '\n' ';')"
 RD="$D/Documents (restored)"
 check "the first version's words, in Documents (restored)" "first words" "$(V "cat '$RD/docs/b.txt'" 2>/dev/null)"
-V "cmp -s $M/personal/docs/a.bin '$RD/docs/a.bin'" && ok "and its bytes" || bad "a.bin: $(V "ls -la '$RD' '$RD/docs'" 2>&1 | tr '\n' ';')"
+V "cmp -s $D/docs/a.bin '$RD/docs/a.bin'" && ok "and its bytes" || bad "a.bin: $(V "ls -la '$RD' '$RD/docs'" 2>&1 | tr '\n' ';')"
 V "grep -q 'restore: true, persona: \"personal\", folder: \"Documents\", when: \".*\", into: \"Documents (restored)\"' $HS/sheets.log" \
     && ok "the sheet named the folder it restores into" || bad "the sheet: $(V "tail -2 $HS/sheets.log" | tr '\n' ';')"
 shot 3 restore-4-done
@@ -297,7 +299,7 @@ n=$(V "grep -ci panicked $HLOG $T/curia.log $T/curia2.log $T/scrinium.log $T/fre
     || bad "panics $n, horreumd $(alive horreumd), Settings $(alive curia): $(V "grep -h -A2 panicked $HLOG $T/*.log | head -4" | tr '\n' ';')"
 logs
 V "pkill -x curia; pkill -x scrinium; pkill -x frescod; pkill -x horreumd; pkill -f horreum-stand-in; sleep 2
-   umount $D; umount $M; umount $BK
+   umount $M; umount $BK
    for m in \$(cat $T/mds); do mdconfig -d -u \${m#/dev/md}; done
    for id in a1111111111111111111111111111111 a2222222222222222222222222222222 11223344556677889900aabbccddeeff 22223344556677889900aabbccddeeff; do $B/tessera-keyload drop \$id >/dev/null 2>&1; done
    rm -rf $HS $T; true" >/dev/null 2>&1
