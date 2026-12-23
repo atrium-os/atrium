@@ -4042,6 +4042,15 @@ Review of 2de36fe (no High). Asked for and built:
     lock another core's calls see during the storm against a run
     without it, and the arrivals counted after the storm mark is set,
     which must stay small and not grow with the storm's length.
+    **Measured 2026-12-23** (Vaahana with KVM on the box, commit
+    4089177, three runs with three processors and one with 16; table
+    in the hal spec §5e, "Under KVM"): of 20,000 unanswered messages
+    18 to 46 passed before the entries were off; `arrive`'s hold of
+    the lock was at most 14,608 to 43,956 counts of the time counter,
+    half under 4,096 to 8,192; the wait for the lock by another
+    core's 514 entries was at most 308 to 880 counts with the device
+    quiet and 19,492 to 48,576 in the storm, half under 64 to 256 in
+    both. The box was loaded (3.5 to 8). For the review to close.
     - **C-H5-34 (Medium, a check).** `arrive` answers a fault when
       the core has a record of its own. That is right only if no
       interrupt is taken while a core has a record. It is so by how

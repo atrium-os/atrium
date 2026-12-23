@@ -1534,8 +1534,41 @@ processor: of the 20,000, about 200 passed before the entries were off
 (192 and 256 in two runs); the kernel counted about 450 arrivals for some
 13,500 messages passed during the answered storm (the controller holds one
 pending interrupt per vector, so most messages fall together). The numbers
-of the lock under KVM, which close C-H5-31, are in the findings register
-when the run on the box is made.
+under KVM follow.
+
+**Under KVM** (Vaahana with KVM on the Ryzen box, commit 4089177, boot test
+154 of 154 three times with three processors and one boot of the test image
+with 16; the box's load was 3.5 to 8 from other work, so the times are a
+loaded machine's). Times are counts of the time counter, whose rate the log
+does not say; a median is given as the power of two half the values are
+under.
+
+| | 3 processors, three runs | 16 processors |
+|---|---|---|
+| storm nobody answered, 20,000 messages: passed before the entries were off | 18, 34, 46 | 27 |
+| answered storm, 512 `Ack`s: messages the IOMMU passed | 221, 24, 225 | 658 |
+| the same: arrivals the kernel was told of | 82, 5, 56 | 131 |
+| lock held for one arrival: longest | 18,436; 18,788; 43,956 | 14,608 |
+| the same: half under | 8,192; 4,096; 8,192 | 8,192 |
+| wait for the lock by the program's 514 entries, device quiet: longest | 352; 308; 880 | 352 |
+| the same: half under | 64; 64; 128 | 128 |
+| the same in the storm: longest | 24,068; 23,980; 48,576 | 19,492 |
+| the same: half under | 128; 64; 128 | 256 |
+
+What it says: the unanswered storm costs a few tens of arrivals however
+long it is (the kernel's three, and what the unit passed before it had read
+its table again), and the rest is refused at the IOMMU. In the answered
+storm an entry from a program on another core waits for the lock about as
+long as one arrival holds it at the worst, and half the entries wait no
+longer than with the device quiet, to within a factor of two to four. The
+longest hold for one arrival is some thousand times below the longest hold
+by one call of the program in the same runs (about 11 to 14 million counts,
+the test image's own line). For the review to judge (C-H5-31).
+
+On the box the compiler gave a started core's first function a frame of
+4104 bytes where the cloud's gave 4088 (the limit is a page): the state
+built there now has a function of its own (`own`, 3784 bytes), and the first
+try at this run booted nothing because the image's own check refused it.
 
 Trusted here: the bit positions of the device table entry's third word and
 of the table entry, read in two independent sources and exercised by
