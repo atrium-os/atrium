@@ -1155,3 +1155,44 @@ On the questions asked:
 
 5263a2bc3's request log uses only horreumd's own words and the peer's uid, and
 it skips the Status and List polls, so it raises nothing.
+
+## Backup in consoles: 418ad3f27 — 2026-12-23 (not VM-run)
+
+On the question asked: the socket being visible to the app as well as the console
+is acceptable. The console runs as the app's uid, so horreumd couldn't tell the
+two apart in any case. Whatever the console may ask, the app could ask by
+writing into its own overlay. And horreumd's `Persona(p)` answers give only
+that persona's STATUS, LIST and NOW, with NOW coalesced. Say in backup.md that
+the mount stays until the jail's teardown, and that this is deliberate.
+
+**CB-H1 (High; it predates this change in `mount_toolbox`, and this change
+copies it): root mounts by a path the app controls.** `mount_backup` (and
+`mount_toolbox` with `atrium/console`) run while the app is already running.
+They `create_dir_all(jail_path/atrium/sockets/horreum)` and then run `mount -t
+nullfs … <that path>` as root. mount(8) `realpath`s the mount point, and
+`create_dir_all` succeeds on a symlink to an existing directory. Per launch.rs,
+the jail's root is the app's overlay root, owned by the app uid ("the app can
+make its own /var, /tmp and $HOME there"). So the app can rename `/atrium` away:
+a same-parent rename needs write only on the parent, which it owns. It can then
+make its own `atrium/sockets/horreum`, or `atrium/console`, as a symlink to any
+host directory. The next console open makes root mount the horreum socket
+folder, or the toolbox, read-only over that directory, for example over a
+policy or config directory, or `/var/run/atrium/...`. Consoles run arbitrary
+code, and the app is hostile by default, so this is reachable by anything with a
+console.
+Fix: make no mount by path inside a tree the app can write. Either:
+- make the toolbox and horreum mounts when the jail is made, before any app code
+  runs, along with the other `/atrium/sockets/*` mounts (static and ro, for apps
+  that may have a console); or
+- at console open, walk `jail_path` component by component with
+  `openat(O_DIRECTORY|O_NOFOLLOW)`, require each component to be root's and not
+  writable by the app, and afterwards compare `mount -p`'s recorded mount point
+  with the expected path, unmounting at once on any mismatch. The check-then-mount
+  window still exists here, so the first option is the real fix.
+Add a VM check: as the app's uid, rename `/atrium`, plant `atrium/console` →
+`/tmp/canary`, open a console, and assert that nothing gets mounted on the host's
+`/tmp/canary`.
+
+CB-L1 (Low): `copy_extra` does `symlink_metadata(src)` and then `read(src)`, by
+path. Open it once with O_NOFOLLOW, fstat that fd, and read from it. The host's
+`/usr/local/bin` is root's, so this is hygiene only.
