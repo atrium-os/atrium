@@ -1,0 +1,40 @@
+# First-party Atrium system recipe for Album, the per-persona contacts store daemon (album/).
+#
+# Lockfile:  album/Cargo.lock at the pinned commit
+#
+# When publishing or building offline, attach a pinned vendor archive
+# (`vendor_url` + `vendor_sha256`) or pass `--vendor-dir` / `--vendor-archive`.
+
+[package]
+id = "org.atrium.system.album"
+kind = "system"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+
+[source]
+url = "https://github.com/atrium-os/atrium.git"
+commit = "fcbe5e06e0d9aa095559c9d6479c8408dc96a01f"
+lock_sha256 = "b1f49739eba0c7a61b6967837c6a57f59ad0bb6ad2f1a39505c68858cbabfaa7"
+subdir = "album"
+source_date_epoch = 1798005339
+
+[toolchain]
+layers = ["rust@1.100.0"]
+arch = "aarch64"
+
+[build]
+kind = "cargo"
+bins = ["albumd"]
+profile = "release"
+target = "aarch64-unknown-freebsd"
+
+[output]
+strip = true
+
+[limits]
+timeout_secs = 1800
+max_output_bytes = 268435456
+max_ram_mb = 4096
+max_procs = 256
+pcpu = 400
+work_disk_mb = 4096

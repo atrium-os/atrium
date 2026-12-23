@@ -15,8 +15,8 @@ limits, and permissive SPDX license expression
 
 | Path | Ownership & purpose |
 |---|---|
-| `recipes/org.atrium.<name>/` | **First-party Atrium desktop app recipes** (`kind = "app"`, 20 recipes). Each builds an unsigned `.insula` app bundle (`atrium.toml` + `content.index` + `components.index`) including any jailed companion worker binaries via `[[build.extra_crates]]`. |
-| `recipes/org.atrium.system.<name>/` | **First-party Atrium system daemon, C-ABI library, `no_std_static` host, & base tool recipes** (`kind = "system"`, 61 recipes). Each builds an unsigned `atrium-system-pkg/1` tree (`system.toml` + `content.index` + `components.index` + `bin/*` and/or `lib/*`) for bootstrap userspace, live installer, jailed OS services, C SDK, and Hospes. |
+| `recipes/org.atrium.<name>/` | **First-party Atrium desktop app recipes** (`kind = "app"`, 30 recipes). Each builds an unsigned `.insula` app bundle (`atrium.toml` + `content.index` + `components.index`) including any jailed companion worker binaries via `[[build.extra_crates]]`. |
+| `recipes/org.atrium.system.<name>/` | **First-party Atrium system daemon, C-ABI library, `no_std_static` host, & base tool recipes** (`kind = "system"`, 65 recipes). Each builds an unsigned `atrium-system-pkg/1` tree (`system.toml` + `content.index` + `components.index` + `bin/*` and/or `lib/*`) for bootstrap userspace, live installer, jailed OS services, C SDK, and Hospes. |
 | `recipes/sets/*.toml` | **Declarative recipe sets** (11 sets) consumed by `fabrica check-set`, `fabrica vendor`, `fabrica build-set`, and Atrium production build/deploy scripts (`scripts/lib/fabrica-build.sh`). |
 | `recipes/examples/<name>/` | **Reference templates** (2 runnable fixtures) demonstrating C/CMake and C/Meson `[build.configure]`, private `[output].libs`, and out-of-tree `atrium.toml` overlays. |
 | `atrium-os/fabrica-recipes` *(future)* | **Community third-party recipes** will split into a dedicated repository once the v1 `recipe.toml` schema freezes and third-party submissions begin, while `portcullis/fabrica`, `recipes/org.atrium.*`, and `recipes/sets/` remain here. |
@@ -33,13 +33,13 @@ limits, and permissive SPDX license expression
 | [`sets/prelum-r7.toml`](sets/prelum-r7.toml) | 11 | 28 unique bins | Desktop IPPS printing cohort matching `scripts/prelum-r7-build.sh` (with identical-companion deduplication on `officina-convert` across `sheets`/`slides`). |
 | [`sets/c-sdk.toml`](sets/c-sdk.toml) | 1 | `libatrium.so`, `libatrium.a` | Atrium C-ABI platform library (`SONAME = libatrium.so.0` + static archive) matching `scripts/install-c-sdk.sh`. |
 | [`sets/hospes.toml`](sets/hospes.toml) | 2 | 4 bins | Static `#![no_std]` Hospes foreign-library hosts (`hospes-codec`, `hospes-cdm`, `sigillum-p11`) + `hospes-install` matching `scripts/hospes-build.sh`. |
-| [`sets/system-services.toml`](sets/system-services.toml) | 61 | 129 bins, 2 `.so`, 1 `.a` | All first-party `kind = "system"` daemons, brokers, jailed workers, C-ABI libraries, `no_std_static` hosts, and base tools (0 filename collisions). |
-| [`sets/desktop-apps.toml`](sets/desktop-apps.toml) | 20 | 26 unique bins | All first-party `kind = "app"` desktop applications, Officina suite apps (deduped `officina-convert`), Mail (+ 3 workers), Artifex IDE, Calendar, Terminal, and Forum shell components. |
-| [`sets/all.toml`](sets/all.toml) | 81 | 155 unique bins, 2 `.so`, 1 `.a` | Complete first-party Atrium catalog (`system-services.toml` ∪ `desktop-apps.toml`). |
+| [`sets/system-services.toml`](sets/system-services.toml) | 65 | 134 bins, 2 `.so`, 1 `.a` | All first-party `kind = "system"` daemons, brokers, jailed workers, C-ABI libraries, `no_std_static` hosts, and base tools (0 filename collisions). |
+| [`sets/desktop-apps.toml`](sets/desktop-apps.toml) | 30 | 41 unique bins | All first-party `kind = "app"` desktop applications, the everyday apps (Image, Text Editor, Calculator, Screenshot, System Monitor, Passwords, Notes, Clock, Archive, Contacts), Officina suite apps (deduped `officina-convert`), Mail (+ 3 workers), Artifex IDE, Calendar, Terminal, and Forum shell components. |
+| [`sets/all.toml`](sets/all.toml) | 95 | 175 unique bins, 2 `.so`, 1 `.a` | Complete first-party Atrium catalog (`system-services.toml` ∪ `desktop-apps.toml`). |
 
-## Catalog (83 recipes: 20 `app` + 61 `system` + 2 runnable examples)
+## Catalog (97 recipes: 30 `app` + 65 `system` + 2 runnable examples)
 
-### First-party desktop apps (`kind = "app"`, 20 recipes)
+### First-party desktop apps (`kind = "app"`, 30 recipes)
 
 | Recipe | Package ID | Toolchain layers | Binaries (`[build].bins` + `extra_crates`) | Source subdir(s) |
 |---|---|---|---|---|
@@ -63,8 +63,18 @@ limits, and permissive SPDX license expression
 | [`org.atrium.vestibulum/recipe.toml`](org.atrium.vestibulum/recipe.toml) | `org.atrium.vestibulum` | `rust@1.100.0` | `vestibulum` | `vestibulum` |
 | [`org.atrium.workspaces/recipe.toml`](org.atrium.workspaces/recipe.toml) | `org.atrium.workspaces` | `rust@1.100.0` | `atrium-workspaces` | `atrium-workspaces` |
 | [`org.atrium.write/recipe.toml`](org.atrium.write/recipe.toml) | `org.atrium.write` | `rust@1.100.0`, `c-dev@2026.11` | `atrium-write`, `officina-convert` | `atrium-write` + `officina-convert` |
+| [`org.atrium.archive/recipe.toml`](org.atrium.archive/recipe.toml) | `org.atrium.archive` | `rust@1.100.0` | `atrium-archive` | `atrium-archive` |
+| [`org.atrium.calc/recipe.toml`](org.atrium.calc/recipe.toml) | `org.atrium.calc` | `rust@1.100.0` | `atrium-calc`, `calc` | `atrium-calc` |
+| [`org.atrium.clock/recipe.toml`](org.atrium.clock/recipe.toml) | `org.atrium.clock` | `rust@1.100.0`, `c-dev@2026.11` | `atrium-clock`, `clock` | `atrium-clock` |
+| [`org.atrium.contacts/recipe.toml`](org.atrium.contacts/recipe.toml) | `org.atrium.contacts` | `rust@1.100.0` | `atrium-contacts`, `contacts-ui`, `contacts` | `atrium-contacts` |
+| [`org.atrium.edit/recipe.toml`](org.atrium.edit/recipe.toml) | `org.atrium.edit` | `rust@1.100.0` | `atrium-edit` | `atrium-edit` |
+| [`org.atrium.image/recipe.toml`](org.atrium.image/recipe.toml) | `org.atrium.image` | `rust@1.100.0` | `atrium-image` | `atrium-image` |
+| [`org.atrium.monitor/recipe.toml`](org.atrium.monitor/recipe.toml) | `org.atrium.monitor` | `rust@1.100.0` | `atrium-monitor` | `atrium-monitor` |
+| [`org.atrium.notes/recipe.toml`](org.atrium.notes/recipe.toml) | `org.atrium.notes` | `rust@1.100.0` | `atrium-notes`, `notes` | `atrium-notes` |
+| [`org.atrium.passwords/recipe.toml`](org.atrium.passwords/recipe.toml) | `org.atrium.passwords` | `rust@1.100.0` | `arca-passwords` | `arca/arca-passwords` |
+| [`org.atrium.screenshot/recipe.toml`](org.atrium.screenshot/recipe.toml) | `org.atrium.screenshot` | `rust@1.100.0` | `atrium-screenshot` | `atrium-screenshot` |
 
-### First-party system daemons, libraries, & base tools (`kind = "system"`, 61 recipes)
+### First-party system daemons, libraries, & base tools (`kind = "system"`, 65 recipes)
 
 | Recipe | Package ID | License | Binaries / Libraries | Source subdir (`-p <pkg>`) |
 |---|---|---|---|---|
@@ -95,6 +105,10 @@ limits, and permissive SPDX license expression
 | [`org.atrium.system.hospes/recipe.toml`](org.atrium.system.hospes/recipe.toml) | `org.atrium.system.hospes` | `MIT OR Apache-2.0` | `hospes-codec`, `hospes-cdm`, `sigillum-p11` | `hospes` (`no_std_static`, `-p hospes-codec`, 3 workspace members) |
 | [`org.atrium.system.hospes-tools/recipe.toml`](org.atrium.system.hospes-tools/recipe.toml) | `org.atrium.system.hospes-tools` | `MIT OR Apache-2.0` | `hospes-install` | `hospes` (`-p hospes-install`) |
 | [`org.atrium.system.image-decode/recipe.toml`](org.atrium.system.image-decode/recipe.toml) | `org.atrium.system.image-decode` | `MIT OR Apache-2.0` | `atrium-image-decode` | `atrium-image-decode` |
+| [`org.atrium.system.album/recipe.toml`](org.atrium.system.album/recipe.toml) | `org.atrium.system.album` | `MIT OR Apache-2.0` | `albumd` | `album` |
+| [`org.atrium.system.archive-decode/recipe.toml`](org.atrium.system.archive-decode/recipe.toml) | `org.atrium.system.archive-decode` | `MIT OR Apache-2.0` | `atrium-archive-decode` | `atrium-archive-decode` |
+| [`org.atrium.system.contacts-decode/recipe.toml`](org.atrium.system.contacts-decode/recipe.toml) | `org.atrium.system.contacts-decode` | `MIT OR Apache-2.0` | `atrium-contacts-decode` | `atrium-contacts-decode` |
+| [`org.atrium.system.horreum/recipe.toml`](org.atrium.system.horreum/recipe.toml) | `org.atrium.system.horreum` | `MIT OR Apache-2.0` | `horreumd`, `backup` | `horreum` |
 | [`org.atrium.system.jaild/recipe.toml`](org.atrium.system.jaild/recipe.toml) | `org.atrium.system.jaild` | `MIT OR Apache-2.0` | `atrium-jaild` | `portcullis` (`-p jaild`) |
 | [`org.atrium.system.klp/recipe.toml`](org.atrium.system.klp/recipe.toml) | `org.atrium.system.klp` | `MIT OR BSD-2-Clause` | `klpctl` | `atrium-klp` |
 | [`org.atrium.system.libatrium/recipe.toml`](org.atrium.system.libatrium/recipe.toml) | `org.atrium.system.libatrium` | `MIT OR Apache-2.0` | `lib/libatrium.so`, `lib/libatrium.a` | `libatrium` (lib, `soname = "libatrium.so.0"`) |
