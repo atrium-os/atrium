@@ -30,7 +30,7 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin columen-smoke 145
+gate_begin columen-smoke 154
 
 VMM="${COLUMEN_VMM:-}"
 if [ -z "$VMM" ]; then
@@ -420,13 +420,14 @@ if [ "$VMM" = vaahana ]; then
     # The device's number depends on the machine's other devices: it
     # is the one the test's first message came under, and every other
     # message of the device must name the same.
-    EDU="$(sed -n 's/^amdvi-ir unit=[0-9]* device=\([0-9a-f]*\) address=0xfee00000 data=0x51 .*/\1/p' "$TRACE" 2>/dev/null | head -1)"
+    EDU="$(sed -n 's/^amdvi-ir unit=[0-9]* device=\([0-9a-f]*\) address=0xfee00000 data=0xb1 .*/\1/p' "$TRACE" 2>/dev/null | head -1)"
     PINS=00a0
     sent() { traced "^amdvi-ir unit=[0-9]* device=$3 address=$1 data=$2 "; }
     # From the test's first message on: how many requests, how many
     # of them refused, how many passed on.
     requests() {
-        awk -v edu="device=$EDU" '$3 == edu && $4 == "address=0xfee00000" && $5 == "data=0x51" { on = 1 }
+        awk -v edu="device=$EDU" '$3 == edu && $4 == "address=0xfee00000" && $5 == "data=0xb1" { on = 1 }
+             $3 == edu && $5 == "data=0x0" { on = 0 }
              on { n++; if ($6 == "refused") r++; if ($6 == "passed") p++ }
              END { print n + 0 "," r + 0 "," p + 0 }' "$TRACE" 2>/dev/null || echo missing
     }
@@ -440,7 +441,7 @@ else
     # (the firmware's own, before the kernel switched the unit on,
     # pass).
     passed_on() {
-        awk '/^amdvi_ir_remap_msi_req addr 0xfee00000 data 0x51 devid 0x20$/ { on = 1 }
+        awk '/^amdvi_ir_remap_msi_req addr 0xfee00000 data 0xb1 devid 0x20$/ { on = 1 }
              on && /^amdvi_ir_remap_msi \(/ { n++ } END { print n + 0 }' "$TRACE" 2>/dev/null || echo missing
     }
 fi
@@ -482,7 +483,7 @@ check "a device copies to and from the one page its domain holds, and not when t
 check "the device was told to interrupt twice, and the program ran on" 1 \
     "$(has '^COLUMEN-TEST device-interrupt none-arrived ok$')"
 check "each kind of message the device sent reached the IOMMU under the device's number" 1,1,1,1,1,1,1 \
-    "$(sent 0xfee00000 0x51 "$EDU"),$(sent 0xfee00000 0x151 "$EDU"),$(sent 0xfee00000 0x251 "$EDU"),$(sent 0xfee00000 0x451 "$EDU"),$(sent 0xfee00000 0x551 "$EDU"),$(sent 0xfee00000 0x751 "$EDU"),$(sent 0xfee00010 0x55 "$EDU")"
+    "$(sent 0xfee00000 0xb1 "$EDU"),$(sent 0xfee00000 0x1b1 "$EDU"),$(sent 0xfee00000 0x2b1 "$EDU"),$(sent 0xfee00000 0x4b1 "$EDU"),$(sent 0xfee00000 0x5b1 "$EDU"),$(sent 0xfee00000 0x7b1 "$EDU"),$(sent 0xfee00010 0xb5 "$EDU")"
 if [ "$VMM" = vaahana ]; then
     # The pin's message carries the level bit, and the device raises
     # its pin again whenever its status stands with messages switched
@@ -493,7 +494,7 @@ if [ "$VMM" = vaahana ]; then
     # device's own, and a real unit judges it under the device's
     # number.
     check "what the device copied to where interrupts are written was taken for two messages" 1,1 \
-        "$(sent 0xfee00000 0x53 "$EDU"),$(sent 0xfee00004 0x54 "$EDU")"
+        "$(sent 0xfee00000 0xb3 "$EDU"),$(sent 0xfee00004 0xb4 "$EDU")"
     all="$(requests)"
     check "the IOMMU refused every request from the test's first on, ten at least, and passed none on" 1 \
         "$(echo "$all" | awk -F, '$1 >= 10 && $2 == $1 && $3 == 0 { print 1; exit } { print 0 }')"
@@ -504,10 +505,40 @@ else
     # The emulator judges a copy to that address under the interrupt
     # controller's number, not the device's (quirk Q-35).
     check "what the device copied to where interrupts are written was taken for two messages" 1,1 \
-        "$(sent 0xfee00000 0x53 0xa0),$(sent 0xfee00004 0x54 0xa0)"
+        "$(sent 0xfee00000 0xb3 0xa0),$(sent 0xfee00004 0xb4 0xa0)"
     check "the IOMMU refused every one: six by the entry's interrupt control, three for want of a pass bit, none passed on" 6,3,0 \
         "$(traced '^amdvi_ir_target_abort '),$(traced '^amdvi_ir_err passthrough is not enabled'),$(passed_on)"
     ok "the translator's trace was read"
+fi
+# A handler's interrupts arrive (hardware layer design H5-16): the test
+# program takes a handler for the device's first entry on its own
+# core, and with a second processor one for the second entry there;
+# then a storm that nobody answers, and one that is answered again
+# and again while the kernel measures its lock.
+check "the device's interrupts reached the program that held their handler, and the storms ended" 1 \
+    "$(has '^COLUMEN-TEST device-interrupt handled ok$')"
+measured() { sed -n "/^COLUMEN-TEST device-interrupt measured-$1\$/,\$p" "$LOG.iommu" | grep -a "^columen: TEST measured: [0-9]* $2" | head -1; }
+check "the kernel said what it measured with the device quiet and in the storm" 1,1,1,1 \
+    "$(measured quiet 'interrupts of devices' | grep -c .),$(measured quiet 'entries from programs' | grep -c .),$(measured storm 'interrupts of devices' | grep -c .),$(measured storm 'entries from programs' | grep -c .)"
+check "with the device quiet no interrupt of a device was counted, and in the storm some were" 1 \
+    "$( [ "$(measured quiet 'interrupts of devices' | sed 's/^columen: TEST measured: \([0-9]*\) .*/\1/')" = 0 ] && [ "$(measured storm 'interrupts of devices' | sed 's/^columen: TEST measured: \([0-9]*\) .*/\1/')" -ge 1 ] && echo 1 || echo 0)"
+ok "quiet: $(measured quiet 'entries from programs' | sed 's/^columen: TEST measured: //')"
+ok "storm: $(measured storm 'interrupts of devices' | sed 's/^columen: TEST measured: //')"
+ok "storm: $(measured storm 'entries from programs' | sed 's/^columen: TEST measured: //')"
+if [ "$VMM" = vaahana ]; then
+    # What the IOMMU did with each message, by the entry it named:
+    # 0 and 1 are the handlers the program waited on, 2 the storm
+    # nobody answered, 3 the storm that was answered.
+    became() { traced "^amdvi-ir unit=[0-9]* device=$EDU address=0xfee00000 data=$1 $2"; }
+    check "the IOMMU passed on what the program waited for: twice to its own core, once to the other" 1 \
+        "$( [ "$(became 0x0 passed)" -ge 2 ] && [ "$(became 0x1 passed)" -ge 1 ] && echo 1 || echo 0)"
+    check "of the storm nobody answered, 20000 messages, the IOMMU refused most: the kernel had switched the entries off" 1 \
+        "$( [ "$(( $(became 0x2 passed) + $(became 0x2 refused) ))" -ge 20000 ] && [ "$(became 0x2 passed)" -ge 1 ] && [ "$(( $(became 0x2 passed) * 4 ))" -lt "$(became 0x2 refused)" ] && echo 1 || echo 0)"
+    ok "storm nobody answered: $(became 0x2 passed) passed, $(became 0x2 refused) refused; storm answered 512 times: $(became 0x3 passed) passed, $(became 0x3 refused) refused"
+else
+    ok "QEMU has no device that storms: not run"
+    ok "QEMU has no device that storms: not run"
+    ok "QEMU has no device that storms: not run"
 fi
 check "the first program ran as before" 1 "$( [ "$(has '^COLUMEN-TEST .* ok$')" -ge 24 ] && has '^columen: idle' || echo 0)"
 
@@ -637,6 +668,6 @@ check "device tables that let interrupts through: the run ended through the exit
 check "the image said what it did to the tables" 1 \
     "$(has '^columen: SMOKE: no entry of the device tables has an interrupt table: device interrupts pass$')"
 check "the device's interrupt arrived with its vector and the kernel stopped at it, before the test's line" 1,0 \
-    "$(has '^columen: STOP an interrupt nothing asked for, while a program ran: vector 81 '),$(has '^COLUMEN-TEST device-interrupt')"
+    "$(has '^columen: STOP an interrupt nothing asked for, while a program ran: vector 177 '),$(has '^COLUMEN-TEST device-interrupt')"
 echo "serial log: $LOG"
 gate_end

@@ -3075,6 +3075,9 @@ impl columen_hal::x86_64::Cpu for Told {
     fn write_msr(&mut self, msr: u32, value: u64) {
         self.did.push(Did::Msr(msr, value));
     }
+    fn read_msr(&self, _: u32) -> u64 {
+        0
+    }
     fn save(&mut self, area: u64, mask: u64) {
         self.did.push(Did::Save(area, mask));
     }
@@ -3149,6 +3152,7 @@ impl Under {
                         units: &[],
                         functions: None,
                         watches: None,
+                        interrupts: None,
                     },
                 )
                 .unwrap()

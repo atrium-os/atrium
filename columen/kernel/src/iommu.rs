@@ -54,6 +54,11 @@ pub const MOST_WATCHES: u64 = 256 * 128;
 const _: () = assert!(pci::MOST_FUNCTIONS == 256 && pci::MOST_WATCHED == 128);
 const _: () = assert!(WATCH_MEMORY.is_multiple_of(PAGE));
 
+/// The memory for the groups' interrupt tables: one for each group
+/// that can be given out, one after the other.
+pub const INTERRUPT_MEMORY: u64 = 256 * amdvi::INTERRUPT_TABLE_BYTES;
+const _: () = assert!(INTERRUPT_MEMORY == 16 * PAGE && pci::MOST_FUNCTIONS == 256);
+
 /// Where something is kept for the machine that runs, and how many
 /// of it.
 pub type Kept = (u64, u32);
@@ -117,6 +122,11 @@ pub struct Started {
     /// Where what is read again of each group's path is kept
     /// ([`pci::Watch::words`]), and how many.
     pub watched: (u64, u32),
+    /// Where the given groups' interrupt tables are
+    /// ([`iommu::interrupt_table`]): every function of a given group
+    /// has its interrupts looked up in its group's, which refuses
+    /// all of them until a handler is bound.
+    pub interrupts: u64,
 }
 
 /// What a core's machine is made with ([`columen_hal::x86_64::Setup`]):
@@ -124,14 +134,22 @@ pub struct Started {
 /// none of either. Nothing is copied: a core that arrives has little
 /// stack.
 #[must_use]
-pub fn driven(started: Option<&Started>) -> (&[Unit], Option<Kept>, Option<Kept>) {
+pub fn driven(
+    started: Option<&Started>,
+) -> (
+    &[Unit],
+    Option<Kept>,
+    Option<Kept>,
+    Option<core::num::NonZeroU64>,
+) {
     match started {
         Some(started) => (
             started.units.get(..started.count).unwrap_or(&[]),
             Some(started.kept),
             Some(started.watched),
+            core::num::NonZeroU64::new(started.interrupts),
         ),
-        None => (&[], None, None),
+        None => (&[], None, None, None),
     }
 }
 
@@ -162,8 +180,9 @@ impl<W: Words, R: Raw> Io for Both<'_, W, R> {
 }
 
 /// Start every unit of `iommus`. `memory` is [`UNIT_MEMORY`] bytes
-/// for each of them and then [`FUNCTION_MEMORY`], in whole pages
-/// nobody else has or will have, reached through `words`.
+/// for each of them and then [`FUNCTION_MEMORY`], [`WATCH_MEMORY`]
+/// and [`INTERRUPT_MEMORY`], in whole pages nobody else has or will
+/// have, reached through `words`.
 ///
 /// # Errors
 /// [`Why`]. Whatever was switched on by then stays on, with every
@@ -247,6 +266,33 @@ pub fn start<W: Words, R: Raw>(
     acpi::every_function_is_behind_an_iommu(&*io.1, spaces, iommus).map_err(Why::Coverage)?;
     // 5.
     let (groups, places, withheld, kept, watched) = keep(&mut io, spaces, iommus, at)?;
+    // 6. The interrupts of every function of a given group are
+    // looked up from here on, in its group's table, which refuses
+    // every one of them: the table first, then the word of the
+    // function's entry that names it, then the unit is told and
+    // waited for. A group that is not given out keeps the entry
+    // every function begins with, which refuses without a table.
+    let interrupts = watched.0.wrapping_add(WATCH_MEMORY);
+    let words = u64::from(places).wrapping_mul(amdvi::INTERRUPT_TABLE_BYTES) / 8;
+    for n in 0..words {
+        io.store(interrupts.wrapping_add(n.wrapping_mul(8)), 0);
+    }
+    for n in 0..u64::from(kept.1) {
+        let word = io.load(kept.0.wrapping_add(n.wrapping_mul(8)));
+        let function = iommu::Function::read(word).ok_or(Why::Functions)?;
+        let unit = units
+            .get(usize::from(function.unit))
+            .filter(|_| usize::from(function.unit) < count)
+            .ok_or(Why::Functions)?;
+        let table = iommu::interrupt_table(interrupts, function.group).ok_or(Why::Functions)?;
+        iommu::look_up_interrupts(&mut io, unit, function.id, table)
+            .map_err(|e| Why::Unit(unit.registers, e))?;
+    }
+    for unit in units.iter().take(count) {
+        let refused = |e| Why::Unit(unit.registers, e);
+        looks = looks.max(iommu::wait(&mut io, unit, 1, WAIT_LOOKS).map_err(refused)?);
+        io.store(unit.answer, 0);
+    }
     match io.1.refused() {
         0 => Ok(Started {
             units,
@@ -261,6 +307,7 @@ pub fn start<W: Words, R: Raw>(
             withheld,
             kept,
             watched,
+            interrupts,
         }),
         writes => Err(Why::Writes(writes)),
     }

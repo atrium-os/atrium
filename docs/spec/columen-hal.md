@@ -1373,8 +1373,7 @@ nothing in `columen-core` or the hardware layer yet).
 
 **H5-16 as built in `columen-core`** (`core/src/irq.rs`, `core/src/cores.rs`;
 the calls have numbers and the kernel crate answers them, the hardware
-layer's part is the next step: until it is built the image gives its cores
-no vectors and `IssueHandler` answers `NoVector`). One thing is simpler than
+layer's part is described after this one). One thing is simpler than
 the shape the review saw, and the review's two conditions for the core
 change with it.
 
@@ -1455,6 +1454,96 @@ change with it.
   agree), one with threads on ready queues, and hand cases for the kept
   entry and vector, the storm, and a thread woken by an arrival on another
   core and on its own halted core.
+
+**H5-16 as built in the hardware layer** (`hal/src/amdvi.rs`, `iommu.rs`,
+`x86_64.rs`, `kernel/src/iommu.rs`, `call.rs`, `trap.rs`, the image's waiting
+loop). With this a device's interrupt reaches the driver that holds its
+handler, on a machine with an AMD IOMMU. What differs from the note is said
+first.
+
+- **Every given group has its interrupt table from the boot on**, not from
+  its first handler. The boot zeroes one table of 64 entries of four bytes
+  for each group (`INTERRUPT_MEMORY`, 16 pages after the watch memory) and
+  writes the third word of every kept function's device table entry once:
+  table valid, its length, its address, interrupts looked up (`IntCtl` = 2),
+  no pass bit; then `INVALIDATE_DEVTAB_ENTRY` and
+  `INVALIDATE_INTERRUPT_TABLE` for the function, and a wait for every unit.
+  An entry of nought refuses, so a group's interrupts are refused exactly as
+  before until a handler's entry is written, and **the device table's
+  interrupt word never changes after the boot**: binding and unbinding write
+  only table entries (`Machine::irq_set`) and have the units read the table
+  again (`irq_forget`, to every unit, for every number the group's functions
+  speak under). A function that is in no given group keeps the entry that
+  aborts.
+- **Entries are the narrow kind only**: remapped, fixed delivery, physical
+  destination of eight bits, vector. A machine with a processor whose
+  number at the interrupt controller is 255 or more gets no vectors at all
+  (the boot says so; `IssueHandler` answers `NoVector`). The wide entries of
+  x2APIC mode (control bits `GA_EN` and `XTEN`) are owed (Low).
+- **Vectors.** A core has `MOST_VECTORS` = 128 for handlers; the kernel's
+  vector `n` of a core is the processor's vector 0x30 + `n` (0x30 to 0xaf).
+  The kernel gives its cores vectors only where an IOMMU started; on any
+  other kernel a device's interrupt at one of these vectors stops the
+  machine as before.
+- **How an arrival reaches the kernel.** From a program: the entry code
+  hands `Entry::Interrupt(vector)` to `call::entered`, which calls
+  `Kernel::arrive` under the lock the entry already has, tells the
+  interrupt controller (`handled`), and goes back to the program or to the
+  queue. Where a core waits (interrupts are on only at its halt): the trap
+  returns to the waiting loop **without telling the controller**, and the
+  loop, once it has the lock, reads the controller's in-service registers
+  (`Machine::in_service`, highest first), calls `arrive` for each and tells
+  the controller after each. The in-service registers are the list: nothing
+  of the kernel's is written outside the lock. A vector with nobody bound
+  is passed over, as in the core.
+- **The invariant `arrive` rests on (C-H5-34)**: a core has a record of its
+  own only with its interrupt flag clear. The one place the kernel sets the
+  flag is the halt of a core with nothing to do, and a call that waits for
+  other cores never reaches it. The image checks the flag each time the
+  waiting call takes the lock again and stops the machine with "interrupts
+  were on where a call waits for other cores". Planted (the flag set in the
+  wait loop): six boots of the smoke run stop with those words, none at
+  `arrive`.
+
+Tested on the host: the entry and device-table values against written-out
+bits (`amdvi`), the table writes and the commands against a recording
+processor (`x86_64`), the boot's tables and commands, and one test that goes
+through the calls a program makes (`a_devices_interrupt_goes_from_its_groups_
+table_to_its_handlers_notification`: bind, the entry on only with a
+notification, arrival and one end-of-interrupt each, the storm switch-off at
+`MOST_UNANSWERED`, `Ack`, revoke of the Device). Ten planted faults in the new
+hal and kernel code, ten found (one only after a test line was added: an
+entry written must leave the one beside it).
+
+In the boot test (`columen-smoke.sh`, 154 checks) the root program takes a
+handler for the first entry of the `edu` device's group on its own core and,
+with a second processor, one for the second entry there; each interrupt
+arrives once while the program runs and once while it waits with its core
+halted. Then two storms from Vaahana's `edu` (as fast as the machine takes
+messages): 20,000 that nobody answers, of which the IOMMU must refuse most
+because the kernel switched the entries off, and one without end while the
+program calls `Ack` 512 times, with the kernel of a test image saying how
+long its lock was held for one interrupt and how long an entry from a
+program waited for the lock (`test_image::MEASURE`), against 512 calls with
+the device quiet. The test's older messages moved to vector 0xb1 and beyond
+the table's end, so that they are still refused and, in the image whose
+device tables let interrupts through, still stop the machine.
+
+**Seen so far only on Vaahana's software machine**, which is no evidence of a
+processor: of the 20,000, about 200 passed before the entries were off
+(192 and 256 in two runs); the kernel counted about 450 arrivals for some
+13,500 messages passed during the answered storm (the controller holds one
+pending interrupt per vector, so most messages fall together). The numbers
+of the lock under KVM, which close C-H5-31, are in the findings register
+when the run on the box is made.
+
+Trusted here: the bit positions of the device table entry's third word and
+of the table entry, read in two independent sources and exercised by
+Vaahana's unit, not checked against AMD's specification or hardware; that a
+unit caches table entries only until `INVALIDATE_INTERRUPT_TABLE` (Vaahana's
+does, on purpose). QEMU's `edu` has no storm register: the QEMU fallback of
+the boot test was not run again with this step and fails there.
+
 
 **H5-7 as built** (model, `columen-core`, lockstep; the hardware layer's part
 is not written yet). Three things differ from the note above, and each is for

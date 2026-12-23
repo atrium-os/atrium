@@ -4055,6 +4055,12 @@ Review of 2de36fe (no High). Asked for and built:
       check of the flag where the wait polls, and the plant (the
       flag set in the wait loop: the machine must stop with that
       said, not at `arrive`).
+      **Built with the hardware layer's step** (hal spec §5e, "H5-16
+      as built in the hardware layer"): the invariant is in the spec,
+      the image checks the flag each time a waiting call takes the
+      lock again, and with the flag set in the wait loop six boots of
+      the smoke run stop with "interrupts were on where a call waits
+      for other cores", none at `arrive`. For the review to close.
     - **C-H5-35 (Low, a check): closed by the count.** A handler's
       copy can be the last capability to its Device only when no
       other handler is bound to it, since each bound handler holds a

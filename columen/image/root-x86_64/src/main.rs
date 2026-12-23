@@ -531,6 +531,18 @@ mod test {
         value
     }
 
+    /// Four bytes of a device's register that is four bytes wide,
+    /// written as the one access it has to be.
+    fn write32(at: u64, value: u32) {
+        // SAFETY: the address is in a page of a device's registers
+        // this program has just had the kernel map to write, and no
+        // memory of the program's is there.
+        unsafe {
+            asm!("mov dword ptr [{at}], eax", at = in(reg) at, in("eax") value,
+                options(nostack, preserves_flags));
+        }
+    }
+
     /// Two bytes of a device's configuration space, written likewise.
     fn write16(at: u64, value: u16) {
         // SAFETY: the address is in a page of configuration space
@@ -559,8 +571,10 @@ mod test {
     /// In the command register: interrupt when the transfer is done.
     const EDU_INTERRUPTS: u64 = 1 << 2;
     /// The vector the device is told to interrupt with. Nothing in
-    /// the kernel serves it: one that arrives stops the machine.
-    const EDU_VECTOR: u16 = 0x51;
+    /// the kernel serves it, and it is above the vectors of
+    /// handlers: one that arrives stops the machine. As an entry of
+    /// the group's interrupt table it is beyond the table's end.
+    const EDU_VECTOR: u16 = 0xb1;
     /// What the device is told to send, each to the first
     /// processor: where it writes (the low half of the address) and
     /// what. A vector; then the same as each other kind a message
@@ -575,16 +589,25 @@ mod test {
         (0, EDU_VECTOR | 4 << 8),
         (0, EDU_VECTOR | 5 << 8),
         (0, EDU_VECTOR | 7 << 8),
-        (0x10, 0x55),
+        (0x10, 0xb5),
     ];
     /// Where every message interrupt is written, as a device's
     /// transfer names it; and what a device that writes there
     /// itself, with a copy, sends: two messages, the halves of this.
     const MESSAGES_AT: u64 = 0xfee0_0000;
-    const FORGED: u64 = 0x0000_0054_0000_0053;
+    const FORGED: u64 = 0x0000_00b4_0000_00b3;
     /// How often a register is read after the device interrupted,
     /// for the interrupt to arrive if anything lets it.
     const INTERRUPT_LOOKS: u32 = 1 << 12;
+    /// Vaahana's `edu` sends its message interrupt as often as this
+    /// register is written with, as fast as the machine takes them
+    /// (all ones: until nought is written), and reads as how many
+    /// are left to send. Four bytes wide.
+    const EDU_STORM: u64 = 0xa0;
+    /// How many interrupts the storm that is left to run out has.
+    const STORM: u32 = 20_000;
+    /// How many calls are made while the kernel measures.
+    const ASKS: u32 = 512;
 
     /// What the transfer test has to work with.
     struct Driver {
@@ -593,6 +616,10 @@ mod test {
         space: u32,
         block: u32,
         control: u32,
+        /// The control of interrupts, where the kernel made one.
+        irq: Option<u32>,
+        /// How many processors run.
+        cores: u64,
         /// The next slot with nothing in it, and the end of them.
         next: u32,
         end: u32,
@@ -650,27 +677,34 @@ mod test {
         }
 
         fn transfer_with(&self, registers: u64, from: u64, to: u64, how: u64) -> bool {
+            self.start(registers, from, to, how);
+            self.done(registers)
+        }
+
+        /// A transfer of eight bytes begun, and no more.
+        fn start(&self, registers: u64, from: u64, to: u64, how: u64) {
             write(registers.wrapping_add(EDU_FROM), from);
             write(registers.wrapping_add(EDU_TO), to);
             write(registers.wrapping_add(EDU_COUNT), 8);
             write(registers.wrapping_add(EDU_COMMAND), 1 | how);
+        }
+
+        /// Whether the device said its transfer was done.
+        fn done(&self, registers: u64) -> bool {
             (0..EDU_LOOKS).any(|_| read(registers.wrapping_add(EDU_COMMAND)) & 1 == 0)
         }
 
-        /// Have the device interrupt: its message interrupt is set
-        /// to `data` at the low half `low_half` of the address and switched on, and
-        /// it copies eight bytes out of memory with an interrupt at
-        /// the end. Back when the interrupt has had its time to
-        /// arrive, with the message interrupt off again.
+        /// The device's message interrupt set to `data` at the low
+        /// half `low_half` of the address, and switched on: where
+        /// its control is, and what that was.
         ///
         /// The device must be allowed to start transfers: a message
         /// interrupt is a write of the device's.
-        fn interrupt(
+        fn message_on(
             &self,
             config_at: u64,
-            registers: u64,
             (low_half, data): (u16, u16),
-        ) -> Result<(), (u64, u64)> {
+        ) -> Result<(u64, [u8; 2]), (u64, u64)> {
             // The list of what the device can do, for the entry
             // that is the message interrupt (5).
             if read32(config_at.wrapping_add(4)) >> 16 & 0x10 == 0 {
@@ -707,16 +741,192 @@ mod test {
             if read32(entry) >> 16 & 1 == 0 {
                 return Err((42, u64::from(read32(entry))));
             }
+            Ok((entry, [low & !1, high]))
+        }
+
+        /// Have the device interrupt: its message interrupt is set
+        /// and switched on, and it copies eight bytes out of memory
+        /// with an interrupt at the end. Back when the interrupt has
+        /// had its time to arrive, with the message interrupt off
+        /// again.
+        fn interrupt(
+            &self,
+            config_at: u64,
+            registers: u64,
+            message: (u16, u16),
+        ) -> Result<(), (u64, u64)> {
+            let (entry, off) = self.message_on(config_at, message)?;
             let done = self.transfer_with(registers, REACHED_AT, EDU_BUFFER, EDU_INTERRUPTS);
             for _ in 0..INTERRUPT_LOOKS {
                 let _ = read(registers.wrapping_add(EDU_COMMAND));
             }
-            write16(entry.wrapping_add(2), u16::from_le_bytes([low & !1, high]));
+            write16(entry.wrapping_add(2), u16::from_le_bytes(off));
             if done {
                 Ok(())
             } else {
                 Err((43, 0))
             }
+        }
+
+        /// A device's interrupt reaches the driver that holds its
+        /// handler (hardware layer design H5-16). The program takes
+        /// a handler for the first entry of the group's interrupt
+        /// table, on the core it runs on, and gives it a
+        /// notification; the device is told to send that entry, and
+        /// the notification has its bit: once when the interrupt
+        /// came while the program ran, once when it came while the
+        /// program waited for it with its core halted. With a
+        /// second processor, a second entry goes to that one, which
+        /// runs nothing.
+        ///
+        /// `Ok(false)` where the kernel delivers no device's
+        /// interrupt.
+        fn handled(
+            &mut self,
+            config_at: u64,
+            registers: u64,
+            device: u32,
+        ) -> Result<bool, (u64, u64)> {
+            let at = |slot: u32| SlotAddr::root(slot).raw();
+            let Some(irq) = self.irq else {
+                return Ok(false);
+            };
+            let bell = self.make(52, self.block, ObjectType::Notification, 0)?;
+            let handler = self.slot()?;
+            let issue = [at(self.block), at(device), 0, 1, 0, at(handler)];
+            match self
+                .kernel
+                .call(irq, Method::IrqControlIssueHandler, &issue)
+            {
+                0 => {}
+                status if status == u64::from(Error::NoVector.raw()) => {
+                    self.did(53, self.root, Method::CNodeDelete, &[u64::from(bell)])?;
+                    return Ok(false);
+                }
+                status => return Err((53, status)),
+            }
+            self.did(54, handler, Method::IrqHandlerSetNotification, &[at(bell)])?;
+            let (entry, off) = self.message_on(config_at, (0, 0))?;
+            let waited = |d: &Driver, step: u64| match d.kernel.wait(bell) {
+                (0, 1) => d.did(step + 1, handler, Method::IrqHandlerAck, &[]),
+                (status, bits) => Err((step, status << 8 | bits)),
+            };
+            // While the program runs: the transfer is done and the
+            // interrupt has had its time before the program asks.
+            if !self.transfer_with(registers, REACHED_AT, EDU_BUFFER, EDU_INTERRUPTS) {
+                return Err((55, 0));
+            }
+            for _ in 0..INTERRUPT_LOOKS {
+                let _ = read(registers.wrapping_add(EDU_COMMAND));
+            }
+            waited(self, 56)?;
+            // While the program waits: the device takes its tenth of
+            // a second, the core has nothing else to run and halts.
+            self.start(registers, REACHED_AT, EDU_BUFFER, EDU_INTERRUPTS);
+            waited(self, 58)?;
+            if !self.done(registers) {
+                return Err((60, 0));
+            }
+            write16(entry.wrapping_add(2), u16::from_le_bytes(off));
+            // To a core that runs nothing, for a thread of another.
+            if self.cores > 1 {
+                let second = self.slot()?;
+                let issue = [at(self.block), at(device), 1, 1, 1, at(second)];
+                self.did(61, irq, Method::IrqControlIssueHandler, &issue)?;
+                self.did(62, second, Method::IrqHandlerSetNotification, &[at(bell)])?;
+                let (entry, off) = self.message_on(config_at, (0, 1))?;
+                self.start(registers, REACHED_AT, EDU_BUFFER, EDU_INTERRUPTS);
+                match self.kernel.wait(bell) {
+                    (0, 1) => {}
+                    (status, bits) => return Err((63, status << 8 | bits)),
+                }
+                self.did(64, second, Method::IrqHandlerAck, &[])?;
+                if !self.done(registers) {
+                    return Err((65, 0));
+                }
+                write16(entry.wrapping_add(2), u16::from_le_bytes(off));
+                self.did(66, self.root, Method::CNodeDelete, &[u64::from(second)])?;
+            }
+            self.did(67, self.root, Method::CNodeDelete, &[u64::from(handler)])?;
+            self.storm(config_at, registers, (irq, device, bell))?;
+            self.did(68, self.root, Method::CNodeDelete, &[u64::from(bell)])?;
+            Ok(true)
+        }
+
+        /// A device that interrupts without end costs the kernel a
+        /// few arrivals and no more (H5-16, review finding C-H5-31).
+        /// A handler has two entries, on a core that runs nothing
+        /// where there is one. The device sends the first as often
+        /// and as fast as it can, and nobody answers: the kernel
+        /// switches the entries off, the storm runs out at the
+        /// IOMMU, and the bit is there. Then the device sends the
+        /// second without end while the program answers again and
+        /// again, each answer letting a few more in, and the kernel
+        /// of a test image says how long its lock was held for one
+        /// and how long this program's calls waited for the lock:
+        /// first of as many calls with the device quiet.
+        ///
+        /// How many of the device's interrupts the IOMMU let through
+        /// is not seen from in here: the smoke test counts them in
+        /// the emulator's trace.
+        fn storm(
+            &mut self,
+            config_at: u64,
+            registers: u64,
+            (irq, device, bell): (u32, u32, u32),
+        ) -> Result<(), (u64, u64)> {
+            let at = |slot: u32| SlotAddr::root(slot).raw();
+            let storm = registers.wrapping_add(EDU_STORM);
+            let handler = self.slot()?;
+            let core = u64::from(self.cores > 1);
+            let issue = [at(self.block), at(device), 2, 2, core, at(handler)];
+            self.did(69, irq, Method::IrqControlIssueHandler, &issue)?;
+            self.did(70, handler, Method::IrqHandlerSetNotification, &[at(bell)])?;
+            let (entry, off) = self.message_on(config_at, (0, 2))?;
+            write32(storm, STORM);
+            if !(0..EDU_LOOKS).any(|_| read32(storm) == 0) {
+                return Err((71, u64::from(read32(storm))));
+            }
+            match self.kernel.wait(bell) {
+                (0, 1) => {}
+                (status, bits) => return Err((72, status << 8 | bits)),
+            }
+            write16(entry.wrapping_add(2), u16::from_le_bytes(off));
+            self.did(73, handler, Method::IrqHandlerAck, &[])?;
+
+            let (entry, off) = self.message_on(config_at, (0, 3))?;
+            let measure = |d: &Driver| {
+                let _ = d.kernel.trap(columen_abi::test_image::MEASURE, 0, 0);
+            };
+            let asks = |d: &Driver, step: u64| {
+                (0..ASKS).try_for_each(|_| d.did(step, handler, Method::IrqHandlerAck, &[]))
+            };
+            measure(self);
+            asks(self, 74)?;
+            Line::new()
+                .text("device-interrupt measured-quiet")
+                .say(self.kernel);
+            measure(self);
+            write32(storm, u32::MAX);
+            asks(self, 75)?;
+            write32(storm, 0);
+            Line::new()
+                .text("device-interrupt measured-storm")
+                .say(self.kernel);
+            measure(self);
+            // One more that the program waits for, so that the bit
+            // is there whatever the storm left.
+            self.did(76, handler, Method::IrqHandlerAck, &[])?;
+            if !self.transfer_with(registers, REACHED_AT, EDU_BUFFER, EDU_INTERRUPTS) {
+                return Err((77, 0));
+            }
+            match self.kernel.wait(bell) {
+                (0, 1) => {}
+                (status, bits) => return Err((78, status << 8 | bits)),
+            }
+            write16(entry.wrapping_add(2), u16::from_le_bytes(off));
+            self.did(79, self.root, Method::CNodeDelete, &[u64::from(handler)])?;
+            Ok(())
         }
 
         /// A device does what its driver's domain lets it and
@@ -988,6 +1198,16 @@ mod test {
             Line::new()
                 .text("device-interrupt none-arrived ok")
                 .say(self.kernel);
+            // And the interrupts a handler was taken for do arrive.
+            match self.handled(config_at, registers, device) {
+                Ok(true) => Line::new()
+                    .text("device-interrupt handled ok")
+                    .say(self.kernel),
+                Ok(false) => Line::new()
+                    .text("device-interrupt none-delivered")
+                    .say(self.kernel),
+                Err(failed) => return Err(failed),
+            }
             // The group away from the domain: nothing arrives.
             self.did(29, domain, Method::DmaDomainDetach, &[at(device)])?;
             let kept = back(self, 30, 0x3333)?;
@@ -1544,6 +1764,8 @@ mod test {
             space,
             block,
             control,
+            irq: slot(What::IrqControl).map(|(slot, _)| slot),
+            cores: listed,
             next: free.wrapping_add(3),
             end: info.header().free_end,
             pages: fresh.wrapping_add(0x1000),

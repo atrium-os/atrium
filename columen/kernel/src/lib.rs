@@ -17,6 +17,7 @@ use columen_core::{
     BOOT_UNTYPED_INDEX, HEADER_BYTES, MAX_UNTYPED_BITS, RECORD_FULL, SLOT_BYTES,
 };
 use columen_hal::acpi::{self, ConfigSpaces, Iommus, Processors, Root};
+use columen_hal::amdvi;
 use columen_hal::apic;
 use columen_hal::devices;
 use columen_hal::extended::{self, Extended};
@@ -29,6 +30,7 @@ use columen_hal::paging;
 use columen_hal::ram::{Firmware, Ram, Windowed, Words};
 use columen_hal::syscall;
 use columen_hal::time;
+use columen_hal::x86_64::HANDLER_VECTORS;
 use core::cell::RefCell;
 use core::fmt::Write;
 
@@ -1059,7 +1061,8 @@ pub fn boot<P: Platform>(
             let bytes = units
                 .saturating_mul(iommu::UNIT_MEMORY)
                 .saturating_add(iommu::FUNCTION_MEMORY)
-                .saturating_add(iommu::WATCH_MEMORY);
+                .saturating_add(iommu::WATCH_MEMORY)
+                .saturating_add(iommu::INTERRUPT_MEMORY);
             let Some(memory) = free.take(bytes, PAGE) else {
                 say!("columen: STOP not enough free memory for the IOMMUs' tables");
                 return Err(Stopped::NoMemory);
@@ -1188,11 +1191,27 @@ pub fn boot<P: Platform>(
             .and_then(Phys::new)
             .ok_or(Stopped::NoMemory)
     };
+    // Vectors for devices' interrupts, where an IOMMU looks them up
+    // and its narrow entry can name every processor: on a machine
+    // with a processor numbered 255 or above at the interrupt
+    // controllers, and on one whose devices are not held back, no
+    // handler can be made.
+    let narrow = processors
+        .ids()
+        .iter()
+        .all(|id| amdvi::interrupt_entry(*id, 0).is_some());
+    let vectors = match started {
+        Some(_) if narrow => HANDLER_VECTORS,
+        _ => 0,
+    };
+    if started.is_some() && !narrow {
+        say!("columen: a processor's number is beyond what an interrupt table entry holds: no device's interrupt is delivered");
+    }
     let core_memory = |base| CoreMemory {
         base,
         cores: core_count,
         record_full: RECORD_FULL,
-        vectors: 0,
+        vectors,
     };
     let root_bytes = bytes_of(ROOT_SLOT_BITS).saturating_mul(SLOT_BYTES);
     let header_room = u64::try_from(MOST_BLOCKS)
@@ -1585,7 +1604,7 @@ pub fn boot<P: Platform>(
         handed >> 20,
         lost >> 10
     );
-    say!("columen: NOT YET: a device given to a driver (H5), interrupts from devices, a timer");
+    say!("columen: NOT YET: a timer, wide interrupt table entries");
     say!("columen: boot ok");
     Ok(Booted {
         kernel,

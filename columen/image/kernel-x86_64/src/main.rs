@@ -200,6 +200,10 @@ struct Shared {
     /// How often each core found records to answer when it looked,
     /// for a test image to say.
     answered: [u32; 64],
+    /// What a test image measures of the lock, since its program
+    /// last asked.
+    #[cfg(feature = "test")]
+    measured: test::Measured,
 }
 
 /// One core's own: its hardware, its number, and where the shared
@@ -237,6 +241,11 @@ struct Local {
     /// call is.
     #[cfg(feature = "test")]
     looks: bool,
+    /// Whether the test image's program asked, by the call being
+    /// made, for what was measured: said when the lock is given
+    /// back.
+    #[cfg(feature = "test")]
+    measures: bool,
     /// The line the test image's program said by the call being
     /// made: written when the lock is given back, so that no core
     /// waits for the serial line.
@@ -703,7 +712,8 @@ extern "sysv64" fn arrived(handed: u64) -> ! {
             }
         }
     };
-    let (units, functions, watches) = columen_kernel::iommu::driven(facts.started.as_ref());
+    let (units, functions, watches, interrupts) =
+        columen_kernel::iommu::driven(facts.started.as_ref());
     let setup = Setup {
         core: wake.number,
         cores: wake.ids.get(..wake.count).unwrap_or(&[]),
@@ -715,6 +725,7 @@ extern "sysv64" fn arrived(handed: u64) -> ! {
         units,
         functions,
         watches,
+        interrupts,
     };
     let memory = machine.core.memory();
     let local = Hw::new(machine.core, &setup).and_then(|hw| {
@@ -740,6 +751,8 @@ extern "sysv64" fn arrived(handed: u64) -> ! {
                     asked: None,
                     #[cfg(feature = "test")]
                     looks: false,
+                    #[cfg(feature = "test")]
+                    measures: false,
                     #[cfg(feature = "test")]
                     said: None,
                 },
@@ -855,17 +868,28 @@ fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
     }
     loop {
         let mut again = false;
+        let mut stray = false;
         let why = match local.lock() {
             Ok(mut shared) => {
                 // A smoke image has the started cores answer nothing,
                 // to show that a call then gives up and stops.
+                // What the core took of devices' interrupts where it
+                // waited: the interrupt controller has each in
+                // service until it is told, so it is the list. The
+                // kernel is told of each, highest first, and then the
+                // controller, which may let the next one in only
+                // when the core waits again.
+                let (arrived, strayed) = devices(local, &mut shared);
+                stray = strayed;
                 let served = if cfg!(feature = "smoke-deaf") && local.number != local.facts.core {
-                    Ok((false, false))
+                    arrived.map(|()| (false, false))
                 } else {
-                    shared
-                        .booted
-                        .kernel
-                        .serve_saying(local.number, &mut local.hw)
+                    arrived.and_then(|()| {
+                        shared
+                            .booted
+                            .kernel
+                            .serve_saying(local.number, &mut local.hw)
+                    })
                 };
                 if matches!(served, Ok((true, _))) {
                     let place = usize::try_from(local.number)
@@ -931,6 +955,7 @@ fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
             Err(why) => Some(lost(serial, why, local.number)),
         };
         let why = match why {
+            _ if stray => Some("an interrupt the kernel did not ask for, where a core waits"),
             None if local.may_leave() => None,
             None => Some(HELD),
             why => why,
@@ -948,6 +973,45 @@ fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
             local.hw.cpu_mut().idle();
         }
     }
+}
+
+/// What the core took of devices' interrupts where it waited: the
+/// kernel is told of each, and then the interrupt controller. Whether
+/// the kernel found its memory as it must be, and whether an
+/// interrupt was there that a kernel which delivers none had not
+/// asked for.
+///
+/// Not part of the function that waits: that one's frame is a
+/// started core's first.
+#[inline(never)]
+fn devices(local: &mut Local, shared: &mut Shared) -> (Result<(), columen_core::Fault>, bool) {
+    #[cfg(feature = "test")]
+    let mut since = local.hw.cpu().time();
+    for _ in 0..columen_hal::x86_64::HANDLER_VECTORS {
+        let Some(vector) = local.hw.in_service() else {
+            break;
+        };
+        // On a machine where no device's interrupt is delivered, one
+        // that arrives was asked for by nothing.
+        if vector >= shared.booted.kernel.handler_vectors() {
+            return (Ok(()), true);
+        }
+        let arrived = shared
+            .booted
+            .kernel
+            .arrive(local.number, vector, &mut local.hw);
+        local.hw.handled();
+        #[cfg(feature = "test")]
+        {
+            let now = local.hw.cpu().time();
+            shared.measured.held.add(now.wrapping_sub(since));
+            since = now;
+        }
+        if let Err(fault) = arrived {
+            return (Err(fault), false);
+        }
+    }
+    (Ok(()), false)
 }
 
 /// What a core does when the lock does not take back what it gave.
@@ -1079,7 +1143,8 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
         *to = from.apic;
     }
     let facts = booted.facts;
-    let (units, functions, watches) = columen_kernel::iommu::driven(facts.started.as_ref());
+    let (units, functions, watches, interrupts) =
+        columen_kernel::iommu::driven(facts.started.as_ref());
     let setup = Setup {
         core: facts.core,
         cores: ids.get(..count).unwrap_or(&[]),
@@ -1095,6 +1160,7 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
         units,
         functions,
         watches,
+        interrupts,
     };
     // The smoke image that shows a device's interrupt arriving where
     // nothing holds it back: the third word of every entry, which
@@ -1154,6 +1220,8 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
                 booted,
                 cell: None,
                 answered: [0; 64],
+                #[cfg(feature = "test")]
+                measured: test::Measured::NONE,
             }),
         )
     };
@@ -1188,6 +1256,8 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
                 asked: None,
                 #[cfg(feature = "test")]
                 looks: false,
+                #[cfg(feature = "test")]
+                measures: false,
                 #[cfg(feature = "test")]
                 said: None,
             },
@@ -1440,6 +1510,8 @@ fn user(
         return Err("the base the call entry exchanges is not the kernel's");
     }
     // Everything from here to the way out is done with the lock.
+    #[cfg(feature = "test")]
+    let came = local.hw.cpu().time();
     let mut shared = local
         .lock()
         .map_err(|why| lost(serial, why, local.number))?;
@@ -1447,6 +1519,15 @@ fn user(
         return Err("entry from user mode before there is any");
     };
     let mut since = local.hw.cpu().time();
+    // A test image measures the wait for the lock, and the time the
+    // lock is held for a device's interrupt.
+    #[cfg(feature = "test")]
+    shared.measured.waited.add(since.wrapping_sub(came));
+    #[cfg(feature = "test")]
+    let of_device = matches!(
+        entry,
+        Entry::Interrupt(vector) if columen_hal::x86_64::handler_vector(u64::from(vector)).is_some()
+    );
     let taken = registers::taken(frame, fs, gs);
     let asked_for = |which: columen_abi::x86_64::Register| {
         taken
@@ -1469,14 +1550,14 @@ fn user(
     #[cfg(feature = "test")]
     let went = {
         let (expected, asked, said) = (&mut local.expected, &mut local.asked, &mut local.said);
-        let looks = &mut local.looks;
+        let (looks, measures) = (&mut local.looks, &mut local.measures);
         call::entered(
             &mut shared.booted.kernel,
             &mut local.hw,
             local.number,
             cores,
             entry,
-            |k, r| test::call(k, r, said, expected, asked, looks, cell.code),
+            |k, r| test::call(k, r, said, expected, asked, (looks, measures), cell.code),
         )
     };
     #[cfg(not(feature = "test"))]
@@ -1516,6 +1597,12 @@ fn user(
             .lock()
             .map_err(|why| lost(serial, why, local.number))?;
         since = local.hw.cpu().time();
+        // A core that has a call under way takes no interrupt: the
+        // kernel is told of a device's only by a core with nothing
+        // of its own to finish (review finding C-H5-34).
+        if local.hw.cpu().interrupts_on() {
+            return Err("interrupts were on where a call waits for other cores");
+        }
         went = call::waited(
             &mut shared.booted.kernel,
             &mut local.hw,
@@ -1605,7 +1692,21 @@ fn user(
         Ok(new) => *frame = new,
         Err(why) => return Err(why),
     }
+    #[cfg(feature = "test")]
+    let mut measured = None;
+    #[cfg(feature = "test")]
+    {
+        if of_device {
+            let held = local.hw.cpu().time().wrapping_sub(since);
+            shared.measured.held.add(held);
+        }
+        if core::mem::take(&mut local.measures) {
+            measured = Some(shared.measured.take());
+        }
+    }
     drop(shared);
+    #[cfg(feature = "test")]
+    test::tell(&mut measured, serial);
     let held = local.hw.cpu().time().wrapping_sub(since);
     if held > local.held {
         local.held = held;
@@ -1863,7 +1964,9 @@ fn from_program(
 #[cfg(feature = "test")]
 mod test {
     use super::Hw;
-    use columen_abi::test_image::{EVENTS, EXPECT, NO_SUCH_TRAP, OUTSIDE, SAY, SAY_BYTES, START};
+    use columen_abi::test_image::{
+        EVENTS, EXPECT, MEASURE, NO_SUCH_TRAP, OUTSIDE, SAY, SAY_BYTES, START,
+    };
     use columen_abi::x86_64::{Register, CAPABILITY, FAULT, SAY as SAID_IN, TRAP, WORDS};
     use columen_arch_x86_64::Io;
     use columen_core::{Kernel, Mem, SlotName};
@@ -1887,6 +1990,115 @@ mod test {
         pub thread: SlotName,
         pub begins: u64,
         pub stack: u64,
+    }
+
+    /// Lengths of time, in counts of the time counter: how many, the
+    /// longest, and how many there were of each size (the number of
+    /// binary digits a length has).
+    #[derive(Clone, Copy)]
+    pub struct Lengths {
+        count: u64,
+        longest: u64,
+        sizes: [u32; 48],
+    }
+
+    impl Lengths {
+        const NONE: Self = Self {
+            count: 0,
+            longest: 0,
+            sizes: [0; 48],
+        };
+
+        pub fn add(&mut self, counts: u64) {
+            self.count = self.count.saturating_add(1);
+            self.longest = self.longest.max(counts);
+            let digits = 64u32.saturating_sub(counts.leading_zeros());
+            let size = usize::try_from(digits).unwrap_or(usize::MAX);
+            let last = self.sizes.len().saturating_sub(1);
+            if let Some(n) = self.sizes.get_mut(size.min(last)) {
+                *n = n.saturating_add(1);
+            }
+        }
+
+        /// The least power of two that half of the lengths are
+        /// under; nought where there are none.
+        fn half_under(&self) -> u64 {
+            let mut seen = 0u64;
+            for (digits, n) in (0u32..).zip(self.sizes) {
+                seen = seen.saturating_add(u64::from(n));
+                if self.count != 0 && seen.saturating_mul(2) >= self.count {
+                    return 1u64.checked_shl(digits).unwrap_or(u64::MAX);
+                }
+            }
+            0
+        }
+
+        fn summed(&self) -> Summed {
+            Summed {
+                count: self.count,
+                longest: self.longest,
+                half_under: self.half_under(),
+            }
+        }
+    }
+
+    /// What is said of some lengths of time.
+    #[derive(Clone, Copy)]
+    pub struct Summed {
+        count: u64,
+        longest: u64,
+        half_under: u64,
+    }
+
+    /// What a test image measures of the kernel's lock
+    /// (`columen_abi::test_image::MEASURE`): how long it was held
+    /// for one interrupt of a device, and how long one entry from a
+    /// program waited for it.
+    #[derive(Clone, Copy)]
+    pub struct Measured {
+        pub held: Lengths,
+        pub waited: Lengths,
+    }
+
+    impl Measured {
+        pub const NONE: Self = Self {
+            held: Lengths::NONE,
+            waited: Lengths::NONE,
+        };
+
+        /// What is said of it, and nothing measured any more.
+        pub fn take(&mut self) -> [Summed; 2] {
+            let summed = [self.held.summed(), self.waited.summed()];
+            *self = Self::NONE;
+            summed
+        }
+    }
+
+    /// Say what was measured, if the program asked. Never with the
+    /// kernel's lock, as [`say`].
+    pub fn tell(measured: &mut Option<[Summed; 2]>, serial: &mut Serial<Io>) {
+        let Some([held, waited]) = measured.take() else {
+            return;
+        };
+        let texts = [
+            (
+                "columen: TEST measured: ",
+                " interrupts of devices, the lock held for one at most ",
+            ),
+            (
+                "columen: TEST measured: ",
+                " entries from programs, one waited for the lock at most ",
+            ),
+        ];
+        for ((before, what), of) in texts.into_iter().zip([held, waited]) {
+            serial.text(before);
+            serial.decimal(of.count);
+            serial.text(what);
+            serial.decimal(of.longest);
+            serial.text(" counts, half of them under ");
+            serial.decimal(of.half_under);
+            serial.text("\n");
+        }
     }
 
     /// A line the program said, until it is written.
@@ -1927,10 +2139,16 @@ mod test {
         said: &mut Option<Said>,
         expected: &mut Option<u64>,
         asked: &mut Option<Asked>,
-        looks: &mut bool,
+        (looks, measures): (&mut bool, &mut bool),
         code: (u64, u64),
     ) -> bool {
         match register(r, TRAP) {
+            MEASURE => {
+                // Taken when the call is, with the lock; said when
+                // the lock is given back.
+                *measures = true;
+                true
+            }
             EVENTS => {
                 // Done when the call is, by the core that made it:
                 // the answer goes into the registers it leaves with.
