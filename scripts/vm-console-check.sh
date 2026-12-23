@@ -10,7 +10,8 @@
 # Apps (all signed by the gate's publisher key):
 #   org.test.stay      home_probe as stay_probe: a third-party app that keeps
 #                      running and leaves /var/console-mark in its overlay
-#   org.test.sys       the same, asking for status-item: part of the system
+#   org.test.sys       the same, asking for net-fetch: part of the system
+#                      (status-item keeps its console, schema.rs PERSON_GRANTABLE)
 #   org.test.launcher  console_probe with app-launch: asks for consoles on
 #                      clicks in its window (and once with no press)
 #   org.atrium.terminal  atrium-term-socket with `consoles`, tracing screens
@@ -83,8 +84,8 @@ mk() { # id name binary-in-B entry-name extra-capabilities
   opifex install \$O >/dev/null
 }
 mk $STAY Stay home_probe stay_probe ''
-mk $SYS Sys home_probe stay_probe 'status-item = true'
-mk $LAUNCHER Launcher console_probe console_probe 'graphics = "fresco"\napp-launch = true' '$STAY\n$SYS\n$STAY\n' targets
+mk $SYS Sys home_probe stay_probe 'net-fetch = true'
+mk $LAUNCHER Launcher console_probe console_probe 'graphics = "fresco"\napp-launch = true' '$STAY\n$SYS\n$STAY\n$STAY\n' targets
 mk $TERM_ID Terminal atrium-term-socket atrium-term-socket 'graphics = "fresco"\nconsoles = true' 'on\n' .trace
 # A guest without Tessera: app data is plain, which portcullisd allows only
 # when the policy says so (mail.md §6.4a A1).
@@ -187,7 +188,10 @@ typ "backup restore x
 waitscreen "Files" 20 && ok "backup restore only points to Settings and Files" || bad "backup restore: $(screen)"
 typ "cp /var/console-mark /atrium/console/x
 "
-waitscreen "Read-only" 20 && ok "the toolbox is read-only" || bad "toolbox write: $(screen)"
+# As the app's uid the folder's mode may refuse first (EACCES) or the mount
+# (EROFS): either refuses, and the mount itself is asked below.
+waitscreen "Read-only\|Permission denied" 20 && ok "the toolbox refuses a write" || bad "toolbox write: $(screen)"
+check "the toolbox is mounted read-only in the app's jail" "1" "$(V "mount -p | awk '\$2 == \"/var/lib/atrium/jails/$STAY/atrium/console\" && \$4 ~ /(^|,)ro(,|\$)/' | wc -l" | tr -d ' ')"
 shot console-2
 
 # The jail id, from the first shell stoad took (jls -j can miss a name).
@@ -223,7 +227,7 @@ echo "=== a system app"
 press 60 60
 i=0; while [ $i -lt 30 ] && ! V "grep -q 'console-probe: $SYS ->' $B/launcher.log"; do sleep 2; i=$((i+2)); done
 L=$(V "grep 'console-probe: $SYS ->' $B/launcher.log | tail -1")
-case "$L" in *"part of the system (status-item)"*) ok "refused: $(echo "$L" | sed 's/.*-> err //')" ;; *) bad "system app: $L" ;; esac
+case "$L" in *"part of the system (net-fetch)"*) ok "refused: $(echo "$L" | sed 's/.*-> err //')" ;; *) bad "system app: $L" ;; esac
 
 echo "=== the terminal goes: detached, not ended"
 V "pkill -f atrium-term-socket"
@@ -262,10 +266,15 @@ echo "=== a planted symlink is never mounted over (CB-H1)"
 # folder, then ask for a console again. portcullisd must mount nothing.
 AU=$(V "id -nu $SU")
 V "rm -rf /tmp/canary; mkdir -p /tmp/canary"
-PL=$(V "jexec -u $AU $JID /atrium/console/sh -c 'mv /atrium /atrium-moved && echo moved; mkdir -p /atrium/sockets && ln -s /tmp/canary /atrium/console && ln -s /tmp/canary /atrium/sockets/horreum && echo planted'" 2>&1 | tr '\n' ' ')
+# The toolbox's own programs, by a PATH that still finds them once /atrium
+# has moved (a jail has no env(1), and jexec passes no PATH).
+PL=$(V "jexec -u $AU $JID /atrium/console/sh -c 'PATH=/atrium/console:/atrium-moved/console; export PATH; mv /atrium /atrium-moved && echo moved || echo not-moved; mkdir -p /atrium/sockets && ln -s /tmp/canary /atrium/console && ln -s /tmp/canary /atrium/sockets/horreum && echo planted || echo not-planted'" 2>&1 | tr '\n' ' ')
 echo "  as $AU in the app's tree: $PL"
+case "$PL" in *"not found"*) bad "the plant's programs weren't found: $PL" ;; *) ok "the plant ran (moved or not, as said)" ;; esac
 press 60 60
-sleep 8
+i=0; while [ $i -lt 30 ] && [ "$(V "grep -c 'console-probe: $STAY ->' $B/launcher.log" | tr -d ' ')" -lt 3 ]; do sleep 2; i=$((i+2)); done
+check "the console was asked for again" "3" "$(V "grep -c 'console-probe: $STAY ->' $B/launcher.log" | tr -d ' ')"
+echo "  its answer: $(V "grep 'console-probe: $STAY ->' $B/launcher.log | tail -1" | sed 's/.*-> //')"
 check "nothing is mounted on the planted target" "0" "$(V "mount -p | awk '\$2 == \"/tmp/canary\"' | wc -l" | tr -d ' ')"
 check "and nothing appeared in it" "0" "$(V "ls -A /tmp/canary | wc -l" | tr -d ' ')"
 
