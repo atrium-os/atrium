@@ -597,6 +597,8 @@ numbered! {
         /// longer as the kernel found it at boot: the device is not
         /// put behind a domain.
         PathChanged = 33, "PathChanged";
+        /// The core has no interrupt vector left to give to a handler.
+        NoVector = 34, "NoVector";
     }
 }
 

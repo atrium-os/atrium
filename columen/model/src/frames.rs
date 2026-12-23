@@ -412,6 +412,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 Ok(())
             }
             Some(Kind::Device) => self.detach_device(id),
+            Some(Kind::IrqHandler) => self.detach_handler(id),
             Some(Kind::PageTable) => {
                 let Some((above, _)) = o.installed else {
                     return Ok(());

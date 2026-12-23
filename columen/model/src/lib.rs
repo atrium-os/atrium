@@ -81,6 +81,7 @@ mod devices;
 mod frames;
 mod invariants;
 mod ipc;
+mod irq;
 mod joined;
 mod notify;
 mod ops;
@@ -95,6 +96,7 @@ pub use addr::{Reach, SlotAddr};
 pub use cores::{Broken, Call, Machine, Mode, Outcome, Policy, Refusal, Step, StepError, Table};
 pub use invariants::Violation;
 pub use ipc::{Accept, Give, Kinds, MAX_MESSAGE_CAPS};
+pub use irq::{Fired, Irq, ENTRIES, MOST_SPAN, MOST_UNANSWERED};
 pub use joined::{
     JoinBroken, JoinError, JoinOutcome, JoinRules, JoinStep, Joined, KernelCall, Translation,
 };

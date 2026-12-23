@@ -121,6 +121,13 @@ pub enum Kind {
     /// The right to run on a processor. Made from untyped memory with no
     /// time in it: only the holder of the `SchedControl` gives it any.
     SchedContext,
+    /// The right to make interrupt handlers. A control object, like
+    /// `ExecGrant` (review finding C14-1).
+    IrqControl,
+    /// One interrupt of one group of devices, delivered to a
+    /// notification. Made only by `IrqControl.IssueHandler`, from the
+    /// caller's memory.
+    IrqHandler,
     /// The right to hand out processor time. A control object, like
     /// `ExecGrant`: if memory could be made into time, every cell that
     /// holds memory could take the processor from every other.
@@ -152,9 +159,12 @@ impl Kind {
             Kind::AddressSpace => Some(ADDRESS_SPACE_BITS),
             Kind::DmaDomain => Some(DMA_DOMAIN_BITS),
             Kind::PageTable => Some(PAGE_TABLE_BITS),
-            Kind::ExecGrant | Kind::IommuControl | Kind::SchedControl | Kind::Device => {
-                Some(EXEC_GRANT_BITS)
-            }
+            Kind::ExecGrant
+            | Kind::IommuControl
+            | Kind::SchedControl
+            | Kind::Device
+            | Kind::IrqControl => Some(EXEC_GRANT_BITS),
+            Kind::IrqHandler => Some(NOTIFICATION_BITS),
             Kind::Thread => Some(THREAD_BITS),
             Kind::SchedContext => Some(SCHED_CONTEXT_BITS),
             Kind::Reply => Some(REPLY_BITS),
@@ -167,7 +177,11 @@ impl Kind {
     pub const fn is_control(self) -> bool {
         matches!(
             self,
-            Kind::ExecGrant | Kind::IommuControl | Kind::SchedControl | Kind::Device
+            Kind::ExecGrant
+                | Kind::IommuControl
+                | Kind::SchedControl
+                | Kind::Device
+                | Kind::IrqControl
         )
     }
 
@@ -362,6 +376,8 @@ pub enum Error {
     /// What stands between a device and the other devices is not as
     /// it was at boot.
     PathChanged,
+    /// The core has no interrupt vector left to give.
+    NoVector,
     /// The model found its own state inconsistent. Never returned when the
     /// invariants hold; the proofs exist to show this cannot be reached.
     Internal,
@@ -558,6 +574,17 @@ pub(crate) struct Obj {
     pub(crate) attached: Option<(ObjId, u64)>,
     /// DMA domain: how many devices are attached to it.
     pub(crate) devices: u32,
+    /// IRQHandler: the interrupt it is bound to, for as long as it
+    /// holds its copy of the device's capability.
+    pub(crate) irq: Option<crate::irq::Irq>,
+    /// IRQHandler: an arrival set the notification and the driver has
+    /// not acknowledged since.
+    pub(crate) pending: bool,
+    /// IRQHandler: how many arrivals found `pending` set.
+    pub(crate) arrivals: u8,
+    /// IRQHandler: so many arrivals went unanswered that its entry
+    /// was switched off, until the next acknowledgement.
+    pub(crate) stormed: bool,
 }
 
 impl Obj {
@@ -610,6 +637,10 @@ impl Obj {
         signalled: 0,
         attached: None,
         devices: 0,
+        irq: None,
+        pending: false,
+        arrivals: 0,
+        stormed: false,
     };
 }
 
@@ -704,6 +735,12 @@ pub struct State<const OBJS: usize, const CN: usize> {
     /// fact of the machine and not of the kernel, which reads it at
     /// `attach` and at no other time.
     pub(crate) moved: [u64; 4],
+    /// How many interrupt vectors each core has for handlers.
+    pub(crate) vectors: u8,
+    /// For each core, the vector looked at first when the next is
+    /// given out: they go round, so one given back is the last to be
+    /// given again.
+    pub(crate) vector_turn: [u8; crate::irq::MOST_CORES],
     /// The next turn to give out in a queue of ready threads.
     pub(crate) turn: u64,
     /// Whether the queues of ready threads are kept
@@ -771,6 +808,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             cnode_bits: CNODE_BITS,
             groups: 0,
             moved: [0; 4],
+            vectors: crate::irq::VECTORS,
+            vector_turn: [0; crate::irq::MOST_CORES],
             turn: 0,
             queues: false,
         };

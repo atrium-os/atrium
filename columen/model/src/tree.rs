@@ -183,7 +183,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             return Err(Error::Internal);
         }
         self.end_revoke(node)?;
-        self.bereave(node.cnode)?;
+        self.bereave(node)?;
         // A mapping goes with the capability it was made through, and an
         // executable one also with the ticket or grant that allowed it.
         if let Some(frame) = self.slot(node)?.runs {
@@ -200,10 +200,19 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// The slot just emptied, or turned into a zombie, may be one of a
     /// thread's own. A thread that loses its address space or its root
     /// CNode can finish neither a revoke nor a wait: both end here.
-    fn bereave(&mut self, holder: ObjId) -> Result<(), Error> {
-        if self.obj(holder)?.kind == Some(Kind::Thread) {
-            self.give_up(holder)?;
-            self.cancel_wait(holder, Error::Cancelled)?;
+    ///
+    /// Or one of an interrupt handler's own: without its copy of the
+    /// device's capability it is bound to nothing, for good, and
+    /// without its copy of the notification's it delivers nothing.
+    fn bereave(&mut self, node: SlotRef) -> Result<(), Error> {
+        let holder = node.cnode;
+        match self.obj(holder)?.kind {
+            Some(Kind::Thread) => {
+                self.give_up(holder)?;
+                self.cancel_wait(holder, Error::Cancelled)?;
+            }
+            Some(Kind::IrqHandler) => self.handler_lost(node)?,
+            _ => {}
         }
         Ok(())
     }
@@ -325,7 +334,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 self.detach_thread(cap.obj)?;
             }
             // And if this was a thread's root CNode, the thread has none.
-            self.bereave(node.cnode)?;
+            self.bereave(node)?;
             return Ok(());
         }
         self.vacate(node)?;
@@ -355,7 +364,12 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if !matches!(
             o.kind,
             Some(
-                Kind::Frame | Kind::PageTable | Kind::AddressSpace | Kind::DmaDomain | Kind::Thread
+                Kind::Frame
+                    | Kind::PageTable
+                    | Kind::AddressSpace
+                    | Kind::DmaDomain
+                    | Kind::Thread
+                    | Kind::IrqHandler
             )
         ) {
             return Err(Error::Internal);

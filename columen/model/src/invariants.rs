@@ -92,6 +92,11 @@ pub enum Violation {
     /// devices is not the number attached to it; or something that is
     /// neither has the state of one.
     Attachment(ObjId),
+    /// An interrupt handler is bound without its copy of the device's
+    /// capability or to another group than that device's, shares an
+    /// entry or a vector with another, or counts arrivals it could not
+    /// have had.
+    Interrupt(ObjId),
     /// A mapping is recorded where none can be: not in a frame capability,
     /// writable without the write right, or executable in a DMA domain.
     BadMapping(SlotRef),
@@ -298,7 +303,25 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             if r.index == PARK && !in_park {
                 return Err(Violation::CapOutsideCNode(r));
             }
-            if holder.and_then(|o| o.kind) != Some(Kind::CNode) && !in_thread && !in_park {
+            // An interrupt handler holds two the same way: to its
+            // device and to its notification.
+            let handler_kind = match r.index {
+                0 => cap.kind == Kind::Device,
+                1 => cap.kind == Kind::Notification,
+                _ => false,
+            };
+            let in_handler = holder.and_then(|o| o.kind) == Some(Kind::IrqHandler)
+                && handler_kind
+                && !cap.rights.contains(Rights::REVOKE)
+                && !s.zombie
+                && s.first_child.is_none()
+                && s.mapping.is_none()
+                && !s.revoking;
+            if holder.and_then(|o| o.kind) != Some(Kind::CNode)
+                && !in_thread
+                && !in_handler
+                && !in_park
+            {
                 return Err(Violation::CapOutsideCNode(r));
             }
             let target = self
@@ -463,7 +486,12 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             };
             let holdable = matches!(
                 kind,
-                Kind::Frame | Kind::PageTable | Kind::AddressSpace | Kind::DmaDomain | Kind::Thread
+                Kind::Frame
+                    | Kind::PageTable
+                    | Kind::AddressSpace
+                    | Kind::DmaDomain
+                    | Kind::Thread
+                    | Kind::IrqHandler
             );
             let held = holdable && o.held > 0;
             if o.caps == 0 && !o.dying && !held && !(kind == Kind::Untyped && o.children > 0) {
@@ -742,6 +770,62 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 .filter(|v| v.kind == Some(Kind::Device) && v.attached == Some((id, o.born)))
                 .count();
             if u32::try_from(attached).ok() != Some(o.devices) {
+                return bad;
+            }
+        }
+        Ok(())
+    }
+
+    /// A handler is bound exactly while it holds its copy of the
+    /// capability of the device it is bound to; no two share an entry
+    /// or a vector of a core; and only one with a notification has
+    /// anything pending.
+    fn check_handler(&self, id: ObjId, o: &Obj) -> Check {
+        let bad = Err(Violation::Interrupt(id));
+        if o.kind != Some(Kind::IrqHandler) {
+            if o.irq.is_some() || o.pending || o.stormed || o.arrivals != 0 {
+                return bad;
+            }
+            return Ok(());
+        }
+        let own = |index: usize| {
+            self.slots
+                .get(usize::from(id.0))
+                .and_then(|row| row.get(index))
+                .and_then(|slot| slot.cap)
+        };
+        let device = own(0);
+        match (o.irq, device) {
+            (None, None) => {}
+            (Some(irq), Some(cap)) => {
+                if self.group_of(cap.obj) != Some(irq.group)
+                    || irq.vector >= self.vectors
+                    || !irq.count.is_power_of_two()
+                    || o.caps == 0
+                {
+                    return bad;
+                }
+            }
+            _ => return bad,
+        }
+        if (o.irq.is_none() || own(1).is_none()) && (o.pending || o.stormed || o.arrivals != 0) {
+            return bad;
+        }
+        if (o.stormed || o.arrivals != 0) && !o.pending {
+            return bad;
+        }
+        if o.stormed != (o.arrivals >= crate::irq::MOST_UNANSWERED) {
+            return bad;
+        }
+        if let Some(irq) = o.irq {
+            let clash = self.objs.iter().enumerate().any(|(i, other)| {
+                i != usize::from(id.0)
+                    && other.kind == Some(Kind::IrqHandler)
+                    && other.irq.is_some_and(|x| {
+                        x.meets(&irq) || (x.core == irq.core && x.vector == irq.vector)
+                    })
+            });
+            if clash {
                 return bad;
             }
         }
@@ -1068,6 +1152,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             self.check_table(id, o)?;
             self.check_thread(id, o)?;
             self.check_device(id, o)?;
+            self.check_handler(id, o)?;
             let count = |access: Access, dma: bool| {
                 let n = self
                     .slot_refs()

@@ -57,15 +57,15 @@ pub enum Give {
 
 /// A set of object kinds.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub struct Kinds(u16);
+pub struct Kinds(u32);
 
 impl Kinds {
     /// No kind.
     pub const NONE: Kinds = Kinds(0);
     /// Every kind.
-    pub const ALL: Kinds = Kinds(u16::MAX);
+    pub const ALL: Kinds = Kinds(u32::MAX);
 
-    const fn bit(kind: Kind) -> u16 {
+    const fn bit(kind: Kind) -> u32 {
         match kind {
             Kind::Untyped => 1,
             Kind::CNode => 1 << 1,
@@ -82,6 +82,8 @@ impl Kinds {
             Kind::SchedControl => 1 << 12,
             Kind::Reply => 1 << 13,
             Kind::Device => 1 << 14,
+            Kind::IrqControl => 1 << 15,
+            Kind::IrqHandler => 1 << 16,
         }
     }
 

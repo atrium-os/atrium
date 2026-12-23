@@ -102,6 +102,7 @@
 //! reaches that thread's address space only.
 
 use crate::ipc::{Accept, Give};
+use crate::irq::MOST_CORES;
 use crate::state::{Access, Error, Kind, ObjId, Progress, Rights, SlotRef, State, ABOVE};
 use crate::SlotAddr;
 
@@ -237,6 +238,25 @@ pub enum KernelCall {
     Detach {
         domain: SlotRef,
         device: SlotRef,
+    },
+    /// `IrqControl.IssueHandler`.
+    IssueHandler {
+        control: SlotRef,
+        untyped: SlotRef,
+        device: SlotRef,
+        /// The first index of the group's table and how many.
+        span: (u8, u8),
+        core: u8,
+        dst: SlotRef,
+    },
+    /// `IRQHandler.SetNotification`.
+    SetNotification {
+        handler: SlotRef,
+        notification: SlotRef,
+    },
+    /// `IRQHandler.Ack`.
+    Ack {
+        handler: SlotRef,
     },
     /// `ExecGrant.Bind`.
     Bind {
@@ -478,6 +498,36 @@ pub enum JoinStep {
         /// The frame capability whose mapping is an entry of the table.
         slot: SlotRef,
     },
+    /// A device of the group raises the interrupt it names by
+    /// `index`, and the IOMMU looks it up in the group's table: with
+    /// an entry there that is switched on, it remembers the entry and
+    /// the interrupt is on its way to the entry's core.
+    Fire {
+        /// The group.
+        group: u16,
+        /// The index the device names.
+        index: u8,
+    },
+    /// The same, and the IOMMU does not read the table: it goes by the
+    /// entry it remembers, whatever has become of the table since.
+    CachedFire {
+        /// The group.
+        group: u16,
+        /// The index the device names.
+        index: u8,
+    },
+    /// A core that is not in the kernel takes an interrupt that was
+    /// on its way to it at one of the vectors open to handlers. If
+    /// the handler its page names for the vector has an arrival the
+    /// driver has not answered, it counts this one without the
+    /// kernel's lock; otherwise it takes the lock and sets the
+    /// handler's notification.
+    Arrive {
+        /// The core.
+        core: usize,
+        /// The vector, counted from the first that is open.
+        vector: u8,
+    },
     /// A core serves the invalidation requests it has.
     Serve {
         /// The core.
@@ -651,6 +701,16 @@ pub struct JoinRules {
     /// [`MOST_STOOD_DOWN`] threads that have nowhere to run; the core
     /// looks again in a step of its own (review finding C-S1-3).
     pub bounded_take: bool,
+    /// A handler that is unbound (with its device's capability, or
+    /// with its own last one) is named in the call's record: every
+    /// core takes it out of its own page of vectors when it answers,
+    /// the IOMMU forgets its entries, and the handler's memory stays
+    /// until the record is retired.
+    pub irq_waits: bool,
+    /// The vector of a handler a record names is given to no other
+    /// handler until the record is retired: until then the IOMMU may
+    /// send the old handler's interrupts to it.
+    pub vector_waits: bool,
 }
 
 impl JoinRules {
@@ -672,6 +732,8 @@ impl JoinRules {
         tell_idle: true,
         halt_pair: true,
         bounded_take: true,
+        irq_waits: true,
+        vector_waits: true,
     };
 }
 
@@ -730,6 +792,23 @@ pub enum JoinBroken {
     /// answer names. The hardware layer sends nothing to a unit for
     /// such a domain (H5-6), so nothing would ever take it out.
     UnattachedEntry,
+    /// A core's page names, for a vector, a handler whose object no
+    /// longer exists: an arrival would count in whatever the memory
+    /// is now.
+    FreedHandler,
+    /// A core's page names, for a vector, a handler that is not
+    /// bound to that vector, and no record that still waits for the
+    /// core says so.
+    StaleVector,
+    /// The IOMMU remembers an entry that is not a bound handler's, and
+    /// no record it has yet to answer says so: a device goes on
+    /// interrupting after the call that took the interrupt away has
+    /// returned.
+    StaleInterrupt,
+    /// The IOMMU remembers an entry of a handler that is gone, and the
+    /// entry's vector is another handler's now: a device fires a
+    /// handler that was never its group's to fire.
+    CrossedInterrupt,
     /// Records, requests and the cores' states disagree.
     Requests,
     /// A party has answered a record while it has yet to answer an
@@ -789,6 +868,12 @@ struct Record<const O: usize, const K: usize> {
     /// gone, and its group issued again, before the record is
     /// answered.
     groups: u64,
+    /// The interrupt handlers unbound, by object, with their birth
+    /// stamps: held until the record is retired.
+    handlers: [Option<u64>; O],
+    /// The vectors those handlers had, a bit each for each core:
+    /// given to nobody until the record is retired.
+    vectors: [u8; MOST_CORES],
     /// The cores that have not answered yet.
     waiting: [bool; K],
     /// Whether the IOMMU has yet to answer.
@@ -816,6 +901,17 @@ impl<const O: usize, const K: usize> Record<O, K> {
 
     fn names_table(&self, table: ObjId, born: u64) -> bool {
         self.tables.get(usize::from(table.0)).copied().flatten() == Some(born)
+    }
+
+    fn names_handler(&self, handler: ObjId, born: u64) -> bool {
+        self.handlers.get(usize::from(handler.0)).copied().flatten() == Some(born)
+    }
+
+    fn keeps_vector(&self, core: u8, vector: u8) -> bool {
+        self.vectors
+            .get(usize::from(core))
+            .and_then(|bits| bits.checked_shr(u32::from(vector)))
+            .is_some_and(|bits| bits & 1 == 1)
     }
 
     fn names_group(&self, group: usize) -> bool {
@@ -865,9 +961,11 @@ struct Naming<const O: usize> {
     threads: [Option<u64>; O],
     devices: [bool; O],
     groups: u64,
+    handlers: [Option<u64>; O],
+    vectors: [u8; MOST_CORES],
     device: bool,
     /// What counts against the record's room: mappings, tables,
-    /// spaces and devices. Threads do not: a core runs one.
+    /// spaces and handlers. Threads do not: a core runs one.
     weight: usize,
 }
 
@@ -904,6 +1002,8 @@ impl<const O: usize> Naming<O> {
         threads: [None; O],
         devices: [false; O],
         groups: 0,
+        handlers: [None; O],
+        vectors: [0; MOST_CORES],
         device: false,
         weight: 0,
     };
@@ -931,6 +1031,7 @@ impl<const O: usize> Naming<O> {
             (&mut self.spaces, &step.spaces),
             (&mut self.tables, &step.tables),
             (&mut self.threads, &step.threads),
+            (&mut self.handlers, &step.handlers),
         ];
         for (mine, more) in lists {
             for (have, new) in mine.iter_mut().zip(more.iter()) {
@@ -943,12 +1044,16 @@ impl<const O: usize> Naming<O> {
             *have |= *new;
         }
         self.groups |= step.groups;
+        for (have, new) in self.vectors.iter_mut().zip(step.vectors.iter()) {
+            *have |= *new;
+        }
         self.device |= step.device;
         // A device takes no room in a record: which groups a call
         // changed is kept beside it, a bit for each group there is.
         let count = |list: &[Option<u64>; O]| list.iter().flatten().count();
         self.weight = count(&self.spaces)
             .saturating_add(count(&self.tables))
+            .saturating_add(count(&self.handlers))
             .saturating_add(self.mappings.iter().flatten().count());
         Ok(())
     }
@@ -969,6 +1074,16 @@ pub struct Joined<const O: usize, const CN: usize, const K: usize> {
     /// device's object: what it read from the device's entry when the
     /// device last asked for something, with the domain's birth stamp.
     iodev: [Option<(ObjId, u64)>; O],
+    /// The interrupt entries the IOMMU remembers: what it read from a
+    /// group's table when a device last raised that index.
+    ioirq: [Option<Entry>; IRQ_ROOM],
+    /// Each core's own page of vectors: the handler each vector is
+    /// for. Read by that core without the lock when an interrupt
+    /// arrives.
+    slots: [[Option<(ObjId, u64)>; VECTORS]; K],
+    /// The interrupts on their way to each core, a bit for each
+    /// vector.
+    flying: [u8; K],
     /// What each core is running, if the model says (a core of which it
     /// says nothing stands for one running some thread or other).
     running: [Option<Run>; K],
@@ -993,6 +1108,21 @@ pub struct Joined<const O: usize, const CN: usize, const K: usize> {
     /// nowhere to run.
     stood_down: u8,
 }
+
+/// An entry of a group's interrupt table as the IOMMU remembers it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct Entry {
+    group: u16,
+    index: u8,
+    handler: (ObjId, u64),
+    core: u8,
+    vector: u8,
+}
+
+/// How many interrupt entries the IOMMU remembers here.
+const IRQ_ROOM: usize = 3;
+/// How many vectors of a core this model keeps a slot for.
+const VECTORS: usize = 4;
 
 /// How far a core is into idling.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -1022,6 +1152,9 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             walks: [None; K],
             iowalk: None,
             iodev: [None; O],
+            ioirq: [None; IRQ_ROOM],
+            slots: [[None; VECTORS]; K],
+            flying: [0; K],
             running: [None; K],
             fpu: [None; K],
             records: [None; K],
@@ -1125,6 +1258,34 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             .copied()
             .flatten()
             .map(|(domain, _)| domain)
+    }
+
+    /// The handler the core's own page names for the vector. For
+    /// checkers.
+    #[must_use]
+    pub fn vector_names(&self, core: usize, vector: u8) -> Option<ObjId> {
+        let row = self.slots.get(core)?;
+        row.get(usize::from(vector)).copied().flatten().map(|s| s.0)
+    }
+
+    /// The core and vector the IOMMU remembers for an index of a
+    /// group's table. For checkers.
+    #[must_use]
+    pub fn irq_remembered(&self, group: u16, index: u8) -> Option<(u8, u8)> {
+        let mut entries = self.ioirq.iter().flatten();
+        entries
+            .find(|e| e.group == group && e.index == index)
+            .map(|e| (e.core, e.vector))
+    }
+
+    /// Whether an interrupt is on its way to the core at the vector.
+    /// For checkers.
+    #[must_use]
+    pub fn is_flying(&self, core: usize, vector: u8) -> bool {
+        self.flying
+            .get(core)
+            .and_then(|bits| bits.checked_shr(u32::from(vector)))
+            .is_some_and(|bits| bits & 1 == 1)
     }
 
     /// The thread the core is running, if the model says.
@@ -1375,6 +1536,19 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             } => done(caps.issue_device(control, group, dst)),
             KernelCall::Attach { domain, device } => done(caps.attach(domain, device)),
             KernelCall::Detach { domain, device } => done(caps.detach_from(domain, device)),
+            KernelCall::IssueHandler {
+                control,
+                untyped,
+                device,
+                span,
+                core,
+                dst,
+            } => done(caps.issue_handler(control, untyped, device, span, core, dst)),
+            KernelCall::SetNotification {
+                handler,
+                notification,
+            } => done(caps.set_notification(handler, notification)),
+            KernelCall::Ack { handler } => caps.ack(handler).map(|_| Progress::Done),
             KernelCall::Bind { grant, space, dst } => done(caps.bind_grant(grant, space, dst)),
             KernelCall::Move { src, dst } => done(caps.move_cap(src, dst)),
             KernelCall::Delete { slot, budget } => caps.delete(slot, budget),
@@ -1568,6 +1742,18 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                     *self.idle.get_mut(core).ok_or(JoinError::Internal)? = Idle::Awake;
                     *self.told.get_mut(core).ok_or(JoinError::Internal)? = false;
                     (Some(core), JoinOutcome::Stepped)
+                }
+            },
+            // A device's interrupt ends a halt as well, and the core
+            // looks at its queue when it has seen to it.
+            JoinStep::Arrive { core, .. } => match idle(self, core)? {
+                Idle::Set => return Err(JoinError::NotEnabled),
+                Idle::Awake => (Some(core), self.step_as_told(step)?),
+                Idle::Halted => {
+                    let arrived = self.step_as_told(step)?;
+                    *self.idle.get_mut(core).ok_or(JoinError::Internal)? = Idle::Awake;
+                    *self.told.get_mut(core).ok_or(JoinError::Internal)? = false;
+                    (Some(core), arrived)
                 }
             },
             JoinStep::Call { core, .. }
@@ -1917,6 +2103,74 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                     None => Self::load(&mut self.iotlb, t),
                 }
             }
+            JoinStep::Fire { group, index } => {
+                let Some(handler) = self.caps.handler_for(group, index) else {
+                    return Err(JoinError::NotEnabled);
+                };
+                let irq = self.caps.irq_of(handler).ok_or(JoinError::Internal)?;
+                let born = self
+                    .caps
+                    .objs
+                    .get(usize::from(handler.0))
+                    .ok_or(JoinError::Internal)?
+                    .born;
+                let entry = Entry {
+                    group,
+                    index,
+                    handler: (handler, born),
+                    core: irq.core,
+                    vector: irq.vector,
+                };
+                let same =
+                    |e: &Option<Entry>| e.is_some_and(|e| e.group == group && e.index == index);
+                let at = self
+                    .ioirq
+                    .iter()
+                    .position(same)
+                    .or_else(|| self.ioirq.iter().position(Option::is_none))
+                    .unwrap_or(0);
+                *self.ioirq.get_mut(at).ok_or(JoinError::Internal)? = Some(entry);
+                self.fly(irq.core, irq.vector)
+            }
+            JoinStep::CachedFire { group, index } => {
+                let mut entries = self.ioirq.iter().flatten();
+                let Some(e) = entries.find(|e| e.group == group && e.index == index) else {
+                    return Err(JoinError::NotEnabled);
+                };
+                self.fly(e.core, e.vector)
+            }
+            JoinStep::Arrive { core, vector } => {
+                if core >= K || self.is_waiting(core) || !self.is_flying(core, vector) {
+                    return Err(JoinError::NotEnabled);
+                }
+                let bit = 1u8
+                    .checked_shl(u32::from(vector))
+                    .ok_or(JoinError::Internal)?;
+                *self.flying.get_mut(core).ok_or(JoinError::Internal)? &= !bit;
+                let row = self.slots.get(core).ok_or(JoinError::Internal)?;
+                let Some((handler, born)) = row.get(usize::from(vector)).copied().flatten() else {
+                    // Nobody's: counted and acknowledged.
+                    return Ok(JoinOutcome::Stepped);
+                };
+                let o = self
+                    .caps
+                    .objs
+                    .get(usize::from(handler.0))
+                    .ok_or(JoinError::Internal)?;
+                if o.kind != Some(Kind::IrqHandler) || o.born != born {
+                    return Err(JoinError::Internal);
+                }
+                // Under the lock, the kernel finds whether the handler
+                // is still bound here and has somewhere to deliver.
+                let bound = o
+                    .irq
+                    .is_some_and(|i| usize::from(i.core) == core && i.vector == vector);
+                let delivers = self.caps.handler_delivers(handler);
+                if bound && delivers {
+                    self.caps.arrive(handler).map_err(|_| JoinError::Internal)?;
+                }
+                Ok(JoinOutcome::Stepped)
+            }
             JoinStep::IommuServe => self.iommu_serve(None),
             JoinStep::IommuServeTo { serial } => self.iommu_serve(Some(serial)),
             JoinStep::Serve { core } => {
@@ -1925,6 +2179,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 let walk = self.walks.get_mut(core).ok_or(JoinError::NotEnabled)?;
                 let run = self.running.get_mut(core).ok_or(JoinError::NotEnabled)?;
                 let fpu = self.fpu.get_mut(core).ok_or(JoinError::NotEnabled)?;
+                let slots = self.slots.get_mut(core).ok_or(JoinError::NotEnabled)?;
                 let mut any = false;
                 for record in self.records.iter_mut().flatten() {
                     let serial = record.serial;
@@ -1943,6 +2198,13 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                     }
                     if walk.is_some_and(|w| record.forgets(&w)) {
                         *walk = None;
+                    }
+                    // Its vectors are no longer for a handler the
+                    // record names.
+                    for slot in slots.iter_mut() {
+                        if slot.is_some_and(|(h, born)| record.names_handler(h, born)) {
+                            *slot = None;
+                        }
                     }
                     // It stops running a thread the record names, and
                     // any thread in an address space that is gone.
@@ -2024,12 +2286,51 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                         .let_go(ObjId(id))
                         .map_err(|_| JoinError::Internal)?;
                 }
+                let unbound = record.handlers.iter().enumerate();
+                for (id, _) in unbound.filter(|(_, h)| h.is_some()) {
+                    let id = u16::try_from(id).map_err(|_| JoinError::Internal)?;
+                    self.caps
+                        .let_go(ObjId(id))
+                        .map_err(|_| JoinError::Internal)?;
+                }
                 Ok(match record.then {
                     Progress::Done => JoinOutcome::Done,
                     Progress::Preempted => JoinOutcome::Preempted,
                 })
             }
         }
+    }
+
+    /// An interrupt is on its way to the core at the vector.
+    fn fly(&mut self, core: u8, vector: u8) -> Result<JoinOutcome, JoinError> {
+        let bit = 1u8
+            .checked_shl(u32::from(vector))
+            .ok_or(JoinError::Internal)?;
+        // A core this machine does not have: the interrupt goes
+        // nowhere.
+        if let Some(flying) = self.flying.get_mut(usize::from(core)) {
+            *flying |= bit;
+        }
+        Ok(JoinOutcome::Stepped)
+    }
+
+    /// Each bound handler is the one its core's page names for its
+    /// vector: written under the lock by the call that made it.
+    fn bind_slots(&mut self) -> Result<(), JoinError> {
+        for (id, o) in self.caps.objs.iter().enumerate() {
+            let Some(irq) = o.irq.filter(|_| o.kind == Some(Kind::IrqHandler)) else {
+                continue;
+            };
+            let id = ObjId(u16::try_from(id).map_err(|_| JoinError::Internal)?);
+            let Some(row) = self.slots.get_mut(usize::from(irq.core)) else {
+                continue;
+            };
+            let slot = row
+                .get_mut(usize::from(irq.vector))
+                .ok_or(JoinError::Internal)?;
+            *slot = Some((id, o.born));
+        }
+        Ok(())
     }
 
     /// The IOMMU answers: every record that waits for it, or with a
@@ -2058,6 +2359,11 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             }
             if self.iowalk.is_some_and(|w| record.forgets(&w)) {
                 self.iowalk = None;
+            }
+            for entry in &mut self.ioirq {
+                if entry.is_some_and(|e| record.names_handler(e.handler.0, e.handler.1)) {
+                    *entry = None;
+                }
             }
             // The entry of each device named, and of every device the
             // IOMMU remembered a domain for that the record names
@@ -2230,6 +2536,12 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
     }
 
     fn call(&mut self, core: usize, call: KernelCall) -> Result<JoinOutcome, JoinError> {
+        let outcome = self.call_as_made(core, call)?;
+        self.bind_slots()?;
+        Ok(outcome)
+    }
+
+    fn call_as_made(&mut self, core: usize, call: KernelCall) -> Result<JoinOutcome, JoinError> {
         // Rule 4: a removed mapping still counts until it is forgotten.
         if self.rules.linger_blocks {
             let in_the_way = match (call, call.maps()) {
@@ -2283,6 +2595,27 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             }
         }
         let by = self.running(core);
+        // A handler is made only when the IOMMU has answered every
+        // record that changed its group's table, and its vector is
+        // one that no record keeps: until a record is retired the
+        // IOMMU may send to the vector what was the old handler's.
+        if let KernelCall::IssueHandler { dst, .. } = call {
+            let mut tried = self.caps.clone();
+            let made = Self::apply(&mut tried, call, by)
+                .ok()
+                .and_then(|_| tried.cap(dst).ok().flatten())
+                .and_then(|c| tried.irq_of(c.obj));
+            if let Some(irq) = made {
+                let mut records = self.records.iter().flatten();
+                let waits = self.rules.vector_waits;
+                if records.any(|r| {
+                    (r.iommu && r.names_group(usize::from(irq.group)))
+                        || (waits && r.keeps_vector(irq.core, irq.vector))
+                }) {
+                    return Ok(JoinOutcome::Busy);
+                }
+            }
+        }
         let (call, after, progress, named) = match self.attempt(core, call, by) {
             Ok(found) => found,
             Err(Error::Internal) => return Err(JoinError::Internal),
@@ -2307,10 +2640,13 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             threads,
             devices,
             groups,
+            handlers,
+            vectors,
             device,
             ..
         } = named;
         let own = mappings.iter().any(Option::is_some)
+            || handlers.iter().any(Option::is_some)
             || spaces.iter().any(Option::is_some)
             || tables.iter().any(Option::is_some)
             || threads.iter().any(Option::is_some)
@@ -2344,6 +2680,11 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             let id = u16::try_from(id).map_err(|_| JoinError::Internal)?;
             self.caps.hold(ObjId(id)).map_err(|_| JoinError::Internal)?;
         }
+        let unbound = handlers.iter().enumerate().filter(|(_, h)| h.is_some());
+        for (id, _) in unbound {
+            let id = u16::try_from(id).map_err(|_| JoinError::Internal)?;
+            self.caps.hold(ObjId(id)).map_err(|_| JoinError::Internal)?;
+        }
         // The same call again, on the real state, now that they are held.
         let again = Self::apply(&mut self.caps, call, by).map_err(|_| JoinError::Internal)?;
         if again != progress {
@@ -2353,6 +2694,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             core,
             (mappings, placed),
             ([spaces, tables, threads], devices, groups),
+            (handlers, vectors),
             device,
             progress,
         )
@@ -2555,15 +2897,46 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 }
             }
         }
+        // Handlers the call unbinds: with the capability of their
+        // device that they held, or with their own last capability.
+        // The IOMMU may remember their entries and each core's page
+        // names them for a vector.
+        let mut handlers = [None; O];
+        let mut vectors = [0u8; MOST_CORES];
+        let mut groups = 0u64;
+        if self.rules.irq_waits {
+            let pairs = caps.objs.iter().zip(after.objs.iter());
+            for ((before, now), named) in pairs.zip(handlers.iter_mut()) {
+                let Some(irq) = before.irq.filter(|_| before.kind == Some(Kind::IrqHandler)) else {
+                    continue;
+                };
+                let stays = now.kind == Some(Kind::IrqHandler)
+                    && now.born == before.born
+                    && now.irq == Some(irq);
+                if stays {
+                    continue;
+                }
+                *named = Some(before.born);
+                device = true;
+                groups |= 1u64
+                    .checked_shl(u32::from(irq.group))
+                    .ok_or(JoinError::Internal)?;
+                if let Some(bits) = vectors.get_mut(usize::from(irq.core)) {
+                    *bits |= 1u8
+                        .checked_shl(u32::from(irq.vector))
+                        .ok_or(JoinError::Internal)?;
+                }
+            }
+        }
         let count = |list: &[Option<u64>; O]| list.iter().flatten().count();
         let weight = count(&spaces).saturating_add(count(&tables));
+        let weight = weight.saturating_add(count(&handlers));
         let weight = weight.saturating_add(mappings.iter().flatten().count());
         if removed > ROOM {
             return Err(JoinError::Internal);
         }
         // The group of each device named: read where the device still
         // is, before the call or after it.
-        let mut groups = 0u64;
         for (id, _) in devices.iter().enumerate().filter(|(_, named)| **named) {
             let id = ObjId(u16::try_from(id).map_err(|_| JoinError::Internal)?);
             let group = caps
@@ -2582,6 +2955,8 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             threads,
             devices,
             groups,
+            handlers,
+            vectors,
             device,
             weight,
         })
@@ -2770,10 +3145,12 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         core: usize,
         mappings: ([Option<Translation>; ROOM], [bool; ROOM]),
         objects: ([[Option<u64>; O]; 3], [bool; O], u64),
+        irq: ([Option<u64>; O], [u8; MOST_CORES]),
         device: bool,
         then: Progress,
     ) -> Result<JoinOutcome, JoinError> {
         let ([spaces, tables, threads], devices, groups) = objects;
+        let (handlers, vectors) = irq;
         let mut waiting = [true; K];
         *waiting.get_mut(core).ok_or(JoinError::Internal)? = false;
         self.posted = self.posted.checked_add(1).ok_or(JoinError::Internal)?;
@@ -2786,6 +3163,8 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             threads,
             devices,
             groups,
+            handlers,
+            vectors,
             waiting,
             iommu: device && self.rules.iommu_answers,
             asked_iommu: device && self.rules.iommu_answers,
@@ -2801,12 +3180,79 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         if walk.is_some_and(|w| record.forgets(&w)) {
             *walk = None;
         }
+        for slot in self.slots.get_mut(core).ok_or(JoinError::Internal)? {
+            if slot.is_some_and(|(h, born)| record.names_handler(h, born)) {
+                *slot = None;
+            }
+        }
         let place = self.records.get_mut(core).ok_or(JoinError::Internal)?;
         if place.is_some() {
             return Err(JoinError::Internal);
         }
         *place = Some(record);
         Ok(JoinOutcome::Waiting)
+    }
+
+    /// What the cores' pages and the IOMMU hold of interrupt handlers
+    /// is what is bound, or a record they have yet to answer says
+    /// that it is not.
+    fn check_interrupts(&self) -> Result<(), JoinBroken> {
+        let object = |h: ObjId, born: u64| {
+            let o = self.caps.objs.get(usize::from(h.0));
+            o.filter(|o| o.kind == Some(Kind::IrqHandler) && o.born == born)
+        };
+        for (core, row) in self.slots.iter().enumerate() {
+            for (vector, slot) in row.iter().enumerate() {
+                let Some((h, born)) = *slot else { continue };
+                let Some(o) = object(h, born) else {
+                    return Err(JoinBroken::FreedHandler);
+                };
+                let bound = o.irq.is_some_and(|i| {
+                    usize::from(i.core) == core && usize::from(i.vector) == vector
+                });
+                let named = self.records.iter().flatten().any(|r| {
+                    r.waiting.get(core).copied() == Some(true) && r.names_handler(h, born)
+                });
+                if !bound && !named {
+                    return Err(JoinBroken::StaleVector);
+                }
+            }
+        }
+        for (id, o) in self.caps.objs.iter().enumerate() {
+            let Some(irq) = o.irq.filter(|_| o.kind == Some(Kind::IrqHandler)) else {
+                continue;
+            };
+            let Some(row) = self.slots.get(usize::from(irq.core)) else {
+                continue;
+            };
+            let names = row.get(usize::from(irq.vector)).copied().flatten();
+            if names.map(|(h, born)| (usize::from(h.0), born)) != Some((id, o.born)) {
+                return Err(JoinBroken::Requests);
+            }
+        }
+        for e in self.ioirq.iter().flatten() {
+            let (h, born) = e.handler;
+            let same = object(h, born).and_then(|o| o.irq).is_some_and(|i| {
+                i.spans(e.group, e.index) && i.core == e.core && i.vector == e.vector
+            });
+            if same {
+                continue;
+            }
+            let mut records = self.records.iter().flatten();
+            if !records.any(|r| r.iommu && r.names_handler(h, born)) {
+                return Err(JoinBroken::StaleInterrupt);
+            }
+            let now = self
+                .slots
+                .get(usize::from(e.core))
+                .and_then(|row| row.get(usize::from(e.vector)))
+                .copied()
+                .flatten();
+            if now.is_some_and(|other| other != e.handler) {
+                return Err(JoinBroken::CrossedInterrupt);
+            }
+        }
+        Ok(())
     }
 
     /// Check every invariant.
@@ -2843,6 +3289,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                     && r.spaces.iter().all(Option::is_none)
                     && r.tables.iter().all(Option::is_none)
                     && r.threads.iter().all(Option::is_none)
+                    && r.handlers.iter().all(Option::is_none)
                     && r.devices.iter().all(|d| !*d))
             {
                 return Err(JoinBroken::Requests);
@@ -2879,10 +3326,17 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                     self.rules.hold_threads && r.threads.get(id).is_some_and(Option::is_some)
                 })
                 .count();
+            let handlers = self
+                .records
+                .iter()
+                .flatten()
+                .filter(|r| r.handlers.get(id).is_some_and(Option::is_some))
+                .count();
             let expected = frames
                 .checked_add(tables)
                 .and_then(|n| n.checked_add(spaces))
-                .and_then(|n| n.checked_add(threads));
+                .and_then(|n| n.checked_add(threads))
+                .and_then(|n| n.checked_add(handlers));
             if usize::try_from(o.held).ok() != expected {
                 return Err(JoinBroken::Requests);
             }
@@ -3018,6 +3472,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 return Err(JoinBroken::StaleDevice);
             }
         }
+        self.check_interrupts()?;
         // And it holds nothing of a domain no device is attached to,
         // unless a record it has yet to answer names the domain.
         let domains = self
