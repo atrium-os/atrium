@@ -735,8 +735,11 @@ fn launch_inner(
     // its own data.
     {
         use std::os::unix::fs::MetadataExt;
-        let old = fs::symlink_metadata(&overlay_dir).map(|m| m.uid()).unwrap_or(app_uid);
-        if old != app_uid && old != 0 {
+        // The root still the old uid's, or (an earlier launch moved only
+        // the folders) files in the home that still are.
+        let root = fs::symlink_metadata(&overlay_dir).map(|m| m.uid()).unwrap_or(app_uid);
+        let old = if root != app_uid && root != 0 { Some(root) } else { portcullis_overlay::rehome::stray_owner(&overlay_dir, app_uid) };
+        if let Some(old) = old {
             match portcullis_overlay::rehome::rehome(&overlay_dir, old, app_uid) {
                 Ok(r) => eprintln!("portcullisd: {app_id}'s data moved from uid {old} to {app_uid}: {} entries, {} hard-linked files left", r.moved, r.linked),
                 Err(e) => return Err(LaunchError::Failed("mount", format!("move {} from uid {old}: {e}", overlay_dir.display()))),

@@ -39,7 +39,7 @@ gate_begin contacts-mail 18
 T=/tmp/ctm
 PLOG=/var/log/atrium/portcullisd-contacts-mail.log
 logs() {
-    for f in frescod.log limend.log wm.log seed.log mail.log; do get $T/$f "$OUT/$f" 2>/dev/null; done
+    for f in frescod.log limend.log wm.log seed.log mail.log contacts.log; do get $T/$f "$OUT/$f" 2>/dev/null; done
     get $PLOG "$OUT/portcullisd.log" 2>/dev/null
 }
 die() { logs; gate_abort "$1"; }
@@ -121,6 +121,16 @@ if ! grep -q '^allow_rctl = true' \$P; then
 allow_rctl = true
 ' \$P
     else printf '\n[resource_control]\nallow_rctl = true\n' >> \$P; fi
+    service atrium-jaild restart >/dev/null 2>&1; sleep 2
+fi
+# jaild must allow Album's read-only folder for Contacts' picker and field
+# (an older guest's policy may predate it).
+if ! grep -q '"/var/run/atrium/album/\*/read"' \$P; then
+    grep -q '^ro_patterns = \[' \$P
+    sed -i '' '/^ro_patterns = \[/a\\
+    "/var/run/atrium/album/*/read",
+' \$P
+    grep -q '"/var/run/atrium/album/\*/read"' \$P
     service atrium-jaild restart >/dev/null 2>&1; sleep 2
 fi
 pw usershow _limen >/dev/null 2>&1 || pw useradd _limen -u 65022 -d /nonexistent -s /usr/sbin/nologin
@@ -244,8 +254,7 @@ u0=$(uis)
 upwait() { i=0; while [ $i -lt ${1:-10} ] && [ "$(uis)" -le "$u0" ]; do sleep 2; i=$((i+2)); done; [ "$(uis)" -gt "$u0" ]; }
 TOY=98
 press $(( MX + MW - 28 )) $(( MY + TOY ))
-# A note above the fields moves them down one 28 row.
-upwait 10 || { TOY=126; press $(( MX + MW - 28 )) $(( MY + TOY )); upwait 10; } || echo "  (no new contacts-ui for the picker)"
+upwait 10 || echo "  (no new contacts-ui for the picker)"
 shot 3 mail-2-picker
 key 0x28; key 0x28                          # Enter: the first person; Enter: Add
 logwait $PLOG "atrium-mail: Contacts' picker gave" 20 || true

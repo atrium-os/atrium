@@ -256,6 +256,9 @@ ro_subtrees = [
 ro_patterns = [
     "/home/*/.atrium/workspaces/*/work",
     "/usr/home/*/.atrium/workspaces/*/work",
+    # Album's read-only socket folder for one Contacts uid, in the jail of
+    # Contacts' picker and field (contacts.md §14, C3b).
+    "/var/run/atrium/album/*/read",
 ]
 
 rw_subtrees = [
