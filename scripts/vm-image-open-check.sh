@@ -10,7 +10,10 @@
 #
 #   ARCH=amd64 VAAHANA_EXTRA="--xhci" sh scripts/cloud-vm.sh up
 #   sh scripts/vm-automount-check.sh
+#   sh scripts/cloud-vm.sh down; ARCH=amd64 VAAHANA_EXTRA="--xhci" sh scripts/cloud-vm.sh up
 #   sh scripts/vm-image-open-check.sh [out-dir]
+# (a fresh boot after the automount check: its eject and replug leave a
+# later stick unserved in the same boot, which that check reports)
 #   sh scripts/cloud-vm.sh down
 #
 # forum-wm runs too: it tiles Files and Image side by side, so a press
@@ -62,6 +65,7 @@ rm -f "$OUT"/*.png
 
 python3 -c 'from PIL import Image, features; assert features.check("webp")' 2>/dev/null || die "the host needs python3 with Pillow and WebP"
 V 'test -x /root/am/atrium-portcullisd-jclient && id grantfm >/dev/null' || die "run vm-automount-check.sh first"
+V 'pgrep -qf atrium-jaild || service atrium-jaild start; pgrep -qf atrium-dispensatord || service atrium-dispensatord start; sleep 2; pgrep -qf atrium-jaild && pgrep -qf atrium-dispensatord' >/dev/null 2>&1 || die "jaild or dispensatord is not running"
 
 # What an earlier run that was stopped left: its sticks, Scrinium's jails.
 for d in $( (ctl "usb-list" 2>/dev/null || true) | tr ';' '\n' | sed -n 's/.*id=\(img[0-9]*\).*/\1/p'); do ctl "usb-detach $d" >/dev/null 2>&1 || true; done
@@ -184,8 +188,9 @@ test -S /atrium/sockets/workers/workers.sock
 EOS
 [ $? = 0 ] && ok "portcullisd (pictures default to Image), the decoder and Image installed, Scrinium's jail $JF" || die "setup: $(V "tail -3 $PLOG")"
 M=$(V "cat $APPS/org.atrium.image/atrium.toml")
-case "$M" in *'decoders = ["image"]'*'network  = "none"'*) ok "Image asks for the image decoder and no network" ;; *) bad "Image's manifest: $(echo "$M" | grep -E 'decoders|network|files')" ;; esac
-case "$M" in *removable-files*|*documents*|*home-files*) bad "Image asks for files" ;; *) ok "and for no files: it gets each picture as a descriptor" ;; esac
+if echo "$M" | grep -q '^decoders *= *\["image"\]' && echo "$M" | grep -q '^network *= *"none"'; then ok "Image asks for the image decoder and no network"
+else bad "Image's manifest: $(echo "$M" | grep -E '^(decoders|network)' | tr '\n' ' ')"; fi
+if echo "$M" | grep -v '^#' | grep -qE 'removable-files|documents|home-files'; then bad "Image asks for files"; else ok "and for no files: it gets each picture as a descriptor"; fi
 
 echo "=== alice logs in; the stick"
 V "printf 'alice\n' > /atrium/sockets/ostiarius/active-session; : > /atrium/sockets/ostiarius/session-locked"; sleep 6
