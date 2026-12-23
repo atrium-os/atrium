@@ -588,7 +588,10 @@ impl<M: Mem> Kernel<M> {
             let core = s.sched_core(&self.mem)?;
             self.timer_insert(core, s)?;
             // A thread bound to it cannot run from here on.
+            // And gives its revoke up, as one that is suspended
+            // does (review finding C-B-3).
             if let Some(t) = s.sched(&self.mem, self.keys)? {
+                self.give_up(t)?;
                 self.out_of_time(t)?;
             }
         } else {

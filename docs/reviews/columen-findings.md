@@ -4055,8 +4055,17 @@ Review of 2de36fe (no High). Asked for and built:
     at a touch of memory; the rule that a thread with a revoke
     can run, which a thread out of time need not). 21 of 22
     planted faults found; the one not found is named there.
-  - **C-B-2 (Medium, mine, 2026-12-23; closed in the model, not
-    reviewed).** The charge went to the SchedContext the thread
+  - **C-B-3 (Medium, reviewer, 2026-12-24; closed in the model
+    and the kernel, not yet closed by the reviewer).** A thread
+    out of time kept its revoke: the subtree stayed marked for a
+    period, which can be 2^62 counts. Now running out of time
+    gives the revoke up, as Suspend does; the rule "a thread with
+    a revoke can run" is whole again. Test and plant in the
+    model. From the same review: the bound "after a rebind, two
+    budgets at most in a period" is stated in kernel spec §8.2
+    with a test that stands at it.
+  - **C-B-2 (Medium, mine, 2026-12-23; closed in the model,
+    accepted by the reviewer 2026-12-24).** The charge went to the SchedContext the thread
     was bound to when its core counted: unbind just before the
     budget ends, let the core count, bind again, and the thread
     ran for nothing. Now the charge goes to the context the core

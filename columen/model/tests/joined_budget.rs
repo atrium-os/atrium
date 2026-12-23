@@ -252,6 +252,91 @@ fn a_thread_unbound_from_its_time_while_it_runs_has_paid_for_what_it_ran() {
     assert_eq!(m.caps().left_of(time), Some(1));
 }
 
+/// Two cores that count on one SchedContext: it was unbound from a
+/// thread that still ran, bound to another, and put on another core,
+/// before the first core had heard. Each runs its thread for what it
+/// last knew was left and no longer, so twice the budget is the most
+/// that is run in the period (review of the kernel's budgets, d).
+#[test]
+fn two_cores_that_count_on_one_context_run_two_budgets_at_most() {
+    type S4 = State<20, CN>;
+    const D: u16 = 15;
+    let at = |index: u16| SlotRef {
+        cnode: S4::ROOT_CNODE,
+        index,
+    };
+    let mut s = S4::boot_with_sched(18).unwrap();
+    let u = S4::BOOT_UNTYPED_SLOT;
+    let control = S4::sched_control_slot();
+    let threads = [at(A), at(B), at(C), at(D)];
+    s.retype(u, Kind::Thread, 0, &threads).unwrap();
+    let times = [at(TIME_A), at(TIME_B), at(TIME_C)];
+    s.retype(u, Kind::SchedContext, 0, &times).unwrap();
+    s.retype(u, Kind::AddressSpace, 0, &[at(SPACE)]).unwrap();
+    s.retype(u, Kind::PageTable, 0, &[at(TABLE)]).unwrap();
+    s.map_table(at(TABLE), at(SPACE)).unwrap();
+    s.retype(u, Kind::Notification, 0, &[at(NTFN)]).unwrap();
+    for thread in threads {
+        s.set_space(thread, at(SPACE)).unwrap();
+        s.set_root(thread, S4::ROOT_CNODE_SLOT, 0).unwrap();
+        s.resume(thread).unwrap();
+    }
+    for (thread, time, core) in [(A, TIME_A, 0), (B, TIME_B, 2), (C, TIME_C, 1)] {
+        s.bind_sched(at(thread), at(time)).unwrap();
+        s.configure_sched_on(control, at(time), true, core).unwrap();
+    }
+    s.configure_budget(control, at(TIME_C), 4, 20, 1).unwrap();
+    let id = |s: &S4, r: SlotRef| s.cap(r).unwrap().unwrap().obj;
+    let (c, d, time) = (id(&s, at(C)), id(&s, at(D)), id(&s, at(TIME_C)));
+    let mut m = Joined::<20, CN, 3>::new(s, JoinRules::SPEC).with_queues();
+    for core in 0..3 {
+        m.step(JoinStep::Take { core }).unwrap();
+    }
+    m.check().unwrap();
+    assert_eq!((m.running(1), m.armed(1)), (Some(c), Some(4)));
+    let call = |m: &mut Joined<20, CN, 3>, core: usize, call: Call| {
+        let out = m.step(JoinStep::Call { core, call }).unwrap();
+        m.check().unwrap();
+        out
+    };
+    // Unbound while it runs: its core has yet to hear.
+    let unbind = Call::Unbind { sched: at(TIME_C) };
+    assert_eq!(call(&mut m, 0, unbind), JoinOutcome::Waiting);
+    let bind = Call::BindSched {
+        thread: at(D),
+        sched: at(TIME_C),
+    };
+    assert_eq!(call(&mut m, 2, bind), JoinOutcome::Done);
+    let moved = Call::ConfigureBudget {
+        control,
+        sched: at(TIME_C),
+        budget: 4,
+        period: 20,
+        core: 2,
+    };
+    assert_eq!(call(&mut m, 2, moved), JoinOutcome::Done);
+    m.step(JoinStep::Yield { core: 2 }).unwrap();
+    m.check().unwrap();
+    assert_eq!((m.running(2), m.armed(2)), (Some(d), Some(4)));
+    assert_eq!(m.running(1), Some(c));
+    // Both run to the count their timers stand at.
+    m.step(JoinStep::Advance { to: 4 }).unwrap();
+    m.check().unwrap();
+    m.step(JoinStep::Expire { core: 1 }).unwrap();
+    m.check().unwrap();
+    assert_eq!(m.running(1), None);
+    assert_eq!(m.caps().left_of(time), Some(0));
+    assert_eq!(m.caps().filled_at(time), Some(20));
+    // The second has an empty budget under it and a timer whose
+    // count has come.
+    assert_eq!((m.running(2), m.armed(2)), (Some(d), Some(4)));
+    m.step(JoinStep::Expire { core: 2 }).unwrap();
+    m.check().unwrap();
+    assert_ne!(m.running(2), Some(d));
+    assert!(!m.caps().can_run(d) && !m.caps().can_run(c));
+    assert_eq!(m.caps().filled_at(time), Some(20));
+}
+
 /// The only thread of a core, out of time: the core halts and its
 /// timer wakes it when the period ends.
 #[test]
