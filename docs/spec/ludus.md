@@ -212,7 +212,7 @@ one place in Curia to set them.
 
 Shankar asked (2026-12-23) whether a persistent program could live on the GPU as an
 asynchronous scheduler, "an OS of sorts", facing the scene graph. The substance of that is
-adopted; the resident form is not, for now.
+adopted now; the resident form is stage 2, once the driver can put it to sleep.
 
 **Adopted.** The GPU owns the scene's per-frame bookkeeping. The worker appends accepted
 edits to an **edit ring** in GPU memory at any time. Once per presented frame a **scene
@@ -224,7 +224,7 @@ took from measurement ([§3.6](fresco-rendering-stack.md#36-where-scenegraph-tra
 GPU-side traversal tied host traversal on frame time with far less host CPU and bus
 traffic, on an Apple M4 under Metal; it has not been re-measured on RDNA4).
 
-**Not adopted: a program that never returns.** On RDNA4 with our driver today:
+**Not the starting point: a program that never returns.** On RDNA4 with our driver as it is today:
 
 | Concern | A resident kernel | Short passes per frame |
 |---|---|---|
@@ -241,11 +241,62 @@ enqueue further compute and mesh work without a host round trip. AMD ships it fo
 AMD-only extension. On our stack it would be compiler and driver work of our own, so it is
 a later tier, not a foundation.
 
-**Revisit when** one of these holds: a measurement on the R9700 traces frame time to
-dispatch overhead; CWSR and a long-running-compute queue class exist in our driver
-([gpu-arbitration.md](gpu-arbitration.md)); or our compiler grows a work-graph style
-enqueue. The edit ring and scene tables are the same data a resident kernel would use, so
-adopting one later changes the worker, not the scene API and not games.
+#### Driver-assisted sleep (stage 2)
+
+Shankar's follow-up (2026-12-23): we own the driver, so the driver can do the sleeping. That
+is right, and it removes the first three rows of the table as objections. The shader still
+cannot sleep, but it can ask to be put to sleep:
+
+1. The kernel finds its edit ring empty and raises an interrupt from shader code
+   (`s_sendmsg` with `MSG_INTERRUPT`, present in the RDNA instruction set; our compiler
+   already emits other `s_sendmsg` forms). This is its yield call.
+2. The driver's interrupt handler asks MES to suspend that queue. The CWSR trap handler
+   saves the kernel's waves to the queue's save area. The compute units are free.
+3. With no queue active the existing inactivity path lets the card enter GfxOff
+   ([game-mode.md §6.4](game-mode.md#64-driver-internal-demand-adaptive-smu-clocks-fail-closed-no-coupled-loop)).
+4. The worker appends an edit and rings a doorbell through the broker. The driver resumes
+   the queue, the waves are restored, and the kernel continues where it stopped.
+
+What it takes, in our own code:
+
+| Piece | State today |
+|---|---|
+| CWSR armed on RDNA4: the trap-handler shader, its TBA/TMA wiring, the save area | Save-area allocation and MQD plumbing exist, compiled out under `ATRIUM_MES12_CWSR_HW` until the handler is imported. Linux carries an MIT-licensed gfx12 handler (`cwsr_trap_handler_gfx12.asm`, about 1,700 lines) to work from. Game Mode needs CWSR anyway (Gap 3) |
+| Shader-raised interrupt routed to a per-queue yield | New: interrupt-handler source decode, a yield state per queue |
+| A long-running queue class | New, already listed as a gap ([gpu-arbitration.md §4](gpu-arbitration.md)): exempt from the 5 s hang clock, lower priority, and it must yield or complete a heartbeat fence within a bound, or it is treated as hung |
+| Wake through the broker | New F6 operation; the broker, not the game, rings the doorbell |
+| Compiler: a yield intrinsic, loops that never exit | New; today's validation assumes bounded loops |
+| gpusim: suspend, save and restore | New, so the path is tested before silicon |
+| R9700 validation: save and restore under load, suspend refused, loss while suspended | New gates |
+
+What stays a hardware or firmware limit:
+
+- **MES is AMD's closed firmware and does the suspending.** We have already seen it refuse
+  a suspend after a command-processor halt, where only a full reset recovered
+  ([gpu-security-model.md](gpu-security-model.md)). A resident kernel's recovery rests on
+  that path behaving.
+- **Save and restore covers compute waves.** The resident part must be compute; raster
+  passes stay ordinary bounded submissions.
+- **GfxOff entry and exit times are the power firmware's.** A kernel that wakes every few
+  milliseconds never lets the card gate, so the frame tick, not each edit, should be the
+  usual wake.
+- **A device-wide reset still interrupts every game.**
+
+What residence adds over stage 1 is register and local state kept across idle, no dispatch
+setup per wake, and a base for the kernel to schedule its own further work. The scene state
+already lives in tables, so stage 1 loses nothing by returning.
+
+#### The plan (D8)
+
+- **Stage 1, now.** The scene kernel is an event-driven pass: it runs while the edit ring
+  or the frame has work, within a bounded slice, and returns when idle. The broker
+  dispatches it on the frame tick or the worker's doorbell. Sleeping is returning.
+- **Stage 2, when CWSR is armed for Game Mode.** Build the yield interrupt, the
+  long-running queue class and the broker wake, and run the same scene kernel resident on
+  the R9700. Compare frame time, wake latency and idle power against stage 1, three runs
+  per arm. Keep whichever wins; the edit ring and tables are shared, so the scene API and
+  games do not change.
+- **Later tier.** Work-graph style enqueue in our compiler and driver.
 
 ## 6. Layer 3: the device interface
 
@@ -371,4 +422,4 @@ M0 and M1 can start now on a development host. M4 waits on the compiler gate in 
 | D5 | The first game for M4 | A small third-person or top-down 3D game with physics, chosen for what it exercises; Shankar's pick |
 | D6 | First real-time technique | **Raster first**, ray-traced shadows and reflections as a later tier; the path tracer stays the reference |
 | D7 | Game code language at the start | **Rust**, with the C ABI for `ludus-scene`; scripting later |
-| D8 | GPU-side scene kernel (§5.5) | **Short passes per frame over an edit ring**; no resident kernel until a revisit condition holds |
+| D8 | GPU-side scene kernel (§5.5) | **Stage 1 now** (event-driven passes over an edit ring); **stage 2** (resident kernel put to sleep and woken by the driver) built and measured once CWSR is armed |
