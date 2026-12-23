@@ -256,6 +256,19 @@ check "no console in stoad's session table" "0" "$(V "cat $B/stoa-state/meta.jso
 check "no console scrollback" "0" "$(V "find $B/stoa-state -name 'w*.txt' | wc -l" | tr -d ' ')"
 check "nor the mark it showed" "0" "$(V "grep -rl stay-mark $B/stoa-state | wc -l" | tr -d ' ')"
 
+echo "=== a planted symlink is never mounted over (CB-H1)"
+# The jail's root is the app's overlay: as the app's uid, move /atrium away
+# and plant the console's and Backup's mount points as links to a host
+# folder, then ask for a console again. portcullisd must mount nothing.
+AU=$(V "id -nu $SU")
+V "rm -rf /tmp/canary; mkdir -p /tmp/canary"
+PL=$(V "jexec -u $AU $JID /atrium/console/sh -c 'mv /atrium /atrium-moved && echo moved; mkdir -p /atrium/sockets && ln -s /tmp/canary /atrium/console && ln -s /tmp/canary /atrium/sockets/horreum && echo planted'" 2>&1 | tr '\n' ' ')
+echo "  as $AU in the app's tree: $PL"
+press 60 60
+sleep 8
+check "nothing is mounted on the planted target" "0" "$(V "mount -p | awk '\$2 == \"/tmp/canary\"' | wc -l" | tr -d ' ')"
+check "and nothing appeared in it" "0" "$(V "ls -A /tmp/canary | wc -l" | tr -d ' ')"
+
 V "pkill -f console_probe; pkill -f stay_probe; pkill -f atrium-term-socket; pkill -x stoad; pkill -x horreumd" >/dev/null 2>&1
 echo "console: $fails failed"
 [ "$fails" -eq 0 ]

@@ -67,24 +67,28 @@ pub const EXTRAS: &[(&str, &str)] = &[
     ("backup", "/usr/local/bin/backup"),
 ];
 
-/// Backup's socket folder on the host, which [`mount_backup`] shows a
-/// console.
+/// Backup's socket folder on the host, which launch shows, read-only, in
+/// the jail of an app that may have a console.
 pub const HORREUM_SOCKETS: &str = "/atrium/sockets/horreum";
 
 /// Copy `src` to `dst` when its bytes differ, root's and 0555, by rename.
 /// `src` must be root's and writable by no one else, or it is skipped.
 fn copy_extra(src: &Path, dst: &Path) -> io::Result<()> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let m = match std::fs::symlink_metadata(src) {
-        Ok(m) => m,
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(src) {
+        Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
+    let m = f.metadata()?;
     if !m.is_file() || m.uid() != 0 || m.mode() & 0o022 != 0 {
         eprintln!("portcullisd: {} isn't root's own file: not put in consoles", src.display());
         return Ok(());
     }
-    let new = std::fs::read(src)?;
+    let mut new = Vec::new();
+    f.read_to_end(&mut new)?;
     if std::fs::read(dst).ok().as_deref() == Some(new.as_slice()) {
         return Ok(());
     }
@@ -139,51 +143,24 @@ pub fn ensure_toolbox() -> io::Result<PathBuf> {
     Ok(dir)
 }
 
-/// Mount the toolbox in the jail at `jail_path` (once per jail run; the
-/// jail's teardown unmounts everything under its path).
-pub fn mount_toolbox(jail_path: &Path) -> Result<(), String> {
-    let dir = ensure_toolbox().map_err(|e| format!("the console's toolbox: {e}"))?;
-    let at = jail_path.join(IN_JAIL);
-    let mounted = Command::new("mount").arg("-p").output()
+/// Whether `at` is a mount point now, by `mount -p`: only read, never a
+/// mount made by path in the app's tree (CB-H1).
+fn mounted_at(at: &Path) -> bool {
+    Command::new("mount").arg("-p").output()
         .map(|o| String::from_utf8_lossy(&o.stdout).lines()
             .any(|l| l.split_whitespace().nth(1) == Some(at.to_str().unwrap_or(""))))
-        .unwrap_or(false);
-    if mounted {
-        return Ok(());
-    }
-    // Made by root through the union: lands in the overlay, root's.
-    std::fs::create_dir_all(&at).map_err(|e| format!("mkdir {}: {e}", at.display()))?;
-    let st = Command::new("mount").args(["-t", "nullfs", "-o", "ro"]).arg(&dir).arg(&at).status()
-        .map_err(|e| format!("mount: {e}"))?;
-    if !st.success() {
-        return Err(format!("mount the toolbox at {}: {st}", at.display()));
-    }
-    Ok(())
+        .unwrap_or(false)
 }
 
-/// Show Backup's socket in the app's jail at `jail_path`, read-only, while
-/// a console runs there (backup.md §13.13): horreumd answers the app's uid
-/// for its persona only, and only STATUS, LIST and NOW. The app's own
-/// processes see it too while it is mounted, with the same answers. No
-/// mount when horreumd's folder isn't there.
-pub fn mount_backup(jail_path: &Path) -> Result<(), String> {
-    let src = Path::new(HORREUM_SOCKETS);
-    if !src.is_dir() {
-        return Ok(());
+/// Whether the app's jail at `jail_path` was made with the toolbox (and,
+/// when horreumd's folder exists, Backup's socket): launch mounts both for
+/// an app that may have a console, before its code runs.
+pub fn has_toolbox(jail_path: &Path) -> Result<(), String> {
+    if !mounted_at(&jail_path.join(IN_JAIL)) {
+        return Err("the app was started without its console's tools: quit it and try again".into());
     }
-    let at = jail_path.join(HORREUM_SOCKETS.trim_start_matches('/'));
-    let mounted = Command::new("mount").arg("-p").output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).lines()
-            .any(|l| l.split_whitespace().nth(1) == Some(at.to_str().unwrap_or(""))))
-        .unwrap_or(false);
-    if mounted {
-        return Ok(());
-    }
-    std::fs::create_dir_all(&at).map_err(|e| format!("mkdir {}: {e}", at.display()))?;
-    let st = Command::new("mount").args(["-t", "nullfs", "-o", "ro,nosuid,noexec"]).arg(src).arg(&at).status()
-        .map_err(|e| format!("mount: {e}"))?;
-    if !st.success() {
-        return Err(format!("mount Backup's socket at {}: {st}", at.display()));
+    if Path::new(HORREUM_SOCKETS).is_dir() && !mounted_at(&jail_path.join(HORREUM_SOCKETS.trim_start_matches('/'))) {
+        eprintln!("portcullisd: {}: no Backup socket in this run (horreumd came after the app)", jail_path.display());
     }
     Ok(())
 }
@@ -207,7 +184,7 @@ fn jid_of(name: &str) -> Option<i32> {
 
 /// The console jail for `app_id` on `jail_path`, `owner`'s instance:
 /// joined if it runs, made if not. The toolbox must already be mounted
-/// there ([`mount_toolbox`]).
+/// there ([`has_toolbox`]).
 pub fn console_jail(app_id: &str, owner: &str, jail_path: &Path) -> Result<i32, String> {
     use crate::launch;
     let name = console_jail_name(app_id);

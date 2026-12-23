@@ -4459,11 +4459,8 @@ fn handle_console(uid: u32, owner: &str, app_id: &str, activation: [u8; 16], tab
             return refuse(format!("no group for uid {app_uid}"));
         };
         let app_root = PathBuf::from(launch::JAILS_DIR).join(app_id);
-        if let Err(why) = console::mount_toolbox(&app_root) {
+        if let Err(why) = console::has_toolbox(&app_root) {
             return refuse(why);
-        }
-        if let Err(why) = console::mount_backup(&app_root) {
-            eprintln!("portcullisd: {app_id}'s console: {why}; it goes without Backup");
         }
         // The shell goes in the console jail beside the app's, never in the
         // app's own (dev-tools-plan.md M0, P1): the app keeps its class.

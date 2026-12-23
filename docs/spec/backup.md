@@ -1128,16 +1128,21 @@ crate's tests build on Linux:
   replaced. A reply is refused by its header past 1 MiB. horreumd answers
   the command as the caller it is: the login shell sees every persona,
   and a persona's console sees only its own persona.
-- Consoles (2026-12-23): when portcullisd opens an app's console it puts
-  the host's `/usr/local/bin/backup` in the console's toolbox (if it is
-  root's and writable by no one else) and mounts `/atrium/sockets/horreum`
-  read-only in the app's jail. horreumd answers the app's uid for its
+- Consoles (2026-12-23): when portcullisd launches an app that may have a
+  console, it puts the host's `/usr/local/bin/backup` in the console's
+  toolbox (if it is root's and writable by no one else) and has jaild
+  mount the toolbox and `/atrium/sockets/horreum` read-only in the app's
+  jail as it makes it, before the app's code runs. They stay until the
+  jail's teardown, on purpose. Nothing is ever mounted later by path in
+  the app's tree, which the app can rename and plant links in (review
+  CB-H1: the toolbox used to be mounted at the console's first open). horreumd answers the app's uid for its
   persona only, so the app's own processes, which see the socket too while
   it is mounted, get no more than the console. Workspaces don't get it.
   `backup` is dynamically linked against what an Atrium app's root
   carries, so it runs in a Rust app's console. `scripts/vm-console-check.sh`
-  checks the mount, `backup status` reaching horreumd and `backup restore`
-  pointing to Files.
+  checks the mount, `backup status` reaching horreumd, `backup restore`
+  pointing to Files, and that a link the app plants for either mount point
+  gets nothing mounted on its target.
 - 40 horreum tests. 8 more planted faults were tried and all were caught
   after one test was sharpened (a reply header past the bound must be
   refused without waiting for the body).

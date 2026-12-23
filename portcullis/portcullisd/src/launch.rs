@@ -882,6 +882,20 @@ fn launch_inner(
      * types gets its own directory of the channel hub, and only its own,
      * at /atrium/sockets/opens. Made before the mount, so the source exists. */
     let mut jc = jc;
+    /* ★ An app that may have a console gets the console's toolbox and
+     * Backup's socket now, read-only, made by jaild before any of the
+     * app's code runs. Never later by path: the jail's root is the app's
+     * overlay, which the app can rename and plant symlinks in (CB-H1). */
+    if no_console(&manifest).is_none() {
+        match crate::console::ensure_toolbox() {
+            Ok(t) => jc.add_mount(&t, &jail_path.join(crate::console::IN_JAIL), "nullfs", &["ro"]),
+            Err(e) => eprintln!("portcullisd: {app_id}: the console's toolbox: {e}; no console for this run"),
+        }
+        let h = Path::new(crate::console::HORREUM_SOCKETS);
+        if h.is_dir() {
+            jc.add_mount(h, &jail_path.join(crate::console::HORREUM_SOCKETS.trim_start_matches('/')), "nullfs", &["ro"]);
+        }
+    }
     /* A persona whose `vpn` names a profile (vpn.md §9.7): the instance's
      * network goes in that profile's route domain, whether or not the
      * tunnel is up. Down, the table is empty and the instance reaches
