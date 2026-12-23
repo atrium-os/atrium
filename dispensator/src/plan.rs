@@ -444,10 +444,12 @@ impl Planner {
     /// destroyed, loudly. Only once two calls in a row agree, so an event
     /// still on its way is not raced.
     pub fn reconcile_disks<'a>(&mut self, names: impl IntoIterator<Item = &'a str>) -> Vec<Op> {
-        let present: std::collections::BTreeSet<&str> = names.into_iter()
-            .filter(|n| self.rules.match_whole_disk(n).is_some() || self.rules.match_partition(n).is_some())
-            .collect();
-        let known: std::collections::BTreeSet<String> = self.whole.iter().chain(&self.parts).cloned().collect();
+        // Only names a disk rule takes: `parts` also notes partitions of
+        // disks no rule matches (the boot disk's vtbd0p1), which are none
+        // of ours to start or stop.
+        let ours = |n: &str| self.rules.match_whole_disk(n).is_some() || self.rules.match_partition(n).is_some();
+        let present: std::collections::BTreeSet<&str> = names.into_iter().filter(|n| ours(n)).collect();
+        let known: std::collections::BTreeSet<String> = self.whole.iter().chain(&self.parts).filter(|n| ours(n)).cloned().collect();
         let mut missed: Vec<(String, &str)> = present.iter().filter(|n| !known.contains(**n)).map(|n| (n.to_string(), "CREATE"))
             .chain(known.iter().filter(|n| !present.contains(n.as_str())).map(|n| (n.clone(), "DESTROY")))
             .collect();
@@ -958,8 +960,11 @@ fuse_mount     = "/media/{part}"
         }
         let ev = |k: &str, n: &str| format!("!system=GEOM subsystem=DEV type={k} cdev={n}");
         assert!(matches!(p.line(&ev("CREATE", "da0s1")).as_slice(), [Op::StartDriver { .. }]));
-        // In agreement: nothing.
-        assert!(p.reconcile_disks(["da0", "da0s1", "ada0p1"]).is_empty());
+        // In agreement: nothing; a disk no rule takes is never ours, though
+        // its partition was seen at start and is gone from /dev now.
+        p.disks_present(["vtbd0p1"]);
+        assert!(p.reconcile_disks(["da0s1", "ada0p1"]).is_empty());
+        assert!(p.reconcile_disks(["da0s1", "ada0p1"]).is_empty(), "vtbd0p1 is not ours");
         // da0s1's DESTROY and da1s1's CREATE were lost: the first look only
         // notes them, the second acts.
         assert!(p.reconcile_disks(["da1", "da1s1"]).is_empty(), "once is not enough");
