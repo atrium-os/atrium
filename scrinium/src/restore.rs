@@ -277,17 +277,6 @@ fn restore_into(
         .open(dir)
         .map_err(|e| format!("Files can't open this folder: {}", words(&e)))?;
     let (f, made) = crate::fs::create_new_folder(dir, name).map_err(|e| format!("Files couldn't make the new folder: {}", words(&e)))?;
-    // The person's group writes it, as the kernel's restore asks of a
-    // folder Files makes for the person (its uid isn't hers).
-    // SAFETY: fchmod on a descriptor this function owns.
-    if unsafe { libc::fchmod(f.as_raw_fd(), 0o770) } != 0 {
-        let e = std::io::Error::last_os_error();
-        if let Ok(c) = std::ffi::CString::new(made.as_bytes()) {
-            // SAFETY: a live directory descriptor and a NUL-ended name.
-            unsafe { libc::unlinkat(parent.as_raw_fd(), c.as_ptr(), libc::AT_REMOVEDIR) };
-        }
-        return Err(format!("Files couldn't open the new folder to the person's group: {}", words(&e)));
-    }
     let req = Request::Restore { disk, persona, folder, generation, into: made.clone() };
     let r = horreum::cli::restore_with(sock, &req, f, limit, &|c| {
         if let (Ok(mut slot), Ok(c)) = (running.lock(), c.try_clone()) {

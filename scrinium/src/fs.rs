@@ -241,10 +241,20 @@ pub fn create_new_folder(dir: &Path, name: &str) -> io::Result<(std::fs::File, S
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     publish_name(name, |candidate| {
         let path = dir.join(candidate);
-        std::fs::DirBuilder::new().mode(0o755).create(&path)?;
+        std::fs::DirBuilder::new().mode(0o770).create(&path)?;
         // Made just now by us; opened without following anything put there since.
-        std::fs::OpenOptions::new().read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(&path)
+        let f = std::fs::OpenOptions::new().read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(&path)?;
+        // The person's group writes it (Files' uid isn't hers; a restore
+        // into it needs that too): 0770 whatever the umask took off.
+        use std::os::fd::AsRawFd;
+        // SAFETY: fchmod on a descriptor owned here.
+        if unsafe { libc::fchmod(f.as_raw_fd(), 0o770) } != 0 {
+            let e = io::Error::last_os_error();
+            let _ = std::fs::remove_dir(&path);
+            return Err(e);
+        }
+        Ok(f)
     })
 }
 
@@ -747,6 +757,8 @@ mod tests {
         let (f, n) = create_new_folder(&d, "photos").unwrap();
         assert_eq!(n, "photos (3)", "the taken name and the link are both passed over");
         assert!(f.metadata().unwrap().is_dir());
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(f.metadata().unwrap().permissions().mode() & 0o7777, 0o770, "the person's group writes it");
         assert_eq!(std::fs::read_dir(d.join(&n)).unwrap().count(), 0);
         assert_eq!(std::fs::read(d.join("photos/kept")).unwrap(), b"x");
         assert!(create_new_folder(&d, "..").is_err() && create_new_folder(&d, ".ssh").is_err() && create_new_folder(&d, "a/b").is_err());

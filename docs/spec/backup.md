@@ -1274,7 +1274,7 @@ group that the group may write (never root's group), checked at step 1
 and again under the lock at step 5 (`tessera_bk_restore_target_ok`,
 review BR-H1); step 5 already gives the folder the version root's owner,
 so it ends the person's and horreumd chowns nothing. Files makes the
-folder 0770 (the person's group writes it) before it hands it over. The folder must still
+folder 0770 (the person's group writes it), as for any New Folder. The folder must still
 be empty at step 5 (ENOTEMPTY otherwise). horreumd words a restore's EPERM as the
 folder or the disk (`service::restore_words`).
 
