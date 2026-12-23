@@ -1,0 +1,14 @@
+[package]
+name        = "ludus-render"
+version     = "0.1.0"
+edition     = "2021"
+license     = "MIT OR Apache-2.0"
+publish     = false
+description = "Ludus real-time renderer: the scene worker's layer 2, over a small device interface with a Vulkan backend"
+
+[dependencies]
+ash       = "0.38"
+fresco-3d = { path = "../fresco-3d" }
+
+[dev-dependencies]
+fresco-protocol = { path = "../fresco-protocol" }

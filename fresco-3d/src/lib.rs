@@ -10,7 +10,7 @@ use fresco_protocol::{scene_ops::ATRIUM_CORE_MESH, SceneNodeSetPayload};
 use serde::{Deserialize, Serialize};
 
 mod render;
-pub use render::{frame_at, HEIGHT, MAX_EXTENT, WIDTH};
+pub use render::{frame_at, primary_at, HEIGHT, MAX_EXTENT, WIDTH};
 
 pub const HELLO: u16 = 1;
 pub const QUIT: u16 = 2;
