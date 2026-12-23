@@ -95,6 +95,11 @@ pub trait Cpu {
     fn load_word(&self, at: u64) -> u64;
     /// Write one.
     fn store_word(&mut self, at: u64, word: u64);
+    /// Read four bytes of configuration space at a physical address
+    /// that is a multiple of 4, through the kernel's device region.
+    /// The machine asks only for addresses the boot kept for it,
+    /// which the boot read there itself.
+    fn load_config(&self, at: u64) -> u32;
     /// Read the register at `offset` of the IOMMU whose registers
     /// begin at `unit`, through the kernel's device region. All ones
     /// for an offset that is no register's.
@@ -187,6 +192,10 @@ pub struct Setup<'a> {
     /// ([`iommu::Function::word`]), and how many words. `None` where
     /// no group of devices is ever attached to a domain.
     pub functions: Option<(u64, u32)>,
+    /// Where what is read again of a group's path is kept, two words
+    /// each ([`crate::pci::Watch::words`]), and how many. `None`
+    /// where no group is ever attached.
+    pub watches: Option<(u64, u32)>,
 }
 
 /// One core's hardware, as the kernel sees it.
@@ -219,6 +228,7 @@ pub struct Machine<C> {
     /// The highest number a wait was queued with.
     asked: u64,
     functions: Option<(u64, u32)>,
+    watches: Option<(u64, u32)>,
     broken: Option<Broken>,
 }
 
@@ -264,6 +274,7 @@ impl<C: Cpu> Machine<C> {
             learned: None,
             asked: 0,
             functions: setup.functions,
+            watches: setup.watches,
             broken: None,
         })
     }
@@ -432,6 +443,44 @@ impl<C: Cpu> Machine<C> {
                 .and_then(|word| word.checked_shr(u32::from(*n % 64)))
                 .is_some_and(|bits| bits & 1 == 1)
         })
+    }
+}
+
+impl<C: Cpu> Machine<C> {
+    /// Whether what stands between the devices of `group` and the
+    /// others reads as it did at boot (hardware layer design §5e,
+    /// H5-14): every word kept for the group is read again, at most
+    /// [`crate::pci::MOST_WATCHED`] of them. `false` too for a
+    /// machine that was given nothing to read, and for a list that
+    /// does not read as one, which also breaks the machine.
+    pub fn path_stands(&mut self, group: u16) -> bool {
+        let Some((at, count)) = self.watches else {
+            return false;
+        };
+        let mut read = 0u16;
+        for n in 0..u64::from(count) {
+            let words = n
+                .checked_mul(16)
+                .and_then(|offset| at.checked_add(offset))
+                .and_then(|first| Some((first, first.checked_add(8)?)))
+                .map(|(first, second)| [self.cpu.load_word(first), self.cpu.load_word(second)]);
+            let Some(watch) = words.and_then(crate::pci::Watch::read) else {
+                self.fail(Broken::BadObject);
+                return false;
+            };
+            if watch.group != group {
+                continue;
+            }
+            read = read.saturating_add(1);
+            if read > crate::pci::MOST_WATCHED {
+                self.fail(Broken::BadObject);
+                return false;
+            }
+            if !watch.holds(self.cpu.load_config(watch.at)) {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -751,6 +800,9 @@ mod tests {
         fn load_register(&self, unit: u64, offset: u64) -> u64 {
             self.load_word(unit + offset)
         }
+        fn load_config(&self, at: u64) -> u32 {
+            self.load_word(at) as u32
+        }
         fn store_register(&mut self, unit: u64, offset: u64, word: u64) {
             self.store_word(unit + offset, word);
         }
@@ -782,6 +834,7 @@ mod tests {
                 barrier: true,
                 units,
                 functions: None,
+                watches: None,
             },
         )
         .unwrap()
@@ -904,6 +957,7 @@ mod tests {
                 barrier: true,
                 units: &[],
                 functions: None,
+                watches: None,
             },
         )
         .unwrap();
@@ -919,6 +973,115 @@ mod tests {
         assert_eq!(took(&mut m), [Did::Restore(area, 0x7)]);
     }
 
+    /// When a device of a group is attached, every word kept for the
+    /// group at boot is read again and no word of another group; one
+    /// that reads otherwise in a bit that counts says the path does
+    /// not stand. A machine given no list says so of every group: it
+    /// cannot know. A list that does not read as one breaks the
+    /// machine.
+    #[test]
+    fn a_groups_path_stands_while_every_word_kept_for_it_reads_as_it_did() {
+        use crate::pci::Watch;
+        const KEPT: u64 = 0x7200_0000;
+        const CONFIG: u64 = 0xe000_0000;
+        let watches = [
+            (1u16, CONFIG, u32::MAX, 0x11e8_1234u32),
+            (1, CONFIG + 0x0c, 0x00ff_0000, 0),
+            (2, CONFIG + 0x1000, u32::MAX, 0x0001_1022),
+            (2, CONFIG + 0x1104, 0xffff_0000, 0x001f_0000),
+            (2, CONFIG + 0x2000, 0xffff, 0xffff),
+        ];
+        let made = |count: u32| {
+            let mut m = Machine::new(
+                Recorder::default(),
+                &Setup {
+                    core: 0,
+                    cores: &IDS,
+                    kernel_root: KERNEL_ROOT,
+                    mask: MASK,
+                    fresh: FRESH,
+                    saved_word: SAVED_WORD,
+                    barrier: true,
+                    units: &[UNIT],
+                    functions: None,
+                    watches: Some((KEPT, count)),
+                },
+            )
+            .unwrap();
+            for (n, (group, at, mask, value)) in (0u64..).zip(watches) {
+                let [first, second] = Watch {
+                    group,
+                    at,
+                    mask,
+                    value,
+                }
+                .words()
+                .unwrap();
+                m.cpu_mut().words.insert(KEPT + 16 * n, first);
+                m.cpu_mut().words.insert(KEPT + 16 * n + 8, second);
+            }
+            // Configuration space as it was at boot, with bits set
+            // that do not count.
+            let config = &mut m.cpu_mut().words;
+            config.insert(CONFIG, 0x11e8_1234);
+            config.insert(CONFIG + 0x0c, 0xff00_ffff);
+            config.insert(CONFIG + 0x1000, 0x0001_1022);
+            config.insert(CONFIG + 0x1104, 0x001f_001f);
+            config.insert(CONFIG + 0x2000, 0xffff_ffff);
+            m
+        };
+        let mut m = made(5);
+        assert!(m.path_stands(1) && m.path_stands(2));
+        // A group nothing is kept for has nothing that changed.
+        assert!(m.path_stands(0));
+        assert!(took(&mut m).is_empty(), "nothing is written");
+        // Each word of group 2, changed in a bit that counts.
+        for (at, now) in [
+            (CONFIG + 0x1000, 0x0002_1022u64),
+            (CONFIG + 0x1104, 0x001d_001f),
+            (CONFIG + 0x2000, 0x1234_8086),
+        ] {
+            let mut m = made(5);
+            m.cpu_mut().words.insert(at, now);
+            assert!(!m.path_stands(2), "{at:#x}");
+            assert!(m.path_stands(1), "{at:#x}");
+            assert_eq!(m.broken(), None);
+        }
+        let mut m = made(5);
+        m.cpu_mut().words.insert(CONFIG + 0x0c, 0x0080_0000);
+        assert!(!m.path_stands(1) && m.path_stands(2));
+        // Only as many words as the boot said are a list.
+        let mut m = made(3);
+        m.cpu_mut().words.insert(CONFIG + 0x1104, 0);
+        assert!(m.path_stands(2));
+        // No list: no group's path is known to stand.
+        let mut none = machine(0, &[UNIT]);
+        assert!(!none.path_stands(0) && !none.path_stands(1));
+        assert_eq!(none.broken(), None);
+        // A word that is no watch.
+        let mut m = made(5);
+        m.cpu_mut().words.insert(KEPT + 16, 0);
+        assert!(!m.path_stands(2));
+        assert_eq!(m.broken(), Some(Broken::BadObject));
+        // More words for one group than a group can have.
+        let mut m = made(200);
+        let [first, second] = Watch {
+            group: 7,
+            at: CONFIG,
+            mask: u32::MAX,
+            value: 0x11e8_1234,
+        }
+        .words()
+        .unwrap();
+        for n in 5..200u64 {
+            m.cpu_mut().words.insert(KEPT + 16 * n, first);
+            m.cpu_mut().words.insert(KEPT + 16 * n + 8, second);
+        }
+        assert!(m.path_stands(1));
+        assert!(!m.path_stands(7));
+        assert_eq!(m.broken(), Some(Broken::BadObject));
+    }
+
     #[test]
     fn a_machine_is_made_only_for_a_core_there_is() {
         let setup = |core, cores: &'static [u32], kernel_root| Setup {
@@ -931,6 +1094,7 @@ mod tests {
             barrier: true,
             units: &[],
             functions: None,
+            watches: None,
         };
         let made = |s: Setup<'_>| Machine::new(Recorder::default(), &s).is_some();
         assert!(made(setup(2, &IDS, KERNEL_ROOT)));
@@ -944,6 +1108,7 @@ mod tests {
         let with = |n: usize| Setup {
             units: &units[..n],
             functions: None,
+            watches: None,
             ..setup(0, &IDS, KERNEL_ROOT)
         };
         assert!(Machine::new(Recorder::default(), &with(8)).is_some());

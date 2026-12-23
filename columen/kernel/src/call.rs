@@ -232,6 +232,7 @@ fn invoke<M: Mem>(
     (on, at): (SlotName, SlotAddr),
     method: Method,
     m: &Message,
+    stands: impl FnOnce(u16) -> bool,
 ) -> Result<Progress, Stop> {
     let done = |()| Progress::Done;
     match method {
@@ -326,7 +327,10 @@ fn invoke<M: Mem>(
             let group = u16::try_from(m.value(0)?).map_err(|_| Error::BadArgument)?;
             k.issue_device(on, group, m.slot(k, root, 1)?).map(done)
         }
-        Method::DmaDomainAttach => k.attach(on, m.slot(k, root, 0)?).map(done),
+        // Whether the group's path is as it was at boot is read from
+        // the devices inside the call, when nothing else refuses it
+        // (H5-14).
+        Method::DmaDomainAttach => k.attach(on, m.slot(k, root, 0)?, stands).map(done),
         Method::DmaDomainDetach => k.detach_from(on, m.slot(k, root, 0)?).map(done),
         Method::SchedControlConfigure => {
             let time = match m.value(1)? {
@@ -352,6 +356,7 @@ fn make<M: Mem>(
     r: &Registers,
     other: &mut impl FnMut(&Kernel<M>, &Registers) -> bool,
     unknown: &mut Option<u64>,
+    stands: impl FnOnce(u16) -> bool,
 ) -> Result<Progress, Stop> {
     let number = register(r, TRAP);
     let Some(trap) = Trap::from_raw(number) else {
@@ -391,7 +396,7 @@ fn make<M: Mem>(
                 Reach::Use => name,
                 on => k.resolve(root, at, on)?,
             };
-            invoke(k, root, (name, at), method, &message)
+            invoke(k, root, (name, at), method, &message, stands)
         }
         Trap::ReplyRecv | Trap::Recv | Trap::Send | Trap::Signal | Trap::Wait => {
             Err(Error::Unsupported.into())
@@ -470,10 +475,12 @@ pub fn entered<M: Mem, C: Cpu>(
     };
     let mut judged = Trapped::Call;
     let mut unknown = None;
-    let ran = k.run(core, hw, |k| {
+    let ran = k.run_with(core, hw, |k, hw| {
         judged = k.judge_trap(at, CALL_LENGTH)?;
         match judged {
-            Trapped::Call => make(k, &registers, &mut other, &mut unknown),
+            Trapped::Call => make(k, &registers, &mut other, &mut unknown, |group| {
+                hw.path_stands(group)
+            }),
             Trapped::Dispatch(_) | Trapped::Fault => Ok(Progress::Done),
         }
     });

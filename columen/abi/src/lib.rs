@@ -592,6 +592,10 @@ numbered! {
         BadImage = 31, "BadImage";
         /// The page table still holds entries.
         NotEmpty = 32, "NotEmpty";
+        /// What stands between a device and the other devices is no
+        /// longer as the kernel found it at boot: the device is not
+        /// put behind a domain.
+        PathChanged = 33, "PathChanged";
     }
 }
 

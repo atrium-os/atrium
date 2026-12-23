@@ -102,6 +102,44 @@ fn attaching_needs_both_capabilities_with_the_write_right() {
     s.check().unwrap();
 }
 
+/// A device whose group's path is not as it was at boot is not put
+/// behind a domain, and nothing changes; when the path is as it was
+/// again, it is. What is refused for another reason is refused for
+/// that reason: the machine is asked last. A device already attached
+/// stays so whatever its path does (hardware layer design H5-14).
+#[test]
+fn a_device_whose_path_changed_is_not_attached() {
+    let (mut s, [a, b, _]) = world();
+    let group = |s: &S, slot| s.group_of(obj_of(s, slot)).unwrap();
+    let (first, second) = (group(&s, a), group(&s, b));
+    assert_ne!(first, second);
+    ok(s.attach(root(DOMAIN), b));
+    s.path_moved(first, true);
+    s.path_moved(second, true);
+    assert!(s.path_has_moved(first) && s.path_has_moved(second));
+    let before = s.clone();
+    assert_eq!(s.attach(root(DOMAIN), a), Err(Error::PathChanged));
+    assert_eq!(s.attach(root(OTHER), a), Err(Error::PathChanged));
+    assert!(s == before, "a refusal changes nothing");
+    assert_eq!(s.attached_to(obj_of(&s, a)), None);
+    // Refused for what the call itself says first.
+    assert_eq!(s.attach(root(DOMAIN), b), Err(Error::AlreadyMapped));
+    assert_eq!(s.attach(a, a), Err(Error::WrongKind));
+    ok(s.copy(a, root(6), Rights::READ));
+    assert_eq!(s.attach(root(DOMAIN), root(6)), Err(Error::NoRights));
+    // The one attached before stays, and can be taken away.
+    assert_eq!(s.attached_to(obj_of(&s, b)), Some(obj_of(&s, root(DOMAIN))));
+    ok(s.detach_from(root(DOMAIN), b));
+    assert_eq!(s.attach(root(DOMAIN), b), Err(Error::PathChanged));
+    // One group's path is one group's.
+    s.path_moved(second, false);
+    ok(s.attach(root(DOMAIN), b));
+    assert_eq!(s.attach(root(DOMAIN), a), Err(Error::PathChanged));
+    s.path_moved(first, false);
+    ok(s.attach(root(DOMAIN), a));
+    s.check().unwrap();
+}
+
 /// A device is attached to one domain at most; a domain may have
 /// several. Detaching names the domain the device is attached to.
 #[test]

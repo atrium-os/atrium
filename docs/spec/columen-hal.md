@@ -1389,8 +1389,52 @@ the review.
   every unit is on, was told to forget and has answered: the loader
   used to open them before the kernel ran, which is what showed
   C-H5-24 and then hid behind Q-37.
-- Still open here (C-H5-9): the group's path is not read again at
-  `Attach` (H5-14).
+- *`Attach` reads the group's path again (H5-14, C-H5-9).* At boot,
+  for every group that is given out, the kernel keeps what it read of
+  everything that puts the group's devices apart from the others
+  (`pci::watches`): of each function of the group, of each function
+  of the same devices and of each bridge on the way to one, which
+  function it is (vendor and device), the header's layout with the
+  bit for more functions, a bridge's three bus numbers, what its
+  access control has switched on (the bit that refuses translated
+  requests among them), and that a port does not take the device
+  below it for one of many functions (ARI); that the functions of its
+  devices that are not there are not there; and that nothing is where
+  nothing was behind a bridge of the group below which requests turn
+  round. Each is four bytes of configuration space, a mask and a
+  value, two words kept after the functions' words (512 KiB for the
+  most there can be). `DmaDomain.Attach` reads the group's words
+  again, inside the call and under the kernel's lock, when nothing
+  else refuses the call and before anything is changed
+  (`Machine::path_stands`, asked by `Kernel::attach` through its
+  `stands` argument; `kernel/src/call.rs`). A word that reads
+  otherwise refuses the call with `PathChanged`: nothing is changed,
+  the IOMMU is told nothing, and the device stays blocked. A device
+  attached before its path changed stays attached: the kernel looks
+  when it is asked to let a device through and at no other time, and
+  taking it away then is the root task's to do. The bound is said:
+  at most 128 reads for one `Attach`, each a read of configuration
+  space through the device region (and a scan of the kept words, in
+  memory). A group that would need more is not given out, like a
+  group the firmware asks memory for, and is counted on the same
+  boot line; so is a group with a bus behind one of its bridges that
+  configuration space does not reach, and a group below a port that
+  has ARI forwarding on (its further functions are not walked).
+  What is not watched: a device that appears beside the group on a
+  bus where devices are apart anyway is no part of the group; the
+  firmware's table of aliases does not change. The model has the
+  fact as a bit for each group that the machine sets
+  (`State::path_moved`), `attach` refuses with `PathChanged`, and
+  the lockstep run changes paths at random and compares the answers;
+  in it the kernel is seen to ask once, and for the device's group.
+  Host tests: `a_groups_path_is_read_again_and_any_change_of_it_is_seen`
+  (twelve changes, each breaking exactly the groups it matters to),
+  `a_group_whose_path_cannot_be_read_again_is_not_given_out`,
+  `a_groups_path_stands_while_every_word_kept_for_it_reads_as_it_did`,
+  the model's `a_device_whose_path_changed_is_not_attached` and the
+  lockstep case `a_device_whose_path_changed_is_not_put_behind_a_domain`.
+  Not shown in an emulator: nothing there changes a path under the
+  kernel (a hot-plug test is owed with a machine that can).
 - *A group is issued again only when the IOMMU has answered.* The kernel
   keeps, beside each group's header, the number of the record that last told
   the IOMMU where the group stands. While the IOMMU has yet to answer that

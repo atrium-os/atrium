@@ -1047,7 +1047,8 @@ pub fn boot<P: Platform>(
             let units = u64::try_from(found.units().len()).map_err(|_| Stopped::NoMemory)?;
             let bytes = units
                 .saturating_mul(iommu::UNIT_MEMORY)
-                .saturating_add(iommu::FUNCTION_MEMORY);
+                .saturating_add(iommu::FUNCTION_MEMORY)
+                .saturating_add(iommu::WATCH_MEMORY);
             let Some(memory) = free.take(bytes, PAGE) else {
                 say!("columen: STOP not enough free memory for the IOMMUs' tables");
                 return Err(Stopped::NoMemory);
@@ -1067,11 +1068,13 @@ pub fn boot<P: Platform>(
                         started.functions,
                         started.groups
                     );
-                    // Loud: on a machine whose firmware asks this for
-                    // every device, nothing can be driven.
+                    // Loud: on a machine whose firmware asks memory
+                    // mapped as it is for every device, or whose
+                    // groups' paths cannot be read again at `Attach`
+                    // (H5-14), nothing can be driven.
                     if started.withheld != 0 {
                         say!(
-                            "columen: {} functions are never given to a driver, the firmware wants memory mapped as it is for them; {} groups are given",
+                            "columen: {} functions are never given to a driver: memory mapped as is, or a path not read again; {} groups are given",
                             started.withheld,
                             started.places
                         );

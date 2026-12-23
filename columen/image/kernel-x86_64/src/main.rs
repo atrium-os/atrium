@@ -691,7 +691,7 @@ extern "sysv64" fn arrived(handed: u64) -> ! {
             }
         }
     };
-    let (units, functions) = columen_kernel::iommu::driven(facts.started.as_ref());
+    let (units, functions, watches) = columen_kernel::iommu::driven(facts.started.as_ref());
     let setup = Setup {
         core: wake.number,
         cores: wake.ids.get(..wake.count).unwrap_or(&[]),
@@ -702,6 +702,7 @@ extern "sysv64" fn arrived(handed: u64) -> ! {
         barrier: facts.barrier,
         units,
         functions,
+        watches,
     };
     let memory = machine.core.memory();
     let local = Hw::new(machine.core, &setup).and_then(|hw| {
@@ -1036,7 +1037,7 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
         *to = from.apic;
     }
     let facts = booted.facts;
-    let (units, functions) = columen_kernel::iommu::driven(facts.started.as_ref());
+    let (units, functions, watches) = columen_kernel::iommu::driven(facts.started.as_ref());
     let setup = Setup {
         core: facts.core,
         cores: ids.get(..count).unwrap_or(&[]),
@@ -1047,9 +1048,11 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
         barrier: facts.barrier,
         // The units the boot started, and the functions behind them:
         // what a group's entries are written from when a device is
-        // given out (H5-7).
+        // given out (H5-7), and what is read again of a group's
+        // path when one is (H5-14).
         units,
         functions,
+        watches,
     };
     // The smoke image that shows a device's interrupt arriving where
     // nothing holds it back: the third word of every entry, which

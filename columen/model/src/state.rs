@@ -359,6 +359,9 @@ pub enum Error {
     ReplyUsed,
     /// The wait was ended by suspending the thread.
     Cancelled,
+    /// What stands between a device and the other devices is not as
+    /// it was at boot.
+    PathChanged,
     /// The model found its own state inconsistent. Never returned when the
     /// invariants hold; the proofs exist to show this cannot be reached.
     Internal,
@@ -679,6 +682,10 @@ pub struct State<const OBJS: usize, const CN: usize> {
     /// How many groups of devices the machine has: a `Device` is
     /// issued for a group below this number, and for no other.
     pub(crate) groups: u16,
+    /// The groups whose path is not as it was at boot, a bit each: a
+    /// fact of the machine and not of the kernel, which reads it at
+    /// `attach` and at no other time.
+    pub(crate) moved: [u64; 4],
 }
 
 impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
@@ -738,6 +745,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             clock: 1,
             cnode_bits: CNODE_BITS,
             groups: 0,
+            moved: [0; 4],
         };
         *s.obj_mut(Self::ROOT_CNODE)? = Obj {
             kind: Some(Kind::CNode),
