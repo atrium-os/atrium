@@ -34,7 +34,7 @@ pub const PERSISTENT_REGISTRY: &str = "/var/db/atrium/app-registry";
 /// range sits inside jaild's policy uid window (`1000..=65000`); 50000+ is the
 /// reserved app sub-range, well above typical human uids.
 pub const APP_UID_BASE: u32 = 50_000;
-/// The top of the app uid range, jaild's window's end; system services'
+/// The last app uid (jaild's window ends here, inclusive); system services'
 /// uids (`_arca` 65020, …) are above it.
 pub const APP_UID_TOP: u32 = 65_000;
 

@@ -208,10 +208,10 @@ pub fn stray_owner(dir: &Path, app: u32) -> Option<u32> {
 }
 
 /// Whether `old` may be taken for an earlier uid of `app`: an app uid
-/// (`base..top`, never a system service's, which sit above `top`) that
+/// (`base..=top`, as jaild's window, never a system service's, which sit above `top`) that
 /// the registry binds to no other app (`bound_to`).
 pub fn earlier_app_uid(old: u32, base: u32, top: u32, bound_to: Option<&str>, app: &str) -> bool {
-    (base..top).contains(&old) && bound_to.is_none_or(|a| a == app)
+    (base..=top).contains(&old) && bound_to.is_none_or(|a| a == app)
 }
 
 #[cfg(test)]
@@ -281,7 +281,8 @@ mod tests {
         assert!(ok(50_001, Some("org.atrium.clock")));
         assert!(!ok(50_001, Some("org.atrium.mail")), "another app's");
         assert!(!ok(65_020, None), "_arca, a service");
-        assert!(!ok(65_000, None) && !ok(1_001, None) && !ok(49_999, None));
+        assert!(ok(65_000, None), "the window's last uid");
+        assert!(!ok(65_001, None) && !ok(1_001, None) && !ok(49_999, None));
     }
 
     #[test]
