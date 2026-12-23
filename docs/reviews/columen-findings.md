@@ -3877,15 +3877,39 @@ Review of 2de36fe (no High). Asked for and built:
     kernel boot test loads and stores it and is refused). Not
     shown: an overflow in an emulator (quirk Q-38); a fault of a
     unit's own on a machine.
-  - **C-H5-26 (Low, by the review of 4779fb2, open):** "the boot core
-    takes no interrupt until the units have answered" is said, not
-    checked. Asked for: the flag read at `forget_all`'s return, a
-    boot-state word set after the wait that the first enabling of
-    interrupts needs, and a planted enabling before `start`.
-  - **C-H5-27 (Low, by the same review, open):** the local interrupt
-    controller's own two pins are not set by the kernel: LINT0 to be
-    masked on every core, LINT1 an NMI only where the firmware's
-    table says so and masked otherwise, both read back.
+  - **C-H5-29: closed by the review of c96710d.**
+  - **From the review of c96710d (the unit's log), taken:** nothing a
+    device can cause may be a fault of the unit's (hal test
+    `nothing_a_device_can_cause_stops_the_unit_or_the_machine`:
+    codes 2, 8, 9 and every unknown one, with a full log each
+    round, never an error); code 7 is with the unit's own only while
+    no device has a translation cache of its own, written at
+    `amdvi::Kind`; a restart never switches the unit itself off
+    (every control word written has bit 0) and happens at most once
+    a look (no loop in `iommu::events`).
+  - **C-H5-30 (Low, by that review, open):** a machine that attaches
+    nothing never looks at the logs after boot, so a hardware error
+    of a unit goes unseen. Owed: a look on a slow timer tick, one
+    read of where the unit writes, until the unit's own interrupt
+    exists. There is no timer tick yet.
+  - **C-H5-26 (Low, by the review of 4779fb2, built, not yet
+    reviewed):** the boot looks at the flag (`Platform::interrupts_on`)
+    before anything of an interrupt controller or a unit is touched
+    and again when every unit has answered, and stops
+    (`Stopped::InterruptsOn`) if the boot core takes interrupts at
+    either look. Kernel test
+    `the_boot_core_takes_no_interrupt_until_the_iommus_have_answered`
+    (on from the start: nothing is written; switched on while the
+    units were started: seen when they have answered). The first
+    time the core does take interrupts is when it idles or leaves
+    for a program, both after `boot` has returned.
+  - **C-H5-27 (Low, by the same review, half built):** every local
+    vector, the processor's own two pins among them, was already
+    masked on every core by `apic::on`; each is now read back
+    (`Refused::Local`), but for what the controller alone sets.
+    Open: the second pin as a non-maskable interrupt where the
+    firmware's table says so. It is masked everywhere, the safe
+    side, and a machine's hardware-error interrupt does not arrive.
   - **C-H5-10 (Medium by the review, closed):** a Device issued again
     while a record that changed where its group stands was unanswered
     could be attached at once, while the IOMMU might still go by the

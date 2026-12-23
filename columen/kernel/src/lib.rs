@@ -64,6 +64,11 @@ pub trait Platform: Extended {
     /// of both (`columen_hal::legacy::quiet`): what the mask of each
     /// reads afterwards.
     fn old_controllers(&mut self) -> [u8; 2];
+    /// Whether this processor takes interrupts now. It must not
+    /// while the kernel boots: what a device's interrupt may do is
+    /// not judged until every IOMMU has answered (review finding
+    /// C-H5-26).
+    fn interrupts_on(&self) -> bool;
     /// For a test image alone: the vector to which pins 16 to 23 of
     /// the first I/O interrupt controller are unmasked once the
     /// IOMMUs are on and have answered, so that a device's pin
@@ -221,6 +226,8 @@ pub enum Stopped {
     /// A line of the two old interrupt controllers is not known to
     /// be masked: what the mask of each reads.
     OldControllers([u8; 2]),
+    /// The boot core takes interrupts while the kernel boots.
+    InterruptsOn,
 }
 
 /// What a boot that reached its end made.
@@ -1017,6 +1024,10 @@ pub fn boot<P: Platform>(
     // touched. This processor takes no interrupt here: it has taken
     // none since the loader, and takes the first when it idles or
     // leaves for a program.
+    if p.interrupts_on() {
+        say!("columen: STOP the boot core takes interrupts before the iommus are on");
+        return Err(Stopped::InterruptsOn);
+    }
     let old = p.old_controllers();
     if old != [legacy::ALL; 2] {
         say!("columen: STOP the old interrupt controllers' masks read {old:x?}");
@@ -1111,6 +1122,14 @@ pub fn boot<P: Platform>(
                         say!(
                             "columen: TEST: pins 16 to 23 opened to vector {vector} after the iommus were on"
                         );
+                    }
+                    // Every unit has answered, and until here this
+                    // processor took no interrupt: looked at again
+                    // now, and it takes its first when it idles or
+                    // leaves for a program, which is after the boot.
+                    if p.interrupts_on() {
+                        say!("columen: STOP the boot core takes interrupts before the iommus answered");
+                        return Err(Stopped::InterruptsOn);
                     }
                     Some(started)
                 }
