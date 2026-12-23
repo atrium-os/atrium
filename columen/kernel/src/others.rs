@@ -35,6 +35,10 @@ pub struct Expect<'a> {
     /// What the boot processor holds in the registers the firmware
     /// set.
     pub alike: &'a Likeness,
+    /// Whether the cores' timers count down ([`crate::Facts::once`]):
+    /// the boot processor's timer cannot be set by a count of the
+    /// time counter, and every core's timer is set as its is.
+    pub once: bool,
 }
 
 /// Why a processor is left out.
@@ -101,7 +105,13 @@ pub struct Arrived {
 /// nothing of the kernel's touched.
 pub fn arrive<P: Platform>(p: &mut P, expect: &Expect<'_>) -> Result<Arrived, Left> {
     p.load_tables(expect.segments, paging::INTERRUPT_TABLE);
-    let missing = features::missing(|leaf, subleaf| p.cpuid(leaf, subleaf)).without(p.waived());
+    // The timer that is set by a count of the time counter is needed
+    // only where the boot processor has it: all cores' timers are
+    // set one way.
+    let unused: &[features::Feature] = if expect.once { &features::UNASKED } else { &[] };
+    let missing = features::missing(|leaf, subleaf| p.cpuid(leaf, subleaf))
+        .without(p.waived())
+        .without(unused);
     if !missing.none() {
         return Err(Left::Features(missing));
     }
@@ -134,7 +144,7 @@ pub fn arrive<P: Platform>(p: &mut P, expect: &Expect<'_>) -> Result<Arrived, Le
     }
     syscall::apply(p, expect.calls, expect.segments).map_err(Left::Calls)?;
     apic::on(p, expect.id).map_err(Left::Controller)?;
-    apic::timer(p, columen_hal::x86_64::TIMER_VECTOR).map_err(Left::Controller)?;
+    crate::timer_on(p, expect.once).map_err(Left::Controller)?;
     Ok(Arrived { ranges_given })
 }
 

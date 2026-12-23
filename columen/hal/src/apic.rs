@@ -33,6 +33,14 @@ pub mod msr {
     /// processor has it where it says so
     /// ([`crate::features::Feature::TscDeadline`]).
     pub const DEADLINE: u32 = 0x6e0;
+    /// The count the timer counts down from, in the mode
+    /// [`super::timer_once`] puts it in: writing it starts the
+    /// timer, nought stops it.
+    pub const INITIAL: u32 = 0x838;
+    /// Where that count stands. Read only.
+    pub const CURRENT: u32 = 0x839;
+    /// By how much the timer's clock is divided before it counts.
+    pub const DIVIDE: u32 = 0x83e;
     /// The command that interrupts another processor.
     pub const COMMAND: u32 = 0x830;
     /// The local vectors, with the lowest number of local vectors a
@@ -158,6 +166,69 @@ pub fn timer(r: &mut impl Registers, vector: u8) -> Result<(), Refused> {
     }
     r.set_msr(msr::DEADLINE, 0);
     Ok(())
+}
+
+/// The timer's clock divided by 16, as [`msr::DIVIDE`] says it: at a
+/// clock of a thousand million a second the count's 32 bits reach
+/// about a minute, in steps of 16 thousand-millionths.
+const BY_SIXTEEN: u64 = 0b0011;
+
+/// Set the controller's timer to interrupt at `vector` once, when a
+/// count that is written later ([`msr::INITIAL`]) has run down, and
+/// to no count yet. For a processor without the mode [`timer`]
+/// needs. `masked` for the measuring of the timer's rate, where it
+/// must count and interrupt nothing.
+///
+/// # Errors
+/// [`Refused::Local`] where a register does not hold what was
+/// written.
+pub fn timer_once(r: &mut impl Registers, vector: u8, masked: bool) -> Result<(), Refused> {
+    r.set_msr(msr::INITIAL, 0);
+    r.set_msr(msr::DIVIDE, BY_SIXTEEN);
+    let divide = r.msr(msr::DIVIDE);
+    if divide & 0b1011 != BY_SIXTEEN {
+        return Err(Refused::Local(msr::DIVIDE, divide));
+    }
+    let want = u64::from(vector) | if masked { MASKED } else { 0 };
+    r.set_msr(msr::TIMER, want);
+    let now = r.msr(msr::TIMER);
+    if now & !STANDING != want {
+        return Err(Refused::Local(msr::TIMER, now));
+    }
+    Ok(())
+}
+
+/// How fast a timer that counts down counts, against the time stamp
+/// counter: how many counts it makes in 2^32 of the counter's. From
+/// one measurement: it made `timer` counts while the counter made
+/// `counter`. Rounded down, and never nought: a timer that is set by
+/// it is late by a count rather than early. None for a measurement
+/// that says nothing.
+#[must_use]
+pub fn once_rate(timer: u32, counter: u64) -> Option<core::num::NonZeroU64> {
+    if timer == 0 {
+        return None;
+    }
+    let scaled = u128::from(timer) << 32;
+    let rate = scaled.checked_div(u128::from(counter))?;
+    core::num::NonZeroU64::new(u64::try_from(rate).ok()?)
+}
+
+/// What to write to [`msr::INITIAL`] so that the timer interrupts
+/// when the time stamp counter has made `ahead` more counts: rounded
+/// up and one more, since the rate was rounded down and the timer's
+/// clock is not in step with the counter, so that the interrupt
+/// comes at the count or after it. Never nought, which would stop
+/// the timer: a count that has come interrupts at once. At most what
+/// the register holds: a count further ahead than that interrupts
+/// early, and whoever is interrupted sets it again for what is left.
+#[must_use]
+pub fn once_count(rate: core::num::NonZeroU64, ahead: u64) -> u32 {
+    let counts = u128::from(ahead)
+        .saturating_mul(u128::from(rate.get()))
+        .saturating_add((1 << 32) - 1)
+        >> 32;
+    u32::try_from(counts.saturating_add(1)).unwrap_or(u32::MAX)
 }
 
 /// The command words. The processor that is meant is in the upper
