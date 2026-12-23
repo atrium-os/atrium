@@ -203,6 +203,9 @@ case "$CU" in ''|0|"$ALICE") bad "Clock's uid [$CU] jail [$CJ]" ;; *) ok "in jai
 V "test -S $CROOT/atrium/sockets/praeco-alarm/praeco-alarm.sock" && ok "its jail has praecod's alarm socket (alarms)" || bad "no alarm socket in $CROOT: $(V "ls $CROOT/atrium/sockets 2>&1" | tr '\n' ' ')"
 CHOME=$(V "procstat -e $CPID" | tr ' ' '\n' | sed -n 's/^HOME=//p' | head -1)
 CN=$(V "id -nu $CU")
+# portcullisd marks the uid it gave Clock's overlay: root's, 0600, beside it.
+MARK=$(V "find ~alice/.atrium -maxdepth 4 -path '*/.uids/org.atrium.clock*' -type f 2>/dev/null | head -1")
+check "the overlay's uid mark (root's, 0600, Clock's uid)" "0 600 $CU" "$(V "stat -f '%u %Lp' $MARK 2>/dev/null; cat $MARK 2>/dev/null" | tr '\n' ' ' | sed 's/ *$//')"
 # jexec without -l passes the environment on (the jail has no env(1)).
 CL() { V "env HOME=$CHOME jexec -u $CN $CJ /bin/clock $*" 2>&1; }
 # Start from no alarms (an earlier run's are in Clock's overlay), through

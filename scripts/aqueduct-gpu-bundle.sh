@@ -30,6 +30,7 @@ id = "org.atrium.aqueduct.gpu"
 name = "GPU executor (one per app)"
 version = "1"
 entry = "bin/aqueduct-gpu-worker"
+commands = ["bin/atrium-spv-compile"]
 
 [resources]
 memory = "1G"

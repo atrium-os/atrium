@@ -161,6 +161,12 @@ keeps the scheme:
 This is the same shape the toolchains thread is using for layers today, so layers need no
 change later.
 
+`bin/` holds only the programs the signed manifest names (`Manifest::programs`): the
+entry, each `[[workers]]` entry, `[roles.pinned]` and `[roles.app-settings]`, and
+`[app].commands` (a console's commands and helpers the app runs itself). Install refuses
+a bundle with anything else in `bin/`, indexed or not, so the manifest a person or a
+reviewer reads lists every program the bundle can run (`opifex/src/app.rs` `bin_named`).
+
 ### 4.3 Ids and versions
 
 - Ids are reverse-DNS (`org.atrium.prelum`, `com.example.weather`). A publisher may publish

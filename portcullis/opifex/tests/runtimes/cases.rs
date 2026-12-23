@@ -75,7 +75,8 @@ fn shared_runtimes_follow_each_apps_consent_and_revision() {
             fs::write(b.join("bin/core"), elf(8)).unwrap();
         }
         let care = if id == NOTIFY { "notify" } else { "auto" };
-        fs::write(b.join("atrium.toml"),format!("[app]\nid='{id}'\nname='Decoder'\nversion='{version}'\nentry='bin/core'\nupdates='{care}'\n[capabilities]\n{requirement}")).unwrap();
+        let commands = if id == AUTO { "commands = ['bin/backported-codec']\n" } else { "" };
+        fs::write(b.join("atrium.toml"),format!("[app]\nid='{id}'\nname='Decoder'\nversion='{version}'\nentry='bin/core'\nupdates='{care}'\n{commands}[capabilities]\n{requirement}")).unwrap();
         let mut input =
             format!("atrium-components-v1\ncomponent\tapp:{id}\t{version}\t-\tbin/core\n");
         if id == AUTO {

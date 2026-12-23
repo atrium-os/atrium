@@ -197,7 +197,7 @@ pub fn stage(bundle: &Path, o: &Opts) -> Result<(Manifest, PathBuf), String> {
         if stage.join(crate::revision::MARKER).symlink_metadata().is_ok() {
             return Err("the revision marker is reserved for opifexd".into());
         }
-        Ok(())
+        bin_named(&stage, &m)
     })();
     if let Err(e) = post {
         let _ = fs::remove_dir_all(&stage);
@@ -315,6 +315,30 @@ fn copy_tree(src: &Path, dst: &Path, at_root: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Refuses a bundle whose `bin/` holds anything its manifest doesn't name
+/// (`Manifest::programs`), so the signed manifest lists every program.
+fn bin_named(stage: &Path, m: &portcullis_toml::Manifest) -> Result<(), String> {
+    let bin = stage.join("bin");
+    let rd = match fs::read_dir(&bin) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("read {}: {e}", bin.display())),
+    };
+    let named = m.programs();
+    for e in rd {
+        let e = e.map_err(|e| format!("read {}: {e}", bin.display()))?;
+        let path = format!("bin/{}", e.file_name().to_string_lossy());
+        if !named.contains(&path.as_str()) {
+            return Err(format!(
+                "{} ships {path:?}, which its manifest doesn't name: add it to [app].commands \
+                 (or name it as the entry, a worker or a role's program)",
+                m.app.id
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -381,6 +405,35 @@ mod tests {
         assert_eq!(fs::read(state(&root).join("prev/org.example.hello/bin/hello")).unwrap(), b"\x7fELF hello v2");
         // Nothing but the app in apps/.
         assert_eq!(fs::read_dir(root.join("apps")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn bin_holds_only_the_programs_the_manifest_names() {
+        let d = tmp("bin");
+        let sk = keys(&d.join("pubs"));
+        let trust = portcullis_trust::Trust::new(d.join("pubs"), true);
+        let root = d.join("root");
+        let extra = |tag: &str, man: &str| {
+            let b = bundle(tag, man);
+            fs::write(b.join("bin/hello-cli"), b"\x7fELF cli").unwrap();
+            fs::set_permissions(b.join("bin/hello-cli"), fs::Permissions::from_mode(0o755)).unwrap();
+            pack(&b, Some(&sk)).unwrap();
+            b
+        };
+        let e = stage(&extra("b1", MAN), &opts(&root, &trust, true)).unwrap_err();
+        assert!(e.contains("\"bin/hello-cli\"") && e.contains("doesn't name"), "{e}");
+        let named = MAN.replace("entry = \"bin/hello\"\n", "entry = \"bin/hello\"\ncommands = [\"bin/hello-cli\"]\n");
+        assert!(stage(&extra("b2", &named), &opts(&root, &trust, true)).is_ok());
+        // A worker's and a pinned role's programs are named too.
+        let with_worker = format!("{MAN}\n[[workers]]\nname = \"cli\"\nentry = \"bin/hello-cli\"\n");
+        assert!(stage(&extra("b3", &with_worker), &opts(&root, &trust, true)).is_ok());
+        let with_pinned = format!("{MAN}\n[roles.pinned]\nentry = \"bin/hello-cli\"\n");
+        assert!(stage(&extra("b4", &with_pinned), &opts(&root, &trust, true)).is_ok());
+        // Unindexed bundles are held to it as well.
+        let b = bundle("b5", MAN);
+        fs::write(b.join("bin/stray"), b"#!/bin/sh").unwrap();
+        let o = Opts { allow_unsigned: true, ..opts(&root, &trust, false) };
+        assert!(stage(&b, &o).unwrap_err().contains("\"bin/stray\""));
     }
 
     #[test]

@@ -467,10 +467,11 @@ pub struct AppSection {
     /// Optional app category hint (e.g. `"game"`, game-mode.md §2.3).
     /// Advisory only; never grants privileges or bypasses user consent.
     pub category:    Option<String>,
-    /// The bundle's command-line programs (`bin/calc`): what the app's
-    /// console finds on its PATH. Declarative only, it grants nothing; it is
-    /// here so the signed manifest names every program the bundle ships and
-    /// a build recipe can be held to it.
+    /// The bundle's other programs under `bin/` (`bin/calc`): its console's
+    /// commands, which the console finds on its PATH, and helpers the app
+    /// runs itself. They grant nothing; they are here so the signed manifest
+    /// names every program the bundle ships (Opifex refuses a `bin/` file
+    /// it doesn't name) and a build recipe can be held to it.
     #[serde(default)]
     pub commands:    Vec<String>,
 }
@@ -1091,6 +1092,20 @@ impl Manifest {
         self.bundle.as_ref()
             .and_then(|b| b.entry.as_deref())
             .unwrap_or(&self.app.entry)
+    }
+
+    /// Every program the manifest names: the entry (both spellings), the
+    /// workers', the pinned roles' and the settings pane's, and
+    /// `[app].commands`. A bundle's `bin/` holds these and nothing else.
+    pub fn programs(&self) -> Vec<&str> {
+        let mut v = vec![self.entry(), self.app.entry.as_str()];
+        v.extend(self.workers.iter().map(|w| w.entry.as_str()));
+        if let Some(r) = &self.roles {
+            v.extend(r.pinned.as_ref().map(|p| p.entry.as_str()));
+            v.extend(r.app_settings.as_ref().map(|p| p.entry.as_str()));
+        }
+        v.extend(self.app.commands.iter().map(String::as_str));
+        v
     }
 
     /// Whether the manifest declares an advisory Game Mode hint (`[app].category = "game"`

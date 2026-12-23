@@ -803,12 +803,18 @@ fn app_updates_follow_each_installed_and_mounted_build() {
         fs::write(b.join("bin/core"), elf(1)).unwrap();
         fs::write(b.join(container), elf(if v == "1" { 1 } else { 2 })).unwrap();
         let entry = if launcher.is_some() && id == WORKER { "bin/worker" } else { "bin/core" };
+        // The bundle's other program under bin/ is named too.
+        let other = match (id == WORKER, entry) {
+            (true, "bin/worker") => "commands = [\"bin/core\"]\n",
+            (true, _) => "commands = [\"bin/worker\"]\n",
+            _ => "",
+        };
         if launcher.is_some() {
             fs::copy("/bin/cat", b.join(entry)).unwrap();
             std::io::Write::write_all(&mut fs::OpenOptions::new().append(true).open(b.join(entry)).unwrap(), v.as_bytes()).unwrap();
         }
         fs::write(b.join("atrium.toml"), format!(
-            "[app]\nid = \"{id}\"\nname = \"Decoder\"\nversion = \"{v}\"\nentry = \"{entry}\"\nupdates = \"notify\"\n[capabilities]\n")).unwrap();
+            "[app]\nid = \"{id}\"\nname = \"Decoder\"\nversion = \"{v}\"\nentry = \"{entry}\"\nupdates = \"notify\"\n{other}[capabilities]\n")).unwrap();
         let input = w.d.join("build-inputs");
         fs::write(&input, format!("atrium-components-v1\ncomponent\tapp:{id}\t{v}\t-\tbin/core\ncomponent\torg.atrium.decoder:codec\t{v}\t-\t{container}\n")).unwrap();
         opifex::app::pack_with_components(&b, Some(&w.plat.sk), Some(&input)).unwrap();
