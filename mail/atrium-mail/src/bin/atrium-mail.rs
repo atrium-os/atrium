@@ -385,6 +385,9 @@ fn links() -> mpsc::Receiver<String> {
     rx
 }
 
+/// Recipient fields' names for the log (counts only, never addresses).
+const FIELD_NAMES: [&str; 3] = ["To", "Cc", "Bcc"];
+
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("--check-gamemode-sync") {
         let sock = atrium_mail::accounts::moderamen_status_sock();
@@ -743,6 +746,7 @@ fn main() {
                             Ok(id) => {
                                 cw.fields[n] = Some(id);
                                 cw.c.set_in_contacts(n, true);
+                                eprintln!("atrium-mail: {} typed in Contacts' field", FIELD_NAMES[n]);
                             }
                             Err(err) => {
                                 eprintln!("atrium-mail: recipients typed in Mail's own fields: {err:?}");
@@ -1315,6 +1319,7 @@ fn main() {
                             if let Some(limen::contacts::ToParent::Chosen { name, value }) = limen::contacts::ToParent::decode(&bytes) {
                                 if mail_compose::write::address(&value).is_ok() {
                                     cw.c.add_people(n, &[(name, value)]);
+                                    eprintln!("atrium-mail: Contacts' field chose a recipient for {}: {} now", FIELD_NAMES[n], cw.c.recipient_count(n));
                                 }
                             }
                         }
@@ -1333,7 +1338,9 @@ fn main() {
                         let _ = embeds.borrow_mut().detach_embed(embed);
                         if let Some(cw) = composes.iter_mut().find(|c| c.people.is_some_and(|p| p.0 == embed)) {
                             if let Some((_, field)) = cw.people.take() {
-                                cw.c.add_people(field, &atrium_mail::compose::people_picked(&bytes));
+                                let picked = atrium_mail::compose::people_picked(&bytes);
+                                cw.c.add_people(field, &picked);
+                                eprintln!("atrium-mail: Contacts' picker gave {} for {}: {} now", picked.len(), FIELD_NAMES[field.min(2)], cw.c.recipient_count(field));
                             }
                             cw.c.set_picking_people(false);
                         }

@@ -538,6 +538,11 @@ impl Composer {
         f.set(e);
     }
 
+    /// How many recipients field `field` holds.
+    pub fn recipient_count(&self, field: usize) -> usize {
+        self.address_field(field).map_or(0, |f| parse_list(f.get_cloned().text()).len())
+    }
+
     /// The picker is up, or gone.
     pub fn set_attaching(&self, on: bool) {
         if self.ui.get_cloned().attaching != on {
