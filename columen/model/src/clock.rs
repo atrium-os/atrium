@@ -39,6 +39,10 @@ use crate::state::{Error, Kind, ObjId, SlotRef, State};
 /// The deadline that never comes.
 pub const FOREVER: u64 = u64::MAX;
 
+/// The longest period of a budget, in counts: a period's end is a
+/// count that is reached.
+pub const MOST_PERIOD: u64 = 1 << 62;
+
 /// How many waits one look at a core's timer ends at most.
 pub const MOST_EXPIRED: usize = 2;
 
@@ -163,7 +167,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     ///
     /// # Errors
     /// As [`State::configure_sched`]; `BadArgument` for a budget
-    /// above its period.
+    /// above its period, and for a period above [`MOST_PERIOD`].
     pub fn configure_budget(
         &mut self,
         control: SlotRef,
@@ -174,7 +178,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     ) -> Result<(), Error> {
         self.written(control, Kind::SchedControl)?;
         let scap = self.written(sched, Kind::SchedContext)?;
-        if budget > period || period == FOREVER {
+        if budget > period || period > MOST_PERIOD {
             return Err(Error::BadArgument);
         }
         let s = self.obj(scap.obj)?;
@@ -248,18 +252,14 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         };
         if s.period.is_none_or(|end| now >= end) {
             s.left = budget;
-            s.period = Some(now.checked_add(period).ok_or(Error::Internal)?);
+            s.period = Some(now.saturating_add(period));
         }
         Ok(())
     }
 
-    /// The thread has run for `used` counts on a core: they are taken
-    /// from what is left of its SchedContext's budget. Returns whether
-    /// the budget has ended, and the thread is to leave the core. If
-    /// the period has ended as well the budget is whole again and the
-    /// next period starts when the thread next runs; otherwise the
-    /// context is out of time until the period ends, on its core's
-    /// timer.
+    /// The thread has run for `used` counts on a core, on the
+    /// SchedContext it is bound to: [`State::charge_context`] for
+    /// that.
     ///
     /// # Errors
     /// `Internal` if the counts run out.
@@ -267,11 +267,40 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let Some(sched) = self.counted(thread) else {
             return Ok(false);
         };
+        let born = self.obj(sched)?.born;
+        self.charge_context(sched, born, used)
+    }
+
+    /// A core ran a thread for `used` counts on this SchedContext,
+    /// which is the one the core read when it took the thread,
+    /// whatever the thread is bound to by now: a thread unbound from
+    /// its time while it runs has not run for nothing. The counts are
+    /// taken from what is left of the budget. Returns whether the
+    /// budget has ended, and the thread is to leave the core. If the
+    /// period has ended as well the budget is whole again and the
+    /// next period starts when a thread next runs on it; otherwise
+    /// the context is out of time until the period ends, on its
+    /// core's timer. Nothing is done for a context that is gone or
+    /// has no budget any more.
+    ///
+    /// # Errors
+    /// `Internal` if the counts run out.
+    pub fn charge_context(&mut self, sched: ObjId, born: u64, used: u64) -> Result<bool, Error> {
+        let there = self.objs.get(usize::from(sched.0));
+        if !there.is_some_and(|s| {
+            s.kind == Some(Kind::SchedContext) && s.born == born && s.slice.is_some()
+        }) {
+            return Ok(false);
+        }
         let now = self.time;
         let s = self.obj_mut(sched)?;
         s.left = s.left.saturating_sub(used);
         if s.left != 0 {
             return Ok(false);
+        }
+        // Out of time already: another core ran it out.
+        if s.until.is_some() {
+            return Ok(true);
         }
         match s.period {
             Some(end) if now < end => {

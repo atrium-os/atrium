@@ -1951,11 +1951,12 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             let since = self.since.get_mut(core).ok_or(JoinError::Internal)?;
             let used = now.saturating_sub(*since);
             *since = now;
-            let there = self.caps.objs.get(usize::from(was.thread.0));
-            if there.is_some_and(|o| o.born == was.thread_born) {
+            // On the SchedContext the core read when it took the
+            // thread, whatever the thread is bound to by now.
+            if let Some((sched, born, ..)) = was.time {
                 let ended = self
                     .caps
-                    .charge(was.thread, used)
+                    .charge_context(sched, born, used)
                     .map_err(|_| JoinError::Internal)?;
                 let run = self.running.get_mut(core).ok_or(JoinError::Internal)?;
                 if ended && run.is_some_and(|r| r.thread == was.thread) {
@@ -3273,7 +3274,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 .time
                 .filter(|t| Self::counted(&self.caps, r.thread) == Some(*t))?;
             let left = self.caps.left_of(sched)?;
-            self.since.get(core)?.checked_add(left)
+            Some(self.since.get(core)?.saturating_add(left))
         });
         match (kept, ends) {
             (Some(a), Some(b)) => Some(a.min(b)),

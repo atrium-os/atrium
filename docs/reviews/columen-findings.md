@@ -4045,6 +4045,14 @@ Review of 2de36fe (no High). Asked for and built:
     interrupt both in service where a core waits is answered in
     the image's loop, timer first, and is checked by no test on
     the host (owed: a boot test case).
+  - **C-B-2 (Medium, mine, 2026-12-23; closed in the model, not
+    reviewed).** The charge went to the SchedContext the thread
+    was bound to when its core counted: unbind just before the
+    budget ends, let the core count, bind again, and the thread
+    ran for nothing. Now the charge goes to the context the core
+    read when it took the thread (`charge_context`), bound or
+    not. Kernel spec §8.2. Two tests, two plants found. Periods
+    are at most 2^62 counts.
   - **C-B-1 (Low, reviewer, 2026-12-23; closed in the model).**
     `wants()` left a run with stale budget words out and said
     nothing. Now `JoinBroken::StaleBudget` after every step for

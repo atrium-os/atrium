@@ -214,6 +214,44 @@ fn a_thread_that_hands_the_core_over_is_charged_and_the_next_is_not() {
     assert_eq!(m.armed(0), Some(6));
 }
 
+/// What a thread ran is taken from the SchedContext it ran on,
+/// whatever it is bound to when its core counts: unbinding a thread
+/// from its time while it runs, and binding it again, does not let it
+/// run for nothing.
+#[test]
+fn a_thread_unbound_from_its_time_while_it_runs_has_paid_for_what_it_ran() {
+    let mut m = started(&[(TIME_C, 4, 10, 1)], JoinRules::SPEC);
+    let [_, _, c] = ids(m.caps());
+    let time = obj(m.caps(), root(TIME_C));
+    assert_eq!((m.running(1), m.armed(1)), (Some(c), Some(4)));
+    to(&mut m, 3);
+    let unbind = Call::Unbind {
+        sched: root(TIME_C),
+    };
+    assert_eq!(call(&mut m, 0, unbind), JoinOutcome::Waiting);
+    m.check().unwrap();
+    step(&mut m, JoinStep::Serve { core: 1 });
+    m.check().unwrap();
+    assert_eq!(m.running(1), None);
+    assert_eq!(m.caps().left_of(time), Some(1));
+    assert_eq!(
+        step(&mut m, JoinStep::Resume { core: 0 }),
+        JoinOutcome::Done
+    );
+    let bind = Call::BindSched {
+        thread: root(C),
+        sched: root(TIME_C),
+    };
+    assert_eq!(call(&mut m, 0, bind), JoinOutcome::Done);
+    m.check().unwrap();
+    step(&mut m, JoinStep::Halt { core: 1 });
+    step(&mut m, JoinStep::Serve { core: 1 });
+    m.check().unwrap();
+    // One count of its period is left, and the timer is set for it.
+    assert_eq!((m.running(1), m.armed(1)), (Some(c), Some(4)));
+    assert_eq!(m.caps().left_of(time), Some(1));
+}
+
 /// The only thread of a core, out of time: the core halts and its
 /// timer wakes it when the period ends.
 #[test]

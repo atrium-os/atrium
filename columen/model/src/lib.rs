@@ -94,7 +94,7 @@ mod view;
 mod wait;
 
 pub use addr::{Reach, SlotAddr};
-pub use clock::{FOREVER, MOST_EXPIRED};
+pub use clock::{FOREVER, MOST_EXPIRED, MOST_PERIOD};
 pub use cores::{Broken, Call, Machine, Mode, Outcome, Policy, Refusal, Step, StepError, Table};
 pub use invariants::Violation;
 pub use ipc::{Accept, Give, Kinds, MAX_MESSAGE_CAPS};

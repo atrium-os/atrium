@@ -2231,6 +2231,21 @@ way).
   nothing is late without it, since no core's call makes the end of a budget on
   another core earlier but by a record.
 
+**C-B-2 (Medium, mine, 2026-12-23; closed in the model).** Found while laying out
+the kernel's words. The charge went to whatever SchedContext the thread was bound
+to when its core counted. A helper on another core that unbound the thread from its
+time just before the budget ended, so that the core counted while the thread had
+none, and then bound it again, let the thread run for nothing; and a thread bound
+to another context meanwhile had what it ran taken from that one. Now the charge
+goes to the context the core read when it took the thread
+(`State::charge_context`, by object and birth stamp), bound or not; a context that
+is gone is charged nothing. A context already out of time that is charged again
+(two cores ran threads on it) keeps its place on the timer. Tests
+`a_thread_unbound_from_its_time_while_it_runs_has_paid_for_what_it_ran`,
+`a_context_out_of_time_that_is_charged_again_keeps_its_place`; both faults planted
+and found. With it: a period is at most `MOST_PERIOD` (2^62 counts), so that no sum
+of counts a program chose can run over.
+
 ## 9. Power
 
 Mechanism in the kernel, policy in the power cell (Moderamen plus Laminar's controller),

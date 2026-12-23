@@ -270,3 +270,23 @@ fn being_out_of_time_is_the_contexts_whoever_is_bound_to_it() {
     assert!(w.s.can_run(w.t[1]));
     w.s.check().unwrap();
 }
+
+/// A context that is out of time and is charged again (the core that
+/// ran its thread counted after another core had run it out) keeps
+/// its place on the timer.
+#[test]
+fn a_context_out_of_time_that_is_charged_again_keeps_its_place() {
+    let mut w = world();
+    w.configure(0, 5, 30, 0).unwrap();
+    w.s.begins(w.t[0]).unwrap();
+    assert_eq!(w.s.charge(w.t[0], 5), Ok(true));
+    assert_eq!(w.waits(1, 30), Ok(Waited::Waits));
+    assert_eq!(w.waits(2, 30), Ok(Waited::Waits));
+    assert_eq!(w.s.charge(w.t[0], 1), Ok(true));
+    w.s.check().unwrap();
+    w.s.advance(30).unwrap();
+    assert_eq!(w.s.expire(0), Ok(2));
+    assert!(w.s.can_run(w.t[0]));
+    assert!(!w.waiting(1) && w.waiting(2));
+    w.s.check().unwrap();
+}
