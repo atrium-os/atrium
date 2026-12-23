@@ -492,6 +492,52 @@ impl<M: Mem> Kernel<M> {
         self.set_sched_flag(s, sched::PERIOD_RUNS, false)
     }
 
+    /// The core on which the SchedContext has time without an end,
+    /// if it has such time: time and no budget.
+    pub(crate) fn endless_of(&self, s: Header) -> Result<Option<u32>, Fault> {
+        if !s.has_time(&self.mem)? || self.sched_flag(s, sched::SLICED)? {
+            return Ok(None);
+        }
+        let core = s.sched_core(&self.mem)?;
+        // A context whose core was never named has none to keep.
+        Ok(self
+            .cores
+            .is_some_and(|c| core < u32::from(c.cores))
+            .then_some(core))
+    }
+
+    /// The SchedContext had time without an end on `was`, or none,
+    /// before what was just done to it: the cores' counts follow.
+    pub(crate) fn endless_moved(&mut self, s: Header, was: Option<u32>) -> Result<(), Fault> {
+        let is = self.endless_of(s)?;
+        if was == is {
+            return Ok(());
+        }
+        if let Some(core) = was {
+            let block = self.block(core)?;
+            let n = self.block_word(block, cb::ENDLESS)?;
+            let n = n.checked_sub(1).ok_or(Fault::Corrupt(block))?;
+            self.set_block_word(block, cb::ENDLESS, n)?;
+        }
+        if let Some(core) = is {
+            let block = self.block(core)?;
+            let n = self.block_word(block, cb::ENDLESS)?;
+            let n = n.checked_add(1).ok_or(Fault::Corrupt(block))?;
+            self.set_block_word(block, cb::ENDLESS, n)?;
+        }
+        Ok(())
+    }
+
+    /// How many SchedContexts have time without an end on the core,
+    /// bound to a thread or not. Each can keep the core for good:
+    /// whoever holds `SchedControl` answers for every one.
+    ///
+    /// # Errors
+    /// A fault of the kernel's own.
+    pub fn endless_on(&self, core: u32) -> Result<u64, Fault> {
+        self.block_word(self.block(core)?, cb::ENDLESS)
+    }
+
     /// `SchedControl.Configure` with a budget (kernel spec §8.2): the
     /// SchedContext has `budget` counts of every `period` on `core`.
     /// Nought takes its time. The budget is whole and no period runs
@@ -526,12 +572,14 @@ impl<M: Mem> Kernel<M> {
         if same {
             return Ok(());
         }
+        let was = self.endless_of(s)?;
         s.set_sched_core(&mut self.mem, core)?;
-        self.configure_sched(control, sched, budget != 0)?;
+        self.sched_time(s, budget != 0)?;
         self.sched_store(s, sched::BUDGET, budget)?;
         self.sched_store(s, sched::PERIOD, period)?;
         self.sched_store(s, sched::LEFT, budget)?;
         self.set_sched_flag(s, sched::SLICED, true)?;
+        self.endless_moved(s, was)?;
         if let Some(t) = s.sched(&self.mem, self.keys)? {
             self.requeue(t)?;
         }
@@ -588,7 +636,10 @@ impl<M: Mem> Kernel<M> {
             let core = s.sched_core(&self.mem)?;
             self.timer_insert(core, s)?;
             // A thread bound to it cannot run from here on.
+            // And gives its revoke up, as one that is suspended
+            // does (review finding C-B-3).
             if let Some(t) = s.sched(&self.mem, self.keys)? {
+                self.give_up(t)?;
                 self.out_of_time(t)?;
             }
         } else {
@@ -684,6 +735,38 @@ impl<M: Mem> Kernel<M> {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         })
+    }
+
+    /// The core goes back to its thread from an interrupt it took at
+    /// the count `from`, and the count is `now`. What the kernel did
+    /// in between was for whoever the interrupt was for, not for the
+    /// thread that happened to run: those counts are not taken from
+    /// its budget, and the timer is set for where the budget ends
+    /// now. Call it last, with the lock.
+    ///
+    /// # Errors
+    /// A fault if there is no such core or a link does not verify.
+    pub fn uncounted<H: Hardware>(
+        &mut self,
+        core: u32,
+        from: u64,
+        now: u64,
+        hw: &mut H,
+    ) -> Result<(), Fault> {
+        self.advance(now);
+        let block = self.block(core)?;
+        if self.has_record(block)? || self.count_of(core, block)?.is_none() {
+            return Ok(());
+        }
+        let since = self.block_word(block, cb::SINCE)?;
+        let moved = since
+            .saturating_add(self.time.saturating_sub(from))
+            .min(self.time);
+        if moved == since {
+            return Ok(());
+        }
+        self.set_block_word(block, cb::SINCE, moved)?;
+        self.set_timers(Some(core), hw)
     }
 
     /// The first thing a core does at the end of everything it does

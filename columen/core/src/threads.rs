@@ -277,6 +277,15 @@ impl<M: Mem> Kernel<M> {
     ) -> Result<(), Stop> {
         self.written(control, ObjectType::SchedControl)?;
         let s = self.written(sched, ObjectType::SchedContext)?.object;
+        let was = self.endless_of(s)?;
+        self.sched_time(s, time)?;
+        Ok(self.endless_moved(s, was)?)
+    }
+
+    /// Time without an end in the SchedContext, or none, and its
+    /// thread to where that puts it. The count of such contexts on
+    /// each core is the caller's to keep.
+    pub(crate) fn sched_time(&mut self, s: Header, time: bool) -> Result<(), Stop> {
         if !time {
             if let Some(t) = s.sched(&self.mem, self.keys)? {
                 self.give_up(t)?;

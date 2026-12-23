@@ -9,7 +9,8 @@
 )]
 
 use columen_model::{
-    Error, Kind, ObjId, Rights, SlotAddr, SlotRef, State, Wait, Waited, FOREVER, MOST_EXPIRED,
+    Error, Kind, ObjId, Progress, Rights, SlotAddr, SlotRef, State, Wait, Waited, FOREVER,
+    MOST_EXPIRED,
 };
 
 const CN: usize = 16;
@@ -289,4 +290,28 @@ fn a_context_out_of_time_that_is_charged_again_keeps_its_place() {
     assert!(w.s.can_run(w.t[0]));
     assert!(!w.waiting(1) && w.waiting(2));
     w.s.check().unwrap();
+}
+
+/// A thread that runs out of time gives its revoke up, as one that is
+/// suspended does: a period is as long as SchedControl chose, and
+/// nothing stays marked for it (review finding C-B-3).
+#[test]
+fn a_thread_out_of_time_gives_up_its_revoke() {
+    let mut w = world();
+    w.configure(0, 5, 30, 0).unwrap();
+    w.s.begins(w.t[0]).unwrap();
+    w.s.copy_owner(root(SPACE), root(7), Rights::ALL).unwrap();
+    w.s.copy(root(7), root(8), Rights::READ).unwrap();
+    w.s.copy(root(7), root(9), Rights::READ).unwrap();
+    assert_eq!(w.s.revoke_as(w.t[0], root(7), 1), Ok(Progress::Preempted));
+    assert_eq!(w.s.revoker(root(7)), Some(w.t[0]));
+    // Something of the budget left: the revoke is the thread's.
+    assert_eq!(w.s.charge(w.t[0], 4), Ok(false));
+    assert_eq!(w.s.revoker(root(7)), Some(w.t[0]));
+    w.s.check().unwrap();
+    assert_eq!(w.s.charge(w.t[0], 1), Ok(true));
+    assert_eq!(w.s.revoker(root(7)), None);
+    w.s.check().unwrap();
+    // Derivation is free again.
+    assert_eq!(w.s.copy(root(7), root(10), Rights::READ), Ok(()));
 }

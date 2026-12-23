@@ -3546,6 +3546,9 @@ mod first_cell {
         /// What the processor's count of time reads, for the test
         /// that runs on this thread.
         static NOW: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        /// How far that count goes on at each reading of it: the
+        /// time the kernel itself takes.
+        static STEP: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     }
 
     /// A processor over the machine's memory that writes down the
@@ -3582,7 +3585,8 @@ mod first_cell {
             0
         }
         fn time(&self) -> u64 {
-            NOW.with(std::cell::Cell::get)
+            let step = STEP.with(std::cell::Cell::get);
+            NOW.with(|now| now.replace(now.get() + step))
         }
         fn save(&mut self, _: u64, _: u64) {}
         fn restore(&mut self, _: u64, _: u64) -> bool {
@@ -4934,7 +4938,11 @@ mod first_cell {
         let space = w.slot(|c| c.kind == ObjectType::AddressSpace);
         let cnode = w.slot(|c| c.kind == ObjectType::CNode);
         assert_eq!(
-            w.call(control, Method::SchedControlConfigure, &[root(sched), 1, 1]),
+            w.call(
+                control,
+                Method::SchedControlConfigure,
+                &[root(sched), columen_abi::ENDLESS, 0, 1]
+            ),
             0
         );
         assert_eq!(w.call(thread, Method::ThreadSetSpace, &[root(space)]), 0);
@@ -4967,14 +4975,18 @@ mod first_cell {
 
         // A core there is none of has no time to give.
         assert_eq!(
-            w.call(control, Method::SchedControlConfigure, &[root(sched), 1, 3]),
+            w.call(
+                control,
+                Method::SchedControlConfigure,
+                &[root(sched), columen_abi::ENDLESS, 0, 3]
+            ),
             error(Error::BadArgument)
         );
         assert_eq!(
             w.call(
                 control,
                 Method::SchedControlConfigure,
-                &[root(sched), 1, 1 << 32]
+                &[root(sched), columen_abi::ENDLESS, 0, 1 << 32]
             ),
             error(Error::BadArgument)
         );
@@ -5133,7 +5145,7 @@ mod first_cell {
             (
                 control,
                 Method::SchedControlConfigure,
-                vec![root(sched), 1, 0],
+                vec![root(sched), columen_abi::ENDLESS, 0, 0],
             ),
             (thread, Method::ThreadSetSpace, vec![root(space)]),
             (thread, Method::ThreadSetRoot, vec![root(cnode)]),
@@ -5389,6 +5401,134 @@ mod first_cell {
         );
     }
 
+    /// A thread with a budget that never calls the kernel: the
+    /// timer takes the core from it when the budget ends, the next
+    /// thread runs, and it is ready again when its period ends.
+    /// What the kernel does for an interrupt in between is not taken
+    /// from the budget. Time without an end is counted for the core,
+    /// and is asked for by its name only.
+    #[test]
+    fn a_thread_that_never_yields_loses_the_core_when_its_budget_ends() {
+        use columen_abi::ObjectType;
+        use columen_hal::x86_64::SERVE_VECTOR;
+        use columen_kernel::given;
+        let mut w = runs();
+        let first = w.cell.thread;
+        let block = w.cell.from;
+        let slots = w.free(2);
+        let (thread, sched) = (slots[0], slots[1]);
+        let control = (0..1 << 12)
+            .find(|i| cap(&w.b, *i).is_some_and(|c| c.kind == ObjectType::SchedControl))
+            .unwrap();
+        let space = w.slot(|c| c.kind == ObjectType::AddressSpace);
+        let cnode = w.slot(|c| c.kind == ObjectType::CNode);
+        for kind in [
+            (ObjectType::Thread, thread),
+            (ObjectType::SchedContext, sched),
+        ] {
+            let made = [u64::from(kind.0.raw()), 0, root(kind.1)];
+            assert_eq!(w.call(block, Method::UntypedRetype, &made), 0);
+        }
+        let configure = |w: &mut Runs, budget: u64, period: u64| {
+            let words = [root(sched), budget, period, 0];
+            w.call(control, Method::SchedControlConfigure, &words)
+        };
+        // The first thread's time has no end, and the core counts it.
+        let endless = w.b.kernel.endless_on(0).unwrap();
+        assert!(endless >= 1);
+        // A budget above its period, and time without an end with a
+        // period, are refused; time without an end is counted, and
+        // not when a budget takes its place.
+        assert_eq!(configure(&mut w, 501, 500), error(Error::BadArgument));
+        assert_eq!(
+            configure(&mut w, columen_abi::ENDLESS, 2000),
+            error(Error::BadArgument)
+        );
+        assert_eq!(configure(&mut w, columen_abi::ENDLESS, 0), 0);
+        assert_eq!(w.b.kernel.endless_on(0), Ok(endless + 1));
+        assert_eq!(configure(&mut w, 500, 2000), 0);
+        assert_eq!(w.b.kernel.endless_on(0), Ok(endless));
+        for (method, words) in [
+            (Method::ThreadSetSpace, vec![root(space)]),
+            (Method::ThreadSetRoot, vec![root(cnode)]),
+            (Method::ThreadBindSchedContext, vec![root(sched)]),
+        ] {
+            assert_eq!(w.call(thread, method, &words), 0);
+        }
+        let named = SlotName {
+            cnode: w.b.root,
+            index: thread,
+        };
+        given::give(&mut w.b.kernel, &mut w.hw, named, 0x20_1234, 0x7f_f000).unwrap();
+        let spins = cap(&w.b, thread).unwrap().object;
+        let time = cap(&w.b, sched).unwrap().object;
+        let on = |w: &Runs| w.b.kernel.thread_on(0).unwrap();
+        let last = |w: &Runs| *w.hw.cpu().msrs.last().unwrap();
+        let timer = |w: &Runs| {
+            let all = &w.hw.cpu().msrs;
+            all.iter().rev().find(|m| m.0 == 0x6e0).copied().unwrap().1
+        };
+        // The first yields at the count 1000: the other runs, and the
+        // timer is set for the end of its budget.
+        NOW.with(|now| now.set(1000));
+        let yields = [(TRAP, Trap::Yield.raw()), (CAPABILITY, 0), (TIMEOUT, 0)];
+        assert_eq!(
+            w.enter(Entry::Call, CALL_FROM, &yields, |_| panic!()).0,
+            Went::Back
+        );
+        assert_eq!(on(&w), Some(spins));
+        assert_eq!(w.b.kernel.armed(0), Ok(Some(1500)));
+        assert_eq!(last(&w), (0x6e0, 1500));
+        // Another core's interrupt at 1100, which the kernel takes 50
+        // counts over: 100 are the thread's, the 50 are nobody's, and
+        // the budget ends 50 later.
+        NOW.with(|now| now.set(1100));
+        STEP.with(|step| step.set(50));
+        let (went, _) = w.enter(Entry::Interrupt(SERVE_VECTOR), ENTRY, &[], |_| panic!());
+        STEP.with(|step| step.set(0));
+        assert_eq!(went, Went::Back);
+        assert_eq!(on(&w), Some(spins));
+        assert_eq!(w.b.kernel.left_of(time), Ok(Some(400)));
+        assert_eq!(w.b.kernel.armed(0), Ok(Some(1550)));
+        assert_eq!(timer(&w), 1550);
+        // The timer at that count: the budget is spent, the thread
+        // has lost the core to the first, and the timer stands at the
+        // end of the period, which began when the thread first ran.
+        NOW.with(|now| now.set(1550));
+        let (went, _) = w.enter(Entry::Interrupt(0xf1), ENTRY, &[], |_| panic!());
+        assert_eq!(went, Went::Back);
+        assert_eq!(on(&w), Some(first));
+        assert_eq!(w.b.kernel.can_run(spins), Ok(false));
+        assert_eq!(w.b.kernel.left_of(time), Ok(Some(0)));
+        assert_eq!(w.b.kernel.filled_at(time), Ok(Some(3000)));
+        assert_eq!(w.b.kernel.armed(0), Ok(Some(3000)));
+        assert_eq!(timer(&w), 3000);
+        // A yield meanwhile finds nobody else to run.
+        assert_eq!(
+            w.enter(Entry::Call, CALL_FROM, &yields, |_| panic!()).0,
+            Went::Back
+        );
+        assert_eq!(on(&w), Some(first));
+        // At the end of the period the thread has its budget again
+        // and is ready behind the one that runs, whose time has no
+        // end: it runs when that one yields.
+        NOW.with(|now| now.set(3000));
+        let (went, _) = w.enter(Entry::Interrupt(0xf1), ENTRY, &[], |_| panic!());
+        assert_eq!(went, Went::Back);
+        assert_eq!(on(&w), Some(first));
+        assert_eq!(w.b.kernel.can_run(spins), Ok(true));
+        assert_eq!(w.b.kernel.left_of(time), Ok(Some(500)));
+        assert_eq!(w.b.kernel.armed(0), Ok(None));
+        NOW.with(|now| now.set(3200));
+        assert_eq!(
+            w.enter(Entry::Call, CALL_FROM, &yields, |_| panic!()).0,
+            Went::Back
+        );
+        assert_eq!(on(&w), Some(spins));
+        assert_eq!(w.b.kernel.armed(0), Ok(Some(3700)));
+        assert_eq!(w.b.kernel.filled_at(time), Ok(None));
+    }
+
     /// A waiting thread's time is moved to another core: its
     /// deadline goes with it, the core it left has no count any more,
     /// and the core it came to, which runs a thread of its own, is
@@ -5425,7 +5565,7 @@ mod first_cell {
                 (
                     control,
                     Method::SchedControlConfigure,
-                    vec![root(sched), 1, core],
+                    vec![root(sched), columen_abi::ENDLESS, 0, core],
                 ),
                 (thread, Method::ThreadSetSpace, vec![root(space)]),
                 (thread, Method::ThreadSetRoot, vec![root(cnode)]),
@@ -5488,7 +5628,7 @@ mod first_cell {
         // The waiting thread's time is moved to core 1 by the first:
         // core 0 has no count any more, and core 1 is interrupted.
         let before = w.hw.cpu().msrs.len();
-        let moved = [root(slots[3]), 1, 1];
+        let moved = [root(slots[3]), columen_abi::ENDLESS, 0, 1];
         assert_eq!(w.call(control, Method::SchedControlConfigure, &moved), 0);
         let told = w.hw.cpu().msrs[before..].to_vec();
         assert_eq!(told, [(0x6e0, 0), (0x830, 1 << 32 | 0xf0)]);

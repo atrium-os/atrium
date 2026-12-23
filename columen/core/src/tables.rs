@@ -294,8 +294,13 @@ impl<M: Mem> Kernel<M> {
         if matches!(kind, ObjectType::Thread | ObjectType::SchedContext) {
             // A SchedContext that goes while it is out of time leaves
             // nothing on its core's timer.
+            // And one whose time had no end is no longer counted on
+            // its core.
             if kind == ObjectType::SchedContext {
                 self.timer_remove(h)?;
+                let was = self.endless_of(h)?;
+                h.set_time(&mut self.mem, false)?;
+                self.endless_moved(h, was)?;
             }
             return self.detach_thread(h, rounds);
         }

@@ -892,7 +892,8 @@ note, for the review:
   when its turn came, as `Suspend` stops one, and stays stopped when the space or the
   table comes back. Its owner must `Resume` it.
 - *Nothing moves a thread to another core, and no clock takes a core from a thread.*
-  The image says so at boot. A thread that never calls keeps its core.
+  The image said so at boot. A thread that never calls kept its core. (No longer:
+  §4f, a budget's end takes the core.)
 - *What was planted* (19 faults, each found; by the three-core walk unless said):
   `Suspend` without taking out; `Configure` without the move; a look without the
   bound; no wake; the answer kept; an idle core keeping registers; a deleted thread
@@ -1004,7 +1005,7 @@ closed).** Taken:
   clock's steps at about one in eight, so removals, records and answers meet waits
   with deadlines. The older walks keep their own worlds and random streams.
 
-## 4f. Budgets (kernel spec §8.2; built in `columen-core`, not in the hardware layer)
+## 4f. Budgets (kernel spec §8.2; built in `columen-core` and in the hardware layer)
 
 As built 2026-12-23, not reviewed. `core/src/clock.rs` beside the deadlines.
 
@@ -1059,9 +1060,11 @@ calls that waited for a core to hear other words):
 3. *Model:* a core set its timer when its thread touched memory, which is no entry
    into the kernel. Only an entry sets it.
 4. *Model, a rule:* "a thread with a revoke in progress can run" did not hold for a
-   thread out of time. It need not: such a thread is as one in a queue, its period
-   ends (`State::runs_in_time`). The longest a revoke's mark is held for this is
-   one period, which is `SchedControl`'s to choose.
+   thread out of time. First answered by weakening the rule; the review made it
+   whole again (C-B-3): a thread whose context runs out of time gives its revoke
+   up, in `charge` before `out_of_time`, as `Suspend` does. A period can be 2^62
+   counts, and nothing stays marked for it. `runs_in_time` stays for one use:
+   judging whether a core that runs a thread has been told to stop (point 5).
 5. *Both:* two cores can come to count on one context (it was unbound from a thread
    that still ran and bound to another). When one runs it out the other's thread
    is not stopped by a record: an empty budget is no stop. That core's timer stands
@@ -1075,12 +1078,15 @@ found: clearing a core's "something new" bit when one of two threads that joined
 its queue in one entry leaves because its budget ended; the walk has no step in
 which two threads join one queue and one of them is out of time at the end.
 
-**Not built.** The hardware layer: `Configure` with a budget and a period in the
-ABI; leaving out of the charge the time a core spent in the kernel for another's
-interrupt (review of §8.2, point 2: needs the count at entry and at exit, which
-only the hardware layer has); a boot test with a thread that never yields. And
-the two conditions for time without an end (the ABI says such a context owns its
-core; the boot lines count them).
+**The hardware layer** has them since 2026-12-24 (hal spec §10y): `Configure`
+with a budget and a period in the ABI, the counts the kernel spends on an
+interrupt left out of the charge (`Kernel::uncounted`, with the count at entry
+and at exit, which only that layer has), a boot test with a thread that never
+yields, and the two conditions for time without an end: the ABI says such a
+context is never preempted and keeps its core (`ENDLESS`), and each core counts
+them (`ENDLESS` in the core's block, `Kernel::endless_on`, kept where a context
+is configured and where it goes, compared with the model's count after every
+step of every walk).
 
 ## 5. Order of building
 

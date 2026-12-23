@@ -343,8 +343,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
 
     /// Whether the thread can run now or will when its budget is
     /// filled: [`State::can_run`] but for a budget of which nothing
-    /// is left. A thread out of time keeps what a thread in a queue
-    /// keeps (its revoke): its period ends.
+    /// is left. What a core that runs the thread is judged by: an
+    /// empty budget is no stop, the core finds it when it counts.
     #[must_use]
     pub fn runs_in_time(&self, thread: ObjId) -> bool {
         let Some(t) = self.objs.get(usize::from(thread.0)) else {

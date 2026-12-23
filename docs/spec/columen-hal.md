@@ -4081,6 +4081,73 @@ waited for it 25,476, 47,608 and 35,816 counts at most (half under 64 to 128).
 Not measured: how late a timeout is (the test bounds it by a second), and the
 lateness of a deadline on a core that waits in a call (C-T-6).
 
+### 10y. As built (budgets: a thread that never yields loses the core, 2026-12-24)
+
+Kernel spec §8.2, `columen-core.md` §4f. What this layer adds to the budgets that
+`columen-core` keeps:
+
+- **The call.** `SchedControl.Configure(sched, budget, period, core)`, the budget
+  and the period in counts of the time counter. Nought takes the time away. A
+  budget above its period and a period above 2^62 are bad arguments. Time without
+  an end is asked for by its name and nothing else: a budget of `ENDLESS` (all
+  ones) with a period of nought; `ENDLESS` with any other period is a bad
+  argument, so a budget that is merely large is never taken for it. The ABI says
+  what it means: the thread is never preempted and keeps its core until it waits,
+  yields or is stopped, and whoever holds `SchedControl` answers for each.
+- **Counted.** Each core's block has the number of SchedContexts with time without
+  an end on it (`Kernel::endless_on`). A test image says them when its program has
+  ended: `columen: TEST time without an end is in 1 on core 0; no more` (the
+  program's own; what the tests made and deleted in between is gone from the
+  count, which the boot test checks).
+- **The timer needs nothing new.** The end of the running thread's budget is one
+  of the counts a core sets its timer for (`Kernel::wants`), and the timer's
+  interrupt (`expire`) counts first: a thread whose budget has ended leaves the
+  core for the tail of its queue, or for its period's end.
+- **An interrupt's time is nobody's.** `call::entered` reads the count when it is
+  entered and, for an interrupt it has handled, again as it goes back to the
+  thread: `Kernel::uncounted` moves the count from which the thread is charged
+  forward by what lay between and sets the timer for where the budget ends now.
+  A call's time is the caller's. Nobody is charged for an interrupt: a storm of
+  them is bounded by the storm rules (§5e), not by a budget.
+- **The boot line** is now `columen: nothing moves it to another core; its
+  budget's end takes the core from it`.
+
+Checks. Kernel test `a_thread_that_never_yields_loses_the_core_when_its_budget_ends`
+(the timer set for the budget's end; an interrupt at 1100 that the kernel takes
+50 counts over leaves 400 of 500 and moves the end to 1550; the thread loses the
+core there, is ready at the period's end 3000, and runs when the other yields;
+`ENDLESS` counted and uncounted; the bad arguments). Root test, two cases, a
+fiftieth of a second in every fifth: `budget-ends` (a thread that only counts, on
+the program's core: the program yields and is back no earlier than the budget;
+out of time the other does not run at a second yield, nor while the program runs
+past the period's end; it runs again at the next yield) and `other-core-budget`
+(alone on another core: over three periods it is seen to stand still for at
+least half of what a period leaves). The boot test has 163 checks. Planted:
+`Configure` taking a budget for time without an end hangs the boot test at
+`budget-ends`, as a kernel that preempts nothing must.
+
+**On Vaahana's software machine** 163 of 163, which is a check and not evidence
+of a processor's timer.
+
+**Under KVM** (the Ubuntu box, Vaahana 1187ad3 with KVM, c66f995, 2026-12-24;
+logs `~/atrium-vm/columen-h4/committed-c66f995/`; load about 3): the boot test
+three times, 163 of 163 each, `budget-ends` and `other-core-budget` ok in every
+boot of every run, and the count of time without an end back at the program's
+own in each. One boot of the test image with 16 processors and the IOMMU: every
+case ok, ended through the exit port. The lock was held for one device's
+interrupt 105,468, 268,224 and 255,332 counts at most in the three runs (half
+under 16,384), more than the 18,216 to 42,636 of the run before; single runs on a
+host that was not idle, and `uncounted` now sets every core's want again on the
+way out of an interrupt, so the next run measures that path apart before
+anything is said of it.
+
+**Not built here.** A timer for a processor without TSC-deadline (C-T-7): such a
+processor is refused at boot by name (`tsc-deadline` is a feature the loader
+asks for), so nothing runs wrongly on it, and nothing runs. The box's own
+processor (Ryzen 9 9900X) does not list `tsc_deadline_timer`; KVM gives it to
+the guest. So Columen does not boot on that machine itself until the one-shot
+timer is built. Next step.
+
 ## 11. How it is checked
 
 - `hal` is under the workspace lints (no `unsafe`, no panics, no unchecked arithmetic,

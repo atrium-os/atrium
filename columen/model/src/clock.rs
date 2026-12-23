@@ -194,6 +194,21 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(())
     }
 
+    /// How many SchedContexts have time without an end on the core,
+    /// bound to a thread or not: time that no clock takes back.
+    #[must_use]
+    pub fn endless_on(&self, core: u8) -> usize {
+        self.objs
+            .iter()
+            .filter(|s| {
+                s.kind == Some(Kind::SchedContext)
+                    && s.budget
+                    && s.slice.is_none()
+                    && s.core == core
+            })
+            .count()
+    }
+
     /// The budget and the period of the SchedContext, if it has a
     /// budget.
     #[must_use]
@@ -307,6 +322,14 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 let number = self.timed_waits;
                 self.timed_waits = number.checked_add(1).ok_or(Error::Internal)?;
                 self.obj_mut(sched)?.until = Some((end, number));
+                // Out of time for as long as SchedControl chose the
+                // period: the thread bound to it gives its revoke
+                // up, as one that is suspended does, and whoever
+                // waits for that memory makes the revoke again
+                // (review finding C-B-3).
+                if let Some((t, _)) = self.obj(sched)?.sched {
+                    self.give_up(t)?;
+                }
             }
             _ => self.fill(sched)?,
         }

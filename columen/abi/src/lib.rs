@@ -363,7 +363,12 @@ numbered! {
 
         /// Set the budget, period and core of a SchedContext. A
         /// SchedContext made from memory has no time until this is called
-        /// on it: time is not made from memory.
+        /// on it: time is not made from memory. The budget and the
+        /// period are counts of the time counter: the thread runs for
+        /// the budget in every period and is taken off its core when
+        /// the budget ends. A budget of nought takes the time away. A
+        /// budget of [`ENDLESS`], with a period of nought, is time
+        /// without an end: the thread is never preempted.
         SchedControlConfigure = 0x2600, "Configure";
     }
 }
@@ -1020,6 +1025,15 @@ pub mod test_image {
     /// The code of a trap whose number is none.
     pub const NO_SUCH_TRAP: u64 = 0x101;
 }
+
+/// The budget that is time without an end, for
+/// `SchedControl.Configure`: no clock takes the core back from a
+/// thread that runs on such a SchedContext. The thread is never
+/// preempted and keeps its core until it waits, yields or is stopped,
+/// so every such context is a core given away: whoever holds
+/// `SchedControl` answers for each, and the kernel counts them for
+/// each core.
+pub const ENDLESS: u64 = u64::MAX;
 
 /// The timeout that only asks: a trap that would block answers
 /// `NotReady` instead.
