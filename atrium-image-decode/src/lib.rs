@@ -41,6 +41,7 @@ pub fn decode(req: Call, file: Option<File>) -> Result<Reply, String> {
             Ok(Reply::Facts(PictureFacts {
                 width: p.width, height: p.height, rgba: p.rgba,
                 natural_width: p.natural_width, natural_height: p.natural_height,
+                taken_from: match (&f.taken, f.original) { (None, _) => 0, (Some(_), true) => 1, (Some(_), false) => 2 },
                 taken: f.taken.unwrap_or_default(), orientation: f.orientation.map_or(0, u32::from),
             }))
         }

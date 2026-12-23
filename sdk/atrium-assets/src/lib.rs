@@ -99,7 +99,8 @@ pub struct DecodeFacts {
 
 /// The answer to [`DecodeFacts`]: a [`PictureSized`], the pixels as
 /// stored (not yet turned), with `taken`, the EXIF date and time it was
-/// taken, `YYYY:MM:DD HH:MM:SS` in the camera's own time or empty, and
+/// taken, `YYYY:MM:DD HH:MM:SS` in the camera's own time or empty, where
+/// it came from (`taken_from`), and
 /// `orientation`, EXIF's 1 to 8 or 0 for none.
 #[derive(Message, Clone, PartialEq, Eq)]
 #[message(version = 3)]
@@ -118,6 +119,10 @@ pub struct PictureFacts {
     pub taken: String,
     #[message(min = 0, max = 8)]
     pub orientation: u32,
+    /// Where `taken` came from: 0 none, 1 DateTimeOriginal (taken), 2
+    /// DateTime (last changed).
+    #[message(min = 0, max = 2)]
+    pub taken_from: u32,
 }
 
 impl std::fmt::Debug for PictureFacts {
@@ -331,6 +336,9 @@ pub struct Facts {
     pub taken: Option<String>,
     /// EXIF's 1 to 8.
     pub orientation: Option<u8>,
+    /// Whether `taken` is when it was taken (DateTimeOriginal) rather than
+    /// when the file was last changed (DateTime): label it so.
+    pub original: bool,
 }
 
 impl Decoder {
@@ -351,10 +359,16 @@ impl Decoder {
                     0 => None,
                     o => Some(o as u8), // 1..=8 by the message's bounds
                 };
+                let original = match (a.taken_from, taken.is_some()) {
+                    (0, false) => false,
+                    (1, true) => true,
+                    (2, true) => false,
+                    (k, _) => return Err(Error::Answer(format!("taken_from {k} doesn't fit the date"))),
+                };
                 let p = Picture { width: a.width, height: a.height, rgba: a.rgba };
                 check(&p, max_width, max_height)?;
                 check_natural(natural)?;
-                Ok((p, Some(natural), Facts { taken, orientation }))
+                Ok((p, Some(natural), Facts { taken, orientation, original }))
             }
             Err(WorkerError::Worker(why)) if is_version_refusal_of(&why, 3) => {
                 let (p, n) = self.decode_sized(again, max_width, max_height)?;

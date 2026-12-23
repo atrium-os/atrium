@@ -25,6 +25,9 @@ pub struct Facts {
     pub taken: Option<String>,
     /// 1 to 8.
     pub orientation: Option<u8>,
+    /// Whether `taken` is DateTimeOriginal (`false`: DateTime, which is
+    /// when the file was last changed).
+    pub original: bool,
 }
 
 /// The facts in `bytes`, if it is a JPEG with an EXIF block.
@@ -114,21 +117,30 @@ fn tiff(b: &[u8]) -> Facts {
     let mut f = Facts::default();
     let mut exif_at = None;
     let mut fallback = None;
+    let (mut seen_orientation, mut seen_exif, mut seen_time) = (false, false, false);
     for (tag, ty, count, field) in t.entries(ifd0) {
         match tag {
-            ORIENTATION if ty == 3 && count == 1 => {
+            // The first of each tag wins, so every reader of the file sees
+            // the same picture.
+            ORIENTATION if ty == 3 && count == 1 && !seen_orientation => {
+                seen_orientation = true;
                 f.orientation = t.u16(field).and_then(|v| u8::try_from(v).ok()).filter(|v| (1..=8).contains(v));
             }
-            EXIF_IFD if (ty == 4 || ty == 13) && count == 1 => {
+            EXIF_IFD if (ty == 4 || ty == 13) && count == 1 && !seen_exif => {
+                seen_exif = true;
                 exif_at = t.u32(field).and_then(|o| usize::try_from(o).ok()).filter(|&o| o != ifd0);
             }
-            DATE_TIME => fallback = t.time(ty, count, field),
+            DATE_TIME if !seen_time => {
+                seen_time = true;
+                fallback = t.time(ty, count, field);
+            }
             _ => {}
         }
     }
     if let Some(at) = exif_at {
         f.taken = t.entries(at).find(|e| e.0 == DATE_TIME_ORIGINAL).and_then(|(_, ty, count, field)| t.time(ty, count, field));
     }
+    f.original = f.taken.is_some();
     if f.taken.is_none() {
         f.taken = fallback;
     }
@@ -181,7 +193,7 @@ mod tests {
     fn the_date_taken_and_the_turn_are_read_in_either_byte_order() {
         for le in [true, false] {
             let f = facts(&jpeg(&tiff(le, 6, b"2024:07:14 18:03:59")));
-            assert_eq!(f, Facts { taken: Some("2024:07:14 18:03:59".into()), orientation: Some(6) }, "le={le}");
+            assert_eq!(f, Facts { taken: Some("2024:07:14 18:03:59".into()), orientation: Some(6), original: true }, "le={le}");
         }
     }
 
@@ -202,7 +214,7 @@ mod tests {
         // IFD0's facts are kept.
         let ptr = 8 + 2 + 12 + 8;
         t[ptr..ptr + 4].copy_from_slice(&8u32.to_le_bytes());
-        assert_eq!(facts(&jpeg(&t)), Facts { taken: None, orientation: Some(3) });
+        assert_eq!(facts(&jpeg(&t)), Facts { taken: None, orientation: Some(3), original: false });
         // A time offset far past the block.
         let mut t = tiff(true, 3, b"2024:07:14 18:03:59");
         let time_field = 8 + 2 + 24 + 4 + 2 + 8;
@@ -231,6 +243,17 @@ mod tests {
             }
             let _ = facts(&good[..i]);
         }
+    }
+
+    #[test]
+    fn the_first_orientation_wins() {
+        let mut t = tiff(true, 6, b"2024:07:14 18:03:59");
+        // Make the EXIF pointer entry a second Orientation of 3.
+        let e = 8 + 2 + 12;
+        t[e..e + 2].copy_from_slice(&ORIENTATION.to_le_bytes());
+        t[e + 2..e + 4].copy_from_slice(&3u16.to_le_bytes());
+        t[e + 8..e + 10].copy_from_slice(&3u16.to_le_bytes());
+        assert_eq!(facts(&jpeg(&t)).orientation, Some(6));
     }
 
     #[test]

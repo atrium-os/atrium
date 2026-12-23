@@ -74,8 +74,13 @@ keep old thumbnails until those backup versions are retired (backup.md
   three tags read, each with its exact type and count (Orientation SHORT×1,
   DateTimeOriginal and DateTime ASCII×20), so no count×size product is
   formed. MakerNote, the interop directory, the embedded thumbnail and GPS
-  are never read or returned. An orientation outside 1..8 is none (drawn
-  upright); a date must match `YYYY:MM:DD HH:MM:SS` digit by digit with
+  are never read or returned. The first of each tag in a
+  directory wins, and Image reads the same facts from the same reader, so
+  the two can't show one file differently. An orientation outside 1..8 is
+  none (drawn upright); a date says whether it is DateTimeOriginal (taken)
+  or DateTime (last changed), labelled so in the inspector and `photos
+  show`; with neither, Photos uses the file's birth time, labelled
+  "added"; a date must match `YYYY:MM:DD HH:MM:SS` digit by digit with
   every field in range, or there is no date. Malformed EXIF is no facts,
   never an error.
 
