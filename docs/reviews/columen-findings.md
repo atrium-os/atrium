@@ -3818,6 +3818,14 @@ Review of 2de36fe (no High). Asked for and built:
       shown twice, bits lost with a waiter sent away, no letting go
       when the notification goes, a wait begun under a revoke, a wait
       without the read right.
+    - By the review of ce6187d (closed, C-N-1 too): every sequence
+      of 15 calls up to depth 7 from a world with two threads, a
+      read copy each, a badged and a plain write copy and a revoke
+      of the original is enumerated
+      (`every_short_sequence_of_signals_waits_and_revokes_keeps_the_rules`),
+      with the rules of a signal and a wait checked after each call.
+      It finds the seven of the eight plants that its calls can
+      reach (the eighth is the wait begun under a revoke).
     - Open: `Busy` is not used (a second waiter gets `AlreadyBound`);
       the kernel code, the lockstep worlds and the two traps in
       `kernel/src/call.rs`; a bound notification.
