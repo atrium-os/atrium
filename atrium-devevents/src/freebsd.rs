@@ -56,6 +56,17 @@ impl DeviceWatcher {
             std::os::fd::FromRawFd::from_raw_fd(fd)
         };
         let sock: UnixDatagram = sock;
+        // devd drops a message a client has no room for, and a burst (a
+        // USB stick going: umass, da, its GEOM names) can outrun a reader
+        // busy for a moment: room for a few thousand. Best effort: the
+        // kernel caps it at kern.ipc.maxsockbuf.
+        let room: libc::c_int = 1 << 20;
+        // SAFETY: `sock` is a live socket; the option value is a c_int on
+        // the stack, passed with its size.
+        unsafe {
+            libc::setsockopt(sock.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVBUF,
+                (&room as *const libc::c_int).cast(), std::mem::size_of::<libc::c_int>() as libc::socklen_t);
+        }
         sock.connect(Path::new(DEVD_PIPE))?;
         Ok(Self { sock })
     }

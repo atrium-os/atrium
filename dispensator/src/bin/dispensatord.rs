@@ -2389,6 +2389,10 @@ mod run {
                 }
                 if last.elapsed() >= reshow {
                     last = Instant::now();
+                    // devd drops events for a slow reader: /dev is the truth.
+                    let dev: Vec<String> = std::fs::read_dir("/dev").map(|d| d.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect()).unwrap_or_default();
+                    let ops = self.planner.reconcile_disks(dev.iter().map(String::as_str));
+                    self.run(ops);
                     // A grant lasts as long as its app's jail (one shot).
                     self.end_grants(|g| !jail_alive(&g.jail));
                     self.follow_session();

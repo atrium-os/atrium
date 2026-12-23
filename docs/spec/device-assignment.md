@@ -635,7 +635,13 @@ partition's geometry; its sysfil profile `fuse-server` is `base` plus
 **The `disk` rule class** (dispensatord): `disk = ["da"]` matches the
 partitions GEOM creates on those disks (`!system=GEOM subsystem=DEV
 type=CREATE cdev=da0p1`, `daNpM` or `daNsM`; `DESTROY` ends it), and at
-start the partition names already in `/dev`. Placeholders `{part}` (the
+start the partition names already in `/dev`. devd drops events for a
+client slow to read, so the daemon asks for a 1 MiB receive buffer and,
+every reshow tick, compares `/dev`'s disk names with what it holds: a
+disagreement seen at two ticks in a row is taken as the lost CREATE or
+DESTROY, and logged. A CREATE for a name it still holds means the DESTROY
+was lost: the old server stops and a new one starts, which also ends an
+eject (it lasts until the stick is unplugged). Placeholders `{part}` (the
 instance) and `{disk}`. A disk goes only to a driver with `fuse_mount`
 (`/media/{part}`), never to a service, and such a driver serves only
 disks: its node becomes the request's `fuse`, not a devfs grant. A whole

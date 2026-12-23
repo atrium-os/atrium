@@ -70,6 +70,12 @@ pub struct Planner {
     why: BTreeMap<String, String>,
     /// opifexd's devices.idx, looked up for a device nobody drives.
     catalog: Option<std::path::PathBuf>,
+    /// Feeding /dev's names at start ([`Planner::disks_present`]): a name
+    /// seen there and again from devd is one disk, not a new one.
+    scanning: bool,
+    /// Disk names /dev and our view disagreed on at the last
+    /// [`Planner::reconcile_disks`]: acted on if they still do at the next.
+    suspect: std::collections::BTreeSet<String>,
 }
 
 /// A USB interface's attach or nomatch: `(ugen, bus, addr, interface, ids
@@ -181,7 +187,7 @@ fn vars(pairs: &[(&str, Option<String>)]) -> Vars {
 
 impl Planner {
     pub fn new(rules: Rules) -> Self {
-        Self { rules, hid: Classifier::default(), owned: BTreeMap::new(), registry: Registry::default(), whole: Default::default(), parts: Default::default(), why: BTreeMap::new(), catalog: None }
+        Self { rules, hid: Classifier::default(), owned: BTreeMap::new(), registry: Registry::default(), whole: Default::default(), parts: Default::default(), why: BTreeMap::new(), catalog: None, scanning: false, suspect: Default::default() }
     }
 
     /// Look devices nobody drives up in this devices.idx.
@@ -319,14 +325,25 @@ impl Planner {
     /// and takes over from its disk if that was served whole; a whole disk
     /// waits to settle.
     fn disk_create(&mut self, name: &str) -> Vec<Op> {
+        // GEOM never makes a name that is still there, so a CREATE for one
+        // we hold means its DESTROY never reached us: the
+        // old one is gone, and this is a new disk (a replugged stick gets
+        // the same name). Stop the old one's server first, which also ends
+        // an eject that was meant to last only until it was unplugged.
+        let mut out = Vec::new();
+        if !self.scanning && self.owned.contains_key(name) {
+            out.push(Op::Log(format!("{name} created again without its DESTROY: taken as a new disk")));
+            out.extend(self.release(name));
+        }
         if self.rules.match_whole_disk(name).is_some() {
             self.whole.insert(name.to_string());
-            return vec![Op::Settle { disk: name.to_string() }];
+            out.push(Op::Settle { disk: name.to_string() });
+            return out;
         }
-        let Some((_, disk)) = crate::rules::parse_partition(name) else { return Vec::new() };
+        let Some((_, disk)) = crate::rules::parse_partition(name) else { return out };
         let disk = disk.to_string();
         self.parts.insert(name.to_string());
-        let mut out = self.release(&disk);
+        out.extend(self.release(&disk));
         out.extend(self.disk_attach(name));
         out
     }
@@ -365,6 +382,7 @@ impl Planner {
         let names: Vec<&str> = names.into_iter().collect();
         let mut out = Vec::new();
         let mut settle = Vec::new();
+        self.scanning = true;
         for n in names.iter().filter(|n| crate::rules::parse_whole_disk(n).is_some()).chain(names.iter().filter(|n| crate::rules::parse_partition(n).is_some())) {
             for op in self.line(&format!("!system=GEOM subsystem=DEV type=CREATE cdev={n}")) {
                 match op {
@@ -373,6 +391,44 @@ impl Planner {
                 }
             }
         }
+        self.scanning = false;
+        for d in settle {
+            out.extend(self.settle(&d));
+        }
+        out
+    }
+
+    /// devd drops events for a client that is slow to read, so now and
+    /// then the daemon compares /dev's disk names with what it holds: a
+    /// disk or partition that is in /dev but was never created here, or
+    /// was created here but is no longer in /dev, is taken as created or
+    /// destroyed, loudly. Only once two calls in a row agree, so an event
+    /// still on its way is not raced.
+    pub fn reconcile_disks<'a>(&mut self, names: impl IntoIterator<Item = &'a str>) -> Vec<Op> {
+        let present: std::collections::BTreeSet<&str> = names.into_iter()
+            .filter(|n| self.rules.match_whole_disk(n).is_some() || self.rules.match_partition(n).is_some())
+            .collect();
+        let known: std::collections::BTreeSet<String> = self.whole.iter().chain(&self.parts).cloned().collect();
+        let missed: Vec<(String, &str)> = present.iter().filter(|n| !known.contains(**n)).map(|n| (n.to_string(), "CREATE"))
+            .chain(known.iter().filter(|n| !present.contains(n.as_str())).map(|n| (n.clone(), "DESTROY")))
+            .collect();
+        let mut out = Vec::new();
+        let mut settle = Vec::new();
+        let mut now = std::collections::BTreeSet::new();
+        for (name, kind) in missed {
+            if !self.suspect.contains(&name) {
+                now.insert(name);
+                continue;
+            }
+            out.push(Op::Log(format!("{name}: devd's {kind} never came; /dev says so")));
+            for op in self.line(&format!("!system=GEOM subsystem=DEV type={kind} cdev={name}")) {
+                match op {
+                    Op::Settle { disk } => settle.push(disk),
+                    op => out.push(op),
+                }
+            }
+        }
+        self.suspect = now;
         for d in settle {
             out.extend(self.settle(&d));
         }
@@ -797,6 +853,35 @@ fuse_mount     = "/media/{part}"
         assert!(p.line(&ev("DESTROY", "da0p1")).is_empty());
         let ops = p.disks_present(["null", "md99", "md99p1", "ada0p2", "da1s2"]);
         assert_eq!(ops.len(), 1, "md99p1 is new, da1s2 already running: {ops:?}");
+        // devd's CREATE for a name we still hold: its DESTROY was lost, so
+        // the old server stops and a new one starts (loudly).
+        let ops = p.line(&ev("CREATE", "da1s2"));
+        assert!(matches!(ops.as_slice(), [Op::Log(_), Op::StopDriver { device: a, .. }, Op::StartDriver { device: b, .. }] if a == "da1s2" && b == "da1s2"), "{ops:?}");
+    }
+
+    /// Events devd dropped: /dev disagreeing twice in a row is acted on.
+    #[test]
+    fn reconcile_disks_takes_up_lost_events() {
+        let mut r = Rules::default();
+        r.add_toml("t", DISK_RULES).unwrap();
+        let mut p = Planner::new(r.finish().unwrap());
+        let ev = |k: &str, n: &str| format!("!system=GEOM subsystem=DEV type={k} cdev={n}");
+        assert!(matches!(p.line(&ev("CREATE", "da0s1")).as_slice(), [Op::StartDriver { .. }]));
+        // In agreement: nothing.
+        assert!(p.reconcile_disks(["da0", "da0s1", "ada0p1"]).is_empty());
+        // da0s1's DESTROY and da1s1's CREATE were lost: the first look only
+        // notes them, the second acts.
+        assert!(p.reconcile_disks(["da1", "da1s1"]).is_empty(), "once is not enough");
+        let ops = p.reconcile_disks(["da1", "da1s1"]);
+        let stops: Vec<&str> = ops.iter().filter_map(|o| match o { Op::StopDriver { device, .. } => Some(device.as_str()), _ => None }).collect();
+        let starts: Vec<&str> = ops.iter().filter_map(|o| match o { Op::StartDriver { device, .. } => Some(device.as_str()), _ => None }).collect();
+        assert_eq!((stops, starts), (vec!["da0s1"], vec!["da1s1"]), "{ops:?}");
+        assert!(ops.iter().any(|o| matches!(o, Op::Log(m) if m.contains("never came"))), "loud");
+        assert!(p.reconcile_disks(["da1", "da1s1"]).is_empty(), "settled");
+        // A disagreement that the event then settles is never acted on.
+        assert!(p.reconcile_disks(["da1", "da1s1", "da2s1"]).is_empty());
+        assert!(matches!(p.line(&ev("CREATE", "da2s1")).as_slice(), [Op::StartDriver { .. }]));
+        assert!(p.reconcile_disks(["da1", "da1s1", "da2s1"]).is_empty(), "the event came: no second start");
     }
 
     /// A stick with FAT straight on the disk (no partition table): served
