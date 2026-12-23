@@ -40,7 +40,7 @@ T=/tmp/ctm
 PLOG=/var/log/atrium/portcullisd-contacts-mail.log
 logs() {
     for f in frescod.log limend.log wm.log seed.log mail.log contacts.log; do get $T/$f "$OUT/$f" 2>/dev/null; done
-    get $PLOG "$OUT/portcullisd.log" 2>/dev/null
+    get $PLOG "$OUT/portcullisd.log" 2>/dev/null; get $T/compose.log "$OUT/compose.log" 2>/dev/null
 }
 die() { logs; gate_abort "$1"; }
 mkdir -p "$OUT"
@@ -222,13 +222,15 @@ STORE=$AH/.atrium/apps/org.atrium.mail${MHOME}/.local/share/atrium-mail
 # A fresh store each run: an earlier run's draft would open by itself.
 V "rm -rf $STORE && mkdir -p $STORE && $B/notify_reply_fixture seed $STORE $B/mail-parse-jail > $T/seed.log 2>&1; chown -R $MU:$MU $AH/.atrium/apps/org.atrium.mail"
 V "grep -q NOTIFY_FIXTURE_SEED_OK $T/seed.log" && ok "Mail's store seeded with an account (Mail uid $MU)" || die "seed: $(V "tail -3 $T/seed.log" | tr '\n' ';')"
-V "daemon -f -o $T/mail.log su -m alice -c 'portcullis launch --no-prompt org.atrium.mail' </dev/null"
+V "daemon -f -o $T/compose.log su -m alice -c 'portcullis launch --no-prompt org.atrium.mail' </dev/null"
 i=0; while [ $i -lt 60 ] && ! V "pgrep -x atrium-mail >/dev/null"; do sleep 2; i=$((i+2)); done
 V "pgrep -x atrium-mail >/dev/null" || die "no Mail: $(V "tail -5 $PLOG" | tr '\n' ';')"
 sleep 6
 ML=$(newest_line); focus_line "$ML"
 shot 2 mail-0-main
-mlog() { V "grep -c -- \"$1\" $PLOG" | tr -d ' '; }
+# Mail writes to its launch's output; this launch's own log.
+MLOG=$T/compose.log
+mlog() { V "grep -c -- \"$1\" $MLOG" | tr -d ' '; }
 
 echo "=== compose: To, Cc and Bcc typed in Contacts"
 key 0x06                                    # c: a new message
@@ -236,8 +238,8 @@ i=0; while [ $i -lt 30 ] && [ "$(surfs | wc -l | tr -d ' ')" -lt 2 ]; do sleep 2
 CW=$(newest_line)
 set -- $(geom "$CW"); MW=${1:-0}; MH=${2:-0}; MX=${3:-0}; MY=${4:-0}
 [ "$MW" -gt 0 ] && [ "$CW" != "$ML" ] && ok "the compose window ${MW}x$MH+$MX+$MY" || die "no compose window: $(surfs | tr '\n' ';')"
-logwait $PLOG "atrium-mail: To typed in Contacts' field" 30 && ok "Mail's To is typed in Contacts' field" \
-    || bad "To isn't in Contacts: $(V "grep -E 'atrium-mail|contact|role provider' $PLOG | tail -4; tail -3 $T/limend.log" | tr '\n' ';')"
+logwait $MLOG "atrium-mail: To typed in Contacts' field" 30 && ok "Mail's To is typed in Contacts' field" \
+    || bad "To isn't in Contacts: $(V "grep -E 'atrium-mail|contact' $MLOG | tail -4; tail -3 $T/limend.log" | tr '\n' ';')"
 check "and Cc" 1 "$(mlog "atrium-mail: Cc typed in Contacts' field")"
 i=0; while [ $i -lt 30 ] && ! V "pgrep -x contacts-ui >/dev/null"; do sleep 2; i=$((i+2)); done
 UPID=$(V "pgrep -x contacts-ui | head -1")
@@ -263,8 +265,8 @@ press $(( MX + MW - 28 )) $(( MY + TOY ))
 upwait 10 || echo "  (no new contacts-ui for the picker)"
 shot 3 mail-2-picker
 key 0x28; key 0x28                          # Enter: the first person; Enter: Add
-logwait $PLOG "atrium-mail: Contacts' picker gave" 20 || true
-check "the picker gave one person for To" "atrium-mail: Contacts' picker gave 1 for To: 1 now" "$(V "grep \"atrium-mail: Contacts' picker gave\" $PLOG | tail -1")"
+logwait $MLOG "atrium-mail: Contacts' picker gave" 20 || true
+check "the picker gave one person for To" "atrium-mail: Contacts' picker gave 1 for To: 1 now" "$(V "grep \"atrium-mail: Contacts' picker gave\" $MLOG | tail -1")"
 [ "$(mlog "atrium-mail: Contacts' picker gave")" -gt "$p0" ] && ok "once" || bad "no answer from the picker: $(V "tail -4 $T/limend.log" | tr '\n' ';')"
 shot 3 mail-3-picked
 
@@ -277,15 +279,15 @@ sleep 3
 shot 1 mail-4-typed
 check "Mail heard nothing while the person typed" "$k0" "$(mlog "atrium-mail: Contacts' field chose")"
 key 0x28                                    # Enter: Priya, from the book
-logwait $PLOG "atrium-mail: Contacts' field chose a recipient for To" 15 || true
-check "Enter chose a recipient for To from the book" "atrium-mail: Contacts' field chose a recipient for To: 2 now" "$(V "grep \"atrium-mail: Contacts' field chose\" $PLOG | tail -1")"
+logwait $MLOG "atrium-mail: Contacts' field chose a recipient for To" 15 || true
+check "Enter chose a recipient for To from the book" "atrium-mail: Contacts' field chose a recipient for To: 2 now" "$(V "grep \"atrium-mail: Contacts' field chose\" $MLOG | tail -1")"
 shot 3 mail-5-chosen
 
 echo "=== after"
 ADDR='ana@example.com|priya@example.org|tobi@example.net|reader@example.org'
 check "the pattern finds the vCard's three (the control)" 3 "$(V "grep -cE '$ADDR' $B/people.vcf" | tr -d ' ')"
-check "no other log names one" 0 "$(V "cat $PLOG $T/limend.log $T/mail.log 2>/dev/null | grep -cE '$ADDR'" | tr -d ' ')"
-check "no panic" 0 "$(V "grep -c panicked $PLOG $T/frescod.log $T/limend.log | awk -F: '{s+=\$2} END {print s}'" | tr -d ' ')"
+check "no other log names one" 0 "$(V "cat $PLOG $T/limend.log $T/mail.log $MLOG 2>/dev/null | grep -cE '$ADDR'" | tr -d ' ')"
+check "no panic" 0 "$(V "grep -c panicked $PLOG $T/frescod.log $T/limend.log $MLOG | awk -F: '{s+=\$2} END {print s}'" | tr -d ' ')"
 V "pgrep -x atrium-mail >/dev/null" && ok "Mail still runs" || bad "Mail is gone"
 logs
 
