@@ -2400,3 +2400,14 @@ pub fn child_chdir(dir: &str) -> io::Result<()> {
     }
     Ok(())
 }
+
+/// The access mode (`O_RDONLY`, `O_WRONLY`, `O_RDWR`) a descriptor was
+/// opened with.
+pub fn access_mode(fd: std::os::fd::RawFd) -> io::Result<i32> {
+    // SAFETY: F_GETFL reads the status flags of `fd` and touches no memory.
+    let fl = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if fl < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(fl & libc::O_ACCMODE)
+}

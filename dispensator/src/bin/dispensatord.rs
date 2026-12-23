@@ -1560,7 +1560,7 @@ mod run {
                 return (mstatus::FAILED, format!("share registry: {e}"));
             }
             let mnt = sr::mountpoint(uid);
-            let fuse = FuseServe { device: String::new(), mountpoint: mnt.clone(), read_only, control: true, root_dir: String::new() };
+            let fuse = FuseServe { device: String::new(), mountpoint: mnt.clone(), read_only, control: true, root_dir: String::new(), disk: false };
             let req = match share_request(uid, sh.proto, addr, sh.port, sr::argv(&sh, addr, suid, sgid, read_only), Some(fuse)) {
                 Ok(r) => r,
                 Err(e) => {
@@ -2542,6 +2542,7 @@ mod run {
                     read_only: *read_only,
                     control: p.argv.windows(2).any(|w| w == ["--control-fd", "5"]),
                     root_dir: String::new(),
+                    disk: false,
                 }),
             }
         }
@@ -2604,6 +2605,21 @@ mod run {
             // A stick's server takes grants on fd 5, a socket to us (§4.8).
             let mut req = Self::request(&p);
             let mut publication = None;
+            // The disk goes to jaild already open, so waiting out GEOM's
+            // taste holds this loop, not jaild's (device-assignment.md §4.6).
+            let disk = match req.fuse.as_mut().filter(|f| !f.device.is_empty() && f.root_dir.is_empty()) {
+                Some(f) => match open_disk(&format!("/dev/{}", f.device), !f.read_only) {
+                    Ok(d) => {
+                        f.disk = true;
+                        Some(d)
+                    }
+                    Err(e) => {
+                        eprintln!("atrium-dispensatord: {}: open /dev/{device}: {e}", p.name);
+                        return;
+                    }
+                },
+                None => None,
+            };
             let sent = if let Some(dir) = &p.listen_dir {
                 use std::os::fd::AsFd;
                 let (listener, name) = match driver_listener(dir, &p.name, p.gid) {
@@ -2632,7 +2648,8 @@ mod run {
                 match UnixStream::pair() {
                     Ok((ours, theirs)) => {
                         use std::os::fd::AsFd;
-                        let r = Client::connect(&self.jaild).and_then(|mut c| c.send_with_fds(&Request::CreateJail(req), &[theirs.as_fd()], 1));
+                        let fds: Vec<_> = disk.iter().map(|d| d.as_fd()).chain([theirs.as_fd()]).collect();
+                        let r = Client::connect(&self.jaild).and_then(|mut c| c.send_with_fds(&Request::CreateJail(req), &fds, 1));
                         if matches!(r, Ok((Response::JailCreated(_), _))) {
                             self.controls.insert(device.to_string(), ours);
                         }
@@ -2640,9 +2657,15 @@ mod run {
                     }
                     Err(e) => Err(e),
                 }
+            } else if let Some(d) = &disk {
+                use std::os::fd::AsFd;
+                Client::connect(&self.jaild)
+                    .and_then(|mut c| c.send_with_fds(&Request::CreateJail(req), &[d.as_fd()], 1))
+                    .map(|(resp, fds)| (resp, fds.first().copied()))
             } else {
                 Client::connect(&self.jaild).and_then(|mut c| c.send(&Request::CreateJail(req)))
             };
+            drop(disk);
             match sent {
                 Ok((Response::JailCreated(r), fd)) => {
                     eprintln!(
@@ -2787,7 +2810,7 @@ mod run {
                 syscall_profile: Some("fuse-server".into()),
                 devfs_grant: None,
                 devfs_grants: vec![],
-                fuse: Some(FuseServe { device: String::new(), mountpoint: mnt.clone(), read_only, control: true, root_dir: t.mnt.clone() }),
+                fuse: Some(FuseServe { device: String::new(), mountpoint: mnt.clone(), read_only, control: true, root_dir: t.mnt.clone(), disk: false }),
             };
             let (ours, theirs) = match UnixStream::pair() {
                 Ok(p) => p,
@@ -3282,6 +3305,29 @@ mod run {
             Self::unmount_all(&path, &mounts);
             if had {
                 eprintln!("atrium-dispensatord: {name} removed");
+            }
+        }
+    }
+}
+
+/// Open a disk for its FUSE server. A disk GEOM has just made is still
+/// being tasted (its partition and label classes hold it open), and a
+/// writer's open, which GEOM makes exclusive, gets EPERM until they let
+/// go: try again for up to 3 s. Opening it to probe would not do, since a
+/// writer's close makes GEOM taste it again.
+fn open_disk(path: &str, write: bool) -> std::io::Result<std::fs::File> {
+    let mut tries = 0;
+    loop {
+        match std::fs::OpenOptions::new().read(true).write(write).open(path) {
+            Err(e) if write && matches!(e.raw_os_error(), Some(libc::EPERM | libc::EBUSY)) && tries < 30 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            r => {
+                if tries > 0 {
+                    eprintln!("atrium-dispensatord: {path}: busy for about {tries}00 ms before it opened ({})", if r.is_ok() { "ok" } else { "gave up" });
+                }
+                return r;
             }
         }
     }

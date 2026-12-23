@@ -627,6 +627,12 @@ pub struct FuseServe {
     /// (`[stick_servers]` only, tessera-encryption.md §7.2a). Empty: none.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub root_dir:   String,
+    /// The caller sends `device` already open, as the request's first
+    /// descriptor (before `control`'s): jaild checks it is that device,
+    /// opened as `read_only` says, and doesn't open it itself, so a disk
+    /// GEOM is still tasting never holds jaild's request loop.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disk:       bool,
 }
 
 /// One mount applied inside a jail. `source` is a path on the host

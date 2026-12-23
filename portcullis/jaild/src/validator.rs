@@ -2095,7 +2095,7 @@ mod tests {
             let e = r.exec.as_mut().unwrap();
             e.uid = uid;
             e.gid = uid;
-            r.fuse = Some(crate::protocol::FuseServe { device: String::new(), mountpoint: mnt.into(), read_only: false, control: false, root_dir: String::new() });
+            r.fuse = Some(crate::protocol::FuseServe { device: String::new(), mountpoint: mnt.into(), read_only: false, control: false, root_dir: String::new(), disk: false });
             r
         };
         let root = |n: &str| format!("/var/lib/atrium/jails/{n}");
@@ -2163,7 +2163,7 @@ mod tests {
             e.gid = uid;
             r.network = NetworkConfig::Disable;
             r.mounts.clear();
-            r.fuse = Some(crate::protocol::FuseServe { device: String::new(), mountpoint: mnt.into(), read_only: false, control: true, root_dir: root_dir.into() });
+            r.fuse = Some(crate::protocol::FuseServe { device: String::new(), mountpoint: mnt.into(), read_only: false, control: true, root_dir: root_dir.into(), disk: false });
             r
         };
         let exe = "/usr/local/bin/atrium-capsa-local";
@@ -2231,7 +2231,7 @@ mod tests {
         let e = share.exec.as_mut().unwrap();
         e.uid = 63001;
         e.gid = 63001;
-        share.fuse = Some(crate::protocol::FuseServe { device: String::new(), mountpoint: "/media/share-63001".into(), read_only: false, control: true, root_dir: "/media/da0p1".into() });
+        share.fuse = Some(crate::protocol::FuseServe { device: String::new(), mountpoint: "/media/share-63001".into(), read_only: false, control: true, root_dir: "/media/da0p1".into(), disk: false });
         assert!(!is_share_server(&share, &p));
         assert!(validate_create(&share, &p).is_err());
     }
@@ -2956,7 +2956,7 @@ mod tests {
         let req = |dev: &str, mnt: &str| {
             let mut r = frescod_req("atrium-capsa-da0p1", "/usr/local/bin/atrium-capsa-fuse", 65070);
             r.devfs_ruleset = 28;
-            r.fuse = Some(crate::protocol::FuseServe { device: dev.into(), mountpoint: mnt.into(), read_only: false, control: false, root_dir: String::new() });
+            r.fuse = Some(crate::protocol::FuseServe { device: dev.into(), mountpoint: mnt.into(), read_only: false, control: false, root_dir: String::new(), disk: false });
             r
         };
         validate_devfs_pin(&req("da0p1", "/media/usb-da0p1"), &p).unwrap();

@@ -255,6 +255,14 @@ The session sees the mount through nullfs, `nosuid,noexec`; nothing is mounted
 while the session is locked; eject syncs, unmounts, then lets the device go;
 a surprise removal only gives the FUSE jail I/O errors.
 
+dispensatord opens the partition itself and sends it to jaild with the
+request (`FuseServe::disk`): a disk GEOM has just made is still being tasted,
+and a writer's open gets EPERM until the tasters let go, so dispensatord
+retries for up to 3 s in its own loop rather than holding jaild's one request
+loop. jaild takes the descriptor only if it is `/dev/<device>` itself (a
+character device with the same rdev) opened read-only or read-write as the
+request says.
+
 **Optical discs.** Drives (USB or SATA) attach as `cdN` through CAM, and
 `dispensatord` hands the drive to the storage service like a USB disk. Data
 discs are ISO 9660 (with Joliet/Rock Ridge) or UDF: both are read-only,

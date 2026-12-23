@@ -316,6 +316,21 @@ fn dispatch(
     } else {
         Vec::new()
     };
+    /* ★ And the device itself, already open (FuseServe::disk): the first
+     * descriptor, before the control socket. fuse_prepare checks it. */
+    let fuse_disk = !wants_stdio && matches!(&req,
+        Request::CreateJail(r) if r.fuse.as_ref().is_some_and(|f| f.disk));
+    let disk: Option<OwnedFd> = if fuse_disk {
+        if fds.is_empty() {
+            return (Response::PolicyDenied {
+                rule:   "fuse.disk.fd_count".into(),
+                detail: "fuse.disk needs the open device as the request's first descriptor".into(),
+            }, Vec::new());
+        }
+        Some(fds.remove(0))
+    } else {
+        None
+    };
     let control: Option<OwnedFd> = if fuse_control {
         match <[OwnedFd; 1]>::try_from(std::mem::take(&mut fds)) {
             Ok([fd]) if ffi::is_socket(&fd) => Some(fd),
@@ -348,7 +363,7 @@ fn dispatch(
         let extra = fds.split_off(3);
         let std = <[OwnedFd; 3]>::try_from(fds).unwrap_or_else(|_| unreachable!("three checked above"));
         Some(CallerFds { std, extra })
-    } else if fuse_control {
+    } else if fuse_control || (fuse_disk && fds.is_empty()) {
         None
     } else if !fds.is_empty() {
         return (Response::PolicyDenied {
@@ -362,7 +377,7 @@ fn dispatch(
         Request::Ping => (Response::Ok, Vec::new()),
 
         Request::CreateJail(spec) => {
-            match handle_create(&spec, stdio, control, listen, policy, dry_run, state, state_path) {
+            match handle_create(&spec, stdio, FuseFds { control, disk }, listen, policy, dry_run, state, state_path) {
                 Ok(CreateOutcome { resp, procdesc_fd, filtered }) => {
                     if !dry_run {
                         state.set_class(&spec.name, spec.class.clone(), spec.exec.is_none(), filtered);
@@ -1004,10 +1019,18 @@ fn start_trace(who: &str, stage: &str, tag: &str) {
     eprintln!("start-trace {who} {stage} mono_us={} pid={} {tag}", ffi::monotonic_us(), std::process::id());
 }
 
+/// The descriptors a FUSE server's caller sent: its control socket and
+/// the open device (FuseServe::control, FuseServe::disk).
+#[derive(Default)]
+struct FuseFds {
+    control: Option<OwnedFd>,
+    disk:    Option<OwnedFd>,
+}
+
 fn handle_create(
     req:        &CreateJailRequest,
     stdio:      Option<CallerFds>,
-    control:    Option<OwnedFd>,
+    fuse_fds:   FuseFds,
     listen:     Vec<OwnedFd>,
     policy:     &Policy,
     dry_run:    bool,
@@ -1373,7 +1396,7 @@ fn handle_create(
         if engine { start_trace("jaild", "exec-begin", &req.name) }
         let lo0_for_err = lo0_alias.clone();
         let r = handle_create_with_exec(
-            req, exec, stdio, control, listen, lo0_alias, ip4_addr_no_cidr, ip4_inherit, state, state_path,
+            req, exec, stdio, fuse_fds, listen, lo0_alias, ip4_addr_no_cidr, ip4_inherit, state, state_path,
             policy.mount_sources.max_tmpfs_mb, pre_created, sysfil, is_build,
         );
         match &r {
@@ -1810,6 +1833,26 @@ fn open_disk(path: &str, write: bool) -> std::io::Result<std::fs::File> {
         }
     }
 }
+/// The device a caller sent (FuseServe::disk), if it is `/dev/<device>`
+/// itself (a character device with the same rdev) opened read-only or
+/// read-write as `read_only` says; refused otherwise.
+fn sent_disk(d: OwnedFd, device: &str, read_only: bool) -> Result<std::fs::File, JaildError> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let deny = |detail: String| JaildError::PolicyViolation { rule: "fuse.disk.not_the_device", detail };
+    let f = std::fs::File::from(d);
+    let got = f.metadata().map_err(|e| deny(format!("fstat: {e}")))?;
+    let want = std::fs::metadata(format!("/dev/{device}")).map_err(|e| deny(format!("/dev/{device}: {e}")))?;
+    if !got.file_type().is_char_device() || !want.file_type().is_char_device() || got.rdev() != want.rdev() {
+        return Err(deny(format!("the descriptor sent isn't /dev/{device}")));
+    }
+    let want_mode = if read_only { libc::O_RDONLY } else { libc::O_RDWR };
+    match ffi::access_mode(f.as_raw_fd()) {
+        Ok(m) if m == want_mode => Ok(f),
+        Ok(m) => Err(deny(format!("/dev/{device} was sent opened with access mode {m}, not {want_mode}"))),
+        Err(e) => Err(deny(format!("F_GETFL: {e}"))),
+    }
+}
+
 /// Open the partition and `/dev/fuse` for a FUSE-serving jail and mount
 /// fusefs on its mountpoint, before anything runs (device-assignment.md
 /// §6.4). The validator has checked device and mountpoint against the pin.
@@ -1818,7 +1861,7 @@ fn open_disk(path: &str, write: bool) -> std::io::Result<std::fs::File> {
 /// `[share_servers]`): then the child gets `/dev/fuse` alone, as fd 3. A
 /// trusted stick's server gets the stick's mount, a directory, in the
 /// partition's place.
-fn fuse_prepare(f: &crate::protocol::FuseServe) -> Result<(Option<OwnedFd>, OwnedFd), JaildError> {
+fn fuse_prepare(f: &crate::protocol::FuseServe, disk: Option<OwnedFd>) -> Result<(Option<OwnedFd>, OwnedFd), JaildError> {
     let sys = |name: &'static str, e: std::io::Error| JaildError::Syscall {
         name, errno: e.raw_os_error().unwrap_or(-1), msg: format!("{e}"),
     };
@@ -1831,6 +1874,8 @@ fn fuse_prepare(f: &crate::protocol::FuseServe) -> Result<(Option<OwnedFd>, Owne
         Some(stick_root(&f.root_dir)?)
     } else if f.device.is_empty() {
         None
+    } else if let Some(d) = disk {
+        Some(sent_disk(d, &f.device, f.read_only)?)
     } else {
         Some(open_disk(&format!("/dev/{}", f.device), !f.read_only).map_err(|e| sys("open device", e))?)
     };
@@ -1996,7 +2041,7 @@ fn handle_create_with_exec(
     req:         &CreateJailRequest,
     exec:        &ExecSpec,
     stdio:       Option<CallerFds>,
-    control:     Option<OwnedFd>,
+    fuse_fds:    FuseFds,
     listen:      Vec<OwnedFd>,
     lo0_alias:   Option<String>,
     ip4_addr:    Option<String>,
@@ -2020,8 +2065,9 @@ fn handle_create_with_exec(
      * the partition and /dev/fuse and mounts fusefs on the host. The jailed
      * server only ever holds the two descriptors (fd 3 and fd 4): no device
      * node in its devfs, no allow.mount, and the mountpoint is the pin's. */
+    let FuseFds { control, disk } = fuse_fds;
     let fuse = match &req.fuse {
-        Some(f) => Some(fuse_prepare(f)?),
+        Some(f) => Some(fuse_prepare(f, disk)?),
         None => None,
     };
     /* ★ A trusted stick's server is handed a DIRECTORY (fuse.root_dir). The
