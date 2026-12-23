@@ -860,6 +860,13 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 return bad;
             }
         }
+        // A deadline is a waiting thread's, for as long as it waits
+        // (kernel spec §8.1); only `Wait` takes one so far.
+        if o.until.is_some()
+            && !(is_thread && matches!(o.wait, Some(crate::wait::Wait::Notified { .. })))
+        {
+            return bad;
+        }
         // A thread being destroyed is one no longer: all that is left of
         // it is the slot with its root CNode.
         if is_thread && o.dying {

@@ -93,6 +93,15 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             self.clear_leaf(Self::root_slot(id))?;
         }
         if let Some((other, _)) = o.sched {
+            // A thread that waits with a deadline keeps it on the
+            // timer of the core its time was on.
+            let (t, s) = if o.kind == Some(Kind::Thread) {
+                (id, other)
+            } else {
+                (other, id)
+            };
+            let core = self.obj(s)?.core;
+            self.obj_mut(t)?.timed = core;
             self.obj_mut(other)?.sched = None;
             self.obj_mut(id)?.sched = None;
         }
