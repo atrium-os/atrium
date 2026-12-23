@@ -97,3 +97,25 @@ can't bring a fake back. The links tests pass 3/3. The answer on the Low
 (no caller on a delivered link, so the Terminal pause plus Monstrator's
 10 a minute per asker) is acceptable. Nothing open on Passwords P1–P3
 apart from the VM checks.
+
+## Sheet yes-path VM check: 0e1876a01 — 2026-12-23 (not yet run)
+
+The check is sound, and the stand-in is enough for arcad's half of the claim
+"yes reruns exactly that request". It covers:
+- the words and uid arcad sends;
+- that no, and a yes that is too weak, give nothing;
+- that yes gives exactly that item's value, and the delete and put back apply
+  only to that item.
+
+The drawing, the passcode, and that the sheet shows those words are Sigillum's
+half. The spec should say they are covered by Sigillum's own VM gate, not by
+this one.
+
+Two checks would make arcad's half complete (PW-L4, Low):
+- **A yes for another ceremony.** arcad binds the reply to its request with
+  `ceremony == id` (`verify.rs:66`), but nothing makes that comparison fail on
+  purpose. Add a stand-in answer `other`: Verified, strong, with the ceremony
+  changed by one bit. Show must then give no value.
+- **A yes is not kept.** After Show with yes, set the sheet to `no` and Show
+  again: there must be no value. Otherwise a cached approval would pass every
+  check here.
