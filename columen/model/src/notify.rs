@@ -148,6 +148,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         n.holds = None;
         let t = self.obj_mut(thread)?;
         t.wait = None;
+        t.until = None;
         t.answer = Some(Ok(word));
         self.woke(thread)?;
         Ok(Signalled::Woke(thread))
@@ -171,7 +172,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 index: at.index,
             },
         );
-        self.wait_named(waiter, at, true)
+        self.wait_named(waiter, at, Some(crate::clock::FOREVER))
     }
 
     /// [`State::wait_on`] as a cell makes it: the capability is an
@@ -183,7 +184,30 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// thread with no root CNode.
     pub fn wait_at(&mut self, waiter: ObjId, at: SlotAddr) -> Result<Waited, Error> {
         let root = self.thread_root(waiter).ok_or(Error::NotConfigured)?;
-        self.wait_named(waiter, self.name(root, at), true)
+        self.wait_named(waiter, self.name(root, at), Some(crate::clock::FOREVER))
+    }
+
+    /// `Wait` with a deadline, a count of the time counter (kernel
+    /// spec §8.1): nought takes the word if it has bits and never
+    /// waits ([`State::poll_at`]), all ones waits for good
+    /// ([`State::wait_at`]), and any other count ends the wait with
+    /// `TimedOut` once the time has reached it and the timer of the
+    /// thread's core is looked at ([`State::expire`]). Bits that are
+    /// there are taken whatever the deadline.
+    ///
+    /// # Errors
+    /// As `wait_at`; `NotReady` for nought with no bits there;
+    /// `TimedOut`, with nothing changed but what `wait_at` changes
+    /// before it would wait, for a deadline that has passed.
+    pub fn wait_until(
+        &mut self,
+        waiter: ObjId,
+        at: SlotAddr,
+        deadline: u64,
+    ) -> Result<Waited, Error> {
+        let root = self.thread_root(waiter).ok_or(Error::NotConfigured)?;
+        let until = (deadline != 0).then_some(deadline);
+        self.wait_named(waiter, self.name(root, at), until)
     }
 
     /// `Wait` with a timeout of nought: take the word if it has bits.
@@ -192,13 +216,18 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// As `wait_at`; `NotReady` with no bits there.
     pub fn poll_at(&mut self, waiter: ObjId, at: SlotAddr) -> Result<u64, Error> {
         let root = self.thread_root(waiter).ok_or(Error::NotConfigured)?;
-        match self.wait_named(waiter, self.name(root, at), false)? {
+        match self.wait_named(waiter, self.name(root, at), None)? {
             Waited::Had(word) => Ok(word),
             Waited::Waits => Err(Error::Internal),
         }
     }
 
-    fn wait_named(&mut self, waiter: ObjId, at: Named, block: bool) -> Result<Waited, Error> {
+    fn wait_named(
+        &mut self,
+        waiter: ObjId,
+        at: Named,
+        until: Option<u64>,
+    ) -> Result<Waited, Error> {
         let born = self.may_block(waiter)?;
         let slot = self.resolve(self.rooted(&at)?, at.addr, Reach::Use)?;
         let cap = self.cap(slot)?.ok_or(Error::EmptySlot)?;
@@ -214,8 +243,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             self.obj_mut(waiter)?.answer = Some(Ok(n.signalled));
             return Ok(Waited::Had(n.signalled));
         }
-        if !block {
+        let Some(until) = until else {
             return Err(Error::NotReady);
+        };
+        if until <= self.time {
+            return Err(Error::TimedOut);
         }
         self.may_wait_at(cap.obj)?;
         // The thread that waits there is judged now as it would be at
@@ -239,6 +271,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             at,
         });
         t.answer = None;
+        self.wait_has_deadline(waiter, until)?;
         Ok(Waited::Waits)
     }
 

@@ -76,6 +76,7 @@
 #![no_std]
 
 mod addr;
+mod clock;
 mod cores;
 mod devices;
 mod frames;
@@ -93,6 +94,7 @@ mod view;
 mod wait;
 
 pub use addr::{Reach, SlotAddr};
+pub use clock::{FOREVER, MOST_EXPIRED};
 pub use cores::{Broken, Call, Machine, Mode, Outcome, Policy, Refusal, Step, StepError, Table};
 pub use invariants::Violation;
 pub use ipc::{Accept, Give, Kinds, MAX_MESSAGE_CAPS};

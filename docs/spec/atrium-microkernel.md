@@ -1960,7 +1960,7 @@ current period. The compositor and audio get guaranteed budgets. Laminar's contr
 Moderamen's game mode become user-space policy that sets budgets and priorities. The
 kernel has no tick: each core's timer is set for its next real deadline.
 
-### 8.1 Time for programs: a design note (2026-12-23; not built; reviewed, no High)
+### 8.1 Time for programs: a design note (2026-12-23; reviewed, no High; built in the model for `Wait`)
 
 Shankar asked what a program that needs timing gets from the kernel. This is the
 proposal, to be reviewed before the clock is built. It adds no object type.
@@ -2027,6 +2027,99 @@ Open, for the review:
   time.
 - *The deadline's width.* 64 bits of counts last for centuries at any real rate; the
   message registers have room (§5.3 gives the timeout one register).
+
+#### As built in the model (2026-12-23; `Wait` only, not reviewed)
+
+`columen/model/src/clock.rs` and the joined model (`joined.rs`). The model's time is
+one count that only goes forward (`advance`); nothing in the model reads a rate.
+
+- **The wait.** `wait_until(thread, notification, deadline)`: bits that are there are
+  taken whatever the deadline says; without bits, zero answers `NotReady`, a deadline
+  the count has reached answers `TimedOut` without waiting, all ones waits with no
+  deadline, and anything else waits with the deadline kept in the thread (`until`,
+  with the number of the wait, which orders two deadlines that are alike). Whatever
+  ends a wait ends its deadline: the six places that end one clear both, and the
+  invariant checker refuses a deadline on a thread that is not in a wait that has one.
+  `Recv` and `Call` take theirs when their traps are built.
+- **Whose timer.** A deadline is on the timer of the core the thread's time is on. A
+  thread whose time was taken away while it waits keeps the deadline on the core that
+  time was on (`timed`): it still has to be told `TimedOut`, and then cannot run until
+  it has time again. `timer_of(core)` is the earliest deadline on the core.
+- **A look at the timer** (`expire(core)`) ends the waits whose deadline has come, the
+  earliest first, at most `MOST_EXPIRED` (two) of them, each with `TimedOut` by the
+  step a cancellation takes. A timer that still stands at a count that has passed fires
+  again at once: a thousand waits with one deadline cost a thousand short holds of the
+  lock, not one long one.
+- **Among several cores** (with the queues of ready threads). Each core has what its
+  timer is set to (`armed`). A core that has been in the kernel leaves with its timer
+  set to `timer_of` (rule `arm_own`): the wait it took is its own running thread's,
+  whose time is on this core, so the core that makes a deadline is the core that keeps
+  it. Another core's earliest deadline becomes earlier by a call of this one only when
+  the time of a thread that waits is moved there (`SchedControl.Configure` on its
+  SchedContext): that core is told (`retime`, rule `tell_timer`; in the kernel the
+  interrupt that also asks for answers) and sets its timer when it hears. The timer's
+  interrupt (`Expire`) and that one (`Retime`) end a halt and are not taken between the
+  idle word and the halt, like every other. A timer set earlier than it need be (the
+  wait was signalled, or moved away) is left: it fires, finds nothing, and is set for
+  what is left.
+- **The rule.** In every state, for every core: if a deadline is on the core, its
+  timer is set for that count or an earlier one, or the core has been told and has yet
+  to hear (`LostDeadline` otherwise). With `arm_own` or `tell_timer` off, the
+  enumeration (every order of waits with two deadlines, a poll, signals, moves of a
+  thread's time between two cores, suspend and resume, halts, and time, to depth 7)
+  reaches a state that breaks it; with both on, none does, and a wait is seen to end on
+  the core its thread's time was moved to.
+- **Left to the kernel code.** The model finds the earliest by looking at every
+  thread. The kernel keeps, for each core, a heap of the threads with a deadline on
+  it, linked through words of the thread objects, so that beginning, ending and timing
+  out a wait each cost a number of steps bounded by the logarithm of the most threads
+  the machine's memory can hold, and that bound is asserted (C-T-1).
+
+### 8.2 Budgets: a design note (2026-12-23; not built, not reviewed)
+
+What takes a core back from a thread that does not give it up. For the review before
+it is built; §8.1's timer is what it runs on.
+
+1. **What a SchedContext holds.** A budget and a period, in counts, and the core
+   (`SchedControl.Configure(budget, period, core)`; budget nought is a context with no
+   time, which is what `Retype` makes). The kernel adds two words it alone writes: how
+   much of the budget is left, and the count at which the period ends.
+2. **Charging.** A core knows since when it has run its thread. Whenever it is in the
+   kernel for any reason, and when it stops running the thread, the time since is taken
+   from what is left. There is no tick: the core's timer is set for the earlier of its
+   earliest deadline (§8.1) and "since + left" of the thread it runs.
+3. **The end of a budget** is the timer's interrupt on the core that runs the thread.
+   The thread leaves the core as by `Yield`. If the period has ended as well (always so
+   where budget and period are equal, which is plain round robin with the budget as the
+   slice), the budget is filled again, the next period starts now, and the thread joins
+   the tail of its queue. Otherwise the context is out of time: its thread cannot run,
+   and is in no queue, until the count the period ends at; that count is a deadline on
+   the core's timer like a wait's, and the look that finds it fills the budget and
+   starts the next period there.
+4. **A period starts when the thread first runs after the last one ended**, not on a
+   fixed grid: a thread that slept through periods gets one budget when it wakes, never
+   the sum of those it did not use. Known cost, stated: a thread can run the end of
+   one budget and the start of the next back to back, so twice the budget within one
+   period's length at the seam, and never more. A guarantee that needs better (audio)
+   gets it from the sporadic rule (several refills, each a period after the time it was
+   used), which fits these words later without a change of the call.
+5. **Bounds.** A look at the timer ends at most `MOST_EXPIRED` waits and fills at most
+   that many budgets. Contexts out of time are in the same per-core structure as the
+   waits, linked through their own words, so the bound of C-T-1 covers them.
+6. **Who can stop whom.** A thread of the highest priority with budget equal to its
+   period on a core is never taken off it by the kernel; only `SchedControl` makes such
+   a context, and whoever holds `SchedControl` for a core owns that core's time. The
+   root task hands `SchedControl` to the scheduler service and nobody else.
+7. **Not in this step:** priorities (one queue per core, as now), the timeout fault
+   and the emergency budget of passive servers (§6.2), slack (§9), and moving a
+   context's time between cores other than by `Configure`.
+
+Asked of the review: (a) the seam in point 4, or the sporadic rule from the start;
+(b) charging time spent in the kernel on a thread's own call to that thread, and time
+spent on an interrupt for someone else's driver to whoever runs, as written, or not;
+(c) whether `Configure` on a context whose thread runs on another core must take the
+thread off that core by a record (as `Suspend` does) or may let it run on to the next
+time the core is in the kernel.
 
 ## 9. Power
 

@@ -3952,6 +3952,26 @@ Review of 2de36fe (no High). Asked for and built:
     hypervisor, Vaahana first, must guarantee of the counter. A
     fine counter for every thread now, the per-thread bit kept:
     agreed. All taken into §8.1.
+  - **Time in the model: a wait with a deadline (mine, 2026-12-23;
+    not reviewed).** `model/src/clock.rs` and the joined model:
+    kernel spec §8.1, "As built in the model". Only `Wait` takes a
+    deadline so far; budgets are a note of their own (§8.2, for the
+    review before they are built). What the model fixed that the
+    note left open: a deadline is on the timer of the core the
+    thread's time is on, and of the core it last was on for a thread
+    that has lost its time; one look at a timer ends at most two
+    waits, the earliest first, and leaves the timer where the next
+    stands (the bound C-T-1 asks of the look; the bound of finding
+    the earliest is the kernel code's, the model searches); the core
+    that takes a wait sets its own timer before it leaves the
+    kernel; a core is told only when another core's call made its
+    earliest deadline earlier, which today only moving a waiting
+    thread's time does; a timer left set for a wait that ended
+    otherwise fires for nothing and is set again, and nobody is
+    told for that. Rule broken when the telling or the setting is
+    left out: `LostDeadline`. 13 tests, one of them every order of
+    waits, signals, moves and time to depth 7; 20 planted faults,
+    20 found.
   - **Interrupts for drivers in the model (mine, 2026-12-23; not
     reviewed).** `model/src/irq.rs` and the joined model: hal spec
     §5e, "H5-16 as built in the model". C-H5-32 is built as taken:
