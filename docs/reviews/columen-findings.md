@@ -3712,7 +3712,10 @@ Review of 2de36fe (no High). Asked for and built:
     Planted by hand before that: "pass" in the entry's interrupt
     control: found only by the trace, since QEMU loses such a message
     itself (quirk Q-34).
-    Owed: the run under KVM with the unit remapping interrupts.
+    Run under KVM at c116780 with the unit remapping interrupts:
+    messages and the copy refused, the control stops at vector 81.
+    The pin is delivered there whatever the unit says (quirk Q-37, a
+    route QEMU does not take back): owed on a real machine.
   - **C-H5-14 (mine, built, run under KVM at 68edf2c, not yet
     reviewed):** device memory handed to the root task and a device doing
     transfers through a domain (hal spec §5e, "Device memory for the
@@ -3795,6 +3798,9 @@ Review of 2de36fe (no High). Asked for and built:
     `start` (hal spec §5e). Host tests for both ways of saying it and
     for a unit that takes no commands; the boot test sees the command
     before the first wait.
+    The second KVM run (c116780) shows it take: the pins' routes
+    are asked for again and refused. The pin still arrives there, by
+    QEMU's fault (Q-37).
   - **C-H5-10 (Medium by the review, closed):** a Device issued again
     while a record that changed where its group stands was unanswered
     could be attached at once, while the IOMMU might still go by the
