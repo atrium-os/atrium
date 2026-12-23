@@ -2726,8 +2726,15 @@ mod first_cell {
         at: u64,
         processors: u8,
     ) -> (Machine, Result<Booted<Memory>, Stopped>, String) {
-        let map = usual_map();
-        let mut m = machine(&map, processors);
+        booted_in(machine(&usual_map(), processors), file, at)
+    }
+
+    /// The same on a machine that is given.
+    fn booted_in(
+        mut m: Machine,
+        file: &[u8],
+        at: u64,
+    ) -> (Machine, Result<Booted<Memory>, Stopped>, String) {
         // A 24 MHz crystal and 250/2: the time counter counts three
         // thousand million times a second.
         m.time_leaf = Some([2, 250, 24_000_000, 0]);
@@ -3517,6 +3524,15 @@ mod first_cell {
         msrs: Vec<(u32, u64)>,
         fills: u32,
         refuses: bool,
+        /// The registers of the machine's units and configuration
+        /// space, on a machine that has an IOMMU.
+        wires: Option<super::Wires>,
+    }
+
+    impl Wired {
+        fn wires(&self) -> super::Wires {
+            self.wires.clone().expect("this machine has no unit")
+        }
     }
 
     impl Cpu for Wired {
@@ -3542,14 +3558,14 @@ mod first_cell {
         fn store_word(&mut self, at: u64, word: u64) {
             self.memory.store(at, word);
         }
-        fn load_register(&self, _: u64, _: u64) -> u64 {
-            panic!("this machine has no unit")
+        fn load_register(&self, unit: u64, offset: u64) -> u64 {
+            columen_hal::devices::Raw::read64(&self.wires(), unit + offset)
         }
-        fn load_config(&self, _: u64) -> u32 {
-            panic!("this machine has no unit")
+        fn load_config(&self, at: u64) -> u32 {
+            columen_hal::devices::Raw::read32(&self.wires(), at)
         }
-        fn store_register(&mut self, _: u64, _: u64, _: u64) {
-            panic!("this machine has no unit")
+        fn store_register(&mut self, unit: u64, offset: u64, word: u64) {
+            columen_hal::devices::Raw::write64(&mut self.wires(), unit + offset, word);
         }
     }
 
@@ -3564,6 +3580,8 @@ mod first_cell {
         cell: Cell,
         hw: Hw,
         top: u64,
+        /// How many processors the machine has.
+        cores: u32,
     }
 
     fn runs() -> Runs {
@@ -3573,7 +3591,32 @@ mod first_cell {
     /// The same on a processor that has the predictor's command or,
     /// as a smoke build runs, has it not.
     fn runs_on(barrier: bool) -> Runs {
-        let (m, mut b, cell, _) = built();
+        let (m, b, cell, _) = built();
+        runs_in(m, b, cell, barrier, &[0, 1, 2])
+    }
+
+    /// The same on a machine with an IOMMU, two processors and three
+    /// functions behind the unit: the machine the core runs on is
+    /// made with the units, the functions and the watched words the
+    /// boot kept, as the image makes it, and reaches the unit's
+    /// registers and configuration space.
+    fn runs_with_an_iommu() -> Runs {
+        let file = elf(ENTRY, &parts());
+        let (m, b, log) = booted_in(super::one_iommu(), &file, FILE);
+        let mut b = b.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
+        let cell = first::build_from(&mut b, m.words(), m.direct(), &mut real()).unwrap();
+        runs_in(m, b, cell, true, &[0, 1])
+    }
+
+    fn runs_in(
+        m: Machine,
+        mut b: Booted<Memory>,
+        cell: Cell,
+        barrier: bool,
+        cores: &[u32],
+    ) -> Runs {
+        let started = b.facts.started;
+        let (units, functions, watches) = columen_kernel::iommu::driven(started.as_ref());
         let cpu = Wired {
             memory: m.memory.clone(),
             roots: Vec::new(),
@@ -3581,20 +3624,21 @@ mod first_cell {
             msrs: Vec::new(),
             fills: 0,
             refuses: false,
+            wires: started.is_some().then(|| m.wires.clone()),
         };
         let mut hw = Hw::new(
             cpu,
             &Setup {
                 core: 0,
-                cores: &[0, 1, 2],
+                cores,
                 kernel_root: KERNEL_ROOT,
                 mask: b.facts.extended.mask,
                 fresh: 0x7ffe_0000,
                 saved_word: b.facts.extended.saved_word(),
                 barrier,
-                units: &[],
-                functions: None,
-                watches: None,
+                units,
+                functions,
+                watches,
             },
         )
         .unwrap();
@@ -3608,6 +3652,7 @@ mod first_cell {
             cell,
             hw,
             top,
+            cores: cores.len() as u32,
         }
     }
 
@@ -3675,7 +3720,15 @@ mod first_cell {
                 r.general[usize::from(which.raw())] = *value;
             }
             self.hw.arrive(r);
-            let went = call::entered(&mut self.b.kernel, &mut self.hw, 0, 3, entry, other).unwrap();
+            let went = call::entered(
+                &mut self.b.kernel,
+                &mut self.hw,
+                0,
+                self.cores,
+                entry,
+                other,
+            )
+            .unwrap();
             assert_eq!(self.hw.broken(), None);
             (went, self.hw.registers_mut().copied())
         }
@@ -3934,6 +3987,160 @@ mod first_cell {
                 "{method:?}"
             );
         }
+    }
+
+    /// A domain with a top table, and the device of group 0 issued:
+    /// `(domain, device)` by slot, and the number the group's first
+    /// function speaks under.
+    fn with_a_device(w: &mut Runs) -> (u32, u32, u16) {
+        let untyped = w.cell.from;
+        let iommu = w.b.told.controls[1];
+        let [domain, device, table] = w.free(3)[..] else {
+            panic!()
+        };
+        assert_eq!(
+            w.call(iommu, Method::IommuControlIssueDevice, &[0, root(device)]),
+            0
+        );
+        assert_eq!(
+            w.call(
+                iommu,
+                Method::IommuControlMakeDomain,
+                &[root(untyped), root(domain)]
+            ),
+            0
+        );
+        let kind = u64::from(ObjectType::PageTable.raw());
+        assert_eq!(
+            w.call(untyped, Method::UntypedRetype, &[kind, 0, root(table)]),
+            0
+        );
+        assert_eq!(
+            w.call(domain, Method::DmaDomainMapTable, &[root(table), 0, 1]),
+            0
+        );
+        let kept = super::kept_functions(&w.m, w.b.facts.started.unwrap().kept);
+        let number = kept.iter().find(|f| f.group == 0).unwrap().id;
+        (domain, device, number)
+    }
+
+    /// The first two words of a function's entry in the unit's table.
+    fn entry_of(w: &Runs, number: u16) -> [u64; 2] {
+        let table = w.m.wires.model.borrow().registers[&super::IOMMU_UNIT] & 0xf_ffff_ffff_f000;
+        let at = table + 32 * u64::from(number);
+        [w.m.memory.load(at), w.m.memory.load(at + 8)]
+    }
+
+    /// A program attaches a device by a call, on a machine with a unit
+    /// (review finding C-H5-18). The call returns when the unit has
+    /// answered, and by then the function's entry leads to the domain
+    /// under the group's number; a detach puts it back as it was. If
+    /// what stands between the group and the others reads otherwise
+    /// than at boot, `Attach` is refused with `PathChanged` and the
+    /// entry is as it was.
+    #[test]
+    fn a_program_attaches_a_device_and_the_path_is_read_again() {
+        let mut w = runs_with_an_iommu();
+        let (domain, device, number) = with_a_device(&mut w);
+        let blocked = entry_of(&w, number);
+        // Blocked: valid, no table, nothing let through.
+        assert_eq!(blocked[0] & 3, 3, "{blocked:x?}");
+        assert_eq!(blocked[0] >> 9 & 7, 0, "{blocked:x?}");
+
+        assert_eq!(w.call(domain, Method::DmaDomainAttach, &[root(device)]), 0);
+        let behind = entry_of(&w, number);
+        assert!(behind[0] >> 9 & 7 != 0, "{behind:x?}");
+        assert_eq!(behind[0] & 3, 3);
+        // The group's number is the group's place and one.
+        assert_eq!(behind[1] & 0xffff, 1);
+        assert_eq!(
+            w.call(domain, Method::DmaDomainAttach, &[root(device)]),
+            error(Error::AlreadyMapped)
+        );
+        assert_eq!(w.call(domain, Method::DmaDomainDetach, &[root(device)]), 0);
+        assert_eq!(entry_of(&w, number)[0], blocked[0]);
+
+        // The function's header says something else now: another
+        // layout. Nothing is written for the refused call.
+        let header = super::IOMMU_ECAM + (u64::from(number) << 12) + 0x0e;
+        let was = w.m.wires.model.borrow().config[&header];
+        w.m.wires.model.borrow_mut().config.insert(header, was ^ 1);
+        let made = w.m.wires.model.borrow().made.len();
+        assert_eq!(
+            w.call(domain, Method::DmaDomainAttach, &[root(device)]),
+            error(Error::PathChanged)
+        );
+        assert_eq!(entry_of(&w, number)[0], blocked[0]);
+        assert!(w.m.wires.model.borrow().made[made..]
+            .iter()
+            .all(|(what, ..)| *what == 'r'));
+        // As it was: attached.
+        w.m.wires.model.borrow_mut().config.insert(header, was);
+        assert_eq!(w.call(domain, Method::DmaDomainAttach, &[root(device)]), 0);
+        assert_eq!(entry_of(&w, number), behind);
+    }
+
+    /// A call that waits for the unit reads what the unit has answered
+    /// each time it is looked at, and returns only then (review
+    /// finding C-H5-18: without that reading the call never returns,
+    /// which only a boot in an emulator showed).
+    #[test]
+    fn a_call_that_waits_for_the_iommu_returns_when_the_unit_has_answered() {
+        let mut w = runs_with_an_iommu();
+        let (domain, device, number) = with_a_device(&mut w);
+        assert_eq!(w.b.kernel.start_core(1), Ok(()));
+        // The unit reads its commands and answers no wait.
+        w.m.wires.model.borrow_mut().mute = true;
+        let info = MessageInfo::new(Method::DmaDomainAttach.raw(), 1, 0).unwrap();
+        let (went, _) = w.enter(
+            Entry::Call,
+            CALL_FROM,
+            &[
+                (TRAP, Trap::Call.raw()),
+                (CAPABILITY, SlotAddr::root(domain).raw()),
+                (HEADER, info.raw()),
+                (columen_abi::x86_64::WORDS[0], root(device)),
+            ],
+            |_| panic!("asked about a trap the kernel knows"),
+        );
+        let Went::Waiting(pending) = went else {
+            panic!("{went:?}")
+        };
+        // The entry is written; the call has not returned.
+        assert!(entry_of(&w, number)[0] >> 9 & 7 != 0);
+        let _ = w.b.kernel.serve(1, &mut Loads::default());
+        for _ in 0..3 {
+            assert_eq!(
+                call::waited(&mut w.b.kernel, &mut w.hw, 0, 2, pending),
+                Ok(Went::Waiting(pending))
+            );
+        }
+        // The unit answers its last wait: the word it was asked to
+        // write, where it was asked to write it.
+        {
+            let model = w.m.wires.model.borrow();
+            let buffer = model.registers[&(super::IOMMU_UNIT + 8)] & 0xf_ffff_ffff_f000;
+            let tail = model.registers[&(super::IOMMU_UNIT + super::UNIT_TAIL)];
+            let mut waits = 0;
+            for at in (0..tail).step_by(16) {
+                let first = w.m.memory.load(buffer + at);
+                if first >> 60 == 1 && first & 1 == 1 {
+                    let second = w.m.memory.load(buffer + at + 8);
+                    w.m.memory.put_words(first & 0xf_ffff_ffff_fff8, &[second]);
+                    waits += 1;
+                }
+            }
+            assert!(waits > 0);
+        }
+        assert_eq!(
+            call::waited(&mut w.b.kernel, &mut w.hw, 0, 2, pending),
+            Ok(Went::Back)
+        );
+        assert_eq!(
+            w.hw.registers_mut().unwrap().general[usize::from(TRAP.raw())],
+            0
+        );
+        assert_eq!(w.hw.broken(), None);
     }
 
     /// The slot a CNode's method changes is in the CNode the call is
@@ -4408,6 +4615,7 @@ mod first_cell {
                 msrs: Vec::new(),
                 fills: 0,
                 refuses: false,
+                wires: None,
             },
             &Setup {
                 core: 1,
@@ -4591,6 +4799,7 @@ mod first_cell {
                 msrs: Vec::new(),
                 fills: 0,
                 refuses: false,
+                wires: None,
             },
             &Setup {
                 core: 1,

@@ -2759,6 +2759,10 @@ struct Held {
     entry: u64,
     /// The header of the table it was read from.
     table: u64,
+    /// For the IOMMU: the groups whose number it holds this under, a
+    /// bit each. A unit keeps what it read by the number of the
+    /// device that asked, not by the domain (review finding C-H5-17).
+    numbers: u8,
 }
 
 /// A table pointer a processor or the IOMMU remembers: the table of
@@ -2776,10 +2780,15 @@ struct Pointer {
 
 #[derive(Clone, Copy, Debug)]
 enum DeviceCommand {
-    Pages(u64, u64, u8),
-    Domain(u64),
-    /// Forget what was read of the group's entry in the device table.
+    /// Forget these pages, or all, of what is held of the domain under
+    /// the numbers of these groups. Under another number it stays.
+    Pages(u64, u64, u8, u8),
+    Domain(u64, u8),
+    /// Read the group's entry in the device table again. Nothing held
+    /// under the group's number is dropped by this.
     Entry(u16),
+    /// Forget everything held under the group's number.
+    Number(u16),
     /// Report completion with this number.
     Wait(u64),
 }
@@ -2792,6 +2801,11 @@ struct Hw {
     iotlb: [Option<Held>; 2],
     walks: [Option<Pointer>; CORES],
     iowalk: Option<Pointer>,
+    /// The groups under whose numbers the IOMMU holds that pointer.
+    iowalk_numbers: u8,
+    /// A fault planted in the harness: a group's entry is changed and
+    /// what is held under its number is not forgotten.
+    plant_number_kept: bool,
     /// Commands the IOMMU has not completed.
     pending: Vec<DeviceCommand>,
     /// The device table, as the kernel had it written: the domain in
@@ -2978,12 +2992,66 @@ fn drop_space(tlb: &mut [Option<Held>; 2], walk: &mut Option<Pointer>, space: u6
     }
 }
 
+/// The groups of a set, as the bits the IOMMU's side keeps.
+fn numbers(groups: &columen_core::GroupSet) -> u8 {
+    assert!(groups[1..].iter().all(|w| *w == 0) && groups[0] >> GROUPS == 0);
+    groups[0] as u8
+}
+
+/// What the IOMMU drops of a domain when told to forget under some
+/// numbers: an item held under no other number goes.
+fn drop_numbered(tlb: &mut [Option<Held>; 2], numbers: u8, of: impl Fn(&Held) -> bool) {
+    for held in tlb.iter_mut() {
+        if let Some(h) = held {
+            if of(h) {
+                h.numbers &= !numbers;
+                if h.numbers == 0 {
+                    *held = None;
+                }
+            }
+        }
+    }
+}
+
+/// The IOMMU holds a translation: under one more number if it has it.
+fn load_numbered(tlb: &mut [Option<Held>; 2], h: Held) {
+    let same =
+        |a: &Held| (a.space, a.vaddr, a.entry, a.table) == (h.space, h.vaddr, h.entry, h.table);
+    if let Some(held) = tlb.iter_mut().flatten().find(|a| same(a)) {
+        held.numbers |= h.numbers;
+        return;
+    }
+    tlb.rotate_left(1);
+    tlb[1] = Some(h);
+}
+
 fn load(tlb: &mut [Option<Held>; 2], h: Held) {
     if tlb.iter().flatten().any(|held| *held == h) {
         return;
     }
     tlb.rotate_left(1);
     tlb[1] = Some(h);
+}
+
+impl Hw {
+    /// The groups whose entry the IOMMU has read as leading to this
+    /// domain: the numbers a device's access to it is held under.
+    fn read_for(&self, domain: u64) -> u8 {
+        let mut numbers = 0;
+        for (group, entry) in self.entries.iter().enumerate() {
+            if entry.is_some_and(|e| e.0 == domain) {
+                numbers |= 1 << group;
+            }
+        }
+        numbers
+    }
+
+    fn forget_pointer(&mut self, numbers: u8) {
+        self.iowalk_numbers &= !numbers;
+        if self.iowalk_numbers == 0 {
+            self.iowalk = None;
+        }
+    }
 }
 
 impl Hardware for Hw {
@@ -3049,8 +3117,12 @@ impl Hardware for Hw {
             let did = under.told(0, |m| m.device_forget(mem, domain, groups, vaddr, bits));
             assert_eq!(did, []);
         }
-        self.pending
-            .push(DeviceCommand::Pages(domain.at().raw(), vaddr, bits));
+        self.pending.push(DeviceCommand::Pages(
+            domain.at().raw(),
+            vaddr,
+            bits,
+            numbers(groups),
+        ));
     }
 
     fn device_forget_domain<M: Mem>(
@@ -3064,7 +3136,8 @@ impl Hardware for Hw {
             let did = under.told(0, |m| m.device_forget_domain(mem, domain, groups));
             assert_eq!(did, []);
         }
-        self.pending.push(DeviceCommand::Domain(domain.at().raw()));
+        self.pending
+            .push(DeviceCommand::Domain(domain.at().raw(), numbers(groups)));
     }
 
     fn device_set<M: Mem>(&mut self, mem: &M, group: u16, to: Option<(Header, Header)>) {
@@ -3081,6 +3154,11 @@ impl Hardware for Hw {
         }
         self.table[usize::from(group)] = to.map(|(d, top)| (d.at().raw(), top.at().raw()));
         self.pending.push(DeviceCommand::Entry(group));
+        // The call is "this entry, and nothing of the group's number
+        // from before": the two are two commands to a unit.
+        if !self.plant_number_kept {
+            self.pending.push(DeviceCommand::Number(group));
+        }
     }
 
     fn device_wait(&mut self, serial: u64) {
@@ -4088,6 +4166,7 @@ impl World {
                         vaddr,
                         entry,
                         table: r.table,
+                        numbers: 0,
                     },
                     Pointer {
                         space: r.space,
@@ -4176,9 +4255,14 @@ impl World {
         };
         cored.say(format!("a device touches {slot:?}: {m}"));
         assert_eq!(m, found.is_some(), "a device touches {slot:?}");
-        if let Some((held, pointer)) = found {
+        if let Some((mut held, pointer)) = found {
+            held.numbers = cored.hw.read_for(held.space);
+            if cored.hw.iowalk != Some(pointer) {
+                cored.hw.iowalk_numbers = 0;
+            }
             cored.hw.iowalk = Some(pointer);
-            load(&mut cored.hw.iotlb, held);
+            cored.hw.iowalk_numbers |= held.numbers;
+            load_numbered(&mut cored.hw.iotlb, held);
             cored.seen.device_loaded += 1;
         }
         self.after_touch(&format!("a device touched {slot:?}"));
@@ -4214,13 +4298,15 @@ impl World {
                     vaddr: p.base | last << p.shift,
                     entry,
                     table: p.table,
+                    numbers: 0,
                 })
             }
             _ => None,
         };
-        let found = found.filter(|held| {
-            core.is_some() || hw.entries.iter().flatten().any(|e| e.0 == held.space)
-        });
+        // The IOMMU goes by its pointer only for a device whose
+        // entry it has read and under whose number it holds it.
+        let found =
+            found.filter(|held| core.is_some() || hw.read_for(held.space) & hw.iowalk_numbers != 0);
         let cored = self.cored.as_deref_mut().unwrap();
         let m = match cored.joined.step(JoinStep::CachedTouch { core, slot }) {
             Err(JoinError::NotEnabled) => return None,
@@ -4230,10 +4316,13 @@ impl World {
         };
         cored.say(format!("{core:?} reads {slot:?} by its pointer: {m}"));
         assert_eq!(m, found.is_some(), "{core:?} reads {slot:?} by its pointer");
-        if let Some(held) = found {
+        if let Some(mut held) = found {
             match core {
                 Some(c) => load(&mut cored.hw.tlbs[c], held),
-                None => load(&mut cored.hw.iotlb, held),
+                None => {
+                    held.numbers = cored.hw.read_for(held.space) & cored.hw.iowalk_numbers;
+                    load_numbered(&mut cored.hw.iotlb, held)
+                }
             }
             cored.seen.loaded_by_pointer += 1;
         }
@@ -4283,13 +4372,23 @@ impl World {
         let mut reported = None;
         while (all || reported.is_none()) && !hw.pending.is_empty() {
             match hw.pending.remove(0) {
-                DeviceCommand::Pages(domain, vaddr, bits) => {
-                    drop_pages(&mut hw.iotlb, domain, vaddr, bits);
+                DeviceCommand::Pages(domain, vaddr, bits, numbers) => {
+                    drop_numbered(&mut hw.iotlb, numbers, |h| {
+                        h.space == domain && h.vaddr >> bits == vaddr >> bits
+                    });
                 }
-                DeviceCommand::Domain(domain) => {
-                    drop_space(&mut hw.iotlb, &mut hw.iowalk, domain);
+                DeviceCommand::Domain(domain, numbers) => {
+                    drop_numbered(&mut hw.iotlb, numbers, |h| h.space == domain);
+                    if hw.iowalk.is_some_and(|p| p.space == domain) {
+                        hw.forget_pointer(numbers);
+                    }
                 }
                 DeviceCommand::Entry(group) => hw.entries[usize::from(group)] = None,
+                DeviceCommand::Number(group) => {
+                    let number = 1u8 << group;
+                    drop_numbered(&mut hw.iotlb, number, |_| true);
+                    hw.forget_pointer(number);
+                }
                 DeviceCommand::Wait(serial) => reported = Some(serial),
             }
         }
@@ -10503,7 +10602,7 @@ fn a_device_gets_through_while_the_iommu_has_its_group_behind_the_domain() {
         .unwrap();
     let forgot = pending
         .iter()
-        .position(|c| matches!(c, DeviceCommand::Domain(d) if *d == domain_at))
+        .position(|c| matches!(c, DeviceCommand::Domain(d, _) if *d == domain_at))
         .unwrap();
     assert!(entry < forgot, "{pending:?}");
     assert_eq!(w.settle_one(2), Ok(true));
@@ -10558,6 +10657,55 @@ fn a_group_is_issued_again_only_when_the_iommu_has_answered() {
     assert_eq!(w.settle_one(2), Ok(true));
     assert!(w.device_touch(frame));
     assert_eq!(*w.cored().seen.busy.get("IssueDevice").unwrap(), 2);
+}
+
+/// A unit that is told to read a group's entry again keeps what it
+/// held under the group's number: only "forget this number" drops it.
+/// The harness tells the two apart (review finding C-H5-17): with the
+/// second left out, a device taken from its domain still reaches the
+/// domain's page by what the IOMMU held, and the comparison with the
+/// model says so.
+#[test]
+fn an_entry_read_again_is_not_a_forget_and_the_harness_tells_them_apart() {
+    let run = |plant: bool| {
+        let (mut w, second, third, fourth) = dma_world_in(Box::new(World::boot_cores(false)));
+        let (domain, device) = (slot(third, 2), slot(third, 6));
+        let leaf_obj = object(&w, slot(fourth, 3));
+        let frame = slot(second, 5);
+        let map = Op::Map(frame, domain, leaf_obj, Access::Read, None);
+        assert_eq!(by(&mut w, 0, map), JoinOutcome::Done);
+        assert!(w.device_touch(frame));
+        assert_eq!(w.cored().hw.iotlb.iter().flatten().count(), 1);
+        assert!(w.cored().hw.iotlb.iter().flatten().all(|h| h.numbers == 1));
+        w.cored.as_deref_mut().unwrap().hw.plant_number_kept = plant;
+        assert_eq!(
+            by(&mut w, 1, Op::Detach(domain, device)),
+            JoinOutcome::Waiting
+        );
+        let pending = w.cored().hw.pending.clone();
+        let numbered = pending
+            .iter()
+            .any(|c| matches!(c, DeviceCommand::Number(0)));
+        assert_eq!(numbered, !plant, "{pending:?}");
+        // The domain is left with no device: the forget that names it
+        // names no number, and by itself drops nothing a unit holds.
+        assert!(pending
+            .iter()
+            .all(|c| !matches!(c, DeviceCommand::Domain(_, n) | DeviceCommand::Pages(_, _, _, n) if *n != 0)));
+        for core in 0..CORES {
+            w.serve(core);
+        }
+        assert!(w.iommu_serve());
+        assert_eq!(w.retire(1), Some(JoinOutcome::Done));
+        assert_eq!(w.cored().hw.iotlb, [None; 2]);
+        assert!(!w.device_touch(frame));
+    };
+    run(false);
+    let planted = std::panic::catch_unwind(|| run(true));
+    assert!(
+        planted.is_err(),
+        "a number that is not forgotten went unseen"
+    );
 }
 
 /// A device is taken from its domain on one core, and before the

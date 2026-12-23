@@ -3664,8 +3664,19 @@ Review of 2de36fe (no High). Asked for and built:
       second word is the number alone, pinned; planted and found), so
       no device holds translations of its own and there is none to
       call back. The lockstep mock remembers by group, which is the
-      number less one; it does not tell an entry's re-read from a
-      forget (Low, open, mine: C-H5-17).
+      number less one; it did not tell an entry's re-read from a
+      forget (C-H5-17, Low, mine, done): the mock now holds what the
+      IOMMU read by the numbers of the groups it read it for, "read
+      the entry again" drops nothing, a forget that names a domain
+      drops only under the numbers of the groups given with it, and
+      `device_set` is the entry and then the number, as two commands.
+      Planted in the harness (the number not forgotten): the model
+      holds nothing where the mock still holds the page, seen at the
+      IOMMU's report
+      (`an_entry_read_again_is_not_a_forget_and_the_harness_tells_them_apart`).
+      Still not there: the hardware layer's own machine with a unit
+      under the lockstep, so that the two commands come from the code
+      that writes them.
     - The smaller points: turning an entry off through a blocked word
       is harmless. A function listed under two units: the list does
       not say which unit stands before which function (`Covered` has
@@ -3685,8 +3696,16 @@ Review of 2de36fe (no High). Asked for and built:
       refused entry command unsaid: the forget that follows is
       refused and said). One, "a waiting call never reads what the
       IOMMU answered", is found by the boot test only (`device-attach`
-      never returns): the kernel crate's host tests have no world
-      with a group (Low, open, mine: C-H5-18).
+      never returns): the kernel crate's host tests had no world
+      with a group (C-H5-18, Low, mine, done): `runs_with_an_iommu`
+      is a program on a machine with a unit, made with the units,
+      functions and watched words the boot kept.
+      `a_program_attaches_a_device_and_the_path_is_read_again` (the
+      entry before, behind the domain and after a detach; a changed
+      header gives `PathChanged` and writes nothing) and
+      `a_call_that_waits_for_the_iommu_returns_when_the_unit_has_answered`.
+      Both plants (the answer never read; the path's answer ignored)
+      are found by them now.
   - **A device's interrupt refused (H5-9; mine, built, cloud only;
     e1692d3 reviewed with nothing above Low, the rest not yet).** The
     test program has `edu` interrupt behind its domain and the boot
