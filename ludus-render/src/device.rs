@@ -30,6 +30,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub struct BufferId(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PipelineId(pub u32);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TargetId(pub u32);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BufferUse {
@@ -41,16 +43,27 @@ pub enum BufferUse {
 /// The largest block of per-draw constants every backend takes.
 pub const MAX_DRAW_CONSTANTS: usize = 128;
 
-/// A pipeline that draws indexed triangles of three-float positions into the
-/// device's target: colour, visibility and depth. Triangles are drawn from
-/// both sides, and the nearer fragment wins with depth one at the near plane
-/// falling to zero far away.
+/// The largest block of per-pass constants every backend takes.
+pub const MAX_FRAME_CONSTANTS: usize = 256;
+
+/// A pipeline that draws indexed triangles of three-float positions, from
+/// both sides.
+///
+/// A scene pipeline draws into the device's target: colour, visibility and
+/// depth, the nearer fragment winning with depth one at the near plane
+/// falling to zero far away. Its stages may read the pass's frame constants
+/// as the uniform block at set 0, binding 0, and its fragment stage may
+/// sample the pass's shadow target, a depth image, at set 0, binding 1.
+///
+/// A shadow pipeline has no fragment stage and draws depth alone into a
+/// shadow target: zero nearest, one farthest and where nothing is drawn.
 pub struct PipelineDesc<'a> {
     pub vertex: &'a [u32],
-    pub fragment: &'a [u32],
+    /// `None` makes this a shadow pipeline.
+    pub fragment: Option<&'a [u32]>,
     /// Bytes from one vertex to the next; the position is its first twelve.
     pub vertex_stride: u32,
-    /// Bytes of per-draw constants both stages read.
+    /// Bytes of per-draw constants the stages read.
     pub draw_constants: u32,
 }
 
@@ -64,8 +77,14 @@ pub struct Draw {
 
 pub struct Pass<'a> {
     pub pipeline: PipelineId,
-    /// Colour where nothing is drawn. Visibility is zero there.
+    /// The shadow target a shadow pipeline draws into, or the one a scene
+    /// pipeline samples. A sampled target must have been drawn into.
+    pub shadow: TargetId,
+    /// Colour where a scene pass draws nothing. Visibility is zero there.
     pub clear: [f32; 4],
+    /// At most [`MAX_FRAME_CONSTANTS`] bytes for a scene pass's uniform
+    /// block; a shadow pass takes none.
+    pub frame_constants: &'a [u8],
     pub draws: &'a [Draw],
 }
 
@@ -78,10 +97,12 @@ pub trait Device {
     /// Unknown ids are ignored.
     fn destroy_buffer(&mut self, buffer: BufferId);
     fn create_pipeline(&mut self, desc: &PipelineDesc<'_>) -> Result<PipelineId>;
-    /// Draw one pass into the target and wait until it is complete.
+    /// A square depth image of this many pixels a side for shadow passes.
+    fn create_shadow_target(&mut self, side: u32) -> Result<TargetId>;
+    /// Draw one pass and wait until it is complete.
     fn render(&mut self, pass: &Pass<'_>) -> Result<()>;
-    /// The colour of the last pass, rows top to bottom.
+    /// The colour of the last scene pass, rows top to bottom.
     fn read_colour(&mut self) -> Result<Vec<[f32; 4]>>;
-    /// The two visibility words of the last pass, rows top to bottom.
+    /// The two visibility words of the last scene pass, rows top to bottom.
     fn read_visibility(&mut self) -> Result<Vec<[u32; 2]>>;
 }

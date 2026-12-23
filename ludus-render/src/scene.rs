@@ -1,24 +1,34 @@
-//! The first pass: every placement drawn once, indexed and depth-tested,
-//! writing its unlit colour and which placement each pixel sees.
+//! Two passes a frame. The sun's view of every placement fills a shadow map;
+//! then every placement is drawn once from the eye, indexed and
+//! depth-tested, lit by the environment and the sun, writing its colour and
+//! which placement each pixel sees.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use fresco_3d::{Geometry, PhysicalCameraParams, Snapshot};
+use fresco_3d::{Geometry, PhysicalCameraParams, Snapshot, SunParams};
 
-use crate::device::{BufferId, BufferUse, Device, Draw, Error, Pass, PipelineDesc, PipelineId, Result};
+use crate::device::{
+    BufferId, BufferUse, Device, Draw, Error, Pass, PipelineDesc, PipelineId, Result, TargetId,
+};
 
 /// The renderer's SPIR-V, from `shaders/build.sh`.
 pub struct Shaders<'a> {
-    pub visibility_vertex: &'a [u32],
-    pub visibility_fragment: &'a [u32],
+    pub scene_vertex: &'a [u32],
+    pub scene_fragment: &'a [u32],
+    pub shadow_vertex: &'a [u32],
 }
 
 /// Clip-space depth of everything: with `w` the distance in image-plane
 /// units, depth is `NEAR / w`, one at the near plane and zero at infinity.
 const NEAR: f64 = 1e-3;
-/// mat4, three rows, a colour and an id: see `shaders/visibility.vert`.
+/// mat4, three rows, a reflectance and an id: see `shaders/scene.vert`.
 const DRAW_CONSTANTS: u32 = 128;
+/// The mat4 alone: see `shaders/shadow.vert`.
+const SHADOW_CONSTANTS: u32 = 64;
+/// How many shadow texels to step along the normal before the lookup, and
+/// how many texels nearer the sun a texel may be without casting a shadow.
+const SHADOW_BIAS_TEXELS: f64 = 1.5;
 
 pub struct Frame {
     /// Rows top to bottom. Where nothing is drawn, the environment.
@@ -37,14 +47,110 @@ struct Held {
     vertices: BufferId,
     indices: BufferId,
     index_count: u32,
+    /// The least and greatest corner of its positions, in mesh space.
+    bounds: [[f32; 3]; 2],
     frame: u64,
 }
 
 pub struct Renderer<D: Device> {
     device: D,
     pipeline: PipelineId,
+    shadow_pipeline: PipelineId,
+    shadow: TargetId,
+    shadow_side: u32,
+    /// Whether the shadow target holds a completed pass.
+    shadow_drawn: bool,
     held: HashMap<usize, Held>,
     frame: u64,
+}
+
+fn bounds_of<'a>(positions: impl Iterator<Item = &'a [f32; 3]>) -> [[f32; 3]; 2] {
+    let mut bounds = [[f32::INFINITY; 3], [f32::NEG_INFINITY; 3]];
+    for p in positions {
+        for axis in 0..3 {
+            bounds[0][axis] = bounds[0][axis].min(p[axis]);
+            bounds[1][axis] = bounds[1][axis].max(p[axis]);
+        }
+    }
+    bounds
+}
+
+/// The sun's view: rows that take a world position to the shadow map's clip
+/// space (x and y across the map, depth zero nearest the sun), fitted to the
+/// boxes of everything placed. Also the size of one texel in metres and the
+/// depth range in metres.
+struct SunView {
+    rows: [[f64; 4]; 4],
+    texel: f64,
+    depth: f64,
+}
+
+fn sun_view(sun: &SunParams, boxes: &[([[f32; 3]; 2], Rows)], side: u32) -> Option<SunView> {
+    let l = sun.direction.map(f64::from);
+    let dot = |p: [f64; 3], q: [f64; 3]| p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
+    let cross = |p: [f64; 3], q: [f64; 3]| {
+        [p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2], p[0] * q[1] - p[1] * q[0]]
+    };
+    let axis = if l[0].abs() < 0.9 { [1., 0., 0.] } else { [0., 1., 0.] };
+    let s = cross(axis, l);
+    let length = dot(s, s).sqrt();
+    let s = s.map(|x| x / length);
+    let t = cross(l, s);
+    let mut low = [f64::INFINITY; 3];
+    let mut high = [f64::NEG_INFINITY; 3];
+    for (bounds, world_from_mesh) in boxes {
+        for corner in 0..8 {
+            let p: [f64; 3] =
+                std::array::from_fn(|a| f64::from(bounds[(corner >> a) & 1][a]));
+            let world = world_from_mesh.map(|r| r[0] * p[0] + r[1] * p[1] + r[2] * p[2] + r[3]);
+            for (i, basis) in [s, t, l].into_iter().enumerate() {
+                let along = dot(basis, world);
+                low[i] = low[i].min(along);
+                high[i] = high[i].max(along);
+            }
+        }
+    }
+    if !low.iter().chain(&high).all(|x| x.is_finite()) {
+        return None;
+    }
+    // A margin of a few texels, so that a lookup stepped along a normal at
+    // the edge of the scene still lands inside the map.
+    let side = f64::from(side);
+    let mut span = [0.; 3];
+    for i in 0..3 {
+        let margin = (high[i] - low[i]).max(1e-6) * (8.0 / side).max(0.01);
+        low[i] -= margin;
+        high[i] += margin;
+        span[i] = high[i] - low[i];
+    }
+    let across = |basis: [f64; 3], i: usize| {
+        [
+            2. * basis[0] / span[i],
+            2. * basis[1] / span[i],
+            2. * basis[2] / span[i],
+            -(high[i] + low[i]) / span[i],
+        ]
+    };
+    let depth = [-l[0] / span[2], -l[1] / span[2], -l[2] / span[2], high[2] / span[2]];
+    Some(SunView {
+        rows: [across(s, 0), across(t, 1), depth, [0., 0., 0., 1.]],
+        texel: span[0].max(span[1]) / side,
+        depth: span[2],
+    })
+}
+
+/// `rows` times `world_from_mesh`, as a column-major mat4.
+fn matrix(rows: &[[f64; 4]; 4], world_from_mesh: &Rows, out: &mut Vec<u8>) {
+    let w = world_from_mesh;
+    for column in 0..4 {
+        for row in rows {
+            let mut x = row[0] * w[0][column] + row[1] * w[1][column] + row[2] * w[2][column];
+            if column == 3 {
+                x += row[3];
+            }
+            out.extend_from_slice(&(x as f32).to_le_bytes());
+        }
+    }
 }
 
 type Rows = [[f64; 4]; 3];
@@ -80,28 +186,19 @@ fn constants(
     clip_from_world: &[[f64; 4]; 4],
     world_from_mesh: &Rows,
     eye: [f32; 3],
-    colour: [f32; 3],
+    reflectance: [f32; 3],
     id: u32,
 ) -> Vec<u8> {
     let w = world_from_mesh;
     let mut out = Vec::with_capacity(DRAW_CONSTANTS as usize);
-    // clip_from_mesh, column by column.
-    for column in 0..4 {
-        for row in clip_from_world {
-            let mut x = row[0] * w[0][column] + row[1] * w[1][column] + row[2] * w[2][column];
-            if column == 3 {
-                x += row[3];
-            }
-            out.extend_from_slice(&(x as f32).to_le_bytes());
-        }
-    }
+    matrix(clip_from_world, w, &mut out);
     for (row, eye) in w.iter().zip(eye) {
         for (column, x) in row.iter().enumerate() {
             let x = if column == 3 { x - f64::from(eye) } else { *x };
             out.extend_from_slice(&(x as f32).to_le_bytes());
         }
     }
-    for x in colour {
+    for x in reflectance {
         out.extend_from_slice(&x.to_le_bytes());
     }
     out.extend_from_slice(&id.to_le_bytes());
@@ -112,15 +209,65 @@ fn bytes_of(values: impl Iterator<Item = [u8; 4]>) -> Vec<u8> {
     values.flatten().collect()
 }
 
+/// The scene pass's uniform block: see `Frame` in `shaders/scene.frag`.
+fn frame_constants(snapshot: &Snapshot, view: Option<&SunView>) -> Vec<u8> {
+    let eye = snapshot.camera.origin.map(f64::from);
+    let mut out = Vec::with_capacity(128);
+    let vec4 = |out: &mut Vec<u8>, v: [f32; 4]| {
+        for x in v {
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+    };
+    match (view, &snapshot.sun) {
+        (Some(view), Some(sun)) => {
+            // The same rows, taking positions relative to the eye.
+            let from_eye: Rows = [[1., 0., 0., eye[0]], [0., 1., 0., eye[1]], [0., 0., 1., eye[2]]];
+            matrix(&view.rows, &from_eye, &mut out);
+            let [r, g, b] = snapshot.environment.radiance;
+            vec4(&mut out, [r, g, b, 0.]);
+            let [x, y, z] = sun.direction;
+            vec4(&mut out, [x, y, z, 1.]);
+            let [r, g, b] = sun.irradiance.map(|e| e / std::f32::consts::PI);
+            vec4(&mut out, [r, g, b, 0.]);
+            let step = SHADOW_BIAS_TEXELS * view.texel;
+            vec4(&mut out, [step as f32, (step / view.depth) as f32, 0., 0.]);
+        }
+        _ => {
+            out.resize(64, 0);
+            let [r, g, b] = snapshot.environment.radiance;
+            vec4(&mut out, [r, g, b, 0.]);
+            out.resize(128, 0);
+        }
+    }
+    out
+}
+
 impl<D: Device> Renderer<D> {
-    pub fn new(mut device: D, shaders: &Shaders<'_>) -> Result<Self> {
+    /// `shadow_side` is the shadow map's width and height in texels.
+    pub fn new(mut device: D, shaders: &Shaders<'_>, shadow_side: u32) -> Result<Self> {
         let pipeline = device.create_pipeline(&PipelineDesc {
-            vertex: shaders.visibility_vertex,
-            fragment: shaders.visibility_fragment,
+            vertex: shaders.scene_vertex,
+            fragment: Some(shaders.scene_fragment),
             vertex_stride: 12,
             draw_constants: DRAW_CONSTANTS,
         })?;
-        Ok(Self { device, pipeline, held: HashMap::new(), frame: 0 })
+        let shadow_pipeline = device.create_pipeline(&PipelineDesc {
+            vertex: shaders.shadow_vertex,
+            fragment: None,
+            vertex_stride: 12,
+            draw_constants: SHADOW_CONSTANTS,
+        })?;
+        let shadow = device.create_shadow_target(shadow_side)?;
+        Ok(Self {
+            device,
+            pipeline,
+            shadow_pipeline,
+            shadow,
+            shadow_side,
+            shadow_drawn: false,
+            held: HashMap::new(),
+            frame: 0,
+        })
     }
 
     pub fn device(&self) -> &D {
@@ -132,16 +279,15 @@ impl<D: Device> Renderer<D> {
         let clip = clip_from_world(&snapshot.camera)?;
         let eye = snapshot.camera.origin;
         let env = snapshot.environment.radiance;
-        let lit = |r: [f32; 3]| [r[0] * env[0], r[1] * env[1], r[2] * env[2]];
         let mut uploaded = 0u64;
-        let mut draws = Vec::new();
+        // One entry per placement, in id order: its buffers, where it is,
+        // its box in mesh space and its reflectance.
+        let mut placed: Vec<(BufferId, BufferId, u32, Rows, [[f32; 3]; 2], [f32; 3])> = Vec::new();
         // Small meshes are a few hundred bytes and are not retained between
         // frames; they are sent again each time and released after the pass.
         let mut transient = Vec::new();
-        let mut id = 0u32;
         let result = (|| {
             for (mesh, surface) in &snapshot.surfaces {
-                id = id.checked_add(1).ok_or(Error::Invalid("placement count"))?;
                 let vertices = bytes_of(mesh.positions.iter().flatten().map(|x| x.to_le_bytes()));
                 let indices = bytes_of(
                     mesh.triangles.iter().flatten().map(|i| u32::from(*i).to_le_bytes()),
@@ -153,18 +299,13 @@ impl<D: Device> Renderer<D> {
                 transient.push(vertices);
                 let indices = self.device.create_buffer(BufferUse::Index, &indices)?;
                 transient.push(indices);
-                draws.push(Draw {
-                    vertices,
-                    indices,
-                    index_count,
-                    constants: constants(&clip, &IDENTITY, eye, lit(surface.reflectance), id),
-                });
+                let bounds = bounds_of(mesh.positions.iter());
+                placed.push((vertices, indices, index_count, IDENTITY, bounds, surface.reflectance));
             }
-            for placed in &snapshot.geometry {
-                id = id.checked_add(1).ok_or(Error::Invalid("placement count"))?;
-                let key = Arc::as_ptr(&placed.geometry) as usize;
+            for placement in &snapshot.geometry {
+                let key = Arc::as_ptr(&placement.geometry) as usize;
                 if !self.held.contains_key(&key) {
-                    let g = &placed.geometry;
+                    let g = &placement.geometry;
                     let vertices = bytes_of(g.positions.iter().flatten().map(|x| x.to_le_bytes()));
                     let indices = bytes_of(g.triangles.iter().flatten().map(|i| i.to_le_bytes()));
                     let index_count = u32::try_from(indices.len() / 4)
@@ -181,27 +322,75 @@ impl<D: Device> Renderer<D> {
                     self.held.insert(
                         key,
                         Held {
-                            _geometry: placed.geometry.clone(),
+                            _geometry: placement.geometry.clone(),
                             vertices,
                             indices,
                             index_count,
+                            bounds: bounds_of(g.positions.iter()),
                             frame: 0,
                         },
                     );
                 }
                 let held = self.held.get_mut(&key).ok_or(Error::Invalid("geometry"))?;
                 held.frame = self.frame;
-                let rows = placed.world_from_mesh.map_or(IDENTITY, |r| r.map(|row| row.map(f64::from)));
+                let rows =
+                    placement.world_from_mesh.map_or(IDENTITY, |r| r.map(|row| row.map(f64::from)));
+                placed.push((
+                    held.vertices,
+                    held.indices,
+                    held.index_count,
+                    rows,
+                    held.bounds,
+                    placement.surface.reflectance,
+                ));
+            }
+
+            let boxes: Vec<_> = placed.iter().map(|p| (p.4, p.3)).collect();
+            let view = snapshot
+                .sun
+                .as_ref()
+                .and_then(|sun| sun_view(sun, &boxes, self.shadow_side));
+            // Without a sun the map is never read, but a scene pass may only
+            // name a target that has been drawn once.
+            if view.is_some() || !self.shadow_drawn {
+                let draws: Vec<Draw> = match &view {
+                    Some(view) => placed
+                        .iter()
+                        .map(|(vertices, indices, index_count, rows, _, _)| {
+                            let mut constants = Vec::with_capacity(SHADOW_CONSTANTS as usize);
+                            matrix(&view.rows, rows, &mut constants);
+                            Draw { vertices: *vertices, indices: *indices, index_count: *index_count, constants }
+                        })
+                        .collect(),
+                    None => Vec::new(),
+                };
+                self.shadow_drawn = false;
+                self.device.render(&Pass {
+                    pipeline: self.shadow_pipeline,
+                    shadow: self.shadow,
+                    clear: [0.; 4],
+                    frame_constants: &[],
+                    draws: &draws,
+                })?;
+                self.shadow_drawn = true;
+            }
+
+            let mut draws = Vec::with_capacity(placed.len());
+            for (id, (vertices, indices, index_count, rows, _, reflectance)) in
+                (1u32..).zip(&placed)
+            {
                 draws.push(Draw {
-                    vertices: held.vertices,
-                    indices: held.indices,
-                    index_count: held.index_count,
-                    constants: constants(&clip, &rows, eye, lit(placed.surface.reflectance), id),
+                    vertices: *vertices,
+                    indices: *indices,
+                    index_count: *index_count,
+                    constants: constants(&clip, rows, eye, *reflectance, id),
                 });
             }
             self.device.render(&Pass {
                 pipeline: self.pipeline,
+                shadow: self.shadow,
                 clear: [env[0], env[1], env[2], 1.0],
+                frame_constants: &frame_constants(snapshot, view.as_ref()),
                 draws: &draws,
             })
         })();
