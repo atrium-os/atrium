@@ -733,7 +733,7 @@ fn launch_inner(
     // An overlay an earlier uid of this app made (the registry gave the
     // app a new uid): its files become this uid's, or the app can't read
     // its own data. The uid it was last given is kept beside it, in the
-    // root-only apps folder; an overlay from before that marker is judged
+    // root-only apps folder (`.uids/`); an overlay from before that marker is judged
     // by who owns it (homes.md §2).
     let owner_mark = overlay_owner_mark(&overlay_dir);
     {
@@ -2656,12 +2656,12 @@ mod reused_account_tests {
     }
 }
 
-/// Where the uid an overlay was last given is kept: beside it, in the
-/// apps folder only root writes (`<overlay>.uid`).
+/// Where the uid an overlay was last given is kept: in `.uids/` of the
+/// apps folder only root writes, under the overlay's name (a dot folder,
+/// so no scan of overlays takes it for one).
 fn overlay_owner_mark(overlay: &Path) -> PathBuf {
-    let mut p = overlay.as_os_str().to_owned();
-    p.push(".uid");
-    PathBuf::from(p)
+    let parent = overlay.parent().unwrap_or(Path::new("/"));
+    parent.join(".uids").join(overlay.file_name().unwrap_or_default())
 }
 
 /// The marked uid, if the mark is root's own regular file with one link.
@@ -2683,6 +2683,10 @@ fn write_owner_mark(p: &Path, uid: u32) -> std::io::Result<()> {
         t.push(format!(".{}", std::process::id()));
         PathBuf::from(t)
     };
+    if let Some(d) = p.parent() {
+        fs::create_dir_all(d)?;
+        fs::set_permissions(d, fs::Permissions::from_mode(0o700))?;
+    }
     let _ = fs::remove_file(&tmp);
     let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&tmp)?;
     writeln!(f, "{uid}")?;
