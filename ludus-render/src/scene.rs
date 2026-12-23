@@ -512,6 +512,51 @@ mod tests {
         assert!(clip_from_world(&flat).is_err());
     }
 
+    /// A device that lacks one named thing and can do nothing else.
+    struct Lacking(&'static str);
+    impl Device for Lacking {
+        fn name(&self) -> String {
+            "lacking".into()
+        }
+        fn extent(&self) -> (u32, u32) {
+            (1, 1)
+        }
+        fn create_buffer(&mut self, _: BufferUse, _: &[u8]) -> Result<BufferId> {
+            Err(Error::Unsupported(self.0))
+        }
+        fn destroy_buffer(&mut self, _: BufferId) {}
+        fn create_pipeline(&mut self, _: &PipelineDesc<'_>) -> Result<PipelineId> {
+            Ok(PipelineId(1))
+        }
+        fn create_texture(&mut self, _: u32, _: u32, _: &[u8]) -> Result<TextureId> {
+            Err(Error::Unsupported(self.0))
+        }
+        fn destroy_texture(&mut self, _: TextureId) {}
+        fn create_shadow_target(&mut self, _: u32) -> Result<TargetId> {
+            Err(Error::Unsupported(self.0))
+        }
+        fn render(&mut self, _: &Pass<'_>) -> Result<()> {
+            Err(Error::Unsupported(self.0))
+        }
+        fn read_colour(&mut self) -> Result<Vec<[f32; 4]>> {
+            Err(Error::Unsupported(self.0))
+        }
+        fn read_visibility(&mut self) -> Result<Vec<[u32; 2]>> {
+            Err(Error::Unsupported(self.0))
+        }
+    }
+
+    #[test]
+    fn a_device_without_a_needed_feature_is_refused_by_that_features_name() {
+        let shaders = Shaders { scene_vertex: &[], scene_fragment: &[], shadow_vertex: &[] };
+        let refused = Renderer::new(Lacking("sampled 32-bit float depth"), &shaders, 1024);
+        match refused {
+            Err(Error::Unsupported(what)) => assert_eq!(what, "sampled 32-bit float depth"),
+            Err(other) => panic!("refused for another reason: {other}"),
+            Ok(_) => panic!("a device without shadow targets was accepted"),
+        }
+    }
+
     #[test]
     fn draw_constants_fill_the_block_the_shaders_declare() {
         let camera = PhysicalCameraParams {

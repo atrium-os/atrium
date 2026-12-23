@@ -1,0 +1,226 @@
+//! The long-lived scene worker: one owner's private channel, served for as
+//! long as the owner stays, drawing with the real-time renderer. It speaks
+//! the records of the `fresco-3d` scene contract. What an owner can make it
+//! hold is bounded by the grant; nothing else about a connection is counted.
+
+use std::io::{self, Write};
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::time::Duration;
+
+use aqueduct::{envelope, flag, Header};
+use fresco_3d::{Assets, Session, ACCEPT, DATA, FRAME, HELLO, LIMITS, MAX_RECORD, QUIT};
+use fresco_protocol::{control, SceneNodeClearPayload, CLASS_DISPLAY};
+
+use crate::device::{Device, Error};
+use crate::{Frame, Renderer};
+
+/// Ask for this worker's counts: frames presented, the version of the last
+/// one, and the bytes sent to the device so far, as three `u64`s.
+pub const STATS: u16 = 8;
+
+/// How long the owner may take to finish a record it has begun, or to read
+/// what the worker sends, before the worker gives the connection up.
+const STALL: Duration = Duration::from_secs(10);
+
+pub struct Config {
+    pub token: [u8; 16],
+    pub generation: u64,
+    /// Scene bytes the owner may make the worker hold.
+    pub grant: usize,
+    pub assets: Option<Assets>,
+}
+
+fn err(msg: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg)
+}
+
+/// Wait until a read of `fd` would return, for at most `timeout_ms`, or for
+/// ever if that is negative. An error or hangup counts as readable, so that
+/// the read reports it.
+fn readable(fd: RawFd, timeout_ms: i32) -> io::Result<bool> {
+    let mut poll = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    loop {
+        // SAFETY: `poll` is one valid pollfd and the count is one.
+        match unsafe { libc::poll(&mut poll, 1, timeout_ms) } {
+            0 => return Ok(false),
+            n if n > 0 => return Ok(true),
+            _ => {
+                let e = io::Error::last_os_error();
+                if e.kind() != io::ErrorKind::Interrupted {
+                    return Err(e);
+                }
+            }
+        }
+    }
+}
+
+fn send(stream: &mut UnixStream, op: u16, flags: u16, payload: &[u8]) -> io::Result<()> {
+    let len = u32::try_from(payload.len()).map_err(|_| err("reply size"))?;
+    envelope::write_message(stream, Header::new(CLASS_DISPLAY, op, flags, len), payload)?;
+    stream.flush()
+}
+
+#[derive(Default)]
+struct Counts {
+    frames: u64,
+    version: u64,
+    uploaded: u64,
+}
+
+/// Draw the newest accepted version, if one is owed, and announce it. A
+/// scene the renderer cannot draw is skipped and the last frame stays; a
+/// device that fails ends the worker.
+fn present<D: Device>(
+    scene: &mut Session,
+    renderer: &mut Renderer<D>,
+    counts: &mut Counts,
+    stream: &mut UnixStream,
+    on_frame: &mut impl FnMut(u64, &Frame),
+) -> io::Result<()> {
+    let (version, snapshot) = match scene.take_frame_due() {
+        Ok(Some(due)) => due,
+        Ok(None) | Err(_) => return Ok(()),
+    };
+    let frame = match renderer.render(&snapshot) {
+        Ok(frame) => frame,
+        Err(Error::Device(what)) => return Err(io::Error::other(what)),
+        Err(Error::Unsupported(_) | Error::Invalid(_)) => return Ok(()),
+    };
+    counts.frames = counts.frames.saturating_add(1);
+    counts.version = version;
+    counts.uploaded = counts.uploaded.saturating_add(frame.uploaded_bytes);
+    on_frame(version, &frame);
+    let mut payload = version.to_le_bytes().to_vec();
+    payload.extend_from_slice(&counts.frames.to_le_bytes());
+    send(stream, FRAME, 0, &payload)
+}
+
+/// Serve one owner until it sends QUIT or leaves. `on_frame` sees each frame
+/// as it is presented, with the scene version it shows.
+pub fn serve<D: Device>(
+    mut stream: UnixStream,
+    config: Config,
+    renderer: &mut Renderer<D>,
+    mut on_frame: impl FnMut(u64, &Frame),
+) -> io::Result<()> {
+    stream.set_read_timeout(Some(STALL))?;
+    stream.set_write_timeout(Some(STALL))?;
+    let fd = stream.as_raw_fd();
+    let mut scene = Session::new_for_connection(config.grant, config.token, config.generation)
+        .map_err(err)?;
+    if let Some(assets) = config.assets {
+        scene.set_assets(assets);
+    }
+    let generation = config.generation.to_le_bytes();
+    let mut counts = Counts::default();
+    let mut greeted = false;
+    let mut buf = [0u8; MAX_RECORD];
+    loop {
+        // An owner that keeps sending is at most one accepted version ahead
+        // of the frame on show.
+        if scene.frame_due() && (scene.frames_behind() > 1 || !readable(fd, 0)?) {
+            present(&mut scene, renderer, &mut counts, &mut stream, &mut on_frame)?;
+        }
+        // Idle owners cost nothing; the stall clock starts with a record.
+        readable(fd, -1)?;
+        let (h, p) = match envelope::read_message(&mut stream, &mut buf) {
+            Ok(message) => message,
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let oneway = matches!(h.op, control::OP_SCENE_NODE_SET | control::OP_SCENE_NODE_CLEAR | DATA);
+        let expected = if oneway { 0 } else { flag::RESPONSE_EXPECTED };
+        let reply: Result<Vec<u8>, &str> = if h.opcode_class != CLASS_DISPLAY || h.flags != expected {
+            scene.invalidate();
+            Err("invalid")
+        } else if h.op == HELLO && p.is_empty() && !greeted {
+            greeted = true;
+            let mut payload = config.token.to_vec();
+            payload.extend_from_slice(&generation);
+            Ok(payload)
+        } else if !greeted {
+            Err("unsupported")
+        } else {
+            match h.op {
+                control::OP_SCENE_NODE_SET => {
+                    match fresco_3d::decode_set(p) {
+                        Ok(set) => {
+                            let _ = scene.set(&set);
+                        }
+                        Err(_) => scene.invalidate(),
+                    }
+                    continue;
+                }
+                control::OP_SCENE_NODE_CLEAR => {
+                    match fresco_3d::decode_exact::<SceneNodeClearPayload>(p) {
+                        Ok(clear) => {
+                            let _ = scene.clear(clear.node_id);
+                        }
+                        Err(_) => scene.invalidate(),
+                    }
+                    continue;
+                }
+                DATA => {
+                    let _ = scene.data(p);
+                    continue;
+                }
+                LIMITS if p.is_empty() => Ok(scene.limits().to_wire().to_vec()),
+                STATS if p.is_empty() => {
+                    let mut payload = counts.frames.to_le_bytes().to_vec();
+                    payload.extend_from_slice(&counts.version.to_le_bytes());
+                    payload.extend_from_slice(&counts.uploaded.to_le_bytes());
+                    Ok(payload)
+                }
+                // Both forms of commit accept at once here: this worker
+                // never makes an owner wait for pixels. Its frames follow as
+                // FRAME events.
+                ACCEPT | control::OP_SCENE_FRAME_END => {
+                    let version = p.get(24..).and_then(|b| <[u8; 8]>::try_from(b).ok());
+                    match version {
+                        Some(version)
+                            if p.get(..16) == Some(config.token.as_slice())
+                                && p.get(16..24) == Some(generation.as_slice()) =>
+                        {
+                            scene
+                                .accept_for(
+                                    &config.token,
+                                    config.generation,
+                                    u64::from_le_bytes(version),
+                                )
+                                .map(|v| {
+                                    // The older commit's reply carries the
+                                    // version twice; keep its shape.
+                                    let words = if h.op == ACCEPT { 1 } else { 2 };
+                                    v.to_le_bytes().repeat(words)
+                                })
+                        }
+                        _ => {
+                            scene.rollback();
+                            Err("unavailable")
+                        }
+                    }
+                }
+                QUIT if p.is_empty() => {
+                    // The last accepted version is drawn before the worker goes.
+                    present(&mut scene, renderer, &mut counts, &mut stream, &mut on_frame)?;
+                    Ok(Vec::new())
+                }
+                _ => {
+                    scene.invalidate();
+                    Err("unsupported")
+                }
+            }
+        };
+        let done = h.op == QUIT && reply.is_ok();
+        match reply {
+            Ok(payload) => send(&mut stream, h.op, flag::IS_RESPONSE, &payload)?,
+            Err(reason) => {
+                send(&mut stream, h.op, flag::IS_RESPONSE | flag::IS_ERROR, reason.as_bytes())?
+            }
+        }
+        if done {
+            return Ok(());
+        }
+    }
+}

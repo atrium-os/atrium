@@ -7,5 +7,6 @@
 pub mod device;
 mod scene;
 pub mod vulkan;
+pub mod worker;
 
 pub use scene::{Frame, Renderer, Shaders};

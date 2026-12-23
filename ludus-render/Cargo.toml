@@ -7,8 +7,11 @@ publish     = false
 description = "Ludus real-time renderer: the scene worker's layer 2, over a small device interface with a Vulkan backend"
 
 [dependencies]
-ash       = "0.38"
-fresco-3d = { path = "../fresco-3d" }
+ash             = "0.38"
+aqueduct        = { path = "../aqueduct" }
+fresco-3d       = { path = "../fresco-3d" }
+fresco-protocol = { path = "../fresco-protocol" }
+libc            = "0.2"
 
 [dev-dependencies]
-fresco-protocol = { path = "../fresco-protocol" }
+serde = "1"
