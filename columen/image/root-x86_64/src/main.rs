@@ -723,14 +723,18 @@ mod test {
                 Method::FrameMap,
                 &[at(self.space), registers | write_access, NO_SLOT],
             )?;
+            // The device answers at its registers: firmware need not
+            // have left that on for a device it drives nothing of.
+            let command = config_at.wrapping_add(4);
+            let was = read32(command).to_le_bytes();
+            write16(command, u16::from_le_bytes([was[0] | 0b010, was[1]]));
             // The registers are the device's: it says what it is.
             let says = read32(registers);
             if says >> 24 != 1 || says & 0xff != 0xed {
                 return Err((34, u64::from(says)));
             }
-            // The device answers at its registers and may start
-            // transfers: the loader took the second from it.
-            let command = config_at.wrapping_add(4);
+            // And it may start transfers: the loader took that from
+            // it.
             let was = read32(command).to_le_bytes();
             write16(command, u16::from_le_bytes([was[0] | 0b110, was[1]]));
 

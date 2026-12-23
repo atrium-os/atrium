@@ -3887,6 +3887,16 @@ Review of 2de36fe (no High). Asked for and built:
     `amdvi::Kind`; a restart never switches the unit itself off
     (every control word written has bit 0) and happens at most once
     a look (no loop in `iommu::events`).
+  - **The lock's longest hold, measured (asked by that review):**
+    under KVM it is `DmaDomain.Attach` or `Detach`, 0.45 to 0.72 ms
+    on a busy box (hal spec §5e, "The lock's longest hold"); the
+    time goes to telling the units, each write a way out to the
+    emulator, not to the configuration reads. Not yet measured on a
+    machine.
+  - **A fault of the test program's, found by Vaahana's first run
+    with its own AMD unit (2026-12-23):** the program read a
+    device's registers before switching its memory decoding on.
+    Fixed; QEMU's firmware had hidden it.
   - **C-H5-30 (Low, by that review, open):** a machine that attaches
     nothing never looks at the logs after boot, so a hardware error
     of a unit goes unseen. Owed: a look on a slow timer tick, one

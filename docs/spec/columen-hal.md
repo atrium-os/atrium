@@ -1524,10 +1524,27 @@ the review.
   the pins opened four times (3 processors three times, 16 once),
   each to idle with `device-dma ok` and no line of events at boot;
   QEMU's trace has the two refused accesses, at 0x1000000 and
-  0x1000004. The lock's longest hold by one entry in those runs was
-  2.2 to 2.7 million counts of the time counter; which entry it was
-  (an `Attach` with its configuration reads is the likely one) is
-  not yet measured apart.
+  0x1000004.
+  *The lock's longest hold.* The test image names the entry that held
+  the kernel's lock longest. Under KVM on the box (58cf846, six runs,
+  logs `committed-58cf846/`, the box busy with other work at a load
+  of 13) it was `DmaDomain.Attach` in four runs and `DmaDomain.Detach`
+  in two, 2.0 to 3.2 million counts of a counter at 4.4 thousand
+  million a second: 0.45 to 0.72 ms. `Detach` reads no path, so what
+  takes the time is telling the units (each register write and each
+  command is a way out to the emulator there), not the configuration
+  reads of `Attach`. In the cloud's translator the longest is a
+  `Frame.Unmap`. No machine has measured it yet.
+  *On Vaahana.* The first run of the kernel on a unit that is not
+  QEMU's (Vaahana's own AMD unit and test device, its pull request
+  155, 2026-12-23, by the thread that builds it): the test image
+  boots with the unit, the device behind a root port with access
+  control, 3 and 16 processors, with and without the one command that
+  forgets everything: every line ok. It found a fault of the test
+  program's: the program read the device's registers before it
+  switched the device's memory decoding on, which QEMU's firmware
+  leaves on and Vaahana's does not. Decoding is now switched on
+  first.
 - *A group is issued again only when the IOMMU has answered.* The kernel
   keeps, beside each group's header, the number of the record that last told
   the IOMMU where the group stands. While the IOMMU has yet to answer that
