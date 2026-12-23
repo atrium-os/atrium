@@ -19,6 +19,7 @@ pub mod elf;
 pub mod extended;
 pub mod features;
 pub mod handover;
+pub mod ioapic;
 pub mod iommu;
 pub mod legacy;
 pub mod lock;

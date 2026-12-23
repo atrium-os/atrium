@@ -34,7 +34,7 @@ const MODE: u8 = 0x01;
 /// is told that it is on line 2.
 const CASCADE: [u8; 2] = [0x04, 0x02];
 /// Every line masked.
-const ALL: u8 = 0xff;
+pub const ALL: u8 = 0xff;
 
 /// Whether `vector` is one a masked controller can still raise: line
 /// 7 of either. Nothing is in service at the controller then, and it
@@ -45,8 +45,11 @@ pub const fn spurious(vector: u8) -> bool {
 }
 
 /// Set both controllers up with the vectors from [`BASE`] on and
-/// mask every line of both.
-pub fn quiet(io: &mut impl Ports) {
+/// mask every line of both. What is given back is the mask of each
+/// as it reads afterwards: [`ALL`] twice, or a line is not known to
+/// be masked.
+#[must_use]
+pub fn quiet(io: &mut impl Ports) -> [u8; 2] {
     let mut put = |port: u16, byte: u8| {
         io.write(port, byte);
         io.write(WAIT, 0);
@@ -66,6 +69,7 @@ pub fn quiet(io: &mut impl Ports) {
     for (_, data) in PORTS {
         put(data, ALL);
     }
+    PORTS.map(|(_, data)| io.read(data))
 }
 
 #[cfg(test)]
@@ -95,12 +99,25 @@ mod tests {
         chips: [Chip; 2],
         waits: usize,
         other: usize,
+        reads: usize,
+        /// Lines that read back masked whatever was written.
+        open: u8,
     }
 
     impl Ports for Pc {
-        fn read(&mut self, _port: u16) -> u8 {
-            self.other += 1;
-            0
+        fn read(&mut self, port: u16) -> u8 {
+            // Outside a set-up the data port reads as the mask.
+            let chip = match port {
+                0x21 => self.chips[0],
+                0xa1 => self.chips[1],
+                _ => {
+                    self.other += 1;
+                    return 0;
+                }
+            };
+            assert_eq!(chip.next, 0, "the mask is read outside a set-up");
+            self.reads += 1;
+            chip.mask.unwrap_or(0) | self.open
         }
         fn write(&mut self, port: u16, byte: u8) {
             let (chip, data) = match port {
@@ -141,7 +158,25 @@ mod tests {
     #[test]
     fn both_controllers_are_set_up_in_full_and_then_masked() {
         let mut pc = Pc::default();
-        quiet(&mut pc);
+        assert_eq!(quiet(&mut pc), [ALL, ALL]);
+        assert_eq!(pc.reads, 2);
+        // A line that stays open is given back as open.
+        let mut leaky = Pc {
+            open: 0x04,
+            ..Pc::default()
+        };
+        leaky.chips[0].mask = Some(0);
+        assert_eq!(quiet(&mut leaky), [ALL, ALL]);
+        struct Open(Pc);
+        impl Ports for Open {
+            fn read(&mut self, port: u16) -> u8 {
+                self.0.read(port) & 0xfb
+            }
+            fn write(&mut self, port: u16, byte: u8) {
+                self.0.write(port, byte);
+            }
+        }
+        assert_eq!(quiet(&mut Open(Pc::default())), [0xfb, 0xfb]);
         let [first, second] = pc.chips;
         assert_eq!(
             (first.first, first.cascade, first.mode, first.mask),

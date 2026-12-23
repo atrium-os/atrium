@@ -21,7 +21,14 @@ test = ["columen-arch-x86_64/test"]
 # A test image for an emulator that translates instructions: it also
 # runs without the processor features such an emulator lacks, and
 # saves extended registers in the standard form.
-smoke = ["test", "standard-form", "no-iommu"]
+smoke = ["test", "standard-form", "no-iommu", "pins"]
+# Once the IOMMUs are on and have answered, the kernel's boot unmasks
+# the pins PCI devices interrupt by (16 to 23 of the first I/O
+# interrupt controller), for the test of a pin interrupt (hardware
+# layer design H5-9, review finding C-H5-25): a device that raises its
+# pin is then seen to be refused by the IOMMU. Only with `test` or
+# `smoke`: the kernel proper uses no pin and opens none.
+pins = []
 # A test image that also boots a machine without an IOMMU, where a
 # device that may start transfers writes where it likes: an emulator
 # that has none. It says so with every boot. A machine that has one

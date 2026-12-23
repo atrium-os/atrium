@@ -7,8 +7,14 @@
 //! [`Reach`] lets an access through only if it lies in one of them,
 //! is as wide as it says and lies on a multiple of its width. Nothing
 //! else in the kernel has a way to a device's registers.
+//!
+//! The I/O interrupt controllers the firmware names are in the list
+//! too: the kernel masks every pin of each before it switches an
+//! IOMMU on (review finding C-H5-25), and reaches the two registers
+//! of each, and no more of its page.
 
-use crate::acpi::{self, ConfigSpaces, Iommus, MAX_IOMMUS, MAX_SEGMENTS};
+use crate::acpi::{self, ConfigSpaces, IoApic, Iommus, MAX_IOMMUS, MAX_IO_APICS, MAX_SEGMENTS};
+use crate::ioapic;
 use crate::paging::PAGE;
 use crate::pci::Config;
 
@@ -44,6 +50,9 @@ pub struct Driven {
     unit_count: usize,
     spaces: [(u64, u64); MAX_SEGMENTS],
     space_count: usize,
+    /// Where each I/O interrupt controller's registers are.
+    pins: [u64; MAX_IO_APICS],
+    pin_count: usize,
 }
 
 impl Driven {
@@ -57,6 +66,8 @@ impl Driven {
             unit_count: 0,
             spaces: [(0, 0); MAX_SEGMENTS],
             space_count: 0,
+            pins: [0; MAX_IO_APICS],
+            pin_count: 0,
         };
         let ranges = spaces.map_or(&[][..], ConfigSpaces::ranges);
         for (space, place) in ranges.iter().zip(d.spaces.iter_mut()) {
@@ -79,6 +90,24 @@ impl Driven {
         d
     }
 
+    /// The same list with the I/O interrupt controllers the
+    /// firmware names.
+    #[must_use]
+    pub fn with_pins(mut self, controllers: &[IoApic]) -> Driven {
+        self.pin_count = 0;
+        for (found, place) in controllers.iter().zip(self.pins.iter_mut()) {
+            *place = u64::from(found.address);
+            self.pin_count = self.pin_count.saturating_add(1);
+        }
+        self
+    }
+
+    /// Where each I/O interrupt controller's registers are.
+    #[must_use]
+    pub fn pins(&self) -> &[u64] {
+        self.pins.get(..self.pin_count).unwrap_or(&[])
+    }
+
     /// Where each unit's registers begin.
     #[must_use]
     pub fn units(&self) -> &[u64] {
@@ -93,18 +122,22 @@ impl Driven {
     }
 
     /// Every range the boot maps: the units' registers, then
-    /// configuration space.
+    /// configuration space, then the page of each I/O interrupt
+    /// controller.
     pub fn ranges(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
         self.units()
             .iter()
             .map(|base| (*base, UNIT_BYTES))
             .chain(self.spaces().iter().copied())
+            .chain(self.pins().iter().map(|base| (*base, PAGE)))
     }
 
     /// How many ranges that is.
     #[must_use]
     pub fn count(&self) -> usize {
-        self.unit_count.saturating_add(self.space_count)
+        self.unit_count
+            .saturating_add(self.space_count)
+            .saturating_add(self.pin_count)
     }
 
     /// Whether `bytes` bytes at `at` lie wholly in one range.
@@ -192,6 +225,18 @@ impl<R: Raw> Reach<R> {
         }
     }
 
+    fn pin_at(&self, controller: u64, index: u32) -> Option<(u64, u64)> {
+        let listed = self.driven.pins().contains(&controller);
+        (listed && index <= ioapic::LAST_INDEX)
+            .then(|| {
+                Some((
+                    controller.checked_add(ioapic::CHOOSE)?,
+                    controller.checked_add(ioapic::WORD)?,
+                ))
+            })
+            .flatten()
+    }
+
     fn config_at(&self, at: u64, bytes: u64) -> Option<u64> {
         let inside = self
             .driven
@@ -211,6 +256,31 @@ impl<R: Raw> Reach<R> {
             self.refused = self.refused.saturating_add(1);
         }
         at
+    }
+}
+
+/// The two registers of an I/O interrupt controller of the list:
+/// the one that chooses a word and the one the word is read and
+/// written at. One processor at a time: the boot core, before any
+/// other is started.
+impl<R: Raw> ioapic::Pins for Reach<R> {
+    fn word(&mut self, controller: u64, index: u32) -> Option<u32> {
+        let (choose, word) = self.pin_at(controller, index)?;
+        self.raw.write32(choose, index);
+        Some(self.raw.read32(word))
+    }
+    fn set_word(&mut self, controller: u64, index: u32, value: u32) -> bool {
+        match self.pin_at(controller, index) {
+            Some((choose, word)) => {
+                self.raw.write32(choose, index);
+                self.raw.write32(word, value);
+                true
+            }
+            None => {
+                self.refused = self.refused.saturating_add(1);
+                false
+            }
+        }
     }
 }
 
@@ -348,6 +418,63 @@ mod tests {
         let none = Driven::of(None, None);
         assert_eq!((none.count(), none.ranges().count()), (0, 0));
         assert!(!none.holds(0, 1));
+    }
+
+    /// A controller's two registers are reached for a controller of
+    /// the list and a word it can have, through the register that
+    /// chooses; nothing else of its page is touched, and no other
+    /// page.
+    #[test]
+    fn an_interrupt_controller_is_reached_by_its_two_registers_alone() {
+        use crate::ioapic::Pins;
+        const PINS: u64 = 0xfec0_0000;
+        let controllers = [
+            IoApic {
+                id: 0,
+                address: 0xfec0_0000,
+                first: 0,
+            },
+            IoApic {
+                id: 1,
+                address: 0xfec0_1000,
+                first: 24,
+            },
+        ];
+        let d = driven().with_pins(&controllers);
+        assert_eq!(d.pins(), [PINS, PINS + 0x1000]);
+        assert_eq!(d.count(), 4);
+        assert_eq!(
+            d.ranges().skip(2).collect::<Vec<_>>(),
+            [(PINS, PAGE), (PINS + 0x1000, PAGE)]
+        );
+        assert_eq!(driven().pins(), []);
+        let fake = Fake::default();
+        let mut reach = Reach::new(&fake, d);
+        assert!(reach.set_word(PINS + 0x1000, 0x10, 0x1_0000));
+        // The fake keeps one word there, whichever is chosen.
+        assert_eq!(reach.word(PINS + 0x1000, 0xff), Some(0x1_0000));
+        assert_eq!(
+            *fake.made.borrow(),
+            [
+                ('w', PINS + 0x1000, 4),
+                ('w', PINS + 0x1010, 4),
+                ('w', PINS + 0x1000, 4),
+                ('r', PINS + 0x1010, 4)
+            ]
+        );
+        fake.made.borrow_mut().clear();
+        assert!(!reach.set_word(PINS + 0x2000, 0x10, 0));
+        assert!(!reach.set_word(PINS + 0x10, 0x10, 0));
+        assert!(!reach.set_word(PINS, 0x100, 0));
+        assert!(!reach.set_word(UNIT, 0x10, 0));
+        assert_eq!(reach.word(PINS, 0x100), None);
+        assert_eq!(reach.word(ECAM, 1), None);
+        assert_eq!(reach.refused(), 4);
+        assert!(fake.made.borrow().is_empty());
+        // A list without controllers reaches none.
+        let mut reach = Reach::new(&fake, driven());
+        assert!(!reach.set_word(PINS, 0x10, 0));
+        assert_eq!(reach.word(PINS, 1), None);
     }
 
     /// Only a register of a listed unit, whole and on its place.
