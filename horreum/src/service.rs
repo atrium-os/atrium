@@ -191,6 +191,14 @@ pub const EINTEGRITY: i32 = 97;
 /// errno, so it can't be mistaken for one the kernel gave).
 pub const NO_DEVICE: i32 = -1;
 
+/// A restore's errno in words: EPERM there is the folder or the disk.
+pub fn restore_words(e: i32) -> String {
+    match e {
+        libc::EPERM => "the kernel refused this restore: the folder isn't the person's, or this disk doesn't back up this persona".into(),
+        e => words(e),
+    }
+}
+
 pub fn words(e: i32) -> String {
     match e {
         NO_DEVICE => "the backup device is unavailable (see horreumd's log)".into(),

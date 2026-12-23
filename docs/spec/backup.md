@@ -1266,6 +1266,14 @@ as their registry uids: Back Up Now, Restore refused then confirmed on the
 sheet into "Documents (restored)", and Delete… of the older version
 refused then confirmed. Not yet: consoles mounting the socket.
 
+Its first full run (run 4) found that a restore from Files could never
+work: BK_RESTORE took only a folder owned by the domain's owner, and Files
+makes "NAME (restored)" as its own uid in the person's files group
+(scrinium.md H1). The kernel now also takes a folder in the domain owner's
+group that the group may write (never root's group); the restored entries
+are still the domain owner's. horreumd words a restore's EPERM as the
+folder or the disk (`service::restore_words`).
+
 ### 14.4 Review of B3 (2026-12-22), taken in
 
 - **B3-M1** (Medium): `Host::backups` trusted a manifest's declaration of

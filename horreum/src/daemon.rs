@@ -216,7 +216,7 @@ pub fn answer(
             }
             match dev.restore(uuid, group, folder, generation, fd) {
                 Ok(inodes) => Reply::Restored { inodes },
-                Err(e) => Reply::Failed(crate::service::words(e)),
+                Err(e) => Reply::Failed(crate::service::restore_words(e)),
             }
         }
     }

@@ -286,6 +286,10 @@ if [ -n "${1:-}" ]; then
         && check "Delete… waits on the sheet: refused, both kept" 2 "$(gens $DOM | wc -w | tr -d ' ')" \
         || bad "delete, sheet no: $(V "grep 'asked to' $HLOG | tail -2" | tr '\n' ';')"
     sheet yes
+    # The refusal's words above the card move the rows: find them again.
+    shot 2 backup-4b-refused
+    set -- $(buttons_at 1086 backup-4b-refused | head -1)
+    VC=$(( (${1:-0} + ${2:-0}) / 2 ))
     press 1110 $(( VC + 98 ))
     logwait $HLOG 'uid 1101 (Curia) asked to delete a version: done' 30 \
         && check "confirmed: the older version goes, the newest stays" "$(echo $G | awk '{print $1}')" "$(gens $DOM | tr -d ' ')" \

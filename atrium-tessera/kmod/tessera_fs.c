@@ -39800,8 +39800,15 @@ tessera_bk_restore_begin(struct tessera_bk_job *j,
 		explicit_bzero(&td, sizeof(td));
 		return (EIO);
 	}
-	/* The person's folder: the uid the domain belongs to owns it. */
-	if (dino->uid != root.uid) {
+	/*
+	 * The person's folder: the uid the domain belongs to owns it, or it
+	 * is in the domain owner's group and that group may write it (a
+	 * folder Files made for the person: its own uid in the person's files
+	 * group, scrinium.md H1). Never a folder of root's group.
+	 */
+	if (dino->uid != root.uid &&
+	    (root.gid == 0 || dino->gid != root.gid ||
+	    (dino->mode & S_IWGRP) == 0)) {
 		explicit_bzero(&td, sizeof(td));
 		return (EPERM);
 	}
