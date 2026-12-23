@@ -732,14 +732,30 @@ fn launch_inner(
      * root and the app reads it, other apps of the same person included. */
     // An overlay an earlier uid of this app made (the registry gave the
     // app a new uid): its files become this uid's, or the app can't read
-    // its own data.
+    // its own data. The uid it was last given is kept beside it, in the
+    // root-only apps folder; an overlay from before that marker is judged
+    // by who owns it (homes.md §2).
+    let owner_mark = overlay_owner_mark(&overlay_dir);
     {
         use std::os::unix::fs::MetadataExt;
-        // The root still the old uid's, or (an earlier launch moved only
-        // the folders) files in the home that still are.
+        let marked = read_owner_mark(&owner_mark);
         let root = fs::symlink_metadata(&overlay_dir).map(|m| m.uid()).unwrap_or(app_uid);
-        let old = if root != app_uid && root != 0 { Some(root) } else { portcullis_overlay::rehome::stray_owner(&overlay_dir, app_uid) };
+        let old = match marked {
+            Some(u) => (u != app_uid).then_some(u),
+            None if root != app_uid && root != 0 => Some(root),
+            None => portcullis_overlay::rehome::stray_owner(&overlay_dir, app_uid),
+        };
         if let Some(old) = old {
+            // Never another service's or app's data: only an app uid the
+            // registry binds to nothing else.
+            let other = portcullis_peer::AppRegistry::load(portcullis_peer::DEFAULT_REGISTRY).ok()
+                .and_then(|r| r.resolve(old).map(|(_, a)| a.to_string()))
+                .filter(|a| a != app_id);
+            if old < portcullis_peer::APP_UID_BASE || other.is_some() {
+                return Err(LaunchError::Failed("mount", format!(
+                    "{} holds data of uid {old}{}, which isn't an earlier uid of {app_id}: not moved",
+                    overlay_dir.display(), other.map(|a| format!(" ({a})")).unwrap_or_default())));
+            }
             match portcullis_overlay::rehome::rehome(&overlay_dir, old, app_uid) {
                 Ok(r) => eprintln!("portcullisd: {app_id}'s data moved from uid {old} to {app_uid}: {} entries, {} hard-linked files left", r.moved, r.linked),
                 Err(e) => return Err(LaunchError::Failed("mount", format!("move {} from uid {old}: {e}", overlay_dir.display()))),
@@ -750,6 +766,8 @@ fn launch_inner(
         .and_then(|_| fs::set_permissions(&overlay_dir, fs::Permissions::from_mode(0o700)))
         .map_err(|e| LaunchError::Failed("mount",
                  format!("own {}: {e}", overlay_dir.display())))?;
+    write_owner_mark(&owner_mark, app_uid)
+        .map_err(|e| LaunchError::Failed("mount", format!("mark {}: {e}", owner_mark.display())))?;
     fs::create_dir_all(&jail_path)
         .map_err(|e| LaunchError::Failed("mount",
                  format!("create {}: {e}", jail_path.display())))?;
@@ -2636,4 +2654,38 @@ mod reused_account_tests {
         assert_eq!(still_member(groups, "atrium-app-5000"), None, "a prefix is not a member");
         assert_eq!(still_member("files-bob:*:2002:\n", "atrium-app-50006"), None);
     }
+}
+
+/// Where the uid an overlay was last given is kept: beside it, in the
+/// apps folder only root writes (`<overlay>.uid`).
+fn overlay_owner_mark(overlay: &Path) -> PathBuf {
+    let mut p = overlay.as_os_str().to_owned();
+    p.push(".uid");
+    PathBuf::from(p)
+}
+
+/// The marked uid, if the mark is root's own regular file with one link.
+fn read_owner_mark(p: &Path) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    let m = fs::symlink_metadata(p).ok()?;
+    if !m.is_file() || m.uid() != 0 || m.nlink() != 1 || m.len() > 16 {
+        return None;
+    }
+    fs::read_to_string(p).ok()?.trim().parse().ok()
+}
+
+/// Replace the mark: a fresh 0600 file, renamed over the old one.
+fn write_owner_mark(p: &Path, uid: u32) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let tmp = {
+        let mut t = p.as_os_str().to_owned();
+        t.push(format!(".{}", std::process::id()));
+        PathBuf::from(t)
+    };
+    let _ = fs::remove_file(&tmp);
+    let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&tmp)?;
+    writeln!(f, "{uid}")?;
+    f.sync_all()?;
+    fs::rename(&tmp, p)
 }

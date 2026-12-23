@@ -35,7 +35,7 @@ K="-i $HOME/.ssh/fresco_bsd_ed25519 -o StrictHostKeyChecking=no -o UserKnownHost
 V() { VSSH_CONNECT_TIMEOUT=30 "$ROOT/scripts/vssh" "$@"; }
 get() { scp -q $K -P 2222 "root@localhost:$1" "$2"; }
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin contacts-mail 18
+gate_begin contacts-mail 19
 T=/tmp/ctm
 PLOG=/var/log/atrium/portcullisd-contacts-mail.log
 logs() {
@@ -243,6 +243,7 @@ UROOT=$(V "jls -j ${UJ:-0} path" 2>/dev/null)
 MOUNTS=$(V "mount -p | awk -v r=$UROOT/ 'index(\$2, r)==1 {print substr(\$2, length(r) + 1)}' | grep '^atrium/sockets/' | sort | tr '\n' ' '")
 case "$MOUNTS" in *contacts-read*) case "$MOUNTS" in *portcullis*|*album/*|*decode*) bad "contacts-ui's jail mounts more: $MOUNTS" ;; *) ok "in a jail with Album's read-only socket and no other of Contacts' ($MOUNTS)" ;; esac ;;
   *) bad "contacts-ui's sockets: [$MOUNTS]" ;; esac
+check "its Album folder is Personal Contacts' own" "/var/run/atrium/album/$CU/read" "$(V "mount -p | awk -v r=$UROOT/atrium/sockets/contacts-read '\$2==r {print \$1}'")"
 shot 3 mail-1-compose
 
 echo "=== the Contacts button beside To: the picker"

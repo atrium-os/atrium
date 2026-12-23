@@ -67,7 +67,7 @@ runs as the person, the home is **storage only**:
 
 **A new uid for an app** (its registry line was lost): at launch, before the
 overlay is the new uid's, every entry the old uid owned in it becomes the new
-uid's (`portcullis_overlay::rehome`: no link followed, one file system, other
+uid's (`portcullis_overlay::rehome`, from the uid kept in `<overlay>.uid` beside it, or for an older overlay its owner's, refused unless an app uid the registry binds to nothing else: no link followed, one file system, other
 uids' entries untouched, a hard-linked file left as it is, since it could be
 someone else's file under the app's name).
 
