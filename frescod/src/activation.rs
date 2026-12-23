@@ -951,8 +951,14 @@ pub(super) fn conn_loop(s: std::os::unix::net::UnixStream, uid: u32, may_consume
                 use fresco_protocol::slot::{refusal as no, SlotBind, SlotBindResult};
                 fresco_protocol::encode(&match (fresco_protocol::decode::<SlotBind>(&msg.payload), binder) {
                     (Ok(b), Some(comp)) => bind_slot(comp, &b),
-                    (Ok(_), None) => SlotBindResult::Refused { reason: no::NOT_ALLOWED },
-                    (Err(_), _) => SlotBindResult::Refused { reason: no::INVALID },
+                    (Ok(_), None) => {
+                        eprintln!("frescod: slot bind REFUSED to uid {uid}: not a slot binder (FRESCOD_SLOT_UIDS, else _limen)");
+                        SlotBindResult::Refused { reason: no::NOT_ALLOWED }
+                    }
+                    (Err(_), _) => {
+                        eprintln!("frescod: slot bind REFUSED to uid {uid}: a malformed request");
+                        SlotBindResult::Refused { reason: no::INVALID }
+                    }
                 })
             }
             _ => continue,
