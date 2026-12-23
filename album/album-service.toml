@@ -31,7 +31,7 @@ kind = "ro_nullfs"
 
 [exec]
 path = "/usr/local/bin/atrium-albumd"
-argv = ["albumd", "--installed"]
+argv = ["atrium-albumd", "--installed"]
 uid = 65062
 gid = 65062
 
