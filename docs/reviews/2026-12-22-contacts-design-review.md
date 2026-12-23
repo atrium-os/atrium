@@ -488,3 +488,20 @@ on the cause today. Pass KEYBOARD for `focus_embed_at` from Tab and F6,
 so a child (or anything that later keys off the cause, such as
 focus-ring visibility or a11y) never mistakes a keypress for a click.
 Contacts C3 has nothing else open.
+
+## Contacts in Mail VM check: 0b98d2c46 — 2026-12-23 (running)
+
+The check is well built. contacts-ui's uid and jail are asked of the kernel, and
+the mount list is read from `mount -p`, not from configuration. Lows (CM-L1..3):
+- **CM-L1: Bcc is declared but not checked.** The header promises To, Cc and Bcc,
+  but only To and Cc have checks. Add `check "and Bcc" 1 …`, or the gate's count
+  is covering an assertion that doesn't exist.
+- **CM-L2: "counts only, never addresses" has no check.** Add one: the seeded
+  cards' three email addresses appear 0 times in `$PLOG`, `mail.log` and
+  `limend.log`. Add a positive control too: the same grep finds them in the
+  fixture's seed output, so we know the pattern matches.
+- **CM-L3: the chosen recipient isn't identified.** "2 now" shows that a recipient
+  landed, not that it was Priya. With 3 cards, the first entry on any Enter would
+  pass. Without logging addresses, Mail could log a hash of the chosen address's
+  card id, or the check could read the draft's To from the store after saving it
+  and compare it with Priya's address.

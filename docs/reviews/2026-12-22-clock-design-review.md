@@ -385,3 +385,21 @@ Kept/Lost and its exhaustive test, `AlarmFloored` appended last and sent
 only for Alarm streams, and `TimerRefused` posted. Suites pass
 (atrium-clock, choragus lib 42, portcullis-toml 40, forum-shelf,
 lyra-protocol). Nothing open on Clock except the VM run.
+
+## Lock-screen alarm section of vm-clock-alarm-check.sh: d49edb30a — 2026-12-23 (running)
+
+The snooze path is checked properly. praecod takes it from uid 50890 with status
+0, Clock answers Snooze, and the band clears. Lows (CL-L1..3):
+- **CL-L1: that the label is hidden while locked can be checked without pixels.**
+  The alarm is named "Secret". Check that "Secret" appears 0 times in `vest.log`
+  and in praecod's lines for uid 50890. Add a positive control: it does appear
+  in Clock's or the shelf's own log for the same alarm. If Vestibulum logs too
+  little for that to prove anything, log the card's fields at debug level and
+  run with RUST_LOG=debug.
+- **CL-L2: the band box must hold nothing that ticks.** Crop (380,40)-(900,130) is
+  compared before and after, and "went" expects no difference at all. If the
+  lock screen draws a clock or seconds there, a minute boundary makes "drew"
+  pass on its own and "went" fail by chance. Either confirm that the region has no
+  clock, or compare against a shot taken right before the alarm fires.
+- **CL-L3: the scale.** `press 764 108` and the crop assume scale 1. Put them
+  through the same `px()` and logged scale as the Monitor check.
