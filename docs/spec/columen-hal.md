@@ -4164,12 +4164,17 @@ left out as before.
 - **The rate** is said by no processor. `once_measured` at boot, on the boot
   processor: with the timer masked, three times, it counts down from all ones
   while the time counter makes a hundredth of a second's counts (a bounded
-  number of looks), the count read before the counter's last reading so that the
-  rate comes out lower, never higher. The three must be within one part in 64;
-  the lowest is kept, as counts of the timer for 2^32 of the counter's
-  (`apic::once_rate`, rounded down, one word in `Facts`, `Setup` and `Machine`).
-  Three that differ, a timer that does not count, or a counter whose own rate is
-  not known: the boot stops (`Stopped::NoTimer`). Never a guess.
+  number of looks), the count read after the counter's last reading so that the
+  rate comes out higher, never lower. The three must be within one part in
+  1024; the highest is kept, as counts of the timer for 2^32 of the counter's
+  (`apic::once_rate`, rounded up, one word in `Facts`, `Setup` and `Machine`):
+  a higher rate sets more counts for the same time ahead, so the timer is late
+  and never early (review finding C-T-9: the first build kept the lowest and
+  rounded down, which is early by the spread and costs an interrupt that finds
+  nothing due). Three that differ are measured again, four rounds at most (a
+  hypervisor may take the processor away in the middle of one). No round that
+  agrees, a timer that does not count, or a counter whose own rate is not
+  known: the boot stops (`Stopped::NoTimer`). Never a guess.
 - **Setting it.** `Machine::timer` reads the counter, takes what lies between
   now and the count that is meant, and writes `once_count`: that times the
   rate, rounded up and one more, so that the interrupt comes at the count or
@@ -4180,11 +4185,16 @@ left out as before.
   of the timer with nothing due. `columen-core` knows nothing of the kind of
   timer.
 - **One rate for all cores**, the boot processor's: the controllers' timers of
-  one machine count from one clock. Not checked on the others.
+  one machine count from one clock. Each processor that arrives says so of
+  this machine: it measures its own once (again if it does not agree, four
+  times at most) and is left out where it is not within one part in 1024 of
+  the boot processor's (`once_alike`, `Left::Timer`). A hundredth of a second
+  for each processor at its start.
 
-Checks. Kernel test
+Checks. Kernel tests
+`a_processor_whose_timer_counts_at_another_rate_is_left_out` and
 `a_processor_whose_timer_counts_down_has_its_rate_measured_or_stops_the_boot`
-(the rate within a part in ten thousand below the exact one; every write to the
+(the rate within a part in ten thousand above the exact one, never below; every write to the
 timer's registers in order; the other kind's register never written; three that
 differ, a timer that stands, a counter of unknown rate each stop the boot). Hal
 test `a_timer_that_counts_down_is_set_from_what_lies_ahead` (late, never early,
@@ -4212,10 +4222,18 @@ emulation of the timer, not a processor's.
 
 In the same runs the lock was held for one device's interrupt 714,428, 603,196
 and 603,064 counts at most in the first group of eight interrupts (half under
-16,384 to 32,768), against 105,468 to 268,224 one commit before and 18,216 to
-42,636 before budgets; the later groups are as before (20,636 to 29,040 at
-most). Not explained yet: C-B-5 (the timer's register written on every way out
-of an interrupt) is the first thing to look at, and the next step.
+16,384 to 32,768), and 105,468 to 268,224 one commit before; the group of the
+answered storm is 20,636 to 29,040 at most. Whether the first group was ever
+shorter is not known: the 18,216 to 42,636 of the runs before budgets may be
+the storm's group, and the logs of those runs are to be read again. What is
+known since: a test image now says, of each hold, the part before the kernel
+proper was asked and the part it took to answer (two more `TEST measured`
+lines), and on the software machine the long holds of the first group are all
+in the answer (862,225 of 900,354 counts). That group has the arrivals that
+switch a storming handler off, which write the IOMMU's registers: each write
+is an exit to the emulator under a hypervisor. The budget's own addition to
+that path (`uncounted`) does nothing there, since the interrupted thread's
+time has no end.
 
 **Not shown anywhere yet:** this timer on a processor itself (§5d list).
 
