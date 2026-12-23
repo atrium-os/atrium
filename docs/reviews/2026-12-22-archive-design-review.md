@@ -369,3 +369,52 @@ an earlier sibling under its own parent; the walk climbs, and fails to
 a label are tested, and pergola lib 286 passes. The parent itself isn't
 accepted as a fall-through target. That's fine, because a parent with a
 handler is already reached by bubbling. Nothing open.
+
+## Extract through Files (`390e450d2`, check `7c42c7a0b`), 2026-12-23
+
+The reason for the change is right. A directory fd can't beat Unix
+permissions: Archive's uid isn't in `files-alice`, so every create
+returns EACCES. Letting Files make each item keeps the folder Files'
+own. Read only, not run. No High or Medium.
+
+**What an app can make Files do.** Within the one new folder the person
+pressed for (the `Filling` comes only after `Open(NewFolder)`, once):
+- make folders up to 64 levels deep (mode 0770, parent setgid);
+- make part files: empty, O_EXCL, 0660 or 0770, with a descriptor
+  narrowed to write, seek, fstat, ftruncate, fsync and futimes, so no
+  read and no chmod;
+- rename or link only parts it made for this embed into plain names,
+  never replacing anything;
+- discard only its own parts, with at most 16 open and 1,000,000 items.
+Every walk is component by component, `O_NOFOLLOW|O_DIRECTORY`, from
+Files' own fd of the new folder. If the person drops a symlink into the
+folder mid-extraction, Files won't follow it, and a name the person made
+is refused, never replaced (your test with `.x.part-9` shows that). So
+an app can fill only that folder, only with new things, which is what
+the press meant. limend's state is tight too: one pending step, an
+answer only for the pending id, an fd exactly when the step was a
+Part, `check_new_part` (empty, regular, O_RDWR), and Finish only with
+nothing pending.
+
+**AF-L1. `plain_name` lets bidi and line separators through.**
+`clean()` refuses `char::is_control` only. U+202E (RLO) and the other
+bidi controls, plus U+2028/2029, aren't `Cc`, so an archive entry named
+`invoice\u{202E}fdp.exe` becomes a file in Documents that Files shows
+as `invoiceexe.pdf`. Archive's own extractor handled this before (A1
+review). Now that Files makes the names, Files must refuse or escape
+them. Refuse every `Cf` (format) character and U+2028/2029 in
+`plain_name`, or have Archive escape them to `%XX` before sending, and
+have Files refuse them anyway. Test it with the RLO name.
+
+**AF-L2. A step Files never answers.** If Files stalls, for example on a
+slow stick, Archive's Remote maker waits forever with one step pending.
+Give the window thread a per-step timeout (say 30 s, then cancel and
+keep the parts for cleanup at Finish or drop), and show progress, so a
+stuck extraction can be cancelled.
+
+**256 messages a second.** About 100 small files a second is fine for
+v1, since a 10,000-file archive takes under 2 minutes, and the per-embed
+cap is the right bound. If it matters later, add a `Small { at, name,
+bytes ≤ 64 KiB }` step that makes, writes and places a small file in a
+single message, which roughly triples small-file speed without a new fd
+path.
