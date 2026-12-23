@@ -183,6 +183,8 @@ pub fn start<W: Words, R: Raw>(
             answer: commands.wrapping_add(PAGE),
         };
         iommu::start(&mut io, &unit).map_err(refused)?;
+        // Nothing it read of the firmware's tables is to be used.
+        iommu::forget_all(&mut io, &unit).map_err(refused)?;
         // A unit that does not answer this would hang every later
         // wait.
         looks = looks.max(iommu::wait(&mut io, &unit, 1, WAIT_LOOKS).map_err(refused)?);

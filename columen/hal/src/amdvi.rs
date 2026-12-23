@@ -31,7 +31,7 @@ pub mod register {
     /// Exclusion range base. Never programmed: bit 0, its enable, and
     /// bit 1, which lets every device use it whatever its entry
     /// says, are written as zero and read back
-    /// ([`EXCLUSION_USED`]).
+    /// ([`super::EXCLUSION_USED`]).
     pub const EXCLUSION_BASE: u64 = 0x0020;
     /// Exclusion range limit. Written as zero with the base.
     pub const EXCLUSION_LIMIT: u64 = 0x0028;
@@ -228,6 +228,17 @@ pub fn invalidate_domain(domain: u16) -> Command {
 pub fn invalidate_interrupts(device: u16) -> Command {
     [op(5) | u64::from(device), 0]
 }
+
+/// "Forget everything you hold: every device's entry, every
+/// interrupt table, every translation." Only for a unit that says
+/// it has the command ([`HAS_FORGET_ALL`]).
+#[must_use]
+pub const fn invalidate_all() -> Command {
+    [op(8), 0]
+}
+
+/// In the extended features: the unit takes [`invalidate_all`].
+pub const HAS_FORGET_ALL: u64 = 1 << 6;
 
 /// Where the command after the one at `tail` goes: both are byte
 /// offsets into the buffer.

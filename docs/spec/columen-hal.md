@@ -1325,6 +1325,19 @@ the review.
   and reads the base back before the unit is switched on: a unit whose
   range stays in use is refused (`Exclusion`). The boot test has the
   firmware leave a range in use for every device and finds it gone.
+- *A unit just switched on forgets what it held (C-H5-24).* After the
+  control register is written and before the first wait, the unit is
+  told to forget everything: every device's entry, every interrupt
+  table, every translation, with the one command for it where the unit
+  says it has that (extended features bit 6), else number by number
+  (65536 entries, 65536 interrupt tables, 65536 domains). The tables
+  changed from the firmware's to the kernel's, and a unit is told of
+  every change to its tables; until 2026-12-23 it was told of none of
+  this one. Found by the first run of the interrupt tests under KVM
+  (8edf4a7): an interrupt route made while the unit was off stayed in
+  use after it was on with every entry blocked, and a pin interrupt
+  arrived. On a real unit the same holds for whatever it read while
+  the firmware had it on.
 - Still open here (C-H5-9): the group's path is not read again at
   `Attach` (H5-14).
 - *A group is issued again only when the IOMMU has answered.* The kernel

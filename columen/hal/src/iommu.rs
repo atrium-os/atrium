@@ -183,6 +183,35 @@ pub fn start(io: &mut impl Io, unit: &Unit) -> Result<(), Refused> {
     }
 }
 
+/// Have a unit that was just switched on forget everything it may
+/// hold from before: entries of the device table, interrupt tables
+/// and translations it read while the firmware had it on, under any
+/// device's number and any domain's. A unit is told of each change
+/// to its tables, and this is the change from the firmware's tables
+/// to the kernel's. With one command where the unit has it, else
+/// number by number. The caller waits for the answer.
+///
+/// (Seen under KVM, 2026-12-23: an interrupt route made while the
+/// emulated unit was off stayed in use after it was switched on with
+/// every entry blocked, until the unit was told.)
+///
+/// # Errors
+/// As [`command`].
+pub fn forget_all(io: &mut impl Io, unit: &Unit) -> Result<(), Refused> {
+    let features = read(io, unit.registers, amdvi::register::FEATURES)?;
+    if features & amdvi::HAS_FORGET_ALL != 0 {
+        return command(io, unit, amdvi::invalidate_all());
+    }
+    for number in 0..=u16::MAX {
+        command(io, unit, amdvi::invalidate_entry(number))?;
+        command(io, unit, amdvi::invalidate_interrupts(number))?;
+    }
+    for number in 0..=u16::MAX {
+        command(io, unit, amdvi::invalidate_domain(number))?;
+    }
+    Ok(())
+}
+
 /// What is kept of one device function, or of one number a function
 /// is also known by, for the machine that runs: which unit it is
 /// behind, the number the unit knows it by, and its group. One word
@@ -620,6 +649,54 @@ mod tests {
             start(&mut io, &elsewhere),
             Err(Refused::Register(amdvi::register::DEVICE_TABLE))
         );
+    }
+
+    /// A unit that was just switched on is told to forget all it may
+    /// hold from before: with the one command if it has it, else
+    /// every device's entry and interrupt table and every domain.
+    #[test]
+    fn a_unit_just_switched_on_is_told_to_forget_all_it_held() {
+        let said = |io: &Fake, from: usize| -> Vec<(u64, u64)> {
+            let words: Vec<u64> = io.wrote[from..]
+                .iter()
+                .filter(|w| w.0 == 'm')
+                .map(|w| w.2)
+                .collect();
+            words.chunks(2).map(|c| (c[0], c[1])).collect()
+        };
+        let mut io = Fake::default();
+        io.registers
+            .insert(amdvi::register::FEATURES, amdvi::HAS_FORGET_ALL);
+        start(&mut io, &UNIT).unwrap();
+        let from = io.wrote.len();
+        assert_eq!(forget_all(&mut io, &UNIT), Ok(()));
+        assert_eq!(said(&io, from), [(8 << 60, 0)]);
+
+        // A unit without that command, whatever else it can do.
+        let mut io = Fake::default();
+        io.registers
+            .insert(amdvi::register::FEATURES, !amdvi::HAS_FORGET_ALL);
+        start(&mut io, &UNIT).unwrap();
+        let from = io.wrote.len();
+        assert_eq!(forget_all(&mut io, &UNIT), Ok(()));
+        let said = said(&io, from);
+        assert_eq!(said.len(), 3 << 16);
+        for number in 0..=0xffffu64 {
+            let at = 2 * number as usize;
+            assert_eq!(said[at], (2 << 60 | number, 0));
+            assert_eq!(said[at + 1], (5 << 60 | number, 0));
+            assert_eq!(
+                [said[(2 << 16) + number as usize]],
+                [amdvi::invalidate_domain(number as u16)].map(|c| (c[0], c[1]))
+            );
+        }
+        // One that takes no commands is found out here.
+        let mut io = Fake {
+            deaf: true,
+            ..Fake::default()
+        };
+        start(&mut io, &UNIT).unwrap();
+        assert_eq!(forget_all(&mut io, &UNIT), Err(Refused::CommandsFull));
     }
 
     /// The first wait is answered within its looks, or the unit is
