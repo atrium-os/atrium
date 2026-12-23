@@ -279,16 +279,42 @@ pub fn ensure_mountpoints(jc: &JailConfig) -> Result<(), String> {
         // Nothing is made; the mount itself reports the missing source.
         let Ok(src) = std::fs::metadata(&m.src) else { continue };
         if let Some(parent) = m.dst.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("mkdir mountpoint parent {}: {e}", parent.display()))?;
+            dirs_beneath(&jc.root_path, parent)?;
         }
         replace_wrong_kind(&m.dst, src.is_dir())?;
         if src.is_dir() {
-            std::fs::create_dir_all(&m.dst)
-                .map_err(|e| format!("mkdir mountpoint {}: {e}", m.dst.display()))?;
+            dirs_beneath(&jc.root_path, &m.dst)?;
         } else if std::fs::symlink_metadata(&m.dst).is_err() {
             std::fs::File::create(&m.dst)
                 .map_err(|e| format!("touch mountpoint {}: {e}", m.dst.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Make the folders of `path` one by one, as root, following nothing at or
+/// below `root`: the root is the app's overlay, which it wrote in an
+/// earlier run, and a link there (`/atrium` -> `/tmp/x`, say) would have
+/// root make folders on the host. A link or a non-folder on the way is
+/// refused. Above `root`, and a `path` not under it, are made as before.
+pub fn dirs_beneath(root: &Path, path: &Path) -> Result<(), String> {
+    let Ok(rel) = path.strip_prefix(root) else {
+        return std::fs::create_dir_all(path).map_err(|e| format!("mkdir {}: {e}", path.display()));
+    };
+    std::fs::create_dir_all(root).map_err(|e| format!("mkdir {}: {e}", root.display()))?;
+    let mut p = root.to_path_buf();
+    for c in rel.components() {
+        let std::path::Component::Normal(c) = c else {
+            return Err(format!("{}: not a plain path below {}", path.display(), root.display()));
+        };
+        p.push(c);
+        match std::fs::symlink_metadata(&p) {
+            Ok(md) if md.file_type().is_symlink() || !md.is_dir() =>
+                return Err(format!("mountpoint {} is in the way: not a folder", p.display())),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound =>
+                std::fs::create_dir(&p).map_err(|e| format!("mkdir mountpoint {}: {e}", p.display()))?,
+            Err(e) => return Err(format!("{}: {e}", p.display())),
         }
     }
     Ok(())
@@ -600,5 +626,30 @@ mod kani_proofs {
         let s = unsafe { std::str::from_utf8_unchecked(&buf) };
         assert_eq!(is_valid_revision_hex(s), ch.is_ascii_hexdigit());
         assert!(!is_valid_revision_hex("abcd"));
+    }
+}
+
+#[cfg(test)]
+mod beneath_tests {
+    use super::*;
+
+    #[test]
+    fn a_link_in_the_root_is_never_followed() {
+        let t = std::env::temp_dir().join(format!("pm-beneath-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let (root, host) = (t.join("root"), t.join("host"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&host).unwrap();
+        std::os::unix::fs::symlink(&host, root.join("atrium")).unwrap();
+        let e = dirs_beneath(&root, &root.join("atrium/sockets/x")).unwrap_err();
+        assert!(e.contains("in the way"), "{e}");
+        assert_eq!(std::fs::read_dir(&host).unwrap().count(), 0, "nothing made through the link");
+        // A plain tree is made.
+        dirs_beneath(&root, &root.join("a/b/c")).unwrap();
+        assert!(root.join("a/b/c").is_dir());
+        // A file on the way is refused.
+        std::fs::write(root.join("f"), b"").unwrap();
+        assert!(dirs_beneath(&root, &root.join("f/g")).is_err());
+        let _ = std::fs::remove_dir_all(&t);
     }
 }

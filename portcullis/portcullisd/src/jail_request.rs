@@ -93,6 +93,19 @@ fn devfs_prestart(jc: &JailConfig) -> String {
 
 fn mount(jc: &JailConfig, m: &portcullis_jail::MountSpec, app: bool) -> Result<MountSpec, String> {
     let at = || format!("{} -> {}", m.src.display(), m.dst.display());
+    if m.fstype == "tmpfs" {
+        // A small root-owned tmpfs (root:wheel 0755, jaild's default): the
+        // only one portcullisd asks for is the app jail's /atrium (launch.rs).
+        let size = match m.opts.as_slice() {
+            [o] => o.strip_prefix("size=").and_then(|n| n.parse::<u64>().ok()).filter(|n| (1..=16).contains(n)),
+            _ => None,
+        };
+        let Some(size) = size else { return refuse(format!("mount {}: a tmpfs takes exactly size=1..16 (MiB)", at())) };
+        let Some(dest) = m.dst.strip_prefix(&jc.root_path).ok().and_then(|r| r.to_str()).filter(|d| !d.is_empty()) else {
+            return refuse(format!("mount {}: destination outside the root {}", at(), jc.root_path.display()));
+        };
+        return Ok(MountSpec { source: "tmpfs".into(), dest: dest.into(), kind: MountKind::Tmpfs, size_mb: Some(size), owner: None, noexec: true });
+    }
     if m.fstype != "nullfs" {
         return refuse(format!("mount {}: fstype {} (only nullfs maps)", at(), m.fstype));
     }
@@ -428,6 +441,17 @@ mod tests {
         jc.add_mount(Path::new("/usr/local/lib"), &root.join("x"), "nullfs", &["ro", "noexec"]);
         let r = to_create_request(&jc, parts()).unwrap();
         assert!(r.mounts.last().unwrap().noexec);
+        // The /atrium tmpfs: root's (no owner), a small size, nothing else.
+        let mut jc = sheets();
+        jc.add_mount(Path::new("tmpfs"), &root.join("atrium"), "tmpfs", &["size=1"]);
+        let r = to_create_request(&jc, parts()).unwrap();
+        let m = r.mounts.last().unwrap();
+        assert_eq!((m.kind, m.size_mb, m.owner.is_none(), m.dest.as_str()), (MountKind::Tmpfs, Some(1), true, "atrium"));
+        for bad in [&["size=0"][..], &["size=64"], &["size=1", "rw"], &[]] {
+            let mut jc = sheets();
+            jc.add_mount(Path::new("tmpfs"), &root.join("atrium"), "tmpfs", bad);
+            assert!(to_create_request(&jc, parts()).is_err(), "{bad:?}");
+        }
 
         let mut jc = sheets();
         jc.route_fib = Some(3);

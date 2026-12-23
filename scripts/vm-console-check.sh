@@ -270,7 +270,12 @@ V "rm -rf /tmp/canary; mkdir -p /tmp/canary"
 # has moved (a jail has no env(1), and jexec passes no PATH).
 PL=$(V "jexec -u $AU $JID /atrium/console/sh -c 'PATH=/atrium/console:/atrium-moved/console; export PATH; mv /atrium /atrium-moved && echo moved || echo not-moved; mkdir -p /atrium/sockets && ln -s /tmp/canary /atrium/console && ln -s /tmp/canary /atrium/sockets/horreum && echo planted || echo not-planted'" 2>&1 | tr '\n' ' ')
 echo "  as $AU in the app's tree: $PL"
-case "$PL" in *"not found"*) bad "the plant's programs weren't found: $PL" ;; *) ok "the plant ran (moved or not, as said)" ;; esac
+case "$PL" in *"not found"*) bad "the plant's programs weren't found: $PL" ;; *) ok "the plant ran" ;; esac
+# /atrium is a root-owned tmpfs of its own: its root can't be renamed and
+# the app can't write in it, so nothing moves and nothing is planted.
+case "$PL" in *not-moved*not-planted*) ok "/atrium can't be moved, nor a link planted in it" ;; *) bad "the app moved or planted: $PL" ;; esac
+check "/atrium is a tmpfs in the app's jail" "1" "$(V "mount -p | awk '\$2 == \"/var/lib/atrium/jails/$STAY/atrium\" && \$3 == \"tmpfs\"' | wc -l" | tr -d ' ')"
+check "the app's jail may not mount" "allow.mount=false enforce_statfs=2" "$(V "jls -j $(echo $STAY | tr . _) allow.mount enforce_statfs" | awk '{print "allow.mount=" ($1=="true"?"true":"false") " enforce_statfs=" $2}')"
 # The mounts are made when the app's jail is made (jaild, from the launch),
 # so the plant matters at the next start: end the terminal, the console's
 # shells and the app, then ask for a console, which starts the app again
@@ -289,7 +294,7 @@ ANS=$(V "grep 'console-probe: $STAY ->' $B/launcher.log | tail -1" | sed 's/.*->
 check "the console was asked for again" "3" "$(V "grep -c 'console-probe: $STAY ->' $B/launcher.log" | tr -d ' ')"
 echo "  its answer: $ANS"
 echo "  jaild: $(V "grep -i 'outside the jail root\|resolves to' /var/log/atrium/jaild.log 2>/dev/null | tail -2")"
-case "$ANS" in *"lost focus"*) bad "the press never reached the start: $ANS" ;; *) ok "the press reached the app's start" ;; esac
+case "$ANS" in "ok "*) ok "the app started again and its console opened" ;; *) bad "the start after the plant: $ANS" ;; esac
 echo "  portcullisd: $(V "grep '$STAY' $LOG | grep -i 'mount\|in the way\|did not start' | tail -2")"
 check "nothing is mounted on the planted target" "0" "$(V "mount -p | awk '\$2 == \"/tmp/canary\"' | wc -l" | tr -d ' ')"
 check "and nothing appeared in it" "0" "$(V "ls -A /tmp/canary | wc -l" | tr -d ' ')"

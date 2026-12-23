@@ -1183,6 +1183,19 @@ the check asserts no mount of the app outlives it. Seen, not fixed: the
 app's devfs is busy at jaild's RemoveJail while its console jail is still
 there (portcullisd's retry clears it).
 
+**After the review of that run.** `/atrium` in an app's jail is now a
+root-owned 1 MiB tmpfs that jaild mounts first, with every socket, toolbox
+and channel mount inside it (portcullisd launch.rs, jail_request maps the
+one tmpfs): a mount's root can't be renamed and the app can't write in it,
+so the move and the plant are gone, not only refused at the next start.
+portcullisd refuses a launch when the overlay's `/atrium` is a link or a
+file, and `ensure_mountpoints` makes mount points without following any
+link below the jail root (`portcullis_mounts::dirs_beneath`; before, a
+link at `/atrium` had root make folders on the host). Teardown removes
+the console jail before the app's, and a retry is logged as a bug. The
+check asks the kernel that the app jail has `allow.mount` false and
+`enforce_statfs` 2.
+
 ### 14.1 Who may choose and see (built)
 
 Settings is not a session component, so dispensatord refused it the

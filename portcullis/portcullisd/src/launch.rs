@@ -1052,6 +1052,24 @@ fn launch_inner(
         extra.push(sock);
         eprintln!("portcullisd: {app_id} starts with the inspector at fd 3");
     }
+    /* ★ /atrium is a root-owned tmpfs of its own, mounted first, and every
+     * socket, toolbox and channel mount goes inside it: the root of a mount
+     * can't be renamed and the app can't write in it, so it can never move
+     * or plant the mount points it is given (CB-H1). What the overlay had
+     * at /atrium must be a plain folder (or nothing). */
+    match fs::symlink_metadata(jail_path.join("atrium")) {
+        Ok(md) if md.file_type().is_symlink() || !md.is_dir() => {
+            full_teardown(&jail_path, None);
+            return Err(LaunchError::Failed("mount", format!("{}/atrium is in the way: not a folder", jail_path.display())));
+        }
+        _ => {}
+    }
+    if jc.mounts.iter().any(|m| m.dst.starts_with(jail_path.join("atrium"))) {
+        jc.mounts.insert(0, portcullis_jail::MountSpec {
+            src: PathBuf::from("tmpfs"), dst: jail_path.join("atrium"),
+            fstype: "tmpfs".into(), opts: vec!["size=1".into()],
+        });
+    }
     if let Err(e) = ensure_mountpoints(&jc) {
         full_teardown(&jail_path, None);
         return Err(e);
@@ -1732,12 +1750,13 @@ fn wait_for_files(running: &portcullisd::jaild_jail::Running, jail: &str, uid: u
 /// genuinely busy, and forcing would take a filesystem away from something
 /// still using it. This path reports survivors instead.
 pub fn full_teardown(jail_path: &Path, jail_name: Option<&str>) -> bool {
+    // ★ A console jail on the same root (M0/P1) holds vnodes there (its
+    // shells), so the app jail's devfs is busy while it lives: it goes
+    // first, before the app's own jail.
+    remove_jails_at(jail_path);
     if let Some(n) = jail_name {
         let _ = portcullisd::jaild_jail::remove(n);
     }
-    // ★ A console jail on the same root (M0/P1) holds its mounts busy and
-    // would outlive them: it goes first.
-    remove_jails_at(jail_path);
     let mut left = portcullis_mounts::converge(&[jail_path], portcullis_mounts::Force::No);
     // A process that was in the jail can still hold the root for a moment
     // after the jail is gone (a console's shell being reaped): retry briefly
@@ -1748,7 +1767,8 @@ pub fn full_teardown(jail_path: &Path, jail_name: Option<&str>) -> bool {
         left = portcullis_mounts::converge(&[jail_path], portcullis_mounts::Force::No);
     }
     if start.elapsed() >= std::time::Duration::from_millis(100) {
-        eprintln!("portcullisd: {} unmounted after {} ms of retries{}", jail_path.display(), start.elapsed().as_millis(),
+        // Loud: with the console jail gone first nothing should hold them.
+        eprintln!("portcullisd: BUG? {} unmounted only after {} ms of retries{}", jail_path.display(), start.elapsed().as_millis(),
                   if left.is_empty() { "" } else { " (not all)" });
     }
     portcullis_mounts::warn_survivors("portcullisd", &left);
