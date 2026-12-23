@@ -176,6 +176,9 @@ pub(crate) mod header {
     /// whether the SchedControl has put time in it.
     pub(crate) const BOUND_THREAD: u64 = KIND_A;
     pub(crate) const HAS_TIME: Field = flag(52);
+    /// SchedContext: the core its time is on, which is the core its
+    /// thread runs on.
+    pub(crate) const SCHED_CORE: Field = Field::new(53, 6);
     pub(crate) const CHECK: u64 = 7;
 
     const _: () = assert!(ADDRESS.end() <= 52 && KIND.end() == 64 && SEALED.end() <= 57);
@@ -348,10 +351,17 @@ pub(crate) mod thread {
     /// Receiving or answering: the header of the Reply object that
     /// holds it.
     pub(crate) const REPLY: u64 = 68;
+    /// Whether it is in a core's queue of ready threads, and which
+    /// core's. While it is, the two queue words above link it there:
+    /// a thread that is ready waits in nothing.
+    pub(crate) const READY: u64 = 69;
+    pub(crate) const QUEUED: Field = flag(0);
+    pub(crate) const READY_CORE: Field = Field::new(8, 6);
     const _: () = assert!(SCHED == 3 * SLOT_WORDS && REVOKING < STARTED);
     const _: () = assert!(WAIT_ITEMS + 3 == WAIT_GIVES && WAIT_INTO + 3 == WAIT_ACCEPT);
     const _: () = assert!(WAIT_STATE.end() <= 64 && ACCEPT_KINDS.end() == 64);
-    const _: () = assert!((REPLY + 1) * 8 <= crate::kernel::THREAD_REGISTERS);
+    const _: () = assert!((READY + 1) * 8 <= crate::kernel::THREAD_REGISTERS);
+    const _: () = assert!(super::MAX_CORES < 1 << 6);
 }
 
 /// An endpoint's body: the kernel's own slot, as the first slot of a
@@ -405,10 +415,17 @@ pub(crate) mod core_block {
     pub(crate) const RUN_SPACE: u64 = 6;
     pub(crate) const RUN_ROOT: u64 = 8;
     pub(crate) const REGISTERS: u64 = 10;
+    /// Words 12 to 15, which stay as well: the first and the last
+    /// thread of the core's queue of ready threads, by header (0 for
+    /// none), and whether the core has set its idle word: it runs
+    /// nothing, found nothing to run and is to be told when there is.
+    pub(crate) const READY_HEAD: u64 = 12;
+    pub(crate) const READY_TAIL: u64 = 13;
+    pub(crate) const IDLE: u64 = 14;
     /// The entries follow, each of this many words. After the room
     /// for entries come the threads the record names: for each, its
     /// header and its birth stamp.
-    pub(crate) const FIRST_ENTRY: u64 = 12;
+    pub(crate) const FIRST_ENTRY: u64 = 16;
     pub(crate) const NAME_WORDS: u64 = 2;
     pub(crate) const ENTRY_WORDS: u64 = 6;
     /// An entry's word 0: the header of the object it holds (a frame,
@@ -441,7 +458,7 @@ pub(crate) mod core_block {
     pub(crate) const DEVICE_PLACE: u64 = 5;
     const _: () = assert!(ADDRESS.end() <= 52 && HOLDS.end() <= 64 && SIZE_BITS.end() <= 64);
     const _: () = assert!(DEVICE_PLACE < ENTRY_WORDS && SERIAL < STARTED && STARTED < RUN_THREAD);
-    const _: () = assert!(REGISTERS + 2 == FIRST_ENTRY && THREADS.end() <= 64);
+    const _: () = assert!(REGISTERS + 2 == READY_HEAD && IDLE < FIRST_ENTRY && THREADS.end() <= 64);
     // Two names for each other core fit the count.
     const _: () = assert!(super::MAX_CORES <= 64);
     const _: () = assert!(IOMMU.end() == 64 && super::MAX_CORES == 63);

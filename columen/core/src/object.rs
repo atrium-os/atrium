@@ -825,6 +825,63 @@ impl Header {
         )
     }
 
+    /// SchedContext: the core its time is on.
+    ///
+    /// # Errors
+    /// `Corrupt` if the object is not a SchedContext; `NotAnObject`,
+    /// `NoMemory`.
+    pub fn sched_core<M: Mem>(self, m: &M) -> Result<u32, Fault> {
+        self.expect(m, ObjectType::SchedContext)?;
+        small(
+            self,
+            get_field(m, self, header::BOUND_THREAD, header::SCHED_CORE)?,
+        )
+    }
+
+    pub(crate) fn set_sched_core<M: Mem>(self, m: &mut M, core: u32) -> Result<(), Fault> {
+        self.expect(m, ObjectType::SchedContext)?;
+        put_field(
+            m,
+            self,
+            header::BOUND_THREAD,
+            header::SCHED_CORE,
+            u64::from(core),
+        )
+    }
+
+    /// Thread: the core in whose queue of ready threads it is.
+    ///
+    /// # Errors
+    /// `Corrupt` if the object is not a thread or the word is not
+    /// what the kernel writes; `NotAnObject`, `NoMemory`.
+    pub fn ready_on<M: Mem>(self, m: &M) -> Result<Option<u32>, Fault> {
+        let w = m.load(self.thread_word(m, thread::READY)?)?;
+        if w == 0 {
+            return Ok(None);
+        }
+        let core = thread::READY_CORE.get(w);
+        if thread::READY_CORE
+            .set(0, core)
+            .and_then(|x| thread::QUEUED.set(x, 1))
+            != Some(w)
+        {
+            return Err(Fault::Corrupt(self.at()));
+        }
+        small(self, core).map(Some)
+    }
+
+    pub(crate) fn set_ready_on<M: Mem>(self, m: &mut M, core: Option<u32>) -> Result<(), Fault> {
+        let w = match core {
+            None => 0,
+            Some(core) => thread::READY_CORE
+                .set(0, u64::from(core))
+                .and_then(|x| thread::QUEUED.set(x, 1))
+                .ok_or(Fault::Corrupt(self.at()))?,
+        };
+        let at = self.thread_word(m, thread::READY)?;
+        m.store(at, w)
+    }
+
     /// Thread: whether it has been resumed and not suspended since.
     /// `false` for any other kind.
     ///

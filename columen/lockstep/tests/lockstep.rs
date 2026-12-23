@@ -77,7 +77,7 @@ const MEMORY2_BITS: u8 = 14;
 const MEMORY2_BASE: u64 = ROOT_BODY + (1 << MEMORY2_BITS);
 const CORE_BASE: u64 = MEMORY2_HEADER + HEADER_BYTES;
 const CORES: usize = 3;
-const CORE_WORDS: u64 = 3 * (12 + 6 * (columen_model::RECORD_ROOM as u64) + 2 * 2 * 2);
+const CORE_WORDS: u64 = 3 * (16 + 6 * (columen_model::RECORD_ROOM as u64) + 2 * 2 * 2);
 /// The kernel's half of a top table as the hardware layer would have
 /// made it at boot: 256 words after the cores' blocks, in no untyped
 /// object, each unlike any other word in the world.
@@ -770,8 +770,12 @@ impl World {
             traps: HashMap::new(),
         };
         if cores {
+            // Handed what each core runs, until `keep_queues`.
+            w.kernel.free_dispatch();
             w.cored = Some(Box::new(Cored {
                 serve_first: false,
+                ready: false,
+                on: None,
                 joined: J::new(w.model.clone(), JoinRules::SPEC),
                 hw: Hw {
                     under: Some(Under::new()),
@@ -2916,6 +2920,12 @@ struct Hw {
     saved: u64,
     dropped: u64,
     interrupts: u64,
+    /// The cores told to look at their queues and not yet woken by
+    /// it, and how often any was told.
+    told: [bool; CORES],
+    wakes: u64,
+    /// Answers handed to a thread's registers as it was put on a core.
+    answers: u64,
     forgets: u64,
     forgets_that_dropped: u64,
     space_forgets: u64,
@@ -3005,6 +3015,9 @@ struct Under {
     last_space: [Option<u64>; CORES],
     loads: u64,
     barriers_asked: u64,
+    /// With queues: the count of each core's barriers when it last
+    /// went into another address space.
+    barriers_then: [u64; CORES],
     fresh: u64,
     restored: u64,
     by_page: u64,
@@ -3041,6 +3054,7 @@ impl Under {
             last_space: [None; CORES],
             loads: 0,
             barriers_asked: 0,
+            barriers_then: [0; CORES],
             fresh: 0,
             restored: 0,
             by_page: 0,
@@ -3351,6 +3365,26 @@ impl Hardware for Hw {
         }
     }
 
+    fn wake(&mut self, cores: u64) {
+        assert!(cores != 0 && cores >> CORES == 0);
+        self.wakes += 1;
+        for core in (0..CORES).filter(|c| cores >> c & 1 == 1) {
+            self.told[core] = true;
+        }
+    }
+
+    fn deliver<M: Mem>(
+        &mut self,
+        _: &M,
+        core: u32,
+        thread: Header,
+        _: Result<u64, columen_abi::Error>,
+    ) {
+        // To the thread the core was just given.
+        assert_eq!(self.registers[core as usize], Some(thread.at().raw()));
+        self.answers += 1;
+    }
+
     fn registers_ok(_: &[u64]) -> bool {
         true
     }
@@ -3405,6 +3439,11 @@ struct CoreSeen {
     kept_by_record: u64,
     /// Records posted for which this core's hardware was told nothing.
     nothing_told: u64,
+    /// With queues: looks at a queue in a step of their own, halts,
+    /// and halts ended by the interrupt for the queue.
+    looked_again: u64,
+    halted: u64,
+    woken: u64,
 }
 
 struct Cored {
@@ -3414,6 +3453,11 @@ struct Cored {
     /// first and answer later, which the model allows and the real
     /// kernel will not do.
     serve_first: bool,
+    /// Whether the cores take what they run from queues of ready
+    /// threads.
+    ready: bool,
+    /// The core the next `Configure` puts the time on, if it says.
+    on: Option<u8>,
     joined: J,
     hw: Hw,
     seen: CoreSeen,
@@ -3578,15 +3622,29 @@ impl World {
             }
             Op::Configure(control, sched, time) => {
                 let (c, sc) = (self.name(control), self.name(sched));
-                (
-                    KernelCall::Configure {
-                        control,
-                        sched,
-                        time,
-                    },
-                    Box::new(move |k: &mut K| done(k.configure_sched(c, sc, time))),
-                    Note::Nothing,
-                )
+                match self.cored().on {
+                    Some(core) => (
+                        KernelCall::ConfigureOn {
+                            control,
+                            sched,
+                            time,
+                            core,
+                        },
+                        Box::new(move |k: &mut K| {
+                            done(k.configure_sched_on(c, sc, time, u32::from(core)))
+                        }),
+                        Note::Nothing,
+                    ),
+                    None => (
+                        KernelCall::Configure {
+                            control,
+                            sched,
+                            time,
+                        },
+                        Box::new(move |k: &mut K| done(k.configure_sched(c, sc, time))),
+                        Note::Nothing,
+                    ),
+                }
             }
             Op::Resume(thread) => {
                 let t = self.name(thread);
@@ -3860,7 +3918,9 @@ impl World {
     /// One call by one core, in both. `None` if the core is waiting in
     /// the kernel (it makes no call) or the world does not do the call.
     fn call_on(&mut self, core: usize, op: &Op) -> Option<JoinOutcome> {
-        if self.cored().joined.is_waiting(core) {
+        // A core that waits makes no call, and neither does one that
+        // has set its idle word.
+        if self.cored().joined.is_waiting(core) || self.cored().joined.is_idle(core) {
             return None;
         }
         if let Op::PathMoved(group, moved) = op {
@@ -3868,6 +3928,10 @@ impl World {
             return Some(JoinOutcome::Done);
         }
         self.serve_before(core);
+        // Having answered, it may have found nothing to run.
+        if self.cored().joined.is_idle(core) {
+            return None;
+        }
         let (call, kernel_side, note) = self.prepare(op)?;
         let kernel_before = self.kernel.clone();
         let registers_before = self.cored().joined.registers(core);
@@ -3933,7 +3997,7 @@ impl World {
         }
         // A refused call changed nothing, but for what a core does at
         // every exit: registers of a thread that is gone are dropped.
-        if m_answer.is_err() && cored.joined.registers(core) == registers_before {
+        if m_answer.is_err() && cored.joined.registers(core) == registers_before && !cored.ready {
             assert!(
                 self.kernel == kernel_before,
                 "the kernel's memory changed on a refused {op:?}"
@@ -4002,6 +4066,29 @@ impl World {
         self.model = self.cored().joined.caps().clone();
         self.compare_cores(what);
         self.compare(what);
+        // With queues a core is given a thread at the end of whatever
+        // it did. One that goes on in another address space than the
+        // last it ran in has thrown away what its predictors learned
+        // there (hardware layer design §3).
+        if self.cored().ready {
+            for core in 0..CORES {
+                let space = self.kernel.running(core as u32).unwrap().space;
+                let cored = self.cored.as_deref_mut().unwrap();
+                let Some(under) = cored.hw.under.as_mut() else {
+                    continue;
+                };
+                if space.is_none() || under.last_space[core] == space {
+                    continue;
+                }
+                under.barriers_asked += 1;
+                assert!(
+                    under.barriers[core] > under.barriers_then[core],
+                    "core {core} went into another address space with its predictors as they were"
+                );
+                under.barriers_then[core] = under.barriers[core];
+                under.last_space[core] = space;
+            }
+        }
     }
 
     /// The entry the hardware reads for a translation of the model's.
@@ -4144,6 +4231,32 @@ impl World {
                 }
             }
             assert_eq!(hw.registers[core], run.registers, "loaded: {ctx}");
+            // The core's queue of ready threads, in its order, its
+            // idle word and the interrupt on its way to it.
+            let mut queue = Vec::new();
+            let mut next = self.kernel.ready_head(core as u32).unwrap();
+            while let Some(t) = next {
+                assert!(queue.len() < OBJS, "a queue with no end: {ctx}");
+                queue.push(t.at().raw());
+                next = self.kernel.ready_after(t).unwrap();
+            }
+            let mut wanted: Vec<(u64, u64)> = (0..OBJS as u16)
+                .filter_map(|id| match j.caps().turn_of(ObjId(id)) {
+                    Some((at, turn)) if usize::from(at) == core => {
+                        Some((turn, self.headers[&id].at().raw()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            wanted.sort_unstable();
+            let wanted: Vec<u64> = wanted.into_iter().map(|(_, t)| t).collect();
+            assert_eq!(queue, wanted, "the queue of ready threads: {ctx}");
+            assert_eq!(
+                self.kernel.is_idle(core as u32).unwrap(),
+                j.is_idle(core),
+                "idle: {ctx}"
+            );
+            assert_eq!(hw.told[core], j.is_told(core), "told: {ctx}");
             let kernel_threads: HashSet<u64> = (0..r.threads)
                 .map(|i| self.kernel.record_thread(core as u32, i).unwrap())
                 .collect();
@@ -4326,6 +4439,7 @@ impl World {
         } else {
             cored.seen.faulted += 1;
         }
+        self.look_again(core);
         self.after_touch(&format!("core {core} touched {slot:?}"));
         Some(m)
     }
@@ -4442,6 +4556,9 @@ impl World {
             }
             cored.seen.loaded_by_pointer += 1;
         }
+        if let Some(core) = core {
+            self.look_again(core);
+        }
         self.after_touch(&format!("{core:?} read {slot:?} by its pointer"));
         Some(m)
     }
@@ -4457,14 +4574,25 @@ impl World {
     /// A core answers the records that wait for it. Whether any did.
     fn serve(&mut self, core: usize) -> bool {
         let cored = self.cored.as_deref_mut().unwrap();
+        let idle = cored.joined.is_idle(core);
         let m = match cored.joined.step(JoinStep::Serve { core }) {
             Ok(JoinOutcome::Stepped) => true,
+            // No interrupt reaches a core between its idle word and
+            // its halt, and none comes to one that halts with nothing
+            // on its way: the kernel is not entered.
+            Err(JoinError::NotEnabled) if idle => return false,
             Err(JoinError::NotEnabled) => false,
             other => panic!("{other:?} from a serve"),
         };
+        // The interrupt that told it to look at its queue has come.
+        if idle {
+            cored.seen.woken += u64::from(cored.hw.told[core]);
+            cored.hw.told[core] = false;
+        }
         let ran = self.kernel.running(core as u32).unwrap().thread;
         let k = self.kernel.serve(core as u32, &mut cored.hw).unwrap();
-        let stopped = ran.is_some() && self.kernel.running(core as u32).unwrap().thread.is_none();
+        // With queues the core has taken the next thread already.
+        let stopped = ran.is_some() && self.kernel.running(core as u32).unwrap().thread != ran;
         cored.seen.stopped_by_record += u64::from(stopped);
         cored.say(format!("core {core} serves: {m}"));
         assert_eq!(m, k, "core {core} serves");
@@ -4570,6 +4698,69 @@ impl World {
         }
         self.after_step(&format!("core {core} looked again"));
         Some(m)
+    }
+
+    /// With queues: whenever a core has done something, the model
+    /// has it look at its queue if it runs nothing and has not set its
+    /// idle word. Where the kernel was not entered for what the core
+    /// did (it touched memory), it is entered for the look.
+    fn look_again(&mut self, core: usize) {
+        let cored = self.cored.as_deref_mut().unwrap();
+        if cored.ready {
+            self.kernel.look_again(core as u32, &mut cored.hw).unwrap();
+        }
+    }
+
+    /// From here on the world is the kernel as an image has it: no
+    /// core is handed a thread, each takes what it runs from its
+    /// queue of ready threads. For a world that was built by calls
+    /// no thread made: the threads that can run by now join their
+    /// queues, and the first core looks at its own.
+    fn keep_queues(&mut self) {
+        let cored = self.cored.as_deref_mut().unwrap();
+        assert!((0..CORES).all(|c| cored.joined.running(c).is_none()));
+        cored.ready = true;
+        cored.joined = cored.joined.clone().with_queues();
+        let mut threads: Vec<(u16, Header)> = (0..OBJS as u16)
+            .filter(|id| self.model.obj_view(ObjId(*id)).unwrap().kind == Some(Kind::Thread))
+            .map(|id| (id, self.headers[&id]))
+            .collect();
+        threads.sort_unstable_by_key(|(id, _)| *id);
+        let threads: Vec<Header> = threads.into_iter().map(|(_, h)| h).collect();
+        self.kernel.keep_queues(&threads).unwrap();
+        assert!(self.take(0));
+    }
+
+    /// With queues: a core that runs nothing and has not set its idle
+    /// word looks at its queue. Whether it could.
+    fn take(&mut self, core: usize) -> bool {
+        let cored = self.cored.as_deref_mut().unwrap();
+        let m = match cored.joined.step(JoinStep::Take { core }) {
+            Ok(JoinOutcome::Stepped) => true,
+            Err(JoinError::NotEnabled) => false,
+            other => panic!("{other:?} from a look at the queue"),
+        };
+        let k = self.kernel.look_again(core as u32, &mut cored.hw).unwrap();
+        cored.say(format!("core {core} looks at its queue: {m}"));
+        assert_eq!(m, k, "core {core} looks at its queue");
+        cored.seen.looked_again += u64::from(m);
+        self.after_step(&format!("core {core} looked at its queue"));
+        m
+    }
+
+    /// With queues: a core that has set its idle word halts. Nothing
+    /// of the kernel's runs: the word is set already.
+    fn halt(&mut self, core: usize) -> bool {
+        let cored = self.cored.as_deref_mut().unwrap();
+        let m = match cored.joined.step(JoinStep::Halt { core }) {
+            Ok(JoinOutcome::Stepped) => true,
+            Err(JoinError::NotEnabled) => false,
+            other => panic!("{other:?} from a halt"),
+        };
+        cored.say(format!("core {core} halts: {m}"));
+        cored.seen.halted += u64::from(m);
+        self.after_step(&format!("core {core} halted"));
+        m
     }
 
     /// The scheduler of a core picks the thread named by the
@@ -4724,11 +4915,20 @@ impl World {
         m
     }
 
+    /// A core answers, having halted first if it had set its idle
+    /// word: no interrupt reaches it in between.
+    fn serve_halted(&mut self, core: usize) {
+        if self.cored().ready {
+            self.halt(core);
+        }
+        self.serve(core);
+    }
+
     /// Every party answers every record, and every core that waited
     /// returns from its call.
     fn settle(&mut self) {
         for core in 0..CORES {
-            self.serve(core);
+            self.serve_halted(core);
         }
         self.iommu_serve();
         for core in 0..CORES {
@@ -4782,7 +4982,7 @@ impl World {
     /// Everyone answers the record of `core`, which then returns.
     fn settle_one(&mut self, core: usize) -> Answer {
         for other in 0..CORES {
-            self.serve(other);
+            self.serve_halted(other);
         }
         self.iommu_serve();
         let outcome = self.retire(core).unwrap();
@@ -8743,8 +8943,24 @@ fn core_step(w: &mut World, rng: &mut Rng) {
         Some(s) if rng.chance(90) => s,
         _ => any_slot(w, rng),
     };
+    let ready = w.cored().ready;
+    if ready {
+        // Most often the time stays on the core it is on.
+        w.cored_mut().on = rng.chance(70).then(|| rng.below(CORES) as u8);
+    }
     if w.sched && rng.chance(22) {
         match rng.below(12) {
+            0..=5 if ready => match rng.below(4) {
+                0 => {
+                    w.take(core);
+                }
+                1..=2 => {
+                    w.halt(core);
+                }
+                _ => {
+                    w.serve(core);
+                }
+            },
             0..=5 => {
                 let thread = slot_of(w, rng, Kind::Thread);
                 w.dispatch(core, thread);
@@ -9970,7 +10186,23 @@ fn nothing_but_the_trap_page_is_ever_mapped_at_its_address() {
 /// it has loaded and the threads each record names are the model's.
 #[test]
 fn three_cores_run_threads_alike_in_both() {
-    threads_on_cores(false);
+    threads_on_cores(false, false);
+}
+
+/// The same with the kernel as an image has it: no core is handed a
+/// thread. Each takes the head of its queue of ready threads when it
+/// comes to run nothing, sets its idle word and halts when there is
+/// none, and is told when there is. After every step each core's
+/// queue, in its order, its idle word and the interrupt on its way
+/// are the model's too (kernel code design §4d, note S-1).
+#[test]
+fn three_cores_take_threads_from_their_queues_alike_in_both() {
+    threads_on_cores(false, true);
+}
+
+#[test]
+fn three_cores_that_answer_first_take_threads_from_their_queues_alike_in_both() {
+    threads_on_cores(true, true);
 }
 
 /// The same with cores that answer every record that waits for them
@@ -9980,14 +10212,168 @@ fn three_cores_run_threads_alike_in_both() {
 /// core's call has stopped: it stopped running it when it answered.
 #[test]
 fn three_cores_that_answer_first_run_threads_alike_in_both() {
-    threads_on_cores(true);
+    threads_on_cores(true, false);
 }
 
-fn threads_on_cores(serve_first: bool) {
+/// A thread at the head of a queue whose registers another core
+/// still has loaded is not run there: the core sets its idle word,
+/// and is told when the registers have left the other (review finding
+/// C-S1-2). Got to by way of a core that stopped as many threads
+/// with nowhere to run as one look at a queue may (C-S1-3): it stays
+/// as it is, with the registers of the thread that ran there.
+#[test]
+fn a_thread_whose_registers_are_on_another_core_waits_in_its_queue_for_them() {
+    let (mut w, a, b, c, d) = run_world();
+    let t = slot(a, 0);
+    let t_header = w.headers[&object(&w, t).0].at().raw();
+    for other in [slot(a, 1), slot(c, 3)] {
+        assert_eq!(w.apply(&Op::Suspend(other)), Ok(true));
+    }
+    // Three threads with time and no address space.
+    let lost = [slot(d, 4), slot(d, 5), slot(d, 6)];
+    let times = [slot(c, 5), slot(c, 6), slot(b, 6)];
+    for (kind, dsts) in [(Kind::Thread, lost), (Kind::SchedContext, times)] {
+        let make = Op::Retype {
+            untyped: S::BOOT_UNTYPED_SLOT,
+            kind,
+            bits: 0,
+            dsts: dsts.to_vec(),
+        };
+        assert_eq!(w.apply(&make), Ok(true));
+    }
+    for (thread, sched) in lost.into_iter().zip(times) {
+        for op in [
+            Op::BindSched(thread, sched),
+            Op::Configure(S::sched_control_slot(), sched, true),
+            Op::Resume(thread),
+        ] {
+            assert_eq!(w.apply(&op), Ok(true), "{op:?}");
+        }
+    }
+    w.keep_queues();
+    let runs = |w: &World, core: u32| w.kernel.running(core).unwrap();
+    assert_eq!(runs(&w, 0).thread, Some(t_header));
+    // Time is put on a core there is, and on no other.
+    let (control, time) = (w.name(S::sched_control_slot()), w.name(slot(a, 2)));
+    let before = w.kernel.clone();
+    assert_eq!(
+        w.kernel
+            .configure_sched_on(control, time, true, CORES as u32),
+        Err(Stop::Refused(columen_abi::Error::BadArgument))
+    );
+    assert!(w.kernel == before);
+    // Its time moves to the third core while it runs on the first:
+    // it runs on, and the third core has nothing yet.
+    w.cored_mut().on = Some(2);
+    let moved = Op::Configure(S::sched_control_slot(), slot(a, 2), true);
+    assert_eq!(by(&mut w, 0, moved), JoinOutcome::Done);
+    w.cored_mut().on = None;
+    assert_eq!(runs(&w, 0).thread, Some(t_header));
+    assert!(w.take(2) && w.kernel.is_idle(2).unwrap());
+    assert!(w.halt(2));
+    // It yields: it joins the third core's queue, which is told. The
+    // first core stops two of the three that have nowhere to run and
+    // looks no further for now, with the registers still loaded.
+    assert!(w.yield_core(0));
+    assert_eq!(w.cored().hw.wakes, 1);
+    let first = runs(&w, 0);
+    assert!(first.thread.is_none() && first.registers == Some(t_header));
+    assert!(!w.kernel.is_idle(0).unwrap());
+    for (thread, stopped) in lost.into_iter().zip([true, true, false]) {
+        assert_eq!(!w.model.can_run(object(&w, thread)), stopped);
+    }
+    // The third core wakes, finds the registers elsewhere, and sets
+    // its idle word again: nothing is on its way to it but the first
+    // core's letting go.
+    assert!(w.serve(2));
+    assert!(runs(&w, 2).thread.is_none() && w.kernel.is_idle(2).unwrap());
+    assert!(w.halt(2));
+    // The first core looks again: the last of the three is stopped,
+    // the core has nothing to run, lets the registers go and says so.
+    assert!(w.take(0));
+    assert!(w.kernel.is_idle(0).unwrap() && runs(&w, 0).registers.is_none());
+    assert_eq!(w.cored().hw.wakes, 2);
+    assert!(w.serve(2));
+    assert_eq!(runs(&w, 2).thread, Some(t_header));
+    assert_eq!(w.cored().seen.looked_again, 3);
+}
+
+/// A thread that waits leaves its core, which takes the next of its
+/// queue. A thread a message or a signal wakes joins its core's
+/// queue, and the core is told if it had nothing to run. The answer
+/// is in the thread's registers when it is put on a core, and is
+/// kept no longer.
+#[test]
+fn threads_go_between_their_queue_and_what_they_wait_in() {
+    let (mut w, a, _, c, _) = run_world();
+    let ids = [slot(a, 0), slot(a, 1), slot(c, 3)].map(|t| object(&w, t));
+    let headers = ids.map(|t| w.headers[&t.0].at().raw());
+    // In the third CNode, which the threads reach through their root.
+    let bell = slot(c, 5);
+    let make = Op::Retype {
+        untyped: S::BOOT_UNTYPED_SLOT,
+        kind: Kind::Notification,
+        bits: 0,
+        dsts: vec![bell],
+    };
+    assert_eq!(w.apply(&make), Ok(true));
+    w.keep_queues();
+    let at = |index| A { via: None, index };
+    let runs = |w: &World, core: u32| w.kernel.running(core).unwrap().thread;
+    let queue = |w: &World| {
+        let mut all = Vec::new();
+        let mut next = w.kernel.ready_head(0).unwrap();
+        while let Some(t) = next {
+            all.push(t.at().raw());
+            next = w.kernel.ready_after(t).unwrap();
+        }
+        all
+    };
+    assert_eq!(runs(&w, 0), Some(headers[0]));
+    assert_eq!(queue(&w), [headers[1], headers[2]]);
+    // The first waits at the endpoint, then the second: each leaves
+    // the core, which takes the next.
+    for (thread, reply) in [(0, 1), (1, 2)] {
+        let recv = Op::Recv(ids[thread], at(0), at(reply), vec![at(6)], Accept::ANY, 10);
+        assert_eq!(by(&mut w, 0, recv), JoinOutcome::Done);
+        assert_eq!(runs(&w, 0), Some(headers[thread + 1]));
+    }
+    assert!(queue(&w).is_empty());
+    // The third calls: the receiver that waited longest has the
+    // message and is ready; the caller waits for the answer and
+    // leaves the core, which takes the receiver.
+    let call = Op::Call(ids[2], at(0), Vec::new(), vec![at(6)], Accept::ANY, 10);
+    assert_eq!(by(&mut w, 0, call), JoinOutcome::Done);
+    assert_eq!(runs(&w, 0), Some(headers[0]));
+    assert_eq!(w.cored().hw.answers, 1);
+    assert_eq!(w.model.answer(ids[0]), None);
+    // It waits at the notification: the core has nothing to run.
+    let there = A {
+        via: Some(3),
+        index: 5,
+    };
+    assert_eq!(
+        by(&mut w, 0, Op::Wait(ids[0], there, true)),
+        JoinOutcome::Done
+    );
+    assert!(runs(&w, 0).is_none() && w.kernel.is_idle(0).unwrap());
+    assert!(w.halt(0));
+    // A signal from another core: the thread is ready, and its core
+    // is told.
+    assert_eq!(by(&mut w, 1, Op::Signal(bell)), JoinOutcome::Done);
+    assert_eq!(queue(&w), [headers[0]]);
+    assert_eq!(w.cored().hw.wakes, 1);
+    assert!(w.serve(0));
+    assert_eq!(runs(&w, 0), Some(headers[0]));
+    assert_eq!(w.cored().hw.answers, 2);
+}
+
+fn threads_on_cores(serve_first: bool, ready: bool) {
     const PER_WORLD: u64 = 400;
     let worlds = steps() / 8 / PER_WORLD;
     let mut total = CoreSeen::default();
     let (mut saved, mut dropped) = (0, 0);
+    let (mut wakes, mut answers) = (0, 0);
     // What the hardware layer's machines were seen to do.
     let mut under = [0u64; 6];
     let only: Option<u64> = std::env::var("COLUMEN_WORLD")
@@ -10003,6 +10389,9 @@ fn threads_on_cores(serve_first: bool) {
         // in the page.
         let mut w = trap_world((seed % 3 != 0).then_some(seed % 3 == 2)).0;
         w.cored.as_deref_mut().unwrap().serve_first = serve_first;
+        if ready {
+            w.keep_queues();
+        }
         for _ in 0..PER_WORLD {
             if w.cnodes().is_empty() {
                 break;
@@ -10026,6 +10415,11 @@ fn threads_on_cores(serve_first: bool) {
         total.calls += s.calls;
         total.waited += s.waited;
         total.loaded += s.loaded;
+        total.looked_again += s.looked_again;
+        total.halted += s.halted;
+        total.woken += s.woken;
+        wakes += cored.hw.wakes;
+        answers += cored.hw.answers;
         saved += cored.hw.saved;
         dropped += cored.hw.dropped;
         let u = cored.hw.under.as_ref().unwrap();
@@ -10041,7 +10435,7 @@ fn threads_on_cores(serve_first: bool) {
             *sum += one;
         }
     }
-    eprintln!("{total:?} saved {saved} dropped {dropped}");
+    eprintln!("{total:?} saved {saved} dropped {dropped} wakes {wakes} answers {answers}");
     eprintln!("machines: loads, barriers asked, fresh, restored, by page, by root {under:?}");
     if only.is_none() {
         // The checks of the machines had something to check: tables
@@ -10050,10 +10444,20 @@ fn threads_on_cores(serve_first: bool) {
         // large enough to be forgotten by loading the root again;
         // that is the hardware layer's own test.)
         assert!(under[..5].iter().all(|n| *n > 0), "{under:?}");
-        assert!(total.dispatched > worlds && total.yielded > 0 && total.registers_saved > 0);
+        if ready {
+            assert_eq!(total.dispatched, 0);
+            assert!(total.looked_again > 0 && total.halted > 0 && total.woken > 0);
+            assert!(wakes > 0 && answers > 0);
+        } else {
+            assert!(total.dispatched > worlds && wakes == 0 && answers == 0);
+        }
+        // An idle core holds no registers, so with queues there are
+        // seldom any to save in a step of their own.
+        assert!(total.yielded > 0 && (ready || total.registers_saved > 0));
         assert!(total.stopped_by_record > 0);
-        assert_eq!(total.stopped_at_entry == 0, serve_first);
-        assert!(total.threads_named > 0 && total.threads_held_dead > 0);
+        assert!(total.stopped_at_entry == 0 || !serve_first);
+        assert!(serve_first || ready || total.stopped_at_entry > 0);
+        assert!(total.threads_named > 0 && (ready || total.threads_held_dead > 0));
         assert!(saved > 0 && dropped > 0 && total.loaded > 0);
         assert!(total.trap_calls > 0 && total.trap_dispatches > 0);
         assert!(total.trap_faults > 0 && total.trap_no_page > 0);

@@ -172,6 +172,23 @@ pub trait Hardware {
     /// save them into the thread given, or with none drop them (their
     /// thread is gone).
     fn unload_registers<M: Mem>(&mut self, mem: &M, core: u32, into: Option<Header>);
+    /// Interrupt each core whose bit is set, so that it looks at its
+    /// queue of ready threads: it has set its idle word and its queue
+    /// has gained a thread, or the registers of the thread at its
+    /// queue's head have left another core.
+    fn wake(&mut self, cores: u64);
+    /// The thread is put on the core with the answer to the call it
+    /// waited in: a badge or a word of bits, or the error the wait
+    /// ended with. It goes to the thread's registers, as the answer
+    /// of a call that did not wait does, and the kernel keeps it no
+    /// longer.
+    fn deliver<M: Mem>(
+        &mut self,
+        mem: &M,
+        core: u32,
+        thread: Header,
+        answer: Result<u64, columen_abi::Error>,
+    );
     /// Whether a thread may be given these registers: whether the
     /// machine can leave for a thread that has them without a fault
     /// of the kernel's. The kernel proper keeps the words and does
@@ -195,6 +212,8 @@ impl Hardware for Never {
     fn load_root<M: Mem>(&mut self, _: &M, _: u32, _: Option<Header>) {}
     fn load_registers<M: Mem>(&mut self, _: &M, _: u32, _: Header) {}
     fn unload_registers<M: Mem>(&mut self, _: &M, _: u32, _: Option<Header>) {}
+    fn wake(&mut self, _: u64) {}
+    fn deliver<M: Mem>(&mut self, _: &M, _: u32, _: Header, _: Result<u64, columen_abi::Error>) {}
     fn registers_ok(_: &[u64]) -> bool {
         false
     }
@@ -221,10 +240,10 @@ pub enum Ran {
 /// table that space had when the core loaded it; each by header and
 /// birth stamp.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct Run {
-    thread: (u64, u64),
-    space: (u64, u64),
-    root: (u64, u64),
+pub(crate) struct Run {
+    pub(crate) thread: (u64, u64),
+    pub(crate) space: (u64, u64),
+    pub(crate) root: (u64, u64),
 }
 
 /// A core's record, for whoever checks the kernel from outside.
@@ -323,7 +342,7 @@ fn device_word(cap: &CapWord) -> Option<u64> {
 impl<M: Mem> Kernel<M> {
     // ---- a block's words ----
 
-    fn block(&self, core: u32) -> Result<Phys, Fault> {
+    pub(crate) fn block(&self, core: u32) -> Result<Phys, Fault> {
         let bad = Fault::BadAddress(u64::from(core));
         let config = self.cores.ok_or(bad)?;
         if core >= u32::from(config.cores) {
@@ -336,12 +355,12 @@ impl<M: Mem> Kernel<M> {
             .ok_or(bad)
     }
 
-    fn block_word(&self, block: Phys, n: u64) -> Result<u64, Fault> {
+    pub(crate) fn block_word(&self, block: Phys, n: u64) -> Result<u64, Fault> {
         self.mem
             .load(block.word(n).ok_or(Fault::BadAddress(block.raw()))?)
     }
 
-    fn set_block_word(&mut self, block: Phys, n: u64, value: u64) -> Result<(), Fault> {
+    pub(crate) fn set_block_word(&mut self, block: Phys, n: u64, value: u64) -> Result<(), Fault> {
         self.mem
             .store(block.word(n).ok_or(Fault::BadAddress(block.raw()))?, value)
     }
@@ -428,7 +447,7 @@ impl<M: Mem> Kernel<M> {
 
     /// The blocks whose records count: each one some party has yet to
     /// answer, and the one the call in progress is writing.
-    fn telling(&self) -> impl Iterator<Item = u32> {
+    pub(crate) fn telling(&self) -> impl Iterator<Item = u32> {
         let cores = self.cores.map_or(0, |c| u32::from(c.cores));
         0..cores
     }
@@ -887,7 +906,7 @@ impl<M: Mem> Kernel<M> {
         self.set_block_word(block, n.checked_add(1).ok_or(bad)?, born)
     }
 
-    fn run_of(&self, block: Phys) -> Result<Option<Run>, Fault> {
+    pub(crate) fn run_of(&self, block: Phys) -> Result<Option<Run>, Fault> {
         let Some(thread) = self.pair(block, cb::RUN_THREAD)? else {
             return Ok(None);
         };
@@ -899,17 +918,21 @@ impl<M: Mem> Kernel<M> {
         }))
     }
 
-    fn set_run(&mut self, block: Phys, run: Option<Run>) -> Result<(), Fault> {
+    pub(crate) fn set_run(&mut self, block: Phys, run: Option<Run>) -> Result<(), Fault> {
         self.set_pair(block, cb::RUN_THREAD, run.map(|r| r.thread))?;
         self.set_pair(block, cb::RUN_SPACE, run.map(|r| r.space))?;
         self.set_pair(block, cb::RUN_ROOT, run.map(|r| r.root))
     }
 
-    fn registers_of(&self, block: Phys) -> Result<Option<(u64, u64)>, Fault> {
+    pub(crate) fn registers_of(&self, block: Phys) -> Result<Option<(u64, u64)>, Fault> {
         self.pair(block, cb::REGISTERS)
     }
 
-    fn set_registers(&mut self, block: Phys, to: Option<(u64, u64)>) -> Result<(), Fault> {
+    pub(crate) fn set_registers(
+        &mut self,
+        block: Phys,
+        to: Option<(u64, u64)>,
+    ) -> Result<(), Fault> {
         self.set_pair(block, cb::REGISTERS, to)
     }
 
@@ -1100,18 +1123,20 @@ impl<M: Mem> Kernel<M> {
             {
                 self.set_run(mine, None)?;
                 hw.load_root(&self.mem, core, None);
+                self.left_core(r.thread)?;
             }
         }
         if let Some(owner) = self.registers_of(mine)? {
             if self.names_thread(block, owner)? {
                 self.set_registers(mine, None)?;
                 hw.unload_registers(&self.mem, core, self.thread_named(owner.0, owner.1)?);
+                self.registers_left(core, owner)?;
             }
         }
         Ok(())
     }
 
-    fn has_record(&self, block: Phys) -> Result<bool, Fault> {
+    pub(crate) fn has_record(&self, block: Phys) -> Result<bool, Fault> {
         Ok(self.block_word(block, cb::STATE)? != 0 || self.block_word(block, cb::WAITING)? != 0)
     }
 
@@ -1124,6 +1149,7 @@ impl<M: Mem> Kernel<M> {
     ///
     /// # Errors
     /// A fault if there is no such core or a link does not verify.
+    #[cfg(any(test, feature = "free-dispatch"))]
     pub fn dispatch<H: Hardware>(
         &mut self,
         core: u32,
@@ -1132,7 +1158,11 @@ impl<M: Mem> Kernel<M> {
     ) -> Result<bool, Fault> {
         let block = self.block(core)?;
         self.started(block)?;
-        if self.has_record(block)? || self.run_of(block)?.is_some() || !self.can_run(thread)? {
+        if self.queues()
+            || self.has_record(block)?
+            || self.run_of(block)?.is_some()
+            || !self.can_run(thread)?
+        {
             return Ok(false);
         }
         let Some(space) = self.thread_space(thread)? else {
@@ -1177,11 +1207,18 @@ impl<M: Mem> Kernel<M> {
     pub fn yield_core<H: Hardware>(&mut self, core: u32, hw: &mut H) -> Result<bool, Fault> {
         let block = self.block(core)?;
         self.started(block)?;
-        if self.has_record(block)? || self.run_of(block)?.is_none() {
+        if self.has_record(block)? {
             return Ok(false);
         }
+        let Some(r) = self.run_of(block)? else {
+            return Ok(false);
+        };
         self.set_run(block, None)?;
         hw.load_root(&self.mem, core, None);
+        // To the tail of its queue; the head runs, which may be the
+        // same thread.
+        self.left_core(r.thread)?;
+        self.settle(Some(core), hw)?;
         Ok(true)
     }
 
@@ -1202,6 +1239,8 @@ impl<M: Mem> Kernel<M> {
         };
         self.set_registers(block, None)?;
         hw.unload_registers(&self.mem, core, self.thread_named(t, born)?);
+        self.registers_left(core, (t, born))?;
+        self.settle(Some(core), hw)?;
         Ok(true)
     }
 
@@ -1231,6 +1270,7 @@ impl<M: Mem> Kernel<M> {
             }
             self.set_registers(block, None)?;
             hw.unload_registers(&self.mem, core, Some(thread));
+            self.registers_left(core, me)?;
         }
         Ok(())
     }
@@ -1369,9 +1409,37 @@ impl<M: Mem> Kernel<M> {
         hw: &mut H,
         call: impl FnOnce(&mut Self, &mut H) -> Result<Progress, Stop>,
     ) -> Result<Ran, Stop> {
+        let ran = self.run_unsettled(core, hw, call);
+        // Also after a refused call: a core that runs nothing looks
+        // at its queue whenever it has been in the kernel.
+        if !matches!(ran, Err(Stop::Fault(_))) {
+            self.settle(Some(core), hw)?;
+        }
+        ran
+    }
+
+    /// [`Kernel::run_with`] without its last step, for a caller that
+    /// has something to do in between: the answer of the call is
+    /// written to the registers of the thread that made it while
+    /// they are still on the core. The caller then calls
+    /// [`Kernel::settle_core`], whatever the call returned but a
+    /// fault: only then does the core look at its queue of ready
+    /// threads, and only then are the cores with something new to
+    /// run told.
+    ///
+    /// # Errors
+    /// As [`Kernel::run`].
+    pub fn run_unsettled<H: Hardware>(
+        &mut self,
+        core: u32,
+        hw: &mut H,
+        call: impl FnOnce(&mut Self, &mut H) -> Result<Progress, Stop>,
+    ) -> Result<Ran, Stop> {
         let block = self.block(core)?;
         self.started(block)?;
-        if self.has_record(block)? {
+        // A core that waits makes no call, and neither does one that
+        // has set its idle word: an interrupt ends that first.
+        if self.has_record(block)? || self.block_word(block, cb::IDLE)? != 0 {
             return Err(Fault::Corrupt(block).into());
         }
         // At entry: a thread that a call already made has stopped
@@ -1381,6 +1449,7 @@ impl<M: Mem> Kernel<M> {
             if !self.still_runs(r)? {
                 self.set_run(block, None)?;
                 hw.load_root(&self.mem, core, None);
+                self.left_core(r.thread)?;
                 return Ok(Ran::Stopped);
             }
         }
@@ -1407,6 +1476,7 @@ impl<M: Mem> Kernel<M> {
             if !self.still_runs(r)? {
                 self.set_run(block, None)?;
                 hw.load_root(&self.mem, core, None);
+                self.left_core(r.thread)?;
             }
         }
         // Also after a refused call: this is the core's own hardware
@@ -1609,15 +1679,67 @@ impl<M: Mem> Kernel<M> {
     /// names and clear the core's bit. What a core does when it is
     /// interrupted, and while it waits. All of them in one section, so
     /// that answers come in the order of posting (review finding
-    /// C-K5-4). Returns whether there was any.
+    /// C-K5-4). Returns whether there was any, or the core had set
+    /// its idle word, which the interrupt ends.
     ///
     /// # Errors
     /// A fault if there is no such core or a record is not what the
     /// kernel wrote.
     pub fn serve<H: Hardware>(&mut self, core: u32, hw: &mut H) -> Result<bool, Fault> {
+        let (answered, woken) = self.serve_saying(core, hw)?;
+        Ok(answered || woken)
+    }
+
+    /// [`Kernel::serve`], saying the two things apart: whether there
+    /// was a record to answer, and whether the core had set its idle
+    /// word and looked at its queue of ready threads again.
+    ///
+    /// # Errors
+    /// As [`Kernel::serve`].
+    pub fn serve_saying<H: Hardware>(
+        &mut self,
+        core: u32,
+        hw: &mut H,
+    ) -> Result<(bool, bool), Fault> {
         let own = self.block(core)?;
         self.started(own)?;
-        self.answer(core, hw)
+        // The interrupt ends the halt of a core that had set its idle
+        // word, whether it came for a record or for the queue: the
+        // core looks at both.
+        let idle = self.queues() && self.block_word(own, cb::IDLE)? != 0;
+        if idle {
+            self.set_block_word(own, cb::IDLE, 0)?;
+        }
+        let any = self.answer(core, hw)?;
+        if any || idle {
+            self.settle(Some(core), hw)?;
+        }
+        Ok((any, idle))
+    }
+
+    /// Hand the kernel what its cores run from now on
+    /// ([`Kernel::dispatch`]): it keeps no queues of ready threads.
+    /// For the comparison with the model's wider world, in which any
+    /// thread that can run may be put on any core.
+    #[cfg(any(test, feature = "free-dispatch"))]
+    pub fn free_dispatch(&mut self) {
+        self.free = true;
+    }
+
+    /// The end of [`Kernel::free_dispatch`], for a world that was
+    /// built while no core ran anything: the queues are kept from
+    /// now on, and each of these threads that can run joins its own,
+    /// in this order.
+    ///
+    /// # Errors
+    /// A fault if a thread does not verify.
+    #[cfg(any(test, feature = "free-dispatch"))]
+    pub fn keep_queues(&mut self, threads: &[Header]) -> Result<(), Fault> {
+        self.free = false;
+        for t in threads {
+            self.requeue(*t)?;
+        }
+        Ok(())
     }
 
     /// Answer the records of the others for a core that has never
@@ -1662,11 +1784,30 @@ impl<M: Mem> Kernel<M> {
     }
 
     /// Nothing is done by a core that has not started.
-    fn started(&self, block: Phys) -> Result<(), Fault> {
+    pub(crate) fn started(&self, block: Phys) -> Result<(), Fault> {
         if self.block_word(block, cb::STARTED)? == 0 {
             return Err(Fault::Corrupt(block));
         }
         Ok(())
+    }
+
+    /// Whether a record of any core waits for `core` to answer: what
+    /// an interrupt that asks a core is for, unless it only wakes it.
+    ///
+    /// # Errors
+    /// A fault if there is no such core.
+    pub fn is_asked(&self, core: u32) -> Result<bool, Fault> {
+        self.block(core)?;
+        let bit = 1u64
+            .checked_shl(core)
+            .ok_or(Fault::BadAddress(u64::from(core)))?;
+        for other in self.telling() {
+            let block = self.block(other)?;
+            if self.block_word(block, cb::WAITING)? & bit != 0 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn answer<H: Hardware>(&mut self, core: u32, hw: &mut H) -> Result<bool, Fault> {
@@ -1727,6 +1868,17 @@ impl<M: Mem> Kernel<M> {
     /// # Errors
     /// A fault if the core has no record.
     pub fn retire<H: Hardware>(&mut self, core: u32, hw: &mut H) -> Result<Ran, Fault> {
+        let ran = self.retire_unsettled(core, hw)?;
+        self.settle(Some(core), hw)?;
+        Ok(ran)
+    }
+
+    /// [`Kernel::retire`] without its last step, as
+    /// [`Kernel::run_unsettled`] is to [`Kernel::run_with`].
+    ///
+    /// # Errors
+    /// As [`Kernel::retire`].
+    pub fn retire_unsettled<H: Hardware>(&mut self, core: u32, hw: &mut H) -> Result<Ran, Fault> {
         let block = self.block(core)?;
         self.started(block)?;
         let corrupt = Fault::Corrupt(block);

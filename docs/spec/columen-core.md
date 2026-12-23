@@ -818,8 +818,8 @@ note, for the review:
   long they have run are one.
 - *C-S1-3 (Medium, by the review of 7ec8726, closed in the model).* A program could
   line up any number of threads with nowhere to run and make one look at the queue as
-  long, under the lock. One look stops at most `MOST_STOOD_DOWN` (2 in the model, 4 in
-  the kernel); if the queue is not empty then, the core stays as it is, running
+  long, under the lock. One look stops at most `MOST_STOOD_DOWN` (2, in the model and in
+  the kernel alike); if the queue is not empty then, the core stays as it is, running
   nothing with its idle word clear, and looks again after letting the lock go (`Take`).
   The model counts the threads a step stopped and its check refuses more
   (`JoinBroken::LongTake`); the rule `bounded_take` off is the plant, found.
@@ -835,6 +835,73 @@ note, for the review:
 - The cores as they were, run by `Dispatch` with any thread that can run, remain the
   default of `Joined`; `with_queues` turns the queues on. Every earlier test runs in
   the wider world unchanged.
+
+**S-1 as built in the kernel** (`core/src/ready.rs`, and what calls it in `cores.rs`,
+`threads.rs`, `wait.rs`, `notify.rs`; `kernel/src/call.rs`; the image's `waiting`).
+
+- *Where the queue is.* A core's block has the head, the tail and the idle word. A
+  thread that is ready has a word saying so and on which core, and is linked through
+  the two words it is linked through when it waits in an endpoint's queue: it is never
+  in both, and `enqueue` refuses a thread that is in a ready queue as corrupt. The
+  core of a SchedContext is six bits beside its thread.
+- *One place makes a thread ready.* `requeue(thread)` reads what the thread is now
+  (can it run, does a core run it, which core is its time on) and puts it in, takes
+  it out or moves it. It is called wherever one of those changes: bind and unbind,
+  `Configure`, `Resume`, `Suspend`, a fault, every end of a wait (answer, message,
+  signal, cancel), the thread's deletion, and a core that stops running it. Nothing
+  else touches a queue.
+- *Settling.* Every entry of a core into the kernel ends in `settle`: a core that runs
+  nothing, waits for no record and has not set its idle word looks at its queue
+  (`take`: at most `MOST_STOOD_DOWN` threads stood down, then the head run, or the
+  registers saved and the idle word set); the thread the core then runs is given the
+  answer it waited for; and every core that gained a ready thread or registers it
+  waited for, and has its idle word set, is told by the interrupt that also asks for
+  answers (`Hardware::wake`). `serve` on a core whose word is set clears it and
+  settles: the interrupt ends the halt whatever it was sent for.
+- *The answer of a call that waited* is written when the thread is on a core again,
+  by the hardware layer (`Hardware::deliver`): into the machine's registers if the
+  thread's are there, else where the thread keeps them. A call that is answered at
+  once and a call that waited are answered in the same two registers. This was a gap
+  in the note: a `Wait` that found bits used to keep its answer for a later,
+  unrelated dispatch; model and kernel now both deliver at the end of the step.
+- *The calls.* `Yield` answers, then the thread goes to the tail and the head runs
+  (which is the same thread if nothing else is ready). `Signal` and `Wait` are traps
+  with the slot in the capability register; `Wait` answers with the bits in that
+  register. Timeouts are not built. `SchedControl.Configure` takes the core as its
+  third word; a core there is none of is `BadArgument`.
+- *The image.* A core with nothing to run does, under one hold of the lock: answer
+  what it is asked, then leave for the thread it runs, or look again (after a bounded
+  look), or, with its idle word set by that same look, let the lock go and halt with
+  the pair of instructions that takes an interrupt only once halted. A started core's
+  first act after `start_core` is that look, so that its word is set before anybody
+  could want to wake it. The boot core's first look finds the first cell's thread.
+  A test image's note for another core (H4-7) is gone: its trap now only gives a
+  new thread its first registers and resumes it (`test_image::START`), since no call
+  writes a thread's registers yet; where the thread runs is `Configure`'s to say.
+- *Two worlds, chosen when the kernel is built* (the review's answer to "queues beside
+  free `Dispatch`"). `Kernel::dispatch`, which puts a thread of the caller's choosing
+  on a core, is compiled only for tests and with the feature `free-dispatch`, which
+  only the comparison with the model turns on; a world there runs in one mode or the
+  other from its first step. The image is built without it and asserts so
+  (`columen_core::FREE_DISPATCH`), and the image is no member of the workspace, so no
+  other crate's features reach it.
+- *C-S1-4, as the ABI now says it.* `Thread.Resume` and `AddressSpace.MapTable`: a
+  thread that was ready with no address space, or one with no top table, was stopped
+  when its turn came, as `Suspend` stops one, and stays stopped when the space or the
+  table comes back. Its owner must `Resume` it.
+- *Nothing moves a thread to another core, and no clock takes a core from a thread.*
+  The image says so at boot. A thread that never calls keeps its core.
+- *What was planted* (19 faults, each found; by the three-core walk unless said):
+  `Suspend` without taking out; `Configure` without the move; a look without the
+  bound; no wake; the answer kept; an idle core keeping registers; a deleted thread
+  left queued; a stopped thread not put back. By walks and the two hand cases: the
+  core that lets registers go tells nobody; a signal's, a message's, a cancel's wake
+  not queued; `Resume` and bind not queued; `Yield` not put back; a head run with its
+  registers elsewhere; `serve` leaving the idle word; the idle word never set; any
+  core's queue taken from.
+- *Trusted, and not yet shown:* the halt pair and the interrupt that wakes are the
+  processor's; the software machine in the cloud is no evidence for them, the run
+  under KVM is (hardware layer spec, §10).
 
 ## 5. Order of building
 

@@ -66,6 +66,9 @@ pub struct Pending {
     at: u64,
     judged: Trapped,
     unknown: Option<u64>,
+    /// The call was `Yield`: the thread gives up the core once it
+    /// has its answer.
+    yields: bool,
 }
 
 /// How often a core that waits for the answers to its record looks
@@ -338,7 +341,9 @@ fn invoke<M: Mem>(
                 1 => true,
                 _ => return Err(Error::BadArgument.into()),
             };
-            k.configure_sched(on, m.slot(k, root, 0)?, time).map(done)
+            let core = m.small::<u32>(2)?;
+            k.configure_sched_on(on, m.slot(k, root, 0)?, time, core)
+                .map(done)
         }
         // A row in the table and no call here.
         _ => Err(MISREAD),
@@ -355,7 +360,7 @@ fn make<M: Mem>(
     k: &mut Kernel<M>,
     r: &Registers,
     other: &mut impl FnMut(&Kernel<M>, &Registers) -> bool,
-    unknown: &mut Option<u64>,
+    (unknown, yields): (&mut Option<u64>, &mut bool),
     stands: impl FnOnce(u16) -> bool,
 ) -> Result<Progress, Stop> {
     let number = register(r, TRAP);
@@ -366,9 +371,12 @@ fn make<M: Mem>(
         return Ok(Progress::Done);
     };
     match trap {
-        // The rest of the time this thread had now: with one thread
-        // to run, nothing.
-        Trap::Yield => Ok(Progress::Done),
+        // The rest of its turn: the thread goes to the tail of its
+        // core's queue once the call is answered, and the head runs.
+        Trap::Yield => {
+            *yields = true;
+            Ok(Progress::Done)
+        }
         Trap::Call => {
             let thread = k.current()?.ok_or(Fault::BadAddress(0))?;
             // A thread with no root CNode names nothing.
@@ -398,9 +406,25 @@ fn make<M: Mem>(
             };
             invoke(k, root, (name, at), method, &message, stands)
         }
-        Trap::ReplyRecv | Trap::Recv | Trap::Send | Trap::Signal | Trap::Wait => {
-            Err(Error::Unsupported.into())
+        Trap::Signal => {
+            let thread = k.current()?.ok_or(Fault::BadAddress(0))?;
+            let root = k.thread_root(thread)?.ok_or(Error::InvalidSlot)?;
+            let at = SlotAddr::from_raw(register(r, CAPABILITY));
+            let name = k.resolve(root, at, Reach::Use)?;
+            // The thread that waited there, if one did, is ready:
+            // its core is told when this core is done here.
+            k.signal(name).map(|_| Progress::Done)
         }
+        // With bits there the thread has them as its answer and goes
+        // on; with none it waits and leaves the core. Either way the
+        // answer is written when the thread is next on a core, by
+        // the kernel proper, and not by the status below.
+        Trap::Wait => {
+            let thread = k.current()?.ok_or(Fault::BadAddress(0))?;
+            let at = SlotAddr::from_raw(register(r, CAPABILITY));
+            k.wait_on(thread, at, true).map(|_| Progress::Done)
+        }
+        Trap::ReplyRecv | Trap::Recv | Trap::Send => Err(Error::Unsupported.into()),
     }
 }
 
@@ -438,6 +462,8 @@ pub fn entered<M: Mem, C: Cpu>(
         // Another core asks this one to look at its records: it
         // does, tells its controller so, and goes on with what it
         // runs then, which the records may have changed.
+        // A core that had set its idle word looks at its queue of
+        // ready threads too: the same interrupt tells it of both.
         Entry::Interrupt(SERVE_VECTOR) => {
             k.serve(core, hw)?;
             hw.handled();
@@ -474,13 +500,20 @@ pub fn entered<M: Mem, C: Cpu>(
         return Ok(Went::Unbuilt("a call with no registers of the caller"));
     };
     let mut judged = Trapped::Call;
-    let mut unknown = None;
-    let ran = k.run_with(core, hw, |k, hw| {
+    let (mut unknown, mut yields) = (None, false);
+    // Unsettled: the answer is written below while the registers of
+    // the thread that called are still on the core, and only then
+    // does the core look at what runs next.
+    let ran = k.run_unsettled(core, hw, |k, hw| {
         judged = k.judge_trap(at, CALL_LENGTH)?;
         match judged {
-            Trapped::Call => make(k, &registers, &mut other, &mut unknown, |group| {
-                hw.path_stands(group)
-            }),
+            Trapped::Call => make(
+                k,
+                &registers,
+                &mut other,
+                (&mut unknown, &mut yields),
+                |group| hw.path_stands(group),
+            ),
             Trapped::Dispatch(_) | Trapped::Fault => Ok(Progress::Done),
         }
     });
@@ -493,6 +526,7 @@ pub fn entered<M: Mem, C: Cpu>(
         at,
         judged,
         unknown,
+        yields,
     };
     match ran {
         Ok(Ran::Waiting) => waited(k, hw, core, cores, pending),
@@ -532,7 +566,7 @@ fn look<M: Mem, C: Cpu>(
         // What the IOMMUs have answered by now, for every record
         // that waits for them, this core's or another's.
         k.iommu_answered(hw.answered())?;
-        match k.retire(core, hw)? {
+        match k.retire_unsettled(core, hw)? {
             Ran::Waiting if others => return Ok(Looked::Others),
             Ran::Waiting => {}
             ran => return Ok(Looked::Ran(ran)),
@@ -555,7 +589,12 @@ pub fn waited<M: Mem, C: Cpu>(
     pending: Pending,
 ) -> Result<Went, Fault> {
     match look(k, hw, core, cores)? {
-        Looked::Others => Ok(Went::Waiting(pending)),
+        Looked::Others => {
+            // Nothing to run is looked for while the core waits; the
+            // cores this call gave something to run are told now.
+            k.settle_core(core, hw)?;
+            Ok(Went::Waiting(pending))
+        }
         Looked::Nobody => Ok(Went::Unbuilt("a record nobody answers")),
         Looked::Ran(ran) => answer(k, hw, core, Ok(ran), pending),
     }
@@ -573,6 +612,7 @@ fn answer<M: Mem, C: Cpu>(
         at,
         judged,
         unknown,
+        yields,
     } = pending;
     let status = match ran {
         // The thread was stopped before the call was made: the call
@@ -581,7 +621,7 @@ fn answer<M: Mem, C: Cpu>(
             if let Some(r) = hw.registers_mut() {
                 r.instruction = at;
             }
-            return Ok(Went::Idle);
+            return settled(k, hw, core, false);
         }
         Ok(Ran::Waiting) => return Ok(Went::Unbuilt("a record nobody answers")),
         Ok(Ran::Done) => match judged {
@@ -595,9 +635,11 @@ fn answer<M: Mem, C: Cpu>(
         Ok(Ran::Preempted) => u64::from(Error::Preempted.raw()),
         Err(error) => u64::from(error.raw()),
     };
-    // The answer goes where the thread's registers are. A call that
-    // had them saved or dropped has to say where its answer goes,
-    // and none does yet.
+    // The answer goes where the thread's registers are: on the
+    // core still, whether or not the thread still runs, since the
+    // core has not looked at its queue yet. A call that had them
+    // saved or dropped has to say where its answer goes, and none
+    // does yet.
     let running = k.running(core)?.thread.is_some();
     match hw.registers_mut() {
         Some(r) => {
@@ -612,5 +654,28 @@ fn answer<M: Mem, C: Cpu>(
         }
         None => {}
     }
-    Ok(if running { Went::Back } else { Went::Idle })
+    settled(k, hw, core, yields)
+}
+
+/// The last thing a core does for a call: the thread that asked to
+/// yield goes to the tail of its queue, the core looks at its queue
+/// if it runs nothing, a thread that is put on the core gets the
+/// answer it waited for, and the cores with something new to run
+/// are told. What the core runs then need not be what called.
+fn settled<M: Mem, C: Cpu>(
+    k: &mut Kernel<M>,
+    hw: &mut Machine<C>,
+    core: u32,
+    yields: bool,
+) -> Result<Went, Fault> {
+    // A thread the call stopped has left the core already; one that
+    // yields leaves it here, and the core settles in the same step.
+    if !(yields && k.yield_core(core, hw)?) {
+        k.settle_core(core, hw)?;
+    }
+    Ok(if k.running(core)?.thread.is_some() {
+        Went::Back
+    } else {
+        Went::Idle
+    })
 }

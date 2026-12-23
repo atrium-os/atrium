@@ -176,6 +176,11 @@ mod emulator {
     pub const STOPPED: u8 = 0x11;
 }
 
+// A thread runs on the core its time is on, from that core's queue
+// of ready threads, and in no other way: the calls that put a thread
+// of a caller's choosing on a core are not in this image.
+const _: () = assert!(!columen_core::FREE_DISPATCH);
+
 /// The pages the boot is asked for: for what all cores share, and
 /// for each core's own state.
 const SHARED_PAGES: u64 = 4;
@@ -195,10 +200,6 @@ struct Shared {
     /// How often each core found records to answer when it looked,
     /// for a test image to say.
     answered: [u32; 64],
-    /// For each core, a thread it is to run when it next runs
-    /// nothing: what a test image has in place of a scheduler.
-    #[cfg(feature = "test")]
-    notes: [Option<given::Note>; 64],
 }
 
 /// One core's own: its hardware, its number, and where the shared
@@ -227,8 +228,8 @@ struct Local {
     /// said it would make.
     #[cfg(feature = "test")]
     expected: Option<u64>,
-    /// What the test image's program asked another core to run, by
-    /// the call being made: done when the call is.
+    /// The thread the test image's program asked to have started,
+    /// by the call being made: done when the call is.
     #[cfg(feature = "test")]
     asked: Option<test::Asked>,
     /// Whether the test image's program asked, by the call being
@@ -756,7 +757,16 @@ extern "sysv64" fn arrived(handed: u64) -> ! {
     // The first thing a core does with the kernel.
     let started = match local.lock() {
         Ok(mut shared) => {
-            let started = shared.booted.kernel.start_core(local.number);
+            // And the second: it looks at its queue of ready threads,
+            // finds nothing there, and sets its idle word. From then
+            // on a core that makes a thread ready for this one wakes
+            // it; without the word nobody would.
+            let k = &mut shared.booted.kernel;
+            let started = k
+                .start_core(local.number)
+                .and_then(|()| k.look_again(local.number, &mut local.hw))
+                .and_then(|_| k.is_idle(local.number))
+                .and_then(|idle| idle.then_some(()).ok_or(columen_core::Fault::BadAddress(0)));
             if started.is_ok() {
                 serial.text("columen: processor ");
                 serial.decimal(u64::from(local.number));
@@ -803,8 +813,9 @@ extern "sysv64" fn arrived(handed: u64) -> ! {
 }
 
 /// A core with nothing to run: it answers what the others ask of
-/// it, and halts until it is asked again. Interrupts are on only
-/// while it is halted.
+/// it, runs the thread at the head of its queue of ready threads
+/// when there is one, and halts until it is asked or woken again.
+/// Interrupts are on only while it is halted.
 fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
     // A smoke image has the first started core stop the machine as
     // soon as it runs, and wait before it leaves the emulator: a
@@ -836,17 +847,27 @@ fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
             core::hint::spin_loop();
         }
     }
+    /// What a core that ran nothing does after it looked.
+    enum Next {
+        Runs(Header),
+        Looks,
+        Halts,
+    }
     loop {
+        let mut again = false;
         let why = match local.lock() {
             Ok(mut shared) => {
                 // A smoke image has the started cores answer nothing,
                 // to show that a call then gives up and stops.
                 let served = if cfg!(feature = "smoke-deaf") && local.number != local.facts.core {
-                    Ok(false)
+                    Ok((false, false))
                 } else {
-                    shared.booted.kernel.serve(local.number, &mut local.hw)
+                    shared
+                        .booted
+                        .kernel
+                        .serve_saying(local.number, &mut local.hw)
                 };
-                if served == Ok(true) {
+                if matches!(served, Ok((true, _))) {
                     let place = usize::try_from(local.number)
                         .ok()
                         .and_then(|n| shared.answered.get_mut(n));
@@ -854,39 +875,44 @@ fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
                         *count = count.saturating_add(1);
                     }
                 }
-                // A test image's thread for this core, which runs
-                // nothing: it leaves for it.
-                #[cfg(feature = "test")]
-                let given = usize::try_from(local.number)
-                    .ok()
-                    .and_then(|n| shared.notes.get_mut(n))
-                    .and_then(Option::take)
-                    .filter(|_| served.is_ok())
-                    .map(|note| {
-                        let k = &mut shared.booted.kernel;
-                        match given::take(k, &mut local.hw, local.number, note) {
-                            Ok(true) => {}
-                            Ok(false) => return Err("a core was given a thread that cannot run"),
-                            Err(_) => return Err("the kernel found its own memory wrong"),
+                // What the core does next: it leaves for the thread
+                // it took from its queue of ready threads; or it
+                // looks at the queue again, when one look stopped as
+                // many threads as one look may; or, with its idle
+                // word set under this lock, it halts until a core
+                // that has something for it wakes it. The word is
+                // set before the queue is looked at for the last
+                // time, and interrupts are off from there to the
+                // halt: no wake-up is lost between the two.
+                let k = &mut shared.booted.kernel;
+                let next = served.and_then(|_| {
+                    Ok(match k.thread_on(local.number)? {
+                        Some(thread) => Next::Runs(thread),
+                        None if k.is_idle(local.number)? => Next::Halts,
+                        None => {
+                            k.look_again(local.number, &mut local.hw)?;
+                            Next::Looks
                         }
-                        let thread = k
-                            .thread_on(local.number)
-                            .ok()
-                            .flatten()
-                            .ok_or("a core runs no thread after it took one")?;
-                        let frame = leave_for(&mut local.hw, &shared.booted, thread)?;
-                        serial.text("columen: TEST core ");
-                        serial.decimal(u64::from(local.number));
-                        serial.text(" runs a thread it was given\n");
-                        Ok(frame)
-                    });
+                    })
+                });
+                let frame = match next {
+                    Ok(Next::Runs(thread)) => {
+                        Some(leave_for(&mut local.hw, &shared.booted, thread))
+                    }
+                    _ => None,
+                };
                 drop(shared);
-                #[cfg(feature = "test")]
-                match given {
+                match frame {
                     Some(Ok(frame)) if local.may_leave() && local.hw.broken().is_none() => {
+                        #[cfg(feature = "test")]
+                        {
+                            serial.text("columen: TEST core ");
+                            serial.decimal(u64::from(local.number));
+                            serial.text(" runs a thread from its queue\n");
+                        }
                         leave(local, serial, &frame)
                     }
-                    Some(Ok(_)) => {}
+                    Some(Ok(_)) | None => {}
                     Some(Err(why)) => {
                         claim_stop(serial, Some(local.number));
                         serial.text("columen: STOP ");
@@ -894,9 +920,9 @@ fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
                         serial.text("\n");
                         stopped(local.hw.cpu_mut(), serial)
                     }
-                    None => {}
                 }
-                match (served, local.hw.broken()) {
+                again = matches!(next, Ok(Next::Looks));
+                match (next, local.hw.broken()) {
                     (Ok(_), None) => None,
                     (Err(_), _) => Some("the kernel found its own memory wrong"),
                     (_, Some(_)) => Some("the machine did what it must not"),
@@ -918,7 +944,9 @@ fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
             serial.text("\n");
             stopped(local.hw.cpu_mut(), serial)
         }
-        local.hw.cpu_mut().idle();
+        if !again {
+            local.hw.cpu_mut().idle();
+        }
     }
 }
 
@@ -1126,8 +1154,6 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
                 booted,
                 cell: None,
                 answered: [0; 64],
-                #[cfg(feature = "test")]
-                notes: [None; 64],
             }),
         )
     };
@@ -1293,8 +1319,9 @@ fn stopped(core: &mut Core, serial: &mut Serial<Io>) -> ! {
     }
 }
 
-/// Have the boot core run the first cell's thread, and leave for
-/// it. Returns only if there is no first cell.
+/// Have the boot core look at its queue of ready threads, where the
+/// first cell's thread is, and leave for it. Returns only if there
+/// is no first cell.
 fn first_program(local: &mut Local, serial: &mut Serial<Io>) {
     let mut shared = match local.lock() {
         Ok(shared) => shared,
@@ -1306,13 +1333,17 @@ fn first_program(local: &mut Local, serial: &mut Serial<Io>) {
         }
     };
     let Some(built) = shared.cell else { return };
-    let runs = shared
-        .booted
-        .kernel
-        .dispatch(local.number, &mut local.hw, built.thread);
+    // The first thread's time is on this core and it was resumed
+    // when it was built: it is the head of this core's queue, and
+    // the core's first look there finds it.
+    let k = &mut shared.booted.kernel;
+    let runs = k
+        .look_again(local.number, &mut local.hw)
+        .and_then(|_| k.thread_on(local.number))
+        .map(|runs| runs == Some(built.thread));
     let frame = match (runs, local.hw.broken()) {
         (Ok(true), None) => leave_for(&mut local.hw, &shared.booted, built.thread),
-        _ => Err("it was not given the core"),
+        _ => Err("it was not at the head of the core's queue"),
     };
     // The kernel is left here: the lock with it. A smoke image
     // keeps it, to show that the core is then not let out.
@@ -1339,6 +1370,10 @@ fn first_program(local: &mut Local, serial: &mut Serial<Io>) {
             stopped(local.hw.cpu_mut(), serial)
         }
     };
+    serial.text("columen: a thread runs on the core its time is on, from that core's queue;\n");
+    serial.text(
+        "columen: nothing moves it to another core and no clock takes the core from it yet\n",
+    );
     let _ = writeln!(
         serial,
         "columen: leaving for the first program at {:#x}",
@@ -1426,6 +1461,11 @@ fn user(
     );
     local.hw.arrive(taken);
     let cores = u32::try_from(local.facts.processors).unwrap_or(u32::MAX);
+    // An interrupt that asks this core may only have been to wake
+    // it, sent while its idle word was still set and taken after
+    // the core had woken for an earlier one: then there is nothing
+    // to answer, and a test image counts no answer.
+    let asked = matches!(shared.booted.kernel.is_asked(local.number), Ok(true));
     #[cfg(feature = "test")]
     let went = {
         let (expected, asked, said) = (&mut local.expected, &mut local.asked, &mut local.said);
@@ -1489,7 +1529,7 @@ fn user(
     }
     // Another core asked, and this one answered from where its
     // program ran.
-    if went.is_ok() && entry == Entry::Interrupt(columen_hal::x86_64::SERVE_VECTOR) {
+    if went.is_ok() && asked && entry == Entry::Interrupt(columen_hal::x86_64::SERVE_VECTOR) {
         let place = usize::try_from(local.number)
             .ok()
             .and_then(|n| shared.answered.get_mut(n));
@@ -1519,25 +1559,18 @@ fn user(
             }
         }
     }
-    // What the program asked another core to run, now that its call
-    // is made.
+    // The thread the program asked to have started, now that its
+    // call is made: it joins the queue of the core its time is on,
+    // and that core is woken if it is idle.
     #[cfg(feature = "test")]
     if let Some(asked) = local.asked.take() {
         let k = &mut shared.booted.kernel;
-        let there = asked.core != local.number
-            && asked.core < cores
-            && k.has_started(asked.core) == Ok(true);
-        let note = there
-            .then(|| given::give(k, &mut local.hw, asked.thread, asked.begins, asked.stack).ok())
-            .flatten();
-        let place = usize::try_from(asked.core)
-            .ok()
-            .and_then(|n| shared.notes.get_mut(n));
-        let (Some(note), Some(place)) = (note, place) else {
-            return Err("a test image's thread could not be given to a core");
-        };
-        *place = Some(note);
-        columen_core::Hardware::interrupt(&mut local.hw, 1u64.checked_shl(asked.core).unwrap_or(0));
+        let started = given::give(k, &mut local.hw, asked.thread, asked.begins, asked.stack)
+            .is_ok()
+            && k.settle_core(local.number, &mut local.hw).is_ok();
+        if !started {
+            return Err("a test image's thread could not be started");
+        }
     }
     // The units' logs, looked at for the program that asked, with
     // the answer in its registers.
@@ -1564,7 +1597,14 @@ fn user(
     let Some(thread) = runs else {
         gone(local, shared, serial)
     };
-    *frame = leave_for(&mut local.hw, &shared.booted, thread)?;
+    // (Written so that the frame is copied once: the check of the
+    // image refuses a call through a pointer on this path, and two
+    // copies have the compiler keep the copying function's address
+    // in a register.)
+    match leave_for(&mut local.hw, &shared.booted, thread) {
+        Ok(new) => *frame = new,
+        Err(why) => return Err(why),
+    }
     drop(shared);
     let held = local.hw.cpu().time().wrapping_sub(since);
     if held > local.held {
@@ -1579,14 +1619,22 @@ fn user(
     Ok(())
 }
 
-/// The core runs no thread any more. The core the first program
-/// began on says so and ends a test image's run; any other waits for
-/// what it is asked next.
+/// The core runs no thread any more: its queue was empty and its
+/// idle word is set. When the first program's thread has stopped for
+/// good (it is not resumed, which is how the first program ends),
+/// the core it began on says so and ends a test image's run; any
+/// other core, and that core while the first program only waits for
+/// something, waits for what it is asked or woken for next.
 fn gone(local: &mut Local, shared: Guard<'static, Shared, Halt>, serial: &mut Serial<Io>) -> ! {
+    let ended = shared.cell.is_none_or(|cell| {
+        cell.thread
+            .is_started(shared.booted.kernel.mem())
+            .map_or(true, |started| !started)
+    });
     drop(shared);
     #[cfg(feature = "test")]
     test::say(&mut local.said, serial);
-    if local.number == local.facts.core {
+    if local.number == local.facts.core && ended {
         finish(local)
     }
     #[cfg(feature = "test")]
@@ -1815,7 +1863,7 @@ fn from_program(
 #[cfg(feature = "test")]
 mod test {
     use super::Hw;
-    use columen_abi::test_image::{EVENTS, EXPECT, NO_SUCH_TRAP, OUTSIDE, RUN_ON, SAY, SAY_BYTES};
+    use columen_abi::test_image::{EVENTS, EXPECT, NO_SUCH_TRAP, OUTSIDE, SAY, SAY_BYTES, START};
     use columen_abi::x86_64::{Register, CAPABILITY, FAULT, SAY as SAID_IN, TRAP, WORDS};
     use columen_arch_x86_64::Io;
     use columen_core::{Kernel, Mem, SlotName};
@@ -1832,12 +1880,11 @@ mod test {
             .unwrap_or(0)
     }
 
-    /// A thread the program asked another core to run
-    /// (`columen_abi::test_image::RUN_ON`).
+    /// A thread the program asked to have started
+    /// (`columen_abi::test_image::START`).
     #[derive(Clone, Copy)]
     pub struct Asked {
         pub thread: SlotName,
-        pub core: u32,
         pub begins: u64,
         pub stack: u64,
     }
@@ -1926,24 +1973,23 @@ mod test {
                 *expected = Some(at);
                 true
             }
-            RUN_ON => {
+            START => {
                 // The slot is looked up here, within the call, as
                 // the caller reaches it; the rest is done when the
                 // call is, by the core that made it.
                 let word = |n: usize| WORDS.get(n).map_or(0, |which| register(r, *which));
-                let (Some(thread), Ok(core)) = (given::named(k, r), u32::try_from(word(0))) else {
+                let Some(thread) = given::named(k, r) else {
                     return false;
                 };
                 // As for `EXPECT`: a program is sent only into its
                 // own code.
-                if !(code.0..code.1).contains(&word(1)) {
+                if !(code.0..code.1).contains(&word(0)) {
                     return false;
                 }
                 *asked = Some(Asked {
                     thread,
-                    core,
-                    begins: word(1),
-                    stack: word(2),
+                    begins: word(0),
+                    stack: word(1),
                 });
                 true
             }

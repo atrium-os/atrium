@@ -3887,11 +3887,35 @@ Review of 2de36fe (no High). Asked for and built:
       the ABI's text. Threads woken by one call join in the order
       they were woken. Owed in the kernel: `Configure` with a new
       core moves a queued thread in the same step (plant).
+      **In the kernel since** (`core/src/ready.rs`, the image's
+      `waiting`; as built in `columen-core.md` §4d): one function
+      makes a thread ready, every entry ends in `settle`, an answer is
+      written when the thread is on a core again, `Yield`, `Signal`
+      and `Wait` are kernel calls, `Configure` names the core, the
+      test image's note for another core (H4-7) is gone. The bound is
+      2 in both (the review). Free `Dispatch` is a feature of the
+      build that only the comparison turns on; the image asserts it
+      is off. Lockstep: two three-core walks on queues (queue order,
+      idle word and who was told compared after every step) and two
+      hand cases. **19 planted faults, 19 found**, 8 by the walk
+      alone (list in the spec). **Found while building, mine:** a
+      `Wait` answered at once kept its answer until some later
+      dispatch (model and kernel now deliver at the end of the step);
+      a started core that had not yet set its idle word would never
+      be woken for a thread (its first act is now a look at its
+      queue); a wake sent while the word was still set can arrive
+      after the core woke for an earlier one, in a program, and is
+      then an interrupt with nothing to answer (harmless; the test
+      image no longer counts it as an answer). C-S1-4 is in the
+      kernel spec's text. **Open:** timeouts of `Wait`; a clock
+      (nothing preempts); nothing moves a thread between cores;
+      `Recv`, `Send`, `ReplyRecv` as traps; the boot core ends a
+      test image's run only when the first thread is suspended, so a
+      first thread stopped by another while its core idles ends
+      nothing. Cloud smoke on Vaahana's software machine 145 of 145;
+      the run under KVM is the evidence for the halt and the wake.
     - Open: `Busy` is not used (a second waiter gets `AlreadyBound`);
-      the two traps in `kernel/src/call.rs`, which need what no call
-      has yet: a thread that leaves its core in a call and gets its
-      answer in its registers when it runs again, and a core told
-      that a thread of its was woken; a bound notification.
+      a bound notification. (The two traps are built: see S-1.)
   - **The smoke run under Vaahana (mine, 2026-12-23; Shankar: Columen
     uses Vaahana instead of QEMU).** `scripts/columen-smoke.sh`
     boots under Vaahana with KVM where there is KVM and falls back

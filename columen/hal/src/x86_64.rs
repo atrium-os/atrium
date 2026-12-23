@@ -768,6 +768,68 @@ impl<C: Cpu> Hardware for Machine<C> {
         }
     }
 
+    fn wake(&mut self, cores: u64) {
+        if cores.checked_shr(self.count).unwrap_or(0) != 0 {
+            self.fail(Broken::WrongCore);
+        }
+        // The same interrupt as for a record: a core that is
+        // interrupted looks at both. A core may ask it of itself: it
+        // has set its idle word and is about to halt, and the
+        // interrupt ends that halt.
+        for (core, id) in (0..self.count).zip(self.cores) {
+            if cores.checked_shr(core).unwrap_or(0) & 1 == 1 {
+                let target = u64::from(id).checked_shl(32).unwrap_or(0);
+                self.cpu
+                    .write_msr(msr::INTERRUPT_COMMAND, target | u64::from(SERVE_VECTOR));
+            }
+        }
+    }
+
+    fn deliver<M: Mem>(
+        &mut self,
+        mem: &M,
+        core: u32,
+        thread: Header,
+        answer: Result<u64, columen_abi::Error>,
+    ) {
+        if !self.own(core) {
+            return;
+        }
+        // As the answer of a call that did not wait: the status
+        // where the trap number was, and what came (a badge, a word
+        // of bits) where the capability was named.
+        let (status, value) = match answer {
+            Ok(value) => (0, value),
+            Err(error) => (u64::from(error.raw()), 0),
+        };
+        let places = [
+            (columen_abi::x86_64::TRAP, status),
+            (columen_abi::x86_64::CAPABILITY, value),
+        ];
+        // The thread's registers are the machine's if the thread
+        // entered here and they have not left since; otherwise they
+        // are where the thread keeps them, and are read from there
+        // when the core leaves for it.
+        if let Some(r) = self.general.as_mut() {
+            for (register, word) in places {
+                if let Some(place) = r.general.get_mut(usize::from(register.raw())) {
+                    *place = word;
+                }
+            }
+            return;
+        }
+        let Ok(area) = registers::area(mem, thread) else {
+            self.fail(Broken::BadObject);
+            return;
+        };
+        for (register, word) in places {
+            match area.word(u64::from(register.raw())) {
+                Some(at) => self.cpu.store_word(at.raw(), word),
+                None => self.fail(Broken::BadObject),
+            }
+        }
+    }
+
     fn registers_ok(words: &[u64]) -> bool {
         registers::from_words(words).is_some_and(|given| registers::clean(&given).is_ok())
     }
@@ -1183,6 +1245,72 @@ mod tests {
         m.interrupt(0b1001);
         assert_eq!(m.broken(), Some(Broken::WrongCore));
         assert_eq!(took(&mut m), [icr(0)]);
+    }
+
+    /// A core told to look at its queue of ready threads gets the
+    /// interrupt a record sends, and a core may ask it of itself: it
+    /// has set its idle word and is about to halt.
+    #[test]
+    fn a_core_is_woken_by_the_interrupt_of_a_record_and_may_wake_itself() {
+        let icr = |id: u64| Did::Msr(0x830, id << 32 | 0xf0);
+        let mut m = machine(1, &[]);
+        m.wake(0b111);
+        assert_eq!(took(&mut m), [icr(0), icr(0x21), icr(0x1_0002)]);
+        assert_eq!(m.broken(), None);
+        m.wake(0b1000);
+        assert_eq!(took(&mut m), []);
+        assert_eq!(m.broken(), Some(Broken::WrongCore));
+    }
+
+    /// The answer of a call that waited goes where the thread's
+    /// registers are: in the machine if the thread entered here and
+    /// they have not left since, else where the thread keeps them.
+    /// The status where the trap number was, what came where the
+    /// capability was named, and nothing else is touched.
+    #[test]
+    fn the_answer_of_a_call_that_waited_is_written_where_the_registers_are() {
+        let (k, any) = kernel();
+        let area = registers::area(k.mem(), any).unwrap().raw();
+        let (rax, rdi) = (0u64, 7u64);
+        // Another core's thread: nothing is written, and it is a
+        // fault of whoever asked.
+        let mut other = machine(0, &[]);
+        other.deliver(k.mem(), 1, any, Ok(5));
+        assert_eq!(took(&mut other), []);
+        assert_eq!(other.broken(), Some(Broken::WrongCore));
+        let mut m = machine(0, &[]);
+        // Saved: two words of its area.
+        m.deliver(k.mem(), 0, any, Ok(0xb175));
+        assert_eq!(
+            took(&mut m),
+            [
+                Did::Store(area + rax * 8, 0),
+                Did::Store(area + rdi * 8, 0xb175)
+            ]
+        );
+        let cancelled = u64::from(columen_abi::Error::Cancelled.raw());
+        m.deliver(k.mem(), 0, any, Err(columen_abi::Error::Cancelled));
+        assert_eq!(
+            took(&mut m),
+            [
+                Did::Store(area + rax * 8, cancelled),
+                Did::Store(area + rdi * 8, 0)
+            ]
+        );
+        // In the machine: there, and no memory is written.
+        let entered = Registers {
+            general: core::array::from_fn(|i| 100 + i as u64),
+            ..Default::default()
+        };
+        m.arrive(entered);
+        m.deliver(k.mem(), 0, any, Ok(9));
+        assert_eq!(took(&mut m), []);
+        let now = *m.registers_mut().unwrap();
+        let mut want = entered;
+        want.general[0] = 0;
+        want.general[7] = 9;
+        assert_eq!(now, want);
+        assert_eq!(m.broken(), None);
     }
 
     #[test]

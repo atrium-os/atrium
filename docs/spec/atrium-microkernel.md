@@ -993,7 +993,7 @@ in steps and answer `Preempted` after a number of them that the kernel chooses.
 | `IommuControl.MakeDomain` | `use` | `slot use` the untyped memory, `slot place` where the capability to the domain goes |
 | `IommuControl.IssueDevice` | `use` | `value` the number of the group, `slot place` where the capability to its device goes |
 | `IrqControl.IssueHandler` | | not laid out yet |
-| `SchedControl.Configure` | `use` | `slot use` the SchedContext, `value` 1 for time, 0 for none |
+| `SchedControl.Configure` | `use` | `slot use` the SchedContext, `value` 1 for time, 0 for none, `value` the core the time is on, which is the core its thread runs on; a core there is none of is a bad argument |
 
 ### 4.3 Faults are messages
 
@@ -1389,9 +1389,14 @@ subject. The rules above become rules about real operations:
   thread**: it leaves the root register pointing at nothing of the user's, and
   the next dispatch reads the top table from the address space under the lock.
   A thread whose address space has no top table is not dispatched. (`Resume` of such
-  a thread succeeds all the same, and so does everything else done to it; it
-  simply does not run until a top table is installed, which is not a hang of
-  the kernel's but something its creator has left undone.) The table is
+  a thread succeeds all the same, and so does everything else done to it. When
+  its turn on its core comes and it still has no address space, or one with no
+  top table, it is stopped as `Suspend` stops a thread, and nobody is told: it
+  does not start by itself when the table is installed. **Its owner must
+  `Resume` it again**, after `AddressSpace.MapTable` has put the top table in.
+  That is not a hang of the kernel's but something its creator has left undone;
+  a fault message to the thread's fault endpoint will say so once faults are
+  messages. Review finding C-S1-4.) The table is
   held by the record until every core has answered, like any table taken out
   (rule 8), so between the removal and the answer the core walks from memory
   that is still that table. A new top table installed in the meantime changes

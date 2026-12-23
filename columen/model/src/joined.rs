@@ -1620,6 +1620,14 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             if awake && !runs && !self.is_waiting(core) {
                 self.take(core)?;
             }
+            // A call that did not have to wait left its answer with
+            // the thread that made it, which is on the core: it goes
+            // to its registers now, and is kept no longer.
+            if let Some(run) = self.running.get(core).copied().flatten() {
+                self.caps
+                    .deliver(run.thread)
+                    .map_err(|_| JoinError::Internal)?;
+            }
         }
         // Registers that left a core: the thread may be at the head
         // of another core's queue, which could not run it until now

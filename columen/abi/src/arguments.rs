@@ -282,8 +282,13 @@ pub const LAYOUTS: &[Layout] = &[
     // The number of the group; where the capability to its device goes.
     row(Method::IommuControlIssueDevice, Use, &[Value, Slot(Place)]),
     not_yet(Method::IrqControlIssueHandler),
-    // The SchedContext; whether it has time (1) or none (0).
-    row(Method::SchedControlConfigure, Use, &[Slot(Use), Value]),
+    // The SchedContext; whether it has time (1) or none (0); the
+    // core the time is on, which is the core its thread runs on.
+    row(
+        Method::SchedControlConfigure,
+        Use,
+        &[Slot(Use), Value, Value],
+    ),
 ];
 
 /// How `method` is called.

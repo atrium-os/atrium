@@ -102,6 +102,7 @@ impl<M: Mem> Kernel<M> {
         }
         self.leave(waiter, Waiting::Notified(notification))?;
         waiter.set_answer(&mut self.mem, Some(Ok(bits)))?;
+        self.requeue(waiter)?;
         Ok(Signalled::Woke(waiter))
     }
 
