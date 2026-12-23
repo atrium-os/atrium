@@ -16,9 +16,9 @@
 # later stick unserved in the same boot, which that check reports)
 #   sh scripts/cloud-vm.sh down
 #
-# forum-wm runs too: it tiles Files and Image side by side, so a press
-# reaches Files while Image is open, and forum-ctl focuses Image for its
-# keys. The pictures are on a FAT stick plugged in through Vaahana's control
+# forum-wm runs too: it lays Files and Image at one rect with the focused
+# window on top, so forum-ctl focuses Files before each row is opened and
+# Image before its screenshots and keys. The pictures are on a FAT stick plugged in through Vaahana's control
 # socket; each is one solid colour with a dark grid every 256 px, so a
 # screenshot shows whether that picture landed and whether its 1024 px
 # tiles meet (review L6). The host needs python3 with Pillow (JPEG, GIF,
@@ -299,12 +299,17 @@ s0=$(share "$OUT/image-0-files.png" 220 40 200)
 # row is at y = toolbar + header (48 + 38) under forum-wm, rows 30 high,
 # and the names a little right of the window's middle. (The first run
 # with 116 opened the next row down each time.)
+# forum-wm lays both windows at one rect and keeps the focused one on top,
+# so Files is focused before each row is opened and Image before each
+# screenshot of it.
+focus_line() { id=$(echo "$1" | awk '{print $1}'); [ -n "$id" ] && V "env FORUM_CTL_SOCKET=/tmp/imo/ctl.sock $B/forum-ctl focus $id" >/dev/null; sleep 2; }
 open_row() { # row
+    focus_line "$(files_line)"
     set -- $1 $(geom "$(files_line)")
     [ -n "${2:-}" ] || { bad "no Files window: $(surfs | tr '\n' ';')"; return; }
     double $(( $4 + $2 * 3 / 5 )) $(( $5 + 86 + 30 * $1 + 15 ))
 }
-focus_image() { id=$(image_line | awk '{print $1}'); V "env FORUM_CTL_SOCKET=/tmp/imo/ctl.sock $B/forum-ctl focus $id" >/dev/null; sleep 2; }
+focus_image() { [ "$(surfs | wc -l)" -ge 2 ] && focus_line "$(image_line)"; }
 
 echo "=== a PNG: straight to Image"
 d0=$(decodes)
@@ -316,13 +321,14 @@ waitfor 'notice=Opened “a-wide.png” in Image' 10 && ok "Files says where it 
 check "in its own jail" 1 "$(V "jls name | grep org_atrium_image | grep -vc decode" | tr -d ' ')"
 IU=$(V "ps -axo uid,comm | awk '\$2==\"atrium-image\" {print \$1}'" | head -1)
 case "$IU" in 5[0-9][0-9][0-9][0-9]) [ "$IU" != 50603 ] && ok "as its own uid ($IU)" || bad "as the file manager's uid" ;; *) bad "Image's uid [$IU]" ;; esac
+focus_image
 shot 8 image-1-png
 s1=$(share "$OUT/image-1-png.png" 220 40 200)
 [ "${s0:-100}" -lt 2 ] && [ "${s1:-0}" -ge 4 ] && ok "the PNG is on screen (magenta: $s0% before, $s1% after)" || bad "the PNG on screen? magenta $s0% before, $s1% after"
 [ "$(decodes)" -gt "$d0" ] && ok "decoded as _imagedec" || bad "no decode as _imagedec: $(V "grep -i 'system worker' $PLOG | tail -3" | tr '\n' ';')"
 
 # name, row, colour, its share at least
-# (Image has half the screen: a 4:3 picture fills about a third of it; the
+# (Image has the whole window: the shares below are floors; the
 # 16 px PNG is shown at its own size, so only its opening is checked.)
 for p in "b-big.jpg 1 240 140 20 12" "c-tall.gif 2 40 200 60 4" "d-photo.webp 3 30 90 230 12" "e-logo.svg 4 24 200 216 12" "f-tiny.png 5 230 220 30 0"; do
     set -- $p
@@ -331,6 +337,7 @@ for p in "b-big.jpg 1 240 140 20 12" "c-tall.gif 2 40 200 60 4" "d-photo.webp 3 
     d0=$(decodes)
     open_row $r
     waitfor "notice=Opened “$name” in Image" 20 && ok "Files opened it in Image" || bad "$name: $(trace | cut -c1-260)"
+    focus_image
     shot 10 "image-$((r + 1))-${name%%.*}"
     s=$(share "$OUT/image-$((r + 1))-${name%%.*}.png" $col)
     if [ "$least" = 0 ]; then echo "  $name: $s% of the screen its colour (too small to check)"
@@ -369,6 +376,7 @@ d0=$(decodes)
 open_row 6
 waitfor 'notice=Opened “g-broken.png” in Image' 20 && ok "Files handed it to Image" || bad "broken: $(trace | cut -c1-260)"
 sleep 10
+focus_image
 shot 4 image-11-broken
 [ "$(decodes)" -gt "$d0" ] && ok "the decoder was asked, not Image" || bad "no decode for the broken PNG"
 V "pgrep -x atrium-image >/dev/null" && ok "Image keeps running after the refusal" || bad "Image died: $(V "grep atrium-image $PLOG | tail -3" | tr '\n' ';')"
