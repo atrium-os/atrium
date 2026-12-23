@@ -528,15 +528,15 @@ fn hand_over(child: &mut Child, embed: EmbedId, e: &mut Embed, o: Outcome, media
             }
             // The folder stays ours: the app asks for what goes in it.
             let filler = scrinium::fill::Filler::new(f);
-            let free = filler.free();
-            let msg = ToParent::Filling { name: made.clone(), free };
+            let (free, size) = filler.space();
+            let msg = ToParent::Filling { name: made.clone(), free, size };
             if let Err(err) = child.emit(embed, msg.encode()) {
                 // Refused: the empty folder isn't left behind.
                 let _ = std::fs::remove_dir(dir.join(&made));
                 return Err(format!("limend refused the folder ({err:?})"));
             }
             e.fill = Some(filler);
-            eprintln!("scrinium: picker {embed}: a new folder {made} made, filling it for the app ({free} bytes free)");
+            eprintln!("scrinium: picker {embed}: a new folder {made} made, filling it for the app ({free} of {size} bytes free)");
             Ok(())
         }
         Outcome::Folder { part, path, name } => {

@@ -43,8 +43,9 @@ pub trait Maker {
     fn place(&mut self, at: &[String], part: &str, name: &str) -> Result<(), Refused>;
     /// Remove the unfinished `part`.
     fn discard(&mut self, at: &[String], part: &str);
-    /// Bytes free on the disk.
-    fn free(&self) -> u64;
+    /// Bytes free on the disk and the disk's size; None when they can't
+    /// be read (the job is then refused: no bound, no extract).
+    fn space(&self) -> Option<(u64, u64)>;
 }
 
 /// A [`Maker`] in a folder this process holds (a stick's folder, a test's).
@@ -130,20 +131,53 @@ impl Maker for Local {
         }
     }
 
-    fn free(&self) -> u64 {
-        at::fstatvfs(&self.root).map(|v| v.f_bavail.saturating_mul(v.f_frsize)).unwrap_or(u64::MAX)
+    fn space(&self) -> Option<(u64, u64)> {
+        space_of(self.root.as_fd())
     }
 }
 
-/// Space left free on the disk after extracting, at least: this, or a
-/// quarter of what is free when that is less ([`room`]).
+/// The most a disk keeps free after extracting ([`kept_free`]).
 pub const KEEP_FREE: u64 = 1 << 30;
+/// The least it keeps (unless the job's own bound is lower).
+pub const KEEP_FREE_MIN: u64 = 64 << 20;
 
-/// What may be written on a disk with `free` bytes free, keeping `keep`
-/// free, or a quarter of `free` on a disk with less than 4 x `keep` free
-/// (a nearly full disk still takes a small archive).
-pub fn room(free: u64, keep: u64) -> u64 {
-    free.saturating_sub(keep.min(free / 4))
+/// What a disk of `size` bytes keeps free: a twentieth of it, at least
+/// [`KEEP_FREE_MIN`], at most `most` (the job's `keep_free`). It depends on
+/// the disk, never on what is free now, so jobs one after another never
+/// take the disk below it.
+pub fn kept_free(size: u64, most: u64) -> u64 {
+    (size / 20).max(KEEP_FREE_MIN).min(most)
+}
+
+/// The disk's free bytes and size.
+pub fn space_of(fd: BorrowedFd<'_>) -> Option<(u64, u64)> {
+    at::fstatvfs(fd).ok().map(|v| (v.f_bavail.saturating_mul(v.f_frsize), v.f_blocks.saturating_mul(v.f_frsize)))
+}
+
+/// What may be written, and the words when the disk can't take more.
+fn room(space: Option<(u64, u64)>, most: u64) -> Result<(u64, String), String> {
+    let Some((free, size)) = space else {
+        return Err("the disk's free space can't be read".into());
+    };
+    let keep = kept_free(size, most);
+    let mb = |b: u64| b.div_ceil(1 << 20);
+    Ok((free.saturating_sub(keep), format!("the disk has {} MB free and {} MB is kept free for the system", mb(free), mb(keep))))
+}
+
+/// The words of a job stopped for room, before [`room`]'s numbers.
+const NO_ROOM: &str = "there isn't room for the rest";
+
+/// Give a stop for room its numbers: what is free, what is kept.
+fn say_room(out: &mut Outcome, words: &str) {
+    let full = format!("{NO_ROOM} ({words}, or it is far more than the archive's size)");
+    for (_, why) in out.unfinished.iter_mut() {
+        if why == NO_ROOM {
+            why.clone_from(&full);
+        }
+    }
+    if let Some(why) = out.stopped.as_mut().filter(|w| *w == NO_ROOM) {
+        why.clone_from(&full);
+    }
 }
 
 /// One extraction.
@@ -247,9 +281,9 @@ pub fn extract_into(maker: &mut dyn Maker, job: &Job<'_>, src: &mut dyn Source, 
     let lone = matches!(job.format, Format::Gz | Format::Xz | Format::Zst | Format::Bz2);
     let base = folder_name(job.archive_name);
     let mut out = Outcome::default();
-    let free = maker.free();
+    let (disk, room_words) = room(maker.space(), job.keep_free)?;
     let mut w = Writer::new(maker);
-    let limit = out_budget(job.archive_len).min(room(free, job.keep_free)).min(job.at_most.unwrap_or(u64::MAX));
+    let limit = out_budget(job.archive_len).min(disk).min(job.at_most.unwrap_or(u64::MAX));
     let mut done = 0u32;
     let indexes: Box<dyn Iterator<Item = u32>> = match job.pick {
         Some(p) => Box::new(p.iter().copied()),
@@ -309,6 +343,7 @@ pub fn extract_into(maker: &mut dyn Maker, job: &Job<'_>, src: &mut dyn Source, 
         done += 1;
         progress(out.bytes, done);
     }
+    say_room(&mut out, &room_words);
     Ok(out)
 }
 
@@ -321,8 +356,8 @@ fn into_file(dest: BorrowedFd<'_>, job: &Job<'_>, src: &mut dyn Source, cancel: 
     if e.kind != Kind::File {
         return Err("only a lone compressed file goes into one file".into());
     }
-    let free = at::fstatvfs(dest).map(|v| v.f_bavail.saturating_mul(v.f_frsize)).unwrap_or(u64::MAX);
-    let limit = out_budget(job.archive_len).min(room(free, job.keep_free)).min(job.at_most.unwrap_or(u64::MAX));
+    let (disk, room_words) = room(space_of(dest), job.keep_free)?;
+    let limit = out_budget(job.archive_len).min(disk).min(job.at_most.unwrap_or(u64::MAX));
     let mut out = Outcome { folder: base.clone(), ..Outcome::default() };
     match write_entry(dest, 0, e, limit, src, cancel) {
         Ok(n) => {
@@ -339,6 +374,7 @@ fn into_file(dest: BorrowedFd<'_>, job: &Job<'_>, src: &mut dyn Source, cancel: 
         }
     }
     progress(out.bytes, 1);
+    say_room(&mut out, &room_words);
     Ok(out)
 }
 
@@ -510,7 +546,7 @@ fn write_entry(fd: BorrowedFd<'_>, index: u32, e: &Entry, room: u64, src: &mut d
             return Err(Stop::Entry("it is longer than the archive says".into()));
         }
         if n + len > room {
-            return Err(Stop::Job("there isn't room for the rest (the disk, or far more than the archive's size)".into()));
+            return Err(Stop::Job(NO_ROOM.into()));
         }
         let mut rest = &data[..];
         while !rest.is_empty() {
@@ -555,10 +591,23 @@ mod tests {
     }
 
     #[test]
-    fn a_nearly_full_disk_keeps_a_quarter_free() {
-        assert_eq!(room(10 << 30, KEEP_FREE), 9 << 30, "1 GiB kept on a roomy disk");
-        assert_eq!(room(600 << 20, KEEP_FREE), 450 << 20, "a quarter kept on a nearly full one");
-        assert_eq!(room(0, KEEP_FREE), 0);
+    fn jobs_one_after_another_never_take_the_disk_below_its_floor() {
+        const MB: u64 = 1 << 20;
+        let size = 4900 * MB;
+        let keep = kept_free(size, KEEP_FREE);
+        assert_eq!(keep, 245 * MB, "a twentieth of a small disk");
+        assert_eq!(kept_free(100 * MB, KEEP_FREE), KEEP_FREE_MIN);
+        assert_eq!(kept_free(1 << 40, KEEP_FREE), KEEP_FREE, "at most 1 GiB");
+        assert_eq!(kept_free(1 << 40, 0), 0, "a job asking for no floor");
+        // Each job writes all it may: the floor holds however many run.
+        let mut free = 604 * MB;
+        for _ in 0..8 {
+            let (may, words) = room(Some((free, size)), KEEP_FREE).unwrap();
+            free -= may;
+            assert!(free >= keep, "{free} below {keep}");
+            assert!(words.contains("MB is kept free for the system"), "{words}");
+        }
+        assert!(room(None, KEEP_FREE).is_err(), "no bound, no extract");
     }
 
     #[test]

@@ -295,9 +295,9 @@ pub enum ToParent {
     /// Kept so later variants keep their wire numbers; limend refuses it.
     NewFolder { name: String },
     /// The new folder ([`Kind::NewFolder`]) is made, named `name` as made
-    /// ("photos 2"), with `free` bytes free on its disk: ask for what goes
-    /// in it with [`ToChild::Fill`].
-    Filling { name: String, free: u64 },
+    /// ("photos 2"), with `free` bytes free on its disk of `size` bytes:
+    /// ask for what goes in it with [`ToChild::Fill`].
+    Filling { name: String, free: u64, size: u64 },
     /// Step `id` is done; for [`Fill::Part`], the part file's descriptor
     /// (empty, open to write) comes with it.
     Filled { id: u32 },
@@ -351,9 +351,9 @@ mod tests {
         }
         let odd = Filter { extensions: vec!["zip".into()], ..Filter::new_folder("p", "") };
         assert_eq!(ToChild::decode(&ToChild::Open(odd).encode()), None, "a folder shows no file kinds");
-        let m = ToParent::Filling { name: "photos 2".into(), free: 9 };
+        let m = ToParent::Filling { name: "photos 2".into(), free: 9, size: 90 };
         assert_eq!(ToParent::decode(&m.encode()), Some(m));
-        assert_eq!(ToParent::decode(&ToParent::Filling { name: "a/b".into(), free: 9 }.encode()), None);
+        assert_eq!(ToParent::decode(&ToParent::Filling { name: "a/b".into(), free: 9, size: 90 }.encode()), None);
         for bad in [
             Filter { extensions: vec!["t.xt".into()], ..Filter::file() },
             Filter { extensions: vec!["".into()], ..Filter::file() },

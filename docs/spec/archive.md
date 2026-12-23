@@ -109,8 +109,8 @@ that entry or the whole job with words, never truncates silently.
 - **Sizes**: at most 1,000,000 entries listed (and the list pass over a
   compressed tar is held to the same ratio and silence bounds, AR-L1); each entry's bytes may not
   pass its declared size, and the whole job may not pass the space free in
-  the destination less 1 GiB (less a quarter of it when under 4 GiB are
-  free), nor 64 GiB, nor 1,000 times the archive's
+  the destination less what its disk keeps free (a twentieth of the disk,
+  at least 64 MiB, at most 1 GiB; review AX-M1), nor 64 GiB, nor 1,000 times the archive's
   own size once past 1 MiB (zip bombs); a nested archive is extracted as a
   file, never opened by itself.
 - **Frames** from the decoder: at most 1 MiB each, the list in pages of
@@ -270,8 +270,10 @@ recommended answer to each §9 question.
   any failure both are removed, and the entry is listed as unfinished
   with the reason.
 - Bounds: the bytes written stop at the smallest of `out_budget(archive)`,
-  the disk's free space less 1 GiB (a quarter of it under 4 GiB free:
-  the VM check's guest had 604 MiB free, and every file was refused), and the caller's `at_most`. Past
+  the disk's free space less what the disk keeps free (a twentieth of its
+  size, 64 MiB to 1 GiB: it depends on the disk, not on what is free now,
+  so jobs in a row never take it lower; the VM check's 4.8 GiB guest with
+  604 MiB free refused every file under a flat 1 GiB), and the caller's `at_most`. Past
   that the job stops and says why.
 - Links, devices and the like are skipped with words. So is an encrypted
   entry, for now.
@@ -545,4 +547,6 @@ it: Files makes each file for Archive.
   `RefCell` borrow panicked at Ctrl+E (d30ebca20); `open-attachments` had
   no portcullisd socket (f5acfcce9); Files' window didn't show the filled
   folder (2da1560a1); the 1 GiB free floor refused every file on a disk
-  with 604 MiB free (859bda5cd).
+  with 604 MiB free (859bda5cd; the floor is now per disk, AX-M1). A job
+  whose disk space can't be read is refused (AX-L3), and a stop for room
+  says how much is free and how much is kept.

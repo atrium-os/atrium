@@ -782,7 +782,7 @@ fn a_new_folder_is_filled_through_the_picker_one_step_at_a_time() {
     std::fs::create_dir_all(base.join("photos")).unwrap();
     std::fs::write(base.join("someones.txt"), b"theirs").unwrap();
     let rw = |n: &str| std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(base.join(n)).unwrap();
-    let filling = ToParent::Filling { name: "photos".into(), free: 1 << 30 };
+    let filling = ToParent::Filling { name: "photos".into(), free: 1 << 30, size: 1 << 34 };
     let part = |id| ToChild::Fill { id, step: Fill::Part { at: Vec::new(), part: ".a.jpg.part-1".into(), exec: false } };
     let folder = |id| ToChild::Fill { id, step: Fill::Folder { at: Vec::new(), name: "trip".into() } };
 

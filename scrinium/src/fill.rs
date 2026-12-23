@@ -54,9 +54,10 @@ impl Filler {
         Filler { root: root.into(), parts: HashSet::new(), made: 0 }
     }
 
-    /// Bytes free on the folder's disk, for the app's own bound.
-    pub fn free(&self) -> u64 {
-        at::fstatvfs(&self.root).map(|v| v.f_bavail.saturating_mul(v.f_frsize)).unwrap_or(0)
+    /// Bytes free on the folder's disk and its size, for the app's own
+    /// bound (0 and 0 when they can't be read: the app takes nothing).
+    pub fn space(&self) -> (u64, u64) {
+        at::fstatvfs(&self.root).map(|v| (v.f_bavail.saturating_mul(v.f_frsize), v.f_blocks.saturating_mul(v.f_frsize))).unwrap_or((0, 0))
     }
 
     /// Folders and files made so far.

@@ -123,6 +123,7 @@ enum Filled {
 struct Remote {
     name: String,
     free: u64,
+    size: u64,
     asks: mpsc::Sender<Fill>,
     answers: mpsc::Receiver<Filled>,
 }
@@ -159,8 +160,8 @@ impl Maker for Remote {
         let _ = self.call(Fill::Discard { at: at.to_vec(), part: part.into() });
     }
 
-    fn free(&self) -> u64 {
-        self.free
+    fn space(&self) -> Option<(u64, u64)> {
+        Some((self.free, self.size))
     }
 }
 
@@ -645,11 +646,11 @@ fn picked(em: &Rc<RefCell<Embeds>>, picking: &mut Option<(EmbedId, Picking)>, fi
                 let inputs = files.into_iter().map(|(name, file)| Input::File { name, file }).collect();
                 let _ = work.send(Work::Pack { name, inputs, format, out: File::from(out) });
             }
-            (Some(ToParent::Filling { name, free }), None, Picking::Destination(pick, Target::Folder)) => {
+            (Some(ToParent::Filling { name, free, size }), None, Picking::Destination(pick, Target::Folder)) => {
                 let (ask_tx, ask_rx) = mpsc::channel();
                 let (ans_tx, ans_rx) = mpsc::channel();
                 run.extracting();
-                let _ = work.send(Work::Fill { maker: Remote { name, free, asks: ask_tx, answers: ans_rx }, pick });
+                let _ = work.send(Work::Fill { maker: Remote { name, free, size, asks: ask_tx, answers: ans_rx }, pick });
                 *filling = Some(FillLink { embed, asks: ask_rx, answers: ans_tx, next_id: 1, waiting: None, held: None, finishing: false });
                 *what = Picking::Filling;
                 // Its own window shows the progress; the picker stays until Done.

@@ -289,8 +289,8 @@ impl atrium_archive::extract::Maker for Steps {
         self.said.push(format!("discard {}", at.join("/")));
         self.inner.discard(at, part)
     }
-    fn free(&self) -> u64 {
-        u64::MAX
+    fn space(&self) -> Option<(u64, u64)> {
+        Some((u64::MAX, u64::MAX))
     }
 }
 
