@@ -2093,7 +2093,7 @@ every step, whatever the call was); it now has the test, and the kernel code, wh
 each path is written out, gets the plant "bind without the telling". C-T-4 (Medium):
 the structure, above.
 
-### 8.2 Budgets: a design note (2026-12-23; not built; reviewed)
+### 8.2 Budgets: a design note (2026-12-23; reviewed; built in the model)
 
 What takes a core back from a thread that does not give it up. For the review before
 it is built; §8.1's timer is what it runs on.
@@ -2149,6 +2149,64 @@ it is built; §8.1's timer is what it runs on.
 **Reviewed (2026-12-23).** The three questions asked are answered in the points
 above: the seam is taken for now (4), another's interrupt is not charged to the
 running thread (2), `Configure` reaches a running thread by a record (6a, C-T-5).
+
+#### As built in the model (2026-12-23; not reviewed)
+
+`columen/model/src/clock.rs` (the contexts) and `joined.rs` (the cores). Tests:
+`model/tests/budget.rs` (6), `model/tests/joined_budget.rs` (6, one of them every
+order of 25 steps to depth 5 from a world with budgets, 18,595 states). Planted
+faults: 20, all found (a twenty-first, a filled budget that keeps the count of its
+old period, changes nothing that can be seen: the next run starts a period either
+way).
+
+- **The context.** `State::configure_budget(control, sched, budget, period, core)`.
+  A budget above its period is `BadArgument`. Three words the kernel alone writes:
+  what is left, the count the running period ends at (none when the next period
+  starts as the thread next runs), and, for a context out of time, its place on the
+  core's timer. A thread whose context has a budget and nothing left cannot run.
+- **Who counts.** The cores do. A core that takes a thread starts a period if none
+  runs or the last has ended (`State::begins`) and counts from then. Whenever the core
+  has been in the kernel, for the thread's own call or for an interrupt, what the
+  thread ran since the core last counted is taken from the budget (`State::charge`),
+  also when the thread stopped running there in that entry. A thread whose budget
+  has ended leaves the core as by `Yield`: with its budget whole if its period has
+  ended too, out of time until the period ends otherwise.
+- **The timer.** A core's timer is set for the earliest of the deadlines it keeps
+  (§8.1), the counts at which contexts out of time on it are filled, and the end of
+  the budget of the thread it runs (`Joined::wants`). The rule of §8.1 ("a count a
+  core keeps has a timer set for it, or the core is in the kernel, or it has been
+  told") covers all three; a core that does not set its own timer breaks it at the
+  first thread it takes. One look fills budgets and ends waits in one order,
+  `MOST_EXPIRED` together.
+- **Other words reach the core (C-T-5).** A core remembers the context, budget,
+  period and core it read when it took the thread. A call that leaves any of them
+  other than that (`Configure` with other words, taking the time, another context)
+  names the thread in its record like a `Suspend`, and is not over until the core
+  that runs the thread has answered: that core stops running it, and takes it again
+  from its queue by the new words if it can run. The same words again change
+  nothing and ask nobody.
+
+**Choices made while building, for the review.**
+
+1. *Charged as the core leaves the kernel*, not as it enters: the same count in the
+   model, where an entry takes no time. In the kernel this is where the time in the
+   kernel for another's interrupt is left out (point 2), which the model cannot say.
+2. *Time without an end is kept* (`Configure` with only "time: yes", as before
+   budgets): such a context is never counted and its thread is never taken off its
+   core. It is what every test before budgets uses. Whether the ABI keeps it (all
+   ones as the budget, say) or every context must have a budget is open; only
+   `SchedControl` could give it either way.
+3. *`Configure` with other words makes the budget whole and starts no period.*
+   Whoever holds `SchedControl` for the core can so give a thread budget after
+   budget; that is the authority it is.
+4. *A thread told of other words loses its place*: it joins the tail of its queue.
+   Simpler than changing the words under a running thread, and bounded.
+5. *Being out of time is the context's*, whoever is bound to it and whether anyone
+   is: it stays on its core's timer until the period ends. A deleted context leaves
+   nothing there.
+6. *The core is compared only for a context with a budget.* A context with time
+   without an end that is moved to another core while its thread runs keeps running
+   where it is until it leaves the core, as before this step.
 
 ## 9. Power
 

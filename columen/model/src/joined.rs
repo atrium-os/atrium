@@ -192,6 +192,11 @@ struct Run {
     /// not read from the address space again at each access (review
     /// finding C-K2a-1).
     root: (ObjId, u64),
+    /// The SchedContext whose budget the thread runs on, with the
+    /// budget, the period and the core the core read there when it
+    /// took the thread. `None` for time without an end, which no
+    /// core counts.
+    time: Option<(ObjId, u64, (u64, u64), u8)>,
 }
 
 /// A kernel call: an operation of the capability model.
@@ -442,6 +447,15 @@ pub enum KernelCall {
         control: SlotRef,
         sched: SlotRef,
         time: bool,
+        core: u8,
+    },
+    /// `SchedControl.Configure` with a budget and a period (kernel
+    /// spec §8.2).
+    ConfigureBudget {
+        control: SlotRef,
+        sched: SlotRef,
+        budget: u64,
+        period: u64,
         core: u8,
     },
 }
@@ -1171,6 +1185,9 @@ pub struct Joined<const O: usize, const CN: usize, const K: usize> {
     /// With queues: the interrupt that tells a core to set its timer
     /// again is on its way to it.
     retime: [bool; K],
+    /// The count from which each core has yet to take what its
+    /// thread ran from that thread's budget.
+    since: [u64; K],
     /// With queues: how many threads the last step stopped for having
     /// nowhere to run.
     stood_down: u8,
@@ -1231,6 +1248,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             told: [false; K],
             armed: [None; K],
             retime: [false; K],
+            since: [0; K],
             stood_down: 0,
         }
     }
@@ -1804,6 +1822,13 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 time,
                 core,
             } => done(caps.configure_sched_on(control, sched, time, core)),
+            KernelCall::ConfigureBudget {
+                control,
+                sched,
+                budget,
+                period,
+                core,
+            } => done(caps.configure_budget(control, sched, budget, period, core)),
         }
     }
 
@@ -1909,6 +1934,32 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             }
             step => (None, self.step_as_told(step)?),
         };
+        // The core was in the kernel: what the thread it ran has run
+        // since the core last counted is taken from its budget
+        // (kernel spec §8.2), whether it still runs there or not. A
+        // thread whose budget has ended leaves the core as by
+        // `Yield`. A touch of memory is no entry.
+        let entered = !matches!(step, JoinStep::Touch { .. } | JoinStep::CachedTouch { .. });
+        if let Some((core, was)) = core
+            .filter(|_| entered)
+            .and_then(|c| Some((c, (*ran.get(c)?)?)))
+        {
+            let now = self.caps.now();
+            let since = self.since.get_mut(core).ok_or(JoinError::Internal)?;
+            let used = now.saturating_sub(*since);
+            *since = now;
+            let there = self.caps.objs.get(usize::from(was.thread.0));
+            if there.is_some_and(|o| o.born == was.thread_born) {
+                let ended = self
+                    .caps
+                    .charge(was.thread, used)
+                    .map_err(|_| JoinError::Internal)?;
+                let run = self.running.get_mut(core).ok_or(JoinError::Internal)?;
+                if ended && run.is_some_and(|r| r.thread == was.thread) {
+                    *run = None;
+                }
+            }
+        }
         // A thread a core stopped running joins behind whatever the
         // step made ready.
         for (core, was) in ran.iter().enumerate() {
@@ -1976,7 +2027,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         // earliest deadline this step made earlier is told, and sets
         // its own when it hears.
         for core in 0..K {
-            let want = u8::try_from(core).ok().and_then(|c| self.caps.timer_of(c));
+            let want = self.wants(core);
             let stays = self.is_waiting(core);
             let armed = self.armed.get_mut(core).ok_or(JoinError::Internal)?;
             if actor == Some(core) {
@@ -2071,7 +2122,12 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             space,
             space_born: born(space).ok_or(JoinError::Internal)?,
             root,
+            time: Self::counted(&self.caps, t),
         };
+        // A period of its budget starts, if none runs, and the core
+        // counts from now.
+        self.caps.begins(t).map_err(|_| JoinError::Internal)?;
+        *self.since.get_mut(core).ok_or(JoinError::Internal)? = self.caps.now();
         *self.running.get_mut(core).ok_or(JoinError::Internal)? = Some(run);
         // The registers of whatever ran here before are saved to
         // its thread, and this thread's are loaded.
@@ -3184,13 +3240,42 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         // nobody keeps. A core that waits in a call is in the kernel
         // and sets its timer when it leaves.
         for core in 0..K {
-            let want = u8::try_from(core).ok().and_then(|c| self.caps.timer_of(c));
+            let want = self.wants(core);
             let late = want.is_some_and(|w| self.armed(core).is_none_or(|a| w < a));
             if late && !self.is_retimed(core) && !self.is_waiting(core) {
                 return Err(JoinBroken::LostDeadline);
             }
         }
         Ok(())
+    }
+
+    /// The SchedContext the thread runs on, if it has a budget, as
+    /// a core reads it when it takes the thread.
+    fn counted(caps: &State<O, CN>, thread: ObjId) -> Option<(ObjId, u64, (u64, u64), u8)> {
+        let (sched, born) = caps.objs.get(usize::from(thread.0))?.sched?;
+        let slice = caps.slice_of(sched)?;
+        let core = caps.objs.get(usize::from(sched.0))?.core;
+        Some((sched, born, slice, core))
+    }
+
+    /// What the core's timer is to be set for: the earliest of the
+    /// deadlines it keeps and the count at which the budget of the
+    /// thread it runs ends. `None` for neither.
+    #[must_use]
+    pub fn wants(&self, core: usize) -> Option<u64> {
+        let kept = u8::try_from(core).ok().and_then(|c| self.caps.timer_of(c));
+        let run = self.running.get(core).copied().flatten();
+        let ends = run.and_then(|r| {
+            let (sched, ..) = r
+                .time
+                .filter(|t| Self::counted(&self.caps, r.thread) == Some(*t))?;
+            let left = self.caps.left_of(sched)?;
+            self.since.get(core)?.checked_add(left)
+        });
+        match (kept, ends) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// Whether this thread object still has a capability.
@@ -3209,10 +3294,15 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 .get(usize::from(id.0))
                 .is_some_and(|o| o.kind.is_some() && o.born == born)
         };
+        // Its budget is the one the core read: other words (another
+        // budget, period or core, or another SchedContext) are told
+        // to the core like a stop, so that it counts and sets its
+        // timer by them (review finding C-T-5).
         same(r.thread, r.thread_born)
             && same(r.space, r.space_born)
             && caps.can_run(r.thread)
             && caps.thread_space(r.thread) == Some(r.space)
+            && Self::counted(caps, r.thread) == r.time
     }
 
     /// Whether the root the core loaded for the thread is still the top

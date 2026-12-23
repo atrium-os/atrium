@@ -4045,6 +4045,15 @@ Review of 2de36fe (no High). Asked for and built:
     interrupt both in service where a core waits is answered in
     the image's loop, timer first, and is checked by no test on
     the host (owed: a boot test case).
+  - **Budgets in the model (mine, 2026-12-23; not reviewed).**
+    Kernel spec §8.2 "As built in the model": a budget and a
+    period for each SchedContext, cores that charge the thread
+    they run and set their timer for the end of its budget, a
+    context out of time on its core's timer until its period
+    ends, other words told to the core that runs the thread by
+    the record a stop uses (C-T-5). 12 tests, 20 of 20 planted
+    faults. Six choices listed there for the review, among them
+    that time without an end is kept.
   - **Budgets, a design note (mine, 2026-12-23; reviewed).** Kernel
     spec §8.2. The seam of two budgets back to back is taken for
     this version; a thread pays for its own calls and not for an

@@ -215,6 +215,15 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         s.until.map(|(until, _)| until)
     }
 
+    /// The SchedContext the thread is bound to.
+    #[must_use]
+    pub fn sched_of(&self, thread: ObjId) -> Option<ObjId> {
+        let t = self.objs.get(usize::from(thread.0))?;
+        (t.kind == Some(Kind::Thread))
+            .then_some(t.sched)?
+            .map(|(s, _)| s)
+    }
+
     /// The thread's SchedContext, if it has a budget.
     fn counted(&self, thread: ObjId) -> Option<ObjId> {
         let (sched, _) = self.objs.get(usize::from(thread.0))?.sched?;

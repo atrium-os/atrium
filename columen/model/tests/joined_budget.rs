@@ -1,0 +1,362 @@
+//! Budgets among several cores (kernel spec §8.2): a core takes what
+//! its thread ran from the thread's budget whenever it is in the
+//! kernel, its timer is set for the end of that budget, a thread
+//! whose budget ended leaves the core, and other words for a budget
+//! reach the core that runs the thread before the call is over.
+#![allow(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::panic
+)]
+
+use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+use columen_model::{
+    JoinBroken, JoinError, JoinOutcome, JoinRules, JoinStep, Joined, KernelCall as Call, Kind,
+    ObjId, Rights, SlotAddr, SlotRef, State,
+};
+
+const CN: usize = 24;
+type S = State<18, CN>;
+type J<const K: usize> = Joined<18, CN, K>;
+
+const fn slot(cnode: ObjId, index: u16) -> SlotRef {
+    SlotRef { cnode, index }
+}
+const fn root(index: u16) -> SlotRef {
+    slot(S::ROOT_CNODE, index)
+}
+const fn own(index: u16) -> SlotAddr {
+    SlotAddr { via: None, index }
+}
+// The root CNode, which is every thread's root: three threads, their
+// time, one address space with a table, a second without, and a
+// notification with a capability that only signals.
+const A: u16 = 2;
+const B: u16 = 3;
+const C: u16 = 4;
+const TIME_A: u16 = 5;
+const TIME_B: u16 = 6;
+const TIME_C: u16 = 7;
+const SPACE: u16 = 8;
+const TABLE: u16 = 9;
+const BARE: u16 = 10;
+const NTFN: u16 = 11;
+const BELL: u16 = 12;
+const OTHER: u16 = 13;
+const SPARE: u16 = 14;
+
+fn obj(s: &S, r: SlotRef) -> ObjId {
+    s.cap(r).unwrap().unwrap().obj
+}
+
+/// A and B have their time on core 0, C on core 1, each without an
+/// end until a test says otherwise. Nothing runs yet.
+fn world(budgets: &[(u16, u64, u64, u8)]) -> S {
+    let mut s = S::boot_with_sched(18).unwrap();
+    let u = S::BOOT_UNTYPED_SLOT;
+    s.retype(u, Kind::Thread, 0, &[root(A), root(B), root(C)])
+        .unwrap();
+    let times = [root(TIME_A), root(TIME_B), root(TIME_C), root(SPARE)];
+    s.retype(u, Kind::SchedContext, 0, &times).unwrap();
+    s.retype(u, Kind::AddressSpace, 0, &[root(SPACE), root(BARE)])
+        .unwrap();
+    s.retype(u, Kind::PageTable, 0, &[root(TABLE)]).unwrap();
+    s.map_table(root(TABLE), root(SPACE)).unwrap();
+    s.retype(u, Kind::Notification, 0, &[root(NTFN), root(OTHER)])
+        .unwrap();
+    s.mint(root(NTFN), root(BELL), Rights::WRITE, 0x40).unwrap();
+    let control = S::sched_control_slot();
+    for (thread, time, core) in [(A, TIME_A, 0), (B, TIME_B, 0), (C, TIME_C, 1)] {
+        s.set_space(root(thread), root(SPACE)).unwrap();
+        s.set_root(root(thread), S::ROOT_CNODE_SLOT, 0).unwrap();
+        s.bind_sched(root(thread), root(time)).unwrap();
+        s.configure_sched_on(control, root(time), true, core)
+            .unwrap();
+        s.resume(root(thread)).unwrap();
+    }
+    for (time, budget, period, core) in budgets {
+        s.configure_budget(control, root(*time), *budget, *period, *core)
+            .unwrap();
+    }
+    s.check().unwrap();
+    s
+}
+
+fn ids(s: &S) -> [ObjId; 3] {
+    [obj(s, root(A)), obj(s, root(B)), obj(s, root(C))]
+}
+
+fn started(budgets: &[(u16, u64, u64, u8)], rules: JoinRules) -> J<2> {
+    let mut m = J::<2>::new(world(budgets), rules).with_queues();
+    step(&mut m, JoinStep::Take { core: 0 });
+    step(&mut m, JoinStep::Take { core: 1 });
+    m.check().unwrap();
+    m
+}
+
+fn step<const K: usize>(m: &mut J<K>, step: JoinStep) -> JoinOutcome {
+    m.step(step).unwrap()
+}
+fn call<const K: usize>(m: &mut J<K>, core: usize, call: Call) -> JoinOutcome {
+    step(m, JoinStep::Call { core, call })
+}
+fn to<const K: usize>(m: &mut J<K>, to: u64) {
+    step(m, JoinStep::Advance { to });
+}
+
+const SIGNAL: Call = Call::Signal { via: root(BELL) };
+const fn wait(deadline: u64) -> Call {
+    Call::WaitUntil {
+        at: own(NTFN),
+        deadline,
+    }
+}
+fn budget(sched: u16, budget: u64, period: u64, core: u8) -> Call {
+    Call::ConfigureBudget {
+        control: S::sched_control_slot(),
+        sched: root(sched),
+        budget,
+        period,
+        core,
+    }
+}
+const NOT_NOW: Result<JoinOutcome, JoinError> = Err(JoinError::NotEnabled);
+
+/// Two threads of one core whose budget is their period take turns:
+/// the timer is set for the end of the budget of the one that runs,
+/// fires there and not before, and that one joins the tail of the
+/// queue with its budget whole.
+#[test]
+fn threads_whose_budget_is_their_period_take_turns_by_the_timer() {
+    let mut m = started(&[(TIME_A, 10, 10, 0), (TIME_B, 10, 10, 0)], JoinRules::SPEC);
+    let [a, b, _] = ids(m.caps());
+    assert_eq!(m.running(0), Some(a));
+    assert_eq!((m.armed(0), m.armed(1)), (Some(10), None));
+    to(&mut m, 9);
+    assert_eq!(m.step(JoinStep::Expire { core: 0 }), NOT_NOW);
+    to(&mut m, 10);
+    step(&mut m, JoinStep::Expire { core: 0 });
+    m.check().unwrap();
+    assert_eq!(m.running(0), Some(b));
+    assert_eq!(m.caps().queued_on(a), Some(0));
+    assert_eq!(m.caps().left_of(obj(m.caps(), root(TIME_A))), Some(10));
+    assert_eq!(m.armed(0), Some(20));
+    // The timer comes late: the next budget is counted from where
+    // the thread began to run, and ends at once.
+    to(&mut m, 23);
+    step(&mut m, JoinStep::Expire { core: 0 });
+    m.check().unwrap();
+    assert_eq!(m.running(0), Some(a));
+    assert_eq!(m.armed(0), Some(33));
+}
+
+/// A thread pays for its own calls as it makes them, and one whose
+/// budget has ended by the time it is in the kernel leaves the core
+/// there, timer or no timer.
+#[test]
+fn a_thread_is_charged_at_its_own_calls_and_leaves_when_nothing_is_left() {
+    let mut m = started(&[(TIME_A, 4, 10, 0)], JoinRules::SPEC);
+    let [a, b, _] = ids(m.caps());
+    let time = obj(m.caps(), root(TIME_A));
+    assert_eq!(m.armed(0), Some(4));
+    to(&mut m, 3);
+    call(&mut m, 0, SIGNAL);
+    m.check().unwrap();
+    assert_eq!(m.caps().left_of(time), Some(1));
+    assert_eq!((m.running(0), m.armed(0)), (Some(a), Some(4)));
+    to(&mut m, 6);
+    call(&mut m, 0, SIGNAL);
+    m.check().unwrap();
+    // Out of time until its period ends, at 10: B runs, which has
+    // time without an end, and the timer is set for A's budget.
+    assert_eq!(m.running(0), Some(b));
+    assert!(!m.caps().can_run(a));
+    assert_eq!(m.caps().queued_on(a), None);
+    assert_eq!(m.caps().filled_at(time), Some(10));
+    assert_eq!(m.armed(0), Some(10));
+    to(&mut m, 10);
+    step(&mut m, JoinStep::Expire { core: 0 });
+    m.check().unwrap();
+    assert_eq!(m.caps().left_of(time), Some(4));
+    assert_eq!(m.caps().queued_on(a), Some(0));
+    assert_eq!((m.running(0), m.armed(0)), (Some(b), None));
+    // A's next period starts when it runs again, at 15.
+    to(&mut m, 15);
+    step(&mut m, JoinStep::Yield { core: 0 });
+    m.check().unwrap();
+    assert_eq!((m.running(0), m.armed(0)), (Some(a), Some(19)));
+}
+
+/// The only thread of a core, out of time: the core halts and its
+/// timer wakes it when the period ends.
+#[test]
+fn a_core_whose_only_thread_is_out_of_time_halts_until_the_period_ends() {
+    let mut m = started(&[(TIME_C, 3, 8, 1)], JoinRules::SPEC);
+    let [_, _, c] = ids(m.caps());
+    assert_eq!((m.running(1), m.armed(1)), (Some(c), Some(3)));
+    to(&mut m, 3);
+    step(&mut m, JoinStep::Expire { core: 1 });
+    m.check().unwrap();
+    assert_eq!(m.running(1), None);
+    assert!(m.is_idle(1));
+    assert_eq!(m.armed(1), Some(8));
+    step(&mut m, JoinStep::Halt { core: 1 });
+    m.check().unwrap();
+    to(&mut m, 8);
+    step(&mut m, JoinStep::Expire { core: 1 });
+    m.check().unwrap();
+    assert_eq!((m.running(1), m.armed(1)), (Some(c), Some(11)));
+}
+
+/// Other words for the budget of a thread that another core runs
+/// (review finding C-T-5): the call waits for that core, which stops
+/// running the thread by the old words, and takes it again by the
+/// new ones. A budget that never ended is ended this way.
+#[test]
+fn other_words_for_a_budget_reach_the_core_that_runs_the_thread() {
+    let mut m = started(&[], JoinRules::SPEC);
+    let [a, _, c] = ids(m.caps());
+    assert_eq!((m.running(0), m.running(1)), (Some(a), Some(c)));
+    assert_eq!(m.armed(1), None);
+    to(&mut m, 5);
+    assert_eq!(
+        call(&mut m, 0, budget(TIME_C, 2, 6, 1)),
+        JoinOutcome::Waiting
+    );
+    m.check().unwrap();
+    assert_eq!(m.running(1), Some(c));
+    step(&mut m, JoinStep::Serve { core: 1 });
+    m.check().unwrap();
+    // It runs again at once, a period from now with two counts.
+    assert_eq!((m.running(1), m.armed(1)), (Some(c), Some(7)));
+    assert_eq!(
+        step(&mut m, JoinStep::Resume { core: 0 }),
+        JoinOutcome::Done
+    );
+    m.check().unwrap();
+    // The same words again are no change, and nobody is asked.
+    assert_eq!(call(&mut m, 0, budget(TIME_C, 2, 6, 1)), JoinOutcome::Done);
+    // Its time taken while it runs there.
+    assert_eq!(
+        call(&mut m, 0, budget(TIME_C, 0, 6, 1)),
+        JoinOutcome::Waiting
+    );
+    step(&mut m, JoinStep::Serve { core: 1 });
+    m.check().unwrap();
+    assert_eq!(m.running(1), None);
+    assert_eq!(m.armed(1), None);
+}
+
+/// Without the timer set for the end of a budget, nothing takes the
+/// core from the thread: the rule that a count a core keeps has a
+/// timer set for it says so.
+#[test]
+fn a_core_that_does_not_set_its_timer_for_a_budget_breaks_the_rule() {
+    let rules = JoinRules {
+        arm_own: false,
+        ..JoinRules::SPEC
+    };
+    let mut m = J::<2>::new(world(&[(TIME_A, 10, 10, 0)]), rules).with_queues();
+    step(&mut m, JoinStep::Take { core: 0 });
+    assert_eq!(m.check(), Err(JoinBroken::LostDeadline));
+}
+
+fn key<T: Hash>(t: &T) -> u64 {
+    let mut h = DefaultHasher::new();
+    t.hash(&mut h);
+    h.finish()
+}
+
+/// Every order of the steps below from a started world with budgets,
+/// to a depth. Returns the states seen, the first rule broken, and
+/// what was seen: a budget ending by the timer, one ending at a
+/// call, a context filled again by the timer, and a call that
+/// waited for the core that runs the thread.
+fn explore(rules: JoinRules, depth: usize) -> (usize, Option<JoinBroken>, [bool; 4]) {
+    let mut steps = Vec::new();
+    for to in [1, 2, 4] {
+        steps.push(JoinStep::Advance { to });
+    }
+    for core in 0..2 {
+        steps.push(JoinStep::Halt { core });
+        steps.push(JoinStep::Expire { core });
+        steps.push(JoinStep::Retime { core });
+        steps.push(JoinStep::Serve { core });
+        steps.push(JoinStep::Resume { core });
+        steps.push(JoinStep::Yield { core });
+        for call in [
+            SIGNAL,
+            wait(3),
+            budget(TIME_A, 1, 4, 0),
+            budget(TIME_C, 1, 3, 1),
+            budget(TIME_C, 0, 3, 1),
+            Call::Suspend { thread: root(B) },
+        ] {
+            steps.push(JoinStep::Call { core, call });
+        }
+    }
+    let first = started(&[(TIME_A, 2, 4, 0), (TIME_B, 2, 2, 0)], rules);
+    let times = [TIME_A, TIME_B, TIME_C].map(|t| obj(first.caps(), root(t)));
+    let mut seen = HashSet::from([key(&first)]);
+    let mut level = vec![first];
+    let mut saw = [false; 4];
+    for _ in 0..depth {
+        let mut next = Vec::new();
+        for m in &level {
+            for step in &steps {
+                let mut n = m.clone();
+                let Ok(outcome) = n.step(*step) else {
+                    continue;
+                };
+                if let Err(broken) = n.check() {
+                    return (seen.len(), Some(broken), saw);
+                }
+                // After a look the timer is set for what the core
+                // keeps and for nothing else.
+                if let JoinStep::Expire { core } = *step {
+                    assert_eq!(n.armed(core), n.wants(core), "after a look");
+                }
+                let out = |m: &J<2>| times.map(|t| m.caps().filled_at(t).is_some());
+                let (was, is) = (out(m), out(&n));
+                let ended = (0..3).any(|i| !was[i] && is[i]);
+                saw[0] |= ended && matches!(step, JoinStep::Expire { .. });
+                saw[1] |= ended && matches!(step, JoinStep::Call { .. });
+                let filled = (0..3).any(|i| was[i] && !is[i]);
+                saw[2] |= filled && matches!(step, JoinStep::Expire { .. });
+                let asked = matches!(
+                    step,
+                    JoinStep::Call {
+                        call: Call::ConfigureBudget { .. },
+                        ..
+                    }
+                );
+                saw[3] |= asked && outcome == JoinOutcome::Waiting;
+                if seen.insert(key(&n)) {
+                    next.push(n);
+                }
+            }
+        }
+        level = next;
+    }
+    (seen.len(), None, saw)
+}
+
+#[test]
+fn no_order_of_calls_budgets_and_time_breaks_a_rule() {
+    let (states, broken, saw) = explore(JoinRules::SPEC, 5);
+    assert_eq!(broken, None);
+    println!("{states} states");
+    assert!(states > 2000, "{states}");
+    assert_eq!(saw, [true; 4]);
+    // The end of a budget is the acting core's own to set its timer
+    // for: no other core's call makes it earlier without a record.
+    let rules = JoinRules {
+        arm_own: false,
+        ..JoinRules::SPEC
+    };
+    let (_, broken, _) = explore(rules, 5);
+    assert_eq!(broken, Some(JoinBroken::LostDeadline));
+}

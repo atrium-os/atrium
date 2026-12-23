@@ -36,7 +36,6 @@ struct W {
     s: S,
     bx: ObjId,
     t: [ObjId; 3],
-    n: [ObjId; 3],
 }
 
 impl W {
@@ -81,7 +80,6 @@ fn world() -> W {
     s.check().unwrap();
     W {
         t: THREADS.map(|i| obj(&s, root(i))),
-        n: BELLS.map(|i| obj(&s, at(i))),
         bx,
         s,
     }
@@ -215,6 +213,10 @@ fn a_thread_that_did_not_run_has_one_budget_and_no_more() {
     w.s.advance(1000).unwrap();
     w.s.begins(w.t[0]).unwrap();
     assert_eq!(w.s.left_of(w.time(0)), Some(10));
+    // The period it runs in began when it ran, at 1000: it is on no
+    // grid counted from the periods before.
+    assert_eq!(w.s.charge(w.t[0], 10), Ok(true));
+    assert_eq!(w.s.filled_at(w.time(0)), Some(1040));
     w.s.check().unwrap();
 }
 
@@ -225,21 +227,17 @@ fn a_thread_that_did_not_run_has_one_budget_and_no_more() {
 fn a_look_fills_budgets_and_ends_waits_in_one_order_and_bound() {
     assert_eq!(MOST_EXPIRED, 2);
     let mut w = world();
-    for who in [0, 1] {
-        w.configure(who, 5, 30 + 10 * who as u64, 0).unwrap();
+    for (who, period) in [(0, 30), (1, 40)] {
+        w.configure(who, 5, period, 0).unwrap();
         w.s.begins(w.t[who]).unwrap();
         assert_eq!(w.s.charge(w.t[who], 5), Ok(true));
     }
-    let named = SlotAddr {
-        via: None,
-        index: BELLS[2],
-    };
-    assert_eq!(w.s.wait_until(w.t[2], named, 35), Ok(Waited::Waits));
+    assert_eq!(w.waits(2, 35), Ok(Waited::Waits));
     assert_eq!(w.s.timer_of(0), Some(30));
     w.s.advance(50).unwrap();
     assert_eq!(w.s.expire(0), Ok(2));
     assert!(w.s.can_run(w.t[0]));
-    assert!(!matches!(w.s.wait_of(w.t[2]), Some(Wait::Notified { .. })));
+    assert!(!w.waiting(2));
     assert!(!w.s.can_run(w.t[1]));
     assert_eq!(w.s.timer_of(0), Some(40));
     assert_eq!(w.s.expire(0), Ok(1));
