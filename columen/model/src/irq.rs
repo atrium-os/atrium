@@ -16,7 +16,8 @@
 //!   copy, and the handler is bound to nothing from that step on, for
 //!   good: a driver that loses a device loses its interrupts (review
 //!   finding C-H5-32). It holds the notification's capability the
-//!   same way, and without it delivers nothing.
+//!   same way, takes one once, and is unbound for good when that
+//!   goes too.
 //! - **The kernel chooses the vector.** A core's vectors go round, so
 //!   one given back is the last to be given again.
 //! - **An arrival sets the notification once.** Until the driver
@@ -282,12 +283,12 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// `IRQHandler.SetNotification`: arrivals signal this notification
     /// from now on, with the bits of the capability's badge. Needs
     /// WRITE on both. The handler gets a child copy of the
-    /// capability, in place of any earlier one, and counts as
-    /// acknowledged.
+    /// capability, once: whoever revokes it unbinds the handler.
     ///
     /// # Errors
     /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`; `NotMapped`
     /// for a handler that is bound to nothing any more;
+    /// `AlreadyBound` for one that has a notification;
     /// `RevokeInProgress` and `TooDeep` as for a copy. A refused call
     /// changes nothing.
     pub fn set_notification(
@@ -301,12 +302,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             return Err(Error::NotMapped);
         }
         let own = Self::handler_notification_slot(hcap.obj);
-        let mut next = self.clone();
-        if next.slot(own)?.cap.is_some() {
-            next.clear_leaf(own)?;
+        if self.slot(own)?.cap.is_some() {
+            return Err(Error::AlreadyBound);
         }
+        let mut next = self.clone();
         next.derive_into(notification, own, Rights::WRITE, None, None, None)?;
-        next.acknowledge(hcap.obj)?;
         *self = next;
         Ok(())
     }
@@ -336,12 +336,10 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     }
 
     /// One of a handler's own slots is being emptied: without the
-    /// device's capability it is bound to nothing, for good; without
-    /// the notification's it has nothing pending.
+    /// device's capability, or the notification's, it is bound to
+    /// nothing, for good.
     pub(crate) fn handler_lost(&mut self, slot: SlotRef) -> Result<(), Error> {
-        if slot == Self::handler_device_slot(slot.cnode) {
-            self.obj_mut(slot.cnode)?.irq = None;
-        }
+        self.obj_mut(slot.cnode)?.irq = None;
         self.acknowledge(slot.cnode).map(|_| ())
     }
 

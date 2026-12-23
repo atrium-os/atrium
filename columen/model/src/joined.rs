@@ -711,6 +711,11 @@ pub struct JoinRules {
     /// handler until the record is retired: until then the IOMMU may
     /// send the old handler's interrupts to it.
     pub vector_waits: bool,
+    /// No handler is made for a group while a record that took one
+    /// out of the group's table is not retired, or one that changed
+    /// where the group stands is unanswered by the IOMMU: what the
+    /// IOMMU remembers of an index would stand for the new handler.
+    pub entry_waits: bool,
 }
 
 impl JoinRules {
@@ -734,6 +739,7 @@ impl JoinRules {
         bounded_take: true,
         irq_waits: true,
         vector_waits: true,
+        entry_waits: true,
     };
 }
 
@@ -806,8 +812,8 @@ pub enum JoinBroken {
     /// returned.
     StaleInterrupt,
     /// The IOMMU remembers an entry of a handler that is gone, and the
-    /// entry's vector is another handler's now: a device fires a
-    /// handler that was never its group's to fire.
+    /// entry's vector is another handler's now (a device fires a
+    /// handler that was never its group's to fire), or its index is.
     CrossedInterrupt,
     /// Records, requests and the cores' states disagree.
     Requests,
@@ -2596,9 +2602,11 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         }
         let by = self.running(core);
         // A handler is made only when the IOMMU has answered every
-        // record that changed its group's table, and its vector is
-        // one that no record keeps: until a record is retired the
-        // IOMMU may send to the vector what was the old handler's.
+        // record that changed where its group stands, when every
+        // record that took a handler out of the group's table is
+        // retired, and its vector is one that no record keeps: until
+        // a record is retired the IOMMU may send to the vector what
+        // was the old handler's.
         if let KernelCall::IssueHandler { dst, .. } = call {
             let mut tried = self.caps.clone();
             let made = Self::apply(&mut tried, call, by)
@@ -2608,8 +2616,10 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             if let Some(irq) = made {
                 let mut records = self.records.iter().flatten();
                 let waits = self.rules.vector_waits;
+                let entry = self.rules.entry_waits;
                 if records.any(|r| {
-                    (r.iommu && r.names_group(usize::from(irq.group)))
+                    let unbinds = r.handlers.iter().any(Option::is_some);
+                    (entry && (r.iommu || unbinds) && r.names_group(usize::from(irq.group)))
                         || (waits && r.keeps_vector(irq.core, irq.vector))
                 }) {
                     return Ok(JoinOutcome::Busy);
@@ -3248,7 +3258,13 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 .and_then(|row| row.get(usize::from(e.vector)))
                 .copied()
                 .flatten();
-            if now.is_some_and(|other| other != e.handler) {
+            // Nor is the entry's place in the table another
+            // handler's already: what the IOMMU remembers of the
+            // index would go on standing for the new one.
+            let again = self.caps.objs.iter().any(|o| {
+                o.kind == Some(Kind::IrqHandler) && o.irq.is_some_and(|i| i.spans(e.group, e.index))
+            });
+            if again || now.is_some_and(|other| other != e.handler) {
                 return Err(JoinBroken::CrossedInterrupt);
             }
         }

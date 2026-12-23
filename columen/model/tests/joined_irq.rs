@@ -307,18 +307,35 @@ fn a_vector_is_given_again_only_when_the_record_is_retired() {
     }
 }
 
-/// A group's entry is given again only when the IOMMU has answered.
+/// A group's entry is given again only when the record that took
+/// the last handler out is retired: until the IOMMU has answered,
+/// what it remembers of the index would stand for the new handler.
 #[test]
-fn an_entry_is_given_again_only_when_the_iommu_has_answered() {
-    let mut m = bound(2, JoinRules::SPEC);
-    assert_eq!(call(&mut m, 0, delete(HANDLER)), JoinOutcome::Waiting);
-    let again = issue(&m, DRIVER, HANDLER);
-    assert_eq!(call(&mut m, TARGET, again), JoinOutcome::Busy);
-    assert_eq!(m.step(JoinStep::IommuServe), STEPPED);
-    assert_eq!(call(&mut m, TARGET, again), JoinOutcome::Done);
-    // Its vector is the other one: they go round.
-    assert_eq!(m.caps().irq_of(id(&m, HANDLER)).unwrap().vector, 1);
-    m.check().unwrap();
+fn an_entry_is_given_again_only_when_the_record_is_retired() {
+    for waits in [true, false] {
+        let rules = JoinRules {
+            entry_waits: waits,
+            ..JoinRules::SPEC
+        };
+        let mut m = bound(2, rules);
+        assert_eq!(m.step(fire(0)), STEPPED);
+        assert_eq!(call(&mut m, 0, delete(HANDLER)), JoinOutcome::Waiting);
+        let again = issue(&m, DRIVER, HANDLER);
+        if !waits {
+            assert_eq!(call(&mut m, TARGET, again), JoinOutcome::Done);
+            assert_eq!(m.check(), Err(JoinBroken::CrossedInterrupt));
+            continue;
+        }
+        assert_eq!(call(&mut m, TARGET, again), JoinOutcome::Busy);
+        assert_eq!(m.step(JoinStep::IommuServe), STEPPED);
+        assert_eq!(call(&mut m, TARGET, again), JoinOutcome::Busy);
+        assert_eq!(m.step(JoinStep::Serve { core: TARGET }), STEPPED);
+        assert_eq!(m.step(JoinStep::Resume { core: 0 }), Ok(JoinOutcome::Done));
+        assert_eq!(call(&mut m, TARGET, again), JoinOutcome::Done);
+        // Its vector is the other one: they go round.
+        assert_eq!(m.caps().irq_of(id(&m, HANDLER)).unwrap().vector, 1);
+        m.check().unwrap();
+    }
 }
 
 #[test]
@@ -541,6 +558,14 @@ fn without_a_rule_a_short_interleaving_breaks() {
     let seen = explore(bound(1, rules), 4);
     let (broken, path) = seen.broken.unwrap();
     println!("vector_waits: {broken:?} after {path:?}");
+    assert_eq!(broken, JoinBroken::CrossedInterrupt);
+    let rules = JoinRules {
+        entry_waits: false,
+        ..JoinRules::SPEC
+    };
+    let seen = explore(bound(2, rules), 4);
+    let (broken, path) = seen.broken.unwrap();
+    println!("entry_waits: {broken:?} after {path:?}");
     assert_eq!(broken, JoinBroken::CrossedInterrupt);
 }
 

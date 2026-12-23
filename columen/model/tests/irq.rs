@@ -308,40 +308,40 @@ fn a_handler_without_a_notification_delivers_nothing() {
     assert_eq!(w.s.ack(h), Ok(false));
     assert!(matches!(w.s.fire(0, 3), Ok(Fired::Delivered(..))));
     w.s.check().unwrap();
-    // Whoever revokes the notification takes the copy, and what was
-    // pending with it.
-    assert_eq!(w.s.revoke(root(NTFN), BIG), Ok(Progress::Done));
-    w.s.check().unwrap();
-    let id = w.handler(HANDLER);
-    assert_eq!(w.s.irq_state(id), Some((false, 0, false)));
-    assert_eq!(w.s.fire(0, 3), Ok(Fired::Refused));
-    // It is still bound, and takes another notification.
-    assert!(w.s.irq_of(id).is_some());
-    ok(w.s.mint(root(NTFN), n, Rights::ALL, 1 << 7));
-    ok(w.s.set_notification(h, n));
-    assert!(matches!(w.s.fire(0, 3), Ok(Fired::Delivered(..))));
-    assert_eq!(w.s.bits_of(w.n) & (1 << 7), 1 << 7);
-    w.s.check().unwrap();
 }
 
+/// A handler takes one notification, once. Whoever revokes it
+/// unbinds the handler for good, as whoever revokes the device does.
 #[test]
-fn a_second_notification_takes_the_place_of_the_first() {
+fn a_handler_takes_one_notification_and_is_unbound_when_it_goes() {
     let mut w = bound();
     let (h, n) = (w.at(HANDLER), w.at(BADGED));
+    let id = w.handler(HANDLER);
     assert!(matches!(w.s.fire(0, 3), Ok(Fired::Delivered(..))));
-    // No badge: bit 0.
     ok(w.s.copy(root(NTFN), w.at(THIRD), Rights::ALL));
-    let plain = w.at(THIRD);
-    ok(w.s.set_notification(h, plain));
+    let before = w.s.clone();
+    assert_eq!(
+        w.s.set_notification(h, w.at(THIRD)),
+        Err(Error::AlreadyBound)
+    );
+    assert!(w.s == before);
+    assert_eq!(w.s.revoke(root(NTFN), BIG), Ok(Progress::Done));
     w.s.check().unwrap();
-    // The handler counts as answered.
-    assert_eq!(w.s.irq_state(w.handler(HANDLER)), Some((false, 0, false)));
+    assert_eq!(w.s.irq_of(id), None);
+    assert_eq!(w.s.irq_state(id), Some((false, 0, false)));
+    assert_eq!(w.s.fire(0, 3), Ok(Fired::Refused));
+    assert_eq!(w.s.ack(h), Err(Error::NotMapped));
+    ok(w.s.mint(root(NTFN), n, Rights::ALL, 1 << 7));
+    assert_eq!(w.s.set_notification(h, n), Err(Error::NotMapped));
+    // The entry is free for a new handler, which takes the new
+    // capability.
+    ok(w.issue(3, 1, SECOND));
+    ok(w.s.set_notification(w.at(SECOND), n));
     assert!(matches!(w.s.fire(0, 3), Ok(Fired::Delivered(..))));
-    assert_eq!(w.s.bits_of(w.n), (1 << 4) | 1);
-    // Revoking the first capability now takes nothing from it.
-    assert_eq!(w.s.delete(n, BIG), Ok(Progress::Done));
-    assert_eq!(w.s.ack(h), Ok(false));
-    assert!(matches!(w.s.fire(0, 3), Ok(Fired::Delivered(..))));
+    assert_eq!(w.s.bits_of(w.n) & (1 << 7), 1 << 7);
+    // Deleting the unbound handler lets go of the device's copy it
+    // still held.
+    assert_eq!(w.s.delete(h, BIG), Ok(Progress::Done));
     w.s.check().unwrap();
 }
 
