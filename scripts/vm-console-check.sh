@@ -49,14 +49,15 @@ xb frescod "--bin frescod"
 xb portcullis "-p portcullisd -p portcullis-cli -p opifex --bin portcullisd --bin portcullis --bin opifex --example home_probe"
 xb atrium-term-socket "--bin atrium-term-socket --example console_probe"
 xb stoa "-p stoa --bin stoad"
+xb horreum "--bin horreumd --bin backup"
 
 echo "=== install"
 B=/var/tmp/console
-V "pkill -x portcullisd; pkill -x frescod; pkill -x stoad; pkill -f atrium-term-socket; sleep 1; rm -rf $B; mkdir -p $B; chmod 755 $B"
+V "pkill -x portcullisd; pkill -x frescod; pkill -x stoad; pkill -x horreumd; pkill -f atrium-term-socket; sleep 1; rm -rf $B; mkdir -p $B; chmod 755 $B"
 for b in frescod/target/$TARGET/release/frescod portcullis/target/$TARGET/release/portcullisd portcullis/target/$TARGET/release/portcullis \
          portcullis/target/$TARGET/release/opifex portcullis/target/$TARGET/release/examples/home_probe \
          atrium-term-socket/target/$TARGET/release/atrium-term-socket atrium-term-socket/target/$TARGET/release/examples/console_probe \
-         stoa/target/$TARGET/release/stoad; do
+         stoa/target/$TARGET/release/stoad horreum/target/$TARGET/release/horreumd horreum/target/$TARGET/release/backup; do
     scp -q $K -P 2222 "$ROOT/$b" root@localhost:$B/ || { echo "copy $b failed"; echo "console: 1 failed"; exit 1; }
 done
 PSOCK=/atrium/sockets/portcullis/portcullis.sock
@@ -67,6 +68,8 @@ set -e
 install -m 0755 $B/portcullisd /usr/local/bin/portcullisd
 install -m 0755 $B/portcullis /usr/local/bin/portcullis
 install -m 0755 $B/opifex /usr/local/bin/opifex
+# Backup's command, which portcullisd puts in each console's toolbox.
+install -m 0755 $B/backup /usr/local/bin/backup
 test -f /root/of-key.pem || openssl ecparam -name prime256v1 -genkey -noout -out /root/of-key.pem
 mkdir -p /etc/atrium/publishers; openssl ec -in /root/of-key.pem -pubout -out /etc/atrium/publishers/of-gate.pem 2>/dev/null
 mk() { # id name binary-in-B entry-name extra-capabilities
@@ -93,6 +96,12 @@ daemon -f -o $B/stoad.log env STOA_CTL=/var/run/atrium/stoad.sock STOA_STATE=$B/
 sleep 1; chmod 600 /var/run/atrium/stoad.sock
 daemon -f -o $LOG env PORTCULLISD_FRESCO_ACTIVATION=$B/activation.sock /usr/local/bin/portcullisd --socket $PSOCK
 sleep 3; test -S $PSOCK; chmod 666 $PSOCK
+# horreumd, unjailed and with no one logged in: it answers every caller
+# "no one is logged in", which is enough to show a console reaches it.
+mkdir -p -m 755 /atrium/sockets/horreum; rm -f /atrium/sockets/horreum/horreum.sock
+daemon -f -o $B/horreumd.log env HORREUM_SOCKET=/atrium/sockets/horreum/horreum.sock $B/horreumd
+for i in \$(seq 1 20); do [ -S /atrium/sockets/horreum/horreum.sock ] && break; sleep 1; done
+chmod 666 /atrium/sockets/horreum/horreum.sock
 EOS
 [ $? = 0 ] && ok "portcullisd and the four apps installed" || { bad "setup: $(V "tail -3 $LOG")"; echo "console: $fails failed"; exit 1; }
 V "su -m alice -c 'portcullis policy grant $STAY; portcullis policy grant $SYS' >/dev/null 2>&1"
@@ -167,6 +176,15 @@ screen | grep -q "Documents" && bad "a person's folder is in reach" || ok "no pe
 typ "ls /home/alice /usr/local/bin
 "
 waitscreen "No such file" 20 && ok "not the host" || bad "host paths: $(screen)"
+# Backup from a console (backup.md §13.13): its command is in the toolbox
+# and its socket is shown read-only in the app's jail.
+check "Backup's socket is in the app's jail, read-only" "1" "$(V "mount -p | awk '\$2 == \"/var/lib/atrium/jails/$STAY/atrium/sockets/horreum\" && \$4 ~ /(^|,)ro(,|\$)/' | wc -l" | tr -d ' ')"
+typ "backup status
+"
+waitscreen "no one is logged in" 20 && ok "the console's backup command reaches horreumd" || bad "backup status: $(screen) / $(V "tail -3 $B/horreumd.log")"
+typ "backup restore x
+"
+waitscreen "Files" 20 && ok "backup restore only points to Settings and Files" || bad "backup restore: $(screen)"
 typ "cp /var/console-mark /atrium/console/x
 "
 waitscreen "Read-only" 20 && ok "the toolbox is read-only" || bad "toolbox write: $(screen)"
@@ -238,6 +256,6 @@ check "no console in stoad's session table" "0" "$(V "cat $B/stoa-state/meta.jso
 check "no console scrollback" "0" "$(V "find $B/stoa-state -name 'w*.txt' | wc -l" | tr -d ' ')"
 check "nor the mark it showed" "0" "$(V "grep -rl stay-mark $B/stoa-state | wc -l" | tr -d ' ')"
 
-V "pkill -f console_probe; pkill -f stay_probe; pkill -f atrium-term-socket; pkill -x stoad" >/dev/null 2>&1
+V "pkill -f console_probe; pkill -f stay_probe; pkill -f atrium-term-socket; pkill -x stoad; pkill -x horreumd" >/dev/null 2>&1
 echo "console: $fails failed"
 [ "$fails" -eq 0 ]

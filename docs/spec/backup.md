@@ -1128,7 +1128,16 @@ crate's tests build on Linux:
   replaced. A reply is refused by its header past 1 MiB. horreumd answers
   the command as the caller it is: the login shell sees every persona,
   and a persona's console sees only its own persona.
-- Consoles reach the socket once their jails mount it (B3).
+- Consoles (2026-12-23): when portcullisd opens an app's console it puts
+  the host's `/usr/local/bin/backup` in the console's toolbox (if it is
+  root's and writable by no one else) and mounts `/atrium/sockets/horreum`
+  read-only in the app's jail. horreumd answers the app's uid for its
+  persona only, so the app's own processes, which see the socket too while
+  it is mounted, get no more than the console. Workspaces don't get it.
+  `backup` is dynamically linked against what an Atrium app's root
+  carries, so it runs in a Rust app's console. `scripts/vm-console-check.sh`
+  checks the mount, `backup status` reaching horreumd and `backup restore`
+  pointing to Files.
 - 40 horreum tests. 8 more planted faults were tried and all were caught
   after one test was sharpened (a reply header past the bound must be
   refused without waiting for the body).
@@ -1264,7 +1273,7 @@ group, the real horreumd (now logging each now, delete and restore it is
 asked for and how it went), and Settings and Files on a headless frescod
 as their registry uids: Back Up Now, Restore refused then confirmed on the
 sheet into "Documents (restored)", and Delete… of the older version
-refused then confirmed. Not yet: consoles mounting the socket.
+refused then confirmed. Consoles mount the socket since (§13.13).
 
 Its first full run (run 4) found that a restore from Files could never
 work: BK_RESTORE took only a folder owned by the domain's owner, and Files

@@ -57,6 +57,44 @@ pub const TOOLS: &[&str] = &[
     "tar", "gzip", "gunzip", "zcat", "xz", "unxz",
 ];
 
+/// Host programs a console gets beside the rescue tools, copied into the
+/// toolbox when they are installed: (name in the toolbox, host path). Each
+/// is dynamically linked against what an Atrium app's root carries (libc,
+/// libthr, libgcc_s, libm), so it runs in a Rust app's console.
+pub const EXTRAS: &[(&str, &str)] = &[
+    // Backup's command (backup.md §13.13): STATUS, LIST and NOW, which
+    // horreumd answers for the console's persona only.
+    ("backup", "/usr/local/bin/backup"),
+];
+
+/// Backup's socket folder on the host, which [`mount_backup`] shows a
+/// console.
+pub const HORREUM_SOCKETS: &str = "/atrium/sockets/horreum";
+
+/// Copy `src` to `dst` when its bytes differ, root's and 0555, by rename.
+/// `src` must be root's and writable by no one else, or it is skipped.
+fn copy_extra(src: &Path, dst: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let m = match std::fs::symlink_metadata(src) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if !m.is_file() || m.uid() != 0 || m.mode() & 0o022 != 0 {
+        eprintln!("portcullisd: {} isn't root's own file: not put in consoles", src.display());
+        return Ok(());
+    }
+    let new = std::fs::read(src)?;
+    if std::fs::read(dst).ok().as_deref() == Some(new.as_slice()) {
+        return Ok(());
+    }
+    let tmp = dst.with_extension("new");
+    let _ = std::fs::remove_file(&tmp);
+    std::fs::write(&tmp, &new)?;
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o555))?;
+    std::fs::rename(&tmp, dst)
+}
+
 /// Make the toolbox (once): a copy of the rescue binary, root's and
 /// read-only, and a link per tool.
 pub fn ensure_toolbox() -> io::Result<PathBuf> {
@@ -95,6 +133,9 @@ pub fn ensure_toolbox() -> io::Result<PathBuf> {
             std::os::unix::fs::symlink("rescue", &l)?;
         }
     }
+    for (name, src) in EXTRAS {
+        copy_extra(Path::new(src), &dir.join(name))?;
+    }
     Ok(dir)
 }
 
@@ -116,6 +157,33 @@ pub fn mount_toolbox(jail_path: &Path) -> Result<(), String> {
         .map_err(|e| format!("mount: {e}"))?;
     if !st.success() {
         return Err(format!("mount the toolbox at {}: {st}", at.display()));
+    }
+    Ok(())
+}
+
+/// Show Backup's socket in the app's jail at `jail_path`, read-only, while
+/// a console runs there (backup.md §13.13): horreumd answers the app's uid
+/// for its persona only, and only STATUS, LIST and NOW. The app's own
+/// processes see it too while it is mounted, with the same answers. No
+/// mount when horreumd's folder isn't there.
+pub fn mount_backup(jail_path: &Path) -> Result<(), String> {
+    let src = Path::new(HORREUM_SOCKETS);
+    if !src.is_dir() {
+        return Ok(());
+    }
+    let at = jail_path.join(HORREUM_SOCKETS.trim_start_matches('/'));
+    let mounted = Command::new("mount").arg("-p").output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).lines()
+            .any(|l| l.split_whitespace().nth(1) == Some(at.to_str().unwrap_or(""))))
+        .unwrap_or(false);
+    if mounted {
+        return Ok(());
+    }
+    std::fs::create_dir_all(&at).map_err(|e| format!("mkdir {}: {e}", at.display()))?;
+    let st = Command::new("mount").args(["-t", "nullfs", "-o", "ro,nosuid,noexec"]).arg(src).arg(&at).status()
+        .map_err(|e| format!("mount: {e}"))?;
+    if !st.success() {
+        return Err(format!("mount Backup's socket at {}: {st}", at.display()));
     }
     Ok(())
 }
