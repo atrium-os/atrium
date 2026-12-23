@@ -84,6 +84,7 @@ mod ipc;
 mod joined;
 mod notify;
 mod ops;
+mod ready;
 mod state;
 mod threads;
 mod tree;

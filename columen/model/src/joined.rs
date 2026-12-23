@@ -411,6 +411,13 @@ pub enum KernelCall {
         sched: SlotRef,
         time: bool,
     },
+    /// `SchedControl.Configure`, naming the core the time is on.
+    ConfigureOn {
+        control: SlotRef,
+        sched: SlotRef,
+        time: bool,
+        core: u8,
+    },
 }
 
 impl KernelCall {
@@ -499,6 +506,22 @@ pub enum JoinStep {
         core: usize,
         /// A capability to the thread, to name it.
         thread: SlotRef,
+    },
+    /// With queues of ready threads: a core that runs nothing, waits
+    /// for nothing and has not set its idle word looks at its queue.
+    /// It runs the head; or, with none it can run, saves the
+    /// registers it has loaded and sets its idle word. Every step in
+    /// which a core comes to run nothing ends with this, so it is a
+    /// step of its own only for a core that has never run anything.
+    Take {
+        /// The core.
+        core: usize,
+    },
+    /// With queues: a core that has set its idle word lets interrupts
+    /// on and halts.
+    Halt {
+        /// The core.
+        core: usize,
     },
     /// A core stops running its thread of its own accord: preempted, or
     /// nothing more to do. The thread's floating-point registers stay
@@ -614,6 +637,16 @@ pub struct JoinRules {
     /// domain's last device everything the IOMMU holds of the domain
     /// goes.
     pub detach_waits: bool,
+    /// With queues of ready threads ([`Joined::with_queues`]): a
+    /// thread that joins the queue of a core whose idle word is set
+    /// has that core told, by the interrupt it also serves records
+    /// at.
+    pub tell_idle: bool,
+    /// With queues: a core lets interrupts on and halts as one pair,
+    /// so that one sent since it set its idle word ends the halt
+    /// (review finding C-S1-1). Off, such an interrupt is taken
+    /// before the halt, and the core halts all the same.
+    pub halt_pair: bool,
 }
 
 impl JoinRules {
@@ -632,6 +665,8 @@ impl JoinRules {
         reload_roots: true,
         answer_in_order: true,
         detach_waits: true,
+        tell_idle: true,
+        halt_pair: true,
     };
 }
 
@@ -697,6 +732,15 @@ pub enum JoinBroken {
     /// table above it, through which a walk cache may still lead into
     /// it.
     AnswerOrder,
+    /// With queues: a thread that can run is neither running nor in
+    /// its core's queue, or one that cannot is in a queue.
+    Unqueued,
+    /// With queues: a core has set its idle word, a thread is in its
+    /// queue, and nothing is on its way to tell the core.
+    LostWakeUp,
+    /// With queues: a core whose idle word is set runs a thread or
+    /// has registers loaded.
+    IdleBusy,
 }
 
 /// Why a step could not happen.
@@ -924,6 +968,27 @@ pub struct Joined<const O: usize, const CN: usize, const K: usize> {
     records: [Option<Record<O, K>>; K],
     /// Records posted so far.
     posted: u64,
+    /// Whether the cores take what they run from the queues of ready
+    /// threads ([`Joined::with_queues`]) or run whatever thread they
+    /// are told to (`Dispatch`).
+    queues: bool,
+    /// With queues: how far each core is into idling.
+    idle: [Idle; K],
+    /// With queues: the interrupt that tells a core to look at its
+    /// queue is on its way to it.
+    told: [bool; K],
+}
+
+/// How far a core is into idling.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Idle {
+    /// Not at all: it runs a thread, or is in the kernel.
+    Awake,
+    /// Its idle word is set and it has looked at its queue, with
+    /// interrupts off; it has not halted yet.
+    Set,
+    /// It has halted, with interrupts on.
+    Halted,
 }
 
 fn permits(held: Access, wanted: Access) -> bool {
@@ -946,7 +1011,38 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             fpu: [None; K],
             records: [None; K],
             posted: 0,
+            queues: false,
+            idle: [Idle::Awake; K],
+            told: [false; K],
         }
+    }
+
+    /// The same cores, taking what they run from the queues of ready
+    /// threads from now on: `Dispatch` is no step of theirs any more,
+    /// and `Take` and `Halt` are.
+    #[must_use]
+    pub const fn with_queues(mut self) -> Self {
+        self.queues = true;
+        self
+    }
+
+    /// Whether the core has halted with nothing to run.
+    #[must_use]
+    pub fn is_halted(&self, core: usize) -> bool {
+        self.idle.get(core).is_some_and(|i| *i == Idle::Halted)
+    }
+
+    /// Whether the core has set its idle word.
+    #[must_use]
+    pub fn is_idle(&self, core: usize) -> bool {
+        self.idle.get(core).is_some_and(|i| *i != Idle::Awake)
+    }
+
+    /// Whether the interrupt that tells the core to look at its queue
+    /// is on its way.
+    #[must_use]
+    pub fn is_told(&self, core: usize) -> bool {
+        self.told.get(core).copied().unwrap_or(false)
     }
 
     /// The capability state.
@@ -1401,6 +1497,12 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 sched,
                 time,
             } => done(caps.configure_sched(control, sched, time)),
+            KernelCall::ConfigureOn {
+                control,
+                sched,
+                time,
+                core,
+            } => done(caps.configure_sched_on(control, sched, time, core)),
         }
     }
 
@@ -1410,7 +1512,190 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
     /// `NotEnabled` if the step cannot happen in this state (nothing has
     /// changed then), `Internal` if the model is broken.
     pub fn step(&mut self, step: JoinStep) -> Result<JoinOutcome, JoinError> {
+        if !self.queues {
+            return self.step_as_told(step);
+        }
+        let idle = |m: &Self, core: usize| m.idle.get(core).copied().ok_or(JoinError::NotEnabled);
+        let fpu = self.fpu;
+        let (core, outcome) = match step {
+            JoinStep::Dispatch { .. } => return Err(JoinError::NotEnabled),
+            JoinStep::Take { core } => {
+                let runs = self.running.get(core).is_some_and(Option::is_some);
+                if idle(self, core)? != Idle::Awake || runs || self.is_waiting(core) {
+                    return Err(JoinError::NotEnabled);
+                }
+                (Some(core), JoinOutcome::Stepped)
+            }
+            JoinStep::Halt { core } => {
+                if idle(self, core)? != Idle::Set {
+                    return Err(JoinError::NotEnabled);
+                }
+                *self.idle.get_mut(core).ok_or(JoinError::Internal)? = Idle::Halted;
+                if !self.rules.halt_pair {
+                    *self.told.get_mut(core).ok_or(JoinError::Internal)? = false;
+                }
+                return Ok(JoinOutcome::Stepped);
+            }
+            // The interrupt ends the halt, whether it came for a
+            // record or for the queue; the core looks at both.
+            JoinStep::Serve { core } => match idle(self, core)? {
+                Idle::Set => return Err(JoinError::NotEnabled),
+                Idle::Awake => (Some(core), self.step_as_told(step)?),
+                Idle::Halted => {
+                    let served = self.step_as_told(step);
+                    if served.is_err() && !self.is_told(core) {
+                        return served;
+                    }
+                    *self.idle.get_mut(core).ok_or(JoinError::Internal)? = Idle::Awake;
+                    *self.told.get_mut(core).ok_or(JoinError::Internal)? = false;
+                    (Some(core), JoinOutcome::Stepped)
+                }
+            },
+            JoinStep::Call { core, .. }
+            | JoinStep::Touch { core, .. }
+            | JoinStep::Resume { core }
+            | JoinStep::Yield { core }
+            | JoinStep::SaveFpu { core }
+            | JoinStep::Trap { core, .. }
+            | JoinStep::CachedTouch {
+                core: Some(core), ..
+            } => {
+                if idle(self, core)? != Idle::Awake {
+                    return Err(JoinError::NotEnabled);
+                }
+                (Some(core), self.step_as_told(step)?)
+            }
+            step => (None, self.step_as_told(step)?),
+        };
+        self.settle(core, &fpu)?;
+        Ok(outcome)
+    }
+
+    /// With queues, the end of every step: the threads that became
+    /// ready join their queues, the core that acted takes its queue's
+    /// head if it has come to run nothing, and the cores that have
+    /// something new to look at are told.
+    fn settle(
+        &mut self,
+        actor: Option<usize>,
+        before: &[Option<(ObjId, u64)>; K],
+    ) -> Result<(), JoinError> {
+        let mut gained = self.make_ready()?;
+        if let Some(core) = actor {
+            let awake = self.idle.get(core).is_some_and(|i| *i == Idle::Awake);
+            let runs = self.running.get(core).is_some_and(Option::is_some);
+            if awake && !runs && !self.is_waiting(core) {
+                self.take(core)?;
+            }
+        }
+        // Registers that left a core: the thread may be at the head
+        // of another core's queue, which could not run it until now
+        // (review finding C-S1-2).
+        for (core, was) in before.iter().enumerate() {
+            let Some((t, _)) = was.filter(|was| self.fpu.get(core) != Some(&Some(*was))) else {
+                continue;
+            };
+            if let Some(home) = self.caps.queued_on(t).filter(|h| usize::from(*h) != core) {
+                gained |= 1u64.checked_shl(u32::from(home)).unwrap_or(0);
+            }
+        }
+        for core in 0..K {
+            let bit = u32::try_from(core).ok().and_then(|c| 1u64.checked_shl(c));
+            let has = bit.is_some_and(|bit| gained & bit != 0);
+            if has && self.rules.tell_idle && self.is_idle(core) {
+                *self.told.get_mut(core).ok_or(JoinError::Internal)? = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// The threads that can run and that no core runs join their
+    /// queues. Returns the cores whose queues gained one, a bit each.
+    fn make_ready(&mut self) -> Result<u64, JoinError> {
+        let running = self.running;
+        let runs = |t: ObjId| running.iter().flatten().any(|r| r.thread == t);
+        self.caps.make_ready(runs).map_err(|_| JoinError::Internal)
+    }
+
+    /// A core that runs nothing looks at its queue.
+    fn take(&mut self, core: usize) -> Result<(), JoinError> {
+        let mine = u8::try_from(core).map_err(|_| JoinError::Internal)?;
+        // A thread with nowhere to run (no address space, or one with
+        // no top table) is stopped where it would have run; the next
+        // is looked at. Each look takes one thread out of the queue.
+        for _ in 0..=O {
+            let Some(t) = self.caps.head_of(mine) else {
+                break;
+            };
+            let root = self
+                .caps
+                .thread_space(t)
+                .and_then(|space| self.caps.objs.get(usize::from(space.0)))
+                .and_then(|o| o.table);
+            if root.is_none() {
+                self.caps.stand_down(t).map_err(|_| JoinError::Internal)?;
+                self.make_ready()?;
+                continue;
+            }
+            // Its registers are still on the core it last ran on:
+            // that core tells this one when it has saved them.
+            let mut elsewhere = self.fpu.iter().enumerate().filter(|(k, _)| *k != core);
+            if elsewhere.any(|(_, f)| f.is_some_and(|(owner, _)| owner == t)) {
+                break;
+            }
+            self.run_thread(core, t)?;
+            // How its last wait ended is in its registers now, which
+            // are this core's: it is delivered once.
+            self.caps.deliver(t).map_err(|_| JoinError::Internal)?;
+            self.make_ready()?;
+            return Ok(());
+        }
+        *self.fpu.get_mut(core).ok_or(JoinError::Internal)? = None;
+        *self.idle.get_mut(core).ok_or(JoinError::Internal)? = Idle::Set;
+        Ok(())
+    }
+
+    /// The core runs the thread from now on: the root of its address
+    /// space and its registers are loaded.
+    fn run_thread(&mut self, core: usize, t: ObjId) -> Result<(), JoinError> {
+        let space = self.caps.thread_space(t).ok_or(JoinError::NotEnabled)?;
+        // Nothing runs in an address space with no top table:
+        // there is no root to load.
+        let root = self
+            .caps
+            .objs
+            .get(usize::from(space.0))
+            .and_then(|o| o.table)
+            .ok_or(JoinError::NotEnabled)?;
+        // Not while another core still has its floating-point
+        // registers loaded, which a core that runs it has.
+        let elsewhere = self.fpu.iter().enumerate();
+        let loaded = elsewhere
+            .filter(|(k, _)| *k != core)
+            .any(|(_, f)| f.is_some_and(|(owner, _)| owner == t));
+        let idle = self.running.get(core).is_some_and(Option::is_none);
+        if !self.caps.can_run(t) || loaded || !idle {
+            return Err(JoinError::NotEnabled);
+        }
+        let born = |id: ObjId| self.caps.objs.get(usize::from(id.0)).map(|o| o.born);
+        let run = Run {
+            thread: t,
+            thread_born: born(t).ok_or(JoinError::Internal)?,
+            space,
+            space_born: born(space).ok_or(JoinError::Internal)?,
+            root,
+        };
+        *self.running.get_mut(core).ok_or(JoinError::Internal)? = Some(run);
+        // The registers of whatever ran here before are saved to
+        // its thread, and this thread's are loaded.
+        *self.fpu.get_mut(core).ok_or(JoinError::Internal)? = Some((t, run.thread_born));
+        Ok(())
+    }
+
+    /// A step of the cores as they are told what to run.
+    fn step_as_told(&mut self, step: JoinStep) -> Result<JoinOutcome, JoinError> {
         match step {
+            JoinStep::Take { .. } | JoinStep::Halt { .. } => Err(JoinError::NotEnabled),
             JoinStep::Call { core, call } => {
                 if core >= K || self.is_waiting(core) {
                     return Err(JoinError::NotEnabled);
@@ -1488,38 +1773,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 let Some(t) = found.filter(|c| c.kind == Kind::Thread).map(|c| c.obj) else {
                     return Err(JoinError::NotEnabled);
                 };
-                let space = self.caps.thread_space(t).ok_or(JoinError::NotEnabled)?;
-                // Nothing runs in an address space with no top table:
-                // there is no root to load.
-                let root = self
-                    .caps
-                    .objs
-                    .get(usize::from(space.0))
-                    .and_then(|o| o.table)
-                    .ok_or(JoinError::NotEnabled)?;
-                // Not while another core still has its floating-point
-                // registers loaded, which a core that runs it has.
-                let elsewhere = self.fpu.iter().enumerate();
-                let loaded = elsewhere
-                    .filter(|(k, _)| *k != core)
-                    .any(|(_, f)| f.is_some_and(|(owner, _)| owner == t));
-                let busy = loaded;
-                let idle = self.running.get(core).is_some_and(Option::is_none);
-                if !self.caps.can_run(t) || busy || !idle {
-                    return Err(JoinError::NotEnabled);
-                }
-                let born = |id: ObjId| self.caps.objs.get(usize::from(id.0)).map(|o| o.born);
-                let run = Run {
-                    thread: t,
-                    thread_born: born(t).ok_or(JoinError::Internal)?,
-                    space,
-                    space_born: born(space).ok_or(JoinError::Internal)?,
-                    root,
-                };
-                *self.running.get_mut(core).ok_or(JoinError::Internal)? = Some(run);
-                // The registers of whatever ran here before are saved to
-                // its thread, and this thread's are loaded.
-                *self.fpu.get_mut(core).ok_or(JoinError::Internal)? = Some((t, run.thread_born));
+                self.run_thread(core, t)?;
                 Ok(JoinOutcome::Stepped)
             }
             JoinStep::Yield { core } => {
@@ -2286,6 +2540,40 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         })
     }
 
+    /// The rules of the queues of ready threads.
+    fn check_queues(&self) -> Result<(), JoinBroken> {
+        let runs = |t: ObjId| self.running.iter().flatten().any(|r| r.thread == t);
+        if !self.caps.queues_settled(runs) {
+            return Err(JoinBroken::Unqueued);
+        }
+        for core in 0..K {
+            if !self.is_idle(core) {
+                continue;
+            }
+            let runs = self.running.get(core).is_some_and(Option::is_some);
+            if runs || self.fpu.get(core).is_some_and(Option::is_some) {
+                return Err(JoinBroken::IdleBusy);
+            }
+            let Some(head) = u8::try_from(core).ok().and_then(|c| self.caps.head_of(c)) else {
+                continue;
+            };
+            // Something is on its way to end the halt: the interrupt
+            // for the queue, the one for a record, or the core that
+            // still has the head's registers, which tells this one
+            // when it lets them go.
+            let record = self
+                .records
+                .iter()
+                .flatten()
+                .any(|r| r.waiting.get(core).copied() == Some(true));
+            let elsewhere = self.fpu.iter().flatten().any(|(owner, _)| *owner == head);
+            if !self.is_told(core) && !record && !elsewhere {
+                return Err(JoinBroken::LostWakeUp);
+            }
+        }
+        Ok(())
+    }
+
     /// Whether this thread object still has a capability.
     fn named(caps: &State<O, CN>, thread: ObjId, born: u64) -> bool {
         caps.objs
@@ -2477,6 +2765,9 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
     /// The first broken invariant found.
     pub fn check(&self) -> Result<(), JoinBroken> {
         self.caps.check().map_err(|_| JoinBroken::Capabilities)?;
+        if self.queues {
+            self.check_queues()?;
+        }
         // Answers come in the order the records were posted: no party
         // has answered a record while it has yet to answer an older one.
         // (The owner of the newer record is not asked to answer it; it

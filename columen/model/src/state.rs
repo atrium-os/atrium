@@ -531,6 +531,12 @@ pub(crate) struct Obj {
     pub(crate) started: bool,
     /// SchedContext: the `SchedControl` has put time in it.
     pub(crate) budget: bool,
+    /// SchedContext: the core its time is on. The thread bound to it
+    /// joins that core's queue of ready threads ([`State::make_ready`]).
+    pub(crate) core: u8,
+    /// Thread: the queue of ready threads it is in, by its core, and
+    /// its turn there (smaller is earlier).
+    pub(crate) queued: Option<(u8, u64)>,
     /// Thread: the slot of its revoke in progress.
     pub(crate) revoking: Option<SlotRef>,
     /// Thread: what it is blocked in.
@@ -589,6 +595,8 @@ impl Obj {
         sched: None,
         started: false,
         budget: false,
+        core: 0,
+        queued: None,
         revoking: None,
         wait: None,
         answer: None,
@@ -690,6 +698,8 @@ pub struct State<const OBJS: usize, const CN: usize> {
     /// fact of the machine and not of the kernel, which reads it at
     /// `attach` and at no other time.
     pub(crate) moved: [u64; 4],
+    /// The next turn to give out in a queue of ready threads.
+    pub(crate) turn: u64,
 }
 
 impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
@@ -750,6 +760,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             cnode_bits: CNODE_BITS,
             groups: 0,
             moved: [0; 4],
+            turn: 0,
         };
         *s.obj_mut(Self::ROOT_CNODE)? = Obj {
             kind: Some(Kind::CNode),

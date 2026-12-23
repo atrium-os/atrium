@@ -3871,6 +3871,12 @@ Review of 2de36fe (no High). Asked for and built:
       registers are on no core. Also owed: every change of `can_run`
       goes through the two functions (plant: `SetSpace` on a queued
       thread), an owner's register write drops a pending answer.
+      In the model since (`model/src/ready.rs`, `Joined::with_queues`,
+      `tests/joined_ready.rs`, seven tests): a thread's core is its
+      SchedContext's, the address space is looked at only at the
+      head, idle is two steps, an idle core holds no registers. Two
+      plants as rules (`tell_idle`, `halt_pair`), both found by the
+      hand case and by the enumeration. Not in the kernel yet.
     - Open: `Busy` is not used (a second waiter gets `AlreadyBound`);
       the two traps in `kernel/src/call.rs`, which need what no call
       has yet: a thread that leaves its core in a call and gets its

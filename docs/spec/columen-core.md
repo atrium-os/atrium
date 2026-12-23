@@ -773,6 +773,48 @@ free choice and the queue be checked as a refinement in lockstep only?
   free-choice `Dispatch` stays as a second, wider world in the joined model, so that
   rules that hold under any choice are still checked there.
 
+**S-1 as built in the model** (`model/src/ready.rs`, `joined.rs`,
+`model/tests/joined_ready.rs`; nothing in the kernel yet). Where it differs from the
+note, for the review:
+
+- *A thread's core is its SchedContext's.* `SchedControl.Configure` names the core the
+  time is on; there is no home field of the thread and no "core that resumed it". Time
+  is handed out for a core, so whoever holds the SchedControl decides where a thread
+  runs, and a test image needs no call of its own to put a thread on a second core. A
+  thread whose time moves joins the other core's queue at the tail.
+- *The address space is not part of "can run".* A thread is queued by `can_run` alone
+  (a capability, resumed, not waiting, time), which only ever changes one thread at a
+  time. Whether its address space has a top table is looked at when the thread is at
+  the head: one with nowhere to run is stopped there as `Suspend` stops one
+  (`stand_down`) and the next is looked at. Otherwise taking a top table out would
+  have to visit every thread of the space. So the plant asked for by the review
+  ("`SetSpace` on a queued thread without taking it out") has nothing to find; the
+  kernel's plant will be "`Suspend` without taking it out".
+- *The model looks at every thread* at the end of each step (`make_ready`) and so
+  cannot forget one; the kernel has to bring the same about where it changes a
+  thread, and lockstep compares the queues after every step.
+- *Taking the head is the end of a step, not a step.* Every step in which a core comes
+  to run nothing (its thread waits, yields, is stopped by a record it serves, or its
+  own waiting call is retired) ends with the core running its queue's head or setting
+  its idle word, as the kernel does under the one hold of the lock. `Take` is a step
+  only for a core that has never run anything.
+- *Idle is two steps* (C-S1-1): the word is set and the queue looked at in the step
+  above; `Halt` is the next. A core whose word is set takes no interrupt until it has
+  halted; the interrupt, for a record or for the queue, ends the halt (`Serve`). With
+  the rule `tell_idle` off, or `halt_pair` off (the interrupt taken before the halt),
+  a core sleeps with a thread in its queue: `JoinBroken::LostWakeUp`, found by the
+  hand case and by the enumeration (every order of 28 steps to depth 7).
+- *Registers* (C-S1-2): a core that sets its idle word saves the registers it has
+  loaded, so an idle core holds none. A head whose registers are still on another
+  core (its time moved while that core was in the kernel) is not run; the core sets
+  its idle word, and the core that lets the registers go tells it.
+- *The answer* is taken from the thread when it is put on a core (`deliver`). The
+  model has no call that writes a thread's registers, so "an owner's write drops a
+  pending answer" is owed with that call.
+- The cores as they were, run by `Dispatch` with any thread that can run, remain the
+  default of `Joined`; `with_queues` turns the queues on. Every earlier test runs in
+  the wider world unchanged.
+
 ## 5. Order of building
 
 Each step is a change set that goes to the reviewer, with the model's tests for that
