@@ -1196,3 +1196,72 @@ Add a VM check: as the app's uid, rename `/atrium`, plant `atrium/console` →
 CB-L1 (Low): `copy_extra` does `symlink_metadata(src)` and then `read(src)`, by
 path. Open it once with O_NOFOLLOW, fstat that fd, and read from it. The host's
 `/usr/local/bin` is root's, so this is hygiene only.
+
+## B4 plan, restore onto a new machine: dec236976 (backup.md §15) — 2026-12-23
+
+The shape is right: envelopes, a recovery slot, and restore into empty roots
+during setup. The findings, in order:
+
+**B4-H1 (High, design): anything sealed to a public key can be forged by anyone
+who has that key.** Both the K_p envelope (B4a) and the type 4 VK slot (B4b) are
+ECIES to the recovery public key (`seal_persona_recovery`: an ephemeral X25519
+key, then XChaCha20-Poly1305). That proves secrecy toward the holder of the
+recovery key, but says nothing about who wrote the data. Someone who knows the
+public key can therefore build a stick that opens with the person's real
+recovery card. The public key is not a secret: it is in headers and stores.
+Their envelopes would give the new machine K_p values they chose, their files
+would be restored, and in B4d an Arca store under a master key they chose would
+be accepted. Afterwards the new machine's personas encrypt under keys the
+attacker knows. Setup is exactly where a person might be handed "your backup
+stick". Fix: authenticate with a secret only the person's side holds. At
+account creation, when the recovery secret is in hand, derive `K_auth =
+HKDF(recovery, "atrium-horreum-backup-auth-v1")` and keep it in the store under
+the master key. arcad MACs every envelope, type 4 slot and the store copy with
+K_auth. Setup derives K_auth from the typed recovery key and refuses anything
+that doesn't verify, before any K_p is used. Rotating the recovery key rotates
+K_auth too.
+
+**B4-M1 (Medium): AAD scope, and separating the uses.** Bind more than `(disk
+uuid, group)`:
+- a purpose label, distinct for envelopes, type 4 slots and the store copy;
+- the user, persona, key uuid and an envelope format version;
+- the recovery public key's fingerprint.
+Also use a distinct HKDF info for each: `persona_rec_key`'s current label must
+not be reused, or an existing persona-recovery blob and a disk envelope are
+interchangeable wherever the AADs collide. A type 4 slot must never parse as an
+envelope.
+
+**B4-M2 (Medium): who holds what during setup.** Step 1 has "the envelopes open"
+in setup's privileged half. That puts every K_p and the recovery key in
+atrium-oobe, a root UI process. Keep the secrets in arcad instead. Setup hands
+the typed recovery key to arcad once, over the setup-only verb. arcad
+verifies (B4-H1), opens the envelopes, loads the groups (GK_LOAD) and opens the
+store copy with V_RECOVER. It answers setup only names and counts. On the
+ordering: §15.2 zeroes the recovery key "after step 2", but B4d's V_RECOVER needs
+it later. Say that arcad zeroes it once all of B4c and B4d are done or have
+failed. For the gate, a flag is not enough: arcad should refuse VK_OPEN_RECOVERY
+unless `oobe_pending` is set **and** its own store has no person yet, and only
+from host root with jid 0 (as cd1b5d160 does). Then a setup that crashed and
+left the flag set doesn't leave the verb open.
+
+**B4-M3 (Medium): rollback and stale keys.**
+- (a) An old disk plus an old recovery key restores old secrets for good. When
+  the person rotates a leaked recovery key, disks that weren't attached keep
+  envelopes under the old key ("needs your old recovery key"). The sheet
+  should say that such disks still open with the old card, and offer reseal or
+  erase when the disk is next seen.
+- (b) Bind the Arca store copy to the version it came with. Record the store's
+  hash and a monotonic counter in the version's sealed metadata, and have setup
+  restore the store from the same version as the files, never a newer or older
+  one. V_RECOVER itself is no rollback risk as long as the copy is MAC'd
+  (B4-H1) and inside the sealed layer.
+- (c) A restored store must keep each item's policy, such as verify-each-use,
+  and not come back weaker.
+
+**B4-L1 (Low):**
+- dispensatord writes envelopes with `O_EXCL`, but a reseal must replace them.
+  Use a temp file, fsync and rename.
+- After a migration, both machines hold the same group id, key uuid and K_p. If
+  the old machine still runs and adopts the same disk, two writers share one
+  group. Say what happens then, or have restore mark the old machine's
+  adoption as retired on the disk.
