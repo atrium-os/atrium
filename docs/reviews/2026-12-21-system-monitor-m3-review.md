@@ -95,3 +95,26 @@ Fix:
 
 Add a host test that sends Launch{bypass_policy:true} from a registered app uid
 and expects a refusal. It must fail on the current code.
+
+### Recheck of LB-H1: b02f7f7df
+
+LB-H1 is fixed for every caller that has a registry entry. The gate runs on the
+peer uid, `load_registry` stops the daemon when the registry can't be read
+instead of failing open, and `decide()` now always runs for an app. On the two
+choices the apps thread asked about:
+- A workspace terminal may Launch only through the approval. That is fine,
+  because `LaunchNeedsApproval` goes back to the workspace, and Grant stays on
+  the peer's own identity, so a workspace cannot approve its own request.
+- Refusing Launch from app consoles is right, because consoles run arbitrary
+  code. Note it in the spec's CLI section.
+
+**LB-M1 (Medium): "not in the registry" is not the same as "the person's
+shell".** A system service's uid is not in the app registry either, and some of
+those services reach `portcullis.sock`. For example, `monstratord` (uid 65038)
+connects to it first, and it takes links from apps. `may_launch(None, _, true)`
+returns Ok, so such a service can send `bypass_policy` and Launch any installed
+app with no grant check, with `owner = _monstrator`. Fix: allow
+`bypass_policy`, and Launch at all for a caller that isn't a registered app,
+only when the peer is a person. Use the same test that `usage::viewer` and
+`home_of` use, a login user with a home, and refuse service uids. Add a host
+test for a service uid.
