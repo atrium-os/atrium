@@ -108,7 +108,7 @@ EMAIL:ana@example.com
 END:VCARD
 BEGIN:VCARD
 VERSION:3.0
-TEL:+1 555 0199
+NOTE:a card with nothing to know it by
 END:VCARD
 VCF
 scp -q $K -P 2222 "$OUT/people.vcf" root@localhost:$B/ || die "copy the vCard"
@@ -181,7 +181,7 @@ check "Album as _album" 65062 "$(V "ps -o uid= -p $APID" | tr -d ' ')"
 [ -n "$AJ" ] && [ "$AJ" != 0 ] && [ "$AJ" != "$CJ" ] && ok "in a jail of its own ($AJ: $(V "jls -j $AJ name"))" || bad "Album's jail [$AJ], Contacts' [$CJ]"
 AROOT=$(V "jls -j $AJ path")
 # Album's writable mounts: its store and its endpoint, nothing else.
-RW=$(V "mount -p | awk -v r=$AROOT/ 'index(\$2, r)==1 && \$4 !~ /(^|,)ro(,|\$)/ {print substr(\$2, length(r))}' | sort | tr '\n' ' '")
+RW=$(V "mount -p | awk -v r=$AROOT/ 'index(\$2, r)==1 && \$4 !~ /(^|,)ro(,|\$)/ {print substr(\$2, length(r) + 1)}' | sort | tr '\n' ' '")
 check "Album's writable mounts" "endpoint store " "$RW"
 STORE=$(V "mount -p | awk -v d=$AROOT/store '\$2==d {print \$1}'")
 case "$STORE" in */.album/*) ok "its store is in alice's data ($STORE)" ;; *) bad "the store is at [$STORE]" ;; esac
@@ -216,8 +216,9 @@ echo "$F" | grep -q 'Jürgen Müller' && ok "find gives the 2.1 card, quoted-pri
 PID8=$(CL find priya | awk '{print $1}' | head -1)
 S=$(CL show $PID8)
 echo "$S" | grep -q 'priya@example.org' && echo "$S" | grep -qi 'studio' && ok "show keeps Apple's label (studio)" || bad "show: $S"
-CL edit $PID8 --note "met at the studio" >/dev/null
-CL show $PID8 | grep -q 'met at the studio' && ok "an edit is kept" || bad "edit: $(CL show $PID8)"
+# The words go through ssh's shell: quote them for it.
+E=$(CL edit $PID8 --note "'met at the studio'")
+CL show $PID8 | grep -q 'met at the studio' && ok "an edit is kept" || bad "edit: $E; $(CL show $PID8)"
 check "export gives three cards" 3 "$(CL export | grep -c '^BEGIN:VCARD')"
 CL export | grep -q '^VERSION:4.0' && ok "as vCard 4.0" || bad "export's version"
 CL delete $PID8 >/dev/null
