@@ -2577,34 +2577,15 @@ mod run {
                 return;
             };
             Self::unmount_all(&p.path, p.mounts_ro.iter().chain(&p.listen_dir));
-            // GEOM's CREATE can come a moment before devfs has the node,
-            // and a disk just made is still being tasted (its label and
-            // partition classes hold it open), when an open for writing
-            // gets EPERM: wait, bounded, until jaild's open would work.
-            if let Some((dev, _, read_only)) = &p.fuse {
+            // GEOM's CREATE can come a moment before devfs has the node
+            // (jaild waits out its taste when it opens it).
+            if let Some((dev, ..)) = &p.fuse {
                 let node = Path::new("/dev").join(dev);
                 for _ in 0..20 {
                     if node.exists() {
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(100));
-                }
-                let mut waited = 0;
-                loop {
-                    match std::fs::OpenOptions::new().read(true).write(!read_only).open(&node) {
-                        Ok(_) => break,
-                        Err(e) if matches!(e.raw_os_error(), Some(libc::EPERM | libc::EBUSY)) && waited < 30 => {
-                            waited += 1;
-                            std::thread::sleep(Duration::from_millis(100));
-                        }
-                        Err(e) => {
-                            eprintln!("atrium-dispensatord: {dev}: open: {e} (after {}00 ms); starting anyway", waited);
-                            break;
-                        }
-                    }
-                }
-                if waited > 0 {
-                    eprintln!("atrium-dispensatord: {dev}: busy being tasted for about {waited}00 ms");
                 }
             }
             // A sealed stick is the kernel's to mount, with the session

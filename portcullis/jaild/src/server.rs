@@ -1787,6 +1787,29 @@ fn create_routed(
     Ok(jid)
 }
 
+
+/// Open a disk for its FUSE server. A disk GEOM has just made is still
+/// being tasted (its partition and label classes hold it open), and a
+/// writer's open, which GEOM makes exclusive, gets EPERM until they let
+/// go: try again for up to 3 s. Opening it to probe would not do, since a
+/// writer's close makes GEOM taste it again.
+fn open_disk(path: &str, write: bool) -> std::io::Result<std::fs::File> {
+    let mut tries = 0;
+    loop {
+        match std::fs::OpenOptions::new().read(true).write(write).open(path) {
+            Err(e) if write && matches!(e.raw_os_error(), Some(libc::EPERM | libc::EBUSY)) && tries < 30 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            r => {
+                if tries > 0 {
+                    eprintln!("atrium-jaild: {path}: busy for about {tries}00 ms before it opened ({})", if r.is_ok() { "ok" } else { "gave up" });
+                }
+                return r;
+            }
+        }
+    }
+}
 /// Open the partition and `/dev/fuse` for a FUSE-serving jail and mount
 /// fusefs on its mountpoint, before anything runs (device-assignment.md
 /// §6.4). The validator has checked device and mountpoint against the pin.
@@ -1809,11 +1832,7 @@ fn fuse_prepare(f: &crate::protocol::FuseServe) -> Result<(Option<OwnedFd>, Owne
     } else if f.device.is_empty() {
         None
     } else {
-        Some(std::fs::OpenOptions::new()
-            .read(true)
-            .write(!f.read_only)
-            .open(format!("/dev/{}", f.device))
-            .map_err(|e| sys("open device", e))?)
+        Some(open_disk(&format!("/dev/{}", f.device), !f.read_only).map_err(|e| sys("open device", e))?)
     };
     let fusefd = std::fs::OpenOptions::new().read(true).write(true).open("/dev/fuse")
         .map_err(|e| sys("open /dev/fuse", e))?;
