@@ -2150,7 +2150,7 @@ it is built; §8.1's timer is what it runs on.
 above: the seam is taken for now (4), another's interrupt is not charged to the
 running thread (2), `Configure` reaches a running thread by a record (6a, C-T-5).
 
-#### As built in the model (2026-12-23; not reviewed)
+#### As built in the model (2026-12-23; reviewed)
 
 `columen/model/src/clock.rs` (the contexts) and `joined.rs` (the cores). Tests:
 `model/tests/budget.rs` (6), `model/tests/joined_budget.rs` (6, one of them every
@@ -2207,6 +2207,29 @@ way).
 6. *The core is compared only for a context with a budget.* A context with time
    without an end that is moved to another core while its thread runs keeps running
    where it is until it leaves the core, as before this step.
+
+**The review (2026-12-23): nothing High.** All six choices stand. Taken from it:
+
+- *(1)* The charge is the thread's that ran before the step, never the one the core
+  took in the same step: test
+  `a_thread_that_hands_the_core_over_is_charged_and_the_next_is_not`, and the fault
+  "the charge goes to whoever runs at the end of the step" is found by it.
+- *(2)* Time without an end stays, for the root task and a scheduler service, on two
+  conditions that the kernel's step owes: the ABI says plainly that such a context is
+  never taken off its core and so owns it, and the boot lines (or a call) say how
+  many there are on each core.
+- *(5)* The test that binding an out-of-time context to another thread gives that
+  thread no time before the period ends is
+  `being_out_of_time_is_the_contexts_whoever_is_bound_to_it`.
+- **C-B-1 (Low, closed in the model).** `Joined::wants` leaves out a run whose
+  words are its context's no longer: a path that drops something and says nothing.
+  It says so now: a core that runs a thread by such words and has not been told is
+  `JoinBroken::StaleBudget`, checked after every step, and the enumeration finds the
+  fault "other words for a budget are not told to the core" by it. The rule
+  `tell_timer` taken away is found by the enumeration of `joined_clock` (the waits
+  it is for); in the world of budgets the enumeration asserts the other thing, that
+  nothing is late without it, since no core's call makes the end of a budget on
+  another core earlier but by a record.
 
 ## 9. Power
 

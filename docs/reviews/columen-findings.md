@@ -4045,7 +4045,20 @@ Review of 2de36fe (no High). Asked for and built:
     interrupt both in service where a core waits is answered in
     the image's loop, timer first, and is checked by no test on
     the host (owed: a boot test case).
-  - **Budgets in the model (mine, 2026-12-23; not reviewed).**
+  - **C-B-1 (Low, reviewer, 2026-12-23; closed in the model).**
+    `wants()` left a run with stale budget words out and said
+    nothing. Now `JoinBroken::StaleBudget` after every step for
+    such a run that has not been told; the plant "other words
+    are not told" is found by the budget enumeration and by a
+    hand test; `tell_timer` off is found by `joined_clock`'s
+    enumeration, and the budget enumeration asserts nothing is
+    late without it. From the same review: the charge is the
+    thread's that ran before the step (test and plant); time
+    without an end stays, on two conditions owed by the kernel
+    step (the ABI says it owns its core; the boot lines count
+    them per core).
+  - **Budgets in the model (mine, 2026-12-23; reviewed, nothing
+    High).**
     Kernel spec §8.2 "As built in the model": a budget and a
     period for each SchedContext, cores that charge the thread
     they run and set their timer for the end of its budget, a

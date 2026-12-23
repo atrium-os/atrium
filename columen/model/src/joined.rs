@@ -889,6 +889,9 @@ pub enum JoinBroken {
     /// core is not in the kernel, where it would set it as it
     /// leaves, and nothing is on its way to have the core set it.
     LostDeadline,
+    /// A core runs a thread by a budget, period or core that are its
+    /// SchedContext's no longer, and has not been told.
+    StaleBudget,
 }
 
 /// How many threads with nowhere to run one look at a queue stops:
@@ -3662,6 +3665,14 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 .filter(|x| x.thread == r.thread);
             if (!Self::runs(&self.caps, *r) && !told) || twice.count() != 1 {
                 return Err(JoinBroken::RunsStopped);
+            }
+            // A core that runs a thread by words that are its
+            // SchedContext's no longer neither counts by them nor
+            // sets its timer for them ([`Joined::wants`] leaves such
+            // a run out): it has been told, always (review finding
+            // C-B-1).
+            if Self::counted(&self.caps, r.thread) != r.time && !told {
+                return Err(JoinBroken::StaleBudget);
             }
             // The root it has loaded is a table that exists, and is the
             // top table of the address space unless the core is about

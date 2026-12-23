@@ -190,6 +190,30 @@ fn a_thread_is_charged_at_its_own_calls_and_leaves_when_nothing_is_left() {
     assert_eq!((m.running(0), m.armed(0)), (Some(a), Some(19)));
 }
 
+/// What a thread ran is charged to that thread, also by the call in
+/// which it hands the core to another: never to the thread the core
+/// has taken by the end of the step (review of the budget model, a).
+#[test]
+fn a_thread_that_hands_the_core_over_is_charged_and_the_next_is_not() {
+    let mut m = started(&[(TIME_A, 4, 10, 0), (TIME_B, 6, 10, 0)], JoinRules::SPEC);
+    let [a, b, _] = ids(m.caps());
+    let (time_a, time_b) = (obj(m.caps(), root(TIME_A)), obj(m.caps(), root(TIME_B)));
+    to(&mut m, 3);
+    step(&mut m, JoinStep::Yield { core: 0 });
+    m.check().unwrap();
+    assert_eq!(m.running(0), Some(b));
+    assert_eq!(m.caps().left_of(time_a), Some(1));
+    assert_eq!(m.caps().left_of(time_b), Some(6));
+    assert_eq!(m.armed(0), Some(9));
+    to(&mut m, 5);
+    step(&mut m, JoinStep::Yield { core: 0 });
+    m.check().unwrap();
+    assert_eq!(m.running(0), Some(a));
+    assert_eq!(m.caps().left_of(time_a), Some(1));
+    assert_eq!(m.caps().left_of(time_b), Some(4));
+    assert_eq!(m.armed(0), Some(6));
+}
+
 /// The only thread of a core, out of time: the core halts and its
 /// timer wakes it when the period ends.
 #[test]
@@ -359,4 +383,15 @@ fn no_order_of_calls_budgets_and_time_breaks_a_rule() {
     };
     let (_, broken, _) = explore(rules, 5);
     assert_eq!(broken, Some(JoinBroken::LostDeadline));
+    // No call of one core makes the end of a budget on another
+    // earlier but by a record, which that core answers: with nobody
+    // told to set a timer again, nothing is late here. (The waits of
+    // `joined_clock` are what that rule is for, and its enumeration
+    // finds the rule taken away.)
+    let rules = JoinRules {
+        tell_timer: false,
+        ..JoinRules::SPEC
+    };
+    let (_, broken, _) = explore(rules, 5);
+    assert_eq!(broken, None);
 }
