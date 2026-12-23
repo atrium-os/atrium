@@ -429,6 +429,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             }
             Some(Kind::Thread | Kind::SchedContext) => self.detach_thread(id),
             Some(Kind::Reply) => self.detach_reply(id),
+            Some(Kind::Notification) => self.detach_notification(id),
             _ => Ok(()),
         }
     }

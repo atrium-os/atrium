@@ -805,10 +805,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         }
         // Waiting: only a started thread with capabilities to it waits,
         // at an endpoint that still exists, and a Reply object and the
-        // thread it holds name each other.
-        let is_reply = o.kind == Some(Kind::Reply);
+        // thread it holds name each other, as do a notification and
+        // the one thread waiting at it.
+        let holder = matches!(o.kind, Some(Kind::Reply | Kind::Notification));
         if (!is_thread && (o.wait.is_some() || o.answer.is_some()))
-            || (!is_reply && o.holds.is_some())
+            || (!holder && o.holds.is_some())
         {
             return bad;
         }
@@ -829,20 +830,37 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 Wait::Calling { ep, .. } => exists(ep, Kind::Endpoint),
                 Wait::Receiving { ep, reply, .. } => exists(ep, Kind::Endpoint) && held_by(reply),
                 Wait::Answering { reply, .. } => held_by(reply),
+                // The notification holds this thread and has no bits:
+                // a thread waits only at an empty word.
+                Wait::Notified { notification, .. } => {
+                    exists(notification, Kind::Notification)
+                        && self
+                            .objs
+                            .get(usize::from(notification.0 .0))
+                            .is_some_and(|n| n.holds == Some((id, o.born)) && n.signalled == 0)
+                }
             };
             if !sound || !o.started || o.caps == 0 || o.revoking.is_some() {
                 return bad;
             }
         }
+        // Only a notification somebody still names has bits.
+        if o.signalled != 0 && (o.kind != Some(Kind::Notification) || o.caps == 0) {
+            return bad;
+        }
         if let Some((thread, born)) = o.holds {
             let mutual = self.objs.get(usize::from(thread.0)).is_some_and(|t| {
                 t.kind == Some(Kind::Thread)
                     && t.born == born
-                    && matches!(
-                        t.wait,
-                        Some(Wait::Receiving { reply, .. } | Wait::Answering { reply, .. })
-                            if reply == (id, o.born)
-                    )
+                    && match t.wait {
+                        Some(Wait::Receiving { reply, .. } | Wait::Answering { reply, .. }) => {
+                            o.kind == Some(Kind::Reply) && reply == (id, o.born)
+                        }
+                        Some(Wait::Notified { notification, .. }) => {
+                            o.kind == Some(Kind::Notification) && notification == (id, o.born)
+                        }
+                        _ => false,
+                    }
             });
             if !mutual || o.caps == 0 {
                 return bad;

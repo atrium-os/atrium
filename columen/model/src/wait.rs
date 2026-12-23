@@ -126,6 +126,13 @@ pub enum Wait {
         /// As in `Calling`.
         accept: Accept,
     },
+    /// At a notification with no bits, for the next signal.
+    Notified {
+        /// The notification, and when it was made. It holds the thread.
+        notification: (ObjId, u64),
+        /// The waiter's capability to it.
+        at: Named,
+    },
 }
 
 pub(crate) fn pack_items(items: &[(SlotRef, Give)]) -> Result<Items, Error> {
@@ -235,6 +242,17 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 return Err(Error::Internal);
             }
             r.holds = None;
+        }
+        if let Wait::Notified { notification, .. } = wait {
+            let born = self.obj(thread)?.born;
+            let n = self.obj_mut(notification.0)?;
+            if n.kind != Some(Kind::Notification)
+                || n.born != notification.1
+                || n.holds != Some((thread, born))
+            {
+                return Err(Error::Internal);
+            }
+            n.holds = None;
         }
         let t = self.obj_mut(thread)?;
         t.wait = None;
@@ -392,14 +410,14 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     }
 
     /// A name for the slot at `addr` from the CNode `root` as it is now.
-    fn name(&self, root: ObjId, addr: SlotAddr) -> Named {
+    pub(crate) fn name(&self, root: ObjId, addr: SlotAddr) -> Named {
         let born = self.objs.get(usize::from(root.0)).map_or(0, |o| o.born);
         Named { root, born, addr }
     }
 
     /// The root CNode of a name, if it is still the CNode the name was
     /// made for.
-    fn rooted(&self, named: &Named) -> Result<ObjId, Error> {
+    pub(crate) fn rooted(&self, named: &Named) -> Result<ObjId, Error> {
         let o = self
             .objs
             .get(usize::from(named.root.0))
@@ -410,7 +428,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(named.root)
     }
 
-    fn may_block(&self, thread: ObjId) -> Result<u64, Error> {
+    pub(crate) fn may_block(&self, thread: ObjId) -> Result<u64, Error> {
         if !self.can_run(thread) || self.thread_space(thread).is_none() {
             return Err(Error::NotConfigured);
         }
@@ -422,7 +440,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// a step, and that number may only fall once the revoke has begun
     /// (review finding C50-4). A revoke of the endpoint capability's
     /// own copies does not destroy the endpoint and stops nobody.
-    fn may_wait_at(&self, endpoint: ObjId) -> Result<(), Error> {
+    pub(crate) fn may_wait_at(&self, endpoint: ObjId) -> Result<(), Error> {
         match self.obj(endpoint)?.parent {
             Some(memory) if self.blocked(memory)? => Err(Error::RevokeInProgress),
             _ => Ok(()),

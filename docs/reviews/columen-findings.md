@@ -3799,6 +3799,28 @@ Review of 2de36fe (no High). Asked for and built:
     function kept under it. A test that issues such a number through
     a call needs a test world with a group, which the kernel crate
     does not have (C-H5-18).
+  - **Notifications (model only so far; mine, 2026-12-23).** Found
+    when the interrupt work was to begin: neither the model nor the
+    kernel had `Signal` or `Wait`, and a device's interrupt is
+    delivered through them. `model/src/notify.rs`, kernel spec §6.3
+    "As modelled": one waiter and not a queue (the spec's wording
+    changed; the reviewer agreed before the code), the waiter judged
+    at the signal, a signal one step that touches at most one thread
+    (asserted in the random walk), `Joined` has the two calls.
+    - **C-N-1 (Medium, by the review, closed in the model):** a
+      waiter that lost its capability kept the place until the next
+      signal, which may depend on the thread it kept out. It is
+      judged when another thread comes to wait and sent away.
+      Planted (not judged at `Wait`): found.
+    - Eight planted faults in the model, eight found by
+      `model/tests/notify.rs`: a cancelled wait that keeps the place,
+      a waiter not judged at the signal, not judged at a wait, a word
+      shown twice, bits lost with a waiter sent away, no letting go
+      when the notification goes, a wait begun under a revoke, a wait
+      without the read right.
+    - Open: `Busy` is not used (a second waiter gets `AlreadyBound`);
+      the kernel code, the lockstep worlds and the two traps in
+      `kernel/src/call.rs`; a bound notification.
   - **C-H5-31 (Medium, by the review of the note H5-16, taken into
     the design, nothing built):** the entry of a device's interrupt
     took the kernel's lock, so a storming device put every core

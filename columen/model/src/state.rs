@@ -538,8 +538,11 @@ pub(crate) struct Obj {
     /// Thread: how its last wait ended.
     pub(crate) answer: Option<Result<u64, Error>>,
     /// Reply: the thread it holds and when that was made: a receiver
-    /// waiting with it, or a caller to be answered.
+    /// waiting with it, or a caller to be answered. Notification: the
+    /// one thread waiting there.
     pub(crate) holds: Option<(ObjId, u64)>,
+    /// Notification: the bits signalled and not yet taken.
+    pub(crate) signalled: u64,
     /// Device: the DMA domain it is attached to and when that was made.
     pub(crate) attached: Option<(ObjId, u64)>,
     /// DMA domain: how many devices are attached to it.
@@ -590,6 +593,7 @@ impl Obj {
         wait: None,
         answer: None,
         holds: None,
+        signalled: 0,
         attached: None,
         devices: 0,
     };

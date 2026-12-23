@@ -368,6 +368,16 @@ pub enum KernelCall {
         via: SlotRef,
         budget: u32,
     },
+    /// The `Signal` trap: the capability's bits to its notification,
+    /// and the thread waiting there woken. One step, never put off.
+    Signal {
+        via: SlotRef,
+    },
+    /// The `Wait` trap, by the thread the core runs: take the
+    /// notification's bits or wait for them.
+    Wait {
+        at: SlotAddr,
+    },
     /// `Thread.SetRoot`.
     SetRoot {
         thread: SlotRef,
@@ -1371,6 +1381,11 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 done(caps.reply(reply, item.as_slice()).map(|_| ()))
             }
             KernelCall::SendNow { via, budget } => caps.send_now(via, &[], budget),
+            KernelCall::Signal { via } => done(caps.signal(via).map(|_| ())),
+            KernelCall::Wait { at } => {
+                let waiter = by.ok_or(Error::NotConfigured)?;
+                done(caps.wait_at(waiter, at).map(|_| ()))
+            }
             KernelCall::SetRoot {
                 thread,
                 cnode,

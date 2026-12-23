@@ -2451,6 +2451,9 @@ impl World {
         };
         let nothing = columen_abi::SlotAddr::from_raw(0);
         let (via, by, items, into, accept) = match self.model.wait_of(id) {
+            // No world has a thread wait at a notification: the kernel
+            // has none yet.
+            Some(Wait::Notified { .. }) => panic!("a thread at a notification: {ctx}"),
             None => {
                 assert_eq!(k, None, "wait: {ctx}");
                 assert_eq!(names.root, (0, 0), "{ctx}");
@@ -5263,7 +5266,7 @@ fn wait_op(w: &World, rng: &mut Rng) -> Op {
             Some(Wait::Receiving { ep, .. }) => with_receivers.push(ep.0),
             Some(Wait::Calling { ep, .. }) => with_callers.push(ep.0),
             Some(Wait::Answering { reply, .. }) => holding.push(reply.0),
-            None => {}
+            Some(Wait::Notified { .. }) | None => {}
         }
     }
     let to = |o: Option<ObjId>| {

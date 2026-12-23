@@ -96,7 +96,7 @@ later port.
 | **Thread** | registers, FPU/SIMD state, fault endpoint, IPC buffer, address space, CNode, priority | no kernel stack |
 | **SchedContext** | a CPU budget, period and core | a thread runs only while it has one with time in it. `Retype` makes it **empty**: budget zero, no core. Only `SchedControl.Configure` puts time in one. If `Retype` made time, every cell that holds memory could give itself any share of any core, at any period, and starve the cells with guaranteed budgets (found while modelling threads, change set 39; the same question as C4-1 and C14-1, asked of processor time) |
 | **Endpoint** | a rendezvous point for synchronous messages | holds no messages, only a queue of waiting threads, callers or receivers and never both. It takes 320 bytes of its untyped memory: a header, and 256 bytes that hold the two ends of the queue and one capability slot of its own, in which what is left of its last capability is set aside when it is destroyed from other memory (§3.3; columen-core.md §4b) |
-| **Notification** | a 64-bit word of event bits with a queue of waiting threads | IRQs, doorbells, thread parking |
+| **Notification** | a 64-bit word of event bits and at most one waiting thread (§6.3) | IRQs, doorbells, thread parking |
 | **Reply** | the right to answer one call | **made by the server** from its own memory and passed to `Recv`; holds the caller while the call is in progress |
 | **CNode** | a table of capability slots | the kernel's only naming structure. At most 2^14 slots (16,384), which is what one `Retype` can make and zero: 2 MiB of 128-byte capabilities. The first slot of every CNode is the kernel's own (§3.3; review finding C18-3). The first slot is the kernel's (the park slot, §3.3): index 0 names no slot, so a CNode of 2^n slots has 2^n - 1 for its holders. A larger name space is two levels of CNodes, which a slot address reaches in two lookups (§4.2). An index always fits half a word with room for the reserved value that means "none" |
 | **IRQHandler** | one interrupt line or MSI vector | bound to a notification. **Not made by `Retype`**: only `IrqControl.IssueHandler` makes one, from the caller's untyped memory. For a wired interrupt the caller names the line, and gets `AlreadyBound` if that line already has a handler. For a message-signalled interrupt the kernel picks a free vector and returns it; nobody names a vector. Tying the vector to one device function in the interrupt-remapping table needs the `Device` capability that `Attach` takes (finding C5-3: the object is there, the tying is not built). Otherwise any cell holding memory could make a handler for another driver's interrupt and take or starve it (review finding C14-1) |
@@ -817,7 +817,7 @@ Fixed by the model (`columen/model/src/frames.rs`), like §3.3.
 | `ReplyRecv(reply, ep, msg)` | answer one call and wait for the next (the server's loop) | yes |
 | `Recv(ep, reply, timeout)` | wait for a message, or for the notification bound to the thread; timeout 0 polls | yes |
 | `Send(ep, msg)` | deliver a one-way message **only if a receiver is already waiting**; otherwise return `NotReady`. Used for fault replies and hand-offs. Anything that must queue uses a ring (§6.4) | no |
-| `Signal(ntfn)` | OR bits into a notification and wake a waiter | no |
+| `Signal(ntfn)` | OR bits into a notification and wake the thread waiting there | no |
 | `Wait(ntfn, timeout, hint)` | wait for bits, return and clear them; timeout 0 polls; `hint` is the expected wait, for idle-state choice (§9) | yes |
 | `Yield` | give up the rest of the current budget slice | no |
 
@@ -1731,6 +1731,31 @@ rules taken from seL4 MCS practice:
 A word of event bits. `Signal` never blocks. Interrupts, ring doorbells, timers and
 thread wake-ups land here. A thread can be bound to one notification and then receives its
 bits while waiting on an endpoint too.
+
+As modelled (`columen/model/src/notify.rs`, 2026-12-23; the kernel code follows it):
+
+- `Signal` adds the bits of the capability it is made through (its badge; bit 0 for a
+  capability with none) and needs the write right. It is one step: no loop, never put
+  off, and it touches at most one thread. An interrupt makes the same step.
+- `Wait` needs the read right and takes the whole word, leaving nought; with no bits it
+  waits. Bits are neither lost nor shown twice.
+- **One thread waits at a notification, not a queue** (this replaces "a queue of waiting
+  threads" of earlier revisions). A queue would have to be walked, by a step that must
+  not loop, past waiters that can no longer be served. A second thread that would wait
+  gets `AlreadyBound`: a fault in how the cell was put together, not a state to try
+  again in. The read right on a notification is the right to be its one consumer and is
+  handed to one; whoever holds it can take the place and the bits. What needs many
+  threads behind one event gives each its own notification (§6.5).
+- The waiter is judged when the signal comes, as a receiver is at a meeting (§6.1.2): its
+  capability must still be there with the read right. One that fails gets its error and
+  none of the bits. It is judged the same way when another thread comes to wait, and
+  then loses the place (review finding C-N-1), so a thread without authority never keeps
+  a rightful consumer out.
+- Suspending or destroying the waiter, giving it another address space or root, or the
+  notification's last capability going ends the wait in the same step. A notification
+  is never destroyed in steps.
+- Nobody begins to wait at a notification whose memory is being taken back.
+- Not yet: `Thread.BindNotification`, timeouts, the `hint`.
 
 ### 6.4 Rings: the asynchronous path
 

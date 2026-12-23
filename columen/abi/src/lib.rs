@@ -110,7 +110,8 @@ numbered! {
         Recv = 2, "Recv";
         /// Deliver a one-way message only if a receiver is waiting.
         Send = 3, "Send";
-        /// OR bits into a notification and wake a waiter.
+        /// OR bits into a notification and wake the thread waiting there
+        /// (one at most, spec §6.3).
         Signal = 4, "Signal";
         /// Wait for notification bits, return and clear them.
         Wait = 5, "Wait";

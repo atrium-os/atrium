@@ -273,6 +273,67 @@ fn a_receiver_that_waits_is_woken_by_the_call_and_dispatched_later() {
     sound(&m, &[a, b]).unwrap();
 }
 
+/// A thread that waits at a notification leaves its core in the same
+/// step and no core is told anything. A signal from another core wakes
+/// it and does not stop the signaller: woken, it runs when a core
+/// picks it. With bits already there a wait takes them and the thread
+/// stays on its core. Stopping a thread that waits there needs no
+/// core either.
+#[test]
+fn a_thread_waits_at_a_notification_and_a_signal_from_another_core_wakes_it() {
+    const NTFN: u16 = 14;
+    const BELL: u16 = 5;
+    let mut s = world();
+    let x = home(&s);
+    s.retype(S::BOOT_UNTYPED_SLOT, Kind::Notification, 0, &[root(NTFN)])
+        .unwrap();
+    s.mint(root(NTFN), slot(x, BELL), Rights::WRITE, 0x40)
+        .unwrap();
+    let n = obj(&s, root(NTFN));
+    let mut m = J::<2>::new(s, JoinRules::SPEC);
+    let [a, b] = ids(m.caps());
+    let wait = Call::Wait { at: own(NTFN) };
+    let signal = Call::Signal { via: slot(x, BELL) };
+    step(&mut m, dispatch(0, A));
+    step(&mut m, dispatch(1, B));
+
+    assert_eq!(call(&mut m, 1, wait), JoinOutcome::Done);
+    m.check().unwrap();
+    sound(&m, &[a, b]).unwrap();
+    assert_eq!((m.running(0), m.running(1)), (Some(a), None));
+    assert!(matches!(m.caps().wait_of(b), Some(Wait::Notified { .. })));
+    assert_eq!(m.caps().waiter_of(n), Some(b));
+    assert_eq!(m.step(dispatch(1, B)), Err(JoinError::NotEnabled));
+
+    assert_eq!(call(&mut m, 0, signal), JoinOutcome::Done);
+    m.check().unwrap();
+    sound(&m, &[a, b]).unwrap();
+    // The signaller goes on; the woken thread runs nowhere yet.
+    assert_eq!((m.running(0), m.running(1)), (Some(a), None));
+    assert_eq!(m.caps().answer(b), Some(Ok(0x40)));
+    assert_eq!((m.caps().waiter_of(n), m.caps().bits_of(n)), (None, 0));
+    assert_eq!(step(&mut m, dispatch(1, B)), JoinOutcome::Stepped);
+
+    // Bits first: the wait takes them and the thread stays.
+    assert_eq!(call(&mut m, 0, signal), JoinOutcome::Done);
+    assert_eq!(m.caps().bits_of(n), 0x40);
+    assert_eq!(call(&mut m, 1, wait), JoinOutcome::Done);
+    assert_eq!(m.running(1), Some(b));
+    assert_eq!(m.caps().answer(b), Some(Ok(0x40)));
+    m.check().unwrap();
+
+    // It waits again, and is stopped from the other core: no record.
+    assert_eq!(call(&mut m, 1, wait), JoinOutcome::Done);
+    assert_eq!(
+        call(&mut m, 0, Call::Suspend { thread: root(B) }),
+        JoinOutcome::Done
+    );
+    assert_eq!(m.caps().waiter_of(n), None);
+    assert_eq!(m.caps().answer(b), Some(Err(Error::Cancelled)));
+    m.check().unwrap();
+    sound(&m, &[a, b]).unwrap();
+}
+
 /// Only a thread calls or receives, and it names slots from its own
 /// root: the server's addresses mean nothing to the caller.
 #[test]
