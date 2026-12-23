@@ -94,8 +94,9 @@ fn devfs_prestart(jc: &JailConfig) -> String {
 fn mount(jc: &JailConfig, m: &portcullis_jail::MountSpec, app: bool) -> Result<MountSpec, String> {
     let at = || format!("{} -> {}", m.src.display(), m.dst.display());
     if m.fstype == "tmpfs" {
-        // A small root-owned tmpfs (root:wheel 0755, jaild's default): the
-        // only one portcullisd asks for is the app jail's /atrium (launch.rs).
+        // A small root-owned tmpfs (root:wheel 0755, jaild's default), no
+        // exec (and nosuid, as every mount of an app jail): the only one
+        // portcullisd asks for is the app jail's /atrium (launch.rs).
         let size = match m.opts.as_slice() {
             [o] => o.strip_prefix("size=").and_then(|n| n.parse::<u64>().ok()).filter(|n| (1..=16).contains(n)),
             _ => None,

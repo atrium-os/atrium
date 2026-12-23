@@ -197,6 +197,11 @@ pub fn stage(bundle: &Path, o: &Opts) -> Result<(Manifest, PathBuf), String> {
         if stage.join(crate::revision::MARKER).symlink_metadata().is_ok() {
             return Err("the revision marker is reserved for opifexd".into());
         }
+        // /atrium in the jail is the system's (a root-owned tmpfs with the
+        // app's sockets and tools): a bundle may ship nothing there.
+        if stage.join("atrium").symlink_metadata().is_ok() {
+            return Err("the bundle ships \"atrium\", a name reserved for the system's mounts in the app's jail".into());
+        }
         bin_named(&stage, &m)
     })();
     if let Err(e) = post {
@@ -434,6 +439,22 @@ mod tests {
         fs::write(b.join("bin/stray"), b"#!/bin/sh").unwrap();
         let o = Opts { allow_unsigned: true, ..opts(&root, &trust, false) };
         assert!(stage(&b, &o).unwrap_err().contains("\"bin/stray\""));
+    }
+
+    #[test]
+    fn a_bundle_may_not_ship_atrium() {
+        let d = tmp("atrium");
+        let sk = keys(&d.join("pubs"));
+        let trust = portcullis_trust::Trust::new(d.join("pubs"), true);
+        let root = d.join("root");
+        let b = bundle("a1", MAN);
+        fs::create_dir_all(b.join("atrium/sockets")).unwrap();
+        pack(&b, Some(&sk)).unwrap();
+        let e = stage(&b, &opts(&root, &trust, true)).unwrap_err();
+        assert!(e.contains("reserved"), "{e}");
+        let b = bundle("a2", MAN);
+        pack(&b, Some(&sk)).unwrap();
+        assert!(stage(&b, &opts(&root, &trust, true)).is_ok());
     }
 
     #[test]

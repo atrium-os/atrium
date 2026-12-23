@@ -1195,6 +1195,13 @@ link at `/atrium` had root make folders on the host). Teardown removes
 the console jail before the app's, and a retry is logged as a bug. The
 check asks the kernel that the app jail has `allow.mount` false and
 `enforce_statfs` 2.
+Then, from the review: the tmpfs is in every app jail (not only those with
+a mount under it), nosuid and noexec; jaild's AttachMount under `/atrium`
+refuses unless `/atrium` is a root-owned folder others can't write
+(`attach.atrium_not_root`); Opifex refuses a bundle that ships `atrium`
+(a reserved name, so the tmpfs hides nothing); and when an app's entry
+ends, its console jail is removed before the app's (a `/dev` still mounted
+after that is logged as a bug).
 
 ### 14.1 Who may choose and see (built)
 

@@ -708,6 +708,19 @@ fn handle_attach_mount(
         return Response::Ok;
     }
 
+    /* Under /atrium, the folders on the way are root's only while /atrium
+     * is the root-owned tmpfs portcullisd gives every app jail: an app's
+     * own /atrium (an older launch) can hold its links and folders. */
+    if rel_dest == "atrium" || rel_dest.starts_with("atrium/") {
+        use std::os::unix::fs::MetadataExt;
+        let a = std::path::Path::new(&jail.path).join("atrium");
+        match std::fs::symlink_metadata(&a) {
+            Ok(md) if md.is_dir() && md.uid() == 0 && md.mode() & 0o022 == 0 => {}
+            other => return Response::PolicyDenied { rule: "attach.atrium_not_root".into(),
+                detail: format!("{}: not a root-owned folder others can't write ({other:?})", a.display()) },
+        }
+    }
+
     /* mkdir -p the host-side dest, never through a link out of the jail's
      * root, and refuse a dest that resolves outside it: the jail is running
      * and its processes can plant links (dirs_under). A link swapped in
@@ -726,7 +739,7 @@ fn handle_attach_mount(
         MountKind::RoNullfs => ffi::nullfs_mount(&req.source, &host_dest_str, true, ffi::MountFlags::default()),
         MountKind::RwNullfs => ffi::nullfs_mount(&req.source, &host_dest_str, false, ffi::MountFlags::default()),
         MountKind::Tmpfs    => ffi::tmpfs_mount(
-            &host_dest_str, req.size_mb.unwrap_or(policy.mount_sources.max_tmpfs_mb), None),
+            &host_dest_str, req.size_mb.unwrap_or(policy.mount_sources.max_tmpfs_mb), None, ffi::MountFlags::default()),
     };
     if let Err(e) = mount_res {
         return Response::SyscallFailed {
@@ -2036,7 +2049,7 @@ fn mount_one(m: &ResolvedMount, root: &str) -> std::io::Result<()> {
     match m.kind {
         MountKind::RoNullfs => ffi::nullfs_mount(&m.source, &m.dest, true, m.flags),
         MountKind::RwNullfs => ffi::nullfs_mount(&m.source, &m.dest, false, m.flags),
-        MountKind::Tmpfs    => ffi::tmpfs_mount(&m.dest, m.size_mb, m.owner),
+        MountKind::Tmpfs    => ffi::tmpfs_mount(&m.dest, m.size_mb, m.owner, m.flags),
     }
 }
 

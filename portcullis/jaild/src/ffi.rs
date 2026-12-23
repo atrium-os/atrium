@@ -830,7 +830,7 @@ pub fn nullfs_mount(source: &str, target: &str, read_only: bool, extra: MountFla
 /// Apply a tmpfs mount of `size_mb` MiB at `target`. ★ Always sized: see
 /// `MountKind::Tmpfs`.
 #[cfg(target_os = "freebsd")]
-pub fn tmpfs_mount(target: &str, size_mb: u64, owner: Option<crate::protocol::TmpfsOwner>) -> io::Result<()> {
+pub fn tmpfs_mount(target: &str, size_mb: u64, owner: Option<crate::protocol::TmpfsOwner>, extra: MountFlags) -> io::Result<()> {
     let mut opts: Vec<(&str, String)> = vec![
         ("fstype", "tmpfs".into()),
         ("fspath", target.into()),
@@ -850,8 +850,11 @@ pub fn tmpfs_mount(target: &str, size_mb: u64, owner: Option<crate::protocol::Tm
         .iter()
         .map(|c| libc::iovec { iov_base: c.as_ptr() as *mut _, iov_len: c.as_bytes_with_nul().len() })
         .collect();
+    let mut flags = 0;
+    if extra.nosuid { flags |= libc::MNT_NOSUID; }
+    if extra.noexec { flags |= libc::MNT_NOEXEC; }
     // SAFETY: each iov_base points into a CString in `strs`, which outlives nmount.
-    let rc = unsafe { libc::nmount(iov.as_mut_ptr(), iov.len() as u32, 0) };
+    let rc = unsafe { libc::nmount(iov.as_mut_ptr(), iov.len() as u32, flags) };
     if rc < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -1319,7 +1322,7 @@ pub fn nullfs_mount(_s: &str, _t: &str, _ro: bool, _extra: MountFlags) -> io::Re
     Err(io::Error::new(io::ErrorKind::Unsupported, "nmount: FreeBSD only"))
 }
 #[cfg(not(target_os = "freebsd"))]
-pub fn tmpfs_mount(_t: &str, _size_mb: u64, _owner: Option<crate::protocol::TmpfsOwner>) -> io::Result<()> {
+pub fn tmpfs_mount(_t: &str, _size_mb: u64, _owner: Option<crate::protocol::TmpfsOwner>, _extra: MountFlags) -> io::Result<()> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "nmount: FreeBSD only"))
 }
 #[cfg(not(target_os = "freebsd"))]

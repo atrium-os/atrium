@@ -1064,12 +1064,12 @@ fn launch_inner(
         }
         _ => {}
     }
-    if jc.mounts.iter().any(|m| m.dst.starts_with(jail_path.join("atrium"))) {
-        jc.mounts.insert(0, portcullis_jail::MountSpec {
-            src: PathBuf::from("tmpfs"), dst: jail_path.join("atrium"),
-            fstype: "tmpfs".into(), opts: vec!["size=1".into()],
-        });
-    }
+    // In every app jail, mounts under it or not: jaild's AttachMount later
+    // makes folders under /atrium as root and relies on them being root's.
+    jc.mounts.insert(0, portcullis_jail::MountSpec {
+        src: PathBuf::from("tmpfs"), dst: jail_path.join("atrium"),
+        fstype: "tmpfs".into(), opts: vec!["size=1".into()],
+    });
     if let Err(e) = ensure_mountpoints(&jc) {
         full_teardown(&jail_path, None);
         return Err(e);
@@ -1568,8 +1568,11 @@ fn run_one_jail(
     };
     drop(running);
     crate::listen_run::untrack(&jc.name);
-    /* The jail ended with its entry; this drops jaild's record and, for a
-     * networked jail, its epair. */
+    /* The jail ended with its entry. A console beside it (same root) goes
+     * first: its shells hold vnodes there, so the app jail's devfs would be
+     * busy, and its root's mounts are about to be taken down anyway. Then
+     * this drops jaild's record and, for a networked jail, its epair. */
+    remove_jails_at(jail_path);
     if let Err(e) = portcullisd::jaild_jail::remove(&jc.name) {
         eprintln!("portcullisd: {}: {e}", jc.name);
     }
@@ -2090,7 +2093,7 @@ fn unmount_dev_left(jail_path: &Path) {
     let dev = jail_path.join("dev");
     let (Ok(root), Ok(d)) = (fs::symlink_metadata(jail_path), fs::symlink_metadata(&dev)) else { return };
     if d.is_dir() && d.dev() != root.dev() {
-        eprintln!("portcullisd: {} was still mounted after RemoveJail; unmounting it", dev.display());
+        eprintln!("portcullisd: BUG? {} was still mounted after RemoveJail (its console went first); unmounting it", dev.display());
         if let Err(e) = umount(&dev) {
             eprintln!("portcullisd: {e}");
         }
