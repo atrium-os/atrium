@@ -27,7 +27,8 @@
 #     an edit through `contacts edit` is in `show`; delete and restore;
 #   - root in Contacts' jail (not Contacts' uid) gets no answer from Album;
 #   - the window shows (a screenshot), and nothing panicked.
-# Ends "contacts: N failed".
+# Ends "contacts: N ok, M failed" (scripts/lib/gate.sh: fewer checks than
+# declared is a failure).
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUT=${1:-$ROOT/scratch/contacts-check}
@@ -38,17 +39,15 @@ set --
 K="-i $HOME/.ssh/fresco_bsd_ed25519 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
 V() { VSSH_CONNECT_TIMEOUT=30 "$ROOT/scripts/vssh" "$@"; }
 get() { scp -q $K -P 2222 "root@localhost:$1" "$2"; }
-fails=0
-ok() { echo "  ok $1"; }
-bad() { echo "  FAIL $1"; fails=$((fails+1)); }
-check() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1: expected [$2] got [$3]"; fi; }
+. "$ROOT/scripts/lib/gate.sh"
+gate_begin contacts 30
 T=/tmp/ctc
 PLOG=/var/log/atrium/portcullisd-contacts.log
 logs() {
     for f in frescod.log launch.log; do get $T/$f "$OUT/$f" 2>/dev/null; done
     get $PLOG "$OUT/portcullisd.log" 2>/dev/null
 }
-die() { bad "$1"; logs; echo "contacts: $fails failed"; exit 1; }
+die() { logs; gate_abort "$1"; }
 mkdir -p "$OUT"
 rm -f "$OUT"/*.png
 
@@ -229,9 +228,17 @@ check "restore" 3 "$(CL count)"
 
 echo "=== who Album answers"
 # Root in Contacts' jail is not Contacts' uid: Album drops it unanswered.
+# The same command as Contacts' uid, in the same step, is the control.
+ALBUMLOG=/var/log/atrium/system-album--$CU.log
+r0=$(V "grep -c 'refused uid 0:' $ALBUMLOG 2>/dev/null" | tr -d ' '); r0=${r0:-0}
+check "the control: Contacts' uid gets the count" 3 "$(CL count)"
 R=$(V "env HOME=$CHOME jexec $CJ /bin/contacts count" 2>&1)
-case "$R" in 3) bad "root got an answer from Album" ;; *) ok "root in Contacts' jail gets no answer ($(echo "$R" | head -1))" ;; esac
-V "grep -qiE 'album.*(dropped|not contacts|refus)' $PLOG /var/log/atrium/*.log 2>/dev/null" && ok "and Album logged the dropped peer" || echo "  (no log line for the dropped peer found)"
+case "$R" in
+  *"end of file"*|*"reset by peer"*|*"Broken pipe"*|*"closed"*) ok "root in Contacts' jail gets no answer ($(echo "$R" | head -1))" ;;
+  *) bad "root in Contacts' jail: expected the connection dropped, got [$R]" ;;
+esac
+i=0; r1=$r0; while [ $i -lt 5 ] && [ "$r1" -le "$r0" ]; do sleep 1; r1=$(V "grep -c 'refused uid 0:' $ALBUMLOG 2>/dev/null" | tr -d ' '); r1=${r1:-0}; i=$((i+1)); done
+[ "$r1" -gt "$r0" ] && ok "and Album logged the dropped peer" || bad "no 'refused uid 0' in $ALBUMLOG: $(V "tail -3 $ALBUMLOG" 2>&1 | tr '\n' ';')"
 
 echo "=== after"
 shot 4 contacts-1-after
@@ -242,5 +249,4 @@ logs
 
 echo "=== clean up"
 V "pkill -x atrium-contacts; pkill -x frescod; pkill -x portcullisd; sleep 2; pkill -x albumd; rm -rf $T; true"
-echo "contacts: $fails failed"
-[ $fails = 0 ]
+gate_end

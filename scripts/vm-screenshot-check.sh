@@ -23,7 +23,7 @@
 #     Take after half a second, a press takes the picture; Cancel closes;
 #   - with Screenshot's system grant gone, portcullisd refuses the picture;
 #   - no panic in frescod, forum-wm, portcullisd or the apps.
-# Screenshots and logs land in out-dir. Ends "screenshot: N failed".
+# Screenshots and logs land in out-dir. Ends "screenshot: N ok, M failed" (scripts/lib/gate.sh).
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUT=${1:-$ROOT/scratch/screenshot}
@@ -34,10 +34,8 @@ set --
 K="-i $HOME/.ssh/fresco_bsd_ed25519 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
 V() { VSSH_CONNECT_TIMEOUT=30 "$ROOT/scripts/vssh" "$@"; }
 get() { scp -q $K -P 2222 "root@localhost:$1" "$2"; }
-fails=0
-ok() { echo "  ok $1"; }
-bad() { echo "  FAIL $1"; fails=$((fails+1)); }
-check() { [ "$2" = "$3" ] && ok "$1" || bad "$1: wanted [$2], got [$3]"; }
+. "$ROOT/scripts/lib/gate.sh"
+gate_begin screenshot 17
 T=/tmp/ss
 PLOG=/var/log/atrium/portcullisd-screenshot.log
 WLOG=$T/wm.log
@@ -45,7 +43,7 @@ logs() {
     for f in frescod.log wm.log launch.log; do get $T/$f "$OUT/$f" 2>/dev/null; done
     get $PLOG "$OUT/portcullisd.log" 2>/dev/null
 }
-die() { bad "$1"; logs; echo "screenshot: $fails failed"; exit 1; }
+die() { logs; gate_abort "$1"; }
 mkdir -p "$OUT"
 rm -f "$OUT"/*.png
 
@@ -211,5 +209,4 @@ logs
 
 echo "=== clean up"
 V "pkill -x atrium-screenshot; pkill -x atrium-clock; sleep 2; pkill -x forum-wm; pkill -x frescod; pkill -x portcullisd; grep -v '^$FWU ' $REG > $REG.new; mv $REG.new $REG; true"
-echo "screenshot: $fails failed"
-[ $fails = 0 ]
+gate_end

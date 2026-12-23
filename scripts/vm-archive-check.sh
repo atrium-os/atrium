@@ -28,7 +28,7 @@
 #   - Down, Down, Enter opens pic.png in Image through portcullisd;
 #   - a .tar.gz opened from Files is listed too (2 entries, none refused);
 #   - when Archive quits no decoder jail is left, and nothing panicked.
-# Screenshots land in out-dir. Ends "archive: N failed".
+# Screenshots land in out-dir. Ends "archive: N ok, M failed" (scripts/lib/gate.sh).
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUT=${1:-$ROOT/scratch/archive-check}
@@ -39,17 +39,15 @@ set --
 K="-i $HOME/.ssh/fresco_bsd_ed25519 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
 V() { VSSH_CONNECT_TIMEOUT=30 "$ROOT/scripts/vssh" "$@"; }
 get() { scp -q $K -P 2222 "root@localhost:$1" "$2"; }
-fails=0
-ok() { echo "  ok $1"; }
-bad() { echo "  FAIL $1"; fails=$((fails+1)); }
-check() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1: expected [$2] got [$3]"; fi; }
+. "$ROOT/scripts/lib/gate.sh"
+gate_begin archive 39
 T=/tmp/arc
 PLOG=/var/log/atrium/portcullisd-archive.log
 logs() {
     for f in frescod.log scrinium.log wm.log limend.log; do get $T/$f "$OUT/$f" 2>/dev/null; done
     get $PLOG "$OUT/portcullisd.log" 2>/dev/null
 }
-die() { bad "$1"; logs; echo "archive: $fails failed"; exit 1; }
+die() { logs; gate_abort "$1"; }
 mkdir -p "$OUT"
 rm -f "$OUT"/*.png
 
@@ -325,5 +323,4 @@ logs
 
 echo "=== clean up"
 V "pkill -f /bin/scrinium; sleep 2; pkill -x forum-wm; pkill -x frescod; pkill -x portcullisd; pkill -x limend; for m in \$(mount -p | awk '\$2 ~ \"^$RF/\" {print \$2}' | sort -r); do umount -f \$m; done; $JC $JS remove $JF >/dev/null 2>&1; rm -rf $T; true"
-echo "archive: $fails failed"
-[ $fails = 0 ]
+gate_end

@@ -238,6 +238,18 @@ controls: letting Force Quit through without the band fails
 `quit_sends_the_press_and_force_quit_asks_first`, and keeping a selection
 whose instance ended fails `the_selection_follows_its_instance_and_goes_with_it`.
 
+### 10.0 The VM check
+
+`scripts/vm-monitor-check.sh` (24 checks, written, not yet run) drives the
+§6 checks that need no second session or workspace: `portcullis apps` as
+the person (Clock listed, coarse, uncounted values null, memory agreeing
+with `ps`), Clock's uid refused, quit and Force Quit refused from a shell
+for a windowed app, `portcullis stats --json`, Monitor's own jail and uid,
+its window, Shift+Delete then Escape quitting nothing, Delete quitting
+Clock with the key's press, and Usage refusing Monitor once its system
+grant is revoked. Still owed: workspaces and personas, a 5th quit in a
+minute, more than 256 instances, and the CPU-burning positive control.
+
 ### 10.1 Review of M3 taken in
 
 Review: docs/reviews/2026-12-21-system-monitor-m3-review.md. No High and
