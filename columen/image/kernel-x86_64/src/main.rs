@@ -738,7 +738,7 @@ extern "sysv64" fn arrived(handed: u64) -> ! {
                 calls: facts.calls,
                 extended: facts.extended,
                 alike: &wake.alike,
-                once: facts.once.is_some(),
+                once: facts.once.zip(facts.time.map(|time| time.0)),
             },
         )
     });
@@ -1047,15 +1047,21 @@ fn devices(local: &mut Local, shared: &mut Shared) -> (Result<(), columen_core::
         if vector >= shared.booted.kernel.handler_vectors() {
             return (Ok(()), true);
         }
+        #[cfg(feature = "test")]
+        let asked = local.hw.cpu().time();
         let arrived = shared
             .booted
             .kernel
             .arrive(local.number, vector, &mut local.hw);
+        #[cfg(feature = "test")]
+        let answered = local.hw.cpu().time();
         local.hw.handled();
         #[cfg(feature = "test")]
         {
             let now = local.hw.cpu().time();
             shared.measured.held.add(now.wrapping_sub(since));
+            shared.measured.before.add(asked.wrapping_sub(since));
+            shared.measured.inside.add(answered.wrapping_sub(asked));
             since = now;
         }
         if let Err(fault) = arrived {
@@ -1600,6 +1606,8 @@ fn user(
     // to answer, and a test image counts no answer.
     let asked = matches!(shared.booted.kernel.is_asked(local.number), Ok(true));
     #[cfg(feature = "test")]
+    let asked_at = local.hw.cpu().time();
+    #[cfg(feature = "test")]
     let went = {
         let (expected, asked, said) = (&mut local.expected, &mut local.asked, &mut local.said);
         let (looks, measures) = (&mut local.looks, &mut local.measures);
@@ -1624,6 +1632,12 @@ fn user(
             |_, _| false,
         )
     };
+    #[cfg(feature = "test")]
+    if of_device {
+        let answered = local.hw.cpu().time();
+        shared.measured.before.add(asked_at.wrapping_sub(since));
+        shared.measured.inside.add(answered.wrapping_sub(asked_at));
+    }
     // A call that waits for other cores lets them have the lock
     // between its looks, for as long as a core waits for the lock.
     let mut went = went;
@@ -2130,22 +2144,33 @@ mod test {
     /// What a test image measures of the kernel's lock
     /// (`columen_abi::test_image::MEASURE`): how long it was held
     /// for one interrupt of a device, and how long one entry from a
-    /// program waited for it.
+    /// program waited for it. And of the hold for an interrupt, the
+    /// part before the kernel proper was asked and the part it took
+    /// to answer; the rest is the way out.
     #[derive(Clone, Copy)]
     pub struct Measured {
         pub held: Lengths,
         pub waited: Lengths,
+        pub before: Lengths,
+        pub inside: Lengths,
     }
 
     impl Measured {
         pub const NONE: Self = Self {
             held: Lengths::NONE,
             waited: Lengths::NONE,
+            before: Lengths::NONE,
+            inside: Lengths::NONE,
         };
 
         /// What is said of it, and nothing measured any more.
-        pub fn take(&mut self) -> [Summed; 2] {
-            let summed = [self.held.summed(), self.waited.summed()];
+        pub fn take(&mut self) -> [Summed; 4] {
+            let summed = [
+                self.held.summed(),
+                self.waited.summed(),
+                self.before.summed(),
+                self.inside.summed(),
+            ];
             *self = Self::NONE;
             summed
         }
@@ -2153,8 +2178,8 @@ mod test {
 
     /// Say what was measured, if the program asked. Never with the
     /// kernel's lock, as [`say`].
-    pub fn tell(measured: &mut Option<[Summed; 2]>, rate: Option<u64>, serial: &mut Serial<Io>) {
-        let Some([held, waited]) = measured.take() else {
+    pub fn tell(measured: &mut Option<[Summed; 4]>, rate: Option<u64>, serial: &mut Serial<Io>) {
+        let Some([held, waited, before, inside]) = measured.take() else {
             return;
         };
         let texts = [
@@ -2166,9 +2191,17 @@ mod test {
                 "columen: TEST measured: ",
                 " entries from programs, one waited for the lock at most ",
             ),
+            (
+                "columen: TEST measured: of ",
+                " such holds, before the kernel proper was asked at most ",
+            ),
+            (
+                "columen: TEST measured: of ",
+                " such holds, in its answer at most ",
+            ),
         ];
-        for ((before, what), of) in texts.into_iter().zip([held, waited]) {
-            serial.text(before);
+        for ((first, what), of) in texts.into_iter().zip([held, waited, before, inside]) {
+            serial.text(first);
             serial.decimal(of.count);
             serial.text(what);
             serial.decimal(of.longest);

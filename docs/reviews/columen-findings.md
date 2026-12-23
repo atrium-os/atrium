@@ -4055,7 +4055,22 @@ Review of 2de36fe (no High). Asked for and built:
     at a touch of memory; the rule that a thread with a revoke
     can run, which a thread out of time need not). 21 of 22
     planted faults found; the one not found is named there.
-  - **C-T-7 built (mine, 2026-12-24; not reviewed).** Hal spec
+  - **Review of 9db61c3 (reviewer, 2026-12-24; no High). C-T-7
+    closed.** **C-T-9 (Low, built):** the lowest of three rates
+    and rounding down set the timer early by the spread; now the
+    highest, rounded up, the timer's count read after the
+    counter's, agreement within 1/1024 (was 1/64), four rounds
+    at most. Each arriving processor measures its own timer once
+    against the boot processor's rate and is left out on a
+    mismatch. `CPUID` as the fence is fine and is at the mode's
+    write only. Owed from it: an image-level count of timer
+    interrupts that found nothing due, with the plant "keep the
+    lowest". On the long hold of the lock: three counters asked
+    for; two are built (before the kernel proper is asked, in its
+    answer): the long holds are in the answer, where a storming
+    handler is switched off. Still to do: the event log emptied
+    before the device test, and the old runs' logs read again.
+  - **C-T-7 built (mine, 2026-12-24; reviewed, closed).** Hal spec
     §10z. `tsc-deadline` is not asked for any more; where the
     boot processor lacks it the cores' timers count down, at a
     rate measured three times at boot (within one part in 64,

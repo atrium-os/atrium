@@ -4138,10 +4138,9 @@ boot of every run, and the count of time without an end back at the program's
 own in each. One boot of the test image with 16 processors and the IOMMU: every
 case ok, ended through the exit port. The lock was held for one device's
 interrupt 105,468, 268,224 and 255,332 counts at most in the three runs (half
-under 16,384), more than the 18,216 to 42,636 of the run before; single runs on a
-host that was not idle, and `uncounted` now sets every core's want again on the
-way out of an interrupt, so the next run measures that path apart before
-anything is said of it.
+under 16,384). That is the first group of eight interrupts, which was 151,756
+to 357,368 before budgets too (§10z has the older logs read again): no
+change.
 
 **Not built here** when this was written: a timer for a processor without
 TSC-deadline (C-T-7). The box's own processor (Ryzen 9 9900X) does not list
@@ -4164,12 +4163,17 @@ left out as before.
 - **The rate** is said by no processor. `once_measured` at boot, on the boot
   processor: with the timer masked, three times, it counts down from all ones
   while the time counter makes a hundredth of a second's counts (a bounded
-  number of looks), the count read before the counter's last reading so that the
-  rate comes out lower, never higher. The three must be within one part in 64;
-  the lowest is kept, as counts of the timer for 2^32 of the counter's
-  (`apic::once_rate`, rounded down, one word in `Facts`, `Setup` and `Machine`).
-  Three that differ, a timer that does not count, or a counter whose own rate is
-  not known: the boot stops (`Stopped::NoTimer`). Never a guess.
+  number of looks), the count read after the counter's last reading so that the
+  rate comes out higher, never lower. The three must be within one part in
+  1024; the highest is kept, as counts of the timer for 2^32 of the counter's
+  (`apic::once_rate`, rounded up, one word in `Facts`, `Setup` and `Machine`):
+  a higher rate sets more counts for the same time ahead, so the timer is late
+  and never early (review finding C-T-9: the first build kept the lowest and
+  rounded down, which is early by the spread and costs an interrupt that finds
+  nothing due). Three that differ are measured again, four rounds at most (a
+  hypervisor may take the processor away in the middle of one). No round that
+  agrees, a timer that does not count, or a counter whose own rate is not
+  known: the boot stops (`Stopped::NoTimer`). Never a guess.
 - **Setting it.** `Machine::timer` reads the counter, takes what lies between
   now and the count that is meant, and writes `once_count`: that times the
   rate, rounded up and one more, so that the interrupt comes at the count or
@@ -4180,11 +4184,16 @@ left out as before.
   of the timer with nothing due. `columen-core` knows nothing of the kind of
   timer.
 - **One rate for all cores**, the boot processor's: the controllers' timers of
-  one machine count from one clock. Not checked on the others.
+  one machine count from one clock. Each processor that arrives says so of
+  this machine: it measures its own once (again if it does not agree, four
+  times at most) and is left out where it is not within one part in 1024 of
+  the boot processor's (`once_alike`, `Left::Timer`). A hundredth of a second
+  for each processor at its start.
 
-Checks. Kernel test
+Checks. Kernel tests
+`a_processor_whose_timer_counts_at_another_rate_is_left_out` and
 `a_processor_whose_timer_counts_down_has_its_rate_measured_or_stops_the_boot`
-(the rate within a part in ten thousand below the exact one; every write to the
+(the rate within a part in ten thousand above the exact one, never below; every write to the
 timer's registers in order; the other kind's register never written; three that
 differ, a timer that stands, a counter of unknown rate each stop the boot). Hal
 test `a_timer_that_counts_down_is_set_from_what_lies_ahead` (late, never early,
@@ -4211,11 +4220,26 @@ other), and its five timer cases are ok in each. This is the hypervisor's
 emulation of the timer, not a processor's.
 
 In the same runs the lock was held for one device's interrupt 714,428, 603,196
-and 603,064 counts at most in the first group of eight interrupts (half under
-16,384 to 32,768), against 105,468 to 268,224 one commit before and 18,216 to
-42,636 before budgets; the later groups are as before (20,636 to 29,040 at
-most). Not explained yet: C-B-5 (the timer's register written on every way out
-of an interrupt) is the first thing to look at, and the next step.
+and 603,064 counts at most in the first group of eight interrupts. That is no
+change by budgets: the logs of the older runs, read again, have 233,200 to
+357,368 for that group at 4089177 and 151,756 to 330,308 at ab108fe, before
+budgets, and 105,468 to 268,224 at c66f995; the numbers quoted earlier (18,216
+to 42,636) were the answered storm's group, which is 13,200 to 23,716 now. Half
+of the first group's holds are under 16,384 in every run of every commit.
+
+A test image now says, of each hold, the part before the kernel proper was
+asked and the part it took to answer (two more `TEST measured` lines). Under
+KVM at 8c274ec (three runs, load about 4, logs
+`~/atrium-vm/columen-h4/committed-8c274ec/`): first group 320,804, 614,328 and
+633,116 at most, of which before the kernel was asked 2,728 at most and in its
+answer 318,120 to 629,508; the storm's group 13,200 to 23,716, of which in the
+answer 11,792 to 22,440. So the long hold is one arrival's answer in the first
+group: the one that switches a storming handler off, which writes the IOMMU's
+registers, each write an exit to the emulator under a hypervisor. How long that
+takes on a processor's own IOMMU is owed on a real machine. The same runs: 169
+of 169 each with the rate kept highest (61,021,724, 61,022,603 and 61,022,310,
+within two parts in a hundred thousand), and no processor left out for its
+timer.
 
 **Not shown anywhere yet:** this timer on a processor itself (§5d list).
 

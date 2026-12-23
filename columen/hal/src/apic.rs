@@ -201,23 +201,26 @@ pub fn timer_once(r: &mut impl Registers, vector: u8, masked: bool) -> Result<()
 /// How fast a timer that counts down counts, against the time stamp
 /// counter: how many counts it makes in 2^32 of the counter's. From
 /// one measurement: it made `timer` counts while the counter made
-/// `counter`. Rounded down, and never nought: a timer that is set by
-/// it is late by a count rather than early. None for a measurement
-/// that says nothing.
+/// `counter`. Rounded up: a higher rate sets more counts for the same
+/// time ahead, so a timer that is set by it is late rather than
+/// early. None for a measurement that says nothing.
 #[must_use]
 pub fn once_rate(timer: u32, counter: u64) -> Option<core::num::NonZeroU64> {
     if timer == 0 {
         return None;
     }
+    if counter == 0 {
+        return None;
+    }
     let scaled = u128::from(timer) << 32;
-    let rate = scaled.checked_div(u128::from(counter))?;
+    let rate = scaled.div_ceil(u128::from(counter));
     core::num::NonZeroU64::new(u64::try_from(rate).ok()?)
 }
 
 /// What to write to [`msr::INITIAL`] so that the timer interrupts
 /// when the time stamp counter has made `ahead` more counts: rounded
-/// up and one more, since the rate was rounded down and the timer's
-/// clock is not in step with the counter, so that the interrupt
+/// up and one more, since the timer's clock is not in step with the
+/// counter, so that the interrupt
 /// comes at the count or after it. Never nought, which would stop
 /// the timer: a count that has come interrupts at once. At most what
 /// the register holds: a count further ahead than that interrupts
