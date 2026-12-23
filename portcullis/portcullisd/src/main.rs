@@ -1255,6 +1255,18 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
             continue;
         }
         if let Request::Launch { app_id, bypass_policy, persona } = req {
+            /* By the PEER UID: a jailed caller never skips the person's
+             * approval, and only `app-launch` (or a workspace's terminal)
+             * launches at all; holding portcullisd's socket for another
+             * verb grants neither (review LB-H1). */
+            let reg = load_registry();
+            let caller = reg.resolve(uid).map(|(_, app)| app.to_string());
+            if let Err(message) = portcullis_policy::launch_gate::may_launch(
+                caller.as_deref(), caller.as_deref().is_some_and(launch::app_may_launch_apps), bypass_policy) {
+                eprintln!("portcullisd: Launch {app_id} REFUSED to uid {uid}: {message}");
+                write_response(&mut writer, &Response::LaunchFailed { stage: "policy".into(), message })?;
+                continue;
+            }
             /* `owner`, not `user`: see the inheritance note above. This is both
              * whose policy authorizes the launch and who the launched app is
              * recorded as belonging to. */

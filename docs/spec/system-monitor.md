@@ -263,3 +263,4 @@ no Medium.
 |---|---|
 | L1 the band quits `chosen()` | the band holds its instance id and quits that id (tested) |
 | L2 a name can claim another app's words | the band names the persona; rows that share a name show their app ids |
+| LB-H1 (found with `app-usage`, older than it) any jailed holder of portcullisd's socket could send `Launch` with `bypass_policy` and start any installed app with all its capabilities, unapproved | portcullisd checks `Launch` by the peer uid (`portcullis_policy::launch_gate`): a registered caller never bypasses, and only `app-launch` or a workspace's terminal (through the approval) launches |

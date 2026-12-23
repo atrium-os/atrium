@@ -1,0 +1,47 @@
+//! Who may ask portcullisd's `Launch`, and who may skip the person's
+//! approval (portcullis.md §6, review LB-H1).
+//!
+//! `bypass_policy` (`portcullis launch --no-prompt`) skips the grant check
+//! and its `LaunchNeedsApproval`, so only the person's own shell, a caller
+//! the launch registry doesn't name, may send it. A jailed caller is an
+//! app, a console (the app's uid) or a workspace: an app launches only
+//! with `app-launch` (the dock), a workspace's terminal launches as the
+//! person's shell does but always through the approval, and every other
+//! app is refused, whatever socket mount brought it to portcullisd.
+
+use crate::usage::WORKSPACE_PREFIX;
+
+/// `caller`: the registry's app id for the peer uid (`None`: not a
+/// launched app). `may_launch`: whether that app's installed manifest
+/// holds `app-launch`.
+pub fn may_launch(caller: Option<&str>, may_launch: bool, bypass_policy: bool) -> Result<(), String> {
+    let Some(app) = caller else { return Ok(()) };
+    if bypass_policy {
+        return Err(format!("cap.app_launch.denied: {app} can't launch without the person's approval"));
+    }
+    if may_launch || app.starts_with(WORKSPACE_PREFIX) {
+        return Ok(());
+    }
+    Err(format!("cap.app_launch.denied: {app} may not launch apps"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::may_launch;
+
+    #[test]
+    fn only_the_person_s_own_shell_skips_the_approval() {
+        assert!(may_launch(None, false, true).is_ok(), "portcullis launch --no-prompt from the person's shell");
+        assert!(may_launch(Some("org.atrium.monitor"), false, true).is_err(), "an app holding the socket for another verb");
+        assert!(may_launch(Some("org.atrium.forum-dock"), true, true).is_err(), "not even the dock");
+        assert!(may_launch(Some("workspace/personal/dev"), false, true).is_err(), "nor a workspace's terminal");
+    }
+
+    #[test]
+    fn apps_launch_only_with_app_launch_and_workspaces_through_the_approval() {
+        assert!(may_launch(Some("org.atrium.forum-dock"), true, false).is_ok());
+        assert!(may_launch(Some("org.atrium.monitor"), false, false).is_err());
+        assert!(may_launch(Some("workspace/personal/dev"), false, false).is_ok());
+        assert!(may_launch(None, false, false).is_ok());
+    }
+}

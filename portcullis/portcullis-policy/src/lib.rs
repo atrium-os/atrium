@@ -30,6 +30,7 @@ pub mod share;
 pub mod opens;
 pub mod pictures;
 pub mod usage;
+pub mod launch_gate;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
