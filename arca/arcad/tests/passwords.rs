@@ -449,12 +449,14 @@ fn long_lists_come_in_pages_that_fit_a_frame() {
     }
     let (mut seen, pages) = all_pages(&mut s, pw_op::PW_LIST, |_, _| {});
     assert!(pages > 1, "{pages} pages");
+    // A row of the first page (the list is by (created, id), not by when
+    // it was made: rows made in one second come in id order).
+    let gone = seen[0];
     let mut want = ids.clone();
     want.sort();
     seen.sort();
     assert_eq!(seen, want, "every row once");
     // A delete between pages moves no other row.
-    let gone = ids[0];
     let (mut seen, _) = all_pages(&mut s, pw_op::PW_LIST, |s, page| {
         if page == 1 {
             assert_eq!(s.handle_verified(&pw(), pw_op::PW_DELETE, &gone).status, status::OK);

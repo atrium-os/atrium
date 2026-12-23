@@ -31,10 +31,12 @@ set --
 # ring (rustls's crypto, in the courier) has C and assembly: build it for the guest.
 # (A host whose clang can't target FreeBSD — macOS's — sets these to
 # Homebrew's LLVM first; they are kept.)
-export CC_aarch64_unknown_freebsd="${CC_aarch64_unknown_freebsd:-clang}" AR_aarch64_unknown_freebsd="${AR_aarch64_unknown_freebsd:-llvm-ar}"
+# A host may have only a versioned llvm-ar (Ubuntu's /usr/lib/llvm-N/bin).
+LLVM_AR=$(command -v llvm-ar || ls /usr/lib/llvm-*/bin/llvm-ar 2>/dev/null | sort -V | tail -1)
+export CC_aarch64_unknown_freebsd="${CC_aarch64_unknown_freebsd:-clang}" AR_aarch64_unknown_freebsd="${AR_aarch64_unknown_freebsd:-${LLVM_AR:-llvm-ar}}"
 export CFLAGS_aarch64_unknown_freebsd="--target=aarch64-unknown-freebsd --sysroot=$VMDIR/sysroot"
 # The same for an amd64 guest (ARCH=amd64).
-export CC_x86_64_unknown_freebsd="${CC_x86_64_unknown_freebsd:-clang}" AR_x86_64_unknown_freebsd="${AR_x86_64_unknown_freebsd:-llvm-ar}"
+export CC_x86_64_unknown_freebsd="${CC_x86_64_unknown_freebsd:-clang}" AR_x86_64_unknown_freebsd="${AR_x86_64_unknown_freebsd:-${LLVM_AR:-llvm-ar}}"
 export CFLAGS_x86_64_unknown_freebsd="${CFLAGS_x86_64_unknown_freebsd:---target=x86_64-unknown-freebsd --sysroot=${SYSROOT:-$VMDIR/sysroot}}"
 KEY="$HOME/.ssh/fresco_bsd_ed25519"
 SSHOPT="-i $KEY -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
@@ -94,6 +96,11 @@ done
 
 echo "=== 1. test suites"
 if [ "${SKIP_SUITES:-0}" != 1 ]; then
+# The TPM suites run a software TPM (swtpm); a guest without one skips them.
+if ! g "command -v swtpm >/dev/null"; then
+    echo "  SKIP the TPM suites: no swtpm in the guest"
+    BINS=$(for b in $BINS; do case "$(basename "$b")" in tpm_*) ;; *) echo "$b" ;; esac; done)
+fi
 for b in $BINS; do
     n=$(basename "$b")
     r=$(g "cd /tmp && ARCA_UI_BIN=/root/arca-test/arca-ui /root/arca-test/$n -q 2>&1 | grep -E '^test result' | tail -1")
@@ -152,6 +159,8 @@ cleanup() {
     [ -n "$BID" ] && as arcabt "delete $BID" >/dev/null 2>&1
     put "$ROOT/arca/arcad/etc/services.d/42-atrium-arcad.toml" /etc/atrium/services.d/42-atrium-arcad.toml
     type pwdone >/dev/null 2>&1 && pwdone
+    # The smoke manifests set aside below go back.
+    g "mv /etc/atrium/services.d.off/*.toml /etc/atrium/services.d/ 2>/dev/null; rmdir /etc/atrium/services.d.off 2>/dev/null; true"
 }
 trap cleanup EXIT
 # Only Arca's manifest: the smoke manifests would churn the bootstrap log.
@@ -552,7 +561,8 @@ check "Passwords gets no app op" "status=1 body=" "$(as arcapw list)"
 check "an app gets no Passwords op" "status=1 body=" "$(as arcaapp1 pw-list)"
 check "the name under another publisher: nothing" "status=1 body=" "$(as arcapw2 pw-list)"
 g "/root/arca-test/portcullis policy revoke --system org.atrium.passwords" >/dev/null 2>&1
-check "without the system grant: nothing" "status=1 body=" "$(as arcapw pw-list)"
+# The right name and key without the grant is an unknown peer (label.rs).
+check "without the system grant: nothing" "status=5 body=" "$(as arcapw pw-list)"
 check "the value is in no log" 0 "$(g 'grep -c pw-s3cret-42 /var/db/arca/audit.log' || true)"
 check "nor in clear on disk" 0 "$(g 'grep -rl pw-s3cret-42 /var/db/arca | wc -l' | tr -d ' ')"
 pwdone
