@@ -46,6 +46,7 @@ const BARE: u16 = 10;
 const NTFN: u16 = 11;
 const BELL: u16 = 12;
 const OTHER: u16 = 13;
+const SPARE: u16 = 14;
 
 fn obj(s: &S, r: SlotRef) -> ObjId {
     s.cap(r).unwrap().unwrap().obj
@@ -57,7 +58,7 @@ fn world() -> S {
     let u = S::BOOT_UNTYPED_SLOT;
     s.retype(u, Kind::Thread, 0, &[root(A), root(B), root(C)])
         .unwrap();
-    let times = [root(TIME_A), root(TIME_B), root(TIME_C)];
+    let times = [root(TIME_A), root(TIME_B), root(TIME_C), root(SPARE)];
     s.retype(u, Kind::SchedContext, 0, &times).unwrap();
     s.retype(u, Kind::AddressSpace, 0, &[root(SPACE), root(BARE)])
         .unwrap();
@@ -74,6 +75,9 @@ fn world() -> S {
             .unwrap();
         s.resume(root(thread)).unwrap();
     }
+    // Time on core 1 that no thread has yet.
+    s.configure_sched_on(S::sched_control_slot(), root(SPARE), true, 1)
+        .unwrap();
     s.check().unwrap();
     s
 }
@@ -250,6 +254,59 @@ fn a_core_that_gains_a_deadline_by_another_cores_call_is_told() {
     }
 }
 
+/// A thread that waits with a deadline loses its time and is given
+/// time that is on another core: the deadline stays where it was
+/// until then, moves with the binding, and the core it moves to is
+/// told (review finding C-T-3).
+#[test]
+fn a_waiting_thread_given_time_on_another_core_takes_its_deadline_there() {
+    for tell_timer in [true, false] {
+        let rules = JoinRules {
+            tell_timer,
+            ..JoinRules::SPEC
+        };
+        let mut m = started(rules);
+        let [_, b, _] = ids(m.caps());
+        step(&mut m, JoinStep::Yield { core: 0 });
+        call(&mut m, 0, wait_other(9));
+        call(
+            &mut m,
+            0,
+            Call::Unbind {
+                sched: root(TIME_B),
+            },
+        );
+        m.check().unwrap();
+        assert_eq!(m.caps().timer_core(b), Some(0));
+        assert_eq!((m.armed(0), m.armed(1)), (Some(9), None));
+        call(
+            &mut m,
+            0,
+            Call::BindSched {
+                thread: root(B),
+                sched: root(SPARE),
+            },
+        );
+        assert_eq!(m.caps().timer_core(b), Some(1));
+        // Its own timer has nothing left to be set for.
+        assert_eq!((m.armed(0), m.armed(1)), (None, None));
+        if !tell_timer {
+            assert_eq!(m.check(), Err(JoinBroken::LostDeadline));
+            continue;
+        }
+        m.check().unwrap();
+        assert!(m.is_retimed(1));
+        step(&mut m, JoinStep::Retime { core: 1 });
+        assert_eq!(m.armed(1), Some(9));
+        step(&mut m, JoinStep::Advance { to: 9 });
+        step(&mut m, JoinStep::Expire { core: 1 });
+        m.check().unwrap();
+        assert_eq!(m.caps().wait_of(b), None);
+        assert_eq!(m.caps().queued_on(b), Some(1));
+        assert_eq!(m.armed(1), None);
+    }
+}
+
 /// A core that left the kernel without setting its timer has lost
 /// the deadline of the wait it took.
 #[test]
@@ -291,6 +348,17 @@ fn explore(rules: JoinRules, depth: usize) -> (usize, Option<JoinBroken>, bool) 
             SIGNAL,
             b_to(0),
             b_to(1),
+            Call::Unbind {
+                sched: root(TIME_B),
+            },
+            Call::BindSched {
+                thread: root(B),
+                sched: root(SPARE),
+            },
+            Call::BindSched {
+                thread: root(B),
+                sched: root(TIME_B),
+            },
             Call::Suspend { thread: root(B) },
             Call::ResumeThread { thread: root(B) },
         ] {
@@ -312,6 +380,13 @@ fn explore(rules: JoinRules, depth: usize) -> (usize, Option<JoinBroken>, bool) 
                 }
                 if let Err(broken) = n.check() {
                     return (seen.len(), Some(broken), moved);
+                }
+                // A timer that has fired is set for the earliest
+                // deadline its core keeps, or for none: it does not
+                // go on firing for waits that are over.
+                if let JoinStep::Expire { core } = *step {
+                    let keeps = n.caps().timer_of(u8::try_from(core).unwrap());
+                    assert_eq!(n.armed(core), keeps, "after a look");
                 }
                 let ended = m.caps().deadline_of(b).is_some() && n.caps().deadline_of(b).is_none();
                 moved |= ended && *step == (JoinStep::Expire { core: 1 });

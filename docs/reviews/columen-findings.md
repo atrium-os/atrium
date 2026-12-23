@@ -3972,6 +3972,27 @@ Review of 2de36fe (no High). Asked for and built:
     left out: `LostDeadline`. 13 tests, one of them every order of
     waits, signals, moves and time to depth 7; 20 planted faults,
     20 found.
+    **Reviewed (no High).** After a look the timer is the earliest
+    or unset: asserted at every look of the enumeration. **C-T-3
+    (Medium, taken):** a waiting thread that is given time on
+    another core takes its deadline there and that core is told;
+    the model does it for every path at the end of the step, the
+    test is
+    `a_waiting_thread_given_time_on_another_core_takes_its_deadline_there`,
+    and the kernel code owes the plant "bind without the telling".
+    **C-T-4 (Medium, taken):** no leftist heap (taking an arbitrary
+    node out has no clean worst-case bound): an AVL tree through
+    thread words, its steps counted and bounded. 21 plants, 21
+    found.
+  - **Budgets, a design note (mine, 2026-12-23; reviewed).** Kernel
+    spec §8.2. The seam of two budgets back to back is taken for
+    this version; a thread pays for its own calls and not for an
+    interrupt that is for someone else (its clock stops across the
+    arrival, the time is counted for the handler). **C-T-5 (Medium,
+    taken into the note, to build):** `Configure` on a context whose
+    thread runs on another core reaches that core by a record.
+    Point 6 now says that a context whose budget is its period is
+    left on its core only when priorities exist.
   - **Interrupts for drivers in the model (mine, 2026-12-23; not
     reviewed).** `model/src/irq.rs` and the joined model: hal spec
     §5e, "H5-16 as built in the model". C-H5-32 is built as taken:

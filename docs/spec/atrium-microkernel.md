@@ -2070,12 +2070,27 @@ one count that only goes forward (`advance`); nothing in the model reads a rate.
   reaches a state that breaks it; with both on, none does, and a wait is seen to end on
   the core its thread's time was moved to.
 - **Left to the kernel code.** The model finds the earliest by looking at every
-  thread. The kernel keeps, for each core, a heap of the threads with a deadline on
-  it, linked through words of the thread objects, so that beginning, ending and timing
-  out a wait each cost a number of steps bounded by the logarithm of the most threads
-  the machine's memory can hold, and that bound is asserted (C-T-1).
+  thread. The kernel keeps, for each core, a balanced search tree (AVL) of the threads
+  with a deadline on it, linked through words of the thread objects and ordered by
+  deadline and then by the number of the wait, with the earliest remembered beside the
+  root. Beginning, ending and timing out a wait each cost a number of steps bounded by
+  the tree's height, which is bounded by the logarithm of the most threads the
+  machine's memory can hold; every operation counts its steps and a count over the
+  bound stops the kernel (C-T-1). A heap with leftist links was planned first and
+  dropped at the review: taking an arbitrary node out of one has no clean worst-case
+  bound (C-T-4).
 
-### 8.2 Budgets: a design note (2026-12-23; not built, not reviewed)
+**Reviewed (2026-12-23), no High.** Taken: after a look the timer is set for the
+earliest deadline the core keeps or for none, which the enumeration now asserts at
+every look, so that a program that begins waits and has them signalled cannot leave a
+timer firing over and over. C-T-3 (Medium): a thread that waits with a deadline, has
+lost its time and is given time on another core takes its deadline there, and that
+core is told. The model had it by construction (the timers are compared at the end of
+every step, whatever the call was); it now has the test, and the kernel code, where
+each path is written out, gets the plant "bind without the telling". C-T-4 (Medium):
+the structure, above.
+
+### 8.2 Budgets: a design note (2026-12-23; not built; reviewed)
 
 What takes a core back from a thread that does not give it up. For the review before
 it is built; §8.1's timer is what it runs on.
@@ -2086,8 +2101,13 @@ it is built; §8.1's timer is what it runs on.
    much of the budget is left, and the count at which the period ends.
 2. **Charging.** A core knows since when it has run its thread. Whenever it is in the
    kernel for any reason, and when it stops running the thread, the time since is taken
-   from what is left. There is no tick: the core's timer is set for the earlier of its
-   earliest deadline (§8.1) and "since + left" of the thread it runs.
+   from what is left. A thread pays for its own calls. It does not pay for an interrupt
+   that is for someone else (review): the thread's clock stops where the kernel is
+   entered for a device's interrupt, the timer's or another core's request and starts
+   again where the kernel is left, and that time is counted against the handler it was
+   for, so that a device cannot spend a victim's budget. There is no tick: the core's
+   timer is set for the earlier of its earliest deadline (§8.1) and "since + left" of
+   the thread it runs.
 3. **The end of a budget** is the timer's interrupt on the core that runs the thread.
    The thread leaves the core as by `Yield`. If the period has ended as well (always so
    where budget and period are equal, which is plain round robin with the budget as the
@@ -2098,28 +2118,34 @@ it is built; §8.1's timer is what it runs on.
    starts the next period there.
 4. **A period starts when the thread first runs after the last one ended**, not on a
    fixed grid: a thread that slept through periods gets one budget when it wakes, never
-   the sum of those it did not use. Known cost, stated: a thread can run the end of
-   one budget and the start of the next back to back, so twice the budget within one
-   period's length at the seam, and never more. A guarantee that needs better (audio)
-   gets it from the sporadic rule (several refills, each a period after the time it was
-   used), which fits these words later without a change of the call.
+   the sum of those it did not use. Known cost, stated and accepted at the review for
+   this version: a thread can run the end of one budget and the start of the next back
+   to back, so twice the budget within one period's length at the seam, and never
+   more. The sporadic rule (several refills, each a period after the time it was used)
+   comes with audio, and fits these words without a change of the call.
 5. **Bounds.** A look at the timer ends at most `MOST_EXPIRED` waits and fills at most
    that many budgets. Contexts out of time are in the same per-core structure as the
    waits, linked through their own words, so the bound of C-T-1 covers them.
-6. **Who can stop whom.** A thread of the highest priority with budget equal to its
-   period on a core is never taken off it by the kernel; only `SchedControl` makes such
-   a context, and whoever holds `SchedControl` for a core owns that core's time. The
-   root task hands `SchedControl` to the scheduler service and nobody else.
+6. **Who can stop whom.** In this step every context is taken off its core at the end
+   of its budget, the one whose budget is its period included (point 3): among equals
+   that is round robin. When priorities exist, a thread of the highest priority whose
+   budget is its period is never kept off its core by the kernel, and only then; only
+   `SchedControl` makes a context, and whoever holds `SchedControl` for a core owns
+   that core's time. The root task hands `SchedControl` to the scheduler service and
+   nobody else.
+6a. **`Configure` reaches a running thread at once** (review finding C-T-5, Medium).
+   Lowering the budget of a context, taking its time or moving its core while its
+   thread runs on another core is told to that core by a record, as `Suspend` is: the
+   call is not done until that core has been in the kernel, charged the thread and set
+   its timer by the new words. Waiting for the old budget to end is no answer where
+   the old budget never ends.
 7. **Not in this step:** priorities (one queue per core, as now), the timeout fault
    and the emergency budget of passive servers (§6.2), slack (§9), and moving a
    context's time between cores other than by `Configure`.
 
-Asked of the review: (a) the seam in point 4, or the sporadic rule from the start;
-(b) charging time spent in the kernel on a thread's own call to that thread, and time
-spent on an interrupt for someone else's driver to whoever runs, as written, or not;
-(c) whether `Configure` on a context whose thread runs on another core must take the
-thread off that core by a record (as `Suspend` does) or may let it run on to the next
-time the core is in the kernel.
+**Reviewed (2026-12-23).** The three questions asked are answered in the points
+above: the seam is taken for now (4), another's interrupt is not charged to the
+running thread (2), `Configure` reaches a running thread by a record (6a, C-T-5).
 
 ## 9. Power
 
