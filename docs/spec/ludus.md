@@ -438,13 +438,36 @@ In `fresco-3d`, on the private channel, class display. Checked by
   skipped and the last one stays; the scene stays accepted. The waiting
   commit (op 0x31) is unchanged and the two may be mixed.
 
-The worker is still the diagnostic one: it captures every record, takes 4,096
-records a connection and stops at 64 versions, so it cannot yet carry a game
-loop or a 100,000-triangle upload over one connection (the library does both
-in its tests). M1 replaces it with the long-lived worker.
+- **Assets by hash, node op 0x100f.** The worker may be started with a
+  read-only descriptor of a directory (`--assets DIR` on a host) whose files
+  are named by the lowercase hex SHA-256 of their bytes, Tessera's and
+  Aqueduct's hash. A SET with a 32-byte hash opens that name under the
+  descriptor (no symlinks), refuses a file longer than the grant, checks the
+  hash, and validates the cooked geometry exactly as it validates records:
+  8-byte magic `LUDUSGEO`, `u32` format (1), vertices, triangles, streams,
+  then positions, triangles, normals and UVs with nothing after. It is charged
+  like any geometry; two nodes naming one hash share one copy. No store is
+  `unavailable`, as is a missing name; a mismatch or malformed file is
+  `invalid`; one past the grant is `capacity`. `cook_geometry` writes the
+  format (the start of `ludus-cook`).
 
-Still open in M0: the view extent as a record, assets by hash from a
-descriptor, and the M0 check script.
+**M0 gate:** `sh scripts/ludus-m0-check.sh` (6 checks; 7 with `GODOT` set, which
+adds the older two-owner Godot check). Passed on a Linux x86_64 build host on
+2026-12-23, Godot frames byte-identical to those from before M0.
+
+What M0 leaves for M1, which replaces the diagnostic worker with the
+long-lived one:
+
+- The worker still captures every record, takes 4,096 records a connection
+  and stops at 64 versions, so it cannot yet carry a game loop or a
+  100,000-triangle upload over one connection. The library does both in its
+  tests.
+- The frame is still 80 by 60 on the wire. `frame_at` and the reported limit
+  are ready; the extent itself belongs to the surface (§4.5) and arrives with
+  the real-time renderer.
+- The broker does not yet hand the worker an asset descriptor from the
+  verified bundle; only the host flag does.
+- Normals and UVs are carried and not yet shaded.
 
 ## 10. Where it will not work
 

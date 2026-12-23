@@ -310,6 +310,8 @@ pub const ACCEPT: u16 = 6;
 /// Sent by the worker, unasked, when a frame for an accepted version is
 /// published: the version it shows and the count of such frames, as `u64`s.
 pub const FRAME: u16 = 7;
+/// A geometry loaded by content hash from the title's asset store.
+pub const GEOMETRY_ASSET: u32 = 0x100f;
 /// A mesh with 32-bit indices and optional normals and texture coordinates.
 /// Its elements arrive in [`DATA`] records.
 pub const GEOMETRY: u32 = 0x100e;
@@ -357,10 +359,110 @@ pub struct GeometryParams {
     pub streams: u8,
 }
 
+/// Name a cooked geometry in the title's asset store by its SHA-256.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct GeometryAssetParams {
+    pub hash: [u8; 32],
+}
+
+/// Cooked geometry: this header, then positions, triangles as three `u32`,
+/// then normals and texture coordinates if their bits are set, with no
+/// padding and nothing after. All little-endian.
+pub const COOKED_GEOMETRY_MAGIC: [u8; 8] = *b"LUDUSGEO";
+/// Magic, `u32` format (1), vertices, triangles, streams.
+pub const COOKED_GEOMETRY_HEADER: usize = 24;
+
+/// Write the cooked form of a mesh. Its SHA-256 is its name in an asset store.
+pub fn cook_geometry(
+    positions: &[[f32; 3]],
+    triangles: &[[u32; 3]],
+    normals: Option<&[[f32; 3]]>,
+    uvs: Option<&[[f32; 2]]>,
+) -> Result<Vec<u8>, &'static str> {
+    let vertices = u32::try_from(positions.len()).map_err(|_| "capacity")?;
+    let count = u32::try_from(triangles.len()).map_err(|_| "capacity")?;
+    if normals.is_some_and(|n| n.len() != positions.len())
+        || uvs.is_some_and(|u| u.len() != positions.len())
+    {
+        return Err("invalid");
+    }
+    let streams = u32::from(normals.map_or(0, |_| HAS_NORMALS) | uvs.map_or(0, |_| HAS_UVS));
+    let mut out = COOKED_GEOMETRY_MAGIC.to_vec();
+    for word in [1, vertices, count, streams] {
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+    out.extend(positions.iter().flatten().flat_map(|v| v.to_le_bytes()));
+    out.extend(triangles.iter().flatten().flat_map(|v| v.to_le_bytes()));
+    out.extend(normals.into_iter().flatten().flatten().flat_map(|v| v.to_le_bytes()));
+    out.extend(uvs.into_iter().flatten().flatten().flat_map(|v| v.to_le_bytes()));
+    Ok(out)
+}
+
+/// The title's cooked assets: a directory, held read-only, whose files are
+/// named by the lowercase hex SHA-256 of their bytes. Nothing read from it is
+/// trusted until its hash matches the name it was asked for by.
+#[derive(Debug)]
+pub struct Assets {
+    dir: std::os::fd::OwnedFd,
+}
+
+impl Assets {
+    pub fn new(dir: std::os::fd::OwnedFd) -> Self {
+        Self { dir }
+    }
+
+    /// The bytes named `hash`, refused if they are longer than `limit`.
+    fn load(&self, hash: &[u8; 32], limit: u64) -> Result<Vec<u8>, &'static str> {
+        use std::io::Read;
+        use std::os::fd::{AsRawFd, FromRawFd};
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut name = [0u8; 65];
+        for (pair, byte) in name.chunks_exact_mut(2).zip(hash) {
+            pair[0] = HEX[usize::from(byte >> 4)];
+            pair[1] = HEX[usize::from(byte & 15)];
+        }
+        let name = std::ffi::CStr::from_bytes_with_nul(&name).map_err(|_| "invalid")?;
+        // SAFETY: `dir` is an open descriptor owned by `self`, `name` is a
+        // NUL-terminated string that outlives the call, and the flags take
+        // no further argument.
+        let fd = unsafe {
+            libc::openat(
+                self.dir.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            )
+        };
+        if fd < 0 {
+            return Err("unavailable");
+        }
+        // SAFETY: `fd` was just returned by `openat` and nothing else owns it.
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let meta = file.metadata().map_err(|_| "unavailable")?;
+        if !meta.is_file() {
+            return Err("unavailable");
+        }
+        if meta.len() > limit {
+            return Err("capacity");
+        }
+        let mut bytes = Vec::new();
+        // One byte past the limit shows a file that grew after the size check.
+        file.take(limit.saturating_add(1)).read_to_end(&mut bytes).map_err(|_| "unavailable")?;
+        if u64::try_from(bytes.len()).map_or(true, |n| n > limit) {
+            return Err("capacity");
+        }
+        if !aqueduct::cas::verify(&bytes, hash) {
+            return Err("invalid");
+        }
+        Ok(bytes)
+    }
+}
+
 /// A retained mesh above the small-mesh caps.
 #[derive(Clone, Debug)]
 pub struct Geometry {
     pub declared: GeometryParams,
+    /// The content hash it was loaded by, if it came from the asset store.
+    pub asset: Option<[u8; 32]>,
     pub positions: Vec<[f32; 3]>,
     pub triangles: Vec<[u32; 3]>,
     pub normals: Vec<[f32; 3]>,
@@ -378,12 +480,46 @@ impl Geometry {
         }
         let geometry = Self {
             declared,
+            asset: None,
             positions: Vec::new(),
             triangles: Vec::new(),
             normals: Vec::new(),
             uvs: Vec::new(),
         };
         geometry.charge().ok_or("capacity")?;
+        Ok(geometry)
+    }
+
+    /// Check and take a cooked geometry whose bytes already matched `hash`.
+    fn from_cooked(bytes: &[u8], hash: [u8; 32]) -> Result<Self, &'static str> {
+        let word = |at: usize| -> Option<u32> {
+            Some(u32::from_le_bytes(bytes.get(at..at.checked_add(4)?)?.try_into().ok()?))
+        };
+        if bytes.get(..8) != Some(COOKED_GEOMETRY_MAGIC.as_slice()) || word(8) != Some(1) {
+            return Err("invalid");
+        }
+        let (vertices, triangles) = (word(12).ok_or("invalid")?, word(16).ok_or("invalid")?);
+        let streams = u8::try_from(word(20).ok_or("invalid")?).map_err(|_| "invalid")?;
+        let mut geometry = Self::declare(GeometryParams { vertices, triangles, streams })?;
+        let v = usize::try_from(vertices).map_err(|_| "capacity")?;
+        let t = usize::try_from(triangles).map_err(|_| "capacity")?;
+        let mut at = COOKED_GEOMETRY_HEADER;
+        for (stream, present, len) in [
+            (STREAM_POSITIONS, true, v.checked_mul(12)),
+            (STREAM_TRIANGLES, true, t.checked_mul(12)),
+            (STREAM_NORMALS, streams & HAS_NORMALS != 0, v.checked_mul(12)),
+            (STREAM_UVS, streams & HAS_UVS != 0, v.checked_mul(8)),
+        ] {
+            if present {
+                let end = at.checked_add(len.ok_or("capacity")?).ok_or("capacity")?;
+                geometry.append(stream, bytes.get(at..end).ok_or("invalid")?)?;
+                at = end;
+            }
+        }
+        if at != bytes.len() {
+            return Err("invalid");
+        }
+        geometry.asset = Some(hash);
         Ok(geometry)
     }
 
@@ -820,7 +956,10 @@ fn graph_bytes(nodes: &Nodes) -> Result<Vec<u8>, &'static str> {
     for (&id, node) in nodes {
         let (op_id, params) = match node {
             Node::Mesh(m) => (ATRIUM_CORE_MESH, fresco_protocol::encode(m.as_ref())),
-            Node::Geometry(g) => (GEOMETRY, fresco_protocol::encode(&g.declared)),
+            Node::Geometry(g) => match g.asset {
+                Some(hash) => (GEOMETRY_ASSET, fresco_protocol::encode(&GeometryAssetParams { hash })),
+                None => (GEOMETRY, fresco_protocol::encode(&g.declared)),
+            },
             Node::Colour(c) => (COLOUR, fresco_protocol::encode(c)),
             Node::Instance(i) => (INSTANCE, fresco_protocol::encode(i)),
             Node::Surface(s) => (SURFACE, fresco_protocol::encode(s)),
@@ -840,7 +979,11 @@ fn graph_bytes(nodes: &Nodes) -> Result<Vec<u8>, &'static str> {
             u32::try_from(payload.len()).map_err(|_| "output")?,
         );
         aqueduct::envelope::write_message(&mut raw, header, &payload).map_err(|_| "output")?;
-        if let Node::Geometry(g) = node {
+        if let Some(g) = match node {
+            // A geometry from the store is recorded by its name alone.
+            Node::Geometry(g) if g.asset.is_none() => Some(g),
+            _ => None,
+        } {
             let streams: [(u8, Vec<u8>); 4] = [
                 (STREAM_POSITIONS, g.positions.iter().flatten().flat_map(|v| v.to_le_bytes()).collect()),
                 (STREAM_TRIANGLES, g.triangles.iter().flatten().flat_map(|v| v.to_le_bytes()).collect()),
@@ -879,6 +1022,7 @@ pub struct Session {
     /// The newest version whose frame was published or given up on. It is
     /// behind `version` only between an accept and its presentation.
     presented: u64,
+    assets: Option<Assets>,
     identity: Option<([u8; 16], u64)>,
     binding: Option<[u8; 32]>,
     bound_colour: Option<NegotiatedBinding>,
@@ -896,6 +1040,7 @@ impl Session {
             failed: None,
             version: 0,
             presented: 0,
+            assets: None,
             identity: None,
             binding: None,
             bound_colour: None,
@@ -952,7 +1097,11 @@ impl Session {
 
     pub fn set(&mut self, p: &SceneNodeSetPayload) -> Result<(), &'static str> {
         let result = (|| {
-            let new = Node::parse(p, self.binding.as_ref())?;
+            let new = if p.op_id == GEOMETRY_ASSET {
+                Node::Geometry(self.asset(&p.params)?)
+            } else {
+                Node::parse(p, self.binding.as_ref())?
+            };
             let old = match self.edits.get(&p.node_id) {
                 Some(value) => value.as_ref(),
                 None => self.active.get(&p.node_id),
@@ -967,6 +1116,34 @@ impl Session {
         }
         result
     }
+    /// Give this connection its title's asset store.
+    pub fn set_assets(&mut self, assets: Assets) {
+        self.assets = Some(assets);
+    }
+
+    /// The geometry named by a [`GEOMETRY_ASSET`] record. One already held
+    /// under that hash is shared; otherwise it is read, checked against the
+    /// hash and validated like any geometry. It is charged like one too.
+    fn asset(&self, params: &[u8]) -> Result<Arc<Geometry>, &'static str> {
+        let GeometryAssetParams { hash } = decode_exact(params)?;
+        let held = self
+            .edits
+            .values()
+            .filter_map(Option::as_ref)
+            .chain(self.active.values())
+            .find_map(|node| match node {
+                Node::Geometry(g) if g.asset == Some(hash) => Some(g.clone()),
+                _ => None,
+            });
+        if let Some(geometry) = held {
+            return Ok(geometry);
+        }
+        let assets = self.assets.as_ref().ok_or("unavailable")?;
+        let limit = u64::try_from(self.grant.saturating_add(COOKED_GEOMETRY_HEADER))
+            .map_err(|_| "capacity")?;
+        Ok(Arc::new(Geometry::from_cooked(&assets.load(&hash, limit)?, hash)?))
+    }
+
     /// One [`DATA`] record: append to a geometry declared earlier in this
     /// transaction. A committed geometry is immutable; replace it by
     /// declaring it again.
@@ -1963,6 +2140,160 @@ mod geometry_tests {
         view(&mut s);
         assert_eq!(s.commit(3, |_, _, _, _| Ok(())), Ok(4));
         assert!(!s.frame_due());
+    }
+
+    struct Store(std::path::PathBuf);
+    impl Store {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir()
+                .join(format!("fresco-3d-assets-{}-{tag}", std::process::id()));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+        fn name(hash: &[u8; 32]) -> String {
+            hash.iter().map(|b| format!("{b:02x}")).collect()
+        }
+        /// Store `bytes` under their own hash and return it.
+        fn put(&self, bytes: &[u8]) -> [u8; 32] {
+            let hash = aqueduct::cas::hash(bytes);
+            std::fs::write(self.0.join(Self::name(&hash)), bytes).unwrap();
+            hash
+        }
+        fn open(&self) -> Assets {
+            Assets::new(std::fs::File::open(&self.0).unwrap().into())
+        }
+    }
+    impl Drop for Store {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+    fn quad_positions() -> Vec<[f32; 3]> {
+        QUAD.chunks(3).map(|c| [c[0], c[1], c[2]]).collect()
+    }
+
+    #[test]
+    fn a_geometry_named_by_hash_draws_like_the_same_mesh_sent_in_records() {
+        let store = Store::new("draw");
+        let normals = [[0., 0., 1.]; 4];
+        let cooked =
+            cook_geometry(&quad_positions(), &[[0, 1, 2], [0, 2, 3]], Some(&normals), None).unwrap();
+        let hash = store.put(&cooked);
+        let surface = PhysicalSurfaceParams { mesh: 1, reflectance: [0.4, 0.5, 0.6] };
+
+        let mut sent = Session::new(4096).unwrap();
+        let declared = GeometryParams { vertices: 4, triangles: 2, streams: HAS_NORMALS };
+        set(&mut sent, 1, GEOMETRY, declared).unwrap();
+        data(&mut sent, 1, STREAM_POSITIONS, &le(&QUAD)).unwrap();
+        data(&mut sent, 1, STREAM_TRIANGLES, &indices(&[0, 1, 2, 0, 2, 3])).unwrap();
+        data(&mut sent, 1, STREAM_NORMALS, &le(&[0., 0., 1.].repeat(4))).unwrap();
+        set(&mut sent, 2, SURFACE, surface.clone()).unwrap();
+        view(&mut sent);
+        let expected = commit_pixels(&mut sent, 0).unwrap();
+
+        let mut s = Session::new(4096).unwrap();
+        s.set_assets(store.open());
+        set(&mut s, 1, GEOMETRY_ASSET, GeometryAssetParams { hash }).unwrap();
+        // A second node naming the same bytes holds the same copy.
+        set(&mut s, 5, GEOMETRY_ASSET, GeometryAssetParams { hash }).unwrap();
+        set(&mut s, 2, SURFACE, surface).unwrap();
+        view(&mut s);
+        let mut graph_len = 0;
+        s.commit(0, |_, snapshot, graph, pixels| {
+            assert_eq!(pixels, expected.as_slice());
+            assert_eq!(snapshot.geometry[0].geometry.asset, Some(hash));
+            graph_len = graph.len();
+            Ok(())
+        })
+        .unwrap();
+        // The capture names the asset; it does not carry its bytes again.
+        assert!(graph_len < 400, "{graph_len}");
+        let held: Vec<_> = s
+            .active
+            .values()
+            .filter_map(|n| match n {
+                Node::Geometry(g) => Some(g.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(Arc::ptr_eq(&held[0], &held[1]));
+        // Data records cannot extend what the store supplied.
+        set(&mut s, 9, GEOMETRY_ASSET, GeometryAssetParams { hash }).unwrap();
+        assert_eq!(data(&mut s, 9, STREAM_POSITIONS, &le(&QUAD)), Err("invalid"));
+    }
+
+    #[test]
+    fn a_bad_missing_or_oversized_asset_is_refused_and_the_old_frame_stays() {
+        let store = Store::new("refuse");
+        let good = cook_geometry(&quad_positions(), &[[0, 1, 2], [0, 2, 3]], None, None).unwrap();
+        let good_hash = store.put(&good);
+
+        // Bytes that do not match the name they are stored under.
+        let lying = [0x5a; 32];
+        std::fs::write(store.0.join(Store::name(&lying)), &good).unwrap();
+        // A name that leads out of the store.
+        let linked = [0x6b; 32];
+        std::os::unix::fs::symlink(
+            store.0.join(Store::name(&good_hash)),
+            store.0.join(Store::name(&linked)),
+        )
+        .unwrap();
+        // Honest hashes over malformed content.
+        let mut short = good.clone();
+        short.pop();
+        let mut long = good.clone();
+        long.push(0);
+        let mut magic = good.clone();
+        magic[0] ^= 1;
+        let mut index = good.clone();
+        let at = COOKED_GEOMETRY_HEADER + 4 * 12;
+        index[at..at + 4].copy_from_slice(&4u32.to_le_bytes());
+        let mut streams = good.clone();
+        streams[20] = HAS_UVS; // declares UVs the file does not hold
+        let malformed: Vec<[u8; 32]> =
+            [&short, &long, &magic, &index, &streams, &good[..10].to_vec()].map(|b| store.put(b)).to_vec();
+        // 60,000 triangles need more than a 64 KiB grant.
+        let grid: Vec<[u32; 3]> = (0..60_000).map(|_| [0, 1, 2]).collect();
+        let big = store.put(&cook_geometry(&quad_positions(), &grid, None, None).unwrap());
+
+        let fresh = |with_store: bool| {
+            let mut s = Session::new(65_536).unwrap();
+            if with_store {
+                s.set_assets(store.open());
+            }
+            view(&mut s);
+            s.commit(0, |_, _, _, _| Ok(())).unwrap();
+            s
+        };
+        let refused = |mut s: Session, hash: [u8; 32], reason: &str| {
+            assert_eq!(set(&mut s, 1, GEOMETRY_ASSET, GeometryAssetParams { hash }), Err(reason));
+            set(&mut s, 2, SURFACE, PhysicalSurfaceParams { mesh: 1, reflectance: [0.5; 3] }).ok();
+            assert_eq!(s.commit(1, |_, _, _, _| panic!("refused asset drawn")), Err(reason));
+            assert_eq!(s.version, 1);
+            // The connection carries on with the scene it had.
+            view(&mut s);
+            assert_eq!(s.commit(1, |_, snapshot, _, _| {
+                assert!(snapshot.geometry.is_empty());
+                Ok(())
+            }), Ok(2));
+        };
+        refused(fresh(false), good_hash, "unavailable");
+        refused(fresh(true), [0x11; 32], "unavailable");
+        refused(fresh(true), linked, "unavailable");
+        refused(fresh(true), lying, "invalid");
+        for hash in malformed {
+            refused(fresh(true), hash, "invalid");
+        }
+        refused(fresh(true), big, "capacity");
+
+        // The positive control: the same store serves the good one.
+        let mut s = fresh(true);
+        set(&mut s, 1, GEOMETRY_ASSET, GeometryAssetParams { hash: good_hash }).unwrap();
+        set(&mut s, 2, SURFACE, PhysicalSurfaceParams { mesh: 1, reflectance: [0.5; 3] }).unwrap();
+        assert_eq!(s.commit(1, |_, snapshot, _, _| {
+            assert_eq!(snapshot.geometry.len(), 1);
+            Ok(())
+        }), Ok(2));
     }
 
     #[test]
