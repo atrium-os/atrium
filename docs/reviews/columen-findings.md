@@ -4020,6 +4020,31 @@ Review of 2de36fe (no High). Asked for and built:
     owed passed 42, 39 and 22 messages. Owed: the rate page
     (C-T-2), the lateness of C-T-6 measured, a timer where
     TSC-deadline is absent.
+    **Reviewed 2026-12-23 (of 2ae3dd4): nothing High; the storm
+    numbers settle C-H5-31 (what passes does not grow with the
+    storm).** **C-T-7 (Medium, open, before any native boot):**
+    AMD processors have long lacked TSC-deadline mode; KVM
+    emulates it, so the box's runs say nothing of the Zen 5
+    itself. The boot refuses a processor without it today
+    (`Feature::TscDeadline`), which is a refusal and no timer: the
+    one-shot timer of the local controller is needed before a
+    native boot, and the host's `/proc/cpuinfo` is to be read for
+    `tsc_deadline_timer` at the next run on the box. With it, the
+    fence a processor needs between the mode's write and the first
+    count (as Linux has it). **C-T-8 (Medium, open, a gate on
+    suspend):** the kernel keeps the highest count it was told, so
+    a counter that starts again at resume would stop the kernel's
+    time until it passes the old value; before any resume path
+    exists, the kernel's time is the counter plus an offset set at
+    resume (C-T-2's offset, for each core). Taken now: the two
+    timeouts that are no count are named in the ABI (`NO_WAIT`,
+    `FOREVER`) and the register's text says a register left as it
+    is waits until whatever is in it (Low). A timer that fires
+    with nothing due is covered (kernel test "fires early", the
+    walk's `expired_for_nothing`); the timer's and a device's
+    interrupt both in service where a core waits is answered in
+    the image's loop, timer first, and is checked by no test on
+    the host (owed: a boot test case).
   - **Budgets, a design note (mine, 2026-12-23; reviewed).** Kernel
     spec §8.2. The seam of two budgets back to back is taken for
     this version; a thread pays for its own calls and not for an

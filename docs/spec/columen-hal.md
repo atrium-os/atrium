@@ -4045,8 +4045,11 @@ layer gives it the time and one timer for each core.
 - **Not built:** the rate page (C-T-2): a program reads the counter's rate from the
   boot information's header and the counter itself with `RDTSC`. `Recv`/`Call`
   deadlines (no such traps yet). A timer for a processor without TSC-deadline
-  (owed on a real machine, §5d). Budgets (kernel spec §8.2): nothing takes the
-  core from a thread yet.
+  (owed on a real machine, §5d; review finding C-T-7: AMD processors are not known to
+  have the mode, KVM emulates it, so this is needed before any native boot, with the
+  fence between the mode's write and the first count). The kernel's time as counter
+  plus an offset set at resume (C-T-8: a gate on any suspend path). Budgets (kernel
+  spec §8.2): nothing takes the core from a thread yet.
 
 **Tests.** `hal`: `the_timer_is_set_to_a_deadline_at_its_vector_and_read_back`,
 `a_core_sets_its_own_timer_and_tells_another_to_set_its`. `kernel`: the end of

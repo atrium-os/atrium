@@ -1021,6 +1021,14 @@ pub mod test_image {
     pub const NO_SUCH_TRAP: u64 = 0x101;
 }
 
+/// The timeout that only asks: a trap that would block answers
+/// `NotReady` instead.
+pub const NO_WAIT: u64 = 0;
+
+/// The timeout that never comes: the trap blocks until what it waits
+/// for is there.
+pub const FOREVER: u64 = u64::MAX;
+
 /// Which register carries what on x86-64 (spec §5.2). The kernel is
 /// entered by `SYSCALL`, which overwrites two registers with the
 /// return address and the flags before the kernel sees anything: those
@@ -1078,7 +1086,12 @@ pub mod x86_64 {
     /// In: the second capability of the traps that take two (the
     /// endpoint of `ReplyRecv`, the Reply object of `Recv`).
     pub const SECOND: Register = Register::Rdx;
-    /// In: the timeout of a trap that blocks.
+    /// In: the timeout of a trap that blocks: the count of the
+    /// processor's time at which the wait ends with `TimedOut`
+    /// (kernel spec §8.1). [`crate::NO_WAIT`] only asks for what is
+    /// there, and [`crate::FOREVER`] is no deadline. A program that
+    /// leaves the register as it happens to be waits until whatever
+    /// count is in it.
     pub const TIMEOUT: Register = Register::R10;
     /// In and out: the message words carried in registers, in order.
     pub const WORDS: [Register; 6] = [
