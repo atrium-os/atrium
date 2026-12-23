@@ -1610,6 +1610,21 @@ impl Session {
         self.version.saturating_sub(self.presented)
     }
 
+    /// For a worker with its own renderer: the newest accepted version and
+    /// its resolved scene if no frame has been made for it, and `None`
+    /// otherwise. The version counts as presented from this call on, whether
+    /// or not the caller manages to draw it.
+    pub fn take_frame_due(&mut self) -> Result<Option<(u64, Snapshot)>, &'static str> {
+        if !self.frame_due() {
+            return Ok(None);
+        }
+        self.presented = self.version;
+        if effect_gain(&self.active, &Snapshot::resolve(&self.active)?)?.is_some() {
+            return Err("unsupported");
+        }
+        Ok(Some((self.version, Snapshot::resolve(&self.active)?)))
+    }
+
     /// Draw and publish the newest accepted version, skipping any accepted
     /// before it. A failure gives up on this version: the scene stays
     /// accepted and the last published frame stays on show.

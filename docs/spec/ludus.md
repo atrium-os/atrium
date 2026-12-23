@@ -469,7 +469,7 @@ long-lived one:
   verified bundle; only the host flag does.
 - Normals and UVs are carried and not yet shaded.
 
-### 9.2 As built: M1, so far
+### 9.2 As built: M1
 
 **Scene contract** (`fresco-3d`): a sun, node op 0x1010: a direction towards
 the light (any length from a thousandth to a thousand, held at length one)
@@ -529,10 +529,27 @@ bounced light. For one surface alone the path tracer and `shaded_at` agree.
   far away. A vertex is a position and a UV. A geometry or a texture is
   uploaded once and kept while the scene places it: a frame that only moves
   things uploads nothing.
-- **Checked by** `cd ludus-render && sh shaders/build.sh && cargo test
-  --release`, at 1280 by 720 on three scenes (a small mesh over a wall, one
+- **Long-lived worker** (`src/worker.rs`, binary `ludus-worker`): one
+  owner's private channel served for as long as the owner stays, with no
+  count of records or versions and no capture; the grant alone bounds what it
+  holds. It speaks the M0 records. Both forms of commit are accepted at once
+  and never wait for pixels (the older one keeps its 16-byte reply); frames
+  follow as frame events, the newest accepted version only, at most one
+  version behind an owner that keeps sending. Op 8 reports frames presented,
+  the last version shown and bytes sent to the device. An owner that stalls
+  mid-record, or does not read, for ten seconds loses the connection; an idle
+  one costs nothing. On a host the channel is the binary's standard input and
+  `--dump-last` writes the final frame. Its protocol loop repeats the
+  diagnostic worker's; that one goes when the guest gates move over (M3).
+- **Checked by** `sh scripts/ludus-m1-check.sh` (9 checks; needs a Vulkan
+  adapter and glslang on the host), at 1280 by 720 on three scenes (a small mesh over a wall, one
   sphere placed five times, 131,072 triangles), each with and without a sun,
   and on a textured wall and floor seen at a slant with a shadow across them.
+  The worker is driven for 300 frames of twenty moving textured models:
+  6,006 records and 300 versions over one connection, 300 frames presented,
+  the geometry and texture sent to the device once, and the last frame
+  within the lighting tolerance of the reference. The script prints three
+  timed frames for each scene run with the adapter's name.
 
 **Published tolerances**, and what llvmpipe (a software adapter) showed on
 2026-12-23:
@@ -546,11 +563,14 @@ Both comparisons are shown to fail: a camera nudged by 0.02, a sun turned a
 few degrees, a sun left out, a tinted texture and a texture turned upside
 down are each caught. Unlit, untextured colour is bit-exact.
 
-Not yet: smaller texture levels, normals in the vertex format (so no smooth
-shading), the rest of the material model, bounced light or ambient occlusion (the path tracer has both, so
-the full reference is darker in corners than this renderer), more than one
-light, device-local buffers with patching, presentation to the compositor,
-and the worker using any of it. Shaders are GLSL built by `shaders/build.sh`
+**M1 gate passed 2026-12-23** on a Linux x86_64 build host with llvmpipe, a
+software adapter; it has not run on a hardware GPU. What M1 does not have,
+for the milestones after it: smaller texture levels, normals in the vertex
+format (so no smooth shading), the rest of the material model, bounced light
+or ambient occlusion (the path tracer has both, so the full reference is
+darker in corners than this renderer), more than one light, device-local
+buffers with patching, presentation to the compositor (frames are read back),
+the asset descriptor from the broker, and jails. Shaders are GLSL built by `shaders/build.sh`
 (glslang); the `.spv` files are build outputs. No number from llvmpipe is a
 product number.
 

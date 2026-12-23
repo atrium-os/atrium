@@ -1,0 +1,74 @@
+#!/bin/sh
+# Ludus M1 gate (docs/spec/ludus.md §9): the real-time renderer and the
+# long-lived worker on a development host, against the reference renderer.
+# Needs a Vulkan adapter (a software one will do) and glslang; GLSLANG names
+# the compiler. Timings it prints are from this host's adapter and are not
+# product numbers.
+#
+#   sh scripts/ludus-m1-check.sh
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+. "$root/scripts/lib/gate.sh"
+gate_begin ludus-m1 9
+log=$(mktemp "${TMPDIR:-/tmp}/ludus-m1.XXXXXX")
+trap 'rm -f "$log"' EXIT
+
+sh "$root/ludus-render/shaders/build.sh" || gate_abort "shaders did not compile (is glslang installed?)"
+ok "shaders compiled"
+
+(cd "$root/fresco-3d" && cargo test --locked --release 2>&1) >"$log" || {
+    grep -E 'FAILED|panicked|^error' "$log" | head -20
+    gate_abort "fresco-3d tests failed"
+}
+# One thread: the tests share the adapter, and the timings are per frame.
+(cd "$root/ludus-render" && cargo test --locked --release -- --nocapture --test-threads=1 2>&1) >>"$log" || {
+    grep -E 'FAILED|panicked|^error' "$log" | head -20
+    gate_abort "ludus-render tests failed"
+}
+ok "scene contract and renderer tests pass"
+
+# A test that was filtered out, renamed or never reached is a failure here:
+# each gate item names the tests that must have printed "ok". With
+# --nocapture a test's own lines sit between its name and its "ok".
+ran() {
+    want=0
+    got=0
+    for name in $2; do
+        want=$((want + 1))
+        if awk -v name="$name" '
+            index($0, "test " name " ...") || index($0, "::" name " ...") { open = 1 }
+            open && /(^| )ok$/ { found = 1; exit }
+            open && /(^| )FAILED$/ { exit }
+            END { exit !found }' "$log"; then
+            got=$((got + 1))
+        fi
+    done
+    check "$1" "$want" "$got"
+}
+ran "the scene contract takes a sun, textures, materials and models" "
+    a_scene_takes_one_valid_sun_and_holds_its_direction_at_length_one
+    the_sun_lights_by_the_cosine_and_a_blocker_casts_an_exact_shadow
+    a_texture_samples_by_the_published_rule
+    a_model_draws_its_material_and_its_texture_by_hash"
+ran "visibility agrees with the reference on every fixture scene" "
+    every_fixture_scene_sees_what_the_reference_sees
+    the_comparison_fails_when_the_camera_is_nudged"
+ran "sunlight, shadows and textures agree with the reference within tolerance" "
+    sunlit_scenes_match_the_reference_lighting_and_its_shadows
+    textured_surfaces_match_the_reference_in_light_and_shadow"
+ran "what the scene holds reaches the device once" "
+    held_geometry_is_not_sent_again_when_only_placements_change"
+ran "an unsupported feature is refused by name" "
+    a_device_without_a_needed_feature_is_refused_by_that_features_name"
+ran "the long-lived worker carries a game loop over one connection" "
+    three_hundred_frames_of_moving_models_over_one_connection
+    the_worker_binary_serves_its_standard_input_and_dumps_its_last_frame"
+
+# Three timed frames for each of the seven scene runs, and the adapter they
+# came from: a timing without its adapter means nothing.
+adapter=$(sed -n 's/.*adapter: //p' "$log" | head -1)
+timed=$(grep -c 'frame ms [0-9.]* [0-9.]* [0-9.]* ' "$log" || true)
+check "three timed frames for each of seven scene runs" 7 "$timed"
+printf '  adapter: %s\n' "${adapter:-unknown}"
+grep -o '^.*frame ms [0-9.]* [0-9.]* [0-9.]*' "$log" | sed 's/^test [a-z_]* \.\.\. //; s/^/  /'
+gate_end
