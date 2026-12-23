@@ -193,7 +193,10 @@ mod desktop {
                             let n = s.writable() as usize;
                             s.write(&forum_shelf::chime::samples(s.rate, 0, n));
                             match c.start(&s) {
-                                Ok(()) => playing = Some((token, c, s, n as u64)),
+                                Ok(()) => {
+                                    eprintln!("forum-shelf: alarm {token} sounding at {} Hz", s.rate);
+                                    playing = Some((token, c, s, n as u64));
+                                }
                                 Err(e) => {
                                     eprintln!("forum-shelf: alarm sound: {e}");
                                     failed = Some((token, Instant::now()));

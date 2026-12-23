@@ -234,7 +234,7 @@ pub struct Ctx<'a> {
 }
 
 /// Who answers cards on a connection.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Surface {
     /// Forum's shelf: every card, with labels; each answer needs a press.
     Shelf,
@@ -258,7 +258,7 @@ pub fn serve(conn: Connection, uid: u32, ctx: &Ctx) -> io::Result<()> {
     } else if (ctx.lock_surface)(uid) {
         serve_shelf(conn, uid, Surface::Lock, ctx)
     } else {
-        serve_poster(conn, (ctx.poster)(uid), ctx.desk, ctx.on_seat, ctx.now)
+        serve_poster(conn, uid, (ctx.poster)(uid), ctx.desk, ctx.on_seat, ctx.now)
     }
 }
 
@@ -292,6 +292,7 @@ fn serve_shelf(mut conn: Connection, uid: u32, surface: Surface, ctx: &Ctx) -> i
                 } else {
                     status::NOT_YOURS
                 };
+                eprintln!("praecod: alarm {} {} from {surface:?} uid {uid}: status {st}", a.token, if a.snooze { "snooze" } else { "stop" });
                 reply(&mut conn, m.op, st, a.token)?;
             }
             op::ALARM_UNHEARD if surface == Surface::Shelf => {
@@ -300,9 +301,11 @@ fn serve_shelf(mut conn: Connection, uid: u32, surface: Surface, ctx: &Ctx) -> i
                     continue;
                 };
                 let st = if ctx.desk.unheard(t) { status::OK } else { status::NOT_YOURS };
+                eprintln!("praecod: alarm {t} unheard on the shelf: status {st}");
                 reply(&mut conn, m.op, st, t)?;
             }
             op::ALARM_LISTEN => {
+                eprintln!("praecod: {surface:?} uid {uid} listens for alarm cards");
                 reply(&mut conn, m.op, status::OK, 0)?;
                 // The seat's state isn't a card change: look again each
                 // second (only a changed view is sent).
@@ -333,7 +336,7 @@ fn serve_shelf(mut conn: Connection, uid: u32, surface: Surface, ctx: &Ctx) -> i
 /// Serve one connection on the alarm socket. `poster` names the peer
 /// from the launch registry (never from what it sends); `seat` says
 /// whether that owner is on the active seat now.
-fn serve_poster(mut conn: Connection, poster: Option<Poster>, desk: &Desk, seat: &dyn Fn(&str) -> bool, now: &dyn Fn() -> u64) -> io::Result<()> {
+fn serve_poster(mut conn: Connection, uid: u32, poster: Option<Poster>, desk: &Desk, seat: &dyn Fn(&str) -> bool, now: &dyn Fn() -> u64) -> io::Result<()> {
     let mut first = true;
     loop {
         let m = conn.recv_message()?;
@@ -353,28 +356,35 @@ fn serve_poster(mut conn: Connection, poster: Option<Poster>, desk: &Desk, seat:
             reply(&mut conn, m.op, status::MALFORMED, 0)?;
             continue;
         };
+        // Every answer is logged: a refused alarm is one a person won't hear.
         let Some(p) = poster.as_ref() else {
+            eprintln!("praecod: alarm from uid {uid} refused: not an app that holds `alarms` for an installed manifest");
             reply(&mut conn, m.op, status::NOT_AN_APP, 0)?;
             continue;
         };
         if !seat(&p.owner) {
+            eprintln!("praecod: alarm from {} refused: {} is not on the seat", p.app, p.owner);
             reply(&mut conn, m.op, status::NOT_ALLOWED, 0)?;
             continue;
         }
         let (token, rx) = match desk.post(p, &post, now()) {
             Ok(x) => x,
-            Err(Refused::TooOften | Refused::Full) => {
+            Err(e @ (Refused::TooOften | Refused::Full)) => {
+                eprintln!("praecod: alarm from {} refused: {e:?}", p.app);
                 reply(&mut conn, m.op, status::RATE_LIMITED, 0)?;
                 continue;
             }
-            Err(_) => {
+            Err(e) => {
+                eprintln!("praecod: alarm from {} refused: {e:?}", p.app);
                 reply(&mut conn, m.op, status::NOT_ALLOWED, 0)?;
                 continue;
             }
         };
+        eprintln!("praecod: alarm {token} from {} for {} taken", p.app, p.owner);
         reply(&mut conn, m.op, status::OK, token)?;
         // From here this connection carries this alarm's answers only.
         for a in rx {
+            eprintln!("praecod: alarm {token}: {:?}", a.answer);
             let b = postcard::to_stdvec(&a).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
             conn.send_message(proto::CLASS, op::ALARM_ANSWER, flag::ASYNC_EVENT, &b)?;
             if terminal(&a.answer) {
