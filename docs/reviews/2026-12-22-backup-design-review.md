@@ -1120,3 +1120,38 @@ recipes to it, so the install side costs almost nothing.
 - `SO_RCVBUF` is best effort, with the result ignored: fine. Log the
   value actually granted once (`getsockopt`), so a capped
   `kern.ipc.maxsockbuf` is visible.
+
+## Restore into a folder Files made: 74779e32a, plus horreumd's log 5263a2bc3 — 2026-12-23
+
+**BR-H1 (High, so the fix doesn't work): step 5 still refuses Files' folder.**
+`tessera_bk_restore_begin` now accepts the folder, but `tessera_bk_restore_run`
+checks it again under the vnode lock and the flush gate (~40036):
+`cur.uid != pol.uid` → EPERM "changed since step 1". `pol.uid` is still
+`root.uid`, and `cur.uid` is Files' uid, so every restore Files starts now passes
+begin and fails at step 5 with the same EPERM. Put the predicate in one function,
+`restore_target_ok(&cur, &root)`, and call it at both places, so that the
+re-check also covers gid and mode. Run5 would catch this. Add a positive
+control to the check: a folder Files made gets "restored N items", and one
+outside the group stays refused.
+
+On the questions asked:
+1. **Is a group-writable folder in the owner's group sound?** Yes, with the
+   re-check fixed. Only horreumd can open `/dev/tessera_backup`, horreumd takes
+   Restore only from Files, and the person confirms it on the sheet. The kernel
+   adds that the folder is in the person's own domain and key group and that
+   its group is not wheel. The restore also gives the folder the version root's
+   owner (step 5 keeps only mode, btime and gen from `cur`), so in effect the
+   kernel already chowns it to the person, and horreumd needs no separate chown.
+   Say that in backup.md so nobody adds one.
+2. **What else is reachable?** Another member of `files-<person>` can't call
+   BK_RESTORE. Between begin and step 5 it can add an entry to the group-writable
+   folder, which gives ENOTEMPTY, or rename the folder, which the domain re-check
+   catches. Both only deny the restore, and Files can just make a new folder.
+   Nothing else is reachable.
+3. **Is an empty target enforced?** Yes. Step 5 calls `tessera_fs_dir_empty`
+   under the vnode lock, before the gate, and refuses with ENOTEMPTY. Have
+   `restore_words` word ENOTEMPTY too ("the folder isn't empty any more"), since
+   it is now the race a group member can cause.
+
+5263a2bc3's request log uses only horreumd's own words and the peer's uid, and
+it skips the Status and List polls, so it raises nothing.
