@@ -862,9 +862,26 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         }
         // A deadline is a waiting thread's, for as long as it waits
         // (kernel spec §8.1); only `Wait` takes one so far.
-        if o.until.is_some()
-            && !(is_thread && matches!(o.wait, Some(crate::wait::Wait::Notified { .. })))
-        {
+        // And the count at which a SchedContext that is out of time
+        // has its budget again is one's whose budget is used up
+        // before its period ended (kernel spec §8.2).
+        let waits = is_thread && matches!(o.wait, Some(crate::wait::Wait::Notified { .. }));
+        let out = is_sched && o.budget && o.slice.is_some() && o.left == 0;
+        if o.until.is_some() && !waits && !out {
+            return bad;
+        }
+        if is_sched {
+            let whole = o.slice.is_none_or(|(budget, period)| {
+                budget <= period && o.left <= budget && o.budget == (budget != 0)
+            });
+            let filled = o.until.map(|(until, _)| until);
+            if !whole || (out && (filled.is_none() || filled != o.period)) {
+                return bad;
+            }
+            if o.slice.is_none() && (o.left != 0 || o.period.is_some()) {
+                return bad;
+            }
+        } else if o.slice.is_some() || o.left != 0 || o.period.is_some() {
             return bad;
         }
         // A thread being destroyed is one no longer: all that is left of

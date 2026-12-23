@@ -290,7 +290,13 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if let (false, Some((t, _))) = (time, bound) {
             self.give_up(t)?;
         }
-        self.obj_mut(scap.obj)?.budget = time;
+        let s = self.obj_mut(scap.obj)?;
+        s.budget = time;
+        // Time without an end: nothing is counted or filled again.
+        s.slice = None;
+        s.left = 0;
+        s.period = None;
+        s.until = None;
         if let (true, Some((t, _))) = (time, bound) {
             self.woke(t)?;
         }
@@ -332,7 +338,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let time = t
             .sched
             .and_then(|(s, _)| self.objs.get(usize::from(s.0)))
-            .is_some_and(|s| s.budget);
+            .is_some_and(|s| s.budget && (s.slice.is_none() || s.left != 0));
         t.kind == Some(Kind::Thread)
             && t.caps != 0
             && !t.dying

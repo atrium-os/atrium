@@ -576,6 +576,18 @@ pub(crate) struct Obj {
     /// Thread: the core whose timer its deadline is on when it is
     /// bound to no SchedContext: the core of the last one it had.
     pub(crate) timed: u8,
+    /// Of a SchedContext with time: its budget and its period, in
+    /// counts (kernel spec §8.2). `None` for time without an end,
+    /// which is never counted.
+    pub(crate) slice: Option<(u64, u64)>,
+    /// Of a SchedContext with a budget: how much of it is left. At
+    /// nought the context is out of time, and `until` says when it
+    /// is filled again.
+    pub(crate) left: u64,
+    /// Of a SchedContext with a budget: the count at which the
+    /// period ends that its thread is running in or last ran in.
+    /// `None` when the next period starts as the thread next runs.
+    pub(crate) period: Option<u64>,
     /// Reply: the thread it holds and when that was made: a receiver
     /// waiting with it, or a caller to be answered. Notification: the
     /// one thread waiting there.
@@ -647,6 +659,9 @@ impl Obj {
         answer: None,
         until: None,
         timed: 0,
+        slice: None,
+        left: 0,
+        period: None,
         holds: None,
         signalled: 0,
         attached: None,

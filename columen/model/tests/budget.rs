@@ -1,0 +1,274 @@
+//! Budgets: what is left of a SchedContext's time, and when it has
+//! it again (kernel spec §8.2). Who runs and since when is the
+//! cores' to say; here they say it by `begins` and `charge`.
+#![allow(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::panic
+)]
+
+use columen_model::{
+    Error, Kind, ObjId, Rights, SlotAddr, SlotRef, State, Wait, Waited, FOREVER, MOST_EXPIRED,
+};
+
+const CN: usize = 16;
+type S = State<32, CN>;
+
+fn root(index: u16) -> SlotRef {
+    SlotRef {
+        cnode: S::ROOT_CNODE,
+        index,
+    }
+}
+const U: SlotRef = S::BOOT_UNTYPED_SLOT;
+// Three threads, their address space, a CNode that is their root, and
+// in it: three SchedContexts, three notifications, and a capability
+// to signal each.
+const THREADS: [u16; 3] = [2, 3, 4];
+const SPACE: u16 = 5;
+const BOX: u16 = 6;
+const TIMES: [u16; 3] = [1, 2, 3];
+const BELLS: [u16; 3] = [4, 5, 6];
+const RINGS: [u16; 3] = [7, 8, 9];
+
+struct W {
+    s: S,
+    bx: ObjId,
+    t: [ObjId; 3],
+    n: [ObjId; 3],
+}
+
+impl W {
+    fn at(&self, index: u16) -> SlotRef {
+        SlotRef {
+            cnode: self.bx,
+            index,
+        }
+    }
+    /// Thread `who` waits on its own notification until `deadline`.
+    fn waits(&mut self, who: usize, deadline: u64) -> Result<Waited, Error> {
+        let named = SlotAddr {
+            via: None,
+            index: BELLS[who],
+        };
+        self.s.wait_until(self.t[who], named, deadline)
+    }
+    fn waiting(&self, who: usize) -> bool {
+        matches!(self.s.wait_of(self.t[who]), Some(Wait::Notified { .. }))
+    }
+}
+
+fn world() -> W {
+    let mut s = S::boot_with_sched(24).unwrap();
+    let obj = |s: &S, r: SlotRef| s.cap(r).unwrap().unwrap().obj;
+    s.retype(U, Kind::Thread, 0, &THREADS.map(root)).unwrap();
+    s.retype(U, Kind::AddressSpace, 0, &[root(SPACE)]).unwrap();
+    s.retype(U, Kind::CNode, 0, &[root(BOX)]).unwrap();
+    let bx = obj(&s, root(BOX));
+    let at = |index: u16| SlotRef { cnode: bx, index };
+    s.retype(U, Kind::SchedContext, 0, &TIMES.map(at)).unwrap();
+    s.retype(U, Kind::Notification, 0, &BELLS.map(at)).unwrap();
+    for i in 0..3 {
+        s.set_space(root(THREADS[i]), root(SPACE)).unwrap();
+        s.set_root(root(THREADS[i]), root(BOX), 64).unwrap();
+        s.bind_sched(root(THREADS[i]), at(TIMES[i])).unwrap();
+        s.configure_sched(S::sched_control_slot(), at(TIMES[i]), true)
+            .unwrap();
+        s.resume(root(THREADS[i])).unwrap();
+        s.copy(at(BELLS[i]), at(RINGS[i]), Rights::WRITE).unwrap();
+    }
+    s.check().unwrap();
+    W {
+        t: THREADS.map(|i| obj(&s, root(i))),
+        n: BELLS.map(|i| obj(&s, at(i))),
+        bx,
+        s,
+    }
+}
+
+impl W {
+    fn time(&self, who: usize) -> ObjId {
+        self.s.cap(self.at(TIMES[who])).unwrap().unwrap().obj
+    }
+    fn configure(&mut self, who: usize, budget: u64, period: u64, core: u8) -> Result<(), Error> {
+        let control = S::sched_control_slot();
+        let sched = self.at(TIMES[who]);
+        self.s
+            .configure_budget(control, sched, budget, period, core)
+    }
+}
+
+/// A budget above its period is refused, nought is a context with no
+/// time, and the same words again change nothing: what is left is
+/// not made whole by saying them twice.
+#[test]
+fn a_budget_is_set_whole_and_the_same_words_again_change_nothing() {
+    let mut w = world();
+    assert_eq!(w.configure(0, 11, 10, 0), Err(Error::BadArgument));
+    assert_eq!(w.configure(0, 10, FOREVER, 0), Err(Error::BadArgument));
+    assert_eq!(w.s.slice_of(w.time(0)), None);
+    w.configure(0, 10, 40, 0).unwrap();
+    assert_eq!(w.s.slice_of(w.time(0)), Some((10, 40)));
+    assert_eq!(w.s.left_of(w.time(0)), Some(10));
+    assert!(w.s.can_run(w.t[0]));
+    w.s.begins(w.t[0]).unwrap();
+    assert_eq!(w.s.charge(w.t[0], 4), Ok(false));
+    assert_eq!(w.s.left_of(w.time(0)), Some(6));
+    let before = w.s.clone();
+    w.configure(0, 10, 40, 0).unwrap();
+    assert!(w.s == before);
+    // Other words: whole again, and no period runs.
+    w.configure(0, 9, 40, 0).unwrap();
+    assert_eq!(w.s.left_of(w.time(0)), Some(9));
+    w.configure(0, 0, 40, 0).unwrap();
+    assert!(!w.s.can_run(w.t[0]));
+    assert_eq!(w.s.timer_of(0), None);
+    // Time without an end again, as before budgets.
+    let sched = w.at(TIMES[0]);
+    w.s.configure_sched(S::sched_control_slot(), sched, true)
+        .unwrap();
+    assert_eq!(w.s.slice_of(w.time(0)), None);
+    assert!(w.s.can_run(w.t[0]));
+    assert_eq!(w.s.charge(w.t[0], 1_000_000), Ok(false));
+    w.s.check().unwrap();
+}
+
+/// A budget that ends before its period: the thread cannot run, the
+/// count at which the period ends is on the core's timer, and the
+/// look at that count fills the budget. The next period starts when
+/// the thread next runs, not where the last one ended.
+#[test]
+fn a_context_out_of_time_has_its_budget_again_when_its_period_ends() {
+    let mut w = world();
+    w.configure(0, 10, 40, 1).unwrap();
+    w.s.advance(100).unwrap();
+    w.s.begins(w.t[0]).unwrap();
+    w.s.advance(107).unwrap();
+    assert_eq!(w.s.charge(w.t[0], 7), Ok(false));
+    assert_eq!(w.s.timer_of(1), None);
+    w.s.advance(110).unwrap();
+    assert_eq!(w.s.charge(w.t[0], 3), Ok(true));
+    assert!(!w.s.can_run(w.t[0]));
+    assert_eq!(w.s.filled_at(w.time(0)), Some(140));
+    assert_eq!((w.s.timer_of(1), w.s.timer_of(0)), (Some(140), None));
+    w.s.check().unwrap();
+    // Before the count a look fills nothing.
+    w.s.advance(139).unwrap();
+    assert_eq!(w.s.expire(1), Ok(0));
+    assert!(!w.s.can_run(w.t[0]));
+    w.s.advance(150).unwrap();
+    assert_eq!(w.s.expire(1), Ok(1));
+    assert!(w.s.can_run(w.t[0]));
+    assert_eq!(w.s.left_of(w.time(0)), Some(10));
+    assert_eq!(w.s.timer_of(1), None);
+    // It runs again at 190: that period ends at 230.
+    w.s.advance(190).unwrap();
+    w.s.begins(w.t[0]).unwrap();
+    assert_eq!(w.s.charge(w.t[0], 10), Ok(true));
+    assert_eq!(w.s.filled_at(w.time(0)), Some(230));
+    w.s.check().unwrap();
+}
+
+/// A budget that is its period, or one that ends when its period has
+/// ended too, is whole again at once: the thread leaves the core and
+/// can run, which is round robin among threads alike.
+#[test]
+fn a_budget_that_ends_with_its_period_is_whole_again_at_once() {
+    let mut w = world();
+    w.configure(0, 10, 10, 0).unwrap();
+    w.s.begins(w.t[0]).unwrap();
+    w.s.advance(10).unwrap();
+    assert_eq!(w.s.charge(w.t[0], 10), Ok(true));
+    assert!(w.s.can_run(w.t[0]));
+    assert_eq!(w.s.left_of(w.time(0)), Some(10));
+    assert_eq!(w.s.timer_of(0), None);
+    // More than was left is no debt.
+    w.s.begins(w.t[0]).unwrap();
+    w.s.advance(100).unwrap();
+    assert_eq!(w.s.charge(w.t[0], 90), Ok(true));
+    assert_eq!(w.s.left_of(w.time(0)), Some(10));
+    w.s.check().unwrap();
+}
+
+/// A thread that did not run through several periods has one budget
+/// when it runs again, not theirs summed; and one that comes back
+/// within its period has what it left.
+#[test]
+fn a_thread_that_did_not_run_has_one_budget_and_no_more() {
+    let mut w = world();
+    w.configure(0, 10, 40, 0).unwrap();
+    w.s.begins(w.t[0]).unwrap();
+    assert_eq!(w.s.charge(w.t[0], 4), Ok(false));
+    // Back within the period: 6 left, the period still ends at 40.
+    w.s.advance(20).unwrap();
+    w.s.begins(w.t[0]).unwrap();
+    assert_eq!(w.s.left_of(w.time(0)), Some(6));
+    assert_eq!(w.s.charge(w.t[0], 6), Ok(true));
+    assert_eq!(w.s.filled_at(w.time(0)), Some(40));
+    w.s.advance(400).unwrap();
+    assert_eq!(w.s.expire(0), Ok(1));
+    w.s.begins(w.t[0]).unwrap();
+    assert_eq!(w.s.left_of(w.time(0)), Some(10));
+    // And one that left something and stayed away past the period.
+    assert_eq!(w.s.charge(w.t[0], 9), Ok(false));
+    w.s.advance(1000).unwrap();
+    w.s.begins(w.t[0]).unwrap();
+    assert_eq!(w.s.left_of(w.time(0)), Some(10));
+    w.s.check().unwrap();
+}
+
+/// One look fills budgets and ends waits together, the earliest
+/// first and a bounded number: a context out of time is on the timer
+/// like a wait.
+#[test]
+fn a_look_fills_budgets_and_ends_waits_in_one_order_and_bound() {
+    assert_eq!(MOST_EXPIRED, 2);
+    let mut w = world();
+    for who in [0, 1] {
+        w.configure(who, 5, 30 + 10 * who as u64, 0).unwrap();
+        w.s.begins(w.t[who]).unwrap();
+        assert_eq!(w.s.charge(w.t[who], 5), Ok(true));
+    }
+    let named = SlotAddr {
+        via: None,
+        index: BELLS[2],
+    };
+    assert_eq!(w.s.wait_until(w.t[2], named, 35), Ok(Waited::Waits));
+    assert_eq!(w.s.timer_of(0), Some(30));
+    w.s.advance(50).unwrap();
+    assert_eq!(w.s.expire(0), Ok(2));
+    assert!(w.s.can_run(w.t[0]));
+    assert!(!matches!(w.s.wait_of(w.t[2]), Some(Wait::Notified { .. })));
+    assert!(!w.s.can_run(w.t[1]));
+    assert_eq!(w.s.timer_of(0), Some(40));
+    assert_eq!(w.s.expire(0), Ok(1));
+    assert!(w.s.can_run(w.t[1]));
+    w.s.check().unwrap();
+}
+
+/// A context out of time that is unbound, bound to another thread or
+/// deleted: it stays out of time until its period ends, whoever has
+/// it, and a deleted one leaves nothing on the timer.
+#[test]
+fn being_out_of_time_is_the_contexts_whoever_is_bound_to_it() {
+    let mut w = world();
+    w.configure(0, 5, 30, 0).unwrap();
+    w.s.begins(w.t[0]).unwrap();
+    assert_eq!(w.s.charge(w.t[0], 5), Ok(true));
+    let (first, second) = (w.at(TIMES[0]), w.at(TIMES[1]));
+    w.s.unbind_sched(first).unwrap();
+    w.s.unbind_sched(second).unwrap();
+    w.s.bind_sched(root(THREADS[1]), first).unwrap();
+    assert!(!w.s.can_run(w.t[1]));
+    assert_eq!(w.s.timer_of(0), Some(30));
+    w.s.check().unwrap();
+    let mut gone = w.s.clone();
+    gone.delete(first, 64).unwrap();
+    assert_eq!(gone.timer_of(0), None);
+    gone.check().unwrap();
+    w.s.advance(30).unwrap();
+    assert_eq!(w.s.expire(0), Ok(1));
+    assert!(w.s.can_run(w.t[1]));
+    w.s.check().unwrap();
+}

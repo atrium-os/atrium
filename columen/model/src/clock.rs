@@ -23,10 +23,18 @@
 //!   with the bits, deadline passed or not.
 //!
 //! Only `Wait` takes a deadline here; `Recv` and `Call` are to take
-//! one the same way. The end of a running thread's budget, the other
-//! thing a core's timer is set for, is not modelled yet.
+//! one the same way.
+//!
+//! **Budgets (kernel spec §8.2).** A SchedContext may have a budget
+//! and a period ([`State::configure_budget`]). Who runs and since
+//! when is the cores' to know (the joined model): it says when a
+//! thread begins to run ([`State::begins`]) and how long it ran
+//! ([`State::charge`]). A context whose budget ended before its
+//! period is out of time: its thread cannot run, and the count at
+//! which the period ends is on its core's timer beside the waits'
+//! deadlines; the look that finds it fills the budget.
 
-use crate::state::{Error, Kind, ObjId, State};
+use crate::state::{Error, Kind, ObjId, SlotRef, State};
 
 /// The deadline that never comes.
 pub const FOREVER: u64 = u64::MAX;
@@ -88,19 +96,23 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Some(self.home_of(thread).unwrap_or(t.timed))
     }
 
-    /// The thread on the core's timer whose deadline is the earliest,
-    /// and the deadline; of two alike, the one whose wait began
-    /// first.
+    /// What is on the core's timer with the earliest count, and the
+    /// count: a thread whose wait has a deadline, or a SchedContext
+    /// that is out of time until its period ends. Of two alike, the
+    /// one that came onto the timer first.
     fn earliest(&self, core: u8) -> Option<(ObjId, u64)> {
         let mut found: Option<(ObjId, (u64, u64))> = None;
         for (n, o) in self.objs.iter().enumerate() {
-            let (Some(Kind::Thread), Some(until)) = (o.kind, o.until) else {
-                continue;
-            };
+            let Some(until) = o.until else { continue };
             let Ok(id) = u16::try_from(n).map(ObjId) else {
                 continue;
             };
-            if self.timer_core(id) != Some(core) {
+            let on = match o.kind {
+                Some(Kind::Thread) => self.timer_core(id),
+                Some(Kind::SchedContext) => Some(o.core),
+                _ => None,
+            };
+            if on != Some(core) {
                 continue;
             }
             if found.is_none_or(|(_, least)| until < least) {
@@ -118,22 +130,164 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     }
 
     /// The core's timer is looked at: the waits on it whose deadline
-    /// the time has reached end with `TimedOut`, the earliest first,
-    /// at most [`MOST_EXPIRED`] of them. Returns how many ended; with
-    /// [`MOST_EXPIRED`] the timer may still stand at a count that has
-    /// passed.
+    /// the time has reached end with `TimedOut`, and the
+    /// SchedContexts on it whose period has ended have their budget
+    /// again, the earliest first, at most [`MOST_EXPIRED`] of both
+    /// together. Returns how many; with [`MOST_EXPIRED`] the timer
+    /// may still stand at a count that has passed.
     ///
     /// # Errors
     /// `Internal` if the state is broken.
     pub fn expire(&mut self, core: u8) -> Result<usize, Error> {
         for ended in 0..MOST_EXPIRED {
             match self.earliest(core) {
-                Some((thread, until)) if until <= self.time => {
-                    self.cancel_wait(thread, Error::TimedOut)?;
+                Some((id, until)) if until <= self.time => {
+                    if self.obj(id)?.kind == Some(Kind::SchedContext) {
+                        self.fill(id)?;
+                    } else {
+                        self.cancel_wait(id, Error::TimedOut)?;
+                    }
                 }
                 _ => return Ok(ended),
             }
         }
         Ok(MOST_EXPIRED)
+    }
+
+    /// `SchedControl.Configure` with a budget (kernel spec §8.2): the
+    /// SchedContext has `budget` counts of every `period` on `core`.
+    /// Nought takes its time. The budget is whole and no period runs
+    /// afterwards; the same words again change nothing, so that a
+    /// call cannot be used to keep a budget from running down
+    /// without the core that runs the thread hearing of it.
+    ///
+    /// # Errors
+    /// As [`State::configure_sched`]; `BadArgument` for a budget
+    /// above its period.
+    pub fn configure_budget(
+        &mut self,
+        control: SlotRef,
+        sched: SlotRef,
+        budget: u64,
+        period: u64,
+        core: u8,
+    ) -> Result<(), Error> {
+        self.written(control, Kind::SchedControl)?;
+        let scap = self.written(sched, Kind::SchedContext)?;
+        if budget > period || period == FOREVER {
+            return Err(Error::BadArgument);
+        }
+        let s = self.obj(scap.obj)?;
+        let same = s.budget == (budget != 0) && s.slice == Some((budget, period)) && s.core == core;
+        if same {
+            return Ok(());
+        }
+        self.configure_sched(control, sched, budget != 0)?;
+        let s = self.obj_mut(scap.obj)?;
+        s.core = core;
+        s.slice = Some((budget, period));
+        s.left = budget;
+        Ok(())
+    }
+
+    /// The budget and the period of the SchedContext, if it has a
+    /// budget.
+    #[must_use]
+    pub fn slice_of(&self, sched: ObjId) -> Option<(u64, u64)> {
+        let s = self.objs.get(usize::from(sched.0))?;
+        (s.kind == Some(Kind::SchedContext)).then_some(s.slice)?
+    }
+
+    /// What is left of the SchedContext's budget. `None` for one
+    /// without a budget.
+    #[must_use]
+    pub fn left_of(&self, sched: ObjId) -> Option<u64> {
+        self.slice_of(sched)?;
+        self.objs.get(usize::from(sched.0)).map(|s| s.left)
+    }
+
+    /// The count at which the SchedContext, which is out of time, has
+    /// its budget again.
+    #[must_use]
+    pub fn filled_at(&self, sched: ObjId) -> Option<u64> {
+        self.slice_of(sched)?;
+        let s = self.objs.get(usize::from(sched.0))?;
+        s.until.map(|(until, _)| until)
+    }
+
+    /// The thread's SchedContext, if it has a budget.
+    fn counted(&self, thread: ObjId) -> Option<ObjId> {
+        let (sched, _) = self.objs.get(usize::from(thread.0))?.sched?;
+        self.slice_of(sched).map(|_| sched)
+    }
+
+    /// A core begins to run the thread. Where no period of its
+    /// SchedContext runs, or the one that ran has ended, a period
+    /// starts now with the whole budget: a thread that did not run
+    /// through periods has one budget, never theirs summed.
+    ///
+    /// # Errors
+    /// `Internal` if the counts run out.
+    pub fn begins(&mut self, thread: ObjId) -> Result<(), Error> {
+        let Some(sched) = self.counted(thread) else {
+            return Ok(());
+        };
+        let now = self.time;
+        let s = self.obj_mut(sched)?;
+        let Some((budget, period)) = s.slice else {
+            return Ok(());
+        };
+        if s.period.is_none_or(|end| now >= end) {
+            s.left = budget;
+            s.period = Some(now.checked_add(period).ok_or(Error::Internal)?);
+        }
+        Ok(())
+    }
+
+    /// The thread has run for `used` counts on a core: they are taken
+    /// from what is left of its SchedContext's budget. Returns whether
+    /// the budget has ended, and the thread is to leave the core. If
+    /// the period has ended as well the budget is whole again and the
+    /// next period starts when the thread next runs; otherwise the
+    /// context is out of time until the period ends, on its core's
+    /// timer.
+    ///
+    /// # Errors
+    /// `Internal` if the counts run out.
+    pub fn charge(&mut self, thread: ObjId, used: u64) -> Result<bool, Error> {
+        let Some(sched) = self.counted(thread) else {
+            return Ok(false);
+        };
+        let now = self.time;
+        let s = self.obj_mut(sched)?;
+        s.left = s.left.saturating_sub(used);
+        if s.left != 0 {
+            return Ok(false);
+        }
+        match s.period {
+            Some(end) if now < end => {
+                let number = self.timed_waits;
+                self.timed_waits = number.checked_add(1).ok_or(Error::Internal)?;
+                self.obj_mut(sched)?.until = Some((end, number));
+            }
+            _ => self.fill(sched)?,
+        }
+        Ok(true)
+    }
+
+    /// The SchedContext has its budget again; the next period starts
+    /// when its thread next runs.
+    fn fill(&mut self, sched: ObjId) -> Result<(), Error> {
+        let s = self.obj_mut(sched)?;
+        let Some((budget, _)) = s.slice else {
+            return Err(Error::Internal);
+        };
+        s.left = budget;
+        s.period = None;
+        s.until = None;
+        if let Some((t, _)) = s.sched {
+            self.woke(t)?;
+        }
+        Ok(())
     }
 }
