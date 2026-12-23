@@ -547,6 +547,7 @@ dependencies = [
  "fresco-protocol",
  "libc",
  "portcullis-peer",
+ "portcullis-policy",
  "postcard",
  "serde",
  "tabula",
