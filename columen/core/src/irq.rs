@@ -189,7 +189,7 @@ impl<M: Mem> Kernel<M> {
             Err(fault) => return Err(fault),
         };
         let own = SlotAt::in_handler(&self.mem, h, handler::DEVICE)?;
-        let mask = Rights::READ.union(Rights::WRITE);
+        let mask = Rights::NONE;
         match self.derive_into(device, own, h, mask, None, None) {
             Ok(()) => {}
             Err(Stop::Refused(_)) => return Err(Fault::Corrupt(own.at()).into()),
