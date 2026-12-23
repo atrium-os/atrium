@@ -1335,3 +1335,70 @@ a8013127b. Evidence: `~/atrium-vm/evidence/backup-2026-12-22/` on the box.
   Re-run on 858e92a1c: **21/21** (same kernel, module sha256 c8b1321c…).
 - horreumd's refusal of a restore from Settings now says "only from
   Files".
+
+## 15. B4 plan: a whole persona onto a new machine (2026-12-23, for review)
+
+What is built leaves three gaps for a new machine: the disk opens only by
+this machine's Arca slot or the stick's own recovery code (§13.1); no
+persona's group key K_p leaves the machine (GK_ADOPT says "this computer
+only", §13.2); and nothing in first-boot setup reads a backup disk.
+
+### 15.1 Steps
+
+- **B4a, the envelope.** At GK_ADOPT, when the person's store has a
+  recovery public key, arcad seals `{user, persona, group id, key uuid,
+  K_p}` to it (X25519 + XChaCha20-Poly1305, as `seal_persona_recovery`,
+  AAD bound to `(disk uuid, group)`) and answers it to dispensatord, which
+  writes `/var/db/horreum/<uuid>/.horreum/<group>.key` (root, 0600,
+  `O_EXCL`, fsync, inside the sealed layer). The sheet then says the disk
+  can restore on a new computer with the recovery key. A recovery key
+  change reseals every attached disk's envelopes; others are marked "needs
+  your old recovery key" (§4).
+- **B4b, the disk opens with the recovery key.** A new VK slot type 4:
+  the VK sealed to the same recovery public key, AAD bound to the disk
+  uuid. arcad adds it at the first adoption (it holds the VK then); the
+  kernel only stores slots, as for type 3. arcad's `VK_OPEN_RECOVERY
+  {part, recovery[32]}` (callable only by the first-boot setup, §15.2)
+  opens type 4 and answers the VK to the kernel load, never to the caller.
+- **B4c, first-boot restore.** Setup (conditor.md §6.2, step 3) offers
+  "Restore from a backup disk" before making the account: plug the disk,
+  type the recovery key card. Then, all in setup's privileged half:
+  1. VK_OPEN_RECOVERY mounts the disk read-only as a trusted sealed
+     volume; the envelopes open with the same key, giving the user name,
+     each persona and its K_p, group id and key uuid;
+  2. the account is made with `create_with_recovery` and **the same
+     recovery key**, so the person's card keeps working;
+  3. `ensure_person` makes each persona's key group from its envelope
+     (same group id, key uuid and K_p) instead of a fresh one, and its
+     domains empty;
+  4. each domain's newest version is restored into its empty root with
+     BK_RESTORE (the target's group is the version's, §12.5);
+  5. the disk is adopted for each persona on this machine (GK_ADOPT
+     again; the envelopes stay).
+  A persona with no envelope is listed as "can't be restored here".
+- **B4d, passwords and keys come back too.** arcad writes its store for
+  the person (already ciphertext under the master key, whose
+  recovery-wrapped copy is in the header) to `.horreum/arca/<user>.store`
+  after each copy. Setup restores it, opens it with V_RECOVER and rekeys
+  it to the new passcode; TPM-sealed parts are made again on this machine.
+
+### 15.2 Rules
+
+- Only setup's privileged half (atrium-oobe as root, before any account
+  exists, with `oobe_pending`) may call VK_OPEN_RECOVERY; after first boot
+  arcad refuses it. A disk from another machine on a running system stays
+  §6's "Backups of <machine>", read-only, through the FUSE probe.
+- The recovery key is typed in setup's trusted surface, expanded with the
+  same HKDF as the account's, and zeroed after step 2.
+- Restore never chooses a place: the targets are the domains' roots, empty,
+  made in step 3.
+
+### 15.3 Questions for Shankar
+
+1. Restore in first-boot setup keeping the old recovery key (recommended),
+   or after setup, from Settings, onto a fresh account with a new key.
+2. Passwords and keys (Arca) come back with the files (recommended), or
+   files only.
+3. The disk opens with the person's recovery key (a new slot, recommended:
+   nothing new to keep), or with the stick's own printed recovery code
+   from formatting.
