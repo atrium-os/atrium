@@ -52,11 +52,17 @@ fn opener(tx: mpsc::SyncSender<Msg>, wake: Arc<AtomicBool>) {
         let Some(o) = next else { continue };
         let m = match take_in(&o.mime, &o.file) {
             Ok((w, h, rgba)) => match Taken::make(name_now(), w, h, rgba) {
-                Ok(t) => Msg::Taken(t),
+                Ok(t) => {
+                    eprintln!("atrium-screenshot: a {w} x {h} picture came ({} byte PNG)", t.png.len());
+                    Msg::Taken(t)
+                }
                 Err(r) => Msg::Refused(r),
             },
             Err(r) => Msg::Refused(r),
         };
+        if let Msg::Refused(r) = &m {
+            eprintln!("atrium-screenshot: a picture refused: {r:?}");
+        }
         drop(o.file);
         if tx.send(m).is_err() {
             return;

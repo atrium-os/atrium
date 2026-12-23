@@ -421,6 +421,8 @@ struct Overlay {
     scale: f32,
     width: i32,
     height: i32,
+    /// Take's rect as last logged (the log says where it is, for checks).
+    logged: Option<Rect>,
 }
 
 impl Overlay {
@@ -440,7 +442,7 @@ impl Overlay {
         let _ = conn.window_capture_exclude(wid);
         capture::set_overlay(wid);
         let font = conn.font_open("system-sans").ok().and_then(|f| (f.font_id != 0).then_some(f.font_id));
-        Ok(Overlay { conn, wid, font, scale, width: width as i32, height: height as i32 })
+        Ok(Overlay { conn, wid, font, scale, width: width as i32, height: height as i32, logged: None })
     }
 
     /// Draw the screen dimmed but for `region` (screen pixels), its outline,
@@ -508,6 +510,13 @@ impl Overlay {
         ok = ok && self.conn.scene_frame_end().is_ok() && self.conn.window_present(self.wid).is_ok();
         if !ok {
             eprintln!("forum-wm: capture: the overlay didn't draw");
+        }
+        let take = layout.buttons.iter().find(|(b, _)| *b == Button::Take).map(|(_, r)| *r);
+        if take != self.logged {
+            if let Some([x, y, w, h]) = take {
+                eprintln!("forum-wm: capture: the overlay shows, Take at {x} {y} {w} {h}{}", if chosen { "" } else { " (nothing chosen)" });
+            }
+            self.logged = take;
         }
         layout
     }
