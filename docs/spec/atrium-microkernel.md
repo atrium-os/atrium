@@ -99,7 +99,7 @@ later port.
 | **Notification** | a 64-bit word of event bits and at most one waiting thread (§6.3) | IRQs, doorbells, thread parking |
 | **Reply** | the right to answer one call | **made by the server** from its own memory and passed to `Recv`; holds the caller while the call is in progress |
 | **CNode** | a table of capability slots | the kernel's only naming structure. At most 2^14 slots (16,384), which is what one `Retype` can make and zero: 2 MiB of 128-byte capabilities. The first slot of every CNode is the kernel's own (§3.3; review finding C18-3). The first slot is the kernel's (the park slot, §3.3): index 0 names no slot, so a CNode of 2^n slots has 2^n - 1 for its holders. A larger name space is two levels of CNodes, which a slot address reaches in two lookups (§4.2). An index always fits half a word with room for the reserved value that means "none" |
-| **IRQHandler** | one interrupt line or MSI vector | bound to a notification. **Not made by `Retype`**: only `IrqControl.IssueHandler` makes one, from the caller's untyped memory. For a wired interrupt the caller names the line, and gets `AlreadyBound` if that line already has a handler. For a message-signalled interrupt the kernel picks a free vector and returns it; nobody names a vector. Tying the vector to one device function in the interrupt-remapping table needs the `Device` capability that `Attach` takes (finding C5-3: the object is there, the tying is not built). Otherwise any cell holding memory could make a handler for another driver's interrupt and take or starve it (review finding C14-1) |
+| **IRQHandler** | one interrupt line or MSI vector | bound to a notification. **Not made by `Retype`**: only `IrqControl.IssueHandler` makes one, from the caller's untyped memory. For a wired interrupt the caller names the line, and gets `AlreadyBound` if that line already has a handler. For a message-signalled interrupt the caller names an index of its device group's table and a core; the kernel picks a free vector of that core (`NoVector` when the core has none) and nobody else names or sees it. The handler holds a copy of the `Device` capability it was issued through: revoking that capability unbinds the handler. Tying the vector to one device function in the interrupt-remapping table needs the `Device` capability that `Attach` takes (finding C5-3: the object is there, the tying is not built). Otherwise any cell holding memory could make a handler for another driver's interrupt and take or starve it (review finding C14-1) |
 | **DMADomain** | an IOMMU context for one device function | maps only frames the holder has; made from untyped memory only with the `IommuControl` capability |
 | **Device** | one group of device functions the machine cannot tell apart behind the IOMMU | **Not made by `Retype`**: only `IommuControl.IssueDevice` makes one, by the group's number as the boot information lists the groups, and there is one for a group at a time (`AlreadyMapped` while it exists; the next when its last capability is gone and the IOMMU has taken that in, `Busy` until then). It takes no memory of the caller's: its header has a fixed place the kernel keeps for the group. `DMADomain.Attach` puts a domain in front of the group and `Detach` takes it away; both need the write right on the domain and on the device, and both return when the IOMMU has taken the change in. `Attach` is refused with `PathChanged` if what stands between the group's devices and the others (bridges, bus numbers, access control, which functions are there) no longer reads as it did at boot: nothing is changed then, and the device stays blocked. A device attached to no domain is blocked. The capability `IssueDevice` gives is the root of its own derivation tree: whoever issues a device keeps that capability and hands a driver a copy, so that a revoke takes the copy back and deleting what was kept takes the device from the driver's domain. It lets go of its domain when its last capability goes, and a domain of its devices when its last capability goes (hardware layer design §5e, H5-7) |
 | **Control objects** | `Core` (one CPU's power controls), `Platform` (sleep entry, wake sources), `Update` (replace the kernel), `ExecGrant` (the right to make memory executable, §3.5), `IommuControl` (the right to make DMA domains), `IrqControl` (the right to issue interrupt handlers), `SchedControl` (the right to hand out processor time) | each a single-purpose capability. **The kernel makes these objects at boot and gives them to the root task; `Retype` never makes one**, or whoever held untyped memory would hold the authority (review finding C4-1) |
@@ -1848,12 +1848,14 @@ mechanisms.
   device registers, or slow updates to the remapping table). An arriving MSI sets its
   notification bit, which coalesces repeats: a bit already set wakes no one. Each arrival
   still costs a short, constant kernel entry.
-- **Rate meter:** every IRQHandler counts arrivals per period. Over the limit set when the
-  handler was made, the kernel disables the source at the interrupt-remapping table or
-  the ITS (a slow path, taken once) and sends a **storm fault** to the device manager.
-  Until the meter trips, an MSI storm costs CPU on the core it targets: with a
-  1M-per-second storm that may be a large share of one core for the detection period
-  (target: under 10 ms). That is the honest cost; the rest of the system keeps running.
+- **Unanswered arrivals, not a rate** (changed with review finding C-H5-31; hardware
+  layer design §5e): an arrival that finds the handler's last one not yet acknowledged
+  is only counted, on the core it arrives on and without the kernel's lock. At a fixed
+  count the kernel writes the handler's entry of the interrupt-remapping table disabled;
+  `Ack` says that this happened and enables it again. So a device costs its target core
+  a short entry for each arrival up to that count for each `Ack` of its driver, and no
+  other core anything; a driver that never answers has its interrupt off. No timer and
+  no period is involved.
 - Interrupt remapping is always on, so a device cannot raise vectors it was not given.
 
 ### 7.2 DMA
@@ -1957,6 +1959,60 @@ Fixed priorities plus budgets: a thread runs only while its SchedContext has bud
 current period. The compositor and audio get guaranteed budgets. Laminar's controller and
 Moderamen's game mode become user-space policy that sets budgets and priorities. The
 kernel has no tick: each core's timer is set for its next real deadline.
+
+### 8.1 Time for programs: a design note (2026-12-23; not built, not reviewed)
+
+Shankar asked what a program that needs timing gets from the kernel. This is the
+proposal, to be reviewed before the clock is built. It adds no object type.
+
+1. **One time base.** The count of the processor's own counter (the invariant TSC on
+   x86-64, the virtual counter on arm64), which the hardware layer already requires to be
+   steady and reads its rate for at boot. Monotonic, never set, the same on every core:
+   a started core whose counter is out of step with the boot core's is corrected at its
+   start or the machine does not use it (quirk Q-11 becomes a rule with this step).
+2. **Reading it costs no trap.** A program reads the counter with the processor's own
+   instruction. To turn counts into nanoseconds it needs the rate, which the kernel
+   publishes in one read-only page: a multiplier and a shift, the count at boot, and a
+   version word that is odd while the kernel writes the page (it writes it once, at
+   boot, in this version; the word is there so that a later kernel can change the rate).
+   The page is a frame of the kernel's own memory, handed to the root task at boot as a
+   capability that can only be mapped for reading and never retyped, and the root task
+   hands copies on.
+3. **Waiting for a time.** Every blocking trap takes a deadline (§4: `Wait`, `Recv`,
+   `Call`): an absolute count, not a length, so that a wait that is started again after
+   a signal or a preemption does not drift; zero polls and all ones waits for good. The
+   kernel keeps, for each core, the waiting threads of that core in order of deadline
+   and sets the core's timer for the earliest one or the end of the running thread's
+   budget, whichever is first (§8: no tick). A deadline that has passed ends the wait
+   with `TimedOut` in the same step a cancellation does (§6.1).
+4. **Timers.** Not an object. A program with several things to wait for waits on its
+   notification with the deadline of its earliest timer; that is one trap for interrupts,
+   messages from other cores and time together. A service that wants to wake others at
+   times signals their notifications.
+5. **Slack.** A deadline comes with a window (§9): the kernel may end the wait up to
+   that much later, to end it together with another of the same core. The default
+   window is fixed in this version; setting it per thread comes with the power work.
+6. **The date.** Not the kernel's. A time service holds the real-time clock's driver
+   and the network's time, and publishes "count at a known date, and the date" in a page
+   of its own that programs map for reading, with the same version word. Setting the
+   date changes that page and nothing in the kernel; no wait is ever measured in dates.
+
+Open, for the review:
+
+- *Who may read the counter.* A fine counter is what a timing side channel is measured
+  with. The processor can make the instruction trap for chosen threads (`CR4.TSD` on
+  x86-64, `CNTKCTL_EL1` on arm64). Proposed: every thread may read it in this version,
+  and the bit is kept per thread in the hardware layer's saved state so that a later
+  right ("may read fine time") costs no change of layout. A thread without it would
+  get time from a trap, at a coarser grain.
+- *Sleep.* Whether the count stands still across suspend-to-RAM (the counter stops on
+  most machines) or the kernel adds the time slept. Proposed: the count is "time the
+  machine ran"; the time service knows the date on both sides and publishes it.
+- *A machine whose counter cannot be trusted* (a hypervisor that moves the guest to a
+  host with another rate). Not supported in this version: such a machine does not pass
+  the required list.
+- *The deadline's width.* 64 bits of counts last for centuries at any real rate; the
+  message registers have room (§5.3 gives the timeout one register).
 
 ## 9. Power
 

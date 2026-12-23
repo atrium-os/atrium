@@ -1291,9 +1291,11 @@ at `IssueHandler`. The review refused the link:
   receiving the interrupts of a device it has lost. The pattern of C39-2
   and C7-1 again. **Taken:** a handler holds a *child copy of the caller's
   Device capability in a slot of its own*, as a thread holds its address
-  space (`derive_into`; no slot address reaches it). Revoking or deleting
-  the capability the handler was issued through takes the handler's copy
-  with it and unbinds the handler in that step: its entry is written
+  space (`derive_into`; no slot address reaches it). Revoking the
+  capability the handler was issued through takes the handler's copy with
+  it and unbinds the handler in that step (deleting it does not: the copy
+  then hangs below the capability that one was copied from, whose holder
+  can revoke it, as with a thread's address space): its entry is written
   disabled, the units are told, and the record holds what the entry named
   until they have answered. A Device that goes takes every copy and so
   unbinds them all. An unbound handler stays an object its owner deletes;
@@ -1302,6 +1304,66 @@ at `IssueHandler`. The review refused the link:
   through a record that core answers: accepted.
 - Plant asked for: revoke the driver's copy of the Device while a handler is
   bound through it, then fire. Nothing may reach the notification.
+
+**H5-16 as built in the model** (`model/src/irq.rs`, `model/src/joined.rs`;
+nothing in `columen-core` or the hardware layer yet).
+
+- *The capability model.* Two kinds: `IrqControl`, a control object made at
+  boot, and `IrqHandler`, which `Retype` refuses and only
+  `issue_handler(control, untyped, device, (index, count), core, slot)`
+  makes: write right on the control and on the Device capability, a span
+  that is a power of two up to 32, starts at a multiple of itself and ends
+  inside the 64 entries, and that no bound handler of the group meets
+  (`AlreadyBound`); a vector of the named core, the first free one from
+  where the core's turn stands (`NoVector`, a new error, 34, when there is
+  none). The handler has two slots of its own, as a thread has: a child
+  copy of the Device capability it was issued through, and a child copy of
+  the notification's capability that `set_notification` puts there (write
+  right on both, the badge is the bits an arrival sets, bit 0 without one;
+  a second call replaces the first copy and counts as an answer). The step
+  that empties the first slot unbinds the handler for good (`NotMapped`
+  from `Ack` and `SetNotification` afterwards); the step that empties the
+  second leaves it bound and delivering nothing. The handler's last
+  capability going empties both. `fire(group, index)` is the machine's
+  step: refused without a bound handler that has a notification and is not
+  switched off; else the notification is signalled and *pending* set, or,
+  with pending set, the arrival is counted, and at `MOST_UNANSWERED` (3)
+  the handler is *stormed* and its entry off until `ack`, which says so.
+  Invariant (`Violation::Interrupt`): bound exactly while the first slot
+  holds a capability to the Device of the handler's group; no two bound
+  handlers share an entry or a (core, vector); nothing pending without a
+  notification.
+- *With cores and the IOMMU* (`Joined`). The machine remembers three
+  things the capabilities do not say: the entries the IOMMU has read
+  (`Fire` reads the table and remembers the entry, `CachedFire` goes by
+  what is remembered, whatever the table says now), for each core the
+  handler each of its vectors is for (written under the lock by the call
+  that makes a handler), and the interrupts on their way to a core.
+  `Arrive(core, vector)` is a core outside the kernel taking one: nobody's
+  vector, counted; a handler that is no longer bound there or has no
+  notification, nothing; else the capability model's arrival. A call that
+  unbinds a handler names it in its record, with its group (so the IOMMU
+  is asked) and its (core, vector): each core takes the handler out of its
+  own page when it answers, the IOMMU forgets the handler's entries when
+  it answers, the handler's memory is held until the record is retired.
+  `IssueHandler` is `Busy` while a record the IOMMU has yet to answer
+  names the group, and while any record not yet retired keeps the vector
+  the call would get. That second rule is stronger than "until its core
+  has answered" and the model shows why: the core answers first, the
+  vector goes to a handler of another group, and the IOMMU, which has not
+  answered, sends the first group's interrupt to it
+  (`JoinBroken::CrossedInterrupt`, found in three steps with the rule
+  off). With queues of ready threads an arrival ends a halt like the wake
+  from another core, and is not taken between setting the idle word and
+  halting; every state of a driver waiting, its device firing, its core
+  halting and the manager revoking the device is enumerated, and no
+  wake-up is lost.
+- *For the kernel.* A core's free vector must be judged against the
+  records as well as against the bound handlers; the per-core page is
+  written by another core (at `IssueHandler`) only for a vector that no
+  record keeps, so the owning core never reads a half-made slot for a
+  vector it can still get an interrupt at, except the late arrival the
+  note accepts.
 
 **H5-7 as built** (model, `columen-core`, lockstep; the hardware layer's part
 is not written yet). Three things differ from the note above, and each is for

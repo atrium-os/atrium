@@ -3923,6 +3923,8 @@ Review of 2de36fe (no High). Asked for and built:
       found again, and a twentieth (the answer taken from the thread
       and not written) found. Not yet read by the review: `serve` on
       an idle core, the call sites of `requeue`, the image's `gone`.
+    - Open: `Busy` is not used (a second waiter gets `AlreadyBound`);
+      a bound notification. (The two traps are built: see S-1.)
   - **Interrupts for drivers, a change to the note before building
     (2026-12-23). C-H5-32 (High, by the review, design only, taken):**
     a handler that names its Device by an object link stays bound
@@ -3933,8 +3935,34 @@ Review of 2de36fe (no High). Asked for and built:
     through unbinds it in that step, through the record. Hal spec
     §5e, "A change to point 3". Plant owed: revoke the driver's copy
     with a handler bound, then fire.
-    - Open: `Busy` is not used (a second waiter gets `AlreadyBound`);
-      a bound notification. (The two traps are built: see S-1.)
+  - **Time for programs, a design note (mine, 2026-12-23; for the
+    review before the clock is built).** Kernel spec §8.1: one
+    monotonic count read without a trap, its rate in a read-only
+    page, an absolute deadline on every blocking trap, no timer
+    object, the date kept by a service. Open in it: who may read a
+    fine counter, the count across sleep.
+  - **Interrupts for drivers in the model (mine, 2026-12-23; not
+    reviewed).** `model/src/irq.rs` and the joined model: hal spec
+    §5e, "H5-16 as built in the model". C-H5-32 is built as taken:
+    the handler's copy of the Device capability is a leaf in a slot
+    of its own, and the step that empties the slot unbinds the
+    handler (`handler_lost`, from the one place a slot is emptied).
+    The plant the review asked for (the unbinding left out; revoke
+    the Device the driver's copy came from, then fire) is found by
+    the model's own invariant and by two tests. Said differently
+    than the note had it: *deleting* the capability a handler was
+    issued through does not unbind it, only revoking does, as for a
+    thread's address space (the copy is hoisted to the parent, who
+    can revoke it). Two rules of the joined model, each shown
+    necessary by switching it off: a handler that is unbound is
+    named in the call's record and held until the record is retired
+    (off: a core's page names freed memory after one call); its
+    vector is given to nobody until the record is retired, not just
+    until its core has answered (off: with the IOMMU still to
+    answer, the old group's device fires the next group's handler,
+    found in three steps). Plants: 18 of 18 found. Not in the model:
+    spans longer than one entry under the IOMMU's memory (each index
+    is remembered alone), `SetAffinity`, pins of the I/O controller.
   - **The smoke run under Vaahana (mine, 2026-12-23; Shankar: Columen
     uses Vaahana instead of QEMU).** `scripts/columen-smoke.sh`
     boots under Vaahana with KVM where there is KVM and falls back

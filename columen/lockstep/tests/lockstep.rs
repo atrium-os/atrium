@@ -476,6 +476,8 @@ fn kind_of(k: Kind) -> ObjectType {
         Kind::Reply => ObjectType::Reply,
         Kind::Notification => ObjectType::Notification,
         Kind::Device => ObjectType::Device,
+        Kind::IrqControl => ObjectType::IrqControl,
+        Kind::IrqHandler => ObjectType::IrqHandler,
     }
 }
 
@@ -498,6 +500,7 @@ fn error_name(e: columen_abi::Error) -> &'static str {
         E::NotConfigured => "NotConfigured",
         E::NotEmpty => "NotEmpty",
         E::PathChanged => "PathChanged",
+        E::NoVector => "NoVector",
         E::Sealed => "Sealed",
         E::MappingConflict => "MappingConflict",
         E::NotSealed => "NotSealed",
@@ -529,6 +532,7 @@ fn model_error_name(e: Error) -> &'static str {
         Error::NotConfigured => "NotConfigured",
         Error::NotEmpty => "NotEmpty",
         Error::PathChanged => "PathChanged",
+        Error::NoVector => "NoVector",
         Error::Sealed => "Sealed",
         Error::MappingConflict => "MappingConflict",
         Error::NotSealed => "NotSealed",
@@ -2108,6 +2112,9 @@ impl World {
                     }
                 }
                 Kind::Frame | Kind::ExecGrant | Kind::IommuControl | Kind::SchedControl => {}
+                // The kernel has no interrupt handlers yet, and no world
+                // here makes one.
+                Kind::IrqControl | Kind::IrqHandler => unreachable!("{ctx}"),
                 Kind::Device => {
                     assert_eq!(
                         h.attached(mem, KEYS).unwrap(),

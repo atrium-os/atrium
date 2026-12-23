@@ -341,7 +341,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         // Control objects are made at boot only, and a DMA domain needs
         // the IommuControl capability (`make_dma_domain`). Otherwise any
         // holder of untyped memory would have the authority they stand for.
-        if kind.is_control() || kind == Kind::DmaDomain {
+        // An interrupt handler needs the IrqControl capability and a
+        // device's (`issue_handler`).
+        if kind.is_control() || kind == Kind::DmaDomain || kind == Kind::IrqHandler {
             return Err(Error::WrongKind);
         }
         self.retype_inner(untyped, kind, size_bits, dsts)
