@@ -4138,10 +4138,9 @@ boot of every run, and the count of time without an end back at the program's
 own in each. One boot of the test image with 16 processors and the IOMMU: every
 case ok, ended through the exit port. The lock was held for one device's
 interrupt 105,468, 268,224 and 255,332 counts at most in the three runs (half
-under 16,384), more than the 18,216 to 42,636 of the run before; single runs on a
-host that was not idle, and `uncounted` now sets every core's want again on the
-way out of an interrupt, so the next run measures that path apart before
-anything is said of it.
+under 16,384). That is the first group of eight interrupts, which was 151,756
+to 357,368 before budgets too (§10z has the older logs read again): no
+change.
 
 **Not built here** when this was written: a timer for a processor without
 TSC-deadline (C-T-7). The box's own processor (Ryzen 9 9900X) does not list
@@ -4221,19 +4220,26 @@ other), and its five timer cases are ok in each. This is the hypervisor's
 emulation of the timer, not a processor's.
 
 In the same runs the lock was held for one device's interrupt 714,428, 603,196
-and 603,064 counts at most in the first group of eight interrupts (half under
-16,384 to 32,768), and 105,468 to 268,224 one commit before; the group of the
-answered storm is 20,636 to 29,040 at most. Whether the first group was ever
-shorter is not known: the 18,216 to 42,636 of the runs before budgets may be
-the storm's group, and the logs of those runs are to be read again. What is
-known since: a test image now says, of each hold, the part before the kernel
-proper was asked and the part it took to answer (two more `TEST measured`
-lines), and on the software machine the long holds of the first group are all
-in the answer (862,225 of 900,354 counts). That group has the arrivals that
-switch a storming handler off, which write the IOMMU's registers: each write
-is an exit to the emulator under a hypervisor. The budget's own addition to
-that path (`uncounted`) does nothing there, since the interrupted thread's
-time has no end.
+and 603,064 counts at most in the first group of eight interrupts. That is no
+change by budgets: the logs of the older runs, read again, have 233,200 to
+357,368 for that group at 4089177 and 151,756 to 330,308 at ab108fe, before
+budgets, and 105,468 to 268,224 at c66f995; the numbers quoted earlier (18,216
+to 42,636) were the answered storm's group, which is 13,200 to 23,716 now. Half
+of the first group's holds are under 16,384 in every run of every commit.
+
+A test image now says, of each hold, the part before the kernel proper was
+asked and the part it took to answer (two more `TEST measured` lines). Under
+KVM at 8c274ec (three runs, load about 4, logs
+`~/atrium-vm/columen-h4/committed-8c274ec/`): first group 320,804, 614,328 and
+633,116 at most, of which before the kernel was asked 2,728 at most and in its
+answer 318,120 to 629,508; the storm's group 13,200 to 23,716, of which in the
+answer 11,792 to 22,440. So the long hold is one arrival's answer in the first
+group: the one that switches a storming handler off, which writes the IOMMU's
+registers, each write an exit to the emulator under a hypervisor. How long that
+takes on a processor's own IOMMU is owed on a real machine. The same runs: 169
+of 169 each with the rate kept highest (61,021,724, 61,022,603 and 61,022,310,
+within two parts in a hundred thousand), and no processor left out for its
+timer.
 
 **Not shown anywhere yet:** this timer on a processor itself (§5d list).
 
