@@ -403,3 +403,36 @@ The snooze path is checked properly. praecod takes it from uid 50890 with status
   clock, or compare against a shot taken right before the alarm fires.
 - **CL-L3: the scale.** `press 764 108` and the crop assume scale 1. Put them
   through the same `px()` and logged scale as the Monitor check.
+
+### Taken in: 222070acf, aa17a1b49. Overlay rehome on a uid change: f2ed66673
+
+On CL-L1: have Clock log its own label once, at debug level, when it sends the
+alarm. That is the positive control the "0 in vest.log" check still lacks.
+
+On rehome. Skipping hard links is right, and enough for regular files: with
+`hardlink_check_uid=0`, a link is the only way another uid's data with
+`nlink > 1` can sit under the app's name. `apps_root` keeps the overlay's
+parents root's, so the person can't swap the top. Three findings:
+
+- **RH-M1 (Medium): a walk that fails halfway never finishes.** The walk pops
+  `dir` first and lchowns it first. If anything later fails (an EIO, or MOST),
+  the next launch sees the root already owned by `app_uid` (`old == app_uid`) and
+  never rehomes the rest. The app is then left with some files it can't read,
+  permanently. Chown the root last: post-order, or one final lchown of `dir`
+  after the walk succeeds. A failure then retries on the next launch. Add a test
+  that stops the walk at `MOST` and checks the root keeps the old uid.
+- **RH-M2 (Medium): the walk goes by path, so a live old-uid process can steer
+  root.** Each entry is `symlink_metadata(path)`, then `lchown(path)`. lchown
+  only declines to follow the last component. If a process still running as the
+  old uid in that overlay (an instance still running, which you mention) swaps
+  a directory on the path for a symlink between the stat and the lchown, root
+  chowns whatever the new path names to the app. The `dev` check was done on the
+  pre-swap stat, so it doesn't protect against this. Walk by descriptor instead:
+  `openat(dirfd, name, O_DIRECTORY|O_NOFOLLOW)` for directories,
+  `fstatat(dirfd, name, AT_SYMLINK_NOFOLLOW)` for each entry, and
+  `fchownat(dirfd, name, uid, gid, AT_SYMLINK_NOFOLLOW)`, so no component is ever
+  resolved again by name. Skipping when any instance of the app is running is
+  also simple, and it closes the race outright.
+- **RH-L1 (Low): MOST bounds pops, not the stack.** `read_dir` pushes a whole
+  directory before the count is checked. Count pushes instead, or check
+  `stack.len() + seen`.
