@@ -574,6 +574,100 @@ the asset descriptor from the broker, and jails. Shaders are GLSL built by `shad
 (glslang); the `.spv` files are build outputs. No number from llvmpipe is a
 product number.
 
+### 9.3 As built: M2
+
+Four crates, all on a development host. None of this has run on an Atrium
+guest.
+
+**`ludus-scene`**, layer 1 as a game links it. `Scene::connect` greets the
+worker and reads its limits. A game names cooked assets by hash
+(`geometry_asset`, `texture_asset`), makes materials and models, moves a
+model with `place`, sets the camera, environment and sun, and calls `commit`,
+which returns the new version as soon as the worker has checked the edits.
+`stats` asks a long-lived worker for its counts. The API has no call that
+sends geometry or texel bytes and no type that holds a GPU handle.
+`ludus_scene::index` is the cooked scene index, format 1 (`LUDUSSCN`): asset
+hashes, materials, and models with a name, a placement as translation,
+rotation and scale, and an optional body (fixed or dynamic) with a box or
+ball shape in mesh space; an optional camera and sun; the environment. It is
+read as hostile: counts are bounded by the bytes that are left before
+anything is allocated, every number is range-checked, and leftover bytes are
+refused.
+
+**`ludus-cook`**, the cooker (`ludus-cook SCENE.gltf|.glb OUT`). It reads
+glTF 2.0 with the `gltf` crate and PNG and JPEG with `image`, and writes
+`OUT/assets/<sha-256>` and `OUT/scene.ludus`. Buffers come from a file beside
+the scene, a data URI or the binary part of a `.glb`; a path that leaves the
+scene's directory is refused. The node tree is flattened to world placements,
+and a placement that shears is refused. Identical geometry and images are
+stored once. A directional light (`KHR_lights_punctual`) becomes the sun at
+683 lumens a watt; the first perspective camera becomes the view. A body is
+asked for in a node's extras, `{"ludus": {"body": "fixed" | "dynamic",
+"shape": "box" | "ball"}}`, and its shape is fitted to the mesh's bounding
+box by the cooker, so the game never needs the mesh. What the scene holds
+that Ludus does not draw (metalness, emission, transparency, normal maps,
+skins, animations, more lights) is named in the cook's report, one line each.
+The same input cooks to the same bytes.
+
+**`ludus`**, the runtime. `bevy_ecs`, `bevy_app`, `bevy_time` and
+`bevy_transform` 0.20 with default features off, and `rapier3d` 0.36.
+`Game::open` builds a level from an index: an entity for each model with its
+`Transform`, name and body, and the same level described to the worker and
+committed once. A frame is:
+
+| Schedule | Set | What runs |
+|---|---|---|
+| `FixedUpdate`, 60 a second | `Simulate::Control` | the game's systems: read `Input`, push bodies |
+| | `Simulate::Physics` | one physics step |
+| | `Simulate::Settle` | each moving body's pose written to its `Transform` |
+| `PostUpdate` | `Draw` | every placement and view that differs from what the worker has, then one commit |
+
+A frame in which nothing moved sends nothing. `Clock::Stepped` runs exactly
+one step a frame, so the same input gives the same game; `Clock::Wall` runs
+the steps that are due. `Input` is a set of held `Button`s that whoever owns
+the game's input sets between frames; on a development host that is a
+script, and the Tactus adapter is M3's. `ludus::host::spawn_worker` stands in
+for the system on a build host: it starts `ludus-worker` with the cooked
+assets and hands back the game's end of the channel.
+
+**`ludus-yard`**, the sample game: a ball the player pushes into two crates
+on a textured slab, about a hundred lines over the runtime.
+
+**M2 gate passed 2026-12-23**: `sh scripts/ludus-m2-check.sh`, 9 checks, on a
+Linux x86_64 build host with llvmpipe.
+
+- *The cooked bundle loads with the authoring files absent.* The yard is
+  written as glTF (`ludus-cook/fixtures/make-yard.py`), cooked, and its
+  glTF, buffer and PNG deleted before the game starts. The game reads
+  `scene.ludus` alone; the worker loads the three blobs by hash. A blob with
+  one bit changed, or missing, is refused.
+- *Zero geometry bytes on a transform edit.* Over 300 frames the channel
+  carried exactly 64 bytes a placement and 42 a commit and nothing else, and
+  the worker's device held 40,516 bytes when the level opened and when it
+  ended: two geometries and one texture, once. Naming the level's five
+  models took 764 bytes.
+- *The runtime links no parser of an authoring format.* `cargo tree` of
+  `ludus-scene`, `ludus` and `ludus-yard` holds none of `gltf`, `gltf-json`,
+  `serde_json`, `image`, `png`, `zune-jpeg`, `base64`; the same probe finds
+  all seven in `ludus-cook`.
+- *Physics, input and the picture.* A dropped ball follows the integrator's
+  free fall to a centimetre and rests at its radius; a crate dropped on a
+  crate rests on it. With nothing held the ball stays put; with right held
+  for a second and a half it rolls into the crates and moves them, and the
+  worker's last frame shows the ball where the game says it is in each run
+  and not where the other run has it.
+
+Fit test (§7.1) for the runtime as built: 196 crate versions in the game's
+lockfile, `licence-audit.py` 0 failing over all five Ludus lockfiles (213
+versions); `cargo check -Zbuild-std` of `ludus-yard` passes for
+`aarch64-unknown-freebsd` and `x86_64-unknown-freebsd`. That is a type-check;
+nothing has run on FreeBSD.
+
+What M2 does not have: animation, sound, saves, a HUD, real input devices
+(all M3, through Atrium's services), trimesh or convex colliders, joints,
+removal of a despawned entity's model from the scene, more than one level, and `cargo atrium` templates. Presentation is
+still a frame read back in the worker.
+
 ## 10. Where it will not work
 
 - **Existing games and engines.** They are not Ludus games. Texture road.

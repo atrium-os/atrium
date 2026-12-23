@@ -1,0 +1,213 @@
+//! The cooker against the yard fixture (written by `fixtures/make-yard.py`,
+//! which needs `python3`) and against small scenes built here.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use base64::Engine;
+use ludus_cook::{cook, Options};
+use ludus_scene::index::{Body, Index, Shape};
+use serde_json::{json, Value};
+
+struct Dir(PathBuf);
+impl Dir {
+    fn new(tag: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("ludus-cook-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+impl Drop for Dir {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+fn yard(dir: &Path) -> PathBuf {
+    let script = format!("{}/fixtures/make-yard.py", env!("CARGO_MANIFEST_DIR"));
+    let status = Command::new("python3").arg(script).arg(dir).status().expect("python3");
+    assert!(status.success());
+    dir.join("yard.gltf")
+}
+
+fn close(a: &[f32], b: &[f32]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 1e-5)
+}
+
+/// The vertex and triangle counts in a cooked geometry's header.
+fn counts(assets: &Path, hash: &[u8; 32]) -> (u32, u32) {
+    let name: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+    let blob = std::fs::read(assets.join(name)).unwrap();
+    assert_eq!(aqueduct::cas::hash(&blob), *hash, "a blob is named by its own hash");
+    assert_eq!(&blob[..8], b"LUDUSGEO");
+    let word = |at: usize| u32::from_le_bytes(blob[at..at + 4].try_into().unwrap());
+    (word(12), word(16))
+}
+
+#[test]
+fn the_yard_cooks_to_what_its_author_wrote() {
+    let dir = Dir::new("yard");
+    let source = yard(&dir.0.join("src"));
+    let out = dir.0.join("cooked");
+    let report = cook(&source, &out, &Options { environment: [0.1, 0.2, 0.3] }).unwrap();
+    let index = Index::decode(&std::fs::read(out.join("scene.ludus")).unwrap()).unwrap();
+    assert_eq!(index, report.index);
+    assert_eq!(report.notes, Vec::<String>::new(), "the yard uses nothing Ludus leaves out");
+    assert_eq!(index.environment, [0.1, 0.2, 0.3]);
+
+    // Three cube meshes with the same bytes are one geometry; the ball is
+    // the other. One image, four materials.
+    assert_eq!(index.geometries.len(), 2);
+    assert_eq!(index.textures.len(), 1);
+    assert_eq!(index.materials.len(), 4);
+    let names: Vec<&str> = index.models.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(names, ["ground", "ball", "crate-a", "crate-b", "post"]);
+    let model = |name: &str| index.models.iter().find(|m| m.name == name).unwrap();
+
+    let ground = model("ground");
+    assert_eq!(counts(&out.join("assets"), &index.geometries[ground.geometry as usize]), (24, 12));
+    assert!(close(&ground.translation, &[0., -0.5, 0.]) && close(&ground.scale, &[10., 0.5, 10.]));
+    assert_eq!(ground.body, Body::Fixed);
+    assert_eq!(ground.shape, Shape::Box { centre: [0.; 3], half: [1.; 3] });
+    let material = index.materials[ground.material as usize];
+    assert_eq!((material.base_colour, material.texture), ([1.; 3], Some(0)));
+
+    let ball = model("ball");
+    assert_eq!(counts(&out.join("assets"), &index.geometries[ball.geometry as usize]), (17 * 33, 16 * 32 * 2));
+    assert!(close(&ball.translation, &[0., 3., 0.]) && close(&ball.scale, &[0.5; 3]));
+    assert_eq!(ball.body, Body::Dynamic);
+    match ball.shape {
+        Shape::Ball { centre, radius } => assert!(close(&centre, &[0.; 3]) && (radius - 1.0).abs() < 1e-6),
+        other => panic!("{other:?}"),
+    }
+    let red = index.materials[ball.material as usize];
+    assert!(close(&red.base_colour, &[0.8, 0.1, 0.1]) && red.texture.is_none());
+
+    // crate-b hangs under a parent that moves and shrinks it.
+    let (a, b) = (model("crate-a"), model("crate-b"));
+    assert_eq!(a.geometry, b.geometry);
+    assert_eq!(a.geometry, ground.geometry);
+    assert!(close(&b.translation, &[3., 2.5, 0.]) && close(&b.scale, &[0.375; 3]));
+    assert!(close(&b.rotation, &[0., 0., 0., 1.]));
+    assert_eq!(model("post").body, Body::None);
+
+    let camera = index.camera.unwrap();
+    assert!(close(&camera.origin, &[0., 4., 11.]));
+    assert!(close(&camera.rotation, &[(-0.15f32).sin(), 0., 0., (-0.15f32).cos()]));
+    assert!((camera.field_of_view - 0.7).abs() < 1e-6 && (camera.aspect - 16. / 9.).abs() < 1e-6);
+
+    // 2049 lux is 3 W/m2. The light's -z is where it shines, so the way to
+    // the light is its +z turned by the node: x, y, z of the quaternion
+    // (-0.5, 0.25, 0, 0.8291562) give (2(xz + wy), 2(yz - wx), 1 - 2(xx + yy)).
+    let sun = index.sun.unwrap();
+    assert!(close(&sun.irradiance, &[3.0; 3]));
+    assert!(close(&sun.direction, &[2. * 0.8291562 * 0.25, 2. * 0.8291562 * 0.5, 1. - 2. * (0.25 + 0.0625)]));
+    assert!(sun.direction[1] > 0.5, "the light is overhead");
+
+    // The same input cooks to the same bytes.
+    let again = dir.0.join("again");
+    cook(&source, &again, &Options { environment: [0.1, 0.2, 0.3] }).unwrap();
+    assert_eq!(std::fs::read(out.join("scene.ludus")).unwrap(), std::fs::read(again.join("scene.ludus")).unwrap());
+    let listing = |d: &Path| {
+        let mut names: Vec<_> = std::fs::read_dir(d.join("assets")).unwrap().map(|e| e.unwrap().file_name()).collect();
+        names.sort();
+        names
+    };
+    assert_eq!(listing(&out), listing(&again));
+    assert_eq!(listing(&out).len(), 3);
+
+    // A directory that already holds a cooked scene is left alone.
+    let err = cook(&source, &out, &Options::default()).unwrap_err();
+    assert!(err.to_string().contains("already holds a cooked scene"), "{err}");
+}
+
+/// One triangle, as a glTF document whose buffer is a data URI. `edit`
+/// changes the document before it is written.
+fn triangle(dir: &Path, edit: impl FnOnce(&mut Value)) -> PathBuf {
+    let mut bytes = Vec::new();
+    for x in [0.0f32, 0., 0., 1., 0., 0., 0., 1., 0.] {
+        bytes.extend_from_slice(&x.to_le_bytes());
+    }
+    let uri = format!(
+        "data:application/octet-stream;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&bytes)
+    );
+    let mut doc = json!({
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"name": "tri", "mesh": 0}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "material": 0}]}],
+        "materials": [{"doubleSided": true, "pbrMetallicRoughness": {"metallicFactor": 0}}],
+        "buffers": [{"uri": uri, "byteLength": 36}],
+        "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 36}],
+        "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                       "min": [0, 0, 0], "max": [1, 1, 0]}],
+    });
+    edit(&mut doc);
+    std::fs::create_dir_all(dir).unwrap();
+    let path = dir.join("scene.gltf");
+    std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+    path
+}
+
+#[test]
+fn a_scene_without_indices_or_extras_cooks_plainly() {
+    let dir = Dir::new("plain");
+    let report = cook(&triangle(&dir.0, |_| {}), &dir.0.join("out"), &Options::default()).unwrap();
+    assert_eq!(report.index.models.len(), 1);
+    assert_eq!(counts(&dir.0.join("out/assets"), &report.index.geometries[0]), (3, 1));
+    assert_eq!(report.index.models[0].body, Body::None);
+    assert!(report.index.camera.is_none() && report.index.sun.is_none());
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+}
+
+#[test]
+fn what_is_left_out_is_named_and_what_cannot_be_kept_is_refused() {
+    let dir = Dir::new("refusals");
+    let mut n = 0;
+    let mut attempt = |edit: &dyn Fn(&mut Value)| {
+        n += 1;
+        let at = dir.0.join(n.to_string());
+        cook(&triangle(&at, |doc| edit(doc)), &at.join("out"), &Options::default())
+    };
+
+    let report = attempt(&|doc| {
+        doc["materials"][0] = json!({"name": "shiny", "alphaMode": "BLEND",
+            "emissiveFactor": [1, 0, 0], "pbrMetallicRoughness": {}});
+    })
+    .unwrap();
+    assert_eq!(
+        report.notes,
+        [
+            "material shiny: metalness and roughness are not drawn yet; it is drawn matt",
+            "material shiny: emission is not drawn yet",
+            "material shiny: transparency is not drawn yet; it is drawn opaque",
+            "single-sided materials are drawn on both sides",
+        ]
+    );
+
+    let refused = |result: Result<ludus_cook::Report, ludus_cook::Error>| result.unwrap_err().to_string();
+    let why = refused(attempt(&|doc| doc["nodes"][0]["matrix"] = json!([1, 0, 0, 0, 0.5, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1])));
+    assert!(why.contains("its placement shears"), "{why}");
+    let round = attempt(&|doc| doc["nodes"][0]["extras"] = json!({"ludus": {"body": "dynamic", "shape": "ball"}})).unwrap();
+    assert_eq!(round.index.models[0].shape, Shape::Ball { centre: [0.5, 0.5, 0.], radius: 0.5 });
+    let why = refused(attempt(&|doc| {
+        doc["nodes"][0]["scale"] = json!([1, 2, 1]);
+        doc["nodes"][0]["extras"] = json!({"ludus": {"body": "dynamic", "shape": "ball"}});
+    }));
+    assert!(why.contains("a ball needs the same scale on each axis"), "{why}");
+    let why = refused(attempt(&|doc| doc["nodes"][0]["extras"] = json!({"ludus": {"body": "ghost", "shape": "box"}})));
+    assert!(why.contains("body \"ghost\" is not known"), "{why}");
+    let why = refused(attempt(&|doc| doc["nodes"][0]["extras"] = json!({"ludus": {"body": "fixed", "shape": "box", "mass": 3}})));
+    assert!(why.contains("extras"), "{why}");
+    let why = refused(attempt(&|doc| doc["meshes"][0]["primitives"][0]["mode"] = json!(1)));
+    assert!(why.contains("only triangle lists are cooked"), "{why}");
+    for uri in ["../outside.bin", "/etc/passwd", "file:///etc/passwd", "sub/../../outside.bin"] {
+        let why = refused(attempt(&|doc| doc["buffers"][0]["uri"] = json!(uri)));
+        assert!(why.contains("stay inside the scene's directory") || why.contains("only data URIs"), "{uri}: {why}");
+    }
+    let why = refused(attempt(&|doc| doc["buffers"][0]["uri"] = json!("data:application/octet-stream;base64,AAAA")));
+    assert!(why.contains("shorter than the scene says"), "{why}");
+}

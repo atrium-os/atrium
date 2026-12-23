@@ -1,0 +1,92 @@
+#!/bin/sh
+# Ludus M2 gate (docs/spec/ludus.md §9): the runtime, the cooker and a game
+# on a development host. A glTF scene is cooked, its authoring files are
+# deleted, and the game runs from the cooked bundle against a ludus-worker
+# process: physics, input, and a picture.
+# Needs a Vulkan adapter (a software one will do), glslang and python3.
+# EVIDENCE=<dir> keeps the worker's last frame of each run there.
+#
+#   sh scripts/ludus-m2-check.sh
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+. "$root/scripts/lib/gate.sh"
+gate_begin ludus-m2 9
+log=$(mktemp "${TMPDIR:-/tmp}/ludus-m2.XXXXXX")
+trap 'rm -f "$log"' EXIT
+
+sh "$root/ludus-render/shaders/build.sh" || gate_abort "shaders did not compile (is glslang installed?)"
+ok "shaders compiled"
+
+for crate in ludus-cook ludus-render ludus-yard; do
+    (cd "$root/$crate" && cargo build --locked --release 2>&1) >"$log" || {
+        grep -E '^error' -A8 "$log" | head -30
+        gate_abort "$crate did not build"
+    }
+done
+LUDUS_COOK="$root/ludus-cook/target/release/ludus-cook"
+LUDUS_WORKER="$root/ludus-render/target/release/ludus-worker"
+LUDUS_SHADERS="$root/ludus-render/shaders"
+LUDUS_YARD_FIXTURE="$root/ludus-cook/fixtures/make-yard.py"
+export LUDUS_COOK LUDUS_WORKER LUDUS_SHADERS LUDUS_YARD_FIXTURE
+if [ -n "${EVIDENCE:-}" ]; then
+    mkdir -p "$EVIDENCE"
+    LUDUS_EVIDENCE=$(cd "$EVIDENCE" && pwd)
+    export LUDUS_EVIDENCE
+fi
+[ -x "$LUDUS_COOK" ] && [ -x "$LUDUS_WORKER" ] || gate_abort "the cooker or the worker was not built"
+ok "the cooker, the worker and the game built"
+
+: >"$log"
+# One thread: the tests share the adapter.
+for crate in ludus-scene ludus-cook ludus ludus-yard; do
+    (cd "$root/$crate" && cargo test --locked --release -- --test-threads=1 2>&1) >>"$log" || {
+        grep -E 'FAILED|panicked|^error' -A6 "$log" | head -30
+        gate_abort "$crate tests failed"
+    }
+done
+ok "scene client, cooker, runtime and game tests pass"
+
+# A test that was filtered out, renamed or never reached is a failure here:
+# each gate item names the tests that must have printed "ok".
+ran() {
+    want=0
+    got=0
+    for name in $2; do
+        want=$((want + 1))
+        if grep -q -E "^test (.*::)?$name \.\.\. ok$" "$log"; then
+            got=$((got + 1))
+        fi
+    done
+    check "$1" "$want" "$got"
+}
+ran "the scene index reads back, and a damaged one is refused" "
+    an_index_reads_back_as_written
+    a_damaged_index_is_refused_wherever_it_is_cut_or_changed"
+ran "the cooker turns glTF into blobs by hash and an index" "
+    the_yard_cooks_to_what_its_author_wrote
+    a_scene_without_indices_or_extras_cooks_plainly
+    what_is_left_out_is_named_and_what_cannot_be_kept_is_refused"
+ran "the runtime simulates, takes input and draws by placements alone" "
+    a_ball_falls_rests_and_is_drawn_by_placements_alone
+    held_input_moves_the_ball_and_no_input_does_not
+    a_level_naming_an_asset_the_title_lacks_is_refused
+    a_lost_worker_ends_the_game_with_an_error"
+ran "the game runs from its cooked bundle with the authoring files gone" "
+    the_yard_runs_from_its_cooked_bundle_alone
+    a_bundle_with_a_blob_missing_or_changed_does_not_open"
+
+# What a game links. The names are the crates that read glTF, JSON, PNG and
+# JPEG in the cooker; none may be in the runtime's or the game's tree.
+parsers='gltf|gltf-json|serde_json|image|png|zune-jpeg|base64'
+links() {
+    (cd "$root/$1" && cargo tree --locked -e normal --prefix none 2>/dev/null) |
+        awk '{ print $1 }' | sort -u | grep -c -x -E "$parsers" || true
+}
+found=0
+for crate in ludus-scene ludus ludus-yard; do
+    found=$((found + $(links "$crate")))
+done
+check "the runtime and the game link no parser of an authoring format" 0 "$found"
+# The same probe on the cooker, which links every one of them.
+check "the probe finds all seven parsers in the cooker" 7 "$(links ludus-cook)"
+gate_end

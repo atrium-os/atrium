@@ -1,0 +1,13 @@
+[package]
+name        = "ludus-scene"
+version     = "0.1.0"
+edition     = "2021"
+license     = "MIT OR Apache-2.0"
+publish     = false
+description = "Ludus scene API: what a game links to describe its scene to its worker. No GPU handle crosses it."
+
+[dependencies]
+aqueduct        = { path = "../aqueduct" }
+fresco-3d       = { path = "../fresco-3d" }
+fresco-protocol = { path = "../fresco-protocol" }
+serde           = "1"

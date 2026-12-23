@@ -1,0 +1,21 @@
+[package]
+name        = "ludus"
+version     = "0.1.0"
+edition     = "2021"
+license     = "MIT OR Apache-2.0"
+publish     = false
+description = "Ludus, the Atrium game engine runtime: entities, time, physics and input, with the world drawn through the scene API. It links no parser of an authoring format and holds no GPU handle."
+
+[dependencies]
+ludus-scene    = { path = "../ludus-scene" }
+bevy_app       = { version = "0.20", default-features = false, features = ["std"] }
+bevy_ecs       = { version = "0.20", default-features = false, features = ["std"] }
+bevy_math      = { version = "0.20", default-features = false, features = ["std"] }
+bevy_time      = { version = "0.20", default-features = false, features = ["std"] }
+bevy_transform = { version = "0.20", default-features = false, features = ["std", "bevy-support"] }
+rapier3d       = "0.36"
+
+[dev-dependencies]
+aqueduct     = { path = "../aqueduct" }
+fresco-3d    = { path = "../fresco-3d" }
+ludus-render = { path = "../ludus-render" }
