@@ -4070,6 +4070,15 @@ Review of 2de36fe (no High). Asked for and built:
       lock again, and with the flag set in the wait loop six boots of
       the smoke run stop with "interrupts were on where a call waits
       for other cores", none at `arrive`. For the review to close.
+      Closed by the review of 7159c23, with C-H5-31.
+    - **C-H5-36 (Low, by the review of 2445d61, built).** A core
+      that waits again without telling the kernel of an interrupt it
+      took was found only by the boot test running out of time. The
+      waiting loop now looks at the interrupt controller once more
+      before it halts and stops the machine with "an interrupt was
+      taken and never handled"; planted, the boot stops with those
+      words. With the same change the QEMU run of the boot test is
+      taken out (hal spec §5d, "One emulator").
     - **C-H5-35 (Low, a check): closed by the count.** A handler's
       copy can be the last capability to its Device only when no
       other handler is bound to it, since each bound handler holds a
