@@ -169,6 +169,26 @@ V "cd $T && env FRESCOD_SPLIT=0 FRESCOD_HEADLESS_PNG=$T/screen FRESCOD_SOCK=/atr
    daemon -f -o $T/frescod.log $B/frescod </dev/null"
 i=0; while [ $i -lt 60 ] && ! V "test -S /atrium/sockets/fresco/fresco.sock"; do sleep 2; i=$((i+1)); done
 V "chmod 666 $T/*.sock /atrium/sockets/fresco/fresco.sock" || die "frescod: $(V "tail -3 $T/frescod.log" | tr '\n' ';')"
+# The book is made before limend runs, so Contacts' picker and field
+# providers (which limend has portcullisd start) aren't up beside it.
+echo "=== Contacts' book"
+V "daemon -f -o $T/contacts.log su -m alice -c 'portcullis launch org.atrium.contacts' </dev/null"
+i=0; while [ $i -lt 60 ] && ! V "pgrep -x atrium-contacts >/dev/null"; do sleep 2; i=$((i+2)); done
+CPID=$(V "pgrep -x atrium-contacts | head -1")
+[ -n "$CPID" ] || die "no Contacts: $(V "tail -3 $T/contacts.log; grep -iE 'refus|error|album' $PLOG | tail -4" | tr '\n' ';')"
+CJ=$(V "ps -o jid= -p $CPID" | tr -d ' '); CU=$(V "ps -o uid= -p $CPID" | tr -d ' '); CN=$(V "id -nu $CU")
+CROOT=$(V "jls -j $CJ path")
+CHOME=$(V "procstat -e $CPID" | tr ' ' '\n' | sed -n 's/^HOME=//p' | head -1)
+# The jail's root is the bundle, which may have no tmp/: the home then.
+V "install -m 0644 $B/people.vcf $CROOT/tmp/people.vcf 2>/dev/null || { mkdir -p $CROOT$CHOME; install -m 0644 $B/people.vcf $CROOT$CHOME/people.vcf; }"
+VCF=/tmp/people.vcf; V "test -f $CROOT/tmp/people.vcf" || VCF=$CHOME/people.vcf
+CL() { V "env HOME=$CHOME jexec -u $CN $CJ /bin/contacts $*" 2>&1; }
+i=0; while [ $i -lt 30 ] && ! V "pgrep -x atrium-albumd >/dev/null"; do sleep 1; i=$((i+1)); done
+for id in $(CL list --all | awk '{print $1}' | grep -E '^[0-9a-f]{8}$'); do CL delete $id >/dev/null; done
+CL import $VCF | sed 's/^/  contacts: /'
+check "three people in alice's Personal book" 3 "$(CL count)"
+V "pkill -x atrium-contacts"; sleep 2
+
 # limend is _limen: portcullisd starts a pinned role's provider only for it.
 V "cd $T && daemon -f -o $T/limend.log -u _limen env LIMEN_SOCKET=$LSOCK LIMEN_FRESCOD_ACTIVATION=$T/activation.sock $B/limend </dev/null"
 i=0; while [ $i -lt 20 ] && ! V "test -S $LSOCK"; do sleep 1; i=$((i+1)); done
@@ -190,22 +210,6 @@ logwait() { # file pattern [secs]
     V "grep -q -- \"$2\" $1"
 }
 
-echo "=== Contacts' book"
-V "daemon -f -o $T/contacts.log su -m alice -c 'portcullis launch org.atrium.contacts' </dev/null"
-i=0; while [ $i -lt 60 ] && ! V "pgrep -x atrium-contacts >/dev/null"; do sleep 2; i=$((i+2)); done
-CPID=$(V "pgrep -x atrium-contacts | head -1")
-[ -n "$CPID" ] || die "no Contacts: $(V "tail -3 $T/contacts.log; grep -iE 'refus|error|album' $PLOG | tail -4" | tr '\n' ';')"
-CJ=$(V "ps -o jid= -p $CPID" | tr -d ' '); CU=$(V "ps -o uid= -p $CPID" | tr -d ' '); CN=$(V "id -nu $CU")
-CROOT=$(V "jls -j $CJ path")
-CHOME=$(V "procstat -e $CPID" | tr ' ' '\n' | sed -n 's/^HOME=//p' | head -1)
-V "install -m 0644 $B/people.vcf $CROOT/tmp/people.vcf"
-CL() { V "env HOME=$CHOME jexec -u $CN $CJ /bin/contacts $*" 2>&1; }
-i=0; while [ $i -lt 30 ] && ! V "pgrep -x atrium-albumd >/dev/null"; do sleep 1; i=$((i+1)); done
-for id in $(CL list --all | awk '{print $1}' | grep -E '^[0-9a-f]{8}$'); do CL delete $id >/dev/null; done
-CL import /tmp/people.vcf >/dev/null
-check "three people in alice's Personal book" 3 "$(CL count)"
-V "pkill -x atrium-contacts"; sleep 2
-
 echo "=== Mail, with a seeded account"
 # A first launch gives Mail its uid and overlay; the store is seeded there.
 V "daemon -f -o $T/mail.log su -m alice -c 'portcullis launch --no-prompt org.atrium.mail' </dev/null"
@@ -215,7 +219,8 @@ V "pkill -x atrium-mail"; sleep 3
 MHOME=$(V "pw usershow -u $MU | awk -F: '{print \$9}'"); MHOME=${MHOME:-/nonexistent}
 AH=$(V "pw usershow alice | awk -F: '{print \$9}'")
 STORE=$AH/.atrium/apps/org.atrium.mail${MHOME}/.local/share/atrium-mail
-V "mkdir -p $STORE && $B/notify_reply_fixture seed $STORE $B/mail-parse-jail > $T/seed.log 2>&1; chown -R $MU:$MU $AH/.atrium/apps/org.atrium.mail"
+# A fresh store each run: an earlier run's draft would open by itself.
+V "rm -rf $STORE && mkdir -p $STORE && $B/notify_reply_fixture seed $STORE $B/mail-parse-jail > $T/seed.log 2>&1; chown -R $MU:$MU $AH/.atrium/apps/org.atrium.mail"
 V "grep -q NOTIFY_FIXTURE_SEED_OK $T/seed.log" && ok "Mail's store seeded with an account (Mail uid $MU)" || die "seed: $(V "tail -3 $T/seed.log" | tr '\n' ';')"
 V "daemon -f -o $T/mail.log su -m alice -c 'portcullis launch --no-prompt org.atrium.mail' </dev/null"
 i=0; while [ $i -lt 60 ] && ! V "pgrep -x atrium-mail >/dev/null"; do sleep 2; i=$((i+2)); done

@@ -415,3 +415,15 @@ window loop never waited and spun at the 5% resident CPU cap; and the file
 stamp was re-read after `tick`, so a `clock` edit that landed during a pass
 was taken as seen without a read (the stamp taken before a read is kept only
 when the read worked). The lock screen's card (§15) is not in this check.
+
+The lock screen's card has its own run since (2026-12-23 run 3, on
+fea7b7266): with alice's session locked, Vestibulum's `--lock` window (as
+the login uid 50890, listed for `org.atrium.vestibulum`) listens for alarm
+cards, praecod sends an alarm taken while locked there, the card shows
+"Alarm" and the time with Stop and Snooze but no label, and Snooze pressed
+on the lock screen reaches Clock (`snooze from Lock uid 50890: status 0`)
+and clears the card; the label is in no lock-screen log. It passed with 0
+failed. The run found that Clock's files were still owned by its earlier
+uid after the app registry gave it a new one; portcullisd now moves an
+overlay's data to the app's current uid at launch (homes.md §2, "A new
+uid for an app").
