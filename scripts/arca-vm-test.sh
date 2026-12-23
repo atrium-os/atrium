@@ -21,7 +21,9 @@
 # puts the module and tools in /root/sealed). It must be loaded before arcad
 # starts, and the guest's jaild must be current (allow.tessera_keys).
 # §10 Passwords' label over the real socket: the registry, ARCA_PASSWORDS
-# and the system grant, read through arcad's jail (passwords.md §10).
+# and the system grant, read through arcad's jail (passwords.md §10), and a
+# yes or no on Sigillum's sheet (a stand-in on sigillumd's socket) for Show,
+# Delete and Put Back (§13).
 # VK_ONLY=1 skips §4–§8.
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -57,7 +59,7 @@ for l in sys.stdin:
     if m.get("reason")=="compiler-artifact" and m.get("executable") and m["profile"]["test"]: print(m["executable"])')
     BINS="$BINS $out"
 done
-(cd "$ROOT/arca/arcad" && RUSTFLAGS="$CROSS_RUSTFLAGS" cargo build -q --release --target "$TARGET" --bins)
+(cd "$ROOT/arca/arcad" && RUSTFLAGS="$CROSS_RUSTFLAGS" cargo build -q --release --target "$TARGET" --bins --example sigillum-stand-in)
 REL="$ROOT/arca/arcad/target/$TARGET/release"
 # arca-ui's smime_tool test runs the arca-ui binary; in the guest it is
 # found through ARCA_UI_BIN, not the build host's CARGO_BIN_EXE path.
@@ -87,7 +89,7 @@ PCLI="$ROOT/portcullis/target/$TARGET/release/portcullis"
 
 echo "=== deploy"
 g "mkdir -p /root/arca-test && rm -f /root/arca-test/*"
-for b in $BINS "$PCLI" "$REL/arcad" "$REL/arca-probe" "$UREL/arca-ui" "$CREL/arca-courier" "$CREL/examples/courier-vm-probe" "$DREL/arca-courierd" "$DREL/examples/courierd-vm-probe" "$NREL/examples/cookies-vm-probe" ${NAVBINS:-}; do
+for b in $BINS "$PCLI" "$REL/arcad" "$REL/arca-probe" "$REL/examples/sigillum-stand-in" "$UREL/arca-ui" "$CREL/arca-courier" "$CREL/examples/courier-vm-probe" "$DREL/arca-courierd" "$DREL/examples/courierd-vm-probe" "$NREL/examples/cookies-vm-probe" ${NAVBINS:-}; do
     put "$b" /root/arca-test/
     h=$(sha256sum "$b" | cut -d' ' -f1)
     gh=$(g "sha256 -q /root/arca-test/$(basename "$b")")
@@ -159,6 +161,7 @@ cleanup() {
     [ -n "$BID" ] && as arcabt "delete $BID" >/dev/null 2>&1
     put "$ROOT/arca/arcad/etc/services.d/42-atrium-arcad.toml" /etc/atrium/services.d/42-atrium-arcad.toml
     type pwdone >/dev/null 2>&1 && pwdone
+    g "test -f /tmp/sgl/pid && kill \$(cat /tmp/sgl/pid) 2>/dev/null; rm -f /atrium/sockets/sigillum/sigillumd.sock; true"
     # The smoke manifests set aside below go back.
     g "mv /etc/atrium/services.d.off/*.toml /etc/atrium/services.d/ 2>/dev/null; rmdir /etc/atrium/services.d.off 2>/dev/null; true"
 }
@@ -557,6 +560,44 @@ r=$(as arcapw "pw-reveal $PWID")
 check "Show waits for Sigillum's sheet (none here), and says no value" "status=3 body=" "$r"
 check "Delete waits for the sheet too" "status=3 body=" "$(as arcapw "pw-delete $PWID")"
 check "and the sign-in is still there" ok "$(as arcapw pw-list | grep -q "$ANA" && echo ok || echo gone)"
+# §10b: a yes on the sheet reruns exactly the request that asked (passwords.md
+# §13). A stand-in answers on sigillumd's socket from /tmp/sgl/sheet and logs
+# who asked and the words; the real sheet's drawing is Sigillum's own check.
+SG=/atrium/sockets/sigillum/sigillumd.sock
+check "no real sigillumd on this guest" "" "$(g "pgrep -x sigillumd" || true)"
+g "rm -rf /tmp/sgl && mkdir -m 0700 /tmp/sgl && echo no > /tmp/sgl/sheet"
+g "/usr/sbin/daemon -f -p /tmp/sgl/pid /root/arca-test/sigillum-stand-in $SG /tmp/sgl; sleep 1"
+check "the sheet's stand-in listens" yes "$(g "test -S $SG && echo yes || echo no")"
+VAL=$(printf 'pw-s3cret-42' | od -An -tx1 | tr -d ' \n')
+r=$(as arcapw 'pw-new https://other.example.com bobby-77 other-pw-77')
+PW2=$(echo "$r" | sed -n 's/^status=0 body=//p')
+check "a second sign-in" 32 "${#PW2}"
+check "Show with no on the sheet: no value" "status=3 body=" "$(as arcapw "pw-reveal $PWID")"
+check "the sheet was asked by arcad's uid, for that sign-in" 1 "$(g "grep -c 'uid=65020 user=alice ArcaItem.*Show the password of .*ana.* for .*mail.example.com' /tmp/sgl/sheets.log" || true)"
+g "echo weak > /tmp/sgl/sheet"
+check "a yes weaker than the item takes: no value" "status=3 body=" "$(as arcapw "pw-reveal $PWID")"
+g "echo yes > /tmp/sgl/sheet"
+r=$(as arcapw "pw-reveal $PWID")
+case "$r" in "status=0 body="*"$VAL"*) check "Show with yes: that sign-in's value" ok ok ;; *) check "Show with yes: that sign-in's value" ok "$r" ;; esac
+OTH=$(printf 'other-pw-77' | od -An -tx1 | tr -d ' \n')
+case "$r" in *"$OTH"*) check "and not the other's" ok leaked ;; *) check "and not the other's" ok ok ;; esac
+g "echo no > /tmp/sgl/sheet"
+check "Delete with no: refused" "status=3 body=" "$(as arcapw "pw-delete $PWID")"
+check "and still listed" ok "$(as arcapw pw-list | grep -q "$ANA" && echo ok || echo gone)"
+g "echo yes > /tmp/sgl/sheet"
+check "Delete with yes" "status=0" "$(as arcapw "pw-delete $PWID" | sed 's/ body=.*//')"
+check "gone from the list" gone "$(as arcapw pw-list | grep -q "$ANA" && echo still || echo gone)"
+check "the other sign-in stays" ok "$(as arcapw pw-list | grep -q "$(printf 'bobby-77' | od -An -tx1 | tr -d ' \n')" && echo ok || echo gone)"
+check "and in Recently deleted" ok "$(as arcapw pw-deleted | grep -q "$ANA" && echo ok || echo missing)"
+g "echo no > /tmp/sgl/sheet"
+check "Put Back with no: refused" "status=3 body=" "$(as arcapw "pw-restore $PWID")"
+g "echo yes > /tmp/sgl/sheet"
+check "Put Back with yes" "status=0" "$(as arcapw "pw-restore $PWID" | sed 's/ body=.*//')"
+check "listed again" ok "$(as arcapw pw-list | grep -q "$ANA" && echo ok || echo gone)"
+check "Put Back's sheet named the sign-in, twice" 2 "$(g "grep -c 'Put back the sign-in .*ana.* for .*mail.example.com' /tmp/sgl/sheets.log" || true)"
+check "Delete's too" 2 "$(g "grep -c 'Delete the sign-in .*ana.* for .*mail.example.com' /tmp/sgl/sheets.log" || true)"
+check "no sheet came from any other uid" 0 "$(g "grep -vc '^uid=65020 ' /tmp/sgl/sheets.log" || true)"
+g "kill \$(cat /tmp/sgl/pid) 2>/dev/null; rm -f $SG"
 check "Passwords gets no app op" "status=1 body=" "$(as arcapw list)"
 check "an app gets no Passwords op" "status=1 body=" "$(as arcaapp1 pw-list)"
 check "the name under another publisher: nothing" "status=1 body=" "$(as arcapw2 pw-list)"

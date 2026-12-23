@@ -481,5 +481,12 @@ in a real arcad (both are mounted read-only now: `/etc/atrium`, not the
 one file, so arcad starts where no grant exists yet); and jaild refused
 arcad's `ARCA_PASSWORDS`. Review Lows: the manifest read is capped at
 1 MiB (8a85aeb82); the system grants could move to their own directory so
-arcad needn't see the rest of `/etc/atrium` (not done). Still only
-host-tested: a yes on Sigillum's sheet re-running exactly that request.
+arcad needn't see the rest of `/etc/atrium` (not done). Section 10 now also
+answers Sigillum's request (a stand-in, `arca/arcad/examples/sigillum-stand-in.rs`,
+on sigillumd's socket, answering yes, no or a too-weak yes from a file and
+logging the asking uid and the words): Show, Delete and Put Back each wait
+on the sheet, a no or a weak yes leaves everything as it was, a yes reruns
+exactly that request (that sign-in's value, not the other's; deleted to
+Recently deleted and put back), the words name the sign-in and its site,
+and only arcad's uid asked. The sheet's own drawing and passcode are
+Sigillum's checks, not this one. Not yet VM-run.

@@ -32,6 +32,8 @@
 //! arca-probe SOCK pw-list                      # as Passwords: the first page of sign-ins
 //! arca-probe SOCK pw-reveal ID                 # as Passwords: Show (waits for the sheet)
 //! arca-probe SOCK pw-delete ID                 # as Passwords: Delete (waits for the sheet)
+//! arca-probe SOCK pw-deleted                   # as Passwords: the first page of Recently deleted
+//! arca-probe SOCK pw-restore ID                # as Passwords: Put Back (waits for the sheet)
 //! arca-probe SOCK web-set-cookie TICKET METHOD PATH NAME VALUE ATTRS  # as a web courier: redeem, then Set-Cookie
 //! ```
 //!
@@ -146,6 +148,8 @@ fn main() -> ExitCode {
         "pw-list" => call(sock, pw_op::PW_LIST, &[]),
         "pw-reveal" => call(sock, pw_op::PW_REVEAL, &unhex(arg(3))),
         "pw-delete" => call(sock, pw_op::PW_DELETE, &unhex(arg(3))),
+        "pw-deleted" => call(sock, pw_op::PW_DELETED, &[]),
+        "pw-restore" => call(sock, pw_op::PW_RESTORE, &unhex(arg(3))),
         "lock" => {
             w.str(arg(3));
             call(sock, op::V_LOCK, &w.buf)
