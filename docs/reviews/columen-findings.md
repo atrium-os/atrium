@@ -3860,7 +3860,12 @@ Review of 2de36fe (no High). Asked for and built:
     where Vaahana is the more faithful: a copy to where interrupts
     are written is judged under the device's own number (Q-35 is
     QEMU's alone), and the device raises its pin whenever its
-    status stands with messages off. Not yet run on the box.
+    status stands with messages off. First run on the box (85607a7,
+    Vaahana 1187ad3 under KVM): 134 of 138, every boot ended as it
+    should and the trace checks held; the four that differed were
+    checks of what QEMU's translator does (a feature waived, memory
+    type ranges cleared at a processor's start, a rate that has to
+    be measured), now told apart by machine.
     Owed from Vaahana's own runs: the DMA test's step 37 must
     accept any function number of the group (an alias), and
     (Low) the kernel maps 512 KiB for each unit, which stops the
