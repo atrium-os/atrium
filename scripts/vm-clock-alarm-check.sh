@@ -23,6 +23,8 @@
 #   - Snooze on the card, pressed through frescod: praecod takes the press
 #     and answers Clock "Snooze"; the card goes;
 #   - a second alarm, Stop on its card: praecod answers "Stop";
+#   - alice's seat locked: Vestibulum's lock screen (as `_login`) listens,
+#     draws an alarm above its form, and Snooze there reaches Clock;
 #   - an app without the `alarms` grant is refused, loudly;
 #   - no panic in praecod, the shelf or Clock.
 # Screenshots and logs land in out-dir. Ends "clock-alarm: N failed".
@@ -41,7 +43,7 @@ ok() { echo "  ok $1"; }
 bad() { echo "  FAIL $1"; fails=$((fails+1)); }
 check() { [ "$2" = "$3" ] && ok "$1" || bad "$1: wanted [$2], got [$3]"; }
 logs() {
-    for f in frescod.log praecod.log shelf.log launch.log; do get /tmp/clk/$f "$OUT/$f" 2>/dev/null; done
+    for f in frescod.log praecod.log shelf.log launch.log vest.log; do get /tmp/clk/$f "$OUT/$f" 2>/dev/null; done
     get /var/log/atrium/portcullisd-clock.log "$OUT/portcullisd.log" 2>/dev/null
 }
 die() { bad "$1"; logs; echo "clock-alarm: $fails failed"; exit 1; }
@@ -58,6 +60,7 @@ xb() { (cd "$ROOT/$1" && RUSTFLAGS="$CROSS_RUSTFLAGS" cargo build -q --release -
 xb frescod "--bin frescod"
 xb forum-shelf "--bin forum-shelf"
 xb praeco "--bin praecod"
+xb vestibulum "--bin vestibulum"
 xb atrium-clock "--bin atrium-clock --bin clock"
 xb portcullis "-p portcullisd -p portcullis-cli -p opifex --bin portcullisd --bin portcullis --bin opifex"
 
@@ -66,7 +69,7 @@ B=/var/tmp/clk
 V "rm -rf $B; mkdir -p $B; chmod 755 $B"
 for b in "frescod/target/$TARGET/release/frescod" "forum-shelf/target/$TARGET/release/forum-shelf" "praeco/target/$TARGET/release/praecod" \
          "atrium-clock/target/$TARGET/release/atrium-clock" "atrium-clock/target/$TARGET/release/clock" "atrium-clock/atrium.toml" "scripts/clock-bundle.sh" \
-         "portcullis/target/$TARGET/release/portcullisd" "portcullis/target/$TARGET/release/portcullis" "portcullis/target/$TARGET/release/opifex"; do
+         "portcullis/target/$TARGET/release/portcullisd" "portcullis/target/$TARGET/release/portcullis" "portcullis/target/$TARGET/release/opifex" "vestibulum/target/$TARGET/release/vestibulum"; do
     scp -q $K -P 2222 "$ROOT/$b" root@localhost:$B/ || die "copy $b"
     [ "$(sha256sum "$ROOT/$b" | cut -d' ' -f1)" = "$(V "sha256 -q $B/$(basename $b)")" ] || die "$(basename $b) arrived damaged"
 done
@@ -259,6 +262,40 @@ STOP=$( [ -n "$BOX" ] && buttons "$OUT/clock-4-card.png" "$@" | sed -n 1p)
 wait_alog "alarm $T2 stop from Shelf uid $ALICE: status 0" 10 && wait_alog "alarm $T2: Stop" 10 && ok "Stop pressed: praecod answered Clock Stop" \
     || bad "stop: $(V "grep 'alarm $T2' $ALOG; tail -3 $SLOG" | tr '\n' ';')"
 shot 4 clock-5-stopped
+
+echo "=== locked: the lock screen draws the alarm"
+# Vestibulum as Ostiarius launches it (`_login`, org.atrium.vestibulum in
+# the registry), alice's seat locked (clock.md §5).
+V "pw usershow vlock >/dev/null 2>&1 || pw useradd vlock -u 50890 -d /nonexistent -s /usr/sbin/nologin; sed -i '' '/^50890 /d' $REG; printf '50890 _login org.atrium.vestibulum\n' >> $REG"
+V "printf 'alice\n' > /atrium/sockets/ostiarius/session-locked"
+shot 3 clock-6-locked-before
+V "daemon -f -o /tmp/clk/vest.log -u vlock env FRESCO_SOCK=/atrium/sockets/fresco/fresco.sock VESTIBULUM_ALARM_SOCKET=/atrium/sockets/praeco-alarm/praeco-alarm.sock RUST_LOG=info $B/vestibulum --lock alice </dev/null"
+wait_alog "uid 50890 listens for alarm cards" 30 && ok "the lock screen listens for alarm cards" || bad "the lock screen: $(V "tail -3 /tmp/clk/vest.log; tail -2 $ALOG" | tr '\n' ';')"
+shot 4 clock-7-lockscreen
+D4=$(due)
+CL alarm add "$D4" --label Secret >/dev/null
+i=0; while [ $i -lt 150 ] && [ "$(taken)" -lt 3 ]; do sleep 3; i=$((i+3)); done
+T4=$(V "sed -n 's/.*praecod: alarm \([0-9]*\) from org.atrium.clock for alice taken.*/\1/p' $ALOG | tail -1")
+[ -n "$T4" ] && [ "$T4" != "$T2" ] && ok "an alarm taken while locked ($T4)" || bad "no alarm while locked: $(V "tail -3 $ALOG" | tr '\n' ';')"
+shot 4 clock-8-lock-alarm
+# Vestibulum's window is the whole 1280x720 screen: "Alarm HH:MM" at
+# y 48, Stop and Snooze under it (centres 516,108 and 764,108).
+band() { python3 -I - "$@" <<'PY'
+import sys
+from PIL import Image, ImageChops
+a = Image.open(sys.argv[1]).convert("RGB"); b = Image.open(sys.argv[2]).convert("RGB")
+box = ImageChops.difference(a.crop((380, 40, 900, 130)), b.crop((380, 40, 900, 130))).convert("L").point(lambda v: 255 if v > 24 else 0).getbbox()
+print("yes" if box else "no")
+PY
+}
+check "the lock screen drew the alarm above the form" yes "$(band "$OUT/clock-7-lockscreen.png" "$OUT/clock-8-lock-alarm.png")"
+press 764 108
+wait_alog "alarm $T4 snooze from .* uid 50890: status 0" 10 && ok "Snooze on the lock screen: praecod took it from the lock screen" \
+    || bad "lock snooze: $(V "grep 'alarm $T4' $ALOG; tail -3 /tmp/clk/vest.log" | tr '\n' ';')"
+wait_alog "alarm $T4: Snooze" 10 && ok "and answered Clock Snooze" || bad "Clock's answer: $(V "grep 'alarm $T4' $ALOG" | tr '\n' ';')"
+shot 4 clock-9-lock-snoozed
+check "the alarm went from the lock screen" no "$(band "$OUT/clock-7-lockscreen.png" "$OUT/clock-9-lock-snoozed.png")"
+V "pkill -x vestibulum; : > /atrium/sockets/ostiarius/session-locked; sed -i '' '/^50890 /d' $REG"
 
 echo "=== without the grant"
 V "su -m alice -c 'portcullis policy revoke org.atrium.clock'" >/dev/null 2>&1
