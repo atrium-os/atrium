@@ -109,7 +109,8 @@ that entry or the whole job with words, never truncates silently.
 - **Sizes**: at most 1,000,000 entries listed (and the list pass over a
   compressed tar is held to the same ratio and silence bounds, AR-L1); each entry's bytes may not
   pass its declared size, and the whole job may not pass the space free in
-  the destination less 1 GiB, nor 64 GiB, nor 1,000 times the archive's
+  the destination less 1 GiB (less a quarter of it when under 4 GiB are
+  free), nor 64 GiB, nor 1,000 times the archive's
   own size once past 1 MiB (zip bombs); a nested archive is extracted as a
   file, never opened by itself.
 - **Frames** from the decoder: at most 1 MiB each, the list in pages of
@@ -269,7 +270,8 @@ recommended answer to each §9 question.
   any failure both are removed, and the entry is listed as unfinished
   with the reason.
 - Bounds: the bytes written stop at the smallest of `out_budget(archive)`,
-  the disk's free space less 1 GiB, and the caller's `at_most`. Past
+  the disk's free space less 1 GiB (a quarter of it under 4 GiB free:
+  the VM check's guest had 604 MiB free, and every file was refused), and the caller's `at_most`. Past
   that the job stops and says why.
 - Links, devices and the like are skipped with words. So is an encrypted
   entry, for now.

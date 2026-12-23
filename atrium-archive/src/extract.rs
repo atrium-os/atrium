@@ -135,8 +135,16 @@ impl Maker for Local {
     }
 }
 
-/// Space left free on the disk after extracting, at least.
+/// Space left free on the disk after extracting, at least: this, or a
+/// quarter of what is free when that is less ([`room`]).
 pub const KEEP_FREE: u64 = 1 << 30;
+
+/// What may be written on a disk with `free` bytes free, keeping `keep`
+/// free, or a quarter of `free` on a disk with less than 4 x `keep` free
+/// (a nearly full disk still takes a small archive).
+pub fn room(free: u64, keep: u64) -> u64 {
+    free.saturating_sub(keep.min(free / 4))
+}
 
 /// One extraction.
 pub struct Job<'a> {
@@ -241,7 +249,7 @@ pub fn extract_into(maker: &mut dyn Maker, job: &Job<'_>, src: &mut dyn Source, 
     let mut out = Outcome::default();
     let free = maker.free();
     let mut w = Writer::new(maker);
-    let limit = out_budget(job.archive_len).min(free.saturating_sub(job.keep_free)).min(job.at_most.unwrap_or(u64::MAX));
+    let limit = out_budget(job.archive_len).min(room(free, job.keep_free)).min(job.at_most.unwrap_or(u64::MAX));
     let mut done = 0u32;
     let indexes: Box<dyn Iterator<Item = u32>> = match job.pick {
         Some(p) => Box::new(p.iter().copied()),
@@ -314,7 +322,7 @@ fn into_file(dest: BorrowedFd<'_>, job: &Job<'_>, src: &mut dyn Source, cancel: 
         return Err("only a lone compressed file goes into one file".into());
     }
     let free = at::fstatvfs(dest).map(|v| v.f_bavail.saturating_mul(v.f_frsize)).unwrap_or(u64::MAX);
-    let limit = out_budget(job.archive_len).min(free.saturating_sub(job.keep_free)).min(job.at_most.unwrap_or(u64::MAX));
+    let limit = out_budget(job.archive_len).min(room(free, job.keep_free)).min(job.at_most.unwrap_or(u64::MAX));
     let mut out = Outcome { folder: base.clone(), ..Outcome::default() };
     match write_entry(dest, 0, e, limit, src, cancel) {
         Ok(n) => {
@@ -544,6 +552,13 @@ mod tests {
         assert_eq!(folder_name("..."), "Archive");
         assert_eq!(folder_name("a\u{202E}b\n.zip"), "ab");
         assert_eq!(folder_name(&"é".repeat(200)).len(), 254, "cut whole at 255 bytes");
+    }
+
+    #[test]
+    fn a_nearly_full_disk_keeps_a_quarter_free() {
+        assert_eq!(room(10 << 30, KEEP_FREE), 9 << 30, "1 GiB kept on a roomy disk");
+        assert_eq!(room(600 << 20, KEEP_FREE), 450 << 20, "a quarter kept on a nearly full one");
+        assert_eq!(room(0, KEEP_FREE), 0);
     }
 
     #[test]

@@ -506,7 +506,7 @@ Contacts' field the keys (frescod `OP_WINDOW_FOCUS_EMBED_AT`) and sends limend's
 nearest focusable in reading order (smallest y, then x) and wraps, not the first in
 tree order. contacts-ui has one widget, so `FocusIn` needs nothing more there.
 
-## 15. The deeper-path VM check (2026-12-23, not yet run)
+## 15. The deeper-path VM check (2026-12-23, PASSED 30/30)
 
 `scripts/vm-contacts-check.sh`: Contacts launched by the real portcullisd;
 Album in its own jail as `_album` with only `store` and `endpoint`
@@ -517,3 +517,9 @@ the nameless card said, decoded as `_contactsdec`; count, find, show,
 edit, export (vCard 4.0), delete and restore; root in Contacts' jail
 gets no answer from Album. The picker and the field (C3) need Mail in
 the VM and come in a second check.
+
+Passed 30/30 on run 4 (main 4f019eb2d, amd64 KVM guest; evidence
+`~/atrium-vm/evidence/contacts-2026-12-23-run4/` on girivs-ubuntu). Runs 1
+and 2 found Album's service exec path and argv[0] outside jaild's rules
+(acb70d6fe, d341f88ba); run 3's failures were the check's own (a card with
+only a phone is one Album keeps).
