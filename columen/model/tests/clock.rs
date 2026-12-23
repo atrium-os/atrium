@@ -249,7 +249,10 @@ fn a_deadline_is_on_the_timer_of_the_core_the_threads_time_is_on() {
 fn whatever_ends_a_wait_ends_its_deadline() {
     let mut w = world();
     for who in 0..3 {
-        assert_eq!(w.waits(who, 10 + who as u64), Ok(Waited::Waits));
+        assert_eq!(
+            w.waits(who, 10 + u64::try_from(who).unwrap()),
+            Ok(Waited::Waits)
+        );
     }
     assert_eq!(w.s.timer_of(0), Some(10));
     w.s.suspend(root(THREADS[0])).unwrap();
