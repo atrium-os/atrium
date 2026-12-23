@@ -118,3 +118,29 @@ app with no grant check, with `owner = _monstrator`. Fix: allow
 only when the peer is a person. Use the same test that `usage::viewer` and
 `home_of` use, a login user with a home, and refuse service uids. Add a host
 test for a service uid.
+
+### VM-run change sets: 4082ee85b, 33dfc067b, d341f88ba — 2026-12-23
+
+- **4082ee85b, the picture channel.** Mounting the document channel for Screenshot
+  or for an app with `screen-capture` does not let anything else arrive on it.
+  Every deliver path picks its target by the target's own declarations:
+  - OpenFile checks `app_opens(app, mime)`.
+  - OpenDownload resolves among the apps that declare the type.
+  - DeliverLink needs a grant whose `apps` list names the target.
+  - Calendar is fixed.
+  - Pictures use `pictures::route`, which takes a screen-capture app or a Screenshot
+    that is `installed_by_system`.
+  The channel is only a mailbox, so the id special case for Screenshot is
+  acceptable. `receives_pictures` is broader than `route`, because it checks only
+  the id and not `installed_by_system`, but all the extra case can get is an empty
+  channel. The borrow_mut splits are right.
+- **33dfc067b, Monitor Delete.** Confirm is bound to the instance the band named,
+  and only while it is still listed, and it is a fresh press. **MON-L5 (Low):**
+  `key()` acts on `kind.pressed()`, which includes Repeat. A key repeat carries a
+  zero activation (tactus_client `repeat()`), so if Enter is still held from
+  choosing "Quit App…" in the palette, the repeat takes the band
+  (`asking.take()`) and portcullisd refuses the zero press. The band closes and
+  nothing is quit. It is safe, but it looks broken. Act on Enter (and Delete)
+  only on `KeyEventKind::Down`, and add a test that a Repeat Enter leaves the band
+  open.
+- **d341f88ba / acb70d6fe, Album exec name.** Nothing to raise.
