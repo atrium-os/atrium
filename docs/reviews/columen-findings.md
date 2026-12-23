@@ -3581,10 +3581,12 @@ Review of 2de36fe (no High). Asked for and built:
     two where each read leaves a guest; **no time has been measured**,
     the box's firmware (OVMF) leaves the unit off. Owed with the
     first machine whose firmware leaves one on.
-  - **C-H5-5 (Low, mine, open):** the units are not handed to the
-    machine after the boot, the event log is off and the groups are
-    counted but not kept: all three come with `Attach`. Until then
-    a fault a blocked device causes is counted nowhere.
+  - **C-H5-5 (Low, mine, done with the later steps):** the units
+    were not handed to the machine after the boot, the event log was
+    off and the groups were counted but not kept. All three are
+    built since (the units and groups with `Attach`, the log with
+    H5-10): a fault a blocked device causes is counted in the
+    unit's `Seen`.
   - **C-H5-6 (Low, closed):** the loader's second walk, after the
     firmware is left, said nothing. It says its count now; a
     function that keeps the bit is still the kernel's to stop for.

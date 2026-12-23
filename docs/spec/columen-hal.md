@@ -1130,6 +1130,108 @@ that the IOMMU's own function can be left out of the kernel's mapping too;
 (3) is one more look enough, or should the kernel's half be looked at again
 whole after the region is built.
 
+**H5-16. Interrupts for drivers: a design note, before any code** (asked by
+the review of 2b7ce15; its eight questions in order). Until this is built
+every device interrupt is refused (H5-9) and nothing here changes that for a
+device nobody made a handler for.
+
+1. *Whose the entries are.* One interrupt table per **group**, as a domain is
+   per group: the functions of a group cannot be told apart by the unit
+   (H5-14), so every number the group speaks under points to the one table.
+   The table is the kernel's memory, a page for each group that is given out,
+   taken with the units' memory at boot and out of the kernel proper's reach;
+   only the hardware layer writes it. The vector and the core are chosen by
+   the kernel alone. A driver names an index of its own group and a core it
+   would like; it never sees or names a vector.
+2. *Vectors.* Each core has its own 256. Never given out: 0 to 31 (the
+   processor's), 0x20 to 0x2f (where the old controllers' lines would
+   arrive), 0xf0 to 0xff (the kernel's: serving another core, the timer to
+   come, errors, the spurious vector). Open to handlers: 0x30 to 0xef on
+   each core, 192, each (core, vector) given to one handler at a time and
+   kept in that core's own page so that an arrival is looked up without a
+   search. When a core has none left the call says so (`NoMemory` is wrong
+   for it: a new error, `NoVector`) and the caller may ask for another core.
+3. *Binding.* `IrqControl.IssueHandler(untyped, device, index, slot)` makes an
+   IRQHandler from the caller's memory for entry `index` of the group whose
+   **Device** capability is given (write right): a handler is a child of
+   that Device in the derivation tree. One handler per (group, index):
+   `AlreadyBound` otherwise. `SetNotification` names where arrivals go;
+   only then, and only once a (core, vector) is had, is the entry written
+   enabled. Deleting the handler writes its entry disabled, tells every unit
+   to read the group's table again (`INVALIDATE_INTERRUPT_TABLE` for each
+   number of the group) and waits (`COMPLETION_WAIT`) exactly as `Detach`
+   does: the handler's memory, its index and its (core, vector) are held by
+   the record until every unit has answered. An interrupt the core had
+   already taken in may still arrive afterwards at a vector that is then
+   nobody's: in the open range that is counted and acknowledged, not a stop
+   (today any interrupt nothing asked for stops the machine; outside the
+   open range it still does). Deleting or revoking the Device takes all of
+   the group's handlers with it (they are below it), each entry disabled,
+   one invalidation and one wait for the group; `IssueDevice` is `Busy`
+   until it is answered, as now, and a Device issued again starts with an
+   empty table.
+4. *Who writes the device's message address and data.* The driver or the bus
+   service, through the device's configuration space or its own registers:
+   the address every such interrupt has (0xfee0_0000) and, as data, the
+   index. The kernel writes nothing of a device's. Nothing a device sends
+   can name another group's entry: the unit looks the data up in the table
+   its *own number* points to, an index beyond the table's length or at a
+   disabled entry is refused, and so the worst a device can do with a
+   message table of its own (MSI-X, in memory its driver holds) is fire the
+   handlers of its own group. A write to any other address is a transfer and
+   goes through its domain.
+5. *Only looked-up interrupts.* A group with a handler has interrupt control
+   "looked up in the table"; without one it stays "refused". An entry is
+   only ever: enabled, fixed delivery, one core by its number, one vector.
+   Never set in an entry or a device's table entry: the pass bits for INIT,
+   NMI, ExtINT and the two local pins, lowest-priority delivery, and nothing
+   is ever passed on as the device sent it. A refused interrupt is logged
+   by the unit and counted with the refused accesses (H5-10).
+6. *The I/O interrupt controller.* Its pins speak under the controller's
+   own number (the firmware's table names it). That number gets its own
+   table, written only by the kernel, empty until a handler for a pin
+   exists. Handlers for pins come after message interrupts, as a step of
+   their own: `IssueHandler` for a line needs no Device, the kernel writes
+   the pin's word and the table's entry, and a level-triggered line is
+   masked at the controller when it fires until `Ack` (kernel spec §7.1). A
+   machine whose table does not name the controller's number has no pin
+   handlers, said at boot. The timer's number (HPET) is never given out.
+7. *A storm.* As the kernel spec has it (§7.1): an arrival sets the
+   handler's notification, which holds one bit however often it is set, so
+   repeats wake nobody; each arrival costs one short entry on the core it
+   targets. Masking a message interrupt until `Ack` would cost a table
+   write, an invalidation and a wait for each interrupt, with the kernel's
+   lock: not done. Instead each handler counts arrivals in a period, and
+   over its limit (fixed in this version) the kernel writes the entry
+   disabled and tells the units, without waiting; the handler is then
+   *stormed*, the notification is set once more, and `Ack` says so and
+   enables the entry again. So a device costs its target core at most the
+   limit of entries a period. The entry of an interrupt takes the kernel's
+   lock like any other; that cost is stated, not hidden, until the lock is
+   split.
+8. *Model and lockstep.* The model gets, per group, its entries (index to
+   handler, enabled or not, core and vector), and the units' remembered copy
+   of each, as it has for a group's domain; a record names the groups whose
+   tables changed, and the rule is the one for domains: nothing an entry
+   named (the handler's memory, its index, its core and vector) is reused
+   while a unit may still act on the old entry. A device firing an index is
+   a step of the model: delivered to the handler the units remember, or
+   refused. Lockstep compares that with the mock at every firing. Plants: a
+   delete that skips the invalidation (a stale entry delivers to memory
+   reused), a (core, vector) given out again before the answer, an entry
+   left enabled when its Device went, an index taken from another group.
+
+*Open in this note.* (a) Entry width: the narrow entry holds a core number
+of 8 bits, the wide one (where the unit has both the wide format and the
+x2APIC feature) 32. The kernel would use the wide where it can and
+otherwise give device interrupts only to cores numbered below 255, said at
+boot; the bit positions are to be read in two independent sources before
+code, as for the status register. (b) How many entries a group gets: 64
+proposed (a device with a queue per core wants more on a large machine;
+256 fit the page with wide entries). (c) Whether `SetAffinity` on a live
+handler is "new entry, invalidate, wait, free the old vector" (proposed) or
+refused in the first version.
+
 **H5-7 as built** (model, `columen-core`, lockstep; the hardware layer's part
 is not written yet). Three things differ from the note above, and each is for
 the review.
