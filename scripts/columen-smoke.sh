@@ -3,14 +3,16 @@
 #
 # Usage: sh scripts/columen-smoke.sh
 #
-# The machine is Vaahana under KVM wherever there is KVM (Shankar,
-# 2026-12-23: Columen uses Vaahana, not QEMU). Vaahana is found as
-# scripts/lib/vaahana-env.sh finds it (VAAHANA_BIN, VAAHANA_HOME, the
-# sibling checkout) with its own firmware. Where there is no KVM, as in
-# a cloud session, the run falls back to QEMU's translator and says so:
-# that is a check before the real one, not evidence, until Vaahana's
-# software machine boots Columen. COLUMEN_VMM=vaahana or =qemu chooses
-# by hand.
+# The machine is Vaahana (Shankar, 2026-12-23: Columen uses Vaahana,
+# not QEMU): under KVM where there is KVM, and as Vaahana's software
+# machine where there is none, as in a cloud session, whose run is a
+# check of the script and the boot and no evidence of what a
+# processor does. Vaahana is found as scripts/lib/vaahana-env.sh
+# finds it (VAAHANA_BIN, VAAHANA_HOME, the sibling checkout), its
+# firmware by VAAHANA_UEFI_X86 or beside it. Only where no Vaahana is
+# found and there is no KVM does the run fall back to QEMU's
+# translator, and says so. COLUMEN_VMM=vaahana or =qemu and
+# COLUMEN_ACCEL=kvm or =soft choose by hand.
 #
 # What follows is about the QEMU run.
 # A smoke boot shows that the loader and the kernel's boot work on
@@ -32,7 +34,17 @@ gate_begin columen-smoke 138
 
 VMM="${COLUMEN_VMM:-}"
 if [ -z "$VMM" ]; then
-    if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then VMM=vaahana; else VMM=qemu; fi
+    if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+        VMM=vaahana
+    elif [ -n "${VAAHANA_BIN:-}" ] || (. "$ROOT/scripts/lib/vaahana-env.sh" && vaahana_resolve_bin >/dev/null 2>&1); then
+        VMM=vaahana
+    else
+        VMM=qemu
+    fi
+fi
+ACCEL="${COLUMEN_ACCEL:-}"
+if [ -z "$ACCEL" ]; then
+    if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then ACCEL=kvm; else ACCEL=soft; fi
 fi
 case "$VMM" in
     vaahana)
@@ -42,7 +54,11 @@ case "$VMM" in
         VAAHANA_UEFI_X86="${VAAHANA_UEFI_X86:-$(vaahana_resolve_uefi vaahana-uefi-x86.fd)}" \
             || gate_abort "no vaahana-uefi-x86.fd found (VAAHANA_UEFI_X86, VAAHANA_UEFI_DIR)"
         [ -f "$VAAHANA_UEFI_X86" ] || gate_abort "no firmware at $VAAHANA_UEFI_X86"
-        echo "columen-smoke: Vaahana under KVM: $VAAHANA_BIN"
+        case "$ACCEL" in
+            kvm) echo "columen-smoke: Vaahana under KVM: $VAAHANA_BIN" ;;
+            soft) echo "columen-smoke: Vaahana's software machine, a check and not evidence of a processor: $VAAHANA_BIN" ;;
+            *) gate_abort "COLUMEN_ACCEL is kvm or soft, not $ACCEL" ;;
+        esac
         ;;
     qemu)
         OVMF_DIR="${OVMF_DIR:-/usr/share/OVMF}"
@@ -108,7 +124,7 @@ boot() {
         # as QEMU has it; a reset ends the run; Vaahana's own timeout
         # ends a run that hangs with 124, as `timeout` does.
         # shellcheck disable=SC2086
-        timeout 180 "$VAAHANA_BIN" x86-sys --accel kvm --firmware "$VAAHANA_UEFI_X86" \
+        timeout 180 "$VAAHANA_BIN" x86-sys --accel "$ACCEL" --firmware "$VAAHANA_UEFI_X86" \
             --pci --smp "$CORES" --mem "${MEMORY_MB}M" --serial stdio --esp "$1" \
             --exit-port --no-reboot --timeout 150 --cpu="$CPU" ${EXTRA:-} \
             < /dev/null > "$RUN/serial.raw" 2>&1 || code=$?
@@ -263,8 +279,10 @@ done
 # measured against the power management timer the firmware names.
 # Under KVM the hypervisor says it.
 if [ "$VMM" = vaahana ]; then
-    check "the time counter's rate is the one the hypervisor says" 1 \
-        "$(has '^columen: the time counter counts [1-9][0-9]\{7,10\} times a second, the hypervisor says$')"
+    # The software machine also gives the rate as a processor does,
+    # which the kernel takes first.
+    check "the time counter's rate is the one the machine says" 1 \
+        "$(has '^columen: the time counter counts [1-9][0-9]\{7,10\} times a second, the \(hypervisor\|processor\) says$')"
 else
     check "the time counter's rate was measured against the power management timer" 1 \
         "$(has '^columen: the time counter counts [1-9][0-9]\{7,10\} times a second, measured against the power management timer$')"

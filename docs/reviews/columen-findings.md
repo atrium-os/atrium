@@ -3893,6 +3893,10 @@ Review of 2de36fe (no High). Asked for and built:
     type ranges cleared at a processor's start, a rate that has to
     be measured), now told apart by machine: 138 of 138 twice at
     dafc14d (logs `~/atrium-vm/columen-h4/committed-dafc14d/`).
+    In the cloud, where there is no KVM, the script runs Vaahana's
+    software machine (`--accel soft`, Vaahana 07fb5db): 138 of 138,
+    called a check of the script and the boot and no evidence of a
+    processor. QEMU is used only where no Vaahana is found.
     Owed from Vaahana's own runs: the DMA test's step 37 must
     accept any function number of the group (an alias), and
     (Low) the kernel maps 512 KiB for each unit, which stops the
