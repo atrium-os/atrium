@@ -326,5 +326,5 @@ check "no panic" 0 "$(V "grep -c panicked $PLOG $T/frescod.log $T/scrinium.log $
 logs
 
 echo "=== clean up"
-V "pkill -f /bin/scrinium; sleep 2; pkill -x forum-wm; pkill -x frescod; pkill -x portcullisd; pkill -x limend; for m in \$(mount -p | awk '\$2 ~ \"^$RF/\" {print \$2}' | sort -r); do umount -f \$m; done; $JC $JS remove $JF >/dev/null 2>&1; rm -rf $T; true"
+V "pkill -f /bin/scrinium; sleep 2; pkill -x forum-wm; pkill -x frescod; pkill -x portcullisd; pkill -x limend; for m in \$(mount -p | awk '\$2 ~ \"^$RF/\" {print \$2}' | sort -r); do umount -f \$m; done; $JC $JS remove $JF >/dev/null 2>&1; test -z \"\$(mount -p | awk '\$2 ~ \"^$RF/\"')\" && rm -rf $RF; rm -rf $T; true"
 gate_end
