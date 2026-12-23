@@ -4055,6 +4055,16 @@ Review of 2de36fe (no High). Asked for and built:
     at a touch of memory; the rule that a thread with a revoke
     can run, which a thread out of time need not). 21 of 22
     planted faults found; the one not found is named there.
+  - **C-T-7 built (mine, 2026-12-24; not reviewed).** Hal spec
+    §10z. `tsc-deadline` is not asked for any more; where the
+    boot processor lacks it the cores' timers count down, at a
+    rate measured three times at boot (within one part in 64,
+    the lowest kept, else the boot stops), set so that they are
+    late and never early. `CPUID` stands between the write of
+    the deadline mode and the first count. An image that hides
+    the processor's bit passes every timer test of the boot
+    test; a planted fault hangs it. Not shown on a processor
+    itself.
   - **Review of a257dd7 (reviewer, 2026-12-24; no High).** C-B-3
     closed. No unbounded gain by drawing interrupts: what is not
     charged is the kernel's handling time, about four arrivals

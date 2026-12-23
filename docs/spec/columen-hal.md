@@ -840,7 +840,11 @@ entry with the unit judging it (shown under KVM since C-H5-25);
 a unit the firmware left on goes by nothing of the firmware's tables
 after `forget_all` (C-H5-24); the layout of the device table entry's interrupt word
 and of an interrupt table entry (H5-16), which only Vaahana's unit has
-read.
+read; the timer that counts down (§10z) on the processor itself: that
+its rate measures the same three times, how late a deadline is by it,
+and that it goes on counting where a core halts (the processor must
+say so, CPUID leaf 6 EAX bit 2, before any idle state deeper than a
+halt is used: a gate on that step).
 
 **One emulator, since 2026-12-23.** The boot test ran under QEMU as well
 until the step that delivers a device's interrupt; QEMU's AMD IOMMU was a
@@ -4045,9 +4049,7 @@ layer gives it the time and one timer for each core.
 - **Not built:** the rate page (C-T-2): a program reads the counter's rate from the
   boot information's header and the counter itself with `RDTSC`. `Recv`/`Call`
   deadlines (no such traps yet). A timer for a processor without TSC-deadline
-  (owed on a real machine, §5d; review finding C-T-7: AMD processors are not known to
-  have the mode, KVM emulates it, so this is needed before any native boot, with the
-  fence between the mode's write and the first count). The kernel's time as counter
+  (review finding C-T-7; built since, §10z). The kernel's time as counter
   plus an offset set at resume (C-T-8: a gate on any suspend path). Budgets (kernel
   spec §8.2): nothing takes the core from a thread yet.
 
@@ -4141,12 +4143,66 @@ host that was not idle, and `uncounted` now sets every core's want again on the
 way out of an interrupt, so the next run measures that path apart before
 anything is said of it.
 
-**Not built here.** A timer for a processor without TSC-deadline (C-T-7): such a
-processor is refused at boot by name (`tsc-deadline` is a feature the loader
-asks for), so nothing runs wrongly on it, and nothing runs. The box's own
-processor (Ryzen 9 9900X) does not list `tsc_deadline_timer`; KVM gives it to
-the guest. So Columen does not boot on that machine itself until the one-shot
-timer is built. Next step.
+**Not built here** when this was written: a timer for a processor without
+TSC-deadline (C-T-7). The box's own processor (Ryzen 9 9900X) does not list
+`tsc_deadline_timer`; KVM gives it to the guest. §10z has it.
+
+### 10z. As built (a timer that counts down, for a processor without TSC-deadline, 2026-12-24)
+
+Review finding C-T-7. `tsc-deadline` is no longer a feature the boot asks for
+(`features::UNASKED`; the smoke build no longer waives it either): the kernel
+uses that timer where the boot processor has it and the local controller's
+count-down timer where not. Every core's timer is set the way the boot
+processor's is; a processor that lacks the mode the boot processor uses is
+left out as before.
+
+- **The mode.** `apic::timer_once`: the count stopped, the divider at 16 and read
+  back, the timer's vector with no mode bits (once) and read back. `apic::timer`
+  (the other kind) is now followed by a `CPUID`, an instruction the processor
+  waits for, between the write that chose the mode and the first count: neither
+  that write nor the count's is one it waits for.
+- **The rate** is said by no processor. `once_measured` at boot, on the boot
+  processor: with the timer masked, three times, it counts down from all ones
+  while the time counter makes a hundredth of a second's counts (a bounded
+  number of looks), the count read before the counter's last reading so that the
+  rate comes out lower, never higher. The three must be within one part in 64;
+  the lowest is kept, as counts of the timer for 2^32 of the counter's
+  (`apic::once_rate`, rounded down, one word in `Facts`, `Setup` and `Machine`).
+  Three that differ, a timer that does not count, or a counter whose own rate is
+  not known: the boot stops (`Stopped::NoTimer`). Never a guess.
+- **Setting it.** `Machine::timer` reads the counter, takes what lies between
+  now and the count that is meant, and writes `once_count`: that times the
+  rate, rounded up and one more, so that the interrupt comes at the count or
+  after it. Never nought for a count (nought stops the timer and is what none
+  is): a count that has come is one. At most what the register holds (about a
+  minute at a thousand million a second): a count further ahead interrupts
+  early, the kernel finds nothing due and sets it again, as for any interrupt
+  of the timer with nothing due. `columen-core` knows nothing of the kind of
+  timer.
+- **One rate for all cores**, the boot processor's: the controllers' timers of
+  one machine count from one clock. Not checked on the others.
+
+Checks. Kernel test
+`a_processor_whose_timer_counts_down_has_its_rate_measured_or_stops_the_boot`
+(the rate within a part in ten thousand below the exact one; every write to the
+timer's registers in order; the other kind's register never written; three that
+differ, a timer that stands, a counter of unknown rate each stop the boot). Hal
+test `a_timer_that_counts_down_is_set_from_what_lies_ahead` (late, never early,
+for rates that do not divide). The boot test has an image that takes the
+processor to have no TSC-deadline whatever it says (`--smoke-once`: the bit is
+taken out of what `CPUID` answers): it says how the timers are set, and the
+waits with a deadline and the threads that lose their core by a budget pass on
+this core and on another. Six checks; the boot test has 169. Planted: a timer
+that is always written nought hangs that image at its first wait with a
+deadline.
+
+**On Vaahana's software machine** 169 of 169; the rate measured there is
+6,430,052 for 2^32 (a clock of 24 million a second against a counter of a
+thousand million, about a part in five hundred low). A check, not evidence of
+a processor's timer.
+
+**Not shown anywhere yet:** this timer on a processor itself (§5d list). Under
+KVM the image shows the hypervisor's emulation of it.
 
 ## 11. How it is checked
 

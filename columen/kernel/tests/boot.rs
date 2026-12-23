@@ -363,6 +363,14 @@ struct Machine {
     /// is read.
     times: [u64; 3],
     time_reads: Cell<usize>,
+    /// A processor whose count of time goes on by the first at every
+    /// reading, and whose timer that counts down makes the second
+    /// counts in a thousand of those, and in every measurement after
+    /// the first the third more.
+    ticks: Option<(u64, u64, u64)>,
+    ticked: Cell<u64>,
+    /// When the timer was last started, and how often.
+    ticking: Cell<(u64, u64)>,
     reloads: u32,
     /// How many stores had been made when the root was loaded again.
     stores_at_reload: usize,
@@ -503,6 +511,12 @@ impl Registers for Machine {
                 assert_eq!(base & (apic::ENABLED | apic::X2), apic::ENABLED | apic::X2);
                 u64::from(self.apic)
             }
+            apic::msr::CURRENT if self.ticks.is_some() => {
+                let (_, per, more) = self.ticks.unwrap_or((0, 0, 0));
+                let (since, starts) = self.ticking.get();
+                let gone = (self.ticked.get() - since) * (per + more * (starts - 1)) / 1000;
+                u64::from(u32::MAX) - gone
+            }
             n if controllers(n) => self.controller.get(&n).copied().unwrap_or(0),
             n if compared(n) => *self
                 .ranges
@@ -522,6 +536,10 @@ impl Registers for Machine {
                 }
             }
             n if controllers(n) => {
+                if n == apic::msr::INITIAL && value != 0 {
+                    let (_, starts) = self.ticking.get();
+                    self.ticking.set((self.ticked.get(), starts + 1));
+                }
                 self.controller_writes.push((n, value, self.loaded.len()));
                 let lost = if n == apic::msr::BASE {
                     self.controller_lost
@@ -652,6 +670,10 @@ impl Platform for Machine {
         Some(r)
     }
     fn time(&self) -> u64 {
+        if let Some((step, _, _)) = self.ticks {
+            self.ticked.set(self.ticked.get() + step);
+            return self.ticked.get();
+        }
         let n = self.time_reads.get();
         self.time_reads.set(n + 1);
         self.times[n]
@@ -947,6 +969,9 @@ fn machine_with_tables_at(map: &[Region], processors: u8, acpi: u64) -> Machine 
         seeds: 0,
         times: [0; 3],
         time_reads: Cell::new(0),
+        ticks: None,
+        ticked: Cell::new(0),
+        ticking: Cell::new((0, 0)),
         reloads: 0,
         stores_at_reload: 0,
         loaded: Vec::new(),
@@ -1851,6 +1876,100 @@ fn registers_above_the_processors_address_bits_stop_the_boot() {
     assert!(!log.contains("boot ok"));
 }
 
+/// A processor whose timer cannot be set by a count of the time
+/// counter (review finding C-T-7): the kernel boots all the same,
+/// with the timer that counts down, whose rate it measures three
+/// times against the counter and takes the lowest of. A rate that
+/// does not measure the same, or a counter whose own rate nobody
+/// knows, stops the boot: a timer is never set by a guess.
+#[test]
+fn a_processor_whose_timer_counts_down_has_its_rate_measured_or_stops_the_boot() {
+    let with = |ticks: Option<(u64, u64, u64)>, leaf: bool| {
+        let mut m = machine(&usual_map(), 2);
+        m.lacks = Some((1, 2, 1 << 24));
+        m.ticks = ticks;
+        if leaf {
+            // Three thousand million counts a second.
+            m.time_leaf = Some([2, 250, 24_000_000, 0]);
+        }
+        let (booted, log) = run(&mut m);
+        (booted, log, m)
+    };
+    // Twenty counts of the timer in a thousand of the counter.
+    let (booted, log, m) = with(Some((1000, 20, 0)), true);
+    let b = booted.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
+    let rate = b.facts.once.expect("a rate").get();
+    let exact = (20u64 << 32) / 1000;
+    assert!(
+        rate <= exact && exact - rate < exact / 10_000,
+        "{rate} {exact}"
+    );
+    assert!(log.contains(&format!(
+        "columen: the processor's timer cannot be set by a count of the time counter: it counts down, {rate} counts for 2^32 of the counter's"
+    )));
+    assert!(log.contains(
+        "columen: each core's timer interrupts when its count has run down; none is set yet"
+    ));
+    assert!(!log.contains("tsc-deadline") && !log.contains("SMOKE"));
+    // Each measurement was a hundredth of a second of the counter.
+    assert!(m.ticked.get() >= 3 * 30_000_000);
+    // The timer was masked while it was measured, three times from
+    // the top, and is left stopped, divided by sixteen, unmasked at
+    // the kernel's vector. The other kind's register is never
+    // written.
+    let timer: Vec<(u32, u64)> = m
+        .controller_writes
+        .iter()
+        .filter(|w| {
+            [
+                apic::msr::TIMER,
+                apic::msr::INITIAL,
+                apic::msr::DIVIDE,
+                apic::msr::DEADLINE,
+            ]
+            .contains(&w.0)
+        })
+        .map(|w| (w.0, w.1))
+        .collect();
+    let vector = u64::from(columen_hal::x86_64::TIMER_VECTOR);
+    let top = (apic::msr::INITIAL, u64::from(u32::MAX));
+    let stop = (apic::msr::INITIAL, 0);
+    let set = |masked: u64| {
+        [
+            stop,
+            (apic::msr::DIVIDE, 3),
+            (apic::msr::TIMER, vector | masked),
+        ]
+    };
+    // (First masked with every local vector, as the controller is
+    // turned on.)
+    let mut want = vec![(apic::msr::TIMER, apic::MASKED)];
+    want.extend(set(apic::MASKED));
+    want.extend([top, stop, top, stop, top, stop]);
+    want.extend(set(0));
+    assert_eq!(timer, want);
+    // The lowest of three that agree.
+    let (booted, log, _) = with(Some((1000, 2000, 10)), true);
+    let b = booted.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
+    let rate = b.facts.once.expect("a rate").get();
+    let exact = (2000u64 << 32) / 1000;
+    assert!(
+        rate <= exact && exact - rate < exact / 10_000,
+        "{rate} {exact}"
+    );
+    // Three that do not: one part in forty apart.
+    let (booted, log, _) = with(Some((1000, 2000, 50)), true);
+    assert!(matches!(booted, Err(Stopped::NoTimer)), "{log}");
+    assert!(log.contains("STOP the timer's rate does not measure the same three times"));
+    // A timer that does not count at all.
+    let (booted, log, _) = with(Some((1000, 0, 0)), true);
+    assert!(matches!(booted, Err(Stopped::NoTimer)), "{log}");
+    // And a counter whose rate nobody says.
+    let (booted, log, _) = with(Some((1000, 20, 0)), false);
+    assert!(matches!(booted, Err(Stopped::NoTimer)), "{log}");
+    assert!(log.contains("STOP the timer counts down and the time counter's rate is not known"));
+}
+
 #[test]
 fn a_processor_that_lacks_a_feature_stops_the_boot_before_anything_is_written() {
     let mut m = machine(&usual_map(), 4);
@@ -1951,10 +2070,10 @@ fn a_smoke_build_says_what_it_runs_without_and_waives_nothing_else() {
         }
     }
     let mut m = Smoke(machine(&usual_map(), 2));
-    m.0.lacks = Some((1, 2, 1 << 24));
+    m.0.lacks = Some((0x8000_0007, 3, 1 << 8));
     let mut log = String::new();
     let b = boot(&mut m, &mut log, HANDOVER).unwrap_or_else(|e| panic!("{e:?}\n{log}"));
-    assert!(log.contains("SMOKE BUILD, NOT A KERNEL TO RUN: processor lacks tsc-deadline, waived"));
+    assert!(log.contains("SMOKE BUILD, NOT A KERNEL TO RUN: processor lacks invariant-tsc, waived"));
     // A build that runs without the compacted form of saved
     // registers never uses it, whether or not the processor has it:
     // the standard form's size, its first state without the mark,
@@ -2830,6 +2949,7 @@ mod first_cell {
                 functions: None,
                 watches: None,
                 interrupts: None,
+                once: None,
             },
         )
         .unwrap()
@@ -3684,6 +3804,7 @@ mod first_cell {
                 functions,
                 watches,
                 interrupts,
+                once: None,
             },
         )
         .unwrap();
@@ -4894,6 +5015,7 @@ mod first_cell {
                 functions: None,
                 watches: None,
                 interrupts: None,
+                once: None,
             },
         )
         .unwrap()
@@ -5356,6 +5478,7 @@ mod first_cell {
                 functions: None,
                 watches: None,
                 interrupts: None,
+                once: None,
             },
         )
         .unwrap();
@@ -5603,6 +5726,7 @@ mod first_cell {
                 functions: None,
                 watches: None,
                 interrupts: None,
+                once: None,
             },
         )
         .unwrap();
@@ -6259,6 +6383,7 @@ fn expect<'a>(b: &Booted<Memory>, alike: &'a Likeness) -> Expect<'a> {
         calls: b.facts.calls,
         extended: b.facts.extended,
         alike,
+        once: false,
     }
 }
 
