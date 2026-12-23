@@ -3826,7 +3826,11 @@ Review of 2de36fe (no High). Asked for and built:
       (`every_short_sequence_of_signals_waits_and_revokes_keeps_the_rules`),
       with the rules of a signal and a wait checked after each call.
       It finds the seven of the eight plants that its calls can
-      reach (the eighth is the wait begun under a revoke).
+      reach. The eighth is the wait begun under a revoke: the
+      enumeration's revoke runs to its end in the one call, so no
+      state of it has memory that is still being taken back; the
+      test `nobody_begins_to_wait_at_memory_being_taken_back` and
+      the lockstep walk, whose revokes are cut short, reach it.
     - In `columen-core` (`core/src/notify.rs`, not yet reviewed):
       the word and the one waiter are two words of the object, the
       thread names the notification back (`Waiting::Notified`), both
@@ -3845,6 +3849,16 @@ Review of 2de36fe (no High). Asked for and built:
       wait, bits lost with a waiter sent away, the badge not used).
       The walk mints no badged notification capability and rarely
       takes a waiter's capability away: that is why it missed them.
+    - **C-N-2 (Low, by the review of 56f17dd, which found nothing
+      above Low; closed in the tests):** four plants were found only
+      by one hand case. The walk now mints badged capabilities to
+      notifications (badges 0, 1 and the top bit), moves or deletes
+      the capability a thread waits through, and then mostly makes
+      the signal or the wait that meets the stranded waiter; it must
+      have seen a badge's bit kept, a signal that sent a waiter away
+      and a wait that took a place. After every step: a notification
+      has a waiter only while its word is 0, and that waiter names
+      it back. Without the hand case the suite finds all nine.
     - Open: `Busy` is not used (a second waiter gets `AlreadyBound`);
       the two traps in `kernel/src/call.rs`, which need what no call
       has yet: a thread that leaves its core in a call and gets its

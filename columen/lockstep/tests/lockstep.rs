@@ -284,6 +284,12 @@ struct Seen {
     signals_woke: u64,
     waits_begun: u64,
     bits_kept: u64,
+    /// Steps after which a notification held a bit only a badge gives.
+    badge_kept: u64,
+    /// Signals that sent a waiter away, and waits that took the
+    /// place of one that could no longer be served.
+    signal_sent_away: u64,
+    wait_took_place: u64,
     cancelled: u64,
     peer_gone: u64,
     sent_away: u64,
@@ -1677,9 +1683,12 @@ impl World {
             // The answer is whether a thread was woken; who was sent
             // away and what the word holds is compared after.
             Op::Signal(via) => (
-                from_model(self.model.signal(*via), |how| {
-                    matches!(how, columen_model::Signalled::Woke(_))
-                }),
+                {
+                    let how = self.model.signal(*via);
+                    self.seen.signal_sent_away +=
+                        u64::from(matches!(how, Ok(columen_model::Signalled::SentAway(_))));
+                    from_model(how, |how| matches!(how, columen_model::Signalled::Woke(_)))
+                },
                 from_kernel(self.kernel.signal(self.name(*via)), |how| {
                     matches!(how, columen_core::Signalled::Woke(_))
                 }),
@@ -1687,9 +1696,19 @@ impl World {
             // The answer is whether the thread waits now.
             Op::Wait(t, at, block) => (
                 if *block {
-                    from_model(self.model.wait_at(*t, *at), |how| {
-                        how == columen_model::Waited::Waits
-                    })
+                    let notified = |w: &World| {
+                        let waits =
+                            |t: &ObjId| matches!(w.model.wait_of(*t), Some(Wait::Notified { .. }));
+                        w.threads().iter().filter(|t| waits(t)).count()
+                    };
+                    let before = notified(self);
+                    let how = self.model.wait_at(*t, *at);
+                    // One more waits, and as many as before do: one
+                    // was sent away for it.
+                    self.seen.wait_took_place += u64::from(
+                        how == Ok(columen_model::Waited::Waits) && notified(self) == before,
+                    );
+                    from_model(how, |how| how == columen_model::Waited::Waits)
                 } else {
                     from_model(self.model.poll_at(*t, *at), |_| false)
                 },
@@ -2109,7 +2128,18 @@ impl World {
                         self.model.waiter_of(ObjId(id)).map(|t| self.headers[&t.0]),
                         "waiter: {ctx}"
                     );
+                    // A thread waits only at an empty word, and
+                    // names the notification back.
+                    if let Some(waiter) = h.waiter(mem, KEYS).unwrap() {
+                        assert_eq!(bits, 0, "a waiter at a word with bits: {ctx}");
+                        assert_eq!(
+                            waiter.wait(mem, KEYS).unwrap(),
+                            Some(Waiting::Notified(h)),
+                            "the waiter names another: {ctx}"
+                        );
+                    }
                     self.seen.bits_kept += u64::from(bits != 0);
+                    self.seen.badge_kept += u64::from(bits >> 63 != 0);
                 }
                 Kind::SchedContext => {
                     assert_eq!(
@@ -5361,10 +5391,57 @@ fn wait_op(w: &World, rng: &mut Rng) -> Op {
             c.is_some_and(|c| o.map_or(c.kind == Kind::Endpoint, |o| c.obj == o))
         }
     };
+    // A thread waits at a notification through a capability that is
+    // gone: more often than not the next call is the signal that
+    // sends it away or the wait that takes its place (C-N-2).
+    let broken: Vec<ObjId> = threads
+        .iter()
+        .filter_map(|t| match w.model.wait_of(*t) {
+            Some(Wait::Notified { notification, at }) if at.addr.via.is_none() => {
+                let slot = SlotRef {
+                    cnode: at.root,
+                    index: at.addr.index,
+                };
+                let there = w.model.slot_view(slot).ok().and_then(|s| s.cap);
+                (!there.is_some_and(|c| c.obj == notification.0)).then_some(notification.0)
+            }
+            _ => None,
+        })
+        .collect();
+    if let (Some(n), true) = (rng.pick(&broken), rng.chance(60)) {
+        let to_it = |c: Option<columen_model::Cap>| c.is_some_and(|c| c.obj == n);
+        if let (Some(slot), true) = (rng.pick(&w.slots_where(to_it)), rng.chance(50)) {
+            return Op::Signal(slot);
+        }
+        let at = near(w, rng, root, to_it);
+        return Op::Wait(thread, address(w, rng, root, at), true);
+    }
     // Notifications: one is made now and then, signalled through any
     // capability to one, and waited at or looked at by a thread.
     if rng.chance(14) {
         let is = |c: Option<columen_model::Cap>| c.is_some_and(|c| c.kind == Kind::Notification);
+        // The capability a thread waits through is taken away now and
+        // then, so that a signal or the next thread to wait meets a
+        // waiter that can no longer be served (review finding C-N-2).
+        // Moved more often than deleted: it is mostly the only one,
+        // and the notification would go with it.
+        let named: Vec<SlotRef> = threads
+            .iter()
+            .filter_map(|t| match w.model.wait_of(*t) {
+                Some(Wait::Notified { at, .. }) if at.addr.via.is_none() => Some(SlotRef {
+                    cnode: at.root,
+                    index: at.addr.index,
+                }),
+                _ => None,
+            })
+            .collect();
+        if let (Some(slot), true) = (rng.pick(&named), rng.chance(40)) {
+            return if rng.chance(75) {
+                Op::Move(slot, empty_slot(w, rng))
+            } else {
+                Op::Delete(slot, 5)
+            };
+        }
         return match rng.below(10) {
             0 => Op::Retype {
                 untyped: untyped_slot(w, rng),
@@ -5372,12 +5449,37 @@ fn wait_op(w: &World, rng: &mut Rng) -> Op {
                 bits: 0,
                 dsts: vec![empty_slot(w, rng)],
             },
-            1..=4 => Op::Signal(match rng.pick(&w.slots_where(is)) {
+            1..=3 => Op::Signal(match rng.pick(&w.slots_where(is)) {
                 Some(slot) => slot,
                 None => slot_of(w, rng, Kind::Notification),
             }),
+            // A capability with a badge, whose bits a signal through
+            // it adds (review finding C-N-2).
+            4 => Op::Mint(
+                match rng.pick(&w.slots_where(is)) {
+                    Some(slot) => slot,
+                    None => slot_of(w, rng, Kind::Notification),
+                },
+                empty_slot(w, rng),
+                any_rights(rng),
+                [0, 1, 1 << 63][rng.below(3)],
+            ),
             _ => {
-                let at = near(w, rng, root, is);
+                // Often at a notification where a thread waits
+                // already: the place is refused or taken.
+                let waited: Vec<ObjId> = threads
+                    .iter()
+                    .filter_map(|t| match w.model.wait_of(*t) {
+                        Some(Wait::Notified { notification, .. }) => Some(notification.0),
+                        _ => None,
+                    })
+                    .collect();
+                let at = match rng.pick(&waited) {
+                    Some(n) if rng.chance(50) => {
+                        near(w, rng, root, |c| c.is_some_and(|c| c.obj == n))
+                    }
+                    _ => near(w, rng, root, is),
+                };
                 Op::Wait(thread, address(w, rng, root, at), rng.chance(85))
             }
         };
@@ -7567,6 +7669,9 @@ fn threads_wait_meet_and_answer_alike_in_both() {
         total.signals_woke += s.signals_woke;
         total.waits_begun += s.waits_begun;
         total.bits_kept += s.bits_kept;
+        total.badge_kept += s.badge_kept;
+        total.signal_sent_away += s.signal_sent_away;
+        total.wait_took_place += s.wait_took_place;
         total.cancelled += s.cancelled;
         total.peer_gone += s.peer_gone;
         total.sent_away += s.sent_away;
@@ -7611,7 +7716,10 @@ fn threads_wait_meet_and_answer_alike_in_both() {
         total.notified > worlds / 4
             && total.waits_begun > worlds / 8
             && total.signals_woke > 0
-            && total.bits_kept > worlds / 8,
+            && total.bits_kept > worlds / 8
+            && total.badge_kept > 0
+            && total.signal_sent_away > 0
+            && total.wait_took_place > 0,
         "notifications: {} seen waiting, {} waits, {} woken, {} with bits",
         total.notified,
         total.waits_begun,

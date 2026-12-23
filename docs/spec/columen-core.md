@@ -676,6 +676,80 @@ leads into it; (5) fine.
 4. Per-core blocks without check words.
 5. `serve` and `resume` under the lock in this step.
 
+## 4d. Design note S-1: a thread that blocks in a call and runs again (not built)
+
+Written before code and sent to the review. `Wait` is the first call the hardware
+kernel makes in which the caller stops running and is later to go on; a call on an
+endpoint is the second (the trap path answers `Unsupported` to both today). Interrupts
+for drivers (hal spec §5e, H5-16) rest on it: a driver waits at its handler's
+notification.
+
+What exists. The core has `dispatch(core, thread)` and no policy; the model takes
+"which thread a core runs next" as a free choice of the world around it. A thread that
+begins to wait is taken off its core by the call's own record; its registers stay
+loaded on that core until someone needs them. The thread object has an answer word,
+which the call that ends the wait sets. Only a test image puts a thread on a second
+core, with a one-slot note (hal spec §5c, H4-7), which the review allowed as a thing
+to be replaced, not grown.
+
+**S-1a. Each core has a queue of threads that are ready.** Head and tail in the core's
+block, one link word in the thread, first in first out. A thread is in at most one
+queue and in none while it runs or waits. A thread has a home core, a field of the
+thread: the core whose queue it joins. It is set when a thread is first resumed (the
+resuming core) and by the test image's call; nothing else moves it in this step. No
+priorities, no time slice, no budgets, no stealing: those are the scheduler's step,
+which keeps the queue and replaces the rule that picks from it.
+
+**S-1b. Becoming ready is one place.** Every way a thread comes to be able to run
+(`resume`, a wait ended by a signal, an answer, a cancellation or a send-away, time
+given to its SchedContext) ends in one function that puts it on its home core's queue
+if `can_run` holds and it is neither running nor queued. Every way it stops being able
+to (`suspend`, a wait begun, time taken, its last capability going) takes it out: the
+link is doubly threaded so that this is a fixed number of stores.
+
+**S-1c. The invariant that says no wake-up is lost.** In the model and compared in
+lockstep after every step: a thread that can run is running on a core, or is in
+exactly its home core's queue; a thread in a queue can run. The model gets the queues
+as state (they decide what happens next, so they are not ghost), and `Dispatch` in the
+joined model becomes "a core that runs nothing takes the head of its queue" instead of
+a free choice. The H4-7 note and its trap go.
+
+**S-1d. A core that leaves the kernel with nothing to run takes its queue's head.**
+In the trap path's `answer`, after the call: if the core runs no thread and has no
+record to wait for, it dispatches the head; if the queue is empty it idles. A thread
+that yields goes to the tail and the head is taken (which may be itself).
+
+**S-1e. Telling another core.** Putting a thread on another core's queue sends that
+core the serve interrupt the records already use, if that core is idle (a word in its
+block says so, written under the lock). A core in a program is not interrupted for it
+in this step: with no time slice it has nothing to do with the news until its thread
+blocks or yields. That is a starvation the scheduler's step ends, and it is said in
+the boot line of a test image, not hidden. An idle core that is told looks at its
+queue in `serve`, which it does already for records.
+
+**S-1f. The answer reaches the registers at dispatch.** When a thread is dispatched
+and its answer word is set, the status and the value are written to its registers,
+which that dispatch has just made this core's, and the word is cleared; the model
+clears it at the same step. Nothing writes a waiting thread's saved registers from
+another core, so the rule "registers on another core are that core's to save" is not
+touched. A thread suspended while its answer is set keeps it until it runs.
+
+**S-1g. `Wait` and `Signal` as traps.** `Wait`: capability register names the
+notification, one flag word says whether to wait; bits there are returned at once in
+the first message register; else the thread waits and the core goes on by S-1d.
+`Signal`: capability register only; never waits; the caller is told only of its own
+errors. Neither has a method row: they are traps of their own.
+
+**S-1h. An interrupt's signal** (for H5-16) is `signal_object` made by the core the
+interrupt arrives on, under the lock; a woken handler thread whose home is that core
+runs at once if the core was idle, by S-1d.
+
+Questions for the review. (1) Is a home core that nothing moves acceptable for this
+step, given that it makes a busy core's queue wait while others idle? (2) S-1e leaves
+a core in a program untold: is that the right side to err on before there is a timer?
+(3) Should the queue be in the model as state (S-1c), or should the model keep its
+free choice and the queue be checked as a refinement in lockstep only?
+
 ## 5. Order of building
 
 Each step is a change set that goes to the reviewer, with the model's tests for that
