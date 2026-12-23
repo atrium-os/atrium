@@ -1,0 +1,334 @@
+# Ludus: Atrium's native game engine
+
+Status: **proposed 2026-12-23**, nothing built. The direction in §0 is Shankar's; the rest
+is a proposal for him to accept, with the open decisions in §11. Owner: the "Design a
+native Atrium game engine" thread (spec and engine), the Fresco thread (`fresco-3d`,
+the compositor), the GPU thread (driver, compiler, Vulkan ICD).
+
+*Ludus* is Latin for a game, and for the school where one trains. The name is a working
+name until D1 is decided. Names used below: `ludus` (the engine runtime a game links),
+`ludus-scene` (the scene API client, Rust and C ABI), `ludus-cook` (the asset cooker run by
+`cargo atrium`). The renderer keeps its accepted name, `fresco-3d`.
+
+## 0. What is decided
+
+All four are Shankar's, 2026-12-23, in the thread.
+
+1. **Two roads for games.** Atrium builds its own engine, which "does things the native
+   way". Existing engines (Godot, Unreal, anything with its own renderer) run their own
+   Vulkan code and arrive at the compositor as a texture.
+2. **Assembly is acceptable** "if the assembly fits well within the atrium framework":
+   the engine may be put together from existing permissive Rust parts instead of written
+   from scratch. §7 is the fit test.
+3. **The game-facing API is our own**, a retained scene API. Games do not program Vulkan.
+4. **Three layers** (§3): the scene API the game sees, a GPU-driven renderer inside the
+   worker, and a small internal device interface under the worker with a Vulkan backend
+   first and a direct backend only if a measurement asks for one.
+
+## 1. Scope
+
+In scope: a runtime for native 3D (and 2.5D) games, its scene API, the real-time renderer
+in `fresco-3d`, asset cooking, and how the runtime uses Atrium's services.
+
+Not in scope:
+
+- **Matching another engine's look.** Ludus has one look, defined by its own reference
+  renderer. Games authored for Godot's Forward+ or for Unreal use the texture road.
+- **An editor, for now.** Blender and glTF are the authoring tools at the start. An editor
+  hosted in Artifex comes after a game runs (§9, M6).
+- **A scripting language, for now.** Game code is Rust (C through the C ABI).
+- **A general GPU API for games.** A game that needs its own shaders outside the validated
+  stages of §5.4 uses the texture road for that view.
+
+## 2. The roads a game can take
+
+| Road | Who renders | What the system knows | For |
+|---|---|---|---|
+| **Native (Ludus)** | `fresco-3d`, the system's renderer, in a worker jail per game | The whole scene: objects, materials, lights, cameras, motion | Games built for Atrium |
+| **Texture (own Vulkan)** | The game's engine, through the Atrium Vulkan ICD and the F6 broker path, in its own GPU address space | A finished image and its fence | Godot, Unreal, custom engines ([Vulkan delivery plan](atrium-vulkan-delivery-plan.md), [F6](gpu-app-path-f6.md)) |
+| **Foreign binaries** | As the texture road, under Peregrinus | A finished image | Existing Windows and Linux titles ([peregrinus.md](peregrinus.md)) |
+
+A game may mix roads per view: its own Vulkan for the 3D view and Pergola for the HUD, or
+a Ludus scene with one texture-road video surface. [Game Mode](game-mode.md) applies to
+every road.
+
+## 3. Architecture
+
+```
+ game jail (the title's signed bundle, its persona's overlay)
+ ┌────────────────────────────────────────────────────────────┐
+ │ game code (Rust)                                           │
+ │ ludus runtime: entities, transforms, animation, physics    │
+ │ ludus-scene: the scene API client          Pergola: HUD    │
+ └───────┬───────────────────────────────────────┬────────────┘
+         │ scene edits (Aqueduct, private)       │ 2D scene (Fresco)
+ ┌───────▼──────────────────────┐        ┌───────▼────────────┐
+ │ fresco-3d worker jail        │ fenced │ frescod compositor │
+ │ layer 2: GPU-driven renderer ├────────► places the viewport│
+ │ layer 3: device interface    │ image  │ among 2D nodes     │
+ └───────┬──────────────────────┘        └────────────────────┘
+         │ Vulkan backend → Atrium ICD → jailed executor → F6
+ ┌───────▼──────────────────────┐
+ │ GPU broker (frescod's device service): writes every packet │
+ └──────────────────────────────┘
+```
+
+What already exists and is kept: the worker jail per owner and generation, the private
+Aqueduct channel, staged SET/CLEAR with an expected-version commit, refusal that keeps the
+last image, the owner-bound viewport, extension bundles and their activation policy, and
+the R9700 runs of two isolated workers
+([rendering stack](fresco-rendering-stack.md#retained-physical-scenes)).
+
+The other services a game uses, none of them new:
+
+| Need | Atrium service | Note |
+|---|---|---|
+| Window, HUD, menus | Pergola and Fresco | The 3D viewport is one node in the game's 2D tree |
+| Keyboard, mouse, gamepad | Fresco events from Tactus, `pergola-gamepad` | Pointer capture is the `input.pointer_lock` capability ([fresco-capabilities.md](fresco-capabilities.md)) |
+| Sound | Lyra through a Choragus grant | The runtime mixes game voices into its streams; spatial audio is Lyra's ([lyra-spatial.md](lyra-spatial.md)) |
+| Saves and settings | The game's app overlay in the persona's key group | AGENTS.md at-rest rule |
+| Assets | The signed bundle, read-only, by content hash | §4.4 |
+| Multiplayer | The game's vnet profile from its manifest | Offline play needs no network grant |
+| Scheduling | Moderamen's focus lease | [game-mode.md](game-mode.md) |
+
+## 4. Layer 1: the scene API
+
+### 4.1 Rules
+
+- **Retained.** The game creates objects once and edits them. There is no per-frame draw
+  list and no frame the game must submit.
+- **Declarative.** The game says what is there (geometry in metres, materials by physical
+  parameters, lights by emitted power, a camera). The system chooses how to draw it.
+- **Transactional.** Edits are staged and committed against an expected scene version, as
+  today. A refused commit changes nothing and names the reason.
+- **No GPU objects.** No handles, buffers, shaders or command lists cross this API.
+- **Hostile-client safe.** Every count, size and float is bounded before it is buffered.
+  Limits are negotiated per connection, never compiled-in constants.
+- **Engine-neutral.** Nothing in the records is specific to Ludus. The Godot fixture stays
+  as a second producer to keep that true (§8).
+
+### 4.2 Objects
+
+| Object | Carries | State today |
+|---|---|---|
+| Mesh asset | Positions, normals, tangents, UVs, colours, indices; submeshes; bounds | Positions and one-byte indices only |
+| Texture asset | 2D, cube; format, mips, colour space | Missing |
+| Material | The glTF metallic-roughness model: base colour, metallic, roughness, normal, occlusion, emission, alpha mode, double-sided | One diffuse colour |
+| Instance | Mesh, material per submesh, world transform, visibility and shadow flags | Built (`INSTANCE` 0x100d), one material |
+| Instance batch | One mesh, many transforms and tints | Missing |
+| Light | Directional, point, spot; colour, power, range, cone, shadow flag | Missing |
+| Environment | Sky radiance (uniform, then an image), ambient, fog | Uniform only |
+| Camera | Pose, perspective or orthographic, near and far, exposure | Image plane only; no orthographic, no clip planes |
+| Skin and pose | Joints, weights, inverse binds; a pose palette per instance | Missing |
+| View | A camera, an extent, a quality request, a target viewport | One fixed 80×60 view |
+
+Conventions, proposed (D3): right-handed, Y up, camera looks down −Z, metres, linear
+colour, radiometric light units. These match glTF, so a cooked asset needs no conversion.
+
+### 4.3 Time and frames
+
+Today a commit runs a full render and the reply waits for it. That couples the game loop to
+the renderer and is the first thing to change.
+
+- **A commit acknowledges acceptance**, with the new scene version, as soon as the edits
+  are validated. It does not wait for pixels.
+- **The worker presents on the compositor's clock.** Each presented frame names the scene
+  version it shows. The game can ask for a frame-presented event to pace itself.
+- **Motion is data.** A transform edit may carry the time it is valid for. The worker keeps
+  the previous and current pose, interpolates to the presentation time, and derives motion
+  vectors. This is what lets the system own frame generation and reprojection later.
+- **A late worker shows its last complete frame.** A late game shows its last accepted
+  scene. Neither blocks the desktop.
+
+### 4.4 Assets by content hash
+
+A game's bulk data never needs to pass through the game process.
+
+- `ludus-cook` runs at build time (`cargo atrium bundle`). It reads glTF and images on the
+  developer's machine and writes cooked, bounds-checked blobs named by their hash, plus an
+  index. Shaders for the system's materials are compiled then too.
+- At launch the worker receives a read-only descriptor to the title's cooked assets from
+  the verified bundle, the same way it receives extension artifacts today. The game names
+  an asset by hash; the worker loads it. Tessera stores identical blobs once across titles.
+- **The runtime never parses an authoring format.** glTF, PNG and the like are parsed only
+  by the cooker, or, for a game that loads user content, by a jailed decoder worker
+  (`atrium-assets`' image decoder, `atrium-worker`). The cooked format has one profile: the
+  hostile one, validated again by the worker.
+- Geometry a game generates at run time goes over the scene channel in bounded chunks,
+  charged to the game's grant.
+
+### 4.5 The surface
+
+`ludus-scene` is a Rust crate with a C ABI header beside it, as the language policy asks.
+It hides the wire: it allocates ids, coalesces edits, tracks acknowledged state, and
+replays the scene into a new worker generation after a restart. A game that wants no engine
+can use `ludus-scene` alone.
+
+## 5. Layer 2: the renderer in the worker
+
+### 5.1 GPU-driven
+
+The scene lives in persistent GPU buffers: an instance table, a material table, geometry
+pools, light lists, and acceleration data. An accepted edit patches the affected rows. A
+frame is a fixed, small set of passes over those buffers, the same number of passes for ten
+objects or ten thousand. Culling, level of detail and draw selection run on the GPU.
+
+This is where a scene graph and a GPU fit well, and it is the shape Fresco's 2D renderer
+already has (compute kernels over scene buffers).
+
+### 5.2 Two integrators, one scene
+
+| | Real-time | Reference |
+|---|---|---|
+| Purpose | Play | Correctness oracle, stills, photo mode |
+| Method | Rasterised visibility, clustered lights, shadow maps, image-based ambient; ray-traced shadows and reflections where the device has ray tracing | The existing path tracer, with an acceleration structure |
+| Budget | A frame time set by the display and Game Mode | Unbounded |
+
+The existing path tracer becomes the reference. The acceptance rule for the real-time
+renderer is stated against it: for scenes inside the real-time renderer's declared model,
+the two images agree within a published tolerance, and a feature outside the model is
+refused by name, never drawn wrongly in silence.
+
+D6 asks which real-time technique comes first.
+
+### 5.3 Quality is the system's
+
+A view asks for a quality level and an extent; the worker may grant less. Resolution
+scaling, anti-aliasing, upscaling, frame generation, HDR output, VRR and power posture are
+policies of the worker, the compositor and Moderamen, the same for every Ludus game, with
+one place in Curia to set them.
+
+### 5.4 Shaders
+
+- **System materials** cover §4.2's material model and are compiled at build time.
+- **A game's own look** (a toon ramp, a water surface, a post effect) is an extension
+  bundle: declared stages with typed inputs, validated SPIR-V, bounded work, activated
+  under the accepted policy
+  ([which games may activate an extension](fresco-rendering-stack.md#which-games-may-activate-an-extension)).
+  It runs in the game's own GPU context, so a hostile shader can cost only that game.
+- Anything wider is the texture road.
+
+## 6. Layer 3: the device interface
+
+Inside the worker, a small Rust trait is the only thing layer 2 calls: create and patch
+buffers and images, build a pipeline from an admitted module, record a pass, submit, wait
+on a fence, hand a completed image to the compositor.
+
+- **Vulkan backend first.** It runs today on the R9700 through the Atrium ICD, and on any
+  Linux or macOS development host, on the remote viewer, and on other GPUs later.
+- **Direct backend later, on evidence.** The worker could speak Aqueduct GPU operations to
+  the broker without the ICD between. Build it only when a measurement on the same
+  workload shows the Vulkan layer costing frame time or memory that matters.
+
+What layer 2 needs from the GPU stack, in the order it needs it: indexed draws with depth,
+sampled textures, storage buffers in vertex and fragment stages, indirect draws, compute,
+then ray queries. These line up with phase 4 of the
+[Vulkan delivery plan](atrium-vulkan-delivery-plan.md), and Ludus becomes that plan's
+first engine workload. One gate is shared: the native executor admits only a few exact
+reviewed shaders today, so the SPIR-V → GIR → RDNA4 compiler has to accept general modules
+before any real renderer runs on our driver.
+
+## 7. The engine runtime, assembled
+
+### 7.1 The fit test
+
+A part may be used only if all of these hold:
+
+1. Its licence and every dependency's pass `scripts/licence-audit.py`.
+2. It builds for `aarch64-unknown-freebsd` and `x86_64-unknown-freebsd` with the pinned
+   toolchain.
+3. It needs no ambient authority: no window system, no GPU, no audio device, no files
+   outside what the game's jail is given.
+4. It parses no untrusted input in the game process (§4.4).
+5. It does not bring a second way to do something an Atrium service already does.
+
+### 7.2 Candidates
+
+| Job | Candidate | Licence | Why |
+|---|---|---|---|
+| Entities and scheduling | `bevy_ecs` 0.20 (with `bevy_app`, `bevy_time`, `bevy_transform`) | MIT OR Apache-2.0 | Mature, documented, parallel; usable without Bevy's renderer or windowing |
+| Math | `glam` | MIT OR Apache-2.0 | What the above already use |
+| Physics | `rapier3d` 0.36 | Apache-2.0 | Pure Rust, deterministic option |
+| Asset reading (cooker only) | `gltf` 1.4 | MIT OR Apache-2.0 | Build-time only, never in the runtime |
+| Animation | Our own, small | — | Sample cooked clips into poses; blend |
+| Rendering | `fresco-3d` through `ludus-scene` | ours | §4, §5 |
+| Windowing, UI, input, audio, saves, network | Pergola, Fresco, Tactus, Lyra, the overlay, vnet | ours | Rule 5 |
+
+Not used: Bevy's renderer, `wgpu`, `winit`, its asset server, audio and UI. Those are the
+parts that would duplicate Atrium.
+
+Evidence, 2026-12-23, in a cloud container: a scratch crate depending on the first four
+rows resolved to 166 crate versions; `licence-audit.py` reported 0 failing and 0
+unchecked; `cargo check -Zbuild-std` passed for both FreeBSD targets with the pinned
+nightly. That is a type-check only. Nothing has run on a guest, and rules 3 to 5 are met
+by leaving the listed parts out, which a build of the real runtime must confirm.
+
+D2 asks whether to take `bevy_ecs` or the much smaller `hecs` (71 crate versions for the
+same set with `hecs`, against 165).
+
+### 7.3 What a game looks like
+
+A game is a normal Atrium app: a signed bundle with an `atrium.toml`, `graphics =
+"fresco-socket"` for its window, and a grant for a physical worker. `cargo atrium new
+game` gives a template; `cargo atrium run` launches it as a dev app; `cargo atrium bundle`
+cooks assets and signs. Game logic is systems over entities. A render-extract system turns
+changed transforms, materials and visibility into scene edits, so the game never calls the
+renderer directly.
+
+## 8. What happens to the Godot work
+
+- **Kept:** `fresco-3d`, its tests and gates, the extension bundle work, and the headless
+  Godot fixture (`scripts/fresco-godot-host-check.sh`), which stays as a second producer
+  proving the scene API is engine-neutral.
+- **Retired, if D4 is accepted:** the Godot parity backlog (G01 to G39 as "match Godot",
+  [fresco-3d-godot-features.md](fresco-3d-godot-features.md) and its coverage index), and
+  the parts of the [Godot port](godot-pergola-port.md) that route Godot's drawing through
+  Fresco (R03, P05, P06). Their feature lists remain useful as a checklist for §4.2.
+- **Redirected:** a Godot port to Atrium becomes a texture-road port: Godot's own Vulkan
+  renderer on the Atrium ICD, with an Atrium display, input and audio backend.
+
+Review findings to fix on the way (2026-12-23): `fresco-3d/Cargo.lock` is stale on main,
+so the Godot check's `--locked` build fails; the renderer tests every ray against every
+triangle and renders once per commit, which is why the scene is capped at 128 triangles
+and 80×60; mesh indices are one byte; the native executor admits only exact shader bytes.
+
+## 9. Milestones
+
+Each ends in a check script under `scripts/` that sources `scripts/lib/gate.sh`.
+
+| | Deliverable | Gate |
+|---|---|---|
+| M0 | The scene contract grows up: wide indices, normals and UVs, negotiated extent and limits, commit separated from presentation, assets by hash from a descriptor | The existing two-owner gates still pass; a 100,000-triangle mesh loads; a commit returns before its frame; an over-grant asset is refused with the old frame kept |
+| M1 | The real-time renderer on the Vulkan backend, on a development host: textured, lit, shadowed rigid scenes at 1280×720 | Agreement with the reference renderer within the published tolerance on a fixture set; three timed runs per scene; refusal by name for an unsupported feature |
+| M2 | `ludus` runtime skeleton and `ludus-cook`: a glTF scene with physics, moving under input, on a development host | The cooked bundle loads with the authoring files absent; zero geometry bytes on a transform edit; the runtime links no parser of an authoring format |
+| M3 | The same demo on an Atrium guest under Vaahana: signed bundle, game jail, worker jail, Pergola HUD over the viewport, gamepad, Lyra sound, a save | Jail and uid attestation for both jails; the save lands in the persona's key group; a second game is unaffected by killing the first |
+| M4 | A first small playable game on the R9700 through our driver | Frame-time percentiles from at least three runs; Game Mode on; no GPU handle in the game jail |
+| M5 | Characters and effects: skinning, animation blending, instance batches, particles, a validated custom stage | One fixture each, against the reference |
+| M6 | An editor hosted in Artifex | Separate proposal |
+
+M0 and M1 can start now on a development host. M4 waits on the compiler gate in §6.
+
+## 10. Where it will not work
+
+- **Existing games and engines.** They are not Ludus games. Texture road.
+- **A game that needs a rendering technique Ludus lacks** and cannot express it as a
+  validated stage. Texture road for that view, or wait for the feature.
+- **Photoreal parity with a named engine.** Not a goal.
+- **Anything real-time on our own driver** until the compiler accepts general shaders.
+- **Hardware isolation claims** beyond what has been measured: a device-wide GPU reset
+  still interrupts every game, and budget refusal with a live sibling, loss with a fence
+  pending and compositor-import release are still open on the R9700.
+- **Team-scale content.** Without an editor, authoring is Blender plus code. That suits
+  small games first.
+
+## 11. Decisions wanted
+
+| | Question | Recommendation |
+|---|---|---|
+| D1 | The name | **Ludus** |
+| D2 | Entity system | **`bevy_ecs`**: more dependencies than `hecs`, but scheduling, change detection and documentation we would otherwise write |
+| D3 | Conventions | Right-handed, Y up, −Z forward, metres, linear colour, radiometric lights (glTF's) |
+| D4 | Retire the Godot parity backlog and redirect the Godot port to the texture road | **Yes** |
+| D5 | The first game for M4 | A small third-person or top-down 3D game with physics, chosen for what it exercises; Shankar's pick |
+| D6 | First real-time technique | **Raster first**, ray-traced shadows and reflections as a later tier; the path tracer stays the reference |
+| D7 | Game code language at the start | **Rust**, with the C ABI for `ludus-scene`; scripting later |
