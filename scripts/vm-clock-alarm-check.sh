@@ -39,7 +39,11 @@ get() { scp -q $K -P 2222 "root@localhost:$1" "$2"; }
 fails=0
 ok() { echo "  ok $1"; }
 bad() { echo "  FAIL $1"; fails=$((fails+1)); }
-die() { bad "$1"; echo "clock-alarm: $fails failed"; exit 1; }
+logs() {
+    for f in frescod.log praecod.log shelf.log launch.log; do get /tmp/clk/$f "$OUT/$f" 2>/dev/null; done
+    get /var/log/atrium/portcullisd-clock.log "$OUT/portcullisd.log" 2>/dev/null
+}
+die() { bad "$1"; logs; echo "clock-alarm: $fails failed"; exit 1; }
 mkdir -p "$OUT"
 rm -f "$OUT"/*.png
 
@@ -99,6 +103,8 @@ chown alice /var/db/atrium/alice/policy.toml 2>/dev/null || true
 su -m alice -c 'portcullis policy grant org.atrium.clock' >/dev/null
 rm -rf /tmp/clk; mkdir -p /tmp/clk; chmod 777 /tmp/clk
 install -d -m 0755 /atrium/sockets/praeco-alarm /atrium/sockets/notify
+# Every app jail mounts forum-wm's status-item directory; no forum-wm runs here.
+install -d -m 0755 /atrium/sockets/forum-status
 rm -f /atrium/sockets/praeco-alarm/praeco-alarm.sock /atrium/sockets/notify/notify.sock
 mkdir -p /atrium/sockets/portcullis; rm -f $PSOCK
 mkdir -p /atrium/sockets/fresco; chmod 755 /atrium/sockets/fresco; rm -f /atrium/sockets/fresco/fresco.sock
@@ -127,7 +133,9 @@ V ": > $PLOG; PORTCULLISD_FRESCO_ACTIVATION=/tmp/clk/activation.sock daemon -f -
 inj() { V "printf '%s\n' $(printf "'%s' " "$@") | nc -w 3 -N -U /tmp/clk/inject.sock" >/dev/null; }
 press() { inj "MOVE $1 $2" "BTN 1 1" "BTN 1 0"; sleep 4; }
 shot() { sleep ${1:-3}; rm -f "$OUT/$2.png"; f=$(V "ls -t /tmp/clk/screen*.png 2>/dev/null | head -1"); [ -n "$f" ] && get "$f" "$OUT/$2.png" 2>/dev/null; [ -s "$OUT/$2.png" ] && echo "  screenshot $2.png" || echo "  (no screenshot for $2)"; }
-# The box two screenshots differ in ("x0 y0 x1 y1", or nothing), and in it
+# The box two screenshots differ in ("x0 y0 x1 y1", or nothing) in the
+# shelf's part of the screen (the right 40%, where its cards stack at the top
+# right; Clock's own window is on the left and changes too), and in it
 # the leftmost and second control of its bottom row (the card's Stop, then
 # Snooze): "x y" centres, found as runs of colour unlike the card's own.
 changed() { # before after
@@ -135,8 +143,9 @@ changed() { # before after
 import sys
 from PIL import Image, ImageChops
 a = Image.open(sys.argv[1]).convert("RGB"); b = Image.open(sys.argv[2]).convert("RGB")
-box = ImageChops.difference(a, b).convert("L").point(lambda v: 255 if v > 24 else 0).getbbox()
-print(" ".join(map(str, box)) if box else "")
+x0 = a.width * 6 // 10
+box = ImageChops.difference(a.crop((x0, 0, a.width, a.height)), b.crop((x0, 0, b.width, b.height))).convert("L").point(lambda v: 255 if v > 24 else 0).getbbox()
+print(" ".join(map(str, (box[0] + x0, box[1], box[2] + x0, box[3]))) if box else "")
 PY
 }
 buttons() { # png x0 y0 x1 y1
@@ -178,17 +187,20 @@ wait_alog() { # pattern secs
 shot 6 clock-0-desktop
 
 echo "=== Clock in its jail"
-V "su -m alice -c 'portcullis launch org.atrium.clock'" >/dev/null 2>&1
+# The launch lasts as long as the app does.
+V "daemon -f -o /tmp/clk/launch.log su -m alice -c 'portcullis launch org.atrium.clock' </dev/null"
 i=0; while [ $i -lt 60 ] && ! V "pgrep -x atrium-clock >/dev/null"; do sleep 2; i=$((i+2)); done
 CPID=$(V "pgrep -x atrium-clock | head -1")
-[ -n "$CPID" ] && ok "Clock started" || die "no Clock: $(V "tail -5 $PLOG" | tr '\n' ';')"
+[ -n "$CPID" ] && ok "Clock started" || die "no Clock: $(V "tail -3 /tmp/clk/launch.log; grep -iE 'refus|error' $PLOG | tail -3" | tr '\n' ';')"
 CJ=$(V "ps -o jid= -p $CPID" | tr -d ' ')
 CU=$(V "ps -o uid= -p $CPID" | tr -d ' ')
 CROOT=$(V "jls -j $CJ path" 2>/dev/null)
 case "$CU" in ''|0|"$ALICE") bad "Clock's uid [$CU] jail [$CJ]" ;; *) ok "in jail $CJ as its own uid ($CU)" ;; esac
 V "test -S $CROOT/atrium/sockets/praeco-alarm/praeco-alarm.sock" && ok "its jail has praecod's alarm socket (alarms)" || bad "no alarm socket in $CROOT: $(V "ls $CROOT/atrium/sockets 2>&1" | tr '\n' ' ')"
 CHOME=$(V "procstat -e $CPID" | tr ' ' '\n' | sed -n 's/^HOME=//p' | head -1)
-CL() { V "jexec -u $CU $CJ env HOME=$CHOME /bin/clock $*" 2>&1; }
+CN=$(V "id -nu $CU")
+# jexec without -l passes the environment on (the jail has no env(1)).
+CL() { V "env HOME=$CHOME jexec -u $CN $CJ /bin/clock $*" 2>&1; }
 shot 4 clock-1-window
 
 # An alarm at the next whole minute at least 40 s off, guest time.
@@ -244,8 +256,7 @@ wait_alog "alarm from uid $CU refused: not an app that holds" 150 && ok "with al
 echo "=== after"
 n=$(V "grep -c panicked $ALOG $SLOG $PLOG | awk -F: '{s+=\$2} END {print s}'" | tr -d ' ')
 [ "$n" = 0 ] && ok "no panic" || bad "panics: $(V "grep -h panicked $ALOG $SLOG $PLOG | head -3")"
-for f in frescod.log praecod.log shelf.log; do get /tmp/clk/$f "$OUT/$f" 2>/dev/null; done
-get $PLOG "$OUT/portcullisd.log" 2>/dev/null
+logs
 
 echo "=== clean up"
 V "pkill -x atrium-clock; pkill -x forum-shelf; sleep 2; pkill -x praecod; pkill -x frescod; pkill -x portcullisd; true"

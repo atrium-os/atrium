@@ -970,8 +970,9 @@ pub fn validate_mount_for_runtime(policy: &Policy, m: &MountSpec) -> Result<(), 
     validate_tmpfs_owner(m, None)
 }
 
-/// An app jail's capability socket: `<apps.sockets_dir>/<name>` read-write
-/// for a name the policy lists, at a destination with no `..`.
+/// An app jail's capability socket: `<apps.sockets_dir>/<name>`, read-write
+/// or read-only (a client's mount: connecting needs no write), for a name
+/// the policy lists, at a destination with no `..`.
 /// A mount of a classed jail from one of the class subtrees: what
 /// portcullisd hands an app, a workspace or a console of the owner's (their
 /// files, the document channel, the workspace's tools and base system).
@@ -1000,7 +1001,7 @@ fn is_class_mount(req: &CreateJailRequest, m: &MountSpec, policy: &Policy) -> bo
 fn is_app_socket_mount(req: &CreateJailRequest, m: &MountSpec, policy: &Policy) -> bool {
     let dir = policy.apps.sockets_dir.trim_end_matches('/');
     matches!(req.class, Some(crate::protocol::JailClass::App { .. }))
-        && m.kind == MountKind::RwNullfs
+        && matches!(m.kind, MountKind::RwNullfs | MountKind::RoNullfs)
         && !dir.is_empty()
         && !m.dest.is_empty()
         && !m.dest.split('/').any(|seg| seg == "..")
@@ -3422,13 +3423,17 @@ mod tests {
         svc.name = "app-sheets--0".into();
         svc.path = "/var/lib/atrium/jails/app-sheets--0".into();
         assert_eq!(rule_of(validate_create(&svc, &p)), "mount.source.not_in_rw");
-        // a name the list lacks, a deeper path, a traversal, read-only
+        // a name the list lacks, a deeper path, a traversal
         for (src, dest) in [("/atrium/sockets/jaild", "x"), ("/atrium/sockets/workers/x", "x"),
                             ("/atrium/sockets/../workers", "x"), ("/atrium/sockets/workers", "../x")] {
             r.mounts = vec![sock(src, dest)];
             assert_ne!(rule_of(validate_create(&r, &p)), "ok", "{src} -> {dest}");
         }
+        // A client's read-only mount of a listed name (praeco-alarm,
+        // forum-capture) is the same grant, narrower; an unlisted one isn't.
         r.mounts = vec![MountSpec { kind: MountKind::RoNullfs, ..sock("/atrium/sockets/workers", "x") }];
+        assert_eq!(rule_of(validate_create(&r, &p)), "ok");
+        r.mounts = vec![MountSpec { kind: MountKind::RoNullfs, ..sock("/atrium/sockets/jaild", "x") }];
         assert_eq!(rule_of(validate_create(&r, &p)), "mount.source.not_in_ro");
     }
 
