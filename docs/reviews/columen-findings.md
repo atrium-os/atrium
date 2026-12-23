@@ -3859,6 +3859,18 @@ Review of 2de36fe (no High). Asked for and built:
       and a wait that took a place. After every step: a notification
       has a waiter only while its word is 0, and that waiter names
       it back. Without the hand case the suite finds all nine.
+    - **Design note S-1** (`docs/spec/columen-core.md` §4d: a ready
+      queue per core, the answer delivered at dispatch; reviewed, no
+      High, nothing built). **C-S1-1 (Medium, by the review, open
+      until built):** a core could halt with a thread in its queue
+      (the serve interrupt taken between letting the lock go and
+      halting): the idle word is set and the queue looked at with
+      interrupts off, then on-and-halt as one pair; two steps in the
+      model; plant "look before setting the word". **C-S1-2 (Low,
+      open):** the home core changes only while the thread's
+      registers are on no core. Also owed: every change of `can_run`
+      goes through the two functions (plant: `SetSpace` on a queued
+      thread), an owner's register write drops a pending answer.
     - Open: `Busy` is not used (a second waiter gets `AlreadyBound`);
       the two traps in `kernel/src/call.rs`, which need what no call
       has yet: a thread that leaves its core in a call and gets its

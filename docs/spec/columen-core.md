@@ -750,6 +750,29 @@ a core in a program untold: is that the right side to err on before there is a t
 (3) Should the queue be in the model as state (S-1c), or should the model keep its
 free choice and the queue be checked as a refinement in lockstep only?
 
+**The review of S-1 (2026-12-23, no High, "go ahead"): what it changes.**
+
+- *C-S1-1 (Medium): the wake-up lost at idle.* A core that set its idle word, let the
+  lock go and then halted could take the serve interrupt in between and halt with a
+  thread in its queue. Rule: the idle path sets the word and looks at the queue with
+  interrupts off, then lets them on and halts as one pair of instructions (an
+  interrupt is taken only after the halt has begun, and ends it). `serve` clears the
+  word. In the model idle is two steps, "set the word and look" and "halt", and
+  lockstep holds the kernel to them. Plant: look before setting the word.
+- *C-S1-2 (Low): registers loaded on a core that is not the home.* The home changes
+  only while the thread neither runs nor has its registers on any core, or the change
+  saves them first; asserted in lockstep.
+- *S-1b.* The list of what stops a thread being able to run is everything that changes
+  `can_run`: also a root or space slot that goes, the SchedContext unbound, the untyped
+  memory under the thread deleted or revoked. Plant: `SetSpace` on a queued thread
+  without taking it out.
+- *S-1f.* A write of the thread's registers by its owner drops an answer not yet
+  delivered: the owner's write wins.
+- *The questions.* (1) A home that nothing moves: yes for this step, said in the boot
+  line. (2) A core in a program stays untold: yes. (3) The queue is model state; the
+  free-choice `Dispatch` stays as a second, wider world in the joined model, so that
+  rules that hold under any choice are still checked there.
+
 ## 5. Order of building
 
 Each step is a change set that goes to the reviewer, with the model's tests for that
