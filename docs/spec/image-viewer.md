@@ -59,9 +59,8 @@ Ctrl+0 actual size; Ctrl+9 fit; R turn right; Shift+R turn left.
 ## 4. Opening pictures by default
 
 `portcullis-policy::opens::system_default` names `org.atrium.image` for
-the five decoded types (SVG too, which was the Navigator's) once
-`opens::IMAGE_IS_DEFAULT` is true. It is false until the display run (§6)
-passes, so pictures still open in the Navigator on `main`. When Image is
+the five decoded types (SVG too, which was the Navigator's) (`opens::IMAGE_IS_DEFAULT`, true since the
+open-from-Files check in §6 passed on 2026-12-23). When Image is
 not installed, `resolve_open_app` falls back to the Navigator's document
 worker, so a guest without Image behaves as before. Other picture types
 (TIFF, HEIC, AVIF, BMP) stay with the Navigator. Scrinium's quick-look pane
@@ -144,17 +143,24 @@ still embeds the Navigator's `doc-viewer`; that is unchanged.
   `~/atrium-vm/evidence/apps-display-2026-12-23-run4/`. `IMAGE_IS_DEFAULT`
   stays false until the second half (opening from Files through
   portcullisd and the jailed decoder) passes.
-- The second half is `scripts/vm-image-open-check.sh` (written, not yet
-  run): on the cloud amd64 VM after `vm-automount-check.sh`, the real
-  Scrinium in its jail opens seven pictures from a stick (a 12 MP JPEG, PNG,
-  GIF, WebP, SVG, a 16 px PNG, a broken PNG) with portcullisd built with the
-  `image-default` feature (`opens::IMAGE_IS_DEFAULT` on for that build
-  only); forum-wm tiles Files and Image so both take presses. It checks
-  Image starts without the Open with sheet in its own jail and uid, each
-  picture lands (its colour on screen), every decode runs as `_imagedec`,
-  actual size shows the 256 px grid, the broken PNG leaves Image running,
-  and frescod refused nothing. When it passes, `IMAGE_IS_DEFAULT` becomes
-  `true` for every build.
+- The second half is `scripts/vm-image-open-check.sh`: on the amd64
+  Vaahana VM on a fresh boot, the real Scrinium in its jail opens seven
+  pictures from a USB stick (a 12 MP JPEG, PNG, GIF, WebP, SVG, a 16 px
+  PNG, a broken PNG) through portcullisd; forum-wm keeps the focused window
+  on top, so the check focuses Files before each open and Image before its
+  screenshots. It checks Image starts without the Open with sheet in its own
+  jail and uid, each picture lands (its colour on screen), the decodes run
+  in one decoder session as `_imagedec` (§3; its jail goes when Image
+  quits), actual size shows the 256 px grid, the broken PNG leaves Image
+  running with "The decoder says: png header unreadable", and frescod
+  refused nothing. PASSED 2026-12-23 (main 8c0bdac87), evidence on the
+  Ubuntu box in `~/atrium-vm/evidence/image-open-2026-12-23-run7/`. No tile
+  seams in the 12 MP JPEG at fit or actual size (review L6 closed; checked
+  pixel by pixel). Earlier runs fixed the check (alice's own policy folder,
+  row offsets, window focus, a stop with the guest's state when the stick
+  isn't served) and portcullis' lock file; one fresh boot of seven didn't
+  serve the stick (dispensatord, not yet understood). `IMAGE_IS_DEFAULT` is
+  now true for every build.
 - No Fabrica recipe yet (`recipes/org.atrium.image/`): it pins a commit, so
   it follows the push.
 

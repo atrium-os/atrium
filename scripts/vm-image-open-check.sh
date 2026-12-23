@@ -2,7 +2,7 @@
 # Image, opened from Files (docs/spec/image-viewer.md §6, review M3): the
 # second half of Image's VM gate, after everyday-apps-display-vm-check.sh.
 # The real Scrinium in its jail on a headless frescod, real presses, the
-# real portcullisd (built with `image-default`, so pictures default to
+# real portcullisd (pictures default to
 # Image) starting Image in its own jail, and Image decoding only through
 # the system's image decoder, org.atrium.image-decode, a one-shot jail as
 # _imagedec. Runs on the HOST of the cloud amd64 VM after
@@ -115,7 +115,7 @@ xb() { (cd "$ROOT/$1" && RUSTFLAGS="$CROSS_RUSTFLAGS" cargo build -q --release -
 xb frescod "--bin frescod"
 xb scrinium "--bin scrinium"
 xb dispensator "--bin atrium-dispensatord"
-xb portcullis "-p portcullisd -p portcullis-cli -p opifex --features portcullisd/image-default --bin portcullisd --bin portcullis --bin opifex"
+xb portcullis "-p portcullisd -p portcullis-cli -p opifex --bin portcullisd --bin portcullis --bin opifex"
 xb atrium-image "--bin atrium-image"
 xb atrium-image-decode ""
 xb forum-wm "--bin forum-wm"

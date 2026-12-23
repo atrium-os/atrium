@@ -25,12 +25,10 @@ pub const NAVIGATOR: &str = "org.atrium.navigator";
 /// image decoder reads (D5).
 pub const IMAGE: &str = "org.atrium.image";
 
-/// Whether pictures open in Image before the person chooses. Off until
-/// Image's open-from-Files VM check passes (image-viewer.md §6, review M3):
-/// until then the Navigator stays the default and Image is a choice in Open
-/// with. The `image-default` feature turns it on for that check's
-/// portcullisd only.
-pub const IMAGE_IS_DEFAULT: bool = cfg!(feature = "image-default");
+/// Whether pictures open in Image before the person chooses: yes, since
+/// `scripts/vm-image-open-check.sh` passed (image-viewer.md §6). When Image
+/// is not installed, `resolve_open_app` still falls back to the Navigator.
+pub const IMAGE_IS_DEFAULT: bool = true;
 
 /// The picture types Image opens: what `org.atrium.image-decode` decodes.
 pub const IMAGE_TYPES: &[&str] = &["image/png", "image/jpeg", "image/gif", "image/webp", "image/svg+xml"];
