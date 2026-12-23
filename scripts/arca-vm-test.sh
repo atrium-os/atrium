@@ -562,7 +562,8 @@ check "Delete waits for the sheet too" "status=3 body=" "$(as arcapw "pw-delete 
 check "and the sign-in is still there" ok "$(as arcapw pw-list | grep -q "$ANA" && echo ok || echo gone)"
 # §10b: a yes on the sheet reruns exactly the request that asked (passwords.md
 # §13). A stand-in answers on sigillumd's socket from /tmp/sgl/sheet and logs
-# who asked and the words; the real sheet's drawing is Sigillum's own check.
+# who asked and the words; the guest's store outlives runs, so items are
+# matched by id; the real sheet's drawing is Sigillum's own check.
 SG=/atrium/sockets/sigillum/sigillumd.sock
 check "no real sigillumd on this guest" "" "$(g "pgrep -x sigillumd" || true)"
 g "rm -rf /tmp/sgl && mkdir -m 0700 /tmp/sgl && echo no > /tmp/sgl/sheet"
@@ -586,17 +587,17 @@ case "$r" in *"$OTH"*) check "and not the other's" ok leaked ;; *) check "and no
 g "echo no > /tmp/sgl/sheet"
 check "a yes isn't kept: Show again with no gives no value" "status=3 body=" "$(as arcapw "pw-reveal $PWID")"
 check "Delete with no: refused" "status=3 body=" "$(as arcapw "pw-delete $PWID")"
-check "and still listed" ok "$(as arcapw pw-list | grep -q "$ANA" && echo ok || echo gone)"
+check "and still listed" ok "$(as arcapw pw-list | grep -q "$PWID" && echo ok || echo gone)"
 g "echo yes > /tmp/sgl/sheet"
 check "Delete with yes" "status=0" "$(as arcapw "pw-delete $PWID" | sed 's/ body=.*//')"
-check "gone from the list" gone "$(as arcapw pw-list | grep -q "$ANA" && echo still || echo gone)"
-check "the other sign-in stays" ok "$(as arcapw pw-list | grep -q "$(printf 'bobby-77' | od -An -tx1 | tr -d ' \n')" && echo ok || echo gone)"
-check "and in Recently deleted" ok "$(as arcapw pw-deleted | grep -q "$ANA" && echo ok || echo missing)"
+check "gone from the list" gone "$(as arcapw pw-list | grep -q "$PWID" && echo still || echo gone)"
+check "the other sign-in stays" ok "$(as arcapw pw-list | grep -q "$PW2" && echo ok || echo gone)"
+check "and in Recently deleted" ok "$(as arcapw pw-deleted | grep -q "$PWID" && echo ok || echo missing)"
 g "echo no > /tmp/sgl/sheet"
 check "Put Back with no: refused" "status=3 body=" "$(as arcapw "pw-restore $PWID")"
 g "echo yes > /tmp/sgl/sheet"
 check "Put Back with yes" "status=0" "$(as arcapw "pw-restore $PWID" | sed 's/ body=.*//')"
-check "listed again" ok "$(as arcapw pw-list | grep -q "$ANA" && echo ok || echo gone)"
+check "listed again" ok "$(as arcapw pw-list | grep -q "$PWID" && echo ok || echo gone)"
 check "Put Back's sheet named the sign-in, twice" 2 "$(g "grep -c 'Put back the sign-in .*ana.* for .*mail.example.com' /tmp/sgl/sheets.log" || true)"
 check "Delete's too" 2 "$(g "grep -c 'Delete the sign-in .*ana.* for .*mail.example.com' /tmp/sgl/sheets.log" || true)"
 check "no sheet came from any other uid" 0 "$(g "grep -vc '^uid=65020 ' /tmp/sgl/sheets.log" || true)"
