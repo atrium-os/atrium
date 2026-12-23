@@ -284,6 +284,7 @@ fi
 logwait $T/scrinium.log 'a new folder .* made, filling it' 20 && ok "Files made the folder and fills it" || bad "no folder: $(V "grep 'scrinium: picker' $T/scrinium.log | tail -3" | tr '\n' ';')"
 logwait $PLOG 'atrium-archive: \(extracted\|not extracted\)' 60 || true
 check "Archive's count" "atrium-archive: extracted 3 files, 1 folders, $(( 23 + $(V "stat -f %z $B/pic.png") + 18 )) bytes; 3 left out, 0 unfinished" "$(V "grep 'atrium-archive: .*extracted' $PLOG | tail -1")"
+V "df -k $D | tail -1" | sed 's/^/  Documents disk: /'
 logwait $T/scrinium.log 'filled with' 20 && ok "the filling finished ($(V "grep -o 'filled with [0-9]* items' $T/scrinium.log | tail -1"))" || bad "no Finish: $(V "tail -3 $T/scrinium.log" | tr '\n' ';')"
 shot 4 archive-3-extracted
 X=$D/a-photos

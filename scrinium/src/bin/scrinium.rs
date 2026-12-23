@@ -32,7 +32,7 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtOrd};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -528,14 +528,15 @@ fn hand_over(child: &mut Child, embed: EmbedId, e: &mut Embed, o: Outcome, media
             }
             // The folder stays ours: the app asks for what goes in it.
             let filler = scrinium::fill::Filler::new(f);
-            let msg = ToParent::Filling { name: made.clone(), free: filler.free() };
+            let free = filler.free();
+            let msg = ToParent::Filling { name: made.clone(), free };
             if let Err(err) = child.emit(embed, msg.encode()) {
                 // Refused: the empty folder isn't left behind.
                 let _ = std::fs::remove_dir(dir.join(&made));
                 return Err(format!("limend refused the folder ({err:?})"));
             }
             e.fill = Some(filler);
-            eprintln!("scrinium: picker {embed}: a new folder {made} made, filling it for the app");
+            eprintln!("scrinium: picker {embed}: a new folder {made} made, filling it for the app ({free} bytes free)");
             Ok(())
         }
         Outcome::Folder { part, path, name } => {
@@ -562,6 +563,10 @@ fn workbook_failure(message: String) -> ToParent {
     }
     ToParent::Failed { why }
 }
+
+/// Bumped each time the picker finishes filling a folder it made, so the
+/// file manager's own window reads its open folder again.
+static FILLED: AtomicU64 = AtomicU64::new(0);
 
 fn serve_picker(limen_sock: String, fresco: String, places: SharedPlaces, media_sock: std::path::PathBuf) {
     std::thread::spawn(move || loop {
@@ -659,6 +664,7 @@ fn serve_picker(limen_sock: String, fresco: String, places: SharedPlaces, media_
                             if let Some(f) = e.fill.take() {
                                 let made = f.finish();
                                 eprintln!("scrinium: picker {embed}: filled with {made} items");
+                                FILLED.fetch_add(1, AtOrd::Release);
                                 let _ = child.emit(embed, ToParent::Done { files: 0 }.encode());
                             }
                             continue;
@@ -925,6 +931,8 @@ struct Network {
     /// Shares whose "connect at login" was asked (the answer is in the
     /// browser's state).
     asked_login: std::collections::HashSet<String>,
+    /// [`FILLED`] when the open folder was last read for it.
+    filled_seen: u64,
 }
 
 impl Network {
@@ -940,7 +948,7 @@ impl Network {
             }
         };
         let (tx, rx) = mpsc::channel();
-        let n = Network { media, restoring: Default::default(), arca: scrinium::shares::arca_socket(), embeds, cred_embed: None, rcode_embed: None, look_embed: None, printing: None, look_pdf_pending: false, document_print: None, look_text_file: None, look_file: None, tx, rx, forget: HashMap::new(), space: HashMap::new(), asked: HashMap::new(), offline: Default::default(), asked_login: Default::default() };
+        let n = Network { media, restoring: Default::default(), arca: scrinium::shares::arca_socket(), embeds, cred_embed: None, rcode_embed: None, look_embed: None, printing: None, look_pdf_pending: false, document_print: None, look_text_file: None, look_file: None, tx, rx, forget: HashMap::new(), space: HashMap::new(), asked: HashMap::new(), offline: Default::default(), asked_login: Default::default(), filled_seen: FILLED.load(AtOrd::Acquire) };
         n.refresh_saved();
         n
     }
@@ -1121,6 +1129,13 @@ impl Network {
         let mut b = pane.state.get_cloned();
         let mut changed = false;
         let mut open = None;
+        // The picker filled a folder: the open one may hold it now.
+        let filled = FILLED.load(AtOrd::Acquire);
+        if filled != self.filled_seen {
+            self.filled_seen = filled;
+            b.reload();
+            changed = true;
+        }
         // A press on Connect that no handle followed.
         if let Some(f) = &mut b.connect {
             changed |= f.tick(std::time::Instant::now());

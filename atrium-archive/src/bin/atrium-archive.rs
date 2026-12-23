@@ -369,7 +369,7 @@ fn worker(rx: mpsc::Receiver<Work>, tx: mpsc::Sender<Msg>, cancel: Arc<AtomicBoo
                 // The picker finishes once this end is gone.
                 drop(maker);
                 match &got {
-                    Ok(o) => eprintln!("atrium-archive: extracted {} files, {} folders, {} bytes; {} left out, {} unfinished{}", o.files, o.folders, o.bytes, o.skipped.len(), o.unfinished.len(), if o.stopped.is_some() { ", stopped early" } else { "" }),
+                    Ok(o) => eprintln!("atrium-archive: extracted {} files, {} folders, {} bytes; {} left out, {} unfinished{}{}", o.files, o.folders, o.bytes, o.skipped.len(), o.unfinished.len(), if o.stopped.is_some() { ", stopped early" } else { "" }, why_unfinished(&o)),
                     Err(why) => eprintln!("atrium-archive: not extracted: {why}"),
                 }
                 if !say(Msg::Extracted { got }) {
@@ -392,7 +392,7 @@ fn worker(rx: mpsc::Receiver<Work>, tx: mpsc::Sender<Msg>, cancel: Arc<AtomicBoo
                     wake.store(true, Ordering::Release);
                 });
                 match &got {
-                    Ok(o) => eprintln!("atrium-archive: extracted {} files, {} folders, {} bytes; {} left out, {} unfinished{}", o.files, o.folders, o.bytes, o.skipped.len(), o.unfinished.len(), if o.stopped.is_some() { ", stopped early" } else { "" }),
+                    Ok(o) => eprintln!("atrium-archive: extracted {} files, {} folders, {} bytes; {} left out, {} unfinished{}{}", o.files, o.folders, o.bytes, o.skipped.len(), o.unfinished.len(), if o.stopped.is_some() { ", stopped early" } else { "" }, why_unfinished(&o)),
                     Err(why) => eprintln!("atrium-archive: not extracted: {why}"),
                 }
                 if !say(Msg::Extracted { got }) {
@@ -449,6 +449,18 @@ fn archive_name(files: &[(String, File)], format: PackFormat) -> String {
     let mut stem = stem.to_string();
     atrium_archive_decode::cut(&mut stem, limen::picker::MAX_NAME - ext.len());
     format!("{stem}{ext}")
+}
+
+/// The first unfinished item and why, and why the job stopped, for the log.
+fn why_unfinished(o: &atrium_archive::extract::Outcome) -> String {
+    let mut s = String::new();
+    if let Some((name, why)) = o.unfinished.first() {
+        s.push_str(&format!(" (first: {}: {why})", name.escape_debug()));
+    }
+    if let Some(why) = &o.stopped {
+        s.push_str(&format!(" (stopped: {why})"));
+    }
+    s
 }
 
 fn main() {
