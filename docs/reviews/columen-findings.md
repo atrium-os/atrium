@@ -3993,9 +3993,16 @@ Review of 2de36fe (no High). Asked for and built:
     lock. Every arrival takes the kernel's lock (`Kernel::arrive`);
     the handler a vector is for is two words in the core's own block,
     written and cleared under the lock; pending, the count and the
-    storm mark are in the handler's header. The review's conditions
-    (1) and (2) were about the unlocked reader and are met by there
-    being none; the lockstep refinement map the review asked for is
+    storm mark are in the handler's header. **This reopens
+    C-H5-31** (Medium, taken): there a device was to take the lock at
+    most once for each `Ack`; as built it takes it for the arrival
+    that delivers, for three that are counted, and for what the IOMMU
+    still sends until it has forgotten the entries. Bounded for each
+    `Ack`, not once. Open until the review accepts the bound or the
+    unlocked count is built into the hardware layer's entry; the
+    storm run under KVM is to measure it. The review's conditions
+    (1) and (2) were about the unlocked reader and fall away with
+    it; the lockstep refinement map the review asked for is
     then the plain comparison of handler state and vector words after
     every step. Condition (3) holds and is tested: six handlers
     revoked with their Device go two to a record. Condition (4):

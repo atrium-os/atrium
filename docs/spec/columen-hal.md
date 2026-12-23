@@ -1394,9 +1394,19 @@ change with it.
   unlocked reader left to protect and is the comparison `arrive` makes
   under the lock: a vector whose words name a handler that is gone, born
   again, or no longer bound there is `Arrived::Unbound` and delivers
-  nothing. The cost is the lock on every interrupt; the lock's hold was
-  0.11 to 0.20 ms at worst on the box, and the clock step measures it
-  again with interrupts arriving.
+  nothing. **This goes back on C-H5-31 as it was taken**, and is not
+  closed by being built: that finding had an arrival that finds pending
+  set counted without the lock, so that a device takes the lock at most
+  once for each `Ack`. As built a device takes it for every arrival
+  until its entries are off: one that delivers, `MOST_UNANSWERED` (3)
+  that are counted, and then whatever the IOMMU had read before it was
+  told to forget, which is not waited for. That is bounded for each
+  `Ack` but it is more than once, and each of those arrivals waits for
+  the lock with every other entry. The lock's hold was 0.11 to 0.20 ms
+  at worst on the box. Either the review accepts the bound, or the
+  hardware layer's entry gets the unlocked count back (a word of the
+  core's own for each vector, read before the lock); the storm run under
+  KVM measures which it has to be.
 - *What an arrival answers.* `Nobodys` (no words for the vector),
   `Unbound`, `Counted` (pending was set), `Stormed` (the third unanswered
   arrival: the handler's entries are switched off through
