@@ -4008,6 +4008,64 @@ changed here, where it supersedes H4-7 and §10v:
   million counts of the time counter. Not run: the test image with an IOMMU at 16
   processors (the boot test runs it at 3).
 
+### 10x. As built (each core's timer and waits with a deadline, 2026-12-23)
+
+Kernel spec §8.1, kernel code design §4e. The kernel proper keeps the deadlines; this
+layer gives it the time and one timer for each core.
+
+- **The time** is the processor's time stamp counter, unchanged: a deadline is a count
+  of it. `Cpu::time` (one `RDTSC`), `Machine::time`; `columen_kernel::call::entered`
+  tells the kernel proper (`Kernel::advance`) at every entry from a program, and the
+  image's waiting loop each time a core wakes. Two cores may tell it counts out of
+  order; the kernel keeps the highest.
+- **The timer** is the local interrupt controller's in TSC-deadline mode, which the
+  boot already refuses to run without (`Feature::TscDeadline`). `apic::timer` writes
+  the timer's local vector (MSR 0x832: vector 0xf1, mode 10b, not masked), reads it
+  back, and writes no count (MSR 0x6e0 = 0); the boot processor and every other one
+  do it after `apic::on`. The boot says `columen: each core's timer interrupts at a
+  count of the time counter; none is set yet`.
+- **`Hardware::timer(core, at)`** writes the count to MSR 0x6e0, nought for none. Only
+  for the core the machine is (anything else is `WrongCore`). A count that has passed
+  interrupts at once, which is how a look that ended as many waits as it may is
+  followed by the next. **`Hardware::retime(cores)`** sends the interrupt a record
+  sends (0xf0): the core that takes it sets its timer as it leaves the kernel
+  (`Kernel::retimed`, after `serve`, from a program and where a core waits).
+- **The timer's interrupt** (`TIMER_VECTOR` 0xf1, of the priority of the kernel's
+  other vector and above every device's). From a program: `Kernel::expire`, the
+  controller is told, and the core goes back to its thread or idles. Where a core
+  waits: the trap returns without telling the controller, as for a device's, and the
+  waiting loop asks the controller's in-service bit (`Machine::timer_fired`) under
+  the lock, before the devices' vectors (the timer's is the higher, so the end of
+  interrupt answers for it first). A timer that fires with nothing due (the wait
+  ended as it fired, or the count was replaced while the interrupt was already on
+  its way) costs one look.
+- **The `Wait` trap** takes its deadline in the ABI's `TIMEOUT` register (R10):
+  nought only asks (`NotReady`), all ones waits without end, anything else is a
+  count (`TimedOut` at once if it has passed and no bit is there).
+- **Not built:** the rate page (C-T-2): a program reads the counter's rate from the
+  boot information's header and the counter itself with `RDTSC`. `Recv`/`Call`
+  deadlines (no such traps yet). A timer for a processor without TSC-deadline
+  (owed on a real machine, §5d). Budgets (kernel spec §8.2): nothing takes the
+  core from a thread yet.
+
+**Tests.** `hal`: `the_timer_is_set_to_a_deadline_at_its_vector_and_read_back`,
+`a_core_sets_its_own_timer_and_tells_another_to_set_its`. `kernel`: the end of
+`two_threads_of_one_core_take_turns_by_yield_wait_and_signal` (timer set at the wait,
+a timer that fires early, the timeout, a passed deadline, nought),
+`a_core_that_gains_a_deadline_is_told_and_sets_its_timer` (a waiting thread's time
+moved to a core that runs a thread), the trap tests for vector 0xf1 where a core
+waits and anywhere else. Planted faults: 13 in `hal` and `kernel`, 13 found; one in
+the image's waiting loop (the timer's bit never asked), found by the boot test.
+
+**Boot test** (`scripts/columen-smoke.sh`, 160 checks): the root program's
+`wait-times-out` (nobody signals: its core halts, the timer ends the halt at the
+count, `TimedOut` not before the count and less than a second after),
+`wait-deadline-passed` (a passed deadline, nought, and bits that win over a passed
+deadline), `signal-before-deadline` (a signal from another core ends a wait whose
+deadline is 30 seconds off) and `other-core-times-out` (a thread on another core
+times out there). On Vaahana's software machine in the cloud: 160 of 160, which is
+a check and not evidence of the processor's timer.
+
 ## 11. How it is checked
 
 - `hal` is under the workspace lints (no `unsafe`, no panics, no unchecked arithmetic,

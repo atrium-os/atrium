@@ -56,10 +56,19 @@ impl Kernel {
         status
     }
 
-    /// `Wait` on the notification in `slot`: the status, and the bits
-    /// that were there.
+    /// `Wait` on the notification in `slot` without end: the status,
+    /// and the bits that were there.
     #[cfg(feature = "test")]
     fn wait(self, slot: u32) -> (u64, u64) {
+        self.wait_until(slot, u64::MAX)
+    }
+
+    /// `Wait` on the notification in `slot` until the processor's
+    /// count of time reaches `deadline`: the status, and the bits
+    /// that were there. Nought only asks, and all ones is no
+    /// deadline.
+    #[cfg(feature = "test")]
+    fn wait_until(self, slot: u32, deadline: u64) -> (u64, u64) {
         let (status, bits): (u64, u64);
         // SAFETY: as in `trap_with`; the kernel answers a wait in
         // the two registers named as written.
@@ -70,9 +79,10 @@ impl Kernel {
                 inout("rax") Trap::Wait.raw() => status,
                 inout("rdi") SlotAddr::root(slot).raw() => bits,
                 inout("rsi") 0u64 => _,
+                inout("r10") deadline => _,
                 inout("r8") 0u64 => _, inout("r9") 0u64 => _, inout("r12") 0u64 => _,
                 inout("r13") 0u64 => _, inout("r14") 0u64 => _, inout("r15") 0u64 => _,
-                out("rcx") _, out("r11") _, out("rdx") _, out("r10") _,
+                out("rcx") _, out("r11") _, out("rdx") _,
             );
         }
         (status, bits)
@@ -213,7 +223,8 @@ mod test {
     // What a second thread of this program runs that waits: where
     // its stack register points it finds the page of trap stubs, the
     // notification it waits at, and the word it counts in. It waits,
-    // adds the bits it was woken with to the count, and waits again.
+    // with no deadline (all ones), adds the bits it was woken with to
+    // the count, and waits again.
     // A wait that is refused is added shifted up, and the thread
     // then yields for good, so that whoever shares its core goes on.
     core::arch::global_asm!(
@@ -223,6 +234,7 @@ mod test {
         "mov eax, 5",
         "mov rdi, [rsp + 8]",
         "xor esi, esi",
+        "mov r10, -1",
         "call qword ptr [rsp]",
         "test rax, rax",
         "jnz 3f",
@@ -264,6 +276,29 @@ mod test {
         "pause",
         "jmp 3b",
     );
+    // And one that waits with a deadline: as many counts of the
+    // processor's time ahead as the fourth word says. It adds the
+    // status and one to the count, once, and runs on without a
+    // call.
+    core::arch::global_asm!(
+        ".global columen_test_times_out",
+        "columen_test_times_out:",
+        "rdtsc",
+        "shl rdx, 32",
+        "or rax, rdx",
+        "add rax, [rsp + 24]",
+        "mov r10, rax",
+        "mov eax, 5",
+        "mov rdi, [rsp + 8]",
+        "xor esi, esi",
+        "call qword ptr [rsp]",
+        "inc rax",
+        "mov rcx, [rsp + 16]",
+        "lock add qword ptr [rcx], rax",
+        "3:",
+        "pause",
+        "jmp 3b",
+    );
     const _: () =
         assert!(Trap::Wait.raw() == 5 && Trap::Signal.raw() == 4 && Trap::Yield.raw() == 6);
     extern "C" {
@@ -271,6 +306,7 @@ mod test {
         fn columen_test_count();
         fn columen_test_waits();
         fn columen_test_signals();
+        fn columen_test_times_out();
     }
 
     /// Where a thread that runs one of them begins.
@@ -430,6 +466,15 @@ mod test {
             let [a, b, c] = seen;
             Line::new().text("  saw").hex(a).hex(b).hex(c).say(kernel);
         }
+    }
+
+    /// The processor's count of time, which a deadline is a count
+    /// of.
+    fn now() -> u64 {
+        // SAFETY: RDTSC reads a counter into two registers and
+        // touches nothing else; the kernel leaves it on for
+        // programs.
+        unsafe { core::arch::x86_64::_rdtsc() }
     }
 
     /// Say whether the fault was the one that had to come.
@@ -1703,6 +1748,72 @@ mod test {
             Line::new()
                 .text("other-core-waits none-to-run-on")
                 .say(kernel);
+        }
+        // A wait with a deadline (kernel spec §8.1). Nobody signals:
+        // this thread's core has nothing else to run and halts, its
+        // timer ends the halt at the count, and the wait ends with
+        // `TimedOut`, not before the count and not long after it. A
+        // fiftieth of a second ahead; "long" is a second, which a
+        // machine that translates every instruction keeps too.
+        let hz = info.header().time_hz;
+        let deadline = now().wrapping_add(hz / 50);
+        let (status, bits) = kernel.wait_until(bell, deadline);
+        let after = now();
+        result(
+            kernel,
+            "wait-times-out",
+            status == error(Error::TimedOut)
+                && after >= deadline
+                && after.wrapping_sub(deadline) < hz,
+            [status, bits, after.wrapping_sub(deadline)],
+        );
+        // A deadline that has passed is an answer at once, nought
+        // only asks, and bits that are there win over both.
+        let late = kernel.wait_until(bell, now().wrapping_sub(1)).0;
+        let asked = kernel.wait_until(bell, 0).0;
+        let rung = signal(kernel);
+        let had = kernel.wait_until(bell, 1);
+        result(
+            kernel,
+            "wait-deadline-passed",
+            late == error(Error::TimedOut)
+                && asked == error(Error::NotReady)
+                && rung == 0
+                && had == (0, 1),
+            [late, asked, had.0],
+        );
+        if let Some(core) = other {
+            // A signal from the other core before the deadline: the
+            // wait ends with the bit, and the timer that was set for
+            // it interrupts nothing later (the next test would see a
+            // wait end early).
+            count.store(0, Ordering::Relaxed);
+            let words = block_of(BEFORE_SIGNAL);
+            let begun = begin(kernel, core, begins_at(columen_test_signals), &words);
+            let far = now().wrapping_add(hz.saturating_mul(30));
+            let (status, bits) = kernel.wait_until(bell, far);
+            let early = now() < far;
+            let ended = end(kernel);
+            result(
+                kernel,
+                "signal-before-deadline",
+                begun && ended && early && (status, bits) == (0, 1),
+                [status, bits, u64::from(early)],
+            );
+            // And a thread on the other core that waits with a
+            // deadline while this one only looks on: that core's
+            // timer ends its wait, and it counts once.
+            count.store(0, Ordering::Relaxed);
+            let words = block_of(hz / 50);
+            let begun = begin(kernel, core, begins_at(columen_test_times_out), &words);
+            let (counted, last) = moves(&count, 0);
+            let ended = end(kernel);
+            result(
+                kernel,
+                "other-core-times-out",
+                begun && ended && counted && last == u64::from(Error::TimedOut.raw()) + 1,
+                [u64::from(counted), last, 0],
+            );
         }
         let gone = kernel.call(root, Method::CNodeDelete, &[u64::from(bell)]);
         result(kernel, "notification-deleted", ok(gone), [gone, 0, 0]);

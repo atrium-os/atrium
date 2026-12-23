@@ -25,7 +25,7 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin columen-smoke 155
+gate_begin columen-smoke 160
 
 ACCEL="${COLUMEN_ACCEL:-}"
 if [ -z "$ACCEL" ]; then
@@ -199,6 +199,10 @@ check "a core's wait for the lock is bounded, longer under a hypervisor, and by 
 RANGES=''
 check "the boot processor's interrupt controller is on" 1 \
     "$(has '^columen: interrupt controller on, every local vector masked$')"
+# Each core's timer: set to interrupt at a count of the time counter
+# (kernel spec §8.1), with no count until a wait has a deadline.
+check "the core's timer is set to interrupt at a count of the time counter" 1 \
+    "$(has "^columen: each core's timer interrupts at a count of the time counter; none is set yet\$")"
 check "a page below 1 MiB and a table below 4 GiB were set aside for the others to begin with" 1 \
     "$(has '^columen: other processors begin on the page at 0x[0-9a-f]\{4,5\}, with the table at 0x[0-9a-f]\{5,8\}$')"
 for n in 1 2; do
@@ -261,7 +265,8 @@ for name in call processors-run no-such-trap call-with-trap-flag user-single-ste
     sysenter user-gs-base call-with-nested-task-flag kernel-read code-write information-write \
     call-outside-trap-page method-of-another-object empty-slot unmap-then-touch retype-map-write delete-then-touch \
     expect-outside-code second-core-runs second-core-stopped second-core-again signal-then-wait \
-    same-core-yield-wait other-core-waits wait-for-other-core notification-deleted last-call; do
+    same-core-yield-wait other-core-waits wait-for-other-core wait-times-out wait-deadline-passed \
+    signal-before-deadline other-core-times-out notification-deleted last-call; do
     check "the program's entry: $name" 1 "$(has "^COLUMEN-TEST $name ok\$")"
 done
 # With no IOMMU there is no group of devices, and the program is told

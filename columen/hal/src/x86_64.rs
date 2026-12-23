@@ -69,6 +69,12 @@ pub mod msr {
 /// wait for it.
 pub const SERVE_VECTOR: u8 = 0xf0;
 
+/// The interrupt vector of a core's own timer. Of the same priority
+/// as [`SERVE_VECTOR`], and above every vector of a device: a core
+/// takes neither while the other is in service.
+pub const TIMER_VECTOR: u8 = 0xf1;
+const _: () = assert!(TIMER_VECTOR / 16 == SERVE_VECTOR / 16 && TIMER_VECTOR != SERVE_VECTOR);
+
 /// The first vector of a core that a device's interrupt can be sent
 /// to: above the processor's own 32 and the 16 the old interrupt
 /// controllers' lines would arrive at.
@@ -107,6 +113,8 @@ pub trait Cpu {
     /// Read one. The machine asks only for the registers of the
     /// interrupt controller that say what is in service.
     fn read_msr(&self, msr: u32) -> u64;
+    /// The processor's count of time (`rdtsc`).
+    fn time(&self) -> u64;
     /// Save the extended registers named by `mask` into the area at
     /// this physical address (`xsaves`).
     fn save(&mut self, area: u64, mask: u64);
@@ -382,6 +390,41 @@ impl<C: Cpu> Machine<C> {
     /// code's caller.
     pub fn handled(&mut self) {
         self.cpu.write_msr(crate::apic::msr::END, 0);
+    }
+
+    /// The processor's count of time now: what the kernel proper is
+    /// told at each entry ([`columen_core::Kernel::advance`]), and
+    /// what a deadline is a count of.
+    #[must_use]
+    pub fn time(&self) -> u64 {
+        self.cpu.time()
+    }
+
+    /// Whether this core has taken its timer's interrupt and not yet
+    /// said it was handled. A core that waits takes it, returns to
+    /// where it waited without telling the controller, and asks
+    /// here once it has the kernel's lock. Asked before
+    /// [`Machine::in_service`]: the timer's vector is above every
+    /// device's, so [`Machine::handled`] answers for it first.
+    #[must_use]
+    pub fn timer_fired(&self) -> bool {
+        let register = crate::apic::msr::IN_SERVICE.saturating_add(u32::from(TIMER_VECTOR / 32));
+        self.cpu.read_msr(register) >> (TIMER_VECTOR % 32) & 1 == 1
+    }
+
+    /// Send the interrupt that has a core look at its records, its
+    /// queue and its timer to each core of the set.
+    fn tell(&mut self, cores: u64) {
+        if cores.checked_shr(self.count).unwrap_or(0) != 0 {
+            self.fail(Broken::WrongCore);
+        }
+        for (core, id) in (0..self.count).zip(self.cores) {
+            if cores.checked_shr(core).unwrap_or(0) & 1 == 1 {
+                let target = u64::from(id).checked_shl(32).unwrap_or(0);
+                self.cpu
+                    .write_msr(msr::INTERRUPT_COMMAND, target | u64::from(SERVE_VECTOR));
+            }
+        }
     }
 
     /// The highest of the vectors for devices whose interrupt this
@@ -830,27 +873,34 @@ impl<C: Cpu> Hardware for Machine<C> {
         }
     }
 
-    // No call of this kernel takes a deadline yet (the traps pass
-    // none), so no core has one to set its timer for: the timer
-    // comes with the hardware layer's step of the clock.
-    fn timer(&mut self, _: u32, _: Option<u64>) {}
-    fn retime(&mut self, _: u64) {}
-
-    fn wake(&mut self, cores: u64) {
-        if cores.checked_shr(self.count).unwrap_or(0) != 0 {
+    // The timer is the core's own: only the core itself sets it. A
+    // count that has passed interrupts at once; nought is never. A
+    // write takes the place of the count before it, and an interrupt
+    // the controller already holds for the old count still arrives:
+    // the kernel proper finds nothing due then and goes on.
+    fn timer(&mut self, core: u32, at: Option<u64>) {
+        if core != self.core {
             self.fail(Broken::WrongCore);
+            return;
         }
-        // The same interrupt as for a record: a core that is
-        // interrupted looks at both. A core may ask it of itself: it
-        // has set its idle word and is about to halt, and the
-        // interrupt ends that halt.
-        for (core, id) in (0..self.count).zip(self.cores) {
-            if cores.checked_shr(core).unwrap_or(0) & 1 == 1 {
-                let target = u64::from(id).checked_shl(32).unwrap_or(0);
-                self.cpu
-                    .write_msr(msr::INTERRUPT_COMMAND, target | u64::from(SERVE_VECTOR));
-            }
-        }
+        self.cpu.write_msr(
+            crate::apic::msr::DEADLINE,
+            at.map_or(0, |count| count.max(1)),
+        );
+    }
+
+    // The same interrupt as for a record: a core that is interrupted
+    // sets its timer for what it then keeps as it leaves the kernel.
+    fn retime(&mut self, cores: u64) {
+        self.tell(cores);
+    }
+
+    // The same interrupt as for a record: a core that is
+    // interrupted looks at both. A core may ask it of itself: it
+    // has set its idle word and is about to halt, and the
+    // interrupt ends that halt.
+    fn wake(&mut self, cores: u64) {
+        self.tell(cores);
     }
 
     fn deliver<M: Mem>(
@@ -985,6 +1035,8 @@ mod tests {
     /// Where the recorder keeps what a model-specific register
     /// reads as, among its words.
     const MSRS: u64 = 0xffff_0000_0000_0000;
+    /// Where, beside them, the recorder keeps what `time` reads.
+    const TIME: u64 = 0x1_0000_0000;
 
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     enum Did {
@@ -1021,6 +1073,9 @@ mod tests {
         }
         fn read_msr(&self, msr: u32) -> u64 {
             self.load_word(MSRS + u64::from(msr))
+        }
+        fn time(&self) -> u64 {
+            self.load_word(MSRS + TIME)
         }
         fn save(&mut self, area: u64, mask: u64) {
             self.did.push(Did::Save(area, mask));
@@ -1389,6 +1444,40 @@ mod tests {
         m.interrupt(0b1001);
         assert_eq!(m.broken(), Some(Broken::WrongCore));
         assert_eq!(took(&mut m), [icr(0)]);
+    }
+
+    /// A core sets its own timer and no other's: the count goes to
+    /// the processor's deadline register, nought for none; another
+    /// core is told by the interrupt a record sends; and whether the
+    /// timer fired is the controller's bit for its vector.
+    #[test]
+    fn a_core_sets_its_own_timer_and_tells_another_to_set_its() {
+        let mut m = machine(1, &[]);
+        m.timer(1, Some(0x1234_5678_9abc));
+        m.timer(1, None);
+        assert_eq!(
+            took(&mut m),
+            [Did::Msr(0x6e0, 0x1234_5678_9abc), Did::Msr(0x6e0, 0)]
+        );
+        m.retime(0b101);
+        assert_eq!(
+            took(&mut m),
+            [
+                Did::Msr(0x830, 0xf0),
+                Did::Msr(0x830, 0x1_0002 << 32 | 0xf0)
+            ]
+        );
+        assert_eq!(m.broken(), None);
+        m.timer(0, Some(7));
+        assert_eq!(took(&mut m), []);
+        assert_eq!(m.broken(), Some(Broken::WrongCore));
+        let mut m = machine(1, &[]);
+        assert!(!m.timer_fired());
+        let register = MSRS + 0x810 + u64::from(TIMER_VECTOR / 32);
+        m.cpu_mut().words.insert(register, 1 << (TIMER_VECTOR % 32));
+        assert!(m.timer_fired());
+        m.cpu_mut().words.insert(MSRS + TIME, 99);
+        assert_eq!(m.time(), 99);
     }
 
     /// A core told to look at its queue of ready threads gets the

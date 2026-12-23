@@ -197,7 +197,12 @@ mod tests {
         // core asks another with and the controller's own spurious
         // one are far above.
         let theirs = BASE..=BASE + 15;
-        for own in [crate::x86_64::SERVE_VECTOR, crate::apic::SPURIOUS_VECTOR] {
+        let ours = [
+            crate::x86_64::SERVE_VECTOR,
+            crate::x86_64::TIMER_VECTOR,
+            crate::apic::SPURIOUS_VECTOR,
+        ];
+        for own in ours {
             assert!(!theirs.contains(&own), "{own}");
         }
         for exception in 0..32u8 {

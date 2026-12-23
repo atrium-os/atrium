@@ -45,7 +45,7 @@ use columen_hal::descriptors::{debug, flag, vector, Frame, KERNEL_CODE, USER_COD
 use columen_hal::legacy;
 use columen_hal::syscall;
 use columen_hal::uart::Log;
-use columen_hal::x86_64::{handler_vector, SERVE_VECTOR};
+use columen_hal::x86_64::{handler_vector, SERVE_VECTOR, TIMER_VECTOR};
 
 /// What the processor's own registers said when the entry was made.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -279,6 +279,12 @@ pub fn trap(
     // (`columen_hal::x86_64::Machine::in_service`). The controller is
     // not told here that the interrupt was handled: it is not, yet.
     if waiting && handler_vector(frame.vector).is_some() {
+        return Trapped::Return;
+    }
+    // The core's timer, likewise: where it waited the core asks the
+    // controller whether the timer fired
+    // (`columen_hal::x86_64::Machine::timer_fired`).
+    if waiting && frame.vector == u64::from(TIMER_VECTOR) {
         return Trapped::Return;
     }
     // The old interrupt controllers are masked, and can still raise

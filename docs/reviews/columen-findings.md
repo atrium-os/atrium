@@ -4009,6 +4009,15 @@ Review of 2de36fe (no High). Asked for and built:
     other calls that end a wait read through for `Suspend`'s order
     (none has it); time at a low rate in the walk of every call
     (`every_call_among_three_cores_meets_deadlines_alike_in_both`).
+  - **The clock in the hardware layer (mine, 2026-12-23; not
+    reviewed).** Hal spec §10x: each core's timer in TSC-deadline
+    mode at vector 0xf1, `Hardware::timer` writes the count,
+    `retime` is the interrupt a record sends, the kernel is told
+    the time at every entry, the `Wait` trap's deadline is in R10.
+    13 of 13 planted faults found in `hal` and `kernel`, one in
+    the image by the boot test (160 checks). Owed: the rate page
+    (C-T-2), the lateness of C-T-6 measured, a timer where
+    TSC-deadline is absent.
   - **Budgets, a design note (mine, 2026-12-23; reviewed).** Kernel
     spec §8.2. The seam of two budgets back to back is taken for
     this version; a thread pays for its own calls and not for an

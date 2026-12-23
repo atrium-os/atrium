@@ -14,13 +14,13 @@
 
 use crate::trap::Entry;
 use columen_abi::arguments::{self, Layout, Word, NO_SLOT};
-use columen_abi::x86_64::{Register, CAPABILITY, INFO, TRAP, WORDS};
+use columen_abi::x86_64::{Register, CAPABILITY, INFO, TIMEOUT, TRAP, WORDS};
 use columen_abi::{Access, Error, MessageInfo, Method, ObjectType, Rights, SlotAddr, Trap};
 use columen_core::{
     Fault, Hardware, Header, Kernel, Mem, Progress, Ran, Reach, SlotName, Stop, Trapped,
 };
 use columen_hal::registers::Registers;
-use columen_hal::x86_64::{handler_vector, Cpu, Machine, SERVE_VECTOR};
+use columen_hal::x86_64::{handler_vector, Cpu, Machine, SERVE_VECTOR, TIMER_VECTOR};
 use columen_hal::{apic, legacy, syscall};
 
 /// Why a thread cannot go on as it is.
@@ -438,10 +438,14 @@ fn make<M: Mem, H: Hardware>(
         // on; with none it waits and leaves the core. Either way the
         // answer is written when the thread is next on a core, by
         // the kernel proper, and not by the status below.
+        // The deadline is a count of the processor's time; nought
+        // asks only for what is there, and all ones waits without
+        // end (kernel spec §8.1).
         Trap::Wait => {
             let thread = k.current()?.ok_or(Fault::BadAddress(0))?;
             let at = SlotAddr::from_raw(register(r, CAPABILITY));
-            k.wait_on(thread, at, true).map(|_| Progress::Done)
+            k.wait_until(thread, at, register(r, TIMEOUT))
+                .map(|_| Progress::Done)
         }
         Trap::ReplyRecv | Trap::Recv | Trap::Send => Err(Error::Unsupported.into()),
     }
@@ -466,6 +470,8 @@ pub fn entered<M: Mem, C: Cpu>(
     entry: Entry,
     mut other: impl FnMut(&Kernel<M>, &Registers) -> bool,
 ) -> Result<Went, Fault> {
+    // The time, for every deadline the entry may look at or set.
+    k.advance(hw.time());
     let at = match entry {
         Entry::Fault {
             vector,
@@ -483,8 +489,25 @@ pub fn entered<M: Mem, C: Cpu>(
         // runs then, which the records may have changed.
         // A core that had set its idle word looks at its queue of
         // ready threads too: the same interrupt tells it of both.
+        // The same interrupt tells a core that it has gained a
+        // deadline earlier than its timer is set for: it sets the
+        // timer as it leaves, whatever it was interrupted for.
         Entry::Interrupt(SERVE_VECTOR) => {
             k.serve(core, hw)?;
+            k.retimed(core, hw)?;
+            hw.handled();
+            return Ok(if k.running(core)?.thread.is_some() {
+                Went::Back
+            } else {
+                Went::Idle
+            });
+        }
+        // The core's timer: the waits whose deadline has come end,
+        // as many as one look may, and the timer is set for what is
+        // left, at once if that is due too. One that fires with
+        // nothing due (the wait ended as it fired) costs the look.
+        Entry::Interrupt(TIMER_VECTOR) => {
+            k.expire(core, hw)?;
             hw.handled();
             return Ok(if k.running(core)?.thread.is_some() {
                 Went::Back
@@ -521,7 +544,7 @@ pub fn entered<M: Mem, C: Cpu>(
                 Went::Idle
             });
         }
-        // Nothing else is asked of any device or timer yet. One that
+        // Nothing else is asked of any device. One that
         // arrives all the same is not passed over in silence: the
         // controller would hold back every later one.
         Entry::Interrupt(_) => {
