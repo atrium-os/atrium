@@ -205,6 +205,20 @@ impl Core {
         unsafe { core::arch::x86_64::_rdtsc() }
     }
 
+    /// Whether this core takes interrupts now: the flag in its flags
+    /// register.
+    #[must_use]
+    pub fn interrupts_on(&self) -> bool {
+        let flags: u64;
+        // SAFETY: the flags are pushed and popped into a register;
+        // the stack is as it was afterwards and nothing else is
+        // touched.
+        unsafe {
+            asm!("pushfq", "pop {flags}", flags = out(reg) flags, options(preserves_flags));
+        }
+        flags & (1 << 9) != 0
+    }
+
     /// Empty this core's caches, writing back what they hold.
     pub fn flush_caches(&mut self) {
         // SAFETY: WBINVD changes no register and nothing memory

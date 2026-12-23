@@ -1119,6 +1119,41 @@ mod tests {
         assert_eq!(polled(&mut io).0, Err(Refused::Control(0x100d)));
     }
 
+    /// Nothing a device can cause is ever an error: every code a
+    /// device's doing gives, and every code nobody knows, in any
+    /// number, with a full log besides. The unit goes on translating
+    /// throughout: nothing written to its control register clears
+    /// the bit that has it on, and one look starts a log again at
+    /// most once.
+    #[test]
+    fn nothing_a_device_can_cause_stops_the_unit_or_the_machine() {
+        let mut io = Fake::default();
+        assert_eq!(start(&mut io, &UNIT), Ok(()));
+        io.wrote.clear();
+        for round in 0..20u16 {
+            for code in [2u64, 8, 9, 0, 0xa, 0xb, 0xc, 0xd, 0xe, 0xf] {
+                log(&mut io, code, round, u64::MAX);
+            }
+            io.registers.insert(amdvi::register::STATUS, 1);
+            for _ in 0..4 {
+                assert!(polled(&mut io).0.is_ok());
+            }
+        }
+        let seen = Seen::of(&io, &UNIT);
+        assert_eq!((seen.refused, seen.devices, seen.unknown), (20, 40, 140));
+        assert_eq!(seen.overflows, 20);
+        let control: Vec<u64> = io
+            .wrote
+            .iter()
+            .filter(|w| w.0 == 'r' && w.1 == amdvi::register::CONTROL)
+            .map(|w| w.2)
+            .collect();
+        // Off and on once for each time it was full, and the unit
+        // itself on in every word written.
+        assert_eq!(control.len(), 40);
+        assert!(control.iter().all(|word| word & amdvi::control::ON != 0));
+    }
+
     /// An event of the unit's own stops the reading there, and is
     /// what the look returns: each of the codes that are.
     #[test]

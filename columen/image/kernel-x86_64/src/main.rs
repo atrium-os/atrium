@@ -111,6 +111,9 @@ impl Platform for Machine {
     fn old_controllers(&mut self) -> [u8; 2] {
         columen_hal::legacy::quiet(&mut self.core.io())
     }
+    fn interrupts_on(&self) -> bool {
+        self.core.interrupts_on()
+    }
     fn opened_pins(&self) -> Option<u8> {
         cfg!(feature = "pins").then_some(PIN_VECTOR)
     }
@@ -217,6 +220,9 @@ struct Local {
     /// from a program, in counts of the time counter, for a test
     /// image to say.
     held: u64,
+    /// Which entry that was: its trap number and its message header,
+    /// as the program had them.
+    held_by: (u64, u64),
     /// Where the test image's program goes on after the fault it
     /// said it would make.
     #[cfg(feature = "test")]
@@ -726,6 +732,7 @@ extern "sysv64" fn arrived(handed: u64) -> ! {
                     patience: wake.patience,
                     waited: 0,
                     held: 0,
+                    held_by: (0, 0),
                     #[cfg(feature = "test")]
                     expected: None,
                     #[cfg(feature = "test")]
@@ -1148,6 +1155,7 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
                 patience,
                 waited: 0,
                 held: 0,
+                held_by: (0, 0),
                 #[cfg(feature = "test")]
                 expected: None,
                 #[cfg(feature = "test")]
@@ -1404,7 +1412,19 @@ fn user(
         return Err("entry from user mode before there is any");
     };
     let mut since = local.hw.cpu().time();
-    local.hw.arrive(registers::taken(frame, fs, gs));
+    let taken = registers::taken(frame, fs, gs);
+    let asked_for = |which: columen_abi::x86_64::Register| {
+        taken
+            .general
+            .get(usize::from(which.raw()))
+            .copied()
+            .unwrap_or(0)
+    };
+    let entered_by = (
+        asked_for(columen_abi::x86_64::TRAP),
+        asked_for(columen_abi::x86_64::INFO),
+    );
+    local.hw.arrive(taken);
     let cores = u32::try_from(local.facts.processors).unwrap_or(u32::MAX);
     #[cfg(feature = "test")]
     let went = {
@@ -1443,7 +1463,10 @@ fn user(
         #[cfg(feature = "test")]
         test::say(&mut local.said, serial);
         let now = local.hw.cpu().time();
-        local.held = local.held.max(now.wrapping_sub(since));
+        if now.wrapping_sub(since) > local.held {
+            local.held = now.wrapping_sub(since);
+            local.held_by = entered_by;
+        }
         let wait = wait.get_or_insert_with(|| local.patience.begin(now));
         if !wait.goes_on(now) {
             return Err("other cores did not forget what a call took away");
@@ -1543,7 +1566,11 @@ fn user(
     };
     *frame = leave_for(&mut local.hw, &shared.booted, thread)?;
     drop(shared);
-    local.held = local.held.max(local.hw.cpu().time().wrapping_sub(since));
+    let held = local.hw.cpu().time().wrapping_sub(since);
+    if held > local.held {
+        local.held = held;
+        local.held_by = entered_by;
+    }
     #[cfg(feature = "test")]
     test::say(&mut local.said, serial);
     if !local.may_leave() {
@@ -1603,6 +1630,11 @@ fn finish(local: &mut Local) -> ! {
         serial.text("columen: TEST the kernel's lock was held for at most ");
         serial.decimal(local.held);
         serial.text(" counts of the time counter by one entry from the program\n");
+        serial.text("columen: TEST that entry was trap ");
+        serial.hex(local.held_by.0);
+        serial.text(" with the message header ");
+        serial.hex(local.held_by.1);
+        serial.text("\n");
         if let Some(answered) = answered {
             serial.text("columen: TEST ");
             serial.decimal(u64::from(local.waited));

@@ -44,6 +44,9 @@ pub const ENABLED: u64 = 1 << 11;
 pub const X2: u64 = 1 << 10;
 /// A local vector that delivers nothing.
 pub const MASKED: u64 = 1 << 16;
+/// In a local vector, what only the controller sets: an interrupt
+/// not yet delivered, and a pin's interrupt not yet answered.
+pub const STANDING: u64 = 1 << 12 | 1 << 14;
 /// The software switch in the spurious vector's register.
 pub const SWITCH: u64 = 1 << 8;
 /// The vector the controller raises when an interrupt went away
@@ -66,6 +69,11 @@ pub enum Refused {
     },
     /// The spurious vector's register did not take its value.
     Spurious(u64),
+    /// A local vector does not read as masked: its register, and
+    /// what it holds. With one of the processor's own two pins open,
+    /// an interrupt reaches the processor that no IOMMU has judged
+    /// (review finding C-H5-27).
+    Local(u32, u64),
 }
 
 /// Turn the controller on for the processor whose number is `said`:
@@ -97,6 +105,13 @@ pub fn on(r: &mut impl Registers, said: u32) -> Result<(), Refused> {
     for (register, needs) in msr::LOCAL {
         if most >= needs {
             r.set_msr(register, MASKED);
+            // Read back, but for what the controller alone sets: an
+            // interrupt it has yet to deliver (bit 12) and one a pin
+            // still holds (bit 14).
+            let now = r.msr(register);
+            if now & !STANDING != MASKED {
+                return Err(Refused::Local(register, now));
+            }
         }
     }
     r.set_msr(msr::TASK_PRIORITY, 0);
@@ -248,6 +263,8 @@ mod tests {
         writes: Vec<(u32, u64)>,
         /// Bits of a register that are lost when written.
         lost: BTreeMap<u32, u64>,
+        /// Bits of a register that read as set whatever is written.
+        sticks: BTreeMap<u32, u64>,
     }
 
     impl Registers for Controller {
@@ -265,7 +282,8 @@ mod tests {
         fn set_msr(&mut self, number: u32, value: u64) {
             self.writes.push((number, value));
             let lost = *self.lost.get(&number).unwrap_or(&0);
-            self.held.insert(number, value & !lost);
+            let sticks = *self.sticks.get(&number).unwrap_or(&0);
+            self.held.insert(number, value & !lost | sticks);
         }
     }
 
@@ -340,6 +358,21 @@ mod tests {
         let mut c = controller(ENABLED | X2, 0, 6);
         c.lost.insert(msr::SPURIOUS, SWITCH);
         assert_eq!(on(&mut c, 0), Err(Refused::Spurious(0xff)));
+        // A pin of the processor's own that stays open, or keeps the
+        // way it delivers: each of the two, and nothing is switched
+        // on after it. What the controller alone sets is let be.
+        for (pin, stays) in [(0x835u32, 1u64 << 16), (0x836, 1 << 16)] {
+            let mut c = controller(ENABLED, 0, 6);
+            c.lost.insert(pin, stays);
+            assert_eq!(on(&mut c, 0), Err(Refused::Local(pin, 0)));
+            assert!(!c.writes.iter().any(|w| w.0 == msr::SPURIOUS));
+        }
+        let mut c = controller(ENABLED, 0, 6);
+        c.sticks.insert(0x836, 0x400);
+        assert_eq!(on(&mut c, 0), Err(Refused::Local(0x836, 0x1_0400)));
+        let mut c = controller(ENABLED, 0, 6);
+        c.sticks.insert(0x835, 1 << 12 | 1 << 14);
+        assert_eq!(on(&mut c, 0), Ok(()));
     }
 
     #[test]

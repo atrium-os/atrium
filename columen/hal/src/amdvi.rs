@@ -217,6 +217,11 @@ pub enum Kind {
     /// 1, 3, 4, 5, 6, 7). The kernel wrote what it read, or the
     /// machine is faulty; either way nothing it holds back can be
     /// relied on.
+    ///
+    /// Nothing a device can cause may be of this kind. Code 7 is
+    /// here only while no device is given a translation cache of
+    /// its own: none is ever asked to forget, so none can fail to
+    /// answer. With such devices it becomes a device's doing.
     Unit,
     /// A code this code does not know.
     Unknown,

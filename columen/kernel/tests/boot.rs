@@ -335,6 +335,10 @@ struct Machine {
     old: [u8; 2],
     /// The vector a test image has pins opened to.
     opened: Option<u8>,
+    /// From which look at the flag on the boot core takes
+    /// interrupts, if it ever does, and how often it was looked at.
+    interrupts_from: Option<u32>,
+    flag_looks: Cell<u32>,
     /// Whether this is a build that runs without an IOMMU.
     without_iommu: bool,
     direct: u64,
@@ -555,6 +559,12 @@ impl Platform for Machine {
     }
     fn without_iommu(&self) -> bool {
         self.without_iommu
+    }
+    fn interrupts_on(&self) -> bool {
+        // On from the given look on, counted from nought.
+        let look = self.flag_looks.get();
+        self.flag_looks.set(look + 1);
+        self.interrupts_from.is_some_and(|from| look >= from)
     }
     fn old_controllers(&mut self) -> [u8; 2] {
         let stores = self.memory.stores.borrow().len();
@@ -918,6 +928,8 @@ fn machine_with_tables_at(map: &[Region], processors: u8, acpi: u64) -> Machine 
         wires,
         old: [0xff; 2],
         opened: None,
+        interrupts_from: None,
+        flag_looks: Cell::new(0),
         without_iommu: true,
         memory,
         direct: DIRECT,
@@ -1904,6 +1916,9 @@ fn a_smoke_build_says_what_it_runs_without_and_waives_nothing_else() {
         fn old_controllers(&mut self) -> [u8; 2] {
             self.0.old_controllers()
         }
+        fn interrupts_on(&self) -> bool {
+            self.0.interrupts_on()
+        }
         fn opened_pins(&self) -> Option<u8> {
             self.0.opened_pins()
         }
@@ -1974,6 +1989,39 @@ fn a_smoke_build_says_what_it_runs_without_and_waives_nothing_else() {
     let (r, log) = run(&mut m);
     assert!(matches!(r, Err(Stopped::Features(_))));
     assert!(log.contains("STOP processor lacks x2apic") && !log.contains("SMOKE"));
+}
+
+/// The boot core takes no interrupt until every IOMMU has answered:
+/// the flag is looked at before anything of an interrupt controller
+/// or a unit is touched and again once the units have answered, and
+/// a core that takes interrupts at either look stops the boot
+/// (review finding C-H5-26).
+#[test]
+fn the_boot_core_takes_no_interrupt_until_the_iommus_have_answered() {
+    let mut m = one_iommu();
+    let (r, log) = run(&mut m);
+    assert!(r.is_ok(), "{log}");
+    assert_eq!(m.flag_looks.get(), 2);
+    // On from the start: nothing of a unit or a controller is
+    // written.
+    let mut m = one_iommu();
+    m.interrupts_from = Some(0);
+    let (r, log) = run(&mut m);
+    assert_eq!(r.err(), Some(Stopped::InterruptsOn));
+    assert!(log.contains("STOP the boot core takes interrupts before the iommus are on"));
+    assert!(m.wires.writes().is_empty());
+    assert!(!m.wires.model.borrow().made.iter().any(|a| a.0 == 'p'));
+    // Switched on while the units were started: seen when they have
+    // answered, and nothing is handed out.
+    let mut m = one_iommu();
+    m.interrupts_from = Some(1);
+    let (r, log) = run(&mut m);
+    assert_eq!(r.err(), Some(Stopped::InterruptsOn));
+    assert!(
+        log.contains("STOP the boot core takes interrupts before the iommus answered"),
+        "{log}"
+    );
+    assert!(log.contains("iommus on, every device blocked"));
 }
 
 #[test]
@@ -2086,6 +2134,9 @@ fn a_processor_without_random_numbers_stops_the_boot() {
             }
             fn old_controllers(&mut self) -> [u8; 2] {
                 self.0.old_controllers()
+            }
+            fn interrupts_on(&self) -> bool {
+                self.0.interrupts_on()
             }
             fn opened_pins(&self) -> Option<u8> {
                 self.0.opened_pins()
@@ -5395,6 +5446,9 @@ fn ranges_that_do_not_take_leave_the_processor_out() {
         }
         fn old_controllers(&mut self) -> [u8; 2] {
             self.0.old_controllers()
+        }
+        fn interrupts_on(&self) -> bool {
+            self.0.interrupts_on()
         }
         fn opened_pins(&self) -> Option<u8> {
             self.0.opened_pins()
