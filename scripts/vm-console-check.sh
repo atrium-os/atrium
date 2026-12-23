@@ -271,10 +271,20 @@ V "rm -rf /tmp/canary; mkdir -p /tmp/canary"
 PL=$(V "jexec -u $AU $JID /atrium/console/sh -c 'PATH=/atrium/console:/atrium-moved/console; export PATH; mv /atrium /atrium-moved && echo moved || echo not-moved; mkdir -p /atrium/sockets && ln -s /tmp/canary /atrium/console && ln -s /tmp/canary /atrium/sockets/horreum && echo planted || echo not-planted'" 2>&1 | tr '\n' ' ')
 echo "  as $AU in the app's tree: $PL"
 case "$PL" in *"not found"*) bad "the plant's programs weren't found: $PL" ;; *) ok "the plant ran (moved or not, as said)" ;; esac
+# The mounts are made when the app's jail is made (jaild, from the launch),
+# so the plant matters at the next start: end the terminal, the console's
+# shells and the app, then ask for a console, which starts the app again
+# over the planted tree. The launcher is in front once the terminal is gone.
+V "pkill -f atrium-term-socket; pkill -j $JID; pkill -f stay_probe" >/dev/null 2>&1
+i=0; while [ $i -lt 40 ] && V "jls -N name | grep -q '$STAY'"; do sleep 2; i=$((i+2)); done
+V "jls -N name | grep -q '$STAY'" && bad "the app's jails stayed: $(V "jls -N name jid | grep '$STAY'")" || ok "the app and its console are gone"
 press 60 60
-i=0; while [ $i -lt 30 ] && [ "$(V "grep -c 'console-probe: $STAY ->' $B/launcher.log" | tr -d ' ')" -lt 3 ]; do sleep 2; i=$((i+2)); done
+i=0; while [ $i -lt 40 ] && [ "$(V "grep -c 'console-probe: $STAY ->' $B/launcher.log" | tr -d ' ')" -lt 3 ]; do sleep 2; i=$((i+2)); done
+ANS=$(V "grep 'console-probe: $STAY ->' $B/launcher.log | tail -1" | sed 's/.*-> //')
 check "the console was asked for again" "3" "$(V "grep -c 'console-probe: $STAY ->' $B/launcher.log" | tr -d ' ')"
-echo "  its answer: $(V "grep 'console-probe: $STAY ->' $B/launcher.log | tail -1" | sed 's/.*-> //')"
+echo "  its answer: $ANS"
+echo "  jaild: $(V "grep -i 'outside the jail root\|resolves to' /var/log/atrium/jaild.log 2>/dev/null | tail -2")"
+case "$ANS" in *"lost focus"*) bad "the press never reached the start: $ANS" ;; *) ok "the press reached the app's start" ;; esac
 check "nothing is mounted on the planted target" "0" "$(V "mount -p | awk '\$2 == \"/tmp/canary\"' | wc -l" | tr -d ' ')"
 check "and nothing appeared in it" "0" "$(V "ls -A /tmp/canary | wc -l" | tr -d ' ')"
 
