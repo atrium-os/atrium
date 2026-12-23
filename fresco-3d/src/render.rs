@@ -43,6 +43,32 @@ struct Triangle {
     /// Which placement it belongs to: the small-mesh surfaces in order, then
     /// the geometry placements.
     placement: u32,
+    /// Texture coordinates at `a`, `a + e1` and `a + e2`; zero without any.
+    uv: [[f32; 2]; 3],
+}
+
+/// The reflectance of `tri` at the point `p` on it: its own, times its
+/// placement's texture there if it has one.
+fn reflectance(snapshot: &Snapshot, tri: &Triangle, p: V) -> V {
+    let texture = (tri.placement as usize)
+        .checked_sub(snapshot.surfaces.len())
+        .and_then(|i| snapshot.geometry.get(i))
+        .and_then(|placed| placed.texture.as_ref());
+    let Some(texture) = texture else { return tri.r };
+    let v = sub(p, tri.a);
+    let (d00, d01, d11) = (dot(tri.e1, tri.e1), dot(tri.e1, tri.e2), dot(tri.e2, tri.e2));
+    let (d20, d21) = (dot(v, tri.e1), dot(v, tri.e2));
+    let denom = d00 * d11 - d01 * d01;
+    if denom.abs() < 1e-30 {
+        return tri.r;
+    }
+    let (b1, b2) = ((d11 * d20 - d01 * d21) / denom, (d00 * d21 - d01 * d20) / denom);
+    let [uv0, uv1, uv2] = tri.uv;
+    let uv = [
+        uv0[0] + b1 * (uv1[0] - uv0[0]) + b2 * (uv2[0] - uv0[0]),
+        uv0[1] + b1 * (uv1[1] - uv0[1]) + b2 * (uv2[1] - uv0[1]),
+    ];
+    mul(tri.r, texture.sample(uv))
 }
 /// Möller–Trumbore distance along `d`, or `None` for a miss.
 fn hit_distance(t: &Triangle, o: V, d: V) -> Option<f32> {
@@ -275,12 +301,13 @@ pub fn shaded_at(
                 return [env[0], env[1], env[2], 1.];
             };
             let n = if dot(tri.n, dir) > 0. { scale(tri.n, -1.) } else { tri.n };
-            let o = add(add(c.origin, scale(dir, t)), scale(n, 0.0002));
+            let at = add(c.origin, scale(dir, t));
+            let o = add(at, scale(n, 0.0002));
             let mut light = env;
             if let Some(sun) = &snapshot.sun {
                 light = add(light, sunlight(&accel, sun, o, n));
             }
-            let [r, g, b] = mul(tri.r, light);
+            let [r, g, b] = mul(reflectance(snapshot, tri, at), light);
             [r, g, b, 1.]
         })
         .collect())
@@ -305,6 +332,7 @@ fn triangles(snapshot: &Snapshot) -> Result<Vec<Triangle>, &'static str> {
                 n: unit(n),
                 r: s.reflectance,
                 placement,
+                uv: [[0.; 2]; 3],
             });
         }
     }
@@ -323,7 +351,16 @@ fn triangles(snapshot: &Snapshot) -> Result<Vec<Triangle>, &'static str> {
                 return Err("invalid");
             };
             let (e1, e2) = (sub(b, a), sub(c, a));
-            tris.push(Triangle { a, e1, e2, n: unit(cross(e1, e2)), r: placed.surface.reflectance, placement });
+            let uv = idx.map(|i| g.uvs.get(i as usize).copied().unwrap_or([0.; 2]));
+            tris.push(Triangle {
+                a,
+                e1,
+                e2,
+                n: unit(cross(e1, e2)),
+                r: placed.surface.reflectance,
+                placement,
+                uv,
+            });
         }
     }
     Ok(tris)
@@ -398,8 +435,9 @@ pub fn frame_at(
                 } else {
                     tri.n
                 };
-                o = add(add(o, scale(dir, t)), scale(n, 0.0002));
-                throughput = mul(throughput, tri.r);
+                let at = add(o, scale(dir, t));
+                o = add(at, scale(n, 0.0002));
+                throughput = mul(throughput, reflectance(snapshot, tri, at));
                 if let Some(sun) = &snapshot.sun {
                     total = add(total, mul(throughput, sunlight(&accel, sun, o, n)));
                 }
@@ -427,7 +465,7 @@ mod tests {
 
     fn triangle(a: V, b: V, c: V) -> Triangle {
         let (e1, e2) = (sub(b, a), sub(c, a));
-        Triangle { a, e1, e2, n: unit(cross(e1, e2)), r: [0.5; 3], placement: 0 }
+        Triangle { a, e1, e2, n: unit(cross(e1, e2)), r: [0.5; 3], placement: 0, uv: [[0.; 2]; 3] }
     }
 
     /// `count` small triangles scattered through a 10 m cube, some of them

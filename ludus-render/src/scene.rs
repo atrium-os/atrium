@@ -6,10 +6,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use fresco_3d::{Geometry, PhysicalCameraParams, Snapshot, SunParams};
+use fresco_3d::{Geometry, PhysicalCameraParams, Snapshot, SunParams, Texture};
 
 use crate::device::{
     BufferId, BufferUse, Device, Draw, Error, Pass, PipelineDesc, PipelineId, Result, TargetId,
+    TextureId,
 };
 
 /// The renderer's SPIR-V, from `shaders/build.sh`.
@@ -22,6 +23,8 @@ pub struct Shaders<'a> {
 /// Clip-space depth of everything: with `w` the distance in image-plane
 /// units, depth is `NEAR / w`, one at the near plane and zero at infinity.
 const NEAR: f64 = 1e-3;
+/// A vertex: three floats of position, then two of texture coordinate.
+const VERTEX_STRIDE: u32 = 20;
 /// mat4, three rows, a reflectance and an id: see `shaders/scene.vert`.
 const DRAW_CONSTANTS: u32 = 128;
 /// The mat4 alone: see `shaders/shadow.vert`.
@@ -36,8 +39,8 @@ pub struct Frame {
     /// For each pixel, the placement seen (small-mesh surfaces in snapshot
     /// order, then geometry placements) and the distance to it from the eye.
     pub visibility: Vec<Option<(u32, f32)>>,
-    /// Vertex and index bytes sent to the device for this frame. A frame
-    /// that only moves things sends none for geometry it already holds.
+    /// Vertex, index and texel bytes sent to the device for this frame. A
+    /// frame that only moves things sends none for what it already holds.
     pub uploaded_bytes: u64,
 }
 
@@ -61,6 +64,9 @@ pub struct Renderer<D: Device> {
     /// Whether the shadow target holds a completed pass.
     shadow_drawn: bool,
     held: HashMap<usize, Held>,
+    /// Textures on the device, by the address of the scene's copy, which the
+    /// entry keeps alive so that the address cannot be reused.
+    textures: HashMap<usize, (Arc<Texture>, TextureId, u64)>,
     frame: u64,
 }
 
@@ -209,6 +215,18 @@ fn bytes_of(values: impl Iterator<Item = [u8; 4]>) -> Vec<u8> {
     values.flatten().collect()
 }
 
+/// Positions with their texture coordinates, or zeros where there are none.
+fn vertices(positions: &[[f32; 3]], uvs: &[[f32; 2]]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(positions.len() * VERTEX_STRIDE as usize);
+    for (i, p) in positions.iter().enumerate() {
+        let uv = uvs.get(i).copied().unwrap_or([0.; 2]);
+        for x in p.iter().chain(&uv) {
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+    }
+    out
+}
+
 /// The scene pass's uniform block: see `Frame` in `shaders/scene.frag`.
 fn frame_constants(snapshot: &Snapshot, view: Option<&SunView>) -> Vec<u8> {
     let eye = snapshot.camera.origin.map(f64::from);
@@ -248,13 +266,15 @@ impl<D: Device> Renderer<D> {
         let pipeline = device.create_pipeline(&PipelineDesc {
             vertex: shaders.scene_vertex,
             fragment: Some(shaders.scene_fragment),
-            vertex_stride: 12,
+            vertex_stride: VERTEX_STRIDE,
+            uv_offset: Some(12),
             draw_constants: DRAW_CONSTANTS,
         })?;
         let shadow_pipeline = device.create_pipeline(&PipelineDesc {
             vertex: shaders.shadow_vertex,
             fragment: None,
-            vertex_stride: 12,
+            vertex_stride: VERTEX_STRIDE,
+            uv_offset: None,
             draw_constants: SHADOW_CONSTANTS,
         })?;
         let shadow = device.create_shadow_target(shadow_side)?;
@@ -266,6 +286,7 @@ impl<D: Device> Renderer<D> {
             shadow_side,
             shadow_drawn: false,
             held: HashMap::new(),
+            textures: HashMap::new(),
             frame: 0,
         })
     }
@@ -283,12 +304,14 @@ impl<D: Device> Renderer<D> {
         // One entry per placement, in id order: its buffers, where it is,
         // its box in mesh space and its reflectance.
         let mut placed: Vec<(BufferId, BufferId, u32, Rows, [[f32; 3]; 2], [f32; 3])> = Vec::new();
+        // The texture of each placement, in the same order.
+        let mut textured: Vec<Option<TextureId>> = Vec::new();
         // Small meshes are a few hundred bytes and are not retained between
         // frames; they are sent again each time and released after the pass.
         let mut transient = Vec::new();
         let result = (|| {
             for (mesh, surface) in &snapshot.surfaces {
-                let vertices = bytes_of(mesh.positions.iter().flatten().map(|x| x.to_le_bytes()));
+                let vertices = vertices(&mesh.positions, &[]);
                 let indices = bytes_of(
                     mesh.triangles.iter().flatten().map(|i| u32::from(*i).to_le_bytes()),
                 );
@@ -301,12 +324,13 @@ impl<D: Device> Renderer<D> {
                 transient.push(indices);
                 let bounds = bounds_of(mesh.positions.iter());
                 placed.push((vertices, indices, index_count, IDENTITY, bounds, surface.reflectance));
+                textured.push(None);
             }
             for placement in &snapshot.geometry {
                 let key = Arc::as_ptr(&placement.geometry) as usize;
                 if !self.held.contains_key(&key) {
                     let g = &placement.geometry;
-                    let vertices = bytes_of(g.positions.iter().flatten().map(|x| x.to_le_bytes()));
+                    let vertices = vertices(&g.positions, &g.uvs);
                     let indices = bytes_of(g.triangles.iter().flatten().map(|i| i.to_le_bytes()));
                     let index_count = u32::try_from(indices.len() / 4)
                         .map_err(|_| Error::Invalid("index count"))?;
@@ -343,6 +367,24 @@ impl<D: Device> Renderer<D> {
                     held.bounds,
                     placement.surface.reflectance,
                 ));
+                textured.push(match &placement.texture {
+                    None => None,
+                    Some(texture) => {
+                        let key = Arc::as_ptr(texture) as usize;
+                        if !self.textures.contains_key(&key) {
+                            uploaded += texture.rgba.len() as u64;
+                            let id = self.device.create_texture(
+                                texture.width,
+                                texture.height,
+                                &texture.rgba,
+                            )?;
+                            self.textures.insert(key, (texture.clone(), id, 0));
+                        }
+                        let entry = self.textures.get_mut(&key).ok_or(Error::Invalid("texture"))?;
+                        entry.2 = self.frame;
+                        Some(entry.1)
+                    }
+                });
             }
 
             let boxes: Vec<_> = placed.iter().map(|p| (p.4, p.3)).collect();
@@ -359,7 +401,13 @@ impl<D: Device> Renderer<D> {
                         .map(|(vertices, indices, index_count, rows, _, _)| {
                             let mut constants = Vec::with_capacity(SHADOW_CONSTANTS as usize);
                             matrix(&view.rows, rows, &mut constants);
-                            Draw { vertices: *vertices, indices: *indices, index_count: *index_count, constants }
+                            Draw {
+                                vertices: *vertices,
+                                indices: *indices,
+                                index_count: *index_count,
+                                constants,
+                                texture: None,
+                            }
                         })
                         .collect(),
                     None => Vec::new(),
@@ -376,14 +424,15 @@ impl<D: Device> Renderer<D> {
             }
 
             let mut draws = Vec::with_capacity(placed.len());
-            for (id, (vertices, indices, index_count, rows, _, reflectance)) in
-                (1u32..).zip(&placed)
+            for ((id, (vertices, indices, index_count, rows, _, reflectance)), texture) in
+                (1u32..).zip(&placed).zip(&textured)
             {
                 draws.push(Draw {
                     vertices: *vertices,
                     indices: *indices,
                     index_count: *index_count,
                     constants: constants(&clip, rows, eye, *reflectance, id),
+                    texture: *texture,
                 });
             }
             self.device.render(&Pass {
@@ -405,6 +454,13 @@ impl<D: Device> Renderer<D> {
             if !keep {
                 device.destroy_buffer(held.vertices);
                 device.destroy_buffer(held.indices);
+            }
+            keep
+        });
+        self.textures.retain(|_, (_, id, seen)| {
+            let keep = *seen == frame;
+            if !keep {
+                device.destroy_texture(*id);
             }
             keep
         });
