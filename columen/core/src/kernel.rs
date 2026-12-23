@@ -507,6 +507,10 @@ pub struct Kernel<M: Mem> {
     /// has given something to look at, a bit each. Not state: empty
     /// between steps.
     pub(crate) gained: u64,
+    /// The count of the time counter the kernel was last told.
+    pub(crate) time: u64,
+    /// How many waits ever had a deadline.
+    pub(crate) timed_waits: u64,
     /// Whether the kernel is handed what its cores run.
     #[cfg(any(test, feature = "free-dispatch"))]
     pub(crate) free: bool,
@@ -789,6 +793,8 @@ impl<M: Mem> Kernel<M> {
                 groups: b.groups,
                 changed: [0; GROUP_WORDS],
                 gained: 0,
+                time: 0,
+                timed_waits: 0,
                 #[cfg(any(test, feature = "free-dispatch"))]
                 free: false,
             },

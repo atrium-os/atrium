@@ -8,6 +8,7 @@
 //! no list to walk.
 
 use crate::addr::Reach;
+use crate::clock::FOREVER;
 use crate::handle::Header;
 use crate::kernel::{has, Kernel, SlotName, Stop};
 use crate::mem::{Fault, Mem};
@@ -121,6 +122,35 @@ impl<M: Mem> Kernel<M> {
     /// `AlreadyBound` if another thread waits there and can still be
     /// served. A refused wait has changed nothing.
     pub fn wait_on(&mut self, waiter: Header, at: SlotAddr, block: bool) -> Result<Waited, Stop> {
+        self.wait_for(waiter, at, block.then_some(FOREVER))
+    }
+
+    /// The same with a deadline (kernel spec §8.1), a count of the
+    /// time counter: with no bits there, 0 says `NotReady` as a look
+    /// does, a count the time has reached says `TimedOut`,
+    /// [`FOREVER`] waits with no deadline, and any other count waits
+    /// until a signal comes or the time reaches it, when the wait
+    /// ends with `TimedOut`. Bits that are there are taken whatever
+    /// the deadline.
+    ///
+    /// # Errors
+    /// As [`Kernel::wait_on`]; `TimedOut`; `BadArgument` for a
+    /// deadline in a kernel that has no cores, which has no timer.
+    pub fn wait_until(
+        &mut self,
+        waiter: Header,
+        at: SlotAddr,
+        deadline: u64,
+    ) -> Result<Waited, Stop> {
+        self.wait_for(waiter, at, (deadline != 0).then_some(deadline))
+    }
+
+    fn wait_for(
+        &mut self,
+        waiter: Header,
+        at: SlotAddr,
+        until: Option<u64>,
+    ) -> Result<Waited, Stop> {
         let root = self.thread_root(waiter)?.ok_or(Error::NotConfigured)?;
         self.may_block(waiter)?;
         let (_, cap) = self.named_cap(self.resolve(root, at, Reach::Use)?)?;
@@ -137,8 +167,14 @@ impl<M: Mem> Kernel<M> {
             waiter.set_answer(&mut self.mem, Some(Ok(held)))?;
             return Ok(Waited::Had(held));
         }
-        if !block {
+        let Some(until) = until else {
             return Err(Error::NotReady.into());
+        };
+        if until <= self.time {
+            return Err(Error::TimedOut.into());
+        }
+        if until != FOREVER && self.cores.is_none() {
+            return Err(Error::BadArgument.into());
         }
         self.may_wait_at(notification)?;
         // The thread that waits there is judged now as it would be at
@@ -157,6 +193,7 @@ impl<M: Mem> Kernel<M> {
         waiter.set_wait(&mut self.mem, Some(Waiting::Notified(notification)))?;
         self.set_one_name(waiter, root, at)?;
         waiter.set_answer(&mut self.mem, None)?;
+        self.timer_begin(waiter, until)?;
         Ok(Waited::Waits)
     }
 

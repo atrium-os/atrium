@@ -871,8 +871,9 @@ pub enum JoinBroken {
     /// run than [`MOST_STOOD_DOWN`].
     LongTake,
     /// With queues: a wait has a deadline that its core's timer is
-    /// not set for (it is set for a later time, or not at all), and
-    /// nothing is on its way to have the core set it.
+    /// not set for (it is set for a later time, or not at all), the
+    /// core is not in the kernel, where it would set it as it
+    /// leaves, and nothing is on its way to have the core set it.
     LostDeadline,
 }
 
@@ -1970,13 +1971,16 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             }
         }
         // The timers. The core that was in the kernel sets its own
-        // before it leaves; another whose earliest deadline this step
-        // made earlier is told, and sets its own when it hears.
+        // before it leaves (one that stays, waiting in its call for
+        // the others, sets it when that is over); another whose
+        // earliest deadline this step made earlier is told, and sets
+        // its own when it hears.
         for core in 0..K {
             let want = u8::try_from(core).ok().and_then(|c| self.caps.timer_of(c));
+            let stays = self.is_waiting(core);
             let armed = self.armed.get_mut(core).ok_or(JoinError::Internal)?;
             if actor == Some(core) {
-                if self.rules.arm_own {
+                if self.rules.arm_own && !stays {
                     *armed = want;
                 }
             } else if want.is_some_and(|w| armed.is_none_or(|a| w < a)) && self.rules.tell_timer {
@@ -3177,11 +3181,12 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         }
         // A timer that is set early only costs an interrupt; one set
         // late, with nothing on its way to the core, is a deadline
-        // nobody keeps.
+        // nobody keeps. A core that waits in a call is in the kernel
+        // and sets its timer when it leaves.
         for core in 0..K {
             let want = u8::try_from(core).ok().and_then(|c| self.caps.timer_of(c));
             let late = want.is_some_and(|w| self.armed(core).is_none_or(|a| w < a));
-            if late && !self.is_retimed(core) {
+            if late && !self.is_retimed(core) && !self.is_waiting(core) {
                 return Err(JoinBroken::LostDeadline);
             }
         }

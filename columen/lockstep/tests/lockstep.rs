@@ -79,7 +79,7 @@ const CORE_BASE: u64 = MEMORY2_HEADER + HEADER_BYTES;
 const CORES: usize = 3;
 const VECTORS: u8 = 2;
 const CORE_WORDS: u64 =
-    3 * (16 + 6 * (columen_model::RECORD_ROOM as u64) + 2 * 2 * 2 + 2 * VECTORS as u64);
+    3 * (19 + 6 * (columen_model::RECORD_ROOM as u64) + 2 * 2 * 2 + 2 * VECTORS as u64);
 /// The kernel's half of a top table as the hardware layer would have
 /// made it at boot: 256 words after the cores' blocks, in no untyped
 /// object, each unlike any other word in the world.
@@ -199,6 +199,9 @@ enum Op {
     /// A wait by this thread at the notification its capability
     /// names, or only a look.
     Wait(ObjId, A, bool),
+    /// The same by the thread its core runs, with a deadline: nought
+    /// only looks.
+    WaitUntil(A, u64),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1763,7 +1766,7 @@ impl World {
             ),
             // A handler is bound to a core's vector: only a world
             // with cores has any.
-            Op::IssueHandler { .. } | Op::SetNotification(..) | Op::Ack(..) => {
+            Op::IssueHandler { .. } | Op::SetNotification(..) | Op::Ack(..) | Op::WaitUntil(..) => {
                 unreachable!("{op:?} in a world without cores")
             }
             // The answer is whether the thread waits now.
@@ -1820,7 +1823,7 @@ impl World {
                     self.seen.signals_woke += 1;
                     false
                 }
-                Op::Wait(..) => {
+                Op::Wait(..) | Op::WaitUntil(..) => {
                     self.seen.waits_begun += 1;
                     false
                 }
@@ -2533,6 +2536,16 @@ impl World {
             o.revoking.map(|r| self.slot_at(r)),
             "its revoke: {ctx}"
         );
+        assert_eq!(
+            self.kernel.deadline_of(h).unwrap(),
+            self.model.deadline_of(id),
+            "the deadline of its wait: {ctx}"
+        );
+        assert_eq!(
+            self.kernel.timer_core(h).ok(),
+            self.model.timer_core(id).map(u32::from),
+            "the core its deadline is on: {ctx}"
+        );
         let runs = self.model.can_run(id);
         assert_eq!(self.kernel.can_run(h).unwrap(), runs, "can run: {ctx}");
         let space = self.model.thread_space(id);
@@ -3023,6 +3036,10 @@ struct Hw {
     /// it, and how often any was told.
     told: [bool; CORES],
     wakes: u64,
+    /// What each core's timer is set for, and the cores told to set
+    /// theirs again that have yet to hear.
+    armed: [Option<u64>; CORES],
+    retime: [bool; CORES],
     /// Answers handed to a thread's registers as it was put on a core.
     answers: u64,
     forgets: u64,
@@ -3499,6 +3516,17 @@ impl Hardware for Hw {
         }
     }
 
+    fn timer(&mut self, core: u32, at: Option<u64>) {
+        self.armed[core as usize] = at;
+    }
+
+    fn retime(&mut self, cores: u64) {
+        assert!(cores != 0 && cores >> CORES == 0);
+        for core in (0..CORES).filter(|c| cores >> c & 1 == 1) {
+            self.retime[core] = true;
+        }
+    }
+
     fn wake(&mut self, cores: u64) {
         assert!(cores != 0 && cores >> CORES == 0);
         self.wakes += 1;
@@ -3599,6 +3627,16 @@ struct CoreSeen {
     arrived_delivered: u64,
     arrived_woke: u64,
     arrived_idle: u64,
+    /// Time: timers that fired, those that ended a wait, that ended
+    /// as many as one look may, that found nothing, that ended a
+    /// halt; and cores that heard they were to set theirs again,
+    /// which a deadline that moved to them had them told.
+    expired: u64,
+    timed_out: u64,
+    expired_most: u64,
+    expired_for_nothing: u64,
+    expired_idle: u64,
+    retimed: u64,
     handlers_made: u64,
     handlers_unbound: u64,
     acks_after_storm: u64,
@@ -3918,6 +3956,19 @@ impl World {
                 (
                     KernelCall::Signal { via },
                     Box::new(move |k: &mut K, _: &mut Hw| k.signal(v).map(|_| CP::Done)),
+                    Note::Nothing,
+                )
+            }
+            Op::WaitUntil(at, deadline) => {
+                if deadline == 0 {
+                    return None;
+                }
+                (
+                    KernelCall::WaitUntil { at, deadline },
+                    Box::new(move |k: &mut K, _: &mut Hw| {
+                        let waiter = k.current()?.ok_or(columen_abi::Error::NotConfigured)?;
+                        k.wait_until(waiter, addr(at), deadline).map(|_| CP::Done)
+                    }),
                     Note::Nothing,
                 )
             }
@@ -4470,6 +4521,21 @@ impl World {
                 "idle: {ctx}"
             );
             assert_eq!(hw.told[core], j.is_told(core), "told: {ctx}");
+            // The timers: where each stands, what it is set for as
+            // the kernel keeps it and as the hardware was told, and
+            // who has been told to set it again.
+            assert_eq!(
+                self.kernel.timer_of(core as u32).unwrap(),
+                j.caps().timer_of(core as u8),
+                "the earliest deadline: {ctx}"
+            );
+            assert_eq!(
+                self.kernel.armed(core as u32).unwrap(),
+                j.armed(core),
+                "the timer as the kernel keeps it: {ctx}"
+            );
+            assert_eq!(hw.armed[core], j.armed(core), "the timer: {ctx}");
+            assert_eq!(hw.retime[core], j.is_retimed(core), "retime: {ctx}");
             // The handler each of the core's vectors is for, and the
             // interrupts on their way to it.
             for vector in 0..VECTORS {
@@ -5106,6 +5172,83 @@ impl World {
         m
     }
 
+    /// Time passes.
+    fn advance(&mut self, by: u64) {
+        let cored = self.cored.as_deref_mut().unwrap();
+        let to = cored.joined.caps().now() + by;
+        assert_eq!(
+            cored.joined.step(JoinStep::Advance { to }),
+            Ok(JoinOutcome::Stepped)
+        );
+        self.kernel.advance(to);
+        assert_eq!(self.kernel.now(), to);
+        cored.say(format!("the time is {to}"));
+        self.after_step(&format!("the time came to {to}"));
+    }
+
+    /// With queues: the core's timer, whose time has come, interrupts
+    /// it. Whether it did.
+    fn expire(&mut self, core: usize) -> bool {
+        self.serve_before(core);
+        let cored = self.cored.as_deref_mut().unwrap();
+        let idle = cored.joined.is_idle(core);
+        let before: Vec<(ObjId, u64)> = (0..OBJS as u16)
+            .map(ObjId)
+            .filter(|t| cored.joined.caps().timer_core(*t) == Some(core as u8))
+            .filter_map(|t| Some((t, cored.joined.caps().deadline_of(t)?)))
+            .collect();
+        match cored.joined.step(JoinStep::Expire { core }) {
+            Ok(JoinOutcome::Stepped) => {}
+            Err(JoinError::NotEnabled) => return false,
+            other => panic!("{other:?} from a timer"),
+        }
+        if idle {
+            cored.seen.woken += u64::from(cored.hw.told[core]);
+            cored.hw.told[core] = false;
+            cored.seen.expired_idle += 1;
+        }
+        // A timer that has fired is set for nothing until it is set
+        // again, and the core is in the kernel now, where it sets it.
+        cored.hw.armed[core] = None;
+        cored.hw.retime[core] = false;
+        let ended = self.kernel.expire(core as u32, &mut cored.hw).unwrap();
+        let gone = before
+            .iter()
+            .filter(|(t, _)| cored.joined.caps().deadline_of(*t).is_none())
+            .count();
+        assert_eq!(usize::from(ended), gone, "waits the timer ended");
+        let seen = &mut cored.seen;
+        seen.expired += 1;
+        seen.timed_out += u64::from(ended > 0);
+        seen.expired_most += u64::from(ended == columen_core::MOST_EXPIRED);
+        seen.expired_for_nothing += u64::from(ended == 0);
+        cored.say(format!("core {core}'s timer fires: {ended} waits end"));
+        self.after_step(&format!("core {core}'s timer fired"));
+        true
+    }
+
+    /// With queues: a core told to set its timer again hears.
+    fn retime(&mut self, core: usize) -> bool {
+        self.serve_before(core);
+        let cored = self.cored.as_deref_mut().unwrap();
+        let idle = cored.joined.is_idle(core);
+        match cored.joined.step(JoinStep::Retime { core }) {
+            Ok(JoinOutcome::Stepped) => {}
+            Err(JoinError::NotEnabled) => return false,
+            other => panic!("{other:?} from the interrupt for the timer"),
+        }
+        if idle {
+            cored.seen.woken += u64::from(cored.hw.told[core]);
+            cored.hw.told[core] = false;
+        }
+        cored.hw.retime[core] = false;
+        self.kernel.retimed(core as u32, &mut cored.hw).unwrap();
+        cored.seen.retimed += 1;
+        cored.say(format!("core {core} sets its timer again"));
+        self.after_step(&format!("core {core} set its timer again"));
+        true
+    }
+
     /// With queues: a core that has set its idle word halts. Nothing
     /// of the kernel's runs: the word is set already.
     fn halt(&mut self, core: usize) -> bool {
@@ -5517,6 +5660,7 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
             | Op::SetNotification(..)
             | Op::Ack(..)
             | Op::Wait(..)
+            | Op::WaitUntil(..)
     );
     if by_slot_only || !rng.chance(40) {
         return op;
@@ -5582,7 +5726,8 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
         | Op::IssueHandler { .. }
         | Op::SetNotification(..)
         | Op::Ack(..)
-        | Op::Wait(..) => unreachable!(),
+        | Op::Wait(..)
+        | Op::WaitUntil(..) => unreachable!(),
     };
     Op::At(root, at)
 }
@@ -10747,6 +10892,23 @@ fn threads_go_between_their_queue_and_what_they_wait_in() {
     assert!(w.serve(0));
     assert_eq!(runs(&w, 0), Some(headers[0]));
     assert_eq!(w.cored().hw.answers, 2);
+    // It waits again, its core halts, and another core suspends it:
+    // its wait ends, but it is in no queue for a moment either, and
+    // its core is told of nothing (found by the random runs when
+    // time was added to them: the kernel ended the wait before it
+    // stopped the thread, and woke the core for a thread that had
+    // left its queue again by the end of the call).
+    assert_eq!(
+        by(&mut w, 0, Op::Wait(ids[0], there, true)),
+        JoinOutcome::Done
+    );
+    assert!(w.halt(0));
+    // (By the third core: the second set its idle word when its
+    // signal left it with nothing to run.)
+    assert_eq!(by(&mut w, 2, Op::Suspend(slot(a, 0))), JoinOutcome::Done);
+    assert!(queue(&w).is_empty());
+    assert_eq!(w.cored().hw.wakes, 1);
+    assert!(!w.cored().hw.told[0]);
 }
 
 fn threads_on_cores(serve_first: bool, ready: bool) {
@@ -10799,6 +10961,12 @@ fn threads_on_cores(serve_first: bool, ready: bool) {
         total.looked_again += s.looked_again;
         total.halted += s.halted;
         total.woken += s.woken;
+        total.expired += s.expired;
+        total.timed_out += s.timed_out;
+        total.expired_most += s.expired_most;
+        total.expired_for_nothing += s.expired_for_nothing;
+        total.expired_idle += s.expired_idle;
+        total.retimed += s.retimed;
         wakes += cored.hw.wakes;
         answers += cored.hw.answers;
         saved += cored.hw.saved;
@@ -12416,6 +12584,150 @@ fn interrupts_and_threads_on_queues_go_alike_in_both() {
         if steps() >= 400_000 {
             assert!(total.arrived_woke > 0, "{total:?}");
         }
+    }
+}
+
+/// What a thread, or whoever holds its capabilities, does about time:
+/// waits with deadlines at two notifications, signals, and the calls
+/// that move a waiting thread's time, take it or stop the thread.
+fn clock_op(w: &World, rng: &mut Rng, bells: &[SlotRef; 2]) -> Op {
+    let now = w.model.now();
+    // Through the threads' root to the CNode the notifications are in.
+    let there = |rng: &mut Rng| A {
+        via: Some(3),
+        index: bells[rng.below(2)].index,
+    };
+    let sched = |w: &World, rng: &mut Rng| slot_of(w, rng, Kind::SchedContext);
+    match rng.below(22) {
+        // The present count (which is too late) or a little ahead.
+        0..=8 => Op::WaitUntil(there(rng), (now + rng.below(6) as u64).max(1)),
+        9 => Op::WaitUntil(there(rng), [0, u64::MAX][rng.below(2)]),
+        10..=12 => Op::Signal(bells[rng.below(2)]),
+        13 => Op::Suspend(slot_of(w, rng, Kind::Thread)),
+        14..=15 => Op::Resume(slot_of(w, rng, Kind::Thread)),
+        16 => Op::UnbindSched(sched(w, rng)),
+        17..=18 => Op::BindSched(slot_of(w, rng, Kind::Thread), sched(w, rng)),
+        19..=20 => Op::Configure(S::sched_control_slot(), sched(w, rng), rng.chance(85)),
+        _ => {
+            let kind = [Kind::Notification, Kind::Thread, Kind::SchedContext][rng.below(3)];
+            if rng.chance(30) {
+                Op::Delete(slot_of(w, rng, kind), any_budget(rng))
+            } else {
+                Op::Signal(bells[rng.below(2)])
+            }
+        }
+    }
+}
+
+/// One step of a world with time: a call about it, time passing, a
+/// timer firing (most often one whose time has come), a core hearing
+/// that it is to set its timer again, a core idling, or a step of
+/// any world with cores.
+fn clock_step(w: &mut World, rng: &mut Rng, bells: &[SlotRef; 2]) {
+    let core = rng.below(CORES);
+    match rng.below(100) {
+        0..=44 => {
+            if w.cored().joined.is_waiting(core) {
+                w.retire(core);
+                return;
+            }
+            // Time is put on another core as often as not.
+            w.cored_mut().on = rng.chance(60).then(|| rng.below(CORES) as u8);
+            let op = clock_op(w, rng, bells);
+            w.call_on(core, &op);
+        }
+        45..=59 => w.advance(1 + rng.below(3) as u64),
+        60..=74 => {
+            let now = w.model.now();
+            let due: Vec<usize> = (0..CORES)
+                .filter(|c| w.cored().joined.armed(*c).is_some_and(|a| a <= now))
+                .collect();
+            match rng.pick(&due) {
+                Some(c) if rng.chance(85) => w.expire(c),
+                _ => w.expire(core),
+            };
+        }
+        75..=80 => {
+            let told: Vec<usize> = (0..CORES)
+                .filter(|c| w.cored().joined.is_retimed(*c))
+                .collect();
+            w.retime(rng.pick(&told).unwrap_or(core));
+        }
+        81..=88 => {
+            match rng.below(3) {
+                0 => w.take(core),
+                1 => w.halt(core),
+                _ => w.serve(core),
+            };
+        }
+        _ => core_step(w, rng),
+    }
+}
+
+/// Time beside threads that run from their cores' queues (kernel
+/// spec §8.1): waits with deadlines begin and end, by a signal, by
+/// their timer or by the thread being stopped; a timer ends as many
+/// waits as one look may and fires again; a core that halts is woken
+/// by its timer; a waiting thread's time is moved to another core
+/// and that core is told; and after every step each core's tree of
+/// deadlines, its earliest, what its timer is set for and who has
+/// been told are the model's.
+#[test]
+fn time_and_threads_on_queues_go_alike_in_both() {
+    const PER_WORLD: u64 = 300;
+    let worlds = steps() / 16 / PER_WORLD;
+    let mut total = CoreSeen::default();
+    let only: Option<u64> = std::env::var("COLUMEN_WORLD")
+        .ok()
+        .and_then(|s| s.parse().ok());
+    for seed in (1..=worlds).filter(|s| only.is_none_or(|o| o == *s)) {
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        if std::env::var_os("COLUMEN_SHOW_CALLS").is_some() {
+            eprintln!("world {seed}");
+        }
+        let (mut w, _, _, c, _) = run_world();
+        let free: Vec<SlotRef> = (0..8)
+            .map(|i| slot(c, i))
+            .filter(|s| w.model.slot_view(*s).is_ok_and(|v| v.cap.is_none()))
+            .collect();
+        let bells = [free[0], free[1]];
+        let make = Op::Retype {
+            untyped: S::BOOT_UNTYPED_SLOT,
+            kind: Kind::Notification,
+            bits: 0,
+            dsts: bells.to_vec(),
+        };
+        assert_eq!(w.apply(&make), Ok(true));
+        w.cored_mut().serve_first = seed % 2 == 0;
+        w.keep_queues();
+        for _ in 0..PER_WORLD {
+            if w.cnodes().is_empty() {
+                break;
+            }
+            clock_step(&mut w, &mut rng, &bells);
+        }
+        w.settle();
+        let s = &w.cored().seen;
+        total.expired += s.expired;
+        total.timed_out += s.timed_out;
+        total.expired_most += s.expired_most;
+        total.expired_for_nothing += s.expired_for_nothing;
+        total.expired_idle += s.expired_idle;
+        total.retimed += s.retimed;
+        total.halted += s.halted;
+        total.woken += s.woken;
+    }
+    println!("{total:?}");
+    if only.is_none() {
+        assert!(
+            total.timed_out > worlds && total.expired_most > 0,
+            "{total:?}"
+        );
+        assert!(
+            total.expired_for_nothing > 0 && total.expired_idle > 0,
+            "{total:?}"
+        );
+        assert!(total.retimed > 0 && total.halted > 0, "{total:?}");
     }
 }
 

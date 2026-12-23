@@ -251,6 +251,8 @@ mod tests {
         fn load_registers<N: Mem>(&mut self, _: &N, _: u32, _: Header) {}
         fn unload_registers<N: Mem>(&mut self, _: &N, _: u32, _: Option<Header>) {}
         fn wake(&mut self, _: u64) {}
+        fn timer(&mut self, _: u32, _: Option<u64>) {}
+        fn retime(&mut self, _: u64) {}
         fn deliver<N: Mem>(&mut self, _: &N, _: u32, _: Header, _: Result<u64, Error>) {}
         fn registers_ok(words: &[u64]) -> bool {
             words.first() != Some(&REFUSED)

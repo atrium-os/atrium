@@ -113,6 +113,12 @@ impl<M: Mem> Kernel<M> {
             }
         }
         if let Some(o) = other {
+            // A deadline of the thread's stays on the core its time
+            // was on.
+            if let Some(t) = thread {
+                let s = if kind == ObjectType::Thread { o } else { h };
+                self.timer_stays(t, s.sched_core(&self.mem)?)?;
+            }
             o.set_sched(&mut self.mem, None)?;
             h.set_sched(&mut self.mem, None)?;
         }
@@ -303,8 +309,12 @@ impl<M: Mem> Kernel<M> {
     pub fn suspend(&mut self, thread: SlotName) -> Result<(), Stop> {
         let t = self.written(thread, ObjectType::Thread)?.object;
         self.give_up(t)?;
-        self.cancel_wait(t, Error::Cancelled)?;
+        // Stopped first: a thread whose wait ends while it is still
+        // started would join its core's queue for the length of this
+        // call, and an idle core would be told of a thread that is
+        // not there.
         t.set_started(&mut self.mem, false)?;
+        self.cancel_wait(t, Error::Cancelled)?;
         self.requeue(t)?;
         Ok(())
     }

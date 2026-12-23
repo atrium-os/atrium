@@ -2792,6 +2792,8 @@ mod first_cell {
         fn wake(&mut self, cores: u64) {
             self.woken.push(cores);
         }
+        fn timer(&mut self, _: u32, _: Option<u64>) {}
+        fn retime(&mut self, _: u64) {}
         fn deliver<M: Mem>(
             &mut self,
             _: &M,
