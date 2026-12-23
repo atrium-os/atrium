@@ -2084,6 +2084,88 @@ mod tests {
         }
     }
 
+    /// Every bridge above a group is watched for it, member or not
+    /// and however far up: a port that keeps what is below it apart
+    /// is where a group ends, so it is no member, and it is what the
+    /// group relies on (review finding C-H5-28). Here an endpoint is
+    /// three bridges down: a root port, and a switch's two ports.
+    #[test]
+    fn every_bridge_above_a_group_is_watched_for_it_however_far_up() {
+        let (root, up, down, end) = (
+            number(0, 5, 0),
+            number(4, 0, 0),
+            number(5, 0, 0),
+            number(6, 0, 0),
+        );
+        let machine = || {
+            let mut space = Space::default();
+            space
+                .cards
+                .insert(root, Card::bridge(4, 6).express(4).control(ALL, ALL));
+            space.cards.insert(up, Card::bridge(5, 6).express(5));
+            space
+                .cards
+                .insert(down, Card::bridge(6, 6).express(6).control(ALL, ALL));
+            space.cards.insert(end, Card::new(0, 0).express(0));
+            space
+        };
+        let mut space = machine();
+        let (g, kept) = watched(&mut space);
+        let group = |n: u16| g.of(0, n).unwrap();
+        assert_ne!(group(end), group(down));
+        assert_ne!(group(end), group(root));
+        assert!(stands_now(&space, &kept, end));
+        // Of each bridge above: who it is, its header, its buses, and
+        // for a port what it has switched on and whether it takes
+        // what is below for many functions.
+        for above in [root, up, down] {
+            let at = one_space(BASE, 0, 15).ranges()[0]
+                .function((above >> 8) as u8, (above >> 3 & 31) as u8, 0)
+                .unwrap();
+            let words: Vec<u64> = kept[&end]
+                .iter()
+                .map(|w| w.at)
+                .filter(|w| (at..at + 4096).contains(w))
+                .collect();
+            let mut expected = Vec::from([at, at + 0x0c, at + 0x18]);
+            if above != up {
+                expected.push(at + 0x104);
+            }
+            expected.push(at + 0x40 + 0x28);
+            assert_eq!(words, expected, "{above:#x}");
+        }
+        type Change = fn(&mut Space);
+        let cases: [(&str, Change); 7] = [
+            ("the root port no longer checks who sends", |s| {
+                s.cards.get_mut(&number(0, 5, 0)).unwrap().bytes[0x106] = 0x1c;
+            }),
+            ("the root port no longer sends requests up", |s| {
+                s.cards.get_mut(&number(0, 5, 0)).unwrap().bytes[0x106] = 0x19;
+            }),
+            ("the root port's buses are numbered anew", |s| {
+                s.cards.get_mut(&number(0, 5, 0)).unwrap().bytes[0x19] = 3;
+            }),
+            ("the switch's upper port is on another bus", |s| {
+                s.cards.get_mut(&number(4, 0, 0)).unwrap().bytes[0x18] = 3;
+            }),
+            ("the switch's upper port is another", |s| {
+                s.cards.get_mut(&number(4, 0, 0)).unwrap().bytes[2] = 0x55;
+            }),
+            ("the switch's upper port takes many functions below", |s| {
+                s.cards.get_mut(&number(4, 0, 0)).unwrap().bytes[0x40 + 0x28] = 0x20;
+            }),
+            ("the lower port's access control is off", |s| {
+                s.cards.get_mut(&number(5, 0, 0)).unwrap().bytes[0x106] = 0;
+            }),
+        ];
+        for (what, change) in cases {
+            let mut changed = machine();
+            let (_, kept) = watched(&mut changed);
+            change(&mut changed);
+            assert!(!stands_now(&changed, &kept, end), "{what}");
+        }
+    }
+
     /// A group whose path cannot be looked at again in the reads
     /// there are for it is not given out: too much behind a bridge,
     /// a bus behind a bridge that configuration space does not

@@ -3844,6 +3844,19 @@ Review of 2de36fe (no High). Asked for and built:
     fail), the header's bits not watched (the hal test names the
     change it misses). Not shown: a path changing on a running
     machine; no emulator run changes one.
+  - **C-H5-28 (Medium, by the review of 101cdfb, holds as built; a
+    test added, not yet reviewed):** bridges above a group that are
+    not its members must be watched for it. They were: my note to
+    the review said otherwise and was wrong. `pci::watches` watches
+    each bridge for the group of everything behind it, at any depth
+    (who it is, header, the three bus numbers, the access control
+    word, ARI forwarding); the first test had it one bridge up, and
+    `every_bridge_above_a_group_is_watched_for_it_however_far_up`
+    has it three up with seven changes. Planted: only member
+    bridges watched (three tests fail). Also taken from that
+    review: what the check is for and what it costs, said in §5e;
+    the lock's longest hold with an `Attach` is owed from the next
+    box run.
   - **C-H5-26 (Low, by the review of 4779fb2, open):** "the boot core
     takes no interrupt until the units have answered" is said, not
     checked. Asked for: the flag read at `forget_all`'s return, a

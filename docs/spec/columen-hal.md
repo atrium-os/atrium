@@ -1435,6 +1435,30 @@ the review.
   lockstep case `a_device_whose_path_changed_is_not_put_behind_a_domain`.
   Not shown in an emulator: nothing there changes a path under the
   kernel (a hot-plug test is owed with a machine that can).
+  *What is watched above a group (C-H5-28).* Every bridge with the
+  group's devices behind it is watched for the group, member or not
+  and however far up: a port that keeps what is below it apart is
+  where the group ends, so it is not a member, and its state is what
+  the group relies on. Of each: who it is, its header, its three bus
+  numbers (a bridge numbered anew moves the numbers the unit knows the
+  group's devices by), what it has switched on of access control
+  (source validation, translation blocking and the rest of that
+  word), and ARI forwarding. Test
+  `every_bridge_above_a_group_is_watched_for_it_however_far_up` (an
+  endpoint below a root port and a switch's two ports; seven changes
+  above it). The firmware's IVRS is not read again: it does not
+  change after boot.
+  *What the check is for.* Configuration space is written only by the
+  root program's bus service, which is trusted; a driver cannot. So
+  the check stands against firmware, system management code and
+  hot-plug, not against drivers, and only at the moment of `Attach`:
+  a path that changes later is for the event log (H5-10) and, with a
+  machine that has it, hot-plug to see.
+  *Its cost.* `Attach` is the one call whose hold of the kernel's lock
+  grows with configuration reads: at most 128, each a read that is
+  not cached (well under a microsecond on a machine, an exit to the
+  emulator under KVM). The lock's longest hold with an `Attach` in it
+  is owed from the next box run.
   On the Ubuntu box under KVM (8ca39c0, logs
   `~/atrium-vm/columen-h4/committed-8ca39c0/`): the test image with
   the pins opened ran four times (3 processors three times, 16 once),
