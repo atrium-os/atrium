@@ -605,7 +605,7 @@ mod test {
     /// are left to send. Four bytes wide.
     const EDU_STORM: u64 = 0xa0;
     /// How many interrupts the storm that is left to run out has.
-    const STORM: u32 = 20_000;
+    const STORM: u32 = 200_000;
     /// How many calls are made while the kernel measures.
     const ASKS: u32 = 512;
 
@@ -877,6 +877,14 @@ mod test {
         ) -> Result<(), (u64, u64)> {
             let at = |slot: u32| SlotAddr::root(slot).raw();
             let storm = registers.wrapping_add(EDU_STORM);
+            // A device with no such register (QEMU's `edu`) reads as
+            // all ones there: no storm can be made.
+            if read32(storm) == u32::MAX {
+                Line::new()
+                    .text("device-interrupt no-storm-to-make")
+                    .say(self.kernel);
+                return Ok(());
+            }
             let handler = self.slot()?;
             let core = u64::from(self.cores > 1);
             let issue = [at(self.block), at(device), 2, 2, core, at(handler)];

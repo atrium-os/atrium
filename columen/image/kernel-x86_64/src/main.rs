@@ -1717,7 +1717,7 @@ fn user(
     }
     drop(shared);
     #[cfg(feature = "test")]
-    test::tell(&mut measured, serial);
+    test::tell(&mut measured, local.facts.time.map(|(hz, _)| hz), serial);
     let held = local.hw.cpu().time().wrapping_sub(since);
     if held > local.held {
         local.held = held;
@@ -2087,7 +2087,7 @@ mod test {
 
     /// Say what was measured, if the program asked. Never with the
     /// kernel's lock, as [`say`].
-    pub fn tell(measured: &mut Option<[Summed; 2]>, serial: &mut Serial<Io>) {
+    pub fn tell(measured: &mut Option<[Summed; 2]>, rate: Option<u64>, serial: &mut Serial<Io>) {
         let Some([held, waited]) = measured.take() else {
             return;
         };
@@ -2110,6 +2110,9 @@ mod test {
             serial.decimal(of.half_under);
             serial.text("\n");
         }
+        serial.text("columen: TEST measured: the time counter makes ");
+        serial.decimal(rate.unwrap_or(0));
+        serial.text(" counts a second\n");
     }
 
     /// A line the program said, until it is written.

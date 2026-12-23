@@ -30,7 +30,7 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin columen-smoke 154
+gate_begin columen-smoke 155
 
 VMM="${COLUMEN_VMM:-}"
 if [ -z "$VMM" ]; then
@@ -517,14 +517,26 @@ fi
 # and again while the kernel measures its lock.
 check "the device's interrupts reached the program that held their handler, and the storms ended" 1 \
     "$(has '^COLUMEN-TEST device-interrupt handled ok$')"
-measured() { sed -n "/^COLUMEN-TEST device-interrupt measured-$1\$/,\$p" "$LOG.iommu" | grep -a "^columen: TEST measured: [0-9]* $2" | head -1; }
-check "the kernel said what it measured with the device quiet and in the storm" 1,1,1,1 \
-    "$(measured quiet 'interrupts of devices' | grep -c .),$(measured quiet 'entries from programs' | grep -c .),$(measured storm 'interrupts of devices' | grep -c .),$(measured storm 'entries from programs' | grep -c .)"
-check "with the device quiet no interrupt of a device was counted, and in the storm some were" 1 \
-    "$( [ "$(measured quiet 'interrupts of devices' | sed 's/^columen: TEST measured: \([0-9]*\) .*/\1/')" = 0 ] && [ "$(measured storm 'interrupts of devices' | sed 's/^columen: TEST measured: \([0-9]*\) .*/\1/')" -ge 1 ] && echo 1 || echo 0)"
-ok "quiet: $(measured quiet 'entries from programs' | sed 's/^columen: TEST measured: //')"
-ok "storm: $(measured storm 'interrupts of devices' | sed 's/^columen: TEST measured: //')"
-ok "storm: $(measured storm 'entries from programs' | sed 's/^columen: TEST measured: //')"
+if [ "$VMM" = vaahana ]; then
+    measured() { sed -n "/^COLUMEN-TEST device-interrupt measured-$1\$/,\$p" "$LOG.iommu" | grep -a "^columen: TEST measured: [0-9]* $2" | head -1; }
+    check "the kernel said what it measured with the device quiet and in the storm" 1,1,1,1 \
+        "$(measured quiet 'interrupts of devices' | grep -c .),$(measured quiet 'entries from programs' | grep -c .),$(measured storm 'interrupts of devices' | grep -c .),$(measured storm 'entries from programs' | grep -c .)"
+    check "with the device quiet no interrupt of a device was counted, and in the storm some were" 1 \
+        "$( [ "$(measured quiet 'interrupts of devices' | sed 's/^columen: TEST measured: \([0-9]*\) .*/\1/')" = 0 ] && [ "$(measured storm 'interrupts of devices' | sed 's/^columen: TEST measured: \([0-9]*\) .*/\1/')" -ge 1 ] && echo 1 || echo 0)"
+    ok "quiet: $(measured quiet 'entries from programs' | sed 's/^columen: TEST measured: //')"
+    ok "storm: $(measured storm 'interrupts of devices' | sed 's/^columen: TEST measured: //')"
+    ok "storm: $(measured storm 'entries from programs' | sed 's/^columen: TEST measured: //')"
+    ok "$(grep -a -m1 '^columen: TEST measured: the time counter makes' "$LOG.iommu" | sed 's/^columen: TEST measured: //')"
+else
+    # QEMU's device has no register to storm with: the program says so.
+    check "the program found no way to make a storm" 1 "$(has '^COLUMEN-TEST device-interrupt no-storm-to-make$')"
+    ok "QEMU has no device that storms: not measured"
+    ok "QEMU has no device that storms: not measured"
+    ok "QEMU has no device that storms: not measured"
+    ok "QEMU has no device that storms: not measured"
+    ok "QEMU has no device that storms: not measured"
+    ok "QEMU has no device that storms: not measured"
+fi
 if [ "$VMM" = vaahana ]; then
     # What the IOMMU did with each message, by the entry it named:
     # 0 and 1 are the handlers the program waited on, 2 the storm
@@ -532,8 +544,8 @@ if [ "$VMM" = vaahana ]; then
     became() { traced "^amdvi-ir unit=[0-9]* device=$EDU address=0xfee00000 data=$1 $2"; }
     check "the IOMMU passed on what the program waited for: twice to its own core, once to the other" 1 \
         "$( [ "$(became 0x0 passed)" -ge 2 ] && [ "$(became 0x1 passed)" -ge 1 ] && echo 1 || echo 0)"
-    check "of the storm nobody answered, 20000 messages, the IOMMU refused most: the kernel had switched the entries off" 1 \
-        "$( [ "$(( $(became 0x2 passed) + $(became 0x2 refused) ))" -ge 20000 ] && [ "$(became 0x2 passed)" -ge 1 ] && [ "$(( $(became 0x2 passed) * 4 ))" -lt "$(became 0x2 refused)" ] && echo 1 || echo 0)"
+    check "of the storm nobody answered, 200000 messages, the IOMMU refused most: the kernel had switched the entries off" 1 \
+        "$( [ "$(( $(became 0x2 passed) + $(became 0x2 refused) ))" -ge 200000 ] && [ "$(became 0x2 passed)" -ge 1 ] && [ "$(( $(became 0x2 passed) * 4 ))" -lt "$(became 0x2 refused)" ] && echo 1 || echo 0)"
     ok "storm nobody answered: $(became 0x2 passed) passed, $(became 0x2 refused) refused; storm answered 512 times: $(became 0x3 passed) passed, $(became 0x3 refused) refused"
 else
     ok "QEMU has no device that storms: not run"
