@@ -3685,18 +3685,34 @@ Review of 2de36fe (no High). Asked for and built:
       IOMMU answered", is found by the boot test only (`device-attach`
       never returns): the kernel crate's host tests have no world
       with a group (Low, open, mine: C-H5-18).
-  - **A device's interrupt refused (H5-9; mine, built, cloud only,
-    not yet reviewed).** The test program has `edu` send a message
-    interrupt with a vector and one that cannot be masked, behind its
-    domain; the boot test reads in the emulator's trace that both
-    reached the unit and neither left it. Planted: the interrupt
-    table not marked valid in an entry: the kernel stops at vector
-    81, found; "pass" in the entry's interrupt control: found only by
-    the trace, since QEMU loses such a message itself (quirk Q-34).
-    Owed: the run under KVM with the unit remapping interrupts; the
-    line interrupt (the pin goes to the I/O interrupt controller,
-    which nothing unmasks, and under remapping to the entry of the
-    controller's own number: not tested).
+  - **A device's interrupt refused (H5-9; mine, built, cloud only;
+    e1692d3 reviewed with nothing above Low, the rest not yet).** The
+    test program has `edu` interrupt behind its domain and the boot
+    test reads in the emulator's trace that each interrupt reached
+    the unit and none left it (hal spec §5e, "A device's interrupt is
+    refused"). After the review of e1692d3:
+    - every kind of message (fixed, lowest priority, system
+      management, non-maskable, reset, old controllers) and an
+      address with bit 4 set: refused;
+    - a copy to 0xfee0_0000 instead of a message: refused; QEMU
+      judges it under the interrupt controller's number (quirk Q-35),
+      which will matter when that entry gets an interrupt table;
+    - a pin, through the interrupt controller unmasked by the smoke
+      loader: refused, on QEMU 10.1 and later. QEMU 9.2.4 let the pin
+      interrupt around the unit and the kernel stopped at it (quirk
+      Q-36); the cloud now runs QEMU 11.0.3, the Ubuntu box's;
+    - `Frame.Map` into a domain at 0xfee0_0000 and in the range
+      below 1 TiB was refused already (the core's `DMA_HOLES`); the
+      test program now shows it, and the entry test names the two
+      fields for the bus's own messages. QEMU models no such range:
+      no copy there is tested;
+    - **C-H5-21 (Low, by the review, closed):** the control is a
+      standing boot, `--smoke-open`: no entry has an interrupt table,
+      the device's message passes, the kernel stops at vector 81.
+    Planted by hand before that: "pass" in the entry's interrupt
+    control: found only by the trace, since QEMU loses such a message
+    itself (quirk Q-34).
+    Owed: the run under KVM with the unit remapping interrupts.
   - **C-H5-14 (mine, built, run under KVM at 68edf2c, not yet
     reviewed):** device memory handed to the root task and a device doing
     transfers through a domain (hal spec §5e, "Device memory for the

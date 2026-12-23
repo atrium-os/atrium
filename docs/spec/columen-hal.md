@@ -819,6 +819,8 @@ written, Q-5 and Q-13 accepted for this step).** Sources: Linux's
 | Q-31b | In x2APIC mode a write that sets a bit a register of the interrupt controller does not have is a general protection fault: anything but nought to the end-of-interrupt register, bits 12, 13, 16, 17 and 20 to 31 of the command, a kind in the error vector. QEMU's translator takes them. A command to the number of all ones goes to every processor, the sender too. | Host test `nothing_is_written_where_a_register_has_no_bit` over every write of `apic::on` and every command word, none with a shorthand; an entry of the firmware's table with the number of all ones (or 255 in the old kind of entry) is passed over whatever its flags, counted and said (boards list such entries for empty places; C-H4-19). | The host tests; the run under KVM for what they cannot see. |
 | Q-31c | A page-table entry with a bit set where its level has none is a page fault at its first use: an address bit above the processor's width (36 to 52, CPUID 0x8000_0008), the page-size bit in the top table, an address bit below the size of a large page (bit 12 there is a memory type). QEMU's translator does not check all of them. A processor also writes the accessed and dirty marks into entries by itself. | `features::physical_bits`, less the bits memory encryption takes where the processor has it, on or off; a processor that does not say its width stops the boot (no guess); boot stops on a memory map with memory above the width; device memory is held to the same bound when it is handed out (H5). Nothing in the kernel compares an entry word for word with what it wrote: with nought, or by bits. | Host tests `no_entry_has_a_bit_its_level_has_not_and_the_processors_marks_change_nothing` (hal, every word every builder makes, then with the marks set), `no_entry_for_a_processor_has_a_bit_its_level_has_not` (core), `memory_above_the_processors_address_bits_stops_the_boot`. |
 | Q-32 | PCI configuration space reached through memory (the MCFG's ranges) must be read and written with the accumulator as the instruction's register on AMD processors from family 10h on: their manuals say so, and the families that trap such an access to emulate it decode nothing else. A compiler picks any register for a volatile access. Linux and FreeBSD both write the instruction out for this reason (read for the fact, nothing taken). The same holds for the width: a register read wider or narrower than it is, is another access to the device. | `arch-x86_64` `Devices`: six accesses, each one `mov` of the width asked with `al`/`ax`/`eax`/`rax` named in the instruction. | None on a host (the instruction is not run there); the image's disassembly has `mov (%reg),%eax` forms at these functions; first run on the box under KVM is with the IOMMU step. |
+| Q-36 | In QEMU before 10.1 the interrupts of the I/O interrupt controller do not pass the AMD IOMMU at all: the controller's way to memory is made before the unit's region for interrupt messages, so its part of that region is empty, and the unit's translation lets the interrupt addresses through as they are. A pin interrupt arrives although the controller's entry in the device table refuses it. Read in QEMU's `hw/i386/amd_iommu.c` (9.2.4 against 10.1) for the fact, nothing taken. | Nothing in the kernel. The boot test needs QEMU 10.1 or later. | Seen 2026-12-23: with 9.2.4 the test's pin interrupt stopped the kernel at vector 86 with no line of the unit's in the trace; with 11.0.3 the trace shows it refused. |
+| Q-35 | QEMU's AMD IOMMU judges a device's *copy* to the interrupt addresses (a transfer to 0xfee0_0000, not a message interrupt) under the I/O interrupt controller's number, not the device's: the write carries no requester. A real unit knows who wrote. Read in QEMU's `hw/i386/amd_iommu.c` for the fact, nothing taken. | Nothing in the kernel now. When the controller's entry gets an interrupt table (pins in use), a test under QEMU of "a device cannot forge a pin interrupt by copying" would show the forgery passing, wrongly for real hardware: that test needs a real unit. | The boot test's trace: the two messages of the copy carry number 0xa0. |
 | Q-34 | QEMU's AMD IOMMU (9.2.4), for a device table entry whose interrupt control says "pass unmapped", hands on a message built from an empty record (vector 0) and not the device's own: the interrupt is lost where a real unit delivers it. Read in QEMU's `hw/i386/amd_iommu.c` for the fact, nothing taken. | Nothing in the kernel, which never writes "pass". A test that an interrupt is refused must not take "no interrupt arrived" under QEMU as its proof. | The boot test reads the emulator's trace for what the unit did with each message; a planted "pass" shows there and nowhere else (seen 2026-12-23). |
 | Q-33 | QEMU's AMD IOMMU does not translate the transfers of QEMU's own devices unless told to: while it offers pass-through (`pt`, on by default, to 9.2 at least) each device's address space is plain memory and the unit's tables are never walked; from QEMU 10.1 the switch is `dma-remap=on`. Commands, waits and the device table all work meanwhile, so a kernel that only writes entries and waits looks right. Read in QEMU's `hw/i386/amd_iommu.c` for the fact, nothing taken. | Nothing in the kernel: a real unit translates. The emulator is started with `-device amd-iommu,pt=off` (or `dma-remap=on`) wherever a device does transfers. | The boot test's `device-dma`: without the switch the device's copy does not arrive in the page its domain holds, and the test fails at its first transfer (seen 2026-12-23). |
 
@@ -1240,20 +1242,45 @@ the review.
   `~/atrium-vm/columen-h4/committed-68edf2c/`.
 - *A device's interrupt is refused (H5-9).* In the same test, with
   the group behind its domain and the device allowed to start
-  transfers, the program sets the device's message interrupt (to the
-  first processor, vector 0x51), switches it on and has the device
-  interrupt at the end of a copy; then the same as the interrupt that
-  cannot be masked. The program runs on and says
-  `device-interrupt none-arrived ok`. That alone shows little, so the
-  boot test reads the emulator's own trace (`-trace amdvi_ir_*`): both
-  messages reached the unit, the first was refused by the entry's
-  interrupt control, the second for want of the pass bit, and none
-  was passed on. The control, planted once (2026-12-23): an entry
-  whose interrupt table is not marked valid lets the message through
+  transfers, the program has the device interrupt in every way there
+  is, and runs on:
+  - by message, to the first processor: a vector (0x51), then the
+    same as each other kind a message can ask for (lowest priority,
+    system management, the interrupt that cannot be masked, a
+    processor's reset, an interrupt of the old controllers), then a
+    vector at an address with bit 4 set;
+  - by copying eight bytes to where messages are written
+    (0xfee0_0000), which needs no message interrupt at all: the unit
+    takes the copy for two messages;
+  - by its pin, with the message interrupt off. The kernel uses no
+    pin and leaves the I/O interrupt controller masked, so the smoke
+    loader unmasks the pins of PCI devices (16 to 23, vector 0x56).
+    That controller's interrupts pass the unit under the controller's
+    own number (00:14.0 here), whose entry is blocked like every
+    other. **Before the kernel uses any pin, that entry needs an
+    interrupt table**: until then every pin interrupt is refused,
+    which is right while only the local controller is used.
+  "Nothing arrived" alone shows little, so the boot test reads the
+  emulator's own trace (`-trace amdvi_ir_*`): each of the ten reached
+  the unit, six were refused by the entry's interrupt control, three
+  for want of a pass bit (system management is refused by the
+  emulator before either), and none was passed on.
+  The program also asks for a page of the domain at 0xfee0_0000 and
+  at 0xfd_f800_0000 and is refused both (`BadArgument`): no driver
+  has memory where a device's writes are messages. The entry's two
+  fields for the bus's own messages (port I/O, system management) are
+  nought, which refuses them, and the entry test names both. QEMU
+  does not model the ranges below 1 TiB, so no copy there is tested.
+  The control is a boot of its own (`--smoke-open`, C-H5-21): an
+  image that writes every entry's interrupt word as nought, so that
+  no entry has an interrupt table; the device's first message passes
   and the kernel stops at `an interrupt nothing asked for, while a
-  program ran: vector 81`. An entry that says "pass" is seen only in
-  the trace (quirk Q-34). Not yet run under KVM: there the unit
-  remaps only with `kernel-irqchip=split` and `intremap=on`.
+  program ran: vector 81`. An entry that says "pass" (planted once)
+  is seen only in the trace (quirk Q-34).
+  The emulator must be QEMU 10.1 or later for the pin (quirk Q-36);
+  the cloud runs 11.0.3 as the Ubuntu box does. Not yet run under
+  KVM: there the unit remaps only with `kernel-irqchip=split` and
+  `intremap=on`.
 - *Who may have a page of configuration space (C-H5-19).* The root
   task, and nobody it starts. A port's page undoes the groups and a
   device's own page moves its registers anywhere, and the kernel

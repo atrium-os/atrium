@@ -448,9 +448,27 @@ mod test {
     /// The vector the device is told to interrupt with. Nothing in
     /// the kernel serves it: one that arrives stops the machine.
     const EDU_VECTOR: u16 = 0x51;
-    /// In a message interrupt's data: delivered as the interrupt
-    /// that cannot be masked, whatever the vector.
-    const UNMASKABLE: u16 = 4 << 8;
+    /// What the device is told to send, each to the first
+    /// processor: where it writes (the low half of the address) and
+    /// what. A vector; then the same as each other kind a message
+    /// can ask for (lowest priority, system management, the
+    /// interrupt that cannot be masked, a processor's reset, an
+    /// interrupt of the old controllers); then a vector at an
+    /// address with the bit that elsewhere marks a remapped message.
+    const MESSAGES: [(u16, u16); 7] = [
+        (0, EDU_VECTOR),
+        (0, EDU_VECTOR | 1 << 8),
+        (0, EDU_VECTOR | 2 << 8),
+        (0, EDU_VECTOR | 4 << 8),
+        (0, EDU_VECTOR | 5 << 8),
+        (0, EDU_VECTOR | 7 << 8),
+        (0x10, 0x55),
+    ];
+    /// Where every message interrupt is written, as a device's
+    /// transfer names it; and what a device that writes there
+    /// itself, with a copy, sends: two messages, the halves of this.
+    const MESSAGES_AT: u64 = 0xfee0_0000;
+    const FORGED: u64 = 0x0000_0054_0000_0053;
     /// How often a register is read after the device interrupted,
     /// for the interrupt to arrive if anything lets it.
     const INTERRUPT_LOOKS: u32 = 1 << 12;
@@ -527,14 +545,19 @@ mod test {
         }
 
         /// Have the device interrupt: its message interrupt is set
-        /// to `data` for the first processor and switched on, and
+        /// to `data` at the low half `low_half` of the address and switched on, and
         /// it copies eight bytes out of memory with an interrupt at
         /// the end. Back when the interrupt has had its time to
         /// arrive, with the message interrupt off again.
         ///
         /// The device must be allowed to start transfers: a message
         /// interrupt is a write of the device's.
-        fn interrupt(&self, config_at: u64, registers: u64, data: u16) -> Result<(), (u64, u64)> {
+        fn interrupt(
+            &self,
+            config_at: u64,
+            registers: u64,
+            (low_half, data): (u16, u16),
+        ) -> Result<(), (u64, u64)> {
             // The list of what the device can do, for the entry
             // that is the message interrupt (5).
             if read32(config_at.wrapping_add(4)) >> 16 & 0x10 == 0 {
@@ -560,7 +583,7 @@ mod test {
             let wide = low & 0x80 != 0;
             // To the first processor, at the fixed address of
             // message interrupts; what it carries, on an edge.
-            write16(entry.wrapping_add(4), 0);
+            write16(entry.wrapping_add(4), low_half);
             write16(entry.wrapping_add(6), 0xfee0);
             if wide {
                 write16(entry.wrapping_add(8), 0);
@@ -765,11 +788,58 @@ mod test {
             if arrived != SENT {
                 return Err((28, arrived));
             }
-            // The device interrupts, with a vector and then as the
-            // interrupt that cannot be masked, and the program runs
-            // on: nothing of a device's gets past its group's entry.
-            self.interrupt(config_at, registers, EDU_VECTOR)?;
-            self.interrupt(config_at, registers, EDU_VECTOR | UNMASKABLE)?;
+            // The device interrupts, in every way a message can ask
+            // for, and the program runs on: nothing of a device's
+            // gets past its group's entry.
+            for message in MESSAGES {
+                self.interrupt(config_at, registers, message)?;
+            }
+            // A device needs no message interrupt to write where
+            // those are written: it copies there. What it copies is
+            // taken for two messages, and refused like the others.
+            write(buffer, FORGED);
+            if !self.transfer(registers, REACHED_AT, EDU_BUFFER, false)
+                || !self.transfer(registers, EDU_BUFFER, MESSAGES_AT, true)
+            {
+                return Err((45, 0));
+            }
+            // Nor does a driver get memory where a device's writes
+            // are messages: the page is refused where interrupts
+            // are written and in the range that is the bus's own.
+            let probe = self.slot()?;
+            self.did(
+                48,
+                self.root,
+                Method::CNodeCopy,
+                &[at(own), u64::from(probe), 3],
+            )?;
+            for (step, place) in [(49, MESSAGES_AT), (50, 0xfd_f800_0000)] {
+                let refused = self.kernel.call(
+                    probe,
+                    Method::FrameMap,
+                    &[at(domain), place | write_access, NO_SLOT],
+                );
+                if refused != u64::from(Error::BadArgument.raw()) {
+                    return Err((step, refused));
+                }
+            }
+            self.did(51, self.root, Method::CNodeDelete, &[u64::from(probe)])?;
+            // Last the pin: with its message interrupt off the
+            // device interrupts by its pin, which the smoke loader
+            // has unmasked at the machine's interrupt controller.
+            // That controller's interrupts pass the IOMMU under its
+            // own number, whose entry lets none through either.
+            if !self.transfer_with(registers, REACHED_AT, EDU_BUFFER, EDU_INTERRUPTS) {
+                return Err((47, 0));
+            }
+            for _ in 0..INTERRUPT_LOOKS {
+                let _ = read(registers.wrapping_add(EDU_COMMAND));
+            }
+            // And as it was, for the copies that follow.
+            write(buffer, SENT);
+            if !self.transfer(registers, REACHED_AT, EDU_BUFFER, false) {
+                return Err((46, 0));
+            }
             Line::new()
                 .text("device-interrupt none-arrived ok")
                 .say(self.kernel);

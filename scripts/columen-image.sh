@@ -2,7 +2,7 @@
 # Build Columen's images for x86-64: the first program, the kernel,
 # then the UEFI loader with both inside it. Prints the loader's path.
 #
-# Usage: sh scripts/columen-image.sh [--test | --test-no-iommu | --smoke | --smoke-window | --smoke-undefined | --smoke-overflow | --smoke-early | --smoke-held | --smoke-deaf | --smoke-stop | --smoke-left | --smoke-stuck]
+# Usage: sh scripts/columen-image.sh [--test | --test-no-iommu | --smoke | --smoke-window | --smoke-undefined | --smoke-overflow | --smoke-early | --smoke-held | --smoke-deaf | --smoke-stop | --smoke-left | --smoke-stuck | --smoke-open]
 #   --test   a build that after the boot makes exceptions on purpose,
 #            says how each went and ends the run through an
 #            emulator's exit port. For a machine with every feature
@@ -29,6 +29,10 @@
 #   --smoke-stuck
 #            a smoke build whose third processor keeps the kernel's
 #            lock: the boot core comes for it, gives up and stops.
+#   --smoke-open
+#            a smoke build whose device tables let every device's
+#            interrupt through: the test program's device interrupts
+#            and the kernel stops at it.
 #   --smoke-left
 #            a smoke build that leaves the third processor out
 #            whatever it is: the boot goes on without it and the
@@ -51,7 +55,7 @@ LOADER_FEATURES=""
 NAME=""
 for arg in "$@"; do
     case "$arg" in
-        --smoke | --smoke-undefined | --smoke-overflow | --smoke-early | --smoke-held | --smoke-deaf | --smoke-stop | --smoke-left | --smoke-stuck)
+        --smoke | --smoke-undefined | --smoke-overflow | --smoke-early | --smoke-held | --smoke-deaf | --smoke-stop | --smoke-left | --smoke-stuck | --smoke-open)
             FEATURES="--features ${arg#--}"
             LOADER_FEATURES="--features smoke"
             NAME="${arg#--}"
@@ -72,7 +76,7 @@ for arg in "$@"; do
             FEATURES="--features no-iommu"
             NAME="test-no-iommu"
             ;;
-        *) echo "usage: sh scripts/columen-image.sh [--test | --test-no-iommu | --smoke | --smoke-window | --smoke-undefined | --smoke-overflow | --smoke-early | --smoke-held | --smoke-deaf | --smoke-stop | --smoke-left | --smoke-stuck]" >&2; exit 2 ;;
+        *) echo "usage: sh scripts/columen-image.sh [--test | --test-no-iommu | --smoke | --smoke-window | --smoke-undefined | --smoke-overflow | --smoke-early | --smoke-held | --smoke-deaf | --smoke-stop | --smoke-left | --smoke-stuck | --smoke-open]" >&2; exit 2 ;;
     esac
 done
 

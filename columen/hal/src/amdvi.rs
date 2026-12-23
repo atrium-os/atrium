@@ -250,6 +250,11 @@ mod tests {
         domain: u64,
         keeps_translations: bool,
         exclusion: bool,
+        /// What becomes of a device's port I/O messages and of its
+        /// system management messages (the bus's own ranges, below
+        /// 1 TiB): 0 is refused.
+        port_io: u64,
+        system_management: u64,
         interrupts_valid: bool,
         interrupt_control: u64,
         passes: u64,
@@ -268,6 +273,8 @@ mod tests {
             domain: e[1] & 0xffff,
             keeps_translations: bit(1, 32),
             exclusion: bit(1, 39),
+            port_io: e[1] >> 35 & 3,
+            system_management: e[1] >> 40 & 3,
             interrupts_valid: bit(2, 0),
             interrupt_control: e[2] >> 60 & 3,
             // INIT, ExtInt, NMI, LINT0, LINT1.
@@ -290,6 +297,10 @@ mod tests {
         );
         assert!(!s.keeps_translations, "the device may keep translations");
         assert!(!s.exclusion);
+        assert!(
+            s.port_io == 0 && s.system_management == 0,
+            "a message of the bus's own would be passed on"
+        );
         assert!(s.interrupts_valid && s.interrupt_control == 0 && s.passes == 0);
         assert_ne!(s.levels, 7);
         assert_eq!(s.rest, [0; 4], "a bit nobody decided");

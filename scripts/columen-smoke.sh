@@ -19,7 +19,7 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin columen-smoke 129
+gate_begin columen-smoke 134
 
 OVMF_DIR="${OVMF_DIR:-/usr/share/OVMF}"
 QEMU="${COLUMEN_QEMU:-qemu-system-x86_64}"
@@ -281,14 +281,27 @@ check "the firmware's tables were in memory and no window was opened" 0 "$(has "
 # `dma-remap=on`): without it a device's transfers go to the address
 # they name, as if no unit were there (quirk Q-33). `edu` is QEMU's
 # device for teaching, which copies to and from memory when told.
-IOMMU="${COLUMEN_SMOKE_IOMMU:--device amd-iommu,pt=off}"
+# QEMU from 10.1 is needed for the pin interrupt: before it the I/O
+# interrupt controller's interrupts went around the unit (quirk Q-36).
+IOMMU="${COLUMEN_SMOKE_IOMMU:--device amd-iommu,dma-remap=on}"
 # The emulator writes down every message interrupt that reaches its
 # IOMMU and what became of it: that the device interrupted at all is
 # read there, since the program can only see that nothing arrived.
 TRACE="$LOG.iommu.trace"
 rm -f "$TRACE"
-EXTRA="$IOMMU -device edu -trace amdvi_ir_* -D $TRACE" boot "$LOADER" "$LOG.iommu"
+# `edu` keeps 28 bits of an address unless told: the test has it
+# write where message interrupts are written, which is above them.
+EXTRA="$IOMMU -device edu,dma_mask=0xffffffff -trace amdvi_ir_* -D $TRACE" boot "$LOADER" "$LOG.iommu"
 traced() { grep -c -e "$1" "$TRACE" 2>/dev/null || true; }
+# How often a message with this address and data reached the unit
+# under this number.
+sent() { traced "^amdvi_ir_remap_msi_req addr $1 data $2 devid $3\$"; }
+# How many messages the unit passed on, from the test's first on (the
+# firmware's own, before the kernel switched the unit on, pass).
+passed_on() {
+    awk '/^amdvi_ir_remap_msi_req addr 0xfee00000 data 0x51 devid 0x20$/ { on = 1 }
+         on && /^amdvi_ir_remap_msi \(/ { n++ } END { print n + 0 }' "$TRACE" 2>/dev/null || echo missing
+}
 check "with an IOMMU: the run ended through the exit port, booted" 33 "$code"
 check "the loader took bus mastering from the functions it found" 1 \
     "$(has '^columen-boot: bus mastering taken from [0-9][0-9]* of [1-9][0-9]* functions$')"
@@ -319,10 +332,16 @@ check "a device copies to and from the one page its domain holds, and not when t
     "$(has '^COLUMEN-TEST device-dma ok$')"
 check "the device was told to interrupt twice, and the program ran on" 1 \
     "$(has '^COLUMEN-TEST device-interrupt none-arrived ok$')"
-check "both interrupts reached the IOMMU: one with a vector, one that cannot be masked" 1,1 \
-    "$(traced '^amdvi_ir_remap_msi_req addr 0xfee00000 data 0x51 '),$(traced '^amdvi_ir_remap_msi_req addr 0xfee00000 data 0x451 ')"
-check "the IOMMU refused both and let no interrupt through" 1,1,0 \
-    "$(traced '^amdvi_ir_target_abort '),$(traced '^amdvi_ir_err passthrough is not enabled'),$(traced '^amdvi_ir_remap_msi ')"
+check "each kind of message the device sent reached the IOMMU under the device's number" 1,1,1,1,1,1,1 \
+    "$(sent 0xfee00000 0x51 0x20),$(sent 0xfee00000 0x151 0x20),$(sent 0xfee00000 0x251 0x20),$(sent 0xfee00000 0x451 0x20),$(sent 0xfee00000 0x551 0x20),$(sent 0xfee00000 0x751 0x20),$(sent 0xfee00010 0x55 0x20)"
+# The emulator judges a copy to that address under the interrupt
+# controller's number, not the device's (quirk Q-35).
+check "what the device copied to where interrupts are written was taken for two messages" 1,1 \
+    "$(sent 0xfee00000 0x53 0xa0),$(sent 0xfee00004 0x54 0xa0)"
+check "the device's pin interrupted through the interrupt controller, under that one's number" 1 \
+    "$(sent 0xfee00000 0x56 0xa0)"
+check "the IOMMU refused every one: six by the entry's interrupt control, three for want of a pass bit, none passed on" 6,3,0 \
+    "$(traced '^amdvi_ir_target_abort '),$(traced '^amdvi_ir_err passthrough is not enabled'),$(passed_on)"
 check "the first program ran as before" 1 "$( [ "$(has '^COLUMEN-TEST .* ok$')" -ge 24 ] && has '^columen: idle' || echo 0)"
 
 WINDOW="$(sh "$ROOT/scripts/columen-image.sh" --smoke-window)" || gate_abort "the images did not build"
@@ -441,5 +460,16 @@ check "the core that gave up said who waited and who had the lock: core 2" 1 \
 check "and stopped the machine, once, after saying that it does" 1,1 \
     "$(has '^columen: STOP .*the wait for the kernel.s lock was given up'),$(has '^columen: STOP')"
 check "nothing went on: no first program" 0 "$(has '^columen: leaving for the first program\|^columen: idle')"
+# The control of "no device interrupt arrives": the same test in an
+# image whose device tables say no entry has an interrupt table. The
+# device's first message passes, and the kernel, which serves no
+# device's interrupt, stops at it (review finding C-H5-21).
+OPEN="$(sh "$ROOT/scripts/columen-image.sh" --smoke-open)" || gate_abort "the images did not build"
+EXTRA="$IOMMU -device edu,dma_mask=0xffffffff" boot "$OPEN" "$LOG.open"
+check "device tables that let interrupts through: the run ended through the exit port, stopped" 35 "$code"
+check "the image said what it did to the tables" 1 \
+    "$(has '^columen: SMOKE: no entry of the device tables has an interrupt table: device interrupts pass$')"
+check "the device's interrupt arrived with its vector and the kernel stopped at it, before the test's line" 1,0 \
+    "$(has '^columen: STOP an interrupt nothing asked for, while a program ran: vector 81 '),$(has '^COLUMEN-TEST device-interrupt')"
 echo "serial log: $LOG"
 gate_end

@@ -54,6 +54,11 @@ smoke-left = ["smoke"]
 # the boot core, which comes for it next, gives up, says who had it,
 # and stops.
 smoke-stuck = ["smoke"]
+# Every entry of the IOMMUs' device tables is written again with its
+# interrupt table not valid, so that a device's interrupt passes: the
+# smoke test of "no device interrupt arrives" then sees one arrive,
+# and the kernel stop at it (review finding C-H5-21).
+smoke-open = ["smoke"]
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
