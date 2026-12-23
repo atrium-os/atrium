@@ -483,6 +483,13 @@ pub struct Kernel<M: Mem> {
     /// the IOMMU is told when the record is posted. Not state: empty
     /// between calls.
     pub(crate) changed: [u64; GROUP_WORDS],
+    /// The cores whose queues of ready threads the step in progress
+    /// has given something to look at, a bit each. Not state: empty
+    /// between steps.
+    pub(crate) gained: u64,
+    /// Whether the kernel is handed what its cores run.
+    #[cfg(any(test, feature = "free-dispatch"))]
+    pub(crate) free: bool,
 }
 
 impl<M: Mem> Kernel<M> {
@@ -747,6 +754,9 @@ impl<M: Mem> Kernel<M> {
                 first: true,
                 groups: b.groups,
                 changed: [0; GROUP_WORDS],
+                gained: 0,
+                #[cfg(any(test, feature = "free-dispatch"))]
+                free: false,
             },
             root,
         ))

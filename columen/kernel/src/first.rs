@@ -409,7 +409,8 @@ pub fn write_registers<M: Mem, H: Hardware>(
 }
 
 /// Build the first cell from the image in `file`. The thread is left
-/// resumed, with time, and not yet on a core.
+/// resumed, with time on `core`, in that core's queue of ready
+/// threads: the core runs it when it next looks there.
 ///
 /// # Errors
 /// [`Refused`]. What was made until then stays in the root CNode:
@@ -421,6 +422,7 @@ pub fn build<M: Mem, F: File + ?Sized, H: Hardware>(
     told: &Told,
     seed: [u64; 4],
     file: &F,
+    core: u32,
 ) -> Result<Cell, Refused> {
     let image = Image::read_within(file, IMAGE_LOW, IMAGE_HIGH).map_err(Refused::Image)?;
     let first = k.first_cell().ok_or(Refused::NotFirst)?;
@@ -526,7 +528,7 @@ pub fn build<M: Mem, F: File + ?Sized, H: Hardware>(
     }
     call(
         Step::Configure,
-        b.k.configure_sched(name(sched_control), sched, true),
+        b.k.configure_sched_on(name(sched_control), sched, true, core),
     )?;
     call(Step::Bind, b.k.bind_sched(thread, sched))?;
 
@@ -676,5 +678,6 @@ pub fn build_from<W: Words, H: Hardware>(
         &booted.told,
         seed,
         &file,
+        booted.facts.core,
     )
 }

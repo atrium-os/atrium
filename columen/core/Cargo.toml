@@ -9,5 +9,11 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# The kernel is handed the thread a core runs (`Kernel::dispatch`)
+# and keeps no queues once `Kernel::free_dispatch` is called: the
+# wider world the model is compared in. Never in an image.
+free-dispatch = []
+
 [dependencies]
 columen-abi = { path = "../abi" }

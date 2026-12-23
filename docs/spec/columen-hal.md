@@ -3623,6 +3623,50 @@ C-H-3); C-H4-10 and C-H4-1, with the test thread on a second core.
   capabilities are gone) is refused a second time by `dispatch`. One in the
   emulator, found.
 
+### 10w. As built (threads run from their cores' queues, 2026-12-23)
+
+The design is `columen-core.md` §4d (note S-1 and "as built in the kernel"). What it
+changed here, where it supersedes H4-7 and §10v:
+
+- **Two more things the kernel asks of the machine.** `Hardware::wake(cores)`: the
+  interrupt of a record (`SERVE_VECTOR`), also to the core itself, for cores that
+  have set their idle word and have something to look at. `Hardware::deliver(core,
+  thread, answer)`: the answer of a call the thread waited in, status in the trap
+  register and the value in the capability register, written into the machine's
+  registers if the thread's are there and otherwise where the thread keeps them.
+  Host tests for both (`a_core_is_woken_by_the_interrupt_of_a_record_and_may_wake_itself`,
+  `the_answer_of_a_call_that_waited_is_written_where_the_registers_are`).
+- **The note for another core is gone** (`given::Note`, `given::take`, the image's
+  `notes`). `given::give` writes a new thread's first registers and resumes it, for
+  the test trap `test_image::START` (was `RUN_ON`; it no longer names a core). The
+  thread runs where `SchedControl.Configure` put its time.
+- **The call path** (`kernel/src/call.rs`). The call is run without settling, its
+  status is written while the caller's registers are still on the core, and only
+  then does the core settle (`settled`): a `Yield` puts the thread at the tail, a
+  core that runs nothing looks at its queue, cores that gained something are woken.
+  What the core leaves for is whatever it runs then.
+- **The idle loop** (`waiting` in the image): answer, then leave for a thread, look
+  again, or halt, as §4d says. An interrupt that only wakes is counted as no answer
+  by the test image (`Kernel::is_asked`, `serve_saying`).
+- **When a test image's run ends.** The boot core ends it when it runs nothing and
+  the first cell's thread is not resumed (the first program ends by suspending
+  itself). While that thread only waits, the boot core idles like any other.
+- **The first program's new checks** (test image): `signal-then-wait` (bits taken
+  without waiting); `same-core-yield-wait` (a second thread on the boot core runs
+  only when the first yields, waits, is signalled and counts the bit at the next
+  yield: every step in order, no clock involved); with a second core
+  `other-core-waits` (a thread there waits, each signal wakes its core) and
+  `wait-for-other-core` (the first thread waits, the boot core idles, and a thread
+  on the other core signals after twenty million turns of a loop);
+  `notification-deleted`. The script also asks for the two lines of the boot core
+  idling and taking its thread again between those results. 145 checks.
+- **A compiler matter.** Two copies of the saved frame in `user` had the compiler
+  keep the copying function's address in a register, which the frames check refuses
+  on the trap path as a call through a pointer; the frame is now copied once.
+- **Run so far** only on Vaahana's software machine in the cloud (145 of 145), which
+  is no evidence for the halt pair or for an interrupt ending a halt. The run under
+  KVM on the box is recorded below when it is made.
+
 ## 11. How it is checked
 
 - `hal` is under the workspace lints (no `unsafe`, no panics, no unchecked arithmetic,

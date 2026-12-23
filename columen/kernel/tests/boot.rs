@@ -2761,6 +2761,8 @@ mod first_cell {
     struct Loads {
         roots: Vec<(u32, Option<u64>)>,
         registers: Vec<(u32, u64)>,
+        woken: Vec<u64>,
+        delivered: Vec<(u32, u64, Result<u64, Error>)>,
     }
 
     impl Hardware for Loads {
@@ -2787,6 +2789,18 @@ mod first_cell {
             self.registers.push((core, thread.at().raw()));
         }
         fn unload_registers<M: Mem>(&mut self, _: &M, _: u32, _: Option<Header>) {}
+        fn wake(&mut self, cores: u64) {
+            self.woken.push(cores);
+        }
+        fn deliver<M: Mem>(
+            &mut self,
+            _: &M,
+            core: u32,
+            thread: Header,
+            answer: Result<u64, Error>,
+        ) {
+            self.delivered.push((core, thread.at().raw(), answer));
+        }
         fn registers_ok(_: &[u64]) -> bool {
             true
         }
@@ -2928,7 +2942,7 @@ mod first_cell {
         let cell = first::build_from(&mut b, m.words(), m.direct(), &mut real()).unwrap();
         assert_eq!(b.kernel.can_run(cell.thread), Ok(true));
         let mut hw = Loads::default();
-        assert_eq!(b.kernel.dispatch(0, &mut hw, cell.thread), Ok(true));
+        assert_eq!(b.kernel.look_again(0, &mut hw), Ok(true));
         let found = reachable(&m.memory, hw.roots[0].1.unwrap());
         let (_, info_page) = *found.iter().find(|(a, _)| *a == first::INFO).unwrap();
         let words: Vec<u64> = (0..512)
@@ -2974,7 +2988,7 @@ mod first_cell {
         assert_eq!(cell.code, (LOW, LOW + 0x1800));
         // A core takes it, and is given its top table.
         let mut hw = Loads::default();
-        assert_eq!(b.kernel.dispatch(0, &mut hw, cell.thread), Ok(true));
+        assert_eq!(b.kernel.look_again(0, &mut hw), Ok(true));
         assert_eq!(hw.registers, [(0, cell.thread.at().raw())]);
         let [(0, Some(top))] = hw.roots[..] else {
             panic!("{:?}", hw.roots)
@@ -3029,7 +3043,7 @@ mod first_cell {
     fn the_image_is_in_memory_as_its_file_says_and_the_rest_is_zero() {
         let (m, mut b, cell, _) = built();
         let mut hw = Loads::default();
-        assert_eq!(b.kernel.dispatch(0, &mut hw, cell.thread), Ok(true));
+        assert_eq!(b.kernel.look_again(0, &mut hw), Ok(true));
         let top = hw.roots[0].1.unwrap();
         let found = reachable(&m.memory, top);
         let phys = |at: u64| found.iter().find(|(a, _)| *a == at).unwrap().1.phys;
@@ -3096,7 +3110,7 @@ mod first_cell {
         let (m, mut b, cell, _) = built();
         let told = b.told;
         let mut hw = Loads::default();
-        assert_eq!(b.kernel.dispatch(0, &mut hw, cell.thread), Ok(true));
+        assert_eq!(b.kernel.look_again(0, &mut hw), Ok(true));
         let top = hw.roots[0].1.unwrap();
         let found = reachable(&m.memory, top);
         let at = |v: u64| *found.iter().find(|(a, _)| *a == v).unwrap();
@@ -3642,7 +3656,7 @@ mod first_cell {
             },
         )
         .unwrap();
-        assert_eq!(b.kernel.dispatch(0, &mut hw, cell.thread), Ok(true));
+        assert_eq!(b.kernel.look_again(0, &mut hw), Ok(true));
         let [top] = hw.cpu().roots[..] else {
             panic!("{:x?}", hw.cpu().roots)
         };
@@ -3720,6 +3734,7 @@ mod first_cell {
                 r.general[usize::from(which.raw())] = *value;
             }
             self.hw.arrive(r);
+            let thread = self.b.kernel.thread_on(0).unwrap();
             let went = call::entered(
                 &mut self.b.kernel,
                 &mut self.hw,
@@ -3730,7 +3745,24 @@ mod first_cell {
             )
             .unwrap();
             assert_eq!(self.hw.broken(), None);
-            (went, self.hw.registers_mut().copied())
+            // The registers of the thread that came in: on the core
+            // still, or, when the core found nothing to run and
+            // set its idle word, saved in the thread.
+            let left = self.hw.registers_mut().copied().or_else(|| {
+                let mem = self.b.kernel.mem();
+                let area = registers::area(mem, thread?).ok()?;
+                registers::read(mem, area).ok()
+            });
+            (went, left)
+        }
+
+        /// The core, idle since the one thread it had stopped, is
+        /// woken as the interrupt of another core wakes it, and
+        /// looks at its queue of ready threads.
+        fn wake(&mut self) {
+            assert_eq!(self.b.kernel.is_idle(0), Ok(true));
+            assert_eq!(self.b.kernel.serve(0, &mut self.hw), Ok(true));
+            assert_eq!(self.b.kernel.is_idle(0), Ok(false));
         }
 
         /// A call of a method on the capability in `slot`, from the
@@ -4387,7 +4419,10 @@ mod first_cell {
         // None of this wrote a word of memory or told the processor
         // anything.
         assert_eq!(*w.m.memory.words.borrow(), before);
-        assert_eq!((w.hw.cpu().roots.len(), w.hw.cpu().pages.len()), (1, 0));
+        // (A thread that yields leaves the core and is taken from
+        // the queue again: the kernel's table and then its own, for
+        // each of the two calls that were made.)
+        assert_eq!((w.hw.cpu().roots.len(), w.hw.cpu().pages.len()), (5, 0));
         assert_eq!(w.hw.cpu().msrs.len(), told);
         // The one interrupt each of the old controllers can still
         // raise when it is masked: passed over, and nobody is told.
@@ -4487,7 +4522,8 @@ mod first_cell {
                 Error::BadArgument,
             ),
             (vec![(TRAP, Trap::Recv.raw())], Error::Unsupported),
-            (vec![(TRAP, Trap::Signal.raw())], Error::Unsupported),
+            (vec![(TRAP, Trap::Send.raw())], Error::Unsupported),
+            (vec![(TRAP, Trap::ReplyRecv.raw())], Error::Unsupported),
         ] {
             let set: Vec<_> = set
                 .into_iter()
@@ -4599,7 +4635,7 @@ mod first_cell {
             1
         );
         assert_eq!(w.b.kernel.serve_for_unstarted(2), Ok(false));
-        assert_eq!(w.b.kernel.serve(1, &mut Loads::default()), Ok(false));
+        assert_eq!(w.b.kernel.is_idle(1), Ok(true));
         assert_eq!(w.b.kernel.has_started(1), Ok(true));
         assert_eq!(w.b.kernel.has_started(2), Ok(false));
         assert!(w.b.kernel.has_started(3).is_err());
@@ -4633,17 +4669,18 @@ mod first_cell {
         .unwrap()
     }
 
-    /// What a test image does to run code on a second core (design
-    /// note H4-7), and what a core does when the thread it runs is
-    /// stopped from another (review finding C-H4-1). The program
-    /// makes a thread by calls; a trap of the test image's names it;
-    /// it is given registers, resumed and noted for core 1, which
-    /// takes the note and runs it. The program suspends it: core 1
-    /// answers from the interrupt, runs nothing, and is told to
-    /// idle, never to go back. A note for a thread that cannot run,
-    /// or that is no more, is taken and nothing runs.
+    /// A thread runs on the core its time is on, from that core's
+    /// queue of ready threads, and what a core does when the thread
+    /// it runs is stopped from another (review finding C-H4-1). The
+    /// program makes a thread by calls and gives its time to core 1;
+    /// a trap of the test image's names it; it is given registers
+    /// and resumed, and core 1 finds it in its queue and runs it.
+    /// The program suspends it: core 1 answers from the interrupt,
+    /// finds its queue empty, and is told to idle, never to go back.
+    /// Resumed, the thread is in the queue again and the idle core
+    /// is woken for it; deleted, it is in no queue.
     #[test]
-    fn a_thread_given_to_another_core_runs_there_until_it_is_stopped_from_the_first() {
+    fn a_thread_with_time_on_another_core_runs_there_until_it_is_stopped_from_the_first() {
         use columen_abi::ObjectType;
         use columen_hal::x86_64::SERVE_VECTOR;
         use columen_kernel::given;
@@ -4671,7 +4708,7 @@ mod first_cell {
         let space = w.slot(|c| c.kind == ObjectType::AddressSpace);
         let cnode = w.slot(|c| c.kind == ObjectType::CNode);
         assert_eq!(
-            w.call(control, Method::SchedControlConfigure, &[root(sched), 1]),
+            w.call(control, Method::SchedControlConfigure, &[root(sched), 1, 1]),
             0
         );
         assert_eq!(w.call(thread, Method::ThreadSetSpace, &[root(space)]), 0);
@@ -4687,7 +4724,10 @@ mod first_cell {
         let (went, _) = w.enter_with(
             Entry::Call,
             CALL_FROM,
-            &[(TRAP, 0x7e57_0003), (CAPABILITY, root(thread))],
+            &[
+                (TRAP, columen_abi::test_image::START),
+                (CAPABILITY, root(thread)),
+            ],
             |k, r| {
                 named = given::named(k, r);
                 true
@@ -4699,8 +4739,22 @@ mod first_cell {
         let r = registers::Registers::default();
         assert_eq!(given::named(&w.b.kernel, &r), None);
 
+        // A core there is none of has no time to give.
+        assert_eq!(
+            w.call(control, Method::SchedControlConfigure, &[root(sched), 1, 3]),
+            error(Error::BadArgument)
+        );
+        assert_eq!(
+            w.call(
+                control,
+                Method::SchedControlConfigure,
+                &[root(sched), 1, 1 << 32]
+            ),
+            error(Error::BadArgument)
+        );
+
         // Registers no thread may have are refused, and nothing is
-        // resumed or noted.
+        // resumed.
         assert_eq!(
             given::give(
                 &mut w.b.kernel,
@@ -4711,14 +4765,16 @@ mod first_cell {
             ),
             Err(Stop::Refused(Error::BadArgument))
         );
-        let note = given::give(&mut w.b.kernel, &mut w.hw, named, BEGINS, STACK).unwrap();
+        given::give(&mut w.b.kernel, &mut w.hw, named, BEGINS, STACK).unwrap();
         // It is resumed: its registers cannot be given again.
         assert!(given::give(&mut w.b.kernel, &mut w.hw, named, BEGINS, STACK).is_err());
 
-        // Core 1 takes the note and runs the thread, from where it
-        // was told to begin. Core 0 goes on with its own.
+        // Core 1 looks at its queue and runs the thread, from where
+        // it was told to begin. Core 0 goes on with its own: it has
+        // nothing of core 1's to run.
         assert_eq!(w.b.kernel.thread_on(1), Ok(None));
-        assert_eq!(given::take(&mut w.b.kernel, &mut other, 1, note), Ok(true));
+        assert_eq!(w.b.kernel.look_again(0, &mut w.hw), Ok(false));
+        assert_eq!(w.b.kernel.look_again(1, &mut other), Ok(true));
         let runs =
             w.b.kernel
                 .thread_on(1)
@@ -4728,16 +4784,28 @@ mod first_cell {
         let frame = other.depart(w.b.kernel.mem(), runs).unwrap();
         assert_eq!((frame.rip, frame.rsp), (BEGINS, STACK));
         assert_eq!(other.broken(), None);
-        // A core that runs a thread takes no note.
-        assert_eq!(given::take(&mut w.b.kernel, &mut other, 1, note), Ok(false));
+        // A core that runs a thread does not look.
+        assert_eq!(w.b.kernel.look_again(1, &mut other), Ok(false));
 
         // The program stops it. The call waits for core 1, which
-        // answers from the interrupt and then runs nothing: it is
-        // told to idle.
+        // answers from the interrupt and then runs nothing: its queue
+        // is empty, it sets its idle word and is told to idle.
         let (went, _) = w.method(thread, Method::ThreadSuspend, 0);
         let Went::Waiting(pending) = went else {
             panic!("{went:?}")
         };
+        // Until core 1 has answered, the thread's registers are on
+        // it, and nobody who is not that core gets at them: not to
+        // read what is stale, not to write what would be lost.
+        let mut got = [0u64; 20];
+        assert!(matches!(
+            w.b.kernel.read_registers(&mut real(), named, &mut got),
+            Err(Stop::Refused(Error::Busy))
+        ));
+        assert!(matches!(
+            w.b.kernel.write_registers(&mut real(), named, &got),
+            Err(Stop::Refused(Error::Busy))
+        ));
         other.arrive(registers::taken(&frame, 0, 0));
         assert_eq!(
             call::entered(
@@ -4751,6 +4819,7 @@ mod first_cell {
             Ok(Went::Idle)
         );
         assert_eq!(w.b.kernel.thread_on(1), Ok(None));
+        assert_eq!(w.b.kernel.is_idle(1), Ok(true));
         assert_eq!(other.broken(), None);
         let went = call::waited(&mut w.b.kernel, &mut w.hw, 0, 3, pending).unwrap();
         assert_eq!(went, Went::Back);
@@ -4760,13 +4829,28 @@ mod first_cell {
         );
         assert!(w.b.kernel.thread_on(0).unwrap().is_some());
 
-        // The note again: the thread is not resumed, and nothing
-        // runs. Resumed, it does; and stopped and deleted, the note
-        // names nothing.
-        assert_eq!(given::take(&mut w.b.kernel, &mut other, 1, note), Ok(false));
+        // The thread is not resumed: it is in no queue, and the idle
+        // core has nothing to look at. Resumed, it is in the queue
+        // of core 1, which is woken by the interrupt that also asks
+        // for answers, and runs it. Stopped and deleted, it is in no
+        // queue any more.
+        assert_eq!(w.b.kernel.look_again(1, &mut other), Ok(false));
         assert_eq!(w.b.kernel.thread_on(1), Ok(None));
         assert_eq!(w.call(thread, Method::ThreadResume, &[]), 0);
-        assert_eq!(given::take(&mut w.b.kernel, &mut other, 1, note), Ok(true));
+        assert_eq!(w.b.kernel.thread_on(1), Ok(None));
+        assert_eq!(
+            call::entered(
+                &mut w.b.kernel,
+                &mut other,
+                1,
+                3,
+                Entry::Interrupt(SERVE_VECTOR),
+                |_, _| panic!()
+            ),
+            Ok(Went::Back)
+        );
+        assert_eq!(w.b.kernel.thread_on(1), Ok(Some(runs)));
+        assert_eq!(w.b.kernel.is_idle(1), Ok(false));
         let (went, _) = w.method(thread, Method::ThreadSuspend, 0);
         let Went::Waiting(pending) = went else {
             panic!("{went:?}")
@@ -4777,9 +4861,171 @@ mod first_cell {
             Ok(Went::Back)
         );
         assert_eq!(w.call(cnode, Method::CNodeDelete, &[u64::from(thread)]), 0);
-        assert_eq!(given::take(&mut w.b.kernel, &mut other, 1, note), Ok(false));
+        assert_eq!(w.b.kernel.look_again(1, &mut other), Ok(false));
         assert_eq!(w.b.kernel.thread_on(1), Ok(None));
         assert_eq!((w.hw.broken(), other.broken()), (None, None));
+    }
+
+    /// Two threads with time on one core, and no clock to take the
+    /// core from either: the second runs when the first yields, and
+    /// the first again when the second waits at a notification. A
+    /// signal makes the waiting thread ready and no more; it runs at
+    /// the next yield, with the bits as the answer of the call it
+    /// waited in, written when it is on the core again. Bits that
+    /// are there are taken without waiting.
+    #[test]
+    fn two_threads_of_one_core_take_turns_by_yield_wait_and_signal() {
+        use columen_abi::ObjectType;
+        use columen_kernel::given;
+        const BEGINS: u64 = 0x20_1234;
+        const STACK: u64 = 0x7f_f000;
+        let mut w = runs();
+        let first = w.cell.thread;
+        let block = w.cell.from;
+        let slots = w.free(3);
+        let (thread, sched, bell) = (slots[0], slots[1], slots[2]);
+        for (kind, to) in [
+            (ObjectType::Thread, thread),
+            (ObjectType::SchedContext, sched),
+            (ObjectType::Notification, bell),
+        ] {
+            assert_eq!(
+                w.call(
+                    block,
+                    Method::UntypedRetype,
+                    &[u64::from(kind.raw()), 0, root(to)]
+                ),
+                0
+            );
+        }
+        let control = (0..1 << 12)
+            .find(|i| cap(&w.b, *i).is_some_and(|c| c.kind == ObjectType::SchedControl))
+            .unwrap();
+        let space = w.slot(|c| c.kind == ObjectType::AddressSpace);
+        let cnode = w.slot(|c| c.kind == ObjectType::CNode);
+        for (on, method, words) in [
+            (
+                control,
+                Method::SchedControlConfigure,
+                vec![root(sched), 1, 0],
+            ),
+            (thread, Method::ThreadSetSpace, vec![root(space)]),
+            (thread, Method::ThreadSetRoot, vec![root(cnode)]),
+            (thread, Method::ThreadBindSchedContext, vec![root(sched)]),
+        ] {
+            assert_eq!(w.call(on, method, &words), 0);
+        }
+        let second = cap(&w.b, thread).unwrap().object;
+        let trap = |w: &mut Runs, trap: Trap, slot: u32| {
+            w.enter(
+                Entry::Call,
+                CALL_FROM,
+                &[(TRAP, trap.raw()), (CAPABILITY, root(slot))],
+                |_| panic!(),
+            )
+        };
+        let answer = |r: &registers::Registers| {
+            (
+                r.general[usize::from(TRAP.raw())],
+                r.general[usize::from(CAPABILITY.raw())],
+            )
+        };
+        let saved = |w: &Runs, thread: Header| {
+            let mem = w.b.kernel.mem();
+            registers::read(mem, registers::area(mem, thread).unwrap()).unwrap()
+        };
+        let on = |w: &Runs| w.b.kernel.thread_on(0).unwrap();
+
+        // What is no notification is refused, and the thread goes on.
+        let (went, r) = trap(&mut w, Trap::Signal, thread);
+        assert_eq!(went, Went::Back);
+        assert_eq!(answer(&r.unwrap()).0, error(Error::WrongKind));
+        let (went, r) = trap(&mut w, Trap::Wait, sched);
+        assert_eq!(went, Went::Back);
+        assert_eq!(answer(&r.unwrap()).0, error(Error::WrongKind));
+        assert_eq!(on(&w), Some(first));
+
+        // Bits that are there: two signals are one bit, taken at
+        // once, and the thread goes on with them.
+        for _ in 0..2 {
+            let (went, r) = trap(&mut w, Trap::Signal, bell);
+            assert_eq!(went, Went::Back);
+            assert_eq!(answer(&r.unwrap()).0, 0);
+        }
+        let (went, r) = trap(&mut w, Trap::Wait, bell);
+        assert_eq!(went, Went::Back);
+        assert_eq!(answer(&r.unwrap()), (0, 1));
+        assert_eq!(on(&w), Some(first));
+
+        // The second thread is started: it is ready, behind the one
+        // that runs, and runs when that one yields.
+        let named = SlotName {
+            cnode: w.b.root,
+            index: thread,
+        };
+        given::give(&mut w.b.kernel, &mut w.hw, named, BEGINS, STACK).unwrap();
+        assert_eq!(on(&w), Some(first));
+        let (went, _) = trap(&mut w, Trap::Yield, 0);
+        assert_eq!(went, Went::Back);
+        assert_eq!(on(&w), Some(second));
+        let frame = w.hw.depart(w.b.kernel.mem(), second).unwrap();
+        assert_eq!((frame.rip, frame.rsp), (BEGINS, STACK));
+        // The first has its answer where its registers are.
+        let left = saved(&w, first);
+        assert_eq!((answer(&left).0, left.instruction), (0, CALL_FROM));
+
+        // The second waits: it leaves the core, and the first, the
+        // head of the queue, has it again.
+        let (went, _) = trap(&mut w, Trap::Wait, bell);
+        assert_eq!(went, Went::Back);
+        assert_eq!(on(&w), Some(first));
+        assert_eq!(w.b.kernel.can_run(second), Ok(false));
+        // Nobody else waits where a thread waits.
+        let (went, r) = trap(&mut w, Trap::Wait, bell);
+        assert_eq!(went, Went::Back);
+        assert_eq!(answer(&r.unwrap()).0, error(Error::AlreadyBound));
+
+        // Signalled, it is ready and no more: the first goes on, and
+        // yields. The second then has the bits as its answer.
+        let (went, r) = trap(&mut w, Trap::Signal, bell);
+        assert_eq!(went, Went::Back);
+        assert_eq!(answer(&r.unwrap()).0, 0);
+        assert_eq!(on(&w), Some(first));
+        assert_eq!(w.b.kernel.can_run(second), Ok(true));
+        let (went, _) = trap(&mut w, Trap::Yield, 0);
+        assert_eq!(went, Went::Back);
+        assert_eq!(on(&w), Some(second));
+        // (Read as the core reads them when it leaves for it.)
+        w.hw.depart(w.b.kernel.mem(), second).unwrap();
+        let r = w.hw.registers_mut().copied().unwrap();
+        assert_eq!((answer(&r), r.instruction), ((0, 1), CALL_FROM));
+
+        // It waits again, and the notification goes: the wait ends
+        // with an error, which it has when it runs next.
+        let (went, _) = trap(&mut w, Trap::Wait, bell);
+        assert_eq!(went, Went::Back);
+        assert_eq!(on(&w), Some(first));
+        assert_eq!(w.call(cnode, Method::CNodeDelete, &[u64::from(bell)]), 0);
+        assert_eq!(w.b.kernel.can_run(second), Ok(true));
+        let (went, _) = trap(&mut w, Trap::Yield, 0);
+        assert_eq!(went, Went::Back);
+        assert_eq!(on(&w), Some(second));
+        w.hw.depart(w.b.kernel.mem(), second).unwrap();
+        let r = w.hw.registers_mut().copied().unwrap();
+        assert_eq!(answer(&r).0, error(Error::PeerGone));
+
+        // A thread that yields with nobody else ready goes on; one
+        // that yields to a thread that is stopped meanwhile too.
+        let (went, _) = trap(&mut w, Trap::Yield, 0);
+        assert_eq!(went, Went::Back);
+        assert_eq!(on(&w), Some(first));
+        assert_eq!(w.method(thread, Method::ThreadSuspend, 0), (Went::Back, 0));
+        let (went, r) = trap(&mut w, Trap::Yield, 0);
+        assert_eq!(went, Went::Back);
+        assert_eq!(on(&w), Some(first));
+        assert_eq!(answer(&r.unwrap()).0, 0);
+        assert_eq!(w.b.kernel.is_idle(0), Ok(false));
+        assert_eq!(w.hw.broken(), None);
     }
 
     /// The started core answers from an interrupt as well: asked
@@ -4848,9 +5094,9 @@ mod first_cell {
         );
         assert_eq!(other.cpu().msrs, [(columen_hal::apic::msr::END, 0)]);
         assert_eq!(other.broken(), None);
-        // It has answered: there is nothing left for it, and the
-        // caller's call returns.
-        assert_eq!(w.b.kernel.serve(1, &mut Loads::default()), Ok(false));
+        // It has answered and found nothing to run: it is idle, and
+        // the caller's call returns.
+        assert_eq!(w.b.kernel.is_idle(1), Ok(true));
         assert_eq!(
             call::waited(&mut w.b.kernel, &mut w.hw, 0, 3, pending),
             Ok(Went::Back)
@@ -4916,7 +5162,7 @@ mod first_cell {
             Err(columen_core::Fault::Corrupt(_))
         ));
         assert!(matches!(
-            w.b.kernel.dispatch(1, &mut Loads::default(), w.cell.thread),
+            w.b.kernel.look_again(1, &mut Loads::default()),
             Err(columen_core::Fault::Corrupt(_))
         ));
         assert_eq!(w.b.kernel.serve_for_unstarted(1), Ok(false));
@@ -4939,47 +5185,49 @@ mod first_cell {
     }
 
     /// A thread that suspends itself leaves the core: the kernel's
-    /// own table is loaded, the answer waits in its registers, and
-    /// it goes on after the call when it runs again, whether its
-    /// registers stayed on the core or were saved meanwhile.
+    /// own table is loaded, and since the core finds nothing else to
+    /// run its registers are saved in it, with the answer. It goes
+    /// on after the call when it is ready and the core is woken.
     #[test]
     fn a_thread_that_suspends_itself_leaves_the_core_and_goes_on_after_the_call() {
-        for saved in [false, true] {
-            let mut w = runs();
-            let thread = w.thread_slot();
-            let name = SlotName {
-                cnode: w.b.root,
-                index: thread,
-            };
-            let (went, status) = w.method(thread, Method::ThreadSuspend, 0);
-            assert_eq!((went, status), (Went::Idle, 0));
-            assert_eq!(w.hw.cpu().roots, [w.top, KERNEL_ROOT]);
-            assert_eq!(w.b.kernel.running(0).unwrap().thread, None);
-            assert_eq!(w.b.kernel.can_run(w.cell.thread), Ok(false));
-            let mut expected = registers::Registers {
-                instruction: CALL_FROM,
-                ..Default::default()
-            };
-            expected.general[usize::from(CAPABILITY.raw())] = SlotAddr::root(thread).raw();
-            expected.general[usize::from(HEADER.raw())] =
-                MessageInfo::new(Method::ThreadSuspend.raw(), 0, 0)
-                    .unwrap()
-                    .raw();
-            if saved {
-                // The kernel has the registers saved: they are in the
-                // thread, and no longer the machine's.
-                assert_eq!(w.b.kernel.save_registers(0, &mut w.hw), Ok(true));
-                assert!(w.hw.registers_mut().is_none());
-                let area = registers::area(w.b.kernel.mem(), w.cell.thread).unwrap();
-                assert_eq!(registers::read(w.b.kernel.mem(), area), Ok(expected));
-            }
-            w.b.kernel.resume(name).unwrap();
-            assert_eq!(w.b.kernel.dispatch(0, &mut w.hw, w.cell.thread), Ok(true));
-            assert_eq!(w.hw.cpu().roots, [w.top, KERNEL_ROOT, w.top]);
-            let frame = w.hw.depart(w.b.kernel.mem(), w.cell.thread).unwrap();
-            assert_eq!(registers::leave(&expected), Ok(frame), "saved {saved}");
-            assert_eq!(w.hw.broken(), None);
-        }
+        let mut w = runs();
+        let thread = w.thread_slot();
+        let name = SlotName {
+            cnode: w.b.root,
+            index: thread,
+        };
+        let (went, status) = w.method(thread, Method::ThreadSuspend, 0);
+        assert_eq!((went, status), (Went::Idle, 0));
+        assert_eq!(w.hw.cpu().roots, [w.top, KERNEL_ROOT]);
+        assert_eq!(w.b.kernel.running(0).unwrap().thread, None);
+        assert_eq!(w.b.kernel.running(0).unwrap().registers, None);
+        assert_eq!(w.b.kernel.can_run(w.cell.thread), Ok(false));
+        assert_eq!(w.b.kernel.is_idle(0), Ok(true));
+        let mut expected = registers::Registers {
+            instruction: CALL_FROM,
+            ..Default::default()
+        };
+        expected.general[usize::from(CAPABILITY.raw())] = SlotAddr::root(thread).raw();
+        expected.general[usize::from(HEADER.raw())] =
+            MessageInfo::new(Method::ThreadSuspend.raw(), 0, 0)
+                .unwrap()
+                .raw();
+        // An idle core holds nobody's registers: they are in the
+        // thread, and no longer the machine's.
+        assert!(w.hw.registers_mut().is_none());
+        assert_eq!(w.b.kernel.save_registers(0, &mut w.hw), Ok(false));
+        let area = registers::area(w.b.kernel.mem(), w.cell.thread).unwrap();
+        assert_eq!(registers::read(w.b.kernel.mem(), area), Ok(expected));
+        // Ready again, it is in the core's queue, and stays there
+        // until the core is woken.
+        w.b.kernel.resume(name).unwrap();
+        assert_eq!(w.b.kernel.running(0).unwrap().thread, None);
+        assert_eq!(w.b.kernel.look_again(0, &mut w.hw), Ok(false));
+        w.wake();
+        assert_eq!(w.hw.cpu().roots, [w.top, KERNEL_ROOT, w.top]);
+        let frame = w.hw.depart(w.b.kernel.mem(), w.cell.thread).unwrap();
+        assert_eq!(registers::leave(&expected), Ok(frame));
+        assert_eq!(w.hw.broken(), None);
     }
 
     /// A thread whose saved extended registers the processor refuses
@@ -4994,7 +5242,7 @@ mod first_cell {
             index: thread,
         };
         assert_eq!(w.method(thread, Method::ThreadSuspend, 0).0, Went::Idle);
-        assert_eq!(w.b.kernel.save_registers(0, &mut w.hw), Ok(true));
+        assert!(w.hw.registers_mut().is_none());
         // The area says something was saved there, and the processor
         // will not take it.
         let body = w.cell.thread.body(w.b.kernel.mem()).unwrap().raw();
@@ -5002,7 +5250,7 @@ mod first_cell {
         w.hw.cpu_mut().memory.store(word, 1);
         w.hw.cpu_mut().refuses = true;
         w.b.kernel.resume(name).unwrap();
-        assert_eq!(w.b.kernel.dispatch(0, &mut w.hw, w.cell.thread), Ok(true));
+        w.wake();
         for _ in 0..2 {
             assert_eq!(
                 w.hw.depart(w.b.kernel.mem(), w.cell.thread),
@@ -5040,7 +5288,7 @@ mod first_cell {
         assert_eq!(r.general[usize::from(TRAP.raw())], Trap::Call.raw());
         assert_eq!(w.hw.cpu().roots, [w.top, KERNEL_ROOT]);
         assert!(w.hw.cpu().pages.is_empty());
-        // Only the core's own note of what it runs changed.
+        // Only the core's own notes changed
         let changed: Vec<u64> =
             w.m.memory
                 .words
@@ -5049,16 +5297,22 @@ mod first_cell {
                 .filter(|(at, word)| before.get(*at) != Some(*word))
                 .map(|(at, _)| *at)
                 .collect();
-        // (the thread, its space and the top table, each with its
-        // birth stamp, in the core's own block).
-        assert_eq!(changed.len(), 6, "{changed:x?}");
-        assert_eq!(changed[5] - changed[0], 40, "{changed:x?}");
+        // (what it runs and whose registers it holds, and its idle
+        // word, in the core's own block), and the thread: where its
+        // registers are, which went home when the core found
+        // nothing else to run.
+        let body = w.cell.thread.body(w.b.kernel.mem()).unwrap().raw();
+        let (own, block): (Vec<u64>, Vec<u64>) = changed
+            .iter()
+            .partition(|at| (body..body + 8192).contains(*at));
+        assert!(!own.is_empty() && !block.is_empty(), "{changed:x?}");
+        assert!(block[block.len() - 1] - block[0] < 16 * 8, "{changed:x?}");
         assert!(reachable(&w.m.memory, w.top)
             .iter()
             .any(|(at, _)| *at == first::SEED));
         // When it runs again it makes the call, which is then made.
         w.b.kernel.resume(name).unwrap();
-        assert_eq!(w.b.kernel.dispatch(0, &mut w.hw, w.cell.thread), Ok(true));
+        w.wake();
         let frame = w.hw.depart(w.b.kernel.mem(), w.cell.thread).unwrap();
         assert_eq!(frame.rip, first::TRAP_PAGE);
         let (went, status) = w.method(seed, Method::FrameUnmap, 0);
@@ -5066,14 +5320,15 @@ mod first_cell {
         assert_eq!(w.hw.cpu().pages, [first::SEED]);
     }
 
-    /// The registers a core still has loaded for a thread it ran are
-    /// brought home before anybody reads or writes the thread's:
-    /// what is written is what the thread runs with next, and is not
-    /// written over by the core's own save. Until then nobody else
-    /// reads or writes them at all (review finding C-H3d-8).
+    /// The registers of a thread that left its core are home before
+    /// anybody reads or writes them: a core that found nothing else
+    /// to run saved them when it set its idle word, what is read is
+    /// what the thread had, and what is written is what the thread
+    /// runs with next. (Registers a core still holds for a thread
+    /// another core stopped are nobody else's to read: review
+    /// finding C-H3d-8, in the test of a thread on a second core.)
     #[test]
-    fn registers_a_core_still_holds_come_home_before_they_are_read_or_written() {
-        use columen_core::Progress;
+    fn registers_of_a_thread_that_left_its_core_are_home_when_they_are_read_or_written() {
         let mut w = runs();
         let thread = w.thread_slot();
         let name = SlotName {
@@ -5081,7 +5336,6 @@ mod first_cell {
             index: thread,
         };
         assert_eq!(w.method(thread, Method::ThreadSuspend, 0).0, Went::Idle);
-        // As the thread left them, on the core.
         let mut left = registers::Registers {
             instruction: CALL_FROM,
             ..Default::default()
@@ -5091,54 +5345,26 @@ mod first_cell {
             MessageInfo::new(Method::ThreadSuspend.raw(), 0, 0)
                 .unwrap()
                 .raw();
-        assert_eq!(w.hw.registers_mut().copied(), Some(left));
-        let area = registers::area(w.b.kernel.mem(), w.cell.thread).unwrap();
-        let old = registers::read(w.b.kernel.mem(), area).unwrap();
-        assert_ne!(old, left);
-        // Nobody who is not that core gets at them: not to read what
-        // is stale, not to write what would be lost.
-        let before = w.m.memory.words.borrow().clone();
-        let mut got = [0u64; 20];
-        assert!(matches!(
-            w.b.kernel.read_registers(&mut real(), name, &mut got),
-            Err(Stop::Refused(Error::Busy))
-        ));
-        assert!(matches!(
-            w.b.kernel
-                .write_registers(&mut real(), name, &registers::words(&old)),
-            Err(Stop::Refused(Error::Busy))
-        ));
-        assert_eq!(*w.m.memory.words.borrow(), before);
-        // The core itself reads them: they are saved first, and are
-        // what the thread had.
-        let ran = w.b.kernel.run_with(0, &mut w.hw, |k, hw| {
-            k.read_registers(hw, name, &mut got)
-                .map(|()| Progress::Done)
-        });
-        assert!(matches!(ran, Ok(columen_core::Ran::Done)));
-        assert_eq!(got, registers::words(&left));
         assert!(w.hw.registers_mut().is_none());
         assert_eq!(w.b.kernel.running(0).unwrap().registers, None);
-        // And writes them, with the registers back on the core first.
-        w.b.kernel.resume(name).unwrap();
-        assert_eq!(w.b.kernel.dispatch(0, &mut w.hw, w.cell.thread), Ok(true));
-        w.hw.depart(w.b.kernel.mem(), w.cell.thread).unwrap();
-        assert_eq!(w.method(thread, Method::ThreadSuspend, 0).0, Went::Idle);
+        // Whoever may reads them, as the thread left them.
+        let mut got = [0u64; 20];
+        w.b.kernel
+            .read_registers(&mut real(), name, &mut got)
+            .unwrap();
+        assert_eq!(got, registers::words(&left));
+        // And writes them.
         let mut new = left;
         new.instruction = ENTRY + 0x20;
         new.general[3] = 0x1234_5678;
-        let ran = w.b.kernel.run_with(0, &mut w.hw, |k, hw| {
-            first::write_registers(k, hw, name, &new).map(|r| {
-                r.unwrap();
-                Progress::Done
-            })
-        });
-        assert!(matches!(ran, Ok(columen_core::Ran::Done)));
+        first::write_registers(&mut w.b.kernel, &mut real(), name, &new)
+            .unwrap()
+            .unwrap();
         // The thread goes on with what was written, and nothing the
         // core does later brings the old ones back.
         assert_eq!(w.b.kernel.save_registers(0, &mut w.hw), Ok(false));
         w.b.kernel.resume(name).unwrap();
-        assert_eq!(w.b.kernel.dispatch(0, &mut w.hw, w.cell.thread), Ok(true));
+        w.wake();
         let frame = w.hw.depart(w.b.kernel.mem(), w.cell.thread).unwrap();
         let cleaned = registers::clean(&new).unwrap();
         assert_eq!(registers::leave(&cleaned), Ok(frame));

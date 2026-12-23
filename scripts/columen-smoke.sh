@@ -30,7 +30,7 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin columen-smoke 138
+gate_begin columen-smoke 145
 
 VMM="${COLUMEN_VMM:-}"
 if [ -z "$VMM" ]; then
@@ -157,6 +157,12 @@ before() {
 }
 # The number of the first line that has the words, or nothing.
 where() { grep -a -n -- "$1" "$RUN/serial.log" | head -1 | cut -d: -f1; }
+# How many lines have the words, of those after line $1 and before
+# line $2; 0 if either line is not there.
+between() {
+    [ -n "$1" ] && [ -n "$2" ] || { echo 0; return; }
+    awk -v a="$1" -v b="$2" 'NR > a && NR < b' "$RUN/serial.log" | grep -a -c -- "$3" || true
+}
 # 1 if the first words are on one line only and the second words
 # follow on the very next line, else 0.
 has_before() {
@@ -310,26 +316,43 @@ check "the kernel left for the program" 1 "$(has '^columen: leaving for the firs
 for name in call processors-run no-such-trap call-with-trap-flag user-single-step int-0x80 privileged-instruction \
     sysenter user-gs-base call-with-nested-task-flag kernel-read code-write information-write \
     call-outside-trap-page method-of-another-object empty-slot unmap-then-touch retype-map-write delete-then-touch \
-    expect-outside-code second-core-runs second-core-stopped second-core-again last-call; do
+    expect-outside-code second-core-runs second-core-stopped second-core-again signal-then-wait \
+    same-core-yield-wait other-core-waits wait-for-other-core notification-deleted last-call; do
     check "the program's entry: $name" 1 "$(has "^COLUMEN-TEST $name ok\$")"
 done
 # With no IOMMU there is no group of devices, and the program is told
 # so when it asks for the first one's.
 check "with no IOMMU no device is given out" 1 "$(has '^COLUMEN-TEST device-attach none-to-give  *[0-9a-f][0-9a-f]*$')"
 check "and there is no device for the program to drive" 1 "$(has '^COLUMEN-TEST device-dma none-to-drive$')"
-# A thread of the program's on a second core (a test image's own
-# trap; there is no scheduler): the core takes it and runs it, the
+# A thread of the program's on a second core: its time is on that
+# core, which finds it in its queue of ready threads and runs it; the
 # program stops it from the first core and the second idles, never
-# going back to it; given the thread again it runs it again. Line by
-# line in that order.
-a="$(where '^columen: TEST core 1 runs a thread it was given$')"
+# going back to it; started again it runs again. Line by line in that
+# order.
+check "the kernel says how threads get a core" 1,1 \
+    "$(has "^columen: a thread runs on the core its time is on, from that core's queue;\$"),$(has '^columen: nothing moves it to another core and no clock takes the core from it yet$')"
+a="$(where '^columen: TEST core 1 runs a thread from its queue$')"
 b="$(where '^COLUMEN-TEST second-core-runs ok$')"
 c="$(where '^columen: TEST core 1 runs no thread any more, and waits$')"
 d="$(where '^COLUMEN-TEST second-core-stopped ok$')"
 check "a second core ran the program's thread until the first stopped it, and then idled" 1 \
     "$( [ -n "$a" ] && [ -n "$b" ] && [ -n "$c" ] && [ -n "$d" ] && [ "$a" -lt "$b" ] && [ "$b" -lt "$c" ] && [ "$c" -lt "$d" ] && echo 1 || echo 0)"
-check "it took the thread twice and left it twice" 2,2 \
-    "$(has '^columen: TEST core 1 runs a thread it was given$'),$(has '^columen: TEST core 1 runs no thread any more, and waits$')"
+# Twice for that test, and then for the threads that wait and signal
+# there: how often those wait depends on which core is first, so the
+# count has a floor and no more.
+takes="$(has '^columen: TEST core 1 runs a thread from its queue$')"
+leaves="$(has '^columen: TEST core 1 runs no thread any more, and waits$')"
+check "it took threads from its queue and was left with none, four times or more each" 1 \
+    "$( [ "$takes" -ge 4 ] && [ "$leaves" -ge 4 ] && echo 1 || echo 0)"
+# The program's own thread waits for a signal from the second core:
+# the boot core has nothing to run and idles, is woken when the
+# signal makes the thread ready, and takes it from its queue. Both
+# lines between the two results around that test.
+a="$(where '^COLUMEN-TEST other-core-waits ok$')"
+d="$(where '^COLUMEN-TEST wait-for-other-core ok$')"
+b="$(between "$a" "$d" '^columen: TEST core 0 runs no thread any more, and waits$')"
+c="$(between "$a" "$d" '^columen: TEST core 0 runs a thread from its queue$')"
+check "the boot core idled while its thread waited, and ran it again when it was signalled" 1,1 "$b,$c"
 check "the longest hold of the kernel's lock by one entry was said" 1 \
     "$(has "^columen: TEST the kernel's lock was held for at most [1-9][0-9]* counts of the time counter by one entry from the program\$")"
 check "the program stopped its own thread and the core was left with none" 1 "$(has '^columen: the first program left the core$')"

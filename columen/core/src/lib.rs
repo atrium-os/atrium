@@ -37,6 +37,7 @@ mod mem;
 mod notify;
 mod object;
 mod pte;
+mod ready;
 mod tables;
 mod threads;
 mod wait;
@@ -60,5 +61,13 @@ pub use layout::{
 pub use mem::{ArrayMem, Fault, Fenced, Mem, Phys};
 pub use notify::{Signalled, Waited};
 pub use object::{Place, TrapPage, Waiting};
+pub use ready::MOST_STOOD_DOWN;
+
+/// Whether this build has the calls that put a thread a caller
+/// chooses on a core, beside the queues of ready threads: the wider
+/// world the model's proofs and the comparison with it are made in.
+/// A kernel image is built without them and says so by asserting
+/// that this is `false`.
+pub const FREE_DISPATCH: bool = cfg!(any(test, feature = "free-dispatch"));
 pub use pte::{DMA_BITS, MIN_USER_ADDRESS, TABLE_ENTRIES, USER_BITS};
 pub use wait::{Accept, Answered, Give, Kinds, Names, MAX_MESSAGE_CAPS};

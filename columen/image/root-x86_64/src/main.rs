@@ -56,6 +56,28 @@ impl Kernel {
         status
     }
 
+    /// `Wait` on the notification in `slot`: the status, and the bits
+    /// that were there.
+    #[cfg(feature = "test")]
+    fn wait(self, slot: u32) -> (u64, u64) {
+        let (status, bits): (u64, u64);
+        // SAFETY: as in `trap_with`; the kernel answers a wait in
+        // the two registers named as written.
+        unsafe {
+            asm!(
+                "call {page}",
+                page = in(reg) self.page,
+                inout("rax") Trap::Wait.raw() => status,
+                inout("rdi") SlotAddr::root(slot).raw() => bits,
+                inout("rsi") 0u64 => _,
+                inout("r8") 0u64 => _, inout("r9") 0u64 => _, inout("r12") 0u64 => _,
+                inout("r13") 0u64 => _, inout("r14") 0u64 => _, inout("r15") 0u64 => _,
+                out("rcx") _, out("r11") _, out("rdx") _, out("r10") _,
+            );
+        }
+        (status, bits)
+    }
+
     /// Have a test image's kernel look at the IOMMUs' logs
     /// (`columen_abi::test_image::EVENTS`): how many events it read,
     /// and the last one's code, device and address.
@@ -172,7 +194,7 @@ mod test {
     use super::{object, Kernel};
     use columen_abi::arguments::NO_SLOT;
     use columen_abi::boot::{Config, Device, Function, Identity, Info, Memory, Processor, What};
-    use columen_abi::test_image::{EXPECT, NO_SUCH_TRAP, OUTSIDE, RUN_ON, SAY, SAY_BYTES};
+    use columen_abi::test_image::{EXPECT, NO_SUCH_TRAP, OUTSIDE, SAY, SAY_BYTES, START};
     use columen_abi::{Access, Error, Method, ObjectType, SlotAddr, Trap};
     use core::arch::asm;
     use core::sync::atomic::{AtomicU64, Ordering};
@@ -188,10 +210,77 @@ mod test {
         "pause",
         "jmp 2b",
     );
+    // What a second thread of this program runs that waits: where
+    // its stack register points it finds the page of trap stubs, the
+    // notification it waits at, and the word it counts in. It waits,
+    // adds the bits it was woken with to the count, and waits again.
+    // A wait that is refused is added shifted up, and the thread
+    // then yields for good, so that whoever shares its core goes on.
+    core::arch::global_asm!(
+        ".global columen_test_waits",
+        "columen_test_waits:",
+        "2:",
+        "mov eax, 5",
+        "mov rdi, [rsp + 8]",
+        "xor esi, esi",
+        "call qword ptr [rsp]",
+        "test rax, rax",
+        "jnz 3f",
+        "mov rcx, [rsp + 16]",
+        "lock add qword ptr [rcx], rdi",
+        "jmp 2b",
+        "3:",
+        "shl rax, 32",
+        "mov rcx, [rsp + 16]",
+        "lock add qword ptr [rcx], rax",
+        "4:",
+        "mov eax, 6",
+        "xor edi, edi",
+        "xor esi, esi",
+        "call qword ptr [rsp]",
+        "jmp 4b",
+    );
+    // And one that signals: it lets as many turns of a loop go by
+    // as the fourth word says, signals the notification once, adds
+    // one and the status shifted up to the count, and runs on
+    // without a call.
+    core::arch::global_asm!(
+        ".global columen_test_signals",
+        "columen_test_signals:",
+        "mov rcx, [rsp + 24]",
+        "2:",
+        "pause",
+        "dec rcx",
+        "jnz 2b",
+        "mov eax, 4",
+        "mov rdi, [rsp + 8]",
+        "xor esi, esi",
+        "call qword ptr [rsp]",
+        "shl rax, 32",
+        "inc rax",
+        "mov rcx, [rsp + 16]",
+        "lock add qword ptr [rcx], rax",
+        "3:",
+        "pause",
+        "jmp 3b",
+    );
+    const _: () =
+        assert!(Trap::Wait.raw() == 5 && Trap::Signal.raw() == 4 && Trap::Yield.raw() == 6);
     extern "C" {
         /// The code above, only ever named for its address.
         fn columen_test_count();
+        fn columen_test_waits();
+        fn columen_test_signals();
     }
+
+    /// Where a thread that runs one of them begins.
+    fn begins_at(code: unsafe extern "C" fn()) -> u64 {
+        u64::try_from(code as usize).unwrap_or(0)
+    }
+
+    /// The turns of its loop a thread that signals lets go by first:
+    /// long enough for the thread it wakes to be waiting by then.
+    const BEFORE_SIGNAL: u64 = 20_000_000;
 
     /// How often the program looks for another core to have done
     /// something before it says that it has not.
@@ -1150,10 +1239,12 @@ mod test {
             [fault.code, fault.error, fault.address],
         );
 
-        // A thread of this program on another core (the test
-        // image's own trap, since there is no scheduler): it counts
-        // while it runs. Suspended from here it stops counting, and
-        // its core idles; given to the core again it counts again.
+        // A thread of this program on another core: its time is on
+        // that core, and once it is started (the test image's own
+        // trap, since no call writes a thread's registers yet) that
+        // core finds it in its queue. It counts while it runs.
+        // Suspended from here it stops counting, and its core
+        // idles; started again it counts again.
         let other = (0u64..)
             .zip(info.entries::<Processor>())
             .find(|(_, p)| !p.boot && p.left == 0)
@@ -1173,7 +1264,11 @@ mod test {
                     Method::UntypedRetype,
                     &[u64::from(ObjectType::SchedContext.raw()), 0, at(sched)],
                 ),
-                kernel.call(control, Method::SchedControlConfigure, &[at(sched), 1]),
+                kernel.call(
+                    control,
+                    Method::SchedControlConfigure,
+                    &[at(sched), 1, core],
+                ),
                 kernel.call(thread, Method::ThreadSetSpace, &[at(space)]),
                 kernel.call(thread, Method::ThreadSetRoot, &[at(root)]),
                 kernel.call(thread, Method::ThreadBindSchedContext, &[at(sched)]),
@@ -1181,21 +1276,13 @@ mod test {
             let first_bad = made.iter().position(|status| !ok(*status));
             let count = AtomicU64::new(0);
             let counted = core::ptr::from_ref(&count).expose_provenance();
-            let code: unsafe extern "C" fn() = columen_test_count;
-            let begins = code as usize;
+            let begins = begins_at(columen_test_count);
             let run = |kernel: Kernel| {
                 kernel.trap_with(
-                    RUN_ON,
+                    START,
                     at(thread),
                     0,
-                    [
-                        core,
-                        u64::try_from(begins).unwrap_or(0),
-                        u64::try_from(counted).unwrap_or(0),
-                        0,
-                        0,
-                        0,
-                    ],
+                    [begins, u64::try_from(counted).unwrap_or(0), 0, 0, 0, 0],
                 );
             };
             run(kernel);
@@ -1240,6 +1327,157 @@ mod test {
         } else {
             Line::new().text("second-core none-to-run-on").say(kernel);
         }
+
+        // Notifications (the traps `Signal` and `Wait`). Bits that
+        // are there are taken without waiting, all at once.
+        let (control, _) = slot(What::SchedControl).unwrap_or((0, 0));
+        let (thread, sched, bell) = (free, free.wrapping_add(1), free.wrapping_add(2));
+        let at = |slot: u32| SlotAddr::root(slot).raw();
+        let signal = |kernel: Kernel| kernel.trap(Trap::Signal.raw(), at(bell), 0);
+        let made = kernel.call(
+            block,
+            Method::UntypedRetype,
+            &[u64::from(ObjectType::Notification.raw()), 0, at(bell)],
+        );
+        let rung = [signal(kernel), signal(kernel)];
+        let (status, bits) = kernel.wait(bell);
+        result(
+            kernel,
+            "signal-then-wait",
+            ok(made) && rung == [0, 0] && (status, bits) == (0, 1),
+            [made, status, bits],
+        );
+        // A second thread with time on a core of the program's
+        // choosing, which begins in `code` with the page of traps,
+        // the notification and a word to count in where its stack
+        // register points, and words to push on below.
+        let count = AtomicU64::new(0);
+        let block_of = |turns: u64| -> [AtomicU64; 16] {
+            let words: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+            let counted = core::ptr::from_ref(&count).expose_provenance();
+            for (n, word) in [
+                kernel.page,
+                at(bell),
+                u64::try_from(counted).unwrap_or(0),
+                turns,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if let Some(place) = words.get(8 + n) {
+                    place.store(word, Ordering::Relaxed);
+                }
+            }
+            words
+        };
+        let begin = |kernel: Kernel, core: u64, code: u64, words: &[AtomicU64; 16]| {
+            let stack = words
+                .get(8)
+                .map_or(0, |word| core::ptr::from_ref(word).expose_provenance());
+            let made = [
+                kernel.call(
+                    block,
+                    Method::UntypedRetype,
+                    &[u64::from(ObjectType::Thread.raw()), 0, at(thread)],
+                ),
+                kernel.call(
+                    block,
+                    Method::UntypedRetype,
+                    &[u64::from(ObjectType::SchedContext.raw()), 0, at(sched)],
+                ),
+                kernel.call(
+                    control,
+                    Method::SchedControlConfigure,
+                    &[at(sched), 1, core],
+                ),
+                kernel.call(thread, Method::ThreadSetSpace, &[at(space)]),
+                kernel.call(thread, Method::ThreadSetRoot, &[at(root)]),
+                kernel.call(thread, Method::ThreadBindSchedContext, &[at(sched)]),
+            ];
+            kernel.trap_with(
+                START,
+                at(thread),
+                0,
+                [code, u64::try_from(stack).unwrap_or(0), 0, 0, 0, 0],
+            );
+            made.iter().all(|status| ok(*status))
+        };
+        let end = |kernel: Kernel| {
+            [
+                kernel.method(thread, Method::ThreadSuspend),
+                kernel.call(root, Method::CNodeDelete, &[u64::from(thread)]),
+                kernel.call(root, Method::CNodeDelete, &[u64::from(sched)]),
+            ] == [0, 0, 0]
+        };
+        let yields = |kernel: Kernel| kernel.trap(Trap::Yield.raw(), 0, 0);
+        // Two threads on one core, with no clock to take the core
+        // from either: the second runs only when this one yields,
+        // waits at once, and this one goes on. Signalled, it is
+        // ready and no more: it has counted nothing until this one
+        // yields again, and then it has counted the one bit.
+        let here = (0u64..)
+            .zip(info.entries::<Processor>())
+            .find(|(_, p)| p.boot)
+            .map_or(0, |(number, _)| number);
+        let words = block_of(0);
+        let begun = begin(kernel, here, begins_at(columen_test_waits), &words);
+        let before = count.load(Ordering::Relaxed);
+        let first = yields(kernel);
+        let waiting = count.load(Ordering::Relaxed);
+        let rung = signal(kernel);
+        let ready = count.load(Ordering::Relaxed);
+        let second = yields(kernel);
+        let woken = count.load(Ordering::Relaxed);
+        let ended = end(kernel);
+        result(
+            kernel,
+            "same-core-yield-wait",
+            begun
+                && ended
+                && [first, rung, second] == [0, 0, 0]
+                && [before, waiting, ready, woken] == [0, 0, 0, 1],
+            [first << 8 | rung << 4 | second, ready, woken],
+        );
+        if let Some(core) = other {
+            // A thread on another core that waits: each signal from
+            // here wakes that core for it, and it counts the bit.
+            count.store(0, Ordering::Relaxed);
+            let words = block_of(0);
+            let begun = begin(kernel, core, begins_at(columen_test_waits), &words);
+            let first = signal(kernel);
+            let (one, _) = moves(&count, 0);
+            let second = signal(kernel);
+            let (two, last) = moves(&count, 1);
+            let ended = end(kernel);
+            result(
+                kernel,
+                "other-core-waits",
+                begun && ended && one && two && last == 2 && [first, second] == [0, 0],
+                [first, second, last],
+            );
+            // And the other way round: this thread waits, its core
+            // has nothing to run and idles, and the thread on the
+            // other core signals after a while, which wakes this
+            // core for this thread.
+            count.store(0, Ordering::Relaxed);
+            let words = block_of(BEFORE_SIGNAL);
+            let begun = begin(kernel, core, begins_at(columen_test_signals), &words);
+            let (status, bits) = kernel.wait(bell);
+            let said = count.load(Ordering::Relaxed);
+            let ended = end(kernel);
+            result(
+                kernel,
+                "wait-for-other-core",
+                begun && ended && (status, bits) == (0, 1) && said <= 1,
+                [status, bits, said],
+            );
+        } else {
+            Line::new()
+                .text("other-core-waits none-to-run-on")
+                .say(kernel);
+        }
+        let gone = kernel.call(root, Method::CNodeDelete, &[u64::from(bell)]);
+        result(kernel, "notification-deleted", ok(gone), [gone, 0, 0]);
 
         // A device given out and taken back (hardware layer design
         // H5-7): the first group's Device object, a domain with a

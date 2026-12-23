@@ -384,6 +384,12 @@ impl<M: Mem> Kernel<M> {
     /// Put the thread at the end of the endpoint's queue.
     fn enqueue(&mut self, endpoint: Header, t: Header, receivers: bool) -> Result<(), Fault> {
         let corrupt = Fault::Corrupt(endpoint.at());
+        // The two words that link it here link a ready thread into
+        // its core's queue. The thread that waits is the one that
+        // made the call: it runs, and is in no such queue.
+        if t.ready_on(&self.mem)?.is_some() {
+            return Err(corrupt);
+        }
         let ends = match endpoint.queue(&self.mem, self.keys)? {
             None => (t, None),
             // One kind at a time: the other kind is served or sent
@@ -475,7 +481,8 @@ impl<M: Mem> Kernel<M> {
             return Ok(());
         };
         self.leave(t, wait)?;
-        t.set_answer(&mut self.mem, Some(Err(why)))
+        t.set_answer(&mut self.mem, Some(Err(why)))?;
+        self.requeue(t)
     }
 
     /// The last capability to a Reply object is gone: the thread it
@@ -726,6 +733,7 @@ impl<M: Mem> Kernel<M> {
         }
         self.leave(receiver, Waiting::Receiving(endpoint, reply))?;
         receiver.set_answer(&mut self.mem, Some(Ok(badge)))?;
+        self.requeue(receiver)?;
         self.give_up(caller)?;
         self.held_for_answer(caller, reply, root, &into, accept)
             .map(|()| Progress::Done)
@@ -909,6 +917,7 @@ impl<M: Mem> Kernel<M> {
         }
         self.leave(caller, Waiting::Answering(held))?;
         caller.set_answer(&mut self.mem, Some(answer))?;
+        self.requeue(caller)?;
         Ok(match answer {
             Ok(_) => Answered::Whole,
             Err(_) => Answered::WithoutCapabilities,
@@ -955,6 +964,7 @@ impl<M: Mem> Kernel<M> {
         }
         self.leave(receiver, Waiting::Receiving(endpoint, reply))?;
         receiver.set_answer(&mut self.mem, Some(Ok(badge)))?;
+        self.requeue(receiver)?;
         Ok(Progress::Done)
     }
 

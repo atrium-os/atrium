@@ -115,7 +115,11 @@ impl<M: Mem> Kernel<M> {
             o.set_sched(&mut self.mem, None)?;
             h.set_sched(&mut self.mem, None)?;
         }
-        Ok(())
+        match (kind, thread) {
+            (ObjectType::Thread, _) => self.unready(h),
+            (_, Some(t)) => self.requeue(t),
+            _ => Ok(()),
+        }
     }
 
     /// Put a child copy of the capability in `src` into the thread's
@@ -232,6 +236,7 @@ impl<M: Mem> Kernel<M> {
         }
         t.set_sched(&mut self.mem, Some(s))?;
         s.set_sched(&mut self.mem, Some(t))?;
+        self.requeue(t)?;
         Ok(())
     }
 
@@ -271,6 +276,9 @@ impl<M: Mem> Kernel<M> {
             }
         }
         s.set_time(&mut self.mem, time)?;
+        if let Some(t) = s.sched(&self.mem, self.keys)? {
+            self.requeue(t)?;
+        }
         Ok(())
     }
 
@@ -281,6 +289,7 @@ impl<M: Mem> Kernel<M> {
     pub fn resume(&mut self, thread: SlotName) -> Result<(), Stop> {
         let t = self.written(thread, ObjectType::Thread)?.object;
         t.set_started(&mut self.mem, true)?;
+        self.requeue(t)?;
         Ok(())
     }
 
@@ -295,6 +304,7 @@ impl<M: Mem> Kernel<M> {
         self.give_up(t)?;
         self.cancel_wait(t, Error::Cancelled)?;
         t.set_started(&mut self.mem, false)?;
+        self.requeue(t)?;
         Ok(())
     }
 
@@ -374,6 +384,7 @@ impl<M: Mem> Kernel<M> {
         // It has no revoke to give up: that went with its address
         // space.
         thread.set_started(&mut self.mem, false)?;
+        self.requeue(thread)?;
         Ok(())
     }
 

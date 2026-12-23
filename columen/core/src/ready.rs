@@ -1,0 +1,386 @@
+//! The queues of threads that are ready to run (design §4d, note S-1).
+//!
+//! Each core has one queue, first in first out, linked through the
+//! threads. A thread's core is the core of its SchedContext. The rule
+//! the rest of the kernel keeps: **a thread that can run is running
+//! or in exactly its core's queue, and a thread in a queue can run
+//! and is not running.** Whatever changes one of the things
+//! [`Kernel::can_run`] reads, or which core runs what, calls
+//! [`Kernel::requeue`] for that thread, in the order in which it
+//! happened: that is the order in which threads join.
+//!
+//! No policy is here: the head of a core's queue runs next on that
+//! core, nothing is weighed and nothing is taken from another core's
+//! queue.
+
+use columen_abi::{Error, ObjectType};
+
+use crate::cores::{Hardware, Run};
+use crate::handle::Header;
+use crate::kernel::{Kernel, SlotName, Stop};
+use crate::layout::core_block as cb;
+use crate::mem::{Fault, Mem, Phys};
+
+/// How many threads with nowhere to run one look at a queue stops:
+/// each is work under the kernel's lock that a program can line up
+/// (review finding C-S1-3). The core looks again after letting the
+/// lock go.
+pub const MOST_STOOD_DOWN: u8 = 2;
+
+impl<M: Mem> Kernel<M> {
+    /// Whether the queues are kept: there are cores, and this kernel
+    /// was not built to be handed its threads by a test.
+    pub(crate) fn queues(&self) -> bool {
+        #[cfg(any(test, feature = "free-dispatch"))]
+        if self.free {
+            return false;
+        }
+        self.cores.is_some()
+    }
+
+    fn bit(core: u32) -> Result<u64, Fault> {
+        1u64.checked_shl(core)
+            .ok_or(Fault::BadAddress(u64::from(core)))
+    }
+
+    fn runs_somewhere(&self, thread: (u64, u64)) -> Result<bool, Fault> {
+        for core in self.telling() {
+            let block = self.block(core)?;
+            if self.run_of(block)?.is_some_and(|r| r.thread == thread) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The first thread of a core's queue, or the last.
+    fn ready_end(&self, block: Phys, core: u32, last: bool) -> Result<Option<Header>, Fault> {
+        let n = if last { cb::READY_TAIL } else { cb::READY_HEAD };
+        let raw = self.block_word(block, n)?;
+        if raw == 0 {
+            return Ok(None);
+        }
+        let t = Header::from_link(&self.mem, self.keys, raw)?;
+        // Both ends say so: the thread names this core's queue.
+        if t.ready_on(&self.mem)? != Some(core) {
+            return Err(Fault::Corrupt(block));
+        }
+        Ok(Some(t))
+    }
+
+    /// The thread that runs next on a core, if any is ready.
+    ///
+    /// # Errors
+    /// A fault if there is no such core or a link does not verify.
+    pub fn ready_head(&self, core: u32) -> Result<Option<Header>, Fault> {
+        let block = self.block(core)?;
+        self.ready_end(block, core, false)
+    }
+
+    /// The thread behind this one in the queue it is in.
+    ///
+    /// # Errors
+    /// A fault if a link does not verify.
+    pub fn ready_after(&self, thread: Header) -> Result<Option<Header>, Fault> {
+        let Some(core) = thread.ready_on(&self.mem)? else {
+            return Ok(None);
+        };
+        let next = thread.queued_beside(&self.mem, self.keys, true)?;
+        if let Some(n) = next {
+            if n.ready_on(&self.mem)? != Some(core) {
+                return Err(Fault::Corrupt(thread.at()));
+            }
+        }
+        Ok(next)
+    }
+
+    /// Whether a core has set its idle word.
+    ///
+    /// # Errors
+    /// A fault if there is no such core.
+    pub fn is_idle(&self, core: u32) -> Result<bool, Fault> {
+        let block = self.block(core)?;
+        Ok(self.block_word(block, cb::IDLE)? != 0)
+    }
+
+    fn ready_append(&mut self, core: u32, t: Header) -> Result<(), Fault> {
+        let block = self.block(core)?;
+        let raw = t.at().raw();
+        match self.ready_end(block, core, true)? {
+            None => self.set_block_word(block, cb::READY_HEAD, raw)?,
+            Some(last) => {
+                last.set_queued_beside(&mut self.mem, true, Some(t))?;
+                t.set_queued_beside(&mut self.mem, false, Some(last))?;
+            }
+        }
+        self.set_block_word(block, cb::READY_TAIL, raw)?;
+        t.set_ready_on(&mut self.mem, Some(core))?;
+        self.gained |= Self::bit(core)?;
+        Ok(())
+    }
+
+    fn ready_remove(&mut self, core: u32, t: Header) -> Result<(), Fault> {
+        let block = self.block(core)?;
+        let before = t.queued_beside(&self.mem, self.keys, false)?;
+        let after = t.queued_beside(&self.mem, self.keys, true)?;
+        match before {
+            Some(b) => b.set_queued_beside(&mut self.mem, true, after)?,
+            None => {
+                self.set_block_word(block, cb::READY_HEAD, after.map_or(0, |a| a.at().raw()))?
+            }
+        }
+        match after {
+            Some(a) => a.set_queued_beside(&mut self.mem, false, before)?,
+            None => {
+                self.set_block_word(block, cb::READY_TAIL, before.map_or(0, |b| b.at().raw()))?;
+            }
+        }
+        t.set_queued_beside(&mut self.mem, false, None)?;
+        t.set_queued_beside(&mut self.mem, true, None)?;
+        t.set_ready_on(&mut self.mem, None)
+    }
+
+    /// The thread is going: it is in no queue from here on, whatever
+    /// its words still say.
+    pub(crate) fn unready(&mut self, t: Header) -> Result<(), Fault> {
+        if !self.queues() || t.kind(&self.mem)? != ObjectType::Thread {
+            return Ok(());
+        }
+        match t.ready_on(&self.mem)? {
+            Some(core) => self.ready_remove(core, t),
+            None => Ok(()),
+        }
+    }
+
+    /// Something the thread's readiness is read from has changed, or
+    /// a core began or stopped running it: it joins the tail of its
+    /// core's queue if it can run and no core runs it, leaves the
+    /// queue it is in if it cannot or its core is another now, and
+    /// stays where it is otherwise.
+    pub(crate) fn requeue(&mut self, t: Header) -> Result<(), Fault> {
+        if !self.queues() || t.kind(&self.mem)? != ObjectType::Thread {
+            return Ok(());
+        }
+        let now = t.ready_on(&self.mem)?;
+        let mut want = None;
+        if self.can_run(t)? && !self.runs_somewhere(self.stamped(t)?)? {
+            if let Some(s) = t.sched(&self.mem, self.keys)? {
+                want = Some(s.sched_core(&self.mem)?);
+            }
+        }
+        if now == want {
+            return Ok(());
+        }
+        if let Some(core) = now {
+            self.ready_remove(core, t)?;
+        }
+        if let Some(core) = want {
+            self.ready_append(core, t)?;
+        }
+        Ok(())
+    }
+
+    /// A core stopped running the thread it ran.
+    pub(crate) fn left_core(&mut self, thread: (u64, u64)) -> Result<(), Fault> {
+        match self.thread_named(thread.0, thread.1)? {
+            Some(t) => self.requeue(t),
+            None => Ok(()),
+        }
+    }
+
+    /// The registers of a thread have left `core`. If the thread is
+    /// in another core's queue, that core could not run it until now
+    /// and is to look again (review finding C-S1-2).
+    pub(crate) fn registers_left(&mut self, core: u32, owner: (u64, u64)) -> Result<(), Fault> {
+        if !self.queues() {
+            return Ok(());
+        }
+        let Some(t) = self.thread_named(owner.0, owner.1)? else {
+            return Ok(());
+        };
+        if let Some(home) = t.ready_on(&self.mem)? {
+            if home != core {
+                self.gained |= Self::bit(home)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `SchedControl.Configure` with the core the time is on: as
+    /// [`Kernel::configure_sched`], and the SchedContext's core is
+    /// `core` from now on, whether time is put in or taken out. A
+    /// thread bound to it that is in a queue moves to the new core's
+    /// in the same step.
+    ///
+    /// # Errors
+    /// As [`Kernel::configure_sched`]; `BadArgument` if there is no
+    /// such core.
+    pub fn configure_sched_on(
+        &mut self,
+        control: SlotName,
+        sched: SlotName,
+        time: bool,
+        core: u32,
+    ) -> Result<(), Stop> {
+        self.written(control, ObjectType::SchedControl)?;
+        let s = self.written(sched, ObjectType::SchedContext)?.object;
+        if self.cores.is_none_or(|c| core >= u32::from(c.cores)) {
+            return Err(Error::BadArgument.into());
+        }
+        s.set_sched_core(&mut self.mem, core)?;
+        self.configure_sched(control, sched, time)
+    }
+
+    /// A core that runs nothing looks at its queue. The thread at the
+    /// head runs. One with nowhere to run (no address space, or one
+    /// with no top table) is stopped as `Suspend` stops one, and the
+    /// next is looked at, [`MOST_STOOD_DOWN`] at most: then the core
+    /// stays as it is and looks again. With nothing to run, or with
+    /// the head's registers still on another core, the core lets go
+    /// of the registers it has and sets its idle word.
+    fn take<H: Hardware>(&mut self, core: u32, hw: &mut H) -> Result<(), Fault> {
+        let block = self.block(core)?;
+        let mut stood_down = 0u8;
+        while let Some(t) = self.ready_end(block, core, false)? {
+            if stood_down >= MOST_STOOD_DOWN {
+                return Ok(());
+            }
+            let space = self.thread_space(t)?;
+            let root = match space {
+                Some(space) => space.top(&self.mem, self.keys)?,
+                None => None,
+            };
+            let (Some(space), Some(root)) = (space, root) else {
+                self.give_up(t)?;
+                t.set_started(&mut self.mem, false)?;
+                self.requeue(t)?;
+                stood_down = stood_down.saturating_add(1);
+                continue;
+            };
+            let me = self.stamped(t)?;
+            let mut elsewhere = false;
+            for other in self.telling() {
+                if other != core && self.registers_of(self.block(other)?)? == Some(me) {
+                    elsewhere = true;
+                }
+            }
+            // That core tells this one when it has saved them.
+            if elsewhere {
+                break;
+            }
+            let run = Run {
+                thread: me,
+                space: self.stamped(space)?,
+                root: self.stamped(root)?,
+            };
+            self.set_run(block, Some(run))?;
+            self.requeue(t)?;
+            match self.registers_of(block)? {
+                Some(before) if before != me => {
+                    hw.unload_registers(&self.mem, core, self.thread_named(before.0, before.1)?);
+                    hw.load_registers(&self.mem, core, t);
+                    self.set_registers(block, Some(me))?;
+                    self.registers_left(core, before)?;
+                }
+                Some(_) => {}
+                None => {
+                    hw.load_registers(&self.mem, core, t);
+                    self.set_registers(block, Some(me))?;
+                }
+            }
+            hw.load_root(&self.mem, core, Some(root));
+            return Ok(());
+        }
+        // An idle core holds no thread's registers.
+        if let Some(owner) = self.registers_of(block)? {
+            self.set_registers(block, None)?;
+            hw.unload_registers(&self.mem, core, self.thread_named(owner.0, owner.1)?);
+            self.registers_left(core, owner)?;
+        }
+        self.set_block_word(block, cb::IDLE, 1)
+    }
+
+    /// The end of everything a core does under the lock: if it has
+    /// come to run nothing, waits for no record and has not set its
+    /// idle word, it looks at its queue; and every core that has set
+    /// its idle word and has something new to look at is told.
+    pub(crate) fn settle<H: Hardware>(
+        &mut self,
+        actor: Option<u32>,
+        hw: &mut H,
+    ) -> Result<(), Fault> {
+        if !self.queues() {
+            return Ok(());
+        }
+        if let Some(core) = actor {
+            let block = self.block(core)?;
+            if self.block_word(block, cb::IDLE)? == 0
+                && self.run_of(block)?.is_none()
+                && !self.has_record(block)?
+            {
+                self.take(core, hw)?;
+            }
+            // How the last wait of the thread the core runs ended
+            // goes to its registers, which are this core's, and is
+            // kept no longer: of a thread just taken from the queue,
+            // and of one whose call did not have to wait.
+            if let Some(r) = self.run_of(block)? {
+                if let Some(t) = self.thread_named(r.thread.0, r.thread.1)? {
+                    if let Some(answer) = t.answer(&self.mem)? {
+                        t.set_answer(&mut self.mem, None)?;
+                        hw.deliver(&self.mem, core, t, answer);
+                    }
+                }
+            }
+        }
+        let gained = self.gained;
+        self.gained = 0;
+        let mut wake = 0u64;
+        for core in self.telling() {
+            let bit = Self::bit(core)?;
+            if gained & bit != 0 && self.block_word(self.block(core)?, cb::IDLE)? != 0 {
+                wake |= bit;
+            }
+        }
+        if wake != 0 {
+            hw.wake(wake);
+        }
+        Ok(())
+    }
+
+    /// The last step of everything a core does in the kernel, for a
+    /// caller of [`Kernel::run_unsettled`] or
+    /// [`Kernel::retire_unsettled`]: if the core has come to run
+    /// nothing, waits for no record and has not set its idle word, it
+    /// looks at its queue of ready threads; and every core that has
+    /// set its idle word and has something new to look at is told.
+    ///
+    /// # Errors
+    /// A fault if there is no such core or a link does not verify.
+    pub fn settle_core<H: Hardware>(&mut self, core: u32, hw: &mut H) -> Result<(), Fault> {
+        let block = self.block(core)?;
+        self.started(block)?;
+        self.settle(Some(core), hw)
+    }
+
+    /// A core that runs nothing and has not set its idle word looks
+    /// at its queue again: what it does after a look that stopped as
+    /// many threads as one look may. Returns `false`, with nothing
+    /// changed, for a core that runs a thread, waits or is idle.
+    ///
+    /// # Errors
+    /// A fault if there is no such core or a link does not verify.
+    pub fn look_again<H: Hardware>(&mut self, core: u32, hw: &mut H) -> Result<bool, Fault> {
+        let block = self.block(core)?;
+        self.started(block)?;
+        if !self.queues()
+            || self.block_word(block, cb::IDLE)? != 0
+            || self.run_of(block)?.is_some()
+            || self.has_record(block)?
+        {
+            return Ok(false);
+        }
+        self.settle(Some(core), hw)?;
+        Ok(true)
+    }
+}
