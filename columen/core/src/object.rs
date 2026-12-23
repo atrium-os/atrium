@@ -5,7 +5,9 @@
 
 use crate::check::Keys;
 use crate::handle::{Header, SlotAt};
-use crate::layout::{endpoint, header, reply, slot, space, thread, Field, ADDRESS, SLOT_BITS};
+use crate::layout::{
+    endpoint, header, notification, reply, slot, space, thread, Field, ADDRESS, SLOT_BITS,
+};
 use crate::mem::{Fault, Mem, Phys};
 use crate::pte::{KERNEL_HALF, KERNEL_HALF_MARK, TABLE_ENTRIES};
 use columen_abi::{Error, ObjectType, OBJECT_HEADER_BITS};
@@ -888,6 +890,8 @@ pub enum Waiting {
     /// In a call that was delivered: held by the receiver's Reply
     /// object until the answer.
     Answering(Header),
+    /// At a notification with no bits, which names the thread back.
+    Notified(Header),
 }
 
 impl Header {
@@ -931,8 +935,17 @@ impl Header {
             }
             Ok::<Header, Fault>(r)
         };
+        let notified = |raw: u64| {
+            let n = Header::from_link(m, keys, raw)?;
+            n.expect(m, ObjectType::Notification)?;
+            if m.load(n.body(m)?.word(notification::HOLDS).ok_or(corrupt)?)? != self.at().raw() {
+                return Err(corrupt);
+            }
+            Ok::<Header, Fault>(n)
+        };
         match (state, at, held) {
             (0, 0, 0) => Ok(None),
+            (thread::NOTIFIED, n, 0) if n != 0 => Ok(Some(Waiting::Notified(notified(n)?))),
             (thread::CALLING, e, 0) if e != 0 => Ok(Some(Waiting::Calling(ep(e)?))),
             (thread::RECEIVING, e, r) if e != 0 && r != 0 => {
                 Ok(Some(Waiting::Receiving(ep(e)?, holder(r)?)))
@@ -949,6 +962,7 @@ impl Header {
             Some(Waiting::Calling(e)) => (thread::CALLING, Some(e), None),
             Some(Waiting::Receiving(e, r)) => (thread::RECEIVING, Some(e), Some(r)),
             Some(Waiting::Answering(r)) => (thread::ANSWERING, None, Some(r)),
+            Some(Waiting::Notified(n)) => (thread::NOTIFIED, Some(n), None),
         };
         let w = ADDRESS
             .set(0, ep.map_or(0, |e| e.at().raw()))
@@ -988,6 +1002,49 @@ impl Header {
             .body(m)?
             .word(reply::HOLDS)
             .ok_or(Fault::Corrupt(self.at()))?;
+        m.store(at, thread.map_or(0, |t| t.at().raw()))
+    }
+
+    fn notification_word<M: Mem>(self, m: &M, n: u64) -> Result<Phys, Fault> {
+        self.expect(m, ObjectType::Notification)?;
+        self.body(m)?.word(n).ok_or(Fault::Corrupt(self.at()))
+    }
+
+    /// Notification: the bits signalled and not yet taken.
+    ///
+    /// # Errors
+    /// `Corrupt` if the object is not a notification; `NotAnObject`,
+    /// `NoMemory`.
+    pub fn signalled<M: Mem>(self, m: &M) -> Result<u64, Fault> {
+        m.load(self.notification_word(m, notification::SIGNALLED)?)
+    }
+
+    pub(crate) fn set_signalled<M: Mem>(self, m: &mut M, bits: u64) -> Result<(), Fault> {
+        let at = self.notification_word(m, notification::SIGNALLED)?;
+        m.store(at, bits)
+    }
+
+    /// Notification: the one thread waiting there. Both ends are read:
+    /// the thread names this object back.
+    ///
+    /// # Errors
+    /// `Corrupt` if the object is not a notification or the thread
+    /// does not name it; `NotAnObject`, `NoMemory`.
+    pub fn waiter<M: Mem>(self, m: &M, keys: Keys) -> Result<Option<Header>, Fault> {
+        let raw = m.load(self.notification_word(m, notification::HOLDS)?)?;
+        if raw == 0 {
+            return Ok(None);
+        }
+        let t = Header::from_link(m, keys, raw)?;
+        match t.wait(m, keys)? {
+            Some(Waiting::Notified(n)) if n == self => Ok(Some(t)),
+            _ => Err(Fault::Corrupt(self.at())),
+        }
+    }
+
+    /// Write the notification's end.
+    pub(crate) fn set_waiter<M: Mem>(self, m: &mut M, thread: Option<Header>) -> Result<(), Fault> {
+        let at = self.notification_word(m, notification::HOLDS)?;
         m.store(at, thread.map_or(0, |t| t.at().raw()))
     }
 

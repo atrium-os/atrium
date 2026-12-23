@@ -297,6 +297,9 @@ impl<M: Mem> Kernel<M> {
         if kind == ObjectType::Reply {
             return self.detach_reply(h);
         }
+        if kind == ObjectType::Notification {
+            return self.detach_notification(h);
+        }
         if kind == ObjectType::Device {
             return self.detach_device(h, true);
         }

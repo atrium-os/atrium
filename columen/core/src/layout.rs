@@ -304,10 +304,12 @@ pub(crate) mod thread {
     /// What it waits in (0 for nothing), and the header of the
     /// endpoint in whose queue it is.
     pub(crate) const WAIT: u64 = 51;
-    pub(crate) const WAIT_STATE: Field = Field::new(52, 2);
+    pub(crate) const WAIT_STATE: Field = Field::new(52, 3);
     pub(crate) const CALLING: u64 = 1;
     pub(crate) const RECEIVING: u64 = 2;
     pub(crate) const ANSWERING: u64 = 3;
+    /// At a notification: the word's address is the notification's.
+    pub(crate) const NOTIFIED: u64 = 4;
     /// The thread before it and the thread after it in that queue.
     pub(crate) const QUEUE_PREV: u64 = 52;
     pub(crate) const QUEUE_NEXT: u64 = 53;
@@ -463,6 +465,13 @@ pub(crate) mod space {
     pub(crate) const FRAME: u64 = 1;
     pub(crate) const FRAME_BORN: u64 = 2;
     const _: () = assert!(PAGE.end() == crate::pte::USER_BITS && OFFSET.end() <= 64);
+}
+
+pub(crate) mod notification {
+    /// The bits signalled and not yet taken.
+    pub(crate) const SIGNALLED: u64 = 0;
+    /// The one thread waiting there, by header.
+    pub(crate) const HOLDS: u64 = 1;
 }
 
 pub(crate) mod reply {
