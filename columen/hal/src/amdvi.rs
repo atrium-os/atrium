@@ -135,6 +135,64 @@ mod entry {
     pub const WRITE: u64 = 1 << 62;
     /// In the third word: the interrupt table is valid.
     pub const INTERRUPTS_VALID: u64 = 1 << 0;
+    /// In the third word: how many entries the interrupt table has,
+    /// as a power of two.
+    pub const INTERRUPT_LENGTH_SHIFT: u32 = 1;
+    /// In the third word: where the interrupt table is, a multiple
+    /// of 64.
+    pub const INTERRUPT_TABLE: u64 = 0x000f_ffff_ffff_ffc0;
+    /// In the third word: what becomes of an interrupt the device
+    /// sends. Nothing set is "refused"; this is "looked up in the
+    /// table"; the value between them, "passed on as sent", is
+    /// never written.
+    pub const INTERRUPTS_LOOKED_UP: u64 = 2 << 60;
+}
+
+/// An entry of an interrupt table as a unit reads it that was not
+/// told of the wide form: four bytes.
+pub const INTERRUPT_ENTRY_BYTES: u64 = 4;
+/// How many entries a group's interrupt table has, as a power of
+/// two: what a device's message may name is below this.
+pub const INTERRUPT_ENTRIES_BITS: u8 = 6;
+/// The bytes of one group's interrupt table.
+pub const INTERRUPT_TABLE_BYTES: u64 = INTERRUPT_ENTRY_BYTES << INTERRUPT_ENTRIES_BITS;
+/// An entry of an interrupt table that refuses what names it.
+pub const INTERRUPT_REFUSED: u32 = 0;
+
+mod interrupt {
+    /// The entry is looked at; without it the interrupt is refused.
+    pub const ON: u32 = 1 << 0;
+    pub const DESTINATION_SHIFT: u32 = 8;
+    pub const VECTOR_SHIFT: u32 = 16;
+}
+
+/// The third word of the entry of a device whose interrupts are
+/// looked up in the table at `table`, which has
+/// [`INTERRUPT_TABLE_BYTES`] bytes: an interrupt that names an entry
+/// beyond it, or one that refuses, is refused, and nothing of what a
+/// device can send besides (INIT, NMI, the pins' kinds) is passed
+/// on. `None` if `table` is no multiple of 64 or beyond what the
+/// word holds.
+#[must_use]
+pub fn looked_up(table: u64) -> Option<u64> {
+    if table & !entry::INTERRUPT_TABLE != 0 {
+        return None;
+    }
+    let length = u64::from(INTERRUPT_ENTRIES_BITS).checked_shl(entry::INTERRUPT_LENGTH_SHIFT)?;
+    Some(entry::INTERRUPTS_VALID | length | table | entry::INTERRUPTS_LOOKED_UP)
+}
+
+/// The entry of an interrupt table that sends what names it to the
+/// processor with this number at its interrupt controller, at this
+/// vector: one processor, by its number, as a plain interrupt.
+/// `None` for a number the narrow entry cannot hold, 255 and above
+/// (255 would be every processor).
+#[must_use]
+pub fn interrupt_entry(processor: u32, vector: u8) -> Option<u32> {
+    let processor = u8::try_from(processor).ok().filter(|p| *p != u8::MAX)?;
+    let to = u32::from(processor).checked_shl(interrupt::DESTINATION_SHIFT)?;
+    let vector = u32::from(vector).checked_shl(interrupt::VECTOR_SHIFT)?;
+    Some(interrupt::ON | to | vector)
 }
 
 /// The entry of a device that may do nothing: every read and write
@@ -401,7 +459,7 @@ mod tests {
             rest: [
                 e[0] & !(3 | 7 << 9 | 0x000f_ffff_ffff_f000 | 3 << 61),
                 e[1] & !0xffff,
-                e[2] & !1,
+                e[2] & !(1 | 0xf << 1 | 0x000f_ffff_ffff_ffc0 | 3 << 60),
                 e[3],
             ],
         }
@@ -420,11 +478,56 @@ mod tests {
             s.port_io == 0 && s.system_management == 0,
             "a message of the bus's own would be passed on"
         );
-        assert!(s.interrupts_valid && s.interrupt_control == 0 && s.passes == 0);
+        assert!(s.interrupts_valid && s.passes == 0);
+        // Refused, or looked up in a table of 64 entries at a
+        // multiple of 64; never passed on as sent.
+        let table = e[2] & 0x000f_ffff_ffff_ffc0;
+        let length = e[2] >> 1 & 0xf;
+        match s.interrupt_control {
+            0 => assert_eq!((table, length), (0, 0)),
+            2 => assert_eq!(length, 6),
+            other => panic!("interrupt control {other}"),
+        }
+        assert_eq!(e[2] >> 5 & 1, 0, "unmapped interrupts would be ignored");
         assert_ne!(s.levels, 7);
         assert_eq!(s.rest, [0; 4], "a bit nobody decided");
         // Without tables, no access.
         assert!(s.levels != 0 || (!s.read && !s.write && s.root == 0));
+    }
+
+    /// The third word of a device whose interrupts are looked up,
+    /// and an entry of the table, by the bit positions of the
+    /// specification's tables written out here a second time: valid
+    /// (bit 0), length as a power of two (1 to 4), the table (6 to
+    /// 51), the control (60 and 61); in an entry, on (0), the kind (2
+    /// to 4, zero is plain), the destination mode (6, zero is by
+    /// number), the destination (8 to 15), the vector (16 to 23).
+    #[test]
+    fn a_looked_up_interrupt_names_its_table_and_an_entry_one_processor() {
+        assert_eq!(looked_up(0x1234_5040), Some(0x2000_0000_1234_504d));
+        lawful([3, 0, looked_up(0x1234_5040).unwrap(), 0]);
+        for bad in [1, 0x20, 0x3f, 1 << 52, u64::MAX] {
+            assert_eq!(looked_up(0x1000 | bad), None, "{bad:#x}");
+        }
+        assert_eq!(INTERRUPT_TABLE_BYTES, 256);
+        assert_eq!(interrupt_entry(3, 0x41), Some(0x0041_0301));
+        assert_eq!(interrupt_entry(0, 0x30), Some(0x0030_0001));
+        assert_eq!(interrupt_entry(254, 0xaf), Some(0x00af_fe01));
+        for wide in [255, 256, u32::MAX] {
+            assert_eq!(interrupt_entry(wide, 0x41), None);
+        }
+        for processor in 0..255 {
+            for vector in [0x30, 0x7f, 0xaf, 0xff] {
+                let e = interrupt_entry(processor, vector).unwrap();
+                assert_eq!(e & 1, 1);
+                // Faults are logged; a plain interrupt; no answer is
+                // asked for; by number; not a guest's.
+                assert_eq!(e >> 1 & 0x7f, 0);
+                assert_eq!((e >> 8 & 0xff, e >> 16 & 0xff), (processor, vector.into()));
+                assert_eq!(e >> 24, 0);
+            }
+        }
+        assert_eq!(INTERRUPT_REFUSED & 1, 0);
     }
 
     #[test]

@@ -472,6 +472,63 @@ pub fn set_entry(
     command(io, unit, amdvi::invalidate_entry(id))
 }
 
+/// Where the interrupt table of a group is, among the tables at
+/// `base`: one after the other, by the group's number.
+#[must_use]
+pub fn interrupt_table(base: u64, group: u16) -> Option<u64> {
+    u64::from(group)
+        .checked_mul(amdvi::INTERRUPT_TABLE_BYTES)
+        .and_then(|offset| base.checked_add(offset))
+}
+
+/// Have the interrupts of the device a unit knows as `id` looked up
+/// in the table at `table`, which refuses every one of them when
+/// this is called: the third word of the device's entry is written,
+/// and the unit told to read the entry and the table again. The
+/// caller waits for the unit.
+///
+/// # Errors
+/// [`Refused::Memory`] for a table the word cannot name; else as
+/// [`command`].
+pub fn look_up_interrupts(
+    io: &mut impl Io,
+    unit: &Unit,
+    id: u16,
+    table: u64,
+) -> Result<(), Refused> {
+    let third = u64::from(id)
+        .checked_mul(amdvi::ENTRY_BYTES)
+        .and_then(|offset| unit.table.checked_add(offset))
+        .and_then(|at| at.checked_add(16))
+        .ok_or(Refused::Memory)?;
+    let word = amdvi::looked_up(table).ok_or(Refused::Memory)?;
+    io.store(third, word);
+    command(io, unit, amdvi::invalidate_entry(id))?;
+    command(io, unit, amdvi::invalidate_interrupts(id))
+}
+
+/// Write entry `index` of the interrupt table at `table`. Two
+/// entries share a word of memory; the other is written back as it
+/// was read, in the same store, and only one core writes a table at
+/// a time (the kernel's lock). `false`, and nothing written, for an
+/// index beyond the table.
+pub fn set_interrupt(io: &mut impl Io, table: u64, index: u8, entry: u32) -> bool {
+    if u64::from(index) >> amdvi::INTERRUPT_ENTRIES_BITS != 0 {
+        return false;
+    }
+    let Some(at) = table.checked_add(u64::from(index / 2).saturating_mul(8)) else {
+        return false;
+    };
+    let was = io.load(at);
+    let word = if index.is_multiple_of(2) {
+        was & !0xffff_ffff | u64::from(entry)
+    } else {
+        was & 0xffff_ffff | u64::from(entry) << 32
+    };
+    io.store(at, word);
+    true
+}
+
 /// Put one command at the tail of a unit's buffer and tell the unit.
 ///
 /// # Errors

@@ -20,7 +20,7 @@ use columen_core::{
     Fault, Hardware, Header, Kernel, Mem, Progress, Ran, Reach, SlotName, Stop, Trapped,
 };
 use columen_hal::registers::Registers;
-use columen_hal::x86_64::{Cpu, Machine, SERVE_VECTOR};
+use columen_hal::x86_64::{handler_vector, Cpu, Machine, SERVE_VECTOR};
 use columen_hal::{apic, legacy, syscall};
 
 /// Why a thread cannot go on as it is.
@@ -499,6 +499,28 @@ pub fn entered<M: Mem, C: Cpu>(
         // masked and can still say this much. They are not told:
         // nothing is in service there.
         Entry::Interrupt(vector) if legacy::spurious(vector) => return Ok(Went::Back),
+        // A device's interrupt, at a vector for handlers. The
+        // controller is told whatever the kernel made of it: one
+        // that is nobody's, or an unbound or switched-off handler's,
+        // is counted and gone on from, never a stop.
+        //
+        // On a machine where no device's interrupt is delivered the
+        // kernel has no such vectors, and one that arrives was asked
+        // for by nothing, as below.
+        Entry::Interrupt(vector)
+            if handler_vector(u64::from(vector)).is_some_and(|n| n < k.handler_vectors()) =>
+        {
+            let Some(n) = handler_vector(u64::from(vector)) else {
+                return Ok(Went::Back);
+            };
+            k.arrive(core, n, hw)?;
+            hw.handled();
+            return Ok(if k.running(core)?.thread.is_some() {
+                Went::Back
+            } else {
+                Went::Idle
+            });
+        }
         // Nothing else is asked of any device or timer yet. One that
         // arrives all the same is not passed over in silence: the
         // controller would hold back every later one.
