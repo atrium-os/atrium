@@ -3865,7 +3865,8 @@ Review of 2de36fe (no High). Asked for and built:
     should and the trace checks held; the four that differed were
     checks of what QEMU's translator does (a feature waived, memory
     type ranges cleared at a processor's start, a rate that has to
-    be measured), now told apart by machine.
+    be measured), now told apart by machine: 138 of 138 twice at
+    dafc14d (logs `~/atrium-vm/columen-h4/committed-dafc14d/`).
     Owed from Vaahana's own runs: the DMA test's step 37 must
     accept any function number of the group (an alias), and
     (Low) the kernel maps 512 KiB for each unit, which stops the
