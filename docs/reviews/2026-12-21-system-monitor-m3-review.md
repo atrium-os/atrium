@@ -55,3 +55,43 @@ Mail (Work)? Unsaved changes are lost.", using the registry persona.
 When two rows share a name, add the app id in the inspector or tooltip,
 which is in the registry, not the manifest, and can't be spoofed. That
 way a lookalike can't be confused with the real app.
+
+## VM-run fixes: app-usage capability (7d546d77f), Album exec name (acb70d6fe), picker stand-in (d32d327c6) — 2026-12-23
+
+`app-usage` itself is sound. It follows the same pattern as `backups`: it is in
+`system_only_table`, so `restricted()` and `part_of_system()` hold it, there is no
+console, Opifex installs it only under a system grant, and its one effect is the
+portcullisd socket mount. `usage::viewer` still decides on its own
+(`installed_by_system(MONITOR)` plus the registry's app id), so the cap adds no
+authority to Usage or QuitApp. acb70d6fe and d32d327c6 are check or packaging
+changes and raise nothing.
+
+The attack point "does one more socket holder widen any other verb" does find
+something. It predates this change, but every holder can reach it:
+
+**LB-H1 (High): any holder of portcullisd's socket can Launch any installed app
+with `bypass_policy = true`, which skips the person's grant.** In `serve()`
+(`portcullisd/src/main.rs` ~1257), `Request::Launch` goes straight to
+`handle_launch` with the caller's `bypass_policy`. `handle_launch` is not given
+the caller's uid or app at all. `bypass_policy` skips the whole step 1:
+`decide()` and the `LaunchNeedsApproval` delta. `launch_inner` checks the
+signature again (`verify_publisher`) but never the grant. So an app that holds
+the socket for some narrow reason can start any signed installed app, for the
+person it runs for, with every capability that app's manifest declares, and the
+person never approves it. The narrow reasons are `net-fetch`, `protected-media`,
+`removable-files`, `consoles`, `app-grants`, `workspaces`, `workspace-exec`,
+`network-wifi` and now `app-usage`. `--no-prompt` is meant for a developer at
+their own shell, but the daemon serves it to every peer. Even without the bypass,
+Launch is not gated on `app-launch` (only Catalog checks `app_may_launch_apps`),
+so every holder is in effect a launcher.
+
+Fix:
+- In `serve()`, refuse `bypass_policy` when `caller_app.is_some()`, so only a
+  person's own unjailed CLI can use it.
+- Refuse `Launch` from an app unless `app_may_launch_apps(app)`, or another cap
+  that names launching.
+- As defence in depth, have `launch_inner` run `decide()` again and refuse a
+  non-empty delta unless the caller is the person.
+
+Add a host test that sends Launch{bypass_policy:true} from a registered app uid
+and expects a refusal. It must fail on the current code.
