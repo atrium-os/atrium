@@ -56,6 +56,30 @@ impl Kernel {
         status
     }
 
+    /// Have a test image's kernel look at the IOMMUs' logs
+    /// (`columen_abi::test_image::EVENTS`): how many events it read,
+    /// and the last one's code, device and address.
+    #[cfg(feature = "test")]
+    fn events(self) -> (u64, [u64; 3]) {
+        let (count, code, device, address): (u64, u64, u64, u64);
+        // SAFETY: as in `trap_with`; the kernel of a test image
+        // answers in the four registers named as written.
+        unsafe {
+            asm!(
+                "call {page}",
+                page = in(reg) self.page,
+                inout("rax") columen_abi::test_image::EVENTS => count,
+                inout("rdi") 0u64 => _,
+                inout("rsi") 0u64 => _,
+                inout("r8") 0u64 => code, inout("r9") 0u64 => device,
+                inout("r12") 0u64 => address,
+                inout("r13") 0u64 => _, inout("r14") 0u64 => _, inout("r15") 0u64 => _,
+                out("rcx") _, out("r11") _, out("rdx") _, out("r10") _,
+            );
+        }
+        (count, [code, device, address])
+    }
+
     /// Call a method with its message words, which are at most the
     /// six that registers carry (`columen_abi::arguments`).
     #[cfg_attr(not(feature = "test"), allow(dead_code))]
@@ -775,12 +799,40 @@ mod test {
             if arrived != SENT {
                 return Err((22, arrived));
             }
+            // Nothing was refused so far, so the unit's log has
+            // nothing; whatever it has is read away here.
+            let mut before = 0u64;
+            for _ in 0..16 {
+                match self.kernel.events() {
+                    (0, _) => break,
+                    (logged, _) => before = before.wrapping_add(logged),
+                }
+            }
+            if before != 0 {
+                return Err((35, before));
+            }
             // Out of the domain: when the call is back, nothing the
             // device sends arrives.
             self.did(23, theirs, Method::FrameUnmap, &[])?;
             let kept = back(self, 24, 0x1111)?;
             if kept != 0x1111 {
                 return Err((25, kept));
+            }
+            // And the unit said so in its log (H5-10): an access
+            // refused (code 2), of this device, at that address. An
+            // emulated unit may say one transfer more than once.
+            let (logged, [code, by, at_address]) = self.kernel.events();
+            if logged == 0 || logged > 4 || code != 2 {
+                return Err((36, logged << 8 | code));
+            }
+            if by != u64::from(function.number) {
+                return Err((37, by));
+            }
+            // QEMU's unit writes no address at all (hardware layer
+            // design, quirk Q-40): nought is taken too, and nothing
+            // else that is not the page.
+            if at_address != 0 && at_address & !0xfff != REACHED_AT {
+                return Err((38, at_address));
             }
             // In again: it arrives, so the device still sends.
             self.did(26, theirs, Method::FrameMap, &reach)?;

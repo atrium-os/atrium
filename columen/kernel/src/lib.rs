@@ -1084,6 +1084,12 @@ pub fn boot<P: Platform>(
                             "columen: the firmware left events unread in the iommu at {unit:#x}: head {head:#x}, tail {tail:#x}"
                         );
                     }
+                    if started.events != 0 {
+                        say!(
+                            "columen: the iommus logged {} events while they were started, none a fault of their own",
+                            started.events
+                        );
+                    }
                     for unit in started.units() {
                         say!(
                             "columen: an iommu's registers are at {:#x}, its table at {:#x}",

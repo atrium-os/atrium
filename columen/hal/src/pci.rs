@@ -992,7 +992,10 @@ pub fn watches<C: Config>(
             });
         };
     each(config, spaces, |c, f| {
-        if unit(f.segment, f.number) || groups.of(f.segment, f.number).is_none() {
+        // Only a unit's own function is passed over. A bridge is
+        // watched for the groups behind it whether or not its own
+        // group is given out (review finding C-H5-29).
+        if unit(f.segment, f.number) {
             return;
         }
         let (stands, _) = stands(c, &f, false);
@@ -2164,6 +2167,41 @@ mod tests {
             change(&mut changed);
             assert!(!stands_now(&changed, &kept, end), "{what}");
         }
+    }
+
+    /// A bridge whose own group is kept back is still watched for
+    /// the groups behind it that are given out (review finding
+    /// C-H5-29): here a root port the firmware wants memory mapped
+    /// for, with an endpoint below.
+    #[test]
+    fn a_bridge_that_is_kept_back_is_still_watched_for_what_is_behind_it() {
+        let (root, end) = (number(0, 5, 0), number(4, 0, 0));
+        let mut space = Space::default();
+        space
+            .cards
+            .insert(root, Card::bridge(4, 4).express(4).control(ALL, ALL));
+        space.cards.insert(end, Card::new(0, 0).express(0));
+        let asked = iommus_with_asked(0, NOWHERE, &[(0x21, root, 0)]);
+        let spaces = one_space(BASE, 0, 15);
+        let g = groups(&mut space, &spaces, &asked);
+        let given = |n: u16| g.members().iter().find(|m| m.number == n).unwrap().given;
+        assert_eq!((given(root), given(end)), (None, Some(0)));
+        let group = g.of(0, end).unwrap();
+        let at = spaces.ranges()[0].function(0, 5, 0).unwrap();
+        let mut above = Vec::new();
+        watches(&mut space, &spaces, &asked, &g, |w| {
+            if w.group == group && (at..at + 4096).contains(&w.at) {
+                above.push(w);
+            }
+        });
+        let words: Vec<u64> = above.iter().map(|w| w.at).collect();
+        assert_eq!(
+            words,
+            [at, at + 0x0c, at + 0x18, at + 0x104, at + 0x40 + 0x28]
+        );
+        // And a change of the port is a change of the endpoint's path.
+        space.cards.get_mut(&root).unwrap().bytes[0x106] = 0;
+        assert!(above.iter().any(|w| !w.holds(space.read32(w.at).unwrap())));
     }
 
     /// A group whose path cannot be looked at again in the reads

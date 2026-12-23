@@ -114,6 +114,9 @@ struct Model {
     winds: u32,
     /// How many of them are left.
     winding: u32,
+    /// Events a unit writes to its log as soon as the log is
+    /// switched on.
+    logs: Vec<[u64; 2]>,
 }
 
 /// An I/O interrupt controller: the word that is chosen, its words,
@@ -287,7 +290,22 @@ impl columen_hal::devices::Raw for Wires {
         {
             m.winding = m.winds;
         }
+        if at - unit == UNIT_STATUS {
+            // Written as one to clear.
+            let now = *m.registers.get(&at).unwrap_or(&0);
+            m.registers.insert(at, now & !value);
+            return;
+        }
         m.registers.insert(at, value);
+        if at - unit == UNIT_CONTROL && value & 4 != 0 && !m.logs.is_empty() {
+            let log = m.registers[&(unit + 0x10)] & 0xf_ffff_ffff_f000;
+            let mut tail = 0;
+            for event in core::mem::take(&mut m.logs) {
+                self.memory.put_words(log + tail, &event);
+                tail += 16;
+            }
+            m.registers.insert(unit + 0x2018, tail);
+        }
         let on = m.registers.get(&(unit + UNIT_CONTROL)).unwrap_or(&0) & 0x1001 == 0x1001;
         if at - unit != UNIT_TAIL || !on {
             return;
@@ -5681,6 +5699,9 @@ fn the_iommu_is_on_with_every_device_blocked_before_anything_is_handed_out() {
         )),
         "{log}"
     );
+    assert_eq!(unit.events, unit.commands + 0x2000);
+    assert_eq!(unit.seen & !0xfff, unit.answer);
+    assert!(unit.events + 0x1000 <= unit.table + columen_kernel::iommu::UNIT_MEMORY);
     // What the unit reads is out of the kernel proper's reach: a
     // fault there cannot write an entry that lets a device through.
     for at in [
@@ -5689,6 +5710,11 @@ fn the_iommu_is_on_with_every_device_blocked_before_anything_is_handed_out() {
         unit.commands,
         unit.commands + 0xff8,
         unit.answer,
+        // What the unit writes, and what is counted of it.
+        unit.events,
+        unit.events + 0xff8,
+        unit.seen,
+        unit.seen + 24,
     ] {
         let at = columen_core::Phys::new(at).unwrap();
         assert!(columen_core::Mem::load(b.kernel.mem(), at).is_err());
@@ -5731,13 +5757,18 @@ fn the_iommu_is_on_with_every_device_blocked_before_anything_is_handed_out() {
         offsets,
         [
             (0x18, 0),
+            // Its log, empty and with no mark of the firmware's.
+            (0x10, unit.events | 8 << 56),
+            (0x2010, 0),
+            (0x2018, 0),
+            (0x2020, 3),
             (0x00, unit.table | 0x1ff),
             (0x08, unit.commands | 8 << 56),
             (0x2000, 0),
             (0x2008, 0),
             (0x20, 0),
             (0x28, 0),
-            (0x18, 0x1001),
+            (0x18, 0x1005),
             (0x2008, 16),
             (0x2008, 32),
         ]
@@ -6387,7 +6418,7 @@ fn every_unit_is_off_before_any_is_given_its_table() {
         .collect();
     assert_eq!(writes[0], (IOMMU_UNIT + 0x18, 0));
     assert_eq!(writes[1], (second + 0x18, 0));
-    assert_eq!(writes[2].0, IOMMU_UNIT);
+    assert_eq!(writes[2].0, IOMMU_UNIT + 0x10);
     let units: Vec<_> = b.facts.started.unwrap().units().collect();
     assert_eq!(units.len(), 2);
     assert_eq!(units[1].registers, second);
@@ -6476,10 +6507,35 @@ fn an_iommu_that_cannot_be_relied_on_stops_the_boot() {
     m.wires.model.borrow_mut().mute = true;
     assert_eq!(stopped(&mut m), Why::Unit(IOMMU_UNIT, Refused::NoAnswer));
 
+    // A unit whose log says, once it is on, that it could not take
+    // a command: a fault of its own (H5-10).
+    let mut m = one_iommu();
+    m.wires.model.borrow_mut().logs = vec![[2 << 60 | 0xa0, 0x5000], [5 << 60, 0x7000_0010]];
+    assert_eq!(
+        stopped(&mut m),
+        Why::Unit(IOMMU_UNIT, Refused::Fault(5, 0x7000_0010))
+    );
+    // What devices did is counted and said, and stops nothing: also
+    // more than one look reads.
+    let mut m = one_iommu();
+    m.wires.model.borrow_mut().logs = (0..40).map(|n| [2 << 60 | n, n << 12]).collect();
+    let (r, log) = run(&mut m);
+    assert!(r.is_ok(), "{log}");
+    assert!(
+        log.contains("columen: the iommus logged 40 events while they were started, none a fault"),
+        "{log}"
+    );
+    let unit = r.unwrap().facts.started.unwrap().units().next().unwrap();
+    assert_eq!(m.memory.load(unit.seen), 40);
+    assert_eq!(
+        m.wires.model.borrow().registers[&(IOMMU_UNIT + 0x2010)],
+        40 * 16
+    );
+
     // A function no unit stands before; by then the unit is on.
     let mut m = machine_with_iommus(&[ivhd(IOMMU_UNIT, 2, (0, 0x0f))]);
     assert_eq!(stopped(&mut m), Why::Coverage(Table::Uncovered(0, 0x10)));
-    assert!(unit_writes(&m).contains(&(0x18, 0x1001)));
+    assert!(unit_writes(&m).contains(&(0x18, 0x1005)));
 
     // A unit the firmware's table left out.
     let mut m = one_iommu();

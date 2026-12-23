@@ -225,6 +225,11 @@ struct Local {
     /// the call being made: done when the call is.
     #[cfg(feature = "test")]
     asked: Option<test::Asked>,
+    /// Whether the test image's program asked, by the call being
+    /// made, for the IOMMUs' logs to be looked at: done when the
+    /// call is.
+    #[cfg(feature = "test")]
+    looks: bool,
     /// The line the test image's program said by the call being
     /// made: written when the lock is given back, so that no core
     /// waits for the serial line.
@@ -726,6 +731,8 @@ extern "sysv64" fn arrived(handed: u64) -> ! {
                     #[cfg(feature = "test")]
                     asked: None,
                     #[cfg(feature = "test")]
+                    looks: false,
+                    #[cfg(feature = "test")]
                     said: None,
                 },
             )
@@ -1146,6 +1153,8 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
                 #[cfg(feature = "test")]
                 asked: None,
                 #[cfg(feature = "test")]
+                looks: false,
+                #[cfg(feature = "test")]
                 said: None,
             },
         )
@@ -1400,13 +1409,14 @@ fn user(
     #[cfg(feature = "test")]
     let went = {
         let (expected, asked, said) = (&mut local.expected, &mut local.asked, &mut local.said);
+        let looks = &mut local.looks;
         call::entered(
             &mut shared.booted.kernel,
             &mut local.hw,
             local.number,
             cores,
             entry,
-            |k, r| test::call(k, r, said, expected, asked, cell.code),
+            |k, r| test::call(k, r, said, expected, asked, looks, cell.code),
         )
     };
     #[cfg(not(feature = "test"))]
@@ -1505,6 +1515,19 @@ fn user(
         };
         *place = Some(note);
         columen_core::Hardware::interrupt(&mut local.hw, 1u64.checked_shl(asked.core).unwrap_or(0));
+    }
+    // The units' logs, looked at for the program that asked, with
+    // the answer in its registers.
+    #[cfg(feature = "test")]
+    if core::mem::take(&mut local.looks) {
+        let mut last = None;
+        let count = local.hw.events(|_, event| last = Some(event));
+        if local.hw.broken().is_some() {
+            return Err("an iommu's log says a fault of the iommu's own");
+        }
+        if let Some(r) = local.hw.registers_mut() {
+            test::looked(r, count, last);
+        }
     }
     // What the core runs now, which need not be what it ran when it
     // came: answering another core on the way may have stopped the
@@ -1760,7 +1783,7 @@ fn from_program(
 #[cfg(feature = "test")]
 mod test {
     use super::Hw;
-    use columen_abi::test_image::{EXPECT, NO_SUCH_TRAP, OUTSIDE, RUN_ON, SAY, SAY_BYTES};
+    use columen_abi::test_image::{EVENTS, EXPECT, NO_SUCH_TRAP, OUTSIDE, RUN_ON, SAY, SAY_BYTES};
     use columen_abi::x86_64::{Register, CAPABILITY, FAULT, SAY as SAID_IN, TRAP, WORDS};
     use columen_arch_x86_64::Io;
     use columen_core::{Kernel, Mem, SlotName};
@@ -1825,9 +1848,16 @@ mod test {
         said: &mut Option<Said>,
         expected: &mut Option<u64>,
         asked: &mut Option<Asked>,
+        looks: &mut bool,
         code: (u64, u64),
     ) -> bool {
         match register(r, TRAP) {
+            EVENTS => {
+                // Done when the call is, by the core that made it:
+                // the answer goes into the registers it leaves with.
+                *looks = true;
+                true
+            }
             SAY => {
                 // The program's bytes are a program's: as many as a
                 // line has at most, and nothing but plain text.
@@ -1886,6 +1916,26 @@ mod test {
                 true
             }
             _ => false,
+        }
+    }
+
+    /// What a look at the units' logs found, into the registers of
+    /// the program that asked (`columen_abi::test_image::EVENTS`).
+    pub fn looked(r: &mut Registers, count: u32, last: Option<columen_hal::amdvi::Event>) {
+        let (code, device, address) = last.map_or((0, 0, 0), |e| {
+            (u64::from(e.code), u64::from(e.device), e.address)
+        });
+        let [first, second, third, ..] = WORDS;
+        let answers = [
+            (TRAP, u64::from(count)),
+            (first, code),
+            (second, device),
+            (third, address),
+        ];
+        for (which, value) in answers {
+            if let Some(word) = r.general.get_mut(usize::from(which.raw())) {
+                *word = value;
+            }
         }
     }
 

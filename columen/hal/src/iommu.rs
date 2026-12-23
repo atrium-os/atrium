@@ -32,6 +32,11 @@ pub struct Unit {
     /// The word it writes a record's number to when it has done what
     /// was asked before.
     pub answer: u64,
+    /// Its event log: [`amdvi::EVENT_LOG_BYTES`] of the hardware
+    /// layer's own memory.
+    pub events: u64,
+    /// Four words where what its log said is counted ([`Seen`]).
+    pub seen: u64,
 }
 
 /// Why a unit cannot be used. Each stops the machine: with a unit
@@ -59,6 +64,9 @@ pub enum Refused {
     CommandsFull,
     /// It did not answer a wait in the time it has.
     NoAnswer,
+    /// Its log says a fault of its own: the code, and the address
+    /// the event names.
+    Fault(u8, u64),
 }
 
 /// How often the IOMMU's read pointer is looked at before a full
@@ -141,9 +149,10 @@ pub fn off(io: &mut impl Io, registers: u64) -> Result<bool, Refused> {
 /// [`Refused::Memory`] before anything is written to a register;
 /// [`Refused::Register`]; [`Refused::Exclusion`]; [`Refused::Control`].
 pub fn start(io: &mut impl Io, unit: &Unit) -> Result<(), Refused> {
-    let (Some(table), Some(commands)) = (
+    let (Some(table), Some(commands), Some(events)) = (
         amdvi::device_table(unit.table),
         amdvi::command_buffer(unit.commands),
+        amdvi::event_log(unit.events),
     ) else {
         return Err(Refused::Memory);
     };
@@ -156,7 +165,28 @@ pub fn start(io: &mut impl Io, unit: &Unit) -> Result<(), Refused> {
         }
     }
     io.store(unit.answer, 0);
+    // The log begins empty, with nothing counted, and the unit
+    // writes it from its beginning: where the firmware's reader and
+    // the unit's writer stood is not kept (review finding C-H5-7),
+    // nor a mark of an overflow that was the firmware's.
+    let mut word = unit.events;
+    for _ in 0..amdvi::EVENT_LOG_BYTES / 8 {
+        io.store(word, 0);
+        word = word.wrapping_add(8);
+    }
+    for n in 0..Seen::WORDS {
+        io.store(unit.seen.wrapping_add(n.wrapping_mul(8)), 0);
+    }
     let registers = unit.registers;
+    write(io, registers, amdvi::register::EVENT_LOG, events)?;
+    write(io, registers, amdvi::register::EVENT_HEAD, 0)?;
+    write(io, registers, amdvi::register::EVENT_TAIL, 0)?;
+    write(
+        io,
+        registers,
+        amdvi::register::STATUS,
+        amdvi::status::OVERFLOW | amdvi::status::EVENT_INTERRUPT,
+    )?;
     write(io, registers, amdvi::register::DEVICE_TABLE, table)?;
     write(io, registers, amdvi::register::COMMAND_BUFFER, commands)?;
     write(io, registers, amdvi::register::COMMAND_HEAD, 0)?;
@@ -210,6 +240,157 @@ pub fn forget_all(io: &mut impl Io, unit: &Unit) -> Result<(), Refused> {
         command(io, unit, amdvi::invalidate_domain(number))?;
     }
     Ok(())
+}
+
+/// What a unit's log has said since the unit was started, counted in
+/// the four words at [`Unit::seen`]. The counts stop at the most a
+/// word holds.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Seen {
+    /// Accesses of devices that were refused.
+    pub refused: u64,
+    /// Requests of devices that no device may make.
+    pub devices: u64,
+    /// Events of a code this code does not know.
+    pub unknown: u64,
+    /// How often the log was full and events were lost.
+    pub overflows: u64,
+}
+
+impl Seen {
+    /// How many words are kept.
+    pub const WORDS: u64 = 4;
+
+    /// The counts of a unit.
+    #[must_use]
+    pub fn of(io: &impl Io, unit: &Unit) -> Seen {
+        Seen::read(unit, |at| io.load(at))
+    }
+
+    /// The counts of a unit, by whatever loads a word of the
+    /// hardware layer's memory.
+    #[must_use]
+    pub fn read(unit: &Unit, load: impl Fn(u64) -> u64) -> Seen {
+        let word = |n: u64| load(unit.seen.wrapping_add(n.wrapping_mul(8)));
+        Seen {
+            refused: word(0),
+            devices: word(1),
+            unknown: word(2),
+            overflows: word(3),
+        }
+    }
+
+    fn keep(self, io: &mut impl Io, unit: &Unit) {
+        let words = [self.refused, self.devices, self.unknown, self.overflows];
+        for (n, word) in (0u64..).zip(words) {
+            io.store(unit.seen.wrapping_add(n.wrapping_mul(8)), word);
+        }
+    }
+}
+
+/// The most events one look at a unit's log reads: the others wait
+/// for the next look, and for a log that is full the unit says so
+/// and they are lost, which is counted. A device that is refused as
+/// fast as it can ask costs the kernel this much for each look and
+/// no more.
+pub const MOST_EVENTS: u32 = 32;
+
+/// Read what a unit has written to its log since the last look, at
+/// most [`MOST_EVENTS`] events, and hand each to `said` after it is
+/// counted. How many were read.
+///
+/// A log that was full is counted and started again once it has been
+/// read to its end: that is never an error, a device can cause it at
+/// will. An event of the unit's own ([`amdvi::Kind::Unit`]) is one:
+/// the first is returned, and the reader stays on it.
+///
+/// # Errors
+/// [`Refused::Fault`]; [`Refused::Register`]; [`Refused::StillRuns`]
+/// and [`Refused::Control`] for a log that does not start again.
+pub fn events(
+    io: &mut impl Io,
+    unit: &Unit,
+    mut said: impl FnMut(amdvi::Event),
+) -> Result<u32, Refused> {
+    let inside = amdvi::EVENT_LOG_BYTES.wrapping_sub(amdvi::EVENT_BYTES);
+    // Where the unit writes is the unit's word: only as an offset
+    // into the log, whatever else it has set.
+    let tail = read(io, unit.registers, amdvi::register::EVENT_TAIL)? & inside;
+    let begun = read(io, unit.registers, amdvi::register::EVENT_HEAD)? & inside;
+    let mut head = begun;
+    let before = Seen::of(io, unit);
+    let mut seen = before;
+    let mut count = 0u32;
+    let mut fault = None;
+    while head != tail && count < MOST_EVENTS {
+        let at = unit.events.wrapping_add(head);
+        let event = amdvi::event([io.load(at), io.load(at.wrapping_add(8))]);
+        let counted = match event.kind {
+            amdvi::Kind::Refused => &mut seen.refused,
+            amdvi::Kind::Device => &mut seen.devices,
+            amdvi::Kind::Unknown => &mut seen.unknown,
+            amdvi::Kind::Unit => {
+                fault = Some(Refused::Fault(event.code, event.address));
+                break;
+            }
+        };
+        *counted = counted.saturating_add(1);
+        said(event);
+        count = count.saturating_add(1);
+        head = amdvi::next_event(head);
+    }
+    if head != begun {
+        write(io, unit.registers, amdvi::register::EVENT_HEAD, head)?;
+    }
+    let status = read(io, unit.registers, amdvi::register::STATUS)?;
+    let full = status & amdvi::status::OVERFLOW != 0;
+    if full && head == tail && fault.is_none() {
+        seen.overflows = seen.overflows.saturating_add(1);
+        seen.keep(io, unit);
+        restart(io, unit)?;
+    } else if seen != before {
+        seen.keep(io, unit);
+    }
+    match fault {
+        Some(fault) => Err(fault),
+        None => Ok(count),
+    }
+}
+
+/// Start a log again that was full: the unit stopped writing it
+/// when it lost an event. Switched off, the mark of the overflow
+/// taken away, switched on, and the control register read back.
+fn restart(io: &mut impl Io, unit: &Unit) -> Result<(), Refused> {
+    let registers = unit.registers;
+    let without = amdvi::control::VALUE & !amdvi::control::EVENTS;
+    write(io, registers, amdvi::register::CONTROL, without)?;
+    let mut looks = 0u32;
+    loop {
+        let status = read(io, registers, amdvi::register::STATUS)?;
+        if status & amdvi::status::EVENTS_RUN == 0 {
+            break;
+        }
+        looks = looks.saturating_add(1);
+        if looks >= OFF_LOOKS {
+            return Err(Refused::StillRuns(status));
+        }
+    }
+    write(
+        io,
+        registers,
+        amdvi::register::STATUS,
+        amdvi::status::OVERFLOW | amdvi::status::EVENT_INTERRUPT,
+    )?;
+    write(
+        io,
+        registers,
+        amdvi::register::CONTROL,
+        amdvi::control::VALUE,
+    )?;
+    match read(io, registers, amdvi::register::CONTROL)? {
+        amdvi::control::VALUE => Ok(()),
+        other => Err(Refused::Control(other)),
+    }
 }
 
 /// What is kept of one device function, or of one number a function
@@ -356,6 +537,8 @@ mod tests {
         table: 0x7000_0000,
         commands: 0x7020_0000,
         answer: 0x7020_1000,
+        events: 0x7020_2000,
+        seen: 0x7020_1100,
     };
 
     /// A unit that does what its registers are told, as far as these
@@ -424,6 +607,12 @@ mod tests {
                 return false;
             }
             self.wrote.push(('r', offset, word));
+            if offset == amdvi::register::STATUS {
+                // Written as one to clear.
+                let now = *self.registers.get(&offset).unwrap_or(&0);
+                self.registers.insert(offset, now & !word);
+                return true;
+            }
             self.registers.insert(offset, word);
             let on = self.registers.get(&amdvi::register::CONTROL).unwrap_or(&0)
                 & amdvi::control::VALUE
@@ -558,7 +747,8 @@ mod tests {
         let mut io = Fake::default();
         assert_eq!(start(&mut io, &UNIT), Ok(()));
         let first = io.wrote.iter().position(|w| w.0 == 'r').unwrap();
-        assert_eq!(first, 65536 * 4 + 1);
+        // The table, the answer word, the log's page and the counts.
+        assert_eq!(first, 65536 * 4 + 1 + 512 + 4);
         for (i, w) in io.wrote[..65536 * 4].iter().enumerate() {
             assert_eq!(
                 *w,
@@ -566,9 +756,21 @@ mod tests {
             );
         }
         assert_eq!(io.wrote[65536 * 4], ('m', UNIT.answer, 0));
+        for (i, w) in io.wrote[65536 * 4 + 1..][..512].iter().enumerate() {
+            assert_eq!(*w, ('m', UNIT.events + 8 * i as u64, 0));
+        }
+        for (i, w) in io.wrote[65536 * 4 + 513..first].iter().enumerate() {
+            assert_eq!(*w, ('m', UNIT.seen + 8 * i as u64, 0));
+        }
         assert_eq!(
             io.wrote[first..],
             [
+                // The log is the kernel's, empty and with no mark of
+                // an overflow, before the unit is on.
+                ('r', amdvi::register::EVENT_LOG, UNIT.events | 8 << 56),
+                ('r', amdvi::register::EVENT_HEAD, 0),
+                ('r', amdvi::register::EVENT_TAIL, 0),
+                ('r', amdvi::register::STATUS, 3),
                 ('r', amdvi::register::DEVICE_TABLE, UNIT.table | 0x1ff),
                 (
                     'r',
@@ -579,7 +781,7 @@ mod tests {
                 ('r', amdvi::register::COMMAND_TAIL, 0),
                 ('r', amdvi::register::EXCLUSION_BASE, 0),
                 ('r', amdvi::register::EXCLUSION_LIMIT, 0),
-                ('r', amdvi::register::CONTROL, 0x1001),
+                ('r', amdvi::register::CONTROL, 0x1005),
             ]
         );
         // An exclusion range the firmware left in use, for every
@@ -620,14 +822,18 @@ mod tests {
         // A control register that reads otherwise: with a bit more,
         // or without one that was written.
         let mut io = Fake {
-            sticky: 4,
+            sticky: 8,
             ..Fake::default()
         };
-        assert_eq!(start(&mut io, &UNIT), Err(Refused::Control(0x1005)));
+        assert_eq!(start(&mut io, &UNIT), Err(Refused::Control(0x100d)));
         // Memory that is not whole pages: no register is written.
         for odd in [
             Unit {
                 table: UNIT.table + 8,
+                ..UNIT
+            },
+            Unit {
+                events: UNIT.events + 16,
                 ..UNIT
             },
             Unit {
@@ -647,7 +853,7 @@ mod tests {
         };
         assert_eq!(
             start(&mut io, &elsewhere),
-            Err(Refused::Register(amdvi::register::DEVICE_TABLE))
+            Err(Refused::Register(amdvi::register::EVENT_LOG))
         );
     }
 
@@ -754,5 +960,182 @@ mod tests {
             ..UNIT
         };
         assert_eq!(wait(&mut io, &odd, 1, 1), Err(Refused::Memory));
+    }
+
+    /// Put an event where the unit writes next, as a unit does.
+    fn log(io: &mut Fake, code: u64, device: u16, address: u64) {
+        let tail = *io.registers.get(&amdvi::register::EVENT_TAIL).unwrap_or(&0);
+        io.memory
+            .insert(UNIT.events + tail, code << 60 | u64::from(device));
+        io.memory.insert(UNIT.events + tail + 8, address);
+        io.registers
+            .insert(amdvi::register::EVENT_TAIL, amdvi::next_event(tail));
+    }
+
+    fn polled(io: &mut Fake) -> (Result<u32, Refused>, Vec<amdvi::Event>) {
+        let mut said = Vec::new();
+        let read = events(io, &UNIT, |e| said.push(e));
+        (read, said)
+    }
+
+    /// The log is read from where the reader stood to where the unit
+    /// writes, each event counted by whose doing it is and by nothing
+    /// else of it, and the unit told how far it was read (hardware
+    /// layer design H5-10).
+    #[test]
+    fn what_a_unit_logged_is_read_counted_by_kind_and_given_back() {
+        let mut io = Fake::default();
+        assert_eq!(start(&mut io, &UNIT), Ok(()));
+        // Nothing logged: nothing read, no register written.
+        let before = io.wrote.iter().filter(|w| w.0 == 'r').count();
+        assert_eq!(polled(&mut io), (Ok(0), Vec::new()));
+        assert_eq!(io.wrote.iter().filter(|w| w.0 == 'r').count(), before);
+        assert_eq!(Seen::of(&io, &UNIT), Seen::default());
+        // A refused write, a request no device may make, and codes
+        // nobody knows, with every other bit of the words set.
+        log(&mut io, 2, 0x00a0, 0xdead_b000);
+        log(&mut io, 8, 0x0123, 0);
+        io.memory.insert(UNIT.events + 0x20, 0x0fff_ffff_ffff_0007);
+        io.memory.insert(UNIT.events + 0x28, u64::MAX);
+        io.registers.insert(amdvi::register::EVENT_TAIL, 0x30);
+        log(&mut io, 0xd, 7, 5);
+        let (read, said) = polled(&mut io);
+        assert_eq!(read, Ok(4));
+        let kinds: Vec<_> = said.iter().map(|e| (e.kind, e.code, e.device)).collect();
+        assert_eq!(
+            kinds,
+            [
+                (amdvi::Kind::Refused, 2, 0xa0),
+                (amdvi::Kind::Device, 8, 0x123),
+                (amdvi::Kind::Unknown, 0, 7),
+                (amdvi::Kind::Unknown, 0xd, 7),
+            ]
+        );
+        assert_eq!(said[0].address, 0xdead_b000);
+        assert_eq!(io.registers[&amdvi::register::EVENT_HEAD], 0x40);
+        assert_eq!(
+            Seen::of(&io, &UNIT),
+            Seen {
+                refused: 1,
+                devices: 1,
+                unknown: 2,
+                overflows: 0
+            }
+        );
+        // Read once: the next look finds nothing.
+        assert_eq!(polled(&mut io), (Ok(0), Vec::new()));
+    }
+
+    /// One look reads so many events and no more, whatever the unit
+    /// says of where it writes; the log goes round its end.
+    #[test]
+    fn one_look_at_a_log_is_bounded_and_the_log_goes_round() {
+        let mut io = Fake::default();
+        assert_eq!(start(&mut io, &UNIT), Ok(()));
+        for n in 0..255u16 {
+            log(&mut io, 2, n, u64::from(n) << 12);
+        }
+        let mut all = Vec::new();
+        for look in 0..8 {
+            let (read, said) = polled(&mut io);
+            let most = if look == 7 { 255 - 7 * 32 } else { 32 };
+            assert_eq!(read, Ok(most));
+            all.extend(said.iter().map(|e| e.device));
+        }
+        assert_eq!(all, (0..255).collect::<Vec<u16>>());
+        assert_eq!(io.registers[&amdvi::register::EVENT_HEAD], 0xff0);
+        // Round the end.
+        log(&mut io, 2, 0x300, 0);
+        log(&mut io, 2, 0x301, 0);
+        assert_eq!(io.registers[&amdvi::register::EVENT_TAIL], 0x10);
+        let (read, said) = polled(&mut io);
+        assert_eq!(read, Ok(2));
+        assert_eq!(said[1].device, 0x301);
+        assert_eq!(io.registers[&amdvi::register::EVENT_HEAD], 0x10);
+        assert_eq!(Seen::of(&io, &UNIT).refused, 257);
+        // A unit that says it writes somewhere that is no event's
+        // place, or beyond the log: only what is inside the log and
+        // on an event's boundary is used.
+        io.registers
+            .insert(amdvi::register::EVENT_TAIL, 0xffff_ffff_ffff_f03f);
+        let (read, _) = polled(&mut io);
+        assert_eq!(read, Ok(2));
+        assert_eq!(io.registers[&amdvi::register::EVENT_HEAD], 0x30);
+        // Every word that was loaded was the log's or the counts'.
+        // (The fake keeps nothing else.)
+        for at in io.memory.keys() {
+            assert!(
+                (UNIT.table..UNIT.table + amdvi::TABLE_BYTES).contains(at)
+                    || *at == UNIT.answer
+                    || (UNIT.events..UNIT.events + 4096).contains(at)
+                    || (UNIT.seen..UNIT.seen + 32).contains(at),
+                "{at:#x}"
+            );
+        }
+    }
+
+    /// A log that was full is counted and started again once it has
+    /// been read to its end; that is never an error, since a device
+    /// can fill the log at will.
+    #[test]
+    fn a_full_log_is_counted_and_started_again_and_is_no_error() {
+        let mut io = Fake::default();
+        assert_eq!(start(&mut io, &UNIT), Ok(()));
+        for n in 0..40u16 {
+            log(&mut io, 2, n, 0);
+        }
+        io.registers.insert(amdvi::register::STATUS, 1);
+        // Not yet at its end: read on, the mark stays.
+        io.wrote.clear();
+        assert_eq!(polled(&mut io).0, Ok(32));
+        assert_eq!(Seen::of(&io, &UNIT).overflows, 0);
+        assert!(!io
+            .wrote
+            .iter()
+            .any(|w| w.0 == 'r' && w.1 != amdvi::register::EVENT_HEAD));
+        // At its end: off, the mark cleared, on, read back.
+        io.wrote.clear();
+        assert_eq!(polled(&mut io).0, Ok(8));
+        assert_eq!(Seen::of(&io, &UNIT).overflows, 1);
+        let registers: Vec<_> = io.wrote.iter().filter(|w| w.0 == 'r').copied().collect();
+        assert_eq!(
+            registers,
+            [
+                ('r', amdvi::register::EVENT_HEAD, 40 * 16),
+                ('r', amdvi::register::CONTROL, 0x1001),
+                ('r', amdvi::register::STATUS, 3),
+                ('r', amdvi::register::CONTROL, 0x1005),
+            ]
+        );
+        // A log that goes on being written when it is switched off,
+        // and a control register that does not read as written: the
+        // unit is not as set.
+        io.registers.insert(amdvi::register::STATUS, 1);
+        io.winds_down.set(u32::MAX);
+        assert!(matches!(polled(&mut io).0, Err(Refused::StillRuns(_))));
+        io.winds_down.set(0);
+        io.registers.insert(amdvi::register::STATUS, 1);
+        io.sticky = 8;
+        assert_eq!(polled(&mut io).0, Err(Refused::Control(0x100d)));
+    }
+
+    /// An event of the unit's own stops the reading there, and is
+    /// what the look returns: each of the codes that are.
+    #[test]
+    fn a_fault_of_the_units_own_is_returned_and_nothing_after_it_is_read() {
+        for code in [1u8, 3, 4, 5, 6, 7] {
+            let mut io = Fake::default();
+            assert_eq!(start(&mut io, &UNIT), Ok(()));
+            log(&mut io, 2, 9, 0);
+            log(&mut io, u64::from(code), 0, 0x7000_0040);
+            log(&mut io, 2, 9, 0);
+            let (read, said) = polled(&mut io);
+            assert_eq!(read, Err(Refused::Fault(code, 0x7000_0040)), "{code}");
+            assert_eq!(said.len(), 1);
+            assert_eq!(Seen::of(&io, &UNIT).refused, 1);
+            // The reader stays on it.
+            assert_eq!(io.registers[&amdvi::register::EVENT_HEAD], 0x10);
+            assert_eq!(polled(&mut io).0, Err(Refused::Fault(code, 0x7000_0040)));
+        }
     }
 }
