@@ -3780,6 +3780,19 @@ Review of 2de36fe (no High). Asked for and built:
     function kept under it. A test that issues such a number through
     a call needs a test world with a group, which the kernel crate
     does not have (C-H5-18).
+  - **C-H5-31 (Medium, by the review of the note H5-16, taken into
+    the design, nothing built):** the entry of a device's interrupt
+    took the kernel's lock, so a storming device put every core
+    behind the core it hits, bounded by a limit that needed a timer
+    that does not exist. Now: arrivals while the handler is pending
+    are counted and acknowledged without the lock; the lock is taken
+    once for each `Ack`; at `MOST_UNANSWERED` the entry is written
+    disabled. Owed with the code: the slot in the model, the plant
+    (an arrival that takes the lock while pending), the lock's hold
+    under an `edu` storm on the box. With it, Low: notifications are
+    hints (late arrivals), vectors given in turn, a span of indexes
+    for a device with several messages, the order of writes for the
+    device entry's third word.
   - **C-H5-23 (Medium, by the review, closed in code, owed on a real
     unit):** the exclusion range. `start` wrote the base as nought
     already; now the limit too, and the base is read back, before the

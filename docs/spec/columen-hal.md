@@ -1232,6 +1232,51 @@ proposed (a device with a queue per core wants more on a large machine;
 handler is "new entry, invalidate, wait, free the old vector" (proposed) or
 refused in the first version.
 
+**The review of H5-16 (2026-12-23, no High, "go ahead"): what it changes.**
+
+- *C-H5-31 (Medium), point 7: a storm must not put every core behind the
+  kernel's lock, and the limit must not need a timer.* Taken, as a mix of
+  the two ways offered. Each core's page has, for each open vector, the
+  handler it is for, a *pending* word and a count. An arrival, **without
+  the lock**: if pending is already set, add one to the count and
+  acknowledge the controller, nothing else; at a fixed count
+  (`MOST_UNANSWERED`) write the handler's table entry disabled (one word,
+  at an address the slot names) and mark the slot stormed. Only an arrival
+  that finds pending clear takes the lock, sets the notification and wakes
+  its waiter, and sets pending. `Ack` (under the lock) clears pending and
+  the count, and for a stormed handler writes the entry enabled again and
+  tells the units. So the lock is taken for a device at most once for each
+  `Ack` of its driver, which the driver pays for with its own time; all
+  other arrivals cost the target core one short entry each and no other
+  core anything; a driver that never answers has its interrupt off after
+  `MOST_UNANSWERED` arrivals. No timer. The slot is read without the lock,
+  so by the rule for such state the handler's deletion clears it through a
+  record that core answers, before the handler's memory or the vector is
+  used again. The model gets the slot (pending, count, stormed) and the
+  step "arrives without the lock"; the lock's hold is measured under an
+  `edu` storm on the box.
+- *Late arrivals (Low).* An interrupt the core's controller had already
+  taken in can arrive after the units answered, and after the vector has a
+  new handler it shows as one arrival there. Stated as the rule:
+  **a notification is a hint; a driver looks at its device's state.**
+  Vectors of a core are given out in turn, so one freed is the last to be
+  given again.
+- *Within a group* every device can fire every handler of the group: said,
+  it follows from the group. A device with several messages for one
+  capability adds to the low bits of the data, so the indexes from `index`
+  for that many must all be the caller's: `IssueHandler` takes a count (a
+  power of two, 1 to 32), wants `index` a multiple of it, and makes one
+  handler for the span or refuses.
+- *Order of writes when a group gets its table.* The device table entry's
+  third word changes after boot for the first time: the table is written
+  first (every entry refusing), then the word (valid, looked up, length,
+  address), then the units are told of the device entry and the table, then
+  the wait. Entries nobody has stay refusing.
+- (a) wide entries where the unit says it has them, else cores below 255
+  and `NoVector` for others; (b) 64 entries a group in this version, up to
+  2048 later; (c) `SetAffinity` on a live handler is refused in this
+  version.
+
 **H5-7 as built** (model, `columen-core`, lockstep; the hardware layer's part
 is not written yet). Three things differ from the note above, and each is for
 the review.
