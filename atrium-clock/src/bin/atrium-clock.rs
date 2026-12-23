@@ -232,16 +232,20 @@ fn main() {
         for a in view.take_actions() {
             run.action(a, now, mono);
         }
-        if stamp(&file) != seen {
-            run.reload();
+        // Taken before the read, and kept only when the read worked: an edit
+        // made after this is seen next pass, one that failed is tried again.
+        let now_stamp = stamp(&file);
+        if now_stamp != seen && run.reload() {
+            seen = now_stamp;
         }
         // The device's zone can change (Settings): look once a minute.
         if zone_checked.elapsed() >= Duration::from_secs(60) {
             run.tz = device_zone();
             zone_checked = Instant::now();
         }
+        // Clock's own writes (in tick) change the stamp too: the next pass
+        // reads them back once, which is cheap and never loses the command's.
         let due = run.tick(now, mono);
-        seen = stamp(&file);
         if !due.is_empty() {
             post(due, run.tz);
         }

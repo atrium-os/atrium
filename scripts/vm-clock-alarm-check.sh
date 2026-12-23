@@ -39,6 +39,7 @@ get() { scp -q $K -P 2222 "root@localhost:$1" "$2"; }
 fails=0
 ok() { echo "  ok $1"; }
 bad() { echo "  FAIL $1"; fails=$((fails+1)); }
+check() { [ "$2" = "$3" ] && ok "$1" || bad "$1: wanted [$2], got [$3]"; }
 logs() {
     for f in frescod.log praecod.log shelf.log launch.log; do get /tmp/clk/$f "$OUT/$f" 2>/dev/null; done
     get /var/log/atrium/portcullisd-clock.log "$OUT/portcullisd.log" 2>/dev/null
@@ -201,7 +202,17 @@ CHOME=$(V "procstat -e $CPID" | tr ' ' '\n' | sed -n 's/^HOME=//p' | head -1)
 CN=$(V "id -nu $CU")
 # jexec without -l passes the environment on (the jail has no env(1)).
 CL() { V "env HOME=$CHOME jexec -u $CN $CJ /bin/clock $*" 2>&1; }
-shot 4 clock-1-window
+# Start from no alarms (an earlier run's are in Clock's overlay), through
+# the command, which also checks Clock picks up the command's edits.
+for id in $(CL alarms | awk '$1 ~ /^[0-9]+$/ {print $1}'); do CL alarm delete $id >/dev/null; done
+check "an earlier run's alarms deleted" "No alarms" "$(CL alarms)"
+shot 6 clock-1-window
+# Idle with its window open, Clock waits: under a tenth of a second of CPU
+# in 10 s (it spun at its 5% cap once, painting a view it marked dirty).
+secs() { V "ps -o time= -p $CPID" | awk -F: '{print $1 * 60 + $2}'; }
+c0=$(secs); sleep 10; c1=$(secs)
+idle=$(echo "$c0 $c1" | awk '{printf "%.2f", $2 - $1}')
+[ "$(echo "$idle" | awk '{print ($1 < 0.1)}')" = 1 ] && ok "idle, Clock waits (${idle} s of CPU in 10 s)" || bad "idle, Clock used ${idle} s of CPU in 10 s"
 
 # An alarm at the next whole minute at least 40 s off, guest time.
 due() { V "date -v+\$(( 100 - \$(date +%S) ))S +%H:%M"; }
@@ -253,6 +264,8 @@ CL alarm add "$D3" --label Nothing >/dev/null
 wait_alog "alarm from uid $CU refused: not an app that holds" 150 && ok "with alarms revoked, praecod refuses Clock's alarm, and says so" \
     || bad "after revoke: $(V "tail -3 $ALOG" | tr '\n' ';')"
 
+CPU=$(V "ps -o time= -p $CPID" | tr -d ' ')
+echo "  Clock used $CPU of CPU in the run"
 echo "=== after"
 n=$(V "grep -c panicked $ALOG $SLOG $PLOG | awk -F: '{s+=\$2} END {print s}'" | tr -d ' ')
 [ "$n" = 0 ] && ok "no panic" || bad "panics: $(V "grep -h panicked $ALOG $SLOG $PLOG | head -3")"

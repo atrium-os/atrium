@@ -79,7 +79,7 @@ pub struct Row {
     pub id: u32,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub struct Shown {
     pub tab: usize,
     pub rows: Vec<Row>,
@@ -419,10 +419,28 @@ impl Run {
         r
     }
 
-    /// The file changed (the `clock` command): read it again.
-    pub fn reload(&mut self) {
-        if let Ok((b, Found::Ok)) = self.folder.load() {
-            self.book = b;
+    /// The file changed (the `clock` command): read it again. False when
+    /// it couldn't be read now, so the caller looks again next time instead
+    /// of taking the change as seen.
+    pub fn reload(&mut self) -> bool {
+        match self.folder.load() {
+            Ok((b, Found::Ok)) => {
+                self.book = b;
+                true
+            }
+            Ok((b, Found::New)) => {
+                self.book = b;
+                true
+            }
+            Ok((b, Found::Bad(why))) => {
+                self.book = b;
+                self.said = format!("Clock's file couldn't be read ({why}); it was kept aside as clock.toml.bad-…");
+                true
+            }
+            Err(e) => {
+                self.said = e.to_string();
+                false
+            }
         }
     }
 
@@ -775,10 +793,14 @@ impl Run {
             status.push_str(" · Clock's data on this device is not encrypted");
         }
         let (watch, running, recent) = (hms(self.watch.elapsed(mono), true), self.watch.running(), self.book.recent.clone());
-        self.view.shown.update(|s| {
-            let editing = s.editing;
-            *s = Shown { tab, rows, editing, watch, running, found, recent, status };
-        });
+        // Marked dirty only when it changed: a dirty view is painted at once,
+        // so settling every pass would spin the loop (and a resident app's
+        // CPU share).
+        let editing = self.view.shown.read(|s| s.editing);
+        let new = Shown { tab, rows, editing, watch, running, found, recent, status };
+        if self.view.shown.read(|s| *s != new) {
+            self.view.shown.set(new);
+        }
     }
 }
 
@@ -825,6 +847,27 @@ mod tests {
         }).collect();
         assert!(fills.contains(&t.bg_canvas()), "no whole-window canvas fill: {fills:?}");
         assert!(!fills.contains(&t.bg_window()), "the body is on the window tone: {fills:?}");
+    }
+
+    /// Settling with nothing changed leaves the view clean: a dirty view
+    /// is painted at once, so Clock spun its loop at its CPU cap (VM run).
+    #[test]
+    fn settling_with_nothing_new_leaves_the_view_clean() {
+        let dir = std::env::temp_dir().join(format!("clock-settle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dirty = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let v = ClockView::new((900.0, 600.0), dirty.clone());
+        let mut run = Run::new(v, Folder::open(&dir).unwrap(), chrono_tz::UTC, true, false);
+        let (now, mono) = (Utc::now(), Instant::now());
+        run.settle(now, mono);
+        dirty.store(false, Ordering::Release);
+        run.settle(now, mono);
+        assert!(!dirty.load(Ordering::Acquire), "settle marked an unchanged view dirty");
+        run.view.tab.set(3);
+        dirty.store(false, Ordering::Release);
+        run.settle(now, mono);
+        assert!(dirty.load(Ordering::Acquire), "a change isn't shown");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
