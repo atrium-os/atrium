@@ -518,3 +518,39 @@ fn no_order_of_calls_budgets_and_time_breaks_a_rule() {
     let (_, broken, _) = explore(rules, 5);
     assert_eq!(broken, None);
 }
+
+/// The counts the kernel spent on an interrupt are not taken from
+/// the budget of the thread that happened to run (review finding
+/// C-B-4), and the timer is not set again for them: it fires where
+/// the budget would have ended, the core finds some of it left and
+/// sets the timer for that (C-B-5). Never more is left out than the
+/// time since the core last counted.
+#[test]
+fn counts_spent_on_an_interrupt_are_not_taken_from_the_budget() {
+    let mut m = started(&[(TIME_A, 4, 10, 0)], JoinRules::SPEC);
+    let [a, _, _] = ids(m.caps());
+    let time = obj(m.caps(), root(TIME_A));
+    assert_eq!((m.running(0), m.armed(0)), (Some(a), Some(4)));
+    to(&mut m, 2);
+    step(&mut m, JoinStep::Uncount { core: 0, by: 1 });
+    m.check().unwrap();
+    assert_eq!((m.uncounted(0), m.armed(0)), (1, Some(4)));
+    // A core that counts for no budget leaves nothing out.
+    step(&mut m, JoinStep::Uncount { core: 1, by: 1 });
+    assert_eq!(m.uncounted(1), 0);
+    to(&mut m, 4);
+    step(&mut m, JoinStep::Expire { core: 0 });
+    m.check().unwrap();
+    assert_eq!(m.running(0), Some(a));
+    assert_eq!(m.caps().left_of(time), Some(1));
+    assert_eq!((m.uncounted(0), m.armed(0)), (0, Some(5)));
+    // More than the time since the core last counted is not left out.
+    step(&mut m, JoinStep::Uncount { core: 0, by: 7 });
+    assert_eq!(m.uncounted(0), 0);
+    to(&mut m, 5);
+    step(&mut m, JoinStep::Uncount { core: 0, by: 7 });
+    assert_eq!(m.uncounted(0), 1);
+    step(&mut m, JoinStep::Expire { core: 0 });
+    m.check().unwrap();
+    assert_eq!(m.caps().left_of(time), Some(1));
+}

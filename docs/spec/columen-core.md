@@ -1080,8 +1080,9 @@ which two threads join one queue and one of them is out of time at the end.
 
 **The hardware layer** has them since 2026-12-24 (hal spec §10y): `Configure`
 with a budget and a period in the ABI, the counts the kernel spends on an
-interrupt left out of the charge (`Kernel::uncounted`, with the count at entry
-and at exit, which only that layer has), a boot test with a thread that never
+interrupt left out of the charge (`Kernel::uncount` and the core block's
+`UNCOUNTED` word, a step of the model since review finding C-B-4; the count at
+entry and at exit is that layer's), a boot test with a thread that never
 yields, and the two conditions for time without an end: the ABI says such a
 context is never preempted and keeps its core (`ENDLESS`), and each core counts
 them (`ENDLESS` in the core's block, `Kernel::endless_on`, kept where a context

@@ -638,6 +638,21 @@ pub enum JoinStep {
         /// The core.
         core: usize,
     },
+    /// With queues: the hardware layer's doing as a core goes back
+    /// to its thread from an interrupt. The `by` counts the kernel
+    /// spent on the interrupt are not the thread's: they are taken
+    /// out of what the core next counts against the budget it took
+    /// the thread with (kernel spec §8.2). Never more than the time
+    /// since the core last counted, and nothing on a core that
+    /// counts for no budget or waits in a call. The timer stays as
+    /// it is: it fires where the budget would have ended, the core
+    /// finds some of it left, and sets it for that.
+    Uncount {
+        /// The core.
+        core: usize,
+        /// The counts.
+        by: u64,
+    },
 }
 
 /// What a step did.
@@ -1191,6 +1206,8 @@ pub struct Joined<const O: usize, const CN: usize, const K: usize> {
     /// The count from which each core has yet to take what its
     /// thread ran from that thread's budget.
     since: [u64; K],
+    /// Of the time since then, the counts that are not the thread's.
+    uncounted: [u64; K],
     /// For each core, the SchedContext with a budget that it read
     /// when it took the thread it runs, by object and birth stamp:
     /// what it charges. Kept until the core has counted after it
@@ -1257,6 +1274,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             armed: [None; K],
             retime: [false; K],
             since: [0; K],
+            uncounted: [0; K],
             counting: [None; K],
             stood_down: 0,
         }
@@ -1956,8 +1974,10 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             if let Some((sched, born)) = counting {
                 let now = self.caps.now();
                 let since = self.since.get_mut(core).ok_or(JoinError::Internal)?;
-                let used = now.saturating_sub(*since);
+                let spent = self.uncounted.get_mut(core).ok_or(JoinError::Internal)?;
+                let used = now.saturating_sub(*since).saturating_sub(*spent);
                 *since = now;
+                *spent = 0;
                 let ended = self
                     .caps
                     .charge_context(sched, born, used)
@@ -2146,6 +2166,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         // counts from now.
         self.caps.begins(t).map_err(|_| JoinError::Internal)?;
         *self.since.get_mut(core).ok_or(JoinError::Internal)? = self.caps.now();
+        *self.uncounted.get_mut(core).ok_or(JoinError::Internal)? = 0;
         *self.counting.get_mut(core).ok_or(JoinError::Internal)? =
             run.time.map(|(sched, born, ..)| (sched, born));
         *self.running.get_mut(core).ok_or(JoinError::Internal)? = Some(run);
@@ -2164,6 +2185,19 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             | JoinStep::Retime { .. } => Err(JoinError::NotEnabled),
             JoinStep::Advance { to } => {
                 self.caps.advance(to).map_err(|_| JoinError::NotEnabled)?;
+                Ok(JoinOutcome::Stepped)
+            }
+            JoinStep::Uncount { core, by } => {
+                if core >= K || !self.queues {
+                    return Err(JoinError::NotEnabled);
+                }
+                let counts = self.counting.get(core).copied().flatten().is_some();
+                if counts && !self.is_waiting(core) {
+                    let since = self.since.get(core).copied().ok_or(JoinError::Internal)?;
+                    let most = self.caps.now().saturating_sub(since);
+                    let spent = self.uncounted.get_mut(core).ok_or(JoinError::Internal)?;
+                    *spent = spent.saturating_add(by).min(most);
+                }
                 Ok(JoinOutcome::Stepped)
             }
             JoinStep::Call { core, call } => {
@@ -3276,6 +3310,13 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         let slice = caps.slice_of(sched)?;
         let core = caps.objs.get(usize::from(sched.0))?.core;
         Some((sched, born, slice, core))
+    }
+
+    /// Of the time since the core last counted, the counts that are
+    /// not its thread's ([`JoinStep::Uncount`]).
+    #[must_use]
+    pub fn uncounted(&self, core: usize) -> u64 {
+        self.uncounted.get(core).copied().unwrap_or(0)
     }
 
     /// What the core's timer is to be set for: the earliest of the

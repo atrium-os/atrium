@@ -737,36 +737,40 @@ impl<M: Mem> Kernel<M> {
         })
     }
 
-    /// The core goes back to its thread from an interrupt it took at
-    /// the count `from`, and the count is `now`. What the kernel did
-    /// in between was for whoever the interrupt was for, not for the
-    /// thread that happened to run: those counts are not taken from
-    /// its budget, and the timer is set for where the budget ends
-    /// now. Call it last, with the lock.
+    /// The core goes back to its thread from an interrupt, on which
+    /// the kernel spent `counts`. That was for whoever the interrupt
+    /// was for, not for the thread that happened to run: the counts
+    /// are left out of what is next taken from the budget the core
+    /// took the thread with. Never more than the time since the core
+    /// last counted; nothing on a core that counts for no budget or
+    /// waits in a call. The timer is left as it is: it fires where
+    /// the budget would have ended, the core finds some of it left
+    /// and sets the timer for that, which is one interrupt more in a
+    /// period and no write to the timer on the way out of every
+    /// interrupt (review finding C-B-5).
     ///
     /// # Errors
-    /// A fault if there is no such core or a link does not verify.
-    pub fn uncounted<H: Hardware>(
-        &mut self,
-        core: u32,
-        from: u64,
-        now: u64,
-        hw: &mut H,
-    ) -> Result<(), Fault> {
-        self.advance(now);
+    /// A fault if there is no such core.
+    pub fn uncount(&mut self, core: u32, counts: u64) -> Result<(), Fault> {
         let block = self.block(core)?;
         if self.has_record(block)? || self.count_of(core, block)?.is_none() {
             return Ok(());
         }
-        let since = self.block_word(block, cb::SINCE)?;
-        let moved = since
-            .saturating_add(self.time.saturating_sub(from))
-            .min(self.time);
-        if moved == since {
-            return Ok(());
-        }
-        self.set_block_word(block, cb::SINCE, moved)?;
-        self.set_timers(Some(core), hw)
+        let most = self.time.saturating_sub(self.block_word(block, cb::SINCE)?);
+        let spent = self
+            .block_word(block, cb::UNCOUNTED)?
+            .saturating_add(counts)
+            .min(most);
+        self.set_block_word(block, cb::UNCOUNTED, spent)
+    }
+
+    /// Of the time since the core last counted, the counts that are
+    /// not its thread's ([`Kernel::uncount`]).
+    ///
+    /// # Errors
+    /// A fault if there is no such core.
+    pub fn uncounted(&self, core: u32) -> Result<u64, Fault> {
+        self.block_word(self.block(core)?, cb::UNCOUNTED)
     }
 
     /// The first thing a core does at the end of everything it does
@@ -784,8 +788,10 @@ impl<M: Mem> Kernel<M> {
             return Ok(());
         };
         let since = self.block_word(block, cb::SINCE)?;
-        let used = self.time.saturating_sub(since);
+        let spent = self.block_word(block, cb::UNCOUNTED)?;
+        let used = self.time.saturating_sub(since).saturating_sub(spent);
         self.set_block_word(block, cb::SINCE, self.time)?;
+        self.set_block_word(block, cb::UNCOUNTED, 0)?;
         let ended = self.charge(c.sched, used)?;
         match self.run_of(block)? {
             Some(r) if ended => {
