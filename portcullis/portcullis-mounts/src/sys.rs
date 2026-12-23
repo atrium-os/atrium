@@ -91,6 +91,22 @@ pub fn unmount(p: &Path, force: bool) -> std::io::Result<()> {
     if r == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
 }
 
+/// unmount(2) of the file system with kernel id `id` (MNT_BYFSID), never
+/// looking a path up: a mount whose point was moved (an app can rename a
+/// folder of its writable root that holds one) is still found, where its
+/// recorded path now leads somewhere else.
+#[cfg(target_os = "freebsd")]
+pub fn unmount_fsid(id: [i32; 2], force: bool) -> std::io::Result<()> {
+    let c = std::ffi::CString::new(format!("FSID:{}:{}", id[0], id[1])).map_err(|_| std::io::Error::other("NUL in fsid"))?;
+    let flags = libc::MNT_BYFSID | if force { libc::MNT_FORCE } else { 0 };
+    // SAFETY: c is a NUL-terminated fsid string, as MNT_BYFSID reads it.
+    let r = unsafe { libc::unmount(c.as_ptr(), flags) };
+    if r == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
+#[cfg(not(target_os = "freebsd"))]
+pub fn unmount_fsid(_id: [i32; 2], _force: bool) -> std::io::Result<()> { Err(std::io::ErrorKind::Unsupported.into()) }
+
 #[cfg(not(target_os = "freebsd"))]
 pub fn unmount(_p: &Path, _force: bool) -> std::io::Result<()> { Err(std::io::ErrorKind::Unsupported.into()) }
 

@@ -160,6 +160,11 @@ pub fn under(roots: &[&Path]) -> Vec<PathBuf> {
 /// reveal another mounted at the same path underneath it. Stopping on no
 /// progress is what keeps it from spinning against something genuinely held.
 pub fn converge(roots: &[&Path], force: Force) -> Vec<PathBuf> {
+    // By kernel id where the mount table can be read: the table keeps the
+    // path each was mounted at, and that path may no longer lead to it.
+    if let Some(left) = converge_by_id(roots, force) {
+        return left;
+    }
     for _ in 0..16 {
         let ms = under(roots);
         if ms.is_empty() { return Vec::new() }
@@ -176,6 +181,30 @@ pub fn converge(roots: &[&Path], force: Force) -> Vec<PathBuf> {
         if under(roots).len() == before { break }
     }
     under(roots)
+}
+
+/// [`converge`] by file-system id. `None` when the mount table can't be
+/// read here (off FreeBSD), so the caller falls back to paths.
+fn converge_by_id(roots: &[&Path], force: Force) -> Option<Vec<PathBuf>> {
+    let ids_under = || -> Option<Vec<([i32; 2], PathBuf)>> {
+        let mut v: Vec<([i32; 2], PathBuf)> = sys::mounts()?.into_iter()
+            .filter(|m| roots.iter().any(|r| is_contained_under(&m.at, r)))
+            .map(|m| (m.id, m.at)).collect();
+        // Deepest first; at one path, the later (upper) mount first.
+        v.reverse();
+        v.sort_by_key(|(_, p)| std::cmp::Reverse(p.as_os_str().len()));
+        Some(v)
+    };
+    for _ in 0..16 {
+        let ms = ids_under()?;
+        if ms.is_empty() { return Some(Vec::new()) }
+        let before = ms.len();
+        for (id, _) in &ms {
+            let _ = sys::unmount_fsid(*id, force == Force::Yes);
+        }
+        if ids_under()?.len() == before { break }
+    }
+    Some(ids_under()?.into_iter().map(|(_, p)| p).collect())
 }
 
 /// Wait (bounded) until no jail named `name` exists, dying ones included.
