@@ -9,7 +9,8 @@
 //! Binds SOCK (0666, so arcad's uid can connect through its jail's mount),
 //! prints `SERVING`, then answers each `VerifyUser` by DIR/sheet: `yes`
 //! (Verified by passcode), `weak` (Verified, a plain sensor: below what a
-//! verify-each-use item takes), anything else or missing (Refused). Each
+//! verify-each-use item takes), `other` (Verified, strong, for another
+//! ceremony), anything else or missing (Refused). Each
 //! request is logged to DIR/sheets.log as `uid=PEER user=USER PURPOSE`.
 
 use std::fs;
@@ -50,6 +51,7 @@ fn serve(sock: &Path, dir: &Path) -> io::Result<()> {
         let answer = fs::read_to_string(dir.join("sheet")).unwrap_or_default();
         let reply = match answer.trim() {
             "yes" => Reply::Verified { ceremony: v.ceremony, method: Method::Passcode, strength: Strength::Passcode },
+            "other" => Reply::Verified { ceremony: v.ceremony ^ 1, method: Method::Passcode, strength: Strength::Passcode },
             "weak" => Reply::Verified { ceremony: v.ceremony, method: Method::Passcode, strength: Strength::BiometricPlain },
             _ => Reply::Refused { ceremony: v.ceremony, reason: Refusal::NotAllowed },
         };

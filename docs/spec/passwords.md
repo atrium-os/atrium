@@ -488,5 +488,7 @@ logging the asking uid and the words): Show, Delete and Put Back each wait
 on the sheet, a no or a weak yes leaves everything as it was, a yes reruns
 exactly that request (that sign-in's value, not the other's; deleted to
 Recently deleted and put back), the words name the sign-in and its site,
-and only arcad's uid asked. The sheet's own drawing and passcode are
-Sigillum's checks, not this one. Not yet VM-run.
+and only arcad's uid asked. A strong yes for another ceremony gives nothing, and a yes isn't kept
+(Show again on no gives no value). The sheet's drawing, its passcode and
+that it shows these words are Sigillum's half, covered by its own VM gate
+(`scripts/vm-sigillum-check.sh`). Not yet VM-run.

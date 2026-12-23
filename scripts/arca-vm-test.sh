@@ -576,12 +576,15 @@ check "Show with no on the sheet: no value" "status=3 body=" "$(as arcapw "pw-re
 check "the sheet was asked by arcad's uid, for that sign-in" 1 "$(g "grep -c 'uid=65020 user=alice ArcaItem.*Show the password of .*ana.* for .*mail.example.com' /tmp/sgl/sheets.log" || true)"
 g "echo weak > /tmp/sgl/sheet"
 check "a yes weaker than the item takes: no value" "status=3 body=" "$(as arcapw "pw-reveal $PWID")"
+g "echo other > /tmp/sgl/sheet"
+check "a yes for another ceremony: no value" "status=3 body=" "$(as arcapw "pw-reveal $PWID")"
 g "echo yes > /tmp/sgl/sheet"
 r=$(as arcapw "pw-reveal $PWID")
 case "$r" in "status=0 body="*"$VAL"*) check "Show with yes: that sign-in's value" ok ok ;; *) check "Show with yes: that sign-in's value" ok "$r" ;; esac
 OTH=$(printf 'other-pw-77' | od -An -tx1 | tr -d ' \n')
 case "$r" in *"$OTH"*) check "and not the other's" ok leaked ;; *) check "and not the other's" ok ok ;; esac
 g "echo no > /tmp/sgl/sheet"
+check "a yes isn't kept: Show again with no gives no value" "status=3 body=" "$(as arcapw "pw-reveal $PWID")"
 check "Delete with no: refused" "status=3 body=" "$(as arcapw "pw-delete $PWID")"
 check "and still listed" ok "$(as arcapw pw-list | grep -q "$ANA" && echo ok || echo gone)"
 g "echo yes > /tmp/sgl/sheet"
