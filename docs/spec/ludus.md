@@ -208,6 +208,45 @@ one place in Curia to set them.
   It runs in the game's own GPU context, so a hostile shader can cost only that game.
 - Anything wider is the texture road.
 
+### 5.5 A scene kernel in short passes, not a resident program
+
+Shankar asked (2026-12-23) whether a persistent program could live on the GPU as an
+asynchronous scheduler, "an OS of sorts", facing the scene graph. The substance of that is
+adopted; the resident form is not, for now.
+
+**Adopted.** The GPU owns the scene's per-frame bookkeeping. The worker appends accepted
+edits to an **edit ring** in GPU memory at any time. Once per presented frame a **scene
+kernel** (a few compute passes) drains the ring into the scene tables, composes transform
+hierarchies, samples animation and skins, culls, picks levels of detail, and writes the
+draw lists and counts the render passes consume through indirect draws. The host sends
+edits and a clock tick; it does not walk the scene. This is the same decision Fresco 2D
+took from measurement ([§3.6](fresco-rendering-stack.md#36-where-scenegraph-traversal-runs):
+GPU-side traversal tied host traversal on frame time with far less host CPU and bus
+traffic, on an Apple M4 under Metal; it has not been re-measured on RDNA4).
+
+**Not adopted: a program that never returns.** On RDNA4 with our driver today:
+
+| Concern | A resident kernel | Short passes per frame |
+|---|---|---|
+| Waiting for work | A shader cannot sleep or take an interrupt, so it must spin reading memory | Nothing runs between frames |
+| Idle power | Compute units stay busy, so the card cannot gate clocks or power | The card idles; Moderamen's posture rules hold |
+| Preemption | Needs compute wave save and restore (CWSR), which our driver has not wired on silicon ([game-mode.md §13](game-mode.md#remaining-integration--hardware-work-items)); without it the kernel holds its compute units until it yields by its own choice | Every pass boundary is a preemption point |
+| Hang recovery | Indistinguishable from a hang: the watchdog stops any queue with no completion for `hang_ms` (5 s). Exempting it means trusting its code | The watchdog stays the defence; a hang costs that game alone |
+| Isolation | One per game, each spinning, each in its own GPU address space; one shared between games would put them in one address space, which is ruled out | Unchanged: per-owner context, broker-written packets |
+| Gain | Saves the per-frame dispatch cost, tens of microseconds by the earlier estimate | — |
+
+The hardware's own form of "the GPU schedules its next work" is work graphs: shader threads
+enqueue further compute and mesh work without a host round trip. AMD ships it for Direct3D
+12 on this card family, and the Vulkan form (`VK_AMDX_shader_enqueue`) is a provisional,
+AMD-only extension. On our stack it would be compiler and driver work of our own, so it is
+a later tier, not a foundation.
+
+**Revisit when** one of these holds: a measurement on the R9700 traces frame time to
+dispatch overhead; CWSR and a long-running-compute queue class exist in our driver
+([gpu-arbitration.md](gpu-arbitration.md)); or our compiler grows a work-graph style
+enqueue. The edit ring and scene tables are the same data a resident kernel would use, so
+adopting one later changes the worker, not the scene API and not games.
+
 ## 6. Layer 3: the device interface
 
 Inside the worker, a small Rust trait is the only thing layer 2 calls: create and patch
@@ -332,3 +371,4 @@ M0 and M1 can start now on a development host. M4 waits on the compiler gate in 
 | D5 | The first game for M4 | A small third-person or top-down 3D game with physics, chosen for what it exercises; Shankar's pick |
 | D6 | First real-time technique | **Raster first**, ray-traced shadows and reflections as a later tier; the path tracer stays the reference |
 | D7 | Game code language at the start | **Rust**, with the C ABI for `ludus-scene`; scripting later |
+| D8 | GPU-side scene kernel (§5.5) | **Short passes per frame over an edit ring**; no resident kernel until a revisit condition holds |
