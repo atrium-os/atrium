@@ -121,6 +121,12 @@ fn quit_sends_the_press_and_force_quit_asks_first() {
     r.key(Key::Delete, false, 7);
     assert!(r.effects.is_empty(), "Delete alone quits nothing");
     assert!(r.says("Quit Files (Personal)?"), "{:?}", r.texts());
+    // An Enter still held from before repeats with no press: the band stays.
+    let repeat = Event::Key { kind: KeyEventKind::Repeat, key: Key::Enter, modifiers: Modifiers::default(), chars: String::new() };
+    r.view.key(&repeat, [0; 16]);
+    r.frame();
+    assert!(r.effects.is_empty(), "a repeat quits nothing");
+    assert!(r.says("Quit Files (Personal)?"), "the band stays: {:?}", r.texts());
     r.key(Key::Enter, false, 8);
     assert_eq!(r.effects, vec![Effect::Quit { instance: "b2".into(), name: "Files".into(), force: false, activation: [8; 16] }], "the Enter's own press");
     r.effects.clear();

@@ -11,7 +11,7 @@ use atrium_chrome::{
     truncate_to_width, AppMark, CapsuleTab, CommandPalette, CommandPaletteState, HeaderBar, PaletteEntry,
     QuickAccessBar, QuickAction, StatusBar, HEADER_BAR_H, STATUS_BAR_H,
 };
-use pergola::event::{Event, Key};
+use pergola::event::{Event, Key, KeyEventKind};
 use pergola::geom::Rect;
 use pergola::interaction::ScrollKind;
 use pergola::node::Node;
@@ -162,13 +162,16 @@ impl MonitorView {
         let primary = (m.ctrl || m.meta) && !m.alt;
         let plain = !m.ctrl && !m.meta && !m.alt;
         let asking = self.shown.get_cloned().asking.is_some();
+        // A held key's repeats carry no press: Enter and Delete act on
+        // the key going down only, so a repeat never spends the band.
+        let down = matches!(kind, KeyEventKind::Down);
         let a = match key {
             Key::Escape if asking => Action::Cancel,
-            Key::Enter if asking => Action::Confirm(activation),
+            Key::Enter if asking && down => Action::Confirm(activation),
             Key::Up if plain => Action::Step(-1),
             Key::Down if plain => Action::Step(1),
-            Key::Delete if plain && !m.shift => Action::AskQuit,
-            Key::Delete if plain && m.shift => Action::AskForce,
+            Key::Delete if plain && !m.shift && down => Action::AskQuit,
+            Key::Delete if plain && m.shift && down => Action::AskForce,
             Key::Char if primary && chars == "1" => Action::Tab(0),
             Key::Char if primary && chars == "2" => Action::Tab(1),
             _ => return false,
