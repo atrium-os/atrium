@@ -122,38 +122,6 @@ fn put(at: u64, word: u64) {
     unsafe { place.write(word) };
 }
 
-/// The vector a loader for the pin test gives the pins of PCI devices.
-#[cfg(feature = "pins")]
-const PIN_VECTOR: u32 = 0x56;
-
-/// For the smoke test of a pin interrupt (hardware layer design
-/// H5-9): the pins PCI devices interrupt by (16 to 23 of the
-/// emulator's one I/O interrupt controller, at its usual address)
-/// are unmasked, each to the first processor with [`PIN_VECTOR`], on
-/// an edge. The kernel never does this: it uses no pin. A device that
-/// raises its pin then has its interrupt sent, and what the test
-/// looks for is the IOMMU refusing it, as the controller's own entry
-/// in the device table says.
-#[cfg(feature = "pins")]
-fn open_pins() {
-    const INDEX: usize = 0xfec0_0000;
-    const DATA: usize = 0xfec0_0010;
-    let index: *mut u32 = core::ptr::with_exposed_provenance_mut(INDEX);
-    let data: *mut u32 = core::ptr::with_exposed_provenance_mut(DATA);
-    for pin in 16u32..24 {
-        for (register, word) in [(0x11 + 2 * pin, 0), (0x10 + 2 * pin, PIN_VECTOR)] {
-            // SAFETY: the two registers of the emulated machine's I/O
-            // interrupt controller, which the firmware's tables map
-            // one to one and nothing else uses now that the firmware
-            // is left; a loader with this feature runs on that machine only.
-            unsafe {
-                index.write_volatile(register);
-                data.write_volatile(word);
-            }
-        }
-    }
-}
-
 /// Copy bytes into a page this loader allocated.
 fn copy(to: u64, from: &[u8]) {
     let Ok(address) = usize::try_from(to) else {
@@ -495,8 +463,6 @@ extern "efiapi" fn efi_main(image: Handle, table: *const SystemTable) -> Status 
             quieted.cleared, quieted.functions
         );
     }
-    #[cfg(feature = "pins")]
-    open_pins();
     // The firmware's descriptors become the hand-over's entries in
     // place. An entry is four words and a descriptor at least five
     // (`Firmware::map` refuses less), so entry n ends before

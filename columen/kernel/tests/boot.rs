@@ -19,6 +19,7 @@ use columen_hal::extended::{self, Extended};
 use columen_hal::features::control::{self, Registers};
 use columen_hal::features::Feature;
 use columen_hal::handover::{entry_words, Handover};
+use columen_hal::ioapic;
 use columen_hal::memory::{Free, Region, CONVENTIONAL, WRITE_BACK};
 use columen_hal::paging::{self, Pages, Use, HUGE};
 use columen_hal::ram::Words;
@@ -106,11 +107,40 @@ struct Model {
     sticky: u64,
     /// The units read their commands and answer nothing.
     mute: bool,
+    /// The I/O interrupt controllers by the address of their page.
+    chips: BTreeMap<u64, Chip>,
     /// How many looks at its status a unit that was reading commands
     /// takes to stop once it is switched off.
     winds: u32,
     /// How many of them are left.
     winding: u32,
+}
+
+/// An I/O interrupt controller: the word that is chosen, its words,
+/// and bits of one word that stay set whatever is written.
+#[derive(Default, Clone)]
+struct Chip {
+    chosen: u32,
+    words: BTreeMap<u32, u32>,
+    stuck: Option<(u32, u32)>,
+}
+
+impl Chip {
+    /// As the firmware leaves one with `pins` pins: each unmasked,
+    /// to a processor.
+    fn with_pins(pins: u32) -> Chip {
+        let mut words = BTreeMap::new();
+        words.insert(1, (pins - 1) << 16 | 0x20);
+        for pin in 0..pins {
+            words.insert(0x10 + 2 * pin, 0x8000 | (0x30 + pin));
+            words.insert(0x11 + 2 * pin, 1 << 24);
+        }
+        Chip {
+            chosen: 0,
+            words,
+            stuck: None,
+        }
+    }
 }
 
 const UNIT_CONTROL: u64 = 0x18;
@@ -144,6 +174,12 @@ impl Wires {
     fn get(&self, at: u64, n: u8) -> u64 {
         let stores = self.memory.stores.borrow().len();
         let mut m = self.model.borrow_mut();
+        if let Some(chip) = m.chips.get(&(at & !0xfff)) {
+            assert_eq!((at & 0xfff, n), (0x10, 4), "a controller's word is read");
+            let value = u64::from(*chip.words.get(&chip.chosen).unwrap_or(&0));
+            m.made.push(('r', at, n, value, stores));
+            return value;
+        }
         let value = (0..u64::from(n)).fold(0, |v, i| {
             v | u64::from(*m.config.get(&(at + i)).unwrap_or(&0xff)) << (8 * i)
         });
@@ -154,6 +190,18 @@ impl Wires {
         let stores = self.memory.stores.borrow().len();
         let mut m = self.model.borrow_mut();
         m.made.push(('w', at, n, value, stores));
+        if let Some(chip) = m.chips.get_mut(&(at & !0xfff)) {
+            assert_eq!(n, 4, "a controller's registers are four bytes");
+            match at & 0xfff {
+                0 => chip.chosen = value as u32,
+                0x10 => {
+                    let stuck = chip.stuck.filter(|s| s.0 == chip.chosen).map_or(0, |s| s.1);
+                    chip.words.insert(chip.chosen, value as u32 | stuck);
+                }
+                other => panic!("a controller has no register at {other:#x}"),
+            }
+            return;
+        }
         let kept = if m.deaf.contains(&at) {
             let old = (0..u64::from(n)).fold(0, |v, i| {
                 v | u64::from(*m.config.get(&(at + i)).unwrap_or(&0xff)) << (8 * i)
@@ -171,13 +219,23 @@ impl Wires {
             m.config.insert(at + i, (kept >> (8 * i)) as u8);
         }
     }
+    /// Every write but those to an I/O interrupt controller.
     fn writes(&self) -> Vec<(u64, u8, u64, usize)> {
         let m = self.model.borrow();
         m.made
             .iter()
-            .filter(|a| a.0 == 'w')
+            .filter(|a| a.0 == 'w' && !m.chips.contains_key(&(a.1 & !0xfff)))
             .map(|a| (a.1, a.2, a.3, a.4))
             .collect()
+    }
+    /// Whether an access was to an I/O interrupt controller, or the
+    /// masking of the two old ones.
+    fn of_pins(&self, access: &(char, u64, u8, u64, usize)) -> bool {
+        access.0 == 'p' || self.model.borrow().chips.contains_key(&(access.1 & !0xfff))
+    }
+    /// The words of the controller at `at` as they are now.
+    fn chip(&self, at: u64) -> BTreeMap<u32, u32> {
+        self.model.borrow().chips[&at].words.clone()
     }
 }
 
@@ -254,6 +312,11 @@ struct Machine {
     memory: Memory,
     /// The devices' registers.
     wires: Wires,
+    /// What the masks of the two old interrupt controllers read
+    /// once they were told to mask every line.
+    old: [u8; 2],
+    /// The vector a test image has pins opened to.
+    opened: Option<u8>,
     /// Whether this is a build that runs without an IOMMU.
     without_iommu: bool,
     direct: u64,
@@ -474,6 +537,15 @@ impl Platform for Machine {
     }
     fn without_iommu(&self) -> bool {
         self.without_iommu
+    }
+    fn old_controllers(&mut self) -> [u8; 2] {
+        let stores = self.memory.stores.borrow().len();
+        let mut m = self.wires.model.borrow_mut();
+        m.made.push(('p', 0, 0, 0, stores));
+        self.old
+    }
+    fn opened_pins(&self) -> Option<u8> {
+        self.opened
     }
     fn direct(&self) -> u64 {
         self.direct
@@ -768,6 +840,20 @@ fn upper_half(memory: &Memory) -> Vec<u64> {
         .collect()
 }
 
+/// The kernel's half as it is now, which is as it was `before` the
+/// boot but for the one entry the device region hangs at: the boot
+/// made that.
+fn kept_half(memory: &Memory, before: &[u64]) -> Vec<u64> {
+    let devices = (paging::DEVICES >> 39 & 0xff) as usize;
+    let mut now = upper_half(memory);
+    assert_eq!(before[devices], 0);
+    assert_ne!(now[devices], 0);
+    let made = std::mem::take(&mut now[devices]);
+    assert_eq!(now, before);
+    now[devices] = made;
+    now
+}
+
 /// The one entry of the loader's tables the kernel writes after it
 /// has emptied the lower half: where its own region hangs, in the
 /// table the image's addresses are in.
@@ -801,11 +887,19 @@ fn machine_with_tables_at(map: &[Region], processors: u8, acpi: u64) -> Machine 
     }
     tables(&memory, map);
     firmware_at(&memory, acpi, processors, true, &[]);
+    let wires = Wires {
+        memory: memory.clone(),
+        model: Rc::default(),
+    };
+    wires
+        .model
+        .borrow_mut()
+        .chips
+        .insert(IO_APIC, Chip::with_pins(24));
     Machine {
-        wires: Wires {
-            memory: memory.clone(),
-            model: Rc::default(),
-        },
+        wires,
+        old: [0xff; 2],
+        opened: None,
         without_iommu: true,
         memory,
         direct: DIRECT,
@@ -897,7 +991,7 @@ fn a_usual_machine_boots_to_a_kernel_with_its_first_objects() {
     for i in 0..256 {
         assert_eq!(m.memory.load(ROOT_TABLE + i * 8), 0, "entry {i}");
     }
-    assert_eq!(upper_half(&m.memory), upper);
+    let upper = kept_half(&m.memory, &upper);
     assert_eq!(m.reloads, 1);
     assert_eq!(m.stores_at_reload, 256);
     // EFER, CR4, CR0, then XCR0 and the supervisor state register,
@@ -968,7 +1062,13 @@ fn a_usual_machine_boots_to_a_kernel_with_its_first_objects() {
         .filter(|at| *at == own_region_entry(&m.memory))
         .collect();
     assert_eq!(own.len(), 1);
-    for at in stores.iter().skip(256).filter(|at| !own.contains(at)) {
+    let devices = ROOT_TABLE + (paging::DEVICES >> 39 & 0x1ff) * 8;
+    assert_ne!(m.memory.load(devices), 0);
+    for at in stores
+        .iter()
+        .skip(256)
+        .filter(|at| !own.contains(at) && **at != devices)
+    {
         assert!(free.holds(*at, 8), "a store to {at:x}");
         assert!(seen.iter().all(|(s, e)| at < s || at >= e), "{at:x}");
     }
@@ -1189,7 +1289,7 @@ fn tables_the_firmware_keeps_in_reserved_memory_are_read_through_a_window_that_i
         "{log}"
     );
     assert!(window_entries(&m.memory).iter().all(|e| *e == 0));
-    assert_eq!(upper_half(&m.memory), upper);
+    kept_half(&m.memory, &upper);
     let tables = Loader {
         memory: m.memory.clone(),
         next: 0,
@@ -1642,7 +1742,7 @@ fn what_the_firmwares_tables_name_is_kept_out_of_the_memory_handed_on() {
     // not bus 0 and bus 3, though a page of 2 MiB would hold them.
     assert!(
         log.contains(
-            "registers of 1 iommus and 1 config spaces mapped for the kernel alone, 640 pages, uncached"
+            "columen: kernel's registers: 1 iommus, 1 config spaces, 1 pin controllers, 641 pages\n"
         ),
         "{log}"
     );
@@ -1659,9 +1759,11 @@ fn what_the_firmwares_tables_name_is_kept_out_of_the_memory_handed_on() {
         (IOMMU - 0x1000, false),
         (IOMMU, true),
         (IOMMU + 0x7_f000, true),
-        (IOMMU + 0x8_0000, false),
         (LOCAL_APIC, false),
-        (IO_APIC, false),
+        // The interrupt controller's page follows the unit's
+        // registers on this machine.
+        (IO_APIC, true),
+        (IO_APIC + 0x1000, false),
         (ASKED, false),
     ] {
         let found = paging::walk(&l, ROOT_TABLE, paging::DEVICES + at);
@@ -1780,6 +1882,12 @@ fn a_smoke_build_says_what_it_runs_without_and_waives_nothing_else() {
         }
         fn without_iommu(&self) -> bool {
             self.0.without_iommu()
+        }
+        fn old_controllers(&mut self) -> [u8; 2] {
+            self.0.old_controllers()
+        }
+        fn opened_pins(&self) -> Option<u8> {
+            self.0.opened_pins()
         }
         fn direct(&self) -> u64 {
             self.0.direct()
@@ -1957,6 +2065,12 @@ fn a_processor_without_random_numbers_stops_the_boot() {
             }
             fn without_iommu(&self) -> bool {
                 self.0.without_iommu()
+            }
+            fn old_controllers(&mut self) -> [u8; 2] {
+                self.0.old_controllers()
+            }
+            fn opened_pins(&self) -> Option<u8> {
+                self.0.opened_pins()
             }
             fn direct(&self) -> u64 {
                 self.0.direct()
@@ -5251,6 +5365,12 @@ fn ranges_that_do_not_take_leave_the_processor_out() {
         fn without_iommu(&self) -> bool {
             self.0.without_iommu()
         }
+        fn old_controllers(&mut self) -> [u8; 2] {
+            self.0.old_controllers()
+        }
+        fn opened_pins(&self) -> Option<u8> {
+            self.0.opened_pins()
+        }
         fn direct(&self) -> u64 {
             self.0.direct()
         }
@@ -5657,7 +5777,7 @@ fn the_iommu_is_on_with_every_device_blocked_before_anything_is_handed_out() {
     let config_writes: Vec<_> = made
         .iter()
         .enumerate()
-        .filter(|(_, a)| a.0 == 'w' && a.2 != 8)
+        .filter(|(_, a)| a.0 == 'w' && a.2 != 8 && !m.wires.of_pins(a))
         .collect();
     assert!(!config_writes.is_empty());
     for (i, a) in &config_writes {
@@ -6060,6 +6180,150 @@ fn a_function_is_kept_under_every_number_it_speaks_under_for_every_unit() {
     );
 }
 
+/// No pin can interrupt between the firmware and the IOMMU's first
+/// answer (review finding C-H5-25): both old controllers, then every
+/// pin of the I/O interrupt controller, are masked and read back
+/// before a unit is touched, whatever the firmware left; and a pin
+/// that is not known to be masked stops the boot with no unit
+/// touched.
+#[test]
+fn every_pin_is_masked_before_an_iommu_is_touched() {
+    let mut m = one_iommu();
+    m.wires
+        .model
+        .borrow_mut()
+        .registers
+        .insert(IOMMU_UNIT + UNIT_CONTROL, 0x1001);
+    let (r, log) = run(&mut m);
+    r.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
+    assert!(
+        log.contains(
+            "columen: 24 pins of 1 interrupt controllers masked and read back, and both old controllers\n"
+        ),
+        "{log}"
+    );
+    assert!(!log.contains("TEST: pins"), "{log}");
+    let chip = m.wires.chip(IO_APIC);
+    for pin in 0..24u32 {
+        assert_eq!(
+            (chip[&(0x10 + 2 * pin)], chip[&(0x11 + 2 * pin)]),
+            (0x1_0000, 0),
+            "pin {pin}"
+        );
+    }
+    let made = m.wires.model.borrow().made.clone();
+    let old: Vec<usize> = (0..made.len()).filter(|i| made[*i].0 == 'p').collect();
+    let pins: Vec<usize> = (0..made.len())
+        .filter(|i| made[*i].0 != 'p' && m.wires.of_pins(&made[*i]))
+        .collect();
+    let unit = (0..made.len())
+        .find(|i| made[*i].0 == 'w' && made[*i].1 & !0x7_ffff == IOMMU_UNIT)
+        .expect("the unit is written");
+    assert_eq!(old.len(), 1);
+    // A word is chosen and written twice for each pin, and chosen
+    // and read twice; and once for how many pins there are.
+    assert_eq!(pins.len(), 2 + 24 * 8);
+    assert!(old[0] < pins[0] && *pins.last().unwrap() < unit);
+
+    // A test image's pins are opened when the unit is on and has
+    // answered, and at no other time.
+    let mut m = one_iommu();
+    m.opened = Some(0x56);
+    let (r, log) = run(&mut m);
+    r.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
+    assert!(
+        log.contains("columen: TEST: pins 16 to 23 opened to vector 86 after the iommus were on\n"),
+        "{log}"
+    );
+    let chip = m.wires.chip(IO_APIC);
+    for pin in 0..24u32 {
+        let open = (16..24).contains(&pin);
+        assert_eq!(
+            (chip[&(0x10 + 2 * pin)], chip[&(0x11 + 2 * pin)]),
+            (if open { 0x56 } else { 0x1_0000 }, 0),
+            "pin {pin}"
+        );
+    }
+    let made = m.wires.model.borrow().made.clone();
+    let opened = (0..made.len())
+        .find(|i| made[*i].0 == 'w' && made[*i].1 == IO_APIC + 0x10 && made[*i].3 == 0x56)
+        .expect("a pin is opened");
+    // The unit's last register write is the tail that has it read
+    // the wait; the answer is read from memory after it.
+    let last = (0..made.len())
+        .rfind(|i| made[*i].0 == 'w' && made[*i].1 & !0x7_ffff == IOMMU_UNIT)
+        .unwrap();
+    assert_eq!(made[last].1, IOMMU_UNIT + UNIT_TAIL);
+    assert!(last < opened);
+    // Without an IOMMU nothing is opened: a pin's interrupt would
+    // arrive.
+    let mut m = machine(&usual_map(), 2);
+    m.opened = Some(0x56);
+    let (r, log) = run(&mut m);
+    r.unwrap_or_else(|e| panic!("{e:?}\n{log}"));
+    assert!(!log.contains("TEST: pins"), "{log}");
+    assert_eq!(m.wires.chip(IO_APIC)[&0x30], 0x1_0000);
+
+    // A pin that stays open; one that keeps where it goes; a
+    // controller that says it has more pins than one can.
+    for (stuck, pin, words) in [
+        ((0x10 + 2 * 3, 0x31), 3, (0x1_0031, 0)),
+        ((0x11 + 2 * 23, 1 << 24), 23, (0x1_0000, 1 << 24)),
+    ] {
+        let mut m = one_iommu();
+        m.wires
+            .model
+            .borrow_mut()
+            .chips
+            .get_mut(&IO_APIC)
+            .unwrap()
+            .stuck = Some(stuck);
+        let (r, log) = run(&mut m);
+        assert_eq!(
+            r.err(),
+            Some(Stopped::Pins(ioapic::Refused::Open(
+                IO_APIC, pin, words.0, words.1
+            ))),
+            "{log}"
+        );
+        assert!(
+            log.contains("columen: STOP a pin is not known to be masked"),
+            "{log}"
+        );
+        assert!(m.wires.writes().is_empty());
+    }
+    let mut m = one_iommu();
+    m.wires
+        .model
+        .borrow_mut()
+        .chips
+        .insert(IO_APIC, Chip::with_pins(200));
+    let (r, _) = run(&mut m);
+    assert_eq!(
+        r.err(),
+        Some(Stopped::Pins(ioapic::Refused::Pins(IO_APIC, 200)))
+    );
+    assert!(m.wires.writes().is_empty());
+
+    // A line of an old controller that does not read back masked:
+    // no pin and no unit is touched.
+    let mut m = one_iommu();
+    m.old = [0xff, 0xfb];
+    let (r, log) = run(&mut m);
+    assert_eq!(
+        r.err(),
+        Some(Stopped::OldControllers([0xff, 0xfb])),
+        "{log}"
+    );
+    assert!(
+        log.contains("columen: STOP the old interrupt controllers' masks read [ff, fb]"),
+        "{log}"
+    );
+    let made = m.wires.model.borrow().made.clone();
+    assert!(made.iter().all(|a| a.0 == 'p' || !m.wires.of_pins(a)));
+    assert!(m.wires.writes().is_empty());
+}
+
 /// With two units that were both on, both are off before either is
 /// given a table, and each gets memory of its own.
 #[test]
@@ -6200,7 +6464,8 @@ fn an_iommu_that_cannot_be_relied_on_stops_the_boot() {
     ivrs.extend_from_slice(&ivhd(IOMMU_UNIT, 2, (0, 0xffff)));
     firmware_with(&m.memory, 2, true, &[table(b"IVRS", &ivrs)]);
     assert_eq!(stopped(&mut m), Why::NoConfigSpace);
-    assert!(m.wires.model.borrow().made.is_empty());
+    let made = m.wires.model.borrow().made.clone();
+    assert!(made.iter().all(|a| m.wires.of_pins(a)), "{made:x?}");
 }
 
 /// A machine without an IOMMU does not boot the kernel. A build for
@@ -6227,7 +6492,10 @@ fn a_machine_without_an_iommu_boots_only_a_build_that_says_so() {
         "{log}"
     );
     assert_eq!(b.facts.started, None);
-    assert!(m.wires.model.borrow().made.is_empty());
+    // The pins are masked all the same, and nothing else is touched.
+    let made = m.wires.model.borrow().made.clone();
+    assert!(made.iter().all(|a| m.wires.of_pins(a)), "{made:x?}");
+    assert!(m.wires.chip(IO_APIC)[&0x10] == 0x1_0000 && m.wires.chip(IO_APIC)[&0x3e] == 0x1_0000);
 
     let mut m = one_iommu();
     m.without_iommu = true;

@@ -22,6 +22,8 @@ use columen_hal::devices;
 use columen_hal::extended::{self, Extended};
 use columen_hal::features::{self, control};
 use columen_hal::handover::{self, Handover};
+use columen_hal::ioapic;
+use columen_hal::legacy;
 use columen_hal::memory::{self, Block, Free, PAGE};
 use columen_hal::paging;
 use columen_hal::ram::{Firmware, Ram, Windowed, Words};
@@ -57,6 +59,18 @@ pub trait Platform: Extended {
     /// whatever this says.
     fn without_iommu(&self) -> bool {
         false
+    }
+    /// Set the two old interrupt controllers up and mask every line
+    /// of both (`columen_hal::legacy::quiet`): what the mask of each
+    /// reads afterwards.
+    fn old_controllers(&mut self) -> [u8; 2];
+    /// For a test image alone: the vector to which pins 16 to 23 of
+    /// the first I/O interrupt controller are unmasked once the
+    /// IOMMUs are on and have answered, so that a device's pin
+    /// interrupt is seen to be refused. The kernel proper uses no
+    /// pin and says `None`.
+    fn opened_pins(&self) -> Option<u8> {
+        None
     }
     /// Physical memory, below the bound the loader mapped.
     fn words(&self) -> Self::Words;
@@ -201,6 +215,12 @@ pub enum Stopped {
     NoIommu,
     /// The IOMMUs could not be used.
     Iommu(iommu::Why),
+    /// A pin of an I/O interrupt controller is not known to be
+    /// masked.
+    Pins(ioapic::Refused),
+    /// A line of the two old interrupt controllers is not known to
+    /// be masked: what the mask of each reads.
+    OldControllers([u8; 2]),
 }
 
 /// What a boot that reached its end made.
@@ -715,7 +735,8 @@ pub fn boot<P: Platform>(
         bytes: PAGE,
     }; MOST_OWNED];
     let mut owned_count = 1usize;
-    let driven = devices::Driven::of(config.as_ref(), iommus.as_ref());
+    let driven =
+        devices::Driven::of(config.as_ref(), iommus.as_ref()).with_pins(processors.io_apics());
     let mut reached = [(0u64, 0u64); MOST_OWNED];
     let mut reached_count = 0usize;
     {
@@ -728,14 +749,12 @@ pub fn boot<P: Platform>(
             owned_count = owned_count.saturating_add(1);
             Ok(())
         };
-        for io in processors.io_apics() {
-            own(u64::from(io.address), PAGE)?;
-        }
-        // Of these the kernel reaches two kinds through its device
-        // region (design point H5-15): the units it drives at every
-        // unmap, and configuration space, which it reads again
-        // whenever a device is given out. One list says which, and
-        // is what is mapped there and what an access is held to.
+        // All of these the kernel reaches through its device region
+        // (design point H5-15): the units it drives at every unmap,
+        // configuration space, which it reads again whenever a
+        // device is given out, and the I/O interrupt controllers,
+        // whose pins it masks. One list says which, and is what is
+        // mapped there and what an access is held to.
         for (base, bytes) in driven.ranges() {
             let place = reached.get_mut(reached_count).ok_or(Stopped::NoMemory)?;
             *place = (base, bytes);
@@ -938,9 +957,10 @@ pub fn boot<P: Platform>(
     }
     if made.devices != 0 {
         say!(
-            "columen: registers of {} iommus and {} config spaces mapped for the kernel alone, {} pages, uncached",
-            iommus.map_or(0, |i| i.units().len()),
-            config.map_or(0, |c| c.ranges().len()),
+            "columen: kernel's registers: {} iommus, {} config spaces, {} pin controllers, {} pages",
+            driven.units().len(),
+            driven.spaces().len(),
+            driven.pins().len(),
             made.devices
         );
     }
@@ -991,6 +1011,35 @@ pub fn boot<P: Platform>(
         }
     }
 
+    // 6a. No pin interrupts before an IOMMU judges it (C-H5-25):
+    // every pin of every I/O interrupt controller and every line of
+    // the two old ones is masked and read back before a unit is
+    // touched. This processor takes no interrupt here: it has taken
+    // none since the loader, and takes the first when it idles or
+    // leaves for a program.
+    let old = p.old_controllers();
+    if old != [legacy::ALL; 2] {
+        say!("columen: STOP the old interrupt controllers' masks read {old:x?}");
+        return Err(Stopped::OldControllers(old));
+    }
+    let mut masked = 0u32;
+    {
+        let mut reach = devices::Reach::new(p.devices(), driven);
+        for controller in driven.pins() {
+            match ioapic::mask_all(&mut reach, *controller) {
+                Ok(pins) => masked = masked.saturating_add(pins),
+                Err(why) => {
+                    say!("columen: STOP a pin is not known to be masked: {why:x?}");
+                    return Err(Stopped::Pins(why));
+                }
+            }
+        }
+    }
+    say!(
+        "columen: {masked} pins of {} interrupt controllers masked and read back, and both old controllers",
+        driven.pins().len()
+    );
+
     // 6b. The IOMMUs, on this processor alone and before anything
     // is handed out: every device blocked, or no boot.
     let started = match iommus.as_ref().filter(|i| !i.units().is_empty()) {
@@ -1037,6 +1086,21 @@ pub fn boot<P: Platform>(
                             "columen: an iommu's registers are at {:#x}, its table at {:#x}",
                             unit.registers,
                             unit.table
+                        );
+                    }
+                    // Only now, and only in a test image: every
+                    // unit is on, was told to forget, and answered.
+                    if let (Some(vector), Some(controller)) =
+                        (p.opened_pins(), driven.pins().first())
+                    {
+                        for pin in 16..24 {
+                            if let Err(why) = ioapic::open(&mut reach, *controller, pin, vector) {
+                                say!("columen: STOP pin {pin} was not opened: {why:x?}");
+                                return Err(Stopped::Pins(why));
+                            }
+                        }
+                        say!(
+                            "columen: TEST: pins 16 to 23 opened to vector {vector} after the iommus were on"
                         );
                     }
                     Some(started)

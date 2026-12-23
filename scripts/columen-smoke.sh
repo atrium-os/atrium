@@ -19,7 +19,7 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin columen-smoke 134
+gate_begin columen-smoke 137
 
 OVMF_DIR="${OVMF_DIR:-/usr/share/OVMF}"
 QEMU="${COLUMEN_QEMU:-qemu-system-x86_64}"
@@ -91,6 +91,13 @@ boot() {
 
 has() { grep -a -c -- "$1" "$RUN/serial.log" || true; }
 line() { grep -a -- "$1" "$RUN/serial.log" | head -1; }
+# Whether the first line that has the first words comes before the
+# first that has the second, both being there.
+before() {
+    a="$(where "$1")"
+    b="$(where "$2")"
+    [ -n "$a" ] && [ -n "$b" ] && [ "$a" -lt "$b" ] && echo 1 || echo 0
+}
 # The number of the first line that has the words, or nothing.
 where() { grep -a -n -- "$1" "$RUN/serial.log" | head -1 | cut -d: -f1; }
 # 1 if the first words are on one line only and the second words
@@ -118,7 +125,12 @@ check "the firmware's tables list the processors the machine has" 1 \
 # The machine's one range of configuration space is in the kernel's
 # device region (no IOMMU in this machine yet).
 check "configuration space was mapped for the kernel alone" 1 \
-    "$(has '^columen: registers of 0 iommus and 1 config spaces mapped for the kernel alone, [0-9]* pages, uncached')"
+    "$(has "^columen: kernel's registers: 0 iommus, 1 config spaces, 1 pin controllers, [0-9]* pages")"
+# Every pin of the machine's interrupt controllers is masked by the
+# kernel itself, whatever the firmware left (review finding C-H5-25);
+# without an IOMMU none is opened again.
+check "every pin of the interrupt controller and both old controllers were masked and read back" 1,0 \
+    "$(has '^columen: 24 pins of 1 interrupt controllers masked and read back, and both old controllers$'),$(has '^columen: TEST: pins')"
 check "this machine has no IOMMU, and the smoke build says what that means" 1 \
     "$(has '^columen: NO IOMMU: a device that may start transfers writes where it likes$')"
 check "without an IOMMU the loader took bus mastering all the same, before and after the firmware" 2 \
@@ -313,6 +325,13 @@ check "the kernel switched the IOMMU on with every device blocked, and it answer
     "$(has '^columen: 1 iommus on, every device blocked; [0-9]* were on and went off first; answered at look [0-9]*$')"
 check "every function is behind it, none may start transfers, each is in a group" 1 \
     "$(has '^columen: [1-9][0-9]* functions behind them, none may start transfers, in [1-9][0-9]* groups$')"
+# No pin could interrupt between the firmware and the unit's first
+# answer: all were masked before the unit was touched, and the test's
+# own pins are opened only when it is on and has answered.
+check "the pins were masked before the IOMMU was switched on" 1 \
+    "$(before '^columen: 24 pins of 1 interrupt controllers masked and read back, and both old controllers$' '^columen: 1 iommus on, every device blocked')"
+check "the test's pins were opened after the IOMMU had answered" 1 \
+    "$(before '^columen: 1 iommus on, every device blocked' '^columen: TEST: pins 16 to 23 opened to vector 86 after the iommus were on$')"
 check "the kernel did not say it runs without an IOMMU, and nothing stopped" 0 "$(has 'NO IOMMU: \|STOP')"
 # The first group's device is issued, put behind a domain with a top
 # table, taken away and put back, and goes with the domain: each call

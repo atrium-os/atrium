@@ -1357,6 +1357,28 @@ the review.
   use after it was on with every entry blocked, and a pin interrupt
   arrived. On a real unit the same holds for whatever it read while
   the firmware had it on.
+- *No pin interrupts before a unit judges it (C-H5-25).* On the boot
+  core, before any unit is touched, the kernel sets up and masks the
+  two old interrupt controllers and reads both masks back, then masks
+  every pin of every I/O interrupt controller the firmware names
+  (`hal/src/ioapic.rs`: the masked word of a pin first, then the word
+  that says where it would go, both read back; a controller that says
+  it has more than 120 pins cannot be). A line or pin that does not
+  read back masked stops the boot with no unit touched. The firmware
+  leaves pins open, and from the moment a unit that was on goes off
+  until it is on with the kernel's tables nobody judges an interrupt;
+  under a hypervisor a route made then goes on being used (Q-37). The
+  boot core takes no interrupt in that time: it has taken none since
+  the loader and takes the first when it idles or leaves for a
+  program. The controllers' pages are in the list of what the kernel
+  drives (`devices::Driven`), mapped in its device region and kept
+  from everybody else; of each page `Reach` lets through the two
+  registers and no more. This is done on a machine without an IOMMU
+  too. The kernel proper opens no pin again. A test image (`pins`,
+  in every smoke image and `--test-pins`) opens pins 16 to 23 after
+  every unit is on, was told to forget and has answered: the loader
+  used to open them before the kernel ran, which is what showed
+  C-H5-24 and then hid behind Q-37.
 - Still open here (C-H5-9): the group's path is not read again at
   `Attach` (H5-14).
 - *A group is issued again only when the IOMMU has answered.* The kernel

@@ -72,12 +72,10 @@ for arg in "$@"; do
             NAME="test"
             ;;
         --test-pins)
-            # The test image in a loader that unmasks the pins of PCI
-            # devices at an emulator's I/O interrupt controller: for
-            # the test of a pin interrupt under a hypervisor. Not for
-            # a real machine.
-            FEATURES="--features test"
-            LOADER_FEATURES="--features pins"
+            # The test image whose boot unmasks the pins of PCI
+            # devices once the IOMMUs are on: for the test of a pin
+            # interrupt under a hypervisor.
+            FEATURES="--features test,pins"
             NAME="test-pins"
             ;;
         --test-no-iommu)

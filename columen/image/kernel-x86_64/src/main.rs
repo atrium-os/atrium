@@ -80,6 +80,14 @@ impl columen_hal::extended::Extended for Machine {
     }
 }
 
+/// The vector a test image has the pins of PCI devices opened to
+/// once the IOMMUs are on. No handler is behind it: an interrupt
+/// that arrives there stops the kernel, and none is to arrive.
+const PIN_VECTOR: u8 = 0x56;
+
+#[cfg(all(feature = "pins", not(feature = "test")))]
+compile_error!("`pins` is for test images: the kernel proper opens no pin");
+
 impl Platform for Machine {
     type Words = Direct;
     type Raw = columen_arch_x86_64::Devices;
@@ -99,6 +107,12 @@ impl Platform for Machine {
     }
     fn without_iommu(&self) -> bool {
         cfg!(feature = "no-iommu")
+    }
+    fn old_controllers(&mut self) -> [u8; 2] {
+        columen_hal::legacy::quiet(&mut self.core.io())
+    }
+    fn opened_pins(&self) -> Option<u8> {
+        cfg!(feature = "pins").then_some(PIN_VECTOR)
     }
     fn direct(&self) -> u64 {
         self.core.direct()
@@ -385,9 +399,8 @@ fn start_others(local: &mut Local, serial: &mut Serial<Io>) {
     let facts = local.facts;
     // Nothing comes from the old interrupt controllers: their pin
     // is masked at this core's controller, and every line at their
-    // own, after a set-up that puts the one interrupt they can
-    // still raise where the kernel knows it.
-    columen_hal::legacy::quiet(&mut local.hw.cpu().io());
+    // own since the boot, after a set-up that puts the one interrupt
+    // they can still raise where the kernel knows it.
     if facts.processors <= 1 {
         return;
     }

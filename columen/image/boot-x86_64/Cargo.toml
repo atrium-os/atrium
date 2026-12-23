@@ -16,12 +16,7 @@ bench = false
 # For an emulator that lacks some of what the kernel needs: see
 # columen_hal::features::SMOKE_WAIVED. Goes with the kernel image's
 # feature of the same name.
-smoke = ["pins"]
-# A loader that unmasks the pins of PCI devices at an emulated
-# machine's I/O interrupt controller, for the test of a pin interrupt
-# (hardware layer design H5-9). For an emulator only: it writes to
-# where that emulator's controller is.
-pins = []
+smoke = []
 # A smoke loader that calls the memory of ACPI's tables reserved, in
 # the map it hands over and in the tables it builds: the kernel then
 # reads the firmware's tables through its window, as on a machine
