@@ -369,6 +369,8 @@ pub enum Error {
     NotAccepted,
     /// `Send` found no receiver waiting.
     NotReady,
+    /// The wait's deadline passed before what it waited for came.
+    TimedOut,
     /// The other side of a call or receive is gone: the endpoint or the
     /// Reply object was destroyed.
     PeerGone,
@@ -567,6 +569,13 @@ pub(crate) struct Obj {
     pub(crate) wait: Option<crate::wait::Wait>,
     /// Thread: how its last wait ended.
     pub(crate) answer: Option<Result<u64, Error>>,
+    /// Thread: the deadline of the wait it is in, if that has one,
+    /// and the wait's number among all waits with a deadline
+    /// (smaller began earlier). `None` whenever it does not wait.
+    pub(crate) until: Option<(u64, u64)>,
+    /// Thread: the core whose timer its deadline is on when it is
+    /// bound to no SchedContext: the core of the last one it had.
+    pub(crate) timed: u8,
     /// Reply: the thread it holds and when that was made: a receiver
     /// waiting with it, or a caller to be answered. Notification: the
     /// one thread waiting there.
@@ -636,6 +645,8 @@ impl Obj {
         revoking: None,
         wait: None,
         answer: None,
+        until: None,
+        timed: 0,
         holds: None,
         signalled: 0,
         attached: None,
@@ -754,6 +765,10 @@ pub struct State<const OBJS: usize, const CN: usize> {
     /// written, and states of worlds that never ask for them do not
     /// differ by them.
     pub(crate) queues: bool,
+    /// The count of the time counter ([`State::advance`]).
+    pub(crate) time: u64,
+    /// The next number to give a wait with a deadline.
+    pub(crate) timed_waits: u64,
 }
 
 impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
@@ -819,6 +834,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             handler_cores: crate::irq::MOST_CORES_U8,
             turn: 0,
             queues: false,
+            time: 0,
+            timed_waits: 0,
         };
         *s.obj_mut(Self::ROOT_CNODE)? = Obj {
             kind: Some(Kind::CNode),

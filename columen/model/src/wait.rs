@@ -256,6 +256,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         }
         let t = self.obj_mut(thread)?;
         t.wait = None;
+        t.until = None;
         t.answer = Some(Err(why));
         self.woke(thread)?;
         Ok(())
@@ -562,6 +563,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 }
                 let r = self.obj_mut(receiver)?;
                 r.wait = None;
+                r.until = None;
                 r.answer = Some(Ok(badge));
                 self.woke(receiver)?;
                 self.obj_mut(reply.0)?.holds = Some((caller, born));
@@ -714,6 +716,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                     budget = left;
                     let t = self.obj_mut(caller)?;
                     t.wait = None;
+                    t.until = None;
                     t.answer = Some(Err(e));
                     self.woke(caller)?;
                 }
@@ -798,6 +801,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         self.obj_mut(pcap.obj)?.holds = None;
         let c = self.obj_mut(caller)?;
         c.wait = None;
+        c.until = None;
         c.answer = Some(answer);
         self.woke(caller)?;
         Ok(match answer {
@@ -850,6 +854,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         self.obj_mut(reply.0)?.holds = None;
         let r = self.obj_mut(receiver)?;
         r.wait = None;
+        r.until = None;
         r.answer = Some(Ok(badge));
         self.woke(receiver)?;
         Ok(Progress::Done)
