@@ -305,14 +305,19 @@ fn serve(
         } else {
             None
         };
-        let mesh_bytes = set
-            .as_ref()
-            .filter(|s| s.op_id == scene_ops::ATRIUM_CORE_MESH)
-            .map_or(0, |s| s.params.len());
+        let mesh_bytes = if h.op == fresco_3d::DATA {
+            p.len()
+        } else {
+            set.as_ref()
+                .filter(|s| {
+                    s.op_id == scene_ops::ATRIUM_CORE_MESH || s.op_id == fresco_3d::GEOMETRY
+                })
+                .map_or(0, |s| s.params.len())
+        };
         evidence.record(true, h, p, scene.version, mesh_bytes)?;
         let oneway = matches!(
             h.op,
-            control::OP_SCENE_NODE_SET | control::OP_SCENE_NODE_CLEAR
+            control::OP_SCENE_NODE_SET | control::OP_SCENE_NODE_CLEAR | fresco_3d::DATA
         );
         let expected_flags = if oneway { 0 } else { flag::RESPONSE_EXPECTED };
         let reply: Result<Vec<u8>, &str> = if h.opcode_class != CLASS_DISPLAY
@@ -344,6 +349,11 @@ fn serve(
                         }
                         None => scene.invalidate(),
                     }
+                    continue;
+                }
+                fresco_3d::LIMITS if p.is_empty() => Ok(scene.limits().to_wire().to_vec()),
+                fresco_3d::DATA => {
+                    let _ = scene.data(p);
                     continue;
                 }
                 control::OP_SCENE_NODE_CLEAR => {
@@ -799,7 +809,7 @@ mod tests {
         } else {
             flag::IS_RESPONSE
         };
-        assert_eq!(rh.flags, expected_flags);
+        assert_eq!(rh.flags, expected_flags, "{}", String::from_utf8_lossy(rp));
         rp.to_vec()
     }
 
@@ -872,6 +882,107 @@ mod tests {
         payload.extend_from_slice(handle);
         payload.extend_from_slice(&expected_version.to_le_bytes());
         wire_rpc(sock, control::OP_SCENE_FRAME_END, &payload, expect_error)
+    }
+
+    fn wire_data(sock: &mut UnixStream, node_id: u32, stream: u8, bytes: &[u8]) {
+        for chunk in bytes.chunks(4080) {
+            let mut payload = node_id.to_le_bytes().to_vec();
+            payload.push(stream);
+            payload.extend_from_slice(chunk);
+            let h = Header::new(
+                CLASS_DISPLAY,
+                fresco_3d::DATA,
+                0,
+                u32::try_from(payload.len()).unwrap(),
+            );
+            envelope::write_message(sock, h, &payload).unwrap();
+        }
+    }
+
+    #[test]
+    fn worker_wire_reports_limits_and_loads_a_mesh_past_the_old_caps() {
+        use fresco_3d::{
+            GeometryParams, PhysicalCameraParams, PhysicalEnvironmentParams,
+            PhysicalSurfaceParams, CAMERA, ENVIRONMENT, GEOMETRY, LIMITS, STREAM_POSITIONS,
+            STREAM_TRIANGLES, SURFACE,
+        };
+        use std::time::Duration;
+
+        let dir = TestDir::new();
+        let config = Config {
+            extensions: Extensions::default(),
+            path: dir.0.clone(),
+            token: [0x51; 16],
+            generation: 1,
+            limit: 1 << 20,
+        };
+        let evidence = Evidence::open(dir.0.clone()).unwrap();
+        let (mut app, worker) = UnixStream::pair().unwrap();
+        app.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let t = std::thread::spawn(move || {
+            serve_socket(worker, Duration::from_secs(20), config, evidence).unwrap();
+        });
+        let handle: [u8; 24] = wire_rpc(&mut app, HELLO, &[], false).try_into().unwrap();
+
+        let limits = wire_rpc(&mut app, LIMITS, &[], false);
+        assert_eq!(limits.len(), 28);
+        assert_eq!(u32::from_le_bytes(limits[..4].try_into().unwrap()), 1);
+        assert_eq!(u64::from_le_bytes(limits[8..16].try_into().unwrap()), 1 << 20);
+
+        // A 40 x 40 grid: 1,681 vertices and 3,200 triangles, both far past
+        // the 256-vertex and 128-triangle records.
+        let n = 40u32;
+        let mut positions = Vec::new();
+        for y in 0..=n {
+            for x in 0..=n {
+                for v in [x as f32 / n as f32, y as f32 / n as f32, 0.0] {
+                    positions.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+        let mut triangles = Vec::new();
+        for y in 0..n {
+            for x in 0..n {
+                let a = y * (n + 1) + x;
+                for i in [a, a + 1, a + n + 2, a, a + n + 2, a + n + 1] {
+                    triangles.extend_from_slice(&i.to_le_bytes());
+                }
+            }
+        }
+        wire_set(
+            &mut app,
+            1,
+            GEOMETRY,
+            GeometryParams { vertices: (n + 1) * (n + 1), triangles: n * n * 2, streams: 0 },
+        );
+        wire_data(&mut app, 1, STREAM_POSITIONS, &positions);
+        wire_data(&mut app, 1, STREAM_TRIANGLES, &triangles);
+        wire_set(&mut app, 2, SURFACE, PhysicalSurfaceParams { mesh: 1, reflectance: [0.5; 3] });
+        wire_set(&mut app, 3, ENVIRONMENT, PhysicalEnvironmentParams { radiance: [1.; 3] });
+        wire_set(
+            &mut app,
+            4,
+            CAMERA,
+            PhysicalCameraParams {
+                origin: [0.5, 0.5, 1.],
+                lower_left: [0., 0., 0.],
+                horizontal: [1., 0., 0.],
+                vertical: [0., 1., 0.],
+            },
+        );
+        let ack = wire_commit(&mut app, &handle, 0, false);
+        assert_eq!(&ack[..8], &1u64.to_le_bytes());
+
+        // Data for a committed geometry poisons only the transaction it is in.
+        wire_data(&mut app, 1, STREAM_POSITIONS, &positions[..12]);
+        assert_eq!(wire_commit(&mut app, &handle, 1, true), b"invalid");
+        let ack = wire_commit(&mut app, &handle, 1, false);
+        assert_eq!(&ack[..8], &2u64.to_le_bytes());
+
+        // A limits query takes no payload.
+        assert_eq!(wire_rpc(&mut app, LIMITS, &[0], true), b"unsupported");
+        wire_rpc(&mut app, QUIT, &[], false);
+        t.join().unwrap();
     }
 
     #[test]
