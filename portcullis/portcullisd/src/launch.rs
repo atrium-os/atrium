@@ -730,6 +730,19 @@ fn launch_inner(
      * the union's root, so the app can make its own /var, /tmp and $HOME
      * there (the signed tree's folders stay root's); outside, nobody but
      * root and the app reads it, other apps of the same person included. */
+    // An overlay an earlier uid of this app made (the registry gave the
+    // app a new uid): its files become this uid's, or the app can't read
+    // its own data.
+    {
+        use std::os::unix::fs::MetadataExt;
+        let old = fs::symlink_metadata(&overlay_dir).map(|m| m.uid()).unwrap_or(app_uid);
+        if old != app_uid && old != 0 {
+            match portcullis_overlay::rehome::rehome(&overlay_dir, old, app_uid) {
+                Ok(r) => eprintln!("portcullisd: {app_id}'s data moved from uid {old} to {app_uid}: {} entries, {} hard-linked files left", r.moved, r.linked),
+                Err(e) => return Err(LaunchError::Failed("mount", format!("move {} from uid {old}: {e}", overlay_dir.display()))),
+            }
+        }
+    }
     std::os::unix::fs::chown(&overlay_dir, Some(app_uid), Some(app_uid))
         .and_then(|_| fs::set_permissions(&overlay_dir, fs::Permissions::from_mode(0o700)))
         .map_err(|e| LaunchError::Failed("mount",

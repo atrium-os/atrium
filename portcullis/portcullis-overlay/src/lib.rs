@@ -41,6 +41,7 @@
 
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+pub mod rehome;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;

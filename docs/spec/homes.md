@@ -65,6 +65,12 @@ runs as the person, the home is **storage only**:
 - `.atrium` is root's so that nothing (the person's own uid included, should
   anything ever run as it) can swap an app's folder for a link.
 
+**A new uid for an app** (its registry line was lost): at launch, before the
+overlay is the new uid's, every entry the old uid owned in it becomes the new
+uid's (`portcullis_overlay::rehome`: no link followed, one file system, other
+uids' entries untouched, a hard-linked file left as it is, since it could be
+someone else's file under the app's name).
+
 ## 3. Per-app data under the home
 
 Today an app's persistent state is one overlay volume per app id at
