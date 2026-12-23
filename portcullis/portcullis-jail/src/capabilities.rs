@@ -208,11 +208,14 @@ pub fn apply_all(
     // an IDE asks for workspace picks and commands (`workspace-exec`).
     // System Monitor asks Usage and QuitApp (`app-usage`), which portcullisd
     // answers only for the system-granted Monitor.
+    // An app that opens a file it holds in the person's apps
+    // (`open-attachments`: Mail, Archive) sends it as OpenAttachment.
     // Whoever may join Wi-Fi (`network-wifi`: the bar, Settings) may open
     // the network's sign-in window (PortalWindow, atrium-net.md §8.1).
     if (caps.net_fetch == Some(true) || caps.protected_media == Some(true) || caps.removable_files == Some(true)
         || caps.consoles == Some(true) || caps.app_grants == Some(true) || caps.workspaces == Some(true)
-        || caps.workspace_exec == Some(true) || caps.network_wifi == Some(true) || caps.app_usage == Some(true))
+        || caps.workspace_exec == Some(true) || caps.network_wifi == Some(true) || caps.app_usage == Some(true)
+        || caps.open_attachments == Some(true))
         && caps.app_launch != Some(true) {
         apply_app_launch(jc, opts);
     }
@@ -624,6 +627,15 @@ mod tests {
         let mut j = jc();
         let mut caps = Capabilities::default();
         caps.app_usage = Some(true);
+        apply_all(&caps, &mut j, &opts()).expect("apply");
+        assert!(j.mounts.iter().any(|m| m.src == PathBuf::from("/atrium/sockets/portcullis")));
+    }
+
+    #[test]
+    fn open_attachments_reaches_portcullisd() {
+        let mut j = jc();
+        let mut caps = Capabilities::default();
+        caps.open_attachments = Some(true);
         apply_all(&caps, &mut j, &opts()).expect("apply");
         assert!(j.mounts.iter().any(|m| m.src == PathBuf::from("/atrium/sockets/portcullis")));
     }
