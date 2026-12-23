@@ -240,6 +240,69 @@ fn commit_and_ack(
     Ok(Ok(()))
 }
 
+/// Publish the frame of the newest accepted version and tell the owner which
+/// version it shows. A frame that cannot be drawn is skipped; one that cannot
+/// be published ends the worker, as it does for a waiting commit.
+fn present_accepted(
+    scene: &mut Session,
+    frames: &mut u64,
+    evidence: &mut Evidence,
+    replies: &mut impl Write,
+    extensions: &mut Extensions,
+) -> io::Result<()> {
+    let mut display_rgba = None;
+    let result = scene.present(
+        |s, gain, v| extensions.render(s, gain, v),
+        |v, s, graph, px| {
+            if evidence.viewport.is_some() {
+                display_rgba = Some(viewport::encode(px)?);
+            }
+            let mut created = Vec::new();
+            if let Err(e) = evidence.frame(v, s, graph, px, &mut created) {
+                for path in created {
+                    fs::remove_file(path)?;
+                }
+                return Err(e);
+            }
+            Ok(())
+        },
+    );
+    let version = match result {
+        Ok(Some(v)) => v,
+        Ok(None) => return Ok(()),
+        Err("output") => return Err(err("frame publication failed")),
+        Err("device") => return Err(err("physical device submission failed")),
+        Err(_) => return Ok(()),
+    };
+    if let (Some(display), Some(rgba)) = (&mut evidence.viewport, display_rgba) {
+        display.present(version, rgba)?;
+    }
+    *frames = frames.checked_add(1).ok_or(err("frame count"))?;
+    let mut payload = version.to_le_bytes().to_vec();
+    payload.extend(frames.to_le_bytes());
+    send_reply(replies, evidence, fresco_3d::FRAME, 0, &payload, version)
+}
+
+/// Whether a read of `fd` would return now. An error or hangup counts, so
+/// that the read reports it.
+fn input_ready(fd: std::os::fd::RawFd) -> io::Result<bool> {
+    let mut poll = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    loop {
+        // SAFETY: `poll` is one valid pollfd, the count is one, and a zero
+        // timeout returns without blocking.
+        match unsafe { libc::poll(&mut poll, 1, 0) } {
+            0 => return Ok(false),
+            n if n > 0 => return Ok(true),
+            _ => {
+                let e = io::Error::last_os_error();
+                if e.kind() != io::ErrorKind::Interrupted {
+                    return Err(e);
+                }
+            }
+        }
+    }
+}
+
 /// Once a displayed worker starts receiving an edit, its owner cannot leave
 /// a half-record pending and indefinitely prevent compositor event handling.
 struct DisplayRead<'a> {
@@ -278,7 +341,19 @@ fn serve(
     let mut negotiated = false;
     let mut buf = [0; MAX_RECORD];
     // Bounded diagnostic captures. At most 64 completed output pairs.
+    let mut frames = 0u64;
     for _ in 0..4096 {
+        // An owner that keeps sending is at most one accepted version ahead
+        // of the frame on show.
+        if scene.frame_due() && (scene.frames_behind() > 1 || !input_ready(app.io.as_raw_fd())?) {
+            present_accepted(
+                &mut scene,
+                &mut frames,
+                &mut evidence,
+                &mut replies,
+                &mut config.extensions,
+            )?;
+        }
         if let Some(viewport) = &mut evidence.viewport {
             viewport.wait_for_app(app.io.as_raw_fd())?;
         }
@@ -398,7 +473,45 @@ fn serve(
                         }
                     }
                 }
-                QUIT if p.is_empty() => Ok(Vec::new()),
+                fresco_3d::ACCEPT => {
+                    let cap = config.token;
+                    let generation = config.generation.to_le_bytes();
+                    let expected = p.get(24..).and_then(|b| <[u8; 8]>::try_from(b).ok());
+                    match expected {
+                        Some(expected)
+                            if p.get(..16) == Some(cap.as_slice())
+                                && p.get(16..24) == Some(generation.as_slice()) =>
+                        {
+                            if scene.version >= 64 {
+                                scene.rollback();
+                                Err("capacity")
+                            } else {
+                                scene
+                                    .accept_for(
+                                        &config.token,
+                                        config.generation,
+                                        u64::from_le_bytes(expected),
+                                    )
+                                    .map(|v| v.to_le_bytes().to_vec())
+                            }
+                        }
+                        _ => {
+                            scene.rollback();
+                            Err("unavailable")
+                        }
+                    }
+                }
+                QUIT if p.is_empty() => {
+                    // The last accepted version is drawn before the worker goes.
+                    present_accepted(
+                        &mut scene,
+                        &mut frames,
+                        &mut evidence,
+                        &mut replies,
+                        &mut config.extensions,
+                    )?;
+                    Ok(Vec::new())
+                }
                 _ => {
                     scene.invalidate();
                     Err("unsupported")
@@ -983,6 +1096,97 @@ mod tests {
         assert_eq!(wire_rpc(&mut app, LIMITS, &[0], true), b"unsupported");
         wire_rpc(&mut app, QUIT, &[], false);
         t.join().unwrap();
+    }
+
+    #[test]
+    fn worker_wire_acknowledges_an_accept_before_its_frame() {
+        use fresco_3d::{PhysicalEnvironmentParams, ACCEPT, ENVIRONMENT, FRAME};
+        use std::time::Duration;
+
+        let dir = TestDir::new();
+        let config = Config {
+            extensions: Extensions::default(),
+            path: dir.0.clone(),
+            token: [0x52; 16],
+            generation: 1,
+            limit: 65536,
+        };
+        let evidence = Evidence::open(dir.0.clone()).unwrap();
+        let (mut app, worker) = UnixStream::pair().unwrap();
+        app.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let t = std::thread::spawn(move || {
+            serve_socket(worker, Duration::from_secs(20), config, evidence).unwrap();
+        });
+        let handle: [u8; 24] = wire_rpc(&mut app, HELLO, &[], false).try_into().unwrap();
+        let accept = |app: &mut UnixStream, expected: u64| {
+            let mut payload = handle.to_vec();
+            payload.extend_from_slice(&expected.to_le_bytes());
+            let h = Header::new(CLASS_DISPLAY, ACCEPT, flag::RESPONSE_EXPECTED, 32);
+            envelope::write_message(app, h, &payload).unwrap();
+        };
+        // The next message from the worker: (op, flags, payload as u64s).
+        let next = |app: &mut UnixStream| {
+            let mut buf = [0u8; MAX_RECORD];
+            let (h, p) = envelope::read_message(app, &mut buf).unwrap();
+            let words: Vec<u64> = p
+                .chunks_exact(8)
+                .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            (h.op, h.flags, words)
+        };
+
+        // The acknowledgement comes first and no frame file exists for it to
+        // have waited on; the frame event follows and names the version.
+        wire_seed_scene(&mut app, [0.5; 3]);
+        accept(&mut app, 0);
+        assert_eq!(next(&mut app), (ACCEPT, flag::IS_RESPONSE, vec![1]));
+        assert_eq!(next(&mut app), (FRAME, 0, vec![1, 1]));
+        assert!(dir.0.join("frame-1.rgba32f-le").exists());
+
+        // Three accepts sent together: each is acknowledged in order, and the
+        // frames shown never go back and end at the newest version.
+        for (expected, radiance) in [(1, 0.1), (2, 0.2), (3, 0.3)] {
+            wire_set(&mut app, 3, ENVIRONMENT, PhysicalEnvironmentParams { radiance: [radiance; 3] });
+            accept(&mut app, expected);
+        }
+        let (mut acks, mut shown) = (Vec::new(), Vec::new());
+        while shown.last() != Some(&4) {
+            match next(&mut app) {
+                (ACCEPT, f, v) if f == flag::IS_RESPONSE => acks.push(v[0]),
+                (FRAME, 0, v) => {
+                    assert!(dir.0.join(format!("frame-{}.rgba32f-le", v[0])).exists());
+                    assert_eq!(v[1], 2 + shown.len() as u64);
+                    shown.push(v[0]);
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(acks, [2, 3, 4]);
+        assert!(shown.windows(2).all(|w| w[0] < w[1]), "{shown:?}");
+
+        // A stale or forged accept is refused and owes no frame.
+        accept(&mut app, 1);
+        let (op, flags, _) = next(&mut app);
+        assert_eq!((op, flags), (ACCEPT, flag::IS_RESPONSE | flag::IS_ERROR));
+        let h = Header::new(CLASS_DISPLAY, ACCEPT, flag::RESPONSE_EXPECTED, 32);
+        envelope::write_message(&mut app, h, &[0; 32]).unwrap();
+        let (op, flags, _) = next(&mut app);
+        assert_eq!((op, flags), (ACCEPT, flag::IS_RESPONSE | flag::IS_ERROR));
+
+        // An accept still undrawn at QUIT is drawn before the worker goes.
+        wire_set(&mut app, 3, ENVIRONMENT, PhysicalEnvironmentParams { radiance: [0.9; 3] });
+        accept(&mut app, 4);
+        let h = Header::new(CLASS_DISPLAY, QUIT, flag::RESPONSE_EXPECTED, 0);
+        envelope::write_message(&mut app, h, &[]).unwrap();
+        assert_eq!(next(&mut app), (ACCEPT, flag::IS_RESPONSE, vec![5]));
+        let mut last = next(&mut app);
+        if last.0 == FRAME {
+            assert_eq!(last.2[0], 5);
+            last = next(&mut app);
+        }
+        assert_eq!((last.0, last.1), (QUIT, flag::IS_RESPONSE));
+        t.join().unwrap();
+        assert!(dir.0.join("frame-5.rgba32f-le").exists());
     }
 
     #[test]

@@ -304,6 +304,12 @@ pub const MAX_SCENE_BYTES: usize = 256 << 20;
 pub const LIMITS: u16 = 4;
 /// Append elements to one stream of a geometry staged in this transaction.
 pub const DATA: u16 = 5;
+/// Commit without waiting for the frame. The request is that of the frame-end
+/// commit; the reply is the accepted version as a `u64`.
+pub const ACCEPT: u16 = 6;
+/// Sent by the worker, unasked, when a frame for an accepted version is
+/// published: the version it shows and the count of such frames, as `u64`s.
+pub const FRAME: u16 = 7;
 /// A mesh with 32-bit indices and optional normals and texture coordinates.
 /// Its elements arrive in [`DATA`] records.
 pub const GEOMETRY: u32 = 0x100e;
@@ -870,6 +876,9 @@ pub struct Session {
     edits: BTreeMap<u32, Option<Node>>,
     failed: Option<&'static str>,
     pub version: u64,
+    /// The newest version whose frame was published or given up on. It is
+    /// behind `version` only between an accept and its presentation.
+    presented: u64,
     identity: Option<([u8; 16], u64)>,
     binding: Option<[u8; 32]>,
     bound_colour: Option<NegotiatedBinding>,
@@ -886,6 +895,7 @@ impl Session {
             edits: BTreeMap::new(),
             failed: None,
             version: 0,
+            presented: 0,
             identity: None,
             binding: None,
             bound_colour: None,
@@ -1071,49 +1081,125 @@ impl Session {
         publish: impl FnOnce(u64, &Snapshot, &[u8], &[[f32; 4]]) -> std::io::Result<()>,
     ) -> Result<u64, &'static str> {
         let r = (|| {
-            if let Some(e) = self.failed {
-                return Err(e);
-            }
-            if self.version != expected {
-                return Err("invalid");
-            }
-            let mut candidate = self.active.clone();
-            for (id, edit) in &self.edits {
-                match edit {
-                    Some(n) => {
-                        candidate.insert(*id, n.clone());
-                    }
-                    None => {
-                        candidate.remove(id);
-                    }
-                }
-            }
-            if candidate.len() > 260
-                || candidate.values().map(Node::charge).sum::<usize>() > self.grant
-            {
-                return Err("capacity");
-            }
-            let snapshot = Snapshot::resolve(&candidate)?;
-            let version = self.version.checked_add(1).ok_or("invalid")?;
-            let mut effects = candidate.values().filter_map(|node| match node {
-                Node::Colour(c) => Some(c),
-                _ => None,
-            });
-            let pixels = match (effects.next(), effects.next()) {
-                (None, None) => render::frame(&snapshot)?,
-                // The admitted effect programs read the small-mesh layout.
-                (Some(_), None) if !snapshot.geometry.is_empty() => return Err("unsupported"),
-                (Some(c), None) => effect(&snapshot, c.gain, version)?,
-                _ => return Err("invalid"),
+            let (candidate, snapshot, gain, version) = self.candidate(expected)?;
+            let pixels = match gain {
+                None => render::frame(&snapshot)?,
+                Some(gain) => effect(&snapshot, gain, version)?,
             };
             publish(version, &snapshot, &graph_bytes(&candidate)?, &pixels)
                 .map_err(|_| "output")?;
+            self.active = candidate;
+            self.version = version;
+            self.presented = version;
+            Ok(version)
+        })();
+        self.rollback();
+        r
+    }
+
+    /// The staged edits applied to the committed scene and checked in full,
+    /// with the gain of its one effect node if it has one.
+    fn candidate(&self, expected: u64) -> Result<(Nodes, Snapshot, Option<f32>, u64), &'static str> {
+        if let Some(e) = self.failed {
+            return Err(e);
+        }
+        if self.version != expected {
+            return Err("invalid");
+        }
+        let mut candidate = self.active.clone();
+        for (id, edit) in &self.edits {
+            match edit {
+                Some(n) => {
+                    candidate.insert(*id, n.clone());
+                }
+                None => {
+                    candidate.remove(id);
+                }
+            }
+        }
+        if candidate.len() > 260
+            || candidate.values().map(Node::charge).sum::<usize>() > self.grant
+        {
+            return Err("capacity");
+        }
+        let snapshot = Snapshot::resolve(&candidate)?;
+        let version = self.version.checked_add(1).ok_or("invalid")?;
+        let gain = effect_gain(&candidate, &snapshot)?;
+        Ok((candidate, snapshot, gain, version))
+    }
+
+    /// Make the staged edits the committed scene without drawing them. The
+    /// checks are those of `commit_for`; the frame follows from `present`.
+    pub fn accept_for(
+        &mut self,
+        owner_token: &[u8; 16],
+        generation: u64,
+        expected: u64,
+    ) -> Result<u64, &'static str> {
+        let r = (|| {
+            if let Some((token, live)) = self.identity {
+                if owner_token != &token || generation != live {
+                    return Err("unavailable");
+                }
+            }
+            if let Some(bound) = &self.bound_colour {
+                if &bound.owner_token != owner_token || bound.generation != generation {
+                    return Err("unavailable");
+                }
+            }
+            let (candidate, _, _, version) = self.candidate(expected)?;
             self.active = candidate;
             self.version = version;
             Ok(version)
         })();
         self.rollback();
         r
+    }
+
+    /// True while an accepted version has no frame yet.
+    pub fn frame_due(&self) -> bool {
+        self.presented != self.version
+    }
+    /// How many accepted versions the published frame is behind.
+    pub fn frames_behind(&self) -> u64 {
+        self.version.saturating_sub(self.presented)
+    }
+
+    /// Draw and publish the newest accepted version, skipping any accepted
+    /// before it. A failure gives up on this version: the scene stays
+    /// accepted and the last published frame stays on show.
+    pub fn present(
+        &mut self,
+        effect: impl FnOnce(&Snapshot, f32, u64) -> Result<Vec<[f32; 4]>, &'static str>,
+        publish: impl FnOnce(u64, &Snapshot, &[u8], &[[f32; 4]]) -> std::io::Result<()>,
+    ) -> Result<Option<u64>, &'static str> {
+        if !self.frame_due() {
+            return Ok(None);
+        }
+        let version = self.version;
+        self.presented = version;
+        let snapshot = Snapshot::resolve(&self.active)?;
+        let pixels = match effect_gain(&self.active, &snapshot)? {
+            None => render::frame(&snapshot)?,
+            Some(gain) => effect(&snapshot, gain, version)?,
+        };
+        publish(version, &snapshot, &graph_bytes(&self.active)?, &pixels).map_err(|_| "output")?;
+        Ok(Some(version))
+    }
+}
+
+/// At most one effect node, and none beside geometry: the admitted effect
+/// programs read the small-mesh layout.
+fn effect_gain(nodes: &Nodes, snapshot: &Snapshot) -> Result<Option<f32>, &'static str> {
+    let mut effects = nodes.values().filter_map(|node| match node {
+        Node::Colour(c) => Some(c),
+        _ => None,
+    });
+    match (effects.next(), effects.next()) {
+        (None, _) => Ok(None),
+        (Some(_), None) if !snapshot.geometry.is_empty() => Err("unsupported"),
+        (Some(c), None) => Ok(Some(c.gain)),
+        _ => Err("invalid"),
     }
 }
 
@@ -1842,6 +1928,41 @@ mod geometry_tests {
         assert_eq!(data(&mut s, 1, STREAM_POSITIONS, &le(&QUAD)), Err("invalid"));
         assert_eq!(s.commit(2, |_, _, _, _| panic!("late data rendered")), Err("invalid"));
         assert_eq!(s.commit(2, |_, _, _, _| Ok(())), Ok(3));
+    }
+
+    #[test]
+    fn accept_publishes_nothing_and_present_draws_only_the_newest_version() {
+        let mut s = Session::new(4096).unwrap();
+        let token = [7; 16];
+        view(&mut s);
+        assert_eq!(s.accept_for(&token, 1, 0), Ok(1));
+        assert!(s.frame_due());
+        set(&mut s, 900, ENVIRONMENT, PhysicalEnvironmentParams { radiance: [0.25; 3] }).unwrap();
+        assert_eq!(s.accept_for(&token, 1, 1), Ok(2));
+        assert_eq!(s.frames_behind(), 2);
+
+        let mut shown = Vec::new();
+        let drawn = s.present(|_, _, _| Err("unsupported"), |v, snapshot, _, px| {
+            shown.push((v, snapshot.environment.radiance[0], px[0][0]));
+            Ok(())
+        });
+        assert_eq!(drawn, Ok(Some(2)));
+        assert_eq!(shown, [(2, 0.25, 0.25)]);
+        assert!(!s.frame_due());
+        assert_eq!(s.present(|_, _, _| panic!("drawn twice"), |_, _, _, _| panic!("shown twice")), Ok(None));
+
+        // A refused accept changes nothing and leaves nothing to draw.
+        set(&mut s, 900, ENVIRONMENT, PhysicalEnvironmentParams { radiance: [f32::NAN; 3] }).ok();
+        assert!(s.accept_for(&token, 1, 2).is_err());
+        assert_eq!(s.accept_for(&token, 1, 7), Err("invalid"));
+        assert_eq!((s.version, s.frame_due()), (2, false));
+
+        // A waiting commit after an accept leaves no frame owed.
+        view(&mut s);
+        assert_eq!(s.accept_for(&token, 1, 2), Ok(3));
+        view(&mut s);
+        assert_eq!(s.commit(3, |_, _, _, _| Ok(())), Ok(4));
+        assert!(!s.frame_due());
     }
 
     #[test]
