@@ -811,6 +811,27 @@ note, for the review:
 - *The answer* is taken from the thread when it is put on a core (`deliver`). The
   model has no call that writes a thread's registers, so "an owner's write drops a
   pending answer" is owed with that call.
+- *The order of joining.* Threads that one call makes ready join in the order the call
+  woke them (a stamp at each place a wait ends, a thread is resumed, time is given or
+  bound, a core stops running it), not in the order of their objects; the turns are
+  counted from nought again after each step, so two states that differ only in how
+  long they have run are one.
+- *C-S1-3 (Medium, by the review of 7ec8726, closed in the model).* A program could
+  line up any number of threads with nowhere to run and make one look at the queue as
+  long, under the lock. One look stops at most `MOST_STOOD_DOWN` (2 in the model, 4 in
+  the kernel); if the queue is not empty then, the core stays as it is, running
+  nothing with its idle word clear, and looks again after letting the lock go (`Take`).
+  The model counts the threads a step stopped and its check refuses more
+  (`JoinBroken::LongTake`); the rule `bounded_take` off is the plant, found.
+- *C-S1-4 (Low, by the same review): what being stood down means.* A thread that is
+  at the head of a queue with no address space, or one with no top table, ends up as
+  `Suspend` leaves one. Nobody is told, and it stays so when the space or the table
+  comes back: **its owner must `Resume` it.** To be said in the ABI's text for
+  `Thread.Resume` and `AddressSpace.MapTable` with the kernel code; a fault message
+  to the thread's fault endpoint would be better and comes with faults as messages.
+- Owed in the kernel by that review: `Configure` naming a new core for a bound,
+  queued thread moves it between the queues in the same step (plant: without the
+  move).
 - The cores as they were, run by `Dispatch` with any thread that can run, remain the
   default of `Joined`; `with_queues` turns the queues on. Every earlier test runs in
   the wider world unchanged.

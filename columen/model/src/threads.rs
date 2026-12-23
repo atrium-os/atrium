@@ -244,6 +244,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         }
         self.obj_mut(tcap.obj)?.sched = Some((scap.obj, s.born));
         self.obj_mut(scap.obj)?.sched = Some((tcap.obj, t.born));
+        self.woke(tcap.obj)?;
         Ok(())
     }
 
@@ -281,6 +282,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             self.give_up(t)?;
         }
         self.obj_mut(scap.obj)?.budget = time;
+        if let (true, Some((t, _))) = (time, bound) {
+            self.woke(t)?;
+        }
         Ok(())
     }
 
@@ -291,6 +295,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     pub fn resume(&mut self, thread: SlotRef) -> Result<(), Error> {
         let tcap = self.written(thread, Kind::Thread)?;
         self.obj_mut(tcap.obj)?.started = true;
+        self.woke(tcap.obj)?;
         Ok(())
     }
 

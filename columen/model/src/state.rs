@@ -537,6 +537,11 @@ pub(crate) struct Obj {
     /// Thread: the queue of ready threads it is in, by its core, and
     /// its turn there (smaller is earlier).
     pub(crate) queued: Option<(u8, u64)>,
+    /// Thread: when something last happened that can make it able to
+    /// run (a wait ended, resumed, time given, bound to time, taken
+    /// off a core). Threads that join a queue at the end of one call
+    /// join in this order.
+    pub(crate) woken: u64,
     /// Thread: the slot of its revoke in progress.
     pub(crate) revoking: Option<SlotRef>,
     /// Thread: what it is blocked in.
@@ -597,6 +602,7 @@ impl Obj {
         budget: false,
         core: 0,
         queued: None,
+        woken: 0,
         revoking: None,
         wait: None,
         answer: None,
@@ -700,6 +706,11 @@ pub struct State<const OBJS: usize, const CN: usize> {
     pub(crate) moved: [u64; 4],
     /// The next turn to give out in a queue of ready threads.
     pub(crate) turn: u64,
+    /// Whether the queues of ready threads are kept
+    /// ([`State::with_ready_queues`]). Off, nothing of them is
+    /// written, and states of worlds that never ask for them do not
+    /// differ by them.
+    pub(crate) queues: bool,
 }
 
 impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
@@ -761,6 +772,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             groups: 0,
             moved: [0; 4],
             turn: 0,
+            queues: false,
         };
         *s.obj_mut(Self::ROOT_CNODE)? = Obj {
             kind: Some(Kind::CNode),

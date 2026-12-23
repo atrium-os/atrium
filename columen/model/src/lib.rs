@@ -98,7 +98,7 @@ pub use ipc::{Accept, Give, Kinds, MAX_MESSAGE_CAPS};
 pub use joined::{
     JoinBroken, JoinError, JoinOutcome, JoinRules, JoinStep, Joined, KernelCall, Translation,
 };
-pub use joined::{RECORD_FULL, RECORD_ROOM, TLB_SIZE};
+pub use joined::{MOST_STOOD_DOWN, RECORD_FULL, RECORD_ROOM, TLB_SIZE};
 pub use notify::{Signalled, Waited};
 pub use state::{
     Access, Cap, Error, Kind, Mapping, ObjId, Progress, Rights, SlotRef, State, ADDRESS_SPACE_BITS,

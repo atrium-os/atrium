@@ -149,6 +149,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let t = self.obj_mut(thread)?;
         t.wait = None;
         t.answer = Some(Ok(word));
+        self.woke(thread)?;
         Ok(Signalled::Woke(thread))
     }
 

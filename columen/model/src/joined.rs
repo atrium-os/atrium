@@ -647,6 +647,10 @@ pub struct JoinRules {
     /// (review finding C-S1-1). Off, such an interrupt is taken
     /// before the halt, and the core halts all the same.
     pub halt_pair: bool,
+    /// With queues: one look at a queue stops at most
+    /// [`MOST_STOOD_DOWN`] threads that have nowhere to run; the core
+    /// looks again in a step of its own (review finding C-S1-3).
+    pub bounded_take: bool,
 }
 
 impl JoinRules {
@@ -667,6 +671,7 @@ impl JoinRules {
         detach_waits: true,
         tell_idle: true,
         halt_pair: true,
+        bounded_take: true,
     };
 }
 
@@ -741,7 +746,14 @@ pub enum JoinBroken {
     /// With queues: a core whose idle word is set runs a thread or
     /// has registers loaded.
     IdleBusy,
+    /// With queues: one step stopped more threads with nowhere to
+    /// run than [`MOST_STOOD_DOWN`].
+    LongTake,
 }
+
+/// How many threads with nowhere to run one look at a queue stops:
+/// each is work under the kernel's lock that a program can line up.
+pub const MOST_STOOD_DOWN: u8 = 2;
 
 /// Why a step could not happen.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -977,6 +989,9 @@ pub struct Joined<const O: usize, const CN: usize, const K: usize> {
     /// With queues: the interrupt that tells a core to look at its
     /// queue is on its way to it.
     told: [bool; K],
+    /// With queues: how many threads the last step stopped for having
+    /// nowhere to run.
+    stood_down: u8,
 }
 
 /// How far a core is into idling.
@@ -1014,6 +1029,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             queues: false,
             idle: [Idle::Awake; K],
             told: [false; K],
+            stood_down: 0,
         }
     }
 
@@ -1023,6 +1039,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
     #[must_use]
     pub const fn with_queues(mut self) -> Self {
         self.queues = true;
+        self.caps.queues = true;
         self
     }
 
@@ -1517,6 +1534,8 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         }
         let idle = |m: &Self, core: usize| m.idle.get(core).copied().ok_or(JoinError::NotEnabled);
         let fpu = self.fpu;
+        let ran = self.running;
+        self.stood_down = 0;
         let (core, outcome) = match step {
             JoinStep::Dispatch { .. } => return Err(JoinError::NotEnabled),
             JoinStep::Take { core } => {
@@ -1567,6 +1586,20 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             }
             step => (None, self.step_as_told(step)?),
         };
+        // A thread a core stopped running joins behind whatever the
+        // step made ready.
+        for (core, was) in ran.iter().enumerate() {
+            let Some(was) = was else { continue };
+            let still = self.running.get(core).copied().flatten();
+            if still.is_none_or(|now| now.thread != was.thread) {
+                let there = self.caps.objs.get(usize::from(was.thread.0));
+                if there.is_some_and(|o| o.born == was.thread_born) {
+                    self.caps
+                        .left_core(was.thread)
+                        .map_err(|_| JoinError::Internal)?;
+                }
+            }
+        }
         self.settle(core, &fpu)?;
         Ok(outcome)
     }
@@ -1627,6 +1660,11 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             let Some(t) = self.caps.head_of(mine) else {
                 break;
             };
+            // Enough for one hold of the lock: the core stays as it
+            // is, running nothing, and looks again (`Take`).
+            if self.rules.bounded_take && self.stood_down >= MOST_STOOD_DOWN {
+                return Ok(());
+            }
             let root = self
                 .caps
                 .thread_space(t)
@@ -1634,6 +1672,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 .and_then(|o| o.table);
             if root.is_none() {
                 self.caps.stand_down(t).map_err(|_| JoinError::Internal)?;
+                self.stood_down = self.stood_down.saturating_add(1);
                 self.make_ready()?;
                 continue;
             }
@@ -2545,6 +2584,9 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
         let runs = |t: ObjId| self.running.iter().flatten().any(|r| r.thread == t);
         if !self.caps.queues_settled(runs) {
             return Err(JoinBroken::Unqueued);
+        }
+        if self.stood_down > MOST_STOOD_DOWN {
+            return Err(JoinBroken::LongTake);
         }
         for core in 0..K {
             if !self.is_idle(core) {

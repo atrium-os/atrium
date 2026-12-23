@@ -257,6 +257,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let t = self.obj_mut(thread)?;
         t.wait = None;
         t.answer = Some(Err(why));
+        self.woke(thread)?;
         Ok(())
     }
 
@@ -562,6 +563,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 let r = self.obj_mut(receiver)?;
                 r.wait = None;
                 r.answer = Some(Ok(badge));
+                self.woke(receiver)?;
                 self.obj_mut(reply.0)?.holds = Some((caller, born));
                 Wait::Answering {
                     reply,
@@ -713,6 +715,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                     let t = self.obj_mut(caller)?;
                     t.wait = None;
                     t.answer = Some(Err(e));
+                    self.woke(caller)?;
                 }
             }
         }
@@ -796,6 +799,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let c = self.obj_mut(caller)?;
         c.wait = None;
         c.answer = Some(answer);
+        self.woke(caller)?;
         Ok(match answer {
             Ok(_) => Answered::Whole,
             Err(_) => Answered::WithoutCapabilities,
@@ -847,6 +851,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let r = self.obj_mut(receiver)?;
         r.wait = None;
         r.answer = Some(Ok(badge));
+        self.woke(receiver)?;
         Ok(Progress::Done)
     }
 }

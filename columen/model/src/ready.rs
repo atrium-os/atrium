@@ -20,6 +20,15 @@
 use crate::state::{Error, Kind, ObjId, SlotRef, State};
 
 impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
+    /// The same state, keeping the queues of ready threads from now
+    /// on: [`State::make_ready`] is to be called at the end of every
+    /// call.
+    #[must_use]
+    pub const fn with_ready_queues(mut self) -> Self {
+        self.queues = true;
+        self
+    }
+
     /// `SchedControl.Configure` with the core the time is on: as
     /// [`State::configure_sched`], and the SchedContext's core is
     /// `core` from now on, whether time is put in or taken out.
@@ -51,17 +60,43 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         self.objs.get(usize::from(sched.0)).map(|s| s.core)
     }
 
+    /// Something happened to the thread that can make it able to run:
+    /// it is remembered when, for the order in which threads join a
+    /// queue.
+    pub(crate) fn woke(&mut self, thread: ObjId) -> Result<(), Error> {
+        if !self.queues {
+            return Ok(());
+        }
+        let turn = self.turn;
+        self.turn = turn.checked_add(1).ok_or(Error::Internal)?;
+        self.obj_mut(thread)?.woken = turn;
+        Ok(())
+    }
+
+    /// A core stopped running the thread: if it can still run it
+    /// joins its queue behind whatever the same call made ready.
+    ///
+    /// # Errors
+    /// `Internal` if the turns run out.
+    pub fn left_core(&mut self, thread: ObjId) -> Result<(), Error> {
+        if self.obj(thread)?.kind == Some(Kind::Thread) {
+            self.woke(thread)?;
+        }
+        Ok(())
+    }
+
     /// The end of every call: each thread that can run and is not
     /// running (`running` says which are) is in its core's queue, at
     /// the tail if it was not there before, and no other thread is in
-    /// any. Threads that join in the same call do so in the order of
-    /// their objects. Returns the cores whose queues gained a thread,
-    /// a bit each.
+    /// any. Threads that join in the same call do so in the order in
+    /// which the call made them able to run. Returns the cores whose
+    /// queues gained a thread, a bit each.
     ///
     /// # Errors
     /// `Internal` if the turns run out.
     pub fn make_ready(&mut self, running: impl Fn(ObjId) -> bool) -> Result<u64, Error> {
         let mut gained = 0u64;
+        // Those that leave, and those that stay where they are.
         for i in 0..OBJS {
             let id = ObjId(u16::try_from(i).map_err(|_| Error::Internal)?);
             if self.obj(id)?.kind != Some(Kind::Thread) {
@@ -70,20 +105,73 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             let home = self
                 .home_of(id)
                 .filter(|_| self.can_run(id) && !running(id));
-            let now = self.obj(id)?.queued;
-            match (home, now) {
-                (None, None) => {}
-                (None, Some(_)) => self.obj_mut(id)?.queued = None,
-                (Some(core), Some((at, _))) if core == at => {}
-                (Some(core), _) => {
-                    let turn = self.turn;
-                    self.turn = turn.checked_add(1).ok_or(Error::Internal)?;
-                    self.obj_mut(id)?.queued = Some((core, turn));
-                    gained |= 1u64.checked_shl(u32::from(core)).unwrap_or(0);
-                }
+            let now = self.obj(id)?.queued.map(|(core, _)| core);
+            if now.is_some() && now != home {
+                self.obj_mut(id)?.queued = None;
             }
         }
+        // Those that join, the one made ready earliest first.
+        for _ in 0..OBJS {
+            let mut next: Option<(u64, u16, u8)> = None;
+            for i in 0..OBJS {
+                let id = ObjId(u16::try_from(i).map_err(|_| Error::Internal)?);
+                let o = self.obj(id)?;
+                if o.kind != Some(Kind::Thread) || o.queued.is_some() {
+                    continue;
+                }
+                let Some(core) = self
+                    .home_of(id)
+                    .filter(|_| self.can_run(id) && !running(id))
+                else {
+                    continue;
+                };
+                if next.is_none_or(|n| (o.woken, id.0) < (n.0, n.1)) {
+                    next = Some((o.woken, id.0, core));
+                }
+            }
+            let Some((_, id, core)) = next else {
+                break;
+            };
+            let turn = self.turn;
+            self.turn = turn.checked_add(1).ok_or(Error::Internal)?;
+            self.obj_mut(ObjId(id))?.queued = Some((core, turn));
+            gained |= 1u64.checked_shl(u32::from(core)).unwrap_or(0);
+        }
+        self.renumber()?;
         Ok(gained)
+    }
+
+    /// Only the order of the turns means anything: they are counted
+    /// from nought again, and what happened to a thread in the call
+    /// that is over is forgotten, so that two states that differ only
+    /// in how long they have run are one state.
+    fn renumber(&mut self) -> Result<(), Error> {
+        let mut given = 0u64;
+        let mut least = 0u64;
+        for _ in 0..OBJS {
+            let mut next: Option<(u64, u16)> = None;
+            for i in 0..OBJS {
+                let id = u16::try_from(i).map_err(|_| Error::Internal)?;
+                let Some((_, turn)) = self.obj(ObjId(id))?.queued else {
+                    continue;
+                };
+                if turn >= least && next.is_none_or(|n| turn < n.0) {
+                    next = Some((turn, id));
+                }
+            }
+            let Some((turn, id)) = next else { break };
+            least = turn.checked_add(1).ok_or(Error::Internal)?;
+            if let Some(place) = self.obj_mut(ObjId(id))?.queued.as_mut() {
+                place.1 = given;
+            }
+            given = given.checked_add(1).ok_or(Error::Internal)?;
+        }
+        for i in 0..OBJS {
+            let id = ObjId(u16::try_from(i).map_err(|_| Error::Internal)?);
+            self.obj_mut(id)?.woken = 0;
+        }
+        self.turn = given;
+        Ok(())
     }
 
     /// The thread that runs next on `core`, if any is ready: the one

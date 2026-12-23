@@ -224,6 +224,33 @@ fn a_signal_between_the_idle_word_and_the_halt_is_not_lost() {
     );
 }
 
+/// Threads that one call makes ready join their queue in the order
+/// the call woke them, whatever the order of their objects: here the
+/// thread made later waits first and is woken first.
+#[test]
+fn threads_woken_by_one_call_join_in_the_order_they_were_woken() {
+    let mut s = world().with_ready_queues();
+    // B then A get time again in one go: nothing runs, so the model
+    // is asked directly.
+    let control = S::sched_control_slot();
+    for time in [TIME_A, TIME_B] {
+        s.configure_sched(control, root(time), false).unwrap();
+    }
+    s.make_ready(|_| false).unwrap();
+    let [a, b, c] = ids(&s);
+    assert_eq!((s.head_of(0), s.head_of(1)), (None, Some(c)));
+    for time in [TIME_B, TIME_A] {
+        s.configure_sched(control, root(time), true).unwrap();
+    }
+    s.make_ready(|_| false).unwrap();
+    assert_eq!(s.head_of(0), Some(b));
+    assert!(s.turn_of(b).unwrap().1 < s.turn_of(a).unwrap().1);
+    // The turns are counted from nought again each time.
+    let mut turns = [a, b, c].map(|t| s.turn_of(t).unwrap().1);
+    turns.sort_unstable();
+    assert_eq!(turns, [0, 1, 2]);
+}
+
 /// Whatever takes a thread's ability to run takes it out of its
 /// queue, and whatever gives it back puts it at the tail; a thread
 /// whose time moves to another core moves to that core's queue.
@@ -301,6 +328,46 @@ fn a_head_with_nowhere_to_run_is_stopped_and_the_next_is_taken() {
     assert_eq!(m.running(0), Some(b));
     assert!(!m.caps().can_run(a));
     assert_eq!(m.caps().queued_on(a), None);
+}
+
+/// A program lines up threads with nowhere to run: one look at the
+/// queue stops two of them and no more, and the core looks again in
+/// a step of its own (review finding C-S1-3). Unbounded, the check
+/// says so.
+#[test]
+fn one_look_at_a_queue_stops_a_bounded_number_of_threads() {
+    let world = || {
+        let mut s = world();
+        for thread in [A, B, C] {
+            s.set_space(root(thread), root(BARE)).unwrap();
+        }
+        s.configure_sched_on(S::sched_control_slot(), root(TIME_C), true, 0)
+            .unwrap();
+        s
+    };
+    let mut m = J::<2>::new(world(), JoinRules::SPEC).with_queues();
+    let [a, b, c] = ids(m.caps());
+    step(&mut m, JoinStep::Take { core: 0 });
+    m.check().unwrap();
+    assert!(!m.caps().can_run(a) && !m.caps().can_run(b) && m.caps().can_run(c));
+    assert_eq!(m.caps().head_of(0), Some(c));
+    // It runs nothing and has not set its idle word: it looks again.
+    assert!(m.running(0).is_none() && !m.is_idle(0));
+    assert_eq!(
+        m.step(JoinStep::Halt { core: 0 }),
+        Err(JoinError::NotEnabled)
+    );
+    step(&mut m, JoinStep::Take { core: 0 });
+    m.check().unwrap();
+    assert!(!m.caps().can_run(c) && m.is_idle(0));
+
+    let rules = JoinRules {
+        bounded_take: false,
+        ..JoinRules::SPEC
+    };
+    let mut m = J::<2>::new(world(), rules).with_queues();
+    step(&mut m, JoinStep::Take { core: 0 });
+    assert_eq!(m.check(), Err(JoinBroken::LongTake));
 }
 
 /// A thread whose time moves to another core while the core it last

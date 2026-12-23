@@ -3877,6 +3877,16 @@ Review of 2de36fe (no High). Asked for and built:
       head, idle is two steps, an idle core holds no registers. Two
       plants as rules (`tell_idle`, `halt_pair`), both found by the
       hand case and by the enumeration. Not in the kernel yet.
+      Reviewed at 7ec8726, no High; C-S1-1 and C-S1-2 closed in the
+      model. **C-S1-3 (Medium, closed in the model):** one look at a
+      queue could stop any number of threads with nowhere to run,
+      under the lock; bounded (`MOST_STOOD_DOWN`), the core looks
+      again in a step of its own, plant `bounded_take` found.
+      **C-S1-4 (Low, open as text):** a thread stood down stays as
+      `Suspend` leaves one and its owner must `Resume` it; to be in
+      the ABI's text. Threads woken by one call join in the order
+      they were woken. Owed in the kernel: `Configure` with a new
+      core moves a queued thread in the same step (plant).
     - Open: `Busy` is not used (a second waiter gets `AlreadyBound`);
       the two traps in `kernel/src/call.rs`, which need what no call
       has yet: a thread that leaves its core in a call and gets its
