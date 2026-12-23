@@ -448,6 +448,13 @@ pub struct Member {
     /// member. Two functions are in one group if and only if this
     /// is the same.
     pub group: u16,
+    /// The number the group is given out under: the groups that may
+    /// be given to a driver are numbered from nought with none left
+    /// out, in the order of their first members. `None` for a group
+    /// that is never given out: the firmware asks, for one of its
+    /// functions, that memory be mapped as it is or left
+    /// untranslated, and the kernel grants neither (H5-14).
+    pub given: Option<u16>,
 }
 
 /// What a function is to the ones around it.
@@ -482,6 +489,10 @@ pub struct Groups {
     /// their own, or a last before the first. Nothing is behind such
     /// a bridge as far as a request can tell.
     pub odd: u32,
+    /// How many groups are given out: their numbers are below this.
+    pub given: u16,
+    /// How many functions are in groups that are not.
+    pub withheld: u32,
 }
 
 impl Groups {
@@ -661,6 +672,8 @@ pub fn groups<C: Config>(config: &mut C, spaces: &ConfigSpaces, iommus: &Iommus)
         count: 0,
         beyond: 0,
         odd: 0,
+        given: 0,
+        withheld: 0,
     };
     let mut around = [Stands::default(); MOST_FUNCTIONS];
     each(config, spaces, |c, f| {
@@ -679,6 +692,7 @@ pub fn groups<C: Config>(config: &mut C, spaces: &ConfigSpaces, iommus: &Iommus)
             segment: f.segment,
             number: f.number,
             group,
+            given: None,
         };
         *place = stands;
         out.count = n.saturating_add(1);
@@ -735,6 +749,46 @@ pub fn groups<C: Config>(config: &mut C, spaces: &ConfigSpaces, iommus: &Iommus)
             out.join(0, at);
         }
     }
+    // The numbers the groups are given out under. A function the
+    // firmware wants memory mapped for as it is, under its own
+    // number or one it also speaks under, keeps its whole group
+    // back.
+    let named = |m: &Member| {
+        iommus.asked().iter().any(|asked| {
+            asked.names(m.number)
+                || iommus.aliases().iter().any(|alias| {
+                    alias.of.segment == m.segment
+                        && (alias.of.first..=alias.of.last).contains(&m.number)
+                        && asked.names(alias.alias)
+                })
+        })
+    };
+    for place in (0u16..).take(out.count) {
+        let first = out
+            .members
+            .get(usize::from(place))
+            .is_some_and(|m| m.group == place);
+        if !first {
+            continue;
+        }
+        let of_it = |m: &&Member| m.group == place;
+        let held = out.members().iter().filter(of_it).any(named);
+        let number = if held {
+            None
+        } else {
+            let number = out.given;
+            out.given = out.given.saturating_add(1);
+            Some(number)
+        };
+        for m in out.members.iter_mut().take(out.count) {
+            if m.group == place {
+                m.given = number;
+                if held {
+                    out.withheld = out.withheld.saturating_add(1);
+                }
+            }
+        }
+    }
     out
 }
 
@@ -749,7 +803,9 @@ pub fn groups<C: Config>(config: &mut C, spaces: &ConfigSpaces, iommus: &Iommus)
 mod tests {
     extern crate std;
     use super::*;
-    use crate::acpi::tests::{iommus_with_alias, iommus_with_unit, one_space};
+    use crate::acpi::tests::{
+        asking, iommus_with_alias, iommus_with_asked, iommus_with_unit, one_space,
+    };
     use std::cell::RefCell;
     use std::collections::BTreeMap;
     use std::vec::Vec;
@@ -1238,6 +1294,22 @@ mod tests {
             assert_eq!(g.members()[usize::from(*lead)].number, set[0]);
             assert!(set.iter().all(|n| g.of(0, *n) == Some(*lead)));
         }
+        // The numbers the groups are given out under: one for a
+        // group, each number below their count is a group's and no
+        // other is, in the order of the groups; the functions of a
+        // group with none are counted (review finding C-H5-22).
+        let mut numbers = Vec::new();
+        let mut held = 0;
+        for lead in sets.keys() {
+            let of: Vec<_> = g.members().iter().filter(|m| m.group == *lead).collect();
+            assert!(of.iter().all(|m| m.given == of[0].given), "{of:?}");
+            match of[0].given {
+                Some(number) => numbers.push(number),
+                None => held += of.len() as u32,
+            }
+        }
+        assert_eq!(numbers, (0..g.given).collect::<Vec<_>>());
+        assert_eq!(held, g.withheld);
         (sets.into_values().collect(), g)
     }
 
@@ -1463,6 +1535,71 @@ mod tests {
         assert_eq!(found(&mut space).len(), g.members().len() + 1);
         assert_eq!(g.of(0, number(0, 0, 2)), None);
         assert_eq!(g.of(1, number(0, 1, 0)), None);
+    }
+
+    /// A group with a function the firmware wants memory mapped for
+    /// as it is has no number to be given out under, whichever way
+    /// the firmware names the function: by its number, in a range,
+    /// with every device, or by a number it also speaks under. The
+    /// other groups are numbered as if it were not there.
+    #[test]
+    fn a_group_the_firmware_wants_memory_mapped_for_is_not_given_out() {
+        let space = || {
+            let mut space = Space::default();
+            // Device 1 has two functions that are one group.
+            space.cards.insert(number(0, 1, 0), Card::new(0x80, 0));
+            space.cards.insert(number(0, 1, 1), Card::new(0, 0));
+            for device in 2..=4 {
+                space.cards.insert(number(0, device, 0), Card::new(0, 0));
+            }
+            space
+        };
+        let given = |iommus: &Iommus| {
+            let (_, g) = grouped(&mut space(), iommus);
+            let numbers: Vec<_> = g.members().iter().map(|m| m.given).collect();
+            (numbers, g.given, g.withheld)
+        };
+        let asked = |blocks: &[(u8, u16, u16)]| iommus_with_asked(0, NOWHERE, blocks);
+        // Nothing asked: four groups, numbered in their order.
+        assert_eq!(
+            given(&asked(&[])),
+            (std::vec![Some(0), Some(0), Some(1), Some(2), Some(3)], 4, 0)
+        );
+        // One function of the two: both are kept back, and the
+        // numbers close up.
+        assert_eq!(
+            given(&asked(&[(0x21, number(0, 1, 1), 0)])),
+            (std::vec![None, None, Some(0), Some(1), Some(2)], 3, 2)
+        );
+        // A range, and a single one beside it.
+        assert_eq!(
+            given(&asked(&[
+                (0x22, number(0, 2, 0), number(0, 3, 7)),
+                (0x21, number(0, 4, 0), 0)
+            ])),
+            (std::vec![Some(0), Some(0), None, None, None], 1, 3)
+        );
+        // Every device, and a kind of block that is not known: none.
+        for kind in [0x20, 0x23] {
+            assert_eq!(
+                given(&asked(&[(kind, 0, 0)])),
+                (std::vec![None; 5], 0, 5),
+                "{kind:#x}"
+            );
+        }
+        // A number that functions also speak under, which is no
+        // function's own: the ones that speak under it.
+        let under = iommus_with_alias(
+            0,
+            NOWHERE,
+            (number(0, 3, 0), number(0, 4, 0)),
+            number(0, 9, 0),
+        );
+        assert_eq!(given(&under).1, 3);
+        assert_eq!(
+            given(&asking(under, &[(0x21, number(0, 9, 0), 0)])),
+            (std::vec![Some(0), Some(0), Some(1), None, None], 2, 2)
+        );
     }
 
     /// What a device says of itself is not believed past its bounds:

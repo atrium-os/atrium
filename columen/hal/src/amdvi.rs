@@ -28,9 +28,13 @@ pub mod register {
     pub const COMMAND_BUFFER: u64 = 0x0008;
     /// Control.
     pub const CONTROL: u64 = 0x0018;
-    /// Exclusion range base. Never programmed: bit 0, its enable, is
-    /// written as zero.
+    /// Exclusion range base. Never programmed: bit 0, its enable, and
+    /// bit 1, which lets every device use it whatever its entry
+    /// says, are written as zero and read back
+    /// ([`EXCLUSION_USED`]).
     pub const EXCLUSION_BASE: u64 = 0x0020;
+    /// Exclusion range limit. Written as zero with the base.
+    pub const EXCLUSION_LIMIT: u64 = 0x0028;
     /// Extended features.
     pub const FEATURES: u64 = 0x0030;
     /// Where the IOMMU reads commands.
@@ -44,6 +48,11 @@ pub mod register {
     /// Status.
     pub const STATUS: u64 = 0x2020;
 }
+
+/// In the exclusion range's base: the range is in use, and every
+/// device may use it. With either set, transfers to the range pass
+/// the unit untranslated.
+pub const EXCLUSION_USED: u64 = 0b11;
 
 /// Status register bits. The positions agree with two independent
 /// readings of AMD's specification, read for the fact and nothing

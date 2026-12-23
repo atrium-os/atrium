@@ -1018,6 +1018,15 @@ pub fn boot<P: Platform>(
                         started.functions,
                         started.groups
                     );
+                    // Loud: on a machine whose firmware asks this for
+                    // every device, nothing can be driven.
+                    if started.withheld != 0 {
+                        say!(
+                            "columen: {} functions are never given to a driver, the firmware wants memory mapped as it is for them; {} groups are given",
+                            started.withheld,
+                            started.places
+                        );
+                    }
                     if let Some((unit, head, tail)) = started.unread {
                         say!(
                             "columen: the firmware left events unread in the iommu at {unit:#x}: head {head:#x}, tail {tail:#x}"
