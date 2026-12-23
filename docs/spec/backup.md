@@ -1170,6 +1170,19 @@ the expected answers for STATUS, NOW and the refusals.
 
 ## 14. B3: Settings' Backup page and restore in Files (2026-12-22)
 
+**VM check (2026-12-23).** `scripts/vm-console-check.sh` passed 47/0 on
+5931d085e (run 4): `backup status` from a console reaches horreumd ("no one
+is logged in" with no seat), `backup restore` points to Settings and Files,
+the toolbox and the socket are read-only mounts in the app's jail. CB-H1:
+as the app's uid, `mv /atrium /atrium-moved` WORKS on the union and a link
+can be planted at `atrium/console`; at the next start portcullisd refuses
+("is in the way: not a folder") and mounts nothing. The move also carried
+the live mounts with it, so teardown by path missed four of them; teardown
+now unmounts by file-system id (portcullis-mounts `converge_by_id`), and
+the check asserts no mount of the app outlives it. Seen, not fixed: the
+app's devfs is busy at jaild's RemoveJail while its console jail is still
+there (portcullisd's retry clears it).
+
 ### 14.1 Who may choose and see (built)
 
 Settings is not a session component, so dispensatord refused it the
