@@ -18,8 +18,8 @@
 #     archive decoder and the picker, and for no files and no network;
 #   - a zip double-clicked in Files (the person chose Archive for zips)
 #     opens in Archive, in its own jail and uid; the list comes through the
-#     decoder as _archivedec: 7 entries, 2 refused (`../evil.txt`,
-#     `/abs.txt`);
+#     decoder as _archivedec: 7 entries, 3 refused (`../evil.txt`,
+#     `/abs.txt`, and the link `zlink`, which is never taken out);
 #   - Ctrl+E puts up the picker in Documents; "Make folder" makes
 #     `a-photos`, and Files fills it: docs/readme.txt, pic.png and run.sh
 #     with the archive's bytes, owned by Files' uid in the person's files
@@ -142,11 +142,13 @@ allow_rctl = true
     else printf '\n[resource_control]\nallow_rctl = true\n' >> \$P; fi
     service atrium-jaild restart >/dev/null 2>&1; sleep 2
 fi
-mkdir -p /var/run/atrium $APPS/org.test.files /var/log/atrium /etc/atrium/publishers
+mkdir -p /var/run/atrium $APPS/org.atrium.scrinium /var/log/atrium /etc/atrium/publishers
 touch $REG
 GU=\$(id -u grantfm)
-grep -q "^\$GU " $REG || printf '%s alice org.test.files\n' \$GU >> $REG
-printf '[app]\nid = "org.test.files"\nname = "Files"\nversion = "1"\nentry = "bin/scrinium"\n[capabilities]\ngraphics = "fresco"\nremovable-files = true\n' > $APPS/org.test.files/atrium.toml
+# The picker is a system role: limend takes only org.atrium.scrinium as
+# its provider, by registry identity (LIMEN_DEFAULTS names user roles).
+sed -i '' "/^\$GU /d" $REG; printf '%s alice org.atrium.scrinium\n' \$GU >> $REG
+test -f $APPS/org.atrium.scrinium/atrium.toml.sig || printf '[app]\nid = "org.atrium.scrinium"\nname = "Files"\nversion = "1"\nentry = "bin/scrinium"\n[capabilities]\ngraphics = "fresco"\nremovable-files = true\n' > $APPS/org.atrium.scrinium/atrium.toml
 test -f /root/arc-key.pem || openssl ecparam -name prime256v1 -genkey -noout -out /root/arc-key.pem
 openssl ec -in /root/arc-key.pem -pubout -out /etc/atrium/publishers/arc-gate.pem 2>/dev/null
 for a in org.atrium.archive org.atrium.archive-decode org.atrium.image org.atrium.image-decode; do opifex uninstall \$a >/dev/null 2>&1 || true; done
@@ -202,8 +204,9 @@ V "cd $T && env FRESCOD_SPLIT=0 FRESCOD_HEADLESS_PNG=$T/screen FRESCOD_SOCK=/atr
 i=0; while [ $i -lt 60 ] && ! V "test -S /atrium/sockets/fresco/fresco.sock"; do sleep 2; i=$((i+1)); done
 V "chmod 666 $T/*.sock /atrium/sockets/fresco/fresco.sock"
 # limend of this run's own: it binds slots on this frescod (as root, which
-# FRESCOD_ACTIVATION_UIDS allows) and takes Files as the picker.
-V "cd $T && env LIMEN_SOCKET=/atrium/sockets/limen/limend.sock LIMEN_FRESCOD_ACTIVATION=$T/activation.sock LIMEN_DEFAULTS=picker=org.test.files \
+# FRESCOD_ACTIVATION_UIDS allows) and takes Files (org.atrium.scrinium in
+# the registry) as the picker.
+V "cd $T && env LIMEN_SOCKET=/atrium/sockets/limen/limend.sock LIMEN_FRESCOD_ACTIVATION=$T/activation.sock \
    daemon -f -o $T/limend.log $B/limend </dev/null"
 i=0; while [ $i -lt 20 ] && ! V "test -S /atrium/sockets/limen/limend.sock"; do sleep 1; i=$((i+1)); done
 V "test -S /atrium/sockets/limen/limend.sock" && ok "limend up" || die "limend: $(V "tail -3 $T/limend.log" | tr '\n' ';')"
@@ -255,7 +258,7 @@ AU=$(V "ps -axo uid,comm | awk '\$2==\"atrium-archive\" {print \$1}'" | head -1)
 GU=$(V "id -u grantfm")
 case "$AU" in 5[0-9][0-9][0-9][0-9]) [ "$AU" != "$GU" ] && ok "as its own uid ($AU)" || bad "as Files' uid" ;; *) bad "Archive's uid [$AU]" ;; esac
 logwait $PLOG 'atrium-archive: listed' 40 && ok "listed" || bad "no listing: $(V "grep atrium-archive $PLOG | tail -3" | tr '\n' ';')"
-check "7 entries, 2 refused" "atrium-archive: listed 7 entries (2 refused)" "$(V "grep 'atrium-archive: listed' $PLOG | head -1")"
+check "7 entries, 3 refused (two names, one link)" "atrium-archive: listed 7 entries (3 refused)" "$(V "grep 'atrium-archive: listed' $PLOG | head -1")"
 [ "$(decodes)" -ge 1 ] && ok "through the decoder as _archivedec ($(decodes) session)" || bad "no decoder session as _archivedec: $(V "grep -i 'system worker' $PLOG | tail -3" | tr '\n' ';')"
 AL=$(newest_line)
 set -- $(geom "$AL"); AW=${1:-0}; AH=${2:-0}; AX=${3:-0}; AY=${4:-0}
