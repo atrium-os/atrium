@@ -60,6 +60,14 @@ event:
 pub activation: [u8; 16],   // random, from the kernel CSPRNG; all-zero on releases
 ```
 
+Only the window's own app gets the token. Every other subscriber gets the
+event with zeros, except the window manager, which gets the fixed word
+`REAL_ELSEWHERE` (`0xfe` x 16): never minted, so nothing spends it, but it
+tells Forum that a real device made the press, which its own real-device
+gestures need (Print Screen over an app, screenshot.md §3.2). Until the
+Screenshot VM run of 2026-12-23 the window manager got zeros too, so Print
+Screen and the click guard never saw a real press on an app window.
+
 frescod keeps, per live token:
 
 | field | meaning |

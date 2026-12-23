@@ -347,7 +347,8 @@ High), all taken in:
   app, the bar and toasts are greyed (`WmCapturePayload.grey`, at most
   64). Before it goes anywhere, the asking connection must still be open
   and a fresh registry read must name the same app and persona (R-L2).
-- Print Screen from a real device takes the screen at once, Alt+Print
+- Print Screen from a real device (frescod gives the window manager
+  `REAL_ELSEWHERE` for a press on an app's window, tabula.md §2) takes the screen at once, Alt+Print
   Screen the focused window, and Shift+Print Screen opens the overlay;
   all three go to Screenshot. A real press in a window resets its app's
   pause after two Cancels.

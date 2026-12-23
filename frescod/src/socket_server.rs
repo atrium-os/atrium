@@ -164,7 +164,7 @@ pub fn spawn_event_fanout(
                     let uid = window_uid(&ev, &comp);
                     let island = island_parent(&ev, &comp);
                     activation::mint_for(&mut ev, uid, island);
-                    activation::without_token(&ev)
+                    (activation::without_token(&ev), activation::for_wm(&ev))
                 });
                 /* Drags follow the input (tabula.md §4; frescod only). */
                 let extra = OBSERVE.get().map(|f| f(&ev, &comp)).unwrap_or_default();
@@ -335,8 +335,9 @@ mod island_stop_tests {
 }
 
 /// Send `ev` to every subscriber its route reaches; `bare` (the event
-/// without its token) to those other than the window's owner.
-fn fan_out(subs: &EventSubs, comp: &Arc<Mutex<Compositor>>, ev: DisplayEvent, bare: Option<DisplayEvent>) {
+/// without its token, and as the window manager gets it) to those other
+/// than the window's owner.
+fn fan_out(subs: &EventSubs, comp: &Arc<Mutex<Compositor>>, ev: DisplayEvent, bare: Option<(DisplayEvent, DisplayEvent)>) {
     let to = route(&ev, comp);
     // In points, at each window's scale (resolution-independence.md §3).
     let scale_of = |w: u32| u16::try_from(w).ok()
@@ -349,12 +350,12 @@ fn fan_out(subs: &EventSubs, comp: &Arc<Mutex<Compositor>>, ev: DisplayEvent, ba
         }
     };
     let Some(out) = wire(&ev) else { return };
-    let out_bare = match &bare {
-        Some(b) => match wire(b) {
-            Some(o) => o,
-            None => return,
+    let (out_bare, out_wm) = match &bare {
+        Some((b, w)) => match (wire(b), wire(w)) {
+            (Some(o), Some(w)) => (o, w),
+            _ => return,
         },
-        None => out_clone(&out),
+        None => (out_clone(&out), out_clone(&out)),
     };
     let owner = to.owner();
     let mut s = subs.lock().unwrap();
@@ -369,9 +370,14 @@ fn fan_out(subs: &EventSubs, comp: &Arc<Mutex<Compositor>>, ev: DisplayEvent, ba
         }
         let mine = owner == Some(sub.client_id);
         match &sub.tx {
-            SubTx::Wire(tx) => tx.send(out_clone(if mine { &out } else { &out_bare })).is_ok(),
-            SubTx::Split(tx) => tx.send(match (&bare, mine) {
-                (Some(b), false) => b.clone(),
+            SubTx::Wire(tx) => tx.send(out_clone(match (mine, sub.wm) {
+                (true, _) => &out,
+                (false, true) => &out_wm,
+                (false, false) => &out_bare,
+            })).is_ok(),
+            SubTx::Split(tx) => tx.send(match (&bare, mine, sub.wm) {
+                (Some((_, w)), false, true) => w.clone(),
+                (Some((b, _)), false, false) => b.clone(),
                 _ => ev.clone(),
             }).is_ok(),
         }

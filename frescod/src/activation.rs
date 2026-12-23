@@ -161,7 +161,7 @@ impl Table {
         self.counter += 1;
         e.counter = self.counter;
         let mut t = random();
-        while t == [0; 16] || t == fresco_scene_server::window::MINT_HERE || self.live.contains_key(&t) {
+        while t == [0; 16] || t == fresco_scene_server::window::MINT_HERE || t == REAL_ELSEWHERE || self.live.contains_key(&t) {
             t = random();
         }
         self.live.insert(t, e);
@@ -359,6 +359,23 @@ pub fn without_token(ev: &fresco_scene_server::window::DisplayEvent) -> fresco_s
     let mut e = ev.clone();
     if let E::InputKey { activation, .. } | E::InputPointerButton { activation, .. } = &mut e {
         *activation = [0; 16];
+    }
+    e
+}
+
+/// What the window manager gets in place of a real press's token on
+/// another app's window: never a token (no spend finds it), only the
+/// word that a real device made the press, which Forum's own real-device
+/// gestures need (Print Screen over an app, screenshot.md §3.2).
+pub const REAL_ELSEWHERE: [u8; 16] = [0xfe; 16];
+
+/// `ev` as the window manager gets it when the press isn't on its own
+/// window: the token replaced by [`REAL_ELSEWHERE`].
+pub fn for_wm(ev: &fresco_scene_server::window::DisplayEvent) -> fresco_scene_server::window::DisplayEvent {
+    use fresco_scene_server::window::DisplayEvent as E;
+    let mut e = ev.clone();
+    if let E::InputKey { activation, .. } | E::InputPointerButton { activation, .. } = &mut e {
+        *activation = REAL_ELSEWHERE;
     }
     e
 }
@@ -1055,6 +1072,21 @@ mod tests {
         let c = t.mint(button(0));
         assert_eq!(why(t.consume(5, &c, 1001, purpose::PASTE, |_| false, NOVIS)), refusal::NOT_FOCUSED, "window no longer focused");
         assert_eq!(why(t.consume(6, &c, 1001, purpose::PASTE, YES, NOVIS)), 0, "a refusal did not spend it");
+    }
+
+    #[test]
+    fn the_window_manager_learns_a_press_was_real_but_gets_nothing_to_spend() {
+        use fresco_scene_server::window::{DisplayEvent as E, MINT_HERE};
+        let mut t = Table::default();
+        let press = t.mint(key(0x46, 0, 0)); // Print Screen on an app's window
+        assert_ne!(press, REAL_ELSEWHERE);
+        let ev = E::InputKey { window_id: 3, hid_usage: 0x46, pressed: true, modifiers: 0, activation: press, repeat: false };
+        let E::InputKey { activation: wm, .. } = for_wm(&ev) else { unreachable!() };
+        assert_eq!(wm, REAL_ELSEWHERE);
+        assert!(wm != [0; 16] && wm != MINT_HERE, "Forum's real-device test is 'not zero'");
+        let E::InputKey { activation: bare, .. } = without_token(&ev) else { unreachable!() };
+        assert_eq!(bare, [0; 16], "other apps learn nothing");
+        assert_eq!(why(t.consume(1, &REAL_ELSEWHERE, 1001, purpose::PASTE, YES, NOVIS)), refusal::UNKNOWN, "the word is no token");
     }
 
     #[test]
