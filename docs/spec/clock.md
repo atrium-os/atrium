@@ -395,3 +395,23 @@ No High or Medium. The three Lows, taken in:
   Clock can't start (16 timers, none finished) becomes
   `Effect::TimerRefused`. That is posted as a notice ("Timer Eggs didn't
   start"), so the person hears of it even when the window is closed.
+
+## 16. The VM run (2026-12-23)
+
+`scripts/vm-clock-alarm-check.sh` (after `vm-automount-check.sh`, on the
+amd64 Vaahana guest) installs Clock signed, has alice grant it, runs
+praecod, the shelf as alice's surface and a headless frescod, launches Clock
+through portcullisd, and adds alarms with `clock` in Clock's jail. It passed
+with 0 failed on 242bf8467: praecod takes the alarm from `org.atrium.clock`
+for alice, the shelf draws the card, with no sound device the shelf answers
+Unheard and Clock is told, Snooze and Stop pressed on the card reach Clock
+as answers, and with `alarms` revoked praecod refuses and logs it. Idle with
+its window open, Clock uses under 0.1 s of CPU in 10 s.
+
+The runs found three faults, fixed: jaild refused the read-only mount of
+the alarm socket (an app's listed capability socket may now be mounted
+read-only); `Run::settle` marked the view dirty on every pass, so the
+window loop never waited and spun at the 5% resident CPU cap; and the file
+stamp was re-read after `tick`, so a `clock` edit that landed during a pass
+was taken as seen without a read (the stamp taken before a read is kept only
+when the read worked). The lock screen's card (§15) is not in this check.
