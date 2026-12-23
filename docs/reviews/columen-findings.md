@@ -4001,6 +4001,14 @@ Review of 2de36fe (no High). Asked for and built:
     core was woken for a thread that had left its queue again by
     the end of the call. The hardware layer's timer does nothing
     yet: no trap passes a deadline.
+    **Reviewed 2026-12-23 (of 3e88c39): nothing High; C-T-3 and
+    C-T-4 closed on the as-built.** Taken: the tree's step bound
+    argued at the constant; the lateness of a deadline on a core
+    that waits in a call is the round trip of that call's records,
+    to be measured under KVM in the hardware layer's step; the
+    other calls that end a wait read through for `Suspend`'s order
+    (none has it); time at a low rate in the walk of every call
+    (`every_call_among_three_cores_meets_deadlines_alike_in_both`).
   - **Budgets, a design note (mine, 2026-12-23; reviewed).** Kernel
     spec §8.2. The seam of two budgets back to back is taken for
     this version; a thread pays for its own calls and not for an
