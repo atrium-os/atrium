@@ -3663,9 +3663,17 @@ changed here, where it supersedes H4-7 and §10v:
 - **A compiler matter.** Two copies of the saved frame in `user` had the compiler
   keep the copying function's address in a register, which the frames check refuses
   on the trap path as a call through a pointer; the frame is now copied once.
-- **Run so far** only on Vaahana's software machine in the cloud (145 of 145), which
-  is no evidence for the halt pair or for an interrupt ending a halt. The run under
-  KVM on the box is recorded below when it is made.
+- **Run** on Vaahana's software machine in the cloud (145 of 145), which is no
+  evidence for the halt pair or for an interrupt ending a halt, and **on the Ubuntu
+  box under Vaahana with KVM** (f49508c, 2026-12-23; logs
+  `~/atrium-vm/columen-h4/committed-f49508c/`): the boot test three times, 145 of 145
+  each; the smoke image and the test image for a machine without an IOMMU twice each
+  with 16 processors. In every log all the checks above say ok, core 1 took a thread
+  from its queue five times and was left with none five times, the boot core idled
+  once while its thread waited and took it again once, and the log ends with the
+  idle line. Nothing hung. The longest hold of the lock by one entry was 0.48 to 0.79
+  million counts of the time counter. Not run: the test image with an IOMMU at 16
+  processors (the boot test runs it at 3).
 
 ## 11. How it is checked
 

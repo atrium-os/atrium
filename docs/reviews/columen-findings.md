@@ -3913,7 +3913,9 @@ Review of 2de36fe (no High). Asked for and built:
       test image's run only when the first thread is suspended, so a
       first thread stopped by another while its core idles ends
       nothing. Cloud smoke on Vaahana's software machine 145 of 145;
-      the run under KVM is the evidence for the halt and the wake.
+      on the box under Vaahana with KVM (f49508c) 145 of 145 three
+      times and four boots with 16 processors, nothing hung (hal
+      spec §10w).
     - Open: `Busy` is not used (a second waiter gets `AlreadyBound`);
       a bound notification. (The two traps are built: see S-1.)
   - **The smoke run under Vaahana (mine, 2026-12-23; Shankar: Columen
