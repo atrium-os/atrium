@@ -1435,6 +1435,13 @@ the review.
   lockstep case `a_device_whose_path_changed_is_not_put_behind_a_domain`.
   Not shown in an emulator: nothing there changes a path under the
   kernel (a hot-plug test is owed with a machine that can).
+  On the Ubuntu box under KVM (8ca39c0, logs
+  `~/atrium-vm/columen-h4/committed-8ca39c0/`): the test image with
+  the pins opened ran four times (3 processors three times, 16 once),
+  each to idle with `device-attach ok` and `device-dma ok`, so the
+  words kept at boot read the same through real configuration space
+  at the call; 7 functions in 5 groups, none held back. This box's
+  compiler passed the frames check too.
 - *A group is issued again only when the IOMMU has answered.* The kernel
   keeps, beside each group's header, the number of the record that last told
   the IOMMU where the group stands. While the IOMMU has yet to answer that
