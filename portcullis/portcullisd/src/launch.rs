@@ -747,11 +747,11 @@ fn launch_inner(
         };
         if let Some(old) = old {
             // Never another service's or app's data: only an app uid the
-            // registry binds to nothing else.
+            // registry binds to no other app.
             let other = portcullis_peer::AppRegistry::load(portcullis_peer::DEFAULT_REGISTRY).ok()
                 .and_then(|r| r.resolve(old).map(|(_, a)| a.to_string()))
                 .filter(|a| a != app_id);
-            if old < portcullis_peer::APP_UID_BASE || other.is_some() {
+            if !portcullis_overlay::rehome::earlier_app_uid(old, portcullis_peer::APP_UID_BASE, portcullis_peer::APP_UID_TOP, other.as_deref(), app_id) {
                 return Err(LaunchError::Failed("mount", format!(
                     "{} holds data of uid {old}{}, which isn't an earlier uid of {app_id}: not moved",
                     overlay_dir.display(), other.map(|a| format!(" ({a})")).unwrap_or_default())));

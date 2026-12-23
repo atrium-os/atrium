@@ -207,6 +207,13 @@ pub fn stray_owner(dir: &Path, app: u32) -> Option<u32> {
     None
 }
 
+/// Whether `old` may be taken for an earlier uid of `app`: an app uid
+/// (`base..top`, never a system service's, which sit above `top`) that
+/// the registry binds to no other app (`bound_to`).
+pub fn earlier_app_uid(old: u32, base: u32, top: u32, bound_to: Option<&str>, app: &str) -> bool {
+    (base..top).contains(&old) && bound_to.is_none_or(|a| a == app)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -265,6 +272,16 @@ mod tests {
             assert_eq!(stray_owner(&d, me + 1), Some(me));
         }
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn only_an_app_uid_of_no_other_app_is_taken_for_an_earlier_one() {
+        let ok = |u, b| earlier_app_uid(u, 50_000, 65_000, b, "org.atrium.clock");
+        assert!(ok(50_001, None));
+        assert!(ok(50_001, Some("org.atrium.clock")));
+        assert!(!ok(50_001, Some("org.atrium.mail")), "another app's");
+        assert!(!ok(65_020, None), "_arca, a service");
+        assert!(!ok(65_000, None) && !ok(1_001, None) && !ok(49_999, None));
     }
 
     #[test]
