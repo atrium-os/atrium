@@ -1,0 +1,11 @@
+//! Ludus's real-time renderer: layer 2 of the scene worker
+//! (docs/spec/ludus.md §5), written against the device interface of layer 3
+//! (§6). It takes the worker's resolved scene and never sees a game's bytes.
+
+#![deny(clippy::undocumented_unsafe_blocks)]
+
+pub mod device;
+mod scene;
+pub mod vulkan;
+
+pub use scene::{Frame, Renderer, Shaders};

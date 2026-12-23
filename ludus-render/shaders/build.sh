@@ -1,0 +1,9 @@
+#!/bin/sh
+# Compile the renderer's GLSL to SPIR-V beside the sources. The .spv files are
+# build outputs (gitignored), like every bundle's. GLSLANG names the compiler.
+set -eu
+cd "$(dirname "$0")"
+glslang=${GLSLANG:-glslangValidator}
+for src in *.vert *.frag; do
+    "$glslang" --quiet -V --target-env vulkan1.0 -o "$src.spv" "$src"
+done

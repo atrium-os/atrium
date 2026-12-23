@@ -469,6 +469,39 @@ long-lived one:
   verified bundle; only the host flag does.
 - Normals and UVs are carried and not yet shaded.
 
+### 9.2 As built: M1, so far
+
+New crate `ludus-render`, on a development host only.
+
+- **Device interface** (`src/device.rs`): the trait of §6 as far as the first
+  pass needs it. Buffers by id, a pipeline from SPIR-V words, one pass of
+  indexed draws with up to 128 bytes of constants each, and readback. The
+  renderer holds no GPU handle.
+- **Vulkan backend** (`src/vulkan.rs`): Vulkan 1.0 core, no extensions,
+  headless. The target is 32-bit float colour, a two-word integer visibility
+  image and 32-bit float depth; an adapter without one of them is refused by
+  name. Depth is reversed (one at the near plane, zero at infinity), so there
+  is no far plane. A draw is checked against the buffers and pipeline it
+  names before anything is recorded.
+- **First pass** (`src/scene.rs`, `shaders/visibility.*`): each placement is
+  one indexed draw, from both sides, with the image-plane camera folded into
+  its constants. It writes the unlit colour (reflectance under the
+  environment) and, per pixel, which placement is seen and how far away. A
+  geometry is uploaded once and kept while the scene places it: a frame that
+  only moves things uploads no geometry bytes.
+- **Oracle**: `fresco_3d::primary_at` gives what the ray through each pixel
+  centre sees. `cd ludus-render && sh shaders/build.sh && cargo test --release`
+  compares every pixel at 1280 by 720 on three scenes (a small mesh over a
+  wall, one sphere placed five times, 131,072 triangles). Tolerance: 0.02% of
+  pixels may differ, for centres that lie on a silhouette. Seen on llvmpipe
+  (a software adapter) 2026-12-23: 17, 2 and 5 pixels of 921,600. A camera
+  nudged by 0.02 fails the comparison. Shaders are GLSL built by
+  `shaders/build.sh` (glslang); the `.spv` files are build outputs.
+
+Not yet: lighting, shadows, textures, normals and UVs in the vertex format,
+device-local buffers with patching, presentation to the compositor, and the
+worker using any of it. No number from llvmpipe is a product number.
+
 ## 10. Where it will not work
 
 - **Existing games and engines.** They are not Ludus games. Texture road.

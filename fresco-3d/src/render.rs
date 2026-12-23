@@ -40,6 +40,9 @@ struct Triangle {
     e2: V,
     n: V,
     r: V,
+    /// Which placement it belongs to: the small-mesh surfaces in order, then
+    /// the geometry placements.
+    placement: u32,
 }
 /// Möller–Trumbore distance along `d`, or `None` for a miss.
 fn hit_distance(t: &Triangle, o: V, d: V) -> Option<f32> {
@@ -234,18 +237,10 @@ pub(super) fn frame(snapshot: &Snapshot) -> Result<Vec<[f32; 4]>, &'static str> 
 /// Largest view edge the reference renderer accepts.
 pub const MAX_EXTENT: usize = 4096;
 
-/// Render `width` by `height` pixels. Pixel centres sample the camera's image
-/// plane, so every extent shows the same field of view.
-pub fn frame_at(
-    snapshot: &Snapshot,
-    width: usize,
-    height: usize,
-) -> Result<Vec<[f32; 4]>, &'static str> {
-    if !(1..=MAX_EXTENT).contains(&width) || !(1..=MAX_EXTENT).contains(&height) {
-        return Err("invalid");
-    }
+/// Every triangle of the scene in world space.
+fn triangles(snapshot: &Snapshot) -> Result<Vec<Triangle>, &'static str> {
     let mut tris = Vec::new();
-    for (m, s) in &snapshot.surfaces {
+    for (placement, (m, s)) in (0u32..).zip(&snapshot.surfaces) {
         for idx in &m.triangles {
             let [a, b, c] = idx.map(|i| m.positions.get(usize::from(i)).copied());
             let (Some(a), Some(b), Some(c)) = (a, b, c) else {
@@ -260,10 +255,12 @@ pub fn frame_at(
                 e2,
                 n: unit(n),
                 r: s.reflectance,
+                placement,
             });
         }
     }
-    for placed in &snapshot.geometry {
+    let first = u32::try_from(snapshot.surfaces.len()).map_err(|_| "capacity")?;
+    for (placement, placed) in (first..).zip(&snapshot.geometry) {
         let g = &placed.geometry;
         let at = |i: u32| -> Option<V> {
             let [x, y, z] = *g.positions.get(i as usize)?;
@@ -277,10 +274,50 @@ pub fn frame_at(
                 return Err("invalid");
             };
             let (e1, e2) = (sub(b, a), sub(c, a));
-            tris.push(Triangle { a, e1, e2, n: unit(cross(e1, e2)), r: placed.surface.reflectance });
+            tris.push(Triangle { a, e1, e2, n: unit(cross(e1, e2)), r: placed.surface.reflectance, placement });
         }
     }
-    let accel = Accel::new(tris);
+    Ok(tris)
+}
+
+/// What the ray through the centre of each pixel sees first: the placement
+/// (small-mesh surfaces in snapshot order, then geometry placements) and the
+/// distance to it, or `None` for the environment. Rows run top to bottom.
+/// This is the visibility a real-time renderer is checked against.
+pub fn primary_at(
+    snapshot: &Snapshot,
+    width: usize,
+    height: usize,
+) -> Result<Vec<Option<(u32, f32)>>, &'static str> {
+    if !(1..=MAX_EXTENT).contains(&width) || !(1..=MAX_EXTENT).contains(&height) {
+        return Err("invalid");
+    }
+    let accel = Accel::new(triangles(snapshot)?);
+    let c = &snapshot.camera;
+    Ok((0..width * height)
+        .map(|pixel| {
+            let u = ((pixel % width) as f32 + 0.5) / width as f32;
+            let v = 1. - ((pixel / width) as f32 + 0.5) / height as f32;
+            let primary = unit(add(
+                add(sub(c.lower_left, c.origin), scale(c.horizontal, u)),
+                scale(c.vertical, v),
+            ));
+            accel.nearest(c.origin, primary).map(|(tri, t)| (tri.placement, t))
+        })
+        .collect())
+}
+
+/// Render `width` by `height` pixels. Pixel centres sample the camera's image
+/// plane, so every extent shows the same field of view.
+pub fn frame_at(
+    snapshot: &Snapshot,
+    width: usize,
+    height: usize,
+) -> Result<Vec<[f32; 4]>, &'static str> {
+    if !(1..=MAX_EXTENT).contains(&width) || !(1..=MAX_EXTENT).contains(&height) {
+        return Err("invalid");
+    }
+    let accel = Accel::new(triangles(snapshot)?);
     let c = &snapshot.camera;
     let env = snapshot.environment.radiance;
     let mut image = Vec::with_capacity(width * height);
@@ -338,7 +375,7 @@ mod tests {
 
     fn triangle(a: V, b: V, c: V) -> Triangle {
         let (e1, e2) = (sub(b, a), sub(c, a));
-        Triangle { a, e1, e2, n: unit(cross(e1, e2)), r: [0.5; 3] }
+        Triangle { a, e1, e2, n: unit(cross(e1, e2)), r: [0.5; 3], placement: 0 }
     }
 
     /// `count` small triangles scattered through a 10 m cube, some of them
