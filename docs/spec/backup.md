@@ -1407,3 +1407,37 @@ only", §13.2); and nothing in first-boot setup reads a backup disk.
 3. The disk opens with the person's recovery key (a new slot, recommended:
    nothing new to keep), or with the stick's own printed recovery code
    from formatting.
+
+### 15.4 Plan review taken in (2026-12-23, report 6ff0a9f09)
+
+- **B4-H1, everything on the disk is authenticated.** A seal to the
+  recovery public key keeps a secret but proves no author: anyone with the
+  public key could make a disk that opens with the person's real card and
+  carries keys they chose. At account creation arcad derives
+  `K_auth = HKDF(recovery, "atrium-horreum-backup-auth-v1")` and keeps it in
+  the store; it MACs every envelope, type 4 slot and store copy it writes.
+  Setup derives K_auth from the typed key and refuses anything that doesn't
+  verify before it uses any key in it. A store made before this has no
+  K_auth: its disks restore only here until the person confirms the
+  recovery key once (Settings asks), which lets arcad derive it.
+- **B4-M1, the binding.** Each blob's AAD names its purpose (envelope,
+  type 4 slot, store copy), a format version, the user, the persona, the
+  key uuid, the disk uuid and the recovery public key's fingerprint, and
+  its key comes from its own HKDF info, so no blob can stand in for
+  another or for a persona-recovery file.
+- **B4-M2, arcad holds the keys.** Setup hands arcad the typed key once
+  (`RESTORE_BEGIN`); arcad verifies, opens the slot, loads each K_p with
+  GK_LOAD, runs V_RECOVER on the store copy, and answers names and counts
+  only. It zeroes the key at `RESTORE_END` (after B4d, not after step 2).
+  arcad takes `RESTORE_BEGIN` only while `oobe_pending` is set, no person
+  exists in the store, and the caller is root on the host (jail 0).
+- **B4-M3, rollback.** (a) A disk not attached when the recovery key
+  changes still opens with the old card; when it is next seen, Settings
+  offers to reseal it or erase it. (b) The store copy's hash and a counter
+  go into the version's metadata, and setup restores the store from the
+  same version as the files. (c) Each Arca item keeps its own policy
+  (verify each use, and so on) through the restore.
+- **B4-L1.** A reseal replaces envelopes (temporary file, fsync, rename),
+  so `O_EXCL` is only for the first write. A disk the old machine still
+  adopts for the same group keeps working there: both machines hold the
+  same K_p, and each sees the other's versions as the group's.
