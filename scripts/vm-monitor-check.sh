@@ -24,7 +24,7 @@
 #     refusal); its window is drawn (screenshot);
 #   - in Monitor, Shift+Delete asks first and Escape quits nothing; Delete
 #     on Clock's row quits Clock with the key's press, and portcullisd
-#     says Monitor quit it;
+#     says Monitor quit it (Delete asks, Enter on the band confirms);
 #   - with Monitor's system grant revoked, Usage refuses Monitor;
 #   - no panic.
 # The host needs python3 with Pillow. Screenshots and logs land in out-dir. Ends "monitor: N ok, M failed"
@@ -222,8 +222,9 @@ check "Shift+Delete on the chosen row asks first (the band shows)" yes "$BAND"
 key 0x29                                     # Escape
 sleep 2
 check "Shift+Delete then Escape quits nothing" "$CPID" "$(V "pgrep -x atrium-clock | head -1")"
-key 0x4C                                     # Delete: Quit
-logwait $PLOG "quit org.atrium.clock (personal) for uid $MU" 20 && ok "Delete on Clock's row: portcullisd says Monitor quit Clock" \
+key 0x4C                                     # Delete: Quit asks (a shortcut's press approves nothing)
+key 0x28                                     # Enter on the band: its press quits
+logwait $PLOG "quit org.atrium.clock (personal) for uid $MU" 20 && ok "Delete, then Enter on the band: portcullisd says Monitor quit Clock" \
     || bad "no quit: $(V "grep -E 'QuitApp|quit' $PLOG | tail -3" | tr '\n' ';')"
 i=0; while [ $i -lt 10 ] && V "pgrep -x atrium-clock >/dev/null"; do sleep 1; i=$((i+1)); done
 check "and Clock has ended" "" "$(V "pgrep -x atrium-clock")"

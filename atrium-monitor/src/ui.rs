@@ -47,10 +47,16 @@ pub enum Action {
     SortBy(Column),
     Select(String),
     Step(isize),
+    /// Quit the chosen app at once: a click (Quit in the bar) or Enter
+    /// (the palette), whose press portcullisd spends.
     Quit(Token),
+    /// Open the band that asks before a Quit: Delete is a shortcut, and a
+    /// shortcut's press approves nothing, so the band's Enter or button does.
+    AskQuit,
     /// Open the band that asks before a Force Quit.
     AskForce,
-    ForceQuit(Token),
+    /// The band's Quit or Force Quit, with its own press.
+    Confirm(Token),
     Cancel,
     Scroll(f32),
 }
@@ -70,6 +76,8 @@ pub struct Shown {
     pub selected: Option<String>,
     /// The Force Quit band's words, while it asks.
     pub asking: Option<String>,
+    /// The band asks about a Force Quit (else a Quit).
+    pub asking_force: bool,
     /// Why there are no rows, when there are none.
     pub note: String,
     pub machine: Machine,
@@ -91,7 +99,7 @@ pub struct MonitorView {
 
 fn palette_entries() -> Vec<PaletteEntry<Action>> {
     vec![
-        PaletteEntry::new("Quit App", Action::Quit([0; 16])).category("App").shortcut("Delete"),
+        PaletteEntry::new("Quit App…", Action::AskQuit).category("App").shortcut("Delete"),
         PaletteEntry::new("Force Quit App…", Action::AskForce).category("App").shortcut("Shift+Delete"),
         PaletteEntry::new("Show Apps", Action::Tab(0)).category("View").shortcut("Ctrl+1"),
         PaletteEntry::new("Show System", Action::Tab(1)).category("View").shortcut("Ctrl+2"),
@@ -156,10 +164,10 @@ impl MonitorView {
         let asking = self.shown.get_cloned().asking.is_some();
         let a = match key {
             Key::Escape if asking => Action::Cancel,
-            Key::Enter if asking => Action::ForceQuit(activation),
+            Key::Enter if asking => Action::Confirm(activation),
             Key::Up if plain => Action::Step(-1),
             Key::Down if plain => Action::Step(1),
-            Key::Delete if plain && !m.shift => Action::Quit(activation),
+            Key::Delete if plain && !m.shift => Action::AskQuit,
             Key::Delete if plain && m.shift => Action::AskForce,
             Key::Char if primary && chars == "1" => Action::Tab(0),
             Key::Char if primary && chars == "2" => Action::Tab(1),
@@ -231,8 +239,8 @@ impl View for MonitorView {
             let sc = send.clone();
             Button::ghost("Cancel").at(x, y + 8.0).width(bw).height(24.0).on_click(move || sc(Action::Cancel)).render(ctx);
             let sf = send.clone();
-            Button::destructive("Force Quit").at(x - bw - space::XS, y + 8.0).width(bw).height(24.0)
-                .on_click(move || sf(Action::ForceQuit(pergola::clipboard::current_activation().unwrap_or([0; 16]))))
+            Button::destructive(if s.asking_force { "Force Quit" } else { "Quit" }).at(x - bw - space::XS, y + 8.0).width(bw).height(24.0)
+                .on_click(move || sf(Action::Confirm(pergola::clipboard::current_activation().unwrap_or([0; 16]))))
                 .render(ctx);
         }
 
@@ -376,6 +384,7 @@ struct Asking {
     instance: String,
     name: String,
     words: String,
+    force: bool,
 }
 
 impl Run {
@@ -439,21 +448,27 @@ impl Run {
                 }
                 self.asking = None;
             }
-            Action::AskForce => {
+            Action::AskQuit | Action::AskForce => {
+                let force = matches!(a, Action::AskForce);
                 if self.view.tab.get() == 0 {
                     self.asking = self.table.chosen().map(|r| Asking {
                         instance: r.instance.clone(),
                         name: r.name.clone(),
-                        words: format!("Force Quit {} ({})? Unsaved changes are lost.", r.name, r.persona),
+                        words: if force {
+                            format!("Force Quit {} ({})? Unsaved changes are lost.", r.name, r.persona)
+                        } else {
+                            format!("Quit {} ({})?", r.name, r.persona)
+                        },
+                        force,
                     });
                 }
             }
-            Action::ForceQuit(activation) => {
+            Action::Confirm(activation) => {
                 // Only from the open band, for the instance it named, while
                 // that instance is still listed.
                 if let Some(a) = self.asking.take() {
                     if self.table.rows.iter().any(|r| r.instance == a.instance) {
-                        out.push(Effect::Quit { instance: a.instance, name: a.name, force: true, activation });
+                        out.push(Effect::Quit { instance: a.instance, name: a.name, force: a.force, activation });
                     }
                 }
             }
@@ -506,6 +521,7 @@ impl Run {
             sort: self.table.sort,
             selected: self.table.selected.clone(),
             asking: self.asking.as_ref().map(|a| a.words.clone()),
+            asking_force: self.asking.as_ref().is_some_and(|a| a.force),
             note: self.note.clone(),
             machine: self.machine.clone(),
             status,

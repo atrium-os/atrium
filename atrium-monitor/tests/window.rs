@@ -116,11 +116,19 @@ fn quit_sends_the_press_and_force_quit_asks_first() {
     r.key(Key::Down, false, 0);
     r.key(Key::Down, false, 0);
     assert_eq!(r.run.table.chosen().map(|c| c.name.as_str()), Some("Files"));
+    // Delete is a shortcut, whose press approves nothing: it asks, and the
+    // band's Enter (its own press) quits.
     r.key(Key::Delete, false, 7);
-    assert_eq!(r.effects, vec![Effect::Quit { instance: "b2".into(), name: "Files".into(), force: false, activation: [7; 16] }], "the key's own press");
+    assert!(r.effects.is_empty(), "Delete alone quits nothing");
+    assert!(r.says("Quit Files (Personal)?"), "{:?}", r.texts());
+    r.key(Key::Enter, false, 8);
+    assert_eq!(r.effects, vec![Effect::Quit { instance: "b2".into(), name: "Files".into(), force: false, activation: [8; 16] }], "the Enter's own press");
+    r.effects.clear();
+    r.act(Action::Quit([6; 16]));
+    assert_eq!(r.effects, vec![Effect::Quit { instance: "b2".into(), name: "Files".into(), force: false, activation: [6; 16] }], "Quit's click at once");
     r.effects.clear();
 
-    r.act(Action::ForceQuit([2; 16]));
+    r.act(Action::Confirm([2; 16]));
     assert!(r.effects.is_empty(), "Force Quit never without its band");
     r.key(Key::Delete, true, 0);
     assert!(r.says("Force Quit Files (Personal)? Unsaved changes are lost."), "{:?}", r.texts());
@@ -129,7 +137,7 @@ fn quit_sends_the_press_and_force_quit_asks_first() {
     assert!(r.effects.is_empty());
 
     r.act(Action::AskForce);
-    r.act(Action::ForceQuit([9; 16]));
+    r.act(Action::Confirm([9; 16]));
     assert_eq!(r.effects, vec![Effect::Quit { instance: "b2".into(), name: "Files".into(), force: true, activation: [9; 16] }], "the band's own press");
     r.effects.clear();
     r.run.msg(Msg::Quitted { name: "Files".into(), force: true, got: Ok(()) });
@@ -151,7 +159,7 @@ fn the_band_goes_with_its_instance() {
     r.run.msg(Msg::Apps(Reading { at_ns: 2_000_000_000, apps: vec![app("zz", "Mail", Some(0), None)], truncated: true }));
     r.frame();
     assert!(!r.says("Force Quit Mail"));
-    r.act(Action::ForceQuit([3; 16]));
+    r.act(Action::Confirm([3; 16]));
     assert!(r.effects.is_empty(), "the new Mail was never asked about");
     assert!(r.says("more not listed"), "{:?}", r.texts());
 }
@@ -186,6 +194,6 @@ fn force_quit_ends_the_instance_the_band_named_even_if_the_selection_moved() {
     // The selection moves without going through an action that closes the
     // band (a refresh re-sorts the rows under it).
     r.run.table.selected = Some("b2".into());
-    r.act(Action::ForceQuit([4; 16]));
+    r.act(Action::Confirm([4; 16]));
     assert_eq!(r.effects, vec![Effect::Quit { instance: "a1".into(), name: "Mail".into(), force: true, activation: [4; 16] }]);
 }

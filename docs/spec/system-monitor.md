@@ -242,6 +242,15 @@ controls: letting Force Quit through without the band fails
 `quit_sends_the_press_and_force_quit_asks_first`, and keeping a selection
 whose instance ended fails `the_selection_follows_its_instance_and_goes_with_it`.
 
+### 10.0a Delete asks first
+
+The first VM run with portcullisd reachable found Delete's Quit refused:
+frescod lets a key press approve (`APPROVE`) only if it is Enter, and
+Delete is a shortcut. So Delete (and the palette's Quit App…) now opens
+the same band as Shift+Delete, saying "Quit NAME (PERSONA)?", and the
+band's Enter or Quit button sends the quit with its own press. Quit in
+the bar quits at once with its click.
+
 ### 10.0 The VM check
 
 `scripts/vm-monitor-check.sh` (24 checks, written, not yet run) drives the
