@@ -1059,9 +1059,11 @@ calls that waited for a core to hear other words):
 3. *Model:* a core set its timer when its thread touched memory, which is no entry
    into the kernel. Only an entry sets it.
 4. *Model, a rule:* "a thread with a revoke in progress can run" did not hold for a
-   thread out of time. It need not: such a thread is as one in a queue, its period
-   ends (`State::runs_in_time`). The longest a revoke's mark is held for this is
-   one period, which is `SchedControl`'s to choose.
+   thread out of time. First answered by weakening the rule; the review made it
+   whole again (C-B-3): a thread whose context runs out of time gives its revoke
+   up, in `charge` before `out_of_time`, as `Suspend` does. A period can be 2^62
+   counts, and nothing stays marked for it. `runs_in_time` stays for one use:
+   judging whether a core that runs a thread has been told to stop (point 5).
 5. *Both:* two cores can come to count on one context (it was unbound from a thread
    that still ran and bound to another). When one runs it out the other's thread
    is not stopped by a record: an empty budget is no stop. That core's timer stands

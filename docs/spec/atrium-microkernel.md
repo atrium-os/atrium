@@ -2246,6 +2246,33 @@ is gone is charged nothing. A context already out of time that is charged again
 and found. With it: a period is at most `MOST_PERIOD` (2^62 counts), so that no sum
 of counts a program chose can run over.
 
+**The review of the kernel's budgets (reviewer, 2026-12-24; no High).** C-B-1 is
+closed and C-B-2 accepted.
+
+- **C-B-3 (Medium, closed in the model and the kernel).** A thread out of time
+  kept its revoke, so what it was revoking stayed marked, and closed to every
+  other derivation, for as long as a period is: up to 2^62 counts, and the
+  period is not the choice of whoever waits for that memory. Now a thread whose
+  context runs out of time gives its revoke up, as one that is suspended or
+  waits does (`give_up` where the charge finds the budget empty, in the model
+  and in the kernel). A revoke can be made again by anyone with the right, and
+  the rule of CS23 keeps one that is made again from starving. The rule "a
+  thread with a revoke in progress can run" is whole again (`can_run`, which an
+  empty budget fails). Test `a_thread_out_of_time_gives_up_its_revoke`; the
+  fault "keeps the mark when out of time" planted in the model and in the kernel and
+  found in both (by the test, and by the comparison's walk of budgets).
+- **The bound on overrun.** One context that two cores count on (unbound from a
+  thread that still ran, bound to another thread, put on another core, before
+  the first core had heard) is run by each for what that core last knew was
+  left and no longer. So after a rebind the most that is run in a period is the
+  budget once for each core that counts on it, and since a thread record
+  reaches the first core within one entry, twice the budget in all. Test
+  `two_cores_that_count_on_one_context_run_two_budgets_at_most` stands at that
+  bound: both cores run four counts of a budget of four, and the next period
+  begins where it would have.
+- The stack of 8 MiB for the comparison's debug build is the test's, not the
+  kernel's; the image's check of frame sizes is the guard for the kernel.
+
 ## 9. Power
 
 Mechanism in the kernel, policy in the power cell (Moderamen plus Laminar's controller),
