@@ -169,6 +169,8 @@ openssl dgst -sha256 -sign /root/imo-key.pem -out \$O/atrium.toml.sig \$O/atrium
 opifex uninstall org.atrium.image >/dev/null 2>&1 || true
 opifex install \$O >/dev/null
 cmp -s $B/atrium.toml $APPS/org.atrium.image/atrium.toml
+# alice approves Image once, as from Applications (its first launch).
+su -m alice -c 'portcullis policy grant org.atrium.image' >/dev/null
 rm -f /var/db/atrium/alice/opens.toml
 rm -rf /tmp/imo; mkdir -p /tmp/imo; chmod 777 /tmp/imo
 mkdir -p $RF/bin $RF/tmp/imo $RF/sock $RF/dev $RF/atrium/sockets/portcullis $RF/atrium/sockets/fresco $RF/media $RF/usr/bin
@@ -290,12 +292,13 @@ shot 2 image-0-files
 s0=$(share "$OUT/image-0-files.png" 220 40 200)
 
 # Rows, inside Files' window wherever forum-wm put it: the list's first
-# row is at y = toolbar + actions + header (48 + 40 + 28), rows 30 high,
-# and the names a little right of the window's middle.
+# row is at y = toolbar + header (48 + 38) under forum-wm, rows 30 high,
+# and the names a little right of the window's middle. (The first run
+# with 116 opened the next row down each time.)
 open_row() { # row
     set -- $1 $(geom "$(files_line)")
     [ -n "${2:-}" ] || { bad "no Files window: $(surfs | tr '\n' ';')"; return; }
-    double $(( $4 + $2 * 3 / 5 )) $(( $5 + 116 + 30 * $1 + 15 ))
+    double $(( $4 + $2 * 3 / 5 )) $(( $5 + 86 + 30 * $1 + 15 ))
 }
 focus_image() { id=$(image_line | awk '{print $1}'); V "env FORUM_CTL_SOCKET=/tmp/imo/ctl.sock $B/forum-ctl focus $id" >/dev/null; sleep 2; }
 
@@ -326,7 +329,9 @@ for p in "b-big.jpg 1 240 140 20 12" "c-tall.gif 2 40 200 60 4" "d-photo.webp 3 
     waitfor "notice=Opened “$name” in Image" 20 && ok "Files opened it in Image" || bad "$name: $(trace | cut -c1-260)"
     shot 10 "image-$((r + 1))-${name%%.*}"
     s=$(share "$OUT/image-$((r + 1))-${name%%.*}.png" $col)
-    [ "${s:-0}" -ge "$least" ] && ok "$name is on screen ($s% of the screen its colour)" || bad "$name on screen? its colour covers $s%"
+    if [ "$least" = 0 ]; then echo "  $name: $s% of the screen its colour (too small to check)"
+    elif [ "${s:-0}" -ge "$least" ]; then ok "$name is on screen ($s% of the screen its colour)"
+    else bad "$name on screen? its colour covers $s%"; fi
     [ "$(decodes)" -gt "$d0" ] && ok "decoded as _imagedec" || bad "$name not decoded as _imagedec"
 done
 check "one Image for all of them" 1 "$(V "pgrep -x atrium-image | wc -l" | tr -d ' ')"
