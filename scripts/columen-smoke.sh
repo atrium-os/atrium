@@ -183,7 +183,12 @@ check "the firmware's random bytes reached the kernel" 1 "$(has "^columen: key f
 check "the image said it is a smoke image" 1 "$(has '^columen: SMOKE IMAGE')"
 check "the kernel looked at the loader's page tables" 1 "$(has '^columen: page tables checked')"
 check "nothing stopped" 0 "$(has 'STOP')"
-check "the smoke build said what it is" 1 "$( [ "$(has 'SMOKE BUILD, NOT A KERNEL TO RUN')" -ge 1 ] && echo 1 || echo 0)"
+if [ "$VMM" = vaahana ]; then
+    # A real processor under KVM has all the kernel asks for.
+    check "the processor lacks nothing: the smoke build waived nothing" 0 "$(has 'SMOKE BUILD, NOT A KERNEL TO RUN')"
+else
+    check "the smoke build said what it is" 1 "$( [ "$(has 'SMOKE BUILD, NOT A KERNEL TO RUN')" -ge 1 ] && echo 1 || echo 0)"
+fi
 # Most of the machine's memory is free and all of it is accounted for.
 free_mb="$(line '^columen: firmware: ' | sed -n 's/.* \([0-9][0-9]*\) MiB free$/\1/p')"
 handed_mb="$(line '^columen: kernel took ' | sed -n 's/.* blocks, \([0-9][0-9]*\) MiB to the root task.*/\1/p')"
@@ -212,16 +217,22 @@ check "a core's wait for the lock is bounded, longer under a hypervisor, and by 
 # processor's own, and the other processors are started through it:
 # each begins on a page below 1 MiB, arrives in the kernel on its
 # own stack, is set up and compared like the boot processor, and
-# starts with the kernel. This emulator clears a processor's memory
-# type ranges when it resets it for the start, which no processor
-# does: each gets the boot processor's.
+# starts with the kernel. QEMU's translator clears a processor's
+# memory type ranges when it resets it for the start, which no
+# processor does: each gets the boot processor's. Vaahana leaves them,
+# and nothing is written.
+if [ "$VMM" = vaahana ]; then
+    RANGES=''
+else
+    RANGES="; its memory type ranges were not the boot processor's and were written as those"
+fi
 check "the boot processor's interrupt controller is on" 1 \
     "$(has '^columen: interrupt controller on, every local vector masked$')"
 check "a page below 1 MiB and a table below 4 GiB were set aside for the others to begin with" 1 \
     "$(has '^columen: other processors begin on the page at 0x[0-9a-f]\{4,5\}, with the table at 0x[0-9a-f]\{5,8\}$')"
 for n in 1 2; do
     check "processor $n arrived, was made like the boot processor and runs" 1 \
-        "$(has "^columen: processor $n runs, number 0x$n at its interrupt controller; its memory type ranges were not the boot processor's and were written as those\$")"
+        "$(has "^columen: processor $n runs, number 0x$n at its interrupt controller$RANGES\$")"
 done
 check "every processor runs" 1 "$(has "^columen: $CORES of $CORES processors run; ")"
 check "no processor was left out" 0 "$(has 'is left out\|did not answer\|is not started')"
@@ -248,10 +259,16 @@ for n in 1 2; do
         bad "core $n answered [$times] times of [$waited]"
     fi
 done
-# No emulated processor says its time counter's rate: it is measured
-# against the power management timer the firmware names.
-check "the time counter's rate was measured against the power management timer" 1 \
-    "$(has '^columen: the time counter counts [1-9][0-9]\{7,10\} times a second, measured against the power management timer$')"
+# QEMU's translator does not say its time counter's rate: it is
+# measured against the power management timer the firmware names.
+# Under KVM the hypervisor says it.
+if [ "$VMM" = vaahana ]; then
+    check "the time counter's rate is the one the hypervisor says" 1 \
+        "$(has '^columen: the time counter counts [1-9][0-9]\{7,10\} times a second, the hypervisor says$')"
+else
+    check "the time counter's rate was measured against the power management timer" 1 \
+        "$(has '^columen: the time counter counts [1-9][0-9]\{7,10\} times a second, measured against the power management timer$')"
+fi
 # The floating-point and vector registers (step H3 b): turned on and
 # read back; a saved state the processor refuses is the one fault the
 # kernel goes on from, once, and the first state loads after it.
