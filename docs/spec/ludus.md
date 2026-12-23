@@ -427,8 +427,23 @@ In `fresco-3d`, on the private channel, class display. Checked by
   and UVs are stored and not yet used by the reference renderer. A scene with
   geometry and an extension colour node is `unsupported` for now.
 
-Still open in M0: commit acknowledged before its frame (the worker also still
-stops at 64 versions), the view extent as a record, assets by hash from a
+- **Accept, op 6, and the frame event, op 7.** An accept takes the commit's
+  32-byte request, runs every check a commit runs, makes the staged edits the
+  committed scene and replies with the new version as a `u64`, without
+  drawing. The worker draws when the owner's socket has nothing to read, or
+  as soon as the frame on show is two accepted versions behind, and always
+  draws the newest version: versions between are never drawn. Each frame it
+  publishes this way is announced by an unasked one-way record, op 7: `u64`
+  version shown, `u64` count of such frames. A frame that cannot be drawn is
+  skipped and the last one stays; the scene stays accepted. The waiting
+  commit (op 0x31) is unchanged and the two may be mixed.
+
+The worker is still the diagnostic one: it captures every record, takes 4,096
+records a connection and stops at 64 versions, so it cannot yet carry a game
+loop or a 100,000-triangle upload over one connection (the library does both
+in its tests). M1 replaces it with the long-lived worker.
+
+Still open in M0: the view extent as a record, assets by hash from a
 descriptor, and the M0 check script.
 
 ## 10. Where it will not work
