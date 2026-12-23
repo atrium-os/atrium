@@ -10,7 +10,7 @@ use fresco_protocol::{scene_ops::ATRIUM_CORE_MESH, SceneNodeSetPayload};
 use serde::{Deserialize, Serialize};
 
 mod render;
-pub use render::{HEIGHT, WIDTH};
+pub use render::{frame_at, HEIGHT, MAX_EXTENT, WIDTH};
 
 pub const HELLO: u16 = 1;
 pub const QUIT: u16 = 2;
@@ -297,7 +297,192 @@ pub const ENVIRONMENT: u32 = 0x100b;
 pub const CAMERA: u32 = 0x100c;
 pub const INSTANCE: u32 = 0x100d;
 pub const MAX_RECORD: usize = 4096;
-pub const MAX_SCENE_BYTES: usize = 65536;
+/// Largest logical scene grant a launch authority may give one connection.
+pub const MAX_SCENE_BYTES: usize = 256 << 20;
+
+/// Ask for this connection's limits; the reply is [`Limits::to_wire`].
+pub const LIMITS: u16 = 4;
+/// Append elements to one stream of a geometry staged in this transaction.
+pub const DATA: u16 = 5;
+/// A mesh with 32-bit indices and optional normals and texture coordinates.
+/// Its elements arrive in [`DATA`] records.
+pub const GEOMETRY: u32 = 0x100e;
+/// [`DATA`] header: node id (u32 LE) and stream.
+pub const DATA_HEADER: usize = 5;
+pub const STREAM_POSITIONS: u8 = 0;
+pub const STREAM_TRIANGLES: u8 = 1;
+pub const STREAM_NORMALS: u8 = 2;
+pub const STREAM_UVS: u8 = 3;
+pub const HAS_NORMALS: u8 = 1;
+pub const HAS_UVS: u8 = 2;
+/// Geometry triangles one scene may resolve to, counting each placement.
+pub const MAX_GEOMETRY_TRIANGLES: u32 = 1 << 20;
+
+/// What this connection may use. Sent in answer to [`LIMITS`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    pub record_bytes: u32,
+    pub scene_bytes: u64,
+    pub nodes: u32,
+    pub geometry_triangles: u32,
+    pub view_extent: u32,
+}
+pub const LIMITS_WIRE: usize = 28;
+impl Limits {
+    /// Version 1: five little-endian fields after a u32 version.
+    pub fn to_wire(&self) -> [u8; LIMITS_WIRE] {
+        let mut out = [0; LIMITS_WIRE];
+        out[..4].copy_from_slice(&1u32.to_le_bytes());
+        out[4..8].copy_from_slice(&self.record_bytes.to_le_bytes());
+        out[8..16].copy_from_slice(&self.scene_bytes.to_le_bytes());
+        out[16..20].copy_from_slice(&self.nodes.to_le_bytes());
+        out[20..24].copy_from_slice(&self.geometry_triangles.to_le_bytes());
+        out[24..28].copy_from_slice(&self.view_extent.to_le_bytes());
+        out
+    }
+}
+
+/// The declaration a [`GEOMETRY`] record carries. Element data follows in
+/// [`DATA`] records and must be complete before the commit.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct GeometryParams {
+    pub vertices: u32,
+    pub triangles: u32,
+    pub streams: u8,
+}
+
+/// A retained mesh above the small-mesh caps.
+#[derive(Clone, Debug)]
+pub struct Geometry {
+    pub declared: GeometryParams,
+    pub positions: Vec<[f32; 3]>,
+    pub triangles: Vec<[u32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub uvs: Vec<[f32; 2]>,
+}
+
+impl Geometry {
+    fn declare(declared: GeometryParams) -> Result<Self, &'static str> {
+        if declared.vertices < 3
+            || declared.triangles == 0
+            || declared.triangles > MAX_GEOMETRY_TRIANGLES
+            || declared.streams & !(HAS_NORMALS | HAS_UVS) != 0
+        {
+            return Err("invalid");
+        }
+        let geometry = Self {
+            declared,
+            positions: Vec::new(),
+            triangles: Vec::new(),
+            normals: Vec::new(),
+            uvs: Vec::new(),
+        };
+        geometry.charge().ok_or("capacity")?;
+        Ok(geometry)
+    }
+
+    /// The declared size, charged in full when the record is staged, so the
+    /// grant bounds what later [`DATA`] records can make the worker hold.
+    fn charge(&self) -> Option<usize> {
+        let d = &self.declared;
+        let v = usize::try_from(d.vertices).ok()?;
+        let t = usize::try_from(d.triangles).ok()?;
+        let mut per_vertex = 12usize;
+        if d.streams & HAS_NORMALS != 0 {
+            per_vertex += 12;
+        }
+        if d.streams & HAS_UVS != 0 {
+            per_vertex += 8;
+        }
+        128usize
+            .checked_add(v.checked_mul(per_vertex)?)?
+            .checked_add(t.checked_mul(12)?)
+    }
+
+    fn complete(&self) -> bool {
+        let d = &self.declared;
+        let (v, t) = (d.vertices as usize, d.triangles as usize);
+        self.positions.len() == v
+            && self.triangles.len() == t
+            && self.normals.len() == if d.streams & HAS_NORMALS != 0 { v } else { 0 }
+            && self.uvs.len() == if d.streams & HAS_UVS != 0 { v } else { 0 }
+    }
+
+    /// Append whole elements to one stream, in order. Nothing is kept from a
+    /// record that fails any check.
+    fn append(&mut self, stream: u8, bytes: &[u8]) -> Result<(), &'static str> {
+        let d = &self.declared;
+        let (v, t) = (d.vertices as usize, d.triangles as usize);
+        let f32s = |chunk: &[u8]| -> Option<f32> {
+            let x = f32::from_le_bytes(chunk.try_into().ok()?);
+            (x.abs() <= 1e6).then_some(x)
+        };
+        fn floats<const N: usize>(
+            into: &mut Vec<[f32; N]>,
+            limit: usize,
+            bytes: &[u8],
+            read: impl Fn(&[u8]) -> Option<f32>,
+        ) -> Result<(), &'static str> {
+            let width = N * 4;
+            if bytes.is_empty() || bytes.len() % width != 0 {
+                return Err("invalid");
+            }
+            let count = bytes.len() / width;
+            if count > limit.saturating_sub(into.len()) {
+                return Err("capacity");
+            }
+            let mut parsed = Vec::with_capacity(count);
+            for element in bytes.chunks_exact(width) {
+                let mut out = [0.0; N];
+                for (slot, chunk) in out.iter_mut().zip(element.chunks_exact(4)) {
+                    *slot = read(chunk).ok_or("invalid")?;
+                }
+                parsed.push(out);
+            }
+            into.extend(parsed);
+            Ok(())
+        }
+        match stream {
+            STREAM_POSITIONS => floats(&mut self.positions, v, bytes, f32s),
+            STREAM_NORMALS if d.streams & HAS_NORMALS != 0 => {
+                floats(&mut self.normals, v, bytes, f32s)
+            }
+            STREAM_UVS if d.streams & HAS_UVS != 0 => floats(&mut self.uvs, v, bytes, f32s),
+            STREAM_TRIANGLES => {
+                if bytes.is_empty() || bytes.len() % 12 != 0 {
+                    return Err("invalid");
+                }
+                let count = bytes.len() / 12;
+                if count > t.saturating_sub(self.triangles.len()) {
+                    return Err("capacity");
+                }
+                let mut parsed = Vec::with_capacity(count);
+                for element in bytes.chunks_exact(12) {
+                    let mut out = [0u32; 3];
+                    for (slot, chunk) in out.iter_mut().zip(element.chunks_exact(4)) {
+                        let index = u32::from_le_bytes(chunk.try_into().map_err(|_| "invalid")?);
+                        if index >= d.vertices {
+                            return Err("invalid");
+                        }
+                        *slot = index;
+                    }
+                    parsed.push(out);
+                }
+                self.triangles.extend(parsed);
+                Ok(())
+            }
+            _ => Err("invalid"),
+        }
+    }
+}
+
+/// One placement of a [`Geometry`] in a resolved scene.
+#[derive(Clone, Debug)]
+pub struct GeometrySurface {
+    pub geometry: Arc<Geometry>,
+    pub surface: PhysicalSurfaceParams,
+    pub world_from_mesh: Option<[[f32; 4]; 3]>,
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct PhysicalSurfaceParams {
@@ -341,6 +526,10 @@ pub struct PhysicalCameraParams {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Snapshot {
     pub surfaces: Vec<(MeshParams, PhysicalSurfaceParams)>,
+    /// Placements of [`Geometry`]. Not part of the captured scene file: the
+    /// captured graph carries them.
+    #[serde(skip)]
+    pub geometry: Vec<GeometrySurface>,
     pub camera: PhysicalCameraParams,
     pub environment: PhysicalEnvironmentParams,
 }
@@ -349,10 +538,18 @@ impl Snapshot {
     fn resolve(nodes: &Nodes) -> Result<Self, &'static str> {
         let (mut camera, mut environment) = (None, None);
         let mut surfaces = Vec::new();
+        let mut geometry = Vec::new();
         let mut triangle_count = 0;
+        let mut geometry_triangles = 0u64;
         for n in nodes.values() {
             let (surface, transform) = match n {
                 Node::Mesh(_) | Node::Colour(_) => continue,
+                Node::Geometry(g) => {
+                    if !g.complete() {
+                        return Err("invalid");
+                    }
+                    continue;
+                }
                 Node::Surface(s) => (s, None),
                 Node::Instance(i) => (&i.surface, Some(&i.world_from_mesh)),
                 Node::Camera(c) => {
@@ -368,8 +565,21 @@ impl Snapshot {
                     continue;
                 }
             };
-            let Some(Node::Mesh(mesh)) = nodes.get(&surface.mesh) else {
-                return Err("invalid");
+            let mesh = match nodes.get(&surface.mesh) {
+                Some(Node::Mesh(mesh)) => mesh,
+                Some(Node::Geometry(g)) => {
+                    geometry_triangles += u64::from(g.declared.triangles);
+                    if geometry_triangles > u64::from(MAX_GEOMETRY_TRIANGLES) {
+                        return Err("capacity");
+                    }
+                    geometry.push(GeometrySurface {
+                        geometry: g.clone(),
+                        surface: surface.clone(),
+                        world_from_mesh: transform.copied(),
+                    });
+                    continue;
+                }
+                _ => return Err("invalid"),
             };
             triangle_count += mesh.triangles.len();
             if triangle_count > MAX_TRIANGLES {
@@ -389,6 +599,7 @@ impl Snapshot {
         }
         Ok(Self {
             surfaces,
+            geometry,
             camera: camera.ok_or("invalid")?,
             environment: environment.ok_or("invalid")?,
         })
@@ -467,6 +678,7 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<Snapshot, &'static str> {
     }
     Ok(Snapshot {
         surfaces,
+        geometry: Vec::new(),
         camera,
         environment,
     })
@@ -526,6 +738,7 @@ pub fn decode_exact<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<T, &'stat
 #[derive(Clone)]
 enum Node {
     Mesh(Arc<MeshParams>),
+    Geometry(Arc<Geometry>),
     Surface(PhysicalSurfaceParams),
     Instance(PhysicalInstanceParams),
     Colour(ColourParams),
@@ -537,6 +750,7 @@ impl Node {
         // Include map/value overhead in the logical capacity allowance; saturate instead of wrapping.
         match self {
             Self::Mesh(m) => checked_mesh_charge(m.positions.len(), m.triangles.len()).unwrap_or(usize::MAX),
+            Self::Geometry(g) => g.charge().unwrap_or(usize::MAX),
             _ => 128,
         }
     }
@@ -549,6 +763,7 @@ impl Node {
                 }
                 Self::Mesh(Arc::new(m))
             }
+            GEOMETRY => Self::Geometry(Arc::new(Geometry::declare(decode_exact(&p.params)?)?)),
             COLOUR => {
                 let key = binding.ok_or("unsupported")?;
                 let c: ColourParams = decode_exact(&p.params)?;
@@ -599,6 +814,7 @@ fn graph_bytes(nodes: &Nodes) -> Result<Vec<u8>, &'static str> {
     for (&id, node) in nodes {
         let (op_id, params) = match node {
             Node::Mesh(m) => (ATRIUM_CORE_MESH, fresco_protocol::encode(m.as_ref())),
+            Node::Geometry(g) => (GEOMETRY, fresco_protocol::encode(&g.declared)),
             Node::Colour(c) => (COLOUR, fresco_protocol::encode(c)),
             Node::Instance(i) => (INSTANCE, fresco_protocol::encode(i)),
             Node::Surface(s) => (SURFACE, fresco_protocol::encode(s)),
@@ -618,6 +834,30 @@ fn graph_bytes(nodes: &Nodes) -> Result<Vec<u8>, &'static str> {
             u32::try_from(payload.len()).map_err(|_| "output")?,
         );
         aqueduct::envelope::write_message(&mut raw, header, &payload).map_err(|_| "output")?;
+        if let Node::Geometry(g) = node {
+            let streams: [(u8, Vec<u8>); 4] = [
+                (STREAM_POSITIONS, g.positions.iter().flatten().flat_map(|v| v.to_le_bytes()).collect()),
+                (STREAM_TRIANGLES, g.triangles.iter().flatten().flat_map(|v| v.to_le_bytes()).collect()),
+                (STREAM_NORMALS, g.normals.iter().flatten().flat_map(|v| v.to_le_bytes()).collect()),
+                (STREAM_UVS, g.uvs.iter().flatten().flat_map(|v| v.to_le_bytes()).collect()),
+            ];
+            for (stream, bytes) in &streams {
+                // 4080 is a multiple of every element size and fits a record.
+                for chunk in bytes.chunks(4080) {
+                    let mut payload = id.to_le_bytes().to_vec();
+                    payload.push(*stream);
+                    payload.extend_from_slice(chunk);
+                    let header = aqueduct::Header::new(
+                        fresco_protocol::CLASS_DISPLAY,
+                        DATA,
+                        0,
+                        u32::try_from(payload.len()).map_err(|_| "output")?,
+                    );
+                    aqueduct::envelope::write_message(&mut raw, header, &payload)
+                        .map_err(|_| "output")?;
+                }
+            }
+        }
     }
     Ok(raw)
 }
@@ -717,6 +957,43 @@ impl Session {
         }
         result
     }
+    /// One [`DATA`] record: append to a geometry declared earlier in this
+    /// transaction. A committed geometry is immutable; replace it by
+    /// declaring it again.
+    pub fn data(&mut self, payload: &[u8]) -> Result<(), &'static str> {
+        let result = (|| {
+            if let Some(e) = self.failed {
+                return Err(e);
+            }
+            let id = payload
+                .get(..4)
+                .and_then(|b| b.try_into().ok())
+                .map(u32::from_le_bytes)
+                .ok_or("invalid")?;
+            let stream = *payload.get(4).ok_or("invalid")?;
+            let bytes = payload.get(DATA_HEADER..).ok_or("invalid")?;
+            let Some(Some(Node::Geometry(staged))) = self.edits.get_mut(&id) else {
+                return Err("invalid");
+            };
+            // Staged geometry has one holder until its commit publishes it.
+            Arc::get_mut(staged).ok_or("invalid")?.append(stream, bytes)
+        })();
+        if let Err(e) = result {
+            self.failed = Some(e);
+        }
+        result
+    }
+
+    pub fn limits(&self) -> Limits {
+        Limits {
+            record_bytes: MAX_RECORD as u32,
+            scene_bytes: self.grant as u64,
+            nodes: 260,
+            geometry_triangles: MAX_GEOMETRY_TRIANGLES,
+            view_extent: render::MAX_EXTENT as u32,
+        }
+    }
+
     pub fn clear(&mut self, id: u32) -> Result<(), &'static str> {
         let r = self.stage(id, None);
         if let Err(e) = r {
@@ -824,6 +1101,8 @@ impl Session {
             });
             let pixels = match (effects.next(), effects.next()) {
                 (None, None) => render::frame(&snapshot)?,
+                // The admitted effect programs read the small-mesh layout.
+                (Some(_), None) if !snapshot.geometry.is_empty() => return Err("unsupported"),
                 (Some(c), None) => effect(&snapshot, c.gain, version)?,
                 _ => return Err("invalid"),
             };
@@ -1363,5 +1642,218 @@ mod verification {
             assert!(p <= (usize::MAX - 128) / 12);
             assert!(t <= (usize::MAX - 128) / 3);
         }
+    }
+}
+
+#[cfg(test)]
+mod geometry_tests {
+    use super::*;
+
+    fn set<T: Serialize>(s: &mut Session, id: u32, kind: u32, v: T) -> Result<(), &'static str> {
+        s.set(&SceneNodeSetPayload {
+            node_id: id,
+            op_id: kind,
+            params: fresco_protocol::encode(&v).unwrap(),
+        })
+    }
+    fn data(s: &mut Session, id: u32, stream: u8, bytes: &[u8]) -> Result<(), &'static str> {
+        for chunk in bytes.chunks(4080) {
+            let mut payload = id.to_le_bytes().to_vec();
+            payload.push(stream);
+            payload.extend_from_slice(chunk);
+            s.data(&payload)?;
+        }
+        Ok(())
+    }
+    fn le(values: &[f32]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+    fn indices(values: &[u32]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+    fn view(s: &mut Session) {
+        set(s, 900, ENVIRONMENT, PhysicalEnvironmentParams { radiance: [1.; 3] }).unwrap();
+        set(
+            s,
+            901,
+            CAMERA,
+            PhysicalCameraParams {
+                origin: [0., 0., 2.],
+                lower_left: [-1., -1., 1.],
+                horizontal: [2., 0., 0.],
+                vertical: [0., 2., 0.],
+            },
+        )
+        .unwrap();
+    }
+    const QUAD: [f32; 12] = [-2., -2., 0., 0., -2., 0., 0., 2., 0., -2., 2., 0.];
+
+    fn commit_pixels(s: &mut Session, expected: u64) -> Result<Vec<[f32; 4]>, &'static str> {
+        let mut out = Vec::new();
+        s.commit(expected, |_, _, _, pixels| {
+            out = pixels.to_vec();
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    #[test]
+    fn a_geometry_draws_the_same_pixels_as_the_small_mesh_it_copies() {
+        let mut small = Session::new(4096).unwrap();
+        set(
+            &mut small,
+            1,
+            ATRIUM_CORE_MESH,
+            MeshParams {
+                positions: QUAD.chunks(3).map(|c| [c[0], c[1], c[2]]).collect(),
+                triangles: vec![[0, 1, 2], [0, 2, 3]],
+            },
+        )
+        .unwrap();
+        let surface = PhysicalSurfaceParams { mesh: 1, reflectance: [0.4, 0.5, 0.6] };
+        set(&mut small, 2, SURFACE, surface.clone()).unwrap();
+        view(&mut small);
+        let expected = commit_pixels(&mut small, 0).unwrap();
+        assert!(expected.iter().any(|px| px[0] != 1.0));
+
+        let mut wide = Session::new(4096).unwrap();
+        let declared = GeometryParams { vertices: 4, triangles: 2, streams: HAS_NORMALS | HAS_UVS };
+        set(&mut wide, 1, GEOMETRY, declared).unwrap();
+        data(&mut wide, 1, STREAM_POSITIONS, &le(&QUAD)).unwrap();
+        data(&mut wide, 1, STREAM_TRIANGLES, &indices(&[0, 1, 2, 0, 2, 3])).unwrap();
+        data(&mut wide, 1, STREAM_NORMALS, &le(&[0., 0., 1.].repeat(4))).unwrap();
+        data(&mut wide, 1, STREAM_UVS, &le(&[0., 0., 1., 0., 1., 1., 0., 1.])).unwrap();
+        set(&mut wide, 2, SURFACE, surface).unwrap();
+        view(&mut wide);
+        assert_eq!(commit_pixels(&mut wide, 0).unwrap(), expected);
+    }
+
+    #[test]
+    fn a_hundred_thousand_triangle_geometry_loads_in_records_and_renders() {
+        // A 256 x 256 grid of quads facing the camera: 131,072 triangles and
+        // more vertices than a 16-bit index reaches.
+        let n = 256u32;
+        let mut positions = Vec::new();
+        for y in 0..=n {
+            for x in 0..=n {
+                positions.extend([x as f32 * 4.0 / n as f32 - 2.0, y as f32 * 4.0 / n as f32 - 2.0, 0.0]);
+            }
+        }
+        let mut tris = Vec::new();
+        for y in 0..n {
+            for x in 0..n {
+                let a = y * (n + 1) + x;
+                tris.extend([a, a + 1, a + n + 2, a, a + n + 2, a + n + 1]);
+            }
+        }
+        let declared = GeometryParams { vertices: (n + 1) * (n + 1), triangles: n * n * 2, streams: 0 };
+        assert!(declared.triangles > 100_000 && declared.vertices > 65_536);
+
+        // The old ceiling of 64 KiB refuses it and leaves the session usable.
+        let mut tight = Session::new(65_536).unwrap();
+        view(&mut tight);
+        assert_eq!(commit_pixels(&mut tight, 0).unwrap().len(), WIDTH * HEIGHT);
+        assert_eq!(set(&mut tight, 1, GEOMETRY, declared.clone()), Err("capacity"));
+        assert_eq!(tight.commit(1, |_, _, _, _| panic!("over-grant scene rendered")), Err("capacity"));
+        assert_eq!(tight.version, 1);
+        assert_eq!(commit_pixels(&mut tight, 1).unwrap().len(), WIDTH * HEIGHT);
+
+        let mut s = Session::new(4 << 20).unwrap();
+        set(&mut s, 1, GEOMETRY, declared).unwrap();
+        data(&mut s, 1, STREAM_POSITIONS, &le(&positions)).unwrap();
+        data(&mut s, 1, STREAM_TRIANGLES, &indices(&tris)).unwrap();
+        set(&mut s, 2, SURFACE, PhysicalSurfaceParams { mesh: 1, reflectance: [0.5; 3] }).unwrap();
+        view(&mut s);
+        let mut graph_len = 0;
+        s.commit(0, |_, snapshot, graph, pixels| {
+            graph_len = graph.len();
+            assert_eq!(snapshot.geometry.len(), 1);
+            // The grid fills the view, so no pixel shows the bare environment.
+            assert!(pixels.iter().all(|px| px[0] < 1.0 && px[0] > 0.0), "{:?}", pixels[0]);
+            Ok(())
+        })
+        .unwrap();
+        assert!(graph_len > positions.len() * 4 + tris.len() * 4);
+        assert!(s.used() > 2_000_000 && s.used() <= 4 << 20);
+
+        // A camera edit sends no geometry and keeps the committed mesh.
+        view(&mut s);
+        assert_eq!(s.commit(1, |_, snapshot, _, _| {
+            assert_eq!(snapshot.geometry[0].geometry.triangles.len(), 131_072);
+            Ok(())
+        }), Ok(2));
+    }
+
+    #[test]
+    fn incomplete_out_of_range_and_late_data_never_publish() {
+        let declared = GeometryParams { vertices: 4, triangles: 2, streams: 0 };
+        let fresh = || {
+            let mut s = Session::new(4096).unwrap();
+            view(&mut s);
+            s.commit(0, |_, _, _, _| Ok(())).unwrap();
+            set(&mut s, 1, GEOMETRY, declared.clone()).unwrap();
+            s
+        };
+        let refused = |s: &mut Session, reason| {
+            assert_eq!(s.commit(1, |_, _, _, _| panic!("bad geometry rendered")), Err(reason));
+            assert_eq!(s.version, 1);
+        };
+
+        let mut s = fresh();
+        data(&mut s, 1, STREAM_POSITIONS, &le(&QUAD)).unwrap();
+        refused(&mut s, "invalid"); // no triangles arrived
+
+        let mut s = fresh();
+        assert_eq!(data(&mut s, 1, STREAM_TRIANGLES, &indices(&[0, 1, 4])), Err("invalid"));
+        refused(&mut s, "invalid");
+
+        let mut s = fresh();
+        assert_eq!(data(&mut s, 1, STREAM_POSITIONS, &le(&[f32::NAN, 0., 0.])), Err("invalid"));
+        refused(&mut s, "invalid");
+
+        let mut s = fresh();
+        assert_eq!(data(&mut s, 1, STREAM_POSITIONS, &le(&QUAD.repeat(2))), Err("capacity"));
+        refused(&mut s, "capacity");
+
+        let mut s = fresh();
+        assert_eq!(data(&mut s, 1, STREAM_NORMALS, &le(&[0., 0., 1.])), Err("invalid")); // not declared
+        refused(&mut s, "invalid");
+
+        let mut s = fresh();
+        assert_eq!(data(&mut s, 1, STREAM_POSITIONS, &[0; 7]), Err("invalid")); // partial element
+        refused(&mut s, "invalid");
+
+        for bad in [
+            GeometryParams { vertices: 2, triangles: 1, streams: 0 },
+            GeometryParams { vertices: 3, triangles: 0, streams: 0 },
+            GeometryParams { vertices: 3, triangles: MAX_GEOMETRY_TRIANGLES + 1, streams: 0 },
+            GeometryParams { vertices: 3, triangles: 1, streams: 4 },
+        ] {
+            let mut s = Session::new(MAX_SCENE_BYTES).unwrap();
+            assert_eq!(set(&mut s, 1, GEOMETRY, bad), Err("invalid"));
+        }
+
+        // Committed geometry takes no more data, and a later commit still works.
+        let mut s = fresh();
+        data(&mut s, 1, STREAM_POSITIONS, &le(&QUAD)).unwrap();
+        data(&mut s, 1, STREAM_TRIANGLES, &indices(&[0, 1, 2, 0, 2, 3])).unwrap();
+        set(&mut s, 2, SURFACE, PhysicalSurfaceParams { mesh: 1, reflectance: [0.5; 3] }).unwrap();
+        assert_eq!(s.commit(1, |_, _, _, _| Ok(())), Ok(2));
+        assert_eq!(data(&mut s, 1, STREAM_POSITIONS, &le(&QUAD)), Err("invalid"));
+        assert_eq!(s.commit(2, |_, _, _, _| panic!("late data rendered")), Err("invalid"));
+        assert_eq!(s.commit(2, |_, _, _, _| Ok(())), Ok(3));
+    }
+
+    #[test]
+    fn limits_report_the_grant_and_the_fixed_bounds() {
+        let s = Session::new(123_456).unwrap();
+        let wire = s.limits().to_wire();
+        assert_eq!(wire.len(), LIMITS_WIRE);
+        assert_eq!(u32::from_le_bytes(wire[..4].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(wire[4..8].try_into().unwrap()), MAX_RECORD as u32);
+        assert_eq!(u64::from_le_bytes(wire[8..16].try_into().unwrap()), 123_456);
+        assert_eq!(u32::from_le_bytes(wire[20..24].try_into().unwrap()), MAX_GEOMETRY_TRIANGLES);
+        assert_eq!(u32::from_le_bytes(wire[24..28].try_into().unwrap()), MAX_EXTENT as u32);
+        assert!(Session::new(MAX_SCENE_BYTES + 1).is_err());
     }
 }

@@ -263,6 +263,23 @@ pub fn frame_at(
             });
         }
     }
+    for placed in &snapshot.geometry {
+        let g = &placed.geometry;
+        let at = |i: u32| -> Option<V> {
+            let [x, y, z] = *g.positions.get(i as usize)?;
+            Some(match &placed.world_from_mesh {
+                Some(rows) => rows.map(|[a, b, c, d]| a * x + b * y + c * z + d),
+                None => [x, y, z],
+            })
+        };
+        for idx in &g.triangles {
+            let (Some(a), Some(b), Some(c)) = (at(idx[0]), at(idx[1]), at(idx[2])) else {
+                return Err("invalid");
+            };
+            let (e1, e2) = (sub(b, a), sub(c, a));
+            tris.push(Triangle { a, e1, e2, n: unit(cross(e1, e2)), r: placed.surface.reflectance });
+        }
+    }
     let accel = Accel::new(tris);
     let c = &snapshot.camera;
     let env = snapshot.environment.radiance;
@@ -394,6 +411,7 @@ mod tests {
                 },
                 PhysicalSurfaceParams { mesh: 1, reflectance: [0.5; 3] },
             )],
+            geometry: Vec::new(),
             camera: PhysicalCameraParams {
                 origin: [0., 0., 2.],
                 lower_left: [-1., -1., 1.],

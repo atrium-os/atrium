@@ -397,6 +397,40 @@ Each ends in a check script under `scripts/` that sources `scripts/lib/gate.sh`.
 
 M0 and M1 can start now on a development host. M4 waits on the compiler gate in §6.
 
+### 9.1 As built: M0
+
+In `fresco-3d`, on the private channel, class display. Checked by
+`cd fresco-3d && cargo test --release` and `scripts/fresco-godot-host-check.sh`
+(the older records are unchanged: the Godot fixture's frames are byte-identical).
+
+- **Reference renderer.** `render.rs` traces through a bounding volume
+  hierarchy (median split, four triangles a leaf) and returns the same hit as
+  testing every triangle, ties to the lowest index. `frame_at(snapshot, width,
+  height)` renders any extent up to 4096; `frame()` is the 80 by 60 case.
+- **Limits, op 4.** Empty request; the reply is 28 bytes, little-endian:
+  `u32` format (1), `u32` largest record, `u64` scene byte grant, `u32` node
+  count, `u32` triangles across all geometry, `u32` largest view extent. A
+  client sizes its uploads from this instead of from constants. The grant is
+  the worker's `--scene-limit` (default 64 KiB, ceiling 256 MiB).
+- **Geometry, node op 0x100e.** A SET declares `vertices: u32`, `triangles:
+  u32` and `streams: u8` (bit 0 normals, bit 1 UVs) and is charged in full
+  against the grant at that moment. The bytes follow in **data records, op 5**
+  (one-way): `u32` node id, `u8` stream (0 positions, 1 triangles as three
+  `u32`, 2 normals, 3 UVs), then whole elements, each stream in order. Data is
+  taken only for a geometry declared in the open transaction; a committed
+  geometry never changes. A value that is not finite or is past 1e6, an index
+  at or past the vertex count, an undeclared stream, a partial element or more
+  than was declared fails the transaction. A commit with a stream short is
+  `invalid`; a declaration past the grant is `capacity`. Either way the last
+  committed version and its image stay.
+- A surface or an instance may name a geometry where it named a mesh. Normals
+  and UVs are stored and not yet used by the reference renderer. A scene with
+  geometry and an extension colour node is `unsupported` for now.
+
+Still open in M0: commit acknowledged before its frame (the worker also still
+stops at 64 versions), the view extent as a record, assets by hash from a
+descriptor, and the M0 check script.
+
 ## 10. Where it will not work
 
 - **Existing games and engines.** They are not Ludus games. Texture road.
