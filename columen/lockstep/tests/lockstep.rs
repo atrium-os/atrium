@@ -12831,6 +12831,40 @@ fn time_and_threads_on_queues_go_alike_in_both() {
     }
 }
 
+/// The walk of every call among three cores with queues, and time in
+/// it at a low rate: the calls that remove, wait for the other cores
+/// and answer meet waits with deadlines and timers that fire (review
+/// of the clock in the kernel code, point 5).
+#[test]
+fn every_call_among_three_cores_meets_deadlines_alike_in_both() {
+    const PER_WORLD: u64 = 400;
+    let worlds = steps() / 16 / PER_WORLD;
+    let mut total = CoreSeen::default();
+    for seed in 1..=worlds {
+        let mut rng = Rng(seed.wrapping_mul(0xd1b5_4a32_d192_ed03) | 1);
+        let (mut w, bells, _, _) = clock_world();
+        w.cored_mut().serve_first = seed % 2 == 0;
+        w.keep_queues();
+        for _ in 0..PER_WORLD {
+            if w.cnodes().is_empty() {
+                break;
+            }
+            if rng.chance(12) {
+                clock_step(&mut w, &mut rng, &bells);
+            } else {
+                core_step(&mut w, &mut rng);
+            }
+        }
+        w.settle();
+        let s = &w.cored().seen;
+        total.expired += s.expired;
+        total.timed_out += s.timed_out;
+        total.retimed += s.retimed;
+    }
+    println!("{total:?}");
+    assert!(total.timed_out > 0 && total.expired > 0, "{total:?}");
+}
+
 /// A Device taken back with a handler on every vector of every core:
 /// the handlers count against the record's room like mappings, so the
 /// revoke is made in pieces, each answered by every core and the

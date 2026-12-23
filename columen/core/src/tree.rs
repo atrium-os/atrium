@@ -21,8 +21,12 @@ use crate::mem::Fault;
 /// has more nodes than there are pages under 52 bits of address.
 pub(crate) const MOST_HEIGHT: u8 = 60;
 
-/// The most steps one operation takes: down for the place or the
-/// node after, and back up to the root.
+/// The most steps one operation takes. A step is counted for each
+/// node gone down through (for the place of a new node, or for the
+/// node after one that is taken out: fewer than the height) and for
+/// each node gone back up through to the root (the height at most):
+/// under twice [`MOST_HEIGHT`], and eight to spare. Rotations are not
+/// steps of their own: each is made at a node that is counted.
 pub(crate) const MOST_STEPS: u32 = 128;
 const _: () = assert!(MOST_HEIGHT < 64 && MOST_STEPS == 2 * 60 + 8 && MOST_HEIGHT == 60);
 

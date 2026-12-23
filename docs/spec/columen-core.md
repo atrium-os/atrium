@@ -980,6 +980,30 @@ notification and the two hand cases existed.
   again. Harmless but not what the model says; `Suspend` stops the thread first. Test:
   the end of `threads_go_between_their_queue_and_what_they_wait_in`.
 
+**The review of the code (2026-12-23, of 3e88c39; nothing High; C-T-3 and C-T-4
+closed).** Taken:
+
+- *The tree's bound.* A step is counted for each node gone down through (fewer than
+  the height) and each gone back up through (the height at most), so an operation
+  takes under twice `MOST_HEIGHT` and `MOST_STEPS` leaves eight to spare; the
+  arithmetic is at the constant. A tree of the full height cannot be built in a test
+  (it has more nodes than a machine has pages); the tests bound the steps by the
+  height the tree has. The wait number is a 64-bit count whose overflow is a fault.
+- *How late a deadline is on a core that waits in a call (C-T-6).* By the round trip
+  of that call's records and no more: every other core answers at its next interrupt
+  for records, the waiting core's call then ends, and it sets its timer as it leaves,
+  which fires at once for a deadline that has passed. The hardware layer's step
+  measures it under KVM: a deadline that falls while its core waits in an `Attach`.
+- *Other calls with `Suspend`'s order.* Read through: a wait ends by the kernel's hand
+  in `SetSpace`, `SetRoot`, the loss of a thread's own slot, an endpoint's or
+  notification's deletion, and the thread's own. In the first four the thread can run
+  afterwards and its core is rightly told; a thread that is deleted is dying before
+  its wait ends and joins no queue. `Suspend` was the only one.
+- *Time in the walk of every call.* A new test,
+  `every_call_among_three_cores_meets_deadlines_alike_in_both`: the walk of all calls among three cores with queues, with the
+  clock's steps at about one in eight, so removals, records and answers meet waits
+  with deadlines. The older walks keep their own worlds and random streams.
+
 ## 5. Order of building
 
 Each step is a change set that goes to the reviewer, with the model's tests for that
