@@ -714,8 +714,11 @@ fn handle_attach_mount(
     if rel_dest == "atrium" || rel_dest.starts_with("atrium/") {
         use std::os::unix::fs::MetadataExt;
         let a = std::path::Path::new(&jail.path).join("atrium");
+        let root_dev = std::fs::symlink_metadata(&jail.path).map(|m| m.dev()).ok();
         match std::fs::symlink_metadata(&a) {
-            Ok(md) if md.is_dir() && md.uid() == 0 && md.mode() & 0o022 == 0 => {}
+            // A mount point (another device than the root) can't be renamed,
+            // so a root-owned folder of the bundle's can't stand in for it.
+            Ok(md) if md.is_dir() && md.uid() == 0 && md.mode() & 0o022 == 0 && Some(md.dev()) != root_dev => {}
             other => return Response::PolicyDenied { rule: "attach.atrium_not_root".into(),
                 detail: format!("{}: not a root-owned folder others can't write ({other:?})", a.display()) },
         }
