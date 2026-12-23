@@ -47,13 +47,19 @@ done
 ok "scene client, cooker, runtime and game tests pass"
 
 # A test that was filtered out, renamed or never reached is a failure here:
-# each gate item names the tests that must have printed "ok".
+# each gate item names the tests that must have printed "ok". A Vulkan
+# driver may print between a test's name and its "ok", so the two need not
+# share a line.
 ran() {
     want=0
     got=0
     for name in $2; do
         want=$((want + 1))
-        if grep -q -E "^test (.*::)?$name \.\.\. ok$" "$log"; then
+        if awk -v name="$name" '
+            index($0, "test " name " ...") || index($0, "::" name " ...") { open = 1 }
+            open && /(^| )ok$/ { found = 1; exit }
+            open && /(^| )FAILED$/ { exit }
+            END { exit !found }' "$log"; then
             got=$((got + 1))
         fi
     done
