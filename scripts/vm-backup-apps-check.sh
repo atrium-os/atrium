@@ -106,6 +106,8 @@ done
 SRC=deadbeef0102030405060708090a0b0c; DSK=cafebabe0102030405060708090a0b0c
 SU=$(V 'sh -s' <<EOS
 set -e
+# fd 3 carries the answer: the daemons started here must not hold it, or
+# ssh never sees the end.
 exec 3>&1 >$T-setup.log 2>&1
 set -x
 chmod 755 $B/*
@@ -150,11 +152,11 @@ rm -rf $HS; mkdir -m 755 $HS
 horreum-stand-in setup $HS alice > $T/setup.out 2>&1
 grep -q SETUP_OK $T/setup.out
 echo no > $HS/sheet
-daemon -f -o $T/serve.log horreum-stand-in serve $HS alice \$(id -u alice) $SRC 101 $DSK "\$DOM=Documents" "\$DOM2=.atrium/apps"
+daemon -f -o $T/serve.log horreum-stand-in serve $HS alice \$(id -u alice) $SRC 101 $DSK "\$DOM=Documents" "\$DOM2=.atrium/apps" 3>&-
 sleep 1
 env HORREUM_SOCKET=$HS/horreum.sock HORREUM_REGISTRY=$HS/registry HORREUM_PORTCULLIS=$HS/portcullis.sock \
     HORREUM_MEDIA=$HS/media.sock HORREUM_SIGILLUM=$HS/sigillum.sock HORREUM_POLICY=$HS/etc/policy.toml HORREUM_APPS=$HS/apps \
-    daemon -f -o $HLOG $B/horreumd
+    daemon -f -o $HLOG $B/horreumd 3>&-
 for i in \$(seq 1 30); do [ -S $HS/horreum.sock ] && break; sleep 1; done
 chmod 666 $HS/horreum.sock $HS/media.sock
 echo "\$DOM \$DOM2" >&3
