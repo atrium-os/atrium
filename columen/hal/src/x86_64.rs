@@ -240,6 +240,11 @@ pub struct Setup<'a> {
     /// interrupt is ever delivered: the kernel is then given no
     /// vectors for handlers.
     pub interrupts: Option<core::num::NonZeroU64>,
+    /// How fast the cores' timers count down against the time stamp
+    /// counter ([`crate::apic::once_rate`]), on a processor whose
+    /// timer cannot be set by a count of that counter. `None` where
+    /// it can ([`crate::features::Feature::TscDeadline`]).
+    pub once: Option<core::num::NonZeroU64>,
 }
 
 /// One core's hardware, as the kernel sees it.
@@ -274,6 +279,7 @@ pub struct Machine<C> {
     functions: Option<(u64, u32)>,
     watches: Option<(u64, u32)>,
     interrupts: Option<core::num::NonZeroU64>,
+    once: Option<core::num::NonZeroU64>,
     broken: Option<Broken>,
 }
 
@@ -321,6 +327,7 @@ impl<C: Cpu> Machine<C> {
             functions: setup.functions,
             watches: setup.watches,
             interrupts: setup.interrupts,
+            once: setup.once,
             broken: None,
         })
     }
@@ -883,10 +890,21 @@ impl<C: Cpu> Hardware for Machine<C> {
             self.fail(Broken::WrongCore);
             return;
         }
-        self.cpu.write_msr(
-            crate::apic::msr::DEADLINE,
-            at.map_or(0, |count| count.max(1)),
-        );
+        let Some(rate) = self.once else {
+            self.cpu.write_msr(
+                crate::apic::msr::DEADLINE,
+                at.map_or(0, |count| count.max(1)),
+            );
+            return;
+        };
+        // A timer that counts down: from as many of its counts as
+        // lie between now and the count that is meant.
+        let count = at.map_or(0, |count| {
+            let ahead = count.saturating_sub(self.cpu.time());
+            crate::apic::once_count(rate, ahead)
+        });
+        self.cpu
+            .write_msr(crate::apic::msr::INITIAL, u64::from(count));
     }
 
     // The same interrupt as for a record: a core that is interrupted
@@ -1139,6 +1157,7 @@ mod tests {
                 functions: None,
                 watches: None,
                 interrupts: None,
+                once: None,
             },
         )
         .unwrap()
@@ -1264,6 +1283,7 @@ mod tests {
                 functions: None,
                 watches: None,
                 interrupts: None,
+                once: None,
             },
         )
         .unwrap();
@@ -1312,6 +1332,7 @@ mod tests {
                     functions: None,
                     watches: Some((KEPT, count)),
                     interrupts: None,
+                    once: None,
                 },
             )
             .unwrap();
@@ -1403,6 +1424,7 @@ mod tests {
             functions: None,
             watches: None,
             interrupts: None,
+            once: None,
         };
         let made = |s: Setup<'_>| Machine::new(Recorder::default(), &s).is_some();
         assert!(made(setup(2, &IDS, KERNEL_ROOT)));
@@ -1418,6 +1440,7 @@ mod tests {
             functions: None,
             watches: None,
             interrupts: None,
+            once: None,
             ..setup(0, &IDS, KERNEL_ROOT)
         };
         assert!(Machine::new(Recorder::default(), &with(8)).is_some());
@@ -1478,6 +1501,68 @@ mod tests {
         assert!(m.timer_fired());
         m.cpu_mut().words.insert(MSRS + TIME, 99);
         assert_eq!(m.time(), 99);
+    }
+
+    /// On a processor whose timer counts down the count that is
+    /// meant becomes as many of the timer's counts as lie between
+    /// now and then, rounded so that it is late and not early; one
+    /// that has come is the least there is, not nought, which is
+    /// what none is; and one too far ahead is all the register
+    /// holds. The other kind's register is never written.
+    #[test]
+    fn a_timer_that_counts_down_is_set_from_what_lies_ahead() {
+        // A quarter of the counter's rate.
+        let rate = crate::apic::once_rate(1000, 4000).unwrap();
+        assert_eq!(rate.get(), 1 << 30);
+        let mut m = Machine::new(
+            Recorder::default(),
+            &Setup {
+                core: 1,
+                cores: &IDS,
+                kernel_root: KERNEL_ROOT,
+                mask: MASK,
+                fresh: FRESH,
+                saved_word: SAVED_WORD,
+                barrier: true,
+                units: &[],
+                functions: None,
+                watches: None,
+                interrupts: None,
+                once: Some(rate),
+            },
+        )
+        .unwrap();
+        m.cpu_mut().words.insert(MSRS + TIME, 10_000);
+        m.timer(1, Some(14_000));
+        m.timer(1, Some(14_001));
+        m.timer(1, Some(10_000));
+        m.timer(1, Some(9_000));
+        m.timer(1, None);
+        m.timer(1, Some(u64::MAX));
+        assert_eq!(
+            took(&mut m),
+            [
+                Did::Msr(0x838, 1001),
+                Did::Msr(0x838, 1002),
+                Did::Msr(0x838, 1),
+                Did::Msr(0x838, 1),
+                Did::Msr(0x838, 0),
+                Did::Msr(0x838, 0xffff_ffff),
+            ]
+        );
+        assert_eq!(m.broken(), None);
+        // A rate is never nought, and a measurement that says
+        // nothing gives none.
+        assert_eq!(crate::apic::once_rate(0, 4000), None);
+        assert_eq!(crate::apic::once_rate(1000, 0), None);
+        assert_eq!(crate::apic::once_rate(1, u64::MAX), None);
+        // Late, never early: the count times the rate's inverse
+        // reaches what was asked, for rates that do not divide.
+        let rate = crate::apic::once_rate(62_500_000, 4_399_999_000).unwrap();
+        for ahead in [1u64, 999, 70_399, 4_399_999, 88_000_000_000] {
+            let count = u128::from(crate::apic::once_count(rate, ahead));
+            assert!((count << 32) / u128::from(rate.get()) >= u128::from(ahead));
+        }
     }
 
     /// A core told to look at its queue of ready threads gets the

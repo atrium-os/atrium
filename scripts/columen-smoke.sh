@@ -25,7 +25,7 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin columen-smoke 163
+gate_begin columen-smoke 169
 
 ACCEL="${COLUMEN_ACCEL:-}"
 if [ -z "$ACCEL" ]; then
@@ -564,6 +564,24 @@ check "the first program was told which processor does not run, and why" 1 \
 check "nothing else of the program failed, and a call still waited for the core that runs" 1 \
     "$( [ "$(has 'FAILED')" = 1 ] && [ "$(has '^COLUMEN-TEST last-call ok$')" = 1 ] \
         && has '^columen: TEST [0-9]* calls waited for other cores to forget what they took away; core 1 answered [1-9]' || echo 0)"
+
+# A processor without a timer that is set by a count of the time
+# counter (review finding C-T-7): this image takes the processor to
+# be one whatever it says. The boot measures the timer that counts
+# down, says so, and every test that needs a timer passes with it:
+# the waits with a deadline, on this core and another, and the
+# thread that loses its core when its budget ends.
+ONCE="$(sh "$ROOT/scripts/columen-image.sh" --smoke-once)" || gate_abort "the images did not build"
+boot "$ONCE" "$LOG.once"
+check "a timer that counts down: the run ended through the exit port, booted" 33 "$code"
+check "the boot measured it and said how the cores' timers are set" 1,1,0 \
+    "$(has "^columen: the processor's timer cannot be set by a count of the time counter: it counts down, [1-9][0-9]* counts for 2^32 of the counter's\$"),$(has "^columen: each core's timer interrupts when its count has run down; none is set yet\$"),$(has "interrupts at a count of the time counter")"
+check "the waits with a deadline end by it, on this core and on another" 1,1,1 \
+    "$(has '^COLUMEN-TEST wait-times-out ok$'),$(has '^COLUMEN-TEST signal-before-deadline ok$'),$(has '^COLUMEN-TEST other-core-times-out ok$')"
+check "a thread that never yields loses its core by it, on this core and on another" 1,1 \
+    "$(has '^COLUMEN-TEST budget-ends ok$'),$(has '^COLUMEN-TEST other-core-budget ok$')"
+check "nothing of the program failed" 0,1 "$(has 'FAILED'),$(has '^COLUMEN-TEST last-call ok$')"
+check "and the machine did not stop" 0 "$(has '^columen: STOP')"
 
 # A core that keeps the kernel's lock: the last processor takes it
 # and spins. The boot core, which comes for it next, waits as long as

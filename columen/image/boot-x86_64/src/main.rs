@@ -261,6 +261,7 @@ fn prepare(firmware: &Firmware) -> Result<Ready, &'static str> {
         let r = core::arch::x86_64::__cpuid_count(leaf, subleaf);
         [r.eax, r.ebx, r.ecx, r.edx]
     });
+    let missing = missing.without(&features::UNASKED);
     #[cfg(feature = "smoke")]
     let missing = missing.without(&features::SMOKE_WAIVED);
     if !missing.none() {

@@ -3199,6 +3199,7 @@ impl Under {
                         functions: None,
                         watches: None,
                         interrupts: None,
+                        once: None,
                     },
                 )
                 .unwrap()

@@ -78,18 +78,20 @@ pub const ALL: [Feature; 19] = [
     Feature::Barrier,
 ];
 
+/// What every build runs without, another way: a processor whose
+/// timer cannot be set by a count of the time counter has one that
+/// counts down, and the kernel uses that (review finding C-T-7; a
+/// Ryzen 9 9900X is such a processor, though a hypervisor on it
+/// lends its guests the other kind).
+pub const UNASKED: [Feature; 1] = [Feature::TscDeadline];
+
 /// What a smoke build does without: the features an emulator that
 /// translates instructions lacks (QEMU from 9.0 on, the first that
 /// has the interrupt controller's register mode, which is not
 /// waived: other processors are started through it). Each needs the
 /// real thing from the step that uses it on (the timer, extended
 /// state).
-pub const SMOKE_WAIVED: [Feature; 4] = [
-    Feature::TscDeadline,
-    Feature::Xsaves,
-    Feature::InvariantTsc,
-    Feature::Barrier,
-];
+pub const SMOKE_WAIVED: [Feature; 3] = [Feature::Xsaves, Feature::InvariantTsc, Feature::Barrier];
 
 impl Feature {
     /// A name for the boot log.
@@ -830,7 +832,7 @@ mod tests {
     fn waiving_takes_out_the_features_named_and_no_others() {
         let nothing = missing(|_, _| [0; 4]);
         let left: Vec<Feature> = nothing.without(&SMOKE_WAIVED).iter().collect();
-        assert_eq!(left.len(), ALL.len() - 4);
+        assert_eq!(left.len(), ALL.len() - 3);
         assert!(SMOKE_WAIVED.iter().all(|f| !left.contains(f)));
         assert_eq!(nothing.without(&[]), nothing);
         assert!(missing(full).without(&SMOKE_WAIVED).none());
@@ -850,6 +852,14 @@ mod tests {
         assert_eq!(
             missing(emulator)
                 .without(&SMOKE_WAIVED)
+                .iter()
+                .collect::<Vec<_>>(),
+            [Feature::TscDeadline, Feature::Smap]
+        );
+        assert_eq!(
+            missing(emulator)
+                .without(&SMOKE_WAIVED)
+                .without(&UNASKED)
                 .iter()
                 .collect::<Vec<_>>(),
             [Feature::Smap]

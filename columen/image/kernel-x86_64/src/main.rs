@@ -124,7 +124,13 @@ impl Platform for Machine {
         self.core.through_window(at)
     }
     fn cpuid(&self, leaf: u32, subleaf: u32) -> [u32; 4] {
-        self.core.cpuid(leaf, subleaf)
+        let said = self.core.cpuid(leaf, subleaf);
+        // An image that makes do with the timer every processor has.
+        if cfg!(feature = "smoke-once") && leaf == 1 {
+            let [a, b, c, d] = said;
+            return [a, b, c & !(1 << 24), d];
+        }
+        said
     }
     fn random(&mut self) -> Option<u64> {
         self.core.random()
@@ -658,6 +664,7 @@ fn own(core: Core, wake: &'static Wake) -> Option<&'static mut Local> {
         functions,
         watches,
         interrupts,
+        once: facts.once,
     };
     let memory = core.memory();
     Hw::new(core, &setup).and_then(|hw| {
@@ -731,6 +738,7 @@ extern "sysv64" fn arrived(handed: u64) -> ! {
                 calls: facts.calls,
                 extended: facts.extended,
                 alike: &wake.alike,
+                once: facts.once.is_some(),
             },
         )
     });
@@ -1204,6 +1212,7 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
         functions,
         watches,
         interrupts,
+        once: facts.once,
     };
     // The smoke image that shows a device's interrupt arriving where
     // nothing holds it back: the third word of every entry, which

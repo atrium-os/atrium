@@ -4055,8 +4055,33 @@ Review of 2de36fe (no High). Asked for and built:
     at a touch of memory; the rule that a thread with a revoke
     can run, which a thread out of time need not). 21 of 22
     planted faults found; the one not found is named there.
-  - **Budgets in the hardware layer (mine, 2026-12-24; not
-    reviewed).** Hal spec §10y. `Configure(sched, budget,
+  - **C-T-7 built (mine, 2026-12-24; not reviewed).** Hal spec
+    §10z. `tsc-deadline` is not asked for any more; where the
+    boot processor lacks it the cores' timers count down, at a
+    rate measured three times at boot (within one part in 64,
+    the lowest kept, else the boot stops), set so that they are
+    late and never early. `CPUID` stands between the write of
+    the deadline mode and the first count. An image that hides
+    the processor's bit passes every timer test of the boot
+    test; a planted fault hangs it. Not shown on a processor
+    itself.
+  - **Review of a257dd7 (reviewer, 2026-12-24; no High).** C-B-3
+    closed. No unbounded gain by drawing interrupts: what is not
+    charged is the kernel's handling time, about four arrivals
+    for each `Ack`, and each `Ack` is a charged call. Open:
+    **C-B-4 (Low)** put `uncounted` into the model as a step
+    that moves the count's start later by a bounded amount, so
+    that the comparison sees it. **C-B-5 (Low)** the timer's
+    register is written on every way out of an interrupt, which
+    is an exit to the hypervisor under KVM: write it only when
+    the earliest count changed, and measure again. Asked for:
+    interrupt time counted for each core, and for each handler,
+    so that a scheduler can see who costs whom. For C-T-7:
+    calibrate three times over about 10 ms and refuse if they
+    differ; round so that the timer is late, never early; the
+    image that hides the CPUID bit is the positive control.
+  - **Budgets in the hardware layer (mine, 2026-12-24; reviewed,
+    see above).** Hal spec §10y. `Configure(sched, budget,
     period, core)`; time without an end only by its name
     (`ENDLESS`, period nought), said in the ABI to be never
     preempted, and counted for each core (the two conditions of

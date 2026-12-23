@@ -157,6 +157,86 @@ pub trait Platform: Extended {
 /// look is fastest. A timer that stands costs this many, six times.
 pub const TIMER_LOOKS: u32 = 1 << 21;
 
+/// How often the time counter is read at most while a timer that
+/// counts down is measured against it: the wait has an end on a
+/// counter that stands still too.
+pub const ONCE_LOOKS: u32 = 1 << 28;
+/// Within one part in how many three measurements of that timer
+/// must agree.
+pub const ONCE_AGREE: u64 = 64;
+
+/// Set the core's timer to interrupt at the kernel's vector, with no
+/// count yet: by a count of the time counter, or `once`, by a count
+/// that runs down.
+///
+/// # Errors
+/// What the controller did not take.
+pub fn timer_on<P: Platform>(p: &mut P, once: bool) -> Result<(), apic::Refused> {
+    if once {
+        return apic::timer_once(p, columen_hal::x86_64::TIMER_VECTOR, false);
+    }
+    apic::timer(p, columen_hal::x86_64::TIMER_VECTOR)?;
+    // The write that chose the mode is not one the processor waits
+    // for: an instruction that it does wait for stands between it
+    // and the first count that is written (C-T-7).
+    let _ = p.cpuid(0, 0);
+    Ok(())
+}
+
+/// The rate of a timer that counts down ([`apic::once_rate`]),
+/// measured three times over a hundredth of a second each of a time
+/// counter that makes `hz` counts a second, with the timer masked.
+/// The lowest of the three, so that a timer set by it is late and
+/// not early; `None` where they are further apart than one part in
+/// [`ONCE_AGREE`], or one says nothing.
+///
+/// # Errors
+/// What the controller did not take.
+pub fn once_measured<P: Platform>(
+    p: &mut P,
+    hz: u64,
+) -> Result<Option<core::num::NonZeroU64>, apic::Refused> {
+    apic::timer_once(p, columen_hal::x86_64::TIMER_VECTOR, true)?;
+    let span = (hz / 100).max(1);
+    let mut rates = [0u64; 3];
+    for rate in &mut rates {
+        p.set_msr(apic::msr::INITIAL, u64::from(u32::MAX));
+        let from = p.time();
+        for _ in 0..ONCE_LOOKS {
+            if p.time().wrapping_sub(from) >= span {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        // The count is read before the counter is read for the last
+        // time: the rate comes out lower, never higher.
+        let left = u32::try_from(p.msr(apic::msr::CURRENT)).unwrap_or(0);
+        let after = p.time();
+        p.set_msr(apic::msr::INITIAL, 0);
+        let made = u32::MAX.wrapping_sub(left);
+        let counted = after.wrapping_sub(from);
+        if left == 0 || counted < span {
+            return Ok(None);
+        }
+        match apic::once_rate(made, counted) {
+            Some(measured) => *rate = measured.get(),
+            None => return Ok(None),
+        }
+    }
+    let (low, high) = rates
+        .iter()
+        .fold((u64::MAX, 0), |(low, high), r| (low.min(*r), high.max(*r)));
+    let agree = high
+        .saturating_sub(low)
+        .checked_mul(ONCE_AGREE)
+        .is_some_and(|scaled| scaled <= high);
+    Ok(if agree {
+        core::num::NonZeroU64::new(low)
+    } else {
+        None
+    })
+}
+
 /// How many slots the root task's first CNode has, as a power of two.
 pub const ROOT_SLOT_BITS: u8 = 9;
 // The blocks of memory take slots upwards from the first, the ranges
@@ -215,6 +295,10 @@ pub enum Stopped {
     Kernel(Fault),
     /// The processor's interrupt controller could not be turned on.
     Controller(apic::Refused),
+    /// The processor's timer counts down, and how fast could not be
+    /// measured: the time counter's rate is not known, or three
+    /// measurements did not agree.
+    NoTimer,
     /// The processor does not say how many bits an address of
     /// memory has, or says what cannot be.
     Width,
@@ -345,6 +429,10 @@ pub struct Facts {
     /// Whether the processor can be told to forget what its branch
     /// predictor learned. `false` only where a smoke build waived it.
     pub barrier: bool,
+    /// How fast the cores' timers count down against the time
+    /// counter ([`apic::once_rate`]), where the processor's timer
+    /// cannot be set by a count of that counter. `None` where it can.
+    pub once: Option<core::num::NonZeroU64>,
     /// The page with the state those registers start in.
     pub first_state: u64,
     /// The pages set aside for a test image, if it asked:
@@ -459,7 +547,13 @@ pub fn boot<P: Platform>(
 
     // 1. The processor.
     let all_missing = features::missing(|leaf, subleaf| p.cpuid(leaf, subleaf));
-    let missing = all_missing.without(p.waived());
+    // A timer that is set by a count of the time counter is used
+    // where the processor has one, and one that counts down where
+    // not (review finding C-T-7): neither is asked for.
+    let deadline = !all_missing
+        .iter()
+        .any(|f| f == features::Feature::TscDeadline);
+    let missing = all_missing.without(p.waived()).without(&features::UNASKED);
     let barrier = !all_missing.iter().any(|f| f == features::Feature::Barrier);
     for f in all_missing.iter().filter(|f| p.waived().contains(f)) {
         say!(
@@ -1012,11 +1106,44 @@ pub fn boot<P: Platform>(
     say!("columen: interrupt controller on, every local vector masked");
     // The core's timer: it interrupts when the time counter reaches
     // a count, and has no count yet.
-    if let Err(refused) = apic::timer(p, columen_hal::x86_64::TIMER_VECTOR) {
+    let once = if deadline {
+        None
+    } else {
+        // It counts down at a rate no processor says: measured
+        // against the time counter, three times, and believed only
+        // where the three agree.
+        let Some(hz) = time_hz else {
+            say!("columen: STOP the timer counts down and the time counter's rate is not known: nothing to measure it by");
+            return Err(Stopped::NoTimer);
+        };
+        let measured = match once_measured(p, hz) {
+            Ok(measured) => measured,
+            Err(refused) => {
+                say!("columen: STOP the interrupt controller's timer is not as set: {refused:x?}");
+                return Err(Stopped::Controller(refused));
+            }
+        };
+        let Some(rate) = measured else {
+            say!("columen: STOP the timer's rate does not measure the same three times");
+            return Err(Stopped::NoTimer);
+        };
+        say!(
+            "columen: the processor's timer cannot be set by a count of the time counter: it counts down, {} counts for 2^32 of the counter's",
+            rate
+        );
+        Some(rate)
+    };
+    if let Err(refused) = timer_on(p, once.is_some()) {
         say!("columen: STOP the interrupt controller's timer is not as set: {refused:x?}");
         return Err(Stopped::Controller(refused));
     }
-    say!("columen: each core's timer interrupts at a count of the time counter; none is set yet");
+    if once.is_none() {
+        say!(
+            "columen: each core's timer interrupts at a count of the time counter; none is set yet"
+        );
+    } else {
+        say!("columen: each core's timer interrupts when its count has run down; none is set yet");
+    }
     match (start, cores) {
         (_, 1) => {}
         (Some((page, root)), _) => {
@@ -1593,6 +1720,7 @@ pub fn boot<P: Platform>(
         own: made.pages,
         extended: state,
         barrier,
+        once,
         first_state: room.first_state,
         spare: room.spare,
         time: time_hz.map(|hz| (hz, said.is_none())),
