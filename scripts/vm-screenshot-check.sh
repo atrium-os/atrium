@@ -106,6 +106,9 @@ grep -v '^$FWU ' $REG > $REG.new || true; mv $REG.new $REG
 printf '$FWU alice org.atrium.forum-wm session\n' >> $REG
 rm -rf $T; mkdir -p $T; chmod 777 $T
 for d in forum-status forum-capture; do rm -rf /atrium/sockets/\$d; install -d -o fwm -m 0755 /atrium/sockets/\$d; done
+# Screenshot copies (clipboard): its jail mounts Tabula's directory, which
+# no tabulad here makes.
+install -d -m 0755 /atrium/sockets/clipboard
 mkdir -p /atrium/sockets/portcullis; rm -f $PSOCK
 mkdir -p /atrium/sockets/fresco; chmod 755 /atrium/sockets/fresco; rm -f /atrium/sockets/fresco/fresco.sock
 printf 'alice\n' > /atrium/sockets/ostiarius/active-session; : > /atrium/sockets/ostiarius/session-locked
@@ -185,8 +188,9 @@ shot 1 ss-2-overlay
 # Pointer already on Take when it showed, pressed at once: not consent.
 inj "MOVE $TX $TY" "BTN 1 1" "BTN 1 0"; sleep 3
 check "a press on Take at once, without moving onto it, takes nothing" "$n" "$(went)"
-# Off Take and back after half a second: a press counts.
-sleep 1; inj "MOVE $(( TX - 300 )) $(( TY - 200 ))"; sleep 1; inj "MOVE $TX $TY"; sleep 1; inj "BTN 1 1" "BTN 1 0"
+# Off Take (onto Cancel, so the motion stays on the overlay) and back
+# after half a second: a press counts.
+sleep 1; inj "MOVE $CX $TY"; sleep 1; inj "MOVE $TX $TY"; sleep 1; inj "BTN 1 1" "BTN 1 0"
 wait_count went $(( n + 1 )) 20 && ok "onto Take after half a second, a press takes it" || bad "Take: $(V "tail -4 $WLOG" | tr '\n' ';')"
 wait_count came 3 30 && ok "and Screenshot has it" || bad "the third picture: $(V "grep -i picture $PLOG | tail -2" | tr '\n' ';')"
 # The overlay again, closed with Cancel (the button left of Take).
