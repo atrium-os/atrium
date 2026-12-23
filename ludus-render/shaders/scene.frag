@@ -20,7 +20,11 @@ layout(set = 0, binding = 0) uniform Frame {
     vec4 shadow_bias;
 } f;
 layout(set = 0, binding = 1) uniform sampler2D shadow;
+// The placement's base colour texture, or white. Level zero only: the
+// reference blends the four nearest texels and knows no smaller levels.
+layout(set = 1, binding = 0) uniform sampler2D base;
 layout(location = 0) in vec3 rel;
+layout(location = 1) in vec2 st;
 layout(location = 0) out vec4 colour;
 // x: the placement, counted from one so that zero is the environment.
 // y: the bits of the distance from the eye.
@@ -41,6 +45,6 @@ void main() {
             light += f.sun_irradiance.rgb * cosine;
         }
     }
-    colour = vec4(d.reflectance * light, 1.0);
+    colour = vec4(d.reflectance * textureLod(base, st, 0.0).rgb * light, 1.0);
     visibility = uvec2(d.id, floatBitsToUint(length(rel)));
 }

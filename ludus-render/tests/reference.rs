@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use fresco_3d::{
-    primary_at, shaded_at, SunParams, Geometry, GeometryParams, GeometrySurface, PhysicalCameraParams,
+    primary_at, shaded_at, SunParams, Texture, Geometry, GeometryParams, GeometrySurface, PhysicalCameraParams,
     PhysicalEnvironmentParams, PhysicalSurfaceParams, Snapshot,
 };
 use fresco_protocol::mesh::MeshParams;
@@ -112,6 +112,7 @@ fn placed(geometry: &Arc<Geometry>, grey: f32, rows: Option<[[f32; 4]; 3]>) -> G
         geometry: geometry.clone(),
         surface: PhysicalSurfaceParams { mesh: 0, reflectance: [grey, grey * 0.5, 1.0 - grey] },
         world_from_mesh: rows,
+        texture: None,
     }
 }
 
@@ -249,6 +250,114 @@ fn sunlit_scenes_match_the_reference_lighting_and_its_shadows() {
     }
 }
 
+/// A unit square in x and y with UVs running across it once, top left first.
+fn card() -> Arc<Geometry> {
+    Arc::new(Geometry {
+        declared: GeometryParams { vertices: 4, triangles: 2, streams: fresco_3d::HAS_UVS },
+        asset: None,
+        positions: vec![[-1., -1., 0.], [1., -1., 0.], [1., 1., 0.], [-1., 1., 0.]],
+        triangles: vec![[0, 1, 2], [0, 2, 3]],
+        normals: Vec::new(),
+        uvs: vec![[0., 1.], [1., 1.], [1., 0.], [0., 0.]],
+    })
+}
+
+/// A texture of `side` texels a side whose colour varies smoothly and whose
+/// corner block is a different colour in each quadrant, so that a flipped or
+/// swapped axis shows.
+fn painted(side: u32, tint: [f32; 3]) -> Arc<Texture> {
+    let mut rgba = Vec::new();
+    for y in 0..side {
+        for x in 0..side {
+            let (u, v) = (x as f32 / side as f32, y as f32 / side as f32);
+            let stripe = if (x / 8 + y / 8) % 2 == 0 { 1.0 } else { 0.55 };
+            let quadrant = [if u < 0.5 { 1.0 } else { 0.4 }, if v < 0.5 { 1.0 } else { 0.4 }, 0.5 + 0.5 * u];
+            for c in 0..3 {
+                rgba.push((255.0 * stripe * quadrant[c] * tint[c]) as u8);
+            }
+            rgba.push(255);
+        }
+    }
+    Arc::new(Texture { width: side, height: side, rgba, asset: [0; 32] })
+}
+
+fn textured_scene(texture: &Arc<Texture>) -> Snapshot {
+    let card = card();
+    let place = |rows: [[f32; 4]; 3], reflectance: [f32; 3], texture: Option<&Arc<Texture>>| {
+        GeometrySurface {
+            geometry: card.clone(),
+            surface: PhysicalSurfaceParams { mesh: 0, reflectance },
+            world_from_mesh: Some(rows),
+            texture: texture.cloned(),
+        }
+    };
+    Snapshot {
+        surfaces: Vec::new(),
+        geometry: vec![
+            // A wall facing the eye, a floor running away from it so that the
+            // texture is seen at a slant, and a plain card casting a shadow
+            // across both.
+            place([[1.8, 0., 0., 0.], [0., 1.0, 0., 0.3], [0., 0., 1., -1.5]], [1.0, 0.9, 0.8], Some(texture)),
+            place([[1.8, 0., 0., 0.], [0., 0., 1., -0.7], [0., -1.6, 0., 0.1]], [0.8, 0.8, 0.8], Some(texture)),
+            place([[0.7, 0., 0., 0.6], [0., 0.7, 0., 0.0], [0., 0., 1., 0.2]], [0.7, 0.2, 0.2], None),
+        ],
+        camera: camera(),
+        environment: PhysicalEnvironmentParams { radiance: [0.3, 0.3, 0.35] },
+        sun: Some(sun([0.9, 0.6, 0.3])),
+    }
+}
+
+#[test]
+fn textured_surfaces_match_the_reference_in_light_and_shadow() {
+    let mut renderer = renderer();
+    let texture = painted(256, [1.0, 1.0, 1.0]);
+    let snapshot = textured_scene(&texture);
+    let reference = primary_at(&snapshot, WIDTH, HEIGHT).unwrap();
+    for p in 0..3 {
+        assert!(reference.iter().flatten().any(|(id, _)| *id == p), "placement {p} unseen");
+    }
+
+    let first = renderer.render(&snapshot).unwrap();
+    // The card's vertices and indices once, and the texture once.
+    assert_eq!(first.uploaded_bytes, 4 * 20 + 2 * 12 + 256 * 256 * 4);
+    let mut times = Vec::new();
+    let mut frame = first;
+    for _ in 0..3 {
+        let start = Instant::now();
+        frame = renderer.render(&snapshot).unwrap();
+        times.push(start.elapsed().as_secs_f64() * 1e3);
+        assert_eq!(frame.uploaded_bytes, 0);
+    }
+    let visible = disagreements(&frame, &reference);
+    assert!(visible as f64 <= TOLERATED * reference.len() as f64, "{visible} pixels see differently");
+    let (compared, wrong, unlit) = lighting(&frame, &snapshot);
+    println!(
+        "textured wall and floor: {compared} px compared, {unlit} not reached by the sun, {wrong} differ ({:.3}%), frame ms {:.1} {:.1} {:.1} (two passes and readback, not a product number)",
+        wrong as f64 / compared as f64 * 100.0, times[0], times[1], times[2]
+    );
+    // A few thousand pixels of shadow across the textures, or the scene
+    // says nothing about texturing in shadow.
+    assert!(unlit > 2000, "{unlit} pixels unlit");
+    assert!(wrong as f64 <= LIGHT_TOLERATED * compared as f64, "{wrong} of {compared} pixels differ");
+
+    // The comparison notices the wrong texture, and a texture turned over.
+    let other = textured_scene(&painted(256, [1.0, 0.8, 1.0]));
+    let (compared, wrong, _) = lighting(&frame, &other);
+    assert!(wrong as f64 > 5.0 * LIGHT_TOLERATED * compared as f64, "a tinted texture went unnoticed");
+    let mut turned = (*texture).clone();
+    let rows: Vec<&[u8]> = turned.rgba.chunks(256 * 4).rev().collect();
+    turned.rgba = rows.concat();
+    let (compared, wrong, _) = lighting(&frame, &textured_scene(&Arc::new(turned)));
+    assert!(wrong as f64 > 5.0 * LIGHT_TOLERATED * compared as f64, "a flipped texture went unnoticed");
+
+    // A scene with another texture, and its own copy of the card, sends
+    // both and gives the old ones back.
+    let swapped = renderer.render(&other).unwrap();
+    assert_eq!(swapped.uploaded_bytes, 4 * 20 + 2 * 12 + 256 * 256 * 4);
+    let (compared, wrong, _) = lighting(&swapped, &other);
+    assert!(wrong as f64 <= LIGHT_TOLERATED * compared as f64);
+}
+
 /// A copy of a snapshot, which holds no `Clone` of its own.
 fn take(s: &Snapshot) -> Snapshot {
     Snapshot {
@@ -260,6 +369,7 @@ fn take(s: &Snapshot) -> Snapshot {
                 geometry: g.geometry.clone(),
                 surface: g.surface.clone(),
                 world_from_mesh: g.world_from_mesh,
+                texture: g.texture.clone(),
             })
             .collect(),
         camera: s.camera.clone(),
@@ -351,7 +461,7 @@ fn held_geometry_is_not_sent_again_when_only_placements_change() {
     let first = renderer.render(&snapshot).unwrap();
     // One sphere's worth of bytes for five placements.
     let ball = &snapshot.geometry[0].geometry;
-    let once = (ball.positions.len() * 12 + ball.triangles.len() * 12) as u64;
+    let once = (ball.positions.len() * 20 + ball.triangles.len() * 12) as u64;
     assert_eq!(first.uploaded_bytes, once);
 
     snapshot.geometry[1].world_from_mesh = Some([[0.5, 0., 0., -0.9], [0., 0.5, 0., 0.5], [0., 0., 0.5, 0.6]]);

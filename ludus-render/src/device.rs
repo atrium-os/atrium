@@ -32,6 +32,8 @@ pub struct BufferId(pub u32);
 pub struct PipelineId(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TargetId(pub u32);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TextureId(pub u32);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BufferUse {
@@ -53,7 +55,9 @@ pub const MAX_FRAME_CONSTANTS: usize = 256;
 /// depth, the nearer fragment winning with depth one at the near plane
 /// falling to zero far away. Its stages may read the pass's frame constants
 /// as the uniform block at set 0, binding 0, and its fragment stage may
-/// sample the pass's shadow target, a depth image, at set 0, binding 1.
+/// sample the pass's shadow target, a depth image, at set 0, binding 1, and
+/// the draw's texture at set 1, binding 0: blended between texels, repeating,
+/// decoded from sRGB, and white for a draw that names none.
 ///
 /// A shadow pipeline has no fragment stage and draws depth alone into a
 /// shadow target: zero nearest, one farthest and where nothing is drawn.
@@ -63,6 +67,9 @@ pub struct PipelineDesc<'a> {
     pub fragment: Option<&'a [u32]>,
     /// Bytes from one vertex to the next; the position is its first twelve.
     pub vertex_stride: u32,
+    /// Where in a vertex its two-float texture coordinate is, for a vertex
+    /// stage that reads one at location 1.
+    pub uv_offset: Option<u32>,
     /// Bytes of per-draw constants the stages read.
     pub draw_constants: u32,
 }
@@ -73,6 +80,8 @@ pub struct Draw {
     pub index_count: u32,
     /// Exactly the pipeline's `draw_constants` bytes.
     pub constants: Vec<u8>,
+    /// What a scene pipeline's fragment stage samples; white if `None`.
+    pub texture: Option<TextureId>,
 }
 
 pub struct Pass<'a> {
@@ -97,6 +106,11 @@ pub trait Device {
     /// Unknown ids are ignored.
     fn destroy_buffer(&mut self, buffer: BufferId);
     fn create_pipeline(&mut self, desc: &PipelineDesc<'_>) -> Result<PipelineId>;
+    /// An image of four bytes a texel, rows top to bottom: sRGB-encoded red,
+    /// green and blue, then alpha. `rgba` is exactly `width * height * 4` long.
+    fn create_texture(&mut self, width: u32, height: u32, rgba: &[u8]) -> Result<TextureId>;
+    /// Unknown ids are ignored.
+    fn destroy_texture(&mut self, texture: TextureId);
     /// A square depth image of this many pixels a side for shadow passes.
     fn create_shadow_target(&mut self, side: u32) -> Result<TargetId>;
     /// Draw one pass and wait until it is complete.

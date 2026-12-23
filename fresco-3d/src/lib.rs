@@ -298,6 +298,14 @@ pub const CAMERA: u32 = 0x100c;
 pub const INSTANCE: u32 = 0x100d;
 /// The scene's one distant light.
 pub const SUN: u32 = 0x1010;
+/// A texture loaded by content hash from the title's asset store.
+pub const TEXTURE_ASSET: u32 = 0x1011;
+/// A surface description: a base colour and, optionally, a texture for it.
+pub const MATERIAL: u32 = 0x1012;
+/// A geometry with a material at a place in the world.
+pub const MODEL: u32 = 0x1013;
+/// The longest side of a texture.
+pub const MAX_TEXTURE_SIDE: u32 = 4096;
 pub const MAX_RECORD: usize = 4096;
 /// Largest logical scene grant a launch authority may give one connection.
 pub const MAX_SCENE_BYTES: usize = 256 << 20;
@@ -457,6 +465,133 @@ impl Assets {
         }
         Ok(bytes)
     }
+}
+
+/// Cooked texture: this header, then `width * height` texels of four bytes,
+/// rows top to bottom, with nothing after. All little-endian.
+pub const COOKED_TEXTURE_MAGIC: [u8; 8] = *b"LUDUSTEX";
+/// Magic, `u32` format (1), width, height, and the texel format.
+pub const COOKED_TEXTURE_HEADER: usize = 24;
+/// The one texel format so far: red, green, blue as sRGB-encoded bytes, then
+/// alpha, which is carried and not yet used.
+pub const TEXEL_RGBA8_SRGB: u32 = 1;
+
+/// Write the cooked form of an image. Its SHA-256 is its name in an asset store.
+pub fn cook_texture(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let texels = u64::from(width) * u64::from(height);
+    if width == 0
+        || height == 0
+        || width > MAX_TEXTURE_SIDE
+        || height > MAX_TEXTURE_SIDE
+        || u64::try_from(rgba.len()) != Ok(texels * 4)
+    {
+        return Err("invalid");
+    }
+    let mut out = COOKED_TEXTURE_MAGIC.to_vec();
+    for word in [1, width, height, TEXEL_RGBA8_SRGB] {
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+    out.extend_from_slice(rgba);
+    Ok(out)
+}
+
+/// Name a cooked texture in the title's asset store by its SHA-256.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct TextureAssetParams {
+    pub hash: [u8; 32],
+}
+
+/// A retained image. Its first texel is the top left, at UV (0, 0).
+#[derive(Clone, Debug)]
+pub struct Texture {
+    pub width: u32,
+    pub height: u32,
+    /// Four bytes a texel: sRGB-encoded red, green and blue, then alpha.
+    pub rgba: Vec<u8>,
+    /// The content hash it was loaded by.
+    pub asset: [u8; 32],
+}
+
+impl Texture {
+    /// Check and take a cooked texture whose bytes already matched `hash`.
+    fn from_cooked(bytes: &[u8], hash: [u8; 32]) -> Result<Self, &'static str> {
+        let word = |at: usize| -> Option<u32> {
+            Some(u32::from_le_bytes(bytes.get(at..at.checked_add(4)?)?.try_into().ok()?))
+        };
+        if bytes.get(..8) != Some(COOKED_TEXTURE_MAGIC.as_slice())
+            || word(8) != Some(1)
+            || word(20) != Some(TEXEL_RGBA8_SRGB)
+        {
+            return Err("invalid");
+        }
+        let (width, height) = (word(12).ok_or("invalid")?, word(16).ok_or("invalid")?);
+        if !(1..=MAX_TEXTURE_SIDE).contains(&width) || !(1..=MAX_TEXTURE_SIDE).contains(&height) {
+            return Err("invalid");
+        }
+        let texels = u64::from(width) * u64::from(height) * 4;
+        let rgba = bytes.get(COOKED_TEXTURE_HEADER..).ok_or("invalid")?;
+        if u64::try_from(rgba.len()) != Ok(texels) {
+            return Err("invalid");
+        }
+        Ok(Self { width, height, rgba: rgba.to_vec(), asset: hash })
+    }
+
+    fn charge(&self) -> usize {
+        self.rgba.len().saturating_add(128)
+    }
+
+    /// The linear colour at a UV, by the rule every renderer of this scene
+    /// follows: the image repeats, texel centres sit at half-texel offsets,
+    /// the four nearest texels are decoded from sRGB and then blended by
+    /// distance. There are no smaller levels.
+    pub fn sample(&self, uv: [f32; 2]) -> [f32; 3] {
+        let (w, h) = (self.width as usize, self.height as usize);
+        let x = uv[0] * self.width as f32 - 0.5;
+        let y = uv[1] * self.height as f32 - 0.5;
+        if !x.is_finite() || !y.is_finite() {
+            return [0.; 3];
+        }
+        let (x0, y0) = (x.floor(), y.floor());
+        let (fx, fy) = (x - x0, y - y0);
+        let wrap = |i: f32, n: usize| (i as i64).rem_euclid(n as i64) as usize;
+        let texel = |i: usize, j: usize| -> [f32; 3] {
+            let at = (j * w + i) * 4;
+            std::array::from_fn(|c| srgb_to_linear(self.rgba.get(at + c).copied().unwrap_or(0)))
+        };
+        let (i0, i1) = (wrap(x0, w), wrap(x0 + 1., w));
+        let (j0, j1) = (wrap(y0, h), wrap(y0 + 1., h));
+        let (a, b, c, d) = (texel(i0, j0), texel(i1, j0), texel(i0, j1), texel(i1, j1));
+        std::array::from_fn(|k| {
+            (a[k] * (1. - fx) + b[k] * fx) * (1. - fy) + (c[k] * (1. - fx) + d[k] * fx) * fy
+        })
+    }
+}
+
+/// The sRGB transfer function, from an encoded byte to linear light.
+pub fn srgb_to_linear(byte: u8) -> f32 {
+    let c = f32::from(byte) / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// A base colour and, if `base_colour_texture` is not zero, the texture node
+/// whose colour multiplies it.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct MaterialParams {
+    pub base_colour: [f32; 3],
+    pub base_colour_texture: u32,
+}
+
+/// A geometry node drawn with a material node. Rows map [x, y, z, 1] to
+/// world metres. A textured material needs a geometry with UVs.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ModelParams {
+    pub geometry: u32,
+    pub material: u32,
+    pub world_from_mesh: [[f32; 4]; 3],
 }
 
 /// A retained mesh above the small-mesh caps.
@@ -626,6 +761,9 @@ pub struct GeometrySurface {
     pub geometry: Arc<Geometry>,
     pub surface: PhysicalSurfaceParams,
     pub world_from_mesh: Option<[[f32; 4]; 3]>,
+    /// The texture whose colour multiplies the surface's reflectance. The
+    /// geometry then has UVs.
+    pub texture: Option<Arc<Texture>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -711,7 +849,37 @@ impl Snapshot {
         let mut geometry_triangles = 0u64;
         for n in nodes.values() {
             let (surface, transform) = match n {
-                Node::Mesh(_) | Node::Colour(_) => continue,
+                Node::Mesh(_) | Node::Colour(_) | Node::Texture(_) | Node::Material(_) => continue,
+                Node::Model(model) => {
+                    let (Some(Node::Geometry(g)), Some(Node::Material(material))) =
+                        (nodes.get(&model.geometry), nodes.get(&model.material))
+                    else {
+                        return Err("invalid");
+                    };
+                    let texture = match material.base_colour_texture {
+                        0 => None,
+                        id => match nodes.get(&id) {
+                            Some(Node::Texture(t)) if g.declared.streams & HAS_UVS != 0 => {
+                                Some(t.clone())
+                            }
+                            _ => return Err("invalid"),
+                        },
+                    };
+                    geometry_triangles += u64::from(g.declared.triangles);
+                    if geometry_triangles > u64::from(MAX_GEOMETRY_TRIANGLES) {
+                        return Err("capacity");
+                    }
+                    geometry.push(GeometrySurface {
+                        geometry: g.clone(),
+                        surface: PhysicalSurfaceParams {
+                            mesh: model.geometry,
+                            reflectance: material.base_colour,
+                        },
+                        world_from_mesh: Some(model.world_from_mesh),
+                        texture,
+                    });
+                    continue;
+                }
                 Node::Geometry(g) => {
                     if !g.complete() {
                         return Err("invalid");
@@ -755,6 +923,7 @@ impl Snapshot {
                         geometry: g.clone(),
                         surface: surface.clone(),
                         world_from_mesh: transform.copied(),
+                        texture: None,
                     });
                     continue;
                 }
@@ -925,6 +1094,9 @@ enum Node {
     Colour(ColourParams),
     Environment(PhysicalEnvironmentParams),
     Sun(SunParams),
+    Texture(Arc<Texture>),
+    Material(MaterialParams),
+    Model(ModelParams),
     Camera(PhysicalCameraParams),
 }
 impl Node {
@@ -933,6 +1105,7 @@ impl Node {
         match self {
             Self::Mesh(m) => checked_mesh_charge(m.positions.len(), m.triangles.len()).unwrap_or(usize::MAX),
             Self::Geometry(g) => g.charge().unwrap_or(usize::MAX),
+            Self::Texture(t) => t.charge(),
             _ => 128,
         }
     }
@@ -978,6 +1151,24 @@ impl Node {
                 }
                 Self::Environment(e)
             }
+            MATERIAL => {
+                let m: MaterialParams = decode_exact(&p.params)?;
+                if !m.base_colour.iter().all(|v| (0.0..=1.0).contains(v)) {
+                    return Err("invalid");
+                }
+                Self::Material(m)
+            }
+            MODEL => {
+                let m: ModelParams = decode_exact(&p.params)?;
+                let placed = PhysicalInstanceParams {
+                    surface: PhysicalSurfaceParams { mesh: m.geometry, reflectance: [0.; 3] },
+                    world_from_mesh: m.world_from_mesh,
+                };
+                if !placed.valid() {
+                    return Err("invalid");
+                }
+                Self::Model(m)
+            }
             SUN => {
                 let sun: SunParams = decode_exact(&p.params)?;
                 if !sun.valid() {
@@ -1013,6 +1204,11 @@ fn graph_bytes(nodes: &Nodes) -> Result<Vec<u8>, &'static str> {
             Node::Camera(c) => (CAMERA, fresco_protocol::encode(c)),
             Node::Environment(e) => (ENVIRONMENT, fresco_protocol::encode(e)),
             Node::Sun(sun) => (SUN, fresco_protocol::encode(sun)),
+            Node::Texture(t) => {
+                (TEXTURE_ASSET, fresco_protocol::encode(&TextureAssetParams { hash: t.asset }))
+            }
+            Node::Material(m) => (MATERIAL, fresco_protocol::encode(m)),
+            Node::Model(m) => (MODEL, fresco_protocol::encode(m)),
         };
         let payload = fresco_protocol::encode(&SceneNodeSetPayload {
             node_id: id,
@@ -1147,6 +1343,8 @@ impl Session {
         let result = (|| {
             let new = if p.op_id == GEOMETRY_ASSET {
                 Node::Geometry(self.asset(&p.params)?)
+            } else if p.op_id == TEXTURE_ASSET {
+                Node::Texture(self.texture(&p.params)?)
             } else {
                 Node::parse(p, self.binding.as_ref())?
             };
@@ -1190,6 +1388,28 @@ impl Session {
         let limit = u64::try_from(self.grant.saturating_add(COOKED_GEOMETRY_HEADER))
             .map_err(|_| "capacity")?;
         Ok(Arc::new(Geometry::from_cooked(&assets.load(&hash, limit)?, hash)?))
+    }
+
+    /// The texture named by a [`TEXTURE_ASSET`] record, shared, read and
+    /// checked as a geometry asset is.
+    fn texture(&self, params: &[u8]) -> Result<Arc<Texture>, &'static str> {
+        let TextureAssetParams { hash } = decode_exact(params)?;
+        let held = self
+            .edits
+            .values()
+            .filter_map(Option::as_ref)
+            .chain(self.active.values())
+            .find_map(|node| match node {
+                Node::Texture(t) if t.asset == hash => Some(t.clone()),
+                _ => None,
+            });
+        if let Some(texture) = held {
+            return Ok(texture);
+        }
+        let assets = self.assets.as_ref().ok_or("unavailable")?;
+        let limit = u64::try_from(self.grant.saturating_add(COOKED_TEXTURE_HEADER))
+            .map_err(|_| "capacity")?;
+        Ok(Arc::new(Texture::from_cooked(&assets.load(&hash, limit)?, hash)?))
     }
 
     /// One [`DATA`] record: append to a geometry declared earlier in this
@@ -2381,6 +2601,126 @@ mod geometry_tests {
         s.clear(50).unwrap();
         assert_eq!(s.commit(1, |_, snapshot, _, _| {
             assert!(snapshot.sun.is_none());
+            Ok(())
+        }), Ok(2));
+    }
+
+    #[test]
+    fn a_texture_samples_by_the_published_rule() {
+        // Two texels: black on the left, white on the right.
+        let t = Texture {
+            width: 2,
+            height: 1,
+            rgba: vec![0, 0, 0, 255, 255, 255, 255, 255],
+            asset: [0; 32],
+        };
+        assert_eq!(t.sample([0.25, 0.5]), [0.; 3]); // a texel centre
+        assert_eq!(t.sample([0.75, 0.5]), [1.; 3]);
+        assert_eq!(t.sample([0.5, 0.5]), [0.5; 3]); // halfway, in linear light
+        assert_eq!(t.sample([0.0, 0.5]), [0.5; 3]); // the edge blends with the repeat
+        assert_eq!(t.sample([1.25, -3.5]), [0.; 3]); // and the image repeats
+        assert_eq!(t.sample([f32::NAN, 0.]), [0.; 3]);
+        // sRGB 188 is half of full linear light, to within a byte's step.
+        assert!((srgb_to_linear(188) - 0.5).abs() < 0.01);
+        assert_eq!((srgb_to_linear(0), srgb_to_linear(255)), (0., 1.));
+    }
+
+    #[test]
+    fn a_model_draws_its_material_and_its_texture_by_hash() {
+        let store = Store::new("texture");
+        let uvs = [[0., 1.], [1., 1.], [1., 0.], [0., 0.]];
+        let quad = store.put(
+            &cook_geometry(&quad_positions(), &[[0, 1, 2], [0, 2, 3]], None, Some(&uvs)).unwrap(),
+        );
+        let bare =
+            store.put(&cook_geometry(&quad_positions(), &[[0, 1, 2], [0, 2, 3]], None, None).unwrap());
+        // Two red texels then two green, at full strength: between the
+        // centres of a pair the blend is that pair's colour alone.
+        let (red, green) = ([255, 0, 0, 255], [0, 255, 0, 255]);
+        let image = store.put(&cook_texture(4, 1, &[red, red, green, green].concat()).unwrap());
+        let place = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]];
+
+        let mut s = Session::new(65_536).unwrap();
+        s.set_assets(store.open());
+        view(&mut s);
+        set(&mut s, 1, GEOMETRY_ASSET, GeometryAssetParams { hash: quad }).unwrap();
+        set(&mut s, 2, TEXTURE_ASSET, TextureAssetParams { hash: image }).unwrap();
+        set(&mut s, 3, MATERIAL, MaterialParams { base_colour: [0.5; 3], base_colour_texture: 2 }).unwrap();
+        set(&mut s, 4, MODEL, ModelParams { geometry: 1, material: 3, world_from_mesh: place }).unwrap();
+        let mut graph_len = 0;
+        s.commit(0, |_, snapshot, graph, _| {
+            graph_len = graph.len();
+            let placed = &snapshot.geometry[0];
+            assert_eq!(placed.surface.reflectance, [0.5; 3]);
+            assert_eq!(placed.texture.as_ref().unwrap().asset, image);
+            // The quad spans x in [-2, 0]; the view is 64 pixels over [-2, 2].
+            let lit = render::shaded_at(snapshot, 64, 64).unwrap();
+            assert_eq!(lit[32 * 64 + 5], [0.5, 0., 0., 1.]); // x = -1.66, between the reds
+            assert_eq!(lit[32 * 64 + 24], [0., 0.5, 0., 1.]); // x = -0.47, between the greens
+            assert_eq!(lit[32 * 64 + 40], [1., 1., 1., 1.]); // past the quad
+            // The path tracer colours the same points the same way.
+            let traced = render::frame_at(snapshot, 64, 64).unwrap();
+            for i in [32 * 64 + 5, 32 * 64 + 24] {
+                assert!(traced[i].iter().zip(&lit[i]).all(|(a, b)| (a - b).abs() < 1e-4));
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(graph_len < 700, "{graph_len}");
+
+        // Each of these fails its commit and leaves version 1 on show.
+        let refuse = |s: &mut Session, reason: &str| {
+            assert_eq!(s.commit(1, |_, _, _, _| panic!("bad model drawn")), Err(reason));
+            assert_eq!(s.version, 1);
+        };
+        // A textured material on a geometry without UVs.
+        set(&mut s, 5, GEOMETRY_ASSET, GeometryAssetParams { hash: bare }).unwrap();
+        set(&mut s, 6, MODEL, ModelParams { geometry: 5, material: 3, world_from_mesh: place }).unwrap();
+        refuse(&mut s, "invalid");
+        // A material naming a node that is not a texture.
+        set(&mut s, 3, MATERIAL, MaterialParams { base_colour: [0.5; 3], base_colour_texture: 1 }).unwrap();
+        refuse(&mut s, "invalid");
+        // A model naming a material that is not there.
+        set(&mut s, 6, MODEL, ModelParams { geometry: 1, material: 99, world_from_mesh: place }).unwrap();
+        refuse(&mut s, "invalid");
+        // A base colour out of range, and a flat transform.
+        assert_eq!(
+            set(&mut s, 7, MATERIAL, MaterialParams { base_colour: [1.5, 0., 0.], base_colour_texture: 0 }),
+            Err("invalid")
+        );
+        refuse(&mut s, "invalid");
+        assert_eq!(
+            set(&mut s, 6, MODEL, ModelParams { geometry: 1, material: 3, world_from_mesh: [[0.; 4]; 3] }),
+            Err("invalid")
+        );
+        refuse(&mut s, "invalid");
+
+        // Textures in the store are checked like geometry.
+        let mut cooked = cook_texture(2, 1, &[0; 8]).unwrap();
+        cooked.push(0);
+        let long = store.put(&cooked);
+        cooked.truncate(COOKED_TEXTURE_HEADER + 4);
+        let short = store.put(&cooked);
+        let mut odd = cook_texture(1, 1, &[0; 4]).unwrap();
+        odd[20] = 9; // an unknown texel format
+        let odd = store.put(&odd);
+        for hash in [long, short, odd] {
+            assert_eq!(set(&mut s, 8, TEXTURE_ASSET, TextureAssetParams { hash }), Err("invalid"));
+            refuse(&mut s, "invalid");
+        }
+        assert_eq!(set(&mut s, 8, TEXTURE_ASSET, TextureAssetParams { hash: [3; 32] }), Err("unavailable"));
+        refuse(&mut s, "unavailable");
+        assert!(cook_texture(0, 1, &[]).is_err() && cook_texture(2, 2, &[0; 15]).is_err());
+        // A texture larger than the grant is refused by size.
+        let big = store.put(&cook_texture(256, 256, &vec![7; 256 * 256 * 4]).unwrap());
+        assert_eq!(set(&mut s, 8, TEXTURE_ASSET, TextureAssetParams { hash: big }), Err("capacity"));
+        refuse(&mut s, "capacity");
+
+        // An untextured material draws its colour alone.
+        set(&mut s, 3, MATERIAL, MaterialParams { base_colour: [0.25; 3], base_colour_texture: 0 }).unwrap();
+        assert_eq!(s.commit(1, |_, snapshot, _, _| {
+            assert!(snapshot.geometry[0].texture.is_none());
+            assert_eq!(render::shaded_at(snapshot, 64, 64).unwrap()[32 * 64 + 5], [0.25, 0.25, 0.25, 1.]);
             Ok(())
         }), Ok(2));
     }
