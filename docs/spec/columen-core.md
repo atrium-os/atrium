@@ -367,7 +367,15 @@ kernel's queue is a list and needs no stamp, but takes one at the same moments, 
 the two clocks stay equal for the comparison. (review) Both take it after every check;
 a planted fault that takes it before the last check must be found.
 
-**Not in K4:** notifications, timeouts, priorities, the layout of a message's words
+**Notifications** (`notify.rs`, after K4): the object is two words, the bits and the one
+thread that waits; the thread names the notification back and keeps the address of the
+capability it waited through. `signal` judges that thread as a meeting judges a receiver
+(the capability still there, the same object, the read right) and wakes it with the word
+or sends it away and keeps the bits; `wait_on` takes the word or begins to wait, judging
+a thread that already waits there first. The last capability's going lets the waiter go.
+No loop anywhere: each is one step.
+
+**Not in K4:** timeouts, priorities, the layout of a message's words
 (they are copied by the trap path, which comes with the hardware layer).
 
 ## 4c. Decision C-D6: cores, records and holds (step K5)

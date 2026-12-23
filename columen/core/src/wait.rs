@@ -324,10 +324,32 @@ impl<M: Mem> Kernel<M> {
         self.thread_store(t, thread::WAIT_ACCEPT, word)
     }
 
+    /// Write the one name a thread at a notification keeps: its
+    /// capability to it.
+    pub(crate) fn set_one_name(
+        &mut self,
+        t: Header,
+        root: Header,
+        at: SlotAddr,
+    ) -> Result<(), Fault> {
+        let none = Accept {
+            moved: false,
+            owner: false,
+            kinds: Kinds::NONE,
+        };
+        self.set_names(
+            t,
+            root,
+            (Some(at), None),
+            &[None; MAX_MESSAGE_CAPS],
+            (&[None; MAX_MESSAGE_CAPS], none),
+        )
+    }
+
     /// The root CNode a waiting thread's names start from. It is the
     /// one in the thread's root slot: whatever empties that slot or
     /// fills it again ends the wait first.
-    fn rooted(&self, t: Header) -> Result<Header, Fault> {
+    pub(crate) fn rooted(&self, t: Header) -> Result<Header, Fault> {
         let raw = self.thread_load(t, thread::WAIT_ROOT)?;
         let born = self.thread_load(t, thread::WAIT_ROOT_BORN)?;
         match Header::lookup(&self.mem, self.keys, raw, born)? {
@@ -430,7 +452,7 @@ impl<M: Mem> Kernel<M> {
     /// The thread stops waiting: it leaves its queue, the Reply object
     /// that held it holds nothing, and its words say nothing. How the
     /// wait ended is for the caller to write.
-    fn leave(&mut self, t: Header, wait: Waiting) -> Result<(), Fault> {
+    pub(crate) fn leave(&mut self, t: Header, wait: Waiting) -> Result<(), Fault> {
         match wait {
             Waiting::Calling(endpoint) => self.dequeue(endpoint, t)?,
             Waiting::Receiving(endpoint, reply) => {
@@ -438,6 +460,7 @@ impl<M: Mem> Kernel<M> {
                 reply.set_held(&mut self.mem, None)?;
             }
             Waiting::Answering(reply) => reply.set_held(&mut self.mem, None)?,
+            Waiting::Notified(notification) => notification.set_waiter(&mut self.mem, None)?,
         }
         t.set_wait(&mut self.mem, None)?;
         for n in thread::WAIT_ROOT..=thread::WAIT_ACCEPT {
@@ -466,7 +489,10 @@ impl<M: Mem> Kernel<M> {
 
     /// The capability in a named slot, if the slot is one and holds
     /// one that can be used.
-    fn named_cap(&self, name: SlotName) -> Result<(SlotAt, crate::handle::CapWord), Stop> {
+    pub(crate) fn named_cap(
+        &self,
+        name: SlotName,
+    ) -> Result<(SlotAt, crate::handle::CapWord), Stop> {
         let at = self.validate(name)?;
         let cap = self
             .cap(at)?
@@ -608,7 +634,7 @@ impl<M: Mem> Kernel<M> {
         }
     }
 
-    fn may_block(&self, t: Header) -> Result<(), Stop> {
+    pub(crate) fn may_block(&self, t: Header) -> Result<(), Stop> {
         if !self.can_run(t)? || self.thread_space(t)?.is_none() {
             return Err(Error::NotConfigured.into());
         }
@@ -619,7 +645,7 @@ impl<M: Mem> Kernel<M> {
     /// taken back: every thread waiting there when it dies costs the
     /// revoker a step, and that number may only fall once the revoke
     /// has begun (review finding C50-4).
-    fn may_wait_at(&self, endpoint: Header) -> Result<(), Stop> {
+    pub(crate) fn may_wait_at(&self, endpoint: Header) -> Result<(), Stop> {
         match endpoint.parent(&self.mem, self.keys)? {
             Some(memory) if self.blocked(memory)? => Err(Error::RevokeInProgress.into()),
             _ => Ok(()),

@@ -3799,7 +3799,8 @@ Review of 2de36fe (no High). Asked for and built:
     function kept under it. A test that issues such a number through
     a call needs a test world with a group, which the kernel crate
     does not have (C-H5-18).
-  - **Notifications (model only so far; mine, 2026-12-23).** Found
+  - **Notifications (model and `columen-core`; the two traps are not
+    built; mine, 2026-12-23).** Found
     when the interrupt work was to begin: neither the model nor the
     kernel had `Signal` or `Wait`, and a device's interrupt is
     delivered through them. `model/src/notify.rs`, kernel spec §6.3
@@ -3826,9 +3827,44 @@ Review of 2de36fe (no High). Asked for and built:
       with the rules of a signal and a wait checked after each call.
       It finds the seven of the eight plants that its calls can
       reach (the eighth is the wait begun under a revoke).
+    - In `columen-core` (`core/src/notify.rs`, not yet reviewed):
+      the word and the one waiter are two words of the object, the
+      thread names the notification back (`Waiting::Notified`), both
+      ends are read whenever either is followed, a signal is a fixed
+      number of loads and stores. Lockstep makes notifications,
+      signals and waits beside every other call and compares each
+      object's word and waiter after each; the walk must have seen
+      threads waiting, waits begun, signals that woke and bits kept.
+      Nine planted faults, nine found: five by the walk (a word
+      shown twice, no letting go when the last capability goes, a
+      wait without the read right, a wait begun under a revoke, a
+      waiter that keeps its revoke), four only by the hand-written
+      case added for them
+      (`a_waiter_whose_capability_went_is_sent_away_and_the_bits_are_kept`:
+      the waiter not judged at the signal, not judged at the next
+      wait, bits lost with a waiter sent away, the badge not used).
+      The walk mints no badged notification capability and rarely
+      takes a waiter's capability away: that is why it missed them.
     - Open: `Busy` is not used (a second waiter gets `AlreadyBound`);
-      the kernel code, the lockstep worlds and the two traps in
-      `kernel/src/call.rs`; a bound notification.
+      the two traps in `kernel/src/call.rs`, which need what no call
+      has yet: a thread that leaves its core in a call and gets its
+      answer in its registers when it runs again, and a core told
+      that a thread of its was woken; a bound notification.
+  - **The smoke run under Vaahana (mine, 2026-12-23; Shankar: Columen
+    uses Vaahana instead of QEMU).** `scripts/columen-smoke.sh`
+    boots under Vaahana with KVM where there is KVM and falls back
+    to QEMU's translator elsewhere, which it calls a check before
+    the real one. The trace checks read Vaahana's lines; they do not
+    count by reason, since Vaahana names a refused SMI
+    `delivery-mode` where QEMU says interrupt control. Two places
+    where Vaahana is the more faithful: a copy to where interrupts
+    are written is judged under the device's own number (Q-35 is
+    QEMU's alone), and the device raises its pin whenever its
+    status stands with messages off. Not yet run on the box.
+    Owed from Vaahana's own runs: the DMA test's step 37 must
+    accept any function number of the group (an alias), and
+    (Low) the kernel maps 512 KiB for each unit, which stops the
+    boot when two units' registers are 16 KiB apart.
   - **C-H5-31 (Medium, by the review of the note H5-16, taken into
     the design, nothing built):** the entry of a device's interrupt
     took the kernel's lock, so a storming device put every core

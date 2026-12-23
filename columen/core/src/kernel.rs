@@ -80,6 +80,9 @@ pub const SCHED_CONTEXT_BITS: u8 = 7;
 pub const ENDPOINT_BITS: u8 = 8;
 /// A Reply object, as a power of two.
 pub const REPLY_BITS: u8 = 6;
+/// Size of a Notification object, as a power of two: its word of bits
+/// and the thread waiting there.
+pub const NOTIFICATION_BITS: u8 = 4;
 
 /// The most memory one `Retype` zeroes.
 const MAX_RETYPE_BYTES: u64 = 1 << MAX_FRAME_BITS;
@@ -1859,8 +1862,7 @@ impl<M: Mem> Kernel<M> {
         size_bits: u8,
         dsts: &[SlotName],
     ) -> Result<(), Stop> {
-        // The other kinds are not built yet (a notification), or are
-        // made by a call of their own that asks for more than memory
+        // The other kinds are made by a call of their own that asks for more than memory
         // (a DMA domain: `make_dma_domain`).
         if !matches!(
             kind,
@@ -1872,6 +1874,7 @@ impl<M: Mem> Kernel<M> {
                 | ObjectType::Thread
                 | ObjectType::SchedContext
                 | ObjectType::Endpoint
+                | ObjectType::Notification
                 | ObjectType::Reply
         ) {
             return Err(Error::WrongKind.into());
@@ -1948,6 +1951,7 @@ impl<M: Mem> Kernel<M> {
             ObjectType::SchedContext if size_bits == 0 => SCHED_CONTEXT_BITS,
             ObjectType::Endpoint if size_bits == 0 => ENDPOINT_BITS,
             ObjectType::Reply if size_bits == 0 => REPLY_BITS,
+            ObjectType::Notification if size_bits == 0 => NOTIFICATION_BITS,
             _ => return Err(Error::BadArgument.into()),
         };
         if bits > ubits {

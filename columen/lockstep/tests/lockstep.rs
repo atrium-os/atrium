@@ -175,6 +175,11 @@ enum Op {
     Reply(SlotRef, Vec<(SlotRef, Give)>),
     /// A send to a receiver that waits, or not at all.
     SendNow(SlotRef, Vec<(SlotRef, Give)>, u32),
+    /// A signal through the notification capability in the slot.
+    Signal(SlotRef),
+    /// A wait by this thread at the notification its capability
+    /// names, or only a look.
+    Wait(ObjId, A, bool),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -273,6 +278,12 @@ struct Seen {
     callers_queued: u64,
     receivers_queued: u64,
     held_for_answer: u64,
+    /// Threads seen waiting at a notification, signals that woke one,
+    /// waits that began, and notifications seen with bits.
+    notified: u64,
+    signals_woke: u64,
+    waits_begun: u64,
+    bits_kept: u64,
     cancelled: u64,
     peer_gone: u64,
     sent_away: u64,
@@ -1663,6 +1674,30 @@ impl World {
                     ),
                 )
             }
+            // The answer is whether a thread was woken; who was sent
+            // away and what the word holds is compared after.
+            Op::Signal(via) => (
+                from_model(self.model.signal(*via), |how| {
+                    matches!(how, columen_model::Signalled::Woke(_))
+                }),
+                from_kernel(self.kernel.signal(self.name(*via)), |how| {
+                    matches!(how, columen_core::Signalled::Woke(_))
+                }),
+            ),
+            // The answer is whether the thread waits now.
+            Op::Wait(t, at, block) => (
+                if *block {
+                    from_model(self.model.wait_at(*t, *at), |how| {
+                        how == columen_model::Waited::Waits
+                    })
+                } else {
+                    from_model(self.model.poll_at(*t, *at), |_| false)
+                },
+                from_kernel(
+                    self.kernel.wait_on(self.headers[&t.0], addr(*at), *block),
+                    |how| how == columen_core::Waited::Waits,
+                ),
+            ),
         };
         if m == Ok(true) {
             let answering =
@@ -1688,6 +1723,14 @@ impl World {
                     self.seen.sent += 1;
                     self.seen.carried_by_send += u64::from(!items.is_empty());
                     true
+                }
+                Op::Signal(_) => {
+                    self.seen.signals_woke += 1;
+                    false
+                }
+                Op::Wait(..) => {
+                    self.seen.waits_begun += 1;
+                    false
                 }
                 _ => false,
             };
@@ -1888,6 +1931,10 @@ impl World {
             if kind != Kind::Reply {
                 assert!(h.held(mem, KEYS).is_err(), "{ctx}");
             }
+            if kind != Kind::Notification {
+                assert!(h.signalled(mem).is_err(), "{ctx}");
+                assert!(h.waiter(mem, KEYS).is_err(), "{ctx}");
+            }
             if kind != Kind::Thread {
                 assert_eq!(h.wait(mem, KEYS).unwrap(), None, "{ctx}");
             }
@@ -2004,6 +2051,7 @@ impl World {
                             Some(Waiting::Calling(_)) => self.seen.callers_queued += 1,
                             Some(Waiting::Receiving(..)) => self.seen.receivers_queued += 1,
                             Some(Waiting::Answering(_)) => self.seen.held_for_answer += 1,
+                            Some(Waiting::Notified(_)) => self.seen.notified += 1,
                             None => {}
                         }
                         match answer {
@@ -2052,6 +2100,16 @@ impl World {
                         self.model.held_by(ObjId(id)).map(|t| self.headers[&t.0]),
                         "holds: {ctx}"
                     );
+                }
+                Kind::Notification => {
+                    let bits = self.model.bits_of(ObjId(id));
+                    assert_eq!(h.signalled(mem).unwrap(), bits, "bits: {ctx}");
+                    assert_eq!(
+                        h.waiter(mem, KEYS).unwrap(),
+                        self.model.waiter_of(ObjId(id)).map(|t| self.headers[&t.0]),
+                        "waiter: {ctx}"
+                    );
+                    self.seen.bits_kept += u64::from(bits != 0);
                 }
                 Kind::SchedContext => {
                     assert_eq!(
@@ -2246,7 +2304,6 @@ impl World {
                         );
                     }
                 }
-                other => panic!("{other:?} in the world"),
             }
         }
         for (id, caps) in device_caps {
@@ -2451,9 +2508,14 @@ impl World {
         };
         let nothing = columen_abi::SlotAddr::from_raw(0);
         let (via, by, items, into, accept) = match self.model.wait_of(id) {
-            // No world has a thread wait at a notification: the kernel
-            // has none yet.
-            Some(Wait::Notified { .. }) => panic!("a thread at a notification: {ctx}"),
+            Some(Wait::Notified { notification, at }) => {
+                assert_eq!(
+                    k,
+                    Some(Waiting::Notified(object(notification))),
+                    "wait: {ctx}"
+                );
+                (named(at), nothing, [None; 3], [None; 3], None)
+            }
             None => {
                 assert_eq!(k, None, "wait: {ctx}");
                 assert_eq!(names.root, (0, 0), "{ctx}");
@@ -3600,6 +3662,27 @@ impl World {
                 (
                     KernelCall::SendNow { via, budget },
                     Box::new(move |k: &mut K| k.send_now(v, &[], budget)),
+                    Note::Nothing,
+                )
+            }
+            Op::Signal(via) => {
+                let v = self.name(via);
+                (
+                    KernelCall::Signal { via },
+                    Box::new(move |k: &mut K| k.signal(v).map(|_| CP::Done)),
+                    Note::Nothing,
+                )
+            }
+            Op::Wait(_, at, block) => {
+                if !block {
+                    return None;
+                }
+                (
+                    KernelCall::Wait { at },
+                    Box::new(move |k: &mut K| {
+                        let waiter = k.current()?.ok_or(columen_abi::Error::NotConfigured)?;
+                        k.wait_on(waiter, addr(at), true).map(|_| CP::Done)
+                    }),
                     Note::Nothing,
                 )
             }
@@ -4841,6 +4924,8 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
             | Op::Recv(..)
             | Op::Reply(..)
             | Op::SendNow(..)
+            | Op::Signal(..)
+            | Op::Wait(..)
     );
     if by_slot_only || !rng.chance(40) {
         return op;
@@ -4901,7 +4986,9 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
         | Op::Call(..)
         | Op::Recv(..)
         | Op::Reply(..)
-        | Op::SendNow(..) => unreachable!(),
+        | Op::SendNow(..)
+        | Op::Signal(..)
+        | Op::Wait(..) => unreachable!(),
     };
     Op::At(root, at)
 }
@@ -5274,6 +5361,27 @@ fn wait_op(w: &World, rng: &mut Rng) -> Op {
             c.is_some_and(|c| o.map_or(c.kind == Kind::Endpoint, |o| c.obj == o))
         }
     };
+    // Notifications: one is made now and then, signalled through any
+    // capability to one, and waited at or looked at by a thread.
+    if rng.chance(14) {
+        let is = |c: Option<columen_model::Cap>| c.is_some_and(|c| c.kind == Kind::Notification);
+        return match rng.below(10) {
+            0 => Op::Retype {
+                untyped: untyped_slot(w, rng),
+                kind: Kind::Notification,
+                bits: 0,
+                dsts: vec![empty_slot(w, rng)],
+            },
+            1..=4 => Op::Signal(match rng.pick(&w.slots_where(is)) {
+                Some(slot) => slot,
+                None => slot_of(w, rng, Kind::Notification),
+            }),
+            _ => {
+                let at = near(w, rng, root, is);
+                Op::Wait(thread, address(w, rng, root, at), rng.chance(85))
+            }
+        };
+    }
     let roll = match rng.below(100) {
         // Nobody can run: end a wait from outside, or start a thread.
         _ if ready.is_empty() && rng.chance(40) => 96,
@@ -7455,6 +7563,10 @@ fn threads_wait_meet_and_answer_alike_in_both() {
         total.callers_queued += s.callers_queued;
         total.receivers_queued += s.receivers_queued;
         total.held_for_answer += s.held_for_answer;
+        total.notified += s.notified;
+        total.signals_woke += s.signals_woke;
+        total.waits_begun += s.waits_begun;
+        total.bits_kept += s.bits_kept;
         total.cancelled += s.cancelled;
         total.peer_gone += s.peer_gone;
         total.sent_away += s.sent_away;
@@ -7495,6 +7607,17 @@ fn threads_wait_meet_and_answer_alike_in_both() {
     }
     assert!(total.callers_queued > worlds && total.receivers_queued > worlds);
     assert!(total.held_for_answer > worlds, "few calls were delivered");
+    assert!(
+        total.notified > worlds / 4
+            && total.waits_begun > worlds / 8
+            && total.signals_woke > 0
+            && total.bits_kept > worlds / 8,
+        "notifications: {} seen waiting, {} waits, {} woken, {} with bits",
+        total.notified,
+        total.waits_begun,
+        total.signals_woke,
+        total.bits_kept
+    );
     assert!(total.met_by_call > worlds / 4 && total.met_by_recv > worlds / 4);
     assert!(total.answered > worlds / 4 && total.sent > worlds / 8);
     assert!(total.carried_by_call > 0 && total.carried_by_recv > 0);
@@ -8203,6 +8326,59 @@ fn a_call_sends_away_one_broken_receiver_for_each_unit_of_budget() {
     assert_eq!(w.model.answer(t3), Some(Err(Error::EmptySlot)));
     assert_eq!(w.model.waiters(endpoint), 1);
     assert!(matches!(w.model.wait_of(t2), Some(Wait::Calling { .. })));
+}
+
+/// A thread waits at a notification through a capability that then
+/// goes. A signal sends it away with the error and keeps its bits; a
+/// capability with a badge adds the badge's bits to them, and the
+/// next thread to wait takes the whole word at once. A thread that
+/// wants the place of one that can no longer be served gets it
+/// (review finding C-N-1).
+#[test]
+fn a_waiter_whose_capability_went_is_sent_away_and_the_bits_are_kept() {
+    let (mut w, a, b, _) = wait_world();
+    let at = |cnode, index| SlotRef { cnode, index };
+    let (t1, t2) = (object(&w, at(a, 0)), object(&w, at(a, 1)));
+    let (plain, badged) = (at(b, 5), at(b, 6));
+    let make = Op::Retype {
+        untyped: S::BOOT_UNTYPED_SLOT,
+        kind: Kind::Notification,
+        bits: 0,
+        dsts: vec![plain],
+    };
+    assert_eq!(w.apply(&make), Ok(true));
+    let n = object(&w, plain);
+    let mint = Op::Mint(plain, badged, Rights::ALL, 0b1010);
+    assert_eq!(w.apply(&mint), Ok(true));
+    assert_eq!(w.apply(&Op::Wait(t1, here(6), true)), Ok(true));
+    assert_eq!(w.model.waiter_of(n), Some(t1));
+    assert_eq!(w.apply(&Op::Delete(badged, 5)), Ok(true));
+    // Nobody is woken: the waiter goes with its error, the bit stays.
+    assert_eq!(w.apply(&Op::Signal(plain)), Ok(false));
+    assert_eq!(w.model.answer(t1), Some(Err(Error::EmptySlot)));
+    assert_eq!(w.model.waiter_of(n), None);
+    assert_eq!(w.model.bits_of(n), 1);
+    assert_eq!(w.apply(&mint), Ok(true));
+    assert_eq!(w.apply(&Op::Signal(badged)), Ok(false));
+    assert_eq!(w.model.bits_of(n), 0b1011);
+    // A look that does not wait takes the word; so would a wait.
+    assert_eq!(w.apply(&Op::Wait(t2, here(6), false)), Ok(false));
+    assert_eq!(w.model.answer(t2), Some(Ok(0b1011)));
+    assert_eq!(w.model.bits_of(n), 0);
+    assert_eq!(w.apply(&Op::Wait(t2, here(6), false)), Err("NotReady"));
+    // One waits; a second is refused while the first can be served,
+    // and takes the place once it cannot.
+    assert_eq!(w.apply(&Op::Wait(t1, here(6), true)), Ok(true));
+    assert_eq!(w.apply(&Op::Wait(t2, here(5), true)), Err("AlreadyBound"));
+    assert_eq!(w.apply(&Op::Delete(badged, 5)), Ok(true));
+    assert_eq!(w.apply(&Op::Wait(t2, here(5), true)), Ok(true));
+    assert_eq!(w.model.answer(t1), Some(Err(Error::EmptySlot)));
+    assert_eq!(w.model.waiter_of(n), Some(t2));
+    // A signal with a badge wakes it with the badge's bits alone.
+    assert_eq!(w.apply(&mint), Ok(true));
+    assert_eq!(w.apply(&Op::Signal(badged)), Ok(true));
+    assert_eq!(w.model.answer(t2), Some(Ok(0b1010)));
+    assert_eq!(w.model.waiter_of(n), None);
 }
 
 /// An answer with capabilities the caller does not accept, or more of
