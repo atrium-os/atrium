@@ -75,6 +75,21 @@ impl Kernel {
     #[cfg(feature = "test")]
     fn message(self, trap: Trap, slots: (u32, u32), words: [u64; 2], deadline: u64) -> [u64; 4] {
         let header = MessageInfo::new(0x77, 2, 0).map_or(0, MessageInfo::raw);
+        self.message_of(header, trap, slots, words, deadline)
+    }
+
+    /// The same with the header given: a message of more words than
+    /// the registers carry, or with capabilities, has the rest in
+    /// the thread's message buffer (kernel spec §6.1.3).
+    #[cfg(feature = "test")]
+    fn message_of(
+        self,
+        header: u64,
+        trap: Trap,
+        slots: (u32, u32),
+        words: [u64; 2],
+        deadline: u64,
+    ) -> [u64; 4] {
         let (status, said, first, second): (u64, u64, u64, u64);
         // SAFETY: as in `trap_answered`; the kernel answers a
         // message trap in the registers named as written.
@@ -377,7 +392,10 @@ mod test {
     // it finds an endpoint, and in the fourth word a Reply object.
     // It receives, counts the call, answers with the sum of the
     // two words it was sent in the first and waits for the next
-    // call in the same trap. A trap that is refused is added to
+    // call in the same trap, with the header it was sent: a longer
+    // message goes back as it came, but for the first word of the
+    // thread's message buffer, which it counts up by one where the
+    // fifth word says the buffer is. A trap that is refused is added to
     // the count shifted up, and the thread then yields for good.
     core::arch::global_asm!(
         ".global columen_test_serves",
@@ -393,6 +411,11 @@ mod test {
         "jnz 3f",
         "mov rcx, [rsp + 16]",
         "lock inc qword ptr [rcx]",
+        "mov rcx, [rsp + 32]",
+        "test rcx, rcx",
+        "jz 5f",
+        "inc qword ptr [rcx]",
+        "5:",
         "add r8, r9",
         "mov eax, 1",
         "mov rdi, [rsp + 24]",
@@ -658,8 +681,8 @@ mod test {
         };
         let word = core::ptr::with_exposed_provenance::<u64>(place);
         // SAFETY: the address is one the boot information says the
-        // kernel mapped for this program to read, and nothing writes
-        // there while it is read.
+        // kernel mapped for this program to read, or one it has had
+        // mapped itself; nothing writes there while it is read.
         unsafe { word.read_volatile() }
     }
 
@@ -670,8 +693,10 @@ mod test {
         };
         let word = core::ptr::with_exposed_provenance_mut::<u64>(place);
         // SAFETY: the address is one this program has just had the
-        // kernel map to write, from a frame nothing else names, and
-        // no reference of the program's is to it.
+        // kernel map to write, from a frame no other mapping names
+        // (the kernel writes it too where it is a message buffer,
+        // which a volatile access allows for), and no reference of
+        // the program's is to it.
         unsafe { word.write_volatile(value) }
     }
 
@@ -2146,6 +2171,125 @@ mod test {
                 && served == 2,
             [first[0], first[2], served],
         );
+        // Longer messages and capabilities (kernel spec §6.1.3).
+        // Without a message buffer a thread sends neither. With one
+        // (a frame of its own for each thread, both mapped here to
+        // be looked at) the words beyond the registers go from the
+        // caller's buffer to the server's and the answer's come
+        // back; a capability each buffer names goes into the slot
+        // the other names; and a thread whose buffer is taken back
+        // has none.
+        {
+            use columen_abi::{buffer, MessageInfo, Rights, Taking, Transfer};
+            let (mine, theirs) = (free.wrapping_add(5), free.wrapping_add(6));
+            let (taken, back) = (free.wrapping_add(7), free.wrapping_add(8));
+            let own = slot(What::Thread).map_or(0, |(slot, _)| slot);
+            let long = |caps: u8| MessageInfo::new(0x77, 10, caps).map_or(0, MessageInfo::raw);
+            let word = |base: u64, n: u16| base.wrapping_add(u64::from(n).wrapping_mul(8));
+            let none = kernel.message_of(long(0), Trap::Call, (door, 0), [3, 4], u64::MAX)[0];
+            let mut made = [0; 6];
+            for ((frame, at_address, of), status) in [(mine, place, own), (theirs, fresh, thread)]
+                .into_iter()
+                .zip(made.chunks_mut(3))
+            {
+                let did = [
+                    kernel.call(
+                        block,
+                        Method::UntypedRetype,
+                        &[u64::from(ObjectType::Frame.raw()), 12, at(frame)],
+                    ),
+                    kernel.call(
+                        frame,
+                        Method::FrameMap,
+                        &[
+                            at(space),
+                            at_address | u64::from(Access::Write.raw()),
+                            NO_SLOT,
+                        ],
+                    ),
+                    // The server's is set once there is a server.
+                    if of == own {
+                        kernel.call(of, Method::ThreadSetIpcBuffer, &[at(frame)])
+                    } else {
+                        0
+                    },
+                ];
+                status.copy_from_slice(&did);
+            }
+            if made == [0; 6] {
+                let copy = Transfer::Copy(Rights::READ.union(Rights::WRITE)).raw();
+                let kinds = (1 << 56) - 1;
+                let taking = Taking::new(1, false, true, kinds).map_or(0, Taking::raw);
+                for (base, into) in [(place, back), (fresh, taken)] {
+                    write(word(base, buffer::GIVEN), at(bell));
+                    write(word(base, buffer::GIVEN + 1), copy);
+                    write(word(base, buffer::TAKEN), at(into));
+                    write(word(base, buffer::TAKING), taking);
+                }
+                for n in 0..5u16 {
+                    write(word(place, buffer::MESSAGE + n), 100 + u64::from(n));
+                    write(word(fresh, buffer::MESSAGE + n), 0xfeed);
+                }
+            }
+            count.store(0, Ordering::Relaxed);
+            let words = block_of(0);
+            serves(&words);
+            if let Some(buffer) = words.get(12) {
+                buffer.store(fresh, Ordering::Relaxed);
+            }
+            let begun = begin(kernel, here, begins_at(columen_test_serves), &words);
+            let set = kernel.call(thread, Method::ThreadSetIpcBuffer, &[at(theirs)]);
+            // Ten words, four of them by the buffers: the server has
+            // them, counts the first up, and they come back.
+            let first = kernel.message_of(long(0), Trap::Call, (door, 0), [3, 4], u64::MAX);
+            let there = [0, 1, 2, 3, 4].map(|n| read(word(fresh, buffer::MESSAGE + n)));
+            let here_now = [0, 1, 2, 3, 4].map(|n| read(word(place, buffer::MESSAGE + n)));
+            result(
+                kernel,
+                "long-call-answered",
+                none == error(Error::NotConfigured)
+                    && made == [0; 6]
+                    && begun
+                    && set == 0
+                    && first == [0, long(0), 7, 4]
+                    && there == [101, 101, 102, 103, 0xfeed]
+                    && here_now == [101, 101, 102, 103, 104],
+                [first[0], there[0], here_now[0]],
+            );
+            // The same with a capability each way: a copy of the
+            // notification's is in the slot each buffer names, and a
+            // bit signalled through the one is there through the
+            // other. The server's next receive names a slot that is
+            // full now, so it is refused once its answer has gone.
+            let second = kernel.message_of(long(1), Trap::Call, (door, 0), [5, 6], u64::MAX);
+            let rung = kernel.trap(Trap::Signal.raw(), at(taken), 0);
+            let heard = kernel.wait_until(back, 1);
+            let served = count.load(Ordering::Relaxed);
+            let ended = end(kernel);
+            result(
+                kernel,
+                "capability-each-way",
+                second == [0, long(1), 11, 6]
+                    && rung == 0
+                    && heard == (0, 1)
+                    && served & 0xffff_ffff == 2
+                    && served >> 32 != 0
+                    && ended,
+                [second[0], heard.1, served],
+            );
+            // The frame taken back from everybody who has it from
+            // this capability: this thread has no buffer again.
+            let revoked = kernel.call(root, Method::CNodeRevoke, &[u64::from(mine)]);
+            let lost = kernel.message_of(long(0), Trap::Call, (door, 0), [3, 4], u64::MAX)[0];
+            let gone = [mine, theirs, taken, back]
+                .map(|slot| kernel.call(root, Method::CNodeDelete, &[u64::from(slot)]));
+            result(
+                kernel,
+                "buffer-taken-back",
+                revoked == 0 && lost == error(Error::NotConfigured) && gone == [0; 4],
+                [revoked, lost, gone[0]],
+            );
+        }
         // Nobody serves now. A send is not made, a receive that
         // only asks is told so, an answer finds no caller; a receive
         // and a call with a deadline end at it, not before and not
