@@ -76,6 +76,16 @@ set -e
 install -m 0755 $B/portcullisd /usr/local/bin/portcullisd
 install -m 0755 $B/portcullis /usr/local/bin/portcullis
 install -m 0755 $B/opifex /usr/local/bin/opifex
+# The file manager probe mounts the person's folders read-write: jaild lets
+# only the listed file managers do that (apps.files_writers, photos.md P1-M1).
+J=/etc/atrium/jaild.policy.toml
+if ! grep -q '^files_writers = .*"$FM"' \$J; then
+    if grep -q '^files_writers = \[' \$J; then sed -i '' 's/^files_writers = \[/files_writers = ["$FM", /' \$J
+    else sed -i '' '/^\[apps\]/a\\
+files_writers = ["org.atrium.scrinium", "$FM"]
+' \$J; fi
+    service atrium-jaild restart >/dev/null 2>&1 || true; sleep 2
+fi
 test -f /root/of-key.pem || openssl ecparam -name prime256v1 -genkey -noout -out /root/of-key.pem
 mkdir -p /etc/atrium/publishers; openssl ec -in /root/of-key.pem -pubout -out /etc/atrium/publishers/of-gate.pem 2>/dev/null
 id alice >/dev/null 2>&1 || pw useradd alice -u 1011 -m -d /home/alice -s /bin/sh
