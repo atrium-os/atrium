@@ -100,7 +100,7 @@ fn worker(store: &Store) -> (Scene, mpsc::Receiver<u64>) {
         let mut renderer = Renderer::new(device, &shaders, 1024).unwrap();
         let mut frames = 0;
         let config = Config { token: [7; 16], generation: 1, grant: 1 << 20, assets: Some(assets) };
-        serve(theirs, config, &mut renderer, |_, _| frames += 1).unwrap();
+        serve(theirs, config, &mut renderer, |_, _| { frames += 1; Ok(()) }).unwrap();
         tx.send(frames).unwrap();
     });
     (Scene::connect(ours).unwrap(), rx)
@@ -223,7 +223,7 @@ fn a_lost_worker_ends_the_game_with_an_error() {
         let mut renderer = Renderer::new(device, &shaders, 256).unwrap();
         let config = Config { token: [7; 16], generation: 1, grant: 1 << 20, assets: Some(assets) };
         // A worker that serves one owner and is then cut off.
-        let _ = serve(theirs, config, &mut renderer, |_, _| {});
+        let _ = serve(theirs, config, &mut renderer, |_, _| Ok(()));
     });
     let scene = Scene::connect(ours).unwrap();
     let mut game = Game::open(scene, &level(geometry), Clock::Stepped).unwrap();

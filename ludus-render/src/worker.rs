@@ -76,7 +76,7 @@ fn present<D: Device>(
     renderer: &mut Renderer<D>,
     counts: &mut Counts,
     stream: &mut UnixStream,
-    on_frame: &mut impl FnMut(u64, &Frame),
+    on_frame: &mut impl FnMut(u64, &Frame) -> io::Result<()>,
 ) -> io::Result<()> {
     let (version, snapshot) = match scene.take_frame_due() {
         Ok(Some(due)) => due,
@@ -90,19 +90,20 @@ fn present<D: Device>(
     counts.frames = counts.frames.saturating_add(1);
     counts.version = version;
     counts.uploaded = counts.uploaded.saturating_add(frame.uploaded_bytes);
-    on_frame(version, &frame);
+    on_frame(version, &frame)?;
     let mut payload = version.to_le_bytes().to_vec();
     payload.extend_from_slice(&counts.frames.to_le_bytes());
     send(stream, FRAME, 0, &payload)
 }
 
 /// Serve one owner until it sends QUIT or leaves. `on_frame` sees each frame
-/// as it is presented, with the scene version it shows.
+/// as it is presented, with the scene version it shows; its error ends the
+/// worker, as a failed device does.
 pub fn serve<D: Device>(
     mut stream: UnixStream,
     config: Config,
     renderer: &mut Renderer<D>,
-    mut on_frame: impl FnMut(u64, &Frame),
+    mut on_frame: impl FnMut(u64, &Frame) -> io::Result<()>,
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(STALL))?;
     stream.set_write_timeout(Some(STALL))?;

@@ -5,6 +5,7 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod device;
+pub mod display;
 mod scene;
 pub mod vulkan;
 pub mod worker;
