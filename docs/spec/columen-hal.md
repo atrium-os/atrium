@@ -4148,7 +4148,8 @@ Kernel spec §8.2, `columen-core.md` §4f. What this layer adds to the budgets t
   carries it for a call that waits for other cores; neither of the two
   does). The root test asks both (`interrupt-time-answered`, and
   `device-interrupt cost-answered`: the answer of `Ack` after the storm is
-  more than before it). The test image prints both where the program
+  more than before it). Under KVM at b5dab54, three runs, 175 of 175 each:
+  both cases pass in every image that has them. The test image prints both where the program
   asks for what was measured, and the boot test wants the handler's count to
   grow in the storm and the core's never to be under its handlers'. Under KVM
   (cfe0724, five runs) the core that has the handler had spent 953,700 to
