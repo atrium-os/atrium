@@ -1656,3 +1656,155 @@ fn a_long_message_needs_a_buffer_at_both_ends() {
     assert_eq!(w.s.answer(b), Some(Ok(0)));
     assert_eq!(w.s.held_by(w.reply), Some(a));
 }
+
+/// A fault is reported as a call the kernel makes for the thread
+/// (kernel spec §4.3a): through the capability its fault address
+/// names, with that capability's badge; no end of the wait leaves
+/// the thread an answer; with nobody to hear, the thread stops.
+#[test]
+fn a_fault_waits_like_a_call_and_ends_without_an_answer() {
+    let own = |index: u16| SlotAddr { via: None, index };
+    let start = || {
+        let mut w = world();
+        for thread in [A, B, C] {
+            w.s.set_root(root(thread), S::ROOT_CNODE_SLOT, BIG).unwrap();
+        }
+        // Capabilities to send with and no more, badged 9 and 3.
+        w.s.mint(root(EP), root(FREE[0]), Rights::WRITE, 9).unwrap();
+        w.s.mint(root(EP), root(FREE[1]), Rights::WRITE, 3).unwrap();
+        w
+    };
+    let recv = |s: &mut S, who: ObjId| s.recv_at(who, own(EP), own(REPLY), &[], Accept::ANY, BIG);
+    let fault_wait = |s: &S, who: ObjId| match s.wait_of(who) {
+        Some(Wait::Calling { fault, .. }) => Some((false, fault)),
+        Some(Wait::Answering { fault, .. }) => Some((true, fault)),
+        _ => None,
+    };
+    // Ready to run again, with nothing to be told.
+    let goes_on = |s: &S, who: ObjId| {
+        s.check().unwrap();
+        s.wait_of(who).is_none() && s.answer(who).is_none() && s.can_run(who)
+    };
+
+    // Nowhere to report it: the thread stops and the fault is counted.
+    let mut w = start();
+    let (a, b, c) = (w.a, w.b, w.c);
+    // A slot of the root CNode with nothing in it.
+    let new = (2..16u16)
+        .find(|i| w.s.cap(root(*i)).unwrap().is_none())
+        .unwrap();
+    assert_eq!(w.s.faulted(a, BIG), Ok(Progress::Done));
+    w.s.check().unwrap();
+    assert!(!w.s.can_run(a) && w.s.wait_of(a).is_none() && w.s.answer(a).is_none());
+    assert_eq!(w.s.faults_of(a), Some((None, 1)));
+    // A thread that cannot run has no fault.
+    let before = w.s.clone();
+    assert_eq!(w.s.faulted(a, BIG), Err(Error::NotConfigured));
+    assert!(w.s == before);
+    w.s.resume(root(A)).unwrap();
+
+    // What the address names is not there, is no endpoint, or may not
+    // be sent through: the same.
+    for (at, make) in [(new, None), (SPACE, None), (new, Some(Rights::READ))] {
+        let mut s = w.s.clone();
+        if let Some(rights) = make {
+            s.copy(root(EP), root(new), rights).unwrap();
+        }
+        s.set_fault_endpoint(root(A), Some(own(at))).unwrap();
+        assert_eq!(s.faulted(a, BIG), Ok(Progress::Done));
+        s.check().unwrap();
+        assert!(!s.can_run(a) && s.wait_of(a).is_none(), "{at}");
+        assert_eq!(s.faults_of(a).unwrap().1, 2);
+    }
+    // Setting it needs the write right on the thread.
+    w.s.copy(root(A), root(new), Rights::READ).unwrap();
+    assert_eq!(
+        w.s.set_fault_endpoint(root(new), Some(own(FREE[0]))),
+        Err(Error::NoRights)
+    );
+    w.s.delete(root(new), BIG).unwrap();
+
+    // With an endpoint and nobody receiving, the thread waits in the
+    // queue; the handler that comes has the badge of the capability
+    // the address named, and holds the thread.
+    w.s.set_fault_endpoint(root(A), Some(own(FREE[0]))).unwrap();
+    assert_eq!(w.s.faulted(a, BIG), Ok(Progress::Done));
+    w.s.check().unwrap();
+    assert_eq!(fault_wait(&w.s, a), Some((false, true)));
+    assert_eq!(w.s.answer(a), None);
+    assert_eq!(w.s.faults_of(a).unwrap().1, 2);
+    let queued = w.s.clone();
+    assert_eq!(recv(&mut w.s, b), Ok(Progress::Done));
+    w.s.check().unwrap();
+    assert_eq!(w.s.answer(b), Some(Ok(9)));
+    assert_eq!(w.s.held_by(w.reply), Some(a));
+    assert_eq!(fault_wait(&w.s, a), Some((true, true)));
+    let held = w.s.clone();
+    // The answer lets it go on and gives it nothing: a capability
+    // sent with it stays where it was, and the handler is told.
+    let gift = slot(w.bx, GIFT);
+    assert_eq!(
+        w.s.reply(root(REPLY), &[(gift, COPY)]),
+        Ok(Answered::WithoutCapabilities)
+    );
+    assert!(goes_on(&w.s, a));
+    assert_eq!(w.s.held_by(w.reply), None);
+    assert!(BACK.iter().all(|i| !w.has(*i)));
+    let mut plain = held.clone();
+    assert_eq!(plain.reply(root(REPLY), &[]), Ok(Answered::Whole));
+    assert!(goes_on(&plain, a));
+
+    // The handler first: the fault meets it at once. Another thread's
+    // fault through another capability has that one's badge, whoever
+    // serves the endpoint.
+    let mut s = start().s;
+    s.set_fault_endpoint(root(C), Some(own(FREE[1]))).unwrap();
+    assert_eq!(recv(&mut s, b), Ok(Progress::Done));
+    assert_eq!(s.faulted(c, BIG), Ok(Progress::Done));
+    s.check().unwrap();
+    assert_eq!(s.answer(b), Some(Ok(3)));
+    assert_eq!(fault_wait(&s, c), Some((true, true)));
+
+    // Everything else that ends the wait lets the thread go on with
+    // nothing told to it, from the queue and from the Reply object.
+    type End = fn(&mut S) -> Result<(), Error>;
+    let ends: [End; 4] = [
+        |s| s.set_root(root(A), S::ROOT_CNODE_SLOT, BIG).map(|_| ()),
+        |s| s.set_space(root(A), root(SPACE)),
+        |s| s.revoke(root(MEMORY), BIG).map(|_| ()),
+        |s| s.revoke(root(EP), BIG).map(|_| ()),
+    ];
+    for (n, end) in ends.iter().enumerate() {
+        for from in [&queued, &held] {
+            let mut s = from.clone();
+            end(&mut s).unwrap();
+            // A revoke of the endpoint's own copies takes the
+            // capability the address names and leaves the endpoint:
+            // the thread waits on until it is met.
+            if n == 3 {
+                s.check().unwrap();
+                assert!(fault_wait(&s, a).is_some());
+                continue;
+            }
+            assert!(goes_on(&s, a), "end {n}");
+        }
+    }
+    // Queued, with the capability gone by the time a handler comes:
+    // the thread is sent on its way with nothing told, the handler
+    // waits, and the fault that comes again stops the thread.
+    let mut s = queued.clone();
+    s.delete(root(FREE[0]), BIG).unwrap();
+    assert_eq!(recv(&mut s, b), Ok(Progress::Done));
+    assert!(goes_on(&s, a));
+    assert!(matches!(s.wait_of(b), Some(Wait::Receiving { .. })));
+    assert_eq!(s.faulted(a, BIG), Ok(Progress::Done));
+    assert!(!s.can_run(a) && s.wait_of(a).is_none());
+    assert_eq!(s.faults_of(a).unwrap().1, 3);
+    // Suspended while it waits: it waits no more and does not run.
+    for from in [&queued, &held] {
+        let mut s = from.clone();
+        s.suspend(root(A)).unwrap();
+        s.check().unwrap();
+        assert!(s.wait_of(a).is_none() && s.answer(a).is_none() && !s.can_run(a));
+    }
+}

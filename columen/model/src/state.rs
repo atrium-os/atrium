@@ -556,6 +556,11 @@ pub(crate) struct Obj {
     pub(crate) sched: Option<(ObjId, u64)>,
     /// Thread: resumed and not suspended since.
     pub(crate) started: bool,
+    /// Thread: where its faults are reported, as an address from its
+    /// root CNode (kernel spec §4.3a), and how many it has had that
+    /// were reported or stopped it.
+    pub(crate) fault_at: Option<crate::SlotAddr>,
+    pub(crate) faults: u32,
     /// SchedContext: the `SchedControl` has put time in it.
     pub(crate) budget: bool,
     /// SchedContext: the core its time is on. The thread bound to it
@@ -657,6 +662,8 @@ impl Obj {
         adrift: false,
         sched: None,
         started: false,
+        fault_at: None,
+        faults: 0,
         budget: false,
         core: 0,
         queued: None,
