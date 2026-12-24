@@ -5356,6 +5356,247 @@ mod first_cell {
         assert_eq!((w.hw.broken(), other.broken()), (None, None));
     }
 
+    /// A client and a server on one core, by the traps (kernel spec
+    /// §6.1, §8.1): a call waits in the endpoint's queue with its
+    /// words, the receive that meets it has them in its registers
+    /// with the header, `ReplyRecv` answers and waits for the next,
+    /// `Send` reaches only a receiver that waits, a receive and a
+    /// call end at their deadlines, an answer after that finds
+    /// nobody, and a `ReplyRecv` whose receive half is refused says
+    /// that its answer went out.
+    #[test]
+    fn a_client_and_a_server_exchange_messages_by_the_traps() {
+        use columen_abi::x86_64::{SECOND, WORDS};
+        use columen_abi::{ObjectType, REPLIED};
+        use columen_kernel::given;
+        let mut w = runs();
+        let client = w.cell.thread;
+        let block = w.cell.from;
+        let slots = w.free(5);
+        let (thread, sched, door, reply) = (slots[0], slots[1], slots[2], slots[3]);
+        let bell = slots[4];
+        for (kind, to) in [
+            (ObjectType::Thread, thread),
+            (ObjectType::SchedContext, sched),
+            (ObjectType::Endpoint, door),
+            (ObjectType::Reply, reply),
+            (ObjectType::Notification, bell),
+        ] {
+            let made = w.call(
+                block,
+                Method::UntypedRetype,
+                &[u64::from(kind.raw()), 0, root(to)],
+            );
+            assert_eq!(made, 0, "{kind:?}");
+        }
+        let control = (0..1 << 12)
+            .find(|i| cap(&w.b, *i).is_some_and(|c| c.kind == ObjectType::SchedControl))
+            .unwrap();
+        let space = w.slot(|c| c.kind == ObjectType::AddressSpace);
+        let cnode = w.slot(|c| c.kind == ObjectType::CNode);
+        for (on, method, words) in [
+            (
+                control,
+                Method::SchedControlConfigure,
+                vec![root(sched), columen_abi::ENDLESS, 0, 0],
+            ),
+            (thread, Method::ThreadSetSpace, vec![root(space)]),
+            (thread, Method::ThreadSetRoot, vec![root(cnode)]),
+            (thread, Method::ThreadBindSchedContext, vec![root(sched)]),
+        ] {
+            assert_eq!(w.call(on, method, &words), 0);
+        }
+        let server = cap(&w.b, thread).unwrap().object;
+        let named = SlotName {
+            cnode: w.b.root,
+            index: thread,
+        };
+        given::give(&mut w.b.kernel, &mut w.hw, named, 0x20_1234, 0x7f_f000).unwrap();
+        let on = |w: &Runs| w.b.kernel.thread_on(0).unwrap();
+        // A trap with a message of `words`, on `slot`, with a second
+        // capability and a deadline.
+        let trap = |w: &mut Runs, trap: Trap, caps: (u32, u32), words: &[u64], until: u64| {
+            let mut set = vec![
+                (TRAP, trap.raw()),
+                (CAPABILITY, root(caps.0)),
+                (SECOND, root(caps.1)),
+                (TIMEOUT, until),
+                (
+                    HEADER,
+                    MessageInfo::new(0x77, words.len() as u8, 0).unwrap().raw(),
+                ),
+            ];
+            // Every message register is written: what the header
+            // does not count is not the receiver's to see.
+            for (n, register) in WORDS.into_iter().enumerate() {
+                set.push((register, words.get(n).copied().unwrap_or(0xdead)));
+            }
+            w.enter(Entry::Call, CALL_FROM, &set, |_| panic!())
+        };
+        // What a thread has in its registers when the core leaves
+        // for it: status, badge, header, words.
+        let has = |w: &mut Runs, thread: Header| {
+            assert_eq!(w.b.kernel.thread_on(0).unwrap(), Some(thread));
+            w.hw.depart(w.b.kernel.mem(), thread).unwrap();
+            let r = w.hw.registers_mut().copied().unwrap();
+            let g = |which: columen_abi::x86_64::Register| r.general[usize::from(which.raw())];
+            (g(TRAP), g(CAPABILITY), g(HEADER), WORDS.map(g))
+        };
+        let header = |words: u8| MessageInfo::new(0x77, words, 0).unwrap().raw();
+        let forever = u64::MAX;
+        NOW.with(|now| now.set(1000));
+
+        // Nobody receives: a send is not made, and the sender goes on.
+        let (went, r) = trap(&mut w, Trap::Send, (door, 0), &[1], forever);
+        assert_eq!(went, Went::Back);
+        assert_eq!(
+            r.unwrap().general[usize::from(TRAP.raw())],
+            error(Error::NotReady)
+        );
+
+        // The client calls: it waits in the queue with its words, and
+        // the server has the core.
+        let (went, _) = trap(&mut w, Trap::Call, (door, 0), &[11, 22, 33], forever);
+        assert_eq!(went, Went::Back);
+        assert_eq!(on(&w), Some(server));
+        assert_eq!(w.b.kernel.can_run(client), Ok(false));
+        w.hw.depart(w.b.kernel.mem(), server).unwrap();
+        // The server receives: the message is there, with its header
+        // and no word the header does not count.
+        let (went, _) = trap(&mut w, Trap::Recv, (door, reply), &[], forever);
+        assert_eq!(went, Went::Back);
+        assert_eq!(
+            has(&mut w, server),
+            (0, 0, header(3), [11, 22, 33, 0, 0, 0])
+        );
+        // A message is taken once: a later answer that has none (the
+        // bits of a notification) leaves the message registers as
+        // the thread had them.
+        let (went, _) = trap(&mut w, Trap::Signal, (bell, 0), &[], forever);
+        assert_eq!(went, Went::Back);
+        let (went, _) = trap(&mut w, Trap::Wait, (bell, 0), &[], forever);
+        assert_eq!(went, Went::Back);
+        assert_eq!(has(&mut w, server), (0, 1, header(0), [0xdead; 6]));
+        // It answers and waits for the next call: the client has the
+        // answer's words when it is on the core again, and nothing
+        // of what it sent.
+        let (went, _) = trap(&mut w, Trap::ReplyRecv, (reply, door), &[44], forever);
+        assert_eq!(went, Went::Back);
+        assert_eq!(has(&mut w, client), (0, 0, header(1), [44, 0, 0, 0, 0, 0]));
+        assert_eq!(w.b.kernel.can_run(server), Ok(false));
+
+        // A send to the server that waits: the client goes on, and
+        // the server has the words when the client yields.
+        let (went, r) = trap(&mut w, Trap::Send, (door, 0), &[5, 6], forever);
+        assert_eq!(went, Went::Back);
+        assert_eq!(r.unwrap().general[usize::from(TRAP.raw())], 0);
+        assert_eq!(on(&w), Some(client));
+        let (went, _) = trap(&mut w, Trap::Yield, (0, 0), &[], forever);
+        assert_eq!(went, Went::Back);
+        assert_eq!(has(&mut w, server), (0, 0, header(2), [5, 6, 0, 0, 0, 0]));
+
+        // A receive that only asks does not wait; one with a deadline
+        // ends at it, and its registers say so and carry no message.
+        let (went, r) = trap(&mut w, Trap::Recv, (door, reply), &[], 0);
+        assert_eq!(went, Went::Back);
+        assert_eq!(
+            r.unwrap().general[usize::from(TRAP.raw())],
+            error(Error::NotReady)
+        );
+        let (went, _) = trap(&mut w, Trap::Recv, (door, reply), &[], 1500);
+        assert_eq!(went, Went::Back);
+        assert_eq!(on(&w), Some(client));
+        assert_eq!(w.b.kernel.armed(0), Ok(Some(1500)));
+        NOW.with(|now| now.set(1500));
+        let (went, _) = w.enter(Entry::Interrupt(0xf1), ENTRY, &[], |_| panic!());
+        assert_eq!(went, Went::Back);
+        assert_eq!(w.b.kernel.can_run(server), Ok(true));
+
+        // A call with a deadline, met by the server and not answered
+        // in time: the client is let go with `TimedOut`, and the
+        // answer that comes late finds nobody and changes nothing.
+        let (went, _) = trap(&mut w, Trap::Call, (door, 0), &[7], 2000);
+        assert_eq!(went, Went::Back);
+        let (status, ..) = has(&mut w, server);
+        assert_eq!(status, error(Error::TimedOut));
+        let (went, _) = trap(&mut w, Trap::Recv, (door, reply), &[], forever);
+        assert_eq!(went, Went::Back);
+        assert_eq!(has(&mut w, server), (0, 0, header(1), [7, 0, 0, 0, 0, 0]));
+        assert_eq!(w.b.kernel.armed(0), Ok(Some(2000)));
+        NOW.with(|now| now.set(2000));
+        let (went, _) = w.enter(Entry::Interrupt(0xf1), ENTRY, &[], |_| panic!());
+        assert_eq!(went, Went::Back);
+        assert_eq!(w.b.kernel.can_run(client), Ok(true));
+        let before = w.m.memory.words.borrow().clone();
+        let (went, r) = trap(&mut w, Trap::ReplyRecv, (reply, door), &[9], forever);
+        assert_eq!(went, Went::Back);
+        assert_eq!(
+            r.unwrap().general[usize::from(TRAP.raw())],
+            error(Error::ReplyUsed)
+        );
+        assert_eq!(*w.m.memory.words.borrow(), before);
+        let (went, _) = trap(&mut w, Trap::Yield, (0, 0), &[], forever);
+        assert_eq!(went, Went::Back);
+        let (status, _, _, words) = has(&mut w, client);
+        assert_eq!(status, error(Error::TimedOut));
+        // An error comes alone: the registers are as the trap left
+        // them, and no word of anyone's message is in them.
+        assert!(!words.contains(&9));
+
+        // The answer goes out and the receive half is refused (what
+        // is named is no endpoint): the status says both, the client
+        // has its answer, and the Reply object is free.
+        let (went, _) = trap(&mut w, Trap::Call, (door, 0), &[8], forever);
+        assert_eq!(went, Went::Back);
+        w.hw.depart(w.b.kernel.mem(), server).unwrap();
+        let (went, _) = trap(&mut w, Trap::Recv, (door, reply), &[], forever);
+        assert_eq!(went, Went::Back);
+        assert_eq!(has(&mut w, server).3, [8, 0, 0, 0, 0, 0]);
+        let (went, r) = trap(&mut w, Trap::ReplyRecv, (reply, thread), &[3], forever);
+        assert_eq!(went, Went::Back);
+        assert_eq!(
+            r.unwrap().general[usize::from(TRAP.raw())],
+            error(Error::WrongKind) | REPLIED
+        );
+        assert_eq!(w.b.kernel.can_run(client), Ok(true));
+        let (went, _) = trap(&mut w, Trap::Yield, (0, 0), &[], forever);
+        assert_eq!(went, Went::Back);
+        assert_eq!(has(&mut w, client), (0, 0, header(1), [3, 0, 0, 0, 0, 0]));
+
+        // The other order: the server waits first, and the call is
+        // delivered at once, from the client's registers.
+        let (went, _) = trap(&mut w, Trap::Yield, (0, 0), &[], forever);
+        assert_eq!(went, Went::Back);
+        assert_eq!(on(&w), Some(server));
+        w.hw.depart(w.b.kernel.mem(), server).unwrap();
+        let (went, _) = trap(&mut w, Trap::Recv, (door, reply), &[], forever);
+        assert_eq!(went, Went::Back);
+        assert_eq!(on(&w), Some(client));
+        w.hw.depart(w.b.kernel.mem(), client).unwrap();
+        let (went, _) = trap(
+            &mut w,
+            Trap::Call,
+            (door, 0),
+            &[21, 22, 23, 24, 25, 26],
+            9000,
+        );
+        assert_eq!(went, Went::Back);
+        assert_eq!(
+            has(&mut w, server),
+            (0, 0, header(6), [21, 22, 23, 24, 25, 26])
+        );
+        // The call's deadline is for its answer now.
+        assert_eq!(w.b.kernel.armed(0), Ok(Some(9000)));
+        // The server answers and waits for the next call until a
+        // count of its own: the client's deadline is gone with its
+        // wait, and the server's is on the timer.
+        let (went, _) = trap(&mut w, Trap::ReplyRecv, (reply, door), &[], 9500);
+        assert_eq!(went, Went::Back);
+        assert_eq!(has(&mut w, client), (0, 0, header(0), [0; 6]));
+        assert_eq!(w.b.kernel.armed(0), Ok(Some(9500)));
+        assert_eq!(w.hw.broken(), None);
+    }
+
     /// Two threads with time on one core, and no clock to take the
     /// core from either: the second runs when the first yields, and
     /// the first again when the second waits at a notification. A
