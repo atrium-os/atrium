@@ -1883,12 +1883,13 @@ fn finish(local: &mut Local) -> ! {
     let early = {
         let cores = u32::try_from(local.facts.processors).unwrap_or(u32::MAX);
         local.lock().ok().map(|shared| {
-            (0..cores).fold((0u64, 0u64, 0u64), |(sum, most, far), core| {
+            (0..cores).fold((0u64, 0u64, 0u64, 0u64), |(sum, most, far, late), core| {
                 let k = &shared.booted.kernel;
                 (
                     sum.saturating_add(k.early(core).unwrap_or(u64::MAX)),
                     most.max(k.early_by(core).unwrap_or(u64::MAX)),
                     far.max(k.early_far(core).unwrap_or(u64::MAX)),
+                    late.max(k.late_by(core).unwrap_or(u64::MAX)),
                 )
             })
         })
@@ -1945,7 +1946,13 @@ fn finish(local: &mut Local) -> ! {
             }
             serial.text(" no more\n");
         }
-        if let Some((early, by, far)) = early {
+        if let Some((early, by, far, late)) = early {
+            // How late the kernel ended a wait or a budget at most:
+            // what a core in the kernel, a core with its interrupts
+            // off or a hypervisor adds to a deadline.
+            serial.text("columen: TEST the latest end of a wait or a budget came ");
+            serial.decimal(late);
+            serial.text(" counts after its count\n");
             serial.text("columen: TEST ");
             serial.decimal(early);
             serial.text(" interrupts of a timer came before the count it was set for, by ");

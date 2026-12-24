@@ -5508,6 +5508,8 @@ mod first_cell {
         assert_eq!(told(&w, 1), [(0x80b, 0)]);
         assert_eq!(w.b.kernel.armed(0), Ok(None));
         assert_eq!(w.b.kernel.early(0), Ok(1));
+        // Ended at its count: not late.
+        assert_eq!(w.b.kernel.late_by(0), Ok(0));
         let (went, _) = trap(&mut w, Trap::Yield, 0);
         assert_eq!(went, Went::Back);
         assert_eq!(on(&w), Some(second));
@@ -5542,10 +5544,14 @@ mod first_cell {
         assert_eq!(w.b.kernel.early_far(0), Ok(50_000));
         let (by, hz, wait) = (50_000u64, 1_000_000_000u64, 5_000_000u64);
         assert!(by > hz / 50_000 && by < hz / 4096 && by > wait / columen_core::EARLY_PART);
-        NOW.with(|now| now.set(at + 5_000_000));
+        // The timer's interrupt is answered 70 counts after the
+        // deadline: the wait ends then, and by how much it was late
+        // is kept (review finding C-T-6).
+        NOW.with(|now| now.set(at + 5_000_070));
         let (went, _) = w.enter(Entry::Interrupt(0xf1), ENTRY, &[], |_| panic!());
         assert_eq!(went, Went::Back);
         assert_eq!(w.b.kernel.can_run(second), Ok(true));
+        assert_eq!(w.b.kernel.late_by(0), Ok(70));
         let (went, _) = trap(&mut w, Trap::Yield, 0);
         assert_eq!(went, Went::Back);
         assert_eq!(on(&w), Some(second));

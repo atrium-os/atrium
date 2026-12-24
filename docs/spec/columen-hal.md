@@ -4102,6 +4102,16 @@ layer gives it the time and one timer for each core.
   most, under the bound). To be measured again on a quiet host. **Not in it:** a caller of
   `publish` after boot. That is the suspend step's (C-T-8), which now needs no new
   page and no change to a reader.
+- **How late a deadline is (C-T-6), counted since 2026-12-24.** Each core keeps by
+  how many counts the latest was late of the waits and budgets its timer ended: the
+  kernel's time where `expire` ended one, less the count it was to end at
+  (`Kernel::late_by`, a word of the core's block). It takes in everything between
+  the count and the end: a core that waited in a call and set its timer only when it
+  left, a core with its interrupts off, the entry itself, a hypervisor that did not
+  run the processor. The test image prints the most over the cores when its program
+  has ended, and the boot test wants the line; the number is to be read from runs
+  under KVM on a quiet host (not yet made), and is no bound: a bound needs the
+  longest stretch a core spends in the kernel, which is the lock's hold above.
 - **Not built:** `Recv`/`Call`
   deadlines (no such traps yet). A timer for a processor without TSC-deadline
   (review finding C-T-7; built since, §10z). The kernel's time as counter
