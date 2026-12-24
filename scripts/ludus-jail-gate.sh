@@ -22,6 +22,20 @@ cd "$kit"
 . ./gate.sh
 gate_begin ludus-jails 10
 
+# A disposable guest that has the jail stack but was never given a desktop
+# seat lacks the accounts and the directories the gate uses. The host driver
+# says the guest is disposable; nothing is created otherwise.
+if [ "${LUDUS_GATE_DISPOSABLE:-0}" = 1 ] && [ "$(id -u)" = 0 ]; then
+    id atriumdev >/dev/null 2>&1 || pw useradd atriumdev -m -s /bin/sh -w no
+    for account in _frescod:65010 _fresco-render:65011; do
+        name=${account%:*} uid=${account#*:}
+        pw groupshow "$name" >/dev/null 2>&1 || pw groupadd "$name" -g "$uid"
+        id "$name" >/dev/null 2>&1 || pw useradd "$name" -u "$uid" -g "$name" -d /nonexistent -s /usr/sbin/nologin -w no
+    done
+    install -d -o root -g wheel -m 0755 /etc/atrium /etc/atrium/publishers
+    [ -e /etc/atrium/policy.toml ] || install -o root -g wheel -m 0644 /dev/null /etc/atrium/policy.toml
+fi
+
 # What this guest has, before anything is required of it: one run on a
 # guest that is not commissioned should still say everything it lacks.
 lacks=
@@ -29,11 +43,11 @@ need() { if ! eval "$2" >/dev/null 2>&1; then lacks="$lacks $1"; fi; }
 need root 'test "$(id -u)" = 0'
 need portcullis 'command -v portcullis'
 need opifex 'command -v opifex'
-need portcullisd 'pgrep -x portcullisd'
-need jaild 'pgrep -x jaild'
+need portcullisd 'service atrium-portcullisd-daemon status'
+need jaild 'service atrium-jaild status'
 need racct 'test "$(sysctl -n kern.racct.enable)" = 1'
 need user-atriumdev 'id -u atriumdev'
-need user-_frescod 'id -u _frescod'
+need user-_frescod 'test "$(id -u _frescod)" = 65010'
 need user-_fresco-render 'test "$(id -u _fresco-render)" = 65011'
 need policy 'test -f /etc/atrium/policy.toml'
 need publishers 'test -d /etc/atrium/publishers'
@@ -43,7 +57,9 @@ need software-vulkan 'ls /usr/local/share/vulkan/icd.d/lvp_icd.*.json'
 for name in ludus-worker ludus-yard ludus-gate-host; do
     need "kit-$name" "file bin/$name | grep -E 'ELF 64-bit LSB.*FreeBSD'"
 done
-{ uname -a; freebsd-version -u; id; pgrep -lf 'portcullisd|jaild|frescod|opifex' || true
+{ uname -a; freebsd-version -u; id; pgrep -lf 'portcullisd|jaild|frescod|volumes' || true
+  for s in atrium-jaild atrium-volumes atrium-portcullisd-daemon; do service "$s" status 2>&1 || true; done
+  df -h / 2>&1 || true
   ls -la /etc/atrium 2>&1 || true; ls /usr/local/bin 2>&1 | head -80; } >"$kit/inventory.txt" 2>&1 || true
 [ -z "$lacks" ] || gate_abort "the guest is not ready for the jail gate; it lacks:$lacks (see $kit/inventory.txt)"
 ok "commissioned guest: Portcullis, jaild, Opifex, RACCT, the users, a software Vulkan and the kit"
