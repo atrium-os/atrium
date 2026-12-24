@@ -1857,3 +1857,22 @@ between machines: a person with two folders of one name on the old
 machine, or none here. (c) Should "Start fresh" need the sheet, since it
 ends the prompt for good (the restore can still be done by hand from
 Files, as B2)? (d) Curia opening itself at first login.
+
+**Review of §15.10 (2026-12-24) taken in.** (a) The kernel widens, tied
+to the flow: at the restored GROUP_ADOPT atrium-volumes marks each new
+empty domain root RESTORE_ROOT (a domain flag, under the record's MAC);
+BK_RESTORE into a root needs the flag and clears it whatever the result,
+the domain and key-group checks as for folders. Start fresh clears it
+too, so after the flow no root is a target again. (b) Folders match by
+the name recorded in the version. Two old folders of one name: neither
+comes back by itself, the page lists them as "restore from Files". A
+name with no folder here: atrium-volumes makes one (empty, flagged), so
+a person's Projects comes back too. (c) Start fresh needs no sheet, and
+doesn't end the offer: "Bring back from <disk>" stays on Backup while the
+disk holds the group, the B2 way (into new folders) once roots have
+files. (d) Curia opens at first login once per login while a persona is
+pending, without taking focus from a window the person opened (or a
+Praeco notice that opens it). portcullisd's RestoreTarget and
+RestoreFinished check that the caller is horreumd by uid and that the
+persona is that session person's; a finish for another person's group is
+refused.
