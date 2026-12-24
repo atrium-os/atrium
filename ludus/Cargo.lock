@@ -963,6 +963,7 @@ version = "0.1.0"
 dependencies = [
  "aqueduct",
  "ash",
+ "atrium-fdpass",
  "fresco-3d",
  "fresco-protocol",
  "libc",

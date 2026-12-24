@@ -4,6 +4,12 @@
 //!   ludus-worker --token HEX32 --generation N --scene-limit BYTES
 //!       --shaders DIR [--assets DIR] [--extent WxH] [--shadow-side N]
 //!       [--dump-last FILE]
+//!   ludus-worker --supervised stdout --shaders DIR [--extent WxH] ...
+//!
+//! Supervised, its standard output is a second Unix socket to whoever
+//! started it. It waits there for `START <token> <generation> <scene bytes>
+//! <assets|none>`, takes the assets directory as a passed descriptor after
+//! answering `SEND_ASSETS`, and answers `READY <adapter>` once it can draw.
 //!
 //! `--shaders` is the directory `shaders/build.sh` wrote its `.spv` files
 //! to. `--dump-last` writes the last presented frame when the owner quits:
@@ -13,7 +19,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Write};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 
@@ -36,8 +42,74 @@ fn spirv(dir: &Path, name: &str) -> io::Result<Vec<u32>> {
         .collect())
 }
 
+/// What a worker is told before it serves: whose it is, how much scene it
+/// may hold, and the title's cooked assets.
+struct Start {
+    token: [u8; 16],
+    generation: u64,
+    grant: usize,
+    assets: Option<OwnedFd>,
+}
+
+/// How long the supervisor may take over each step of the start.
+const START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// Read `START <token: 32 hex> <generation> <scene bytes> <assets|none>` from
+/// the supervisor, and with `assets`, ask for the directory and take it as a
+/// descriptor. The line is read a byte at a time so that nothing after it is
+/// consumed, and is refused past 128 bytes.
+fn start_from(mut control: &UnixStream) -> io::Result<Start> {
+    use std::io::Read;
+    control.set_read_timeout(Some(START_TIMEOUT))?;
+    control.set_write_timeout(Some(START_TIMEOUT))?;
+    let mut line = Vec::new();
+    loop {
+        let mut byte = [0u8; 1];
+        control.read_exact(&mut byte)?;
+        if byte[0] == b'\n' {
+            break;
+        }
+        if line.len() == 128 {
+            return Err(err("start line is too long"));
+        }
+        line.push(byte[0]);
+    }
+    let line = std::str::from_utf8(&line).map_err(|_| err("start line is not text"))?;
+    let words: Vec<&str> = line.split(' ').collect();
+    let ["START", token, generation, grant, assets] = words.as_slice() else {
+        return Err(err("expected START"));
+    };
+    if token.len() != 32 || !token.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err(err("bad token"));
+    }
+    let token = u128::from_str_radix(token, 16).map_err(|_| err("bad token"))?.to_be_bytes();
+    let generation = generation.parse().map_err(|_| err("bad generation"))?;
+    let grant = grant.parse().map_err(|_| err("bad scene limit"))?;
+    let assets = match *assets {
+        "none" => None,
+        "assets" => {
+            control.write_all(b"SEND_ASSETS\n")?;
+            Some(atrium_fdpass::recv_fd(control.as_raw_fd())?)
+        }
+        _ => return Err(err("expected assets or none")),
+    };
+    Ok(Start { token, generation, grant, assets })
+}
+
 fn main() -> io::Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        // A signed bundle's entry takes no arguments: supervised, with the
+        // shaders in the bundle beside the program's directory.
+        let exe = std::env::current_exe()?;
+        let bundle = exe.parent().and_then(Path::parent).ok_or(err("the worker is not in a bundle"))?;
+        args = vec![
+            "--supervised".into(),
+            "stdout".into(),
+            "--shaders".into(),
+            bundle.join("shaders").display().to_string(),
+        ];
+    }
     let mut opts = HashMap::new();
     let mut pairs = args.chunks_exact(2);
     for pair in &mut pairs {
@@ -51,6 +123,7 @@ fn main() -> io::Result<()> {
                 | "--extent"
                 | "--shadow-side"
                 | "--dump-last"
+                | "--supervised"
         );
         if !known || opts.insert(pair[0].as_str(), pair[1].as_str()).is_some() {
             return Err(err("invalid argument"));
@@ -61,13 +134,36 @@ fn main() -> io::Result<()> {
     }
     let need = |key: &str| opts.get(key).copied().ok_or(err("missing argument"));
 
-    let token = need("--token")?;
-    if token.len() != 32 || !token.bytes().all(|c| c.is_ascii_hexdigit()) {
-        return Err(err("bad token"));
-    }
-    let token = u128::from_str_radix(token, 16).map_err(|_| err("bad token"))?.to_be_bytes();
-    let generation: u64 = need("--generation")?.parse().map_err(|_| err("bad generation"))?;
-    let grant: usize = need("--scene-limit")?.parse().map_err(|_| err("bad scene limit"))?;
+    let supervised = match opts.get("--supervised").copied() {
+        None => None,
+        Some("stdout") => Some(UnixStream::from(io::stdout().as_fd().try_clone_to_owned()?)),
+        Some(_) => return Err(err("--supervised takes stdout")),
+    };
+    let start = match &supervised {
+        Some(control) => {
+            if ["--token", "--generation", "--scene-limit", "--assets"].iter().any(|k| opts.contains_key(k)) {
+                return Err(err("a supervised worker is told its owner on its control channel"));
+            }
+            start_from(control)?
+        }
+        None => {
+            let token = need("--token")?;
+            if token.len() != 32 || !token.bytes().all(|c| c.is_ascii_hexdigit()) {
+                return Err(err("bad token"));
+            }
+            let assets = match opts.get("--assets") {
+                None => None,
+                Some(dir) => Some(File::open(dir)?.into()),
+            };
+            Start {
+                token: u128::from_str_radix(token, 16).map_err(|_| err("bad token"))?.to_be_bytes(),
+                generation: need("--generation")?.parse().map_err(|_| err("bad generation"))?,
+                grant: need("--scene-limit")?.parse().map_err(|_| err("bad scene limit"))?,
+                assets,
+            }
+        }
+    };
+    let Start { token, generation, grant, assets } = start;
     let (width, height) = match opts.get("--extent") {
         None => (1280, 720),
         Some(extent) => {
@@ -79,14 +175,13 @@ fn main() -> io::Result<()> {
         None => 4096,
         Some(side) => side.parse().map_err(|_| err("bad shadow side"))?,
     };
-    let assets = match opts.get("--assets") {
+    let assets = match assets {
         None => None,
         Some(dir) => {
-            let dir = File::open(dir)?;
-            if !dir.metadata()?.is_dir() {
+            if !File::from(dir.try_clone()?).metadata()?.is_dir() {
                 return Err(err("assets is not a directory"));
             }
-            Some(fresco_3d::Assets::new(dir.into()))
+            Some(fresco_3d::Assets::new(dir))
         }
     };
 
@@ -104,6 +199,15 @@ fn main() -> io::Result<()> {
     )
     .map_err(io::Error::other)?;
 
+    // Which adapter draws is evidence: a result without it means little.
+    let adapter = {
+        use ludus_render::device::Device;
+        renderer.device().name()
+    };
+    eprintln!("ludus-worker: adapter: {adapter}");
+    if let Some(mut control) = supervised.as_ref() {
+        writeln!(control, "READY {adapter}")?;
+    }
     let stream = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
     let mut last: Option<Vec<[f32; 4]>> = None;
     let keep = opts.contains_key("--dump-last");

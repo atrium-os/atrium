@@ -25,10 +25,11 @@ use bevy_ecs::prelude::*;
 use bevy_math::{Mat4, Quat, Vec3};
 use bevy_time::{Fixed, Time, TimePlugin, TimeUpdateStrategy};
 use bevy_transform::components::Transform;
-use ludus_scene::{Camera, Placement, Scene};
+use ludus_scene::{Camera, Placement};
 
 pub use level::Level;
 pub use ludus_scene::index::Index;
+pub use ludus_scene::Scene;
 pub use physics::{Body, Physics};
 
 /// What a game needs in scope.

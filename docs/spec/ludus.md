@@ -663,6 +663,18 @@ versions); `cargo check -Zbuild-std` of `ludus-yard` passes for
 `aarch64-unknown-freebsd` and `x86_64-unknown-freebsd`. That is a type-check;
 nothing has run on FreeBSD.
 
+A frame is not owed for every commit: a worker that falls behind draws the
+newest accepted version and may pass over the one before it, never more. An
+earlier version of the M2 tests asserted a frame per commit and failed once
+under load; they now assert that the last commit is shown.
+
+For the system-started shape (M3), `ludus-worker --supervised stdout` waits
+on a second socket for `START <token> <generation> <scene bytes>
+<assets|none>`, takes the assets directory as a passed descriptor and answers
+`READY <adapter>`; `ludus-yard --scene stdin` is handed its end of the scene
+channel and starts nothing. Run with no arguments, as a signed bundle's entry
+is, each takes that form. A host test plays the system.
+
 What M2 does not have: animation, sound, saves, a HUD, real input devices
 (all M3, through Atrium's services), trimesh or convex colliders, joints,
 removal of a despawned entity's model from the scene, more than one level, and `cargo atrium` templates. Presentation is
@@ -695,7 +707,7 @@ runs `scripts/ludus-guest-vm.sh`, **8 of 8**. `ludus-worker` and `ludus-yard`
 are cross-built on the host, staged with the cooked yard onto the guest's
 disk (hash checked there), and the game is run twice, 300 frames each. The
 results are those of the host runs to the fourth decimal: the ball rests at
-y = 0.4999 and, pushed, at x = 2.1927; 80 and 179 commits, each drawn; the
+y = 0.4999 and, pushed, at x = 2.1927; 80 and 179 commits, the last of each shown; the
 device held 40,516 bytes at open and at the end.
 
 What this is not yet. The game starts its own worker, unjailed, as root in

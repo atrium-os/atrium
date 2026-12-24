@@ -79,7 +79,8 @@ ran "the runtime simulates, takes input and draws by placements alone" "
     a_lost_worker_ends_the_game_with_an_error"
 ran "the game runs from its cooked bundle with the authoring files gone" "
     the_yard_runs_from_its_cooked_bundle_alone
-    a_bundle_with_a_blob_missing_or_changed_does_not_open"
+    a_bundle_with_a_blob_missing_or_changed_does_not_open
+    a_game_handed_its_scene_channel_runs_against_a_supervised_worker"
 
 # What a game links. The names are the crates that read glTF, JSON, PNG and
 # JPEG in the cooker; none may be in the runtime's or the game's tree.

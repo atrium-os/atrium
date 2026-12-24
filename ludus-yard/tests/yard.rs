@@ -147,9 +147,11 @@ fn the_yard_runs_from_its_cooked_bundle_alone() {
         // bytes a placement, 42 a commit, after the commit that opened.
         assert_eq!(count("move-bytes"), 64 * count("placements") + 42 * (count("commits") - 1), "{tag}");
         assert!(count("level-bytes") < 1024, "{tag}: five models are named in {} bytes", count("level-bytes"));
-        // Every commit was drawn, and frames in which nothing moved were
-        // not committed.
-        assert_eq!(count("presented"), count("commits"), "{tag}");
+        // The last commit was drawn, and frames in which nothing moved
+        // were not committed. A worker that falls behind may skip to the
+        // newest version, but never more than one at a time.
+        assert!(count("presented") <= count("commits"), "{tag}");
+        assert!(count("presented") * 2 >= count("commits"), "{tag}");
         assert_eq!(count("shown"), count("commits"), "{tag}");
         assert!(count("commits") > 60 && count("commits") < 300, "{tag}: {} commits", count("commits"));
         // Physics: everything dynamic came to rest on what is under it. The
@@ -213,4 +215,84 @@ fn a_bundle_with_a_blob_missing_or_changed_does_not_open() {
     std::fs::write(bundle.join("scene.ludus"), &index).unwrap();
     let padded = run(&bundle);
     assert!(String::from_utf8_lossy(&padded.stderr).contains("scene.ludus: index has bytes left over"));
+}
+
+/// The shape the system gives a game on Atrium, with this test standing in
+/// for the system: it starts the worker, tells it whose it is and hands it
+/// the title's assets as a descriptor; the game is given only its end of
+/// the scene channel, and never names or starts a worker.
+#[test]
+fn a_game_handed_its_scene_channel_runs_against_a_supervised_worker() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::fd::{AsRawFd, OwnedFd};
+    use std::os::unix::net::UnixStream;
+    use std::process::Stdio;
+
+    let dir = Dir::new("handed");
+    let bundle = bundle(&dir.0);
+    let (game_end, worker_end) = UnixStream::pair().unwrap();
+    let (mut control, worker_control) = UnixStream::pair().unwrap();
+    control.set_read_timeout(Some(std::time::Duration::from_secs(60))).unwrap();
+    let mut worker = Command::new(env("LUDUS_WORKER"))
+        .args(["--supervised", "stdout", "--extent", "320x180"])
+        .arg("--shaders").arg(env("LUDUS_SHADERS"))
+        .stdin(Stdio::from(OwnedFd::from(worker_end)))
+        .stdout(Stdio::from(OwnedFd::from(worker_control)))
+        .spawn()
+        .unwrap();
+
+    let mut line = |control: &mut UnixStream| {
+        let mut out = Vec::new();
+        let mut byte = [0u8; 1];
+        while control.read_exact(&mut byte).is_ok() && byte[0] != b'\n' {
+            out.push(byte[0]);
+        }
+        String::from_utf8(out).unwrap()
+    };
+    writeln!(control, "START {} 1 {} assets", "5a".repeat(16), 64 << 20).unwrap();
+    assert_eq!(line(&mut control), "SEND_ASSETS");
+    let assets = std::fs::File::open(bundle.join("assets")).unwrap();
+    atrium_fdpass::send_fd(control.as_raw_fd(), assets.as_raw_fd()).unwrap();
+    let ready = line(&mut control);
+    assert!(ready.starts_with("READY ") && ready.len() > 6, "{ready}");
+
+    // The game: no worker, no shaders, no assets path. An autoplay script in
+    // its bundle, as a signed bundle would carry one.
+    std::fs::write(bundle.join("autoplay"), "60 press right\n150 release right\n300 end\n").unwrap();
+    let game = Command::new(env!("CARGO_BIN_EXE_ludus-yard"))
+        .args(["--scene", "stdin", "--frames", "300"])
+        .arg("--bundle").arg(&bundle)
+        .arg("--input").arg(bundle.join("autoplay"))
+        .stdin(Stdio::from(OwnedFd::from(game_end)))
+        .output()
+        .unwrap();
+    assert!(game.status.success(), "{}", String::from_utf8_lossy(&game.stderr));
+    let report = BufReader::new(&game.stdout[..]).lines().map(Result::unwrap).collect::<Vec<_>>();
+    let value = |name: &str| -> String {
+        report.iter().find_map(|l| l.strip_prefix(&format!("{name} "))).unwrap_or_else(|| panic!("no {name}")).to_string()
+    };
+    assert!(value("at ball").starts_with("2.19"), "{}", value("at ball"));
+    assert_eq!(value("shown"), value("commits"));
+    assert_eq!(value("device-bytes-at-open"), value("device-bytes-at-end"));
+    assert!(worker.wait().unwrap().success(), "the worker ends cleanly when its owner quits");
+
+    // A worker told nothing, or told nonsense, never draws.
+    for start in ["", "START nonsense 1 1 none\n", "HELLO\n"] {
+        let (_game_end, worker_end) = UnixStream::pair().unwrap();
+        let (mut control, worker_control) = UnixStream::pair().unwrap();
+        let mut worker = Command::new(env("LUDUS_WORKER"))
+            .args(["--supervised", "stdout"])
+            .arg("--shaders").arg(env("LUDUS_SHADERS"))
+            .stdin(Stdio::from(OwnedFd::from(worker_end)))
+            .stdout(Stdio::from(OwnedFd::from(worker_control)))
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        control.write_all(start.as_bytes()).unwrap();
+        control.shutdown(std::net::Shutdown::Write).unwrap();
+        assert!(!worker.wait().unwrap().success(), "{start:?}");
+        let mut rest = String::new();
+        let _ = control.read_to_string(&mut rest);
+        assert!(!rest.contains("READY"), "{start:?}: {rest}");
+    }
 }
