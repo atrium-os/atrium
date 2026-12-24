@@ -263,3 +263,23 @@ tests cover:
 - a shorter end granule, which trims the output;
 - cuts and scribbles, which never cause a panic;
 - the worker's tags and playback of Opus.
+
+## 15. As built: M3d sound out and the queue (2026-12-24)
+
+- Lyra has a `Music` role (`lyra_protocol::wire::Role::Music`, last in
+  the enum so older peers keep their numbering). Only
+  `wire::MUSIC_APP` (`org.atrium.music`, by the registry's app id) may
+  open one: choragusd's `role_allowed`, which also holds the alarm rule
+  now, has a test. Calls duck it as they duck Media.
+- `atrium_music::play`: a `Deck` holds a queue of at most 10 000 songs and
+  plays them into one `Lyra` stream (role Music, 200 ms). When the playing
+  song's worker has put its last frame in the ring, the next song's worker
+  starts, once per song, so songs of one format follow each other with no
+  gap. A song in another format gets a new stream, opened only after the
+  old one has played out. A song that won't open, or whose worker breaks,
+  is reported as `Refused(place, why)` and skipped; one `pump` skips at
+  most 8 such songs and then waits for the next call.
+- Tests:
+  - a fake source and sink: two songs end to end in one stream, a bad
+    song reported, a new stream for 48 kHz, the bounds;
+  - the real worker: two WAVs, sample for sample back to back.

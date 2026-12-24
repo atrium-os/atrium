@@ -99,3 +99,41 @@ fn a_worker_that_breaks_off_or_talks_nonsense_is_a_broken_job() {
         assert_eq!(Playing::start(&fake, &song, 0).map(|_| ()), Err(Failed::Broke(said)), "{name}");
     }
 }
+
+struct Sink { rate: u32, channels: u16, got: Vec<f32> }
+
+impl atrium_music::play::Out for Sink {
+    fn rate(&self) -> u32 { self.rate }
+    fn channels(&self) -> u16 { self.channels }
+    fn writable(&self) -> u64 { 4096 }
+    fn write(&mut self, pcm: &[f32]) -> u64 { self.got.extend_from_slice(pcm); (pcm.len() / self.channels as usize) as u64 }
+    fn drained(&self) -> bool { true }
+}
+
+#[test]
+fn the_deck_plays_two_songs_through_real_workers_back_to_back() {
+    use atrium_music::play::{Deck, Happened};
+    let mut deck: Deck<Sink, Playing> = Deck::new(vec![fixture("sine.wav"), fixture("sine.wav")], 0);
+    let mut said = Vec::new();
+    let start = std::time::Instant::now();
+    let mut got = Vec::new();
+    while said.last() != Some(&Happened::End) {
+        assert!(start.elapsed().as_secs() < 30);
+        let h = deck.pump(&mut |p| Playing::start(exe(), &File::open(p).map_err(|_| Failed::Broke("open"))?, 0), &mut |rate, channels| Ok(Sink { rate, channels, got: Vec::new() }));
+        said.extend(h);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        got = deck_out(&mut deck, got);
+    }
+    let one = decoded("sine.wav");
+    assert_eq!(got.len(), one.len() * 2);
+    assert_eq!(got[..one.len()], one[..]);
+    assert_eq!(got[one.len()..], one[..]);
+    assert_eq!(said, [Happened::Started(0), Happened::Started(1), Happened::End]);
+}
+
+fn deck_out(deck: &mut atrium_music::play::Deck<Sink, Playing>, mut got: Vec<f32>) -> Vec<f32> {
+    if let Some(s) = deck.out_mut() {
+        got.append(&mut s.got);
+    }
+    got
+}

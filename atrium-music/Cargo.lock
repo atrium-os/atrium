@@ -118,6 +118,7 @@ dependencies = [
  "atrium-player",
  "atrium-shown",
  "libc",
+ "lyra-protocol",
  "postcard",
  "serde",
  "serde_json",
