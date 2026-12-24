@@ -217,6 +217,14 @@ pub struct Boot<'a> {
     /// [`Boot::irq_control_index`]. `None` for a system in which no
     /// device's interrupt reaches anyone.
     pub irq_control: Option<Phys>,
+    /// The page the kernel publishes (the rate page, kernel spec
+    /// §8.1): a frame of one page of the kernel's own memory, of no
+    /// untyped object, that programs map to be read and in no other
+    /// way and the kernel alone writes ([`Kernel::publish`]). Its
+    /// capability, with the rights to read and to revoke, is at
+    /// [`Boot::published_index`]. `None` for a system that publishes
+    /// nothing.
+    pub published: Option<Published>,
     /// The memory of devices that drivers are to reach: for each
     /// range (one for each range of registers of each device, as the
     /// hardware layer found them) one untyped object that only frames
@@ -416,6 +424,29 @@ impl Boot<'_> {
     }
 }
 
+impl Boot<'_> {
+    /// The index, in the root CNode, of the capability to the page
+    /// the kernel publishes: the slot before the IrqControl's, or
+    /// that slot where there is no IrqControl.
+    #[must_use]
+    pub fn published_index(&self) -> u32 {
+        self.irq_control_index()
+            .saturating_sub(u32::from(self.irq_control.is_some()))
+    }
+}
+
+/// The memory of the page the kernel publishes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Published {
+    /// 64 bytes for the frame's header.
+    pub header: Phys,
+    /// The page itself, aligned to a page.
+    pub page: Phys,
+}
+
+/// How many bits of bytes the page the kernel publishes has.
+pub const PUBLISHED_BITS: u8 = 12;
+
 /// The index of the root CNode's capability to itself.
 pub const ROOT_CNODE_INDEX: u32 = 1;
 /// The index, in the root CNode, of the capability to the untyped
@@ -497,6 +528,9 @@ pub struct Kernel<M: Mem> {
     /// Whether the right to build the first cell is still to be
     /// given out ([`crate::First`]).
     pub(crate) first: bool,
+    /// Where the header of the page the kernel publishes is, until
+    /// the page is found gone.
+    pub(crate) published: Option<Phys>,
     /// Where the Device objects are.
     pub(crate) groups: Option<Groups>,
     /// The groups whose attachment the call in progress has changed:
@@ -731,6 +765,8 @@ impl<M: Mem> Kernel<M> {
             Some((b.untyped_base, size(b.untyped_bits))),
             b.sched_control.map(|at| (at, Some(HEADER_BYTES))),
             b.irq_control.map(|at| (at, Some(HEADER_BYTES))),
+            b.published.map(|p| (p.header, Some(HEADER_BYTES))),
+            b.published.map(|p| (p.page, size(PUBLISHED_BITS))),
             b.controls.map(|c| (c[0], Some(HEADER_BYTES))),
             b.controls.map(|c| (c[1], Some(HEADER_BYTES))),
             b.kernel_half.map(|at| (at, KERNEL_HALF.checked_mul(8))),
@@ -768,6 +804,42 @@ impl<M: Mem> Kernel<M> {
         for (index, object, kind) in made.into_iter().flatten() {
             Self::boot_cap(&mut mem, keys, root, index, object, kind)?;
         }
+        // The page the kernel publishes: a frame with no untyped
+        // object behind it, zero until the kernel writes it, and a
+        // capability that reads and revokes and no more.
+        if let Some(p) = b.published {
+            let index = b.published_index();
+            if index <= BOOT_UNTYPED_INDEX || !p.page.aligned(u32::from(PUBLISHED_BITS)) {
+                return Err(Fault::BadAddress(p.page.raw()));
+            }
+            let words = 1u64
+                .checked_shl(u32::from(PUBLISHED_BITS).saturating_sub(3))
+                .ok_or(bad)?;
+            mem.zero(p.page, words)?;
+            let object = Header::create(
+                &mut mem,
+                keys,
+                p.header,
+                NewHeader {
+                    kind: ObjectType::Frame,
+                    body: p.page,
+                    bits: PUBLISHED_BITS,
+                    parent: None,
+                    born: 0,
+                    device: false,
+                    zeroed: true,
+                },
+            )?;
+            object.publish(&mut mem, keys)?;
+            Self::boot_cap_with(
+                &mut mem,
+                keys,
+                root,
+                index,
+                object,
+                (ObjectType::Frame, Rights::READ.union(Rights::REVOKE)),
+            )?;
+        }
         // No Device object yet: one is issued for a group when the
         // holder of the IommuControl capability asks. Until then
         // nothing at a group's place reads as a header.
@@ -796,6 +868,7 @@ impl<M: Mem> Kernel<M> {
                 step_from: 0,
                 most: 0,
                 first: true,
+                published: b.published.map(|p| p.header),
                 groups: b.groups,
                 changed: [0; GROUP_WORDS],
                 gained: 0,
@@ -820,6 +893,18 @@ impl<M: Mem> Kernel<M> {
         object: Header,
         kind: ObjectType,
     ) -> Result<(), Fault> {
+        Self::boot_cap_with(mem, keys, root, index, object, (kind, Rights::ALL))
+    }
+
+    /// The same with the rights named.
+    fn boot_cap_with(
+        mem: &mut M,
+        keys: Keys,
+        root: Header,
+        index: u32,
+        object: Header,
+        (kind, rights): (ObjectType, Rights),
+    ) -> Result<(), Fault> {
         let s = SlotAt::in_cnode(mem, root, index)?.ok_or(Fault::BadAddress(root.at().raw()))?;
         if s.cap(mem, keys)?.is_some() {
             return Err(Fault::BadAddress(object.at().raw()));
@@ -831,7 +916,7 @@ impl<M: Mem> Kernel<M> {
             CapWord {
                 object,
                 kind,
-                rights: Rights::ALL,
+                rights,
                 zombie: false,
                 revoking: false,
                 device: None,
