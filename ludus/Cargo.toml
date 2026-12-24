@@ -10,6 +10,7 @@ description = "Ludus, the Atrium game engine runtime: entities, time, physics an
 ludus-scene    = { path = "../ludus-scene" }
 atrium-fdpass  = { path = "../atrium-fdpass" }
 limen          = { path = "../limen" }
+lyra-protocol  = { path = "../lyra-protocol" }
 bevy_app       = { version = "0.20", default-features = false, features = ["std"] }
 bevy_ecs       = { version = "0.20", default-features = false, features = ["std"] }
 bevy_math      = { version = "0.20", default-features = false, features = ["std"] }

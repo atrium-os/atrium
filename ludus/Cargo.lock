@@ -1136,6 +1136,7 @@ dependencies = [
  "limen",
  "ludus-render",
  "ludus-scene",
+ "lyra-protocol",
  "rapier3d",
 ]
 

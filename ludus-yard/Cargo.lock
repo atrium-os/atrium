@@ -1113,6 +1113,7 @@ dependencies = [
  "bevy_transform",
  "limen",
  "ludus-scene",
+ "lyra-protocol",
  "rapier3d",
 ]
 

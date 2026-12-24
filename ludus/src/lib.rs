@@ -16,6 +16,7 @@
 
 pub mod host;
 pub mod save;
+pub mod sound;
 pub mod system;
 mod level;
 mod physics;
@@ -289,6 +290,12 @@ impl Game {
             (Some(entity), None) => Some(entity),
             _ => None,
         }
+    }
+
+    /// How fast an entity's body moves, in metres a second.
+    pub fn velocity(&self, entity: Entity) -> Option<Vec3> {
+        let world = self.app.world();
+        world.resource::<Physics>().velocity(*world.get::<Body>(entity)?)
     }
 
     /// Put an entity somewhere, at rest: its body, where it has one, and

@@ -22,6 +22,11 @@
 //! `--saves DIR` keeps where the ball lay when the play ended, and the next
 //! play starts it there (`--saves home`: under the game's own home).
 //!
+//! `--sound FILE` writes what the game sounds like, mono 48 kHz `f32`s, 800
+//! frames a step; `--sound system` plays it through the system's audio
+//! service, and plays on without where there is none. The yard's one sound
+//! is a knock when the ball's speed changes sharply.
+//!
 //! On leaving it prints where every named model is, and what went over the
 //! scene channel.
 
@@ -141,6 +146,8 @@ fn hold(frame: u64) -> Result<(), String> {
 
 mod window;
 
+/// The change of speed in one step that counts as a knock, in metres a second.
+const KNOCK: f32 = 1.0;
 /// The yard's one save.
 const SAVE: &str = "yard";
 /// The farthest from the middle a saved ball may say it is, in metres.
@@ -181,7 +188,7 @@ fn run() -> Result<(), String> {
         // Launched the ordinary way the game has lasting data of its own,
         // and keeps where the ball is from one play to the next.
         if !handed {
-            args.extend(["--saves".into(), "home".into()]);
+            args.extend(["--saves".into(), "home".into(), "--sound".into(), "system".into()]);
         }
         let autoplay = bundle.join("autoplay");
         if autoplay.exists() {
@@ -198,7 +205,7 @@ fn run() -> Result<(), String> {
     let mut pairs = args.chunks_exact(2);
     for pair in &mut pairs {
         let known =
-            ["--bundle", "--worker", "--shaders", "--frames", "--input", "--extent", "--dump-last", "--scene", "--saves"];
+            ["--bundle", "--worker", "--shaders", "--frames", "--input", "--extent", "--dump-last", "--scene", "--saves", "--sound"];
         if !known.contains(&pair[0].as_str()) || options.insert(&pair[0], &pair[1]).is_some() {
             return Err(format!("{}: not an option, or given twice", pair[0]));
         }
@@ -294,6 +301,29 @@ fn run() -> Result<(), String> {
     let opened_bytes = game.link().sent_bytes();
 
     let ball = game.named("ball");
+    // Sound: a mixer pumped once a frame, and the knock.
+    let heard = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut mixer = match options.get("--sound").copied() {
+        None => None,
+        Some("system") => match ludus::sound::System::open("Ludus yard") {
+            Ok(system) => {
+                println!("sound system");
+                Some(ludus::sound::Mixer::new(Box::new(system)))
+            }
+            Err(e) => {
+                println!("sound none");
+                eprintln!("ludus-yard: no sound: {e}");
+                None
+            }
+        },
+        Some(_) => Some(ludus::sound::Mixer::new(Box::new(ludus::sound::Capture {
+            rate: 48_000,
+            per_pump: 800,
+            frames: heard.clone(),
+        }))),
+    };
+    let knock = ludus::sound::Clip::struck(180.0, 0.25).ok_or("the knock is not a sound")?;
+    let (mut speed, mut knocks) = (Vec3::ZERO, 0u64);
     // The save: where the ball lay when the last play ended. A game with
     // nowhere to save plays without; a damaged save is said and left alone
     // until the next one replaces it.
@@ -361,6 +391,18 @@ fn run() -> Result<(), String> {
             }
         }
         game.frame()?;
+        if let Some(mixer) = mixer.as_mut() {
+            // A change of more than a metre a second in one step is a
+            // knock, louder the harder it was.
+            let now = ball.and_then(|ball| game.velocity(ball)).unwrap_or(Vec3::ZERO);
+            let change = (now - speed).length();
+            if change > KNOCK {
+                mixer.play(&knock, change / (8.0 * KNOCK));
+                knocks += 1;
+            }
+            speed = now;
+            mixer.pump();
+        }
         if clock == Clock::Wall {
             std::thread::sleep(pace);
         }
@@ -382,6 +424,15 @@ fn run() -> Result<(), String> {
         let at = at.translation;
         saves.write(SAVE, format!("ball {} {} {}\n", at.x, at.y, at.z).as_bytes()).map_err(|e| format!("save: {e}"))?;
         println!("saved ball {:.4} {:.4} {:.4}", at.x, at.y, at.z);
+    }
+    if let Some(mixer) = mixer.as_ref() {
+        println!("knocks {knocks}");
+        println!("sound-frames {}", mixer.written);
+    }
+    if let Some(path) = options.get("--sound").filter(|p| **p != "system") {
+        let kept = heard.lock().map_err(|_| "the sound was lost".to_string())?;
+        let bytes: Vec<u8> = kept.iter().flat_map(|s| s.to_le_bytes()).collect();
+        std::fs::write(path, bytes).map_err(|e| format!("{path}: {e}"))?;
     }
     let (commits, placements, sent) = (game.link().commits, game.link().placements, game.link().sent_bytes());
     let stats = game.link_mut().scene().stats().map_err(|e| e.to_string())?;
