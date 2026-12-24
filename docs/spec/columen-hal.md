@@ -4651,6 +4651,10 @@ Kernel spec §4.3a, core spec §4j.
   it on every core and refuses a core where it stays. Vector 17 cannot come
   from a program.
 - Smoke boot 211 checks.
+- Under KVM (20f0ed4d, the box, three runs, 211 of 211 each, load 1.5 to 3;
+  `committed-20f0ed4d/`): one call, one fault and two interrupts found the
+  program with the flag set in each run, and the kernel never had it; every
+  core took the control registers with the alignment mask clear.
 
 ## 11. How it is checked
 
