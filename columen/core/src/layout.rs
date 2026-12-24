@@ -295,11 +295,14 @@ pub(crate) mod slot {
     /// One of a thread's own slots: the header of the thread. Two of
     /// them hold a capability to an address space or to a CNode,
     /// which have no mapping to record. The third holds a capability
-    /// to a frame through which nothing is ever mapped, so the word
-    /// has no `MAP_ACCESS` there, which is how it is told from the
-    /// record of a mapping. Zero in every slot of a CNode whose
-    /// capability is not mapped.
+    /// to a frame, the thread's message buffer, and says so with a
+    /// bit that no record of a mapping has (review finding C-IPC-3:
+    /// the kind of the word is read, never inferred from what a
+    /// mapping leaves unset); nothing is mapped through that slot, so
+    /// `MAP_ACCESS` is nought there. Zero in every slot of a CNode
+    /// whose capability is not mapped.
     pub(crate) const HELD_BY: u64 = KIND_A;
+    pub(crate) const HELD_BUFFER: Field = flag(54);
     /// The kernel's own slot (index 0) of a CNode or a thread only,
     /// and only while it is empty: the member that holds the zombie of
     /// this object's destruction.
@@ -313,7 +316,8 @@ pub(crate) mod slot {
 
     const _: () = assert!(ADDRESS.end() <= 52 && REVOKING.end() == 64 && RIGHTS.end() == 62);
     const _: () = assert!(CHECK < super::SLOT_WORDS && KIND_A + 4 <= 13);
-    const _: () = assert!(MAP_SPACE_BORN < 13 && MAP_INDEX.end() == 64 && MAP_ACCESS.end() <= 55);
+    const _: () = assert!(MAP_SPACE_BORN < 13 && MAP_INDEX.end() == 64 && MAP_ACCESS.end() <= 54);
+    const _: () = assert!(HELD_BUFFER.end() == 55 && ADDRESS.end() <= 52);
     const _: () = assert!(MAP_SPACE_BORN < PEER && PEER < HUSK && GRANT_TICKET.end() <= 64);
 }
 

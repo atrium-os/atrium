@@ -1167,9 +1167,13 @@ Kernel spec §6.1.2 "As built by the traps". In `core/src/wait.rs`.
   mapping to execute is refused. Emptying the slot (delete, revoke, the
   thread's destruction, a new buffer) takes the count down in `bereave`. That
   slot's loss ends no wait and no revoke of the thread's (`set_own`).
-- **Whose slot it is.** `handle::holder` tells a thread's buffer slot from a
-  frame capability in a CNode by what a CNode's slot cannot hold: no mapping
-  record and a holder word.
+- **Whose slot it is.** The slot's word 9 names the thread and has a bit of
+  its own, `slot::HELD_BUFFER` (bit 54, which no record of a mapping uses).
+  `handle::holder` reads a frame slot's word as a thread's link only with
+  that bit; without it the word is a mapping's and the slot is nobody's own,
+  whatever the word holds (review finding C-IPC-3: the first build inferred
+  the kind from "no access recorded", and any such word that named no thread
+  would have stopped the kernel on a delete).
 - **Reading it.** `Kernel::buffer_word(thread, word)` reads one word of the
   thread's buffer through the frame's place in memory, `None` with no buffer.
   The kernel keeps the frame's address nowhere; it is found through the slot

@@ -4157,6 +4157,24 @@ Review of 2de36fe (no High). Asked for and built:
     receiver with no buffer names no slots and accepts by the
     default; `NotAccepted` for the sender whose receiver has no
     buffer, `NotConfigured` for the one who has none itself.
+    **Reviewed 2026-12-24 (of 30e81d57): nothing High; the
+    questions are answered with "fine"; the Low on C-IPC-2 is
+    closed.** **C-IPC-3 (Medium, the reviewer's; built, not
+    reviewed):** a thread's buffer slot was told from a frame
+    capability in a CNode by inference (a frame, no access
+    recorded, a non-zero word), so a frame slot whose mapping word
+    had no access and named no thread would have been `Corrupt`,
+    which stops the kernel, on a path a program reaches. Fixed as
+    the review preferred: the slot's word has a bit of its own
+    (`slot::HELD_BUFFER`), a frame slot without it is never read
+    as a thread's, and the unit test
+    `only_the_buffer_bit_makes_a_frame_slot_a_threads` writes
+    eight mapping words without the bit (none is a fault) and one
+    with it that names no thread (a fault); it fails on the first
+    build. The review's test for point 1 (a waiting receiver whose
+    buffer is revoked is not handed a long message, the sender has
+    `NotAccepted`, no word is written) is the last part of the
+    traps' host test.
   - **Budgets in the kernel code (mine, 2026-12-23; not
     reviewed).** `docs/spec/columen-core.md` §4f. Words in the
     SchedContext's body and in each core's block; a context out
