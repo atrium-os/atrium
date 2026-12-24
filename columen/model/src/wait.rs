@@ -49,6 +49,7 @@
 //! - **A waiting thread has no revoke in progress**: blocking gives it
 //!   up, as suspending does.
 
+use crate::clock::FOREVER;
 use crate::ipc::{Accept, Give, Items, Slots, MAX_MESSAGE_CAPS};
 use crate::state::{Error, Kind, ObjId, Progress, Rights, SlotRef, State};
 use crate::{Reach, SlotAddr};
@@ -482,7 +483,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         }
         let into = pack_slots(into).map(|s| s.map(|s| self.name(s.cnode, own(s.index))));
         let via = self.name(via.cnode, own(via.index));
-        self.call_named(caller, via, named, (into, accept), budget)
+        self.call_named(caller, via, named, (into, accept), (budget, FOREVER))
     }
 
     /// [`State::call`] as a cell makes it: every slot is an address
@@ -505,6 +506,36 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         accept: Accept,
         budget: u32,
     ) -> Result<Progress, Error> {
+        self.call_until(caller, via, items, (into, accept), budget, FOREVER)
+    }
+
+    /// [`State::call_at`] with a deadline, a count of the time
+    /// counter (kernel spec §8.1), for the whole call: the wait for a
+    /// receiver and the wait for the answer. When the time has
+    /// reached it and the timer of the caller's core is looked at
+    /// ([`State::expire`]) the call ends with `TimedOut`, wherever it
+    /// stands: a queued caller leaves the queue with its capabilities
+    /// still its own, and one a server has met is let go by the Reply
+    /// object, whose later `reply` finds nobody. All ones is no
+    /// deadline.
+    ///
+    /// # Errors
+    /// As `call_at`; `BadArgument` for nought (a call always waits:
+    /// `Send` is the trap that does not); `TimedOut`, with nothing
+    /// changed, for a deadline that has passed.
+    pub fn call_until(
+        &mut self,
+        caller: ObjId,
+        via: SlotAddr,
+        items: &[(SlotAddr, Give)],
+        taking: (&[SlotAddr], Accept),
+        budget: u32,
+        deadline: u64,
+    ) -> Result<Progress, Error> {
+        let (into, accept) = taking;
+        if deadline == 0 {
+            return Err(Error::BadArgument);
+        }
         let root = self.thread_root(caller).ok_or(Error::NotConfigured)?;
         if items.len() > MAX_MESSAGE_CAPS {
             return Err(Error::BadArgument);
@@ -518,7 +549,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             *place = Some(self.name(root, *addr));
         }
         let via = self.name(root, via);
-        self.call_named(caller, via, named, (slots, accept), budget)
+        self.call_named(caller, via, named, (slots, accept), (budget, deadline))
     }
 
     fn call_named(
@@ -527,9 +558,13 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         via: Named,
         items: NamedItems,
         taking: (NamedSlots, Accept),
-        mut budget: u32,
+        limits: (u32, u64),
     ) -> Result<Progress, Error> {
+        let (mut budget, until) = limits;
         let born = self.may_block(caller)?;
+        if until <= self.time {
+            return Err(Error::TimedOut);
+        }
         let (into, accept) = taking;
         let own = self.resolve(self.rooted(&via)?, via.addr, Reach::Use)?;
         let endpoint = self.cap(own)?.ok_or(Error::EmptySlot)?.obj;
@@ -587,6 +622,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let c = self.obj_mut(caller)?;
         c.wait = Some(wait);
         c.answer = None;
+        self.wait_has_deadline(caller, until)?;
         Ok(Progress::Done)
     }
 
@@ -620,7 +656,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             self.name(at.cnode, own(at.index)),
             self.name(reply.cnode, own(reply.index)),
         );
-        self.recv_named(receiver, caps, (into, accept), budget)
+        self.recv_named(receiver, caps, (into, accept), (budget, Some(FOREVER)))
     }
 
     /// [`State::recv`] as a cell makes it: every slot is an address
@@ -639,13 +675,39 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         accept: Accept,
         budget: u32,
     ) -> Result<Progress, Error> {
+        self.recv_until(receiver, (at, reply), (into, accept), budget, FOREVER)
+    }
+
+    /// [`State::recv_at`] with a deadline, a count of the time
+    /// counter (kernel spec §8.1). A caller that waits is met
+    /// whatever the deadline. With none there, nought does not wait
+    /// (`NotReady`), all ones waits for good, and any other count
+    /// ends the wait with `TimedOut` once the time has reached it and
+    /// the timer of the receiver's core is looked at
+    /// ([`State::expire`]): the Reply object is free again.
+    ///
+    /// # Errors
+    /// As `recv_at`; `NotReady` for nought with no caller to meet;
+    /// `TimedOut` for a deadline that has passed. Both after the
+    /// callers that could not be served were sent away, as a receive
+    /// that waits does.
+    pub fn recv_until(
+        &mut self,
+        receiver: ObjId,
+        caps: (SlotAddr, SlotAddr),
+        taking: (&[SlotAddr], Accept),
+        budget: u32,
+        deadline: u64,
+    ) -> Result<Progress, Error> {
+        let ((at, reply), (into, accept)) = (caps, taking);
+        let until = (deadline != 0).then_some(deadline);
         let root = self.thread_root(receiver).ok_or(Error::NotConfigured)?;
         let mut slots: NamedSlots = [None; MAX_MESSAGE_CAPS];
         for (place, addr) in slots.iter_mut().zip(into) {
             *place = Some(self.name(root, *addr));
         }
         let caps = (self.name(root, at), self.name(root, reply));
-        self.recv_named(receiver, caps, (slots, accept), budget)
+        self.recv_named(receiver, caps, (slots, accept), (budget, until))
     }
 
     fn recv_named(
@@ -653,8 +715,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         receiver: ObjId,
         caps: (Named, Named),
         taking: (NamedSlots, Accept),
-        mut budget: u32,
+        limits: (u32, Option<u64>),
     ) -> Result<Progress, Error> {
+        let (mut budget, until) = limits;
         let born = self.may_block(receiver)?;
         let ((at, by), (into, accept)) = (caps, taking);
         let own = self.resolve(self.rooted(&at)?, at.addr, Reach::Use)?;
@@ -722,6 +785,14 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 }
             }
         }
+        // Nobody to meet: a receive that only asks does not wait,
+        // nor one whose time has come.
+        let Some(until) = until else {
+            return Err(Error::NotReady);
+        };
+        if until <= self.time {
+            return Err(Error::TimedOut);
+        }
         self.give_up(receiver)?;
         let since = self.stamp()?;
         let t = self.obj_mut(receiver)?;
@@ -736,6 +807,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         });
         t.answer = None;
         self.obj_mut(reply.0)?.holds = Some((receiver, born));
+        self.wait_has_deadline(receiver, until)?;
         Ok(Progress::Done)
     }
 

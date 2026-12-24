@@ -864,11 +864,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             }
         }
         // A deadline is a waiting thread's, for as long as it waits
-        // (kernel spec §8.1); only `Wait` takes one so far.
+        // (kernel spec §8.1), whatever it waits in.
         // And the count at which a SchedContext that is out of time
         // has its budget again is one's whose budget is used up
         // before its period ended (kernel spec §8.2).
-        let waits = is_thread && matches!(o.wait, Some(crate::wait::Wait::Notified { .. }));
+        let waits = is_thread && o.wait.is_some();
         let out = is_sched && o.budget && o.slice.is_some() && o.left == 0;
         if o.until.is_some() && !waits && !out {
             return bad;

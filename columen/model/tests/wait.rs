@@ -9,6 +9,7 @@
 
 use columen_model::{
     Accept, Answered, Error, Give, Kind, ObjId, Progress, Rights, SlotAddr, SlotRef, State, Wait,
+    FOREVER,
 };
 
 const CN: usize = 16;
@@ -1326,4 +1327,195 @@ fn a_revoke_of_an_endpoint_capability_stops_no_wait() {
     assert_eq!(w.s.waiters(w.ep), 1);
     assert_eq!(w.recv(w.b), Ok(()));
     w.s.check().unwrap();
+}
+
+/// Kernel spec §8.1: a receive and a call take a deadline as `Wait`
+/// does. A receive that only asks does not wait; one whose time comes
+/// ends with `TimedOut` and its Reply object is free again; a caller
+/// that waits is met whatever the deadline.
+#[test]
+fn a_receive_with_a_deadline_ends_when_its_timer_is_looked_at() {
+    let own = |index: u16| SlotAddr { via: None, index };
+    let mut w = world();
+    for thread in [A, B, C] {
+        w.s.set_root(root(thread), S::ROOT_CNODE_SLOT, BIG).unwrap();
+    }
+    let b = w.b;
+    let caps = (own(EP), own(REPLY));
+    let take = (&[][..], Accept::ANY);
+    w.s.advance(100).unwrap();
+    // Nobody to meet: asking does not wait, nor does a time that has
+    // come; nothing holds the Reply object.
+    assert_eq!(w.s.recv_until(b, caps, take, BIG, 0), Err(Error::NotReady));
+    assert_eq!(
+        w.s.recv_until(b, caps, take, BIG, 100),
+        Err(Error::TimedOut)
+    );
+    assert_eq!(w.s.held_by(w.reply), None);
+    assert!(w.s.can_run(b));
+    // It waits until 500.
+    assert_eq!(w.s.recv_until(b, caps, take, BIG, 500), Ok(Progress::Done));
+    w.s.check().unwrap();
+    assert_eq!(w.s.deadline_of(b), Some(500));
+    let core = w.s.timer_core(b).unwrap();
+    assert_eq!(w.s.timer_of(core), Some(500));
+    w.s.advance(499).unwrap();
+    assert_eq!(w.s.expire(core), Ok(0));
+    assert!(matches!(w.s.wait_of(b), Some(Wait::Receiving { .. })));
+    w.s.advance(500).unwrap();
+    assert_eq!(w.s.expire(core), Ok(1));
+    w.s.check().unwrap();
+    assert_eq!(w.s.answer(b), Some(Err(Error::TimedOut)));
+    assert!(w.s.can_run(b) && w.s.wait_of(b).is_none());
+    assert_eq!((w.s.held_by(w.reply), w.s.deadline_of(b)), (None, None));
+    assert_eq!(w.s.timer_of(core), None);
+    // A caller that waits is met by a receive that only asks, and by
+    // one whose time has come.
+    for deadline in [0, 500] {
+        let mut w = w.s.clone();
+        let a = w.cap(root(A)).unwrap().unwrap().obj;
+        assert_eq!(
+            w.call_at(a, own(EP), &[], &[], Accept::ANY, BIG),
+            Ok(Progress::Done)
+        );
+        assert_eq!(
+            w.recv_until(b, caps, take, BIG, deadline),
+            Ok(Progress::Done)
+        );
+        w.check().unwrap();
+        assert_eq!(w.answer(b), Some(Ok(0)));
+        assert_eq!(w.deadline_of(b), None);
+    }
+    // A wait that a caller ends has no deadline left.
+    assert_eq!(w.s.recv_until(b, caps, take, BIG, 900), Ok(Progress::Done));
+    let a = w.a;
+    assert_eq!(
+        w.s.call_at(a, own(EP), &[], &[], Accept::ANY, BIG),
+        Ok(Progress::Done)
+    );
+    w.s.check().unwrap();
+    assert_eq!((w.s.answer(b), w.s.deadline_of(b)), (Some(Ok(0)), None));
+    assert_eq!(w.s.timer_of(core), None);
+}
+
+/// A call's deadline is for the whole call. In the queue, the caller
+/// leaves it with its capabilities its own. Met by a server, the Reply
+/// object lets it go, and the server's answer finds nobody: never the
+/// caller again, nor another thread.
+#[test]
+fn a_call_with_a_deadline_ends_wherever_it_stands() {
+    let own = |index: u16| SlotAddr { via: None, index };
+    let start = || {
+        let mut w = world();
+        for thread in [A, B, C] {
+            w.s.set_root(root(thread), S::ROOT_CNODE_SLOT, BIG).unwrap();
+        }
+        // The caller's capability and what it gives, in its root.
+        w.s.mint(
+            root(EP),
+            root(FREE[0]),
+            Rights::WRITE.union(Rights::GRANT),
+            7,
+        )
+        .unwrap();
+        w.s.copy(root(SPACE), root(FREE[1]), Rights::READ).unwrap();
+        w.s.advance(100).unwrap();
+        w
+    };
+    let via = own(FREE[0]);
+    let gift = [(own(FREE[1]), Give::Move)];
+    let none = (&[][..], Accept::ANY);
+
+    // A call always waits; one whose time has come changes nothing.
+    let mut w = start();
+    let (a, b) = (w.a, w.b);
+    let before = w.s.clone();
+    assert_eq!(
+        w.s.call_until(a, via, &gift, none, BIG, 0),
+        Err(Error::BadArgument)
+    );
+    assert_eq!(
+        w.s.call_until(a, via, &gift, none, BIG, 100),
+        Err(Error::TimedOut)
+    );
+    assert!(w.s == before);
+
+    // In the queue.
+    assert_eq!(
+        w.s.call_until(a, via, &gift, none, BIG, 400),
+        Ok(Progress::Done)
+    );
+    w.s.check().unwrap();
+    assert!(matches!(w.s.wait_of(a), Some(Wait::Calling { .. })));
+    let core = w.s.timer_core(a).unwrap();
+    assert_eq!(
+        (w.s.deadline_of(a), w.s.timer_of(core)),
+        (Some(400), Some(400))
+    );
+    w.s.advance(400).unwrap();
+    assert_eq!(w.s.expire(core), Ok(1));
+    w.s.check().unwrap();
+    assert_eq!(w.s.answer(a), Some(Err(Error::TimedOut)));
+    assert_eq!(w.s.waiters(w.ep), 0);
+    assert!(w.s.cap(root(FREE[1])).unwrap().is_some());
+    // A receive afterwards meets nobody.
+    assert_eq!(
+        w.s.recv_until(b, (own(EP), own(REPLY)), (&[][..], Accept::ANY), BIG, 0),
+        Err(Error::NotReady)
+    );
+
+    // Met by a server: the deadline stays on through the meeting.
+    let mut w = start();
+    let (a, b) = (w.a, w.b);
+    assert_eq!(
+        w.s.call_until(a, via, &[], none, BIG, 400),
+        Ok(Progress::Done)
+    );
+    assert_eq!(
+        w.s.recv_at(b, own(EP), own(REPLY), &[], Accept::ANY, BIG),
+        Ok(Progress::Done)
+    );
+    w.s.check().unwrap();
+    assert!(matches!(w.s.wait_of(a), Some(Wait::Answering { .. })));
+    assert_eq!(
+        (w.s.deadline_of(a), w.s.held_by(w.reply)),
+        (Some(400), Some(a))
+    );
+    w.s.advance(400).unwrap();
+    assert_eq!(w.s.expire(core), Ok(1));
+    w.s.check().unwrap();
+    assert_eq!(w.s.answer(a), Some(Err(Error::TimedOut)));
+    assert_eq!(w.s.held_by(w.reply), None);
+    // The server answers late: there is nobody, and the caller, which
+    // may wait elsewhere by now, is not touched.
+    assert_eq!(
+        w.s.call_until(a, via, &[], none, BIG, FOREVER),
+        Ok(Progress::Done)
+    );
+    let waits = w.s.wait_of(a);
+    assert_eq!(w.s.reply(root(REPLY), &[]), Err(Error::ReplyUsed));
+    assert_eq!(w.s.wait_of(a), waits);
+    w.s.check().unwrap();
+
+    // The receiver waits first: the call is delivered at once and its
+    // deadline is for the answer.
+    let mut w = start();
+    let (a, b) = (w.a, w.b);
+    assert_eq!(
+        w.s.recv_at(b, own(EP), own(REPLY), &[], Accept::ANY, BIG),
+        Ok(Progress::Done)
+    );
+    assert_eq!(
+        w.s.call_until(a, via, &[], none, BIG, 400),
+        Ok(Progress::Done)
+    );
+    assert_eq!(
+        (w.s.deadline_of(a), w.s.held_by(w.reply)),
+        (Some(400), Some(a))
+    );
+    // An answer in time ends the deadline with the wait.
+    assert_eq!(w.s.reply(root(REPLY), &[]), Ok(Answered::Whole));
+    w.s.check().unwrap();
+    assert_eq!((w.s.answer(a), w.s.deadline_of(a)), (Some(Ok(0)), None));
+    assert_eq!(w.s.timer_of(core), None);
 }
