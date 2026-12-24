@@ -4234,6 +4234,18 @@ Review of 2de36fe (no High). Asked for and built:
     1b2b83aa): closed, and the alignment Low with it.** Asked and
     built: the image build refuses a kernel that holds the
     instruction that opens program memory.
+  - **A receiver bound to a notification (mine, 2026-12-25; not
+    reviewed).** Kernel spec §6.3a, core spec §4k, hal spec
+    §10zf. The thread is bound by an address; a receive takes
+    bits that are there before any caller; while it waits it has
+    the notification's one place; a signal ends the receive under
+    the kernel's mark; every other end frees the place; unbinding
+    is one step. Model, kernel proper, lockstep walk, entries,
+    boot test. 21 of 21 planted faults. **Asked of the review:**
+    bits before callers (a flood of signals can keep a server
+    from its callers: is that the server's own matter?); a
+    receive refused outright when the bound address leads
+    nowhere; the mark alone telling an answer from a message.
   - **`Thread.ReadFaults` (mine, 2026-12-24; not reviewed).** A
     fault reported nowhere left only a count nobody could read.
     The call reads it and the address faults go to, into the
