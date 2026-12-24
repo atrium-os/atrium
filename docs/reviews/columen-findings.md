@@ -4127,10 +4127,25 @@ Review of 2de36fe (no High). Asked for and built:
     test image prints the sum, and the boot test wants nought with
     the IOMMU on, storm and all. The bound itself is to be set from
     what a real unit takes (hal §5d).
-  - **The rate page (C-T-2; built 2026-12-24, not reviewed).** Hal
-    spec §10x. A sealed frame of the first cell with multiplier,
-    shift, offset and a version word; no path writes it again yet,
-    which is C-T-8's to build before any suspend.
+  - **The rate page (C-T-2; built 2026-12-24; reviewed at bee8758,
+    no High).** Hal spec §10x. A sealed frame of the first cell with
+    multiplier, shift, offset and a version word; no path writes it
+    again yet, which is C-T-8's to build before any suspend. The
+    waited-look count: closed by the reviewer.
+  - **C-T-10 (Medium, the reviewer's, open).** A sealed frame cannot
+    carry C-T-8's offset, so the page would be made anew the day
+    resume exists, and every program's mapping with it. It is to be
+    a kernel-owned boot frame of its own kind before anything depends
+    on it: not from an untyped, never retyped, its capability mapped
+    to be read only (`Map` with write or run refused as `WrongKind`),
+    the last delete removing the mappings and leaving the memory,
+    the kernel alone writing it under the version word. Plant: map
+    it to be written. Not built. Taken at once from the same review:
+    the sum of count and offset is made in 128 bits and the product
+    in two halves, so a count near the counter's end with an offset
+    does not wrap and time does not go back (host test; the plant
+    "sum in 64 bits" is found); the ABI says a program must do
+    without the page where the rate is not known.
   - **Review of f18f82f (reviewer, 2026-12-25; no High).** The
     short wait as a host test is enough. `Ack` with write alone
     is right. **C-B-6 (Low, built):** `InterruptTime` needed

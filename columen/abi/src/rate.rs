@@ -5,8 +5,8 @@
 //! One read-only page of words in the root task's address space,
 //! which the root task hands on. A program reads the counter with
 //! the processor's own instruction and computes
-//! `((count + offset) * multiplier) >> shift`, the product taken in
-//! 128 bits: [`Rate::nanoseconds`]. The first word is a version that
+//! `((count + offset) * multiplier) >> shift`, the sum and the
+//! product taken in 128 bits: [`Rate::nanoseconds`]. The first word is a version that
 //! is odd while the kernel writes the page, so a reader reads the
 //! version, then the words, then the version again, and starts over
 //! unless both readings are the same even number: [`Rate::read`].
@@ -15,6 +15,13 @@
 //! when the counter itself has jumped (across a suspend), with an
 //! offset that takes the jump up, so that the time a program
 //! computes never goes back.
+//!
+//! A program must do without the page: there is none where the
+//! kernel does not know how often the counter counts (the boot
+//! information's `time_hz` is 0 then, and no object of the list is
+//! [`crate::boot::What::Rate`]). Such a program has the counter and
+//! no unit for it; deadlines of `Wait` are counts and work all the
+//! same.
 
 /// How many nanoseconds a second has.
 pub const SECOND: u64 = 1_000_000_000;
@@ -43,8 +50,9 @@ pub struct Rate {
     pub multiplier: u64,
     /// How many bits the product is shifted right by.
     pub shift: u32,
-    /// What is added to the counter's count first, wrapping: nought
-    /// until the counter has jumped.
+    /// What is added to the counter's count first, the sum taken in
+    /// 128 bits: nought until the counter has jumped, and then what
+    /// it had counted before it began again.
     pub offset: u64,
     /// How often the counter counts in a second: never nought.
     pub hz: u64,
@@ -130,10 +138,28 @@ impl Rate {
     /// they last 584 years.
     #[must_use]
     pub fn nanoseconds(&self, count: u64) -> u64 {
-        let counted = u128::from(count.wrapping_add(self.offset));
-        let product = counted.wrapping_mul(u128::from(self.multiplier));
-        let shifted = product.checked_shr(self.shift).unwrap_or(0);
+        // The sum in 128 bits: a count near the counter's end and an
+        // offset must not wrap to a small number, or time would go
+        // back (review finding C-T-10, point 4). It has 65 bits at
+        // most, so the product is made in two halves.
+        let low = u128::from(count.wrapping_add(self.offset));
+        let high = u128::from(count.checked_add(self.offset).is_none());
+        let multiplier = u128::from(self.multiplier);
+        let below = low.wrapping_mul(multiplier);
+        // What stands above the low word of the product: under 2^65.
+        let above = high
+            .wrapping_mul(multiplier)
+            .wrapping_add(below.checked_shr(64).unwrap_or(0));
+        let mask = u128::from(u64::MAX);
+        let shifted = match self.shift.checked_sub(64) {
+            Some(more) => above.checked_shr(more).unwrap_or(0),
+            None => {
+                let kept = (below & mask).checked_shr(self.shift).unwrap_or(0);
+                let up = 64u32.saturating_sub(self.shift);
+                above.checked_shl(up).unwrap_or(0) | kept
+            }
+        };
         // The low 64 bits, which is all the mask leaves.
-        u64::try_from(shifted & u128::from(u64::MAX)).unwrap_or(u64::MAX)
+        u64::try_from(shifted & mask).unwrap_or(u64::MAX)
     }
 }

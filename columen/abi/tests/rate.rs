@@ -78,9 +78,17 @@ fn an_offset_takes_up_a_jump_of_the_counter() {
     // had counted.
     rate.offset = 1 << 40;
     assert_eq!(rate.nanoseconds(0), before);
-    // An offset below nought wraps.
-    rate.offset = 0u64.wrapping_sub(1000);
-    assert_eq!(rate.nanoseconds(1000), 0);
+    // A count near the counter's end and an offset: the sum is taken
+    // in 128 bits and does not wrap to a small one, so time goes on.
+    let hz = 4_399_999_000u64;
+    rate.offset = 1 << 40;
+    let near = u64::MAX - 5;
+    let low = rate.nanoseconds(near - (1 << 40) - hz);
+    let far = rate.nanoseconds(near);
+    let between = ((1u128 << 40) + u128::from(hz)) * u128::from(SECOND) / u128::from(hz);
+    let between = u64::try_from(between).unwrap();
+    assert!(far > low);
+    assert!((between - 2..=between + 2).contains(&(far - low)));
 }
 
 #[test]

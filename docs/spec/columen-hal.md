@@ -4058,7 +4058,7 @@ layer gives it the time and one timer for each core.
 - **The rate page (C-T-2), built 2026-12-24.** `columen_abi::rate`: five words of
   one page, the version (even; odd while the kernel writes), a multiplier, a shift,
   an offset and the rate itself. Nanoseconds are `((count + offset) * multiplier) >>
-  shift`, the product in 128 bits; the multiplier is the largest that fits a word
+  shift`, the sum and the product in more than 64 bits, so that neither wraps; the multiplier is the largest that fits a word
   (at least 2^62), so the time is short of the true one by less than a nanosecond
   and a part in 2^62 and never over it, and it never goes back as the count goes on
   (host tests, nine rates from 1 to 2^64 - 1 counts a second). `Rate::read` is the
@@ -4080,6 +4080,9 @@ layer gives it the time and one timer for each core.
   again. A sealed frame is never written, which is right until the counter can
   jump; the suspend step (C-T-8) has to replace the frame by one the kernel keeps
   a way to write, and the version word is there for that day, so no reader changes.
+  The reviewer wants that frame now, before anything depends on the sealed one
+  (C-T-10, Medium, open): a kernel-owned frame of its own kind, mapped to be read
+  only, not from an untyped.
 - **Not built:** `Recv`/`Call`
   deadlines (no such traps yet). A timer for a processor without TSC-deadline
   (review finding C-T-7; built since, §10z). The kernel's time as counter
