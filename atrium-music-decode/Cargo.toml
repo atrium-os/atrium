@@ -9,6 +9,9 @@ description = "Music (docs/spec/music.md §4): FLAC, MP3 and WAV to f32 PCM, bou
 [dependencies]
 claxon = "0.4"
 nanomp3 = "0.2"
+# Ogg Opus and Vorbis: Player's decoders (libopus, libvorbis: BSD-3).
+atrium-media-decode = { path = "../atrium-player/decode", default-features = false }
+atrium-media-demux = { path = "../atrium-player/demux" }
 
 [profile.release]
 panic = "abort"

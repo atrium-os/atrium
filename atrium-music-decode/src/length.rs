@@ -26,7 +26,7 @@ pub fn length(mut r: Box<dyn ReadSeek>) -> Result<Length, Error> {
     let mut head = [0u8; 12];
     let n = read_up_to(&mut r, &mut head)?;
     r.seek(SeekFrom::Start(0))?;
-    let l = if head[..n].starts_with(b"fLaC") || (n >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"WAVE") {
+    let l = if head[..n].starts_with(b"fLaC") || head[..n].starts_with(b"OggS") || (n >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"WAVE") {
         let mut s = Song::open(r)?;
         match s.declared_frames().filter(|&f| f > 0) {
             Some(frames) => Length { rate: s.format().rate, frames },
@@ -121,8 +121,7 @@ fn mp3(r: Box<dyn ReadSeek>) -> Result<Length, Error> {
     let mut found: Option<(u32, u32)> = None; // rate, key
     let mut frames = 0u64;
     let mut first = true;
-    loop {
-        let Some(h) = w.get(pos, 4)? else { break };
+    while let Some(h) = w.get(pos, 4)? {
         let Some((rate, samples, bytes, key)) = header(h) else {
             pos += 1;
             continue;

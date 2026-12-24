@@ -236,3 +236,30 @@ Vorbis) needs an Ogg page reader: Player's demuxer has WebM and MP4 only.
   socket a socket before it uses them.
 - (d) open: frames before `from` are still decoded (bounded by the 4 h CPU
   cap); FLAC seektable and MP3 header seeking later.
+
+## 14. As built: M3c Ogg (2026-12-24)
+
+`atrium-music-decode/src/ogg.rs`: our own Ogg page reader. It reads only
+the first logical stream (other serials' pages are stepped over) up to its
+end-of-stream page, and checks every page's CRC. A stream must begin with
+a BOS page, and a packet cut off by an uncontinued page is an error. A
+packet past 1 MiB is dropped without being kept. That is allowed only for
+the comment header, which can hold cover art; our tag reader reads that
+header from the file instead, and the decoder is given an empty comment
+header in its place. An audio packet that large is an error. The output
+ends at the last page's granule (RFC 7845 §4.5, Opus pre-skip
+subtracted). Decoding goes through Player's `atrium-media-decode` (libopus
+and libvorbis, BSD-3), which now has a `video` feature, on by default.
+Music builds it without that feature, so dav1d and libvpx are not in
+Music's worker; `ldd` shows only libopus and libvorbis. Length: the last
+page's granule, read by stepping over page bodies. The host tests decode a
+Vorbis fixture and an Opus fixture, each to its exact length. Further
+tests cover:
+
+- a 1 MiB+ comment header and another stream's page, which play
+  unchanged;
+- an oversized audio packet, a bad CRC and a missing BOS, which are
+  errors;
+- a shorter end granule, which trims the output;
+- cuts and scribbles, which never cause a panic;
+- the worker's tags and playback of Opus.

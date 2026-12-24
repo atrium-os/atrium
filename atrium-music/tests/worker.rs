@@ -54,8 +54,10 @@ fn tags_come_back_with_the_measured_length_and_the_cover() {
     assert!((240..=300).contains(&ms), "{ms} ms");
     let cover = cover.unwrap();
     assert!(t.cover && cover.starts_with(b"\x89PNG"), "{:?}", &cover[..8.min(cover.len())]);
-    let (t, cover) = worker::tags(exe(), &File::open(fixture("sine.wav")).unwrap()).unwrap();
-    assert_eq!((t.title, t.millis, cover), (None, Some(250), None));
+    for name in ["sine.wav", "sine.opus"] {
+        let (t, cover) = worker::tags(exe(), &File::open(fixture(name)).unwrap()).unwrap();
+        assert_eq!((t.title, t.millis, cover), (None, Some(250), None), "{name}");
+    }
 }
 
 #[test]
@@ -68,8 +70,10 @@ fn a_song_plays_through_the_ring_whole_and_from_part_way() {
     assert_eq!(p.ended, Some(want.len() as u64 / 2));
     let mut p = Playing::start(exe(), &File::open(fixture("sine.wav")).unwrap(), 5000).unwrap();
     assert_eq!(played(&mut p), want[5000 * 2..]);
-    let mut p = Playing::start(exe(), &File::open(fixture("tagged.mp3")).unwrap(), 0).unwrap();
-    assert_eq!(played(&mut p), decoded("tagged.mp3"));
+    for name in ["tagged.mp3", "sine.opus"] {
+        let mut p = Playing::start(exe(), &File::open(fixture(name)).unwrap(), 0).unwrap();
+        assert_eq!(played(&mut p), decoded(name), "{name}");
+    }
 }
 
 #[test]

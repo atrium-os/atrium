@@ -4,7 +4,9 @@
 fn main() {
     let mut cc = cc::Build::new();
     cc.warnings(true).extra_warnings(true).flag_if_supported("-Wno-unused-parameter").flag_if_supported("-fstack-protector-strong");
-    for lib in ["dav1d", "vpx", "opus", "vorbis", "ogg"] {
+    let video = std::env::var_os("CARGO_FEATURE_VIDEO").is_some();
+    let libs: &[&str] = if video { &["dav1d", "vpx", "opus", "vorbis", "ogg"] } else { &["opus", "vorbis", "ogg"] };
+    for &lib in libs {
         let l = pkg_config::Config::new().probe(lib).unwrap_or_else(|e| panic!("{lib}: {e}"));
         for p in l.include_paths {
             // Homebrew's opus.pc reports `.../include/opus`, while shim/opus.c
@@ -17,7 +19,8 @@ fn main() {
             cc.include(p);
         }
     }
-    for f in ["dav1d", "vpx", "opus", "vorbis"] {
+    let shims: &[&str] = if video { &["dav1d", "vpx", "opus", "vorbis"] } else { &["opus", "vorbis"] };
+    for &f in shims {
         cc.file(format!("shim/{f}.c"));
         println!("cargo:rerun-if-changed=shim/{f}.c");
     }

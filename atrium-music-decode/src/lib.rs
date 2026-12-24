@@ -9,6 +9,7 @@
 use std::io::{Read, Seek, SeekFrom};
 
 mod length;
+mod ogg;
 pub use length::{length, Length};
 
 /// The longest song played, in seconds, by samples decoded.
@@ -66,10 +67,13 @@ pub struct Song {
     most: u64,
 }
 
+// One song a process: the size of the biggest decoder doesn't matter.
+#[allow(clippy::large_enum_variant)]
 enum Inner {
     Flac { reader: claxon::FlacReader<Box<dyn ReadSeek>>, bits: u32, left: Vec<f32>, buf: Vec<i32> },
     Mp3(nanomp3::Reader<Box<dyn ReadSeek>, f32>),
     Wav(Wav),
+    Ogg { ogg: Box<ogg::Ogg>, left: Vec<f32> },
 }
 
 pub trait ReadSeek: Read + Seek {}
@@ -107,6 +111,12 @@ impl Song {
                 return Err(Error::Unsupported(format!("{} bits", si.bits_per_sample)));
             }
             return Ok(Song { format, declared: si.samples, frames: 0, most: 0, inner: Inner::Flac { reader, bits: si.bits_per_sample, left: Vec::new(), buf: Vec::new() } });
+        }
+        if head.starts_with(b"OggS") {
+            let ogg = ogg::Ogg::open(r)?;
+            let format = check(ogg.rate, ogg.channels as u32)?;
+            let declared = ogg.declared;
+            return Ok(Song { format, declared, frames: 0, most: 0, inner: Inner::Ogg { ogg: Box::new(ogg), left: Vec::new() } });
         }
         if head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"WAVE" {
             let wav = Wav::open(r)?;
@@ -166,6 +176,17 @@ impl Song {
                 n
             }
             Inner::Wav(w) => w.read(&mut out[..want])?,
+            Inner::Ogg { ogg, left } => {
+                while left.is_empty() {
+                    if !ogg.decode(left)? {
+                        return Ok(0);
+                    }
+                }
+                let n = want.min(left.len());
+                out[..n].copy_from_slice(&left[..n]);
+                left.drain(..n);
+                n
+            }
         };
         self.frames += (n / ch) as u64;
         if self.frames > self.most {
@@ -175,7 +196,7 @@ impl Song {
     }
 }
 
-fn read_up_to(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
+fn read_up_to<R: Read + ?Sized>(r: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
     let mut n = 0;
     while n < buf.len() {
         match r.read(&mut buf[n..])? {

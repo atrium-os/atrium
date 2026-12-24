@@ -147,6 +147,9 @@ pub fn video(track: &TrackInfo, cfg: &Config) -> Result<Box<dyn VideoDecoder>> {
             return Err(Error::TooBig);
         }
     }
+    #[cfg(not(feature = "video"))]
+    return Err(Error::Unsupported);
+    #[cfg(feature = "video")]
     Ok(match track.codec {
         Codec::Av1 => Box::new(ffi::Dav1d::new(cfg.threads, cfg.max_width, cfg.max_height)?),
         Codec::Vp9 => Box::new(ffi::Vpx::new(true, cfg.threads, cfg.max_width, cfg.max_height)?),

@@ -34,13 +34,21 @@ fn flac_mp3_and_wav_are_the_same_sine() {
         let peak = pcm.iter().fold(0f32, |m, s| m.max(s.abs()));
         assert!(peak > 0.05 && peak <= 1.0, "{name}: peak {peak}");
     }
+    // Ogg Vorbis at 44.1 kHz, Ogg Opus at 48 kHz (Opus's only rate out):
+    // the same 110 cycles, and each its length exactly (the end granule).
+    for (name, rate) in [("sine.ogg", 44_100u32), ("sine.opus", 48_000)] {
+        let (f, pcm) = decode(name);
+        assert_eq!(f, Format { rate, channels: 2 }, "{name}");
+        assert_eq!(pcm.len() as u32, rate / 4 * 2, "{name}");
+        assert!((rises(&pcm) as i64 - rises(&wav) as i64).abs() <= 1, "{name}: {} vs {}", rises(&pcm), rises(&wav));
+    }
     // FLAC is lossless: sample for sample the WAV.
     assert_eq!(decode("sine.flac").1, wav);
 }
 
 #[test]
 fn cut_and_scribbled_songs_are_errors_never_panics() {
-    for name in ["sine.flac", "sine.mp3", "sine.wav"] {
+    for name in ["sine.flac", "sine.mp3", "sine.wav", "sine.ogg", "sine.opus"] {
         let good = std::fs::read(format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap();
         let step = (good.len() / 97).max(1);
         for i in (0..good.len()).step_by(step) {
@@ -57,11 +65,11 @@ fn cut_and_scribbled_songs_are_errors_never_panics() {
 
 #[test]
 fn lengths_without_decoding_agree_with_decoding() {
-    for name in ["sine.wav", "sine.flac", "sine.mp3"] {
+    for name in ["sine.wav", "sine.flac", "sine.mp3", "sine.ogg", "sine.opus"] {
         let bytes = std::fs::read(format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap();
         let l = atrium_music_decode::length(Box::new(std::io::Cursor::new(bytes))).unwrap();
         let decoded = decode(name).1.len() as u64 / 2;
-        assert_eq!(l.rate, 44_100, "{name}");
+        assert_eq!(l.rate, if name == "sine.opus" { 48_000 } else { 44_100 }, "{name}");
         // MP3: the decoder drops the encoder's delay the headers still count.
         assert!(l.frames.abs_diff(decoded) <= 1152 * 2, "{name}: {} vs {decoded}", l.frames);
         if name != "sine.mp3" { assert_eq!(l.frames, decoded, "{name}"); }

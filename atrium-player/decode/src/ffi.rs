@@ -6,8 +6,11 @@
 use std::ffi::c_void;
 use std::os::raw::c_int;
 
-use crate::{Error, Layout, Picture, Result};
+#[cfg(feature = "video")]
+use crate::{Layout, Picture};
+use crate::{Error, Result};
 
+#[cfg(feature = "video")]
 #[repr(C)]
 struct RawPicture {
     width: u32,
@@ -25,28 +28,44 @@ struct RawPicture {
     hdr: [u16; 12],
 }
 
+#[cfg(feature = "video")]
 impl Default for RawPicture {
     fn default() -> Self {
         RawPicture { width: 0, height: 0, bit_depth: 0, layout: 0, plane: [std::ptr::null(); 3], stride: [0; 3], pts: 0, primaries: 2, transfer: 2, matrix: 2, range: 0, has_hdr: 0, hdr: [0; 12] }
     }
 }
 
+// The video shims' answers.
+#[cfg(feature = "video")]
 const OK: c_int = 0;
+#[cfg(feature = "video")]
 const AGAIN: c_int = 1;
+#[cfg(feature = "video")]
 const GOT: c_int = 1;
+#[cfg(feature = "video")]
 const TOO_BIG: c_int = -2;
+#[cfg(feature = "video")]
 const NOMEM: c_int = -3;
 
 extern "C" {
+    #[cfg(feature = "video")]
     fn atr_dav1d_new(threads: c_int, max_pixels: u32) -> *mut c_void;
+    #[cfg(feature = "video")]
     fn atr_dav1d_send(d: *mut c_void, buf: *const u8, len: usize, pts: i64) -> c_int;
+    #[cfg(feature = "video")]
     fn atr_dav1d_get(d: *mut c_void, out: *mut RawPicture) -> c_int;
+    #[cfg(feature = "video")]
     fn atr_dav1d_flush(d: *mut c_void);
+    #[cfg(feature = "video")]
     fn atr_dav1d_free(d: *mut c_void);
 
+    #[cfg(feature = "video")]
     fn atr_vpx_new(vp9: c_int, threads: c_int, max_w: u32, max_h: u32) -> *mut c_void;
+    #[cfg(feature = "video")]
     fn atr_vpx_send(d: *mut c_void, buf: *const u8, len: usize, pts: i64) -> c_int;
+    #[cfg(feature = "video")]
     fn atr_vpx_get(d: *mut c_void, out: *mut RawPicture) -> c_int;
+    #[cfg(feature = "video")]
     fn atr_vpx_free(d: *mut c_void);
 
     fn atr_opus_new(head: *const u8, len: usize, channels: *mut c_int) -> *mut c_void;
@@ -60,6 +79,7 @@ extern "C" {
     fn atr_vorbis_free(d: *mut c_void);
 }
 
+#[cfg(feature = "video")]
 fn err(r: c_int) -> Error {
     match r {
         TOO_BIG => Error::TooBig,
@@ -68,6 +88,7 @@ fn err(r: c_int) -> Error {
     }
 }
 
+#[cfg(feature = "video")]
 /// Turn the shim's picture into borrowed slices, refusing anything whose
 /// sizes don't add up.
 ///
@@ -124,6 +145,7 @@ unsafe fn picture<'a>(raw: &RawPicture, max_w: u32, max_h: u32) -> Result<Pictur
     Ok(Picture { width: w, height: h, bit_depth: raw.bit_depth as u8, layout, planes: out, strides, pts_ns: raw.pts, color })
 }
 
+#[cfg(feature = "video")]
 pub struct Dav1d {
     h: *mut c_void,
     max: (u32, u32),
@@ -131,8 +153,10 @@ pub struct Dav1d {
 
 // SAFETY: a dav1d context is used from one thread at a time (the wrapper
 // needs `&mut self`); dav1d's own worker threads are internal to it.
+#[cfg(feature = "video")]
 unsafe impl Send for Dav1d {}
 
+#[cfg(feature = "video")]
 impl Dav1d {
     pub fn new(threads: u32, max_w: u32, max_h: u32) -> Result<Self> {
         // SAFETY: plain values in, a handle or null out.
@@ -144,6 +168,7 @@ impl Dav1d {
     }
 }
 
+#[cfg(feature = "video")]
 impl Drop for Dav1d {
     fn drop(&mut self) {
         // SAFETY: the handle is live and freed once.
@@ -151,6 +176,7 @@ impl Drop for Dav1d {
     }
 }
 
+#[cfg(feature = "video")]
 impl crate::VideoDecoder for Dav1d {
     fn send(&mut self, data: &[u8], pts_ns: i64) -> Result<bool> {
         if data.is_empty() {
@@ -178,6 +204,7 @@ impl crate::VideoDecoder for Dav1d {
     }
 }
 
+#[cfg(feature = "video")]
 pub struct Vpx {
     h: *mut c_void,
     vp9: bool,
@@ -186,8 +213,10 @@ pub struct Vpx {
 }
 
 // SAFETY: as for Dav1d.
+#[cfg(feature = "video")]
 unsafe impl Send for Vpx {}
 
+#[cfg(feature = "video")]
 impl Vpx {
     pub fn new(vp9: bool, threads: u32, max_w: u32, max_h: u32) -> Result<Self> {
         // SAFETY: plain values in.
@@ -199,6 +228,7 @@ impl Vpx {
     }
 }
 
+#[cfg(feature = "video")]
 impl Drop for Vpx {
     fn drop(&mut self) {
         // SAFETY: freed once.
@@ -206,6 +236,7 @@ impl Drop for Vpx {
     }
 }
 
+#[cfg(feature = "video")]
 impl crate::VideoDecoder for Vpx {
     fn send(&mut self, data: &[u8], pts_ns: i64) -> Result<bool> {
         if data.is_empty() {
