@@ -648,8 +648,15 @@ impl Run {
         let gone = self.index.trim_thumbs(THUMB_BUDGET, |n| th.size_of(n));
         self.thumbs.remove(&gone);
         if let Some(p) = &self.index_path {
-            if let Err(e) = self.index.save(p) {
-                eprintln!("atrium-photos: the index: {e}");
+            match self.index.save(p) {
+                // Counts only, never names: this goes to the system's log.
+                Ok(()) => {
+                    let r = self.index.records.values();
+                    let (thumbs, refused) = r.fold((0, 0), |(t, n), r| (t + r.thumb as usize, n + r.facts.refused.is_some() as usize));
+                    eprintln!("atrium-photos: index saved: {} pictures, {thumbs} thumbnails, {refused} refused by the decoder, {} to go",
+                              self.index.records.len(), self.queue.len() + self.in_flight.is_some() as usize);
+                }
+                Err(e) => eprintln!("atrium-photos: the index: {e}"),
             }
         }
         self.unsaved = 0;

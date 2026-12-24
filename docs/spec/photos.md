@@ -317,3 +317,15 @@ the same (a restore) is kept.
 - It reads only Photos' own data (`~/.local/share/atrium-photos`); deleting
   goes through Files as in §13 (no `photos rm`).
 
+
+## 15. P5, the VM check (2026-12-24)
+
+`scripts/vm-photos-check.sh` (38 checks, `scripts/lib/gate.sh`): the
+grant, the jail's only `/home` mount being the persona's Pictures,
+read-only, the files group held by the process for the launch only (never
+in group(5)), a write refused, the walk leaving a link out, a hostile file
+refused by the decoder without stopping the pictures after it (Photos logs
+counts when it saves its index), `photos list`, Delete through Files' sheet
+removing only that file, a revoke turning Files' sheet into a refusal
+(AppHolds no) and the next launch refused, and Work's instance seeing only
+Work's Pictures. Written; not yet run.
