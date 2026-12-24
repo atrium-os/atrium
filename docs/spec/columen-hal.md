@@ -4109,9 +4109,17 @@ layer gives it the time and one timer for each core.
   the count and the end: a core that waited in a call and set its timer only when it
   left, a core with its interrupts off, the entry itself, a hypervisor that did not
   run the processor. The test image prints the most over the cores when its program
-  has ended, and the boot test wants the line; the number is to be read from runs
-  under KVM on a quiet host (not yet made), and is no bound: a bound needs the
+  has ended, and the boot test wants the line; it is no bound: a bound needs the
   longest stretch a core spends in the kernel, which is the lock's hold above.
+  *Under KVM* (6f5d6e1, five runs on the box, 181 of 181 each, load 3.1 to 5.3 of
+  24 from others' programs, no other guest; logs in `committed-6f5d6e1/`): 81,600
+  to 204,844 counts, 19 to 47 µs, in the four images whose timer is set by a count
+  of the counter; 346,084 to 359,724 counts, 79 to 82 µs, in the image whose timer
+  counts down, alike in all five runs and not explained yet. In the same runs one
+  entry from the program held the lock for 41 to 45 million counts (about 10 ms)
+  in the image with the IOMMU, with no deadline inside the hold: so the lateness
+  seen is that of an idle or lightly used core, and the hold is what a bound has
+  to be built from. Which entry that was is in the kept logs and not read yet.
 - **Not built:** `Recv`/`Call`
   deadlines (no such traps yet). A timer for a processor without TSC-deadline
   (review finding C-T-7; built since, §10z). The kernel's time as counter
