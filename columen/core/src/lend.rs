@@ -181,6 +181,15 @@ impl<M: Mem> Kernel<M> {
         })
     }
 
+    /// The SchedContext the thread is bound to, its own or one lent
+    /// to it; or the thread a SchedContext is bound to. For checkers.
+    ///
+    /// # Errors
+    /// As [`Header::sched`].
+    pub fn sched_of(&self, h: Header) -> Result<Option<Header>, Fault> {
+        h.sched(&self.mem, self.keys)
+    }
+
     /// How deep the SchedContext is lent, and the Reply object through
     /// which it reached the thread that has it. For checkers.
     ///
