@@ -1800,6 +1800,16 @@ fn a_fault_waits_like_a_call_and_ends_without_an_answer() {
     assert_eq!(s.faulted(a, BIG), Ok(Progress::Done));
     assert!(!s.can_run(a) && s.wait_of(a).is_none());
     assert_eq!(s.faults_of(a).unwrap().1, 3);
+    // A new root CNode, with an endpoint capability at the very
+    // address the thread's faults went to in the old one: the
+    // address is forgotten, and the next fault stops the thread
+    // instead of going where nobody chose (C-F-2).
+    let mut s = queued.clone();
+    while s.set_root(root(A), S::ROOT_CNODE_SLOT, BIG) != Ok(Progress::Done) {}
+    assert!(goes_on(&s, a));
+    assert_eq!(s.faults_of(a).unwrap().0, None);
+    assert_eq!(s.faulted(a, BIG), Ok(Progress::Done));
+    assert!(!s.can_run(a) && s.wait_of(a).is_none());
     // Suspended while it waits: it waits no more and does not run.
     for from in [&queued, &held] {
         let mut s = from.clone();
