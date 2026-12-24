@@ -452,7 +452,7 @@ impl Kernel for FakeKernel {
         Ok(())
     }
 
-    fn join_group(&self, dir: &Path, group: u64) -> io::Result<()> {
+    fn join_group(&self, dir: &Path, group: u64, _restore: bool) -> io::Result<()> {
         self.0.borrow_mut().domains.insert(dir.to_path_buf(), group);
         Ok(())
     }

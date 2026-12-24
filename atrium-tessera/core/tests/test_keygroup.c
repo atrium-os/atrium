@@ -153,6 +153,29 @@ test_domains(uint32_t suite)
 	CHECK(tessera_domain_verify_group(&g, &t) == TESSERA_EAUTH);
 	t = d; t.domain_id++;
 	CHECK(tessera_domain_verify_group(&g, &t) == TESSERA_EAUTH);
+	/* The restore-root flag (backup.md §15.10): sealed with it, the
+	 * record verifies; adding or dropping it without the key, or an
+	 * unknown flag, does not. A record without flags keeps its MAC. */
+	{
+		uint8_t before[16];
+		memcpy(before, d.group_mac, 16);
+		t = d;
+		CHECK(tessera_domain_seal_group(&g, &t) == TESSERA_OK);
+		CHECK(memcmp(t.group_mac, before, 16) == 0);
+		t.flags = TESSERA_QD_RESTORE_ROOT;
+		CHECK(tessera_domain_verify_group(&g, &t) == TESSERA_EAUTH);
+		CHECK(tessera_domain_seal_group(&g, &t) == TESSERA_OK);
+		CHECK(tessera_domain_verify_group(&g, &t) == TESSERA_OK);
+		CHECK(memcmp(t.group_mac, before, 16) != 0);
+		tessera_quota_domain_t u = t;
+		u.flags = 0;
+		CHECK(tessera_domain_verify_group(&g, &u) == TESSERA_EAUTH);
+		u = t;
+		u.flags = 0x80;
+		CHECK(tessera_domain_verify_group(&g, &u) == TESSERA_EAUTH);
+		CHECK(tessera_domain_seal_group(&g, &u) == TESSERA_OK);
+		CHECK(tessera_domain_verify_group(&g, &u) == TESSERA_EAUTH);
+	}
 
 	/* K_gid[d]: the group's for unsalted domains, per salt otherwise. */
 	CHECK(tessera_group_domain_id_key(&g, &d, k1) == TESSERA_OK);

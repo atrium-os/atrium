@@ -602,7 +602,8 @@ typedef struct TESSERA_PACKED {
 	uint64_t  used_inodes;        /* V1: 0 */
 	uint64_t  snapshot_reserve_bytes; /* V1: 0 (V2 snapshot accounting) */
 	uint8_t   dedup_policy;       /* 0=global, 1=deferred, 2=salted (§20.2) */
-	uint8_t   pad[7];
+	uint8_t   flags;              /* TESSERA_QD_* (0 on every older record) */
+	uint8_t   pad[6];
 	uint8_t   domain_salt[32];    /* set iff salted; else zero */
 	/* tessera-encryption.md §5.4: the key group the domain's contents are
 	 * encrypted under (0 = none), and a MAC under the group's K_gmeta over
@@ -613,6 +614,13 @@ typedef struct TESSERA_PACKED {
 	uint8_t   group_mac[16];
 	uint8_t   reserved[8];        /* future: nested-domain ptr */
 } tessera_quota_domain_t;
+
+/* A domain root made empty for a restore from a backup disk (backup.md
+ * §15.10): BK_RESTORE may restore into this root once, and clears it. Set
+ * only by TESSERA_IOC_QUOTA_GROUP_RESTORE on a domain of a group adopted
+ * from another volume; covered by group_mac when set. */
+#define TESSERA_QD_RESTORE_ROOT  0x01u
+#define TESSERA_QD_FLAGS_KNOWN   TESSERA_QD_RESTORE_ROOT
 
 /* ── Key-group record (128 bytes, tessera-encryption.md §5.4) ───────
  *

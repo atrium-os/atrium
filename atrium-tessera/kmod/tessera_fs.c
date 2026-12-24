@@ -36392,6 +36392,39 @@ tessera_vop_pathconf(struct vop_pathconf_args *ap)
 /* struct tessera_ioc_group and the two commands are in tessera/keyring.h,
  * for tessera-keyload and atrium-volumes. */
 
+/* A group adopted from another volume: its record names a key uuid that is
+ * not this volume's (GROUP_ADOPT, backup.md §15.7 step 7). Under
+ * groups_sx. */
+static int
+tessera_fs_group_adopted(struct tessera_mount *tmp_,
+    const struct tessera_fs_group *g)
+{
+	uint8_t ku[16];
+
+	tessera_key_group_key_uuid(&g->rec, tmp_->sb.volume_uuid, ku);
+	return (timingsafe_bcmp(ku, tmp_->sb.volume_uuid, 16) != 0);
+}
+
+/* Clear a domain's TESSERA_QD_RESTORE_ROOT and seal its record again under
+ * its group (open): Start fresh, or the one restore into the root taking
+ * it. Under groups_sx and the flush gate; the caller marks the quota table
+ * dirty. */
+static int
+tessera_fs_restore_root_take(struct tessera_fs_group *g,
+    tessera_quota_domain_t *qd)
+{
+	if (g == NULL || g->bad)
+		return (EINTEGRITY);
+	if (g->keys == NULL)
+		return (EACCES);
+	if (tessera_domain_verify_group(g->keys, qd) != TESSERA_OK)
+		return (EINTEGRITY);
+	qd->flags &= ~TESSERA_QD_RESTORE_ROOT;
+	if (tessera_domain_seal_group(g->keys, qd) != TESSERA_OK)
+		return (EIO);
+	return (0);
+}
+
 /* Make a key group whose GK is in the keyring for (key_id, this volume,
  * group_id): TESSERA_IOC_GROUP_CREATE, or with `key_uuid` a group adopted
  * from another volume (TESSERA_IOC_GROUP_ADOPT): its keys derive with that
@@ -36513,6 +36546,9 @@ tessera_fs_group_info(struct vnode *vp, struct tessera_ioc_group_info *o)
 	if (qd != NULL) {
 		if (qd->root_inode_no == ino)
 			o->flags |= TESSERA_GROUP_INFO_ROOT;
+		if (qd->root_inode_no == ino &&
+		    (qd->flags & TESSERA_QD_RESTORE_ROOT) != 0)
+			o->flags |= TESSERA_GROUP_INFO_RESTORE_ROOT;
 		o->group_id = qd->key_group;
 	}
 	g = tessera_fs_group_find(tmp_, o->group_id);
@@ -37019,6 +37055,8 @@ tessera_vop_ioctl(struct vop_ioctl_args *ap)
 	case TESSERA_IOC_GROUP_ADOPT:
 	case TESSERA_IOC_SET_RK_SLOT:
 	case TESSERA_IOC_QUOTA_GROUP:
+	case TESSERA_IOC_QUOTA_GROUP_RESTORE:
+	case TESSERA_IOC_RESTORE_ROOT_CLEAR:
 	case TESSERA_IOC_GROUP_ERASE:
 	case TESSERA_IOC_GROUP_INFO:
 	case TESSERA_IOC_SCRUB: {
@@ -37052,10 +37090,13 @@ tessera_vop_ioctl(struct vop_ioctl_args *ap)
 		    (struct tessera_ioc_group_info *)ap->a_data));
 	/* QUOTA_GROUP checks emptiness first, which may publish the
 	 * directory's pending dirents through the gate; it takes the gate
-	 * itself afterwards. */
+	 * itself afterwards, as do QUOTA_GROUP_RESTORE and
+	 * RESTORE_ROOT_CLEAR. */
 	int gated = (ap->a_vp->v_type == VDIR) && tmp_->flush_mtx_init &&
 	    ap->a_command != TESSERA_IOC_GC &&
-	    ap->a_command != TESSERA_IOC_QUOTA_GROUP;
+	    ap->a_command != TESSERA_IOC_QUOTA_GROUP &&
+	    ap->a_command != TESSERA_IOC_QUOTA_GROUP_RESTORE &&
+	    ap->a_command != TESSERA_IOC_RESTORE_ROOT_CLEAR;
 	if (gated) tessera_fs_flush_gate_enter(tmp_);
 	int r = tessera_vop_ioctl_impl(ap);
 	if (gated) tessera_fs_flush_gate_exit(tmp_);
@@ -37063,7 +37104,8 @@ tessera_vop_ioctl(struct vop_ioctl_args *ap)
 	 * vnodes look their group up again. */
 	if (r == 0 && (ap->a_command == TESSERA_IOC_QUOTA_SET ||
 	    ap->a_command == TESSERA_IOC_QUOTA_DETACH ||
-	    ap->a_command == TESSERA_IOC_QUOTA_GROUP))
+	    ap->a_command == TESSERA_IOC_QUOTA_GROUP ||
+	    ap->a_command == TESSERA_IOC_QUOTA_GROUP_RESTORE))
 		atomic_add_rel_64(&tmp_->quota_gen, 1);
 	return (r);
 }
@@ -37374,7 +37416,9 @@ tessera_vop_ioctl_impl(struct vop_ioctl_args *ap)
 		tessera_fs_mark_dirty(tmp_);
 		return (0);
 	}
-	case TESSERA_IOC_QUOTA_GROUP: {
+	case TESSERA_IOC_QUOTA_GROUP:
+	case TESSERA_IOC_QUOTA_GROUP_RESTORE: {
+		int restore = ap->a_command == TESSERA_IOC_QUOTA_GROUP_RESTORE;
 		if (vp->v_type != VDIR) return (ENOTDIR);
 		if ((vp->v_mount->mnt_flag & MNT_RDONLY) != 0 ||
 		    tmp_->inode_tree == NULL)
@@ -37413,8 +37457,15 @@ tessera_vop_ioctl_impl(struct vop_ioctl_args *ap)
 			err = EINTEGRITY;
 		else if (g->keys == NULL)
 			err = EACCES;
-		else if (tessera_domain_seal_group(g->keys, qd) != TESSERA_OK)
-			err = EIO;
+		else if (restore && !tessera_fs_group_adopted(tmp_, g))
+			err = EPERM;
+		else {
+			qd->flags = restore ? TESSERA_QD_RESTORE_ROOT : 0;
+			if (tessera_domain_seal_group(g->keys, qd) != TESSERA_OK) {
+				qd->flags = 0;
+				err = EIO;
+			}
+		}
 		sx_xunlock(&tmp_->groups_sx);
 		if (err == 0) {
 			tmp_->quota_dirty = 1;
@@ -37424,9 +37475,45 @@ tessera_vop_ioctl_impl(struct vop_ioctl_args *ap)
 			tessera_fs_flush_gate_exit(tmp_);
 		if (err != 0)
 			return (err);
-		printf("tessera_fs: quota domain %ju in key group %ju\n",
-		    (uintmax_t)qd->domain_id, (uintmax_t)gid);
+		printf("tessera_fs: quota domain %ju in key group %ju%s\n",
+		    (uintmax_t)qd->domain_id, (uintmax_t)gid,
+		    restore ? ", waiting for a restore" : "");
 		return (0);
+	}
+	case TESSERA_IOC_RESTORE_ROOT_CLEAR: {
+		if (vp->v_type != VDIR) return (ENOTDIR);
+		if ((vp->v_mount->mnt_flag & MNT_RDONLY) != 0 ||
+		    tmp_->inode_tree == NULL)
+			return (EROFS);
+		if (*(uint64_t *)ap->a_data != 0)
+			return (EINVAL);
+		tessera_inode_record_t dino;
+		if (tessera_fs_inode_get(tmp_, (uint32_t)tn->inode_no, &dino)
+		    != TESSERA_OK)
+			return (EIO);
+		int err = 0;
+		if (tmp_->flush_mtx_init)
+			tessera_fs_flush_gate_enter(tmp_);
+		tessera_quota_domain_t *qd =
+		    tessera_quota_find(tmp_, dino.quota_domain);
+		sx_xlock(&tmp_->groups_sx);
+		tessera_fs_groups_refresh(tmp_);
+		struct tessera_fs_group *g = qd == NULL ? NULL :
+		    tessera_fs_group_find(tmp_, qd->key_group);
+		if (qd == NULL || qd->root_inode_no != tn->inode_no)
+			err = EINVAL;
+		else if ((qd->flags & TESSERA_QD_RESTORE_ROOT) == 0)
+			err = ENOENT;
+		else
+			err = tessera_fs_restore_root_take(g, qd);
+		sx_xunlock(&tmp_->groups_sx);
+		if (err == 0) {
+			tmp_->quota_dirty = 1;
+			tessera_fs_mark_dirty(tmp_);
+		}
+		if (tmp_->flush_mtx_init)
+			tessera_fs_flush_gate_exit(tmp_);
+		return (err);
 	}
 	case TESSERA_IOC_CLEAR_RECOVERY: {
 		/* On a directory, under the flush gate, as SET_RK_SLOT. */
@@ -38558,6 +38645,7 @@ struct tessera_bk_job {
 	uint64_t                pbbytes;
 	int                     why;        /* an errno that stopped the walk */
 	int                     full;       /* walk into blobs the disk holds */
+	int                     root;       /* restore: into a waiting domain root */
 	/* Shared with the ioctl, under tessera_bk_mtx. */
 	volatile int            cancel;
 	int                     running;
@@ -39879,9 +39967,13 @@ tessera_bk_restore_begin(struct tessera_bk_job *j,
 	j->domain = dino->quota_domain != 0 ? dino->quota_domain :
 	    t->quota_default_domain;
 	qd = tessera_quota_find(t, j->domain);
-	/* A domain of the group, not its root (that is the persona's home). */
-	if (qd == NULL || qd->key_group != j->group ||
-	    qd->root_inode_no == 0 || qd->root_inode_no == dino->inode_no)
+	/* A domain of the group, not its root (that is the persona's home),
+	 * unless the root waits for a restore (backup.md §15.10): then the
+	 * root once, below. */
+	if (qd == NULL || qd->key_group != j->group || qd->root_inode_no == 0)
+		return (EPERM);
+	j->root = qd->root_inode_no == dino->inode_no;
+	if (j->root && (qd->flags & TESSERA_QD_RESTORE_ROOT) == 0)
 		return (EPERM);
 	td = *qd;
 	if (tessera_fs_inode_get(t, (uint32_t)td.root_inode_no, &root) !=
@@ -39906,13 +39998,32 @@ tessera_bk_restore_begin(struct tessera_bk_job *j,
 		ssuite = sg->rec.suite;
 	}
 	sx_xunlock(&s->groups_sx);
+	if (j->root)
+		tessera_fs_flush_gate_enter(t);    /* before groups_sx */
 	sx_xlock(&t->groups_sx);
 	tg = tessera_fs_group_find(t, j->group);
 	if (tg != NULL)
 		tessera_key_group_key_uuid(&tg->rec, t->sb.volume_uuid, ku);
 	rc = (sg == NULL || tg == NULL || timingsafe_bcmp(ku, sku, 16) != 0 ||
 	    tg->rec.suite != ssuite) ? EPERM : 0;
+	/* The root's one restore is taken here, whatever comes of it: after
+	 * the flow no root is a target again (§15.10). */
+	if (rc == 0 && j->root) {
+		qd = tessera_quota_find(t, j->domain);
+		if (qd == NULL || qd->key_group != j->group ||
+		    qd->root_inode_no != dino->inode_no ||
+		    (qd->flags & TESSERA_QD_RESTORE_ROOT) == 0)
+			rc = EPERM;
+		else if (!tessera_fs_group_adopted(t, tg))
+			rc = EPERM;
+		else if ((rc = tessera_fs_restore_root_take(tg, qd)) == 0) {
+			t->quota_dirty = 1;
+			tessera_fs_mark_dirty(t);
+		}
+	}
 	sx_xunlock(&t->groups_sx);
+	if (j->root)
+		tessera_fs_flush_gate_exit(t);
 	if (rc == 0 && (rc = tessera_fs_wctx_group(s, j->group, &j->sw)) != 0)
 		rc = rc == EINTEGRITY ? EINTEGRITY : EACCES;
 	if (rc == 0 && (rc = tessera_fs_wctx_domain(t, j->domain, &j->dw)) != 0)

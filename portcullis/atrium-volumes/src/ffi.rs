@@ -191,6 +191,8 @@ impl GroupInfo {
     /// The volume has key groups (`TESSERA_INCOMPAT_KEY_GROUPS`): any
     /// group, anyone's. A kernel from before this flag never sets it.
     pub const VOLUME_GROUPS: u32 = 0x20;
+    /// A domain root waiting for its restore (backup.md §15.10).
+    pub const RESTORE_ROOT: u32 = 0x40;
     pub fn has(&self, f: u32) -> bool { self.flags & f != 0 }
 }
 
@@ -213,6 +215,10 @@ pub const TESSERA_IOC_GROUP_ADOPT: u64 = 0x8030_540d;
 pub const TESSERA_IOC_QUOTA_GROUP: u64 = 0x8008_5408;
 /// `_IOW('T', 9, uint64_t)`.
 pub const TESSERA_IOC_GROUP_ERASE: u64 = 0x8008_5409;
+/// `_IOW('T', 15, uint64_t)`.
+pub const TESSERA_IOC_QUOTA_GROUP_RESTORE: u64 = 0x8008_540f;
+/// `_IOW('T', 16, uint64_t)`.
+pub const TESSERA_IOC_RESTORE_ROOT_CLEAR: u64 = 0x8008_5410;
 
 #[cfg(target_os = "freebsd")]
 fn dir_ioctl<T>(path: &Path, cmd: u64, arg: &mut T) -> io::Result<()> {
@@ -305,6 +311,19 @@ pub fn tessera_group_adopt(path: &Path, key_id: &[u8; 16], group_id: u64, key_uu
 pub fn tessera_quota_group(path: &Path, group_id: u64) -> io::Result<()> {
     let mut g = group_id;
     dir_ioctl(path, TESSERA_IOC_QUOTA_GROUP, &mut g)
+}
+
+/// As `tessera_quota_group`, for a group adopted from a backup disk: the
+/// root is marked to take one restore (backup.md §15.10).
+pub fn tessera_quota_group_restore(path: &Path, group_id: u64) -> io::Result<()> {
+    let mut g = group_id;
+    dir_ioctl(path, TESSERA_IOC_QUOTA_GROUP_RESTORE, &mut g)
+}
+
+/// The domain root at `path` takes no restore any more ("Start fresh").
+pub fn tessera_restore_root_clear(path: &Path) -> io::Result<()> {
+    let mut g = 0u64;
+    dir_ioctl(path, TESSERA_IOC_RESTORE_ROOT_CLEAR, &mut g)
 }
 
 /// Crypto-erase locked key group `group_id` (any directory of the volume).

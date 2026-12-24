@@ -41,7 +41,9 @@ pub trait Kernel {
     fn make_domain(&self, dir: &Path) -> io::Result<()>;
     fn group_create(&self, dir: &Path, key_id: &[u8; 16], group: u64) -> io::Result<()>;
     fn group_adopt(&self, dir: &Path, key_id: &[u8; 16], group: u64, key_uuid: &[u8; 16]) -> io::Result<()>;
-    fn join_group(&self, dir: &Path, group: u64) -> io::Result<()>;
+    /// Put the empty domain root `dir` in `group`; `restore`: the group was
+    /// adopted from a backup disk and the root waits for its restore.
+    fn join_group(&self, dir: &Path, group: u64, restore: bool) -> io::Result<()>;
     fn erase(&self, dir: &Path, group: u64) -> io::Result<()>;
     /// Something is mounted in, or from, `dir` (an app's overlay, a jail's
     /// view of it): a plain folder that is can't be moved in now.
@@ -59,7 +61,9 @@ impl Kernel for Tessera {
     fn group_adopt(&self, dir: &Path, key_id: &[u8; 16], group: u64, key_uuid: &[u8; 16]) -> io::Result<()> {
         ffi::tessera_group_adopt(dir, key_id, group, key_uuid)
     }
-    fn join_group(&self, dir: &Path, group: u64) -> io::Result<()> { ffi::tessera_quota_group(dir, group) }
+    fn join_group(&self, dir: &Path, group: u64, restore: bool) -> io::Result<()> {
+        if restore { ffi::tessera_quota_group_restore(dir, group) } else { ffi::tessera_quota_group(dir, group) }
+    }
     fn erase(&self, dir: &Path, group: u64) -> io::Result<()> { ffi::tessera_group_erase(dir, group) }
     fn busy(&self, dir: &Path) -> bool { ffi::mounts_under(dir) }
 }
@@ -212,13 +216,15 @@ impl<'a, K: Kernel, A: Keys> Folders<'a, K, A> {
         }
     }
 
-    /// A folder made empty in the group, then given to the person.
-    fn make(&self, f: &Path, group: u64, req: &PersonaFoldersRequest) -> Result<(), Response> {
+    /// A folder made empty in the group, then given to the person; for a
+    /// group still waiting for its restore, a root that takes it.
+    fn make(&self, f: &Path, entry: &GroupEntry, req: &PersonaFoldersRequest) -> Result<(), Response> {
+        let group = entry.group_id;
         let e = |what: &str, err: io::Error| error(format!("{}: {what}: {err}", f.display()));
         fs::DirBuilder::new().create(f).map_err(|err| e("create", err))?;
         fs::set_permissions(f, fs::Permissions::from_mode(0o700)).map_err(|err| e("chmod", err))?;
         self.kernel.make_domain(f).map_err(|err| e("domain", err))?;
-        self.kernel.join_group(f, group).map_err(|err| e("key group", err))?;
+        self.kernel.join_group(f, group, entry.restore_pending).map_err(|err| e("key group", err))?;
         ffi::chown(f, req.uid, req.gid).map_err(|err| e("chown", err))?;
         fs::set_permissions(f, fs::Permissions::from_mode(req.mode)).map_err(|err| e("chmod", err))?;
         Ok(())
@@ -337,7 +343,7 @@ impl<'a, K: Kernel, A: Keys> Folders<'a, K, A> {
                 State::Wrong(why) => return refused(f, why),
                 State::Plain if expected => return refused(f, "it was encrypted and no longer is"),
                 State::Missing => {
-                    if let Err(r) = self.make(f, e.group_id, req) {
+                    if let Err(r) = self.make(f, &e, req) {
                         return r;
                     }
                 }
@@ -366,7 +372,7 @@ impl<'a, K: Kernel, A: Keys> Folders<'a, K, A> {
                     if let Err(err) = fs::rename(f, &p) {
                         return error(format!("{}: set aside: {err}", f.display()));
                     }
-                    if let Err(r) = self.make(f, e.group_id, req) {
+                    if let Err(r) = self.make(f, &e, req) {
                         // Put it back as it was.
                         let _ = fs::remove_dir(f);
                         let _ = fs::rename(&p, f);
@@ -698,6 +704,8 @@ mod tests {
         /// restored_done calls, and whether they fail.
         done:    Vec<String>,
         done_fails: bool,
+        /// Domain roots marked to take a restore.
+        restore_roots: HashSet<PathBuf>,
     }
 
     #[derive(Clone)]
@@ -716,6 +724,9 @@ mod tests {
                 i.domain_id = r.as_os_str().as_encoded_bytes().iter().fold(1u64, |h, b| h.wrapping_mul(31).wrapping_add(u64::from(*b))) | 1;
                 if r == dir {
                     i.flags |= GroupInfo::ROOT;
+                    if w.restore_roots.contains(r) {
+                        i.flags |= GroupInfo::RESTORE_ROOT;
+                    }
                 }
                 i.group_id = w.domains[r];
                 if i.group_id != 0 {
@@ -756,7 +767,7 @@ mod tests {
             w.adopted.insert(group, *key_uuid);
             Ok(())
         }
-        fn join_group(&self, dir: &Path, group: u64) -> io::Result<()> {
+        fn join_group(&self, dir: &Path, group: u64, restore: bool) -> io::Result<()> {
             let mut w = self.0.borrow_mut();
             if fs::read_dir(dir)?.next().is_some() {
                 return Err(io::Error::from_raw_os_error(libc::ENOTEMPTY));
@@ -764,6 +775,13 @@ mod tests {
             let k = *w.groups.get(&group).ok_or(io::Error::from_raw_os_error(libc::ENOENT))?;
             if !w.loaded.contains(&k) {
                 return Err(io::Error::from_raw_os_error(libc::EACCES));
+            }
+            // The kernel marks a root for a restore of adopted groups only.
+            if restore {
+                if !w.adopted.contains_key(&group) {
+                    return Err(io::Error::from_raw_os_error(libc::EPERM));
+                }
+                w.restore_roots.insert(dir.to_path_buf());
             }
             w.domains.insert(dir.to_path_buf(), group);
             Ok(())
@@ -975,6 +993,9 @@ mod tests {
         assert_eq!(fs::read_dir(t.home.join("Documents")).unwrap().count(), 0);
         assert_eq!(group_of(&t, "Downloads"), 0);
         assert!(t.home.join("Downloads/early.txt").exists());
+        // Each root made for the restored group waits for its restore.
+        assert!(t.fake.0.borrow().restore_roots.contains(&t.home.join("Documents")));
+        assert!(t.fake.info(&t.home.join("Documents")).unwrap().has(GroupInfo::RESTORE_ROOT));
         let g = t.groups.find("alice", "personal").unwrap().clone();
         assert!(g.restore_pending);
         assert_eq!((g.group_id, g.key_id.as_str()), (4242, hex(&[0xAB; 16]).as_str()));
@@ -1000,6 +1021,7 @@ mod tests {
         t.fake.0.borrow_mut().restored.insert("personal".into(), ([0xAB; 16], 4242, [0x77; 16]));
         // The group was made, but the attempt died before it was recorded.
         t.fake.0.borrow_mut().groups.insert(4242, [0xAB; 16]);
+        t.fake.0.borrow_mut().adopted.insert(4242, [0x77; 16]);
         t.fake.0.borrow_mut().done_fails = true;
         let r = req(&t, "personal");
         assert!(pending(&run(&mut t, &r)));
@@ -1033,6 +1055,7 @@ mod tests {
         assert!(!pending(&run(&mut t, &r)));
         assert_eq!(t.fake.0.borrow().minted, 1);
         assert!(t.fake.0.borrow().adopted.is_empty());
+        assert!(t.fake.0.borrow().restore_roots.is_empty(), "no root of a minted group waits for a restore");
     }
 
     fn sources(t: &mut T) -> Vec<GroupSource> {

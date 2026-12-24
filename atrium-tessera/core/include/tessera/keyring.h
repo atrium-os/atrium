@@ -112,6 +112,7 @@ struct tessera_ioc_group_info {
 #define TESSERA_GROUP_INFO_BAD       0x8u  /* EINTEGRITY: record or MAC */
 #define TESSERA_GROUP_INFO_NO_RECORD 0x10u /* names a group with no record */
 #define TESSERA_GROUP_INFO_VOLUME_GROUPS 0x20u /* the volume has key groups */
+#define TESSERA_GROUP_INFO_RESTORE_ROOT 0x40u /* a root waiting for a restore */
 #define TESSERA_IOC_GROUP_INFO   _IOWR('T', 10, struct tessera_ioc_group_info)
 
 /* Adopt a persona's group on a backup disk (backup.md §12.8, B1-M1):
@@ -140,6 +141,17 @@ struct tessera_ioc_group_adopt {
  * as GROUP_ADOPT. EINVAL: not a sealed backup volume or not such a slot;
  * EROFS: read-only mount; ENOSPC: no slot left for another recovery key. */
 #define TESSERA_IOC_SET_RK_SLOT  _IOW('T', 14, uint8_t[256])
+
+/* QUOTA_GROUP for a persona restored from a backup disk (backup.md §15.10):
+ * as QUOTA_GROUP, on an empty domain root, for a group adopted from another
+ * volume only (its record's key uuid is not this volume's), and the domain
+ * is marked TESSERA_QD_RESTORE_ROOT: BK_RESTORE may then restore into this
+ * root, once. Unjailed root, as QUOTA_GROUP. */
+#define TESSERA_IOC_QUOTA_GROUP_RESTORE _IOW('T', 15, uint64_t)
+/* Clear a domain root's TESSERA_QD_RESTORE_ROOT ("Start fresh"), on that
+ * root; the argument must be 0. ENOENT when it isn't set. The group must be
+ * open (the record is sealed again). Unjailed root. */
+#define TESSERA_IOC_RESTORE_ROOT_CLEAR  _IOW('T', 16, uint64_t)
 
 /* Scrub (E4.7, tessera-encryption.md §13.1): make deleted file contents
  * unreadable from the disk. Retires every retained snapshot, runs a GC pass

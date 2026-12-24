@@ -1876,3 +1876,29 @@ Praeco notice that opens it). portcullisd's RestoreTarget and
 RestoreFinished check that the caller is horreumd by uid and that the
 persona is that session person's; a finish for another person's group is
 refused.
+
+### 15.11 B4c restore roots, as built (kernel and atrium-volumes, 2026-12-24)
+
+- **The flag.** `tessera_quota_domain_t` takes byte 17 (was pad) as
+  `flags`; `TESSERA_QD_RESTORE_ROOT` (0x01) is the only known bit. The
+  domain MAC covers the flags byte when it is non-zero, so every record
+  made before keeps its MAC, and verify refuses unknown bits
+  (`core/src/seal.c`, test in `core/tests/test_keygroup.c`).
+- **Marking.** `TESSERA_IOC_QUOTA_GROUP_RESTORE` (`'T'`, 15) is
+  QUOTA_GROUP for an empty domain root whose group is adopted (its record's
+  key uuid is not the volume's), and seals the domain with the flag.
+  atrium-volumes uses it for every folder it makes while the group's
+  `restore_pending` is set (`Kernel::join_group(.., restore)`).
+  `GROUP_INFO` answers `TESSERA_GROUP_INFO_RESTORE_ROOT` (0x40) on such a
+  root.
+- **Taking it.** BK_RESTORE whose target is the domain's root needs the
+  flag. At step 1, after the group checks, under the flush gate and
+  `groups_sx` (that order, as QUOTA_GROUP), it checks the group is adopted,
+  verifies the record, clears the flag and seals it again: the one restore
+  is spent whatever comes of the rest. A folder inside a domain restores as
+  before.
+- **Start fresh.** `TESSERA_IOC_RESTORE_ROOT_CLEAR` (`'T'`, 16, argument
+  0) on the root clears it (ENOENT when it isn't set; the group must be
+  open). Both new ioctls are unjailed root with PRIV_VFS_ADMIN, and take the
+  flush gate themselves.
+- Not yet run: the kmod build and a VM run (with the B4 VM list).
