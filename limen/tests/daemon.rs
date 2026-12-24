@@ -97,6 +97,15 @@ impl Launcher for Launch {
         fetch.write_all(&memory_mb.unwrap_or(0).to_le_bytes()).unwrap();
         self.launch(catalogue::NAVIGATOR_ENGINE, embed, ch)
     }
+    /// A scene worker: this stand-in for portcullisd starts one for the
+    /// mail app only, and writes the embed on the worker's end of the wire.
+    fn launch_scene(&mut self, embed: EmbedId, ch: UnixStream, parent: u32, mut wire: UnixStream) -> Result<u32, String> {
+        use std::io::Write;
+        if parent != APP { return Err("no worker rule for this parent".into()) }
+        wire.write_all(&embed.to_le_bytes()).unwrap();
+        self.0.send((embed, ch)).unwrap();
+        Ok(VIEWER_UID)
+    }
     fn launch_island_standby(&mut self, embed: EmbedId, ch: UnixStream, _: u32) -> Result<u32, String> {
         if !self.2.load(std::sync::atomic::Ordering::SeqCst) { return Err("off".into()) }
         self.launch(catalogue::NAVIGATOR_ENGINE, embed, ch)
@@ -1157,6 +1166,39 @@ fn mail_sheet_requires_its_publisher_owner_and_persona() {
     assert!(w.parent(4111).request("mail-sign-in", W_APP).is_ok());
     assert_eq!(refused(w.parent(4112).request("mail-sign-in", W_APP)), refusal::NO_PROVIDER);
     assert_eq!(refused(w.parent(4113).request("mail-sign-in", W_APP)), refusal::NO_PROVIDER);
+}
+
+#[test]
+fn a_scene_comes_with_a_private_channel_and_only_by_its_own_request() {
+    use std::io::Read;
+    let w = World::new();
+    let mut app = w.parent(APP);
+    // The role is nothing without its channel: a plain request is refused.
+    assert_eq!(refused(app.request("scene", W_APP)), refusal::MALFORMED);
+    // A parent whose manifest does not embed scenes gets none.
+    w.shared.set_embed_check(Box::new(|app, role| !(app == "org.example.other" && role == "scene")));
+    assert_eq!(refused(w.parent(OTHER).request_scene(W_OTHER, 0)), refusal::NOT_EMBEDDABLE);
+    // A launcher that refuses leaves nothing behind.
+    w.shared.set_embed_check(Box::new(|_, _| true));
+    assert_eq!(refused(w.parent(OTHER).request_scene(W_OTHER, 0)), refusal::LAUNCH_FAILED);
+
+    let first = app.request_scene(W_APP, 0).unwrap();
+    let second = app.request_scene(W_APP, 0).unwrap();
+    for id in [first, second] {
+        assert_eq!(next_p(&mut app), ParentEvent::SceneWire { embed: id });
+        assert!(app.take_scene_wire(id + 9).is_none(), "another embed's channel is not this one");
+        let mut wire = app.take_scene_wire(id).unwrap();
+        wire.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut said = [0; 8];
+        wire.read_exact(&mut said).unwrap();
+        assert_eq!(u64::from_le_bytes(said), id, "each parent end is paired with its own worker");
+        assert!(app.take_scene_wire(id).is_none(), "a channel is claimed once");
+    }
+    // The worker is an ordinary child after that: its window binds into
+    // the parent's as a plain slot.
+    let (embed, ch) = w.launched.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(embed, first);
+    drop(ch);
 }
 
 #[test]

@@ -96,6 +96,13 @@ pub trait Launcher: Send {
         let _ = (app_id, embed, channel, parent_uid);
         Err(format!("this launcher starts no settings panes ({persona})"))
     }
+    /// Start the fixed Ludus scene worker for the parent running as
+    /// `parent_uid`, with `wire`, its end of the private scene channel, as
+    /// its standard output. A launcher that starts none refuses.
+    fn launch_scene(&mut self, embed: EmbedId, channel: UnixStream, parent_uid: u32, wire: UnixStream) -> Result<u32, String> {
+        let _ = (embed, channel, parent_uid, wire);
+        Err("this launcher starts no scene workers".into())
+    }
     /// Start the fixed Navigator engine with its private fetch transport.
     /// `memory_mb`: a tighter memory limit than the engine manifest's (a
     /// part of a page, [`crate::web_island::PART_MEMORY_MB`]); `None` for a
@@ -589,6 +596,10 @@ fn handle(shared: &Arc<Shared>, conn: ConnId, uid: u32, opc: u16, payload: &[u8]
                 crate::start_trace("limend", "request-page-island", &format!("uid={uid}"));
                 request(shared, conn, uid, proto::Request { role: "web-island".into(), window, z }, Via::Island(Island::Page))
             }
+            op::REQUEST_SCENE => {
+                let (window, z) = de(payload)?;
+                request(shared, conn, uid, proto::Request { role: "scene".into(), window, z }, Via::Scene)
+            }
             op::PLACE => {
                 let p: proto::Place = de(payload)?;
                 if !valid_place_rect(p.rect) {
@@ -683,6 +694,8 @@ enum Via {
     Plain,
     /// `REQUEST_ISLAND` or `REQUEST_PAGE_ISLAND`.
     Island(Island),
+    /// `REQUEST_SCENE`.
+    Scene,
     /// `REQUEST_APP_SETTINGS`: the app and persona Curia named.
     Pane { app: String, persona: String },
     /// `REQUEST_PLUGIN`: the plugin the parent named.
@@ -724,10 +737,16 @@ fn plausible_workspace(w: &str) -> bool {
 }
 
 fn request(shared: &Arc<Shared>, conn: ConnId, uid: u32, req: proto::Request, via: Via) -> Result<Reply, Reply> {
+    let with_wire = matches!(via, Via::Scene);
     let island = match via { Via::Island(i) => Some(i), _ => None };
     let (plugin, workspace) = match &via { Via::Plugin { app, workspace } => (Some(app.clone()), workspace.clone()), _ => (None, None) };
     let pane = match via { Via::Pane { app, persona } => Some((app, persona)), _ => None };
     let with_fetch = island.is_some();
+    // A scene embed is its private channel: the role comes only by its own
+    // op, and that op asks for nothing else.
+    if (req.role == "scene") != with_wire {
+        return Err(Reply::Refused { reason: refusal::MALFORMED });
+    }
     let refuse = |reason| Err(Reply::Refused { reason });
     let print_pin = req.role == "credential"
         && shared.system_uids.lock().unwrap().get(catalogue::PRELUM) == Some(&uid);
@@ -833,6 +852,7 @@ fn request(shared: &Arc<Shared>, conn: ConnId, uid: u32, req: proto::Request, vi
     st.next_embed = st.next_embed.wrapping_add(1);
     let mut embed = st.next_embed;
     let mut broker_fetch = None;
+    let mut scene_wire = None;
     let (child, child_uid, spawned) = match role.provider {
         Provider::System(_) if role.name == "mail-sign-in" => {
             if app != "org.atrium.mail" { return refuse(refusal::NOT_AN_APP); }
@@ -884,6 +904,12 @@ fn request(shared: &Arc<Shared>, conn: ConnId, uid: u32, req: proto::Request, vi
                     broker_fetch = Some(broker);
                     let memory_mb = (island == Some(Island::Part)).then_some(crate::web_island::PART_MEMORY_MB);
                     shared.launcher.lock().unwrap().launch_island(embed, theirs, uid, worker, memory_mb)
+                })
+            } else if with_wire {
+                let theirs = theirs.expect("a cold launch has a channel");
+                UnixStream::pair().map_err(|e| e.to_string()).and_then(|(parents, workers)| {
+                    scene_wire = Some(parents);
+                    shared.launcher.lock().unwrap().launch_scene(embed, theirs, uid, workers)
                 })
             } else {
                 let theirs = theirs.expect("a cold launch has a channel");
@@ -949,6 +975,9 @@ fn request(shared: &Arc<Shared>, conn: ConnId, uid: u32, req: proto::Request, vi
     }
     if let Some(socket) = broker_fetch {
         st.to_parent_fd(&e, ParentEvent::IslandFetch { embed }, socket.into());
+    }
+    if let Some(socket) = scene_wire {
+        st.to_parent_fd(&e, ParentEvent::SceneWire { embed }, socket.into());
     }
     st.embeds.insert(embed, e);
     if with_fetch {

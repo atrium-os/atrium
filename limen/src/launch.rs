@@ -123,6 +123,10 @@ impl Launcher for Portcullis {
         self.start_as(Exec::Instance, crate::catalogue::NAVIGATOR_ENGINE, embed, channel, Some(parent_uid), None, Some(fetch), memory_mb)
     }
 
+    fn launch_scene(&mut self, embed: EmbedId, channel: UnixStream, parent_uid: u32, wire: UnixStream) -> Result<u32, String> {
+        self.start_as(Exec::Instance, crate::catalogue::LUDUS_WORKER, embed, channel, Some(parent_uid), None, Some(wire), None)
+    }
+
     fn launch_island_standby(&mut self, embed: EmbedId, channel: UnixStream, parent_uid: u32) -> Result<u32, String> {
         if !self.standby { return Err("standby engines are off (LIMEN_ISLAND_STANDBY)".into()); }
         // No fetch socket: stdout is /dev/null, which is how the engine
