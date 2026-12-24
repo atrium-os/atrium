@@ -1097,8 +1097,17 @@ frame header with no parent, marks it (`Header::publish`: a bit beside the count
 executable mappings, set once and part of the header's self-check, as a seal is),
 and puts one capability with the rights to read and to revoke at
 `Boot::published_index`, the slot before the IrqControl's. `map` refuses it for any
-access but reading and for a DMA domain, `seal` and `set_trap_page` refuse it, each
-with `WrongKind` and before the rights are looked at. Nothing else in the kernel
+access but reading and for a DMA domain, `seal`, `set_trap_page` and `endorse` refuse
+it, each with `WrongKind` and before the rights are looked at: one check for each
+path, none left to follow from another (review of 1af4715). The count of executable
+mappings beside the mark cannot reach it (a constant assertion).
+
+**The rule for what comes later.** Wherever a caller names a frame for the kernel to
+write into, the published kind is refused with `WrongKind`. Today there is one such
+place, `write_frame` (the first cell's builder), and it refuses; messages go through
+registers, so there is no buffer frame and no fault frame. A message buffer, a fault
+frame or any other kernel-written target that is added must refuse the kind and
+test that it does. Nothing else in the kernel
 knows the kind: a copy, a revoke and a delete go as for any frame, and the last
 delete wipes the header, after which `Kernel::published` finds nothing and forgets
 where it was. `Kernel::publish(words)` writes the page from its second word on under

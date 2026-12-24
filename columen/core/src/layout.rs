@@ -177,6 +177,8 @@ pub(crate) mod header {
     /// kernel alone writes it. Set once where the header is made and
     /// part of the header's self-check.
     pub(crate) const PUBLISHED: Field = flag(63);
+    // The count beside it never reaches the mark.
+    const _: () = assert!(EXECUTORS.end() <= 63);
 
     /// Interrupt handler: what it is bound to (all zero for nothing):
     /// the group of devices, the first entry of the group's table and

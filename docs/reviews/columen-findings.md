@@ -4132,8 +4132,13 @@ Review of 2de36fe (no High). Asked for and built:
     multiplier, shift, offset and a version word; no path writes it
     again yet, which is C-T-8's to build before any suspend. The
     waited-look count: closed by the reviewer.
-  - **C-T-10 (Medium, the reviewer's; built 2026-12-24, not
-    reviewed: see hal spec §10x "The page is the kernel's own").**
+  - **C-T-10 (Medium, the reviewer's; built 2026-12-24; closed by
+    the reviewer at 1af4715: see hal spec §10x "The page is the
+    kernel's own"). From that review, built and not reviewed:
+    `endorse` and `write_frame` refuse the kind themselves (plants
+    found), the executors count is asserted below the mark, and
+    core spec §4g has the rule for any later kernel-written
+    target.**
     A sealed frame cannot
     carry C-T-8's offset, so the page would be made anew the day
     resume exists, and every program's mapping with it. It is to be
