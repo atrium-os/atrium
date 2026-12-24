@@ -3389,10 +3389,25 @@ mod first_cell {
                 let record = slot.mapping(mem).unwrap().unwrap();
                 assert!(!record.dma);
                 let sealed = c.object.is_sealed(mem).unwrap();
-                assert_eq!(sealed, !f.write, "{o:?}: sealed unless it is written");
+                let published = c.object.is_published(mem).unwrap();
+                assert_eq!(published, what == What::Rate, "{o:?}");
+                assert_eq!(
+                    sealed,
+                    !f.write && !published,
+                    "{o:?}: sealed unless it is written or the kernel's to write"
+                );
                 match what {
                     What::Seed | What::Stack => assert!(f.write && !sealed),
-                    What::Info | What::Rate => assert!(sealed && !f.write && !f.run),
+                    What::Info => assert!(sealed && !f.write && !f.run),
+                    // The kernel's own: its capability reads and
+                    // revokes and no more.
+                    What::Rate => {
+                        assert!(!sealed && !f.write && !f.run);
+                        assert_eq!(
+                            c.rights,
+                            columen_abi::Rights::READ.union(columen_abi::Rights::REVOKE)
+                        );
+                    }
                     What::TrapPage => assert!(sealed && f.run),
                     _ => {}
                 }
@@ -7454,8 +7469,10 @@ fn the_root_task_is_handed_the_registers_of_devices_and_configuration_space_in_p
     for index in t.free_slots.0..t.free_slots.1 {
         assert!(slot_of(index).is_none(), "{index}");
     }
-    // The slot at the empty ones' end is the IrqControl's, and the
-    // one after it the last range's.
+    // The slot at the empty ones' end is the IrqControl's (this
+    // machine says no rate of its time counter, so there is no rate
+    // page before it), and the one after it the last range's.
+    assert_eq!(t.rate, None);
     assert_eq!(t.free_slots.1, t.controls[3]);
     assert_eq!(
         slot_of(t.controls[3]).unwrap().kind,

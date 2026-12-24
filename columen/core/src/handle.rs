@@ -1372,6 +1372,60 @@ mod tests {
     }
 
     #[test]
+    fn the_mark_of_a_published_page_is_under_the_check_word() {
+        let (mut m, cnode) = world();
+        // Only a frame is marked; anything else is never one.
+        assert_eq!(cnode.is_published(&m), Ok(false));
+        assert_eq!(
+            cnode.publish(&mut m, KEYS),
+            Err(Fault::NotAnObject(cnode.at()))
+        );
+        let h = Header::create(
+            &mut m,
+            KEYS,
+            at(0x1f40),
+            NewHeader {
+                kind: ObjectType::Frame,
+                body: at(0x1000),
+                bits: 12,
+                parent: None,
+                born: 3,
+                device: false,
+                zeroed: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(h.is_published(&m), Ok(false));
+        let word = h.at().word(crate::layout::header::EXECUTORS_WORD).unwrap();
+        // The mark set by anything but `publish` is a header that
+        // does not verify.
+        let open = m.load(word).unwrap();
+        let marked = crate::layout::header::PUBLISHED.set(open, 1).unwrap();
+        m.store(word, marked).unwrap();
+        assert_eq!(
+            Header::from_link(&m, KEYS, h.at().raw()),
+            Err(Fault::NotAnObject(h.at()))
+        );
+        assert_eq!(Header::found(&m, KEYS, h.at()), Ok(None));
+        m.store(word, open).unwrap();
+        h.publish(&mut m, KEYS).unwrap();
+        assert_eq!(h.is_published(&m), Ok(true));
+        assert_eq!(Header::from_link(&m, KEYS, h.at().raw()), Ok(h));
+        assert_eq!(Header::found(&m, KEYS, h.at()), Ok(Some(h)));
+        // The count beside it is counted as before, and the mark
+        // stays.
+        h.set_executors(&mut m, 5).unwrap();
+        assert_eq!((h.executors(&m), h.is_published(&m)), (Ok(5), Ok(true)));
+        h.set_executors(&mut m, 0).unwrap();
+        // And the mark cleared is caught the same way.
+        m.store(word, open).unwrap();
+        assert_eq!(
+            Header::from_link(&m, KEYS, h.at().raw()),
+            Err(Fault::NotAnObject(h.at()))
+        );
+    }
+
+    #[test]
     fn a_seal_is_under_the_check_word() {
         let (mut m, cnode) = world();
         // Only a frame is sealed or asked whether it is.
