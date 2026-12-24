@@ -1111,11 +1111,17 @@ median, 95th, 99th, longest):
 | game B beside game A | 221: 108 007, 197 730, 248 277, 260 134 | 103 338 median | 4 700 median, 7 333 longest |
 
 One run on a CPU, so still not a product number. Game B's tail is two
-executors sharing four processors. What it leaves open is a design choice:
-the executor's shipped manifest says `cpu = 100` too, and a CPU executor
-under any limit below its thread count will be stopped the same way. Either
-its share matches the threads it draws with, or the broker tells it its
-share and the backend sizes its threads to that.
+executors sharing four processors.
+
+Lifting the limit is not the answer for a shipped executor, whose manifest
+says `cpu = 100` so that one app's drawing cannot take the machine. So the
+executor keeps to its share instead (`aqueduct-gpu-host/src/share.rs`): a
+jailed worker reads `[resources] cpu` from its own bundle's manifest, which
+is its root, and the CPU backend draws with one thread for each whole
+processor the share covers, at least one. `--cpu-share PERCENT` states it by
+hand. The gate gives the executor `cpu = 200` and the worker `cpu = 100`
+again, and checks that every executor said two threads and that no frame of
+the launched game took a second. Not yet run on a guest.
 
 Three things the first runs found, which any bundle of this kind will meet:
 Opifex installs no program a manifest does not name (the executor names its

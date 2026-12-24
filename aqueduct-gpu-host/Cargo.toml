@@ -64,6 +64,10 @@ sha2           = "0.10"
 # pre-split stripe slices Just Works in safe Rust.
 rayon          = "1"
 
+# The executor reads its own bundle manifest for its CPU share
+# (src/share.rs).
+portcullis-toml = { path = "../portcullis/portcullis-toml" }
+
 # Phase 2.9: shader_tool `verify-bundle` parses bundle manifest.json
 # files. serde_json is the standard light JSON parser; adds <100 KB
 # to the binary.
