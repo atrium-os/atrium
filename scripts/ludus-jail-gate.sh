@@ -20,7 +20,7 @@ kit=${1:?usage: ludus-jail-gate.sh ABSOLUTE_KIT_DIRECTORY}
 case "$kit" in /*) ;; *) exit 2;; esac
 cd "$kit"
 . ./gate.sh
-gate_begin ludus-jails 10
+gate_begin ludus-jails 11
 
 # A disposable guest that has the jail stack but was never given a desktop
 # seat lacks the accounts and the directories the gate uses. The host driver
@@ -52,7 +52,9 @@ if [ "${LUDUS_GATE_DISPOSABLE:-0}" = 1 ] && [ "$(id -u)" = 0 ]; then
     printf 'atriumdev\n' >/atrium/sockets/ostiarius/active-session
     if ! pgrep -x portcullisd >/dev/null 2>&1; then
         rm -f /atrium/sockets/portcullis/portcullis.sock
-        daemon -f -o /var/log/atrium/portcullisd-ludus.log /usr/local/bin/portcullisd
+        # Detached from this shell's descriptors, or the session that ran the
+        # gate would not end while the broker lives.
+        daemon -f -o /var/log/atrium/portcullisd-ludus.log /usr/local/bin/portcullisd </dev/null >/dev/null 2>&1 3>&-
         waited=0
         while [ ! -S /atrium/sockets/portcullis/portcullis.sock ] && [ "$waited" -lt 20 ]; do
             sleep 1
