@@ -138,7 +138,7 @@ a fuzz target until the tree has cargo-fuzz).
 
 ## 10. As built: P2 (2026-12-24)
 
-`atrium-photos/src/library.rs` and `names.rs`, host-tested (8 tests):
+`atrium-photos/src/library.rs` and `names.rs`, host-tested:
 
 - `walk(root fd)`: every folder opened `openat(O_DIRECTORY | O_NOFOLLOW)`
   relative to the one above, never by path; links counted as left out,
@@ -168,6 +168,6 @@ entries a walk; `open_found` opens a picture for the decoder `O_NOFOLLOW`
 along its path and refuses it unless its identity and size are the walk's
 (PH2-M2); thumbnails are trimmed by `last_shown` in the record, not atime;
 the index read is capped at 256 MiB; shown names also lose U+2028/2029,
-U+FFF9..FFFB and the tag characters. 11 host tests. Still to do with
+U+FFF9..FFFB and the tag characters. 9 host tests. Still to do with
 albums (music.md MU-M2): a record whose inode changed but whose content is
 the same (a restore) is kept.
