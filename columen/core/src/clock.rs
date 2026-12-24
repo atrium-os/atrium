@@ -264,6 +264,16 @@ impl<M: Mem> Kernel<M> {
         self.block_word(self.block(core)?, cb::LATE_BY)
     }
 
+    /// By how many counts the furthest ran past its budget of the
+    /// SchedContexts whose core this is: the counts a charge took
+    /// less what the budget had left.
+    ///
+    /// # Errors
+    /// A fault if there is no such core.
+    pub fn overrun(&self, core: u32) -> Result<u64, Fault> {
+        self.block_word(self.block(core)?, cb::OVERRUN)
+    }
+
     fn timer_insert(&mut self, core: u32, t: Header) -> Result<(), Fault> {
         let block = self.block(core)?;
         let mut timers = Timers { k: self, block };
@@ -706,8 +716,16 @@ impl<M: Mem> Kernel<M> {
         if s.kind(&self.mem)? != ObjectType::SchedContext || self.slice_of(s)?.is_none() {
             return Ok(false);
         }
-        let left = self.sched_load(s, sched::LEFT)?.saturating_sub(used);
+        let had = self.sched_load(s, sched::LEFT)?;
+        let left = had.saturating_sub(used);
         self.sched_store(s, sched::LEFT, left)?;
+        let over = used.saturating_sub(had);
+        if over != 0 {
+            let own = self.block(s.sched_core(&self.mem)?)?;
+            if over > self.block_word(own, cb::OVERRUN)? {
+                self.set_block_word(own, cb::OVERRUN, over)?;
+            }
+        }
         if left != 0 {
             return Ok(false);
         }

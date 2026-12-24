@@ -4150,6 +4150,32 @@ Review of 2de36fe (no High). Asked for and built:
     kept logs (`committed-6f5d6e1/`), to be read at the next run.
     The first group's hold for a device interrupt: 124,871 to
     212,387 counts, none of the 5 million seen on the busy host.
+    **Reviewed 2026-12-24 (of 27e29bc): closed as a measure, not a
+    bound.** Taken: a second word, `OVERRUN` (`Kernel::overrun`):
+    by how much a charge ran past what a budget had left, the most
+    per core, printed beside the other (plant: keep the least, 2
+    kernel tests fail); both stay test measures. The steady 80 µs
+    of the count-down timer is taken for the host's (a one-shot
+    timer under KVM is a host timer with the thread's slack, 50 µs
+    by default; it does not scale with the wait as a wrong rate
+    would): to be tested with the slack set to 1 on Vaahana's
+    processor threads, then written as a quirk.
+  - **C-T-11 (Medium, the reviewer's, open): one entry from a
+    program held the one lock for about 10 ms under KVM** (41 to 45
+    million counts in the image with the IOMMU, five of five runs
+    at 6f5d6e1). Every core's calls and interrupts wait behind such
+    a hold; it comes before C-T-8. What reading the test image
+    found first: the measure took its end after the image wrote its
+    `TEST measured:` lines to the serial line, which it does after
+    letting the lock go, and that image writes three groups of
+    them; the same in the loop of a call that waits. The end is now
+    taken where the lock is let go. Not yet run under KVM again, so
+    it is not known whether that is the whole 10 ms; nor are the
+    7.3 and 16.0 million of run 4 in two other images named. If a
+    hold of that size is left it is named from the log's own line
+    (trap and header) and split; the suspects are a `Retype`'s
+    zeroing under the lock (owed since C18) and a long `Attach`. No
+    bound is raised for it.
   - **C-T-10 (Medium, the reviewer's; built 2026-12-24; closed by
     the reviewer at 1af4715: see hal spec §10x "The page is the
     kernel's own"). From that review, built and not reviewed:
