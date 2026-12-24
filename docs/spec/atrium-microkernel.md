@@ -2179,6 +2179,71 @@ are not to be used with app cells.
   which is out of time after its budget and goes on from the head of the queue
   in its next period.
 
+#### 6.2b The reserve: a passive server left without time (design note of 2026-12-25, step 2; not reviewed, not built)
+
+Step 1 leaves a passive server dead in two cases, and any client can bring
+about either: (a) the receiving half of its `ReplyRecv` comes back
+`Preempted` after the time went back with the answer (finding C-L-3); (b) the
+caller's call ends while the server works on it (a short deadline is enough),
+the time goes back, and the server stops in the middle of the request and
+never comes to receive again. The second is the simpler attack. Both are the
+same fault: a thread that has work to do and no time, with nobody who will
+lend it any. The answer to both is one mechanism, and it needs no message.
+
+- **The reserve.** A thread may have a reserve: a SchedContext of its own that
+  the kernel binds to it only when it is left without time in the middle of
+  something. `Thread.SetReserve` puts a child copy of the SchedContext
+  capability in a slot of the thread object (as its address space and root
+  are held), so the cell that runs in the thread cannot change it. A
+  SchedContext that is some thread's reserve is bound by no call and is never
+  lent; it is one thread's reserve only. The supervisor that starts a passive
+  server gives it a small budget and a period.
+- **When it is bound.** Whenever a thread that has a reserve and no
+  SchedContext would otherwise go on: (i) lent time is taken from it while it
+  is not waiting (step 1's return of the time, or the unbinding of lent
+  time); (ii) a wait of its own ends while it has none (the answer to a call
+  it made further down, a deadline, a cancellation); (iii) its receive comes
+  back `Preempted`. Not when it waits to receive: that is the passive state.
+- **When it is unbound.** When the thread comes to wait in a receive; and at a
+  meeting in its receive with a caller that has time, where the reserve is
+  taken off first and the caller's time is lent as in step 1. So a server
+  that finishes a dead request on its reserve and goes back to `ReplyRecv`
+  is passive again with the next caller.
+- **Never lent.** A `Call` by a thread that runs on its reserve, meeting a
+  receiver with no time, is refused at the meeting with the caller's error
+  `NotConfigured` (a queued caller is sent away with it). Calls to servers
+  with their own time go through.
+- **What the server sees.** Nothing new. It goes on where it was, more
+  slowly; its `Reply` for the request that died fails with `PeerGone`, or the
+  reply half of `ReplyRecv` reports it and the receive half goes on. A server
+  whose time is merely out of budget for this period (the caller's budget,
+  lent) waits for the refill like any thread; the caller's remedy is its own
+  deadline, which leads to (i).
+- **Case (a), bounded.** The retried receive runs on the reserve. Sending
+  callers away is kernel work in that thread's entries and is charged to the
+  reserve like all of its running; out of budget, the thread stops until the
+  next period and goes on from the head of the queue, and each caller sent
+  away is committed when it is done. A good caller behind N unservable ones is
+  reached after at most N divided by the per-entry bound entries.
+- **What a client can still do.** Make the server finish one request on its
+  reserve: the next callers wait for that request at the reserve's rate. That
+  is the bounded inversion of §6.2 (one request), now at a slower rate chosen
+  by the supervisor. A server that must drop a dead request at once needs to
+  be told; the timeout message of §6.2 would do that and is left for a later
+  step, since nothing stays dead without it.
+- **A thread without a reserve** behaves as in step 1 and stays under the
+  gate.
+- **Tests to write.** Model and kernel in lockstep with reserves in the
+  three-core walk (a count of each of the three bindings, of the unbinding at
+  a meeting, and of the refused onward call). Host test through the traps:
+  the caller's deadline passes mid-request, the server finishes on its
+  reserve, its reply fails, it serves the next caller on that caller's time.
+  The reviewer's test: ten times the per-entry bound of unservable callers
+  ahead of a good caller, which is served within a bounded number of the
+  reserve's periods. Boot case under KVM.
+- **Gate C-L-3 closes** for servers with a reserve when this is built and
+  reviewed.
+
 ### 6.3 Notifications
 
 A word of event bits. `Signal` never blocks. Interrupts, ring doorbells, timers and
