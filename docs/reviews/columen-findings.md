@@ -4217,6 +4217,18 @@ Review of 2de36fe (no High). Asked for and built:
     for a timer that is not a deadline timer, and is written as a
     quirk of that hypervisor; a real processor's own count-down
     timer is on the list of what a real machine owes.
+    **Reviewed 2026-12-24 (of 2726d50): lowered to Low, open.**
+    Asked and built (6e5f9a6): the kernel's work beside its
+    longest hold (bytes zeroed, counted by the hal's memory in a
+    test image; looks of a waiting call), and a case of the root
+    test that retypes the largest frame. Under KVM at 0429c55 (five
+    runs, 186 of 186): the 2 MiB `Retype` holds the lock 0.20 to
+    0.25 ms on the quiet host, the longest entry in every boot;
+    under the reviewer's 1 ms, so zeroing in preempted steps waits
+    and the number stands in kernel spec §8 as the worst hold a
+    program can cause. The count told the host's time from the
+    kernel's in two loaded boots (1.6 and 2.0 million counts for
+    4,288 bytes zeroed). Not reviewed.
   - **C-T-10 (Medium, the reviewer's; built 2026-12-24; closed by
     the reviewer at 1af4715: see hal spec §10x "The page is the
     kernel's own"). From that review, built and not reviewed:

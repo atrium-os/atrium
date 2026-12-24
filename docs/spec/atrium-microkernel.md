@@ -1970,6 +1970,17 @@ current period. The compositor and audio get guaranteed budgets. Laminar's contr
 Moderamen's game mode become user-space policy that sets budgets and priorities. The
 kernel has no tick: each core's timer is set for its next real deadline.
 
+**The worst hold of the kernel's lock a program can cause, as measured
+(2026-12-24, review finding C-T-11).** One `Untyped.Retype` of the largest frame,
+2 MiB, zeroed with the lock held: 0.20 to 0.25 ms under KVM on a quiet host
+(862,444 to 1,083,852 counts at 4.4 thousand million a second, 13 boots), every
+other entry of the boot test below it. Every core's calls and interrupts, and so
+every deadline, can be late by that much on top of the 19 to 47 µs a deadline is
+late on an idle core. It is a hypervisor's number; the bare machine's is owed
+(hardware layer spec §5d). Zeroing in steps that can be preempted, with the
+progress committed in the first locked step, is the design for when this number
+is too large; it is not built.
+
 ### 8.1 Time for programs: a design note (2026-12-23; reviewed, no High; built for `Wait` in the model, the kernel code and the hardware layer; the rate page built 2026-12-24)
 
 Shankar asked what a program that needs timing gets from the kernel. This is the

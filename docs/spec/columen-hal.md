@@ -4159,6 +4159,17 @@ layer gives it the time and one timer for each core.
   357,876 counts in ten boots), with the host's timer slack at 50 µs or at 1 ns
   alike; a deadline timer does not, and with the slack at 1 ns it comes 5 to 9 µs
   early now and then, which the kernel counts and bears.
+  *What the kernel did in its longest hold* (0429c55, five runs under KVM, 186 of
+  186 each; `committed-0429c55/`): the test image says beside the hold the bytes
+  the kernel had zeroed for that entry and how often the call had looked for other
+  cores' answers, and the test program retypes the largest frame, 2 MiB. On the
+  quiet host (three runs, load 1.4 to 4.0) the longest hold is that `Retype` in
+  every boot, 2,097,344 bytes zeroed, 862,444 to 1,083,852 counts (0.20 to 0.25 ms),
+  once 1,612,556. With the host loaded by others (6.8 and 9.4) two boots had holds
+  of 1.6 and 2.0 million counts by a `Retype` that had zeroed 4,288 bytes: a
+  thread object's worth, which takes 0.13 ms elsewhere, so that time was the
+  host's and not the kernel's. That is what the count is for. Timers came early
+  only in those two loaded runs (once per boot, 7,060 to 32,537 counts).
 - **Not built:** `Recv`/`Call`
   deadlines (no such traps yet). A timer for a processor without TSC-deadline
   (review finding C-T-7; built since, §10z). The kernel's time as counter
