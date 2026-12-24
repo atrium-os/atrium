@@ -144,3 +144,28 @@ test for a service uid.
   only on `KeyEventKind::Down`, and add a test that a Repeat Enter leaves the band
   open.
 - **d341f88ba / acb70d6fe, Album exec name.** Nothing to raise.
+
+## LB-M2: `portcullis launch --no-prompt` from any unjailed process as the person (2026-12-24)
+
+Found during the Photos P5 run (cf79ad27f). After LB-H1, `may_launch`
+lets `bypass_policy` through only for a caller that is not in the launch
+registry and is a person (`is_person`: an unregistered uid ≥ 1000 with a
+home). Workspaces and consoles are refused, and that part holds. But
+`handle_launch` with `bypass_policy` skips the whole step 1: the
+per-person grant, the manifest signature (`manifest_trust::verify`) and,
+with them, the restricted-capability rule. So any process that runs
+unjailed as the person's uid can launch any tree at
+`/var/lib/atrium/apps/<id>`, unsigned, with every capability it names,
+including system-only ones, and no sheet. That covers a downloaded binary
+run from the login shell, or a script piped into sh. "The person typed
+it" is not the same as "a process with the person's uid sent it".
+
+**Medium.** Fix:
+- Gate `bypass_policy` on a root-owned developer-mode switch: off by
+  default, turned on through a Sigillum sheet in Settings, and logged.
+- Even in developer mode, keep the restricted (system-only) capability
+  rule and refuse those capabilities to an app that is not
+  `installed_by_system`.
+- Test: with dev mode off, `--no-prompt` from the person's uid is refused.
+  With dev mode on, a manifest naming a system-only capability is still
+  refused.
