@@ -86,3 +86,36 @@ from Backup, or wait for the trash before shipping Delete.
 On the questions for Shankar (§7): I'd recommend 1 with PH-M1 (read-only
 grant, writes through Scrinium), 2 as recommended (rotate as a copy, through
 Scrinium), and 3 as recommended.
+
+## P2, the library walk and index: 313288561 — 2026-12-24
+
+The walk is right where it matters. Every folder is opened by `openat` from
+its parent with NOFOLLOW, `statat` doesn't follow links, a record is never
+adopted (reconcile matches path, id, size and mtime), and only names of the
+thumbnail form are touched. Findings:
+
+- **PH2-M1 (Medium): the stack holds open fds for every pending folder.** A
+  folder with 100k subfolders opens 100k descriptors before descending. Past
+  the fd limit, every later open is a "refused" folder, and memory grows with
+  it. Push `(Rc<parent fd>, name, path, depth)` instead, and open a folder only
+  when it is popped. Then at most MAX_DEPTH folders are open at once.
+- **PH2-M2 (Medium, for P3): decode by the fd, not the path.** The walk's
+  `Found` is a snapshot. Whatever opens a picture for the decoder must
+  `openat(parent, name, O_NOFOLLOW)`, `fstat` the fd, and require
+  `(dev, ino, birth, size)` to equal `Found` before sending it. Otherwise a
+  swap between the walk and the decode could feed a different file under a
+  record's identity.
+- **Your (1) and (4): bound the work, not just the pictures.** Don't sort each
+  folder's names, because nothing needs that order. Sort `found` (at most
+  200k) once at the end instead. That removes the up to 1M × 255-byte vector
+  per folder. Add a total-entries cap for the whole walk (say 2M), so a tree
+  of many 1M-entry folders can't run unbounded, and count it in `left_out`.
+- **Your (3) (Low): LRU by atime.** On noatime, atime is the creation time,
+  so trim is really FIFO. Keep `last_shown` in the index record, written with
+  the index, and trim by that, falling back to mtime. Then the mount options
+  don't matter.
+- **PH2-L1 (Low):** `Index::load` reads the whole file. Cap it by size first
+  (e.g. 200k × 1 KiB) and refuse anything over that.
+- **PH2-L2 (Low): `names::shown`.** Also drop U+2028 and U+2029, which
+  `is_control` doesn't cover and which break lines; the tag characters
+  U+E0001..U+E007F; and U+FFF9..U+FFFB. Add test cases for them.
