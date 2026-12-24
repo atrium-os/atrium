@@ -34,6 +34,14 @@ if [ "${LUDUS_GATE_DISPOSABLE:-0}" = 1 ] && [ "$(id -u)" = 0 ]; then
     done
     install -d -o root -g wheel -m 0755 /etc/atrium /etc/atrium/publishers
     [ -e /etc/atrium/policy.toml ] || install -o root -g wheel -m 0644 /dev/null /etc/atrium/policy.toml
+    # Installed but not started at boot: start the stack in its order.
+    for service in atrium-jaild atrium-volumes atrium-portcullisd-daemon; do
+        [ -x "/usr/local/etc/rc.d/$service" ] || continue
+        service "$service" status >/dev/null 2>&1 && continue
+        sysrc -q "$(printf %s "$service" | tr - _)_enable=YES" >/dev/null
+        service "$service" start >"$kit/start-$service.log" 2>&1 || true
+        sleep 2
+    done
 fi
 
 # What this guest has, before anything is required of it: one run on a
@@ -45,6 +53,7 @@ need portcullis 'command -v portcullis'
 need opifex 'command -v opifex'
 need portcullisd 'service atrium-portcullisd-daemon status'
 need jaild 'service atrium-jaild status'
+need volumes 'service atrium-volumes status'
 need racct 'test "$(sysctl -n kern.racct.enable)" = 1'
 need user-atriumdev 'id -u atriumdev'
 need user-_frescod 'test "$(id -u _frescod)" = 65010'
@@ -59,7 +68,7 @@ for name in ludus-worker ludus-yard ludus-gate-host; do
 done
 { uname -a; freebsd-version -u; id; pgrep -lf 'portcullisd|jaild|frescod|volumes' || true
   for s in atrium-jaild atrium-volumes atrium-portcullisd-daemon; do service "$s" status 2>&1 || true; done
-  df -h / 2>&1 || true
+  df -h / 2>&1 || true; sysrc -a 2>&1 | grep -i atrium || true; tail -5 "$kit"/start-*.log 2>&1 || true
   ls -la /etc/atrium 2>&1 || true; ls /usr/local/bin 2>&1 | head -80; } >"$kit/inventory.txt" 2>&1 || true
 [ -z "$lacks" ] || gate_abort "the guest is not ready for the jail gate; it lacks:$lacks (see $kit/inventory.txt)"
 ok "commissioned guest: Portcullis, jaild, Opifex, RACCT, the users, a software Vulkan and the kit"
