@@ -1436,10 +1436,10 @@ impl Drop for SecretBytes {
 }
 
 /// RAII wrapper that scrubs a UTF-8 string with [`zeroize_bytes`] on drop.
-struct SecretString(String);
+pub(crate) struct SecretString(pub(crate) String);
 
 impl SecretString {
-    fn as_str(&self) -> &str {
+    pub(crate) fn as_str(&self) -> &str {
         &self.0
     }
 }
@@ -1580,6 +1580,23 @@ pub fn run_first_boot_cli(
     recovery_out: Option<&Path>,
     backend: &dyn OobeEnrollmentBackend,
 ) -> Result<(), String> {
+    run_first_boot_cli_with(oobe_file, passcode_file, recovery_out, None, backend)
+}
+
+/// As [`run_first_boot_cli`]; with `recovery_in` (a restore from a backup
+/// disk, backup.md §15.7 step 5) the account is sealed with that existing
+/// recovery key, which arcad's held restore requires, and no new key is
+/// made or shown.
+pub fn run_first_boot_cli_with(
+    oobe_file: &Path,
+    passcode_file: &Path,
+    recovery_out: Option<&Path>,
+    recovery_in: Option<&Path>,
+    backend: &dyn OobeEnrollmentBackend,
+) -> Result<(), String> {
+    if recovery_in.is_some() && recovery_out.is_some() {
+        return Err("--recovery-out does not go with an existing recovery key".into());
+    }
     let cfg = read_oobe_pending(oobe_file)
         .map_err(|e| format!("read oobe-pending {}: {e}", oobe_file.display()))?;
 
@@ -1606,6 +1623,19 @@ pub fn run_first_boot_cli(
                 ));
             }
         }
+    }
+
+    if let Some(rin) = recovery_in {
+        let code = SecretString(read_secret_file(rin, MAX_RECOVERY_FILE_BYTES, true)?);
+        let code = code.as_str().trim();
+        let _check = decode_recovery_code(code).map_err(|e| format!("invalid recovery code: {e}"))?;
+        drop(_check);
+        backend.seal_vault(&cfg.username, pass.as_str(), code)?;
+        drop(pass);
+        remove_oobe_pending(oobe_file)
+            .map_err(|e| format!("vault sealed, but failed to remove {}: {e}", oobe_file.display()))?;
+        println!("RESTORE_SEALED user={}", cfg.username);
+        return Ok(());
     }
 
     let secret = RecoverySecret::generate()

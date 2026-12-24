@@ -15,6 +15,7 @@ name = "atrium-oobe"
 path = "src/main.rs"
 
 [dependencies]
+arcad           = { path = "../arca/arcad" }
 atrium-chrome   = { path = "../atrium-chrome" }
 atrium-fde      = { path = "../atrium-fde" }
 fresco-client   = { path = "../fresco-client" }
@@ -23,6 +24,9 @@ libc            = "0.2"
 ostiarius         = { path = "../portcullis/ostiarius" }
 pergola           = { path = "../pergola" }
 portcullis-policy = { path = "../portcullis/portcullis-policy" }
+
+[dev-dependencies]
+tempfile = "3"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

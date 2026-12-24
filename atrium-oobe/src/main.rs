@@ -16,7 +16,7 @@ use std::process::ExitCode;
 use atrium_oobe::boot_decide::run_gpu_boot_decide;
 use atrium_oobe::cli::{parse_args, CliError, Command, USAGE};
 use atrium_oobe::first_boot::{
-    run_first_boot_cli, run_first_boot_oobe, run_recover_cli, DemoEnrollmentBackend,
+    run_first_boot_cli_with, run_first_boot_oobe, run_recover_cli, DemoEnrollmentBackend,
     OstiariusEnrollmentBackend,
 };
 use atrium_oobe::gpu_trial_sheet::{
@@ -93,22 +93,25 @@ fn main() -> ExitCode {
             oobe_file,
             passcode_file,
             recovery_out,
+            recovery_in,
             demo,
         } => {
             let res = if demo {
                 let backend = DemoEnrollmentBackend::new();
-                run_first_boot_cli(
+                run_first_boot_cli_with(
                     &oobe_file,
                     &passcode_file,
                     recovery_out.as_deref(),
+                    recovery_in.as_deref(),
                     &backend,
                 )
             } else {
                 let backend = OstiariusEnrollmentBackend::from_env();
-                run_first_boot_cli(
+                run_first_boot_cli_with(
                     &oobe_file,
                     &passcode_file,
                     recovery_out.as_deref(),
+                    recovery_in.as_deref(),
                     &backend,
                 )
             };
@@ -116,6 +119,30 @@ fn main() -> ExitCode {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("atrium-oobe --first-boot-cli failed: {e}");
+                    ExitCode::from(EXIT_ERROR as u8)
+                }
+            }
+        }
+        Command::RestoreBegin { disk, recovery_file, oobe_file } => {
+            let link = arcad::client::SetupLink::new(
+                std::env::var("ARCA_SETUP_SOCKET").unwrap_or_else(|_| arcad::client::SETUP_SOCKET.into()),
+            );
+            match atrium_oobe::restore::run_restore_begin_cli(&disk, &recovery_file, &oobe_file, &atrium_oobe::restore::System::default(), &link) {
+                Ok(_) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("atrium-oobe --restore-begin failed: {e}");
+                    ExitCode::from(EXIT_ERROR as u8)
+                }
+            }
+        }
+        Command::RestoreEnd => {
+            let link = arcad::client::SetupLink::new(
+                std::env::var("ARCA_SETUP_SOCKET").unwrap_or_else(|_| arcad::client::SETUP_SOCKET.into()),
+            );
+            match link.end() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("atrium-oobe --restore-end failed: {e:?}");
                     ExitCode::from(EXIT_ERROR as u8)
                 }
             }

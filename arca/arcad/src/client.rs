@@ -226,3 +226,73 @@ impl VestibulumLink {
         Ok(b.as_ref()[0])
     }
 }
+
+/// Setup's side of a restore from a backup disk (backup.md §15.7 steps
+/// 2 to 6), on arcad's setup socket: root only, before any account.
+pub struct SetupLink {
+    pub socket: PathBuf,
+}
+
+/// The default setup socket (arcad's `ARCA_SETUP_SOCKET`).
+pub const SETUP_SOCKET: &str = "/var/run/arca-setup/arcad-setup.sock";
+
+impl SetupLink {
+    pub fn new(socket: impl Into<PathBuf>) -> Self {
+        SetupLink { socket: socket.into() }
+    }
+
+    fn call(&self, opc: u16, body: &[u8]) -> Result<(u8, arca_store::secret::LockedBuf), ClientError> {
+        let mut s = UnixStream::connect(&self.socket)?;
+        s.set_read_timeout(Some(Duration::from_secs(30)))?;
+        proto::write_request(&mut s, opc, body)?;
+        Ok(proto::read_reply(&mut s)?)
+    }
+
+    /// RS_BEGIN: the typed recovery key and the disk's superblock fields
+    /// (1 to 8 slots of [`crate::horreum::SLOT_LEN`]). `Refused(WRONG_ROOT)`:
+    /// no slot on the disk opens with this key.
+    pub fn begin(&self, recovery: &[u8; 32], disk: &[u8; 16], key_id: &[u8; 16], slots: &[[u8; crate::horreum::SLOT_LEN]]) -> Result<(), ClientError> {
+        let n = u8::try_from(slots.len()).ok().filter(|n| (1..=8).contains(n)).ok_or(ClientError::Refused(status::MALFORMED))?;
+        let mut w = Writer::new();
+        w.raw(recovery);
+        w.raw(disk);
+        w.raw(key_id);
+        w.u8(n);
+        for s in slots {
+            w.raw(s);
+        }
+        let st = self.call(proto::rs_op::RS_BEGIN, &w.buf);
+        // The body held the recovery key.
+        w.buf.iter_mut().for_each(|b| *b = 0);
+        match st?.0 {
+            status::OK => Ok(()),
+            st => Err(ClientError::Refused(st)),
+        }
+    }
+
+    /// RS_ENVELOPE: one `.horreum/<group>.key`; arcad answers whose it is.
+    pub fn envelope(&self, disk: &[u8; 16], group: u64, bytes: &[u8]) -> Result<(String, String), ClientError> {
+        let mut w = Writer::new();
+        w.raw(disk);
+        w.u64(group);
+        w.bytes(bytes);
+        match self.call(proto::rs_op::RS_ENVELOPE, &w.buf)? {
+            (status::OK, b) => {
+                let mut r = Reader::new(b.as_ref());
+                let user = r.str(255).map_err(|_| ClientError::Derive)?.to_string();
+                let persona = r.str(255).map_err(|_| ClientError::Derive)?.to_string();
+                r.end().map_err(|_| ClientError::Derive)?;
+                Ok((user, persona))
+            }
+            (st, _) => Err(ClientError::Refused(st)),
+        }
+    }
+
+    /// RS_END: arcad zeroes what it holds and drops the disk's key.
+    pub fn end(&self) -> Result<(), ClientError> {
+        match self.call(proto::rs_op::RS_END, &[])?.0 {
+            status::OK => Ok(()),
+            st => Err(ClientError::Refused(st)),
+        }
+    }
+}

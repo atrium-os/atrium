@@ -10,6 +10,7 @@ pub mod first_boot;
 pub mod gpu_trial_sheet;
 pub mod oobe_config;
 pub mod provision;
+pub mod restore;
 
 #[cfg(test)]
 mod tests {
@@ -998,6 +999,7 @@ cross_persona_crossing = false
                 oobe_file: PathBuf::from("/var/db/atrium/oobe-pending.toml"),
                 passcode_file: PathBuf::from("/tmp/pass"),
                 recovery_out: Some(PathBuf::from("/tmp/rec")),
+                recovery_in: None,
                 demo: false,
             }
         );
@@ -1016,6 +1018,7 @@ cross_persona_crossing = false
                 oobe_file: PathBuf::from("/tmp/oobe.toml"),
                 passcode_file: PathBuf::from("/tmp/pass"),
                 recovery_out: None,
+                recovery_in: None,
                 demo: true,
             }
         );
@@ -1223,6 +1226,53 @@ cross_persona_crossing = false
         assert!(read_secret_file(&p_bin, MAX_PASSCODE_LEN, true).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_restore_seals_with_the_old_recovery_key_and_shows_no_new_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("restore-seal");
+        let oobe_path = dir.join("oobe-pending.toml");
+        std::fs::write(&oobe_path, "schema = 1\nusername = \"alice\"\nfull_name = \"Alice\"\ntpm_tier_detected = \"M\"\n").unwrap();
+        let pass = dir.join("pass.txt");
+        std::fs::write(&pass, "correct horse battery").unwrap();
+        std::fs::set_permissions(&pass, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let old = ostiarius::recovery::RecoverySecret::generate().unwrap().encode_code().as_str().to_string();
+        let rec = dir.join("rec.txt");
+        std::fs::write(&rec, format!("{old}\n")).unwrap();
+        std::fs::set_permissions(&rec, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let backend = DemoEnrollmentBackend::new();
+        let out = dir.join("out.txt");
+        assert!(crate::first_boot::run_first_boot_cli_with(&oobe_path, &pass, Some(&out), Some(&rec), &backend).is_err());
+        assert!(backend.record().is_none());
+        crate::first_boot::run_first_boot_cli_with(&oobe_path, &pass, None, Some(&rec), &backend).unwrap();
+        assert!(!oobe_path.exists());
+        assert!(!out.exists());
+        // The store answers the old card: it was sealed with that key.
+        let newpass = dir.join("new.txt");
+        std::fs::write(&newpass, "another horse battery").unwrap();
+        std::fs::set_permissions(&newpass, std::fs::Permissions::from_mode(0o600)).unwrap();
+        run_recover_cli("alice", &rec, &newpass, &backend).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_flags_parse_strictly() {
+        assert_eq!(
+            parse_args(["--restore-begin", "--disk", "/dev/da1", "--recovery-file", "/tmp/r", "--oobe-file", "/tmp/o"]).unwrap(),
+            Command::RestoreBegin { disk: PathBuf::from("/dev/da1"), recovery_file: PathBuf::from("/tmp/r"), oobe_file: PathBuf::from("/tmp/o") }
+        );
+        assert_eq!(parse_args(["--restore-end"]).unwrap(), Command::RestoreEnd);
+        assert!(parse_args(["--restore-begin", "--recovery-file", "/tmp/r"]).is_err(), "no disk");
+        assert!(parse_args(["--restore-begin", "--disk", "/dev/da1"]).is_err(), "no key");
+        assert!(parse_args(["--restore-end", "--disk", "/dev/da1"]).is_err());
+        assert!(parse_args(["--first-boot", "--disk", "/dev/da1"]).is_err());
+        assert!(parse_args(["--restore-begin", "--disk", "/dev/da1", "--recovery-file", "/tmp/r", "--demo"]).is_err());
+        assert!(parse_args(["--first-boot-cli", "--oobe-file", "/o", "--passcode-file", "/p", "--recovery-file", "/r", "--recovery-out", "/x"]).is_err());
+        assert!(matches!(
+            parse_args(["--first-boot-cli", "--oobe-file", "/o", "--passcode-file", "/p", "--recovery-file", "/r"]).unwrap(),
+            Command::FirstBootCli { recovery_in: Some(_), recovery_out: None, .. }
+        ));
     }
 
     #[test]

@@ -7,6 +7,10 @@
 //! - `--first-boot [--oobe-file PATH] [--demo]`
 //! - `--first-boot-cli --oobe-file PATH --passcode-file PATH [--recovery-out PATH] [--demo]`
 //! - `--recover-cli --user NAME --recovery-file PATH --new-passcode-file PATH [--demo]`
+//! - `--restore-begin --disk DEV --recovery-file PATH [--oobe-file PATH]`
+//! - `--restore-end`
+//! - `--first-boot-cli` takes `--recovery-file PATH` too: seal with that
+//!   existing recovery key (a restore) instead of a new one.
 //! - `--provision-account [--oobe-file PATH] [--policy-dir PATH] [--home-base PATH] [--handoff-dir PATH] [--handoff-user NAME] [--no-handoff]`
 
 use std::path::PathBuf;
@@ -47,8 +51,18 @@ pub enum Command {
         oobe_file: PathBuf,
         passcode_file: PathBuf,
         recovery_out: Option<PathBuf>,
+        /// A restore (backup.md §15.7): seal with this recovery key.
+        recovery_in: Option<PathBuf>,
         demo: bool,
     },
+    /// Mode 7: setup's half of a restore from a backup disk (root).
+    RestoreBegin {
+        disk: PathBuf,
+        recovery_file: PathBuf,
+        oobe_file: PathBuf,
+    },
+    /// Mode 7b: end a begun restore (arcad zeroes what it holds).
+    RestoreEnd,
     /// Mode 5: Headless vault recovery CLI using a 6×5 Crockford recovery code.
     RecoverCli {
         user: String,
@@ -132,6 +146,8 @@ enum Mode {
     FirstBootCli,
     RecoverCli,
     ProvisionAccount,
+    RestoreBegin,
+    RestoreEnd,
 }
 
 /// Usage text for `--help`.
@@ -143,8 +159,10 @@ USAGE:
   atrium-oobe --gpu-trial [--driver NAME] [--state PATH] [--demo]
   atrium-oobe --gpu-trial-arm --driver <NAME> [--state PATH]
   atrium-oobe --first-boot [--oobe-file PATH] [--demo]
-  atrium-oobe --first-boot-cli --oobe-file PATH --passcode-file PATH [--recovery-out PATH] [--demo]
+  atrium-oobe --first-boot-cli --oobe-file PATH --passcode-file PATH [--recovery-out PATH | --recovery-file PATH] [--demo]
   atrium-oobe --recover-cli --user NAME --recovery-file PATH --new-passcode-file PATH [--demo]
+  atrium-oobe --restore-begin --disk DEV --recovery-file PATH [--oobe-file PATH]
+  atrium-oobe --restore-end
   atrium-oobe --provision-account [--oobe-file PATH] [--policy-dir PATH] [--home-base PATH] [--handoff-dir PATH] [--handoff-user NAME] [--no-handoff]
   atrium-oobe --help
 
@@ -212,6 +230,7 @@ where
     let mut handoff_user: Option<String> = None;
     let mut no_handoff = false;
     let mut demo = false;
+    let mut disk: Option<PathBuf> = None;
 
     let mut iter = args.into_iter();
     while let Some(raw) = iter.next() {
@@ -313,12 +332,49 @@ where
             "--demo" => {
                 demo = true;
             }
+            "--restore-begin" => {
+                if mode.replace(Mode::RestoreBegin).is_some() {
+                    return Err(CliError::ConflictingModes);
+                }
+            }
+            "--restore-end" => {
+                if mode.replace(Mode::RestoreEnd).is_some() {
+                    return Err(CliError::ConflictingModes);
+                }
+            }
+            "--disk" => {
+                disk = Some(next_non_empty_path(&mut iter, "--disk")?);
+            }
             other => return Err(CliError::UnknownFlag(other.to_string())),
         }
     }
 
+    if disk.is_some() && mode != Some(Mode::RestoreBegin) {
+        return Err(CliError::FlagNotAllowedForMode("--disk"));
+    }
+    if matches!(mode, Some(Mode::RestoreBegin | Mode::RestoreEnd)) {
+        let none = state_path.is_none() && driver.is_none() && passcode_file.is_none() && recovery_out.is_none()
+            && user.is_none() && new_passcode_file.is_none() && !demo;
+        if !none {
+            return Err(CliError::FlagNotAllowedForMode("--restore-begin/--restore-end"));
+        }
+        reject_provision_flags(&policy_dir, &home_base, &handoff_dir, &handoff_user, no_handoff)?;
+        if mode == Some(Mode::RestoreEnd) {
+            if disk.is_some() || recovery_file.is_some() || oobe_file.is_some() {
+                return Err(CliError::FlagNotAllowedForMode("--restore-end"));
+            }
+            return Ok(Command::RestoreEnd);
+        }
+        return Ok(Command::RestoreBegin {
+            disk: disk.ok_or(CliError::MissingRequiredFlag("--disk"))?,
+            recovery_file: recovery_file.ok_or(CliError::MissingRequiredFlag("--recovery-file"))?,
+            oobe_file: oobe_file.unwrap_or_else(resolve_default_oobe_pending_path),
+        });
+    }
+
     match mode {
         None => Err(CliError::MissingMode),
+        Some(Mode::RestoreBegin | Mode::RestoreEnd) => unreachable!("answered above"),
         Some(Mode::GpuBootDecide) => {
             if driver.is_some() {
                 return Err(CliError::FlagNotAllowedForMode("--driver"));
@@ -447,8 +503,8 @@ where
             if user.is_some() {
                 return Err(CliError::FlagNotAllowedForMode("--user"));
             }
-            if recovery_file.is_some() {
-                return Err(CliError::FlagNotAllowedForMode("--recovery-file"));
+            if recovery_file.is_some() && recovery_out.is_some() {
+                return Err(CliError::FlagNotAllowedForMode("--recovery-out"));
             }
             if new_passcode_file.is_some() {
                 return Err(CliError::FlagNotAllowedForMode("--new-passcode-file"));
@@ -462,6 +518,7 @@ where
                 oobe_file,
                 passcode_file,
                 recovery_out,
+                recovery_in: recovery_file,
                 demo,
             })
         }

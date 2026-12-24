@@ -1755,5 +1755,40 @@ and refuses a group id already present. (d) As designed.
   again and one bound item, done needs a bind, another group key
   refuses. The VM check must reboot after a restore and read a restored
   file (review).
-- Next: setup's screens and calls (atrium-oobe), the restore press after
-  login that clears `restore_pending`, then B4d.
+- Next: the restore press after login that clears `restore_pending`,
+  then B4d.
+
+### 15.9 B4c as built: setup's half (2026-12-24)
+
+Headless first; the setup screens call the same functions.
+
+- `atrium-oobe --restore-begin --disk DEV --recovery-file F [--oobe-file
+  F]`, as root (`src/restore.rs`). It refuses a machine whose passwd has
+  any account from uid 1000 up other than the one this setup makes
+  (oobe-pending's user, since `--provision-account` may run first;
+  arcad's mark and empty store are the gate that holds). It reads the two
+  superblock copies (copy B when A isn't a backup disk's) and takes the
+  type 4 slots only; a disk without one says it restores only on the
+  computer that made it. RS_BEGIN with the expanded card, then a
+  read-only `nosuid,noexec` nmount at a fresh 0700 directory under the
+  root-only `/var/db/atrium/restore`, `.horreum/<group>.key` read with
+  O_NOFOLLOW (decimal ids only, so half-written temporaries are skipped;
+  root's own directory; at most 64, each at most `ENVELOPE_MAX`), unmount,
+  then RS_ENVELOPE each. An envelope sealed to another recovery key
+  (another person on a shared disk) is skipped. The backups must be
+  oobe-pending's user's. Any failure after RS_BEGIN sends RS_END. Prints
+  `RESTORE_BEGUN user=<u> personas=<a,b>`.
+- `atrium-oobe --first-boot-cli ... --recovery-file F`: seals the account
+  with that existing card (arcad's held restore requires it), shows no
+  new one, and prints `RESTORE_SEALED`. arcad imports the restored keys
+  at that V_CREATE and ends the restore.
+- `atrium-oobe --restore-end`: cancel.
+- `arcad::client::SetupLink` is the setup socket's client.
+- Tests: `restore.rs` (6: header slots and copy B, passwd, envelope
+  names, begin with another person's key skipped, someone else's or the
+  wrong key ends the restore, another account never begins; run on Linux
+  in a scratch crate, since atrium-oobe's tree needs FreeBSD), and
+  `lib.rs` (sealing with the old card answers it at recovery; strict
+  flags), built for FreeBSD and run there.
+- Not yet: the setup screens (pick the disk, type the card, "<disk>
+  becomes this computer's backup disk for …" with the B4-L1 note).
