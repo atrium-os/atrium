@@ -222,6 +222,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if r.kind != Some(Kind::Reply) {
             return None;
         }
-        r.lent.map(|(sched, _)| (sched, r.outer.map(|(outer, _)| outer)))
+        r.lent
+            .map(|(sched, _)| (sched, r.outer.map(|(outer, _)| outer)))
     }
 }

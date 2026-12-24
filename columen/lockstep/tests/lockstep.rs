@@ -2684,7 +2684,8 @@ impl World {
                     );
                     assert_eq!(
                         h.lent_outer(mem, KEYS).unwrap(),
-                        lent.and_then(|(_, outer)| outer).map(|r| self.headers[&r.0]),
+                        lent.and_then(|(_, outer)| outer)
+                            .map(|r| self.headers[&r.0]),
                         "lent before: {ctx}"
                     );
                 }
@@ -13851,23 +13852,44 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, passive: bool) {
                 let times = w.slots_where(is(Kind::SchedContext));
                 let all = w.slots_where(is(Kind::Thread));
                 let waits = |w: &World, s: &SlotRef| {
-                    let t = w.model.slot_view(*s).ok().and_then(|v| v.cap).map(|c| c.obj);
+                    let t = w
+                        .model
+                        .slot_view(*s)
+                        .ok()
+                        .and_then(|v| v.cap)
+                        .map(|c| c.obj);
                     t.is_some_and(|t| matches!(w.model.wait_of(t), Some(Wait::Receiving { .. })))
                 };
                 let of = |w: &World, s: &SlotRef| {
-                    let t = w.model.slot_view(*s).ok().and_then(|v| v.cap).map(|c| c.obj);
+                    let t = w
+                        .model
+                        .slot_view(*s)
+                        .ok()
+                        .and_then(|v| v.cap)
+                        .map(|c| c.obj);
                     let sc = t.and_then(|t| w.model.sched_of(t));
                     times.iter().copied().find(|x| {
-                        w.model.slot_view(*x).ok().and_then(|v| v.cap).map(|c| c.obj) == sc
+                        w.model
+                            .slot_view(*x)
+                            .ok()
+                            .and_then(|v| v.cap)
+                            .map(|c| c.obj)
+                            == sc
                     })
                 };
-                let receivers: Vec<SlotRef> = all.iter().copied().filter(|s| waits(&w, s)).collect();
+                let receivers: Vec<SlotRef> =
+                    all.iter().copied().filter(|s| waits(&w, s)).collect();
                 let theirs = rng.pick(&receivers).and_then(|r| of(&w, &r));
                 let out: Vec<SlotRef> = times
                     .iter()
                     .copied()
                     .filter(|x| {
-                        let sc = w.model.slot_view(*x).ok().and_then(|v| v.cap).map(|c| c.obj);
+                        let sc = w
+                            .model
+                            .slot_view(*x)
+                            .ok()
+                            .and_then(|v| v.cap)
+                            .map(|c| c.obj);
                         sc.is_some_and(|sc| w.model.lent_of(sc).is_some())
                     })
                     .collect();
@@ -14014,7 +14036,10 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, passive: bool) {
     println!("of those (signalled from the receiver's own core, a caller met while bits waited): {turns:?}");
     println!("states with a SchedContext lent (at all, two deep or more, bound to nobody): {lent:?}, lent time moved {moved}");
     if only.is_none() && passive {
-        assert!(lent.0 > 0 && lent.1 > 0 && moved > 0, "{lent:?}, moved {moved}");
+        assert!(
+            lent.0 > 0 && lent.1 > 0 && moved > 0,
+            "{lent:?}, moved {moved}"
+        );
     }
     if only.is_none() && bound {
         assert!(turns.0 > 0 && turns.1 > 0, "{turns:?}");

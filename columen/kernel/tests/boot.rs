@@ -6237,7 +6237,10 @@ mod first_cell {
         trap(&mut w, Trap::Recv, (door, reply), &[]);
         assert_eq!(has(&mut w, server), (0, 9));
         // A server with time of its own is lent none.
-        assert_eq!((time(&w, server), time(&w, client)), (Some(own), Some(lent)));
+        assert_eq!(
+            (time(&w, server), time(&w, client)),
+            (Some(own), Some(lent))
+        );
         assert_eq!(w.b.kernel.lent_of(lent), Ok(None));
         trap(&mut w, Trap::ReplyRecv, (reply, door), &[]);
         assert_eq!(on(&w), Some(client));

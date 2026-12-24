@@ -2071,17 +2071,20 @@ fn a_passive_server_runs_on_its_callers_time() {
     // caller that waits meanwhile is met, and lends in its turn.
     // A thread that lacks only time may make that receive.
     let mut q = met.s.clone();
-    q.call(c, slot(w.bx, VIA_C), &[], &[], Accept::ANY, BIG).unwrap();
+    q.call(c, slot(w.bx, VIA_C), &[], &[], Accept::ANY, BIG)
+        .unwrap();
     q.reply(root(REPLY), &[]).unwrap();
     assert_eq!((q.sched_of(a), q.sched_of(b)), (Some(ta), None));
-    q.recv(b, root(EP), root(REPLY), &[], Accept::ANY, BIG).unwrap();
+    q.recv(b, root(EP), root(REPLY), &[], Accept::ANY, BIG)
+        .unwrap();
     q.check().unwrap();
     assert_eq!((q.sched_of(c), q.sched_of(b)), (None, Some(tc)));
     assert_eq!(q.lent_of(tc), Some((1, w.reply)));
     // With nobody to meet it waits, passive as before.
     let mut q = met.s.clone();
     q.reply(root(REPLY), &[]).unwrap();
-    q.recv(b, root(EP), root(REPLY), &[], Accept::ANY, BIG).unwrap();
+    q.recv(b, root(EP), root(REPLY), &[], Accept::ANY, BIG)
+        .unwrap();
     q.check().unwrap();
     assert!(q.sched_of(b).is_none() && q.waiters(w.ep) == 1);
 
@@ -2216,7 +2219,8 @@ fn lent_time_goes_down_a_chain_of_servers_and_comes_back() {
     s.delete(root(card), BIG).unwrap();
     s.check().unwrap();
     assert_eq!(has(&s), [false, true, false]);
-    s.retype(root(MEMORY), Kind::Reply, 0, &[root(card)]).unwrap();
+    s.retype(root(MEMORY), Kind::Reply, 0, &[root(card)])
+        .unwrap();
     s.check().unwrap();
     assert_eq!(s.lent_of(tc), Some((1, w.reply)));
 }

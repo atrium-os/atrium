@@ -7,12 +7,11 @@
     clippy::panic
 )]
 
-use columen_model::{Accept, Error, Kind, ObjId, Progress, SlotRef, State, Wait, MAX_LEND_DEPTH,
-};
+use columen_model::{Accept, Error, Kind, ObjId, Progress, SlotRef, State, Wait, MAX_LEND_DEPTH};
 
 type S = State<64, 64>;
 const BIG: u32 = 1_000_000;
-const DEEP: u16 = MAX_LEND_DEPTH as u16;
+const DEEP: u16 = 8;
 
 fn root(index: u16) -> SlotRef {
     SlotRef {
@@ -42,13 +41,15 @@ const SPACE: u16 = 50;
 /// same call goes through.
 #[test]
 fn a_chain_of_passive_servers_ends_at_the_depth_limit() {
+    assert_eq!(DEEP, u16::from(MAX_LEND_DEPTH));
     let mut s = S::boot_with_sched(24).unwrap();
     let u = S::BOOT_UNTYPED_SLOT;
     let obj = |s: &S, at: u16| -> ObjId { s.cap(root(at)).unwrap().unwrap().obj };
     s.retype(u, Kind::AddressSpace, 0, &[root(SPACE)]).unwrap();
     for i in 0..=DEEP + 1 {
         s.retype(u, Kind::Thread, 0, &[root(thread(i))]).unwrap();
-        s.retype(u, Kind::SchedContext, 0, &[root(time(i))]).unwrap();
+        s.retype(u, Kind::SchedContext, 0, &[root(time(i))])
+            .unwrap();
         s.set_space(root(thread(i)), root(SPACE)).unwrap();
         s.bind_sched(root(thread(i)), root(time(i))).unwrap();
         s.configure_sched(S::sched_control_slot(), root(time(i)), true)
@@ -88,7 +89,7 @@ fn a_chain_of_passive_servers_ends_at_the_depth_limit() {
         assert_eq!(s.sched_of(obj(&s, thread(i + 1))), Some(lent));
         assert_eq!(
             s.lent_of(lent),
-            Some((MAX_LEND_DEPTH.min(i as u8 + 1), obj(&s, card(i + 1))))
+            Some((u8::try_from(i + 1).unwrap(), obj(&s, card(i + 1))))
         );
     }
     // The last of them holds it, and can lend it no further.
