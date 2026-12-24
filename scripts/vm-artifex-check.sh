@@ -215,7 +215,10 @@ for a in $TERM_ID $ART; do V "su -m alice -c 'portcullis policy grant $a' >/dev/
 
 echo "=== frescod"
 V "uname -m | grep -qxE 'arm64|aarch64' || grep -q AVX2 /var/run/dmesg.boot" || { bad "the VM's CPU has no AVX2: cloud-vm.sh down, then ARCH=amd64 sh scripts/cloud-vm.sh up"; echo "artifex: $fails failed"; exit 1; }
-V "mkdir -p /atrium/sockets/fresco; cd $B && env FRESCOD_SPLIT=0 FRESCOD_HEADLESS_PNG=$B/screen FRESCOD_SOCK=/atrium/sockets/fresco/fresco.sock FRESCOD_WM_SOCK=$B/wm.sock \
+# A 1320x750 screen: Artifex's window (1280x720, ui.rs) at (40, 30) fits on
+# it whole, which an APPROVE press needs (frescod counts a window partly off
+# screen as not seen).
+V "mkdir -p /atrium/sockets/fresco; cd $B && env FRESCOD_SPLIT=0 FRESCOD_HEADLESS_OUTPUTS=1320x750 FRESCOD_HEADLESS_PNG=$B/screen FRESCOD_SOCK=/atrium/sockets/fresco/fresco.sock FRESCOD_WM_SOCK=$B/wm.sock \
    FRESCOD_INPUT_SOCK=$B/inject.sock FRESCOD_ACTIVATION_SOCK=$B/activation.sock FRESCOD_SLOT_UIDS=0,65022 FRESCOD_DEV_CAPS=all \
    FRESCOD_INJECT_ACTIVATION=1 FRESCOD_TOKEN_LIFE_MS=${TOKEN_LIFE_MS:-15000} FRESCOD_ACTIVATION_UIDS=0,65042=prompt \
    daemon -f -o $B/frescod.log $B/frescod </dev/null"
