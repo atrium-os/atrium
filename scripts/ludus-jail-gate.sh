@@ -113,7 +113,7 @@ if [ "${LUDUS_GATE_DISPOSABLE:-0}" = 1 ] && [ "$(id -u)" = 0 ]; then
         (cd "$display" && env FRESCOD_SPLIT=0 FRESCOD_HEADLESS_PNG="$display/screen" \
             FRESCOD_SOCK=/atrium/sockets/fresco/fresco.sock FRESCOD_WM_SOCK="$display/wm.sock" \
             FRESCOD_ACTIVATION_SOCK="$display/activation.sock" FRESCOD_INPUT_SOCK="$display/inject.sock" FRESCOD_DEV_CAPS=all \
-            FRESCOD_INJECT_ACTIVATION=1 FRESCOD_ACTIVATION_UIDS=0 FRESCOD_SLOT_UIDS=0,$limen_uid \
+            FRESCOD_INJECT_ACTIVATION=1 FRESCOD_ACTIVATION_UIDS=0 FRESCOD_SLOT_UIDS=0,$limen_uid FRESCOD_START_TRACE=1 \
             daemon -f -o "$display/frescod.log" "$kit/bin/frescod" </dev/null >/dev/null 2>&1 3>&-)
         started="$started frescod"
         waited=0

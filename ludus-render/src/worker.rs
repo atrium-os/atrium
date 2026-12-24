@@ -19,9 +19,10 @@ use crate::{Frame, Renderer};
 /// one, and the bytes sent to the device so far, as three `u64`s.
 pub const STATS: u16 = 8;
 
-/// Ask how long this worker's recent frames took to draw and hand over:
-/// the count measured, then the median, 95th and 99th percentile and the
-/// longest, in microseconds, as five `u64`s.
+/// Ask how long this worker's recent frames took: the count measured, then
+/// the median, 95th and 99th percentile and the longest, in microseconds,
+/// as five `u64`s. Three such groups follow each other: the whole frame,
+/// the drawing alone, and the handing over to whoever shows it.
 pub const TIMES: u16 = 9;
 
 /// How many of the latest frames the worker keeps times for.
@@ -106,6 +107,8 @@ struct Counts {
     version: u64,
     uploaded: u64,
     times: Times,
+    drawing: Times,
+    showing: Times,
 }
 
 /// Draw the newest accepted version, if one is owed, and announce it. A
@@ -128,11 +131,15 @@ fn present<D: Device>(
         Err(Error::Device(what)) => return Err(io::Error::other(what)),
         Err(Error::Unsupported(_) | Error::Invalid(_)) => return Ok(()),
     };
+    let drawn = began.elapsed();
     counts.frames = counts.frames.saturating_add(1);
     counts.version = version;
     counts.uploaded = counts.uploaded.saturating_add(frame.uploaded_bytes);
     on_frame(version, &frame)?;
-    counts.times.note(began.elapsed());
+    let whole = began.elapsed();
+    counts.times.note(whole);
+    counts.drawing.note(drawn);
+    counts.showing.note(whole.saturating_sub(drawn));
     let mut payload = version.to_le_bytes().to_vec();
     payload.extend_from_slice(&counts.frames.to_le_bytes());
     send(stream, FRAME, 0, &payload)
@@ -215,10 +222,9 @@ pub fn serve<D: Device>(
                     payload.extend_from_slice(&counts.uploaded.to_le_bytes());
                     Ok(payload)
                 }
-                TIMES if p.is_empty() => Ok(counts
-                    .times
-                    .summary()
+                TIMES if p.is_empty() => Ok([&counts.times, &counts.drawing, &counts.showing]
                     .iter()
+                    .flat_map(|times| times.summary())
                     .flat_map(|word| word.to_le_bytes())
                     .collect()),
                 // Both forms of commit accept at once here: this worker

@@ -1089,7 +1089,11 @@ Frame times were a median of about 165 ms and a 95th percentile of about
 2.2 s in each play: one run, CPU drawing, a loaded host, so not a
 measurement. The 2 s figure is too regular to be load: the software driver
 showed the same 2 s once a play (§9.9), and here it is one frame in twenty.
-It is not yet explained and is the next thing to look at.
+It is not yet explained and is the next thing to look at. To find it, the
+worker now keeps a frame's time in two parts as well, the drawing and the
+handing over to whoever shows it, and a play prints them as `draw-us` and
+`show-us` beside `frame-us`; the gate's compositor logs each of its own
+frames and saved pictures (`FRESCOD_START_TRACE`).
 
 Three things the first runs found, which any bundle of this kind will meet:
 Opifex installs no program a manifest does not name (the executor names its
