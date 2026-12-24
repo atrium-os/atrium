@@ -159,7 +159,7 @@ pub fn day_words(when: &str) -> String {
 pub fn thumb_answer(w: u32, h: u32, rgba: Vec<u8>, natural: (u32, u32), taken: Option<String>, original: bool, orientation: u8) -> (Facts, Option<Thumb>) {
     let (tw, th, px) = upright(w, h, rgba, orientation);
     let (nw, nh) = if (5..=8).contains(&orientation) { (natural.1, natural.0) } else { natural };
-    let facts = Facts { width: nw, height: nh, taken, original, orientation, refused: None };
+    let facts = Facts { width: nw, height: nh, taken, original, orientation, refused: None, retry: false };
     let t = Thumb::new(tw, th, px);
     let facts = if t.is_none() { Facts { refused: Some("the decoder's answer doesn't add up".into()), ..facts } } else { facts };
     (facts, t)
@@ -496,7 +496,9 @@ impl Run {
     /// own folder for its index and thumbnails.
     pub fn new(view: PhotosView, jobs: mpsc::Sender<Job>, density: f32, root: Option<OwnedFd>, data: Option<PathBuf>) -> Run {
         let index_path = data.as_ref().map(|d| d.join("index"));
-        let index = index_path.as_deref().and_then(|p| Index::load(p).ok()).unwrap_or_default();
+        let mut index = index_path.as_deref().and_then(|p| Index::load(p).ok()).unwrap_or_default();
+        // A refusal by a session that broke is asked again once a start.
+        index.records.retain(|_, r| !r.facts.retry);
         let thumbs = Thumbs { dir: data.map(|d| d.join("thumbs")).unwrap_or_default() };
         Run {
             view, jobs, density, root, index, index_path, thumbs,
@@ -767,7 +769,7 @@ impl Run {
                         self.in_flight = Some(p.clone());
                         let _ = self.jobs.send(Job::Thumb { path: p, file });
                     }
-                    Err(e) => self.thumbed(&p, Facts { refused: Some(format!("can't be opened: {e}")), ..Facts::default() }, None),
+                    Err(e) => self.thumbed(&p, Facts { refused: Some(format!("can't be opened: {e}")), retry: true, ..Facts::default() }, None),
                 }
                 self.generation += 1;
             }

@@ -188,6 +188,24 @@ fn a_picture_the_decoder_refuses_is_a_grey_tile_with_its_name_and_words() {
 }
 
 #[test]
+fn a_refusal_from_a_broken_session_is_asked_again_at_the_next_start_only() {
+    let mut r = Rig::new(&["slow.jpg", "bad.jpg"]);
+    r.walk();
+    let Ok(Job::Thumb { path, .. }) = r.jobs.try_recv() else { panic!() };
+    let retry = path == "slow.jpg";
+    r.run.msg(Msg::Thumbed { path, got: Ok((Facts { refused: Some("timed out".into()), retry, ..Facts::default() }, None)) });
+    r.frame();
+    let Ok(Job::Thumb { path, .. }) = r.jobs.try_recv() else { panic!() };
+    r.run.msg(Msg::Thumbed { path, got: Ok((Facts { refused: Some("not a picture".into()), retry: !retry, ..Facts::default() }, None)) });
+    r.frame();
+    assert!(r.jobs.try_recv().is_err(), "neither asked again in this run");
+    r.run.save();
+    let mut r = r.again();
+    r.walk();
+    assert_eq!(r.thumbs(|_| Ok(None)), ["slow.jpg"], "only the one a broken session refused");
+}
+
+#[test]
 fn a_changed_file_is_decoded_again_and_keeps_one_thumbnail() {
     let mut r = Rig::new(&["a.jpg"]);
     r.walk();

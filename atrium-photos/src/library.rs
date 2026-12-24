@@ -204,6 +204,10 @@ pub struct Facts {
     pub orientation: u8,
     /// The decoder's words when it refused the picture (a grey tile).
     pub refused: Option<String>,
+    /// The refusal came from a session that broke (a crash, a timeout),
+    /// not from the decoder's own judgment: asked again at the next start.
+    #[serde(default)]
+    pub retry: bool,
 }
 
 /// One picture of the index.

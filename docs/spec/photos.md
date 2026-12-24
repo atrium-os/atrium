@@ -226,10 +226,17 @@ the same (a restore) is kept.
 - `atrium-photos/src/ui.rs` (`PhotosView`, `Run`): the timeline newest
   first, by date taken, else change time, in month sections of 160 pt
   tiles; only rows within a screen of the view are drawn, and at most 400
-  thumbnails are held in memory. One thumbnail job in the decoder at a
+  thumbnails are held in memory (400 × 256² × 4 bytes, about 100 MiB at
+  most). One thumbnail job in the decoder at a
   time, the ones on screen before the rest of the queue. A refused picture
   is a grey tile with its shown name and the decoder's words, recorded so
-  it isn't asked again until the file changes. No decoder at all records
+  it isn't asked again until the file changes. A refusal is believed only
+  from a fresh session: the session that refused is ended and the picture
+  asked once more; and a session decodes at most 64 pictures, so a picture
+  that takes the worker over without crashing it speaks for at most 63
+  after it (review P3-L1). A refusal because a session broke (a crash, a
+  timeout) or the file couldn't be opened is recorded with `retry` and
+  asked again at the next start. No decoder at all records
   nothing and stops asking until "Look for New Pictures". The viewer fits
   the picture (Image's tiled drawing, decoded to the screen's box), steps
   with Left/Right, Escape goes back; the status bar says "taken",
@@ -241,12 +248,15 @@ the same (a restore) is kept.
   Pictures in folders below need `Show` to take a folder path: owed.
 - Not built: Open with Image. The only way to hand a file to another app
   is `open-attachments`, which is system-only and would cost Photos its
-  console (and the `photos` command). Until there is a person-grantable
-  way, the person opens a picture in Image from Files. Delete through
+  console (and the `photos` command). The person-grantable route would be
+  a generic "open this granted file in its default app" on the opener
+  service, covered by grants portcullisd already makes, not a Photos
+  capability (review). Until then the person opens it in Image from Files. Delete through
   Files (P3b) needs a new picker ask. Albums wait on MU-M2.
 - `atrium-photos/atrium.toml`: `pictures`, decoders `image`, embeds
   `picker`; not system-granted. `scripts/photos-bundle.sh` installs it.
-- Host tests (`tests/window.rs`, 9; lib 11): walk then one job at a time,
+- Host tests (`tests/window.rs`, 10, with a broken session's refusal
+  asked again at the next start only; lib 11): walk then one job at a time,
   months by date taken, raw thumbnails on disk and read back after a
   restart with nothing decoded again, grey tile with a bidi control
   removed and not asked again, a changed file decoded again, the viewer's
