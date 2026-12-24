@@ -611,6 +611,14 @@ pub(crate) struct Obj {
     /// waiting with it, or a caller to be answered. Notification: the
     /// one thread waiting there.
     pub(crate) holds: Option<(ObjId, u64)>,
+    /// SchedContext: the Reply object through which it reached the
+    /// thread that has it. Reply: the SchedContext lent through it
+    /// (kernel spec §6.2).
+    pub(crate) lent: Option<(ObjId, u64)>,
+    /// Reply: what the SchedContext lent through it named before.
+    pub(crate) outer: Option<(ObjId, u64)>,
+    /// SchedContext: through how many Reply objects it is lent.
+    pub(crate) depth: u8,
     /// Notification: the bits signalled and not yet taken.
     pub(crate) signalled: u64,
     /// Device: the DMA domain it is attached to and when that was made.
@@ -687,6 +695,9 @@ impl Obj {
         left: 0,
         period: None,
         holds: None,
+        lent: None,
+        outer: None,
+        depth: 0,
         signalled: 0,
         attached: None,
         devices: 0,

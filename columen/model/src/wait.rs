@@ -306,6 +306,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 return Err(Error::Internal);
             }
             r.holds = None;
+            // The time it lent comes back with it.
+            self.unlend(reply.0, Some(thread))?;
         }
         if let Wait::Notified { notification, .. } = wait {
             let born = self.obj(thread)?.born;
@@ -712,7 +714,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                     return Err(Error::Internal);
                 };
                 match self
-                    .takes_words(receiver, long)
+                    .lend_fit(caller, receiver)
+                    .and_then(|()| self.takes_words(receiver, long))
                     .and_then(|()| self.hand_over(given, theirs, they))
                 {
                     Err(e) if sent && e != Error::Internal => return Ok(Progress::Preempted),
@@ -723,8 +726,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 r.wait = None;
                 r.until = None;
                 r.answer = Some(Ok(badge));
-                self.woke(receiver)?;
                 self.obj_mut(reply.0)?.holds = Some((caller, born));
+                // A receiver with no time of its own runs on the
+                // caller's (kernel spec §6.2).
+                self.lend(caller, receiver, reply)?;
+                self.woke(receiver)?;
                 Wait::Answering {
                     reply,
                     into,
@@ -1019,6 +1025,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                     if long && self.thread_buffer(caller).is_none() {
                         return Err(Error::NotConfigured);
                     }
+                    self.lend_fit(caller, receiver)?;
                     self.takes_words(receiver, long)?;
                     self.hand_over(given, slots, accept).map(|()| badge)
                 });
@@ -1031,6 +1038,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                         fault,
                     });
                     self.obj_mut(reply.0)?.holds = Some((caller, c.born));
+                    self.lend(caller, receiver, reply)?;
                     let r = self.obj_mut(receiver)?;
                     r.answer = Some(Ok(badge));
                     r.heard = false;
@@ -1198,6 +1206,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         c.wait = None;
         c.until = None;
         c.answer = (!fault).then_some(answer);
+        // The time the caller lent comes back with the answer.
+        self.unlend(pcap.obj, Some(caller))?;
         self.woke(caller)?;
         Ok(match answer {
             Ok(_) => Answered::Whole,
