@@ -1,0 +1,12 @@
+[package]
+name = "atrium-music-tags"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Music (docs/spec/music.md): song tag readers (ID3v2/v1, FLAC, Ogg Vorbis/Opus comments), safe Rust, bounded. Run only in Music's Capsicum worker."
+
+[dependencies]
+
+[profile.release]
+panic = "abort"

@@ -112,3 +112,20 @@ Design review: docs/reviews/2026-12-24-music-design-review.md. Taken in:
 MU-M1 (worker process per job, closed descriptors, limits, no Lyra
 stream), MU-M2 (identity by content after a restore, also for Photos),
 MU-M3 (tag traps), MU-L1..L3.
+
+## 9. As built: M0 tags (2026-12-24)
+
+`atrium-music-tags/` (`#![forbid(unsafe_code)]`, no dependencies, 7 host
+tests): `read(head, tail)` gives title, artist, album, album artist,
+track, disc, year and the cover's bytes from ID3v2.3/2.4 (text frames in
+Latin-1, UTF-8 and UTF-16 with its BOM; frame and whole-tag
+unsynchronisation undone on a copy; extended header skipped by size;
+compressed and encrypted frames skipped; at most 512 frames; APIC),
+ID3v1 (only what the rest didn't say), FLAC metadata (Vorbis comments,
+PICTURE with every length checked) and the Ogg Vorbis or Opus comment
+packet (at most 512 pages, a packet at most 1 MiB). The first of each
+tag wins. Values are UTF-8, controls and bidi characters removed, cut to
+1 KiB; at most 64 comments; a cover at most 16 MiB. Every byte of good
+tags changed four ways and every cut is a test (the stand-in for the fuzz
+target). Not yet: MP4 `ilst` (with M4A, §7 q2), the decoders (FLAC, MP3,
+WAV), the worker process.
