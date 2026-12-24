@@ -5364,9 +5364,10 @@ mod first_cell {
         let client = w.cell.thread;
         let own = w.thread_slot();
         let block = w.cell.from;
-        let slots = w.free(8);
+        let slots = w.free(9);
         let (thread, sched, door, reply) = (slots[0], slots[1], slots[2], slots[3]);
         let (bell, mine, theirs, into) = (slots[4], slots[5], slots[6], slots[7]);
+        let spare = slots[8];
         for (kind, to) in [
             (ObjectType::Thread, thread),
             (ObjectType::SchedContext, sched),
@@ -5486,13 +5487,13 @@ mod first_cell {
 
         // The client's message: ten words, four of them in its
         // buffer, and a copy of its capability to the notification.
-        // The server takes one capability, of any kind, not given
-        // away, into `into`.
+        // The server takes one capability, of any kind, an owner's
+        // too but none that is given away, into `into`.
         write(&w, mine, buffer::MESSAGE, &[61, 62, 63, 64, 65]);
         let copy = Transfer::Copy(Rights::READ.union(Rights::WRITE)).raw();
         write(&w, mine, buffer::GIVEN, &[root(bell), copy]);
         let kinds = (1 << 56) - 1;
-        let taking = Taking::new(1, false, false, kinds).unwrap().raw();
+        let taking = Taking::new(1, false, true, kinds).unwrap().raw();
         write(&w, theirs, buffer::TAKEN, &[root(into)]);
         write(&w, theirs, buffer::TAKING, &[taking]);
         write(&w, theirs, buffer::MESSAGE, &[0xfeed; 8]);
@@ -5504,13 +5505,39 @@ mod first_cell {
         );
         write(&w, mine, buffer::GIVEN + 1, &[copy]);
 
-        // The call waits in the queue; the words stay in the client's
-        // buffer until the server meets it.
+        // The client would give a capability of its own away (one
+        // that is no owner's), and the server takes none that is
+        // given away. The call waits in the queue
+        // with its words still in the client's buffer; the server
+        // meets it, sends it away and waits on.
+        let both = u64::from(Rights::READ.union(Rights::WRITE).raw());
+        assert_eq!(
+            w.call(
+                cnode,
+                Method::CNodeCopy,
+                &[root(bell), u64::from(spare), both]
+            ),
+            0
+        );
+        write(
+            &w,
+            mine,
+            buffer::GIVEN,
+            &[root(spare), Transfer::Give.raw()],
+        );
         let _ = trap(&mut w, Trap::Call, (door, 0), &six, (10, 1));
         assert_eq!(on(&w), Some(server));
         w.hw.depart(w.b.kernel.mem(), server).unwrap();
         assert_eq!(read(&w, theirs, buffer::MESSAGE, 5), [0xfeed; 5]);
         let _ = trap(&mut w, Trap::Recv, (door, reply), &[], (0, 0));
+        assert_eq!(has(&mut w, client).0, error(Error::NotAccepted));
+        assert_eq!(w.b.kernel.can_run(server), Ok(false));
+        assert_eq!(read(&w, theirs, buffer::MESSAGE, 5), [0xfeed; 5]);
+        assert!(cap(&w.b, into).is_none() && cap(&w.b, spare).is_some());
+        // A copy it takes: the client calls again and the server,
+        // which waits, has the message.
+        write(&w, mine, buffer::GIVEN, &[root(bell), copy]);
+        let _ = trap(&mut w, Trap::Call, (door, 0), &six, (10, 1));
         assert_eq!(has(&mut w, server), (0, header(10, 1), six));
         // Four words and not a fifth.
         assert_eq!(
@@ -5521,6 +5548,7 @@ mod first_cell {
         assert_eq!(got.kind, ObjectType::Notification);
         assert_eq!(got.object, cap(&w.b, bell).unwrap().object);
         assert_eq!(got.rights, Rights::READ.union(Rights::WRITE));
+        assert_eq!(cap(&w.b, bell).unwrap().object, got.object);
 
         // The answer, eight words long, and the server waits for the
         // next message. The client's buffer has the two words and
