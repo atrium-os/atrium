@@ -1205,7 +1205,12 @@ the start of the message area of the caller's message buffer (`NotConfigured`
 without one): how many faults the thread has had, and the address its faults
 are reported through (all ones for none). A fault that was reported nowhere
 left no message; the count is what tells whoever started the thread why it
-stands still.
+stands still. The count stops at the largest value its field holds (2^32 - 1)
+and stays there: a reader must not take that value standing still for "no new
+faults". A count of faults is a side signal about what the thread touched
+(attacks that watch a program through its page faults begin with one), so a
+read copy of a thread capability is not harmless to hand out: its holders
+should be the thread's owner and its supervisors.
 
 #### 4.3b A thread's registers by a call, as built (2026-12-24)
 

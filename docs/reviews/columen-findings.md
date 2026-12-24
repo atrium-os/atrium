@@ -4238,7 +4238,10 @@ Review of 2de36fe (no High). Asked for and built:
     fault reported nowhere left only a count nobody could read.
     The call reads it and the address faults go to, into the
     caller's buffer, for the read right alone. Kernel spec §4.3a,
-    hal spec §10ze.
+    hal spec §10ze. **Reviewed 2026-12-24 (of a9695a6b): no
+    finding; two lines of wording asked for and written (the
+    count is a side signal; it saturates).** The image build's
+    check for the opening instruction: closed.
   - **The registers' calls (mine, 2026-12-24; not reviewed).**
     Kernel spec §4.3b, hal spec §10zd. By the caller's message
     buffer; a thread in a fault's wait may be read and written

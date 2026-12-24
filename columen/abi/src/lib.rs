@@ -330,7 +330,10 @@ numbered! {
         /// Set the root CNode the thread's slot addresses start from.
         ThreadSetRoot = 0x040c, "SetRoot";
         /// Read how many faults the thread has had, and where they
-        /// are reported.
+        /// are reported. The count stops at its largest value and
+        /// stays there. It is a side signal about what the thread
+        /// touched: only the thread's owner and its supervisors
+        /// should hold a capability that can read it.
         ThreadReadFaults = 0x040d, "ReadFaults";
 
         /// Read the time consumed.
