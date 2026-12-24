@@ -13736,6 +13736,8 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool) {
                 .into_iter()
                 .filter(|t| revoking(&w, *t))
                 .collect();
+            let there = |w: &World| w.model.slot_view(bell.0).is_ok_and(|v| v.cap.is_some());
+            let rang = there(&w);
             let counts = |w: &World, t: ObjId| w.model.faults_of(t).map(|(_, n)| n);
             let had: Vec<Option<u32>> = revokers.iter().map(|t| counts(&w, *t)).collect();
             if faults && rng.chance(25) && !w.cored().joined.is_waiting(core) {
@@ -13776,6 +13778,15 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool) {
                     0..=4 => Op::BindNotification(thread, Some(bell.1)),
                     5 => Op::BindNotification(thread, Some(ep)),
                     6 => Op::SetRoot(thread, slot(a, 5), 1000),
+                    // The notification goes; the walk makes it again
+                    // when it next comes here.
+                    7 if there(&w) => Op::Delete(bell.0, 1000),
+                    7 => Op::Retype {
+                        untyped: S::BOOT_UNTYPED_SLOT,
+                        kind: Kind::Notification,
+                        bits: 0,
+                        dsts: vec![bell.0],
+                    },
                     _ => Op::BindNotification(thread, None),
                 };
                 w.cored_mut().on = rng.chance(60).then(|| rng.below(CORES) as u8);
@@ -13818,7 +13829,7 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool) {
                     (None, _) if w.model.held_by(reply.0).is_some() => heard.2 += 1,
                     (None, Some(Err(Error::TimedOut))) => heard.5 += 1,
                     // The notification went, with its last capability.
-                    (None, Some(Err(Error::PeerGone))) => heard.4 += 1,
+                    (None, _) if rang && !there(&w) => heard.4 += 1,
                     _ => {}
                 }
             }
