@@ -4689,6 +4689,16 @@ Kernel spec §4.3a, core spec §4j.
 - Under KVM (79458998, the box, three runs, 214 of 214 each, load 1 to 3;
   `committed-79458998/`): the three cases pass in every run, the signal that
   ends the receive coming from the other core.
+- After the review (no High; C-N-3 Medium): bits no longer answer twice
+  running while a caller waits (kernel spec §6.3a). The host test through the
+  traps signals before every receive and sees the caller met by the second;
+  it also sends a header with the kernel's mark by `Call`, `Send` and
+  `ReplyRecv` and has `BadArgument` each time with nothing sent, and the ABI's
+  own test pins that no header with a kernel's mark is a program's. The
+  three-core walk has a busy signaller, compares the flag after every step,
+  and counts receives ended by a signal from the receiver's own core and
+  callers met while bits waited; both must be seen. Kernel logic only: run on
+  the software machine, not again under KVM.
 
 ## 11. How it is checked
 

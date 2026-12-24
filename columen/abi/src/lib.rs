@@ -325,7 +325,8 @@ numbered! {
         ThreadSetPriority = 0x0405, "SetPriority";
         /// Give the thread a scheduling context.
         ThreadBindSchedContext = 0x0406, "BindSchedContext";
-        /// Bind a notification to the thread.
+        /// Bind a notification to the thread: it is listened to from
+        /// the thread's next receive on, never in one that waits.
         ThreadBindNotification = 0x0407, "BindNotification";
         /// Let the thread run.
         ThreadResume = 0x0408, "Resume";

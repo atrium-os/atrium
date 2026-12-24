@@ -6037,11 +6037,32 @@ mod first_cell {
             n.signalled(w.b.kernel.mem()).unwrap()
         };
         assert_eq!(on(&w), Some(client));
-        // No program sends the kernel's mark.
-        assert_eq!(MessageInfo::from_raw(NOTIFIED), None);
 
         // A signal with nobody there is kept; then the first thread
         // calls and waits in the queue, and the other has the core.
+        // No program sends the kernel's mark: a header with it is
+        // refused by every trap that sends, and nothing is sent.
+        assert_eq!(MessageInfo::from_raw(NOTIFIED), None);
+        for (sends, at) in [
+            (Trap::Call, (nine, 0)),
+            (Trap::Send, (nine, 0)),
+            (Trap::ReplyRecv, (reply, door)),
+        ] {
+            for header in [NOTIFIED, NOTIFIED | message] {
+                let set = [
+                    (TRAP, sends.raw()),
+                    (CAPABILITY, root(at.0)),
+                    (SECOND, root(at.1)),
+                    (TIMEOUT, u64::MAX),
+                    (HEADER, header),
+                ];
+                let (went, _) = w.enter(Entry::Call, CALL_FROM, &set, |_| panic!());
+                assert_eq!(went, Went::Back);
+                let (status, ..) = has(&mut w, client);
+                assert_eq!(status, error(Error::BadArgument), "{sends:?}");
+                assert!(free(&w) && w.b.kernel.can_run(server) == Ok(true));
+            }
+        }
         trap(&mut w, Trap::Signal, (ring, 0), &[]);
         assert_eq!((bits(&w), waiter(&w)), (4, None));
         trap(&mut w, Trap::Call, (nine, 0), &[61, 62]);
@@ -6053,14 +6074,24 @@ mod first_cell {
         assert_eq!(has(&mut w, server), (0, 4, NOTIFIED));
         assert!(free(&w) && bits(&w) == 0 && waiter(&w).is_none());
         assert_eq!(w.b.kernel.can_run(client), Ok(false));
-        // The next receive meets the caller.
+        // The next receive meets the caller, though a bit is there
+        // again: bits do not answer twice running while a caller
+        // waits (review finding C-N-3).
+        assert_eq!(w.b.kernel.heard_last(server), Ok(true));
+        trap(&mut w, Trap::Signal, (ring, 0), &[]);
+        w.hw.depart(w.b.kernel.mem(), server).unwrap();
         trap(&mut w, Trap::Recv, (door, reply), &[]);
         assert_eq!(has(&mut w, server), (0, 9, message));
-        assert!(!free(&w));
-
-        // It answers and waits: the notification holds it. The first
-        // thread, answered, signals: the receive ends with the bits.
+        assert!(!free(&w) && bits(&w) == 4);
+        assert_eq!(w.b.kernel.heard_last(server), Ok(false));
+        // It answers, and the bit that waited is its next answer.
         trap(&mut w, Trap::ReplyRecv, (reply, door), &[]);
+        assert_eq!(has(&mut w, server), (0, 4, NOTIFIED));
+        assert!(free(&w) && bits(&w) == 0);
+
+        // It waits: the notification holds it. The first thread,
+        // answered, signals: the receive ends with the bits.
+        trap(&mut w, Trap::Recv, (door, reply), &[]);
         assert_eq!(on(&w), Some(client));
         w.hw.depart(w.b.kernel.mem(), client).unwrap();
         assert_eq!(waiter(&w), Some(server));

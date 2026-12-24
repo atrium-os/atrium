@@ -885,6 +885,40 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         self.recv_named(receiver, caps, (slots, accept), (budget, until))
     }
 
+    /// The bits at the notification the thread is bound to, as a
+    /// receive of its would find them; none where the address leads
+    /// to no such notification. For checkers.
+    #[must_use]
+    pub fn bound_bits(&self, thread: ObjId) -> u64 {
+        let found = self
+            .obj(thread)
+            .ok()
+            .and_then(|t| t.bound_at)
+            .and_then(|addr| self.listens_at(thread, addr).ok());
+        found.map_or(0, |(n, _)| self.bits_of(n.0))
+    }
+
+    /// Answer a receive with the bits of the notification it listens
+    /// to, if there are any: whether it did.
+    fn hears_bits(
+        &mut self,
+        receiver: ObjId,
+        listens: Option<((ObjId, u64), Named)>,
+    ) -> Result<bool, Error> {
+        let Some((n, _)) = listens else {
+            return Ok(false);
+        };
+        let word = self.obj(n.0)?.signalled;
+        if word == 0 {
+            return Ok(false);
+        }
+        self.obj_mut(n.0)?.signalled = 0;
+        let r = self.obj_mut(receiver)?;
+        r.answer = Some(Ok(word));
+        r.heard = true;
+        Ok(true)
+    }
+
     /// The notification a receiver listens to, by the address it was
     /// bound with: the capability must be a notification's with the
     /// read right, its memory not being taken back, and its one
@@ -944,18 +978,16 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let reply = (pcap.obj, robj.born);
         // The notification the receiver also listens to (kernel spec
         // §6.3a) is found by its address now. Bits that are there
-        // are the answer, before any caller: nothing else changes.
+        // are the answer before any caller, and nothing else changes;
+        // but not twice running: after such an answer a caller that
+        // waits is met first, so whoever may signal cannot keep the
+        // callers out (review finding C-N-3).
         let listens = match self.obj(receiver)?.bound_at {
             Some(addr) => Some(self.listens_at(receiver, addr)?),
             None => None,
         };
-        if let Some((n, _)) = listens {
-            let word = self.obj(n.0)?.signalled;
-            if word != 0 {
-                self.obj_mut(n.0)?.signalled = 0;
-                self.obj_mut(receiver)?.answer = Some(Ok(word));
-                return Ok(Progress::Done);
-            }
+        if !self.obj(receiver)?.heard && self.hears_bits(receiver, listens)? {
+            return Ok(Progress::Done);
         }
         // Each turn takes one caller out of the queue, so the number of
         // objects bounds the loop.
@@ -997,7 +1029,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                         fault,
                     });
                     self.obj_mut(reply.0)?.holds = Some((caller, c.born));
-                    self.obj_mut(receiver)?.answer = Some(Ok(badge));
+                    let r = self.obj_mut(receiver)?;
+                    r.answer = Some(Ok(badge));
+                    r.heard = false;
                     return Ok(Progress::Done);
                 }
                 Err(Error::Internal) => return Err(Error::Internal),
@@ -1016,8 +1050,12 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 }
             }
         }
-        // Nobody to meet: a receive that only asks does not wait,
-        // nor one whose time has come.
+        // Nobody to meet: the bits that waited their turn answer.
+        if self.hears_bits(receiver, listens)? {
+            return Ok(Progress::Done);
+        }
+        // A receive that only asks does not wait, nor one whose time
+        // has come.
         let Some(until) = until else {
             return Err(Error::NotReady);
         };
@@ -1052,6 +1090,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             also: listens,
         });
         t.answer = None;
+        t.heard = false;
         self.obj_mut(reply.0)?.holds = Some((receiver, born));
         self.wait_has_deadline(receiver, until)?;
         Ok(Progress::Done)

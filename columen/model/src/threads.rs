@@ -355,6 +355,15 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             .flatten()
     }
 
+    /// Whether the thread's last receive was answered at once by the
+    /// bits of its bound notification. For checkers.
+    #[must_use]
+    pub fn heard_last(&self, thread: ObjId) -> bool {
+        self.objs
+            .get(usize::from(thread.0))
+            .is_some_and(|t| t.kind == Some(Kind::Thread) && t.heard)
+    }
+
     /// Where the thread's faults are reported, and how many it has
     /// had. For checkers.
     #[must_use]

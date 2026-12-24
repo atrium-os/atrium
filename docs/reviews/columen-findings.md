@@ -4234,8 +4234,8 @@ Review of 2de36fe (no High). Asked for and built:
     1b2b83aa): closed, and the alignment Low with it.** Asked and
     built: the image build refuses a kernel that holds the
     instruction that opens program memory.
-  - **A receiver bound to a notification (mine, 2026-12-25; not
-    reviewed).** Kernel spec §6.3a, core spec §4k, hal spec
+  - **A receiver bound to a notification (mine, 2026-12-25;
+    reviewed at d749208e, no High).** Kernel spec §6.3a, core spec §4k, hal spec
     §10zf. The thread is bound by an address; a receive takes
     bits that are there before any caller; while it waits it has
     the notification's one place; a signal ends the receive under
@@ -4246,6 +4246,21 @@ Review of 2de36fe (no High). Asked for and built:
     from its callers: is that the server's own matter?); a
     receive refused outright when the bound address leads
     nowhere; the mark alone telling an answer from a message.
+    **Answered:** refused, not deaf, is right; a rebind taking
+    effect at the next receive is fine and is now said in the
+    ABI; the mark is safe only if no program can set it, which
+    the host test now shows for `Call`, `Send` and `ReplyRecv`
+    and the ABI's test pins. **C-N-3 (Medium, the reviewer's;
+    built, not reviewed):** bits gather, so a holder of the right
+    to signal needs only one bit between each two receives to
+    keep every caller out for good, and servers hand that right
+    to clients. Built as asked: after a receive answered at once
+    with bits, a caller that waits is met first and the bits
+    wait one receive (one flag in the thread object); model test
+    and host test with a signal before every receive, the caller
+    met by the second; the walk compares the flag and counts
+    such turns. The walk also counts signals from the receiver's
+    own core (the reviewer's weak point).
   - **`Thread.ReadFaults` (mine, 2026-12-24; not reviewed).** A
     fault reported nowhere left only a count nobody could read.
     The call reads it and the address faults go to, into the

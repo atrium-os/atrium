@@ -356,6 +356,12 @@ struct Seen {
     /// bits that were there (kernel spec §6.3a).
     heard_signal: u64,
     heard_at_once: u64,
+    /// Of those a signal ended: the signaller's core was the
+    /// receiver's own.
+    heard_same_core: u64,
+    /// Receives that met a caller while bits waited their turn at
+    /// the bound notification (review finding C-N-3).
+    heard_in_turn: u64,
     long_from_queue: u64,
     long_answered: u64,
     long_shared: u64,
@@ -504,6 +510,8 @@ struct World {
     /// Among cores: the thread the calling core ran when the step
     /// began, which is the caller or receiver of a thread's call.
     actor: Option<ObjId>,
+    /// Among cores: the core that makes the step's call.
+    acting: Option<usize>,
     /// Each endpoint's queue as it was last read: the endpoint's birth
     /// stamp, whether receivers waited, and the threads.
     queues: HashMap<u16, (u64, bool, Vec<u16>)>,
@@ -917,6 +925,7 @@ impl World {
             sender: None,
             shadow: HashMap::new(),
             actor: None,
+            acting: None,
             cored: None,
             used: HashSet::new(),
             place_of: HashMap::new(),
@@ -2203,6 +2212,8 @@ impl World {
                     next.insert(t.0, columen_core::Message::NOTIFIED);
                     due.push(t);
                     self.seen.heard_signal += 1;
+                    let home = self.model.home_of(t).map(usize::from);
+                    self.seen.heard_same_core += u64::from(home.is_some() && home == self.acting);
                 }
                 (Some(Wait::Receiving { .. }), None) if well(self, t) => {
                     assert!(
@@ -2270,6 +2281,13 @@ impl World {
                 next.insert(t.0, columen_core::Message::NOTIFIED);
                 due.push(t);
                 self.seen.heard_at_once += 1;
+            }
+        }
+        // After such an answer a caller that waits has its turn,
+        // whatever bits are there by then.
+        if let (Some(t), Some(_)) = (receiver, met) {
+            if before.heard_last(t) && before.wait_of(t).is_none() {
+                self.seen.heard_in_turn += u64::from(before.bound_bits(t) != 0);
             }
         }
         self.carried = next;
@@ -3200,6 +3218,11 @@ impl World {
             self.kernel.bound_of(h).unwrap(),
             self.model.bound_of(id).map(addr),
             "bound: {ctx}"
+        );
+        assert_eq!(
+            self.kernel.heard_last(h).unwrap(),
+            self.model.heard_last(id),
+            "heard last: {ctx}"
         );
         let listens = match self.model.wait_of(id) {
             Some(Wait::Receiving {
@@ -4814,6 +4837,7 @@ impl World {
             return None;
         }
         self.actor = self.cored().joined.running(core);
+        self.acting = Some(core);
         // Among cores the calls that may be long are those the
         // joined model can be told so of.
         let sender = match op {
@@ -13632,6 +13656,7 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool) {
     // let go as their notification or their Reply object went,
     // ended by a timer.
     let mut heard = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut turns = (0u64, 0u64);
     for seed in (1..=worlds).filter(|s| only.is_none_or(|o| o == *s)) {
         let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
         // The world of threads that run, with an endpoint and two
@@ -13770,6 +13795,11 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool) {
                 w.call_on(core, &op);
                 forgot += u64::from(had && named(&w).is_none());
             } else if bound && rng.chance(12) && !w.cored().joined.is_waiting(core) {
+                // A signaller that is busy: bits are there before
+                // most receives.
+                w.cored_mut().on = rng.chance(60).then(|| rng.below(CORES) as u8);
+                w.call_on(core, &Op::Signal(bell.0));
+            } else if bound && rng.chance(12) && !w.cored().joined.is_waiting(core) {
                 // Bound to the notification, to a capability that is
                 // none, or to nothing; now and then a new root, which
                 // forgets it.
@@ -13878,12 +13908,16 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool) {
         long.3 += w.seen.long_shared;
         heard.0 += w.seen.heard_signal;
         heard.1 += w.seen.heard_at_once;
+        turns.0 += w.seen.heard_same_core;
+        turns.1 += w.seen.heard_in_turn;
     }
     println!("timed out {timed_out}, held {held_timed}, receiving {receiving_timed}, queued {queued_timed}, answers with words {words}");
     println!("long messages (copied, from a queue, answers, in a shared frame, not accepted, no buffer to send from): {long:?}");
     println!("faults (met from the queue, met at once, gone on untold, stopped): {fault:?}, of a revoker {gave_up}");
     println!("receivers that listened (signalled, had bits, met, unbound, peer gone, timed out): {heard:?}");
+    println!("of those (signalled from the receiver's own core, a caller met while bits waited): {turns:?}");
     if only.is_none() && bound {
+        assert!(turns.0 > 0 && turns.1 > 0, "{turns:?}");
         assert!(heard.0 > 0 && heard.1 > 0 && heard.2 > 0, "{heard:?}");
         assert!(heard.3 > 0 && heard.4 > 0 && heard.5 > 0, "{heard:?}");
     }

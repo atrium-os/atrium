@@ -962,7 +962,7 @@ grow, and wrap.
 | `Thread.SetTimeoutEndpoint` | | not laid out yet |
 | `Thread.SetPriority` | | not laid out yet |
 | `Thread.BindSchedContext` | `use` | `slot use` the SchedContext |
-| `Thread.BindNotification` | `use` | `value` the address, from the thread's own root CNode, of the notification capability it listens to while it receives, or all ones for none (§6.3a) |
+| `Thread.BindNotification` | `use` | `value` the address, from the thread's own root CNode, of the notification capability it listens to while it receives, or all ones for none; it takes effect at the thread's next receive (§6.3a) |
 | `Thread.Resume` | `use` | none |
 | `Thread.Suspend` | `use` | none |
 | `Thread.ReadRegisters` | `use` | none |
@@ -2163,6 +2163,16 @@ the address, as it forgets where faults go.
   alone (bit 33, `columen_abi::NOTIFIED`, which no program can send), there are
   no words, and the Reply object the receive brought holds nobody. The callers
   stay in the queue for the next receive.
+- **Bits do not answer twice running while a caller waits** (review finding
+  C-N-3). Bits gather in one word, so whoever may signal needs no flood to be
+  first every time: one bit set between each two receives would do, and a
+  server often hands the right to signal to its clients. So a receive that
+  follows one answered at once with bits meets a caller that waits first, and
+  the bits wait for the receive after it; with nobody to meet, the bits answer
+  as before. A caller in the queue is therefore met within two receives,
+  whatever is signalled. The thread keeps one flag for this: set by a receive
+  answered at once with bits, cleared when a receive meets a caller or comes to
+  wait.
 - **While it waits it has the notification's one place** (§6.3), beside its
   place among the endpoint's receivers. If another thread has that place and
   can still be served, the receive is refused with `AlreadyBound` before
@@ -2180,7 +2190,8 @@ the address, as it forgets where faults go.
   capability goes, the receive ends with `PeerGone`.
 - **Binding again or unbinding while it waits** is one step: the place is free
   at once, the thread goes on receiving at the endpoint alone, and the new
-  address counts from its next receive.
+  address counts from its next receive: a rebind takes effect at the next
+  receive, never in the one that waits.
 - A thread may still wait at the same notification with `Wait`; it is then a
   waiter like any other.
 
