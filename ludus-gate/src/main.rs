@@ -373,7 +373,17 @@ fn value(report: &[String], name: &str) -> Result<Vec<f64>> {
 }
 
 fn main() -> Result<()> {
-    let out = std::env::args_os().nth(1).ok_or("usage: ludus-gate-host NEW_OUTPUT_DIRECTORY")?;
+    let out = std::env::args_os().nth(1).ok_or("usage: ludus-gate-host NEW_OUTPUT_DIRECTORY | --keep DIRECTORY NAME")?;
+    if out == "--keep" {
+        // Keep the screen and the window geometry as they are now, for a
+        // gate that runs its games some other way.
+        let mut rest = std::env::args_os().skip(2);
+        let (Some(dir), Some(name)) = (rest.next(), rest.next()) else {
+            return Err("usage: ludus-gate-host --keep DIRECTORY NAME".into());
+        };
+        let name = name.to_str().filter(|n| n.bytes().all(|b| b.is_ascii_alphanumeric())).ok_or("bad name")?;
+        return Screen::from_env().ok_or("LUDUS_GATE_DISPLAY is not set")?.keep(Path::new(&dir), name);
+    }
     let out = Path::new(&out);
     fs::DirBuilder::new().mode(0o700).create(out)?;
     let app_uid: u32 = query("/usr/bin/id", &["-u", "atriumdev"])?.trim().parse()?;

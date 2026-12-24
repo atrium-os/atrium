@@ -14,7 +14,10 @@
 //! ```text
 //! 30 press right
 //! 90 release right
+//! 120 pause 2000
 //! ```
+//!
+//! (`pause` stands still before that frame for so many milliseconds.)
 //!
 //! On leaving it prints where every named model is, and what went over the
 //! scene channel.
@@ -53,16 +56,35 @@ fn read(path: &Path) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// What a script says besides buttons: the frames to hold at, and the
+/// frames to stand still at with how long for, in milliseconds.
+#[derive(Default)]
+struct Stops {
+    holds: Vec<u64>,
+    pauses: BTreeMap<u64, u64>,
+}
+
+/// The longest a script may have the game stand still at one frame.
+const MAX_PAUSE_MS: u64 = 60_000;
+
 /// The input script: frame number to the changes made before that frame.
-fn script(text: &str) -> Result<(BTreeMap<u64, Vec<(bool, Button)>>, Vec<u64>), String> {
+fn script(text: &str) -> Result<(BTreeMap<u64, Vec<(bool, Button)>>, Stops), String> {
     let mut changes: BTreeMap<u64, Vec<(bool, Button)>> = BTreeMap::new();
-    let mut holds = Vec::new();
+    let mut stops = Stops::default();
     for (n, line) in text.lines().enumerate() {
         let words: Vec<&str> = line.split_whitespace().collect();
         let bad = || format!("input line {}: expected FRAME press|release BUTTON", n + 1);
         if let [frame, "hold"] = words.as_slice() {
             // Before this frame, say so and wait to be told to go on.
-            holds.push(frame.parse().map_err(|_| format!("input line {}: bad frame", n + 1))?);
+            stops.holds.push(frame.parse().map_err(|_| format!("input line {}: bad frame", n + 1))?);
+            continue;
+        }
+        if let [frame, "pause", ms] = words.as_slice() {
+            // Before this frame, say so and stand still for that long: a
+            // game nobody holds can still be looked at.
+            let frame = frame.parse().map_err(|_| format!("input line {}: bad frame", n + 1))?;
+            let ms = ms.parse().ok().filter(|ms| *ms <= MAX_PAUSE_MS);
+            stops.pauses.insert(frame, ms.ok_or(format!("input line {}: bad pause", n + 1))?);
             continue;
         }
         if let [frame, "end"] = words.as_slice() {
@@ -92,7 +114,7 @@ fn script(text: &str) -> Result<(BTreeMap<u64, Vec<(bool, Button)>>, Vec<u64>), 
         };
         changes.entry(frame).or_default().push((press, button));
     }
-    Ok((changes, holds))
+    Ok((changes, stops))
 }
 
 /// Tell whoever launched the game that it has reached `frame`, on standard
@@ -187,9 +209,9 @@ fn run() -> Result<(), String> {
             parsed.ok_or("--extent takes WIDTHxHEIGHT".to_string())?
         }
     };
-    let (changes, holds) = match options.get("--input") {
+    let (changes, Stops { holds, pauses }) = match options.get("--input") {
         Some(path) => script(&String::from_utf8(read(Path::new(path))?).map_err(|_| "input is not text".to_string())?)?,
-        None => (BTreeMap::new(), Vec::new()),
+        None => (BTreeMap::new(), Stops::default()),
     };
 
     let index = Index::decode(&read(&bundle.join("scene.ludus"))?).map_err(|e| format!("scene.ludus: {e}"))?;
@@ -253,6 +275,10 @@ fn run() -> Result<(), String> {
     for frame in 0..last {
         if holds.contains(&frame) {
             hold(frame)?;
+        }
+        if let Some(ms) = pauses.get(&frame) {
+            println!("pausing {frame}");
+            std::thread::sleep(std::time::Duration::from_millis(*ms));
         }
         for (press, button) in changes.get(&frame).into_iter().flatten() {
             if *press {

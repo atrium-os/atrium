@@ -825,8 +825,8 @@ pixels of the survivor's line were rewritten after the ball moved, to
 "+2.2 m". With the copy to the compositor in the loop the worker showed
 219 frames for 229 commits; the last commit was shown.
 
-Still owed for M3: sound, a save, and the supervisor's job moved into the
-system. A save needs the last of these first: the gate starts a game on
+Still owed for M3 at this step: sound, a save, and the supervisor's job
+moved into the system (done in §9.8). A save needs the last of these first: the gate starts a game on
 Portcullis's one-shot lane, which has no lasting app data, and a game
 started the ordinary way has nobody to hand it a scene channel yet. The
 owning service is Limen, which already starts a provider for an app,
@@ -835,6 +835,61 @@ the app's; its web-island request already makes a private socket pair
 between a parent and a fixed engine (limen.md §4). A `scene` role there,
 which also passes the parent's installed `assets/` to the worker, is the
 generic primitive; nothing for it belongs in portcullisd.
+
+### 9.8 M3, fourth step: a game launched the ordinary way
+
+The supervisor's job is in the system. Limen has a `scene` role
+(limen.md §2.11): a fixed worker, `org.atrium.ludus.worker`, in a plain
+slot, asked for with its own request.
+
+- **The game** (`ludus::system::scene`) opens its window, connects to
+  limend (its manifest names `embeds = ["scene"]`, which is what mounts
+  limend's socket in its jail), and asks for a scene in that window.
+  limend answers with the embed and then `SceneWire`, the game's end of a
+  socket pair limend made and never reads.
+- **limend** checks the manifest, starts the worker through portcullisd
+  with its own channel as the worker's standard input and the other end
+  of the pair as its standard output, hands the worker an embed-only
+  compositor connection, and binds the worker's window into the game's
+  when the worker says it is ready. The system rule is
+  `[workers."org.atrium.ludus.worker"] callers = ["_limen"]`,
+  `per_instance = true`: the worker runs as a user of the game instance it
+  serves, one per person, worker and persona, never as a shared account.
+- **On the private channel** the game writes one line, `SCENE <token>
+  <generation> <scene bytes> <assets|none> <WIDTHxHEIGHT>`. With `assets`
+  the worker answers `SEND_ASSETS` and the game passes its own cooked
+  `assets/` directory as a descriptor: limend relays regular files only,
+  and the directory needs no broker, since the worker opens blobs by hash
+  beneath it and checks each. The worker answers `READY <adapter>`, and
+  from then on the channel carries the scene contract. A game's scene
+  limit is a request: the worker holds it to 256 MiB, and a frame to 4096
+  a side.
+- **The worker leaves** when the game quits, when limend says the embed
+  is detached, or when limend is gone.
+
+The same `ludus-worker` serves both lanes: the first line on its standard
+output's socket is `START` from a supervisor or `SCENE` from a game. The
+yard asks the system when it is started without a scene channel on its
+standard input.
+
+Checked on a build host by `a_game_gets_its_scene_from_limend_and_its_frames_reach_the_bound_window`
+(`ludus/tests/game.rs`, in `sh scripts/ludus-m2-check.sh`, now 12 items): a
+real limend in the test's process, a real `ludus-worker` process, and
+stand-ins for the compositor and for portcullisd. It asserts the capped
+limit, the geometry arriving from the passed directory, one bind of the
+worker's window into the game's as a plain slot, every presented frame at
+the worker's window, and the worker ending by itself after the game quits.
+Limen's own tests cover the request (`a_scene_comes_with_a_private_channel_and_only_by_its_own_request`).
+
+The game's dependency tree now holds the JSON reader inside the system's
+client libraries (limend's launch and address wires). The M2 check names
+exactly who uses it; no reader of an authoring format is linked.
+
+On a guest the gate's last stage does the same with nothing standing in
+(`VMDIR=<a guest with the jail stack> ARCH=amd64 sh scripts/cloud-vm.sh
+test ludus-launch`): limend runs as `_limen`, a third signed game is
+started with `portcullis launch`, and while it stands still the gate keeps
+the screen and reads who runs where.
 
 ## 10. Where it will not work
 

@@ -22,15 +22,21 @@ cd "$kit"
 . ./gate.sh
 show=0
 [ -x bin/frescod ] && [ "${LUDUS_GATE_SHOW:-0}" = 1 ] && show=1
-gate_begin ludus-jails $((11 + 4 * show))
+# With LUDUS_GATE_LAUNCH=1 and bin/limend in the kit, a third game is then
+# launched the ordinary way (`portcullis launch`) and gets its scene by
+# asking limend, which runs as its own user (ludus.md §9.8).
+launch=0
+[ "$show" = 1 ] && [ -x bin/limend ] && [ "${LUDUS_GATE_LAUNCH:-0}" = 1 ] && launch=1
+gate_begin ludus-jails $((11 + 4 * show + 7 * launch))
 display=/var/run/ludus-gate
+limen_uid=65022
 
 # A disposable guest that has the jail stack but was never given a desktop
 # seat lacks the accounts and the directories the gate uses. The host driver
 # says the guest is disposable; nothing is created otherwise.
 if [ "${LUDUS_GATE_DISPOSABLE:-0}" = 1 ] && [ "$(id -u)" = 0 ]; then
     id atriumdev >/dev/null 2>&1 || pw useradd atriumdev -m -s /bin/sh -w no
-    for account in _frescod:65010 _fresco-render:65011; do
+    for account in _frescod:65010 _fresco-render:65011 _limen:$limen_uid; do
         name=${account%:*} uid=${account#*:}
         pw groupshow "$name" >/dev/null 2>&1 || pw groupadd "$name" -g "$uid"
         id "$name" >/dev/null 2>&1 || pw useradd "$name" -u "$uid" -g "$name" -d /nonexistent -s /usr/sbin/nologin -w no
@@ -52,13 +58,15 @@ if [ "${LUDUS_GATE_DISPOSABLE:-0}" = 1 ] && [ "$(id -u)" = 0 ]; then
     # picture: its client socket where app jails mount it, the rest in a
     # root-only directory. Root stands in for Limen at its activation socket.
     if [ "$show" = 1 ] && ! pgrep -x frescod >/dev/null 2>&1; then
-        install -d -o root -g wheel -m 0700 "$display"
+        # Root-only, but for limend's user when the launch stage runs: it
+        # may pass through to the activation socket and to nothing else.
+        install -d -o root -g wheel -m "$((700 + 11 * launch))" "$display"
         install -d -o root -g wheel -m 0755 /atrium /atrium/sockets /atrium/sockets/fresco
         rm -f /atrium/sockets/fresco/fresco.sock "$display"/*.sock "$display"/screen*.png
         (cd "$display" && env FRESCOD_SPLIT=0 FRESCOD_HEADLESS_PNG="$display/screen" \
             FRESCOD_SOCK=/atrium/sockets/fresco/fresco.sock FRESCOD_WM_SOCK="$display/wm.sock" \
             FRESCOD_ACTIVATION_SOCK="$display/activation.sock" FRESCOD_INPUT_SOCK="$display/inject.sock" FRESCOD_DEV_CAPS=all \
-            FRESCOD_INJECT_ACTIVATION=1 FRESCOD_ACTIVATION_UIDS=0 FRESCOD_SLOT_UIDS=0 \
+            FRESCOD_INJECT_ACTIVATION=1 FRESCOD_ACTIVATION_UIDS=0 FRESCOD_SLOT_UIDS=0,$limen_uid \
             daemon -f -o "$display/frescod.log" "$kit/bin/frescod" </dev/null >/dev/null 2>&1 3>&-)
         waited=0
         while [ ! -S /atrium/sockets/fresco/fresco.sock ] && [ "$waited" -lt 60 ]; do
@@ -66,6 +74,7 @@ if [ "${LUDUS_GATE_DISPOSABLE:-0}" = 1 ] && [ "$(id -u)" = 0 ]; then
             waited=$((waited + 1))
         done
         chmod 666 /atrium/sockets/fresco/fresco.sock 2>/dev/null || true
+        [ "$launch" = 0 ] || chmod 666 "$display/activation.sock" 2>/dev/null || true
         PORTCULLISD_FRESCO_ACTIVATION="$display/activation.sock"
         export PORTCULLISD_FRESCO_ACTIVATION
     fi
@@ -271,6 +280,119 @@ if [ "$show" = 1 ]; then
     check "a key was pressed at the compositor for the second game" 1 "$(said 'a key was pressed')"
     check "the screen was kept with both games showing" 1 "$(ls "$output/run/screen-both.png" 2>/dev/null | wc -l | tr -d ' ')"
     check "the screen was kept after one game was killed" 1 "$(ls "$output/run/screen-after.png" 2>/dev/null | wc -l | tr -d ' ')"
+fi
+
+# The ordinary way. No supervisor: limend, as its own user, starts the
+# worker for a game the person launched, and the game asks it for its scene.
+if [ "$launch" = 1 ]; then
+    game_c=org.atrium.ludus.yard-c
+    tree=$work/$game_c
+    install -d -m 0755 "$tree/bin"
+    install -m 0755 bin/ludus-yard "$tree/bin/yard"
+    cp -R bundle/assets "$tree/assets"
+    install -m 0644 bundle/scene.ludus "$tree/scene.ludus"
+    printf '320 180 40 320\n' >"$tree/window"
+    # The same play as the jail gate's second game, standing still for the
+    # screen to be kept just before it ends.
+    printf '60 press right\n150 release right\n299 pause 8000\n300 end\n' >"$tree/autoplay"
+    manifest "$tree" "$game_c" "Ludus yard c" yard 256M fresco-socket
+    printf 'embeds = ["scene"]\n' >>"$tree/atrium.toml"
+    seal "$tree" "$game_c" yard ludus-yard
+    /usr/sbin/chroot -u atriumdev -g "$group" -G "$group" / /usr/bin/env -i \
+        HOME=/home/atriumdev USER=atriumdev LOGNAME=atriumdev PATH=/usr/local/bin:/usr/bin:/bin \
+        /usr/local/bin/portcullis policy grant "$game_c" </dev/null >"$output/install/$game_c-grant.txt" 2>&1 ||
+        gate_abort "the person's grant of $game_c failed: $(tail -1 "$output/install/$game_c-grant.txt")"
+
+    # The worker's rule becomes the one a seat has: limend starts it, as a
+    # user of the game instance it serves.
+    awk -v head="[workers.\"$worker\"]" '
+        $0 == head { skip = 1; next }
+        skip && (/^\[/ || /^$/) { skip = 0 }
+        !skip' "$policy" >"$work/policy"
+    cat >>"$work/policy" <<POLICY
+
+[workers."$worker"]
+callers = ["_limen"]
+run_as = "_fresco-render"
+per_instance = true
+concurrent = 2
+POLICY
+    install -S -o root -g wheel -m 0644 "$work/policy" "$policy"
+
+    # limend where its user can run it (the kit is under root's home).
+    install -d -o root -g wheel -m 0755 /usr/local/libexec/ludus-gate
+    install -o root -g wheel -m 0755 bin/limend /usr/local/libexec/ludus-gate/limend
+    install -d -o _limen -g _limen -m 0755 /atrium/sockets/limen
+    rm -f /atrium/sockets/limen/limend.sock
+    daemon -f -u _limen -o "$display/limend.log" /usr/bin/env \
+        LIMEN_SOCKET=/atrium/sockets/limen/limend.sock LIMEN_FRESCOD_ACTIVATION="$display/activation.sock" \
+        /usr/local/libexec/ludus-gate/limend </dev/null >/dev/null 2>&1 3>&-
+    waited=0
+    while [ ! -S /atrium/sockets/limen/limend.sock ] && [ "$waited" -lt 20 ]; do
+        sleep 1
+        waited=$((waited + 1))
+    done
+    check "limend runs as its own user" "$limen_uid" "$(ps -axo uid,ucomm | awk '$2 == "limend" { print $1; exit }')"
+
+    : >"$output/launch.txt"
+    /usr/sbin/chroot -u atriumdev -g "$group" -G "$group" / /usr/bin/env -i \
+        HOME=/home/atriumdev USER=atriumdev LOGNAME=atriumdev PATH=/usr/local/bin:/usr/bin:/bin \
+        /usr/local/bin/portcullis launch "$game_c" </dev/null >"$output/launch.txt" 2>&1 3>&- &
+    launched=$!
+    waited=0
+    while ! grep -q '^pausing 299' "$output/launch.txt" && kill -0 "$launched" 2>/dev/null && [ "$waited" -lt 150 ]; do
+        sleep 1
+        waited=$((waited + 1))
+    done
+    # While the game stands still: who is running, where, and the screen.
+    ps -axo jid,uid,ucomm >"$output/processes-launch.txt"
+    jls jid name >"$output/jails-launch.txt" 2>&1 || true
+    rctl >"$output/rctl-launch.txt" 2>&1 || true
+    LUDUS_GATE_DISPLAY=$display bin/ludus-gate-host --keep "$output/run" launch >"$output/keep-launch.txt" 2>&1 || true
+    launch_rc=0
+    wait "$launched" || launch_rc=$?
+    waited=0
+    while pgrep -x ludus-worker >/dev/null 2>&1 && [ "$waited" -lt 30 ]; do
+        sleep 1
+        waited=$((waited + 1))
+    done
+    pkill -x limend || true
+    cp "$display/limend.log" /var/log/atrium/portcullisd-ludus.log "$display/frescod.log" "$output/" 2>/dev/null || true
+
+    check "the game, launched the ordinary way, was given its scene by the system" 1 \
+        "$(grep -c '^scene [0-9][0-9]* on ' "$output/launch.txt" || true)"
+    # One worker and one game, each in a jail of its own, and the worker as
+    # a user that is not root, limend, the game or the compositor's renderer
+    # account: the instance's own.
+    check "the worker limend started is in its own jail, as a user of its own" ok "$(awk -v limen="$limen_uid" '
+        $3 == "ludus-worker" { wj = $1; wu = $2; workers++ }
+        $3 == "yard" { gj = $1; gu = $2; games++ }
+        END {
+            if (workers == 1 && games == 1 && wj > 0 && gj > 0 && wj != gj && wu != gu && wu != 0 && wu != limen && wu != 65011)
+                print "ok"
+            else
+                print "workers " workers " games " games " jails " wj " " gj " uids " wu " " gu
+        }' "$output/processes-launch.txt")"
+    worker_jail=$(awk '$3 == "ludus-worker" { print $1; exit }' "$output/processes-launch.txt")
+    worker_name=$(awk -v jid="$worker_jail" '$1 == jid { print $2 }' "$output/jails-launch.txt")
+    check "that jail has a memory ceiling" 1 \
+        "$(grep -c "^jail:$worker_name:memoryuse:sigkill=" "$output/rctl-launch.txt" || true)"
+    check "the screen was kept while the launched game stood still" 1 "$(ls "$output/run/screen-launch.png" 2>/dev/null | wc -l | tr -d ' ')"
+    # Right held from frame 60 to 150 takes the ball to x = 2.19; every
+    # commit was shown.
+    check "the launched game finished with the right result" "0 ok" "$launch_rc $(awk '
+        $1 == "at" && $2 == "ball" && $3 > 2.15 && $3 < 2.25 { ball = 1 }
+        $1 == "commits" { commits = $2 }
+        $1 == "shown" { shown = $2 }
+        END { print (ball && commits > 100 && commits == shown) ? "ok" : "ball " ball " commits " commits " shown " shown }' "$output/launch.txt")"
+    check "neither limend nor the worker panicked or was refused" 0 \
+        "$(cat "$output/limend.log" "$output/launch.txt" 2>/dev/null | grep -c -E 'panicked|REFUSED|DENIED' || true)"
+    [ "$GATE_FAILS" = 0 ] || {
+        tail -15 "$output/launch.txt"
+        tail -15 "$output/limend.log" 2>/dev/null || true
+        tail -25 /var/log/atrium/portcullisd-ludus.log 2>/dev/null || true
+        cat "$output/keep-launch.txt" 2>/dev/null || true
+    }
 fi
 ps -axo jid,uid,ruid,ucomm >"$output/processes-after.txt"
 check "no scene worker or game is left" 0 "$(awk '$4 == "ludus-worker" || $4 == "yard"' "$output/processes-after.txt" | wc -l | tr -d ' ')"
