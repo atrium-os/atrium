@@ -1007,10 +1007,16 @@ play is timed in simulation steps from the first step a direction is held
 until the ball's middle is within a metre of the goal's over the ground. The
 game prints `goal N` or `goal-missed 1`, plays a chime, and keeps the fewest
 steps in a second save, `best`, which only a better play replaces.
-`scripts/ludus-m2-check.sh` covers it (15 checks). Still to come: ramps and
-walls in the level, the timer and best time on the heads-up line, a restart
-key, and the goal pad in the guest gates' pictures (not yet rerun on a
-guest with the new level).
+The level also has a low `wall` across the straight line to the goal and a
+tilted `ramp` on the way round it, both fixed boxes; the straight push is
+checked to miss and the route round to arrive. The action button (space)
+starts the course again: the ball goes back where the level put it, at rest,
+and the clock is unstarted; a held button restarts once. With a window, the
+heads-up line adds the clock (`time 3.2 s`, then `done 3.7 s`) and the best
+time. A play that restarts keeps the best of its attempts.
+`scripts/ludus-m2-check.sh` covers all of it (15 checks). Not yet done: a
+rerun of the guest gates with the new level (the goal, wall and ramp are new
+in their pictures), and the Game Mode hint in the game's manifest.
 
 ## 10. Where it will not work
 

@@ -62,7 +62,7 @@ fn the_yard_cooks_to_what_its_author_wrote() {
     assert_eq!(index.textures.len(), 1);
     assert_eq!(index.materials.len(), 4);
     let names: Vec<&str> = index.models.iter().map(|m| m.name.as_str()).collect();
-    assert_eq!(names, ["ground", "ball", "crate-a", "crate-b", "post", "goal"]);
+    assert_eq!(names, ["ground", "ball", "crate-a", "crate-b", "post", "goal", "wall", "ramp"]);
     let model = |name: &str| index.models.iter().find(|m| m.name == name).unwrap();
 
     let ground = model("ground");
@@ -95,6 +95,11 @@ fn the_yard_cooks_to_what_its_author_wrote() {
     let goal = model("goal");
     assert_eq!((goal.geometry, goal.body), (model("post").geometry, Body::None));
     assert!(close(&goal.translation, &[-5., 0.02, 5.]) && close(&goal.scale, &[1., 0.02, 1.]));
+    // The wall and the ramp are fixed boxes; the ramp keeps its tilt.
+    let (wall, ramp) = (model("wall"), model("ramp"));
+    assert_eq!((wall.body, ramp.body), (Body::Fixed, Body::Fixed));
+    assert!(close(&wall.translation, &[-2., 0.3, 2.5]) && close(&wall.scale, &[2., 0.3, 0.15]));
+    assert!(close(&ramp.rotation, &[(-0.1f32).sin(), 0., 0., (-0.1f32).cos()]));
 
     let camera = index.camera.unwrap();
     assert!(close(&camera.origin, &[0., 4., 11.]));
