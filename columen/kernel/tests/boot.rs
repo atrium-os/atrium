@@ -5415,6 +5415,8 @@ mod first_cell {
         // last fired, and is counted: a timer at a wrong rate shows.
         assert_eq!(w.b.kernel.early(0), Ok(1));
         assert_eq!(w.b.kernel.early_by(0), Ok(1));
+        // One count of 4000: not a 1024th of the wait.
+        assert_eq!(w.b.kernel.early_far(0), Ok(0));
         assert_eq!(told(&w, 2), [(0x6e0, 5000), (0x80b, 0)]);
         // At its count the wait ends, the thread is ready behind the
         // one that runs, and no timer is set: nothing is left.

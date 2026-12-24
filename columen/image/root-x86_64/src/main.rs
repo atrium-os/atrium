@@ -279,7 +279,8 @@ mod test {
     // And one that waits with a deadline: as many counts of the
     // processor's time ahead as the fourth word says. It adds the
     // status and one to the count, once, and runs on without a
-    // call.
+    // call. An answer that comes before the count it waited until
+    // is no status at all: it adds 256 for it.
     core::arch::global_asm!(
         ".global columen_test_times_out",
         "columen_test_times_out:",
@@ -287,12 +288,21 @@ mod test {
         "shl rdx, 32",
         "or rax, rdx",
         "add rax, [rsp + 24]",
+        "mov [rsp + 24], rax",
         "mov r10, rax",
         "mov eax, 5",
         "mov rdi, [rsp + 8]",
         "xor esi, esi",
         "call qword ptr [rsp]",
-        "inc rax",
+        "mov r8, rax",
+        "rdtsc",
+        "shl rdx, 32",
+        "or rax, rdx",
+        "cmp rax, [rsp + 24]",
+        "jae 2f",
+        "mov r8d, 255",
+        "2:",
+        "lea rax, [r8 + 1]",
         "mov rcx, [rsp + 16]",
         "lock add qword ptr [rcx], rax",
         "3:",

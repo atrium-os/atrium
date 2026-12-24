@@ -291,7 +291,7 @@ check "time without an end is counted for each core, and only the program's own 
 # the kernel sets it again; early by a part of the wait is a timer
 # that runs at another rate than the kernel believes.
 check "no interrupt of a timer came before the count it was set for by more than a hair" 1 \
-    "$(has '^columen: TEST no timer came early by more than a 4096th of a second$')"
+    "$(has '^columen: TEST no timer came early by more than a 1024th of its wait and a 50000th of a second$')"
 a="$(where '^columen: TEST core 1 runs a thread from its queue$')"
 b="$(where '^COLUMEN-TEST second-core-runs ok$')"
 c="$(where '^columen: TEST core 1 runs no thread any more, and waits$')"
@@ -596,7 +596,7 @@ check "nothing of the program failed" 0,1 "$(has 'FAILED'),$(has '^COLUMEN-TEST 
 # The rate the boot measured is the timer's: a timer that counts
 # faster than the kernel believes interrupts early (C-T-9).
 check "no interrupt of the timer that counts down came before the count it was set for by more than a hair" 1 \
-    "$(has '^columen: TEST no timer came early by more than a 4096th of a second$')"
+    "$(has '^columen: TEST no timer came early by more than a 1024th of its wait and a 50000th of a second$')"
 check "and the machine did not stop" 0 "$(has '^columen: STOP')"
 
 # A core that keeps the kernel's lock: the last processor takes it
