@@ -1591,3 +1591,75 @@ Shankar chose first-boot restore with all three recommended answers of
   dispensator `sealed` (slot and envelope parsing and bounds). The kmod
   case is not built here (no FreeBSD tree in the cloud); it is built and
   run with B4c's VM check.
+
+### 15.7 B4c design: the restore, op by op (2026-12-24, for review)
+
+The restore runs in two halves: first-boot setup, before any account
+exists, opens the disk and makes the account; the person's first login
+makes the persona folders in the old groups and fills them.
+
+**Setup's half** (atrium-oobe's privileged half: root on the host, while
+`oobe_pending`).
+
+1. The person picks "Restore from a backup disk", plugs it in, and types
+   the recovery key card and a new passcode. Setup expands the card with
+   ostiarius' HKDF, as for an account.
+2. Setup reads the disk's superblock: uuid, key id, the eight slots.
+   arcad `RS_BEGIN {recovery[32], uuid, key_id, slot[256] x n<=8}`.
+   arcad takes it only from uid 0 in jail 0 (peer xucred), only while no
+   person's store exists (arcad can't see `oobe_pending`; an empty store
+   is the same state, and it ends for good at the first V_CREATE), and
+   only with no restore running. It picks the type 4 slot whose
+   fingerprint is the typed key's, opens it (`open_vk_slot`), loads the
+   VK into the kernel keyring for `(key_id, uuid, group 0)`, and holds
+   the recovery key and the VK. Answers OK, WRONG_ROOT (no slot opens), or
+   DENIED.
+3. Setup mounts the disk read-only, `nosuid,noexec`, at a root-only
+   directory, as dispensatord does.
+4. For each `.horreum/<group>.key` (at most 64, each at most
+   `ENVELOPE_MAX`, read with O_NOFOLLOW): `RS_ENVELOPE {uuid, group,
+   bytes}`. arcad opens it with the held key, refuses one whose user
+   differs from the first, or a second for the same persona, and holds
+   it. Answers `user, persona` (never a key). Setup shows "Restore
+   <user>: <personas>".
+5. Setup provisions the account under the envelopes' user name, then
+   `V_CREATE` with the passcode and the same recovery key, as always.
+   With a restore held, arcad refuses a V_CREATE for another user or
+   with another recovery key. After making the store it adds, from what
+   it holds: each persona's folder key as a *restored* volume key item
+   (a new scope, `key_id | key uuid | group`, bound to no volume yet);
+   the disk's own key as a stick key item in Personal (scope `key_id |
+   disk uuid | 0`, account "Backup disk", from its slot), so the disk
+   opens here from now on; and each persona's copy for the disk (the
+   items GK_ADOPT makes), so the disk is already this machine's backup
+   disk for each persona. The recovery key is the proof here, stronger
+   than a press.
+6. `RS_END`: arcad zeroes the recovery key, the VK and the envelopes,
+   and drops the disk key from the keyring (it loads again from its item
+   at the next attach). A restore not ended is ended when 30 minutes
+   pass or arcad restarts (nothing is on disk until step 5).
+
+**The first login's half.**
+
+7. atrium-volumes, preparing a persona with no group yet, first asks
+   `VK_RESTORED {owner, uuid}`. When the persona has a restored item,
+   arcad rebinds it to this volume (scope `key_id | uuid | group`, with
+   the key uuid kept for the kernel), loads it, and answers `key_id,
+   group, key uuid`. atrium-volumes then makes the group with
+   `GROUP_ADOPT` (the old key uuid) instead of `GROUP_CREATE`, and its
+   domains empty as usual. Kernel change: `GROUP_ADOPT` is allowed on a
+   live volume too when the key uuid is not the volume's own.
+8. The files: Settings' Backup page (after login) shows "Bring back your
+   files from <disk>" for each restored persona; one press per persona
+   (B2-H1) has horreumd restore each domain's newest version on the disk
+   into that domain's empty root. The root's CAP_FSTAT descriptor comes
+   from atrium-volumes, which made it, never from an app. A domain whose
+   root is no longer empty is skipped and named.
+
+**Questions for review.** (a) Is "no store exists" an adequate stand-in
+for `oobe_pending` at arcad? (b) Step 5 makes the disk copies without a
+press: the recovery key proves more than a press does, but is the
+person told? (c) Step 7 widens GROUP_ADOPT to live volumes: root only,
+logged, but is there a way to keep it to restored groups? (d) Step 8
+waits for a press after login rather than restoring in setup: setup has
+no persona folders to restore into, and the press keeps B2-H1 whole.
