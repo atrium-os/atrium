@@ -1743,6 +1743,97 @@ several cores, and without timeouts or priorities).
 Not built: capabilities in a message sent by a trap, the buffer for longer
 messages, the bound notification of `Recv`.
 
+#### 6.1.3 The message buffer and capabilities by a trap: a design note (2026-12-24, not built, not reviewed)
+
+What is missing after the traps of §6.1.2: a message longer than six words, and
+capabilities in a message sent by a trap. Both need a place the program and the
+kernel share, the thread's message buffer.
+
+**What a buffer is.** One 4 KiB frame, set by `Thread.SetIPCBuffer(frame)`.
+
+- The frame must be ordinary memory of 4 KiB: not a device frame, not the page the
+  kernel publishes (columen-core §4g), not exposed memory (§7.2a), not sealed, and
+  with no executable mapping. Each is refused with `WrongKind` or the error `Map`
+  for writing would give, and each refusal has its test.
+- The call needs the write right on the thread capability and read and write on the
+  frame capability.
+- The thread keeps a child copy of the frame capability in a slot of its own, as it
+  does for its address space and its root CNode (C39-2). A revoke of the frame from
+  above, or of the capability it was set through, takes the buffer away like any
+  other derived capability. The thread object grows a fourth slot.
+- While it is set, the buffer counts as a writable mapping of the frame (§3.6, "the
+  kernel's own writes count"): `Seal` and a mapping to execute are refused.
+- The program maps the same frame wherever it likes to read and write it. The kernel
+  does not care whether or where it is mapped.
+
+**How the kernel reaches it.** By the frame's physical address through its own
+mapping of memory, under the kernel's lock, never through an address of the
+program's. So there is no user address the kernel dereferences, no window in which
+user memory is open to the kernel, and no page fault of the kernel's on a user page.
+
+**What holds the frame while the kernel writes.** The thread's own capability. Every
+write happens under the lock; a delete or revoke that would free the frame takes the
+same lock and empties the thread's slot first; the kernel finds the frame through
+that slot at each use and keeps its address nowhere else (no core caches it). So a
+write never lands in memory that was given back. The frame's own destruction waits
+for cores that may still have it mapped, as for any frame; the kernel's writes need
+no record because they are not made through a translation.
+
+**Layout** (512 words; all of it is the program's to read and write):
+
+| Words | What |
+|---|---|
+| 0 to 233 | message words 6 to 239 |
+| 240 to 245 | up to three capabilities to send: for each, a slot address and a word saying given away or copied with which rights |
+| 248 to 250 | up to three slot addresses to receive into |
+| 251 | what the receiver accepts (§6.1.1) |
+
+**Bounds, before anything is copied.** The header is read from the register. More
+than 240 words or more than 3 capabilities is `BadArgument`. More than six words, or
+any capability, from a thread with no buffer is `NotConfigured`. The capability
+words (at most six to send; four to receive) are each read once into the kernel's
+own variables and checked there; the buffer is not read again for them. A queued
+caller's capability names are kept in its thread object, as today.
+
+**The words.** The six in registers are taken at the trap, as today. The rest stay
+in the sender's buffer until the meeting and are then copied, word by word, each
+read once, straight into the receiver's buffer under the lock: at most 234 words,
+about 2 KiB. The kernel looks at none of them. A caller that waits in the queue may
+go on changing its buffer through another thread; that changes its own message and
+nothing else. An answer's words are copied into the caller's buffer by the core that
+answers; the registers still wait for the caller's own core (§6.1.2).
+
+**A receiver that cannot take the message.** Judged at the meeting, like slots
+(C44-1): a message of more than six words for a receiver with no buffer is refused
+as a message with more capabilities than the receiver named slots for is, the
+sender has the error, the receiver waits on, and nothing was written.
+
+**A buffer that went while its thread waited.** A queued caller whose message needs
+a buffer and which has none when it is met is sent away with `NotConfigured` and
+nothing is written anywhere. A receiver that named slots through a buffer it has
+lost is treated as one with no buffer. `SetIPCBuffer` on a thread that waits ends
+the wait with `Cancelled`, as `SetRoot` does (C47-1).
+
+**Capabilities by a trap.** The two passes of §6.1.1 as they are in
+`core/src/wait.rs`: the first checks every item, every destination, the receiver's
+buffer and the count of words against the state as the send found it; the second
+moves the capabilities and copies the words and cannot fail. A refused transfer
+changes nothing, the receiver's buffer included.
+
+**How it is checked.** The model gets the buffer as a thing a thread has (the frame
+and its counts), not the words. The lockstep harness's tags (C-IPC-2) grow to the
+buffer's words, and in the worlds with cores the hardware stand-in records what
+`deliver` writes and compares it with the tag expected for that thread (the
+review's extension). Planted faults for each refusal above.
+
+**Open questions for the review.**
+1. Refuse (as above) or cut short a long message for a receiver with no buffer?
+   Refusing keeps "nothing is dropped silently"; it also lets a server without a
+   buffer bound what clients can make it copy.
+2. Is a copy of 2 KiB under the lock acceptable beside the 2 MiB zeroing of C-T-11?
+3. Capability names in the buffer, or in three more registers? The buffer costs a
+   read of shared memory, once; registers are full on x86-64.
+
 ### 6.2 Passive servers, and their limits
 
 A **passive server** has no budget of its own; during a call it runs on the caller's

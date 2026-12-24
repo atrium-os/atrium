@@ -455,7 +455,7 @@ fn make<M: Mem, H: Hardware>(
             // its answer, until the count in the timeout register
             // at the latest (kernel spec §6.1, §8.1).
             if cap.kind == ObjectType::Endpoint {
-                k.offer(carried(info, r)?)?;
+                let message = carried(info, r)?;
                 let via = SlotAddr::from_raw(register(r, CAPABILITY));
                 return k.call_until(
                     thread,
@@ -463,7 +463,7 @@ fn make<M: Mem, H: Hardware>(
                     &[],
                     (&[], Accept::ANY),
                     STEPS,
-                    register(r, TIMEOUT),
+                    (register(r, TIMEOUT), Some(message)),
                 );
             }
             let method = Method::from_raw(info.label())
@@ -513,8 +513,7 @@ fn make<M: Mem, H: Hardware>(
                 SlotAddr::from_raw(register(r, CAPABILITY)),
                 Reach::Use,
             )?;
-            k.offer(message)?;
-            k.send_now(via, &[], STEPS)
+            k.send_now(via, &[], STEPS, Some(message))
         }
         // A message that waits is taken now; otherwise the thread
         // waits for one, as the timeout register says. The answer,
@@ -545,8 +544,7 @@ fn make<M: Mem, H: Hardware>(
             let by = SlotAddr::from_raw(register(r, CAPABILITY));
             let at = SlotAddr::from_raw(register(r, SECOND));
             let reply = k.resolve(root, by, Reach::Use)?;
-            k.offer(message)?;
-            k.reply(reply, &[])?;
+            k.reply(reply, &[], Some(message))?;
             *replied = true;
             k.recv_until(
                 thread,

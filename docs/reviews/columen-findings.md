@@ -4102,6 +4102,42 @@ Review of 2de36fe (no High). Asked for and built:
     its own). Not built: capabilities by a trap, the buffer for
     more than six words, the bound notification of `Recv`, a
     badge other than nought through `Mint` in the boot test.
+    **Reviewed 2026-12-24 (of 65d3a56): nothing High.**
+    **C-IPC-1 (Low, the reviewer's; built):** the message was held
+    in a field of the kernel between `offer` and the call that
+    took it, safe only by care. It is an argument of `call_until`,
+    `send_now` and `reply` now and the field is gone.
+    **C-IPC-2 (Medium, the reviewer's; built, not reviewed):**
+    nothing compared message words, and words that reach the wrong
+    thread are a leak. The lockstep harness tags every message with
+    its sender and its number and compares what every thread
+    carries after every step (core spec §4h); six of seven planted
+    faults found, among them the two asked for (a receiver left
+    with the message before, a cancelled caller's words kept); the
+    seventh was a line that did nothing. A thread's words go when
+    its wait ends (`leave_place`), which the check covers.
+    Point 6 has its test at the traps: the server deletes its Reply
+    capability while it holds a caller, and the deleting call is
+    back with the caller able to run and `PeerGone` its answer.
+    **Reviewed 2026-12-24 (of 51ef626): C-IPC-1 closed; C-IPC-2
+    closed for the worlds without cores.** Owed (Low): in the
+    worlds with cores the hardware stand-in records the words
+    `deliver` writes and compares them with the tag expected for
+    that thread. **Built (not reviewed):** the stand-in notes for
+    every `deliver` the thread, whether the answer was an error,
+    and the words the thread object held; after each step they are
+    compared with what the harness says is due to that thread
+    (`after_step`). The walk with deadlines must see more answers
+    with words than it has worlds (226 in 150); four planted faults
+    found by that walk alone. The design note for the message
+    buffer is kernel spec §6.1.3, **reviewed 2026-12-24: nothing
+    High, go ahead**, with three points to build in: one frame as
+    the buffer of both sides (define and test), a copy in a single
+    pass that reads nothing back from the buffer (plant: the header
+    read again at the meeting), and ABI text that a caller keeps
+    its buffer while it waits. Answers: refuse and never cut short;
+    2 KiB under the lock is fine and is counted in the longest
+    hold; capability names in registers if they fit.
   - **Budgets in the kernel code (mine, 2026-12-23; not
     reviewed).** `docs/spec/columen-core.md` §4f. Words in the
     SchedContext's body and in each core's block; a context out
