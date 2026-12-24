@@ -61,6 +61,9 @@ ro_paths = [
 
     # Atrium config (jaild policy itself, services manifests).
     "/etc/atrium",
+    # The system's app grants alone, one file: horreumd checks a caller's
+    # `backups` grant without seeing the rest of /etc/atrium.
+    "/etc/atrium/policy.toml",
 
     # The system trust store (public certificates only), for the WebDAV
     # share server (network-shares.md S2).
@@ -81,6 +84,12 @@ ro_paths = [
     # Sigillum's client socket directory, for arcad: verify-each-use items
     # are asked of sigillumd first (arca.md §6.2, sigillum.md §8).
     "/atrium/sockets/sigillum",
+    # For horreumd (backup.md §13.11): its own socket folder (its supervisor
+    # binds horreum.sock), portcullisd's (BackupSources, answered to _horreum
+    # only) and dispensatord's (LIST, SUBSCRIBE, BACKUP_NAMES).
+    "/atrium/sockets/horreum",
+    "/atrium/sockets/portcullis",
+    "/atrium/sockets/removable-media",
     # Arca's courier registry (courier uid -> user, persona, endpoint), one
     # file, written by the courier launcher; read by arcad (arca.md §4.1).
     "/var/run/atrium/courier-registry",
