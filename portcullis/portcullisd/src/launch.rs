@@ -653,6 +653,7 @@ fn launch_inner(
             portcullis_policy::Policy::load(&portcullis_policy::Policy::user_path(user))
                 .is_ok_and(|p| p.background_allowed(app_id, persona, &manifest_hash))
         }),
+        grant_groups: Vec::new(),
     };
     let debug_tree = match &debug {
         Some(_) => Some(debug_tree().map_err(|e| LaunchError::Failed("debug", e))?),
@@ -1001,8 +1002,11 @@ fn launch_inner(
     /* The persona's Pictures, read-only (`pictures`, photos.md §2.3): the
      * person granted it; nothing else of the home. Writes go through Files. */
     if manifest.capabilities.pictures == Some(true) && manifest.capabilities.home_files != Some(true) {
-        match portcullisd::home::pictures_mount(user, persona, &run_as_user, &jail_path) {
-            Ok((src, dst)) => jc.add_mount(&src, &dst, "nullfs", &["ro", "nosuid", "noexec"]),
+        match portcullisd::home::pictures_mount(user, persona, &jail_path) {
+            Ok((src, dst, gid)) => {
+                jc.add_mount(&src, &dst, "nullfs", &["ro", "nosuid", "noexec"]);
+                app_run.grant_groups.push(gid);
+            }
             Err(e) => {
                 full_teardown(&jail_path, None);
                 return Err(LaunchError::Failed("pictures", e));
@@ -1429,6 +1433,10 @@ pub struct AppRun {
     /// allowed it in this persona, passed on as `ATRIUM_RESIDENT` so the app
     /// can say what happens when its window closes (clock.md §3).
     pub resident: Option<bool>,
+    /// Supplementary groups this launch's grants give (`pictures`: the
+    /// persona's files group), passed to jaild for this run only and never
+    /// written to group(5), so they end with the grant (photos.md P1-M2).
+    pub grant_groups: Vec<u32>,
 }
 
 /// A background app's `[resources]` as rctl ceilings; `None` for any other
@@ -1552,7 +1560,10 @@ fn run_one_jail(
     }
     let gid = jaild::ffi::account(run.uid).map(|(_, g)| g)
         .ok_or_else(|| LaunchError::Failed("account", format!("uid {} has no account", run.uid)))?;
-    let groups = account_groups(&run.user, gid).map_err(fail("groups"))?;
+    let mut groups = account_groups(&run.user, gid).map_err(fail("groups"))?;
+    groups.extend(run.grant_groups.iter().copied().filter(|&g| g != gid));
+    groups.sort_unstable();
+    groups.dedup();
     let parts = portcullisd::jail_request::RequestParts {
         class: jaild::protocol::JailClass::App { owner: run.owner.clone(), app_id: run.app_id.clone(), debug: run.debug },
         run: Some(portcullisd::jail_request::RunAs {

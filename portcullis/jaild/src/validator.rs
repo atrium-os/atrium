@@ -50,6 +50,7 @@ pub fn validate_create(
     validate_tessera_backup(req, policy)?;
     validate_vmm(req, policy)?;
     validate_arca_setup(req, policy)?;
+    validate_person_folders(req, policy)?;
     for m in &req.mounts {
         if is_owned_mount(m, policy) {
             validate_owned_mount(m, req.exec.as_ref())?;
@@ -592,6 +593,30 @@ fn validate_arca_setup(req: &CreateJailRequest, policy: &Policy) -> Result<(), J
                 rule:   "arca_setup.not_allowed",
                 detail: format!("jail {:?} may not mount {} (arcad's setup socket)", req.name, m.source),
             });
+        }
+    }
+    Ok(())
+}
+
+/// An app jail mounts one of its owner's own folders read-write only when
+/// it is the file manager (photos.md P1-M1). An app given a files group to
+/// read one folder (Pictures) would otherwise write the others through any
+/// read-write mount under the home.
+fn validate_person_folders(req: &CreateJailRequest, policy: &Policy) -> Result<(), JaildError> {
+    let Some(crate::protocol::JailClass::App { owner, app_id, .. }) = &req.class else { return Ok(()) };
+    if policy.apps.files_writers.iter().any(|a| a == app_id) {
+        return Ok(());
+    }
+    for m in req.mounts.iter().filter(|m| matches!(m.kind, MountKind::RwNullfs)) {
+        let src = std::path::Path::new(&m.source);
+        for home in [format!("/home/{owner}"), format!("/usr/home/{owner}")] {
+            for f in jaild_policy::PERSON_FOLDERS {
+                let dir = std::path::Path::new(&home).join(f);
+                // In it, or above it (the home itself).
+                if src.starts_with(&dir) || (dir.starts_with(src) && src.starts_with(&home)) {
+                    return deny("apps.person_folder_rw", format!("{app_id} may not mount {} read-write", m.source));
+                }
+            }
         }
     }
     Ok(())
@@ -3282,6 +3307,29 @@ mod tests {
     }
 
     #[test]
+    fn only_the_file_manager_mounts_a_persons_folders_read_write() {
+        let p = load_sample_policy();
+        let mount = |src: &str, kind: MountKind| MountSpec { source: src.into(), dest: "atrium/home/x".into(), kind, size_mb: None, owner: None, noexec: false };
+        for (src, kind, ok) in [
+            ("/home/alice/Pictures", MountKind::RoNullfs, true),
+            ("/home/alice/Pictures", MountKind::RwNullfs, false),
+            ("/usr/home/alice/Documents/sub", MountKind::RwNullfs, false),
+            ("/home/alice/.atrium/personas/work/Pictures", MountKind::RwNullfs, false),
+            ("/home/alice", MountKind::RwNullfs, false),
+            ("/home/alice/.atrium/apps/org.example.sheets", MountKind::RwNullfs, true),
+            ("/home/bob/Documents", MountKind::RwNullfs, true),
+        ] {
+            let mut r = app_req(2001, vec![3001]);
+            r.mounts = vec![mount(src, kind)];
+            assert_eq!(validate_person_folders(&r, &p).is_ok(), ok, "{src} {kind:?}");
+        }
+        let mut r = app_req(2001, vec![3001]);
+        r.class = Some(JailClass::App { owner: "alice".into(), app_id: "org.atrium.scrinium".into(), debug: false });
+        r.mounts = vec![mount("/home/alice/Documents", MountKind::RwNullfs)];
+        assert!(validate_person_folders(&r, &p).is_ok(), "Files");
+    }
+
+    #[test]
     fn devices_and_groups_need_a_class() {
         let p = load_sample_policy();
         let mut r = instance_req("app-x", "/var/lib/atrium/jails/app-x", "/usr/local/bin/x", false);
@@ -3752,6 +3800,7 @@ mod kani_proofs {
                 class_roots: Vec::new(),
                 class_ro_subtrees: Vec::new(),
                 class_rw_subtrees: Vec::new(),
+                files_writers: Vec::new(),
             },
             resource_control: Default::default(),
             mlock: Default::default(),

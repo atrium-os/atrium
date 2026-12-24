@@ -152,7 +152,20 @@ a fuzz target until the tree has cargo-fuzz).
   at `/atrium/home/Pictures`. A failure stops the launch.
 - jaild needs no new entry: a classed app jail's read-only mounts under
   `/home/{owner}` are already allowed (`class_rw_subtrees`).
-- Checked in the VM with P5.
+- Review (P1-M1): jaild refuses an app jail any read-write mount in or
+  above its owner's own folders (Documents, Downloads, Pictures, Music,
+  Videos, `.atrium/personas`, under `/home/<owner>` or `/usr/home/<owner>`)
+  unless its app id is in `apps.files_writers` (the file manager only),
+  rule `apps.person_folder_rw`, host test. So a files group given to read
+  Pictures can't become a write anywhere through a later mount.
+- Review (P1-M2): the persona's files group is given to the process for
+  this launch only (`AppRun::grant_groups`, passed in jaild's exec groups),
+  never written to group(5), so it ends with the grant. `home-files`
+  still adds Scrinium's uid to group(5); moving it to the same per-launch
+  groups is owed.
+- Checked in the VM with P5: mount -p shows Pictures as the jail's only
+  `/home` folder mount, read-only; after a revoke and relaunch, the
+  process's groups no longer hold the files group.
 
 ## 10. As built: P2 (2026-12-24)
 

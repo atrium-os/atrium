@@ -825,22 +825,15 @@ fn mark_origin(_: &std::fs::File, _: &str) -> std::io::Result<()> {
 
 /// The person's folders and where each goes in the jail at `root`.
 /// The `pictures` capability (photos.md §2.3): the instance's persona's
-/// Pictures folder, `run_as` given that persona's files group so it can
-/// read it, and where it goes in the jail (mounted read-only).
-pub fn pictures_mount(person: &str, persona: Option<&str>, run_as: &str, root: &Path) -> Result<(PathBuf, PathBuf), String> {
-    let src = match persona.filter(|p| *p != "personal") {
-        None => {
-            let (home, _) = ensure_person(person)?;
-            grant_group(person, run_as)?;
-            home.join("Pictures")
-        }
-        Some(p) => {
-            let (dir, _) = ensure_persona(person, p)?;
-            grant_persona_group(person, p, run_as)?;
-            dir.join("Pictures")
-        }
+/// Pictures folder, where it goes in the jail (mounted read-only), and the
+/// persona's files group, which the launch gives the process for this run
+/// only (P1-M2: never written to group(5), so it ends with the grant).
+pub fn pictures_mount(person: &str, persona: Option<&str>, root: &Path) -> Result<(PathBuf, PathBuf, u32), String> {
+    let (src, gid) = match persona.filter(|p| *p != "personal") {
+        None => ensure_person(person).map(|(home, gid)| (home.join("Pictures"), gid))?,
+        Some(p) => ensure_persona(person, p).map(|(dir, gid)| (dir.join("Pictures"), gid))?,
     };
-    Ok((src, root.join(IN_JAIL).join("Pictures")))
+    Ok((src, root.join(IN_JAIL).join("Pictures"), gid))
 }
 
 pub fn mounts(home: &Path, root: &Path) -> Vec<(PathBuf, PathBuf)> {

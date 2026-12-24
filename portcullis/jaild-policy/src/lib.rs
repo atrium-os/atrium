@@ -1529,7 +1529,17 @@ pub struct AppsPolicy {
     /// And read-write (or read-only).
     #[serde(default)]
     pub class_rw_subtrees:         Vec<String>,
+    /// The apps (by id) an app jail may mount one of the person's own
+    /// folders into read-write (photos.md P1-M1): the file manager. Any
+    /// other app gets them read-only, or not at all.
+    #[serde(default)]
+    pub files_writers:             Vec<String>,
 }
+
+/// The person's own folders under a home (homes.md §2) and the personas'
+/// (`.atrium/personas`), which only `AppsPolicy::files_writers` mount
+/// read-write.
+pub const PERSON_FOLDERS: &[&str] = &["Documents", "Downloads", "Pictures", "Music", "Videos", ".atrium/personas"];
 
 impl Policy {
     pub fn load(path: impl AsRef<Path>) -> Result<Self, PolicyError> {
@@ -2539,6 +2549,7 @@ mod kani_proofs {
                 class_roots: vec![],
                 class_ro_subtrees: vec![],
                 class_rw_subtrees: vec![],
+                files_writers: vec![],
             },
             resource_control: ResourceControl::default(),
             mlock: MlockPolicy::default(),
