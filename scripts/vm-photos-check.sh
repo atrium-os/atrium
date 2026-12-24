@@ -165,8 +165,8 @@ rm -rf $P; mkdir -p $P/2024
 chown -R alice:files-alice $P; chmod 2770 $P $P/2024
 install -o alice -g files-alice -m 0660 $B/a-red.jpg $P/2024/
 install -o alice -g files-alice -m 0660 $B/b-green.png $B/c-blue.jpg $B/evil.jpg $B/evil2.jpg $P/
-# evil2.jpg comes between green and blue: the third picture of a decoder
-# session, so its refusal is asked again in a fresh one (P3-L1).
+# evil2.jpg comes between green and blue, never the first picture of a
+# decoder session, so its refusal is asked again in a fresh one (P3-L1).
 touch -t 202612190900 $P/c-blue.jpg; touch -t 202612200900 $P/evil2.jpg; touch -t 202612210900 $P/b-green.png; touch -t 202612220900 $P/evil.jpg
 ln -s /etc/master.passwd $P/link.jpg
 # Photos' own data from an earlier run goes: this run's index is new.
@@ -251,7 +251,8 @@ logwait $T/scrinium.log 'providing picker' 30 || die "Files provides no picker: 
 decodes() { V "grep -c 'system worker org.atrium.image-decode .* runs as _imagedec' $PLOG" | tr -d ' '; }
 
 echo "=== Photos, in Personal"
-V "daemon -f -o $T/launch.log su -m alice -c 'portcullis launch --no-prompt org.atrium.photos' </dev/null"
+# Through alice's grant: --no-prompt would grant the whole manifest.
+V "daemon -f -o $T/launch.log su -m alice -c 'portcullis launch org.atrium.photos' </dev/null"
 i=0; while [ $i -lt 60 ] && ! V "pgrep -x atrium-photos >/dev/null"; do sleep 2; i=$((i+2)); done
 PID=$(V "pgrep -x atrium-photos | head -1")
 [ -n "$PID" ] && ok "Photos started" || die "no Photos: $(V "tail -3 $T/launch.log; grep -iE 'refus|error' $PLOG | tail -3" | tr '\n' ';')"
@@ -270,7 +271,9 @@ PN=$(V "id -nu $PU")
 if [ -z "$PN" ]; then bad "Photos' account name for uid $PU"
 elif V "pw groupshow files-alice" | cut -d: -f4 | tr ',' '\n' | grep -qx "$PN"; then bad "group(5) names Photos ($PN) in files-alice"
 else ok "and group(5) never names it ($PN)"; fi
-W=$(V "jexec -u $PN $PJ /bin/sh -c 'echo x > /atrium/home/Pictures/written.jpg' 2>&1; test -e $P/written.jpg && echo WROTE")
+# The jail (the bundle) has no shell: root writes through the jail's
+# mount point, which a read-only mount refuses whoever asks.
+W=$(V "sh -c 'echo x > $PROOT/atrium/home/Pictures/written.jpg' 2>&1; test -e $P/written.jpg && echo WROTE")
 case "$W" in *WROTE*) bad "Photos wrote into Pictures" ;; *"Read-only file system"*) ok "a write into the mount is refused (EROFS)" ;; *) bad "the write: [$W]" ;; esac
 
 logwait $T/launch.log 'atrium-photos: walked Pictures' 60 && ok "walked" || bad "no walk: $(V "tail -3 $T/launch.log" | tr '\n' ';')"
@@ -278,7 +281,12 @@ WK=$(V "grep 'atrium-photos: walked Pictures' $T/launch.log | tail -1")
 case "$WK" in *": 5 pictures, "[1-9]*" left out"*) ok "5 pictures, the link left out ($WK)" ;; *) bad "the walk: $WK" ;; esac
 logwait $T/launch.log 'index saved: .* 0 to go' 120 || true
 check "the index: 3 thumbnails, both hostile files refused, the ones after them done" "atrium-photos: index saved: 5 pictures, 3 thumbnails, 2 refused by the decoder, 0 to go" "$(V "grep 'index saved' $T/launch.log | tail -1")"
-check "the mid-session refusal was asked again in a fresh session (P3-L1)" 1 "$(count $T/launch.log 'a refusal asked again in a fresh decoder session')"
+# Photos decodes the pictures in view first, in walk order before its
+# window is laid out, so whether evil.jpg opens a session varies; evil2.jpg
+# never does. At least one refusal is asked again, and at most one per
+# hostile file: a fresh session's refusal is believed.
+AG=$(count $T/launch.log 'a refusal asked again in a fresh decoder session')
+case "$AG" in 1|2) ok "a mid-session refusal was asked again in a fresh session, $AG of 2 (P3-L1)" ;; *) bad "refusals asked again: [$AG], want 1 or 2 (P3-L1)" ;; esac
 [ "$(decodes)" -ge 2 ] && ok "decoded as _imagedec ($(decodes) sessions: the fresh one too)" || bad "no decoder session as _imagedec: $(V "grep -i 'system worker' $PLOG | tail -3" | tr '\n' ';')"
 check "the decoder never ran as Photos" 0 "$(V "grep -c 'system worker org.atrium.image-decode .* runs as [^_]' $PLOG" | tr -d ' ')"
 PL=$(newest_line); set -- $(geom "$PL"); PW=${1:-0}; PH=${2:-0}; PX=${3:-0}; PY=${4:-0}
@@ -312,7 +320,7 @@ logwait $T/scrinium.log 'asking whether to delete a file for uid' 20 && ok "File
 check "not a refusal" 0 "$(count $T/scrinium.log 'asking whether to delete a file .*(refused)')"
 shot 3 photos-1-sheet
 sheet_button
-logwait $T/scrinium.log "deleted a file on the person's press" 20 && ok "Files deleted on the person's press" || bad "no delete: $(V "grep picker $T/scrinium.log | tail -3" | tr '\n' ';')"
+logwait $T/scrinium.log "deleted a file on the person.s press" 20 && ok "Files deleted on the person's press" || bad "no delete: $(V "grep picker $T/scrinium.log | tail -3" | tr '\n' ';')"
 logwait $T/launch.log 'Files deleted a picture' 10 && ok "Photos heard it" || bad "Photos: $(V "tail -2 $T/launch.log" | tr '\n' ';')"
 check "only b-green.png is gone" "2024 c-blue.jpg evil.jpg evil2.jpg link.jpg" "$(V "ls $P" | tr '\n' ' ' | sed 's/ $//')"
 shot 4 photos-2-deleted
@@ -334,16 +342,17 @@ sheet_button                                 # Close
 logwait $T/launch.log 'the person kept the picture' 15 && ok "Photos hears only that the picture was kept" || bad "Photos: $(V "tail -2 $T/launch.log" | tr '\n' ';')"
 V "test -f $P/c-blue.jpg" && ok "c-blue.jpg stays" || bad "c-blue.jpg was deleted"
 V "pkill -x atrium-photos"; sleep 4
-V "daemon -f -o $T/launch-2.log su -m alice -c 'portcullis launch --no-prompt org.atrium.photos' </dev/null"; sleep 12
+V "daemon -f -o $T/launch-2.log su -m alice -c 'portcullis launch org.atrium.photos' </dev/null"; sleep 12
 if V "pgrep -x atrium-photos >/dev/null"; then bad "Photos started again without alice's grant"
-elif V "grep -qiE 'approv|not allowed|no grant|refus' $T/launch-2.log"; then ok "a new launch is refused without her grant ($(V "tail -1 $T/launch-2.log" | cut -c1-120))"
+elif V "grep -qiE 'approv|not allowed|no grant|not yet granted|refus' $T/launch-2.log"; then ok "a new launch is refused without her grant ($(V "tail -1 $T/launch-2.log" | cut -c1-120))"
 else bad "the launch didn't start, but said no refusal: $(V "tail -2 $T/launch-2.log" | tr '\n' ';')"; fi
 check "Photos quit: no decoder jail is left" 0 "$(V "jls name | grep -c image-decode" | tr -d ' ')"
 
 echo "=== Photos in Work"
 V "su -m alice -c 'portcullis policy grant org.atrium.photos'" >/dev/null
-V "PF=/var/db/atrium/alice/policy.toml; printf '[personas.work]\ncolour = \"blue\"\n' >> \$PF"
-wlaunch() { V "daemon -f -o $T/launch-work.log su -m alice -c 'portcullis launch --no-prompt --persona work org.atrium.photos' </dev/null"; }
+# portcullisd keeps her policy cached: it rereads it on reload.
+V "PF=/var/db/atrium/alice/policy.toml; printf '[personas.work]\ncolour = \"blue\"\n' >> \$PF; su -m alice -c 'portcullis daemon reload' >/dev/null"
+wlaunch() { V "daemon -f -o $T/launch-work.log su -m alice -c 'portcullis launch --persona work org.atrium.photos' </dev/null"; }
 # The first launch makes Work's Pictures; a picture of Work's own goes in,
 # and Photos starts again to walk it.
 WP=$AH/.atrium/personas/work/Pictures
