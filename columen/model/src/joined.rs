@@ -409,6 +409,21 @@ pub enum KernelCall {
         at: SlotAddr,
         deadline: u64,
     },
+    /// The `Call` trap with a deadline for the whole call, by the
+    /// thread the core runs, carrying no capability.
+    CallUntil {
+        via: SlotAddr,
+        deadline: u64,
+        budget: u32,
+    },
+    /// The `Recv` trap with a deadline, by the thread the core runs,
+    /// taking no capability: nought only looks.
+    RecvUntil {
+        at: SlotAddr,
+        reply: SlotAddr,
+        deadline: u64,
+        budget: u32,
+    },
     /// `Thread.SetRoot`.
     SetRoot {
         thread: SlotRef,
@@ -1827,6 +1842,23 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             KernelCall::WaitUntil { at, deadline } => {
                 let waiter = by.ok_or(Error::NotConfigured)?;
                 done(caps.wait_until(waiter, at, deadline).map(|_| ()))
+            }
+            KernelCall::CallUntil {
+                via,
+                deadline,
+                budget,
+            } => {
+                let caller = by.ok_or(Error::NotConfigured)?;
+                caps.call_until(caller, via, &[], (&[], Accept::ANY), budget, deadline)
+            }
+            KernelCall::RecvUntil {
+                at,
+                reply,
+                deadline,
+                budget,
+            } => {
+                let receiver = by.ok_or(Error::NotConfigured)?;
+                caps.recv_until(receiver, (at, reply), (&[], Accept::ANY), budget, deadline)
             }
             KernelCall::SetRoot {
                 thread,

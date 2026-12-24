@@ -33,6 +33,7 @@
 //! are copied by the trap path, which comes with the hardware layer).
 
 use crate::addr::Reach;
+use crate::clock::FOREVER;
 use crate::handle::{Header, SlotAt};
 use crate::kernel::{has, Halt, Kernel, Progress, SlotName, Stop};
 use crate::layout::thread;
@@ -459,6 +460,15 @@ impl<M: Mem> Kernel<M> {
     /// that held it holds nothing, and its words say nothing. How the
     /// wait ended is for the caller to write.
     pub(crate) fn leave(&mut self, t: Header, wait: Waiting) -> Result<(), Fault> {
+        self.leave_place(t, wait)?;
+        self.timer_end(t)
+    }
+
+    /// The thread leaves where it waits, and its deadline stays: a
+    /// caller that a receiver meets goes on waiting, for the answer,
+    /// until the same count (kernel spec §8.1). Every other end of a
+    /// wait is [`Kernel::leave`].
+    fn leave_place(&mut self, t: Header, wait: Waiting) -> Result<(), Fault> {
         match wait {
             Waiting::Calling(endpoint) => self.dequeue(endpoint, t)?,
             Waiting::Receiving(endpoint, reply) => {
@@ -469,7 +479,6 @@ impl<M: Mem> Kernel<M> {
             Waiting::Notified(notification) => notification.set_waiter(&mut self.mem, None)?,
         }
         t.set_wait(&mut self.mem, None)?;
-        self.timer_end(t)?;
         for n in thread::WAIT_ROOT..=thread::WAIT_ACCEPT {
             self.thread_store(t, n, 0)?;
         }
@@ -693,12 +702,48 @@ impl<M: Mem> Kernel<M> {
         accept: Accept,
         budget: u32,
     ) -> Result<Progress, Stop> {
+        self.call_until(caller, via, items, (into, accept), budget, FOREVER)
+    }
+
+    /// [`Kernel::call`] with a deadline, a count of the time counter
+    /// (kernel spec §8.1), for the whole call: the wait for a
+    /// receiver and the wait for the answer. When the time has
+    /// reached it and the timer of the caller's core is looked at
+    /// the call ends with `TimedOut` wherever it stands: a queued
+    /// caller leaves the queue with its capabilities its own, and
+    /// one a server has met is let go by the Reply object, whose
+    /// later answer finds nobody. [`FOREVER`] is no deadline.
+    ///
+    /// # Errors
+    /// As `call`; `BadArgument` for nought (a call always waits:
+    /// `Send` is the trap that does not), and for a deadline in a
+    /// kernel that has no cores; `TimedOut`, with nothing changed,
+    /// for a deadline that has passed.
+    pub fn call_until(
+        &mut self,
+        caller: Header,
+        via: SlotAddr,
+        items: &[(SlotAddr, Give)],
+        taking: (&[SlotAddr], Accept),
+        budget: u32,
+        until: u64,
+    ) -> Result<Progress, Stop> {
+        let (into, accept) = taking;
+        if until == 0 {
+            return Err(Error::BadArgument.into());
+        }
         let root = self.thread_root(caller)?.ok_or(Error::NotConfigured)?;
         if items.len() > MAX_MESSAGE_CAPS {
             return Err(Error::BadArgument.into());
         }
         let (items, into) = (pack(items), pack(into));
         self.may_block(caller)?;
+        if until <= self.time {
+            return Err(Error::TimedOut.into());
+        }
+        if until != FOREVER && self.cores.is_none() {
+            return Err(Error::BadArgument.into());
+        }
         let (_, cap) = self.named_cap(self.resolve(root, via, Reach::Use)?)?;
         let endpoint = cap.object;
         let (badge, given) = self.caller_fit(root, via, endpoint, &items)?;
@@ -726,6 +771,7 @@ impl<M: Mem> Kernel<M> {
             caller.set_wait(&mut self.mem, Some(Waiting::Calling(endpoint)))?;
             self.set_names(caller, root, (Some(via), None), &items, (&into, accept))?;
             caller.set_answer(&mut self.mem, None)?;
+            self.timer_begin(caller, until)?;
             return Ok(Progress::Done);
         };
         match self.hand_over(given, theirs, they) {
@@ -736,8 +782,9 @@ impl<M: Mem> Kernel<M> {
         receiver.set_answer(&mut self.mem, Some(Ok(badge)))?;
         self.requeue(receiver)?;
         self.give_up(caller)?;
-        self.held_for_answer(caller, reply, root, &into, accept)
-            .map(|()| Progress::Done)
+        self.held_for_answer(caller, reply, root, &into, accept)?;
+        self.timer_begin(caller, until)?;
+        Ok(Progress::Done)
     }
 
     /// The caller's message is delivered: the Reply object holds it
@@ -790,6 +837,32 @@ impl<M: Mem> Kernel<M> {
         accept: Accept,
         budget: u32,
     ) -> Result<Progress, Stop> {
+        self.recv_until(receiver, (at, reply), (into, accept), budget, FOREVER)
+    }
+
+    /// [`Kernel::recv`] with a deadline, a count of the time counter
+    /// (kernel spec §8.1). A caller that waits is met whatever the
+    /// deadline. With none there, nought does not wait (`NotReady`),
+    /// [`FOREVER`] waits for good, and any other count ends the wait
+    /// with `TimedOut` once the time has reached it and the timer of
+    /// the receiver's core is looked at: the Reply object is free
+    /// again.
+    ///
+    /// # Errors
+    /// As `recv`; `NotReady` for nought with no caller to meet;
+    /// `TimedOut` for a deadline that has passed; `BadArgument` for a
+    /// deadline in a kernel that has no cores. All three after the
+    /// callers that could not be served were sent away, as a receive
+    /// that waits does.
+    pub fn recv_until(
+        &mut self,
+        receiver: Header,
+        caps: (SlotAddr, SlotAddr),
+        taking: (&[SlotAddr], Accept),
+        budget: u32,
+        deadline: u64,
+    ) -> Result<Progress, Stop> {
+        let ((at, reply), (into, accept)) = (caps, taking);
         let root = self.thread_root(receiver)?.ok_or(Error::NotConfigured)?;
         let into = pack(into);
         self.may_block(receiver)?;
@@ -820,7 +893,7 @@ impl<M: Mem> Kernel<M> {
             };
             match met {
                 Ok(badge) => {
-                    self.leave(caller, Waiting::Calling(endpoint))?;
+                    self.leave_place(caller, Waiting::Calling(endpoint))?;
                     self.held_for_answer(caller, held, theirs, &names.into, names.accept)?;
                     receiver.set_answer(&mut self.mem, Some(Ok(badge)))?;
                     return Ok(Progress::Done);
@@ -834,6 +907,17 @@ impl<M: Mem> Kernel<M> {
                 }
                 Err(fault) => return Err(fault),
             }
+        }
+        // Nobody to meet: a receive that only asks does not wait,
+        // nor one whose time has come.
+        if deadline == 0 {
+            return Err(Error::NotReady.into());
+        }
+        if deadline <= self.time {
+            return Err(Error::TimedOut.into());
+        }
+        if deadline != FOREVER && self.cores.is_none() {
+            return Err(Error::BadArgument.into());
         }
         self.give_up(receiver)?;
         // As for a caller: the model's place in line.
@@ -849,6 +933,7 @@ impl<M: Mem> Kernel<M> {
             (&into, accept),
         )?;
         receiver.set_answer(&mut self.mem, None)?;
+        self.timer_begin(receiver, deadline)?;
         Ok(Progress::Done)
     }
 

@@ -207,6 +207,13 @@ enum Op {
     /// The same by the thread its core runs, with a deadline: nought
     /// only looks.
     WaitUntil(A, u64),
+    /// A call by the thread its core runs, with a deadline for the
+    /// whole call and no capability.
+    CallUntil(A, u64),
+    /// A receive by the thread its core runs, at the endpoint and
+    /// with the Reply object its capabilities name, with a deadline:
+    /// nought only looks.
+    RecvUntil(A, A, u64),
     /// `SchedControl.Configure` with a budget, a period and a core.
     ConfigureBudget(SlotRef, SlotRef, u64, u64, u8),
 }
@@ -1825,6 +1832,8 @@ impl World {
             | Op::SetNotification(..)
             | Op::Ack(..)
             | Op::WaitUntil(..)
+            | Op::CallUntil(..)
+            | Op::RecvUntil(..)
             | Op::ConfigureBudget(..) => {
                 unreachable!("{op:?} in a world without cores")
             }
@@ -4065,6 +4074,44 @@ impl World {
                     Note::Nothing,
                 )
             }
+            Op::CallUntil(via, deadline) => (
+                KernelCall::CallUntil {
+                    via,
+                    deadline,
+                    budget: 4,
+                },
+                Box::new(move |k: &mut K, _: &mut Hw| {
+                    let caller = k.current()?.ok_or(columen_abi::Error::NotConfigured)?;
+                    k.call_until(
+                        caller,
+                        addr(via),
+                        &[],
+                        (&[], accepts(Accept::ANY)),
+                        4,
+                        deadline,
+                    )
+                }),
+                Note::Nothing,
+            ),
+            Op::RecvUntil(at, reply, deadline) => (
+                KernelCall::RecvUntil {
+                    at,
+                    reply,
+                    deadline,
+                    budget: 4,
+                },
+                Box::new(move |k: &mut K, _: &mut Hw| {
+                    let receiver = k.current()?.ok_or(columen_abi::Error::NotConfigured)?;
+                    k.recv_until(
+                        receiver,
+                        (addr(at), addr(reply)),
+                        (&[], accepts(Accept::ANY)),
+                        4,
+                        deadline,
+                    )
+                }),
+                Note::Nothing,
+            ),
             Op::WaitUntil(at, deadline) => {
                 if deadline == 0 {
                     return None;
@@ -5812,6 +5859,8 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
             | Op::Ack(..)
             | Op::Wait(..)
             | Op::WaitUntil(..)
+            | Op::CallUntil(..)
+            | Op::RecvUntil(..)
     );
     if by_slot_only || !rng.chance(40) {
         return op;
@@ -5879,7 +5928,9 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
         | Op::SetNotification(..)
         | Op::Ack(..)
         | Op::Wait(..)
-        | Op::WaitUntil(..) => unreachable!(),
+        | Op::WaitUntil(..)
+        | Op::CallUntil(..)
+        | Op::RecvUntil(..) => unreachable!(),
     };
     Op::At(root, at)
 }
@@ -12980,6 +13031,101 @@ fn time_and_threads_on_queues_go_alike_in_both() {
             "{total:?}"
         );
         assert!(total.retimed > 0 && total.halted > 0, "{total:?}");
+    }
+}
+
+/// Calls and receives with deadlines beside time and threads that
+/// run from their cores' queues (kernel spec §8.1): a caller's
+/// deadline is kept through its meeting with a receiver, a receive
+/// that only asks does not wait, a timer ends a call in the queue, a
+/// call a server holds and a receive alike, an answer after that
+/// finds nobody, and after every step each core's tree of deadlines
+/// and what its timer is set for are the model's.
+#[test]
+fn calls_and_receives_with_deadlines_go_alike_in_both() {
+    const PER_WORLD: u64 = 300;
+    let worlds = steps() / 16 / PER_WORLD;
+    let only: Option<u64> = std::env::var("COLUMEN_WORLD")
+        .ok()
+        .and_then(|s| s.parse().ok());
+    let (mut timed_out, mut held_timed, mut receiving_timed, mut queued_timed) = (0u64, 0, 0, 0);
+    for seed in (1..=worlds).filter(|s| only.is_none_or(|o| o == *s)) {
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        // The world of threads that run, with an endpoint and two
+        // Reply objects where the walk with time has its
+        // notifications: two in the third CNode, which the threads
+        // reach through slot 3 of their root, and one in the root.
+        // The walk's waits and signals find no notification there,
+        // alike in both.
+        let (mut w, _, b, c, _) = run_world();
+        let empty = |w: &World, cnode: ObjId| -> Vec<SlotRef> {
+            (0..8)
+                .map(|i| slot(cnode, i))
+                .filter(|s| w.model.slot_view(*s).is_ok_and(|v| v.cap.is_none()))
+                .collect()
+        };
+        let (far, near) = (empty(&w, c), empty(&w, b));
+        let free = [far[0], far[1], near[near.len() - 1]];
+        let through = |s: SlotRef| A {
+            via: (s.cnode == c).then_some(3),
+            index: s.index,
+        };
+        let bells = free.map(|s| (s, through(s)));
+        for (kind, dsts) in [
+            (Kind::Endpoint, vec![free[0]]),
+            (Kind::Reply, vec![free[1], free[2]]),
+        ] {
+            let make = Op::Retype {
+                untyped: S::BOOT_UNTYPED_SLOT,
+                kind,
+                bits: 0,
+                dsts,
+            };
+            assert_eq!(w.apply(&make), Ok(true));
+        }
+        let (ep, replies) = (through(free[0]), [free[1], free[2]]);
+        w.cored_mut().serve_first = seed % 2 == 0;
+        w.keep_queues();
+        for _ in 0..PER_WORLD {
+            if w.cnodes().is_empty() {
+                break;
+            }
+            let core = rng.below(CORES);
+            if rng.chance(45) && !w.cored().joined.is_waiting(core) {
+                let now = w.model.now();
+                let soon = |rng: &mut Rng| match rng.below(10) {
+                    0 => 0,
+                    1 => u64::MAX,
+                    _ => now + rng.below(6) as u64,
+                };
+                let op = match rng.below(10) {
+                    0..=3 => Op::CallUntil(ep, soon(&mut rng)),
+                    4..=7 => Op::RecvUntil(ep, through(replies[rng.below(2)]), soon(&mut rng)),
+                    _ => Op::Reply(replies[rng.below(2)], Vec::new()),
+                };
+                w.cored_mut().on = rng.chance(60).then(|| rng.below(CORES) as u8);
+                w.call_on(core, &op);
+            } else {
+                clock_step(&mut w, &mut rng, &bells);
+            }
+            for id in w.headers.keys().copied().collect::<Vec<_>>() {
+                let id = ObjId(id);
+                let timed = w.model.deadline_of(id).is_some();
+                match w.model.wait_of(id) {
+                    Some(Wait::Answering { .. }) if timed => held_timed += 1,
+                    Some(Wait::Receiving { .. }) if timed => receiving_timed += 1,
+                    Some(Wait::Calling { .. }) if timed => queued_timed += 1,
+                    _ => {}
+                }
+            }
+        }
+        w.settle();
+        timed_out += w.cored().seen.timed_out;
+    }
+    println!("timed out {timed_out}, held {held_timed}, receiving {receiving_timed}, queued {queued_timed}");
+    if only.is_none() {
+        assert!(timed_out > worlds, "{timed_out}");
+        assert!(held_timed > 0 && receiving_timed > 0 && queued_timed > 0);
     }
 }
 
