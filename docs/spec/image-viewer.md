@@ -185,7 +185,7 @@ Shankar's list doc: https://claude.ai/artifact/FeoudodZTYZAvaCoddoyDC
 Screenshot, System monitor and Passwords (each needs a new system interface
 and a short spec first), then Notes, Clock, Archive utility, then Contacts
 and Backup, then tier 2 (Photos library, Music library, Camera, Voice
-recorder, Fonts and characters, Disks, Weather, Maps). Photos is proposed in [photos.md](photos.md).
+recorder, Fonts and characters, Disks, Weather, Maps). Photos is proposed in [photos.md](photos.md), Music in [music.md](music.md).
 
 ## 9. Review taken in (2026-12-21)
 
