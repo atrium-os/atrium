@@ -225,7 +225,7 @@ pub const LAYOUTS: &[Layout] = &[
     not_yet(Method::ThreadSetTimeoutEndpoint),
     not_yet(Method::ThreadSetPriority),
     row(Method::ThreadBindSchedContext, Use, &[Slot(Use)]),
-    not_yet(Method::ThreadBindNotification),
+    row(Method::ThreadBindNotification, Use, &[Value]),
     row(Method::ThreadResume, Use, &[]),
     row(Method::ThreadSuspend, Use, &[]),
     // No words: the registers are the first words of the caller's

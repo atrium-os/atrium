@@ -472,6 +472,13 @@ fn invoke<M: Mem, H: Hardware>(
             };
             k.set_fault_endpoint(on, at).map(done)
         }
+        Method::ThreadBindNotification => {
+            let at = match m.value(0)? {
+                NO_SLOT => None,
+                word => Some(SlotAddr::from_raw(word)),
+            };
+            k.bind_notification(on, at).map(done)
+        }
         Method::ThreadSetRoot => k.set_root(on, m.slot(k, root, 0)?, STEPS),
         Method::ThreadBindSchedContext => k.bind_sched(on, m.slot(k, root, 0)?).map(done),
         Method::ThreadResume => k.resume(on).map(done),
