@@ -17,7 +17,7 @@ bench = false
 # says how each went, and ends the run through an emulator's exit
 # port. It says what it is, and the image script refuses it as a
 # kernel.
-test = ["columen-arch-x86_64/test"]
+test = ["columen-arch-x86_64/test", "columen-hal/measure"]
 # A test image for an emulator that translates instructions: it also
 # runs without the processor features such an emulator lacks, and
 # saves extended registers in the standard form.

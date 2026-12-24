@@ -981,6 +981,10 @@ mod test {
             self.did(69, irq, Method::IrqControlIssueHandler, &issue)?;
             self.did(70, handler, Method::IrqHandlerSetNotification, &[at(bell)])?;
             let (entry, off) = self.message_on(config_at, (0, 2))?;
+            // The IOMMUs' logs are emptied first, so that what the
+            // kernel measures of the storm has nothing of the tests
+            // before it in it.
+            let _ = self.kernel.events();
             write32(storm, STORM);
             if !(0..EDU_LOOKS).any(|_| read32(storm) == 0) {
                 return Err((71, u64::from(read32(storm))));

@@ -1052,8 +1052,12 @@ fn devices(local: &mut Local, shared: &mut Shared) -> (Result<(), columen_core::
         if vector >= shared.booted.kernel.handler_vectors() {
             return (Ok(()), true);
         }
+        // (What a call spent on entries before is not this hold's.)
         #[cfg(feature = "test")]
-        let asked = local.hw.cpu().time();
+        let asked = {
+            let _ = local.hw.told();
+            local.hw.cpu().time()
+        };
         let arrived = shared
             .booted
             .kernel
@@ -1067,6 +1071,9 @@ fn devices(local: &mut Local, shared: &mut Shared) -> (Result<(), columen_core::
             shared.measured.held.add(now.wrapping_sub(since));
             shared.measured.before.add(asked.wrapping_sub(since));
             shared.measured.inside.add(answered.wrapping_sub(asked));
+            let [set, forgot] = local.hw.told();
+            shared.measured.set.add(set);
+            shared.measured.forgot.add(forgot);
         }
         // What it cost is counted for the core and for the handler.
         let counted =
@@ -1617,7 +1624,10 @@ fn user(
     // to answer, and a test image counts no answer.
     let asked = matches!(shared.booted.kernel.is_asked(local.number), Ok(true));
     #[cfg(feature = "test")]
-    let asked_at = local.hw.cpu().time();
+    let asked_at = {
+        let _ = local.hw.told();
+        local.hw.cpu().time()
+    };
     #[cfg(feature = "test")]
     let went = {
         let (expected, asked, said) = (&mut local.expected, &mut local.asked, &mut local.said);
@@ -1648,6 +1658,9 @@ fn user(
         let answered = local.hw.cpu().time();
         shared.measured.before.add(asked_at.wrapping_sub(since));
         shared.measured.inside.add(answered.wrapping_sub(asked_at));
+        let [set, forgot] = local.hw.told();
+        shared.measured.set.add(set);
+        shared.measured.forgot.add(forgot);
     }
     // A call that waits for other cores lets them have the lock
     // between its looks, for as long as a core waits for the lock.
@@ -2213,6 +2226,10 @@ mod test {
         pub waited: Lengths,
         pub before: Lengths,
         pub inside: Lengths,
+        /// Of the answer: writing interrupt table entries, and
+        /// telling the IOMMUs to forget them.
+        pub set: Lengths,
+        pub forgot: Lengths,
     }
 
     impl Measured {
@@ -2221,15 +2238,19 @@ mod test {
             waited: Lengths::NONE,
             before: Lengths::NONE,
             inside: Lengths::NONE,
+            set: Lengths::NONE,
+            forgot: Lengths::NONE,
         };
 
         /// What is said of it, and nothing measured any more.
-        pub fn take(&mut self) -> [Summed; 4] {
+        pub fn take(&mut self) -> [Summed; 6] {
             let summed = [
                 self.held.summed(),
                 self.waited.summed(),
                 self.before.summed(),
                 self.inside.summed(),
+                self.set.summed(),
+                self.forgot.summed(),
             ];
             *self = Self::NONE;
             summed
@@ -2239,12 +2260,12 @@ mod test {
     /// Say what was measured, if the program asked. Never with the
     /// kernel's lock, as [`say`].
     pub fn tell(
-        measured: &mut Option<[Summed; 4]>,
+        measured: &mut Option<[Summed; 6]>,
         spent: Option<Spent>,
         rate: Option<u64>,
         serial: &mut Serial<Io>,
     ) {
-        let Some([held, waited, before, inside]) = measured.take() else {
+        let Some([held, waited, before, inside, set, forgot]) = measured.take() else {
             return;
         };
         if let Some(spent) = spent {
@@ -2275,8 +2296,19 @@ mod test {
                 "columen: TEST measured: of ",
                 " such holds, in its answer at most ",
             ),
+            (
+                "columen: TEST measured: of ",
+                " such holds, in the answer on writing interrupt table entries at most ",
+            ),
+            (
+                "columen: TEST measured: of ",
+                " such holds, in the answer on telling the IOMMUs to forget them at most ",
+            ),
         ];
-        for ((first, what), of) in texts.into_iter().zip([held, waited, before, inside]) {
+        for ((first, what), of) in texts
+            .into_iter()
+            .zip([held, waited, before, inside, set, forgot])
+        {
             serial.text(first);
             serial.decimal(of.count);
             serial.text(what);
