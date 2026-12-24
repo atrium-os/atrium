@@ -64,6 +64,15 @@ impl Physics {
         }
     }
 
+    /// Put a body somewhere, at rest and awake.
+    pub fn place(&mut self, body: Body, translation: Vec3) {
+        if let Some(body) = self.world.bodies.get_mut(body.0) {
+            body.set_translation(vector(translation), true);
+            body.set_linvel(vector(Vec3::ZERO), true);
+            body.set_angvel(vector(Vec3::ZERO), true);
+        }
+    }
+
     /// A body's velocity in metres a second.
     pub fn velocity(&self, body: Body) -> Option<Vec3> {
         let v = self.world.bodies.get(body.0)?.linvel();

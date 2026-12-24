@@ -891,6 +891,19 @@ test ludus-launch`): limend runs as `_limen`, a third signed game is
 started with `portcullis launch`, and while it stands still the gate keeps
 the screen and reads who runs where.
 
+**A save.** `ludus::save::Saves` keeps small named files (1 MiB at most)
+under `saves/` in the game's own home, which for a launched app is its
+lasting data in the person's or persona's key group; a game started on the
+one-shot lane has none and plays without. A save is written beside its
+name, synced and moved over it, and carries its length and a checksum, so
+a reader gets the last whole save or an error, never part of one. The yard
+keeps one line, where the ball lay when the play ended, and the next play
+puts the ball there at rest (`Game::place`); a save that is damaged or
+says a place that is not finite and within a kilometre is said and not
+used. Host-checked by the two `save` unit tests and
+`the_next_play_starts_where_the_last_one_left_the_ball`; on the guest the
+launch stage plays the game twice.
+
 ## 10. Where it will not work
 
 - **Existing games and engines.** They are not Ludus games. Texture road.
