@@ -1197,6 +1197,38 @@ Kernel spec §6.1.2 "As built by the traps". In `core/src/wait.rs`.
   found, among them the count read again from the sender's buffer at the
   meeting and the words copied the wrong way.
 
+## 4j. Faults as messages (kernel spec §4.3a; built 2026-12-24)
+
+- **Two words of the thread.** `thread::FAULT_AT` is the slot address its
+  faults are reported through; `thread::FAULTS` has the count in its low 32
+  bits, a bit for "an address is set" and a bit for "the wait this thread is
+  in is a fault's". `Kernel::set_fault_endpoint` writes the first two and
+  looks nothing up; `faults_of` and `fault_wait` read them.
+- **`Kernel::faulted(thread, budget, message)`.** For a thread a core runs.
+  It counts, writes the count into the message's fifth word, and makes a call
+  for the thread through `call_as`, the body `call_until` shares, with no
+  deadline, nothing given and nothing accepted. A refusal of that call (no
+  root, nothing at the address, another kind, no send right, memory under a
+  revoke) stops the thread: its revoke is given up, it is no longer started,
+  it has no answer and no message. `Preempted` leaves it as it was, the count
+  too.
+- **No answer on any end.** `cancel_wait`, the meeting in `recv_until` that
+  sends a caller away, and `reply` leave the thread's answer empty when the
+  mark is set, and `reply` then copies no word and moves no capability (the
+  server is told `WithoutCapabilities` if it sent any). `leave_place` clears
+  the mark; the meeting sets it again on the wait at the Reply object.
+- **How it is checked.** The model has the same step (`State::faulted`) and
+  the mark on its two waits; its invariant says a fault's wait gives and
+  takes nothing, is not long and has no deadline. The lockstep harness
+  compares address, count and mark of every thread after every step, and
+  that a thread which waits in nothing and is owed nothing carries no
+  message. The walk `faults_among_three_cores_are_reported_or_stop_the_thread_alike_in_both`
+  mixes faults, resumes, changes of the address and a revoke of all memory a
+  step at a time into the walk of calls and receives. 17 planted faults
+  found, after two lines that no test could tell from their absence were
+  removed (a second refusal of capabilities in `reply`, a second clearing of
+  the address on detach).
+
 ## 5. Order of building
 
 Each step is a change set that goes to the reviewer, with the model's tests for that
