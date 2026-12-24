@@ -1974,3 +1974,55 @@ refused.
 - Not yet: Settings opening by itself at the first login (it opens on
   Backup when the person opens it); a name with no folder here is not made
   (listed for Files). VM checks with the B4 run.
+
+### 15.13 B4d design: passwords and keys come back (2026-12-24, for review)
+
+The person's Arca store (`users/<user>/`: `header` and `groups/*`, all
+ciphertext under the master key, whose recovery-wrapped copy is in the
+header) travels on each backup disk the person backs up to, and setup
+brings it back with the files' keys.
+
+- **The copy.** arcad's `GK_STORE {user, disk uuid}` (dispensatord only,
+  the store unlocked or after its first unlock, with a recovery public key
+  and K_auth) answers one blob: `"HORRSTO1"` | version 1 | disk uuid |
+  user | made-at (Unix ns) | the store's rollback counter | n files ×
+  (name, bytes) | HMAC-SHA256 under HKDF(K_auth,
+  `atrium-horreum-store-mac-v1`) of everything before it. The files are
+  the store directory's regular files as written (names checked: `header`
+  or `groups/<hex>`), at most 16 MiB in all; nothing is decrypted to make
+  it. The frame cap for this one answer is 16 MiB.
+- **On the disk.** horreumd asks dispensatord `BACKUP_STORE {disk}`
+  (horreumd's uid only, the session's user, a read-write trusted backup
+  disk) after a copy pass that copied anything for that user; dispensatord
+  asks arcad as `_dispensator-vk` and keeps the blob as
+  `.horreum/arca/<user>.store` (root's 0700 directories, a fresh 0600
+  temporary, synced, renamed, directory synced, as the envelopes). Not on
+  an older copy, not while a persona of the user waits for its restore.
+- **At setup.** After `RS_ENVELOPE`, setup reads
+  `.horreum/arca/<user>.store` for the envelopes' user (O_NOFOLLOW, the
+  cap) and hands it over: `RS_STORE {blob}`. arcad checks the MAC with the
+  K_auth it derives from the held recovery key first, then the disk uuid
+  and the user against the held envelopes, then the file names, and holds
+  it. Setup shows "Passwords and keys as of <made-at>" beside the folders.
+- **V_CREATE with a store held.** Instead of a fresh store, arcad writes
+  the files into a new `users/<user>/` (0700, O_EXCL each file, synced),
+  opens it, and runs `recover_root_with_personas` with the held recovery
+  key and the new passcode's root key (TPM sealing as V_CREATE does it on
+  this machine), so the master key and every item are the old ones and
+  the old passcode no longer opens it. Then, as now: the restored volume
+  key items, the GK_ADOPT copies, the mark. The machine's rollback record
+  is set to the copy's counter. A copy that fails to open leaves no store
+  and the V_CREATE fails (setup offers "Start fresh without passwords").
+- **What stays behind.** Items bound to the old machine (its volume keys,
+  TPM-bound items) come back but load nothing here; personas with their
+  own secret come back locked until it is typed. Each item keeps its class
+  and policy (B4-M3c).
+- **Rollback.** A disk holder can put an older blob in place (each one
+  verifies). The worst case is an older store of the same person, which
+  the setup screen dates before anything is made. Binding it to a files
+  generation is left out for the same reason as the names (§15.12).
+
+Questions for review: (a) is copying the raw directory (rather than
+re-exporting items) right, given the header's recovery wrap is the only
+way in? (b) Should GK_STORE refuse while a persona is locked (its secret's
+items are in the copy either way, still sealed)? (c) Is 16 MiB a sane cap?
