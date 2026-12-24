@@ -49,6 +49,13 @@ const _: () = assert!(REGISTER_WORDS <= MAX_MESSAGE_WORDS);
 /// receive (review finding C-K4-1). An answer delivered whole is 0.
 pub const ANSWERED_WITHOUT_CAPS: u64 = 1;
 
+/// Set in the status word of a `ReplyRecv` that ends with an error
+/// (or `Preempted`) in its receive half: the answer was delivered
+/// and the Reply object is free, so the trap is not to be made again
+/// as it was; the server goes on with `Recv`. An error without it is
+/// the reply half's, and nothing has changed.
+pub const REPLIED: u64 = 1 << 32;
+
 /// Declares an enum whose variants each have a written-out number and a
 /// name as the spec spells it, with total decoding and a list of all.
 macro_rules! numbered {

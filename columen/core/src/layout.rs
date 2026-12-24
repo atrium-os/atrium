@@ -408,8 +408,18 @@ pub(crate) mod thread {
     /// running it and whose budget is found ended at the end of that
     /// entry gives the queue's core nothing to look at.
     pub(crate) const JOINED: u64 = 76;
+    /// The message it carries: of a caller in an endpoint's queue,
+    /// what it sends; of a thread a message or an answer was
+    /// delivered to, what it has not taken into its registers yet.
+    /// The header with the mark that there is one, then the words
+    /// that travel in registers.
+    pub(crate) const MESSAGE_INFO: u64 = 77;
+    pub(crate) const MESSAGE_THERE: Field = flag(63);
+    pub(crate) const MESSAGE: u64 = 78;
     const _: () = assert!(SCHED == 3 * SLOT_WORDS && REVOKING < STARTED);
-    const _: () = assert!((JOINED + 1) * 8 <= crate::kernel::THREAD_REGISTERS);
+    const _: () = assert!(
+        (MESSAGE + crate::wait::MESSAGE_WORDS as u64) * 8 <= crate::kernel::THREAD_REGISTERS
+    );
     const _: () = assert!(crate::tree::MOST_HEIGHT < u8::MAX && LAST_CORE.end() <= 64);
     const _: () = assert!(WAIT_ITEMS + 3 == WAIT_GIVES && WAIT_INTO + 3 == WAIT_ACCEPT);
     const _: () = assert!(WAIT_STATE.end() <= 64 && ACCEPT_KINDS.end() == 64);

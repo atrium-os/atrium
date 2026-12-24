@@ -976,10 +976,31 @@ impl<C: Cpu> Hardware for Machine<C> {
             Ok(value) => (0, value),
             Err(error) => (u64::from(error.raw()), 0),
         };
-        let places = [
-            (columen_abi::x86_64::TRAP, status),
-            (columen_abi::x86_64::CAPABILITY, value),
-        ];
+        // And the words of a message or of an answer that came with
+        // it, with their header: the thread carries them until now
+        // (kernel design §6.1). An error comes alone.
+        let message = match (answer, thread.message(mem)) {
+            (Ok(_), Ok(message)) => message,
+            (Err(_), Ok(_)) => None,
+            (_, Err(_)) => {
+                self.fail(Broken::BadObject);
+                return;
+            }
+        };
+        let mut places = [(columen_abi::x86_64::TRAP, status); 3 + columen_core::MESSAGE_WORDS];
+        let mut count = 2usize;
+        if let Some(place) = places.get_mut(1) {
+            *place = (columen_abi::x86_64::CAPABILITY, value);
+        }
+        if let Some(message) = message {
+            let words = columen_abi::x86_64::WORDS.into_iter().zip(message.words);
+            let all = core::iter::once((columen_abi::x86_64::INFO, message.info)).chain(words);
+            for (place, word) in places.iter_mut().skip(2).zip(all) {
+                *place = word;
+                count = count.saturating_add(1);
+            }
+        }
+        let places = places.into_iter().take(count);
         // The thread's registers are the machine's if the thread
         // entered here and they have not left since; otherwise they
         // are where the thread keeps them, and are read from there

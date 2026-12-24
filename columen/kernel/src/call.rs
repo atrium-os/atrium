@@ -14,10 +14,10 @@
 
 use crate::trap::Entry;
 use columen_abi::arguments::{self, Layout, Word, NO_SLOT};
-use columen_abi::x86_64::{Register, CAPABILITY, INFO, TIMEOUT, TRAP, WORDS};
+use columen_abi::x86_64::{Register, CAPABILITY, INFO, SECOND, TIMEOUT, TRAP, WORDS};
 use columen_abi::{Access, Error, MessageInfo, Method, ObjectType, Rights, SlotAddr, Trap};
 use columen_core::{
-    Fault, Hardware, Header, Kernel, Mem, Progress, Ran, Reach, SlotName, Stop, Trapped,
+    Accept, Fault, Hardware, Header, Kernel, Mem, Progress, Ran, Reach, SlotName, Stop, Trapped,
 };
 use columen_hal::registers::Registers;
 use columen_hal::x86_64::{handler_vector, Cpu, Machine, SERVE_VECTOR, TIMER_VECTOR};
@@ -71,6 +71,9 @@ pub struct Pending {
     /// The call was `Yield`: the thread gives up the core once it
     /// has its answer.
     yields: bool,
+    /// The call was `ReplyRecv` and its answer was delivered: an
+    /// error after that is the receive half's.
+    replied: bool,
     /// The word the call answers with, for one that does.
     word: Option<u64>,
 }
@@ -382,6 +385,30 @@ fn invoke<M: Mem, H: Hardware>(
     }
 }
 
+/// The message a trap sends, from the registers of the thread that
+/// makes it: its header and the words in registers. Checked before
+/// anything is kept: no more words than the registers hold (a
+/// thread has no buffer for more yet) and no capabilities (the traps
+/// name none yet); both are `Unsupported` until they are built.
+fn carried(info: MessageInfo, r: &Registers) -> Result<columen_core::Message, Stop> {
+    if !info.in_registers() || info.caps() != 0 {
+        return Err(Error::Unsupported.into());
+    }
+    let mut words = [0; columen_core::MESSAGE_WORDS];
+    for (word, from) in words.iter_mut().zip(WORDS) {
+        *word = register(r, from);
+    }
+    // Words past the count the header says are not the receiver's
+    // to see.
+    for word in words.iter_mut().skip(usize::from(info.words())) {
+        *word = 0;
+    }
+    Ok(columen_core::Message {
+        info: info.raw(),
+        words,
+    })
+}
+
 /// The two lowest bits of the address word of `Frame.Map`: the access.
 const ACCESS_BITS: u64 = 3;
 
@@ -393,7 +420,7 @@ fn make<M: Mem, H: Hardware>(
     hw: &mut H,
     r: &Registers,
     other: &mut impl FnMut(&Kernel<M>, &Registers) -> bool,
-    (unknown, yields): (&mut Option<u64>, &mut bool),
+    (unknown, yields, replied): (&mut Option<u64>, &mut bool, &mut bool),
     stands: impl FnOnce(&mut H, u16) -> bool,
     word: &mut Option<u64>,
 ) -> Result<Progress, Stop> {
@@ -423,8 +450,21 @@ fn make<M: Mem, H: Hardware>(
             )?;
             let at = k.slot(name)?;
             let cap = k.cap(at)?.filter(|c| !c.zombie).ok_or(Error::EmptySlot)?;
+            // On an endpoint: the message goes to a receiver or the
+            // thread joins the queue, and either way it waits for
+            // its answer, until the count in the timeout register
+            // at the latest (kernel spec §6.1, §8.1).
             if cap.kind == ObjectType::Endpoint {
-                return Err(Error::Unsupported.into());
+                k.offer(carried(info, r)?)?;
+                let via = SlotAddr::from_raw(register(r, CAPABILITY));
+                return k.call_until(
+                    thread,
+                    via,
+                    &[],
+                    (&[], Accept::ANY),
+                    STEPS,
+                    register(r, TIMEOUT),
+                );
             }
             let method = Method::from_raw(info.label())
                 .filter(|m| m.object() == cap.kind)
@@ -462,7 +502,60 @@ fn make<M: Mem, H: Hardware>(
             k.wait_until(thread, at, register(r, TIMEOUT))
                 .map(|_| Progress::Done)
         }
-        Trap::ReplyRecv | Trap::Recv | Trap::Send => Err(Error::Unsupported.into()),
+        // Only to a receiver that waits; the sender goes on.
+        Trap::Send => {
+            let thread = k.current()?.ok_or(Fault::BadAddress(0))?;
+            let root = k.thread_root(thread)?.ok_or(Error::InvalidSlot)?;
+            let info = MessageInfo::from_raw(register(r, INFO)).ok_or(Error::BadArgument)?;
+            let message = carried(info, r)?;
+            let via = k.resolve(
+                root,
+                SlotAddr::from_raw(register(r, CAPABILITY)),
+                Reach::Use,
+            )?;
+            k.offer(message)?;
+            k.send_now(via, &[], STEPS)
+        }
+        // A message that waits is taken now; otherwise the thread
+        // waits for one, as the timeout register says. The answer,
+        // the badge and the message's words are written when the
+        // thread is next on a core.
+        Trap::Recv => {
+            let thread = k.current()?.ok_or(Fault::BadAddress(0))?;
+            let at = SlotAddr::from_raw(register(r, CAPABILITY));
+            let reply = SlotAddr::from_raw(register(r, SECOND));
+            k.recv_until(
+                thread,
+                (at, reply),
+                (&[], Accept::ANY),
+                STEPS,
+                register(r, TIMEOUT),
+            )
+        }
+        // The answer through the Reply capability, then a receive at
+        // the endpoint with the same Reply object. An error of the
+        // first half has changed nothing. After it the answer is out
+        // whatever the second half comes to, and the status says so
+        // ([`columen_abi::REPLIED`]).
+        Trap::ReplyRecv => {
+            let thread = k.current()?.ok_or(Fault::BadAddress(0))?;
+            let root = k.thread_root(thread)?.ok_or(Error::InvalidSlot)?;
+            let info = MessageInfo::from_raw(register(r, INFO)).ok_or(Error::BadArgument)?;
+            let message = carried(info, r)?;
+            let by = SlotAddr::from_raw(register(r, CAPABILITY));
+            let at = SlotAddr::from_raw(register(r, SECOND));
+            let reply = k.resolve(root, by, Reach::Use)?;
+            k.offer(message)?;
+            k.reply(reply, &[])?;
+            *replied = true;
+            k.recv_until(
+                thread,
+                (at, by),
+                (&[], Accept::ANY),
+                STEPS,
+                register(r, TIMEOUT),
+            )
+        }
     }
 }
 
@@ -568,7 +661,7 @@ pub fn entered<M: Mem, C: Cpu>(
         return Ok(Went::Unbuilt("a call with no registers of the caller"));
     };
     let mut judged = Trapped::Call;
-    let (mut unknown, mut yields) = (None, false);
+    let (mut unknown, mut yields, mut replied) = (None, false, false);
     let mut word = None;
     // Unsettled: the answer is written below while the registers of
     // the thread that called are still on the core, and only then
@@ -581,7 +674,7 @@ pub fn entered<M: Mem, C: Cpu>(
                 hw,
                 &registers,
                 &mut other,
-                (&mut unknown, &mut yields),
+                (&mut unknown, &mut yields, &mut replied),
                 |hw: &mut Machine<C>, group| hw.path_stands(group),
                 &mut word,
             ),
@@ -598,6 +691,7 @@ pub fn entered<M: Mem, C: Cpu>(
         judged,
         unknown,
         yields,
+        replied,
         word,
     };
     match ran {
@@ -710,6 +804,7 @@ fn answer<M: Mem, C: Cpu>(
         judged,
         unknown,
         yields,
+        replied,
         word,
     } = pending;
     let status = match ran {
@@ -732,6 +827,12 @@ fn answer<M: Mem, C: Cpu>(
         },
         Ok(Ran::Preempted) => u64::from(Error::Preempted.raw()),
         Err(error) => u64::from(error.raw()),
+    };
+    // A `ReplyRecv` whose answer went out says so beside what its
+    // receive half was refused for.
+    let status = match (status, replied) {
+        (0, _) | (_, false) => status,
+        (_, true) => status | columen_abi::REPLIED,
     };
     // The answer goes where the thread's registers are: on the
     // core still, whether or not the thread still runs, since the

@@ -4968,9 +4968,42 @@ mod first_cell {
                 ],
                 Error::BadArgument,
             ),
-            (vec![(TRAP, Trap::Recv.raw())], Error::Unsupported),
-            (vec![(TRAP, Trap::Send.raw())], Error::Unsupported),
-            (vec![(TRAP, Trap::ReplyRecv.raw())], Error::Unsupported),
+            // The message traps on a slot that is none.
+            (vec![(TRAP, Trap::Recv.raw())], Error::InvalidSlot),
+            (vec![(TRAP, Trap::Send.raw())], Error::InvalidSlot),
+            (vec![(TRAP, Trap::ReplyRecv.raw())], Error::InvalidSlot),
+            // On what is no endpoint and no Reply object.
+            (
+                vec![(TRAP, Trap::Recv.raw()), (CAPABILITY, u64::from(seed))],
+                Error::WrongKind,
+            ),
+            (
+                vec![(TRAP, Trap::Send.raw()), (CAPABILITY, u64::from(seed))],
+                Error::WrongKind,
+            ),
+            (
+                vec![(TRAP, Trap::ReplyRecv.raw()), (CAPABILITY, u64::from(seed))],
+                Error::WrongKind,
+            ),
+            // A message with more words than the registers hold, or
+            // with capabilities, is not carried yet: refused before
+            // anything is looked up.
+            (
+                vec![
+                    (TRAP, Trap::Send.raw()),
+                    (CAPABILITY, u64::from(seed)),
+                    (HEADER, MessageInfo::new(0, 7, 0).unwrap().raw()),
+                ],
+                Error::Unsupported,
+            ),
+            (
+                vec![
+                    (TRAP, Trap::ReplyRecv.raw()),
+                    (CAPABILITY, u64::from(seed)),
+                    (HEADER, MessageInfo::new(0, 0, 1).unwrap().raw()),
+                ],
+                Error::Unsupported,
+            ),
         ] {
             let set: Vec<_> = set
                 .into_iter()
