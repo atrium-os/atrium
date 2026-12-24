@@ -1377,7 +1377,7 @@ mod tests {
             link | 1 << 52,
             link | 2 << 52,
             link | 3 << 52,
-            u64::MAX & !(1 << 54),
+            !(1 << 54),
             0x1000,
         ] {
             m.store(word9, held).unwrap();
