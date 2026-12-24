@@ -292,9 +292,13 @@ pub(crate) mod slot {
     pub(crate) const DEVICE_PLACE: u64 = PEER;
     pub(crate) const DEVICE_SIZE: Field = Field::new(52, 6);
     pub(crate) const DEVICE_FRAME: Field = flag(63);
-    /// One of a thread's own two slots (they hold a capability to an
-    /// address space or to a CNode, which have no mapping to record):
-    /// the header of the thread. Zero in every slot of a CNode.
+    /// One of a thread's own slots: the header of the thread. Two of
+    /// them hold a capability to an address space or to a CNode,
+    /// which have no mapping to record. The third holds a capability
+    /// to a frame through which nothing is ever mapped, so the word
+    /// has no `MAP_ACCESS` there, which is how it is told from the
+    /// record of a mapping. Zero in every slot of a CNode whose
+    /// capability is not mapped.
     pub(crate) const HELD_BY: u64 = KIND_A;
     /// The kernel's own slot (index 0) of a CNode or a thread only,
     /// and only while it is empty: the member that holds the zombie of
@@ -314,26 +318,30 @@ pub(crate) mod slot {
 }
 
 /// A thread's body: the kernel's own slot, the slot of its address
-/// space and the slot of its root CNode, as the first three slots of a
-/// CNode would lie; then the words below. The rest is for the saved
+/// space, the slot of its root CNode and the slot of its message
+/// buffer, as the first four slots of a CNode would lie; then the
+/// words below. The rest is for the saved
 /// registers, which come with the hardware layer.
 pub(crate) mod thread {
     use super::{flag, Field, SLOT_WORDS};
     /// The slots a thread has, the kernel's own included.
-    pub(crate) const SLOTS: u32 = 3;
+    pub(crate) const SLOTS: u32 = 4;
     /// The index of the slot that holds its address space.
     pub(crate) const SPACE: u32 = 1;
     /// The index of the slot that holds its root CNode.
     pub(crate) const ROOT: u32 = 2;
+    /// The index of the slot that holds the frame that is its message
+    /// buffer.
+    pub(crate) const BUFFER: u32 = 3;
     /// The header of its SchedContext.
-    pub(crate) const SCHED: u64 = 48;
+    pub(crate) const SCHED: u64 = 64;
     /// The slot of its revoke in progress.
-    pub(crate) const REVOKING: u64 = 49;
+    pub(crate) const REVOKING: u64 = 65;
     /// Whether it has been resumed and not suspended since.
-    pub(crate) const STARTED: u64 = 50;
+    pub(crate) const STARTED: u64 = 66;
     /// What it waits in (0 for nothing), and the header of the
     /// endpoint in whose queue it is.
-    pub(crate) const WAIT: u64 = 51;
+    pub(crate) const WAIT: u64 = 67;
     pub(crate) const WAIT_STATE: Field = Field::new(52, 3);
     pub(crate) const CALLING: u64 = 1;
     pub(crate) const RECEIVING: u64 = 2;
@@ -341,82 +349,82 @@ pub(crate) mod thread {
     /// At a notification: the word's address is the notification's.
     pub(crate) const NOTIFIED: u64 = 4;
     /// The thread before it and the thread after it in that queue.
-    pub(crate) const QUEUE_PREV: u64 = 52;
-    pub(crate) const QUEUE_NEXT: u64 = 53;
+    pub(crate) const QUEUE_PREV: u64 = 68;
+    pub(crate) const QUEUE_NEXT: u64 = 69;
     /// Its root CNode when it began to wait, by header and birth
     /// stamp. Every name below is an address from there.
-    pub(crate) const WAIT_ROOT: u64 = 54;
-    pub(crate) const WAIT_ROOT_BORN: u64 = 55;
+    pub(crate) const WAIT_ROOT: u64 = 70;
+    pub(crate) const WAIT_ROOT_BORN: u64 = 71;
     /// The address of its endpoint capability.
-    pub(crate) const WAIT_VIA: u64 = 56;
+    pub(crate) const WAIT_VIA: u64 = 72;
     /// Receiving: the address of its capability to the Reply object.
-    pub(crate) const WAIT_BY: u64 = 57;
+    pub(crate) const WAIT_BY: u64 = 73;
     /// Calling: the addresses of the capabilities offered.
-    pub(crate) const WAIT_ITEMS: u64 = 58;
+    pub(crate) const WAIT_ITEMS: u64 = 74;
     /// What it does with each: eight bits an item, from the lowest.
-    pub(crate) const WAIT_GIVES: u64 = 61;
+    pub(crate) const WAIT_GIVES: u64 = 77;
     pub(crate) const GIVE_BITS: u32 = 8;
     pub(crate) const GIVEN: Field = flag(0);
     pub(crate) const GIVE_MOVE: Field = flag(1);
     pub(crate) const GIVE_RIGHTS: Field = Field::new(2, 4);
     /// The addresses of the slots it receives into.
-    pub(crate) const WAIT_INTO: u64 = 62;
+    pub(crate) const WAIT_INTO: u64 = 78;
     /// Which of those it named, and what it accepts.
-    pub(crate) const WAIT_ACCEPT: u64 = 65;
+    pub(crate) const WAIT_ACCEPT: u64 = 81;
     pub(crate) const INTO_NAMED: Field = Field::new(0, 3);
     pub(crate) const ACCEPT_MOVED: Field = flag(3);
     pub(crate) const ACCEPT_OWNER: Field = flag(4);
     pub(crate) const ACCEPT_KINDS: Field = Field::new(8, 56);
     /// How its last wait ended: nothing yet, a message or an answer
     /// (the badge is in the next word), or an error.
-    pub(crate) const ANSWER: u64 = 66;
+    pub(crate) const ANSWER: u64 = 82;
     pub(crate) const ANSWER_STATE: Field = Field::new(0, 2);
     pub(crate) const ANSWER_OK: u64 = 1;
     pub(crate) const ANSWER_ERROR: u64 = 2;
     pub(crate) const ANSWER_CODE: Field = Field::new(8, 16);
-    pub(crate) const ANSWER_BADGE: u64 = 67;
+    pub(crate) const ANSWER_BADGE: u64 = 83;
     /// Receiving or answering: the header of the Reply object that
     /// holds it.
-    pub(crate) const REPLY: u64 = 68;
+    pub(crate) const REPLY: u64 = 84;
     /// Whether it is in a core's queue of ready threads, and which
     /// core's. While it is, the two queue words above link it there:
     /// a thread that is ready waits in nothing.
-    pub(crate) const READY: u64 = 69;
+    pub(crate) const READY: u64 = 85;
     pub(crate) const QUEUED: Field = flag(0);
     pub(crate) const READY_CORE: Field = Field::new(8, 6);
     /// The deadline of the wait it is in, and the number of that wait
     /// among all that ever had a deadline, which orders two deadlines
     /// that are alike. Both 0 for a wait with none and for no wait.
-    pub(crate) const UNTIL: u64 = 70;
-    pub(crate) const UNTIL_NUMBER: u64 = 71;
+    pub(crate) const UNTIL: u64 = 86;
+    pub(crate) const UNTIL_NUMBER: u64 = 87;
     /// Whether it is in a core's tree of deadlines, and which core's;
     /// how high the tree below and with it is; and the core its time
     /// was on when it last lost its SchedContext, where the deadline
     /// of a thread with none is kept.
-    pub(crate) const TIMER: u64 = 72;
+    pub(crate) const TIMER: u64 = 88;
     pub(crate) const TIMED: Field = flag(0);
     pub(crate) const TIMER_CORE: Field = Field::new(8, 6);
     pub(crate) const TIMER_HEIGHT: Field = Field::new(16, 8);
     pub(crate) const LAST_CORE: Field = Field::new(24, 6);
     /// In that tree: the thread to its left, the thread to its right
     /// and the thread above it, by header (0 for none).
-    pub(crate) const TIMER_LEFT: u64 = 73;
-    pub(crate) const TIMER_RIGHT: u64 = 74;
-    pub(crate) const TIMER_UP: u64 = 75;
+    pub(crate) const TIMER_LEFT: u64 = 89;
+    pub(crate) const TIMER_RIGHT: u64 = 90;
+    pub(crate) const TIMER_UP: u64 = 91;
     /// The number of the kernel entry in which it last joined a
     /// queue of ready threads: a thread that joins as its core stops
     /// running it and whose budget is found ended at the end of that
     /// entry gives the queue's core nothing to look at.
-    pub(crate) const JOINED: u64 = 76;
+    pub(crate) const JOINED: u64 = 92;
     /// The message it carries: of a caller in an endpoint's queue,
     /// what it sends; of a thread a message or an answer was
     /// delivered to, what it has not taken into its registers yet.
     /// The header with the mark that there is one, then the words
     /// that travel in registers.
-    pub(crate) const MESSAGE_INFO: u64 = 77;
+    pub(crate) const MESSAGE_INFO: u64 = 93;
     pub(crate) const MESSAGE_THERE: Field = flag(63);
-    pub(crate) const MESSAGE: u64 = 78;
-    const _: () = assert!(SCHED == 3 * SLOT_WORDS && REVOKING < STARTED);
+    pub(crate) const MESSAGE: u64 = 94;
+    const _: () = assert!(SCHED == 4 * SLOT_WORDS && REVOKING < STARTED);
     const _: () = assert!(
         crate::wait::MESSAGE_WORDS == 6 && (MESSAGE + 6) * 8 <= crate::kernel::THREAD_REGISTERS
     );

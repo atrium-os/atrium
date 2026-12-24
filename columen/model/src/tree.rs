@@ -184,6 +184,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         }
         self.end_revoke(node)?;
         self.bereave(node)?;
+        self.unbuffer(node)?;
         // A mapping goes with the capability it was made through, and an
         // executable one also with the ticket or grant that allowed it.
         if let Some(frame) = self.slot(node)?.runs {
@@ -207,6 +208,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     fn bereave(&mut self, node: SlotRef) -> Result<(), Error> {
         let holder = node.cnode;
         match self.obj(holder)?.kind {
+            // Without its root or its space a thread neither finishes
+            // a revoke nor waits. Without its buffer it does both: what
+            // it then cannot send or take is judged where it is met
+            // (kernel spec §6.1.3).
+            Some(Kind::Thread) if node == Self::buffer_slot(holder) => {}
             Some(Kind::Thread) => {
                 self.give_up(holder)?;
                 self.cancel_wait(holder, Error::Cancelled)?;
