@@ -43,7 +43,9 @@ u_int	rdna2_fe_vm_vmid(void *vm);
 int	rdna2_fe_vm_map_bo(struct rdna2_softc *sc, void *vm, uint64_t va,
 	    void *bo, size_t n, uint64_t prot);
 
-void	*rdna2_fe_q_new(struct rdna2_softc *sc, int *err);
+/* gfx: the graphics queue (one per device, EBUSY while taken). */
+void	*rdna2_fe_q_new(struct rdna2_softc *sc, bool gfx, int *err);
+bool	rdna2_fe_gfx_on(struct rdna2_softc *sc);
 void	rdna2_fe_q_stop(struct rdna2_softc *sc, void *q);
 void	rdna2_fe_q_free(struct rdna2_softc *sc, void *q);
 int	rdna2_fe_q_submit(struct rdna2_softc *sc, void *q, uint64_t va,

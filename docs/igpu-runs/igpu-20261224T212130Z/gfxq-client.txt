@@ -1,0 +1,7 @@
+ih: gq: wptr writeback 0x40, IH_RB_WPTR 0x40, rptr 0x40
+gq: ME pipe 0 queue 0 (doorbell): WRITE_DATA landed (0x6f600d01), fence landed in 0 ms, rptr report 966
+gfx queue check (stage 9b): passed (0); offered to clients
+si_client_test: 28 passed, 0 failed: PASS
+ih: gq: wptr writeback 0x40, IH_RB_WPTR 0x40, rptr 0x40
+gq: ME pipe 0 queue 0 (doorbell): WRITE_DATA landed (0x6f600d01), fence landed in 0 ms, rptr report 966
+unloaded

@@ -23,6 +23,7 @@
  */
 #include "rdna2.h"
 #include "rdna2_gc.h"
+#include "gfx10_csb.h"
 
 #include <vm/vm.h>
 #include <vm/pmap.h>
@@ -33,7 +34,10 @@
 #define DB_USERQUEUE_END	0x08a
 /* NBIO 7.2 RCC_DEV0_EPF0_0_RCC_DOORBELL_APER_EN, segment 2. */
 #define NBIO72_DOORBELL_APER_EN	0x00c0
-#define HQ_GART_BASE		0x00200000ull
+/* AMDGPU_NAVI10_DOORBELL_GFX_RING0: in the ME's doorbell range. */
+#define DB_GFX_RING0		0x08b
+#define HQ_GART_BASE		0x00200000ull	/* slot windows, gfx's last */
+#define HQ_CSB_GART		0x00600000ull	/* the clear-state buffer */
 #define HQ_GART_STRIDE		0x00010000ull
 #define HQ_RING_BYTES		PAGE_SIZE
 #define HQ_RING_DW		(HQ_RING_BYTES / 4)
@@ -132,15 +136,28 @@ hq_mark_bad(struct rdna2_softc *sc, struct rdna2_hq *q, const char *why)
 {
 	u_int slot = q->pipe + q->queue * RDNA2_HQ_PIPES;
 
-	sc->hq_bad |= 1u << slot;
-	device_printf(sc->dev, "hq: pipe %u queue %u %s; its slot is out of "
-	    "use until a GPU reset (%u slots out)\n", q->pipe,
-	    q->queue, why, (u_int)bitcount32(sc->hq_bad));
+	if (q->gfx) {
+		sc->gq_bad = true;
+		device_printf(sc->dev, "hq: the graphics queue %s; a GPU reset "
+		    "is owed\n", why);
+	} else {
+		sc->hq_bad |= 1u << slot;
+		device_printf(sc->dev, "hq: pipe %u queue %u %s; its slot is "
+		    "out of use until a GPU reset (%u slots out)\n", q->pipe,
+		    q->queue, why, (u_int)bitcount32(sc->hq_bad));
+	}
 	rdna2_fe_kick(sc, 0);	/* the service task resets GFX */
 }
 
 static int	hq_create(struct rdna2_softc *, struct rdna2_hq *, u_int, u_int,
-		    bool);
+		    u_int);
+static void	gq_me_halt(struct rdna2_softc *);
+static int	gq_program(struct rdna2_softc *, struct rdna2_hq *);
+static int	gq_unmap(struct rdna2_softc *, struct rdna2_hq *, u_int);
+static void	gq_report(struct rdna2_softc *, struct rdna2_hq *, const char *);
+static void	hq_kick(struct rdna2_softc *, struct rdna2_hq *);
+static void	hq_put(struct rdna2_softc *, struct rdna2_hq *, const uint32_t *,
+		    u_int);
 
 /* The MEC runs (gfx_v10_0_cp_compute_enable) once a queue exists. */
 void
@@ -236,6 +253,7 @@ rdna2_mec_disable(struct rdna2_softc *sc)
 		gc_w(sc, CP_ME1_PIPE0_INT_CNTL + p,
 		    gc_r(sc, CP_ME1_PIPE0_INT_CNTL + p) &
 		    ~TIME_STAMP_INT_ENABLE);
+	gq_me_halt(sc);
 	gc_w(sc, CP_MEC_CNTL, CP_MEC_HALTS);
 	if (sc->db_on)
 		gc_w(sc, CP_PQ_STATUS, gc_r(sc, CP_PQ_STATUS) &
@@ -351,6 +369,16 @@ hq_program(struct rdna2_softc *sc, struct rdna2_hq *q)
 {
 	int err, tries;
 
+	if (q->gfx)
+		return (gq_program(sc, q));
+	if (q->kiq) {
+		/* gfx_v10_0_kiq_setting: the RLC learns which HQD is the KIQ. */
+		uint32_t v = gc1_r(sc, RLC_CP_SCHEDULERS) & 0xffffff00u;
+
+		v |= (HQ_ME << 5) | (q->pipe << 3) | q->queue;
+		gc1_w(sc, RLC_CP_SCHEDULERS, v);
+		gc1_w(sc, RLC_CP_SCHEDULERS, v | 0x80);
+	}
 	for (tries = 1; ; tries++) {
 		err = hq_program_once(sc, q);
 		if (err != EIO || tries == 3)
@@ -373,22 +401,16 @@ rdna2_hq_create(struct rdna2_softc *sc, struct rdna2_hq *q, u_int pipe,
 {
 	if (pipe == 0 && queue == 0)
 		return (EINVAL);
-	return (hq_create(sc, q, pipe, queue, false));
+	return (hq_create(sc, q, pipe, queue, 0));
 }
 
 /*
- * The KIQ: pipe 0 queue 0, named to the RLC first (gfx_v10_0_kiq_setting).
- * It maps the graphics queue (rdna2_gq.c).
+ * kind: 0 a compute queue, 1 the KIQ (MEC1 pipe 0 queue 0), 2 the
+ * graphics queue (ME pipe 0 queue 0, its own slot after MEC1's).
  */
-int
-rdna2_hq_create_kiq(struct rdna2_softc *sc, struct rdna2_hq *q)
-{
-	return (hq_create(sc, q, 0, 0, true));
-}
-
 static int
 hq_create(struct rdna2_softc *sc, struct rdna2_hq *q, u_int pipe,
-    u_int queue, bool kiq)
+    u_int queue, u_int kind)
 {
 	u_int i;
 	int err;
@@ -399,8 +421,10 @@ hq_create(struct rdna2_softc *sc, struct rdna2_hq *q, u_int pipe,
 	memset(q, 0, sizeof(*q));
 	q->pipe = pipe;
 	q->queue = queue;
-	q->slot = pipe * RDNA2_HQ_QUEUES + queue;
-	q->db = (DB_MEC_RING0 + q->slot) * 2;
+	q->kiq = kind == 1;
+	q->gfx = kind == 2;
+	q->slot = q->gfx ? RDNA2_HQ_GFX_SLOT : pipe * RDNA2_HQ_QUEUES + queue;
+	q->db = q->gfx ? DB_GFX_RING0 * 2 : (DB_MEC_RING0 + q->slot) * 2;
 	CTASSERT(DB_MEC_RING0 + RDNA2_HQ_PIPES * RDNA2_HQ_QUEUES <=
 	    DB_USERQUEUE_END);
 	/*
@@ -429,13 +453,6 @@ hq_create(struct rdna2_softc *sc, struct rdna2_hq *q, u_int pipe,
 		return (err);
 	mtx_lock(&sc->hq_mtx);
 	rdna2_mec_enable(sc);
-	if (kiq) {
-		uint32_t v = gc1_r(sc, RLC_CP_SCHEDULERS) & 0xffffff00u;
-
-		v |= (HQ_ME << 5) | (pipe << 3) | queue;
-		gc1_w(sc, RLC_CP_SCHEDULERS, v);
-		gc1_w(sc, RLC_CP_SCHEDULERS, v | 0x80);
-	}
 	err = hq_program(sc, q);
 	if (err == 0) {
 		q->live = true;
@@ -454,18 +471,32 @@ rdna2_hq_submit(struct rdna2_softc *sc, struct rdna2_hq *q,
     const uint32_t *dw, u_int n, uint32_t *seq)
 {
 	volatile uint32_t *wb = hq_wb(q);
-	uint32_t *ring = q->page[HQ_RING];
-	uint64_t fence = hq_gart(q, HQ_WB) + WB_FENCE;
-	uint32_t f[8];
-	u_int i, used;
+	u_int used;
 
 	if (!q->live)
 		return (EIO);	/* stopped, or lost to a GPU reset */
 	used = (q->wptr - wb[WB_RPTR / 4]) & (HQ_RING_DW - 1);
-	if (n > HQ_RING_DW / 2 || used + n + nitems(f) >= HQ_RING_DW)
+	if (n > HQ_RING_DW / 2 || used + n + 8 >= HQ_RING_DW)
 		return (ENOSPC);
 	/* hq_mtx: rdna2_hq_idle sees wptr, seq and polling agree. */
 	mtx_lock(&sc->hq_mtx);
+	hq_put(sc, q, dw, n);
+	mtx_unlock(&sc->hq_mtx);
+	*seq = q->seq;
+	return (0);
+}
+
+/* Queue `n` dwords and a fence; hq_mtx held, room checked by the caller. */
+static void
+hq_put(struct rdna2_softc *sc, struct rdna2_hq *q, const uint32_t *dw,
+    u_int n)
+{
+	uint32_t *ring = q->page[HQ_RING];
+	uint64_t fence = hq_gart(q, HQ_WB) + WB_FENCE;
+	uint32_t f[8];
+	u_int i;
+
+	mtx_assert(&sc->hq_mtx, MA_OWNED);
 	for (i = 0; i < n; i++)
 		ring[(q->wptr + i) & (HQ_RING_DW - 1)] = dw[i];
 	q->seq++;
@@ -480,8 +511,20 @@ rdna2_hq_submit(struct rdna2_softc *sc, struct rdna2_hq *q,
 	for (i = 0; i < nitems(f); i++)
 		ring[(q->wptr + n + i) & (HQ_RING_DW - 1)] = f[i];
 	q->wptr += n + nitems(f);
+	hq_kick(sc, q);
+}
+
+/*
+ * The write pointer to the CP (gfx_v10_0_ring_set_wptr_compute/_gfx): the
+ * doorbell; without one, polled memory (compute) or the HQD's register
+ * (graphics). hq_mtx held.
+ */
+static void
+hq_kick(struct rdna2_softc *sc, struct rdna2_hq *q)
+{
+	volatile uint32_t *wb = hq_wb(q);
+
 	wmb();
-	/* gfx_v10_0_ring_set_wptr_compute: the doorbell, or polled memory. */
 	wb[WB_WPTR / 4 + 1] = 0;
 	wb[WB_WPTR / 4] = q->wptr;
 	if (sc->db_on) {
@@ -489,11 +532,12 @@ rdna2_hq_submit(struct rdna2_softc *sc, struct rdna2_hq *q,
 		if ((sc->inject & RDNA2_INJECT_NO_DOORBELL) == 0)
 			bus_write_8(sc->doorbell, (bus_size_t)q->db * 4,
 			    q->wptr);
+	} else if (q->gfx) {
+		grbm_select(sc, 0, 0, 0, 0);
+		gc_w(sc, CP_GFX_HQD_WPTR, q->wptr);
+		gc_w(sc, CP_GFX_HQD_WPTR_HI, 0);
 	} else
 		rdna2_wptr_poll(sc, true);
-	mtx_unlock(&sc->hq_mtx);
-	*seq = q->seq;
-	return (0);
 }
 
 /* Did a GPU reset drop submission `seq` (rdna2_hq_restore)? */
@@ -528,7 +572,9 @@ rdna2_hq_restore(struct rdna2_softc *sc)
 	sc->mec_on = false;
 	sc->db_on = false;
 	sc->wptr_poll_on = false;
+	sc->me_on = false;		/* the reset halted it */
 	sc->hq_bad = 0;
+	sc->gq_bad = false;
 	for (i = 0; i < nitems(sc->hq_live); i++) {
 		if ((q = sc->hq_live[i]) == NULL)
 			continue;
@@ -599,6 +645,20 @@ rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
 	mtx_lock(&sc->hq_mtx);
 	err = rdna2_rlc_safe_mode(sc, true);
 	sq_kill_vmid(sc, q->vmid);
+	if (q->gfx) {
+		(void)rdna2_rlc_safe_mode(sc, false);
+		/* UNMAP_QUEUES RESET_QUEUES through the KIQ, then map again. */
+		err2 = gq_unmap(sc, q, 1);
+		if (err2 != 0)
+			hq_mark_bad(sc, q, "would not reset");
+		else {
+			hq_wb(q)[WB_FENCE / 4] = q->seq;
+			err2 = gq_program(sc, q);
+		}
+		mtx_unlock(&sc->hq_mtx);
+		q->resets++;
+		return (err != 0 ? err : err2);
+	}
 	grbm_select(sc, HQ_ME, q->pipe, q->queue, 0);
 	err2 = hqd_dequeue(sc, DEQUEUE_RESET_WAVES);
 	grbm_select(sc, 0, 0, 0, 0);
@@ -623,9 +683,25 @@ rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 {
 	int err = 0;
 
-	if (!q->live)
+	if (!q->live) {
+		if (q->gfx) {
+			mtx_lock(&sc->hq_mtx);
+			if (sc->gq_owner == q)	/* lost to a GPU reset */
+				sc->gq_owner = NULL;
+			mtx_unlock(&sc->hq_mtx);
+		}
 		return;
+	}
 	mtx_lock(&sc->hq_mtx);
+	if (q->gfx) {
+		if ((err = gq_unmap(sc, q, 0)) != 0) {
+			sq_kill_vmid(sc, q->vmid);
+			err = gq_unmap(sc, q, 1);
+		}
+		if (err != 0)
+			hq_mark_bad(sc, q, "would not stop");
+		goto out;
+	}
 	grbm_select(sc, HQ_ME, q->pipe, q->queue, 0);
 	if (hqd_dequeue(sc, DEQUEUE_DRAIN) != 0) {
 		(void)rdna2_rlc_safe_mode(sc, true);
@@ -645,6 +721,9 @@ rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 	grbm_select(sc, 0, 0, 0, 0);
 	if (err != 0)
 		hq_mark_bad(sc, q, "would not stop");
+out:
+	if (q->gfx && sc->gq_owner == q)
+		sc->gq_owner = NULL;
 	if (sc->hq_live[q->slot] == q)
 		sc->hq_live[q->slot] = NULL;
 	q->live = false;
@@ -677,6 +756,9 @@ rdna2_hq_pages_free(struct rdna2_softc *sc)
 				    M_DEVBUF);
 			sc->hq_page[s][i] = NULL;
 		}
+	if (sc->csb_page != NULL)
+		contigfree(sc->csb_page, PAGE_SIZE, M_DEVBUF);
+	sc->csb_page = NULL;
 }
 
 /* An INDIRECT_BUFFER of `dw` dwords at `va` in `vmid`; 4 dwords. */
@@ -715,6 +797,10 @@ rdna2_hq_report(struct rdna2_softc *sc, struct rdna2_hq *q, const char *why)
 
 	if (!q->live)
 		return;
+	if (q->gfx) {
+		gq_report(sc, q, why);
+		return;
+	}
 	mtx_lock(&sc->hq_mtx);
 	grbm_select(sc, HQ_ME, q->pipe, q->queue, 0);
 	for (i = 0; i < nitems(regs); i++)
@@ -726,4 +812,337 @@ rdna2_hq_report(struct rdna2_softc *sc, struct rdna2_hq *q, const char *why)
 	    wb[WB_RPTR / 4], wb[WB_FENCE / 4], q->seq, q->resets);
 	for (i = 0; i < nitems(regs); i++)
 		device_printf(sc->dev, "hq:   CP_HQD_%s %#x\n", regs[i].n, v[i]);
+}
+
+/*
+ * --- the graphics queue (stage 9b) ---
+ *
+ * ME pipe 0 queue 0, mapped by the KIQ from an MQD as
+ * gfx_v10_0_gfx_mqd_init builds it (Linux gfx_v10_0.c, MIT). Programmed by
+ * registers instead, the HQD went active and took the doorbell but the ME
+ * sat in a PFP_SYNC_ME with the PFP busy (2026-12-24). Before the ME runs,
+ * the RLC has the clear-state buffer (RLC_CSIB) and the CP its context
+ * count: on the R9700 a gfx queue without them sat busy on its first
+ * packet. After each map the ring starts with the clear-state preamble,
+ * as gfx_v10_0_cp_gfx_start sends it.
+ */
+#define CP_INT_CNTL_RING0	0x1e0a
+#define GFX10_MAX_HW_CONTEXTS	8	/* gfx_v10_0_gpu_early_init, GC 10.3 */
+#define PACKET3_MAP_QUEUES	0xa2
+#define PACKET3_UNMAP_QUEUES	0xa3
+/* struct v10_gfx_mqd (v10_structs.h), dword offsets. */
+#define MQD_BASE_ADDR		128
+#define MQD_BASE_ADDR_HI	129
+#define MQD_HQD_ACTIVE		130
+#define MQD_HQD_VMID		131
+#define MQD_HQD_QUEUE_PRIORITY	134
+#define MQD_HQD_QUANTUM		135
+#define MQD_HQD_BASE		136
+#define MQD_HQD_BASE_HI		137
+#define MQD_HQD_RPTR		138
+#define MQD_HQD_RPTR_ADDR	139
+#define MQD_HQD_RPTR_ADDR_HI	140
+#define MQD_WPTR_POLL_ADDR_LO	141
+#define MQD_WPTR_POLL_ADDR_HI	142
+#define MQD_DOORBELL_CONTROL	143
+#define MQD_HQD_CNTL		145
+#define MQD_HQD_WPTR		149
+#define MQD_HQD_WPTR_HI		150
+#define MQD_GFX_MQD_CONTROL	162
+#define MQD_DWORDS		512
+CTASSERT(MQD_DWORDS * 4 <= PAGE_SIZE);
+CTASSERT(sizeof(gfx10_csb) <= PAGE_SIZE);
+CTASSERT(nitems(gfx10_csb) + 4 + 16 < HQ_RING_DW);
+
+static struct rdna2_hq hq_kiq;
+
+/* gfx_v10_0_cp_gfx_enable(false); hq_mtx held. */
+static void
+gq_me_halt(struct rdna2_softc *sc)
+{
+	if (!sc->me_on)
+		return;
+	gc_w(sc, CP_ME_CNTL, gc_r(sc, CP_ME_CNTL) | CP_ME_HALTS);
+	sc->me_on = false;
+}
+
+/* gfx_v10_0_cp_gfx_enable(true): CP_STAT idles, bounded at 100 ms. */
+static int
+gq_me_start(struct rdna2_softc *sc)
+{
+	int us;
+
+	if (sc->me_on)
+		return (0);
+	gc_w(sc, CP_ME_CNTL, gc_r(sc, CP_ME_CNTL) & ~CP_ME_HALTS);
+	/* gfx_v10_0_set_gfx_eop_interrupt_state: fences by interrupt. */
+	gc_w(sc, CP_INT_CNTL_RING0, gc_r(sc, CP_INT_CNTL_RING0) |
+	    TIME_STAMP_INT_ENABLE);
+	sc->me_on = true;
+	for (us = 0; us < 100000; us++) {
+		if (gc_r(sc, CP_STAT) == 0)
+			return (0);
+		DELAY(1);
+	}
+	device_printf(sc->dev, "hq: CP_STAT %#x after the ME started\n",
+	    gc_r(sc, CP_STAT));
+	return (0);
+}
+
+/*
+ * `n` dwords on the KIQ and its fence, waited for by polling (hq_mtx held,
+ * so no sleep), bounded at 100 ms.
+ */
+static int
+kiq_send(struct rdna2_softc *sc, const uint32_t *dw, u_int n)
+{
+	struct rdna2_hq *k = sc->kiq;
+	u_int used, us;
+
+	mtx_assert(&sc->hq_mtx, MA_OWNED);
+	if (k == NULL || !k->live)
+		return (ENXIO);
+	used = (k->wptr - hq_wb(k)[WB_RPTR / 4]) & (HQ_RING_DW - 1);
+	if (used + n + 8 >= HQ_RING_DW)
+		return (ENOSPC);
+	hq_put(sc, k, dw, n);
+	for (us = 0; us < 100000; us += 10) {
+		if (rdna2_hq_done(k, k->seq))
+			return (0);
+		DELAY(10);
+	}
+	device_printf(sc->dev, "hq: KIQ fence %u missing (rptr %u of %u)\n",
+	    k->seq, hq_wb(k)[WB_RPTR / 4], k->wptr);
+	return (ETIMEDOUT);
+}
+
+/* gfx_v10_0_gfx_mqd_init, HQD reset values where amdgpu reads them. */
+static void
+gq_mqd_init(struct rdna2_softc *sc, struct rdna2_hq *q)
+{
+	uint32_t *m = q->page[HQ_MQD];
+	uint64_t ring = hq_gart(q, HQ_RING), wb = hq_gart(q, HQ_WB);
+	uint64_t mqd = hq_gart(q, HQ_MQD);
+	uint32_t v;
+
+	grbm_select(sc, 0, 0, 0, 0);
+	memset(m, 0, MQD_DWORDS * 4);
+	m[MQD_HQD_WPTR] = 0;
+	m[MQD_HQD_WPTR_HI] = 0;
+	m[MQD_BASE_ADDR] = (uint32_t)mqd & 0xfffffffc;
+	m[MQD_BASE_ADDR_HI] = (uint32_t)(mqd >> 32);
+	/* VMID 0, PRIV_STATE, CACHE_POLICY 0. */
+	v = gc_r(sc, CP_GFX_MQD_CONTROL) & ~(0xfu | 0x03000000u);
+	m[MQD_GFX_MQD_CONTROL] = v | 0x100u;
+	m[MQD_HQD_VMID] = 0;
+	m[MQD_HQD_QUEUE_PRIORITY] = gc_r(sc, CP_GFX_HQD_QUEUE_PRIORITY) &
+	    ~0xfu;
+	m[MQD_HQD_QUANTUM] = gc_r(sc, CP_GFX_HQD_QUANTUM) | 1u;
+	m[MQD_HQD_BASE] = (uint32_t)(ring >> 8);
+	m[MQD_HQD_BASE_HI] = (uint32_t)(ring >> 40);
+	m[MQD_HQD_RPTR_ADDR] = (uint32_t)(wb + WB_RPTR) & 0xfffffffc;
+	m[MQD_HQD_RPTR_ADDR_HI] = (uint32_t)(wb >> 32) & 0xffff;
+	m[MQD_WPTR_POLL_ADDR_LO] = (uint32_t)(wb + WB_WPTR) & 0xfffffffc;
+	m[MQD_WPTR_POLL_ADDR_HI] = (uint32_t)(wb >> 32) & 0xffff;
+	/* RB_BUFSZ = log2(dwords) - 1, RB_BLKSZ = RB_BUFSZ - 2. */
+	v = gc_r(sc, CP_GFX_HQD_CNTL) & ~(0x3fu | 0x3f00u);
+	v |= (uint32_t)(ffs(HQ_RING_DW) - 2);
+	v |= (uint32_t)(ffs(HQ_RING_DW) - 4) << 8;
+	m[MQD_HQD_CNTL] = v;
+	v = gc_r(sc, CP_RB_DOORBELL_CONTROL) & ~(0x0ffffffcu | RB_DOORBELL_EN);
+	m[MQD_DOORBELL_CONTROL] = sc->db_on ? v | RB_DOORBELL_OFFSET(q->db) |
+	    RB_DOORBELL_EN : v;
+	m[MQD_HQD_RPTR] = 0;
+	m[MQD_HQD_ACTIVE] = 1;
+	wmb();
+}
+
+/* The selected gfx HQD went inactive? Bounded at 100 ms. */
+static int
+gq_wait_inactive(struct rdna2_softc *sc)
+{
+	int us;
+
+	grbm_select(sc, 0, 0, 0, 0);
+	for (us = 0; us < 100000; us++) {
+		if ((gc_r(sc, CP_GFX_HQD_ACTIVE) & 1) == 0)
+			return (0);
+		DELAY(1);
+	}
+	return (ETIMEDOUT);
+}
+
+/*
+ * gfx10_kiq_unmap_queues, engine 4: action 0 preempts (stop), 1 resets.
+ * hq_mtx held.
+ */
+static int
+gq_unmap(struct rdna2_softc *sc, struct rdna2_hq *q, u_int action)
+{
+	uint32_t p[6];
+	int err;
+
+	p[0] = PACKET3(PACKET3_UNMAP_QUEUES, 4);
+	p[1] = action | (0u << 4) | (4u << 26) | (1u << 29);
+	p[2] = (uint32_t)q->db << 2;
+	p[3] = p[4] = p[5] = 0;
+	if ((err = kiq_send(sc, p, nitems(p))) != 0)
+		return (err);
+	return (gq_wait_inactive(sc));
+}
+
+/*
+ * Map the queue, empty, and start it with the clear-state preamble
+ * (gfx_v10_0_kgq_init_queue, amdgpu_gfx_enable_kgq, _cp_gfx_start).
+ * hq_mtx held.
+ */
+static int
+gq_program(struct rdna2_softc *sc, struct rdna2_hq *q)
+{
+	uint64_t mqd = hq_gart(q, HQ_MQD), wptr = hq_gart(q, HQ_WB) + WB_WPTR;
+	uint64_t csb = HQ_CSB_GART;
+	volatile uint32_t *wb = hq_wb(q);
+	uint32_t p[7], *ring = q->page[HQ_RING];
+	u_int i;
+	int err;
+
+	memset(q->page[HQ_RING], 0, PAGE_SIZE);
+	wb[WB_RPTR / 4] = 0;
+	wb[WB_WPTR / 4] = 0;
+	wb[WB_WPTR / 4 + 1] = 0;
+	q->wptr = 0;
+	/* gfx_v10_0_init_csb, then gfx_v10_0_cp_gfx_start's CP init. */
+	gc1_w(sc, RLC_CSIB_ADDR_HI, (uint32_t)(csb >> 32));
+	gc1_w(sc, RLC_CSIB_ADDR_LO, (uint32_t)csb & 0xfffffffc);
+	gc1_w(sc, RLC_CSIB_LENGTH, (uint32_t)nitems(gfx10_csb));
+	gc_w(sc, CP_MAX_CONTEXT, GFX10_MAX_HW_CONTEXTS - 1);
+	gc_w(sc, CP_DEVICE_ID, 1);
+	gc_w(sc, GRBM_CNTL, (gc_r(sc, GRBM_CNTL) & ~0xffu) | 0xff);
+	gq_mqd_init(sc, q);
+	/* gfx_v10_0_cp_gfx_set_doorbell, Sienna Cichlid's fields. */
+	gc_w(sc, CP_RB_DOORBELL_RANGE_LOWER, (q->db << 2) & 0xffc);
+	gc_w(sc, CP_RB_DOORBELL_RANGE_UPPER, 0xffc);
+	/* gfx10_kiq_map_queues: ME field 1 is the gfx ME, engine 4. */
+	p[0] = PACKET3(PACKET3_MAP_QUEUES, 5);
+	p[1] = (1u << 18) | (4u << 26) | (1u << 29);
+	p[2] = (uint32_t)q->db << 2;
+	p[3] = (uint32_t)mqd;
+	p[4] = (uint32_t)(mqd >> 32);
+	p[5] = (uint32_t)wptr;
+	p[6] = (uint32_t)(wptr >> 32);
+	if ((err = kiq_send(sc, p, nitems(p))) != 0)
+		return (err);
+	grbm_select(sc, 0, 0, 0, 0);
+	if ((gc_r(sc, CP_GFX_HQD_ACTIVE) & 1) == 0) {
+		device_printf(sc->dev, "hq: the graphics HQD is not active "
+		    "after MAP_QUEUES\n");
+		return (EIO);
+	}
+	(void)gq_me_start(sc);
+	for (i = 0; i < nitems(gfx10_csb); i++)
+		ring[q->wptr++] = gfx10_csb[i];
+	ring[q->wptr++] = PACKET3(PACKET3_SET_BASE, 2);
+	ring[q->wptr++] = CE_PARTITION_BASE;
+	ring[q->wptr++] = 0x8000;
+	ring[q->wptr++] = 0x8000;
+	hq_kick(sc, q);
+	/*
+	 * The preamble fills most of the ring: the first submission has room
+	 * once the CP has read it, within 100 ms.
+	 */
+	for (i = 0; i < 100000; i += 10) {
+		if (wb[WB_RPTR / 4] == q->wptr)
+			return (0);
+		DELAY(10);
+	}
+	device_printf(sc->dev, "hq: the graphics queue did not read its "
+	    "clear-state preamble (rptr %u of %u)\n", wb[WB_RPTR / 4],
+	    q->wptr);
+	return (EIO);
+}
+
+static void
+gq_report(struct rdna2_softc *sc, struct rdna2_hq *q, const char *why)
+{
+	volatile uint32_t *wb = hq_wb(q);
+	uint32_t v[12];
+
+	mtx_lock(&sc->hq_mtx);
+	grbm_select(sc, 0, 0, 0, 0);
+	v[0] = gc_r(sc, CP_GFX_HQD_ACTIVE);
+	v[1] = gc_r(sc, CP_GFX_HQD_RPTR);
+	v[2] = gc_r(sc, CP_GFX_HQD_WPTR);
+	v[3] = gc_r(sc, CP_GFX_HQD_CSMD_RPTR);
+	v[4] = gc_r(sc, CP_ME_CNTL);
+	v[5] = gc_r(sc, CP_STAT);
+	v[6] = gc_r(sc, CP_BUSY_STAT);
+	v[7] = gc_r(sc, CP_STALLED_STAT1);
+	v[8] = gc_r(sc, GRBM_STATUS);
+	v[9] = gc_r(sc, CP_ME_HEADER_DUMP);
+	v[10] = gc_r(sc, CP_PFP_HEADER_DUMP);
+	v[11] = gc_r(sc, CP_GFX_HQD_CNTL);
+	mtx_unlock(&sc->hq_mtx);
+	device_printf(sc->dev, "hq: graphics queue %s: wptr %u, rptr report "
+	    "%u, fence %u of %u, resets %u\n", why, q->wptr, wb[WB_RPTR / 4],
+	    wb[WB_FENCE / 4], q->seq, q->resets);
+	device_printf(sc->dev, "hq:   HQD ACTIVE %#x RPTR %#x WPTR %#x "
+	    "CSMD_RPTR %#x CNTL %#x; CP_ME_CNTL %#x CP_STAT %#x CP_BUSY_STAT "
+	    "%#x CP_STALLED_STAT1 %#x GRBM_STATUS %#x ME header %#x PFP "
+	    "header %#x\n", v[0], v[1], v[2], v[3], v[11], v[4], v[5], v[6],
+	    v[7], v[8], v[9], v[10]);
+}
+
+/*
+ * The graphics queue: one at a time (EBUSY while another lives). The KIQ
+ * and the clear-state page are made on first use and kept until detach.
+ */
+int
+rdna2_hq_create_gfx(struct rdna2_softc *sc, struct rdna2_hq *q)
+{
+	int err;
+
+	if (!sc->gmc_on || sc->ip.gc.nbase < 2)
+		return (EINVAL);
+	mtx_lock(&sc->hq_mtx);
+	if (sc->gq_owner != NULL || sc->gq_bad) {
+		mtx_unlock(&sc->hq_mtx);
+		return (EBUSY);
+	}
+	sc->gq_owner = q;
+	mtx_unlock(&sc->hq_mtx);
+	if (sc->csb_page == NULL) {
+		sc->csb_page = contigmalloc(PAGE_SIZE, M_DEVBUF,
+		    M_WAITOK | M_ZERO, 0, ~(vm_paddr_t)0, PAGE_SIZE, 0);
+		memcpy(sc->csb_page, gfx10_csb, sizeof(gfx10_csb));
+		wmb();
+		if ((err = rdna2_gart_map(sc, HQ_CSB_GART,
+		    vtophys(sc->csb_page))) != 0)
+			goto fail;
+	}
+	if (sc->kiq == NULL) {
+		if ((err = hq_create(sc, &hq_kiq, 0, 0, 1)) != 0) {
+			device_printf(sc->dev, "hq: KIQ: %d\n", err);
+			goto fail;
+		}
+		sc->kiq = &hq_kiq;
+	}
+	if ((err = hq_create(sc, q, 0, 0, 2)) != 0)
+		goto fail;
+	return (0);
+fail:
+	mtx_lock(&sc->hq_mtx);
+	sc->gq_owner = NULL;
+	mtx_unlock(&sc->hq_mtx);
+	return (err);
+}
+
+/* Before the MEC halts (detach): the KIQ goes. */
+void
+rdna2_hq_kiq_stop(struct rdna2_softc *sc)
+{
+	if (sc->kiq == NULL)
+		return;
+	rdna2_hq_stop(sc, sc->kiq);
+	rdna2_hq_free(sc->kiq);
+	sc->kiq = NULL;
 }

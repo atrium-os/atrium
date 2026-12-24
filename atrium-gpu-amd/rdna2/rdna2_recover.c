@@ -57,6 +57,10 @@ rdna2_recover_needed(struct rdna2_softc *sc, const char **why)
 		*why = "a compute queue's HQD would not stop";
 		return (true);
 	}
+	if (sc->gq_bad) {
+		*why = "the graphics queue would not stop or reset";
+		return (true);
+	}
 	return (false);
 }
 

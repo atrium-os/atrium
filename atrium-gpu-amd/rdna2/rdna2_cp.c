@@ -677,6 +677,7 @@ rdna2_cp_stop(struct rdna2_softc *sc)
 		mtx_unlock(&sc->hq_mtx);
 		sc->cp_on = false;
 	}
+	rdna2_hq_kiq_stop(sc);
 	mtx_lock(&sc->hq_mtx);
 	rdna2_mec_disable(sc);
 	mtx_unlock(&sc->hq_mtx);

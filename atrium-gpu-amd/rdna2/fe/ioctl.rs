@@ -264,19 +264,25 @@ fn query_caps(dev: super::Dev, q: &mut sys::atrium_gpu_caps_query) -> Result<()>
     c.put_words(sys::ATRIUM_GPU_CAP_ADDRESS_SPACE as u32, &[lo(base), hi(base), lo(size), hi(size), lo(align), hi(align)])?;
     // atrium_gpu_heap_info[1]: kind, flags (u32), size (u64; 0: system memory, unbounded).
     c.put_words(sys::ATRIUM_GPU_CAP_HEAPS as u32, &[sys::ATRIUM_GPU_HEAP_SYSTEM as u32, 0, 0, 0])?;
-    // atrium_gpu_queue_family_info[]: compute, kernel-mode, one priority; then copy, where
-    // the device offers it (rdna2_fe_copy_on).
+    // atrium_gpu_queue_family_info[]: compute, kernel-mode, one priority; then graphics and
+    // copy, where the device offers them (rdna2_fe_gfx_on, rdna2_fe_copy_on).
     let compute = [sys::ATRIUM_GPU_QUEUE_FAMILY_COMPUTE as u32, sys::ATRIUM_GPU_ENGINE_COMPUTE as u32, 0, 1];
     let copy = [sys::ATRIUM_GPU_QUEUE_FAMILY_COPY as u32, sys::ATRIUM_GPU_ENGINE_COPY as u32, 0, 1];
-    // SAFETY: plain read of a device flag.
-    if unsafe { sys::rdna2_fe_copy_on(dev.raw()) } {
-        let mut both = [0u32; 8];
-        both[..4].copy_from_slice(&compute);
-        both[4..].copy_from_slice(&copy);
-        c.put_words(sys::ATRIUM_GPU_CAP_QUEUE_FAMILIES as u32, &both)?;
-    } else {
-        c.put_words(sys::ATRIUM_GPU_CAP_QUEUE_FAMILIES as u32, &compute)?;
+    let gfx = [sys::ATRIUM_GPU_QUEUE_FAMILY_GFX as u32, sys::ATRIUM_GPU_ENGINE_GFX as u32, 0, 1];
+    let mut fams = [0u32; 12];
+    fams[..4].copy_from_slice(&compute);
+    let mut n = 4;
+    // SAFETY: plain reads of device flags.
+    if unsafe { sys::rdna2_fe_gfx_on(dev.raw()) } {
+        fams[n..n + 4].copy_from_slice(&gfx);
+        n += 4;
     }
+    // SAFETY: as above.
+    if unsafe { sys::rdna2_fe_copy_on(dev.raw()) } {
+        fams[n..n + 4].copy_from_slice(&copy);
+        n += 4;
+    }
+    c.put_words(sys::ATRIUM_GPU_CAP_QUEUE_FAMILIES as u32, &fams[..n])?;
     let bf = (sys::ATRIUM_GPU_BIND_FEAT_READ_ONLY | sys::ATRIUM_GPU_BIND_FEAT_EXEC | sys::ATRIUM_GPU_BIND_FEAT_UNBIND) as u64;
     c.put_words(sys::ATRIUM_GPU_CAP_BIND_FEATURES as u32, &[lo(bf), hi(bf)])?;
     // atrium_gpu_isa_info: family, revision, name[24].

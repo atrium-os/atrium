@@ -179,14 +179,28 @@ static void	fe_q_free(struct rdna2_softc *sc, void *p);
 static void	fe_cq_free(struct rdna2_softc *sc, void *p);
 static void	fe_cq_stop(struct rdna2_softc *sc, void *p);
 
-/* Queues: one HQD each, from MEC1's free slots (pipe 0 queue 0 is kept). */
+/*
+ * Queues: one HQD each, from MEC1's free slots (pipe 0 queue 0 is the
+ * KIQ's), or the graphics queue.
+ */
 static void *
-fe_q_new(struct rdna2_softc *sc, int *err)
+fe_q_new(struct rdna2_softc *sc, bool gfx, int *err)
 {
 	struct rdna2_hq *q;
 	u_int slot;
 
 	q = malloc(sizeof(*q), M_RDNA2FE, M_WAITOK | M_ZERO);
+	if (gfx) {
+		if (!sc->gfx_offer)
+			*err = EINVAL;
+		else
+			*err = rdna2_hq_create_gfx(sc, q);
+		if (*err != 0) {
+			free(q, M_RDNA2FE);
+			return (NULL);
+		}
+		return (q);
+	}
 	mtx_lock(&sc->hq_mtx);
 	/* A slot whose HQD would not stop (hq_bad) waits for the reset. */
 	for (slot = 1; slot < RDNA2_HQ_PIPES * RDNA2_HQ_QUEUES; slot++)
@@ -224,11 +238,13 @@ fe_q_free(struct rdna2_softc *sc, void *p)
 	u_int slot = q->pipe + q->queue * RDNA2_HQ_PIPES;
 
 	rdna2_hq_stop(sc, q);
-	/* Stopped: the MEC no longer reads its pages. */
+	/* Stopped: the CP no longer reads its pages. */
 	rdna2_hq_free(q);
-	mtx_lock(&sc->hq_mtx);
-	sc->hq_slots &= ~(1u << slot);
-	mtx_unlock(&sc->hq_mtx);
+	if (!q->gfx) {
+		mtx_lock(&sc->hq_mtx);
+		sc->hq_slots &= ~(1u << slot);
+		mtx_unlock(&sc->hq_mtx);
+	}
 	free(q, M_RDNA2FE);
 }
 
@@ -631,7 +647,7 @@ rdna2_fe_vm_map_bo(struct rdna2_softc *sc, void *vm, uint64_t va, void *bo,
 }
 
 void *
-rdna2_fe_q_new(struct rdna2_softc *sc, int *err)
+rdna2_fe_q_new(struct rdna2_softc *sc, bool gfx, int *err)
 {
 	void *r = NULL;
 
@@ -639,7 +655,7 @@ rdna2_fe_q_new(struct rdna2_softc *sc, int *err)
 	if (sc->gpu_dead)
 		*err = EIO;
 	else
-		r = fe_q_new(sc, err);
+		r = fe_q_new(sc, gfx, err);
 	FE_UNGATE(sc);
 	return (r);
 }
@@ -697,6 +713,12 @@ rdna2_fe_q_report(struct rdna2_softc *sc, void *q, const char *why)
  * dropped it (checked first: later work lands with higher sequences),
  * RDNA2_FE_CQ_DONE once its fence landed, else pending.
  */
+bool
+rdna2_fe_gfx_on(struct rdna2_softc *sc)
+{
+	return (sc->gfx_offer);
+}
+
 int
 rdna2_fe_q_state(struct rdna2_softc *sc, void *q, uint32_t seq)
 {

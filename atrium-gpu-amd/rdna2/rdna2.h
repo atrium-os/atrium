@@ -30,6 +30,9 @@
 
 #define RDNA2_HQ_PIPES	4
 #define RDNA2_HQ_QUEUES	8
+/* The graphics queue's slot, after MEC1's (rdna2_hq.c). */
+#define RDNA2_HQ_GFX_SLOT	(RDNA2_HQ_PIPES * RDNA2_HQ_QUEUES)
+#define RDNA2_HQ_SLOTS		(RDNA2_HQ_GFX_SLOT + 1)
 
 #define RDNA2_IP_NBASE	8
 /* Same layout as rs/ipinfo.rs IpVer / IpInfo (filled by rdna2_rs.rs). */
@@ -114,7 +117,18 @@ struct rdna2_softc {
 	struct mtx		hq_mtx;		/* MEC enable, GRBM_GFX_CNTL */
 	bool			mec_on;
 	uint32_t		hq_slots;	/* client queues (rdna2_fe.c) */
-	struct rdna2_hq		*hq_live[RDNA2_HQ_PIPES * RDNA2_HQ_QUEUES];
+	struct rdna2_hq		*hq_live[RDNA2_HQ_SLOTS];
+	/*
+	 * The graphics side (rdna2_hq.c): the ME runs (me_on), the KIQ that
+	 * maps its queue, the clear-state page RLC_CSIB names (kept until
+	 * detach), one graphics queue at a time (gq_owner), and whether its
+	 * HQD would not stop (gq_bad: a GPU reset is owed).
+	 */
+	bool			me_on;
+	struct rdna2_hq		*kiq;
+	void			*csb_page;
+	struct rdna2_hq		*gq_owner;
+	bool			gq_bad;
 	bool			wptr_poll_on;	/* CP_PQ_WPTR_POLL_CNTL.EN */
 	u_int			wptr_poll_offs;	/* turned off while idle */
 	/*
@@ -122,7 +136,7 @@ struct rdna2_softc {
 	 * in the slot's GART window on its first use and kept until detach,
 	 * so the window never points at freed memory (rdna2_hq.c).
 	 */
-	void			*hq_page[RDNA2_HQ_PIPES * RDNA2_HQ_QUEUES][4];
+	void			*hq_page[RDNA2_HQ_SLOTS][4];
 	/* Stage 5c: the client node (rdna2_fe.c, fe/). */
 	bool			fe_on;
 	struct cdev		*fe_cdev;
@@ -171,7 +185,7 @@ struct rdna2_softc {
 	/* The stage 3 CP check (rdna2_cp.c). */
 	void			*cp_page[6];	/* ring, data, EOP, MQD, code, out */
 	bool			cp_on;
-	bool			gq_on;		/* the gfx queue (rdna2_gq.c) */
+	bool			gfx_offer;	/* graphics queues for clients */
 	/*
 	 * Failure containment (what the RDNA4 driver learned on the R9700):
 	 * one TLB invalidation at a time; a hub that stopped acking fails
@@ -260,6 +274,8 @@ struct rdna2_hq {
 	u_int		vmid;		/* the VM its client IBs run in */
 	u_int		resets;
 	bool		live;
+	bool		gfx;		/* ME pipe 0 queue 0, mapped by the KIQ */
+	bool		kiq;
 	/* Submissions a GPU reset dropped: (dead_lo .. dead_hi], hq_mtx. */
 	bool		dead;
 	uint32_t	dead_lo, dead_hi;
@@ -270,7 +286,8 @@ void	rdna2_wptr_poll(struct rdna2_softc *sc, bool on);
 void	rdna2_hq_idle(struct rdna2_softc *sc);
 int	rdna2_hq_create(struct rdna2_softc *sc, struct rdna2_hq *q, u_int pipe,
 	    u_int queue);
-int	rdna2_hq_create_kiq(struct rdna2_softc *sc, struct rdna2_hq *q);
+int	rdna2_hq_create_gfx(struct rdna2_softc *sc, struct rdna2_hq *q);
+void	rdna2_hq_kiq_stop(struct rdna2_softc *sc);
 int	rdna2_hq_submit(struct rdna2_softc *sc, struct rdna2_hq *q,
 	    const uint32_t *dw, u_int n, uint32_t *seq);
 bool	rdna2_hq_done(struct rdna2_hq *q, uint32_t seq);

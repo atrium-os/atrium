@@ -1019,7 +1019,7 @@ exports, the VINTRPs and the sample.
 
 **9b, graphics queue** (`rdna2_gq.c`, `kenv hw.atrium_rdna2.gfx=1`). ME
 pipe 0 queue 0 is mapped by the KIQ (MEC1 pipe 0 queue 0, named in
-`RLC_CP_SCHEDULERS`, `rdna2_hq_create_kiq`) with `MAP_QUEUES` engine 4.
+`RLC_CP_SCHEDULERS`) with `MAP_QUEUES` engine 4.
 The MQD is built as `gfx_v10_0_gfx_mqd_init` builds it. Before the ME
 starts, the RLC gets the clear-state buffer (`gfx10_csb.h`, generated
 from Linux `clearstate_gfx10.h`, 949 dwords) in `RLC_CSIB_*`, and the CP
@@ -1033,4 +1033,21 @@ it went active and took the doorbell, but the ME sat in a `PFP_SYNC_ME`
 with the PFP busy and read nothing, so the queue is mapped through the
 KIQ. Logs:
 [docs/igpu-runs/igpu-20261224T210655Z](../igpu-runs/igpu-20261224T210655Z/).
+
+**The graphics queue for clients.** The gfx queue is a kind of
+`rdna2_hq` (`gfx`), in slot `RDNA2_HQ_GFX_SLOT` (32) past the 32 compute
+slots, so it shares submit, fence, wait, report and stop with compute
+queues. `rdna2_hq_create_gfx` maps the KIQ and the clear-state page
+once, then maps ME pipe 0 queue 0 for one owner at a time (`gq_owner`;
+`EBUSY` for a second). `gq_program` does the whole bring-up above and
+waits for the CP to read the preamble before the queue is handed out.
+Stop unmaps with `UNMAP_QUEUES` preempt, falling back to killing the
+VMID's waves and a reset unmap. Reset after a fault kills the waves, then
+unmaps and remaps. A queue that will not stop or reset sets `gq_bad`, and
+`rdna2_recover_needed` then asks for a GPU reset. When the 9b check
+passes at attach, the front end offers `ATRIUM_GPU_QUEUE_FAMILY_GFX` in
+`QUERY_CAPS` and accepts it in queue create. On the iGPU the 9b check
+passes on this path, and si-client-test stays 28/28. No client test makes
+a gfx queue yet; the first triangle (9c) is that test. Log:
+[docs/igpu-runs/igpu-20261224T212130Z](../igpu-runs/igpu-20261224T212130Z/).
 Next (9c): gfx10.3 draw state and a first triangle on this queue.

@@ -2,7 +2,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  *
  * fe/queue.rs — queue fds on the RDNA2 node, made with QUEUE_CREATE on a VM
- * fd. A compute queue is a kernel compute queue of its own on MEC1
+ * fd. A compute queue (or the graphics queue, ME pipe 0 queue 0, which
+ * runs IBs and fences the same way) is a kernel compute queue of its own on MEC1
  * (rdna2_hq.c); its QUEUE_SUBMIT is one IB at a VA of the queue's VM, run
  * under its VMID, then a fence. A copy queue (where the device offers one,
  * rdna2_fe_copy_on) shares the kernel's SDMA0 ring; its QUEUE_SUBMIT is a
@@ -421,7 +422,9 @@ fn create(vm_fp: *mut file, a: &mut sys::atrium_gpu_queue_create) -> Result<()> 
         return Err(EINVAL);
     }
     let copy = a.family_id == sys::ATRIUM_GPU_QUEUE_FAMILY_COPY as u32;
-    if (a.family_id != sys::ATRIUM_GPU_QUEUE_FAMILY_COMPUTE as u32 && !copy) || a.priority != 0 {
+    // The graphics queue runs IBs and fences as a compute queue does; only its HQD differs.
+    let gfx = a.family_id == sys::ATRIUM_GPU_QUEUE_FAMILY_GFX as u32;
+    if (a.family_id != sys::ATRIUM_GPU_QUEUE_FAMILY_COMPUTE as u32 && !copy && !gfx) || a.priority != 0 {
         return Err(EINVAL);
     }
     if a.flags & sys::ATRIUM_GPU_QUEUE_FLAG_USER_MODE as u32 != 0 {
@@ -437,12 +440,16 @@ fn create(vm_fp: *mut file, a: &mut sys::atrium_gpu_queue_create) -> Result<()> 
     if copy && !unsafe { sys::rdna2_fe_copy_on(dev.raw()) } {
         return Err(EINVAL); // not offered on this device (QUERY_CAPS does not list it)
     }
+    // SAFETY: plain read of a device flag.
+    if gfx && !unsafe { sys::rdna2_fe_gfx_on(dev.raw()) } {
+        return Err(EINVAL); // likewise
+    }
     let mut err: c_int = 0;
     // SAFETY: plain read of a counter, before the queue can run anything.
     let faults0 = unsafe { sys::rdna2_fe_vmid_faults(dev.raw(), vm.vmid()) };
     // SAFETY: plain calls, `vm` held for the queue's life; NULL with err set on failure.
     let hw = NonNull::new(unsafe {
-        if copy { sys::rdna2_fe_cq_new(dev.raw(), vm.hw(), &mut err) } else { sys::rdna2_fe_q_new(dev.raw(), &mut err) }
+        if copy { sys::rdna2_fe_cq_new(dev.raw(), vm.hw(), &mut err) } else { sys::rdna2_fe_q_new(dev.raw(), gfx, &mut err) }
     })
     .ok_or_else(|| ErrCode::from(if err != 0 { err } else { bindings::ENOMEM as c_int }))?;
     let q = Box::new(

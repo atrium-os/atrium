@@ -548,8 +548,11 @@ rdna2_attach(device_t dev)
 						err = rdna2_gq_test(sc, gfx);
 						device_printf(dev, "gfx queue "
 						    "check (stage 9b): %s (%d)"
-						    "\n", err == 0 ? "passed" :
-						    "FAILED", err);
+						    "%s\n", err == 0 ? "passed" :
+						    "FAILED", err, err == 0 ?
+						    "; offered to clients" : "");
+						/* Clients get one if it ran. */
+						sc->gfx_offer = err == 0;
 						err = 0;
 					}
 					/* kenv hw.atrium_rdna2.client=1. */
