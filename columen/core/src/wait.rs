@@ -48,7 +48,7 @@ pub const MAX_MESSAGE_CAPS: usize = 3;
 /// ([`columen_abi::REGISTER_WORDS`]): all a message has until a
 /// thread has a buffer for more.
 pub const MESSAGE_WORDS: usize = 6;
-const _: () = assert!(MESSAGE_WORDS == columen_abi::REGISTER_WORDS as usize);
+const _: () = assert!(MESSAGE_WORDS == 6 && columen_abi::REGISTER_WORDS == 6);
 
 /// A message's words: its header as the sender had it, which the
 /// kernel does not read, and the words that travel in registers.

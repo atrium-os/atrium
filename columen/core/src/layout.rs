@@ -418,7 +418,7 @@ pub(crate) mod thread {
     pub(crate) const MESSAGE: u64 = 78;
     const _: () = assert!(SCHED == 3 * SLOT_WORDS && REVOKING < STARTED);
     const _: () = assert!(
-        (MESSAGE + crate::wait::MESSAGE_WORDS as u64) * 8 <= crate::kernel::THREAD_REGISTERS
+        crate::wait::MESSAGE_WORDS == 6 && (MESSAGE + 6) * 8 <= crate::kernel::THREAD_REGISTERS
     );
     const _: () = assert!(crate::tree::MOST_HEIGHT < u8::MAX && LAST_CORE.end() <= 64);
     const _: () = assert!(WAIT_ITEMS + 3 == WAIT_GIVES && WAIT_INTO + 3 == WAIT_ACCEPT);

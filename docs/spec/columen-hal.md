@@ -4493,6 +4493,29 @@ timer.
 
 **Not shown anywhere yet:** this timer on a processor itself (§5d list).
 
+### 10za. As built (the message traps, 2026-12-24)
+
+Kernel spec §6.1.2 "As built by the traps", core spec §4h.
+
+- `Machine::deliver` writes, after the status and the badge, the header and the
+  six word registers when the answer is no error and the thread has a message.
+  Otherwise those registers stay as the thread left them.
+- `kernel/src/call.rs`: `carried` reads a header and the word registers and
+  refuses what the registers cannot hold; `Trap::Call` on an endpoint, `Send`,
+  `Recv` and `ReplyRecv` call the kernel proper with the deadline register.
+  `ReplyRecv` remembers that its answer went out, and the status of a refused
+  receive half has `columen_abi::REPLIED`.
+- Host test `a_client_and_a_server_exchange_messages_by_the_traps`
+  (`kernel/tests/boot.rs`): two threads of one core, both orders of meeting, a
+  send, deadlines on a receive and on a call, a late answer, `REPLIED`. 12
+  planted faults found.
+- The test program has a thread that serves (`columen_test_serves`: receive,
+  answer with the sum of two words, wait again in the same trap). Cases
+  `call-answered` (server on the caller's core), `message-nobody-there` (a send,
+  a receive that asks, an answer with no caller, a receive and a call that end
+  at their deadlines), `other-core-call-answered` (100 calls to a server on
+  another core) and `endpoint-deleted`. Smoke boot 190 checks.
+
 ## 11. How it is checked
 
 - `hal` is under the workspace lints (no `unsafe`, no panics, no unchecked arithmetic,

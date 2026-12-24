@@ -4067,6 +4067,41 @@ Review of 2de36fe (no High). Asked for and built:
     interrupt both in service where a core waits is answered in
     the image's loop, timer first, and is checked by no test on
     the host (owed: a boot test case).
+    **C-T-12 closed by the reviewer 2026-12-24** (of b27bde5).
+  - **The message traps (mine, 2026-12-24; not reviewed).** `Send`,
+    `Recv`, `Call` on an endpoint and `ReplyRecv` are traps of a
+    thread now, each with the deadline register (kernel spec §6.1.2
+    "As built by the traps"; core spec §4h; hal spec §10za). What
+    the reviewer asked to see, and where it stands:
+    (1) *bounded before buffered*: a trap carries the six words of
+    the registers and no capability; a header that counts more
+    words or any capability is refused with `Unsupported` before
+    anything is kept, since no thread has a buffer yet. The words
+    are kept in the caller's own thread object, six at most.
+    (2) *a refused send changes nothing*: no capability travels by
+    a trap yet, so the two passes of `core/src/wait.rs` are not
+    reached from here; the host test compares the kernel's memory
+    across a refused `ReplyRecv`.
+    (3) *registers on another core*: an answer's words are written
+    to the waiting thread's object under the lock and reach its
+    registers when its own core takes it (`settle`, `deliver`),
+    never from the core that answered. The boot test makes 100
+    calls to a server on another core.
+    (4) *deadlines*: a call's deadline holds from the queue through
+    the wait for the answer; an answer after `TimedOut` gets
+    `ReplyUsed` and changes no word (host test); model and kernel
+    walk side by side with deadlines (11 planted faults found).
+    (5) *`ReplyRecv` refused in its second half*: the status has
+    `REPLIED` (bit 32) beside the error, the caller has its answer
+    (host test).
+    (6) *a Reply object deleted during a call*: as before this
+    step (the model's and lockstep's tests of K4); no trap-level
+    test of it was added.
+    12 planted faults in the trap path and the delivery, 12 found
+    (one only after the test was given a server with a deadline of
+    its own). Not built: capabilities by a trap, the buffer for
+    more than six words, the bound notification of `Recv`, a
+    badge other than nought through `Mint` in the boot test.
   - **Budgets in the kernel code (mine, 2026-12-23; not
     reviewed).** `docs/spec/columen-core.md` §4f. Words in the
     SchedContext's body and in each core's block; a context out

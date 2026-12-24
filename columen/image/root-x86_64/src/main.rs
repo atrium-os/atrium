@@ -68,6 +68,34 @@ impl Kernel {
         (status, said, first)
     }
 
+    /// A message trap (`Send`, `Recv`, `Call`, `ReplyRecv`) on the
+    /// capability in `slot` with a `second` one, two words and a
+    /// deadline: the status, the header the kernel left, and the
+    /// first two words of what came.
+    #[cfg(feature = "test")]
+    fn message(self, trap: Trap, slots: (u32, u32), words: [u64; 2], deadline: u64) -> [u64; 4] {
+        let header = MessageInfo::new(0x77, 2, 0).map_or(0, MessageInfo::raw);
+        let (status, said, first, second): (u64, u64, u64, u64);
+        // SAFETY: as in `trap_answered`; the kernel answers a
+        // message trap in the registers named as written.
+        unsafe {
+            asm!(
+                "call {page}",
+                page = in(reg) self.page,
+                inout("rax") trap.raw() => status,
+                inout("rdi") SlotAddr::root(slots.0).raw() => _,
+                inout("rsi") header => said,
+                inout("rdx") SlotAddr::root(slots.1).raw() => _,
+                inout("r10") deadline => _,
+                inout("r8") words[0] => first, inout("r9") words[1] => second,
+                inout("r12") 0u64 => _, inout("r13") 0u64 => _,
+                inout("r14") 0u64 => _, inout("r15") 0u64 => _,
+                out("rcx") _, out("r11") _,
+            );
+        }
+        [status, said, first, second]
+    }
+
     /// `Wait` on the notification in `slot` without end: the status,
     /// and the bits that were there.
     #[cfg(feature = "test")]
@@ -345,14 +373,54 @@ mod test {
         "pause",
         "jmp 3b",
     );
+    // And one that serves: where the others find a notification
+    // it finds an endpoint, and in the fourth word a Reply object.
+    // It receives, counts the call, answers with the sum of the
+    // two words it was sent in the first and waits for the next
+    // call in the same trap. A trap that is refused is added to
+    // the count shifted up, and the thread then yields for good.
+    core::arch::global_asm!(
+        ".global columen_test_serves",
+        "columen_test_serves:",
+        "mov eax, 2",
+        "mov rdi, [rsp + 8]",
+        "mov rdx, [rsp + 24]",
+        "xor esi, esi",
+        "mov r10, -1",
+        "call qword ptr [rsp]",
+        "2:",
+        "test rax, rax",
+        "jnz 3f",
+        "mov rcx, [rsp + 16]",
+        "lock inc qword ptr [rcx]",
+        "add r8, r9",
+        "mov eax, 1",
+        "mov rdi, [rsp + 24]",
+        "mov rdx, [rsp + 8]",
+        "mov r10, -1",
+        "call qword ptr [rsp]",
+        "jmp 2b",
+        "3:",
+        "shl rax, 32",
+        "mov rcx, [rsp + 16]",
+        "lock add qword ptr [rcx], rax",
+        "4:",
+        "mov eax, 6",
+        "xor edi, edi",
+        "xor esi, esi",
+        "call qword ptr [rsp]",
+        "jmp 4b",
+    );
     const _: () =
         assert!(Trap::Wait.raw() == 5 && Trap::Signal.raw() == 4 && Trap::Yield.raw() == 6);
+    const _: () = assert!(Trap::Recv.raw() == 2 && Trap::ReplyRecv.raw() == 1);
     extern "C" {
         /// The code above, only ever named for its address.
         fn columen_test_count();
         fn columen_test_waits();
         fn columen_test_signals();
         fn columen_test_times_out();
+        fn columen_test_serves();
     }
 
     /// Where a thread that runs one of them begins.
@@ -2032,6 +2100,115 @@ mod test {
             );
         }
         time.set((columen_abi::ENDLESS, 0));
+        // Messages (kernel spec §6.1): an endpoint, a Reply object
+        // and a thread on this core that serves. A call leaves the
+        // core to the server, which receives it, answers and waits
+        // again; the caller has the sum when it runs. The header
+        // comes back as it was sent.
+        let (door, reply) = (free.wrapping_add(3), free.wrapping_add(4));
+        let made = [
+            kernel.call(
+                block,
+                Method::UntypedRetype,
+                &[u64::from(ObjectType::Endpoint.raw()), 0, at(door)],
+            ),
+            kernel.call(
+                block,
+                Method::UntypedRetype,
+                &[u64::from(ObjectType::Reply.raw()), 0, at(reply)],
+            ),
+        ];
+        let header =
+            columen_abi::MessageInfo::new(0x77, 2, 0).map_or(0, columen_abi::MessageInfo::raw);
+        let serves = |words: &[AtomicU64; 16]| {
+            for (n, word) in [(9, at(door)), (11, at(reply))] {
+                if let Some(place) = words.get(n) {
+                    place.store(word, Ordering::Relaxed);
+                }
+            }
+        };
+        count.store(0, Ordering::Relaxed);
+        let words = block_of(0);
+        serves(&words);
+        let begun = begin(kernel, here, begins_at(columen_test_serves), &words);
+        let first = kernel.message(Trap::Call, (door, 0), [3, 4], u64::MAX);
+        let second = kernel.message(Trap::Call, (door, 0), [10, 20], u64::MAX);
+        let served = count.load(Ordering::Relaxed);
+        let ended = end(kernel);
+        result(
+            kernel,
+            "call-answered",
+            made == [0, 0]
+                && begun
+                && ended
+                && first == [0, header, 7, 4]
+                && second == [0, header, 30, 20]
+                && served == 2,
+            [first[0], first[2], served],
+        );
+        // Nobody serves now. A send is not made, a receive that
+        // only asks is told so, an answer finds no caller; a receive
+        // and a call with a deadline end at it, not before and not
+        // long after.
+        let sent = kernel.message(Trap::Send, (door, 0), [1, 2], u64::MAX)[0];
+        let asked = kernel.message(Trap::Recv, (door, reply), [0, 0], 0)[0];
+        let answered = kernel.message(Trap::ReplyRecv, (reply, door), [0, 0], 0)[0];
+        let until = now().wrapping_add(hz / 50);
+        let received = kernel.message(Trap::Recv, (door, reply), [0, 0], until)[0];
+        let after = now();
+        let later = after.wrapping_add(hz / 50);
+        let called = kernel.message(Trap::Call, (door, 0), [5, 6], later)[0];
+        let last = now();
+        result(
+            kernel,
+            "message-nobody-there",
+            sent == error(Error::NotReady)
+                && asked == error(Error::NotReady)
+                && answered == error(Error::ReplyUsed)
+                && received == error(Error::TimedOut)
+                && called == error(Error::TimedOut)
+                && after >= until
+                && last >= later
+                && last.wrapping_sub(until) < hz,
+            [sent | asked << 8 | answered << 16, received, called],
+        );
+        if let Some(core) = other {
+            // The server on the other core: each call is taken there
+            // and its answer comes back to this core's registers, a
+            // hundred times over.
+            count.store(0, Ordering::Relaxed);
+            let words = block_of(0);
+            serves(&words);
+            let begun = begin(kernel, core, begins_at(columen_test_serves), &words);
+            let mut good = 0u64;
+            let mut bad = [0; 4];
+            for n in 0..100u64 {
+                let got = kernel.message(Trap::Call, (door, 0), [n, 1000], u64::MAX);
+                if got == [0, header, n.wrapping_add(1000), 1000] {
+                    good = good.wrapping_add(1);
+                } else {
+                    bad = got;
+                }
+            }
+            let served = count.load(Ordering::Relaxed);
+            let ended = end(kernel);
+            result(
+                kernel,
+                "other-core-call-answered",
+                begun && ended && good == 100 && served == 100,
+                [good, served, bad[0]],
+            );
+        }
+        let gone = [
+            kernel.call(root, Method::CNodeDelete, &[u64::from(door)]),
+            kernel.call(root, Method::CNodeDelete, &[u64::from(reply)]),
+        ];
+        result(
+            kernel,
+            "endpoint-deleted",
+            gone == [0, 0],
+            [gone[0], gone[1], 0],
+        );
         let gone = kernel.call(root, Method::CNodeDelete, &[u64::from(bell)]);
         result(kernel, "notification-deleted", ok(gone), [gone, 0, 0]);
 
