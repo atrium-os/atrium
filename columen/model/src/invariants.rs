@@ -880,7 +880,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 if !named || !waits || found >= usize::from(crate::MAX_LEND_DEPTH) {
                     return None;
                 }
-                found += 1;
+                found = found.saturating_add(1);
                 has |= reply == id;
                 at = r.outer;
             }

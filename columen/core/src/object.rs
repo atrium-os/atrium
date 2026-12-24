@@ -6,8 +6,7 @@
 use crate::check::Keys;
 use crate::handle::{Header, SlotAt};
 use crate::layout::{
-    endpoint, header, notification, reply, sched, slot, space, thread, Field, ADDRESS,
-    SLOT_BITS,
+    endpoint, header, notification, reply, sched, slot, space, thread, Field, ADDRESS, SLOT_BITS,
 };
 use crate::mem::{Fault, Mem, Phys};
 use crate::pte::{KERNEL_HALF, KERNEL_HALF_MARK, TABLE_ENTRIES};

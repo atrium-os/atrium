@@ -2545,6 +2545,49 @@ mod test {
                 [good, served, bad[0]],
             );
         }
+        // A passive server (kernel spec §6.2): one call is served on
+        // the server's own time; that time is then taken from it as
+        // it waits, and every call after lends it the caller's: it
+        // is served on this core, on this thread's time, and the
+        // answer brings the time back. Started on the other core,
+        // the server comes here with each call.
+        for (core, name, calls) in [
+            (Some(here), "passive-call-answered", 3u64),
+            (other, "other-core-passive-call-answered", 100),
+        ] {
+            let Some(core) = core else {
+                continue;
+            };
+            count.store(0, Ordering::Relaxed);
+            let words = block_of(0);
+            serves(&words);
+            let begun = begin(kernel, core, begins_at(columen_test_serves), &words);
+            let own = kernel.message(Trap::Call, (door, 0), [1, 2], u64::MAX);
+            let taken = kernel.method(sched, Method::SchedContextUnbind);
+            let mut good = 0u64;
+            let mut bad = [0; 4];
+            for n in 0..calls {
+                let got = kernel.message(Trap::Call, (door, 0), [n, 500], u64::MAX);
+                if got == [0, header, n.wrapping_add(500), 500] {
+                    good = good.wrapping_add(1);
+                } else {
+                    bad = got;
+                }
+            }
+            let served = count.load(Ordering::Relaxed);
+            let ended = end(kernel);
+            result(
+                kernel,
+                name,
+                begun
+                    && ended
+                    && own == [0, header, 3, 2]
+                    && taken == 0
+                    && good == calls
+                    && served == calls.wrapping_add(1),
+                [good, served, bad[0] | taken << 32],
+            );
+        }
         // Faults as messages (kernel spec §4.3a). A thread whose
         // faults go to the endpoint, through a capability with a
         // badge, writes where nothing is mapped: this thread hears
