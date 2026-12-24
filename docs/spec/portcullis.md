@@ -2553,8 +2553,8 @@ phases 1-5 keep their numbering and shape.
   *Review LB-M2 (2026-12-24):* a process running as the person can send
   the same `Launch` as the person typing it, so the bypass is now only
   for root on the host, or when root has turned on developer mode
-  (`/etc/atrium/developer-mode`: a regular file, root's, writable by root
-  alone; off when absent; portcullisd logs each launch it lets through).
+  (`/etc/atrium/developer-mode`: a regular file with one name, root's,
+  writable by root alone, in a folder only root may write; off when absent; portcullisd logs each launch it lets through).
   Under the bypass the bundle's signature is still checked, and a
   capability only the system grants (`Capabilities::restricted`) is
   refused unless a system grant already covers the launch; only the

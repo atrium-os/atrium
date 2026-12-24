@@ -2048,11 +2048,15 @@ fn now_millis() -> u64 {
 }
 
 /// Whether root turned on developer mode: [`DEVELOPER_MODE`] is a regular
-/// file (not a link), root's, writable by root alone. Anything else is off.
+/// file (not a link, one name only), root's, writable by root alone, in a
+/// folder root alone may write (else a hard link of any root file could
+/// stand in for it). Anything else is off.
 fn developer_mode() -> bool {
     use std::os::unix::fs::MetadataExt;
-    std::fs::symlink_metadata(portcullis_policy::launch_gate::DEVELOPER_MODE)
-        .is_ok_and(|m| m.file_type().is_file() && m.uid() == 0 && m.mode() & 0o022 == 0)
+    let path = std::path::Path::new(portcullis_policy::launch_gate::DEVELOPER_MODE);
+    let root_only = |m: &std::fs::Metadata| m.uid() == 0 && m.mode() & 0o022 == 0;
+    path.parent().and_then(|d| std::fs::symlink_metadata(d).ok()).is_some_and(|d| d.is_dir() && root_only(&d))
+        && std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file() && m.nlink() == 1 && root_only(&m))
 }
 
 fn handle_launch(
