@@ -7,6 +7,12 @@ RUN_DIRECTORY holds screen-both.png and geometry-both.tsv (two games held at
 the same frame of the same play, each with its scene bound into its window)
 and screen-after.png and geometry-after.tsv (one game killed, the other held
 at a later frame). The last line printed is `screen ok` or `screen FAIL: why`.
+
+    ludus-screen-verdict.py RUN_DIRECTORY launch
+
+judges screen-launch.png and geometry-launch.tsv instead: one game, launched
+the ordinary way, standing still with the scene limend bound into its
+window. The last line is `launch ok` or `launch FAIL: why`.
 """
 import struct
 import sys
@@ -134,10 +140,31 @@ def main():
     return None
 
 
+def launched():
+    run = Path(sys.argv[1])
+    screen = png(run / "screen-launch.png")
+    held = parents(run / "geometry-launch.tsv")
+    print(f"windows with a scene bound: {held}")
+    if len(held) != 1:
+        return f"expected one game's window with a scene bound, found {len(held)}"
+    scene, line = crop(screen, held[0]), heading(screen, held[0])
+    # The window's own background beside the scene: one flat colour.
+    margin = crop(screen, held[0], (2, SCENE_AT[1]), (SCENE_AT[0] - 4, SCENE[1]))
+    print(f"scene: {len(set(scene))} colours; heading: {len(set(line))} colours; margin: {len(set(margin))}")
+    if len(set(scene)) < 50:
+        return "the scene's place is nearly one colour: not a rendered frame"
+    if len(set(line)) < 2:
+        return "the game's own line of text is not on the screen"
+    if len(set(margin)) != 1:
+        return "the window's margin is not its own flat background: wrong place judged"
+    return None
+
+
 if __name__ == "__main__":
+    which, judge = ("launch", launched) if sys.argv[2:3] == ["launch"] else ("screen", main)
     try:
-        why = main()
+        why = judge()
     except (OSError, ValueError, IndexError, zlib.error, struct.error) as e:
         why = str(e)
-    print("screen ok" if why is None else f"screen FAIL: {why}")
+    print(f"{which} ok" if why is None else f"{which} FAIL: {why}")
     sys.exit(0 if why is None else 1)

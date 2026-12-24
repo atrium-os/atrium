@@ -147,6 +147,7 @@ doesn't know drops the message. An incompatible change is a new role name (`doc-
 | `pdf-sanitizer` | fixed worker | Folium (`org.atrium.folium.sanitizer`) | `plain` | one visual copy |
 | `payment` | user | the user's payment app | `credential` | one payment |
 | `web-island` | fixed worker | a fresh instance of `org.atrium.navigator.engine`, with the embed-only Fresco connection | `island` | as long as the page |
+| `scene` | fixed worker | a fresh instance of the Ludus scene worker (`org.atrium.ludus.worker`), with the embed-only Fresco connection and a private channel to the parent (§2.11) | `plain` | as long as the game runs |
 | `map` | user | default map app | `plain` | as long as the parent wants |
 | `editor-extension` | plugin | any app the parent names whose manifest implements it for the parent's person, several at once (`REQUEST_PLUGIN`) | `plain` | as long as the parent wants |
 
@@ -420,6 +421,22 @@ first message says what it asks (`Pick` or `Field`), a picker opens only on a pr
 the parent's window within `CONTACT_PRESS_MS` and answers once, a field then takes
 `Candidates` and `Clear`, and the child's messages reach the parent only when they
 answer what was asked (`ToParent::fits`) and the slot is attached.
+
+### 2.11 `scene`
+
+A game's 3D scene (ludus.md §9.8). The parent holds a window and no GPU;
+the provider is always the Ludus scene worker, never a default or a
+choice. The role comes only by `REQUEST_SCENE` (0x1f, a window token and
+stacking order): a plain `REQUEST` naming it is `MALFORMED`. limend checks
+the parent's `embeds`, makes a socket pair it never reads, starts the
+worker with one end as its standard output (`Launcher::launch_scene`: an
+`ExecInstance` that serves the parent's uid, under the system worker rule
+for `_limen`), and sends the parent the other with `SceneWire { embed }`,
+claimed with `take_scene_wire(embed)` before the next poll. What crosses
+that pair is between the game and the worker: the start line, the game's
+assets directory, and the scene contract. The role takes and returns no
+descriptor through limend. After that the worker is an ordinary child: an
+embed-only compositor connection, `Ready` with its window, a plain slot.
 
 ## 3. Providers of user roles
 

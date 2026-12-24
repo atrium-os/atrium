@@ -130,6 +130,15 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
             >"$evidence/build-frescod.log" 2>&1 || gate_abort "frescod did not cross-build"
         cp "$root/frescod/target/$target/release/frescod" "$stage/jail/bin/"
     fi
+    # With LUDUS_GUEST_LAUNCH=1 as well, limend for the gate's last stage:
+    # a game launched the ordinary way that asks the system for its scene.
+    launch=0
+    [ "$show" = 1 ] && [ "${LUDUS_GUEST_LAUNCH:-0}" = 1 ] && launch=1
+    if [ "$launch" = 1 ]; then
+        (cd "$root/limen" && RUSTFLAGS="$cross" nice -n 19 cargo build --release -j "$jobs" --target "$target" --bin limend) \
+            >"$evidence/build-limend.log" 2>&1 || gate_abort "limend did not cross-build"
+        cp "$root/limen/target/$target/release/limend" "$stage/jail/bin/"
+    fi
     cp "$root/ludus-gate/target/$target/release/ludus-gate-host" "$stage/kit/ludus-worker" "$stage/jail/bin/"
     cp "$stage/kit/ludus-yard" "$stage/jail/bin/ludus-yard"
     cp -R "$stage/kit/shaders" "$stage/kit/bundle" "$stage/jail/"
@@ -139,14 +148,14 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
     vssh 'cat >/root/ludus-guest/jail.tar' <"$stage/jail.tar"
     got=$(vssh 'sha256 -q /root/ludus-guest/jail.tar && cd /root/ludus-guest && tar -xf jail.tar' | head -1)
     [ "$want" = "$got" ] || gate_abort "the jail kit did not arrive whole"
-    vssh "cd /root/ludus-guest/jail && LUDUS_GATE_DISPOSABLE=1 LUDUS_GATE_SHOW=$show timeout 400 sh ludus-jail-gate.sh /root/ludus-guest/jail" >"$evidence/jail-gate.log" 2>&1 || true
+    vssh "cd /root/ludus-guest/jail && LUDUS_GATE_DISPOSABLE=1 LUDUS_GATE_SHOW=$show LUDUS_GATE_LAUNCH=$launch timeout 600 sh ludus-jail-gate.sh /root/ludus-guest/jail" >"$evidence/jail-gate.log" 2>&1 || true
     cat "$evidence/jail-gate.log"
     vssh 'cat /root/ludus-guest/jail/inventory.txt' >"$evidence/jail-inventory.txt" 2>/dev/null || true
     where=$(sed -n 's/^LUDUS_JAIL_EVIDENCE=//p' "$evidence/jail-gate.log" | head -1)
     case "$where" in
         /root/ludus-jail-gate.*) vssh "tar -C '$where' -cf - ." >"$evidence/jail-evidence.tar" 2>/dev/null || true ;;
     esac
-    check "the jail gate passed in the guest" "ludus-jails: $((11 + 4 * show)) ok, 0 failed" "$(tail -1 "$evidence/jail-gate.log")"
+    check "the jail gate passed in the guest" "ludus-jails: $((11 + 4 * show + 7 * launch)) ok, 0 failed" "$(tail -1 "$evidence/jail-gate.log")"
     GATE_EXPECT=9
     if [ "$show" = 1 ]; then
         mkdir -p "$evidence/jail-evidence"
@@ -155,6 +164,12 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
         cat "$evidence/screen-verdict.txt"
         check "both scenes are on the screen in their games' windows, and one goes with its game" "screen ok" "$verdict"
         GATE_EXPECT=10
+        if [ "$launch" = 1 ]; then
+            verdict=$(python3 "$root/scripts/ludus-screen-verdict.py" "$evidence/jail-evidence/run" launch 2>&1 | tee "$evidence/launch-verdict.txt" | tail -1)
+            cat "$evidence/launch-verdict.txt"
+            check "the launched game's scene is on the screen in its window" "launch ok" "$verdict"
+            GATE_EXPECT=11
+        fi
     fi
 fi
 gate_end
