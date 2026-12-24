@@ -5970,6 +5970,10 @@ mod first_cell {
             w.call(own, Method::ThreadWriteRegisters, &[]),
             error(Error::NotConfigured)
         );
+        assert_eq!(
+            w.call(own, Method::ThreadReadFaults, &[]),
+            error(Error::NotConfigured)
+        );
         for (on, method, words) in [
             (
                 control,
@@ -6054,6 +6058,30 @@ mod first_cell {
             assert_eq!(w.call(weak, method, &[]), error(Error::NoRights));
         }
         assert_eq!(image(&w), [0xfeed; 20]);
+        // How many faults it has had, and where they are reported:
+        // two words and not one more, for whoever may read the
+        // thread, owner or not.
+        assert_eq!(
+            w.call(sched, Method::ThreadReadFaults, &[]),
+            error(Error::BadMethod)
+        );
+        assert_eq!(w.call(weak, Method::ThreadReadFaults, &[]), 0);
+        assert_eq!(image(&w)[..3], [0, root(nine), 0xfeed]);
+        assert_eq!(
+            w.call(
+                own,
+                Method::ThreadSetFaultEndpoint,
+                &[columen_abi::arguments::NO_SLOT]
+            ),
+            0
+        );
+        assert_eq!(w.call(own, Method::ThreadReadFaults, &[]), 0);
+        assert_eq!(image(&w)[..3], [0, columen_abi::arguments::NO_SLOT, 0xfeed]);
+        assert_eq!(
+            w.call(own, Method::ThreadSetFaultEndpoint, &[root(nine)]),
+            0
+        );
+        w.m.memory.put_words(place(&w), &[0xfeed; 24]);
         // Read: twenty words and not one more.
         assert_eq!(w.call(own, Method::ThreadReadRegisters, &[]), 0);
         let had = kept(&w);

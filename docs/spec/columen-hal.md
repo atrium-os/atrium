@@ -4658,6 +4658,14 @@ Kernel spec §4.3a, core spec §4j.
   `committed-20f0ed4d/`): one call, one fault and two interrupts found the
   program with the flag set in each run, and the kernel never had it; every
   core took the control registers with the alignment mask clear.
+- **`Thread.ReadFaults`** (kernel spec §4.3a; mine, after the review).
+  `Kernel::read_faults` in the kernel proper (the read right, not the
+  owner's), and in `invoke` two words stored into the caller's buffer: the
+  count and the address the faults are reported through. Host test: in
+  `a_threads_registers_are_read_and_written_through_the_callers_buffer`. Test
+  program: `fault-nowhere` now reads the count (3) of a thread whose fault was
+  reported nowhere. Not in the model or the lockstep comparison, as the
+  registers' calls are not: it changes nothing.
 
 ## 11. How it is checked
 
