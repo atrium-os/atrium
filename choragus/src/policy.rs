@@ -15,6 +15,7 @@ pub enum Role {
     Game,
     Pro,
     Alarm,
+    Music,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -177,7 +178,7 @@ impl Session {
                 let base = s.user_gain_db.unwrap_or(0.0);
                 // Communication ducks Media and Game (not itself, not Pro, and not
                 // streams protected by an active Game Mode lease).
-                let duck = if !s.duck_protected && comms_active && matches!(s.role, Role::Media | Role::Game) {
+                let duck = if !s.duck_protected && comms_active && matches!(s.role, Role::Media | Role::Game | Role::Music) {
                     self.policy.duck_db
                 } else {
                     0.0

@@ -176,6 +176,16 @@ pub fn resolve_volume_mode(setting: Option<VolumeMode>, hw: bool) -> VolumeMode 
 
 /// An alarm stream's gain from the person's levels (clock.md §5): none of
 /// the per-app level or mute, the master only above [`wire::ALARM_FLOOR`].
+/// Whether the app `app_id` (by the registry) may open a stream of
+/// `role`: only the alarm surface rings, only Music plays as Music.
+pub fn role_allowed(role: WireRole, app_id: &str) -> bool {
+    match role {
+        WireRole::Alarm => app_id == wire::ALARM_APP,
+        WireRole::Music => app_id == wire::MUSIC_APP,
+        _ => true,
+    }
+}
+
 pub fn alarm_in_mix(mode: VolumeMode, master: f32, muted: bool) -> f32 {
     match mode {
         // The master applies in the mix: never below the floor, muted or not.
@@ -492,7 +502,7 @@ impl State {
                     && !game_uids.contains(&r.uid)
                     && matches!(
                         r.role,
-                        WireRole::Communication | WireRole::Media | WireRole::Pro
+                        WireRole::Communication | WireRole::Media | WireRole::Pro | WireRole::Music
                     )
             })
             .map(|r| r.uid)
@@ -901,8 +911,7 @@ fn serve_app(mut app: UnixStream, state: Shared, cfg: Arc<Config>, socket_caps: 
                     deny(&mut st, DenyCode::TooMuchMemory);
                     continue;
                 }
-                // Only the alarm surface's app, by the registry, rings.
-                if params.role == WireRole::Alarm && v.app_id != wire::ALARM_APP {
+                if !role_allowed(params.role, &v.app_id) {
                     deny(&mut st, DenyCode::NotGranted);
                     continue;
                 }
@@ -1909,6 +1918,19 @@ mod gamemode_tests {
     use super::*;
     use crate::gamemode::MIN_TTL_MS;
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn only_the_alarm_surface_rings_and_only_music_plays_as_music() {
+        assert!(role_allowed(WireRole::Alarm, wire::ALARM_APP));
+        assert!(role_allowed(WireRole::Music, wire::MUSIC_APP));
+        for app in ["org.atrium.player", "org.atrium.music.helper", "org.atrium.musi", "", "com.example.music"] {
+            assert!(!role_allowed(WireRole::Music, app), "{app}");
+            assert!(!role_allowed(WireRole::Alarm, app), "{app}");
+            assert!(role_allowed(WireRole::Media, app));
+        }
+        assert!(!role_allowed(WireRole::Music, wire::ALARM_APP));
+        assert!(!role_allowed(WireRole::Alarm, wire::MUSIC_APP));
+    }
 
     #[test]
     fn an_alarm_plays_through_mute_and_app_levels() {

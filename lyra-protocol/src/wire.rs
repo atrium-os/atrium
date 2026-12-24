@@ -48,11 +48,17 @@ pub enum Role {
     /// muted, so a muted laptop still wakes its person. Last, so older
     /// peers' numbering of the other roles holds.
     Alarm,
+    /// The person's own music (music.md §3, MU-L2): as `Media`, ducked by
+    /// calls and alarms, but only Music ([`MUSIC_APP`]) may open one, so no
+    /// other app's sound can pass for it in the bar or on the lock screen.
+    Music,
 }
 
 /// The one app that may open an [`Role::Alarm`] stream: Forum's shelf,
 /// which draws the alarm cards.
 pub const ALARM_APP: &str = "org.atrium.forum-shelf";
+/// The one app that may open a [`Role::Music`] stream.
+pub const MUSIC_APP: &str = "org.atrium.music";
 /// An alarm's least level in the mix (linear), whatever the master says.
 pub const ALARM_FLOOR: f32 = 0.5;
 

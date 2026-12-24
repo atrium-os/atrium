@@ -41,5 +41,6 @@ pub fn role_from_wire(r: wire::Role) -> Role {
         wire::Role::Game => Role::Game,
         wire::Role::Pro => Role::Pro,
         wire::Role::Alarm => Role::Alarm,
+        wire::Role::Music => Role::Music,
     }
 }
