@@ -4175,6 +4175,37 @@ Review of 2de36fe (no High). Asked for and built:
     buffer is revoked is not handed a long message, the sender has
     `NotAccepted`, no word is written) is the last part of the
     traps' host test.
+  - **Faults as messages (mine, 2026-12-24; the design
+    reviewed, the build not).** Kernel spec §4.3a, core spec §4j,
+    hal spec §10zc. **C-F-1 (Medium, the reviewer's, on the
+    design; built):** the error code of a page fault at a kernel
+    address would tell a program, through its handler, whether
+    the kernel has a page there. The message carries a fixed code
+    for every address at or above the end of the programs' range;
+    the host test compares four such addresses with different
+    error codes from the processor and the last address a program
+    has, and both off-by-one plants are found. **Changed from the
+    reviewed note, with the reviewer's agreement:** the fault
+    endpoint is a slot address in the thread's root CNode, looked
+    up at each fault, not a capability in a slot of the thread
+    (that slot could have held the last capability to an endpoint
+    with waiters). The reviewer's two conditions are in §4.3a and
+    in the ABI's text: the kernel's mark says a message is a
+    fault and nothing about whose, which the badge says; and
+    where the name must not be changed by the cell, a supervisor
+    keeps the slot out of its reach. A thread stopped for want of
+    an endpoint keeps no message. What the comparison with the
+    model found while it was built: nothing in the kernel code; a
+    mismatch in what a fault's wait accepts (the harness and the
+    kernel spelled "everything" differently; a fault now accepts
+    nothing in both). Planted faults: 17 of 17 in model and core
+    (five were missed at first: two were lines with no effect,
+    now removed; one needed a check that a thread owed nothing
+    carries no message; two needed a revoker that faults in the
+    walk), 9 of 9 in the entries. **Asked of the review:** the
+    build; whether `Preempted` from the fault path (the thread
+    simply faults again) can be made to spin by another cell that
+    keeps feeding the endpoint receivers that must be sent away.
   - **Budgets in the kernel code (mine, 2026-12-23; not
     reviewed).** `docs/spec/columen-core.md` §4f. Words in the
     SchedContext's body and in each core's block; a context out
@@ -4898,8 +4929,9 @@ Review of 2de36fe (no High). Asked for and built:
   firmware's namespace). Functions listed behind a broken bridge
   would be apart from it.
   **C-H4-1** was open until the third batch. 38 planted faults: 36 found at once, two (a caller that keeps looking with the lock; start tables taken above 4 GiB) after a test was sharpened for each.
-- A fault of the first program stops the machine until faults are messages:
-  accepted, the root task is in the critical set.
+- A fault of the first program's own thread with nowhere to report it stops
+  the machine (kernel spec §4.3a): accepted, the root task is in the critical
+  set.
 
 
 ## DMA devices with no IOMMU: review of the proposal (2026-12-22)
