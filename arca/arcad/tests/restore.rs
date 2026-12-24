@@ -45,6 +45,39 @@ struct Old {
     envelope: Vec<u8>,
     /// GK_NAMES of `3\tDocuments\n` for group 7.
     names: Vec<u8>,
+    /// GK_STORE's copy of alice's store for DISK, and Work's folder key id.
+    store: Vec<u8>,
+    home: Vec<u8>,
+}
+
+/// GK_STORE's copy, part by part.
+fn store_copy(s: &mut State, user: &str) -> (u8, Vec<u8>) {
+    let mut out = Vec::new();
+    loop {
+        let r = s.handle(&dispensatord(), volume_op::GK_STORE, &body(|w| { w.str(user); w.raw(&DISK); w.u32(out.len() as u32); }));
+        if r.status != status::OK {
+            return (r.status, out);
+        }
+        let b = r.body.bytes();
+        let total = u32::from_le_bytes(b[..4].try_into().unwrap()) as usize;
+        out.extend_from_slice(&b[4..]);
+        if out.len() >= total {
+            return (status::OK, out);
+        }
+    }
+}
+
+/// RS_STORE with the copy in parts of `n` bytes: the last answer.
+fn give_store(s: &mut State, blob: &[u8], n: usize) -> (u8, Vec<u8>) {
+    let mut last = (status::INTERNAL, Vec::new());
+    for (i, part) in blob.chunks(n).enumerate() {
+        let r = s.handle(&Label::Setup, rs_op::RS_STORE, &body(|w| { w.u32(blob.len() as u32); w.u32((i * n) as u32); w.bytes(part); }));
+        last = (r.status, r.body.bytes().to_vec());
+        if r.status != status::OK {
+            break;
+        }
+    }
+    last
 }
 
 fn old_machine() -> Old {
@@ -64,7 +97,10 @@ fn old_machine() -> Old {
     drop(ring);
     let names = names_mac(&mut s, "alice", 7, "3\tDocuments\n");
     assert_eq!(names.0, status::OK);
-    Old { disk_key_id: di.key_id, disk_key: dk.to_vec(), work_key: wk.to_vec(), slot: a[40..296].to_vec(), envelope: a[296..].to_vec(), names: names.1 }
+    let (st, store) = store_copy(&mut s, "alice");
+    assert_eq!(st, status::OK);
+    assert!(store.len() > volume_op::STORE_PART / 64);
+    Old { disk_key_id: di.key_id, disk_key: dk.to_vec(), work_key: wk.to_vec(), slot: a[40..296].to_vec(), envelope: a[296..].to_vec(), names: names.1, store, home }
 }
 
 fn names_mac(s: &mut State, user: &str, group: u64, names: &str) -> (u8, Vec<u8>) {
@@ -278,4 +314,61 @@ fn a_tampered_envelope_or_slot_is_refused() {
     t.slot = old_machine().slot;
     // A slot from another old machine's disk key: not this disk's key id.
     assert_eq!(begin(&mut s, &Label::Setup, REC, &t), status::WRONG_ROOT);
+}
+
+/// B4d (backup.md §15.13): the old store comes back with the recovery key,
+/// its items under the new passcode.
+#[test]
+fn the_old_store_comes_back_with_the_recovery_key_and_its_items_in_it() {
+    let o = old_machine();
+    let find = |s: &mut State| s.handle(&Label::Service("atrium-volumes".into()), volume_op::VK_FIND, &body(|w| { w.str("alice"); w.raw(&o.home); w.raw(&UUID); w.u64(7); })).status;
+    // Without the copy: a fresh store, which has no old item.
+    {
+        let d = tempfile::tempdir().unwrap();
+        let (mut s, _) = machine(d.path());
+        assert_eq!(begin(&mut s, &Label::Setup, REC, &o), status::OK);
+        assert_eq!(envelope(&mut s, 7, &o.envelope).0, status::OK);
+        assert_eq!(create(&mut s, "alice", REC), status::OK);
+        assert_ne!(find(&mut s), status::OK, "a fresh store holds no old item");
+    }
+    let d = tempfile::tempdir().unwrap();
+    let (mut s, _) = machine(d.path());
+    assert_eq!(begin(&mut s, &Label::Setup, REC, &o), status::OK);
+    // Before an envelope: nobody to check it against.
+    assert_eq!(give_store(&mut s, &o.store, 1 << 14).0, status::DENIED);
+    assert_eq!(envelope(&mut s, 7, &o.envelope).0, status::OK);
+    // A byte changed: the MAC says no, after the last part.
+    let mut bad = o.store.clone();
+    bad[40] ^= 1;
+    assert_eq!(give_store(&mut s, &bad, 1 << 14).0, status::WRONG_ROOT);
+    // Parts out of order are refused.
+    let r = s.handle(&Label::Setup, rs_op::RS_STORE, &body(|w| { w.u32(o.store.len() as u32); w.u32(5); w.bytes(&o.store[..5]); }));
+    assert_eq!(r.status, status::MALFORMED);
+    let (st, ans) = give_store(&mut s, &o.store, 1 << 14);
+    assert_eq!(st, status::OK);
+    assert_eq!(ans[0], 1, "whole");
+    assert_eq!(create(&mut s, "alice", REC), status::OK);
+    assert_eq!(find(&mut s), status::OK, "the old store's item for Work's folders is here");
+    // The new passcode opens it; its header has the recovery wrap again.
+    let hdr = std::fs::read(d.path().join("users/alice/header")).unwrap();
+    assert_eq!(&hdr[..8], b"ARCAHDR4");
+}
+
+#[test]
+fn the_store_copy_is_dispensatords_and_held_only_for_its_parts() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut s, _) = machine(d.path());
+    assert_eq!(create(&mut s, "alice", REC), status::OK);
+    let ask = |s: &mut State, who: &Label, off: u32| s.handle(who, volume_op::GK_STORE, &body(|w| { w.str("alice"); w.raw(&DISK); w.u32(off); })).status;
+    assert_eq!(ask(&mut s, &Label::Service("horreumd".into()), 0), status::DENIED);
+    assert_eq!(ask(&mut s, &dispensatord(), 1), status::DENIED, "no copy held");
+    let (st, blob) = store_copy(&mut s, "alice");
+    assert_eq!(st, status::OK);
+    assert!(!blob.is_empty());
+    assert_eq!(ask(&mut s, &dispensatord(), 1), status::DENIED, "handed out whole, then let go");
+    // No header root wrap in it: the passcode's wrap never leaves.
+    let hdr = std::fs::read(d.path().join("users/alice/header")).unwrap();
+    assert_eq!(u32::from_le_bytes(hdr[17..21].try_into().unwrap()), 72, "the root wrap's length");
+    let wrap = &hdr[8 + 4 + 5 + 4..8 + 4 + 5 + 4 + 72];
+    assert!(!blob.windows(wrap.len()).any(|w| w == wrap));
 }

@@ -24,6 +24,9 @@ pub struct HeldRestore {
     disk_key_id: [u8; 16],
     disk_key: LockedBuf,
     envelopes: Vec<Envelope>,
+    /// The store copy (RS_STORE): the parts so far, then the copy.
+    store_parts: Vec<u8>,
+    store: Option<horreum::StoreCopy>,
     began: Instant,
 }
 
@@ -45,6 +48,72 @@ pub fn decode_restored_scope(s: &[u8]) -> Option<([u8; 16], [u8; 16], u64)> {
         return None;
     }
     crate::volume::decode_scope(&s[..40]).filter(|&(_, _, g)| g != 0)
+}
+
+/// A store copy's files (backup.md §15.13): `header` as given (the
+/// store's backup header, no root wrap), then each `groups/<hex>` of the
+/// store directory as written, regular files only, never through a link,
+/// within the copy's caps. Anything else there (temporaries, the TPM's
+/// files) stays behind.
+pub fn read_store_dir(dir: &std::path::Path, header: Vec<u8>) -> Result<Vec<(String, Vec<u8>)>, Error> {
+    use std::io::Read;
+    let read = |p: &std::path::Path| -> Result<Vec<u8>, Error> {
+        let f = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(p)?;
+        if !f.metadata()?.is_file() {
+            return Err(Error::Corrupt("not a file"));
+        }
+        let mut b = Vec::new();
+        f.take(horreum::STORE_MAX as u64 + 1).read_to_end(&mut b)?;
+        if b.len() > horreum::STORE_MAX {
+            return Err(Error::BadInput("the store is too large to copy"));
+        }
+        Ok(b)
+    };
+    let mut files = vec![("header".to_string(), header)];
+    let mut total = files[0].1.len();
+    let mut names: Vec<String> = Vec::new();
+    for e in std::fs::read_dir(dir.join("groups"))? {
+        let e = e?;
+        let Some(n) = e.file_name().to_str().map(|n| format!("groups/{n}")) else { continue };
+        if horreum::store_file_name_ok(&n) {
+            names.push(n);
+        }
+    }
+    names.sort();
+    if names.len() + 1 > horreum::STORE_FILES_MAX {
+        return Err(Error::BadInput("the store has too many files to copy"));
+    }
+    for n in names {
+        let b = read(&dir.join(&n))?;
+        total += b.len();
+        if total > horreum::STORE_MAX {
+            return Err(Error::BadInput("the store is too large to copy"));
+        }
+        files.push((n, b));
+    }
+    Ok(files)
+}
+
+/// A store copy's files written into a new store directory `dir`: 0700
+/// directories, each file new (O_EXCL), 0600 and synced, then the
+/// directories synced. Names are the copy's, checked when it was opened.
+fn write_store_dir(dir: &std::path::Path, files: &[(String, Vec<u8>)]) -> Result<(), Error> {
+    if let Some(p) = dir.parent() {
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(p)?;
+    }
+    std::fs::DirBuilder::new().mode(0o700).create(dir)?;
+    std::fs::DirBuilder::new().mode(0o700).create(dir.join("groups"))?;
+    for (n, b) in files {
+        if !horreum::store_file_name_ok(n) {
+            return Err(Error::Corrupt("store file name"));
+        }
+        let mut f = OpenOptions::new().create_new(true).write(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(dir.join(n))?;
+        f.write_all(b)?;
+        f.sync_all()?;
+    }
+    File::open(dir.join("groups"))?.sync_all()?;
+    File::open(dir)?.sync_all()?;
+    Ok(())
 }
 
 fn same(a: &[u8], b: &[u8]) -> bool {
@@ -132,7 +201,7 @@ impl State {
                     Err(e) if e == libc::EEXIST => {}
                     Err(_) => return reply(status::INTERNAL),
                 }
-                self.restore = Some(HeldRestore { recovery, disk, disk_key_id: key_id, disk_key: vk, envelopes: Vec::new(), began: Instant::now() });
+                self.restore = Some(HeldRestore { recovery, disk, disk_key_id: key_id, disk_key: vk, envelopes: Vec::new(), store_parts: Vec::new(), store: None, began: Instant::now() });
                 ok(Vec::new())
             }
             rs_op::RS_ENVELOPE => {
@@ -162,6 +231,45 @@ impl State {
                 held.envelopes.push(e);
                 ok(w.buf)
             }
+            rs_op::RS_STORE => {
+                use crate::proto::volume_op::STORE_PART;
+                let (Ok(total), Ok(offset), Ok(part)) = (r.u32(), r.u32(), r.bytes(STORE_PART)) else { return malformed() };
+                if r.end().is_err() || total as usize > horreum::STORE_MAX {
+                    return malformed();
+                }
+                let Some(held) = self.restore_live() else { return reply(status::DENIED) };
+                let Some(user) = held.envelopes.first().map(|e| e.user.clone()) else { return reply(status::DENIED) };
+                if offset == 0 {
+                    held.store_parts = Vec::new();
+                    held.store = None;
+                }
+                if held.store.is_some() || offset as usize != held.store_parts.len() || held.store_parts.len() + part.len() > total as usize {
+                    return malformed();
+                }
+                held.store_parts.extend_from_slice(part);
+                if held.store_parts.len() < total as usize {
+                    return ok(vec![0]);
+                }
+                let bytes = std::mem::take(&mut held.store_parts);
+                let k = tri!(horreum::backup_auth(&held.recovery));
+                let c = match horreum::open_store_copy(&bytes, &held.disk, k.as_ref()) {
+                    Ok(c) => c,
+                    Err(Error::Unsealed) => return reply(status::WRONG_ROOT),
+                    Err(_) => return malformed(),
+                };
+                if c.user != user {
+                    return reply(status::DENIED);
+                }
+                let mut w = Writer::new();
+                w.u8(1);
+                w.u64(c.made_ns);
+                w.u32(c.sealed_personas.len() as u32);
+                for p in &c.sealed_personas {
+                    w.str(p);
+                }
+                held.store = Some(c);
+                ok(w.buf)
+            }
             rs_op::RS_END => {
                 if r.end().is_err() {
                     return malformed();
@@ -179,6 +287,31 @@ impl State {
         let Some(held) = self.restore_live() else { return true };
         let Some(first) = held.envelopes.first() else { return false };
         first.user == user && recovery.is_some_and(|r| same(r.as_bytes(), held.recovery.as_bytes()))
+    }
+
+    /// V_CREATE's store for `user`: with a restore holding a store copy,
+    /// that copy written into `dir` and opened with the held recovery key,
+    /// its master key now wrapped under `root` (backup.md §15.13); else a
+    /// new store. The bool: it came from a copy.
+    pub(super) fn make_store(&mut self, dir: &std::path::Path, user: &str, root: &RootKey, recovery: Option<&RootKey>, tpm: bool, rec_pub: Option<[u8; 32]>) -> Result<(Store, bool), Error> {
+        let copy = self.restore_live().and_then(|h| h.store.as_ref().map(|c| (c.files.clone(), RootKey::from_bytes(h.recovery.as_bytes()))));
+        let Some((files, rec)) = copy else {
+            return Ok((Store::create_with_options(dir, user, root, recovery, tpm, rec_pub)?, false));
+        };
+        let rec = rec?;
+        let r = (|| {
+            write_store_dir(dir, &files)?;
+            let mut s = Store::open(dir, user)?;
+            s.recover_root_with_personas(&rec, root, tpm, rec_pub, &HashMap::new())?;
+            Ok(s)
+        })();
+        match r {
+            Ok(s) => Ok((s, true)),
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(dir);
+                Err(e)
+            }
+        }
     }
 
     /// After V_CREATE made `user`'s store: what a restore holds becomes

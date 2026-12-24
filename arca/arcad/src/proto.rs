@@ -448,8 +448,17 @@ pub mod rs_op {
     pub const RS_ENVELOPE: u16 = 0xF1;
     /// → empty: zero what is held.
     pub const RS_END: u16 = 0xF2;
+    /// `u32 total | u32 offset | bytes part` (parts of at most
+    /// [`super::volume_op::STORE_PART`], in order, from offset 0) → `u8 0`
+    /// while parts are missing, then `u8 1 | u64 made-at | u32 n | n ×
+    /// str persona`: the disk's `.horreum/arca/<user>.store` (backup.md
+    /// §15.13), its MAC checked with the backup key the held recovery key
+    /// gives, for the held envelopes' user and disk. After an envelope;
+    /// offset 0 again starts over. The personas named come back locked, or
+    /// not at all where their secret was the old computer's TPM's.
+    pub const RS_STORE: u16 = 0xF3;
     pub const FIRST: u16 = RS_BEGIN;
-    pub const LAST: u16 = RS_END;
+    pub const LAST: u16 = RS_STORE;
     /// The most envelopes one restore holds.
     pub const MAX_ENVELOPES: usize = 64;
 }
@@ -569,6 +578,17 @@ pub mod volume_op {
     /// (here or on a new computer with the recovery key) makes one. Only
     /// dispensatord; `DENIED` for a store without the backup key.
     pub const GK_NAMES: u16 = 0x1B0;
+    /// `str user | disk uuid[16] | u32 offset` → `u32 total | bytes`: the
+    /// person's store copy for a backup disk (backup.md §15.13), a part at
+    /// a time (frames are at most [`super::MAX_FRAME`]). Offset 0 makes
+    /// the copy and holds it; later offsets read the held copy of the same
+    /// user and disk, made less than [`STORE_HOLD_SECS`] ago (`DENIED`
+    /// otherwise). Only dispensatord; the store unlocked with a recovery
+    /// public key and the backup key (`DENIED` otherwise).
+    pub const GK_STORE: u16 = 0x1B1;
+    /// The most bytes of one GK_STORE part.
+    pub const STORE_PART: usize = 48 * 1024;
+    pub const STORE_HOLD_SECS: u64 = 60;
     /// The most bytes of names GK_NAMES takes.
     pub const NAMES_MAX: usize = 64 * 277;
     pub const SLOT_LEN: usize = crate::recovery::SLOT_LEN;

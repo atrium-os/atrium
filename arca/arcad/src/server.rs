@@ -71,6 +71,8 @@ pub struct State {
     group_keys: HashMap<String, Vec<(String, [u8; 16])>>,
     /// A first-boot restore in progress (backup.md §15.7).
     restore: Option<restore::HeldRestore>,
+    /// The store copy GK_STORE is handing out: user, disk, sealed copy, when.
+    store_copy: Option<(String, [u8; 16], Vec<u8>, std::time::Instant)>,
     /// TPM 2.0 configuration (`tpm-boot.md` §4, §8 P2).
     tpm_config: crate::tpm::TpmConfig,
     /// Optional external signed boot PCR policy (`PolicyAuthorize`).
@@ -211,6 +213,7 @@ impl State {
             keyring: None,
             group_keys: HashMap::new(),
             restore: None,
+            store_copy: None,
             tpm_config: crate::tpm::TpmConfig::Disabled,
             boot_policy: None,
             boot_policy_v2: None,
@@ -630,6 +633,7 @@ impl State {
                 self.passkey_op(op, body, &mut item)
             }
             Label::Service(name) if op == crate::proto::volume_op::GK_NAMES => self.gk_names(name, body),
+            Label::Service(name) if op == crate::proto::volume_op::GK_STORE => self.gk_store(name, body),
             Label::Service(name) if (0xB0..=0xBF).contains(&op) => self.volume_op(name, op, body, &mut item),
             Label::Service(name) if name == crate::ssh::SERVICE && (0xC0..=0xC9).contains(&op) => self.ssh_op(op, body, &mut item),
             Label::Service(name) if name == sb_op::SERVICE && (0xD0..=0xD3).contains(&op) => {
@@ -1169,6 +1173,48 @@ impl State {
 
     /// GK_LOAD: the copies of the user's group keys for this backup disk,
     /// loaded for every unlocked persona that has one.
+    /// GK_STORE: the person's store copy for a backup disk, by parts.
+    fn gk_store(&mut self, name: &str, body: &[u8]) -> Reply {
+        use crate::proto::volume_op::{STORE_HOLD_SECS, STORE_PART};
+        let mut r = Reader::new(body);
+        let (Ok(user), Ok(disk), Ok(offset), Ok(())) = (r.str(caps::USER), r.array::<16>(), r.u32(), r.end()) else {
+            return malformed();
+        };
+        if name != "dispensatord" || user == MACHINE_USER || !valid_user(user) {
+            return reply(status::DENIED);
+        }
+        if offset == 0 {
+            self.store_copy = None;
+            let store = match self.stores.get(user) {
+                Some(s) if s.state() == LockState::Unlocked => s,
+                Some(_) | None => return reply(status::LOCKED),
+            };
+            if store.recovery_pubkey().is_none() {
+                return reply(status::DENIED);
+            }
+            let Some(k) = tri!(store.backup_auth()) else { return reply(status::DENIED) };
+            let counter = store.rollback_counter();
+            let sealed_personas = store.secret_personas();
+            let header = tri!(store.backup_header());
+            let files = tri!(restore::read_store_dir(&self.user_dir(user), header));
+            let made_ns = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
+            let c = crate::horreum::StoreCopy { user: user.to_string(), made_ns, counter, sealed_personas, files };
+            let blob = tri!(crate::horreum::seal_store_copy(&c, &disk, k.as_ref()));
+            self.store_copy = Some((user.to_string(), disk, blob, std::time::Instant::now()));
+        }
+        let Some((u, d, blob, at)) = &self.store_copy else { return reply(status::DENIED) };
+        if u != user || *d != disk || at.elapsed().as_secs() >= STORE_HOLD_SECS || offset as usize > blob.len() {
+            return reply(status::DENIED);
+        }
+        let end = (offset as usize + STORE_PART).min(blob.len());
+        let mut out = (blob.len() as u32).to_le_bytes().to_vec();
+        out.extend_from_slice(&blob[offset as usize..end]);
+        if end == blob.len() {
+            self.store_copy = None;
+        }
+        ok(out)
+    }
+
     /// GK_NAMES: the MAC of a backup disk's folder names, for dispensatord.
     fn gk_names(&mut self, name: &str, body: &[u8]) -> Reply {
         let mut r = Reader::new(body);
@@ -2958,20 +3004,15 @@ impl State {
                     let final_root = tri!(crate::tpm::derive_user_root(&a, &tpm_s, fido2.as_deref()));
                     let rec_pub = tri!(crate::tpm::recovery_pubkey(&rec));
                     let nv_counter = tri!(self.read_tpm_counter());
-                    let mut s = tri!(Store::create_with_options(
-                        &user_dir,
-                        &user,
-                        &final_root,
-                        Some(&rec),
-                        true,
-                        Some(rec_pub),
-                    ));
+                    let (mut s, restored) = tri!(self.make_store(&user_dir, &user, &final_root, Some(&rec), true, Some(rec_pub)));
                     if let Err(e) = crate::tpm::TpmRuntime::write_user_secret(&user_dir, &user_blob, false) {
                         let _ = std::fs::remove_dir_all(&user_dir);
                         return map_err(e);
                     }
+                    // A store brought back is anchored to this machine's
+                    // counter, as after a TPM's loss (tpm-boot.md §4.4).
                     if let Some(c) = nv_counter {
-                        tri!(s.set_rollback_counter(c));
+                        tri!(if restored { s.reset_rollback_counter(c) } else { s.set_rollback_counter(c) });
                     }
                     tri!(s.set_backup_auth(tri!(crate::horreum::backup_auth(&rec)).as_ref()));
                     self.stores.insert(user.clone(), s);
@@ -2981,16 +3022,9 @@ impl State {
                     let rec_pub = recovery
                         .as_ref()
                         .and_then(|rec| crate::tpm::recovery_pubkey(rec).ok());
-                    let mut s = tri!(Store::create_with_options(
-                        &user_dir,
-                        &user,
-                        &a,
-                        recovery.as_ref(),
-                        false,
-                        rec_pub,
-                    ));
+                    let (mut s, restored) = tri!(self.make_store(&user_dir, &user, &a, recovery.as_ref(), false, rec_pub));
                     if let Some(c) = tri!(self.read_tpm_counter()) {
-                        tri!(s.set_rollback_counter(c));
+                        tri!(if restored { s.reset_rollback_counter(c) } else { s.set_rollback_counter(c) });
                     }
                     if let Some(rec) = recovery.as_ref() {
                         tri!(s.set_backup_auth(tri!(crate::horreum::backup_auth(rec)).as_ref()));

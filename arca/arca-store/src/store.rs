@@ -460,6 +460,31 @@ impl Store {
     }
 
     fn write_header(&self) -> Result<(), Error> {
+        write_atomic(&self.dir.join("header"), &self.header_bytes(false))
+    }
+
+    /// The header as a backup disk carries it (backup.md §15.13, B4d-M1):
+    /// no root wrap (the passcode's or the TPM's) and not TPM-enrolled, so
+    /// it opens only with the recovery key, through
+    /// [`Store::recover_root_with_personas`]. `BadInput` for a store with
+    /// no recovery wrap.
+    pub fn backup_header(&self) -> Result<Vec<u8>, Error> {
+        if self.hdr_recovery.is_empty() {
+            return Err(Error::RecoveryRequired);
+        }
+        Ok(self.header_bytes(true))
+    }
+
+    /// The personas whose items are sealed under their own secret (loaded
+    /// or locked now): on a TPM machine that secret stays with its TPM.
+    pub fn secret_personas(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.persona_secrets.keys().chain(self.locked_personas.keys()).cloned().collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    fn header_bytes(&self, for_backup: bool) -> Vec<u8> {
         let mut w = Writer::new();
         let v4 = !self.hdr_auth.is_empty();
         let v3 = v4 || self.tpm_enrolled || !self.hdr_recovery.is_empty() || self.rec_pub.is_some();
@@ -473,7 +498,7 @@ impl Store {
             w.raw(HEADER_MAGIC_V2);
         }
         w.str(&self.user);
-        w.bytes(&self.hdr_master);
+        w.bytes(if for_backup { &[] } else { &self.hdr_master });
         w.u8(self.hdr_class.len() as u8);
         for (c, s) in &self.hdr_class {
             w.u8(*c as u8);
@@ -484,7 +509,7 @@ impl Store {
             w.bytes(&self.hdr_rollback);
         }
         if v3 {
-            w.u8(u8::from(self.tpm_enrolled));
+            w.u8(u8::from(self.tpm_enrolled && !for_backup));
             w.bytes(&self.hdr_recovery);
             match self.rec_pub {
                 None => w.u8(0),
@@ -497,7 +522,7 @@ impl Store {
         if v4 {
             w.bytes(&self.hdr_auth);
         }
-        write_atomic(&self.dir.join("header"), &w.buf)
+        w.buf
     }
 
     /// Whether this store has a Vestibulum recovery-wrapped master key backup.

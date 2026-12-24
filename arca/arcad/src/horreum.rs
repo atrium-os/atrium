@@ -72,6 +72,131 @@ pub fn names_mac(k_auth: &[u8], disk: &[u8; 16], group: u64, names: &str) -> Res
     Ok(m.finalize().into_bytes().into())
 }
 
+pub const STORE_MAGIC: &[u8; 8] = b"HORRSTO1";
+/// The most bytes a store copy holds in all (backup.md §15.13).
+pub const STORE_MAX: usize = 16 << 20;
+/// The most files a store copy holds.
+pub const STORE_FILES_MAX: usize = 4096;
+
+/// A person's Arca store as it travels on a backup disk (B4d): the store
+/// directory's files as written, all ciphertext but for the header's
+/// public fields; nothing is decrypted to make it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreCopy {
+    pub user: String,
+    pub made_ns: u64,
+    pub counter: u64,
+    /// Personas sealed under their own secret: they come back locked, or
+    /// not at all where that secret was the old computer's TPM's.
+    pub sealed_personas: Vec<String>,
+    pub files: Vec<(String, Vec<u8>)>,
+}
+
+/// A store file's name as a copy may carry it: `header`, or a group file
+/// `groups/<32 hex digits>`.
+pub fn store_file_name_ok(n: &str) -> bool {
+    n == "header" || n.strip_prefix("groups/").is_some_and(|h| h.len() == 32 && h.bytes().all(|c| c.is_ascii_hexdigit()))
+}
+
+fn store_mac(k_auth: &[u8], bytes: &[u8]) -> Result<[u8; MAC_LEN], Error> {
+    let hk = Hkdf::<Sha256>::new(None, k_auth);
+    let mut k = Zeroizing::new([0u8; 32]);
+    hk.expand(b"atrium-horreum-store-mac-v1", &mut *k).map_err(|_| Error::Corrupt("hkdf"))?;
+    let mut m = <Hmac<Sha256> as Mac>::new_from_slice(&*k).map_err(|_| Error::Corrupt("mac key"))?;
+    m.update(bytes);
+    Ok(m.finalize().into_bytes().into())
+}
+
+/// `"HORRSTO1"` | version 1 | disk | user | made-at | counter | n files ×
+/// (name, bytes) | HMAC under HKDF(K_auth, `atrium-horreum-store-mac-v1`)
+/// of everything before it.
+pub fn seal_store_copy(c: &StoreCopy, disk: &[u8; 16], k_auth: &[u8]) -> Result<Vec<u8>, Error> {
+    if !valid_user(&c.user) || c.files.len() > STORE_FILES_MAX || !c.files.iter().any(|(n, _)| n == "header")
+        || c.sealed_personas.len() > 64 || !c.sealed_personas.iter().all(|p| valid_persona(p)) {
+        return Err(Error::BadInput("store copy"));
+    }
+    let mut w = Writer::new();
+    w.raw(STORE_MAGIC);
+    w.u8(1);
+    w.raw(disk);
+    w.str(&c.user);
+    w.u64(c.made_ns);
+    w.u64(c.counter);
+    w.u32(c.sealed_personas.len() as u32);
+    for p in &c.sealed_personas {
+        w.str(p);
+    }
+    w.u32(c.files.len() as u32);
+    for (n, b) in &c.files {
+        if !store_file_name_ok(n) {
+            return Err(Error::BadInput("store file name"));
+        }
+        w.str(n);
+        w.bytes(b);
+    }
+    if w.buf.len() + MAC_LEN > STORE_MAX {
+        return Err(Error::BadInput("the store is too large to copy"));
+    }
+    let m = store_mac(k_auth, &w.buf)?;
+    w.raw(&m);
+    Ok(w.buf)
+}
+
+/// A store copy from `disk`, its MAC checked first (constant time), then
+/// its shape: one header, no name twice, every name a store file's.
+pub fn open_store_copy(bytes: &[u8], disk: &[u8; 16], k_auth: &[u8]) -> Result<StoreCopy, Error> {
+    if bytes.len() > STORE_MAX || bytes.len() < 8 + 1 + 16 + MAC_LEN {
+        return Err(Error::Corrupt("store copy size"));
+    }
+    let (body, tag) = bytes.split_at(bytes.len() - MAC_LEN);
+    let want = store_mac(k_auth, body)?;
+    if want.iter().zip(tag).fold(0u8, |d, (x, y)| d | (x ^ y)) != 0 {
+        return Err(Error::Unsealed);
+    }
+    let mut r = Reader::new(body);
+    if r.raw(8)? != STORE_MAGIC || r.u8()? != 1 {
+        return Err(Error::Corrupt("not a store copy"));
+    }
+    if r.array::<16>()? != *disk {
+        return Err(Error::Corrupt("another disk's store copy"));
+    }
+    let user = r.str(caps::USER)?.to_string();
+    if !valid_user(&user) {
+        return Err(Error::Corrupt("user"));
+    }
+    let (made_ns, counter) = (r.u64()?, r.u64()?);
+    let k = r.u32()? as usize;
+    if k > 64 {
+        return Err(Error::Corrupt("too many personas"));
+    }
+    let mut sealed_personas = Vec::with_capacity(k);
+    for _ in 0..k {
+        let p = r.str(caps::PERSONA)?;
+        if !valid_persona(p) {
+            return Err(Error::Corrupt("persona"));
+        }
+        sealed_personas.push(p.to_string());
+    }
+    let n = r.u32()? as usize;
+    if n > STORE_FILES_MAX {
+        return Err(Error::Corrupt("too many files"));
+    }
+    let mut files: Vec<(String, Vec<u8>)> = Vec::with_capacity(n);
+    for _ in 0..n {
+        let name = r.str(64)?.to_string();
+        let b = r.bytes(STORE_MAX)?.to_vec();
+        if !store_file_name_ok(&name) || files.iter().any(|(x, _)| *x == name) {
+            return Err(Error::Corrupt("store file name"));
+        }
+        files.push((name, b));
+    }
+    r.end()?;
+    if !files.iter().any(|(x, _)| x == "header") {
+        return Err(Error::Corrupt("no header"));
+    }
+    Ok(StoreCopy { user, made_ns, counter, sealed_personas, files })
+}
+
 /// One persona's group key, as an envelope carries it.
 pub struct Envelope {
     pub user: String,
@@ -350,6 +475,41 @@ pub fn open_vk_slot(slot: &[u8], uuid: &[u8; 16], key_id: &[u8; 16], recovery: &
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_store_copy_opens_with_its_backup_key_only_and_whole() {
+        let k = [7u8; 32];
+        let c = StoreCopy {
+            user: "alice".into(),
+            made_ns: 5,
+            counter: 3,
+            sealed_personas: vec!["work".into()],
+            files: vec![("header".into(), b"hdr".to_vec()), (format!("groups/{}", "ab".repeat(16)), vec![1, 2, 3])],
+        };
+        let b = seal_store_copy(&c, &[9; 16], &k).unwrap();
+        assert_eq!(open_store_copy(&b, &[9; 16], &k).unwrap(), c);
+        assert!(open_store_copy(&b, &[9; 16], &[8; 32]).is_err(), "another backup key");
+        assert!(open_store_copy(&b, &[1; 16], &k).is_err(), "another disk");
+        for i in [0, 9, 30, b.len() / 2, b.len() - 1] {
+            let mut x = b.clone();
+            x[i] ^= 1;
+            assert!(open_store_copy(&x, &[9; 16], &k).is_err(), "byte {i}");
+        }
+        assert!(open_store_copy(&b[..b.len() - 1], &[9; 16], &k).is_err());
+        // Names a copy can't carry, and no header: not sealed at all.
+        for bad in ["../header", "groups/zz", "groups/../../x", ""] {
+            let mut d = c.clone();
+            d.files.push((bad.into(), vec![]));
+            assert!(seal_store_copy(&d, &[9; 16], &k).is_err(), "{bad:?}");
+        }
+        let mut d = c.clone();
+        d.files.remove(0);
+        assert!(seal_store_copy(&d, &[9; 16], &k).is_err());
+        let mut d = c.clone();
+        d.files.push(("header".into(), vec![]));
+        let b = seal_store_copy(&d, &[9; 16], &k).unwrap();
+        assert!(open_store_copy(&b, &[9; 16], &k).is_err(), "a name twice");
+    }
+
     use super::*;
 
     fn rec(b: u8) -> RootKey {

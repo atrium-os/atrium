@@ -680,3 +680,38 @@ fn lock_and_unlock_whole_store_clears_locked_personas() {
         b"v"
     );
 }
+
+/// backup.md §15.13 (B4d-M1): the header a backup disk carries has no root
+/// wrap, so the copy opens with the recovery key alone, and then holds the
+/// same items under the new passcode's root.
+#[test]
+fn a_backup_header_opens_only_with_the_recovery_key() {
+    let d = tempfile::tempdir().unwrap();
+    let old = d.path().join("old");
+    let rec = root(9);
+    let mut s = Store::create_with_options(&old, "alice", &root(1), Some(&rec), true, Some([0x44; 32])).unwrap();
+    let m = add(&mut s, &mail(), Class::WhileUnlocked, b"kept");
+    let hdr = s.backup_header().unwrap();
+    assert_ne!(hdr, std::fs::read(old.join("header")).unwrap());
+    drop(s);
+    let new = d.path().join("new");
+    std::fs::create_dir_all(new.join("groups")).unwrap();
+    std::fs::write(new.join("header"), &hdr).unwrap();
+    for e in std::fs::read_dir(old.join("groups")).unwrap() {
+        let e = e.unwrap();
+        std::fs::copy(e.path(), new.join("groups").join(e.file_name())).unwrap();
+    }
+    let mut s = Store::open(&new, "alice").unwrap();
+    assert!(!s.is_tpm_enrolled(), "not this machine's TPM's");
+    assert!(s.unlock(&root(1)).is_err(), "the old passcode's root doesn't open it");
+    assert!(s.recover_root_with_personas(&root(2), &root(3), false, None, &std::collections::HashMap::new()).is_err());
+    s.recover_root_with_personas(&rec, &root(3), false, None, &std::collections::HashMap::new()).unwrap();
+    assert_eq!(s.release(&m.id, &who(&mail()), None).unwrap().1.as_ref(), b"kept");
+    drop(s);
+    let mut s = Store::open(&new, "alice").unwrap();
+    s.unlock(&root(3)).unwrap();
+    assert_eq!(s.recovery_pubkey(), Some([0x44; 32]));
+    // A store without a recovery wrap has no backup header.
+    let plain = Store::create(&d.path().join("plain"), "bob", &root(1)).unwrap();
+    assert!(plain.backup_header().is_err());
+}
