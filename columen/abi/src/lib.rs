@@ -110,6 +110,11 @@ numbered! {
     pub enum Trap: u64 {
         /// On an endpoint: send and wait for the reply. On any other
         /// object: invoke a [`Method`].
+        ///
+        /// A message sent by a trap is its header and the words in
+        /// registers ([`REGISTER_WORDS`]). Until a thread has a
+        /// buffer, a header that counts more words, or any
+        /// capability, is refused with `Unsupported`.
         Call = 0, "Call";
         /// Answer one call and wait for the next.
         ReplyRecv = 1, "ReplyRecv";

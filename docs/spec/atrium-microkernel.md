@@ -1716,6 +1716,33 @@ several cores, and without timeouts or priorities).
 - **A thread that waits has no revoke in progress**: blocking gives it up, as
   suspending does (§3.3).
 
+**As built by the traps (2026-12-24).** `Call` on an endpoint, `Recv`,
+`ReplyRecv` and `Send` are traps of a running thread (`columen/kernel/src/call.rs`).
+
+- `Recv` names the endpoint and, in the second capability register, the Reply
+  object. `ReplyRecv` names the Reply capability and, in the second, the endpoint.
+- A message is its header and up to six words, all in registers. A header that
+  counts more than six words, or any capability, is refused with `Unsupported`
+  until a thread has a buffer; nothing is kept of a refused message. Words the
+  header does not count never reach the receiver: it finds nought there.
+- A caller that waits keeps its message in its own thread object. At the meeting
+  it is copied to the receiver's thread object, and it reaches the receiver's
+  registers when the receiver's own core next takes the thread. No core writes
+  the registers of a thread another core has.
+- An answer that is an error comes alone: the header and the word registers are
+  as the trap left them.
+- Each of the four takes the deadline register of §8.1. A call's deadline holds
+  from the queue until the answer; when it passes, the caller has `TimedOut`
+  wherever it stood, and an answer made later finds no caller (`ReplyUsed`) and
+  changes nothing. `Send` never waits.
+- `ReplyRecv` is two steps. If the answer is refused, nothing has happened. If
+  the answer went out and the receive is refused, the status carries the flag
+  `REPLIED` (bit 32) beside the error: the server goes on with `Recv` and does
+  not answer again.
+
+Not built: capabilities in a message sent by a trap, the buffer for longer
+messages, the bound notification of `Recv`.
+
 ### 6.2 Passive servers, and their limits
 
 A **passive server** has no budget of its own; during a call it runs on the caller's

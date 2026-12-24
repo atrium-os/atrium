@@ -1115,6 +1115,32 @@ the version in the first (odd while written, then two more than before); it is n
 call and takes no capability. The model's `State::with_published` and `publish` are
 the same object and step; the lockstep world `boot_published` walks both.
 
+## 4h. Message words and deadlines at an endpoint (2026-12-24)
+
+Kernel spec §6.1.2 "As built by the traps". In `core/src/wait.rs`.
+
+- **Deadlines.** `call_until` and `recv_until` take a count like `wait_until`
+  (§4e): nought only asks (a call with nought is `BadArgument`, since a call
+  always waits for its answer), a count that has passed is `TimedOut` with
+  nothing changed, all ones is no deadline. The thread is put on its core's
+  tree at every place it begins to wait and taken off in `leave`. Where a
+  receiver meets a queued caller, the caller changes its place (queue to Reply
+  object) and keeps its deadline: `leave_place` ends the wait's place and not
+  its timer. The model has the same (`State::call_until`, `recv_until`), and
+  the lockstep walk `calls_and_receives_with_deadlines_go_alike_in_both`
+  compares them.
+- **Words.** A `Message` is a header word and six words
+  (`MESSAGE_WORDS`, the ABI's `REGISTER_WORDS`). The caller of `call_until`,
+  `send_now` or `reply` first hands it over with `Kernel::offer`; a header with
+  bit 63 set is refused. A thread object has seven words for one message
+  (`MESSAGE_INFO` with bit 63 for "there", `MESSAGE`). A queued caller's message
+  is in its own object; the meeting copies it to the receiver's; a reply writes
+  it to the caller's only when the answer is no error. `settle` hands it to the
+  hardware layer with the answer and clears it, so a later answer without a
+  message leaves the registers alone.
+- The model has no words: they are compared by the kernel's own tests and the
+  host test of the traps, not in lockstep.
+
 ## 5. Order of building
 
 Each step is a change set that goes to the reviewer, with the model's tests for that
