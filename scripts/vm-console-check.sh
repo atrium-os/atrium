@@ -105,6 +105,10 @@ for i in \$(seq 1 20); do [ -S /atrium/sockets/horreum/horreum.sock ] && break; 
 chmod 666 /atrium/sockets/horreum/horreum.sock
 EOS
 [ $? = 0 ] && ok "portcullisd and the four apps installed" || { bad "setup: $(V "tail -3 $LOG")"; echo "console: $fails failed"; exit 1; }
+# Stay and Sys are the person's, never the system's: another gate (Apps
+# Access) grants org.test.sys in the system policy, which would make it
+# "part of the system" for its own reason rather than for net-fetch.
+V "portcullis policy revoke --system $STAY; portcullis policy revoke --system $SYS" >/dev/null 2>&1
 V "su -m alice -c 'portcullis policy grant $STAY; portcullis policy grant $SYS' >/dev/null 2>&1"
 for a in $LAUNCHER $TERM_ID; do V "su -m alice -c 'portcullis policy grant $a' >/dev/null 2>&1; portcullis policy grant --system $a >/dev/null 2>&1"; done
 
@@ -281,7 +285,9 @@ check "/atrium is a tmpfs in the app's jail" "1" "$(V "mount -p | awk '\$2 == \"
 # disagreed on a classed jail (allow.mount true, allow.nomount true).
 SJ=$(echo $STAY | tr . _)
 echo "  jls: $(V "jls -n -j $SJ allow.mount allow.nomount enforce_statfs; jls -n -j con-$SJ allow.mount allow.nomount enforce_statfs" | tr '\n' ' ')"
-V "mkdir -p /var/lib/atrium/jails/$STAY/mount-test/x && cp /rescue/mount /var/lib/atrium/jails/$STAY/mount-test/mount"
+# mount(8) runs mount_nullfs for a nullfs, looked up in /rescue first: the
+# same crunched rescue binary, under that name, so the kernel is what refuses.
+V "mkdir -p /var/lib/atrium/jails/$STAY/mount-test/x /var/lib/atrium/jails/$STAY/rescue && cp /rescue/mount /var/lib/atrium/jails/$STAY/mount-test/mount && cp /rescue/mount /var/lib/atrium/jails/$STAY/rescue/mount_nullfs"
 echo "  per-file-system bits: $(V "jls -n -j $SJ | tr ' ' '\n' | grep '^allow.mount'" | tr '\n' ' ')"
 for J in $SJ con-$SJ; do
   for FS in "tmpfs tmpfs" "nullfs /mount-test" "devfs devfs"; do
@@ -290,7 +296,7 @@ for J in $SJ con-$SJ; do
     case "$M" in *"rc=0"*) bad "root in $J mounted a $1: $M"; V "umount /var/lib/atrium/jails/$STAY/mount-test/x" ;; *"not permitted"*) ok "root in $J may not mount a $1" ;; *) bad "the $1 mount test in $J: $M" ;; esac
   done
 done
-V "rm -rf /var/lib/atrium/jails/$STAY/mount-test"
+V "rm -rf /var/lib/atrium/jails/$STAY/mount-test /var/lib/atrium/jails/$STAY/rescue"
 check "the app's jail sees only its own mounts" "2" "$(V "jls -j $SJ enforce_statfs" | tr -d ' ')"
 # The mounts are made when the app's jail is made (jaild, from the launch),
 # so the plant matters at the next start: end the terminal, the console's
