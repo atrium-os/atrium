@@ -409,9 +409,10 @@ fn main() -> Result<()> {
 
     // Games next. Each opens its level and then holds at frame 0 until told
     // to go, so that all four jails are alive together when attested.
-    let mut game_a = launch(GAME_A, "yard", "atriumdev", app_uid, GAME_CAP_MB, &tag("ga"), wire_ga, out)?;
-    let mut game_b = launch(GAME_B, "yard", "atriumdev", app_uid, GAME_CAP_MB, &tag("gb"), wire_gb, out)?;
-    for (game, embed) in [(&mut game_a, embed_a), (&mut game_b, embed_b)] {
+    // With no window manager in this gate the compositor sends keys to the
+    // topmost window, the one opened last: the second game is started only
+    // once the first has its window, so the key below is the second's.
+    let open = |game: &mut Job, embed: Option<[u8; 16]>| -> Result<()> {
         if let (Some(screen), Some(child)) = (screen.as_ref(), embed) {
             use limen::daemon::Compositor;
             let said = control_line(&mut game.control, CALL_TIMEOUT)?;
@@ -430,7 +431,12 @@ fn main() -> Result<()> {
         if line != "holding 0" {
             return Err(fail(format!("{}: expected `holding 0`, got {line:?}", game.name)).into());
         }
-    }
+        Ok(())
+    };
+    let mut game_a = launch(GAME_A, "yard", "atriumdev", app_uid, GAME_CAP_MB, &tag("ga"), wire_ga, out)?;
+    open(&mut game_a, embed_a)?;
+    let mut game_b = launch(GAME_B, "yard", "atriumdev", app_uid, GAME_CAP_MB, &tag("gb"), wire_gb, out)?;
+    open(&mut game_b, embed_b)?;
     let jids = attest(&[&worker_a, &worker_b, &game_a, &game_b], out, "all")?;
     println!("LUDUS_GATE four jails attested: {jids:?}");
     let names: Vec<String> = [&worker_a, &worker_b, &game_a, &game_b].iter().map(|j| j.name.clone()).collect();
@@ -450,7 +456,9 @@ fn main() -> Result<()> {
         screen.keep(out, "both")?;
         println!("LUDUS_GATE both scenes bound into their games' windows and the screen kept");
         // The player clicks the second game's window, in its frame above
-        // the scene, and holds the right arrow. Nothing else moves the ball
+        // the scene (the press goes there; which window has the keys is the
+        // window manager's to say, and here it is the topmost), and holds
+        // the right arrow. Nothing else moves the ball
         // in this run: no script presses a button.
         screen.input(&[
             format!("MOVE {} {}", GAME_B_AT.0 + 100, GAME_B_AT.1 + 20),
@@ -458,7 +466,7 @@ fn main() -> Result<()> {
             "BTN 1 0".into(),
             format!("KEY {KEY_RIGHT} 1"),
         ])?;
-        println!("LUDUS_GATE a key was pressed at the compositor with the second game's window focused");
+        println!("LUDUS_GATE a key was pressed at the compositor with the second game's window on top");
         game_a.control.write_all(b"GO\n")?;
         game_b.control.write_all(b"GO\n")?;
     }
