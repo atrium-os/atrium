@@ -102,7 +102,7 @@ impl Header {
             m,
             at,
             header::CHECK,
-            Self::check(keys, at, new.born, w0, w1),
+            Self::check(keys, at, new.born, w0, w1, false),
         )?;
         Ok(Header(at))
     }
@@ -111,19 +111,69 @@ impl Header {
     /// words 0 and 1 everything that is fixed when the header is made,
     /// and the sealed flag, which is set once and never cleared (`seal`
     /// writes the check again). The flags of a destruction are left out.
-    fn check(keys: Keys, at: Phys, born: u64, w0: u64, w1: u64) -> u64 {
+    ///
+    /// A frame the kernel publishes has that in its check as well (in
+    /// a bit of the fixed word that nothing of word 1 takes), so a
+    /// header that lost or gained the mark no longer verifies.
+    fn check(keys: Keys, at: Phys, born: u64, w0: u64, w1: u64, published: bool) -> u64 {
         let fixed = ADDRESS.get(w1)
             | header::DEVICE.set(0, header::DEVICE.get(w1)).unwrap_or(0)
             | header::ZEROED.set(0, header::ZEROED.get(w1)).unwrap_or(0)
-            | header::SEALED.set(0, header::SEALED.get(w1)).unwrap_or(0);
+            | header::SEALED.set(0, header::SEALED.get(w1)).unwrap_or(0)
+            | header::PUBLISHED.set(0, u64::from(published)).unwrap_or(0);
         keys.check([at.raw(), born, w0, fixed])
+    }
+
+    /// Whether the header at `at`, whose first word is `w0`, is
+    /// marked as a frame the kernel publishes.
+    fn marked<M: Mem>(m: &M, at: Phys, w0: u64) -> Result<bool, Fault> {
+        if header::KIND.get(w0) != u64::from(ObjectType::Frame.raw()) {
+            return Ok(false);
+        }
+        Ok(header::PUBLISHED.get(word(m, at, header::EXECUTORS_WORD)?) != 0)
+    }
+
+    /// Mark a frame made at boot as one the kernel publishes: for
+    /// good, like a seal, and with the check written again.
+    ///
+    /// # Errors
+    /// `NotAnObject` if the header does not verify as it stands or is
+    /// no frame; `Corrupt` if the word cannot hold the mark;
+    /// `NoMemory` from the memory.
+    pub(crate) fn publish<M: Mem>(self, m: &mut M, keys: Keys) -> Result<(), Fault> {
+        if !Self::verified(m, keys, self.0)? || self.kind(m)? != ObjectType::Frame {
+            return Err(Fault::NotAnObject(self.0));
+        }
+        let executors = header::PUBLISHED
+            .set(word(m, self.0, header::EXECUTORS_WORD)?, 1)
+            .ok_or(Fault::Corrupt(self.0))?;
+        let born = word(m, self.0, header::BORN)?;
+        let w0 = word(m, self.0, header::BODY)?;
+        let w1 = word(m, self.0, header::PARENT)?;
+        // The check first, as where a frame is sealed.
+        set_word(
+            m,
+            self.0,
+            header::CHECK,
+            Self::check(keys, self.0, born, w0, w1, true),
+        )?;
+        set_word(m, self.0, header::EXECUTORS_WORD, executors)
+    }
+
+    /// Whether the object is a frame the kernel publishes.
+    ///
+    /// # Errors
+    /// `NoMemory` from the memory.
+    pub fn is_published<M: Mem>(self, m: &M) -> Result<bool, Fault> {
+        Self::marked(m, self.0, word(m, self.0, header::BODY)?)
     }
 
     fn verified<M: Mem>(m: &M, keys: Keys, at: Phys) -> Result<bool, Fault> {
         let born = word(m, at, header::BORN)?;
         let w0 = word(m, at, header::BODY)?;
         let w1 = word(m, at, header::PARENT)?;
-        Ok(word(m, at, header::CHECK)? == Self::check(keys, at, born, w0, w1))
+        let published = Self::marked(m, at, w0)?;
+        Ok(word(m, at, header::CHECK)? == Self::check(keys, at, born, w0, w1, published))
     }
 
     fn aligned(raw: u64) -> Result<Phys, Fault> {
@@ -173,6 +223,16 @@ impl Header {
             return Err(Fault::NotAnObject(at));
         }
         Ok(Header(at))
+    }
+
+    /// The header at `at` if one that verifies is there: for a place
+    /// the kernel keeps beside the links, where a header that was
+    /// wiped is an answer and not a fault.
+    ///
+    /// # Errors
+    /// `NoMemory` from the memory.
+    pub(crate) fn found<M: Mem>(m: &M, keys: Keys, at: Phys) -> Result<Option<Header>, Fault> {
+        Ok(Self::verified(m, keys, at)?.then_some(Header(at)))
     }
 
     /// Where the header is.
@@ -291,7 +351,7 @@ impl Header {
             m,
             self.0,
             header::CHECK,
-            Self::check(keys, self.0, born, w0, w1),
+            Self::check(keys, self.0, born, w0, w1, Self::marked(m, self.0, w0)?),
         )?;
         set_word(m, self.0, header::PARENT, w1)
     }
@@ -1308,6 +1368,60 @@ mod tests {
         assert_eq!(
             SlotAt::lookup(&m, KEYS, link + 64, 51),
             Err(Fault::BadAddress(link + 64))
+        );
+    }
+
+    #[test]
+    fn the_mark_of_a_published_page_is_under_the_check_word() {
+        let (mut m, cnode) = world();
+        // Only a frame is marked; anything else is never one.
+        assert_eq!(cnode.is_published(&m), Ok(false));
+        assert_eq!(
+            cnode.publish(&mut m, KEYS),
+            Err(Fault::NotAnObject(cnode.at()))
+        );
+        let h = Header::create(
+            &mut m,
+            KEYS,
+            at(0x1f40),
+            NewHeader {
+                kind: ObjectType::Frame,
+                body: at(0x1000),
+                bits: 12,
+                parent: None,
+                born: 3,
+                device: false,
+                zeroed: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(h.is_published(&m), Ok(false));
+        let word = h.at().word(crate::layout::header::EXECUTORS_WORD).unwrap();
+        // The mark set by anything but `publish` is a header that
+        // does not verify.
+        let open = m.load(word).unwrap();
+        let marked = crate::layout::header::PUBLISHED.set(open, 1).unwrap();
+        m.store(word, marked).unwrap();
+        assert_eq!(
+            Header::from_link(&m, KEYS, h.at().raw()),
+            Err(Fault::NotAnObject(h.at()))
+        );
+        assert_eq!(Header::found(&m, KEYS, h.at()), Ok(None));
+        m.store(word, open).unwrap();
+        h.publish(&mut m, KEYS).unwrap();
+        assert_eq!(h.is_published(&m), Ok(true));
+        assert_eq!(Header::from_link(&m, KEYS, h.at().raw()), Ok(h));
+        assert_eq!(Header::found(&m, KEYS, h.at()), Ok(Some(h)));
+        // The count beside it is counted as before, and the mark
+        // stays.
+        h.set_executors(&mut m, 5).unwrap();
+        assert_eq!((h.executors(&m), h.is_published(&m)), (Ok(5), Ok(true)));
+        h.set_executors(&mut m, 0).unwrap();
+        // And the mark cleared is caught the same way.
+        m.store(word, open).unwrap();
+        assert_eq!(
+            Header::from_link(&m, KEYS, h.at().raw()),
+            Err(Fault::NotAnObject(h.at()))
         );
     }
 
