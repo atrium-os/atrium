@@ -4666,6 +4666,11 @@ Kernel spec §4.3a, core spec §4j.
   program: `fault-nowhere` now reads the count (3) of a thread whose fault was
   reported nowhere. Not in the model or the lockstep comparison, as the
   registers' calls are not: it changes nothing.
+  Planted faults: 6 of 6 found (words swapped, a third word, the owner's
+  right asked for, the address left out, no look for the buffer: the host
+  test; the count left at nought: the boot test). Run on the software machine
+  only (211 of 211): it is the kernel's own logic and nothing of the
+  processor's.
 
 ## 11. How it is checked
 
