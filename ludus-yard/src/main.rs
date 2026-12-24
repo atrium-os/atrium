@@ -155,7 +155,7 @@ fn run() -> Result<(), String> {
     // A bundle that carries `window` opens the game's own window before
     // anything else and says its embed token, so that whoever started the
     // game can have the scene's picture placed inside it.
-    let _window = match std::fs::read_to_string(bundle.join("window")) {
+    let mut window = match std::fs::read_to_string(bundle.join("window")) {
         Ok(text) => {
             let (window, token) = window::open(&text)?;
             println!("window {token:032x}");
@@ -222,6 +222,21 @@ fn run() -> Result<(), String> {
                 game.input().press(*button);
             } else {
                 game.input().release(*button);
+            }
+        }
+        // The player's keys, where the game has a window: they add to
+        // whatever a script holds.
+        if let Some(window) = window.as_mut() {
+            let happened = window.happened()?;
+            for (press, button) in happened.buttons {
+                if press {
+                    game.input().press(button);
+                } else {
+                    game.input().release(button);
+                }
+            }
+            if happened.closed {
+                break;
             }
         }
         game.frame()?;

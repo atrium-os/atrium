@@ -15,10 +15,64 @@ const MARGIN: u32 = 16;
 const HEADER: u32 = 40;
 const WAIT: Duration = Duration::from_secs(15);
 
+/// The game's open window: it stays while this lives, and the player's
+/// keys arrive on it.
+pub struct Window {
+    display: Connection,
+    id: u32,
+}
+
+/// What the player did since the last look.
+#[derive(Default)]
+pub struct Happened {
+    /// Buttons that went down (`true`) or up, in order.
+    pub buttons: Vec<(bool, ludus::Button)>,
+    /// The window was asked to close, or is gone.
+    pub closed: bool,
+}
+
+/// The keys the yard answers to, by USB HID usage: the arrow keys and
+/// W A S D for the four directions, and space.
+fn button(hid_usage: u16) -> Option<ludus::Button> {
+    use ludus::Button;
+    Some(match hid_usage {
+        0x50 | 0x04 => Button::LEFT,
+        0x4f | 0x07 => Button::RIGHT,
+        0x52 | 0x1a => Button::UP,
+        0x51 | 0x16 => Button::DOWN,
+        0x2c => Button::ACTION,
+        _ => return None,
+    })
+}
+
+impl Window {
+    /// Take what the compositor has sent, without waiting. At most 256
+    /// events a look; the rest wait for the next.
+    pub fn happened(&mut self) -> Result<Happened, String> {
+        let mut out = Happened::default();
+        for _ in 0..256 {
+            match self.display.poll_event().map_err(|e| format!("window: {e}"))? {
+                None => break,
+                Some(Event::Key { window_id, hid_usage, pressed, repeat: false, .. }) if window_id == self.id => {
+                    if let Some(button) = button(hid_usage) {
+                        out.buttons.push((pressed, button));
+                    }
+                }
+                Some(Event::CloseRequested { window_id } | Event::WindowDestroyed { window_id })
+                    if window_id == self.id =>
+                {
+                    out.closed = true
+                }
+                _ => (),
+            }
+        }
+        Ok(out)
+    }
+}
+
 /// Open the window described by the bundle's `window` file, "SCENE_WIDTH
-/// SCENE_HEIGHT X Y" in logical points, and return the connection that
-/// keeps it open with the window's embed token.
-pub fn open(text: &str) -> Result<(Connection, u128), String> {
+/// SCENE_HEIGHT X Y" in logical points, and return it with its embed token.
+pub fn open(text: &str) -> Result<(Window, u128), String> {
     let words: Vec<&str> = text.split_ascii_whitespace().collect();
     let [w, h, x, y] = words.as_slice() else {
         return Err("window: expected `WIDTH HEIGHT X Y`".into());
@@ -71,5 +125,5 @@ pub fn open(text: &str) -> Result<(Connection, u128), String> {
         .map_err(|e| io("draw", e))?;
     frame.finish().map_err(|e| io("draw", e))?;
     display.window_present(id).map_err(|e| io("present", e))?;
-    Ok((display, u128::from_be_bytes(token)))
+    Ok((Window { display, id }, u128::from_be_bytes(token)))
 }
