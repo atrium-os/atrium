@@ -56,6 +56,19 @@ fn steer(input: Res<Input>, mut physics: ResMut<Physics>, bodies: Query<(&Body, 
     }
 }
 
+/// How near the goal's middle the ball's must come, over the ground, to
+/// have reached it.
+const GOAL_REACH: f32 = 1.0;
+/// The save that keeps the fewest steps a play took to reach the goal.
+const BEST: &str = "best";
+
+/// The steps a best-time save holds.
+fn best_from(save: &[u8]) -> Option<u64> {
+    let text = std::str::from_utf8(save).ok()?;
+    let steps: u64 = text.strip_prefix("steps ")?.trim_end().parse().ok()?;
+    (steps > 0).then_some(steps)
+}
+
 /// Where the following camera sits from the ball: behind and above.
 const FOLLOW: Vec3 = Vec3::new(0.0, 3.5, 7.0);
 
@@ -366,6 +379,11 @@ fn run() -> Result<(), String> {
             Err(e) => eprintln!("ludus-yard: save: {e}; starting afresh"),
         }
     }
+    // The course: from the first step a direction is held until the ball
+    // is on the goal. A level with no goal has no clock.
+    let goal = game.named("goal").and_then(|goal| game.transform(goal)).map(|t| t.translation);
+    let chime = ludus::sound::Clip::struck(660.0, 0.4).ok_or("the chime is not a sound")?;
+    let (mut began, mut reached): (Option<u64>, Option<u64>) = (None, None);
     let last = frames.or_else(|| changes.keys().next_back().copied()).unwrap_or(0);
     let pace = std::time::Duration::from_secs_f64(1.0 / ludus::TICK_RATE);
     for frame in 0..last {
@@ -413,7 +431,19 @@ fn run() -> Result<(), String> {
                 }
             }
         }
+        if began.is_none() && [Button::LEFT, Button::RIGHT, Button::UP, Button::DOWN].iter().any(|b| game.input().held(*b)) {
+            began = Some(frame);
+        }
         game.frame()?;
+        if let (Some(goal), Some(from), None) = (goal, began, reached) {
+            let at = ball.and_then(|ball| game.transform(ball)).map(|t| t.translation);
+            if at.is_some_and(|at| Vec3::new(at.x - goal.x, 0.0, at.z - goal.z).length() <= GOAL_REACH) {
+                reached = Some(frame + 1 - from);
+                if let Some(mixer) = mixer.as_mut() {
+                    mixer.play(&chime, 0.5);
+                }
+            }
+        }
         if let Some(mixer) = mixer.as_mut() {
             // A change of more than a metre a second in one step is a
             // knock, louder the harder it was.
@@ -450,6 +480,27 @@ fn run() -> Result<(), String> {
         let at = at.translation;
         saves.write(SAVE, format!("ball {} {} {}\n", at.x, at.y, at.z).as_bytes()).map_err(|e| format!("save: {e}"))?;
         println!("saved ball {:.4} {:.4} {:.4}", at.x, at.y, at.z);
+    }
+    if goal.is_some() {
+        match reached {
+            Some(steps) => println!("goal {steps}"),
+            None => println!("goal-missed 1"),
+        }
+    }
+    // The best time is kept only by a play that beat it, so a damaged or
+    // missing one is replaced by the next play that reaches the goal.
+    if let (Some(saves), Some(steps)) = (saves.as_ref(), reached) {
+        let before = match saves.read(BEST) {
+            Ok(kept) => kept.and_then(|bytes| best_from(&bytes)),
+            Err(e) => {
+                eprintln!("ludus-yard: best time: {e}; starting afresh");
+                None
+            }
+        };
+        if before.is_none_or(|best| steps < best) {
+            saves.write(BEST, format!("steps {steps}\n").as_bytes()).map_err(|e| format!("save: {e}"))?;
+        }
+        println!("best {}", before.map_or(steps, |best| best.min(steps)));
     }
     if let Some(mixer) = mixer.as_ref() {
         println!("knocks {knocks}");

@@ -15,6 +15,8 @@ The scene, in metres, +y up:
   crate-b a second cube of the same mesh, 0.75 of the size, dropped onto
           crate-a from y = 2.5, placed through a parent node
   post    a tall blue box at x = -4, z = -3, no body
+  goal    a flat blue pad 2 m square at x = -5, z = 5, no body: where the
+          ball is to be rolled
   camera  at (0, 4, 11), tipped down 0.3 radians
   sun     white, 2049 lux (3 W/m2), shining down and across
 """
@@ -136,6 +138,7 @@ def main():
         # above, from +x and +z.
         {"name": "sun", "extensions": {"KHR_lights_punctual": {"light": 0}},
          "rotation": [-0.5, 0.25, 0.0, 0.8291562]},
+        {"name": "goal", "mesh": post, "translation": [-5, 0.02, 5], "scale": [1, 0.02, 1]},
     ]
     (out / "yard.bin").write_bytes(bytes(in_file.data))
     (out / "ground.png").write_bytes(png(64, 64, lambda x, y: (230, 230, 230) if (x // 8 + y // 8) % 2 else (90, 110, 90)))
@@ -145,7 +148,7 @@ def main():
         "extensions": {"KHR_lights_punctual": {"lights": [
             {"type": "directional", "color": [1, 1, 1], "intensity": 2049}]}},
         "scene": 0,
-        "scenes": [{"nodes": [0, 1, 2, 3, 5, 6, 7]}],
+        "scenes": [{"nodes": [0, 1, 2, 3, 5, 6, 7, 8]}],
         "nodes": nodes,
         "cameras": [{"type": "perspective", "perspective": {"yfov": 0.7, "aspectRatio": 16 / 9, "znear": 0.1}}],
         "meshes": meshes,
