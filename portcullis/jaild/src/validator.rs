@@ -625,12 +625,24 @@ fn validate_person_folders(req: &CreateJailRequest, policy: &Policy) -> Result<(
         for home in [format!("/home/{owner}"), format!("/usr/home/{owner}")] {
             let home = std::path::Path::new(&home);
             // In the home, or above it: only this app's own folders.
-            if (src.starts_with(home) || home.starts_with(&src)) && !own_app_folder(home, &src, app_id, recovery) {
+            if (src.starts_with(home) || home.starts_with(&src)) && !own_app_folder(home, &src, app_id, recovery) && !workspace_work(home, &src) {
                 return refuse();
             }
         }
     }
     Ok(())
+}
+
+/// `src` is exactly a workspace's `work` (`.atrium/workspaces/<name>/work`),
+/// which portcullisd mounts read-write into an IDE (`workspace-exec`) only
+/// after the person picked that workspace in it (homes.md §5.3). It is the
+/// workspace's own tree, never one of the person's folders, and nothing above
+/// or beside it qualifies.
+fn workspace_work(home: &std::path::Path, src: &std::path::Path) -> bool {
+    use std::path::Component;
+    let Ok(rel) = src.strip_prefix(home) else { return false };
+    let names: Option<Vec<&str>> = rel.components().map(|c| match c { Component::Normal(n) => n.to_str(), _ => None }).collect();
+    matches!(names.as_deref(), Some([".atrium", "workspaces", name, "work"]) if !name.is_empty() && !name.starts_with('.'))
 }
 
 /// `src` is one of `app_id`'s own folders in `home`, in Personal's
@@ -3377,7 +3389,13 @@ mod tests {
             ("/home/alice/.atrium/apps", MountKind::RwNullfs, false),
             ("/home/alice/Projects", MountKind::RwNullfs, false),
             ("/home/alice/.atrium/apps/../../Projects", MountKind::RwNullfs, false),
-            ("/home/alice/.atrium/workspaces/w/work", MountKind::RwNullfs, false),
+            // A picked workspace's work (an IDE), and nothing near it.
+            ("/home/alice/.atrium/workspaces/w/work", MountKind::RwNullfs, true),
+            ("/home/alice/.atrium/workspaces/w/work/sub", MountKind::RwNullfs, false),
+            ("/home/alice/.atrium/workspaces/w", MountKind::RwNullfs, false),
+            ("/home/alice/.atrium/workspaces", MountKind::RwNullfs, false),
+            ("/home/alice/.atrium/workspaces/.x/work", MountKind::RwNullfs, false),
+            ("/home/alice/.atrium/workspaces/w/../../apps/org.example.mail", MountKind::RwNullfs, false),
             ("/home", MountKind::RwNullfs, false),
             ("/home/bob/Documents", MountKind::RwNullfs, true),
         ] {

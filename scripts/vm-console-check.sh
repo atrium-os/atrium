@@ -310,6 +310,10 @@ V "jls -N name | grep -q '$STAY'" && bad "the app's jails stayed: $(V "jls -N na
 # plant now), or a relaunch stacks on the survivors.
 i=0; while [ $i -lt 20 ] && [ "$(V "mount -p | awk '\$2 ~ \"^/var/lib/atrium/jails/$STAY(/|\$)\"' | wc -l" | tr -d ' ')" != 0 ]; do sleep 2; i=$((i+2)); done
 check "no mount of the app's outlived it, moved ones too" "0" "$(V "mount -p | awk '\$2 ~ \"^/var/lib/atrium/jails/$STAY(/|\$)\"' | wc -l" | tr -d ' ')"
+# Removing the probe tree through the union root left whiteouts for it in
+# alice's overlay. readdir hides them, so a later `rm -rf` of the overlay
+# fails with ENOTEMPTY; with the union unmounted, undelete them by name.
+V "rm -fW /home/alice/.atrium/apps/$STAY/mount-test /home/alice/.atrium/apps/$STAY/rescue"
 press 60 60
 i=0; while [ $i -lt 40 ] && [ "$(V "grep -c 'console-probe: $STAY ->' $B/launcher.log" | tr -d ' ')" -lt 3 ]; do sleep 2; i=$((i+2)); done
 ANS=$(V "grep 'console-probe: $STAY ->' $B/launcher.log | tail -1" | sed 's/.*-> //')

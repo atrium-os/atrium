@@ -147,6 +147,13 @@ impl HandshakeResponse {
     /// Host supports multiview render passes (`FrameOp::SetViewIndex`) and GPU events
     /// (`FrameOp::SetEvent`, `FrameOp::ResetEvent`, `FrameOp::WaitEvents`).
     pub const CAPS_MULTIVIEW_SUBPASS:     u64 = 1 << 25;
+    /// Host renders to, clears, copies and samples the 32-bit-per-channel
+    /// colour formats `R32_SFLOAT`, `R32_UINT`, `R32G32_UINT` and
+    /// `R32G32B32A32_SFLOAT` at full precision, and samples `D32_SFLOAT`
+    /// depth images, without the rest of [`Self::CAPS_FULL_GRAPHICS`].
+    /// The CPU (Tier-2) backend sets it so renderers that keep HDR colour
+    /// and per-pixel ids in such targets run off-card.
+    pub const CAPS_WIDE_COLOR_TARGETS:    u64 = 1 << 26;
 
     /// Resolve the effective [`BackendProfile`] from [`Self::profile`] (sanitized)
     /// or synthesize the default profile for [`Self::backend`] and [`Self::caps`].

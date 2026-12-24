@@ -114,7 +114,7 @@ impl Sharing {
             ParentEvent::Attached { embed } | ParentEvent::Message { embed, .. } | ParentEvent::MessageFd { embed, .. }
             | ParentEvent::Suspended { embed } | ParentEvent::Resumed { embed } | ParentEvent::ChildLost { embed }
             | ParentEvent::Detached { embed } | ParentEvent::FocusOut { embed, .. } | ParentEvent::Dropped { embed }
-            | ParentEvent::Pip { embed, .. } => *embed,
+            | ParentEvent::Pip { embed, .. } | ParentEvent::SceneWire { embed } => *embed,
             ParentEvent::IslandFetch { .. } | ParentEvent::IslandStopped { .. } => return false,
         };
         matches!(self.step, Step::Choosing(e) | Step::Sending(e) if e == embed)

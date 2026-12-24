@@ -135,7 +135,7 @@ V "install -m 0644 /dev/null /etc/atrium/developer-mode; daemon -f -o $B/curia.l
 i=0; while [ $i -lt 60 ] && ! V "grep -q 'launching $CURIA as uid' $LOG"; do sleep 2; i=$((i+2)); done
 sleep 20
 shot apps-0
-press 70 263
+press 70 319                                    # the Apps page
 i=0; while [ $i -lt 40 ] && [ "$(count "access -> $CURIA")" = 0 ]; do sleep 2; i=$((i+2)); done
 L=$(V "grep 'access -> $CURIA' $LOG | tail -1")
 case "$L" in *"for alice: "*" app(s)"*) ok "Curia lists the apps for alice ($(echo "$L" | sed 's/.*: //'))" ;; *) bad "no list: $L / $(V "tail -5 $LOG")" ;; esac
@@ -214,7 +214,7 @@ case "$R" in *"not a launched app"*) ok "root turning a switch: refused" ;; *) b
 L=$(V "grep 'crossings -> $CURIA' $LOG | tail -1")
 case "$L" in *"for alice: 1 persona(s), 0 switch(es) on"*) ok "Curia's Between personas section: Work, all off" ;; *) bad "crossings: $L" ;; esac
 press ${LX:-400} ${LY:-356}                      # close the mailto row
-press 70 301                                     # the Personas page
+press 70 391                                     # the Personas page
 shot persona-0
 press ${CX:-880} ${CY:-484}                      # Turn on: Personal may send links to Work
 i=0; while [ $i -lt 30 ] && [ "$(count "switch for links from personal to work is now on")" = 0 ]; do sleep 2; i=$((i+2)); done

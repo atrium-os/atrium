@@ -699,6 +699,30 @@ product numbers; a game's frame will not be read back at all.
 RADV prints a warning into the test output, which the M2 script first
 miscounted as four tests not run; it now accepts a result on a later line.
 
+### 9.4a On Atrium's own driver, CPU backend
+
+2026-12-24, a cloud container with no GPU: the renderer runs on
+`atrium-vk-icd` with `aqueduct-gpu-host --backend tier2`, the CPU
+rasterizer, and the M1 gate passes **9 of 9** there
+(`sh scripts/ludus-cpu-driver-check.sh`, 4 checks; it builds the host,
+driver and shader compiler, starts the host on a private socket and makes
+that driver the only one the loader sees). The comparison counts are those
+of llvmpipe and the R9700 to within a pixel or two: visibility 17, 2 and 5
+of about 250,000 to 340,000 covered pixels (worst 0.0018%); lighting 9, 172
+and 299 (worst 0.088%); textured 4. The worker carries 300 versions with
+299 frames shown and no pixel seeing differently. Frames take 0.3 to 1.2 s
+at 1280×720: a CPU rasterizer, not a product number.
+
+The driver used to refuse the adapter ("32-bit float colour target"),
+because the CPU backend's profile is not full graphics. What it took is in
+[tier2-renderer.md](tier2-renderer.md) §7.2: 32-bit float and integer
+colour targets with clears in their own format, depth-only passes (the
+shadow map), sampled depth, and a fragment shader that reads a uniform
+block beside its textures. That last one was a compiler ABI fault (the
+block was read from the descriptor table's first bytes), fixed in all
+three shader backends. This is the path the R9700 run will also take
+through the driver; what differs there is the backend.
+
 ### 9.5 M3, first step: on a FreeBSD guest
 
 2026-12-24, girivs-ubuntu, a disposable amd64 FreeBSD 16.0-CURRENT guest
@@ -979,7 +1003,9 @@ a run on the card.
   the renderer at adapter choice ("32-bit float colour target"), because
   that backend does not report the full graphics profile. So the Vulkan
   calls the renderer makes have not been rehearsed against our driver at
-  all. Widening the CPU backend is its own piece of work.
+  all. Widening the CPU backend is its own piece of work. *Done later the
+  same day: the CPU backend now takes the renderer and M1 passes on it,
+  §9.4a.*
 - **What M4 still needs, in order**: the renderer's reference tests on a
   real R9700 through `atrium-vk-icd` and the RDNA4 backend, as a bare
   process, with fixes for what they hit; the worker jail carrying our

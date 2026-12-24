@@ -157,7 +157,10 @@ a fuzz target until the tree has cargo-fuzz).
   under its app folders (`~/.atrium/apps/`, `~/.atrium/persona-apps/`:
   overlays, pane data, recovery stores, all root-made), unless its app id
   is in `apps.files_writers` (the file manager only); rule
-  `apps.person_folder_rw`. An allowlist, so folders the list never named
+  `apps.person_folder_rw`. Also allowed: exactly a workspace's `work`
+  (`~/.atrium/workspaces/<name>/work`), which portcullisd mounts into an
+  IDE after the person picks that workspace (the dev-mode rerun's IDE check
+  found the rule had broken it). An allowlist, so folders the list never named
   (~/Projects) are covered; the source is judged after links are
   resolved where it exists, with no `.` or `..`. Host test (FreeBSD).
   Narrowed after review to the request's own app id: under `apps/` or

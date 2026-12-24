@@ -191,9 +191,10 @@ i=0; while [ $i -lt 60 ] && ! V "grep -q 'is app $WS_ID' $LOG"; do sleep 2; i=$(
 sleep 8
 press 130 88            # Scratch
 shot run-0
-press 400 454           # the project field
+press 735 19            # the Run tab
+press 486 234           # the project field
 typ "gui"
-press 609 454           # Run (a press: purpose APPROVE)
+press 730 234           # Run (a press: purpose APPROVE)
 i=0; while [ $i -lt 60 ] && ! V "jls name | grep -q example_gui"; do sleep 2; i=$((i+2)); done
 V "jls name" | grep -q "example_gui" && ok "Run on the app's button starts it" || bad "gui: $(V "jls name | tr '\n' ' '") $(V "grep -i 'run' $LOG | tail -3")"
 sleep 10
@@ -219,8 +220,9 @@ check "doomed's build is installed" "1" "$(V "test -d /var/lib/atrium/apps/dev.a
 check "and granted" "1" "$(V "grep -c 'dev.alice.doomed.org.example.hello' /var/db/atrium/alice/policy.toml 2>/dev/null | grep -c '[1-9]'")"
 sleep 8                 # the app's list shows doomed (after Scratch)
 press 130 140
+press 562 19            # the Overview tab (Run's was left open)
 press 377 374           # Delete workspace…
-press 347 396           # Delete (a press)
+press 362 210           # Delete, in the card over Uses (a press)
 i=0; while [ $i -lt 30 ] && V "test -d /var/lib/atrium/apps/dev.alice.doomed.org.example.hello"; do sleep 2; i=$((i+2)); done
 check "its dev build is gone" "" "$(V "ls -d /var/lib/atrium/apps/dev.alice.doomed.* 2>/dev/null")"
 check "and its grant" "0" "$(V "grep -c 'dev.alice.doomed' /var/db/atrium/alice/policy.toml 2>/dev/null || true")"

@@ -905,7 +905,14 @@ impl<'f> Lower<'f> {
                         let off = func.output_varying_byte_offset.get(&v.id).copied().unwrap_or(0);
                         at(self, Arg::FsOutColor, off)
                     }
-                    StorageClass::Uniform => at(self, Arg::FsUniforms, 0),
+                    StorageClass::Uniform => {
+                        let base = if func.fs_uniforms_is_descriptor_table() {
+                            atrium_spv_ir::FS_UNIFORMS_UBO_BASE
+                        } else {
+                            0
+                        };
+                        at(self, Arg::FsUniforms, base)
+                    }
                     StorageClass::PushConstant => at(self, Arg::FsPush, 0),
                     other => unsupported(format!("fragment storage class {other:?}")),
                 }

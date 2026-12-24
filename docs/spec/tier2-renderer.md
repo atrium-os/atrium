@@ -637,6 +637,58 @@ about. One source of truth, no duplicated dispatch.
 
 ---
 
+### 7.2 Wide colour targets, depth-only passes and sampled depth
+
+Built 2026-12-24 so a real renderer (Ludus, [ludus.md](ludus.md) §9.4a)
+runs on the CPU backend. The backend advertises `CAPS_WIDE_COLOR_TARGETS`
+([aqueduct-gpu.md](aqueduct-gpu.md)).
+
+- **Target kinds.** Each image records a `TargetKind` from its `VkFormat`:
+  8-bit (the old path), `F32x1` (100), `F32x4` (109), `U32x1` (98/99),
+  `U32x2` (101/102). Its pixel buffer is `width × height × bytes` of that
+  kind, and image-to-buffer copies use the same stride.
+- **Stores.** A pass with any wide attachment takes the scalar scatter
+  only (the rect, span, SIMD and constant-colour fast paths are 8-bit
+  only). A float target stores the shader's f32 lanes, blended in f32
+  with coverage; an integer target stores the lanes' raw bits (the
+  compiler writes `uvec` outputs bit-for-bit into the f32 output slots),
+  never blended. The colour write mask applies to both.
+- **Clears.** `BeginRenderPass`'s extended body (clear words at 12..28,
+  flag `0x100`) and `ClearAttachments` carry the raw 16-byte
+  `VkClearValue`; each attachment takes it in its own format. Colour slot
+  0 is the pass target and slot k the k-th `BindColorAttachments` image;
+  the depth aspect fills the bound depth image inside each rect.
+- **Depth-only passes.** A pass with target id 0 and a depth image bound
+  (a shadow map) rasterizes against a stand-in target of the depth image's
+  size with no colour bytes. A pass that draws nothing into a wide or
+  depth-only target is left as cleared (the legacy full-screen fill is
+  for 8-bit targets only).
+- **Sampled depth.** A depth image bound as a combined image sampler
+  samples as `R32Float`, one f32 a texel.
+- **The table comes from the shader.** Whether a fragment shader gets a
+  descriptor table, takes derivatives, and which image slots it reads come
+  from its own SPIR-V (`Tier2Registry::fs_table_use`), never from the
+  client: the shader calls through the table's pointers, so a client that
+  said "no derivatives" must not make it call through uniform bytes. Every
+  slot it reads holds a valid descriptor (a 1×1 zero texel when nothing is
+  bound), and the no-draw full-screen fill skips shaders that need a table.
+- **Indexed draws** take the same fragment bindings (uniforms, textures,
+  derivatives) and the same effective stencil state as non-indexed ones.
+
+**Fragment uniforms beside the descriptor table.** A fragment shader's
+`uniforms` argument is the descriptor table (80-byte helper table, then a
+16-byte slot per binding at `80 + 16 × binding`) whenever it samples a
+texture or takes a derivative (`Function::fs_uniforms_is_descriptor_table`).
+Its uniform block then sits at `FS_UNIFORMS_UBO_BASE` = 1104, after room
+for 64 slots (`FS_TABLE_MAX_SLOTS_WITH_UBO`); all three backends
+(bespoke x86-64, bespoke arm64, Cranelift) address it there, and the
+daemon copies the block's bytes to that offset. The table always runs a
+whole `maxUniformBufferRange` (16 KiB) past the base, zero beyond the
+bound bytes, since constant-offset uniform loads are not bounded against
+the buffer. A table with more slots than 64 keeps no uniform block (a
+warning), rather than overlapping it. Without the table the block stays
+at offset 0.
+
 ## 8. The rasterizer
 
 The other half of the renderer. Self-contained, no SPIR-V

@@ -182,10 +182,10 @@ press 130 140            # copy (Scratch first, then copy, first, orig)
 shot dup-1
 press 514 119            # Duplicate… (beside Open terminal)
 shot dup-2
-press 400 104            # the name field
+press 488 153            # the name field
 typ "viaapp"
 shot dup-3a
-press 372 220            # Duplicate
+press 382 233            # Duplicate
 i=0; while [ $i -lt 60 ] && ! V "test -f $W/viaapp/.state/workspace.toml"; do sleep 2; i=$((i+2)); done
 shot dup-3
 check "the app's Duplicate makes viaapp" "1" "$(V "grep -c '^name = \"viaapp\"' $W/viaapp/.state/workspace.toml 2>/dev/null")"
