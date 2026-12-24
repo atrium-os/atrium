@@ -5922,6 +5922,189 @@ mod first_cell {
         assert!(count(&w, client) > had);
     }
 
+    /// A thread bound to a notification hears it while it receives
+    /// (kernel spec §6.3a): bits that are there answer the receive
+    /// before a caller that waits, under the kernel's mark and with no
+    /// Reply object used; a signal ends a receive that waits, and what
+    /// arrives is the notification's bits and never a message;
+    /// unbound while it waits, the thread receives on and the signal
+    /// is kept for whoever asks next.
+    #[test]
+    fn a_receiver_hears_the_notification_it_is_bound_to() {
+        use columen_abi::arguments::NO_SLOT;
+        use columen_abi::x86_64::{SECOND, WORDS};
+        use columen_abi::{ObjectType, Rights, NOTIFIED};
+        use columen_kernel::given;
+        let mut w = runs();
+        let client = w.cell.thread;
+        let block = w.cell.from;
+        let slots = w.free(7);
+        let (thread, sched, door, reply) = (slots[0], slots[1], slots[2], slots[3]);
+        let (nine, bell, ring) = (slots[4], slots[5], slots[6]);
+        for (kind, to) in [
+            (ObjectType::Thread, thread),
+            (ObjectType::SchedContext, sched),
+            (ObjectType::Endpoint, door),
+            (ObjectType::Reply, reply),
+            (ObjectType::Notification, bell),
+        ] {
+            let made = w.call(
+                block,
+                Method::UntypedRetype,
+                &[u64::from(kind.raw()), 0, root(to)],
+            );
+            assert_eq!(made, 0, "{kind:?}");
+        }
+        let control = (0..1 << 12)
+            .find(|i| cap(&w.b, *i).is_some_and(|c| c.kind == ObjectType::SchedControl))
+            .unwrap();
+        let space = w.slot(|c| c.kind == ObjectType::AddressSpace);
+        let cnode = w.slot(|c| c.kind == ObjectType::CNode);
+        let send = u64::from(Rights::WRITE.raw());
+        for (on, method, words) in [
+            (
+                control,
+                Method::SchedControlConfigure,
+                vec![root(sched), columen_abi::ENDLESS, 0, 0],
+            ),
+            (thread, Method::ThreadSetSpace, vec![root(space)]),
+            (thread, Method::ThreadSetRoot, vec![root(cnode)]),
+            (thread, Method::ThreadBindSchedContext, vec![root(sched)]),
+            // To call with, badged 9, and to signal with, bit 2.
+            (
+                cnode,
+                Method::CNodeMint,
+                vec![root(door), u64::from(nine), send, 9],
+            ),
+            (
+                cnode,
+                Method::CNodeMint,
+                vec![root(bell), u64::from(ring), send, 4],
+            ),
+            (thread, Method::ThreadBindNotification, vec![root(bell)]),
+        ] {
+            assert_eq!(w.call(on, method, &words), 0, "{method:?}");
+        }
+        // Only a thread is bound.
+        assert_eq!(
+            w.call(sched, Method::ThreadBindNotification, &[root(bell)]),
+            error(Error::BadMethod)
+        );
+        let server = cap(&w.b, thread).unwrap().object;
+        assert_eq!(w.b.kernel.bound_of(server), Ok(Some(SlotAddr::root(bell))));
+        let named = SlotName {
+            cnode: w.b.root,
+            index: thread,
+        };
+        given::give(&mut w.b.kernel, &mut w.hw, named, 0x20_1234, 0x7f_f000).unwrap();
+        let on = |w: &Runs| w.b.kernel.thread_on(0).unwrap();
+        let trap = |w: &mut Runs, trap: Trap, at: (u32, u32), words: &[u64]| {
+            let mut set = vec![
+                (TRAP, trap.raw()),
+                (CAPABILITY, root(at.0)),
+                (SECOND, root(at.1)),
+                (TIMEOUT, u64::MAX),
+                (
+                    HEADER,
+                    MessageInfo::new(0x77, words.len() as u8, 0).unwrap().raw(),
+                ),
+            ];
+            for (n, register) in WORDS.into_iter().enumerate() {
+                set.push((register, words.get(n).copied().unwrap_or(0xdead)));
+            }
+            let (went, _) = w.enter(Entry::Call, CALL_FROM, &set, |_| panic!());
+            assert_eq!(went, Went::Back);
+        };
+        // Status, badge and header of the thread the core has.
+        let has = |w: &mut Runs, thread: Header| {
+            assert_eq!(w.b.kernel.thread_on(0).unwrap(), Some(thread));
+            w.hw.depart(w.b.kernel.mem(), thread).unwrap();
+            let r = w.hw.registers_mut().copied().unwrap();
+            let g = |which: columen_abi::x86_64::Register| r.general[usize::from(which.raw())];
+            (g(TRAP), g(CAPABILITY), g(HEADER))
+        };
+        let message = MessageInfo::new(0x77, 2, 0).unwrap().raw();
+        let free = |w: &Runs| {
+            let r = cap(&w.b, reply).unwrap().object;
+            w.b.kernel.held_by(r).unwrap().is_none()
+        };
+        let waiter = |w: &Runs| {
+            let n = cap(&w.b, bell).unwrap().object;
+            w.b.kernel.waiter_of(n).unwrap()
+        };
+        let bits = |w: &Runs| {
+            let n = cap(&w.b, bell).unwrap().object;
+            n.signalled(w.b.kernel.mem()).unwrap()
+        };
+        assert_eq!(on(&w), Some(client));
+        // No program sends the kernel's mark.
+        assert_eq!(MessageInfo::from_raw(NOTIFIED), None);
+
+        // A signal with nobody there is kept; then the first thread
+        // calls and waits in the queue, and the other has the core.
+        trap(&mut w, Trap::Signal, (ring, 0), &[]);
+        assert_eq!((bits(&w), waiter(&w)), (4, None));
+        trap(&mut w, Trap::Call, (nine, 0), &[61, 62]);
+        assert_eq!(on(&w), Some(server));
+        w.hw.depart(w.b.kernel.mem(), server).unwrap();
+        // Its receive is answered with the bits, though a caller
+        // waits: the caller still waits, the Reply object is free.
+        trap(&mut w, Trap::Recv, (door, reply), &[]);
+        assert_eq!(has(&mut w, server), (0, 4, NOTIFIED));
+        assert!(free(&w) && bits(&w) == 0 && waiter(&w).is_none());
+        assert_eq!(w.b.kernel.can_run(client), Ok(false));
+        // The next receive meets the caller.
+        trap(&mut w, Trap::Recv, (door, reply), &[]);
+        assert_eq!(has(&mut w, server), (0, 9, message));
+        assert!(!free(&w));
+
+        // It answers and waits: the notification holds it. The first
+        // thread, answered, signals: the receive ends with the bits.
+        trap(&mut w, Trap::ReplyRecv, (reply, door), &[]);
+        assert_eq!(on(&w), Some(client));
+        w.hw.depart(w.b.kernel.mem(), client).unwrap();
+        assert_eq!(waiter(&w), Some(server));
+        assert_eq!(w.b.kernel.can_run(server), Ok(false));
+        trap(&mut w, Trap::Signal, (ring, 0), &[]);
+        assert_eq!((bits(&w), waiter(&w)), (0, None));
+        assert!(free(&w) && w.b.kernel.can_run(server) == Ok(true));
+        // The first thread calls again, so that the other has the
+        // core and its registers can be looked at.
+        if on(&w) == Some(client) {
+            w.hw.depart(w.b.kernel.mem(), client).unwrap();
+            trap(&mut w, Trap::Call, (nine, 0), &[61, 62]);
+        }
+        assert_eq!(has(&mut w, server), (0, 4, NOTIFIED));
+
+        // Unbound while it waits: it receives on, the signal is
+        // kept, and a call meets it as a message.
+        trap(&mut w, Trap::Recv, (door, reply), &[]);
+        assert_eq!(has(&mut w, server), (0, 9, message));
+        trap(&mut w, Trap::ReplyRecv, (reply, door), &[]);
+        assert_eq!(on(&w), Some(client));
+        w.hw.depart(w.b.kernel.mem(), client).unwrap();
+        assert_eq!(waiter(&w), Some(server));
+        assert_eq!(
+            w.call(thread, Method::ThreadBindNotification, &[NO_SLOT]),
+            0
+        );
+        assert_eq!(waiter(&w), None);
+        assert_eq!(w.b.kernel.bound_of(server), Ok(None));
+        assert_eq!(w.b.kernel.can_run(server), Ok(false));
+        trap(&mut w, Trap::Signal, (ring, 0), &[]);
+        assert_eq!((bits(&w), w.b.kernel.can_run(server)), (4, Ok(false)));
+        trap(&mut w, Trap::Call, (nine, 0), &[61, 62]);
+        assert_eq!(has(&mut w, server), (0, 9, message));
+        // Bound again, by itself: its next receive has the bits kept.
+        assert_eq!(
+            w.call(thread, Method::ThreadBindNotification, &[root(bell)]),
+            0
+        );
+        w.hw.depart(w.b.kernel.mem(), server).unwrap();
+        trap(&mut w, Trap::ReplyRecv, (reply, door), &[]);
+        assert_eq!(bits(&w), 0);
+    }
+
     /// `Thread.ReadRegisters` and `Thread.WriteRegisters` by the trap
     /// (kernel spec §4.3b): the registers are in the caller's message
     /// buffer. A thread that may run is not read or written, but for

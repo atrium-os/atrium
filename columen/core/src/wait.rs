@@ -531,6 +531,23 @@ impl<M: Mem> Kernel<M> {
         Ok(())
     }
 
+    /// The thread a notification holds as its one waiter, and the
+    /// thread a Reply object holds. For checkers.
+    ///
+    /// # Errors
+    /// As [`Header::waiter`] and [`Header::held`].
+    pub fn waiter_of(&self, notification: Header) -> Result<Option<Header>, Fault> {
+        notification.waiter(&self.mem, self.keys)
+    }
+
+    /// See [`Kernel::waiter_of`].
+    ///
+    /// # Errors
+    /// As [`Header::held`].
+    pub fn held_by(&self, reply: Header) -> Result<Option<Header>, Fault> {
+        reply.held(&self.mem, self.keys)
+    }
+
     /// The address of the notification the thread is bound to
     /// (kernel spec §6.3a).
     ///
