@@ -493,8 +493,9 @@ fn the_specs_prose_names_only_what_exists() {
         known.insert(m.name().into());
         known.insert(format!("{}.{}", m.object().name(), m.name()));
     }
-    // The crate's own types.
-    for item in ["SlotAddr", "BatchEntry", "MessageInfo"] {
+    // The crate's own types, and the flag of a status word.
+    let _: u64 = columen_abi::REPLIED;
+    for item in ["SlotAddr", "BatchEntry", "MessageInfo", "REPLIED"] {
         known.insert(item.into());
     }
     // Not ABI items: CPU instructions, a state of a frame, and names of
