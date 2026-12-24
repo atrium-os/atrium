@@ -547,11 +547,6 @@ pub struct Kernel<M: Mem> {
     /// not state: nought between steps.
     pub(crate) joined: [u8; 64],
     pub(crate) entry: u64,
-    /// The message the call in progress sends, as the thread that
-    /// makes it had it in its registers ([`Kernel::offer`]). Not
-    /// state: taken by the call it was offered for, `None` between
-    /// calls.
-    pub(crate) offered: Option<crate::wait::Message>,
     /// The count of the time counter the kernel was last told.
     pub(crate) time: u64,
     /// How many waits ever had a deadline.
@@ -878,7 +873,6 @@ impl<M: Mem> Kernel<M> {
                 changed: [0; GROUP_WORDS],
                 gained: 0,
                 joined: [0; 64],
-                offered: None,
                 entry: 1,
                 time: 0,
                 timed_waits: 0,

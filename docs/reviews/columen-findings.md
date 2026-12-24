@@ -4102,6 +4102,23 @@ Review of 2de36fe (no High). Asked for and built:
     its own). Not built: capabilities by a trap, the buffer for
     more than six words, the bound notification of `Recv`, a
     badge other than nought through `Mint` in the boot test.
+    **Reviewed 2026-12-24 (of 65d3a56): nothing High.**
+    **C-IPC-1 (Low, the reviewer's; built):** the message was held
+    in a field of the kernel between `offer` and the call that
+    took it, safe only by care. It is an argument of `call_until`,
+    `send_now` and `reply` now and the field is gone.
+    **C-IPC-2 (Medium, the reviewer's; built, not reviewed):**
+    nothing compared message words, and words that reach the wrong
+    thread are a leak. The lockstep harness tags every message with
+    its sender and its number and compares what every thread
+    carries after every step (core spec §4h); six of seven planted
+    faults found, among them the two asked for (a receiver left
+    with the message before, a cancelled caller's words kept); the
+    seventh was a line that did nothing. A thread's words go when
+    its wait ends (`leave_place`), which the check covers.
+    Point 6 has its test at the traps: the server deletes its Reply
+    capability while it holds a caller, and the deleting call is
+    back with the caller able to run and `PeerGone` its answer.
   - **Budgets in the kernel code (mine, 2026-12-23; not
     reviewed).** `docs/spec/columen-core.md` §4f. Words in the
     SchedContext's body and in each core's block; a context out

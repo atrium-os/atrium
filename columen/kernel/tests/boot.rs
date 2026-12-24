@@ -5594,6 +5594,26 @@ mod first_cell {
         assert_eq!(went, Went::Back);
         assert_eq!(has(&mut w, client), (0, 0, header(0), [0; 6]));
         assert_eq!(w.b.kernel.armed(0), Ok(Some(9500)));
+
+        // The Reply object goes while it holds a caller (the review's
+        // sixth point): the server takes a call and deletes its only
+        // capability to the object. The call that deletes is back
+        // with the caller let go: it can run at once and has
+        // `PeerGone`, and none of the words it sent or of anyone's.
+        let (went, _) = trap(&mut w, Trap::Call, (door, 0), &[61, 62], forever);
+        assert_eq!(went, Went::Back);
+        assert_eq!(has(&mut w, server), (0, 0, header(2), [61, 62, 0, 0, 0, 0]));
+        assert_eq!(w.b.kernel.can_run(client), Ok(false));
+        let cnode = w.slot(|c| c.kind == ObjectType::CNode);
+        assert_eq!(w.call(cnode, Method::CNodeDelete, &[u64::from(reply)]), 0);
+        assert_eq!(cap(&w.b, reply), None);
+        assert_eq!(w.b.kernel.can_run(client), Ok(true));
+        assert_eq!(client.message(w.b.kernel.mem()), Ok(None));
+        let (went, _) = trap(&mut w, Trap::Yield, (0, 0), &[], forever);
+        assert_eq!(went, Went::Back);
+        let (status, _, _, words) = has(&mut w, client);
+        assert_eq!(status, error(Error::PeerGone));
+        assert!(!words.contains(&0));
         assert_eq!(w.hw.broken(), None);
     }
 

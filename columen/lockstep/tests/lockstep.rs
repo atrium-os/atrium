@@ -334,6 +334,14 @@ struct Seen {
     met_by_call: u64,
     met_by_recv: u64,
     answered: u64,
+    /// The words of messages (review finding C-IPC-2): a thread found
+    /// with the words of the caller or sender it met, with the words
+    /// of its answer, a queued caller with its own, and a thread
+    /// whose words went when its wait was ended.
+    words_met: u64,
+    words_answered: u64,
+    words_queued: u64,
+    words_gone: u64,
     sent: u64,
     carried_by_call: u64,
     carried_by_recv: u64,
@@ -461,6 +469,11 @@ struct World {
     devices: HashMap<u16, (u16, u64, u8)>,
     /// Whether the generator makes calls that wait.
     ipc: bool,
+    /// The words each thread carries, as the harness has it from who
+    /// met whom: the model has no words. And how many messages were
+    /// made, which every message says of itself.
+    carried: HashMap<u16, columen_core::Message>,
+    messages: u64,
     /// Each endpoint's queue as it was last read: the endpoint's birth
     /// stamp, whether receivers waited, and the threads.
     queues: HashMap<u16, (u64, bool, Vec<u16>)>,
@@ -868,6 +881,8 @@ impl World {
             devices: HashMap::new(),
             ipc: false,
             queues: HashMap::new(),
+            carried: HashMap::new(),
+            messages: 0,
             cored: None,
             used: HashSet::new(),
             place_of: HashMap::new(),
@@ -1291,6 +1306,18 @@ impl World {
         let device_frames =
             |w: &World| w.slots_where(|c| c.is_some_and(|c| w.devices.contains_key(&c.obj.0)));
         let device_before = device_frames(self);
+        // The message a call, an answer or a send of this step
+        // carries: it says who sent it and which message it is, so
+        // that words that reach anyone else are seen.
+        self.messages += 1;
+        let from = match op {
+            Op::Call(t, ..) => u64::from(t.0),
+            _ => u64::MAX,
+        };
+        let tag = columen_core::Message {
+            info: self.messages,
+            words: [from, self.messages, !self.messages, 1, 2, 3],
+        };
         let (m, k) = match op {
             Op::Retype {
                 untyped,
@@ -1752,13 +1779,13 @@ impl World {
                         |p| p == Progress::Done,
                     ),
                     from_kernel(
-                        self.kernel.call(
+                        self.kernel.call_until(
                             self.headers[&t.0],
                             addr(*via),
                             &given,
-                            &taking,
-                            accepts(*accept),
+                            (&taking, accepts(*accept)),
                             *budget,
+                            (columen_core::FOREVER, Some(tag)),
                         ),
                         |p| p == columen_core::Progress::Done,
                     ),
@@ -1793,7 +1820,7 @@ impl World {
                     from_model(self.model.reply(*r, items), |a| {
                         a == columen_model::Answered::Whole
                     }),
-                    from_kernel(self.kernel.reply(self.name(*r), &given), |a| {
+                    from_kernel(self.kernel.reply(self.name(*r), &given, Some(tag)), |a| {
                         a == columen_core::Answered::Whole
                     }),
                 )
@@ -1808,7 +1835,8 @@ impl World {
                         p == Progress::Done
                     }),
                     from_kernel(
-                        self.kernel.send_now(self.name(*via), &given, *budget),
+                        self.kernel
+                            .send_now(self.name(*via), &given, *budget, Some(tag)),
                         |p| p == columen_core::Progress::Done,
                     ),
                 )
@@ -1939,8 +1967,87 @@ impl World {
             self.dump();
             panic!("the model's invariants broke after {op:?}: {v:?}");
         }
+        self.carry(op, &model_before, tag);
         self.compare(&format!("{op:?}"));
         m
+    }
+
+    /// The words every thread carries after a step (review finding
+    /// C-IPC-2), from who met whom in the model: a caller in a queue
+    /// has its own; a receiver that was met has those of the caller
+    /// or the sender; a caller that was answered has the answer's; a
+    /// thread whose wait was ended in any other way has none, and
+    /// neither has a caller once its message is delivered. Any other
+    /// thread has what it had. The kernel's thread objects are read
+    /// and must say the same.
+    fn carry(&mut self, op: &Op, before: &S, tag: columen_core::Message) {
+        let threads = self.threads();
+        let mut next = self.carried.clone();
+        next.retain(|t, _| threads.iter().any(|x| x.0 == *t));
+        let well = |w: &World, t: ObjId| w.model.answer(t).is_some_and(|r| r.is_ok());
+        // The caller a receive of this step met, if it met one.
+        let met = threads.iter().copied().find(|t| {
+            matches!(before.wait_of(*t), Some(Wait::Calling { .. }))
+                && matches!(self.model.wait_of(*t), Some(Wait::Answering { .. }))
+        });
+        for t in threads.iter().copied() {
+            let (b, a) = (before.wait_of(t), self.model.wait_of(t));
+            if b == a {
+                continue;
+            }
+            match (b, a) {
+                (_, Some(Wait::Calling { .. })) => {
+                    assert!(matches!(op, Op::Call(c, ..) if *c == t), "{op:?}");
+                    next.insert(t.0, tag);
+                    self.seen.words_queued += 1;
+                }
+                (_, Some(Wait::Answering { .. })) => {
+                    next.remove(&t.0);
+                }
+                (Some(Wait::Receiving { .. }), None) if well(self, t) => {
+                    assert!(matches!(op, Op::Call(..) | Op::SendNow(..)), "{op:?}");
+                    next.insert(t.0, tag);
+                    self.seen.words_met += 1;
+                }
+                (Some(Wait::Answering { .. }), None) if well(self, t) => {
+                    assert!(matches!(op, Op::Reply(..)), "{op:?}");
+                    next.insert(t.0, tag);
+                    self.seen.words_answered += 1;
+                }
+                (Some(_), None) => {
+                    if next.remove(&t.0).is_some() {
+                        self.seen.words_gone += 1;
+                    }
+                }
+                // It began to wait for something that brings words
+                // or none: what it has stays until then.
+                (_, Some(_)) | (None, None) => {}
+            }
+        }
+        if let (Op::Recv(t, ..), Some(caller)) = (op, met) {
+            if self.model.wait_of(*t).is_none() {
+                let words = self.carried.get(&caller.0).copied();
+                assert!(words.is_some(), "a queued caller without words: {op:?}");
+                match words {
+                    Some(words) => next.insert(t.0, words),
+                    None => next.remove(&t.0),
+                };
+                self.seen.words_met += 1;
+            }
+        }
+        self.carried = next;
+        if self.cored.is_some() {
+            return;
+        }
+        for t in threads {
+            let has = self.headers[&t.0].message(self.kernel.mem()).unwrap();
+            assert_eq!(
+                has,
+                self.carried.get(&t.0).copied(),
+                "the words thread {} carries after {op:?}",
+                t.0
+            );
+        }
     }
 
     /// Everything needed to replay and read a failure.
@@ -4051,7 +4158,9 @@ impl World {
                     .collect();
                 (
                     KernelCall::Reply { reply, item },
-                    Box::new(move |k: &mut K, _: &mut Hw| k.reply(r, &given).map(|_| CP::Done)),
+                    Box::new(move |k: &mut K, _: &mut Hw| {
+                        k.reply(r, &given, None).map(|_| CP::Done)
+                    }),
                     Note::Nothing,
                 )
             }
@@ -4062,7 +4171,7 @@ impl World {
                 let v = self.name(via);
                 (
                     KernelCall::SendNow { via, budget },
-                    Box::new(move |k: &mut K, _: &mut Hw| k.send_now(v, &[], budget)),
+                    Box::new(move |k: &mut K, _: &mut Hw| k.send_now(v, &[], budget, None)),
                     Note::Nothing,
                 )
             }
@@ -4088,7 +4197,7 @@ impl World {
                         &[],
                         (&[], accepts(Accept::ANY)),
                         4,
-                        deadline,
+                        (deadline, None),
                     )
                 }),
                 Note::Nothing,
@@ -8602,6 +8711,10 @@ fn threads_wait_meet_and_answer_alike_in_both() {
         total.met_by_call += s.met_by_call;
         total.met_by_recv += s.met_by_recv;
         total.answered += s.answered;
+        total.words_met += s.words_met;
+        total.words_answered += s.words_answered;
+        total.words_queued += s.words_queued;
+        total.words_gone += s.words_gone;
         total.sent += s.sent;
         total.carried_by_call += s.carried_by_call;
         total.carried_by_recv += s.carried_by_recv;
@@ -8652,6 +8765,17 @@ fn threads_wait_meet_and_answer_alike_in_both() {
     );
     assert!(total.met_by_call > worlds / 4 && total.met_by_recv > worlds / 4);
     assert!(total.answered > worlds / 4 && total.sent > worlds / 8);
+    assert!(
+        total.words_met > worlds / 4
+            && total.words_answered > worlds / 4
+            && total.words_queued > worlds
+            && total.words_gone > 0,
+        "the words of messages: {} met, {} answered, {} queued, {} gone",
+        total.words_met,
+        total.words_answered,
+        total.words_queued,
+        total.words_gone
+    );
     assert!(total.carried_by_call > 0 && total.carried_by_recv > 0);
     assert!(total.carried_by_answer > 0 && total.carried_by_send > 0);
     assert!(total.cancelled > 0, "no wait was ended from outside");

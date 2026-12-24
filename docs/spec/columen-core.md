@@ -1130,16 +1130,24 @@ Kernel spec §6.1.2 "As built by the traps". In `core/src/wait.rs`.
   the lockstep walk `calls_and_receives_with_deadlines_go_alike_in_both`
   compares them.
 - **Words.** A `Message` is a header word and six words
-  (`MESSAGE_WORDS`, the ABI's `REGISTER_WORDS`). The caller of `call_until`,
-  `send_now` or `reply` first hands it over with `Kernel::offer`; a header with
-  bit 63 set is refused. A thread object has seven words for one message
+  (`MESSAGE_WORDS`, the ABI's `REGISTER_WORDS`). `call_until`, `send_now` and
+  `reply` take it as an argument (review finding C-IPC-1: nothing of a message
+  is kept in the kernel between two calls); a header with bit 63 set is
+  refused. A thread object has seven words for one message
   (`MESSAGE_INFO` with bit 63 for "there", `MESSAGE`). A queued caller's message
   is in its own object; the meeting copies it to the receiver's; a reply writes
   it to the caller's only when the answer is no error. `settle` hands it to the
   hardware layer with the answer and clears it, so a later answer without a
   message leaves the registers alone.
-- The model has no words: they are compared by the kernel's own tests and the
-  host test of the traps, not in lockstep.
+- The model has no words. The lockstep harness keeps them itself (review
+  finding C-IPC-2): every message of the waiting worlds says who sent it and
+  which message it is, the harness works out from who met whom in the model
+  what each thread carries, and after every step each thread object is read
+  and must carry exactly that (`World::carry`). The run fails if no receiver
+  was seen with a caller's words, no caller with an answer's, no queued caller
+  with its own, or no thread whose words went with its wait. Seven planted
+  faults, six found; the seventh removed a line that did nothing (the caller's
+  words were cleared twice at a meeting), and the line is gone.
 
 ## 5. Order of building
 

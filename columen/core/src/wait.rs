@@ -690,22 +690,16 @@ impl<M: Mem> Kernel<M> {
         }
     }
 
-    /// The message the next call sends: the header and the words in
-    /// registers of the thread that makes the trap. Taken by the
-    /// [`Kernel::call_until`], [`Kernel::send_now`] or
-    /// [`Kernel::reply`] that follows, whatever becomes of that
-    /// call, and dropped by a receive. A message that is delivered
-    /// goes to the receiving thread's registers with its answer
-    /// ([`crate::Hardware::deliver`]); the kernel reads none of it.
-    ///
-    /// # Errors
-    /// `BadArgument` for a header with bit 63 set.
-    pub fn offer(&mut self, message: Message) -> Result<(), Stop> {
-        if thread::MESSAGE_THERE.get(message.info) != 0 {
-            return Err(Error::BadArgument.into());
+    /// A message as a call may send it: its header has bit 63 clear
+    /// (the kernel's own mark in a thread object). A message that is
+    /// delivered goes to the receiving thread's registers with its
+    /// answer ([`crate::Hardware::deliver`]); the kernel reads none
+    /// of it.
+    fn sendable(message: Option<Message>) -> Result<Option<Message>, Stop> {
+        match message {
+            Some(m) if thread::MESSAGE_THERE.get(m.info) != 0 => Err(Error::BadArgument.into()),
+            other => Ok(other),
         }
-        self.offered = Some(message);
-        Ok(())
     }
 
     /// `Call` on an endpoint, by the thread `caller`: send the message
@@ -741,7 +735,7 @@ impl<M: Mem> Kernel<M> {
         accept: Accept,
         budget: u32,
     ) -> Result<Progress, Stop> {
-        self.call_until(caller, via, items, (into, accept), budget, FOREVER)
+        self.call_until(caller, via, items, (into, accept), budget, (FOREVER, None))
     }
 
     /// [`Kernel::call`] with a deadline, a count of the time counter
@@ -765,10 +759,11 @@ impl<M: Mem> Kernel<M> {
         items: &[(SlotAddr, Give)],
         taking: (&[SlotAddr], Accept),
         budget: u32,
-        until: u64,
+        sent: (u64, Option<Message>),
     ) -> Result<Progress, Stop> {
         let (into, accept) = taking;
-        let message = self.offered.take();
+        let (until, message) = sent;
+        let message = Self::sendable(message)?;
         if until == 0 {
             return Err(Error::BadArgument.into());
         }
@@ -908,7 +903,6 @@ impl<M: Mem> Kernel<M> {
     ) -> Result<Progress, Stop> {
         let ((at, reply), (into, accept)) = (caps, taking);
         // A receive sends nothing.
-        self.offered = None;
         let root = self.thread_root(receiver)?.ok_or(Error::NotConfigured)?;
         let into = pack(into);
         self.may_block(receiver)?;
@@ -941,8 +935,8 @@ impl<M: Mem> Kernel<M> {
                 Ok(badge) => {
                     // What the caller sends goes over with the
                     // capabilities, and is the caller's no longer.
+                    // (`leave_place` clears the caller's.)
                     let message = caller.message(&self.mem)?;
-                    caller.set_message(&mut self.mem, None)?;
                     receiver.set_message(&mut self.mem, message)?;
                     self.leave_place(caller, Waiting::Calling(endpoint))?;
                     self.held_for_answer(caller, held, theirs, &names.into, names.accept)?;
@@ -1008,8 +1002,13 @@ impl<M: Mem> Kernel<M> {
     /// for more than [`MAX_MESSAGE_CAPS`] items or one named twice;
     /// `ReplyUsed` if the Reply object holds no caller; and what
     /// copying or giving away its items is refused for.
-    pub fn reply(&mut self, reply: SlotName, items: &[(SlotName, Give)]) -> Result<Answered, Stop> {
-        let message = self.offered.take();
+    pub fn reply(
+        &mut self,
+        reply: SlotName,
+        items: &[(SlotName, Give)],
+        message: Option<Message>,
+    ) -> Result<Answered, Stop> {
+        let message = Self::sendable(message)?;
         let held = self.written(reply, ObjectType::Reply)?.object;
         if items.len() > MAX_MESSAGE_CAPS {
             return Err(Error::BadArgument.into());
@@ -1077,8 +1076,9 @@ impl<M: Mem> Kernel<M> {
         via: SlotName,
         items: &[(SlotName, Give)],
         budget: u32,
+        message: Option<Message>,
     ) -> Result<Progress, Stop> {
-        let message = self.offered.take();
+        let message = Self::sendable(message)?;
         if items.len() > MAX_MESSAGE_CAPS {
             return Err(Error::BadArgument.into());
         }
@@ -1433,7 +1433,7 @@ mod tests {
             .unwrap();
         w.k.thread_store(t1, thread::WAIT_ROOT_BORN, born).unwrap();
         assert_eq!(
-            w.k.send_now(w.name(ENDPOINT), &[], 5),
+            w.k.send_now(w.name(ENDPOINT), &[], 5, None),
             Err(Stop::Fault(corrupt(t1)))
         );
         w.k = good.clone();
