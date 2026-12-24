@@ -398,10 +398,11 @@ echo "=== Artifex"
 V "install -m 0644 /dev/null /etc/atrium/developer-mode; : > $B/artifex.log; daemon -f -o $B/artifex.log su -m alice -c 'portcullis launch --no-prompt $ART'"
 waitstate "choose=true" 90 && ok "it opens on the workspace chooser ($(state | sed 's/.*choose=true \[\([^]]*\)\].*/\1/'))" || bad "chooser: $(state) $(V "tail -3 $B/artifex.log")"
 shot artifex-0-chooser
-# The row of proj in the chooser (ui.rs: centred 420 wide, rows 48 apart).
+# proj's Allow in the chooser (ui.rs: centred 420 wide, rows 48 apart; only
+# the Allow button at each row's right end takes the press).
 ROW=$(state | sed 's/.*choose=true \[\([^]]*\)\].*/\1/' | tr ',' '\n' | grep -n '^proj$' | cut -d: -f1)
 ROW=$(( ${ROW:-2} - 1 ))
-press 735 $((351 + 48 * ROW))
+press 825 $((380 + 48 * ROW))
 waitstate 'ws=Some("proj")' 60 && ok "a click's press allows proj" || bad "pick: $(state) $(V "grep -i 'pick\|REFUSED' $LOG | tail -2")"
 check "remembered for Artifex" "$ART	proj" "$(V "cat /var/db/atrium/alice/workspace-picks")"
 waitstate 'rows=\[[^]]*hello.c' 20 && ok "its work is the tree" || bad "tree: $(state)"
