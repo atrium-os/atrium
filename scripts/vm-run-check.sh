@@ -199,12 +199,15 @@ i=0; while [ $i -lt 60 ] && ! V "jls name | grep -q example_gui"; do sleep 2; i=
 V "jls name" | grep -q "example_gui" && ok "Run on the app's button starts it" || bad "gui: $(V "jls name | tr '\n' ' '") $(V "grep -i 'run' $LOG | tail -3")"
 sleep 10
 shot run-1
-# frescod's amber frame (ISLAND_COLOR) along the dev window's bottom edge.
+# frescod's amber frame (ISLAND_COLOR) along the dev window's bottom edge:
+# the dev build (a copy of the Workspaces app, 1280x720) fills the screen,
+# so the frame is inside its bottom rows, on screen. Nothing else drawn is
+# that amber (the app's accent is darker).
 amber=$(python3 -I -c "
 from PIL import Image
 im = Image.open('$OUT/run-1.png').convert('RGB')
 w, h = im.size
-hits = sum(1 for x in range(0, min(w, 900), 7) for y in range(590, min(h, 640))
+hits = sum(1 for x in range(0, w, 7) for y in range(max(0, h - 140), h)
            if (lambda p: p[0] > 230 and 180 < p[1] < 230 and 60 < p[2] < 130)(im.getpixel((x, y))))
 print('yes' if hits > 20 else 'no:%d' % hits)
 " 2>&1)

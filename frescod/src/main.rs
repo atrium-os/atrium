@@ -2238,7 +2238,7 @@ pub(crate) fn render_one_frame(
         } else {
             px.strip()
         };
-        chrome::sheet_frames(&mut c, px, &sheets, top_edge);
+        chrome::sheet_frames(&mut c, px, &sheets, top_edge, (screen_w as i32, screen_h as i32));
         live_pills(&mut c, px);
         c.size = (c.size.0.min(screen_w), c.size.1.min(screen_h));
         b.send_chrome(&c);
@@ -2249,7 +2249,7 @@ pub(crate) fn render_one_frame(
     {
         /* Direct mode: no strip, but slots, sheets and a live seat's
          * indicator still get their frame. */
-        chrome::sheet_frames(&mut c, px, &sheets, 0);
+        chrome::sheet_frames(&mut c, px, &sheets, 0, (screen_w as i32, screen_h as i32));
         live_pills(&mut c, px);
         c.size = (c.size.0.min(screen_w), c.size.1.min(screen_h));
         rects.push((c.id, [0, 0, c.size.0 as i32, c.size.1 as i32]));
