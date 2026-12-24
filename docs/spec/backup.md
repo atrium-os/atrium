@@ -1882,7 +1882,8 @@ refused.
 - **The flag.** `tessera_quota_domain_t` takes byte 17 (was pad) as
   `flags`; `TESSERA_QD_RESTORE_ROOT` (0x01) is the only known bit. The
   domain MAC covers the flags byte when it is non-zero, so every record
-  made before keeps its MAC, and verify refuses unknown bits
+  made before keeps its MAC (the tail is a version byte 1, then the
+  flags), and verify refuses unknown bits
   (`core/src/seal.c`, test in `core/tests/test_keygroup.c`).
 - **Marking.** `TESSERA_IOC_QUOTA_GROUP_RESTORE` (`'T'`, 15) is
   QUOTA_GROUP for an empty domain root whose group is adopted (its record's
@@ -1892,13 +1893,23 @@ refused.
   `GROUP_INFO` answers `TESSERA_GROUP_INFO_RESTORE_ROOT` (0x40) on such a
   root.
 - **Taking it.** BK_RESTORE whose target is the domain's root needs the
-  flag. At step 1, after the group checks, under the flush gate and
-  `groups_sx` (that order, as QUOTA_GROUP), it checks the group is adopted,
-  verifies the record, clears the flag and seals it again: the one restore
-  is spent whatever comes of the rest. A folder inside a domain restores as
-  before.
+  flag. Last in step 1, once both groups' keys are open
+  (`tessera_bk_root_claim`), under the flush gate and `groups_sx` (that
+  order, as QUOTA_GROUP and GROUP_ERASE), it checks again that the domain
+  is the job's group's, rooted there, flagged, of an adopted group, then
+  verifies the record, clears the flag and seals it again: no second job and
+  no Start fresh finds it. A job that fails before it puts its first record
+  gives the flag back the same way (a transient EACCES or ENOSPC spends
+  nothing); from the first record on it is spent. Step 5's check under the
+  lock (the domain still in the job's group; an erased group has no domain
+  record) is the same as for folders. The root keeps its mode, birth,
+  owner, group, domain and parent; only its entries come from the version.
+  A folder inside a domain restores as before.
 - **Start fresh.** `TESSERA_IOC_RESTORE_ROOT_CLEAR` (`'T'`, 16, argument
   0) on the root clears it (ENOENT when it isn't set; the group must be
   open). Both new ioctls are unjailed root with PRIV_VFS_ADMIN, and take the
   flush gate themselves.
-- Not yet run: the kmod build and a VM run (with the B4 VM list).
+- Not yet run: the kmod build and a VM run (with the B4 VM list), which
+  must show after a root restore that the root's domain, owner and mode are
+  as before and GROUP_INFO no longer says RESTORE_ROOT, and that a restore
+  stopped before step 5 leaves the flag set.

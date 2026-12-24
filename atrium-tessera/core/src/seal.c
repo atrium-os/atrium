@@ -237,23 +237,27 @@ tessera_key_group_verify(const tessera_group_keys_t *g,
 }
 
 /* The domain fields the MAC covers (§5.4): id, root inode, dedup policy,
- * salt and group, little-endian where wider than a byte; then the flags
- * byte when any flag is set, so a record made before flags existed keeps
- * its MAC, and a set flag can't be added or dropped without the key. */
+ * salt and group, little-endian where wider than a byte; then, when any
+ * flag is set, a tail of its own: a version byte (1) and the flags byte.
+ * A record made before flags existed keeps its MAC, a set flag can't be
+ * added or dropped without the key, and a later field goes after the
+ * version so it can't read as a flag. */
 static int
 domain_mac(const tessera_group_keys_t *g, const tessera_quota_domain_t *d,
     uint8_t out[16])
 {
-	uint8_t m[8 + 8 + 1 + 32 + 8 + 1];
-	size_t n = sizeof(m) - 1;
+	uint8_t m[8 + 8 + 1 + 32 + 8 + 2];
+	size_t n = sizeof(m) - 2;
 
 	put_le64(m, d->domain_id);
 	put_le64(m + 8, d->root_inode_no);
 	m[16] = d->dedup_policy;
 	memcpy(m + 17, d->domain_salt, 32);
 	put_le64(m + 49, d->key_group);
-	if (d->flags != 0)
+	if (d->flags != 0) {
+		m[n++] = 1;
 		m[n++] = d->flags;
+	}
 	return (group_mac(g, "tessera domain record", m, n, out));
 }
 

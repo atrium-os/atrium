@@ -38646,6 +38646,7 @@ struct tessera_bk_job {
 	int                     why;        /* an errno that stopped the walk */
 	int                     full;       /* walk into blobs the disk holds */
 	int                     root;       /* restore: into a waiting domain root */
+	int                     claimed;    /* its one restore, taken by this job */
 	/* Shared with the ioctl, under tessera_bk_mtx. */
 	volatile int            cancel;
 	int                     running;
@@ -39938,6 +39939,64 @@ tessera_bk_restore_target_ok(const tessera_inode_record_t *d, uint32_t ouid,
 	return (ogid != 0 && d->gid == ogid && (d->mode & S_IWGRP) != 0);
 }
 
+/*
+ * A restore into a domain root (backup.md §15.10) claims the root's one
+ * restore: under the flush gate then groups_sx (as QUOTA_GROUP and
+ * GROUP_ERASE), the domain is still the job's group's, rooted at `ino`,
+ * flagged, of an adopted group whose record verifies, and the flag is
+ * cleared and the record sealed again, so no second job and no Start fresh
+ * finds it. `back`: a job that failed before writing any record gives it
+ * back (the flag set and sealed again), so a transient failure doesn't spend
+ * it.
+ */
+static int
+tessera_bk_root_claim(struct tessera_bk_job *j, uint32_t ino, int back)
+{
+	struct tessera_mount *t = j->dst;
+	struct tessera_fs_group *tg;
+	tessera_quota_domain_t *qd;
+	int rc = 0;
+
+	tessera_fs_flush_gate_enter(t);
+	sx_xlock(&t->groups_sx);
+	tessera_fs_groups_refresh(t);
+	qd = tessera_quota_find(t, j->domain);
+	tg = tessera_fs_group_find(t, j->group);
+	if (qd == NULL || tg == NULL || qd->key_group != j->group ||
+	    qd->root_inode_no != ino || !tessera_fs_group_adopted(t, tg))
+		rc = EPERM;
+	else if (!back && (qd->flags & TESSERA_QD_RESTORE_ROOT) == 0)
+		rc = EPERM;
+	else if (!back)
+		rc = tessera_fs_restore_root_take(tg, qd);
+	else if (tg->bad)
+		rc = EINTEGRITY;
+	else if (tg->keys == NULL)
+		rc = EACCES;
+	else if (tessera_domain_verify_group(tg->keys, qd) != TESSERA_OK)
+		rc = EINTEGRITY;
+	else {
+		qd->flags |= TESSERA_QD_RESTORE_ROOT;
+		if (tessera_domain_seal_group(tg->keys, qd) != TESSERA_OK) {
+			qd->flags &= ~TESSERA_QD_RESTORE_ROOT;
+			rc = EIO;
+		}
+	}
+	sx_xunlock(&t->groups_sx);
+	if (rc == 0) {
+		t->quota_dirty = 1;
+		tessera_fs_mark_dirty(t);
+		j->claimed = !back;
+	}
+	tessera_fs_flush_gate_exit(t);
+	if (back && rc != 0)
+		printf("tessera_fs: backup restore of group %ju failed and "
+		    "could not give inode %u back its restore (%d); "
+		    "\"Bring back\" restores into a new folder now\n",
+		    (uintmax_t)j->group, ino, rc);
+	return (rc);
+}
+
 /* Step 1. The policy gets the domain root's owner. */
 static int
 tessera_bk_restore_begin(struct tessera_bk_job *j,
@@ -39998,32 +40057,13 @@ tessera_bk_restore_begin(struct tessera_bk_job *j,
 		ssuite = sg->rec.suite;
 	}
 	sx_xunlock(&s->groups_sx);
-	if (j->root)
-		tessera_fs_flush_gate_enter(t);    /* before groups_sx */
 	sx_xlock(&t->groups_sx);
 	tg = tessera_fs_group_find(t, j->group);
 	if (tg != NULL)
 		tessera_key_group_key_uuid(&tg->rec, t->sb.volume_uuid, ku);
 	rc = (sg == NULL || tg == NULL || timingsafe_bcmp(ku, sku, 16) != 0 ||
 	    tg->rec.suite != ssuite) ? EPERM : 0;
-	/* The root's one restore is taken here, whatever comes of it: after
-	 * the flow no root is a target again (§15.10). */
-	if (rc == 0 && j->root) {
-		qd = tessera_quota_find(t, j->domain);
-		if (qd == NULL || qd->key_group != j->group ||
-		    qd->root_inode_no != dino->inode_no ||
-		    (qd->flags & TESSERA_QD_RESTORE_ROOT) == 0)
-			rc = EPERM;
-		else if (!tessera_fs_group_adopted(t, tg))
-			rc = EPERM;
-		else if ((rc = tessera_fs_restore_root_take(tg, qd)) == 0) {
-			t->quota_dirty = 1;
-			tessera_fs_mark_dirty(t);
-		}
-	}
 	sx_xunlock(&t->groups_sx);
-	if (j->root)
-		tessera_fs_flush_gate_exit(t);
 	if (rc == 0 && (rc = tessera_fs_wctx_group(s, j->group, &j->sw)) != 0)
 		rc = rc == EINTEGRITY ? EINTEGRITY : EACCES;
 	if (rc == 0 && (rc = tessera_fs_wctx_domain(t, j->domain, &j->dw)) != 0)
@@ -40051,6 +40091,9 @@ tessera_bk_restore_begin(struct tessera_bk_job *j,
 		    j->set);
 	if (rc == 0)
 		rc = tessera_bk_recv_take(j->dst, j->group, &j->recv);
+	/* Last, with both groups' keys open: the root's one restore. */
+	if (rc == 0 && j->root)
+		rc = tessera_bk_root_claim(j, (uint32_t)dino->inode_no, 0);
 	return (rc);
 }
 
@@ -40251,12 +40294,23 @@ tessera_bk_restore_run(struct tessera_bk_job *j)
 		if ((step < v.n && i == v.root) || out[i].inode_no == 0)
 			continue;
 		if (i == v.root) {
-			/* The folder keeps its own mode and birth; the rest
-			 * is the version's root. */
+			/* The folder keeps its own mode and birth, and a
+			 * domain root its owner, domain and place too (as
+			 * atrium-volumes made it); the rest is the version's
+			 * root. */
 			out[i].mode = cur.mode;
 			out[i].btime_ns = cur.btime_ns;
 			out[i].gen = cur.gen + 1;
+			if (j->root) {
+				out[i].uid = cur.uid;
+				out[i].gid = cur.gid;
+				out[i].quota_domain = cur.quota_domain;
+				out[i].parent_dir_inode =
+				    cur.parent_dir_inode;
+			}
 		}
+		/* From the first record on, the root's restore is spent. */
+		j->claimed = 0;
 		nput++;
 		if ((tessera_bk_restore_fail_at != 0 &&
 		    nput == tessera_bk_restore_fail_at) ||
@@ -40315,6 +40369,10 @@ out:
 		tessera_fs_flush_gate_exit(t);
 	if (locked)
 		VOP_UNLOCK(j->rvp);
+	if (rc != 0 && j->claimed) {
+		j->claimed = 0;
+		(void)tessera_bk_root_claim(j, ino, 1);
+	}
 	if (out != NULL)
 		zfree(out, M_TESSERA);
 	tessera_version_free(&v);
