@@ -643,7 +643,8 @@ impl State {
             Label::Service(name) => self.service_op(name, op, body, &mut item),
             Label::PrintWorker if op == op::TAKE_PRINT_PIN => self.take_print_pin(body),
             Label::PrintWorker if op == op::TAKE_PRINT_LOGIN => self.take_print_login(body),
-            Label::PrintBroker if (crate::proto::rs_op::FIRST..=crate::proto::rs_op::LAST).contains(&op) => self.restore_op(op, body),
+            Label::Setup if (crate::proto::rs_op::FIRST..=crate::proto::rs_op::LAST).contains(&op) => self.restore_op(op, body),
+            Label::Setup => reply(status::DENIED),
             Label::PrintBroker if op == op::PRINT_LOGIN_GRANT => self.print_login_grant(body),
             Label::PrintBroker if op == crate::proto::ws_op::WS_ASK => match Self::read_ws_ask(body) {
                 Some((label, inner, rest)) => return self.handle(&label, inner, rest),
@@ -687,6 +688,7 @@ impl State {
             },
             Label::PrintWorker => "prelum-ipp".into(),
             Label::PrintBroker => "root".into(),
+            Label::Setup => "setup".into(),
             Label::Workspace { user, persona, workspace } => format!("workspace:{workspace}:{persona}@{user}"),
             Label::Unknown => "unknown".into(),
         };

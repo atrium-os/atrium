@@ -75,7 +75,7 @@ fn begin(s: &mut State, who: &Label, rec: [u8; 32], o: &Old) -> u8 {
 }
 
 fn envelope(s: &mut State, group: u64, bytes: &[u8]) -> (u8, Vec<u8>) {
-    let r = s.handle(&Label::PrintBroker, rs_op::RS_ENVELOPE, &body(|w| { w.raw(&DISK); w.u64(group); w.bytes(bytes); }));
+    let r = s.handle(&Label::Setup, rs_op::RS_ENVELOPE, &body(|w| { w.raw(&DISK); w.u64(group); w.bytes(bytes); }));
     (r.status, r.body.bytes().to_vec())
 }
 
@@ -85,15 +85,17 @@ fn a_new_machine_restores_the_persona_with_the_recovery_key_alone() {
     let d = tempfile::tempdir().unwrap();
     let (mut s, k) = machine(d.path());
 
-    // Root only; the wrong card opens nothing.
+    // Setup's socket only; the wrong card opens nothing.
     assert_ne!(begin(&mut s, &Label::Vestibulum, REC, &o), status::OK);
     assert_ne!(begin(&mut s, &dispensatord(), REC, &o), status::OK);
-    assert_eq!(begin(&mut s, &Label::PrintBroker, [8; 32], &o), status::WRONG_ROOT);
+    // Root on the ordinary socket (any jail's root looks the same there).
+    assert_ne!(begin(&mut s, &Label::PrintBroker, REC, &o), status::OK);
+    assert_eq!(begin(&mut s, &Label::Setup, [8; 32], &o), status::WRONG_ROOT);
     assert_eq!(envelope(&mut s, 7, &o.envelope).0, status::DENIED, "nothing begun");
     assert!(k.lock().unwrap().loaded.is_empty());
 
-    assert_eq!(begin(&mut s, &Label::PrintBroker, REC, &o), status::OK);
-    assert_eq!(begin(&mut s, &Label::PrintBroker, REC, &o), status::DENIED, "one restore at a time");
+    assert_eq!(begin(&mut s, &Label::Setup, REC, &o), status::OK);
+    assert_eq!(begin(&mut s, &Label::Setup, REC, &o), status::DENIED, "one restore at a time");
     {
         let ring = k.lock().unwrap();
         let (_, dk) = ring.loaded.iter().find(|(i, _)| i.key_id == o.disk_key_id && i.uuid == DISK && i.group == 0).unwrap();
@@ -127,16 +129,16 @@ fn a_new_machine_restores_the_persona_with_the_recovery_key_alone() {
     assert!(words.contains("Backup disk"), "{words}");
 
     // Never again here, not even after a restart.
-    assert_eq!(begin(&mut s, &Label::PrintBroker, REC, &o), status::DENIED);
+    assert_eq!(begin(&mut s, &Label::Setup, REC, &o), status::DENIED);
     drop(s);
     let (mut s, _) = machine(d.path());
-    assert_eq!(begin(&mut s, &Label::PrintBroker, REC, &o), status::DENIED);
+    assert_eq!(begin(&mut s, &Label::Setup, REC, &o), status::DENIED);
     // Not even when the stores look gone (not mounted yet, say): the mark
     // the first account left still says no.
     drop(s);
     std::fs::rename(d.path().join("users"), d.path().join("users.away")).unwrap();
     let (mut s, _) = machine(d.path());
-    assert_eq!(begin(&mut s, &Label::PrintBroker, REC, &o), status::DENIED);
+    assert_eq!(begin(&mut s, &Label::Setup, REC, &o), status::DENIED);
 }
 
 #[test]
@@ -144,15 +146,30 @@ fn a_restore_needs_an_envelope_and_ends_when_asked() {
     let o = old_machine();
     let d = tempfile::tempdir().unwrap();
     let (mut s, k) = machine(d.path());
-    assert_eq!(begin(&mut s, &Label::PrintBroker, REC, &o), status::OK);
+    assert_eq!(begin(&mut s, &Label::Setup, REC, &o), status::OK);
     assert_eq!(create(&mut s, "alice", REC), status::DENIED, "no persona to restore yet");
-    assert_eq!(s.handle(&Label::PrintBroker, rs_op::RS_END, &[]).status, status::OK);
+    assert_eq!(s.handle(&Label::Setup, rs_op::RS_END, &[]).status, status::OK);
     assert!(k.lock().unwrap().loaded.is_empty(), "the disk key went with it");
     assert_eq!(envelope(&mut s, 7, &o.envelope).0, status::DENIED);
     // Ended, the machine is a fresh one: an account is made as always,
     // and no restore can begin after it.
     assert_eq!(create(&mut s, "carol", [3; 32]), status::OK);
-    assert_eq!(begin(&mut s, &Label::PrintBroker, REC, &o), status::DENIED);
+    assert_eq!(begin(&mut s, &Label::Setup, REC, &o), status::DENIED);
+}
+
+#[test]
+fn removing_a_restored_persona_removes_its_restored_keys() {
+    let o = old_machine();
+    let d = tempfile::tempdir().unwrap();
+    let (mut s, _) = machine(d.path());
+    assert_eq!(begin(&mut s, &Label::Setup, REC, &o), status::OK);
+    assert_eq!(envelope(&mut s, 7, &o.envelope).0, status::OK);
+    assert_eq!(create(&mut s, "alice", REC), status::OK);
+    let r = s.handle(&Label::Service("atrium-volumes".into()), volume_op::PERSONA_DESTROY, &body(|w| { w.str("alice"); w.str("work"); }));
+    assert_eq!(r.status, status::OK);
+    assert_eq!(r.body.bytes(), 2u32.to_le_bytes(), "the restored folder key and the disk copy");
+    let r = s.handle(&dispensatord(), volume_op::GK_LOAD, &body(|w| { w.str("alice"); w.raw(&DISK); }));
+    assert_eq!(r.body.bytes()[..4], 0u32.to_le_bytes());
 }
 
 #[test]
@@ -163,8 +180,8 @@ fn a_tampered_envelope_or_slot_is_refused() {
     let mut bad = o.slot.clone();
     bad[70] ^= 1;
     let mut t = Old { slot: bad, ..o };
-    assert_eq!(begin(&mut s, &Label::PrintBroker, REC, &t), status::WRONG_ROOT);
+    assert_eq!(begin(&mut s, &Label::Setup, REC, &t), status::WRONG_ROOT);
     t.slot = old_machine().slot;
     // A slot from another old machine's disk key: not this disk's key id.
-    assert_eq!(begin(&mut s, &Label::PrintBroker, REC, &t), status::WRONG_ROOT);
+    assert_eq!(begin(&mut s, &Label::Setup, REC, &t), status::WRONG_ROOT);
 }

@@ -237,6 +237,27 @@ tessera_keyring_get(const uint8_t key_id[16], const uint8_t uuid[16],
 	return (error);
 }
 
+int
+tessera_keyring_restored(const uint8_t key_id[16], const uint8_t uuid[16],
+    uint64_t group, int take)
+{
+	struct tkey *k;
+	int error = EPERM;
+
+	if (ring == NULL)
+		return (EPERM);
+	mtx_lock(&ring_mtx);
+	k = find_locked(key_id);
+	if (k != NULL && memcmp(k->uuid, uuid, 16) == 0 && k->group == group &&
+	    (k->flags & TKEY_LOAD_RESTORED) != 0) {
+		if (take)
+			k->flags &= ~TKEY_LOAD_RESTORED;
+		error = 0;
+	}
+	mtx_unlock(&ring_mtx);
+	return (error);
+}
+
 void
 tessera_keyring_note_gen(const uint8_t key_id[16], uint64_t gen)
 {
@@ -268,7 +289,11 @@ ring_ioctl(struct cdev *dev, u_long cmd, caddr_t data, int fflag,
 
 		if ((fflag & FWRITE) == 0) {
 			error = EBADF;
-		} else if ((l->flags & ~TKEY_LOAD_OLDER_RO) != 0) {
+		} else if ((l->flags & ~(TKEY_LOAD_OLDER_RO |
+		    TKEY_LOAD_RESTORED)) != 0 ||
+		    ((l->flags & TKEY_LOAD_RESTORED) != 0 &&
+		    (l->scope_group == 0 ||
+		    (l->flags & TKEY_LOAD_OLDER_RO) != 0))) {
 			error = EINVAL;
 		} else {
 			mtx_lock(&ring_mtx);

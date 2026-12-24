@@ -30,13 +30,18 @@ struct tkey_load {
 	uint8_t  key[32];
 	uint64_t high_water;          /* §8: lowest generation a mount accepts */
 	uint32_t owner_uid;
-	uint32_t flags;               /* TKEY_LOAD_OLDER_RO or 0 */
+	uint32_t flags;               /* TKEY_LOAD_* or 0 */
 	char     owner_label[32];     /* persona label, NUL-padded */
 };
 /* §8 "Open read-only?": the person verified opening an older copy. The
  * key opens its volume below high_water, and only read-only: a mount that
  * would write is refused with EROFS, whatever its generation. */
 #define TKEY_LOAD_OLDER_RO 0x1u
+/* backup.md §15.7 step 7: a persona's group key restored from a backup
+ * disk onto a new machine. TESSERA_IOC_GROUP_ADOPT may make its group on
+ * a live (not backup) volume once; the adoption uses the mark up. Only for
+ * a group key (scope_group != 0), never with TKEY_LOAD_OLDER_RO. */
+#define TKEY_LOAD_RESTORED 0x2u
 
 struct tkey_id {
 	uint8_t  key_id[16];
@@ -214,6 +219,11 @@ struct tkey_fde_status {
  * vk after deriving its keys. */
 int  tessera_keyring_get(const uint8_t key_id[16], const uint8_t uuid[16],
          uint64_t group, uint8_t vk[32], uint64_t *high_water, uint32_t *flags);
+/* Whether the key for (key_id, uuid, group) was loaded TKEY_LOAD_RESTORED
+ * and not yet used for an adoption: 0, or EPERM. With take, a 0 also
+ * clears the mark, so one restored key adopts one group once. */
+int  tessera_keyring_restored(const uint8_t key_id[16], const uint8_t uuid[16],
+         uint64_t group, int take);
 /* Bumped by every TKEY_LOAD and TKEY_DROP: a mount holding derived group
  * keys looks again when it changes (encryption §5.4, E4.2). */
 uint64_t tessera_keyring_epoch(void);

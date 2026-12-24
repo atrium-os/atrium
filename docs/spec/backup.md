@@ -1680,10 +1680,14 @@ and refuses a group id already present. (d) As designed.
 
 ### 15.8 B4c as built: arcad's half (2026-12-24)
 
-- `rs_op` 0xF0..0xF2 (`arcad/src/server/restore.rs`), from the uid 0
-  label only. arcad runs in a jail and cannot see the host's processes,
-  so "jail 0" is not checked here: the arcad socket reaches no jail where
-  a process runs as root, and setup itself checks the passwd accounts.
+- `rs_op` 0xF0..0xF2 (`arcad/src/server/restore.rs`), only on arcad's
+  setup socket, `/var/run/arca-setup/arcad-setup.sock` (0600, uid 0 peers
+  only, label `Setup`). arcad is jailed and can't tell host root from a
+  jail's root by uid, so reach decides (review): the directory is mounted
+  into arcad's jail alone, and jaild refuses any other jail a mount of it
+  or of a directory above it (`[arca_setup] allow_jails`, rule
+  `arca_setup.not_allowed`, validator test). Root on the ordinary socket
+  is refused. Setup checks the passwd accounts itself.
 - RS_BEGIN takes 1 to 8 slots and the disk's key id, and loads the disk
   key only if a type 4 slot opens with the typed key (WRONG_ROOT
   otherwise). It is refused while a restore runs, while any store exists
@@ -1708,6 +1712,16 @@ and refuses a group id already present. (d) As designed.
   across a restart, and with `users/` gone; tampered and foreign slots.
   Three planted faults (any user or card at V_CREATE, no envelope
   checks, no mark) are each caught.
-- Next: VK_RESTORED and the restored GROUP_ADOPT (kernel mark),
+- Review of the arcad half taken in: every check fails closed (a mark
+  that can't be read, or `users/` that can't be listed, counts as an
+  account); the mark is made with O_EXCL and the directory synced, and
+  only after the import; an import that fails removes the new store
+  again, so setup can retry. Removing a restored persona removes its
+  restored key and disk copy (tested). The kernel's restored mark:
+  `TKEY_LOAD_RESTORED` (group keys only, not with OLDER_RO);
+  `GROUP_ADOPT` on a live volume needs a key uuid other than the
+  volume's and a key carrying the mark, and uses the mark up when the
+  group is made (under the flush gate).
+- Next: VK_RESTORED (arcad loads the restored key with the mark),
   atrium-volumes' empty roots, setup's screens and calls, then the
   restore press after login.

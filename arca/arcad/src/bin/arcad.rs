@@ -248,6 +248,31 @@ fn main() -> ExitCode {
         v => Some(Arc::new(arcad::verify::Sigillum::new(v.unwrap_or_else(|_| "/atrium/sockets/sigillum/sigillumd.sock".into())))),
     };
     let live = Arc::new(AtomicUsize::new(0));
+    // First-boot restore's socket (backup.md §15.8), when its directory is
+    // mounted here: root only, one connection at a time, RS_* only.
+    let setup_sock = std::env::var("ARCA_SETUP_SOCKET").unwrap_or_else(|_| "/var/run/arca-setup/arcad-setup.sock".into());
+    if std::path::Path::new(&setup_sock).parent().is_some_and(|d| d.is_dir()) {
+        let _ = std::fs::remove_file(&setup_sock);
+        match UnixListener::bind(&setup_sock) {
+            Ok(l) => {
+                let _ = std::fs::set_permissions(&setup_sock, std::fs::Permissions::from_mode(0o600));
+                let state = state.clone();
+                std::thread::spawn(move || {
+                    for stream in l.incoming() {
+                        let Ok(stream) = stream else { continue };
+                        if !matches!(portcullis_peer::uid_gid(stream.as_raw_fd()), Ok((0, _))) {
+                            continue;
+                        }
+                        if let Err(e) = arcad::serve_conn_with(stream, &Label::Setup, &state, None) {
+                            eprintln!("arcad: setup connection ended: {:?}", e.kind());
+                        }
+                    }
+                });
+                eprintln!("arcad: setup socket {setup_sock}");
+            }
+            Err(e) => eprintln!("arcad: bind {setup_sock}: {e} (no first-boot restore)"),
+        }
+    }
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         if live.load(Ordering::SeqCst) >= MAX_CONNS {

@@ -44,6 +44,10 @@ pub enum Label {
     /// login grants, and portcullisd, which relays a workspace's asks
     /// (`ws_op::WS_ASK`) after the person's press.
     PrintBroker,
+    /// Root on arcad's setup socket (backup.md §15.8): first-boot setup.
+    /// Only that socket's listener gives it, to a uid 0 peer; the socket's
+    /// directory is mounted into arcad's jail alone (jaild `[arca_setup]`).
+    Setup,
     /// A workspace of a person, as portcullisd relays it (passwords.md
     /// §12.1); never resolved from a uid.
     Workspace { user: String, persona: String, workspace: String },

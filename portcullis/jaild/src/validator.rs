@@ -49,6 +49,7 @@ pub fn validate_create(
     validate_tessera_keys(req, policy)?;
     validate_tessera_backup(req, policy)?;
     validate_vmm(req, policy)?;
+    validate_arca_setup(req, policy)?;
     for m in &req.mounts {
         if is_owned_mount(m, policy) {
             validate_owned_mount(m, req.exec.as_ref())?;
@@ -571,6 +572,29 @@ fn validate_tessera_backup(req: &CreateJailRequest, policy: &Policy) -> Result<(
         rule:   "tessera_backup.not_allowed",
         detail: format!("jail {:?} not in policy.tessera_backup.allow_jails", req.name),
     })
+}
+
+/// arcad's setup socket ([`jaild_policy::ARCA_SETUP_DIR`]) answers the
+/// first-boot restore ops to whoever reaches it, so only the jails
+/// `policy.arca_setup.allow_jails` names (arcad's) may mount it or any
+/// directory above it.
+fn validate_arca_setup(req: &CreateJailRequest, policy: &Policy) -> Result<(), JaildError> {
+    if policy.arca_setup.allow_jails.iter().any(|n| n == &req.name) {
+        return Ok(());
+    }
+    let dir = std::path::Path::new(jaild_policy::ARCA_SETUP_DIR);
+    for m in &req.mounts {
+        let src = std::path::Path::new(&m.source);
+        // Above it or in it. Sources are absolute and checked for `..`
+        // by validate_mount; a relative one ("tmpfs") names no host path.
+        if src.is_absolute() && (dir.starts_with(src) || src.starts_with(dir)) {
+            return Err(JaildError::PolicyViolation {
+                rule:   "arca_setup.not_allowed",
+                detail: format!("jail {:?} may not mount {} (arcad's setup socket)", req.name, m.source),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// `allow.vmm` lets a jail create virtual machines, which reaches vmm.ko's
@@ -2693,6 +2717,33 @@ mod tests {
         assert!(validate_tessera_backup(&req, &p).is_ok());
         // And no class of service may carry it without devices.
         assert!(!without_devices_or_children(&req));
+    }
+
+    #[test]
+    fn arcads_setup_socket_is_mounted_into_arcads_jail_alone() {
+        let mut p = load_sample_policy();
+        assert_eq!(p.arca_setup.allow_jails, vec!["atrium-arcad".to_string()]);
+        let mount = |src: &str| MountSpec { source: src.into(), dest: "x".into(), kind: MountKind::RoNullfs, size_mb: None, owner: None, noexec: false };
+        let mut req = req_default();
+        for bad in ["/var/run/arca-setup", "/var/run/arca-setup/arcad-setup.sock", "/var/run", "/var", "/"] {
+            req.mounts = vec![mount(bad)];
+            assert!(matches!(validate_arca_setup(&req, &p),
+                Err(JaildError::PolicyViolation { rule: "arca_setup.not_allowed", .. })), "{bad}");
+        }
+        // Neighbours are not it.
+        for fine in ["/var/run/atrium/app-registry", "/var/run/arca-setup-not", "/atrium/sockets/arca", "tmpfs"] {
+            req.mounts = vec![mount(fine)];
+            assert!(validate_arca_setup(&req, &p).is_ok(), "{fine}");
+        }
+        // The keyring's allowlist is not this one; this one is.
+        req.mounts = vec![mount("/var/run/arca-setup")];
+        p.tessera_keys.allow_jails.push(req.name.clone());
+        assert!(validate_arca_setup(&req, &p).is_err());
+        p.arca_setup.allow_jails.push(req.name.clone());
+        assert!(validate_arca_setup(&req, &p).is_ok());
+        // And validate_create applies it.
+        p.arca_setup.allow_jails.clear();
+        assert_eq!(rule_of(validate_create(&req, &p)), "arca_setup.not_allowed");
     }
 
     #[test]

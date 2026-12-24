@@ -54,14 +54,31 @@ fn same(a: &[u8], b: &[u8]) -> bool {
 impl State {
     /// Whether any account was ever made by this arcad: a store exists, or
     /// the mark the first V_CREATE leaves.
+    /// Anything that can't be read counts as an account: never "can't
+    /// tell" as empty.
     fn any_account(&self) -> bool {
-        if self.dir.join(CREATED_MARK).exists() || !self.stores.is_empty() {
+        if !self.stores.is_empty() {
             return true;
+        }
+        match std::fs::symlink_metadata(self.dir.join(CREATED_MARK)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return true,
         }
         match std::fs::read_dir(self.dir.join("users")) {
             Ok(mut d) => d.next().is_some(),
             Err(e) => e.kind() != std::io::ErrorKind::NotFound,
         }
+    }
+
+    /// The one-way mark: made once (O_EXCL), then the directory synced.
+    fn mark_created(&self) -> Result<(), Error> {
+        match OpenOptions::new().create_new(true).write(true).mode(0o600).open(self.dir.join(CREATED_MARK)) {
+            Ok(f) => f.sync_all()?,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+            Err(e) => return Err(e.into()),
+        }
+        File::open(&self.dir)?.sync_all()?;
+        Ok(())
     }
 
     fn restore_live(&mut self) -> Option<&mut HeldRestore> {
@@ -164,16 +181,22 @@ impl State {
         first.user == user && recovery.is_some_and(|r| same(r.as_bytes(), held.recovery.as_bytes()))
     }
 
-    /// After V_CREATE made `user`'s store: the mark that ends restores for
-    /// good, then what a restore holds becomes the person's (§15.7 step 5).
+    /// After V_CREATE made `user`'s store: what a restore holds becomes
+    /// the person's (§15.7 step 5), then the mark that ends restores for
+    /// good. If the import fails, the new store goes again, with no mark,
+    /// so setup can begin the restore again.
     pub(super) fn after_create(&mut self, user: &str) -> Result<(), Error> {
-        let mark = self.dir.join(CREATED_MARK);
-        OpenOptions::new().create(true).write(true).truncate(false).mode(0o600).open(&mark)?.sync_all()?;
-        let Some(held) = self.restore.take() else { return Ok(()) };
-        let r = self.import_restore(user, &held);
-        self.restore = Some(held);
-        self.end_restore();
-        r
+        if let Some(held) = self.restore.take() {
+            let r = self.import_restore(user, &held);
+            self.restore = Some(held);
+            self.end_restore();
+            if let Err(e) = r {
+                self.stores.remove(user);
+                let _ = std::fs::remove_dir_all(self.user_dir(user));
+                return Err(e);
+            }
+        }
+        self.mark_created()
     }
 
     fn import_restore(&mut self, user: &str, held: &HeldRestore) -> Result<(), Error> {

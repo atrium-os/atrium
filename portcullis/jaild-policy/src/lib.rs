@@ -65,6 +65,11 @@ pub struct Policy {
     /// Absent = none.
     #[serde(default)]
     pub tessera_backup: TesseraKeysPolicy,
+    /// Which jails may mount arcad's setup socket directory
+    /// ([`ARCA_SETUP_DIR`], backup.md §15.8), or a directory above it.
+    /// Absent = none.
+    #[serde(default)]
+    pub arca_setup: TesseraKeysPolicy,
     /// Which jails may run virtual machines (`allow.vmm`). Absent = none.
     #[serde(default)]
     pub vmm: VmmPolicy,
@@ -1036,6 +1041,10 @@ pub struct MlockPolicy {
     #[serde(default)]
     pub allow_jails: Vec<String>,
 }
+
+/// arcad's setup socket directory: first-boot restore (backup.md §15.8)
+/// reaches arcad only here, from host root, so no other jail may see it.
+pub const ARCA_SETUP_DIR: &str = "/var/run/arca-setup";
 
 /// `[tessera_keys]`: jails that may use /dev/tesserakeys, loading volume
 /// keys into the kernel (tessera-encryption.md §4.3). arcad only.
@@ -2535,6 +2544,7 @@ mod kani_proofs {
             mlock: MlockPolicy::default(),
             tessera_keys: TesseraKeysPolicy::default(),
             tessera_backup: TesseraKeysPolicy::default(),
+            arca_setup: TesseraKeysPolicy::default(),
             vmm: VmmPolicy::default(),
             couriers: None,
             share_servers: None,

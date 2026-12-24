@@ -37306,11 +37306,23 @@ tessera_vop_ioctl_impl(struct vop_ioctl_args *ap)
 		static const uint8_t zero16[16];
 		if (vp->v_type != VDIR)
 			return (ENOTDIR);
-		if ((tmp_->sb.feature_flags & TESSERA_FEATURE_BACKUP) == 0 ||
-		    memcmp(a->key_uuid, zero16, 16) == 0 || a->pad != 0)
+		if (memcmp(a->key_uuid, zero16, 16) == 0 || a->pad != 0)
 			return (EINVAL);
-		return (tessera_fs_group_make(tmp_, vp, a->key_id, a->group_id,
-		    a->suite, a->key_uuid));
+		/* A live volume (backup.md §15.7 step 7): only a persona's key
+		 * restored from a backup disk, with its old key uuid, once. */
+		int live = (tmp_->sb.feature_flags & TESSERA_FEATURE_BACKUP) == 0;
+		if (live && (memcmp(a->key_uuid, tmp_->sb.volume_uuid, 16) == 0 ||
+		    tessera_keyring_restored(a->key_id, tmp_->sb.volume_uuid,
+		    a->group_id, 0) != 0))
+			return (EPERM);
+		int aerr = tessera_fs_group_make(tmp_, vp, a->key_id,
+		    a->group_id, a->suite, a->key_uuid);
+		/* Under the flush gate (a VDIR ioctl): no second adoption
+		 * runs between the check and here. */
+		if (aerr == 0 && live)
+			(void)tessera_keyring_restored(a->key_id,
+			    tmp_->sb.volume_uuid, a->group_id, 1);
+		return (aerr);
 	}
 	case TESSERA_IOC_SET_RK_SLOT: {
 		/* On the root directory only, so it runs under the flush gate

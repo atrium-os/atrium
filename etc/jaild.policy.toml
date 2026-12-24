@@ -878,6 +878,15 @@ allow_jails = ["atrium-horreumd"]
 
 
 # ---------------------------------------------------------------
+# arcad's setup socket directory, /var/run/arca-setup (backup.md §15.8):
+# first-boot restore reaches arcad only there, from host root. arcad's jail
+# alone may mount it, or any directory above it.
+# ---------------------------------------------------------------
+[arca_setup]
+allow_jails = ["atrium-arcad"]
+
+
+# ---------------------------------------------------------------
 # Virtual machines (allow.vmm, registered by vmm.ko). A jail with it may
 # create VMs through /dev/vmmctl; jaild loads vmm.ko for the first one
 # (kernel-hardening.md §2). For the Vaahana runtime that runs Linux apps in
