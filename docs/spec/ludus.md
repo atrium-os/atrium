@@ -953,7 +953,9 @@ for the 5 s before the game (peak 0) and then held the knock (peak 27859
 of 32767; power at 180 Hz 330 times the most at 60, 500, 1000 and
 3000 Hz): `sound ok`. That run's guest gate ended 25 ok, 1 failed: the
 in-guest check of the game's own two lines named an awk variable `system`,
-which FreeBSD's awk refuses; renamed since. Still owed: cooked sound clips: the cooker has no sound
+which FreeBSD's awk refuses; renamed since. The rerun at `e5f9a1f`
+(`sound-2`) passed whole: 12 host checks and 26 in the guest, with the
+same figures from the device's copy. Still owed: cooked sound clips: the cooker has no sound
 format, so a title's recorded sounds are owed with the content pipeline.
 
 ## 10. Where it will not work
