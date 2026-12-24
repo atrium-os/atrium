@@ -849,6 +849,63 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(())
     }
 
+    /// A lent SchedContext and the Reply objects it is lent through
+    /// (kernel spec §6.2): the chain from the SchedContext is as long
+    /// as its depth says, every Reply object in it names the
+    /// SchedContext and holds a caller that waits for its answer
+    /// there, and a Reply object that names a SchedContext is in
+    /// that one's chain.
+    fn check_lent(&self, id: ObjId, o: &Obj) -> Check {
+        let bad = Err(Violation::Thread(id));
+        let is_sched = o.kind == Some(Kind::SchedContext);
+        let is_reply = o.kind == Some(Kind::Reply);
+        if (!is_sched && !is_reply && o.lent.is_some())
+            || (!is_reply && o.outer.is_some())
+            || (!is_sched && o.depth != 0)
+        {
+            return bad;
+        }
+        let chain = |sched: ObjId, s: &Obj| -> Option<(usize, bool)> {
+            let (mut found, mut has) = (0usize, false);
+            let mut at = s.lent;
+            while let Some((reply, born)) = at {
+                let r = self.objs.get(usize::from(reply.0))?;
+                let named = r.kind == Some(Kind::Reply)
+                    && r.born == born
+                    && r.lent == Some((sched, s.born));
+                let (caller, stamp) = r.holds?;
+                let c = self.objs.get(usize::from(caller.0))?;
+                let waits = c.born == stamp
+                    && matches!(c.wait, Some(Wait::Answering { reply: at, .. }) if at == (reply, born));
+                if !named || !waits || found >= usize::from(crate::MAX_LEND_DEPTH) {
+                    return None;
+                }
+                found += 1;
+                has |= reply == id;
+                at = r.outer;
+            }
+            Some((found, has))
+        };
+        if is_sched {
+            let Some((found, _)) = chain(id, o) else {
+                return bad;
+            };
+            if found != usize::from(o.depth) || (o.lent.is_some() && o.caps == 0) {
+                return bad;
+            }
+        }
+        if let (true, Some((sched, born))) = (is_reply, o.lent) {
+            let Some(s) = self.objs.get(usize::from(sched.0)) else {
+                return bad;
+            };
+            let live = s.kind == Some(Kind::SchedContext) && s.born == born;
+            if !live || !chain(sched, s).is_some_and(|(_, has)| has) {
+                return bad;
+            }
+        }
+        Ok(())
+    }
+
     /// A thread and its SchedContext name each other; a thread's revoke
     /// is a revoke in progress that names the thread, and the thread can
     /// run.
@@ -876,6 +933,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 return bad;
             }
         }
+        self.check_lent(id, o)?;
         // A deadline is a waiting thread's, for as long as it waits
         // (kernel spec §8.1), whatever it waits in.
         // And the count at which a SchedContext that is out of time

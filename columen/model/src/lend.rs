@@ -1,0 +1,198 @@
+//! Lending a SchedContext over a call (kernel spec §6.2).
+//!
+//! A server thread with no SchedContext of its own is *passive*: it
+//! runs on the time of whoever calls it.
+//!
+//! - **A meeting lends.** Where a call, or a fault's report, meets a
+//!   receiver that has no SchedContext and the caller has one, the
+//!   SchedContext is bound to the receiver. A receiver with its own
+//!   keeps to it and nothing moves. A message sent without a call
+//!   lends nothing.
+//! - **The Reply object remembers.** The SchedContext names the Reply
+//!   object through which it reached the thread that has it, and that
+//!   Reply object names the one before: a chain of passive servers is
+//!   a stack threaded through the Reply objects that hold their
+//!   callers, at most [`MAX_LEND_DEPTH`] deep. A call that would lend
+//!   deeper is the caller's error, `TooDeep`.
+//! - **It goes back when the Reply object lets its caller go**, however
+//!   that comes about: an answer, the caller's deadline, a suspension,
+//!   the Reply object or the endpoint going. The SchedContext is taken
+//!   from whichever thread has it, in that step, and bound to that
+//!   caller. If servers further along the chain had it, their Reply
+//!   objects forget it in the same step: the depth bounds that work.
+//!   Those servers stop until they are given time.
+//! - **A caller that cannot take it back** (it is gone, or was given
+//!   another meanwhile) leaves the SchedContext bound to no thread,
+//!   with whatever time it has left; whoever holds its capability
+//!   with the write right may bind it again once no Reply object
+//!   names it.
+//! - **Unbinding or destroying a lent SchedContext** ends the call of
+//!   the thread it was first lent by, which brings it back, and then
+//!   takes it from that thread: nobody keeps another's time by having
+//!   been called.
+//! - Names are kept with birth stamps, as everywhere: a Reply object
+//!   made later in the same place is not the one the SchedContext
+//!   named (review finding C-L-2).
+
+use crate::state::{Error, Kind, ObjId, State};
+
+/// The most passive servers one SchedContext is lent through at once.
+pub const MAX_LEND_DEPTH: u8 = 8;
+
+impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
+    /// Whether the call of `caller` may meet `receiver`: `TooDeep` if
+    /// the meeting would lend the caller's SchedContext deeper than
+    /// it goes.
+    pub(crate) fn lend_fit(&self, caller: ObjId, receiver: ObjId) -> Result<(), Error> {
+        if self.obj(receiver)?.sched.is_some() {
+            return Ok(());
+        }
+        let Some((sched, _)) = self.obj(caller)?.sched else {
+            return Ok(());
+        };
+        if self.obj(sched)?.depth >= MAX_LEND_DEPTH {
+            return Err(Error::TooDeep);
+        }
+        Ok(())
+    }
+
+    /// The call of `caller` has met `receiver`, and `reply` holds the
+    /// caller: a receiver without a SchedContext has the caller's
+    /// from now until that Reply object lets the caller go.
+    pub(crate) fn lend(
+        &mut self,
+        caller: ObjId,
+        receiver: ObjId,
+        reply: (ObjId, u64),
+    ) -> Result<(), Error> {
+        let to = *self.obj(receiver)?;
+        if to.sched.is_some() {
+            return Ok(());
+        }
+        let Some((sched, born)) = self.obj(caller)?.sched else {
+            return Ok(());
+        };
+        let s = *self.obj(sched)?;
+        let depth = s
+            .depth
+            .checked_add(1)
+            .filter(|d| *d <= MAX_LEND_DEPTH)
+            .ok_or(Error::Internal)?;
+        // The caller's deadline stays on the timer of the core its
+        // time was on.
+        let c = self.obj_mut(caller)?;
+        c.sched = None;
+        c.timed = s.core;
+        self.obj_mut(receiver)?.sched = Some((sched, born));
+        let o = self.obj_mut(sched)?;
+        o.sched = Some((receiver, to.born));
+        o.lent = Some(reply);
+        o.depth = depth;
+        let r = self.obj_mut(reply.0)?;
+        r.lent = Some((sched, born));
+        r.outer = s.lent;
+        Ok(())
+    }
+
+    /// The Reply object `reply` lets its caller go: a SchedContext
+    /// lent through it is taken from whoever has it and bound to
+    /// `caller`, if that thread can have it. Reply objects further
+    /// along the chain forget it.
+    pub(crate) fn unlend(&mut self, reply: ObjId, caller: Option<ObjId>) -> Result<(), Error> {
+        let r = *self.obj(reply)?;
+        let Some((sched, born)) = r.lent else {
+            return Ok(());
+        };
+        let s = *self.obj(sched)?;
+        if s.kind != Some(Kind::SchedContext) || s.born != born {
+            return Err(Error::Internal);
+        }
+        let (mut at, mut depth, mut found) = (s.lent, s.depth, false);
+        for _ in 0..MAX_LEND_DEPTH {
+            let Some((top, stamp)) = at else {
+                break;
+            };
+            let t = *self.obj(top)?;
+            if t.kind != Some(Kind::Reply) || t.born != stamp || t.lent != Some((sched, born)) {
+                return Err(Error::Internal);
+            }
+            let x = self.obj_mut(top)?;
+            x.lent = None;
+            x.outer = None;
+            depth = depth.checked_sub(1).ok_or(Error::Internal)?;
+            at = t.outer;
+            if top == reply {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return Err(Error::Internal);
+        }
+        if let Some((holder, _)) = s.sched {
+            // As for a thread whose SchedContext is unbound.
+            self.give_up(holder)?;
+            let h = self.obj_mut(holder)?;
+            h.sched = None;
+            h.timed = s.core;
+        }
+        let o = self.obj_mut(sched)?;
+        o.sched = None;
+        o.lent = at;
+        o.depth = depth;
+        let Some(caller) = caller else {
+            return Ok(());
+        };
+        let c = *self.obj(caller)?;
+        if c.kind == Some(Kind::Thread) && c.caps != 0 && !c.dying && c.sched.is_none() {
+            self.obj_mut(caller)?.sched = Some((sched, born));
+            self.obj_mut(sched)?.sched = Some((caller, c.born));
+            self.woke(caller)?;
+        }
+        Ok(())
+    }
+
+    /// A lent SchedContext is called back: the call of the thread it
+    /// was first lent by ends with `Cancelled`, which returns it.
+    pub(crate) fn recall(&mut self, sched: ObjId) -> Result<(), Error> {
+        let mut at = self.obj(sched)?.lent;
+        let mut first = None;
+        for _ in 0..MAX_LEND_DEPTH {
+            let Some((reply, _)) = at else {
+                break;
+            };
+            first = Some(reply);
+            at = self.obj(reply)?.outer;
+        }
+        let Some(first) = first else {
+            return Ok(());
+        };
+        let (owner, _) = self.obj(first)?.holds.ok_or(Error::Internal)?;
+        self.cancel_wait(owner, Error::Cancelled)?;
+        if self.obj(sched)?.lent.is_some() {
+            return Err(Error::Internal);
+        }
+        Ok(())
+    }
+
+    /// How deep the SchedContext is lent, and the Reply object through
+    /// which it reached the thread that has it. For checkers.
+    #[must_use]
+    pub fn lent_of(&self, sched: ObjId) -> Option<(u8, ObjId)> {
+        let s = self.objs.get(usize::from(sched.0))?;
+        if s.kind != Some(Kind::SchedContext) {
+            return None;
+        }
+        s.lent.map(|(reply, _)| (s.depth, reply))
+    }
+
+    /// The SchedContext lent through the Reply object. For checkers.
+    #[must_use]
+    pub fn lent_through(&self, reply: ObjId) -> Option<ObjId> {
+        let r = self.objs.get(usize::from(reply.0))?;
+        if r.kind != Some(Kind::Reply) {
+            return None;
+        }
+        r.lent.map(|(sched, _)| sched)
+    }
+}

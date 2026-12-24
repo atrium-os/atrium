@@ -70,6 +70,10 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// The last capability to a thread or a SchedContext is gone: the two
     /// let go of each other, and the thread's revoke is given up.
     pub(crate) fn detach_thread(&mut self, id: ObjId) -> Result<(), Error> {
+        // A SchedContext that is lent comes back first.
+        if self.obj(id)?.kind == Some(Kind::SchedContext) {
+            self.recall(id)?;
+        }
         let o = *self.obj(id)?;
         let thread = match o.kind {
             Some(Kind::Thread) => Some(id),
@@ -409,7 +413,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let tcap = self.written(thread, Kind::Thread)?;
         let scap = self.written(sched, Kind::SchedContext)?;
         let (t, s) = (*self.obj(tcap.obj)?, *self.obj(scap.obj)?);
-        if t.sched.is_some() || s.sched.is_some() {
+        if t.sched.is_some() || s.sched.is_some() || s.lent.is_some() {
             return Err(Error::AlreadyMapped);
         }
         self.obj_mut(tcap.obj)?.sched = Some((scap.obj, s.born));
@@ -426,7 +430,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// if it is bound to no thread.
     pub fn unbind_sched(&mut self, sched: SlotRef) -> Result<(), Error> {
         let scap = self.written(sched, Kind::SchedContext)?;
-        if self.obj(scap.obj)?.sched.is_none() {
+        let s = self.obj(scap.obj)?;
+        if s.sched.is_none() && s.lent.is_none() {
             return Err(Error::NotMapped);
         }
         self.detach_thread(scap.obj)
