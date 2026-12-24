@@ -225,6 +225,17 @@ impl<M: Mem> Kernel<M> {
         self.block_word(self.block(core)?, cb::EARLY)
     }
 
+    /// By how many counts the earliest of them came before its
+    /// count. A hypervisor's timer may come a little early; one that
+    /// runs at another rate than the kernel was told comes early by
+    /// a part of what it was set for.
+    ///
+    /// # Errors
+    /// A fault if there is no such core.
+    pub fn early_by(&self, core: u32) -> Result<u64, Fault> {
+        self.block_word(self.block(core)?, cb::EARLY_BY)
+    }
+
     fn timer_insert(&mut self, core: u32, t: Header) -> Result<(), Fault> {
         let block = self.block(core)?;
         let mut timers = Timers { k: self, block };
@@ -379,9 +390,16 @@ impl<M: Mem> Kernel<M> {
         // timer that runs at another rate than the kernel was told
         // shows here (review finding C-T-9).
         let floor = self.block_word(own, cb::FLOOR)?;
-        if floor.checked_sub(1).is_some_and(|first| self.time < first) {
+        if let Some(by) = floor
+            .checked_sub(1)
+            .and_then(|first| first.checked_sub(self.time))
+            .filter(|by| *by != 0)
+        {
             let early = self.block_word(own, cb::EARLY)?.saturating_add(1);
             self.set_block_word(own, cb::EARLY, early)?;
+            if by > self.block_word(own, cb::EARLY_BY)? {
+                self.set_block_word(own, cb::EARLY_BY, by)?;
+            }
         }
         self.set_block_word(own, cb::FLOOR, 0)?;
         self.set_block_word(own, cb::ARMED, 0)?;

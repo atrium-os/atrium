@@ -287,8 +287,11 @@ check "the kernel says how threads get a core" 1,1 \
 # took away in between.
 check "time without an end is counted for each core, and only the program's own is left" 1 \
     "$(has '^columen: TEST time without an end is in 1 on core 0; no more$')"
-check "no interrupt of a timer came before the count it was set for" 1 \
-    "$(has '^columen: TEST 0 interrupts of a timer came before the count it was set for$')"
+# Under a hypervisor a timer may come a little before its count, and
+# the kernel sets it again; early by a part of the wait is a timer
+# that runs at another rate than the kernel believes.
+check "no interrupt of a timer came before the count it was set for by more than a hair" 1 \
+    "$(has '^columen: TEST no timer came early by more than a 4096th of a second$')"
 a="$(where '^columen: TEST core 1 runs a thread from its queue$')"
 b="$(where '^COLUMEN-TEST second-core-runs ok$')"
 c="$(where '^columen: TEST core 1 runs no thread any more, and waits$')"
@@ -592,8 +595,8 @@ check "a thread that never yields loses its core by it, on this core and on anot
 check "nothing of the program failed" 0,1 "$(has 'FAILED'),$(has '^COLUMEN-TEST last-call ok$')"
 # The rate the boot measured is the timer's: a timer that counts
 # faster than the kernel believes interrupts early (C-T-9).
-check "no interrupt of the timer that counts down came before the count it was set for" 1 \
-    "$(has '^columen: TEST 0 interrupts of a timer came before the count it was set for$')"
+check "no interrupt of the timer that counts down came before the count it was set for by more than a hair" 1 \
+    "$(has '^columen: TEST no timer came early by more than a 4096th of a second$')"
 check "and the machine did not stop" 0 "$(has '^columen: STOP')"
 
 # A core that keeps the kernel's lock: the last processor takes it
