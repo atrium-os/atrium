@@ -3138,6 +3138,7 @@ mod first_cell {
         pages(LOW + 0x4000, 5, To::Write);
         pages(first::TRAP_PAGE, 1, To::Run);
         pages(first::SEED, 1, To::Write);
+        pages(first::RATE, 1, To::Read);
         pages(first::INFO, 1, To::Read);
         pages(first::STACK, 16, To::Write);
         let found = reachable(&m.memory, top);
@@ -3292,6 +3293,16 @@ mod first_cell {
         assert_eq!(h.boot_core, 0);
         assert_eq!(h.time_hz, 3_000_000_000);
         assert_eq!(h.lost, b.facts.lost);
+        // The rate page says the same rate, as a multiplier that
+        // makes a second of a second's counts; it is where the list
+        // says and nowhere to be written.
+        let (_, rate_page) = at(first::RATE);
+        let rate = columen_abi::rate::Rate::read(|n| m.memory.load(rate_page.phys + n as u64 * 8))
+            .unwrap();
+        assert_eq!(rate, columen_abi::rate::Rate::of(h.time_hz).unwrap());
+        assert_eq!((rate.version, rate.offset, rate.hz), (2, 0, h.time_hz));
+        assert_eq!(rate.nanoseconds(3 * h.time_hz), 2_999_999_999);
+        assert!((5..512).all(|n| m.memory.load(rate_page.phys + n * 8) == 0));
 
         // The root CNode holds the blocks, what the list names, and
         // nothing else; what the header calls empty is.
@@ -3340,9 +3351,12 @@ mod first_cell {
                 What::IommuControl => ObjectType::IommuControl,
                 What::IrqControl => ObjectType::IrqControl,
                 What::PageTable => ObjectType::PageTable,
-                What::Image | What::Stack | What::Info | What::TrapPage | What::Seed => {
-                    ObjectType::Frame
-                }
+                What::Image
+                | What::Stack
+                | What::Info
+                | What::TrapPage
+                | What::Seed
+                | What::Rate => ObjectType::Frame,
             };
             assert_eq!(c.kind, kind, "{o:?}");
             let slot = b
@@ -3378,7 +3392,7 @@ mod first_cell {
                 assert_eq!(sealed, !f.write, "{o:?}: sealed unless it is written");
                 match what {
                     What::Seed | What::Stack => assert!(f.write && !sealed),
-                    What::Info => assert!(sealed && !f.write && !f.run),
+                    What::Info | What::Rate => assert!(sealed && !f.write && !f.run),
                     What::TrapPage => assert!(sealed && f.run),
                     _ => {}
                 }
@@ -3400,6 +3414,7 @@ mod first_cell {
             What::IommuControl,
             What::IrqControl,
             What::Info,
+            What::Rate,
             What::TrapPage,
             What::Seed,
             What::Stack,

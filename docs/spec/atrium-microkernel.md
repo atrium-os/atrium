@@ -1970,7 +1970,7 @@ current period. The compositor and audio get guaranteed budgets. Laminar's contr
 Moderamen's game mode become user-space policy that sets budgets and priorities. The
 kernel has no tick: each core's timer is set for its next real deadline.
 
-### 8.1 Time for programs: a design note (2026-12-23; reviewed, no High; built for `Wait` in the model, the kernel code and the hardware layer)
+### 8.1 Time for programs: a design note (2026-12-23; reviewed, no High; built for `Wait` in the model, the kernel code and the hardware layer; the rate page built 2026-12-24)
 
 Shankar asked what a program that needs timing gets from the kernel. This is the
 proposal, to be reviewed before the clock is built. It adds no object type.

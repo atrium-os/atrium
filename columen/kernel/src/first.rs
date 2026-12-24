@@ -20,6 +20,8 @@
 //! - a page of random words at [`SEED`], to be read and written, in
 //!   a frame that is not sealed and has this one capability: the
 //!   root task takes the words, overwrites them and deletes it;
+//! - the rate page at [`RATE`], sealed and to be read, where the
+//!   kernel knows how often the time counter counts;
 //! - the boot information at [`INFO`], sealed and to be read;
 //! - the stack below [`STACK_TOP`], with nothing mapped under it.
 //!
@@ -47,6 +49,8 @@ pub const IMAGE_HIGH: u64 = 0x4000_0000;
 pub const TRAP_PAGE: u64 = 0x4000_0000;
 /// Where the page of random words is.
 pub const SEED: u64 = 0x4000_2000;
+/// Where the rate page is.
+pub const RATE: u64 = 0x4003_e000;
 /// Where the boot information is.
 pub const INFO: u64 = 0x4004_0000;
 /// The most the boot information takes, as a power of two of bytes.
@@ -71,7 +75,8 @@ const TABLE_SPAN: u64 = 1 << 21;
 const BUDGET: u32 = 1 << 16;
 
 const _: () = assert!(TRAP_PAGE == IMAGE_HIGH && SEED > TRAP_PAGE + PAGE);
-const _: () = assert!(INFO >= SEED + 2 * PAGE && INFO.is_multiple_of(1 << INFO_MOST_BITS));
+const _: () = assert!(RATE >= SEED + 2 * PAGE);
+const _: () = assert!(INFO >= RATE + 2 * PAGE && INFO.is_multiple_of(1 << INFO_MOST_BITS));
 const _: () = assert!(STACK >= INFO + (1 << INFO_MOST_BITS) + PAGE);
 const _: () = assert!(STACK.is_multiple_of(1 << STACK_BITS) && STACK_TOP <= TRAP_PAGE + (2 << 20));
 
@@ -486,6 +491,20 @@ pub fn build<M: Mem, F: File + ?Sized, H: Hardware>(
             .unwrap_or(0))
     })?;
     b.frame(STACK_BITS, STACK, Use::Write, What::Stack, |_| Ok(0))?;
+    // The rate page: what turns the time counter's count into
+    // nanoseconds (kernel design §8.1). Sealed, so no capability to
+    // it maps it to be written. A counter whose rate is not known
+    // has no page: the root task finds none in its list.
+    if let Some(rate) = columen_abi::rate::Rate::of(told.time_hz) {
+        let words = rate.words();
+        b.frame(12, RATE, Use::Read, What::Rate, |i| {
+            Ok(usize::try_from(i)
+                .ok()
+                .and_then(|i| words.get(i))
+                .copied()
+                .unwrap_or(0))
+        })?;
+    }
 
     // The thread.
     let thread = b.make(ObjectType::Thread, 0)?;

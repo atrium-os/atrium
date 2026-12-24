@@ -357,11 +357,15 @@ pub mod control {
     /// cache-disable, which must be clear.
     pub const CR0_KNOWN: u64 = CR0 | 1 << 2 | 1 << 3 | 1 << 29 | 1 << 30;
     /// The bits of CR4 the kernel has an opinion on: those it sets,
-    /// and the virtual-8086 pair, the time stamp restriction, five
-    /// levels of tables, PCID and the two kinds of protection keys,
-    /// which must be clear.
+    /// and the virtual-8086 pair, the time stamp restriction, the
+    /// reading of performance counters by programs (the time counter
+    /// is all a program reads: kernel design §8.1), five levels of
+    /// tables, PCID and the two kinds of protection keys, which must
+    /// be clear.
     pub const CR4_KNOWN: u64 =
-        CR4 | 1 << 0 | 1 << 1 | 1 << 2 | LEVELS_5 | 1 << 17 | 1 << 22 | 1 << 24;
+        CR4 | 1 << 0 | 1 << 1 | 1 << 2 | PCE | LEVELS_5 | 1 << 17 | 1 << 22 | 1 << 24;
+    /// CR4: programs may read the performance counters.
+    pub const PCE: u64 = 1 << 8;
     /// CR4: five levels of page tables. It cannot be changed while
     /// paging is on; the kernel's tables have four, so a machine
     /// handed over with it set is refused.

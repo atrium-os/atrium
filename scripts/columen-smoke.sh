@@ -25,7 +25,7 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin columen-smoke 175
+gate_begin columen-smoke 178
 
 ACCEL="${COLUMEN_ACCEL:-}"
 if [ -z "$ACCEL" ]; then
@@ -265,7 +265,7 @@ for name in call processors-run no-such-trap call-with-trap-flag user-single-ste
     sysenter user-gs-base call-with-nested-task-flag kernel-read code-write information-write \
     call-outside-trap-page method-of-another-object empty-slot unmap-then-touch retype-map-write delete-then-touch \
     expect-outside-code second-core-runs second-core-stopped second-core-again signal-then-wait \
-    same-core-yield-wait other-core-waits wait-for-other-core wait-times-out wait-deadline-passed \
+    same-core-yield-wait other-core-waits wait-for-other-core wait-times-out rate-page-read rate-page-not-written wait-deadline-passed \
     signal-before-deadline other-core-times-out budget-ends other-core-budget notification-deleted \
     last-call; do
     check "the program's entry: $name" 1 "$(has "^COLUMEN-TEST $name ok\$")"
@@ -462,6 +462,10 @@ check "interrupt time is counted for the core and for the handler, whose count g
 ok "storm: $(sed -n '/^COLUMEN-TEST device-interrupt measured-storm$/,$p' "$LOG.iommu" | grep -a -m1 'the kernel has spent' | sed 's/^columen: TEST measured: //')"
 check "the handler's own count is the answer of its Ack, and is more after the storm" 1 \
     "$(grep -a -c '^COLUMEN-TEST device-interrupt cost-answered$' "$LOG.iommu" || true)"
+# A switch-off posts a command to the unit under the kernel's lock: the
+# buffer it goes into was never found full, storm or none.
+check "no command to an IOMMU ever waited for room in its buffer" 1 \
+    "$(grep -a -c '^columen: TEST a command to an IOMMU waited for room in its buffer for 0 looks$' "$LOG.iommu" || true)"
 ok "quiet: $(measured quiet 'entries from programs' | sed 's/^columen: TEST measured: //')"
 ok "storm: $(measured storm 'interrupts of devices' | sed 's/^columen: TEST measured: //')"
 ok "storm: $(measured storm 'entries from programs' | sed 's/^columen: TEST measured: //')"
