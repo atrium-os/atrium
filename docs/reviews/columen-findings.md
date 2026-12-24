@@ -4230,7 +4230,10 @@ Review of 2de36fe (no High). Asked for and built:
     now the image stops if it ever finds itself with it, the test
     program enters by a call, a fault and a timer's interrupt
     with it set, and the plant (the clearing instruction removed)
-    stops the machine. Hal spec §10ze.
+    stops the machine. Hal spec §10ze. **Reviewed 2026-12-24 (of
+    1b2b83aa): closed, and the alignment Low with it.** Asked and
+    built: the image build refuses a kernel that holds the
+    instruction that opens program memory.
   - **The registers' calls (mine, 2026-12-24; not reviewed).**
     Kernel spec §4.3b, hal spec §10zd. By the caller's message
     buffer; a thread in a fault's wait may be read and written
