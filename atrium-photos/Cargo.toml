@@ -10,7 +10,16 @@ description = "Photos (docs/spec/photos.md): the persona's Pictures folder as a 
 name = "atrium_photos"
 path = "src/lib.rs"
 
+[[bin]]
+name = "atrium-photos"
+path = "src/bin/atrium-photos.rs"
+
 [dependencies]
+atrium-assets = { path = "../sdk/atrium-assets" }
+atrium-chrome = { path = "../atrium-chrome" }
+atrium-image = { path = "../atrium-image" }
+limen = { path = "../limen" }
+pergola = { path = "../pergola" }
 atrium-shown = { path = "../atrium-shown" }
 rustix = { version = "1", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }

@@ -50,7 +50,7 @@ pub struct Identity {
 impl Identity {
     /// The thumbnail's file name.
     pub fn thumb_name(&self) -> String {
-        format!("{:x}-{:x}-{:x}.png", self.dev, self.ino, self.birth)
+        format!("{:x}-{:x}-{:x}.thumb", self.dev, self.ino, self.birth)
     }
 }
 
@@ -407,8 +407,8 @@ impl Thumbs {
 }
 
 /// Only the names [`Identity::thumb_name`] makes.
-fn valid_thumb_name(n: &str) -> bool {
-    n.strip_suffix(".png").is_some_and(|s| {
+pub fn valid_thumb_name(n: &str) -> bool {
+    n.strip_suffix(".thumb").is_some_and(|s| {
         let p: Vec<&str> = s.split('-').collect();
         p.len() == 3 && p.iter().all(|x| !x.is_empty() && x.len() <= 16 && x.bytes().all(|b| b.is_ascii_hexdigit()))
     })
@@ -531,7 +531,7 @@ mod tests {
         fs::write(t.path().join("index"), b"").unwrap();
         Thumbs { dir: t.path().to_path_buf() }.remove(&["../index".into(), "index".into()]);
         assert!(t.path().join("index").exists());
-        assert!(valid_thumb_name("1-a-ff.png") && !valid_thumb_name("1-a.png") && !valid_thumb_name("../1-a-b.png"));
+        assert!(valid_thumb_name("1-a-ff.thumb") && !valid_thumb_name("1-a-ff.png") && !valid_thumb_name("1-a.thumb") && !valid_thumb_name("../1-a-b.thumb"));
     }
 
     #[test]

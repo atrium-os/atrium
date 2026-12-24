@@ -1,0 +1,28 @@
+# Photos (docs/spec/photos.md): the persona's Pictures folder as a library.
+# With `pictures` (allowed by the person on the install sheet) portcullisd
+# mounts that persona's Pictures read-only at /atrium/home/Pictures. The
+# window never parses a picture: each file goes to the system's image
+# decoder (org.atrium.image-decode, its own one-shot jail with no
+# capability), and only checked RGBA and three EXIF facts come back.
+# Thumbnails and the index stay in Photos' own data, in the persona's key
+# group. What changes a picture goes through Files.
+[app]
+id          = "org.atrium.photos"
+name        = "Photos"
+version     = "0.1.0"
+entry       = "bin/atrium-photos"
+description = "Your pictures by month, from your Pictures folder."
+icon        = "image"
+
+[capabilities]
+graphics = "fresco"
+network  = "none"
+decoders = ["image"]
+pictures = true
+# The system picker's "Show in Files" (it never comes up as a sheet).
+embeds   = ["picker"]
+
+[resources]
+# 400 thumbnails of at most 256 x 256 RGBA (256 KiB each), one viewer
+# picture of at most 8 Mpx (32 MiB), the index and the window's own.
+memory = "512M"

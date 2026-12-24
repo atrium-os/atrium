@@ -39,7 +39,7 @@ places, with on-device or cloud models.
 | `atrium-photos/` (org.atrium.photos) | The window: a timeline grid by month, albums, a full-size viewer (Image's tiled drawing), Show in Files, Open with Image, Delete (asked of Files on a confirmed band that says "Only Backup can bring it back" until Files has a trash, PH-L3). One instance per persona (PH-L1). |
 | `pictures` capability | portcullisd mounts `<persona home>/Pictures` **read-only** at `/atrium/home/Pictures` through the persona's files group, as `home-files` does for Files, for this one folder. Person-granted, listed in the consent sheet as "Your Pictures folder (to look at)". |
 | image-decode, `DecodeFacts` | One new call on the existing worker (frame version 3, built in P0): a decode into a box, as `DecodeSized`, plus the date taken and the orientation from EXIF. A thumbnail is this call with a box of at most 512 px. |
-| The index | `$HOME/.local/share/atrium-photos/index` in Photos' overlay: one record per file (identity, size, mtime, date taken, size), thumbnails as PNG files beside it, a 256 MiB cap with oldest-first eviction. Rebuilt from the files at any time. |
+| The index | `$HOME/.local/share/atrium-photos/index` in Photos' overlay: one record per file (identity, size, mtime, date taken, size), thumbnails as raw pixel files beside it (§12), a 256 MiB cap with oldest-first eviction. Rebuilt from the files at any time. |
 | Albums | `albums.toml` in the same folder: names and file identities. Exported as a folder of links in Files on request. |
 
 **Identity of a file** (PH-M4) is `(st_dev, st_ino, st_birthtime)`, plus
@@ -210,3 +210,46 @@ the index read is capped at 256 MiB; shown names also lose U+2028/2029,
 U+FFF9..FFFB and the tag characters. 9 host tests. Still to do with
 albums (music.md MU-M2): a record whose inode changed but whose content is
 the same (a restore) is kept.
+
+## 12. As built: P3 (2026-12-24)
+
+- `atrium-photos/src/thumb.rs`: thumbnails are raw pixels, not PNG, so
+  Photos never parses a picture format, its own included: `ATPHTHM1`, u32
+  LE width and height (each 1..=256), then exactly width × height × 3 RGB
+  bytes; anything else is not a thumbnail. Decoded into a 256 px box
+  (`THUMB_BOX`, under §4's 512), at most 192 KiB each, so the 256 MiB
+  budget holds about 1 300; the rest are decoded again when shown. Read
+  `O_NOFOLLOW`, at most the largest size plus one byte; written as a fresh
+  0600 file, synced, renamed over. Names `<dev>-<ino>-<birth>.thumb`.
+  `upright` turns and mirrors decoded pixels by the EXIF orientation (the
+  decoder returns them as stored).
+- `atrium-photos/src/ui.rs` (`PhotosView`, `Run`): the timeline newest
+  first, by date taken, else change time, in month sections of 160 pt
+  tiles; only rows within a screen of the view are drawn, and at most 400
+  thumbnails are held in memory. One thumbnail job in the decoder at a
+  time, the ones on screen before the rest of the queue. A refused picture
+  is a grey tile with its shown name and the decoder's words, recorded so
+  it isn't asked again until the file changes. No decoder at all records
+  nothing and stops asking until "Look for New Pictures". The viewer fits
+  the picture (Image's tiled drawing, decoded to the screen's box), steps
+  with Left/Right, Escape goes back; the status bar says "taken",
+  "changed" or "added" by where the date came from. Index saved every 64
+  new records and when the queue empties, trimming thumbnails to budget.
+- Show in Files: the picker's `Show` ask with `Folder::Pictures` and the
+  person's press (`pergola::files::show`), for pictures at the top of
+  Pictures only, since `Show` takes a plain name (limen `plain_name`).
+  Pictures in folders below need `Show` to take a folder path: owed.
+- Not built: Open with Image. The only way to hand a file to another app
+  is `open-attachments`, which is system-only and would cost Photos its
+  console (and the `photos` command). Until there is a person-grantable
+  way, the person opens a picture in Image from Files. Delete through
+  Files (P3b) needs a new picker ask. Albums wait on MU-M2.
+- `atrium-photos/atrium.toml`: `pictures`, decoders `image`, embeds
+  `picker`; not system-granted. `scripts/photos-bundle.sh` installs it.
+- Host tests (`tests/window.rs`, 9; lib 11): walk then one job at a time,
+  months by date taken, raw thumbnails on disk and read back after a
+  restart with nothing decoded again, grey tile with a bidi control
+  removed and not asked again, a changed file decoded again, the viewer's
+  box, steps and errors, Show in Files only with a press and only at the
+  top, a file swapped under a path refused, no folder, no decoder.
+

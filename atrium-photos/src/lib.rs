@@ -1,5 +1,8 @@
-//! Photos (docs/spec/photos.md). P2: the library, its walk and its index.
-//! The window (P3) and the `photos` command (P4) build on these.
+//! Photos (docs/spec/photos.md): the library, its walk and its index
+//! (P2), the thumbnails (P3) and the window's logic (`ui`, P3). The
+//! `photos` command (P4) builds on these.
 
 pub mod library;
 pub mod names;
+pub mod thumb;
+pub mod ui;
