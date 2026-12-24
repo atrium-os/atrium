@@ -101,8 +101,10 @@ fn main() -> io::Result<()> {
     if args.is_empty() {
         // A signed bundle's entry takes no arguments: supervised, with the
         // shaders in the bundle beside the program's directory.
-        let exe = std::env::current_exe()?;
-        let bundle = exe.parent().and_then(Path::parent).ok_or(err("the worker is not in a bundle"))?;
+        // In its jail the bundle is the root, which is also the answer
+        // when the system cannot name the program's own path.
+        let exe = std::env::current_exe().unwrap_or_else(|_| "/bin/ludus-worker".into());
+        let bundle = exe.parent().and_then(Path::parent).unwrap_or(Path::new("/"));
         args = vec![
             "--supervised".into(),
             "stdout".into(),

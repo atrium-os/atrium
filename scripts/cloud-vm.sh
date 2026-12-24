@@ -386,7 +386,8 @@ disposable_test() {
         navigator-live) gate=navigator-live-vm.sh ;;
         mail) gate=mail-vm-check.sh ;;
         ludus) gate=ludus-guest-vm.sh; DISPOSABLE_GROW="${DISPOSABLE_GROW:-6G}" ;;
-        *) die "usage: $0 test sheets|navigator-ui|navigator-live|mail|ludus [gate arguments]" ;;
+        ludus-jails) gate=ludus-guest-vm.sh; DISPOSABLE_GROW="${DISPOSABLE_GROW:-6G}"; LUDUS_GUEST_JAILS=1; export LUDUS_GUEST_JAILS ;;
+        *) die "usage: $0 test sheets|navigator-ui|navigator-live|mail|ludus|ludus-jails [gate arguments]" ;;
     esac
     shift
     if [ "$HOST_OS" = Darwin ] && [ "${_VAAHANA_LOCKED:-0}" != 1 ]; then

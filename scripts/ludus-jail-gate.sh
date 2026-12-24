@@ -1,0 +1,175 @@
+#!/bin/sh
+# Ludus M3 jail gate (docs/spec/ludus.md §9). Run as root INSIDE a
+# disposable, commissioned Atrium guest, from the kit that
+# scripts/ludus-guest-vm.sh stages:
+#
+#   sh ludus-jail-gate.sh ABSOLUTE_KIT_DIRECTORY
+#
+# The kit holds bin/{ludus-worker,ludus-yard,ludus-gate-host}, shaders/,
+# bundle/ (the cooked yard) and gate.sh. The guest must already have a
+# software Vulkan from packages (the unjailed check installs it); the
+# worker's bundle carries a copy, because its jail's root is its bundle.
+#
+# It signs and installs one worker bundle and two game bundles, authorises
+# the worker for the compositor's user, and runs the supervisor, which puts
+# each of the four programs in its own jail.
+set -eu
+PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+kit=${1:?usage: ludus-jail-gate.sh ABSOLUTE_KIT_DIRECTORY}
+case "$kit" in /*) ;; *) exit 2;; esac
+cd "$kit"
+. ./gate.sh
+gate_begin ludus-jails 10
+
+# What this guest has, before anything is required of it: one run on a
+# guest that is not commissioned should still say everything it lacks.
+lacks=
+need() { if ! eval "$2" >/dev/null 2>&1; then lacks="$lacks $1"; fi; }
+need root 'test "$(id -u)" = 0'
+need portcullis 'command -v portcullis'
+need opifex 'command -v opifex'
+need portcullisd 'pgrep -x portcullisd'
+need jaild 'pgrep -x jaild'
+need racct 'test "$(sysctl -n kern.racct.enable)" = 1'
+need user-atriumdev 'id -u atriumdev'
+need user-_frescod 'id -u _frescod'
+need user-_fresco-render 'test "$(id -u _fresco-render)" = 65011'
+need policy 'test -f /etc/atrium/policy.toml'
+need publishers 'test -d /etc/atrium/publishers'
+need openssl 'command -v openssl'
+need vulkan-loader 'test -f /usr/local/lib/libvulkan.so.1'
+need software-vulkan 'ls /usr/local/share/vulkan/icd.d/lvp_icd.*.json'
+for name in ludus-worker ludus-yard ludus-gate-host; do
+    need "kit-$name" "file bin/$name | grep -E 'ELF 64-bit LSB.*FreeBSD'"
+done
+{ uname -a; freebsd-version -u; id; pgrep -lf 'portcullisd|jaild|frescod|opifex' || true
+  ls -la /etc/atrium 2>&1 || true; ls /usr/local/bin 2>&1 | head -80; } >"$kit/inventory.txt" 2>&1 || true
+[ -z "$lacks" ] || gate_abort "the guest is not ready for the jail gate; it lacks:$lacks (see $kit/inventory.txt)"
+ok "commissioned guest: Portcullis, jaild, Opifex, RACCT, the users, a software Vulkan and the kit"
+
+output=$(mktemp -d /root/ludus-jail-gate.XXXXXXXX)
+echo "LUDUS_JAIL_EVIDENCE=$output"
+mkdir -m 700 "$output/install"
+work=$(mktemp -d /root/ludus-jail-install.XXXXXXXX)
+trap 'rm -rf "$work"' EXIT
+umask 022
+
+# A development publisher that exists only on this disposable guest.
+private_key=/root/atrium-ludus-gate-publisher.pem
+publisher=/etc/atrium/publishers/atrium-ludus-gate.pem
+test ! -L "$private_key" || gate_abort "private key symlink"
+test ! -L "$publisher" || gate_abort "publisher symlink"
+if [ ! -e "$private_key" ]; then
+    test ! -e "$publisher" || gate_abort "publisher has no matching private key"
+    (umask 077 && openssl ecparam -name prime256v1 -genkey -noout -out "$work/publisher.key")
+    install -m 0600 -o root -g wheel "$work/publisher.key" "$private_key"
+fi
+openssl ec -in "$private_key" -pubout -out "$work/public.pem" 2>/dev/null
+[ -e "$publisher" ] || install -m 0644 -o root -g wheel "$work/public.pem" "$publisher"
+cmp "$publisher" "$work/public.pem" || gate_abort "publisher does not match the private key"
+ok "restricted signer and matching root-owned public key"
+
+worker=org.atrium.ludus.worker
+game_a=org.atrium.ludus.yard-a
+game_b=org.atrium.ludus.yard-b
+
+manifest() { # tree id name entry memory
+    cat >"$1/atrium.toml" <<MANIFEST
+[app]
+id = "$2"
+name = "$3"
+version = "1"
+entry = "bin/$4"
+
+[resources]
+memory = "$5"
+cpu = 100
+MANIFEST
+}
+seal() { # tree id entry kit-binary
+    portcullis launch --dry-run "$1" >"$output/install/$2-jail-config.txt"
+    opifex pack "$1" --sign "$private_key" >"$output/install/$2-pack.txt" 2>&1
+    opifex install "$1" >"$output/install/$2-install.txt" 2>&1
+    test -s "/var/lib/atrium/apps/$2/content.index"
+    cmp "/var/lib/atrium/apps/$2/bin/$3" "$kit/bin/$4"
+}
+
+# The worker's bundle: the program, its shaders, a scratch directory, and
+# the software Vulkan with everything it loads from /usr/local, since the
+# jail sees no /usr/local but its own.
+tree=$work/$worker
+install -d -m 0755 "$tree/bin" "$tree/shaders" "$tree/tmp" "$tree/lib" "$tree/usr/local/share/vulkan/icd.d"
+install -m 0755 bin/ludus-worker "$tree/bin/ludus-worker"
+install -m 0644 shaders/*.spv "$tree/shaders/"
+driver_manifest=$(ls /usr/local/share/vulkan/icd.d/lvp_icd.*.json | head -1)
+driver=$(sed -n 's/.*"library_path"[^"]*"\([^"]*\)".*/\1/p' "$driver_manifest")
+case "$driver" in /*) ;; *) driver=/usr/local/lib/$(basename "$driver");; esac
+test -f "$driver" || gate_abort "the software Vulkan driver $driver is missing"
+install -m 0444 /usr/local/lib/libvulkan.so.1 "$driver" "$tree/lib/"
+for lib in $(ldd -f '%p\n' /usr/local/lib/libvulkan.so.1 "$driver" | grep '^/usr/local/' | sort -u); do
+    install -m 0444 "$lib" "$tree/lib/"
+done
+printf '{"file_format_version": "1.0.0", "ICD": {"library_path": "/lib/%s", "api_version": "1.4.0"}}\n' \
+    "$(basename "$driver")" >"$tree/usr/local/share/vulkan/icd.d/lvp_icd.json"
+du -sk "$tree" >"$output/install/worker-bundle-size.txt"
+ls -l "$tree/lib" >"$output/install/worker-bundle-libs.txt"
+manifest "$tree" "$worker" "Ludus scene worker" ludus-worker 2048M
+seal "$tree" "$worker" ludus-worker ludus-worker
+
+# Two games from the same cooked yard. A plays until it is killed; B holds
+# right for a second and a half and stops after 300 frames.
+for role in a b; do
+    eval "id=\$game_$role"
+    tree=$work/$id
+    install -d -m 0755 "$tree/bin"
+    install -m 0755 bin/ludus-yard "$tree/bin/yard"
+    cp -R bundle/assets "$tree/assets"
+    install -m 0644 bundle/scene.ludus "$tree/scene.ludus"
+    if [ "$role" = a ]; then
+        printf '0 hold\n100000000 end\n' >"$tree/autoplay"
+    else
+        printf '0 hold\n60 press right\n150 release right\n300 end\n' >"$tree/autoplay"
+    fi
+    manifest "$tree" "$id" "Ludus yard $role" yard 256M
+    seal "$tree" "$id" yard ludus-yard
+done
+ok "signed worker and two signed games installed, entries matching the kit"
+
+policy=/etc/atrium/policy.toml
+test ! -L "$policy" || gate_abort "system policy symlink"
+if ! grep -q "^\[workers\.\"$worker\"\]" "$policy"; then
+    cp "$policy" "$work/policy"
+    cat >>"$work/policy" <<POLICY
+
+[workers."$worker"]
+callers = ["_frescod"]
+run_as = "_fresco-render"
+concurrent = 2
+POLICY
+    install -S -o root -g wheel -m 0644 "$work/policy" "$policy"
+fi
+check "the worker is authorised once, for the compositor's user" 1 "$(grep -c "^\[workers\.\"$worker\"\]" "$policy")"
+group=$(id -gn atriumdev)
+for app in "$game_a" "$game_b"; do
+    /usr/sbin/chroot -u atriumdev -g "$group" -G "$group" / /usr/bin/env -i \
+        HOME=/home/atriumdev USER=atriumdev LOGNAME=atriumdev PATH=/usr/local/bin:/usr/bin:/bin \
+        /usr/local/bin/portcullis policy grant "$app" </dev/null
+done
+ps -axo jid,uid,ruid,ucomm >"$output/processes-before.txt"
+check "no scene worker runs before the gate" 0 "$(awk '$4 == "ludus-worker"' "$output/processes-before.txt" | wc -l | tr -d ' ')"
+
+rc=0
+bin/ludus-gate-host "$output/run" >"$output/supervisor.txt" 2>"$output/supervisor.err" || rc=$?
+cat "$output/supervisor.txt"
+[ "$rc" = 0 ] || { tail -20 "$output/supervisor.err"; tail -5 "$output"/run/*.log 2>/dev/null || true; }
+said() { grep -c "^LUDUS_GATE $1" "$output/supervisor.txt" || true; }
+check "both workers started in jails and say what they draw with" 1 "$(said 'workers ready')"
+check "four distinct jails, the expected users, a memory ceiling each" 1 "$(said 'four jails attested')"
+check "the first game was killed in mid-game" 1 "$(said 'game a killed')"
+check "the second game finished with the right result" 1 "$(said 'game b finished correctly')"
+check "every jail is gone afterwards" 1 "$(said 'all four jails are gone')"
+ps -axo jid,uid,ruid,ucomm >"$output/processes-after.txt"
+check "no scene worker or game is left" 0 "$(awk '$4 == "ludus-worker" || $4 == "yard"' "$output/processes-after.txt" | wc -l | tr -d ' ')"
+cp "$kit/inventory.txt" "$output/" 2>/dev/null || true
+gate_end
