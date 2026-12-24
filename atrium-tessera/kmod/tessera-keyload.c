@@ -13,6 +13,14 @@
  *   tessera-keyload quota-group DIR GROUP
  *   tessera-keyload group-erase DIR GROUP
  *   tessera-keyload group-info DIR
+ *   tessera-keyload load-group KEY_FILE KEY_ID_HEX UUID_HEX GROUP restored
+ *       (TKEY_LOAD_RESTORED: a group key brought back from a backup disk)
+ *   tessera-keyload group-adopt DIR KEY_ID_HEX GROUP KEY_UUID_HEX
+ *       (TESSERA_IOC_GROUP_ADOPT on a live volume, backup.md §15.9)
+ *   tessera-keyload quota-group-restore DIR GROUP
+ *   tessera-keyload restore-root-clear DIR
+ *       (backup.md §15.11: DIR an empty root waiting for one restore, and
+ *       "Start fresh")
  *       (on a mounted volume: make the group; put DIR's quota domain in it)
  *   tessera-keyload quota-dump DIR
  *   tessera-keyload scrub DIR
@@ -65,7 +73,10 @@ usage(void)
 	fprintf(stderr, "usage: tessera-keyload load KEY_FILE KEY_ID UUID "
 	    "[HIGH_WATER [older-ro]]\n       tessera-keyload drop KEY_ID\n"
 	    "       tessera-keyload gen KEY_ID\n"
-	    "       tessera-keyload load-group KEY_FILE KEY_ID UUID GROUP\n"
+	    "       tessera-keyload load-group KEY_FILE KEY_ID UUID GROUP [restored]\n"
+	    "       tessera-keyload group-adopt DIR KEY_ID GROUP KEY_UUID\n"
+	    "       tessera-keyload quota-group-restore DIR GROUP\n"
+	    "       tessera-keyload restore-root-clear DIR\n"
 	    "       tessera-keyload group-create DIR KEY_ID GROUP\n"
 	    "       tessera-keyload quota-group DIR GROUP\n"
 	    "       tessera-keyload group-erase DIR GROUP\n"
@@ -116,6 +127,45 @@ main(int argc, char **argv)
 			return (1);
 		}
 		printf("in group %ju\n", (uintmax_t)gid);
+		return (0);
+	}
+	if (strcmp(argv[1], "group-adopt") == 0 && argc == 6) {
+		struct tessera_ioc_group_adopt g;
+		int dfd = open(argv[2], O_RDONLY | O_DIRECTORY);
+
+		memset(&g, 0, sizeof g);
+		if (dfd < 0) {
+			perror(argv[2]);
+			return (1);
+		}
+		if (unhex16(argv[3], g.key_id) != 0 ||
+		    unhex16(argv[5], g.key_uuid) != 0)
+			usage();
+		g.group_id = strtoull(argv[4], NULL, 0);
+		if (ioctl(dfd, TESSERA_IOC_GROUP_ADOPT, &g) != 0) {
+			perror("TESSERA_IOC_GROUP_ADOPT");
+			return (1);
+		}
+		printf("group %ju adopted\n", (uintmax_t)g.group_id);
+		return (0);
+	}
+	if ((strcmp(argv[1], "quota-group-restore") == 0 && argc == 4) ||
+	    (strcmp(argv[1], "restore-root-clear") == 0 && argc == 3)) {
+		int restore = argc == 4;
+		uint64_t arg = restore ? strtoull(argv[3], NULL, 0) : 0;
+		int dfd = open(argv[2], O_RDONLY | O_DIRECTORY);
+
+		if (dfd < 0) {
+			perror(argv[2]);
+			return (1);
+		}
+		if (ioctl(dfd, restore ? TESSERA_IOC_QUOTA_GROUP_RESTORE :
+		    TESSERA_IOC_RESTORE_ROOT_CLEAR, &arg) != 0) {
+			perror(restore ? "TESSERA_IOC_QUOTA_GROUP_RESTORE" :
+			    "TESSERA_IOC_RESTORE_ROOT_CLEAR");
+			return (1);
+		}
+		printf(restore ? "waiting for a restore\n" : "cleared\n");
 		return (0);
 	}
 	if (strcmp(argv[1], "group-erase") == 0 && argc == 4) {
@@ -189,6 +239,8 @@ main(int argc, char **argv)
 		/* Before the state, which stays the last word. */
 		if (gi.flags & TESSERA_GROUP_INFO_VOLUME_GROUPS)
 			printf(" volume-groups");
+		if (gi.flags & TESSERA_GROUP_INFO_RESTORE_ROOT)
+			printf(" restore-root");
 		printf(" %s\n",
 		    (gi.flags & TESSERA_GROUP_INFO_OPEN) ? "open" :
 		    (gi.flags & TESSERA_GROUP_INFO_LOCKED) ? "locked" :
@@ -238,7 +290,8 @@ main(int argc, char **argv)
 		perror("/dev/" TESSERA_KEYRING_DEV);
 		return (1);
 	}
-	int group_load = strcmp(argv[1], "load-group") == 0 && argc == 6;
+	int group_load = strcmp(argv[1], "load-group") == 0 &&
+	    (argc == 6 || (argc == 7 && strcmp(argv[6], "restored") == 0));
 	if (group_load || (strcmp(argv[1], "load") == 0 &&
 	    (argc >= 5 && argc <= 7))) {
 		struct tkey_load l;
@@ -271,7 +324,8 @@ main(int argc, char **argv)
 		/* "older-ro": as arcad loads it once the person verified (§8). */
 		l.flags = (!group_load && argc == 7 &&
 		    strcmp(argv[6], "older-ro") == 0)
-		    ? TKEY_LOAD_OLDER_RO : 0;
+		    ? TKEY_LOAD_OLDER_RO : (group_load && argc == 7)
+		    ? TKEY_LOAD_RESTORED : 0;
 		close(kf);
 		int r = ioctl(fd, TKEY_LOAD, &l);
 		explicit_bzero(&l, sizeof l);
