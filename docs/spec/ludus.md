@@ -1055,6 +1055,49 @@ The scripted guest play does not go to the goal, so no guest check covers
 reaching it yet; Game Mode itself was not switched on (it needs a window
 manager, a full-screen window and the person's consent).
 
+### 9.10 M4: the worker jails on Atrium's own driver
+
+`sh scripts/cloud-vm.sh test ludus-driver` is the guest gate of §9.8 with one
+thing changed: the workers draw with Atrium's own Vulkan driver, not the
+packaged software one. It needs no GPU, because the executor behind the
+driver is its CPU backend (§9.4a); what it proves is the path, not a speed.
+
+- **The worker's bundle** carries the Vulkan loader, `libatrium_vk_icd.so`
+  and its manifest file: 3.8 MB, against about 136 MB with the software
+  driver and what it loads. The driver needs only the base system's C,
+  thread and maths libraries.
+- **The worker's manifest** asks for `graphics = "vulkan-socket"`, which
+  mounts the driver's socket directory read-only and nothing else. A worker
+  has nobody to prompt, so the system grants it
+  (`portcullis policy grant --system`).
+- **The GPU broker** (`aqueduct-gpu-host --transport broker`) runs as
+  `_aqueduct-gpu` and reads nothing from a client: each connection gets an
+  executor of its own, a one-shot jail of `org.atrium.aqueduct.gpu` from
+  portcullisd running as `_aqueduct-gpu-app`, with the shader compiler
+  beside it and no disk cache. So a game's renderer and another game's
+  renderer never share an executor.
+
+Run on 2026-12-24 at `4d54d4a`, a disposable amd64 guest on girivs-ubuntu:
+12 host checks and 29 in the guest, all ok. All four workers (the supervised
+pair and the two that limend started for the launched game) reported the
+adapter `atrium-vk-icd (software:2)`; the broker started four executors, two
+for uid 65011 and two for the per-instance uid 50014, and each ended cleanly
+with its worker. The pictures and the sound verdict are as with the software
+driver (`screen ok`, `launch ok`, `sound ok`).
+
+Frame times were a median of about 165 ms and a 95th percentile of about
+2.2 s in each play: one run, CPU drawing, a loaded host, so not a
+measurement. The 2 s figure is too regular to be load: the software driver
+showed the same 2 s once a play (§9.9), and here it is one frame in twenty.
+It is not yet explained and is the next thing to look at.
+
+Three things the first runs found, which any bundle of this kind will meet:
+Opifex installs no program a manifest does not name (the executor names its
+compiler in `[app].commands`); a capability on a one-shot worker needs a
+system grant; and a driver cross-linked with a program's start-up object
+cannot be opened by the loader, which then reports no driver at all (the
+host script now checks the library's shape).
+
 ## 10. Where it will not work
 
 - **Existing games and engines.** They are not Ludus games. Texture road.
