@@ -167,3 +167,19 @@ WAV), the worker process.
   written 0600 by a new file renamed over it; at load a line past the
   bounds or holding a control or bidi character is dropped (Music didn't
   write it). 3 host tests; atrium-library 2.
+
+## 12. As built: M3a the decoders (2026-12-24)
+
+`atrium-music-decode/` (`#![forbid(unsafe_code)]`): `Song::open` picks by
+the first bytes: FLAC through claxon (Apache-2.0, its Vorbis comments not
+read: our tag reader does that), WAV through our own reader (PCM 8/16/24/32
+and float 32, `WAVE_FORMAT_EXTENSIBLE` by its subformat, at most 64 chunks
+before `data`, a cut last frame dropped, a float that isn't finite read as
+silence), else MP3 through nanomp3 (MIT OR Apache-2.0, a safe Rust port of
+minimp3; replaces the C minimp3 of §4). Each gives interleaved f32 PCM;
+1 to 8 channels, 8 to 192 kHz, a change of channels mid-song is an error,
+and past 24 hours of decoded samples is `TooLong` whatever the header
+says. Host tests: the three formats of one sine (ffmpeg-made fixtures)
+decode alike (FLAC sample for sample), and cuts and scribbles of each are
+errors, never panics; WAV's odd cases. Ogg Opus and Vorbis come with the
+worker, through Player's `atrium-media-demux`/`-decode`.
