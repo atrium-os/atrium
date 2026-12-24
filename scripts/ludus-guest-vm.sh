@@ -159,10 +159,22 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
     if [ "${LUDUS_GUEST_DRIVER:-}" = atrium ]; then
         own=1
         gate_seconds=2400
-        for crate in atrium-vk-icd aqueduct-gpu-host atrium-spv-compile; do
+        for crate in aqueduct-gpu-host atrium-spv-compile; do
             (cd "$root/$crate" && RUSTFLAGS="$cross" nice -n 19 cargo build --release -j "$jobs" --target "$target") \
                 >"$evidence/build-$crate.log" 2>&1 || gate_abort "$crate did not cross-build"
         done
+        # The driver is a library the Vulkan loader opens: it is linked
+        # without a program's start-up object and interpreter, or the
+        # loader cannot open it and reports no driver at all.
+        shared="-C link-arg=--sysroot=$S -C link-arg=-L$S/lib -C link-arg=-L$S/usr/lib -C link-arg=$S/usr/lib/crti.o -C link-arg=$S/usr/lib/crtbeginS.o -C link-arg=-lc -C link-arg=$S/usr/lib/crtendS.o -C link-arg=$S/usr/lib/crtn.o"
+        (cd "$root/atrium-vk-icd" && RUSTFLAGS="$shared" nice -n 19 cargo build --release -j "$jobs" --target "$target" --lib) \
+            >"$evidence/build-atrium-vk-icd.log" 2>&1 || gate_abort "atrium-vk-icd did not cross-build"
+        icd="$root/atrium-vk-icd/target/$target/release/libatrium_vk_icd.so"
+        readelf -lW --dyn-syms "$icd" >"$evidence/icd-elf.txt" 2>&1 || gate_abort "the driver library cannot be read"
+        if grep -q -E 'INTERP|UND (main|__libc_start1)(@|$)' "$evidence/icd-elf.txt" ||
+            ! grep -q -E ' vk_icdNegotiateLoaderICDInterfaceVersion$' "$evidence/icd-elf.txt"; then
+            gate_abort "the driver library was linked as a program, or lacks the loader's entry (see icd-elf.txt)"
+        fi
         mkdir "$stage/jail/lib"
         cp "$root/atrium-vk-icd/target/$target/release/libatrium_vk_icd.so" "$stage/jail/lib/"
         cp "$root/aqueduct-gpu-host/target/$target/release/aqueduct-gpu-host" \

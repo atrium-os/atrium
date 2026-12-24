@@ -241,6 +241,8 @@ else
     driver_name=lvp_icd.json
 fi
 test -f "$driver" || gate_abort "the Vulkan driver $driver is missing"
+# What the driver needs at run time, kept for a run that cannot load it.
+ldd "$driver" >"$output/install/driver-needs.txt" 2>&1 || true
 install -m 0444 /usr/local/lib/libvulkan.so.1 "$driver" "$tree/lib/"
 for lib in $(ldd -f '%p\n' /usr/local/lib/libvulkan.so.1 "$driver" | grep '^/usr/local/' | sort -u); do
     install -m 0444 "$lib" "$tree/lib/"
@@ -492,6 +494,12 @@ POLICY
         started="$started lyrad"
         daemon -f -u _lyra -o "$display/lyrad.log" /usr/bin/env LYRA_DUMP="$mix" \
             /usr/local/libexec/ludus-gate/lyrad --serve </dev/null >/dev/null 2>&1 3>&-
+        # choragusd connects to lyrad as it starts, so lyrad's socket first.
+        waited=0
+        while [ ! -S /atrium/sockets/lyrad/lyrad.sock ] && [ "$waited" -lt 15 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
         started="$started choragusd"
         daemon -f -u _choragus -o "$display/choragusd.log" /usr/local/libexec/ludus-gate/choragusd \
             --daemon /atrium/sockets/audio/audio.sock /atrium/sockets/lyrad/lyrad.sock \
