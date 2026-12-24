@@ -1237,6 +1237,43 @@ Kernel spec §6.1.2 "As built by the traps". In `core/src/wait.rs`.
   `buffer_store` writes one word of a thread's buffer for an answer longer
   than the registers. None of this is in the model.
 
+## 4k. A receiver bound to a notification (2026-12-25)
+
+Kernel spec §6.3a. In the model (`wait.rs`, `notify.rs`, `threads.rs`) and here,
+compared in lockstep.
+
+- **Words.** A thread keeps the address it is bound by (`BOUND_AT`, with a flag
+  in the word of its fault count) and, while it waits to receive, the header of
+  the notification it listens to (`LISTENS`); that notification names the
+  thread as its waiter. `Header::waiter` and `Header::listens` each read both
+  ends. In the model the wait `Receiving` carries the notification and the
+  name it is listened by.
+- **One place to let go.** `stop_listening` frees the notification's place and
+  the thread's word. `leave_place` calls it for a receiver, so every end of a
+  receive goes through it; `bind_notification` calls it and leaves the receive
+  standing.
+- **A signal** takes whichever wait the waiter is in out by `leave`, and for a
+  receiver writes the message `Message::NOTIFIED` (the kernel's mark, no word)
+  beside the answer, which the way out of the kernel puts in the header
+  register as it does a message's header.
+- **A receive** follows the address after its own checks and before it looks at
+  the queue (`listens_at`): the bits, if any, are the answer; `AlreadyBound`
+  for a place another thread holds rightly. Before it waits it sends away a
+  holder that can no longer be served, as `Wait` does.
+- **The waiter is judged** (`waiter_fit`) by the capability named for a `Wait`,
+  or by the bound address for a receiver.
+- **Compared:** after every step each thread's bound address and what it
+  listens to, each notification's waiter from both ends, and what a thread
+  woken that way is to find in its registers (the harness tells the mock
+  hardware to expect the mark and no word). The walk
+  `receivers_bound_to_a_notification_among_three_cores_go_alike_in_both` binds,
+  unbinds, binds to what is no notification, sets roots again, deletes the
+  notification and makes it again, among calls, receives, signals and waits
+  with deadlines; it must see a receive ended by a signal, one answered at
+  once, one met by a caller, one unbound while it waited, one let go as the
+  notification went, one timed out. 21 of 21 planted faults found (10 in the
+  model by its test, 10 here by the walk, one in the entry by the host test).
+
 ## 5. Order of building
 
 Each step is a change set that goes to the reviewer, with the model's tests for that

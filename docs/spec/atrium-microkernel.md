@@ -962,7 +962,7 @@ grow, and wrap.
 | `Thread.SetTimeoutEndpoint` | | not laid out yet |
 | `Thread.SetPriority` | | not laid out yet |
 | `Thread.BindSchedContext` | `use` | `slot use` the SchedContext |
-| `Thread.BindNotification` | | not laid out yet |
+| `Thread.BindNotification` | `use` | `value` the address, from the thread's own root CNode, of the notification capability it listens to while it receives, or all ones for none (§6.3a) |
 | `Thread.Resume` | `use` | none |
 | `Thread.Suspend` | `use` | none |
 | `Thread.ReadRegisters` | `use` | none |
@@ -1954,8 +1954,7 @@ several cores, and without timeouts or priorities).
   `REPLIED` (bit 32) beside the error: the server goes on with `Recv` and does
   not answer again.
 
-Not built: capabilities in a message sent by a trap, the buffer for longer
-messages, the bound notification of `Recv`.
+The bound notification of `Recv` is §6.3a.
 
 #### 6.1.3 The message buffer and capabilities by a trap (design note of 2026-12-24, reviewed; built the same day, the build not yet reviewed)
 
@@ -2145,7 +2144,45 @@ As modelled (`columen/model/src/notify.rs`, 2026-12-23; the kernel code follows 
   notification's last capability going ends the wait in the same step. A notification
   is never destroyed in steps.
 - Nobody begins to wait at a notification whose memory is being taken back.
-- Not yet: `Thread.BindNotification`, timeouts, the `hint`.
+- Not yet: the `hint`.
+
+#### 6.3a A notification a receiver also listens to, as built (2026-12-25)
+
+A server that waits at its endpoint must still hear of an interrupt or a timer.
+`Thread.BindNotification(address)` gives a thread the address, from its own root
+CNode, of a notification capability; all ones for none. It needs the write right
+on the thread capability. Nothing is looked up at the call. `SetRoot` forgets
+the address, as it forgets where faults go.
+
+- **A receive looks at the notification first.** When the thread makes `Recv`
+  (or the receiving half of `ReplyRecv`), the address is followed: the
+  capability must be a notification's with the read right, or the receive is
+  refused with that lookup's error and nothing has changed. If the notification
+  has bits, they are the answer, before any caller that waits: the status is
+  success, the bits are where a badge would be, the header is the kernel's mark
+  alone (bit 33, `columen_abi::NOTIFIED`, which no program can send), there are
+  no words, and the Reply object the receive brought holds nobody. The callers
+  stay in the queue for the next receive.
+- **While it waits it has the notification's one place** (§6.3), beside its
+  place among the endpoint's receivers. If another thread has that place and
+  can still be served, the receive is refused with `AlreadyBound` before
+  anything changes; one that can no longer be served is sent away, as a thread
+  that came to wait there would send it.
+- **A signal ends the receive** in the signal's one step: the thread leaves the
+  endpoint's queue, its Reply object is free, and it is answered as above. It
+  is judged first as any waiter is: if the address no longer leads to that
+  notification with the read right, it is sent away with the error and the
+  bits stay. What arrives is a notification's answer and never a message: no
+  caller was met.
+- **Every other end of the receive frees the place** in the same step: a caller
+  or a send that meets it, its deadline, a suspension, a new root or address
+  space, its Reply object or the endpoint going. If the notification's last
+  capability goes, the receive ends with `PeerGone`.
+- **Binding again or unbinding while it waits** is one step: the place is free
+  at once, the thread goes on receiving at the endpoint alone, and the new
+  address counts from its next receive.
+- A thread may still wait at the same notification with `Wait`; it is then a
+  waiter like any other.
 
 ### 6.4 Rings: the asynchronous path
 

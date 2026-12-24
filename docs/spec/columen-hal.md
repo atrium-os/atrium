@@ -4672,6 +4672,21 @@ Kernel spec §4.3a, core spec §4j.
   only (211 of 211): it is the kernel's own logic and nothing of the
   processor's.
 
+### 10zf. As built (a receiver bound to a notification, 2026-12-25)
+
+- Kernel spec §6.3a, core spec §4k. In the entries: `invoke` hands
+  `Thread.BindNotification` to the kernel proper (one word, the address or
+  all ones). The traps needed nothing: a receive answered by a notification
+  leaves an answer and a message in the thread as a meeting does, and the way
+  out writes status, badge register and header as for any message.
+- Host test `a_receiver_hears_the_notification_it_is_bound_to` (through the
+  traps: bits before a caller, a signal ending a receive, unbound while it
+  waits, bound again).
+- Test program: `receive-hears-bits`, `receive-woken-by-signal` (the signal
+  comes from the other core), `receive-unbound`. Smoke boot 214 checks. (The
+  count the script declared had stood at 209 while 211 ran; the script only
+  fails when fewer run than declared. It is right again.)
+
 ## 11. How it is checked
 
 - `hal` is under the workspace lints (no `unsafe`, no panics, no unchecked arithmetic,
