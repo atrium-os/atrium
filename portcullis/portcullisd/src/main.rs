@@ -2310,6 +2310,11 @@ fn handle_open(
             // manifest alone (review P3b-M2).
             let granted = |app: &str| granted_manifest(app, owner, shared).ok().map(|(m, _)| m.capabilities);
             let held = portcullisd::holds::app_holds(&registry, uid, owner, asked, &persona, &capability, &granted);
+            // Ids and the capability's name only (both checked shapes below
+            // in the log line), never a file's name.
+            if persona.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') && capability.bytes().all(|b| b.is_ascii_lowercase() || b == b'-') {
+                eprintln!("portcullisd: AppHolds: uid {asked} ({persona}) {capability}: {}", if held { "yes" } else { "no" });
+            }
             write_response(writer, &Response::Holds { held })
         }
         Request::WorkbookOwner => {

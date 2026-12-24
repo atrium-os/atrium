@@ -48,7 +48,7 @@ K="-i $HOME/.ssh/fresco_bsd_ed25519 -o StrictHostKeyChecking=no -o UserKnownHost
 V() { VSSH_CONNECT_TIMEOUT=30 "$ROOT/scripts/vssh" "$@"; }
 get() { scp -q $K -P 2222 "root@localhost:$1" "$2"; }
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin photos 38
+gate_begin photos 40
 T=/tmp/pho
 PLOG=/var/log/atrium/portcullisd-photos.log
 logs() {
@@ -258,11 +258,16 @@ HM=$(V "mount -p | awk -v r=$PROOT/ 'index(\$2, r)==1 && \$1 ~ \"^(/usr)?/home/\
 check "its jail's only mount from /home is alice's Pictures" "$P $PROOT/atrium/home/Pictures" "$(echo "$HM" | awk '{print $1, $2}' | tr '\n' ';' | sed 's/;$//')"
 echo "$HM" | awk '{print $4}' | tr ',' '\n' | grep -qx ro && ok "read-only ($(echo "$HM" | awk '{print $4}'))" || bad "the mount's options: $(echo "$HM" | awk '{print $4}')"
 FG=$(V "pw groupshow files-alice | cut -d: -f3")
-V "procstat -s $PID" | grep -qw "$FG" && ok "the process holds files-alice ($FG) for this launch" || bad "Photos' groups: $(V "procstat -s $PID" | tail -1)"
+# procstat -s: the last field is the groups, comma-separated.
+PG=$(V "procstat -s $PID" | awk 'NR > 1 {print $NF}' | tr ',' '\n')
+case "$FG" in ''|*[!0-9]*) bad "files-alice's gid [$FG]" ;;
+  *) echo "$PG" | grep -qx "$FG" && ok "the process holds files-alice ($FG) for this launch" || bad "Photos' groups: $(echo "$PG" | tr '\n' ',')" ;; esac
 PN=$(V "id -nu $PU")
-V "pw groupshow files-alice" | cut -d: -f4 | tr ',' '\n' | grep -qx "$PN" && bad "group(5) names Photos ($PN) in files-alice" || ok "and group(5) never names it"
+if [ -z "$PN" ]; then bad "Photos' account name for uid $PU"
+elif V "pw groupshow files-alice" | cut -d: -f4 | tr ',' '\n' | grep -qx "$PN"; then bad "group(5) names Photos ($PN) in files-alice"
+else ok "and group(5) never names it ($PN)"; fi
 W=$(V "jexec -u $PN $PJ /bin/sh -c 'echo x > /atrium/home/Pictures/written.jpg' 2>&1; test -e $P/written.jpg && echo WROTE")
-case "$W" in *WROTE*) bad "Photos wrote into Pictures" ;; *) ok "a write into the mount is refused" ;; esac
+case "$W" in *WROTE*) bad "Photos wrote into Pictures" ;; *"Read-only file system"*) ok "a write into the mount is refused (EROFS)" ;; *) bad "the write: [$W]" ;; esac
 
 logwait $T/launch.log 'atrium-photos: walked Pictures' 60 && ok "walked" || bad "no walk: $(V "tail -3 $T/launch.log" | tr '\n' ';')"
 WK=$(V "grep 'atrium-photos: walked Pictures' $T/launch.log | tail -1")
@@ -317,20 +322,30 @@ key 0x29; sleep 2                            # Escape: the timeline again
 tile 1                                       # c-blue.jpg now
 key 0x4C
 i=0; while [ $i -lt 20 ] && [ "$(count $T/scrinium.log 'asking whether to delete a file .*(refused)')" -le "$n0" ]; do sleep 2; i=$((i+2)); done
-[ "$(count $T/scrinium.log 'asking whether to delete a file .*(refused)')" -gt "$n0" ] && ok "Files' sheet refuses: portcullisd says Photos no longer holds pictures" || bad "no refusal: $(V "grep picker $T/scrinium.log | tail -3" | tr '\n' ';')"
+[ "$(count $T/scrinium.log 'asking whether to delete a file .*(refused)')" -gt "$n0" ] && ok "Files' sheet refuses" || bad "no refusal: $(V "grep picker $T/scrinium.log | tail -3" | tr '\n' ';')"
+check "because portcullisd says Photos no longer holds pictures in Personal" 1 "$(count $PLOG "AppHolds: uid $PU (personal) pictures: no")"
 shot 3 photos-3-refused
 sheet_button                                 # Close
 logwait $T/launch.log 'the person kept the picture' 15 && ok "Photos hears only that the picture was kept" || bad "Photos: $(V "tail -2 $T/launch.log" | tr '\n' ';')"
 V "test -f $P/c-blue.jpg" && ok "c-blue.jpg stays" || bad "c-blue.jpg was deleted"
 V "pkill -x atrium-photos"; sleep 4
 V "daemon -f -o $T/launch-2.log su -m alice -c 'portcullis launch --no-prompt org.atrium.photos' </dev/null"; sleep 12
-V "pgrep -x atrium-photos >/dev/null" && bad "Photos started again without alice's grant" || ok "a new launch is refused without her grant ($(V "tail -1 $T/launch-2.log" | cut -c1-120))"
+if V "pgrep -x atrium-photos >/dev/null"; then bad "Photos started again without alice's grant"
+elif V "grep -qiE 'approv|not allowed|no grant|refus' $T/launch-2.log"; then ok "a new launch is refused without her grant ($(V "tail -1 $T/launch-2.log" | cut -c1-120))"
+else bad "the launch didn't start, but said no refusal: $(V "tail -2 $T/launch-2.log" | tr '\n' ';')"; fi
 check "Photos quit: no decoder jail is left" 0 "$(V "jls name | grep -c image-decode" | tr -d ' ')"
 
 echo "=== Photos in Work"
 V "su -m alice -c 'portcullis policy grant org.atrium.photos'" >/dev/null
 V "PF=/var/db/atrium/alice/policy.toml; printf '[personas.work]\ncolour = \"blue\"\n' >> \$PF"
-V "daemon -f -o $T/launch-work.log su -m alice -c 'portcullis launch --no-prompt --persona work org.atrium.photos' </dev/null"
+wlaunch() { V "daemon -f -o $T/launch-work.log su -m alice -c 'portcullis launch --no-prompt --persona work org.atrium.photos' </dev/null"; }
+# The first launch makes Work's Pictures; a picture of Work's own goes in,
+# and Photos starts again to walk it.
+WP=$AH/.atrium/personas/work/Pictures
+wlaunch
+i=0; while [ $i -lt 60 ] && ! V "pgrep -x atrium-photos >/dev/null"; do sleep 2; i=$((i+2)); done
+V "test -d $WP && install -o alice -g \$(stat -f %g $WP) -m 0660 $B/b-green.png $WP/w-work.png; pkill -x atrium-photos"; sleep 4
+wlaunch
 i=0; while [ $i -lt 60 ] && ! V "pgrep -x atrium-photos >/dev/null"; do sleep 2; i=$((i+2)); done
 WPID=$(V "pgrep -x atrium-photos | head -1")
 [ -n "$WPID" ] && ok "Photos started in Work" || bad "no Photos in Work: $(V "tail -3 $T/launch-work.log; grep -iE 'refus|error' $PLOG | tail -3" | tr '\n' ';')"
@@ -338,13 +353,14 @@ if [ -n "$WPID" ]; then
     WJ=$(V "ps -o jid= -p $WPID" | tr -d ' '); WU=$(V "ps -o uid= -p $WPID" | tr -d ' ')
     WROOT=$(V "jls -j $WJ path" 2>/dev/null); WN=$(V "id -nu $WU")
     WM=$(V "mount -p | awk -v r=$WROOT/ 'index(\$2, r)==1 && \$1 ~ \"^(/usr)?/home/\" {print \$1}'")
-    check "its only /home mount is Work's Pictures" "$AH/.atrium/personas/work/Pictures" "$WM"
+    check "its only /home mount is Work's Pictures" "$WP" "$WM"
     logwait $T/launch-work.log 'atrium-photos: walked Pictures' 40 || true
     WHOME=$(V "procstat -e $WPID" | tr ' ' '\n' | sed -n 's/^HOME=//p' | head -1)
     WL=$(V "env HOME=$WHOME jexec -u $WN $WJ /bin/photos list" 2>&1)
-    check "Work's photos list names none of Personal's pictures" 0 "$(echo "$WL" | grep -cE 'red|green|blue|evil')"
+    check "Work's photos list has Work's picture" 1 "$(echo "$WL" | grep -c 'w-work.png')"
+    check "and names none of Personal's" 0 "$(echo "$WL" | grep -cE 'red|green|blue|evil')"
 else
-    bad "Work's mount: no instance"; bad "Work's list: no instance"
+    bad "Work's mount: no instance"; bad "Work's list: no instance"; bad "Work's list: no instance"
 fi
 
 echo "=== after"
