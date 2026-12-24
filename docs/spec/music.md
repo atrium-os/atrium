@@ -183,3 +183,35 @@ says. Host tests: the three formats of one sine (ffmpeg-made fixtures)
 decode alike (FLAC sample for sample), and cuts and scribbles of each are
 errors, never panics; WAV's odd cases. Ogg Opus and Vorbis come with the
 worker, through Player's `atrium-media-demux`/`-decode`.
+
+## 13. As built: M3b the worker (2026-12-24)
+
+`atrium-music-worker` (a bin of `atrium-music/`, `src/bin/worker.rs`):
+`atrium-music-worker <song fd> <socket fd> tags | play <from frame>`. It
+closes every descriptor but stdio and its two (`close_range` around them),
+sets `RLIMIT_NOFILE` to just past them (room for the ring), `RLIMIT_CPU`
+120 s for tags and 4 h for playing, `RLIMIT_AS` 512 MiB and no processes
+(Player's `sys::limit_resources`), enters capability mode, and only then
+reads the song. The song's descriptor is narrowed to read/seek/fstat and
+the ring's to map/fstat before they are passed (Player's `sys::restricted`).
+
+- `tags`: our tag reader over the first 17 MiB and the last 128 bytes,
+  then the whole song decoded to measure it; one `Tags` answer, the cover
+  after it in 512 KiB pieces.
+- `play`: `Opened {rate, channels}`; the app makes a ring of 2 s
+  (Player's `PcmRing`) and sends it; frames before `from` are decoded and
+  dropped; the worker writes while the ring has room, so it is never more
+  than 2 s ahead, and says `Ended {frames}`, then waits for the app to hang
+  up. A word from the app while it waits is a hang-up.
+
+The app's side (`atrium_music::worker`) presumes the worker compromised:
+every frame is at most 1 MiB with no descriptors, the answer must be the
+one expected, rates 8 to 192 kHz, 1 to 8 channels, a length at most 24 h,
+a cover at most 16 MiB in pieces that add up exactly, every string passing
+the index's own bound (`shown_within`), `Ended` only at the ring's own
+write count; a tags job has 180 s, opening 10 s. Anything else kills the
+worker (dropping `Worker`) and the song is a broken job; a refusal comes
+back in its own bounded words. Host tests run the real worker: tags with a
+cover and the measured length, playback sample for sample (whole, from part
+way, MP3), refusals, and stand-in workers that quit or babble. Ogg (Opus,
+Vorbis) needs an Ogg page reader: Player's demuxer has WebM and MP4 only.

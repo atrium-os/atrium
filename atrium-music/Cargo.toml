@@ -15,9 +15,20 @@ atrium-library = { path = "../atrium-library" }
 atrium-shown = { path = "../atrium-shown" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+postcard = { version = "1", features = ["use-std"] }
+# The worker's socket, descriptors and PCM ring are Player's (sys.rs, ring.rs).
+atrium-player = { path = "../atrium-player/player" }
+# Only the worker binary reads songs.
+atrium-music-decode = { path = "../atrium-music-decode" }
+atrium-music-tags = { path = "../atrium-music-tags" }
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"
 
 [profile.release]
 panic = "abort"
+
+[[bin]]
+name = "atrium-music-worker"
+path = "src/bin/worker.rs"

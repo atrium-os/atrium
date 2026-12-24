@@ -53,7 +53,7 @@ pub struct Tags {
 impl Tags {
     /// Whether every value is within the bounds the worker keeps to: a
     /// record that says otherwise was not written by Music.
-    fn bounded(&self) -> bool {
+    pub(crate) fn bounded(&self) -> bool {
         [&self.title, &self.artist, &self.album, &self.album_artist].iter()
             .all(|v| v.as_ref().is_none_or(|s| s.len() <= MAX_VALUE && atrium_shown::shown_within(s, MAX_VALUE) == **s))
     }
