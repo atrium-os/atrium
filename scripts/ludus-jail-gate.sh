@@ -78,7 +78,14 @@ own=0
 # launched game is played once more full screen (game-mode.md §2.3).
 mode=0
 [ "$launch" = 1 ] && [ "${LUDUS_GATE_GAMEMODE:-0}" = 1 ] && [ -x bin/forum-wm ] && [ -x bin/forum-ctl ] &&
-    [ -x bin/moderamend ] && mode=1
+    [ -x bin/moderamend ] && [ -f 60-atrium-moderamend.toml ] && mode=1
+# moderamend asks portcullisd which jails run, and portcullisd answers only a
+# service whose manifest in services.d grants that; it is there before
+# portcullisd starts.
+[ "$mode" = 0 ] || {
+    install -d -o root -g wheel -m 0755 /etc/atrium/services.d
+    install -o root -g wheel -m 0644 60-atrium-moderamend.toml /etc/atrium/services.d/
+}
 gate_begin ludus-jails $((11 + 4 * show + 9 * launch + 2 * sound + 4 * own + own * launch + 4 * mode))
 display=/var/run/ludus-gate
 limen_uid=65022
@@ -665,6 +672,7 @@ POLICY
         pkill -x forum-wm || true
         pkill -x moderamend || true
         cp "$display/moderamend.log" "$display/forum-wm.log" "$output/" 2>/dev/null || true
+        grep -c 'uid=65059' /var/log/atrium/portcullisd-ludus.log >"$output/mode-asked-portcullisd.txt" 2>/dev/null || true
         [ "$GATE_FAILS" = 0 ] || {
             tail -20 "$output/forum-wm.log"
             tail -20 "$output/moderamend.log"

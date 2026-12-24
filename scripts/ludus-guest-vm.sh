@@ -191,6 +191,7 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
                 >"$evidence/build-$2.log" 2>&1 || { tail -20 "$evidence/build-$2.log"; gate_abort "$2 did not cross-build"; }
             cp "$root/$1/target/$target/release/$2" "$stage/jail/bin/"
         done
+        cp "$root/moderamen/etc/services.d/60-atrium-moderamend.toml" "$stage/jail/"
     fi
     cp "$root/ludus-gate/target/$target/release/ludus-gate-host" "$stage/kit/ludus-worker" "$stage/jail/bin/"
     cp "$stage/kit/ludus-yard" "$stage/jail/bin/ludus-yard"
