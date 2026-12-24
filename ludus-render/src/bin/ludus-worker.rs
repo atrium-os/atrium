@@ -10,7 +10,7 @@
 //! started it. It waits there for `START <token> <generation> <scene bytes>
 //! <assets|none>`, takes the assets directory as a passed descriptor after
 //! answering `SEND_ASSETS`, and answers `READY <adapter>` once it can draw.
-//! With a sixth word, `display`, it also asks `SEND_DISPLAY` for a connection
+//! With two more words, `display WIDTHxHEIGHT`, it also asks `SEND_DISPLAY` for a connection
 //! to the compositor, opens a window there that waits to be embedded in its
 //! owner's, and says `EMBED <token>` before `READY`: whoever started it
 //! binds that token to the owner's window. Each frame then goes to that
@@ -56,6 +56,8 @@ struct Start {
     grant: usize,
     assets: Option<OwnedFd>,
     display: Option<OwnedFd>,
+    /// The frame's size, when the supervisor names one for the display.
+    extent: Option<(u32, u32)>,
 }
 
 /// How long the supervisor may take over each step of the start.
@@ -84,8 +86,11 @@ fn start_from(mut control: &UnixStream) -> io::Result<Start> {
     let line = std::str::from_utf8(&line).map_err(|_| err("start line is not text"))?;
     let words: Vec<&str> = line.split(' ').collect();
     let (token, generation, grant, assets, display) = match words.as_slice() {
-        ["START", token, generation, grant, assets] => (token, generation, grant, assets, false),
-        ["START", token, generation, grant, assets, "display"] => (token, generation, grant, assets, true),
+        ["START", token, generation, grant, assets] => (token, generation, grant, assets, None),
+        ["START", token, generation, grant, assets, "display", extent] => {
+            let size = extent.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
+            (token, generation, grant, assets, Some(size.ok_or(err("bad display extent"))?))
+        }
         _ => return Err(err("expected START")),
     };
     if token.len() != 32 || !token.bytes().all(|c| c.is_ascii_hexdigit()) {
@@ -102,13 +107,15 @@ fn start_from(mut control: &UnixStream) -> io::Result<Start> {
         }
         _ => return Err(err("expected assets or none")),
     };
-    let display = if display {
-        control.write_all(b"SEND_DISPLAY\n")?;
-        Some(atrium_fdpass::recv_fd(control.as_raw_fd())?)
-    } else {
-        None
+    let extent: Option<(u32, u32)> = display;
+    let display = match extent {
+        Some(_) => {
+            control.write_all(b"SEND_DISPLAY\n")?;
+            Some(atrium_fdpass::recv_fd(control.as_raw_fd())?)
+        }
+        None => None,
     };
-    Ok(Start { token, generation, grant, assets, display })
+    Ok(Start { token, generation, grant, assets, display, extent })
 }
 
 fn main() -> io::Result<()> {
@@ -178,12 +185,13 @@ fn main() -> io::Result<()> {
                 grant: need("--scene-limit")?.parse().map_err(|_| err("bad scene limit"))?,
                 assets,
                 display: None,
+                extent: None,
             }
         }
     };
-    let Start { token, generation, grant, assets, display } = start;
+    let Start { token, generation, grant, assets, display, extent } = start;
     let (width, height) = match opts.get("--extent") {
-        None => (1280, 720),
+        None => extent.unwrap_or((1280, 720)),
         Some(extent) => {
             let (w, h) = extent.split_once('x').ok_or(err("bad extent"))?;
             (w.parse().map_err(|_| err("bad extent"))?, h.parse().map_err(|_| err("bad extent"))?)

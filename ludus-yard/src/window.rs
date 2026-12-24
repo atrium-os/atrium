@@ -1,0 +1,75 @@
+//! The game's own window on the compositor: ordinary app graphics, from
+//! the game's jail, with a frame around the place where the scene goes. The
+//! game never draws the scene and never sees its pixels; the scene worker's
+//! window is bound into this one by whoever started both.
+
+use std::time::{Duration, Instant};
+
+use fresco_client::{Connection, Event, JAILED_FRESCO_SOCKET};
+use fresco_protocol::{RectParams, WindowHints};
+
+/// Where the scene sits inside the window, in logical points: a margin on
+/// each side and a taller one above.
+pub const SCENE_AT: (f32, f32) = (16.0, 40.0);
+const MARGIN: u32 = 16;
+const HEADER: u32 = 40;
+const WAIT: Duration = Duration::from_secs(15);
+
+/// Open the window described by the bundle's `window` file, "SCENE_WIDTH
+/// SCENE_HEIGHT X Y" in logical points, and return the connection that
+/// keeps it open with the window's embed token.
+pub fn open(text: &str) -> Result<(Connection, u128), String> {
+    let words: Vec<&str> = text.split_ascii_whitespace().collect();
+    let [w, h, x, y] = words.as_slice() else {
+        return Err("window: expected `WIDTH HEIGHT X Y`".into());
+    };
+    let number = |s: &str, most: u32| s.parse::<u32>().ok().filter(|n| *n <= most).ok_or("window: bad number".to_string());
+    let (w, h) = (number(w, 4096)?.max(1), number(h, 4096)?.max(1));
+    // At most 16,384: fits an i32.
+    let (x, y) = (number(x, 16_384)? as i32, number(y, 16_384)? as i32);
+    let (width, height) = (w + 2 * MARGIN, h + HEADER + MARGIN);
+
+    let io = |what: &str, e: std::io::Error| format!("window: {what}: {e}");
+    let mut display = Connection::connect(JAILED_FRESCO_SOCKET).map_err(|e| io("connect", e))?;
+    display.set_read_timeout(Some(WAIT)).map_err(|e| io("timeout", e))?;
+    let hints = WindowHints {
+        min_size: Some((width, height)),
+        server_decorations: Some(false),
+        initial_position: Some((x, y)),
+        ..Default::default()
+    };
+    let id = display.window_create(width, height, "Ludus yard".to_string(), hints).map_err(|e| io("create", e))?;
+    let until = Instant::now() + WAIT;
+    let token = loop {
+        let left = until.checked_duration_since(Instant::now()).ok_or("window: no embed token")?;
+        match display.wait_event(Some(left)).map_err(|e| io("event", e))? {
+            Some(Event::EmbedToken { window_id, token }) if window_id == id => break token,
+            Some(Event::CloseRequested { window_id }) if window_id == id => return Err("window: closed".into()),
+            None => return Err("window: no embed token".into()),
+            _ => (),
+        }
+    };
+    let k = display.window_scale(id);
+    let rect = |x: f32, y: f32, w: f32, h: f32, rgb: [f32; 3]| RectParams {
+        x: x * k,
+        y: y * k,
+        w: w * k,
+        h: h * k,
+        r: rgb[0],
+        g: rgb[1],
+        b: rgb[2],
+        a: 1.0,
+        radius: 0.0,
+    };
+    // Sizes are at most a few thousand, exact in an f32.
+    let (fw, fh) = (width as f32, height as f32);
+    let mut frame = display.frame().map_err(|e| io("frame", e))?;
+    frame.rect(rect(0.0, 0.0, fw, fh, [0.92, 0.94, 0.95])).map_err(|e| io("draw", e))?;
+    // A dark border one point outside the scene; the scene covers its inside.
+    frame
+        .rect(rect(SCENE_AT.0 - 1.0, SCENE_AT.1 - 1.0, w as f32 + 2.0, h as f32 + 2.0, [0.20, 0.25, 0.28]))
+        .map_err(|e| io("draw", e))?;
+    frame.finish().map_err(|e| io("draw", e))?;
+    display.window_present(id).map_err(|e| io("present", e))?;
+    Ok((display, u128::from_be_bytes(token)))
+}

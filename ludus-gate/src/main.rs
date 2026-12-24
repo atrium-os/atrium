@@ -13,6 +13,13 @@
 //! requires the second to finish with the right result, the first one's
 //! worker to end by itself, and every jail to be gone afterwards.
 //!
+//! With `LUDUS_GATE_DISPLAY` naming a directory that holds a headless
+//! compositor's `activation.sock`, `wm.sock` and `screen.png`, it also does
+//! what Limen does for an embedded view: it gets each worker a compositor
+//! connection that can only open windows waiting to be embedded, binds each
+//! worker's window into its game's window, and keeps the screen as it was
+//! with both games showing and after one was killed.
+//!
 //! It mirrors `fresco-3d-gate-host`, which does this for the diagnostic
 //! worker.
 
@@ -39,6 +46,57 @@ const GAME_CAP_MB: u64 = 256;
 const SCENE_BYTES: u64 = 64 << 20;
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 const O_DIRECTORY: i32 = 0x0002_0000;
+/// The scene's frame, and where the game's window keeps a place for it, in
+/// the window's points (ludus-yard's `window::SCENE_AT`).
+const SCENE: (u32, u32) = (320, 180);
+const SCENE_AT: [f32; 2] = [16.0, 40.0];
+/// How long the compositor is given to put a held frame on its screen.
+const SETTLE: Duration = Duration::from_millis(2500);
+
+/// The headless compositor of a display run: its private sockets and its
+/// picture of the screen.
+struct Screen {
+    dir: std::path::PathBuf,
+}
+impl Screen {
+    fn from_env() -> Option<Self> {
+        std::env::var_os("LUDUS_GATE_DISPLAY").map(|dir| Self { dir: dir.into() })
+    }
+    fn binder(&self) -> limen::fresco::Frescod {
+        limen::fresco::Frescod::new(self.dir.join("activation.sock"))
+    }
+    /// Keep the screen as it is now, and what is on it.
+    fn keep(&self, out: &Path, name: &str) -> Result<()> {
+        std::thread::sleep(SETTLE);
+        fs::copy(self.dir.join("screen.png"), out.join(format!("screen-{name}.png")))?;
+        let mut wm = fresco_client::Connection::connect(self.dir.join("wm.sock"))?;
+        wm.set_read_timeout(Some(Duration::from_secs(4)))?;
+        let all = wm.wm_enumerate_all()?;
+        let mut rows = String::from("record\tid\towner_or_parent\tuid\tx\ty\tw\th\n");
+        for s in &all.surfaces {
+            rows += &format!(
+                "surface\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                s.surface_id, s.owner_app, s.owner_uid, s.rect.x, s.rect.y, s.rect.w, s.rect.h
+            );
+        }
+        for [child, parent] in &all.embeds {
+            rows += &format!("embed\t{child}\t{parent}\n");
+        }
+        fs::write(out.join(format!("geometry-{name}.tsv")), rows)?;
+        Ok(())
+    }
+}
+
+fn embed_token(hex: &str) -> Result<[u8; 16]> {
+    if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("bad embed token".into());
+    }
+    let token = u128::from_str_radix(hex, 16)?.to_be_bytes();
+    if token == [0; 16] {
+        return Err("zero embed token".into());
+    }
+    Ok(token)
+}
 
 fn fail(msg: impl Into<String>) -> io::Error {
     io::Error::other(msg.into())
@@ -180,12 +238,17 @@ fn attest(jobs: &[&Job], output: &Path, label: &str) -> Result<Vec<u32>> {
 
 /// Tell a waiting worker whose it is, and hand it `game`'s installed assets.
 /// Returns the adapter it says it draws with.
-fn start_worker(worker: &mut Job, game: &str) -> Result<String> {
+fn start_worker(worker: &mut Job, game: &str, screen: Option<&Screen>) -> Result<(String, Option<[u8; 16]>)> {
     let mut bytes = [0u8; 20];
     File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     let token: String = bytes[..16].iter().map(|b| format!("{b:02x}")).collect();
     let generation = u32::from_ne_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]).max(1);
-    writeln!(worker.control, "START {token} {generation} {SCENE_BYTES} assets")?;
+    match screen {
+        None => writeln!(worker.control, "START {token} {generation} {SCENE_BYTES} assets")?,
+        Some(_) => {
+            writeln!(worker.control, "START {token} {generation} {SCENE_BYTES} assets display {}x{}", SCENE.0, SCENE.1)?
+        }
+    }
     let asked = control_line(&mut worker.control, CALL_TIMEOUT)?;
     if asked != "SEND_ASSETS" {
         return Err(fail(format!("{}: expected SEND_ASSETS, got {asked:?}", worker.name)).into());
@@ -197,9 +260,25 @@ fn start_worker(worker: &mut Job, game: &str) -> Result<String> {
         .custom_flags(O_DIRECTORY)
         .open(format!("/var/lib/atrium/apps/{game}/assets"))?;
     atrium_fdpass::send_fd(worker.control.as_raw_fd(), assets.as_raw_fd())?;
+    let embed = match screen {
+        None => None,
+        Some(screen) => {
+            let asked = control_line(&mut worker.control, CALL_TIMEOUT)?;
+            if asked != "SEND_DISPLAY" {
+                return Err(fail(format!("{}: expected SEND_DISPLAY, got {asked:?}", worker.name)).into());
+            }
+            // A connection whose windows belong to the worker's user and
+            // stay hidden until bound.
+            let display = screen.binder().open_embed(RENDER_UID)?;
+            atrium_fdpass::send_fd(worker.control.as_raw_fd(), display.as_raw_fd())?;
+            let said = control_line(&mut worker.control, CALL_TIMEOUT)?;
+            let hex = said.strip_prefix("EMBED ").ok_or_else(|| fail(format!("{}: expected EMBED, got {said:?}", worker.name)))?;
+            Some(embed_token(hex)?)
+        }
+    };
     let ready = control_line(&mut worker.control, CALL_TIMEOUT)?;
     match ready.strip_prefix("READY ") {
-        Some(adapter) if !adapter.is_empty() => Ok(adapter.to_owned()),
+        Some(adapter) if !adapter.is_empty() => Ok((adapter.to_owned(), embed)),
         _ => Err(fail(format!("{}: expected READY, got {ready:?}", worker.name)).into()),
     }
 }
@@ -241,13 +320,20 @@ fn cleared(names: &[String], out: &Path) -> Result<()> {
 }
 
 /// Read a game's report to its end: `name value...` lines until it closes.
-fn report(game: &mut Job, out: &Path, tag: &str) -> Result<Vec<String>> {
+fn report(game: &mut Job, out: &Path, tag: &str, screen: Option<&Screen>) -> Result<Vec<String>> {
     let mut lines = Vec::new();
     // A game that never finishes is a failure, not a wait.
     let deadline = Instant::now() + Duration::from_secs(180);
     loop {
         let left = deadline.checked_duration_since(Instant::now()).ok_or("the game did not finish")?;
         match control_line(&mut game.control, left) {
+            // A later hold: the game is still and its last frame is drawn.
+            Ok(line) if line.starts_with("holding ") => {
+                if let Some(screen) = screen {
+                    screen.keep(out, "after")?;
+                }
+                game.control.write_all(b"GO\n")?;
+            }
             Ok(line) => lines.push(line),
             Err(_) => break,
         }
@@ -286,8 +372,9 @@ fn main() -> Result<()> {
     let mut worker_a = launch(WORKER, "ludus-worker", "_frescod", RENDER_UID, WORKER_CAP_MB, &tag("wa"), wire_wa, out)?;
     let mut worker_b = launch(WORKER, "ludus-worker", "_frescod", RENDER_UID, WORKER_CAP_MB, &tag("wb"), wire_wb, out)?;
     attest(&[&worker_a, &worker_b], out, "workers")?;
-    let adapter_a = start_worker(&mut worker_a, GAME_A)?;
-    let adapter_b = start_worker(&mut worker_b, GAME_B)?;
+    let screen = Screen::from_env();
+    let (adapter_a, embed_a) = start_worker(&mut worker_a, GAME_A, screen.as_ref())?;
+    let (adapter_b, embed_b) = start_worker(&mut worker_b, GAME_B, screen.as_ref())?;
     fs::write(out.join("adapters.txt"), format!("a {adapter_a}\nb {adapter_b}\n"))?;
     println!("LUDUS_GATE workers ready: a on {adapter_a}; b on {adapter_b}");
 
@@ -295,7 +382,21 @@ fn main() -> Result<()> {
     // to go, so that all four jails are alive together when attested.
     let mut game_a = launch(GAME_A, "yard", "atriumdev", app_uid, GAME_CAP_MB, &tag("ga"), wire_ga, out)?;
     let mut game_b = launch(GAME_B, "yard", "atriumdev", app_uid, GAME_CAP_MB, &tag("gb"), wire_gb, out)?;
-    for game in [&mut game_a, &mut game_b] {
+    for (game, embed) in [(&mut game_a, embed_a), (&mut game_b, embed_b)] {
+        if let (Some(screen), Some(child)) = (screen.as_ref(), embed) {
+            use limen::daemon::Compositor;
+            let said = control_line(&mut game.control, CALL_TIMEOUT)?;
+            let hex = said.strip_prefix("window ").ok_or_else(|| fail(format!("{}: expected `window`, got {said:?}", game.name)))?;
+            // SCENE is a few hundred points, exact in an f32.
+            let place = [SCENE_AT[0], SCENE_AT[1], SCENE.0 as f32, SCENE.1 as f32];
+            let owners = screen
+                .binder()
+                .bind(embed_token(hex)?, child, limen::catalogue::SlotKind::Plain, Some(place), 0)
+                .map_err(|why| fail(format!("the compositor refused to bind {}'s scene: {why}", game.name)))?;
+            if owners != (app_uid, RENDER_UID) {
+                return Err(fail(format!("{}: bound windows belong to {owners:?}", game.name)).into());
+            }
+        }
         let line = control_line(&mut game.control, CALL_TIMEOUT)?;
         if line != "holding 0" {
             return Err(fail(format!("{}: expected `holding 0`, got {line:?}", game.name)).into());
@@ -308,12 +409,26 @@ fn main() -> Result<()> {
     // Go. A plays for a very long time; it is killed while B plays.
     game_a.control.write_all(b"GO\n")?;
     game_b.control.write_all(b"GO\n")?;
+    if let Some(screen) = screen.as_ref() {
+        // Both hold again at the same frame of the same play, so the two
+        // scenes on the screen must be the same picture.
+        for game in [&mut game_a, &mut game_b] {
+            let line = control_line(&mut game.control, CALL_TIMEOUT)?;
+            if line != "holding 120" {
+                return Err(fail(format!("{}: expected `holding 120`, got {line:?}", game.name)).into());
+            }
+        }
+        screen.keep(out, "both")?;
+        println!("LUDUS_GATE both scenes bound into their games' windows and the screen kept");
+        game_a.control.write_all(b"GO\n")?;
+        game_b.control.write_all(b"GO\n")?;
+    }
     std::thread::sleep(Duration::from_millis(300));
     let a_name = game_a.name.clone();
     drop(game_a);
     println!("LUDUS_GATE game a killed in mid-game");
 
-    let b = report(&mut game_b, out, "b")?;
+    let b = report(&mut game_b, out, "b", screen.as_ref())?;
     let (ball, crate_a) = (value(&b, "at ball")?, value(&b, "at crate-a")?);
     let (commits, shown, presented) = (value(&b, "commits")?, value(&b, "shown")?, value(&b, "presented")?);
     let (open, end) = (value(&b, "device-bytes-at-open")?, value(&b, "device-bytes-at-end")?);

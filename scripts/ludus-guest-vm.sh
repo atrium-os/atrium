@@ -124,6 +124,12 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
     (cd "$root/ludus-gate" && RUSTFLAGS="$cross" nice -n 19 cargo build --locked --release -j "$jobs" --target "$target") \
         >"$evidence/build-ludus-gate.log" 2>&1 || gate_abort "ludus-gate did not cross-build"
     mkdir "$stage/jail" "$stage/jail/bin"
+    show=${LUDUS_GUEST_SHOW:-0}
+    if [ "$show" = 1 ]; then
+        (cd "$root/frescod" && RUSTFLAGS="$cross" nice -n 19 cargo build --release -j "$jobs" --target "$target" --bin frescod) \
+            >"$evidence/build-frescod.log" 2>&1 || gate_abort "frescod did not cross-build"
+        cp "$root/frescod/target/$target/release/frescod" "$stage/jail/bin/"
+    fi
     cp "$root/ludus-gate/target/$target/release/ludus-gate-host" "$stage/kit/ludus-worker" "$stage/jail/bin/"
     cp "$stage/kit/ludus-yard" "$stage/jail/bin/ludus-yard"
     cp -R "$stage/kit/shaders" "$stage/kit/bundle" "$stage/jail/"
@@ -133,14 +139,22 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
     vssh 'cat >/root/ludus-guest/jail.tar' <"$stage/jail.tar"
     got=$(vssh 'sha256 -q /root/ludus-guest/jail.tar && cd /root/ludus-guest && tar -xf jail.tar' | head -1)
     [ "$want" = "$got" ] || gate_abort "the jail kit did not arrive whole"
-    vssh 'cd /root/ludus-guest/jail && LUDUS_GATE_DISPOSABLE=1 timeout 300 sh ludus-jail-gate.sh /root/ludus-guest/jail' >"$evidence/jail-gate.log" 2>&1 || true
+    vssh 'cd /root/ludus-guest/jail && LUDUS_GATE_DISPOSABLE=1 LUDUS_GATE_SHOW=$show timeout 400 sh ludus-jail-gate.sh /root/ludus-guest/jail' >"$evidence/jail-gate.log" 2>&1 || true
     cat "$evidence/jail-gate.log"
     vssh 'cat /root/ludus-guest/jail/inventory.txt' >"$evidence/jail-inventory.txt" 2>/dev/null || true
     where=$(sed -n 's/^LUDUS_JAIL_EVIDENCE=//p' "$evidence/jail-gate.log" | head -1)
     case "$where" in
         /root/ludus-jail-gate.*) vssh "tar -C '$where' -cf - ." >"$evidence/jail-evidence.tar" 2>/dev/null || true ;;
     esac
-    check "the jail gate passed in the guest" "ludus-jails: 11 ok, 0 failed" "$(tail -1 "$evidence/jail-gate.log")"
+    check "the jail gate passed in the guest" "ludus-jails: $((11 + 3 * show)) ok, 0 failed" "$(tail -1 "$evidence/jail-gate.log")"
     GATE_EXPECT=9
+    if [ "$show" = 1 ]; then
+        mkdir -p "$evidence/jail-evidence"
+        tar -C "$evidence/jail-evidence" -xf "$evidence/jail-evidence.tar" 2>/dev/null || true
+        verdict=$(python3 "$root/scripts/ludus-screen-verdict.py" "$evidence/jail-evidence/run" 2>&1 | tee "$evidence/screen-verdict.txt" | tail -1)
+        cat "$evidence/screen-verdict.txt"
+        check "both scenes are on the screen in their games' windows, and one goes with its game" "screen ok" "$verdict"
+        GATE_EXPECT=10
+    fi
 fi
 gate_end

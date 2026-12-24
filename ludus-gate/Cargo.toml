@@ -12,3 +12,5 @@ path = "src/main.rs"
 
 [dependencies]
 atrium-fdpass = { path = "../atrium-fdpass" }
+fresco-client = { path = "../fresco-client" }
+limen = { path = "../limen" }
