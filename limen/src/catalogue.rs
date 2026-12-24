@@ -70,6 +70,9 @@ pub const VESTIBULUM: &str = "org.atrium.vestibulum";
 /// The Navigator's engine jail host (legacy-web tier 4): a page's live
 /// islands.
 pub const NAVIGATOR_ENGINE: &str = "org.atrium.navigator.engine";
+/// The Ludus scene worker (ludus.md §5): draws a game's 3D scene in a jail
+/// of its own, from edits it takes on a private channel.
+pub const LUDUS_WORKER: &str = "org.atrium.ludus.worker";
 /// Scrinium, the file manager, which also serves the system picker
 /// (scrinium.md §4): it holds the user's sticks and hands out one pick.
 pub const SCRINIUM: &str = "org.atrium.scrinium";
@@ -109,6 +112,9 @@ pub const ROLES: &[Role] = &[
     Role { name: "mail-sign-in-page", provider: Provider::Worker("org.atrium.navigator.mail-page"), slot: SlotKind::SignInPage, takes_fd: true, returns_fd: false },
     Role { name: "mail-sign-in", provider: Provider::System("org.atrium.navigator"), slot: SlotKind::Sheet { w: 720, h: 540 }, takes_fd: false, returns_fd: false },
     Role { name: "web-island", provider: Provider::Worker(NAVIGATOR_ENGINE), slot: SlotKind::Island, takes_fd: false, returns_fd: false },
+    // A game's 3D scene (ludus.md §9): the fixed worker, with a private
+    // channel between it and the parent that limend makes and never reads.
+    Role { name: "scene", provider: Provider::Worker(LUDUS_WORKER), slot: SlotKind::Plain, takes_fd: false, returns_fd: false },
     Role { name: "map", provider: Provider::User, slot: SlotKind::Plain, takes_fd: false, returns_fd: false },
     Role { name: "editor-extension", provider: Provider::Plugin, slot: SlotKind::Plain, takes_fd: false, returns_fd: false },
     // The PDF comes with Print; Save as PDF goes back read-only.

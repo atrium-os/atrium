@@ -45,6 +45,11 @@ pub mod op {
     /// [`Usage`]: how much memory one of the parent's spawned embeds uses
     /// now, [`Reply::Usage`] (navigator-ui.md §15.3).
     pub const USAGE: u16 = 0x0f;
+    /// `(window, z)`: the Ludus scene worker for a game's window, with a
+    /// fresh private scene channel ([`ParentEvent::SceneWire`]). The role
+    /// `scene` is refused on a plain [`REQUEST`]: it is nothing without
+    /// its channel.
+    pub const REQUEST_SCENE: u16 = 0x1f;
     // child or system provider
     pub const PROVIDE: u16 = 0x10;
     pub const READY: u16 = 0x11;
@@ -276,6 +281,11 @@ pub enum ParentEvent {
     /// Take the socket with Parent::take_island_fetch.
     IslandFetch { embed: EmbedId },
     IslandStopped { embed: EmbedId },
+    /// The parent's end of the private scene channel limend paired for a
+    /// `scene` embed; the worker holds the other. Take the socket with
+    /// [`Parent::take_scene_wire`](crate::client::Parent::take_scene_wire).
+    /// Added at the end of the enum.
+    SceneWire { embed: EmbedId },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

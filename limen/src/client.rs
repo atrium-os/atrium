@@ -144,6 +144,13 @@ impl Parent {
         self.island(op::REQUEST_PAGE_ISLAND, window, z)
     }
 
+    /// The Ludus scene worker for `window` (ludus.md §9): the next
+    /// [`ParentEvent::SceneWire`] for the embed carries this end of the
+    /// private scene channel, claimed with [`Parent::take_scene_wire`].
+    pub fn request_scene(&mut self, window: WindowToken, z: u8) -> Result<EmbedId, Error> {
+        self.island(op::REQUEST_SCENE, window, z)
+    }
+
     fn island(&mut self, opc: u16, window: WindowToken, z: u8) -> Result<EmbedId, Error> {
         match self.0.call(opc, &(window, z))? {
             Reply::Embed { embed } => Ok(embed),
@@ -259,9 +266,9 @@ impl Parent {
     pub fn poll(&mut self, wait: Duration) -> Result<Option<ParentEvent>, Error> {
         let ev = self.0.poll(wait)?;
         self.2 = None;
-        if let Some(ParentEvent::IslandFetch { embed }) = ev {
+        if let Some(ParentEvent::IslandFetch { embed } | ParentEvent::SceneWire { embed }) = ev {
             let fd = self.0.conn.take_fds(1).and_then(|mut fds| fds.pop())
-                .ok_or_else(|| io::Error::other("missing island fetch channel"))?;
+                .ok_or_else(|| io::Error::other("missing private channel"))?;
             self.2 = Some((embed, UnixStream::from(fd)));
         }
         if matches!(ev, Some(ParentEvent::MessageFd { .. })) {
@@ -274,6 +281,11 @@ impl Parent {
 
     /// Claim only the transport announced by the latest IslandFetch event.
     pub fn take_island_fetch(&mut self, embed: EmbedId) -> Option<UnixStream> {
+        self.2.take_if(|(id, _)| *id == embed).map(|(_, socket)| socket)
+    }
+
+    /// Claim only the scene channel announced by the latest SceneWire event.
+    pub fn take_scene_wire(&mut self, embed: EmbedId) -> Option<UnixStream> {
         self.2.take_if(|(id, _)| *id == embed).map(|(_, socket)| socket)
     }
 
