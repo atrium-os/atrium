@@ -47,10 +47,11 @@ fn said(r: &Record) -> &'static str {
     }
 }
 
-/// `YYYY:MM:DD HH:MM:SS` as `YYYY-MM-DD HH:MM`.
+/// `YYYY:MM:DD HH:MM:SS` as `YYYY-MM-DD HH:MM`. The date may be the
+/// picture's own text (EXIF), so it is shown by the same rule as names.
 fn when(r: &Record) -> String {
     let w = r.when();
-    format!("{} {}", w.get(..10).unwrap_or("").replace(':', "-"), w.get(11..16).unwrap_or(""))
+    names::shown(&format!("{} {}", w.get(..10).unwrap_or("").replace(':', "-"), w.get(11..16).unwrap_or("")))
 }
 
 pub fn run(args: &[String], data: &Path, out: &mut dyn Write) -> Done {
@@ -172,5 +173,22 @@ mod tests {
         assert_eq!(go(t.path(), &["list"]), (0, String::new(), String::new()));
         assert_eq!(go(t.path(), &["albums"]).0, 1);
         assert_eq!(go(t.path(), &[]).0, 1);
+    }
+
+    /// A name or a date can't drive the terminal (P4-L1): no ESC, no C1
+    /// controls, no BEL reach the output.
+    #[test]
+    fn names_and_dates_reach_the_terminal_without_controls() {
+        let t = tempfile::tempdir().unwrap();
+        let mut ix = Index::default();
+        put(&mut ix, "x\x1b]52;c;aGk=\x07y\u{9b}2J.jpg", 0xa, Some("20\x1b[2J24:07:14 10:02:00"), false);
+        ix.save(&t.path().join("index")).unwrap();
+        let (s, list, _) = go(t.path(), &["list"]);
+        let (_, show, _) = go(t.path(), &["show", "1-a-7"]);
+        assert_eq!(s, 0);
+        for out in [&list, &show] {
+            assert!(!out.chars().any(|c| c != '\n' && c != '\t' && c.is_control()), "{out:?}");
+            assert!(out.contains("x]52;c;aGk=y2J.jpg"), "{out:?}");
+        }
     }
 }
