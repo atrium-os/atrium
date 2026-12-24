@@ -209,6 +209,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         // An address chosen in the earlier root names nothing the
         // owner chose in this one (review finding C-F-2).
         next.obj_mut(tcap.obj)?.fault_at = None;
+        next.obj_mut(tcap.obj)?.bound_at = None;
         *self = next;
         Ok(Progress::Done)
     }
@@ -319,6 +320,39 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let tcap = self.written(thread, Kind::Thread)?;
         self.obj_mut(tcap.obj)?.fault_at = at;
         Ok(())
+    }
+
+    /// `Thread.BindNotification` (kernel spec §6.3a): from now on,
+    /// while the thread waits to receive at an endpoint it also has
+    /// the waiter's place at the notification this address from its
+    /// root CNode leads to, and a signal there ends the receive;
+    /// `None` for none. Needs WRITE on the thread. Nothing is looked
+    /// up now. A receive the thread waits in listens to no
+    /// notification from this call on, whatever is named: the place
+    /// it had there is free, in this one step, and the next receive
+    /// follows the new address.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`.
+    pub fn bind_notification(
+        &mut self,
+        thread: SlotRef,
+        at: Option<crate::SlotAddr>,
+    ) -> Result<(), Error> {
+        let tcap = self.written(thread, Kind::Thread)?;
+        self.stop_listening(tcap.obj)?;
+        self.obj_mut(tcap.obj)?.bound_at = at;
+        Ok(())
+    }
+
+    /// The address of the notification the thread listens to while
+    /// it receives. For checkers.
+    #[must_use]
+    pub fn bound_of(&self, thread: ObjId) -> Option<crate::SlotAddr> {
+        let t = self.objs.get(usize::from(thread.0))?;
+        (t.kind == Some(Kind::Thread))
+            .then_some(t.bound_at)
+            .flatten()
     }
 
     /// Where the thread's faults are reported, and how many it has

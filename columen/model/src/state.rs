@@ -561,6 +561,10 @@ pub(crate) struct Obj {
     /// were reported or stopped it.
     pub(crate) fault_at: Option<crate::SlotAddr>,
     pub(crate) faults: u32,
+    /// Thread: the notification it also listens to while it waits to
+    /// receive at an endpoint, as an address from its root CNode
+    /// (kernel spec §6.3a).
+    pub(crate) bound_at: Option<crate::SlotAddr>,
     /// SchedContext: the `SchedControl` has put time in it.
     pub(crate) budget: bool,
     /// SchedContext: the core its time is on. The thread bound to it
@@ -664,6 +668,7 @@ impl Obj {
         started: false,
         fault_at: None,
         faults: 0,
+        bound_at: None,
         budget: false,
         core: 0,
         queued: None,

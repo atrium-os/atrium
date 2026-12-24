@@ -933,7 +933,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         // thread it holds name each other, as do a notification and
         // the one thread waiting at it.
         let holder = matches!(o.kind, Some(Kind::Reply | Kind::Notification));
-        if !is_thread && (o.fault_at.is_some() || o.faults != 0) {
+        if !is_thread && (o.fault_at.is_some() || o.faults != 0 || o.bound_at.is_some()) {
             return bad;
         }
         if (!is_thread && (o.wait.is_some() || o.answer.is_some()))
@@ -956,7 +956,20 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if let Some(wait) = o.wait {
             let sound = match wait {
                 Wait::Calling { ep, .. } => exists(ep, Kind::Endpoint),
-                Wait::Receiving { ep, reply, .. } => exists(ep, Kind::Endpoint) && held_by(reply),
+                // A notification it listens to holds it, as one it
+                // waits at would.
+                Wait::Receiving {
+                    ep, reply, also, ..
+                } => {
+                    exists(ep, Kind::Endpoint)
+                        && held_by(reply)
+                        && also.is_none_or(|(n, _)| {
+                            exists(n, Kind::Notification)
+                                && self.objs.get(usize::from(n.0 .0)).is_some_and(|n| {
+                                    n.holds == Some((id, o.born)) && n.signalled == 0
+                                })
+                        })
+                }
                 Wait::Answering { reply, .. } => held_by(reply),
                 // The notification holds this thread and has no bits:
                 // a thread waits only at an empty word.
@@ -1004,6 +1017,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 t.kind == Some(Kind::Thread)
                     && t.born == born
                     && match t.wait {
+                        Some(Wait::Receiving {
+                            also: Some((n, _)), ..
+                        }) if o.kind == Some(Kind::Notification) => n == (id, o.born),
                         Some(Wait::Receiving { reply, .. } | Wait::Answering { reply, .. }) => {
                             o.kind == Some(Kind::Reply) && reply == (id, o.born)
                         }
