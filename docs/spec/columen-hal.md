@@ -4722,8 +4722,10 @@ Kernel spec §4.3a, core spec §4j.
   when its timer takes the time; the two refusals; the receive allowed to a
   thread without time).
 - The second boot case moves a thread between cores from one call to the
-  next, which is the processor's business: run under KVM before main (result
-  below).
+  next, which is the processor's business: run under KVM before main.
+- Under KVM (5f654ff4, the box, three runs, 216 of 216 each, load 1 to 2;
+  `committed-5f654ff4/`): both cases pass in every run and in each of the six
+  boots that run the test program.
 
 ## 11. How it is checked
 
