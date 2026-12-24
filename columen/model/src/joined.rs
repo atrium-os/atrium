@@ -443,6 +443,11 @@ pub enum KernelCall {
         thread: SlotRef,
         space: SlotRef,
     },
+    /// `Thread.SetIPCBuffer`.
+    SetBuffer {
+        thread: SlotRef,
+        frame: SlotRef,
+    },
     /// `SchedContext.Unbind`.
     Unbind {
         sched: SlotRef,
@@ -1868,6 +1873,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             KernelCall::Suspend { thread } => done(caps.suspend(thread)),
             KernelCall::ResumeThread { thread } => done(caps.resume(thread)),
             KernelCall::SetSpace { thread, space } => done(caps.set_space(thread, space)),
+            KernelCall::SetBuffer { thread, frame } => done(caps.set_buffer(thread, frame)),
             KernelCall::Unbind { sched } => done(caps.unbind_sched(sched)),
             KernelCall::BindSched { thread, sched } => done(caps.bind_sched(thread, sched)),
             KernelCall::Configure {
@@ -2851,9 +2857,11 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 (KernelCall::Seal { frame }, _) => self
                     .frame_of(frame)
                     .is_some_and(|f| self.lingers(f, Access::Write)),
-                (_, Some((frame, Access::Write))) => self
-                    .frame_of(frame)
-                    .is_some_and(|f| self.lingers(f, Access::Exec)),
+                // The kernel writes a message buffer.
+                (KernelCall::SetBuffer { frame, .. }, _) | (_, Some((frame, Access::Write))) => {
+                    self.frame_of(frame)
+                        .is_some_and(|f| self.lingers(f, Access::Exec))
+                }
                 (_, Some((frame, Access::Exec))) => self
                     .frame_of(frame)
                     .is_some_and(|f| self.lingers(f, Access::Write)),

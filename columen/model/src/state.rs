@@ -1350,6 +1350,16 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             .map(|o| o.version)
     }
 
+    /// How many writers a frame counts that are not devices: mappings
+    /// to write, and threads whose message buffer it is. For checkers.
+    #[must_use]
+    pub fn frame_writers(&self, id: ObjId) -> Option<u32> {
+        self.objs
+            .get(usize::from(id.0))
+            .filter(|o| o.kind == Some(Kind::Frame))
+            .map(|o| o.cpu_writers)
+    }
+
     /// Whether a mapping record still leads anywhere: the address space or
     /// DMA domain it names still exists, and the page table that holds the
     /// entry is still the one installed there.

@@ -161,6 +161,8 @@ enum Op {
     SetTrapPage(SlotRef, SlotRef, bool),
     /// The thread runs in the space.
     SetSpace(SlotRef, SlotRef),
+    /// The frame is the thread's message buffer.
+    SetBuffer(SlotRef, SlotRef),
     /// The thread's slot addresses start at the CNode.
     SetRoot(SlotRef, SlotRef, u32),
     /// The thread and the SchedContext.
@@ -1724,6 +1726,12 @@ impl World {
                     true
                 }),
             ),
+            Op::SetBuffer(t, f) => (
+                from_model(self.model.set_buffer(*t, *f), |()| true),
+                from_kernel(self.kernel.set_buffer(self.name(*t), self.name(*f)), |()| {
+                    true
+                }),
+            ),
             Op::SetRoot(t, c, budget) => (
                 from_model(self.model.set_root(*t, *c, *budget), |p| {
                     p == Progress::Done
@@ -2329,7 +2337,7 @@ impl World {
                 Kind::CNode | Kind::Thread | Kind::Endpoint => {
                     let slots = match kind {
                         Kind::CNode => CN + 1,
-                        Kind::Thread => 3,
+                        Kind::Thread => 4,
                         _ => 1,
                     };
                     assert_eq!(h.slots(mem).unwrap() as usize, slots, "{ctx}");
@@ -2998,7 +3006,8 @@ impl World {
     fn compare_slots(&self, id: ObjId, h: Header, kind: Kind, ctx: &str) {
         let mem = self.kernel.mem();
         let own = match kind {
-            Kind::Thread | Kind::IrqHandler => 2,
+            Kind::Thread => 3,
+            Kind::IrqHandler => 2,
             Kind::Endpoint => 0,
             _ => CN as u16,
         };
@@ -4068,6 +4077,14 @@ impl World {
                     Note::Nothing,
                 )
             }
+            Op::SetBuffer(thread, frame) => {
+                let (t, f) = (self.name(thread), self.name(frame));
+                (
+                    KernelCall::SetBuffer { thread, frame },
+                    Box::new(move |k: &mut K, _: &mut Hw| done(k.set_buffer(t, f))),
+                    Note::Nothing,
+                )
+            }
             Op::SetRoot(thread, cnode, budget) => {
                 let (t, c) = (self.name(thread), self.name(cnode));
                 (
@@ -4587,6 +4604,7 @@ impl World {
                     Op::Map(_, _, _, Access::Exec, _) => "Map to run",
                     Op::Map(..) => "Map to write",
                     Op::MapTable(..) => "MapTable",
+                    Op::SetBuffer(..) => "SetBuffer",
                     Op::Retype { .. } | Op::MakeDomain(..) => "Retype",
                     Op::IssueDevice(..) => "IssueDevice",
                     Op::IssueHandler { .. } => "IssueHandler",
@@ -6042,6 +6060,7 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
             | Op::Detach(..)
             | Op::PathMoved(..)
             | Op::SetSpace(..)
+            | Op::SetBuffer(..)
             | Op::SetRoot(..)
             | Op::BindSched(..)
             | Op::UnbindSched(..)
@@ -6112,6 +6131,7 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
         | Op::Detach(..)
         | Op::PathMoved(..)
         | Op::SetSpace(..)
+        | Op::SetBuffer(..)
         | Op::SetRoot(..)
         | Op::BindSched(..)
         | Op::UnbindSched(..)
@@ -13790,4 +13810,234 @@ fn a_published_page_is_read_and_nothing_else_in_both() {
     assert!(w.kernel.publish(&[5]).is_err());
     assert_eq!(w.kernel.published(), Ok(None));
     assert_eq!([word(&w, 0), word(&w, 1)], [4, 1]);
+}
+
+/// A thread's message buffer (kernel spec §6.1.3) by hand: set, set
+/// again, refused for what is no buffer, counted as a writer of the
+/// frame so that nothing seals it, and given back by a revoke from
+/// above and by the thread's end. After each call the thread's third
+/// slot and the frame's counts are the model's.
+#[test]
+fn a_message_buffer_is_set_kept_and_lost_alike_in_both() {
+    let (mut w, a, _, c, d) = run_world_in(Box::new(World::boot_inner(
+        BIG_BITS, true, true, true, false,
+    )));
+    let at = |cnode, index| SlotRef { cnode, index };
+    let (thread, frame) = (at(a, 0), at(c, 0));
+    let (t, f) = (object(&w, thread), object(&w, frame));
+    let free: Vec<SlotRef> = [c, d]
+        .into_iter()
+        .flat_map(|cnode| (0..CN as u16).map(move |i| at(cnode, i)))
+        .filter(|s| w.model.slot_view(*s).is_ok_and(|v| v.cap.is_none()))
+        .collect();
+    assert!(free.len() >= 4, "{free:?}");
+    let writers = |w: &World| w.model.frame_writers(f).unwrap();
+    // The world maps the frame to write already.
+    assert_eq!(writers(&w), 1);
+    assert_eq!(w.apply(&Op::SetBuffer(thread, frame)), Ok(true));
+    assert_eq!((w.model.thread_buffer(t), writers(&w)), (Some(f), 2));
+    assert_eq!(w.apply(&Op::Seal(frame)), Err("MappingConflict"));
+    assert_eq!(w.apply(&Op::SetBuffer(thread, frame)), Ok(true));
+    assert_eq!(writers(&w), 2);
+    // Not through a capability that only reads, nor one that only
+    // writes; not an address space; not a thread that is none.
+    for (n, rights) in [Rights::READ, Rights::WRITE].into_iter().enumerate() {
+        assert_eq!(w.apply(&Op::Copy(frame, free[n], rights)), Ok(true));
+        assert_eq!(w.apply(&Op::SetBuffer(thread, free[n])), Err("NoRights"));
+    }
+    assert_eq!(w.apply(&Op::SetBuffer(thread, at(a, 4))), Err("WrongKind"));
+    assert_eq!(w.apply(&Op::SetBuffer(frame, frame)), Err("WrongKind"));
+    assert_eq!(w.apply(&Op::SetBuffer(thread, free[2])), Err("EmptySlot"));
+    // A larger frame is none, and a sealed one.
+    for (bits, dst) in [(13, free[2]), (0, free[3])] {
+        let make = Op::Retype {
+            untyped: S::BOOT_UNTYPED_SLOT,
+            kind: Kind::Frame,
+            bits,
+            dsts: vec![dst],
+        };
+        assert_eq!(w.apply(&make), Ok(true));
+    }
+    assert_eq!(w.apply(&Op::SetBuffer(thread, free[2])), Err("WrongKind"));
+    assert_eq!(w.apply(&Op::Seal(free[3])), Ok(true));
+    assert_eq!(w.apply(&Op::SetBuffer(thread, free[3])), Err("Sealed"));
+    assert_eq!((w.model.thread_buffer(t), writers(&w)), (Some(f), 2));
+    // A revoke from above takes the thread's copy with the others.
+    assert_eq!(w.apply(&Op::Revoke(frame, 99)), Ok(true));
+    assert_eq!((w.model.thread_buffer(t), writers(&w)), (None, 1));
+    // Set through a copy, it outlives the copy and goes with the
+    // thread.
+    assert_eq!(w.apply(&Op::Copy(frame, free[0], Rights::ALL)), Ok(true));
+    assert_eq!(w.apply(&Op::SetBuffer(thread, free[0])), Ok(true));
+    assert_eq!(w.apply(&Op::Delete(free[0], 9)), Ok(true));
+    assert_eq!((w.model.thread_buffer(t), writers(&w)), (Some(f), 2));
+    assert_eq!(w.apply(&Op::Unmap(frame)), Ok(true));
+    assert_eq!(w.apply(&Op::Seal(frame)), Err("MappingConflict"));
+    let mut left = 50;
+    while w.model.obj_view(t).unwrap().kind.is_some() {
+        left -= 1;
+        assert!(left > 0, "the thread does not end");
+        w.apply(&Op::Delete(thread, 9)).unwrap();
+    }
+    assert_eq!(writers(&w), 0);
+    assert_eq!(w.apply(&Op::Seal(frame)), Ok(true));
+}
+
+/// What the buffer walks count.
+#[derive(Default, Debug)]
+struct Buffers {
+    set: u64,
+    replaced: u64,
+    lost: u64,
+    refused: std::collections::BTreeMap<&'static str, u64>,
+    sealed_refused: u64,
+}
+
+impl Buffers {
+    fn note(&mut self, had: bool, has: bool, answer: Option<Answer>) {
+        match answer {
+            Some(Ok(_)) => {
+                self.set += 1;
+                self.replaced += u64::from(had);
+            }
+            Some(Err(e)) => *self.refused.entry(e).or_default() += 1,
+            None => self.lost += u64::from(had && !has),
+        }
+    }
+}
+
+fn buffers_of(w: &World) -> Vec<(ObjId, Option<ObjId>)> {
+    w.threads()
+        .into_iter()
+        .map(|t| (t, w.model.thread_buffer(t)))
+        .collect()
+}
+
+/// Message buffers set at random among every other call, without
+/// cores: threads and frames made and destroyed, frames mapped,
+/// sealed and revoked. After each call each thread's third slot and
+/// each frame's count of writers are the model's.
+#[test]
+fn message_buffers_come_and_go_alike_in_both() {
+    const PER_WORLD: u64 = 300;
+    let worlds = steps() / 8 / PER_WORLD;
+    let mut seen = Buffers::default();
+    for seed in 1..=worlds {
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let (mut w, ..) = run_world_in(Box::new(World::boot_inner(
+            BIG_BITS, true, true, true, false,
+        )));
+        for _ in 0..PER_WORLD {
+            if w.cnodes().is_empty() {
+                break;
+            }
+            let before = buffers_of(&w);
+            let had = |t: ObjId| before.iter().any(|(b, f)| *b == t && f.is_some());
+            if rng.chance(25) {
+                let thread = slot_of(&w, &mut rng, Kind::Thread);
+                let frame = slot_of(&w, &mut rng, Kind::Frame);
+                let t = w
+                    .model
+                    .slot_view(thread)
+                    .ok()
+                    .and_then(|v| v.cap)
+                    .map(|c| c.obj);
+                let answer = w.apply(&Op::SetBuffer(thread, frame));
+                seen.note(t.is_some_and(had), true, Some(answer));
+            } else {
+                let op = plain_op(&w, &mut rng);
+                let answer = w.apply(&op);
+                if matches!(op, Op::Seal(s) if answer == Err("MappingConflict")
+                && w.model.slot_view(s).ok().and_then(|v| v.cap).is_some_and(|c| {
+                    before.iter().any(|(_, f)| *f == Some(c.obj))
+                })) {
+                    seen.sealed_refused += 1;
+                }
+                for (t, f) in buffers_of(&w) {
+                    seen.note(had(t), f.is_some(), None);
+                }
+                // A thread that is gone lost its buffer with itself.
+                let now = buffers_of(&w);
+                for (t, f) in &before {
+                    if f.is_some() && !now.iter().any(|(n, _)| n == t) {
+                        seen.lost += 1;
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("{worlds} worlds: {seen:?}");
+    if steps() >= 400_000 {
+        assert!(
+            seen.set > worlds && seen.replaced > 0 && seen.lost > 0,
+            "{seen:?}"
+        );
+        for e in ["NoRights", "WrongKind", "RevokeInProgress"] {
+            assert!(
+                seen.refused.contains_key(e),
+                "never refused with {e}: {seen:?}"
+            );
+        }
+    }
+}
+
+/// The same among three cores beside the joined model: a buffer set
+/// while records of removed mappings are unanswered, and lost to a
+/// revoke another core works on.
+#[test]
+fn three_cores_set_message_buffers_alike_in_both() {
+    const PER_WORLD: u64 = 300;
+    let worlds = steps() / 16 / PER_WORLD;
+    let mut seen = Buffers::default();
+    let mut busy = 0u64;
+    for seed in 1..=worlds {
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        // Every other world has a sealed page that is run.
+        let mut w = if seed % 2 == 0 {
+            trap_world(Some(true)).0
+        } else {
+            run_world().0
+        };
+        for _ in 0..PER_WORLD {
+            if w.cnodes().is_empty() {
+                break;
+            }
+            let before = buffers_of(&w);
+            let had = |t: ObjId| before.iter().any(|(b, f)| *b == t && f.is_some());
+            let core = rng.below(CORES);
+            if rng.chance(25) && !w.cored().joined.is_waiting(core) {
+                let thread = slot_of(&w, &mut rng, Kind::Thread);
+                let frame = slot_of(&w, &mut rng, Kind::Frame);
+                let t = w
+                    .model
+                    .slot_view(thread)
+                    .ok()
+                    .and_then(|v| v.cap)
+                    .map(|c| c.obj);
+                match w.call_on(core, &Op::SetBuffer(thread, frame)) {
+                    Some(JoinOutcome::Done) => seen.note(t.is_some_and(had), true, Some(Ok(true))),
+                    Some(JoinOutcome::Refused(e)) => {
+                        seen.note(false, false, Some(Err(model_error_name(e))));
+                    }
+                    Some(JoinOutcome::Busy) => busy += 1,
+                    _ => {}
+                }
+            } else {
+                core_step(&mut w, &mut rng);
+                for (t, f) in buffers_of(&w) {
+                    seen.note(had(t), f.is_some(), None);
+                }
+            }
+        }
+        w.settle();
+    }
+    eprintln!("{worlds} worlds: {seen:?}, busy {busy}");
+    if steps() >= 400_000 {
+        assert!(seen.set > worlds && seen.lost > 0, "{seen:?}");
+        assert!(seen.refused.contains_key("Sealed"), "{seen:?}");
+        assert!(
+            busy > 0,
+            "no buffer set while a removed mapping to run lingered"
+        );
+    }
 }
