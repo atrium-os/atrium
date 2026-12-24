@@ -4105,7 +4105,7 @@ Review of 2de36fe (no High). Asked for and built:
     but is the sum bounded by the handling time?), and the
     reviewer's owed count of timer interrupts with nothing due,
     which now has fires that are meant.
-  - **The long hold found (mine, 2026-12-25; not reviewed).** Hal
+  - **The long hold found (mine, 2026-12-24; the reviewer agreed: nothing to change in the kernel).** Hal
     spec §10y. Of the longest hold of the first measured group
     under KVM (677,864 / 2,364,164 / 759,087 counts) all but
     about 12,000 is the telling of the IOMMUs to forget the
@@ -4119,6 +4119,18 @@ Review of 2de36fe (no High). Asked for and built:
     counts at most. The logs were emptied before. Not the
     kernel's work; what a real unit takes is owed on a real
     machine. The Vaahana thread is told of the number.
+  - **A full command buffer at a switch-off (the reviewer's, on
+    7b61d85; built 2026-12-24, not reviewed).** The wait for room is
+    under the lock. It was bounded (`COMMAND_SPINS` looks, then the
+    machine's loud stop) and not counted. Now every look that found
+    the buffer full is counted in the unit's fifth `Seen` word, the
+    test image prints the sum, and the boot test wants nought with
+    the IOMMU on, storm and all. The bound itself is to be set from
+    what a real unit takes (hal §5d).
+  - **The rate page (C-T-2; built 2026-12-24, not reviewed).** Hal
+    spec §10x. A sealed frame of the first cell with multiplier,
+    shift, offset and a version word; no path writes it again yet,
+    which is C-T-8's to build before any suspend.
   - **Review of f18f82f (reviewer, 2026-12-25; no High).** The
     short wait as a host test is enough. `Ack` with write alone
     is right. **C-B-6 (Low, built):** `InterruptTime` needed

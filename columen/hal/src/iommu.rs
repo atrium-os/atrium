@@ -243,7 +243,7 @@ pub fn forget_all(io: &mut impl Io, unit: &Unit) -> Result<(), Refused> {
 }
 
 /// What a unit's log has said since the unit was started, counted in
-/// the four words at [`Unit::seen`]. The counts stop at the most a
+/// the five words at [`Unit::seen`]. The counts stop at the most a
 /// word holds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Seen {
@@ -255,11 +255,15 @@ pub struct Seen {
     pub unknown: u64,
     /// How often the log was full and events were lost.
     pub overflows: u64,
+    /// How many looks at the unit's read pointer found its command
+    /// buffer full before there was room: nought on a unit that
+    /// reads what it is told.
+    pub waited: u64,
 }
 
 impl Seen {
     /// How many words are kept.
-    pub const WORDS: u64 = 4;
+    pub const WORDS: u64 = 5;
 
     /// The counts of a unit.
     #[must_use]
@@ -277,11 +281,18 @@ impl Seen {
             devices: word(1),
             unknown: word(2),
             overflows: word(3),
+            waited: word(4),
         }
     }
 
     fn keep(self, io: &mut impl Io, unit: &Unit) {
-        let words = [self.refused, self.devices, self.unknown, self.overflows];
+        let words = [
+            self.refused,
+            self.devices,
+            self.unknown,
+            self.overflows,
+            self.waited,
+        ];
         for (n, word) in (0u64..).zip(words) {
             io.store(unit.seen.wrapping_add(n.wrapping_mul(8)), word);
         }
@@ -546,6 +557,11 @@ pub fn command(io: &mut impl Io, unit: &Unit, command: amdvi::Command) -> Result
             return Err(Refused::CommandsFull);
         }
     }
+    if spins != 0 {
+        let mut seen = Seen::of(io, unit);
+        seen.waited = seen.waited.saturating_add(u64::from(spins));
+        seen.keep(io, unit);
+    }
     let at = unit.commands.wrapping_add(tail);
     let [first, second] = command;
     io.store(at, first);
@@ -622,6 +638,9 @@ mod tests {
         pending: std::cell::Cell<Option<(u64, u64)>>,
         /// How often a register was read.
         reads: std::cell::Cell<u32>,
+        /// How many looks at the read pointer pass before a unit
+        /// that reads no commands has read them all.
+        wakes: std::cell::Cell<u32>,
         /// How many looks at the status pass before the unit has
         /// stopped what it was doing when it was switched off.
         winds_down: std::cell::Cell<u32>,
@@ -654,6 +673,16 @@ mod tests {
                 } else if offset == amdvi::register::STATUS && self.winds_down.get() > 0 {
                     self.winds_down.set(self.winds_down.get() - 1);
                     word | amdvi::status::COMMANDS_RUN | amdvi::status::EVENTS_RUN
+                } else if offset == amdvi::register::COMMAND_HEAD && self.wakes.get() > 0 {
+                    self.wakes.set(self.wakes.get() - 1);
+                    if self.wakes.get() == 0 {
+                        *self
+                            .registers
+                            .get(&amdvi::register::COMMAND_TAIL)
+                            .unwrap_or(&0)
+                    } else {
+                        word
+                    }
                 } else {
                     word
                 }
@@ -805,7 +834,7 @@ mod tests {
         assert_eq!(start(&mut io, &UNIT), Ok(()));
         let first = io.wrote.iter().position(|w| w.0 == 'r').unwrap();
         // The table, the answer word, the log's page and the counts.
-        assert_eq!(first, 65536 * 4 + 1 + 512 + 4);
+        assert_eq!(first, 65536 * 4 + 1 + 512 + 5);
         for (i, w) in io.wrote[..65536 * 4].iter().enumerate() {
             assert_eq!(
                 *w,
@@ -1010,6 +1039,13 @@ mod tests {
         assert_eq!(io.wrote.len(), before);
         // Given up after the looks it has, and no later.
         assert_eq!(io.reads.get(), COMMAND_SPINS + 1);
+        assert_eq!(Seen::of(&io, &UNIT).waited, 0);
+        // A unit that reads on at the fourth look: the command is
+        // written then, and the three looks that found no room are
+        // counted.
+        io.wakes.set(4);
+        assert_eq!(command(&mut io, &UNIT, amdvi::invalidate_domain(1)), Ok(()));
+        assert_eq!(Seen::of(&io, &UNIT).waited, 3);
         // An answer word the unit cannot be told of.
         let mut io = Fake::default();
         let odd = Unit {
@@ -1076,7 +1112,8 @@ mod tests {
                 refused: 1,
                 devices: 1,
                 unknown: 2,
-                overflows: 0
+                overflows: 0,
+                waited: 0,
             }
         );
         // Read once: the next look finds nothing.
@@ -1125,7 +1162,7 @@ mod tests {
                 (UNIT.table..UNIT.table + amdvi::TABLE_BYTES).contains(at)
                     || *at == UNIT.answer
                     || (UNIT.events..UNIT.events + 4096).contains(at)
-                    || (UNIT.seen..UNIT.seen + 32).contains(at),
+                    || (UNIT.seen..UNIT.seen + 40).contains(at),
                 "{at:#x}"
             );
         }

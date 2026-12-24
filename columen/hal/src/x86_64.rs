@@ -584,6 +584,7 @@ impl<C: Cpu> Machine<C> {
             all.devices = all.devices.saturating_add(one.devices);
             all.unknown = all.unknown.saturating_add(one.unknown);
             all.overflows = all.overflows.saturating_add(one.overflows);
+            all.waited = all.waited.saturating_add(one.waited);
         }
         all
     }
@@ -1787,7 +1788,7 @@ mod tests {
                 (UNIT.table..UNIT.table + (2 << 20)).contains(at)
                     || *at == UNIT.answer
                     || (UNIT.events..UNIT.events + 4096).contains(at)
-                    || (UNIT.seen..UNIT.seen + 32).contains(at)
+                    || (UNIT.seen..UNIT.seen + 40).contains(at)
                     || (UNIT.registers..UNIT.registers + 0x4000).contains(at),
                 "{at:#x}"
             );
