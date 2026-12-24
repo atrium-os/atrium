@@ -271,9 +271,11 @@ the same (a restore) is kept.
   `removed` (Done = deleted, Cancelled = kept, Failed = why).
 - Files (`scrinium/src/remove.rs`): only Pictures, only for the asking
   app's persona, and only for an app holding `pictures`: Files asks
-  portcullisd (`AppHolds { uid, capability }`, answered to the file
-  manager only, of the same person's instances, by the installed
-  manifest; anything else is no). It walks from the place's root one
+  portcullisd (`AppHolds { uid, persona, capability }`, answered to the
+  file manager only, of the same person's instance in the persona whose
+  Pictures Files resolved, by the person's live grant under the Launch
+  gate's rule, so a no or a revoke is no; `portcullisd/src/holds.rs`;
+  anything else is no). It walks from the place's root one
   folder at a time `O_DIRECTORY | O_NOFOLLOW`, opens the entry
   `O_NOFOLLOW | O_NONBLOCK` (never read) and refuses anything but a plain
   file. Its own sheet in the app's slot says what it found: "Delete
@@ -303,4 +305,15 @@ the same (a restore) is kept.
   scrinium `remove` (2: deleted only while the same file; nothing outside,
   no link, folder, FIFO or odd name); pergola `files_is_asked_to_delete_a_picture_below_pictures_and_answers_yes_no_or_why`
   against limend in process; Photos `delete_asks_files_once_and_only_its_yes_forgets_the_picture`.
+
+## 14. As built: P4, the `photos` command (2026-12-24)
+
+- `bin/photos` (`atrium-photos/src/cli.rs`, manifest `commands`), in
+  Photos' own console: `photos list [YYYY-MM]` prints one line per picture
+  from Photos' index (id, date, size, name below Pictures), newest first;
+  `photos show ID` prints that record (ID is the thumbnail name without
+  `.thumb`); `photos thumbs --rebuild` removes Photos' thumbnails and index so the
+  next start makes them again. `albums` says albums aren't built yet.
+- It reads only Photos' own data (`~/.local/share/atrium-photos`); deleting
+  goes through Files as in §13 (no `photos rm`).
 

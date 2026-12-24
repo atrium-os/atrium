@@ -2299,18 +2299,17 @@ fn handle_open(
                 Err(err) => refuse(writer, format!("Workbook bookmark: {err}")),
             }
         }
-        Request::AppHolds { uid: asked, capability } => {
-            if caller.as_deref() != Some("org.atrium.scrinium") {
+        Request::AppHolds { uid: asked, persona, capability } => {
+            if caller.as_deref() != Some(portcullisd::holds::FILE_MANAGER) {
                 return refuse(writer, "Only Files asks what an app holds.".into());
             }
-            // Only of an instance of the same person's; fail closed.
+            // An unreadable registry is an empty one here: every answer is
+            // then no, which denies (photos.md §13).
             let registry = portcullis_peer::AppRegistry::load(portcullis_peer::DEFAULT_REGISTRY).unwrap_or_default();
-            let held = match (registry.resolve(uid), registry.resolve(asked)) {
-                (Some((me, _)), Some((them, app))) if me == them && me == owner => launch::installed_manifest(app)
-                    .and_then(|m| toml::Value::try_from(&m.capabilities).ok())
-                    .is_some_and(|t| t.get(capability.as_str()) == Some(&toml::Value::Boolean(true))),
-                _ => false,
-            };
+            // The person's live grant, by the Launch gate's rule, not the
+            // manifest alone (review P3b-M2).
+            let granted = |app: &str| granted_manifest(app, owner, shared).ok().map(|(m, _)| m.capabilities);
+            let held = portcullisd::holds::app_holds(&registry, uid, owner, asked, &persona, &capability, &granted);
             write_response(writer, &Response::Holds { held })
         }
         Request::WorkbookOwner => {

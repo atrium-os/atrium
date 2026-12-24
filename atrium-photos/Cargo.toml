@@ -14,6 +14,10 @@ path = "src/lib.rs"
 name = "atrium-photos"
 path = "src/bin/atrium-photos.rs"
 
+[[bin]]
+name = "photos"
+path = "src/bin/photos.rs"
+
 [dependencies]
 atrium-assets = { path = "../sdk/atrium-assets" }
 atrium-chrome = { path = "../atrium-chrome" }

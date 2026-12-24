@@ -760,7 +760,7 @@ fn serve_picker(limen_sock: String, fresco: String, places: SharedPlaces, media_
                         let found = match (e.persona.clone(), folder) {
                             (None, _) => Err("Files can't tell whose files these are.".to_string()),
                             // Only Pictures, only for an app holding `pictures`.
-                            (Some(persona), limen::picker::Folder::Pictures) if scrinium::open::app_holds(e.parent_uid, "pictures") => {
+                            (Some(persona), limen::picker::Folder::Pictures) if scrinium::open::app_holds(e.parent_uid, &persona, "pictures") => {
                                 let id = Browser::shown_place(&persona, folder);
                                 let root = places.lock().unwrap().list.iter().find(|p| p.id == id).map(|p| p.root.clone());
                                 match root {

@@ -209,10 +209,12 @@ pub fn open_workbook_version(parent: u32, name: &str, activation: [u8; 16], file
     open_file("org.atrium.sheets", mime, name, false, false, activation, file, Some(parent), None)
 }
 
-/// Whether the app instance running as `uid` holds `capability`, by
-/// portcullisd (photos.md §13). Anything but a yes is no.
-pub fn app_holds(uid: u32, capability: &str) -> bool {
+/// Whether the app instance running as `uid`, in `persona`, holds
+/// `capability` by the person's live grant, as portcullisd answers
+/// (photos.md §13). Anything but a yes is no.
+pub fn app_holds(uid: u32, persona: &str, capability: &str) -> bool {
     let Ok(mut s) = connect() else { return false };
-    matches!(round_trip(&mut s, &Request::AppHolds { uid, capability: capability.into() }), Ok(Response::Holds { held: true }))
+    let ask = Request::AppHolds { uid, persona: persona.into(), capability: capability.into() };
+    matches!(round_trip(&mut s, &ask), Ok(Response::Holds { held: true }))
 }
 

@@ -11,6 +11,8 @@ id          = "org.atrium.photos"
 name        = "Photos"
 version     = "0.1.0"
 entry       = "bin/atrium-photos"
+# `photos` in Photos' console: list, show, thumbs --rebuild (photos.md §2.5).
+commands    = ["bin/photos"]
 description = "Your pictures by month, from your Pictures folder."
 icon        = "image"
 
