@@ -619,6 +619,13 @@ POLICY
             waited=$((waited + 1))
         done
         ask surfaces >"$output/mode-surfaces.txt"
+        # What the window manager can know of the game: the launch registry
+        # as its user reads it.
+        { ls -l /var/run/atrium/app-registry
+          /usr/sbin/chroot -u atriumdev -g "$group" -G "$group" / /bin/cat /var/run/atrium/app-registry
+          ps -axo jid,uid,ucomm | grep -E 'yard|forum-wm|moderamend'
+          cat /atrium/sockets/ostiarius/active-session; ls -l /atrium/sockets/ostiarius/
+        } >"$output/mode-registry.txt" 2>&1 || true
         check "the window manager did not switch Game Mode on for a game in a window" "game-mode inactive" \
             "$(ask game-mode status)"
         ask zoom >"$output/mode-zoom.txt"
@@ -716,15 +723,15 @@ if [ "$own" = 1 ]; then
     # game, which prints it.
     said=$(cat "$output/run/adapters.txt" 2>/dev/null | awk '{ $1 = ""; print }')
     [ "$launch" = 0 ] || said="$said
-$(sed -n 's/^scene [^ ]* on //p' "$output/launch.txt" "$output/launch-again.txt" 2>/dev/null)"
+$(sed -n 's/^scene [^ ]* on //p' "$output/launch.txt" "$output/launch-again.txt" "$output/launch-mode.txt" 2>/dev/null)"
     printf '%s\n' "$said" >"$output/adapters-said.txt"
-    check "every worker drew with Atrium's own driver" "$((2 + 2 * launch)) 0" \
+    check "every worker drew with Atrium's own driver" "$((2 + 2 * launch + mode)) 0" \
         "$(printf '%s\n' "$said" | grep -c 'atrium-vk-icd' || true) $(printf '%s\n' "$said" | grep -v '^ *$' | grep -vc 'atrium-vk-icd' || true)"
     # And each had an executor jail of its own from the broker.
-    check "each worker had an executor jail of its own" "$((2 + 2 * launch))" \
+    check "each worker had an executor jail of its own" "$((2 + 2 * launch + mode))" \
         "$(grep -c -E 'broker: uid [1-9][0-9]* -> worker gpu[0-9]+ \(jail\)' "$output/gpu-broker.log" || true)"
     # Each executor read its share from its own manifest and drew within it.
-    check "every executor sized its threads to its share" "$((2 + 2 * launch))" \
+    check "every executor sized its threads to its share" "$((2 + 2 * launch + mode))" \
         "$(grep -c "cpu share ${executor_cpu}%: drawing with $((executor_cpu / 100)) thread(s)" "$output/gpu-broker.log" || true)"
     # A process stopped by its limit shows as a frame of a second or more.
     if [ "$launch" = 1 ]; then
