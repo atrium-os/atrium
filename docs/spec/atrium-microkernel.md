@@ -958,7 +958,7 @@ grow, and wrap.
 | `Thread.Configure` | | not laid out yet |
 | `Thread.SetSpace` | `use` | `slot use` the address space |
 | `Thread.SetIPCBuffer` | `use` | `slot use` the frame (§6.1.3) |
-| `Thread.SetFaultEndpoint` | | not laid out yet |
+| `Thread.SetFaultEndpoint` | `use` | `value` the address, from the thread's own root CNode, of the endpoint capability its faults are reported through, or all ones for none (§4.3a) |
 | `Thread.SetTimeoutEndpoint` | | not laid out yet |
 | `Thread.SetPriority` | | not laid out yet |
 | `Thread.BindSchedContext` | `use` | `slot use` the SchedContext |
@@ -1120,7 +1120,7 @@ is not in an ordinary image.
 
 **How it is checked.** Model: the fifth slot, a step "this thread faults" for a
 thread a core runs, the wait, and the rule that its end delivers no answer
-(`Answer` gets a third kind beside a status and nothing). Lockstep: the same step,
+(the answer gets a third kind beside a status and nothing). Lockstep: the same step,
 the message words compared by the harness's tags, and in the worlds with cores the
 hardware stand-in fails the run if `deliver` is ever called for a thread whose wait
 was a fault's. Host test by the entries: each kind of fault to its number. Boot

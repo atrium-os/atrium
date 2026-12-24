@@ -5594,6 +5594,334 @@ mod first_cell {
         assert_eq!(w.call(theirs, Method::FrameSeal, &[]), 0);
     }
 
+    /// A thread's fault is a message at its fault endpoint (kernel
+    /// spec §4.3a): the handler has the kind as the label, the
+    /// kernel's mark in the header, the instruction, the address, the
+    /// error code, the cause and the count, with the badge of the
+    /// capability the thread's address names. The thread waits, and
+    /// whatever ends the wait it has the registers it had. A fault
+    /// with nowhere to go stops the thread. What the kernel has
+    /// mapped above the programs' addresses is not told (review
+    /// finding C-F-1), and neither is the address of an earlier page
+    /// fault.
+    #[test]
+    fn a_fault_is_a_message_at_the_threads_fault_endpoint() {
+        use columen_abi::x86_64::{OUTSIDE_ERROR, SECOND, WORDS};
+        use columen_abi::{fault, Fault as Kind, ObjectType, Rights, FAULT_REPORT};
+        use columen_kernel::call::Reported;
+        use columen_kernel::given;
+        let mut w = runs();
+        let client = w.cell.thread;
+        let own = w.thread_slot();
+        let block = w.cell.from;
+        let slots = w.free(6);
+        let (thread, sched, door, reply) = (slots[0], slots[1], slots[2], slots[3]);
+        let (nine, three) = (slots[4], slots[5]);
+        for (kind, to) in [
+            (ObjectType::Thread, thread),
+            (ObjectType::SchedContext, sched),
+            (ObjectType::Endpoint, door),
+            (ObjectType::Reply, reply),
+        ] {
+            let made = w.call(
+                block,
+                Method::UntypedRetype,
+                &[u64::from(kind.raw()), 0, root(to)],
+            );
+            assert_eq!(made, 0, "{kind:?}");
+        }
+        let control = (0..1 << 12)
+            .find(|i| cap(&w.b, *i).is_some_and(|c| c.kind == ObjectType::SchedControl))
+            .unwrap();
+        let space = w.slot(|c| c.kind == ObjectType::AddressSpace);
+        let cnode = w.slot(|c| c.kind == ObjectType::CNode);
+        let send = u64::from(Rights::WRITE.raw());
+        for (on, method, words) in [
+            (
+                control,
+                Method::SchedControlConfigure,
+                vec![root(sched), columen_abi::ENDLESS, 0, 0],
+            ),
+            (thread, Method::ThreadSetSpace, vec![root(space)]),
+            (thread, Method::ThreadSetRoot, vec![root(cnode)]),
+            (thread, Method::ThreadBindSchedContext, vec![root(sched)]),
+            // Two capabilities to send with and no more, badged.
+            (
+                cnode,
+                Method::CNodeMint,
+                vec![root(door), u64::from(nine), send, 9],
+            ),
+            (
+                cnode,
+                Method::CNodeMint,
+                vec![root(door), u64::from(three), send, 3],
+            ),
+        ] {
+            assert_eq!(w.call(on, method, &words), 0, "{method:?}");
+        }
+        let server = cap(&w.b, thread).unwrap().object;
+        let named = SlotName {
+            cnode: w.b.root,
+            index: thread,
+        };
+        given::give(&mut w.b.kernel, &mut w.hw, named, 0x20_1234, 0x7f_f000).unwrap();
+        let on = |w: &Runs| w.b.kernel.thread_on(0).unwrap();
+        let trap = |w: &mut Runs, trap: Trap, at: (u32, u32), words: &[u64]| {
+            let mut set = vec![
+                (TRAP, trap.raw()),
+                (CAPABILITY, root(at.0)),
+                (SECOND, root(at.1)),
+                (TIMEOUT, u64::MAX),
+                (
+                    HEADER,
+                    MessageInfo::new(0x77, words.len() as u8, 0).unwrap().raw(),
+                ),
+            ];
+            for (n, register) in WORDS.into_iter().enumerate() {
+                set.push((register, words.get(n).copied().unwrap_or(0xdead)));
+            }
+            let (went, r) = w.enter(Entry::Call, CALL_FROM, &set, |_| panic!());
+            assert_eq!(went, Went::Back);
+            r.map(|r| r.general[usize::from(TRAP.raw())])
+        };
+        // Status, badge, header, words of the thread the core has.
+        let has = |w: &mut Runs, thread: Header| {
+            assert_eq!(w.b.kernel.thread_on(0).unwrap(), Some(thread));
+            w.hw.depart(w.b.kernel.mem(), thread).unwrap();
+            let r = w.hw.registers_mut().copied().unwrap();
+            let g = |which: columen_abi::x86_64::Register| r.general[usize::from(which.raw())];
+            (g(TRAP), g(CAPABILITY), g(HEADER), WORDS.map(g))
+        };
+        // The thread the core runs faults, with registers that are
+        // told apart from any answer: what it had as it faulted.
+        let marks: Vec<_> = (0..16u8)
+            .filter_map(columen_abi::x86_64::Register::from_raw)
+            .map(|which| (which, 0xa000 + u64::from(which.raw())))
+            .collect();
+        let faults = |w: &mut Runs, entry: Entry, after: u64| -> (Reported, registers::Registers) {
+            let (went, r) = w.enter(entry, after, &marks, |_| false);
+            let Went::Fault(why) = went else {
+                panic!("{went:?}")
+            };
+            let told = call::faulted(&mut w.b.kernel, &mut w.hw, 0, why).unwrap();
+            assert_eq!(w.hw.broken(), None);
+            (told, r.unwrap())
+        };
+        let page = |address: u64, error: u64| Entry::Fault {
+            vector: 14,
+            error,
+            address,
+        };
+        let label = |kind: Kind| MessageInfo::new(kind.raw(), fault::WORDS, 0).unwrap().raw();
+        let count = |w: &Runs, thread: Header| w.b.kernel.faults_of(thread).unwrap().1;
+        let at = ENTRY + 8;
+
+        // Nowhere to report it: the thread is stopped, the fault is
+        // counted, and the other thread has the core.
+        let (told, _) = faults(&mut w, page(0x5000, 6), at);
+        assert_eq!((told.went, told.unheard), (Went::Back, Some(client)));
+        assert_eq!(on(&w), Some(server));
+        assert_eq!(w.b.kernel.can_run(client), Ok(false));
+        assert_eq!(w.b.kernel.faults_of(client), Ok((None, 1)));
+        w.hw.depart(w.b.kernel.mem(), server).unwrap();
+        assert_eq!(w.call(own, Method::ThreadResume, &[]), 0);
+        // Where they go from now on, by a call anyone makes who may
+        // write the thread. What is named is looked at when a fault
+        // comes, not now.
+        assert_eq!(
+            w.call(sched, Method::ThreadSetFaultEndpoint, &[root(nine)]),
+            error(Error::BadMethod)
+        );
+        assert_eq!(
+            w.call(own, Method::ThreadSetFaultEndpoint, &[root(nine)]),
+            0
+        );
+        assert_eq!(
+            w.b.kernel.faults_of(client),
+            Ok((Some(SlotAddr::root(nine)), 1))
+        );
+        // The handler waits for one.
+        let _ = trap(&mut w, Trap::Recv, (door, reply), &[]);
+        assert_eq!(on(&w), Some(client));
+
+        // A page fault: the handler has it, with the badge of the
+        // capability the thread's address names.
+        let (told, before) = faults(&mut w, page(0x5000, 6), at);
+        assert_eq!((told.went, told.unheard), (Went::Back, None));
+        assert_eq!(w.b.kernel.fault_wait(client), Ok(true));
+        assert_eq!(w.b.kernel.can_run(client), Ok(false));
+        assert_eq!(
+            has(&mut w, server),
+            (
+                0,
+                9,
+                label(Kind::Page) | FAULT_REPORT,
+                [at, 0x5000, 6, 14, 2, 0]
+            )
+        );
+        // No program sends that header.
+        assert_eq!(
+            MessageInfo::from_raw(label(Kind::Page) | FAULT_REPORT),
+            None
+        );
+        // The answer's words are dropped: the thread has what it had
+        // and makes its instruction again.
+        let _ = trap(&mut w, Trap::ReplyRecv, (reply, door), &[71, 72]);
+        assert_eq!(on(&w), Some(client));
+        w.hw.depart(w.b.kernel.mem(), client).unwrap();
+        assert_eq!(w.hw.registers_mut().copied().unwrap(), before);
+        assert_eq!(before.instruction, at);
+        assert_eq!(w.b.kernel.fault_wait(client), Ok(false));
+
+        // One round: the fault, what the handler hears, its answer.
+        let mut had = 2;
+        let mut round = |w: &mut Runs, entry: Entry, after: u64, badge: u64| {
+            let (told, before) = faults(w, entry, after);
+            assert_eq!((told.went, told.unheard), (Went::Back, None), "{entry:?}");
+            had += 1;
+            assert_eq!(count(w, client), had);
+            let heard = has(w, server);
+            assert_eq!((heard.0, heard.1), (0, badge), "{entry:?}");
+            assert_eq!((heard.3[4], heard.3[5]), (u64::from(had), 0));
+            let _ = trap(w, Trap::ReplyRecv, (reply, door), &[]);
+            assert_eq!(on(w), Some(client));
+            w.hw.depart(w.b.kernel.mem(), client).unwrap();
+            let now = w.hw.registers_mut().copied().unwrap();
+            assert_eq!(now.general, before.general, "{entry:?}");
+            (
+                heard.2,
+                [heard.3[0], heard.3[1], heard.3[2], heard.3[3]],
+                now,
+            )
+        };
+
+        // Above every program's address: the same message whether or
+        // not the kernel has a page there, and whatever the access
+        // was, but for the address (C-F-1).
+        let high = columen_hal::registers::USER_END;
+        for (address, error) in [
+            (high, 0b111),
+            (high, 0b100),
+            (u64::MAX - 7, 0b1_0101),
+            (0xffff_8000_0000_1000, 0b110),
+        ] {
+            let (header, words, _) = round(&mut w, page(address, error), at, 9);
+            assert_eq!(header, label(Kind::Page) | FAULT_REPORT);
+            assert_eq!(words, [at, address, OUTSIDE_ERROR, 14], "{address:#x}");
+        }
+        // The last address a program has is told as the processor
+        // told it.
+        let (_, words, _) = round(&mut w, page(high - 1, 0b111), at, 9);
+        assert_eq!(words, [at, high - 1, 0b111, 14]);
+
+        // Each thing the processor refuses, by its kind. None but a
+        // page fault is about an address.
+        for (vector, kind) in [
+            (0, Kind::Arithmetic),
+            (1, Kind::Breakpoint),
+            (3, Kind::Breakpoint),
+            (4, Kind::Arithmetic),
+            (5, Kind::Arithmetic),
+            (6, Kind::UndefinedInstruction),
+            (7, Kind::Other),
+            (10, Kind::Protection),
+            (11, Kind::Protection),
+            (12, Kind::Protection),
+            (13, Kind::Protection),
+            (16, Kind::FloatingPoint),
+            (17, Kind::Alignment),
+            (19, Kind::FloatingPoint),
+            (21, Kind::Cfi),
+            (30, Kind::Other),
+        ] {
+            let entry = Entry::Fault {
+                vector,
+                error: 0x18,
+                address: 0x5000,
+            };
+            let (header, words, now) = round(&mut w, entry, at, 9);
+            assert_eq!(header, label(kind) | FAULT_REPORT, "{vector}");
+            assert_eq!(words, [at, 0, 0x18, vector], "{vector}");
+            assert_eq!(now.instruction, at);
+        }
+        // A trap that is none, and one from outside the trap page:
+        // the instruction told, and made again, is the trap's.
+        let odd = Entry::Call;
+        let (went, _) = w.enter(odd, CALL_FROM, &[(TRAP, 99)], |_| false);
+        assert_eq!(went, Went::Fault(Faulted::NoSuchTrap(99)));
+        let told = call::faulted(&mut w.b.kernel, &mut w.hw, 0, Faulted::NoSuchTrap(99)).unwrap();
+        assert_eq!((told.went, told.unheard), (Went::Back, None));
+        let heard = has(&mut w, server);
+        assert_eq!(heard.2, label(Kind::UnknownTrap) | FAULT_REPORT);
+        assert_eq!(heard.3[..4], [CALL_FROM - 2, 99, 0, 0]);
+        let _ = trap(&mut w, Trap::ReplyRecv, (reply, door), &[]);
+        w.hw.depart(w.b.kernel.mem(), client).unwrap();
+        assert_eq!(w.hw.registers_mut().unwrap().instruction, CALL_FROM - 2);
+        let (went, _) = w.enter(odd, ENTRY + 2, &[(TRAP, Trap::Yield.raw())], |_| panic!());
+        assert_eq!(went, Went::Fault(Faulted::TrapOutsideTrapPage));
+        let why = Faulted::TrapOutsideTrapPage;
+        let told = call::faulted(&mut w.b.kernel, &mut w.hw, 0, why).unwrap();
+        assert_eq!((told.went, told.unheard), (Went::Back, None));
+        let heard = has(&mut w, server);
+        assert_eq!(heard.2, label(Kind::TrapOutsideTrapPage) | FAULT_REPORT);
+        assert_eq!(heard.3[..4], [ENTRY, 0, 0, 0]);
+        let _ = trap(&mut w, Trap::ReplyRecv, (reply, door), &[]);
+        w.hw.depart(w.b.kernel.mem(), client).unwrap();
+        assert_eq!(w.hw.registers_mut().unwrap().instruction, ENTRY);
+        let had = count(&w, client);
+
+        // Whose fault it is the badge says, and nothing else: with
+        // its address set to another capability the same handler
+        // hears another badge.
+        assert_eq!(
+            w.call(own, Method::ThreadSetFaultEndpoint, &[root(three)]),
+            0
+        );
+        let (told, before) = faults(&mut w, page(0x6000, 4), at);
+        assert_eq!((told.went, told.unheard), (Went::Back, None));
+        let heard = has(&mut w, server);
+        assert_eq!((heard.1, heard.3[1]), (3, 0x6000));
+        // The handler does not answer: it suspends the thread, which
+        // then waits for nothing, and its answer finds nobody.
+        assert_eq!(w.call(own, Method::ThreadSuspend, &[]), 0);
+        assert_eq!(w.b.kernel.fault_wait(client), Ok(false));
+        assert_eq!(
+            trap(&mut w, Trap::ReplyRecv, (reply, door), &[]),
+            Some(error(Error::ReplyUsed))
+        );
+        assert_eq!(w.call(own, Method::ThreadResume, &[]), 0);
+        let _ = trap(&mut w, Trap::Recv, (door, reply), &[]);
+        assert_eq!(on(&w), Some(client));
+        w.hw.depart(w.b.kernel.mem(), client).unwrap();
+        assert_eq!(w.hw.registers_mut().copied().unwrap(), before);
+
+        // An address that names nothing, and none: the thread stops.
+        let empty = w.free(1)[0];
+        for to in [root(empty), columen_abi::arguments::NO_SLOT] {
+            assert_eq!(w.call(own, Method::ThreadSetFaultEndpoint, &[to]), 0);
+            let set = w.b.kernel.faults_of(client).unwrap().0;
+            assert_eq!(set, (to == root(empty)).then_some(SlotAddr::root(empty)));
+            let before = count(&w, client);
+            let (told, _) = faults(&mut w, page(0x7000, 4), at);
+            assert_eq!(told.unheard, Some(client));
+            assert_eq!(w.b.kernel.can_run(client), Ok(false));
+            assert_eq!(count(&w, client), before + 1);
+            // The handler waited: the core is idle until it is woken.
+            assert_eq!(told.went, Went::Idle);
+            assert_eq!(w.b.kernel.can_run(server), Ok(false));
+            // Resumed by a call from outside any thread's.
+            let me = SlotName {
+                cnode: w.b.root,
+                index: own,
+            };
+            w.b.kernel.resume(me).unwrap();
+            w.wake();
+            assert_eq!(on(&w), Some(client));
+            w.hw.depart(w.b.kernel.mem(), client).unwrap();
+        }
+        assert!(count(&w, client) > had);
+    }
+
     /// A client and a server on one core, by the traps (kernel spec
     /// §6.1, §8.1): a call waits in the endpoint's queue with its
     /// words, the receive that meets it has them in its registers

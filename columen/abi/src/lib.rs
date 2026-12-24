@@ -56,6 +56,43 @@ pub const ANSWERED_WITHOUT_CAPS: u64 = 1;
 /// the reply half's, and nothing has changed.
 pub const REPLIED: u64 = 1 << 32;
 
+/// Set in the header of a message that reports a thread's fault
+/// (spec §4.3a), by the kernel alone: a header with it is refused from
+/// a program ([`MessageInfo::from_raw`]), so a receiver that sees it
+/// knows the message is a fault and not a call. It says no more than
+/// that. It does not say whose fault: any thread can be made to
+/// report its faults at any endpoint it can send to, and who sent a
+/// message is told by the badge, as for a call.
+pub const FAULT_REPORT: u64 = 1 << 32;
+
+/// The message that reports a fault (spec §4.3a): the label is the
+/// [`Fault`], the words are these, and no capability goes with it.
+/// The thread waits as a caller does. Whatever ends the wait, it runs
+/// the instruction again with the registers it had: the label, words
+/// and capabilities of an answer are dropped, and a handler that has
+/// not mended the cause, moved the thread on or suspended it hears of
+/// the same fault again.
+pub mod fault {
+    /// The address of the instruction.
+    pub const INSTRUCTION: usize = 0;
+    /// The address a page fault was about; the number of a trap that
+    /// is none; otherwise 0.
+    pub const ADDRESS: usize = 1;
+    /// The processor's error code, where it gives one, else 0. For a
+    /// page fault at an address no program has, a fixed value
+    /// ([`crate::x86_64::OUTSIDE_ERROR`]): what the kernel has mapped
+    /// there is not told.
+    pub const ERROR: usize = 2;
+    /// The processor's number for what it raised; 0 for a trap.
+    pub const CAUSE: usize = 3;
+    /// How many faults the thread has had, this one included: it
+    /// stops at the largest number and does not wrap.
+    pub const COUNT: usize = 4;
+    /// The words of the message.
+    pub const WORDS: u8 = 5;
+}
+const _: () = assert!(fault::WORDS <= REGISTER_WORDS);
+
 /// Declares an enum whose variants each have a written-out number and a
 /// name as the spec spells it, with total decoding and a list of all.
 macro_rules! numbered {
@@ -1318,6 +1355,11 @@ pub mod x86_64 {
         Register::R10,
         Register::R12,
     ];
+    /// The error code reported for a page fault at an address above
+    /// every program's ([`crate::fault::ERROR`]): a protection fault
+    /// from a program, whatever the access was and whether or not
+    /// the kernel has anything there.
+    pub const OUTSIDE_ERROR: u64 = 0b101;
     /// Where a test image's kernel puts what an expected fault was
     /// ([`crate::test_image::EXPECT`]): the code, the processor's
     /// error code, the address.

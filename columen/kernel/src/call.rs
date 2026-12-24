@@ -14,16 +14,19 @@
 
 use crate::trap::Entry;
 use columen_abi::arguments::{self, Layout, Word, NO_SLOT};
+use columen_abi::x86_64::OUTSIDE_ERROR;
 use columen_abi::x86_64::{Register, CAPABILITY, INFO, SECOND, TIMEOUT, TRAP, WORDS};
 use columen_abi::{
-    buffer, Access, Error, MessageInfo, Method, ObjectType, Rights, SlotAddr, Taking, Transfer,
-    Trap,
+    buffer, fault, Access, Error, MessageInfo, Method, ObjectType, Rights, SlotAddr, Taking,
+    Transfer, Trap, FAULT_REPORT,
 };
 use columen_core::{
     Accept, Fault, Give, Hardware, Header, Kernel, Kinds, Mem, Progress, Ran, Reach, SlotName,
     Stop, Trapped,
 };
+use columen_hal::descriptors::vector;
 use columen_hal::registers::Registers;
+use columen_hal::registers::USER_END;
 use columen_hal::x86_64::{handler_vector, Cpu, Machine, SERVE_VECTOR, TIMER_VECTOR};
 use columen_hal::{apic, legacy, syscall};
 
@@ -53,8 +56,9 @@ pub enum Went {
     Back,
     /// The core runs no thread any more.
     Idle,
-    /// The thread's fault. Nothing was changed; who hears of it is
-    /// the caller's to say, until faults are messages.
+    /// The thread's fault. Nothing was changed: the caller reports
+    /// it with [`faulted`], unless it knows better (a test image's
+    /// program that said it would make it).
     Fault(Why),
     /// Something this kernel does not do yet, and must not pretend
     /// to: the machine stops.
@@ -64,6 +68,131 @@ pub enum Went {
     /// the kernel's lock. The caller lets the lock go, takes it
     /// again and asks with [`waited`].
     Waiting(Pending),
+}
+
+/// What became of a fault ([`faulted`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Reported {
+    /// What the core does next.
+    pub went: Went,
+    /// The thread, if nobody could be told and it was stopped.
+    pub unheard: Option<Header>,
+}
+
+/// The kind of fault the processor's exception `vector` is.
+fn kind(vector: u64) -> columen_abi::Fault {
+    use columen_abi::Fault as F;
+    match vector {
+        0 | 4 | 5 => F::Arithmetic,
+        1 | 3 => F::Breakpoint,
+        6 => F::UndefinedInstruction,
+        10..=13 => F::Protection,
+        14 => F::Page,
+        16 | 19 => F::FloatingPoint,
+        17 => F::Alignment,
+        21 => F::Cfi,
+        _ => F::Other,
+    }
+}
+
+/// The message that reports the fault `why` of a thread whose
+/// instruction is at `at` (kernel spec §4.3a), but for the count,
+/// which the kernel proper writes.
+fn report(why: Why, at: u64) -> columen_core::Message {
+    let (label, address, error, cause) = match why {
+        // An address above every program's: the processor's error
+        // code would say whether the kernel has a page there
+        // (review finding C-F-1).
+        Why::Processor {
+            vector, address, ..
+        } if vector == u64::from(vector::PAGE_FAULT) && address >= USER_END => {
+            (kind(vector), address, OUTSIDE_ERROR, vector)
+        }
+        // Only a page fault is about an address: nothing left over
+        // from an earlier one is told with another fault.
+        Why::Processor {
+            vector,
+            error,
+            address,
+        } => {
+            let paged = vector == u64::from(vector::PAGE_FAULT);
+            (kind(vector), if paged { address } else { 0 }, error, vector)
+        }
+        Why::TrapOutsideTrapPage => (columen_abi::Fault::TrapOutsideTrapPage, 0, 0, 0),
+        Why::NoSuchTrap(number) => (columen_abi::Fault::UnknownTrap, number, 0, 0),
+    };
+    let mut words = [0; columen_core::MESSAGE_WORDS];
+    let said = [
+        (fault::INSTRUCTION, at),
+        (fault::ADDRESS, address),
+        (fault::ERROR, error),
+        (fault::CAUSE, cause),
+    ];
+    for (place, value) in said {
+        if let Some(word) = words.get_mut(place) {
+            *word = value;
+        }
+    }
+    let info = MessageInfo::new(label.raw(), fault::WORDS, 0).map_or(0, MessageInfo::raw);
+    columen_core::Message {
+        info: info | FAULT_REPORT,
+        words,
+    }
+}
+
+/// The thread `core` runs has faulted, as [`entered`] or [`waited`]
+/// said with [`Went::Fault`], and its registers are still the
+/// machine's: the fault is reported at the thread's fault endpoint,
+/// where it waits until a handler answers, or the thread is stopped
+/// when there is nowhere to report it (kernel spec §4.3a). Either way
+/// it runs the same instruction again if it runs again: a trap that
+/// was none is made again.
+///
+/// # Errors
+/// A fault of the kernel's own: the machine stops.
+pub fn faulted<M: Mem, C: Cpu>(
+    k: &mut Kernel<M>,
+    hw: &mut Machine<C>,
+    core: u32,
+    why: Why,
+) -> Result<Reported, Fault> {
+    let unbuilt = |what| Reported {
+        went: Went::Unbuilt(what),
+        unheard: None,
+    };
+    let Some(r) = hw.registers_mut() else {
+        return Ok(unbuilt("a fault with no registers of the thread"));
+    };
+    // The processor saved the address after a trap's instruction,
+    // and the instruction's own for everything it refused.
+    if matches!(why, Why::TrapOutsideTrapPage | Why::NoSuchTrap(_)) {
+        r.instruction = r.instruction.wrapping_sub(CALL_LENGTH);
+    }
+    let message = report(why, r.instruction);
+    let mut who = None;
+    let ran = k.run_unsettled(core, hw, |k, _| {
+        let thread = k.current()?.ok_or(Fault::BadAddress(0))?;
+        who = Some(thread);
+        k.faulted(thread, STEPS, message)
+    });
+    let unheard = match ran {
+        Err(Stop::Fault(fault)) => return Err(fault),
+        // Only a thread that cannot run is refused, and the core
+        // ran this one.
+        Err(Stop::Refused(_)) => return Ok(unbuilt("a fault of a thread that cannot run")),
+        Ok(Ran::Waiting) => return Ok(unbuilt("a record nobody answers")),
+        // Stopped before it was looked at, or as it was: it faults
+        // again if it runs again.
+        Ok(Ran::Stopped | Ran::Preempted) => None,
+        Ok(Ran::Done) => match who {
+            Some(thread) if !k.fault_wait(thread)? => Some(thread),
+            _ => None,
+        },
+    };
+    Ok(Reported {
+        went: settled(k, hw, core, false)?,
+        unheard,
+    })
 }
 
 /// A call that waits for other cores, kept between the looks.
@@ -289,6 +418,13 @@ fn invoke<M: Mem, H: Hardware>(
         }
         Method::ThreadSetSpace => k.set_space(on, m.slot(k, root, 0)?).map(done),
         Method::ThreadSetIpcBuffer => k.set_buffer(on, m.slot(k, root, 0)?).map(done),
+        Method::ThreadSetFaultEndpoint => {
+            let at = match m.value(0)? {
+                NO_SLOT => None,
+                word => Some(SlotAddr::from_raw(word)),
+            };
+            k.set_fault_endpoint(on, at).map(done)
+        }
         Method::ThreadSetRoot => k.set_root(on, m.slot(k, root, 0)?, STEPS),
         Method::ThreadBindSchedContext => k.bind_sched(on, m.slot(k, root, 0)?).map(done),
         Method::ThreadResume => k.resume(on).map(done),
