@@ -14,7 +14,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/lib/gate.sh"
-gate_begin ludus-guest 7
+gate_begin ludus-guest 8
 evidence=${1:-$(mktemp -d "${TMPDIR:-/tmp}/ludus-guest.XXXXXX")}
 mkdir -p "$evidence"
 printf 'Evidence: %s\n' "$evidence"
