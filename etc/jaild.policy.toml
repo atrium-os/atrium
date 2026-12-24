@@ -1072,6 +1072,10 @@ class_rw_subtrees = [
 # ~/.atrium/personas) read-write: the file manager. Any other app's mount
 # of them is read-only (photos.md P1-M1).
 files_writers = ["org.atrium.scrinium"]
+# Under the owner's home every other app mounts read-write only its own app
+# folders (its overlay, its .pane-data/<id>); these may also mount their own
+# .sheets-recovery-<key> stores.
+recovery_writers = ["org.atrium.sheets"]
 class_ro_subtrees = [
     "/var/run/atrium/fasti",
     "/var/run/atrium/album",

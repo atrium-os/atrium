@@ -621,19 +621,46 @@ fn validate_person_folders(req: &CreateJailRequest, policy: &Policy) -> Result<(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::path::PathBuf::from(&m.source),
             Err(_) => return refuse(),
         };
+        let recovery = policy.apps.recovery_writers.iter().any(|a| a == app_id);
         for home in [format!("/home/{owner}"), format!("/usr/home/{owner}")] {
             let home = std::path::Path::new(&home);
-            let own = [".atrium/apps", ".atrium/persona-apps"].iter().any(|d| {
-                let d = home.join(d);
-                src.starts_with(&d) && src != d
-            });
-            // In the home, or above it.
-            if (src.starts_with(home) || home.starts_with(&src)) && !own {
+            // In the home, or above it: only this app's own folders.
+            if (src.starts_with(home) || home.starts_with(&src)) && !own_app_folder(home, &src, app_id, recovery) {
                 return refuse();
             }
         }
     }
     Ok(())
+}
+
+/// `src` is one of `app_id`'s own folders in `home`, in Personal's
+/// `.atrium/apps` or a persona's `.atrium/persona-apps/<persona>`: its
+/// overlay `<id>` (or a pre-E6 `<id>@<persona>` in `apps`), its settings
+/// pane's `.pane-data/<id>`, or for an app in `apps.recovery_writers` (Sheets)
+/// a `.sheets-recovery-<key>` store. Never another app's, so a launch bug
+/// can't hand one app another's overlay.
+fn own_app_folder(home: &std::path::Path, src: &std::path::Path, app_id: &str, recovery: bool) -> bool {
+    use std::path::Component;
+    let names = |p: &std::path::Path| -> Option<Vec<String>> {
+        p.components().map(|c| match c {
+            Component::Normal(n) => n.to_str().map(str::to_string),
+            _ => None,
+        }).collect()
+    };
+    let Some(rel) = src.strip_prefix(home).ok().and_then(names) else { return false };
+    let rest: &[String] = match rel.as_slice() {
+        [a, b, rest @ ..] if a == ".atrium" && b == "apps" => rest,
+        [a, b, persona, rest @ ..] if a == ".atrium" && b == "persona-apps" && !persona.starts_with('.') => rest,
+        _ => return false,
+    };
+    let personal = rel.get(1).is_some_and(|b| b == "apps");
+    match rest {
+        [first, ..] if first == app_id => true,
+        [first, ..] if personal && first.strip_prefix(app_id).is_some_and(|t| t.starts_with('@') && t.len() > 1) => true,
+        [pane, id, ..] if pane == ".pane-data" && id == app_id => true,
+        [first, ..] if recovery && first.strip_prefix(".sheets-recovery-").is_some_and(|k| !k.is_empty()) => true,
+        _ => false,
+    }
 }
 
 /// `allow.vmm` lets a jail create virtual machines, which reaches vmm.ko's
@@ -3331,8 +3358,22 @@ mod tests {
             ("/home/alice/.atrium/personas/work/Pictures", MountKind::RwNullfs, false),
             ("/home/alice", MountKind::RwNullfs, false),
             ("/home/alice/.atrium/apps/org.example.sheets", MountKind::RwNullfs, true),
+            ("/home/alice/.atrium/apps/org.example.sheets/sub", MountKind::RwNullfs, true),
+            ("/home/alice/.atrium/apps/org.example.sheets@work", MountKind::RwNullfs, true),
             ("/home/alice/.atrium/apps/.pane-data/org.example.sheets", MountKind::RwNullfs, true),
             ("/home/alice/.atrium/persona-apps/work/org.example.sheets", MountKind::RwNullfs, true),
+            ("/home/alice/.atrium/persona-apps/work/.pane-data/org.example.sheets", MountKind::RwNullfs, true),
+            // App A asking for app B's folders.
+            ("/home/alice/.atrium/apps/org.example.mail", MountKind::RwNullfs, false),
+            ("/home/alice/.atrium/apps/org.example.sheetsx", MountKind::RwNullfs, false),
+            ("/home/alice/.atrium/apps/org.example.mail@work", MountKind::RwNullfs, false),
+            ("/home/alice/.atrium/apps/.pane-data/org.example.mail", MountKind::RwNullfs, false),
+            ("/home/alice/.atrium/apps/.pane-data", MountKind::RwNullfs, false),
+            ("/home/alice/.atrium/persona-apps/work/org.example.mail", MountKind::RwNullfs, false),
+            ("/home/alice/.atrium/persona-apps/work", MountKind::RwNullfs, false),
+            ("/home/alice/.atrium/persona-apps/org.example.sheets", MountKind::RwNullfs, false),
+            ("/home/alice/.atrium/persona-apps/work/org.example.sheets@work", MountKind::RwNullfs, false),
+            ("/home/alice/.atrium/apps/.sheets-recovery-ab/0/autosave", MountKind::RwNullfs, false),
             ("/home/alice/.atrium/apps", MountKind::RwNullfs, false),
             ("/home/alice/Projects", MountKind::RwNullfs, false),
             ("/home/alice/.atrium/apps/../../Projects", MountKind::RwNullfs, false),
@@ -3348,6 +3389,17 @@ mod tests {
         r.class = Some(JailClass::App { owner: "alice".into(), app_id: "org.atrium.scrinium".into(), debug: false });
         r.mounts = vec![mount("/home/alice/Documents", MountKind::RwNullfs)];
         assert!(validate_person_folders(&r, &p).is_ok(), "Files");
+        // Sheets' recovery stores: Sheets only.
+        let mut p = p;
+        p.apps.recovery_writers = vec!["org.atrium.sheets".into()];
+        r.class = Some(JailClass::App { owner: "alice".into(), app_id: "org.atrium.sheets".into(), debug: false });
+        for (src, ok) in [("/home/alice/.atrium/apps/.sheets-recovery-ab/0/autosave", true),
+                          ("/home/alice/.atrium/persona-apps/work/.sheets-recovery-ab/0/autosave", true),
+                          ("/home/alice/.atrium/apps/.sheets-recovery-", false),
+                          ("/home/alice/.atrium/apps/org.example.sheets", false)] {
+            r.mounts = vec![mount(src, MountKind::RwNullfs)];
+            assert_eq!(validate_person_folders(&r, &p).is_ok(), ok, "Sheets {src}");
+        }
     }
 
     #[test]

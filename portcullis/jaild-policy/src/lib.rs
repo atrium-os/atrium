@@ -1535,6 +1535,10 @@ pub struct AppsPolicy {
     /// folders.
     #[serde(default)]
     pub files_writers:             Vec<String>,
+    /// Apps that may mount their own `.sheets-recovery-<key>` stores from
+    /// the owner's app folders (Sheets).
+    #[serde(default)]
+    pub recovery_writers:          Vec<String>,
 }
 
 
@@ -2547,6 +2551,7 @@ mod kani_proofs {
                 class_ro_subtrees: vec![],
                 class_rw_subtrees: vec![],
                 files_writers: vec![],
+                recovery_writers: vec![],
             },
             resource_control: ResourceControl::default(),
             mlock: MlockPolicy::default(),

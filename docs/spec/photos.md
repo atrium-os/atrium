@@ -160,6 +160,12 @@ a fuzz target until the tree has cargo-fuzz).
   `apps.person_folder_rw`. An allowlist, so folders the list never named
   (~/Projects) are covered; the source is judged after links are
   resolved where it exists, with no `.` or `..`. Host test (FreeBSD).
+  Narrowed after review to the request's own app id: under `apps/` or
+  `persona-apps/<persona>/` only `<id>` (and below), Personal's pre-E6
+  `<id>@<persona>`, `.pane-data/<id>`, and for an app in
+  `apps.recovery_writers` (Sheets) `.sheets-recovery-<key>`; app A asking
+  for B's overlay is refused. A source that doesn't exist is judged as
+  written (a nullfs mount of it fails anyway); jaild never makes one.
 - Review (P1-M2): the persona's files group is given to the process for
   this launch only (`AppRun::grant_groups`, passed in jaild's exec groups),
   never written to group(5), so it ends with the grant. `home-files`
