@@ -13863,8 +13863,10 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, passive: bool) {
                 let receivers: Vec<SlotRef> = all.iter().copied().filter(|s| waits(&w, s)).collect();
                 let theirs = rng.pick(&receivers).and_then(|r| of(&w, &r));
                 let op = match (rng.below(10), theirs, rng.pick(&all), rng.pick(&times)) {
-                    (0..=5, Some(s), ..) => Op::UnbindSched(s),
-                    (0..=7, _, Some(t), Some(s)) => Op::BindSched(t, s),
+                    (0..=4, Some(s), ..) => Op::UnbindSched(s),
+                    (0..=6, _, Some(t), Some(s)) => Op::BindSched(t, s),
+                    // Time moved to another core, lent or not.
+                    (7 | 8, _, _, Some(s)) => Op::Configure(S::sched_control_slot(), s, true),
                     (_, _, _, Some(s)) => Op::UnbindSched(s),
                     _ => Op::BindNotification(threads[0], None),
                 };
