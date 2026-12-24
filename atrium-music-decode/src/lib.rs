@@ -8,6 +8,9 @@
 
 use std::io::{Read, Seek, SeekFrom};
 
+mod length;
+pub use length::{length, Length};
+
 /// The longest song played, in seconds, by samples decoded.
 pub const MAX_SECONDS: u64 = 24 * 3600;
 pub const MAX_CHANNELS: u16 = 8;

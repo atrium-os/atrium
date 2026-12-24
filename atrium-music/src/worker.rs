@@ -26,7 +26,7 @@ pub const COVER_PIECE: usize = 512 << 10;
 /// The longest refusal reason kept.
 pub const MAX_WHY: usize = 200;
 /// How long a tags job may take, wall clock (its CPU limit is less).
-pub const TAGS_WAIT: Duration = Duration::from_secs(180);
+pub const TAGS_WAIT: Duration = Duration::from_secs(90);
 /// How long a play job may take to open its song.
 pub const OPEN_WAIT: Duration = Duration::from_secs(10);
 /// The ring holds this much sound: the worker is never further ahead (§5).
@@ -146,7 +146,7 @@ impl Worker {
     fn answer(&self, deadline: Instant) -> Result<(FromWorker, Vec<OwnedFd>), Failed> {
         let left = deadline.saturating_duration_since(Instant::now());
         if !sys::readable(&self.sock, left.as_millis().min(i32::MAX as u128) as i32) {
-            return Err(Failed::Broke("the worker took too long"));
+            return Err(Failed::Broke(SLOW));
         }
         let Ok(Some((bytes, fds))) = sys::recv_frame(&self.sock) else {
             return Err(Failed::Broke("the worker stopped"));
@@ -159,8 +159,25 @@ impl Worker {
     }
 }
 
-/// A tags job: the song's tags (length measured) and its cover's bytes.
+/// What a tags job that took too long twice is kept as.
+pub const TOO_SLOW: &str = "took too long to read";
+
+/// A tags job: the song's tags (its length counted, not claimed) and its
+/// cover's bytes. One that takes too long gets one more fresh worker, then
+/// is refused for good as [`TOO_SLOW`], so a bad file costs this once.
 pub fn tags(exe: &Path, song: &File) -> Result<(Tags, Option<Vec<u8>>), Failed> {
+    match tags_once(exe, song) {
+        Err(Failed::Broke(SLOW)) => match tags_once(exe, song) {
+            Err(Failed::Broke(SLOW)) => Err(Failed::Refused(TOO_SLOW.into())),
+            r => r,
+        },
+        r => r,
+    }
+}
+
+const SLOW: &str = "the worker took too long";
+
+fn tags_once(exe: &Path, song: &File) -> Result<(Tags, Option<Vec<u8>>), Failed> {
     let w = Worker::start(exe, Job::Tags, song).map_err(|_| Failed::Broke("no worker"))?;
     let deadline = Instant::now() + TAGS_WAIT;
     let (FromWorker::Tags { title, artist, album, album_artist, track, disc, year, frames, rate, cover }, fds) = w.answer(deadline)? else {

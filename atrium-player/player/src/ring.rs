@@ -126,6 +126,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn whoever_holds_the_ring_can_neither_shrink_nor_grow_it() {
+        let (mut rd, fd) = PcmRing::create(4, 2).unwrap();
+        let mut wr = PcmRing::open(&fd, 4, 2).unwrap();
+        let f = std::fs::File::from(fd);
+        let len = f.metadata().unwrap().len();
+        for to in [0, len - 1, len + 4096] {
+            assert!(f.set_len(to).is_err(), "resized to {to}");
+        }
+        assert_eq!(f.metadata().unwrap().len(), len);
+        assert_eq!(wr.write(&[0.5; 8]), 4);
+        let mut out = [0f32; 8];
+        assert_eq!(rd.read(&mut out), Ok(4));
+        assert_eq!(out, [0.5; 8]);
+    }
+
+    #[test]
     fn wraps_and_checks() {
         let (mut rd, fd) = PcmRing::create(4, 2).unwrap();
         let mut wr = PcmRing::open(&fd, 4, 2).unwrap();

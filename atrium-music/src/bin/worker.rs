@@ -18,8 +18,9 @@ use atrium_player::sys;
 
 /// Address space for a job: the 17 MiB tag head, a decoder, the ring.
 const MEMORY: u64 = 512 << 20;
-/// CPU seconds: a tags job decodes the whole song to measure it.
-const TAGS_CPU: u64 = 120;
+/// CPU seconds: a tags job counts frames, it doesn't decode (but a FLAC
+/// with no length in its STREAMINFO is decoded to measure it).
+const TAGS_CPU: u64 = 60;
 const PLAY_CPU: u64 = 4 * 3600;
 const PIECE: usize = 4096;
 /// How long to wait for the ring after `Opened`.
@@ -53,6 +54,8 @@ fn run() -> Result<(), ()> {
         return Err(());
     }
     keep_only(song, sock)?;
+    is_kind(song, false)?;
+    is_kind(sock, true)?;
     let nofile = song.max(sock) as u64 + 3; // and the ring's, later
     limit(libc::RLIMIT_NOFILE, nofile)?;
     limit(libc::RLIMIT_CPU, if job == Job::Tags { TAGS_CPU } else { PLAY_CPU })?;
@@ -66,6 +69,18 @@ fn run() -> Result<(), ()> {
         Job::Tags => tags(song, &sock),
         Job::Play { from } => play(song, &sock, from),
     }
+}
+
+/// Whether `fd` is a regular file, or a socket.
+fn is_kind(fd: RawFd, socket: bool) -> Result<(), ()> {
+    // SAFETY: an all-zero stat is valid; fstat only writes into it.
+    #[allow(unsafe_code)]
+    let st = unsafe {
+        let mut st: libc::stat = std::mem::zeroed();
+        (libc::fstat(fd, &mut st) == 0).then_some(st)
+    };
+    let want = if socket { libc::S_IFSOCK } else { libc::S_IFREG };
+    st.filter(|st| st.st_mode & libc::S_IFMT == want).map(|_| ()).ok_or(())
 }
 
 /// Close every descriptor but stdio, `a` and `b`.
@@ -115,19 +130,10 @@ fn tags(mut song: File, sock: &UnixStream) -> Result<(), ()> {
     song.seek(SeekFrom::Start(0)).map_err(|_| ())?;
     let t = atrium_music_tags::read(&head, &tail);
     drop(head);
-    let mut s = match Song::open(Box::new(song)) {
-        Ok(s) => s,
+    let l = match atrium_music_decode::length(Box::new(song)) {
+        Ok(l) => l,
         Err(e) => return refuse(sock, e),
     };
-    let ch = s.format().channels as usize;
-    let mut buf = vec![0f32; PIECE * ch];
-    loop {
-        match s.read(&mut buf) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(e) => return refuse(sock, e),
-        }
-    }
     let cover = t.cover.filter(|c| !c.is_empty() && c.len() <= MAX_COVER as usize).unwrap_or_default();
     say(sock, &FromWorker::Tags {
         title: t.title,
@@ -137,8 +143,8 @@ fn tags(mut song: File, sock: &UnixStream) -> Result<(), ()> {
         track: t.track,
         disc: t.disc,
         year: t.year,
-        frames: s.frames(),
-        rate: s.format().rate,
+        frames: l.frames,
+        rate: l.rate,
         cover: cover.len() as u32,
     })?;
     for piece in cover.chunks(COVER_PIECE) {

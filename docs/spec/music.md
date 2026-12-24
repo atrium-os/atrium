@@ -215,3 +215,24 @@ back in its own bounded words. Host tests run the real worker: tags with a
 cover and the measured length, playback sample for sample (whole, from part
 way, MP3), refusals, and stand-in workers that quit or babble. Ogg (Opus,
 Vorbis) needs an Ogg page reader: Player's demuxer has WebM and MP4 only.
+
+### 13.1 Review of M3a/M3b taken in (2026-12-24)
+
+- M3-M1: Player's `sys::shm_anon` (the PCM ring, and Player's own rings)
+  is now `memfd_create(MFD_ALLOW_SEALING)` sealed `F_SEAL_SHRINK |
+  F_SEAL_GROW | F_SEAL_SEAL` at once, besides the descriptor passed with
+  map/fstat rights only: a worker can't shrink the ring under the app's
+  mapping (SIGBUS). Test `whoever_holds_the_ring_can_neither_shrink_nor_grow_it`.
+- (a) A tags job no longer decodes: `atrium_music_decode::length` counts
+  MP3 frame headers (ID3v2 skipped, a frame counts once the next header
+  agrees, then each must match the stream's version/layer/rate, the
+  Xing/Info frame left out, TooLong by count), WAV by its data, FLAC by
+  STREAMINFO (decoded only when it gives none). Tags CPU 60 s, wall 90 s;
+  a job that times out gets one fresh worker, then is refused for good as
+  "took too long to read".
+- (c) A seek is a new `Playing` (a new worker and ring) from the frame;
+  the app never moves the write count.
+- (g) The worker checks with fstat that its song is a regular file and its
+  socket a socket before it uses them.
+- (d) open: frames before `from` are still decoded (bounded by the 4 h CPU
+  cap); FLAC seektable and MP3 header seeking later.

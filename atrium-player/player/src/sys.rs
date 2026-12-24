@@ -193,15 +193,19 @@ pub fn shm_anon(len: usize) -> io::Result<OwnedFd> {
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     // SAFETY: plain syscalls; the descriptor is owned on success.
     unsafe {
-        #[cfg(target_os = "linux")]
-        let fd = libc::memfd_create(c"atrium-player".as_ptr(), libc::MFD_CLOEXEC);
-        #[cfg(target_os = "freebsd")]
-        let fd = libc::shm_open(libc::SHM_ANON, libc::O_RDWR | libc::O_CLOEXEC, 0o600);
+        let fd = libc::memfd_create(c"atrium-player".as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING);
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
         let fd = OwnedFd::from_raw_fd(fd);
         if libc::ftruncate(fd.as_raw_fd(), len as libc::off_t) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // Its size is fixed for good: whoever else holds it (a worker that
+        // may be hostile) can't shrink it under our mapping (SIGBUS) or
+        // grow it, and the seals themselves can't be lifted.
+        let seals = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_SEAL;
+        if libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, seals) != 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(fd)

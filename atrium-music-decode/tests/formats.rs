@@ -54,3 +54,16 @@ fn cut_and_scribbled_songs_are_errors_never_panics() {
         }
     }
 }
+
+#[test]
+fn lengths_without_decoding_agree_with_decoding() {
+    for name in ["sine.wav", "sine.flac", "sine.mp3"] {
+        let bytes = std::fs::read(format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let l = atrium_music_decode::length(Box::new(std::io::Cursor::new(bytes))).unwrap();
+        let decoded = decode(name).1.len() as u64 / 2;
+        assert_eq!(l.rate, 44_100, "{name}");
+        // MP3: the decoder drops the encoder's delay the headers still count.
+        assert!(l.frames.abs_diff(decoded) <= 1152 * 2, "{name}: {} vs {decoded}", l.frames);
+        if name != "sine.mp3" { assert_eq!(l.frames, decoded, "{name}"); }
+    }
+}
