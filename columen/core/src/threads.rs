@@ -329,6 +329,28 @@ impl<M: Mem> Kernel<M> {
         Ok(self.cap(at)?.map(|c| c.object))
     }
 
+    /// One word of the thread's message buffer, read once: `None` for
+    /// a thread with no buffer. What a trap needs of what the thread
+    /// wrote there (kernel spec §6.1.3); the kernel keeps what it
+    /// read and does not look again.
+    ///
+    /// # Errors
+    /// `Corrupt` if `thread` is not a thread's header or `word` is
+    /// beyond a frame of the smallest size; `NoMemory`.
+    pub fn buffer_word(&self, thread: Header, word: u16) -> Result<Option<u64>, Fault> {
+        let Some(frame) = self.thread_buffer(thread)? else {
+            return Ok(None);
+        };
+        if word >= columen_abi::buffer::WORDS {
+            return Err(Fault::Corrupt(thread.at()));
+        }
+        let at = frame
+            .body(&self.mem)?
+            .word(u64::from(word))
+            .ok_or(Fault::Corrupt(frame.at()))?;
+        self.mem.load(at).map(Some)
+    }
+
     /// `Thread.BindSchedContext`. Needs the write right on both; each
     /// is bound to at most one of the other.
     ///
