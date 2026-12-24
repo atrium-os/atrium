@@ -389,7 +389,8 @@ disposable_test() {
         ludus-jails) gate=ludus-guest-vm.sh; DISPOSABLE_GROW="${DISPOSABLE_GROW:-6G}"; LUDUS_GUEST_JAILS=1; export LUDUS_GUEST_JAILS ;;
         ludus-show) gate=ludus-guest-vm.sh; DISPOSABLE_GROW="${DISPOSABLE_GROW:-6G}"; LUDUS_GUEST_JAILS=1; LUDUS_GUEST_SHOW=1; export LUDUS_GUEST_JAILS LUDUS_GUEST_SHOW ;;
         ludus-launch) gate=ludus-guest-vm.sh; DISPOSABLE_GROW="${DISPOSABLE_GROW:-6G}"; LUDUS_GUEST_JAILS=1; LUDUS_GUEST_SHOW=1; LUDUS_GUEST_LAUNCH=1; export LUDUS_GUEST_JAILS LUDUS_GUEST_SHOW LUDUS_GUEST_LAUNCH ;;
-        *) die "usage: $0 test sheets|navigator-ui|navigator-live|mail|ludus|ludus-jails|ludus-show|ludus-launch [gate arguments]" ;;
+        ludus-sound) gate=ludus-guest-vm.sh; DISPOSABLE_GROW="${DISPOSABLE_GROW:-6G}"; LUDUS_GUEST_JAILS=1; LUDUS_GUEST_SHOW=1; LUDUS_GUEST_LAUNCH=1; LUDUS_GUEST_SOUND=1; VAAHANA_EXTRA="${VAAHANA_EXTRA:-} --hda none"; export LUDUS_GUEST_JAILS LUDUS_GUEST_SHOW LUDUS_GUEST_LAUNCH LUDUS_GUEST_SOUND VAAHANA_EXTRA ;;
+        *) die "usage: $0 test sheets|navigator-ui|navigator-live|mail|ludus|ludus-jails|ludus-show|ludus-launch|ludus-sound [gate arguments]" ;;
     esac
     shift
     if [ "$HOST_OS" = Darwin ] && [ "${_VAAHANA_LOCKED:-0}" != 1 ]; then

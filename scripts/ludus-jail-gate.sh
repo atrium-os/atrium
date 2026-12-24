@@ -27,7 +27,12 @@ show=0
 # asking limend, which runs as its own user (ludus.md §9.8).
 launch=0
 [ "$show" = 1 ] && [ -x bin/limend ] && [ "${LUDUS_GATE_LAUNCH:-0}" = 1 ] && launch=1
-gate_begin ludus-jails $((11 + 4 * show + 9 * launch))
+# With LUDUS_GATE_SOUND=1 too, bin/lyrad and bin/choragusd in the kit and a
+# sound device in the guest, the audio service runs for that game, and what
+# reached the device is kept (LYRA_DUMP) for the host to judge.
+sound=0
+[ "$launch" = 1 ] && [ -x bin/lyrad ] && [ -x bin/choragusd ] && [ "${LUDUS_GATE_SOUND:-0}" = 1 ] && sound=1
+gate_begin ludus-jails $((11 + 4 * show + 9 * launch + 2 * sound))
 display=/var/run/ludus-gate
 limen_uid=65022
 
@@ -36,7 +41,7 @@ limen_uid=65022
 # says the guest is disposable; nothing is created otherwise.
 if [ "${LUDUS_GATE_DISPOSABLE:-0}" = 1 ] && [ "$(id -u)" = 0 ]; then
     id atriumdev >/dev/null 2>&1 || pw useradd atriumdev -m -s /bin/sh -w no
-    for account in _frescod:65010 _fresco-render:65011 _limen:$limen_uid; do
+    for account in _frescod:65010 _fresco-render:65011 _limen:$limen_uid _lyra:65016 _choragus:65017; do
         name=${account%:*} uid=${account#*:}
         pw groupshow "$name" >/dev/null 2>&1 || pw groupadd "$name" -g "$uid"
         id "$name" >/dev/null 2>&1 || pw useradd "$name" -u "$uid" -g "$name" -d /nonexistent -s /usr/sbin/nologin -w no
@@ -297,6 +302,7 @@ if [ "$launch" = 1 ]; then
     printf '60 press right\n150 release right\n299 pause 8000\n300 end\n' >"$tree/autoplay"
     manifest "$tree" "$game_c" "Ludus yard c" yard 256M fresco-socket
     printf 'embeds = ["scene"]\n' >>"$tree/atrium.toml"
+    [ "$sound" = 0 ] || printf 'audio = true\n' >>"$tree/atrium.toml"
     seal "$tree" "$game_c" yard ludus-yard
     /usr/sbin/chroot -u atriumdev -g "$group" -G "$group" / /usr/bin/env -i \
         HOME=/home/atriumdev USER=atriumdev LOGNAME=atriumdev PATH=/usr/local/bin:/usr/bin:/bin \
@@ -334,6 +340,47 @@ POLICY
     done
     check "limend runs as its own user" "$limen_uid" "$(ps -axo uid,ucomm | awk '$2 == "limend" { print $1; exit }')"
 
+    # The audio service, as a seat runs it: lyrad alone holds the device,
+    # choragusd knows the game by its uid in the launch registry and lets
+    # it play because this file grants its app `audio`.
+    mix=/var/tmp/ludus-lyra-mix.raw
+    if [ "$sound" = 1 ]; then
+        kldload -n snd_hda || true
+        waited=0
+        while [ ! -e /dev/dsp0 ] && [ "$waited" -lt 10 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+        [ -e /dev/dsp0 ] || gate_abort "the guest has no sound device (boot it with --hda none)"
+        sysctl -q dev.pcm.0.bitperfect=1 >/dev/null 2>&1 || true
+        chmod 666 /dev/dsp0
+        install -o root -g wheel -m 0755 bin/lyrad bin/choragusd /usr/local/libexec/ludus-gate/
+        install -d -o _lyra -g _choragus -m 0750 /atrium/sockets/lyrad
+        install -d -o _choragus -g _choragus -m 0755 /atrium/sockets/audio
+        install -d -o _choragus -g _choragus -m 0700 /var/db/choragus-ludus-gate
+        printf '%s audio\n' "$game_c" >"$display/audio-grants"
+        chmod 644 "$display/audio-grants"
+        rm -f "$mix" /atrium/sockets/audio/audio.sock /atrium/sockets/lyrad/lyrad.sock
+        install -o _lyra -g _lyra -m 0644 /dev/null "$mix"
+        daemon -f -u _lyra -o "$display/lyrad.log" /usr/bin/env LYRA_DUMP="$mix" \
+            /usr/local/libexec/ludus-gate/lyrad --serve </dev/null >/dev/null 2>&1 3>&-
+        daemon -f -u _choragus -o "$display/choragusd.log" /usr/local/libexec/ludus-gate/choragusd \
+            --daemon /atrium/sockets/audio/audio.sock /atrium/sockets/lyrad/lyrad.sock \
+            --grants "$display/audio-grants" --app-registry /var/run/atrium/app-registry \
+            --state /var/db/choragus-ludus-gate </dev/null >/dev/null 2>&1 3>&-
+        waited=0
+        while [ ! -S /atrium/sockets/audio/audio.sock ] && [ "$waited" -lt 30 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+        # The device opens and the dump starts; what is in it before the
+        # game is launched must be silence.
+        sleep 4
+        check "lyrad runs as its own user and choragusd as its own" "65016 65017" \
+            "$(ps -axo uid,ucomm | awk '$2 == "lyrad" { l = $1 } $2 == "choragusd" { c = $1 } END { print l, c }')"
+        stat -f %z "$mix" >"$output/sound-before-bytes.txt"
+    fi
+
     : >"$output/launch.txt"
     /usr/sbin/chroot -u atriumdev -g "$group" -G "$group" / /usr/bin/env -i \
         HOME=/home/atriumdev USER=atriumdev LOGNAME=atriumdev PATH=/usr/local/bin:/usr/bin:/bin \
@@ -363,6 +410,18 @@ POLICY
         waited=$((waited + 1))
     done
     pkill -x limend || true
+    if [ "$sound" = 1 ]; then
+        sleep 1
+        pkill -x choragusd || true
+        pkill -x lyrad || true
+        cp "$mix" "$output/lyra-mix.raw" 2>/dev/null || true
+        cp "$display/lyrad.log" "$display/choragusd.log" "$output/" 2>/dev/null || true
+        check "the launched game opened its stream at the audio service and knocked" ok "$(awk '
+            $0 == "sound system" { system = 1 }
+            $1 == "knocks" { knocks = $2 }
+            END { print (system && knocks > 0) ? "ok" : "system " system " knocks " knocks }' "$output/launch.txt")"
+        [ "$GATE_FAILS" = 0 ] || { tail -8 "$output/choragusd.log"; tail -8 "$output/lyrad.log"; } 2>/dev/null || true
+    fi
     cp "$display/limend.log" /var/log/atrium/portcullisd-ludus.log "$display/frescod.log" "$output/" 2>/dev/null || true
 
     check "the game, launched the ordinary way, was given its scene by the system" 1 \
