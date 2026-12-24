@@ -507,8 +507,18 @@ impl Broker {
                 }
                 // horreumd asks for a backup's restore or retire, and
                 // nothing else does.
-                if matches!(v.purpose, Purpose::Backup { .. }) != (*label == Label::Horreum) {
+                if matches!(v.purpose, Purpose::Backup { .. } | Purpose::BackupHome { .. }) != (*label == Label::Horreum) {
                     return vec![refused(conn, id, Refusal::Denied)];
+                }
+                if let Purpose::BackupHome { persona, folders, disk, when } = &v.purpose {
+                    let words = |s: &str, max: usize| !s.is_empty() && s.len() <= max
+                        && !s.chars().any(|c| c.is_control() || is_bidi(c));
+                    let persona_ok = persona == "personal" || (persona.len() <= 32
+                        && persona.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                        && !persona.is_empty());
+                    if !persona_ok || !words(folders, 160) || !words(disk, 64) || !words(when, 40) {
+                        return vec![refused(conn, id, Refusal::Malformed)];
+                    }
                 }
                 if let Purpose::Backup { restore, persona, folder, when, into } = &v.purpose {
                     let words = |s: &str, max: usize| !s.is_empty() && s.len() <= max

@@ -46,7 +46,8 @@ pub fn sources(personas: &[BackupPersona]) -> Result<(Vec<Source>, BTreeMap<Pers
             persona: p.persona.clone(),
             volume,
             group: p.group,
-            folders: p.folders.iter().map(|f| SourceFolder { domain: f.domain, name: f.name.clone() }).collect(),
+            folders: p.folders.iter().map(|f| SourceFolder { domain: f.domain, name: f.name.clone(), restore_root: f.restore_root }).collect(),
+            restore_pending: p.restore_pending,
         });
         open.insert(p.persona.clone(), p.open);
     }
@@ -125,6 +126,90 @@ pub trait Device: Kernel {
     fn restore(&mut self, vol: [u8; 16], group: u64, domain: u64, generation: u64, dir: OwnedFd) -> Result<u64, i32>;
 }
 
+/// portcullisd's side of a restored persona's restore (backup.md §15.10):
+/// a waiting folder's root by its name, and the end of the restore.
+pub trait Home {
+    /// The root and its domain here; the descriptor is CAP_FSTAT.
+    fn target(&mut self, persona: &Persona, name: &str) -> Result<OwnedFd, String>;
+    fn finished(&mut self, persona: &Persona) -> Result<(), String>;
+}
+
+/// The folders' names for the sheet: "Documents, Pictures", at most 160
+/// bytes ("and N more" past that).
+pub fn folder_words(names: &[String]) -> String {
+    let mut out = String::new();
+    for (i, n) in names.iter().enumerate() {
+        let next = if out.is_empty() { n.clone() } else { format!("{out}, {n}") };
+        let more = names.len() - i - 1;
+        let tail = if more > 0 { format!(" and {more} more") } else { String::new() };
+        if next.len() + tail.len() > 160 - 16 {
+            return format!("{out} and {} more", names.len() - i);
+        }
+        out = next;
+    }
+    out
+}
+
+/// RESTOREHOME: the plan, the sheet, then each folder restored into its
+/// waiting root; the restore ends (portcullisd told) when nothing failed,
+/// so a failure can be tried again.
+fn restore_home(
+    svc: &Mutex<Service>,
+    dev: &mut dyn Device,
+    confirm: &mut dyn Confirm,
+    home: &mut dyn Home,
+    seat: &Seat,
+    disk: &str,
+    persona: &Persona,
+) -> Reply {
+    let (plan, part) = {
+        let Ok(s) = svc.lock() else { return Reply::Failed("horreumd is stopping".into()) };
+        let plan = match s.home_plan(dev, disk, persona) {
+            Ok(p) => p,
+            Err(e) => return Reply::Refused(e),
+        };
+        (plan, s.part(disk).unwrap_or_default())
+    };
+    if plan.items.is_empty() {
+        return Reply::Refused(format!("nothing on this disk to bring back here{}", if plan.skipped.is_empty() { String::new() } else { format!(" ({})", plan.skipped.join("; ")) }));
+    }
+    let names: Vec<String> = plan.items.iter().map(|i| i.name.clone()).collect();
+    let newest = plan.items.iter().map(|i| i.time_ns).max().unwrap_or(0);
+    let purpose = Purpose::BackupHome {
+        persona: sigillum_persona(persona),
+        folders: folder_words(&names),
+        disk: if part.is_empty() { "the backup disk".into() } else { part },
+        when: when(newest),
+    };
+    if let Err(e) = confirm.confirm(&seat.person, purpose) {
+        return Reply::Refused(e);
+    }
+    let (mut restored, mut skipped, mut failed) = (Vec::new(), plan.skipped.clone(), false);
+    for i in &plan.items {
+        let fd = match home.target(persona, &i.name) {
+            Ok(fd) => fd,
+            Err(e) => {
+                skipped.push(format!("{}: {e}", i.name));
+                failed = true;
+                continue;
+            }
+        };
+        match dev.restore(plan.disk, plan.group, i.old, i.generation, fd) {
+            Ok(_) => restored.push(i.name.clone()),
+            Err(e) => {
+                skipped.push(format!("{}: {}", i.name, crate::service::restore_words(e)));
+                failed = true;
+            }
+        }
+    }
+    if !failed {
+        if let Err(e) = home.finished(persona) {
+            skipped.push(format!("the restore stays open: {e}"));
+        }
+    }
+    Reply::HomeRestored { restored, skipped }
+}
+
 /// The version's time on `disk`, for the sheet's words.
 fn version_time(k: &mut dyn Kernel, uuid: [u8; 16], group: u64, folder: Folder, generation: u64) -> Result<u64, Reply> {
     match k.list(uuid, group, folder) {
@@ -164,6 +249,7 @@ pub fn answer(
     svc: &Mutex<Service>,
     dev: &mut dyn Device,
     confirm: &mut dyn Confirm,
+    home: &mut dyn Home,
     seat: &Seat,
     caller: &Caller,
     req: Request,
@@ -202,6 +288,21 @@ pub fn answer(
             }
             let Ok(mut s) = svc.lock() else { return Reply::Failed("horreumd is stopping".into()) };
             s.retire(dev, &disk, &persona, folder, generation)
+        }
+        Request::RestoreHome { disk, persona } => {
+            drop(s);
+            restore_home(svc, dev, confirm, home, seat, &disk, &persona)
+        }
+        Request::StartFresh { persona } => {
+            let pending = s.pending().contains(&persona);
+            drop(s);
+            if !pending {
+                return Reply::Refused(format!("{} isn't waiting for its files", sigillum_persona(&persona)));
+            }
+            match home.finished(&persona) {
+                Ok(()) => Reply::Done,
+                Err(e) => Reply::Failed(e),
+            }
         }
         Request::Restore { disk, persona, folder, generation, into } => {
             drop(s);
@@ -309,7 +410,8 @@ mod tests {
             volume_uuid: VOL.into(),
             group: 7,
             open,
-            folders: vec![BackupFolder { domain: 3, name: "Documents".into() }],
+            folders: vec![BackupFolder { domain: 3, name: "Documents".into(), restore_root: false }],
+            restore_pending: false,
         }
     }
 
@@ -376,6 +478,99 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct H {
+        calls: Vec<String>,
+        refuse: Option<String>,
+    }
+    impl Home for H {
+        fn target(&mut self, p: &Persona, name: &str) -> Result<OwnedFd, String> {
+            self.calls.push(format!("target {} {name}", sigillum_persona(p)));
+            match &self.refuse {
+                Some(n) if n == name => Err("not waiting".into()),
+                _ => Ok(fd()),
+            }
+        }
+        fn finished(&mut self, p: &Persona) -> Result<(), String> {
+            self.calls.push(format!("finished {}", sigillum_persona(p)));
+            Ok(())
+        }
+    }
+
+    /// Work restored from the disk: Documents (domain 30 here) and
+    /// Pictures (31) wait; the disk's names say Documents was 3, Pictures
+    /// 4, Projects 5 (no folder here), and Music twice (6, 7).
+    fn restored_work() -> Mutex<Service> {
+        let mut s = Service::default();
+        let mut w = persona(Some("work"), true);
+        w.restore_pending = true;
+        w.folders = vec![
+            BackupFolder { domain: 30, name: "Documents".into(), restore_root: true },
+            BackupFolder { domain: 31, name: "Pictures".into(), restore_root: true },
+            BackupFolder { domain: 32, name: "Music".into(), restore_root: true },
+            BackupFolder { domain: 33, name: ".atrium/apps".into(), restore_root: false },
+        ];
+        let (src, _) = sources(&[persona(None, true), w]).unwrap();
+        s.set_sources(src).unwrap();
+        s.set_disks(&attached(&[vol(true, DISK, false)])).unwrap();
+        let names = [(3, "Documents"), (4, "Pictures"), (5, "Projects"), (6, "Music"), (7, "Music")];
+        s.set_names(wire::disk_uuid(DISK).unwrap(), 7, names.iter().map(|(d, n)| (*d, n.to_string())).collect());
+        Mutex::new(s)
+    }
+
+    #[test]
+    fn a_restored_persona_gets_its_folders_back_by_name_after_the_sheet() {
+        let w = Some("work".to_string());
+        let ask = || Request::RestoreHome { disk: DISK.into(), persona: Some("work".into()) };
+        // Refused on the sheet: nothing restored, nothing asked of portcullisd.
+        let svc = restored_work();
+        let (mut k, mut c, mut h) = (K::default(), C { asked: vec![], yes: false }, H::default());
+        let r = answer(&svc, &mut k, &mut c, &mut h, &seat(), &Caller::Curia, ask(), None, 0, &|| {});
+        assert!(matches!(r, Reply::Refused(_)), "{r:?}");
+        assert!(h.calls.is_empty() && !k.calls.iter().any(|c| c.starts_with("restore")));
+        match &c.asked[0].1 {
+            Purpose::BackupHome { persona, folders, disk, .. } => {
+                assert_eq!((persona.as_str(), folders.as_str(), disk.as_str()), ("work", "Documents, Pictures", "da0p1"));
+            }
+            p => panic!("{p:?}"),
+        }
+        // Yes: each folder into its own root from its old domain, then the end.
+        c.yes = true;
+        let r = answer(&svc, &mut k, &mut c, &mut h, &seat(), &Caller::Curia, ask(), None, 0, &|| {});
+        let Reply::HomeRestored { restored, skipped } = r else { panic!("{r:?}") };
+        assert_eq!(restored, ["Documents", "Pictures"]);
+        assert!(skipped.iter().any(|x| x.starts_with("Music: two old folders")), "{skipped:?}");
+        assert!(skipped.iter().any(|x| x.starts_with("Projects: no folder")), "{skipped:?}");
+        assert!(k.calls.contains(&"restore 3 9".to_string()) && k.calls.contains(&"restore 4 9".to_string()), "{:?}", k.calls);
+        assert_eq!(h.calls, ["target work Documents", "target work Pictures", "finished work"]);
+        // A folder that fails stays open: no end of the restore.
+        let svc = restored_work();
+        let mut h = H { refuse: Some("Pictures".into()), ..H::default() };
+        let r = answer(&svc, &mut k, &mut c, &mut h, &seat(), &Caller::Curia, ask(), None, 0, &|| {});
+        assert!(matches!(&r, Reply::HomeRestored { restored, .. } if restored == &["Documents"]), "{r:?}");
+        assert!(!h.calls.iter().any(|c| c.starts_with("finished")));
+        // Start fresh: no sheet, the end told; and only for a waiting persona.
+        let mut c = C { asked: vec![], yes: true };
+        let mut h = H::default();
+        let r = answer(&svc, &mut k, &mut c, &mut h, &seat(), &Caller::Curia, Request::StartFresh { persona: w }, None, 0, &|| {});
+        assert_eq!(r, Reply::Done);
+        assert!(c.asked.is_empty());
+        assert_eq!(h.calls, ["finished work"]);
+        let r = answer(&svc, &mut k, &mut c, &mut h, &seat(), &Caller::Curia, Request::StartFresh { persona: None }, None, 0, &|| {});
+        assert!(matches!(r, Reply::Refused(_)));
+        // Only Settings asks.
+        let r = answer(&svc, &mut k, &mut c, &mut h, &seat(), &Caller::Login, ask(), None, 0, &|| {});
+        assert!(matches!(r, Reply::Refused(_)));
+    }
+
+    #[test]
+    fn folder_words_stay_short() {
+        assert_eq!(folder_words(&["Documents".into(), "Pictures".into()]), "Documents, Pictures");
+        let many: Vec<String> = (0..40).map(|i| format!("Folder number {i}")).collect();
+        let w = folder_words(&many);
+        assert!(w.len() <= 160 && w.ends_with("more"), "{w}");
+    }
+
     fn service() -> Mutex<Service> {
         let mut s = Service::default();
         let (src, _) = sources(&[persona(None, true), persona(Some("work"), true)]).unwrap();
@@ -401,7 +596,7 @@ mod tests {
     fn sources_and_disks_come_from_their_answers() {
         let (src, open) = sources(&[persona(None, true), persona(Some("work"), false)]).unwrap();
         assert_eq!(src.len(), 2);
-        assert_eq!(src[1].folders, vec![SourceFolder { domain: 3, name: "Documents".into() }]);
+        assert_eq!(src[1].folders, vec![SourceFolder { domain: 3, name: "Documents".into(), restore_root: false }]);
         assert_eq!(open.get(&Some("work".into())), Some(&false));
         let mut bad = persona(None, true);
         bad.volume_uuid = "not a uuid".into();
@@ -427,7 +622,7 @@ mod tests {
         let mut k = K::default();
         let mut c = C { asked: vec![], yes: false };
         let req = Request::Retire { disk: DISK.into(), persona: Some("work".into()), folder: 3, generation: 9 };
-        let r = answer(&svc, &mut k, &mut c, &seat(), &Caller::Curia, req.clone(), None, 0, &|| {});
+        let r = answer(&svc, &mut k, &mut c, &mut H::default(), &seat(), &Caller::Curia, req.clone(), None, 0, &|| {});
         assert!(matches!(r, Reply::Refused(_)), "{r:?}");
         assert!(!k.calls.iter().any(|c| c.starts_with("retire")), "refused on the sheet: nothing retired");
         let (user, p) = &c.asked[0];
@@ -442,7 +637,7 @@ mod tests {
             other => panic!("{other:?}"),
         }
         c.yes = true;
-        let r = answer(&svc, &mut k, &mut c, &seat(), &Caller::Curia, req, None, 0, &|| {});
+        let r = answer(&svc, &mut k, &mut c, &mut H::default(), &seat(), &Caller::Curia, req, None, 0, &|| {});
         assert_eq!(r, Reply::Done);
         assert!(k.calls.iter().any(|c| c == "retire 3 9"));
     }
@@ -452,14 +647,14 @@ mod tests {
         let svc = service();
         let mut k = K::default();
         let mut c = C { asked: vec![], yes: true };
-        let r = answer(&svc, &mut k, &mut c, &seat(), &Caller::Curia,
+        let r = answer(&svc, &mut k, &mut c, &mut H::default(), &seat(), &Caller::Curia,
             Request::Retire { disk: DISK.into(), persona: None, folder: 3, generation: 8 }, None, 0, &|| {});
         assert_eq!(r, Reply::Refused("no such version".into()));
-        let r = answer(&svc, &mut k, &mut c, &seat(), &Caller::Persona(None),
+        let r = answer(&svc, &mut k, &mut c, &mut H::default(), &seat(), &Caller::Persona(None),
             Request::Retire { disk: DISK.into(), persona: None, folder: 3, generation: 9 }, None, 0, &|| {});
         assert!(matches!(r, Reply::Refused(_)));
         // A folder that isn't the persona's own is refused before any sheet.
-        let r = answer(&svc, &mut k, &mut c, &seat(), &Caller::Curia,
+        let r = answer(&svc, &mut k, &mut c, &mut H::default(), &seat(), &Caller::Curia,
             Request::Retire { disk: DISK.into(), persona: None, folder: 4, generation: 9 }, None, 0, &|| {});
         assert!(matches!(r, Reply::Refused(_)));
         assert!(c.asked.is_empty(), "{:?}", c.asked);
@@ -471,17 +666,17 @@ mod tests {
         let mut k = K::default();
         let mut c = C { asked: vec![], yes: true };
         let req = Request::Restore { disk: DISK.into(), persona: None, folder: 3, generation: 9, into: "Documents 2".into() };
-        let r = answer(&svc, &mut k, &mut c, &seat(), &Caller::Scrinium, req.clone(), None, 0, &|| {});
+        let r = answer(&svc, &mut k, &mut c, &mut H::default(), &seat(), &Caller::Scrinium, req.clone(), None, 0, &|| {});
         assert_eq!(r, Reply::Refused("no folder came".into()));
-        let r = answer(&svc, &mut k, &mut c, &seat(), &Caller::Scrinium, Request::Status, Some(fd()), 0, &|| {});
+        let r = answer(&svc, &mut k, &mut c, &mut H::default(), &seat(), &Caller::Scrinium, Request::Status, Some(fd()), 0, &|| {});
         assert!(matches!(r, Reply::Refused(_)), "a descriptor on another request");
         assert!(c.asked.is_empty());
-        let r = answer(&svc, &mut k, &mut c, &seat(), &Caller::Scrinium, req.clone(), Some(fd()), 0, &|| {});
+        let r = answer(&svc, &mut k, &mut c, &mut H::default(), &seat(), &Caller::Scrinium, req.clone(), Some(fd()), 0, &|| {});
         assert_eq!(r, Reply::Restored { inodes: 5 });
         assert!(matches!(&c.asked[0].1, Purpose::Backup { restore: true, persona, into, .. } if persona == "personal" && into == "Documents 2"));
         c.yes = false;
         k.restored = None;
-        let r = answer(&svc, &mut k, &mut c, &seat(), &Caller::Scrinium, req, Some(fd()), 0, &|| {});
+        let r = answer(&svc, &mut k, &mut c, &mut H::default(), &seat(), &Caller::Scrinium, req, Some(fd()), 0, &|| {});
         assert!(matches!(r, Reply::Refused(_)));
         assert_eq!(k.restored, None, "refused on the sheet: nothing restored");
     }
@@ -498,7 +693,7 @@ mod tests {
         let gone = || peer_gone(&mine);
         let mut w = WhileAsked { inner: &mut c, gone: &gone };
         let req = Request::Restore { disk: DISK.into(), persona: None, folder: 3, generation: 9, into: "Documents 2".into() };
-        let r = answer(&svc, &mut k, &mut w, &seat(), &Caller::Scrinium, req, Some(fd()), 0, &|| {});
+        let r = answer(&svc, &mut k, &mut w, &mut H::default(), &seat(), &Caller::Scrinium, req, Some(fd()), 0, &|| {});
         assert!(matches!(&r, Reply::Refused(m) if m.contains("cancelled")), "{r:?}");
         assert_eq!(k.restored, None, "nothing restored");
         assert_eq!(c.asked.len(), 1, "the sheet was asked");
@@ -510,10 +705,10 @@ mod tests {
         let mut k = K::default();
         let mut c = C { asked: vec![], yes: true };
         let woke = std::cell::Cell::new(0);
-        let r = answer(&svc, &mut k, &mut c, &seat(), &Caller::Login, Request::Now { persona: None }, None, 1, &|| woke.set(woke.get() + 1));
+        let r = answer(&svc, &mut k, &mut c, &mut H::default(), &seat(), &Caller::Login, Request::Now { persona: None }, None, 1, &|| woke.set(woke.get() + 1));
         assert!(matches!(r, Reply::Queued { .. }), "{r:?}");
         assert_eq!(woke.get(), 1);
-        let r = answer(&svc, &mut k, &mut c, &seat(), &Caller::Login, Request::Now { persona: Some("gone".into()) }, None, 1, &|| woke.set(woke.get() + 1));
+        let r = answer(&svc, &mut k, &mut c, &mut H::default(), &seat(), &Caller::Login, Request::Now { persona: Some("gone".into()) }, None, 1, &|| woke.set(woke.get() + 1));
         assert!(matches!(r, Reply::Refused(_)));
         assert_eq!(woke.get(), 1);
     }

@@ -638,6 +638,12 @@ fn main() {
     let backup = Mutable::with_dirty(curia::backup::BackupPage::default(), dirty.clone());
     let (bktx, bkrx) = channel();
     let mut next_backup = Instant::now();
+    // A persona restored from a backup disk, its files not back yet
+    // (backup.md §15.10): Settings opens on Backup once, if the person
+    // hasn't gone to another page by the time Backup answers.
+    let mut backup_first = true;
+    curia::backup::with_backup(&backup, |b| b.refresh());
+    let first_page = which.get();
     let vpn = Mutable::with_dirty(curia::vpn::VpnPage::default(), dirty.clone());
     let (vtx, vrx) = channel();
     let mut next_vpn = Instant::now();
@@ -1174,8 +1180,15 @@ fn main() {
             let mut bp = backup.get_cloned();
             let mut bch = false;
             while let Ok(g) = bkrx.try_recv() {
+                let status = matches!(g, curia::backup::Got::Status(_));
                 bp.apply(g);
                 bch = true;
+                if status && backup_first {
+                    backup_first = false;
+                    if bp.waiting() && which.get() == first_page {
+                        which.set(curia::view::Which::Backup);
+                    }
+                }
             }
             if which.get() == curia::view::Which::Backup {
                 if Instant::now() >= next_backup {

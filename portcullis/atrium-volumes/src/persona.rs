@@ -31,7 +31,7 @@ use log::{info, warn};
 use crate::arca::{hex, unhex16, KeyError, Keys};
 use crate::ffi::{self, GroupInfo};
 use crate::groups::{GroupEntry, Groups};
-use crate::protocol::{EraseFoldersRequest, GroupSource, PersonaFoldersRequest, Response, SourceFolder};
+use crate::protocol::{EraseFoldersRequest, GroupSource, PersonaFoldersRequest, RestoreFinishedRequest, Response, SourceFolder};
 use crate::scrub::ScrubQueue;
 
 /// The kernel side, or a stand-in for tests.
@@ -44,6 +44,8 @@ pub trait Kernel {
     /// Put the empty domain root `dir` in `group`; `restore`: the group was
     /// adopted from a backup disk and the root waits for its restore.
     fn join_group(&self, dir: &Path, group: u64, restore: bool) -> io::Result<()>;
+    /// The root `dir` takes no restore any more (ENOENT: it didn't).
+    fn restore_root_clear(&self, dir: &Path) -> io::Result<()>;
     fn erase(&self, dir: &Path, group: u64) -> io::Result<()>;
     /// Something is mounted in, or from, `dir` (an app's overlay, a jail's
     /// view of it): a plain folder that is can't be moved in now.
@@ -64,6 +66,7 @@ impl Kernel for Tessera {
     fn join_group(&self, dir: &Path, group: u64, restore: bool) -> io::Result<()> {
         if restore { ffi::tessera_quota_group_restore(dir, group) } else { ffi::tessera_quota_group(dir, group) }
     }
+    fn restore_root_clear(&self, dir: &Path) -> io::Result<()> { ffi::tessera_restore_root_clear(dir) }
     fn erase(&self, dir: &Path, group: u64) -> io::Result<()> { ffi::tessera_group_erase(dir, group) }
     fn busy(&self, dir: &Path) -> bool { ffi::mounts_under(dir) }
 }
@@ -440,7 +443,8 @@ impl<'a, K: Kernel, A: Keys> Folders<'a, K, A> {
                 match self.kernel.info(p) {
                     Ok(i) if i.domain_id != 0 && i.group_id == e.group_id => {
                         open &= i.has(GroupInfo::OPEN);
-                        folders.push(SourceFolder { path: f.clone(), domain: i.domain_id });
+                        let restore_root = e.restore_pending && i.has(GroupInfo::ROOT) && i.has(GroupInfo::RESTORE_ROOT);
+                        folders.push(SourceFolder { path: f.clone(), domain: i.domain_id, restore_root });
                     }
                     _ => warn!("atrium-volumes: {person}'s {f}: no domain: not a backup source"),
                 }
@@ -454,9 +458,55 @@ impl<'a, K: Kernel, A: Keys> Folders<'a, K, A> {
                 group_id: e.group_id,
                 open,
                 folders,
+                restore_pending: e.restore_pending,
             });
         }
         Response::GroupSources { groups }
+    }
+
+    /// The persona's restore is over (backup.md §15.10 step 5): every root
+    /// still waiting takes no restore any more, then `restore_pending`
+    /// goes, so its plain folders that waited move in at the next login.
+    /// A root that can't be cleared now (the group locked) keeps the
+    /// persona pending: asked again, it finishes.
+    pub fn restore_finished(&mut self, req: &RestoreFinishedRequest) -> Response {
+        if !name_ok(&req.person) || !name_ok(&req.persona) {
+            return error("bad person or persona name");
+        }
+        let Some(e) = self.groups.find(&req.person, &req.persona).filter(|e| !e.retired).cloned() else {
+            return error(format!("{}'s {} has no folders", req.person, req.persona));
+        };
+        if !e.restore_pending {
+            return Response::RestoreFinished { cleared: 0 };
+        }
+        let mut cleared = 0;
+        for f in &e.folders {
+            let p = Path::new(f);
+            match self.state(p, &e) {
+                Ok(State::Open) => {}
+                Ok(State::Missing) | Ok(State::Plain) => continue,
+                Ok(_) => return error(format!("{f}: its group isn't open; the restore stays pending")),
+                Err(r) => return r,
+            }
+            match self.kernel.info(p) {
+                Ok(i) if i.has(GroupInfo::ROOT) && i.has(GroupInfo::RESTORE_ROOT) => {}
+                Ok(_) => continue,
+                Err(err) => return error(format!("{f}: {err}")),
+            }
+            match self.kernel.restore_root_clear(p) {
+                Ok(()) => cleared += 1,
+                Err(err) if err.raw_os_error() == Some(libc::ENOENT) => {}
+                Err(err) => return error(format!("{f}: no longer waiting for a restore: {err}")),
+            }
+        }
+        if let Some(x) = self.groups.find_mut(&req.person, &req.persona) {
+            x.restore_pending = false;
+        }
+        if let Err(r) = self.save() {
+            return r;
+        }
+        info!("persona folders: {}'s {} restore finished ({cleared} roots no longer wait)", req.person, req.persona);
+        Response::RestoreFinished { cleared }
     }
 
     /// A removed persona (personas.md §4.1): its key goes, then its group.
@@ -786,6 +836,10 @@ mod tests {
             w.domains.insert(dir.to_path_buf(), group);
             Ok(())
         }
+        fn restore_root_clear(&self, dir: &Path) -> io::Result<()> {
+            let mut w = self.0.borrow_mut();
+            if w.restore_roots.remove(dir) { Ok(()) } else { Err(io::Error::from_raw_os_error(libc::ENOENT)) }
+        }
         fn erase(&self, _dir: &Path, group: u64) -> io::Result<()> {
             let mut w = self.0.borrow_mut();
             let k = *w.groups.get(&group).ok_or(io::Error::from_raw_os_error(libc::ENOENT))?;
@@ -1013,6 +1067,29 @@ mod tests {
         assert_eq!(group_of(&t, "Documents"), 4242);
         assert_eq!(group_of(&t, "Downloads"), 0);
         assert!(t.home.join("Downloads/early.txt").exists());
+
+        // Backup sees the waiting root; after the finish, no root waits,
+        // and the next login moves Downloads in.
+        let s = sources(&mut t);
+        assert!(s[0].restore_pending);
+        assert!(s[0].folders.iter().any(|f| f.restore_root && f.path.ends_with("/Documents")));
+        let fin = |t: &mut T, person: &str| {
+            let fake = t.fake.clone();
+            (Folders { kernel: &fake, keys: &fake, scrub: &fake, groups: &mut t.groups, path: &t.db })
+                .restore_finished(&RestoreFinishedRequest { person: person.into(), persona: "personal".into() })
+        };
+        assert!(matches!(fin(&mut t, "bob"), Response::Error { .. }), "another person's");
+        assert!(t.groups.find("alice", "personal").unwrap().restore_pending);
+        assert!(matches!(fin(&mut t, "alice"), Response::RestoreFinished { cleared: 1 }));
+        assert!(t.fake.0.borrow().restore_roots.is_empty());
+        assert!(!Groups::load(&t.db).unwrap().find("alice", "personal").unwrap().restore_pending);
+        assert!(matches!(fin(&mut t, "alice"), Response::RestoreFinished { cleared: 0 }), "again: nothing to do");
+        let s = sources(&mut t);
+        assert!(!s[0].restore_pending && s[0].folders.iter().all(|f| !f.restore_root));
+        logout(&t);
+        let a = run(&mut t, &r);
+        assert!(!pending(&a));
+        assert_eq!(group_of(&t, "Downloads"), 4242);
     }
 
     #[test]

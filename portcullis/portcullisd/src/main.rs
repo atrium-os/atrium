@@ -1397,6 +1397,23 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
             write_response(&mut writer, &portcullisd::home::backup_sources(uid, &user))?;
             continue;
         }
+        /* ★ A restored persona's restore (backup.md §15.10): horreumd only,
+         * for this session's person. */
+        if let Request::RestoreTarget { persona, name } = &req {
+            match portcullisd::home::restore_target(uid, &user, persona, name) {
+                Ok((domain, fd)) => {
+                    use std::os::fd::AsRawFd;
+                    write_response(&mut writer, &Response::RestoreTarget { domain })?;
+                    portcullis_ipc::send_fds(&writer, &[fd.as_raw_fd()])?;
+                }
+                Err(r) => write_response(&mut writer, &r)?,
+            }
+            continue;
+        }
+        if let Request::RestoreFinished { persona } = &req {
+            write_response(&mut writer, &portcullisd::home::restore_finished(uid, &user, persona))?;
+            continue;
+        }
         if let Request::QuitApp { instance, force, activation } = &req {
             write_response(&mut writer, &usage_run::handle_quit(uid, &user, instance, *force, *activation))?;
             continue;
@@ -5442,7 +5459,8 @@ fn handle(req: Request, user: &str, shared: &Mutex<Tenants>) -> Response {
         | Request::SessionEnded { .. }
         | Request::StartBackground { .. }
         | Request::BackgroundApps | Request::BackgroundQuit { .. } | Request::BackgroundOff { .. }
-        | Request::Usage | Request::QuitApp { .. } | Request::BackupSources => Response::Error {
+        | Request::Usage | Request::QuitApp { .. } | Request::BackupSources
+        | Request::RestoreTarget { .. } | Request::RestoreFinished { .. } => Response::Error {
             /* Caught by serve() before reaching here (routed to handle_session). */
             message: "internal: session verbs must go through handle_session".into(),
         },

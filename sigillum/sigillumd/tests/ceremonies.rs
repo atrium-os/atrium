@@ -686,6 +686,25 @@ fn backup_restore_and_retire_are_horreumds_purposes() {
     r.request(&Label::Horreum, backup(false, "work", "Documents", "today", ""));
     assert!(matches!(&r.sheets.last().unwrap().1,
         Sheet::Verify { purpose: Purpose::Backup { restore: false, .. }, .. }));
+    // Putting a restored persona back: horreumd's only, in plain words.
+    let home = |persona: &str, folders: &str, disk: &str, when: &str| Request::VerifyUser(VerifyUser {
+        ceremony: 6,
+        user: "shankar".into(),
+        purpose: Purpose::BackupHome { persona: persona.into(), folders: folders.into(), disk: disk.into(), when: when.into() },
+        min_strength: Strength::BiometricSecure,
+    });
+    let mut r = Rig::new(SoftKey::new(None));
+    r.request(&Label::Portcullis, home("work", "Documents", "Passport", "today"));
+    assert_eq!(r.reply(), Reply::Refused { ceremony: 6, reason: Refusal::Denied });
+    for (p, f, d, w) in [("Work", "Documents", "Passport", "today"), ("work", "", "Passport", "today"), ("work", "Documents", "Pass\u{202e}", "today"),
+                         ("work", &"x".repeat(161), "Passport", "today"), ("work", "Documents", "Passport", "")] {
+        r.request(&Label::Horreum, home(p, f, d, w));
+        assert_eq!(r.reply(), Reply::Refused { ceremony: 6, reason: Refusal::Malformed }, "{p:?} {f:?} {d:?} {w:?}");
+    }
+    r.request(&Label::Horreum, home("work", "Documents, Pictures", "Passport", "22 Dec, 14:00"));
+    assert!(matches!(&r.sheets.last().unwrap().1,
+        Sheet::Verify { requester, purpose: Purpose::BackupHome { folders, .. }, .. }
+        if requester == "Backup" && folders == "Documents, Pictures"));
 }
 
 #[test]

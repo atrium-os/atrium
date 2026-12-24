@@ -28,6 +28,8 @@ pub const MAX_NAME: usize = 255;
 pub struct SourceFolder {
     pub domain: Folder,
     pub name: String,
+    /// An empty root waiting for its one restore (backup.md §15.10).
+    pub restore_root: bool,
 }
 
 /// A persona's folders, as portcullisd answers them.
@@ -37,6 +39,29 @@ pub struct Source {
     pub volume: [u8; 16],
     pub group: u64,
     pub folders: Vec<SourceFolder>,
+    /// Restored from a backup disk, its files not back yet (§15.10).
+    pub restore_pending: bool,
+}
+
+/// One folder a restored persona gets back: its name here, the old
+/// folder on the disk it comes from (its quota domain there), and the
+/// version (the newest).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HomeItem {
+    pub name: String,
+    pub old: Folder,
+    pub generation: u64,
+    pub time_ns: u64,
+}
+
+/// What RESTOREHOME does on one disk: the folders it brings back, and
+/// the names it can't, each with why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HomePlan {
+    pub disk: [u8; 16],
+    pub group: u64,
+    pub items: Vec<HomeItem>,
+    pub skipped: Vec<String>,
 }
 
 /// An attached backup disk, as dispensatord answers it.
@@ -169,6 +194,11 @@ struct Disk {
     free: u64,
     kept: BTreeMap<Persona, Kept>,
     schedule: Schedule,
+    /// Each group's folder names as the disk keeps them (`.horreum/<group>.names`,
+    /// via dispensatord), once read or written: old domain → name.
+    names: BTreeMap<u64, Vec<(Folder, String)>>,
+    /// A restored persona's offer on this disk, for the status.
+    offers: BTreeMap<Persona, Vec<FolderStatus>>,
 }
 
 /// horreumd's state, all in memory.
@@ -397,11 +427,116 @@ impl Service {
                                 .collect(),
                             error: k.and_then(|k| k.error.clone()),
                             next_ns: if d.read_only { None } else { d.schedule.next(&s.persona) },
+                            restore_pending: s.restore_pending,
+                            restorable: if s.restore_pending { d.offers.get(&s.persona).cloned().unwrap_or_default() } else { Vec::new() },
                         }
                     })
                     .collect(),
             })
             .collect()
+    }
+
+    /// A group's folder names on `disk` as read from or written to it.
+    pub fn set_names(&mut self, disk: [u8; 16], group: u64, names: Vec<(Folder, String)>) {
+        if let Some(d) = self.disks.get_mut(&disk) {
+            d.names.insert(group, names);
+        }
+    }
+
+    /// Whether `disk`'s names of `group` are known here.
+    pub fn has_names(&self, disk: &[u8; 16], group: u64) -> bool {
+        self.disks.get(disk).is_some_and(|d| d.names.contains_key(&group))
+    }
+
+    /// The names to keep on `disk` for persona `p` after a copy, if they
+    /// differ from what it holds: the persona's folders now, then the
+    /// disk's other (older) folders of other names, up to MAX_FOLDERS. A
+    /// persona still waiting for its restore writes none: the old names
+    /// are how its folders are found (§15.10).
+    pub fn names_to_keep(&self, disk: &[u8; 16], p: &Persona) -> Option<(u64, Vec<(Folder, String)>)> {
+        let s = self.source(p).filter(|s| !s.restore_pending)?;
+        let d = self.disks.get(disk).filter(|d| !d.read_only)?;
+        let old = d.names.get(&s.group)?;
+        let mut out: Vec<(Folder, String)> = s.folders.iter().map(|f| (f.domain, f.name.clone())).collect();
+        for (dom, name) in old {
+            if out.len() >= MAX_FOLDERS {
+                break;
+            }
+            if !out.iter().any(|(d, n)| d == dom || n == name) {
+                out.push((*dom, name.clone()));
+            }
+        }
+        (out != *old).then_some((s.group, out))
+    }
+
+    /// RESTOREHOME's plan on `disk` for the restored persona `p`: each
+    /// waiting folder matched by name to the one old folder of that name
+    /// (not one of the persona's folders here), with its newest version.
+    /// Two old folders of one name, or one with no version, are skipped,
+    /// as are old names with no folder here ("restore them from Files").
+    pub fn home_plan(&self, k: &mut dyn Kernel, disk: &str, p: &Persona) -> Result<HomePlan, String> {
+        let uuid = wire::disk_uuid(disk).ok_or("not a disk")?;
+        let d = self.disks.get(&uuid).ok_or("that disk is not attached")?;
+        let s = self.source(p).ok_or("no such persona")?;
+        if !s.restore_pending {
+            return Err(format!("{} isn't waiting for its files", label(p)));
+        }
+        let names = d.names.get(&s.group).ok_or("the disk's folder names aren't read yet")?;
+        let here: Vec<Folder> = s.folders.iter().map(|f| f.domain).collect();
+        let old: Vec<&(Folder, String)> = names.iter().filter(|(dom, _)| !here.contains(dom)).collect();
+        let mut plan = HomePlan { disk: uuid, group: s.group, items: Vec::new(), skipped: Vec::new() };
+        for f in s.folders.iter().filter(|f| f.restore_root) {
+            let same: Vec<Folder> = old.iter().filter(|(_, n)| *n == f.name).map(|(dom, _)| *dom).collect();
+            let [dom] = same[..] else {
+                if same.len() > 1 {
+                    plan.skipped.push(format!("{}: two old folders have this name; restore it from Files", f.name));
+                }
+                continue;
+            };
+            match k.list(uuid, s.group, dom) {
+                Ok(l) => match l.versions.iter().max_by_key(|v| v.generation) {
+                    Some(v) => plan.items.push(HomeItem { name: f.name.clone(), old: dom, generation: v.generation, time_ns: v.time_ns }),
+                    None => plan.skipped.push(format!("{}: no version on the disk", f.name)),
+                },
+                Err(e) => plan.skipped.push(format!("{}: {}", f.name, words(e))),
+            }
+        }
+        for (_, n) in &old {
+            if !s.folders.iter().any(|f| f.name == *n) && !plan.skipped.iter().any(|x| x.starts_with(&format!("{n}:"))) {
+                plan.skipped.push(format!("{n}: no folder of that name here; restore it from Files"));
+            }
+        }
+        Ok(plan)
+    }
+
+    /// A restored persona's offer on `disk`, for the status.
+    pub fn set_offer(&mut self, disk: [u8; 16], p: &Persona, plan: &HomePlan) {
+        if let Some(d) = self.disks.get_mut(&disk) {
+            let f = plan.items.iter().map(|i| FolderStatus {
+                folder: i.old,
+                name: Some(i.name.clone()),
+                newest: Some(wire::Version { generation: i.generation, time_ns: i.time_ns }),
+            });
+            d.offers.insert(p.clone(), f.collect());
+        }
+    }
+
+    /// The personas waiting for their files.
+    pub fn pending(&self) -> Vec<Persona> {
+        self.sources.iter().filter(|s| s.restore_pending).map(|s| s.persona.clone()).collect()
+    }
+
+    /// The attached disks and each persona's group, for the names to read.
+    pub fn groups(&self) -> Vec<([u8; 16], u64)> {
+        let mut v = Vec::new();
+        for u in self.disks.keys() {
+            for s in &self.sources {
+                if !v.contains(&(*u, s.group)) {
+                    v.push((*u, s.group));
+                }
+            }
+        }
+        v
     }
 
     /// The (volume group, folder) a request names, if the persona has it.
@@ -417,6 +552,11 @@ impl Service {
             return Err("not one of the persona's folders".into());
         }
         Ok((uuid, s.group))
+    }
+
+    /// dispensatord's name for an attached disk.
+    pub fn part(&self, disk: &str) -> Option<String> {
+        self.disks.get(&wire::disk_uuid(disk)?).map(|d| d.part.clone())
     }
 
     /// Whether a disk is an older copy (read-only).
@@ -542,11 +682,35 @@ mod tests {
             persona: p,
             volume: VOL,
             group,
-            folders: domains.iter().map(|&d| SourceFolder { domain: d, name: format!("f{d}") }).collect(),
+            folders: domains.iter().map(|&d| SourceFolder { domain: d, name: format!("f{d}"), restore_root: false }).collect(),
+            restore_pending: false,
         }
     }
     fn work() -> Persona {
         Some("work".into())
+    }
+
+    #[test]
+    fn folder_names_on_a_disk_follow_the_folders_but_wait_for_a_restore() {
+        let mut s = Service::default();
+        let disk = [9u8; 16];
+        s.set_disks(&[Attached { uuid: disk, part: "da0p1".into(), read_only: false }]).unwrap();
+        let mut w = src(work(), 7, &[30, 31]);
+        w.folders[0].name = "Documents".into();
+        w.restore_pending = true;
+        s.set_sources(vec![w.clone()]).unwrap();
+        // Not read yet: nothing to write. Waiting: never written.
+        assert_eq!(s.names_to_keep(&disk, &work()), None);
+        s.set_names(disk, 7, vec![(3, "Documents".into()), (5, "Projects".into())]);
+        assert_eq!(s.names_to_keep(&disk, &work()), None, "the old names are how a restore finds its folders");
+        // Restored: this machine's folders, then old folders of other names.
+        w.restore_pending = false;
+        s.set_sources(vec![w]).unwrap();
+        let (g, names) = s.names_to_keep(&disk, &work()).unwrap();
+        assert_eq!(g, 7);
+        assert_eq!(names, vec![(30, "Documents".to_string()), (31, "f31".into()), (5, "Projects".into())]);
+        s.set_names(disk, 7, names);
+        assert_eq!(s.names_to_keep(&disk, &work()), None, "unchanged: not written again");
     }
 
     fn setup() -> (Service, Fake) {

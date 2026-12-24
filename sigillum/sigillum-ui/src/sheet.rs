@@ -163,6 +163,20 @@ impl State {
                             vec![format!("{requester} asks {what}"), format!("Backed up {when}"), format!("User: {user}")],
                         );
                     }
+                    Purpose::BackupHome { persona, folders, disk, when } => {
+                        let p = if persona == "personal" { "Personal".to_string() } else {
+                            let mut c = persona.chars();
+                            c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+                        };
+                        return (
+                            "Confirm it\u{2019}s you".into(),
+                            vec![
+                                format!("{requester} asks to put {p}\u{2019}s files from \u{201c}{disk}\u{201d} back in {folders}"),
+                                format!("Backed up {when}"),
+                                format!("User: {user}"),
+                            ],
+                        );
+                    }
                     Purpose::RemovePersona { name } => {
                         let mut c = name.chars();
                         let n: String = c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default();
@@ -444,6 +458,19 @@ mod tests {
         assert_eq!(lines[1], "Backed up 22 Dec 2026, 14:05");
         let (_, lines) = sheet(false, "").text();
         assert_eq!(lines[0], "Backup asks to delete a backup of Work\u{2019}s \u{201c}Documents\u{201d}");
+        let home = State::new(
+            3,
+            Sheet::Verify {
+                requester: "Backup".into(),
+                user: "alice".into(),
+                purpose: Purpose::BackupHome { persona: "work".into(), folders: "Documents, Pictures".into(), disk: "Passport".into(), when: "22 Dec 2026, 14:05".into() },
+                key: false,
+            },
+            vec![],
+        );
+        let (_, lines) = home.text();
+        assert_eq!(lines[0], "Backup asks to put Work\u{2019}s files from \u{201c}Passport\u{201d} back in Documents, Pictures");
+        assert_eq!(lines[1], "Backed up 22 Dec 2026, 14:05");
     }
 
     #[test]

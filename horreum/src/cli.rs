@@ -315,6 +315,8 @@ mod tests {
                 folders: vec![FolderStatus { folder: 3, name: Some("Documents".into()), newest: None }],
                 error: Some("disk full\u{202e}".into()),
                 next_ns: None,
+                restore_pending: false,
+                restorable: Vec::new(),
             }],
         }
     }

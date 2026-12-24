@@ -466,6 +466,22 @@ pub enum Request {
     /// The session person's encrypted folders by persona, for Backup
     /// (backup.md §13.11). Only horreumd (`_horreum`) may ask.
     BackupSources,
+    /// A restored persona's folder root that takes its one restore
+    /// (backup.md §15.10 step 3), by its name under the home
+    /// (`Documents`): answered `RestoreTarget` and the folder's descriptor,
+    /// cut to CAP_FSTAT. Only horreumd, for the session person.
+    RestoreTarget {
+        #[serde(default)]
+        persona: Option<String>,
+        name:    String,
+    },
+    /// A restored persona's restore is over, or "Start fresh" (§15.10
+    /// step 5): no root of it takes a restore any more. Only horreumd, for
+    /// the session person.
+    RestoreFinished {
+        #[serde(default)]
+        persona: Option<String>,
+    },
     /// End an instance [`Request::Usage`] listed (system-monitor.md §3.2):
     /// SIGTERM, or SIGKILL with `force`. From System Monitor, `activation`
     /// is its press (spent APPROVE); a workspace or the person's shell may
@@ -1112,6 +1128,9 @@ pub struct BackupPersona {
     pub group: u64,
     pub open: bool,
     pub folders: Vec<BackupFolder>,
+    /// Restored from a backup disk, and the restore isn't over (§15.10).
+    #[serde(default)]
+    pub restore_pending: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1119,6 +1138,9 @@ pub struct BackupFolder {
     pub domain: u64,
     /// The folder's path under the home, as `Documents` or `.atrium/apps`.
     pub name: String,
+    /// An empty root waiting for its one restore.
+    #[serde(default)]
+    pub restore_root: bool,
 }
 
 /// A counter the system can't give is `None`, never 0.
@@ -1509,6 +1531,11 @@ pub enum Response {
     /// Answer to `BackupSources`: the person, their login uid, and each
     /// persona's group.
     BackupSources { person: String, login_uid: u32, personas: Vec<BackupPersona> },
+    /// Answer to `RestoreTarget`: the folder's quota domain; its
+    /// descriptor follows (one, over SCM_RIGHTS).
+    RestoreTarget { domain: u64 },
+    /// Answer to `RestoreFinished`: how many roots stopped waiting.
+    RestoreFinished { cleared: u32 },
 
     /// Answer to `Workspaces` (and to `WorkspaceNew`/`WorkspaceSet`: the
     /// list after the change).

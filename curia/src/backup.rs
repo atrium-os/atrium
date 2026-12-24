@@ -37,6 +37,9 @@ pub enum Want {
     Now(Vec<Persona>),
     Versions { disk: Disk, persona: Persona, folder: Folder },
     Retire { disk: Disk, persona: Persona, folder: Folder, generation: u64 },
+    /// A restored persona's files back from the disk (backup.md §15.10).
+    RestoreHome { disk: Disk, persona: Persona },
+    StartFresh { persona: Persona },
 }
 
 /// Which folder's versions are shown.
@@ -164,6 +167,30 @@ impl BackupPage {
             return;
         }
         self.change(Want::Retire { disk: o.disk, persona: o.persona, folder: o.folder, generation });
+    }
+
+    /// "Bring back": only a persona waiting for its files, on a disk that
+    /// has something to bring back for it.
+    pub fn restore_home(&mut self, disk: &str, persona: &Persona) {
+        let Some(d) = self.disk(disk) else { return };
+        if !d.personas.iter().any(|p| p.persona == *persona && p.restore_pending && !p.restorable.is_empty()) {
+            return;
+        }
+        self.change(Want::RestoreHome { disk: disk.to_string(), persona: persona.clone() });
+    }
+
+    /// "Start fresh": only a persona waiting for its files.
+    pub fn start_fresh(&mut self, persona: &Persona) {
+        let waiting = matches!(&self.disks, Some(Ok(v)) if v.iter().flat_map(|d| &d.personas).any(|p| p.persona == *persona && p.restore_pending));
+        if waiting {
+            self.change(Want::StartFresh { persona: persona.clone() });
+        }
+    }
+
+    /// Whether any persona waits for its files (Settings opens on Backup
+    /// at the first login while one does).
+    pub fn waiting(&self) -> bool {
+        matches!(&self.disks, Some(Ok(v)) if v.iter().flat_map(|d| &d.personas).any(|p| p.restore_pending))
     }
 
     pub fn apply(&mut self, g: Got) {
@@ -304,8 +331,31 @@ pub fn work(w: Want, tx: Sender<Got>) {
             Want::Retire { disk, persona, folder, generation } => {
                 done(reply_words(ask(&Request::Retire { disk, persona, folder, generation }), "version deleted"))
             }
+            Want::RestoreHome { disk, persona } => {
+                done(match ask(&Request::RestoreHome { disk, persona: persona.clone() }) {
+                    Ok(Reply::HomeRestored { restored, skipped }) => home_words(&persona, &restored, &skipped),
+                    other => reply_words(other, "files brought back"),
+                })
+            }
+            Want::StartFresh { persona } => {
+                done(reply_words(ask(&Request::StartFresh { persona: persona.clone() }), &format!("{} starts fresh", persona_words(&persona))))
+            }
         }
     });
+}
+
+/// RESTOREHOME's answer in words: Err when a folder didn't come back.
+pub fn home_words(persona: &Persona, restored: &[String], skipped: &[String]) -> Result<String, String> {
+    let who = persona_words(persona);
+    let back = if restored.is_empty() { format!("Nothing of {who}'s came back") } else {
+        format!("{who}'s {} came back", restored.iter().map(|n| visible(n)).collect::<Vec<_>>().join(", "))
+    };
+    if skipped.is_empty() {
+        return Ok(back);
+    }
+    let not = skipped.iter().map(|n| visible(n)).collect::<Vec<_>>().join("; ");
+    let failed = skipped.iter().any(|s| !s.contains("restore it from Files") && !s.contains("restore them from Files"));
+    if failed { Err(format!("{back}; not: {not}")) } else { Ok(format!("{back}; {not}")) }
 }
 
 /// A persona's line on a disk.
@@ -415,6 +465,22 @@ impl CuriaView {
                         _ => {}
                     }
                     y += em(46.0);
+                    // A persona restored from a backup disk, its files not
+                    // back yet (§15.10): this before anything else.
+                    if ps.restore_pending {
+                        let newest = ps.restorable.iter().filter_map(|f| f.newest.as_ref()).map(|v| v.time_ns).max();
+                        let names: Vec<String> = ps.restorable.iter().filter_map(|f| f.name.as_deref().map(visible)).collect();
+                        let words = match newest {
+                            Some(n) if !names.is_empty() => format!("Bring back {}, as of {}, from this disk: {}", who, when(n), names.join(", ")),
+                            _ => format!("{who} came from a backup; this disk has nothing to bring back here"),
+                        };
+                        text(ctx, em(16.0), y + em(8.0), &words, type_size::SM, Weight::Regular, t.text_primary());
+                        let (pg, disk, persona) = (page.clone(), d.disk.clone(), ps.persona.clone());
+                        button(ctx, em(16.0), y + em(20.0), "Bring back…", Look::Secondary, !p.busy && !ps.restorable.is_empty(), move || with_backup(&pg, |a| a.restore_home(&disk, &persona)));
+                        let (pg, persona) = (page.clone(), ps.persona.clone());
+                        button(ctx, em(16.0 + 160.0), y + em(20.0), "Start fresh", Look::Ghost, !p.busy, move || with_backup(&pg, |a| a.start_fresh(&persona)));
+                        y += em(60.0);
+                    }
                     if let Some(e) = &ps.error {
                         text(ctx, em(16.0), y + em(8.0), &format!("Last copy failed: {}", visible(e)), type_size::XS, Weight::Regular, t.danger_fg());
                         y += em(22.0);
@@ -494,7 +560,38 @@ mod tests {
             folders: folders.iter().map(|&f| FolderStatus { folder: f, name: Some(format!("f{f}")), newest: Some(Version { generation: 1, time_ns: 0 }) }).collect(),
             error: None,
             next_ns: None,
+            restore_pending: false,
+            restorable: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_restored_persona_is_offered_its_files_back_or_a_fresh_start() {
+        let work = Some("work".to_string());
+        let mut p = page();
+        p.restore_home("aa", &work);
+        p.start_fresh(&work);
+        assert!(p.take_wants().is_empty() && !p.waiting(), "nothing waits");
+        if let Some(Ok(v)) = &mut p.disks {
+            let w = v[0].personas.iter_mut().find(|x| x.persona == work).unwrap();
+            w.restore_pending = true;
+        }
+        assert!(p.waiting());
+        p.restore_home("aa", &work);
+        assert!(p.take_wants().is_empty(), "nothing on this disk to bring back");
+        if let Some(Ok(v)) = &mut p.disks {
+            let w = v[0].personas.iter_mut().find(|x| x.persona == work).unwrap();
+            w.restorable = vec![FolderStatus { folder: 3, name: Some("Documents".into()), newest: Some(Version { generation: 9, time_ns: 0 }) }];
+        }
+        p.restore_home("aa", &work);
+        assert_eq!(p.take_wants(), vec![Want::RestoreHome { disk: "aa".into(), persona: work.clone() }]);
+        p.apply(Got::Done(Ok("x".into())));
+        p.take_wants();
+        p.start_fresh(&work);
+        assert_eq!(p.take_wants(), vec![Want::StartFresh { persona: work.clone() }]);
+        assert_eq!(home_words(&work, &["Documents".into()], &[]), Ok("work's Documents came back".into()));
+        assert!(home_words(&work, &["Documents".into()], &["Projects: no folder of that name here; restore it from Files".into()]).is_ok());
+        assert!(home_words(&work, &[], &["Pictures: the disk is busy".into()]).is_err());
     }
 
     fn page() -> BackupPage {

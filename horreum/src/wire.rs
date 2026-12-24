@@ -37,6 +37,14 @@ pub enum Request {
     /// confirmed on Sigillum's sheet as RETIRE is, the sheet naming where
     /// it goes (B2-H1, HD-L2).
     Restore { disk: Disk, persona: Persona, folder: Folder, generation: u64, into: String },
+    /// Curia only (backup.md §15.10): a persona restored from a backup
+    /// disk gets its files back from `disk`, each waiting folder the newest
+    /// version of the old folder of its name, confirmed on Sigillum's sheet
+    /// naming the persona, the disk, the time and the folders.
+    RestoreHome { disk: Disk, persona: Persona },
+    /// Curia only, no sheet (nothing is lost: the disk keeps its copies):
+    /// "Start fresh", the restored persona's folders stay as they are.
+    StartFresh { persona: Persona },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,6 +75,14 @@ pub struct PersonaStatus {
     pub error: Option<String>,
     /// When the next copy is due (Unix ns), if one is.
     pub next_ns: Option<u64>,
+    /// The persona came from a backup disk and its files aren't back yet
+    /// (§15.10): Settings offers "Bring back" and "Start fresh".
+    #[serde(default)]
+    pub restore_pending: bool,
+    /// While pending: the folders this disk can bring back, each the old
+    /// folder of a waiting folder's name, with its newest version.
+    #[serde(default)]
+    pub restorable: Vec<FolderStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +108,8 @@ pub enum Reply {
     Done,
     /// A restore: records written.
     Restored { inodes: u64 },
+    /// RESTOREHOME: the folders brought back, and those not, each with why.
+    HomeRestored { restored: Vec<String>, skipped: Vec<String> },
     Refused(String),
     Failed(String),
 }
@@ -185,6 +203,21 @@ pub fn allowed(caller: &Caller, req: &Request) -> Result<Scope, String> {
             }
             names(Some((disk, *folder)), persona)?;
         }
+        Request::RestoreHome { disk, persona } => {
+            if *caller != Caller::Curia {
+                return Err("files come back only from Settings".into());
+            }
+            if !disk_ok(disk) {
+                return Err("not a disk".into());
+            }
+            names(None, persona)?;
+        }
+        Request::StartFresh { persona } => {
+            if *caller != Caller::Curia {
+                return Err("only Settings starts fresh".into());
+            }
+            names(None, persona)?;
+        }
         Request::Restore { disk, persona, folder, into, .. } => {
             // B2-H1: the folder comes from Scrinium, never an app.
             if *caller != Caller::Scrinium {
@@ -259,6 +292,21 @@ mod tests {
     const D: &str = "00112233445566778899aabbccddeeff";
     fn work() -> Persona {
         Some("work".into())
+    }
+
+    #[test]
+    fn a_restored_persona_comes_back_or_starts_fresh_only_from_settings() {
+        let home = Request::RestoreHome { disk: D.into(), persona: work() };
+        let fresh = Request::StartFresh { persona: work() };
+        for r in [&home, &fresh] {
+            assert_eq!(allowed(&Caller::Curia, r), Ok(Scope::All));
+            for c in [Caller::Login, Caller::Scrinium, Caller::Persona(work()), Caller::Other] {
+                assert!(allowed(&c, r).is_err(), "{c:?} {r:?}");
+            }
+        }
+        assert!(allowed(&Caller::Curia, &Request::RestoreHome { disk: D[..30].into(), persona: None }).is_err());
+        assert!(allowed(&Caller::Curia, &Request::StartFresh { persona: Some("../x".into()) }).is_err());
+        assert!(!takes_descriptor(&home) && !takes_descriptor(&fresh));
     }
 
     #[test]

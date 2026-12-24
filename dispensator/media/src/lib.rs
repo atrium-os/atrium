@@ -23,6 +23,7 @@
 //! | `REMOVE_CODE` 0x0F | postcard [`Eject`] (the part) | `u8 status`, then postcard `String`: remove an open sealed stick's recovery code (tessera-encryption.md §7.4): the kernel zeroes its slot in both superblock copies, so only this machine's key opens it from then on |
 //! | `BACKUP_ADOPT` 0x11 | postcard [`Backup`] | `u8 status`, then postcard `String`: "Back up <persona> to this disk" for an open backup disk (backup.md §13.2): Sigillum verifies the person with words naming both, arcad keeps a copy of the persona's folder key for the disk, and the kernel adopts the persona's group on it |
 //! | `BACKUP_STOP` 0x12 | postcard [`Backup`] | `u8 status`, then postcard `String`: "Stop backing up <persona> here": Sigillum verifies the person, arcad deletes the disk's copy of the key and the kernel drops it; the versions stay on the disk, sealed |
+//! | `BACKUP_NAMES` 0x13 | postcard [`BackupNames`] | `u8 status`, then postcard `String`: horreumd only. With `names`, keep what the person calls each of a group's folders (its quota domain → its name under the home) on the backup disk, `.horreum/<group>.names`, so a new computer can match them (backup.md §15.10); without, read them back as lines `domain<TAB>name` |
 //! | `SUBSCRIBE` 0x10 | empty | `u8 status`; then `EV` 0x80 events (`ASYNC_EVENT`), postcard [`Event`]: an `Added` per volume served now, then changes |
 //!
 //! Only the session's own user and its desktop components (Forum) may ask;
@@ -60,6 +61,7 @@ pub mod op {
     pub const SUBSCRIBE: u16 = 0x10;
     pub const BACKUP_ADOPT: u16 = 0x11;
     pub const BACKUP_STOP: u16 = 0x12;
+    pub const BACKUP_NAMES: u16 = 0x13;
     pub const EV: u16 = 0x80;
 }
 
@@ -130,6 +132,61 @@ pub struct Format {
 pub struct Backup {
     pub part: String,
     pub persona: String,
+}
+
+/// One folder's name on a backup disk: its quota domain on the volume it was
+/// copied from, and its path under the home (`Documents`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderName {
+    pub domain: u64,
+    pub name: String,
+}
+
+/// `BACKUP_NAMES`: a backup disk by its volume uuid (32 hex digits), one of
+/// its groups, and the names to keep, or `None` to read them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupNames {
+    pub disk: String,
+    pub group: u64,
+    pub names: Option<Vec<FolderName>>,
+}
+
+/// The most folders one group's names list holds, and a name's most bytes.
+pub const NAMES_MAX: usize = 64;
+pub const NAME_MAX: usize = 255;
+
+impl BackupNames {
+    /// Bounded and plain before anything is written: a disk uuid, a group
+    /// id, at most [`NAMES_MAX`] folders, each a non-zero domain and a name
+    /// of at most [`NAME_MAX`] bytes with no control character (so the
+    /// file's lines can't be split or forged).
+    pub fn valid(&self) -> bool {
+        self.disk.len() == 32 && self.disk.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            && self.group != 0 && self.group < 1 << 48
+            && self.names.as_ref().is_none_or(|n| n.len() <= NAMES_MAX && n.iter().all(|f| name_ok(f)))
+    }
+}
+
+fn name_ok(f: &FolderName) -> bool {
+    f.domain != 0 && !f.name.is_empty() && f.name.len() <= NAME_MAX && !f.name.chars().any(char::is_control)
+}
+
+/// The names as the disk keeps them: one `domain<TAB>name` line each.
+pub fn names_text(names: &[FolderName]) -> String {
+    names.iter().map(|f| format!("{}\t{}\n", f.domain, f.name)).collect()
+}
+
+/// The names read back: lines that don't parse, or past [`NAMES_MAX`], are
+/// left out.
+pub fn names_parse(text: &str) -> Vec<FolderName> {
+    text.lines()
+        .filter_map(|l| {
+            let (d, n) = l.split_once('\t')?;
+            let f = FolderName { domain: d.parse().ok()?, name: n.to_string() };
+            name_ok(&f).then_some(f)
+        })
+        .take(NAMES_MAX)
+        .collect()
 }
 
 /// Open the Locked stick `part` with its recovery `code`, as `persona`'s:
@@ -316,6 +373,11 @@ pub mod server {
         /// the request, and that it's listed as an open backup disk,
         /// writable to start).
         fn backup(&self, b: &Backup, stop: bool) -> (u8, String);
+        /// `BACKUP_NAMES` from `uid`: the host decides it is horreumd.
+        fn backup_names(&self, uid: u32, n: &BackupNames) -> (u8, String) {
+            let _ = (uid, n);
+            (status::NOT_ALLOWED, "only Backup keeps folder names".into())
+        }
     }
 
     pub struct Shared {
@@ -690,6 +752,13 @@ pub mod server {
                     };
                     conn.send_message(CLASS, m.op, flag::IS_RESPONSE, &enc(st, &msg))?;
                 }
+                op::BACKUP_NAMES => {
+                    let (st, msg) = match postcard::from_bytes::<BackupNames>(&m.payload) {
+                        Ok(n) if n.valid() => shared.host.backup_names(uid, &n),
+                        _ => (status::MALFORMED, "malformed".into()),
+                    };
+                    conn.send_message(CLASS, m.op, flag::IS_RESPONSE, &enc(st, &msg))?;
+                }
                 op::SUBSCRIBE => {
                     let Some((now, rx)) = shared.subscribe(uid) else {
                         conn.send_message(CLASS, op::SUBSCRIBE, flag::IS_RESPONSE, &[status::NOT_ALLOWED])?;
@@ -789,6 +858,12 @@ pub mod client {
 
     pub fn backup(sock: &Path, b: &Backup, stop: bool) -> Result<String, (u8, String)> {
         status_call(sock, if stop { op::BACKUP_STOP } else { op::BACKUP_ADOPT }, b)
+    }
+
+    /// Keep (`Some`) or read (`None`) a group's folder names on a backup
+    /// disk; read, the names come back parsed.
+    pub fn backup_names(sock: &Path, n: &BackupNames) -> Result<Vec<FolderName>, (u8, String)> {
+        status_call(sock, op::BACKUP_NAMES, n).map(|t| names_parse(&t))
     }
 
     fn status_call<T: Serialize>(sock: &Path, o: u16, v: &T) -> Result<String, (u8, String)> {
@@ -1215,6 +1290,27 @@ mod tests {
         for p in ["da2p1", "da3p1", "da4p1"] {
             assert_eq!(shared.remove_code(1000, p).0, status::NOT_FOUND, "{p}");
         }
+    }
+
+    #[test]
+    fn backup_folder_names_are_bounded_and_round_trip_as_lines() {
+        let f = |domain: u64, name: &str| FolderName { domain, name: name.into() };
+        let n = |names: Option<Vec<FolderName>>| BackupNames { disk: "ab".repeat(16), group: 7, names };
+        let good = vec![f(3, "Documents"), f(9, "My Photos 2024"), f(4, ".atrium/apps")];
+        assert!(n(Some(good.clone())).valid());
+        assert!(n(None).valid());
+        assert_eq!(names_parse(&names_text(&good)), good);
+        for bad in [vec![f(0, "Documents")], vec![f(3, "")], vec![f(3, "a\tb")], vec![f(3, "a\nb")], vec![f(3, &"x".repeat(256))],
+                    (1..=65).map(|d| f(d, "x")).collect()] {
+            assert!(!n(Some(bad)).valid());
+        }
+        assert!(!BackupNames { disk: "AB".repeat(16), ..n(None) }.valid());
+        assert!(!BackupNames { group: 0, ..n(None) }.valid());
+        // A forged line, a bad domain, a control: left out.
+        assert_eq!(names_parse("3\tDocuments\nx\ty\n0\tz\n5\ta\u{1b}b\nno tab\n"), vec![f(3, "Documents")]);
+        // A host that doesn't know horreumd refuses.
+        use server::Host;
+        assert_eq!(H(Arc::new(AtomicU32::new(1000))).backup_names(1000, &n(None)).0, status::NOT_ALLOWED);
     }
 }
 

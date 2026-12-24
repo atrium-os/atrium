@@ -311,13 +311,61 @@ pub struct Restore {
 /// and the directory synced. Nothing is followed: a link or a non-directory
 /// in the way is an error.
 pub fn keep_envelope(dir: &std::fs::File, group: u64, envelope: &[u8]) -> std::io::Result<()> {
+    keep_horreum_file(dir, &format!("{group}.key"), envelope)
+}
+
+/// Keep a group's folder names (`BACKUP_NAMES`, backup.md §15.10) as
+/// `.horreum/<group>.names`, the same way as its envelope.
+pub fn keep_names(dir: &std::fs::File, group: u64, text: &str) -> std::io::Result<()> {
+    keep_horreum_file(dir, &format!("{group}.names"), text.as_bytes())
+}
+
+/// The most bytes a names file holds (64 lines of a 20-digit domain, a tab,
+/// 255 bytes and a newline fit).
+pub const NAMES_FILE_MAX: u64 = 64 * 277;
+
+/// Read `.horreum/<group>.names` under the backup disk's root `dir`: in
+/// root's own private `.horreum`, never through a link, at most
+/// [`NAMES_FILE_MAX`] bytes. None there is an empty answer.
+pub fn read_names(dir: &std::fs::File, group: u64) -> std::io::Result<String> {
     use std::ffi::CString;
-    use std::io::{Error, Write};
+    use std::io::{Error, Read};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let h = match horreum_dir(dir, false) {
+        Ok(h) => h,
+        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Ok(String::new()),
+        Err(e) => return Err(e),
+    };
+    let name = CString::new(format!("{group}.names")).unwrap();
+    // SAFETY: `h` is open; the name is NUL-terminated; O_NOFOLLOW refuses a link.
+    let fd = unsafe { libc::openat(h.as_raw_fd(), name.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+    if fd < 0 {
+        let e = Error::last_os_error();
+        return if e.raw_os_error() == Some(libc::ENOENT) { Ok(String::new()) } else { Err(e) };
+    }
+    // SAFETY: `fd` was just opened and is owned by nothing else.
+    let f = unsafe { std::fs::File::from_raw_fd(fd) };
+    if !f.metadata()?.is_file() {
+        return Err(Error::other("the names are not a file"));
+    }
+    let mut text = String::new();
+    f.take(NAMES_FILE_MAX + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > NAMES_FILE_MAX {
+        return Err(Error::other("the names file is too long"));
+    }
+    Ok(text)
+}
+
+/// `.horreum` under `dir`, made if `make`: root's own 0700 directory,
+/// opened without following a link.
+fn horreum_dir(dir: &std::fs::File, make: bool) -> std::io::Result<std::fs::File> {
+    use std::ffi::CString;
+    use std::io::Error;
     use std::os::fd::{AsRawFd, FromRawFd};
     let last = || Error::last_os_error();
     let name = CString::new(".horreum").unwrap();
     // SAFETY: `dir` is an open descriptor; `name` is NUL-terminated.
-    if unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o700) } != 0 && Error::last_os_error().raw_os_error() != Some(libc::EEXIST) {
+    if make && unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o700) } != 0 && Error::last_os_error().raw_os_error() != Some(libc::EEXIST) {
         return Err(last());
     }
     // SAFETY: as above; O_NOFOLLOW|O_DIRECTORY refuses a link or a file.
@@ -336,10 +384,21 @@ pub fn keep_envelope(dir: &std::fs::File, group: u64, envelope: &[u8]) -> std::i
             return Err(Error::other(".horreum is not root's own private directory"));
         }
     }
+    Ok(h)
+}
+
+/// Write `file` in `.horreum` under `dir`: a fresh 0600 file written and
+/// synced, renamed over the old one, and the directory synced.
+fn keep_horreum_file(dir: &std::fs::File, file: &str, bytes: &[u8]) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::io::{Error, Write};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let last = || Error::last_os_error();
+    let h = horreum_dir(dir, true)?;
     let mut nonce = [0u8; 8];
     std::fs::File::open("/dev/urandom").and_then(|mut f| std::io::Read::read_exact(&mut f, &mut nonce))?;
-    let tmp = CString::new(format!(".{group}.key.{}", hex(&nonce))).unwrap();
-    let dst = CString::new(format!("{group}.key")).unwrap();
+    let tmp = CString::new(format!(".{file}.{}", hex(&nonce))).unwrap();
+    let dst = CString::new(file).unwrap();
     // SAFETY: `h` is open; the name is fresh and NUL-terminated.
     let f = unsafe { libc::openat(h.as_raw_fd(), tmp.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC, 0o600 as libc::c_uint) };
     if f < 0 {
@@ -347,7 +406,7 @@ pub fn keep_envelope(dir: &std::fs::File, group: u64, envelope: &[u8]) -> std::i
     }
     // SAFETY: `f` was just opened and is owned by nothing else.
     let mut file = unsafe { std::fs::File::from_raw_fd(f) };
-    let wrote = file.write_all(envelope).and_then(|()| file.sync_all());
+    let wrote = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
     // SAFETY: both names are NUL-terminated, relative to the open `h`.
     if wrote.is_err() || unsafe { libc::renameat(h.as_raw_fd(), tmp.as_ptr(), h.as_raw_fd(), dst.as_ptr()) } != 0 {
@@ -438,6 +497,24 @@ mod tests {
         assert!(keep_envelope(&std::fs::File::open(&e).unwrap(), 7, b"x").is_err());
         let _ = std::fs::remove_dir_all(&d);
         let _ = std::fs::remove_dir_all(&e);
+    }
+
+    #[test]
+    fn folder_names_are_kept_beside_the_envelope_and_read_back_bounded() {
+        let d = tempfile_dir();
+        let dir = std::fs::File::open(&d).unwrap();
+        assert_eq!(read_names(&dir, 7).unwrap(), "", "none yet");
+        keep_names(&dir, 7, "3\tDocuments\n").unwrap();
+        keep_envelope(&dir, 7, b"env").unwrap();
+        assert_eq!(read_names(&dir, 7).unwrap(), "3\tDocuments\n");
+        assert_eq!(std::fs::read(d.join(".horreum/7.key")).unwrap(), b"env");
+        assert_eq!(read_names(&dir, 8).unwrap(), "", "another group's");
+        // Too long, or a link in its place: refused.
+        std::fs::write(d.join(".horreum/9.names"), "x".repeat(NAMES_FILE_MAX as usize + 1)).unwrap();
+        assert!(read_names(&dir, 9).is_err());
+        std::os::unix::fs::symlink(d.join(".horreum/7.key"), d.join(".horreum/10.names")).unwrap();
+        assert!(read_names(&dir, 10).is_err());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     fn tempfile_dir() -> std::path::PathBuf {

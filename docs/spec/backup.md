@@ -1918,3 +1918,42 @@ refused.
   as before and GROUP_INFO no longer says RESTORE_ROOT, that a restore
   stopped before step 5 leaves the flag set, and that Start fresh during a
   job, then cancelling the job, leaves it clear.
+
+### 15.12 B4c bringing the files back, as built (2026-12-24)
+
+- **Names on the disk.** The disk keeps what the person calls each folder
+  of a group: `.horreum/<group>.names` (lines `domain<TAB>name`, at most 64,
+  names of at most 255 bytes with no control), root's 0600 file beside the
+  envelope, written by dispensatord (`BACKUP_NAMES` 0x13, horreumd's uid
+  only, not on an older copy). horreumd reads each attached disk's names for
+  each persona's group once, and after each copy writes the persona's
+  folders now, then the disk's older folders of other names. A persona
+  still waiting for its restore writes none: the old names are how its
+  folders are found.
+- **Sources.** atrium-volumes' `GroupSources` says per group
+  `restore_pending` and per folder `restore_root` (GROUP_INFO's flag on the
+  root); portcullisd's `BackupSources` passes both on.
+- **The offer.** For a waiting persona horreumd plans on each disk
+  (`Service::home_plan`): each waiting folder takes the one old folder of
+  its name that isn't one of the persona's folders here, with its newest
+  version. Two old folders of one name, one without a version, or an old
+  name with no folder here are listed as "restore it from Files". STATUS
+  carries `restore_pending` and `restorable` per persona.
+- **The press.** Settings' Backup page shows, in the persona's block,
+  "Bring back <persona>, as of <time>, from this disk: Documents, ..." with
+  Bring back… and Start fresh (neither an accent CTA), and opens on Backup
+  once at its start while a persona waits. `RESTOREHOME { disk, persona }`
+  (Curia only): Sigillum's new `BackupHome` purpose names the persona,
+  the folders, the disk and the time; then per folder portcullisd's
+  `RestoreTarget { persona, name }` (horreumd's uid, the session person,
+  only a folder atrium-volumes reports waiting, opened beneath the home
+  without links, owned by the person, cut to CAP_FSTAT) and BK_RESTORE from
+  the old domain into it. When none failed, `RestoreFinished { persona }`:
+  atrium-volumes clears every root still waiting (RESTORE_ROOT_CLEAR) and
+  `restore_pending`, so the plain folders that waited move in at the next
+  login. A failure leaves the persona waiting, to press again.
+  `STARTFRESH { persona }` (Curia only, no sheet) sends `RestoreFinished`
+  alone.
+- Not yet: Settings opening by itself at the first login (it opens on
+  Backup when the person opens it); a name with no folder here is not made
+  (listed for Files). VM checks with the B4 run.

@@ -71,7 +71,7 @@ source = "/atrium/sockets/portcullis"              # BackupSources (answered to 
 dest   = "atrium/sockets/portcullis"
 kind   = "ro_nullfs"
 [[mounts]]
-source = "/atrium/sockets/removable-media"         # LIST and SUBSCRIBE only (dispensatord's watcher rule)
+source = "/atrium/sockets/removable-media"         # LIST, SUBSCRIBE, BACKUP_NAMES (horreumd's uid only)
 dest   = "atrium/sockets/removable-media"
 kind   = "ro_nullfs"
 [[mounts]]

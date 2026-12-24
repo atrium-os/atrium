@@ -765,6 +765,8 @@ mod run {
         RemoveCode(String),
         /// Back up a persona to a backup disk, or stop (backup.md §13.2).
         Backup(atrium_media::Backup, bool),
+        /// Keep or read a group's folder names on a backup disk (§15.10).
+        BackupNames(atrium_media::BackupNames),
     }
 
     /// The file manager's standing grant (§4.8): every served stick, whole,
@@ -1206,6 +1208,14 @@ mod run {
 
         fn backup(&self, b: &atrium_media::Backup, stop: bool) -> (u8, String) {
             self.ask(Req::Backup(b.clone(), stop))
+        }
+
+        /// horreumd alone keeps and reads folder names (backup.md §15.10).
+        fn backup_names(&self, uid: u32, n: &atrium_media::BackupNames) -> (u8, String) {
+            if portcullis_peer::account_uid(dispensator::sealed::HORREUM_ACCOUNT).ok().flatten() != Some(uid) {
+                return (mstatus::NOT_ALLOWED, "only Backup keeps folder names".into());
+            }
+            self.ask(Req::BackupNames(n.clone()))
         }
 
         fn grant(&self, g: &atrium_media::Grant) -> (u8, String) {
@@ -2114,6 +2124,7 @@ mod run {
                     Req::Forget(p) => self.forget(&p),
                     Req::RemoveCode(p) => self.remove_code(&p),
                     Req::Backup(b, stop) => self.backup(&b, stop),
+                    Req::BackupNames(n) => self.backup_names(&n),
                     Req::Grant(g) => self.grant(&g),
                     Req::Revoke(jail) => {
                         self.standing.retain(|s| s.jail != jail);
@@ -3239,6 +3250,39 @@ mod run {
             eprintln!("atrium-dispensatord: {}: {user}/{} backed up here (group {group}, envelope {anywhere})", b.part, b.persona);
             let whereto = if anywhere { "it can be restored on a new computer with your recovery key" } else { "it can be restored on this computer only" };
             (mstatus::OK, format!("{} is backed up to {name} from now on; {whereto}", b.persona))
+        }
+
+        /// A group's folder names on the session person's backup disk: kept
+        /// (not on an older copy opened read-only), or read back.
+        fn backup_names(&mut self, n: &atrium_media::BackupNames) -> (u8, String) {
+            use dispensator::sealed::hex;
+            use std::os::unix::fs::OpenOptionsExt;
+            let Session::Active { user, .. } = self.session.clone() else {
+                return (mstatus::NOT_ALLOWED, "no unlocked session".into());
+            };
+            let Some(t) = self.trusted.values().find(|t| t.backup && t.user == user && hex(&t.uuid) == n.disk).cloned() else {
+                return (mstatus::NOT_FOUND, "not an open backup disk of the session's".into());
+            };
+            if n.names.is_some() && t.read_only {
+                return (mstatus::FAILED, "an older copy is read-only".into());
+            }
+            let dir = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(&t.mnt) {
+                Ok(d) => d,
+                Err(e) => return (mstatus::FAILED, format!("{}: {e}", t.mnt)),
+            };
+            if jaild::ffi::fsid_of(&t.mnt).is_none() {
+                return (mstatus::FAILED, format!("{} is not mounted", t.mnt));
+            }
+            match &n.names {
+                Some(names) => match dispensator::sealed::keep_names(&dir, n.group, &atrium_media::names_text(names)) {
+                    Ok(()) => (mstatus::OK, String::new()),
+                    Err(e) => (mstatus::FAILED, format!("folder names not kept: {e}")),
+                },
+                None => match dispensator::sealed::read_names(&dir, n.group) {
+                    Ok(text) => (mstatus::OK, atrium_media::names_text(&atrium_media::names_parse(&text))),
+                    Err(e) => (mstatus::FAILED, format!("folder names not read: {e}")),
+                },
+            }
         }
 
         fn remove_code(&mut self, part: &str) -> (u8, String) {

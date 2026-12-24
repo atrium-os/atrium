@@ -171,16 +171,161 @@ fn backup_personas(home: &Path, groups: Vec<atrium_volumes::protocol::GroupSourc
             volume_uuid: g.volume_uuid,
             group: g.group_id,
             open: g.open,
+            restore_pending: g.restore_pending,
             folders: g
                 .folders
                 .into_iter()
                 .filter_map(|f| {
                     let name = Path::new(&f.path).strip_prefix(home).ok()?.to_str()?.to_string();
-                    (!name.is_empty()).then_some(portcullis_ipc::BackupFolder { domain: f.domain, name })
+                    (!name.is_empty()).then_some(portcullis_ipc::BackupFolder { domain: f.domain, name, restore_root: f.restore_root })
                 })
                 .collect(),
         })
         .collect()
+}
+
+/// horreumd's restore of a restored persona (backup.md §15.10 steps 3, 5):
+/// refused to anyone else, and only for the session person's own groups.
+fn horreum_only(uid: u32, what: &str) -> Result<(), portcullis_ipc::Response> {
+    if portcullis_peer::account_uid(HORREUM_ACCOUNT).ok().flatten() != Some(uid) {
+        eprintln!("portcullisd: {what} REFUSED to uid {uid}");
+        return Err(portcullis_ipc::Response::Error { message: format!("cap.backup.denied: only Backup asks for {what}") });
+    }
+    Ok(())
+}
+
+fn persona_key(persona: &Option<String>) -> Result<String, portcullis_ipc::Response> {
+    match persona.as_deref() {
+        None => Ok("personal".into()),
+        Some(p) if p != "personal" && portcullis_peer::valid_persona(p) => Ok(p.into()),
+        Some(_) => Err(portcullis_ipc::Response::Error { message: "not a persona".into() }),
+    }
+}
+
+/// `RestoreTarget`: the persona's folder root `name` (one component under
+/// the home), as atrium-volumes reports it waiting for its restore, opened
+/// without following a link, owned by the person, and cut to CAP_FSTAT.
+/// The kernel's own rule (BK_RESTORE into a root needs its flag, once)
+/// is what holds; this only finds the folder.
+pub fn restore_target(uid: u32, person: &str, persona: &Option<String>, name: &str)
+    -> Result<(u64, std::os::fd::OwnedFd), portcullis_ipc::Response> {
+    use portcullis_ipc::Response as R;
+    horreum_only(uid, "a restore target")?;
+    let key = persona_key(persona)?;
+    let err = |m: String| R::Error { message: m };
+    if name.is_empty() || name.len() > 255 || name.contains('\0')
+        || name.split('/').any(|c| c.is_empty() || c == "." || c == "..") || name.split('/').count() > 4 {
+        return Err(err("not a folder name".into()));
+    }
+    let (Some(home), Ok(Some(login_uid))) = (portcullis_overlay::home_of(person), portcullis_peer::account_uid(person)) else {
+        return Err(err(format!("{person} has no home")));
+    };
+    use atrium_volumes::protocol::{GroupSourcesRequest, Request, Response};
+    let Some(mut c) = volumes() else { return Err(err("atrium-volumes not reached".into())) };
+    let groups = match c.send(&Request::GroupSources(GroupSourcesRequest { person: person.into() })) {
+        Ok(Response::GroupSources { groups }) => groups,
+        Ok(Response::Error { detail }) => return Err(err(detail)),
+        Ok(other) => return Err(err(format!("atrium-volumes: unexpected {other:?}"))),
+        Err(e) => return Err(err(format!("atrium-volumes: {e}"))),
+    };
+    let want = home.join(name);
+    let Some(f) = groups.iter().filter(|g| g.persona == key && g.restore_pending)
+        .flat_map(|g| g.folders.iter()).find(|f| f.restore_root && Path::new(&f.path) == want) else {
+        return Err(err(format!("{name} isn't waiting for a restore")));
+    };
+    let fd = open_dir_beneath(&home, name).map_err(|e| err(format!("{name}: {e}")))?;
+    let st = fstat(&fd).map_err(|e| err(format!("{name}: {e}")))?;
+    if st.st_uid != login_uid {
+        return Err(err(format!("{name} isn't {person}'s")));
+    }
+    limit_to_fstat(&fd).map_err(err)?;
+    Ok((f.domain, fd))
+}
+
+/// `RestoreFinished`: atrium-volumes ends the persona's restore.
+pub fn restore_finished(uid: u32, person: &str, persona: &Option<String>) -> portcullis_ipc::Response {
+    use portcullis_ipc::Response as R;
+    if let Err(r) = horreum_only(uid, "the end of a restore") {
+        return r;
+    }
+    let key = match persona_key(persona) {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    use atrium_volumes::protocol::{Request, Response, RestoreFinishedRequest};
+    let Some(mut c) = volumes() else { return R::Error { message: "atrium-volumes not reached".into() } };
+    match c.send(&Request::RestoreFinished(RestoreFinishedRequest { person: person.into(), persona: key })) {
+        Ok(Response::RestoreFinished { cleared }) => R::RestoreFinished { cleared },
+        Ok(Response::Error { detail }) => R::Error { message: detail },
+        Ok(other) => R::Error { message: format!("atrium-volumes: unexpected {other:?}") },
+        Err(e) => R::Error { message: format!("atrium-volumes: {e}") },
+    }
+}
+
+/// `rel` (components, no `..`) opened as a directory beneath `root`,
+/// never through a link.
+#[allow(unsafe_code)]
+fn open_dir_beneath(root: &Path, rel: &str) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    let open = |at: libc::c_int, p: &[u8], beneath: bool| -> std::io::Result<OwnedFd> {
+        let c = std::ffi::CString::new(p).map_err(|_| std::io::Error::other("a NUL"))?;
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC
+            | if beneath { RESOLVE_BENEATH } else { 0 };
+        // SAFETY: a NUL-terminated path, and `at` a live directory
+        // descriptor or AT_FDCWD.
+        let fd = unsafe { libc::openat(at, c.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: just opened, ours alone.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    };
+    let mut fd = open(libc::AT_FDCWD, root.as_os_str().as_bytes(), false)?;
+    for part in rel.split('/') {
+        fd = open(fd.as_raw_fd(), part.as_bytes(), true)?;
+    }
+    Ok(fd)
+}
+
+#[cfg(target_os = "freebsd")]
+const RESOLVE_BENEATH: libc::c_int = libc::O_RESOLVE_BENEATH;
+#[cfg(not(target_os = "freebsd"))]
+const RESOLVE_BENEATH: libc::c_int = 0;
+
+#[allow(unsafe_code)]
+fn fstat(fd: &std::os::fd::OwnedFd) -> std::io::Result<libc::stat> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: zeroed stat filled by fstat on a live descriptor.
+    unsafe {
+        let mut st: libc::stat = std::mem::zeroed();
+        if libc::fstat(fd.as_raw_fd(), &mut st) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(st)
+    }
+}
+
+/// Cut `d` to CAP_FSTAT: horreumd and the kernel need no more.
+#[cfg(target_os = "freebsd")]
+#[allow(unsafe_code)]
+fn limit_to_fstat(d: &std::os::fd::OwnedFd) -> Result<(), String> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: `r` is zeroed stack memory, initialised with a 0-terminated
+    // list, and applied to a live descriptor.
+    unsafe {
+        let mut r: libc::cap_rights_t = std::mem::zeroed();
+        libc::__cap_rights_init(libc::CAP_RIGHTS_VERSION, &mut r, libc::CAP_FSTAT, 0u64);
+        if libc::cap_rights_limit(d.as_raw_fd(), &r) != 0 {
+            return Err(format!("cap_rights_limit: {}", std::io::Error::last_os_error()));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "freebsd"))]
+fn limit_to_fstat(_: &std::os::fd::OwnedFd) -> Result<(), String> {
+    Err("Capsicum is FreeBSD's".into())
 }
 
 /// A removed persona's folders, crypto-erased: `Ok(false)` if they were
@@ -852,7 +997,8 @@ mod tests {
             volume_uuid: "00".repeat(16),
             group_id: 7,
             open: true,
-            folders: paths.iter().enumerate().map(|(i, p)| SourceFolder { path: (*p).into(), domain: i as u64 + 1 }).collect(),
+            folders: paths.iter().enumerate().map(|(i, p)| SourceFolder { path: (*p).into(), domain: i as u64 + 1, restore_root: i == 0 }).collect(),
+            restore_pending: persona == "work",
         };
         let out = backup_personas(Path::new("/home/alice"), vec![
             g("personal", &["/home/alice/Documents", "/home/alice/.atrium/apps", "/elsewhere/x", "/home/alice"]),
@@ -862,6 +1008,23 @@ mod tests {
         assert_eq!(out[0].folders.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Documents", ".atrium/apps"]);
         assert_eq!(out[1].persona.as_deref(), Some("work"));
         assert_eq!(out[1].folders[0].name, "personas/work/Documents");
+        // The restore state goes through as it is.
+        assert!(!out[0].restore_pending && out[1].restore_pending);
+        assert!(out[0].folders[0].restore_root && !out[0].folders[1].restore_root);
+    }
+
+    #[test]
+    fn a_restore_target_opens_a_folder_beneath_the_home_and_never_a_link() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(t.path().join("Documents/sub")).unwrap();
+        std::fs::create_dir(t.path().join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(t.path().join("elsewhere"), t.path().join("Link")).unwrap();
+        std::os::unix::fs::symlink(t.path().join("elsewhere"), t.path().join("Documents/link")).unwrap();
+        assert!(open_dir_beneath(t.path(), "Documents").is_ok());
+        assert!(open_dir_beneath(t.path(), "Documents/sub").is_ok());
+        assert!(open_dir_beneath(t.path(), "Link").is_err());
+        assert!(open_dir_beneath(t.path(), "Documents/link").is_err());
+        assert!(open_dir_beneath(t.path(), "Nowhere").is_err());
     }
 
     #[test]

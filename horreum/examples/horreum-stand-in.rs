@@ -147,12 +147,12 @@ fn serve(a: &[String]) -> Result<(), String> {
     let mut folders = Vec::new();
     for f in &a[6..] {
         let (d, n) = f.split_once('=').ok_or("DOMAIN=NAME")?;
-        folders.push(portcullis_ipc::BackupFolder { domain: d.parse().map_err(|_| "a domain")?, name: n.into() });
+        folders.push(portcullis_ipc::BackupFolder { domain: d.parse().map_err(|_| "a domain")?, name: n.into(), restore_root: false });
     }
     let answer = portcullis_ipc::Response::BackupSources {
         person,
         login_uid,
-        personas: vec![portcullis_ipc::BackupPersona { persona: None, volume_uuid: volume, group, open: true, folders }],
+        personas: vec![portcullis_ipc::BackupPersona { persona: None, volume_uuid: volume, group, open: true, folders, restore_pending: false }],
     };
 
     let pl = bind(&dir.join("portcullis.sock"))?;

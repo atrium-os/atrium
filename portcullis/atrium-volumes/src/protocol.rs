@@ -28,6 +28,18 @@ pub enum Request {
     /// A person's encrypted folders by persona, with each folder's quota
     /// domain: what Backup copies (backup.md §13.11). Read-only.
     GroupSources(GroupSourcesRequest),
+    /// The end of a persona's restore from a backup disk (backup.md
+    /// §15.10 step 5), or "Start fresh": its roots take no restore any more
+    /// and its plain folders that waited move in at the next login.
+    /// portcullisd sends it for horreumd, for the session's own person.
+    RestoreFinished(RestoreFinishedRequest),
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct RestoreFinishedRequest {
+    pub person:  String,
+    /// `personal` for Personal.
+    pub persona: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -45,12 +57,18 @@ pub struct GroupSource {
     pub group_id:    u64,
     pub open:        bool,
     pub folders:     Vec<SourceFolder>,
+    /// The group came from a backup disk and its restore isn't finished.
+    #[serde(default)]
+    pub restore_pending: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct SourceFolder {
     pub path:   String,
     pub domain: u64,
+    /// An empty root that takes one restore (the kernel's flag).
+    #[serde(default)]
+    pub restore_root: bool,
 }
 
 /// tessera-encryption.md §5.4, E4.6: make `folders` (absolute paths, the
@@ -191,6 +209,8 @@ pub enum Response {
     FoldersRefused { folder: String, detail: String },
     /// `erased` false: the persona had no encrypted folders.
     FoldersErased { erased: bool },
+    /// RestoreFinished: `cleared` roots no longer take a restore.
+    RestoreFinished { cleared: u32 },
     /// GroupSources: the person's groups that are as expected now. A
     /// folder that is missing, plain or not its group's own root is left
     /// out (and logged): it is not backed up as that group's.

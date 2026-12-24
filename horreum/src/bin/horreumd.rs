@@ -20,7 +20,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use horreum::caller;
-use horreum::daemon::{self, Confirm, Device, Seat, Slots};
+use horreum::daemon::{self, Confirm, Device, Home, Seat, Slots};
 use horreum::retention::Local;
 use horreum::service::{Kernel, Service};
 use horreum::wire::{Persona, Reply, Request};
@@ -229,7 +229,9 @@ fn worker(s: &Shared) {
             if let Ok(mut svc) = s.svc.lock() {
                 svc.finish(&job, out);
             }
+            keep_names(s, disk, &p);
         }
+        read_names(s);
         // Until the next copy, the next look at the sources, or a kick.
         let next = s.svc.lock().ok().and_then(|svc| svc.next());
         let until = refreshed.saturating_add(daemon::REFRESH_NS).min(next.unwrap_or(u64::MAX));
@@ -238,6 +240,101 @@ fn worker(s: &Shared) {
             if let Ok((mut k, _)) = s.kicked.wait_timeout_while(k, wait, |k| !*k) {
                 *k = false;
             }
+        }
+    }
+}
+
+/// Each attached disk's folder names for each persona's group, read once
+/// (backup.md §15.10), then each restored persona's offer on each disk.
+fn read_names(s: &Shared) {
+    let groups = s.svc.lock().map(|svc| svc.groups()).unwrap_or_default();
+    for (disk, group) in groups {
+        if s.svc.lock().map(|svc| svc.has_names(&disk, group)).unwrap_or(true) {
+            continue;
+        }
+        let ask = atrium_media::BackupNames { disk: horreum::service::disk_name(&disk), group, names: None };
+        match atrium_media::client::backup_names(&s.paths.media, &ask) {
+            Ok(names) => {
+                if let Ok(mut svc) = s.svc.lock() {
+                    svc.set_names(disk, group, names.into_iter().map(|f| (f.domain, f.name)).collect());
+                }
+            }
+            Err((_, e)) => eprintln!("horreumd: folder names of group {group} on {}: {e}", horreum::service::disk_name(&disk)),
+        }
+    }
+    let Ok(pending) = s.svc.lock().map(|svc| svc.pending()) else { return };
+    if pending.is_empty() {
+        return;
+    }
+    let Ok(mut k) = kernel::open() else { return };
+    let disks = s.svc.lock().map(|svc| svc.groups().into_iter().map(|(d, _)| d).collect::<std::collections::BTreeSet<_>>()).unwrap_or_default();
+    for disk in disks {
+        for p in &pending {
+            let Ok(mut svc) = s.svc.lock() else { return };
+            if let Ok(plan) = svc.home_plan(&mut k, &horreum::service::disk_name(&disk), p) {
+                svc.set_offer(disk, p, &plan);
+            }
+        }
+    }
+}
+
+/// After a copy, the persona's folder names kept on the disk if they
+/// changed (dispensatord writes them).
+fn keep_names(s: &Shared, disk: [u8; 16], p: &Persona) {
+    let Some((group, names)) = s.svc.lock().ok().and_then(|svc| svc.names_to_keep(&disk, p)) else { return };
+    let ask = atrium_media::BackupNames {
+        disk: horreum::service::disk_name(&disk),
+        group,
+        names: Some(names.iter().map(|(d, n)| atrium_media::FolderName { domain: *d, name: n.clone() }).collect()),
+    };
+    match atrium_media::client::backup_names(&s.paths.media, &ask) {
+        Ok(_) => {
+            if let Ok(mut svc) = s.svc.lock() {
+                svc.set_names(disk, group, names);
+            }
+        }
+        Err((_, e)) => eprintln!("horreumd: folder names of group {group} not kept: {e}"),
+    }
+}
+
+/// portcullisd's side of a restored persona's restore, asked on a
+/// connection of horreumd's own.
+struct Portcullis<'a> {
+    path: &'a Path,
+}
+
+impl Portcullis<'_> {
+    fn connect(&self) -> Result<UnixStream, String> {
+        let c = UnixStream::connect(self.path).map_err(|e| format!("portcullisd: {e}"))?;
+        let t = Some(Duration::from_secs(10));
+        c.set_read_timeout(t).and_then(|()| c.set_write_timeout(t)).map_err(|e| e.to_string())?;
+        Ok(c)
+    }
+}
+
+impl Home for Portcullis<'_> {
+    fn target(&mut self, persona: &Persona, name: &str) -> Result<OwnedFd, String> {
+        let mut c = self.connect()?;
+        let req = portcullis_ipc::Request::RestoreTarget { persona: persona.clone(), name: name.into() };
+        portcullis_ipc::write_request(&mut c, &req).map_err(|e| e.to_string())?;
+        // Unbuffered: the descriptor rides on the byte after the line.
+        match portcullis_ipc::read_response_unbuffered(&mut c).map_err(|e| e.to_string())? {
+            portcullis_ipc::Response::RestoreTarget { .. } => {
+                let mut fds = portcullis_ipc::recv_fds(&c, 1).map_err(|e| e.to_string())?;
+                fds.pop().ok_or_else(|| "no folder came".to_string())
+            }
+            portcullis_ipc::Response::Error { message } => Err(message),
+            _ => Err("portcullisd answered something else".into()),
+        }
+    }
+
+    fn finished(&mut self, persona: &Persona) -> Result<(), String> {
+        let mut c = self.connect()?;
+        match portcullis_ipc::round_trip(&mut c, &portcullis_ipc::Request::RestoreFinished { persona: persona.clone() }) {
+            Ok(portcullis_ipc::Response::RestoreFinished { .. }) => Ok(()),
+            Ok(portcullis_ipc::Response::Error { message }) => Err(message),
+            Ok(_) => Err("portcullisd answered something else".into()),
+            Err(e) => Err(e.to_string()),
         }
     }
 }
@@ -303,13 +400,21 @@ fn connection(s: &Shared, mut conn: UnixStream, uid: u32) {
         Request::Now { .. } => Some("now"),
         Request::Retire { .. } => Some("delete a version"),
         Request::Restore { .. } => Some("restore"),
+        Request::RestoreHome { .. } => Some("bring a persona's files back"),
+        Request::StartFresh { .. } => Some("start fresh"),
     };
-    let reply = daemon::answer(&s.svc, &mut dev, &mut asked, &seat, &who, req, fd, now_ns(), &|| s.wake());
+    let mut home = Portcullis { path: &paths.portcullis };
+    let reply = daemon::answer(&s.svc, &mut dev, &mut asked, &mut home, &seat, &who, req, fd, now_ns(), &|| s.wake());
+    // The status shows the offer again as it is now.
+    if matches!(&reply, Reply::HomeRestored { .. } | Reply::Done) {
+        s.wake();
+    }
     if let Some(what) = asked_for {
         let how = match &reply {
             Reply::Queued { .. } => "queued".to_string(),
             Reply::Done => "done".to_string(),
             Reply::Restored { inodes } => format!("restored {inodes} items"),
+            Reply::HomeRestored { restored, skipped } => format!("brought back {restored:?}, not {skipped:?}"),
             Reply::Refused(w) => format!("refused: {w}"),
             Reply::Failed(w) => format!("failed: {w}"),
             Reply::Status(_) | Reply::Versions(_) => "answered".to_string(),

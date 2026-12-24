@@ -86,6 +86,10 @@ pub enum Purpose {
     /// empty). `when` is horreumd's words for the version's time; `into`
     /// is the name Files gave the new folder.
     Backup { restore: bool, persona: String, folder: String, when: String, into: String },
+    /// horreumd only (backup.md §15.10): put a persona restored from a
+    /// backup disk back as it was, its `folders` (words, as "Documents,
+    /// Pictures") from the disk `disk` (its name), as of `when`.
+    BackupHome { persona: String, folders: String, disk: String, when: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
