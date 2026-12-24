@@ -2135,6 +2135,7 @@ mod tests {
             }),
             kernel_half: None,
             irq_control: None,
+            published: None,
             groups: None,
             owned: &[],
             more: &[],
