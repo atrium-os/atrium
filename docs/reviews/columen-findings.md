@@ -4080,7 +4080,10 @@ Review of 2de36fe (no High). Asked for and built:
     the processor's bit passes every timer test of the boot
     test; a planted fault hangs it. Not shown on a processor
     itself.
-  - **C-B-4 and C-B-5 built (mine, 2026-12-25; not reviewed).**
+  - **C-B-4 and C-B-5 built (mine, 2026-12-25; the reviewer
+    closes them on the KVM run: 49fec04, 171 of 171 three times,
+    logs `committed-49fec04/`; the lock's hold in the storm
+    group is 36,564 to 40,568 counts at most, as before).**
     One change answers both. Each core keeps the counts that are
     not its thread's since it last counted (`UNCOUNTED` in the
     core's block, `Kernel::uncount`); the next charge leaves

@@ -4121,7 +4121,11 @@ Kernel spec §8.2, `columen-core.md` §4f. What this layer adds to the budgets t
   more in a period, and each of those finds less left than the one before, so
   they end. Such an interrupt is one that finds nothing due, by design: a
   count of timer interrupts with nothing due does not show a wrong rate by
-  itself where budgets run.
+  itself where budgets run. Under Vaahana with KVM on the box (49fec04, three
+  runs, 171 of 171 each): in the storm group the lock was held for one device
+  interrupt 40,568, 36,564 and 37,708 counts at most (half under 4,096 to
+  8,192), which is where it was before budgets (14,600 to 44,000): the write
+  that is gone does not show in this number, whose worst case is elsewhere.
   A call's time is the caller's. Nobody is charged for an interrupt: a storm of
   them is bounded by the storm rules (§5e), not by a budget.
 - **The boot line** is now `columen: nothing moves it to another core; its
@@ -4202,6 +4206,8 @@ left out as before.
   kernel takes to read the counter after the interrupt, so the count shows a
   wrong rate and not the spread of a right one. A count more than the
   register holds ahead (below) would be counted too; no test waits a minute.
+  Under KVM on the box (49fec04, three runs): nought in every image, the
+  measured rate 61,022,017, 61,023,128 and 61,022,213.
 - **Setting it.** `Machine::timer` reads the counter, takes what lies between
   now and the count that is meant, and writes `once_count`: that times the
   rate, rounded up and one more, so that the interrupt comes at the count or
