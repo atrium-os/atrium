@@ -452,6 +452,16 @@ pub enum KernelCall {
         thread: SlotRef,
         frame: SlotRef,
     },
+    /// `Thread.SetFaultEndpoint` (kernel spec §4.3a).
+    SetFaultEndpoint {
+        thread: SlotRef,
+        at: Option<SlotAddr>,
+    },
+    /// No call: the thread the core runs has faulted, and the kernel
+    /// reports it or stops the thread.
+    Faulted {
+        budget: u32,
+    },
     /// `SchedContext.Unbind`.
     Unbind {
         sched: SlotRef,
@@ -1885,6 +1895,13 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             KernelCall::ResumeThread { thread } => done(caps.resume(thread)),
             KernelCall::SetSpace { thread, space } => done(caps.set_space(thread, space)),
             KernelCall::SetBuffer { thread, frame } => done(caps.set_buffer(thread, frame)),
+            KernelCall::SetFaultEndpoint { thread, at } => {
+                done(caps.set_fault_endpoint(thread, at))
+            }
+            KernelCall::Faulted { budget } => {
+                let thread = by.ok_or(Error::NotConfigured)?;
+                caps.faulted(thread, budget)
+            }
             KernelCall::Unbind { sched } => done(caps.unbind_sched(sched)),
             KernelCall::BindSched { thread, sched } => done(caps.bind_sched(thread, sched)),
             KernelCall::Configure {
