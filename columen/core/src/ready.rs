@@ -267,6 +267,7 @@ impl<M: Mem> Kernel<M> {
         }
         let was = self.endless_of(s)?;
         s.set_sched_core(&mut self.mem, core)?;
+        self.lenders_follow(s, core)?;
         self.sched_time(s, time)?;
         Ok(self.endless_moved(s, was)?)
     }

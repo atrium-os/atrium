@@ -2023,6 +2023,15 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                     self.caps.expire(mine).map_err(|_| JoinError::Internal)?;
                     // It has fired: it fires again only when set.
                     *self.armed.get_mut(core).ok_or(JoinError::Internal)? = None;
+                    // A call that ended took back the time it had
+                    // lent: the thread that ran on it runs on this
+                    // core, where the lender's deadline is kept, and
+                    // the core stops running it there and then
+                    // (kernel spec §6.2, review finding C-L-1).
+                    let run = self.running.get_mut(core).ok_or(JoinError::Internal)?;
+                    if run.is_some_and(|r| !Self::runs(&self.caps, r)) {
+                        *run = None;
+                    }
                 }
                 *self.retime.get_mut(core).ok_or(JoinError::Internal)? = false;
                 if at == Idle::Halted {

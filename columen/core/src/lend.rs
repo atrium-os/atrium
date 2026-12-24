@@ -148,6 +148,39 @@ impl<M: Mem> Kernel<M> {
         Ok(())
     }
 
+    /// The time of a lent SchedContext is on `core` from now on: the
+    /// deadlines of the callers it is lent by are kept there. So the
+    /// timer that ends such a call fires on the one core that can be
+    /// running the thread the time is taken from, and that core
+    /// stops it itself (review finding C-L-1).
+    pub(crate) fn lenders_follow(&mut self, s: Header, core: u32) -> Result<(), Fault> {
+        let mut at = s.lent(&self.mem, self.keys)?;
+        for _ in 0..MAX_LEND_DEPTH {
+            let Some(reply) = at else {
+                break;
+            };
+            let caller = reply
+                .held(&self.mem, self.keys)?
+                .ok_or(Fault::Corrupt(reply.at()))?;
+            self.timer_stays(caller, core)?;
+            self.timer_follows(caller)?;
+            at = reply.lent_outer(&self.mem, self.keys)?;
+        }
+        Ok(())
+    }
+
+    /// Whether the thread waits for the answer to a call that lent
+    /// its SchedContext: it is bound to no other meanwhile, so that
+    /// its deadline stays where the lent time is.
+    pub(crate) fn has_lent(&self, t: Header) -> Result<bool, Fault> {
+        Ok(match t.wait(&self.mem, self.keys)? {
+            Some(crate::object::Waiting::Answering(reply)) => {
+                reply.lent(&self.mem, self.keys)?.is_some()
+            }
+            _ => false,
+        })
+    }
+
     /// How deep the SchedContext is lent, and the Reply object through
     /// which it reached the thread that has it. For checkers.
     ///

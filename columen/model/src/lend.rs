@@ -174,6 +174,35 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(())
     }
 
+    /// The time of a lent SchedContext is on `core` from now on: the
+    /// deadlines of the callers it is lent by are kept there. So the
+    /// timer that ends such a call fires on the one core that can be
+    /// running the thread the time is taken from, and that core
+    /// stops it itself (review finding C-L-1).
+    pub(crate) fn lenders_follow(&mut self, sched: ObjId, core: u8) -> Result<(), Error> {
+        let mut at = self.obj(sched)?.lent;
+        for _ in 0..MAX_LEND_DEPTH {
+            let Some((reply, _)) = at else {
+                break;
+            };
+            let r = *self.obj(reply)?;
+            let (caller, _) = r.holds.ok_or(Error::Internal)?;
+            self.obj_mut(caller)?.timed = core;
+            at = r.outer;
+        }
+        Ok(())
+    }
+
+    /// Whether the thread waits for the answer to a call that lent
+    /// its SchedContext: it is bound to no other meanwhile, so that
+    /// its deadline stays where the lent time is.
+    pub(crate) fn has_lent(&self, thread: ObjId) -> Result<bool, Error> {
+        Ok(match self.obj(thread)?.wait {
+            Some(crate::wait::Wait::Answering { reply, .. }) => self.obj(reply.0)?.lent.is_some(),
+            _ => false,
+        })
+    }
+
     /// How deep the SchedContext is lent, and the Reply object through
     /// which it reached the thread that has it. For checkers.
     #[must_use]

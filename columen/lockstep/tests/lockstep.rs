@@ -13622,7 +13622,7 @@ fn time_and_threads_on_queues_go_alike_in_both() {
 /// and what its timer is set for are the model's.
 #[test]
 fn calls_and_receives_with_deadlines_go_alike_in_both() {
-    deadline_walk(false, false, false);
+    deadline_walk(false, false, false, false);
 }
 
 /// The same with long messages (kernel spec §6.1.3): each thread has
@@ -13634,7 +13634,7 @@ fn calls_and_receives_with_deadlines_go_alike_in_both() {
 /// buffer and nowhere else. A send is among the calls.
 #[test]
 fn long_messages_among_three_cores_go_from_buffer_to_buffer_alike_in_both() {
-    deadline_walk(true, false, false);
+    deadline_walk(true, false, false, false);
 }
 
 /// The same with faults (kernel spec §4.3a): two threads report
@@ -13647,7 +13647,7 @@ fn long_messages_among_three_cores_go_from_buffer_to_buffer_alike_in_both() {
 /// it the thread stops until it is resumed.
 #[test]
 fn faults_among_three_cores_are_reported_or_stop_the_thread_alike_in_both() {
-    deadline_walk(false, true, false);
+    deadline_walk(false, true, false, false);
 }
 
 /// The same with threads bound to a notification (kernel spec
@@ -13661,10 +13661,23 @@ fn faults_among_three_cores_are_reported_or_stop_the_thread_alike_in_both() {
 /// in the model.
 #[test]
 fn receivers_bound_to_a_notification_among_three_cores_go_alike_in_both() {
-    deadline_walk(false, false, true);
+    deadline_walk(false, false, true, false);
 }
 
-fn deadline_walk(longs: bool, faults: bool, bound: bool) {
+/// Servers that have no SchedContext run on their callers' (kernel
+/// spec §6.2), among three cores: threads that wait to receive have
+/// their time taken and given back while the walk's calls, answers
+/// and deadlines go on, so that a call lends, an answer or any other
+/// end of the call returns, and the thread that had the time may be
+/// running on another core when it goes. The kernel and the model
+/// agree after every step on which thread each SchedContext is
+/// bound to, through which Reply object it is lent and how deep.
+#[test]
+fn passive_servers_among_three_cores_go_alike_in_both() {
+    deadline_walk(false, false, false, true);
+}
+
+fn deadline_walk(longs: bool, faults: bool, bound: bool, passive: bool) {
     const PER_WORLD: u64 = 300;
     let worlds = steps() / 16 / PER_WORLD;
     let only: Option<u64> = std::env::var("COLUMEN_WORLD")
@@ -13828,6 +13841,35 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool) {
                 let had = named(&w).is_some();
                 w.call_on(core, &op);
                 forgot += u64::from(had && named(&w).is_none());
+            } else if passive && rng.chance(14) && !w.cored().joined.is_waiting(core) {
+                // Time taken from a thread, most often one that
+                // waits to receive, or given to one that has none.
+                let is = |kind: Kind| {
+                    move |c: Option<columen_model::Cap>| c.is_some_and(|c| c.kind == kind)
+                };
+                let times = w.slots_where(is(Kind::SchedContext));
+                let all = w.slots_where(is(Kind::Thread));
+                let waits = |w: &World, s: &SlotRef| {
+                    let t = w.model.slot_view(*s).ok().and_then(|v| v.cap).map(|c| c.obj);
+                    t.is_some_and(|t| matches!(w.model.wait_of(t), Some(Wait::Receiving { .. })))
+                };
+                let of = |w: &World, s: &SlotRef| {
+                    let t = w.model.slot_view(*s).ok().and_then(|v| v.cap).map(|c| c.obj);
+                    let sc = t.and_then(|t| w.model.sched_of(t));
+                    times.iter().copied().find(|x| {
+                        w.model.slot_view(*x).ok().and_then(|v| v.cap).map(|c| c.obj) == sc
+                    })
+                };
+                let receivers: Vec<SlotRef> = all.iter().copied().filter(|s| waits(&w, s)).collect();
+                let theirs = rng.pick(&receivers).and_then(|r| of(&w, &r));
+                let op = match (rng.below(10), theirs, rng.pick(&all), rng.pick(&times)) {
+                    (0..=5, Some(s), ..) => Op::UnbindSched(s),
+                    (0..=7, _, Some(t), Some(s)) => Op::BindSched(t, s),
+                    (_, _, _, Some(s)) => Op::UnbindSched(s),
+                    _ => Op::BindNotification(threads[0], None),
+                };
+                w.cored_mut().on = rng.chance(60).then(|| rng.below(CORES) as u8);
+                w.call_on(core, &op);
             } else if bound && rng.chance(12) && !w.cored().joined.is_waiting(core) {
                 // A signaller that is busy: bits are there before
                 // most receives.
@@ -13954,6 +13996,9 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool) {
     println!("receivers that listened (signalled, had bits, met, unbound, peer gone, timed out): {heard:?}");
     println!("of those (signalled from the receiver's own core, a caller met while bits waited): {turns:?}");
     println!("states with a SchedContext lent (at all, two deep or more, bound to nobody): {lent:?}");
+    if only.is_none() && passive {
+        assert!(lent.0 > 0 && lent.1 > 0, "{lent:?}");
+    }
     if only.is_none() && bound {
         assert!(turns.0 > 0 && turns.1 > 0, "{turns:?}");
         assert!(heard.0 > 0 && heard.1 > 0 && heard.2 > 0, "{heard:?}");
@@ -13970,7 +14015,7 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool) {
     }
     // (The walk with faults spends its steps on those: the two
     // walks before it are held to these counts.)
-    if only.is_none() && !faults && !bound {
+    if only.is_none() && !faults && !bound && !passive {
         // Answers reached registers with the words of the caller met
         // or of the answer, checked one by one (C-IPC-2 among cores).
         assert!(words > worlds, "{words}");

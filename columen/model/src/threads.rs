@@ -413,7 +413,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let tcap = self.written(thread, Kind::Thread)?;
         let scap = self.written(sched, Kind::SchedContext)?;
         let (t, s) = (*self.obj(tcap.obj)?, *self.obj(scap.obj)?);
-        if t.sched.is_some() || s.sched.is_some() || s.lent.is_some() {
+        if t.sched.is_some() || s.sched.is_some() || s.lent.is_some() || self.has_lent(tcap.obj)? {
             return Err(Error::AlreadyMapped);
         }
         self.obj_mut(tcap.obj)?.sched = Some((scap.obj, s.born));

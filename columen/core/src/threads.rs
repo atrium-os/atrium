@@ -393,6 +393,7 @@ impl<M: Mem> Kernel<M> {
         if t.sched(&self.mem, self.keys)?.is_some()
             || s.sched(&self.mem, self.keys)?.is_some()
             || s.lent(&self.mem, self.keys)?.is_some()
+            || self.has_lent(t)?
         {
             return Err(Error::AlreadyMapped.into());
         }

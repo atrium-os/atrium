@@ -472,6 +472,7 @@ impl<M: Mem> Kernel<M> {
             }
             ended = ended.saturating_add(1);
         }
+        self.own_stops(core, hw)?;
         self.settle(Some(core), hw)?;
         Ok(ended)
     }
