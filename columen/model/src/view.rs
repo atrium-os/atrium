@@ -49,6 +49,8 @@ pub struct ObjView {
     pub zeroed: bool,
     /// Device memory.
     pub device: bool,
+    /// Frame: a page the kernel publishes.
+    pub published: bool,
     /// Frame: sealed.
     pub sealed: bool,
     /// Frame: writable mappings into address spaces, writable mappings
@@ -144,6 +146,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             born: o.born,
             zeroed: o.zeroed,
             device: o.device,
+            published: o.published,
             sealed: o.sealed,
             cpu_writers: o.cpu_writers,
             dma_writers: o.dma_writers,
