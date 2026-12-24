@@ -184,6 +184,14 @@ impl ScriniumView {
             let words = fit(&words, st.size, st.weight, w - 32.0);
             ctx.add(Node::Text { rect: Rect::new(16.0, y, w - 32.0, 24.0), content: words, style: st.clone() });
         };
+        if let Some(why) = &ask.refused {
+            line(ctx, 14.0, "Nothing was deleted".into(), &title);
+            line(ctx, 48.0, format!("{} asked to delete a file. {why}", ask.app), &body);
+            let s = self.state.clone();
+            Button::secondary("Close").at(w - 100.0, h - 46.0).width(84.0).enabled(b.outcome.is_none())
+                .on_click(move || with(&s, |b| b.outcome = Some(Outcome::Cancelled))).render(ctx);
+            return;
+        }
         line(ctx, 14.0, format!("Delete “{}”?", ask.name), &title);
         line(ctx, 48.0, format!("{} asks to delete it from {}.", ask.app, ask.folder), &body);
         line(ctx, 76.0, format!("{}, changed {}", crate::fs::size_text(ask.size), crate::fs::time_text(ask.mtime.max(0) as u64)), &quiet);

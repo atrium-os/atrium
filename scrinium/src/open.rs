@@ -208,3 +208,11 @@ pub fn open_workbook_version(parent: u32, name: &str, activation: [u8; 16], file
     let mime = if ty.mime == "text/plain" { "text/csv" } else { ty.mime };
     open_file("org.atrium.sheets", mime, name, false, false, activation, file, Some(parent), None)
 }
+
+/// Whether the app instance running as `uid` holds `capability`, by
+/// portcullisd (photos.md §13). Anything but a yes is no.
+pub fn app_holds(uid: u32, capability: &str) -> bool {
+    let Ok(mut s) = connect() else { return false };
+    matches!(round_trip(&mut s, &Request::AppHolds { uid, capability: capability.into() }), Ok(Response::Holds { held: true }))
+}
+

@@ -373,7 +373,12 @@ struct Embed {
     app: String,
     /// The file an app's Remove asks about, until the person answers.
     remove: Option<scrinium::remove::Held>,
+    /// This embed is a Remove sheet (found or refused).
+    removing: bool,
 }
+
+/// How long after a Remove sheet ends that app's next ask is turned away.
+const REMOVE_REST: Duration = Duration::from_secs(10);
 
 /// A "Show in Files" ask: the place id, the folders below it, the name.
 type Ask = (String, Vec<String>, String);
@@ -620,6 +625,8 @@ fn serve_picker(limen_sock: String, fresco: String, places: SharedPlaces, media_
         // "Show in Files" windows, one per asking app (by uid), which a
         // later ask of that app's moves.
         let mut shown: HashMap<u32, Sender<Ask>> = HashMap::new();
+        // When each app's last Remove sheet ended, by uid.
+        let mut remove_ended: HashMap<u32, std::time::Instant> = HashMap::new();
         loop {
             let ev = match child.poll(Duration::from_millis(20)) {
                 Ok(ev) => ev,
@@ -632,7 +639,7 @@ fn serve_picker(limen_sock: String, fresco: String, places: SharedPlaces, media_
                 Some(ChildEvent::Attach { embed, role, parent_app, parent_uid }) if role == "picker" => {
                     eprintln!("scrinium: picker {embed} for {parent_app} (uid {parent_uid})");
                     let (ptx, prx) = mpsc::channel();
-                    embeds.insert(embed, Embed { to_pane: ptx, parent_uid, sheets: parent_app == "org.atrium.sheets", persona_scoped: false, persona: None, recent: false, write: false, staged: None, versions: None, requested: false, fill: None, app: parent_app.clone(), remove: None });
+                    embeds.insert(embed, Embed { to_pane: ptx, parent_uid, sheets: parent_app == "org.atrium.sheets", persona_scoped: false, persona: None, recent: false, write: false, staged: None, versions: None, requested: false, fill: None, app: parent_app.clone(), remove: None, removing: false });
                     let (f, pl, t) = (fresco.clone(), places.clone(), tx.clone());
                     std::thread::spawn(move || picker_pane(embed, parent_app, f, pl, prx, t));
                 }
@@ -737,38 +744,42 @@ fn serve_picker(limen_sock: String, fresco: String, places: SharedPlaces, media_
                         continue;
                     }
                     if let Some(ToChild::Remove { folder, at, name }) = ToChild::decode(&bytes) {
-                        // One ask a sheet, one sheet an app at a time.
+                        // One ask a sheet, one sheet an app at a time, and
+                        // none for a while after the last one ended.
                         let uid = embeds.get(&embed).map(|e| e.parent_uid);
-                        let busy = embeds.iter().any(|(id, o)| *id != embed && Some(o.parent_uid) == uid && o.remove.is_some());
+                        let busy = embeds.iter().any(|(id, o)| *id != embed && Some(o.parent_uid) == uid && o.removing);
+                        let resting = uid.and_then(|u| remove_ended.get(&u)).is_some_and(|t| t.elapsed() < REMOVE_REST);
                         let Some(e) = embeds.get_mut(&embed) else { continue };
                         if e.requested { continue; }
                         e.requested = true;
+                        if busy || resting {
+                            let _ = e.to_pane.send(ToPane::Close);
+                            let _ = child.emit(embed, ToParent::Cancelled.encode());
+                            continue;
+                        }
                         let found = match (e.persona.clone(), folder) {
-                            _ if busy => Err("Files is already asking about a file of this app's".to_string()),
-                            (None, _) => Err("Cannot tell whose files these are".to_string()),
-                            // Only Pictures, for Photos' pictures (photos.md §13).
-                            (Some(persona), limen::picker::Folder::Pictures) => {
+                            (None, _) => Err("Files can't tell whose files these are.".to_string()),
+                            // Only Pictures, only for an app holding `pictures`.
+                            (Some(persona), limen::picker::Folder::Pictures) if scrinium::open::app_holds(e.parent_uid, "pictures") => {
                                 let id = Browser::shown_place(&persona, folder);
                                 let root = places.lock().unwrap().list.iter().find(|p| p.id == id).map(|p| p.root.clone());
                                 match root {
                                     Some(root) => scrinium::remove::find(&root, folder.label(), &at, &name),
-                                    None => Err(format!("{} isn't one of your places", folder.label())),
+                                    None => Err(format!("{} isn't one of your places.", folder.label())),
                                 }
                             }
-                            (Some(_), _) => Err("Files deletes only in Pictures for an app".to_string()),
+                            (Some(_), _) => Err(format!("It may not delete your files in {}.", folder.label())),
                         };
-                        match found {
-                            Ok(held) => {
-                                eprintln!("scrinium: picker {embed}: asking whether to delete a file for uid {}", e.parent_uid);
-                                let ask = scrinium::browser::RemoveAsk { app: e.app.clone(), name: held.name().to_string(), folder: held.folder.clone(), size: held.size, mtime: held.mtime };
-                                e.remove = Some(held);
-                                let _ = e.to_pane.send(ToPane::Remove(ask));
-                            }
-                            Err(why) => {
-                                let _ = e.to_pane.send(ToPane::Close);
-                                let _ = child.emit(embed, picker_failure(&why).encode());
-                            }
-                        }
+                        // A refusal is the sheet's to say: the app hears only
+                        // Cancelled, as for the person's no (P3b-M1).
+                        let ask = match &found {
+                            Ok(held) => scrinium::browser::RemoveAsk { app: e.app.clone(), name: held.name().to_string(), folder: held.folder.clone(), size: held.size, mtime: held.mtime, refused: None },
+                            Err(why) => scrinium::browser::RemoveAsk { app: e.app.clone(), name: String::new(), folder: folder.label().into(), size: 0, mtime: 0, refused: Some(why.clone()) },
+                        };
+                        eprintln!("scrinium: picker {embed}: asking whether to delete a file for uid {}{}", e.parent_uid, if found.is_err() { " (refused)" } else { "" });
+                        e.remove = found.ok();
+                        e.removing = true;
+                        let _ = e.to_pane.send(ToPane::Remove(ask));
                         continue;
                     }
                     let message = match ToChild::decode(&bytes) {
@@ -821,6 +832,9 @@ fn serve_picker(limen_sock: String, fresco: String, places: SharedPlaces, media_
                 }
                 Some(ChildEvent::Detaching { embed }) => {
                     if let Some(e) = embeds.remove(&embed) {
+                        if e.removing {
+                            remove_ended.insert(e.parent_uid, std::time::Instant::now());
+                        }
                         let _ = e.to_pane.send(ToPane::Close);
                     }
                 }
@@ -835,6 +849,9 @@ fn serve_picker(limen_sock: String, fresco: String, places: SharedPlaces, media_
                     }
                     FromPane::Picked(embed, o) => {
                         let Some(e) = embeds.get_mut(&embed) else { continue };
+                        if e.removing {
+                            remove_ended.insert(e.parent_uid, std::time::Instant::now());
+                        }
                         if let (Outcome::Save { dir, name, .. }, Some(file)) = (&o, e.staged.take()) {
                             let (dir, name, tx) = (dir.clone(), name.clone(), tx.clone());
                             std::thread::spawn(move || {
@@ -889,7 +906,10 @@ fn serve_picker(limen_sock: String, fresco: String, places: SharedPlaces, media_
                     FromPane::Gone(embed) => {
                         // The window went first (frescod closed it): the app
                         // hears it was cancelled.
-                        if embeds.remove(&embed).is_some() {
+                        if let Some(e) = embeds.remove(&embed) {
+                            if e.removing {
+                                remove_ended.insert(e.parent_uid, std::time::Instant::now());
+                            }
                             let _ = child.emit(embed, ToParent::Cancelled.encode());
                         }
                     }

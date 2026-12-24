@@ -606,6 +606,13 @@ pub enum Request {
     /// the host gives the replacement the workbook's owner (the person).
     WorkbookOwner,
 
+    /// From the file manager only: whether the app instance running as
+    /// `uid`, the caller's person's, holds `capability` by its installed
+    /// manifest (Files deletes a picture only for an app holding
+    /// `pictures`, photos.md §13). Answered with [`Response::Holds`];
+    /// anything it can't tell is `false`.
+    AppHolds { uid: u32, capability: String },
+
     /// Mail spends a fresh press to open a private invitation session in its persona.
     CalendarInvitation { activation: [u8; 16] },
     CalendarUpdate,
@@ -1483,6 +1490,8 @@ pub enum Response {
     Crossings { personas: Vec<(String, String)>, on: Vec<CrossingSwitch> },
     /// OpenFile → handed to `app` (started for it, or already running).
     Opened { app: String, name: String },
+    /// [`Request::AppHolds`].
+    Holds { held: bool },
     /// Retained generation for the supplied workbook revision, if available.
     WorkbookVersion { generation: Option<u64> },
     WorkbookBookmark { bookmark: Option<WorkbookBookmark> },

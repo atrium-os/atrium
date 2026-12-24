@@ -270,16 +270,24 @@ the same (a restore) is kept.
   parts (`below_folder`). `pergola::files::show_at`, `remove` and
   `removed` (Done = deleted, Cancelled = kept, Failed = why).
 - Files (`scrinium/src/remove.rs`): only Pictures, only for the asking
-  app's persona. It walks from the place's root one folder at a time
-  `O_DIRECTORY | O_NOFOLLOW`, takes the entry with `AT_SYMLINK_NOFOLLOW`
-  and refuses anything but a plain file. Its own sheet in the app's slot
-  says what it found: "Delete “a.jpg”? org.atrium.photos asks to delete it
-  from Pictures › 2024 › July", the size and date from its own look, and
-  "Only Backup can bring it back" (Files has no trash). Cancel or Delete
-  (the person's press in Files' window). At Delete the entry is looked at
-  again and unlinked (`unlinkat`) only while device and inode are the
-  ones shown, else "changed since you were asked; nothing was deleted".
-  One such sheet per app at a time.
+  app's persona, and only for an app holding `pictures`: Files asks
+  portcullisd (`AppHolds { uid, capability }`, answered to the file
+  manager only, of the same person's instances, by the installed
+  manifest; anything else is no). It walks from the place's root one
+  folder at a time `O_DIRECTORY | O_NOFOLLOW`, opens the entry
+  `O_NOFOLLOW | O_NONBLOCK` (never read) and refuses anything but a plain
+  file. Its own sheet in the app's slot says what it found: "Delete
+  “a.jpg”? org.atrium.photos asks to delete it from Pictures › 2024 ›
+  July", the size and date from its own look, and "Only Backup can bring
+  it back" (Files has no trash). Cancel or Delete (the person's press in
+  Files' window). At Delete, FreeBSD's `funlinkat` removes the name only
+  while it still names the open file (elsewhere a fresh look at device
+  and inode), else "changed since you were asked; nothing was deleted".
+- Review P3b-M1: every refusal (no grant, no such folder or file, not a
+  file) is said only in Files' sheet, with Close; the app hears the same
+  Cancelled as for the person's no, so asking is no oracle of the
+  person's file names. One sheet per app at a time, and none for 10 s
+  after one ends; a turned-away ask is Cancelled with no sheet.
 - Photos: Delete (key, header button, palette) on the open picture asks
   once; while Files asks, its sheet has the whole window. Only Files'
   yes forgets the record and its thumbnail and moves the viewer to the
@@ -288,13 +296,11 @@ the same (a restore) is kept.
 - The `pictures` grant's words are now "Look at your Pictures folder (not
   change it; deleting a picture asks you each time)".
 - Not done: the app's own press is not asked for a Remove (the press that
-  counts is the person's in Files' sheet); there is no `files` command,
-  so the console's equivalent is `rm` in the person's own shell. Files
-  does not check that the asking app holds `pictures`: the person's
-  answer in Files' sheet, naming the asking app, is the gate (owed:
-  limend or portcullisd telling Files the app's grants).
+  counts is the person's in Files' sheet). Owed for CLI parity: a `files`
+  command with `rm` and `show` (there is none yet; today it is `rm` in the
+  person's own shell).
 - Host tests: limen `show_at_and_remove_take_a_path_of_plain_names_below_a_folder`;
   scrinium `remove` (2: deleted only while the same file; nothing outside,
-  no link, folder or odd name); pergola `files_is_asked_to_delete_a_picture_below_pictures_and_answers_yes_no_or_why`
+  no link, folder, FIFO or odd name); pergola `files_is_asked_to_delete_a_picture_below_pictures_and_answers_yes_no_or_why`
   against limend in process; Photos `delete_asks_files_once_and_only_its_yes_forgets_the_picture`.
 

@@ -228,6 +228,10 @@ pub struct RemoveAsk {
     pub folder: String,
     pub size: u64,
     pub mtime: i64,
+    /// Why Files won't delete it: shown in the sheet with Close only. The
+    /// app hears the same Cancelled as for the person's no, so it learns
+    /// nothing of the person's files from the asking.
+    pub refused: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

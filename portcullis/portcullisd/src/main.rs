@@ -1086,7 +1086,7 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
          * Catalog is: only the session's file manager, by its installed
          * manifest. OpenFile also takes a descriptor, so it needs the
          * connection itself. */
-        if matches!(req, Request::OpenApps { .. } | Request::OpenFile { .. } | Request::WorkbookVersion { .. } | Request::WorkbookBookmark { .. } | Request::WorkbookOwner) {
+        if matches!(req, Request::OpenApps { .. } | Request::OpenFile { .. } | Request::WorkbookVersion { .. } | Request::WorkbookBookmark { .. } | Request::WorkbookOwner | Request::AppHolds { .. }) {
             handle_open(uid, &owner, req, &shared, &mut writer, &reader)?;
             continue;
         }
@@ -2298,6 +2298,20 @@ fn handle_open(
                 Ok(bookmark) => write_response(writer, &Response::WorkbookBookmark { bookmark }),
                 Err(err) => refuse(writer, format!("Workbook bookmark: {err}")),
             }
+        }
+        Request::AppHolds { uid: asked, capability } => {
+            if caller.as_deref() != Some("org.atrium.scrinium") {
+                return refuse(writer, "Only Files asks what an app holds.".into());
+            }
+            // Only of an instance of the same person's; fail closed.
+            let registry = portcullis_peer::AppRegistry::load(portcullis_peer::DEFAULT_REGISTRY).unwrap_or_default();
+            let held = match (registry.resolve(uid), registry.resolve(asked)) {
+                (Some((me, _)), Some((them, app))) if me == them && me == owner => launch::installed_manifest(app)
+                    .and_then(|m| toml::Value::try_from(&m.capabilities).ok())
+                    .is_some_and(|t| t.get(capability.as_str()) == Some(&toml::Value::Boolean(true))),
+                _ => false,
+            };
+            write_response(writer, &Response::Holds { held })
         }
         Request::WorkbookOwner => {
             if caller.as_deref() != Some("org.atrium.scrinium") {
@@ -5483,7 +5497,7 @@ fn handle(req: Request, user: &str, shared: &Mutex<Tenants>) -> Response {
         Request::LinkGrant { .. } | Request::DeliverLink { .. } => Response::Error {
             message: "internal: link verbs must go through handle_link".into(),
         },
-        Request::NewWorkbook { .. } | Request::RecoverWorkbook { .. } | Request::RecoverSelectedWorkbook { .. } | Request::NameWorkbookRecovery { .. } | Request::OpenApps { .. } | Request::OpenFile { .. } | Request::WorkbookVersion { .. } | Request::WorkbookBookmark { .. } | Request::WorkbookOwner | Request::CalendarInvitation { .. } | Request::CalendarUpdate | Request::OpenAttachment { .. } | Request::SaveDownload { .. } | Request::OpenDownload { .. } | Request::DeliverPicture { .. } => Response::Error {
+        Request::NewWorkbook { .. } | Request::RecoverWorkbook { .. } | Request::RecoverSelectedWorkbook { .. } | Request::NameWorkbookRecovery { .. } | Request::OpenApps { .. } | Request::OpenFile { .. } | Request::WorkbookVersion { .. } | Request::WorkbookBookmark { .. } | Request::WorkbookOwner | Request::AppHolds { .. } | Request::CalendarInvitation { .. } | Request::CalendarUpdate | Request::OpenAttachment { .. } | Request::SaveDownload { .. } | Request::OpenDownload { .. } | Request::DeliverPicture { .. } => Response::Error {
             /* Caught by serve() before reaching here (routed to handle_open). */
             message: "internal: open verbs must go through handle_open".into(),
         },

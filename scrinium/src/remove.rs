@@ -5,22 +5,28 @@
 //!
 //! The file is reached from the place's root one folder at a time with
 //! `O_DIRECTORY | O_NOFOLLOW`, so nothing outside the folder is reached
-//! and no link is followed; it must be a plain file. What is shown (its
-//! name, its folder, its size and date) comes from that walk, never from
-//! the app. At the press the entry is looked at again, and is deleted
-//! only while it is still the same file (device and inode).
+//! and no link is followed; it is opened (`O_NOFOLLOW | O_NONBLOCK`, never
+//! read) and must be a plain file. What is shown (its name, its folder,
+//! its size and date) comes from that, never from the app. At the press
+//! the name is removed only while it still names that open file:
+//! FreeBSD's `funlinkat`, elsewhere a fresh look at device and inode.
 
 use std::os::fd::OwnedFd;
 use std::path::Path;
 
-use rustix::fs::{self as at, AtFlags, FileType, Mode, OFlags};
+use rustix::fs::{self as at, FileType, Mode, OFlags};
 
 /// A file found for an ask, held until the person answers.
 #[derive(Debug)]
 pub struct Held {
     dir: OwnedFd,
+    /// The file itself, open but never read: what the name must still be.
+    #[cfg_attr(not(target_os = "freebsd"), allow(dead_code))]
+    file: OwnedFd,
     name: String,
+    #[cfg_attr(target_os = "freebsd", allow(dead_code))]
     dev: u64,
+    #[cfg_attr(target_os = "freebsd", allow(dead_code))]
     ino: u64,
     pub size: u64,
     pub mtime: i64,
@@ -51,16 +57,46 @@ pub fn find(root: &Path, label: &str, at: &[String], name: &str) -> Result<Held,
         folder.push_str(" › ");
         folder.push_str(p);
     }
-    let st = at::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW).map_err(|_| format!("“{name}” is not in {folder}"))?;
+    let file = at::openat(&dir, name, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty())
+        .map_err(|_| format!("“{name}” is not a file in {folder}"))?;
+    let st = at::fstat(&file).map_err(|_| format!("“{name}” is not a file in {folder}"))?;
     if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
         return Err(format!("“{name}” in {folder} is not a file"));
     }
     #[allow(clippy::unnecessary_cast)]
-    Ok(Held { dir, name: name.to_string(), dev: st.st_dev as u64, ino: st.st_ino as u64, size: st.st_size as u64, mtime: st.st_mtime as i64, folder })
+    Ok(Held { dir, file, name: name.to_string(), dev: st.st_dev as u64, ino: st.st_ino as u64, size: st.st_size as u64, mtime: st.st_mtime as i64, folder })
 }
 
-/// Delete the held file, if the entry is still the one shown.
+/// Delete the held file, if its name still names it.
 pub fn delete(h: &Held) -> Result<(), String> {
+    #[cfg(target_os = "freebsd")]
+    {
+        use std::os::fd::AsRawFd;
+        extern "C" {
+            fn funlinkat(dfd: libc::c_int, path: *const libc::c_char, fd: libc::c_int, flag: libc::c_int) -> libc::c_int;
+        }
+        let name = std::ffi::CString::new(h.name.as_str()).map_err(|_| "Not a file's name".to_string())?;
+        // SAFETY: both descriptors are open and owned by `h` for the call,
+        // and `name` is a NUL-terminated string that outlives it.
+        let r = unsafe { funlinkat(h.dir.as_raw_fd(), name.as_ptr(), h.file.as_raw_fd(), 0) };
+        if r == 0 {
+            return Ok(());
+        }
+        let e = std::io::Error::last_os_error();
+        return Err(match e.raw_os_error() {
+            Some(libc::EDEADLK) => format!("“{}” in {} changed since you were asked; nothing was deleted", h.name, h.folder),
+            Some(libc::ENOENT) => format!("“{}” is not in {} any more", h.name, h.folder),
+            _ => format!("Couldn't delete “{}”: {e}", h.name),
+        });
+    }
+    #[cfg(not(target_os = "freebsd"))]
+    delete_by_look(h)
+}
+
+/// Where there is no `funlinkat`: a fresh look at the entry, then unlink.
+#[cfg(not(target_os = "freebsd"))]
+fn delete_by_look(h: &Held) -> Result<(), String> {
+    use rustix::fs::AtFlags;
     let st = at::statat(&h.dir, h.name.as_str(), AtFlags::SYMLINK_NOFOLLOW).map_err(|_| format!("“{}” is not in {} any more", h.name, h.folder))?;
     #[allow(clippy::unnecessary_cast)]
     let same = st.st_dev as u64 == h.dev && st.st_ino as u64 == h.ino && FileType::from_raw_mode(st.st_mode) == FileType::RegularFile;
@@ -126,6 +162,11 @@ mod tests {
             let at: Vec<String> = at.iter().map(|s: &&str| s.to_string()).collect();
             assert!(find(&root, "Pictures", &at, name).is_err(), "{at:?} {name}");
         }
+        // A FIFO by a picture's name is refused, not waited on.
+        let fifo = std::ffi::CString::new(root.join("pipe.jpg").to_str().unwrap()).unwrap();
+        // SAFETY: a NUL-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(find(&root, "Pictures", &[], "pipe.jpg").is_err());
         assert!(outside.join("secret.txt").exists());
         assert!(std::fs::symlink_metadata(root.join("link.jpg")).is_ok());
     }
