@@ -1033,6 +1033,116 @@ Each of these becomes a message, on the thread's **fault endpoint** unless noted
 
 The kernel never kills anything by policy.
 
+#### 4.3a Faults as messages: a design note (2026-12-24, not built, not reviewed)
+
+Today a thread's fault is known to the kernel (`Went::Fault` in
+`kernel/src/call.rs`, nothing changed) and nobody hears of it: the machine stops
+unless a test image's program said the fault would come. This note is how a fault
+becomes the message §4.3 promises. The timeout endpoint is not part of it.
+
+**The fault endpoint.** `Thread.SetFaultEndpoint(endpoint)` needs the write right on
+the thread capability and the write (send) right on the endpoint capability. The
+thread keeps a child copy of that capability, badge included and without the
+owner's right, in a fifth slot of its own, as it keeps its space, its root and its
+buffer (C39-2). A revoke or delete from above takes it away like any derived
+capability; a thread without it has no fault endpoint. The badge is how a handler
+that serves several threads tells them apart. Setting it ends no wait.
+
+**What is a fault.** Every entry from a program that is not a trap the ABI knows,
+made from the trap page: a processor exception (by vector: page fault; undefined
+instruction; alignment; control-flow; breakpoint and single step; divide and
+overflow; general protection, stack and segment faults; floating-point and SIMD;
+anything else as "other" with the vector), a trap from outside the trap page, an
+unknown trap number. A non-maskable interrupt and a machine check are the kernel's
+own and never a thread's fault.
+
+**The message.** Written by the kernel into the thread object's own message words
+(the seven words a queued caller's message already lies in, core spec §4h): no
+buffer of the faulting thread is read or needed, and there are no capabilities.
+
+| Word | What |
+|---|---|
+| header | the label is the fault's number (`columen_abi::Fault`), four words, and a bit only the kernel sets (below) |
+| 0 | the instruction's address |
+| 1 | the address of a page fault, the trap number of an unknown trap, else nought |
+| 2 | the processor's error code |
+| 3 | the processor's vector, the raw cause |
+
+**A bit that says "the kernel wrote this".** A program chooses the label of its own
+messages, so a label alone cannot tell a handler that a fault is real. One bit of
+the header word is the kernel's: set in a fault message, and a header a program
+sends with it is `BadArgument` at the trap. A handler that shares its endpoint with
+ordinary callers checks the bit.
+
+**The wait.** The thread leaves its core and waits at the endpoint as a caller
+does: in the queue until a receiver meets it, then on that receiver's Reply object.
+It has no deadline. It gives up a revoke of its own, as a thread that stops does.
+The receiver is judged at the meeting as for any call; the faulting side has
+nothing to judge (no slots, no buffer).
+
+**Every end of that wait writes nothing into the thread's registers.** The thread
+did not make a call, so there is no place an answer could go: its registers are
+exactly those of the fault. This is the one new rule, and it is the same for every
+way the wait ends:
+
+- *The handler answers.* The thread is ready again and runs the instruction again.
+  The answer's label and words are dropped; capabilities in it do not move and the
+  handler is told so, as for an answer whose capabilities found no room (C-K4-1).
+  A handler that wants the thread to go on elsewhere writes its registers before
+  it answers (the call that writes a thread's registers is the next step after
+  this one; until then a handler can only mend the cause, or not answer).
+- *The wait is cancelled* (`SetSpace`, `SetRoot`, `SetIPCBuffer` on the thread; the
+  endpoint or the Reply object goes away; the receiver's side refuses for good).
+  The thread is ready again and runs the instruction again, as if answered.
+  Whether it faults again is decided afresh, with the endpoint it has then.
+- *The thread is suspended or destroyed.* As for any waiting thread.
+
+So a handler that does not want the thread to run does not answer, or suspends it.
+
+**No endpoint.** A thread that faults with no fault endpoint, or whose endpoint
+cannot be waited at (its memory is under a revoke, it is being destroyed), is
+suspended as `Thread.Suspend` would suspend it, with the fault's message left in
+its message words for whoever looks later. Resumed, it runs the instruction again.
+
+**The handler of last resort.** The thread the kernel made at boot is marked. If
+that thread faults with no fault endpoint, the machine stops with the fault on the
+serial port, as today. (A root task may give its own threads an endpoint it serves
+from another thread; then the rule never fires.)
+
+**Bounds.** A thread has one fault outstanding, because it does not run while it
+waits. A thread that faults again each time it is answered costs its handler one
+meeting each time, by the handler's own choice to answer. The message is six words
+at most, so no copy beyond the registers' happens on this path.
+
+**What the test image keeps.** A test image's program may still say that its next
+fault is expected (`columen_abi::test_image::EXPECT`); that is looked at first and
+is not in an ordinary image.
+
+**How it is checked.** Model: the fifth slot, a step "this thread faults" for a
+thread a core runs, the wait, and the rule that its end delivers no answer
+(`Answer` gets a third kind beside a status and nothing). Lockstep: the same step,
+the message words compared by the harness's tags, and in the worlds with cores the
+hardware stand-in fails the run if `deliver` is ever called for a thread whose wait
+was a fault's. Host test by the entries: each kind of fault to its number. Boot
+test, run under KVM before it goes to main because it is processor behaviour: a
+thread touches a page that is not mapped, the root task receives the message, maps
+the page, answers, and the thread goes on and counts; an undefined instruction
+whose handler never answers and suspends the thread; a fault with no endpoint.
+
+**Open questions for the review.**
+1. The kernel's bit in the header, or another way for a handler to know a fault
+   from a call (a second endpoint by convention, with a badge only the fault path
+   can produce)?
+2. "Every end runs the instruction again", or a state of its own (faulted, not
+   ready) that only an answer or `Resume` leaves? The first needs no new state and
+   lets `SetSpace` by a pager be the whole repair; the second never re-runs an
+   instruction without somebody's word.
+3. Is dropping the answer's words right, or should the label decide between "go
+   on" and "stay stopped", as seL4's reply does for some faults?
+4. The marked boot thread: is one flag enough for "nothing is left to decide"?
+5. Does word 0 to 3 give a handler anything it should not have? It is chosen by
+   whoever holds the thread capability with the write right.
+
 ## 5. Entering and leaving the kernel
 
 ### 5.1 Privilege levels
