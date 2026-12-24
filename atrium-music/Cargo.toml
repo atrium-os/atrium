@@ -42,3 +42,7 @@ path = "src/bin/worker.rs"
 [[bin]]
 name = "atrium-music"
 path = "src/bin/atrium-music.rs"
+
+[[bin]]
+name = "music"
+path = "src/bin/music.rs"

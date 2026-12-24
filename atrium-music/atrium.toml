@@ -11,6 +11,8 @@ id          = "org.atrium.music"
 name        = "Music"
 version     = "0.1.0"
 entry       = "bin/atrium-music"
+# `music` in Music's console: songs, artists, refused, forget (music.md §17).
+commands    = ["bin/music"]
 description = "Your songs by artist and album, from your Music folder."
 icon        = "playlist"
 

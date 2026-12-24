@@ -328,3 +328,13 @@ tests cover:
 - Not yet: covers (the worker hands them over; they go to the image
   decoder with Photos' session code), seek and the position, Show in
   Files, search in the palette.
+
+## 17. As built: M5 the `music` command and the recipe (2026-12-24)
+
+`music` (`src/bin/music.rs`, `src/cli.rs`), in Music's console, reads only
+Music's own index: `songs [ARTIST]` (artist, album, track, title, length,
+by album order), `artists`, `refused` (path and the worker's words) and
+`forget` (removes the index; the window reads the tags again). Every name,
+and each path name by itself, goes through `atrium_shown::shown`.
+`recipes/org.atrium.music/recipe.toml` builds `atrium-music`,
+`atrium-music-worker` and `music` (needs `c-dev` for libopus/libvorbis).
