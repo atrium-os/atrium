@@ -765,9 +765,54 @@ GENERIC, which has no sysfil, so the jails ran without the `app` system
 call filter. The gate makes its own accounts, the person's policy
 directory and the launch broker when a disposable guest lacks them.
 
-Still owed for M3, in order: the worker's frame shown in the game's window
-through frescod, input from Tactus, then a HUD, sound and a save; and the
-supervisor's job moved into the system.
+### 9.7 M3, third step: the scene on screen in the game's window
+
+`ARCH=amd64 sh scripts/cloud-vm.sh test ludus-show` adds a display to the
+jail gate of §9.6 (10 checks on the host, 14 in the guest). Run 2026-12-24
+on girivs-ubuntu at `1dbc75f`: 10 ok, 0 failed, about 9 minutes.
+
+How a frame reaches the screen. No pixel passes through the game.
+
+1. The game, in its jail with the signed capability
+   `graphics = "fresco-socket"`, opens an ordinary window on the
+   compositor, draws its own frame around an empty place, and reports the
+   window's embed token (`ludus-yard/src/window.rs`).
+2. The supervisor, standing where Limen does, asks the compositor for a
+   connection that can only open windows waiting to be embedded, owned by
+   the render user, and passes it to the worker (`START ... display WxH`,
+   `SEND_DISPLAY`).
+3. The worker opens its window there and reports that window's token
+   (`EMBED`). It sends each finished frame as one sRGB texture, set once
+   and then updated in place (`ludus_render::display`).
+4. The supervisor binds the worker's window into the game's at the place
+   the game left (a plain slot); the compositor answers with the two
+   owners' uids, which must be the app user and the render user.
+
+The compositor in the gate is frescod run headless by root, drawing the
+desktop to a picture, with root allowed to bind slots
+(`FRESCOD_SLOT_UIDS=0`): a stand-in for the seat's frescod and Limen.
+
+What was checked, by `scripts/ludus-screen-verdict.py` on the kept
+screens (1280 by 720): with both games held at frame 120 of the same play,
+each game's window holds a bound scene, each scene has 496 colours, and
+the two differ in 0 of 57,600 pixels; after game A is killed, all 57,600
+pixels where its scene was have changed and one colour remains (the
+desktop), only B's window still holds a scene, and B's scene has moved on
+(775 pixels). The verdict script fails a made-up screen where the killed
+game's scene stays.
+
+What it costs and what is missing. A 320 by 180 frame is 230,400 bytes
+copied to the compositor each frame; a full-size frame the compositor
+reads from the device with no copy is M4's. The worker looks at the
+compositor's events only when it presents, so a window closed under an
+idle game is noticed at the next frame. frescod gives no answer at all to
+an embed request from a uid that may not bind, and the caller sees only a
+timeout: worth making loud. The game takes the player's keys from its
+window (arrow keys, W A S D, space) but no gate presses one yet.
+
+Still owed for M3, in order: a key pressed at the compositor moving the
+ball; then a HUD, sound and a save; and the supervisor's job moved into
+the system.
 
 ## 10. Where it will not work
 
