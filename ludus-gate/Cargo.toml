@@ -1,0 +1,14 @@
+[package]
+name        = "ludus-gate"
+version     = "0.1.0"
+edition     = "2021"
+license     = "MIT OR Apache-2.0"
+publish     = false
+description = "Ludus M3 gate supervisor: launches the signed worker and game bundles into jails on a disposable Atrium guest and attests them. A test harness, not a system service."
+
+[[bin]]
+name = "ludus-gate-host"
+path = "src/main.rs"
+
+[dependencies]
+atrium-fdpass = { path = "../atrium-fdpass" }

@@ -54,11 +54,17 @@ fn read(path: &Path) -> Result<Vec<u8>, String> {
 }
 
 /// The input script: frame number to the changes made before that frame.
-fn script(text: &str) -> Result<BTreeMap<u64, Vec<(bool, Button)>>, String> {
+fn script(text: &str) -> Result<(BTreeMap<u64, Vec<(bool, Button)>>, Vec<u64>), String> {
     let mut changes: BTreeMap<u64, Vec<(bool, Button)>> = BTreeMap::new();
+    let mut holds = Vec::new();
     for (n, line) in text.lines().enumerate() {
         let words: Vec<&str> = line.split_whitespace().collect();
         let bad = || format!("input line {}: expected FRAME press|release BUTTON", n + 1);
+        if let [frame, "hold"] = words.as_slice() {
+            // Before this frame, say so and wait to be told to go on.
+            holds.push(frame.parse().map_err(|_| format!("input line {}: bad frame", n + 1))?);
+            continue;
+        }
         if let [frame, "end"] = words.as_slice() {
             // Ends an autoplay script; `--frames` carries the number.
             let _: u64 = frame.parse().map_err(|_| bad())?;
@@ -86,7 +92,26 @@ fn script(text: &str) -> Result<BTreeMap<u64, Vec<(bool, Button)>>, String> {
         };
         changes.entry(frame).or_default().push((press, button));
     }
-    Ok(changes)
+    Ok((changes, holds))
+}
+
+/// Tell whoever launched the game that it has reached `frame`, on standard
+/// output, and wait there for `GO`. Standard output is then a socket: this
+/// is how a gate holds a game still while it inspects its jail.
+fn hold(frame: u64) -> Result<(), String> {
+    use std::io::{Read, Write};
+    use std::os::fd::AsFd;
+    let fd = std::io::stdout().as_fd().try_clone_to_owned().map_err(|e| e.to_string())?;
+    let mut control = std::os::unix::net::UnixStream::from(fd);
+    control.set_read_timeout(Some(std::time::Duration::from_secs(120))).map_err(|e| format!("hold: {e}"))?;
+    writeln!(control, "holding {frame}").map_err(|e| format!("hold: {e}"))?;
+    let mut answer = [0u8; 3];
+    control.read_exact(&mut answer).map_err(|e| format!("hold: {e}"))?;
+    if &answer == b"GO\n" {
+        Ok(())
+    } else {
+        Err("hold: expected GO".into())
+    }
 }
 
 fn run() -> Result<(), String> {
@@ -95,8 +120,10 @@ fn run() -> Result<(), String> {
         // A signed bundle's entry takes no arguments. The bundle is the
         // directory above the program's, the scene is on standard input,
         // and a bundle that carries `autoplay` plays that script and stops.
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let bundle = exe.parent().and_then(Path::parent).ok_or("the game is not in a bundle")?;
+        // In its jail the bundle is the root, which is also the answer
+        // when the system cannot name the program's own path.
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("/bin/yard"));
+        let bundle = exe.parent().and_then(Path::parent).unwrap_or(Path::new("/"));
         args = vec!["--scene".into(), "stdin".into(), "--bundle".into(), bundle.display().to_string()];
         let autoplay = bundle.join("autoplay");
         if autoplay.exists() {
@@ -134,9 +161,9 @@ fn run() -> Result<(), String> {
             parsed.ok_or("--extent takes WIDTHxHEIGHT".to_string())?
         }
     };
-    let changes = match options.get("--input") {
+    let (changes, holds) = match options.get("--input") {
         Some(path) => script(&String::from_utf8(read(Path::new(path))?).map_err(|_| "input is not text".to_string())?)?,
-        None => BTreeMap::new(),
+        None => (BTreeMap::new(), Vec::new()),
     };
 
     let index = Index::decode(&read(&bundle.join("scene.ludus"))?).map_err(|e| format!("scene.ludus: {e}"))?;
@@ -173,6 +200,9 @@ fn run() -> Result<(), String> {
     let last = frames.or_else(|| changes.keys().next_back().copied()).unwrap_or(0);
     let pace = std::time::Duration::from_secs_f64(1.0 / ludus::TICK_RATE);
     for frame in 0..last {
+        if holds.contains(&frame) {
+            hold(frame)?;
+        }
         for (press, button) in changes.get(&frame).into_iter().flatten() {
             if *press {
                 game.input().press(*button);

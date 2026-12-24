@@ -117,4 +117,30 @@ check "bodies come to rest where they should on the guest" 1 "${1:-0}"
 check "held input moves the ball and no input does not" 1 "${2:-0}"
 check "moves send placements alone and the last commit is drawn" 1 "${3:-0}"
 vssh 'uname -srm; freebsd-version' >"$evidence/guest.txt" 2>&1 || true
+
+# With LUDUS_GUEST_JAILS=1, go on to the jail gate: the same programs as
+# signed bundles, each in its own jail, started by a supervisor.
+if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
+    (cd "$root/ludus-gate" && RUSTFLAGS="$cross" nice -n 19 cargo build --locked --release -j "$jobs" --target "$target") \
+        >"$evidence/build-ludus-gate.log" 2>&1 || gate_abort "ludus-gate did not cross-build"
+    mkdir "$stage/jail" "$stage/jail/bin"
+    cp "$root/ludus-gate/target/$target/release/ludus-gate-host" "$stage/kit/ludus-worker" "$stage/jail/bin/"
+    cp "$stage/kit/ludus-yard" "$stage/jail/bin/ludus-yard"
+    cp -R "$stage/kit/shaders" "$stage/kit/bundle" "$stage/jail/"
+    cp "$root/scripts/lib/gate.sh" "$root/scripts/ludus-jail-gate.sh" "$stage/jail/"
+    tar -C "$stage" -cf "$stage/jail.tar" jail
+    want=$(sha256sum "$stage/jail.tar" | awk '{ print $1 }')
+    vssh 'cat >/root/ludus-guest/jail.tar' <"$stage/jail.tar"
+    got=$(vssh 'sha256 -q /root/ludus-guest/jail.tar && cd /root/ludus-guest && tar -xf jail.tar' | head -1)
+    [ "$want" = "$got" ] || gate_abort "the jail kit did not arrive whole"
+    vssh 'cd /root/ludus-guest/jail && timeout 900 sh ludus-jail-gate.sh /root/ludus-guest/jail' >"$evidence/jail-gate.log" 2>&1 || true
+    cat "$evidence/jail-gate.log"
+    vssh 'cat /root/ludus-guest/jail/inventory.txt' >"$evidence/jail-inventory.txt" 2>/dev/null || true
+    where=$(sed -n 's/^LUDUS_JAIL_EVIDENCE=//p' "$evidence/jail-gate.log" | head -1)
+    case "$where" in
+        /root/ludus-jail-gate.*) vssh "tar -C '$where' -cf - ." >"$evidence/jail-evidence.tar" 2>/dev/null || true ;;
+    esac
+    check "the jail gate passed in the guest" "ludus-jails: 10 ok, 0 failed" "$(tail -1 "$evidence/jail-gate.log")"
+    GATE_EXPECT=9
+fi
 gate_end

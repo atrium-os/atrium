@@ -258,16 +258,25 @@ fn a_game_handed_its_scene_channel_runs_against_a_supervised_worker() {
 
     // The game: no worker, no shaders, no assets path. An autoplay script in
     // its bundle, as a signed bundle would carry one.
-    std::fs::write(bundle.join("autoplay"), "60 press right\n150 release right\n300 end\n").unwrap();
-    let game = Command::new(env!("CARGO_BIN_EXE_ludus-yard"))
+    // It holds before its first frame until whoever launched it says go,
+    // which is how a gate inspects a game's jail while the game is alive.
+    std::fs::write(bundle.join("autoplay"), "0 hold\n60 press right\n150 release right\n300 end\n").unwrap();
+    let (mut game_control, game_out) = UnixStream::pair().unwrap();
+    game_control.set_read_timeout(Some(std::time::Duration::from_secs(120))).unwrap();
+    let mut game = Command::new(env!("CARGO_BIN_EXE_ludus-yard"))
         .args(["--scene", "stdin", "--frames", "300"])
         .arg("--bundle").arg(&bundle)
         .arg("--input").arg(bundle.join("autoplay"))
         .stdin(Stdio::from(OwnedFd::from(game_end)))
-        .output()
+        .stdout(Stdio::from(OwnedFd::from(game_out)))
+        .spawn()
         .unwrap();
-    assert!(game.status.success(), "{}", String::from_utf8_lossy(&game.stderr));
-    let report = BufReader::new(&game.stdout[..]).lines().map(Result::unwrap).collect::<Vec<_>>();
+    assert_eq!(line(&mut game_control), "holding 0");
+    game_control.write_all(b"GO\n").unwrap();
+    let mut said = Vec::new();
+    game_control.read_to_end(&mut said).unwrap();
+    assert!(game.wait().unwrap().success());
+    let report = BufReader::new(&said[..]).lines().map(Result::unwrap).collect::<Vec<_>>();
     let value = |name: &str| -> String {
         report.iter().find_map(|l| l.strip_prefix(&format!("{name} "))).unwrap_or_else(|| panic!("no {name}")).to_string()
     };
