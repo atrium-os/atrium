@@ -1731,7 +1731,9 @@ and refuses a group id already present. (d) As designed.
   group, key uuid`; empty when nothing was restored. The restored item
   stays until `done` 1, which atrium-volumes sends once the group is
   recorded, so a failure or crash at any point resumes at the next
-  login. DENIED when the persona has another group key bound to this
+  login. Only VK_RESTORED loads a key marked, and only while the
+  restored item exists: after `done` no path arms the mark again.
+  DENIED when the persona has another group key bound to this
   volume, so a restored key never makes a second group. The bound scope
   needs no key uuid: GROUP_ADOPT writes it into the volume's group
   record, under the record's MAC, and the kernel derives the group's
