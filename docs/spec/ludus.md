@@ -1089,11 +1089,33 @@ Frame times were a median of about 165 ms and a 95th percentile of about
 2.2 s in each play: one run, CPU drawing, a loaded host, so not a
 measurement. The 2 s figure is too regular to be load: the software driver
 showed the same 2 s once a play (§9.9), and here it is one frame in twenty.
-It is not yet explained and is the next thing to look at. To find it, the
-worker now keeps a frame's time in two parts as well, the drawing and the
-handing over to whoever shows it, and a play prints them as `draw-us` and
-`show-us` beside `frame-us`; the gate's compositor logs each of its own
-frames and saved pictures (`FRESCOD_START_TRACE`).
+It was the jail's CPU limit. The gate gave every jail `cpu = 100`, one
+processor's worth, and the CPU backend draws a frame on every processor.
+rctl's `pcpu` limit does not slow a process that is over its share: once a
+second the kernel stops it until its average falls back under the limit.
+So the executor drew a frame or two and then stood still for a second or
+two. The same run without jails on the host had a median of 112 ms and a
+longest frame of 134 ms. The gate now gives the jails that draw (the worker
+and the executor) the machine's whole share, and games keep `cpu = 100`.
+
+Run again on 2026-12-24 at `7ed0c16`, 12 and 29 checks ok, host load 2.5 to
+5.1. To see where a frame's time goes, the worker keeps it in two parts,
+the drawing and the handing over to whoever shows it, and a play prints
+them as `draw-us` and `show-us` beside `frame-us` (microseconds; frames,
+median, 95th, 99th, longest):
+
+| Play | whole | drawing | showing |
+|---|---|---|---|
+| launched game | 179: 108 285, 116 377, 125 136, 220 559 | 103 507 median | 4 729 median, 6 475 longest |
+| launched again | 179: 108 829, 115 699, 122 845, 241 102 | 104 119 median | 4 720 median, 6 640 longest |
+| game B beside game A | 221: 108 007, 197 730, 248 277, 260 134 | 103 338 median | 4 700 median, 7 333 longest |
+
+One run on a CPU, so still not a product number. Game B's tail is two
+executors sharing four processors. What it leaves open is a design choice:
+the executor's shipped manifest says `cpu = 100` too, and a CPU executor
+under any limit below its thread count will be stopped the same way. Either
+its share matches the threads it draws with, or the broker tells it its
+share and the backend sizes its threads to that.
 
 Three things the first runs found, which any bundle of this kind will meet:
 Opifex installs no program a manifest does not name (the executor names its
