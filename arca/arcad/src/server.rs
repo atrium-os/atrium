@@ -1307,6 +1307,21 @@ impl State {
             Err(r) => return r,
         };
         if let (Some(rec_pub), Some(k_auth)) = (store.recovery_pubkey(), tri!(store.backup_auth())) {
+            // First the disk's recovery-key slot (B4b), from the disk's own
+            // key, the one its sheet named.
+            let Some((p, disk_item, disk_key_id)) = store.personas_for(&me).into_iter().find_map(|p| {
+                store.list(&Access { persona: &p, recipient: &me }).ok()?.into_iter().find_map(|m| {
+                    let (k, u, g) = decode_scope(&m.scope).filter(|_| m.kind == Kind::VolumeKey)?;
+                    (u == disk && g == 0).then_some((p.clone(), m.id, k))
+                })
+            }) else {
+                return reply(status::DENIED);
+            };
+            let (_, vk) = tri!(store.release(&disk_item, &Access { persona: &p, recipient: &me }, None));
+            if vk.len() != VALUE_LEN {
+                return reply(status::INTERNAL);
+            }
+            out.extend_from_slice(&tri!(crate::horreum::make_vk_slot(&vk.as_ref()[..32], &disk, &disk_key_id, &rec_pub, k_auth.as_ref())));
             let e = crate::horreum::Envelope {
                 user: user.to_string(),
                 persona: persona.to_string(),

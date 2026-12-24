@@ -980,6 +980,8 @@ mod run {
     /// `_IOW('T', 13, struct tessera_ioc_group_adopt)`.
     const TESSERA_IOC_GROUP_ADOPT: libc::c_ulong = 0x8000_0000 | (48 << 16) | ((b'T' as libc::c_ulong) << 8) | 13;
     const TESSERA_IOC_CLEAR_RECOVERY: libc::c_ulong = 0x2000_0000 | ((b'T' as libc::c_ulong) << 8) | 6;
+    /// `_IOW('T', 14, uint8_t[256])`: keep a recovery-key slot (B4b).
+    const TESSERA_IOC_SET_RK_SLOT: libc::c_ulong = 0x8000_0000 | (256 << 16) | ((b'T' as libc::c_ulong) << 8) | 14;
 
     fn tkey_drop(ring: &std::fs::File, key_id: [u8; 16]) {
         let mut id = key_id;
@@ -3190,7 +3192,7 @@ mod run {
                 eprintln!("atrium-dispensatord: {}: {user}/{} no longer backed up here", b.part, b.persona);
                 return (mstatus::OK, format!("{} is no longer backed up to {name}; its versions stay on the disk", b.persona));
             }
-            let Some(dispensator::sealed::GkAdopted { key_id, group, key_uuid, envelope }) = dispensator::sealed::gk_adopt_answer(&answer) else {
+            let Some(dispensator::sealed::GkAdopted { key_id, group, key_uuid, restore }) = dispensator::sealed::gk_adopt_answer(&answer) else {
                 return (mstatus::FAILED, "arcad's answer was not a key".into());
             };
             let dir = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(&t.mnt) {
@@ -3212,12 +3214,23 @@ mod run {
             if let Err(e) = dir.sync_all() {
                 return (mstatus::FAILED, format!("adopted, but not yet written: {e}"));
             }
-            // The envelope a new computer restores from (backup.md §15 B4a).
-            let anywhere = match envelope {
-                Some(e) => match dispensator::sealed::keep_envelope(&dir, group, &e) {
-                    Ok(()) => true,
-                    Err(e) => return (mstatus::FAILED, format!("backed up, but the key for a new computer wasn't written to {name}: {e}")),
-                },
+            // What a new computer restores from (backup.md §15 B4a, B4b):
+            // the slot that opens the disk with the recovery key, then the
+            // persona's envelope, then a commit so both are on the disk.
+            let anywhere = match restore {
+                Some(rs) => {
+                    let mut slot = rs.slot;
+                    // SAFETY: 256 bytes, the size the command encodes; the
+                    // descriptor is ours.
+                    if unsafe { libc::ioctl(dir.as_raw_fd(), TESSERA_IOC_SET_RK_SLOT, slot.as_mut_ptr()) } != 0 {
+                        let e = std::io::Error::last_os_error();
+                        return (mstatus::FAILED, format!("backed up, but {name} can't yet open with the recovery key: {e}"));
+                    }
+                    if let Err(e) = dispensator::sealed::keep_envelope(&dir, group, &rs.envelope).and_then(|()| dir.sync_all()) {
+                        return (mstatus::FAILED, format!("backed up, but the key for a new computer wasn't written to {name}: {e}"));
+                    }
+                    true
+                }
                 None => false,
             };
             eprintln!("atrium-dispensatord: {}: {user}/{} backed up here (group {group}, envelope {anywhere})", b.part, b.persona);

@@ -245,10 +245,16 @@ pub mod arca {
             VK_OLDER | VK_FORGET | GK_DROP if body.is_empty() => "ok".into(),
             // The copy's key id, its group, the key uuid its blobs use.
             GK_ADOPT if body.len() == 40 => format!("ok {} {} {}", super::hex(&body[..16]), u64::from_le_bytes(body[16..24].try_into().unwrap()), super::hex(&body[24..])),
-            // Then the recovery envelope (backup.md §15 B4a), when there is one.
-            GK_ADOPT if body.len() > 40 && body.len() <= 40 + super::ENVELOPE_MAX => {
-                format!("ok {} {} {} {}", super::hex(&body[..16]), u64::from_le_bytes(body[16..24].try_into().unwrap()), super::hex(&body[24..40]), super::hex(&body[40..]))
-            }
+            // Then the disk's recovery-key slot and the recovery envelope
+            // (backup.md §15 B4a, B4b), when the store made them.
+            GK_ADOPT if body.len() > 40 + super::SLOT_LEN && body.len() <= 40 + super::SLOT_LEN + super::ENVELOPE_MAX => format!(
+                "ok {} {} {} {} {}",
+                super::hex(&body[..16]),
+                u64::from_le_bytes(body[16..24].try_into().unwrap()),
+                super::hex(&body[24..40]),
+                super::hex(&body[40..40 + super::SLOT_LEN]),
+                super::hex(&body[40 + super::SLOT_LEN..])
+            ),
             // How many copies were loaded.
             GK_LOAD if body.len() >= 4 && (body.len() - 4) % 24 == 0 => format!("ok {}", u32::from_le_bytes(body[..4].try_into().unwrap())),
             // The stick's name from its recovery slot, in hex (any bytes).
@@ -264,18 +270,22 @@ pub mod arca {
 pub const ENVELOPE_MAX: usize = 1024;
 
 /// `GK_ADOPT`'s answer as the child prints it (`KEYID GROUP KEYUUID
-/// [ENVELOPE]`): what `TESSERA_IOC_GROUP_ADOPT` needs, and the envelope to
-/// keep on the disk, if the person's store made one.
+/// [SLOT ENVELOPE]`): what `TESSERA_IOC_GROUP_ADOPT` needs, and what a new
+/// computer restores from, if the person's store made it.
 pub fn gk_adopt_answer(a: &str) -> Option<GkAdopted> {
     let mut w = a.split(' ');
     let key_id = unhex16(w.next()?)?;
     let group = w.next()?.parse().ok().filter(|&g| g != 0)?;
     let key_uuid = unhex16(w.next()?)?;
-    let envelope = match w.next() {
+    let restore = match w.next() {
         None => None,
-        Some(h) => Some(unhex(h).filter(|e| !e.is_empty() && e.len() <= ENVELOPE_MAX)?),
+        Some(h) => {
+            let slot: [u8; SLOT_LEN] = unhex(h)?.try_into().ok()?;
+            let envelope = unhex(w.next()?).filter(|e| !e.is_empty() && e.len() <= ENVELOPE_MAX)?;
+            Some(Restore { slot, envelope })
+        }
     };
-    w.next().is_none().then_some(GkAdopted { key_id, group, key_uuid, envelope })
+    w.next().is_none().then_some(GkAdopted { key_id, group, key_uuid, restore })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -283,7 +293,16 @@ pub struct GkAdopted {
     pub key_id: [u8; 16],
     pub group: u64,
     pub key_uuid: [u8; 16],
-    pub envelope: Option<Vec<u8>>,
+    pub restore: Option<Restore>,
+}
+
+/// What a backup disk keeps so a new computer can restore from it with the
+/// recovery key: the slot that opens the disk (type 4, for the kernel to
+/// store), and the persona's envelope.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Restore {
+    pub slot: [u8; SLOT_LEN],
+    pub envelope: Vec<u8>,
 }
 
 /// Keep a recovery envelope as `.horreum/<group>.key` under the backup
@@ -376,15 +395,20 @@ mod tests {
         r.extend_from_slice(&7u64.to_le_bytes());
         r.extend_from_slice(&[0x5a; 16]);
         let line = arca::answer(arca::GK_ADOPT, arca::OK, &r);
-        let k = |envelope| Some(GkAdopted { key_id: [0xaa; 16], group: 7, key_uuid: [0x5a; 16], envelope });
+        let k = |restore| Some(GkAdopted { key_id: [0xaa; 16], group: 7, key_uuid: [0x5a; 16], restore });
         assert_eq!(gk_adopt_answer(line.strip_prefix("ok ").unwrap()), k(None));
+        r.extend_from_slice(&[0x04; SLOT_LEN]);
+        assert_eq!(arca::answer(arca::GK_ADOPT, arca::OK, &r), "status 255", "a slot with no envelope");
         r.extend_from_slice(&[0xe1; 340]);
         let line = arca::answer(arca::GK_ADOPT, arca::OK, &r);
-        assert_eq!(gk_adopt_answer(line.strip_prefix("ok ").unwrap()), k(Some(vec![0xe1; 340])));
-        r.resize(40 + ENVELOPE_MAX + 1, 0);
+        assert_eq!(gk_adopt_answer(line.strip_prefix("ok ").unwrap()), k(Some(Restore { slot: [0x04; SLOT_LEN], envelope: vec![0xe1; 340] })));
+        r.resize(40 + SLOT_LEN + ENVELOPE_MAX + 1, 0);
         assert_eq!(arca::answer(arca::GK_ADOPT, arca::OK, &r), "status 255", "an envelope over the bound");
-        assert!(gk_adopt_answer(&format!("{} 7 {} zz", "aa".repeat(16), "5a".repeat(16))).is_none());
-        assert!(gk_adopt_answer(&format!("{} 7 {} {} x", "aa".repeat(16), "5a".repeat(16), "e1".repeat(4))).is_none());
+        let (a, u) = ("aa".repeat(16), "5a".repeat(16));
+        assert!(gk_adopt_answer(&format!("{a} 7 {u} zz")).is_none());
+        assert!(gk_adopt_answer(&format!("{a} 7 {u} {}", "04".repeat(SLOT_LEN))).is_none(), "a slot alone");
+        assert!(gk_adopt_answer(&format!("{a} 7 {u} {} e1", "04".repeat(255))).is_none(), "a short slot");
+        assert!(gk_adopt_answer(&format!("{a} 7 {u} {} e1e1 x", "04".repeat(SLOT_LEN))).is_none());
         assert_eq!(arca::answer(arca::GK_ADOPT, arca::OK, &r[..39]), "status 255");
         assert!(gk_adopt_answer(&format!("{} 0 {}", "aa".repeat(16), "5a".repeat(16))).is_none(), "group 0 is no key group");
         let mut l = 1u32.to_le_bytes().to_vec();

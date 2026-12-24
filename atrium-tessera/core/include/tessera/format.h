@@ -155,6 +155,10 @@ typedef struct TESSERA_PACKED {
 } tessera_key_slot_t;
 
 #define TESSERA_KEY_SLOT_RECOVERY  3u
+/* The person's recovery key (backup.md §15 B4b): the volume key sealed to
+ * the recovery public key by arcad, which alone reads it; the kernel only
+ * stores it, under the superblock HMAC (TESSERA_IOC_SET_RK_SLOT). */
+#define TESSERA_KEY_SLOT_RECOVERY_KEY 4u
 #define TESSERA_KEY_SLOT_ARCA      7u
 
 /* ── Superblock (4096 bytes) ─────────────────────────────────────── */

@@ -1534,6 +1534,43 @@ Shankar chose first-boot restore with all three recommended answers of
   link). The TPM tests (`tpm_machine`, `tpm_p34`) fail on this Ubuntu's
   swtpm at the same lines with and without this change (7 tests, before
   this work too); `tpm_p34` now expects `ARCAHDR4`.
-- **Not yet.** No VM run: the write into a backup disk's root is a
-  Tessera write on a disk the kernel adopted, not yet seen on a real
-  disk. Next is B4b, the type 4 slot.
+- **Review (2026-12-24): holds up.** Taken in or owed: setup refuses a
+  set of envelopes whose `user` differ (B4c); K_auth's extra power is that
+  it can forge restores for future machines, so rotating it is the fix
+  after a compromise: a recovery key change is its own verb (one store
+  update sets the new public key and K_auth and zeroes the old, reseals
+  attached disks by rename, and records other adopted disks' uuids with
+  the old fingerprint for B4-M3a); `set_backup_auth` keeps refusing a
+  second key. `.horreum`'s owner and mode are checked by fstat of the
+  opened descriptor. A wrong recovery key at `V_RECOVER` leaves the store
+  without K_auth (tested). Low, for the next format version: the X25519
+  scalar is the raw recovery bytes, as `recovery_pubkey` has it; derive it
+  with its own HKDF info then.
+
+### 15.6 B4b as built (2026-12-24)
+
+- **Slot type 4** (`TESSERA_KEY_SLOT_RECOVERY_KEY`, format.h). arcad
+  (`horreum::make_vk_slot`) seals the disk's volume key to the recovery
+  public key: type 4 | 0 | flags 0 | version u32 = 1 | ephemeral key 32 |
+  nonce 24 | ciphertext 32 | tag 16 | HMAC 32 | credential_id = the
+  volume key's id | zeros. Its AEAD key and MAC key have their own HKDF
+  infos (`atrium-horreum-vk-slot-key-v1`, `-mac-v1`); the AAD names the
+  purpose, version, volume uuid, key id, recovery key fingerprint and the
+  ephemeral key; the MAC covers the whole slot but itself, and the uuid.
+  `open_vk_slot` checks the shape, then the MAC, then the seal.
+- **GK_ADOPT** answers `40 bytes | slot 256 | envelope` when the store can
+  restore elsewhere; the slot comes from the disk's own key item (the one
+  the sheet names). dispensatord then calls `TESSERA_IOC_SET_RK_SLOT`
+  (`_IOW('T', 14, uint8_t[256])`, keyring.h), writes the envelope, and
+  syncs. The kernel takes the slot only on a sealed backup volume mounted
+  read-write, only of type 4 naming the volume's own key id, replaces the
+  volume's type 4 slot or takes the first unused one (ENOSPC when none),
+  and marks the superblock dirty, so the next commit writes it under the
+  HMAC. The kernel never reads it: only arcad's `VK_OPEN_RECOVERY` will
+  (B4c, first-boot setup only).
+- **Tests (host).** arcad `horreum` (the slot opens its own volume only,
+  every flipped byte, a seal without K_auth), `volume` (the slot in the
+  answer opens the disk's key from the keyring, not with the passcode),
+  dispensator `sealed` (slot and envelope parsing and bounds). The kmod
+  case is not built here (no FreeBSD tree in the cloud); it is built and
+  run with B4c's VM check.

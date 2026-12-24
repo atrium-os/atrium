@@ -37011,6 +37011,7 @@ tessera_vop_ioctl(struct vop_ioctl_args *ap)
 	case TESSERA_IOC_CLEAR_RECOVERY:
 	case TESSERA_IOC_GROUP_CREATE:
 	case TESSERA_IOC_GROUP_ADOPT:
+	case TESSERA_IOC_SET_RK_SLOT:
 	case TESSERA_IOC_QUOTA_GROUP:
 	case TESSERA_IOC_GROUP_ERASE:
 	case TESSERA_IOC_GROUP_INFO:
@@ -37304,6 +37305,40 @@ tessera_vop_ioctl_impl(struct vop_ioctl_args *ap)
 			return (EINVAL);
 		return (tessera_fs_group_make(tmp_, vp, a->key_id, a->group_id,
 		    a->suite, a->key_uuid));
+	}
+	case TESSERA_IOC_SET_RK_SLOT: {
+		const tessera_key_slot_t *in =
+		    (const tessera_key_slot_t *)ap->a_data;
+		_Static_assert(sizeof(tessera_key_slot_t) == 256,
+		    "TESSERA_IOC_SET_RK_SLOT carries one 256-byte slot");
+		if (tmp_->seal == NULL ||
+		    (tmp_->sb.incompat_flags & TESSERA_INCOMPAT_SEALED) == 0 ||
+		    (tmp_->sb.feature_flags & TESSERA_FEATURE_BACKUP) == 0 ||
+		    in->slot_type != TESSERA_KEY_SLOT_RECOVERY_KEY ||
+		    memcmp(in->credential_id, tmp_->sb.master_key_id,
+		    sizeof(in->credential_id)) != 0)
+			return (EINVAL);
+		if ((vp->v_mount->mnt_flag & MNT_RDONLY) != 0 ||
+		    tmp_->inode_tree == NULL)
+			return (EROFS);
+		int at = -1;
+		for (int i = 0; i < 8; i++) {
+			uint8_t t = tmp_->sb.key_slots[i].slot_type;
+			if (t == TESSERA_KEY_SLOT_RECOVERY_KEY) {
+				at = i;
+				break;
+			}
+			if (t == 0 && at < 0)
+				at = i;
+		}
+		if (at < 0)
+			return (ENOSPC);
+		if (tmp_->sb.key_slots[at].slot_type == 0 &&
+		    tmp_->sb.active_slot_count < 8)
+			tmp_->sb.active_slot_count++;
+		memcpy(&tmp_->sb.key_slots[at], in, sizeof(*in));
+		tessera_fs_mark_dirty(tmp_);
+		return (0);
 	}
 	case TESSERA_IOC_QUOTA_GROUP: {
 		if (vp->v_type != VDIR) return (ENOTDIR);

@@ -893,10 +893,15 @@ fn with_a_recovery_key_the_backup_disk_gets_an_envelope_only_that_key_opens() {
     let a = s.handle_verified(&dispensatord(), volume_op::GK_ADOPT, &b);
     assert_eq!(a.status, status::OK);
     let a = a.body.bytes().to_vec();
-    assert!(a.len() > 40, "the envelope follows the key");
+    assert!(a.len() > 40 + 256, "the slot and the envelope follow the key");
     assert_eq!(a[16..24], 7u64.to_le_bytes());
-    let blob = &a[40..];
     let rec = arca_store::RootKey::from_bytes(&[9; 32]).unwrap();
+    // The disk's recovery-key slot opens its own volume key.
+    let slot = &a[40..296];
+    let (di, dk) = k.lock().unwrap().loaded.iter().find(|(i, _)| i.uuid == DISK && i.group == 0).unwrap().clone();
+    assert_eq!(arcad::horreum::open_vk_slot(slot, &DISK, &di.key_id, &rec).unwrap().as_ref(), &dk[..]);
+    assert!(arcad::horreum::open_vk_slot(slot, &DISK, &di.key_id, &arca_store::RootKey::from_bytes(&[1; 32]).unwrap()).is_err());
+    let blob = &a[296..];
     let e = arcad::horreum::open_envelope(blob, &DISK, 7, &rec).unwrap();
     assert_eq!((e.user.as_str(), e.persona.as_str(), e.group), ("alice", "work", 7));
     assert_eq!(e.key_id.to_vec(), home, "the persona's own folder key, not the disk's copy");
@@ -910,7 +915,7 @@ fn with_a_recovery_key_the_backup_disk_gets_an_envelope_only_that_key_opens() {
     // Asked again: a fresh envelope for the same key.
     let again = s.handle_verified(&dispensatord(), volume_op::GK_ADOPT, &b).body.bytes().to_vec();
     assert_eq!(again[..40], a[..40]);
-    assert_eq!(arcad::horreum::open_envelope(&again[40..], &DISK, 7, &rec).unwrap().key.as_ref(), &hk[..]);
+    assert_eq!(arcad::horreum::open_envelope(&again[296..], &DISK, 7, &rec).unwrap().key.as_ref(), &hk[..]);
 }
 
 #[test]
@@ -925,6 +930,18 @@ fn a_store_without_a_recovery_key_writes_no_envelope_and_says_so() {
 
 #[test]
 fn a_store_made_before_the_backup_key_gets_it_when_the_recovery_key_is_typed() {
+    // A wrong recovery key first: refused, and the store gains nothing.
+    {
+        let d = tempfile::tempdir().unwrap();
+        let rec = arca_store::RootKey::from_bytes(&[9; 32]).unwrap();
+        drop(arca_store::Store::create_with_options(&d.path().join("users/alice"), "alice", &arca_store::RootKey::from_bytes(&[1; 32]).unwrap(), Some(&rec), false, None).unwrap());
+        let mut s = State::new(d.path().into()).unwrap();
+        s.open_machine().unwrap();
+        let r = s.handle(&Label::Vestibulum, op::V_RECOVER, &body(|w| { w.str("alice"); w.raw(&[8; 32]); w.raw(&[2; 32]); }));
+        assert_ne!(r.status, status::OK);
+        let st = arca_store::Store::open(&d.path().join("users/alice"), "alice").unwrap();
+        assert!(!st.has_backup_auth() && st.recovery_pubkey().is_none());
+    }
     let d = tempfile::tempdir().unwrap();
     let rec = arca_store::RootKey::from_bytes(&[9; 32]).unwrap();
     // An older store: recovery-wrapped, but no public key and no backup key.
@@ -939,5 +956,5 @@ fn a_store_made_before_the_backup_key_gets_it_when_the_recovery_key_is_typed() {
     disk_key(&mut s, DISK, "Shelf");
     mint_folders(&mut s, "work", 7);
     let a = s.handle_verified(&dispensatord(), volume_op::GK_ADOPT, &gk_body("work", DISK, "Shelf")).body.bytes().to_vec();
-    assert!(arcad::horreum::open_envelope(&a[40..], &DISK, 7, &rec).is_ok());
+    assert!(arcad::horreum::open_envelope(&a[296..], &DISK, 7, &rec).is_ok());
 }
