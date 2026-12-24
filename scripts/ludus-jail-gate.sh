@@ -570,16 +570,26 @@ POLICY
         pw usershow _moderamen >/dev/null 2>&1 ||
             pw useradd _moderamen -u 65059 -g 65059 -d /nonexistent -s /usr/sbin/nologin
         install -d -o _moderamen -g _moderamen -m 0755 /var/run/atrium/moderamen-wm /var/run/atrium/moderamen-status
-        install -d -o atriumdev -g "$group" -m 0755 /atrium/sockets/forum-ctl
+        # moderamend takes a lease only from the person's window manager: a
+        # session component in the launch registry under its own uid. A seat
+        # gets that line from portcullisd when the session starts; this
+        # guest has no session, so the gate stands in for that one step.
+        [ "${LUDUS_GATE_DISPOSABLE:-0}" = 1 ] || gate_abort "the Game Mode stage writes a registry line: disposable guests only"
+        pw groupshow ludus-wm >/dev/null 2>&1 || pw groupadd ludus-wm -g 49990
+        pw usershow ludus-wm >/dev/null 2>&1 ||
+            pw useradd ludus-wm -u 49990 -g 49990 -d /nonexistent -s /usr/sbin/nologin
+        grep -q '^49990 ' /var/run/atrium/app-registry 2>/dev/null ||
+            printf '49990 atriumdev org.atrium.forum-wm session\n' >>/var/run/atrium/app-registry
+        install -d -o ludus-wm -g ludus-wm -m 0755 /atrium/sockets/forum-ctl "$display/wm-state"
         install -o root -g wheel -m 0755 bin/moderamend bin/forum-wm bin/forum-ctl /usr/local/libexec/ludus-gate/
         : >/atrium/sockets/ostiarius/session-locked
         chmod 0644 /atrium/sockets/ostiarius/session-locked
         mode_wm=/var/run/atrium/moderamen-wm/moderamend-wm.sock
         mode_status=/var/run/atrium/moderamen-status/moderamend-status.sock
         ctl=/atrium/sockets/forum-ctl/forum-ctl.sock
-        forum=/var/db/atrium/atriumdev/forum.toml
+        forum=$display/wm-state/forum.toml
         printf 'game_mode_auto_detect = true\ngame_mode_consented_hints = ["%s"]\n' "$game_c" >"$forum"
-        chown atriumdev:"$group" "$forum"
+        chown ludus-wm:ludus-wm "$forum"
         chmod 0666 "$display/wm.sock" 2>/dev/null || true
         rm -f "$mode_wm" "$mode_status" "$ctl"
         started="$started moderamend forum-wm"
@@ -590,13 +600,13 @@ POLICY
             /usr/local/libexec/ludus-gate/moderamend </dev/null >/dev/null 2>&1 3>&-
         waited=0
         while [ ! -S "$mode_wm" ] && [ "$waited" -lt 15 ]; do sleep 1; waited=$((waited + 1)); done
-        daemon -f -u atriumdev -o "$display/forum-wm.log" /usr/bin/env USER=atriumdev \
+        daemon -f -u ludus-wm -o "$display/forum-wm.log" /usr/bin/env USER=atriumdev \
             FRESCO_SOCKET=/atrium/sockets/fresco/fresco.sock FRESCO_WM_SOCKET="$display/wm.sock" \
-            FORUM_CTL_SOCKET="$ctl" DISPLAY_SETTINGS_SOCKET="$work/display-settings.sock" \
-            FORUM_STATUS_SOCKET="$work/forum-status.sock" MODERAMEN_WM_SOCK="$mode_wm" \
+            FORUM_CTL_SOCKET="$ctl" DISPLAY_SETTINGS_SOCKET="$display/wm-state/display-settings.sock" \
+            FORUM_STATUS_SOCKET="$display/wm-state/forum-status.sock" MODERAMEN_WM_SOCK="$mode_wm" \
             FORUM_WM_SEAT=/atrium/sockets/ostiarius/active-session FORUM_CONFIG="$forum" \
-            FORUM_STATE=/var/db/atrium/atriumdev/forum-spaces.state \
-            FORUM_DISPLAYS=/var/db/atrium/atriumdev/forum-displays.state \
+            FORUM_STATE="$display/wm-state/forum-spaces.state" \
+            FORUM_DISPLAYS="$display/wm-state/forum-displays.state" \
             /usr/local/libexec/ludus-gate/forum-wm </dev/null >/dev/null 2>&1 3>&-
         ask() { FORUM_CTL_SOCKET=$ctl /usr/local/libexec/ludus-gate/forum-ctl "$@" 2>&1 || true; }
         waited=0
@@ -624,6 +634,7 @@ POLICY
         { ls -l /var/run/atrium/app-registry
           /usr/sbin/chroot -u atriumdev -g "$group" -G "$group" / /bin/cat /var/run/atrium/app-registry
           ps -axo jid,uid,ucomm | grep -E 'yard|forum-wm|moderamend'
+          grep -n 'forum-wm' /var/run/atrium/app-registry
           cat /atrium/sockets/ostiarius/active-session; ls -l /atrium/sockets/ostiarius/
         } >"$output/mode-registry.txt" 2>&1 || true
         check "the window manager did not switch Game Mode on for a game in a window" "game-mode inactive" \
