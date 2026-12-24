@@ -1,5 +1,7 @@
 //! ludus-yard --bundle DIR --worker FILE --shaders DIR
 //!            [--frames N] [--input FILE] [--extent WxH] [--dump-last FILE]
+//! ludus-yard --bundle DIR --scene stdin [--frames N] [--input FILE]
+//! ludus-yard                       (as a signed bundle's entry)
 //!
 //! The yard, on a development host. `--bundle` is what `ludus-cook` wrote:
 //! `scene.ludus` and `assets/`. The game reads the index and never opens an
@@ -57,6 +59,11 @@ fn script(text: &str) -> Result<BTreeMap<u64, Vec<(bool, Button)>>, String> {
     for (n, line) in text.lines().enumerate() {
         let words: Vec<&str> = line.split_whitespace().collect();
         let bad = || format!("input line {}: expected FRAME press|release BUTTON", n + 1);
+        if let [frame, "end"] = words.as_slice() {
+            // Ends an autoplay script; `--frames` carries the number.
+            let _: u64 = frame.parse().map_err(|_| bad())?;
+            continue;
+        }
         let [frame, change, button] = words.as_slice() else {
             if words.is_empty() {
                 continue;
@@ -83,11 +90,30 @@ fn script(text: &str) -> Result<BTreeMap<u64, Vec<(bool, Button)>>, String> {
 }
 
 fn run() -> Result<(), String> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        // A signed bundle's entry takes no arguments. The bundle is the
+        // directory above the program's, the scene is on standard input,
+        // and a bundle that carries `autoplay` plays that script and stops.
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let bundle = exe.parent().and_then(Path::parent).ok_or("the game is not in a bundle")?;
+        args = vec!["--scene".into(), "stdin".into(), "--bundle".into(), bundle.display().to_string()];
+        let autoplay = bundle.join("autoplay");
+        if autoplay.exists() {
+            let text = String::from_utf8(read(&autoplay)?).map_err(|_| "autoplay is not text".to_string())?;
+            let frames = text
+                .lines()
+                .find_map(|l| l.strip_suffix(" end"))
+                .ok_or("autoplay has no `N end` line")?
+                .to_string();
+            args.extend(["--frames".into(), frames, "--input".into(), autoplay.display().to_string()]);
+        }
+    }
     let mut options: BTreeMap<&str, &str> = BTreeMap::new();
     let mut pairs = args.chunks_exact(2);
     for pair in &mut pairs {
-        let known = ["--bundle", "--worker", "--shaders", "--frames", "--input", "--extent", "--dump-last"];
+        let known =
+            ["--bundle", "--worker", "--shaders", "--frames", "--input", "--extent", "--dump-last", "--scene"];
         if !known.contains(&pair[0].as_str()) || options.insert(&pair[0], &pair[1]).is_some() {
             return Err(format!("{}: not an option, or given twice", pair[0]));
         }
@@ -114,16 +140,29 @@ fn run() -> Result<(), String> {
     };
 
     let index = Index::decode(&read(&bundle.join("scene.ludus"))?).map_err(|e| format!("scene.ludus: {e}"))?;
-    let (scene, mut worker) = spawn_worker(&WorkerOptions {
-        worker: Path::new(need("--worker")?),
-        shaders: Path::new(need("--shaders")?),
-        assets: &bundle.join("assets"),
-        width,
-        height,
-        scene_limit: 64 << 20,
-        dump_last: options.get("--dump-last").map(PathBuf::from),
-    })
-    .map_err(|e| e.to_string())?;
+    let (scene, mut worker) = match options.get("--scene").copied() {
+        // Started by the system: the scene channel is already open.
+        Some("stdin") => {
+            use std::os::fd::AsFd;
+            let fd = std::io::stdin().as_fd().try_clone_to_owned().map_err(|e| e.to_string())?;
+            let scene = ludus::Scene::connect(std::os::unix::net::UnixStream::from(fd)).map_err(|e| e.to_string())?;
+            (scene, None)
+        }
+        Some(_) => return Err("--scene takes stdin".into()),
+        None => {
+            let (scene, child) = spawn_worker(&WorkerOptions {
+                worker: Path::new(need("--worker")?),
+                shaders: Path::new(need("--shaders")?),
+                assets: &bundle.join("assets"),
+                width,
+                height,
+                scene_limit: 64 << 20,
+                dump_last: options.get("--dump-last").map(PathBuf::from),
+            })
+            .map_err(|e| e.to_string())?;
+            (scene, Some(child))
+        }
+    };
 
     let clock = if frames.is_some() { Clock::Stepped } else { Clock::Wall };
     let mut game = Game::open(scene, &index, clock).map_err(|e| e.to_string())?;
@@ -171,9 +210,11 @@ fn run() -> Result<(), String> {
     let (presented, shown) = game.quit().map_err(|e| e.to_string())?;
     println!("presented {presented}");
     println!("shown {shown}");
-    let status = worker.wait().map_err(|e| e.to_string())?;
-    if !status.success() {
-        return Err(format!("the worker ended with {status}"));
+    if let Some(worker) = worker.as_mut() {
+        let status = worker.wait().map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err(format!("the worker ended with {status}"));
+        }
     }
     Ok(())
 }

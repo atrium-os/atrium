@@ -9,6 +9,7 @@ description = "Ludus real-time renderer: the scene worker's layer 2, over a smal
 [dependencies]
 ash             = "0.38"
 aqueduct        = { path = "../aqueduct" }
+atrium-fdpass   = { path = "../atrium-fdpass" }
 fresco-3d       = { path = "../fresco-3d" }
 fresco-protocol = { path = "../fresco-protocol" }
 libc            = "0.2"

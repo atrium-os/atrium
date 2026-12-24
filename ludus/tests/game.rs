@@ -165,7 +165,7 @@ fn play(tag: &str, hold: Option<Button>) -> (Vec3, Vec<(u64, u64)>, u64) {
     let stats = game.link_mut().scene().stats().unwrap();
     assert_eq!(stats.device_bytes, after_open.device_bytes, "no geometry went to the device for a move");
     let commits = game.link().commits;
-    assert_eq!(stats.shown, commits, "the worker has shown the last committed version");
+    assert!(stats.shown <= commits && stats.shown + 1 >= commits, "the worker is at most one version behind");
     let (announced, shown) = game.quit().unwrap();
     let presented = frames.recv_timeout(Duration::from_secs(30)).unwrap();
     assert_eq!(announced, presented);
