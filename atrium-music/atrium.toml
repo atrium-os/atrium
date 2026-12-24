@@ -12,7 +12,9 @@ name        = "Music"
 version     = "0.1.0"
 entry       = "bin/atrium-music"
 # `music` in Music's console: songs, artists, refused, forget (music.md §17).
-commands    = ["bin/music"]
+# atrium-music-worker is the window's helper (Opifex installs helpers named
+# here); run by hand it has no song or socket and exits.
+commands    = ["bin/music", "bin/atrium-music-worker"]
 description = "Your songs by artist and album, from your Music folder."
 icon        = "playlist"
 
