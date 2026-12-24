@@ -1568,6 +1568,21 @@ Shankar chose first-boot restore with all three recommended answers of
   and marks the superblock dirty, so the next commit writes it under the
   HMAC. The kernel never reads it: only arcad's `VK_OPEN_RECOVERY` will
   (B4c, first-boot setup only).
+- **Review (2026-12-24) taken in.** B4b-M1, a disk shared by two people:
+  the slot carries the recovery key's fingerprint at 160..192, in the
+  clear and under the MAC, and the kernel replaces only the type 4 slot
+  with the same fingerprint, else takes an unused slot, else ENOSPC (the
+  answer says the disk has no room for another person's recovery key and
+  restores on this computer only). A recovery key change replaces that
+  person's slot by fingerprint. B4b-M2: SET_RK_SLOT and the older
+  CLEAR_RECOVERY now take only a directory, so they always run under the
+  flush gate the commit takes: no commit sees a slot half copied, and two
+  calls can't choose one empty slot. The kernel refuses a slot whose fixed
+  fields aren't version 1's (no KDF, no flags, version 1, zeros after the
+  fingerprint). The disk item GK_ADOPT reads is the requesting user's own
+  (any of their personas, the disk's uuid, group 0): a Personal adoption
+  may read the disk's key from Work's items. The VM check adopts one disk
+  for two users.
 - **Tests (host).** arcad `horreum` (the slot opens its own volume only,
   every flipped byte, a seal without K_auth), `volume` (the slot in the
   answer opens the disk's key from the keyring, not with the passcode),

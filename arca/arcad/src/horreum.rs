@@ -214,6 +214,11 @@ const S_TAG: usize = 96;
 const S_MAC: usize = 112;
 /// `credential_id` (format.h): the volume key's id, as for type 3.
 const S_CRED: usize = 144;
+/// The recovery key's fingerprint, in the clear (under the MAC): the kernel
+/// keeps one type 4 slot per recovery key, so people sharing a disk each
+/// keep theirs (review B4b-M1).
+const S_FPR: usize = 160;
+const S_END: usize = 192;
 
 fn slot_key(shared: &[u8; 32], eph_pk: &[u8; 32], rec_pub: &[u8; 32]) -> Result<LockedBuf, Error> {
     let mut salt = [0u8; 64];
@@ -251,7 +256,8 @@ fn slot_mac(k_auth: &[u8], slot: &[u8], uuid: &[u8; 16]) -> Result<[u8; MAC_LEN]
 /// A type 4 slot: the volume key `vk` of volume `uuid` (key id `key_id`)
 /// sealed to `rec_pub` and MAC'd under `k_auth`. Layout: type 4 | 0 |
 /// flags 0 | version u32 | ephemeral key 32 | nonce 24 | ciphertext 32 |
-/// tag 16 | mac 32 | credential_id = key id 16 | zeros.
+/// tag 16 | mac 32 | credential_id = key id 16 | recovery key fingerprint
+/// 32 | zeros.
 pub fn make_vk_slot(vk: &[u8], uuid: &[u8; 16], key_id: &[u8; 16], rec_pub: &[u8; 32], k_auth: &[u8]) -> Result<[u8; SLOT_LEN], Error> {
     if vk.len() != 32 || k_auth.len() != 32 {
         return Err(Error::BadInput("slot"));
@@ -272,6 +278,7 @@ pub fn make_vk_slot(vk: &[u8], uuid: &[u8; 16], key_id: &[u8; 16], rec_pub: &[u8
     getrandom::getrandom(&mut s[S_NONCE..S_NONCE + 24]).map_err(io::Error::other)?;
     s[S_CT..S_CT + 32].copy_from_slice(vk);
     s[S_CRED..S_CRED + 16].copy_from_slice(key_id);
+    s[S_FPR..S_END].copy_from_slice(&fingerprint(rec_pub));
     let cipher = XChaCha20Poly1305::new_from_slice(key.as_ref()).map_err(|_| Error::Corrupt("key length"))?;
     let nonce = *XNonce::from_slice(&s[S_NONCE..S_NONCE + 24]);
     let tag = cipher
@@ -290,7 +297,7 @@ pub fn open_vk_slot(slot: &[u8], uuid: &[u8; 16], key_id: &[u8; 16], recovery: &
     if slot.len() != SLOT_LEN || slot[0] != SLOT_TYPE || slot[1..S_VER] != [0, 0, 0] || slot[S_VER..S_VER + 4] != SLOT_VERSION.to_le_bytes() {
         return Err(Error::Corrupt("not a recovery-key slot"));
     }
-    if slot[S_CRED..S_CRED + 16] != key_id[..] || slot[S_CRED + 16..].iter().any(|&b| b != 0) {
+    if slot[S_CRED..S_CRED + 16] != key_id[..] || slot[S_END..].iter().any(|&b| b != 0) {
         return Err(Error::Corrupt("recovery-key slot"));
     }
     let k_auth = backup_auth(recovery)?;
@@ -301,6 +308,9 @@ pub fn open_vk_slot(slot: &[u8], uuid: &[u8; 16], key_id: &[u8; 16], recovery: &
     let rec: [u8; 32] = recovery.as_bytes().try_into().map_err(|_| Error::BadInput("recovery key length"))?;
     let sk = X25519Secret::from(rec);
     let rec_pub = X25519Public::from(&sk).to_bytes();
+    if slot[S_FPR..S_END] != fingerprint(&rec_pub) {
+        return Err(Error::Unsealed);
+    }
     let eph_pk: [u8; 32] = slot[S_EPH..S_EPH + 32].try_into().map_err(|_| Error::Corrupt("slot"))?;
     let shared = sk.diffie_hellman(&X25519Public::from(eph_pk));
     if !shared.was_contributory() {
@@ -400,6 +410,8 @@ mod tests {
         let s = make_vk_slot(&[0x33; 32], &DISK, &[4; 16], &pubkey(&r), k.as_ref()).unwrap();
         assert_eq!(s[0], 4);
         assert_eq!(s[144..160], [4; 16], "credential_id names the volume key");
+        assert_eq!(s[160..192], fingerprint(&pubkey(&r)), "the kernel tells people's slots apart by it");
+        assert!(s[192..].iter().all(|&b| b == 0) && s[1..4] == [0, 0, 0] && s[4..8] == 1u32.to_le_bytes(), "the fields the kernel checks");
         assert!(!s.windows(32).any(|w| w == [0x33; 32]));
         assert_eq!(open_vk_slot(&s, &DISK, &[4; 16], &r).unwrap().as_ref(), &[0x33; 32]);
         assert!(matches!(open_vk_slot(&s, &DISK, &[4; 16], &rec(8)), Err(Error::Unsealed)));

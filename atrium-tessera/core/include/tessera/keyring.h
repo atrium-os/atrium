@@ -127,12 +127,13 @@ struct tessera_ioc_group_adopt {
 #define TESSERA_IOC_GROUP_ADOPT  _IOW('T', 13, struct tessera_ioc_group_adopt)
 
 /* Keep a recovery-key slot (type TESSERA_KEY_SLOT_RECOVERY_KEY, backup.md
- * §15 B4b) on a sealed backup disk: it replaces the volume's type 4 slot,
- * or takes the first unused one, in the in-core superblock; the next
- * commit writes it under the HMAC. The slot must name the volume's key id
- * (credential_id = master_key_id). Unjailed root, as GROUP_ADOPT.
- * EINVAL: not a sealed backup volume or not such a slot; EROFS: read-only
- * mount; ENOSPC: every slot is in use. */
+ * §15.6) on a sealed backup disk, on its root directory: it replaces the
+ * type 4 slot with the same recovery key fingerprint (bytes 160..192), or
+ * takes the first unused slot, in the in-core superblock; the next commit
+ * writes it under the HMAC. The slot must be arcad's version 1 layout and
+ * name the volume's key id (credential_id = master_key_id). Unjailed root,
+ * as GROUP_ADOPT. EINVAL: not a sealed backup volume or not such a slot;
+ * EROFS: read-only mount; ENOSPC: no slot left for another recovery key. */
 #define TESSERA_IOC_SET_RK_SLOT  _IOW('T', 14, uint8_t[256])
 
 /* Scrub (E4.7, tessera-encryption.md §13.1): make deleted file contents

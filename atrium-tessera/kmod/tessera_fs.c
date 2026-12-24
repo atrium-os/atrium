@@ -37307,28 +37307,48 @@ tessera_vop_ioctl_impl(struct vop_ioctl_args *ap)
 		    a->suite, a->key_uuid));
 	}
 	case TESSERA_IOC_SET_RK_SLOT: {
+		/* On the root directory only, so it runs under the flush gate
+		 * (tessera_vop_ioctl gates VDIR calls): no commit snapshots the
+		 * superblock while a slot is chosen and copied, and two calls
+		 * can't take the same empty slot. */
 		const tessera_key_slot_t *in =
 		    (const tessera_key_slot_t *)ap->a_data;
+		const uint8_t *raw = (const uint8_t *)ap->a_data;
 		_Static_assert(sizeof(tessera_key_slot_t) == 256,
 		    "TESSERA_IOC_SET_RK_SLOT carries one 256-byte slot");
+		if (vp->v_type != VDIR)
+			return (ENOTDIR);
 		if (tmp_->seal == NULL ||
 		    (tmp_->sb.incompat_flags & TESSERA_INCOMPAT_SEALED) == 0 ||
-		    (tmp_->sb.feature_flags & TESSERA_FEATURE_BACKUP) == 0 ||
-		    in->slot_type != TESSERA_KEY_SLOT_RECOVERY_KEY ||
+		    (tmp_->sb.feature_flags & TESSERA_FEATURE_BACKUP) == 0)
+			return (EINVAL);
+		/* The fixed fields of arcad's version 1 layout (backup.md
+		 * §15.6): type 4, no KDF, no flags, version 1, credential_id
+		 * the volume key's id, then the recovery key's fingerprint at
+		 * 160..192 and zeros. The kernel can't check the seal. */
+		static const uint8_t zero64[64];
+		if (in->slot_type != TESSERA_KEY_SLOT_RECOVERY_KEY ||
+		    in->kdf_algorithm != 0 || in->flags != 0 ||
+		    in->kdf_iterations != 1 ||
 		    memcmp(in->credential_id, tmp_->sb.master_key_id,
-		    sizeof(in->credential_id)) != 0)
+		    sizeof(in->credential_id)) != 0 ||
+		    memcmp(raw + 192, zero64, 64) != 0)
 			return (EINVAL);
 		if ((vp->v_mount->mnt_flag & MNT_RDONLY) != 0 ||
 		    tmp_->inode_tree == NULL)
 			return (EROFS);
+		/* One slot per recovery key: a person's again replaces theirs,
+		 * another person's takes an unused slot. */
 		int at = -1;
 		for (int i = 0; i < 8; i++) {
-			uint8_t t = tmp_->sb.key_slots[i].slot_type;
-			if (t == TESSERA_KEY_SLOT_RECOVERY_KEY) {
+			const uint8_t *k =
+			    (const uint8_t *)&tmp_->sb.key_slots[i];
+			if (k[0] == TESSERA_KEY_SLOT_RECOVERY_KEY &&
+			    memcmp(k + 160, raw + 160, 32) == 0) {
 				at = i;
 				break;
 			}
-			if (t == 0 && at < 0)
+			if (k[0] == 0 && at < 0)
 				at = i;
 		}
 		if (at < 0)
@@ -37395,6 +37415,9 @@ tessera_vop_ioctl_impl(struct vop_ioctl_args *ap)
 		return (0);
 	}
 	case TESSERA_IOC_CLEAR_RECOVERY: {
+		/* On a directory, under the flush gate, as SET_RK_SLOT. */
+		if (vp->v_type != VDIR)
+			return (ENOTDIR);
 		if (tmp_->seal == NULL ||
 		    (tmp_->sb.incompat_flags & TESSERA_INCOMPAT_SEALED) == 0)
 			return (EINVAL);

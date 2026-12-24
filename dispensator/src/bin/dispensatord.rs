@@ -3224,6 +3224,9 @@ mod run {
                     // descriptor is ours.
                     if unsafe { libc::ioctl(dir.as_raw_fd(), TESSERA_IOC_SET_RK_SLOT, slot.as_mut_ptr()) } != 0 {
                         let e = std::io::Error::last_os_error();
+                        if e.raw_os_error() == Some(libc::ENOSPC) {
+                            return (mstatus::FAILED, format!("backed up, but {name} has no room for another person's recovery key, so it restores on this computer only"));
+                        }
                         return (mstatus::FAILED, format!("backed up, but {name} can't yet open with the recovery key: {e}"));
                     }
                     if let Err(e) = dispensator::sealed::keep_envelope(&dir, group, &rs.envelope).and_then(|()| dir.sync_all()) {
