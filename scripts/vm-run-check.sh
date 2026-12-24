@@ -220,6 +220,7 @@ check "doomed's build is installed" "1" "$(V "test -d /var/lib/atrium/apps/dev.a
 check "and granted" "1" "$(V "grep -c 'dev.alice.doomed.org.example.hello' /var/db/atrium/alice/policy.toml 2>/dev/null | grep -c '[1-9]'")"
 sleep 8                 # the app's list shows doomed (after Scratch)
 press 130 140
+press 562 19            # the Overview tab (Run's was left open)
 press 377 374           # Delete workspace…
 press 362 210           # Delete, in the card over Uses (a press)
 i=0; while [ $i -lt 30 ] && V "test -d /var/lib/atrium/apps/dev.alice.doomed.org.example.hello"; do sleep 2; i=$((i+2)); done

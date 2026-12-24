@@ -188,7 +188,7 @@ press 130 192            # proj (Scratch, other, proj)
 shot ide-2
 press 377 402            # Delete workspace… (under two uses rows)
 shot ide-3
-press 347 424            # Delete (a press)
+press 362 210            # Delete, in the card over Uses (a press)
 i=0; while [ $i -lt 30 ] && V "test -d $W/proj"; do sleep 2; i=$((i+2)); done
 shot ide-4
 check "proj is gone" "" "$(V "ls -d $W/proj 2>/dev/null")"
