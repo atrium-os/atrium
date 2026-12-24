@@ -807,12 +807,34 @@ reads from the device with no copy is M4's. The worker looks at the
 compositor's events only when it presents, so a window closed under an
 idle game is noticed at the next frame. frescod gives no answer at all to
 an embed request from a uid that may not bind, and the caller sees only a
-timeout: worth making loud. The game takes the player's keys from its
-window (arrow keys, W A S D, space) but no gate presses one yet.
+timeout: worth making loud.
 
-Still owed for M3, in order: a key pressed at the compositor moving the
-ball; then a HUD, sound and a save; and the supervisor's job moved into
-the system.
+**Keys and a heads-up line** (same gate, run 2026-12-24 at `e1258ec`:
+10 ok on the host, 15 in the guest). In the display run no script presses
+a button. The supervisor, as the seat's pointer and keyboard on the
+headless compositor's input socket, clicks the second game's window and
+holds the right arrow; the game reads keys from its own window each frame
+(arrow keys, W A S D and space by HID usage, `ludus-yard/src/window.rs`)
+and lets go when the supervisor does. The ball ended at x 2.1978, as it
+does on a development host with the same key held over the same frames,
+so the key reached the game and nothing else moved the ball. The game
+also draws a line of its own above the scene, ordinary app drawing in its
+own window ("Ludus yard   ball +0.0 m", rewritten only when it changes):
+on the kept screens both games' lines match with both showing, and 159
+pixels of the survivor's line were rewritten after the ball moved, to
+"+2.2 m". With the copy to the compositor in the loop the worker showed
+219 frames for 229 commits; the last commit was shown.
+
+Still owed for M3: sound, a save, and the supervisor's job moved into the
+system. A save needs the last of these first: the gate starts a game on
+Portcullis's one-shot lane, which has no lasting app data, and a game
+started the ordinary way has nobody to hand it a scene channel yet. The
+owning service is Limen, which already starts a provider for an app,
+gives it an embed-only compositor connection and binds its window into
+the app's; its web-island request already makes a private socket pair
+between a parent and a fixed engine (limen.md §4). A `scene` role there,
+which also passes the parent's installed `assets/` to the worker, is the
+generic primitive; nothing for it belongs in portcullisd.
 
 ## 10. Where it will not work
 
