@@ -385,7 +385,7 @@ disposable_test() {
         navigator-ui) gate=navigator-ui-vm.sh ;;
         navigator-live) gate=navigator-live-vm.sh ;;
         mail) gate=mail-vm-check.sh ;;
-        ludus) gate=ludus-guest-vm.sh ;;
+        ludus) gate=ludus-guest-vm.sh; DISPOSABLE_GROW="${DISPOSABLE_GROW:-6G}" ;;
         *) die "usage: $0 test sheets|navigator-ui|navigator-live|mail|ludus [gate arguments]" ;;
     esac
     shift
@@ -423,6 +423,11 @@ PY
     trap 'exit 130' INT
     trap 'exit 143' TERM
     clone_raw "$base/vm.raw" "$VMDIR/vm.raw" || die "clone base raw"
+    # A gate that installs packages in the guest can ask for a larger
+    # clone; the guest grows its own root into the space.
+    if [ -n "${DISPOSABLE_GROW:-}" ]; then
+        truncate -s "+$DISPOSABLE_GROW" "$VMDIR/vm.raw" || die "grow the clone"
+    fi
     ln -s "$base/sysroot" "$VMDIR/" || die "link sysroot"
     boot
     wait_ssh

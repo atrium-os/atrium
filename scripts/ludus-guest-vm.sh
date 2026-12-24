@@ -60,6 +60,15 @@ vulkan='ls /usr/local/lib/libvulkan.so.1 >/dev/null 2>&1 && ls /usr/local/share/
 drivers=$(vssh "$vulkan" || true)
 if [ -z "$drivers" ]; then
     echo "  no Vulkan in the guest; installing the software one from packages"
+    # The packages need about 2.5 GiB. If the disk is larger than its
+    # partitions (cloud-vm.sh grows a disposable clone), take the space.
+    vssh 'disk=$(gpart show | awk "/^=>/ { print \$4; exit }")
+        gpart recover "$disk"
+        part=$(gpart show "$disk" | awk "/freebsd-ufs/ { i = \$3 } END { print i }")
+        gpart resize -i "$part" "$disk" && growfs -y /
+        df -m /' >"$evidence/grow.log" 2>&1 || true
+    free=$(vssh 'df -m / | awk "NR == 2 { print \$4 }"' || echo 0)
+    [ "${free:-0}" -ge 3000 ] || gate_abort "the guest has ${free:-0} MiB free; the packages need 3000 (see $evidence/grow.log)"
     vssh 'env ASSUME_ALWAYS_YES=yes timeout 600 pkg install -y vulkan-loader mesa-devel' >"$evidence/pkg.log" 2>&1 || true
     drivers=$(vssh "$vulkan" || true)
 fi
