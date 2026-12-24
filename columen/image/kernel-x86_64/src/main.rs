@@ -903,9 +903,12 @@ fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
                 // above every device's: the kernel is told the time,
                 // looks at the deadlines the core keeps, and the
                 // controller is told.
+                // Whether it fired is asked before the time is read:
+                // one that fires between the two is not early.
+                let fired = local.hw.timer_fired();
                 let now = local.hw.time();
                 shared.booted.kernel.advance(now);
-                let timed = if local.hw.timer_fired() {
+                let timed = if fired {
                     let ended = shared.booted.kernel.expire(local.number, &mut local.hw);
                     local.hw.handled();
                     // What it cost is counted for the core, as where
@@ -1862,8 +1865,12 @@ fn finish(local: &mut Local) -> ! {
     let early = {
         let cores = u32::try_from(local.facts.processors).unwrap_or(u32::MAX);
         local.lock().ok().map(|shared| {
-            (0..cores).fold(0u64, |sum, core| {
-                sum.saturating_add(shared.booted.kernel.early(core).unwrap_or(u64::MAX))
+            (0..cores).fold((0u64, 0u64), |(sum, most), core| {
+                let k = &shared.booted.kernel;
+                (
+                    sum.saturating_add(k.early(core).unwrap_or(u64::MAX)),
+                    most.max(k.early_by(core).unwrap_or(u64::MAX)),
+                )
             })
         })
     };
@@ -1919,10 +1926,20 @@ fn finish(local: &mut Local) -> ! {
             }
             serial.text(" no more\n");
         }
-        if let Some(early) = early {
+        if let Some((early, by)) = early {
             serial.text("columen: TEST ");
             serial.decimal(early);
-            serial.text(" interrupts of a timer came before the count it was set for\n");
+            serial.text(" interrupts of a timer came before the count it was set for, by ");
+            serial.decimal(by);
+            serial.text(" counts at most\n");
+            // A hypervisor's timer may come a little early. A timer
+            // at a wrong rate comes early by a part of the wait.
+            let much = local.facts.time.map_or(0, |(hz, _)| hz / 4096);
+            if by > much {
+                serial.text("columen: TEST FAILED a timer came early by more than a 4096th of a second\n");
+            } else {
+                serial.text("columen: TEST no timer came early by more than a 4096th of a second\n");
+            }
         }
     }
     serial.text("columen: the first program left the core\n");

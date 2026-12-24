@@ -4105,6 +4105,16 @@ Review of 2de36fe (no High). Asked for and built:
     but is the sum bounded by the handling time?), and the
     reviewer's owed count of timer interrupts with nothing due,
     which now has fires that are meant.
+  - **The early count failed under KVM (mine, 2026-12-25; not
+    reviewed).** At eede774 two of three KVM runs counted 1 to 3
+    early timer interrupts (TSC-deadline images only) where the
+    boot test wanted none; three runs at 49fec04 had none, by
+    luck. Not a wrong rate: the waiting loop read the time
+    before asking whether the timer fired (fixed), and a
+    hypervisor may deliver a little early. The test now wants
+    none early by more than a 4096th of a second (`EARLY_BY`).
+    Lesson: three clean runs were not enough to call a count of
+    nought a property.
   - **Interrupt time counted (mine, 2026-12-25; shape reviewed
     before, the build not).** A word for each core and one for
     each handler, counted from where the lock is taken (the

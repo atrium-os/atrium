@@ -4225,6 +4225,17 @@ left out as before.
   register holds ahead (below) would be counted too; no test waits a minute.
   Under KVM on the box (49fec04, three runs): nought in every image, the
   measured rate 61,022,017, 61,023,128 and 61,022,213.
+  **Nought was the wrong thing to want.** At eede774 two of three runs under
+  KVM counted 1 to 3 early interrupts in the images whose timer is set by a
+  count of the time counter (none where it counts down), and the boot test
+  failed on them. Two causes, neither a wrong rate: the image's waiting loop
+  read the time before it asked whether the timer had fired (one that fired
+  between the two looked early; it asks first now), and a hypervisor may
+  deliver a timer a little before its count. So each core also keeps by how
+  much the earliest came early (`EARLY_BY`, `Kernel::early_by`), the image
+  says count and amount, and what the boot test wants is that none came early
+  by more than a 4096th of a second: the half-rate plant is early by
+  thousandths of a second.
 - **Setting it.** `Machine::timer` reads the counter, takes what lies between
   now and the count that is meant, and writes `once_count`: that times the
   rate, rounded up and one more, so that the interrupt comes at the count or
