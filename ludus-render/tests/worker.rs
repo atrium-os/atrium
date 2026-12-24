@@ -141,6 +141,7 @@ fn three_hundred_frames_of_moving_models_over_one_connection() {
         let config = Config { token, generation: 3, grant: 1 << 20, assets: Some(assets) };
         serve(worker, config, &mut renderer, |version, frame| {
             last = Some((version, frame.colour.clone(), frame.visibility.clone()));
+            Ok(())
         })
         .unwrap();
         last_tx.send(last).unwrap();

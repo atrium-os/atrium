@@ -10,6 +10,11 @@
 //! started it. It waits there for `START <token> <generation> <scene bytes>
 //! <assets|none>`, takes the assets directory as a passed descriptor after
 //! answering `SEND_ASSETS`, and answers `READY <adapter>` once it can draw.
+//! With a sixth word, `display`, it also asks `SEND_DISPLAY` for a connection
+//! to the compositor, opens a window there that waits to be embedded in its
+//! owner's, and says `EMBED <token>` before `READY`: whoever started it
+//! binds that token to the owner's window. Each frame then goes to that
+//! window (ludus_render::display).
 //!
 //! `--shaders` is the directory `shaders/build.sh` wrote its `.spv` files
 //! to. `--dump-last` writes the last presented frame when the owner quits:
@@ -23,6 +28,7 @@ use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 
+use ludus_render::display::Display;
 use ludus_render::vulkan::Vulkan;
 use ludus_render::worker::{serve, Config};
 use ludus_render::{Renderer, Shaders};
@@ -49,6 +55,7 @@ struct Start {
     generation: u64,
     grant: usize,
     assets: Option<OwnedFd>,
+    display: Option<OwnedFd>,
 }
 
 /// How long the supervisor may take over each step of the start.
@@ -76,8 +83,10 @@ fn start_from(mut control: &UnixStream) -> io::Result<Start> {
     }
     let line = std::str::from_utf8(&line).map_err(|_| err("start line is not text"))?;
     let words: Vec<&str> = line.split(' ').collect();
-    let ["START", token, generation, grant, assets] = words.as_slice() else {
-        return Err(err("expected START"));
+    let (token, generation, grant, assets, display) = match words.as_slice() {
+        ["START", token, generation, grant, assets] => (token, generation, grant, assets, false),
+        ["START", token, generation, grant, assets, "display"] => (token, generation, grant, assets, true),
+        _ => return Err(err("expected START")),
     };
     if token.len() != 32 || !token.bytes().all(|c| c.is_ascii_hexdigit()) {
         return Err(err("bad token"));
@@ -93,7 +102,13 @@ fn start_from(mut control: &UnixStream) -> io::Result<Start> {
         }
         _ => return Err(err("expected assets or none")),
     };
-    Ok(Start { token, generation, grant, assets })
+    let display = if display {
+        control.write_all(b"SEND_DISPLAY\n")?;
+        Some(atrium_fdpass::recv_fd(control.as_raw_fd())?)
+    } else {
+        None
+    };
+    Ok(Start { token, generation, grant, assets, display })
 }
 
 fn main() -> io::Result<()> {
@@ -162,10 +177,11 @@ fn main() -> io::Result<()> {
                 generation: need("--generation")?.parse().map_err(|_| err("bad generation"))?,
                 grant: need("--scene-limit")?.parse().map_err(|_| err("bad scene limit"))?,
                 assets,
+                display: None,
             }
         }
     };
-    let Start { token, generation, grant, assets } = start;
+    let Start { token, generation, grant, assets, display } = start;
     let (width, height) = match opts.get("--extent") {
         None => (1280, 720),
         Some(extent) => {
@@ -207,6 +223,16 @@ fn main() -> io::Result<()> {
         renderer.device().name()
     };
     eprintln!("ludus-worker: adapter: {adapter}");
+    let mut display = match display {
+        None => None,
+        Some(socket) => {
+            let (display, embed) = Display::open(UnixStream::from(socket), width, height, generation)?;
+            if let Some(mut control) = supervised.as_ref() {
+                writeln!(control, "EMBED {:032x}", u128::from_be_bytes(embed))?;
+            }
+            Some(display)
+        }
+    };
     if let Some(mut control) = supervised.as_ref() {
         writeln!(control, "READY {adapter}")?;
     }
@@ -216,6 +242,10 @@ fn main() -> io::Result<()> {
     serve(stream, Config { token, generation, grant, assets }, &mut renderer, |_, frame| {
         if keep {
             last = Some(frame.colour.clone());
+        }
+        match display.as_mut() {
+            Some(display) => display.present(&frame.colour),
+            None => Ok(()),
         }
     })?;
     if let (Some(path), Some(colour)) = (opts.get("--dump-last"), last) {

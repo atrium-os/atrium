@@ -965,6 +965,7 @@ dependencies = [
  "ash",
  "atrium-fdpass",
  "fresco-3d",
+ "fresco-client",
  "fresco-protocol",
  "libc",
 ]
