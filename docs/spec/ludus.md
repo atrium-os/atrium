@@ -1121,7 +1121,15 @@ is its root, and the CPU backend draws with one thread for each whole
 processor the share covers, at least one. `--cpu-share PERCENT` states it by
 hand. The gate gives the executor `cpu = 200` and the worker `cpu = 100`
 again, and checks that every executor said two threads and that no frame of
-the launched game took a second. Not yet run on a guest.
+the launched game took a second.
+
+Run on 2026-12-24 at `fd3948b`: 12 host and 31 guest checks ok, host load
+1.1 to 2.9. Every executor said `cpu share 200%: drawing with 2 thread(s)`
+under `pcpu:deny=200`; workers and games ran under `pcpu:deny=100`. Frame
+medians were 180 ms (two threads, against 108 ms with four), 95th
+percentiles 185 to 207 ms, and the longest frame of any play 437 ms. Game B
+beside game A no longer has a tail (95th 187 ms): two executors of two
+threads fit four processors.
 
 Three things the first runs found, which any bundle of this kind will meet:
 Opifex installs no program a manifest does not name (the executor names its
