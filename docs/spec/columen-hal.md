@@ -4697,7 +4697,9 @@ Kernel spec §4.3a, core spec §4j.
   own test pins that no header with a kernel's mark is a program's. The
   three-core walk has a busy signaller, compares the flag after every step,
   and counts receives ended by a signal from the receiver's own core and
-  callers met while bits waited; both must be seen. Kernel logic only: run on
+  callers met while bits waited; both must be seen. Planted faults: 15 of 15
+  found (bits always first, in the model, in the kernel and in both at once;
+  each place the flag is set or cleared). Kernel logic only: run on
   the software machine, not again under KVM.
 
 ## 11. How it is checked
