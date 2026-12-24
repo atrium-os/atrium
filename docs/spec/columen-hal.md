@@ -4548,6 +4548,10 @@ Kernel spec §6.1.3 "As built", core spec §4i.
   through one and heard through the other) and `buffer-taken-back` (after a
   revoke of the frame the thread has no buffer). Smoke boot 193 checks, under
   Vaahana's software machine in the cloud.
+- Under KVM (b3b2315b, the box, three runs, 193 of 193 each;
+  `committed-b3b2315b/`): the three cases pass in every image that runs the
+  program. The box was loaded (about 6), so no timing is taken from these
+  runs.
 
 ## 11. How it is checked
 
