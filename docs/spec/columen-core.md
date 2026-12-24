@@ -1089,7 +1089,7 @@ them (`ENDLESS` in the core's block, `Kernel::endless_on`, kept where a context
 is configured and where it goes, compared with the model's count after every
 step of every walk).
 
-### 4g. The page the kernel publishes (C-T-10, 2026-12-24)
+## 4g. The page the kernel publishes (C-T-10, 2026-12-24)
 
 One frame is the kernel's own: the rate page (kernel spec §8.1). `Boot::published`
 names 64 bytes for its header and a page; `Kernel::boot` zeroes the page, makes a
