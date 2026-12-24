@@ -1202,6 +1202,15 @@ refuses unless `/atrium` is a root-owned folder others can't write
 (a reserved name, so the tmpfs hides nothing); and when an app's entry
 ends, its console jail is removed before the app's (a `/dev` still mounted
 after that is logged as a bug).
+Checked 2026-12-24 (run 7, 59520c2e2): `vm-console-check.sh` 52/0, with
+automount 70/0, Clock 28/0 and `arca-vm-test.sh` 144/0 on the tmpfs change
+(runs 5-6). As the app's uid, `mv /atrium` gets "Device busy" and a link in
+it "Permission denied". Root in the app's jail and in its console jail is
+refused a tmpfs mount ("Operation not permitted"); jls's two names for the
+flag disagree on these classed jails (`allow.mount` and `allow.nomount`
+both read as set), so the check asks by mounting. Still seen: teardown's
+first pass leaves something for ~100 ms after the app restarts (logged as
+"BUG?"; it clears).
 
 ### 14.1 Who may choose and see (built)
 
