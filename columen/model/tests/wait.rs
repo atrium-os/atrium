@@ -2007,3 +2007,207 @@ fn a_receiver_listens_to_its_bound_notification() {
     assert_eq!(s.answer(b), Some(Err(Error::EmptySlot)));
     assert!(s.wait_of(b).is_none() && s.waiter_of(n) == Some(a));
 }
+
+/// A server with no SchedContext runs on its caller's (kernel spec
+/// §6.2): lent at the meeting, back when the Reply object lets the
+/// caller go, however that comes about.
+#[test]
+fn a_passive_server_runs_on_its_callers_time() {
+    let time = |w: &W, i: u16| w.s.cap(w.at(i)).unwrap().unwrap().obj;
+    let start = || {
+        let mut w = world();
+        // B waits to receive, and then has its time taken: passive.
+        w.recv(w.b).unwrap();
+        w.s.unbind_sched(w.at(1)).unwrap();
+        w.s.check().unwrap();
+        w
+    };
+    let w = start();
+    let (a, b, c) = (w.a, w.b, w.c);
+    let (ta, tb, tc) = (time(&w, 0), time(&w, 1), time(&w, 2));
+    assert!(w.s.sched_of(b).is_none() && w.s.sched_of(a) == Some(ta));
+
+    // The call meets it: the caller's time is the server's, which can
+    // run; the caller has none and waits.
+    let mut met = start();
+    met.call(a, VIA_A, &[]).unwrap();
+    met.s.check().unwrap();
+    assert_eq!((met.s.sched_of(a), met.s.sched_of(b)), (None, Some(ta)));
+    assert_eq!(met.s.lent_of(ta), Some((1, w.reply)));
+    assert_eq!(met.s.lent_through(w.reply), Some(ta));
+    assert!(met.s.can_run(b) && !met.s.can_run(a));
+
+    // The answer brings it back.
+    let mut s = met.s.clone();
+    s.reply(root(REPLY), &[]).unwrap();
+    s.check().unwrap();
+    assert_eq!((s.sched_of(a), s.sched_of(b)), (Some(ta), None));
+    assert!(s.lent_of(ta).is_none() && s.lent_through(w.reply).is_none());
+    assert!(s.can_run(a) && !s.can_run(b));
+
+    // So does every other end of the call: the caller suspended, the
+    // Reply object's last capability gone, the caller's deadline.
+    let mut s = met.s.clone();
+    s.suspend(root(A)).unwrap();
+    s.check().unwrap();
+    assert_eq!((s.sched_of(a), s.sched_of(b)), (Some(ta), None));
+    let mut s = met.s.clone();
+    s.delete(root(REPLY), BIG).unwrap();
+    s.check().unwrap();
+    assert_eq!((s.sched_of(a), s.sched_of(b)), (Some(ta), None));
+    assert_eq!(s.answer(a), Some(Err(Error::PeerGone)));
+
+    // The server answers and receives again, as `ReplyRecv` does: a
+    // caller that waits meanwhile is met, and lends in its turn.
+    // A thread that lacks only time may make that receive.
+    let mut q = met.s.clone();
+    q.call(c, slot(w.bx, VIA_C), &[], &[], Accept::ANY, BIG).unwrap();
+    q.reply(root(REPLY), &[]).unwrap();
+    assert_eq!((q.sched_of(a), q.sched_of(b)), (Some(ta), None));
+    q.recv(b, root(EP), root(REPLY), &[], Accept::ANY, BIG).unwrap();
+    q.check().unwrap();
+    assert_eq!((q.sched_of(c), q.sched_of(b)), (None, Some(tc)));
+    assert_eq!(q.lent_of(tc), Some((1, w.reply)));
+    // With nobody to meet it waits, passive as before.
+    let mut q = met.s.clone();
+    q.reply(root(REPLY), &[]).unwrap();
+    q.recv(b, root(EP), root(REPLY), &[], Accept::ANY, BIG).unwrap();
+    q.check().unwrap();
+    assert!(q.sched_of(b).is_none() && q.waiters(w.ep) == 1);
+
+    // A server with time of its own keeps to it.
+    let mut own = world();
+    own.recv(b).unwrap();
+    own.call(a, VIA_A, &[]).unwrap();
+    assert_eq!((own.s.sched_of(a), own.s.sched_of(b)), (Some(ta), Some(tb)));
+    assert!(own.s.lent_of(ta).is_none());
+
+    // A message sent without a call lends nothing.
+    let mut s = start().s;
+    s.send_now(w.at(VIA_A), &[], BIG).unwrap();
+    s.check().unwrap();
+    assert!(s.sched_of(b).is_none() && s.sched_of(a) == Some(ta));
+
+    // Unbinding the lent SchedContext ends the lender's call, and
+    // takes it from the lender too: nobody has it.
+    let mut s = met.s.clone();
+    s.unbind_sched(w.at(0)).unwrap();
+    s.check().unwrap();
+    assert_eq!((s.sched_of(a), s.sched_of(b)), (None, None));
+    assert_eq!(s.answer(a), Some(Err(Error::Cancelled)));
+    assert!(s.lent_of(ta).is_none() && s.held_by(w.reply).is_none());
+    // And so does its last capability going.
+    let mut s = met.s.clone();
+    s.delete(w.at(0), BIG).unwrap();
+    s.check().unwrap();
+    assert_eq!(s.answer(a), Some(Err(Error::Cancelled)));
+    assert!(s.sched_of(b).is_none());
+
+    // While it is lent it is bound to nobody else; and a caller given
+    // other time meanwhile leaves the lent one unbound at the answer.
+    let mut s = met.s.clone();
+    assert_eq!(s.unbind_sched(w.at(2)), Ok(()));
+    assert_eq!(s.bind_sched(root(A), w.at(2)), Ok(()));
+    s.check().unwrap();
+    s.reply(root(REPLY), &[]).unwrap();
+    s.check().unwrap();
+    assert_eq!((s.sched_of(a), s.sched_of(b)), (Some(tc), None));
+    assert!(s.lent_of(ta).is_none() && s.sched_of(c).is_none());
+    assert_eq!(s.bind_sched(root(B), w.at(0)), Ok(()));
+
+    // The server gone with the time: it is bound to nobody, and the
+    // caller's own end of the call still brings it back.
+    let mut s = met.s.clone();
+    s.delete(root(B), BIG).unwrap();
+    s.check().unwrap();
+    assert_eq!(s.lent_of(ta), Some((1, w.reply)));
+    assert_eq!(s.bind_sched(root(C), w.at(0)), Err(Error::AlreadyMapped));
+    s.suspend(root(A)).unwrap();
+    s.check().unwrap();
+    assert_eq!(s.sched_of(a), Some(ta));
+}
+
+/// A passive server that calls another lends the time on: the chain
+/// is a stack through the Reply objects, and any of them letting its
+/// caller go brings the time back to that caller at once.
+#[test]
+fn lent_time_goes_down_a_chain_of_servers_and_comes_back() {
+    let (door, card) = (FREE[0], FREE[1]);
+    let mut w = world();
+    let (a, b, c) = (w.a, w.b, w.c);
+    w.s.retype(root(MEMORY), Kind::Endpoint, 0, &[root(door)])
+        .unwrap();
+    w.s.retype(root(MEMORY), Kind::Reply, 0, &[root(card)])
+        .unwrap();
+    let inner = w.s.cap(root(card)).unwrap().unwrap().obj;
+    let tc = w.s.cap(w.at(2)).unwrap().unwrap().obj;
+    // B receives at the first endpoint and A at the second; both
+    // are then passive. C calls B, and B calls A.
+    w.recv(b).unwrap();
+    w.s.recv(a, root(door), root(card), &[], Accept::ANY, BIG)
+        .unwrap();
+    w.s.unbind_sched(w.at(0)).unwrap();
+    w.s.unbind_sched(w.at(1)).unwrap();
+    w.call(c, VIA_C, &[]).unwrap();
+    assert_eq!(w.s.sched_of(b), Some(tc));
+    w.s.call(b, root(door), &[], &[], Accept::ANY, BIG).unwrap();
+    w.s.check().unwrap();
+    let has = |s: &S| [a, b, c].map(|t| s.sched_of(t).is_some());
+    assert_eq!(has(&w.s), [true, false, false]);
+    assert_eq!(w.s.lent_of(tc), Some((2, inner)));
+    assert_eq!(w.s.lent_through(w.reply), Some(tc));
+
+    // Answered in order, it goes back a step at a time.
+    let mut s = w.s.clone();
+    s.reply(root(card), &[]).unwrap();
+    s.check().unwrap();
+    assert_eq!(has(&s), [false, true, false]);
+    assert_eq!(s.lent_of(tc), Some((1, w.reply)));
+    s.reply(root(REPLY), &[]).unwrap();
+    s.check().unwrap();
+    assert_eq!(has(&s), [false, false, true]);
+    assert!(s.lent_of(tc).is_none());
+
+    // The first caller's call ends while the second server has it:
+    // it is the caller's again in that step, and both Reply objects
+    // have forgotten it. The servers have no time; the inner answer,
+    // when it comes, moves none.
+    let mut s = w.s.clone();
+    s.suspend(root(C)).unwrap();
+    s.check().unwrap();
+    assert_eq!(has(&s), [false, false, true]);
+    assert!(s.lent_of(tc).is_none());
+    assert!(s.lent_through(inner).is_none() && s.lent_through(w.reply).is_none());
+    assert_eq!(s.held_by(inner), Some(b));
+    s.reply(root(card), &[]).unwrap();
+    s.check().unwrap();
+    assert_eq!(has(&s), [false, false, true]);
+
+    // The middle caller's call ends: the time is its own caller's
+    // lending still, so the middle server has it back.
+    let mut s = w.s.clone();
+    s.suspend(root(B)).unwrap();
+    s.check().unwrap();
+    assert_eq!(has(&s), [false, true, false]);
+    assert_eq!(s.lent_of(tc), Some((1, w.reply)));
+
+    // Unbound while two deep: the first lender's call ends, and
+    // nobody has it.
+    let mut s = w.s.clone();
+    s.unbind_sched(w.at(2)).unwrap();
+    s.check().unwrap();
+    assert_eq!(has(&s), [false, false, false]);
+    assert_eq!(s.answer(c), Some(Err(Error::Cancelled)));
+    assert!(s.held_by(w.reply).is_none() && s.held_by(inner) == Some(b));
+
+    // The Reply object goes and another is made in its place: the
+    // SchedContext does not take the new one for the old (review
+    // finding C-L-2).
+    let mut s = w.s.clone();
+    s.delete(root(card), BIG).unwrap();
+    s.check().unwrap();
+    assert_eq!(has(&s), [false, true, false]);
+    s.retype(root(MEMORY), Kind::Reply, 0, &[root(card)]).unwrap();
+    s.check().unwrap();
+    assert_eq!(s.lent_of(tc), Some((1, w.reply)));
+}
