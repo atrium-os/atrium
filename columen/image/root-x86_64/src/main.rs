@@ -2665,13 +2665,19 @@ mod test {
                     // It runs, faults with nobody to hear of it, and
                     // is stopped: the core is this thread's again.
                     let yielded = yields(kernel);
+                    // Nothing was said of that fault but its count,
+                    // which this thread reads into its own buffer
+                    // with the address the faults go to (none).
+                    let asked = kernel.method(thread, Method::ThreadReadFaults);
+                    let counted = [read(image(0)), read(image(1))];
                     let set = kernel.call(thread, Method::ThreadSetFaultEndpoint, &[at(told)]);
                     let again = kernel.method(thread, Method::ThreadResume);
                     let third = kernel.heard(Trap::Recv, (door, reply), until);
                     result(
                         kernel,
                         "fault-nowhere",
-                        [unset, resumed, yielded, set, again] == [0; 5]
+                        [unset, resumed, yielded, asked, set, again] == [0; 6]
+                            && counted == [3, NO_SLOT]
                             && third[..3] == [0, BADGE, kind(Fault::UndefinedInstruction)]
                             && third[3] == second[3]
                             && third[4..] == [0, 0, 6, 4],

@@ -559,6 +559,18 @@ impl<M: Mem> Kernel<M> {
         Ok((at, count))
     }
 
+    /// `Thread.ReadFaults` (kernel spec §4.3a): what
+    /// [`Kernel::faults_of`] says of the thread named by the
+    /// capability in `thread`. Needs the read right. This is how a
+    /// fault that was reported nowhere is heard of at all.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`.
+    pub fn read_faults(&self, thread: SlotName) -> Result<(Option<SlotAddr>, u32), Stop> {
+        let t = self.held(thread, ObjectType::Thread, Rights::READ)?.object;
+        Ok(self.faults_of(t)?)
+    }
+
     /// `Thread.SetFaultEndpoint` (kernel spec §4.3a): the thread's
     /// faults are reported through the capability at this address
     /// from its root CNode, followed when a fault comes and again

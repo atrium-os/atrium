@@ -4234,6 +4234,11 @@ Review of 2de36fe (no High). Asked for and built:
     1b2b83aa): closed, and the alignment Low with it.** Asked and
     built: the image build refuses a kernel that holds the
     instruction that opens program memory.
+  - **`Thread.ReadFaults` (mine, 2026-12-24; not reviewed).** A
+    fault reported nowhere left only a count nobody could read.
+    The call reads it and the address faults go to, into the
+    caller's buffer, for the read right alone. Kernel spec §4.3a,
+    hal spec §10ze.
   - **The registers' calls (mine, 2026-12-24; not reviewed).**
     Kernel spec §4.3b, hal spec §10zd. By the caller's message
     buffer; a thread in a fault's wait may be read and written

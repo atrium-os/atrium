@@ -329,6 +329,9 @@ numbered! {
         ThreadWriteRegisters = 0x040b, "WriteRegisters";
         /// Set the root CNode the thread's slot addresses start from.
         ThreadSetRoot = 0x040c, "SetRoot";
+        /// Read how many faults the thread has had, and where they
+        /// are reported.
+        ThreadReadFaults = 0x040d, "ReadFaults";
 
         /// Read the time consumed.
         SchedContextConsumed = 0x0500, "Consumed";
@@ -462,7 +465,8 @@ impl Method {
             | Method::ThreadSuspend
             | Method::ThreadReadRegisters
             | Method::ThreadWriteRegisters
-            | Method::ThreadSetRoot => ObjectType::Thread,
+            | Method::ThreadSetRoot
+            | Method::ThreadReadFaults => ObjectType::Thread,
             Method::SchedContextConsumed
             | Method::SchedContextYieldTo
             | Method::SchedContextUnbind => ObjectType::SchedContext,

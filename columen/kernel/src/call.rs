@@ -450,6 +450,21 @@ fn invoke<M: Mem, H: Hardware>(
                 Err(_) => Err(Error::BadArgument.into()),
             }
         }
+        // Two words in the caller's message buffer: the count, and
+        // the address the faults are reported through (all ones for
+        // none).
+        Method::ThreadReadFaults => {
+            let caller = k.current()?.ok_or(Fault::BadAddress(0))?;
+            if k.thread_buffer(caller)?.is_none() {
+                return Err(Error::NotConfigured.into());
+            }
+            let (at, count) = k.read_faults(on)?;
+            let words = [u64::from(count), at.map_or(NO_SLOT, SlotAddr::raw)];
+            for (n, word) in (buffer::MESSAGE..).zip(words) {
+                k.buffer_store(caller, n, word)?;
+            }
+            Ok(Progress::Done)
+        }
         Method::ThreadSetFaultEndpoint => {
             let at = match m.value(0)? {
                 NO_SLOT => None,
