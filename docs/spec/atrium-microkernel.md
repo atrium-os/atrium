@@ -938,7 +938,9 @@ A method that answers with a word puts it in the first message register and sets
 message header to one word; the others leave both as they were. Two do. The answer of
 `IRQHandler.Ack` is the counts of the time counter the kernel has spent on that
 handler's interrupts, and that of `SchedControl.InterruptTime` what it has spent on all
-interrupts on the core named. Both count from where the kernel's lock is taken, never
+interrupts on the core named, which needs the read right on the control and no more
+(a service that watches a core's time holds a copy that cannot hand time out; review
+finding C-B-6). Both count from where the kernel's lock is taken, never
 the wait for it (which is what other cores did, and would tell a driver of them), only
 grow, and wrap.
 

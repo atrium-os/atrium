@@ -378,8 +378,9 @@ numbered! {
         /// interrupts on a core since it started, while it held its
         /// lock: the timer's, other cores' and every device's. The
         /// answer is one word, which only grows, and wraps. For
-        /// whoever hands out the core's time: it is what the threads
-        /// there did not get.
+        /// whoever hands out the core's time or watches it: it is what
+        /// the threads there did not get. Needs the read right and no
+        /// more.
         SchedControlInterruptTime = 0x2601, "InterruptTime";
     }
 }

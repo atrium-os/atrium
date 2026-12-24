@@ -29,6 +29,18 @@ impl<M: Mem> Kernel<M> {
     /// The capability in `name`, which must be of `kind` and carry the
     /// write right.
     pub(crate) fn written(&self, name: SlotName, kind: ObjectType) -> Result<CapWord, Stop> {
+        self.held(name, kind, Rights::WRITE)
+    }
+
+    /// The capability in `name`, which must be of `kind` and carry
+    /// `right`: a call needs what its effect needs, and one that only
+    /// reads needs the read right and no more.
+    pub(crate) fn held(
+        &self,
+        name: SlotName,
+        kind: ObjectType,
+        right: Rights,
+    ) -> Result<CapWord, Stop> {
         let at = self.validate(name)?;
         let cap = self
             .cap(at)?
@@ -37,7 +49,7 @@ impl<M: Mem> Kernel<M> {
         if cap.kind != kind {
             return Err(Error::WrongKind.into());
         }
-        if !has(cap.rights, Rights::WRITE) {
+        if !has(cap.rights, right) {
             return Err(Error::NoRights.into());
         }
         Ok(cap)

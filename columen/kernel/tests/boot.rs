@@ -4348,7 +4348,7 @@ mod first_cell {
         {
             use columen_abi::x86_64::WORDS;
             let sched = w.b.told.controls[0];
-            let asks = |w: &mut Runs, core: u64| {
+            let asks_on = |w: &mut Runs, sched: u32, core: u64| {
                 let info = MessageInfo::new(Method::SchedControlInterruptTime.raw(), 1, 0).unwrap();
                 let set = [
                     (TRAP, Trap::Call.raw()),
@@ -4361,6 +4361,7 @@ mod first_cell {
                 let r = r.unwrap();
                 [TRAP, HEADER, WORDS[0]].map(|which| r.general[usize::from(which.raw())])
             };
+            let asks = |w: &mut Runs, core: u64| asks_on(w, sched, core);
             let all = w.b.kernel.interrupts_spent(0).unwrap();
             let one = MessageInfo::new(0, 1, 0).unwrap().raw();
             assert_eq!(asks(&mut w, 0), [0, one, all]);
@@ -4368,6 +4369,27 @@ mod first_cell {
             assert_eq!(
                 asks(&mut w, 64),
                 [error(Error::BadArgument), info.raw(), 64]
+            );
+            // It only reads: a copy that may only read is answered,
+            // and one that may only write is not (C-B-6). The first
+            // cannot hand out time.
+            let free = w.free(2);
+            for (to, rights) in free
+                .iter()
+                .zip([columen_abi::Rights::READ, columen_abi::Rights::WRITE])
+            {
+                let words = [root(sched), u64::from(*to), u64::from(rights.raw())];
+                assert_eq!(
+                    w.call(columen_core::ROOT_CNODE_INDEX, Method::CNodeCopy, &words),
+                    0
+                );
+            }
+            assert_eq!(asks_on(&mut w, free[0], 0), [0, one, all]);
+            assert_eq!(asks_on(&mut w, free[1], 0)[0], error(Error::NoRights));
+            let time = [root(free[0]), columen_abi::ENDLESS, 0, 0];
+            assert_eq!(
+                w.call(free[0], Method::SchedControlConfigure, &time),
+                error(Error::NoRights)
             );
         }
         // The entry has its handler; another entry does not go into

@@ -390,14 +390,16 @@ impl<M: Mem> Kernel<M> {
     }
 
     /// `SchedControl.InterruptTime`: the counts the kernel has spent
-    /// on interrupts on a core. Needs the write right on the control
-    /// object, as `Configure`.
+    /// on interrupts on a core. Needs the read right on the control
+    /// object and no more: it only reads, and whoever watches a
+    /// core's time need not be able to hand it out (review finding
+    /// C-B-6).
     ///
     /// # Errors
     /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`;
     /// `BadArgument` for a core there is none of.
     pub fn interrupt_time(&self, control: SlotName, core: u32) -> Result<u64, Stop> {
-        self.written(control, ObjectType::SchedControl)?;
+        self.held(control, ObjectType::SchedControl, Rights::READ)?;
         if self.cores.is_none_or(|c| core >= u32::from(c.cores)) {
             return Err(Error::BadArgument.into());
         }

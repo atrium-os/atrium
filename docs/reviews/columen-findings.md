@@ -4105,8 +4105,16 @@ Review of 2de36fe (no High). Asked for and built:
     but is the sum bounded by the handling time?), and the
     reviewer's owed count of timer interrupts with nothing due,
     which now has fires that are meant.
+  - **Review of f18f82f (reviewer, 2026-12-25; no High).** The
+    short wait as a host test is enough. `Ack` with write alone
+    is right. **C-B-6 (Low, built):** `InterruptTime` needed
+    write on the control, so that watching a core's time took
+    the power to hand it out; it needs read and no more now
+    (`Kernel::held`), and a kernel test has a read-only copy
+    answered and refused `Configure`, and a write-only copy
+    refused the answer.
   - **A word for a call's answer, and the two read paths (mine,
-    2026-12-25; not reviewed).** `IRQHandler.Ack` answers the
+    2026-12-25; reviewed, see above).** `IRQHandler.Ack` answers the
     handler's count, `SchedControl.InterruptTime(core)` the
     core's (a new method, 58 now). First message register and a
     header of one word, only with status nought. To attack: what
