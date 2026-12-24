@@ -574,6 +574,14 @@ The worker validates both shader interfaces and the fixed-function state
 before creating a typed F6 varying pipeline. The pipeline's declared layout
 determines the checked vertex range for the draw.
 
+`CAPS_WIDE_COLOR_TARGETS` (bit 26) says the host renders, clears, copies
+and samples `R32_SFLOAT`, `R32_UINT`, `R32G32_UINT` and
+`R32G32B32A32_SFLOAT` at full precision, and samples `D32_SFLOAT`, without
+the full graphics profile. The CPU backend (Tier 2) advertises it, and the
+ICD then lists those formats as colour attachments (the floats also as
+sampled and blendable; the integers as attachment and transfer only, never
+storage). See [tier2-renderer.md](tier2-renderer.md) §7.2.
+
 `OP_GPU_BUNDLE_LOAD` and `OP_GPU_BUNDLE_UNLOAD` are the lifecycle
 hooks for third-party scene-graph bundles (§7.3). LOAD takes a CAS
 hash of the manifest (which transitively references shader hashes,

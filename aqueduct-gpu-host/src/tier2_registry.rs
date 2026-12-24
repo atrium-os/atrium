@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex};
 use atrium_spv_loader::{LoadError, LoaderConfig, LoadedShader, ShaderCache};
 use atrium_spv_runtime::{TexDesc, UNIFORMS_DESC_BASE};
 use rayon::prelude::*;
+use crate::tier2_backend::TargetKind;
 
 /// Rasterizer tile size in pixels (R.6+).  8x8 tiles fit 64
 /// pixels per tile, comfortably in L1 even with depth +
@@ -80,8 +81,21 @@ pub struct Tier2Registry {
     /// modulation (no arithmetic / swizzle / builtins). Such a draw is a
     /// glyph/sprite blit; the textured-rect fast path inlines the sample.
     texblit_by_id: Mutex<HashMap<Tier2ShaderId, bool>>,
+    /// Per-shader use of the fragment descriptor table (lazy, cached),
+    /// read from the SPIR-V: see [`FsTableUse`].
+    fs_table_by_id: Mutex<HashMap<Tier2ShaderId, Option<FsTableUse>>>,
     /// Monotonic id allocator.
     next_id: Mutex<u64>,
+}
+
+/// What a fragment shader reads through its descriptor table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FsTableUse {
+    /// It takes screen-space derivatives (quad re-execution, helper 9).
+    pub derivatives: bool,
+    /// Highest image binding it reads, plus one: the slots the table must
+    /// hold valid descriptors for.
+    pub slots: u32,
 }
 
 impl Tier2Registry {
@@ -98,6 +112,7 @@ impl Tier2Registry {
             varying_bytes_by_id: Mutex::new(HashMap::new()),
             pixel_invariant_by_id: Mutex::new(HashMap::new()),
             texblit_by_id: Mutex::new(HashMap::new()),
+            fs_table_by_id: Mutex::new(HashMap::new()),
             next_id: Mutex::new(1),
         }
     }
@@ -199,6 +214,45 @@ impl Tier2Registry {
             .unwrap_or(false);
         self.pixel_invariant_by_id.lock().unwrap().insert(id, invariant);
         invariant
+    }
+
+    /// How this FS uses its descriptor table, from its own SPIR-V: `None`
+    /// when its `uniforms` argument is a plain uniform block. The daemon
+    /// builds the table from this, not from what the client says, since
+    /// the shader calls through the table's pointers. A module that no
+    /// longer translates counts as taking derivatives with no slots, which
+    /// still gets it a table of valid helper pointers.
+    pub fn fs_table_use(&self, id: Tier2ShaderId) -> Option<FsTableUse> {
+        if let Some(&u) = self.fs_table_by_id.lock().unwrap().get(&id) {
+            return u;
+        }
+        let fallback = Some(FsTableUse { derivatives: true, slots: 0 });
+        let usage = match self.get_spirv(id)
+            .and_then(|spirv| atrium_spv_frontend::translate(&spirv).ok())
+        {
+            Some(m) => {
+                let mut table = false;
+                let mut derivatives = false;
+                let mut slots = 0u32;
+                for f in &m.functions {
+                    table |= f.fs_uniforms_is_descriptor_table();
+                    for i in f.blocks.values().flat_map(|b| &b.insts) {
+                        match i.op {
+                            atrium_spv_ir::Op::Derivative { .. } => derivatives = true,
+                            atrium_spv_ir::Op::ImageHandle { binding, .. }
+                            | atrium_spv_ir::Op::ImageHandleIndexed { binding, .. } => {
+                                slots = slots.max(binding.saturating_add(1));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                table.then_some(FsTableUse { derivatives, slots })
+            }
+            None => fallback,
+        };
+        self.fs_table_by_id.lock().unwrap().insert(id, usage);
+        usage
     }
 
     /// Classify an FS as a pure texture BLIT (lazy, cached): output ==
@@ -899,6 +953,8 @@ impl Tier2Registry {
                 depth: dp,
                 stencil: st,
                 extra_color: ex,
+                kinds: [TargetKind::Unorm8; MAX_TARGETS],
+                wide: false,
             })
             .collect();
 
@@ -932,6 +988,13 @@ impl Tier2Registry {
     /// bbox (`build_triangle_setups` already intersects each
     /// triangle's bbox with its `draw.scissor`), so a pass that only
     /// touches a dirty rect spins up only the overlapping stripes.
+    ///
+    /// `kinds[k]` says how colour attachment k stores a fragment and so
+    /// how many bytes a texel takes there (attachment 0 is `pixels`,
+    /// `TargetKind::None` with an empty `pixels` for a depth-only pass);
+    /// missing entries are `Unorm8`.  `height` is the pass's height in
+    /// pixels.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn rasterize_pass(
         &self,
         setups: &[TriangleSetup],
@@ -939,21 +1002,30 @@ impl Tier2Registry {
         fs_mains: &[atrium_spv_loader::FsMain],
         fs_spans: &[Option<atrium_spv_loader::FsSpanMain>],
         width: u32,
+        height: u32,
+        kinds: &[TargetKind],
         pixels: &mut [u8],
         mut depth_buffer: Option<&mut [f32]>,
         mut stencil_buffer: Option<&mut [u8]>,
         extra_color: &mut [&mut [u8]],
     ) {
-        if setups.is_empty() { return; }
+        if setups.is_empty() || width == 0 || height == 0 { return; }
         let tile_min_y = setups.iter().map(|s| s.min_y / TILE_SIZE).min().unwrap();
         let tile_max_y = setups.iter().map(|s| s.max_y / TILE_SIZE).max().unwrap();
+        let (kinds, wide) = target_kinds(kinds);
 
-        let pixel_stripe_bytes = (TILE_SIZE as usize) * (width as usize) * 4;
-        let depth_stripe_elems = (TILE_SIZE as usize) * (width as usize);
+        let stripe_texels = (TILE_SIZE as usize) * (width as usize);
+        let depth_stripe_elems = stripe_texels;
         let stencil_stripe_elems = depth_stripe_elems;
+        let num_stripes = height.div_ceil(TILE_SIZE as u32) as usize;
 
-        let pixel_chunks: Vec<&mut [u8]> =
-            pixels.chunks_mut(pixel_stripe_bytes).collect();
+        // Attachment 0's stripes; a depth-only pass has no colour bytes,
+        // so each of its stripes is an empty slice.
+        let pixel_chunks: Vec<&mut [u8]> = if kinds[0].bytes() == 0 {
+            (0..num_stripes).map(|_| <&mut [u8]>::default()).collect()
+        } else {
+            pixels.chunks_mut(stripe_texels * kinds[0].bytes()).collect()
+        };
         let depth_chunks: Vec<Option<&mut [f32]>> =
             match depth_buffer.as_deref_mut() {
                 Some(db) => db.chunks_mut(depth_stripe_elems).map(Some).collect(),
@@ -964,7 +1036,6 @@ impl Tier2Registry {
                 Some(sb) => sb.chunks_mut(stencil_stripe_elems).map(Some).collect(),
                 None => (0..pixel_chunks.len()).map(|_| None).collect(),
             };
-        let num_stripes = pixel_chunks.len();
 
         // Per-stripe setup buckets.  Without this, every stripe loops
         // *every* setup in the pass and `rasterize_stripe` no-ops the
@@ -984,7 +1055,11 @@ impl Tier2Registry {
 
         let mut extra_iters: Vec<std::slice::ChunksMut<u8>> =
             extra_color.iter_mut()
-                .map(|buf| buf.chunks_mut(pixel_stripe_bytes))
+                .enumerate()
+                .map(|(k, buf)| {
+                    let bpt = kinds.get(k + 1).map_or(4, |t| t.bytes()).max(1);
+                    buf.chunks_mut(stripe_texels * bpt)
+                })
                 .collect();
         let mut extra_per_stripe: Vec<Vec<&mut [u8]>> =
             (0..num_stripes)
@@ -1007,6 +1082,8 @@ impl Tier2Registry {
                 depth: dp,
                 stencil: st,
                 extra_color: ex,
+                kinds,
+                wide,
             }))
             .collect();
 
@@ -1736,6 +1813,24 @@ struct StripeWork<'p, 'd> {
     /// attachment (L+1); the FS's Location L+1 output lands
     /// in `out_color[(L+1)*4 ..]` and is scattered here.
     extra_color: Vec<&'d mut [u8]>,
+    /// How each colour attachment stores a fragment (0 = `pixels`,
+    /// k = `extra_color[k - 1]`); `Unorm8` past the last one.
+    kinds: [TargetKind; MAX_TARGETS],
+    /// Some attachment is a 32-bit kind or absent: only the scalar
+    /// per-pixel path writes those.
+    wide: bool,
+}
+
+/// Colour attachments a pass may bind (attachment 0 plus extras).
+pub(crate) const MAX_TARGETS: usize = 8;
+
+/// `kinds` padded to [`MAX_TARGETS`], and whether any is not `Unorm8`.
+fn target_kinds(kinds: &[TargetKind]) -> ([TargetKind; MAX_TARGETS], bool) {
+    let mut out = [TargetKind::Unorm8; MAX_TARGETS];
+    for (o, k) in out.iter_mut().zip(kinds) {
+        *o = *k;
+    }
+    (out, out.iter().any(|k| k.is_wide()))
 }
 
 /// Per-stripe pixel loop.  Walks the tile columns that
@@ -2323,7 +2418,7 @@ fn rasterize_stripe(
     // const-fill, single-sample, non-MRT draws, so `CFast::new` always
     // has a constant colour to write.  Taken before the span/SIMD gates
     // so LARGE rects (backgrounds, panels) profit too, not just glyphs.
-    if let Some(bounds) = setup.rect {
+    if let (Some(bounds), false) = (setup.rect, task.wide) {
         match (draw.fs_texblit, setup.rect_uv) {
             // Textured rect (glyph/sprite blit): inline the sample.
             (Some(binding), Some(uv)) => rasterize_textured_rect(
@@ -2357,6 +2452,7 @@ fn rasterize_stripe(
     // an inlined-body lane loop (FS prologue/body once per span).
     // `ATRIUM_TIER2_SPAN=1` opts in for A/B + future bring-up.
     let span_ok = span_path_enabled()
+        && !task.wide
         && fs_span.is_some()
         && draw.sample_count == 1
         && setup.stencil_face.is_none()
@@ -2391,6 +2487,7 @@ fn rasterize_stripe(
     // stencil, MSAA, MRT, implicit-LOD, derivatives, and late-depth
     // (gl_FragDepth) — those keep the scalar path.
     let simd_ok = !scalar_forced()
+        && !task.wide
         && draw.sample_count == 1
         && setup.stencil_face.is_none()
         && !setup.fs_writes_depth
@@ -2484,7 +2581,7 @@ fn rasterize_stripe(
     // pixels (coverage 1.0, final_color == src for opaque / apply_blend
     // for enabled blend, same f32_to_u8).
     let cfast: Option<CFast> =
-        if cfast_eligible(setup, draw) && task.extra_color.is_empty() {
+        if cfast_eligible(setup, draw) && task.extra_color.is_empty() && !task.wide {
             Some(CFast::new(draw))
         } else { None };
 
@@ -2913,12 +3010,17 @@ fn rasterize_stripe(
                     } else {
                         &mut task.extra_color[slot - 1][..]
                     };
-                    if idx + 4 > target.len() { continue; }
                     let abs: &BlendState = if slot == 0 {
                         &draw.blend_state
                     } else {
                         draw.blend_extra.get(slot - 1).unwrap_or(&draw.blend_state)
                     };
+                    let kind = task.kinds[slot];
+                    if kind.is_wide() {
+                        store_wide(target, pixel_lin_local, kind, abs, src, coverage);
+                        continue;
+                    }
+                    if idx + 4 > target.len() { continue; }
                     let am = abs.write_mask;
                     let slot_srgb = slot == 0 && draw.srgb_target;
                     let dst = [
@@ -2947,6 +3049,52 @@ fn rasterize_stripe(
                     if am.a { target[idx + 3] = f32_to_u8(final_color[3]); }
                 }
             }
+        }
+    }
+}
+
+/// Store one fragment into a 32-bit colour attachment at texel `texel`
+/// of the stripe.  Floats keep the shader's value (blended and
+/// coverage-resolved in f32 like the 8-bit path, minus quantisation);
+/// integers keep the output's bits, unblended, as Vulkan requires.
+/// The write mask applies per channel.
+fn store_wide(
+    target: &mut [u8],
+    texel: usize,
+    kind: TargetKind,
+    blend: &BlendState,
+    src: [f32; 4],
+    coverage: f32,
+) {
+    let channels = kind.bytes() / 4;
+    if channels == 0 {
+        return;
+    }
+    let at = texel * kind.bytes();
+    let Some(dst) = target.get_mut(at..at + kind.bytes()) else { return };
+    let word = |dst: &[u8], c: usize| {
+        u32::from_le_bytes([dst[c * 4], dst[c * 4 + 1], dst[c * 4 + 2], dst[c * 4 + 3]])
+    };
+    let mask = blend.write_mask;
+    let mask = [mask.r, mask.g, mask.b, mask.a];
+    let out: [u32; 4] = match kind {
+        TargetKind::U32x1 | TargetKind::U32x2 => src.map(f32::to_bits),
+        _ => {
+            let old: [f32; 4] = std::array::from_fn(|c| {
+                if c < channels { f32::from_bits(word(dst, c)) } else { 0.0 }
+            });
+            let mut v = if blend.enable { apply_blend(blend, src, old) } else { src };
+            if coverage < 1.0 {
+                for c in 0..4 {
+                    v[c] = old[c] * (1.0 - coverage) + v[c] * coverage;
+                }
+            }
+            v.map(f32::to_bits)
+        }
+    };
+    for c in 0..channels {
+        if mask[c] {
+            dst[c * 4..c * 4 + 4].copy_from_slice(&out[c].to_le_bytes());
         }
     }
 }

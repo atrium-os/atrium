@@ -632,6 +632,15 @@ fn build_clif_function(
                 translator.pointers.insert(vid, (out_color, off as i32));
             }
         }
+        // A fragment shader whose `uniforms` argument is the descriptor
+        // table finds its uniform blocks past the table's slots.
+        if func.fs_uniforms_is_descriptor_table() {
+            let uniforms = translator.params[1];
+            for &id in func.ubo_bindings.keys() {
+                translator.pointers.insert(
+                    ValueId(id), (uniforms, atrium_spv_ir::FS_UNIFORMS_UBO_BASE as i32));
+            }
+        }
 
         // gl_FragDepth: route stores to the FragDepth-decorated
         // Output variable to params[9] (out_depth) instead of the
@@ -1079,6 +1088,12 @@ fn emit_fragment_span(
 
         // Route Location-decorated I/O + gl_FragDepth to the
         // lane-relative anchors (mirrors emit_function's FS prologue).
+        if func.fs_uniforms_is_descriptor_table() {
+            for &id in func.ubo_bindings.keys() {
+                translator.pointers.insert(
+                    ValueId(id), (anchors.uniforms, atrium_spv_ir::FS_UNIFORMS_UBO_BASE as i32));
+            }
+        }
         for (&vid, &off) in &func.output_varying_byte_offset {
             translator.pointers.insert(vid, (out_color, off as i32));
         }

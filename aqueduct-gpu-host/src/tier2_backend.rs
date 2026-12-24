@@ -28,7 +28,7 @@ use crate::backend::Backend;
 use crate::tier2_registry::{
     build_blend_lut, merge_rect_setups, merge_textured_rects,
     BlendFactor, BlendFactorPair, BlendOp,
-    BlendState, ColorWriteMask, CompareOp, CullMode, DrawTriangle, FrontFace,
+    BlendState, ColorWriteMask, CompareOp, CullMode, DrawTriangle, FrontFace, FsTableUse,
     Scissor, StencilFaceState, StencilOp, StencilState, Tier2ExecError,
     Tier2Registry, Tier2ShaderId, TriangleSetup, Viewport,
 };
@@ -396,6 +396,9 @@ struct PassState {
     /// redraw).  Used to clear secondary colour attachments
     /// (the primary is cleared in the BeginRenderPass arm).
     clear_color: Option<[u8; 4]>,
+    /// The same clear as raw `VkClearValue` words, for 32-bit targets
+    /// (the extended body's words, or the 8-bit colour as floats).
+    clear_words: Option<[u32; 4]>,
     /// Vertex-buffer bindings keyed by slot number.
     vertex_buffers: HashMap<u32, BoundVertexBuffer>,
     /// Currently-bound index buffer.
@@ -635,6 +638,8 @@ fn vk_format_to_tex_format(vk_format: u32) -> atrium_spv_runtime::TexFormat {
         43 => T::Rgba8Srgb,  // VK_FORMAT_R8G8B8A8_SRGB
         44 => T::Bgra8Unorm, // VK_FORMAT_B8G8R8A8_UNORM
         50 => T::Bgra8Srgb,  // VK_FORMAT_B8G8R8A8_SRGB
+        100 => T::R32Float,     // VK_FORMAT_R32_SFLOAT
+        109 => T::Rgba32Float,  // VK_FORMAT_R32G32B32A32_SFLOAT
         _  => T::Rgba8Unorm,
     }
 }
@@ -674,7 +679,65 @@ fn vk_format_bytes_per_texel(vk_format: u32) -> usize {
     match vk_format {
         9  => 1, // R8
         16 => 2, // RG8
-        _  => 4, // RGBA8 / BGRA8 / sRGB
+        101 => 8,  // RG32_UINT
+        109 => 16, // RGBA32_SFLOAT
+        _  => 4, // RGBA8 / BGRA8 / sRGB / R32_UINT / R32_SFLOAT
+    }
+}
+
+/// How a colour attachment stores what the fragment shader writes.
+/// `Unorm8` is the 4-byte RGBA/BGRA family the rasterizer was built
+/// around (quantised, blended, sRGB-encoded); the 32-bit kinds keep the
+/// shader's words exactly (`CAPS_WIDE_COLOR_TARGETS`): floats are stored
+/// as written and blended in f32, integers are the output's bits and are
+/// never blended. `None` is a pass with no colour attachment (depth only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum TargetKind {
+    #[default]
+    Unorm8,
+    F32x1,
+    F32x4,
+    U32x1,
+    U32x2,
+    None,
+}
+
+impl TargetKind {
+    pub(crate) fn of_vk_format(vk_format: u32) -> Self {
+        match vk_format {
+            98 | 99 => TargetKind::U32x1, // R32_UINT / R32_SINT
+            100 => TargetKind::F32x1,
+            101 | 102 => TargetKind::U32x2, // RG32_UINT / RG32_SINT
+            109 => TargetKind::F32x4,
+            _ => TargetKind::Unorm8,
+        }
+    }
+
+    /// Bytes one texel of this kind occupies.
+    pub(crate) fn bytes(self) -> usize {
+        match self {
+            TargetKind::Unorm8 | TargetKind::F32x1 | TargetKind::U32x1 => 4,
+            TargetKind::U32x2 => 8,
+            TargetKind::F32x4 => 16,
+            TargetKind::None => 0,
+        }
+    }
+
+    /// One of the 32-bit-per-channel kinds the fast paths don't handle.
+    pub(crate) fn is_wide(self) -> bool {
+        !matches!(self, TargetKind::Unorm8)
+    }
+
+    /// A texel of this kind holding the raw `VkClearValue` words, or
+    /// `None` for `Unorm8` (whose clear is encoded from floats).
+    fn clear_texel(self, words: [u32; 4]) -> Option<Vec<u8>> {
+        let n = match self {
+            TargetKind::F32x1 | TargetKind::U32x1 => 1,
+            TargetKind::U32x2 => 2,
+            TargetKind::F32x4 => 4,
+            TargetKind::Unorm8 | TargetKind::None => return None,
+        };
+        Some(words[..n].iter().flat_map(|w| w.to_le_bytes()).collect())
     }
 }
 
@@ -711,6 +774,8 @@ struct ImageStorage {
     /// * bytes_per_texel * array_layers`, and every `TexDesc`
     /// stride derived from it is `width * bytes_per_texel`.
     bytes_per_texel: usize,
+    /// How the rasterizer writes this image as a colour attachment.
+    kind: TargetKind,
 }
 
 /// One stored mip level beyond the base.  Level index =
@@ -1410,15 +1475,18 @@ impl Tier2Backend {
                         const BEGIN_RP_FLAG_NO_CLEAR: u32 = 0x1;
                         if flags & BEGIN_RP_FLAG_NO_CLEAR == 0 {
                             let rgba = [body[4], body[5], body[6], body[7]];
+                            let words = begin_rp_clear_words(body, rgba);
                             state.clear_color = Some(rgba);
+                            state.clear_words = Some(words);
                             // Clear the primary colour target.
                             if let Some(img) = self.images.lock().unwrap()
                                 .get_mut(&(target_id.raw() as u64))
                             {
-                                fill_rgba8(&mut img.pixels, clear_bytes_for_format(img.tex_format, rgba));
+                                clear_image(img, rgba, words);
                             }
                         } else {
                             state.clear_color = None;
+                            state.clear_words = None;
                         }
                     }
                 }
@@ -1742,17 +1810,30 @@ impl Tier2Backend {
                         // with loadOp=CLEAR; without this MRT
                         // attachments 1..N kept stale / zeroed
                         // contents.
-                        if let Some(rgba) = state.clear_color {
+                        if let (Some(rgba), Some(words)) = (state.clear_color, state.clear_words) {
                             let mut images = self.images.lock().unwrap();
                             for &eid in &ids {
                                 if let Some(img) = images.get_mut(&(eid as u64)) {
-                                    fill_rgba8(&mut img.pixels, clear_bytes_for_format(img.tex_format, rgba));
+                                    clear_image(img, rgba, words);
                                 }
                             }
                         }
                         state.extra_color_targets = ids;
                     } else {
                         log::warn!("malformed BindColorAttachments body length: {}", body.len());
+                    }
+                }
+                FrameOp::ClearAttachments => {
+                    match aqueduct_gpu::ClearAttachmentsCmd::from_bytes(body) {
+                        Ok(cmd) => {
+                            // Clears land between draws: rasterize what
+                            // came before first.
+                            self.flush_triangle_batch(target_id, &mut batch_setups,
+                                &mut batch_draws, &mut depth_buffer,
+                                &mut stencil_buffer, &state);
+                            self.clear_attachments(target_id, &state, &cmd);
+                        }
+                        Err(e) => log::warn!("malformed ClearAttachments: {e}"),
                     }
                 }
                 FrameOp::PushConstants => {
@@ -1848,13 +1929,367 @@ impl Tier2Backend {
         // Legacy fallback: pre-D.3 tests bind a Tier-2 pipeline
         // and expect a fullscreen FS fill with no Draw. Preserve
         // that until D.5+ migrates them to real Draw records.
-        if state.draws_in_pass == 0 {
-            if let Some(shader_id) = state.tier2_shader {
+        // Only 8-bit colour targets take it: a pass that draws nothing
+        // into a 32-bit target or into depth alone (an empty scene, a
+        // shadow pass with nothing to cast) stays as it was cleared.
+        let legacy_target = self.images.lock().unwrap()
+            .get(&(target_id.raw() as u64))
+            .is_some_and(|img| !img.kind.is_wide());
+        // The fill has no descriptors, so a shader that reads a table is
+        // left out, and its uniform block reads as zeros.
+        if state.draws_in_pass == 0 && legacy_target {
+            if let Some(shader_id) = state.tier2_shader
+                .filter(|&id| self.registry.fs_table_use(id).is_none())
+            {
+                let zero_block = vec![0u8; FS_UNIFORM_BLOCK_RANGE];
                 if let Err(e) = self.run_fragment_shader_into(
-                    target_id, shader_id, &state.push_constants, &[])
+                    target_id, shader_id, &state.push_constants, &zero_block)
                 {
                     log::warn!("Tier2Backend: legacy fullscreen FS fill \
                                 into {target_id} failed: {e}");
+                }
+            }
+        }
+    }
+
+    /// The fragment-side bindings of a draw: the bound uniform block's
+    /// bytes (what the vertex stage reads at its `uniforms`), and the
+    /// fragment stage's `uniforms` argument -- the descriptor table
+    /// (helper pointers, then one texture slot per binding, then the
+    /// uniform block at `FS_UNIFORMS_UBO_BASE`) when textures are bound or
+    /// the shader takes derivatives, else the uniform block alone -- with
+    /// the descriptor storage the table points into.  A bound depth image
+    /// samples as one f32 per texel.
+    fn fragment_bindings(
+        &self,
+        target_id: ResourceId,
+        state: &PassState,
+        fs_derivatives: bool,
+        table: Option<FsTableUse>,
+    ) -> Option<FragmentBindings> {
+        // Pre-snapshot bound-texture image data BEFORE the
+        // images-lock acquisition below.  We just need stable
+        // raw pointers (TexDesc.data) for the sampled textures
+        // -- Vec<u8> heap addresses survive HashMap reshapes,
+        // so the raw pointers remain valid for the duration
+        // of fill_image_triangle even after we release this
+        // read lock.  Keeping this OUTSIDE the mut-lock below
+        // avoids reacquiring `self.images` recursively (a
+        // deadlock on the same thread).
+        // Snapshot includes base level pointer + dimensions
+        // and per-mip pointers + dimensions for levels >= 1.
+        // Vec<u8> heap addresses survive HashMap reshapes,
+        // so the raw pointers stay valid through the
+        // per-triangle loop.
+        // (binding, base_ptr, w, h, array_layers, mips)
+        type TextureSnap = (u32, *const u8, u32, u32, u32, Vec<(*const u8, u32, u32)>, u32, u32);
+        let texture_snapshots: Vec<TextureSnap> = {
+            let images = self.images.lock().unwrap();
+            let depths = self.depth_images.lock().unwrap();
+            state.bound_textures.iter()
+                .map(|(b, (iid, _))| {
+                    let (data, w, h, layers, mips, fmt, bpp) = images.get(&(*iid as u64))
+                        .filter(|img| img.width > 0 && img.height > 0 && !img.pixels.is_empty())
+                        .map(|img| (
+                            img.pixels.as_ptr(),
+                            img.width, img.height,
+                            img.array_layers,
+                            img.mip_levels.iter()
+                                .map(|m| (m.pixels.as_ptr(), m.width, m.height))
+                                .collect::<Vec<_>>(),
+                            img.tex_format,
+                            img.bytes_per_texel as u32,
+                        ))
+                        // A depth image samples as one f32 per texel.
+                        .or_else(|| depths.get(iid)
+                            .filter(|d| d.width > 0 && d.height > 0 && !d.pixels.is_empty())
+                            .map(|d| (
+                                d.pixels.as_ptr().cast::<u8>(),
+                                d.width, d.height, 1, Vec::new(),
+                                atrium_spv_runtime::TexFormat::R32Float as u32, 4,
+                            )))
+                        .unwrap_or((ZERO_TEXEL_RGBA8.as_ptr(), 1, 1, 1, Vec::new(),
+                                    atrium_spv_runtime::TexFormat::Rgba8Unorm as u32, 4));
+                    (*b, data, w, h, layers, mips, fmt, bpp)
+                })
+                .collect()
+        };
+        // Build the uniforms buffer if any COMBINED_IMAGE_SAMPLER
+        // bindings are live.  Layout (atrium-spv-runtime
+        // UNIFORMS_HELPERS_BASE / UNIFORMS_DESC_BASE):
+        //   bytes  0..64 : helper fn ptr table (atrium_tex_
+        //                  sample_2d, _fetch_2d, _sample_2d_lod,
+        //                  _sample_2d_array, _sample_cube,
+        //                  _gather_2d, _sample_2d_array_lod,
+        //                  _sample_cube_lod)
+        //   bytes 64+B*16: (TexDesc*, SamplerDesc*) for binding B
+        //
+        // `tex_descs` + `sampler_descs` own the raw `TexDesc` /
+        // `SamplerDesc` structs the table pointers reference;
+        // they're held in named bindings (NOT `let _ = ...`)
+        // through the per-triangle loop so the heap stays
+        // alive while `fill_image_triangle` deref's the
+        // pointers.  Same shape as the storage-image
+        // dispatcher's image-table lifetime fix (commit
+        // e0dce68).
+        let tex_descs: Vec<atrium_spv_runtime::TexDesc>;
+        let sampler_descs: Vec<atrium_spv_runtime::SamplerDesc>;
+        // Per-binding per-mip TexDesc arrays.  Owned heap
+        // here so `mip_descs` raw pointers survive the
+        // per-triangle loop.  Index = position in `td`.
+        let mip_desc_arrays: Vec<Vec<atrium_spv_runtime::TexDesc>>;
+        let vs_uniforms_buf: Vec<u8> = if !state.bound_uniforms.is_empty() {
+            let lowest_binding = state.bound_uniforms.keys().min().copied().unwrap_or(0);
+            let buffer_id = state.bound_uniforms[&lowest_binding];
+            let ubo_bytes = self.buffers.lock().unwrap()
+                .get(&buffer_id).map(|b| b.bytes.clone())
+                .unwrap_or_default();
+            if ubo_bytes.is_empty() {
+                log::warn!("Draw target={target_id}: UBO buffer {buffer_id} \
+                            not registered or empty; binding {lowest_binding}");
+            }
+            ubo_bytes
+        } else {
+            Vec::new()
+        };
+        let uniforms_buf: Vec<u8>;
+        let table_slots = table.map_or(0, |u| u.slots);
+        if table.is_some() && (!state.bound_textures.is_empty() || table_slots > 0) {
+            // Sort the snapshot by binding so per-binding
+            // slot indices line up with the FS's `Binding`
+            // decorations.
+            let mut snaps = texture_snapshots.clone();
+            // Every slot the shader reads holds a valid descriptor: one
+            // it reads with nothing bound gets a 1×1 zero texel.
+            for b in 0..table_slots {
+                if !snaps.iter().any(|s| s.0 == b) {
+                    snaps.push((b, ZERO_TEXEL_RGBA8.as_ptr(), 1, 1, 1, Vec::new(),
+                                atrium_spv_runtime::TexFormat::Rgba8Unorm as u32, 4));
+                }
+            }
+            snaps.sort_by_key(|(b, _, _, _, _, _, _, _)| *b);
+            let max_binding = snaps.iter()
+                .map(|(b, _, _, _, _, _, _, _)| *b as usize).max().unwrap_or(0);
+            let slot_count = max_binding + 1;
+            if slot_count > atrium_spv_ir::FS_TABLE_MAX_SLOTS_WITH_UBO as usize
+                && !vs_uniforms_buf.is_empty()
+            {
+                log::warn!("Draw target={target_id}: {slot_count} descriptor slots and a \
+                            uniform block do not fit one fragment table; draw skipped");
+                return None;
+            }
+            let samplers_guard = self.samplers.lock().unwrap();
+            let mut td: Vec<atrium_spv_runtime::TexDesc> =
+                Vec::with_capacity(snaps.len());
+            let mut sd: Vec<atrium_spv_runtime::SamplerDesc> =
+                Vec::with_capacity(snaps.len());
+            let mut mip_arrays: Vec<Vec<atrium_spv_runtime::TexDesc>> =
+                Vec::with_capacity(snaps.len());
+            let placeholder_samp = atrium_spv_runtime::SamplerDesc {
+                mag_filter: 0, min_filter: 0, wrap_s: 0, wrap_t: 0,
+                compare_enable: 0, compare_op: 0,
+            };
+            for (b, data, w, h, layers, mips, fmt, bpp) in &snaps {
+                let (_, sampler_id) = *state.bound_textures.get(b)
+                    .unwrap_or(&(0, 0));
+                let bpp = *bpp;
+                // depth = array-layer / cube-face count;
+                // slice_bytes = per-layer stride.  The runtime
+                // array / cube helpers (`atrium_tex_sample_2d_
+                // array`, `_sample_cube`) read these to address
+                // `data + layer * slice_bytes`.
+                let depth = (*layers).max(1);
+                let slice_bytes = if depth > 1 { *w * *h * bpp } else { 0 };
+                // Build the per-mip TexDesc array.  Level 0 is
+                // duplicated at slot 0 to keep
+                // `pick_tex_mip(lod=0)` consistent (it falls
+                // back to the base when lod=0); levels 1..N
+                // come from the snapshot's mip pointers.
+                let mut mips_v: Vec<atrium_spv_runtime::TexDesc> =
+                    Vec::with_capacity(1 + mips.len());
+                mips_v.push(atrium_spv_runtime::TexDesc {
+                    data: *data,
+                    width: *w, height: *h,
+                    stride_bytes: *w * bpp,
+                    format: *fmt,
+                    mip_count: 0, mip_descs: std::ptr::null(),
+                    depth, slice_bytes,
+                });
+                for (mptr, mw, mh) in mips {
+                    mips_v.push(atrium_spv_runtime::TexDesc {
+                        data: *mptr,
+                        width: *mw, height: *mh,
+                        stride_bytes: *mw * bpp,
+                        format: *fmt,
+                        mip_count: 0, mip_descs: std::ptr::null(),
+                        depth, slice_bytes: if depth > 1 { *mw * *mh * bpp } else { 0 },
+                    });
+                }
+                let mip_count = mips_v.len() as u32;
+                let mips_ptr = if mip_count > 1 { mips_v.as_ptr() }
+                               else { std::ptr::null() };
+                td.push(atrium_spv_runtime::TexDesc {
+                    data: *data,
+                    width: *w, height: *h,
+                    stride_bytes: *w * bpp,
+                    format: *fmt,
+                    mip_count, mip_descs: mips_ptr,
+                    depth, slice_bytes,
+                });
+                mip_arrays.push(mips_v);
+                sd.push(samplers_guard.get(&sampler_id).copied()
+                    .unwrap_or(placeholder_samp));
+            }
+            tex_descs = td;
+            sampler_descs = sd;
+            mip_desc_arrays = mip_arrays;
+            // Allocate + populate.
+            let mut buf = atrium_spv_runtime::descriptor_table_buffer(slot_count);
+            // SAFETY: helper fn pointers are static extern "C" symbols in
+            // atrium-spv-runtime; `tex_descs` and `sampler_descs` are moved into
+            // `OwnedDraw` (alongside `uniforms_buf`) so they outlive the pass flush.
+            unsafe {
+                atrium_spv_runtime::write_helper_pointers(
+                    &mut buf,
+                    atrium_spv_runtime::atrium_tex_sample_2d,
+                    atrium_spv_runtime::atrium_tex_fetch_2d,
+                    atrium_spv_runtime::atrium_tex_sample_2d_lod,
+                    atrium_spv_runtime::atrium_tex_sample_2d_array,
+                    atrium_spv_runtime::atrium_tex_sample_cube,
+                    atrium_spv_runtime::atrium_tex_gather_2d,
+                    atrium_spv_runtime::atrium_tex_sample_2d_array_lod,
+                    atrium_spv_runtime::atrium_tex_sample_cube_lod,
+                    atrium_spv_runtime::atrium_tex_sample_2d_dref,
+                    atrium_spv_runtime::atrium_deriv,
+                );
+                for (i, (binding, _, _, _, _, _, _, _)) in snaps.iter().enumerate() {
+                    atrium_spv_runtime::write_descriptor_slot(
+                        &mut buf, *binding as usize,
+                        &tex_descs[i] as *const _,
+                        &sampler_descs[i] as *const _,
+                    );
+                }
+            }
+            place_fs_uniform_block(&mut buf, &vs_uniforms_buf, target_id);
+            uniforms_buf = buf;
+        } else if fs_derivatives || table.is_some() {
+            // No textures, and the FS calls `atrium_deriv` (loaded
+            // from uniforms + offset 72).  Even when a UBO is bound
+            // for the VS (`vs_uniforms_buf` already holds those bytes),
+            // the FS requires the 80-byte helper table at `uniforms`.
+            tex_descs = Vec::new();
+            sampler_descs = Vec::new();
+            mip_desc_arrays = Vec::new();
+            let mut buf = atrium_spv_runtime::descriptor_table_buffer(0);
+            // SAFETY: helper fn pointers are static extern "C" symbols in
+            // atrium-spv-runtime and outlive the pass flush.
+            unsafe {
+                atrium_spv_runtime::write_helper_pointers(
+                    &mut buf,
+                    atrium_spv_runtime::atrium_tex_sample_2d,
+                    atrium_spv_runtime::atrium_tex_fetch_2d,
+                    atrium_spv_runtime::atrium_tex_sample_2d_lod,
+                    atrium_spv_runtime::atrium_tex_sample_2d_array,
+                    atrium_spv_runtime::atrium_tex_sample_cube,
+                    atrium_spv_runtime::atrium_tex_gather_2d,
+                    atrium_spv_runtime::atrium_tex_sample_2d_array_lod,
+                    atrium_spv_runtime::atrium_tex_sample_cube_lod,
+                    atrium_spv_runtime::atrium_tex_sample_2d_dref,
+                    atrium_spv_runtime::atrium_deriv,
+                );
+            }
+            place_fs_uniform_block(&mut buf, &vs_uniforms_buf, target_id);
+            uniforms_buf = buf;
+        } else if !state.bound_uniforms.is_empty() {
+            // UBO-only path: reuse the UBO bytes snapshotted into
+            // `vs_uniforms_buf` for the FS as well.
+            tex_descs = Vec::new();
+            sampler_descs = Vec::new();
+            uniforms_buf = vs_uniforms_buf.clone();
+            mip_desc_arrays = Vec::new();
+        } else {
+            tex_descs = Vec::new();
+            sampler_descs = Vec::new();
+            mip_desc_arrays = Vec::new();
+            uniforms_buf = Vec::new();
+        }
+        Some(FragmentBindings { vs_uniforms_buf, uniforms_buf, tex_descs, sampler_descs, mip_desc_arrays })
+    }
+
+    /// A stand-in colour target for a pass with none (a depth-only pass
+    /// such as a shadow map): no colour bytes, the bound depth image's
+    /// size. `None` when `target_id` names an image or no depth image is
+    /// bound.
+    fn depth_only_target(&self, target_id: ResourceId, state: &PassState) -> Option<ImageStorage> {
+        if target_id.raw() != 0 {
+            return None;
+        }
+        let depths = self.depth_images.lock().unwrap();
+        let d = depths.get(&state.depth_attachment?)?;
+        Some(ImageStorage {
+            width: d.width,
+            height: d.height,
+            pixels: Vec::new(),
+            array_layers: 1,
+            mip_levels: Vec::new(),
+            tex_format: atrium_spv_runtime::TexFormat::Rgba8Unorm as u32,
+            bytes_per_texel: 0,
+            kind: TargetKind::None,
+        })
+    }
+
+    /// `vkCmdClearAttachments` inside a pass: colour slot 0 is the pass's
+    /// target and slot k its k-th extra attachment; the depth aspect clears
+    /// the bound depth image. Each attachment takes its raw clear words in
+    /// its own format, inside each rect.
+    fn clear_attachments(
+        &self,
+        target_id: ResourceId,
+        state: &PassState,
+        cmd: &aqueduct_gpu::ClearAttachmentsCmd,
+    ) {
+        const COLOR: u32 = 0x1;
+        const DEPTH: u32 = 0x2;
+        for att in &cmd.attachments {
+            let cv = &att.clear_value;
+            let words: [u32; 4] = std::array::from_fn(|i| {
+                u32::from_le_bytes([cv[i * 4], cv[i * 4 + 1], cv[i * 4 + 2], cv[i * 4 + 3]])
+            });
+            if att.aspect_mask & COLOR != 0 {
+                let slot = att.color_attachment as usize;
+                let id = if slot == 0 {
+                    Some(target_id.raw())
+                } else {
+                    state.extra_color_targets.get(slot - 1).copied()
+                };
+                let mut images = self.images.lock().unwrap();
+                let Some(img) = id.and_then(|id| images.get_mut(&(id as u64))) else {
+                    log::warn!("ClearAttachments: colour slot {slot} has no image");
+                    continue;
+                };
+                let texel = img.kind.clear_texel(words)
+                    .unwrap_or_else(|| unorm8_clear_texel(img.tex_format, words).to_vec());
+                for r in &cmd.rects {
+                    fill_rect(&mut img.pixels, img.width, img.height, r, &texel);
+                }
+            }
+            if att.aspect_mask & DEPTH != 0 {
+                let Some(id) = state.depth_attachment else {
+                    log::warn!("ClearAttachments: depth aspect with no depth attachment");
+                    continue;
+                };
+                let mut depths = self.depth_images.lock().unwrap();
+                if let Some(d) = depths.get_mut(&id) {
+                    let texel = words[0].to_le_bytes();
+                    // SAFETY: an f32 slice viewed as bytes: same memory, u8
+                    // has no alignment, and every byte pattern is a valid f32.
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            d.pixels.as_mut_ptr().cast::<u8>(), d.pixels.len() * 4)
+                    };
+                    for r in &cmd.rects {
+                        fill_rect(bytes, d.width, d.height, r, &texel);
+                    }
                 }
             }
         }
@@ -1885,13 +2320,17 @@ impl Tier2Backend {
         let mut images = self.images.lock().unwrap();
         let mut primary = match images.remove(&(target_id.raw() as u64)) {
             Some(i) => i,
-            None => {
-                log::warn!("flush_triangle_batch target={target_id}: \
-                            target image not registered");
-                setups.clear();
-                draws.clear();
-                return;
-            }
+            // A depth-only pass: no colour image, the depth image's size.
+            None => match self.depth_only_target(target_id, state) {
+                Some(i) => i,
+                None => {
+                    log::warn!("flush_triangle_batch target={target_id}: \
+                                target image not registered");
+                    setups.clear();
+                    draws.clear();
+                    return;
+                }
+            },
         };
         let mut extra_storages: Vec<(u32, ImageStorage)> =
             state.extra_color_targets.iter()
@@ -1899,6 +2338,10 @@ impl Tier2Backend {
                 .filter_map(|&e| images.remove(&(e as u64)).map(|s| (e, s)))
                 .collect();
         let width = primary.width;
+        let height = primary.height;
+        let kinds: Vec<TargetKind> = std::iter::once(primary.kind)
+            .chain(extra_storages.iter().map(|(_, s)| s.kind))
+            .collect();
         {
             let pixels = &mut primary.pixels[..];
             let mut extra_slices: Vec<&mut [u8]> = extra_storages
@@ -1925,11 +2368,13 @@ impl Tier2Backend {
             let fs_spans: Vec<Option<atrium_spv_loader::FsSpanMain>> =
                 draws.iter().map(|d| d.fs_span).collect();
             self.registry.rasterize_pass(
-                setups, &dts, &fs_mains, &fs_spans, width, pixels, db_ref, sb_ref,
-                &mut extra_slices,
+                setups, &dts, &fs_mains, &fs_spans, width, height, &kinds,
+                pixels, db_ref, sb_ref, &mut extra_slices,
             );
         }
-        images.insert(target_id.raw() as u64, primary);
+        if primary.kind != TargetKind::None {
+            images.insert(target_id.raw() as u64, primary);
+        }
         for (eid, st) in extra_storages {
             images.insert(eid as u64, st);
         }
@@ -2073,43 +2518,19 @@ impl Tier2Backend {
                 depth_buffer, stencil_buffer, state);
         }
 
-        // Pre-snapshot bound-texture image data BEFORE the
-        // images-lock acquisition below.  We just need stable
-        // raw pointers (TexDesc.data) for the sampled textures
-        // -- Vec<u8> heap addresses survive HashMap reshapes,
-        // so the raw pointers remain valid for the duration
-        // of fill_image_triangle even after we release this
-        // read lock.  Keeping this OUTSIDE the mut-lock below
-        // avoids reacquiring `self.images` recursively (a
-        // deadlock on the same thread).
-        // Snapshot includes base level pointer + dimensions
-        // and per-mip pointers + dimensions for levels >= 1.
-        // Vec<u8> heap addresses survive HashMap reshapes,
-        // so the raw pointers stay valid through the
-        // per-triangle loop.
-        // (binding, base_ptr, w, h, array_layers, mips)
-        type TextureSnap = (u32, *const u8, u32, u32, u32, Vec<(*const u8, u32, u32)>, u32, u32);
-        let texture_snapshots: Vec<TextureSnap> = {
-            let images = self.images.lock().unwrap();
-            state.bound_textures.iter()
-                .map(|(b, (iid, _))| {
-                    let (data, w, h, layers, mips, fmt, bpp) = images.get(&(*iid as u64))
-                        .filter(|img| img.width > 0 && img.height > 0 && !img.pixels.is_empty())
-                        .map(|img| (
-                            img.pixels.as_ptr(),
-                            img.width, img.height,
-                            img.array_layers,
-                            img.mip_levels.iter()
-                                .map(|m| (m.pixels.as_ptr(), m.width, m.height))
-                                .collect::<Vec<_>>(),
-                            img.tex_format,
-                            img.bytes_per_texel as u32,
-                        ))
-                        .unwrap_or((ZERO_TEXEL_RGBA8.as_ptr(), 1, 1, 1, Vec::new(),
-                                    atrium_spv_runtime::TexFormat::Rgba8Unorm as u32, 4));
-                    (*b, data, w, h, layers, mips, fmt, bpp)
-                })
-                .collect()
+        // Fragment-side bindings (textures, uniform block, helper
+        // table), gathered before the images lock below: they lock
+        // the images themselves.
+        // The shader's own SPIR-V decides its table; the client's
+        // derivative flag can only add quad re-execution.
+        let table_use = self.registry.fs_table_use(fs_shader_id);
+        let fs_derivatives = self.pipeline_fs_derivatives.lock().unwrap()
+            .get(&pipeline_raw).copied().unwrap_or(false)
+            || table_use.is_some_and(|u| u.derivatives);
+        let Some(FragmentBindings {
+            vs_uniforms_buf, uniforms_buf, tex_descs, sampler_descs, mip_desc_arrays,
+        }) = self.fragment_bindings(target_id, state, fs_derivatives, table_use) else {
+            return;
         };
 
         // Lock the image storage for the duration of all
@@ -2121,8 +2542,9 @@ impl Tier2Backend {
         // re-inserted after the render block.  The lock is
         // held throughout so no other thread reshapes the
         // map or re-creates a removed id mid-draw.
+        let depth_only = self.depth_only_target(target_id, state);
         let mut images = self.images.lock().unwrap();
-        let mut primary = match images.remove(&(target_id.raw() as u64)) {
+        let mut primary = match images.remove(&(target_id.raw() as u64)).or(depth_only) {
             Some(i) => i,
             None => {
                 log::warn!("Draw target={target_id}: target image not registered");
@@ -2254,192 +2676,9 @@ impl Tier2Backend {
             .get(&pipeline_raw).copied().unwrap_or(false);
         let sample_count = self.pipeline_sample_count.lock().unwrap()
             .get(&pipeline_raw).copied().unwrap_or(1);
-        let fs_derivatives = self.pipeline_fs_derivatives.lock().unwrap()
-            .get(&pipeline_raw).copied().unwrap_or(false);
         let fs_writes_depth = self.pipeline_fs_writes_depth.lock().unwrap()
             .get(&pipeline_raw).copied().unwrap_or(false);
 
-        // Build the uniforms buffer if any COMBINED_IMAGE_SAMPLER
-        // bindings are live.  Layout (atrium-spv-runtime
-        // UNIFORMS_HELPERS_BASE / UNIFORMS_DESC_BASE):
-        //   bytes  0..64 : helper fn ptr table (atrium_tex_
-        //                  sample_2d, _fetch_2d, _sample_2d_lod,
-        //                  _sample_2d_array, _sample_cube,
-        //                  _gather_2d, _sample_2d_array_lod,
-        //                  _sample_cube_lod)
-        //   bytes 64+B*16: (TexDesc*, SamplerDesc*) for binding B
-        //
-        // `tex_descs` + `sampler_descs` own the raw `TexDesc` /
-        // `SamplerDesc` structs the table pointers reference;
-        // they're held in named bindings (NOT `let _ = ...`)
-        // through the per-triangle loop so the heap stays
-        // alive while `fill_image_triangle` deref's the
-        // pointers.  Same shape as the storage-image
-        // dispatcher's image-table lifetime fix (commit
-        // e0dce68).
-        let tex_descs: Vec<atrium_spv_runtime::TexDesc>;
-        let sampler_descs: Vec<atrium_spv_runtime::SamplerDesc>;
-        // Per-binding per-mip TexDesc arrays.  Owned heap
-        // here so `mip_descs` raw pointers survive the
-        // per-triangle loop.  Index = position in `td`.
-        let mip_desc_arrays: Vec<Vec<atrium_spv_runtime::TexDesc>>;
-        let vs_uniforms_buf: Vec<u8> = if !state.bound_uniforms.is_empty() {
-            let lowest_binding = state.bound_uniforms.keys().min().copied().unwrap_or(0);
-            let buffer_id = state.bound_uniforms[&lowest_binding];
-            let ubo_bytes = self.buffers.lock().unwrap()
-                .get(&buffer_id).map(|b| b.bytes.clone())
-                .unwrap_or_default();
-            if ubo_bytes.is_empty() {
-                log::warn!("Draw target={target_id}: UBO buffer {buffer_id} \
-                            not registered or empty; binding {lowest_binding}");
-            }
-            ubo_bytes
-        } else {
-            Vec::new()
-        };
-        let uniforms_buf: Vec<u8>;
-        if !state.bound_textures.is_empty() {
-            // Sort the snapshot by binding so per-binding
-            // slot indices line up with the FS's `Binding`
-            // decorations.
-            let mut snaps = texture_snapshots.clone();
-            snaps.sort_by_key(|(b, _, _, _, _, _, _, _)| *b);
-            let max_binding = snaps.iter()
-                .map(|(b, _, _, _, _, _, _, _)| *b as usize).max().unwrap_or(0);
-            let slot_count = max_binding + 1;
-            let samplers_guard = self.samplers.lock().unwrap();
-            let mut td: Vec<atrium_spv_runtime::TexDesc> =
-                Vec::with_capacity(snaps.len());
-            let mut sd: Vec<atrium_spv_runtime::SamplerDesc> =
-                Vec::with_capacity(snaps.len());
-            let mut mip_arrays: Vec<Vec<atrium_spv_runtime::TexDesc>> =
-                Vec::with_capacity(snaps.len());
-            let placeholder_samp = atrium_spv_runtime::SamplerDesc {
-                mag_filter: 0, min_filter: 0, wrap_s: 0, wrap_t: 0,
-                compare_enable: 0, compare_op: 0,
-            };
-            for (b, data, w, h, layers, mips, fmt, bpp) in &snaps {
-                let (_, sampler_id) = *state.bound_textures.get(b)
-                    .unwrap_or(&(0, 0));
-                let bpp = *bpp;
-                // depth = array-layer / cube-face count;
-                // slice_bytes = per-layer stride.  The runtime
-                // array / cube helpers (`atrium_tex_sample_2d_
-                // array`, `_sample_cube`) read these to address
-                // `data + layer * slice_bytes`.
-                let depth = (*layers).max(1);
-                let slice_bytes = if depth > 1 { *w * *h * bpp } else { 0 };
-                // Build the per-mip TexDesc array.  Level 0 is
-                // duplicated at slot 0 to keep
-                // `pick_tex_mip(lod=0)` consistent (it falls
-                // back to the base when lod=0); levels 1..N
-                // come from the snapshot's mip pointers.
-                let mut mips_v: Vec<atrium_spv_runtime::TexDesc> =
-                    Vec::with_capacity(1 + mips.len());
-                mips_v.push(atrium_spv_runtime::TexDesc {
-                    data: *data,
-                    width: *w, height: *h,
-                    stride_bytes: *w * bpp,
-                    format: *fmt,
-                    mip_count: 0, mip_descs: std::ptr::null(),
-                    depth, slice_bytes,
-                });
-                for (mptr, mw, mh) in mips {
-                    mips_v.push(atrium_spv_runtime::TexDesc {
-                        data: *mptr,
-                        width: *mw, height: *mh,
-                        stride_bytes: *mw * bpp,
-                        format: *fmt,
-                        mip_count: 0, mip_descs: std::ptr::null(),
-                        depth, slice_bytes: if depth > 1 { *mw * *mh * bpp } else { 0 },
-                    });
-                }
-                let mip_count = mips_v.len() as u32;
-                let mips_ptr = if mip_count > 1 { mips_v.as_ptr() }
-                               else { std::ptr::null() };
-                td.push(atrium_spv_runtime::TexDesc {
-                    data: *data,
-                    width: *w, height: *h,
-                    stride_bytes: *w * bpp,
-                    format: *fmt,
-                    mip_count, mip_descs: mips_ptr,
-                    depth, slice_bytes,
-                });
-                mip_arrays.push(mips_v);
-                sd.push(samplers_guard.get(&sampler_id).copied()
-                    .unwrap_or(placeholder_samp));
-            }
-            tex_descs = td;
-            sampler_descs = sd;
-            mip_desc_arrays = mip_arrays;
-            // Allocate + populate.
-            let mut buf = atrium_spv_runtime::descriptor_table_buffer(slot_count);
-            // SAFETY: helper fn pointers are static extern "C" symbols in
-            // atrium-spv-runtime; `tex_descs` and `sampler_descs` are moved into
-            // `OwnedDraw` (alongside `uniforms_buf`) so they outlive the pass flush.
-            unsafe {
-                atrium_spv_runtime::write_helper_pointers(
-                    &mut buf,
-                    atrium_spv_runtime::atrium_tex_sample_2d,
-                    atrium_spv_runtime::atrium_tex_fetch_2d,
-                    atrium_spv_runtime::atrium_tex_sample_2d_lod,
-                    atrium_spv_runtime::atrium_tex_sample_2d_array,
-                    atrium_spv_runtime::atrium_tex_sample_cube,
-                    atrium_spv_runtime::atrium_tex_gather_2d,
-                    atrium_spv_runtime::atrium_tex_sample_2d_array_lod,
-                    atrium_spv_runtime::atrium_tex_sample_cube_lod,
-                    atrium_spv_runtime::atrium_tex_sample_2d_dref,
-                    atrium_spv_runtime::atrium_deriv,
-                );
-                for (i, (binding, _, _, _, _, _, _, _)) in snaps.iter().enumerate() {
-                    atrium_spv_runtime::write_descriptor_slot(
-                        &mut buf, *binding as usize,
-                        &tex_descs[i] as *const _,
-                        &sampler_descs[i] as *const _,
-                    );
-                }
-            }
-            uniforms_buf = buf;
-        } else if fs_derivatives {
-            // No textures, and the FS calls `atrium_deriv` (loaded
-            // from uniforms + offset 72).  Even when a UBO is bound
-            // for the VS (`vs_uniforms_buf` already holds those bytes),
-            // the FS requires the 80-byte helper table at `uniforms`.
-            tex_descs = Vec::new();
-            sampler_descs = Vec::new();
-            mip_desc_arrays = Vec::new();
-            let mut buf = atrium_spv_runtime::descriptor_table_buffer(0);
-            // SAFETY: helper fn pointers are static extern "C" symbols in
-            // atrium-spv-runtime and outlive the pass flush.
-            unsafe {
-                atrium_spv_runtime::write_helper_pointers(
-                    &mut buf,
-                    atrium_spv_runtime::atrium_tex_sample_2d,
-                    atrium_spv_runtime::atrium_tex_fetch_2d,
-                    atrium_spv_runtime::atrium_tex_sample_2d_lod,
-                    atrium_spv_runtime::atrium_tex_sample_2d_array,
-                    atrium_spv_runtime::atrium_tex_sample_cube,
-                    atrium_spv_runtime::atrium_tex_gather_2d,
-                    atrium_spv_runtime::atrium_tex_sample_2d_array_lod,
-                    atrium_spv_runtime::atrium_tex_sample_cube_lod,
-                    atrium_spv_runtime::atrium_tex_sample_2d_dref,
-                    atrium_spv_runtime::atrium_deriv,
-                );
-            }
-            uniforms_buf = buf;
-        } else if !state.bound_uniforms.is_empty() {
-            // UBO-only path: reuse the UBO bytes snapshotted into
-            // `vs_uniforms_buf` for the FS as well.
-            tex_descs = Vec::new();
-            sampler_descs = Vec::new();
-            uniforms_buf = vs_uniforms_buf.clone();
-            mip_desc_arrays = Vec::new();
-        } else {
-            tex_descs = Vec::new();
-            sampler_descs = Vec::new();
-            mip_desc_arrays = Vec::new();
-            uniforms_buf = Vec::new();
-        }
         // P1b.2: tex_descs / sampler_descs / mip_desc_arrays (the
         // heaps the raw pointers in uniforms_buf reference) are now
         // MOVED into the batch's `OwnedDraw`, which keeps them alive
@@ -2741,7 +2980,9 @@ impl Tier2Backend {
         }; // end render block -- pixels / extra_slices borrows end here
         let _ = render_ok;
         // Re-insert the owned attachment storages.
-        images.insert(target_id.raw() as u64, primary);
+        if primary.kind != TargetKind::None {
+            images.insert(target_id.raw() as u64, primary);
+        }
         for (eid, st) in extra_storages {
             images.insert(eid as u64, st);
         }
@@ -3587,8 +3828,8 @@ impl Tier2Backend {
     ///  32   imageOffset:VkOffset3D  (x:i32, y:i32, z:i32)
     ///  44   imageExtent:VkExtent3D  (w:u32, h:u32, d:u32)
     ///
-    /// Today we only support 2D RGBA8 (4 bytes/texel) -- the
-    /// existing `ImageStorage` shape.  Mip / array / 3D land
+    /// Copies the base level of a 2D image at its own texel size
+    /// (`ImageStorage::bytes_per_texel`).  Mip / array / 3D land
     /// when those format paths land too.
     fn execute_copy_image_to_buffer(&self, body: &[u8]) {
         if body.len() < 16 {
@@ -3604,16 +3845,15 @@ impl Tier2Backend {
         // Snapshot src pixels under the images lock; drop the
         // lock before touching `buffers` so the two never
         // collide on later concurrent paths.
-        let src_snap: Option<(u32, u32, Vec<u8>)> = {
+        let src_snap: Option<(u32, u32, Vec<u8>, usize)> = {
             let images = self.images.lock().unwrap();
             images.get(&(src_id as u64)).map(|img|
-                (img.width, img.height, img.pixels.clone()))
+                (img.width, img.height, img.pixels.clone(), img.bytes_per_texel))
         };
-        let Some((src_w, src_h, src_pixels)) = src_snap else {
+        let Some((src_w, src_h, src_pixels, bpp)) = src_snap else {
             log::warn!("CopyImgToBuf: src image {src_id} not registered");
             return;
         };
-        let bpp: usize = 4; // RGBA8 only for now.
         let src_stride = src_w as usize * bpp;
 
         let mut buffers = self.buffers.lock().unwrap();
@@ -3949,10 +4189,25 @@ impl Tier2Backend {
                        assembled.vertex_count, n_verts - tri_count * 3);
         }
 
+        // Fragment-side bindings, before the images lock (see
+        // dispatch_draw).
+        // The shader's own SPIR-V decides its table; the client's
+        // derivative flag can only add quad re-execution.
+        let table_use = self.registry.fs_table_use(fs_shader_id);
+        let fs_derivatives = self.pipeline_fs_derivatives.lock().unwrap()
+            .get(&pipeline_raw).copied().unwrap_or(false)
+            || table_use.is_some_and(|u| u.derivatives);
+        let Some(FragmentBindings {
+            vs_uniforms_buf, uniforms_buf, tex_descs, sampler_descs, mip_desc_arrays,
+        }) = self.fragment_bindings(target_id, state, fs_derivatives, table_use) else {
+            return;
+        };
+
         // MRT: same owned-removal pattern as dispatch_draw --
         // see the comment there.
+        let depth_only = self.depth_only_target(target_id, state);
         let mut images = self.images.lock().unwrap();
-        let primary = match images.remove(&(target_id.raw() as u64)) {
+        let primary = match images.remove(&(target_id.raw() as u64)).or(depth_only) {
             Some(i) => i,
             None => {
                 log::warn!("DrawIndexed target={target_id}: target image not registered");
@@ -4031,9 +4286,9 @@ impl Tier2Backend {
             ]);
         }
         // Stencil scratch (lazy alloc, mirror of
-        // dispatch_draw's setup).
-        let stencil_state = state.raster
-            .and_then(|r| r.stencil);
+        // dispatch_draw's setup): the pipeline's face state only
+        // when its test (or the dynamic override) is on.
+        let stencil_state = compute_effective_stencil(state);
         if stencil_state.is_some() && stencil_buffer.is_none() {
             *stencil_buffer = Some(vec![
                 0u8;
@@ -4170,6 +4425,9 @@ impl Tier2Backend {
                 blend_state: raster.blend,
                 blend_extra: &state.blend_extra,
                 varying_f32_count,
+                uniforms: &uniforms_buf,
+                vs_uniforms: &vs_uniforms_buf,
+                uses_derivatives: fs_derivatives,
                 viewport: dt_viewport,
                 scissor: dt_scissor,
                 cull_mode: state.cull_mode_override.unwrap_or(raster.cull_mode),
@@ -4203,14 +4461,13 @@ impl Tier2Backend {
         }
         }
         // P1b.2 — snapshot this indexed draw's shared fragment-side
-        // state into the pass batch.  Indexed draws carry no texture
-        // / UBO uniforms (the dt above leaves `uniforms` defaulted),
-        // so the keep-alive Vecs are empty.
+        // state into the pass batch; it owns the descriptor storage
+        // `uniforms_buf` points into.
         if let Some(fs_main) = fs_main_opt {
             let draw_idx = batch_draws.len() as u32;
             for s in &mut all_setups { s.draw_idx = draw_idx; }
             let fs_const_color = if self.registry.fs_pixel_invariant(fs_shader_id) {
-                Some(eval_const_fs(fs_main, &[], &state.push_constants))
+                Some(eval_const_fs(fs_main, &uniforms_buf, &state.push_constants))
             } else { None };
             let fs_blend_lut = fs_const_color.filter(|_| raster.blend.enable)
                 .and_then(|cc| {
@@ -4223,16 +4480,14 @@ impl Tier2Backend {
                 merge_rect_setups(&mut all_setups);
             }
             batch_draws.push(OwnedDraw {
-                uniforms: Vec::new(),
+                uniforms: uniforms_buf,
                 push_constants: state.push_constants.clone(),
                 blend_state: raster.blend,
                 blend_extra: state.blend_extra.clone(),
                 compute_implicit_lod: fs_implicit_lod
                     && !state.bound_textures.is_empty()
                     && varying_f32_count >= 2,
-                // Indexed draws don't wire a derivatives uniform
-                // table (matches the dt's defaulted uses_derivatives).
-                uses_derivatives: false,
+                uses_derivatives: fs_derivatives,
                 sample_count,
                 swap_rb,
                 srgb_target,
@@ -4242,16 +4497,18 @@ impl Tier2Backend {
                 fs_texblit: None,
                 fs_span: self.registry.get(fs_shader_id)
                     .and_then(|s| s.entry_points.fs_span_main),
-                _tex_descs: Vec::new(),
-                _sampler_descs: Vec::new(),
-                _mip_desc_arrays: Vec::new(),
+                _tex_descs: tex_descs,
+                _sampler_descs: sampler_descs,
+                _mip_desc_arrays: mip_desc_arrays,
             });
             batch_setups.append(&mut all_setups);
         }
         true
         }; // end render block
         let _ = render_ok;
-        images.insert(target_id.raw() as u64, primary);
+        if primary.kind != TargetKind::None {
+            images.insert(target_id.raw() as u64, primary);
+        }
         for (eid, st) in extra_storages {
             images.insert(eid as u64, st);
         }
@@ -4262,7 +4519,9 @@ impl Backend for Tier2Backend {
     fn identity(&self) -> BackendId {
         BackendId::new(GpuVendor::Software, 2)
     }
-    fn caps(&self) -> u64 { 0 }
+    fn caps(&self) -> u64 {
+        aqueduct_gpu::HandshakeResponse::CAPS_WIDE_COLOR_TARGETS
+    }
     fn max_frame_bytes(&self) -> u32 { 1 << 20 }
     fn max_fences_inflight(&self) -> u32 { 16 }
 
@@ -4332,6 +4591,7 @@ impl Backend for Tier2Backend {
             mip_levels: Vec::new(),
             tex_format: atrium_spv_runtime::TexFormat::Rgba8Unorm as u32,
             bytes_per_texel: 4,
+            kind: TargetKind::Unorm8,
         });
     }
 
@@ -4342,6 +4602,7 @@ impl Backend for Tier2Backend {
             .get_mut(&(image_id.raw() as u64))
         {
             img.tex_format = tex as u32;
+            img.kind = TargetKind::of_vk_format(vk_format);
             // Narrow formats store fewer bytes per texel than the
             // 4-byte default `image_created_layered` allocated.
             // The buffer is freshly zeroed at creation, so resize
@@ -4764,6 +5025,109 @@ pub(crate) fn half_to_f32(h: u16) -> f32 {
 fn fill_rgba8(pixels: &mut [u8], rgba: [u8; 4]) {
     for px in pixels.chunks_exact_mut(4) {
         px.copy_from_slice(&rgba);
+    }
+}
+
+/// What [`Tier2Backend::fragment_bindings`] gathers for one draw; the
+/// descriptor vectors back raw pointers inside `uniforms_buf`.
+struct FragmentBindings {
+    vs_uniforms_buf: Vec<u8>,
+    uniforms_buf: Vec<u8>,
+    tex_descs: Vec<atrium_spv_runtime::TexDesc>,
+    sampler_descs: Vec<atrium_spv_runtime::SamplerDesc>,
+    mip_desc_arrays: Vec<Vec<atrium_spv_runtime::TexDesc>>,
+}
+
+/// The uniform block range the ICD advertises
+/// (`maxUniformBufferRange`): the most a shader's constant-offset
+/// uniform loads can reach past the block's base.
+const FS_UNIFORM_BLOCK_RANGE: usize = 16384;
+
+/// Put a fragment shader's uniform block after its descriptor table, at
+/// `FS_UNIFORMS_UBO_BASE`, where a shader that samples or takes
+/// derivatives reads it.  The table always extends a whole block range
+/// past that base (zeros beyond the bound bytes), because uniform loads
+/// are not bounded against the buffer: an unbound or short block reads
+/// zeros, never past the allocation.  A table with more slots than fit
+/// below the base keeps no uniform block (and says so).
+fn place_fs_uniform_block(table: &mut Vec<u8>, ubo: &[u8], target_id: ResourceId) {
+    let base = atrium_spv_ir::FS_UNIFORMS_UBO_BASE as usize;
+    let fits = table.len() <= base;
+    if !fits && !ubo.is_empty() {
+        log::warn!("Draw target={target_id}: descriptor table of {} bytes leaves no \
+                    room for the uniform block at {base}", table.len());
+    }
+    let end = base + FS_UNIFORM_BLOCK_RANGE;
+    if table.len() < end {
+        table.resize(end, 0);
+    }
+    if fits {
+        let n = ubo.len().min(FS_UNIFORM_BLOCK_RANGE);
+        table[base..base + n].copy_from_slice(&ubo[..n]);
+    }
+}
+
+/// The clear words of a `BeginRenderPass` body: the extended body's raw
+/// `VkClearValue` words at 12..28 when present, else the 8-bit clear as
+/// unorm floats.
+fn begin_rp_clear_words(body: &[u8], rgba: [u8; 4]) -> [u32; 4] {
+    match body.get(12..28) {
+        Some(w) => std::array::from_fn(|i| {
+            u32::from_le_bytes([w[i * 4], w[i * 4 + 1], w[i * 4 + 2], w[i * 4 + 3]])
+        }),
+        None => rgba.map(|c| (f32::from(c) / 255.0).to_bits()),
+    }
+}
+
+/// Clear every texel of a colour image: 8-bit images take `rgba` (in their
+/// own channel order), 32-bit ones the raw clear words.
+fn clear_image(img: &mut ImageStorage, rgba: [u8; 4], words: [u32; 4]) {
+    match img.kind.clear_texel(words) {
+        Some(texel) => {
+            for px in img.pixels.chunks_exact_mut(texel.len()) {
+                px.copy_from_slice(&texel);
+            }
+        }
+        None => fill_rgba8(&mut img.pixels, clear_bytes_for_format(img.tex_format, rgba)),
+    }
+}
+
+/// An 8-bit texel for clear words read as floats, sRGB-encoded for an sRGB
+/// image and in the image's channel order.
+fn unorm8_clear_texel(tex_format: u32, words: [u32; 4]) -> [u8; 4] {
+    let srgb = is_srgb_tex_format(tex_format);
+    let rgba: [u8; 4] = std::array::from_fn(|i| {
+        let v = f32::from_bits(words[i]);
+        let v = if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
+        let v = if srgb && i < 3 {
+            if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }
+        } else {
+            v
+        };
+        (v * 255.0 + 0.5) as u8
+    });
+    clear_bytes_for_format(tex_format, rgba)
+}
+
+/// The texels of `rect` (clipped to `width` x `height`, layer 0) in an
+/// image whose texels are `texel.len()` bytes, set to `texel`.
+fn fill_rect(pixels: &mut [u8], width: u32, height: u32, rect: &aqueduct_gpu::ClearRect, texel: &[u8]) {
+    let bpt = texel.len();
+    if bpt == 0 || rect.base_array_layer != 0 {
+        return;
+    }
+    let x0 = rect.x.max(0) as u32;
+    let y0 = rect.y.max(0) as u32;
+    let x1 = (i64::from(rect.x) + i64::from(rect.width)).clamp(0, i64::from(width)) as u32;
+    let y1 = (i64::from(rect.y) + i64::from(rect.height)).clamp(0, i64::from(height)) as u32;
+    for y in y0..y1 {
+        let row = y as usize * width as usize * bpt;
+        for x in x0..x1 {
+            let at = row + x as usize * bpt;
+            if let Some(dst) = pixels.get_mut(at..at + bpt) {
+                dst.copy_from_slice(texel);
+            }
+        }
     }
 }
 

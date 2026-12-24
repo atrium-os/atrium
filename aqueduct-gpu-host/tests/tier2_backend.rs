@@ -2207,3 +2207,243 @@ fn tier1_path_with_huge_command_count_is_rejected() {
     b[20..24].copy_from_slice(&u32::MAX.to_le_bytes());
     assert!(PathOpParams::from_bytes(&b).is_err());
 }
+
+/// A fragment shader writing a constant `vec4` to location 0 and a
+/// constant `uvec2` to location 1, as a renderer with a colour target and
+/// a visibility (ids) target does.
+fn build_colour_and_ids_fs(rgba: [f32; 4], ids: [u32; 2]) -> Vec<u8> {
+    use rspirv::binary::Assemble;
+    use rspirv::dr::Operand;
+    use rspirv::spirv::{
+        AddressingModel, Capability, Decoration, ExecutionMode, ExecutionModel,
+        FunctionControl, MemoryModel, StorageClass,
+    };
+    let mut b = rspirv::dr::Builder::new();
+    b.set_version(1, 0);
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+    let void = b.type_void();
+    let f32t = b.type_float(32, None);
+    let u32t = b.type_int(32, 0);
+    let v4 = b.type_vector(f32t, 4);
+    let uv2 = b.type_vector(u32t, 2);
+    let void_fn = b.type_function(void, vec![]);
+    let ptr_v4 = b.type_pointer(None, StorageClass::Output, v4);
+    let ptr_uv2 = b.type_pointer(None, StorageClass::Output, uv2);
+    let cs: Vec<_> = rgba.iter().map(|x| b.constant_bit32(f32t, x.to_bits())).collect();
+    let colour = b.constant_composite(v4, cs);
+    let is: Vec<_> = ids.iter().map(|x| b.constant_bit32(u32t, *x)).collect();
+    let idv = b.constant_composite(uv2, is);
+    let out0 = b.variable(ptr_v4, None, StorageClass::Output, None);
+    b.decorate(out0, Decoration::Location, vec![Operand::LiteralBit32(0)]);
+    let out1 = b.variable(ptr_uv2, None, StorageClass::Output, None);
+    b.decorate(out1, Decoration::Location, vec![Operand::LiteralBit32(1)]);
+    let main = b.begin_function(void, None, FunctionControl::NONE, void_fn).unwrap();
+    b.begin_block(None).unwrap();
+    b.store(out0, colour, None, vec![]).unwrap();
+    b.store(out1, idv, None, vec![]).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::Fragment, main, "main", vec![out0, out1]);
+    b.execution_mode(main, ExecutionMode::OriginUpperLeft, vec![]);
+    let words: Vec<u32> = b.module().assemble();
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+/// `out = frame.tint * dFdx(gl_FragCoord.x)`, with `frame` a uniform block
+/// at set 0 binding 0. dFdx of the window x is 1 everywhere, so the output
+/// is the block's colour; the derivative puts the fragment shader's
+/// uniforms argument in descriptor-table mode.
+fn build_ubo_times_derivative_fs() -> Vec<u8> {
+    use rspirv::binary::Assemble;
+    use rspirv::dr::Operand;
+    use rspirv::spirv::{
+        AddressingModel, BuiltIn, Capability, Decoration, ExecutionMode,
+        ExecutionModel, FunctionControl, MemoryModel, StorageClass,
+    };
+    let mut b = rspirv::dr::Builder::new();
+    b.set_version(1, 0);
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+    let void = b.type_void();
+    let f32t = b.type_float(32, None);
+    let i32t = b.type_int(32, 1);
+    let v4 = b.type_vector(f32t, 4);
+    let void_fn = b.type_function(void, vec![]);
+    let block = b.type_struct(vec![v4]);
+    b.decorate(block, Decoration::Block, vec![]);
+    b.member_decorate(block, 0, Decoration::Offset, vec![Operand::LiteralBit32(0)]);
+    let ptr_block = b.type_pointer(None, StorageClass::Uniform, block);
+    let ptr_u_v4 = b.type_pointer(None, StorageClass::Uniform, v4);
+    let ptr_in_v4 = b.type_pointer(None, StorageClass::Input, v4);
+    let ptr_out_v4 = b.type_pointer(None, StorageClass::Output, v4);
+    let frame = b.variable(ptr_block, None, StorageClass::Uniform, None);
+    b.decorate(frame, Decoration::DescriptorSet, vec![Operand::LiteralBit32(0)]);
+    b.decorate(frame, Decoration::Binding, vec![Operand::LiteralBit32(0)]);
+    let coord = b.variable(ptr_in_v4, None, StorageClass::Input, None);
+    b.decorate(coord, Decoration::BuiltIn, vec![Operand::BuiltIn(BuiltIn::FragCoord)]);
+    let out = b.variable(ptr_out_v4, None, StorageClass::Output, None);
+    b.decorate(out, Decoration::Location, vec![Operand::LiteralBit32(0)]);
+    let c0 = b.constant_bit32(i32t, 0);
+    let main = b.begin_function(void, None, FunctionControl::NONE, void_fn).unwrap();
+    b.begin_block(None).unwrap();
+    let p = b.access_chain(ptr_u_v4, None, frame, vec![c0]).unwrap();
+    let tint = b.load(v4, None, p, None, vec![]).unwrap();
+    let fc = b.load(v4, None, coord, None, vec![]).unwrap();
+    let x = b.composite_extract(f32t, None, fc, vec![0]).unwrap();
+    let dx = b.d_pdx(f32t, None, x).unwrap();
+    let v = b.vector_times_scalar(v4, None, tint, dx).unwrap();
+    b.store(out, v, None, vec![]).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::Fragment, main, "main", vec![frame, coord, out]);
+    b.execution_mode(main, ExecutionMode::OriginUpperLeft, vec![]);
+    let words: Vec<u32> = b.module().assemble();
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+fn tier2_registry() -> (TempDir, Arc<Tier2Registry>) {
+    let cache_dir = TempDir::new().unwrap();
+    let registry = Arc::new(Tier2Registry::new(LoaderConfig {
+        cache_root: cache_dir.path().to_path_buf(),
+        abi_version: atrium_spv_ir::TIER2_SHADER_ABI_VERSION,
+        compile_binary: locate_compile_binary(),
+    }));
+    (cache_dir, registry)
+}
+
+fn texel_words(pixels: &[u8], bpt: usize, w: usize, x: usize, y: usize) -> Vec<u32> {
+    let i = (y * w + x) * bpt;
+    pixels[i..i + bpt].chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+}
+
+/// A pass with an RGBA32F colour target and an RG32UI ids target keeps
+/// both at full width: floats exact, ids bit for bit, the second target
+/// first cleared by `vkCmdClearAttachments` with raw integer words.
+#[test]
+fn tier2_backend_wide_colour_and_id_targets_keep_every_bit() {
+    use aqueduct_gpu::frame::{
+        ClearAttachment, ClearAttachmentsCmd, ClearRect, DrawCmd, FrameBuilder,
+        SetViewportCmd,
+    };
+    use aqueduct_gpu::opcodes::FrameOp;
+
+    let (_cache, registry) = tier2_registry();
+    let colour = [0.1f32, 0.8, 0.3, 1.0];
+    let ids = [0xDEAD_BEEF_u32, 7];
+    let vs_id = registry.register(&build_fullscreen_tri_vs()).expect("vs");
+    let fs_id = registry.register(&build_colour_and_ids_fs(colour, ids)).expect("fs");
+    let backend = Tier2Backend::new(registry);
+
+    let colour_img = ResourceId::new(IdNamespace::IcdRuntime, 0xF301);
+    let ids_img = ResourceId::new(IdNamespace::IcdRuntime, 0xF302);
+    let pipeline_id = ResourceId::new(IdNamespace::IcdRuntime, 0xF303);
+    backend.image_created(colour_img, 8, 8);
+    backend.set_image_format(colour_img, 109); // R32G32B32A32_SFLOAT
+    backend.image_created(ids_img, 8, 8);
+    backend.set_image_format(ids_img, 101); // R32G32_UINT
+    backend.bind_pipeline_vs(pipeline_id, vs_id);
+    backend.bind_pipeline(pipeline_id, fs_id);
+
+    // Pass 1: clear the ids target to (5, 9) and draw nothing.
+    let mut fb = FrameBuilder::new(4096);
+    let mut begin = [0u8; 12];
+    begin[..4].copy_from_slice(&colour_img.raw().to_le_bytes());
+    fb.push(FrameOp::BeginRenderPass, &begin).unwrap();
+    let mut mrt = Vec::new();
+    mrt.extend_from_slice(&1u32.to_le_bytes());
+    mrt.extend_from_slice(&ids_img.raw().to_le_bytes());
+    fb.push(FrameOp::BindColorAttachments, &mrt).unwrap();
+    let mut cv = [0u8; 16];
+    cv[..4].copy_from_slice(&5u32.to_le_bytes());
+    cv[4..8].copy_from_slice(&9u32.to_le_bytes());
+    fb.push_clear_attachments(&ClearAttachmentsCmd {
+        attachments: vec![ClearAttachment { aspect_mask: 1, color_attachment: 1, clear_value: cv }],
+        rects: vec![ClearRect { x: 0, y: 0, width: 8, height: 8, base_array_layer: 0, layer_count: 1 }],
+    }).unwrap();
+    fb.push(FrameOp::EndRenderPass, &[]).unwrap();
+    backend.submit_frame(ResourceId::new(IdNamespace::IcdRuntime, 0xF304), 1, fb.as_bytes());
+
+    let id_px = backend.read_image_pixels(ids_img).unwrap();
+    assert_eq!(id_px.len(), 8 * 8 * 8, "RG32UI target is 8 bytes a texel");
+    assert_eq!(texel_words(&id_px, 8, 8, 3, 4), vec![5, 9], "cleared ids");
+
+    // Pass 2: one full-screen draw into both targets.
+    let mut fb = FrameBuilder::new(4096);
+    fb.push(FrameOp::BeginRenderPass, &begin).unwrap();
+    fb.push(FrameOp::BindColorAttachments, &mrt).unwrap();
+    fb.push(FrameOp::BindPipeline, &pipeline_id.raw().to_le_bytes()).unwrap();
+    fb.push_set_viewport(SetViewportCmd {
+        x: 0.0, y: 0.0, width: 8.0, height: 8.0, min_depth: 0.0, max_depth: 1.0,
+    }).unwrap();
+    fb.push_draw(DrawCmd { vertex_count: 3, instance_count: 1, first_vertex: 0, first_instance: 0 }).unwrap();
+    fb.push(FrameOp::EndRenderPass, &[]).unwrap();
+    backend.submit_frame(ResourceId::new(IdNamespace::IcdRuntime, 0xF305), 2, fb.as_bytes());
+
+    let c_px = backend.read_image_pixels(colour_img).unwrap();
+    assert_eq!(c_px.len(), 8 * 8 * 16, "RGBA32F target is 16 bytes a texel");
+    let id_px = backend.read_image_pixels(ids_img).unwrap();
+    let want_c: Vec<u32> = colour.iter().map(|f| f.to_bits()).collect();
+    for (x, y) in [(0, 0), (4, 4), (7, 7), (2, 6)] {
+        assert_eq!(texel_words(&c_px, 16, 8, x, y), want_c, "colour at ({x},{y})");
+        assert_eq!(texel_words(&id_px, 8, 8, x, y), ids.to_vec(), "ids at ({x},{y})");
+    }
+}
+
+/// A fragment shader that reads a uniform block and also takes a
+/// derivative (so its uniforms argument is the descriptor table) sees the
+/// block's bytes, not the table's helper pointers. The client never says
+/// the shader takes derivatives: the daemon reads that from the SPIR-V,
+/// since the shader calls through the table.
+#[test]
+fn tier2_backend_fragment_uniform_block_beside_the_descriptor_table() {
+    use aqueduct_gpu::frame::{DrawCmd, FrameBuilder, SetViewportCmd};
+    use aqueduct_gpu::opcodes::FrameOp;
+
+    let (_cache, registry) = tier2_registry();
+    let vs_id = registry.register(&build_fullscreen_tri_vs()).expect("vs");
+    let fs_id = registry.register(&build_ubo_times_derivative_fs()).expect("fs");
+    let backend = Tier2Backend::new(registry);
+
+    let image_id = ResourceId::new(IdNamespace::IcdRuntime, 0xF311);
+    let pipeline_id = ResourceId::new(IdNamespace::IcdRuntime, 0xF312);
+    let ubo_id = ResourceId::new(IdNamespace::IcdRuntime, 0xF313);
+    backend.image_created(image_id, 8, 8);
+    backend.set_image_format(image_id, 109);
+    backend.bind_pipeline_vs(pipeline_id, vs_id);
+    backend.bind_pipeline(pipeline_id, fs_id);
+    let tint = [0.25f32, 0.5, 0.75, 1.0];
+    backend.buffer_created(ubo_id, 16);
+    let bytes: Vec<u8> = tint.iter().flat_map(|f| f.to_le_bytes()).collect();
+    backend.buffer_write_bytes(ubo_id, 0, &bytes).unwrap();
+
+    // BindDescriptors: set 0, one write {binding 0, UNIFORM_BUFFER (6),
+    // buffer, image 0, sampler 0, offset 0, range 16}.
+    let mut desc = Vec::new();
+    for w in [0u32, 1, 0, 6, ubo_id.raw(), 0, 0] {
+        desc.extend_from_slice(&w.to_le_bytes());
+    }
+    desc.extend_from_slice(&0u64.to_le_bytes());
+    desc.extend_from_slice(&16u64.to_le_bytes());
+
+    let mut fb = FrameBuilder::new(4096);
+    let mut begin = [0u8; 12];
+    begin[..4].copy_from_slice(&image_id.raw().to_le_bytes());
+    fb.push(FrameOp::BeginRenderPass, &begin).unwrap();
+    fb.push(FrameOp::BindPipeline, &pipeline_id.raw().to_le_bytes()).unwrap();
+    fb.push(FrameOp::BindDescriptors, &desc).unwrap();
+    fb.push_set_viewport(SetViewportCmd {
+        x: 0.0, y: 0.0, width: 8.0, height: 8.0, min_depth: 0.0, max_depth: 1.0,
+    }).unwrap();
+    fb.push_draw(DrawCmd { vertex_count: 3, instance_count: 1, first_vertex: 0, first_instance: 0 }).unwrap();
+    fb.push(FrameOp::EndRenderPass, &[]).unwrap();
+    backend.submit_frame(ResourceId::new(IdNamespace::IcdRuntime, 0xF314), 1, fb.as_bytes());
+
+    assert_eq!(backend.draw_count(), 1, "the draw was skipped");
+    let px = backend.read_image_pixels(image_id).unwrap();
+    let want: Vec<u32> = tint.iter().map(|f| f.to_bits()).collect();
+    for (x, y) in [(0, 0), (5, 3), (7, 7)] {
+        assert_eq!(texel_words(&px, 16, 8, x, y), want, "colour at ({x},{y})");
+    }
+}

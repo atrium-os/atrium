@@ -398,6 +398,13 @@ fn emit_function(
     let mut image_handles: HashMap<ValueId, (u32, u32)> = HashMap::new();
     // Pointer-typed Values: (base X-reg, byte offset).
     let mut pointers: HashMap<ValueId, (asm::Xreg, i32)> = HashMap::new();
+    // A fragment shader whose `uniforms` argument (X1) is the descriptor
+    // table finds its uniform blocks past the table's slots.
+    if func.fs_uniforms_is_descriptor_table() {
+        for &id in func.ubo_bindings.keys() {
+            pointers.insert(ValueId(id), (asm::Xreg(1), atrium_spv_ir::FS_UNIFORMS_UBO_BASE as i32));
+        }
+    }
     // SSBO-derived pointers: (the binding's base X-reg, binding).
     // Every access through one is bounds-checked against the
     // binding's size (docs/spec/tier2-robust-access.md, ABI v5).
