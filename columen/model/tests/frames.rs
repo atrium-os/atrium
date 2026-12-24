@@ -1485,3 +1485,72 @@ fn memory_in_several_ranges_is_one_untyped_object_for_each() {
     assert_eq!(used.with_memory(&[12]).err(), Some(Error::BadArgument));
     fresh().with_memory(&[12; 10]).unwrap().check().unwrap();
 }
+
+/// The page the kernel publishes (review finding C-T-10): read by
+/// whoever holds a capability to it, and written, run, sealed or
+/// reached by a device by nobody, whatever rights a capability has.
+#[test]
+fn a_published_page_is_read_and_nothing_else() {
+    let mut s = world().with_published().unwrap();
+    s.check().unwrap();
+    let page = s.published().unwrap();
+    let at = (0..16u16)
+        .map(root)
+        .find(|r| s.cap(*r).unwrap().is_some_and(|c| c.obj == page))
+        .unwrap();
+    let cap = s.cap(at).unwrap().unwrap();
+    assert_eq!(cap.kind, Kind::Frame);
+    assert_eq!(cap.rights, Rights::READ.union(Rights::REVOKE));
+    // Not written, not run, not a device's, not sealed, no trap page.
+    assert_eq!(
+        s.map(at, root(SPACE), Access::Write, None),
+        Err(Error::WrongKind)
+    );
+    assert_eq!(
+        s.map(at, root(SPACE), Access::Exec, Some(root(GRANT))),
+        Err(Error::WrongKind)
+    );
+    assert_eq!(
+        s.map(at, root(DEVICE), Access::Read, None),
+        Err(Error::WrongKind)
+    );
+    assert_eq!(s.seal(at), Err(Error::WrongKind));
+    assert_eq!(
+        s.set_trap_page(root(SPACE), at, false),
+        Err(Error::WrongKind)
+    );
+    // Read, in two spaces through two capabilities.
+    ok(s.map(at, root(SPACE), Access::Read, None));
+    ok(s.copy(at, root(7), Rights::READ));
+    ok(s.map(root(7), root(OTHER_SPACE), Access::Read, None));
+    assert_eq!(s.store(at), Err(Error::NoRights));
+    assert_eq!(s.store(root(7)), Err(Error::NoRights));
+    s.check().unwrap();
+    // The kernel writes it, mapped or not: that is no program's store.
+    assert_eq!(s.frame_version(page), Some(0));
+    ok(s.publish());
+    assert_eq!(s.frame_version(page), Some(1));
+    s.check().unwrap();
+    // It is of no untyped object, and nothing is made of it.
+    assert_eq!(
+        s.retype(at, Kind::Frame, 0, &[root(8)]),
+        Err(Error::WrongKind)
+    );
+    // Revoked, the copies and their mappings go and the page stays.
+    assert_eq!(s.revoke(at, BIG), Ok(Progress::Done));
+    assert_eq!(s.cap(root(7)), Ok(None));
+    assert_eq!(s.published(), Some(page));
+    assert!(s.mapping(at).unwrap().is_some());
+    // With the last capability the mapping goes and the page with
+    // it; no untyped object gains its memory, and none is published
+    // after that.
+    let before = s.clone();
+    assert_eq!(s.delete(at, BIG), Ok(Progress::Done));
+    assert_eq!(s.published(), None);
+    assert_eq!(s.publish(), Err(Error::NotConfigured));
+    assert_eq!(
+        s.cap(S::BOOT_UNTYPED_SLOT).unwrap(),
+        before.cap(S::BOOT_UNTYPED_SLOT).unwrap()
+    );
+    s.check().unwrap();
+}
