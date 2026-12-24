@@ -4622,6 +4622,12 @@ Kernel spec §4.3a, core spec §4j.
 - Test program: `fault-moved-past` and `other-core-fault-moved-past`; the
   thread that faults now waits for good after the instruction that is none.
   Smoke boot 209 checks.
+- Under KVM (9218fcc1, the box, three runs, 209 of 209 each, load about 2.5;
+  `committed-9218fcc1/`): the processor refuses each of the 256 interrupt
+  instructions and the one-byte breakpoint as said, and raises vectors 0, 12,
+  16 and 19 for the four cases, in every image that runs the program. The
+  software machine's three bugs are mended in Vaahana PR 161 (not merged when
+  this was written).
 
 ## 11. How it is checked
 
