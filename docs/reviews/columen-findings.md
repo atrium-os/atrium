@@ -4119,6 +4119,12 @@ Review of 2de36fe (no High). Asked for and built:
     Point 6 has its test at the traps: the server deletes its Reply
     capability while it holds a caller, and the deleting call is
     back with the caller able to run and `PeerGone` its answer.
+    **Reviewed 2026-12-24 (of 51ef626): C-IPC-1 closed; C-IPC-2
+    closed for the worlds without cores.** Owed (Low): in the
+    worlds with cores the hardware stand-in records the words
+    `deliver` writes and compares them with the tag expected for
+    that thread. To be built with the message buffer, whose design
+    note is kernel spec §6.1.3 (not reviewed).
   - **Budgets in the kernel code (mine, 2026-12-23; not
     reviewed).** `docs/spec/columen-core.md` §4f. Words in the
     SchedContext's body and in each core's block; a context out
