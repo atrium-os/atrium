@@ -207,6 +207,8 @@ struct IocGroup {
 pub const TESSERA_IOC_GROUP_INFO: u64 = 0xC038_540A;
 /// `_IOW('T', 7, struct tessera_ioc_group)`: IN | 32 << 16 | 'T' << 8 | 7.
 pub const TESSERA_IOC_GROUP_CREATE: u64 = 0x8020_5407;
+/// `_IOW('T', 13, struct tessera_ioc_group_adopt)` (48 bytes).
+pub const TESSERA_IOC_GROUP_ADOPT: u64 = 0x8030_540d;
 /// `_IOW('T', 8, uint64_t)`.
 pub const TESSERA_IOC_QUOTA_GROUP: u64 = 0x8008_5408;
 /// `_IOW('T', 9, uint64_t)`.
@@ -278,6 +280,25 @@ pub fn tessera_group_info_here(path: &Path) -> io::Result<GroupInfo> {
 pub fn tessera_group_create(path: &Path, key_id: &[u8; 16], group_id: u64) -> io::Result<()> {
     let mut g = IocGroup { key_id: *key_id, group_id, suite: 0, pad: 0 };
     dir_ioctl(path, TESSERA_IOC_GROUP_CREATE, &mut g)
+}
+
+/// keyring.h `struct tessera_ioc_group_adopt`.
+#[repr(C)]
+struct IocGroupAdopt {
+    key_id:   [u8; 16],
+    group_id: u64,
+    suite:    u32,
+    pad:      u32,
+    key_uuid: [u8; 16],
+}
+const _: () = assert!(std::mem::size_of::<IocGroupAdopt>() == 48);
+
+/// Make key group `group_id` whose keys derive with `key_uuid` (a group
+/// restored from a backup disk, backup.md §15.7 step 7): the kernel takes it
+/// on a live volume only for a key loaded restored, once.
+pub fn tessera_group_adopt(path: &Path, key_id: &[u8; 16], group_id: u64, key_uuid: &[u8; 16]) -> io::Result<()> {
+    let mut g = IocGroupAdopt { key_id: *key_id, group_id, suite: 0, pad: 0, key_uuid: *key_uuid };
+    dir_ioctl(path, TESSERA_IOC_GROUP_ADOPT, &mut g)
 }
 
 /// Put the (empty) domain rooted at `path` into key group `group_id`.

@@ -39,6 +39,10 @@ pub struct GroupEntry {
     /// to finish (it waits for the group's folders to be out of use).
     #[serde(default)]
     pub retired:     bool,
+    /// Made from a key restored from a backup disk (backup.md §15.7): its
+    /// folders wait, empty, for the person's restore or "Start fresh".
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restore_pending: bool,
 }
 
 impl Groups {

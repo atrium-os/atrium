@@ -112,7 +112,10 @@ fn encrypt_dirs(person: &str, persona: &str, dirs: &[PathBuf], uid: u32, gid: u3
         mode,
     });
     match c.send(&req) {
-        Ok(Response::FoldersReady { encrypted, moved, waiting }) => {
+        Ok(Response::FoldersReady { encrypted, moved, waiting, restore_pending }) => {
+            if restore_pending {
+                eprintln!("portcullisd: {person}'s {persona} folders wait, empty, for the restore from the backup disk");
+            }
             for m in moved {
                 eprintln!("portcullisd: {person}'s {m}: old files moved into the encrypted folder");
             }

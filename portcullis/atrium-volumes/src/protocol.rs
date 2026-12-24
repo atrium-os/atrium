@@ -175,7 +175,17 @@ pub enum Response {
     /// whose old files were moved in this time.
     /// `waiting`: plain folders left as they are for now because they are
     /// in use (something mounted in or from them); a later ask moves them.
-    FoldersReady { encrypted: bool, moved: Vec<String>, #[serde(default)] waiting: Vec<String> },
+    /// `restore_pending`: the persona's group came from a backup disk
+    /// (backup.md §15.7): its roots stay empty for the restore, or "Start
+    /// fresh"; a plain folder with files in it waits in `waiting`.
+    FoldersReady {
+        encrypted: bool,
+        moved: Vec<String>,
+        #[serde(default)]
+        waiting: Vec<String>,
+        #[serde(default)]
+        restore_pending: bool,
+    },
     /// A folder isn't in the group it must be in (§5.4 expected groups):
     /// don't hand it out.
     FoldersRefused { folder: String, detail: String },

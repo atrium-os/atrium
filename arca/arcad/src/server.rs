@@ -629,7 +629,7 @@ impl State {
             Label::Service(name) if name == crate::passkey::SIGILLUM && (0x90..=0x92).contains(&op) => {
                 self.passkey_op(op, body, &mut item)
             }
-            Label::Service(name) if (0xB0..=0xBE).contains(&op) => self.volume_op(name, op, body, &mut item),
+            Label::Service(name) if (0xB0..=0xBF).contains(&op) => self.volume_op(name, op, body, &mut item),
             Label::Service(name) if name == crate::ssh::SERVICE && (0xC0..=0xC9).contains(&op) => self.ssh_op(op, body, &mut item),
             Label::Service(name) if name == sb_op::SERVICE && (0xD0..=0xD3).contains(&op) => {
                 self.secure_boot_op(op, body, &mut item)
@@ -1199,7 +1199,7 @@ impl State {
         }
         let mut out = (found.len() as u32).to_le_bytes().to_vec();
         for (persona, key_id, group, v) in found {
-            let info = LoadInfo { key_id, uuid: disk, group, high_water: 0, owner_uid: 0, owner_label: owner_label(user, &persona), older_read_only: false };
+            let info = LoadInfo { key_id, uuid: disk, group, high_water: 0, owner_uid: 0, owner_label: owner_label(user, &persona), older_read_only: false, restored: false };
             let key: &[u8; 32] = v.as_ref()[..32].try_into().unwrap();
             match self.keyring.as_mut().unwrap().load(&info, key) {
                 Ok(()) => {}
@@ -1289,7 +1289,7 @@ impl State {
         if value.len() != VALUE_LEN {
             return reply(status::INTERNAL);
         }
-        let info = LoadInfo { key_id, uuid: disk, group, high_water: 0, owner_uid: 0, owner_label: owner_label(user, persona), older_read_only: false };
+        let info = LoadInfo { key_id, uuid: disk, group, high_water: 0, owner_uid: 0, owner_label: owner_label(user, persona), older_read_only: false, restored: false };
         let key: &[u8; 32] = value.as_ref()[..32].try_into().unwrap();
         match self.keyring.as_mut().unwrap().load(&info, key) {
             Ok(()) => {}
@@ -1393,7 +1393,7 @@ impl State {
                     return reply(status::INTERNAL);
                 }
                 let high_water = u64::from_le_bytes(v.as_ref()[32..].try_into().unwrap());
-                let info = LoadInfo { key_id, uuid, group, high_water, owner_uid: 0, owner_label: owner_label(&user, &persona), older_read_only: false };
+                let info = LoadInfo { key_id, uuid, group, high_water, owner_uid: 0, owner_label: owner_label(&user, &persona), older_read_only: false, restored: false };
                 let key: &[u8; 32] = v.as_ref()[..32].try_into().unwrap();
                 // The persona, then the name the stick was given (the item's
                 // account), for Scrinium and the bar to call it by.
@@ -1456,7 +1456,7 @@ impl State {
                     value: value.as_ref(),
                 }));
                 *item = Some(m.id);
-                let info = LoadInfo { key_id, uuid, group, high_water: 0, owner_uid: 0, owner_label: label, older_read_only: false };
+                let info = LoadInfo { key_id, uuid, group, high_water: 0, owner_uid: 0, owner_label: label, older_read_only: false, restored: false };
                 let key: &[u8; 32] = value.as_ref()[..32].try_into().unwrap();
                 if self.keyring.as_mut().unwrap().load(&info, key).is_err() {
                     // Not usable: don't keep a key the kernel never saw.
@@ -1491,7 +1491,7 @@ impl State {
                     return reply(status::INTERNAL);
                 }
                 let high_water = u64::from_le_bytes(v.as_ref()[32..].try_into().unwrap());
-                let info = LoadInfo { key_id, uuid, group, high_water, owner_uid: 0, owner_label: label, older_read_only: false };
+                let info = LoadInfo { key_id, uuid, group, high_water, owner_uid: 0, owner_label: label, older_read_only: false, restored: false };
                 let key: &[u8; 32] = v.as_ref()[..32].try_into().unwrap();
                 match self.keyring.as_mut().unwrap().load(&info, key) {
                     Ok(()) => {}
@@ -1600,6 +1600,62 @@ impl State {
                 }
                 ok(Vec::new())
             }
+            volume_op::VK_RESTORED => {
+                let uuid = field!(r.array::<16>());
+                field!(r.end());
+                if name != "atrium-volumes" {
+                    return reply(status::DENIED);
+                }
+                let store = match self.volume_store(&user, &persona, false) {
+                    Ok(s) => s,
+                    Err(r) => return r,
+                };
+                let who = Access { persona: &persona, recipient: &me };
+                let Some((m, (key_id, key_uuid, group))) = tri!(store.list(&who))
+                    .into_iter()
+                    .filter(|m| m.kind == Kind::VolumeKey)
+                    .find_map(|m| restore::decode_restored_scope(&m.scope).map(|s| (m, s)))
+                else {
+                    return ok(Vec::new());
+                };
+                *item = Some(m.id);
+                if key_uuid == uuid {
+                    return reply(status::INTERNAL);
+                }
+                let (_, v) = tri!(store.release(&m.id, &who, None));
+                if v.len() != VALUE_LEN {
+                    return reply(status::INTERNAL);
+                }
+                let account = m.account.replace(" (restored)", "");
+                let bound = tri!(store.add(NewItem {
+                    persona: &persona,
+                    recipient: me.clone(),
+                    class: Class::AfterFirstUnlock,
+                    kind: Kind::VolumeKey,
+                    provenance: Provenance::ArcaGenerated,
+                    account: &account,
+                    scope: &encode_scope(&key_id, &uuid, group),
+                    value: v.as_ref(),
+                }));
+                let info = LoadInfo { key_id, uuid, group, high_water: 0, owner_uid: 0, owner_label: label, older_read_only: false, restored: true };
+                let key: &[u8; 32] = v.as_ref()[..32].try_into().unwrap();
+                let loaded = self.keyring.as_mut().unwrap().load(&info, key);
+                let store = match self.volume_store(&user, &persona, false) {
+                    Ok(s) => s,
+                    Err(r) => return r,
+                };
+                if loaded.is_err() {
+                    let _ = store.delete(&bound.id, &Access { persona: &persona, recipient: &me });
+                    return reply(status::INTERNAL);
+                }
+                // Bound once: the restored item goes, so it binds nowhere else.
+                tri!(store.delete(&m.id, &Access { persona: &persona, recipient: &me }));
+                self.note_group_key(&user, &persona, key_id);
+                let mut out = key_id.to_vec();
+                out.extend_from_slice(&group.to_le_bytes());
+                out.extend_from_slice(&key_uuid);
+                ok(out)
+            }
             volume_op::PERSONA_DESTROY => {
                 field!(r.end());
                 if name != "atrium-volumes" {
@@ -1694,7 +1750,7 @@ impl State {
                     return reply(status::INTERNAL);
                 }
                 let high_water = u64::from_le_bytes(v.as_ref()[32..].try_into().unwrap());
-                let info = LoadInfo { key_id, uuid, group: 0, high_water, owner_uid: 0, owner_label: label, older_read_only: true };
+                let info = LoadInfo { key_id, uuid, group: 0, high_water, owner_uid: 0, owner_label: label, older_read_only: true, restored: false };
                 let key: &[u8; 32] = v.as_ref()[..32].try_into().unwrap();
                 let ring = self.keyring.as_mut().unwrap();
                 // Loaded as usual (the stick was found): reload it marked.
@@ -1744,7 +1800,7 @@ impl State {
                     tri!(self.bump_rollback_counter());
                 }
                 let mark = gen.min(hw);
-                let info = LoadInfo { key_id, uuid, group: 0, high_water: mark, owner_uid: 0, owner_label: label, older_read_only: false };
+                let info = LoadInfo { key_id, uuid, group: 0, high_water: mark, owner_uid: 0, owner_label: label, older_read_only: false, restored: false };
                 let key: &[u8; 32] = v.as_ref()[..32].try_into().unwrap();
                 let ring = self.keyring.as_mut().unwrap();
                 match ring.drop_key(&key_id) {
@@ -1838,7 +1894,7 @@ impl State {
                         }
                     }
                 }
-                let info = LoadInfo { key_id, uuid, group: 0, high_water: 0, owner_uid: 0, owner_label: label, older_read_only: false };
+                let info = LoadInfo { key_id, uuid, group: 0, high_water: 0, owner_uid: 0, owner_label: label, older_read_only: false, restored: false };
                 let key: &[u8; 32] = vk.as_ref().try_into().unwrap();
                 match self.keyring.as_mut().unwrap().load(&info, key) {
                     Ok(()) => ok(name.into_bytes()),
@@ -3298,6 +3354,7 @@ impl State {
                             owner_uid: 0,
                             owner_label: label.clone(),
                             older_read_only: false,
+                            restored: false,
                         };
                         let key: &[u8; 32] = v.as_ref()[..32].try_into().unwrap();
                         match self.keyring.as_mut().unwrap().load(&info, key) {

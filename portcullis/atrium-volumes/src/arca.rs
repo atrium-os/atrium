@@ -25,6 +25,8 @@ pub const VK_MINT: u16 = 0xB0;
 pub const VK_LOAD: u16 = 0xB1;
 pub const VK_RETIRE: u16 = 0xB9;
 pub const PERSONA_DESTROY: u16 = 0xBA;
+/// arcad's VK_RESTORED (backup.md §15.7 step 7).
+pub const VK_RESTORED: u16 = 0xBF;
 
 pub const OK: u8 = 0;
 pub const DENIED: u8 = 1;
@@ -68,6 +70,10 @@ pub trait Keys {
     /// A removed persona's whole Arca partition (E5): its sticks' keys
     /// dropped and every item deleted. The number of items.
     fn destroy(&self, user: &str, persona: &str) -> Result<u32, KeyError>;
+    /// The persona's folder key restored from a backup disk, bound now to
+    /// volume `uuid` and loaded marked restored: `(key_id, group, key
+    /// uuid)`, or None when nothing was restored for it.
+    fn restored(&self, user: &str, persona: &str, uuid: &[u8; 16]) -> Result<Option<([u8; 16], u64, [u8; 16])>, KeyError>;
 }
 
 #[derive(Default)]
@@ -122,7 +128,7 @@ pub fn unhex16(s: &str) -> Option<[u8; 16]> {
 
 /// The child's request from its arguments: `mint USER PERSONA UUID GROUP
 /// LABEL`, `load USER PERSONA KEYID UUID GROUP`, `retire USER PERSONA KEYID`,
-/// `destroy USER PERSONA`.
+/// `destroy USER PERSONA`, `restored USER PERSONA UUID`.
 pub fn request(args: &[String]) -> Option<(u16, Vec<u8>)> {
     let a = |i: usize| args.get(i).map(String::as_str);
     let g = |i: usize| a(i)?.parse::<u64>().ok();
@@ -131,6 +137,7 @@ pub fn request(args: &[String]) -> Option<(u16, Vec<u8>)> {
         ("load", 6) => Some((VK_LOAD, Body::default().str(a(1)?).str(a(2)?).raw(&unhex16(a(3)?)?).raw(&unhex16(a(4)?)?).u64(g(5)?).0)),
         ("retire", 4) => Some((VK_RETIRE, Body::default().str(a(1)?).str(a(2)?).raw(&unhex16(a(3)?)?).0)),
         ("destroy", 3) => Some((PERSONA_DESTROY, Body::default().str(a(1)?).str(a(2)?).0)),
+        ("restored", 4) => Some((VK_RESTORED, Body::default().str(a(1)?).str(a(2)?).raw(&unhex16(a(3)?)?).0)),
         _ => None,
     }
 }
@@ -141,9 +148,22 @@ pub fn answer(op: u16, st: u8, body: &[u8]) -> String {
         (OK, VK_MINT) if body.len() == 16 => format!("ok {}", hex(body)),
         (OK, VK_LOAD | VK_RETIRE) if body.is_empty() => "ok".into(),
         (OK, PERSONA_DESTROY) if body.len() == 4 => format!("ok {}", u32::from_le_bytes(body.try_into().unwrap())),
+        (OK, VK_RESTORED) if body.is_empty() => "ok".into(),
+        (OK, VK_RESTORED) if body.len() == 40 => {
+            format!("ok {} {} {}", hex(&body[..16]), u64::from_le_bytes(body[16..24].try_into().unwrap()), hex(&body[24..]))
+        }
         (OK, _) => "status 255".into(),
         (st, _) => format!("status {st}"),
     }
+}
+
+/// `KEYID GROUP KEYUUID`, a group id that is one.
+pub fn restored_answer(a: &str) -> Option<([u8; 16], u64, [u8; 16])> {
+    let mut w = a.split(' ');
+    let k = unhex16(w.next()?)?;
+    let g = w.next()?.parse().ok().filter(|&g| g != 0)?;
+    let u = unhex16(w.next()?)?;
+    w.next().is_none().then_some((k, g, u))
 }
 
 /// The child: one call, one line on stdout. Exit 0 whatever arcad said;
@@ -231,6 +251,13 @@ impl Keys for Arcad {
         let a = self.run(&["destroy", user, persona])?;
         a.parse().map_err(|_| KeyError::Other(format!("destroy answered {a:?}")))
     }
+    fn restored(&self, user: &str, persona: &str, uuid: &[u8; 16]) -> Result<Option<([u8; 16], u64, [u8; 16])>, KeyError> {
+        let a = self.run(&["restored", user, persona, &hex(uuid)])?;
+        if a.is_empty() {
+            return Ok(None);
+        }
+        restored_answer(&a).map(Some).ok_or_else(|| KeyError::Other(format!("restored answered {a:?}")))
+    }
 }
 
 #[cfg(test)]
@@ -238,6 +265,24 @@ mod tests {
     use super::*;
 
     fn s(v: &[&str]) -> Vec<String> { v.iter().map(|x| x.to_string()).collect() }
+
+    #[test]
+    fn a_restored_answer_round_trips_and_odd_ones_are_refused() {
+        let mut body = vec![0xAAu8; 16];
+        body.extend_from_slice(&4242u64.to_le_bytes());
+        body.extend_from_slice(&[0x77; 16]);
+        let line = answer(VK_RESTORED, OK, &body);
+        let r = restored_answer(line.strip_prefix("ok ").unwrap()).unwrap();
+        assert_eq!(r, ([0xAA; 16], 4242, [0x77; 16]));
+        assert_eq!(answer(VK_RESTORED, OK, &[]), "ok");
+        assert_eq!(answer(VK_RESTORED, OK, &[1; 39]), "status 255");
+        let k = "00112233445566778899aabbccddeeff";
+        assert!(restored_answer(&format!("{k} 0 {k}")).is_none());
+        assert!(restored_answer(&format!("{k} 5 {k} x")).is_none());
+        assert!(restored_answer(&format!("{k} 5")).is_none());
+        let (op, b) = request(&s(&["restored", "alice", "work", k])).unwrap();
+        assert_eq!((op, b.len()), (VK_RESTORED, 4 + 5 + 4 + 4 + 16));
+    }
 
     #[test]
     fn requests_match_arcads_bodies() {

@@ -40,6 +40,7 @@ pub trait Kernel {
     /// Make `dir` the root of a quota domain of its own (no limit).
     fn make_domain(&self, dir: &Path) -> io::Result<()>;
     fn group_create(&self, dir: &Path, key_id: &[u8; 16], group: u64) -> io::Result<()>;
+    fn group_adopt(&self, dir: &Path, key_id: &[u8; 16], group: u64, key_uuid: &[u8; 16]) -> io::Result<()>;
     fn join_group(&self, dir: &Path, group: u64) -> io::Result<()>;
     fn erase(&self, dir: &Path, group: u64) -> io::Result<()>;
     /// Something is mounted in, or from, `dir` (an app's overlay, a jail's
@@ -55,9 +56,16 @@ impl Kernel for Tessera {
     fn group_create(&self, dir: &Path, key_id: &[u8; 16], group: u64) -> io::Result<()> {
         ffi::tessera_group_create(dir, key_id, group)
     }
+    fn group_adopt(&self, dir: &Path, key_id: &[u8; 16], group: u64, key_uuid: &[u8; 16]) -> io::Result<()> {
+        ffi::tessera_group_adopt(dir, key_id, group, key_uuid)
+    }
     fn join_group(&self, dir: &Path, group: u64) -> io::Result<()> { ffi::tessera_quota_group(dir, group) }
     fn erase(&self, dir: &Path, group: u64) -> io::Result<()> { ffi::tessera_group_erase(dir, group) }
     fn busy(&self, dir: &Path) -> bool { ffi::mounts_under(dir) }
+}
+
+fn empty_dir(f: &Path) -> bool {
+    fs::read_dir(f).map(|mut d| d.next().is_none()).unwrap_or(false)
 }
 
 /// Where a plain folder waits while it moves in.
@@ -164,6 +172,33 @@ impl<'a, K: Kernel, A: Keys> Folders<'a, K, A> {
         }
     }
 
+    /// A persona with no group yet whose folder key was restored from a
+    /// backup disk (backup.md §15.7 step 7): arcad binds the key to this
+    /// volume and loads it marked restored, and the group is adopted with
+    /// the key's old uuid, so the disk's copies decrypt here.
+    fn restored_group(&mut self, req: &PersonaFoldersRequest, probe: &Path, uuid: &[u8; 16]) -> Result<Option<GroupEntry>, Response> {
+        let (key, group, key_uuid) = match self.keys.restored(&req.person, &req.persona, uuid) {
+            Ok(Some(r)) => r,
+            Ok(None) | Err(KeyError::Unavailable(_)) => return Ok(None),
+            Err(err) => return Err(error(format!("{}'s {} restored key: {err}", req.person, req.persona))),
+        };
+        if key_uuid == *uuid || group == 0 || group > GROUP_ID_MAX {
+            return Err(error(format!("{}'s {} restored key names group {group} of this volume", req.person, req.persona)));
+        }
+        if let Err(err) = self.kernel.group_adopt(probe, &key, group, &key_uuid) {
+            return Err(error(format!("restored key group {group}: {err}")));
+        }
+        let e = GroupEntry {
+            person: req.person.clone(), persona: req.persona.clone(),
+            volume_uuid: hex(uuid), group_id: group, key_id: hex(&key),
+            folders: Vec::new(), retired: false, restore_pending: true,
+        };
+        self.groups.groups.push(e.clone());
+        self.save()?;
+        info!("persona folders: {}'s {} has its restored key group {group}", req.person, req.persona);
+        Ok(Some(e))
+    }
+
     /// A folder made empty in the group, then given to the person.
     fn make(&self, f: &Path, group: u64, req: &PersonaFoldersRequest) -> Result<(), Response> {
         let e = |what: &str, err: io::Error| error(format!("{}: {what}: {err}", f.display()));
@@ -208,7 +243,7 @@ impl<'a, K: Kernel, A: Keys> Folders<'a, K, A> {
             Ok(i) => i,
             Err(err) if entry.is_none() && is_enotty(&err) => {
                 info!("persona folders: {}'s {} stay plain: {} is not on Tessera", req.person, req.persona, probe.display());
-                return Response::FoldersReady { encrypted: false, moved: Vec::new(), waiting: Vec::new() };
+                return Response::FoldersReady { encrypted: false, moved: Vec::new(), waiting: Vec::new(), restore_pending: false };
             }
             Err(err) if entry.is_some() && is_enotty(&err) => {
                 return refused(&probe, "its folders were encrypted and it is no longer on Tessera");
@@ -219,7 +254,13 @@ impl<'a, K: Kernel, A: Keys> Folders<'a, K, A> {
         let mut loaded = false;
         let mut e = match entry {
             Some(e) => e,
-            None => {
+            None => match self.restored_group(req, &probe, &uuid) {
+                Err(r) => return r,
+                Ok(Some(e)) => {
+                    loaded = true;
+                    e
+                }
+                Ok(None) => {
                 let group = match random_group() {
                     Ok(g) => g,
                     Err(err) => return error(format!("random: {err}")),
@@ -229,7 +270,7 @@ impl<'a, K: Kernel, A: Keys> Folders<'a, K, A> {
                     Ok(k) => k,
                     Err(KeyError::Unavailable(why)) => {
                         warn!("persona folders: {}'s {} stay plain for now: {why}", req.person, req.persona);
-                        return Response::FoldersReady { encrypted: false, moved: Vec::new(), waiting: Vec::new() };
+                        return Response::FoldersReady { encrypted: false, moved: Vec::new(), waiting: Vec::new(), restore_pending: false };
                     }
                     Err(err) => return error(format!("{}'s {} folder key: {err}", req.person, req.persona)),
                 };
@@ -240,7 +281,7 @@ impl<'a, K: Kernel, A: Keys> Folders<'a, K, A> {
                 let e = GroupEntry {
                     person: req.person.clone(), persona: req.persona.clone(),
                     volume_uuid: hex(&uuid), group_id: group, key_id: hex(&key),
-                    folders: Vec::new(), retired: false,
+                    folders: Vec::new(), retired: false, restore_pending: false,
                 };
                 self.groups.groups.push(e.clone());
                 if let Err(r) = self.save() {
@@ -249,7 +290,8 @@ impl<'a, K: Kernel, A: Keys> Folders<'a, K, A> {
                 info!("persona folders: {}'s {} has key group {group}", req.person, req.persona);
                 loaded = true;
                 e
-            }
+                }
+            },
         };
         if e.volume_uuid != hex(&uuid) {
             return refused(&probe, "its folders' group is on another volume");
@@ -282,6 +324,15 @@ impl<'a, K: Kernel, A: Keys> Folders<'a, K, A> {
                     if let Err(r) = self.make(f, e.group_id, req) {
                         return r;
                     }
+                }
+                State::Plain if e.restore_pending && !empty_dir(f) => {
+                    // Restored: the root must be empty for the restore
+                    // (backup.md §15.7 B4c-M1); files made before it stay
+                    // where they are, plain, until the restore or "Start
+                    // fresh".
+                    warn!("persona folders: {} has files; it joins its restored group after the restore", f.display());
+                    waiting.push(fs_);
+                    continue;
                 }
                 State::Plain if self.kernel.busy(f) => {
                     // In use (E6: an overlay still mounted, a jail's view
@@ -340,7 +391,7 @@ impl<'a, K: Kernel, A: Keys> Folders<'a, K, A> {
         if !moved.is_empty() {
             self.scrub.kick();
         }
-        Response::FoldersReady { encrypted: true, moved, waiting }
+        Response::FoldersReady { encrypted: true, moved, waiting, restore_pending: e.restore_pending }
     }
 
     /// The person's groups and their folders' domains, for Backup. Only
@@ -622,6 +673,12 @@ mod tests {
         destroyed: Vec<String>,
         /// Folders with something mounted in or from them.
         busy:    HashSet<PathBuf>,
+        /// Restored folder keys arcad holds, by persona: (key, group, key uuid).
+        restored: HashMap<String, ([u8; 16], u64, [u8; 16])>,
+        /// Keys loaded marked restored, not yet used by an adoption.
+        marked:  HashSet<[u8; 16]>,
+        /// Adopted groups → their key uuid.
+        adopted: HashMap<u64, [u8; 16]>,
     }
 
     #[derive(Clone)]
@@ -664,6 +721,17 @@ mod tests {
                 return Err(io::Error::from_raw_os_error(libc::ENOENT));
             }
             w.groups.insert(group, *key_id);
+            Ok(())
+        }
+        fn group_adopt(&self, _dir: &Path, key_id: &[u8; 16], group: u64, key_uuid: &[u8; 16]) -> io::Result<()> {
+            let mut w = self.0.borrow_mut();
+            // The kernel's live-volume rule: a key loaded restored, once,
+            // another volume's uuid, a group id not present.
+            if !w.marked.remove(key_id) || *key_uuid == UUID || w.groups.contains_key(&group) {
+                return Err(io::Error::from_raw_os_error(libc::EPERM));
+            }
+            w.groups.insert(group, *key_id);
+            w.adopted.insert(group, *key_uuid);
             Ok(())
         }
         fn join_group(&self, dir: &Path, group: u64) -> io::Result<()> {
@@ -744,6 +812,15 @@ mod tests {
             }
             w.destroyed.push(p.to_string());
             Ok(0)
+        }
+        fn restored(&self, _u: &str, p: &str, uuid: &[u8; 16]) -> Result<Option<([u8; 16], u64, [u8; 16])>, KeyError> {
+            let mut w = self.0.borrow_mut();
+            assert_eq!(uuid, &UUID);
+            let Some(r) = w.restored.remove(p) else { return Ok(None) };
+            w.arca.insert(r.0, r.1);
+            w.loaded.insert(r.0);
+            w.marked.insert(r.0);
+            Ok(Some(r))
         }
         fn retire(&self, _u: &str, _p: &str, key_id: &[u8; 16]) -> Result<(), KeyError> {
             let mut w = self.0.borrow_mut();
@@ -829,6 +906,76 @@ mod tests {
         // Already open: no call to arcad at all.
         run(&mut t, &r);
         assert_eq!(t.fake.0.borrow().loads, 1);
+    }
+
+    fn pending(r: &Response) -> bool {
+        match r {
+            Response::FoldersReady { restore_pending, .. } => *restore_pending,
+            other => panic!("not ready: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_restored_persona_adopts_its_old_group_with_empty_folders() {
+        let mut t = setup();
+        let old_uuid = [0x77; 16];
+        t.fake.0.borrow_mut().restored.insert("personal".into(), ([0xAB; 16], 4242, old_uuid));
+        // Downloads was made before the restore and has a file in it.
+        fs::create_dir(t.home.join("Downloads")).unwrap();
+        fs::write(t.home.join("Downloads/early.txt"), b"x").unwrap();
+        let r = req(&t, "personal");
+        let a = run(&mut t, &r);
+        assert!(pending(&a));
+        match &a {
+            Response::FoldersReady { encrypted, moved, waiting, .. } => {
+                assert!(*encrypted);
+                assert!(moved.is_empty());
+                assert_eq!(waiting, &vec![t.home.join("Downloads").display().to_string()]);
+            }
+            _ => unreachable!(),
+        }
+        let w = t.fake.0.borrow();
+        assert_eq!(w.minted, 0, "no new key for a restored persona");
+        assert_eq!(w.adopted.get(&4242), Some(&old_uuid));
+        drop(w);
+        // Documents: the old group, empty. Downloads: left plain, its file
+        // where it was.
+        assert_eq!(group_of(&t, "Documents"), 4242);
+        assert_eq!(fs::read_dir(t.home.join("Documents")).unwrap().count(), 0);
+        assert_eq!(group_of(&t, "Downloads"), 0);
+        assert!(t.home.join("Downloads/early.txt").exists());
+        let g = t.groups.find("alice", "personal").unwrap().clone();
+        assert!(g.restore_pending);
+        assert_eq!((g.group_id, g.key_id.as_str()), (4242, hex(&[0xAB; 16]).as_str()));
+        assert_eq!(Groups::load(&t.db).unwrap().find("alice", "personal"), Some(&g));
+
+        // Next login: the same group loads; nothing is restored again.
+        logout(&t);
+        assert!(pending(&run(&mut t, &r)));
+        assert_eq!(t.fake.0.borrow().minted, 0);
+        assert_eq!(group_of(&t, "Documents"), 4242);
+    }
+
+    #[test]
+    fn a_restored_key_that_names_this_volume_or_no_group_is_refused() {
+        for (g, u) in [(4242u64, UUID), (0, [0x77; 16])] {
+            let mut t = setup();
+            t.fake.0.borrow_mut().restored.insert("personal".into(), ([0xAB; 16], g, u));
+            let r = req(&t, "personal");
+            assert!(matches!(run(&mut t, &r), Response::Error { .. }));
+            assert!(t.groups.find("alice", "personal").is_none());
+            assert_eq!(group_of(&t, "Documents"), 0);
+        }
+    }
+
+    #[test]
+    fn a_persona_with_nothing_restored_mints_as_before() {
+        let mut t = setup();
+        t.fake.0.borrow_mut().restored.insert("work".into(), ([0xAB; 16], 4242, [0x77; 16]));
+        let r = req(&t, "personal");
+        assert!(!pending(&run(&mut t, &r)));
+        assert_eq!(t.fake.0.borrow().minted, 1);
+        assert!(t.fake.0.borrow().adopted.is_empty());
     }
 
     fn sources(t: &mut T) -> Vec<GroupSource> {
@@ -1077,7 +1224,7 @@ mod tests {
         r.folders = vec![apps.display().to_string()];
         r.mode = 0o755;
         match run(&mut t, &r) {
-            Response::FoldersReady { encrypted: true, moved, waiting } => {
+            Response::FoldersReady { encrypted: true, moved, waiting, .. } => {
                 assert!(moved.is_empty());
                 assert_eq!(waiting, vec![apps.display().to_string()]);
             }

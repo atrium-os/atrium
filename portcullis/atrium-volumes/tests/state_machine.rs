@@ -441,6 +441,10 @@ impl Kernel for FakeKernel {
         Ok(())
     }
 
+    fn group_adopt(&self, _dir: &Path, _key_id: &[u8; 16], _group: u64, _key_uuid: &[u8; 16]) -> io::Result<()> {
+        // Nothing is restored in this machine.
+        Err(io::Error::from_raw_os_error(libc::EPERM))
+    }
     fn group_create(&self, _dir: &Path, key_id: &[u8; 16], group: u64) -> io::Result<()> {
         let mut w = self.0.borrow_mut();
         w.groups.insert(group, *key_id);
@@ -516,6 +520,9 @@ impl Keys for FakeKernel {
         }
     }
 
+    fn restored(&self, _user: &str, _persona: &str, _uuid: &[u8; 16]) -> Result<Option<([u8; 16], u64, [u8; 16])>, KeyError> {
+        Ok(None)
+    }
     fn destroy(&self, user: &str, persona: &str) -> Result<u32, KeyError> {
         let mut w = self.0.borrow_mut();
         let keys: Vec<[u8; 16]> = w
@@ -753,6 +760,7 @@ fn miri_smoke_atrium_volumes_state_machine() {
         key_id: hex(&[0x11; 16]),
         folders: vec!["/home/alice/work".into()],
         retired: false,
+        restore_pending: false,
     });
     groups.save(&groups_path).unwrap();
     let gback = Groups::load(&groups_path).unwrap();

@@ -530,6 +530,13 @@ pub mod volume_op {
     /// secret (`tpm-boot.md` §4.5, `tessera-encryption.md` §9). Only
     /// `atrium-volumes` or `dispensatord`, user store unlocked.
     pub const PERSONA_ROTATE: u16 = 0xBB;
+    /// `owner | uuid[16]` → empty, or `key_id[16] | u64 group | key
+    /// uuid[16]` (backup.md §15.7 step 7), atrium-volumes only: the
+    /// persona's folder key restored from a backup disk, bound now to this
+    /// volume (scope `key_id | uuid | group`) and loaded with
+    /// `TKEY_LOAD_RESTORED`, so GROUP_ADOPT makes its group here once with
+    /// the old key uuid. Empty: nothing restored for this persona.
+    pub const VK_RESTORED: u16 = 0xBF;
     /// `owner | disk uuid[16]` → `key_id[16] | u64 group | key_uuid[16]`:
     /// "Back up <persona> to this disk" (backup.md §13.2). Only
     /// dispensatord, the store unlocked, for a disk whose own key the user

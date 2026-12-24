@@ -125,7 +125,7 @@ impl State {
                     return reply(status::WRONG_ROOT);
                 };
                 let Some(ring) = self.keyring.as_mut() else { return reply(status::INTERNAL) };
-                let info = LoadInfo { key_id, uuid: disk, group: 0, high_water: 0, owner_uid: 0, owner_label: "restore".into(), older_read_only: false };
+                let info = LoadInfo { key_id, uuid: disk, group: 0, high_water: 0, owner_uid: 0, owner_label: "restore".into(), older_read_only: false, restored: false };
                 let Ok(key) = <&[u8; 32]>::try_from(vk.as_ref()) else { return reply(status::INTERNAL) };
                 match ring.load(&info, key) {
                     Ok(()) => {}

@@ -158,6 +158,43 @@ fn a_restore_needs_an_envelope_and_ends_when_asked() {
 }
 
 #[test]
+fn the_first_login_binds_the_restored_key_to_this_machines_volume_once() {
+    let o = old_machine();
+    let d = tempfile::tempdir().unwrap();
+    let (mut s, k) = machine(d.path());
+    assert_eq!(begin(&mut s, &Label::Setup, REC, &o), status::OK);
+    assert_eq!(envelope(&mut s, 7, &o.envelope).0, status::OK);
+    assert_eq!(create(&mut s, "alice", REC), status::OK);
+    const HERE: [u8; 16] = [0x6b; 16];
+    let vols = Label::Service("atrium-volumes".into());
+    let ask = |s: &mut State, who: &Label, persona: &str| {
+        let r = s.handle(who, volume_op::VK_RESTORED, &body(|w| { w.str("alice"); w.str(persona); w.raw(&HERE); }));
+        (r.status, r.body.bytes().to_vec())
+    };
+    assert_ne!(ask(&mut s, &dispensatord(), "work").0, status::OK, "atrium-volumes only");
+    assert_eq!(ask(&mut s, &vols, "personal"), (status::OK, Vec::new()), "nothing restored there");
+    let (st, a) = ask(&mut s, &vols, "work");
+    assert_eq!(st, status::OK);
+    assert_eq!(a.len(), 40);
+    assert_eq!(a[16..24], 7u64.to_le_bytes(), "the old group id");
+    assert_eq!(a[24..40], UUID, "the old key uuid, for GROUP_ADOPT");
+    {
+        let ring = k.lock().unwrap();
+        let (i, key) = ring.loaded.iter().find(|(i, _)| i.uuid == HERE && i.group == 7).unwrap();
+        assert!(i.restored, "loaded with TKEY_LOAD_RESTORED");
+        assert_eq!(i.key_id.to_vec(), a[..16].to_vec());
+        assert_eq!(key.to_vec(), o.work_key);
+    }
+    // Once: asked again, nothing is restored any more; the bound key loads
+    // as any persona key does.
+    assert_eq!(ask(&mut s, &vols, "work"), (status::OK, Vec::new()));
+    k.lock().unwrap().loaded.clear();
+    let r = s.handle(&vols, volume_op::VK_LOAD, &body(|w| { w.str("alice"); w.str("work"); w.raw(&a[..16]); w.raw(&HERE); w.u64(7); }));
+    assert_eq!(r.status, status::OK);
+    assert!(!k.lock().unwrap().loaded[0].0.restored, "an ordinary load carries no mark");
+}
+
+#[test]
 fn removing_a_restored_persona_removes_its_restored_keys() {
     let o = old_machine();
     let d = tempfile::tempdir().unwrap();
