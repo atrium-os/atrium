@@ -100,6 +100,13 @@ impl<M: Mem> Kernel<M> {
         if grant.is_some() && access != Access::Exec {
             return Err(Error::BadArgument.into());
         }
+        // A page the kernel publishes is read by programs and by
+        // nothing else: not written, not run, not a device's to
+        // reach, whatever rights the capability has (review finding
+        // C-T-10).
+        if fcap.object.is_published(&self.mem)? && (dma || access != Access::Read) {
+            return Err(Error::WrongKind.into());
+        }
         let needed = match access {
             Access::Write => Rights::READ.union(Rights::WRITE),
             Access::Read | Access::Exec => Rights::READ,
@@ -347,6 +354,7 @@ impl<M: Mem> Kernel<M> {
         if scap.kind != ObjectType::AddressSpace
             || fcap.kind != ObjectType::Frame
             || fcap.device.is_some()
+            || fcap.object.is_published(&self.mem)?
         {
             return Err(Error::WrongKind.into());
         }
@@ -494,6 +502,11 @@ impl<M: Mem> Kernel<M> {
         if cap.kind != ObjectType::Frame {
             return Err(Error::WrongKind.into());
         }
+        // A page the kernel writes again is never "never written
+        // again", whatever rights the capability has.
+        if cap.object.is_published(&self.mem)? {
+            return Err(Error::WrongKind.into());
+        }
         // A writable mapping that was removed counts until every core
         // has forgotten it.
         if self.lingers(&cap, Access::Write)? {
@@ -516,5 +529,58 @@ impl<M: Mem> Kernel<M> {
             return Err(Error::MappingConflict.into());
         }
         Ok(f.seal(&mut self.mem, self.keys)?)
+    }
+
+    /// The page the kernel publishes, while it exists: its header.
+    ///
+    /// # Errors
+    /// `Fault`s only.
+    pub fn published(&mut self) -> Result<Option<Header>, Fault> {
+        let Some(at) = self.published else {
+            return Ok(None);
+        };
+        let found = Header::found(&self.mem, self.keys, at)?;
+        if found.is_none() {
+            // Its last capability was deleted: nothing is published
+            // after that, and the memory is nobody's.
+            self.published = None;
+        }
+        Ok(found)
+    }
+
+    /// Write the page the kernel publishes: `words` from its second
+    /// word on. The first is the version, which is odd while the
+    /// words are written and two more than it was when they are, so
+    /// that a reader that saw the same even version before and after
+    /// its reading read words of one writing (kernel spec §8.1). Not
+    /// a call of any program's: the kernel writes when what it
+    /// publishes has changed, under its lock.
+    ///
+    /// # Errors
+    /// `NotConfigured` if there is no such page (any more);
+    /// `BadArgument` for more words than the page has after the
+    /// first.
+    pub fn publish(&mut self, words: &[u64]) -> Result<(), Stop> {
+        let f = self.published()?.ok_or(Error::NotConfigured)?;
+        let corrupt = Fault::Corrupt(f.at());
+        if !f.is_published(&self.mem)? {
+            return Err(corrupt.into());
+        }
+        let page = f.body(&self.mem)?;
+        let room = 1u64
+            .checked_shl(u32::from(f.bits(&self.mem)?).saturating_sub(3))
+            .ok_or(corrupt)?;
+        let count = u64::try_from(words.len()).map_err(|_| Error::BadArgument)?;
+        if count >= room {
+            return Err(Error::BadArgument.into());
+        }
+        let first = page.word(0).ok_or(corrupt)?;
+        let odd = self.mem.load(first)? | 1;
+        self.mem.store(first, odd)?;
+        for (n, word) in (1u64..).zip(words) {
+            self.mem.store(page.word(n).ok_or(corrupt)?, *word)?;
+        }
+        self.mem.store(first, odd.wrapping_add(1))?;
+        Ok(())
     }
 }

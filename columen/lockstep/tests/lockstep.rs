@@ -26,8 +26,8 @@
 use columen_abi::ObjectType;
 use columen_core::{
     ArrayMem, Boot, CoreMemory, DeviceMemory, DevicePlace, Groups, Hardware, Header, Kernel, Keys,
-    Mem, MoreMemory, Phys, Ran, SlotAt, SlotName, Stop, Waiting, BOOT_UNTYPED_INDEX, HEADER_BYTES,
-    HEADER_WORDS, ROOT_CNODE_INDEX, SLOT_BYTES, SLOT_WORDS,
+    Mem, MoreMemory, Phys, Published, Ran, SlotAt, SlotName, Stop, Waiting, BOOT_UNTYPED_INDEX,
+    HEADER_BYTES, HEADER_WORDS, ROOT_CNODE_INDEX, SLOT_BYTES, SLOT_WORDS,
 };
 use columen_model::{
     Accept, Access, Error, Give, JoinError, JoinOutcome, JoinRules, JoinStep, Joined, KernelCall,
@@ -93,6 +93,11 @@ const GROUPS: usize = 2;
 /// The IrqControl object's header, in a world that has one.
 const IRQ_HEADER: u64 = GROUP_HEADERS + GROUPS as u64 * 2 * HEADER_BYTES;
 const _: () = assert!(IRQ_HEADER + HEADER_BYTES <= MEMORY2_BASE);
+/// The header and the page of what the kernel publishes, in a world
+/// that has such a page.
+const PUBLISHED_HEADER: u64 = IRQ_HEADER + HEADER_BYTES;
+const PUBLISHED_PAGE: u64 = (PUBLISHED_HEADER + HEADER_BYTES + 0xfff) & !0xfff;
+const _: () = assert!(PUBLISHED_PAGE + 0x1000 <= MEMORY2_BASE);
 const WORDS: usize = ((MEMORY2_BASE + (1 << MEMORY2_BITS) - BASE) / 8) as usize;
 
 /// Entry `i` of the kernel's half.
@@ -703,6 +708,26 @@ impl World {
         more: bool,
         irq: bool,
     ) -> World {
+        World::boot_made(
+            (untyped_bits, full, sched, devices),
+            (cores, more, irq),
+            false,
+        )
+    }
+
+    /// A world of the larger size with the control objects and the
+    /// page the kernel publishes.
+    fn boot_published() -> World {
+        World::boot_made((BIG_BITS, true, false, 0), (false, false, false), true)
+    }
+
+    /// With `published` the world has the page the kernel publishes,
+    /// whose capability takes the slot before the IrqControl's.
+    fn boot_made(
+        (untyped_bits, full, sched, devices): (u8, bool, bool, usize),
+        (cores, more, irq): (bool, bool, bool),
+        published: bool,
+    ) -> World {
         let device = devices != 0;
         let model = if sched {
             S::boot_with_sched_sized(untyped_bits, CNODE_BITS).unwrap()
@@ -737,6 +762,11 @@ impl World {
         } else {
             model
         };
+        let model = if published {
+            model.with_published().unwrap()
+        } else {
+            model
+        };
         let mut mem = Memory::new(Phys::new(BASE).unwrap(), JUNK);
         let template = Phys::new(KERNEL_HALF_BASE).unwrap();
         for i in 0..KERNEL_HALF_WORDS {
@@ -763,6 +793,10 @@ impl World {
         let boot = Boot {
             kernel_half: Some(template),
             irq_control: irq.then(|| Phys::new(IRQ_HEADER).unwrap()),
+            published: published.then(|| Published {
+                header: Phys::new(PUBLISHED_HEADER).unwrap(),
+                page: Phys::new(PUBLISHED_PAGE).unwrap(),
+            }),
             groups: full.then(|| Groups {
                 base: Phys::new(GROUP_HEADERS).unwrap(),
                 count: GROUPS as u16,
@@ -792,6 +826,7 @@ impl World {
         };
         assert!(boot.cores.is_none_or(|c| c.words() == CORE_WORDS));
         let irq_index = boot.irq_control_index();
+        let published_index = boot.published_index();
         let device_indexes = [boot.device_index_of(0), boot.device_index_of(1)];
         let (grant_index, iommu_index) = (boot.exec_grant_index(), boot.iommu_control_index());
         let sched_index = boot.sched_control_index();
@@ -895,6 +930,24 @@ impl World {
                 let id = w.model.slot_view(slot).unwrap().cap.unwrap().obj;
                 w.headers.insert(id.0, object);
             }
+        }
+        if published {
+            // The published page's capability is where the model has
+            // it, and its object is the header the kernel was given.
+            let page = w.model.published().unwrap();
+            let slot = (0..1u16 << SLOT_COUNT_BITS)
+                .map(|index| SlotRef {
+                    cnode: S::ROOT_CNODE,
+                    index,
+                })
+                .find(|r| {
+                    let cap = w.model.slot_view(*r).ok().and_then(|v| v.cap);
+                    cap.is_some_and(|c| c.obj == page)
+                })
+                .unwrap();
+            assert_eq!(u32::from(slot.index) + 1, published_index);
+            let object = w.kernel.cap(w.slot_at(slot)).unwrap().unwrap().object;
+            w.headers.insert(page.0, object);
         }
         w.compare("boot");
         w
@@ -2045,6 +2098,11 @@ impl World {
             }
             if kind == Kind::Frame {
                 assert_eq!(h.is_sealed(mem).unwrap(), o.sealed, "sealed: {ctx}");
+                assert_eq!(
+                    h.is_published(mem).unwrap(),
+                    o.published,
+                    "published: {ctx}"
+                );
                 assert_eq!(h.cpu_writers(mem).unwrap(), o.cpu_writers, "{ctx}");
                 assert_eq!(h.dma_writers(mem).unwrap(), o.dma_writers, "{ctx}");
                 assert_eq!(h.executors(mem).unwrap(), o.executors, "{ctx}");
@@ -13208,4 +13266,156 @@ fn a_handlers_copy_that_is_the_last_capability_takes_the_device_with_it() {
     assert_eq!(by(&mut w, 1, again), JoinOutcome::Done);
     assert!(w.arrive(1, 0));
     assert_eq!(w.cored().seen.arrived_delivered, 0);
+}
+
+/// The page the kernel publishes (review finding C-T-10): in the
+/// kernel's memory as in the model it is read by whoever holds a
+/// capability to it and written, run, sealed or reached by a device
+/// by nobody; revoked, its copies go and it stays; with its last
+/// capability it goes, and no untyped object gains its memory.
+#[test]
+fn a_published_page_is_read_and_nothing_else_in_both() {
+    let mut w = Box::new(World::boot_published());
+    let at = |cnode, index| SlotRef { cnode, index };
+    // The page's capability has the root CNode's last free slot but
+    // one: an address space with its four tables, a DMA domain with
+    // its top table and the CNodes they are in go into the other.
+    let u = S::BOOT_UNTYPED_SLOT;
+    let make = |w: &mut World, kind, dsts: Vec<SlotRef>| {
+        w.apply(&Op::Retype {
+            untyped: u,
+            kind,
+            bits: 0,
+            dsts,
+        })
+        .unwrap();
+    };
+    let free = (0..1u16 << SLOT_COUNT_BITS)
+        .map(root)
+        .find(|r| w.model.slot_view(*r).is_ok_and(|v| v.cap.is_none()))
+        .unwrap();
+    make(&mut w, Kind::CNode, vec![free]);
+    let second = object(&w, free);
+    make(
+        &mut w,
+        Kind::PageTable,
+        (0..4).map(|i| at(second, i)).collect(),
+    );
+    make(&mut w, Kind::CNode, vec![at(second, 4)]);
+    let third = object(&w, at(second, 4));
+    make(&mut w, Kind::AddressSpace, vec![at(third, 4)]);
+    let space = at(third, 4);
+    let chain = [
+        TableAt::Top,
+        TableAt::Lower,
+        TableAt::Under(object(&w, at(second, 1))),
+        TableAt::Under(object(&w, at(second, 2))),
+    ];
+    for (i, place) in chain.into_iter().enumerate() {
+        w.apply(&Op::MapTable(at(second, i as u16), space, place))
+            .unwrap();
+    }
+    w.apply(&Op::MakeDomain(u, S::iommu_control_slot(), at(second, 5)))
+        .unwrap();
+    make(&mut w, Kind::PageTable, vec![at(second, 6)]);
+    w.apply(&Op::MapTable(at(second, 6), at(second, 5), TableAt::Top))
+        .unwrap();
+    let page = w.model.published().unwrap();
+    let slot = (0..1u16 << SLOT_COUNT_BITS)
+        .map(root)
+        .find(|r| {
+            let cap = w.model.slot_view(*r).ok().and_then(|v| v.cap);
+            cap.is_some_and(|c| c.obj == page)
+        })
+        .unwrap();
+    let domain = at(second, 5);
+    let last = object(&w, at(second, 3));
+    let header = w.kernel.cap(w.slot_at(slot)).unwrap().unwrap().object;
+    assert_eq!(header.at().raw(), PUBLISHED_HEADER);
+    assert_eq!(header.is_published(w.kernel.mem()), Ok(true));
+    assert_eq!(header.parent(w.kernel.mem(), KEYS), Ok(None));
+    assert_eq!(header.body(w.kernel.mem()).unwrap().raw(), PUBLISHED_PAGE);
+
+    // Written, run, sealed, a device's, the page of trap stubs: none.
+    let grant = S::exec_grant_slot();
+    assert_eq!(
+        w.apply(&Op::Map(slot, space, last, Access::Write, None)),
+        Err("WrongKind")
+    );
+    assert_eq!(
+        w.apply(&Op::Map(slot, space, last, Access::Exec, Some(grant))),
+        Err("WrongKind")
+    );
+    assert_eq!(w.apply(&Op::Seal(slot)), Err("WrongKind"));
+    assert_eq!(
+        w.apply(&Op::SetTrapPage(space, slot, false)),
+        Err("WrongKind")
+    );
+    let domain_last = object(&w, at(second, 6));
+    assert_eq!(
+        w.apply(&Op::Map(slot, domain, domain_last, Access::Read, None)),
+        Err("WrongKind")
+    );
+    // Nothing is made of it.
+    assert_eq!(
+        w.apply(&Op::Retype {
+            untyped: slot,
+            kind: Kind::Frame,
+            bits: 0,
+            dsts: vec![at(third, 6)],
+        }),
+        Err("WrongKind")
+    );
+
+    // Read, through the capability and through a copy of it.
+    assert_eq!(
+        w.apply(&Op::Map(slot, space, last, Access::Read, None)),
+        Ok(true)
+    );
+    let copy = at(third, 6);
+    assert_eq!(w.apply(&Op::Copy(slot, copy, Rights::READ)), Ok(true));
+    assert_eq!(
+        w.apply(&Op::Map(copy, space, last, Access::Read, None)),
+        Ok(true)
+    );
+
+    // The kernel writes it: the version is odd for no reader, two
+    // more each time, and the words are where a reader looks.
+    let word = |w: &World, n: u64| {
+        let at = Phys::new(PUBLISHED_PAGE).unwrap().word(n).unwrap();
+        w.kernel.mem().load(at).unwrap()
+    };
+    assert_eq!((word(&w, 0), word(&w, 1)), (0, 0));
+    w.kernel.publish(&[7, 8, 9]).unwrap();
+    w.model.publish().unwrap();
+    assert_eq!(
+        [
+            word(&w, 0),
+            word(&w, 1),
+            word(&w, 2),
+            word(&w, 3),
+            word(&w, 4)
+        ],
+        [2, 7, 8, 9, 0]
+    );
+    w.kernel.publish(&[1]).unwrap();
+    w.model.publish().unwrap();
+    assert_eq!([word(&w, 0), word(&w, 1), word(&w, 2)], [4, 1, 8]);
+    // More words than the page has after the first are refused, and
+    // nothing is written.
+    assert!(w.kernel.publish(&[0; 512]).is_err());
+    assert_eq!(word(&w, 0), 4);
+
+    // Revoked, the copy and its mapping go and the page stays.
+    assert_eq!(w.apply(&Op::Revoke(slot, 100)), Ok(true));
+    assert_eq!(w.model.published(), Some(page));
+    assert_eq!(header.is_published(w.kernel.mem()), Ok(true));
+    // With the last capability it goes; the kernel then publishes
+    // nothing, and the page's memory is as it was left.
+    assert_eq!(w.apply(&Op::Delete(slot, 100)), Ok(true));
+    assert_eq!(w.model.published(), None);
+    assert_eq!(w.model.publish(), Err(Error::NotConfigured));
+    assert!(w.kernel.publish(&[5]).is_err());
+    assert_eq!(w.kernel.published(), Ok(None));
+    assert_eq!([word(&w, 0), word(&w, 1)], [4, 1]);
 }
