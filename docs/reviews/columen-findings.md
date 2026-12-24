@@ -4150,6 +4150,65 @@ Review of 2de36fe (no High). Asked for and built:
     kept logs (`committed-6f5d6e1/`), to be read at the next run.
     The first group's hold for a device interrupt: 124,871 to
     212,387 counts, none of the 5 million seen on the busy host.
+    **Reviewed 2026-12-24 (of 27e29bc): closed as a measure, not a
+    bound.** Taken: a second word, `OVERRUN` (`Kernel::overrun`):
+    by how much a charge ran past what a budget had left, the most
+    per core, printed beside the other (plant: keep the least, 2
+    kernel tests fail); both stay test measures. The steady 80 µs
+    of the count-down timer is taken for the host's (a one-shot
+    timer under KVM is a host timer with the thread's slack, 50 µs
+    by default; it does not scale with the wait as a wrong rate
+    would): to be tested with the slack set to 1 on Vaahana's
+    processor threads, then written as a quirk.
+  - **C-T-11 (Medium, the reviewer's, open): one entry from a
+    program held the one lock for about 10 ms under KVM** (41 to 45
+    million counts in the image with the IOMMU, five of five runs
+    at 6f5d6e1). Every core's calls and interrupts wait behind such
+    a hold; it comes before C-T-8. What reading the test image
+    found first: the measure took its end after the image wrote its
+    `TEST measured:` lines to the serial line, which it does after
+    letting the lock go, and that image writes three groups of
+    them; the same in the loop of a call that waits. The end is now
+    taken where the lock is let go. Not yet run under KVM again, so
+    it is not known whether that is the whole 10 ms; nor are the
+    7.3 and 16.0 million of run 4 in two other images named. If a
+    hold of that size is left it is named from the log's own line
+    (trap and header) and split; the suspects are a `Retype`'s
+    zeroing under the lock (owed since C18) and a long `Attach`. No
+    bound is raised for it.
+    **Run again 2026-12-24 (e15fc6f, five runs under KVM, 183 of
+    183 each, load 2.2 to 4.8 of 24, no other guest; logs in
+    `committed-e15fc6f/`; not reviewed).** The kept logs of 6f5d6e1
+    name the 10 ms entry: trap `0x7e570041`, the test image's own
+    `MEASURE`, so it was the serial lines and no hold of the lock.
+    With the end taken where the lock is let go, the longest hold
+    by one entry is 523,028 to 777,392 counts (0.12 to 0.18 ms) in
+    24 of 25 boots, and the entry is `Untyped.Retype` (header
+    `0x30100`) in 23 of them, `Frame.Unmap` in one: the zeroing
+    under the lock is the longest thing, as suspected, at a sixth
+    of a millisecond for what the test program retypes. Left open:
+    three single boots with a hold of 7.3, 16.0 (both `Retype`, at
+    6f5d6e1) and 12.4 million counts (`Thread.Suspend`, e15fc6f),
+    2 to 4 ms, on a host that others' programs load; whether the
+    host took the processor away inside the hold or the kernel did
+    that much work is not told apart by this measure. To tell: keep
+    beside the longest hold the count of its steps, or read the
+    hypervisor's steal time. And one budget run past its end by
+    9.5 million counts (2 ms) in one boot, where the others are
+    7,676 to 82,960: the same question.
+    **The count-down timer's 80 µs is not the timer slack.** Two of
+    the five runs had Vaahana's `VAAHANA_TIMERSLACK_NS=1` (its PR
+    160; the line is in the logs 39 times a run): the image whose
+    timer counts down was 293,900 and 357,876 counts late, as the
+    plain runs (321,532 to 352,288). What the slack did change:
+    timers set by a count came early in those two runs, 1 to 3 in
+    five of ten boots, by 20,964 to 39,972 counts (5 to 9 µs),
+    never in the plain runs; under the bound the boot test holds
+    them to. KVM gives a deadline timer early by its own advance
+    and a tighter host timer shows it. The 80 µs is then KVM's path
+    for a timer that is not a deadline timer, and is written as a
+    quirk of that hypervisor; a real processor's own count-down
+    timer is on the list of what a real machine owes.
   - **C-T-10 (Medium, the reviewer's; built 2026-12-24; closed by
     the reviewer at 1af4715: see hal spec §10x "The page is the
     kernel's own"). From that review, built and not reviewed:

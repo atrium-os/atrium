@@ -1676,9 +1676,11 @@ fn user(
     }
     while let Ok(Went::Waiting(pending)) = went {
         drop(shared);
+        // The hold ends where the lock is let go: what a test image
+        // then writes to the serial line is not in it.
+        let now = local.hw.cpu().time();
         #[cfg(feature = "test")]
         test::say(&mut local.said, serial);
-        let now = local.hw.cpu().time();
         if now.wrapping_sub(since) > local.held {
             local.held = now.wrapping_sub(since);
             local.held_by = entered_by;
@@ -1806,6 +1808,10 @@ fn user(
         }
     }
     drop(shared);
+    // The hold ends here, before a test image writes what it
+    // measured: those lines took the serial line's time, not the
+    // lock's (review finding C-T-11).
+    let held = local.hw.cpu().time().wrapping_sub(since);
     #[cfg(feature = "test")]
     test::tell(
         &mut measured,
@@ -1813,7 +1819,6 @@ fn user(
         local.facts.time.map(|(hz, _)| hz),
         serial,
     );
-    let held = local.hw.cpu().time().wrapping_sub(since);
     if held > local.held {
         local.held = held;
         local.held_by = entered_by;
@@ -1883,15 +1888,21 @@ fn finish(local: &mut Local) -> ! {
     let early = {
         let cores = u32::try_from(local.facts.processors).unwrap_or(u32::MAX);
         local.lock().ok().map(|shared| {
-            (0..cores).fold((0u64, 0u64, 0u64, 0u64), |(sum, most, far, late), core| {
-                let k = &shared.booted.kernel;
-                (
-                    sum.saturating_add(k.early(core).unwrap_or(u64::MAX)),
-                    most.max(k.early_by(core).unwrap_or(u64::MAX)),
-                    far.max(k.early_far(core).unwrap_or(u64::MAX)),
-                    late.max(k.late_by(core).unwrap_or(u64::MAX)),
-                )
-            })
+            (0..cores).fold(
+                (0u64, 0u64, 0u64, (0u64, 0u64)),
+                |(sum, most, far, late), core| {
+                    let k = &shared.booted.kernel;
+                    (
+                        sum.saturating_add(k.early(core).unwrap_or(u64::MAX)),
+                        most.max(k.early_by(core).unwrap_or(u64::MAX)),
+                        far.max(k.early_far(core).unwrap_or(u64::MAX)),
+                        (
+                            late.0.max(k.late_by(core).unwrap_or(u64::MAX)),
+                            late.1.max(k.overrun(core).unwrap_or(u64::MAX)),
+                        ),
+                    )
+                },
+            )
         })
     };
     #[cfg(feature = "test")]
@@ -1951,8 +1962,11 @@ fn finish(local: &mut Local) -> ! {
             // what a core in the kernel, a core with its interrupts
             // off or a hypervisor adds to a deadline.
             serial.text("columen: TEST the latest end of a wait or a budget came ");
-            serial.decimal(late);
+            serial.decimal(late.0);
             serial.text(" counts after its count\n");
+            serial.text("columen: TEST a budget was run past its end by ");
+            serial.decimal(late.1);
+            serial.text(" counts at most\n");
             serial.text("columen: TEST ");
             serial.decimal(early);
             serial.text(" interrupts of a timer came before the count it was set for, by ");

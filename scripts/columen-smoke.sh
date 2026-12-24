@@ -25,7 +25,7 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin columen-smoke 181
+gate_begin columen-smoke 183
 
 ACCEL="${COLUMEN_ACCEL:-}"
 if [ -z "$ACCEL" ]; then
@@ -299,6 +299,9 @@ check "no interrupt of a timer came before the count it was set for by more than
 check "the kernel says how late the latest end of a wait or a budget came" 1 \
     "$(has '^columen: TEST the latest end of a wait or a budget came [0-9][0-9]* counts after its count$')"
 ok "late: $(line '^columen: TEST the latest end of a wait or a budget came ' | sed 's/^columen: TEST //')"
+check "the kernel says how far a budget was run past its end" 1 \
+    "$(has '^columen: TEST a budget was run past its end by [0-9][0-9]* counts at most$')"
+ok "overrun: $(line '^columen: TEST a budget was run past its end by ' | sed 's/^columen: TEST //')"
 a="$(where '^columen: TEST core 1 runs a thread from its queue$')"
 b="$(where '^COLUMEN-TEST second-core-runs ok$')"
 c="$(where '^columen: TEST core 1 runs no thread any more, and waits$')"
