@@ -161,7 +161,7 @@ fn the_yard_runs_from_its_cooked_bundle_alone() {
         // The channel carried placements and commits and nothing else: 64
         // bytes a placement, 42 a commit, after the commit that opened.
         assert_eq!(count("move-bytes"), 64 * count("placements") + 42 * (count("commits") - 1), "{tag}");
-        assert!(count("level-bytes") < 1024, "{tag}: five models are named in {} bytes", count("level-bytes"));
+        assert!(count("level-bytes") < 1024, "{tag}: six models are named in {} bytes", count("level-bytes"));
         // The last commit was drawn, and frames in which nothing moved
         // were not committed. A worker that falls behind may skip to the
         // newest version, but never more than one at a time.
@@ -391,6 +391,50 @@ fn the_next_play_starts_where_the_last_one_left_the_ball() {
     let third = play_saving(&cooked, &saves, "0", &input);
     assert!(line(&third, "restored", "ball").is_none());
     assert!(line(&third, "at", "ball").unwrap()[0].abs() < 1e-3, "the level's own place");
+}
+
+#[test]
+fn the_course_is_timed_to_its_goal_and_only_a_better_time_replaces_the_best() {
+    let dir = Dir::new("course");
+    let cooked = bundle(&dir.0);
+    let saves = dir.0.join("saves");
+    let (to_goal, away) = (dir.0.join("goal.input"), dir.0.join("away.input"));
+    // The goal is down and to the left of where the ball lands.
+    std::fs::write(&to_goal, "60 press left\n60 press down\n").unwrap();
+    std::fs::write(&away, "60 press right\n150 release right\n").unwrap();
+    let number = |lines: &[Vec<String>], name: &str| -> Option<u64> {
+        lines.iter().find(|l| l[0] == name).map(|l| l[1].parse().unwrap())
+    };
+    let kept = || ludus::save::Saves::at(&saves).read("best").unwrap().map(|b| String::from_utf8(b).unwrap());
+    // Each play starts from the level's own place for the ball.
+    let afresh = || {
+        let _ = std::fs::remove_file(saves.join("yard.save"));
+    };
+
+    // A play that goes elsewhere is not timed and keeps no best time.
+    let missed = play_saving(&cooked, &saves, "300", &away);
+    assert_eq!((number(&missed, "goal"), number(&missed, "goal-missed"), number(&missed, "best")), (None, Some(1), None));
+    assert_eq!(kept(), None);
+
+    afresh();
+    let first = play_saving(&cooked, &saves, "400", &to_goal);
+    let steps = number(&first, "goal").expect("the ball reached the goal");
+    // Seven metres from rest under the push: seconds, not a step or two,
+    // and before the play ended.
+    assert!(steps > 60 && steps < 340, "{steps} steps");
+    assert_eq!(number(&first, "best"), Some(steps));
+    assert_eq!(kept(), Some(format!("steps {steps}\n")));
+
+    // The same play again ties: the best stands. A better time on record
+    // is not replaced by a worse play, and a worse one is.
+    for (on_record, best) in [(steps, steps), (steps - 1, steps - 1), (steps + 500, steps)] {
+        ludus::save::Saves::at(&saves).write("best", format!("steps {on_record}\n").as_bytes()).unwrap();
+        afresh();
+        let again = play_saving(&cooked, &saves, "400", &to_goal);
+        assert_eq!(number(&again, "goal"), Some(steps), "the play is the same each time");
+        assert_eq!(number(&again, "best"), Some(best));
+        assert_eq!(kept(), Some(format!("steps {best}\n")));
+    }
 }
 
 #[test]

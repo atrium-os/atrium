@@ -998,6 +998,20 @@ run. On the software adapter of the check host at 1920x1080 it gave medians
 of 94, 94 and 97 ms: a number about that host's CPU, kept only to show the
 script works, never to be quoted for the product.
 
+**The first game** (D5, chosen 2026-12-24: a rolling-ball course). The yard
+is growing into it. So far, on a development host: `View::looking_at` turns
+a view to a target and keeps it level; the yard's `--camera follow` keeps
+the camera behind and above the ball, sending a camera edit only when the
+ball moved; the level has a `goal` pad (a named node with no body), and a
+play is timed in simulation steps from the first step a direction is held
+until the ball's middle is within a metre of the goal's over the ground. The
+game prints `goal N` or `goal-missed 1`, plays a chime, and keeps the fewest
+steps in a second save, `best`, which only a better play replaces.
+`scripts/ludus-m2-check.sh` covers it (15 checks). Still to come: ramps and
+walls in the level, the timer and best time on the heads-up line, a restart
+key, and the goal pad in the guest gates' pictures (not yet rerun on a
+guest with the new level).
+
 ## 10. Where it will not work
 
 - **Existing games and engines.** They are not Ludus games. Texture road.
