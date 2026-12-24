@@ -45,6 +45,20 @@ if [ "${LUDUS_GATE_DISPOSABLE:-0}" = 1 ] && [ "$(id -u)" = 0 ]; then
         service "$service" start >"$kit/start-$service.log" 2>&1 || true
         sleep 2
     done
+    # The app launch broker, where a seat's commissioning would have it
+    # running, with this guest's one person as the seat's session.
+    install -d -o root -g wheel -m 0755 /atrium /atrium/sockets /atrium/sockets/portcullis \
+        /atrium/sockets/forum-status /atrium/sockets/ostiarius /var/log/atrium
+    printf 'atriumdev\n' >/atrium/sockets/ostiarius/active-session
+    if ! pgrep -x portcullisd >/dev/null 2>&1; then
+        rm -f /atrium/sockets/portcullis/portcullis.sock
+        daemon -f -o /var/log/atrium/portcullisd-ludus.log /usr/local/bin/portcullisd
+        waited=0
+        while [ ! -S /atrium/sockets/portcullis/portcullis.sock ] && [ "$waited" -lt 20 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+    fi
 fi
 
 # What this guest has, before anything is required of it: one run on a
@@ -54,7 +68,8 @@ need() { if ! eval "$2" >/dev/null 2>&1; then lacks="$lacks $1"; fi; }
 need root 'test "$(id -u)" = 0'
 need portcullis 'command -v portcullis'
 need opifex 'command -v opifex'
-need portcullisd 'service atrium-portcullisd-daemon status'
+need portcullisd-daemon 'service atrium-portcullisd-daemon status'
+need launch-broker 'test -S /atrium/sockets/portcullis/portcullis.sock && pgrep -x portcullisd'
 need jaild 'service atrium-jaild status'
 need volumes 'service atrium-volumes status'
 need racct 'test "$(sysctl -n kern.racct.enable)" = 1'
@@ -191,7 +206,13 @@ check "no scene worker runs before the gate" 0 "$(awk '$4 == "ludus-worker"' "$o
 rc=0
 bin/ludus-gate-host "$output/run" >"$output/supervisor.txt" 2>"$output/supervisor.err" || rc=$?
 cat "$output/supervisor.txt"
-[ "$rc" = 0 ] || { tail -20 "$output/supervisor.err"; tail -5 "$output"/run/*.log 2>/dev/null || true; }
+cp /var/log/atrium/portcullisd-ludus.log /var/log/atrium/jaild.log "$output/" 2>/dev/null || true
+[ "$rc" = 0 ] || {
+    tail -20 "$output/supervisor.err"
+    tail -5 "$output"/run/*.log 2>/dev/null || true
+    tail -30 /var/log/atrium/portcullisd-ludus.log 2>/dev/null || true
+    tail -15 /var/log/atrium/jaild.log 2>/dev/null || true
+}
 said() { grep -c "^LUDUS_GATE $1" "$output/supervisor.txt" || true; }
 check "both workers started in jails and say what they draw with" 1 "$(said 'workers ready')"
 check "four distinct jails, the expected users, a memory ceiling each" 1 "$(said 'four jails attested')"
