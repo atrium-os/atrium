@@ -74,7 +74,19 @@ sound=0
 own=0
 [ "${LUDUS_GATE_DRIVER:-}" = atrium ] && [ -f lib/libatrium_vk_icd.so ] && [ -x bin/aqueduct-gpu-host ] &&
     [ -x bin/atrium-spv-compile ] && own=1
-gate_begin ludus-jails $((11 + 4 * show + 9 * launch + 2 * sound + 4 * own + own * launch))
+# With the window manager and the Game Mode daemon in the kit too, the
+# launched game is played once more full screen (game-mode.md §2.3).
+mode=0
+[ "$launch" = 1 ] && [ "${LUDUS_GATE_GAMEMODE:-0}" = 1 ] && [ -x bin/forum-wm ] && [ -x bin/forum-ctl ] &&
+    [ -x bin/moderamend ] && [ -f 60-atrium-moderamend.toml ] && mode=1
+# moderamend asks portcullisd which jails run, and portcullisd answers only a
+# service whose manifest in services.d grants that; it is there before
+# portcullisd starts.
+[ "$mode" = 0 ] || {
+    install -d -o root -g wheel -m 0755 /etc/atrium/services.d
+    install -o root -g wheel -m 0644 60-atrium-moderamend.toml /etc/atrium/services.d/
+}
+gate_begin ludus-jails $((11 + 4 * show + 9 * launch + 2 * sound + 4 * own + own * launch + 4 * mode))
 display=/var/run/ludus-gate
 limen_uid=65022
 
@@ -110,10 +122,13 @@ if [ "${LUDUS_GATE_DISPOSABLE:-0}" = 1 ] && [ "$(id -u)" = 0 ]; then
         install -d -o root -g wheel -m "$((700 + 11 * launch))" "$display"
         install -d -o root -g wheel -m 0755 /atrium /atrium/sockets /atrium/sockets/fresco
         rm -f /atrium/sockets/fresco/fresco.sock "$display"/*.sock "$display"/screen*.png
+        install -d -o root -g wheel -m 0755 /var/run/atrium/fresco-gamemode
         (cd "$display" && env FRESCOD_SPLIT=0 FRESCOD_HEADLESS_PNG="$display/screen" \
             FRESCOD_SOCK=/atrium/sockets/fresco/fresco.sock FRESCOD_WM_SOCK="$display/wm.sock" \
             FRESCOD_ACTIVATION_SOCK="$display/activation.sock" FRESCOD_INPUT_SOCK="$display/inject.sock" FRESCOD_DEV_CAPS=all \
             FRESCOD_INJECT_ACTIVATION=1 FRESCOD_ACTIVATION_UIDS=0 FRESCOD_SLOT_UIDS=0,$limen_uid FRESCOD_START_TRACE=1 \
+            FRESCOD_GAMEMODE_SOCK=/var/run/atrium/fresco-gamemode/fresco-gamemode.sock FRESCOD_PEER_MODERAMEN_UID=65059 \
+            FRESCOD_SEAT=/atrium/sockets/ostiarius/active-session \
             daemon -f -o "$display/frescod.log" "$kit/bin/frescod" </dev/null >/dev/null 2>&1 3>&-)
         started="$started frescod"
         waited=0
@@ -554,6 +569,117 @@ POLICY
         sleep 1
         waited=$((waited + 1))
     done
+    if [ "$mode" = 1 ]; then
+        # Game Mode, switched on the way a person's desktop does it: the
+        # window manager sees the game it trusts go full screen and asks
+        # the Game Mode daemon for the lease. The game only carries a hint.
+        pw groupshow _moderamen >/dev/null 2>&1 || pw groupadd _moderamen -g 65059
+        pw usershow _moderamen >/dev/null 2>&1 ||
+            pw useradd _moderamen -u 65059 -g 65059 -d /nonexistent -s /usr/sbin/nologin
+        install -d -o _moderamen -g _moderamen -m 0755 /var/run/atrium/moderamen-wm /var/run/atrium/moderamen-status
+        # moderamend takes a lease only from the person's window manager: a
+        # session component in the launch registry under its own uid. A seat
+        # gets that line from portcullisd when the session starts; this
+        # guest has no session, so the gate stands in for that one step.
+        [ "${LUDUS_GATE_DISPOSABLE:-0}" = 1 ] || gate_abort "the Game Mode stage writes a registry line: disposable guests only"
+        pw groupshow ludus-wm >/dev/null 2>&1 || pw groupadd ludus-wm -g 49990
+        pw usershow ludus-wm >/dev/null 2>&1 ||
+            pw useradd ludus-wm -u 49990 -g 49990 -d /nonexistent -s /usr/sbin/nologin
+        grep -q '^49990 ' /var/run/atrium/app-registry 2>/dev/null ||
+            printf '49990 atriumdev org.atrium.forum-wm session\n' >>/var/run/atrium/app-registry
+        install -d -o ludus-wm -g ludus-wm -m 0755 /atrium/sockets/forum-ctl "$display/wm-state"
+        install -o root -g wheel -m 0755 bin/moderamend bin/forum-wm bin/forum-ctl /usr/local/libexec/ludus-gate/
+        : >/atrium/sockets/ostiarius/session-locked
+        chmod 0644 /atrium/sockets/ostiarius/session-locked
+        mode_wm=/var/run/atrium/moderamen-wm/moderamend-wm.sock
+        mode_status=/var/run/atrium/moderamen-status/moderamend-status.sock
+        ctl=/atrium/sockets/forum-ctl/forum-ctl.sock
+        forum=$display/wm-state/forum.toml
+        printf 'game_mode_auto_detect = true\ngame_mode_consented_hints = ["%s"]\n' "$game_c" >"$forum"
+        chown ludus-wm:ludus-wm "$forum"
+        chmod 0666 "$display/wm.sock" 2>/dev/null || true
+        rm -f "$mode_wm" "$mode_status" "$ctl"
+        started="$started moderamend forum-wm"
+        daemon -f -u _moderamen -o "$display/moderamend.log" /usr/bin/env \
+            MODERAMEN_WM_SOCKET="$mode_wm" MODERAMEN_STATUS_SOCKET="$mode_status" \
+            MODERAMEN_FRESCOD_SOCK=/var/run/atrium/fresco-gamemode/fresco-gamemode.sock \
+            MODERAMEN_LAMINAR_CTL="$work/no-laminar" \
+            /usr/local/libexec/ludus-gate/moderamend </dev/null >/dev/null 2>&1 3>&-
+        waited=0
+        while [ ! -S "$mode_wm" ] && [ "$waited" -lt 15 ]; do sleep 1; waited=$((waited + 1)); done
+        daemon -f -u ludus-wm -o "$display/forum-wm.log" /usr/bin/env USER=atriumdev \
+            FRESCO_SOCKET=/atrium/sockets/fresco/fresco.sock FRESCO_WM_SOCKET="$display/wm.sock" \
+            FORUM_CTL_SOCKET="$ctl" DISPLAY_SETTINGS_SOCKET="$display/wm-state/display-settings.sock" \
+            FORUM_STATUS_SOCKET="$display/wm-state/forum-status.sock" MODERAMEN_WM_SOCK="$mode_wm" \
+            FORUM_WM_SEAT=/atrium/sockets/ostiarius/active-session FORUM_CONFIG="$forum" \
+            FORUM_STATE="$display/wm-state/forum-spaces.state" \
+            FORUM_DISPLAYS="$display/wm-state/forum-displays.state" \
+            /usr/local/libexec/ludus-gate/forum-wm </dev/null >/dev/null 2>&1 3>&-
+        ask() { FORUM_CTL_SOCKET=$ctl /usr/local/libexec/ludus-gate/forum-ctl "$@" 2>&1 || true; }
+        waited=0
+        while [ "$(ask game-mode status)" != "game-mode inactive" ] && [ "$waited" -lt 20 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+        check "Game Mode is off with no game on the screen" "game-mode inactive" "$(ask game-mode status)"
+
+        /usr/sbin/chroot -u atriumdev -g "$group" -G "$group" / /usr/bin/env -i \
+            HOME=/home/atriumdev USER=atriumdev LOGNAME=atriumdev PATH=/usr/local/bin:/usr/bin:/bin \
+            timeout 200 /usr/local/bin/portcullis launch "$game_c" </dev/null >"$output/launch-mode.txt" 2>&1 3>&- &
+        played=$!
+        # The game's window is the only one, so the window manager gives it
+        # the focus; then it is made full screen as Super+F does.
+        waited=0
+        while ! grep -q '^scene [0-9][0-9]* on ' "$output/launch-mode.txt" && kill -0 "$played" 2>/dev/null &&
+            [ "$waited" -lt 60 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+        ask surfaces >"$output/mode-surfaces.txt"
+        # What the window manager can know of the game: the launch registry
+        # as its user reads it.
+        { ls -l /var/run/atrium/app-registry
+          /usr/sbin/chroot -u atriumdev -g "$group" -G "$group" / /bin/cat /var/run/atrium/app-registry
+          ps -axo jid,uid,ucomm | grep -E 'yard|forum-wm|moderamend'
+          grep -n 'forum-wm' /var/run/atrium/app-registry
+          cat /atrium/sockets/ostiarius/active-session; ls -l /atrium/sockets/ostiarius/
+        } >"$output/mode-registry.txt" 2>&1 || true
+        check "the window manager did not switch Game Mode on for a game in a window" "game-mode inactive" \
+            "$(ask game-mode status)"
+        ask zoom >"$output/mode-zoom.txt"
+        said=
+        waited=0
+        while [ "$waited" -lt 20 ]; do
+            said=$(ask game-mode status)
+            case $said in "game-mode active (auto) "*) break ;; esac
+            sleep 1
+            waited=$((waited + 1))
+        done
+        printf '%s\n' "$said" >"$output/mode-on.txt"
+        ask surfaces >"$output/mode-surfaces-full.txt"
+        check "the game full screen switched Game Mode on by itself" "game-mode active (auto)" \
+            "$(printf '%s\n' "$said" | cut -d' ' -f1-3)"
+        wait "$played" || true
+        said=
+        waited=0
+        while [ "$waited" -lt 20 ]; do
+            said=$(ask game-mode status)
+            [ "$said" != "game-mode inactive" ] || break
+            sleep 1
+            waited=$((waited + 1))
+        done
+        check "Game Mode went off when the game ended" "game-mode inactive" "$said"
+        pkill -x forum-wm || true
+        pkill -x moderamend || true
+        cp "$display/moderamend.log" "$display/forum-wm.log" "$output/" 2>/dev/null || true
+        grep -c 'uid=65059' /var/log/atrium/portcullisd-ludus.log >"$output/mode-asked-portcullisd.txt" 2>/dev/null || true
+        [ "$GATE_FAILS" = 0 ] || {
+            tail -20 "$output/forum-wm.log"
+            tail -20 "$output/moderamend.log"
+            cat "$output/mode-surfaces.txt" "$output/mode-surfaces-full.txt"
+            tail -8 "$output/launch-mode.txt"
+        } 2>/dev/null || true
+    fi
     pkill -x limend || true
     if [ "$sound" = 1 ]; then
         sleep 1
@@ -616,15 +742,15 @@ if [ "$own" = 1 ]; then
     # game, which prints it.
     said=$(cat "$output/run/adapters.txt" 2>/dev/null | awk '{ $1 = ""; print }')
     [ "$launch" = 0 ] || said="$said
-$(sed -n 's/^scene [^ ]* on //p' "$output/launch.txt" "$output/launch-again.txt" 2>/dev/null)"
+$(sed -n 's/^scene [^ ]* on //p' "$output/launch.txt" "$output/launch-again.txt" "$output/launch-mode.txt" 2>/dev/null)"
     printf '%s\n' "$said" >"$output/adapters-said.txt"
-    check "every worker drew with Atrium's own driver" "$((2 + 2 * launch)) 0" \
+    check "every worker drew with Atrium's own driver" "$((2 + 2 * launch + mode)) 0" \
         "$(printf '%s\n' "$said" | grep -c 'atrium-vk-icd' || true) $(printf '%s\n' "$said" | grep -v '^ *$' | grep -vc 'atrium-vk-icd' || true)"
     # And each had an executor jail of its own from the broker.
-    check "each worker had an executor jail of its own" "$((2 + 2 * launch))" \
+    check "each worker had an executor jail of its own" "$((2 + 2 * launch + mode))" \
         "$(grep -c -E 'broker: uid [1-9][0-9]* -> worker gpu[0-9]+ \(jail\)' "$output/gpu-broker.log" || true)"
     # Each executor read its share from its own manifest and drew within it.
-    check "every executor sized its threads to its share" "$((2 + 2 * launch))" \
+    check "every executor sized its threads to its share" "$((2 + 2 * launch + mode))" \
         "$(grep -c "cpu share ${executor_cpu}%: drawing with $((executor_cpu / 100)) thread(s)" "$output/gpu-broker.log" || true)"
     # A process stopped by its limit shows as a frame of a second or more.
     if [ "$launch" = 1 ]; then

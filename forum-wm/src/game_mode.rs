@@ -561,6 +561,9 @@ pub struct GameModeController {
     suppressed_surface: Option<u32>,
     hud_pill: Option<ActiveHudPill>,
     sink: Box<dyn ModeramenSink>,
+    /// The last refusal of a lease that was logged: an eligible game asks
+    /// again at every sync, and the same answer is said once.
+    refusal_said: Option<String>,
 }
 
 impl std::fmt::Debug for GameModeController {
@@ -578,6 +581,7 @@ impl GameModeController {
         Self {
             next_lease_id: 1,
             active: None,
+            refusal_said: None,
             suppressed_surface: None,
             hud_pill: None,
             sink,
@@ -687,8 +691,18 @@ impl GameModeController {
         };
         // Require explicit Grant; both Ok(None) (NullModeramenSink) and Err(_) fail closed.
         match self.send_frame_result(&WmFrame::Acquire(req)) {
-            Ok(Some(WmReply::Granted { .. })) => {}
-            Ok(None) | Ok(Some(_)) | Err(_) => {
+            Ok(Some(WmReply::Granted { .. })) => self.refusal_said = None,
+            refused => {
+                let why = match refused {
+                    Ok(Some(WmReply::Denied { reason })) => format!("denied: {reason}"),
+                    Ok(Some(_)) => "an answer that is not a grant".to_string(),
+                    Ok(None) => "no Game Mode service".to_string(),
+                    Err(e) => format!("the Game Mode service did not answer: {e}"),
+                };
+                if self.refusal_said.as_deref() != Some(why.as_str()) {
+                    eprintln!("forum-wm: game mode: no lease for surface {} ({why})", ctx.focused_surface_id);
+                    self.refusal_said = Some(why);
+                }
                 self.active = None;
                 return;
             }

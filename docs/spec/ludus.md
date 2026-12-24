@@ -1138,6 +1138,40 @@ system grant; and a driver cross-linked with a program's start-up object
 cannot be opened by the loader, which then reports no driver at all (the
 host script now checks the library's shape).
 
+### 9.11 M4: Game Mode switched on for the game
+
+`sh scripts/cloud-vm.sh test ludus-gamemode` is the gate of §9.10 with one
+more play of the launched game, this time under the window manager
+(`forum-wm`) and the Game Mode daemon (`moderamend`). The game does nothing
+for it: its manifest says `category = "game"`, and that is a hint only
+([game-mode.md](game-mode.md) §2.3).
+
+The four checks, in order: Game Mode is off with no game on the screen; it
+stays off while the game plays in a window; it comes on by itself
+(`game-mode active (auto)`) when the game's window is made full screen as
+Super+F does; and it goes off when the game ends. The person's consent is
+the game's id in `game_mode_consented_hints` in their `forum.toml`.
+
+Run on 2026-12-24 at `7785aae`: 12 host and 35 guest checks ok.
+`moderamend` gave the lease to the game's jail and to its scene worker's
+jail, the one limend started for it. The play full screen is 1280x720 and
+ran at a median of 183 ms a frame on the CPU driver, longest 367 ms.
+
+What the run does not show is the lease doing anything. The guest runs the
+stock kernel, so there is no Laminar to take the weights (the gate points
+`moderamend` at a path that is not there), and memfed and praecod are not
+running; `moderamend` logged each of those as skipped or refused. Frame
+times with the lease are the same as without. That part belongs to a
+machine with our kernel, with the card run.
+
+Three things a session has that the gate had to supply, each found by a
+refused lease: `moderamend` takes a lease only from a peer that the launch
+registry lists as the session component `org.atrium.forum-wm` (the gate
+writes that line for an account of its own, standing in for portcullisd's
+session start); `moderamend` may ask portcullisd which jails run only with
+its `services.d` manifest installed; and neither refusal was logged by
+anyone. `forum-wm` now says once why a lease was refused.
+
 ## 10. Where it will not work
 
 - **Existing games and engines.** They are not Ludus games. Texture road.
