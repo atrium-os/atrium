@@ -891,6 +891,26 @@ test ludus-launch`): limend runs as `_limen`, a third signed game is
 started with `portcullis launch`, and while it stands still the gate keeps
 the screen and reads who runs where.
 
+Passed on girivs-ubuntu, 2026-12-24, at `83660b2` (disposable amd64
+FreeBSD 16.0-CURRENT guest, software Vulkan; evidence
+`~/atrium-vm/evidence/ludus-2026-12-24/launch-2`): 11 host checks and 24
+in the guest. The launched game ran as `atrium-app-50013` in its own jail,
+the worker limend started for it as `atrium-app-50014` in another
+(`app-org-atrium-ludus-worker--limen-<embed>`, memory ceiling 2 GiB), the
+ball ended at x = 2.1927 with 179 commits and 179 shown, the kept screen
+has the scene in the game's window (509 colours) under the game's own
+line of text, and the second launch began with `restored ball 2.1927`.
+Seen and not yet acted on: the launched game's own jail carried no memory
+rule on this guest, where the one-shot lane's did (the guest's jaild
+policy, not Ludus); and the game said `sound none`, as it has no `audio`
+capability here.
+
+The first run of this stage found a race in the older two-game stage of
+the gate, not in the product: with no window manager the compositor sends
+keys to the topmost window, the one opened last, and a click does not
+change that, so which game got the key depended on which opened second.
+The supervisor now starts the second game once the first has its window.
+
 **A save.** `ludus::save::Saves` keeps small named files (1 MiB at most)
 under `saves/` in the game's own home, which for a launched app is its
 lasting data in the person's or persona's key group; a game started on the
