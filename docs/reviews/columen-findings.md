@@ -4132,6 +4132,24 @@ Review of 2de36fe (no High). Asked for and built:
     multiplier, shift, offset and a version word; no path writes it
     again yet, which is C-T-8's to build before any suspend. The
     waited-look count: closed by the reviewer.
+  - **C-T-6, the lateness measured (2026-12-24, 6f5d6e1; not
+    reviewed).** Each core keeps how late the latest end of a wait
+    or a budget came (`Kernel::late_by`); the test image prints the
+    most over the cores (plant: keep the least, 2 kernel tests
+    fail). Five runs under KVM on the box, 181 of 181 each, host
+    load 3.1 to 5.3 of 24 from others' programs, no other guest:
+    81,600 to 204,844 counts (19 to 47 µs) in the four images whose
+    timer is set by a count; 346,084 to 359,724 (79 to 82 µs) in
+    the image whose timer counts down, the same in all five, which
+    is not explained yet (to be split: the rounding to late, the
+    rate kept, or the hypervisor's own timer). No timer early. The
+    number is no bound: in the same runs one entry held the lock for
+    41 to 45 million counts (about 10 ms) in the image with the
+    IOMMU, and 7.3 and 16.0 million once each in two others in run
+    4; no deadline fell into those holds. The entry is named in the
+    kept logs (`committed-6f5d6e1/`), to be read at the next run.
+    The first group's hold for a device interrupt: 124,871 to
+    212,387 counts, none of the 5 million seen on the busy host.
   - **C-T-10 (Medium, the reviewer's; built 2026-12-24; closed by
     the reviewer at 1af4715: see hal spec §10x "The page is the
     kernel's own"). From that review, built and not reviewed:

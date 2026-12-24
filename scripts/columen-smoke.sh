@@ -25,7 +25,7 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin columen-smoke 179
+gate_begin columen-smoke 181
 
 ACCEL="${COLUMEN_ACCEL:-}"
 if [ -z "$ACCEL" ]; then
@@ -294,6 +294,11 @@ check "what interrupts cost a core is answered to the holder of the control of t
     "$(has '^COLUMEN-TEST interrupt-time-answered ok$')"
 check "no interrupt of a timer came before the count it was set for by more than a hair" 1 \
     "$(has '^columen: TEST no timer came early by more than a 1024th of its wait and a 50000th of a second$')"
+# How late the kernel ended a wait or a budget at most (review finding
+# C-T-6): said in every run, and a number only where a processor ran it.
+check "the kernel says how late the latest end of a wait or a budget came" 1 \
+    "$(has '^columen: TEST the latest end of a wait or a budget came [0-9][0-9]* counts after its count$')"
+ok "late: $(line '^columen: TEST the latest end of a wait or a budget came ' | sed 's/^columen: TEST //')"
 a="$(where '^columen: TEST core 1 runs a thread from its queue$')"
 b="$(where '^COLUMEN-TEST second-core-runs ok$')"
 c="$(where '^columen: TEST core 1 runs no thread any more, and waits$')"
