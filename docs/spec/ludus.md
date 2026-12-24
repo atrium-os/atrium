@@ -1040,9 +1040,20 @@ starts the course again: the ball goes back where the level put it, at rest,
 and the clock is unstarted; a held button restarts once. With a window, the
 heads-up line adds the clock (`time 3.2 s`, then `done 3.7 s`) and the best
 time. A play that restarts keeps the best of its attempts.
-`scripts/ludus-m2-check.sh` covers all of it (15 checks). Not yet done: a
-rerun of the guest gates with the new level (the goal, wall and ramp are new
-in their pictures), and the Game Mode hint in the game's manifest.
+`scripts/ludus-m2-check.sh` covers all of it (15 checks). The launched
+game's manifest carries the Game Mode hint (`[app] category = "game"`).
+
+Guest run on 2026-12-24 at `fd92d53` (`cloud-vm.sh test ludus-sound`, a
+disposable amd64 guest on girivs-ubuntu, software adapter): 12 host checks
+and 26 in the guest, all ok, with `screen ok`, `launch ok` and `sound ok`.
+The wall and the ramp are in the launched window's picture and the heading
+read `Ludus yard  ball +2.2 m  time 3.5 s`. The worker's frame times in the
+three plays had medians of 16.4, 16.7 and 16.7 ms and a longest frame of
+about 2 s each (its first frame, or the scripted pause; not yet told apart).
+Those are a software adapter's times in a 4-processor guest on a busy host.
+The scripted guest play does not go to the goal, so no guest check covers
+reaching it yet; Game Mode itself was not switched on (it needs a window
+manager, a full-screen window and the person's consent).
 
 ## 10. Where it will not work
 
