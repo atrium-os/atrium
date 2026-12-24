@@ -144,11 +144,11 @@ waitscreen() { # pattern [secs]
 }
 
 echo "=== the app runs; the launcher asks"
-V "daemon -f -o $B/stay.log su -m alice -c 'portcullis launch --no-prompt $STAY'"
+V "install -m 0644 /dev/null /etc/atrium/developer-mode; daemon -f -o $B/stay.log su -m alice -c 'portcullis launch --no-prompt $STAY'"
 i=0; while [ $i -lt 30 ] && ! V "jls -j app-$(echo $STAY | tr . -) jid" >/dev/null 2>&1 && ! V "jls name | grep -q stay"; do sleep 2; i=$((i+2)); done
 SU=$(V "grep 'launching $STAY as uid' $LOG | tail -1" | sed -n 's/.* as uid \([0-9]*\) .*/\1/p')
 [ -n "$SU" ] && ok "$STAY runs as uid $SU" || bad "$STAY did not start: $(V "tail -3 $B/stay.log")"
-V "daemon -f -o $B/launcher.log su -m alice -c 'portcullis launch --no-prompt $LAUNCHER'"
+V "install -m 0644 /dev/null /etc/atrium/developer-mode; daemon -f -o $B/launcher.log su -m alice -c 'portcullis launch --no-prompt $LAUNCHER'"
 i=0; while [ $i -lt 40 ] && ! V "grep -q 'console-probe: nopress' $B/launcher.log"; do sleep 2; i=$((i+2)); done
 L=$(V "grep 'console-probe: nopress' $B/launcher.log")
 case "$L" in *"-> err"*press*) ok "no press, no console" ;; *) bad "without a press: $L" ;; esac

@@ -174,7 +174,7 @@ echo "$out" | grep -q "no workspace" && ok "a missing workspace is refused" || b
 check "and nothing made for them" "" "$(V "ls -d $W/x $W/y 2>/dev/null")"
 
 echo "=== duplicate from the app"
-V "daemon -f -o $B/ws.log su -m alice -c 'portcullis launch --no-prompt $WS_ID'"
+V "install -m 0644 /dev/null /etc/atrium/developer-mode; daemon -f -o $B/ws.log su -m alice -c 'portcullis launch --no-prompt $WS_ID'"
 i=0; while [ $i -lt 60 ] && ! V "grep -q 'is app $WS_ID' $LOG"; do sleep 2; i=$((i+2)); done
 sleep 8
 shot dup-0

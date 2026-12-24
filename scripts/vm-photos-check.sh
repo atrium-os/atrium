@@ -273,6 +273,8 @@ elif V "pw groupshow files-alice" | cut -d: -f4 | tr ',' '\n' | grep -qx "$PN"; 
 else ok "and group(5) never names it ($PN)"; fi
 # The jail (the bundle) has no shell: root writes through the jail's
 # mount point, which a read-only mount refuses whoever asks.
+# EROFS comes from the mount itself, for every uid: root refused there
+# means the app's uid is refused too (the bundle jail has no shell).
 W=$(V "sh -c 'echo x > $PROOT/atrium/home/Pictures/written.jpg' 2>&1; test -e $P/written.jpg && echo WROTE")
 case "$W" in *WROTE*) bad "Photos wrote into Pictures" ;; *"Read-only file system"*) ok "a write into the mount is refused (EROFS)" ;; *) bad "the write: [$W]" ;; esac
 

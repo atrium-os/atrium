@@ -212,7 +212,7 @@ logwait() { # file pattern [secs]
 
 echo "=== Mail, with a seeded account"
 # A first launch gives Mail its uid and overlay; the store is seeded there.
-V "daemon -f -o $T/mail.log su -m alice -c 'portcullis launch --no-prompt org.atrium.mail' </dev/null"
+V "install -m 0644 /dev/null /etc/atrium/developer-mode; daemon -f -o $T/mail.log su -m alice -c 'portcullis launch --no-prompt org.atrium.mail' </dev/null"
 logwait $PLOG 'org\.atrium\.mail as uid [0-9]' 60 || die "no uid for Mail: $(V "tail -4 $PLOG" | tr '\n' ';')"
 MU=$(V "grep -o 'org\.atrium\.mail as uid [0-9]*' $PLOG | tail -1 | grep -o '[0-9]*\$'")
 V "pkill -x atrium-mail"; sleep 3
@@ -222,7 +222,7 @@ STORE=$AH/.atrium/apps/org.atrium.mail${MHOME}/.local/share/atrium-mail
 # A fresh store each run: an earlier run's draft would open by itself.
 V "rm -rf $STORE && mkdir -p $STORE && $B/notify_reply_fixture seed $STORE $B/mail-parse-jail > $T/seed.log 2>&1; chown -R $MU:$MU $AH/.atrium/apps/org.atrium.mail"
 V "grep -q NOTIFY_FIXTURE_SEED_OK $T/seed.log" && ok "Mail's store seeded with an account (Mail uid $MU)" || die "seed: $(V "tail -3 $T/seed.log" | tr '\n' ';')"
-V "daemon -f -o $T/compose.log su -m alice -c 'portcullis launch --no-prompt org.atrium.mail' </dev/null"
+V "install -m 0644 /dev/null /etc/atrium/developer-mode; daemon -f -o $T/compose.log su -m alice -c 'portcullis launch --no-prompt org.atrium.mail' </dev/null"
 i=0; while [ $i -lt 60 ] && ! V "pgrep -x atrium-mail >/dev/null"; do sleep 2; i=$((i+2)); done
 V "pgrep -x atrium-mail >/dev/null" || die "no Mail: $(V "tail -5 $PLOG" | tr '\n' ';')"
 sleep 6

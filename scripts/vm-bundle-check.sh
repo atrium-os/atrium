@@ -142,7 +142,7 @@ r=$(V "cmp -s /lib/libc.so.7 $APPS/$APP/lib/libc.so.7 && cmp -s /libexec/ld-elf.
 [ "$r" = same ] && ok "the machine's own libc and loader are in the app tree" || bad "base files: $r"
 
 echo "=== launch"
-V ": > $B/app.log; daemon -f -o $B/app.log su -m alice -c 'portcullis launch --no-prompt $APP'"
+V "install -m 0644 /dev/null /etc/atrium/developer-mode; : > $B/app.log; daemon -f -o $B/app.log su -m alice -c 'portcullis launch --no-prompt $APP'"
 line() { V "cat $B/app.log $LOG | grep 'bundle-gate $1 ' | tail -1" | sed "s/.*bundle-gate $1 //"; }
 i=0; while [ $i -lt 120 ] && ! V "cat $B/app.log $LOG | grep -q 'bundle-gate done'"; do sleep 3; i=$((i+3)); done
 want=$(V "grep -c '' $APPS/$APP/atrium.toml" | tr -d ' ')

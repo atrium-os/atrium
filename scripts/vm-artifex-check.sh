@@ -395,7 +395,7 @@ EOS
 check "proj made with hello.c" "1" "$(V "test -f $W/proj/work/hello.c && echo 1")"
 
 echo "=== Artifex"
-V ": > $B/artifex.log; daemon -f -o $B/artifex.log su -m alice -c 'portcullis launch --no-prompt $ART'"
+V "install -m 0644 /dev/null /etc/atrium/developer-mode; : > $B/artifex.log; daemon -f -o $B/artifex.log su -m alice -c 'portcullis launch --no-prompt $ART'"
 waitstate "choose=true" 90 && ok "it opens on the workspace chooser ($(state | sed 's/.*choose=true \[\([^]]*\)\].*/\1/'))" || bad "chooser: $(state) $(V "tail -3 $B/artifex.log")"
 shot artifex-0-chooser
 # The row of proj in the chooser (ui.rs: centred 420 wide, rows 48 apart).

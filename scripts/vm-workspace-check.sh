@@ -170,7 +170,7 @@ ask_ws() {
 }
 
 echo "=== Scratch's terminal"
-V "daemon -f -o $B/launcher.log su -m alice -c 'portcullis launch --no-prompt $LAUNCHER'"
+V "install -m 0644 /dev/null /etc/atrium/developer-mode; daemon -f -o $B/launcher.log su -m alice -c 'portcullis launch --no-prompt $LAUNCHER'"
 i=0; while [ $i -lt 40 ] && ! V "grep -q 'console-probe: nopress' $B/launcher.log"; do sleep 2; i=$((i+2)); done
 case "$(V "grep 'console-probe: nopress' $B/launcher.log")" in *"-> err"*press*) ok "no press, no terminal" ;; *) bad "without a press: $(V "grep nopress $B/launcher.log")" ;; esac
 sleep 4

@@ -172,7 +172,7 @@ for id in $NAVP $DLP; do
 done
 EOS
 V "su -m alice -c 'portcullis policy grant $NAVP; portcullis policy grant $DLP' >/dev/null 2>&1; portcullis policy grant --system $NAVP >/dev/null 2>&1; portcullis policy grant --system $DLP >/dev/null 2>&1"
-dl() { V "su -m alice -c 'portcullis launch --no-prompt ${2:+--persona $2 }$1' 2>&1" | grep -E 'download-probe:|portcullis launch' | tail -1; }
+dl() { V "install -m 0644 /dev/null /etc/atrium/developer-mode; su -m alice -c 'portcullis launch --no-prompt ${2:+--persona $2 }$1' 2>&1" | grep -E 'download-probe:|portcullis launch' | tail -1; }
 L=$(dl $NAVP); echo "  $L"
 check "a Personal download goes to alice's Downloads" "saved name=report.pdf place=Downloads" "$(echo "$L" | sed 's/.*download-probe: //')"
 check "…alice's, her files group, 0660" "alice files-alice 660" "$(V "stat -f '%Su %Sg %Lp' /home/alice/Downloads/report.pdf")"
@@ -258,7 +258,7 @@ EOS
 check "portcullisd publishes Work's VPN" "alice work acme" "$(V "cat /var/run/atrium/persona-vpn" | grep '^alice ')"
 shot() { V "cp $B/screen.png $B/s.png 2>/dev/null || cp $B/screen $B/s.png"; scp -q $K -P "$VM_SSH_PORT" root@localhost:$B/s.png "$OUT/$1.png" 2>/dev/null && echo "  screenshot $OUT/$1.png"; }
 px() { python3 -c "from PIL import Image; im=Image.open('$OUT/$1.png').convert('RGB'); print('%02x%02x%02x' % im.getpixel(($2,$3)))"; }
-V "daemon -f -o $B/win-w.log su -m alice -c 'portcullis launch --no-prompt --persona work $WIN'"
+V "install -m 0644 /dev/null /etc/atrium/developer-mode; daemon -f -o $B/win-w.log su -m alice -c 'portcullis launch --no-prompt --persona work $WIN'"
 i=0; while [ $i -lt 90 ] && ! V "grep -q 'up (pid' $B/win-w.log"; do sleep 2; i=$((i+2)); done
 sleep 10; shot frame-work
 check "the Work window's bottom edge is Work's blue" "2563eb" "$(px frame-work 320 401)"
@@ -272,7 +272,7 @@ V "printf 'acme connecting persona\\n' > /var/run/atrium/vpn-state"; sleep 4; sh
 check "connecting: Work's blue (work - connecting)" "2563eb" "$(px route-connecting 1 410)"
 V "printf 'acme up persona\\n' > /var/run/atrium/vpn-state"
 V "pkill -f 'bin/personawin'"; sleep 6
-V "daemon -f -o $B/win-p.log su -m alice -c 'portcullis launch --no-prompt $WIN'"
+V "install -m 0644 /dev/null /etc/atrium/developer-mode; daemon -f -o $B/win-p.log su -m alice -c 'portcullis launch --no-prompt $WIN'"
 i=0; while [ $i -lt 90 ] && ! V "grep -q 'up (pid' $B/win-p.log"; do sleep 2; i=$((i+2)); done
 sleep 10; shot frame-personal
 [ "$(px frame-personal 320 401)" != "2563eb" ] && ok "the Personal window has no frame" || bad "Personal framed blue"

@@ -2550,6 +2550,19 @@ phases 1-5 keep their numbering and shape.
   becomes the explicit dev-mode bypass; `--dry-run` skips the
   check (no execution → no policy needed).
 
+  *Review LB-M2 (2026-12-24):* a process running as the person can send
+  the same `Launch` as the person typing it, so the bypass is now only
+  for root on the host, or when root has turned on developer mode
+  (`/etc/atrium/developer-mode`: a regular file, root's, writable by root
+  alone; off when absent; portcullisd logs each launch it lets through).
+  Under the bypass the bundle's signature is still checked, and a
+  capability only the system grants (`Capabilities::restricted`) is
+  refused unless a system grant already covers the launch; only the
+  person's grant check is skipped (`launch_gate::may_bypass`). Owed: the
+  developer-mode switch in Settings behind a Sigillum sheet. VM check
+  scripts that launch with `--no-prompt` as a person turn developer mode
+  on first.
+
   *Step 3 (landed):* `portcullis-ipc` crate (newline-delimited
   JSON over Unix-domain socket; Hello/Ping/Authorize/Grant/
   Revoke/Reload ops + ProtoMismatch handshake) and the

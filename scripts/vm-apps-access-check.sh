@@ -130,7 +130,7 @@ shot() { sleep 4; get $B/screen.png "$OUT/$1.png" 2>/dev/null || get $B/screen "
 count() { printf '%s\n' "$1" | V "grep -F -c -f - $LOG" | tr -d ' '; }
 
 echo "=== Settings, the Apps page"
-V "daemon -f -o $B/curia.log su -m alice -c 'portcullis launch --no-prompt $CURIA'"
+V "install -m 0644 /dev/null /etc/atrium/developer-mode; daemon -f -o $B/curia.log su -m alice -c 'portcullis launch --no-prompt $CURIA'"
 i=0; while [ $i -lt 60 ] && ! V "grep -q 'launching $CURIA as uid' $LOG"; do sleep 2; i=$((i+2)); done
 sleep 20
 shot apps-0
@@ -147,7 +147,7 @@ i=0; while [ $i -lt 30 ] && [ "$(count "alice allowed $NEW")" = 0 ]; do sleep 2;
 [ "$(count "alice allowed $NEW (from $CURIA)")" = 1 ] && ok "a click on Allow: alice's grant" || bad "no grant: $(V "grep -i 'access\|REFUSED' $LOG | tail -3")"
 V "grep -q 'org.test.new' $POL" && ok "written to her policy" || bad "policy: $(V "cat $POL")"
 shot apps-2
-V "daemon -f -o $B/new.log su -m alice -c 'portcullis launch --no-prompt $NEW'"
+V "install -m 0644 /dev/null /etc/atrium/developer-mode; daemon -f -o $B/new.log su -m alice -c 'portcullis launch --no-prompt $NEW'"
 i=0; while [ $i -lt 30 ] && ! V "grep -q 'home-probe:' $B/new.log"; do sleep 2; i=$((i+2)); done
 V "grep -q 'home-probe:' $B/new.log" && ok "New now launches without asking" || bad "launch: $(V "tail -3 $B/new.log; tail -3 $LOG")"
 V "pkill -TERM -j org_test_new -x stay_probe" >/dev/null 2>&1
@@ -250,7 +250,7 @@ press ${GX:-372} ${GY:-220}                      # Work's colour: green
 i=0; while [ $i -lt 20 ] && [ "$(count "persona work is now Some(\"green\")")" = 0 ]; do sleep 2; i=$((i+2)); done
 [ "$(count "persona work is now Some(\"green\")")" = 1 ] && ok "Work is green now" || bad "colour: $(V "grep -i 'persona\|REFUSED' $LOG | tail -3")"
 V "grep -A1 '^\[personas.work\]' $POL | grep -q green" && ok "in her policy" || bad "policy: $(V "cat $POL")"
-V "mv $B/files-state/apps/$FILES /var/lib/atrium/apps/$FILES &&
+V "install -m 0644 /dev/null /etc/atrium/developer-mode; mv $B/files-state/apps/$FILES /var/lib/atrium/apps/$FILES &&
    daemon -f -o $B/files.log su -m alice -c 'portcullis launch --no-prompt $FILES'"
 i=0; while [ $i -lt 30 ] && ! V "grep -q 'home-probe:' $B/files.log"; do sleep 2; i=$((i+2)); done
 files_pid_before=$(V "pgrep -j org_atrium_scrinium -x files_stay_probe" 2>/dev/null)

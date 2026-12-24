@@ -145,7 +145,7 @@ EOS
 check "proj and other made" "1" "$(V "test -f $W/proj/work/app/hello.c && test -d $W/other/work && echo 1")"
 
 echo "=== the IDE"
-V ": > $B/ide.log; daemon -f -o $B/ide.log su -m alice -c 'portcullis launch --no-prompt $IDE'"
+V "install -m 0644 /dev/null /etc/atrium/developer-mode; : > $B/ide.log; daemon -f -o $B/ide.log su -m alice -c 'portcullis launch --no-prompt $IDE'"
 waitlog "nopress"
 L=$(ilog "list"); echo "$L" | grep -q "proj" && echo "$L" | grep -q "other" && ok "it lists the workspaces ($L)" || bad "list: $L"
 L=$(ilog "unpicked"); echo "$L" | grep -q "wasn't given" && ok "a command in one it wasn't given is refused" || bad "unpicked: $L"
@@ -174,13 +174,13 @@ shot ide-1
 
 echo "=== at the next launch"
 V "pkill -f ide_probe; sleep 4"
-V ": > $B/ide.log; daemon -f -o $B/ide.log su -m alice -c 'portcullis launch --no-prompt $IDE'"
+V "install -m 0644 /dev/null /etc/atrium/developer-mode; : > $B/ide.log; daemon -f -o $B/ide.log su -m alice -c 'portcullis launch --no-prompt $IDE'"
 waitlog "nopress"
 L=$(ilog "unpicked"); echo "$L" | grep -q "^ide-probe: unpicked proj -> ok hi\|^ide-probe: unpicked proj -> ok" && ok "proj is still its own ($L)" || bad "relaunch: $L"
 check "proj's work is mounted at launch" "1" "$(V "mount -p | awk '\$2 == \"/var/lib/atrium/jails/$IDE/work/proj\"' | grep -c work")"
 
 echo "=== deleting proj takes it out of the IDE"
-V "daemon -f -o $B/ws.log su -m alice -c 'portcullis launch --no-prompt $WS_ID'"
+V "install -m 0644 /dev/null /etc/atrium/developer-mode; daemon -f -o $B/ws.log su -m alice -c 'portcullis launch --no-prompt $WS_ID'"
 i=0; while [ $i -lt 60 ] && ! V "grep -q 'is app $WS_ID' $LOG"; do sleep 2; i=$((i+2)); done
 sleep 8
 press 130 192            # proj (Scratch, other, proj)

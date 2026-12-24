@@ -1307,7 +1307,7 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
             /* `owner`, not `user`: see the inheritance note above. This is both
              * whose policy authorizes the launch and who the launched app is
              * recorded as belonging to. */
-            handle_launch(app_id, bypass_policy, persona, &owner, &shared,
+            handle_launch(app_id, bypass_policy, host_root, persona, &owner, &shared,
                           &mut writer, &reader)?;
             continue;
         }
@@ -2047,9 +2047,18 @@ fn now_millis() -> u64 {
     START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
 }
 
+/// Whether root turned on developer mode: [`DEVELOPER_MODE`] is a regular
+/// file (not a link), root's, writable by root alone. Anything else is off.
+fn developer_mode() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(portcullis_policy::launch_gate::DEVELOPER_MODE)
+        .is_ok_and(|m| m.file_type().is_file() && m.uid() == 0 && m.mode() & 0o022 == 0)
+}
+
 fn handle_launch(
     app_id:        String,
     bypass_policy: bool,
+    host_root:     bool,
     persona:       Option<String>,
     user:          &str,
     shared:        &Mutex<Tenants>,
@@ -2102,8 +2111,9 @@ fn handle_launch(
         }
     }
 
-    /* 1. policy gate (per-tenant). */
-    if !bypass_policy {
+    /* 1. the bundle's trust, then the policy gate (per-tenant). Under
+     * --no-prompt only the grant check is skipped (review LB-M2). */
+    {
         let tree = std::path::PathBuf::from("/var/lib/atrium/apps").join(&app_id);
         let manifest_path = tree.join("atrium.toml");
         let text = match std::fs::read_to_string(&manifest_path) {
@@ -2147,7 +2157,16 @@ fn handle_launch(
         if let Some(why) = &d.system_unusable { eprintln!("portcullisd: system policy unusable: {why}") }
         let delta = d.delta;
         drop(s);
-        if !delta.is_empty() {
+        if !delta.is_empty() && bypass_policy {
+            // Not granted: --no-prompt skips the asking only where root
+            // allows it, and never for what only the system grants.
+            let gate = portcullis_policy::launch_gate::may_bypass(host_root, developer_mode(), &manifest.capabilities.restricted());
+            if let Err(message) = gate {
+                eprintln!("portcullisd: Launch {app_id} --no-prompt REFUSED: {message}");
+                return write_response(writer, &Response::LaunchFailed { stage: "policy".into(), message });
+            }
+            eprintln!("portcullisd: Launch {app_id} for {user} without the approval ({})", if host_root { "root" } else { "developer mode" });
+        } else if !delta.is_empty() {
             // What it opens is part of what the user approves (opening-files.md §5.1).
             let mut lines = delta.describe();
             lines.extend(manifest.opens_lines());

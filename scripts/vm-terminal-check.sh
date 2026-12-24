@@ -129,7 +129,7 @@ chord() { # a key with Ctrl+Shift
 k1() { inj "KEY $1 1" "KEY $1 0"; sleep ${GAP:-4}; }
 
 echo "=== on its own"
-V "daemon -f -o $B/term.log su -m alice -c 'portcullis launch --no-prompt $TERM_ID'"
+V "install -m 0644 /dev/null /etc/atrium/developer-mode; daemon -f -o $B/term.log su -m alice -c 'portcullis launch --no-prompt $TERM_ID'"
 waitscreen "\[Empty" 60 && ok "Terminal alone opens the empty console" || bad "no empty console: $(screen) $(V "tail -5 $LOG")"
 waitscreen "empty \\$" 20 && ok "with its prompt" || bad "prompt: $(screen)"
 typ "id -u; ls /; ls /home; echo end-of-looking

@@ -105,7 +105,7 @@ launch() { # iso clip extra-args -> the player's output
     for a in "$@"; do conf="${conf}arg $a\n"; done
     conf="${conf}arg /clips/$clip\n"
     o=/home/alice/.atrium/apps/org.test.pj-$iso/nonexistent/pj.out
-    V "printf '$conf' > $APPS/org.test.pj-$iso/play.conf; rm -f $o; su -m alice -c 'portcullis launch --no-prompt org.test.pj-$iso' >/dev/null 2>&1;
+    V "install -m 0644 /dev/null /etc/atrium/developer-mode; printf '$conf' > $APPS/org.test.pj-$iso/play.conf; rm -f $o; su -m alice -c 'portcullis launch --no-prompt org.test.pj-$iso' >/dev/null 2>&1;
        i=0; while [ \$i -lt 600 ] && ! grep -q '^ended \|starting the decode worker\|^error\|panicked' $o 2>/dev/null; do sleep 0.5; i=\$((i+1)); done; sleep 1; cat $o 2>/dev/null || tail -3 $LOG"
 }
 med() { sort -n | awk '{a[NR]=$1} END {print a[int((NR+1)/2)]}'; }

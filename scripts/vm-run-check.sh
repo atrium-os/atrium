@@ -180,13 +180,13 @@ cp $W/scratch/work/hello/hello \$O/hello
 printf '[app]\nid = "dev.alice.scratch.org.example.forged"\nname = "Forged"\nversion = "1"\nentry = "hello"\n' > \$O/atrium.toml
 openssl dgst -sha256 -sign /root/of-key.pem -out \$O/atrium.toml.sig \$O/atrium.toml
 EOS
-out=$(V "su -m alice -c 'portcullis launch --no-prompt dev.alice.scratch.org.example.forged'" 2>&1; V "grep forged $LOG | tail -2")
+out=$(V "install -m 0644 /dev/null /etc/atrium/developer-mode; su -m alice -c 'portcullis launch --no-prompt dev.alice.scratch.org.example.forged'" 2>&1; V "grep forged $LOG | tail -2")
 echo "$out" | grep -qi "dev publisher" && ok "a dev id signed by a publisher doesn't launch" || bad "forged: $out"
 check "and never ran" "" "$(V "grep -c 'dev-hello' $LOG | grep -v '^1\$'")"
 V "rm -rf /var/lib/atrium/apps/dev.alice.scratch.org.example.forged"
 
 echo "=== Run from the app"
-V "daemon -f -o $B/ws.log su -m alice -c 'portcullis launch --no-prompt $WS_ID'"
+V "install -m 0644 /dev/null /etc/atrium/developer-mode; daemon -f -o $B/ws.log su -m alice -c 'portcullis launch --no-prompt $WS_ID'"
 i=0; while [ $i -lt 60 ] && ! V "grep -q 'is app $WS_ID' $LOG"; do sleep 2; i=$((i+2)); done
 sleep 8
 press 130 88            # Scratch

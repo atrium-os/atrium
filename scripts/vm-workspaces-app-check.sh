@@ -126,7 +126,7 @@ V "for m in \$(mount -p | awk '\$2 ~ /workspaces\/alice/ {print \$2}' | sort -r)
 echo "=== the app"
 # A jailed app gets no environment from the launch, so the checks read the
 # host's answer (portcullis workspace list) and the screenshots.
-V "daemon -f -o $B/ws.log su -m alice -c 'portcullis launch --no-prompt $WS_ID'"
+V "install -m 0644 /dev/null /etc/atrium/developer-mode; daemon -f -o $B/ws.log su -m alice -c 'portcullis launch --no-prompt $WS_ID'"
 L() { V "su -m alice -c 'portcullis workspace list'" 2>/dev/null; }
 row() { L | awk -F'\t' -v n="$1" '$1 == n'; }
 waitfor() { # command pattern [secs]

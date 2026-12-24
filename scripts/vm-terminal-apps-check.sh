@@ -151,7 +151,7 @@ chord() { # a key with Ctrl+Shift
 gone_alt() { i=0; while [ $i -lt 30 ] && screen | grep -q "<alt>"; do sleep 2; i=$((i+2)); done; ! screen | grep -q "<alt>"; }
 
 echo "=== the empty console"
-V "daemon -f -o $B/term.log su -m alice -c 'portcullis launch --no-prompt $TERM_ID'"
+V "install -m 0644 /dev/null /etc/atrium/developer-mode; daemon -f -o $B/term.log su -m alice -c 'portcullis launch --no-prompt $TERM_ID'"
 waitscreen "empty \\$" 90 && ok "Terminal opens the empty console" || bad "no prompt: $(screen) $(V "tail -5 $LOG")"
 typ "echo term=\$TERM
 "

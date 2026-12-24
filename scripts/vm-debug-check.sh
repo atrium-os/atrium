@@ -155,7 +155,7 @@ check "and unmarked once it exited" "" "$(V "i=0; while [ \$i -lt 20 ] && [ -n \
 check "the address is gone once used" "refused" "$(V "jexec $J nc -z -w 2 127.0.0.1 ${ADDR#*:} && echo open || echo refused")"
 
 echo "=== an installed app can't be debugged"
-V "su -m alice -c 'portcullis launch --no-prompt $SLEEPER' >/dev/null 2>&1 &" >/dev/null
+V "install -m 0644 /dev/null /etc/atrium/developer-mode; su -m alice -c 'portcullis launch --no-prompt $SLEEPER' >/dev/null 2>&1 &" >/dev/null
 L=$(logline 'sleeper up')
 PID=$(V "pgrep -f bin/sleeper | head -1")
 [ -n "$PID" ] && ok "the installed app runs (pid $PID)" || bad "no sleeper: $(V "tail -3 $LOG")"

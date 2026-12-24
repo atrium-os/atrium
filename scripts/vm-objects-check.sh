@@ -132,7 +132,7 @@ check "liba and stranger have it on, appb not yet" "liba objects=on stranger obj
   "$(V "su -m alice -c 'portcullis workspace list'" | awk '{print $1, $7}' | grep -E '^(liba|stranger|appb|loner) ' | sort -k1,1 | awk '{a[$1]=$2} END {print "liba", a["liba"], "stranger", a["stranger"], "appb", a["appb"], "loner", a["loner"]}')"
 
 echo "=== appb turns it on in the app"
-V "daemon -f -o $B/ws.log su -m alice -c 'portcullis launch --no-prompt $WS_ID'"
+V "install -m 0644 /dev/null /etc/atrium/developer-mode; daemon -f -o $B/ws.log su -m alice -c 'portcullis launch --no-prompt $WS_ID'"
 i=0; while [ $i -lt 60 ] && ! V "grep -q 'is app $WS_ID' $LOG"; do sleep 2; i=$((i+2)); done
 sleep 8
 press 130 140            # appb (Scratch, appb, liba, loner, stranger)
