@@ -2103,17 +2103,13 @@ fn a_passive_server_runs_on_its_callers_time() {
     assert_eq!(s.answer(a), Some(Err(Error::Cancelled)));
     assert!(s.sched_of(b).is_none());
 
-    // While it is lent it is bound to nobody else; and a caller given
-    // other time meanwhile leaves the lent one unbound at the answer.
+    // While it is lent it is bound to nobody else, and the caller
+    // that lent it is given no other.
     let mut s = met.s.clone();
     assert_eq!(s.unbind_sched(w.at(2)), Ok(()));
-    assert_eq!(s.bind_sched(root(A), w.at(2)), Ok(()));
+    assert_eq!(s.bind_sched(root(A), w.at(2)), Err(Error::AlreadyMapped));
+    assert_eq!(s.bind_sched(root(C), w.at(0)), Err(Error::AlreadyMapped));
     s.check().unwrap();
-    s.reply(root(REPLY), &[]).unwrap();
-    s.check().unwrap();
-    assert_eq!((s.sched_of(a), s.sched_of(b)), (Some(tc), None));
-    assert!(s.lent_of(ta).is_none() && s.sched_of(c).is_none());
-    assert_eq!(s.bind_sched(root(B), w.at(0)), Ok(()));
 
     // The server gone with the time: it is bound to nobody, and the
     // caller's own end of the call still brings it back.
