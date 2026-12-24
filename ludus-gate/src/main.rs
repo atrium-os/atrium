@@ -14,11 +14,14 @@
 //! worker to end by itself, and every jail to be gone afterwards.
 //!
 //! With `LUDUS_GATE_DISPLAY` naming a directory that holds a headless
-//! compositor's `activation.sock`, `wm.sock` and `screen.png`, it also does
+//! compositor's `activation.sock`, `wm.sock`, `inject.sock` and `screen.png`, it also does
 //! what Limen does for an embedded view: it gets each worker a compositor
 //! connection that can only open windows waiting to be embedded, binds each
 //! worker's window into its game's window, and keeps the screen as it was
-//! with both games showing and after one was killed.
+//! with both games showing and after one was killed. In that run no script
+//! moves the ball: the supervisor clicks the second game's window and holds
+//! the right arrow key through the compositor's input socket, so the
+//! game's result is right only if the key reached the game.
 //!
 //! It mirrors `fresco-3d-gate-host`, which does this for the diagnostic
 //! worker.
@@ -52,6 +55,10 @@ const SCENE: (u32, u32) = (320, 180);
 const SCENE_AT: [f32; 2] = [16.0, 40.0];
 /// How long the compositor is given to put a held frame on its screen.
 const SETTLE: Duration = Duration::from_millis(2500);
+/// Where the second game's window is on the screen (its bundle's `window`
+/// file), and the right arrow key's HID usage.
+const GAME_B_AT: (u32, u32) = (440, 60);
+const KEY_RIGHT: u16 = 0x4f;
 
 /// The headless compositor of a display run: its private sockets and its
 /// picture of the screen.
@@ -64,6 +71,16 @@ impl Screen {
     }
     fn binder(&self) -> limen::fresco::Frescod {
         limen::fresco::Frescod::new(self.dir.join("activation.sock"))
+    }
+    /// Act as the seat's keyboard and pointer: one line a step, as the
+    /// headless compositor's input socket takes them.
+    fn input(&self, lines: &[String]) -> Result<()> {
+        let mut socket = UnixStream::connect(self.dir.join("inject.sock"))?;
+        socket.set_write_timeout(Some(Duration::from_secs(5)))?;
+        for line in lines {
+            writeln!(socket, "{line}")?;
+        }
+        Ok(())
     }
     /// Keep the screen as it is now, and what is on it.
     fn keep(&self, out: &Path, name: &str) -> Result<()> {
@@ -330,6 +347,8 @@ fn report(game: &mut Job, out: &Path, tag: &str, screen: Option<&Screen>) -> Res
             // A later hold: the game is still and its last frame is drawn.
             Ok(line) if line.starts_with("holding ") => {
                 if let Some(screen) = screen {
+                    // The player lets go; the game reads it on its next frame.
+                    screen.input(&[format!("KEY {KEY_RIGHT} 0")])?;
                     screen.keep(out, "after")?;
                 }
                 game.control.write_all(b"GO\n")?;
@@ -420,6 +439,16 @@ fn main() -> Result<()> {
         }
         screen.keep(out, "both")?;
         println!("LUDUS_GATE both scenes bound into their games' windows and the screen kept");
+        // The player clicks the second game's window, in its frame above
+        // the scene, and holds the right arrow. Nothing else moves the ball
+        // in this run: no script presses a button.
+        screen.input(&[
+            format!("MOVE {} {}", GAME_B_AT.0 + 100, GAME_B_AT.1 + 20),
+            "BTN 1 1".into(),
+            "BTN 1 0".into(),
+            format!("KEY {KEY_RIGHT} 1"),
+        ])?;
+        println!("LUDUS_GATE a key was pressed at the compositor with the second game's window focused");
         game_a.control.write_all(b"GO\n")?;
         game_b.control.write_all(b"GO\n")?;
     }

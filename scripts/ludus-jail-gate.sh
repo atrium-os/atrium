@@ -22,7 +22,7 @@ cd "$kit"
 . ./gate.sh
 show=0
 [ -x bin/frescod ] && [ "${LUDUS_GATE_SHOW:-0}" = 1 ] && show=1
-gate_begin ludus-jails $((11 + 3 * show))
+gate_begin ludus-jails $((11 + 4 * show))
 display=/var/run/ludus-gate
 
 # A disposable guest that has the jail stack but was never given a desktop
@@ -57,7 +57,7 @@ if [ "${LUDUS_GATE_DISPOSABLE:-0}" = 1 ] && [ "$(id -u)" = 0 ]; then
         rm -f /atrium/sockets/fresco/fresco.sock "$display"/*.sock "$display"/screen*.png
         (cd "$display" && env FRESCOD_SPLIT=0 FRESCOD_HEADLESS_PNG="$display/screen" \
             FRESCOD_SOCK=/atrium/sockets/fresco/fresco.sock FRESCOD_WM_SOCK="$display/wm.sock" \
-            FRESCOD_ACTIVATION_SOCK="$display/activation.sock" FRESCOD_DEV_CAPS=all \
+            FRESCOD_ACTIVATION_SOCK="$display/activation.sock" FRESCOD_INPUT_SOCK="$display/inject.sock" FRESCOD_DEV_CAPS=all \
             FRESCOD_INJECT_ACTIVATION=1 FRESCOD_ACTIVATION_UIDS=0 FRESCOD_SLOT_UIDS=0 \
             daemon -f -o "$display/frescod.log" "$kit/bin/frescod" </dev/null >/dev/null 2>&1 3>&-)
         waited=0
@@ -199,15 +199,16 @@ for role in a b; do
     install -m 0644 bundle/scene.ludus "$tree/scene.ludus"
     graphics=
     if [ "$show" = 1 ]; then
-        # Each game has a window of its own, and the two play alike up to
-        # frame 120, where both hold for the screen to be kept.
+        # Each game has a window of its own. Both hold at frame 120 for the
+        # screen to be kept; no script presses a button, the supervisor's
+        # key at the compositor is the only input.
         graphics=fresco-socket
         if [ "$role" = a ]; then
             printf '320 180 40 60\n' >"$tree/window"
-            printf '0 hold\n60 press right\n120 hold\n100000000 end\n' >"$tree/autoplay"
+            printf '0 hold\n120 hold\n100000000 end\n' >"$tree/autoplay"
         else
             printf '320 180 440 60\n' >"$tree/window"
-            printf '0 hold\n60 press right\n120 hold\n150 release right\n299 hold\n300 end\n' >"$tree/autoplay"
+            printf '0 hold\n120 hold\n299 hold\n300 end\n' >"$tree/autoplay"
         fi
     elif [ "$role" = a ]; then
         printf '0 hold\n100000000 end\n' >"$tree/autoplay"
@@ -267,6 +268,7 @@ check "the second game finished with the right result" 1 "$(said 'game b finishe
 check "every jail is gone afterwards" 1 "$(said 'all four jails are gone')"
 if [ "$show" = 1 ]; then
     check "each scene was bound into its game's window" 1 "$(said 'both scenes bound')"
+    check "a key was pressed at the compositor for the second game" 1 "$(said 'a key was pressed')"
     check "the screen was kept with both games showing" 1 "$(ls "$output/run/screen-both.png" 2>/dev/null | wc -l | tr -d ' ')"
     check "the screen was kept after one game was killed" 1 "$(ls "$output/run/screen-after.png" 2>/dev/null | wc -l | tr -d ' ')"
 fi
