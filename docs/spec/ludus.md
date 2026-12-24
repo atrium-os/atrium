@@ -719,12 +719,55 @@ path today, so the renderer cannot run on it until that grows. The base
 guest image's root is too small for those packages; the check grows a
 disposable clone first.
 
-Still owed for M3, in order: the system starting the worker in its own jail
-and handing the game its channel (the two-app jail gate in
-[fresco-rendering-stack.md](fresco-rendering-stack.md) is the pattern), a
-signed bundle with the cooked assets as the worker's read-only descriptor,
-the worker's frame shown in the game's window through frescod, input from
-Tactus, then a HUD, sound and a save.
+### 9.6 M3, second step: a game and its worker in separate jails
+
+`ARCH=amd64 sh scripts/cloud-vm.sh test ludus-jails` runs the unjailed
+check of §9.5 and then `scripts/ludus-jail-gate.sh` in the same disposable
+guest (9 checks on the host, 11 in the guest). Run 2026-12-24 on
+girivs-ubuntu at `56cf6db`, on a clone of a guest that has jaild,
+atrium-volumes and the Portcullis stack: 9 ok, 0 failed, about 7 minutes.
+
+What the gate does. It signs and installs three bundles with Opifex: the
+worker (`org.atrium.ludus.worker`: the program, its shaders, and the
+software Vulkan with what it loads) and two games built from the same
+cooked yard (`org.atrium.ludus.yard-a`, `-b`: the program, `scene.ludus`,
+`assets/`, an `autoplay` script). It authorises the worker in
+`/etc/atrium/policy.toml` for the compositor's user, running as
+`_fresco-render`. Then `ludus-gate-host` (crate `ludus-gate`), standing
+where the system will, launches two workers and two games through
+`portcullis exec --daemon`, each into a jail of its own:
+
+| Program | Jail user | Memory ceiling | Given |
+|---|---|---|---|
+| `ludus-worker` (twice) | `_fresco-render`, 65011 | 2048 MiB | the scene channel, a control socket, then one game's installed `assets/` as a read-only directory descriptor |
+| `yard` (twice) | the person's app user | 256 MiB | its end of the scene channel and nothing else |
+
+A worker draws nothing until the supervisor's `START` names its token,
+generation and scene budget and passes the descriptor; it answers with the
+adapter it draws with. A game takes its bundle from its jail's root, holds
+before its first frame until told to go, and never sees a worker's program,
+shaders, or a Vulkan library.
+
+What was checked: four distinct jail ids, each program alive as its
+expected user under its RCTL memory ceiling; game A killed in mid-game
+while game B plays; game B's result equal to the unjailed run (ball at
+x 2.1927, y 0.4999; 179 commits, 179 shown; 40,516 device bytes at open
+and at the end); worker A ending by itself when its owner is gone; all
+four jails, their directories and mounts gone afterwards.
+
+What this is not. The supervisor is a test harness run as root, not a
+system service: the lasting home for "start a scene worker for this game
+and hand each its end" is a generic primitive in the owning service, not
+new code in portcullisd for one app. The worker draws with lavapipe
+carried in its bundle (about 136 MiB, nearly all of it LLVM), a dev-guest
+stand-in. The frame is still read back, not shown. The guest's kernel was
+GENERIC, which has no sysfil, so the jails ran without the `app` system
+call filter. The gate makes its own accounts, the person's policy
+directory and the launch broker when a disposable guest lacks them.
+
+Still owed for M3, in order: the worker's frame shown in the game's window
+through frescod, input from Tactus, then a HUD, sound and a save; and the
+supervisor's job moved into the system.
 
 ## 10. Where it will not work
 
