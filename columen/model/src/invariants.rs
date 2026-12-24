@@ -933,6 +933,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         // thread it holds name each other, as do a notification and
         // the one thread waiting at it.
         let holder = matches!(o.kind, Some(Kind::Reply | Kind::Notification));
+        if !is_thread && (o.fault_at.is_some() || o.faults != 0) {
+            return bad;
+        }
         if (!is_thread && (o.wait.is_some() || o.answer.is_some()))
             || (!holder && o.holds.is_some())
         {
@@ -966,6 +969,29 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 }
             };
             if !sound || !o.started || o.caps == 0 || o.revoking.is_some() {
+                return bad;
+            }
+            // A thread that waits for its fault to be heard sends and
+            // takes no capability, no word beyond the registers, and
+            // has no deadline (kernel spec §4.3a).
+            let plain = match wait {
+                Wait::Calling {
+                    fault: true,
+                    items,
+                    into,
+                    long,
+                    ..
+                } => items.iter().all(Option::is_none) && into.iter().all(Option::is_none) && !long,
+                Wait::Answering {
+                    fault: true, into, ..
+                } => into.iter().all(Option::is_none),
+                _ => true,
+            };
+            let fault = matches!(
+                wait,
+                Wait::Calling { fault: true, .. } | Wait::Answering { fault: true, .. }
+            );
+            if !plain || (fault && o.until.is_some()) {
                 return bad;
             }
         }

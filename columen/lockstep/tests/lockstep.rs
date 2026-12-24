@@ -3175,6 +3175,12 @@ impl World {
             fault,
             "fault wait: {ctx}"
         );
+        // A thread that waits in nothing and is to be told nothing
+        // carries no message: the words of an answer to its fault
+        // never reach its registers.
+        if self.model.wait_of(id).is_none() && answer.is_none() {
+            assert_eq!(h.message(mem).unwrap(), None, "message: {ctx}");
+        }
         (k, answer)
     }
 
@@ -13540,6 +13546,9 @@ fn deadline_walk(longs: bool, faults: bool) {
     // Faults: reported from the queue, held by a handler, gone on
     // with nothing told, stopped the thread.
     let mut fault = (0u64, 0u64, 0u64, 0u64);
+    // And those that stopped a thread in the middle of a revoke,
+    // which ends with it.
+    let mut gave_up = 0u64;
     for seed in (1..=worlds).filter(|s| only.is_none_or(|o| o == *s)) {
         let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
         // The world of threads that run, with an endpoint and two
@@ -13616,13 +13625,29 @@ fn deadline_walk(longs: bool, faults: bool) {
                 .into_iter()
                 .map(|t| (t, w.model.wait_of(t), w.model.can_run(t)))
                 .collect();
+            let revoking =
+                |w: &World, t: ObjId| w.model.obj_view(t).is_ok_and(|o| o.revoking.is_some());
+            let revokers: Vec<ObjId> = w
+                .threads()
+                .into_iter()
+                .filter(|t| revoking(&w, *t))
+                .collect();
+            let counts = |w: &World, t: ObjId| w.model.faults_of(t).map(|(_, n)| n);
+            let had: Vec<Option<u32>> = revokers.iter().map(|t| counts(&w, *t)).collect();
             if faults && rng.chance(25) && !w.cored().joined.is_waiting(core) {
-                let op = match rng.below(8) {
-                    0..=4 => Op::Faulted,
-                    5 | 6 => Op::Resume(threads[rng.below(3)]),
-                    _ => {
-                        Op::SetFaultEndpoint(threads[rng.below(3)], [Some(ep), None][rng.below(2)])
-                    }
+                let op = match rng.below(40) {
+                    // A revoke of all the memory, a step at a time:
+                    // the thread that began it finds no endpoint to
+                    // report a fault at.
+                    39 => Op::Revoke(S::BOOT_UNTYPED_SLOT, 1),
+                    n => match n % 8 {
+                        0..=4 => Op::Faulted,
+                        5 | 6 => Op::Resume(threads[rng.below(3)]),
+                        _ => Op::SetFaultEndpoint(
+                            threads[rng.below(3)],
+                            [Some(ep), None][rng.below(2)],
+                        ),
+                    },
                 };
                 w.cored_mut().on = rng.chance(60).then(|| rng.below(CORES) as u8);
                 w.call_on(core, &op);
@@ -13669,6 +13694,10 @@ fn deadline_walk(longs: bool, faults: bool) {
                     fault.3 += u64::from(w.model.faults_of(t).is_some_and(|(_, n)| n > 0));
                 }
             }
+            for (t, had) in revokers.into_iter().zip(had) {
+                let stopped = !revoking(&w, t) && !w.model.can_run(t);
+                gave_up += u64::from(stopped && counts(&w, t) != had);
+            }
             for id in w.headers.keys().copied().collect::<Vec<_>>() {
                 let id = ObjId(id);
                 let timed = w.model.deadline_of(id).is_some();
@@ -13690,9 +13719,10 @@ fn deadline_walk(longs: bool, faults: bool) {
     }
     println!("timed out {timed_out}, held {held_timed}, receiving {receiving_timed}, queued {queued_timed}, answers with words {words}");
     println!("long messages (copied, from a queue, answers, in a shared frame, not accepted, no buffer to send from): {long:?}");
-    println!("faults (met from the queue, met at once, gone on untold, stopped): {fault:?}");
+    println!("faults (met from the queue, met at once, gone on untold, stopped): {fault:?}, of a revoker {gave_up}");
     if only.is_none() && faults {
         assert!(fault.0 > 0 && fault.1 > 0 && fault.2 > 0 && fault.3 > 0);
+        assert!(gave_up > 0);
     }
     if only.is_none() && longs {
         assert!(long.0 > worlds && long.1 > 0 && long.2 > 0, "{long:?}");

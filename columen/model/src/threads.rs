@@ -81,7 +81,6 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         }
         if o.kind == Some(Kind::Thread) {
             self.cancel_wait(id, Error::Cancelled)?;
-            self.obj_mut(id)?.fault_at = None;
         }
         if o.kind == Some(Kind::Thread) && self.slot(Self::space_slot(id))?.cap.is_some() {
             self.clear_leaf(Self::space_slot(id))?;
