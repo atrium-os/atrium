@@ -1103,8 +1103,34 @@ impl Header {
         let t = Header::from_link(m, keys, raw)?;
         match t.wait(m, keys)? {
             Some(Waiting::Notified(n)) if n == self => Ok(Some(t)),
+            Some(Waiting::Receiving(..)) if t.listens(m, keys)? == Some(self) => Ok(Some(t)),
             _ => Err(Fault::Corrupt(self.at())),
         }
+    }
+
+    /// Thread: the notification it listens to while it waits to
+    /// receive (kernel spec §6.3a). Both ends are read: the
+    /// notification names the thread as its waiter.
+    ///
+    /// # Errors
+    /// `Corrupt` if what is named is no notification or does not name
+    /// the thread back; `NotAnObject`, `NoMemory`.
+    pub fn listens<M: Mem>(self, m: &M, keys: Keys) -> Result<Option<Header>, Fault> {
+        let raw = m.load(self.thread_word(m, thread::LISTENS)?)?;
+        if raw == 0 {
+            return Ok(None);
+        }
+        let n = Header::from_link(m, keys, raw)?;
+        if m.load(n.notification_word(m, notification::HOLDS)?)? != self.at().raw() {
+            return Err(Fault::Corrupt(self.at()));
+        }
+        Ok(Some(n))
+    }
+
+    /// Write the thread's end of that.
+    pub(crate) fn set_listens<M: Mem>(self, m: &mut M, to: Option<Header>) -> Result<(), Fault> {
+        let at = self.thread_word(m, thread::LISTENS)?;
+        m.store(at, to.map_or(0, |n| n.at().raw()))
     }
 
     /// Write the notification's end.

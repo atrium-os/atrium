@@ -40,10 +40,16 @@ impl<M: Mem> Kernel<M> {
     /// Whether the thread waiting at `notification` can still be
     /// served: the capability it named is still there, names the
     /// notification and carries the read right.
-    fn waiter_fit(&self, waiter: Header, notification: Header) -> Result<(), Stop> {
-        let names = self.wait_names(waiter)?;
+    pub(crate) fn waiter_fit(&self, waiter: Header, notification: Header) -> Result<(), Stop> {
+        // A thread that waits there named the capability for that
+        // wait; one that listens while it receives is bound by an
+        // address, which is what it listens by.
+        let via = match waiter.wait(&self.mem, self.keys)? {
+            Some(Waiting::Notified(_)) => self.wait_names(waiter)?.via,
+            _ => self.bound_of(waiter)?.ok_or(Fault::Corrupt(waiter.at()))?,
+        };
         let root = self.rooted(waiter)?;
-        let (_, cap) = self.named_cap(self.resolve(root, names.via, Reach::Use)?)?;
+        let (_, cap) = self.named_cap(self.resolve(root, via, Reach::Use)?)?;
         if cap.kind != ObjectType::Notification {
             return Err(Error::WrongKind.into());
         }
@@ -101,8 +107,17 @@ impl<M: Mem> Kernel<M> {
         if held != 0 {
             return Err(Fault::Corrupt(notification.at()).into());
         }
-        self.leave(waiter, Waiting::Notified(notification))?;
+        // A thread that listened while it waited to receive leaves
+        // the endpoint and its Reply object with it, and is told by
+        // the kernel's mark that this is no message.
+        let wait = waiter
+            .wait(&self.mem, self.keys)?
+            .ok_or(Fault::Corrupt(waiter.at()))?;
+        self.leave(waiter, wait)?;
         waiter.set_answer(&mut self.mem, Some(Ok(bits)))?;
+        if matches!(wait, Waiting::Receiving(..)) {
+            waiter.set_message(&mut self.mem, Some(crate::wait::Message::NOTIFIED))?;
+        }
         self.requeue(waiter)?;
         Ok(Signalled::Woke(waiter))
     }
