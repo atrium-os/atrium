@@ -1355,6 +1355,16 @@ pub mod x86_64 {
         Register::R10,
         Register::R12,
     ];
+    /// How many words a thread's registers are for
+    /// `Thread.ReadRegisters` and `Thread.WriteRegisters`: the
+    /// sixteen general registers by their number ([`Register`]),
+    /// where the thread runs next, the flags, the base of FS and the
+    /// base of GS. They lie in the caller's message buffer from
+    /// [`crate::buffer::MESSAGE`] on. A value no thread may have (an
+    /// address that is not a program's as the instruction, the stack
+    /// or a base) is refused with `BadArgument`; of the flags only
+    /// those a program can set itself are kept.
+    pub const REGISTER_IMAGE: u16 = 20;
     /// The error code reported for a page fault at an address above
     /// every program's ([`crate::fault::ERROR`]): a protection fault
     /// from a program, whatever the access was and whether or not

@@ -5922,6 +5922,243 @@ mod first_cell {
         assert!(count(&w, client) > had);
     }
 
+    /// `Thread.ReadRegisters` and `Thread.WriteRegisters` by the trap
+    /// (kernel spec §4.3b): the registers are in the caller's message
+    /// buffer. A thread that may run is not read or written, but for
+    /// one that waits for its fault to be answered, which its handler
+    /// moves on that way. What an owner writes wins over an answer
+    /// the thread had not had yet (rule S-1f).
+    #[test]
+    fn a_threads_registers_are_read_and_written_through_the_callers_buffer() {
+        use columen_abi::x86_64::{Register, REGISTER_IMAGE, SECOND, WORDS};
+        use columen_abi::{buffer, ObjectType, Rights};
+        use columen_kernel::given;
+        let mut w = runs();
+        let client = w.cell.thread;
+        let own = w.thread_slot();
+        let block = w.cell.from;
+        let slots = w.free(7);
+        let (thread, sched, door, reply) = (slots[0], slots[1], slots[2], slots[3]);
+        let (nine, theirs, weak) = (slots[4], slots[5], slots[6]);
+        for (kind, to) in [
+            (ObjectType::Thread, thread),
+            (ObjectType::SchedContext, sched),
+            (ObjectType::Endpoint, door),
+            (ObjectType::Reply, reply),
+            (ObjectType::Frame, theirs),
+        ] {
+            let made = w.call(
+                block,
+                Method::UntypedRetype,
+                &[u64::from(kind.raw()), 0, root(to)],
+            );
+            assert_eq!(made, 0, "{kind:?}");
+        }
+        let control = (0..1 << 12)
+            .find(|i| cap(&w.b, *i).is_some_and(|c| c.kind == ObjectType::SchedControl))
+            .unwrap();
+        let space = w.slot(|c| c.kind == ObjectType::AddressSpace);
+        let cnode = w.slot(|c| c.kind == ObjectType::CNode);
+        let send = u64::from(Rights::WRITE.raw());
+        let both = u64::from(Rights::READ.union(Rights::WRITE).raw());
+        // The caller has no buffer: nowhere for the registers to go.
+        assert_eq!(
+            w.call(own, Method::ThreadReadRegisters, &[]),
+            error(Error::NotConfigured)
+        );
+        assert_eq!(
+            w.call(own, Method::ThreadWriteRegisters, &[]),
+            error(Error::NotConfigured)
+        );
+        for (on, method, words) in [
+            (
+                control,
+                Method::SchedControlConfigure,
+                vec![root(sched), columen_abi::ENDLESS, 0, 0],
+            ),
+            (thread, Method::ThreadSetSpace, vec![root(space)]),
+            (thread, Method::ThreadSetRoot, vec![root(cnode)]),
+            (thread, Method::ThreadBindSchedContext, vec![root(sched)]),
+            (thread, Method::ThreadSetIpcBuffer, vec![root(theirs)]),
+            (
+                cnode,
+                Method::CNodeMint,
+                vec![root(door), u64::from(nine), send, 9],
+            ),
+            // The first thread's capability without the owner's right.
+            (
+                cnode,
+                Method::CNodeCopy,
+                vec![root(own), u64::from(weak), both],
+            ),
+            (own, Method::ThreadSetFaultEndpoint, vec![root(nine)]),
+        ] {
+            assert_eq!(w.call(on, method, &words), 0, "{method:?}");
+        }
+        let server = cap(&w.b, thread).unwrap().object;
+        let named = SlotName {
+            cnode: w.b.root,
+            index: thread,
+        };
+        given::give(&mut w.b.kernel, &mut w.hw, named, 0x20_1234, 0x7f_f000).unwrap();
+        let on = |w: &Runs| w.b.kernel.thread_on(0).unwrap();
+        let trap = |w: &mut Runs, trap: Trap, at: (u32, u32)| {
+            let mut set = vec![
+                (TRAP, trap.raw()),
+                (CAPABILITY, root(at.0)),
+                (SECOND, root(at.1)),
+                (TIMEOUT, u64::MAX),
+                (HEADER, MessageInfo::new(0x77, 0, 0).unwrap().raw()),
+            ];
+            for register in WORDS {
+                set.push((register, 0xdead));
+            }
+            let (went, r) = w.enter(Entry::Call, CALL_FROM, &set, |_| panic!());
+            assert_eq!(went, Went::Back);
+            r.map(|r| r.general[usize::from(TRAP.raw())])
+        };
+        // The registers the first thread has where they are kept.
+        let kept = |w: &Runs| {
+            let mem = w.b.kernel.mem();
+            registers::read(mem, registers::area(mem, client).unwrap()).unwrap()
+        };
+        let place = |w: &Runs| {
+            let f = cap(&w.b, theirs).unwrap().object;
+            f.body(w.b.kernel.mem()).unwrap().raw() + u64::from(buffer::MESSAGE) * 8
+        };
+        let image = |w: &Runs| -> Vec<u64> {
+            (0..u64::from(REGISTER_IMAGE))
+                .map(|n| w.m.memory.load(place(w) + n * 8))
+                .collect()
+        };
+        let put = |w: &Runs, r: &registers::Registers| {
+            w.m.memory.put_words(place(w), &registers::words(r));
+        };
+        let reg = |which: Register| usize::from(which.raw());
+
+        // The first thread calls and waits in the queue; the other
+        // has the core.
+        let _ = trap(&mut w, Trap::Call, (door, 0));
+        assert_eq!(on(&w), Some(server));
+        w.hw.depart(w.b.kernel.mem(), server).unwrap();
+        // It may run when it is answered: not read, not written.
+        w.m.memory.put_words(place(&w), &[0xfeed; 24]);
+        for method in [Method::ThreadReadRegisters, Method::ThreadWriteRegisters] {
+            assert_eq!(w.call(own, method, &[]), error(Error::NotReady));
+        }
+        assert_eq!(image(&w), [0xfeed; 20]);
+        // Suspended, it is owed "cancelled" when it next runs.
+        assert_eq!(w.call(own, Method::ThreadSuspend, &[]), 0);
+        // Not without the owner's right.
+        for method in [Method::ThreadReadRegisters, Method::ThreadWriteRegisters] {
+            assert_eq!(w.call(weak, method, &[]), error(Error::NoRights));
+        }
+        assert_eq!(image(&w), [0xfeed; 20]);
+        // Read: twenty words and not one more.
+        assert_eq!(w.call(own, Method::ThreadReadRegisters, &[]), 0);
+        let had = kept(&w);
+        assert_eq!(image(&w), registers::words(&had));
+        assert_eq!(w.m.memory.load(place(&w) + 20 * 8), 0xfeed);
+        assert_eq!(had.general[reg(CAPABILITY)], root(door));
+        // What no thread may have is refused, and nothing is kept.
+        let high = columen_hal::registers::USER_END;
+        let mut bad = had;
+        bad.instruction = high;
+        put(&w, &bad);
+        assert_eq!(
+            w.call(own, Method::ThreadWriteRegisters, &[]),
+            error(Error::BadArgument)
+        );
+        assert_eq!(kept(&w), had);
+        // Written: the thread runs with these, and the answer it was
+        // owed does not write over them.
+        let mut next = had;
+        next.instruction = ENTRY + 0x20;
+        next.general[reg(TRAP)] = 0x1111;
+        next.general[reg(Register::R9)] = 0x99;
+        put(&w, &next);
+        assert_eq!(w.call(own, Method::ThreadWriteRegisters, &[]), 0);
+        assert_eq!(w.call(own, Method::ThreadResume, &[]), 0);
+        let _ = trap(&mut w, Trap::Recv, (door, reply));
+        assert_eq!(on(&w), Some(client));
+        w.hw.depart(w.b.kernel.mem(), client).unwrap();
+        let now = w.hw.registers_mut().copied().unwrap();
+        assert_eq!(now.general, next.general);
+        assert_eq!(now.instruction, ENTRY + 0x20);
+
+        // It faults, and the handler that hears of it moves it past
+        // the instruction: read, changed, written, answered.
+        let at = ENTRY + 0x20;
+        let fault = Entry::Fault {
+            vector: 6,
+            error: 0,
+            address: 0,
+        };
+        let (went, before) = w.enter(fault, at, &[(Register::R9, 0x99)], |_| false);
+        let Went::Fault(why) = went else {
+            panic!("{went:?}")
+        };
+        let before = before.unwrap();
+        let told = call::faulted(&mut w.b.kernel, &mut w.hw, 0, why).unwrap();
+        assert_eq!((told.went, told.unheard), (Went::Back, None));
+        assert_eq!(on(&w), Some(server));
+        w.hw.depart(w.b.kernel.mem(), server).unwrap();
+        assert_eq!(w.b.kernel.fault_wait(client), Ok(true));
+        assert_eq!(w.call(own, Method::ThreadReadRegisters, &[]), 0);
+        assert_eq!(image(&w), registers::words(&before));
+        let mut moved = before;
+        moved.instruction = at + 2;
+        moved.general[reg(Register::R9)] = 77;
+        put(&w, &moved);
+        assert_eq!(w.call(own, Method::ThreadWriteRegisters, &[]), 0);
+        let _ = trap(&mut w, Trap::ReplyRecv, (reply, door));
+        assert_eq!(on(&w), Some(client));
+        w.hw.depart(w.b.kernel.mem(), client).unwrap();
+        let now = w.hw.registers_mut().copied().unwrap();
+        assert_eq!(now.instruction, at + 2);
+        assert_eq!(now.general, moved.general);
+
+        // Written while its fault is still to be heard: the message
+        // it waits with is the fault's and stays. The handler is
+        // busy with a message sent to it when the fault comes.
+        let mut sent = vec![
+            (TRAP, Trap::Send.raw()),
+            (CAPABILITY, root(door)),
+            (TIMEOUT, u64::MAX),
+            (HEADER, MessageInfo::new(0x77, 0, 0).unwrap().raw()),
+        ];
+        sent.extend(WORDS.map(|register| (register, 0xdead)));
+        let (went, r) = w.enter(Entry::Call, CALL_FROM, &sent, |_| panic!());
+        assert_eq!((went, r.unwrap().general[reg(TRAP)]), (Went::Back, 0));
+        assert_eq!(on(&w), Some(client));
+        let (went, before) = w.enter(fault, at, &[], |_| false);
+        let Went::Fault(why) = went else {
+            panic!("{went:?}")
+        };
+        let told = call::faulted(&mut w.b.kernel, &mut w.hw, 0, why).unwrap();
+        assert_eq!((told.went, told.unheard), (Went::Back, None));
+        assert_eq!(on(&w), Some(server));
+        w.hw.depart(w.b.kernel.mem(), server).unwrap();
+        let mut moved = before.unwrap();
+        moved.instruction = at + 4;
+        put(&w, &moved);
+        assert_eq!(w.call(own, Method::ThreadWriteRegisters, &[]), 0);
+        let _ = trap(&mut w, Trap::Recv, (door, reply));
+        assert_eq!(on(&w), Some(server));
+        w.hw.depart(w.b.kernel.mem(), server).unwrap();
+        let heard = w.hw.registers_mut().copied().unwrap();
+        let label = MessageInfo::new(columen_abi::Fault::UndefinedInstruction.raw(), 5, 0);
+        assert_eq!(
+            heard.general[reg(HEADER)],
+            label.unwrap().raw() | columen_abi::FAULT_REPORT
+        );
+        assert_eq!(heard.general[reg(WORDS[0])], at);
+        let _ = trap(&mut w, Trap::ReplyRecv, (reply, door));
+        assert_eq!(on(&w), Some(client));
+        w.hw.depart(w.b.kernel.mem(), client).unwrap();
+        assert_eq!(w.hw.registers_mut().unwrap().instruction, at + 4);
+    }
+
     /// A client and a server on one core, by the traps (kernel spec
     /// §6.1, §8.1): a call waits in the endpoint's queue with its
     /// words, the receive that meets it has them in its registers
