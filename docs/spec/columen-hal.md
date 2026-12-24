@@ -4520,6 +4520,35 @@ Kernel spec §6.1.2 "As built by the traps", core spec §4h.
   program, with the server on the caller's core and on another. The box was
   loaded (about 5), so no timing is taken from these runs.
 
+### 10zb. As built (the message buffer and capabilities by a trap, 2026-12-24)
+
+Kernel spec §6.1.3 "As built", core spec §4i.
+
+- `kernel/src/call.rs`: `carried` no longer refuses a long message or one with
+  capabilities. `given` reads from the sender's buffer, once, the slot address
+  and the way of travelling of each capability the header counts; `taken`
+  reads what a receive names; `sent_by` looks the slots up. `Call` on an
+  endpoint, `Send`, `Recv` and `ReplyRecv` use them. `ReplyRecv` reads
+  everything its two halves need from the buffer before the answer goes.
+  `Thread.SetIPCBuffer` has its row of arguments and is dispatched.
+- Nothing in the hardware layer changed: the kernel reaches a buffer by the
+  frame's place in its own mapping of memory, as it reaches any object.
+- Host test
+  `a_long_message_and_a_capability_go_by_the_traps_through_the_buffers`
+  (`kernel/tests/boot.rs`): the refusals without a buffer; a capability given
+  away to a server that takes none given away; a call of ten words with a
+  copied capability met from the queue, four words written and not a fifth; a
+  long answer; a long send; a server that lost its buffer to a revoke waits
+  on, is not handed a long message and is handed a short one. 10 planted
+  faults, 10 found.
+- The test program's server answers with the header it was sent and counts up
+  the first word of its buffer. Cases `long-call-answered` (ten words there
+  and back, read in both frames), `capability-each-way` (a copy of a
+  notification's capability into the slot each side names, a bit signalled
+  through one and heard through the other) and `buffer-taken-back` (after a
+  revoke of the frame the thread has no buffer). Smoke boot 193 checks, under
+  Vaahana's software machine in the cloud.
+
 ## 11. How it is checked
 
 - `hal` is under the workspace lints (no `unsafe`, no panics, no unchecked arithmetic,
