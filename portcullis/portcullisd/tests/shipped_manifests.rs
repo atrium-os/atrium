@@ -35,6 +35,7 @@ const MANIFEST_DIRS: &[&str] = &[
     "lyra/etc/services.d",
     "choragus/etc/services.d",
     "limen/etc/services.d",
+    "arca/arcad/etc/services.d",
     "arca/arca-ssh-agent/etc/services.d",
     "horreum/etc/services.d",
 ];
@@ -166,6 +167,23 @@ fn ssh_agent_manifest_passes_the_shipped_policy() {
         panic!("atrium-ssh-agent: jaild would refuse it: {e:?}");
     }
     assert_eq!(m.exec.as_ref().map(|e| e.uid), Some(65047));
+}
+
+#[test]
+fn arcad_manifest_passes_the_shipped_policy_and_alone_mounts_its_setup_socket() {
+    let p = policy();
+    let out = load_dir(&repo().join("arca/arcad/etc/services.d")).expect("read its services.d");
+    assert!(out.errors.is_empty(), "unparseable: {:?}", out.errors);
+    let m = out.manifests.iter().find(|m| m.name == "atrium-arcad").expect("atrium-arcad manifest");
+    let req = m.to_create_request().unwrap();
+    assert!(req.mounts.iter().any(|x| x.source == "/var/run/arca-setup"), "arcad's setup socket dir is mounted");
+    if let Err(e) = validate_create(&req, &p) {
+        panic!("atrium-arcad: jaild would refuse it: {e:?}");
+    }
+    assert_eq!(m.exec.as_ref().map(|e| e.uid), Some(65020));
+    let mut other = req.clone();
+    other.name = "atrium-other".into();
+    assert!(validate_create(&other, &p).is_err(), "another jail may not mount arcad's setup socket");
 }
 
 #[test]
