@@ -1913,11 +1913,17 @@ refused.
   0) on the root clears it (ENOENT when it isn't set; the group must be
   open). Both new ioctls are unjailed root with PRIV_VFS_ADMIN, and take the
   flush gate themselves.
-- Not yet run: the kmod build and a VM run (with the B4 VM list), which
-  must show after a root restore that the root's domain, owner and mode are
-  as before and GROUP_INFO no longer says RESTORE_ROOT, that a restore
-  stopped before step 5 leaves the flag set, and that Start fresh during a
-  job, then cancelling the job, leaves it clear.
+- **VM 2026-12-24** (Ubuntu box, amd64 under Vaahana+KVM, ATRIUM-NODEBUG
+  kernel sha256 fad1781f…, tessera_fs.ko built from 1ae9f6e7b):
+  `scripts/vm-restore-root-check.sh` 13/13 on its first run, with no panic
+  or integrity error in dmesg: a root restore into an adopted group, the
+  root's domain, owner and mode as before, GROUP_INFO without
+  RESTORE_ROOT after, Start fresh clearing it, and a restore into a root
+  after Start fresh refused (Documents and Pictures both at generation 2,
+  so the refusal is the rule's). Evidence
+  `~/atrium-vm/evidence/restore-root-2026-12-24-run1/` on the box. Still
+  owed: a job stopped before step 5 keeping the flag, and Start fresh
+  during a job then its cancel.
 
 ### 15.12 B4c bringing the files back, as built (2026-12-24)
 
@@ -2065,3 +2071,10 @@ Review of §15.13 taken in (report on the reviewer's branch, 69537c1af):
 - **L1 owed.** One disk per restore (RS_BEGIN takes one), so "the highest
   counter across the attached disks" waits for a multi-disk restore; the
   setup line dates the copy. A Forget reaches a disk only at its next copy.
+- **VM 2026-12-24.** `arca-vm-test.sh` (`NAV=0 VK_ONLY=1`) 180/0 once
+  arcad's jail could mount `/var/run/arca-setup` (jaild policy d52fbc4ae);
+  179/1 on cd87236b3, the one failure an unprivileged run of arca-store's
+  `backup_auth` suite that didn't come back in 40 runs. atrium-oobe's
+  FreeBSD tests 29/0 on cd87236b3, `the_persons_store_copy_goes_to_arcad_and_a_bad_one_ends_the_restore`
+  among them. Owed: an end-to-end restore with a reboot and a read-back.
+
