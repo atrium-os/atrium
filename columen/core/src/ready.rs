@@ -378,7 +378,10 @@ impl<M: Mem> Kernel<M> {
                 if let Some(t) = self.thread_named(r.thread.0, r.thread.1)? {
                     if let Some(answer) = t.answer(&self.mem)? {
                         t.set_answer(&mut self.mem, None)?;
+                        // The words of a message come with it, read
+                        // from the thread by the hardware layer.
                         hw.deliver(&self.mem, core, t, answer);
+                        t.set_message(&mut self.mem, None)?;
                     }
                 }
             }

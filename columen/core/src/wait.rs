@@ -44,6 +44,24 @@ use columen_abi::{Error, ObjectType, Rights, SlotAddr};
 /// How many capabilities one message carries at most.
 pub const MAX_MESSAGE_CAPS: usize = 3;
 
+/// How many words of a message travel in registers
+/// ([`columen_abi::REGISTER_WORDS`]): all a message has until a
+/// thread has a buffer for more.
+pub const MESSAGE_WORDS: usize = 6;
+const _: () = assert!(MESSAGE_WORDS == columen_abi::REGISTER_WORDS as usize);
+
+/// A message's words: its header as the sender had it, which the
+/// kernel does not read, and the words that travel in registers.
+/// The capabilities of a message are not here: they are named to the
+/// call that sends them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Message {
+    /// The header ([`columen_abi::MessageInfo`]), bit 63 clear.
+    pub info: u64,
+    /// The words.
+    pub words: [u64; MESSAGE_WORDS],
+}
+
 /// What the sender does with a capability it puts in a message.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Give {
@@ -479,6 +497,9 @@ impl<M: Mem> Kernel<M> {
             Waiting::Notified(notification) => notification.set_waiter(&mut self.mem, None)?,
         }
         t.set_wait(&mut self.mem, None)?;
+        // What a caller was to send is not sent by a wait that ended
+        // otherwise; a message delivered is written after this.
+        t.set_message(&mut self.mem, None)?;
         for n in thread::WAIT_ROOT..=thread::WAIT_ACCEPT {
             self.thread_store(t, n, 0)?;
         }
@@ -669,6 +690,24 @@ impl<M: Mem> Kernel<M> {
         }
     }
 
+    /// The message the next call sends: the header and the words in
+    /// registers of the thread that makes the trap. Taken by the
+    /// [`Kernel::call_until`], [`Kernel::send_now`] or
+    /// [`Kernel::reply`] that follows, whatever becomes of that
+    /// call, and dropped by a receive. A message that is delivered
+    /// goes to the receiving thread's registers with its answer
+    /// ([`crate::Hardware::deliver`]); the kernel reads none of it.
+    ///
+    /// # Errors
+    /// `BadArgument` for a header with bit 63 set.
+    pub fn offer(&mut self, message: Message) -> Result<(), Stop> {
+        if thread::MESSAGE_THERE.get(message.info) != 0 {
+            return Err(Error::BadArgument.into());
+        }
+        self.offered = Some(message);
+        Ok(())
+    }
+
     /// `Call` on an endpoint, by the thread `caller`: send the message
     /// with the capabilities in `items` and wait for the answer, whose
     /// capabilities go into `into` if they are what `accept` allows.
@@ -729,6 +768,7 @@ impl<M: Mem> Kernel<M> {
         until: u64,
     ) -> Result<Progress, Stop> {
         let (into, accept) = taking;
+        let message = self.offered.take();
         if until == 0 {
             return Err(Error::BadArgument.into());
         }
@@ -771,6 +811,8 @@ impl<M: Mem> Kernel<M> {
             caller.set_wait(&mut self.mem, Some(Waiting::Calling(endpoint)))?;
             self.set_names(caller, root, (Some(via), None), &items, (&into, accept))?;
             caller.set_answer(&mut self.mem, None)?;
+            // What it sends waits with it.
+            caller.set_message(&mut self.mem, message)?;
             self.timer_begin(caller, until)?;
             return Ok(Progress::Done);
         };
@@ -780,8 +822,10 @@ impl<M: Mem> Kernel<M> {
         }
         self.leave(receiver, Waiting::Receiving(endpoint, reply))?;
         receiver.set_answer(&mut self.mem, Some(Ok(badge)))?;
+        receiver.set_message(&mut self.mem, message)?;
         self.requeue(receiver)?;
         self.give_up(caller)?;
+        caller.set_message(&mut self.mem, None)?;
         self.held_for_answer(caller, reply, root, &into, accept)?;
         self.timer_begin(caller, until)?;
         Ok(Progress::Done)
@@ -863,6 +907,8 @@ impl<M: Mem> Kernel<M> {
         deadline: u64,
     ) -> Result<Progress, Stop> {
         let ((at, reply), (into, accept)) = (caps, taking);
+        // A receive sends nothing.
+        self.offered = None;
         let root = self.thread_root(receiver)?.ok_or(Error::NotConfigured)?;
         let into = pack(into);
         self.may_block(receiver)?;
@@ -893,6 +939,11 @@ impl<M: Mem> Kernel<M> {
             };
             match met {
                 Ok(badge) => {
+                    // What the caller sends goes over with the
+                    // capabilities, and is the caller's no longer.
+                    let message = caller.message(&self.mem)?;
+                    caller.set_message(&mut self.mem, None)?;
+                    receiver.set_message(&mut self.mem, message)?;
                     self.leave_place(caller, Waiting::Calling(endpoint))?;
                     self.held_for_answer(caller, held, theirs, &names.into, names.accept)?;
                     receiver.set_answer(&mut self.mem, Some(Ok(badge)))?;
@@ -958,6 +1009,7 @@ impl<M: Mem> Kernel<M> {
     /// `ReplyUsed` if the Reply object holds no caller; and what
     /// copying or giving away its items is refused for.
     pub fn reply(&mut self, reply: SlotName, items: &[(SlotName, Give)]) -> Result<Answered, Stop> {
+        let message = self.offered.take();
         let held = self.written(reply, ObjectType::Reply)?.object;
         if items.len() > MAX_MESSAGE_CAPS {
             return Err(Error::BadArgument.into());
@@ -1003,6 +1055,9 @@ impl<M: Mem> Kernel<M> {
         }
         self.leave(caller, Waiting::Answering(held))?;
         caller.set_answer(&mut self.mem, Some(answer))?;
+        // The answer's words go with an answer that is whole: a
+        // caller let go with an error has the error and no more.
+        caller.set_message(&mut self.mem, message.filter(|_| answer.is_ok()))?;
         self.requeue(caller)?;
         Ok(match answer {
             Ok(_) => Answered::Whole,
@@ -1023,6 +1078,7 @@ impl<M: Mem> Kernel<M> {
         items: &[(SlotName, Give)],
         budget: u32,
     ) -> Result<Progress, Stop> {
+        let message = self.offered.take();
         if items.len() > MAX_MESSAGE_CAPS {
             return Err(Error::BadArgument.into());
         }
@@ -1050,6 +1106,7 @@ impl<M: Mem> Kernel<M> {
         }
         self.leave(receiver, Waiting::Receiving(endpoint, reply))?;
         receiver.set_answer(&mut self.mem, Some(Ok(badge)))?;
+        receiver.set_message(&mut self.mem, message)?;
         self.requeue(receiver)?;
         Ok(Progress::Done)
     }

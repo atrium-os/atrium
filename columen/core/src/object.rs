@@ -10,6 +10,7 @@ use crate::layout::{
 };
 use crate::mem::{Fault, Mem, Phys};
 use crate::pte::{KERNEL_HALF, KERNEL_HALF_MARK, TABLE_ENTRIES};
+use crate::wait::{Message, MESSAGE_WORDS};
 use columen_abi::{Error, ObjectType, OBJECT_HEADER_BITS};
 
 fn get<M: Mem>(m: &M, h: Header, n: u64) -> Result<u64, Fault> {
@@ -1234,6 +1235,52 @@ impl Header {
                 .ok_or(corrupt),
             _ => Err(corrupt),
         }
+    }
+
+    /// Thread: the message it carries, if it has one: the header and
+    /// the words that travel in registers. Of a thread a message or
+    /// an answer was delivered to it is what goes to its registers
+    /// with the answer.
+    ///
+    /// # Errors
+    /// `Corrupt` if the object is not a thread; `NoMemory`.
+    pub fn message<M: Mem>(self, m: &M) -> Result<Option<Message>, Fault> {
+        let info = m.load(self.thread_word(m, thread::MESSAGE_INFO)?)?;
+        if thread::MESSAGE_THERE.get(info) == 0 {
+            return Ok(None);
+        }
+        let mut words = [0; MESSAGE_WORDS];
+        for (n, word) in (0u64..).zip(words.iter_mut()) {
+            let at = thread::MESSAGE
+                .checked_add(n)
+                .ok_or(Fault::Corrupt(self.at()))?;
+            *word = m.load(self.thread_word(m, at)?)?;
+        }
+        Ok(Some(Message {
+            info: thread::MESSAGE_THERE
+                .set(info, 0)
+                .ok_or(Fault::Corrupt(self.at()))?,
+            words,
+        }))
+    }
+
+    pub(crate) fn set_message<M: Mem>(
+        self,
+        m: &mut M,
+        message: Option<Message>,
+    ) -> Result<(), Fault> {
+        let corrupt = Fault::Corrupt(self.at());
+        let message = message.map(|g| (thread::MESSAGE_THERE.set(g.info, 1), g.words));
+        let (info, words) = match message {
+            Some((info, words)) => (info.ok_or(corrupt)?, words),
+            None => (0, [0; MESSAGE_WORDS]),
+        };
+        m.store(self.thread_word(m, thread::MESSAGE_INFO)?, info)?;
+        for (n, word) in (0u64..).zip(words) {
+            let at = thread::MESSAGE.checked_add(n).ok_or(corrupt)?;
+            m.store(self.thread_word(m, at)?, word)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn set_answer<M: Mem>(
