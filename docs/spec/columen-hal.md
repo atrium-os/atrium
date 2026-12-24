@@ -3319,7 +3319,7 @@ kernel read only the three methods that have none.
   every method, in the methods' order). A row says what the call does with the slot
   of the capability it is made on and what each message word is: a slot with its
   reach, a slot or none, a list of slots to the end, a set of rights, or a number the
-  method judges. 27 of the 57 methods are laid out; the others say so and are
+  method judges. 27 of the then 57 methods are laid out; the others say so and are
   answered `Unsupported`. `Reach` moved from the core to the ABI crate with the
   table.
 - **The kernel reads a call by it** (`columen-kernel` `call.rs`, `Message`): the
@@ -4138,11 +4138,17 @@ Kernel spec §8.2, `columen-core.md` §4f. What this layer adds to the budgets t
   wait for it: the wait is what other cores did, and a driver that read it in
   its handler's count would learn of them. The hardware layer says the counts
   as it leaves (`call::interrupted`, and the image's loop where a core waits),
-  for it has the clock; the model has no such words. **No call reads them
-  yet**: a call has no word for its answer but the status. Owed with that
-  word: the handler's count as the answer of `IRQHandler.Ack`, for the driver
-  that holds the handler, and the core's by a method of `SchedControl`, for
-  whoever owns the core's time. The test image prints both where the program
+  for it has the clock; the model has no such words. **Two calls read them**
+  (2026-12-25): the handler's count is the answer of `IRQHandler.Ack`, for the
+  driver that holds the handler, and the core's that of
+  `SchedControl.InterruptTime(core)`, for whoever owns the core's time. They
+  are the first calls with a word for their answer: `invoke` leaves the word
+  for `call::answer`, which puts it in the first message register and sets
+  the message header to one word, only where the status is nought (`Pending`
+  carries it for a call that waits for other cores; neither of the two
+  does). The root test asks both (`interrupt-time-answered`, and
+  `device-interrupt cost-answered`: the answer of `Ack` after the storm is
+  more than before it). The test image prints both where the program
   asks for what was measured, and the boot test wants the handler's count to
   grow in the storm and the core's never to be under its handlers'. Under KVM
   (cfe0724, five runs) the core that has the handler had spent 953,700 to

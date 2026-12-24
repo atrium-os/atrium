@@ -4342,6 +4342,34 @@ mod first_cell {
         assert_eq!(w.b.kernel.handler_spent(0, 0), Ok(Some(own)));
         assert!(w.b.kernel.interrupts_spent(0).unwrap() >= own);
         assert_eq!(w.b.kernel.interrupts_spent(1), Ok(0));
+        // Whoever holds the control of time reads the core's count,
+        // as an answer of one word; a core there is none of is
+        // refused, and the registers are then as they were.
+        {
+            use columen_abi::x86_64::WORDS;
+            let sched = w.b.told.controls[0];
+            let asks = |w: &mut Runs, core: u64| {
+                let info = MessageInfo::new(Method::SchedControlInterruptTime.raw(), 1, 0).unwrap();
+                let set = [
+                    (TRAP, Trap::Call.raw()),
+                    (CAPABILITY, SlotAddr::root(sched).raw()),
+                    (HEADER, info.raw()),
+                    (WORDS[0], core),
+                ];
+                let (went, r) = w.enter(Entry::Call, CALL_FROM, &set, |_| panic!());
+                assert_eq!(went, Went::Back);
+                let r = r.unwrap();
+                [TRAP, HEADER, WORDS[0]].map(|which| r.general[usize::from(which.raw())])
+            };
+            let all = w.b.kernel.interrupts_spent(0).unwrap();
+            let one = MessageInfo::new(0, 1, 0).unwrap().raw();
+            assert_eq!(asks(&mut w, 0), [0, one, all]);
+            let info = MessageInfo::new(Method::SchedControlInterruptTime.raw(), 1, 0).unwrap();
+            assert_eq!(
+                asks(&mut w, 64),
+                [error(Error::BadArgument), info.raw(), 64]
+            );
+        }
         // The entry has its handler; another entry does not go into
         // a slot that is taken.
         let mut elsewhere = right;
@@ -5443,6 +5471,35 @@ mod first_cell {
         assert_eq!(went, Went::Back);
         assert_eq!(answer(&r.unwrap()).0, error(Error::NotReady));
         assert_eq!(on(&w), Some(second));
+
+        // A timer that runs one part in a hundred fast: a wait of
+        // 5,000,000 counts whose interrupt comes 50,000 early. That
+        // is more than a 1024th of the wait, and is kept as such; at
+        // a thousand million counts a second it is more than the
+        // 50000th of a second a hypervisor is allowed and less than
+        // a 4096th, which a rule without the wait would let pass
+        // (review of ac5c6b1).
+        let at = NOW.with(std::cell::Cell::get);
+        let (went, _) = wait_until(&mut w, at + 5_000_000);
+        assert_eq!(went, Went::Back);
+        assert_eq!(on(&w), Some(first));
+        NOW.with(|now| now.set(at + 4_950_000));
+        let (went, _) = w.enter(Entry::Interrupt(0xf1), ENTRY, &[], |_| panic!());
+        assert_eq!(went, Went::Back);
+        assert_eq!(w.b.kernel.can_run(second), Ok(false));
+        assert_eq!(w.b.kernel.early_far(0), Ok(50_000));
+        let (by, hz, wait) = (50_000u64, 1_000_000_000u64, 5_000_000u64);
+        assert!(by > hz / 50_000 && by < hz / 4096 && by > wait / columen_core::EARLY_PART);
+        NOW.with(|now| now.set(at + 5_000_000));
+        let (went, _) = w.enter(Entry::Interrupt(0xf1), ENTRY, &[], |_| panic!());
+        assert_eq!(went, Went::Back);
+        assert_eq!(w.b.kernel.can_run(second), Ok(true));
+        let (went, _) = trap(&mut w, Trap::Yield, 0);
+        assert_eq!(went, Went::Back);
+        assert_eq!(on(&w), Some(second));
+        w.hw.depart(w.b.kernel.mem(), second).unwrap();
+        let r = w.hw.registers_mut().copied().unwrap();
+        assert_eq!(answer(&r).0, error(Error::TimedOut));
 
         // It waits again, and the notification goes: the wait ends
         // with an error, which it has when it runs next.

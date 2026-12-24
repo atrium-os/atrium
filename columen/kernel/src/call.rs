@@ -71,6 +71,8 @@ pub struct Pending {
     /// The call was `Yield`: the thread gives up the core once it
     /// has its answer.
     yields: bool,
+    /// The word the call answers with, for one that does.
+    word: Option<u64>,
 }
 
 /// How often a core that waits for the answers to its record looks
@@ -238,7 +240,7 @@ fn invoke<M: Mem, H: Hardware>(
     (on, at): (SlotName, SlotAddr),
     method: Method,
     m: &Message,
-    stands: impl FnOnce(&mut H, u16) -> bool,
+    (stands, word): (impl FnOnce(&mut H, u16) -> bool, &mut Option<u64>),
 ) -> Result<Progress, Stop> {
     let done = |()| Progress::Done;
     match method {
@@ -364,9 +366,17 @@ fn invoke<M: Mem, H: Hardware>(
             let notification = m.slot(k, root, 0)?;
             k.set_notification(hw, on, notification).map(done)
         }
-        // Whether the entries had been switched off is not said: a
-        // call has no word for its answer but the status yet.
-        Method::IrqHandlerAck => k.ack(hw, on).map(|_| Progress::Done),
+        // The answer is what the handler's interrupts have cost.
+        // Whether the entries had been switched off is not said.
+        Method::IrqHandlerAck => {
+            k.ack(hw, on)?;
+            *word = Some(k.handler_cost(on)?);
+            Ok(Progress::Done)
+        }
+        Method::SchedControlInterruptTime => {
+            *word = Some(k.interrupt_time(on, m.small(0)?)?);
+            Ok(Progress::Done)
+        }
         // A row in the table and no call here.
         _ => Err(MISREAD),
     }
@@ -385,6 +395,7 @@ fn make<M: Mem, H: Hardware>(
     other: &mut impl FnMut(&Kernel<M>, &Registers) -> bool,
     (unknown, yields): (&mut Option<u64>, &mut bool),
     stands: impl FnOnce(&mut H, u16) -> bool,
+    word: &mut Option<u64>,
 ) -> Result<Progress, Stop> {
     let number = register(r, TRAP);
     let Some(trap) = Trap::from_raw(number) else {
@@ -427,7 +438,7 @@ fn make<M: Mem, H: Hardware>(
                 Reach::Use => name,
                 on => k.resolve(root, at, on)?,
             };
-            invoke(k, hw, root, (name, at), method, &message, stands)
+            invoke(k, hw, root, (name, at), method, &message, (stands, word))
         }
         Trap::Signal => {
             let thread = k.current()?.ok_or(Fault::BadAddress(0))?;
@@ -558,6 +569,7 @@ pub fn entered<M: Mem, C: Cpu>(
     };
     let mut judged = Trapped::Call;
     let (mut unknown, mut yields) = (None, false);
+    let mut word = None;
     // Unsettled: the answer is written below while the registers of
     // the thread that called are still on the core, and only then
     // does the core look at what runs next.
@@ -571,6 +583,7 @@ pub fn entered<M: Mem, C: Cpu>(
                 &mut other,
                 (&mut unknown, &mut yields),
                 |hw: &mut Machine<C>, group| hw.path_stands(group),
+                &mut word,
             ),
             Trapped::Dispatch(_) | Trapped::Fault => Ok(Progress::Done),
         }
@@ -585,6 +598,7 @@ pub fn entered<M: Mem, C: Cpu>(
         judged,
         unknown,
         yields,
+        word,
     };
     match ran {
         Ok(Ran::Waiting) => waited(k, hw, core, cores, pending),
@@ -696,6 +710,7 @@ fn answer<M: Mem, C: Cpu>(
         judged,
         unknown,
         yields,
+        word,
     } = pending;
     let status = match ran {
         // The thread was stopped before the call was made: the call
@@ -728,6 +743,22 @@ fn answer<M: Mem, C: Cpu>(
         Some(r) => {
             if let Some(word) = r.general.get_mut(usize::from(TRAP.raw())) {
                 *word = status;
+            }
+            // A call that answers with a word: the first message
+            // register, and a header that says one word.
+            if let (0, Some(answer)) = (status, word) {
+                let places = WORDS
+                    .first()
+                    .map(|w| usize::from(w.raw()))
+                    .zip(MessageInfo::new(0, 1, 0).map(MessageInfo::raw));
+                if let Some((first, info)) = places {
+                    if let Some(at) = r.general.get_mut(first) {
+                        *at = answer;
+                    }
+                    if let Some(at) = r.general.get_mut(usize::from(INFO.raw())) {
+                        *at = info;
+                    }
+                }
             }
         }
         None if running => {

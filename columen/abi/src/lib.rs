@@ -304,7 +304,11 @@ numbered! {
 
         /// Set the notification the interrupt signals.
         IrqHandlerSetNotification = 0x0a00, "SetNotification";
-        /// Acknowledge the interrupt.
+        /// Acknowledge the interrupt. The answer is one word: the
+        /// counts of the time counter the kernel has spent on this
+        /// handler's interrupts since it was made, while it held its
+        /// lock. Never the wait for the lock, which is what other
+        /// cores did. It only grows, and wraps.
         IrqHandlerAck = 0x0a01, "Ack";
         /// Set the cores the interrupt may be delivered to.
         IrqHandlerSetAffinity = 0x0a02, "SetAffinity";
@@ -370,6 +374,13 @@ numbered! {
         /// budget of [`ENDLESS`], with a period of nought, is time
         /// without an end: the thread is never preempted.
         SchedControlConfigure = 0x2600, "Configure";
+        /// The counts of the time counter the kernel has spent on
+        /// interrupts on a core since it started, while it held its
+        /// lock: the timer's, other cores' and every device's. The
+        /// answer is one word, which only grows, and wraps. For
+        /// whoever hands out the core's time: it is what the threads
+        /// there did not get.
+        SchedControlInterruptTime = 0x2601, "InterruptTime";
     }
 }
 
@@ -433,7 +444,9 @@ impl Method {
                 ObjectType::IommuControl
             }
             Method::IrqControlIssueHandler => ObjectType::IrqControl,
-            Method::SchedControlConfigure => ObjectType::SchedControl,
+            Method::SchedControlConfigure | Method::SchedControlInterruptTime => {
+                ObjectType::SchedControl
+            }
         }
     }
 }
