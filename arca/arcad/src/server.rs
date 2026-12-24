@@ -1602,8 +1602,9 @@ impl State {
             }
             volume_op::VK_RESTORED => {
                 let uuid = field!(r.array::<16>());
+                let done = field!(r.u8());
                 field!(r.end());
-                if name != "atrium-volumes" {
+                if name != "atrium-volumes" || done > 1 {
                     return reply(status::DENIED);
                 }
                 let store = match self.volume_store(&user, &persona, false) {
@@ -1611,10 +1612,11 @@ impl State {
                     Err(r) => return r,
                 };
                 let who = Access { persona: &persona, recipient: &me };
-                let Some((m, (key_id, key_uuid, group))) = tri!(store.list(&who))
-                    .into_iter()
+                let items = tri!(store.list(&who));
+                let Some((m, (key_id, key_uuid, group))) = items
+                    .iter()
                     .filter(|m| m.kind == Kind::VolumeKey)
-                    .find_map(|m| restore::decode_restored_scope(&m.scope).map(|s| (m, s)))
+                    .find_map(|m| restore::decode_restored_scope(&m.scope).map(|s| (m.clone(), s)))
                 else {
                     return ok(Vec::new());
                 };
@@ -1622,34 +1624,65 @@ impl State {
                 if key_uuid == uuid {
                     return reply(status::INTERNAL);
                 }
-                let (_, v) = tri!(store.release(&m.id, &who, None));
-                if v.len() != VALUE_LEN {
-                    return reply(status::INTERNAL);
+                // The persona's group keys bound to this volume: only the
+                // restored key's own (an earlier attempt), never another's.
+                let mut bound = None;
+                for b in items.iter().filter(|b| b.kind == Kind::VolumeKey) {
+                    match crate::volume::decode_scope(&b.scope) {
+                        Some((k, u, g)) if u == uuid && g != 0 && k == key_id && g == group => bound = Some(b.id),
+                        Some((_, u, g)) if u == uuid && g != 0 => return reply(status::DENIED),
+                        _ => {}
+                    }
                 }
-                let account = m.account.replace(" (restored)", "");
-                let bound = tri!(store.add(NewItem {
-                    persona: &persona,
-                    recipient: me.clone(),
-                    class: Class::AfterFirstUnlock,
-                    kind: Kind::VolumeKey,
-                    provenance: Provenance::ArcaGenerated,
-                    account: &account,
-                    scope: &encode_scope(&key_id, &uuid, group),
-                    value: v.as_ref(),
-                }));
+                if done == 1 {
+                    // atrium-volumes made the group: only now does the
+                    // restored item go, so a failure before resumes.
+                    if bound.is_none() {
+                        return reply(status::DENIED);
+                    }
+                    tri!(store.delete(&m.id, &who));
+                    return ok(Vec::new());
+                }
+                let (_, v) = tri!(store.release(&m.id, &who, None));
+                let Some(key) = v.as_ref().get(..32).and_then(|k| <&[u8; 32]>::try_from(k).ok()).filter(|_| v.len() == VALUE_LEN) else {
+                    return reply(status::INTERNAL);
+                };
+                let added = match bound {
+                    Some(_) => None,
+                    None => {
+                        let account = m.account.replace(" (restored)", "");
+                        Some(tri!(store.add(NewItem {
+                            persona: &persona,
+                            recipient: me.clone(),
+                            class: Class::AfterFirstUnlock,
+                            kind: Kind::VolumeKey,
+                            provenance: Provenance::ArcaGenerated,
+                            account: &account,
+                            scope: &encode_scope(&key_id, &uuid, group),
+                            value: v.as_ref(),
+                        })).id)
+                    }
+                };
                 let info = LoadInfo { key_id, uuid, group, high_water: 0, owner_uid: 0, owner_label: label, older_read_only: false, restored: true };
-                let key: &[u8; 32] = v.as_ref()[..32].try_into().unwrap();
-                let loaded = self.keyring.as_mut().unwrap().load(&info, key);
-                let store = match self.volume_store(&user, &persona, false) {
-                    Ok(s) => s,
-                    Err(r) => return r,
+                let loaded = match self.keyring.as_mut() {
+                    None => Err(libc::ENXIO),
+                    // Loaded by an earlier attempt, its mark used: load it
+                    // again marked.
+                    Some(ring) => match ring.load(&info, key) {
+                        Err(e) if e == libc::EEXIST => ring.drop_key(&key_id).and_then(|()| ring.load(&info, key)),
+                        x => x,
+                    },
                 };
                 if loaded.is_err() {
-                    let _ = store.delete(&bound.id, &Access { persona: &persona, recipient: &me });
+                    if let Some(id) = added {
+                        let store = match self.volume_store(&user, &persona, false) {
+                            Ok(s) => s,
+                            Err(r) => return r,
+                        };
+                        let _ = store.delete(&id, &Access { persona: &persona, recipient: &me });
+                    }
                     return reply(status::INTERNAL);
                 }
-                // Bound once: the restored item goes, so it binds nowhere else.
-                tri!(store.delete(&m.id, &Access { persona: &persona, recipient: &me }));
                 self.note_group_key(&user, &persona, key_id);
                 let mut out = key_id.to_vec();
                 out.extend_from_slice(&group.to_le_bytes());

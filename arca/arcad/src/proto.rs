@@ -535,7 +535,11 @@ pub mod volume_op {
     /// persona's folder key restored from a backup disk, bound now to this
     /// volume (scope `key_id | uuid | group`) and loaded with
     /// `TKEY_LOAD_RESTORED`, so GROUP_ADOPT makes its group here once with
-    /// the old key uuid. Empty: nothing restored for this persona.
+    /// the old key uuid. Empty: nothing restored for this persona. The
+    /// body ends with a byte: 0 binds and loads (again, after a failed
+    /// attempt: the restored item stays); 1, sent once the group is made,
+    /// deletes the restored item. DENIED when the persona has another
+    /// group key bound to this volume.
     pub const VK_RESTORED: u16 = 0xBF;
     /// `owner | disk uuid[16]` → `key_id[16] | u64 group | key_uuid[16]`:
     /// "Back up <persona> to this disk" (backup.md §13.2). Only

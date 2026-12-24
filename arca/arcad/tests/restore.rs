@@ -167,10 +167,11 @@ fn the_first_login_binds_the_restored_key_to_this_machines_volume_once() {
     assert_eq!(create(&mut s, "alice", REC), status::OK);
     const HERE: [u8; 16] = [0x6b; 16];
     let vols = Label::Service("atrium-volumes".into());
-    let ask = |s: &mut State, who: &Label, persona: &str| {
-        let r = s.handle(who, volume_op::VK_RESTORED, &body(|w| { w.str("alice"); w.str(persona); w.raw(&HERE); }));
+    let call = |s: &mut State, who: &Label, persona: &str, done: u8| {
+        let r = s.handle(who, volume_op::VK_RESTORED, &body(|w| { w.str("alice"); w.str(persona); w.raw(&HERE); w.u8(done); }));
         (r.status, r.body.bytes().to_vec())
     };
+    let ask = |s: &mut State, who: &Label, persona: &str| call(s, who, persona, 0);
     assert_ne!(ask(&mut s, &dispensatord(), "work").0, status::OK, "atrium-volumes only");
     assert_eq!(ask(&mut s, &vols, "personal"), (status::OK, Vec::new()), "nothing restored there");
     let (st, a) = ask(&mut s, &vols, "work");
@@ -185,13 +186,51 @@ fn the_first_login_binds_the_restored_key_to_this_machines_volume_once() {
         assert_eq!(i.key_id.to_vec(), a[..16].to_vec());
         assert_eq!(key.to_vec(), o.work_key);
     }
-    // Once: asked again, nothing is restored any more; the bound key loads
-    // as any persona key does.
+    // GROUP_ADOPT failed (or atrium-volumes died before it): asked again,
+    // the same answer, and the key is loaded marked again (the kernel's
+    // mark is used by each attempt).
+    k.lock().unwrap().loaded.iter_mut().for_each(|(i, _)| i.restored = false);
+    assert_eq!(ask(&mut s, &vols, "work"), (status::OK, a.clone()));
+    {
+        let ring = k.lock().unwrap();
+        let here: Vec<_> = ring.loaded.iter().filter(|(i, _)| i.uuid == HERE).collect();
+        assert_eq!(here.len(), 1);
+        assert!(here[0].0.restored);
+    }
+    // The group is made: done. Only then is nothing restored any more;
+    // the bound key loads as any persona key does.
+    assert_eq!(call(&mut s, &vols, "work", 1), (status::OK, Vec::new()));
     assert_eq!(ask(&mut s, &vols, "work"), (status::OK, Vec::new()));
+    assert_eq!(call(&mut s, &vols, "work", 1), (status::OK, Vec::new()));
     k.lock().unwrap().loaded.clear();
     let r = s.handle(&vols, volume_op::VK_LOAD, &body(|w| { w.str("alice"); w.str("work"); w.raw(&a[..16]); w.raw(&HERE); w.u64(7); }));
     assert_eq!(r.status, status::OK);
     assert!(!k.lock().unwrap().loaded[0].0.restored, "an ordinary load carries no mark");
+    // One bound item and the disk copy: the retry added no second.
+    let r = s.handle(&vols, volume_op::PERSONA_DESTROY, &body(|w| { w.str("alice"); w.str("work"); }));
+    assert_eq!(r.body.bytes(), 2u32.to_le_bytes());
+}
+
+#[test]
+fn a_restored_key_is_refused_beside_another_group_key_and_done_needs_a_bind() {
+    let o = old_machine();
+    let d = tempfile::tempdir().unwrap();
+    let (mut s, _) = machine(d.path());
+    assert_eq!(begin(&mut s, &Label::Setup, REC, &o), status::OK);
+    assert_eq!(envelope(&mut s, 7, &o.envelope).0, status::OK);
+    assert_eq!(create(&mut s, "alice", REC), status::OK);
+    const HERE: [u8; 16] = [0x6b; 16];
+    let vols = Label::Service("atrium-volumes".into());
+    let call = |s: &mut State, done: u8| {
+        s.handle(&vols, volume_op::VK_RESTORED, &body(|w| { w.str("alice"); w.str("work"); w.raw(&HERE); w.u8(done); })).status
+    };
+    assert_eq!(call(&mut s, 1), status::DENIED, "done before any bind");
+    assert_eq!(call(&mut s, 2), status::DENIED);
+    // Work got a new group here meanwhile: the restored key must not
+    // make a second.
+    let r = s.handle(&vols, volume_op::VK_MINT, &body(|w| { w.str("alice"); w.str("work"); w.raw(&HERE); w.u64(9); w.str("Work folders"); }));
+    assert_eq!(r.status, status::OK);
+    assert_eq!(call(&mut s, 0), status::DENIED);
 }
 
 #[test]

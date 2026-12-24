@@ -1722,22 +1722,36 @@ and refuses a group id already present. (d) As designed.
   `GROUP_ADOPT` on a live volume needs a key uuid other than the
   volume's and a key carrying the mark, and the attempt uses the mark up,
   made or not, so it can't be replayed.
-- VK_RESTORED (0xBF, from atrium-volumes only): `owner, uuid`. When the
-  persona has a restored item, arcad adds the bound item (scope `key_id |
-  uuid | group`, account without " (restored)"), loads the key marked
-  restored, deletes the restored item, and answers `key_id, group, key
-  uuid`; empty when nothing was restored. It binds once (tested).
+- VK_RESTORED (0xBF, from atrium-volumes only): `owner, uuid, done`.
+  With `done` 0, when the persona has a restored item, arcad adds the
+  bound item (scope `key_id | uuid | group`, account without "
+  (restored)") unless an earlier attempt did, loads the key marked
+  restored (dropping and loading it again when an earlier attempt's load
+  is there, since each GROUP_ADOPT uses the mark), and answers `key_id,
+  group, key uuid`; empty when nothing was restored. The restored item
+  stays until `done` 1, which atrium-volumes sends once the group is
+  recorded, so a failure or crash at any point resumes at the next
+  login. DENIED when the persona has another group key bound to this
+  volume, so a restored key never makes a second group. The bound scope
+  needs no key uuid: GROUP_ADOPT writes it into the volume's group
+  record, under the record's MAC, and the kernel derives the group's
+  keys from the record's key uuid at every load (`tessera_fs.c`, the
+  group key load: `tessera_key_group_key_uuid`), so the ordinary VK_LOAD
+  after a reboot opens it.
 - atrium-volumes (`persona.rs` `restored_group`): a persona with no group
   asks VK_RESTORED first; with an answer it makes the group with
-  GROUP_ADOPT (the key's old uuid, refused when it is this volume's or
-  the group is 0), records it `restore_pending`, and makes the domain
-  roots empty. A plain folder that already has files stays plain and is
-  named in `waiting` (B4c-M1); `FoldersReady.restore_pending` tells
-  portcullisd. Tests: adopt with empty roots and a waiting folder, the
-  next login loads the same group, a bad answer is refused, other
-  personas mint as before. Known gap: GROUP_ADOPT failing after
-  VK_RESTORED leaves the key bound with no group; the next login mints a
-  new group (the disk's copies then need the restore of a later
-  attempt). Not yet built or run against the kernel.
+  GROUP_ADOPT (the key's old uuid; refused when it is this volume's or
+  the group is 0; EEXIST, a group made by an attempt that died, is taken
+  and the folders' key check still applies), records it
+  `restore_pending`, sends `done`, and makes the domain roots empty. While
+  the restore is pending, a plain folder that has files stays plain and
+  is named in `waiting` (B4c-M1): nothing moves in until the restore or
+  "Start fresh". `FoldersReady.restore_pending` tells portcullisd. Tests:
+  adopt with empty roots and a waiting folder over two logins, a restore
+  that died part way resumes, a bad answer is refused, other personas
+  mint as before; arcad: the retry answers again with the key marked
+  again and one bound item, done needs a bind, another group key
+  refuses. The VM check must reboot after a restore and read a restored
+  file (review).
 - Next: setup's screens and calls (atrium-oobe), the restore press after
   login that clears `restore_pending`, then B4d.

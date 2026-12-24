@@ -185,8 +185,12 @@ impl<'a, K: Kernel, A: Keys> Folders<'a, K, A> {
         if key_uuid == *uuid || group == 0 || group > GROUP_ID_MAX {
             return Err(error(format!("{}'s {} restored key names group {group} of this volume", req.person, req.persona)));
         }
-        if let Err(err) = self.kernel.group_adopt(probe, &key, group, &key_uuid) {
-            return Err(error(format!("restored key group {group}: {err}")));
+        match self.kernel.group_adopt(probe, &key, group, &key_uuid) {
+            Ok(()) => {}
+            // Made by an attempt that died before it was recorded; the
+            // folders' state check still compares the group's key.
+            Err(err) if err.raw_os_error() == Some(libc::EEXIST) => {}
+            Err(err) => return Err(error(format!("restored key group {group}: {err}"))),
         }
         let e = GroupEntry {
             person: req.person.clone(), persona: req.persona.clone(),
@@ -195,8 +199,17 @@ impl<'a, K: Kernel, A: Keys> Folders<'a, K, A> {
         };
         self.groups.groups.push(e.clone());
         self.save()?;
+        self.restored_done(req, uuid);
         info!("persona folders: {}'s {} has its restored key group {group}", req.person, req.persona);
         Ok(Some(e))
+    }
+
+    /// arcad may forget the restored item now the group is recorded; asked
+    /// again at each login while the restore is pending, until it answers.
+    fn restored_done(&self, req: &PersonaFoldersRequest, uuid: &[u8; 16]) {
+        if let Err(err) = self.keys.restored_done(&req.person, &req.persona, uuid) {
+            warn!("persona folders: {}'s {} restored key: {err}; asked again at the next login", req.person, req.persona);
+        }
     }
 
     /// A folder made empty in the group, then given to the person.
@@ -295,6 +308,9 @@ impl<'a, K: Kernel, A: Keys> Folders<'a, K, A> {
         };
         if e.volume_uuid != hex(&uuid) {
             return refused(&probe, "its folders' group is on another volume");
+        }
+        if e.restore_pending && !loaded {
+            self.restored_done(req, &uuid);
         }
         let mut moved = Vec::new();
         let mut waiting = Vec::new();
@@ -679,6 +695,9 @@ mod tests {
         marked:  HashSet<[u8; 16]>,
         /// Adopted groups → their key uuid.
         adopted: HashMap<u64, [u8; 16]>,
+        /// restored_done calls, and whether they fail.
+        done:    Vec<String>,
+        done_fails: bool,
     }
 
     #[derive(Clone)]
@@ -727,8 +746,11 @@ mod tests {
             let mut w = self.0.borrow_mut();
             // The kernel's live-volume rule: a key loaded restored, once,
             // another volume's uuid, a group id not present.
-            if !w.marked.remove(key_id) || *key_uuid == UUID || w.groups.contains_key(&group) {
+            if !w.marked.remove(key_id) || *key_uuid == UUID {
                 return Err(io::Error::from_raw_os_error(libc::EPERM));
+            }
+            if w.groups.contains_key(&group) {
+                return Err(io::Error::from_raw_os_error(libc::EEXIST));
             }
             w.groups.insert(group, *key_id);
             w.adopted.insert(group, *key_uuid);
@@ -816,11 +838,20 @@ mod tests {
         fn restored(&self, _u: &str, p: &str, uuid: &[u8; 16]) -> Result<Option<([u8; 16], u64, [u8; 16])>, KeyError> {
             let mut w = self.0.borrow_mut();
             assert_eq!(uuid, &UUID);
-            let Some(r) = w.restored.remove(p) else { return Ok(None) };
+            let Some(r) = w.restored.get(p).copied() else { return Ok(None) };
             w.arca.insert(r.0, r.1);
             w.loaded.insert(r.0);
             w.marked.insert(r.0);
             Ok(Some(r))
+        }
+        fn restored_done(&self, _u: &str, p: &str, _uuid: &[u8; 16]) -> Result<(), KeyError> {
+            let mut w = self.0.borrow_mut();
+            if w.done_fails {
+                return Err(KeyError::Unavailable("no arcad".into()));
+            }
+            w.done.push(p.to_string());
+            w.restored.remove(p);
+            Ok(())
         }
         fn retire(&self, _u: &str, _p: &str, key_id: &[u8; 16]) -> Result<(), KeyError> {
             let mut w = self.0.borrow_mut();
@@ -949,11 +980,37 @@ mod tests {
         assert_eq!((g.group_id, g.key_id.as_str()), (4242, hex(&[0xAB; 16]).as_str()));
         assert_eq!(Groups::load(&t.db).unwrap().find("alice", "personal"), Some(&g));
 
-        // Next login: the same group loads; nothing is restored again.
+        assert_eq!(t.fake.0.borrow().done, vec!["personal".to_string()]);
+
+        // Next login: the same group loads; nothing is restored again, and
+        // Downloads still waits (no move-in while the restore is pending).
         logout(&t);
-        assert!(pending(&run(&mut t, &r)));
+        let a = run(&mut t, &r);
+        assert!(pending(&a));
+        assert!(matches!(&a, Response::FoldersReady { waiting, moved, .. } if waiting.len() == 1 && moved.is_empty()));
         assert_eq!(t.fake.0.borrow().minted, 0);
         assert_eq!(group_of(&t, "Documents"), 4242);
+        assert_eq!(group_of(&t, "Downloads"), 0);
+        assert!(t.home.join("Downloads/early.txt").exists());
+    }
+
+    #[test]
+    fn a_restore_that_died_part_way_resumes() {
+        let mut t = setup();
+        t.fake.0.borrow_mut().restored.insert("personal".into(), ([0xAB; 16], 4242, [0x77; 16]));
+        // The group was made, but the attempt died before it was recorded.
+        t.fake.0.borrow_mut().groups.insert(4242, [0xAB; 16]);
+        t.fake.0.borrow_mut().done_fails = true;
+        let r = req(&t, "personal");
+        assert!(pending(&run(&mut t, &r)));
+        assert_eq!(group_of(&t, "Documents"), 4242);
+        assert!(t.fake.0.borrow().done.is_empty());
+        // arcad still holds the restored item: the next login asks again.
+        t.fake.0.borrow_mut().done_fails = false;
+        logout(&t);
+        assert!(pending(&run(&mut t, &r)));
+        assert_eq!(t.fake.0.borrow().done, vec!["personal".to_string()]);
+        assert_eq!(t.fake.0.borrow().minted, 0);
     }
 
     #[test]

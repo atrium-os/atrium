@@ -523,6 +523,9 @@ impl Keys for FakeKernel {
     fn restored(&self, _user: &str, _persona: &str, _uuid: &[u8; 16]) -> Result<Option<([u8; 16], u64, [u8; 16])>, KeyError> {
         Ok(None)
     }
+    fn restored_done(&self, _user: &str, _persona: &str, _uuid: &[u8; 16]) -> Result<(), KeyError> {
+        Ok(())
+    }
     fn destroy(&self, user: &str, persona: &str) -> Result<u32, KeyError> {
         let mut w = self.0.borrow_mut();
         let keys: Vec<[u8; 16]> = w

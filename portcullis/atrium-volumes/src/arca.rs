@@ -74,6 +74,9 @@ pub trait Keys {
     /// volume `uuid` and loaded marked restored: `(key_id, group, key
     /// uuid)`, or None when nothing was restored for it.
     fn restored(&self, user: &str, persona: &str, uuid: &[u8; 16]) -> Result<Option<([u8; 16], u64, [u8; 16])>, KeyError>;
+    /// The restored key's group is made: arcad forgets the restored item
+    /// (until then a failed attempt is asked again).
+    fn restored_done(&self, user: &str, persona: &str, uuid: &[u8; 16]) -> Result<(), KeyError>;
 }
 
 #[derive(Default)]
@@ -86,6 +89,10 @@ impl Body {
     }
     pub fn raw(mut self, b: &[u8]) -> Self {
         self.0.extend_from_slice(b);
+        self
+    }
+    pub fn u8(mut self, v: u8) -> Self {
+        self.0.push(v);
         self
     }
     pub fn u64(mut self, v: u64) -> Self {
@@ -128,7 +135,8 @@ pub fn unhex16(s: &str) -> Option<[u8; 16]> {
 
 /// The child's request from its arguments: `mint USER PERSONA UUID GROUP
 /// LABEL`, `load USER PERSONA KEYID UUID GROUP`, `retire USER PERSONA KEYID`,
-/// `destroy USER PERSONA`, `restored USER PERSONA UUID`.
+/// `destroy USER PERSONA`, `restored USER PERSONA UUID`, `restored-done
+/// USER PERSONA UUID`.
 pub fn request(args: &[String]) -> Option<(u16, Vec<u8>)> {
     let a = |i: usize| args.get(i).map(String::as_str);
     let g = |i: usize| a(i)?.parse::<u64>().ok();
@@ -137,7 +145,8 @@ pub fn request(args: &[String]) -> Option<(u16, Vec<u8>)> {
         ("load", 6) => Some((VK_LOAD, Body::default().str(a(1)?).str(a(2)?).raw(&unhex16(a(3)?)?).raw(&unhex16(a(4)?)?).u64(g(5)?).0)),
         ("retire", 4) => Some((VK_RETIRE, Body::default().str(a(1)?).str(a(2)?).raw(&unhex16(a(3)?)?).0)),
         ("destroy", 3) => Some((PERSONA_DESTROY, Body::default().str(a(1)?).str(a(2)?).0)),
-        ("restored", 4) => Some((VK_RESTORED, Body::default().str(a(1)?).str(a(2)?).raw(&unhex16(a(3)?)?).0)),
+        ("restored", 4) => Some((VK_RESTORED, Body::default().str(a(1)?).str(a(2)?).raw(&unhex16(a(3)?)?).u8(0).0)),
+        ("restored-done", 4) => Some((VK_RESTORED, Body::default().str(a(1)?).str(a(2)?).raw(&unhex16(a(3)?)?).u8(1).0)),
         _ => None,
     }
 }
@@ -258,6 +267,12 @@ impl Keys for Arcad {
         }
         restored_answer(&a).map(Some).ok_or_else(|| KeyError::Other(format!("restored answered {a:?}")))
     }
+    fn restored_done(&self, user: &str, persona: &str, uuid: &[u8; 16]) -> Result<(), KeyError> {
+        match self.run(&["restored-done", user, persona, &hex(uuid)])?.as_str() {
+            "" => Ok(()),
+            a => Err(KeyError::Other(format!("restored-done answered {a:?}"))),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -281,7 +296,9 @@ mod tests {
         assert!(restored_answer(&format!("{k} 5 {k} x")).is_none());
         assert!(restored_answer(&format!("{k} 5")).is_none());
         let (op, b) = request(&s(&["restored", "alice", "work", k])).unwrap();
-        assert_eq!((op, b.len()), (VK_RESTORED, 4 + 5 + 4 + 4 + 16));
+        assert_eq!((op, b.len(), b[b.len() - 1]), (VK_RESTORED, 4 + 5 + 4 + 4 + 16 + 1, 0));
+        let (_, b) = request(&s(&["restored-done", "alice", "work", k])).unwrap();
+        assert_eq!(b[b.len() - 1], 1);
     }
 
     #[test]
