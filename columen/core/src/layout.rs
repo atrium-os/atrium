@@ -590,7 +590,12 @@ pub(crate) mod core_block {
     /// ended it, less the count it was to end at (review finding
     /// C-T-6: a number, where a bound was only argued).
     pub(crate) const LATE_BY: u64 = 32;
-    pub(crate) const FIRST_ENTRY: u64 = 33;
+    /// By how many counts the furthest ran past its budget of the
+    /// contexts on this core: what a charge took less what was left
+    /// (the lateness of a budget's end, where `LATE_BY` is a
+    /// wait's and an out-of-time context's).
+    pub(crate) const OVERRUN: u64 = 33;
+    pub(crate) const FIRST_ENTRY: u64 = 34;
     pub(crate) const NAME_WORDS: u64 = 2;
     /// After the names, and no part of the record: for each of the
     /// core's vectors for interrupt handlers the handler that
@@ -639,7 +644,8 @@ pub(crate) mod core_block {
         INTERRUPTS < EARLY_BY
             && EARLY_BY < FLOOR_SET
             && EARLY_FAR < LATE_BY
-            && LATE_BY < FIRST_ENTRY
+            && LATE_BY < OVERRUN
+            && OVERRUN < FIRST_ENTRY
     );
     // Two names for each other core fit the count.
     const _: () = assert!(super::MAX_CORES <= 64);

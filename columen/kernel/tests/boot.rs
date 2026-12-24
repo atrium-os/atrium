@@ -5771,9 +5771,13 @@ mod first_cell {
         // The timer at that count: the budget is spent, the thread
         // has lost the core to the first, and the timer stands at the
         // end of the period, which began when the thread first ran.
-        NOW.with(|now| now.set(1550));
+        // The interrupt is answered 7 counts after that count, and
+        // the budget was run past its end by as much.
+        assert_eq!(w.b.kernel.overrun(0), Ok(0));
+        NOW.with(|now| now.set(1557));
         let (went, _) = w.enter(Entry::Interrupt(0xf1), ENTRY, &[], |_| panic!());
         assert_eq!(went, Went::Back);
+        assert_eq!(w.b.kernel.overrun(0), Ok(7));
         assert_eq!(on(&w), Some(first));
         assert_eq!(w.b.kernel.can_run(spins), Ok(false));
         assert_eq!(w.b.kernel.left_of(time), Ok(Some(0)));

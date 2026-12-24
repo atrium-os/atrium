@@ -4119,7 +4119,10 @@ layer gives it the time and one timer for each core.
   entry from the program held the lock for 41 to 45 million counts (about 10 ms)
   in the image with the IOMMU, with no deadline inside the hold: so the lateness
   seen is that of an idle or lightly used core, and the hold is what a bound has
-  to be built from. Which entry that was is in the kept logs and not read yet.
+  to be built from. That hold is finding C-T-11: its measure ended after the test
+  image's own lines were written to the serial line, outside the lock, which is
+  put right; what is left of it is to be measured again. A second word,
+  `Kernel::overrun`, keeps by how much a charge ran past what a budget had left.
 - **Not built:** `Recv`/`Call`
   deadlines (no such traps yet). A timer for a processor without TSC-deadline
   (review finding C-T-7; built since, §10z). The kernel's time as counter
