@@ -33,6 +33,9 @@ if [ "${LUDUS_GATE_DISPOSABLE:-0}" = 1 ] && [ "$(id -u)" = 0 ]; then
         id "$name" >/dev/null 2>&1 || pw useradd "$name" -u "$uid" -g "$name" -d /nonexistent -s /usr/sbin/nologin -w no
     done
     install -d -o root -g wheel -m 0755 /etc/atrium /etc/atrium/publishers
+    # The person's own policy directory, as a seat's commissioning makes it.
+    install -d -o root -g wheel -m 0755 /var/db/atrium
+    install -d -o atriumdev -g "$(id -gn atriumdev)" -m 0700 /var/db/atrium/atriumdev
     [ -e /etc/atrium/policy.toml ] || install -o root -g wheel -m 0644 /dev/null /etc/atrium/policy.toml
     # Installed but not started at boot: start the stack in its order.
     for service in atrium-jaild atrium-volumes atrium-portcullisd-daemon; do
@@ -179,7 +182,8 @@ group=$(id -gn atriumdev)
 for app in "$game_a" "$game_b"; do
     /usr/sbin/chroot -u atriumdev -g "$group" -G "$group" / /usr/bin/env -i \
         HOME=/home/atriumdev USER=atriumdev LOGNAME=atriumdev PATH=/usr/local/bin:/usr/bin:/bin \
-        /usr/local/bin/portcullis policy grant "$app" </dev/null
+        /usr/local/bin/portcullis policy grant "$app" </dev/null >"$output/install/$app-grant.txt" 2>&1 ||
+        gate_abort "the person's grant of $app failed: $(tail -1 "$output/install/$app-grant.txt")"
 done
 ps -axo jid,uid,ruid,ucomm >"$output/processes-before.txt"
 check "no scene worker runs before the gate" 0 "$(awk '$4 == "ludus-worker"' "$output/processes-before.txt" | wc -l | tr -d ' ')"
