@@ -4592,6 +4592,43 @@ Kernel spec §4.3a, core spec §4j.
   program (looked at in all six images of the third run). The box was loaded
   (5 to 8), so no timing is taken from these runs.
 
+### 10zd. As built (after the review of faults; the registers' calls, 2026-12-24)
+
+- **C-F-2.** `Kernel::set_root` forgets the thread's fault address in the step
+  that sets the new root (core spec §4j).
+- **C-F-3.** Nothing to change: `descriptors::gate` makes every gate for
+  privilege level 0, the breakpoint's too, and a unit test says so
+  (`every_gate_is_for_the_kernel_only_and_four_have_their_own_stack`). New in
+  the test program: `int-every-number` (an interrupt instruction for each of
+  the 256 numbers, from a table of four-byte stubs; each must be refused as
+  vector 13 with error code n * 8 + 2, and none may come back),
+  `breakpoint-instruction`, and four exceptions made on purpose:
+  `divide-by-nought` (0), `stack-at-no-address` (12), `simd-exception` (19),
+  `x87-exception` (16).
+- **Vaahana's software machine** gets three of these wrong (2026-12-24, told
+  to the Vaahana thread): `int 8` from a program resets the guest; a read
+  through a stack pointer at no address arrives as vector 13; an unmasked SIMD
+  division by nought ends the Vaahana process with the host's own
+  floating-point signal. Until it is mended the boot test passes only under
+  KVM.
+- **The registers' calls** (kernel spec §4.3b). `invoke` in
+  `kernel/src/call.rs`: `Thread.ReadRegisters` asks for the caller's buffer
+  first, has the kernel proper read the twenty words, and stores them with
+  `Kernel::buffer_store`; `Thread.WriteRegisters` reads the twenty words from
+  the buffer once and goes through `first::write_registers`, which makes them
+  a thread's (`registers::clean`) or refuses. In the kernel proper
+  `registers_of_stopped` also takes a thread in a fault's wait, and
+  `write_registers` drops the answer a stopped thread was owed.
+- Test program: `fault-moved-past` and `other-core-fault-moved-past`; the
+  thread that faults now waits for good after the instruction that is none.
+  Smoke boot 209 checks.
+- Under KVM (9218fcc1, the box, three runs, 209 of 209 each, load about 2.5;
+  `committed-9218fcc1/`): the processor refuses each of the 256 interrupt
+  instructions and the one-byte breakpoint as said, and raises vectors 0, 12,
+  16 and 19 for the four cases, in every image that runs the program. The
+  software machine's three bugs are mended in Vaahana PR 161 (not merged when
+  this was written).
+
 ## 11. How it is checked
 
 - `hal` is under the workspace lints (no `unsafe`, no panics, no unchecked arithmetic,

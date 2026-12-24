@@ -25,7 +25,7 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin columen-smoke 201
+gate_begin columen-smoke 209
 
 ACCEL="${COLUMEN_ACCEL:-}"
 if [ -z "$ACCEL" ]; then
@@ -261,13 +261,13 @@ check "the loader carried the first program" 1 "$(has '^columen-boot: carrying t
 check "the kernel built the first cell from it" 1 \
     "$(has '^columen: first cell built: [0-9][0-9]* capabilities, [0-9][0-9]* words of boot information, entry 0x2[0-9a-f]\{5\}$')"
 check "the kernel left for the program" 1 "$(has '^columen: leaving for the first program at 0x2[0-9a-f]\{5\}$')"
-for name in call processors-run no-such-trap call-with-trap-flag user-single-step int-0x80 privileged-instruction \
+for name in call processors-run no-such-trap call-with-trap-flag user-single-step int-0x80 int-every-number breakpoint-instruction divide-by-nought stack-at-no-address simd-exception x87-exception privileged-instruction \
     sysenter user-gs-base call-with-nested-task-flag kernel-read code-write information-write \
     call-outside-trap-page method-of-another-object empty-slot unmap-then-touch retype-map-write delete-then-touch retype-largest-frame \
     expect-outside-code second-core-runs second-core-stopped second-core-again signal-then-wait \
     same-core-yield-wait other-core-waits wait-for-other-core wait-times-out rate-page-read rate-page-not-written rate-page-kernels-own wait-deadline-passed \
     signal-before-deadline other-core-times-out budget-ends other-core-budget call-answered long-call-answered capability-each-way buffer-taken-back message-nobody-there other-core-call-answered \
-    fault-mended fault-never-answered fault-nowhere fault-thread-ended other-core-fault-mended other-core-fault-never-answered other-core-fault-thread-ended fault-capability-deleted endpoint-deleted notification-deleted \
+    fault-mended fault-never-answered fault-nowhere fault-moved-past fault-thread-ended other-core-fault-mended other-core-fault-never-answered other-core-fault-moved-past other-core-fault-thread-ended fault-capability-deleted endpoint-deleted notification-deleted \
     last-call; do
     check "the program's entry: $name" 1 "$(has "^COLUMEN-TEST $name ok\$")"
 done

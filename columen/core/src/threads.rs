@@ -256,6 +256,9 @@ impl<M: Mem> Kernel<M> {
             };
         }
         self.set_own(t, thread::ROOT, cnode, ccap)?;
+        // An address chosen in the earlier root names nothing the
+        // owner chose in this one (review finding C-F-2).
+        self.fault_at(t, None)?;
         Ok(Progress::Done)
     }
 
@@ -349,6 +352,28 @@ impl<M: Mem> Kernel<M> {
             .word(u64::from(word))
             .ok_or(Fault::Corrupt(frame.at()))?;
         self.mem.load(at).map(Some)
+    }
+
+    /// One word written into the thread's message buffer: an answer
+    /// that has more words than the registers carry, for the thread
+    /// that made the call. `false` for a thread with no buffer, and
+    /// nothing is written.
+    ///
+    /// # Errors
+    /// As [`Kernel::buffer_word`].
+    pub fn buffer_store(&mut self, thread: Header, word: u16, value: u64) -> Result<bool, Fault> {
+        let Some(frame) = self.thread_buffer(thread)? else {
+            return Ok(false);
+        };
+        if word >= columen_abi::buffer::WORDS {
+            return Err(Fault::Corrupt(thread.at()));
+        }
+        let at = frame
+            .body(&self.mem)?
+            .word(u64::from(word))
+            .ok_or(Fault::Corrupt(frame.at()))?;
+        self.mem.store(at, value)?;
+        Ok(true)
     }
 
     /// `Thread.BindSchedContext`. Needs the write right on both; each

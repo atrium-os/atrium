@@ -206,6 +206,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         }
         let mask = Rights::READ.union(Rights::WRITE);
         next.derive_into(cnode, own, mask, None, None, None)?;
+        // An address chosen in the earlier root names nothing the
+        // owner chose in this one (review finding C-F-2).
+        next.obj_mut(tcap.obj)?.fault_at = None;
         *self = next;
         Ok(Progress::Done)
     }

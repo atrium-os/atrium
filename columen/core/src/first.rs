@@ -101,15 +101,18 @@ impl<M: Mem> Kernel<M> {
         Ok(self.mem.store(place, value)?)
     }
 
-    /// Where the registers of a thread that is not started are kept,
-    /// for the capability in `thread` with the owner's right and
-    /// `more`.
+    /// The thread, and where its registers are kept, for the
+    /// capability in `thread` with the owner's right and `more`: a
+    /// thread that is not started, or one that waits for its fault
+    /// to be answered (kernel spec §4.3a), which no end of that wait
+    /// gives an answer, so that what is written here is what it runs
+    /// with.
     fn registers_of_stopped<H: Hardware>(
         &mut self,
         hw: &mut H,
         thread: SlotName,
         more: Rights,
-    ) -> Result<Phys, Stop> {
+    ) -> Result<(Header, Phys), Stop> {
         let at = self.validate(thread)?;
         let cap = self
             .cap(at)?
@@ -125,13 +128,13 @@ impl<M: Mem> Kernel<M> {
         // A thread that may run has its registers on a core, or will
         // before the caller looks again: what is kept here is not
         // what it has, and what is written here would be lost.
-        if t.is_started(&self.mem)? {
+        if t.is_started(&self.mem)? && !self.fault_wait(t)? {
             return Err(Error::NotReady.into());
         }
         // A thread that ran may still have them on the core it ran
         // on: they come home first.
         self.bring_home(hw, t)?;
-        Ok(self.registers_at(t)?)
+        Ok((t, self.registers_at(t)?))
     }
 
     /// Where a thread's general registers are kept: for the hardware
@@ -163,7 +166,8 @@ impl<M: Mem> Kernel<M> {
     ///
     /// # Errors
     /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`;
-    /// `NotReady` for a thread that may run; `BadArgument` for more
+    /// `NotReady` for a thread that may run and does not wait for its
+    /// fault to be answered; `BadArgument` for more
     /// than [`REGISTER_WORDS`] words, or words the machine refuses;
     /// `Busy` while another core still has the thread's registers.
     pub fn write_registers<H: Hardware>(
@@ -175,10 +179,19 @@ impl<M: Mem> Kernel<M> {
         if words.len() > REGISTER_WORDS || !H::registers_ok(words) {
             return Err(Error::BadArgument.into());
         }
-        let area = self.registers_of_stopped(hw, thread, Rights::WRITE)?;
+        let (t, area) = self.registers_of_stopped(hw, thread, Rights::WRITE)?;
         for (i, word) in (0u64..).zip(words) {
             let place = area.word(i).ok_or(Fault::BadAddress(area.raw()))?;
             self.mem.store(place, *word)?;
+        }
+        // The owner's write wins over an answer the thread has not
+        // had yet, which would be written over these when it runs
+        // (rule S-1f). A fault's wait has none, and the message it
+        // carries is the fault's, which its handler is still to
+        // read.
+        if !t.is_started(&self.mem)? {
+            t.set_answer(&mut self.mem, None)?;
+            t.set_message(&mut self.mem, None)?;
         }
         Ok(())
     }
@@ -199,7 +212,7 @@ impl<M: Mem> Kernel<M> {
         if words.len() > REGISTER_WORDS {
             return Err(Error::BadArgument.into());
         }
-        let area = self.registers_of_stopped(hw, thread, Rights::READ)?;
+        let (_, area) = self.registers_of_stopped(hw, thread, Rights::READ)?;
         for (i, word) in (0u64..).zip(words) {
             let place = area.word(i).ok_or(Fault::BadAddress(area.raw()))?;
             *word = self.mem.load(place)?;

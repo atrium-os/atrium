@@ -13549,6 +13549,8 @@ fn deadline_walk(longs: bool, faults: bool) {
     // And those that stopped a thread in the middle of a revoke,
     // which ends with it.
     let mut gave_up = 0u64;
+    // And the addresses a new root CNode made a thread forget.
+    let mut forgot = 0u64;
     for seed in (1..=worlds).filter(|s| only.is_none_or(|o| o == *s)) {
         let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
         // The world of threads that run, with an endpoint and two
@@ -13640,6 +13642,9 @@ fn deadline_walk(longs: bool, faults: bool) {
                     // the thread that began it finds no endpoint to
                     // report a fault at.
                     39 => Op::Revoke(S::BOOT_UNTYPED_SLOT, 1),
+                    // Its root CNode again: the address its faults
+                    // went to is forgotten (C-F-2).
+                    37 | 38 => Op::SetRoot(threads[rng.below(3)], slot(a, 5), 1000),
                     n => match n % 8 {
                         0..=4 => Op::Faulted,
                         5 | 6 => Op::Resume(threads[rng.below(3)]),
@@ -13650,7 +13655,16 @@ fn deadline_walk(longs: bool, faults: bool) {
                     },
                 };
                 w.cored_mut().on = rng.chance(60).then(|| rng.below(CORES) as u8);
+                let named = |w: &World| {
+                    let Op::SetRoot(thread, ..) = op else {
+                        return None;
+                    };
+                    let t = w.model.slot_view(thread).ok()?.cap?.obj;
+                    w.model.faults_of(t)?.0
+                };
+                let had = named(&w).is_some();
                 w.call_on(core, &op);
+                forgot += u64::from(had && named(&w).is_none());
             } else if rng.chance(45) && !w.cored().joined.is_waiting(core) {
                 let now = w.model.now();
                 let soon = |rng: &mut Rng| match rng.below(10) {
@@ -13722,7 +13736,7 @@ fn deadline_walk(longs: bool, faults: bool) {
     println!("faults (met from the queue, met at once, gone on untold, stopped): {fault:?}, of a revoker {gave_up}");
     if only.is_none() && faults {
         assert!(fault.0 > 0 && fault.1 > 0 && fault.2 > 0 && fault.3 > 0);
-        assert!(gave_up > 0);
+        assert!(gave_up > 0 && forgot > 0, "{gave_up} {forgot}");
     }
     if only.is_none() && longs {
         assert!(long.0 > worlds && long.1 > 0 && long.2 > 0, "{long:?}");
