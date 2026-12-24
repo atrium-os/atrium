@@ -69,6 +69,8 @@ pub struct State {
     /// keys aren't here: sticks are unmounted at the lock screen already
     /// (device-assignment.md §4.6).
     group_keys: HashMap<String, Vec<(String, [u8; 16])>>,
+    /// A first-boot restore in progress (backup.md §15.7).
+    restore: Option<restore::HeldRestore>,
     /// TPM 2.0 configuration (`tpm-boot.md` §4, §8 P2).
     tpm_config: crate::tpm::TpmConfig,
     /// Optional external signed boot PCR policy (`PolicyAuthorize`).
@@ -208,6 +210,7 @@ impl State {
             verified: false,
             keyring: None,
             group_keys: HashMap::new(),
+            restore: None,
             tpm_config: crate::tpm::TpmConfig::Disabled,
             boot_policy: None,
             boot_policy_v2: None,
@@ -640,6 +643,7 @@ impl State {
             Label::Service(name) => self.service_op(name, op, body, &mut item),
             Label::PrintWorker if op == op::TAKE_PRINT_PIN => self.take_print_pin(body),
             Label::PrintWorker if op == op::TAKE_PRINT_LOGIN => self.take_print_login(body),
+            Label::PrintBroker if (crate::proto::rs_op::FIRST..=crate::proto::rs_op::LAST).contains(&op) => self.restore_op(op, body),
             Label::PrintBroker if op == op::PRINT_LOGIN_GRANT => self.print_login_grant(body),
             Label::PrintBroker if op == crate::proto::ws_op::WS_ASK => match Self::read_ws_ask(body) {
                 Some((label, inner, rest)) => return self.handle(&label, inner, rest),
@@ -2823,6 +2827,9 @@ impl State {
                 if self.stores.contains_key(&user) || self.user_dir(&user).join("header").exists() {
                     return reply(status::EXISTS);
                 }
+                if !self.restore_allows_create(&user, recovery.as_ref()) {
+                    return reply(status::DENIED);
+                }
                 let has_tpm = tri!(self.ensure_tpm());
                 let user_dir = self.user_dir(&user);
                 if has_tpm {
@@ -2856,7 +2863,8 @@ impl State {
                         tri!(s.set_rollback_counter(c));
                     }
                     tri!(s.set_backup_auth(tri!(crate::horreum::backup_auth(&rec)).as_ref()));
-                    self.stores.insert(user, s);
+                    self.stores.insert(user.clone(), s);
+                    tri!(self.after_create(&user));
                     ok(Vec::new())
                 } else {
                     let rec_pub = recovery
@@ -2876,7 +2884,8 @@ impl State {
                     if let Some(rec) = recovery.as_ref() {
                         tri!(s.set_backup_auth(tri!(crate::horreum::backup_auth(rec)).as_ref()));
                     }
-                    self.stores.insert(user, s);
+                    self.stores.insert(user.clone(), s);
+                    tri!(self.after_create(&user));
                     ok(Vec::new())
                 }
             }
@@ -5341,4 +5350,5 @@ fn zeroize_array(b: &mut [u8; 32]) {
 pub use smime::integration;
 mod smime;
 pub mod passwords;
+pub mod restore;
 pub use passwords::{parse_recipient, recipient_text};

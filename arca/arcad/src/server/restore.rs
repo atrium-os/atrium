@@ -1,0 +1,229 @@
+//! First-boot restore from a backup disk, arcad's half (backup.md §15.7,
+//! steps 2 to 6): what setup hands arcad, what arcad holds, and what the
+//! first account gets from it.
+
+use std::time::{Duration, Instant};
+
+use super::*;
+use crate::horreum::{self, Envelope};
+use crate::proto::rs_op;
+use crate::volume::{encode_copy_scope, encode_scope, LoadInfo, RECIPIENT, VALUE_LEN};
+
+/// A restore not ended in this long is dropped.
+pub const RESTORE_MAX_AGE: Duration = Duration::from_secs(30 * 60);
+/// Written at the first V_CREATE, in arcad's own directory: once an account
+/// was made here, no restore is ever begun again.
+pub const CREATED_MARK: &str = "first-account-made";
+/// The persona whose items hold the disk's own key (as for a stick).
+const PERSONAL: &str = "personal";
+
+/// What a running restore holds, all in locked memory.
+pub struct HeldRestore {
+    recovery: RootKey,
+    disk: [u8; 16],
+    disk_key_id: [u8; 16],
+    disk_key: LockedBuf,
+    envelopes: Vec<Envelope>,
+    began: Instant,
+}
+
+/// The scope of a persona's folder key restored from a backup disk and not
+/// yet bound to a volume: `key_id | key uuid | group | "restored"` (48
+/// bytes, a length no other volume key item has).
+pub const RESTORED_SCOPE_LEN: usize = 48;
+const RESTORED_TAG: &[u8; 8] = b"restored";
+
+pub fn encode_restored_scope(key_id: &[u8; 16], key_uuid: &[u8; 16], group: u64) -> [u8; RESTORED_SCOPE_LEN] {
+    let mut s = [0u8; RESTORED_SCOPE_LEN];
+    s[..40].copy_from_slice(&encode_scope(key_id, key_uuid, group));
+    s[40..].copy_from_slice(RESTORED_TAG);
+    s
+}
+
+pub fn decode_restored_scope(s: &[u8]) -> Option<([u8; 16], [u8; 16], u64)> {
+    if s.len() != RESTORED_SCOPE_LEN || &s[40..] != RESTORED_TAG {
+        return None;
+    }
+    crate::volume::decode_scope(&s[..40]).filter(|&(_, _, g)| g != 0)
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
+}
+
+impl State {
+    /// Whether any account was ever made by this arcad: a store exists, or
+    /// the mark the first V_CREATE leaves.
+    fn any_account(&self) -> bool {
+        if self.dir.join(CREATED_MARK).exists() || !self.stores.is_empty() {
+            return true;
+        }
+        match std::fs::read_dir(self.dir.join("users")) {
+            Ok(mut d) => d.next().is_some(),
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        }
+    }
+
+    fn restore_live(&mut self) -> Option<&mut HeldRestore> {
+        if self.restore.as_ref().is_some_and(|r| r.began.elapsed() > RESTORE_MAX_AGE) {
+            self.end_restore();
+        }
+        self.restore.as_mut()
+    }
+
+    fn end_restore(&mut self) {
+        if let Some(r) = self.restore.take() {
+            if let Some(ring) = self.keyring.as_mut() {
+                let _ = ring.drop_key(&r.disk_key_id);
+            }
+            // The keys are LockedBuf and RootKey: zeroed when dropped.
+            drop(r);
+        }
+    }
+
+    /// RS_BEGIN, RS_ENVELOPE, RS_END: from root only (the label for uid 0).
+    pub(super) fn restore_op(&mut self, op: u16, body: &[u8]) -> Reply {
+        let mut r = Reader::new(body);
+        match op {
+            rs_op::RS_BEGIN => {
+                if self.restore_live().is_some() || self.any_account() {
+                    return reply(status::DENIED);
+                }
+                let (Ok(rec), Ok(disk), Ok(key_id), Ok(n)) = (r.raw(32), r.array::<16>(), r.array::<16>(), r.u8()) else { return malformed() };
+                if !(1..=8).contains(&n) {
+                    return malformed();
+                }
+                let mut slots = Vec::with_capacity(n as usize);
+                for _ in 0..n {
+                    let Ok(s) = r.raw(horreum::SLOT_LEN) else { return malformed() };
+                    slots.push(s);
+                }
+                if r.end().is_err() {
+                    return malformed();
+                }
+                let recovery = tri!(RootKey::from_bytes(rec));
+                // Only a slot the typed key opens; any other is someone
+                // else's on a shared disk, or not a type 4 slot at all.
+                let Some(vk) = slots.iter().find_map(|s| horreum::open_vk_slot(s, &disk, &key_id, &recovery).ok()) else {
+                    return reply(status::WRONG_ROOT);
+                };
+                let Some(ring) = self.keyring.as_mut() else { return reply(status::INTERNAL) };
+                let info = LoadInfo { key_id, uuid: disk, group: 0, high_water: 0, owner_uid: 0, owner_label: "restore".into(), older_read_only: false };
+                let Ok(key) = <&[u8; 32]>::try_from(vk.as_ref()) else { return reply(status::INTERNAL) };
+                match ring.load(&info, key) {
+                    Ok(()) => {}
+                    Err(e) if e == libc::EEXIST => {}
+                    Err(_) => return reply(status::INTERNAL),
+                }
+                self.restore = Some(HeldRestore { recovery, disk, disk_key_id: key_id, disk_key: vk, envelopes: Vec::new(), began: Instant::now() });
+                ok(Vec::new())
+            }
+            rs_op::RS_ENVELOPE => {
+                let (Ok(disk), Ok(group), Ok(bytes)) = (r.array::<16>(), r.u64(), r.bytes(horreum::ENVELOPE_MAX)) else { return malformed() };
+                if r.end().is_err() {
+                    return malformed();
+                }
+                let Some(held) = self.restore_live() else { return reply(status::DENIED) };
+                if disk != held.disk {
+                    return reply(status::DENIED);
+                }
+                if held.envelopes.len() >= rs_op::MAX_ENVELOPES {
+                    return reply(status::FULL);
+                }
+                let e = match horreum::open_envelope(bytes, &disk, group, &held.recovery) {
+                    Ok(e) => e,
+                    Err(Error::Unsealed) => return reply(status::WRONG_ROOT),
+                    Err(_) => return malformed(),
+                };
+                // One person per restore, one envelope per persona.
+                if held.envelopes.first().is_some_and(|f| f.user != e.user) || held.envelopes.iter().any(|h| h.persona == e.persona || h.group == e.group) {
+                    return reply(status::DENIED);
+                }
+                let mut w = Writer::new();
+                w.str(&e.user);
+                w.str(&e.persona);
+                held.envelopes.push(e);
+                ok(w.buf)
+            }
+            rs_op::RS_END => {
+                if r.end().is_err() {
+                    return malformed();
+                }
+                self.end_restore();
+                ok(Vec::new())
+            }
+            _ => reply(status::DENIED),
+        }
+    }
+
+    /// Before V_CREATE: with a restore held, only its person, only with
+    /// the same recovery key.
+    pub(super) fn restore_allows_create(&mut self, user: &str, recovery: Option<&RootKey>) -> bool {
+        let Some(held) = self.restore_live() else { return true };
+        let Some(first) = held.envelopes.first() else { return false };
+        first.user == user && recovery.is_some_and(|r| same(r.as_bytes(), held.recovery.as_bytes()))
+    }
+
+    /// After V_CREATE made `user`'s store: the mark that ends restores for
+    /// good, then what a restore holds becomes the person's (§15.7 step 5).
+    pub(super) fn after_create(&mut self, user: &str) -> Result<(), Error> {
+        let mark = self.dir.join(CREATED_MARK);
+        OpenOptions::new().create(true).write(true).truncate(false).mode(0o600).open(&mark)?.sync_all()?;
+        let Some(held) = self.restore.take() else { return Ok(()) };
+        let r = self.import_restore(user, &held);
+        self.restore = Some(held);
+        self.end_restore();
+        r
+    }
+
+    fn import_restore(&mut self, user: &str, held: &HeldRestore) -> Result<(), Error> {
+        let me = Recipient::service(RECIPIENT)?;
+        for e in &held.envelopes {
+            self.ensure_persona_secret(user, &e.persona)?;
+        }
+        let store = self.stores.get_mut(user).ok_or(Error::Locked)?;
+        // The disk's own key, in Personal, so the disk opens here.
+        let mut dk = LockedBuf::zeroed(VALUE_LEN)?;
+        dk.as_mut()[..32].copy_from_slice(held.disk_key.as_ref());
+        store.add(NewItem {
+            persona: PERSONAL,
+            recipient: me.clone(),
+            class: Class::AfterFirstUnlock,
+            kind: Kind::VolumeKey,
+            provenance: Provenance::ArcaGenerated,
+            account: "Backup disk",
+            scope: &encode_scope(&held.disk_key_id, &held.disk, 0),
+            value: dk.as_ref(),
+        })?;
+        for e in &held.envelopes {
+            let mut v = LockedBuf::zeroed(VALUE_LEN)?;
+            v.as_mut()[..32].copy_from_slice(e.key.as_ref());
+            let account = format!("{} folders (restored)", if e.persona == PERSONAL { "Personal" } else { &e.persona });
+            store.add(NewItem {
+                persona: &e.persona,
+                recipient: me.clone(),
+                class: Class::AfterFirstUnlock,
+                kind: Kind::VolumeKey,
+                provenance: Provenance::ArcaGenerated,
+                account: &account,
+                scope: &encode_restored_scope(&e.key_id, &e.key_uuid, e.group),
+                value: v.as_ref(),
+            })?;
+            // This disk is already the persona's backup disk here: the
+            // copy GK_ADOPT would make.
+            let mut copy_id = [0u8; 16];
+            getrandom::getrandom(&mut copy_id).map_err(std::io::Error::other)?;
+            store.add(NewItem {
+                persona: &e.persona,
+                recipient: me.clone(),
+                class: Class::AfterFirstUnlock,
+                kind: Kind::VolumeKey,
+                provenance: Provenance::ArcaGenerated,
+                account: &format!("{account} (backup disk)"),
+                scope: &encode_copy_scope(&copy_id, &held.disk, e.group, &e.key_uuid),
+                value: v.as_ref(),
+            })?;
+        }
+        Ok(())
+    }
+}

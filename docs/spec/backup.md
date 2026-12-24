@@ -1663,3 +1663,51 @@ person told? (c) Step 7 widens GROUP_ADOPT to live volumes: root only,
 logged, but is there a way to keep it to restored groups? (d) Step 8
 waits for a press after login rather than restoring in setup: setup has
 no persona folders to restore into, and the press keeps B2-H1 whole.
+
+**Review of §15.7 (2026-12-24) taken in.** B4c-M1: for a restored
+persona atrium-volumes leaves the domain roots empty and makes no default
+folders until the restore finishes or the person picks "Start fresh";
+the press shows at first login, before apps start. (a) Setup checks that
+no passwd account at uid >= 1000 exists before RS_BEGIN, and arcad keeps
+a one-way mark (`first-account-made`, written at the first V_CREATE in
+its own directory) besides the empty store, so the window never opens
+again, stores mounted or not. (b) The setup screen says, before step 5,
+"<disk> becomes this computer's backup disk for Personal, Work", and
+that both computers write to it if the old one still uses it (B4-L1).
+(c) GROUP_ADOPT on a live volume takes only a key arcad loaded as
+restored (a one-shot mark on its keyring entry, used up by the adoption)
+and refuses a group id already present. (d) As designed.
+
+### 15.8 B4c as built: arcad's half (2026-12-24)
+
+- `rs_op` 0xF0..0xF2 (`arcad/src/server/restore.rs`), from the uid 0
+  label only. arcad runs in a jail and cannot see the host's processes,
+  so "jail 0" is not checked here: the arcad socket reaches no jail where
+  a process runs as root, and setup itself checks the passwd accounts.
+- RS_BEGIN takes 1 to 8 slots and the disk's key id, and loads the disk
+  key only if a type 4 slot opens with the typed key (WRONG_ROOT
+  otherwise). It is refused while a restore runs, while any store exists
+  or `users/` can't be read, and once `first-account-made` exists.
+- RS_ENVELOPE answers `user, persona`; it refuses a second user, a second
+  envelope for a persona or a group, more than 64, and a disk other than
+  the begun one.
+- V_CREATE with a restore held: only the envelopes' user, only with the
+  held recovery key, and only once at least one envelope is held. After
+  the store is made: the mark, then the disk's key as a Personal item
+  (account "Backup disk", scope `key_id | disk | 0`), each persona's
+  folder key as a restored item (48-byte scope `key_id | key uuid |
+  group | "restored"`), and each persona's copy for the disk (the
+  GK_ADOPT item). Then the restore ends: everything held is zeroed and
+  the disk key leaves the keyring. RS_END does the same; so does age (30
+  minutes) at the next restore call.
+- Tests: `tests/restore.rs` (3) runs an old machine's backup and a new
+  machine's restore end to end in arcad: root only, the wrong card,
+  another group's name, one envelope per persona, only alice and only
+  the same card, GK_LOAD loads Work's own key for the disk afterwards,
+  the disk's sheet names "Backup disk", never again after an account,
+  across a restart, and with `users/` gone; tampered and foreign slots.
+  Three planted faults (any user or card at V_CREATE, no envelope
+  checks, no mark) are each caught.
+- Next: VK_RESTORED and the restored GROUP_ADOPT (kernel mark),
+  atrium-volumes' empty roots, setup's screens and calls, then the
+  restore press after login.

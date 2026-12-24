@@ -435,6 +435,25 @@ pub mod share_op {
 /// services in [`crate::volume::SERVICES`]. The key never appears in a reply.
 /// `owner` is `str user | str persona`; user [`crate::server::MACHINE_USER`]
 /// with persona [`crate::server::MACHINE_PERSONA`] is the machine store.
+/// First-boot restore from a backup disk (backup.md §15.7): root only
+/// (uid 0), only before the first account, never once one was made.
+pub mod rs_op {
+    /// `recovery[32] | disk uuid[16] | key_id[16] | u8 n | slot[256] x n`
+    /// (n 1..=8, the disk's slots) → empty. arcad opens the type 4 slot
+    /// whose fingerprint is the typed key's, loads the disk's key into the
+    /// kernel for `(key_id, uuid, group 0)`, and holds the key until RS_END.
+    pub const RS_BEGIN: u16 = 0xF0;
+    /// `disk uuid[16] | u64 group | bytes envelope` → `str user | str
+    /// persona`: one `.horreum/<group>.key`, opened with the held key.
+    pub const RS_ENVELOPE: u16 = 0xF1;
+    /// → empty: zero what is held.
+    pub const RS_END: u16 = 0xF2;
+    pub const FIRST: u16 = RS_BEGIN;
+    pub const LAST: u16 = RS_END;
+    /// The most envelopes one restore holds.
+    pub const MAX_ENVELOPES: usize = 64;
+}
+
 pub mod volume_op {
     /// `owner | uuid[16] | u64 group | str label` → `key_id[16]`. arcad
     /// makes the key, stores it (class after-first-unlock) and loads it
