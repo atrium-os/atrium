@@ -134,6 +134,15 @@ impl Rate {
         None
     }
 
+    /// The kernel's count of time for a count of the counter: what a
+    /// deadline is a count of (`Wait`'s timeout register). The
+    /// counter's count and the offset, at the most where the sum
+    /// would pass it, as the kernel has it.
+    #[must_use]
+    pub const fn time(&self, count: u64) -> u64 {
+        count.saturating_add(self.offset)
+    }
+
     /// The nanoseconds of a count of the counter. The low 64 bits:
     /// they last 584 years.
     #[must_use]

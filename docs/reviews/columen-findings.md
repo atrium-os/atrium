@@ -4036,7 +4036,15 @@ Review of 2de36fe (no High). Asked for and built:
     a counter that starts again at resume would stop the kernel's
     time until it passes the old value; before any resume path
     exists, the kernel's time is the counter plus an offset set at
-    resume (C-T-2's offset, for each core). Taken now: the two
+    resume (C-T-2's offset, for each core). **Built 2026-12-24,
+    not reviewed** (hal spec §10x "A counter that began again"):
+    `Machine` adds an offset to the counter for all the kernel is
+    told of time and takes it off what it writes to the deadline
+    register; `columen_kernel::jumped` sets it from what the
+    kernel had counted and writes the rate page again. Host tests
+    in hal and kernel, 5 planted faults found. Left to the suspend
+    path: a caller, one counter value for every core, and programs
+    taking their deadlines from the page's offset. Taken now: the two
     timeouts that are no count are named in the ABI (`NO_WAIT`,
     `FOREVER`) and the register's text says a register left as it
     is waits until whatever is in it (Low). A timer that fires

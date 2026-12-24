@@ -4102,6 +4102,29 @@ layer gives it the time and one timer for each core.
   most, under the bound). To be measured again on a quiet host. **Not in it:** a caller of
   `publish` after boot. That is the suspend step's (C-T-8), which now needs no new
   page and no change to a reader.
+- **A counter that began again (C-T-8), built 2026-12-24, not reviewed.** The
+  kernel's time is the processor's counter plus an offset each core's `Machine`
+  keeps (`Machine::time`, `offset`, `set_offset`; nought from boot, never lower).
+  Everything the kernel proper is told of time goes through `Machine::time`; the
+  deadline register is written with the kernel's count less the offset (one from
+  before the counter's beginning has passed), and a count-down timer is set from
+  the kernel's time. `columen_kernel::jumped(booted, hw)`, called with the lock by
+  the core that finds its counter below what the kernel had counted, adds the
+  difference, writes the rate page again with that offset (version two more, the
+  rate as it was) and returns what every other core is to be given before it reads
+  the time. A program's nanoseconds go on from where they were; the time the
+  machine slept is not counted (a wall clock is a service's, kernel design §8.1).
+  Tests: hal `a_core_adds_what_its_counter_lost_and_sets_its_timer_by_the_counter`;
+  the kernel crate's deadline test lets the counter begin again at 500, and wants
+  the kernel's time unmoved, the page's offset and version, `nanoseconds` alike
+  before and after, the deadline register at the counter's count, and the wait
+  ended at it. Planted faults: 5 of 5 found. **Not in it:** any caller (there is no
+  suspend path); the rule that makes every core's counter one value after resume
+  (each core's counter begins again on its own: write it, or leave the core out
+  as at boot); a program's deadline is a count of the kernel's time, which the
+  root test still takes from the bare counter, right only while the offset is
+  nought: `Rate::time` gives that count, and the root test is to use it before a
+  path sets an offset.
 - **How late a deadline is (C-T-6), counted since 2026-12-24.** Each core keeps by
   how many counts the latest was late of the waits and budgets its timer ended: the
   kernel's time where `expire` ended one, less the count it was to end at

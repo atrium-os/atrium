@@ -78,6 +78,10 @@ fn an_offset_takes_up_a_jump_of_the_counter() {
     // had counted.
     rate.offset = 1 << 40;
     assert_eq!(rate.nanoseconds(0), before);
+    // A deadline is a count of the kernel's time: the counter's and
+    // the offset, never past the most.
+    assert_eq!(rate.time(5), (1 << 40) + 5);
+    assert_eq!(rate.time(u64::MAX - 1), u64::MAX);
     // A count near the counter's end and an offset: the sum is taken
     // in 128 bits and does not wrap to a small one, so time goes on.
     let hz = 4_399_999_000u64;
