@@ -986,6 +986,16 @@ pub fn pictures_mount(person: &str, persona: Option<&str>, root: &Path) -> Resul
     Ok((src, root.join(IN_JAIL).join("Pictures"), gid))
 }
 
+/// The `music` capability (music.md §2): as [`pictures_mount`], for the
+/// persona's Music folder.
+pub fn music_mount(person: &str, persona: Option<&str>, root: &Path) -> Result<(PathBuf, PathBuf, u32), String> {
+    let (src, gid) = match persona.filter(|p| *p != "personal") {
+        None => ensure_person(person).map(|(home, gid)| (home.join("Music"), gid))?,
+        Some(p) => ensure_persona(person, p).map(|(dir, gid)| (dir.join("Music"), gid))?,
+    };
+    Ok((src, root.join(IN_JAIL).join("Music"), gid))
+}
+
 pub fn mounts(home: &Path, root: &Path) -> Vec<(PathBuf, PathBuf)> {
     FOLDERS.iter().map(|f| (home.join(f), root.join(IN_JAIL).join(f))).collect()
 }

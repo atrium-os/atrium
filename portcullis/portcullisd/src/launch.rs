@@ -1013,6 +1013,20 @@ fn launch_inner(
             }
         }
     }
+    /* The persona's Music, read-only (`music`, music.md §2), as Pictures: the
+     * person granted it; nothing else of the home. Writes go through Files. */
+    if manifest.capabilities.music == Some(true) && manifest.capabilities.home_files != Some(true) {
+        match portcullisd::home::music_mount(user, persona, &jail_path) {
+            Ok((src, dst, gid)) => {
+                jc.add_mount(&src, &dst, "nullfs", &["ro", "nosuid", "noexec"]);
+                if !app_run.grant_groups.contains(&gid) { app_run.grant_groups.push(gid); }
+            }
+            Err(e) => {
+                full_teardown(&jail_path, None);
+                return Err(LaunchError::Failed("music", e));
+            }
+        }
+    }
     /* An IDE (`workspace-exec`, homes.md W6): /work, and the `work` of each
      * workspace the person picked in it. */
     if manifest.capabilities.workspace_exec == Some(true) {

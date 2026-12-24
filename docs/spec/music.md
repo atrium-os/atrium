@@ -134,3 +134,16 @@ frame walk but not the read, so FLAC or Ogg tags behind it are still found;
 Ogg pages of another stream are skipped; values go through the one shared
 rule, `atrium-shown` (also Photos' names). 9 host tests. Not yet: MP4 `ilst` (with M4A, §7 q2), the decoders (FLAC, MP3,
 WAV), the worker process.
+
+## 10. As built: M1 the `music` capability (2026-12-24)
+
+- portcullis-toml `Capabilities::music`, person-grantable with the console
+  kept (`PERSON_GRANTABLE`), as `pictures`; portcullis-policy's grant diff
+  and the sheet's words, "Play the songs in your Music folder (not change
+  them)".
+- portcullisd (`home::music_mount`, `launch.rs`): the instance's persona's
+  Music (the person's for Personal, `~/.atrium/personas/<p>/Music`
+  otherwise) mounted nullfs `ro,nosuid,noexec` at `/atrium/home/Music`, the
+  persona's files group given for this launch only (once, if the app also
+  holds `pictures`). A failure stops the launch. jaild needs nothing new
+  (P1-M1's rule covers read-only mounts under the home).
