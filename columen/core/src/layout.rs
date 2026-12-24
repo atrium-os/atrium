@@ -493,6 +493,11 @@ pub(crate) mod sched {
     pub(crate) const TIMER_LEFT: u64 = 6;
     pub(crate) const TIMER_RIGHT: u64 = 7;
     pub(crate) const TIMER_UP: u64 = 8;
+    /// The Reply object through which it reached the thread that has
+    /// it, by header (0 when it is not lent), and through how many
+    /// Reply objects it is lent (kernel spec §6.2).
+    pub(crate) const LENT: u64 = 9;
+    pub(crate) const DEPTH: u64 = 10;
     /// A node of the tree is a thread or a SchedContext: the words
     /// are these many apart, in the same order.
     const _: () = assert!(
@@ -502,7 +507,7 @@ pub(crate) mod sched {
             && thread::TIMER_RIGHT - thread::UNTIL == TIMER_RIGHT - UNTIL
             && thread::TIMER_UP - thread::UNTIL == TIMER_UP - UNTIL
     );
-    const _: () = assert!((TIMER_UP + 1) * 8 <= 1 << crate::kernel::SCHED_CONTEXT_BITS);
+    const _: () = assert!((DEPTH + 1) * 8 <= 1 << crate::kernel::SCHED_CONTEXT_BITS);
     const _: () = assert!(thread::LAST_CORE.end() <= 32);
 }
 
@@ -733,6 +738,13 @@ pub(crate) mod reply {
     /// The thread it holds, by header: a receiver waiting with it, or
     /// a caller to be answered.
     pub(crate) const HOLDS: u64 = 0;
+    /// The SchedContext lent through it, by header, and the Reply
+    /// object that SchedContext named before (0 for none): the chain
+    /// of passive servers is a stack through these (kernel spec
+    /// §6.2).
+    pub(crate) const LENT: u64 = 1;
+    pub(crate) const OUTER: u64 = 2;
+    const _: () = assert!((OUTER + 1) * 8 <= 1 << crate::kernel::REPLY_BITS);
 }
 
 #[cfg(test)]

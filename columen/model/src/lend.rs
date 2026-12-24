@@ -147,7 +147,6 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if c.kind == Some(Kind::Thread) && c.caps != 0 && !c.dying && c.sched.is_none() {
             self.obj_mut(caller)?.sched = Some((sched, born));
             self.obj_mut(sched)?.sched = Some((caller, c.born));
-            self.woke(caller)?;
         }
         Ok(())
     }
