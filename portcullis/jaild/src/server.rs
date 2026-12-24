@@ -1731,13 +1731,24 @@ fn class_may_debug(class: Option<&JailClass>) -> bool {
 }
 
 /// Whether a process jaild starts in a jail may write a core dump. Only a
-/// debug launch, which already exposes its memory (mail.md §6.4a A4), and
-/// never a filtered jail: three of the advisories the filter is measured
-/// against are in the ELF core writer, reached by crashing rather than by
-/// a call (jail-sysfil.md §2). A core would carry the app's decrypted data
-/// out of its sealed overlay.
+/// debug launch, which already exposes its memory (mail.md §6.4a A4), or a
+/// dev build of the jail's own owner (an app id `dev.<owner>.…`, which only
+/// the machine's dev publisher signs: the owner's own workspace build, which
+/// they may Run under the debugger anyway, dev-tools.md §7.2), and never a
+/// filtered jail: three of the advisories the filter is measured against are
+/// in the ELF core writer, reached by crashing rather than by a call
+/// (jail-sysfil.md §2). A core of an installed app would carry its decrypted
+/// data out of its sealed overlay.
 fn cores_allowed(class: Option<&JailClass>, filtered: bool) -> bool {
-    !filtered && class_may_debug(class)
+    !filtered && (class_may_debug(class) || class_is_own_dev_build(class))
+}
+
+/// An App jail of a dev build of its owner's: `dev.<owner>.<rest>`.
+fn class_is_own_dev_build(class: Option<&JailClass>) -> bool {
+    let Some(JailClass::App { owner, app_id, .. }) = class else { return false };
+    !owner.is_empty()
+        && app_id.strip_prefix("dev.").and_then(|r| r.strip_prefix(owner.as_str())).and_then(|r| r.strip_prefix('.'))
+            .is_some_and(|rest| !rest.is_empty())
 }
 
 /// RLIMIT_CORE = 0, hard, in a jaild child before it joins the jail, or
@@ -2793,7 +2804,7 @@ mod core_tests {
     use super::{cores_allowed, JailClass};
 
     #[test]
-    fn only_an_unfiltered_debug_launch_may_dump() {
+    fn only_an_unfiltered_debug_launch_or_own_dev_build_may_dump() {
         let app = |debug| JailClass::App { owner: "ada".into(), app_id: "org.atrium.mail".into(), debug };
         let develop = JailClass::Develop { owner: "ada".into() };
         let terminal = JailClass::Terminal { owner: "ada".into() };
@@ -2804,6 +2815,13 @@ mod core_tests {
         assert!(cores_allowed(Some(&develop), false), "a workspace");
         assert!(!cores_allowed(Some(&app(true)), true), "a filtered jail never");
         assert!(!cores_allowed(Some(&develop), true));
+        let dev = |owner: &str, id: &str| JailClass::App { owner: owner.into(), app_id: id.into(), debug: false };
+        assert!(cores_allowed(Some(&dev("ada", "dev.ada.scratch.org.example.crash")), false), "the owner's dev build");
+        assert!(!cores_allowed(Some(&dev("ada", "dev.ada.scratch.org.example.crash")), true), "filtered, never");
+        assert!(!cores_allowed(Some(&dev("bob", "dev.ada.scratch.org.example.crash")), false), "someone else's dev build");
+        assert!(!cores_allowed(Some(&dev("ada", "dev.adam.scratch.x")), false), "an owner whose name only starts the same");
+        assert!(!cores_allowed(Some(&dev("ada", "dev.ada.")), false));
+        assert!(!cores_allowed(Some(&dev("", "dev..x")), false));
     }
 }
 

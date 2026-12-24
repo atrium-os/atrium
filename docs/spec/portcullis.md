@@ -2885,9 +2885,12 @@ jaild with its tests; no VM run yet). Every process jaild starts in a jail,
 by CreateWithExec (apps, workers, one-shots) or ExecInJail, gets
 `RLIMIT_CORE = 0`, soft and hard, before it joins the jail; if setrlimit
 fails the child exits 105 and nothing runs. Its children inherit it and
-cannot raise it back. The only exception is a debug class (an app launched
-under the debugger, a workspace), which already exposes its memory, and
-never a filtered jail (jail-sysfil.md §2). `server::cores_allowed` is the
+cannot raise it back. The only exceptions are a debug class (an app launched
+under the debugger, a workspace), which already exposes its memory, and a
+dev build of the jail's own owner (an App class whose id is
+`dev.<owner>.…`, which only the dev publisher signs), whose crash core
+dev-tools.md §7.2 moves into the owner's workspace; never a filtered jail
+(jail-sysfil.md §2). `server::cores_allowed` is the
 rule. ExecInJail reads both from jaild's jail record (`class`, `filtered`,
 kept at create); a record from before `filtered` reads as unfiltered.
 
