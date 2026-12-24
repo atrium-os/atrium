@@ -201,6 +201,10 @@ worker=org.atrium.ludus.worker
 game_a=org.atrium.ludus.yard-a
 game_b=org.atrium.ludus.yard-b
 
+# A jail that draws on the CPU uses every processor for a frame. rctl's
+# pcpu limit does not slow a process over its share, it stops it for a
+# second at a time, so a drawing jail's share is the whole machine here.
+draw_cpu=${LUDUS_GATE_DRAW_CPU:-$(( $(sysctl -n hw.ncpu) * 100 ))}
 manifest() { # tree id name entry memory [graphics]
     cat >"$1/atrium.toml" <<MANIFEST
 [app]
@@ -211,7 +215,7 @@ entry = "bin/$4"
 
 [resources]
 memory = "$5"
-cpu = 100
+cpu = ${7:-100}
 MANIFEST
     [ -z "${6:-}" ] || printf '\n[capabilities]\ngraphics = "%s"\n' "$6" >>"$1/atrium.toml"
 }
@@ -255,7 +259,7 @@ ls -l "$tree/lib" >"$output/install/worker-bundle-libs.txt"
 # to the broker; with the software one it has no graphics capability at all.
 worker_graphics=
 [ "$own" = 0 ] || worker_graphics=vulkan-socket
-manifest "$tree" "$worker" "Ludus scene worker" ludus-worker 2048M "$worker_graphics"
+manifest "$tree" "$worker" "Ludus scene worker" ludus-worker 2048M "$worker_graphics" "$draw_cpu"
 seal "$tree" "$worker" ludus-worker ludus-worker
 
 gpu=org.atrium.aqueduct.gpu
@@ -267,7 +271,7 @@ if [ "$own" = 1 ]; then
     install -d -m 0755 "$tree/bin"
     install -m 0755 bin/aqueduct-gpu-host "$tree/bin/aqueduct-gpu-worker"
     install -m 0755 bin/atrium-spv-compile "$tree/bin/atrium-spv-compile"
-    manifest "$tree" "$gpu" "GPU executor (one per app)" aqueduct-gpu-worker 1G
+    manifest "$tree" "$gpu" "GPU executor (one per app)" aqueduct-gpu-worker 1G "" "$draw_cpu"
     # Opifex installs no program a manifest does not name.
     awk '{ print } /^entry = / { print "commands = [\"bin/atrium-spv-compile\"]" }' "$tree/atrium.toml" >"$tree/atrium.toml.new" &&
         mv "$tree/atrium.toml.new" "$tree/atrium.toml"
