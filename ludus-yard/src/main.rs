@@ -56,6 +56,22 @@ fn steer(input: Res<Input>, mut physics: ResMut<Physics>, bodies: Query<(&Body, 
     }
 }
 
+/// Where the following camera sits from the ball: behind and above.
+const FOLLOW: Vec3 = Vec3::new(0.0, 3.5, 7.0);
+
+/// The camera goes with the ball and looks at it.
+fn follow(mut view: ResMut<View>, bodies: Query<(&Transform, &Name), With<Body>>) {
+    for (at, name) in &bodies {
+        if name.as_str() == "ball" {
+            let next = view.looking_at(at.translation + FOLLOW, at.translation);
+            // Writing only a change keeps a still ball from costing a commit.
+            if *view != next {
+                *view = next;
+            }
+        }
+    }
+}
+
 fn read(path: &Path) -> Result<Vec<u8>, String> {
     let size = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?.len();
     if size > MAX_FILE {
@@ -205,7 +221,7 @@ fn run() -> Result<(), String> {
     let mut pairs = args.chunks_exact(2);
     for pair in &mut pairs {
         let known =
-            ["--bundle", "--worker", "--shaders", "--frames", "--input", "--extent", "--dump-last", "--scene", "--saves", "--sound"];
+            ["--bundle", "--worker", "--shaders", "--frames", "--input", "--extent", "--dump-last", "--scene", "--saves", "--sound", "--camera"];
         if !known.contains(&pair[0].as_str()) || options.insert(&pair[0], &pair[1]).is_some() {
             return Err(format!("{}: not an option, or given twice", pair[0]));
         }
@@ -297,6 +313,13 @@ fn run() -> Result<(), String> {
     let clock = if frames.is_some() { Clock::Stepped } else { Clock::Wall };
     let mut game = Game::open(scene, &index, clock).map_err(|e| e.to_string())?;
     game.app.add_systems(FixedUpdate, steer.in_set(Simulate::Control));
+    match options.get("--camera").copied() {
+        None | Some("fixed") => {}
+        Some("follow") => {
+            game.app.add_systems(PostUpdate, follow.before(Draw));
+        }
+        Some(other) => return Err(format!("--camera {other}: fixed or follow")),
+    }
     let device_bytes = game.link_mut().scene().stats().map_err(|e| e.to_string())?.device_bytes;
     let opened_bytes = game.link().sent_bytes();
 
@@ -419,6 +442,9 @@ fn run() -> Result<(), String> {
         if let Some(t) = game.transform(*entity) {
             println!("at {name} {:.4} {:.4} {:.4}", t.translation.x, t.translation.y, t.translation.z);
         }
+    }
+    if let Some(view) = game.app.world().get_resource::<View>() {
+        println!("view {:.4} {:.4} {:.4}", view.origin.x, view.origin.y, view.origin.z);
     }
     if let (Some(saves), Some(at)) = (saves.as_ref(), ball.and_then(|ball| game.transform(ball))) {
         let at = at.translation;

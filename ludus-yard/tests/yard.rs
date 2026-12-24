@@ -53,6 +53,10 @@ struct Played {
 }
 
 fn play(dir: &Path, bundle: &Path, tag: &str, input: &str) -> Played {
+    play_with(dir, bundle, tag, input, &[])
+}
+
+fn play_with(dir: &Path, bundle: &Path, tag: &str, input: &str, more: &[&str]) -> Played {
     let (script, dump) = (dir.join(format!("{tag}.input")), dir.join(format!("{tag}.frame")));
     std::fs::write(&script, input).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_ludus-yard"))
@@ -62,6 +66,7 @@ fn play(dir: &Path, bundle: &Path, tag: &str, input: &str) -> Played {
         .args(["--frames", "300", "--extent", "640x360"])
         .arg("--input").arg(&script)
         .arg("--dump-last").arg(&dump)
+        .args(more)
         .output()
         .unwrap();
     assert!(out.status.success(), "{tag}: {}", String::from_utf8_lossy(&out.stderr));
@@ -69,6 +74,9 @@ fn play(dir: &Path, bundle: &Path, tag: &str, input: &str) -> Played {
     for line in String::from_utf8(out.stdout).unwrap().lines() {
         let words: Vec<&str> = line.split(' ').collect();
         match words.as_slice() {
+            ["view", x, y, z] => {
+                at.insert("view".to_string(), [x.parse().unwrap(), y.parse().unwrap(), z.parse().unwrap()]);
+            }
             ["at", name, x, y, z] => {
                 at.insert(name.to_string(), [x.parse().unwrap(), y.parse().unwrap(), z.parse().unwrap()]);
             }
@@ -190,6 +198,22 @@ fn the_yard_runs_from_its_cooked_bundle_alone() {
     assert!(red(seen(&pushed.frame, pushed.at["ball"])), "{:?}", seen(&pushed.frame, pushed.at["ball"]));
     assert!(!red(seen(&pushed.frame, still.at["ball"])));
     assert!(!red(seen(&still.frame, pushed.at["ball"])));
+
+    // A following camera goes with the ball: the same push leaves the ball
+    // where it was left before, the camera behind and above it, and the
+    // ball in the middle of the picture, where the fixed camera has ground.
+    let followed =
+        play_with(&dir.0, &bundle, "followed", "60 press right\n150 release right\n", &["--camera", "follow"]);
+    assert_eq!(followed.at["ball"], pushed.at["ball"]);
+    assert_eq!(pushed.at["view"], still.at["view"]);
+    for (axis, offset) in [0.0, 3.5, 7.0].into_iter().enumerate() {
+        let want = followed.at["ball"][axis] + offset;
+        assert!((followed.at["view"][axis] - want).abs() < 0.001, "{:?}", followed.at["view"]);
+    }
+    let middle = |frame: &(usize, usize, Vec<[f32; 4]>)| frame.2[frame.1 / 2 * frame.0 + frame.0 / 2];
+    assert!(red(middle(&followed.frame)), "{:?}", middle(&followed.frame));
+    assert!(!red(middle(&pushed.frame)), "{:?}", middle(&pushed.frame));
+    assert_eq!(followed.counts["shown"], followed.counts["commits"]);
 }
 
 #[test]
