@@ -338,3 +338,22 @@ by album order), `artists`, `refused` (path and the worker's words) and
 and each path name by itself, goes through `atrium_shown::shown`.
 `recipes/org.atrium.music/recipe.toml` builds `atrium-music`,
 `atrium-music-worker` and `music` (needs `c-dev` for libopus/libvorbis).
+
+## 18. M6 the VM check (written 2026-12-24, not yet run)
+
+`scripts/vm-music-check.sh` (28 checks) runs Music from alice's grant in its
+own jail on a headless frescod, with the real lyrad (`LYRA_DUMP`) and
+choragusd, on a guest booted with Vaahana's HDA codec. Three songs (FLAC and
+MP3 at 44.1 kHz, Opus at 48 kHz), a file that only looks like an MP3 and a
+link to `/etc/master.passwd`. The dump is judged by `scripts/lib/music-tones.py`:
+lyrad now logs the mix rate and the dump frame each time it opens the device,
+so the dump is read at the rate it was mixed and a song played at the wrong
+rate shows as the wrong pitch. Each 50 ms window on each channel counts as a
+tone only within 3% of it; the order must be Alpha, Bravo, Charlie on both
+channels, each song about 3 s, 90% of each song's span in tune, and no silent
+window between Alpha and Bravo. While paused the dump must keep growing
+(silence), Music must still run, and a second Space must bring Alpha back.
+Review of M4-M6 (2026-12-24) also added host tests: transport, rows and the
+palette with no songs or every song refused ask for nothing to play
+(`tests/ui.rs`, `play.rs`), and hostile index lines between good ones cost
+only themselves (`library.rs`).

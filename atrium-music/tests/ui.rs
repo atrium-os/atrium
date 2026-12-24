@@ -114,3 +114,38 @@ fn the_window_draws_the_rows_and_a_click_on_one_plays_it() {
     }
     assert_eq!(run.outbox.pop(), Some(Out::Play { queue: vec!["1.mp3".into(), "2.mp3".into()], at: 1 }));
 }
+
+#[test]
+fn transport_and_the_palette_with_no_songs_ask_for_nothing_to_play() {
+    let music = tempfile::tempdir().unwrap();
+    std::fs::write(music.path().join("bad.mp3"), "x").unwrap();
+    for granted in [false, true] {
+        let view = MusicView::new((960.0, 640.0), Arc::new(AtomicBool::new(false)));
+        let mut run = Run::new(view.clone(), granted, None);
+        if granted {
+            // Every song refused: nothing is listed.
+            run.msg(Msg::Walked(walk(&std::fs::File::open(music.path()).unwrap())));
+            let Some(Out::Tags(f)) = run.outbox.pop() else { panic!("no tags job") };
+            run.msg(Msg::Tagged { path: f.path, got: Err("not a song this plays".into()) });
+        }
+        run.outbox.clear();
+        // Rows that aren't there, on every tab, and the palette's Playback
+        // entries (the same Actions as the keys and the bar).
+        for tab in 0..3 {
+            run.action(Action::Tab(tab));
+            for row in [0, 1, usize::MAX] {
+                run.action(Action::Row(row));
+            }
+        }
+        run.action(Action::Tab(0));
+        for a in [Action::PlayPause, Action::Next, Action::Previous, Action::Back, Action::PlayPause] {
+            run.action(a);
+        }
+        let out: Vec<Out> = run.outbox.drain(..).collect();
+        assert!(!out.iter().any(|o| matches!(o, Out::Play { .. } | Out::Tags(_))), "{out:?}");
+        assert_eq!(out, [Out::PlayPause, Out::Next, Out::Previous, Out::PlayPause]);
+        assert_eq!(run.place, Place::Songs);
+        run.now_playing(None, false, Some("A song didn't play: not a song".into()));
+        assert!(!view.shown.get_cloned().playing);
+    }
+}

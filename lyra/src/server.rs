@@ -1383,7 +1383,9 @@ pub fn run(cfg: Config) -> ! {
                 continue;
             }
         };
-        eprintln!("lyrad: OSS device open ({} Hz, {} ch, {:?})", sink.rate_hz(), sink.channels(), sink.format());
+        // The dump's frames from here on are at the mix rate: checks that read
+        // the dump split it at these lines.
+        eprintln!("lyrad: OSS device open ({} Hz, {} ch, {:?}); mixing at {dev_rate} Hz from dump frame {written}", sink.rate_hz(), sink.channels(), sink.format());
         // The card, and its own master level if it has one: choragusd decides
         // where the volume goes (lyra-hires.md §5) and keeps it per card.
         let hw = crate::oss::HwVolume::open();

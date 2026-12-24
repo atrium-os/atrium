@@ -27,8 +27,10 @@
 #   - a click on "Alpha" plays Alpha, Bravo and Charlie: in lyrad's dump
 #     the three tones in that order, Alpha whole and into Bravo with no gap
 #     (one stream), Charlie after (a new stream for 48 kHz); choragusd saw
-#     org.atrium.music;
-#   - Space pauses: the device gets silence;
+#     org.atrium.music; pitch within 3% on both channels (the dump split
+#     where lyrad reopened the device at another rate), each song whole;
+#   - Space pauses: lyrad goes on writing silence, Music lives; Space again
+#     plays Alpha on;
 #   - no worker is left once Music quits, no song name in portcullisd's
 #     log, and nothing panicked.
 # Logs, screenshots and the dump land in out-dir. Ends "music: N ok, M failed".
@@ -43,7 +45,7 @@ K="-i $HOME/.ssh/fresco_bsd_ed25519 -o StrictHostKeyChecking=no -o UserKnownHost
 V() { VSSH_CONNECT_TIMEOUT=30 "$ROOT/scripts/vssh" "$@"; }
 get() { scp -q $K -P 2222 "root@localhost:$1" "$2"; }
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin music 24
+gate_begin music 28
 T=/tmp/mus
 PLOG=/var/log/atrium/portcullisd-music.log
 DUMP=/var/tmp/music-mix.raw
@@ -240,49 +242,37 @@ logwait $T/choragusd.log "org.atrium.music" 20 && ok "choragusd: Music connected
 sleep 12
 shot 1 music-1-playing
 V "cp $DUMP $T/mix.raw; chmod 644 $T/mix.raw"; get $T/mix.raw "$OUT/mix.raw" || bad "the dump"
-# Tones in lyrad's dump (i16 stereo at 48 kHz), from the click on: 50 ms
-# windows, the left channel's rising zero crossings for the frequency.
-TONES=$(python3 -I - "$OUT/mix.raw" "$D0" <<'PY'
-import sys, array
-raw = open(sys.argv[1], "rb").read()[int(sys.argv[2]):]
-a = array.array("h"); a.frombytes(raw[: len(raw) // 4 * 4])
-left = a[0::2]
-win = 48000 // 20
-out = []
-for i in range(0, len(left) - win, win):
-    w = left[i:i + win]
-    if max(abs(v) for v in w) <= 1000:
-        out.append("-"); continue
-    f = 20 * sum(1 for j in range(1, len(w)) if w[j - 1] < 0 <= w[j])
-    out.append(min(("A", 440), ("B", 660), ("C", 880), key=lambda t: abs(t[1] - f))[0] if 300 < f < 1000 else "?")
-s = "".join(out).strip("-")
-runs = []
-for c in s:
-    if runs and runs[-1][0] == c: runs[-1][1] += 1
-    else: runs.append([c, 1])
-print(" ".join(f"{c}{n}" for c, n in runs if c != "?" or n > 1))
-PY
-)
-echo "  tones: $TONES"
-check "Alpha, Bravo, Charlie in that order" "ABC" "$(echo "$TONES" | tr ' ' '\n' | grep -v '^-' | sed 's/[0-9]*$//' | tr -d '\n')"
-AB=$(echo "$TONES" | awk '{print $2}')
-case "$AB" in B*) ok "Alpha into Bravo with no gap (one stream)" ;; -1) ok "Alpha into Bravo within 50 ms (one stream)" ;; *) bad "between Alpha and Bravo: [$AB] ($TONES)" ;; esac
-LA=$(echo "$TONES" | awk '{print $1}' | sed 's/^A//'); case "$LA" in ''|*[!0-9]*) LA=0 ;; esac
-[ "$LA" -ge 55 ] && [ "$LA" -le 62 ] && ok "Alpha played whole (${LA} x 50 ms)" || bad "Alpha's length: $LA x 50 ms"
+# The tones in lyrad's dump from the click on, split where lyrad reopened
+# the device at another rate (scripts/lib/music-tones.py): order, pitch
+# within 3% on both channels, each song whole, Alpha straight into Bravo.
+get $T/lyrad.log "$OUT/lyrad.log"
+J=$(python3 -I "$ROOT/scripts/lib/music-tones.py" --judge "$OUT/mix.raw" "$OUT/lyrad.log" "$D0" 2>&1)
+echo "  $(echo "$J" | head -1)"
+for n in order "in tune" whole gapless; do
+    l=$(echo "$J" | grep "^[A-Z]* $n:")
+    case "$l" in PASS*) ok "${l#PASS }" ;; FAIL*) bad "${l#FAIL }" ;; *) bad "$n: no answer ($(echo "$J" | tail -1))" ;; esac
+done
 
 echo "=== pause"
 press $(( PX + 200 )) $(( PY + 38 + 22 )); sleep 2
 key 0x2C                                     # Space
 sleep 2
-Q0=$(V "stat -f %z $DUMP"); sleep 3; V "cp $DUMP $T/mix2.raw; chmod 644 $T/mix2.raw"; get $T/mix2.raw "$OUT/mix2.raw"
-LOUD=$(python3 -I - "$OUT/mix2.raw" "$Q0" <<'PY'
-import sys, array
-raw = open(sys.argv[1], "rb").read()[int(sys.argv[2]):]
-a = array.array("h"); a.frombytes(raw[: len(raw) // 2 * 2])
-print(sum(1 for v in a if abs(v) > 1000))
-PY
-)
-check "paused: the device gets silence" 0 "${LOUD:-x}"
+Q0=$(V "stat -f %z $DUMP"); sleep 3; Q1=$(V "stat -f %z $DUMP")
+V "cp $DUMP $T/mix2.raw; chmod 644 $T/mix2.raw"; get $T/mix2.raw "$OUT/mix2.raw"; get $T/lyrad.log "$OUT/lyrad.log"
+# lyrad goes on writing the device (silence) while Music is paused: about
+# 3 s of 44.1 kHz stereo at the least, or a dead lyrad would pass as silence.
+[ $(( ${Q1:-0} - ${Q0:-0} )) -ge 441000 ] && ok "lyrad went on writing while paused ($(( (Q1 - Q0) / 1024 )) KiB in 3 s)" || bad "the dump grew by $(( ${Q1:-0} - ${Q0:-0} )) bytes in 3 s"
+check "Music is still running while paused" "$PID" "$(V "pgrep -x atrium-music | head -1")"
+check "paused: the device gets silence" "loud 0" "$(python3 -I "$ROOT/scripts/lib/music-tones.py" "$OUT/mix2.raw" "$OUT/lyrad.log" "$Q0" "$Q1" 2>&1 | grep '^loud')"
+shot 1 music-2-paused
+key 0x2C                                     # Space again: Alpha goes on
+sleep 1; R0=$(V "stat -f %z $DUMP"); sleep 2
+V "cp $DUMP $T/mix3.raw; chmod 644 $T/mix3.raw"; get $T/mix3.raw "$OUT/mix3.raw"; get $T/lyrad.log "$OUT/lyrad.log"
+RT=$(python3 -I "$ROOT/scripts/lib/music-tones.py" "$OUT/mix3.raw" "$OUT/lyrad.log" "$R0" 2>&1)
+case "$(echo "$RT" | grep '^L:')|$(echo "$RT" | grep '^R:')" in
+    "L: A"[1-9]*"|R: A"[1-9]*) ok "a second Space plays Alpha on ($(echo "$RT" | head -2 | tr '\n' ' '))" ;;
+    *) bad "after the second Space: $(echo "$RT" | tr '\n' ' ')" ;;
+esac
 shot 1 music-2-paused
 
 echo "=== after"

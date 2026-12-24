@@ -341,6 +341,38 @@ mod tests {
     }
 
     #[test]
+    fn with_nothing_to_play_every_control_is_a_no_op() {
+        let mut opened = 0;
+        let mut streams = 0;
+        // An empty queue, and one where every song is refused.
+        for q in [Vec::new(), (0..3).map(|i| PathBuf::from(i.to_string())).collect::<Vec<_>>()] {
+            let n = q.len();
+            let mut deck: Deck<Sink, Fake> = Deck::new(q, 0);
+            let mut said = Vec::new();
+            // Play, Next, Next past the end, Previous, Previous at 0, play again:
+            // as the window's loop does them.
+            for step in [None, Some(1usize), Some(usize::MAX), Some(0), Some(0), None] {
+                if let Some(at) = step {
+                    deck.jump(at);
+                }
+                if let Some(o) = deck.out_mut() {
+                    o.flush();
+                }
+                for _ in 0..3 {
+                    said.extend(deck.pump(&mut |_| { opened += 1; Err(Failed::Refused("not a song".into())) }, &mut |r, _| { streams += 1; Ok(Sink { rate: r, ..Default::default() }) }));
+                }
+                assert!(deck.at() <= n);
+                assert!(deck.out_mut().is_none(), "no stream for nothing");
+            }
+            assert!(said.contains(&Happened::End));
+            assert!(!said.iter().any(|h| matches!(h, Happened::Started(_))));
+            assert_eq!(said.iter().filter(|h| matches!(h, Happened::Refused(..))).count() > 0, n > 0);
+        }
+        assert_eq!(streams, 0);
+        assert!(opened > 0);
+    }
+
+    #[test]
     fn the_queue_is_bounded_and_a_run_of_bad_songs_yields() {
         let q: Vec<PathBuf> = (0..MAX_QUEUE + 5).map(|i| PathBuf::from(i.to_string())).collect();
         let deck: Deck<Sink, Fake> = Deck::new(q, usize::MAX);

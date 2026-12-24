@@ -252,6 +252,36 @@ mod tests {
     }
 
     #[test]
+    fn hostile_lines_between_good_ones_cost_only_themselves() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("index");
+        let ix = library();
+        ix.save(&p).unwrap();
+        let good: Vec<String> = fs::read_to_string(&p).unwrap().lines().map(String::from).collect();
+        let mut bad = ix.songs["b/1.flac"].clone();
+        bad.path = "control.flac".into();
+        bad.tags.artist = Some("x\u{9b}31m".into());
+        let control = serde_json::to_string(&bad).unwrap();
+        bad.path = "long.flac".into();
+        bad.tags.artist = None;
+        bad.tags.album = Some("y".repeat(MAX_VALUE * 4));
+        let long = serde_json::to_string(&bad).unwrap();
+        let mut long_path = ix.songs["b/1.flac"].clone();
+        long_path.path = "p/".repeat(MAX_PATH);
+        let long_path = serde_json::to_string(&long_path).unwrap();
+        let missing = r#"{"path":"fields.flac"}"#.to_string();
+        let wrong = r#"{"path":"wrong.flac","id":"x","size":-1}"#.to_string();
+        let mut lines = Vec::new();
+        for (i, g) in good.iter().enumerate() {
+            lines.push(g.clone());
+            lines.push([&control, &long, &long_path, &missing, &wrong, &"\u{0}".to_string()][i % 6].clone());
+        }
+        fs::write(&p, lines.join("\n")).unwrap();
+        let got = Index::load(&p).unwrap();
+        assert_eq!(got, ix, "every good line kept, every hostile one dropped");
+    }
+
+    #[test]
     fn the_index_keeps_only_what_music_wrote() {
         let t = tempfile::tempdir().unwrap();
         let p = t.path().join("index");
