@@ -1311,7 +1311,6 @@ impl<M: Mem> Kernel<M> {
             });
             match taken {
                 _ if !fits => {}
-                _ if fault => answer = Err(Error::NotAccepted),
                 Ok(slots) => self.hand_over(pack(items), slots, names.accept)?,
                 Err(Stop::Refused(e)) => answer = Err(e),
                 Err(fault) => return Err(fault),

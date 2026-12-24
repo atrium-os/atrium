@@ -1035,7 +1035,6 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             match taken {
                 // A caller that cannot take the words takes nothing.
                 _ if !fits => {}
-                _ if fault => answer = Err(Error::NotAccepted),
                 Ok(slots) => self.hand_over(items, slots, accept)?,
                 Err(Error::Internal) => return Err(Error::Internal),
                 Err(e) => answer = Err(e),

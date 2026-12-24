@@ -124,7 +124,6 @@ impl<M: Mem> Kernel<M> {
         }
         if kind == ObjectType::Thread {
             self.cancel_wait(h, Error::Cancelled)?;
-            self.fault_at(h, None)?;
             let space = SlotAt::in_thread(&self.mem, h, thread::SPACE)?;
             if !space.is_empty(&self.mem)? {
                 let fewer = rounds.checked_sub(1).ok_or(Fault::Corrupt(h.at()))?;
