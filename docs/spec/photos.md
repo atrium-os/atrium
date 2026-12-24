@@ -153,11 +153,13 @@ a fuzz target until the tree has cargo-fuzz).
 - jaild needs no new entry: a classed app jail's read-only mounts under
   `/home/{owner}` are already allowed (`class_rw_subtrees`).
 - Review (P1-M1): jaild refuses an app jail any read-write mount in or
-  above its owner's own folders (Documents, Downloads, Pictures, Music,
-  Videos, `.atrium/personas`, under `/home/<owner>` or `/usr/home/<owner>`)
-  unless its app id is in `apps.files_writers` (the file manager only),
-  rule `apps.person_folder_rw`, host test. So a files group given to read
-  Pictures can't become a write anywhere through a later mount.
+  above its owner's home (`/home/<owner>`, `/usr/home/<owner>`) except
+  under its app folders (`~/.atrium/apps/`, `~/.atrium/persona-apps/`:
+  overlays, pane data, recovery stores, all root-made), unless its app id
+  is in `apps.files_writers` (the file manager only); rule
+  `apps.person_folder_rw`. An allowlist, so folders the list never named
+  (~/Projects) are covered; the source is judged after links are
+  resolved where it exists, with no `.` or `..`. Host test (FreeBSD).
 - Review (P1-M2): the persona's files group is given to the process for
   this launch only (`AppRun::grant_groups`, passed in jaild's exec groups),
   never written to group(5), so it ends with the grant. `home-files`

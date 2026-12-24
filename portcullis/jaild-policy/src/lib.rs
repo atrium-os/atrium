@@ -1529,17 +1529,14 @@ pub struct AppsPolicy {
     /// And read-write (or read-only).
     #[serde(default)]
     pub class_rw_subtrees:         Vec<String>,
-    /// The apps (by id) an app jail may mount one of the person's own
-    /// folders into read-write (photos.md P1-M1): the file manager. Any
-    /// other app gets them read-only, or not at all.
+    /// The apps (by id) whose jail may mount the person's own folders
+    /// read-write (photos.md P1-M1): the file manager. Any other app jail
+    /// mounts nothing under the owner's home read-write but its own app
+    /// folders.
     #[serde(default)]
     pub files_writers:             Vec<String>,
 }
 
-/// The person's own folders under a home (homes.md §2) and the personas'
-/// (`.atrium/personas`), which only `AppsPolicy::files_writers` mount
-/// read-write.
-pub const PERSON_FOLDERS: &[&str] = &["Documents", "Downloads", "Pictures", "Music", "Videos", ".atrium/personas"];
 
 impl Policy {
     pub fn load(path: impl AsRef<Path>) -> Result<Self, PolicyError> {

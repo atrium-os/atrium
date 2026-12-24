@@ -598,24 +598,38 @@ fn validate_arca_setup(req: &CreateJailRequest, policy: &Policy) -> Result<(), J
     Ok(())
 }
 
-/// An app jail mounts one of its owner's own folders read-write only when
-/// it is the file manager (photos.md P1-M1). An app given a files group to
-/// read one folder (Pictures) would otherwise write the others through any
-/// read-write mount under the home.
+/// An app jail mounts nothing under its owner's home read-write but its
+/// own app folders (`~/.atrium/apps/`, `~/.atrium/persona-apps/`: overlays,
+/// pane data, recovery stores, all root-made), unless it is the file
+/// manager (`apps.files_writers`; photos.md P1-M1). The person's folders,
+/// named or not (~/Projects), stay read-only to every other app, so a files
+/// group given to read Pictures can never write through a later mount. The
+/// source is judged after resolving links where it exists, with no `.` or
+/// `..` in it.
 fn validate_person_folders(req: &CreateJailRequest, policy: &Policy) -> Result<(), JaildError> {
     let Some(crate::protocol::JailClass::App { owner, app_id, .. }) = &req.class else { return Ok(()) };
     if policy.apps.files_writers.iter().any(|a| a == app_id) {
         return Ok(());
     }
     for m in req.mounts.iter().filter(|m| matches!(m.kind, MountKind::RwNullfs)) {
-        let src = std::path::Path::new(&m.source);
+        let refuse = || deny("apps.person_folder_rw", format!("{app_id} may not mount {} read-write", m.source));
+        if m.source.split('/').any(|c| c == "." || c == "..") {
+            return refuse();
+        }
+        let src = match std::fs::canonicalize(&m.source) {
+            Ok(p) => p,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::path::PathBuf::from(&m.source),
+            Err(_) => return refuse(),
+        };
         for home in [format!("/home/{owner}"), format!("/usr/home/{owner}")] {
-            for f in jaild_policy::PERSON_FOLDERS {
-                let dir = std::path::Path::new(&home).join(f);
-                // In it, or above it (the home itself).
-                if src.starts_with(&dir) || (dir.starts_with(src) && src.starts_with(&home)) {
-                    return deny("apps.person_folder_rw", format!("{app_id} may not mount {} read-write", m.source));
-                }
+            let home = std::path::Path::new(&home);
+            let own = [".atrium/apps", ".atrium/persona-apps"].iter().any(|d| {
+                let d = home.join(d);
+                src.starts_with(&d) && src != d
+            });
+            // In the home, or above it.
+            if (src.starts_with(home) || home.starts_with(&src)) && !own {
+                return refuse();
             }
         }
     }
@@ -3317,6 +3331,13 @@ mod tests {
             ("/home/alice/.atrium/personas/work/Pictures", MountKind::RwNullfs, false),
             ("/home/alice", MountKind::RwNullfs, false),
             ("/home/alice/.atrium/apps/org.example.sheets", MountKind::RwNullfs, true),
+            ("/home/alice/.atrium/apps/.pane-data/org.example.sheets", MountKind::RwNullfs, true),
+            ("/home/alice/.atrium/persona-apps/work/org.example.sheets", MountKind::RwNullfs, true),
+            ("/home/alice/.atrium/apps", MountKind::RwNullfs, false),
+            ("/home/alice/Projects", MountKind::RwNullfs, false),
+            ("/home/alice/.atrium/apps/../../Projects", MountKind::RwNullfs, false),
+            ("/home/alice/.atrium/workspaces/w/work", MountKind::RwNullfs, false),
+            ("/home", MountKind::RwNullfs, false),
             ("/home/bob/Documents", MountKind::RwNullfs, true),
         ] {
             let mut r = app_req(2001, vec![3001]);
