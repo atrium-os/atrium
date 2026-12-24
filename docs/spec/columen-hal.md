@@ -4515,6 +4515,10 @@ Kernel spec §6.1.2 "As built by the traps", core spec §4h.
   a receive that asks, an answer with no caller, a receive and a call that end
   at their deadlines), `other-core-call-answered` (100 calls to a server on
   another core) and `endpoint-deleted`. Smoke boot 190 checks.
+- Under KVM (4035f86, the box, three runs, 190 of 190 each;
+  `committed-4035f86/`): the four cases pass in every image that runs the
+  program, with the server on the caller's core and on another. The box was
+  loaded (about 5), so no timing is taken from these runs.
 
 ## 11. How it is checked
 
