@@ -1265,3 +1265,30 @@ left the flag set doesn't leave the verb open.
   the old machine still runs and adopts the same disk, two writers share one
   group. Say what happens then, or have restore mark the old machine's
   adoption as retired on the disk.
+
+## B4d: the Arca store on the backup disk (backup.md §15.13, 4075228bd), 2026-12-24
+
+- **B4d-M1 (Medium).** The blob copies `header` raw. On a machine without
+  a TPM, `hdr_master` is wrapped by the root key = Argon2id(passcode,
+  salt) (`arca-store/src/root.rs`). Today, the only things keeping that
+  wrap from an offline guess on a lost backup disk are that the salt is in
+  Vestibulum's state and the parameters are high. A salt is not designed as
+  a secret, and the wrap opens every item. Personas with their own secret
+  likely have the same exposure. Fix: answer (a) with "raw groups, rebuilt
+  header". GK_STORE writes a header that carries only the recovery-key
+  wraps, the rollback counter and the auth record, and no wrap derived from
+  a passcode or sealed to a TPM. V_CREATE already re-wraps under the new
+  root. Test: the blob's header has no `hdr_master` root wrap, and opening
+  it needs the recovery key.
+- **B4d-L1 (Low).** A rollback here is worse than one for the names: an
+  older store brings back items the person deleted or rotated, and
+  recipients they Forgot. Setup should take the highest counter across the
+  disks attached, show the date, and say "items changed after <date> are
+  not in it". The spec should also say that Forget does not reach a
+  backup disk until the next copy pass.
+- **B4d-L2 (Low).** For (c), a 16 MiB cap is fine if a store over the cap
+  makes GK_STORE refuse, never truncate. horreumd should then show
+  "Passwords and keys were not copied (too large)" on the Backup page.
+- (b) Don't refuse while a persona is locked: its groups stay sealed in
+  the copy. Do record in the blob which personas have their own secret,
+  so setup can say they come back locked.
