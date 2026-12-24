@@ -19,7 +19,7 @@ use columen_arch_x86_64::{Core, Direct, Io};
 use columen_core::Header;
 use columen_hal::alike::Likeness;
 use columen_hal::apic;
-use columen_hal::descriptors::{vector, Early, Frame};
+use columen_hal::descriptors::{flag, vector, Early, Frame};
 use columen_hal::features::control::Registers;
 use columen_hal::lock::{Lost, Patience};
 use columen_hal::registers;
@@ -240,6 +240,10 @@ struct Local {
     /// of a short one was not the kernel's.
     #[cfg(feature = "test")]
     held_work: (u64, u32),
+    /// The entries from the program that it made with its flag for
+    /// reaching program memory set: calls, faults, interrupts.
+    #[cfg(feature = "test")]
+    open: [u32; 3],
     /// Where the test image's program goes on after the fault it
     /// said it would make.
     #[cfg(feature = "test")]
@@ -692,6 +696,8 @@ fn own(core: Core, wake: &'static Wake) -> Option<&'static mut Local> {
                     held_by: (0, 0),
                     #[cfg(feature = "test")]
                     held_work: (0, 0),
+                    #[cfg(feature = "test")]
+                    open: [0; 3],
                     #[cfg(feature = "test")]
                     expected: None,
                     #[cfg(feature = "test")]
@@ -1342,6 +1348,8 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
                 #[cfg(feature = "test")]
                 held_work: (0, 0),
                 #[cfg(feature = "test")]
+                open: [0; 3],
+                #[cfg(feature = "test")]
                 expected: None,
                 #[cfg(feature = "test")]
                 asked: None,
@@ -1599,6 +1607,25 @@ fn user(
     // loaded.
     if local.facts.page_of(local.number) != Some(exchanged) {
         return Err("the base the call entry exchanges is not the kernel's");
+    }
+    // Nor with the program's flags for the direction of strings or
+    // for reaching program memory, whichever way it came in and
+    // whatever the program had set (review finding C-R-2).
+    if local.hw.cpu().flags() & (flag::DIRECTION | flag::ALIGNMENT_CHECK) != 0 {
+        return Err("the kernel was entered with a flag of the program's it must not run with");
+    }
+    // A test image counts the entries the program made with that
+    // flag set, by their kind.
+    #[cfg(feature = "test")]
+    if frame.rflags & flag::ALIGNMENT_CHECK != 0 {
+        let kind = match entry {
+            Entry::Call => 0,
+            Entry::Fault { .. } => 1,
+            Entry::Interrupt(_) => 2,
+        };
+        if let Some(n) = local.open.get_mut(kind) {
+            *n = n.saturating_add(1);
+        }
     }
     // Everything from here to the way out is done with the lock.
     #[cfg(feature = "test")]
@@ -1980,6 +2007,15 @@ fn finish(local: &mut Local) -> ! {
         serial.text(" bytes and looked for other cores' answers ");
         serial.decimal(u64::from(local.held_work.1));
         serial.text(" times\n");
+        serial.text("columen: TEST the program had its flag for reaching its memory set at ");
+        for (n, what) in local
+            .open
+            .iter()
+            .zip([" calls, ", " faults and ", " interrupts\n"])
+        {
+            serial.decimal(u64::from(*n));
+            serial.text(what);
+        }
         if let Some(answered) = answered {
             serial.text("columen: TEST ");
             serial.decimal(u64::from(local.waited));

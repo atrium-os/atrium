@@ -1096,9 +1096,9 @@ timer's vector, the vector its cores send each other, or a device's.
 
 Which exceptions a program can cause, on this kernel as it sets the processor up:
 0 by a division; 1 by the trap flag; 6; 12 by a stack pointer at no address;
-13; 14; 16 and 19 by unmasking floating-point exceptions; 17 only if the loader
-left alignment checking on in CR0, which the kernel neither sets nor clears
-(open, Low). Never from a program in 64-bit mode here: 3, 4 and 5 (their
+13; 14; 16 and 19 by unmasking floating-point exceptions. Never from a program
+in 64-bit mode here: 17 (the kernel insists that alignment checking is off in
+CR0, so a program's flag for it does nothing); 3, 4 and 5 (their
 instructions are refused or do not exist), 7 (the kernel switches extended
 state eagerly), 10 and 11 (no task switch, no segment that is not present), 21
 (no shadow stack or branch tracking is turned on), 30. Their kinds are in the

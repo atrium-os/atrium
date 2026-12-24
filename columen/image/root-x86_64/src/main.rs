@@ -320,6 +320,14 @@ mod test {
     // it counts in the word its stack register points at, for as
     // long as it runs. It uses no stack and makes no call.
     core::arch::global_asm!(
+        // The same begun with the flag set that would open program
+        // memory to a kernel that kept it (bit 18; the two words
+        // under the count are the thread's own).
+        ".global columen_test_count_open",
+        "columen_test_count_open:",
+        "pushfq",
+        "bts qword ptr [rsp], 18",
+        "popfq",
         ".global columen_test_count",
         "columen_test_count:",
         "2:",
@@ -511,6 +519,7 @@ mod test {
     extern "C" {
         /// The code above, only ever named for its address.
         fn columen_test_count();
+        fn columen_test_count_open();
         fn columen_test_waits();
         fn columen_test_signals();
         fn columen_test_times_out();
@@ -554,6 +563,9 @@ mod test {
     /// The trap flag and the nested-task flag.
     const TRAP_FLAG: u64 = 1 << 8;
     const NESTED_TASK: u64 = 1 << 14;
+    /// The alignment flag, which is also the one that opens program
+    /// memory to a kernel that has that guarded.
+    const ALIGNMENT: u64 = 1 << 18;
     /// What the trap register has when no fault came.
     const NONE: u64 = 0xffff;
 
@@ -718,13 +730,15 @@ mod test {
         (status, after)
     }
 
-    /// A call made with the nested-task flag set, and the flags
-    /// after it.
-    fn flag_kept(kernel: Kernel) -> (u64, u64) {
+    /// A call made with a flag set that a program may set and that
+    /// does nothing to it, and the flags after it.
+    fn flag_kept(kernel: Kernel, flag: u64) -> (u64, u64) {
         let (status, flags): (u64, u64);
-        // SAFETY: as in `Kernel::trap`. The flag means nothing to a
-        // program in 64-bit mode but for an `IRETQ` of its own, and
-        // is clear again afterwards; what is pushed is popped.
+        // SAFETY: as in `Kernel::trap`. The flag is the nested-task
+        // one, which means nothing to a program in 64-bit mode but
+        // for an `IRETQ` of its own, or the alignment one, which
+        // the kernel has without effect; it is clear again
+        // afterwards, and what is pushed is popped.
         unsafe {
             asm!(
                 "pushfq",
@@ -734,9 +748,10 @@ mod test {
                 "call {page}",
                 "pushfq",
                 "mov {flags}, [rsp]",
-                "btr qword ptr [rsp], 14",
+                "and qword ptr [rsp], {clear}",
                 "popfq",
-                flag = const NESTED_TASK,
+                flag = in(reg) flag,
+                clear = in(reg) !flag,
                 yield_ = const Trap::Yield.raw(),
                 page = in(reg) kernel.page,
                 flags = out(reg) flags,
@@ -1694,12 +1709,34 @@ mod test {
             [status, after, 0],
         );
 
-        let (status, flags) = flag_kept(kernel);
+        let (status, flags) = flag_kept(kernel, NESTED_TASK);
         result(
             kernel,
             "call-with-nested-task-flag",
             ok(status) && flags & NESTED_TASK != 0,
             [status, flags, 0],
+        );
+
+        // The flag that would open program memory to a kernel that
+        // ran with it (review finding C-R-2): a call and a fault
+        // made with it set. The program keeps it over the call; the
+        // kernel stops the machine if it finds itself with it, and
+        // a test image says how many such entries there were.
+        let (status, flags) = flag_kept(kernel, ALIGNMENT);
+        let fault = probe!(
+            kernel,
+            ["pushfq", "bts qword ptr [rsp], 18", "popfq", "mov rcx, [{at}]"]
+                then ["pushfq", "btr qword ptr [rsp], 18", "popfq"],
+            at = KERNELS,
+        );
+        let refused = [(14, 5, KERNELS), (14, 4, KERNELS)];
+        result(
+            kernel,
+            "entries-with-access-flag",
+            ok(status)
+                && flags & ALIGNMENT != 0
+                && refused.contains(&(fault.code, fault.error, fault.address)),
+            [status, flags, fault.code],
         );
 
         // A read from user mode, of a page that is there or is not.
@@ -2225,7 +2262,9 @@ mod test {
         let spun = |words: &[AtomicU64; 16]| words.get(8).map_or(0, |w| w.load(Ordering::Relaxed));
         let words = block_of(0);
         let none = spun(&words);
-        let begun = begin(kernel, here, begins_at(columen_test_count), &words);
+        // It runs with the flag that would open program memory to a
+        // kernel that kept it, so the timer's interrupt finds it set.
+        let begun = begin(kernel, here, begins_at(columen_test_count_open), &words);
         let before = now();
         let first = yields(kernel);
         let away = now().wrapping_sub(before);
