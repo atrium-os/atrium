@@ -124,6 +124,10 @@ pub enum Wait {
         into: NamedSlots,
         /// What it accepts.
         accept: Accept,
+        /// The notification it listens to meanwhile, which holds it
+        /// as its one waiter, and the receiver's capability to it
+        /// (kernel spec §6.3a).
+        also: Option<((ObjId, u64), Named)>,
     },
     /// In a call, delivered: held by the receiver's Reply object.
     Answering {
@@ -242,9 +246,59 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// End the thread's wait, if it has one, from outside: it leaves its
     /// queue, and a Reply object that held it holds nothing. One step.
     pub(crate) fn cancel_wait(&mut self, thread: ObjId, why: Error) -> Result<(), Error> {
+        self.end_wait(thread, Err(why))
+    }
+
+    /// A thread that waits to receive listens to no notification any
+    /// more: the place it had there is free. Its receive goes on.
+    pub(crate) fn stop_listening(&mut self, thread: ObjId) -> Result<(), Error> {
+        let t = *self.obj(thread)?;
+        let Some(Wait::Receiving {
+            ep,
+            since,
+            at,
+            by,
+            reply,
+            into,
+            accept,
+            also: Some((notification, _)),
+        }) = t.wait
+        else {
+            return Ok(());
+        };
+        let n = self.obj_mut(notification.0)?;
+        if n.kind != Some(Kind::Notification)
+            || n.born != notification.1
+            || n.holds != Some((thread, t.born))
+        {
+            return Err(Error::Internal);
+        }
+        n.holds = None;
+        self.obj_mut(thread)?.wait = Some(Wait::Receiving {
+            ep,
+            since,
+            at,
+            by,
+            reply,
+            into,
+            accept,
+            also: None,
+        });
+        Ok(())
+    }
+
+    /// The thread's wait ends with this answer: what held it lets it
+    /// go, and it may run. A fault's wait has no answer whatever is
+    /// given.
+    pub(crate) fn end_wait(
+        &mut self,
+        thread: ObjId,
+        answer: Result<u64, Error>,
+    ) -> Result<(), Error> {
         let Some(wait) = self.obj(thread)?.wait else {
             return Ok(());
         };
+        self.stop_listening(thread)?;
         if let Wait::Receiving { reply, .. } | Wait::Answering { reply, .. } = wait {
             let born = self.obj(thread)?.born;
             let r = self.obj_mut(reply.0)?;
@@ -274,7 +328,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let t = self.obj_mut(thread)?;
         t.wait = None;
         t.until = None;
-        t.answer = (!fault).then_some(Err(why));
+        t.answer = (!fault).then_some(answer);
         self.woke(thread)?;
         Ok(())
     }
@@ -664,6 +718,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                     Err(e) if sent && e != Error::Internal => return Ok(Progress::Preempted),
                     done => done?,
                 }
+                self.stop_listening(receiver)?;
                 let r = self.obj_mut(receiver)?;
                 r.wait = None;
                 r.until = None;
@@ -830,6 +885,37 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         self.recv_named(receiver, caps, (slots, accept), (budget, until))
     }
 
+    /// The notification a receiver listens to, by the address it was
+    /// bound with: the capability must be a notification's with the
+    /// read right, its memory not being taken back, and its one
+    /// place not another thread's that can still be served.
+    fn listens_at(
+        &self,
+        receiver: ObjId,
+        addr: SlotAddr,
+    ) -> Result<((ObjId, u64), Named), Error> {
+        let root = self.thread_root(receiver).ok_or(Error::NotConfigured)?;
+        let named = self.name(root, addr);
+        let slot = self.resolve(root, addr, Reach::Use)?;
+        let cap = self.cap(slot)?.ok_or(Error::EmptySlot)?;
+        if cap.kind != Kind::Notification {
+            return Err(Error::WrongKind);
+        }
+        if !cap.rights.contains(Rights::READ) {
+            return Err(Error::NoRights);
+        }
+        let n = *self.obj(cap.obj)?;
+        if n.signalled == 0 {
+            self.may_wait_at(cap.obj)?;
+            if let Some((held, _)) = n.holds {
+                if self.waiter_fit(self.waits_by(held)?, cap.obj).is_ok() {
+                    return Err(Error::AlreadyBound);
+                }
+            }
+        }
+        Ok(((cap.obj, n.born), named))
+    }
+
     fn recv_named(
         &mut self,
         receiver: ObjId,
@@ -860,6 +946,21 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         self.may_wait_at(rcap.obj)?;
         let ep = (rcap.obj, self.obj(rcap.obj)?.born);
         let reply = (pcap.obj, robj.born);
+        // The notification the receiver also listens to (kernel spec
+        // §6.3a) is found by its address now. Bits that are there
+        // are the answer, before any caller: nothing else changes.
+        let listens = match self.obj(receiver)?.bound_at {
+            Some(addr) => Some(self.listens_at(receiver, addr)?),
+            None => None,
+        };
+        if let Some((n, _)) = listens {
+            let word = self.obj(n.0)?.signalled;
+            if word != 0 {
+                self.obj_mut(n.0)?.signalled = 0;
+                self.obj_mut(receiver)?.answer = Some(Ok(word));
+                return Ok(Progress::Done);
+            }
+        }
         // Each turn takes one caller out of the queue, so the number of
         // objects bounds the loop.
         for _ in 0..OBJS {
@@ -927,8 +1028,22 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if until <= self.time {
             return Err(Error::TimedOut);
         }
+        // The waiter's place at the notification: whoever has it and
+        // can no longer be served is sent away now, as a thread that
+        // comes to wait there would send it (review finding C-N-1).
+        if let Some((n, _)) = listens {
+            if let Some((held, _)) = self.obj(n.0)?.holds {
+                let theirs = self.waits_by(held)?;
+                if let Err(why) = self.waiter_fit(theirs, n.0) {
+                    self.cancel_wait(held, why)?;
+                }
+            }
+        }
         self.give_up(receiver)?;
         let since = self.stamp()?;
+        if let Some((n, _)) = listens {
+            self.obj_mut(n.0)?.holds = Some((receiver, born));
+        }
         let t = self.obj_mut(receiver)?;
         t.wait = Some(Wait::Receiving {
             ep,
@@ -938,6 +1053,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             reply,
             into,
             accept,
+            also: listens,
         });
         t.answer = None;
         self.obj_mut(reply.0)?.holds = Some((receiver, born));
@@ -1118,6 +1234,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             done => done?,
         }
         self.obj_mut(reply.0)?.holds = None;
+        self.stop_listening(receiver)?;
         let r = self.obj_mut(receiver)?;
         r.wait = None;
         r.until = None;
