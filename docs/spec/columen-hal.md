@@ -4187,6 +4187,21 @@ left out as before.
   hypervisor may take the processor away in the middle of one). No round that
   agrees, a timer that does not count, or a counter whose own rate is not
   known: the boot stops (`Stopped::NoTimer`). Never a guess.
+- **A count of what came early.** Each core counts the interrupts of its
+  timer that came before every count the timer had been set for since it last
+  fired (`FLOOR` and `EARLY` in the core's block, `Kernel::early`; the
+  earliest since the last fire, since an interrupt of a timer set earlier may
+  be on its way when the timer is set later). A timer that runs faster than
+  the kernel believes shows there and nowhere else: a budget's timer that
+  finds some of the budget left (§10y) fires at its count and is not counted.
+  The test image says the sum as it ends, and the boot test wants nought, in
+  every image. Its control: with half the measured rate planted, the image
+  with the timer that counts down says 8 and three of its tests fail (on the
+  software machine). With the lowest of the three rates planted it says
+  nought: three rates within one part in 1024 are early by less than the
+  kernel takes to read the counter after the interrupt, so the count shows a
+  wrong rate and not the spread of a right one. A count more than the
+  register holds ahead (below) would be counted too; no test waits a minute.
 - **Setting it.** `Machine::timer` reads the counter, takes what lies between
   now and the count that is meant, and writes `once_count`: that times the
   rate, rounded up and one more, so that the interrupt comes at the count or

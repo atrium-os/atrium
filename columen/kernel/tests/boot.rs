@@ -5392,10 +5392,14 @@ mod first_cell {
         assert_eq!(told(&w, 1), [(0x6e0, 5000)]);
         // The timer fires early (a count that was set before): the
         // look ends nothing and sets it again.
+        assert_eq!(w.b.kernel.early(0), Ok(0));
         NOW.with(|now| now.set(4999));
         let (went, _) = w.enter(Entry::Interrupt(0xf1), ENTRY, &[], |_| panic!());
         assert_eq!(went, Went::Back);
         assert_eq!(w.b.kernel.can_run(second), Ok(false));
+        // It came before every count the timer was set for since it
+        // last fired, and is counted: a timer at a wrong rate shows.
+        assert_eq!(w.b.kernel.early(0), Ok(1));
         assert_eq!(told(&w, 2), [(0x6e0, 5000), (0x80b, 0)]);
         // At its count the wait ends, the thread is ready behind the
         // one that runs, and no timer is set: nothing is left.
@@ -5406,6 +5410,7 @@ mod first_cell {
         assert_eq!(w.b.kernel.can_run(second), Ok(true));
         assert_eq!(told(&w, 1), [(0x80b, 0)]);
         assert_eq!(w.b.kernel.armed(0), Ok(None));
+        assert_eq!(w.b.kernel.early(0), Ok(1));
         let (went, _) = trap(&mut w, Trap::Yield, 0);
         assert_eq!(went, Went::Back);
         assert_eq!(on(&w), Some(second));
