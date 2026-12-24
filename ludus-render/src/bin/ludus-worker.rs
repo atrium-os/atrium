@@ -16,6 +16,15 @@
 //! binds that token to the owner's window. Each frame then goes to that
 //! window (ludus_render::display).
 //!
+//! Started by limend as the `scene` role (limen.md), the same standard
+//! output is the private channel to the game that asked, and standard input
+//! is limend's. The game opens with `SCENE <token> <generation> <scene
+//! bytes> <assets|none> <WIDTHxHEIGHT>` in place of `START`, and passes its
+//! assets directory the same way. The compositor connection comes from
+//! limend, the window is announced to limend, and after `READY` the scene
+//! contract runs on that same channel. The scene limit a game names is
+//! capped at [`GAME_SCENE_LIMIT`].
+//!
 //! `--shaders` is the directory `shaders/build.sh` wrote its `.spv` files
 //! to. `--dump-last` writes the last presented frame when the owner quits:
 //! width and height as `u32`s, then four little-endian `f32`s a pixel.
@@ -58,7 +67,16 @@ struct Start {
     display: Option<OwnedFd>,
     /// The frame's size, when the supervisor names one for the display.
     extent: Option<(u32, u32)>,
+    /// Started for a game through limend: the channel that said so carries
+    /// the scene too, and limend's is standard input.
+    embedded: bool,
 }
+
+/// The most scene a game may ask its worker to hold. A supervisor's own
+/// figure is taken as given; a game's is a request.
+const GAME_SCENE_LIMIT: usize = 256 << 20;
+/// The largest side of a frame a game may ask for.
+const GAME_EXTENT_LIMIT: u32 = 4096;
 
 /// How long the supervisor may take over each step of the start.
 const START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
@@ -85,20 +103,31 @@ fn start_from(mut control: &UnixStream) -> io::Result<Start> {
     }
     let line = std::str::from_utf8(&line).map_err(|_| err("start line is not text"))?;
     let words: Vec<&str> = line.split(' ').collect();
+    let mut embedded = false;
     let (token, generation, grant, assets, display) = match words.as_slice() {
         ["START", token, generation, grant, assets] => (token, generation, grant, assets, None),
         ["START", token, generation, grant, assets, "display", extent] => {
             let size = extent.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
             (token, generation, grant, assets, Some(size.ok_or(err("bad display extent"))?))
         }
-        _ => return Err(err("expected START")),
+        ["SCENE", token, generation, grant, assets, extent] => {
+            let size: Option<(u32, u32)> =
+                extent.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
+            let size = size
+                .filter(|&(w, h)| (1..=GAME_EXTENT_LIMIT).contains(&w) && (1..=GAME_EXTENT_LIMIT).contains(&h))
+                .ok_or(err("bad scene extent"))?;
+            embedded = true;
+            (token, generation, grant, assets, Some(size))
+        }
+        _ => return Err(err("expected START or SCENE")),
     };
     if token.len() != 32 || !token.bytes().all(|c| c.is_ascii_hexdigit()) {
         return Err(err("bad token"));
     }
     let token = u128::from_str_radix(token, 16).map_err(|_| err("bad token"))?.to_be_bytes();
     let generation = generation.parse().map_err(|_| err("bad generation"))?;
-    let grant = grant.parse().map_err(|_| err("bad scene limit"))?;
+    let grant: usize = grant.parse().map_err(|_| err("bad scene limit"))?;
+    let grant = if embedded { grant.min(GAME_SCENE_LIMIT) } else { grant };
     let assets = match *assets {
         "none" => None,
         "assets" => {
@@ -109,13 +138,50 @@ fn start_from(mut control: &UnixStream) -> io::Result<Start> {
     };
     let extent: Option<(u32, u32)> = display;
     let display = match extent {
+        Some(_) if embedded => None,
         Some(_) => {
             control.write_all(b"SEND_DISPLAY\n")?;
             Some(atrium_fdpass::recv_fd(control.as_raw_fd())?)
         }
         None => None,
     };
-    Ok(Start { token, generation, grant, assets, display, extent })
+    Ok(Start { token, generation, grant, assets, display, extent, embedded })
+}
+
+fn limen_err(e: limen::client::Error) -> io::Error {
+    io::Error::other(format!("limend: {e:?}"))
+}
+
+/// The worker's place under limend: take the compositor connection it
+/// hands over first, and wait for the embed this worker was started for.
+fn attached() -> io::Result<(limen::client::Child, limen::proto::EmbedId, UnixStream)> {
+    use limen::proto::ChildEvent;
+    let (mut child, compositor) = limen::client::Child::embedded().map_err(limen_err)?;
+    let until = std::time::Instant::now() + START_TIMEOUT;
+    loop {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "limend attached no scene"));
+        }
+        match child.poll(left).map_err(limen_err)? {
+            Some(ChildEvent::Attach { embed, role, .. }) if role == "scene" => return Ok((child, embed, compositor)),
+            Some(ChildEvent::Attach { .. }) => return Err(err("limend attached another role")),
+            _ => {}
+        }
+    }
+}
+
+/// Watch limend's channel for the rest of the worker's life: when the embed
+/// is detached or limend is gone, there is nobody to draw for.
+fn leave_with(mut child: limen::client::Child, embed: limen::proto::EmbedId) {
+    use limen::proto::ChildEvent;
+    std::thread::spawn(move || loop {
+        match child.poll(std::time::Duration::from_secs(3600)) {
+            Ok(Some(ChildEvent::Detaching { embed: gone })) if gone == embed => std::process::exit(0),
+            Ok(_) => {}
+            Err(_) => std::process::exit(0),
+        }
+    });
 }
 
 fn main() -> io::Result<()> {
@@ -186,10 +252,11 @@ fn main() -> io::Result<()> {
                 assets,
                 display: None,
                 extent: None,
+                embedded: false,
             }
         }
     };
-    let Start { token, generation, grant, assets, display, extent } = start;
+    let Start { token, generation, grant, assets, display, extent, embedded } = start;
     let (width, height) = match opts.get("--extent") {
         None => extent.unwrap_or((1280, 720)),
         Some(extent) => {
@@ -232,6 +299,13 @@ fn main() -> io::Result<()> {
     };
     eprintln!("ludus-worker: adapter: {adapter}");
     let mut display = match display {
+        None if embedded => {
+            let (mut child, embed, compositor) = attached()?;
+            let (display, window) = Display::open(compositor, width, height, generation)?;
+            child.ready(embed, window).map_err(limen_err)?;
+            leave_with(child, embed);
+            Some(display)
+        }
         None => None,
         Some(socket) => {
             let (display, embed) = Display::open(UnixStream::from(socket), width, height, generation)?;
@@ -244,7 +318,15 @@ fn main() -> io::Result<()> {
     if let Some(mut control) = supervised.as_ref() {
         writeln!(control, "READY {adapter}")?;
     }
-    let stream = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
+    let stream = match (&supervised, embedded) {
+        (Some(wire), true) => {
+            // The start's timeouts were for the start.
+            wire.set_read_timeout(None)?;
+            wire.set_write_timeout(None)?;
+            wire.try_clone()?
+        }
+        _ => UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?),
+    };
     let mut last: Option<Vec<[f32; 4]>> = None;
     let keep = opts.contains_key("--dump-last");
     serve(stream, Config { token, generation, grant, assets }, &mut renderer, |_, frame| {

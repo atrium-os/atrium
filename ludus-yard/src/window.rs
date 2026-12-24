@@ -87,6 +87,18 @@ impl Window {
         Ok(())
     }
 
+    /// The scene's size, in logical points.
+    pub fn scene(&self) -> (u32, u32) {
+        self.scene
+    }
+
+    /// Where the scene goes in this window, in the window's surface pixels.
+    pub fn scene_rect(&self) -> [f32; 4] {
+        let k = self.display.window_scale(self.id);
+        // Sizes are at most a few thousand, exact in an f32.
+        [SCENE_AT.0 * k, SCENE_AT.1 * k, self.scene.0 as f32 * k, self.scene.1 as f32 * k]
+    }
+
     /// Take what the compositor has sent, without waiting. At most 256
     /// events a look; the rest wait for the next.
     pub fn happened(&mut self) -> Result<Happened, String> {
