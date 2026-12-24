@@ -128,6 +128,11 @@ anything the validator does not know is refused.
 - `run_one_jail`, `create_persistent` and `remove_persistent` call jaild.
   They wait on the procdesc jaild returns, as `launch_session_component`
   already does, with the caller's stdio passed as `ExecSpec { stdio: true }`.
+- A `CreateJail` for a persistent name jaild still has a record of, whose
+  jail the kernel no longer has (a `jail -r` behind jaild's back, a crash),
+  releases that record's rctl rules, network and mounts by name (never by
+  its old jid, which the kernel may have reused) and goes on; a name whose
+  jail still exists is refused `name.duplicate`.
 - The `jail_attach` sites call `ExecInJail`. portcullisd no longer forks
   into jails.
 - When the last caller is gone, `render_jail_conf`, `write_jail_conf` and

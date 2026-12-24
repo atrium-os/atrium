@@ -862,6 +862,32 @@ struct CreateOutcome {
 /// Handle a RemoveJail request. Cleans up any associated lo0
 /// alias regardless of whether the kernel jail still exists.
 /// Idempotent: missing jid/name/jail/alias all fold to Ok.
+/// A persistent record whose jail the kernel no longer has (removed behind
+/// jaild's back, or gone with a crash): release what it held (rctl rules,
+/// its network, mounts) and drop it, so the name can be made again. Its jid
+/// is cleared first, so nothing is removed by a number the kernel may have
+/// given another jail since; the kernel is asked by name only.
+fn forget_vanished(name: &str, state: &mut PersistentState, state_path: &Path) -> Result<(), JaildError> {
+    let mut left = state.jails.iter().filter(|r| r.name == name).count();
+    while left > 0 && state.has_name(name) {
+        for r in state.jails.iter_mut().filter(|r| r.name == name) {
+            r.jid = 0;
+        }
+        warn!("jaild: {name}: the kernel has no such jail; dropping the record it outlived");
+        match handle_remove(None, Some(name.to_string()), false, state, state_path).0 {
+            Response::Ok => {}
+            other => {
+                return Err(JaildError::PolicyViolation {
+                    rule:   "name.duplicate",
+                    detail: format!("{name:?}'s jail is gone but its record could not be released: {other:?}"),
+                });
+            }
+        }
+        left -= 1;
+    }
+    Ok(())
+}
+
 fn handle_remove(
     jid:        Option<i32>,
     name:       Option<String>,
@@ -1081,6 +1107,9 @@ fn handle_create(
      * name anyway, but its error is less helpful than ours.)
      * Exec'd jails skip this — they share a name across many
      * launches, none of which we track. */
+    if req.exec.is_none() && state.has_name(&req.name) && !dry_run && ffi::jail_id_by_name(&req.name).is_none() {
+        forget_vanished(&req.name, state, state_path)?;
+    }
     if req.exec.is_none() && state.has_name(&req.name) {
         return Err(JaildError::PolicyViolation {
             rule:   "name.duplicate",
