@@ -4123,8 +4123,21 @@ Review of 2de36fe (no High). Asked for and built:
     closed for the worlds without cores.** Owed (Low): in the
     worlds with cores the hardware stand-in records the words
     `deliver` writes and compares them with the tag expected for
-    that thread. To be built with the message buffer, whose design
-    note is kernel spec §6.1.3 (not reviewed).
+    that thread. **Built (not reviewed):** the stand-in notes for
+    every `deliver` the thread, whether the answer was an error,
+    and the words the thread object held; after each step they are
+    compared with what the harness says is due to that thread
+    (`after_step`). The walk with deadlines must see more answers
+    with words than it has worlds (226 in 150); four planted faults
+    found by that walk alone. The design note for the message
+    buffer is kernel spec §6.1.3, **reviewed 2026-12-24: nothing
+    High, go ahead**, with three points to build in: one frame as
+    the buffer of both sides (define and test), a copy in a single
+    pass that reads nothing back from the buffer (plant: the header
+    read again at the meeting), and ABI text that a caller keeps
+    its buffer while it waits. Answers: refuse and never cut short;
+    2 KiB under the lock is fine and is counted in the longest
+    hold; capability names in registers if they fit.
   - **Budgets in the kernel code (mine, 2026-12-23; not
     reviewed).** `docs/spec/columen-core.md` §4f. Words in the
     SchedContext's body and in each core's block; a context out

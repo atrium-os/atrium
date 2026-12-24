@@ -1148,6 +1148,10 @@ Kernel spec §6.1.2 "As built by the traps". In `core/src/wait.rs`.
   with its own, or no thread whose words went with its wait. Seven planted
   faults, six found; the seventh removed a line that did nothing (the caller's
   words were cleared twice at a meeting), and the line is gone.
+  In the worlds with cores nothing is read after a step, because a thread's
+  words go to its registers when its core takes it: there the hardware stand-in
+  notes what every `deliver` was given and the harness compares it with what is
+  due to that thread, an error with no words.
 
 ## 5. Order of building
 

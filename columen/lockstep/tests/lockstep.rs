@@ -474,6 +474,9 @@ struct World {
     /// made, which every message says of itself.
     carried: HashMap<u16, columen_core::Message>,
     messages: u64,
+    /// Among cores: the thread the calling core ran when the step
+    /// began, which is the caller or receiver of a thread's call.
+    actor: Option<ObjId>,
     /// Each endpoint's queue as it was last read: the endpoint's birth
     /// stamp, whether receivers waited, and the threads.
     queues: HashMap<u16, (u64, bool, Vec<u16>)>,
@@ -883,6 +886,7 @@ impl World {
             queues: HashMap::new(),
             carried: HashMap::new(),
             messages: 0,
+            actor: None,
             cored: None,
             used: HashSet::new(),
             place_of: HashMap::new(),
@@ -1982,9 +1986,27 @@ impl World {
     /// and must say the same.
     fn carry(&mut self, op: &Op, before: &S, tag: columen_core::Message) {
         let threads = self.threads();
+        let cored = self.cored.is_some();
+        let mut due = Vec::new();
         let mut next = self.carried.clone();
         next.retain(|t, _| threads.iter().any(|x| x.0 == *t));
-        let well = |w: &World, t: ObjId| w.model.answer(t).is_some_and(|r| r.is_ok());
+        // How a wait ended is the thread's answer; among cores a
+        // thread that was put on a core in the same step has taken
+        // it already, and the hardware saw which it was.
+        let handed: HashMap<u64, bool> = self.cored.as_deref().map_or_else(HashMap::new, |c| {
+            c.hw.delivered
+                .iter()
+                .map(|(at, well, _)| (*at, *well))
+                .collect()
+        });
+        let well = |w: &World, t: ObjId| match w.model.answer(t) {
+            Some(r) => r.is_ok(),
+            None => w
+                .headers
+                .get(&t.0)
+                .and_then(|h| handed.get(&h.at().raw()))
+                .is_some_and(|well| *well),
+        };
         // The caller a receive of this step met, if it met one.
         let met = threads.iter().copied().find(|t| {
             matches!(before.wait_of(*t), Some(Wait::Calling { .. }))
@@ -1997,7 +2019,12 @@ impl World {
             }
             match (b, a) {
                 (_, Some(Wait::Calling { .. })) => {
-                    assert!(matches!(op, Op::Call(c, ..) if *c == t), "{op:?}");
+                    let by = match op {
+                        Op::Call(c, ..) if !cored => Some(*c),
+                        Op::Call(..) | Op::CallUntil(..) => self.actor,
+                        _ => None,
+                    };
+                    assert_eq!(by, Some(t), "{op:?}");
                     next.insert(t.0, tag);
                     self.seen.words_queued += 1;
                 }
@@ -2005,13 +2032,18 @@ impl World {
                     next.remove(&t.0);
                 }
                 (Some(Wait::Receiving { .. }), None) if well(self, t) => {
-                    assert!(matches!(op, Op::Call(..) | Op::SendNow(..)), "{op:?}");
+                    assert!(
+                        matches!(op, Op::Call(..) | Op::CallUntil(..) | Op::SendNow(..)),
+                        "{op:?}"
+                    );
                     next.insert(t.0, tag);
+                    due.push(t);
                     self.seen.words_met += 1;
                 }
                 (Some(Wait::Answering { .. }), None) if well(self, t) => {
                     assert!(matches!(op, Op::Reply(..)), "{op:?}");
                     next.insert(t.0, tag);
+                    due.push(t);
                     self.seen.words_answered += 1;
                 }
                 (Some(_), None) => {
@@ -2024,7 +2056,12 @@ impl World {
                 (_, Some(_)) | (None, None) => {}
             }
         }
-        if let (Op::Recv(t, ..), Some(caller)) = (op, met) {
+        let receiver = match op {
+            Op::Recv(t, ..) if !cored => Some(*t),
+            Op::Recv(..) | Op::RecvUntil(..) => self.actor,
+            _ => None,
+        };
+        if let (Some(t), Some(caller)) = (receiver.as_ref(), met) {
             if self.model.wait_of(*t).is_none() {
                 let words = self.carried.get(&caller.0).copied();
                 assert!(words.is_some(), "a queued caller without words: {op:?}");
@@ -2032,11 +2069,26 @@ impl World {
                     Some(words) => next.insert(t.0, words),
                     None => next.remove(&t.0),
                 };
+                due.push(*t);
                 self.seen.words_met += 1;
             }
         }
         self.carried = next;
-        if self.cored.is_some() {
+        if cored {
+            // Among cores a thread has its words in its registers
+            // when its core takes it: the hardware is told what to
+            // expect there, and of no thread that is gone.
+            let alive: HashSet<u64> = threads
+                .iter()
+                .filter_map(|t| Some(self.headers.get(&t.0)?.at().raw()))
+                .collect();
+            let owed: Vec<_> = due
+                .iter()
+                .filter_map(|t| Some((self.headers[&t.0].at().raw(), self.carried.remove(&t.0)?)))
+                .collect();
+            let hw = &mut self.cored.as_deref_mut().unwrap().hw;
+            hw.due.retain(|at, _| alive.contains(at));
+            hw.due.extend(owed);
             return;
         }
         for t in threads {
@@ -3240,6 +3292,19 @@ struct Hw {
     retime: [bool; CORES],
     /// Answers handed to a thread's registers as it was put on a core.
     answers: u64,
+    /// The words that are to come with a thread's next answer, by the
+    /// thread's header, as the harness has them from who met whom
+    /// (review finding C-IPC-2, among cores), and how many answers
+    /// came with words.
+    due: HashMap<u64, columen_core::Message>,
+    words: u64,
+    /// What `deliver` was asked to hand over since the last look: the
+    /// thread, whether its answer was no error, and the words its
+    /// object held for it. A thread that does not wait has its
+    /// answer in the step that makes the call, before the harness
+    /// has worked out what is due, so the two are compared after
+    /// the step.
+    delivered: Vec<(u64, bool, Option<columen_core::Message>)>,
     forgets: u64,
     forgets_that_dropped: u64,
     space_forgets: u64,
@@ -3739,14 +3804,17 @@ impl Hardware for Hw {
 
     fn deliver<M: Mem>(
         &mut self,
-        _: &M,
+        mem: &M,
         core: u32,
         thread: Header,
-        _: Result<u64, columen_abi::Error>,
+        answer: Result<u64, columen_abi::Error>,
     ) {
         // To the thread the core was just given.
         assert_eq!(self.registers[core as usize], Some(thread.at().raw()));
         self.answers += 1;
+        let has = thread.message(mem).unwrap();
+        self.delivered
+            .push((thread.at().raw(), answer.is_ok(), has));
     }
 
     fn registers_ok(_: &[u64]) -> bool {
@@ -3915,7 +3983,11 @@ impl World {
 
     /// The call as the joined model takes it and as the kernel does.
     /// `None` for what a world with cores does not do.
-    fn prepare(&self, op: &Op) -> Option<(KernelCall, KernelSide, Note)> {
+    fn prepare(
+        &self,
+        op: &Op,
+        tag: columen_core::Message,
+    ) -> Option<(KernelCall, KernelSide, Note)> {
         let done = |r: Result<(), Stop>| r.map(|()| CP::Done);
         Some(match op.clone() {
             Op::Retype {
@@ -4106,13 +4178,13 @@ impl World {
                     },
                     Box::new(move |k: &mut K, _: &mut Hw| {
                         let caller = k.current()?.ok_or(columen_abi::Error::NotConfigured)?;
-                        k.call(
+                        k.call_until(
                             caller,
                             addr(via),
                             &given,
-                            &[addr(into)],
-                            accepts(Accept::ANY),
+                            (&[addr(into)], accepts(Accept::ANY)),
                             budget,
+                            (columen_core::FOREVER, Some(tag)),
                         )
                     }),
                     Note::Nothing,
@@ -4159,7 +4231,7 @@ impl World {
                 (
                     KernelCall::Reply { reply, item },
                     Box::new(move |k: &mut K, _: &mut Hw| {
-                        k.reply(r, &given, None).map(|_| CP::Done)
+                        k.reply(r, &given, Some(tag)).map(|_| CP::Done)
                     }),
                     Note::Nothing,
                 )
@@ -4171,7 +4243,7 @@ impl World {
                 let v = self.name(via);
                 (
                     KernelCall::SendNow { via, budget },
-                    Box::new(move |k: &mut K, _: &mut Hw| k.send_now(v, &[], budget, None)),
+                    Box::new(move |k: &mut K, _: &mut Hw| k.send_now(v, &[], budget, Some(tag))),
                     Note::Nothing,
                 )
             }
@@ -4197,7 +4269,7 @@ impl World {
                         &[],
                         (&[], accepts(Accept::ANY)),
                         4,
-                        (deadline, None),
+                        (deadline, Some(tag)),
                     )
                 }),
                 Note::Nothing,
@@ -4451,7 +4523,14 @@ impl World {
         if self.cored().joined.is_idle(core) {
             return None;
         }
-        let (call, kernel_side, note) = self.prepare(op)?;
+        self.messages += 1;
+        let tag = columen_core::Message {
+            info: self.messages,
+            words: [u64::MAX - 1, self.messages, !self.messages, 4, 5, 6],
+        };
+        let (call, kernel_side, note) = self.prepare(op, tag)?;
+        let model_before = self.model.clone();
+        self.actor = self.cored().joined.running(core);
         let kernel_before = self.kernel.clone();
         let registers_before = self.cored().joined.registers(core);
         let forgets_before = {
@@ -4527,6 +4606,7 @@ impl World {
         }
         cored.seen.stopped_at_entry += u64::from(m == JoinOutcome::Fault);
         self.model = self.cored().joined.caps().clone();
+        self.carry(op, &model_before, tag);
         // A call that only makes something waits too, when it finds a
         // thread on another core that can no longer run there: what it
         // made is made.
@@ -4581,6 +4661,19 @@ impl World {
 
     /// The checks after every step of a world with cores.
     fn after_step(&mut self, what: &str) {
+        // Every answer handed over came with the words of whoever
+        // the thread met or was answered by, and of nobody else; an
+        // error came with none.
+        let hw = &mut self.cored.as_deref_mut().unwrap().hw;
+        for (thread, well, has) in std::mem::take(&mut hw.delivered) {
+            let due = hw.due.remove(&thread);
+            if well {
+                assert_eq!(has, due, "the words of an answer after {what}");
+            } else {
+                assert_eq!(has, None, "words with an error after {what}");
+            }
+            hw.words += u64::from(has.is_some());
+        }
         if let Err(broken) = self.cored().joined.check() {
             self.dump();
             let why = self.cored().joined.caps().check();
@@ -13173,6 +13266,7 @@ fn calls_and_receives_with_deadlines_go_alike_in_both() {
         .ok()
         .and_then(|s| s.parse().ok());
     let (mut timed_out, mut held_timed, mut receiving_timed, mut queued_timed) = (0u64, 0, 0, 0);
+    let mut words = 0u64;
     for seed in (1..=worlds).filter(|s| only.is_none_or(|o| o == *s)) {
         let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
         // The world of threads that run, with an endpoint and two
@@ -13245,9 +13339,13 @@ fn calls_and_receives_with_deadlines_go_alike_in_both() {
         }
         w.settle();
         timed_out += w.cored().seen.timed_out;
+        words += w.cored().hw.words;
     }
-    println!("timed out {timed_out}, held {held_timed}, receiving {receiving_timed}, queued {queued_timed}");
+    println!("timed out {timed_out}, held {held_timed}, receiving {receiving_timed}, queued {queued_timed}, answers with words {words}");
     if only.is_none() {
+        // Answers reached registers with the words of the caller met
+        // or of the answer, checked one by one (C-IPC-2 among cores).
+        assert!(words > worlds, "{words}");
         assert!(timed_out > worlds, "{timed_out}");
         assert!(held_timed > 0 && receiving_timed > 0 && queued_timed > 0);
     }
