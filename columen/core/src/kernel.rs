@@ -931,6 +931,14 @@ impl<M: Mem> Kernel<M> {
         &self.mem
     }
 
+    /// The memory, to write as a program does that has a frame mapped
+    /// to write: for whoever checks the kernel from outside. Never in
+    /// an image.
+    #[cfg(feature = "test-memory")]
+    pub fn mem_mut(&mut self) -> &mut M {
+        &mut self.mem
+    }
+
     /// The stamp the next capability or object gets.
     pub fn clock(&self) -> u64 {
         self.clock

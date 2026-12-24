@@ -1519,3 +1519,140 @@ fn a_call_with_a_deadline_ends_wherever_it_stands() {
     assert_eq!((w.s.answer(a), w.s.deadline_of(a)), (Some(Ok(0)), None));
     assert_eq!(w.s.timer_of(core), None);
 }
+
+/// Kernel spec §6.1.3: a message with more words than registers hold
+/// goes from a buffer into a buffer. A sender without one is refused;
+/// a receiver without one is not handed the message, the sender has
+/// the error and the receiver waits on; a caller that lost its buffer
+/// in the queue is sent away when it is met; an answer the caller has
+/// no buffer for is the caller's loss, never the server's.
+#[test]
+fn a_long_message_needs_a_buffer_at_both_ends() {
+    let own = |index: u16| SlotAddr { via: None, index };
+    let take = (&[][..], Accept::ANY);
+    let start = || {
+        let mut w = world();
+        for thread in [A, B, C] {
+            w.s.set_root(root(thread), S::ROOT_CNODE_SLOT, BIG).unwrap();
+        }
+        w.s.retype(U, Kind::Frame, 0, &FREE.map(root)).unwrap();
+        w
+    };
+    let long = |s: &mut S, who: ObjId| s.call_with(who, own(EP), &[], take, BIG, (FOREVER, true));
+    let recv = |s: &mut S, who: ObjId| s.recv_at(who, own(EP), own(REPLY), &[], Accept::ANY, BIG);
+    let receiving = |s: &S, who: ObjId| matches!(s.wait_of(who), Some(Wait::Receiving { .. }));
+    let refused = |mut s: S, call: &dyn Fn(&mut S) -> Result<Progress, Error>, want: Error| {
+        let before = s.clone();
+        assert_eq!(call(&mut s), Err(want));
+        assert!(s == before, "a refused call changed something");
+    };
+
+    // The sender's end, for a call and for a send.
+    let w = start();
+    let (a, b) = (w.a, w.b);
+    refused(w.s.clone(), &|s| long(s, a), Error::NotConfigured);
+    refused(
+        w.s.clone(),
+        &|s| s.send_from(Some(a), root(EP), &[], BIG),
+        Error::NotConfigured,
+    );
+
+    // A receiver that waits without a buffer is not handed it.
+    let mut w = start();
+    w.s.set_buffer(root(A), root(FREE[0])).unwrap();
+    assert_eq!(recv(&mut w.s, b), Ok(Progress::Done));
+    refused(w.s.clone(), &|s| long(s, a), Error::NotAccepted);
+    refused(
+        w.s.clone(),
+        &|s| s.send_from(Some(a), root(EP), &[], BIG),
+        Error::NotAccepted,
+    );
+    assert!(receiving(&w.s, b));
+    // A short one it takes.
+    let mut short = w.s.clone();
+    assert_eq!(
+        short.send_from(None, root(EP), &[], BIG),
+        Ok(Progress::Done)
+    );
+    // With a buffer it takes the long one: setting it ended its wait.
+    w.s.set_buffer(root(B), root(FREE[1])).unwrap();
+    assert_eq!(w.s.answer(b), Some(Err(Error::Cancelled)));
+    assert_eq!(recv(&mut w.s, b), Ok(Progress::Done));
+    assert_eq!(long(&mut w.s, a), Ok(Progress::Done));
+    w.s.check().unwrap();
+    assert_eq!(w.s.answer(b), Some(Ok(0)));
+    assert_eq!(w.s.held_by(w.reply), Some(a));
+
+    // The answer. A server without a buffer has no long answer to
+    // give, and the caller is still held.
+    let mut gone = w.s.clone();
+    assert_eq!(gone.revoke(root(FREE[1]), BIG), Ok(Progress::Done));
+    refused(
+        gone,
+        &|s| {
+            s.reply_from(Some(b), root(REPLY), &[])
+                .map(|_| Progress::Done)
+        },
+        Error::NotConfigured,
+    );
+    // A caller without one is let go with the error, and takes no
+    // capability either.
+    let mut lost = w.s.clone();
+    assert_eq!(lost.revoke(root(FREE[0]), BIG), Ok(Progress::Done));
+    assert!(matches!(lost.wait_of(a), Some(Wait::Answering { .. })));
+    assert_eq!(
+        lost.reply_from(
+            Some(b),
+            root(REPLY),
+            &[(root(SPACE), Give::Copy(Rights::READ))]
+        ),
+        Ok(Answered::WithoutCapabilities)
+    );
+    lost.check().unwrap();
+    assert_eq!(lost.answer(a), Some(Err(Error::NotAccepted)));
+    assert_eq!(lost.held_by(w.reply), None);
+    // With both it is whole.
+    assert_eq!(
+        w.s.reply_from(Some(b), root(REPLY), &[]),
+        Ok(Answered::Whole)
+    );
+    assert_eq!(w.s.answer(a), Some(Ok(0)));
+    w.s.check().unwrap();
+
+    // In the queue. The caller keeps its place when its buffer goes,
+    // and is sent away when a receiver meets it.
+    let mut w = start();
+    w.s.set_buffer(root(A), root(FREE[0])).unwrap();
+    w.s.set_buffer(root(B), root(FREE[1])).unwrap();
+    assert_eq!(long(&mut w.s, a), Ok(Progress::Done));
+    let mut lost = w.s.clone();
+    assert_eq!(lost.revoke(root(FREE[0]), BIG), Ok(Progress::Done));
+    assert!(matches!(
+        lost.wait_of(a),
+        Some(Wait::Calling { long: true, .. })
+    ));
+    assert_eq!(recv(&mut lost, b), Ok(Progress::Done));
+    lost.check().unwrap();
+    assert_eq!(lost.answer(a), Some(Err(Error::NotConfigured)));
+    assert!(receiving(&lost, b));
+    // A receiver without a buffer sends it away too, and waits.
+    let mut none = w.s.clone();
+    assert_eq!(none.revoke(root(FREE[1]), BIG), Ok(Progress::Done));
+    assert_eq!(recv(&mut none, b), Ok(Progress::Done));
+    none.check().unwrap();
+    assert_eq!(none.answer(a), Some(Err(Error::NotAccepted)));
+    assert!(receiving(&none, b));
+    // Each caller sent away is a unit of the receiver's budget.
+    let mut none = w.s.clone();
+    assert_eq!(none.revoke(root(FREE[1]), BIG), Ok(Progress::Done));
+    assert_eq!(
+        none.recv_at(b, own(EP), own(REPLY), &[], Accept::ANY, 0),
+        Ok(Progress::Preempted)
+    );
+    assert!(matches!(none.wait_of(a), Some(Wait::Calling { .. })));
+    // With both, it is met.
+    assert_eq!(recv(&mut w.s, b), Ok(Progress::Done));
+    w.s.check().unwrap();
+    assert_eq!(w.s.answer(b), Some(Ok(0)));
+    assert_eq!(w.s.held_by(w.reply), Some(a));
+}

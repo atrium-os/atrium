@@ -513,7 +513,7 @@ fn make<M: Mem, H: Hardware>(
                 SlotAddr::from_raw(register(r, CAPABILITY)),
                 Reach::Use,
             )?;
-            k.send_now(via, &[], STEPS, Some(message))
+            k.send_now(via, &[], STEPS, (Some(message), Some(thread)))
         }
         // A message that waits is taken now; otherwise the thread
         // waits for one, as the timeout register says. The answer,
@@ -544,7 +544,7 @@ fn make<M: Mem, H: Hardware>(
             let by = SlotAddr::from_raw(register(r, CAPABILITY));
             let at = SlotAddr::from_raw(register(r, SECOND));
             let reply = k.resolve(root, by, Reach::Use)?;
-            k.reply(reply, &[], Some(message))?;
+            k.reply(reply, &[], Some(message), Some(thread))?;
             *replied = true;
             k.recv_until(
                 thread,

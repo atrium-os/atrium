@@ -14,6 +14,10 @@ workspace = true
 # and keeps no queues once `Kernel::free_dispatch` is called: the
 # wider world the model is compared in. Never in an image.
 free-dispatch = []
+# The memory can be written from outside (`Kernel::mem_mut`), as a
+# program writes a frame it has mapped: the tests that compare what a
+# message buffer holds. Never in an image.
+test-memory = []
 
 [dependencies]
 columen-abi = { path = "../abi" }

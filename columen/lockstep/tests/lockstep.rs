@@ -342,6 +342,13 @@ struct Seen {
     /// whose words went when its wait was ended.
     words_met: u64,
     words_answered: u64,
+    /// Long messages whose words went from a buffer into a buffer:
+    /// all, those of a caller that had waited in a queue, those of an
+    /// answer, and those between two threads that share one frame.
+    long_copied: u64,
+    long_from_queue: u64,
+    long_answered: u64,
+    long_shared: u64,
     words_queued: u64,
     words_gone: u64,
     sent: u64,
@@ -476,6 +483,14 @@ struct World {
     /// made, which every message says of itself.
     carried: HashMap<u16, columen_core::Message>,
     messages: u64,
+    /// Whether some messages are long: more words than registers
+    /// hold, the rest written to the sender's message buffer before
+    /// the call. Without cores, the thread that sends and answers
+    /// where the call does not say. And every frame that is a
+    /// thread's buffer as the harness has it from who met whom.
+    longs: bool,
+    sender: Option<ObjId>,
+    shadow: HashMap<u16, Vec<u64>>,
     /// Among cores: the thread the calling core ran when the step
     /// began, which is the caller or receiver of a thread's call.
     actor: Option<ObjId>,
@@ -888,6 +903,9 @@ impl World {
             queues: HashMap::new(),
             carried: HashMap::new(),
             messages: 0,
+            longs: false,
+            sender: None,
+            shadow: HashMap::new(),
             actor: None,
             cored: None,
             used: HashSet::new(),
@@ -1287,6 +1305,19 @@ impl World {
         if self.cored.is_some() {
             return self.apply_cored(op);
         }
+        // The message a call, an answer or a send of this step
+        // carries, made first: what a sender wrote to its buffer is
+        // there whether the call is refused or not.
+        let from = match op {
+            Op::Call(t, ..) => u64::from(t.0),
+            _ => u64::MAX,
+        };
+        let sender = match op {
+            Op::Call(t, ..) => Some(*t),
+            Op::SendNow(..) | Op::Reply(..) => self.sender,
+            _ => None,
+        };
+        let (tag, long) = self.tag([from, 1, 2, 3], sender);
         let model_before = self.model.clone();
         let kernel_before = self.kernel.clone();
         let running_before = self.running();
@@ -1315,15 +1346,6 @@ impl World {
         // The message a call, an answer or a send of this step
         // carries: it says who sent it and which message it is, so
         // that words that reach anyone else are seen.
-        self.messages += 1;
-        let from = match op {
-            Op::Call(t, ..) => u64::from(t.0),
-            _ => u64::MAX,
-        };
-        let tag = columen_core::Message {
-            info: self.messages,
-            words: [from, self.messages, !self.messages, 1, 2, 3],
-        };
         let (m, k) = match op {
             Op::Retype {
                 untyped,
@@ -1787,7 +1809,14 @@ impl World {
                 let taking: Vec<_> = into.iter().map(|a| addr(*a)).collect();
                 (
                     from_model(
-                        self.model.call_at(*t, *via, items, into, *accept, *budget),
+                        self.model.call_with(
+                            *t,
+                            *via,
+                            items,
+                            (into, *accept),
+                            *budget,
+                            (columen_model::FOREVER, long),
+                        ),
                         |p| p == Progress::Done,
                     ),
                     from_kernel(
@@ -1829,12 +1858,19 @@ impl World {
                     .map(|(s, g)| (self.name(*s), give(*g)))
                     .collect();
                 (
-                    from_model(self.model.reply(*r, items), |a| {
-                        a == columen_model::Answered::Whole
-                    }),
-                    from_kernel(self.kernel.reply(self.name(*r), &given, Some(tag)), |a| {
-                        a == columen_core::Answered::Whole
-                    }),
+                    from_model(
+                        self.model.reply_from(sender.filter(|_| long), *r, items),
+                        |a| a == columen_model::Answered::Whole,
+                    ),
+                    from_kernel(
+                        self.kernel.reply(
+                            self.name(*r),
+                            &given,
+                            Some(tag),
+                            sender.map(|t| self.headers[&t.0]),
+                        ),
+                        |a| a == columen_core::Answered::Whole,
+                    ),
                 )
             }
             Op::SendNow(via, items, budget) => {
@@ -1843,12 +1879,18 @@ impl World {
                     .map(|(s, g)| (self.name(*s), give(*g)))
                     .collect();
                 (
-                    from_model(self.model.send_now(*via, items, *budget), |p| {
-                        p == Progress::Done
-                    }),
+                    from_model(
+                        self.model
+                            .send_from(sender.filter(|_| long), *via, items, *budget),
+                        |p| p == Progress::Done,
+                    ),
                     from_kernel(
-                        self.kernel
-                            .send_now(self.name(*via), &given, *budget, Some(tag)),
+                        self.kernel.send_now(
+                            self.name(*via),
+                            &given,
+                            *budget,
+                            (Some(tag), sender.map(|t| self.headers[&t.0])),
+                        ),
                         |p| p == columen_core::Progress::Done,
                     ),
                 )
@@ -1992,9 +2034,105 @@ impl World {
     /// neither has a caller once its message is delivered. Any other
     /// thread has what it had. The kernel's thread objects are read
     /// and must say the same.
+    /// The message of this step: it says who sent it and which
+    /// message it is, so that words that reach anyone else are seen.
+    /// Every other one that a thread sends is long where the world has
+    /// long messages: its words beyond the registers are written to
+    /// the sender's buffer here, as the sender would have, each
+    /// saying which message and which word it is.
+    fn tag(&mut self, say: [u64; 4], sender: Option<ObjId>) -> (columen_core::Message, bool) {
+        self.note_buffers();
+        self.messages += 1;
+        let n = self.messages;
+        let long = self.longs && sender.is_some() && n % 2 == 0;
+        let words = if long { 7 + (n * 37) % 234 } else { n % 7 };
+        let tag = columen_core::Message {
+            info: (n & 0xffff) | (words << 16),
+            words: [say[0], n, !n, say[1], say[2], say[3]],
+        };
+        let frame = sender.and_then(|t| self.model.thread_buffer(t));
+        if let (true, Some(frame)) = (long, frame) {
+            let base = self.headers[&frame.0].body(self.kernel.mem()).unwrap();
+            for i in 0..words - 6 {
+                let word = (n << 16) | i;
+                columen_core::Mem::store(self.kernel.mem_mut(), base.word(i).unwrap(), word)
+                    .unwrap();
+                self.shadow.get_mut(&frame.0).unwrap()[i as usize] = word;
+            }
+        }
+        (tag, long)
+    }
+
+    /// The frames that are a thread's message buffer now.
+    fn buffers(&self) -> HashSet<u16> {
+        self.threads()
+            .into_iter()
+            .filter_map(|t| self.model.thread_buffer(t))
+            .map(|f| f.0)
+            .collect()
+    }
+
+    /// Before a step: what each message buffer holds is read once,
+    /// when the frame becomes one, and followed from then on.
+    fn note_buffers(&mut self) {
+        let now = self.buffers();
+        self.shadow.retain(|f, _| now.contains(f));
+        for f in now {
+            if self.shadow.contains_key(&f) {
+                continue;
+            }
+            let mem = self.kernel.mem();
+            let base = self.headers[&f].body(mem).unwrap();
+            let words = (0..512)
+                .map(|i| columen_core::Mem::load(mem, base.word(i).unwrap()).unwrap())
+                .collect();
+            self.shadow.insert(f, words);
+        }
+    }
+
+    /// A message went from one thread to another: if it is long, so
+    /// did its words beyond the registers, buffer to buffer, and no
+    /// other word of the receiver's buffer changed.
+    fn copy_long(
+        &mut self,
+        before: &S,
+        from: Option<ObjId>,
+        to: ObjId,
+        tag: columen_core::Message,
+    ) {
+        let beyond = (((tag.info >> 16) & 0xff) as usize).saturating_sub(6);
+        if beyond == 0 {
+            return;
+        }
+        let source = before.thread_buffer(from.unwrap()).unwrap();
+        let target = before.thread_buffer(to).unwrap();
+        let words = self.shadow[&source.0][..beyond].to_vec();
+        self.shadow.get_mut(&target.0).unwrap()[..beyond].copy_from_slice(&words);
+        self.seen.long_copied += 1;
+        self.seen.long_shared += u64::from(source == target);
+    }
+
+    /// After a step: every message buffer holds what the harness says.
+    fn compare_buffers(&self, op: &Op) {
+        let mem = self.kernel.mem();
+        let now = self.buffers();
+        for (f, words) in self.shadow.iter().filter(|(f, _)| now.contains(f)) {
+            let base = self.headers[f].body(mem).unwrap();
+            for (i, want) in (0u64..).zip(words) {
+                let has = columen_core::Mem::load(mem, base.word(i).unwrap()).unwrap();
+                assert_eq!(has, *want, "word {i} of buffer frame {f} after {op:?}");
+            }
+        }
+    }
+
     fn carry(&mut self, op: &Op, before: &S, tag: columen_core::Message) {
         let threads = self.threads();
         let cored = self.cored.is_some();
+        let sender = match op {
+            Op::Call(c, ..) if !cored => Some(*c),
+            _ if cored => self.actor,
+            _ => self.sender,
+        };
         let mut due = Vec::new();
         let mut next = self.carried.clone();
         next.retain(|t, _| threads.iter().any(|x| x.0 == *t));
@@ -2047,12 +2185,16 @@ impl World {
                     next.insert(t.0, tag);
                     due.push(t);
                     self.seen.words_met += 1;
+                    self.copy_long(before, sender, t, tag);
                 }
                 (Some(Wait::Answering { .. }), None) if well(self, t) => {
                     assert!(matches!(op, Op::Reply(..)), "{op:?}");
                     next.insert(t.0, tag);
                     due.push(t);
                     self.seen.words_answered += 1;
+                    let had = self.seen.long_copied;
+                    self.copy_long(before, sender, t, tag);
+                    self.seen.long_answered += self.seen.long_copied - had;
                 }
                 (Some(_), None) => {
                     if next.remove(&t.0).is_some() {
@@ -2079,9 +2221,15 @@ impl World {
                 };
                 due.push(*t);
                 self.seen.words_met += 1;
+                if let Some(words) = words {
+                    let had = self.seen.long_copied;
+                    self.copy_long(before, Some(caller), *t, words);
+                    self.seen.long_from_queue += self.seen.long_copied - had;
+                }
             }
         }
         self.carried = next;
+        self.compare_buffers(op);
         if cored {
             // Among cores a thread has its words in its registers
             // when its core takes it: the hardware is told what to
@@ -3995,8 +4143,9 @@ impl World {
     fn prepare(
         &self,
         op: &Op,
-        tag: columen_core::Message,
+        tag: (columen_core::Message, bool),
     ) -> Option<(KernelCall, KernelSide, Note)> {
+        let (tag, long) = tag;
         let done = |r: Result<(), Stop>| r.map(|()| CP::Done);
         Some(match op.clone() {
             Op::Retype {
@@ -4246,9 +4395,10 @@ impl World {
                     .map(|(s, g)| (self.name(*s), give(*g)))
                     .collect();
                 (
-                    KernelCall::Reply { reply, item },
+                    KernelCall::Reply { reply, item, long },
                     Box::new(move |k: &mut K, _: &mut Hw| {
-                        k.reply(r, &given, Some(tag)).map(|_| CP::Done)
+                        let from = k.current()?;
+                        k.reply(r, &given, Some(tag), from).map(|_| CP::Done)
                     }),
                     Note::Nothing,
                 )
@@ -4259,8 +4409,11 @@ impl World {
                 }
                 let v = self.name(via);
                 (
-                    KernelCall::SendNow { via, budget },
-                    Box::new(move |k: &mut K, _: &mut Hw| k.send_now(v, &[], budget, Some(tag))),
+                    KernelCall::SendNow { via, budget, long },
+                    Box::new(move |k: &mut K, _: &mut Hw| {
+                        let from = k.current()?;
+                        k.send_now(v, &[], budget, (Some(tag), from))
+                    }),
                     Note::Nothing,
                 )
             }
@@ -4277,6 +4430,7 @@ impl World {
                     via,
                     deadline,
                     budget: 4,
+                    long,
                 },
                 Box::new(move |k: &mut K, _: &mut Hw| {
                     let caller = k.current()?.ok_or(columen_abi::Error::NotConfigured)?;
@@ -4540,14 +4694,16 @@ impl World {
         if self.cored().joined.is_idle(core) {
             return None;
         }
-        self.messages += 1;
-        let tag = columen_core::Message {
-            info: self.messages,
-            words: [u64::MAX - 1, self.messages, !self.messages, 4, 5, 6],
-        };
-        let (call, kernel_side, note) = self.prepare(op, tag)?;
-        let model_before = self.model.clone();
         self.actor = self.cored().joined.running(core);
+        // Among cores the calls that may be long are those the
+        // joined model can be told so of.
+        let sender = match op {
+            Op::CallUntil(..) | Op::SendNow(..) | Op::Reply(..) => self.actor,
+            _ => None,
+        };
+        let (tag, long) = self.tag([u64::MAX - 1, 4, 5, 6], sender);
+        let (call, kernel_side, note) = self.prepare(op, (tag, long))?;
+        let model_before = self.model.clone();
         let kernel_before = self.kernel.clone();
         let registers_before = self.cored().joined.registers(core);
         let forgets_before = {
@@ -13280,6 +13436,22 @@ fn time_and_threads_on_queues_go_alike_in_both() {
 /// and what its timer is set for are the model's.
 #[test]
 fn calls_and_receives_with_deadlines_go_alike_in_both() {
+    deadline_walk(false);
+}
+
+/// The same with long messages (kernel spec §6.1.3): each thread has
+/// a message buffer, two of them the same frame (in one world in
+/// four the third has none), and every other message that a thread
+/// sends has words beyond the registers. After
+/// every step every buffer holds what the harness says from who met
+/// whom: the words of the message at the meeting, in the receiver's
+/// buffer and nowhere else. A send is among the calls.
+#[test]
+fn long_messages_among_three_cores_go_from_buffer_to_buffer_alike_in_both() {
+    deadline_walk(true);
+}
+
+fn deadline_walk(longs: bool) {
     const PER_WORLD: u64 = 300;
     let worlds = steps() / 16 / PER_WORLD;
     let only: Option<u64> = std::env::var("COLUMEN_WORLD")
@@ -13287,6 +13459,7 @@ fn calls_and_receives_with_deadlines_go_alike_in_both() {
         .and_then(|s| s.parse().ok());
     let (mut timed_out, mut held_timed, mut receiving_timed, mut queued_timed) = (0u64, 0, 0, 0);
     let mut words = 0u64;
+    let mut long = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
     for seed in (1..=worlds).filter(|s| only.is_none_or(|o| o == *s)) {
         let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
         // The world of threads that run, with an endpoint and two
@@ -13295,7 +13468,7 @@ fn calls_and_receives_with_deadlines_go_alike_in_both() {
         // reach through slot 3 of their root, and one in the root.
         // The walk's waits and signals find no notification there,
         // alike in both.
-        let (mut w, _, b, c, _) = run_world();
+        let (mut w, a, b, c, d) = run_world();
         let empty = |w: &World, cnode: ObjId| -> Vec<SlotRef> {
             (0..8)
                 .map(|i| slot(cnode, i))
@@ -13322,6 +13495,24 @@ fn calls_and_receives_with_deadlines_go_alike_in_both() {
             assert_eq!(w.apply(&make), Ok(true));
         }
         let (ep, replies) = (through(free[0]), [free[1], free[2]]);
+        if longs {
+            // Two threads share the frame the world has mapped; the
+            // third has one of its own.
+            let own = empty(&w, d)[0];
+            let make = Op::Retype {
+                untyped: S::BOOT_UNTYPED_SLOT,
+                kind: Kind::Frame,
+                bits: 0,
+                dsts: vec![own],
+            };
+            assert_eq!(w.apply(&make), Ok(true));
+            let third = (seed % 4 != 0).then_some((slot(c, 3), own));
+            let both = [(slot(a, 0), slot(c, 0)), (slot(a, 1), slot(c, 0))];
+            for (thread, frame) in both.into_iter().chain(third) {
+                assert_eq!(w.apply(&Op::SetBuffer(thread, frame)), Ok(true));
+            }
+            w.longs = true;
+        }
         w.cored_mut().serve_first = seed % 2 == 0;
         w.keep_queues();
         for _ in 0..PER_WORLD {
@@ -13339,10 +13530,15 @@ fn calls_and_receives_with_deadlines_go_alike_in_both() {
                 let op = match rng.below(10) {
                     0..=3 => Op::CallUntil(ep, soon(&mut rng)),
                     4..=7 => Op::RecvUntil(ep, through(replies[rng.below(2)]), soon(&mut rng)),
+                    8 if longs => Op::SendNow(free[0], Vec::new(), 4),
                     _ => Op::Reply(replies[rng.below(2)], Vec::new()),
                 };
                 w.cored_mut().on = rng.chance(60).then(|| rng.below(CORES) as u8);
-                w.call_on(core, &op);
+                match w.call_on(core, &op) {
+                    Some(JoinOutcome::Refused(Error::NotAccepted)) => long.4 += 1,
+                    Some(JoinOutcome::Refused(Error::NotConfigured)) => long.5 += 1,
+                    _ => {}
+                }
             } else {
                 clock_step(&mut w, &mut rng, &bells);
             }
@@ -13360,8 +13556,18 @@ fn calls_and_receives_with_deadlines_go_alike_in_both() {
         w.settle();
         timed_out += w.cored().seen.timed_out;
         words += w.cored().hw.words;
+        long.0 += w.seen.long_copied;
+        long.1 += w.seen.long_from_queue;
+        long.2 += w.seen.long_answered;
+        long.3 += w.seen.long_shared;
     }
     println!("timed out {timed_out}, held {held_timed}, receiving {receiving_timed}, queued {queued_timed}, answers with words {words}");
+    println!("long messages (copied, from a queue, answers, in a shared frame, not accepted, no buffer to send from): {long:?}");
+    if only.is_none() && longs {
+        assert!(long.0 > worlds && long.1 > 0 && long.2 > 0, "{long:?}");
+        assert!(long.3 > 0 && long.0 > long.3, "{long:?}");
+        assert!(long.4 > 0 && long.5 > 0, "{long:?}");
+    }
     if only.is_none() {
         // Answers reached registers with the words of the caller met
         // or of the answer, checked one by one (C-IPC-2 among cores).
@@ -14039,5 +14245,76 @@ fn three_cores_set_message_buffers_alike_in_both() {
             busy > 0,
             "no buffer set while a removed mapping to run lingered"
         );
+    }
+}
+
+/// Long messages without cores, among every other call (kernel spec
+/// §6.1.3): threads call, receive, answer and send as in
+/// `threads_wait_meet_and_answer_alike_in_both`, each with a message
+/// buffer at first, two of them the same frame, and buffers are set
+/// again and lost to deletes and revokes on the way. Every other
+/// message a thread sends has words beyond the registers. After each
+/// call every buffer holds what the harness says from who met whom.
+#[test]
+fn long_messages_go_from_buffer_to_buffer_alike_in_both() {
+    const PER_WORLD: u64 = 200;
+    let worlds = (steps() / 4) / PER_WORLD;
+    let mut long = (0u64, 0u64, 0u64, 0u64);
+    let mut refused: HashMap<&'static str, u64> = HashMap::new();
+    for seed in 1..=worlds {
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let (mut w, a, b, c) = wait_world();
+        let own = [c, b, a]
+            .into_iter()
+            .flat_map(|cnode| (0..CN as u16).map(move |i| slot(cnode, i)))
+            .find(|s| w.model.slot_view(*s).is_ok_and(|v| v.cap.is_none()))
+            .unwrap();
+        let make = Op::Retype {
+            untyped: S::BOOT_UNTYPED_SLOT,
+            kind: Kind::Frame,
+            bits: 0,
+            dsts: vec![own],
+        };
+        assert_eq!(w.apply(&make), Ok(true));
+        for (thread, frame) in [
+            (slot(a, 0), slot(c, 0)),
+            (slot(a, 1), slot(c, 0)),
+            (slot(c, 3), own),
+        ] {
+            assert_eq!(w.apply(&Op::SetBuffer(thread, frame)), Ok(true));
+        }
+        w.longs = true;
+        for _ in 0..PER_WORLD {
+            let live = |c: &ObjId| !w.model.obj_view(*c).unwrap().dying;
+            if !w.cnodes().iter().any(live) {
+                break;
+            }
+            // Who sends and answers where the call does not say.
+            w.sender = rng.pick(&w.threads());
+            let op = if rng.chance(4) {
+                Op::SetBuffer(
+                    slot_of(&w, &mut rng, Kind::Thread),
+                    slot_of(&w, &mut rng, Kind::Frame),
+                )
+            } else {
+                any_op(&w, &mut rng)
+            };
+            let sends = matches!(op, Op::Call(..) | Op::SendNow(..) | Op::Reply(..));
+            if let (true, Err(e)) = (sends, w.apply(&op)) {
+                *refused.entry(e).or_default() += 1;
+            }
+        }
+        long.0 += w.seen.long_copied;
+        long.1 += w.seen.long_from_queue;
+        long.2 += w.seen.long_answered;
+        long.3 += w.seen.long_shared;
+    }
+    println!("long messages (copied, from a queue, answers, in a shared frame): {long:?}; refused {refused:?}");
+    if steps() >= 400_000 {
+        assert!(long.0 > worlds / 4 && long.1 > 0 && long.2 > 0, "{long:?}");
+        assert!(long.3 > 0 && long.0 > long.3, "{long:?}");
+        for name in ["NotAccepted", "NotConfigured"] {
+            assert!(refused.contains_key(name), "never refused with {name}");
+        }
     }
 }
