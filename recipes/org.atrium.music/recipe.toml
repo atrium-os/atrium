@@ -1,0 +1,42 @@
+# First-party Atrium Cargo recipe for Music, window, worker and `music` command (atrium-music/).
+#
+# Manifest:  atrium-music/atrium.toml (`org.atrium.music` 0.1.0)
+# Lockfile:  atrium-music/Cargo.lock at the pinned commit
+#
+# When publishing or building offline, attach a pinned vendor archive
+# (`vendor_url` + `vendor_sha256`) or pass `--vendor-dir` / `--vendor-archive`.
+
+[package]
+id = "org.atrium.music"
+kind = "app"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+
+[source]
+url = "https://github.com/atrium-os/atrium.git"
+commit = "572be29060682cbaa9f81a765a280d8c6e810f1d"
+lock_sha256 = "10ca4b2ca9340bac25cd306133e89e9491c9fb259f4c3b9318b369228c316936"
+subdir = "atrium-music"
+source_date_epoch = 1798101379
+
+[toolchain]
+layers = ["rust@1.100.0", "c-dev@2026.11"]
+arch = "aarch64"
+
+[build]
+kind = "cargo"
+manifest = "atrium.toml"
+bins = ["atrium-music", "music", "atrium-music-worker"]
+profile = "release"
+target = "aarch64-unknown-freebsd"
+
+[output]
+strip = true
+
+[limits]
+timeout_secs = 1800
+max_output_bytes = 268435456
+max_ram_mb = 4096
+max_procs = 256
+pcpu = 400
+work_disk_mb = 4096
