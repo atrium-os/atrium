@@ -13694,6 +13694,7 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, passive: bool) {
     let mut gave_up = 0u64;
     // And the addresses a new root CNode made a thread forget.
     let mut forgot = 0u64;
+    let mut moved = 0u64;
     // Receivers that listened: woken by a signal, answered with bits
     // that were there, met by a caller, unbound while they waited,
     // let go as their notification or their Reply object went,
@@ -13841,7 +13842,7 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, passive: bool) {
                 let had = named(&w).is_some();
                 w.call_on(core, &op);
                 forgot += u64::from(had && named(&w).is_none());
-            } else if passive && rng.chance(14) && !w.cored().joined.is_waiting(core) {
+            } else if passive && rng.chance(22) && !w.cored().joined.is_waiting(core) {
                 // Time taken from a thread, most often one that
                 // waits to receive, or given to one that has none.
                 let is = |kind: Kind| {
@@ -13862,7 +13863,21 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, passive: bool) {
                 };
                 let receivers: Vec<SlotRef> = all.iter().copied().filter(|s| waits(&w, s)).collect();
                 let theirs = rng.pick(&receivers).and_then(|r| of(&w, &r));
+                let out: Vec<SlotRef> = times
+                    .iter()
+                    .copied()
+                    .filter(|x| {
+                        let sc = w.model.slot_view(*x).ok().and_then(|v| v.cap).map(|c| c.obj);
+                        sc.is_some_and(|sc| w.model.lent_of(sc).is_some())
+                    })
+                    .collect();
                 let op = match (rng.below(10), theirs, rng.pick(&all), rng.pick(&times)) {
+                    // Lent time moved to another core: its lenders'
+                    // deadlines go with it.
+                    (9, ..) if !out.is_empty() => {
+                        moved += 1;
+                        Op::Configure(S::sched_control_slot(), out[0], true)
+                    }
                     (0..=4, Some(s), ..) => Op::UnbindSched(s),
                     (0..=6, _, Some(t), Some(s)) => Op::BindSched(t, s),
                     // Time moved to another core, lent or not.
@@ -13870,7 +13885,7 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, passive: bool) {
                     (_, _, _, Some(s)) => Op::UnbindSched(s),
                     _ => Op::BindNotification(threads[0], None),
                 };
-                w.cored_mut().on = rng.chance(60).then(|| rng.below(CORES) as u8);
+                w.cored_mut().on = Some(rng.below(CORES) as u8);
                 w.call_on(core, &op);
             } else if bound && rng.chance(12) && !w.cored().joined.is_waiting(core) {
                 // A signaller that is busy: bits are there before
@@ -13997,9 +14012,9 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, passive: bool) {
     println!("faults (met from the queue, met at once, gone on untold, stopped): {fault:?}, of a revoker {gave_up}");
     println!("receivers that listened (signalled, had bits, met, unbound, peer gone, timed out): {heard:?}");
     println!("of those (signalled from the receiver's own core, a caller met while bits waited): {turns:?}");
-    println!("states with a SchedContext lent (at all, two deep or more, bound to nobody): {lent:?}");
+    println!("states with a SchedContext lent (at all, two deep or more, bound to nobody): {lent:?}, lent time moved {moved}");
     if only.is_none() && passive {
-        assert!(lent.0 > 0 && lent.1 > 0, "{lent:?}");
+        assert!(lent.0 > 0 && lent.1 > 0 && moved > 0, "{lent:?}, moved {moved}");
     }
     if only.is_none() && bound {
         assert!(turns.0 > 0 && turns.1 > 0, "{turns:?}");
