@@ -460,7 +460,11 @@ pub(crate) mod handler {
     pub(crate) const DEVICE: u32 = 1;
     /// The index of the slot that holds its notification's.
     pub(crate) const NOTIFICATION: u32 = 2;
-    const _: () = assert!(3 * SLOT_WORDS * 8 <= 1 << crate::kernel::IRQ_HANDLER_BITS);
+    /// The word after the slots: the counts the kernel has spent on
+    /// this handler's interrupts while it held the lock. It only
+    /// grows, and wraps.
+    pub(crate) const SPENT: u64 = 3 * SLOT_WORDS;
+    const _: () = assert!((SPENT + 1) * 8 <= 1 << crate::kernel::IRQ_HANDLER_BITS);
 }
 
 /// An endpoint's body: the kernel's own slot, as the first slot of a
@@ -558,7 +562,11 @@ pub(crate) mod core_block {
     /// How many interrupts of the timer came early: none, unless the
     /// timer counts at another rate than the kernel was told.
     pub(crate) const EARLY: u64 = 27;
-    pub(crate) const FIRST_ENTRY: u64 = 28;
+    /// The counts the kernel has spent on interrupts on this core
+    /// while it held the lock: the timer's, other cores' and every
+    /// device's. It only grows, and wraps.
+    pub(crate) const INTERRUPTS: u64 = 28;
+    pub(crate) const FIRST_ENTRY: u64 = 29;
     pub(crate) const NAME_WORDS: u64 = 2;
     /// After the names, and no part of the record: for each of the
     /// core's vectors for interrupt handlers the handler that
@@ -602,7 +610,8 @@ pub(crate) mod core_block {
     const _: () = assert!(REGISTERS + 2 == READY_HEAD && IDLE < FIRST_ENTRY && THREADS.end() <= 64);
     const _: () = assert!(VECTOR_TURN < TIMER_ROOT && ARMED < COUNT_SCHED);
     const _: () = assert!(COUNT_SCHED + 2 == COUNT_BUDGET && SINCE < ENDLESS);
-    const _: () = assert!(ENDLESS < UNCOUNTED && UNCOUNTED < FLOOR && EARLY < FIRST_ENTRY);
+    const _: () = assert!(ENDLESS < UNCOUNTED && UNCOUNTED < FLOOR && EARLY < INTERRUPTS);
+    const _: () = assert!(INTERRUPTS < FIRST_ENTRY);
     // Two names for each other core fit the count.
     const _: () = assert!(super::MAX_CORES <= 64);
     const _: () = assert!(IOMMU.end() == 64 && super::MAX_CORES == 63);

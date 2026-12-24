@@ -25,7 +25,7 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin columen-smoke 171
+gate_begin columen-smoke 173
 
 ACCEL="${COLUMEN_ACCEL:-}"
 if [ -z "$ACCEL" ]; then
@@ -448,6 +448,13 @@ check "the kernel said what it measured with the device quiet and in the storm" 
     "$(measured quiet 'interrupts of devices' | grep -c .),$(measured quiet 'entries from programs' | grep -c .),$(measured storm 'interrupts of devices' | grep -c .),$(measured storm 'entries from programs' | grep -c .)"
 check "with the device quiet no interrupt of a device was counted, and in the storm some were" 1 \
     "$( [ "$(measured quiet 'interrupts of devices' | sed 's/^columen: TEST measured: \([0-9]*\) .*/\1/')" = 0 ] && [ "$(measured storm 'interrupts of devices' | sed 's/^columen: TEST measured: \([0-9]*\) .*/\1/')" -ge 1 ] && echo 1 || echo 0)"
+# What the kernel counts as spent on interrupts: the handler's own
+# count grows in the storm, and the core's is never under its
+# handlers' (the timer's and other cores' interrupts are in it too).
+spent() { sed -n "/^COLUMEN-TEST device-interrupt measured-$1\$/,\$p" "$LOG.iommu" | sed -n 's/^columen: TEST measured: on core [0-9]* the kernel has spent \([0-9]*\) counts on interrupts, \([0-9]*\) of them on those of its \([0-9]*\) handlers$/\1 \2 \3/p' | head -1; }
+check "interrupt time is counted for the core and for the handler, whose count grows in a storm" 1 \
+    "$(q="$(spent quiet)"; t="$(spent storm)"; set -- $q $t; [ $# = 6 ] && [ "$3" -ge 1 ] && [ "$5" -gt "$2" ] && [ "$1" -ge "$2" ] && [ "$4" -ge "$5" ] && echo 1 || echo 0)"
+ok "storm: $(sed -n '/^COLUMEN-TEST device-interrupt measured-storm$/,$p' "$LOG.iommu" | grep -a -m1 'the kernel has spent' | sed 's/^columen: TEST measured: //')"
 ok "quiet: $(measured quiet 'entries from programs' | sed 's/^columen: TEST measured: //')"
 ok "storm: $(measured storm 'interrupts of devices' | sed 's/^columen: TEST measured: //')"
 ok "storm: $(measured storm 'entries from programs' | sed 's/^columen: TEST measured: //')"

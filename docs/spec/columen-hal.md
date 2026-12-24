@@ -4128,6 +4128,23 @@ Kernel spec §8.2, `columen-core.md` §4f. What this layer adds to the budgets t
   that is gone does not show in this number, whose worst case is elsewhere.
   A call's time is the caller's. Nobody is charged for an interrupt: a storm of
   them is bounded by the storm rules (§5e), not by a budget.
+- **What interrupts cost is counted** (asked for by the reviewer, so that a
+  scheduler can see who costs whom). Each core's block has a word for the
+  counts the kernel spent on interrupts on that core (`INTERRUPTS`: the
+  timer's, other cores' and every device's, also where the core waited idle),
+  and each handler has one for its own interrupts (the word after its slots,
+  `Kernel::interrupt_cost`, `interrupts_spent`, `handler_spent`). Both only
+  grow, and wrap. Both count from where the kernel's lock is taken, never the
+  wait for it: the wait is what other cores did, and a driver that read it in
+  its handler's count would learn of them. The hardware layer says the counts
+  as it leaves (`call::interrupted`, and the image's loop where a core waits),
+  for it has the clock; the model has no such words. **No call reads them
+  yet**: a call has no word for its answer but the status. Owed with that
+  word: the handler's count as the answer of `IRQHandler.Ack`, for the driver
+  that holds the handler, and the core's by a method of `SchedControl`, for
+  whoever owns the core's time. The test image prints both where the program
+  asks for what was measured, and the boot test wants the handler's count to
+  grow in the storm and the core's never to be under its handlers'.
 - **The boot line** is now `columen: nothing moves it to another core; its
   budget's end takes the core from it`.
 

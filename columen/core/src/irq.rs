@@ -345,6 +345,67 @@ impl<M: Mem> Kernel<M> {
         Ok(arrived)
     }
 
+    /// The kernel spent `counts` on an interrupt on `core`, all of
+    /// them with the lock held: the hardware layer says so as it
+    /// leaves, for it has the clock. They are added to the core's
+    /// count, and for a device's interrupt at `vector` to that of the
+    /// handler the vector is bound to, if one still is. The wait for
+    /// the lock is in neither: it is what other cores did, and a
+    /// driver that could read it would learn of them.
+    ///
+    /// # Errors
+    /// A fault if there is no such core or vector, or a link does
+    /// not verify.
+    pub fn interrupt_cost(
+        &mut self,
+        core: u32,
+        vector: Option<u8>,
+        counts: u64,
+    ) -> Result<(), Fault> {
+        let own = self.block(core)?;
+        let all = self.block_word(own, cb::INTERRUPTS)?.wrapping_add(counts);
+        self.set_block_word(own, cb::INTERRUPTS, all)?;
+        let Some(vector) = vector else {
+            return Ok(());
+        };
+        let Some((at, born)) = self.vector_names(core, vector)? else {
+            return Ok(());
+        };
+        match Header::lookup(&self.mem, self.keys, at, born)? {
+            Some(h) if h.kind(&self.mem)? == ObjectType::IrqHandler => {
+                h.add_irq_spent(&mut self.mem, counts)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The counts the kernel has spent on interrupts on a core.
+    ///
+    /// # Errors
+    /// A fault if there is no such core.
+    pub fn interrupts_spent(&self, core: u32) -> Result<u64, Fault> {
+        self.block_word(self.block(core)?, cb::INTERRUPTS)
+    }
+
+    /// The counts the kernel has spent on the interrupts of the
+    /// handler a core's vector is bound to; `None` for a vector that
+    /// is bound to none.
+    ///
+    /// # Errors
+    /// A fault if there is no such core or vector, or a link does
+    /// not verify.
+    pub fn handler_spent(&self, core: u32, vector: u8) -> Result<Option<u64>, Fault> {
+        let Some((at, born)) = self.vector_names(core, vector)? else {
+            return Ok(None);
+        };
+        match Header::lookup(&self.mem, self.keys, at, born)? {
+            Some(h) if h.kind(&self.mem)? == ObjectType::IrqHandler => {
+                h.irq_spent(&self.mem).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn arrived<H: Hardware>(&mut self, h: Header, irq: &Irq, hw: &mut H) -> Result<Arrived, Fault> {
         let mut state = h.irq_state(&self.mem)?;
         // Switched off, it counts no further: the IOMMU was told, and

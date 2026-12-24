@@ -1388,6 +1388,28 @@ impl Header {
         Ok(state)
     }
 
+    /// Handler: the counts the kernel has spent on its interrupts.
+    ///
+    /// # Errors
+    /// `Corrupt` if the object is not a handler; `NoMemory`.
+    pub fn irq_spent<M: Mem>(self, m: &M) -> Result<u64, Fault> {
+        self.expect(m, ObjectType::IrqHandler)?;
+        m.load(
+            self.body(m)?
+                .word(crate::layout::handler::SPENT)
+                .ok_or(Fault::Corrupt(self.at()))?,
+        )
+    }
+
+    pub(crate) fn add_irq_spent<M: Mem>(self, m: &mut M, counts: u64) -> Result<(), Fault> {
+        let spent = self.irq_spent(m)?.wrapping_add(counts);
+        let at = self
+            .body(m)?
+            .word(crate::layout::handler::SPENT)
+            .ok_or(Fault::Corrupt(self.at()))?;
+        m.store(at, spent)
+    }
+
     fn irq_state_word(state: IrqState) -> Option<u64> {
         header::IRQ_PENDING
             .set(0, u64::from(state.pending))

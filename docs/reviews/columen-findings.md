@@ -4080,8 +4080,8 @@ Review of 2de36fe (no High). Asked for and built:
     the processor's bit passes every timer test of the boot
     test; a planted fault hangs it. Not shown on a processor
     itself.
-  - **C-B-4 and C-B-5 built (mine, 2026-12-25; the reviewer
-    closes them on the KVM run: 49fec04, 171 of 171 three times,
+  - **C-B-4 and C-B-5 built (mine, 2026-12-25; reviewed, closed.
+    The KVM run: 49fec04, 171 of 171 three times,
     logs `committed-49fec04/`; the lock's hold in the storm
     group is 36,564 to 40,568 counts at most, as before).**
     One change answers both. Each core keeps the counts that are
@@ -4105,7 +4105,22 @@ Review of 2de36fe (no High). Asked for and built:
     but is the sum bounded by the handling time?), and the
     reviewer's owed count of timer interrupts with nothing due,
     which now has fires that are meant.
-  - **The count owed for C-T-9 (mine, 2026-12-25; not reviewed).**
+  - **Interrupt time counted (mine, 2026-12-25; shape reviewed
+    before, the build not).** A word for each core and one for
+    each handler, counted from where the lock is taken (the
+    reviewer's condition: never the wait for it, which would be
+    a timing channel into other cores). Hal spec §10y. No call
+    reads them yet (no answer word); the test image prints them
+    and the boot test checks that the handler's grows in the
+    storm and that the core's is never under its handlers'.
+  - **Review of 3eef80b (reviewer, 2026-12-25).** C-B-4, C-B-5
+    closed. C-T-9 closed with its plant at half the rate: the
+    spread of one part in 1024 is below what a control on the
+    time counter can see, and its direction rests on the hal
+    test of `once_rate`. The split of `arrive` in the first
+    group stays owed.
+  - **The count owed for C-T-9 (mine, 2026-12-25; reviewed, see
+    above).**
     As the reviewer asked: timer interrupts that come before
     the count they were set for, for each core (`Kernel::early`),
     said by the test image, nought wanted by the boot test in
