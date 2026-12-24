@@ -14,6 +14,7 @@ fresco-3d       = { path = "../fresco-3d" }
 fresco-client   = { path = "../fresco-client" }
 fresco-protocol = { path = "../fresco-protocol" }
 libc            = "0.2"
+limen           = { path = "../limen" }
 
 [dev-dependencies]
 serde = "1"

@@ -126,7 +126,17 @@ fn run() -> Result<(), String> {
         // when the system cannot name the program's own path.
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("/bin/yard"));
         let bundle = exe.parent().and_then(Path::parent).unwrap_or(Path::new("/"));
-        args = vec!["--scene".into(), "stdin".into(), "--bundle".into(), bundle.display().to_string()];
+        // Whoever started the game with a socket for its standard input
+        // made the scene channel themselves; launched the ordinary way, the
+        // game asks the system for its scene.
+        let handed = {
+            use std::os::fd::AsFd;
+            use std::os::unix::fs::FileTypeExt;
+            let input = std::io::stdin().as_fd().try_clone_to_owned().map(std::fs::File::from);
+            input.and_then(|f| f.metadata()).is_ok_and(|m| m.file_type().is_socket())
+        };
+        let scene = if handed { "stdin" } else { "system" };
+        args = vec!["--scene".into(), scene.into(), "--bundle".into(), bundle.display().to_string()];
         let autoplay = bundle.join("autoplay");
         if autoplay.exists() {
             let text = String::from_utf8(read(&autoplay)?).map_err(|_| "autoplay is not text".to_string())?;
@@ -155,10 +165,12 @@ fn run() -> Result<(), String> {
     // A bundle that carries `window` opens the game's own window before
     // anything else and says its embed token, so that whoever started the
     // game can have the scene's picture placed inside it.
+    let mut window_token = None;
     let mut window = match std::fs::read_to_string(bundle.join("window")) {
         Ok(text) => {
             let (window, token) = window::open(&text)?;
             println!("window {token:032x}");
+            window_token = Some(token.to_be_bytes());
             Some(window)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -181,6 +193,8 @@ fn run() -> Result<(), String> {
     };
 
     let index = Index::decode(&read(&bundle.join("scene.ludus"))?).map_err(|e| format!("scene.ludus: {e}"))?;
+    // The game's connection to limend lasts as long as its scene does.
+    let mut limend = None;
     let (scene, mut worker) = match options.get("--scene").copied() {
         // Started by the system: the scene channel is already open.
         Some("stdin") => {
@@ -189,7 +203,29 @@ fn run() -> Result<(), String> {
             let scene = ludus::Scene::connect(std::os::unix::net::UnixStream::from(fd)).map_err(|e| e.to_string())?;
             (scene, None)
         }
-        Some(_) => return Err("--scene takes stdin".into()),
+        // Launched the ordinary way: limend starts the worker, binds its
+        // window into the game's, and pairs the two with a private channel.
+        Some("system") => {
+            let (Some(token), Some(window)) = (window_token, window.as_ref()) else {
+                return Err("a scene from the system needs the game's window".into());
+            };
+            let mut parent = limen::client::Parent::connect().map_err(|e| format!("limend: {e:?}"))?;
+            let granted = ludus::system::scene(
+                &mut parent,
+                &ludus::system::Ask {
+                    window: token,
+                    assets: Some(&bundle.join("assets")),
+                    extent: window.scene(),
+                    scene_limit: 64 << 20,
+                },
+            )
+            .map_err(|e| format!("scene: {e}"))?;
+            parent.place(granted.embed, Some(window.scene_rect())).map_err(|e| format!("limend: place: {e:?}"))?;
+            println!("scene {} on {}", granted.embed, granted.adapter);
+            limend = Some(parent);
+            (granted.scene, None)
+        }
+        Some(_) => return Err("--scene takes stdin or system".into()),
         None => {
             let (scene, child) = spawn_worker(&WorkerOptions {
                 worker: Path::new(need("--worker")?),
@@ -238,6 +274,15 @@ fn run() -> Result<(), String> {
             }
             if happened.closed {
                 break;
+            }
+            // A worker that is gone cannot be drawn to; limend says so.
+            if let Some(parent) = limend.as_mut() {
+                use limen::proto::ParentEvent;
+                while let Some(event) = parent.poll(std::time::Duration::ZERO).map_err(|e| format!("limend: {e:?}"))? {
+                    if matches!(event, ParentEvent::ChildLost { .. } | ParentEvent::Detached { .. }) {
+                        return Err("the scene worker is gone".into());
+                    }
+                }
             }
             // The heads-up line: where the ball is, to a tenth, twice a second.
             if frame % 30 == 0 {

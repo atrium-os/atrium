@@ -10,7 +10,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/lib/gate.sh"
-gate_begin ludus-m2 9
+gate_begin ludus-m2 12
 log=$(mktemp "${TMPDIR:-/tmp}/ludus-m2.XXXXXX")
 trap 'rm -f "$log"' EXIT
 
@@ -77,23 +77,38 @@ ran "the runtime simulates, takes input and draws by placements alone" "
     held_input_moves_the_ball_and_no_input_does_not
     a_level_naming_an_asset_the_title_lacks_is_refused
     a_lost_worker_ends_the_game_with_an_error"
+ran "a game gets its scene from limend, and its frames reach the window bound into its own" "
+    a_game_gets_its_scene_from_limend_and_its_frames_reach_the_bound_window"
 ran "the game runs from its cooked bundle with the authoring files gone" "
     the_yard_runs_from_its_cooked_bundle_alone
     a_bundle_with_a_blob_missing_or_changed_does_not_open
     a_game_handed_its_scene_channel_runs_against_a_supervised_worker"
 
 # What a game links. The names are the crates that read glTF, JSON, PNG and
-# JPEG in the cooker; none may be in the runtime's or the game's tree.
+# JPEG in the cooker; none may be in the runtime's or the game's tree, but
+# for the JSON reader inside the system's own client libraries, which a game
+# that asks limend for its scene links (see `json_users`).
 parsers='gltf|gltf-json|serde_json|image|png|zune-jpeg|base64'
 links() {
     (cd "$root/$1" && cargo tree --locked -e normal --prefix none 2>/dev/null) |
         awk '{ print $1 }' | sort -u | grep -c -x -E "$parsers" || true
 }
+# Who uses the JSON reader in a tree: its direct dependents, one a line.
+json_users() {
+    (cd "$root/$1" && cargo tree --locked -e normal --prefix none --depth 1 -i serde_json 2>/dev/null) |
+        awk 'NR > 1 { print $1 }' | sort -u | tr '\n' ' '
+}
+parsers_all=$parsers
+parsers='gltf|gltf-json|image|png|zune-jpeg|base64'
 found=0
 for crate in ludus-scene ludus ludus-yard; do
     found=$((found + $(links "$crate")))
 done
 check "the runtime and the game link no parser of an authoring format" 0 "$found"
+check "the scene client links no JSON reader at all" "" "$(json_users ludus-scene)"
+check "the game's only JSON reader is the system's own, for its launch and address wires" \
+    "navigator-control portcullis-ipc " "$(json_users ludus-yard)"
+parsers=$parsers_all
 # The same probe on the cooker, which links every one of them.
 check "the probe finds all seven parsers in the cooker" 7 "$(links ludus-cook)"
 gate_end
