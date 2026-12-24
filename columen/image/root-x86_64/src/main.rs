@@ -2753,6 +2753,64 @@ mod test {
                 [gone[0], gone[1], 0],
             );
         }
+        // This thread bound to the notification (kernel spec §6.3a):
+        // a receive is answered with bits that are there, under the
+        // kernel's mark and with its Reply object left free; a
+        // signal from the other core ends a receive that waits, the
+        // same way; unbound, a receive hears nothing of a signal,
+        // which is kept.
+        {
+            use columen_abi::NOTIFIED;
+            let own = slot(What::Thread).map_or(0, |(slot, _)| slot);
+            let bind = |to: u64| kernel.call(own, Method::ThreadBindNotification, &[to]);
+            let bound = bind(at(bell));
+            let rung = signal(kernel);
+            let soon = now().wrapping_add(hz);
+            let first = kernel.heard(Trap::Recv, (door, reply), soon);
+            // Nothing more is there, and nobody calls: a receive
+            // that only asks says so, with the same Reply object.
+            let second = kernel.heard(Trap::Recv, (door, reply), 0);
+            result(
+                kernel,
+                "receive-hears-bits",
+                [bound, rung] == [0, 0]
+                    && first[..3] == [0, 1, NOTIFIED]
+                    && second[0] == error(Error::NotReady),
+                [first[0], first[1], second[0]],
+            );
+            if let Some(core) = other {
+                count.store(0, Ordering::Relaxed);
+                let words = block_of(BEFORE_SIGNAL);
+                let begun = begin(kernel, core, begins_at(columen_test_signals), &words);
+                let far = now().wrapping_add(hz.saturating_mul(30));
+                let woken = kernel.heard(Trap::Recv, (door, reply), far);
+                let early = now() < far;
+                let ended = end(kernel);
+                let again = kernel.heard(Trap::Recv, (door, reply), 0);
+                result(
+                    kernel,
+                    "receive-woken-by-signal",
+                    begun
+                        && ended
+                        && early
+                        && woken[..3] == [0, 1, NOTIFIED]
+                        && again[0] == error(Error::NotReady),
+                    [woken[0], woken[1], woken[2]],
+                );
+            }
+            let unbound = bind(NO_SLOT);
+            let rung = signal(kernel);
+            let deaf = kernel.heard(Trap::Recv, (door, reply), 0);
+            let (status, kept) = kernel.wait_until(bell, 0);
+            result(
+                kernel,
+                "receive-unbound",
+                [unbound, rung, status] == [0, 0, 0]
+                    && deaf[0] == error(Error::NotReady)
+                    && kept == 1,
+                [deaf[0], status, kept],
+            );
+        }
         let gone = [
             kernel.call(root, Method::CNodeDelete, &[u64::from(door)]),
             kernel.call(root, Method::CNodeDelete, &[u64::from(reply)]),
