@@ -102,12 +102,17 @@ impl GrantStore {
 
     /// Load the Portcullis grant store for `user` from
     /// `<base>/<user>/policy.toml` (portcullisd's per-user layout). Unknown user
-    /// or no file → an empty store (default-deny).
+    /// or no file → an empty store (default-deny). A file that is there but
+    /// can't be read or parsed denies too, and says why: a silent deny reads
+    /// like "no grant" and hides a wrong mode or a broken file.
     pub fn load_portcullis(base: &str, user: &str) -> GrantStore {
         let path = format!("{base}/{user}/policy.toml");
         match portcullis_policy::Policy::load(std::path::Path::new(&path)) {
             Ok(p) => GrantStore::from_portcullis(&p),
-            Err(_) => GrantStore::default(),
+            Err(e) => {
+                eprintln!("choragusd: can't read {path} ({e}); that person's apps get no sound");
+                GrantStore::default()
+            }
         }
     }
 }
@@ -129,6 +134,17 @@ mod tests {
         assert_eq!(g.granted("org.atrium.player"), CAP_AUDIO);
         assert_eq!(g.granted("org.atrium.recorder"), CAP_AUDIO | CAP_MONITOR);
         assert_eq!(g.granted("org.atrium.meet"), CAP_AUDIO | CAP_MICROPHONE);
+    }
+
+    #[test]
+    fn a_policy_that_cant_be_read_denies() {
+        let t = std::env::temp_dir().join(format!("choragus-grant-{}", std::process::id()));
+        std::fs::create_dir_all(t.join("alice")).unwrap();
+        std::fs::write(t.join("alice/policy.toml"), "this is [not toml").unwrap();
+        let base = t.to_str().unwrap();
+        assert_eq!(GrantStore::load_portcullis(base, "alice").granted("org.atrium.music"), 0);
+        assert_eq!(GrantStore::load_portcullis(base, "nobody").granted("org.atrium.music"), 0);
+        std::fs::remove_dir_all(&t).unwrap();
     }
 
     #[test]
