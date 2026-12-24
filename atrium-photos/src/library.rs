@@ -15,6 +15,7 @@ use std::fs;
 use std::io::Write;
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use rustix::fs::{Mode, OFlags};
 use serde::{Deserialize, Serialize};
@@ -31,6 +32,8 @@ pub const THUMB_BUDGET: u64 = 256 << 20;
 pub const THUMB_SIDE: u32 = 512;
 /// The longest path kept, in bytes.
 pub const MAX_PATH: usize = 4096;
+/// The most bytes of the index read.
+pub const MAX_INDEX_BYTES: u64 = 256 << 20;
 
 /// The kinds of file shown, by name: the decoder decides what they are.
 pub const KINDS: &[&str] = &["jpg", "jpeg", "png", "gif", "webp", "svg"];
@@ -73,36 +76,49 @@ pub struct Walk {
     pub refused: Vec<(String, String)>,
 }
 
-/// Walk `root`, an open folder.
+/// The most entries read in the whole walk (folders and files of any kind).
+pub const MAX_WALK_ENTRIES: usize = 2_000_000;
+
+/// Walk `root`, an open folder. A folder waits on the stack as its parent's
+/// descriptor and its name, and is opened only when its turn comes, so at
+/// most [`MAX_DEPTH`] folders are open at once, however many are waiting.
 pub fn walk(root: &impl AsFd) -> Walk {
     let mut w = Walk::default();
     let Ok(top) = rustix::fs::openat(root, ".", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()) else {
         w.refused.push((String::new(), "the folder can't be opened".into()));
         return w;
     };
-    // Depth first, with an explicit stack (bounded by MAX_DEPTH levels).
-    let mut stack: Vec<(OwnedFd, String, usize)> = vec![(top, String::new(), 0)];
-    while let Some((dir, at, depth)) = stack.pop() {
-        let Ok(rd) = rustix::fs::Dir::read_from(&dir) else {
+    // (parent, name in it, path below the root, depth); the root has no parent.
+    type Pending = (Option<Rc<OwnedFd>>, String, String, usize);
+    let mut stack: Vec<Pending> = vec![(None, String::new(), String::new(), 0)];
+    let mut top = Some(top);
+    let mut entries = 0usize;
+    while let Some((parent, name, at, depth)) = stack.pop() {
+        let dir = match parent {
+            None => match top.take() { Some(t) => t, None => continue },
+            Some(p) => match rustix::fs::openat(&*p, name.as_str(),
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()) {
+                Ok(d) => d,
+                Err(e) => { w.refused.push((at, e.to_string())); continue }
+            },
+        };
+        let dir = Rc::new(dir);
+        let Ok(rd) = rustix::fs::Dir::read_from(&*dir) else {
             w.refused.push((at, "can't be read".into()));
             continue;
         };
-        let mut names = Vec::new();
         for (n, e) in rd.enumerate() {
-            if n >= MAX_ENTRIES {
+            entries += 1;
+            if n >= MAX_ENTRIES || entries > MAX_WALK_ENTRIES {
                 w.left_out += 1;
                 break;
             }
             let Ok(e) = e else { break };
-            let name = e.file_name().to_bytes();
-            if name == b"." || name == b".." {
+            let raw = e.file_name().to_bytes();
+            if raw == b"." || raw == b".." {
                 continue;
             }
-            names.push(name.to_vec());
-        }
-        names.sort();
-        for name in names {
-            let Ok(n) = String::from_utf8(name.clone()) else {
+            let Ok(n) = std::str::from_utf8(raw).map(str::to_string) else {
                 w.left_out += 1;
                 continue;
             };
@@ -114,20 +130,10 @@ pub fn walk(root: &impl AsFd) -> Walk {
                 w.left_out += 1;
                 continue;
             }
-            let Ok(st) = rustix::fs::statat(&dir, n.as_str(), rustix::fs::AtFlags::SYMLINK_NOFOLLOW) else { continue };
-            let kind = rustix::fs::FileType::from_raw_mode(st.st_mode as _);
-            match kind {
-                rustix::fs::FileType::Directory => {
-                    if depth + 1 > MAX_DEPTH {
-                        w.left_out += 1;
-                        continue;
-                    }
-                    match rustix::fs::openat(&dir, n.as_str(),
-                        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()) {
-                        Ok(d) => stack.push((d, path, depth + 1)),
-                        Err(e) => w.refused.push((path, e.to_string())),
-                    }
-                }
+            let Ok(st) = rustix::fs::statat(&*dir, n.as_str(), rustix::fs::AtFlags::SYMLINK_NOFOLLOW) else { continue };
+            match rustix::fs::FileType::from_raw_mode(st.st_mode as _) {
+                rustix::fs::FileType::Directory if depth + 1 > MAX_DEPTH => w.left_out += 1,
+                rustix::fs::FileType::Directory => stack.push((Some(dir.clone()), n, path, depth + 1)),
                 rustix::fs::FileType::RegularFile if is_picture(&n) => {
                     if w.found.len() >= MAX_PICTURES {
                         w.left_out += 1;
@@ -139,8 +145,36 @@ pub fn walk(root: &impl AsFd) -> Walk {
                 _ => {}
             }
         }
+        if entries > MAX_WALK_ENTRIES {
+            break;
+        }
     }
+    w.found.sort_by(|a, b| a.path.cmp(&b.path));
     w
+}
+
+/// Open the picture `found` names, for the decoder (PH2-M2): each folder
+/// on its path and the file itself `O_NOFOLLOW` from `root`, and the file
+/// must still be the one the walk saw (identity and size), or it is
+/// refused: a file swapped in after the walk never gets that record.
+pub fn open_found(root: &impl AsFd, found: &Found) -> std::io::Result<fs::File> {
+    let mut parts: Vec<&str> = found.path.split('/').collect();
+    let Some(last) = parts.pop() else { return Err(std::io::ErrorKind::InvalidInput.into()) };
+    let mut dir = rustix::fs::openat(root, ".", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?;
+    for p in parts {
+        if p.is_empty() || p == "." || p == ".." {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        dir = rustix::fs::openat(&dir, p, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?;
+    }
+    let f = rustix::fs::openat(&dir, last, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK, Mode::empty())?;
+    let st = rustix::fs::fstat(&f)?;
+    if rustix::fs::FileType::from_raw_mode(st.st_mode as _) != rustix::fs::FileType::RegularFile
+        || identity(&st) != found.id || st.st_size as u64 != found.size
+    {
+        return Err(std::io::Error::other(format!("{}: not the file the walk saw", found.path)));
+    }
+    Ok(fs::File::from(f))
 }
 
 /// Whether `name` is of a kind shown.
@@ -182,6 +216,10 @@ pub struct Record {
     pub facts: Facts,
     /// Whether its thumbnail is in the thumbnail folder.
     pub thumb: bool,
+    /// When its thumbnail was last shown (seconds): the thumbnails least
+    /// lately shown go first when over budget (atime can't say, on noatime).
+    #[serde(default)]
+    pub last_shown: i64,
 }
 
 impl Record {
@@ -264,7 +302,7 @@ impl Index {
     /// Record what the decoder said of `found`.
     pub fn put(&mut self, found: &Found, facts: Facts, thumb: bool) {
         self.records.insert(found.path.clone(),
-            Record { path: found.path.clone(), id: found.id, size: found.size, mtime: found.mtime, facts, thumb });
+            Record { path: found.path.clone(), id: found.id, size: found.size, mtime: found.mtime, facts, thumb, last_shown: 0 });
     }
 
     /// Forget one picture (Photos' own Delete, after Files removed it):
@@ -281,15 +319,51 @@ impl Index {
         v
     }
 
+    /// Mark `path`'s thumbnail as shown at `now`.
+    pub fn shown(&mut self, path: &str, now: i64) {
+        if let Some(r) = self.records.get_mut(path) {
+            r.last_shown = now;
+        }
+    }
+
+    /// Keep the thumbnails under `budget` bytes: those least lately shown
+    /// go first. `size_of` gives a thumbnail's size on disk. Returns the
+    /// names to remove; their records then say `thumb: false`.
+    pub fn trim_thumbs(&mut self, budget: u64, size_of: impl Fn(&str) -> u64) -> Vec<String> {
+        let mut with: Vec<(i64, String, u64, String)> = self.records.values().filter(|r| r.thumb)
+            .map(|r| { let n = r.id.thumb_name(); let len = size_of(&n); (r.last_shown, r.path.clone(), len, n) }).collect();
+        let mut total: u64 = with.iter().map(|w| w.2).sum();
+        with.sort();
+        let mut gone = Vec::new();
+        for (_, path, len, name) in with {
+            if total <= budget {
+                break;
+            }
+            total -= len;
+            if let Some(r) = self.records.get_mut(&path) {
+                r.thumb = false;
+            }
+            gone.push(name);
+        }
+        gone
+    }
+
     /// Read the index at `path`: one JSON record a line. A line that
     /// doesn't parse is skipped (its picture is decoded again); a file
     /// that isn't there is an empty index.
     pub fn load(path: &Path) -> std::io::Result<Index> {
-        let text = match fs::read_to_string(path) {
-            Ok(t) => t,
+        // Read at most MAX_INDEX_BYTES: a larger file is cut there (the
+        // pictures past the cut are decoded again).
+        use std::io::Read;
+        let mut text = String::new();
+        let file = match fs::File::open(path) {
+            Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Index::default()),
             Err(e) => return Err(e),
         };
+        let mut bytes = Vec::new();
+        file.take(MAX_INDEX_BYTES).read_to_end(&mut bytes)?;
+        text.push_str(&String::from_utf8_lossy(&bytes));
         let mut ix = Index::default();
         for line in text.lines().take(MAX_PICTURES) {
             if let Ok(r) = serde_json::from_str::<Record>(line) {
@@ -330,31 +404,6 @@ impl Thumbs {
             }
         }
     }
-
-    /// Keep the folder under `budget`: the least recently used first out.
-    /// The names removed (their records then say `thumb: false`).
-    pub fn trim(&self, budget: u64) -> Vec<String> {
-        let Ok(rd) = fs::read_dir(&self.dir) else { return Vec::new() };
-        let mut all: Vec<(std::time::SystemTime, u64, String)> = rd.filter_map(|e| {
-            let e = e.ok()?;
-            let n = e.file_name().into_string().ok()?;
-            let md = e.metadata().ok()?;
-            (md.is_file() && valid_thumb_name(&n)).then(|| (md.accessed().or_else(|_| md.modified()).ok().unwrap_or(std::time::UNIX_EPOCH), md.len(), n))
-        }).collect();
-        let mut total: u64 = all.iter().map(|a| a.1).sum();
-        all.sort();
-        let mut gone = Vec::new();
-        for (_, len, n) in all {
-            if total <= budget {
-                break;
-            }
-            if fs::remove_file(self.dir.join(&n)).is_ok() {
-                total -= len;
-                gone.push(n);
-            }
-        }
-        gone
-    }
 }
 
 /// Only the names [`Identity::thumb_name`] makes.
@@ -388,9 +437,9 @@ mod tests {
         std::os::unix::fs::symlink(outside.join("secret.jpg"), root.join("s.jpg")).unwrap();
         let w = walk(&open(&root));
         let paths: Vec<&str> = w.found.iter().map(|f| f.path.as_str()).collect();
-        assert_eq!(paths, ["a.jpg", "2024/July/b.PNG"]);
+        assert_eq!(paths, ["2024/July/b.PNG", "a.jpg"]);
         assert_eq!(w.left_out, 2, "the two links");
-        assert_eq!(w.found[1].size, 2);
+        assert_eq!(w.found[0].size, 2);
     }
 
     #[test]
@@ -469,18 +518,54 @@ mod tests {
     }
 
     #[test]
-    fn thumbnails_stay_under_the_budget_and_only_their_names_are_touched() {
-        let t = tempfile::tempdir().unwrap();
-        let th = Thumbs { dir: t.path().to_path_buf() };
+    fn thumbnails_least_lately_shown_go_first_and_only_their_names_are_removed() {
+        let mut ix = Index::default();
         for i in 0..4u64 {
-            fs::write(t.path().join(Identity { dev: 1, ino: i, birth: 1 }.thumb_name()), vec![0u8; 100]).unwrap();
+            ix.put(&found(&format!("{i}.jpg"), i, 1, 1), Facts::default(), true);
+            ix.shown(&format!("{i}.jpg"), [30, 10, 40, 20][i as usize]);
         }
-        fs::write(t.path().join("index"), vec![0u8; 1000]).unwrap();
-        let gone = th.trim(250);
-        assert_eq!(gone.len(), 2);
-        assert!(t.path().join("index").exists(), "not a thumbnail: left alone");
-        th.remove(&["../index".into(), "index".into()]);
+        let gone = ix.trim_thumbs(250, |_| 100);
+        assert_eq!(gone, [Identity { dev: 1, ino: 1, birth: 7 }.thumb_name(), Identity { dev: 1, ino: 3, birth: 7 }.thumb_name()]);
+        assert!(!ix.records["1.jpg"].thumb && !ix.records["3.jpg"].thumb && ix.records["0.jpg"].thumb);
+        let t = tempfile::tempdir().unwrap();
+        fs::write(t.path().join("index"), b"").unwrap();
+        Thumbs { dir: t.path().to_path_buf() }.remove(&["../index".into(), "index".into()]);
         assert!(t.path().join("index").exists());
         assert!(valid_thumb_name("1-a-ff.png") && !valid_thumb_name("1-a.png") && !valid_thumb_name("../1-a-b.png"));
+    }
+
+    #[test]
+    fn a_picture_is_opened_only_while_it_is_the_one_the_walk_saw() {
+        let t = tempfile::tempdir().unwrap();
+        fs::create_dir_all(t.path().join("d")).unwrap();
+        fs::write(t.path().join("d/a.jpg"), b"one").unwrap();
+        let root = open(t.path());
+        let w = walk(&root);
+        let f = &w.found[0];
+        assert!(open_found(&root, f).is_ok());
+        // Swapped for another file after the walk: refused.
+        // (The old one kept aside, so the new one has another inode.)
+        fs::rename(t.path().join("d/a.jpg"), t.path().join("aside.jpg")).unwrap();
+        fs::write(t.path().join("d/a.jpg"), b"two").unwrap();
+        let e = open_found(&root, f).unwrap_err();
+        assert!(e.to_string().contains("not the file"), "{e}");
+        // A link on the way: refused.
+        fs::rename(t.path().join("d"), t.path().join("e")).unwrap();
+        std::os::unix::fs::symlink(t.path().join("e"), t.path().join("d")).unwrap();
+        assert!(open_found(&root, f).is_err());
+    }
+
+    #[test]
+    fn many_waiting_folders_hold_no_descriptors() {
+        let t = tempfile::tempdir().unwrap();
+        for i in 0..3000 {
+            fs::create_dir(t.path().join(format!("f{i}"))).unwrap();
+        }
+        fs::write(t.path().join("f2999/x.jpg"), b"").unwrap();
+        // More waiting folders than a usual descriptor limit (1024): a walk
+        // that held one open per waiting folder refused the rest.
+        let w = walk(&open(t.path()));
+        assert!(w.refused.is_empty(), "{:?}", &w.refused[..w.refused.len().min(3)]);
+        assert_eq!(w.found.len(), 1);
     }
 }

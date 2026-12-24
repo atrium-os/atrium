@@ -43,9 +43,9 @@ music; that is not here.
 |---|---|
 | `atrium-music/` (org.atrium.music) | The window: Artists, Albums, Songs, Playlists; a queue; Now Playing with seek and volume; Show in Files. One instance per persona. |
 | `music` capability | portcullisd mounts `<persona home>/Music` read-only at `/atrium/home/Music`, as `pictures` does. Consent sheet: "Your Music folder (to listen to)". |
-| `atrium-music-worker` | In Music's jail, `cap_enter` after setup, like Player's worker: given one open file at a time, answers `Tags` (title, artist, album, album artist, track, disc, year, duration, cover picture bytes) and streams PCM for `Play`. Cover bytes go on to the image decoder (`org.atrium.image-decode`), never decoded here. |
-| The index | `$HOME/.local/share/atrium-music/index`: one record per song, by identity (dev, ino, birth time), as Photos' (photos.md §10). Covers as 256 px PNGs, 64 MiB cap. `playlists.toml` names songs by identity. |
-| Playback | A Lyra stream (Choragus role `Music`, ducked by calls and alarms), gapless within an album, a queue of at most 10 000 songs. |
+| `atrium-music-worker` | A separate process in Music's jail, one per job (a song's tags, or its playback), started with only the song's descriptor and its reply pipe (everything else closed with `close_range` before `cap_enter`), `RLIMIT_AS`, `RLIMIT_NOFILE` and a CPU limit per job; a refusal ends it and the next job gets a fresh one, so one song can't poison the next (MU-M1). It answers `Tags` (title, artist, album, album artist, track, disc, year, measured duration, cover bytes) and writes PCM into a ring; it never holds the Lyra stream, which the app writes. Cover bytes go on to the image decoder (`org.atrium.image-decode`), never decoded here. |
+| The index | `$HOME/.local/share/atrium-music/index`: one record per song, by identity (dev, ino, birth time), as Photos' (photos.md §10). Covers as 256 px PNGs, 64 MiB cap. `playlists.toml` names songs by identity and by content (MU-M2): a restore makes new inodes, so a record whose (ino, birth) no longer matches is kept when the file at its path has the same content id (Tessera's), or, off Tessera, the same size and hash of its first and last 64 KiB. Same bytes is not the PH-M4 swap; a reused inode with other bytes is still dropped. The same rule holds for Photos' albums. |
+| Playback | A Lyra stream (Choragus role `Music`, which only the system-installed org.atrium.music may claim, MU-L2; ducked by calls and alarms), gapless within an album, a queue of at most 10 000 songs. Titles shown in the bar and the lock screen go through `names::shown`; on the lock screen only if the person turned titles on (choragusd's `lock_titles`, off by default, MU-L1). |
 
 ## 4. Formats
 
@@ -55,11 +55,17 @@ music; that is not here.
 | FLAC | libFLAC, or claxon (Rust) | BSD-3 / Apache-2.0 | yes |
 | MP3 | minimp3 (C, single header) | CC0 | yes |
 | WAV, AIFF | own reader (PCM only) | ours | yes |
-| AAC, ALAC (M4A) | Symphonia's are MPL-2.0; no permissive mature C AAC | case by case | §7 q2 |
+| AAC, ALAC (M4A) | Symphonia's are MPL-2.0 (FAAD2 is GPL, fdk-aac isn't permissive) | case by case, behind a build feature until decided (MU-L3) | §7 q2 |
 
 Each is checked with `scripts/licence-audit.py` when it is added. Tags:
 ID3v2.3/2.4 (and v1), Vorbis comments, FLAC `PICTURE`, MP4 `ilst` if M4A
-is in. Our own tag readers, in safe Rust, with `cargo fuzz` targets.
+is in. Our own tag readers, in safe Rust, with `cargo fuzz` targets, and
+these traps closed (MU-M3): ID3v2 synchsafe sizes checked, unsynchronisation
+undone within a frame only, compressed and encrypted frames skipped (no
+inflate, so no bomb), at most 512 frames, UTF-16 BOM and even length
+checked; every Vorbis comment and FLAC `PICTURE` length checked before
+anything is allocated, at most 64 comments; MP4 at most 16 box levels, a
+64-bit size bounded by the file, no child past its parent.
 
 ## 5. Bounds
 
@@ -68,7 +74,8 @@ is in. Our own tag readers, in safe Rust, with `cargo fuzz` targets.
 - A tag string at most 1 KiB, cut and stripped of controls and bidi
   characters (atrium_photos::names); at most 64 tags a song; a cover at
   most 16 MiB read, decoded to 256 px.
-- A song longer than 24 hours is refused. PCM goes through a bounded ring:
+- A song longer than 24 hours is refused, by its measured length (samples
+  decoded), never by what its header claims. PCM goes through a bounded ring:
   the worker never gets ahead of the stream by more than 2 s.
 - One worker job at a time; the walk's tag reading runs only while the
   library window is open or the person asked (`music rescan`).
@@ -98,3 +105,10 @@ is in. Our own tag readers, in safe Rust, with `cargo fuzz` targets.
    after a case-by-case review.
 3. **When the window closes.** Keep playing in the background with the bar's
    now-playing (recommended); or stop when the window closes.
+
+## 8. Review
+
+Design review: docs/reviews/2026-12-24-music-design-review.md. Taken in:
+MU-M1 (worker process per job, closed descriptors, limits, no Lyra
+stream), MU-M2 (identity by content after a restore, also for Photos),
+MU-M3 (tag traps), MU-L1..L3.

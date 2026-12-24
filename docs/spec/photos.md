@@ -160,3 +160,14 @@ a fuzz target until the tree has cargo-fuzz).
 
 Every option on the Photos card needs this: with "only pictures you pick",
 the walk's root is Photos' own folder of copies instead of Pictures.
+
+After review (docs/reviews 8540e6559): folders wait on the walk's stack as
+(parent descriptor, name) and are opened only when popped, so at most 32
+are open (PH2-M1); no per-folder sort, `found` sorted once; at most 2 000 000
+entries a walk; `open_found` opens a picture for the decoder `O_NOFOLLOW`
+along its path and refuses it unless its identity and size are the walk's
+(PH2-M2); thumbnails are trimmed by `last_shown` in the record, not atime;
+the index read is capped at 256 MiB; shown names also lose U+2028/2029,
+U+FFF9..FFFB and the tag characters. 11 host tests. Still to do with
+albums (music.md MU-M2): a record whose inode changed but whose content is
+the same (a restore) is kept.

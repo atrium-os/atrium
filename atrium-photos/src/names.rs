@@ -20,7 +20,8 @@ pub fn shown(name: &str) -> String {
 /// overrides and isolates, marks, zero-width characters, the BOM.
 fn hidden(c: char) -> bool {
     c.is_control()
-        || matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}' | '\u{00ad}')
+        || matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}'
+            | '\u{feff}' | '\u{00ad}' | '\u{fff9}'..='\u{fffb}' | '\u{e0001}'..='\u{e007f}')
 }
 
 #[cfg(test)]
@@ -35,5 +36,7 @@ mod tests {
         let s = shown(&long);
         assert!(s.len() <= MAX_NAME && s.chars().all(|c| c == 'é'));
         assert_eq!(s.len(), 254);
+        // Line and paragraph separators, interlinear annotation, tags.
+        assert_eq!(shown("a\u{2028}b\u{2029}c\u{fff9}d\u{e0041}e\u{e007f}"), "abcde");
     }
 }
