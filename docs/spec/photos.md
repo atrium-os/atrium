@@ -135,3 +135,28 @@ under 2, an EXIF pointer back to IFD0, a date offset past the block, a
 directory of 65 535 entries, 64 segments before the block, and every byte
 of a good block changed to 5 values and every cut of it (the stand-in for
 a fuzz target until the tree has cargo-fuzz).
+
+## 10. As built: P2 (2026-12-24)
+
+`atrium-photos/src/library.rs` and `names.rs`, host-tested (8 tests):
+
+- `walk(root fd)`: every folder opened `openat(O_DIRECTORY | O_NOFOLLOW)`
+  relative to the one above, never by path; links counted as left out,
+  never followed; at most 32 levels, 200 000 pictures, 4096-byte paths;
+  hidden names and names that aren't UTF-8 left out; pictures by name
+  (jpg, jpeg, png, gif, webp, svg; the decoder decides what they are).
+- `Identity { dev, ino, birth }` (`st_birthtime` on FreeBSD); the
+  thumbnail is named by it.
+- `Index::reconcile`: a record stays only while path, identity, size and
+  change time all hold; any other is dropped with its thumbnail and the
+  file at that path decoded afresh, newest first (PH-M2, PH-M4).
+  `forget` for Photos' own Delete. `timeline` by date taken, else change
+  time. The index is one JSON record a line, written whole and renamed;
+  a broken line is skipped (that picture is decoded again).
+- `Thumbs::trim` keeps the folder under 256 MiB, least recently used
+  first, and touches only names of the thumbnail form.
+- `names::shown`: controls, bidirectional and zero-width characters
+  removed, cut to 255 bytes (PH-L2).
+
+Every option on the Photos card needs this: with "only pictures you pick",
+the walk's root is Photos' own folder of copies instead of Pictures.

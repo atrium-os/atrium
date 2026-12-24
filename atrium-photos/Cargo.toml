@@ -1,0 +1,22 @@
+[package]
+name = "atrium-photos"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Photos (docs/spec/photos.md): the persona's Pictures folder as a library. Pictures are decoded only by the system's image decoder; Photos keeps derived thumbnails and dates in its own data."
+
+[lib]
+name = "atrium_photos"
+path = "src/lib.rs"
+
+[dependencies]
+rustix = { version = "1", features = ["fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+panic = "abort"
