@@ -70,7 +70,8 @@ mk $LAUNCHER Launcher console_probe console_probe 'graphics = "fresco"\napp-laun
 mk $TERM_ID Terminal atrium-term-socket atrium-term-socket 'graphics = "fresco"\nconsoles = true' 'on\n' .trace
 mk $WS_ID Workspaces atrium-workspaces atrium-workspaces 'graphics = "fresco"\nworkspaces = true'
 mk $IDE Ide ide_probe ide_probe 'graphics = "fresco"\nworkspace-exec = true' 'proj\n' targets
-mkdir -p /atrium/sockets/portcullis /var/run/atrium; rm -f $PSOCK /var/run/atrium/stoad.sock
+# The IDE (workspace-exec) mounts the install sheet's socket folder.
+mkdir -p /atrium/sockets/portcullis /atrium/sockets/opifex-sheet /var/run/atrium; rm -f $PSOCK /var/run/atrium/stoad.sock
 : > $LOG
 daemon -f -o $B/stoad.log env STOA_CTL=/var/run/atrium/stoad.sock STOA_STATE=off $B/stoad
 sleep 1; chmod 600 /var/run/atrium/stoad.sock

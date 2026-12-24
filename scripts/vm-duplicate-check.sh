@@ -180,7 +180,7 @@ sleep 8
 shot dup-0
 press 130 140            # copy (Scratch first, then copy, first, orig)
 shot dup-1
-press 539 430            # Duplicate… (under three uses rows)
+press 514 119            # Duplicate… (beside Open terminal)
 shot dup-2
 press 400 104            # the name field
 typ "viaapp"

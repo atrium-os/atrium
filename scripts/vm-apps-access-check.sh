@@ -100,7 +100,8 @@ cp $B/home_probe $B/files-probe/bin/files_stay_probe
 printf '[app]\nid = "%s"\nname = "Files"\nversion = "1"\nentry = "bin/files_stay_probe"\n\n[capabilities]\nhome-files = true\n' $FILES > $B/files-probe/atrium.toml
 openssl dgst -sha256 -sign /root/of-key.pem -out $B/files-probe/atrium.toml.sig $B/files-probe/atrium.toml
 opifex install --root $B/files-state $B/files-probe >/dev/null
-mkdir -p /atrium/sockets/clipboard /atrium/sockets/notify
+# Settings' jail mounts Opifex's and the install sheet's socket folders (app-grants).
+mkdir -p /atrium/sockets/clipboard /atrium/sockets/notify /atrium/sockets/opifex /atrium/sockets/opifex-sheet
 printf '[personas.work]\ncolour = "blue"\n' > $POL
 daemon -f -o $B/sigillum.log $B/sigillum_stand_in $B/sigillum.sock
 mkdir -p /atrium/sockets/portcullis; rm -f $PSOCK
@@ -251,6 +252,7 @@ i=0; while [ $i -lt 20 ] && [ "$(count "persona work is now Some(\"green\")")" =
 [ "$(count "persona work is now Some(\"green\")")" = 1 ] && ok "Work is green now" || bad "colour: $(V "grep -i 'persona\|REFUSED' $LOG | tail -3")"
 V "grep -A1 '^\[personas.work\]' $POL | grep -q green" && ok "in her policy" || bad "policy: $(V "cat $POL")"
 V "install -m 0644 /dev/null /etc/atrium/developer-mode; mv $B/files-state/apps/$FILES /var/lib/atrium/apps/$FILES &&
+   portcullis policy grant --system $FILES >/dev/null &&
    daemon -f -o $B/files.log su -m alice -c 'portcullis launch --no-prompt $FILES'"
 i=0; while [ $i -lt 30 ] && ! V "grep -q 'home-probe:' $B/files.log"; do sleep 2; i=$((i+2)); done
 files_pid_before=$(V "pgrep -j org_atrium_scrinium -x files_stay_probe" 2>/dev/null)

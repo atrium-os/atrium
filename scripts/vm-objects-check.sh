@@ -137,7 +137,7 @@ i=0; while [ $i -lt 60 ] && ! V "grep -q 'is app $WS_ID' $LOG"; do sleep 2; i=$(
 sleep 8
 press 130 140            # appb (Scratch, appb, liba, loner, stranger)
 shot obj-0
-press 420 245            # Share compiled objects with them
+press 418 174            # Share compiled objects with them (the Uses header row)
 sleep 3
 shot obj-1
 check "the checkbox turns appb's on" "objects=on" "$(V "su -m alice -c 'portcullis workspace list'" | awk '$1 == "appb" {print $7}')"
