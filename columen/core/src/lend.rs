@@ -1,0 +1,168 @@
+//! Lending a SchedContext over a call (kernel spec §6.2; the rules
+//! are the model's, `columen-model/src/lend.rs`).
+//!
+//! The SchedContext names the Reply object through which it reached
+//! the thread that has it, and that Reply object names the one
+//! before: a stack through the Reply objects that hold the callers,
+//! at most [`MAX_LEND_DEPTH`] deep, so that whoever ends a call
+//! anywhere along it does bounded work. A link is written at both
+//! ends and read at both; a Reply object that goes lets its caller
+//! go first, which takes it out of the stack, so no link outlives
+//! what it names (review finding C-L-2).
+
+use crate::handle::Header;
+use crate::kernel::{Kernel, Stop};
+use crate::mem::{Fault, Mem};
+use columen_abi::{Error, ObjectType};
+
+/// The most passive servers one SchedContext is lent through at once.
+pub const MAX_LEND_DEPTH: u64 = 8;
+
+impl<M: Mem> Kernel<M> {
+    /// Whether the call of `caller` may meet `receiver`: `TooDeep` if
+    /// the meeting would lend the caller's SchedContext deeper than
+    /// it goes.
+    pub(crate) fn lend_fit(&self, caller: Header, receiver: Header) -> Result<(), Stop> {
+        if receiver.sched(&self.mem, self.keys)?.is_some() {
+            return Ok(());
+        }
+        let Some(s) = caller.sched(&self.mem, self.keys)? else {
+            return Ok(());
+        };
+        if s.lent_depth(&self.mem)? >= MAX_LEND_DEPTH {
+            return Err(Error::TooDeep.into());
+        }
+        Ok(())
+    }
+
+    /// The call of `caller` has met `receiver`, and `reply` holds the
+    /// caller: a receiver without a SchedContext has the caller's
+    /// from now until that Reply object lets the caller go.
+    pub(crate) fn lend(
+        &mut self,
+        caller: Header,
+        receiver: Header,
+        reply: Header,
+    ) -> Result<(), Fault> {
+        if receiver.sched(&self.mem, self.keys)?.is_some() {
+            return Ok(());
+        }
+        let Some(s) = caller.sched(&self.mem, self.keys)? else {
+            return Ok(());
+        };
+        let depth = s.lent_depth(&self.mem)?;
+        if depth >= MAX_LEND_DEPTH {
+            return Err(Fault::Corrupt(s.at()));
+        }
+        let outer = s.lent(&self.mem, self.keys)?;
+        // The caller's deadline stays on the timer of the core its
+        // time was on.
+        self.timer_stays(caller, s.sched_core(&self.mem)?)?;
+        caller.set_sched(&mut self.mem, None)?;
+        receiver.set_sched(&mut self.mem, Some(s))?;
+        s.set_sched(&mut self.mem, Some(receiver))?;
+        reply.set_lent(&mut self.mem, Some(s))?;
+        reply.set_lent_outer(&mut self.mem, outer)?;
+        s.set_lent(&mut self.mem, Some(reply))?;
+        s.set_lent_depth(&mut self.mem, depth.saturating_add(1))
+    }
+
+    /// The Reply object `reply` lets its caller go: a SchedContext
+    /// lent through it is taken from whoever has it and bound to
+    /// `caller`, if that thread can have it. Reply objects further
+    /// along the chain forget it.
+    pub(crate) fn unlend(&mut self, reply: Header, caller: Option<Header>) -> Result<(), Fault> {
+        let Some(s) = reply.lent(&self.mem, self.keys)? else {
+            return Ok(());
+        };
+        let corrupt = Fault::Corrupt(s.at());
+        let mut at = s.lent(&self.mem, self.keys)?;
+        let mut depth = s.lent_depth(&self.mem)?;
+        let mut found = false;
+        for _ in 0..MAX_LEND_DEPTH {
+            let Some(top) = at else {
+                break;
+            };
+            if top.lent(&self.mem, self.keys)? != Some(s) {
+                return Err(corrupt);
+            }
+            at = top.lent_outer(&self.mem, self.keys)?;
+            top.set_lent(&mut self.mem, None)?;
+            top.set_lent_outer(&mut self.mem, None)?;
+            depth = depth.checked_sub(1).ok_or(corrupt)?;
+            // The next one down is the top for the reads that follow.
+            s.set_lent(&mut self.mem, at)?;
+            if top == reply {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return Err(corrupt);
+        }
+        s.set_lent_depth(&mut self.mem, depth)?;
+        if let Some(holder) = s.sched(&self.mem, self.keys)? {
+            // As for a thread whose SchedContext is unbound.
+            self.give_up(holder)?;
+            self.timer_stays(holder, s.sched_core(&self.mem)?)?;
+            holder.set_sched(&mut self.mem, None)?;
+            s.set_sched(&mut self.mem, None)?;
+            self.requeue(holder)?;
+        }
+        let Some(caller) = caller else {
+            return Ok(());
+        };
+        if caller.kind(&self.mem)? == ObjectType::Thread
+            && caller.caps(&self.mem)? != 0
+            && !caller.is_dying(&self.mem)?
+            && caller.sched(&self.mem, self.keys)?.is_none()
+        {
+            caller.set_sched(&mut self.mem, Some(s))?;
+            s.set_sched(&mut self.mem, Some(caller))?;
+        }
+        Ok(())
+    }
+
+    /// A lent SchedContext is called back: the call of the thread it
+    /// was first lent by ends with `Cancelled`, which returns it.
+    pub(crate) fn recall(&mut self, s: Header) -> Result<(), Fault> {
+        let mut at = s.lent(&self.mem, self.keys)?;
+        let mut first = None;
+        for _ in 0..MAX_LEND_DEPTH {
+            let Some(reply) = at else {
+                break;
+            };
+            first = Some(reply);
+            at = reply.lent_outer(&self.mem, self.keys)?;
+        }
+        let Some(first) = first else {
+            return Ok(());
+        };
+        let owner = first
+            .held(&self.mem, self.keys)?
+            .ok_or(Fault::Corrupt(first.at()))?;
+        self.cancel_wait(owner, Error::Cancelled)?;
+        if s.lent(&self.mem, self.keys)?.is_some() {
+            return Err(Fault::Corrupt(s.at()));
+        }
+        Ok(())
+    }
+
+    /// How deep the SchedContext is lent, and the Reply object through
+    /// which it reached the thread that has it. For checkers.
+    ///
+    /// # Errors
+    /// As [`Header::lent`].
+    pub fn lent_of(&self, s: Header) -> Result<Option<(u64, Header)>, Fault> {
+        let depth = s.lent_depth(&self.mem)?;
+        Ok(s.lent(&self.mem, self.keys)?.map(|reply| (depth, reply)))
+    }
+
+    /// The SchedContext lent through the Reply object. For checkers.
+    ///
+    /// # Errors
+    /// As [`Header::lent`].
+    pub fn lent_through(&self, reply: Header) -> Result<Option<Header>, Fault> {
+        reply.lent(&self.mem, self.keys)
+    }
+}

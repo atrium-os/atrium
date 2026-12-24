@@ -113,6 +113,10 @@ impl<M: Mem> Kernel<M> {
     /// since neither slot ever holds a thread.
     pub(crate) fn detach_thread(&mut self, h: Header, rounds: u8) -> Result<(), Fault> {
         let kind = h.kind(&self.mem)?;
+        // A SchedContext that is lent comes back first.
+        if kind == ObjectType::SchedContext {
+            self.recall(h)?;
+        }
         let other = h.sched(&self.mem, self.keys)?;
         let thread = match kind {
             ObjectType::Thread => Some(h),
@@ -386,7 +390,10 @@ impl<M: Mem> Kernel<M> {
     pub fn bind_sched(&mut self, thread: SlotName, sched: SlotName) -> Result<(), Stop> {
         let t = self.written(thread, ObjectType::Thread)?.object;
         let s = self.written(sched, ObjectType::SchedContext)?.object;
-        if t.sched(&self.mem, self.keys)?.is_some() || s.sched(&self.mem, self.keys)?.is_some() {
+        if t.sched(&self.mem, self.keys)?.is_some()
+            || s.sched(&self.mem, self.keys)?.is_some()
+            || s.lent(&self.mem, self.keys)?.is_some()
+        {
             return Err(Error::AlreadyMapped.into());
         }
         t.set_sched(&mut self.mem, Some(s))?;
@@ -403,7 +410,7 @@ impl<M: Mem> Kernel<M> {
     /// if it is bound to no thread.
     pub fn unbind_sched(&mut self, sched: SlotName) -> Result<(), Stop> {
         let s = self.written(sched, ObjectType::SchedContext)?.object;
-        if s.sched(&self.mem, self.keys)?.is_none() {
+        if s.sched(&self.mem, self.keys)?.is_none() && s.lent(&self.mem, self.keys)?.is_none() {
             return Err(Error::NotMapped.into());
         }
         self.detach_thread(s, LEAF_ROUNDS)?;

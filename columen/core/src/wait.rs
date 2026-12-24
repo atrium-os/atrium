@@ -508,7 +508,11 @@ impl<M: Mem> Kernel<M> {
                 self.dequeue(endpoint, t)?;
                 reply.set_held(&mut self.mem, None)?;
             }
-            Waiting::Answering(reply) => reply.set_held(&mut self.mem, None)?,
+            Waiting::Answering(reply) => {
+                reply.set_held(&mut self.mem, None)?;
+                // The time it lent comes back with it.
+                self.unlend(reply, Some(t))?;
+            }
             Waiting::Notified(notification) => notification.set_waiter(&mut self.mem, None)?,
         }
         t.set_wait(&mut self.mem, None)?;
@@ -984,6 +988,23 @@ impl<M: Mem> Kernel<M> {
         }
     }
 
+    /// As [`Kernel::may_block`], for a receive: a thread that lacks
+    /// nothing but a SchedContext may wait to receive, for it is by
+    /// waiting there that a passive server comes by time (kernel spec
+    /// §6.2).
+    pub(crate) fn may_receive(&self, t: Header) -> Result<(), Stop> {
+        let passive = t.kind(&self.mem)? == ObjectType::Thread
+            && t.caps(&self.mem)? != 0
+            && !t.is_dying(&self.mem)?
+            && t.is_started(&self.mem)?
+            && t.wait(&self.mem, self.keys)?.is_none()
+            && t.sched(&self.mem, self.keys)?.is_none();
+        if !(passive || self.can_run(t)?) || self.thread_space(t)?.is_none() {
+            return Err(Error::NotConfigured.into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn may_block(&self, t: Header) -> Result<(), Stop> {
         if !self.can_run(t)? || self.thread_space(t)?.is_none() {
             return Err(Error::NotConfigured.into());
@@ -1203,7 +1224,8 @@ impl<M: Mem> Kernel<M> {
             return Ok(Progress::Done);
         };
         match self
-            .takes_words(receiver, beyond)
+            .lend_fit(caller, receiver)
+            .and_then(|()| self.takes_words(receiver, beyond))
             .and_then(|()| self.hand_over(given, theirs, they))
         {
             Err(Stop::Refused(_)) if sent => return Ok(Progress::Preempted),
@@ -1213,10 +1235,13 @@ impl<M: Mem> Kernel<M> {
         self.leave(receiver, Waiting::Receiving(endpoint, reply))?;
         receiver.set_answer(&mut self.mem, Some(Ok(badge)))?;
         receiver.set_message(&mut self.mem, message)?;
-        self.requeue(receiver)?;
         self.give_up(caller)?;
         caller.set_message(&mut self.mem, None)?;
         self.held_for_answer(caller, reply, root, &into, accept)?;
+        // A receiver with no time of its own runs on the caller's
+        // (kernel spec §6.2).
+        self.lend(caller, receiver, reply)?;
+        self.requeue(receiver)?;
         self.set_fault_wait(caller, fault)?;
         self.timer_begin(caller, until)?;
         Ok(Progress::Done)
@@ -1301,7 +1326,7 @@ impl<M: Mem> Kernel<M> {
         // A receive sends nothing.
         let root = self.thread_root(receiver)?.ok_or(Error::NotConfigured)?;
         let into = pack(into);
-        self.may_block(receiver)?;
+        self.may_receive(receiver)?;
         let (_, rcap) = self.named_cap(self.resolve(root, at, Reach::Use)?)?;
         if rcap.kind != ObjectType::Endpoint {
             return Err(Error::WrongKind.into());
@@ -1349,6 +1374,7 @@ impl<M: Mem> Kernel<M> {
             let met = match self.caller_fit(theirs, names.via, endpoint, &names.items) {
                 Ok((badge, given)) => self
                     .sends_words(Some(caller), beyond)
+                    .and_then(|()| self.lend_fit(caller, receiver))
                     .and_then(|()| self.takes_words(receiver, beyond))
                     .and_then(|()| self.hand_over(given, slots, accept))
                     .map(|()| badge),
@@ -1364,6 +1390,7 @@ impl<M: Mem> Kernel<M> {
                     let fault = self.fault_wait(caller)?;
                     self.leave_place(caller, Waiting::Calling(endpoint))?;
                     self.held_for_answer(caller, held, theirs, &names.into, names.accept)?;
+                    self.lend(caller, receiver, held)?;
                     self.set_fault_wait(caller, fault)?;
                     receiver.set_answer(&mut self.mem, Some(Ok(badge)))?;
                     self.set_heard(receiver, false)?;
