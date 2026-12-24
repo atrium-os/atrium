@@ -1743,7 +1743,7 @@ several cores, and without timeouts or priorities).
 Not built: capabilities in a message sent by a trap, the buffer for longer
 messages, the bound notification of `Recv`.
 
-#### 6.1.3 The message buffer and capabilities by a trap: a design note (2026-12-24, not built, not reviewed)
+#### 6.1.3 The message buffer and capabilities by a trap (design note of 2026-12-24, reviewed; built the same day, the build not yet reviewed)
 
 What is missing after the traps of §6.1.2: a message longer than six words, and
 capabilities in a message sent by a trap. Both need a place the program and the
@@ -1833,6 +1833,49 @@ review's extension). Planted faults for each refusal above.
 2. Is a copy of 2 KiB under the lock acceptable beside the 2 MiB zeroing of C-T-11?
 3. Capability names in the buffer, or in three more registers? The buffer costs a
    read of shared memory, once; registers are full on x86-64.
+
+**The review's answers (2026-12-24, nothing High).** Refuse, never cut short. A copy
+of 2 KiB under the lock is fine. Capability names in registers if three slot
+addresses fit beside the header and the deadline, otherwise from the buffer, once.
+Three points to build in: one frame as the buffer of both sides is defined and
+tested; the copy is one pass that reads nothing back from a buffer; the ABI says
+that a caller keeps its buffer while it waits.
+
+**As built (2026-12-24).** As the note says, with these choices and differences.
+
+- **Errors.** A sender with no buffer whose message needs one: `NotConfigured`,
+  nothing changed. A receiver with no buffer met by such a message: the sender has
+  `NotAccepted` and the receiver waits on. A queued caller that has lost its buffer
+  when a receiver meets it is sent away with `NotConfigured`, which costs the
+  receive one unit of its budget like any caller sent away. An answer too long for
+  a caller that has lost its buffer lets the caller go with `NotAccepted`; no
+  capability of the answer moves, and the server is told so as for an answer whose
+  capabilities found no room (C-K4-1). A server with no buffer that would answer
+  at length has `NotConfigured` and its caller still waits.
+- **Losing a buffer ends no wait.** Only `SetIPCBuffer` on the thread does
+  (`Cancelled`). A buffer taken away by a revoke or a delete is found missing at
+  the meeting, where both sides are judged anyway. The thread gives up no revoke
+  of its own for it either.
+- **A frame that still has an executable mapping being removed** on some core is
+  `Busy` to `SetIPCBuffer`, as it is to a mapping for writing.
+- **One frame as both buffers.** Allowed. The words are where they are to be and
+  nothing is copied.
+- **The copy.** One pass, each word read from the sender's frame once and stored
+  in the receiver's. The count comes from the header the kernel took from the
+  register at the trap and kept in the thread object; no header and no count is
+  read from a buffer. At most 234 words, beside the 2 MiB a `Retype` zeroes under
+  the same lock (§8).
+- **Capability names are in the buffer** (words 240 to 245 to send, 248 to 250 and
+  251 to receive, `columen_abi::buffer`): x86-64 has two registers free beside the
+  header, the deadline and six words, not three. Each word is read once at the
+  trap, into the kernel's variables; a word that is no way to send a capability
+  (`columen_abi::Transfer`) or no statement of what is taken (`columen_abi::Taking`)
+  is `BadArgument` and nothing is looked up. A thread with no buffer names no slot
+  to receive into and accepts as §6.1.1 says by default.
+- **Where.** Model: `threads.rs` (`set_buffer`, the third slot), `wait.rs` (a
+  message is long or not; the model has no words). Kernel: `core/src/threads.rs`,
+  `core/src/wait.rs` (`copy_words`), `kernel/src/call.rs` (`given`, `taken`,
+  `sent_by`). How each is checked: core spec §4i, hal spec §10zb.
 
 ### 6.2 Passive servers, and their limits
 
