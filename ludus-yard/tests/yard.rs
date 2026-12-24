@@ -355,3 +355,42 @@ fn the_next_play_starts_where_the_last_one_left_the_ball() {
     assert!(line(&third, "restored", "ball").is_none());
     assert!(line(&third, "at", "ball").unwrap()[0].abs() < 1e-3, "the level's own place");
 }
+
+#[test]
+fn the_ball_landing_is_heard_and_nothing_is_heard_before_it() {
+    let dir = Dir::new("sound");
+    let cooked = bundle(&dir.0);
+    let (input, sound) = (dir.0.join("none.input"), dir.0.join("yard.f32"));
+    std::fs::write(&input, "").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_ludus-yard"))
+        .arg("--bundle").arg(&cooked)
+        .arg("--worker").arg(env("LUDUS_WORKER"))
+        .arg("--shaders").arg(env("LUDUS_SHADERS"))
+        .args(["--frames", "120", "--extent", "320x180"])
+        .arg("--input").arg(&input)
+        .arg("--sound").arg(&sound)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let said = String::from_utf8(out.stdout).unwrap();
+    let count = |name: &str| -> u64 {
+        said.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.parse().ok()).unwrap()
+    };
+    // 800 frames a step, sound or silence, for every step.
+    assert_eq!(count("sound-frames"), 120 * 800);
+    let knocks = count("knocks");
+    assert!((1..=6).contains(&knocks), "the ball landed and bounced at most a few times: {knocks} knocks");
+    let samples: Vec<f32> = std::fs::read(&sound)
+        .unwrap()
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+        .collect();
+    assert_eq!(samples.len(), 120 * 800);
+    assert!(samples.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+    // The first step that is not silent is the step the ball landed in:
+    // after it had fallen for a while, and with silence all the way there.
+    let first = samples.iter().position(|s| *s != 0.0).expect("a knock is in the sound") / 800;
+    assert!((20..100).contains(&first), "the first sound is at step {first}");
+    let energy: f32 = samples[first * 800..(first + 10) * 800].iter().map(|s| s * s).sum();
+    assert!(energy > 1.0, "the knock is a sound, not a click: energy {energy}");
+}

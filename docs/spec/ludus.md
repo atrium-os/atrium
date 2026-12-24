@@ -904,6 +904,24 @@ used. Host-checked by the two `save` unit tests and
 `the_next_play_starts_where_the_last_one_left_the_ball`; on the guest the
 launch stage plays the game twice.
 
+**Sound.** `ludus::sound::Mixer` mixes up to 16 mono clips into one
+stream, called once a frame: each clip is read at the output's rate
+between its two nearest samples, the sum is held to full scale, and
+silence is written when nothing plays, so the stream does not run dry
+while the game runs. A clip is decoded samples (`Clip::from_pcm`, refused
+when empty, over a minute, or not finite) or a struck tone made in the
+game. The output on Atrium is `sound::System`, a `game` stream at Choragus
+through `lyra_protocol::client` (lyra-v1.md §5: the game writes a shared
+ring and holds no device; its manifest needs `audio`); a game without the
+capability or the service says so and plays without sound. The yard's one
+sound is a knock when the ball's speed changes by more than a metre a
+second in a step. Host-checked by three mixer tests and
+`the_ball_landing_is_heard_and_nothing_is_heard_before_it`, which reads
+what the game wrote: silence up to the step the ball lands in, then a
+knock. **Not yet checked: the stream at a real Choragus** (the test guest
+runs no audio service), and cooked sound clips: the cooker has no sound
+format, so a title's recorded sounds are owed with the content pipeline.
+
 ## 10. Where it will not work
 
 - **Existing games and engines.** They are not Ludus games. Texture road.

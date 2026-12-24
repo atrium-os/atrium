@@ -10,7 +10,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/lib/gate.sh"
-gate_begin ludus-m2 13
+gate_begin ludus-m2 14
 log=$(mktemp "${TMPDIR:-/tmp}/ludus-m2.XXXXXX")
 trap 'rm -f "$log"' EXIT
 
@@ -87,6 +87,11 @@ ran "a save is whole or refused, and the next play starts where the last left th
     a_save_reads_back_and_the_next_replaces_it_whole
     a_damaged_or_overlong_save_and_a_bad_name_are_refused
     the_next_play_starts_where_the_last_one_left_the_ball"
+ran "clips mix into one stream, and the ball landing is heard" "
+    clips_sum_at_the_outputs_rate_and_silence_fills_the_rest
+    the_sum_is_held_to_full_scale_and_voices_are_bounded
+    a_clip_that_is_not_sound_is_refused
+    the_ball_landing_is_heard_and_nothing_is_heard_before_it"
 
 # What a game links. The names are the crates that read glTF, JSON, PNG and
 # JPEG in the cooker; none may be in the runtime's or the game's tree, but
