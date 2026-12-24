@@ -32,6 +32,7 @@ const INCOMPAT_SEALED: u32 = 1 << 1;
 const FEATURE_BACKUP: u32 = 1 << 4;
 const OFF_FEATURES: usize = 16;
 const OFF_INCOMPAT: usize = 20;
+const OFF_GENERATION: usize = 24;
 const OFF_UUID: usize = 32;
 const OFF_KEY_ID: usize = 264;
 /// `key_slots[8]` (format.h), 256 bytes each.
@@ -55,7 +56,7 @@ fn word(sb: &[u8], o: usize) -> u32 {
     u32::from_le_bytes([sb[o], sb[o + 1], sb[o + 2], sb[o + 3]])
 }
 
-fn one(sb: &[u8]) -> Result<DiskHeader, &'static str> {
+fn one(sb: &[u8]) -> Result<(u64, DiskHeader), &'static str> {
     if sb.len() < SECTOR || &sb[..8] != MAGIC {
         return Err("it is not a Tessera disk");
     }
@@ -76,22 +77,32 @@ fn one(sb: &[u8]) -> Result<DiskHeader, &'static str> {
     if h.slots.is_empty() {
         return Err("it was made before restoring on a new computer was possible: it restores only on the computer that made it");
     }
-    Ok(h)
+    let g = u64::from_le_bytes(sb[OFF_GENERATION..OFF_GENERATION + 8].try_into().map_err(|_| "short superblock")?);
+    Ok((g, h))
 }
 
-/// The first two sectors (superblock copies A and B): copy A, or B when A
-/// isn't a backup disk's.
+/// The first two sectors (superblock copies A and B): of the copies that
+/// read as a backup disk's, the newer generation, as the kernel picks.
+/// Nothing here is trusted: arcad's slot open is bound to the uuid and key
+/// id, and the kernel checks the chosen copy's HMAC at mount.
 pub fn disk_header(first_two_sectors: &[u8]) -> Result<DiskHeader, &'static str> {
     let a = one(first_two_sectors.get(..SECTOR).unwrap_or(&[]));
-    match a {
-        Ok(h) => Ok(h),
-        Err(e) => one(first_two_sectors.get(SECTOR..2 * SECTOR).unwrap_or(&[])).map_err(|_| e),
+    let b = one(first_two_sectors.get(SECTOR..2 * SECTOR).unwrap_or(&[]));
+    match (a, b) {
+        (Ok((ga, ha)), Ok((gb, hb))) => Ok(if gb > ga { hb } else { ha }),
+        (Ok((_, h)), Err(_)) | (Err(_), Ok((_, h))) => Ok(h),
+        (Err(e), Err(_)) => Err(e),
     }
 }
 
+/// The first app uid (Opifex's registry, 50000 up); service accounts sit
+/// above it, at 65000 up.
+pub const APP_UID_BASE: u32 = 50000;
+
 /// No person's account exists but `allowed` (the one this setup made, or
-/// is about to make): a passwd with any other uid from 1000 up, other than
-/// `nobody`, refuses (§15.7 review (a); arcad's own mark is the other half).
+/// is about to make): a passwd with any other person's uid (1000 up to the
+/// app uids) refuses. Service and app accounts don't count (§15.7 review
+/// (a), B4c-M2; arcad's own mark is the other half).
 pub fn passwd_allows_restore(passwd: &str, allowed: &str) -> Result<(), String> {
     for line in passwd.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
         let mut f = line.split(':');
@@ -101,7 +112,7 @@ pub fn passwd_allows_restore(passwd: &str, allowed: &str) -> Result<(), String> 
         let Ok(uid) = uid.parse::<u32>() else {
             return Err(format!("passwd line not understood: {line:?}"));
         };
-        if uid >= 1000 && uid != 65534 && name != allowed {
+        if (1000..APP_UID_BASE).contains(&uid) && name != allowed {
             return Err(format!("{name} already has an account here: a backup restores only on a new computer"));
         }
     }
@@ -124,6 +135,10 @@ pub trait RestoreOps {
     /// Mount `dev` read-only, nosuid, noexec at a fresh root-only directory.
     fn mount_ro(&self, dev: &Path) -> io::Result<PathBuf>;
     fn unmount(&self, dir: &Path);
+    /// The uuids of this machine's own Tessera volumes: never restored from.
+    fn own_volumes(&self) -> Vec<[u8; 16]> {
+        Vec::new()
+    }
     /// Whose `.horreum` folder is trusted: root.
     fn owner(&self) -> u32 {
         0
@@ -154,6 +169,9 @@ impl RestoreArca for SetupLink {
 pub struct Begun {
     pub user: String,
     pub personas: Vec<String>,
+    /// Key files that didn't open with this card: another person's on a
+    /// shared disk, or damaged.
+    pub skipped: usize,
 }
 
 fn refused(what: &str, e: ClientError) -> String {
@@ -217,6 +235,9 @@ pub fn begin_restore(
     passwd_allows_restore(&ops.passwd().map_err(|e| format!("passwd: {e}"))?, user)?;
     let sectors = ops.read_sectors(dev).map_err(|e| format!("{}: {e}", dev.display()))?;
     let h = disk_header(&sectors).map_err(|e| format!("{}: {e}", dev.display()))?;
+    if ops.own_volumes().contains(&h.uuid) {
+        return Err(format!("{} is this computer's own disk", dev.display()));
+    }
     let key = derive_recovery_key_from_code(recovery_code).map_err(|e| format!("recovery key: {e}"))?;
     arca.begin(key.as_bytes(), &h).map_err(|e| refused("opening the disk", e))?;
     drop(key);
@@ -228,7 +249,7 @@ pub fn begin_restore(
         if found.is_empty() {
             return Err("the disk holds no one's keys for a new computer".to_string());
         }
-        let mut begun = Begun { user: String::new(), personas: Vec::new() };
+        let mut begun = Begun { user: String::new(), personas: Vec::new(), skipped: 0 };
         let mut seen = BTreeSet::new();
         for (group, bytes) in found {
             match arca.envelope(&h.uuid, group, &bytes) {
@@ -244,12 +265,14 @@ pub fn begin_restore(
                 }
                 // Another person's key on a shared disk, sealed to another
                 // recovery key: not this restore's.
-                Err(ClientError::Refused(status::WRONG_ROOT)) => continue,
+                Err(ClientError::Refused(status::WRONG_ROOT)) => begun.skipped += 1,
                 Err(e) => return Err(refused(&format!("key {group}"), e)),
             }
         }
         if begun.personas.is_empty() {
-            return Err("none of the disk's keys opens with this recovery key".to_string());
+            // The card opened the disk's slot, so these are this person's
+            // backups: none opening is damage, not someone else's.
+            return Err(format!("this recovery key opens the disk, but none of its {} key files does: they are damaged", begun.skipped));
         }
         if begun.user != user {
             return Err(format!("the disk's backups are {}'s, and this computer is being set up for {user}", begun.user));
@@ -276,7 +299,14 @@ impl Default for System {
 
 impl RestoreOps for System {
     fn read_sectors(&self, dev: &Path) -> io::Result<Vec<u8>> {
+        use std::os::unix::fs::FileTypeExt;
+        if dev.parent() != Some(Path::new("/dev")) {
+            return Err(io::Error::other("not a disk under /dev"));
+        }
         let mut f = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(dev)?;
+        if !f.metadata()?.file_type().is_char_device() {
+            return Err(io::Error::other("not a disk"));
+        }
         let mut b = vec![0u8; 2 * SECTOR];
         f.read_exact(&mut b)?;
         Ok(b)
@@ -307,6 +337,13 @@ impl RestoreOps for System {
     fn unmount(&self, dir: &Path) {
         unmount_dir(dir);
         let _ = fs::remove_dir(dir);
+    }
+    fn own_volumes(&self) -> Vec<[u8; 16]> {
+        ["/", "/home", "/var"]
+            .iter()
+            .filter_map(|p| atrium_volumes::ffi::tessera_group_info(Path::new(p)).ok())
+            .map(|i| i.volume_uuid)
+            .collect()
     }
 }
 
@@ -361,7 +398,10 @@ pub fn run_restore_begin_cli(
     let cfg = read_oobe_pending(oobe_file).map_err(|e| format!("read oobe-pending {}: {e}", oobe_file.display()))?;
     let code = SecretString(read_secret_file(recovery_file, MAX_RECOVERY_FILE_BYTES, true)?);
     let b = begin_restore(dev, code.as_str().trim(), &cfg.username, ops, arca)?;
-    println!("RESTORE_BEGUN user={} personas={}", b.user, b.personas.join(","));
+    println!("RESTORE_BEGUN user={} personas={} skipped={}", b.user, b.personas.join(","), b.skipped);
+    if b.skipped > 0 {
+        eprintln!("atrium-oobe: {} key files on the disk didn't open with this recovery key: another person's, or damaged", b.skipped);
+    }
     Ok(b)
 }
 
@@ -398,6 +438,13 @@ mod tests {
         stick[OFF_FEATURES] = 0;
         assert!(disk_header(&stick).is_err(), "a sealed stick is not a backup disk");
         assert!(disk_header(&[0u8; 100]).is_err());
+        // The newer generation wins, as the kernel picks.
+        let mut two = sb(&[4]);
+        two[SECTOR..].copy_from_slice(&sb(&[4, 4])[..SECTOR]);
+        two[SECTOR + OFF_GENERATION] = 9;
+        assert_eq!(disk_header(&two).unwrap().slots.len(), 2);
+        two[OFF_GENERATION] = 10;
+        assert_eq!(disk_header(&two).unwrap().slots.len(), 1);
         // Copy A torn: copy B serves.
         let mut torn = sb(&[4]);
         torn[0] = 0;
@@ -413,6 +460,10 @@ mod tests {
         assert!(passwd_allows_restore(&format!("{base}alice:*:1001:1001::0:0::/home/alice:/bin/sh\n"), "alice").is_ok());
         assert!(passwd_allows_restore(&format!("{base}bob:*:1002:1002::0:0::/home/bob:/bin/sh\n"), "alice").is_err());
         assert!(passwd_allows_restore("garbage\n", "alice").is_err());
+        // A real image's: services, app uids and nobody are no one's account.
+        let image = format!("{base}_arca:*:65020:65020::0:0:Arca:/nonexistent:/usr/sbin/nologin\n_horreum:*:65064:65064::0:0::/nonexistent:/usr/sbin/nologin\natrium-app-50001:*:50001:50001::0:0::/nonexistent:/usr/sbin/nologin\n");
+        assert!(passwd_allows_restore(&image, "alice").is_ok());
+        assert!(passwd_allows_restore(&format!("{image}carol:*:49999:49999::0:0::/home/carol:/bin/sh\n"), "alice").is_err());
     }
 
     #[test]
@@ -497,7 +548,7 @@ mod tests {
         let (_d, ops) = disk(&[7, 8, 9]);
         let arca = Arca { owners: vec![(7, Some(("alice", "personal"))), (8, None), (9, Some(("alice", "work")))], ..Default::default() };
         let b = begin_restore(Path::new("/dev/da0"), &code(), "alice", &ops, &arca).unwrap();
-        assert_eq!(b, Begun { user: "alice".into(), personas: vec!["personal".into(), "work".into()] });
+        assert_eq!(b, Begun { user: "alice".into(), personas: vec!["personal".into(), "work".into()], skipped: 1 });
         assert_eq!(*ops.mounted.borrow(), 0, "unmounted again");
         assert_eq!(*arca.ended.borrow(), 0, "held for the account's V_CREATE");
     }
@@ -509,12 +560,28 @@ mod tests {
         assert!(begin_restore(Path::new("/dev/da0"), &code(), "alice", &ops, &arca).unwrap_err().contains("bob's"));
         assert_eq!(*arca.ended.borrow(), 1);
         let arca = Arca { owners: vec![(7, None)], ..Default::default() };
-        assert!(begin_restore(Path::new("/dev/da0"), &code(), "alice", &ops, &arca).is_err());
+        assert!(begin_restore(Path::new("/dev/da0"), &code(), "alice", &ops, &arca).unwrap_err().contains("damaged"));
         assert_eq!(*arca.ended.borrow(), 1);
         let arca = Arca { wrong_key: true, ..Default::default() };
         assert!(begin_restore(Path::new("/dev/da0"), &code(), "alice", &ops, &arca).unwrap_err().contains("not one this disk"));
         assert_eq!(*arca.ended.borrow(), 0, "nothing begun");
         assert!(begin_restore(Path::new("/dev/da0"), "not a code", "alice", &ops, &Arca::default()).is_err());
+    }
+
+    #[test]
+    fn this_computers_own_disk_is_never_restored_from() {
+        struct Own(Ops);
+        impl RestoreOps for Own {
+            fn read_sectors(&self, d: &Path) -> io::Result<Vec<u8>> { self.0.read_sectors(d) }
+            fn passwd(&self) -> io::Result<String> { self.0.passwd() }
+            fn mount_ro(&self, d: &Path) -> io::Result<PathBuf> { self.0.mount_ro(d) }
+            fn unmount(&self, d: &Path) { self.0.unmount(d) }
+            fn own_volumes(&self) -> Vec<[u8; 16]> { vec![[0xD1; 16]] }
+        }
+        let (_d, ops) = disk(&[7]);
+        let arca = Arca::default();
+        assert!(begin_restore(Path::new("/dev/da0"), &code(), "alice", &Own(ops), &arca).unwrap_err().contains("own disk"));
+        assert!(!*arca.begun.borrow());
     }
 
     #[test]

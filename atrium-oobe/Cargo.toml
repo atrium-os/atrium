@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 arcad           = { path = "../arca/arcad" }
+atrium-volumes  = { path = "../portcullis/atrium-volumes" }
 atrium-chrome   = { path = "../atrium-chrome" }
 atrium-fde      = { path = "../atrium-fde" }
 fresco-client   = { path = "../fresco-client" }

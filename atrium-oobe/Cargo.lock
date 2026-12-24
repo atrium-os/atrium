@@ -282,6 +282,7 @@ dependencies = [
  "arcad",
  "atrium-chrome",
  "atrium-fde",
+ "atrium-volumes",
  "fresco-client",
  "fresco-protocol",
  "libc",

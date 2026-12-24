@@ -1790,5 +1790,18 @@ Headless first; the setup screens call the same functions.
   in a scratch crate, since atrium-oobe's tree needs FreeBSD), and
   `lib.rs` (sealing with the old card answers it at recovery; strict
   flags), built for FreeBSD and run there.
+- Review of the setup half taken in: B4c-M2, the passwd rule counts
+  only people's uids (1000 up to the app uids at 50000), so service and
+  app accounts on a real image don't refuse (tested with one). Key files
+  that don't open are counted and reported ("another person's, or
+  damaged"); none opening after the card opened the slot fails as damage.
+  The device must be a character device directly under `/dev`, opened
+  with O_NOFOLLOW, and not one of this machine's own volumes (by uuid).
+  The superblock copy is chosen as the kernel chooses it, the newer
+  generation of the two that read as a backup disk's. The kernel uses
+  only the key id, uuid, sealed flag and suite of a copy before that
+  copy's HMAC verifies under the loaded key (`tessera_fs.c`, the sealed
+  mount: `tessera_sb_verify` on each copy, then the newer of those that
+  verify). The account step is prefilled with the name RS_ENVELOPE gave.
 - Not yet: the setup screens (pick the disk, type the card, "<disk>
   becomes this computer's backup disk for …" with the B4-L1 note).
