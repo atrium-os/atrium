@@ -13,183 +13,47 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
-use std::os::fd::{AsFd, OwnedFd};
-use std::path::{Path, PathBuf};
-use std::rc::Rc;
 
-use rustix::fs::{Mode, OFlags};
+use std::path::{Path, PathBuf};
+
+
 use serde::{Deserialize, Serialize};
+
+pub use atrium_library::{open_found, Found, Identity, Walk, MAX_DEPTH, MAX_ENTRIES, MAX_PATH, MAX_WALK_ENTRIES};
+
+/// A thumbnail's name: its picture's identity, `.thumb`.
+pub trait ThumbName {
+    fn thumb_name(&self) -> String;
+}
+
+impl ThumbName for Identity {
+    fn thumb_name(&self) -> String {
+        self.derived_name("thumb")
+    }
+}
+
+/// Walk the persona's Pictures for the kinds shown, at most
+/// [`MAX_PICTURES`] (atrium-library).
+pub fn walk(root: &impl std::os::fd::AsFd) -> Walk {
+    atrium_library::walk(root, KINDS, MAX_PICTURES)
+}
+
+/// Whether `name` is of a kind shown.
+pub fn is_picture(name: &str) -> bool {
+    atrium_library::is_kind(name, KINDS)
+}
 
 /// The most pictures indexed; the rest are counted, newest first kept.
 pub const MAX_PICTURES: usize = 200_000;
-/// The deepest folder walked below the root.
-pub const MAX_DEPTH: usize = 32;
-/// The most entries read from one folder (a folder of more is cut, and said).
-pub const MAX_ENTRIES: usize = 1_000_000;
 /// The thumbnails' budget, in bytes (oldest-used first out).
 pub const THUMB_BUDGET: u64 = 256 << 20;
 /// The largest side of a thumbnail.
 pub const THUMB_SIDE: u32 = 512;
-/// The longest path kept, in bytes.
-pub const MAX_PATH: usize = 4096;
 /// The most bytes of the index read.
 pub const MAX_INDEX_BYTES: u64 = 256 << 20;
 
 /// The kinds of file shown, by name: the decoder decides what they are.
 pub const KINDS: &[&str] = &["jpg", "jpeg", "png", "gif", "webp", "svg"];
-
-/// Who a file is (PH-M4): device, inode and birth time. A reused inode has
-/// another birth time, so it is another file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct Identity {
-    pub dev: u64,
-    pub ino: u64,
-    pub birth: i64,
-}
-
-impl Identity {
-    /// The thumbnail's file name.
-    pub fn thumb_name(&self) -> String {
-        format!("{:x}-{:x}-{:x}.thumb", self.dev, self.ino, self.birth)
-    }
-}
-
-/// A picture the walk found.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Found {
-    /// Its path below the root, `/`-separated, as the bytes of its names.
-    pub path: String,
-    pub id: Identity,
-    pub size: u64,
-    /// Last change, seconds.
-    pub mtime: i64,
-}
-
-/// What the walk found, and what it had to leave out.
-#[derive(Debug, Default)]
-pub struct Walk {
-    pub found: Vec<Found>,
-    /// Pictures past [`MAX_PICTURES`], folders past [`MAX_DEPTH`], names
-    /// that aren't UTF-8 or are too long, links: counted, never followed.
-    pub left_out: usize,
-    /// Folders that couldn't be opened or read, with why.
-    pub refused: Vec<(String, String)>,
-}
-
-/// The most entries read in the whole walk (folders and files of any kind).
-pub const MAX_WALK_ENTRIES: usize = 2_000_000;
-
-/// Walk `root`, an open folder. A folder waits on the stack as its parent's
-/// descriptor and its name, and is opened only when its turn comes, so at
-/// most [`MAX_DEPTH`] folders are open at once, however many are waiting.
-pub fn walk(root: &impl AsFd) -> Walk {
-    let mut w = Walk::default();
-    let Ok(top) = rustix::fs::openat(root, ".", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()) else {
-        w.refused.push((String::new(), "the folder can't be opened".into()));
-        return w;
-    };
-    // (parent, name in it, path below the root, depth); the root has no parent.
-    type Pending = (Option<Rc<OwnedFd>>, String, String, usize);
-    let mut stack: Vec<Pending> = vec![(None, String::new(), String::new(), 0)];
-    let mut top = Some(top);
-    let mut entries = 0usize;
-    while let Some((parent, name, at, depth)) = stack.pop() {
-        let dir = match parent {
-            None => match top.take() { Some(t) => t, None => continue },
-            Some(p) => match rustix::fs::openat(&*p, name.as_str(),
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()) {
-                Ok(d) => d,
-                Err(e) => { w.refused.push((at, e.to_string())); continue }
-            },
-        };
-        let dir = Rc::new(dir);
-        let Ok(rd) = rustix::fs::Dir::read_from(&*dir) else {
-            w.refused.push((at, "can't be read".into()));
-            continue;
-        };
-        for (n, e) in rd.enumerate() {
-            entries += 1;
-            if n >= MAX_ENTRIES || entries > MAX_WALK_ENTRIES {
-                w.left_out += 1;
-                break;
-            }
-            let Ok(e) = e else { break };
-            let raw = e.file_name().to_bytes();
-            if raw == b"." || raw == b".." {
-                continue;
-            }
-            let Ok(n) = std::str::from_utf8(raw).map(str::to_string) else {
-                w.left_out += 1;
-                continue;
-            };
-            if n.starts_with('.') {
-                continue; // hidden: not a picture of the person's
-            }
-            let path = if at.is_empty() { n.clone() } else { format!("{at}/{n}") };
-            if path.len() > MAX_PATH {
-                w.left_out += 1;
-                continue;
-            }
-            let Ok(st) = rustix::fs::statat(&*dir, n.as_str(), rustix::fs::AtFlags::SYMLINK_NOFOLLOW) else { continue };
-            match rustix::fs::FileType::from_raw_mode(st.st_mode as _) {
-                rustix::fs::FileType::Directory if depth + 1 > MAX_DEPTH => w.left_out += 1,
-                rustix::fs::FileType::Directory => stack.push((Some(dir.clone()), n, path, depth + 1)),
-                rustix::fs::FileType::RegularFile if is_picture(&n) => {
-                    if w.found.len() >= MAX_PICTURES {
-                        w.left_out += 1;
-                        continue;
-                    }
-                    w.found.push(Found { path, id: identity(&st), size: st.st_size as u64, mtime: st.st_mtime as i64 });
-                }
-                rustix::fs::FileType::Symlink => w.left_out += 1,
-                _ => {}
-            }
-        }
-        if entries > MAX_WALK_ENTRIES {
-            break;
-        }
-    }
-    w.found.sort_by(|a, b| a.path.cmp(&b.path));
-    w
-}
-
-/// Open the picture `found` names, for the decoder (PH2-M2): each folder
-/// on its path and the file itself `O_NOFOLLOW` from `root`, and the file
-/// must still be the one the walk saw (identity and size), or it is
-/// refused: a file swapped in after the walk never gets that record.
-pub fn open_found(root: &impl AsFd, found: &Found) -> std::io::Result<fs::File> {
-    let mut parts: Vec<&str> = found.path.split('/').collect();
-    let Some(last) = parts.pop() else { return Err(std::io::ErrorKind::InvalidInput.into()) };
-    let mut dir = rustix::fs::openat(root, ".", OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?;
-    for p in parts {
-        if p.is_empty() || p == "." || p == ".." {
-            return Err(std::io::ErrorKind::InvalidInput.into());
-        }
-        dir = rustix::fs::openat(&dir, p, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?;
-    }
-    let f = rustix::fs::openat(&dir, last, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK, Mode::empty())?;
-    let st = rustix::fs::fstat(&f)?;
-    if rustix::fs::FileType::from_raw_mode(st.st_mode as _) != rustix::fs::FileType::RegularFile
-        || identity(&st) != found.id || st.st_size as u64 != found.size
-    {
-        return Err(std::io::Error::other(format!("{}: not the file the walk saw", found.path)));
-    }
-    Ok(fs::File::from(f))
-}
-
-/// Whether `name` is of a kind shown.
-pub fn is_picture(name: &str) -> bool {
-    name.rsplit_once('.').is_some_and(|(_, e)| KINDS.iter().any(|k| e.eq_ignore_ascii_case(k)))
-}
-
-fn identity(st: &rustix::fs::Stat) -> Identity {
-    #[cfg(target_os = "freebsd")]
-    let birth = st.st_birthtime as i64;
-    // Elsewhere (host tests) the change time stands in.
-    #[cfg(not(target_os = "freebsd"))]
-    let birth = st.st_ctime as i64;
-    Identity { dev: st.st_dev as u64, ino: st.st_ino as u64, birth }
-}
 
 /// What the decoder said of a picture.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -420,6 +284,8 @@ pub fn valid_thumb_name(n: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use rustix::fs::{Mode, OFlags};
+    use std::os::fd::OwnedFd;
     use super::*;
 
     fn open(p: &Path) -> OwnedFd {

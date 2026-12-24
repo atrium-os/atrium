@@ -85,6 +85,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "atrium-library"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "serde",
+]
+
+[[package]]
 name = "atrium-links"
 version = "0.1.0"
 dependencies = [
@@ -130,6 +138,7 @@ dependencies = [
  "atrium-assets",
  "atrium-chrome",
  "atrium-image",
+ "atrium-library",
  "atrium-shown",
  "limen",
  "pergola",

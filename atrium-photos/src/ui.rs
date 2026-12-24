@@ -27,7 +27,7 @@ use pergola::widgets::phosphor;
 use pergola::widgets::scroll_view::{ScrollState, ScrollView};
 use pergola::TextStyle;
 
-use crate::library::{exif_time, open_found, Facts, Found, Index, Thumbs, Walk, THUMB_BUDGET};
+use crate::library::{exif_time, open_found, Facts, Found, Index, ThumbName, Thumbs, Walk, THUMB_BUDGET};
 use crate::names;
 use crate::thumb::{upright, Thumb};
 

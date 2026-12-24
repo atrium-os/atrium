@@ -147,3 +147,22 @@ WAV), the worker process.
   persona's files group given for this launch only (once, if the app also
   holds `pictures`). A failure stops the launch. jaild needs nothing new
   (P1-M1's rule covers read-only mounts under the home).
+
+## 11. As built: M2 the index (2026-12-24)
+
+- `atrium-library/` (new, shared with Photos): the bounded walk with links
+  never followed, `Identity` (device, inode, birth), `open_found` (only the
+  file the walk saw), and `reconcile` over any record kept by identity,
+  size and change time (`Kept`). Photos' walk and identity moved there
+  (`atrium-photos/src/library.rs` re-exports them); Photos' own reconcile
+  is still its own (owed: move it onto `atrium_library::reconcile`).
+- `atrium-music/src/library.rs`: kinds FLAC, MP3, WAV, Ogg, Opus (no M4A),
+  at most 200,000 songs; a `Song` record holds the worker's `Tags` (text
+  only, whether there is a cover, the length) or its refusal. Artists (the
+  album artist, else the artist, else "Unknown artist") and albums sorted
+  as a person reads them (case and a leading "The" ignored), albums by
+  year, songs by disc, track and title; search over title, artist and
+  album; refused songs in no list. The index is one JSON record a line,
+  written 0600 by a new file renamed over it; at load a line past the
+  bounds or holding a control or bidi character is dropped (Music didn't
+  write it). 3 host tests; atrium-library 2.

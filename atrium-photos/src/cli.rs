@@ -13,7 +13,7 @@
 use std::io::Write;
 use std::path::Path;
 
-use crate::library::{valid_thumb_name, Index, Record, Thumbs};
+use crate::library::{valid_thumb_name, Index, Record, ThumbName, Thumbs};
 use crate::names;
 
 pub const USAGE: &str = "usage: photos list [YYYY-MM] | photos show ID | photos thumbs --rebuild";

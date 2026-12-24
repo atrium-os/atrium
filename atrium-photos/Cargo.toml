@@ -25,6 +25,7 @@ atrium-image = { path = "../atrium-image" }
 limen = { path = "../limen" }
 pergola = { path = "../pergola" }
 atrium-shown = { path = "../atrium-shown" }
+atrium-library = { path = "../atrium-library" }
 rustix = { version = "1", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -1,0 +1,23 @@
+[package]
+name = "atrium-music"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Music (docs/spec/music.md): the persona's Music folder as a library. Songs are read only by a Capsicum worker; Music keeps the tag index in its own data."
+
+[lib]
+name = "atrium_music"
+path = "src/lib.rs"
+
+[dependencies]
+atrium-library = { path = "../atrium-library" }
+atrium-shown = { path = "../atrium-shown" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+panic = "abort"
