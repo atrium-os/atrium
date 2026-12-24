@@ -2034,7 +2034,7 @@ fn a_passive_server_runs_on_its_callers_time() {
     met.s.check().unwrap();
     assert_eq!((met.s.sched_of(a), met.s.sched_of(b)), (None, Some(ta)));
     assert_eq!(met.s.lent_of(ta), Some((1, w.reply)));
-    assert_eq!(met.s.lent_through(w.reply), Some(ta));
+    assert_eq!(met.s.lent_through(w.reply), Some((ta, None)));
     assert!(met.s.can_run(b) && !met.s.can_run(a));
 
     // The answer brings it back.
@@ -2155,7 +2155,8 @@ fn lent_time_goes_down_a_chain_of_servers_and_comes_back() {
     let has = |s: &S| [a, b, c].map(|t| s.sched_of(t).is_some());
     assert_eq!(has(&w.s), [true, false, false]);
     assert_eq!(w.s.lent_of(tc), Some((2, inner)));
-    assert_eq!(w.s.lent_through(w.reply), Some(tc));
+    assert_eq!(w.s.lent_through(w.reply), Some((tc, None)));
+    assert_eq!(w.s.lent_through(inner), Some((tc, Some(w.reply))));
 
     // Answered in order, it goes back a step at a time.
     let mut s = w.s.clone();
