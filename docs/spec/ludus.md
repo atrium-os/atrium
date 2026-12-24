@@ -958,6 +958,46 @@ which FreeBSD's awk refuses; renamed since. The rerun at `e5f9a1f`
 same figures from the device's copy. Still owed: cooked sound clips: the cooker has no sound
 format, so a title's recorded sounds are owed with the content pipeline.
 
+### 9.9 M4, groundwork: what the driver path lacks, and frame times
+
+Checked on 2026-12-24 on a development host with no GPU, so nothing here is
+a run on the card.
+
+- **The game's shaders compile for the R9700 with our compiler.** The three
+  SPIR-V files went through the frontend (`native_subgroups`,
+  `builtin_blocks`), GIR and `atrium-rdna4-compiler`, the vertex stages
+  through `vertex_fetch::compile` with the renderer's own layout (position
+  `R32G32B32_SFLOAT` at 0, uv `R32G32_SFLOAT` at 12, stride 20): `scene.vert`
+  716 bytes of code, `scene.frag` 1924, `shadow.vert` 444.
+- **The driver's full graphics profile lists every format the renderer
+  asks an adapter for** (`R32G32B32A32_SFLOAT` and `R32G32_UINT` colour
+  targets, `D32_SFLOAT` as attachment and sampled, filtered
+  `R8G8B8A8_SRGB`). This is from reading the format table in
+  `atrium-vk-icd`, not from a run.
+- **The driver's CPU backend cannot stand in for the card.**
+  `aqueduct-gpu-host --backend tier2` behind `atrium-vk-icd` is refused by
+  the renderer at adapter choice ("32-bit float colour target"), because
+  that backend does not report the full graphics profile. So the Vulkan
+  calls the renderer makes have not been rehearsed against our driver at
+  all. Widening the CPU backend is its own piece of work.
+- **What M4 still needs, in order**: the renderer's reference tests on a
+  real R9700 through `atrium-vk-icd` and the RDNA4 backend, as a bare
+  process, with fixes for what they hit; the worker jail carrying our
+  driver and a per-app GPU worker channel in place of the software
+  adapter; Game Mode on; the game.
+
+**Frame times.** The worker keeps the time each of its latest 4,096 frames
+took, from taking a scene version to handing the frame over (draw, readback
+and the display copy when there is one). A new request, `TIMES` (op 9),
+answers the count, the median, the 95th and 99th percentile and the longest,
+in microseconds; `ludus_scene::Scene::frame_times` asks it and the yard
+prints it as `frame-us` at the end of a play. A percentile is the smallest
+kept time that at least that share of frames met. `scripts/ludus-frame-times.sh`
+plays the yard at least three times (it refuses fewer) and prints one line a
+run. On the software adapter of the check host at 1920x1080 it gave medians
+of 94, 94 and 97 ms: a number about that host's CPU, kept only to show the
+script works, never to be quoted for the product.
+
 ## 10. Where it will not work
 
 - **Existing games and engines.** They are not Ludus games. Texture road.

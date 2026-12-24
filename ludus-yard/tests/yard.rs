@@ -75,6 +75,13 @@ fn play(dir: &Path, bundle: &Path, tag: &str, input: &str) -> Played {
             [name, count] => {
                 counts.insert(name.to_string(), count.parse().unwrap());
             }
+            ["frame-us", frames, median, p95, p99, longest] => {
+                for (name, value) in
+                    [("timed", frames), ("median-us", median), ("p95-us", p95), ("p99-us", p99), ("longest-us", longest)]
+                {
+                    counts.insert(name.to_string(), value.parse().unwrap());
+                }
+            }
             other => panic!("unexpected line {other:?}"),
         }
     }
@@ -153,6 +160,12 @@ fn the_yard_runs_from_its_cooked_bundle_alone() {
         assert!(count("presented") <= count("commits"), "{tag}");
         assert!(count("presented") * 2 >= count("commits"), "{tag}");
         assert_eq!(count("shown"), count("commits"), "{tag}");
+        // Every frame drawn before the game asked was timed, and the times
+        // are in order.
+        assert!(count("timed") > 0 && count("timed") <= count("presented"), "{tag}");
+        assert!(count("median-us") > 0, "{tag}");
+        assert!(count("median-us") <= count("p95-us") && count("p95-us") <= count("p99-us"), "{tag}");
+        assert!(count("p99-us") <= count("longest-us"), "{tag}");
         assert!(count("commits") > 60 && count("commits") < 300, "{tag}: {} commits", count("commits"));
         // Physics: everything dynamic came to rest on what is under it. The
         // ball's radius is 0.5; crate-a is 1 tall and crate-b 0.75.
