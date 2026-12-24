@@ -600,7 +600,7 @@ fn every_table_and_reason_has_its_number() {
     );
     assert_eq!(
         What::ALL.iter().map(|t| t.raw()).collect::<Vec<_>>(),
-        (1..=15).collect::<Vec<u32>>()
+        (1..=16).collect::<Vec<u32>>()
     );
     assert_eq!(HEADER_WORDS, 16);
     assert_eq!(Memory::TABLE, Table::Memory);

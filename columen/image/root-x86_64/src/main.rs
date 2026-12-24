@@ -239,6 +239,7 @@ mod test {
     use super::{object, Kernel};
     use columen_abi::arguments::NO_SLOT;
     use columen_abi::boot::{Config, Device, Function, Identity, Info, Memory, Processor, What};
+    use columen_abi::rate::{Rate, SECOND};
     use columen_abi::test_image::{EXPECT, NO_SUCH_TRAP, OUTSIDE, SAY, SAY_BYTES, START};
     use columen_abi::{Access, Error, Method, ObjectType, SlotAddr, Trap};
     use core::arch::asm;
@@ -1022,9 +1023,14 @@ mod test {
             // One more that the program waits for, so that the bit
             // is there whatever the storm left. Its answer is more
             // than before the storm: the storm cost the kernel time.
-            match (before, self.kernel.asked(handler, Method::IrqHandlerAck, &[])) {
+            match (
+                before,
+                self.kernel.asked(handler, Method::IrqHandlerAck, &[]),
+            ) {
                 ((0, Some(before)), (0, Some(after))) if after > before => {}
-                (before, after) => return Err((76, before.1.unwrap_or(0) << 32 | after.1.unwrap_or(0))),
+                (before, after) => {
+                    return Err((76, before.1.unwrap_or(0) << 32 | after.1.unwrap_or(0)))
+                }
             }
             Line::new()
                 .text("device-interrupt cost-answered")
@@ -1840,6 +1846,32 @@ mod test {
                 && after >= deadline
                 && after.wrapping_sub(deadline) < hz,
             [status, bits, after.wrapping_sub(deadline)],
+        );
+        // The rate page (kernel spec §8.1): the same rate as the boot
+        // information's, as a multiplier, and the wait just made is
+        // by it a fiftieth of a second and less than a second. The
+        // page is to be read and never written: a write is a fault.
+        let (_, page) = slot(What::Rate).unwrap_or((0, 0));
+        let rate = Rate::read(|n| read(page.wrapping_add((n as u64).wrapping_mul(8))));
+        let second = rate.map_or(0, |r| r.nanoseconds(hz));
+        let began = deadline.wrapping_sub(hz / 50);
+        let waited = rate.map_or(0, |r| {
+            r.nanoseconds(after).wrapping_sub(r.nanoseconds(began))
+        });
+        result(
+            kernel,
+            "rate-page-read",
+            rate.is_some_and(|r| r.hz == hz && r.offset == 0)
+                && (SECOND - 1..=SECOND).contains(&second)
+                && (SECOND / 50 - 1..SECOND).contains(&waited),
+            [second, waited, rate.map_or(0, |r| r.multiplier)],
+        );
+        let fault = probe!(kernel, ["mov [{at}], rcx"], at = page);
+        result(
+            kernel,
+            "rate-page-not-written",
+            page != 0 && fault.code == 14 && fault.error == 7 && fault.address == page,
+            [fault.code, fault.error, fault.address],
         );
         // A deadline that has passed is an answer at once, nought
         // only asks, and bits that are there win over both.

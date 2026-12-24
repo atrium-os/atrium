@@ -133,6 +133,11 @@ numbered! {
         Seed = 14, "seed";
         /// The IrqControl object.
         IrqControl = 15, "irq control";
+        /// The frame of the rate page ([`crate::rate`]), sealed and
+        /// to be read; the value is the address it is mapped at.
+        /// There is none where the kernel does not know how often
+        /// the time counter counts.
+        Rate = 16, "rate page";
     }
 }
 

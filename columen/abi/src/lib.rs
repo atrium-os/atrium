@@ -989,6 +989,7 @@ pub const MAX_BATCH_ENTRIES: u8 = (MAX_MESSAGE_WORDS - 1) / 2;
 
 pub mod arguments;
 pub mod boot;
+pub mod rate;
 
 /// What a test image's kernel and its first program share, and no
 /// kernel to run knows: trap numbers the kernel answers only when it

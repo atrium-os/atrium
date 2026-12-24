@@ -4055,8 +4055,29 @@ layer gives it the time and one timer for each core.
 - **The `Wait` trap** takes its deadline in the ABI's `TIMEOUT` register (R10):
   nought only asks (`NotReady`), all ones waits without end, anything else is a
   count (`TimedOut` at once if it has passed and no bit is there).
-- **Not built:** the rate page (C-T-2): a program reads the counter's rate from the
-  boot information's header and the counter itself with `RDTSC`. `Recv`/`Call`
+- **The rate page (C-T-2), built 2026-12-24.** `columen_abi::rate`: five words of
+  one page, the version (even; odd while the kernel writes), a multiplier, a shift,
+  an offset and the rate itself. Nanoseconds are `((count + offset) * multiplier) >>
+  shift`, the product in 128 bits; the multiplier is the largest that fits a word
+  (at least 2^62), so the time is short of the true one by less than a nanosecond
+  and a part in 2^62 and never over it, and it never goes back as the count goes on
+  (host tests, nine rates from 1 to 2^64 - 1 counts a second). `Rate::read` is the
+  reader's loop: version, words, version again, start over unless both are the same
+  even number, give up after eight readings. The kernel makes the page when it
+  builds the first cell (`first::RATE`, a sealed frame mapped to be read, listed as
+  `What::Rate`, one capability, like the boot information's), and only where it
+  knows the rate: a machine whose rate is nobody's word has no page, and the root
+  task finds none in its list. CR4's bit that lets programs read the performance
+  counters is among those that must read clear (`features::PCE`): the time counter
+  is all a program reads. The boot test's program reads the page, finds the header's
+  rate in it, a second for a second's counts, and its own timed wait a fiftieth of
+  a second by it; a write to the page is a fault (two checks). Planted: the frame
+  made to be written, the offset left out, each half of the version check gone, a
+  short shift: 5 of 5 found on the host. **Not in it:** the kernel writing the page
+  again. A sealed frame is never written, which is right until the counter can
+  jump; the suspend step (C-T-8) has to replace the frame by one the kernel keeps
+  a way to write, and the version word is there for that day, so no reader changes.
+- **Not built:** `Recv`/`Call`
   deadlines (no such traps yet). A timer for a processor without TSC-deadline
   (review finding C-T-7; built since, §10z). The kernel's time as counter
   plus an offset set at resume (C-T-8: a gate on any suspend path). Budgets (kernel

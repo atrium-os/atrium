@@ -914,7 +914,12 @@ fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
                     // What it cost is counted for the core, as where
                     // a program was interrupted.
                     let spent = local.hw.time().saturating_sub(now);
-                    ended.and_then(|_| shared.booted.kernel.interrupt_cost(local.number, None, spent))
+                    ended.and_then(|_| {
+                        shared
+                            .booted
+                            .kernel
+                            .interrupt_cost(local.number, None, spent)
+                    })
                 } else {
                     Ok(())
                 };
@@ -1076,11 +1081,11 @@ fn devices(local: &mut Local, shared: &mut Shared) -> (Result<(), columen_core::
             shared.measured.forgot.add(forgot);
         }
         // What it cost is counted for the core and for the handler.
-        let counted =
-            shared
-                .booted
-                .kernel
-                .interrupt_cost(local.number, Some(vector), now.saturating_sub(since));
+        let counted = shared.booted.kernel.interrupt_cost(
+            local.number,
+            Some(vector),
+            now.saturating_sub(since),
+        );
         since = now;
         if let Err(fault) = arrived.map(|_| ()).and(counted) {
             return (Err(fault), false);
@@ -1961,6 +1966,13 @@ fn finish(local: &mut Local) -> ! {
                 );
             }
         }
+        // A unit that reads what it is told never leaves its command
+        // buffer full: a look that found it so is a unit that fell
+        // behind, and each is counted.
+        let waited = local.hw.seen().waited;
+        serial.text("columen: TEST a command to an IOMMU waited for room in its buffer for ");
+        serial.decimal(waited);
+        serial.text(" looks\n");
     }
     serial.text("columen: the first program left the core\n");
     idle(local, &mut serial)
