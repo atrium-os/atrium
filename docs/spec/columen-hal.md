@@ -844,7 +844,16 @@ read; the timer that counts down (§10z) on the processor itself: that
 its rate measures the same three times, how late a deadline is by it,
 and that it goes on counting where a core halts (the processor must
 say so, CPUID leaf 6 EAX bit 2, before any idle state deeper than a
-halt is used: a gate on that step).
+halt is used: a gate on that step); what a command to the unit costs
+where a handler is switched off (the tail write is made under the
+kernel's lock, once per unit for an Ack at most), and that its buffer
+is never found full there: the buffer has 256 places and a switch-off
+posts one command a unit, so a full one means a unit that has stopped
+reading. The wait for room is bounded (`COMMAND_SPINS` looks, each a
+register read) and ends in the machine's loud stop `CommandsFull`,
+never in a write over a command not yet read; how long those looks
+take on a real unit is not known, and the bound is to be set from
+that.
 
 **One emulator, since 2026-12-23.** The boot test ran under QEMU as well
 until the step that delivers a device's interrupt; QEMU's AMD IOMMU was a
