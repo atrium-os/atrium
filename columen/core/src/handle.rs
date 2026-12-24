@@ -462,8 +462,9 @@ impl SlotAt {
                 .checked_sub(SLOT_BITS)
                 .and_then(|bits| 1u64.checked_shl(u32::from(bits)))
                 .ok_or(corrupt)?,
-            // A thread's body begins like a CNode of three slots: the
-            // kernel's own, its address space, its root CNode.
+            // A thread's body begins like a CNode of four slots: the
+            // kernel's own, its address space, its root CNode, its
+            // message buffer.
             ObjectType::Thread => u64::from(thread::SLOTS),
             // An endpoint's body begins with the kernel's own slot and
             // has no other.
@@ -487,8 +488,8 @@ impl SlotAt {
             .ok_or(corrupt)
     }
 
-    /// One of a thread's own two slots: `thread::SPACE` or
-    /// `thread::ROOT`. The index is the kernel's, never a user's.
+    /// One of a thread's own slots: `thread::SPACE`, `thread::ROOT`
+    /// or `thread::BUFFER`. The index is the kernel's, never a user's.
     ///
     /// # Errors
     /// `Corrupt` if `thread` is not a thread's header or has no such
@@ -994,24 +995,31 @@ impl SlotAt {
         let cap = word(m, self.0, slot::CAP)?;
         let kind = slot::KIND.get(cap);
         let is = |k: ObjectType| kind == u64::from(k.raw());
-        let of_thread = is(ObjectType::AddressSpace) || is(ObjectType::CNode);
+        let raw = word(m, self.0, slot::HELD_BY)?;
+        // A frame capability keeps the record of its mapping in the
+        // same word; one that is a thread's message buffer is never
+        // mapped through, and never a device's.
+        let buffer = is(ObjectType::Frame)
+            && slot::MAP_ACCESS.get(raw) == 0
+            && slot::DEVICE_FRAME.get(word(m, self.0, slot::DEVICE_PLACE)?) == 0;
+        let of_thread = is(ObjectType::AddressSpace) || is(ObjectType::CNode) || buffer;
         let of_handler = is(ObjectType::Device) || is(ObjectType::Notification);
         if cap == 0 || !(of_thread || of_handler) {
             return Ok(None);
         }
-        let raw = word(m, self.0, slot::HELD_BY)?;
         if raw == 0 {
             return Ok(None);
         }
         let t = Header::from_link(m, keys, raw)?;
-        let (first, second) = match t.kind(m)? {
-            ObjectType::Thread if of_thread => (thread::SPACE, thread::ROOT),
-            ObjectType::IrqHandler if of_handler => (handler::DEVICE, handler::NOTIFICATION),
+        let own = match t.kind(m)? {
+            ObjectType::Thread if buffer => thread::BUFFER,
+            ObjectType::Thread if is(ObjectType::AddressSpace) => thread::SPACE,
+            ObjectType::Thread if is(ObjectType::CNode) => thread::ROOT,
+            ObjectType::IrqHandler if is(ObjectType::Device) => handler::DEVICE,
+            ObjectType::IrqHandler if is(ObjectType::Notification) => handler::NOTIFICATION,
             _ => return Err(corrupt),
         };
-        let first = Self::holding(m, t, first)?.ok_or(corrupt)?;
-        let second = Self::holding(m, t, second)?.ok_or(corrupt)?;
-        if self != first && self != second {
+        if self != Self::holding(m, t, own)?.ok_or(corrupt)? {
             return Err(corrupt);
         }
         Ok(Some(t))

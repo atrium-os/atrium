@@ -129,6 +129,7 @@ const RECV: Call = Call::Recv {
     budget: BIG,
 };
 const ANSWER: Call = Call::Reply {
+    long: false,
     reply: root(REPLY),
     item: None,
 };
@@ -485,10 +486,12 @@ fn steps() -> Vec<JoinStep> {
         RECV,
         ANSWER,
         Call::Reply {
+            long: false,
             reply: root(REPLY),
             item: Some(root(IN)),
         },
         Call::SendNow {
+            long: false,
             via: slot(x, VIA),
             budget: 1,
         },
@@ -927,6 +930,7 @@ fn sending_waiters_away_takes_a_round_for_each_among_cores() {
     // The same for a send, which then finds nobody.
     let mut m = receivers.clone();
     let send = Call::SendNow {
+        long: false,
         via: root(CROWD_EP),
         budget: 1,
     };
@@ -966,10 +970,12 @@ fn every_short_interleaving_of_the_send_away_loops_keeps_every_invariant() {
     let ep = obj(&s, root(CROWD_EP));
     let mut calls = vec![
         Call::SendNow {
+            long: false,
             via: root(CROWD_EP),
             budget: 1,
         },
         Call::Reply {
+            long: false,
             reply: root(REPLIES[0]),
             item: None,
         },

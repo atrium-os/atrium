@@ -23,7 +23,7 @@ use crate::kernel::{
 };
 use crate::layout::thread;
 use crate::mem::{Fault, Mem};
-use columen_abi::{Error, ObjectType, Rights};
+use columen_abi::{Access, Error, ObjectType, Rights};
 
 impl<M: Mem> Kernel<M> {
     /// The capability in `name`, which must be of `kind` and carry the
@@ -67,10 +67,21 @@ impl<M: Mem> Kernel<M> {
     /// The slot `node` is about to be emptied, or has just become a
     /// zombie. If it is one of a thread's own, the thread has lost its
     /// address space or its root CNode and can finish neither a
-    /// revoke nor a wait: both end here.
+    /// revoke nor a wait: both end here. Without its message buffer
+    /// it can do both; what it then cannot send or take is judged
+    /// where it is met (kernel spec §6.1.3), and the frame counts one
+    /// writer less.
     pub(crate) fn bereave(&mut self, node: SlotAt) -> Result<(), Fault> {
         match node.holder(&self.mem, self.keys)? {
             Some(h) if h.kind(&self.mem)? == ObjectType::IrqHandler => self.handler_lost(h),
+            Some(thread) if node == SlotAt::in_thread(&self.mem, thread, thread::BUFFER)? => {
+                let f = self.cap(node)?.ok_or(Fault::Corrupt(node.at()))?.object;
+                let fewer = f
+                    .cpu_writers(&self.mem)?
+                    .checked_sub(1)
+                    .ok_or(Fault::Corrupt(f.at()))?;
+                f.set_cpu_writers(&mut self.mem, fewer)
+            }
             Some(thread) => {
                 self.give_up(thread)?;
                 self.cancel_wait(thread, Error::Cancelled)
@@ -118,6 +129,11 @@ impl<M: Mem> Kernel<M> {
                 let fewer = rounds.checked_sub(1).ok_or(Fault::Corrupt(h.at()))?;
                 self.clear_leaf(space, fewer)?;
             }
+            let buffer = SlotAt::in_thread(&self.mem, h, thread::BUFFER)?;
+            if !buffer.is_empty(&self.mem)? {
+                let fewer = rounds.checked_sub(1).ok_or(Fault::Corrupt(h.at()))?;
+                self.clear_leaf(buffer, fewer)?;
+            }
             let root = SlotAt::in_thread(&self.mem, h, thread::ROOT)?;
             if !root.is_empty(&self.mem)? && !self.root_stays(h)? {
                 let fewer = rounds.checked_sub(1).ok_or(Fault::Corrupt(h.at()))?;
@@ -146,11 +162,13 @@ impl<M: Mem> Kernel<M> {
     /// step. Everything that could refuse the copy is checked first, as
     /// things will be once the earlier capability is gone: emptying the
     /// slot gives up the thread's revoke, and nothing else that the
-    /// checks read.
+    /// checks read. Emptying the slot of the message buffer gives up
+    /// nothing.
     fn set_own(&mut self, t: Header, index: u32, src: SlotName, from: CapWord) -> Result<(), Stop> {
         let own = SlotAt::in_thread(&self.mem, t, index)?;
         let s = self.validate(src)?;
-        let ended = if own.is_empty(&self.mem)? {
+        // Losing its buffer ends no revoke of the thread's.
+        let ended = if index == thread::BUFFER || own.is_empty(&self.mem)? {
             None
         } else {
             match t.revoking(&self.mem, self.keys)? {
@@ -239,6 +257,98 @@ impl<M: Mem> Kernel<M> {
         }
         self.set_own(t, thread::ROOT, cnode, ccap)?;
         Ok(Progress::Done)
+    }
+
+    /// `Thread.SetIPCBuffer` (kernel spec §6.1.3): the frame is the
+    /// thread's message buffer from now on. Needs the write right on
+    /// the thread, and the read and write rights on the frame. The
+    /// thread gets a child copy of the capability, without the
+    /// owner's right, in place of any earlier one. While it is set
+    /// the kernel may write the frame, which counts as a mapping to
+    /// write: the frame is not sealed and not run.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `NoRights`; `WrongKind` for
+    /// anything but a frame of the smallest size that is ordinary
+    /// memory; `Sealed`, and `MappingConflict` for a frame mapped to
+    /// run; `Busy` while a mapping to run that was removed may still
+    /// be in use; `RevokeInProgress` and `TooDeep` as for a copy.
+    pub fn set_buffer(&mut self, thread: SlotName, frame: SlotName) -> Result<(), Stop> {
+        // A mapping to run that was removed counts until every core
+        // has forgotten it (kernel spec §5.5 rule 4), and that is said
+        // before anything else is looked at, as for a mapping.
+        let lingering = match self.validate(frame) {
+            Ok(fs) => self.cap(fs)?.filter(|c| !c.zombie),
+            Err(Stop::Refused(_)) => None,
+            Err(fault) => return Err(fault),
+        };
+        if let Some(c) = lingering.filter(|c| c.kind == ObjectType::Frame) {
+            if self.lingers(&c, Access::Exec)? {
+                return Err(Error::Busy.into());
+            }
+        }
+        let tcap = self.written(thread, ObjectType::Thread)?;
+        let fcap = self.written(frame, ObjectType::Frame)?;
+        if !has(fcap.rights, Rights::READ) {
+            return Err(Error::NoRights.into());
+        }
+        let f = fcap.object;
+        // A device's memory has no header of its own; the page the
+        // kernel publishes is read and nothing else.
+        if fcap.device.is_some()
+            || f.is_published(&self.mem)?
+            || f.bits(&self.mem)? != columen_abi::MIN_FRAME_BITS
+        {
+            return Err(Error::WrongKind.into());
+        }
+        if f.is_sealed(&self.mem)? {
+            return Err(Error::Sealed.into());
+        }
+        if f.executors(&self.mem)? != 0 {
+            return Err(Error::MappingConflict.into());
+        }
+        if f.cpu_writers(&self.mem)? == u32::MAX {
+            return Err(Error::NoMemory.into());
+        }
+        self.set_own(tcap.object, thread::BUFFER, frame, fcap)?;
+        // Read now: if this frame was the buffer already, the earlier
+        // copy has been counted out.
+        let now = f
+            .cpu_writers(&self.mem)?
+            .checked_add(1)
+            .ok_or(Fault::Corrupt(f.at()))?;
+        Ok(f.set_cpu_writers(&mut self.mem, now)?)
+    }
+
+    /// The frame that is the thread's message buffer, if it has one.
+    ///
+    /// # Errors
+    /// `Corrupt` if `thread` is not a thread's header; `NoMemory`.
+    pub fn thread_buffer(&self, thread: Header) -> Result<Option<Header>, Fault> {
+        let at = SlotAt::in_thread(&self.mem, thread, thread::BUFFER)?;
+        Ok(self.cap(at)?.map(|c| c.object))
+    }
+
+    /// One word of the thread's message buffer, read once: `None` for
+    /// a thread with no buffer. What a trap needs of what the thread
+    /// wrote there (kernel spec §6.1.3); the kernel keeps what it
+    /// read and does not look again.
+    ///
+    /// # Errors
+    /// `Corrupt` if `thread` is not a thread's header or `word` is
+    /// beyond a frame of the smallest size; `NoMemory`.
+    pub fn buffer_word(&self, thread: Header, word: u16) -> Result<Option<u64>, Fault> {
+        let Some(frame) = self.thread_buffer(thread)? else {
+            return Ok(None);
+        };
+        if word >= columen_abi::buffer::WORDS {
+            return Err(Fault::Corrupt(thread.at()));
+        }
+        let at = frame
+            .body(&self.mem)?
+            .word(u64::from(word))
+            .ok_or(Fault::Corrupt(frame.at()))?;
+        self.mem.load(at).map(Some)
     }
 
     /// `Thread.BindSchedContext`. Needs the write right on both; each

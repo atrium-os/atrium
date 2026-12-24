@@ -280,13 +280,26 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 continue;
             };
             let holder = self.objs.get(usize::from(r.cnode.0));
-            // A thread holds two capabilities of its own, to its address
-            // space and to its root CNode: plain leaves that a revoke
-            // from above reaches. The second may be the last to its
-            // CNode, and so a zombie.
+            // A thread holds three capabilities of its own, to its
+            // address space, to its root CNode and to its message
+            // buffer: plain leaves that a revoke from above reaches.
+            // The second may be the last to its CNode, and so a zombie.
+            // The third names ordinary memory of one page that nothing
+            // seals: the kernel writes it (kernel spec §6.1.3).
             let own_kind = match r.index {
                 0 => cap.kind == Kind::AddressSpace && !s.zombie,
                 1 => cap.kind == Kind::CNode,
+                2 => {
+                    cap.kind == Kind::Frame
+                        && !s.zombie
+                        && cap.rights == Rights::READ.union(Rights::WRITE)
+                        && self.objs.get(usize::from(cap.obj.0)).is_some_and(|f| {
+                            !f.device
+                                && !f.published
+                                && !f.sealed
+                                && f.bits == crate::state::FRAME_BITS
+                        })
+                }
                 _ => false,
             };
             let in_thread = holder.and_then(|o| o.kind) == Some(Kind::Thread)
@@ -1226,7 +1239,16 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 }
                 continue;
             }
-            if count(Access::Write, false) != Some(o.cpu_writers)
+            // A thread's message buffer is written by the kernel and
+            // counts as one mapping to write (kernel spec §6.1.3).
+            let buffers = (0..OBJS)
+                .filter_map(|n| u16::try_from(n).ok())
+                .filter(|n| self.thread_buffer(ObjId(*n)) == Some(id))
+                .count();
+            let written = count(Access::Write, false)
+                .zip(u32::try_from(buffers).ok())
+                .and_then(|(maps, buffers)| maps.checked_add(buffers));
+            if written != Some(o.cpu_writers)
                 || count(Access::Write, true) != Some(o.dma_writers)
                 || count(Access::Exec, false) != Some(o.executors)
             {

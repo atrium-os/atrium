@@ -4138,6 +4138,25 @@ Review of 2de36fe (no High). Asked for and built:
     its buffer while it waits. Answers: refuse and never cut short;
     2 KiB under the lock is fine and is counted in the longest
     hold; capability names in registers if they fit.
+  - **The message buffer and capabilities by a trap (mine,
+    2026-12-24; not reviewed).** Kernel spec §6.1.3 "As built",
+    core spec §4i, hal spec §10zb. The review's points as built:
+    one frame as both buffers is allowed and nothing is copied
+    (seen in both walks); the copy is one pass with the count from
+    the header kept in the thread object (the plant that reads it
+    again from the sender's buffer is found); the ABI text says a
+    caller keeps its buffer while it waits. Capability names are
+    in the buffer, read once: x86-64 has two registers free, not
+    three. What the comparison with the model found while it was
+    built: the kernel assumed that emptying any slot of a thread
+    ends the thread's revoke, which is not so for the buffer slot
+    (`Corrupt` in the random walk; fixed in `set_own`). Planted
+    faults: 16 of 16 in model and core, 10 of 10 in the traps.
+    **Asked of the review:** losing a buffer ends no wait and is
+    judged at the meeting (only `SetIPCBuffer` cancels); a
+    receiver with no buffer names no slots and accepts by the
+    default; `NotAccepted` for the sender whose receiver has no
+    buffer, `NotConfigured` for the one who has none itself.
   - **Budgets in the kernel code (mine, 2026-12-23; not
     reviewed).** `docs/spec/columen-core.md` §4f. Words in the
     SchedContext's body and in each core's block; a context out

@@ -100,6 +100,9 @@ pub enum Wait {
         into: NamedSlots,
         /// What it accepts of them.
         accept: Accept,
+        /// Whether its message has more words than registers hold,
+        /// which are in its message buffer until it is met.
+        long: bool,
     },
     /// In a receive, with no caller yet.
     Receiving {
@@ -431,6 +434,16 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(named.root)
     }
 
+    /// Whether a thread can be handed a message: one that is long
+    /// only if it has a message buffer for the words (kernel spec
+    /// §6.1.3). Judged where the two meet, like the slots.
+    fn takes_words(&self, thread: ObjId, long: bool) -> Result<(), Error> {
+        if long && self.thread_buffer(thread).is_none() {
+            return Err(Error::NotAccepted);
+        }
+        Ok(())
+    }
+
     pub(crate) fn may_block(&self, thread: ObjId) -> Result<u64, Error> {
         if !self.can_run(thread) || self.thread_space(thread).is_none() {
             return Err(Error::NotConfigured);
@@ -483,7 +496,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         }
         let into = pack_slots(into).map(|s| s.map(|s| self.name(s.cnode, own(s.index))));
         let via = self.name(via.cnode, own(via.index));
-        self.call_named(caller, via, named, (into, accept), (budget, FOREVER))
+        self.call_named(caller, via, named, (into, accept), (budget, FOREVER, false))
     }
 
     /// [`State::call`] as a cell makes it: every slot is an address
@@ -532,7 +545,30 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         budget: u32,
         deadline: u64,
     ) -> Result<Progress, Error> {
+        self.call_with(caller, via, items, taking, budget, (deadline, false))
+    }
+
+    /// [`State::call_until`] with a message that may be long: one
+    /// with more words than registers hold, the rest of which are in
+    /// the caller's message buffer until a receiver meets it and are
+    /// then copied into the receiver's (kernel spec §6.1.3). The model
+    /// has no words, only who has a buffer when it is needed.
+    ///
+    /// # Errors
+    /// As `call_until`. For a long message: `NotConfigured` if the
+    /// caller has no buffer; `NotAccepted` if the receiver that waits
+    /// has none, in which case the receiver still waits.
+    pub fn call_with(
+        &mut self,
+        caller: ObjId,
+        via: SlotAddr,
+        items: &[(SlotAddr, Give)],
+        taking: (&[SlotAddr], Accept),
+        budget: u32,
+        sent: (u64, bool),
+    ) -> Result<Progress, Error> {
         let (into, accept) = taking;
+        let (deadline, long) = sent;
         if deadline == 0 {
             return Err(Error::BadArgument);
         }
@@ -549,7 +585,13 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             *place = Some(self.name(root, *addr));
         }
         let via = self.name(root, via);
-        self.call_named(caller, via, named, (slots, accept), (budget, deadline))
+        self.call_named(
+            caller,
+            via,
+            named,
+            (slots, accept),
+            (budget, deadline, long),
+        )
     }
 
     fn call_named(
@@ -558,10 +600,14 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         via: Named,
         items: NamedItems,
         taking: (NamedSlots, Accept),
-        limits: (u32, u64),
+        limits: (u32, u64, bool),
     ) -> Result<Progress, Error> {
-        let (mut budget, until) = limits;
+        let (mut budget, until, long) = limits;
         let born = self.may_block(caller)?;
+        // What does not fit in registers is sent from a buffer.
+        if long && self.thread_buffer(caller).is_none() {
+            return Err(Error::NotConfigured);
+        }
         if until <= self.time {
             return Err(Error::TimedOut);
         }
@@ -592,7 +638,10 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 else {
                     return Err(Error::Internal);
                 };
-                match self.hand_over(given, theirs, they) {
+                match self
+                    .takes_words(receiver, long)
+                    .and_then(|()| self.hand_over(given, theirs, they))
+                {
                     Err(e) if sent && e != Error::Internal => return Ok(Progress::Preempted),
                     done => done?,
                 }
@@ -615,6 +664,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 items,
                 into,
                 accept,
+                long,
             },
         };
         // A thread that waits cannot be relied on to finish a revoke.
@@ -752,14 +802,24 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 items,
                 into: theirs,
                 accept: they,
+                long,
                 ..
             }) = c.wait
             else {
                 return Err(Error::Internal);
             };
+            // A caller that lost its buffer has nothing to send from;
+            // a receiver without one cannot take what is long. Either
+            // way the caller has the error and the receiver looks on.
             let met = self
                 .caller_fit(via, ep.0, &items)
-                .and_then(|(badge, given)| self.hand_over(given, slots, accept).map(|()| badge));
+                .and_then(|(badge, given)| {
+                    if long && self.thread_buffer(caller).is_none() {
+                        return Err(Error::NotConfigured);
+                    }
+                    self.takes_words(receiver, long)?;
+                    self.hand_over(given, slots, accept).map(|()| badge)
+                });
             match met {
                 Ok(badge) => {
                     self.obj_mut(caller)?.wait = Some(Wait::Answering {
@@ -832,6 +892,24 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// caller; `BadArgument` for an item named twice; and what copying
     /// or giving away its items is refused for.
     pub fn reply(&mut self, reply: SlotRef, items: &[(SlotRef, Give)]) -> Result<Answered, Error> {
+        self.reply_from(None, reply, items)
+    }
+
+    /// [`State::reply`] by the thread `server`, with an answer that
+    /// may be long (`Some`): the words registers do not hold are in
+    /// the server's message buffer and go into the caller's.
+    ///
+    /// # Errors
+    /// As `reply`; for a long answer, `NotConfigured` if the server
+    /// has no buffer. A caller without one is let go with
+    /// `NotAccepted` and no capability moves: the caller's loss, as
+    /// for slots it cannot receive into.
+    pub fn reply_from(
+        &mut self,
+        long: Option<ObjId>,
+        reply: SlotRef,
+        items: &[(SlotRef, Give)],
+    ) -> Result<Answered, Error> {
         let pcap = self.written(reply, Kind::Reply)?;
         let items = pack_items(items)?;
         let Some((caller, _)) = self.obj(pcap.obj)?.holds else {
@@ -840,7 +918,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let Some(Wait::Answering { into, accept, .. }) = self.obj(caller)?.wait else {
             return Err(Error::ReplyUsed);
         };
-        let mut answer = Ok(0);
+        if long.is_some_and(|server| self.thread_buffer(server).is_none()) {
+            return Err(Error::NotConfigured);
+        }
+        let mut answer = self.takes_words(caller, long.is_some()).map(|()| 0);
+        let fits = answer.is_ok();
         if items.iter().any(Option::is_some) {
             // The server's items first: each is there, none twice.
             let mut offered = [None; MAX_MESSAGE_CAPS];
@@ -865,6 +947,8 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 Ok(slots)
             });
             match taken {
+                // A caller that cannot take the words takes nothing.
+                _ if !fits => {}
                 Ok(slots) => self.hand_over(items, slots, accept)?,
                 Err(Error::Internal) => return Err(Error::Internal),
                 Err(e) => answer = Err(e),
@@ -894,12 +978,33 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         &mut self,
         via: SlotRef,
         items: &[(SlotRef, Give)],
+        budget: u32,
+    ) -> Result<Progress, Error> {
+        self.send_from(None, via, items, budget)
+    }
+
+    /// [`State::send_now`] by the thread `sender`, with a message
+    /// that may be long (`Some`): the words registers do not hold
+    /// are in the sender's message buffer and go into the receiver's.
+    ///
+    /// # Errors
+    /// As `send_now`; for a long message, `NotConfigured` if the
+    /// sender has no buffer, and `NotAccepted` if the receiver that
+    /// waits has none, which then still waits.
+    pub fn send_from(
+        &mut self,
+        long: Option<ObjId>,
+        via: SlotRef,
+        items: &[(SlotRef, Give)],
         mut budget: u32,
     ) -> Result<Progress, Error> {
         let items = pack_items(items)?;
         let endpoint = self.cap(via)?.ok_or(Error::EmptySlot)?.obj;
         let carries = items.iter().any(Option::is_some);
         let badge = self.sender(via, endpoint, carries)?;
+        if long.is_some_and(|sender| self.thread_buffer(sender).is_none()) {
+            return Err(Error::NotConfigured);
+        }
         let ep = (endpoint, self.obj(endpoint)?.born);
         let had = budget;
         let found = match self.fit_receiver(ep, &mut budget) {
@@ -919,7 +1024,10 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let Some(Wait::Receiving { reply, accept, .. }) = self.obj(receiver)?.wait else {
             return Err(Error::Internal);
         };
-        match self.hand_over(items, into, accept) {
+        match self
+            .takes_words(receiver, long.is_some())
+            .and_then(|()| self.hand_over(items, into, accept))
+        {
             Err(e) if sent && e != Error::Internal => return Ok(Progress::Preempted),
             done => done?,
         }

@@ -699,29 +699,46 @@ pub fn dim_id(sheet: u32) -> u32 {
 
 /// A frame of `RING` just outside each sheet and its tag in a pill above
 /// its top left corner (below its bottom when there is no room above
-/// `top`), added to the chrome layer `c`.
-pub fn sheet_frames(c: &mut WindowFrame, px: Px, sheets: &[Sheet], top: i32) {
+/// `top`), added to the chrome layer `c`. Where a sheet reaches the edge of
+/// the `screen` (w, h) the frame is pulled inside it, over the window's own
+/// edge, and the tag goes inside its top left corner when there is room
+/// neither above nor below: a window that fills the screen is still marked
+/// (a dev build is never taken for the real app).
+pub fn sheet_frames(c: &mut WindowFrame, px: Px, sheets: &[Sheet], top: i32, screen: (i32, i32)) {
     let (mut right, mut bottom) = (c.size.0 as i32, c.size.1 as i32);
     let label_h = px.p(LABEL_H);
+    let (sw, sh_) = (screen.0.max(1), screen.1.max(1));
     for sh in sheets {
         let ring = px.p(sh.ring_pt());
         let [x0, y0, x1, y1] = sh.rect;
-        let (w, h) = (x1 - x0, y1 - y0);
+        // The frame's outer box, on screen; each side `ring` thick inside it.
+        let (fx0, fy0) = ((x0 - ring).max(0), (y0 - ring).max(0));
+        let (fx1, fy1) = ((x1 + ring).min(sw), (y1 + ring).min(sh_));
+        if fx1 - fx0 < 2 * ring || fy1 - fy0 < 2 * ring {
+            continue;
+        }
+        let (w, h) = (fx1 - fx0, fy1 - fy0);
         let col = sh.color();
-        c.rects.push(rect(x0 - ring, y0 - ring, w + 2 * ring, ring, col));
-        c.rects.push(rect(x0 - ring, y1, w + 2 * ring, ring, col));
-        c.rects.push(rect(x0 - ring, y0, ring, h, col));
-        c.rects.push(rect(x1, y0, ring, h, col));
+        c.rects.push(rect(fx0, fy0, w, ring, col));
+        c.rects.push(rect(fx0, fy1 - ring, w, ring, col));
+        c.rects.push(rect(fx0, fy0 + ring, ring, h - 2 * ring, col));
+        c.rects.push(rect(fx1 - ring, fy0 + ring, ring, h - 2 * ring, col));
         let tag = sh.tag();
-        let tw = text_width(px, &tag) + px.p(2 * PAD + 6);
-        let above = y0 - ring - label_h;
-        let y = if above >= top { above } else { y1 + ring };
-        let mut pill = rect(x0 - ring, y, tw, label_h, col);
+        let tw = (text_width(px, &tag) + px.p(2 * PAD + 6)).min(w);
+        let above = fy0 - label_h;
+        let y = if above >= top {
+            above
+        } else if fy1 + label_h <= sh_ {
+            fy1
+        } else {
+            (fy0 + ring).max(top)
+        };
+        let mut pill = rect(fx0, y, tw, label_h, col);
         pill.radius = px.p(3) as f32;
         c.rects.push(pill);
-        text(&mut c.rects, px, &tag, x0 - ring + px.p(PAD + 3), y + (label_h - line(px)) / 2, tw - px.p(2 * PAD));
-        right = right.max(x1 + ring).max(x0 + tw);
-        bottom = bottom.max(y1 + ring).max(y + label_h);
+        text(&mut c.rects, px, &tag, fx0 + px.p(PAD + 3), y + (label_h - line(px)) / 2, tw - px.p(2 * PAD));
+        right = right.max(fx1).max(fx0 + tw);
+        bottom = bottom.max(fy1).max(y + label_h);
     }
     c.size = (right.max(1) as u32, bottom.max(1) as u32);
 }
@@ -989,7 +1006,7 @@ mod tests {
         assert_eq!(sh.tag(), "system: org.atrium.scrinium");
         let mut c = build(Px::ONE, 1280, None, |_| None, None, &[], &[], &[], &[], &[]);
         let before = c.rects.len();
-        sheet_frames(&mut c, Px::ONE, &[sh.clone()], 24);
+        sheet_frames(&mut c, Px::ONE, &[sh.clone()], 24, (1280, 720));
         let added = &c.rects[before..];
         assert_eq!(added.iter().filter(|n| n.color == SHEET_COLOR && n.radius == 0.0).count(), 4, "four sides");
         // No frame pixel inside the sheet.
@@ -1001,12 +1018,36 @@ mod tests {
         assert_eq!(pill.position[1] as i32, 200 - RING - LABEL_H, "above the sheet");
         // No room above: below it.
         let mut c = build(Px::ONE, 1280, None, |_| None, None, &[], &[], &[], &[], &[]);
-        sheet_frames(&mut c, Px::ONE, &[Sheet { rect: [10, 30, 300, 200], ..sh }], 24);
+        sheet_frames(&mut c, Px::ONE, &[Sheet { rect: [10, 30, 300, 200], ..sh.clone() }], 24, (1280, 720));
         assert!(c.rects.iter().any(|n| n.radius > 0.0 && n.color == SHEET_COLOR && n.position[1] as i32 == 200 + RING));
         let d = dim_layer(dim_id(7), [0, 24, 760, 564]);
         assert_eq!((d.pos, d.size), ((0.0, 24.0), (760, 540)));
         assert!(d.rects[0].color[3] > 0.0 && d.rects[0].color[3] < 1.0, "see-through");
         assert!(dim_id(1) > u16::MAX as u32 && dim_id(1) != CHROME_ID, "never a window's id, nor the chrome's");
+    }
+
+    #[test]
+    fn a_dev_window_that_fills_the_screen_is_still_framed_and_tagged_on_it() {
+        let dev = Sheet { rect: [0, 0, 1280, 720], app: "dev.alice.scratch.org.example.gui".into(), dev: true, debugging: false, persona: None };
+        let mut c = build(Px::ONE, 1280, None, |_| None, None, &[], &[], &[], &[], &[]);
+        let before = c.rects.len();
+        sheet_frames(&mut c, Px::ONE, &[dev], 0, (1280, 720));
+        let added = &c.rects[before..];
+        let on = |n: &&SceneNode| n.position[0] >= 0.0 && n.position[1] >= 0.0
+            && n.position[0] + n.size[0] <= 1280.0 && n.position[1] + n.size[1] <= 720.0;
+        let sides: Vec<_> = added.iter().filter(|n| n.color == ISLAND_COLOR && n.radius == 0.0).collect();
+        assert_eq!(sides.len(), 4, "four sides");
+        assert!(sides.iter().all(on), "every side on screen");
+        assert!(sides.iter().any(|n| n.position[1] as i32 == 720 - RING && n.size[0] as i32 == 1280), "the bottom edge, inside");
+        let pill = added.iter().find(|n| n.color == ISLAND_COLOR && n.radius > 0.0).expect("a tag");
+        assert!(on(&pill), "the tag on screen");
+        assert_eq!(pill.position[1] as i32, RING, "inside the top left corner");
+        // Larger than the screen: framed at the screen's edges.
+        let mut c = build(Px::ONE, 1280, None, |_| None, None, &[], &[], &[], &[], &[]);
+        let big = Sheet { rect: [-40, -40, 1400, 800], app: "dev.alice.scratch.org.example.gui".into(), dev: true, debugging: false, persona: None };
+        sheet_frames(&mut c, Px::ONE, &[big], 0, (1280, 720));
+        assert!(c.rects.iter().filter(|n| n.color == ISLAND_COLOR).all(|n| on(&n)));
+        assert!(c.size.0 <= 1280 && c.size.1 <= 720);
     }
 
     #[test]
@@ -1016,7 +1057,7 @@ mod tests {
         assert_eq!(w.tag(), "work");
         let mut c = build(Px::ONE, 1280, None, |_| None, None, &[], &[], &[], &[], &[]);
         let before = c.rects.len();
-        sheet_frames(&mut c, Px::ONE, &[w], 24);
+        sheet_frames(&mut c, Px::ONE, &[w], 24, (1280, 720));
         let sides: Vec<_> = c.rects[before..].iter().filter(|n| n.color == rgb(blue) && n.radius == 0.0).collect();
         assert_eq!(sides.len(), 4);
         assert!(sides.iter().any(|n| n.size[1] as i32 == PERSONA_RING), "3 pt wide");

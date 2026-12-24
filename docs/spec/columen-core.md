@@ -1153,6 +1153,46 @@ Kernel spec §6.1.2 "As built by the traps". In `core/src/wait.rs`.
   notes what every `deliver` was given and the harness compares it with what is
   due to that thread, an error with no words.
 
+## 4i. The message buffer (kernel spec §6.1.3; built 2026-12-24)
+
+- **A fourth slot.** A thread object has four slots (`thread::SLOTS`,
+  `thread::BUFFER` the last); every word of the thread after them moved up by
+  16. `Kernel::set_buffer` puts a child copy of the frame capability there
+  with read and write and without the owner's right, after ending the thread's
+  wait. The frame must be an ordinary 4 KiB frame: no device frame, not the
+  page the kernel publishes, not sealed, no executable mapping (`Busy` while
+  one is still being removed on some core).
+- **Counted as a writer.** While the slot holds it the frame's count of
+  writable mappings is one higher, so `Seal` answers `MappingConflict` and a
+  mapping to execute is refused. Emptying the slot (delete, revoke, the
+  thread's destruction, a new buffer) takes the count down in `bereave`. That
+  slot's loss ends no wait and no revoke of the thread's (`set_own`).
+- **Whose slot it is.** `handle::holder` tells a thread's buffer slot from a
+  frame capability in a CNode by what a CNode's slot cannot hold: no mapping
+  record and a holder word.
+- **Reading it.** `Kernel::buffer_word(thread, word)` reads one word of the
+  thread's buffer through the frame's place in memory, `None` with no buffer.
+  The kernel keeps the frame's address nowhere; it is found through the slot
+  at each use, under the lock.
+- **The words of a message.** `sendable` splits a message into the six words
+  the thread object carries and the count beyond them, from the header alone.
+  `sends_words` judges the sender, `takes_words` the receiver, both in the
+  pass that can still refuse; `copy_words(from, to, beyond)` is in the pass
+  that cannot, one read and one store a word, nothing when both are one frame.
+  `call_until`, `send_now` and `reply` are told who sends; `recv_until`
+  judges and copies for a caller it finds queued.
+- **How it is checked.** The model has the buffer and whether a message is
+  long, no words. The lockstep harness writes a pattern that names sender and
+  message into the sender's buffer before each long message, keeps its own
+  copy of every buffer, and after every step compares each buffer frame word
+  for word with what should be there (`compare_buffers`): the words that went,
+  and nothing else written. Walks with and without cores must each see a long
+  message copied at a direct meeting, one taken from a queue, a long answer,
+  and a pair that shares one frame. A refused call must leave every word of
+  the kernel's memory as it was, buffers included. 16 planted faults, 16
+  found, among them the count read again from the sender's buffer at the
+  meeting and the words copied the wrong way.
+
 ## 5. Order of building
 
 Each step is a change set that goes to the reviewer, with the model's tests for that

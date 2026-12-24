@@ -4985,24 +4985,15 @@ mod first_cell {
                 vec![(TRAP, Trap::ReplyRecv.raw()), (CAPABILITY, u64::from(seed))],
                 Error::WrongKind,
             ),
-            // A message with more words than the registers hold, or
-            // with capabilities, is not carried yet: refused before
-            // anything is looked up.
-            (
-                vec![
-                    (TRAP, Trap::Send.raw()),
-                    (CAPABILITY, u64::from(seed)),
-                    (HEADER, MessageInfo::new(0, 7, 0).unwrap().raw()),
-                ],
-                Error::Unsupported,
-            ),
+            // A message with capabilities from a thread that has no
+            // message buffer: there is nothing that names them.
             (
                 vec![
                     (TRAP, Trap::ReplyRecv.raw()),
                     (CAPABILITY, u64::from(seed)),
                     (HEADER, MessageInfo::new(0, 0, 1).unwrap().raw()),
                 ],
-                Error::Unsupported,
+                Error::NotConfigured,
             ),
         ] {
             let set: Vec<_> = set
@@ -5354,6 +5345,253 @@ mod first_cell {
         w.b.kernel.look_again(1, &mut other).unwrap();
         assert_eq!(w.b.kernel.thread_on(1), Ok(None));
         assert_eq!((w.hw.broken(), other.broken()), (None, None));
+    }
+
+    /// A message longer than the registers and one that carries a
+    /// capability, by the traps (kernel spec §6.1.3): refused for a
+    /// thread with no message buffer; with one, the words beyond the
+    /// registers go from the sender's buffer into the receiver's and
+    /// no word more, the capability the sender's buffer names goes
+    /// into the slot the receiver's names, a long answer comes back
+    /// the same way, and a receiver that has lost its buffer is not
+    /// handed a long message and waits on.
+    #[test]
+    fn a_long_message_and_a_capability_go_by_the_traps_through_the_buffers() {
+        use columen_abi::x86_64::{SECOND, WORDS};
+        use columen_abi::{buffer, ObjectType, Rights, Taking, Transfer};
+        use columen_kernel::given;
+        let mut w = runs();
+        let client = w.cell.thread;
+        let own = w.thread_slot();
+        let block = w.cell.from;
+        let slots = w.free(9);
+        let (thread, sched, door, reply) = (slots[0], slots[1], slots[2], slots[3]);
+        let (bell, mine, theirs, into) = (slots[4], slots[5], slots[6], slots[7]);
+        let spare = slots[8];
+        for (kind, to) in [
+            (ObjectType::Thread, thread),
+            (ObjectType::SchedContext, sched),
+            (ObjectType::Endpoint, door),
+            (ObjectType::Reply, reply),
+            (ObjectType::Notification, bell),
+            (ObjectType::Frame, mine),
+            (ObjectType::Frame, theirs),
+        ] {
+            let made = w.call(
+                block,
+                Method::UntypedRetype,
+                &[u64::from(kind.raw()), 0, root(to)],
+            );
+            assert_eq!(made, 0, "{kind:?}");
+        }
+        let control = (0..1 << 12)
+            .find(|i| cap(&w.b, *i).is_some_and(|c| c.kind == ObjectType::SchedControl))
+            .unwrap();
+        let space = w.slot(|c| c.kind == ObjectType::AddressSpace);
+        let cnode = w.slot(|c| c.kind == ObjectType::CNode);
+        for (on, method, words) in [
+            (
+                control,
+                Method::SchedControlConfigure,
+                vec![root(sched), columen_abi::ENDLESS, 0, 0],
+            ),
+            (thread, Method::ThreadSetSpace, vec![root(space)]),
+            (thread, Method::ThreadSetRoot, vec![root(cnode)]),
+            (thread, Method::ThreadBindSchedContext, vec![root(sched)]),
+        ] {
+            assert_eq!(w.call(on, method, &words), 0);
+        }
+        let server = cap(&w.b, thread).unwrap().object;
+        let named = SlotName {
+            cnode: w.b.root,
+            index: thread,
+        };
+        given::give(&mut w.b.kernel, &mut w.hw, named, 0x20_1234, 0x7f_f000).unwrap();
+        let on = |w: &Runs| w.b.kernel.thread_on(0).unwrap();
+        // A trap with a message of `count` words, the first six of
+        // them `words`, and `caps` capabilities.
+        let trap = |w: &mut Runs, trap: Trap, at: (u32, u32), words: &[u64], sizes: (u8, u8)| {
+            let mut set = vec![
+                (TRAP, trap.raw()),
+                (CAPABILITY, root(at.0)),
+                (SECOND, root(at.1)),
+                (TIMEOUT, u64::MAX),
+                (
+                    HEADER,
+                    MessageInfo::new(0x77, sizes.0, sizes.1).unwrap().raw(),
+                ),
+            ];
+            for (n, register) in WORDS.into_iter().enumerate() {
+                set.push((register, words.get(n).copied().unwrap_or(0xdead)));
+            }
+            let (went, r) = w.enter(Entry::Call, CALL_FROM, &set, |_| panic!());
+            assert_eq!(went, Went::Back);
+            r.map(|r| r.general[usize::from(TRAP.raw())])
+        };
+        let has = |w: &mut Runs, thread: Header| {
+            assert_eq!(w.b.kernel.thread_on(0).unwrap(), Some(thread));
+            w.hw.depart(w.b.kernel.mem(), thread).unwrap();
+            let r = w.hw.registers_mut().copied().unwrap();
+            let g = |which: columen_abi::x86_64::Register| r.general[usize::from(which.raw())];
+            (g(TRAP), g(HEADER), WORDS.map(g))
+        };
+        let header = |words: u8, caps: u8| MessageInfo::new(0x77, words, caps).unwrap().raw();
+        // A frame as its thread has it mapped: words written and read.
+        let base = |w: &Runs, frame: u32| {
+            let f = cap(&w.b, frame).unwrap().object;
+            f.body(w.b.kernel.mem()).unwrap().raw()
+        };
+        let write = |w: &Runs, frame: u32, at: u16, words: &[u64]| {
+            w.m.memory
+                .put_words(base(w, frame) + u64::from(at) * 8, words);
+        };
+        let read = |w: &Runs, frame: u32, at: u16, count: u64| -> Vec<u64> {
+            let from = base(w, frame) + u64::from(at) * 8;
+            (0..count).map(|n| w.m.memory.load(from + n * 8)).collect()
+        };
+        let six = [1, 2, 3, 4, 5, 6];
+
+        // Without a buffer: no word beyond the registers, and no
+        // capability, from a call or from a send. Nothing waits.
+        assert_eq!(
+            trap(&mut w, Trap::Call, (door, 0), &six, (7, 0)),
+            Some(error(Error::NotConfigured))
+        );
+        assert_eq!(
+            trap(&mut w, Trap::Call, (door, 0), &six, (6, 1)),
+            Some(error(Error::NotConfigured))
+        );
+        assert_eq!(
+            trap(&mut w, Trap::Send, (door, 0), &six, (6, 1)),
+            Some(error(Error::NotConfigured))
+        );
+        assert_eq!(on(&w), Some(client));
+
+        // Each thread gets a buffer. A frame is one thread's or
+        // several'; what is no frame is none.
+        assert_eq!(w.call(own, Method::ThreadSetIpcBuffer, &[root(mine)]), 0);
+        assert_eq!(
+            w.call(thread, Method::ThreadSetIpcBuffer, &[root(theirs)]),
+            0
+        );
+        assert_eq!(
+            w.call(thread, Method::ThreadSetIpcBuffer, &[root(bell)]),
+            error(Error::WrongKind)
+        );
+        assert!(w.b.kernel.thread_buffer(client).unwrap().is_some());
+        // While it is a buffer the kernel may write it: not sealed.
+        assert_eq!(
+            w.call(mine, Method::FrameSeal, &[]),
+            error(Error::MappingConflict)
+        );
+
+        // The client's message: ten words, four of them in its
+        // buffer, and a copy of its capability to the notification.
+        // The server takes one capability, of any kind, an owner's
+        // too but none that is given away, into `into`.
+        write(&w, mine, buffer::MESSAGE, &[61, 62, 63, 64, 65]);
+        let copy = Transfer::Copy(Rights::READ.union(Rights::WRITE)).raw();
+        write(&w, mine, buffer::GIVEN, &[root(bell), copy]);
+        let kinds = (1 << 56) - 1;
+        let taking = Taking::new(1, false, true, kinds).unwrap().raw();
+        write(&w, theirs, buffer::TAKEN, &[root(into)]);
+        write(&w, theirs, buffer::TAKING, &[taking]);
+        write(&w, theirs, buffer::MESSAGE, &[0xfeed; 8]);
+        // How a capability travels is read strictly.
+        write(&w, mine, buffer::GIVEN + 1, &[2]);
+        assert_eq!(
+            trap(&mut w, Trap::Call, (door, 0), &six, (10, 1)),
+            Some(error(Error::BadArgument))
+        );
+        write(&w, mine, buffer::GIVEN + 1, &[copy]);
+
+        // The client would give a capability of its own away (one
+        // that is no owner's), and the server takes none that is
+        // given away. The call waits in the queue
+        // with its words still in the client's buffer; the server
+        // meets it, sends it away and waits on.
+        let both = u64::from(Rights::READ.union(Rights::WRITE).raw());
+        assert_eq!(
+            w.call(
+                cnode,
+                Method::CNodeCopy,
+                &[root(bell), u64::from(spare), both]
+            ),
+            0
+        );
+        write(
+            &w,
+            mine,
+            buffer::GIVEN,
+            &[root(spare), Transfer::Give.raw()],
+        );
+        let _ = trap(&mut w, Trap::Call, (door, 0), &six, (10, 1));
+        assert_eq!(on(&w), Some(server));
+        w.hw.depart(w.b.kernel.mem(), server).unwrap();
+        assert_eq!(read(&w, theirs, buffer::MESSAGE, 5), [0xfeed; 5]);
+        let _ = trap(&mut w, Trap::Recv, (door, reply), &[], (0, 0));
+        assert_eq!(has(&mut w, client).0, error(Error::NotAccepted));
+        assert_eq!(w.b.kernel.can_run(server), Ok(false));
+        assert_eq!(read(&w, theirs, buffer::MESSAGE, 5), [0xfeed; 5]);
+        assert!(cap(&w.b, into).is_none() && cap(&w.b, spare).is_some());
+        // A copy it takes: the client calls again and the server,
+        // which waits, has the message.
+        write(&w, mine, buffer::GIVEN, &[root(bell), copy]);
+        let _ = trap(&mut w, Trap::Call, (door, 0), &six, (10, 1));
+        assert_eq!(has(&mut w, server), (0, header(10, 1), six));
+        // Four words and not a fifth.
+        assert_eq!(
+            read(&w, theirs, buffer::MESSAGE, 5),
+            [61, 62, 63, 64, 0xfeed]
+        );
+        let got = cap(&w.b, into).unwrap();
+        assert_eq!(got.kind, ObjectType::Notification);
+        assert_eq!(got.object, cap(&w.b, bell).unwrap().object);
+        assert_eq!(got.rights, Rights::READ.union(Rights::WRITE));
+        assert_eq!(cap(&w.b, bell).unwrap().object, got.object);
+
+        // The answer, eight words long, and the server waits for the
+        // next message. The client's buffer has the two words and
+        // keeps what else it held.
+        // The slot the server named is full now: it names none for
+        // its next receive.
+        write(&w, theirs, buffer::MESSAGE, &[91, 92, 93]);
+        let none = Taking::new(0, false, false, kinds).unwrap().raw();
+        write(&w, theirs, buffer::TAKING, &[none]);
+        let _ = trap(&mut w, Trap::ReplyRecv, (reply, door), &[7, 8], (8, 0));
+        assert_eq!(
+            has(&mut w, client),
+            (0, header(8, 0), [7, 8, 0xdead, 0xdead, 0xdead, 0xdead])
+        );
+        assert_eq!(read(&w, mine, buffer::MESSAGE, 5), [91, 92, 63, 64, 65]);
+
+        // A long send to the server that waits.
+        write(&w, mine, buffer::MESSAGE, &[71]);
+        assert_eq!(trap(&mut w, Trap::Send, (door, 0), &six, (7, 0)), Some(0));
+        assert_eq!(read(&w, theirs, buffer::MESSAGE, 2), [71, 92]);
+        let _ = trap(&mut w, Trap::Yield, (0, 0), &[], (0, 0));
+        assert_eq!(has(&mut w, server), (0, header(7, 0), six));
+
+        // The server waits again, and loses its buffer to a revoke
+        // of the frame: it waits on, is not handed a long message,
+        // and is handed a short one.
+        let _ = trap(&mut w, Trap::Recv, (door, reply), &[], (0, 0));
+        assert_eq!(on(&w), Some(client));
+        w.hw.depart(w.b.kernel.mem(), client).unwrap();
+        assert_eq!(w.call(cnode, Method::CNodeRevoke, &[u64::from(theirs)]), 0);
+        assert_eq!(w.b.kernel.thread_buffer(server), Ok(None));
+        assert_eq!(w.b.kernel.can_run(server), Ok(false));
+        let before = read(&w, theirs, buffer::MESSAGE, 8);
+        assert_eq!(
+            trap(&mut w, Trap::Send, (door, 0), &six, (7, 0)),
+            Some(error(Error::NotAccepted))
+        );
+        assert_eq!(w.b.kernel.can_run(server), Ok(false));
+        assert_eq!(read(&w, theirs, buffer::MESSAGE, 8), before);
+        assert_eq!(trap(&mut w, Trap::Send, (door, 0), &[5], (1, 0)), Some(0));
+        assert_eq!(w.b.kernel.can_run(server), Ok(true));
+        // The frame is nobody's buffer but the client's own now.
+        assert_eq!(w.call(theirs, Method::FrameSeal, &[]), 0);
     }
 
     /// A client and a server on one core, by the traps (kernel spec

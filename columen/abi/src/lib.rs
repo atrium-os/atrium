@@ -111,10 +111,12 @@ numbered! {
         /// On an endpoint: send and wait for the reply. On any other
         /// object: invoke a [`Method`].
         ///
-        /// A message sent by a trap is its header and the words in
-        /// registers ([`REGISTER_WORDS`]). Until a thread has a
-        /// buffer, a header that counts more words, or any
-        /// capability, is refused with `Unsupported`.
+        /// A message sent by a trap is its header, the words in
+        /// registers ([`REGISTER_WORDS`]) and, for a thread that has
+        /// a message buffer ([`buffer`]), the words beyond them and
+        /// the capabilities the buffer names. A header that counts
+        /// more words than registers hold, or any capability, from a
+        /// thread with no buffer is refused with `NotConfigured`.
         Call = 0, "Call";
         /// Answer one call and wait for the next.
         ReplyRecv = 1, "ReplyRecv";
@@ -871,6 +873,160 @@ impl SlotAddr {
             cnode: if cnode == NO_INDEX { None } else { Some(cnode) },
             index,
         }
+    }
+}
+
+/// A thread's message buffer (spec §6.1.3): one frame of the smallest
+/// size, set by `Thread.SetIPCBuffer`, that the thread maps where it
+/// likes and the kernel reaches by the frame. The places are counted
+/// in words from the frame's first. All of it is the thread's to read
+/// and write; the kernel reads a place once when a trap needs it and
+/// writes only the words of a message delivered to the thread.
+///
+/// A thread that waits in a call keeps its buffer for as long as it
+/// waits: the words of its message beyond the registers stay there
+/// until a receiver meets it, and a caller that has lost its buffer
+/// by then is sent away with `NotConfigured`. `SetIPCBuffer` on a
+/// thread that waits ends the wait with `Cancelled`.
+pub mod buffer {
+    /// The words of the buffer.
+    pub const WORDS: u16 = 512;
+    /// The first of the message words that registers do not hold:
+    /// word [`crate::REGISTER_WORDS`] of the message is here, and the
+    /// last of [`crate::MAX_MESSAGE_WORDS`] at 233.
+    pub const MESSAGE: u16 = 0;
+    /// The capabilities a message carries, as many as its header
+    /// counts: for each, the address of its slot
+    /// ([`crate::SlotAddr`]) and then how it travels
+    /// ([`crate::Transfer`]).
+    pub const GIVEN: u16 = 240;
+    /// Up to [`crate::MAX_TRANSFER_CAPS`] addresses of the slots a
+    /// receive, or the answer of a call, puts capabilities into.
+    pub const TAKEN: u16 = 248;
+    /// How many of those are named, and what is accepted
+    /// ([`crate::Taking`]).
+    pub const TAKING: u16 = 251;
+
+    // 234 words of message, six of capabilities given, three slots.
+    const _: () = assert!(
+        crate::MAX_MESSAGE_WORDS - crate::REGISTER_WORDS == 234
+            && crate::MAX_TRANSFER_CAPS == 3
+            && MESSAGE + 234 <= GIVEN
+            && GIVEN + 6 <= TAKEN
+            && TAKEN + 3 <= TAKING
+            && TAKING < WORDS
+            && WORDS == 512
+            && crate::PAGE_SIZE == 4096
+    );
+}
+
+/// How a capability travels in a message (spec §6.1.1): one word of
+/// the message buffer. Bit 0 set and nothing else: it is given away
+/// and leaves the sender's slot. Bit 0 clear: the sender keeps it and
+/// a copy travels with at most the rights in bits 8 to 11, never the
+/// owner's right. Any other bit set is refused.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Transfer {
+    /// Given away.
+    Give,
+    /// A copy with at most these rights.
+    Copy(Rights),
+}
+
+impl Transfer {
+    /// The word that crosses the boundary.
+    #[must_use]
+    pub const fn raw(self) -> u64 {
+        match self {
+            Transfer::Give => 1,
+            Transfer::Copy(rights) => u64::from_le_bytes([0, rights.raw(), 0, 0, 0, 0, 0, 0]),
+        }
+    }
+
+    /// The transfer for a word, or `None` if a reserved bit is set.
+    #[must_use]
+    pub const fn from_raw(raw: u64) -> Option<Transfer> {
+        let b = raw.to_le_bytes();
+        if b[2] != 0 || b[3] != 0 || b[4] != 0 || b[5] != 0 || b[6] != 0 || b[7] != 0 {
+            return None;
+        }
+        match (b[0], Rights::from_raw(b[1])) {
+            (1, _) if b[1] == 0 => Some(Transfer::Give),
+            (0, Some(rights)) => Some(Transfer::Copy(rights)),
+            _ => None,
+        }
+    }
+}
+
+/// What a thread takes of the capabilities in a message it receives
+/// (spec §6.1.1): one word of the message buffer. Bits 0 and 1 count
+/// the slots named at [`buffer::TAKEN`]; bit 2 accepts capabilities
+/// given away; bit 3 accepts ones that carry the owner's right; bits
+/// 8 to 63 are the kinds of object accepted, bit 8 for the kind
+/// numbered 0. Bits 4 to 7 set are refused. A word of nought takes
+/// nothing.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Taking {
+    slots: u8,
+    given: bool,
+    owner: bool,
+    kinds: u64,
+}
+
+impl Taking {
+    /// Into `slots` slots, or `None` for more than
+    /// [`MAX_TRANSFER_CAPS`] of them or kinds beyond the 56 a word
+    /// has room for.
+    #[must_use]
+    pub const fn new(slots: u8, given: bool, owner: bool, kinds: u64) -> Option<Taking> {
+        if slots > MAX_TRANSFER_CAPS || kinds >> 56 != 0 {
+            return None;
+        }
+        Some(Taking {
+            slots,
+            given,
+            owner,
+            kinds,
+        })
+    }
+
+    /// How many slots are named.
+    #[must_use]
+    pub const fn slots(self) -> u8 {
+        self.slots
+    }
+    /// Whether capabilities given away are accepted.
+    #[must_use]
+    pub const fn given(self) -> bool {
+        self.given
+    }
+    /// Whether capabilities with the owner's right are accepted.
+    #[must_use]
+    pub const fn owner(self) -> bool {
+        self.owner
+    }
+    /// Whether objects of this kind are accepted.
+    #[must_use]
+    pub const fn kind(self, kind: ObjectType) -> bool {
+        let n = u32::from_le_bytes([kind.raw(), 0, 0, 0]);
+        n < 56 && (self.kinds >> n) & 1 == 1
+    }
+
+    /// The word that crosses the boundary.
+    #[must_use]
+    pub const fn raw(self) -> u64 {
+        let flags = self.slots | if self.given { 4 } else { 0 } | if self.owner { 8 } else { 0 };
+        (self.kinds << 8) | u64::from_le_bytes([flags, 0, 0, 0, 0, 0, 0, 0])
+    }
+
+    /// The word's meaning, or `None` if a reserved bit is set.
+    #[must_use]
+    pub const fn from_raw(raw: u64) -> Option<Taking> {
+        let flags = raw.to_le_bytes()[0];
+        if flags & 0xf0 != 0 {
+            return None;
+        }
+        Taking::new(flags & 3, flags & 4 != 0, flags & 8 != 0, raw >> 8)
     }
 }
 

@@ -78,7 +78,7 @@ for iso in cap jail; do
   O=$B/b-\$iso; rm -rf \$O; mkdir -p \$O/bin \$O/clips
   install -m 0755 \$U/atrium-player-bundle-launch \$O/bin/launch
   install -m 0755 \$U/atrium-player \$U/atrium-player-decode \$O/bin/
-  printf '[app]\nid = "%s"\nname = "Player %s"\nversion = "1"\nentry = "bin/launch"\n\n[capabilities]\nnetwork = "none"\nembeds = []\n\n[[workers]]\nname = "decode"\nentry = "bin/atrium-player-decode"\nlifetime = "session"\nisolation = "%s"\nmemory = "768M"\n' \$id \$iso \$i > \$O/atrium.toml
+  printf '[app]\nid = "%s"\nname = "Player %s"\nversion = "1"\nentry = "bin/launch"\ncommands = ["bin/atrium-player"]\n\n[capabilities]\nnetwork = "none"\nembeds = []\n\n[[workers]]\nname = "decode"\nentry = "bin/atrium-player-decode"\nlifetime = "session"\nisolation = "%s"\nmemory = "768M"\n' \$id \$iso \$i > \$O/atrium.toml
   for c in $CLIPS; do cp \$U/\$c \$O/clips/; done
   printf 'clip\n' > \$O/play.conf
   openssl dgst -sha256 -sign /root/pj-key.pem -out \$O/atrium.toml.sig \$O/atrium.toml

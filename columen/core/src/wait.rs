@@ -49,6 +49,11 @@ pub const MAX_MESSAGE_CAPS: usize = 3;
 /// thread has a buffer for more.
 pub const MESSAGE_WORDS: usize = 6;
 const _: () = assert!(MESSAGE_WORDS == 6 && columen_abi::REGISTER_WORDS == 6);
+/// The words of a message buffer: one frame of the smallest size.
+const BUFFER_WORDS: u64 = 1 << (columen_abi::MIN_FRAME_BITS - 3);
+const _: () = assert!(
+    BUFFER_WORDS == 512 && columen_abi::MAX_MESSAGE_WORDS - columen_abi::REGISTER_WORDS == 234
+);
 
 /// A message's words: its header as the sender had it, which the
 /// kernel does not read, and the words that travel in registers.
@@ -601,18 +606,32 @@ impl<M: Mem> Kernel<M> {
         let mut given: Items = [None; MAX_MESSAGE_CAPS];
         for (place, item) in given.iter_mut().zip(items) {
             let Some((addr, give)) = item else { continue };
-            let slot = match give {
-                Give::Move => self.resolve_removal(
-                    root,
-                    *addr,
-                    Reach::Take,
-                    Reach::Take.needs().union(Reach::Own.needs()),
-                )?,
-                Give::Copy(_) => self.resolve(root, *addr, Reach::Use)?,
-            };
+            let slot = self.resolve_item(root, *addr, *give)?;
             *place = Some((slot, *give));
         }
         Ok((badge, given))
+    }
+
+    /// The slot a thread names for a capability it puts in a message,
+    /// by an address from its root CNode: reached as a capability
+    /// that is given away or as one that is copied must be. For the
+    /// traps that send without waiting and that answer, whose slots
+    /// are looked up as the trap is made.
+    ///
+    /// # Errors
+    /// As [`Kernel::resolve`]; `NoRights` also where a capability to
+    /// be given away is reached through a CNode capability without
+    /// the owner's right.
+    pub fn resolve_item(&self, root: Header, addr: SlotAddr, give: Give) -> Result<SlotName, Stop> {
+        match give {
+            Give::Move => self.resolve_removal(
+                root,
+                addr,
+                Reach::Take,
+                Reach::Take.needs().union(Reach::Own.needs()),
+            ),
+            Give::Copy(_) => self.resolve(root, addr, Reach::Use),
+        }
     }
 
     /// Whether a waiting receiver can be handed a message now: its
@@ -690,16 +709,76 @@ impl<M: Mem> Kernel<M> {
         }
     }
 
-    /// A message as a call may send it: its header has bit 63 clear
-    /// (the kernel's own mark in a thread object). A message that is
-    /// delivered goes to the receiving thread's registers with its
-    /// answer ([`crate::Hardware::deliver`]); the kernel reads none
-    /// of it.
-    fn sendable(message: Option<Message>) -> Result<Option<Message>, Stop> {
-        match message {
-            Some(m) if thread::MESSAGE_THERE.get(m.info) != 0 => Err(Error::BadArgument.into()),
-            other => Ok(other),
+    /// A message as a call may send it, and how many of its words
+    /// are beyond the registers: its header is one the ABI allows,
+    /// which also leaves bit 63 clear (the kernel's own mark in a
+    /// thread object). The words in registers go to the receiving
+    /// thread's registers with its answer
+    /// ([`crate::Hardware::deliver`]); the rest are copied from the
+    /// sender's message buffer into the receiver's where the two
+    /// meet (kernel spec §6.1.3). The kernel reads none of them.
+    fn sendable(message: Option<Message>) -> Result<(Option<Message>, u64), Stop> {
+        let Some(m) = message else {
+            return Ok((None, 0));
+        };
+        let info = columen_abi::MessageInfo::from_raw(m.info).ok_or(Error::BadArgument)?;
+        let beyond = info.words().saturating_sub(columen_abi::REGISTER_WORDS);
+        Ok((Some(m), u64::from(beyond)))
+    }
+
+    /// The words of a message beyond the registers, of a message as
+    /// a thread object keeps it.
+    fn beyond(message: Option<Message>) -> u64 {
+        let words = message.map_or(0, |m| thread::MESSAGE_COUNT.get(m.info));
+        words.saturating_sub(u64::from(columen_abi::REGISTER_WORDS))
+    }
+
+    /// Whether a thread can be handed a message with `beyond` words
+    /// more than registers hold: only with a message buffer for
+    /// them. Judged where the two meet, like the slots.
+    fn takes_words(&self, thread: Header, beyond: u64) -> Result<(), Stop> {
+        if beyond != 0 && self.thread_buffer(thread)?.is_none() {
+            return Err(Error::NotAccepted.into());
         }
+        Ok(())
+    }
+
+    /// Whether a thread has the buffer its message's `beyond` words
+    /// are sent from.
+    fn sends_words(&self, thread: Option<Header>, beyond: u64) -> Result<(), Stop> {
+        let buffer = match thread {
+            Some(t) => self.thread_buffer(t)?,
+            None => None,
+        };
+        if beyond != 0 && buffer.is_none() {
+            return Err(Error::NotConfigured.into());
+        }
+        Ok(())
+    }
+
+    /// Copy the first `beyond` words of one thread's message buffer
+    /// into another's: each word read once and stored once, in one
+    /// pass, and nothing read back. Both have a buffer: the caller
+    /// has judged that. Two threads that share one frame as their
+    /// buffer already have the words where they belong.
+    fn copy_words(&mut self, from: Header, to: Header, beyond: u64) -> Result<(), Fault> {
+        if beyond == 0 {
+            return Ok(());
+        }
+        let source = self.thread_buffer(from)?.ok_or(Fault::Corrupt(from.at()))?;
+        let target = self.thread_buffer(to)?.ok_or(Fault::Corrupt(to.at()))?;
+        if source == target {
+            return Ok(());
+        }
+        let (source, target) = (source.body(&self.mem)?, target.body(&self.mem)?);
+        for n in 0..beyond.min(BUFFER_WORDS) {
+            let word = self
+                .mem
+                .load(source.word(n).ok_or(Fault::Corrupt(source))?)?;
+            self.mem
+                .store(target.word(n).ok_or(Fault::Corrupt(target))?, word)?;
+        }
+        Ok(())
     }
 
     /// `Call` on an endpoint, by the thread `caller`: send the message
@@ -763,7 +842,7 @@ impl<M: Mem> Kernel<M> {
     ) -> Result<Progress, Stop> {
         let (into, accept) = taking;
         let (until, message) = sent;
-        let message = Self::sendable(message)?;
+        let (message, beyond) = Self::sendable(message)?;
         if until == 0 {
             return Err(Error::BadArgument.into());
         }
@@ -773,6 +852,7 @@ impl<M: Mem> Kernel<M> {
         }
         let (items, into) = (pack(items), pack(into));
         self.may_block(caller)?;
+        self.sends_words(Some(caller), beyond)?;
         if until <= self.time {
             return Err(Error::TimedOut.into());
         }
@@ -811,10 +891,14 @@ impl<M: Mem> Kernel<M> {
             self.timer_begin(caller, until)?;
             return Ok(Progress::Done);
         };
-        match self.hand_over(given, theirs, they) {
+        match self
+            .takes_words(receiver, beyond)
+            .and_then(|()| self.hand_over(given, theirs, they))
+        {
             Err(Stop::Refused(_)) if sent => return Ok(Progress::Preempted),
             done => done?,
         }
+        self.copy_words(caller, receiver, beyond)?;
         self.leave(receiver, Waiting::Receiving(endpoint, reply))?;
         receiver.set_answer(&mut self.mem, Some(Ok(badge)))?;
         receiver.set_message(&mut self.mem, message)?;
@@ -927,8 +1011,19 @@ impl<M: Mem> Kernel<M> {
         while let Some((caller, false)) = self.first_waiter(endpoint)? {
             let names = self.wait_names(caller)?;
             let theirs = self.rooted(caller)?;
+            // What the caller sends waits in its thread object, and
+            // the words beyond the registers in its buffer. A caller
+            // that lost its buffer has nothing to send them from; a
+            // receiver without one cannot take them. Either way the
+            // caller has the error and the receiver looks on.
+            let message = caller.message(&self.mem)?;
+            let beyond = Self::beyond(message);
             let met = match self.caller_fit(theirs, names.via, endpoint, &names.items) {
-                Ok((badge, given)) => self.hand_over(given, slots, accept).map(|()| badge),
+                Ok((badge, given)) => self
+                    .sends_words(Some(caller), beyond)
+                    .and_then(|()| self.takes_words(receiver, beyond))
+                    .and_then(|()| self.hand_over(given, slots, accept))
+                    .map(|()| badge),
                 Err(stop) => Err(stop),
             };
             match met {
@@ -936,7 +1031,7 @@ impl<M: Mem> Kernel<M> {
                     // What the caller sends goes over with the
                     // capabilities, and is the caller's no longer.
                     // (`leave_place` clears the caller's.)
-                    let message = caller.message(&self.mem)?;
+                    self.copy_words(caller, receiver, beyond)?;
                     receiver.set_message(&mut self.mem, message)?;
                     self.leave_place(caller, Waiting::Calling(endpoint))?;
                     self.held_for_answer(caller, held, theirs, &names.into, names.accept)?;
@@ -1007,8 +1102,9 @@ impl<M: Mem> Kernel<M> {
         reply: SlotName,
         items: &[(SlotName, Give)],
         message: Option<Message>,
+        from: Option<Header>,
     ) -> Result<Answered, Stop> {
-        let message = Self::sendable(message)?;
+        let (message, beyond) = Self::sendable(message)?;
         let held = self.written(reply, ObjectType::Reply)?.object;
         if items.len() > MAX_MESSAGE_CAPS {
             return Err(Error::BadArgument.into());
@@ -1020,7 +1116,14 @@ impl<M: Mem> Kernel<M> {
         if caller.wait(&self.mem, self.keys)? != Some(Waiting::Answering(held)) {
             return Err(Error::ReplyUsed.into());
         }
-        let mut answer = Ok(0);
+        self.sends_words(from, beyond)?;
+        // A caller that cannot take the words takes nothing.
+        let mut answer = match self.takes_words(caller, beyond) {
+            Ok(()) => Ok(0),
+            Err(Stop::Refused(e)) => Err(e),
+            Err(fault) => return Err(fault),
+        };
+        let fits = answer.is_ok();
         if !items.is_empty() {
             // The server's items first: each is there, none twice.
             let mut offered = [None; MAX_MESSAGE_CAPS];
@@ -1047,10 +1150,14 @@ impl<M: Mem> Kernel<M> {
                 Ok(slots)
             });
             match taken {
+                _ if !fits => {}
                 Ok(slots) => self.hand_over(pack(items), slots, names.accept)?,
                 Err(Stop::Refused(e)) => answer = Err(e),
                 Err(fault) => return Err(fault),
             }
+        }
+        if let (Ok(_), Some(server)) = (answer, from) {
+            self.copy_words(server, caller, beyond)?;
         }
         self.leave(caller, Waiting::Answering(held))?;
         caller.set_answer(&mut self.mem, Some(answer))?;
@@ -1076,15 +1183,17 @@ impl<M: Mem> Kernel<M> {
         via: SlotName,
         items: &[(SlotName, Give)],
         budget: u32,
-        message: Option<Message>,
+        sent: (Option<Message>, Option<Header>),
     ) -> Result<Progress, Stop> {
-        let message = Self::sendable(message)?;
+        let (message, from) = sent;
+        let (message, beyond) = Self::sendable(message)?;
         if items.len() > MAX_MESSAGE_CAPS {
             return Err(Error::BadArgument.into());
         }
         let (_, cap) = self.named_cap(via)?;
         let endpoint = cap.object;
         let badge = self.sender(via, endpoint, !items.is_empty())?;
+        self.sends_words(from, beyond)?;
         let mut left = budget;
         let found = match self.fit_receiver(endpoint, &mut left) {
             Ok(found) => found,
@@ -1100,9 +1209,15 @@ impl<M: Mem> Kernel<M> {
                 Err(Error::NotReady.into())
             };
         };
-        match self.hand_over(pack(items), into, accept) {
+        match self
+            .takes_words(receiver, beyond)
+            .and_then(|()| self.hand_over(pack(items), into, accept))
+        {
             Err(Stop::Refused(_)) if sent => return Ok(Progress::Preempted),
             done => done?,
+        }
+        if let Some(sender) = from {
+            self.copy_words(sender, receiver, beyond)?;
         }
         self.leave(receiver, Waiting::Receiving(endpoint, reply))?;
         receiver.set_answer(&mut self.mem, Some(Ok(badge)))?;
@@ -1433,7 +1548,7 @@ mod tests {
             .unwrap();
         w.k.thread_store(t1, thread::WAIT_ROOT_BORN, born).unwrap();
         assert_eq!(
-            w.k.send_now(w.name(ENDPOINT), &[], 5, None),
+            w.k.send_now(w.name(ENDPOINT), &[], 5, (None, None)),
             Err(Stop::Fault(corrupt(t1)))
         );
         w.k = good.clone();
