@@ -4587,6 +4587,10 @@ Kernel spec §4.3a, core spec §4j.
   `fault-thread-ended`, the first, second and last again with the thread on
   another core, and `fault-capability-deleted`. Smoke boot 201 checks, under
   Vaahana's software machine in the cloud.
+- Under KVM (80fc8944, the box, three runs, 201 of 201 each;
+  `committed-80fc8944/`): the eight cases pass in every image that runs the
+  program (looked at in all six images of the third run). The box was loaded
+  (5 to 8), so no timing is taken from these runs.
 
 ## 11. How it is checked
 
