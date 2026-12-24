@@ -228,8 +228,11 @@ pub const LAYOUTS: &[Layout] = &[
     not_yet(Method::ThreadBindNotification),
     row(Method::ThreadResume, Use, &[]),
     row(Method::ThreadSuspend, Use, &[]),
-    not_yet(Method::ThreadReadRegisters),
-    not_yet(Method::ThreadWriteRegisters),
+    // No words: the registers are the first words of the caller's
+    // message buffer, as many as the architecture's image has, read
+    // from there by the one call and written there by the other.
+    row(Method::ThreadReadRegisters, Use, &[]),
+    row(Method::ThreadWriteRegisters, Use, &[]),
     row(Method::ThreadSetRoot, Use, &[Slot(Use)]),
     not_yet(Method::SchedContextConsumed),
     not_yet(Method::SchedContextYieldTo),

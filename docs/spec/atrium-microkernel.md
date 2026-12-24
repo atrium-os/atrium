@@ -965,8 +965,8 @@ grow, and wrap.
 | `Thread.BindNotification` | | not laid out yet |
 | `Thread.Resume` | `use` | none |
 | `Thread.Suspend` | `use` | none |
-| `Thread.ReadRegisters` | | not laid out yet |
-| `Thread.WriteRegisters` | | not laid out yet |
+| `Thread.ReadRegisters` | `use` | none |
+| `Thread.WriteRegisters` | `use` | none |
 | `Thread.SetRoot` | `use` | `slot use` the CNode |
 | `SchedContext.Consumed` | | not laid out yet |
 | `SchedContext.YieldTo` | | not laid out yet |

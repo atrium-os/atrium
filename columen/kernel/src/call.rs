@@ -26,7 +26,7 @@ use columen_core::{
 };
 use columen_hal::descriptors::vector;
 use columen_hal::registers::Registers;
-use columen_hal::registers::USER_END;
+use columen_hal::registers::{self, USER_END};
 use columen_hal::x86_64::{handler_vector, Cpu, Machine, SERVE_VECTOR, TIMER_VECTOR};
 use columen_hal::{apic, legacy, syscall};
 
@@ -69,6 +69,11 @@ pub enum Went {
     /// again and asks with [`waited`].
     Waiting(Pending),
 }
+
+/// The words of a thread's registers as a call reads and writes
+/// them.
+const IMAGE: usize = 20;
+const _: () = assert!(columen_abi::x86_64::REGISTER_IMAGE == 20 && registers::WORDS == 20);
 
 /// What became of a fault ([`faulted`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -418,6 +423,33 @@ fn invoke<M: Mem, H: Hardware>(
         }
         Method::ThreadSetSpace => k.set_space(on, m.slot(k, root, 0)?).map(done),
         Method::ThreadSetIpcBuffer => k.set_buffer(on, m.slot(k, root, 0)?).map(done),
+        // The registers are in the caller's message buffer, read
+        // once or written once the call has passed; a caller with no
+        // buffer makes neither call.
+        Method::ThreadReadRegisters => {
+            let caller = k.current()?.ok_or(Fault::BadAddress(0))?;
+            if k.thread_buffer(caller)?.is_none() {
+                return Err(Error::NotConfigured.into());
+            }
+            let mut words = [0u64; IMAGE];
+            k.read_registers(hw, on, &mut words)?;
+            for (n, word) in (buffer::MESSAGE..).zip(words) {
+                k.buffer_store(caller, n, word)?;
+            }
+            Ok(Progress::Done)
+        }
+        Method::ThreadWriteRegisters => {
+            let caller = k.current()?.ok_or(Fault::BadAddress(0))?;
+            let mut words = [0u64; IMAGE];
+            for (n, word) in (buffer::MESSAGE..).zip(words.iter_mut()) {
+                *word = k.buffer_word(caller, n)?.ok_or(Error::NotConfigured)?;
+            }
+            let given = registers::from_words(&words).ok_or(MISREAD)?;
+            match crate::first::write_registers(k, hw, on, &given)? {
+                Ok(()) => Ok(Progress::Done),
+                Err(_) => Err(Error::BadArgument.into()),
+            }
+        }
         Method::ThreadSetFaultEndpoint => {
             let at = match m.value(0)? {
                 NO_SLOT => None,
