@@ -14,10 +14,10 @@ license = "MIT OR Apache-2.0"
 
 [source]
 url = "https://github.com/atrium-os/atrium.git"
-commit = "9062401ceb2b67891a20ff5f1cb9efbd55ffd513"
+commit = "a4f46c1b3fa6221be53471a12163969b4f92bbdf"
 lock_sha256 = "22fdc7f6d4e31b0b8249d9d533b6d11bc8cb6d0819f25982f132dde7d6cf7310"
 subdir = "atrium-photos"
-source_date_epoch = 1798094954
+source_date_epoch = 1798095169
 
 [toolchain]
 layers = ["rust@1.100.0", "c-dev@2026.11"]
