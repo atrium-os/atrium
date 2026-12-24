@@ -15,9 +15,13 @@
 use crate::trap::Entry;
 use columen_abi::arguments::{self, Layout, Word, NO_SLOT};
 use columen_abi::x86_64::{Register, CAPABILITY, INFO, SECOND, TIMEOUT, TRAP, WORDS};
-use columen_abi::{Access, Error, MessageInfo, Method, ObjectType, Rights, SlotAddr, Trap};
+use columen_abi::{
+    buffer, Access, Error, MessageInfo, Method, ObjectType, Rights, SlotAddr, Taking, Transfer,
+    Trap,
+};
 use columen_core::{
-    Accept, Fault, Hardware, Header, Kernel, Mem, Progress, Ran, Reach, SlotName, Stop, Trapped,
+    Accept, Fault, Give, Hardware, Header, Kernel, Kinds, Mem, Progress, Ran, Reach, SlotName,
+    Stop, Trapped,
 };
 use columen_hal::registers::Registers;
 use columen_hal::x86_64::{handler_vector, Cpu, Machine, SERVE_VECTOR, TIMER_VECTOR};
@@ -284,6 +288,7 @@ fn invoke<M: Mem, H: Hardware>(
             k.map_table(table, on, m.value(1)?, m.small(2)?).map(done)
         }
         Method::ThreadSetSpace => k.set_space(on, m.slot(k, root, 0)?).map(done),
+        Method::ThreadSetIpcBuffer => k.set_buffer(on, m.slot(k, root, 0)?).map(done),
         Method::ThreadSetRoot => k.set_root(on, m.slot(k, root, 0)?, STEPS),
         Method::ThreadBindSchedContext => k.bind_sched(on, m.slot(k, root, 0)?).map(done),
         Method::ThreadResume => k.resume(on).map(done),
@@ -385,15 +390,12 @@ fn invoke<M: Mem, H: Hardware>(
     }
 }
 
-/// The message a trap sends, from the registers of the thread that
-/// makes it: its header and the words in registers. Checked before
-/// anything is kept: no more words than the registers hold (a
-/// thread has no buffer for more yet) and no capabilities (the traps
-/// name none yet); both are `Unsupported` until they are built.
-fn carried(info: MessageInfo, r: &Registers) -> Result<columen_core::Message, Stop> {
-    if !info.in_registers() || info.caps() != 0 {
-        return Err(Error::Unsupported.into());
-    }
+/// The message a thread sends by a trap, as the kernel is handed it
+/// to keep: its header and the words in registers. The words beyond
+/// them stay in the thread's message buffer until the message is
+/// delivered, and the kernel proper refuses a header that counts any
+/// for a thread that has no buffer.
+fn carried(info: MessageInfo, r: &Registers) -> columen_core::Message {
     let mut words = [0; columen_core::MESSAGE_WORDS];
     for (word, from) in words.iter_mut().zip(WORDS) {
         *word = register(r, from);
@@ -403,10 +405,92 @@ fn carried(info: MessageInfo, r: &Registers) -> Result<columen_core::Message, St
     for word in words.iter_mut().skip(usize::from(info.words())) {
         *word = 0;
     }
-    Ok(columen_core::Message {
+    columen_core::Message {
         info: info.raw(),
         words,
-    })
+    }
+}
+
+/// The most capabilities a message carries, as a count of slots.
+const CAPS: usize = 3;
+const _: () =
+    assert!(columen_abi::MAX_TRANSFER_CAPS == 3 && columen_core::MAX_MESSAGE_CAPS == CAPS);
+
+/// The capabilities a message carries, as the sender's message
+/// buffer names them (kernel spec §6.1.3): as many as the header
+/// counts, each word read once, here, and checked in the kernel's own
+/// copy. Returns them with their number.
+fn given<M: Mem>(
+    k: &Kernel<M>,
+    thread: Header,
+    info: MessageInfo,
+) -> Result<([(SlotAddr, Give); CAPS], usize), Stop> {
+    let mut items = [(SlotAddr::root(0), Give::Move); CAPS];
+    let count = usize::from(info.caps());
+    for (place, item) in (0u16..).zip(items.iter_mut()).take(count) {
+        let at = buffer::GIVEN.saturating_add(place.saturating_mul(2));
+        // A thread with no buffer names no capability.
+        let slot = k.buffer_word(thread, at)?.ok_or(Error::NotConfigured)?;
+        let how = k
+            .buffer_word(thread, at.saturating_add(1))?
+            .ok_or(Error::NotConfigured)?;
+        let give = match Transfer::from_raw(how).ok_or(Error::BadArgument)? {
+            Transfer::Give => Give::Move,
+            Transfer::Copy(rights) => Give::Copy(rights),
+        };
+        *item = (SlotAddr::from_raw(slot), give);
+    }
+    Ok((items, count))
+}
+
+/// Where a thread takes the capabilities of a message it receives,
+/// and what it accepts of them, as its message buffer says: each
+/// word read once, here. A thread with no buffer names no slot, so
+/// it is handed no capability whatever it would accept.
+fn taken<M: Mem>(k: &Kernel<M>, thread: Header) -> Result<([SlotAddr; CAPS], usize, Accept), Stop> {
+    let mut slots = [SlotAddr::root(0); CAPS];
+    let Some(word) = k.buffer_word(thread, buffer::TAKING)? else {
+        return Ok((slots, 0, Accept::ANY));
+    };
+    let taking = Taking::from_raw(word).ok_or(Error::BadArgument)?;
+    let count = usize::from(taking.slots());
+    for (place, slot) in (0u16..).zip(slots.iter_mut()).take(count) {
+        let at = buffer::TAKEN.saturating_add(place);
+        let word = k.buffer_word(thread, at)?.ok_or(Error::NotConfigured)?;
+        *slot = SlotAddr::from_raw(word);
+    }
+    let mut kinds = Kinds::NONE;
+    for kind in (0..=u8::MAX).filter_map(ObjectType::from_raw) {
+        if taking.kind(kind) {
+            kinds = kinds.with(kind);
+        }
+    }
+    let accept = Accept {
+        moved: taking.given(),
+        owner: taking.owner(),
+        kinds,
+    };
+    Ok((slots, count, accept))
+}
+
+/// [`given`], with each slot looked up from the thread's root CNode
+/// now: for the traps that do not keep the addresses.
+fn sent_by<M: Mem>(
+    k: &Kernel<M>,
+    thread: Header,
+    root: Header,
+    info: MessageInfo,
+) -> Result<([(SlotName, Give); CAPS], usize), Stop> {
+    let (named, count) = given(k, thread, info)?;
+    let nowhere = SlotName {
+        cnode: root,
+        index: 0,
+    };
+    let mut items = [(nowhere, Give::Move); CAPS];
+    for (item, (addr, give)) in items.iter_mut().zip(named).take(count) {
+        *item = (k.resolve_item(root, addr, give)?, give);
+    }
+    Ok((items, count))
 }
 
 /// The two lowest bits of the address word of `Frame.Map`: the access.
@@ -455,13 +539,15 @@ fn make<M: Mem, H: Hardware>(
             // its answer, until the count in the timeout register
             // at the latest (kernel spec §6.1, §8.1).
             if cap.kind == ObjectType::Endpoint {
-                let message = carried(info, r)?;
+                let message = carried(info, r);
                 let via = SlotAddr::from_raw(register(r, CAPABILITY));
+                let (items, sent) = given(k, thread, info)?;
+                let (slots, named, accept) = taken(k, thread)?;
                 return k.call_until(
                     thread,
                     via,
-                    &[],
-                    (&[], Accept::ANY),
+                    items.get(..sent).ok_or(MISREAD)?,
+                    (slots.get(..named).ok_or(MISREAD)?, accept),
                     STEPS,
                     (register(r, TIMEOUT), Some(message)),
                 );
@@ -507,13 +593,15 @@ fn make<M: Mem, H: Hardware>(
             let thread = k.current()?.ok_or(Fault::BadAddress(0))?;
             let root = k.thread_root(thread)?.ok_or(Error::InvalidSlot)?;
             let info = MessageInfo::from_raw(register(r, INFO)).ok_or(Error::BadArgument)?;
-            let message = carried(info, r)?;
+            let message = carried(info, r);
             let via = k.resolve(
                 root,
                 SlotAddr::from_raw(register(r, CAPABILITY)),
                 Reach::Use,
             )?;
-            k.send_now(via, &[], STEPS, (Some(message), Some(thread)))
+            let (items, sent) = sent_by(k, thread, root, info)?;
+            let items = items.get(..sent).ok_or(MISREAD)?;
+            k.send_now(via, items, STEPS, (Some(message), Some(thread)))
         }
         // A message that waits is taken now; otherwise the thread
         // waits for one, as the timeout register says. The answer,
@@ -523,10 +611,11 @@ fn make<M: Mem, H: Hardware>(
             let thread = k.current()?.ok_or(Fault::BadAddress(0))?;
             let at = SlotAddr::from_raw(register(r, CAPABILITY));
             let reply = SlotAddr::from_raw(register(r, SECOND));
+            let (slots, named, accept) = taken(k, thread)?;
             k.recv_until(
                 thread,
                 (at, reply),
-                (&[], Accept::ANY),
+                (slots.get(..named).ok_or(MISREAD)?, accept),
                 STEPS,
                 register(r, TIMEOUT),
             )
@@ -540,16 +629,22 @@ fn make<M: Mem, H: Hardware>(
             let thread = k.current()?.ok_or(Fault::BadAddress(0))?;
             let root = k.thread_root(thread)?.ok_or(Error::InvalidSlot)?;
             let info = MessageInfo::from_raw(register(r, INFO)).ok_or(Error::BadArgument)?;
-            let message = carried(info, r)?;
+            let message = carried(info, r);
             let by = SlotAddr::from_raw(register(r, CAPABILITY));
             let at = SlotAddr::from_raw(register(r, SECOND));
             let reply = k.resolve(root, by, Reach::Use)?;
-            k.reply(reply, &[], Some(message), Some(thread))?;
+            // Everything the buffer says is read before the answer
+            // goes: what the receive half is made with is what the
+            // thread had written when it made the trap.
+            let (items, sent) = sent_by(k, thread, root, info)?;
+            let (slots, named, accept) = taken(k, thread)?;
+            let items = items.get(..sent).ok_or(MISREAD)?;
+            k.reply(reply, items, Some(message), Some(thread))?;
             *replied = true;
             k.recv_until(
                 thread,
                 (at, by),
-                (&[], Accept::ANY),
+                (slots.get(..named).ok_or(MISREAD)?, accept),
                 STEPS,
                 register(r, TIMEOUT),
             )

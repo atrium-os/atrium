@@ -606,18 +606,32 @@ impl<M: Mem> Kernel<M> {
         let mut given: Items = [None; MAX_MESSAGE_CAPS];
         for (place, item) in given.iter_mut().zip(items) {
             let Some((addr, give)) = item else { continue };
-            let slot = match give {
-                Give::Move => self.resolve_removal(
-                    root,
-                    *addr,
-                    Reach::Take,
-                    Reach::Take.needs().union(Reach::Own.needs()),
-                )?,
-                Give::Copy(_) => self.resolve(root, *addr, Reach::Use)?,
-            };
+            let slot = self.resolve_item(root, *addr, *give)?;
             *place = Some((slot, *give));
         }
         Ok((badge, given))
+    }
+
+    /// The slot a thread names for a capability it puts in a message,
+    /// by an address from its root CNode: reached as a capability
+    /// that is given away or as one that is copied must be. For the
+    /// traps that send without waiting and that answer, whose slots
+    /// are looked up as the trap is made.
+    ///
+    /// # Errors
+    /// As [`Kernel::resolve`]; `NoRights` also where a capability to
+    /// be given away is reached through a CNode capability without
+    /// the owner's right.
+    pub fn resolve_item(&self, root: Header, addr: SlotAddr, give: Give) -> Result<SlotName, Stop> {
+        match give {
+            Give::Move => self.resolve_removal(
+                root,
+                addr,
+                Reach::Take,
+                Reach::Take.needs().union(Reach::Own.needs()),
+            ),
+            Give::Copy(_) => self.resolve(root, addr, Reach::Use),
+        }
     }
 
     /// Whether a waiting receiver can be handed a message now: its

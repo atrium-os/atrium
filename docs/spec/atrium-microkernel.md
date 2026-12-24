@@ -957,7 +957,7 @@ grow, and wrap.
 | `AddressSpace.Flush` | | not laid out yet |
 | `Thread.Configure` | | not laid out yet |
 | `Thread.SetSpace` | `use` | `slot use` the address space |
-| `Thread.SetIPCBuffer` | | not laid out yet |
+| `Thread.SetIPCBuffer` | `use` | `slot use` the frame (§6.1.3) |
 | `Thread.SetFaultEndpoint` | | not laid out yet |
 | `Thread.SetTimeoutEndpoint` | | not laid out yet |
 | `Thread.SetPriority` | | not laid out yet |

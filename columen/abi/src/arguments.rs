@@ -217,7 +217,7 @@ pub const LAYOUTS: &[Layout] = &[
     not_yet(Method::AddressSpaceFlush),
     not_yet(Method::ThreadConfigure),
     row(Method::ThreadSetSpace, Use, &[Slot(Use)]),
-    not_yet(Method::ThreadSetIpcBuffer),
+    row(Method::ThreadSetIpcBuffer, Use, &[Slot(Use)]),
     not_yet(Method::ThreadSetFaultEndpoint),
     not_yet(Method::ThreadSetTimeoutEndpoint),
     not_yet(Method::ThreadSetPriority),

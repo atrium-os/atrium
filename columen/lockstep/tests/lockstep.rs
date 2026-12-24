@@ -2044,7 +2044,7 @@ impl World {
         self.note_buffers();
         self.messages += 1;
         let n = self.messages;
-        let long = self.longs && sender.is_some() && n % 2 == 0;
+        let long = self.longs && sender.is_some() && n.is_multiple_of(2);
         let words = if long { 7 + (n * 37) % 234 } else { n % 7 };
         let tag = columen_core::Message {
             info: (n & 0xffff) | (words << 16),
