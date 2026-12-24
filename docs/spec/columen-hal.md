@@ -4144,7 +4144,11 @@ Kernel spec §8.2, `columen-core.md` §4f. What this layer adds to the budgets t
   that holds the handler, and the core's by a method of `SchedControl`, for
   whoever owns the core's time. The test image prints both where the program
   asks for what was measured, and the boot test wants the handler's count to
-  grow in the storm and the core's never to be under its handlers'.
+  grow in the storm and the core's never to be under its handlers'. Under KVM
+  (cfe0724, five runs) the core that has the handler had spent 953,700 to
+  1,434,180 counts on interrupts before the storm, 271,788 to 695,244 of them
+  on the handler's, and 1,531,329 to 2,590,625 after it, 1,035,757 to
+  1,819,066 on the handler's.
 - **The boot line** is now `columen: nothing moves it to another core; its
   budget's end takes the core from it`.
 
@@ -4235,7 +4239,10 @@ left out as before.
   much the earliest came early (`EARLY_BY`, `Kernel::early_by`), the image
   says count and amount, and what the boot test wants is that none came early
   by more than a 4096th of a second: the half-rate plant is early by
-  thousandths of a second.
+  thousandths of a second. Under KVM at cfe0724, five runs, 173 of 173 each:
+  at most one early interrupt in an image, by 14,584 counts at most (about
+  3 millionths of a second; the allowance is 1,074,218 counts there), none
+  where the timer counts down.
 - **Setting it.** `Machine::timer` reads the counter, takes what lies between
   now and the count that is meant, and writes `once_count`: that times the
   rate, rounded up and one more, so that the interrupt comes at the count or
