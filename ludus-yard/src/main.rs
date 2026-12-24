@@ -211,6 +211,7 @@ fn run() -> Result<(), String> {
     let device_bytes = game.link_mut().scene().stats().map_err(|e| e.to_string())?.device_bytes;
     let opened_bytes = game.link().sent_bytes();
 
+    let ball = game.named("ball");
     let last = frames.or_else(|| changes.keys().next_back().copied()).unwrap_or(0);
     let pace = std::time::Duration::from_secs_f64(1.0 / ludus::TICK_RATE);
     for frame in 0..last {
@@ -237,6 +238,12 @@ fn run() -> Result<(), String> {
             }
             if happened.closed {
                 break;
+            }
+            // The heads-up line: where the ball is, to a tenth, twice a second.
+            if frame % 30 == 0 {
+                if let Some(at) = ball.and_then(|ball| game.transform(ball)) {
+                    window.hud(&format!("Ludus yard   ball {:+.1} m", at.translation.x))?;
+                }
             }
         }
         game.frame()?;
