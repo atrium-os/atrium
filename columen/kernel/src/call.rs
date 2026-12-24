@@ -607,7 +607,8 @@ fn interrupted<M: Mem, C: Cpu>(
         return Ok(Went::Idle);
     }
     let now = hw.time();
-    k.uncounted(core, began, now, hw)?;
+    k.advance(now);
+    k.uncount(core, now.saturating_sub(began))?;
     Ok(Went::Back)
 }
 

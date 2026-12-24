@@ -79,7 +79,7 @@ const CORE_BASE: u64 = MEMORY2_HEADER + HEADER_BYTES;
 const CORES: usize = 3;
 const VECTORS: u8 = 2;
 const CORE_WORDS: u64 =
-    3 * (25 + 6 * (columen_model::RECORD_ROOM as u64) + 2 * 2 * 2 + 2 * VECTORS as u64);
+    3 * (28 + 6 * (columen_model::RECORD_ROOM as u64) + 2 * 2 * 2 + 2 * VECTORS as u64);
 /// The kernel's half of a top table as the hardware layer would have
 /// made it at boot: 256 words after the cores' blocks, in no untyped
 /// object, each unlike any other word in the world.
@@ -3663,6 +3663,8 @@ struct CoreSeen {
     timed_out: u64,
     expired_most: u64,
     expired_for_nothing: u64,
+    /// Steps that left counts out of a budget's charge.
+    uncounted: u64,
     expired_idle: u64,
     retimed: u64,
     /// Budgets a timer filled.
@@ -4582,6 +4584,11 @@ impl World {
                 "what the timer is to be set for: {ctx}"
             );
             assert_eq!(
+                self.kernel.uncounted(core as u32).unwrap(),
+                j.uncounted(core),
+                "the counts that are not the thread's: {ctx}"
+            );
+            assert_eq!(
                 self.kernel.endless_on(core as u32).unwrap(),
                 j.caps().endless_on(core as u8) as u64,
                 "how many have time without an end there: {ctx}"
@@ -5295,6 +5302,21 @@ impl World {
         cored.say(format!("core {core}'s timer fires: {ended} waits end"));
         self.after_step(&format!("core {core}'s timer fired"));
         true
+    }
+
+    /// With queues: the hardware layer leaves counts out of what a
+    /// core next takes from its thread's budget.
+    fn uncount(&mut self, core: usize, by: u64) {
+        let cored = self.cored.as_deref_mut().unwrap();
+        let before = cored.joined.uncounted(core);
+        match cored.joined.step(JoinStep::Uncount { core, by }) {
+            Ok(JoinOutcome::Stepped) => {}
+            other => panic!("{other:?} from counts left out"),
+        }
+        cored.seen.uncounted += u64::from(cored.joined.uncounted(core) != before);
+        self.kernel.uncount(core as u32, by).unwrap();
+        cored.say(format!("core {core} leaves {by} counts out"));
+        self.after_step(&format!("core {core} left {by} counts out"));
     }
 
     /// With queues: a core told to set its timer again hears.
@@ -12941,8 +12963,12 @@ fn budget_step(w: &mut World, rng: &mut Rng, bells: &[(SlotRef, A); 3]) -> Optio
             );
             w.call_on(core, &op)
         }
-        22..=31 => {
+        22..=28 => {
             w.yield_core(rng.below(CORES));
+            None
+        }
+        29..=31 => {
+            w.uncount(rng.below(CORES), 1 + rng.below(2) as u64);
             None
         }
         32..=45 => {
@@ -13025,6 +13051,7 @@ fn budgets_and_threads_on_queues_go_alike_in_both() {
         total.expired_idle += s.expired_idle;
         total.retimed += s.retimed;
         total.halted += s.halted;
+        total.uncounted += s.uncounted;
     }
     println!(
         "{total:?}; out of time {out}, told {told}, steps with a budget running {ran_on_budget}"
@@ -13033,6 +13060,8 @@ fn budgets_and_threads_on_queues_go_alike_in_both() {
         assert!(total.filled * 2 > worlds && out > worlds, "{total:?} {out}");
         assert!(told > 0 && ran_on_budget > worlds, "{told} {ran_on_budget}");
         assert!(total.timed_out > 0 && total.expired_idle > 0, "{total:?}");
+        // Counts were left out of a budget's charge.
+        assert!(total.uncounted > worlds / 10, "{total:?}");
     }
 }
 

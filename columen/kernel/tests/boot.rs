@@ -5392,10 +5392,14 @@ mod first_cell {
         assert_eq!(told(&w, 1), [(0x6e0, 5000)]);
         // The timer fires early (a count that was set before): the
         // look ends nothing and sets it again.
+        assert_eq!(w.b.kernel.early(0), Ok(0));
         NOW.with(|now| now.set(4999));
         let (went, _) = w.enter(Entry::Interrupt(0xf1), ENTRY, &[], |_| panic!());
         assert_eq!(went, Went::Back);
         assert_eq!(w.b.kernel.can_run(second), Ok(false));
+        // It came before every count the timer was set for since it
+        // last fired, and is counted: a timer at a wrong rate shows.
+        assert_eq!(w.b.kernel.early(0), Ok(1));
         assert_eq!(told(&w, 2), [(0x6e0, 5000), (0x80b, 0)]);
         // At its count the wait ends, the thread is ready behind the
         // one that runs, and no timer is set: nothing is left.
@@ -5406,6 +5410,7 @@ mod first_cell {
         assert_eq!(w.b.kernel.can_run(second), Ok(true));
         assert_eq!(told(&w, 1), [(0x80b, 0)]);
         assert_eq!(w.b.kernel.armed(0), Ok(None));
+        assert_eq!(w.b.kernel.early(0), Ok(1));
         let (went, _) = trap(&mut w, Trap::Yield, 0);
         assert_eq!(went, Went::Back);
         assert_eq!(on(&w), Some(second));
@@ -5606,8 +5611,10 @@ mod first_cell {
         assert_eq!(w.b.kernel.armed(0), Ok(Some(1500)));
         assert_eq!(last(&w), (0x6e0, 1500));
         // Another core's interrupt at 1100, which the kernel takes 50
-        // counts over: 100 are the thread's, the 50 are nobody's, and
-        // the budget ends 50 later.
+        // counts over: 100 are the thread's, the 50 are nobody's.
+        // The timer is not written on the way out: it fires where
+        // the budget would have ended, finds 50 left, and is set
+        // for those.
         NOW.with(|now| now.set(1100));
         STEP.with(|step| step.set(50));
         let (went, _) = w.enter(Entry::Interrupt(SERVE_VECTOR), ENTRY, &[], |_| panic!());
@@ -5615,6 +5622,16 @@ mod first_cell {
         assert_eq!(went, Went::Back);
         assert_eq!(on(&w), Some(spins));
         assert_eq!(w.b.kernel.left_of(time), Ok(Some(400)));
+        assert_eq!(w.b.kernel.uncounted(0), Ok(50));
+        assert_eq!(w.b.kernel.armed(0), Ok(Some(1500)));
+        assert_eq!(last(&w), (0x80b, 0));
+        assert_eq!(timer(&w), 1500);
+        NOW.with(|now| now.set(1500));
+        let (went, _) = w.enter(Entry::Interrupt(0xf1), ENTRY, &[], |_| panic!());
+        assert_eq!(went, Went::Back);
+        assert_eq!(on(&w), Some(spins));
+        assert_eq!(w.b.kernel.left_of(time), Ok(Some(50)));
+        assert_eq!(w.b.kernel.uncounted(0), Ok(0));
         assert_eq!(w.b.kernel.armed(0), Ok(Some(1550)));
         assert_eq!(timer(&w), 1550);
         // The timer at that count: the budget is spent, the thread

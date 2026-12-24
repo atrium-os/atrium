@@ -216,6 +216,15 @@ impl<M: Mem> Kernel<M> {
             .checked_sub(1))
     }
 
+    /// How many interrupts of the core's timer came before every
+    /// count the timer had been set for since it last fired.
+    ///
+    /// # Errors
+    /// A fault if there is no such core.
+    pub fn early(&self, core: u32) -> Result<u64, Fault> {
+        self.block_word(self.block(core)?, cb::EARLY)
+    }
+
     fn timer_insert(&mut self, core: u32, t: Header) -> Result<(), Fault> {
         let block = self.block(core)?;
         let mut timers = Timers { k: self, block };
@@ -329,6 +338,13 @@ impl<M: Mem> Kernel<M> {
                 // call for the others, sets its timer when it leaves.
                 if armed != want && !self.has_record(block)? {
                     self.set_block_word(block, cb::ARMED, want)?;
+                    // An interrupt of a timer set earlier may be on
+                    // its way still: the earliest it was set for
+                    // since it fired is what "early" is judged by.
+                    let floor = self.block_word(block, cb::FLOOR)?;
+                    if want != 0 && (floor == 0 || want < floor) {
+                        self.set_block_word(block, cb::FLOOR, want)?;
+                    }
                     hw.timer(core, want.checked_sub(1));
                 }
             } else if want != 0 && (armed == 0 || want < armed) {
@@ -358,7 +374,16 @@ impl<M: Mem> Kernel<M> {
     /// not verify.
     pub fn expire<H: Hardware>(&mut self, core: u32, hw: &mut H) -> Result<u8, Fault> {
         let own = self.entered(core)?;
-        // It has fired: it fires again only when it is set.
+        // It has fired: it fires again only when it is set. Before
+        // every count it was set for is early, and is counted: a
+        // timer that runs at another rate than the kernel was told
+        // shows here (review finding C-T-9).
+        let floor = self.block_word(own, cb::FLOOR)?;
+        if floor.checked_sub(1).is_some_and(|first| self.time < first) {
+            let early = self.block_word(own, cb::EARLY)?.saturating_add(1);
+            self.set_block_word(own, cb::EARLY, early)?;
+        }
+        self.set_block_word(own, cb::FLOOR, 0)?;
         self.set_block_word(own, cb::ARMED, 0)?;
         let mut ended = 0u8;
         while ended < MOST_EXPIRED {
@@ -737,36 +762,40 @@ impl<M: Mem> Kernel<M> {
         })
     }
 
-    /// The core goes back to its thread from an interrupt it took at
-    /// the count `from`, and the count is `now`. What the kernel did
-    /// in between was for whoever the interrupt was for, not for the
-    /// thread that happened to run: those counts are not taken from
-    /// its budget, and the timer is set for where the budget ends
-    /// now. Call it last, with the lock.
+    /// The core goes back to its thread from an interrupt, on which
+    /// the kernel spent `counts`. That was for whoever the interrupt
+    /// was for, not for the thread that happened to run: the counts
+    /// are left out of what is next taken from the budget the core
+    /// took the thread with. Never more than the time since the core
+    /// last counted; nothing on a core that counts for no budget or
+    /// waits in a call. The timer is left as it is: it fires where
+    /// the budget would have ended, the core finds some of it left
+    /// and sets the timer for that, which is one interrupt more in a
+    /// period and no write to the timer on the way out of every
+    /// interrupt (review finding C-B-5).
     ///
     /// # Errors
-    /// A fault if there is no such core or a link does not verify.
-    pub fn uncounted<H: Hardware>(
-        &mut self,
-        core: u32,
-        from: u64,
-        now: u64,
-        hw: &mut H,
-    ) -> Result<(), Fault> {
-        self.advance(now);
+    /// A fault if there is no such core.
+    pub fn uncount(&mut self, core: u32, counts: u64) -> Result<(), Fault> {
         let block = self.block(core)?;
         if self.has_record(block)? || self.count_of(core, block)?.is_none() {
             return Ok(());
         }
-        let since = self.block_word(block, cb::SINCE)?;
-        let moved = since
-            .saturating_add(self.time.saturating_sub(from))
-            .min(self.time);
-        if moved == since {
-            return Ok(());
-        }
-        self.set_block_word(block, cb::SINCE, moved)?;
-        self.set_timers(Some(core), hw)
+        let most = self.time.saturating_sub(self.block_word(block, cb::SINCE)?);
+        let spent = self
+            .block_word(block, cb::UNCOUNTED)?
+            .saturating_add(counts)
+            .min(most);
+        self.set_block_word(block, cb::UNCOUNTED, spent)
+    }
+
+    /// Of the time since the core last counted, the counts that are
+    /// not its thread's ([`Kernel::uncount`]).
+    ///
+    /// # Errors
+    /// A fault if there is no such core.
+    pub fn uncounted(&self, core: u32) -> Result<u64, Fault> {
+        self.block_word(self.block(core)?, cb::UNCOUNTED)
     }
 
     /// The first thing a core does at the end of everything it does
@@ -784,8 +813,10 @@ impl<M: Mem> Kernel<M> {
             return Ok(());
         };
         let since = self.block_word(block, cb::SINCE)?;
-        let used = self.time.saturating_sub(since);
+        let spent = self.block_word(block, cb::UNCOUNTED)?;
+        let used = self.time.saturating_sub(since).saturating_sub(spent);
         self.set_block_word(block, cb::SINCE, self.time)?;
+        self.set_block_word(block, cb::UNCOUNTED, 0)?;
         let ended = self.charge(c.sched, used)?;
         match self.run_of(block)? {
             Some(r) if ended => {

@@ -4107,8 +4107,25 @@ Kernel spec §8.2, `columen-core.md` §4f. What this layer adds to the budgets t
   core for the tail of its queue, or for its period's end.
 - **An interrupt's time is nobody's.** `call::entered` reads the count when it is
   entered and, for an interrupt it has handled, again as it goes back to the
-  thread: `Kernel::uncounted` moves the count from which the thread is charged
-  forward by what lay between and sets the timer for where the budget ends now.
+  thread: `Kernel::uncount` adds what lay between to the core's count of what
+  is not the thread's (the core block's `UNCOUNTED` word), which the next
+  charge leaves out and clears. It is never more than the time since the core
+  last counted, and nothing on a core that counts for no budget or waits in a
+  call. This is a step of the model (`JoinStep::Uncount`) and compared with
+  it after every step of the budget walk (review finding C-B-4). The timer is
+  not written on the way out (C-B-5; the first form moved the count's start
+  and set the timer again, one write of the timer's register for every
+  interrupt, which under a hypervisor is an exit): it fires where the budget
+  would have ended, the core finds as much of it left as was left out and sets
+  the timer for that. A budget that met interrupts costs one timer interrupt
+  more in a period, and each of those finds less left than the one before, so
+  they end. Such an interrupt is one that finds nothing due, by design: a
+  count of timer interrupts with nothing due does not show a wrong rate by
+  itself where budgets run. Under Vaahana with KVM on the box (49fec04, three
+  runs, 171 of 171 each): in the storm group the lock was held for one device
+  interrupt 40,568, 36,564 and 37,708 counts at most (half under 4,096 to
+  8,192), which is where it was before budgets (14,600 to 44,000): the write
+  that is gone does not show in this number, whose worst case is elsewhere.
   A call's time is the caller's. Nobody is charged for an interrupt: a storm of
   them is bounded by the storm rules (§5e), not by a budget.
 - **The boot line** is now `columen: nothing moves it to another core; its
@@ -4174,6 +4191,23 @@ left out as before.
   hypervisor may take the processor away in the middle of one). No round that
   agrees, a timer that does not count, or a counter whose own rate is not
   known: the boot stops (`Stopped::NoTimer`). Never a guess.
+- **A count of what came early.** Each core counts the interrupts of its
+  timer that came before every count the timer had been set for since it last
+  fired (`FLOOR` and `EARLY` in the core's block, `Kernel::early`; the
+  earliest since the last fire, since an interrupt of a timer set earlier may
+  be on its way when the timer is set later). A timer that runs faster than
+  the kernel believes shows there and nowhere else: a budget's timer that
+  finds some of the budget left (§10y) fires at its count and is not counted.
+  The test image says the sum as it ends, and the boot test wants nought, in
+  every image. Its control: with half the measured rate planted, the image
+  with the timer that counts down says 8 and three of its tests fail (on the
+  software machine). With the lowest of the three rates planted it says
+  nought: three rates within one part in 1024 are early by less than the
+  kernel takes to read the counter after the interrupt, so the count shows a
+  wrong rate and not the spread of a right one. A count more than the
+  register holds ahead (below) would be counted too; no test waits a minute.
+  Under KVM on the box (49fec04, three runs): nought in every image, the
+  measured rate 61,022,017, 61,023,128 and 61,022,213.
 - **Setting it.** `Machine::timer` reads the counter, takes what lies between
   now and the count that is meant, and writes `once_count`: that times the
   rate, rounded up and one more, so that the interrupt comes at the count or

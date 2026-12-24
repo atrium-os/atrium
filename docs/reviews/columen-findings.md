@@ -4080,6 +4080,51 @@ Review of 2de36fe (no High). Asked for and built:
     the processor's bit passes every timer test of the boot
     test; a planted fault hangs it. Not shown on a processor
     itself.
+  - **C-B-4 and C-B-5 built (mine, 2026-12-25; the reviewer
+    closes them on the KVM run: 49fec04, 171 of 171 three times,
+    logs `committed-49fec04/`; the lock's hold in the storm
+    group is 36,564 to 40,568 counts at most, as before).**
+    One change answers both. Each core keeps the counts that are
+    not its thread's since it last counted (`UNCOUNTED` in the
+    core's block, `Kernel::uncount`); the next charge leaves
+    them out and clears them. The model has the step
+    (`JoinStep::Uncount`, bounded by the time since the core
+    last counted, nothing on a core that counts for no budget or
+    waits), the budget walk makes it and compares the word after
+    every step. The timer is not written on the way out of an
+    interrupt any more: it fires where the budget would have
+    ended, finds what was left out still left and is set for
+    that, which is one timer interrupt more in a period with
+    interrupts and no register write for each interrupt. Planted
+    faults: 5 of 6 found (charge ignores the word, in model and
+    core; the word not cleared at the charge; no bound; a
+    waiting core); clearing the word where a core takes a thread
+    changes nothing that can be seen, since the charge before
+    it has cleared it. To attack: a thread that draws interrupts
+    to stretch its run (each fire of the timer finds less left,
+    but is the sum bounded by the handling time?), and the
+    reviewer's owed count of timer interrupts with nothing due,
+    which now has fires that are meant.
+  - **The count owed for C-T-9 (mine, 2026-12-25; not reviewed).**
+    As the reviewer asked: timer interrupts that come before
+    the count they were set for, for each core (`Kernel::early`),
+    said by the test image, nought wanted by the boot test in
+    every image. The plant it named (keep the lowest rate) is
+    NOT found: the count stays nought, because rates within one
+    part in 1024 are early by less than the entry takes. Half
+    the rate is found (8 early, three tests fail). So the count
+    is a control for a wrong rate, not for the spread; the
+    spread's direction rests on the reading of `once_measured`
+    and the hal test of `once_rate` alone.
+  - **Review of aa2455e (reviewer, 2026-12-25; no High).** C-T-9
+    closed apart from the owed count and plant. The long hold of
+    the first measured group is cleared as no regression. Asked:
+    that forgetting an interrupt table entry posts its command
+    and returns (it does: `iommu.rs` `command` waits only while
+    the buffer is full, bounded, and for no completion), and one
+    run with `arrive` split once (storm decision, entry set,
+    entry forgotten, signal) and the event log emptied before
+    the device test.
   - **Review of a257dd7 (reviewer, 2026-12-24; no High).** C-B-3
     closed. No unbounded gain by drawing interrupts: what is not
     charged is the kernel's handling time, about four arrivals
