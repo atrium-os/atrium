@@ -27,7 +27,7 @@ use std::time::Duration;
 use atrium_assets::WorkerError;
 use atrium_image::{Pixels, DECODE_SIDE};
 use atrium_photos::thumb::{upright, THUMB_BOX};
-use atrium_photos::ui::{thumb_answer, Job, Msg, Out, PhotosView, Run};
+use atrium_photos::ui::{thumb_answer, Job, Msg, Out, PhotosView, Run, REMOVE_SLOT};
 use atrium_photos::library::{walk, Facts};
 use pergola::embed::{EmbedId, Embeds};
 use pergola::slot::SlotKey;
@@ -200,6 +200,7 @@ fn main() {
         walker(r, tx.clone(), dirty.clone());
     }
     let mut showing: Option<EmbedId> = None;
+    let mut removing: Option<(EmbedId, String)> = None;
 
     loop {
         let keys = run.view.clone();
@@ -223,14 +224,26 @@ fn main() {
         }
         for o in std::mem::take(&mut run.outbox) {
             match o {
+                Out::Remove { path } => {
+                    let mut at: Vec<String> = path.split('/').map(String::from).collect();
+                    let name = at.pop().unwrap_or_default();
+                    let r = match (&embeds, window.embed_token()) {
+                        (Some(e), Some(w)) => pergola::files::remove(e, w, REMOVE_SLOT, limen::picker::Folder::Pictures, &at, &name).map_err(|e| format!("{e:?}")),
+                        _ => Err("Files can't be asked: Limen isn't running".into()),
+                    };
+                    match r {
+                        Ok(embed) => removing = Some((embed, path)),
+                        Err(why) => run.removed(&path, Err(why)),
+                    }
+                }
                 Out::Walk => {
                     if let Some(r) = run.root().and_then(|r| r.try_clone().ok()) {
                         walker(r, tx.clone(), dirty.clone());
                     }
                 }
-                Out::ShowInFiles { name, press } => {
+                Out::ShowInFiles { at, name, press } => {
                     let r = match (&embeds, window.embed_token()) {
-                        (Some(e), Some(w)) => pergola::files::show(e, w, SHOW_SLOT, limen::picker::Folder::Pictures, &name, press).map_err(|e| format!("{e:?}")),
+                        (Some(e), Some(w)) => pergola::files::show_at(e, w, SHOW_SLOT, limen::picker::Folder::Pictures, &at, &name, press).map_err(|e| format!("{e:?}")),
                         _ => Err("Limen isn't running".into()),
                     };
                     match r {
@@ -247,11 +260,24 @@ fn main() {
                 }
             }
         }
-        if let (Some(e), Some(embed)) = (&embeds, showing) {
+        if let Some(e) = embeds.as_ref().filter(|_| showing.is_some() || removing.is_some()) {
             loop {
                 // The borrow ends before `shown` borrows again.
                 let ev = e.borrow_mut().poll(Duration::from_millis(0));
                 let Ok(Some(ev)) = ev else { break };
+                if let Some((embed, path)) = removing.clone() {
+                    if let Some(answer) = pergola::files::removed(e, embed, &ev) {
+                        removing = None;
+                        match &answer {
+                            Ok(true) => eprintln!("atrium-photos: Files deleted a picture on the person's press"),
+                            Ok(false) => eprintln!("atrium-photos: the person kept the picture"),
+                            Err(why) => eprintln!("atrium-photos: not deleted: {why}"),
+                        }
+                        run.removed(&path, answer);
+                        continue;
+                    }
+                }
+                let Some(embed) = showing else { continue };
                 if let Some(answer) = pergola::files::shown(e, embed, &ev) {
                     showing = None;
                     match answer {

@@ -164,6 +164,24 @@ pub enum ToChild {
     /// The filling is over: parts not placed are removed, and the picker
     /// answers `Done`.
     Finish,
+    /// As [`ToChild::Show`], for the file `name` in the folder `at` (part
+    /// by part, each a [`fill_name`], at most [`MAX_FILL_DEPTH`]) below
+    /// the person's `folder`. Files walks it one level at a time and never
+    /// follows a link.
+    ShowAt { folder: Folder, at: Vec<String>, name: String, press: [u8; 16] },
+    /// Ask the person, in a sheet of Files' own, whether to delete the file
+    /// `name` in `at` below their `folder` (photos.md §13). Files resolves
+    /// it itself (beneath the folder, no link followed, a plain file only)
+    /// and shows what it found, never the app's words; it deletes only on
+    /// the person's press in that sheet, and only the file it showed.
+    /// `Done { files: 0 }` once deleted, `Cancelled`, or `Failed`.
+    Remove { folder: Folder, at: Vec<String>, name: String },
+}
+
+/// Whether `at` and `name` are a path [`ToChild::ShowAt`] and
+/// [`ToChild::Remove`] take.
+pub fn below_folder(at: &[String], name: &str) -> bool {
+    at.len() < MAX_FILL_DEPTH && at.iter().all(|p| fill_name(p)) && fill_name(name)
 }
 
 /// What the app asks the picker to make in the new folder. `at` is the
@@ -270,6 +288,7 @@ impl ToChild {
             Self::OpenInPersona { filter, persona } if !filter.sane() || filter.kind != Kind::File
                 || filter.write || filter.multiple || (persona != "personal" && !portcullis_peer::valid_person_persona(persona)) => None,
             Self::Show { name, .. } if !plain_name(name) => None,
+            Self::ShowAt { at, name, .. } | Self::Remove { at, name, .. } if !below_folder(at, name) => None,
             Self::Fill { step, .. } if !step.sane() => None,
             _ => Some(m),
         }
@@ -406,6 +425,20 @@ mod tests {
 #[cfg(test)]
 mod show_tests {
     use super::*;
+
+    #[test]
+    fn show_at_and_remove_take_a_path_of_plain_names_below_a_folder() {
+        let ok = ToChild::Remove { folder: Folder::Pictures, at: vec!["2024".into(), "July".into()], name: "a.jpg".into() };
+        assert_eq!(ToChild::decode(&ok.encode()), Some(ok));
+        let show = ToChild::ShowAt { folder: Folder::Pictures, at: vec![], name: "a.jpg".into(), press: [1; 16] };
+        assert_eq!(ToChild::decode(&show.encode()), Some(show));
+        for (at, name) in [(vec![".."], "a.jpg"), (vec!["a/b"], "a.jpg"), (vec!["x"], ".."), (vec!["x"], ""), (vec!["x"], "a\u{202e}gpj.exe"), (vec![""], "a.jpg")] {
+            let m = ToChild::Remove { folder: Folder::Pictures, at: at.iter().map(|s| s.to_string()).collect(), name: name.into() };
+            assert_eq!(ToChild::decode(&m.encode()), None, "{at:?} {name:?}");
+        }
+        let deep = ToChild::Remove { folder: Folder::Pictures, at: vec!["d".into(); MAX_FILL_DEPTH], name: "a.jpg".into() };
+        assert_eq!(ToChild::decode(&deep.encode()), None);
+    }
 
     #[test]
     fn show_takes_a_plain_name_in_one_of_the_persons_folders() {

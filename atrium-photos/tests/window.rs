@@ -251,24 +251,67 @@ fn the_viewer_opens_on_a_press_and_steps_with_the_keys() {
 }
 
 #[test]
-fn files_is_asked_to_show_a_top_level_picture_with_the_press() {
-    let mut r = Rig::new(&["a.jpg", "2024/b.jpg"]);
+fn files_is_asked_to_show_a_picture_with_the_press() {
+    let mut r = Rig::new(&["a.jpg", "2024/July/b.jpg"]);
     r.walk();
     r.thumbs(|p| Ok(Some(if p == "a.jpg" { "2024:07:14 10:02:00" } else { "2024:07:13 10:02:00" })));
     r.run.action(Action::Open(0));
     r.run.action(Action::ShowInFiles(None));
     assert!(r.run.outbox.is_empty(), "no press, no ask");
     r.run.action(Action::ShowInFiles(Some([4; 16])));
-    assert_eq!(r.run.outbox, [Out::ShowInFiles { name: "a.jpg".into(), press: [4; 16] }]);
-    r.run.outbox.clear();
     r.run.action(Action::Next);
     r.run.action(Action::ShowInFiles(Some([6; 16])));
-    assert!(r.run.outbox.is_empty(), "Files shows names at the top of Pictures only");
+    assert_eq!(r.run.outbox, [
+        Out::ShowInFiles { at: vec![], name: "a.jpg".into(), press: [4; 16] },
+        Out::ShowInFiles { at: vec!["2024".into(), "July".into()], name: "b.jpg".into(), press: [6; 16] },
+    ]);
     // Open checks the file against the walk: a file put in its place is refused.
-    std::fs::remove_file(r.pics.join("2024/b.jpg")).unwrap();
-    std::fs::write(r.pics.join("2024/b.jpg"), b"another file in its place").unwrap();
-    assert!(r.run.open("2024/b.jpg").is_err());
+    std::fs::remove_file(r.pics.join("2024/July/b.jpg")).unwrap();
+    std::fs::write(r.pics.join("2024/July/b.jpg"), b"another file in its place").unwrap();
+    assert!(r.run.open("2024/July/b.jpg").is_err());
     assert!(r.run.open("../data/index").is_err());
+}
+
+#[test]
+fn delete_asks_files_once_and_only_its_yes_forgets_the_picture() {
+    let mut r = Rig::new(&["a.jpg", "b.jpg", "c.jpg"]);
+    r.walk();
+    r.thumbs(|p| Ok(Some(match p { "a.jpg" => "2024:07:14 10:02:00", "b.jpg" => "2024:07:13 10:02:00", _ => "2024:07:12 10:02:00" })));
+    r.run.action(Action::Delete);
+    assert!(r.run.outbox.is_empty(), "nothing open, nothing to delete");
+    r.run.action(Action::Open(1));
+    r.frame();
+    r.key(Key::Delete);
+    r.run.action(Action::Delete);
+    assert_eq!(r.run.outbox, [Out::Remove { path: "b.jpg".into() }], "one ask at a time");
+    r.run.outbox.clear();
+    r.frame();
+    let slot = |r: &Rig| r.app.tree().iter().any(|(_, n)| matches!(n, Node::Rect { rect, .. } if rect.w() == 1120.0 && rect.h() == 760.0));
+    assert!(slot(&r), "Files' sheet has the window while it asks");
+    // The person says no: everything stays.
+    r.run.removed("b.jpg", Ok(false));
+    r.frame();
+    assert!(!slot(&r));
+    assert_eq!(r.run.order.len(), 3);
+    // Files refuses: its words, nothing forgotten.
+    r.run.action(Action::Delete);
+    r.run.removed("b.jpg", Err("“b.jpg” in Pictures changed since you were asked; nothing was deleted".into()));
+    r.frame();
+    assert!(r.says("Not deleted: “b.jpg” in Pictures changed"));
+    assert_eq!(r.run.order.len(), 3);
+    // Yes (Files deleted it): its record and thumbnail go, the next picture shows.
+    let thumbs = || std::fs::read_dir(r.data.join("thumbs")).unwrap().count();
+    assert_eq!(thumbs(), 3);
+    r.run.outbox.clear();
+    r.run.action(Action::Delete);
+    std::fs::remove_file(r.pics.join("b.jpg")).unwrap();
+    r.run.removed("b.jpg", Ok(true));
+    r.frame();
+    assert_eq!(r.run.order, ["a.jpg", "c.jpg"]);
+    assert_eq!(r.run.viewing, Some(1));
+    assert!(r.says("Deleted “b.jpg”"));
+    assert_eq!(std::fs::read_dir(r.data.join("thumbs")).unwrap().count(), 2);
+    assert!(!std::fs::read_to_string(r.data.join("index")).unwrap().contains("b.jpg"));
 }
 
 #[test]

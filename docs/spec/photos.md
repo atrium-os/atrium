@@ -243,16 +243,15 @@ the same (a restore) is kept.
   "changed" or "added" by where the date came from. Index saved every 64
   new records and when the queue empties, trimming thumbnails to budget.
 - Show in Files: the picker's `Show` ask with `Folder::Pictures` and the
-  person's press (`pergola::files::show`), for pictures at the top of
-  Pictures only, since `Show` takes a plain name (limen `plain_name`).
-  Pictures in folders below need `Show` to take a folder path: owed.
+  person's press (`pergola::files::show`); for a picture in a folder
+  below, the new `ShowAt` (§13).
 - Not built: Open with Image. The only way to hand a file to another app
   is `open-attachments`, which is system-only and would cost Photos its
   console (and the `photos` command). The person-grantable route would be
   a generic "open this granted file in its default app" on the opener
   service, covered by grants portcullisd already makes, not a Photos
-  capability (review). Until then the person opens it in Image from Files. Delete through
-  Files (P3b) needs a new picker ask. Albums wait on MU-M2.
+  capability (review). Until then the person opens it in Image from Files. Albums wait on
+  MU-M2.
 - `atrium-photos/atrium.toml`: `pictures`, decoders `image`, embeds
   `picker`; not system-granted. `scripts/photos-bundle.sh` installs it.
 - Host tests (`tests/window.rs`, 10, with a broken session's refusal
@@ -262,4 +261,40 @@ the same (a restore) is kept.
   removed and not asked again, a changed file decoded again, the viewer's
   box, steps and errors, Show in Files only with a press and only at the
   top, a file swapped under a path refused, no folder, no decoder.
+
+## 13. As built: P3b, Delete through Files (2026-12-24)
+
+- limen picker: `ToChild::ShowAt { folder, at, name, press }` and
+  `ToChild::Remove { folder, at, name }`, appended so older variants keep
+  their wire numbers; `at` and `name` are `fill_name`s, fewer than 64
+  parts (`below_folder`). `pergola::files::show_at`, `remove` and
+  `removed` (Done = deleted, Cancelled = kept, Failed = why).
+- Files (`scrinium/src/remove.rs`): only Pictures, only for the asking
+  app's persona. It walks from the place's root one folder at a time
+  `O_DIRECTORY | O_NOFOLLOW`, takes the entry with `AT_SYMLINK_NOFOLLOW`
+  and refuses anything but a plain file. Its own sheet in the app's slot
+  says what it found: "Delete “a.jpg”? org.atrium.photos asks to delete it
+  from Pictures › 2024 › July", the size and date from its own look, and
+  "Only Backup can bring it back" (Files has no trash). Cancel or Delete
+  (the person's press in Files' window). At Delete the entry is looked at
+  again and unlinked (`unlinkat`) only while device and inode are the
+  ones shown, else "changed since you were asked; nothing was deleted".
+  One such sheet per app at a time.
+- Photos: Delete (key, header button, palette) on the open picture asks
+  once; while Files asks, its sheet has the whole window. Only Files'
+  yes forgets the record and its thumbnail and moves the viewer to the
+  next picture; a no keeps everything; a refusal is said in the status
+  bar.
+- The `pictures` grant's words are now "Look at your Pictures folder (not
+  change it; deleting a picture asks you each time)".
+- Not done: the app's own press is not asked for a Remove (the press that
+  counts is the person's in Files' sheet); there is no `files` command,
+  so the console's equivalent is `rm` in the person's own shell. Files
+  does not check that the asking app holds `pictures`: the person's
+  answer in Files' sheet, naming the asking app, is the gate (owed:
+  limend or portcullisd telling Files the app's grants).
+- Host tests: limen `show_at_and_remove_take_a_path_of_plain_names_below_a_folder`;
+  scrinium `remove` (2: deleted only while the same file; nothing outside,
+  no link, folder or odd name); pergola `files_is_asked_to_delete_a_picture_below_pictures_and_answers_yes_no_or_why`
+  against limend in process; Photos `delete_asks_files_once_and_only_its_yes_forgets_the_picture`.
 

@@ -40,6 +40,58 @@ pub fn show(embeds: &Rc<RefCell<Embeds>>, window: WindowToken, slot: SlotKey, fo
     Ok(embed)
 }
 
+/// As [`show`], for `name` in the folder `at` (part by part) below the
+/// person's `folder` (limen `ShowAt`).
+pub fn show_at(embeds: &Rc<RefCell<Embeds>>, window: WindowToken, slot: SlotKey, folder: Folder, at: &[String], name: &str, press: Token) -> Result<EmbedId, Error> {
+    if at.is_empty() {
+        return show(embeds, window, slot, folder, name, press);
+    }
+    let ask = limen::picker::ToChild::ShowAt { folder, at: at.to_vec(), name: name.to_string(), press };
+    send_ask(embeds, window, slot, ask)
+}
+
+/// Ask Files to ask the person, in a sheet of its own in `slot` (which
+/// the app draws over its window while the ask is open), whether to
+/// delete `name` in `at` below their `folder`. Files shows what it found,
+/// never the app's words, and deletes only on the person's press there.
+/// Answered by [`removed`].
+pub fn remove(embeds: &Rc<RefCell<Embeds>>, window: WindowToken, slot: SlotKey, folder: Folder, at: &[String], name: &str) -> Result<EmbedId, Error> {
+    let ask = limen::picker::ToChild::Remove { folder, at: at.to_vec(), name: name.to_string() };
+    send_ask(embeds, window, slot, ask)
+}
+
+fn send_ask(embeds: &Rc<RefCell<Embeds>>, window: WindowToken, slot: SlotKey, ask: limen::picker::ToChild) -> Result<EmbedId, Error> {
+    if limen::picker::ToChild::decode(&ask.encode()).is_none() {
+        return Err(Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, "plain names below one of the person's folders (limen::picker::below_folder)")));
+    }
+    // One borrow at a time: the request's ends before the send's.
+    let embed = embeds.borrow_mut().request("picker", window, slot)?;
+    let sent = embeds.borrow_mut().send(embed, ask.encode());
+    if let Err(err) = sent {
+        let _ = embeds.borrow_mut().detach_embed(embed);
+        return Err(err);
+    }
+    Ok(embed)
+}
+
+/// Files' answer to a [`remove`] ask, if `ev` is it: `Ok(true)` deleted,
+/// `Ok(false)` the person said no. The ask is detached by then.
+pub fn removed(embeds: &Rc<RefCell<Embeds>>, embed: EmbedId, ev: &ParentEvent) -> Option<Result<bool, String>> {
+    let answer = match ev {
+        ParentEvent::Message { embed: e, bytes } if *e == embed => match limen::picker::ToParent::decode(bytes) {
+            Some(limen::picker::ToParent::Done { files: 0 }) => Ok(true),
+            Some(limen::picker::ToParent::Cancelled) => Ok(false),
+            Some(limen::picker::ToParent::Failed { why }) => Err(why),
+            _ => Err("an odd answer from Files".into()),
+        },
+        ParentEvent::ChildLost { embed: e } | ParentEvent::Detached { embed: e } | ParentEvent::Dropped { embed: e } if *e == embed =>
+            Err("Files went away".into()),
+        _ => return None,
+    };
+    let _ = embeds.borrow_mut().detach_embed(embed);
+    Some(answer)
+}
+
 /// Files' answer to the ask `embed`, if `ev` is it: `Ok` once its window
 /// is asked for. The ask is detached by then.
 pub fn shown(embeds: &Rc<RefCell<Embeds>>, embed: EmbedId, ev: &ParentEvent) -> Option<Result<(), String>> {

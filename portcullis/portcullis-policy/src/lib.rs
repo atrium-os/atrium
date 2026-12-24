@@ -858,7 +858,7 @@ impl CapabilityDelta {
         if self.status_item     { out.push("Put an icon with a menu in the bar".into()); }
         if self.screen_capture  { out.push("Ask for a picture of the screen; you choose what, and press Take each time".into()); }
         if self.alarms          { out.push("Ring alarms, even in quiet hours".into()); }
-        if self.pictures        { out.push("Look at your Pictures folder (not change it)".into()); }
+        if self.pictures        { out.push("Look at your Pictures folder (not change it; deleting a picture asks you each time)".into()); }
         if self.alarm_surface   { out.push("Show ringing alarms on the lock screen, and stop or snooze them".into()); }
         if self.printers_configure { out.push("Add, share and remove your printers, and see what you printed".into()); }
         if self.backups { out.push("See your backups, delete their versions and restore them".into()); }

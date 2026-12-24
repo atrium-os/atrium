@@ -86,3 +86,43 @@ fn files_is_asked_to_show_a_name_in_a_folder_and_says_only_whether_it_took_it() 
     // A name with a folder in it is refused before anything is asked.
     assert!(pergola::files::show(&embeds, W_APP, SLOT, Folder::Downloads, "../secret", [7; 16]).is_err());
 }
+
+fn removed(embeds: &std::rc::Rc<std::cell::RefCell<Embeds>>, ask: EmbedId) -> Result<bool, String> {
+    for _ in 0..100 {
+        let ev = embeds.borrow_mut().poll(Duration::from_millis(20)).unwrap();
+        if let Some(ev) = ev {
+            if let Some(a) = pergola::files::removed(embeds, ask, &ev) { return a; }
+        }
+    }
+    panic!("Files never answered")
+}
+
+#[test]
+fn files_is_asked_to_delete_a_picture_below_pictures_and_answers_yes_no_or_why() {
+    let resolve = Box::new(|uid: u32| (uid == APP).then(|| ("ana".to_string(), "org.atrium.photos".to_string())));
+    let shared = Shared::new(Box::new(Fresco), Box::new(Launch), resolve, Box::new(|_: &str, _: &str| None));
+    shared.set_system_uid(catalogue::SCRINIUM, FILES);
+    let mut files = Child::wrap(connect(&shared, FILES));
+    files.provide_role("picker").unwrap();
+    let embeds = Embeds::wrap(limen::client::Parent::wrap(connect(&shared, APP)));
+    let at = vec!["2024".to_string(), "July".to_string()];
+    for (reply, want) in [(ToParent::Done { files: 0 }, Ok(true)), (ToParent::Cancelled, Ok(false)), (ToParent::Failed { why: "“a.jpg” is not in Pictures".into() }, Err("“a.jpg” is not in Pictures".to_string()))] {
+        let ask = pergola::files::remove(&embeds, W_APP, SLOT, Folder::Pictures, &at, "a.jpg").unwrap();
+        let embed = loop {
+            if let ChildEvent::Attach { embed, .. } = next_c(&mut files) { break embed; }
+        };
+        assert_eq!(embed, ask);
+        let ev = loop {
+            match next_c(&mut files) {
+                ChildEvent::ParentPersona { .. } => continue,
+                ev => break ev,
+            }
+        };
+        let ChildEvent::Message { bytes, .. } = ev else { panic!("{ev:?}") };
+        assert_eq!(ToChild::decode(&bytes), Some(ToChild::Remove { folder: Folder::Pictures, at: at.clone(), name: "a.jpg".into() }));
+        files.emit(embed, reply.encode()).unwrap();
+        assert_eq!(removed(&embeds, ask), want);
+    }
+    assert!(pergola::files::remove(&embeds, W_APP, SLOT, Folder::Pictures, &["..".to_string()], "a.jpg").is_err());
+    assert!(pergola::files::show_at(&embeds, W_APP, SLOT, Folder::Pictures, &["a/b".to_string()], "a.jpg", [1; 16]).is_err());
+}

@@ -30,3 +30,4 @@ pub mod bookmarks;
 
 mod transfer;
 pub mod restore;
+pub mod remove;

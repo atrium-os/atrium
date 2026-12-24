@@ -214,7 +214,20 @@ pub enum Outcome {
     /// A new, empty folder to make in `dir` named `name` (numbered when
     /// taken), recording `origin`, handed over open (Kind::NewFolder).
     NewFolder { dir: PathBuf, name: String, origin: String },
+    /// The person pressed Delete in an app's Remove sheet (photos.md §13).
+    Remove,
     Cancelled,
+}
+
+/// What an app's Remove sheet shows: all of it from Files' own look at the
+/// file ([`crate::remove::find`]), none from the app.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoveAsk {
+    pub app: String,
+    pub name: String,
+    pub folder: String,
+    pub size: u64,
+    pub mtime: i64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -232,6 +245,8 @@ pub struct Browser {
     pub mode: Mode,
     pub versions: Option<(String, Vec<u64>)>,
     pub recent_workbooks: Option<Vec<(crate::bookmarks::Id, String)>>,
+    /// An app's ask to delete one file, waiting on the person.
+    pub remove_ask: Option<RemoveAsk>,
     pub places: Vec<Place>,
     /// Index into `places`.
     pub at: Option<usize>,
@@ -461,6 +476,7 @@ impl Browser {
             mode,
             versions: None,
             recent_workbooks: None,
+            remove_ask: None,
             places: Vec::new(),
             at: None,
             path: Vec::new(),
@@ -620,8 +636,18 @@ impl Browser {
     /// `name` at its top, or say it isn't there. `false` when the place isn't
     /// (yet) one of ours.
     pub fn show(&mut self, place_id: &str, name: &str) -> bool {
+        self.show_at(place_id, &[], name)
+    }
+
+    /// As [`Browser::show`], for `name` in the folder `at` below the place
+    /// (limen `ShowAt`): each part a name, walked as the person would.
+    pub fn show_at(&mut self, place_id: &str, at: &[String], name: &str) -> bool {
         let Some(i) = self.places.iter().position(|p| p.id == place_id) else { return false };
-        self.go(i, Vec::new(), true);
+        if !at.iter().all(|p| fs::valid_name(p)) {
+            self.say("That folder can't be shown", true);
+            return true;
+        }
+        self.go(i, at.to_vec(), true);
         let label = self.places[i].label.clone();
         match self.entries.iter().position(|e| e.name == name) {
             Some(j) => {

@@ -44,6 +44,9 @@ pub const READS_PER_PASS: usize = 24;
 /// Records written to the index after this many new ones.
 pub const SAVE_EVERY: usize = 64;
 
+/// The slot Files' delete sheet is drawn in.
+pub const REMOVE_SLOT: pergola::slot::SlotKey = 0x5048_4445;
+
 /// A person's press, which Files and the app launcher spend.
 pub type Press = [u8; 16];
 
@@ -56,6 +59,8 @@ pub enum Action {
     Previous,
     Next,
     ShowInFiles(Option<Press>),
+    /// Ask Files to ask the person whether to delete the open picture.
+    Delete,
     /// Walk Pictures again.
     Rescan,
 }
@@ -79,8 +84,11 @@ pub enum Job {
 /// What the binary does for the window: asks that need the platform.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Out {
-    /// Ask Files to show this name at the top of Pictures.
-    ShowInFiles { name: String, press: Press },
+    /// Ask Files to show `name` in the folder `at` below Pictures.
+    ShowInFiles { at: Vec<String>, name: String, press: Press },
+    /// Ask Files to ask the person whether to delete this picture (its
+    /// path below Pictures), in a sheet of Files' own.
+    Remove { path: String },
     /// Walk Pictures again.
     Walk,
 }
@@ -185,8 +193,9 @@ pub struct Viewing {
     pub tiles: Vec<ShownTile>,
     pub note: String,
     pub status: String,
-    /// Files can be asked to show it (it is at the top of Pictures).
-    pub showable: bool,
+    /// Files is asking the person whether to delete it: Files' sheet is
+    /// drawn over the window.
+    pub removing: bool,
 }
 
 /// What the window draws.
@@ -224,6 +233,7 @@ fn palette_entries() -> Vec<PaletteEntry<Action>> {
         PaletteEntry::new("Previous Picture", Action::Previous).category("Go").shortcut("Left"),
         PaletteEntry::new("Next Picture", Action::Next).category("Go").shortcut("Right"),
         PaletteEntry::new("Show in Files", Action::ShowInFiles(None)).category("Picture"),
+        PaletteEntry::new("Delete Picture…", Action::Delete).category("Picture").shortcut("Delete"),
         PaletteEntry::new("Look for New Pictures", Action::Rescan).category("Library"),
     ]
 }
@@ -237,6 +247,7 @@ pub fn key_action(ev: &pergola::event::Event) -> Option<Action> {
     }
     match key {
         Key::Escape => Some(Action::Back),
+        Key::Delete => Some(Action::Delete),
         Key::Left | Key::PageUp => Some(Action::Previous),
         Key::Right | Key::PageDown => Some(Action::Next),
         _ => None,
@@ -336,12 +347,12 @@ impl View for PhotosView {
         };
 
         let viewing = shown.viewing.as_ref();
-        let (s_back, s_show, s_scan) = (send.clone(), send.clone(), send.clone());
+        let (s_back, s_show, s_del, s_scan) = (send.clone(), send.clone(), send.clone(), send.clone());
         let qa = match viewing {
             Some(v) => QuickAccessBar::new()
                 .action(QuickAction::new("Back to Photos", phosphor::ARROW_LEFT, "Back to Photos  Escape", move || s_back(Action::Back)))
-                .action(QuickAction::new("Show in Files", phosphor::FOLDER_OPEN, "Show in Files", move || s_show(with_press(Action::ShowInFiles(None))))
-                    .enabled(v.showable)),
+                .action(QuickAction::new("Show in Files", phosphor::FOLDER_OPEN, "Show in Files", move || s_show(with_press(Action::ShowInFiles(None)))))
+                .action(QuickAction::new("Delete Picture", phosphor::TRASH, "Delete Picture…  Delete", move || s_del(Action::Delete)).enabled(!v.removing)),
             None => QuickAccessBar::new()
                 .action(QuickAction::new("Look for New Pictures", phosphor::ARROW_CLOCKWISE, "Look for New Pictures", move || s_scan(Action::Rescan))),
         };
@@ -360,6 +371,12 @@ impl View for PhotosView {
         CommandPalette::new(self.palette.clone(), &self.palette_entries, w, h, move |a| s_pal(with_press(a)))
             .placeholder("Search Photos commands…")
             .render(ctx);
+        if viewing.is_some_and(|v| v.removing) {
+            // Files' sheet, over the whole window while it asks.
+            ctx.key(9100);
+            let id = ctx.add(Node::Rect { rect: Rect::new(0.0, 0.0, w, h), fill: pergola::Color::TRANSPARENT, radius: 0.0 });
+            ctx.slot(id, REMOVE_SLOT);
+        }
     }
 }
 
@@ -484,6 +501,8 @@ pub struct Run {
     no_decoder: Option<String>,
     /// Words from the last ask that didn't work, until the next action.
     said: Option<String>,
+    /// The picture Files is asking the person about.
+    removing: Option<String>,
     pub outbox: Vec<Out>,
     /// Bumped when what is drawn changes.
     generation: u64,
@@ -503,7 +522,7 @@ impl Run {
         Run {
             view, jobs, density, root, index, index_path, thumbs,
             found: HashMap::new(), order: Vec::new(), queue: VecDeque::new(), in_flight: None, cache: HashMap::new(),
-            viewing: None, full: None, full_asked: None, unsaved: 0, walked: false, left_out: 0, no_decoder: None, said: None,
+            viewing: None, full: None, full_asked: None, unsaved: 0, walked: false, left_out: 0, no_decoder: None, said: None, removing: None,
             outbox: Vec::new(), generation: 1, drawn: 0, laid_out: None,
         }
     }
@@ -670,16 +689,56 @@ impl Run {
             }
             Action::ShowInFiles(press) => {
                 if let (Some(p), Some(press)) = (self.current(), press) {
-                    // Files shows a name at the top of a folder only.
-                    if !p.contains('/') {
-                        self.outbox.push(Out::ShowInFiles { name: p, press });
-                    }
+                    let mut at: Vec<String> = p.split('/').map(String::from).collect();
+                    let name = at.pop().unwrap_or_default();
+                    self.outbox.push(Out::ShowInFiles { at, name, press });
+                }
+            }
+            Action::Delete => {
+                if let (Some(p), None) = (self.current(), &self.removing) {
+                    self.removing = Some(p.clone());
+                    self.outbox.push(Out::Remove { path: p });
                 }
             }
             Action::Rescan => {
                 self.no_decoder = None;
                 self.outbox.push(Out::Walk);
             }
+        }
+    }
+
+    /// Files' answer to a delete ask: deleted (the record, its thumbnail
+    /// and its place go, and the viewer moves to the next picture), the
+    /// person said no, or why not.
+    pub fn removed(&mut self, path: &str, got: Result<bool, String>) {
+        self.generation += 1;
+        if self.removing.as_deref() == Some(path) {
+            self.removing = None;
+        }
+        match got {
+            Ok(true) => {
+                if let Some(t) = self.index.forget(path) {
+                    self.thumbs.remove(&[t]);
+                }
+                self.found.remove(path);
+                self.cache.remove(path);
+                self.queue.retain(|q| q != path);
+                if let Some(i) = self.order.iter().position(|p| p == path) {
+                    self.order.remove(i);
+                    if self.viewing == Some(i) {
+                        self.full = None;
+                        self.viewing = if self.order.is_empty() { None } else { Some(i.min(self.order.len() - 1)) };
+                    } else if let Some(v) = self.viewing.filter(|v| *v > i) {
+                        self.viewing = Some(v - 1);
+                    }
+                }
+                self.laid_out = None;
+                self.unsaved += 1;
+                self.save();
+                self.say(format!("Deleted “{}”", names::shown(file_name(path))));
+            }
+            Ok(false) => {}
+            Err(why) => self.say(format!("Not deleted: {why}")),
         }
     }
 
@@ -821,7 +880,7 @@ impl Run {
             String::new()
         };
         s.viewing = self.viewing.and_then(|i| self.order.get(i).map(|p| (i, p))).map(|(i, p)| {
-            let mut v = Viewing { index: i, count: self.order.len(), title: names::shown(file_name(p)), showable: !p.contains('/'), ..Viewing::default() };
+            let mut v = Viewing { index: i, count: self.order.len(), title: names::shown(file_name(p)), removing: self.removing.as_deref() == Some(p), ..Viewing::default() };
             let rec = self.index.records.get(p);
             let when = rec.map(|r| r.when()).unwrap_or_else(|| self.when(p));
             let said = match rec.map(|r| (r.facts.taken.is_some(), r.facts.original)) {

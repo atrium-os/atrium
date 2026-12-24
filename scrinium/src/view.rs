@@ -171,6 +171,35 @@ pub struct ScriniumView {
 }
 
 impl ScriniumView {
+    /// An app's ask to delete one file (photos.md §13): what Files itself
+    /// found, and the person's press. Only Backup can bring it back, as
+    /// Files has no trash.
+    fn remove_sheet(&self, ctx: &mut Ctx, b: &Browser, ask: &crate::browser::RemoveAsk, w: f32, h: f32) {
+        use pergola::widgets::Button;
+        let t = ctx.theme;
+        let title = TextStyle { family: font::SANS.into(), size: type_size::MD, weight: Weight::Semibold, color: t.text_primary() };
+        let body = TextStyle { weight: Weight::Regular, ..title.clone() };
+        let quiet = TextStyle { color: t.text_secondary(), size: type_size::SM, ..body.clone() };
+        let line = |ctx: &mut Ctx, y: f32, words: String, st: &TextStyle| {
+            let words = fit(&words, st.size, st.weight, w - 32.0);
+            ctx.add(Node::Text { rect: Rect::new(16.0, y, w - 32.0, 24.0), content: words, style: st.clone() });
+        };
+        line(ctx, 14.0, format!("Delete “{}”?", ask.name), &title);
+        line(ctx, 48.0, format!("{} asks to delete it from {}.", ask.app, ask.folder), &body);
+        line(ctx, 76.0, format!("{}, changed {}", crate::fs::size_text(ask.size), crate::fs::time_text(ask.mtime.max(0) as u64)), &quiet);
+        line(ctx, 104.0, "Only Backup can bring it back.".into(), &quiet);
+        if let Some(n) = &b.notice {
+            line(ctx, h - 84.0, n.text.clone(), &TextStyle { color: if n.error { t.danger_fg() } else { t.text_secondary() }, ..quiet.clone() });
+        }
+        let waiting = b.outcome.is_none();
+        let s = self.state.clone();
+        Button::secondary("Cancel").at(w - 196.0, h - 46.0).width(84.0).enabled(waiting)
+            .on_click(move || with(&s, |b| b.outcome = Some(Outcome::Cancelled))).render(ctx);
+        let s = self.state.clone();
+        Button::destructive("Delete").at(w - 100.0, h - 46.0).width(84.0).enabled(waiting)
+            .on_click(move || with(&s, |b| b.outcome = Some(Outcome::Remove))).render(ctx);
+    }
+
     pub fn new(state: Mutable<Browser>, field: Mutable<TextEdit>, scroll: Mutable<ScrollState>, size: Mutable<(f32, f32)>) -> Self {
         // Every reactive cell is a sibling of `state` so it trips the app's
         // dirty flag and repaints cleanly without stale frames.
@@ -930,6 +959,10 @@ impl View for ScriniumView {
             let state = self.state.clone();
             Button::secondary("Close").at(w - 92.0, h - 46.0).width(76.0)
                 .on_click(move || with(&state, |b| b.outcome = Some(Outcome::Cancelled))).render(ctx);
+            return;
+        }
+        if let Some(ask) = &b.remove_ask {
+            self.remove_sheet(ctx, &b, ask, w, h);
             return;
         }
         if let Some((name, versions)) = &b.versions {
@@ -2805,7 +2838,7 @@ impl ScriniumView {
                 (format!("“{name}” {into}"), t.text_primary())
             }
             (_, Err(e), _) => (e.clone(), t.text_tertiary()),
-            (_, Ok(Outcome::Cancelled | Outcome::WorkbookVersion { .. } | Outcome::RecentWorkbook { .. }), _) => (String::new(), t.text_tertiary()),
+            (_, Ok(Outcome::Cancelled | Outcome::Remove | Outcome::WorkbookVersion { .. } | Outcome::RecentWorkbook { .. }), _) => (String::new(), t.text_tertiary()),
         };
         text(ctx, 16.0, foot + pick_foot_h() / 2.0, &fit(&msg, type_size::SM, Weight::Regular, w - 56.0 - gw - cw), type_size::SM, Weight::Regular, color);
     }

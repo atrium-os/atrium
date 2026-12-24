@@ -336,6 +336,13 @@ folder, name }` on a `picker` embed, or `pergola::files::show`.
 - One window per asking app: a second ask moves it. At most 4 such windows
   at once, across apps; past that the ask is refused.
 - Ejecting a stick is left to the Files app's own window.
+- `ShowAt { folder, at, name, press }` (2026-12-24, for Photos): the same,
+  for a file in the folder `at` below, each part a `fill_name`, fewer than
+  64; the window walks into it as the person would.
+- `Remove { folder, at, name }` (2026-12-24, photos.md §13): Files asks
+  the person in a sheet of its own whether to delete that file, showing
+  only what it found itself, and deletes only that file on the person's
+  press there. Pictures only; `scrinium/src/remove.rs`.
 
 Tests: `show_takes_a_plain_name_in_one_of_the_persons_folders` and
 `files_spends_the_parents_press_for_show_in_files_once` (limen),

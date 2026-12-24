@@ -263,6 +263,8 @@ enum ToPane {
     /// The asking app's persona (limen `ParentPersona`; `None`: Personal).
     Persona(Option<String>),
     Failed(String),
+    /// An app's Remove: the sheet asking the person.
+    Remove(scrinium::browser::RemoveAsk),
     Close,
 }
 
@@ -333,6 +335,10 @@ fn picker_pane(embed: EmbedId, app_id: String, fresco: String, places: SharedPla
                     b.set_places(list);
                 });
             }
+            Ok(ToPane::Remove(ask)) => {
+                opened = true;
+                with(&pane.state, |b| b.remove_ask = Some(ask));
+            }
             Ok(ToPane::Failed(why)) => {
                 sent = false;
                 with(&pane.state, |b| b.pick_failed(&why));
@@ -363,14 +369,21 @@ struct Embed {
     requested: bool,
     /// The new folder an app fills through us (picker `Fill`).
     fill: Option<scrinium::fill::Filler>,
+    /// The asking app's id, as limend names it.
+    app: String,
+    /// The file an app's Remove asks about, until the person answers.
+    remove: Option<scrinium::remove::Held>,
 }
+
+/// A "Show in Files" ask: the place id, the folders below it, the name.
+type Ask = (String, Vec<String>, String);
 
 /// The most "Show in Files" windows open at once, across apps.
 const SHOWN_MAX: usize = 4;
 
 /// Show `ask` (a place id, a file name) for the app running as `uid`: in
 /// its window if it has one open, else in a new one.
-fn show_in_files(shown: &mut HashMap<u32, Sender<(String, String)>>, uid: u32, persona: String, ask: (String, String),
+fn show_in_files(shown: &mut HashMap<u32, Sender<Ask>>, uid: u32, persona: String, ask: Ask,
                  fresco: &str, places: &SharedPlaces) -> Result<(), String> {
     let ask = match shown.get(&uid) {
         Some(w) => match w.send(ask) {
@@ -383,7 +396,7 @@ fn show_in_files(shown: &mut HashMap<u32, Sender<(String, String)>>, uid: u32, p
         None => ask,
     };
     // A window whose person closed it has dropped its end.
-    shown.retain(|_, w| w.send((String::new(), String::new())).is_ok());
+    shown.retain(|_, w| w.send((String::new(), Vec::new(), String::new())).is_ok());
     if shown.len() >= SHOWN_MAX {
         return Err("Too many Files windows are open".into());
     }
@@ -397,7 +410,7 @@ fn show_in_files(shown: &mut HashMap<u32, Sender<(String, String)>>, uid: u32, p
 
 /// A Files window opened by "Show in Files": the file manager, on the asked
 /// place with the file selected; a later ask moves it.
-fn shown_window(fresco: String, places: SharedPlaces, persona: String, rx: Receiver<(String, String)>) {
+fn shown_window(fresco: String, places: SharedPlaces, persona: String, rx: Receiver<Ask>) {
     let (w, h) = size_of(&env("SCRINIUM_SIZE", ""), (1280, 720));
     let win = match fresco_client::Connection::connect(&fresco).and_then(|c| Window::open_on(c, &WindowDesc::new("Files", SizeSpec::Fixed(w, h)))) {
         Ok(w) => w,
@@ -408,7 +421,7 @@ fn shown_window(fresco: String, places: SharedPlaces, persona: String, rx: Recei
     };
     let mut pane = Pane::new(win, Mode::Manager);
     with(&pane.state, |b| b.persona = persona);
-    let mut want: Option<(String, String)> = None;
+    let mut want: Option<Ask> = None;
     loop {
         if !pane.step(Duration::from_millis(100), &places, "shown") {
             break;
@@ -417,9 +430,9 @@ fn shown_window(fresco: String, places: SharedPlaces, persona: String, rx: Recei
             // An empty ask only checks that the window is still open.
             if !ask.0.is_empty() { want = Some(ask); }
         }
-        if let Some((id, name)) = want.clone() {
+        if let Some((id, at, name)) = want.clone() {
             let mut done = false;
-            with(&pane.state, |b| done = b.show(&id, &name));
+            with(&pane.state, |b| done = b.show_at(&id, &at, &name));
             if done { want = None; }
         }
         // Ejecting is the Files window's own; here it says so.
@@ -439,8 +452,26 @@ fn hand_over(child: &mut Child, embed: EmbedId, e: &mut Embed, o: Outcome, media
     use std::os::unix::fs::OpenOptionsExt;
     match o {
         Outcome::Cancelled => {
+            e.remove = None;
             let _ = child.emit(embed, ToParent::Cancelled.encode());
             Ok(())
+        }
+        Outcome::Remove => {
+            let Some(held) = e.remove.take() else {
+                let _ = child.emit(embed, picker_failure("no file was asked about").encode());
+                return Err("no file was asked about".into());
+            };
+            match scrinium::remove::delete(&held) {
+                Ok(()) => {
+                    eprintln!("scrinium: picker {embed}: deleted a file on the person's press");
+                    let _ = child.emit(embed, ToParent::Done { files: 0 }.encode());
+                    Ok(())
+                }
+                Err(why) => {
+                    let _ = child.emit(embed, picker_failure(&why).encode());
+                    Err(why)
+                }
+            }
         }
         Outcome::Files(files) => {
             // Open every one first: all or nothing.
@@ -555,6 +586,11 @@ fn hand_over(child: &mut Child, embed: EmbedId, e: &mut Embed, o: Outcome, media
 }
 
 /// The picker service: limend's `picker` provider, one pane per embed.
+/// A refusal for the app, cut to what the wire takes.
+fn picker_failure(why: &str) -> ToParent {
+    workbook_failure(why.to_string())
+}
+
 fn workbook_failure(message: String) -> ToParent {
     let mut why = String::new();
     for c in message.chars().filter(|c| !c.is_control()) {
@@ -583,7 +619,7 @@ fn serve_picker(limen_sock: String, fresco: String, places: SharedPlaces, media_
         let mut embeds: HashMap<EmbedId, Embed> = HashMap::new();
         // "Show in Files" windows, one per asking app (by uid), which a
         // later ask of that app's moves.
-        let mut shown: HashMap<u32, Sender<(String, String)>> = HashMap::new();
+        let mut shown: HashMap<u32, Sender<Ask>> = HashMap::new();
         loop {
             let ev = match child.poll(Duration::from_millis(20)) {
                 Ok(ev) => ev,
@@ -596,7 +632,7 @@ fn serve_picker(limen_sock: String, fresco: String, places: SharedPlaces, media_
                 Some(ChildEvent::Attach { embed, role, parent_app, parent_uid }) if role == "picker" => {
                     eprintln!("scrinium: picker {embed} for {parent_app} (uid {parent_uid})");
                     let (ptx, prx) = mpsc::channel();
-                    embeds.insert(embed, Embed { to_pane: ptx, parent_uid, sheets: parent_app == "org.atrium.sheets", persona_scoped: false, persona: None, recent: false, write: false, staged: None, versions: None, requested: false, fill: None });
+                    embeds.insert(embed, Embed { to_pane: ptx, parent_uid, sheets: parent_app == "org.atrium.sheets", persona_scoped: false, persona: None, recent: false, write: false, staged: None, versions: None, requested: false, fill: None, app: parent_app.clone(), remove: None });
                     let (f, pl, t) = (fresco.clone(), places.clone(), tx.clone());
                     std::thread::spawn(move || picker_pane(embed, parent_app, f, pl, prx, t));
                 }
@@ -671,7 +707,12 @@ fn serve_picker(limen_sock: String, fresco: String, places: SharedPlaces, media_
                         }
                         _ => {}
                     }
-                    if let Some(ToChild::Show { folder, name, press }) = ToChild::decode(&bytes) {
+                    let show = match ToChild::decode(&bytes) {
+                        Some(ToChild::Show { folder, name, press }) => Some((folder, Vec::new(), name, press)),
+                        Some(ToChild::ShowAt { folder, at, name, press }) => Some((folder, at, name, press)),
+                        _ => None,
+                    };
+                    if let Some((folder, at, name, press)) = show {
                         let Some(e) = embeds.get_mut(&embed) else { continue };
                         if e.requested { continue; }
                         e.requested = true;
@@ -684,7 +725,7 @@ fn serve_picker(limen_sock: String, fresco: String, places: SharedPlaces, media_
                             _ if !pressed => ToParent::Failed { why: "Show in Files needs your press".into() },
                             None => ToParent::Failed { why: "Cannot tell whose files to show".into() },
                             Some(persona) => {
-                                let ask = (Browser::shown_place(&persona, folder), name);
+                                let ask = (Browser::shown_place(&persona, folder), at, name);
                                 eprintln!("scrinium: showing a file in {} for uid {}", ask.0, e.parent_uid);
                                 match show_in_files(&mut shown, e.parent_uid, persona, ask, &fresco, &places) {
                                     Ok(()) => ToParent::Done { files: 0 },
@@ -693,6 +734,41 @@ fn serve_picker(limen_sock: String, fresco: String, places: SharedPlaces, media_
                             }
                         };
                         let _ = child.emit(embed, reply.encode());
+                        continue;
+                    }
+                    if let Some(ToChild::Remove { folder, at, name }) = ToChild::decode(&bytes) {
+                        // One ask a sheet, one sheet an app at a time.
+                        let uid = embeds.get(&embed).map(|e| e.parent_uid);
+                        let busy = embeds.iter().any(|(id, o)| *id != embed && Some(o.parent_uid) == uid && o.remove.is_some());
+                        let Some(e) = embeds.get_mut(&embed) else { continue };
+                        if e.requested { continue; }
+                        e.requested = true;
+                        let found = match (e.persona.clone(), folder) {
+                            _ if busy => Err("Files is already asking about a file of this app's".to_string()),
+                            (None, _) => Err("Cannot tell whose files these are".to_string()),
+                            // Only Pictures, for Photos' pictures (photos.md §13).
+                            (Some(persona), limen::picker::Folder::Pictures) => {
+                                let id = Browser::shown_place(&persona, folder);
+                                let root = places.lock().unwrap().list.iter().find(|p| p.id == id).map(|p| p.root.clone());
+                                match root {
+                                    Some(root) => scrinium::remove::find(&root, folder.label(), &at, &name),
+                                    None => Err(format!("{} isn't one of your places", folder.label())),
+                                }
+                            }
+                            (Some(_), _) => Err("Files deletes only in Pictures for an app".to_string()),
+                        };
+                        match found {
+                            Ok(held) => {
+                                eprintln!("scrinium: picker {embed}: asking whether to delete a file for uid {}", e.parent_uid);
+                                let ask = scrinium::browser::RemoveAsk { app: e.app.clone(), name: held.name().to_string(), folder: held.folder.clone(), size: held.size, mtime: held.mtime };
+                                e.remove = Some(held);
+                                let _ = e.to_pane.send(ToPane::Remove(ask));
+                            }
+                            Err(why) => {
+                                let _ = e.to_pane.send(ToPane::Close);
+                                let _ = child.emit(embed, picker_failure(&why).encode());
+                            }
+                        }
                         continue;
                     }
                     let message = match ToChild::decode(&bytes) {
