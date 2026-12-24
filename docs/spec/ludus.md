@@ -687,6 +687,33 @@ product numbers; a game's frame will not be read back at all.
 RADV prints a warning into the test output, which the M2 script first
 miscounted as four tests not run; it now accepts a result on a later line.
 
+### 9.5 M3, first step: on a FreeBSD guest
+
+2026-12-24, girivs-ubuntu, a disposable amd64 FreeBSD 16.0-CURRENT guest
+under Vaahana (KVM): `ARCH=amd64 sh scripts/cloud-vm.sh test ludus`, which
+runs `scripts/ludus-guest-vm.sh`, **8 of 8**. `ludus-worker` and `ludus-yard`
+are cross-built on the host, staged with the cooked yard onto the guest's
+disk (hash checked there), and the game is run twice, 300 frames each. The
+results are those of the host runs to the fourth decimal: the ball rests at
+y = 0.4999 and, pushed, at x = 2.1927; 80 and 179 commits, each drawn; the
+device held 40,516 bytes at open and at the end.
+
+What this is not yet. The game starts its own worker, unjailed, as root in
+the guest. The worker's Vulkan is Mesa's software driver installed from
+packages (`vulkan-loader`, `mesa-devel`), a development guest's convenience
+that does not ship; the worker does not yet say which adapter it chose.
+Atrium's own Vulkan driver refuses a depth attachment on its native graphics
+path today, so the renderer cannot run on it until that grows. The base
+guest image's root is too small for those packages; the check grows a
+disposable clone first.
+
+Still owed for M3, in order: the system starting the worker in its own jail
+and handing the game its channel (the two-app jail gate in
+[fresco-rendering-stack.md](fresco-rendering-stack.md) is the pattern), a
+signed bundle with the cooked assets as the worker's read-only descriptor,
+the worker's frame shown in the game's window through frescod, input from
+Tactus, then a HUD, sound and a save.
+
 ## 10. Where it will not work
 
 - **Existing games and engines.** They are not Ludus games. Texture road.
