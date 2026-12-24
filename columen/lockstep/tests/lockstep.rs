@@ -3199,7 +3199,11 @@ impl World {
             assert_eq!(at.born(mem).unwrap(), s.born, "born: {ctx}");
             assert_eq!(k.zombie, s.zombie, "zombie: {ctx}");
             // A thread's own slot says whose it is, a CNode's slot and
-            // the kernel's own slot of either say nothing.
+            // the kernel's own slot of either say nothing. A frame
+            // slot's bit for "a thread's message buffer" anywhere
+            // but in that thread's buffer slot is a fault here and
+            // fails the run (review of C-IPC-3): a path that copied
+            // the slot's word whole into a CNode is found at once.
             assert_eq!(
                 at.holder(mem, KEYS).unwrap(),
                 (matches!(kind, Kind::Thread | Kind::IrqHandler) && index != S::PARK_INDEX)
