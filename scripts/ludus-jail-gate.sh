@@ -20,6 +20,38 @@ kit=${1:?usage: ludus-jail-gate.sh ABSOLUTE_KIT_DIRECTORY}
 case "$kit" in /*) ;; *) exit 2;; esac
 cd "$kit"
 . ./gate.sh
+# However the gate ends, it stops the daemons it started and says so when
+# it ends before its last line: a command that fails under `set -e` would
+# otherwise leave them running with nothing printed, and timeout(1), which
+# waits for every descendant, would sit on them until its limit.
+started=
+work=
+broker_pid=
+ended=0
+finish() {
+    status=$?
+    trap - EXIT
+    [ -z "$broker_pid" ] || kill "$broker_pid" 2>/dev/null || true
+    for name in $started; do
+        pkill -x "$name" 2>/dev/null || true
+    done
+    [ -z "$work" ] || rm -rf "$work"
+    if [ "$ended" = 0 ]; then
+        echo "  FAIL the gate stopped early with status $status"
+        echo "ludus-jails: stopped early"
+        exit 1
+    fi
+    exit "$status"
+}
+trap finish EXIT
+# An abort has said why and printed the count; it is not an early stop.
+gate_abort() {
+    bad "$*"
+    GATE_EXPECT=0
+    ended=1
+    gate_end || true
+    exit 1
+}
 show=0
 [ -x bin/frescod ] && [ "${LUDUS_GATE_SHOW:-0}" = 1 ] && show=1
 # With LUDUS_GATE_LAUNCH=1 and bin/limend in the kit, a third game is then
@@ -83,6 +115,7 @@ if [ "${LUDUS_GATE_DISPOSABLE:-0}" = 1 ] && [ "$(id -u)" = 0 ]; then
             FRESCOD_ACTIVATION_SOCK="$display/activation.sock" FRESCOD_INPUT_SOCK="$display/inject.sock" FRESCOD_DEV_CAPS=all \
             FRESCOD_INJECT_ACTIVATION=1 FRESCOD_ACTIVATION_UIDS=0 FRESCOD_SLOT_UIDS=0,$limen_uid \
             daemon -f -o "$display/frescod.log" "$kit/bin/frescod" </dev/null >/dev/null 2>&1 3>&-)
+        started="$started frescod"
         waited=0
         while [ ! -S /atrium/sockets/fresco/fresco.sock ] && [ "$waited" -lt 60 ]; do
             sleep 1
@@ -103,6 +136,7 @@ if [ "${LUDUS_GATE_DISPOSABLE:-0}" = 1 ] && [ "$(id -u)" = 0 ]; then
         # Detached from this shell's descriptors, or the session that ran the
         # gate would not end while the broker lives.
         daemon -f -o /var/log/atrium/portcullisd-ludus.log /usr/local/bin/portcullisd </dev/null >/dev/null 2>&1 3>&-
+        started="$started portcullisd"
         waited=0
         while [ ! -S /atrium/sockets/portcullis/portcullis.sock ] && [ "$waited" -lt 20 ]; do
             sleep 1
@@ -146,7 +180,6 @@ output=$(mktemp -d /root/ludus-jail-gate.XXXXXXXX)
 echo "LUDUS_JAIL_EVIDENCE=$output"
 mkdir -m 700 "$output/install"
 work=$(mktemp -d /root/ludus-jail-install.XXXXXXXX)
-trap 'rm -rf "$work"' EXIT
 umask 022
 
 # A development publisher that exists only on this disposable guest.
@@ -185,7 +218,8 @@ MANIFEST
 seal() { # tree id entry kit-binary
     portcullis launch --dry-run "$1" >"$output/install/$2-jail-config.txt"
     opifex pack "$1" --sign "$private_key" >"$output/install/$2-pack.txt" 2>&1
-    opifex install "$1" >"$output/install/$2-install.txt" 2>&1
+    opifex install "$1" >"$output/install/$2-install.txt" 2>&1 ||
+        gate_abort "opifex would not install $2: $(tail -1 "$output/install/$2-install.txt")"
     test -s "/var/lib/atrium/apps/$2/content.index"
     cmp "/var/lib/atrium/apps/$2/bin/$3" "$kit/bin/$4"
 }
@@ -224,7 +258,6 @@ seal "$tree" "$worker" ludus-worker ludus-worker
 
 gpu=org.atrium.aqueduct.gpu
 gpu_socket=/atrium/sockets/aqueduct-gpu/aqueduct-gpu.sock
-broker_pid=
 if [ "$own" = 1 ]; then
     # The executor each client of the broker gets: the driver's host
     # program under its worker name, with the shader compiler beside it.
@@ -233,6 +266,9 @@ if [ "$own" = 1 ]; then
     install -m 0755 bin/aqueduct-gpu-host "$tree/bin/aqueduct-gpu-worker"
     install -m 0755 bin/atrium-spv-compile "$tree/bin/atrium-spv-compile"
     manifest "$tree" "$gpu" "GPU executor (one per app)" aqueduct-gpu-worker 1G
+    # Opifex installs no program a manifest does not name.
+    awk '{ print } /^entry = / { print "commands = [\"bin/atrium-spv-compile\"]" }' "$tree/atrium.toml" >"$tree/atrium.toml.new" &&
+        mv "$tree/atrium.toml.new" "$tree/atrium.toml"
     printf '\n[resources.pool]\nweight = 1.0\nfloor = "64M"\n' >>"$tree/atrium.toml"
     seal "$tree" "$gpu" aqueduct-gpu-worker aqueduct-gpu-host
     cmp "/var/lib/atrium/apps/$gpu/bin/atrium-spv-compile" "$kit/bin/atrium-spv-compile" ||
@@ -313,7 +349,6 @@ POLICY
         AQUEDUCT_GPU_WORKER_APP="$gpu" /usr/local/libexec/ludus-gate/aqueduct-gpu-broker \
         --transport broker --socket "$gpu_socket" </dev/null >"$output/gpu-broker.log" 2>&1 3>&- &
     broker_pid=$!
-    trap 'kill "$broker_pid" 2>/dev/null || true; rm -rf "$work"' EXIT
     tries=0
     until [ -S "$gpu_socket" ] && grep -Fq 'broker: listening on ' "$output/gpu-broker.log"; do
         tries=$((tries + 1))
@@ -414,6 +449,7 @@ POLICY
     install -o root -g wheel -m 0755 bin/limend /usr/local/libexec/ludus-gate/limend
     install -d -o _limen -g _limen -m 0755 /atrium/sockets/limen
     rm -f /atrium/sockets/limen/limend.sock
+    started="$started limend"
     daemon -f -u _limen -o "$display/limend.log" /usr/bin/env \
         LIMEN_SOCKET=/atrium/sockets/limen/limend.sock LIMEN_FRESCOD_ACTIVATION="$display/activation.sock" \
         /usr/local/libexec/ludus-gate/limend </dev/null >/dev/null 2>&1 3>&-
@@ -446,8 +482,10 @@ POLICY
         chmod 644 "$display/audio-grants"
         rm -f "$mix" /atrium/sockets/audio/audio.sock /atrium/sockets/lyrad/lyrad.sock
         install -o _lyra -g _lyra -m 0644 /dev/null "$mix"
+    started="$started lyrad"
         daemon -f -u _lyra -o "$display/lyrad.log" /usr/bin/env LYRA_DUMP="$mix" \
             /usr/local/libexec/ludus-gate/lyrad --serve </dev/null >/dev/null 2>&1 3>&-
+    started="$started choragusd"
         daemon -f -u _choragus -o "$display/choragusd.log" /usr/local/libexec/ludus-gate/choragusd \
             --daemon /atrium/sockets/audio/audio.sock /atrium/sockets/lyrad/lyrad.sock \
             --grants "$display/audio-grants" --app-registry /var/run/atrium/app-registry \
@@ -570,4 +608,5 @@ fi
 ps -axo jid,uid,ruid,ucomm >"$output/processes-after.txt"
 check "no scene worker, executor or game is left" 0 "$(awk '$4 == "ludus-worker" || $4 == "yard" || $4 == "aqueduct-gpu-worker"' "$output/processes-after.txt" | wc -l | tr -d ' ')"
 cp "$kit/inventory.txt" "$output/" 2>/dev/null || true
+ended=1
 gate_end
