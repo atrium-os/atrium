@@ -4686,6 +4686,9 @@ Kernel spec §4.3a, core spec §4j.
   comes from the other core), `receive-unbound`. Smoke boot 214 checks. (The
   count the script declared had stood at 209 while 211 ran; the script only
   fails when fewer run than declared. It is right again.)
+- Under KVM (79458998, the box, three runs, 214 of 214 each, load 1 to 3;
+  `committed-79458998/`): the three cases pass in every run, the signal that
+  ends the receive coming from the other core.
 
 ## 11. How it is checked
 
