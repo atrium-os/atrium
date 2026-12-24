@@ -25,7 +25,7 @@ use std::collections::BTreeSet;
 
 use bevy_app::{App, FixedUpdate, PostUpdate};
 use bevy_ecs::prelude::*;
-use bevy_math::{Mat4, Quat, Vec3};
+use bevy_math::{Mat3, Mat4, Quat, Vec3};
 use bevy_time::{Fixed, Time, TimePlugin, TimeUpdateStrategy};
 use bevy_transform::components::Transform;
 use ludus_scene::{Camera, Placement};
@@ -37,8 +37,8 @@ pub use physics::{Body, Physics};
 
 /// What a game needs in scope.
 pub mod prelude {
-    pub use crate::{Body, Button, Clock, Drawn, Game, Input, Physics, Simulate, View};
-    pub use bevy_app::{App, FixedUpdate, Update};
+    pub use crate::{Body, Button, Clock, Draw, Drawn, Game, Input, Physics, Simulate, View};
+    pub use bevy_app::{App, FixedUpdate, PostUpdate, Update};
     pub use bevy_ecs::prelude::*;
     pub use bevy_math::{Quat, Vec3};
     pub use bevy_time::{Fixed, Time};
@@ -122,6 +122,19 @@ pub struct View {
     pub aspect: f32,
 }
 impl View {
+    /// This view moved to `eye` and turned to look at `target`, level with
+    /// the ground (+y up). Looking straight up or down has no level
+    /// direction, so there the view keeps the turn it had.
+    pub fn looking_at(self, eye: Vec3, target: Vec3) -> Self {
+        let forward = (target - eye).normalize_or_zero();
+        let right = forward.cross(Vec3::Y).normalize_or_zero();
+        if forward == Vec3::ZERO || right == Vec3::ZERO {
+            return Self { origin: eye, ..self };
+        }
+        let up = right.cross(forward);
+        Self { origin: eye, rotation: Quat::from_mat3(&Mat3::from_cols(right, up, -forward)), ..self }
+    }
+
     /// The image plane one metre in front of the eye.
     fn camera(&self) -> Camera {
         let (right, up, forward) = (self.rotation * Vec3::X, self.rotation * Vec3::Y, self.rotation * Vec3::NEG_Z);
@@ -322,5 +335,31 @@ impl Game {
             Some(link) => link.scene.quit(),
             None => Err(ludus_scene::Error::Protocol("the scene is already gone")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_view_turned_to_a_target_looks_at_it_and_stays_level() {
+        let view = View { origin: Vec3::ZERO, rotation: Quat::IDENTITY, field_of_view: 1.0, aspect: 1.5 };
+        let (eye, target) = (Vec3::new(2.0, 4.0, 9.0), Vec3::new(-3.0, 0.5, 1.0));
+        let turned = view.looking_at(eye, target);
+        assert_eq!(turned.origin, eye);
+        let forward = turned.rotation * Vec3::NEG_Z;
+        assert!(forward.distance((target - eye).normalize()) < 1e-5, "{forward}");
+        // Level: the view's right has no height, and its up leans upward.
+        assert!((turned.rotation * Vec3::X).y.abs() < 1e-6);
+        assert!((turned.rotation * Vec3::Y).y > 0.0);
+        assert!((turned.field_of_view, turned.aspect) == (1.0, 1.5));
+        // The centre of the image plane is on the line to the target.
+        let camera = turned.camera();
+        let centre = Vec3::from(camera.lower_left) + Vec3::from(camera.horizontal) / 2.0 + Vec3::from(camera.vertical) / 2.0;
+        assert!((centre - eye).normalize().distance(forward) < 1e-5);
+        // Straight down has no level direction: the turn is kept.
+        let down = turned.looking_at(eye, eye - Vec3::Y);
+        assert_eq!((down.origin, down.rotation), (eye, turned.rotation));
     }
 }
