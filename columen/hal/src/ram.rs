@@ -37,6 +37,11 @@ pub struct Ram<W> {
     free: Free,
     /// A range that is read and never written again.
     sealed: Option<(u64, u64)>,
+    /// How many words were zeroed so far, for a test image to tell
+    /// a long hold of the lock that was the kernel's work from one
+    /// that was not (review finding C-T-11).
+    #[cfg(feature = "measure")]
+    zeroed: u64,
 }
 
 impl<W: Words> Ram<W> {
@@ -48,7 +53,15 @@ impl<W: Words> Ram<W> {
             words,
             free,
             sealed: None,
+            #[cfg(feature = "measure")]
+            zeroed: 0,
         }
+    }
+
+    /// How many words this memory has zeroed since boot.
+    #[cfg(feature = "measure")]
+    pub const fn zeroed(&self) -> u64 {
+        self.zeroed
     }
 
     /// From now on, refuse every store and zeroing that touches
@@ -97,6 +110,10 @@ impl<W: Words> Mem for Ram<W> {
         }
         // The whole range is in one free range, or nothing is written.
         self.writable(from, words)?;
+        #[cfg(feature = "measure")]
+        {
+            self.zeroed = self.zeroed.wrapping_add(words);
+        }
         for n in 0..words {
             let at = n
                 .checked_mul(8)

@@ -1558,6 +1558,22 @@ mod test {
             [status, fault.code, fault.error],
         );
 
+        // The largest frame a `Retype` makes, 2 MiB: the most memory
+        // one call has the kernel zero with its lock held, for the
+        // test image to measure (review finding C-T-11).
+        let made = kernel.call(
+            block,
+            Method::UntypedRetype,
+            &[u64::from(ObjectType::Frame.raw()), 21, to],
+        );
+        let gone = kernel.call(root, Method::CNodeDelete, &[u64::from(free)]);
+        result(
+            kernel,
+            "retype-largest-frame",
+            ok(made) && ok(gone),
+            [made, gone, 0],
+        );
+
         // The kernel sends the program on only into the program's
         // own code: naming the stack is a trap number that is none,
         // and what was said before is what that fault goes on from.
