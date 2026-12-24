@@ -25,7 +25,7 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin columen-smoke 207
+gate_begin columen-smoke 209
 
 ACCEL="${COLUMEN_ACCEL:-}"
 if [ -z "$ACCEL" ]; then
@@ -267,7 +267,7 @@ for name in call processors-run no-such-trap call-with-trap-flag user-single-ste
     expect-outside-code second-core-runs second-core-stopped second-core-again signal-then-wait \
     same-core-yield-wait other-core-waits wait-for-other-core wait-times-out rate-page-read rate-page-not-written rate-page-kernels-own wait-deadline-passed \
     signal-before-deadline other-core-times-out budget-ends other-core-budget call-answered long-call-answered capability-each-way buffer-taken-back message-nobody-there other-core-call-answered \
-    fault-mended fault-never-answered fault-nowhere fault-thread-ended other-core-fault-mended other-core-fault-never-answered other-core-fault-thread-ended fault-capability-deleted endpoint-deleted notification-deleted \
+    fault-mended fault-never-answered fault-nowhere fault-moved-past fault-thread-ended other-core-fault-mended other-core-fault-never-answered other-core-fault-moved-past other-core-fault-thread-ended fault-capability-deleted endpoint-deleted notification-deleted \
     last-call; do
     check "the program's entry: $name" 1 "$(has "^COLUMEN-TEST $name ok\$")"
 done

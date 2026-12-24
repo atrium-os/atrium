@@ -467,7 +467,8 @@ mod test {
     // word, where nothing is mapped until whoever hears of the fault
     // maps something, counts 256 for having gone on, and runs an
     // instruction that is none, which nobody can mend: what comes
-    // after it is never run.
+    // after it is run only if whoever hears of that fault moves the
+    // thread past it. Then it counts 65536 and waits for good.
     core::arch::global_asm!(
         ".global columen_test_faults",
         "columen_test_faults:",
@@ -484,7 +485,11 @@ mod test {
         "ud2",
         "lock add qword ptr [rcx], 0x10000",
         "2:",
-        "pause",
+        "mov eax, 5",
+        "mov rdi, [rsp + 8]",
+        "xor esi, esi",
+        "mov r10, -1",
+        "call qword ptr [rsp]",
         "jmp 2b",
     );
     // An interrupt instruction for each number, four bytes each:
@@ -2516,6 +2521,27 @@ mod test {
             use columen_abi::{fault, Fault, MessageInfo, Rights, FAULT_REPORT};
             let (told, mine) = (free.wrapping_add(5), free.wrapping_add(6));
             const BADGE: u64 = 0x51;
+            // This thread's own message buffer, mapped where it can
+            // look: a thread's registers are read and written there.
+            let own = slot(What::Thread).map_or(0, |(slot, _)| slot);
+            let buffer = free.wrapping_add(7);
+            let image = |n: u16| {
+                let word = u64::from(columen_abi::buffer::MESSAGE.wrapping_add(n));
+                place.wrapping_add(word.wrapping_mul(8))
+            };
+            let buffered = [
+                kernel.call(
+                    block,
+                    Method::UntypedRetype,
+                    &[u64::from(ObjectType::Frame.raw()), 12, at(buffer)],
+                ),
+                kernel.call(
+                    buffer,
+                    Method::FrameMap,
+                    &[at(space), place | u64::from(Access::Write.raw()), NO_SLOT],
+                ),
+                kernel.call(own, Method::ThreadSetIpcBuffer, &[at(buffer)]),
+            ];
             let minted = kernel.call(
                 root,
                 Method::CNodeMint,
@@ -2613,6 +2639,50 @@ mod test {
                         [third[0], third[2], third[7]],
                     );
                 }
+                // The handler moves the thread on (kernel spec
+                // §4.3b). On this core it holds the fault already;
+                // on the other the thread, suspended at its
+                // instruction, is resumed and heard of once more.
+                // Its registers are read into this thread's buffer,
+                // the instruction's address is moved past the two
+                // bytes, they are written back, and the fault is
+                // answered: the thread counts what comes after.
+                let held = if alone {
+                    [0, BADGE, 0, second[3]]
+                } else {
+                    let resumed = kernel.method(thread, Method::ThreadResume);
+                    let again = kernel.heard(Trap::Recv, (door, reply), until);
+                    [resumed | again[0], again[1], 0, again[3]]
+                };
+                let got = kernel.method(thread, Method::ThreadReadRegisters);
+                let was = read(image(16));
+                write(image(16), was.wrapping_add(2));
+                let put = kernel.method(thread, Method::ThreadWriteRegisters);
+                let answered = kernel.message(Trap::ReplyRecv, (reply, door), [0, 0], 0)[0];
+                let before = count.load(Ordering::Relaxed);
+                yields(kernel);
+                let (went_on, counted) = if before == 0x1_0101 {
+                    (true, before)
+                } else {
+                    moves(&count, before)
+                };
+                result(
+                    kernel,
+                    if alone {
+                        "fault-moved-past"
+                    } else {
+                        "other-core-fault-moved-past"
+                    },
+                    buffered == [0; 3]
+                        && held[..2] == [0, BADGE]
+                        && got == 0
+                        && was == held[3]
+                        && put == 0
+                        && answered == columen_abi::REPLIED | error(Error::NotReady)
+                        && went_on
+                        && counted == 0x1_0101,
+                    [got | put << 8, was, counted],
+                );
                 let after = count.load(Ordering::Relaxed);
                 let ended = end(kernel);
                 let unmapped = kernel.call(root, Method::CNodeDelete, &[u64::from(mine)]);
@@ -2623,12 +2693,20 @@ mod test {
                     } else {
                         "other-core-fault-thread-ended"
                     },
-                    after == 0x101 && ended && unmapped == 0,
+                    after == 0x1_0101 && ended && unmapped == 0,
                     [after, unmapped, 0],
                 );
             }
-            let gone = kernel.call(root, Method::CNodeDelete, &[u64::from(told)]);
-            result(kernel, "fault-capability-deleted", gone == 0, [gone, 0, 0]);
+            let gone = [
+                kernel.call(root, Method::CNodeDelete, &[u64::from(told)]),
+                kernel.call(root, Method::CNodeDelete, &[u64::from(buffer)]),
+            ];
+            result(
+                kernel,
+                "fault-capability-deleted",
+                gone == [0, 0],
+                [gone[0], gone[1], 0],
+            );
         }
         let gone = [
             kernel.call(root, Method::CNodeDelete, &[u64::from(door)]),
