@@ -4076,13 +4076,27 @@ layer gives it the time and one timer for each core.
   short shift: 5 of 5 found on the host. Under KVM on the box at d7048a0, with
   Vaahana e8890b1: the boot test 178 of 178 three times, the page read and the
   write refused in each, no command to a unit waited for room, and the longest
-  hold of the first measured group 286,220 / 164,252 / 150,040 counts. **Not in it:** the kernel writing the page
-  again. A sealed frame is never written, which is right until the counter can
-  jump; the suspend step (C-T-8) has to replace the frame by one the kernel keeps
-  a way to write, and the version word is there for that day, so no reader changes.
-  The reviewer wants that frame now, before anything depends on the sealed one
-  (C-T-10, Medium, open): a kernel-owned frame of its own kind, mapped to be read
-  only, not from an untyped.
+  hold of the first measured group 286,220 / 164,252 / 150,040 counts. **The page is the kernel's own (C-T-10, built
+  2026-12-24).** It was a sealed frame of the first cell's memory at first; a sealed
+  frame is never written, so the day the counter can jump the page and every
+  program's mapping of it would have had to be made anew. Now it is a frame of its
+  own kind, *published*: made at boot of a page the kernel took for itself and of no
+  untyped object (`Boot::published`), marked in its header under the header's
+  self-check, with one capability in the root CNode that reads and revokes and no
+  more. `Map` of it to be written or run, or into a DMA domain, is `WrongKind`
+  whatever rights the capability has, and so are `Seal` and `SetTrapPage`; nothing
+  is made of it. Copies are revoked like any; with its last capability the mappings
+  go and the object with them, the memory goes to nobody, and the kernel publishes
+  nothing after that. The kernel alone writes it (`Kernel::publish`): the version
+  made odd, the words, the version two more than it was. The model has the same
+  object (`State::with_published`, `publish`), the two are walked side by side
+  (`a_published_page_is_read_and_nothing_else_in_both`), and the boot test's program
+  asks for a writable mapping and for a seal and is refused both. Planted in the
+  kernel's code: each of the three refusals weakened or gone, the version left odd,
+  a word too many let in, the capability made with every right, the mark never set,
+  the mark left out of the self-check: 10 of 10 found. **Not in it:** a caller of
+  `publish` after boot. That is the suspend step's (C-T-8), which now needs no new
+  page and no change to a reader.
 - **Not built:** `Recv`/`Call`
   deadlines (no such traps yet). A timer for a processor without TSC-deadline
   (review finding C-T-7; built since, §10z). The kernel's time as counter
