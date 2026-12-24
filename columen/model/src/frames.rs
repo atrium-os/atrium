@@ -493,6 +493,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if fcap.kind != Kind::Frame || gcap.kind != Kind::ExecGrant {
             return Err(Error::WrongKind);
         }
+        // A page the kernel publishes is never run, so nothing vouches
+        // for it, whatever rights the capabilities have.
+        if self.obj(fcap.obj)?.published {
+            return Err(Error::WrongKind);
+        }
         if !fcap.rights.contains(Rights::READ)
             || !gcap.rights.contains(Rights::READ)
             || gcap.bound.is_some()

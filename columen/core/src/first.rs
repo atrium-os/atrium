@@ -65,6 +65,11 @@ impl<M: Mem> Kernel<M> {
         if cap.kind != ObjectType::Frame || cap.device.is_some() {
             return Err(Error::WrongKind.into());
         }
+        // The page the kernel publishes is written by the kernel's
+        // own step and by nothing a caller names, this included.
+        if cap.object.is_published(&self.mem)? {
+            return Err(Error::WrongKind.into());
+        }
         if !has(cap.rights, Rights::READ.union(Rights::WRITE)) {
             return Err(Error::NoRights.into());
         }
@@ -222,7 +227,7 @@ mod tests {
 
     const BASE: u64 = 0x10_0000;
     const KEYS: Keys = Keys::new(0x1357_9bdf_0246_8ace, 0x0f1e_2d3c_4b5a_6978);
-    const WORDS: usize = 0x2_1000 / 8;
+    const WORDS: usize = 0x2_2000 / 8;
     type M = ArrayMem<WORDS>;
     const FILL: u64 = 0x5a5a_5a5a_5a5a_5a5a;
 
@@ -231,7 +236,7 @@ mod tests {
     const SPACE: u32 = 5;
     const TABLES: u32 = 6;
     const COPY: u32 = 10;
-    const SCHED: u32 = 11;
+    const SCHED: u32 = 13;
     const AT: u64 = 0x40_0000;
 
     /// A machine whose threads may have any registers but those
@@ -304,7 +309,10 @@ mod tests {
             cores: None,
             kernel_half: None,
             irq_control: None,
-            published: None,
+            published: Some(crate::Published {
+                header: at(0x2_08c0),
+                page: at(0x2_1000),
+            }),
             groups: None,
             owned: &[],
             more: &[],
@@ -387,6 +395,16 @@ mod tests {
             assert_eq!(World::refused(w.k.write_frame(&first, slot, 0, 7)), why);
             assert_eq!(*w.k.mem(), before, "{why:?}");
         };
+        // The page the kernel publishes: not this way either.
+        let published = (1..16u32)
+            .map(|index| w.name(index))
+            .find(|name| {
+                let at = w.k.slot(*name).unwrap();
+                let cap = w.k.cap(at).unwrap();
+                cap.is_some_and(|c| c.object.is_published(w.k.mem()) == Ok(true))
+            })
+            .unwrap();
+        refused(&mut w, published, Error::WrongKind);
         // No capability, and capabilities to other things.
         refused(&mut w, copy, Error::EmptySlot);
         let none = SlotName {

@@ -328,4 +328,10 @@ refused by the decoder without stopping the pictures after them (one mid-session
 counts when it saves its index), `photos list`, Delete through Files' sheet
 removing only that file, a revoke turning Files' sheet into a refusal
 (AppHolds no, in portcullisd's log) and the next launch refused, and Work's instance seeing only
-Work's Pictures. Written; not yet run.
+Work's Pictures. Every launch goes through the person's grant (never
+`--no-prompt`, which grants the whole manifest); a persona added to the
+policy file reaches portcullisd by `portcullis daemon reload`. Passed 41/41
+on the Ubuntu box (amd64, 2026-12-24); the first run found only check-script
+faults (the bypass let the launch after a revoke start, the jail has no
+shell for the write probe, a quoting slip, and the decode order varies, so
+one or both refusals are asked again).

@@ -822,6 +822,7 @@ allowed_system_uids = [
 allowed_system_gids = [
     65055,   # _fasti
     65062,   # _album
+    65064,   # _horreum
     65056,   # _imagedec
     65061,   # _archivedec
     65063,   # _contactsdec

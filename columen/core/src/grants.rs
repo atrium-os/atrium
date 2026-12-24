@@ -38,6 +38,11 @@ impl<M: Mem> Kernel<M> {
         if fcap.kind != ObjectType::Frame || gcap.kind != ObjectType::ExecGrant {
             return Err(Error::WrongKind.into());
         }
+        // A page the kernel publishes is never run, so nothing vouches
+        // for it, whatever rights the capabilities have.
+        if fcap.object.is_published(&self.mem)? {
+            return Err(Error::WrongKind.into());
+        }
         if !has(fcap.rights, Rights::READ)
             || !has(gcap.rights, Rights::READ)
             || gs.grant(&self.mem)?.is_some()

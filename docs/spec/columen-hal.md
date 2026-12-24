@@ -4094,7 +4094,12 @@ layer gives it the time and one timer for each core.
   asks for a writable mapping and for a seal and is refused both. Planted in the
   kernel's code: each of the three refusals weakened or gone, the version left odd,
   a word too many let in, the capability made with every right, the mark never set,
-  the mark left out of the self-check: 10 of 10 found. **Not in it:** a caller of
+  the mark left out of the self-check: 10 of 10 found. Under KVM on the box at
+  1af4715: the boot test 179 of 179 three times. The host was busy with others' work
+  (load 9), so the timings of those runs are not to be used: one run had one hold of
+  5,001,348 counts in the first measured group (the others 227,303 and 125,883), and
+  one run had a timer a little early in four of its five boots (by 29,149 counts at
+  most, under the bound). To be measured again on a quiet host. **Not in it:** a caller of
   `publish` after boot. That is the suspend step's (C-T-8), which now needs no new
   page and no change to a reader.
 - **Not built:** `Recv`/`Call`

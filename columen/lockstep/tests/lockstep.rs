@@ -13351,6 +13351,10 @@ fn a_published_page_is_read_and_nothing_else_in_both() {
         w.apply(&Op::SetTrapPage(space, slot, false)),
         Err("WrongKind")
     );
+    assert_eq!(
+        w.apply(&Op::Endorse(slot, grant, at(third, 7))),
+        Err("WrongKind")
+    );
     let domain_last = object(&w, at(second, 6));
     assert_eq!(
         w.apply(&Op::Map(slot, domain, domain_last, Access::Read, None)),

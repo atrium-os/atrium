@@ -1519,6 +1519,7 @@ fn a_published_page_is_read_and_nothing_else() {
         s.set_trap_page(root(SPACE), at, false),
         Err(Error::WrongKind)
     );
+    assert_eq!(s.endorse(at, root(GRANT), root(8)), Err(Error::WrongKind));
     // Read, in two spaces through two capabilities.
     ok(s.map(at, root(SPACE), Access::Read, None));
     ok(s.copy(at, root(7), Rights::READ));
