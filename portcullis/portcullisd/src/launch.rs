@@ -1761,6 +1761,13 @@ pub fn full_teardown(jail_path: &Path, jail_name: Option<&str>) -> bool {
         let _ = portcullisd::jaild_jail::remove(n);
     }
     let mut left = portcullis_mounts::converge(&[jail_path], portcullis_mounts::Force::No);
+    if let Some(m) = left.first() {
+        // Name what holds it: nothing should, once the console went first.
+        if let Ok(o) = Command::new("fstat").arg("-f").arg(m).stderr(Stdio::null()).output() {
+            let t = String::from_utf8_lossy(&o.stdout);
+            eprintln!("portcullisd: BUG? {} held after the jails went:\n{}", m.display(), t.lines().take(8).collect::<Vec<_>>().join("\n"));
+        }
+    }
     // A process that was in the jail can still hold the root for a moment
     // after the jail is gone (a console's shell being reaped): retry briefly
     // before calling a mount a survivor.

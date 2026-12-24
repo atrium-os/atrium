@@ -282,9 +282,13 @@ check "/atrium is a tmpfs in the app's jail" "1" "$(V "mount -p | awk '\$2 == \"
 SJ=$(echo $STAY | tr . _)
 echo "  jls: $(V "jls -n -j $SJ allow.mount allow.nomount enforce_statfs; jls -n -j con-$SJ allow.mount allow.nomount enforce_statfs" | tr '\n' ' ')"
 V "mkdir -p /var/lib/atrium/jails/$STAY/mount-test/x && cp /rescue/mount /var/lib/atrium/jails/$STAY/mount-test/mount"
+echo "  per-file-system bits: $(V "jls -n -j $SJ | tr ' ' '\n' | grep '^allow.mount'" | tr '\n' ' ')"
 for J in $SJ con-$SJ; do
-  M=$(V "jexec $J /mount-test/mount -t tmpfs tmpfs /mount-test/x 2>&1; echo rc=\$?" | tr '\n' ' ')
-  case "$M" in *"rc=0"*) bad "root in $J mounted a tmpfs: $M"; V "umount /var/lib/atrium/jails/$STAY/mount-test/x" ;; *"not permitted"*) ok "root in $J may not mount ($M)" ;; *) bad "the mount test in $J: $M" ;; esac
+  for FS in "tmpfs tmpfs" "nullfs /mount-test" "devfs devfs"; do
+    set -- $FS
+    M=$(V "jexec $J /mount-test/mount -t $1 $2 /mount-test/x 2>&1; echo rc=\$?" | tr '\n' ' ')
+    case "$M" in *"rc=0"*) bad "root in $J mounted a $1: $M"; V "umount /var/lib/atrium/jails/$STAY/mount-test/x" ;; *"not permitted"*) ok "root in $J may not mount a $1" ;; *) bad "the $1 mount test in $J: $M" ;; esac
+  done
 done
 V "rm -rf /var/lib/atrium/jails/$STAY/mount-test"
 check "the app's jail sees only its own mounts" "2" "$(V "jls -j $SJ enforce_statfs" | tr -d ' ')"
