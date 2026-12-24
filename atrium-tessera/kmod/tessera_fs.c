@@ -13808,6 +13808,12 @@ tessera_commit_sb(struct tessera_mount *tmp_)
 	 * return 0 with a node the next SB would name never written. */
 	if (tmp_->commit_failed)
 		return (EIO);
+	/* Every commit after mount holds the flush gate: the ioctls that
+	 * change the superblock in place (SET_RK_SLOT, CLEAR_RECOVERY) rely
+	 * on it, so no commit snapshots a slot half copied. */
+	KASSERT(!tmp_->flush_mtx_init || (tmp_->flush_in_progress &&
+	    tmp_->flush_gate_owner == curthread),
+	    ("tessera_commit_sb without the flush gate"));
 	tessera_stat_sb_commits++;
 	tmp_->sb.generation++;
 	sbintime_t _sbt = TPROF_T0();

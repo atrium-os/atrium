@@ -1579,7 +1579,9 @@ Shankar chose first-boot restore with all three recommended answers of
   flush gate the commit takes: no commit sees a slot half copied, and two
   calls can't choose one empty slot. The kernel refuses a slot whose fixed
   fields aren't version 1's (no KDF, no flags, version 1, zeros after the
-  fingerprint). The disk item GK_ADOPT reads is the requesting user's own
+  fingerprint). Every commit takes that gate (the concurrent GC holds it
+  from its apply step through its commit), and `tessera_commit_sb` now
+  asserts it after mount (KASSERT, INVARIANTS kernels). The disk item GK_ADOPT reads is the requesting user's own
   (any of their personas, the disk's uuid, group 0): a Personal adoption
   may read the disk's key from Work's items. The VM check adopts one disk
   for two users.
