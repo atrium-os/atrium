@@ -4243,6 +4243,22 @@ left out as before.
   at most one early interrupt in an image, by 14,584 counts at most (about
   3 millionths of a second; the allowance is 1,074,218 counts there), none
   where the timer counts down.
+  **Judged against the wait** (the reviewer, on that rule: a fixed part of a
+  second misses a rate that is 1% off on every wait under about 24 thousandths
+  of a second). A wrong rate is early in proportion to the wait, a
+  hypervisor by an amount. So each core keeps when it set the earliest count
+  (`FLOOR_SET`) and the most by which an interrupt came early that was early
+  by more than a 1024th of what lay between (`EARLY_FAR`, `Kernel::early_far`,
+  `EARLY_PART`); the image fails when that is more than a 50000th of a second
+  (20 millionths; KVM's 3 are under it). Controls on the software machine: a
+  rate planted 1% low is found (early by 1,572,415 counts of 1,000,000,000 a
+  second, and both other processors are left out by `once_alike`, whose own
+  measurement disagrees); it would have been found by the first rule too in
+  this image, which has a wait long enough, so that the new rule is the
+  stricter one is by its arithmetic and not by this run. And the test program
+  checks the one thing that matters to a program: a wait that ends `TimedOut`
+  ends at or after its count, on its own core (`wait-times-out`) and now on
+  another (`other-core-times-out` reads the counter after the answer).
 - **Setting it.** `Machine::timer` reads the counter, takes what lies between
   now and the count that is meant, and writes `once_count`: that times the
   rate, rounded up and one more, so that the interrupt comes at the count or

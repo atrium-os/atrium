@@ -1865,11 +1865,12 @@ fn finish(local: &mut Local) -> ! {
     let early = {
         let cores = u32::try_from(local.facts.processors).unwrap_or(u32::MAX);
         local.lock().ok().map(|shared| {
-            (0..cores).fold((0u64, 0u64), |(sum, most), core| {
+            (0..cores).fold((0u64, 0u64, 0u64), |(sum, most, far), core| {
                 let k = &shared.booted.kernel;
                 (
                     sum.saturating_add(k.early(core).unwrap_or(u64::MAX)),
                     most.max(k.early_by(core).unwrap_or(u64::MAX)),
+                    far.max(k.early_far(core).unwrap_or(u64::MAX)),
                 )
             })
         })
@@ -1926,19 +1927,25 @@ fn finish(local: &mut Local) -> ! {
             }
             serial.text(" no more\n");
         }
-        if let Some((early, by)) = early {
+        if let Some((early, by, far)) = early {
             serial.text("columen: TEST ");
             serial.decimal(early);
             serial.text(" interrupts of a timer came before the count it was set for, by ");
             serial.decimal(by);
             serial.text(" counts at most\n");
-            // A hypervisor's timer may come a little early. A timer
-            // at a wrong rate comes early by a part of the wait.
-            let much = local.facts.time.map_or(0, |(hz, _)| hz / 4096);
-            if by > much {
-                serial.text("columen: TEST FAILED a timer came early by more than a 4096th of a second\n");
+            // A hypervisor's timer may come a little early, by an
+            // amount. A timer at a wrong rate comes early by a part
+            // of the wait: more than a 1024th of it and more than a
+            // 50000th of a second is that.
+            let much = local.facts.time.map_or(0, |(hz, _)| hz / 50_000);
+            if far > much {
+                serial.text("columen: TEST FAILED a timer came early by ");
+                serial.decimal(far);
+                serial.text(" counts, more than a 1024th of its wait\n");
             } else {
-                serial.text("columen: TEST no timer came early by more than a 4096th of a second\n");
+                serial.text(
+                    "columen: TEST no timer came early by more than a 1024th of its wait and a 50000th of a second\n",
+                );
             }
         }
     }

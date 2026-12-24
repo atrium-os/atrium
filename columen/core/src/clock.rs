@@ -144,6 +144,10 @@ impl<M: Mem> Links for Timers<'_, M> {
     }
 }
 
+/// The part of its wait by which a timer's interrupt may come early
+/// and be no sign of a wrong rate ([`Kernel::early_far`]).
+pub const EARLY_PART: u64 = 1024;
+
 impl<M: Mem> Kernel<M> {
     /// The count of the time counter the kernel was last told.
     #[must_use]
@@ -234,6 +238,18 @@ impl<M: Mem> Kernel<M> {
     /// A fault if there is no such core.
     pub fn early_by(&self, core: u32) -> Result<u64, Fault> {
         self.block_word(self.block(core)?, cb::EARLY_BY)
+    }
+
+    /// The same of those that came early by more than one part in
+    /// [`EARLY_PART`] of what lay between the setting of the timer
+    /// and its count: nought on a timer that runs at the rate the
+    /// kernel was told, unless a hypervisor delivers one early, which
+    /// is by a small amount whatever the wait.
+    ///
+    /// # Errors
+    /// A fault if there is no such core.
+    pub fn early_far(&self, core: u32) -> Result<u64, Fault> {
+        self.block_word(self.block(core)?, cb::EARLY_FAR)
     }
 
     fn timer_insert(&mut self, core: u32, t: Header) -> Result<(), Fault> {
@@ -355,6 +371,7 @@ impl<M: Mem> Kernel<M> {
                     let floor = self.block_word(block, cb::FLOOR)?;
                     if want != 0 && (floor == 0 || want < floor) {
                         self.set_block_word(block, cb::FLOOR, want)?;
+                        self.set_block_word(block, cb::FLOOR_SET, self.time)?;
                     }
                     hw.timer(core, want.checked_sub(1));
                 }
@@ -399,6 +416,16 @@ impl<M: Mem> Kernel<M> {
             self.set_block_word(own, cb::EARLY, early)?;
             if by > self.block_word(own, cb::EARLY_BY)? {
                 self.set_block_word(own, cb::EARLY_BY, by)?;
+            }
+            // What it was set for lay `wait` ahead when it was set
+            // (more, if it was set earlier for something later: the
+            // judgment is then the stricter one).
+            let wait = self
+                .time
+                .saturating_add(by)
+                .saturating_sub(self.block_word(own, cb::FLOOR_SET)?);
+            if by > wait / EARLY_PART && by > self.block_word(own, cb::EARLY_FAR)? {
+                self.set_block_word(own, cb::EARLY_FAR, by)?;
             }
         }
         self.set_block_word(own, cb::FLOOR, 0)?;

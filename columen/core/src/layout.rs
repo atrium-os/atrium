@@ -569,7 +569,15 @@ pub(crate) mod core_block {
     /// By how many counts the earliest of the early interrupts of
     /// the timer came before its count.
     pub(crate) const EARLY_BY: u64 = 29;
-    pub(crate) const FIRST_ENTRY: u64 = 30;
+    /// The time at which `FLOOR` was set: what lay between the two
+    /// is the wait an early interrupt is judged against.
+    pub(crate) const FLOOR_SET: u64 = 30;
+    /// By how many counts the earliest came early of those that
+    /// came early by more than a 1024th of their wait: a timer at
+    /// another rate is early in proportion to the wait, a
+    /// hypervisor's by an amount.
+    pub(crate) const EARLY_FAR: u64 = 31;
+    pub(crate) const FIRST_ENTRY: u64 = 32;
     pub(crate) const NAME_WORDS: u64 = 2;
     /// After the names, and no part of the record: for each of the
     /// core's vectors for interrupt handlers the handler that
@@ -614,7 +622,7 @@ pub(crate) mod core_block {
     const _: () = assert!(VECTOR_TURN < TIMER_ROOT && ARMED < COUNT_SCHED);
     const _: () = assert!(COUNT_SCHED + 2 == COUNT_BUDGET && SINCE < ENDLESS);
     const _: () = assert!(ENDLESS < UNCOUNTED && UNCOUNTED < FLOOR && EARLY < INTERRUPTS);
-    const _: () = assert!(INTERRUPTS < EARLY_BY && EARLY_BY < FIRST_ENTRY);
+    const _: () = assert!(INTERRUPTS < EARLY_BY && EARLY_BY < FLOOR_SET && EARLY_FAR < FIRST_ENTRY);
     // Two names for each other core fit the count.
     const _: () = assert!(super::MAX_CORES <= 64);
     const _: () = assert!(IOMMU.end() == 64 && super::MAX_CORES == 63);

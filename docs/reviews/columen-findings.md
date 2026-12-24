@@ -4105,8 +4105,17 @@ Review of 2de36fe (no High). Asked for and built:
     but is the sum bounded by the handling time?), and the
     reviewer's owed count of timer interrupts with nothing due,
     which now has fires that are meant.
-  - **The early count failed under KVM (mine, 2026-12-25; not
-    reviewed).** At eede774 two of three KVM runs counted 1 to 3
+  - **Review of ac5c6b1 (reviewer, 2026-12-25).** Interrupt
+    cost counters closed. The early rule: a floor and a part of
+    the wait, not a fixed part of a second; a plant at 1%; and
+    the image to check that no wait ends `TimedOut` before its
+    count. Built (hal spec §10z): `EARLY_FAR` against a 1024th
+    of the wait and 20 millionths of a second; the 1% plant is
+    found on the software machine, though the first rule would
+    have found it too there (a long wait); `other-core-times-out`
+    reads the counter after the answer.
+  - **The early count failed under KVM (mine, 2026-12-25;
+    reviewed, see above).** At eede774 two of three KVM runs counted 1 to 3
     early timer interrupts (TSC-deadline images only) where the
     boot test wanted none; three runs at 49fec04 had none, by
     luck. Not a wrong rate: the waiting loop read the time
