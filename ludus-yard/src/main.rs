@@ -114,6 +114,8 @@ fn hold(frame: u64) -> Result<(), String> {
     }
 }
 
+mod window;
+
 fn run() -> Result<(), String> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
@@ -150,6 +152,18 @@ fn run() -> Result<(), String> {
     }
     let need = |key: &str| options.get(key).copied().ok_or(format!("{key} is needed"));
     let bundle = PathBuf::from(need("--bundle")?);
+    // A bundle that carries `window` opens the game's own window before
+    // anything else and says its embed token, so that whoever started the
+    // game can have the scene's picture placed inside it.
+    let _window = match std::fs::read_to_string(bundle.join("window")) {
+        Ok(text) => {
+            let (window, token) = window::open(&text)?;
+            println!("window {token:032x}");
+            Some(window)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("window: {e}")),
+    };
     let frames: Option<u64> = match options.get("--frames") {
         Some(n) => Some(n.parse().map_err(|_| "--frames takes a number".to_string())?),
         None => None,

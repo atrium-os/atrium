@@ -8,6 +8,8 @@ description = "The yard: the smallest Ludus game. A cooked level, a ball the pla
 
 [dependencies]
 ludus = { path = "../ludus" }
+fresco-client = { path = "../fresco-client" }
+fresco-protocol = { path = "../fresco-protocol" }
 
 [dev-dependencies]
 atrium-fdpass = { path = "../atrium-fdpass" }

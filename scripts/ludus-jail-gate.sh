@@ -20,7 +20,10 @@ kit=${1:?usage: ludus-jail-gate.sh ABSOLUTE_KIT_DIRECTORY}
 case "$kit" in /*) ;; *) exit 2;; esac
 cd "$kit"
 . ./gate.sh
-gate_begin ludus-jails 11
+show=0
+[ -x bin/frescod ] && [ "${LUDUS_GATE_SHOW:-0}" = 1 ] && show=1
+gate_begin ludus-jails $((11 + 3 * show))
+display=/var/run/ludus-gate
 
 # A disposable guest that has the jail stack but was never given a desktop
 # seat lacks the accounts and the directories the gate uses. The host driver
@@ -45,6 +48,27 @@ if [ "${LUDUS_GATE_DISPOSABLE:-0}" = 1 ] && [ "$(id -u)" = 0 ]; then
         service "$service" start >"$kit/start-$service.log" 2>&1 || true
         sleep 2
     done
+    # For a display run, a headless compositor that draws the desktop to a
+    # picture: its client socket where app jails mount it, the rest in a
+    # root-only directory. Root stands in for Limen at its activation socket.
+    if [ "$show" = 1 ] && ! pgrep -x frescod >/dev/null 2>&1; then
+        install -d -o root -g wheel -m 0700 "$display"
+        install -d -o root -g wheel -m 0755 /atrium /atrium/sockets /atrium/sockets/fresco
+        rm -f /atrium/sockets/fresco/fresco.sock "$display"/*.sock "$display"/screen*.png
+        (cd "$display" && env FRESCOD_SPLIT=0 FRESCOD_HEADLESS_PNG="$display/screen" \
+            FRESCOD_SOCK=/atrium/sockets/fresco/fresco.sock FRESCOD_WM_SOCK="$display/wm.sock" \
+            FRESCOD_ACTIVATION_SOCK="$display/activation.sock" FRESCOD_DEV_CAPS=all \
+            FRESCOD_INJECT_ACTIVATION=1 FRESCOD_ACTIVATION_UIDS=0 \
+            daemon -f -o "$display/frescod.log" "$kit/bin/frescod" </dev/null >/dev/null 2>&1 3>&-)
+        waited=0
+        while [ ! -S /atrium/sockets/fresco/fresco.sock ] && [ "$waited" -lt 60 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+        chmod 666 /atrium/sockets/fresco/fresco.sock 2>/dev/null || true
+        PORTCULLISD_FRESCO_ACTIVATION="$display/activation.sock"
+        export PORTCULLISD_FRESCO_ACTIVATION
+    fi
     # The app launch broker, where a seat's commissioning would have it
     # running, with this guest's one person as the seat's session.
     install -d -o root -g wheel -m 0755 /atrium /atrium/sockets /atrium/sockets/portcullis \
@@ -83,6 +107,7 @@ need publishers 'test -d /etc/atrium/publishers'
 need openssl 'command -v openssl'
 need vulkan-loader 'test -f /usr/local/lib/libvulkan.so.1'
 need software-vulkan 'ls /usr/local/share/vulkan/icd.d/lvp_icd.*.json'
+[ "$show" = 0 ] || need compositor 'test -S /atrium/sockets/fresco/fresco.sock && test -S "$display/activation.sock" && pgrep -x frescod'
 for name in ludus-worker ludus-yard ludus-gate-host; do
     need "kit-$name" "file bin/$name | grep -E 'ELF 64-bit LSB.*FreeBSD'"
 done
@@ -119,7 +144,7 @@ worker=org.atrium.ludus.worker
 game_a=org.atrium.ludus.yard-a
 game_b=org.atrium.ludus.yard-b
 
-manifest() { # tree id name entry memory
+manifest() { # tree id name entry memory [graphics]
     cat >"$1/atrium.toml" <<MANIFEST
 [app]
 id = "$2"
@@ -131,6 +156,7 @@ entry = "bin/$4"
 memory = "$5"
 cpu = 100
 MANIFEST
+    [ -z "${6:-}" ] || printf '\n[capabilities]\ngraphics = "%s"\n' "$6" >>"$1/atrium.toml"
 }
 seal() { # tree id entry kit-binary
     portcullis launch --dry-run "$1" >"$output/install/$2-jail-config.txt"
@@ -171,12 +197,24 @@ for role in a b; do
     install -m 0755 bin/ludus-yard "$tree/bin/yard"
     cp -R bundle/assets "$tree/assets"
     install -m 0644 bundle/scene.ludus "$tree/scene.ludus"
-    if [ "$role" = a ]; then
+    graphics=
+    if [ "$show" = 1 ]; then
+        # Each game has a window of its own, and the two play alike up to
+        # frame 120, where both hold for the screen to be kept.
+        graphics=fresco-socket
+        if [ "$role" = a ]; then
+            printf '320 180 40 60\n' >"$tree/window"
+            printf '0 hold\n60 press right\n120 hold\n100000000 end\n' >"$tree/autoplay"
+        else
+            printf '320 180 440 60\n' >"$tree/window"
+            printf '0 hold\n60 press right\n120 hold\n150 release right\n299 hold\n300 end\n' >"$tree/autoplay"
+        fi
+    elif [ "$role" = a ]; then
         printf '0 hold\n100000000 end\n' >"$tree/autoplay"
     else
         printf '0 hold\n60 press right\n150 release right\n300 end\n' >"$tree/autoplay"
     fi
-    manifest "$tree" "$id" "Ludus yard $role" yard 256M
+    manifest "$tree" "$id" "Ludus yard $role" yard 256M "$graphics"
     seal "$tree" "$id" yard ludus-yard
 done
 ok "signed worker and two signed games installed, entries matching the kit"
@@ -206,6 +244,10 @@ ps -axo jid,uid,ruid,ucomm >"$output/processes-before.txt"
 check "no scene worker runs before the gate" 0 "$(awk '$4 == "ludus-worker"' "$output/processes-before.txt" | wc -l | tr -d ' ')"
 
 rc=0
+if [ "$show" = 1 ]; then
+    LUDUS_GATE_DISPLAY=$display
+    export LUDUS_GATE_DISPLAY
+fi
 bin/ludus-gate-host "$output/run" >"$output/supervisor.txt" 2>"$output/supervisor.err" || rc=$?
 cat "$output/supervisor.txt"
 cp /var/log/atrium/portcullisd-ludus.log /var/log/atrium/jaild.log "$output/" 2>/dev/null || true
@@ -214,13 +256,20 @@ cp /var/log/atrium/portcullisd-ludus.log /var/log/atrium/jaild.log "$output/" 2>
     tail -5 "$output"/run/*.log 2>/dev/null || true
     tail -30 /var/log/atrium/portcullisd-ludus.log 2>/dev/null || true
     tail -15 /var/log/atrium/jaild.log 2>/dev/null || true
+    [ "$show" = 0 ] || tail -30 "$display/frescod.log" 2>/dev/null || true
 }
+[ "$show" = 0 ] || cp "$display/frescod.log" "$output/" 2>/dev/null || true
 said() { grep -c "^LUDUS_GATE $1" "$output/supervisor.txt" || true; }
 check "both workers started in jails and say what they draw with" 1 "$(said 'workers ready')"
 check "four distinct jails, the expected users, a memory ceiling each" 1 "$(said 'four jails attested')"
 check "the first game was killed in mid-game" 1 "$(said 'game a killed')"
 check "the second game finished with the right result" 1 "$(said 'game b finished correctly')"
 check "every jail is gone afterwards" 1 "$(said 'all four jails are gone')"
+if [ "$show" = 1 ]; then
+    check "each scene was bound into its game's window" 1 "$(said 'both scenes bound')"
+    check "the screen was kept with both games showing" 1 "$(ls "$output/run/screen-both.png" 2>/dev/null | wc -l | tr -d ' ')"
+    check "the screen was kept after one game was killed" 1 "$(ls "$output/run/screen-after.png" 2>/dev/null | wc -l | tr -d ' ')"
+fi
 ps -axo jid,uid,ruid,ucomm >"$output/processes-after.txt"
 check "no scene worker or game is left" 0 "$(awk '$4 == "ludus-worker" || $4 == "yard"' "$output/processes-after.txt" | wc -l | tr -d ' ')"
 cp "$kit/inventory.txt" "$output/" 2>/dev/null || true

@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""Judge the screens the Ludus display gate kept (docs/spec/ludus.md §9).
+
+    ludus-screen-verdict.py RUN_DIRECTORY
+
+RUN_DIRECTORY holds screen-both.png and geometry-both.tsv (two games held at
+the same frame of the same play, each with its scene bound into its window)
+and screen-after.png and geometry-after.tsv (one game killed, the other held
+at a later frame). The last line printed is `screen ok` or `screen FAIL: why`.
+"""
+import struct
+import sys
+import zlib
+from pathlib import Path
+
+SCENE = (320, 180)
+SCENE_AT = (16, 40)
+MAX_PNG = 64 << 20
+
+
+def png(path):
+    """Decode an 8-bit RGB or RGBA, non-interlaced PNG to rows of RGB tuples."""
+    data = path.read_bytes()
+    if len(data) > MAX_PNG or data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError(f"{path.name}: not a PNG")
+    at, idat, head = 8, b"", None
+    while at + 8 <= len(data):
+        (length,), kind = struct.unpack(">I", data[at:at + 4]), data[at + 4:at + 8]
+        body = data[at + 8:at + 8 + length]
+        if kind == b"IHDR":
+            head = struct.unpack(">IIBBBBB", body)
+        elif kind == b"IDAT":
+            idat += body
+        at += 12 + length
+    if head is None:
+        raise ValueError(f"{path.name}: no header")
+    width, height, depth, colour, _, _, interlace = head
+    if depth != 8 or colour not in (2, 6) or interlace != 0:
+        raise ValueError(f"{path.name}: unsupported PNG form")
+    n = 3 if colour == 2 else 4
+    raw = zlib.decompress(idat)
+    stride = width * n
+    if len(raw) != (stride + 1) * height:
+        raise ValueError(f"{path.name}: truncated")
+    rows, prev = [], bytearray(stride)
+    for y in range(height):
+        f = raw[y * (stride + 1)]
+        line = bytearray(raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)])
+        for i in range(stride):
+            a = line[i - n] if i >= n else 0
+            b = prev[i]
+            c = prev[i - n] if i >= n else 0
+            if f == 1:
+                line[i] = (line[i] + a) & 255
+            elif f == 2:
+                line[i] = (line[i] + b) & 255
+            elif f == 3:
+                line[i] = (line[i] + ((a + b) >> 1)) & 255
+            elif f == 4:
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                line[i] = (line[i] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
+            elif f != 0:
+                raise ValueError(f"{path.name}: bad filter")
+        rows.append([tuple(line[x * n:x * n + 3]) for x in range(width)])
+        prev = line
+    return rows
+
+
+def parents(path):
+    """Origins of the windows that have a child bound into them, left to right."""
+    surfaces, bound = {}, []
+    for line in path.read_text().splitlines()[1:]:
+        f = line.split("\t")
+        if f[0] == "surface" and len(f) == 8:
+            surfaces[f[1]] = (round(float(f[4])), round(float(f[5])))
+        elif f[0] == "embed" and len(f) == 3:
+            bound.append(f[2])
+    return sorted(surfaces[p] for p in bound if p in surfaces)
+
+
+def crop(rows, origin):
+    x0, y0 = origin[0] + SCENE_AT[0], origin[1] + SCENE_AT[1]
+    if y0 + SCENE[1] > len(rows) or x0 + SCENE[0] > len(rows[0]):
+        raise ValueError(f"the scene at {x0},{y0} is off the screen")
+    return [p for row in rows[y0:y0 + SCENE[1]] for p in row[x0:x0 + SCENE[0]]]
+
+
+def differing(a, b):
+    return sum(1 for p, q in zip(a, b) if p != q)
+
+
+def main():
+    run = Path(sys.argv[1])
+    total = SCENE[0] * SCENE[1]
+    both, after = png(run / "screen-both.png"), png(run / "screen-after.png")
+    print(f"screen {len(both[0])}x{len(both)}")
+    held = parents(run / "geometry-both.tsv")
+    left = parents(run / "geometry-after.tsv")
+    print(f"windows with a scene bound: both {held}, after {left}")
+    if len(held) != 2:
+        return f"expected two games' windows with a scene bound, found {len(held)}"
+    if len(left) != 1 or left[0] != held[1]:
+        return f"after the kill only the second game's window should hold a scene, found {left}"
+    a, b = crop(both, held[0]), crop(both, held[1])
+    colours_a, colours_b = len(set(a)), len(set(b))
+    apart = differing(a, b)
+    print(f"both: colours {colours_a} and {colours_b}; pixels differing between the two scenes {apart} of {total}")
+    if min(colours_a, colours_b) < 50:
+        return "a scene on the screen is nearly one colour: not a rendered frame"
+    if apart * 200 > total:
+        return "the two games held at the same frame show different pictures"
+    gone, later = crop(after, held[0]), crop(after, held[1])
+    changed_a, changed_b = differing(a, gone), differing(b, later)
+    print(f"after: where the killed game's scene was, {changed_a} pixels changed and {len(set(gone))} colours remain; "
+          f"the other scene has {len(set(later))} colours and {changed_b} pixels moved on")
+    if changed_a * 2 < total:
+        return "the killed game's scene is still on the screen"
+    if len(set(later)) < 50 or changed_b < 200:
+        return "the surviving game's scene did not move on"
+    return None
+
+
+if __name__ == "__main__":
+    try:
+        why = main()
+    except (OSError, ValueError, IndexError, zlib.error, struct.error) as e:
+        why = str(e)
+    print("screen ok" if why is None else f"screen FAIL: {why}")
+    sys.exit(0 if why is None else 1)
