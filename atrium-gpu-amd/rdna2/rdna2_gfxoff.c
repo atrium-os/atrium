@@ -42,6 +42,39 @@
 #define RLC_SRM_CNTL_ENABLE		0x00000001u
 #define RLC_SRM_CNTL_AUTO_INCR		0x00000002u
 #define GFX_ALLOW_DELAY_MS		100	/* amdgpu's GFX_OFF_DELAY_ENABLE */
+/* SMUIO, segment 0 (yellow_carp_get_gfxoff_status): not a GC register. */
+#define SMUIO_GFX_MISC_CNTL		0x00c5
+#define SMUIO_PWR_GFXOFF_STATUS(v)	(((v) >> 1) & 3)
+
+/*
+ * GFX's power state as SMUIO reports it, readable while GFX is off: 0 in
+ * GFXOFF, 1 leaving it, 2 up, 3 entering it; -1 if SMUIO is not mapped.
+ */
+uint32_t
+rdna2_smuio_gfx_misc(struct rdna2_softc *sc)
+{
+	uint64_t byte;
+	uint32_t v;
+
+	if (!sc->ip.smuio.present ||
+	    !rdna2_reg(&sc->ip.smuio, 0, SMUIO_GFX_MISC_CNTL, &byte) ||
+	    !rdna2_read_any(sc, byte, &v))
+		return (0xffffffff);
+	return (v);
+}
+
+int
+rdna2_gfxoff_status(struct rdna2_softc *sc)
+{
+	uint64_t byte;
+	uint32_t v;
+
+	if (!sc->ip.smuio.present ||
+	    !rdna2_reg(&sc->ip.smuio, 0, SMUIO_GFX_MISC_CNTL, &byte) ||
+	    !rdna2_read_any(sc, byte, &v))
+		return (-1);
+	return (SMUIO_PWR_GFXOFF_STATUS(v));
+}
 
 static int
 gfx_msg(struct rdna2_softc *sc, uint32_t msg)
@@ -196,4 +229,35 @@ rdna2_gfxoff_stop(struct rdna2_softc *sc)
 	    "GFX woken %u times\n", sc->gfxoff_allows, sc->gfxoff_wakes);
 	sc->gfxoff_on = false;
 	sx_destroy(&sc->gfx_sx);
+}
+
+/*
+ * sysctl gfxoff_probe=1: one GC register read (RLC_GPM_STAT) with GFXOFF
+ * allowed and nothing holding GFX on, to see whether GFX powered down.
+ * A probe for bring-up only: on an APU such a read may hang the machine.
+ */
+#define RLC_GPM_STAT			0x4e6e	/* segment 1 */
+int
+rdna2_gfxoff_probe(struct rdna2_softc *sc)
+{
+	uint32_t before, after;
+
+	if (!sc->gfxoff_on)
+		return (ENXIO);
+	sx_xlock(&sc->gfx_sx);
+	if (sc->gfx_holds != 0 || !sc->gfx_allowed) {
+		sx_xunlock(&sc->gfx_sx);
+		return (EBUSY);
+	}
+	device_printf(sc->dev, "gfxoff: probe: reading RLC_GPM_STAT with "
+	    "GFXOFF allowed\n");
+	DELAY(1000);
+	before = gc1_r(sc, RLC_GPM_STAT);
+	sx_xunlock(&sc->gfx_sx);
+	rdna2_gfx_get(sc);
+	after = gc1_r(sc, RLC_GPM_STAT);
+	rdna2_gfx_put(sc);
+	device_printf(sc->dev, "gfxoff: probe: RLC_GPM_STAT %#x allowed, %#x "
+	    "held on (bit 1 GFX power, bit 2 GFX clock)\n", before, after);
+	return (0);
 }

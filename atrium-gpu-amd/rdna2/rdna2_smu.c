@@ -201,8 +201,9 @@ rdna2_smu_metrics(struct rdna2_softc *sc, const char *label)
 	device_printf(sc->dev, "smu: metrics (%s): gfx %u MHz busy %u.%02u%%, "
 	    "soc %u MHz, mem %u MHz; VDD %u mV %u mA %u mW, SOC %u mV %u mA "
 	    "%u mW; gfx %u.%02u C, soc %u.%02u C; socket %u mW; throttle "
-	    "%#x; GRBM_STATUS %#x CPC_BUSY %#x\n", label, m[0], m[6] / 100, m[6] % 100,
+	    "%#x; GRBM_STATUS %#x CPC_BUSY %#x; SMUIO_GFX_MISC %#x\n", label, m[0], m[6] / 100, m[6] % 100,
 	    m[1], m[4], m[8], m[10], m[12], m[9], m[11], m[13], m[14] / 100,
-	    m[14] % 100, m[15] / 100, m[15] % 100, m[17], m[16], grbm, cpc);
+	    m[14] % 100, m[15] / 100, m[15] % 100, m[17], m[16], grbm, cpc,
+	    rdna2_smuio_gfx_misc(sc));
 	return (0);
 }

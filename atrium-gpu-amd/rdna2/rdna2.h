@@ -41,6 +41,7 @@ struct rdna2_ip_ver {
 };
 struct rdna2_ip_info {
 	struct rdna2_ip_ver gc, mp0, mp1, sdma0, mmhub, osssys, hdp, nbif, dmu, vcn;
+	struct rdna2_ip_ver smuio;
 	uint32_t	nips;
 };
 int	atrium_rdna2_discovery_parse(const uint8_t *bin, size_t len,
@@ -229,6 +230,9 @@ int	rdna2_smu_msg_out(struct rdna2_softc *sc, uint32_t msg, uint32_t arg,
 int	rdna2_gfxoff_start(struct rdna2_softc *sc);
 void	rdna2_gfxoff_stop(struct rdna2_softc *sc);
 void	rdna2_gfxoff_rlc(struct rdna2_softc *sc, bool on);
+int	rdna2_gfxoff_status(struct rdna2_softc *sc);
+int	rdna2_gfxoff_probe(struct rdna2_softc *sc);
+uint32_t	rdna2_smuio_gfx_misc(struct rdna2_softc *sc);
 void	rdna2_gfx_get(struct rdna2_softc *sc);
 void	rdna2_gfx_put(struct rdna2_softc *sc);
 bool	rdna2_gfx_is_held(struct rdna2_softc *sc);

@@ -354,6 +354,18 @@ recover_sysctl(SYSCTL_HANDLER_ARGS)
 }
 
 static int
+gfxoff_probe_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	struct rdna2_softc *sc = arg1;
+	int v = 0, err;
+
+	err = sysctl_handle_int(oidp, &v, 0, req);
+	if (err != 0 || req->newptr == NULL || v == 0)
+		return (err);
+	return (rdna2_gfxoff_probe(sc));
+}
+
+static int
 rdna2_detach(device_t dev)
 {
 	struct rdna2_softc *sc = device_get_softc(dev);
@@ -448,6 +460,7 @@ rdna2_attach(device_t dev)
 	rdna2_ip_print(sc, "GC", &sc->ip.gc);
 	rdna2_ip_print(sc, "PSP", &sc->ip.mp0);
 	rdna2_ip_print(sc, "SMU", &sc->ip.mp1);
+	rdna2_ip_print(sc, "SMUIO", &sc->ip.smuio);
 	rdna2_ip_print(sc, "SDMA", &sc->ip.sdma0);
 	rdna2_ip_print(sc, "MMHUB", &sc->ip.mmhub);
 	rdna2_ip_print(sc, "OSSSYS", &sc->ip.osssys);
@@ -465,6 +478,11 @@ rdna2_attach(device_t dev)
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "recover", CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_MPSAFE, sc, 0,
 	    recover_sysctl, "I", "write 1: reset GFX under the open clients");
+	SYSCTL_ADD_PROC(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "gfxoff_probe", CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_MPSAFE, sc, 0,
+	    gfxoff_probe_sysctl, "I", "write 1: read a GC register with GFXOFF "
+	    "allowed (bring-up probe; may hang an APU)");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "gfxoff_allows", CTLFLAG_RD, &sc->gfxoff_allows, 0,
