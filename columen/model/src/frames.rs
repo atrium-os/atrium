@@ -124,6 +124,12 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if grant.is_some() && access != Access::Exec {
             return Err(Error::BadArgument);
         }
+        // A page the kernel publishes is read by programs and by
+        // nothing else: not written, not run, not a device's to reach,
+        // whatever rights the capability has (review finding C-T-10).
+        if self.obj(fcap.obj)?.published && (dma || access != Access::Read) {
+            return Err(Error::WrongKind);
+        }
         let needed = match access {
             Access::Write => Rights::READ.union(Rights::WRITE),
             Access::Read | Access::Exec => Rights::READ,
@@ -530,6 +536,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if cap.kind != Kind::Frame {
             return Err(Error::WrongKind);
         }
+        // A page the kernel writes again is never "never written
+        // again", whatever rights the capability has.
+        if self.obj(cap.obj)?.published {
+            return Err(Error::WrongKind);
+        }
         // Sealing changes the frame for every holder, for good: it is the
         // owner's decision, not that of anyone the frame was shared with
         // for writing (review finding C4-3).
@@ -583,7 +594,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             return Err(Error::WrongKind);
         }
         let fo = *self.obj(fcap.obj)?;
-        if fo.device {
+        if fo.device || fo.published {
             return Err(Error::WrongKind);
         }
         if !scap.rights.contains(Rights::WRITE.union(Rights::REVOKE))
@@ -704,6 +715,71 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             return Err(Error::NoRights);
         }
         let o = self.obj_mut(cap.obj)?;
+        o.version = o.version.checked_add(1).ok_or(Error::Internal)?;
+        Ok(())
+    }
+
+    /// A state that also has the page the kernel publishes (the rate
+    /// page): a frame of one page from no untyped object, its
+    /// capability, with the rights to read and to revoke, in the free
+    /// slot of the root CNode furthest from the start among those
+    /// before the SchedControl's, the object in the free place
+    /// furthest from the start.
+    ///
+    /// # Errors
+    /// `BadArgument` if the tables have no room.
+    pub fn with_published(self) -> Result<Self, Error> {
+        let mut s = self;
+        let id = (0..OBJS)
+            .rev()
+            .filter_map(|i| u16::try_from(i).ok().map(ObjId))
+            .find(|id| s.obj(*id).is_ok_and(|o| o.kind.is_none()))
+            .ok_or(Error::BadArgument)?;
+        let slot = (0..usize::from(Self::sched_control_slot().index))
+            .rev()
+            .filter_map(|i| u16::try_from(i).ok())
+            .map(|index| SlotRef {
+                cnode: Self::ROOT_CNODE,
+                index,
+            })
+            .find(|slot| s.slot(*slot).is_ok_and(|x| x.cap.is_none()))
+            .ok_or(Error::BadArgument)?;
+        *s.obj_mut(id)? = crate::state::Obj {
+            kind: Some(Kind::Frame),
+            base: (1u64 << 54) | (2u64 << 20),
+            bits: crate::state::FRAME_BITS,
+            caps: 1,
+            zeroed: true,
+            published: true,
+            ..crate::state::Obj::FREE
+        };
+        s.slot_mut(slot)?.cap = Some(crate::state::Cap {
+            obj: id,
+            kind: Kind::Frame,
+            rights: Rights::READ.union(Rights::REVOKE),
+            badge: 0,
+            bound: None,
+            ticket: None,
+        });
+        Ok(s)
+    }
+
+    /// The published page, if this state has one that still exists.
+    #[must_use]
+    pub fn published(&self) -> Option<ObjId> {
+        (0..OBJS)
+            .filter_map(|i| u16::try_from(i).ok().map(ObjId))
+            .find(|id| self.obj(*id).is_ok_and(|o| o.kind.is_some() && o.published))
+    }
+
+    /// The kernel writes the page it publishes again (as when the
+    /// time counter has jumped): not a call of any program's.
+    ///
+    /// # Errors
+    /// `NotConfigured` if there is no such page any more.
+    pub fn publish(&mut self) -> Result<(), Error> {
+        let id = self.published().ok_or(Error::NotConfigured)?;
+        let o = self.obj_mut(id)?;
         o.version = o.version.checked_add(1).ok_or(Error::Internal)?;
         Ok(())
     }

@@ -532,6 +532,12 @@ pub(crate) struct Obj {
     /// that is made from them, which is frames and smaller untyped
     /// objects and nothing else (review finding C15-1).
     pub(crate) device: bool,
+    /// Frame only: a page the kernel publishes (the rate page, kernel
+    /// design §8.1; review finding C-T-10). Made at boot from the
+    /// kernel's own memory and from no untyped object; the kernel
+    /// alone writes it, and a capability to it maps it to be read and
+    /// in no other way.
+    pub(crate) published: bool,
     /// Ghost: the object's memory was zeroed when the object was made.
     /// Untyped memory is not zeroed, what is made from it is; so nothing
     /// a previous user of the memory left can be read through a new
@@ -646,6 +652,7 @@ impl Obj {
         sealed_version: 0,
         exec_version: 0,
         device: false,
+        published: false,
         zeroed: false,
         adrift: false,
         sched: None,
