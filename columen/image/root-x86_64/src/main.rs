@@ -487,6 +487,19 @@ mod test {
         "pause",
         "jmp 2b",
     );
+    // An interrupt instruction for each number, four bytes each:
+    // the instruction, and a jump to where the second register
+    // says for the one that comes back.
+    core::arch::global_asm!(
+        ".global columen_test_ints",
+        "columen_test_ints:",
+        ".set columen_test_n, 0",
+        ".rept 256",
+        ".byte 0xcd, columen_test_n",
+        "jmp rsi",
+        ".set columen_test_n, columen_test_n + 1",
+        ".endr",
+    );
     const _: () =
         assert!(Trap::Wait.raw() == 5 && Trap::Signal.raw() == 4 && Trap::Yield.raw() == 6);
     const _: () = assert!(Trap::Recv.raw() == 2 && Trap::ReplyRecv.raw() == 1);
@@ -498,6 +511,7 @@ mod test {
         fn columen_test_times_out();
         fn columen_test_serves();
         fn columen_test_faults();
+        fn columen_test_ints();
     }
 
     /// Where a thread that runs one of them begins.
@@ -1568,6 +1582,96 @@ mod test {
         // The vector, times eight, and "of the interrupt table".
         let fault = probe!(kernel, ["int 0x80"]);
         faulted(kernel, "int-0x80", fault, &[(13, 0x80 * 8 + 2, 0)]);
+
+        // Every number an interrupt instruction can name: none
+        // reaches what the kernel has at that number, its timer and
+        // the interrupt its cores send each other included. Each is
+        // refused as the one above (review finding C-F-3). The
+        // breakpoint's own instruction is refused the same way.
+        let stubs = begins_at(columen_test_ints);
+        let mut refused = 0u64;
+        let mut odd = Fault {
+            code: 0,
+            error: 0,
+            address: 0,
+        };
+        for n in 0..256u64 {
+            let fault = probe!(
+                kernel,
+                ["lea rsi, [rip + 2f]", "jmp {stub}"],
+                stub = stubs.wrapping_add(n.wrapping_mul(4)),
+            );
+            if (fault.code, fault.error, fault.address) == (13, n * 8 + 2, 0) {
+                refused = refused.wrapping_add(1);
+            } else {
+                odd = fault;
+            }
+        }
+        result(
+            kernel,
+            "int-every-number",
+            refused == 256,
+            [refused, odd.code, odd.error],
+        );
+        let fault = probe!(kernel, ["int3"]);
+        faulted(
+            kernel,
+            "breakpoint-instruction",
+            fault,
+            &[(13, 3 * 8 + 2, 0)],
+        );
+
+        // What else a program can have the processor raise. A
+        // division by nought.
+        let fault = probe!(kernel, ["xor edx, edx", "xor ecx, ecx", "div ecx"]);
+        faulted(kernel, "divide-by-nought", fault, &[(0, 0, 0)]);
+        // A stack that is at no address there is: the access is
+        // refused as the stack's.
+        let fault = probe!(
+            kernel,
+            ["mov rsi, rsp", "mov rsp, {bad}", "mov rcx, [rsp]"] then ["mov rsp, rsi"],
+            bad = 1u64 << 47,
+        );
+        faulted(kernel, "stack-at-no-address", fault, &[(12, 0, 0)]);
+        // A SIMD division by nought with that exception unmasked
+        // (the control word 0x1d80), and the default put back:
+        // ldmxcsr [rsp]; pxor xmm1, xmm1; cvtsi2ss xmm0, esi;
+        // divss xmm0, xmm1. The image is built without those
+        // registers, so the compiler has nothing in them.
+        let fault = probe!(
+            kernel,
+            [
+                "sub rsp, 8",
+                "mov dword ptr [rsp], 0x1d80",
+                ".byte 0x0f, 0xae, 0x14, 0x24",
+                ".byte 0x66, 0x0f, 0xef, 0xc9",
+                "mov esi, 1",
+                ".byte 0xf3, 0x0f, 0x2a, 0xc6",
+                ".byte 0xf3, 0x0f, 0x5e, 0xc1"
+            ] then [
+                "mov dword ptr [rsp], 0x1f80",
+                ".byte 0x0f, 0xae, 0x14, 0x24",
+                "add rsp, 8"
+            ],
+        );
+        faulted(kernel, "simd-exception", fault, &[(19, 0, 0)]);
+        // The same in the older floating point (control word
+        // 0x037b), which says so at the next instruction that waits
+        // for it: fninit; fldcw [rsp]; fld1; fldz; fdivp; fwait.
+        let fault = probe!(
+            kernel,
+            [
+                "sub rsp, 8",
+                "mov dword ptr [rsp], 0x037b",
+                ".byte 0xdb, 0xe3",
+                ".byte 0xd9, 0x2c, 0x24",
+                ".byte 0xd9, 0xe8",
+                ".byte 0xd9, 0xee",
+                ".byte 0xde, 0xf9",
+                ".byte 0x9b"
+            ] then [".byte 0xdb, 0xe3", "add rsp, 8"],
+        );
+        faulted(kernel, "x87-exception", fault, &[(16, 0, 0)]);
 
         let fault = probe!(kernel, ["hlt"]);
         faulted(kernel, "privileged-instruction", fault, &[(13, 0, 0)]);

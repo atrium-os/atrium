@@ -256,6 +256,9 @@ impl<M: Mem> Kernel<M> {
             };
         }
         self.set_own(t, thread::ROOT, cnode, ccap)?;
+        // An address chosen in the earlier root names nothing the
+        // owner chose in this one (review finding C-F-2).
+        self.fault_at(t, None)?;
         Ok(Progress::Done)
     }
 
