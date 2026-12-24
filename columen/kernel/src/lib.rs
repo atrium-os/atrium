@@ -1597,6 +1597,7 @@ pub fn boot<P: Platform>(
         // After the headers of the blocks, before those of the
         // device ranges.
         irq_control: Some(header(MOST_BLOCKS.saturating_add(5))?),
+        published: None,
         groups: group_base.map(|base| Groups {
             base,
             count: places,

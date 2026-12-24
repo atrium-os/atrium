@@ -171,6 +171,12 @@ pub(crate) mod header {
     pub(crate) const DMA_WRITERS: Field = Field::new(32, 32);
     pub(crate) const EXECUTORS_WORD: u64 = KIND_B;
     pub(crate) const EXECUTORS: Field = Field::new(0, 32);
+    /// Frame, in the same word: a page the kernel publishes (the rate
+    /// page). Made at boot of the kernel's own memory and of no
+    /// untyped object; mapped to be read and in no other way; the
+    /// kernel alone writes it. Set once where the header is made and
+    /// part of the header's self-check.
+    pub(crate) const PUBLISHED: Field = flag(63);
 
     /// Interrupt handler: what it is bound to (all zero for nothing):
     /// the group of devices, the first entry of the group's table and
