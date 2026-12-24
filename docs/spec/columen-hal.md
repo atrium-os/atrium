@@ -4121,8 +4121,21 @@ layer gives it the time and one timer for each core.
   seen is that of an idle or lightly used core, and the hold is what a bound has
   to be built from. That hold is finding C-T-11: its measure ended after the test
   image's own lines were written to the serial line, outside the lock, which is
-  put right; what is left of it is to be measured again. A second word,
+  put right. A second word,
   `Kernel::overrun`, keeps by how much a charge ran past what a budget had left.
+  *Under KVM again* (e15fc6f, five runs, 183 of 183 each; `committed-e15fc6f/`):
+  the 10 ms was the test image's own `MEASURE` trap writing its lines. The longest
+  hold by one entry is 0.12 to 0.18 ms in 24 of 25 boots and is `Untyped.Retype`
+  in 23 of them (the zeroing under the lock); one boot had 12.4 million counts
+  (2.8 ms) in a `Thread.Suspend`, and two at 6f5d6e1 had 7.3 and 16.0 million in a
+  `Retype`, on a host others load: not told apart from the host taking the
+  processor away. A wait ended 89,388 to 197,012 counts late (20 to 45 µs) with
+  two boots at 724,396 and 2,678,564; a budget was run past its end by 7,676 to
+  82,960 counts (2 to 19 µs), once by 9.5 million.
+  *A quirk of KVM:* a timer that counts down fires about 80 µs late (293,900 to
+  357,876 counts in ten boots), with the host's timer slack at 50 µs or at 1 ns
+  alike; a deadline timer does not, and with the slack at 1 ns it comes 5 to 9 µs
+  early now and then, which the kernel counts and bears.
 - **Not built:** `Recv`/`Call`
   deadlines (no such traps yet). A timer for a processor without TSC-deadline
   (review finding C-T-7; built since, §10z). The kernel's time as counter
