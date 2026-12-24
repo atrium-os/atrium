@@ -4259,6 +4259,8 @@ left out as before.
   checks the one thing that matters to a program: a wait that ends `TimedOut`
   ends at or after its count, on its own core (`wait-times-out`) and now on
   another (`other-core-times-out` reads the counter after the answer).
+  Under KVM at 02b472b, five runs, 173 of 173 each: no early interrupt at all
+  this time, in any image.
 - **Setting it.** `Machine::timer` reads the counter, takes what lies between
   now and the count that is meant, and writes `once_count`: that times the
   rate, rounded up and one more, so that the interrupt comes at the count or
