@@ -1228,6 +1228,14 @@ Kernel spec §6.1.2 "As built by the traps". In `core/src/wait.rs`.
   found, after two lines that no test could tell from their absence were
   removed (a second refusal of capabilities in `reply`, a second clearing of
   the address on detach).
+- **A new root forgets the address** (C-F-2): `set_root` clears it in the
+  step that sets the root, in the model too; the walk sets roots again and
+  must see an address forgotten. Two more planted faults found.
+- **Registers** (kernel spec §4.3b): `read_registers` and `write_registers`
+  take a thread that is not started or is in a fault's wait; the write drops
+  the answer and the message of a thread that is not started (S-1f).
+  `buffer_store` writes one word of a thread's buffer for an answer longer
+  than the registers. None of this is in the model.
 
 ## 5. Order of building
 

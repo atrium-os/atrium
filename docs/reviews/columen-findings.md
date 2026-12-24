@@ -4206,6 +4206,26 @@ Review of 2de36fe (no High). Asked for and built:
     build; whether `Preempted` from the fault path (the thread
     simply faults again) can be made to spin by another cell that
     keeps feeding the endpoint receivers that must be sent away.
+    **Reviewed 2026-12-24 (of 5bca2269): nothing High; C-F-1
+    closed; the spin is no worse than for a call.** **C-F-2 (Low,
+    the reviewer's; built, not reviewed):** after `SetRoot` the
+    old address was read in the new CNode; `SetRoot` now forgets
+    it (model, core, the walk; two plants found). **C-F-3 (Medium,
+    the reviewer's; checked, test built, not reviewed):** no
+    program may reach a kernel vector by an interrupt instruction.
+    Every gate was already for the kernel only, the breakpoint's
+    too (the reviewer expected that one open; kept closed, the
+    one-byte breakpoint is a protection fault with error code 26:
+    asked). Boot test `int-every-number` and four exceptions made
+    on purpose; which exceptions a program can cause at all is
+    listed in kernel spec §4.3a. **Open, Low, mine:** alignment
+    checking in CR0 is left as the loader had it, so vector 17
+    from a program depends on the loader.
+  - **The registers' calls (mine, 2026-12-24; not reviewed).**
+    Kernel spec §4.3b, hal spec §10zd. By the caller's message
+    buffer; a thread in a fault's wait may be read and written
+    (its handler moves it on); S-1f built. 9 of 9 planted faults.
+    Not in the model, said in TRUSTED.
   - **Budgets in the kernel code (mine, 2026-12-23; not
     reviewed).** `docs/spec/columen-core.md` §4f. Words in the
     SchedContext's body and in each core's block; a context out

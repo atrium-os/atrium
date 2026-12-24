@@ -1137,8 +1137,7 @@ the trap again).
 - *The handler answers.* The answer's label and words are dropped. Capabilities in
   it do not move, and the handler is told so as for an answer whose capabilities
   found no room (C-K4-1). A handler that wants the thread to go on elsewhere
-  writes its registers before it answers (that call is the next step; until then
-  a handler can only mend the cause, or not answer).
+  writes its registers before it answers (§4.3b).
 - *The wait is cancelled* (`SetSpace`, `SetRoot`, `SetIPCBuffer` on the thread; the
   endpoint or the Reply object goes away; the capability the address names is gone
   when a receiver meets the thread). The thread is ready again, untold. Whether
@@ -1182,8 +1181,8 @@ the thread's write lands; its undefined instruction is heard of next, never
 answered, and the thread suspended; resumed with nowhere to report, it is stopped
 and the next message's count shows the fault was counted.
 
-**Not built yet.** A call that reads or writes a thread's registers, and one that
-reads its count of faults; the timeout endpoint; a crash record for the handler
+**Not built yet.** A call that reads a thread's count of faults (the registers'
+calls are §4.3b); the timeout endpoint; a crash record for the handler
 of last resort beyond the serial line.
 
 **The review's answers to the design (2026-12-24: go ahead, one Medium).**
@@ -1198,6 +1197,41 @@ of last resort beyond the serial line.
   thread: accepted for this version with the two conditions written above (the
   mark says nothing about who faulted; where the name must be tamper-proof and
   how).
+
+#### 4.3b A thread's registers by a call, as built (2026-12-24)
+
+`Thread.ReadRegisters` and `Thread.WriteRegisters` take no message words. The
+registers are an image of as many words as the architecture says (x86-64: twenty,
+`columen_abi::x86_64::REGISTER_IMAGE`: the sixteen general registers by number,
+the instruction's address, the flags, the bases of FS and GS) at the start of the
+message area of the **caller's** message buffer (§6.1.3): read from there once by
+the one call, written there by the other once the call has passed every check.
+A caller with no buffer is answered `NotConfigured`.
+
+- **Rights.** The owner's right on the thread capability, with read or write.
+- **Which threads.** One that is not started (never resumed, or suspended), or
+  one that waits for its fault to be answered (§4.3a), queued or held. Any other
+  is `NotReady`: its registers are on a processor, or an answer is on its way
+  into them. `Busy` while another core still has the registers loaded, which
+  lasts until that core next looks at its queue.
+- **What may be written.** An instruction address, a stack pointer or a base that
+  is not a program's is `BadArgument` and nothing is kept. Of the flags only
+  those a program could set itself are kept. The way out of the kernel checks
+  again.
+- **The owner's write wins** (rule S-1f). A stopped thread that was owed an
+  answer (it was suspended in a call, say, and is owed "cancelled") loses that
+  answer when its registers are written: it runs with exactly what was written.
+  A thread in a fault's wait is owed none, and the message it waits with is the
+  fault's, which stays for the handler.
+- **For a fault handler** this is the way to move a thread on: receive the fault,
+  read, change, write, answer. The answer itself still carries nothing.
+
+Checked by the host test
+`a_threads_registers_are_read_and_written_through_the_callers_buffer` (9 planted
+faults, 9 found) and the boot test cases `fault-moved-past` on the same core and
+on another. **Not compared with the model:** the model has no registers, and the
+lockstep harness does not make these two calls; the dropped answer is seen only
+in that host test. Not built: reading a thread's count of faults by a call.
 
 ## 5. Entering and leaving the kernel
 
