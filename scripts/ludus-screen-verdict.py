@@ -79,11 +79,16 @@ def parents(path):
     return sorted(surfaces[p] for p in bound if p in surfaces)
 
 
-def crop(rows, origin):
-    x0, y0 = origin[0] + SCENE_AT[0], origin[1] + SCENE_AT[1]
-    if y0 + SCENE[1] > len(rows) or x0 + SCENE[0] > len(rows[0]):
-        raise ValueError(f"the scene at {x0},{y0} is off the screen")
-    return [p for row in rows[y0:y0 + SCENE[1]] for p in row[x0:x0 + SCENE[0]]]
+def crop(rows, origin, at=SCENE_AT, size=SCENE):
+    x0, y0 = origin[0] + at[0], origin[1] + at[1]
+    if y0 + size[1] > len(rows) or x0 + size[0] > len(rows[0]):
+        raise ValueError(f"the part at {x0},{y0} is off the screen")
+    return [p for row in rows[y0:y0 + size[1]] for p in row[x0:x0 + size[0]]]
+
+
+def heading(rows, origin):
+    """The strip above the scene, where the game draws its own line of text."""
+    return crop(rows, origin, (SCENE_AT[0], 4), (SCENE[0], SCENE_AT[1] - 8))
 
 
 def differing(a, b):
@@ -118,6 +123,14 @@ def main():
         return "the killed game's scene is still on the screen"
     if len(set(later)) < 50 or changed_b < 200:
         return "the surviving game's scene did not move on"
+    line_a, line_b, line_later = heading(both, held[0]), heading(both, held[1]), heading(after, held[1])
+    rewritten = differing(line_b, line_later)
+    print(f"heading: {len(set(line_a))} and {len(set(line_b))} colours with both showing, "
+          f"{differing(line_a, line_b)} pixels apart; {rewritten} pixels rewritten after the ball moved")
+    if min(len(set(line_a)), len(set(line_b))) < 2:
+        return "a game's own line of text is not on the screen"
+    if rewritten < 20:
+        return "the surviving game's line of text did not follow the ball"
     return None
 
 

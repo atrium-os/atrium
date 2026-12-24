@@ -20,6 +20,12 @@ const WAIT: Duration = Duration::from_secs(15);
 pub struct Window {
     display: Connection,
     id: u32,
+    font: u32,
+    /// The scene's place and the whole window, in points.
+    scene: (u32, u32),
+    size: (u32, u32),
+    /// The line of text on show.
+    shown: String,
 }
 
 /// What the player did since the last look.
@@ -46,6 +52,41 @@ fn button(hid_usage: u16) -> Option<ludus::Button> {
 }
 
 impl Window {
+    /// Draw the window's own picture with `line` above the scene: the
+    /// game's 2D, which is ordinary app drawing and never the worker's.
+    /// A line already on show costs nothing.
+    pub fn hud(&mut self, line: &str) -> Result<(), String> {
+        if self.shown == line {
+            return Ok(());
+        }
+        let io = |e: std::io::Error| format!("window: draw: {e}");
+        let k = self.display.window_scale(self.id);
+        let rect = |x: f32, y: f32, w: f32, h: f32, rgb: [f32; 3]| RectParams {
+            x: x * k,
+            y: y * k,
+            w: w * k,
+            h: h * k,
+            r: rgb[0],
+            g: rgb[1],
+            b: rgb[2],
+            a: 1.0,
+            radius: 0.0,
+        };
+        // Sizes are at most a few thousand, exact in an f32.
+        let (fw, fh) = (self.size.0 as f32, self.size.1 as f32);
+        let (sw, sh) = (self.scene.0 as f32, self.scene.1 as f32);
+        let font = self.font;
+        let mut frame = self.display.frame().map_err(io)?;
+        frame.rect(rect(0.0, 0.0, fw, fh, [0.92, 0.94, 0.95])).map_err(io)?;
+        // A dark border one point outside the scene; the scene covers its inside.
+        frame.rect(rect(SCENE_AT.0 - 1.0, SCENE_AT.1 - 1.0, sw + 2.0, sh + 2.0, [0.20, 0.25, 0.28])).map_err(io)?;
+        frame.text_run(font, 15.0 * k, SCENE_AT.0 * k, 12.0 * k, [0.08, 0.12, 0.18, 1.0], line).map_err(io)?;
+        frame.finish().map_err(io)?;
+        self.display.window_present(self.id).map_err(io)?;
+        self.shown = line.to_owned();
+        Ok(())
+    }
+
     /// Take what the compositor has sent, without waiting. At most 256
     /// events a look; the rest wait for the next.
     pub fn happened(&mut self) -> Result<Happened, String> {
@@ -103,27 +144,11 @@ pub fn open(text: &str) -> Result<(Window, u128), String> {
             _ => (),
         }
     };
-    let k = display.window_scale(id);
-    let rect = |x: f32, y: f32, w: f32, h: f32, rgb: [f32; 3]| RectParams {
-        x: x * k,
-        y: y * k,
-        w: w * k,
-        h: h * k,
-        r: rgb[0],
-        g: rgb[1],
-        b: rgb[2],
-        a: 1.0,
-        radius: 0.0,
-    };
-    // Sizes are at most a few thousand, exact in an f32.
-    let (fw, fh) = (width as f32, height as f32);
-    let mut frame = display.frame().map_err(|e| io("frame", e))?;
-    frame.rect(rect(0.0, 0.0, fw, fh, [0.92, 0.94, 0.95])).map_err(|e| io("draw", e))?;
-    // A dark border one point outside the scene; the scene covers its inside.
-    frame
-        .rect(rect(SCENE_AT.0 - 1.0, SCENE_AT.1 - 1.0, w as f32 + 2.0, h as f32 + 2.0, [0.20, 0.25, 0.28]))
-        .map_err(|e| io("draw", e))?;
-    frame.finish().map_err(|e| io("draw", e))?;
-    display.window_present(id).map_err(|e| io("present", e))?;
-    Ok((Window { display, id }, u128::from_be_bytes(token)))
+    let font = display.font_open("system-sans").map_err(|e| io("font", e))?.font_id;
+    if font == 0 {
+        return Err("window: the system font is not available".into());
+    }
+    let mut window = Window { display, id, font, scene: (w, h), size: (width, height), shown: String::new() };
+    window.hud("Ludus yard")?;
+    Ok((window, u128::from_be_bytes(token)))
 }
