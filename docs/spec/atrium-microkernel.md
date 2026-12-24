@@ -1048,7 +1048,9 @@ badge of that capability is the badge the handler sees. The thread holds no
 capability of its own for this (an earlier draft gave it a fifth slot; a slot that
 could hold the last capability to an endpoint with waiters would have needed a
 second way to destroy a thread, and a name needs none). Setting the address ends
-no wait.
+no wait. `Thread.SetRoot` forgets the address: a number chosen in one root CNode
+names nothing its owner chose in the next (review finding C-F-2), so whoever
+gives a thread a new root sets the address again.
 
 Two things follow from "a name", and a system above the kernel has to know both:
 
@@ -1083,6 +1085,24 @@ kernel's own and never a thread's fault.
 | 10, 11, 12, 13 | protection fault |
 | 16, 19 | floating-point fault |
 | any other | other architecture fault |
+
+**An interrupt instruction reaches nothing of the kernel's** (review finding
+C-F-3). Every gate of the interrupt table is for the kernel's privilege level
+only, the breakpoint's too, so an INT n instruction from a program is a protection fault for
+every n, with the error code naming the table's entry (n * 8 + 2), and so is
+the one-byte breakpoint instruction (error code 26, at the instruction's own address, which is what a
+debugger that plants one looks for). No program can make the kernel take its
+timer's vector, the vector its cores send each other, or a device's.
+
+Which exceptions a program can cause, on this kernel as it sets the processor up:
+0 by a division; 1 by the trap flag; 6; 12 by a stack pointer at no address;
+13; 14; 16 and 19 by unmasking floating-point exceptions; 17 only if the loader
+left alignment checking on in CR0, which the kernel neither sets nor clears
+(open, Low). Never from a program in 64-bit mode here: 3, 4 and 5 (their
+instructions are refused or do not exist), 7 (the kernel switches extended
+state eagerly), 10 and 11 (no task switch, no segment that is not present), 21
+(no shadow stack or branch tracking is turned on), 30. Their kinds are in the
+table for completeness.
 
 **The message.** Written by the kernel into the thread object's own message words:
 no buffer of the faulting thread is read or needed, and there are no capabilities.
