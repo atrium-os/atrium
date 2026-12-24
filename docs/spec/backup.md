@@ -1720,8 +1720,8 @@ and refuses a group id already present. (d) As designed.
   restored key and disk copy (tested). The kernel's restored mark:
   `TKEY_LOAD_RESTORED` (group keys only, not with OLDER_RO);
   `GROUP_ADOPT` on a live volume needs a key uuid other than the
-  volume's and a key carrying the mark, and uses the mark up when the
-  group is made (under the flush gate).
+  volume's and a key carrying the mark, and the attempt uses the mark up,
+  made or not, so it can't be replayed.
 - Next: VK_RESTORED (arcad loads the restored key with the mark),
   atrium-volumes' empty roots, setup's screens and calls, then the
   restore press after login.

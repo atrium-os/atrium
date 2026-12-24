@@ -37309,20 +37309,16 @@ tessera_vop_ioctl_impl(struct vop_ioctl_args *ap)
 		if (memcmp(a->key_uuid, zero16, 16) == 0 || a->pad != 0)
 			return (EINVAL);
 		/* A live volume (backup.md §15.7 step 7): only a persona's key
-		 * restored from a backup disk, with its old key uuid, once. */
+		 * restored from a backup disk, with its old key uuid, once. The
+		 * mark is used up by the attempt, whether or not the group is
+		 * made, so it can't be tried again. */
 		int live = (tmp_->sb.feature_flags & TESSERA_FEATURE_BACKUP) == 0;
 		if (live && (memcmp(a->key_uuid, tmp_->sb.volume_uuid, 16) == 0 ||
 		    tessera_keyring_restored(a->key_id, tmp_->sb.volume_uuid,
-		    a->group_id, 0) != 0))
+		    a->group_id, 1) != 0))
 			return (EPERM);
-		int aerr = tessera_fs_group_make(tmp_, vp, a->key_id,
-		    a->group_id, a->suite, a->key_uuid);
-		/* Under the flush gate (a VDIR ioctl): no second adoption
-		 * runs between the check and here. */
-		if (aerr == 0 && live)
-			(void)tessera_keyring_restored(a->key_id,
-			    tmp_->sb.volume_uuid, a->group_id, 1);
-		return (aerr);
+		return (tessera_fs_group_make(tmp_, vp, a->key_id,
+		    a->group_id, a->suite, a->key_uuid));
 	}
 	case TESSERA_IOC_SET_RK_SLOT: {
 		/* On the root directory only, so it runs under the flush gate
