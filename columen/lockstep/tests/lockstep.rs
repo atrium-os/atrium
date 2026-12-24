@@ -356,6 +356,11 @@ struct Seen {
     /// bits that were there (kernel spec §6.3a).
     heard_signal: u64,
     heard_at_once: u64,
+    /// States in which a SchedContext was lent, lent through more
+    /// than one Reply object, and lent but bound to no thread.
+    lent: u64,
+    lent_deep: u64,
+    lent_unheld: u64,
     /// Of those a signal ended: the signaller's core was the
     /// receiver's own.
     heard_same_core: u64,
@@ -2671,6 +2676,17 @@ impl World {
                         self.model.held_by(ObjId(id)).map(|t| self.headers[&t.0]),
                         "holds: {ctx}"
                     );
+                    let lent = self.model.lent_through(ObjId(id));
+                    assert_eq!(
+                        h.lent(mem, KEYS).unwrap(),
+                        lent.map(|(sched, _)| self.headers[&sched.0]),
+                        "lent through: {ctx}"
+                    );
+                    assert_eq!(
+                        h.lent_outer(mem, KEYS).unwrap(),
+                        lent.and_then(|(_, outer)| outer).map(|r| self.headers[&r.0]),
+                        "lent before: {ctx}"
+                    );
                 }
                 Kind::Notification => {
                     let bits = self.model.bits_of(ObjId(id));
@@ -2701,6 +2717,20 @@ impl World {
                         "thread: {ctx}"
                     );
                     assert_eq!(h.has_time(mem).unwrap(), o.budget, "time: {ctx}");
+                    // Whether it is lent, how deep, and through
+                    // which Reply object it came to its thread.
+                    let lent = self.model.lent_of(ObjId(id));
+                    assert_eq!(
+                        self.kernel.lent_of(h).unwrap(),
+                        lent.map(|(depth, reply)| (u64::from(depth), self.headers[&reply.0])),
+                        "lent: {ctx}"
+                    );
+                    if lent.is_none() {
+                        assert_eq!(h.lent_depth(mem).unwrap(), 0, "depth: {ctx}");
+                    }
+                    self.seen.lent += u64::from(lent.is_some());
+                    self.seen.lent_deep += u64::from(lent.is_some_and(|(depth, _)| depth > 1));
+                    self.seen.lent_unheld += u64::from(lent.is_some() && o.sched.is_none());
                     // Its budget and period, what is left of the
                     // budget, and until when it is out of time.
                     let id = ObjId(id);
@@ -13657,6 +13687,10 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool) {
     // ended by a timer.
     let mut heard = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
     let mut turns = (0u64, 0u64);
+    // States in which a SchedContext was lent to a server without
+    // one: at all, through two Reply objects or more, and bound to
+    // no thread meanwhile.
+    let mut lent = (0u64, 0u64, 0u64);
     for seed in (1..=worlds).filter(|s| only.is_none_or(|o| o == *s)) {
         let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
         // The world of threads that run, with an endpoint and two
@@ -13908,6 +13942,9 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool) {
         long.3 += w.seen.long_shared;
         heard.0 += w.seen.heard_signal;
         heard.1 += w.seen.heard_at_once;
+        lent.0 += w.seen.lent;
+        lent.1 += w.seen.lent_deep;
+        lent.2 += w.seen.lent_unheld;
         turns.0 += w.seen.heard_same_core;
         turns.1 += w.seen.heard_in_turn;
     }
@@ -13916,6 +13953,7 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool) {
     println!("faults (met from the queue, met at once, gone on untold, stopped): {fault:?}, of a revoker {gave_up}");
     println!("receivers that listened (signalled, had bits, met, unbound, peer gone, timed out): {heard:?}");
     println!("of those (signalled from the receiver's own core, a caller met while bits waited): {turns:?}");
+    println!("states with a SchedContext lent (at all, two deep or more, bound to nobody): {lent:?}");
     if only.is_none() && bound {
         assert!(turns.0 > 0 && turns.1 > 0, "{turns:?}");
         assert!(heard.0 > 0 && heard.1 > 0 && heard.2 > 0, "{heard:?}");

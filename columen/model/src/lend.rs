@@ -185,13 +185,14 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         s.lent.map(|(reply, _)| (s.depth, reply))
     }
 
-    /// The SchedContext lent through the Reply object. For checkers.
+    /// The SchedContext lent through the Reply object, and the Reply
+    /// object that SchedContext named before. For checkers.
     #[must_use]
-    pub fn lent_through(&self, reply: ObjId) -> Option<ObjId> {
+    pub fn lent_through(&self, reply: ObjId) -> Option<(ObjId, Option<ObjId>)> {
         let r = self.objs.get(usize::from(reply.0))?;
         if r.kind != Some(Kind::Reply) {
             return None;
         }
-        r.lent.map(|(sched, _)| sched)
+        r.lent.map(|(sched, _)| (sched, r.outer.map(|(outer, _)| outer)))
     }
 }
