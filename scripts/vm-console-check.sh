@@ -275,7 +275,19 @@ case "$PL" in *"not found"*) bad "the plant's programs weren't found: $PL" ;; *)
 # the app can't write in it, so nothing moves and nothing is planted.
 case "$PL" in *not-moved*not-planted*) ok "/atrium can't be moved, nor a link planted in it" ;; *) bad "the app moved or planted: $PL" ;; esac
 check "/atrium is a tmpfs in the app's jail" "1" "$(V "mount -p | awk '\$2 == \"/var/lib/atrium/jails/$STAY/atrium\" && \$3 == \"tmpfs\"' | wc -l" | tr -d ' ')"
-check "the app's jail may not mount" "allow.mount=false enforce_statfs=2" "$(V "jls -j $(echo $STAY | tr . _) allow.mount enforce_statfs" | awk '{print "allow.mount=" ($1=="true"?"true":"false") " enforce_statfs=" $2}')"
+# What the kernel says of mounting, asked by doing it: as the jail's root,
+# with a static mount(8) (rescue's) copied into the jail, a tmpfs mount
+# must be refused. jls is printed beside it: its two names for the flag
+# disagreed on a classed jail (allow.mount true, allow.nomount true).
+SJ=$(echo $STAY | tr . _)
+echo "  jls: $(V "jls -n -j $SJ allow.mount allow.nomount enforce_statfs; jls -n -j con-$SJ allow.mount allow.nomount enforce_statfs" | tr '\n' ' ')"
+V "mkdir -p /var/lib/atrium/jails/$STAY/mount-test/x && cp /rescue/mount /var/lib/atrium/jails/$STAY/mount-test/mount"
+for J in $SJ con-$SJ; do
+  M=$(V "jexec $J /mount-test/mount -t tmpfs tmpfs /mount-test/x 2>&1; echo rc=\$?" | tr '\n' ' ')
+  case "$M" in *"rc=0"*) bad "root in $J mounted a tmpfs: $M"; V "umount /var/lib/atrium/jails/$STAY/mount-test/x" ;; *"not permitted"*) ok "root in $J may not mount ($M)" ;; *) bad "the mount test in $J: $M" ;; esac
+done
+V "rm -rf /var/lib/atrium/jails/$STAY/mount-test"
+check "the app's jail sees only its own mounts" "2" "$(V "jls -j $SJ enforce_statfs" | tr -d ' ')"
 # The mounts are made when the app's jail is made (jaild, from the launch),
 # so the plant matters at the next start: end the terminal, the console's
 # shells and the app, then ask for a console, which starts the app again
