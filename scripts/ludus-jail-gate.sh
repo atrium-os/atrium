@@ -302,6 +302,11 @@ if [ "$launch" = 1 ]; then
     printf '60 press right\n150 release right\n299 pause 8000\n300 end\n' >"$tree/autoplay"
     manifest "$tree" "$game_c" "Ludus yard c" yard 256M fresco-socket
     printf 'embeds = ["scene"]\n' >>"$tree/atrium.toml"
+    # The launched game says it is one: the hint Game Mode reads. It grants
+    # nothing by itself (game-mode.md §2.3).
+    awk '{ print } $0 == "version = \"1\"" { print "category = \"game\"" }' "$tree/atrium.toml" >"$tree/atrium.toml.new" &&
+        mv "$tree/atrium.toml.new" "$tree/atrium.toml"
+    grep -q '^category = "game"$' "$tree/atrium.toml" || gate_abort "the game hint did not reach $game_c's manifest"
     [ "$sound" = 0 ] || printf 'audio = true\n' >>"$tree/atrium.toml"
     seal "$tree" "$game_c" yard ludus-yard
     /usr/sbin/chroot -u atriumdev -g "$group" -G "$group" / /usr/bin/env -i \
