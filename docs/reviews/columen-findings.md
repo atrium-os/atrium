@@ -4044,7 +4044,21 @@ Review of 2de36fe (no High). Asked for and built:
     kernel had counted and writes the rate page again. Host tests
     in hal and kernel, 5 planted faults found. Left to the suspend
     path: a caller, one counter value for every core, and programs
-    taking their deadlines from the page's offset. Taken now: the two
+    taking their deadlines from the page's offset.
+    **Reviewed 2026-12-24 (of d539e7d): nothing High; C-T-11
+    closed** (0.20 to 0.25 ms in §8, zeroing in steps deferred; the
+    2 MiB zeroing on a real machine, and whether `rep stosb` or
+    non-temporal stores change it, is on that list). Sleep time not
+    counted is right for waits and budgets, and the ABI says a
+    deadline does not pass during sleep. **C-T-12 (Medium, the
+    reviewer's; built, not reviewed):** a program may have read a
+    count past what the kernel was last told, so resuming at the
+    kernel's time could show it time going back. `jumped` takes the
+    last count read before the sleep and goes on from the later
+    (test: a reading 300 counts past the kernel's; plant found).
+    The sum of counter and offset is asserted not to saturate in a
+    debug build. The check of each core's counter at its start is
+    written as the resume path's contract. Taken now: the two
     timeouts that are no count are named in the ABI (`NO_WAIT`,
     `FOREVER`) and the register's text says a register left as it
     is waits until whatever is in it (Low). A timer that fires

@@ -853,7 +853,10 @@ reading. The wait for room is bounded (`COMMAND_SPINS` looks, each a
 register read) and ends in the machine's loud stop `CommandsFull`,
 never in a write over a command not yet read; how long those looks
 take on a real unit is not known, and the bound is to be set from
-that.
+that. The zeroing of a 2 MiB frame with the lock held (0.20 to 0.25
+ms under KVM, kernel spec §8): the bare machine's time, and whether
+`rep stosb` or stores that pass the cache change it. A count-down timer's
+lateness on a processor's own controller (KVM's is 80 µs late).
 
 **One emulator, since 2026-12-23.** The boot test ran under QEMU as well
 until the step that delivers a device's interrupt; QEMU's AMD IOMMU was a
@@ -4108,9 +4111,12 @@ layer gives it the time and one timer for each core.
   Everything the kernel proper is told of time goes through `Machine::time`; the
   deadline register is written with the kernel's count less the offset (one from
   before the counter's beginning has passed), and a count-down timer is set from
-  the kernel's time. `columen_kernel::jumped(booted, hw)`, called with the lock by
+  the kernel's time. `columen_kernel::jumped(booted, hw, last)`, called with the lock by
   the core that finds its counter below what the kernel had counted, adds the
-  difference, writes the rate page again with that offset (version two more, the
+  difference to the later of the kernel's time and `last`, the count the suspend
+  path read as its last act with the other cores stopped (a program reads the
+  counter with no trap and may have seen one past what the kernel was last told:
+  review finding C-T-12, tested with a reading 300 counts past it), writes the rate page again with that offset (version two more, the
   rate as it was) and returns what every other core is to be given before it reads
   the time. A program's nanoseconds go on from where they were; the time the
   machine slept is not counted (a wall clock is a service's, kernel design §8.1).
@@ -4119,9 +4125,9 @@ layer gives it the time and one timer for each core.
   the kernel's time unmoved, the page's offset and version, `nanoseconds` alike
   before and after, the deadline register at the counter's count, and the wait
   ended at it. Planted faults: 5 of 5 found. **Not in it:** any caller (there is no
-  suspend path); the rule that makes every core's counter one value after resume
-  (each core's counter begins again on its own: write it, or leave the core out
-  as at boot); a program's deadline is a count of the kernel's time, which the
+  suspend path); every other core is started again as at boot, with the check of
+  its counter against the first's, before it is given the offset: that check is
+  part of the resume path's contract; a program's deadline is a count of the kernel's time, which the
   root test still takes from the bare counter, right only while the offset is
   nought: `Rate::time` gives that count, and the root test is to use it before a
   path sets an offset.

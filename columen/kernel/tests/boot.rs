@@ -5573,12 +5573,27 @@ mod first_cell {
             })
         };
         let before = rate_words(&mut w);
+        // A program read the counter 300 counts after the kernel was
+        // last told the time, and the machine slept after that: time
+        // goes on from the last count read, so what the program
+        // reads next is not below what it read (review finding
+        // C-T-12).
+        NOW.with(|now| now.set(had + 300));
+        let (seen, last) = (before.unwrap().time(had + 300), w.hw.time());
+        let had = had + 300;
         NOW.with(|now| now.set(500));
-        assert_eq!(columen_kernel::jumped(&mut w.b, &mut w.hw), Ok(had - 500));
+        assert_eq!(
+            columen_kernel::jumped(&mut w.b, &mut w.hw, last),
+            Ok(had - 500)
+        );
         assert_eq!(w.hw.time(), had);
         assert_eq!(w.b.kernel.now(), had);
+        assert!(rate_words(&mut w).unwrap().time(500) >= seen);
         // Said again changes nothing: the counter is not behind.
-        assert_eq!(columen_kernel::jumped(&mut w.b, &mut w.hw), Ok(had - 500));
+        assert_eq!(
+            columen_kernel::jumped(&mut w.b, &mut w.hw, last),
+            Ok(had - 500)
+        );
         let after = rate_words(&mut w);
         assert!(before.is_some() && w.b.facts.time.is_some());
         if let (Some(before), Some(after)) = (before, after) {
