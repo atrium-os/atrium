@@ -72,6 +72,18 @@ unsafe fn jail_remove(_jid: i32) -> i32 {
 /// that name is currently running (already exited, or never created).
 #[cfg(target_os = "freebsd")]
 pub fn jail_id_by_name(name: &str) -> Option<i32> {
+    jail_get_by_name(name, 0)
+}
+
+/// As [`jail_id_by_name`], but a jail that is going away (removed, its
+/// mounts and sockets still draining) counts too.
+#[cfg(target_os = "freebsd")]
+pub fn jail_id_by_name_or_dying(name: &str) -> Option<i32> {
+    jail_get_by_name(name, JAIL_DYING)
+}
+
+#[cfg(target_os = "freebsd")]
+fn jail_get_by_name(name: &str, flags: i32) -> Option<i32> {
     let cname = CString::new(name).ok()?;
     let cname = cname.as_bytes_with_nul();
     // iov[0] = key "name", iov[1] = the name value. flags=0 = exact
@@ -88,13 +100,18 @@ pub fn jail_id_by_name(name: &str) -> Option<i32> {
         },
     ];
     // SAFETY: both iov entries point into buffers (`key` static, `cname`
-    // owned) that outlive the call; jail_get with flags=0 reads them.
-    let jid = unsafe { jail_get(iov.as_mut_ptr(), iov.len() as u32, 0) };
+    // owned) that outlive the call; jail_get only reads them.
+    let jid = unsafe { jail_get(iov.as_mut_ptr(), iov.len() as u32, flags) };
     if jid > 0 { Some(jid) } else { None }
 }
 
 #[cfg(not(target_os = "freebsd"))]
 pub fn jail_id_by_name(_name: &str) -> Option<i32> {
+    None
+}
+
+#[cfg(not(target_os = "freebsd"))]
+pub fn jail_id_by_name_or_dying(_name: &str) -> Option<i32> {
     None
 }
 

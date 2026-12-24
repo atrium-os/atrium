@@ -1089,6 +1089,8 @@ files_writers = ["org.atrium.scrinium"]
 # folders (its overlay, its .pane-data/<id>); these may also mount their own
 # .sheets-recovery-<key> stores.
 recovery_writers = ["org.atrium.sheets"]
+# The IDEs whose jail may mount a picked workspace's work read-write.
+workspace_writers = ["org.atrium.artifex"]
 class_ro_subtrees = [
     "/var/run/atrium/fasti",
     "/var/run/atrium/album",

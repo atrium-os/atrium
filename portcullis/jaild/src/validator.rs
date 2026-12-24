@@ -622,10 +622,11 @@ fn validate_person_folders(req: &CreateJailRequest, policy: &Policy) -> Result<(
             Err(_) => return refuse(),
         };
         let recovery = policy.apps.recovery_writers.iter().any(|a| a == app_id);
+        let ide = policy.apps.workspace_writers.iter().any(|a| a == app_id);
         for home in [format!("/home/{owner}"), format!("/usr/home/{owner}")] {
             let home = std::path::Path::new(&home);
             // In the home, or above it: only this app's own folders.
-            if (src.starts_with(home) || home.starts_with(&src)) && !own_app_folder(home, &src, app_id, recovery) && !workspace_work(home, &src) {
+            if (src.starts_with(home) || home.starts_with(&src)) && !own_app_folder(home, &src, app_id, recovery) && !(ide && workspace_work(home, &src)) {
                 return refuse();
             }
         }
@@ -634,8 +635,9 @@ fn validate_person_folders(req: &CreateJailRequest, policy: &Policy) -> Result<(
 }
 
 /// `src` is exactly a workspace's `work` (`.atrium/workspaces/<name>/work`),
-/// which portcullisd mounts read-write into an IDE (`workspace-exec`) only
-/// after the person picked that workspace in it (homes.md §5.3). It is the
+/// which portcullisd mounts read-write into an IDE (`workspace-exec`, listed
+/// in `apps.workspace_writers`) only after the person picked that workspace
+/// in it (homes.md §5.3). It is the
 /// workspace's own tree, never one of the person's folders, and nothing above
 /// or beside it qualifies.
 fn workspace_work(home: &std::path::Path, src: &std::path::Path) -> bool {
@@ -3389,8 +3391,8 @@ mod tests {
             ("/home/alice/.atrium/apps", MountKind::RwNullfs, false),
             ("/home/alice/Projects", MountKind::RwNullfs, false),
             ("/home/alice/.atrium/apps/../../Projects", MountKind::RwNullfs, false),
-            // A picked workspace's work (an IDE), and nothing near it.
-            ("/home/alice/.atrium/workspaces/w/work", MountKind::RwNullfs, true),
+            // A workspace's work: only for a listed IDE (below).
+            ("/home/alice/.atrium/workspaces/w/work", MountKind::RwNullfs, false),
             ("/home/alice/.atrium/workspaces/w/work/sub", MountKind::RwNullfs, false),
             ("/home/alice/.atrium/workspaces/w", MountKind::RwNullfs, false),
             ("/home/alice/.atrium/workspaces", MountKind::RwNullfs, false),
@@ -3407,8 +3409,20 @@ mod tests {
         r.class = Some(JailClass::App { owner: "alice".into(), app_id: "org.atrium.scrinium".into(), debug: false });
         r.mounts = vec![mount("/home/alice/Documents", MountKind::RwNullfs)];
         assert!(validate_person_folders(&r, &p).is_ok(), "Files");
-        // Sheets' recovery stores: Sheets only.
+        // A picked workspace's work: a listed IDE only, and nothing near it.
         let mut p = p;
+        p.apps.workspace_writers = vec!["org.example.ide".into()];
+        r.class = Some(JailClass::App { owner: "alice".into(), app_id: "org.example.ide".into(), debug: false });
+        for (src, ok) in [("/home/alice/.atrium/workspaces/w/work", true),
+                          ("/home/alice/.atrium/workspaces/w/work/sub", false),
+                          ("/home/alice/.atrium/workspaces/w", false),
+                          ("/home/alice/.atrium/workspaces", false),
+                          ("/home/alice/.atrium/workspaces/.x/work", false),
+                          ("/home/alice/Documents", false)] {
+            r.mounts = vec![mount(src, MountKind::RwNullfs)];
+            assert_eq!(validate_person_folders(&r, &p).is_ok(), ok, "IDE {src}");
+        }
+        // Sheets' recovery stores: Sheets only.
         p.apps.recovery_writers = vec!["org.atrium.sheets".into()];
         r.class = Some(JailClass::App { owner: "alice".into(), app_id: "org.atrium.sheets".into(), debug: false });
         for (src, ok) in [("/home/alice/.atrium/apps/.sheets-recovery-ab/0/autosave", true),
@@ -3892,6 +3906,8 @@ mod kani_proofs {
                 class_ro_subtrees: Vec::new(),
                 class_rw_subtrees: Vec::new(),
                 files_writers: Vec::new(),
+                recovery_writers: Vec::new(),
+                workspace_writers: Vec::new(),
             },
             resource_control: Default::default(),
             mlock: Default::default(),

@@ -1108,6 +1108,19 @@ fn handle_create(
      * Exec'd jails skip this — they share a name across many
      * launches, none of which we track. */
     if req.exec.is_none() && state.has_name(&req.name) && !dry_run && ffi::jail_id_by_name(&req.name).is_none() {
+        // A jail that was removed lingers as dying while its mounts and
+        // sockets drain: it still holds the name's mounts, so wait for it
+        // to be gone (bounded), else refuse.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while ffi::jail_id_by_name_or_dying(&req.name).is_some() {
+            if std::time::Instant::now() >= deadline {
+                return Err(JaildError::PolicyViolation {
+                    rule:   "name.duplicate",
+                    detail: format!("{:?}'s old jail is still going away; try again", req.name),
+                });
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
         forget_vanished(&req.name, state, state_path)?;
     }
     if req.exec.is_none() && state.has_name(&req.name) {

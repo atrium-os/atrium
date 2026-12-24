@@ -1539,6 +1539,11 @@ pub struct AppsPolicy {
     /// the owner's app folders (Sheets).
     #[serde(default)]
     pub recovery_writers:          Vec<String>,
+    /// The IDEs (apps with `workspace-exec`, by id) whose jail may mount a
+    /// workspace's `work` (`~/.atrium/workspaces/<name>/work`) read-write:
+    /// portcullisd mounts the one the person picked (homes.md §5.3).
+    #[serde(default)]
+    pub workspace_writers:         Vec<String>,
 }
 
 
@@ -2552,6 +2557,7 @@ mod kani_proofs {
                 class_rw_subtrees: vec![],
                 files_writers: vec![],
                 recovery_writers: vec![],
+                workspace_writers: vec![],
             },
             resource_control: ResourceControl::default(),
             mlock: MlockPolicy::default(),
