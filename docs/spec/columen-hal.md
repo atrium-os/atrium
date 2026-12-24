@@ -4073,7 +4073,10 @@ layer gives it the time and one timer for each core.
   rate in it, a second for a second's counts, and its own timed wait a fiftieth of
   a second by it; a write to the page is a fault (two checks). Planted: the frame
   made to be written, the offset left out, each half of the version check gone, a
-  short shift: 5 of 5 found on the host. **Not in it:** the kernel writing the page
+  short shift: 5 of 5 found on the host. Under KVM on the box at d7048a0, with
+  Vaahana e8890b1: the boot test 178 of 178 three times, the page read and the
+  write refused in each, no command to a unit waited for room, and the longest
+  hold of the first measured group 286,220 / 164,252 / 150,040 counts. **Not in it:** the kernel writing the page
   again. A sealed frame is never written, which is right until the counter can
   jump; the suspend step (C-T-8) has to replace the frame by one the kernel keeps
   a way to write, and the version word is there for that day, so no reader changes.
