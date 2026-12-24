@@ -1802,6 +1802,58 @@ Headless first; the setup screens call the same functions.
   only the key id, uuid, sealed flag and suite of a copy before that
   copy's HMAC verifies under the loaded key (`tessera_fs.c`, the sealed
   mount: `tessera_sb_verify` on each copy, then the newer of those that
-  verify). The account step is prefilled with the name RS_ENVELOPE gave.
+  verify). The setup screens prefill the account step with the name
+  RS_ENVELOPE gave (with the screens, below).
 - Not yet: the setup screens (pick the disk, type the card, "<disk>
   becomes this computer's backup disk for …" with the B4-L1 note).
+
+### 15.10 B4c design: bringing the files back after login (2026-12-24)
+
+The first login has each restored persona's folders as empty roots of
+its old group (§15.8). The files come back by one press per persona, as
+B2-H1 asks of every restore.
+
+1. **Who knows.** atrium-volumes records `restore_pending` per group.
+   portcullisd's `BackupSources` (horreumd only) carries it per persona,
+   with each pending folder's name under the home (`Documents`, ...).
+2. **What shows.** Curia's Backup page asks horreumd `Status`, which now
+   says per persona `restore_pending` and, for each disk that holds that
+   persona's group, the newest version of each folder whose name is a
+   pending folder's. The page shows "Bring back Work's files from <disk>
+   (as of <time>)" and "Start fresh", before anything else on the page.
+   Curia opens on it at the first login while a persona is pending.
+3. **The press.** Curia sends horreumd `RestoreHome { disk, persona }`
+   (Curia only, as RETIRE). horreumd shows Sigillum's sheet naming the
+   persona, the disk and the time ("Put Work's files from <disk>, as of
+   <time>, back in Documents, Pictures"). On yes, for each pending folder
+   matched by name, horreumd asks portcullisd `RestoreTarget { persona,
+   name }`; portcullisd asks atrium-volumes, which opens that domain root
+   (O_DIRECTORY|O_NOFOLLOW from a dir fd walk, as Backup sources are
+   checked), checks it is the group's own root, still pending and empty,
+   and passes a CAP_FSTAT descriptor back (atrium-fdpass) through
+   portcullisd to horreumd. horreumd runs BK_RESTORE of the newest version
+   into it. A folder that is no longer empty, or not matched, is skipped
+   and named in the reply.
+4. **Kernel.** BK_RESTORE refuses a domain's root today (it restores into
+   a new folder inside a domain). It gains one case: the target may be a
+   domain root when the root is empty, the domain's group is an adopted
+   one (its record's key uuid is not the volume's), and the job's source
+   group is that same group. Nothing else changes: the owner rule
+   (`tessera_bk_restore_target_ok`) still applies.
+5. **The end.** After the last folder, horreumd sends portcullisd
+   `RestoreFinished { persona }`; atrium-volumes clears `restore_pending`
+   (only for that person's group, and only from horreumd via
+   portcullisd), and the plain folders that waited move in at the next
+   login, as any. "Start fresh" (Curia only, no sheet: nothing is lost,
+   the disk keeps its copies) clears it the same way without restoring.
+6. **Afterwards.** The disk keeps backing the persona up (step 5 of §15.7
+   made its copy item), so the next backup writes to it from this
+   machine.
+
+Questions for review: (a) is the kernel's root case narrow enough, or
+should atrium-volumes instead make a fresh subfolder per folder, as
+Files does, and avoid the kernel change? (b) Name matching of folders
+between machines: a person with two folders of one name on the old
+machine, or none here. (c) Should "Start fresh" need the sheet, since it
+ends the prompt for good (the restore can still be done by hand from
+Files, as B2)? (d) Curia opening itself at first login.
