@@ -165,6 +165,8 @@ enum Op {
     SetBuffer(SlotRef, SlotRef),
     /// Where the thread's faults are reported.
     SetFaultEndpoint(SlotRef, Option<A>),
+    /// The notification the thread listens to while it receives.
+    BindNotification(SlotRef, Option<A>),
     /// The thread the core runs faults.
     Faulted,
     /// The thread's slot addresses start at the CNode.
@@ -350,6 +352,10 @@ struct Seen {
     /// all, those of a caller that had waited in a queue, those of an
     /// answer, and those between two threads that share one frame.
     long_copied: u64,
+    /// Receives a signal ended, and receives answered at once with
+    /// bits that were there (kernel spec §6.3a).
+    heard_signal: u64,
+    heard_at_once: u64,
     long_from_queue: u64,
     long_answered: u64,
     long_shared: u64,
@@ -1921,6 +1927,7 @@ impl World {
             | Op::CallUntil(..)
             | Op::RecvUntil(..)
             | Op::SetFaultEndpoint(..)
+            | Op::BindNotification(..)
             | Op::Faulted
             | Op::ConfigureBudget(..) => {
                 unreachable!("{op:?} in a world without cores")
@@ -2183,6 +2190,20 @@ impl World {
                 (_, Some(Wait::Answering { .. })) => {
                     next.remove(&t.0);
                 }
+                // A signal ended its receive: what it is to find in
+                // its registers is the kernel's mark and no word.
+                (Some(Wait::Receiving { also: Some(_), .. }), None)
+                    if well(self, t)
+                        && !matches!(
+                            op,
+                            Op::Call(..) | Op::CallUntil(..) | Op::SendNow(..) | Op::Faulted
+                        ) =>
+                {
+                    assert!(matches!(op, Op::Signal(..)), "{op:?}");
+                    next.insert(t.0, columen_core::Message::NOTIFIED);
+                    due.push(t);
+                    self.seen.heard_signal += 1;
+                }
                 (Some(Wait::Receiving { .. }), None) if well(self, t) => {
                     assert!(
                         matches!(
@@ -2235,6 +2256,20 @@ impl World {
                     self.copy_long(before, Some(caller), *t, words);
                     self.seen.long_from_queue += self.seen.long_copied - had;
                 }
+            }
+        }
+        // A receive that found bits at the notification its thread
+        // is bound to was answered at once, the same way.
+        if let (Some(t), None) = (receiver, met) {
+            let taken = self
+                .headers
+                .keys()
+                .any(|id| before.bits_of(ObjId(*id)) != 0 && self.model.bits_of(ObjId(*id)) == 0);
+            let stood = before.wait_of(t).is_none() && self.model.wait_of(t).is_none();
+            if taken && stood {
+                next.insert(t.0, columen_core::Message::NOTIFIED);
+                due.push(t);
+                self.seen.heard_at_once += 1;
             }
         }
         self.carried = next;
@@ -2631,11 +2666,12 @@ impl World {
                     // names the notification back.
                     if let Some(waiter) = h.waiter(mem, KEYS).unwrap() {
                         assert_eq!(bits, 0, "a waiter at a word with bits: {ctx}");
-                        assert_eq!(
-                            waiter.wait(mem, KEYS).unwrap(),
-                            Some(Waiting::Notified(h)),
-                            "the waiter names another: {ctx}"
-                        );
+                        let names = match waiter.wait(mem, KEYS).unwrap() {
+                            Some(Waiting::Notified(n)) => Some(n),
+                            Some(Waiting::Receiving(..)) => waiter.listens(mem, KEYS).unwrap(),
+                            _ => None,
+                        };
+                        assert_eq!(names, Some(h), "the waiter names another: {ctx}");
                     }
                     self.seen.bits_kept += u64::from(bits != 0);
                     self.seen.badge_kept += u64::from(bits >> 63 != 0);
@@ -3158,6 +3194,20 @@ impl World {
             answer,
             "answer: {ctx}"
         );
+        // The notification it is bound to, and the one it listens to
+        // while it receives.
+        assert_eq!(
+            self.kernel.bound_of(h).unwrap(),
+            self.model.bound_of(id).map(addr),
+            "bound: {ctx}"
+        );
+        let listens = match self.model.wait_of(id) {
+            Some(Wait::Receiving {
+                also: Some((n, _)), ..
+            }) => Some(object(n)),
+            _ => None,
+        };
+        assert_eq!(h.listens(mem, KEYS).unwrap(), listens, "listens: {ctx}");
         // Where its faults go, how many it has had, and whether the
         // wait it is in is a fault's.
         let (at, faults) = self.model.faults_of(id).unwrap();
@@ -4277,6 +4327,16 @@ impl World {
                     KernelCall::SetFaultEndpoint { thread, at },
                     Box::new(move |k: &mut K, _: &mut Hw| {
                         done(k.set_fault_endpoint(t, at.map(addr)))
+                    }),
+                    Note::Nothing,
+                )
+            }
+            Op::BindNotification(thread, at) => {
+                let t = self.name(thread);
+                (
+                    KernelCall::BindNotification { thread, at },
+                    Box::new(move |k: &mut K, _: &mut Hw| {
+                        done(k.bind_notification(t, at.map(addr)))
                     }),
                     Note::Nothing,
                 )
@@ -6284,6 +6344,7 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
             | Op::SetSpace(..)
             | Op::SetBuffer(..)
             | Op::SetFaultEndpoint(..)
+            | Op::BindNotification(..)
             | Op::SetRoot(..)
             | Op::BindSched(..)
             | Op::UnbindSched(..)
@@ -6357,6 +6418,7 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
         | Op::SetSpace(..)
         | Op::SetBuffer(..)
         | Op::SetFaultEndpoint(..)
+        | Op::BindNotification(..)
         | Op::SetRoot(..)
         | Op::BindSched(..)
         | Op::UnbindSched(..)
@@ -13506,7 +13568,7 @@ fn time_and_threads_on_queues_go_alike_in_both() {
 /// and what its timer is set for are the model's.
 #[test]
 fn calls_and_receives_with_deadlines_go_alike_in_both() {
-    deadline_walk(false, false);
+    deadline_walk(false, false, false);
 }
 
 /// The same with long messages (kernel spec §6.1.3): each thread has
@@ -13518,7 +13580,7 @@ fn calls_and_receives_with_deadlines_go_alike_in_both() {
 /// buffer and nowhere else. A send is among the calls.
 #[test]
 fn long_messages_among_three_cores_go_from_buffer_to_buffer_alike_in_both() {
-    deadline_walk(true, false);
+    deadline_walk(true, false, false);
 }
 
 /// The same with faults (kernel spec §4.3a): two threads report
@@ -13531,10 +13593,24 @@ fn long_messages_among_three_cores_go_from_buffer_to_buffer_alike_in_both() {
 /// it the thread stops until it is resumed.
 #[test]
 fn faults_among_three_cores_are_reported_or_stop_the_thread_alike_in_both() {
-    deadline_walk(false, true);
+    deadline_walk(false, true, false);
 }
 
-fn deadline_walk(longs: bool, faults: bool) {
+/// The same with threads bound to a notification (kernel spec
+/// §6.3a): two of the three are, and are bound and unbound as the
+/// walk goes. A receive finds bits and is answered with them under
+/// the kernel's mark, before a caller that waits; a receiver that
+/// waits has the notification's one place, and a signal, a caller, a
+/// timer, a suspension, a new root or the notification's end each
+/// free it; a thread unbound while it waits goes on receiving. After
+/// every step the two ends name each other in the kernel's memory as
+/// in the model.
+#[test]
+fn receivers_bound_to_a_notification_among_three_cores_go_alike_in_both() {
+    deadline_walk(false, false, true);
+}
+
+fn deadline_walk(longs: bool, faults: bool, bound: bool) {
     const PER_WORLD: u64 = 300;
     let worlds = steps() / 16 / PER_WORLD;
     let only: Option<u64> = std::env::var("COLUMEN_WORLD")
@@ -13551,6 +13627,11 @@ fn deadline_walk(longs: bool, faults: bool) {
     let mut gave_up = 0u64;
     // And the addresses a new root CNode made a thread forget.
     let mut forgot = 0u64;
+    // Receivers that listened: woken by a signal, answered with bits
+    // that were there, met by a caller, unbound while they waited,
+    // let go as their notification or their Reply object went,
+    // ended by a timer.
+    let mut heard = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
     for seed in (1..=worlds).filter(|s| only.is_none_or(|o| o == *s)) {
         let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
         // The world of threads that run, with an endpoint and two
@@ -13572,11 +13653,23 @@ fn deadline_walk(longs: bool, faults: bool) {
             via: (s.cnode == c).then_some(3),
             index: s.index,
         };
-        let bells = free.map(|s| (s, through(s)));
-        for (kind, dsts) in [
+        let mut bells = free.map(|s| (s, through(s)));
+        let mut made = vec![
             (Kind::Endpoint, vec![free[0]]),
             (Kind::Reply, vec![free[1], free[2]]),
-        ] {
+        ];
+        // With a notification there is room for one Reply object.
+        if bound {
+            made[1].1.pop();
+        }
+        // One notification, which the walk's waits and signals then
+        // do find, most of the time.
+        let bell = (free[2], through(free[2]));
+        if bound {
+            made.push((Kind::Notification, vec![bell.0]));
+            bells = [bell, bell, bells[2]];
+        }
+        for (kind, dsts) in made {
             let make = Op::Retype {
                 untyped: S::BOOT_UNTYPED_SLOT,
                 kind,
@@ -13585,7 +13678,8 @@ fn deadline_walk(longs: bool, faults: bool) {
             };
             assert_eq!(w.apply(&make), Ok(true));
         }
-        let (ep, replies) = (through(free[0]), [free[1], free[2]]);
+        let second = if bound { free[1] } else { free[2] };
+        let (ep, replies) = (through(free[0]), [free[1], second]);
         if longs {
             // Two threads share the frame the world has mapped; the
             // third has one of its own.
@@ -13613,6 +13707,14 @@ fn deadline_walk(longs: bool, faults: bool) {
             };
             for (thread, at) in threads.into_iter().zip([Some(ep), Some(ep), third]) {
                 assert_eq!(w.apply(&Op::SetFaultEndpoint(thread, at)), Ok(true));
+            }
+        }
+        if bound {
+            for thread in [threads[0], threads[2]] {
+                assert_eq!(
+                    w.apply(&Op::BindNotification(thread, Some(bell.1))),
+                    Ok(true)
+                );
             }
         }
         w.cored_mut().serve_first = seed % 2 == 0;
@@ -13665,6 +13767,19 @@ fn deadline_walk(longs: bool, faults: bool) {
                 let had = named(&w).is_some();
                 w.call_on(core, &op);
                 forgot += u64::from(had && named(&w).is_none());
+            } else if bound && rng.chance(12) && !w.cored().joined.is_waiting(core) {
+                // Bound to the notification, to a capability that is
+                // none, or to nothing; now and then a new root, which
+                // forgets it.
+                let thread = threads[rng.below(3)];
+                let op = match rng.below(10) {
+                    0..=4 => Op::BindNotification(thread, Some(bell.1)),
+                    5 => Op::BindNotification(thread, Some(ep)),
+                    6 => Op::SetRoot(thread, slot(a, 5), 1000),
+                    _ => Op::BindNotification(thread, None),
+                };
+                w.cored_mut().on = rng.chance(60).then(|| rng.below(CORES) as u8);
+                w.call_on(core, &op);
             } else if rng.chance(45) && !w.cored().joined.is_waiting(core) {
                 let now = w.model.now();
                 let soon = |rng: &mut Rng| match rng.below(10) {
@@ -13686,6 +13801,26 @@ fn deadline_walk(longs: bool, faults: bool) {
                 }
             } else {
                 clock_step(&mut w, &mut rng, &bells);
+            }
+            for (t, was, _) in waits_before.iter().filter(|_| bound) {
+                let Some(Wait::Receiving {
+                    reply,
+                    also: Some(_),
+                    ..
+                }) = was
+                else {
+                    continue;
+                };
+                match (w.model.wait_of(*t), w.model.answer(*t)) {
+                    // Still receiving: unbound, if it listens no more.
+                    (Some(Wait::Receiving { also, .. }), _) => heard.3 += u64::from(also.is_none()),
+                    // Met by a caller, whom the Reply object holds.
+                    (None, _) if w.model.held_by(reply.0).is_some() => heard.2 += 1,
+                    (None, Some(Err(Error::TimedOut))) => heard.5 += 1,
+                    // The notification went, with its last capability.
+                    (None, Some(Err(Error::PeerGone))) => heard.4 += 1,
+                    _ => {}
+                }
             }
             for (t, was, ran) in waits_before {
                 let is = |x: Option<Wait>, held: bool| match x {
@@ -13730,10 +13865,17 @@ fn deadline_walk(longs: bool, faults: bool) {
         long.1 += w.seen.long_from_queue;
         long.2 += w.seen.long_answered;
         long.3 += w.seen.long_shared;
+        heard.0 += w.seen.heard_signal;
+        heard.1 += w.seen.heard_at_once;
     }
     println!("timed out {timed_out}, held {held_timed}, receiving {receiving_timed}, queued {queued_timed}, answers with words {words}");
     println!("long messages (copied, from a queue, answers, in a shared frame, not accepted, no buffer to send from): {long:?}");
     println!("faults (met from the queue, met at once, gone on untold, stopped): {fault:?}, of a revoker {gave_up}");
+    println!("receivers that listened (signalled, had bits, met, unbound, peer gone, timed out): {heard:?}");
+    if only.is_none() && bound {
+        assert!(heard.0 > 0 && heard.1 > 0 && heard.2 > 0, "{heard:?}");
+        assert!(heard.3 > 0 && heard.4 > 0 && heard.5 > 0, "{heard:?}");
+    }
     if only.is_none() && faults {
         assert!(fault.0 > 0 && fault.1 > 0 && fault.2 > 0 && fault.3 > 0);
         assert!(gave_up > 0 && forgot > 0, "{gave_up} {forgot}");
@@ -13745,7 +13887,7 @@ fn deadline_walk(longs: bool, faults: bool) {
     }
     // (The walk with faults spends its steps on those: the two
     // walks before it are held to these counts.)
-    if only.is_none() && !faults {
+    if only.is_none() && !faults && !bound {
         // Answers reached registers with the words of the caller met
         // or of the answer, checked one by one (C-IPC-2 among cores).
         assert!(words > worlds, "{words}");

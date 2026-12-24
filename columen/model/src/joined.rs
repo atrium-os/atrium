@@ -457,6 +457,11 @@ pub enum KernelCall {
         thread: SlotRef,
         at: Option<SlotAddr>,
     },
+    /// `Thread.BindNotification` (kernel spec §6.3a).
+    BindNotification {
+        thread: SlotRef,
+        at: Option<SlotAddr>,
+    },
     /// No call: the thread the core runs has faulted, and the kernel
     /// reports it or stops the thread.
     Faulted {
@@ -1898,6 +1903,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             KernelCall::SetFaultEndpoint { thread, at } => {
                 done(caps.set_fault_endpoint(thread, at))
             }
+            KernelCall::BindNotification { thread, at } => done(caps.bind_notification(thread, at)),
             KernelCall::Faulted { budget } => {
                 let thread = by.ok_or(Error::NotConfigured)?;
                 caps.faulted(thread, budget)
