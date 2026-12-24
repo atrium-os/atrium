@@ -128,6 +128,9 @@ rw_paths = [
     # socket tree.
     "/var/db/arca",
     "/atrium/sockets/arca",
+    # arcad's setup socket dir (backup.md §15.8); [arca_setup] keeps every
+    # other jail from mounting it or a directory above it.
+    "/var/run/arca-setup",
 
     # Aura's two daemons (wifi.md §8.3), each binding in its own dir:
     # aura-mlme's mlme.sock, aura-keys' keys.sock.
