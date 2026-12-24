@@ -502,8 +502,12 @@ impl State {
                 let disk = self.disk_name(&user, &disk)?;
                 let q = |s: &str| format!("\u{201c}{}\u{201d}", passwords::sheet_text(s));
                 return Some(if op == volume_op::GK_ADOPT {
-                    // No recovery envelope yet (B4): said before the press.
-                    (user, format!("Back up {} to the backup disk {}? It can be restored on this computer only.", q(persona), q(&disk)))
+                    // Where it can be restored, said before the press: a
+                    // store with the recovery key's backup key also writes
+                    // the envelope a new computer opens (backup.md §15).
+                    let anywhere = self.stores.get(&user).is_some_and(|s| s.recovery_pubkey().is_some() && s.has_backup_auth());
+                    let whereto = if anywhere { "on this computer, or on a new one with your recovery key" } else { "on this computer only" };
+                    (user, format!("Back up {} to the backup disk {}? It can be restored {whereto}.", q(persona), q(&disk)))
                 } else {
                     (user, format!("Stop backing up {} to the backup disk {}", q(persona), q(&disk)))
                 });
@@ -1238,7 +1242,7 @@ impl State {
         }
         // The persona's folders' key: exactly one key group.
         let homes: Vec<_> = metas.iter().filter(|m| m.kind == Kind::VolumeKey).filter_map(|m| decode_scope(&m.scope).filter(|&(_, _, g)| g != 0).map(|s| (m, s))).collect();
-        let [(home, (_, home_uuid, group))] = homes[..] else { return reply(status::UNSUPPORTED) };
+        let [(home, (home_key_id, home_uuid, group))] = homes[..] else { return reply(status::UNSUPPORTED) };
         *item = Some(home.id);
         if !verified {
             return reply(status::NEEDS_VERIFICATION);
@@ -1296,6 +1300,23 @@ impl State {
         let mut out = key_id.to_vec();
         out.extend_from_slice(&group.to_le_bytes());
         out.extend_from_slice(&home_uuid);
+        // The envelope a new computer restores from (backup.md §15 B4a),
+        // when the store has a recovery key to seal to and its backup key.
+        let store = match self.volume_store(user, persona, false) {
+            Ok(s) => s,
+            Err(r) => return r,
+        };
+        if let (Some(rec_pub), Some(k_auth)) = (store.recovery_pubkey(), tri!(store.backup_auth())) {
+            let e = crate::horreum::Envelope {
+                user: user.to_string(),
+                persona: persona.to_string(),
+                group,
+                key_id: home_key_id,
+                key_uuid: home_uuid,
+                key: tri!(LockedBuf::from_slice(key).map_err(Error::Io)),
+            };
+            out.extend_from_slice(&tri!(crate::horreum::seal_envelope(&e, &disk, &rec_pub, k_auth.as_ref())));
+        }
         ok(out)
     }
 
@@ -2819,6 +2840,7 @@ impl State {
                     if let Some(c) = nv_counter {
                         tri!(s.set_rollback_counter(c));
                     }
+                    tri!(s.set_backup_auth(tri!(crate::horreum::backup_auth(&rec)).as_ref()));
                     self.stores.insert(user, s);
                     ok(Vec::new())
                 } else {
@@ -2835,6 +2857,9 @@ impl State {
                     ));
                     if let Some(c) = tri!(self.read_tpm_counter()) {
                         tri!(s.set_rollback_counter(c));
+                    }
+                    if let Some(rec) = recovery.as_ref() {
+                        tri!(s.set_backup_auth(tri!(crate::horreum::backup_auth(rec)).as_ref()));
                     }
                     self.stores.insert(user, s);
                     ok(Vec::new())
@@ -3088,16 +3113,27 @@ impl State {
                         tri!(s.reset_rollback_counter(nv_counter));
                     }
                     tri!(crate::tpm::TpmRuntime::write_user_secret(&user_dir, &new_blob, true));
+                    if !s.has_backup_auth() {
+                        tri!(s.set_backup_auth(tri!(crate::horreum::backup_auth(&rec)).as_ref()));
+                    }
                     self.stores.insert(user.clone(), s);
                     tri!(self.bump_rollback_counter());
                 } else {
+                    // The recovery public key comes from the key just
+                    // checked: a store made without it gets it here.
+                    let rec_pub = tri!(crate::tpm::recovery_pubkey(&rec));
                     tri!(s.recover_root_with_personas(
                         &rec,
                         &new_a,
                         false,
-                        None,
+                        Some(rec_pub),
                         &HashMap::new(),
                     ));
+                    // A store made before the backup key gets it here: the
+                    // person has just typed the recovery key it comes from.
+                    if !s.has_backup_auth() {
+                        tri!(s.set_backup_auth(tri!(crate::horreum::backup_auth(&rec)).as_ref()));
+                    }
                     self.stores.insert(user.clone(), s);
                 }
                 ok(Vec::new())

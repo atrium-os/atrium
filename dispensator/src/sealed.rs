@@ -245,6 +245,10 @@ pub mod arca {
             VK_OLDER | VK_FORGET | GK_DROP if body.is_empty() => "ok".into(),
             // The copy's key id, its group, the key uuid its blobs use.
             GK_ADOPT if body.len() == 40 => format!("ok {} {} {}", super::hex(&body[..16]), u64::from_le_bytes(body[16..24].try_into().unwrap()), super::hex(&body[24..])),
+            // Then the recovery envelope (backup.md §15 B4a), when there is one.
+            GK_ADOPT if body.len() > 40 && body.len() <= 40 + super::ENVELOPE_MAX => {
+                format!("ok {} {} {} {}", super::hex(&body[..16]), u64::from_le_bytes(body[16..24].try_into().unwrap()), super::hex(&body[24..40]), super::hex(&body[40..]))
+            }
             // How many copies were loaded.
             GK_LOAD if body.len() >= 4 && (body.len() - 4) % 24 == 0 => format!("ok {}", u32::from_le_bytes(body[..4].try_into().unwrap())),
             // The stick's name from its recovery slot, in hex (any bytes).
@@ -255,14 +259,85 @@ pub mod arca {
     }
 }
 
-/// `GK_ADOPT`'s answer as the child prints it (`KEYID GROUP KEYUUID`):
-/// what `TESSERA_IOC_GROUP_ADOPT` needs.
-pub fn gk_adopt_answer(a: &str) -> Option<([u8; 16], u64, [u8; 16])> {
+/// The largest recovery envelope arcad answers (arcad `horreum::ENVELOPE_MAX`
+/// is 340 bytes).
+pub const ENVELOPE_MAX: usize = 1024;
+
+/// `GK_ADOPT`'s answer as the child prints it (`KEYID GROUP KEYUUID
+/// [ENVELOPE]`): what `TESSERA_IOC_GROUP_ADOPT` needs, and the envelope to
+/// keep on the disk, if the person's store made one.
+pub fn gk_adopt_answer(a: &str) -> Option<GkAdopted> {
     let mut w = a.split(' ');
     let key_id = unhex16(w.next()?)?;
     let group = w.next()?.parse().ok().filter(|&g| g != 0)?;
     let key_uuid = unhex16(w.next()?)?;
-    w.next().is_none().then_some((key_id, group, key_uuid))
+    let envelope = match w.next() {
+        None => None,
+        Some(h) => Some(unhex(h).filter(|e| !e.is_empty() && e.len() <= ENVELOPE_MAX)?),
+    };
+    w.next().is_none().then_some(GkAdopted { key_id, group, key_uuid, envelope })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct GkAdopted {
+    pub key_id: [u8; 16],
+    pub group: u64,
+    pub key_uuid: [u8; 16],
+    pub envelope: Option<Vec<u8>>,
+}
+
+/// Keep a recovery envelope as `.horreum/<group>.key` under the backup
+/// disk's root `dir` (backup.md §15 B4a, L1): root's own 0700 directory,
+/// then a fresh 0600 file written and synced, renamed over the old one,
+/// and the directory synced. Nothing is followed: a link or a non-directory
+/// in the way is an error.
+pub fn keep_envelope(dir: &std::fs::File, group: u64, envelope: &[u8]) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::io::{Error, Write};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let last = || Error::last_os_error();
+    let name = CString::new(".horreum").unwrap();
+    // SAFETY: `dir` is an open descriptor; `name` is NUL-terminated.
+    if unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o700) } != 0 && Error::last_os_error().raw_os_error() != Some(libc::EEXIST) {
+        return Err(last());
+    }
+    // SAFETY: as above; O_NOFOLLOW|O_DIRECTORY refuses a link or a file.
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(last());
+    }
+    // SAFETY: `fd` was just opened and is owned by nothing else.
+    let h = unsafe { std::fs::File::from_raw_fd(fd) };
+    let meta = h.metadata()?;
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid takes nothing and cannot fail.
+        let me = unsafe { libc::geteuid() };
+        if meta.uid() != me || meta.mode() & 0o077 != 0 {
+            return Err(Error::other(".horreum is not root's own private directory"));
+        }
+    }
+    let mut nonce = [0u8; 8];
+    std::fs::File::open("/dev/urandom").and_then(|mut f| std::io::Read::read_exact(&mut f, &mut nonce))?;
+    let tmp = CString::new(format!(".{group}.key.{}", hex(&nonce))).unwrap();
+    let dst = CString::new(format!("{group}.key")).unwrap();
+    // SAFETY: `h` is open; the name is fresh and NUL-terminated.
+    let f = unsafe { libc::openat(h.as_raw_fd(), tmp.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC, 0o600 as libc::c_uint) };
+    if f < 0 {
+        return Err(last());
+    }
+    // SAFETY: `f` was just opened and is owned by nothing else.
+    let mut file = unsafe { std::fs::File::from_raw_fd(f) };
+    let wrote = file.write_all(envelope).and_then(|()| file.sync_all());
+    drop(file);
+    // SAFETY: both names are NUL-terminated, relative to the open `h`.
+    if wrote.is_err() || unsafe { libc::renameat(h.as_raw_fd(), tmp.as_ptr(), h.as_raw_fd(), dst.as_ptr()) } != 0 {
+        let e = wrote.err().unwrap_or_else(last);
+        // SAFETY: as above.
+        unsafe { libc::unlinkat(h.as_raw_fd(), tmp.as_ptr(), 0) };
+        return Err(e);
+    }
+    h.sync_all()
 }
 
 /// `VK_FIND`'s answer as the child prints it (`PERSONA [LABELHEX]`): the
@@ -301,13 +376,52 @@ mod tests {
         r.extend_from_slice(&7u64.to_le_bytes());
         r.extend_from_slice(&[0x5a; 16]);
         let line = arca::answer(arca::GK_ADOPT, arca::OK, &r);
-        assert_eq!(gk_adopt_answer(line.strip_prefix("ok ").unwrap()), Some(([0xaa; 16], 7, [0x5a; 16])));
+        let k = |envelope| Some(GkAdopted { key_id: [0xaa; 16], group: 7, key_uuid: [0x5a; 16], envelope });
+        assert_eq!(gk_adopt_answer(line.strip_prefix("ok ").unwrap()), k(None));
+        r.extend_from_slice(&[0xe1; 340]);
+        let line = arca::answer(arca::GK_ADOPT, arca::OK, &r);
+        assert_eq!(gk_adopt_answer(line.strip_prefix("ok ").unwrap()), k(Some(vec![0xe1; 340])));
+        r.resize(40 + ENVELOPE_MAX + 1, 0);
+        assert_eq!(arca::answer(arca::GK_ADOPT, arca::OK, &r), "status 255", "an envelope over the bound");
+        assert!(gk_adopt_answer(&format!("{} 7 {} zz", "aa".repeat(16), "5a".repeat(16))).is_none());
+        assert!(gk_adopt_answer(&format!("{} 7 {} {} x", "aa".repeat(16), "5a".repeat(16), "e1".repeat(4))).is_none());
         assert_eq!(arca::answer(arca::GK_ADOPT, arca::OK, &r[..39]), "status 255");
         assert!(gk_adopt_answer(&format!("{} 0 {}", "aa".repeat(16), "5a".repeat(16))).is_none(), "group 0 is no key group");
         let mut l = 1u32.to_le_bytes().to_vec();
         l.extend_from_slice(&[0; 24]);
         assert_eq!(arca::answer(arca::GK_LOAD, arca::OK, &l), "ok 1");
         assert_eq!(arca::answer(arca::GK_LOAD, arca::OK, &l[..20]), "status 255");
+    }
+
+    #[test]
+    fn an_envelope_is_kept_privately_and_replaced_whole() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let d = tempfile_dir();
+        let dir = std::fs::File::open(&d).unwrap();
+        keep_envelope(&dir, 7, b"first").unwrap();
+        let k = d.join(".horreum/7.key");
+        assert_eq!(std::fs::read(&k).unwrap(), b"first");
+        assert_eq!(std::fs::metadata(&k).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::metadata(d.join(".horreum")).unwrap().mode() & 0o777, 0o700);
+        keep_envelope(&dir, 7, b"second").unwrap();
+        assert_eq!(std::fs::read(&k).unwrap(), b"second");
+        assert_eq!(std::fs::read_dir(d.join(".horreum")).unwrap().count(), 1, "no temporary left");
+        // A group-writable directory or a link in the way is refused.
+        std::fs::set_permissions(d.join(".horreum"), std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(keep_envelope(&dir, 7, b"x").is_err());
+        let e = tempfile_dir();
+        std::os::unix::fs::symlink(&d, e.join(".horreum")).unwrap();
+        assert!(keep_envelope(&std::fs::File::open(&e).unwrap(), 7, b"x").is_err());
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(&e);
+    }
+
+    fn tempfile_dir() -> std::path::PathBuf {
+        let mut n = [0u8; 8];
+        std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom").unwrap(), &mut n).unwrap();
+        let p = std::env::temp_dir().join(format!("keep-envelope-{}", hex(&n)));
+        std::fs::create_dir(&p).unwrap();
+        p
     }
 
     fn sb(sealed: bool) -> Vec<u8> {

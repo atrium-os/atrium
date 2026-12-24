@@ -18,6 +18,7 @@ pub mod client;
 pub mod cookie;
 pub mod courier;
 pub mod handles;
+pub mod horreum;
 pub mod jar;
 pub mod label;
 pub mod oauth;

@@ -1483,3 +1483,57 @@ only", §13.2); and nothing in first-boot setup reads a backup disk.
   so `O_EXCL` is only for the first write. A disk the old machine still
   adopts for the same group keeps working there: both machines hold the
   same K_p, and each sees the other's versions as the group's.
+
+### 15.5 B4a as built (2026-12-24)
+
+Shankar chose first-boot restore with all three recommended answers of
+§15.3 (2026-12-24).
+
+- **The backup key.** arca-store keeps `K_auth` in the header, sealed
+  under the after-first-unlock key (AAD `arca/v1/backup-auth`, user), so
+  it is there from the first unlock on, locked screen included, as
+  backups run then. A header with it is `ARCAHDR4` (v3's fields, then the
+  sealed key); a store without it keeps writing v3. `set_backup_auth`
+  takes a key once (the same key again is a no-op, another is refused:
+  nothing changes a recovery key yet). arcad derives it
+  (`horreum::backup_auth`, HKDF-SHA256 with info
+  `atrium-horreum-backup-auth-v1`) at `V_CREATE` when a recovery key is
+  given (TPM and plain paths), and at `V_RECOVER` for a store made before
+  it, which also gets its recovery public key there if it had none. That
+  is the "confirm the recovery key once" of B4-H1; Settings does not ask
+  for it yet.
+- **The envelope** (`arcad/src/horreum.rs`). `"HORRENV1"` | disk uuid |
+  group | ephemeral X25519 key | nonce | ciphertext | tag | HMAC-SHA256.
+  The AEAD key is HKDF(shared secret, salt = ephemeral key and recovery
+  public key, info `atrium-horreum-envelope-key-v1`); its AAD names the
+  purpose, version 1, the disk, the group, the recovery key's fingerprint
+  and the ephemeral key. The HMAC key is HKDF(K_auth, info
+  `atrium-horreum-envelope-mac-v1`) and covers every byte before it; the
+  opener checks it first. Deviation from B4-M1: the user, the persona,
+  the folder key's id and the key uuid are in the ciphertext, not the
+  AAD, because setup learns them from the envelope (the AEAD covers them
+  all the same). The key id is the persona's own folder key, not the
+  disk's copy. Nothing in the clear names a person.
+- **GK_ADOPT** answers the envelope after its 40 bytes when the store has
+  a recovery public key and K_auth, and the sheet then says "It can be
+  restored on this computer, or on a new one with your recovery key"
+  (otherwise "on this computer only", as before). dispensatord writes it
+  after the kernel adopted the group: `.horreum/` (root's 0700 directory,
+  made if missing, refused if a link or not private), a fresh 0600
+  temporary with `O_EXCL|O_NOFOLLOW`, written and synced, renamed to
+  `<group>.key`, then the directory synced (B4-L1). Each adoption writes a
+  fresh envelope over the last. The answer names whether one was written.
+- **Tests (host).** arca-store `backup_auth` (2: kept sealed, through lock
+  and reopen; tampered refused), arcad `horreum` (5: opens, wrong key or
+  disk or group, a seal to the public key without K_auth refused, every
+  flipped and cut byte refused, the derivation), arcad `volume` (3: the
+  envelope opens with the recovery key only and carries K_p; none without
+  a recovery key and the sheet says so; an older store gets K_auth at
+  V_RECOVER), dispensator `sealed` (the answer with an envelope and its
+  bound; `keep_envelope` mode, replace, refuses a shared directory or a
+  link). The TPM tests (`tpm_machine`, `tpm_p34`) fail on this Ubuntu's
+  swtpm at the same lines with and without this change (7 tests, before
+  this work too); `tpm_p34` now expects `ARCAHDR4`.
+- **Not yet.** No VM run: the write into a backup disk's root is a
+  Tessera write on a disk the kernel adopted, not yet seen on a real
+  disk. Next is B4b, the type 4 slot.

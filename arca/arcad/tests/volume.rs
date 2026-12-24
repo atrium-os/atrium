@@ -874,3 +874,70 @@ fn each_backup_disk_has_its_own_copy_and_a_removed_persona_drops_them() {
     let ring = k.lock().unwrap();
     assert!(!ring.loaded.iter().any(|(i, _)| i.key_id.to_vec() == one || i.key_id.to_vec() == two), "a removed persona's disk copies stay loaded");
 }
+
+#[test]
+fn with_a_recovery_key_the_backup_disk_gets_an_envelope_only_that_key_opens() {
+    let d = tempfile::tempdir().unwrap();
+    let mut s = State::new(d.path().into()).unwrap();
+    s.open_machine().unwrap();
+    let r = s.handle(&Label::Vestibulum, op::V_CREATE, &body(|w| { w.str("alice"); w.raw(&[1; 32]); w.raw(&[9; 32]); }));
+    assert_eq!(r.status, status::OK);
+    let k = Arc::new(Mutex::new(MemKeyring::default()));
+    s.keyring = Some(Box::new(k.clone()));
+    disk_key(&mut s, DISK, "Shelf");
+    let home = mint_folders(&mut s, "work", 7);
+    let b = gk_body("work", DISK, "Shelf");
+    let (_, words) = s.verify_prompt(&dispensatord(), volume_op::GK_ADOPT, &b).unwrap();
+    assert_eq!(words, "Back up \u{201c}work\u{201d} to the backup disk \u{201c}Shelf\u{201d}? It can be restored on this computer, or on a new one with your recovery key.");
+
+    let a = s.handle_verified(&dispensatord(), volume_op::GK_ADOPT, &b);
+    assert_eq!(a.status, status::OK);
+    let a = a.body.bytes().to_vec();
+    assert!(a.len() > 40, "the envelope follows the key");
+    assert_eq!(a[16..24], 7u64.to_le_bytes());
+    let blob = &a[40..];
+    let rec = arca_store::RootKey::from_bytes(&[9; 32]).unwrap();
+    let e = arcad::horreum::open_envelope(blob, &DISK, 7, &rec).unwrap();
+    assert_eq!((e.user.as_str(), e.persona.as_str(), e.group), ("alice", "work", 7));
+    assert_eq!(e.key_id.to_vec(), home, "the persona's own folder key, not the disk's copy");
+    assert_eq!(e.key_uuid, UUID);
+    let hk = k.lock().unwrap().loaded.iter().find(|(i, _)| i.key_id.to_vec() == home).unwrap().1;
+    assert_eq!(e.key.as_ref(), &hk[..], "K_p itself");
+    // The passcode is no recovery key; nor is another disk or group.
+    assert!(arcad::horreum::open_envelope(blob, &DISK, 7, &arca_store::RootKey::from_bytes(&[1; 32]).unwrap()).is_err());
+    assert!(arcad::horreum::open_envelope(blob, &[0xd3; 16], 7, &rec).is_err());
+
+    // Asked again: a fresh envelope for the same key.
+    let again = s.handle_verified(&dispensatord(), volume_op::GK_ADOPT, &b).body.bytes().to_vec();
+    assert_eq!(again[..40], a[..40]);
+    assert_eq!(arcad::horreum::open_envelope(&again[40..], &DISK, 7, &rec).unwrap().key.as_ref(), &hk[..]);
+}
+
+#[test]
+fn a_store_without_a_recovery_key_writes_no_envelope_and_says_so() {
+    let (_d, mut s, _k) = setup();
+    disk_key(&mut s, DISK, "Shelf");
+    mint_folders(&mut s, "work", 7);
+    let b = gk_body("work", DISK, "Shelf");
+    assert!(s.verify_prompt(&dispensatord(), volume_op::GK_ADOPT, &b).unwrap().1.ends_with("on this computer only."));
+    assert_eq!(s.handle_verified(&dispensatord(), volume_op::GK_ADOPT, &b).body.bytes().len(), 40);
+}
+
+#[test]
+fn a_store_made_before_the_backup_key_gets_it_when_the_recovery_key_is_typed() {
+    let d = tempfile::tempdir().unwrap();
+    let rec = arca_store::RootKey::from_bytes(&[9; 32]).unwrap();
+    // An older store: recovery-wrapped, but no public key and no backup key.
+    let old = arca_store::Store::create_with_options(&d.path().join("users/alice"), "alice", &arca_store::RootKey::from_bytes(&[1; 32]).unwrap(), Some(&rec), false, None).unwrap();
+    assert!(!old.has_backup_auth() && old.recovery_pubkey().is_none());
+    drop(old);
+    let mut s = State::new(d.path().into()).unwrap();
+    s.open_machine().unwrap();
+    let r = s.handle(&Label::Vestibulum, op::V_RECOVER, &body(|w| { w.str("alice"); w.raw(&[9; 32]); w.raw(&[2; 32]); }));
+    assert_eq!(r.status, status::OK);
+    s.keyring = Some(Box::new(Arc::new(Mutex::new(MemKeyring::default()))));
+    disk_key(&mut s, DISK, "Shelf");
+    mint_folders(&mut s, "work", 7);
+    let a = s.handle_verified(&dispensatord(), volume_op::GK_ADOPT, &gk_body("work", DISK, "Shelf")).body.bytes().to_vec();
+    assert!(arcad::horreum::open_envelope(&a[40..], &DISK, 7, &rec).is_ok());
+}

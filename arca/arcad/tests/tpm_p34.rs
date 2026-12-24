@@ -152,7 +152,7 @@ fn p3_user_root_mix_requires_recovery_and_refuses_silent_downgrade() {
     );
     assert_eq!(no_rec.status, status::RECOVERY_REQUIRED);
 
-    // With recovery key: succeeds, writes user.tpm and ARCAHDR3.
+    // With recovery key: succeeds, writes user.tpm and ARCAHDR4 (v3 plus the backup key).
     let rec_key = [0xAAu8; 32];
     let pass_a = [0x11u8; 32];
     let created = s.handle(
@@ -170,7 +170,7 @@ fn p3_user_root_mix_requires_recovery_and_refuses_silent_downgrade() {
     assert!(user_dir.join("user.tpm").exists());
     assert!(std::fs::read(user_dir.join("header"))
         .unwrap()
-        .starts_with(b"ARCAHDR3"));
+        .starts_with(b"ARCAHDR4"));
     let mode = std::fs::metadata(user_dir.join("user.tpm"))
         .unwrap()
         .permissions()

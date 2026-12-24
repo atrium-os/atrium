@@ -54,6 +54,7 @@ use crate::Error;
 const HEADER_MAGIC: &[u8; 8] = b"ARCAHDR1";
 const HEADER_MAGIC_V2: &[u8; 8] = b"ARCAHDR2";
 const HEADER_MAGIC_V3: &[u8; 8] = b"ARCAHDR3";
+const HEADER_MAGIC_V4: &[u8; 8] = b"ARCAHDR4";
 const GROUP_MAGIC: &[u8; 8] = b"ARCAGRP1";
 const KEY_LEN: usize = 32;
 const NONCE_LEN: usize = 24;
@@ -121,6 +122,13 @@ fn aad_rollback(user: &str, counter: u64) -> Vec<u8> {
     w.str("arca/v1/rollback");
     w.str(user);
     w.u64(counter);
+    w.buf
+}
+
+fn aad_backup_auth(user: &str) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.str("arca/v1/backup-auth");
+    w.str(user);
     w.buf
 }
 
@@ -272,6 +280,9 @@ pub struct Store {
     hdr_recovery: Vec<u8>,
     /// Optional X25519 recovery public key for wrapping per-persona TPM secrets.
     rec_pub: Option<[u8; 32]>,
+    /// The backup authentication key (backup.md §15.4, B4-H1), sealed under
+    /// the after-first-unlock key; empty in a store made before it.
+    hdr_auth: Vec<u8>,
     /// Per-persona wrapping secrets (`tpm-boot.md` §4.5, `tessera-encryption.md` §9).
     persona_secrets: HashMap<String, LockedBuf>,
     /// Named personas temporarily locked (e.g. before sleep): persona -> group ids evicted.
@@ -329,6 +340,7 @@ impl Store {
         let afu_key = afu_init.ok_or(Error::Corrupt("missing AFU class key"))?;
         let hdr_rollback = seal(&afu_key, &aad_rollback(user, 0), &0u64.to_le_bytes())?;
         drop(afu_key);
+        let hdr_auth = Vec::new();
         let mut s = Store {
             dir: dir.into(),
             user: user.into(),
@@ -339,6 +351,7 @@ impl Store {
             tpm_enrolled,
             hdr_recovery,
             rec_pub,
+            hdr_auth,
             persona_secrets: HashMap::new(),
             locked_personas: HashMap::new(),
             master: None,
@@ -357,7 +370,9 @@ impl Store {
         let bytes = read_capped(&dir.join("header"), 4096)?;
         let mut r = Reader::new(&bytes);
         let magic = r.raw(8)?;
-        let version = if magic == HEADER_MAGIC_V3 {
+        let version = if magic == HEADER_MAGIC_V4 {
+            4u8
+        } else if magic == HEADER_MAGIC_V3 {
             3u8
         } else if magic == HEADER_MAGIC_V2 {
             2u8
@@ -413,6 +428,15 @@ impl Store {
         } else {
             (false, Vec::new(), None)
         };
+        let hdr_auth = if version >= 4 {
+            let sealed = r.bytes(RECOVERY_SEALED_LEN)?.to_vec();
+            if sealed.len() != RECOVERY_SEALED_LEN {
+                return Err(Error::Corrupt("backup auth length"));
+            }
+            sealed
+        } else {
+            Vec::new()
+        };
         r.end()?;
         Ok(Store {
             dir: dir.into(),
@@ -424,6 +448,7 @@ impl Store {
             tpm_enrolled,
             hdr_recovery,
             rec_pub,
+            hdr_auth,
             persona_secrets: HashMap::new(),
             locked_personas: HashMap::new(),
             master: None,
@@ -436,7 +461,11 @@ impl Store {
 
     fn write_header(&self) -> Result<(), Error> {
         let mut w = Writer::new();
-        if self.tpm_enrolled || !self.hdr_recovery.is_empty() || self.rec_pub.is_some() {
+        let v4 = !self.hdr_auth.is_empty();
+        let v3 = v4 || self.tpm_enrolled || !self.hdr_recovery.is_empty() || self.rec_pub.is_some();
+        if v4 {
+            w.raw(HEADER_MAGIC_V4);
+        } else if v3 {
             w.raw(HEADER_MAGIC_V3);
         } else if self.hdr_rollback.is_empty() {
             w.raw(HEADER_MAGIC);
@@ -450,11 +479,11 @@ impl Store {
             w.u8(*c as u8);
             w.bytes(s);
         }
-        if self.tpm_enrolled || !self.hdr_recovery.is_empty() || self.rec_pub.is_some() || !self.hdr_rollback.is_empty() {
+        if v3 || !self.hdr_rollback.is_empty() {
             w.u64(self.rollback_counter);
             w.bytes(&self.hdr_rollback);
         }
-        if self.tpm_enrolled || !self.hdr_recovery.is_empty() || self.rec_pub.is_some() {
+        if v3 {
             w.u8(u8::from(self.tpm_enrolled));
             w.bytes(&self.hdr_recovery);
             match self.rec_pub {
@@ -464,6 +493,9 @@ impl Store {
                     w.raw(&pk);
                 }
             }
+        }
+        if v4 {
+            w.bytes(&self.hdr_auth);
         }
         write_atomic(&self.dir.join("header"), &w.buf)
     }
@@ -481,6 +513,46 @@ impl Store {
     /// Optional X25519 recovery public key for persona wrapping-secret recovery.
     pub fn recovery_pubkey(&self) -> Option<[u8; 32]> {
         self.rec_pub
+    }
+
+    /// Whether this store keeps a backup authentication key.
+    pub fn has_backup_auth(&self) -> bool {
+        !self.hdr_auth.is_empty()
+    }
+
+    /// The backup authentication key (backup.md §15.4): available from the
+    /// first unlock on, as the after-first-unlock class is.
+    pub fn backup_auth(&self) -> Result<Option<LockedBuf>, Error> {
+        if self.hdr_auth.is_empty() {
+            return Ok(None);
+        }
+        let afu = self.afu.as_ref().ok_or(Error::Locked)?;
+        let k = open(afu, &aad_backup_auth(&self.user), &self.hdr_auth)?;
+        if k.as_ref().len() != KEY_LEN {
+            return Err(Error::Corrupt("backup auth length"));
+        }
+        Ok(Some(k))
+    }
+
+    /// Keep `key` as the backup authentication key. The caller derives it
+    /// from a recovery key it has just checked with `verify_recovery`; a
+    /// store keeps one key for good, so a second, different one is refused.
+    pub fn set_backup_auth(&mut self, key: &[u8]) -> Result<(), Error> {
+        if key.len() != KEY_LEN {
+            return Err(Error::BadInput("backup auth length"));
+        }
+        if let Some(old) = self.backup_auth()? {
+            let differ = old.as_ref().iter().zip(key).fold(0u8, |d, (a, b)| d | (a ^ b));
+            return if differ == 0 { Ok(()) } else { Err(Error::Exists) };
+        }
+        let afu = self.afu.as_ref().ok_or(Error::Locked)?;
+        let sealed = seal(afu, &aad_backup_auth(&self.user), key)?;
+        let prev = std::mem::replace(&mut self.hdr_auth, sealed);
+        if let Err(e) = self.write_header() {
+            self.hdr_auth = prev;
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Verify that `root` unwraps the master key without mutating store state.

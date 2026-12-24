@@ -3190,7 +3190,7 @@ mod run {
                 eprintln!("atrium-dispensatord: {}: {user}/{} no longer backed up here", b.part, b.persona);
                 return (mstatus::OK, format!("{} is no longer backed up to {name}; its versions stay on the disk", b.persona));
             }
-            let Some((key_id, group, key_uuid)) = dispensator::sealed::gk_adopt_answer(&answer) else {
+            let Some(dispensator::sealed::GkAdopted { key_id, group, key_uuid, envelope }) = dispensator::sealed::gk_adopt_answer(&answer) else {
                 return (mstatus::FAILED, "arcad's answer was not a key".into());
             };
             let dir = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(&t.mnt) {
@@ -3212,8 +3212,17 @@ mod run {
             if let Err(e) = dir.sync_all() {
                 return (mstatus::FAILED, format!("adopted, but not yet written: {e}"));
             }
-            eprintln!("atrium-dispensatord: {}: {user}/{} backed up here (group {group})", b.part, b.persona);
-            (mstatus::OK, format!("{} is backed up to {name} from now on", b.persona))
+            // The envelope a new computer restores from (backup.md §15 B4a).
+            let anywhere = match envelope {
+                Some(e) => match dispensator::sealed::keep_envelope(&dir, group, &e) {
+                    Ok(()) => true,
+                    Err(e) => return (mstatus::FAILED, format!("backed up, but the key for a new computer wasn't written to {name}: {e}")),
+                },
+                None => false,
+            };
+            eprintln!("atrium-dispensatord: {}: {user}/{} backed up here (group {group}, envelope {anywhere})", b.part, b.persona);
+            let whereto = if anywhere { "it can be restored on a new computer with your recovery key" } else { "it can be restored on this computer only" };
+            (mstatus::OK, format!("{} is backed up to {name} from now on; {whereto}", b.persona))
         }
 
         fn remove_code(&mut self, part: &str) -> (u8, String) {
