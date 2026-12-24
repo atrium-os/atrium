@@ -1143,6 +1143,22 @@ whose handler never answers and suspends the thread; a fault with no endpoint.
 5. Does word 0 to 3 give a handler anything it should not have? It is chosen by
    whoever holds the thread capability with the write right.
 
+**The review's answers (2026-12-24: go ahead, one Medium).**
+
+- **C-F-1 (Medium).** The error code of a page fault at an address in the kernel's
+  half says whether that page is mapped, which would let a program read the
+  kernel's layout through its handler. For any address outside the user range the
+  message carries a fixed code (present set, nothing that depends on the tables)
+  and the address as the program used it. Test: a mapped and an unmapped address
+  of the kernel's half give the same message but for the address.
+- A fault that has no address carries nought in word 1, never what the processor's
+  fault-address register still held. The thread's message words are zeroed before
+  the fault's message is written.
+- 1: the kernel's bit. 2: run again on every end; faults are counted for each
+  thread and its owner can read the count, so a handler sees a loop. 3: the
+  answer's label and words are ignored, and the ABI says so. 4: one flag is
+  enough. 5: with C-F-1, nothing more.
+
 ## 5. Entering and leaving the kernel
 
 ### 5.1 Privilege levels
