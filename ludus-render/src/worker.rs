@@ -6,7 +6,7 @@
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use aqueduct::{envelope, flag, Header};
 use fresco_3d::{Assets, Session, ACCEPT, DATA, FRAME, HELLO, LIMITS, MAX_RECORD, QUIT};
@@ -18,6 +18,45 @@ use crate::{Frame, Renderer};
 /// Ask for this worker's counts: frames presented, the version of the last
 /// one, and the bytes sent to the device so far, as three `u64`s.
 pub const STATS: u16 = 8;
+
+/// Ask how long this worker's recent frames took to draw and hand over:
+/// the count measured, then the median, 95th and 99th percentile and the
+/// longest, in microseconds, as five `u64`s.
+pub const TIMES: u16 = 9;
+
+/// How many of the latest frames the worker keeps times for.
+pub const TIMED_FRAMES: usize = 4096;
+
+/// The time each of the latest frames took, oldest dropped first.
+#[derive(Default)]
+pub struct Times {
+    micros: Vec<u32>,
+    next: usize,
+}
+
+impl Times {
+    pub fn note(&mut self, took: Duration) {
+        let micros = u32::try_from(took.as_micros()).unwrap_or(u32::MAX);
+        if self.micros.len() < TIMED_FRAMES {
+            self.micros.push(micros);
+        } else if let Some(slot) = self.micros.get_mut(self.next) {
+            *slot = micros;
+        }
+        self.next = (self.next + 1) % TIMED_FRAMES;
+    }
+
+    /// Count, median, 95th, 99th percentile and longest. A percentile is
+    /// the smallest kept time that at least that share of frames met.
+    pub fn summary(&self) -> [u64; 5] {
+        let mut sorted = self.micros.clone();
+        sorted.sort_unstable();
+        let at = |percent: usize| -> u64 {
+            let rank = (sorted.len() * percent).div_ceil(100).max(1);
+            sorted.get(rank - 1).copied().map_or(0, u64::from)
+        };
+        [sorted.len() as u64, at(50), at(95), at(99), at(100)]
+    }
+}
 
 /// How long the owner may take to finish a record it has begun, or to read
 /// what the worker sends, before the worker gives the connection up.
@@ -66,6 +105,7 @@ struct Counts {
     frames: u64,
     version: u64,
     uploaded: u64,
+    times: Times,
 }
 
 /// Draw the newest accepted version, if one is owed, and announce it. A
@@ -82,6 +122,7 @@ fn present<D: Device>(
         Ok(Some(due)) => due,
         Ok(None) | Err(_) => return Ok(()),
     };
+    let began = Instant::now();
     let frame = match renderer.render(&snapshot) {
         Ok(frame) => frame,
         Err(Error::Device(what)) => return Err(io::Error::other(what)),
@@ -91,6 +132,7 @@ fn present<D: Device>(
     counts.version = version;
     counts.uploaded = counts.uploaded.saturating_add(frame.uploaded_bytes);
     on_frame(version, &frame)?;
+    counts.times.note(began.elapsed());
     let mut payload = version.to_le_bytes().to_vec();
     payload.extend_from_slice(&counts.frames.to_le_bytes());
     send(stream, FRAME, 0, &payload)
@@ -173,6 +215,12 @@ pub fn serve<D: Device>(
                     payload.extend_from_slice(&counts.uploaded.to_le_bytes());
                     Ok(payload)
                 }
+                TIMES if p.is_empty() => Ok(counts
+                    .times
+                    .summary()
+                    .iter()
+                    .flat_map(|word| word.to_le_bytes())
+                    .collect()),
                 // Both forms of commit accept at once here: this worker
                 // never makes an owner wait for pixels. Its frames follow as
                 // FRAME events.
@@ -223,5 +271,28 @@ pub fn serve<D: Device>(
         if done {
             return Ok(());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_times_report_percentiles_of_the_latest_frames_only() {
+        let mut times = Times::default();
+        assert_eq!(times.summary(), [0; 5]);
+        for micros in 1..=100u64 {
+            times.note(Duration::from_micros(micros));
+        }
+        assert_eq!(times.summary(), [100, 50, 95, 99, 100]);
+        // One slow frame moves the longest and nothing below it.
+        times.note(Duration::from_micros(9_000));
+        assert_eq!(times.summary(), [101, 51, 96, 100, 9_000]);
+        // Older frames fall out once the store is full.
+        for _ in 0..TIMED_FRAMES {
+            times.note(Duration::from_micros(7));
+        }
+        assert_eq!(times.summary(), [TIMED_FRAMES as u64, 7, 7, 7, 7]);
     }
 }

@@ -443,6 +443,11 @@ fn run() -> Result<(), String> {
     println!("move-bytes {}", sent - opened_bytes);
     println!("device-bytes-at-open {device_bytes}");
     println!("device-bytes-at-end {}", stats.device_bytes);
+    let times = game.link_mut().scene().frame_times().map_err(|e| e.to_string())?;
+    println!(
+        "frame-us {} {} {} {} {}",
+        times.frames, times.median, times.p95, times.p99, times.longest
+    );
     let (presented, shown) = game.quit().map_err(|e| e.to_string())?;
     println!("presented {presented}");
     println!("shown {shown}");

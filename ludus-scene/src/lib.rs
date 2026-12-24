@@ -25,6 +25,7 @@ use fresco_protocol::{control, SceneNodeClearPayload, SceneNodeSetPayload, CLASS
 
 /// Ask a long-lived worker for its counts.
 const STATS: u16 = 8;
+const TIMES: u16 = 9;
 /// How long the worker may take to answer, or to read what it is sent.
 const STALL: std::time::Duration = std::time::Duration::from_secs(30);
 /// The most frame events read while waiting for one reply.
@@ -81,6 +82,17 @@ pub struct Stats {
     pub shown: u64,
     /// Vertex, index and texel bytes the worker has sent to its device.
     pub device_bytes: u64,
+}
+
+/// How long the worker's recent frames took to draw and hand over, in
+/// microseconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameTimes {
+    pub frames: u64,
+    pub median: u64,
+    pub p95: u64,
+    pub p99: u64,
+    pub longest: u64,
 }
 
 pub struct Scene {
@@ -295,6 +307,19 @@ impl Scene {
         match (word(0), word(8), word(16)) {
             (Some(frames), Some(shown), Some(device_bytes)) => Ok(Stats { frames, shown, device_bytes }),
             _ => Err(Error::Protocol("stats reply")),
+        }
+    }
+
+    pub fn frame_times(&mut self) -> Result<FrameTimes> {
+        let reply = self.ask(TIMES, &[])?;
+        let word = |at: usize| -> Option<u64> {
+            Some(u64::from_le_bytes(reply.get(at..at + 8)?.try_into().ok()?))
+        };
+        match (word(0), word(8), word(16), word(24), word(32)) {
+            (Some(frames), Some(median), Some(p95), Some(p99), Some(longest)) => {
+                Ok(FrameTimes { frames, median, p95, p99, longest })
+            }
+            _ => Err(Error::Protocol("frame times reply")),
         }
     }
 
