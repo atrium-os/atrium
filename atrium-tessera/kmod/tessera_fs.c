@@ -4707,6 +4707,14 @@ struct tessera_mount {
 		uint64_t until_gen;
 		int      active;
 	}                         bk_recv[TESSERA_BACKUP_SESSIONS];
+	/* backup.md §15.11, under the flush gate: domain roots whose one
+	 * restore a running job has claimed (0: a free slot), and whether a
+	 * Start fresh came while it ran, so a job that gives the restore back
+	 * drops it instead. */
+	struct {
+		uint64_t domain;
+		int      cleared;
+	}                         bk_root_claim[TESSERA_BACKUP_SESSIONS];
 };
 
 /* The superblock's root for tree kind `kind` (0 for none). */
@@ -37500,9 +37508,22 @@ tessera_vop_ioctl_impl(struct vop_ioctl_args *ap)
 		tessera_fs_groups_refresh(tmp_);
 		struct tessera_fs_group *g = qd == NULL ? NULL :
 		    tessera_fs_group_find(tmp_, qd->key_group);
+		int slot = -1;
+		if (qd != NULL)
+			for (int i = 0; i < TESSERA_BACKUP_SESSIONS; i++)
+				if (tmp_->bk_root_claim[i].domain ==
+				    qd->domain_id)
+					slot = i;
 		if (qd == NULL || qd->root_inode_no != tn->inode_no)
 			err = EINVAL;
-		else if ((qd->flags & TESSERA_QD_RESTORE_ROOT) == 0)
+		else if (slot >= 0) {
+			/* A job holds it: it is spent whatever the job does. */
+			tmp_->bk_root_claim[slot].cleared = 1;
+			sx_xunlock(&tmp_->groups_sx);
+			if (tmp_->flush_mtx_init)
+				tessera_fs_flush_gate_exit(tmp_);
+			return (0);
+		} else if ((qd->flags & TESSERA_QD_RESTORE_ROOT) == 0)
 			err = ENOENT;
 		else
 			err = tessera_fs_restore_root_take(g, qd);
@@ -38647,6 +38668,7 @@ struct tessera_bk_job {
 	int                     full;       /* walk into blobs the disk holds */
 	int                     root;       /* restore: into a waiting domain root */
 	int                     claimed;    /* its one restore, taken by this job */
+	int                     claim_slot; /* in dst->bk_root_claim */
 	/* Shared with the ioctl, under tessera_bk_mtx. */
 	volatile int            cancel;
 	int                     running;
@@ -39955,9 +39977,30 @@ tessera_bk_root_claim(struct tessera_bk_job *j, uint32_t ino, int back)
 	struct tessera_mount *t = j->dst;
 	struct tessera_fs_group *tg;
 	tessera_quota_domain_t *qd;
-	int rc = 0;
+	int rc = 0, slot = -1, cleared = 0;
 
 	tessera_fs_flush_gate_enter(t);
+	if (!back) {
+		for (int i = 0; i < TESSERA_BACKUP_SESSIONS; i++)
+			if (t->bk_root_claim[i].domain == 0) {
+				slot = i;
+				break;
+			}
+		if (slot < 0) {
+			tessera_fs_flush_gate_exit(t);
+			return (EBUSY);
+		}
+	} else {
+		slot = j->claim_slot;
+		cleared = t->bk_root_claim[slot].cleared;
+		t->bk_root_claim[slot].domain = 0;
+		t->bk_root_claim[slot].cleared = 0;
+		if (cleared) {
+			/* Start fresh came while the job ran: it stays spent. */
+			tessera_fs_flush_gate_exit(t);
+			return (0);
+		}
+	}
 	sx_xlock(&t->groups_sx);
 	tessera_fs_groups_refresh(t);
 	qd = tessera_quota_find(t, j->domain);
@@ -39986,7 +40029,12 @@ tessera_bk_root_claim(struct tessera_bk_job *j, uint32_t ino, int back)
 	if (rc == 0) {
 		t->quota_dirty = 1;
 		tessera_fs_mark_dirty(t);
-		j->claimed = !back;
+		if (!back) {
+			t->bk_root_claim[slot].domain = j->domain;
+			t->bk_root_claim[slot].cleared = 0;
+			j->claim_slot = slot;
+			j->claimed = 1;
+		}
 	}
 	tessera_fs_flush_gate_exit(t);
 	if (back && rc != 0)
@@ -40309,8 +40357,13 @@ tessera_bk_restore_run(struct tessera_bk_job *j)
 				    cur.parent_dir_inode;
 			}
 		}
-		/* From the first record on, the root's restore is spent. */
-		j->claimed = 0;
+		/* From the first record on, the root's restore is spent
+		 * (under the gate, as the claim). */
+		if (j->claimed) {
+			t->bk_root_claim[j->claim_slot].domain = 0;
+			t->bk_root_claim[j->claim_slot].cleared = 0;
+			j->claimed = 0;
+		}
 		nput++;
 		if ((tessera_bk_restore_fail_at != 0 &&
 		    nput == tessera_bk_restore_fail_at) ||
@@ -40369,9 +40422,18 @@ out:
 		tessera_fs_flush_gate_exit(t);
 	if (locked)
 		VOP_UNLOCK(j->rvp);
-	if (rc != 0 && j->claimed) {
+	if (j->claimed) {
+		/* No record was put: a failure gives the restore back, and
+		 * nothing else leaves it claimed. */
 		j->claimed = 0;
-		(void)tessera_bk_root_claim(j, ino, 1);
+		if (rc != 0)
+			(void)tessera_bk_root_claim(j, ino, 1);
+		else {
+			tessera_fs_flush_gate_enter(t);
+			t->bk_root_claim[j->claim_slot].domain = 0;
+			t->bk_root_claim[j->claim_slot].cleared = 0;
+			tessera_fs_flush_gate_exit(t);
+		}
 	}
 	if (out != NULL)
 		zfree(out, M_TESSERA);

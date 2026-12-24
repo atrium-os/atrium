@@ -1900,7 +1900,11 @@ refused.
   verifies the record, clears the flag and seals it again: no second job and
   no Start fresh finds it. A job that fails before it puts its first record
   gives the flag back the same way (a transient EACCES or ENOSPC spends
-  nothing); from the first record on it is spent. Step 5's check under the
+  nothing); from the first record on it is spent. Claims are kept per
+  volume under the gate (`bk_root_claim`, one per backup session; EBUSY
+  past that), so a Start fresh that comes while a job holds the root
+  returns 0 and marks the claim, and that job's give-back then drops the
+  restore instead of setting the flag again. Step 5's check under the
   lock (the domain still in the job's group; an erased group has no domain
   record) is the same as for folders. The root keeps its mode, birth,
   owner, group, domain and parent; only its entries come from the version.
@@ -1911,5 +1915,6 @@ refused.
   flush gate themselves.
 - Not yet run: the kmod build and a VM run (with the B4 VM list), which
   must show after a root restore that the root's domain, owner and mode are
-  as before and GROUP_INFO no longer says RESTORE_ROOT, and that a restore
-  stopped before step 5 leaves the flag set.
+  as before and GROUP_INFO no longer says RESTORE_ROOT, that a restore
+  stopped before step 5 leaves the flag set, and that Start fresh during a
+  job, then cancelling the job, leaves it clear.
