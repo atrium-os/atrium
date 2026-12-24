@@ -74,7 +74,7 @@ sound=0
 own=0
 [ "${LUDUS_GATE_DRIVER:-}" = atrium ] && [ -f lib/libatrium_vk_icd.so ] && [ -x bin/aqueduct-gpu-host ] &&
     [ -x bin/atrium-spv-compile ] && own=1
-gate_begin ludus-jails $((11 + 4 * show + 9 * launch + 2 * sound + 3 * own))
+gate_begin ludus-jails $((11 + 4 * show + 9 * launch + 2 * sound + 4 * own + own * launch))
 display=/var/run/ludus-gate
 limen_uid=65022
 
@@ -113,7 +113,7 @@ if [ "${LUDUS_GATE_DISPOSABLE:-0}" = 1 ] && [ "$(id -u)" = 0 ]; then
         (cd "$display" && env FRESCOD_SPLIT=0 FRESCOD_HEADLESS_PNG="$display/screen" \
             FRESCOD_SOCK=/atrium/sockets/fresco/fresco.sock FRESCOD_WM_SOCK="$display/wm.sock" \
             FRESCOD_ACTIVATION_SOCK="$display/activation.sock" FRESCOD_INPUT_SOCK="$display/inject.sock" FRESCOD_DEV_CAPS=all \
-            FRESCOD_INJECT_ACTIVATION=1 FRESCOD_ACTIVATION_UIDS=0 FRESCOD_SLOT_UIDS=0,$limen_uid \
+            FRESCOD_INJECT_ACTIVATION=1 FRESCOD_ACTIVATION_UIDS=0 FRESCOD_SLOT_UIDS=0,$limen_uid FRESCOD_START_TRACE=1 \
             daemon -f -o "$display/frescod.log" "$kit/bin/frescod" </dev/null >/dev/null 2>&1 3>&-)
         started="$started frescod"
         waited=0
@@ -201,6 +201,14 @@ worker=org.atrium.ludus.worker
 game_a=org.atrium.ludus.yard-a
 game_b=org.atrium.ludus.yard-b
 
+# rctl's pcpu limit does not slow a process over its share, it stops it for
+# a second at a time. The packaged software driver draws on every processor
+# inside the worker, so there the worker's share is the whole machine. With
+# Atrium's driver the drawing is the executor's, which sizes its threads to
+# the share its manifest states; the worker then needs one processor.
+draw_cpu=${LUDUS_GATE_DRAW_CPU:-$(( $(sysctl -n hw.ncpu) * 100 ))}
+executor_cpu=${LUDUS_GATE_EXECUTOR_CPU:-200}
+[ "$own" = 0 ] || draw_cpu=${LUDUS_GATE_DRAW_CPU:-100}
 manifest() { # tree id name entry memory [graphics]
     cat >"$1/atrium.toml" <<MANIFEST
 [app]
@@ -211,7 +219,7 @@ entry = "bin/$4"
 
 [resources]
 memory = "$5"
-cpu = 100
+cpu = ${7:-100}
 MANIFEST
     [ -z "${6:-}" ] || printf '\n[capabilities]\ngraphics = "%s"\n' "$6" >>"$1/atrium.toml"
 }
@@ -255,7 +263,7 @@ ls -l "$tree/lib" >"$output/install/worker-bundle-libs.txt"
 # to the broker; with the software one it has no graphics capability at all.
 worker_graphics=
 [ "$own" = 0 ] || worker_graphics=vulkan-socket
-manifest "$tree" "$worker" "Ludus scene worker" ludus-worker 2048M "$worker_graphics"
+manifest "$tree" "$worker" "Ludus scene worker" ludus-worker 2048M "$worker_graphics" "$draw_cpu"
 seal "$tree" "$worker" ludus-worker ludus-worker
 
 gpu=org.atrium.aqueduct.gpu
@@ -267,7 +275,7 @@ if [ "$own" = 1 ]; then
     install -d -m 0755 "$tree/bin"
     install -m 0755 bin/aqueduct-gpu-host "$tree/bin/aqueduct-gpu-worker"
     install -m 0755 bin/atrium-spv-compile "$tree/bin/atrium-spv-compile"
-    manifest "$tree" "$gpu" "GPU executor (one per app)" aqueduct-gpu-worker 1G
+    manifest "$tree" "$gpu" "GPU executor (one per app)" aqueduct-gpu-worker 1G "" "$executor_cpu"
     # Opifex installs no program a manifest does not name.
     awk '{ print } /^entry = / { print "commands = [\"bin/atrium-spv-compile\"]" }' "$tree/atrium.toml" >"$tree/atrium.toml.new" &&
         mv "$tree/atrium.toml.new" "$tree/atrium.toml"
@@ -615,6 +623,15 @@ $(sed -n 's/^scene [^ ]* on //p' "$output/launch.txt" "$output/launch-again.txt"
     # And each had an executor jail of its own from the broker.
     check "each worker had an executor jail of its own" "$((2 + 2 * launch))" \
         "$(grep -c -E 'broker: uid [1-9][0-9]* -> worker gpu[0-9]+ \(jail\)' "$output/gpu-broker.log" || true)"
+    # Each executor read its share from its own manifest and drew within it.
+    check "every executor sized its threads to its share" "$((2 + 2 * launch))" \
+        "$(grep -c "cpu share ${executor_cpu}%: drawing with $((executor_cpu / 100)) thread(s)" "$output/gpu-broker.log" || true)"
+    # A process stopped by its limit shows as a frame of a second or more.
+    if [ "$launch" = 1 ]; then
+        longest=$(cat "$output/launch.txt" "$output/launch-again.txt" 2>/dev/null |
+            awk '$1 == "frame-us" { n++; if ($6 + 0 > m) m = $6 + 0 } END { print n + 0, (m < 1000000) ? "under-1s" : m }')
+        check "no frame of the launched game stood still" "2 under-1s" "$longest"
+    fi
     kill "$broker_pid" 2>/dev/null || true
     wait "$broker_pid" 2>/dev/null || true
     rm -f "$gpu_socket"

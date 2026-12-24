@@ -172,6 +172,24 @@ struct Args {
     /// a buffer triggers a real differential certification (render on both
     /// tiers, compare). Replaces `--trust-tiers`; mutually exclusive with it.
     auto_certify: bool,
+    /// `--cpu-share PERCENT`: the share of one processor this executor
+    /// may use, as a bundle's `[resources] cpu` states it; the CPU backend
+    /// draws with that many whole processors. A jailed worker reads it
+    /// from its own bundle's manifest.
+    cpu_share: Option<u32>,
+}
+
+/// The CPU share in the manifest of the bundle this program was started
+/// from (`<bundle>/bin/<program>`), which in a jail is its root.
+fn own_bundle_share() -> Option<u32> {
+    let exe = std::env::current_exe().ok()?;
+    let manifest = exe.parent()?.parent()?.join("atrium.toml");
+    // A manifest is a few kilobytes; one that is not is not read.
+    let size = std::fs::metadata(&manifest).ok()?.len();
+    if size > 1 << 20 {
+        return None;
+    }
+    aqueduct_gpu_host::share::manifest_share(&std::fs::read_to_string(manifest).ok()?)
 }
 
 fn parse_args() -> Result<Args> {
@@ -189,6 +207,7 @@ fn parse_args() -> Result<Args> {
     let mut calibrate = false;
     let mut trust_tiers = false;
     let mut auto_certify = false;
+    let mut cpu_share: Option<u32> = None;
     let mut iter: Box<dyn Iterator<Item = String>> = Box::new(std::env::args().skip(1));
     // Installed as `aqueduct-gpu-worker` (the per-app jail's entry,
     // which portcullisd starts with no arguments): a Tier-2 worker on
@@ -242,6 +261,10 @@ fn parse_args() -> Result<Args> {
             "--backend" => {
                 let v = iter.next().ok_or_else(|| anyhow!("--backend needs an argument"))?;
                 backend = BackendKind::from_str(&v)?;
+            }
+            "--cpu-share" => {
+                let v = iter.next().ok_or_else(|| anyhow::anyhow!("--cpu-share needs a percentage"))?;
+                cpu_share = Some(v.parse().map_err(|_| anyhow::anyhow!("--cpu-share {v}: not a percentage"))?);
             }
             "--tier2" => {
                 tier2 = true;
@@ -377,6 +400,7 @@ fn parse_args() -> Result<Args> {
         calibrate,
         trust_tiers,
         auto_certify,
+        cpu_share,
     })
 }
 
@@ -629,6 +653,16 @@ fn main() -> Result<()> {
         "aqueduct-gpu-host starting (backend: {:?}, tier2: {})",
         args.backend, args.tier2,
     );
+    let share = args.cpu_share.or_else(|| {
+        (worker_named("aqueduct-gpu-worker") || worker_named("aqueduct-gpu-rdna4-worker"))
+            .then(own_bundle_share)
+            .flatten()
+    });
+    let threads = aqueduct_gpu_host::share::settle(share);
+    match share {
+        Some(percent) => log::info!("cpu share {percent}%: drawing with {threads} thread(s)"),
+        None => log::info!("no cpu share stated: drawing with {threads} thread(s)"),
+    }
 
     // Build the registry up front (when --tier2): both the
     // listener and the Tier2Backend point at the same Arc, so

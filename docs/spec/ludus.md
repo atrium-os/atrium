@@ -1089,7 +1089,47 @@ Frame times were a median of about 165 ms and a 95th percentile of about
 2.2 s in each play: one run, CPU drawing, a loaded host, so not a
 measurement. The 2 s figure is too regular to be load: the software driver
 showed the same 2 s once a play (§9.9), and here it is one frame in twenty.
-It is not yet explained and is the next thing to look at.
+It was the jail's CPU limit. The gate gave every jail `cpu = 100`, one
+processor's worth, and the CPU backend draws a frame on every processor.
+rctl's `pcpu` limit does not slow a process that is over its share: once a
+second the kernel stops it until its average falls back under the limit.
+So the executor drew a frame or two and then stood still for a second or
+two. The same run without jails on the host had a median of 112 ms and a
+longest frame of 134 ms. The gate now gives the jails that draw (the worker
+and the executor) the machine's whole share, and games keep `cpu = 100`.
+
+Run again on 2026-12-24 at `7ed0c16`, 12 and 29 checks ok, host load 2.5 to
+5.1. To see where a frame's time goes, the worker keeps it in two parts,
+the drawing and the handing over to whoever shows it, and a play prints
+them as `draw-us` and `show-us` beside `frame-us` (microseconds; frames,
+median, 95th, 99th, longest):
+
+| Play | whole | drawing | showing |
+|---|---|---|---|
+| launched game | 179: 108 285, 116 377, 125 136, 220 559 | 103 507 median | 4 729 median, 6 475 longest |
+| launched again | 179: 108 829, 115 699, 122 845, 241 102 | 104 119 median | 4 720 median, 6 640 longest |
+| game B beside game A | 221: 108 007, 197 730, 248 277, 260 134 | 103 338 median | 4 700 median, 7 333 longest |
+
+One run on a CPU, so still not a product number. Game B's tail is two
+executors sharing four processors.
+
+Lifting the limit is not the answer for a shipped executor, whose manifest
+says `cpu = 100` so that one app's drawing cannot take the machine. So the
+executor keeps to its share instead (`aqueduct-gpu-host/src/share.rs`): a
+jailed worker reads `[resources] cpu` from its own bundle's manifest, which
+is its root, and the CPU backend draws with one thread for each whole
+processor the share covers, at least one. `--cpu-share PERCENT` states it by
+hand. The gate gives the executor `cpu = 200` and the worker `cpu = 100`
+again, and checks that every executor said two threads and that no frame of
+the launched game took a second.
+
+Run on 2026-12-24 at `fd3948b`: 12 host and 31 guest checks ok, host load
+1.1 to 2.9. Every executor said `cpu share 200%: drawing with 2 thread(s)`
+under `pcpu:deny=200`; workers and games ran under `pcpu:deny=100`. Frame
+medians were 180 ms (two threads, against 108 ms with four), 95th
+percentiles 185 to 207 ms, and the longest frame of any play 437 ms. Game B
+beside game A no longer has a tail (95th 187 ms): two executors of two
+threads fit four processors.
 
 Three things the first runs found, which any bundle of this kind will meet:
 Opifex installs no program a manifest does not name (the executor names its

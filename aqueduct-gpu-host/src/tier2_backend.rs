@@ -3516,8 +3516,7 @@ impl Tier2Backend {
         let total_workgroups = (cmd.group_count_x as u64)
             * (cmd.group_count_y as u64)
             * (cmd.group_count_z as u64);
-        let n_threads = std::thread::available_parallelism()
-            .map(|n| n.get()).unwrap_or(1).min(total_workgroups as usize).max(1);
+        let n_threads = crate::share::threads().min(total_workgroups as usize).max(1);
         let out_addr = out_ptr as usize;
         let uni_addr = uni_ptr as *const u8 as usize;
         let pc_addr  = pc_ptr  as *const u8 as usize;
