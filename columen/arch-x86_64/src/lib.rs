@@ -209,6 +209,12 @@ impl Core {
     /// register.
     #[must_use]
     pub fn interrupts_on(&self) -> bool {
+        self.flags() & (1 << 9) != 0
+    }
+
+    /// This core's flags register as it is now.
+    #[must_use]
+    pub fn flags(&self) -> u64 {
         let flags: u64;
         // SAFETY: the flags are pushed and popped into a register;
         // the stack is as it was afterwards and nothing else is
@@ -216,7 +222,7 @@ impl Core {
         unsafe {
             asm!("pushfq", "pop {flags}", flags = out(reg) flags, options(preserves_flags));
         }
-        flags & (1 << 9) != 0
+        flags
     }
 
     /// Empty this core's caches, writing back what they hold.

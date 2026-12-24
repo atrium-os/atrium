@@ -262,7 +262,7 @@ check "the kernel built the first cell from it" 1 \
     "$(has '^columen: first cell built: [0-9][0-9]* capabilities, [0-9][0-9]* words of boot information, entry 0x2[0-9a-f]\{5\}$')"
 check "the kernel left for the program" 1 "$(has '^columen: leaving for the first program at 0x2[0-9a-f]\{5\}$')"
 for name in call processors-run no-such-trap call-with-trap-flag user-single-step int-0x80 int-every-number breakpoint-instruction divide-by-nought stack-at-no-address simd-exception x87-exception privileged-instruction \
-    sysenter user-gs-base call-with-nested-task-flag kernel-read code-write information-write \
+    sysenter user-gs-base call-with-nested-task-flag entries-with-access-flag kernel-read code-write information-write \
     call-outside-trap-page method-of-another-object empty-slot unmap-then-touch retype-map-write delete-then-touch retype-largest-frame \
     expect-outside-code second-core-runs second-core-stopped second-core-again signal-then-wait \
     same-core-yield-wait other-core-waits wait-for-other-core wait-times-out rate-page-read rate-page-not-written rate-page-kernels-own wait-deadline-passed \
@@ -305,6 +305,11 @@ ok "late: $(line '^columen: TEST the latest end of a wait or a budget came ' | s
 check "the kernel says what it did in its longest hold of the lock" 1 \
     "$(has '^columen: TEST for that entry the kernel had zeroed [0-9][0-9]* bytes and looked for other cores. answers [0-9][0-9]* times$')"
 ok "hold: $(line '^columen: TEST the kernel.s lock was held for at most ' | sed 's/^columen: TEST //'); $(line '^columen: TEST for that entry ' | sed 's/^columen: TEST //')"
+# The program made a call, a fault and had a timer's interrupt with the
+# flag set that would open its memory to a kernel that kept it (review
+# finding C-R-2); the kernel stops the machine if it ever runs with it.
+check "the program entered the kernel each way with its access flag set" 1 \
+    "$(has '^columen: TEST the program had its flag for reaching its memory set at [1-9][0-9]* calls, [1-9][0-9]* faults and [1-9][0-9]* interrupts$')"
 check "the kernel says how far a budget was run past its end" 1 \
     "$(has '^columen: TEST a budget was run past its end by [0-9][0-9]* counts at most$')"
 ok "overrun: $(line '^columen: TEST a budget was run past its end by ' | sed 's/^columen: TEST //')"

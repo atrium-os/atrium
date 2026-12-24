@@ -4218,14 +4218,26 @@ Review of 2de36fe (no High). Asked for and built:
     one-byte breakpoint is a protection fault with error code 26:
     asked). Boot test `int-every-number` and four exceptions made
     on purpose; which exceptions a program can cause at all is
-    listed in kernel spec §4.3a. **Open, Low, mine:** alignment
-    checking in CR0 is left as the loader had it, so vector 17
-    from a program depends on the loader.
+    listed in kernel spec §4.3a. **Reviewed 2026-12-24 (of
+    123fad8f): C-F-2 and C-F-3 closed; the breakpoint's gate
+    stays closed.** The Low of mine (alignment checking in CR0
+    left as the loader had it) is built as the reviewer chose:
+    a known bit, clear; vector 17 cannot come from a program.
+    **C-R-2 (Medium, the reviewer's; checked, test built, not
+    reviewed):** a program may run with the flag that opens its
+    memory to the kernel, and gates do not clear it. The call
+    mask holds it and the one entry path clears it (both were so);
+    now the image stops if it ever finds itself with it, the test
+    program enters by a call, a fault and a timer's interrupt
+    with it set, and the plant (the clearing instruction removed)
+    stops the machine. Hal spec §10ze.
   - **The registers' calls (mine, 2026-12-24; not reviewed).**
     Kernel spec §4.3b, hal spec §10zd. By the caller's message
     buffer; a thread in a fault's wait may be read and written
     (its handler moves it on); S-1f built. 9 of 9 planted faults.
-    Not in the model, said in TRUSTED.
+    Not in the model, said in TRUSTED. **Reviewed 2026-12-24 (of
+    123fad8f): good; owed when a cell other than the first can
+    call it: the image in the lockstep mock.**
   - **Budgets in the kernel code (mine, 2026-12-23; not
     reviewed).** `docs/spec/columen-core.md` §4f. Words in the
     SchedContext's body and in each core's block; a context out

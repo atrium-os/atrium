@@ -353,9 +353,13 @@ pub mod control {
     }
 
     /// The bits of CR0 the kernel has an opinion on: those it sets,
-    /// and emulation, task-switched, not-write-through and
-    /// cache-disable, which must be clear.
-    pub const CR0_KNOWN: u64 = CR0 | 1 << 2 | 1 << 3 | 1 << 29 | 1 << 30;
+    /// and emulation, task-switched, the alignment mask,
+    /// not-write-through and cache-disable, which must be clear.
+    /// With the alignment mask clear no program can have its
+    /// accesses checked for alignment, whatever it does with its
+    /// flag for that, which is also the flag that opens program
+    /// memory to the kernel.
+    pub const CR0_KNOWN: u64 = CR0 | 1 << 2 | 1 << 3 | 1 << 18 | 1 << 29 | 1 << 30;
     /// The bits of CR4 the kernel has an opinion on: those it sets,
     /// and the virtual-8086 pair, the time stamp restriction, the
     /// reading of performance counters by programs (the time counter
@@ -688,7 +692,9 @@ mod tests {
         assert_eq!(CR4 & CR4_KNOWN, CR4);
         assert!(took(CR0, CR0, CR0_KNOWN));
         // A bit the kernel has no opinion on does not matter.
-        assert!(took(CR0 | 1 << 18, CR0, CR0_KNOWN));
+        assert!(took(CR0 | 1 << 28, CR0, CR0_KNOWN));
+        // The alignment mask is wanted clear.
+        assert!(!took(CR0 | 1 << 18, CR0, CR0_KNOWN));
         // One it wants and did not get, or wants clear and found set.
         assert!(!took(CR0 & !(1 << 16), CR0, CR0_KNOWN));
         assert!(!took(CR0 | 1 << 30, CR0, CR0_KNOWN));
@@ -767,8 +773,8 @@ mod tests {
         // Machine check, VMX enable and debugging extensions (bit 3)
         // were on and are no business of this step: they stay.
         assert_eq!(f.cr4, CR4 | 1 << 6 | 1 << 13 | 1 << 3);
-        // Alignment mask stays; task-switched goes.
-        assert_eq!(f.cr0, CR0 | 1 << 18);
+        // The alignment mask and task-switched go.
+        assert_eq!(f.cr0, CR0);
         // Again changes nothing.
         let (cr0, cr4, efer) = (f.cr0, f.cr4, f.efer);
         assert_eq!(apply(&mut f), Ok(()));

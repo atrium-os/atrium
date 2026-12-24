@@ -4629,6 +4629,29 @@ Kernel spec §4.3a, core spec §4j.
   software machine's three bugs are mended in Vaahana PR 161 (not merged when
   this was written).
 
+### 10ze. As built (second review of faults: the access flag, 2026-12-24)
+
+- **C-R-2 (Medium, the reviewer's).** A program may set the alignment flag
+  (bit 18), which is also the flag that opens program memory to a kernel that
+  guards it (SMAP); `registers::clean` lets it keep the flag, as the processor
+  does. Checked: `FMASK` holds it (and trap, interrupts, direction, nested
+  task, resume), so a call arrives without it; every other entry (all 256
+  stubs and both call entries) goes through `columen_entered`, which clears
+  direction and the access flag before any compiled code runs. New: the image
+  refuses to go on (`STOP`) if an entry from a program finds the core's own
+  flags with either set. Test program: `entries-with-access-flag` (a call and
+  a page fault made with the flag set; the program still has the flag after
+  the call), and the thread of `budget-ends` now runs with the flag set, so
+  the timer's interrupt finds it so; a test image counts such entries by kind
+  and the smoke check wants each kind at least once. Planted fault: with the
+  clearing instruction removed the machine stops at the page fault (the call
+  alone would not show it: `FMASK` covers it).
+- **Alignment checking off.** `CR0_KNOWN` now includes the alignment mask
+  (bit 18), wanted clear: the firmware here leaves it set, the kernel clears
+  it on every core and refuses a core where it stays. Vector 17 cannot come
+  from a program.
+- Smoke boot 211 checks.
+
 ## 11. How it is checked
 
 - `hal` is under the workspace lints (no `unsafe`, no panics, no unchecked arithmetic,
