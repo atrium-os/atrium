@@ -218,8 +218,16 @@ fn arca_vk(args: &[String]) -> ExitCode {
     use dispensator::sealed::arca;
     // adopt's code comes on stdin, never in the arguments (ps shows those).
     let mut code = String::new();
-    if args.first().map(String::as_str) == Some("adopt") {
-        let _ = std::io::stdin().read_line(&mut code);
+    match args.first().map(String::as_str) {
+        Some("adopt") => {
+            let _ = std::io::stdin().read_line(&mut code);
+        }
+        // The names, hex, bounded.
+        Some("gk-names") => {
+            use std::io::Read;
+            let _ = std::io::stdin().take(2 * dispensator::sealed::NAMES_TEXT_MAX as u64 + 2).read_to_string(&mut code);
+        }
+        _ => {}
     }
     let Some((op, body)) = arca::request(args, code.trim()) else {
         println!("status 254");
@@ -3273,13 +3281,38 @@ mod run {
             if jaild::ffi::fsid_of(&t.mnt).is_none() {
                 return (mstatus::FAILED, format!("{} is not mounted", t.mnt));
             }
+            // arcad MACs the names under the person's backup key
+            // (backup.md §15.12): a disk's holder can't swap which old
+            // folder a name brings back.
+            let mac = |text: &str| vk_call_in(&["gk-names", &user, &n.disk, &n.group.to_string()], Some(&hex(text.as_bytes())));
             match &n.names {
-                Some(names) => match dispensator::sealed::keep_names(&dir, n.group, &atrium_media::names_text(names)) {
-                    Ok(()) => (mstatus::OK, String::new()),
-                    Err(e) => (mstatus::FAILED, format!("folder names not kept: {e}")),
-                },
+                Some(names) => {
+                    let text = atrium_media::names_text(names);
+                    let m = match mac(&text) {
+                        Ok(m) => m,
+                        Err(st) => return (mstatus::FAILED, format!("folder names not kept: arcad refused (status {st})")),
+                    };
+                    match dispensator::sealed::keep_names(&dir, n.group, &dispensator::sealed::names_file(&m, &text)) {
+                        Ok(()) => (mstatus::OK, String::new()),
+                        Err(e) => (mstatus::FAILED, format!("folder names not kept: {e}")),
+                    }
+                }
                 None => match dispensator::sealed::read_names(&dir, n.group) {
-                    Ok(text) => (mstatus::OK, atrium_media::names_text(&atrium_media::names_parse(&text))),
+                    Ok(file) if file.is_empty() => (mstatus::OK, String::new()),
+                    Ok(file) => {
+                        let Some((want, text)) = dispensator::sealed::names_split(&file) else {
+                            eprintln!("atrium-dispensatord: {}: the folder names of group {} have no MAC: none read", t.mnt, n.group);
+                            return (mstatus::OK, String::new());
+                        };
+                        match mac(text) {
+                            Ok(m) if dispensator::sealed::same_mac(&m, want) => (mstatus::OK, atrium_media::names_text(&atrium_media::names_parse(text))),
+                            Ok(_) => {
+                                eprintln!("atrium-dispensatord: {}: the folder names of group {} fail their MAC: none read", t.mnt, n.group);
+                                (mstatus::OK, String::new())
+                            }
+                            Err(st) => (mstatus::FAILED, format!("folder names not read: arcad refused (status {st})")),
+                        }
+                    }
                     Err(e) => (mstatus::FAILED, format!("folder names not read: {e}")),
                 },
             }

@@ -137,6 +137,7 @@ pub mod arca {
     pub const GK_ADOPT: u16 = 0xBC;
     pub const GK_LOAD: u16 = 0xBD;
     pub const GK_DROP: u16 = 0xBE;
+    pub const GK_NAMES: u16 = 0x1B0;
     pub const OK: u8 = 0;
     pub const DENIED: u8 = 1;
     pub const LOCKED: u8 = 2;
@@ -218,6 +219,12 @@ pub mod arca {
                 let op = if a(0)? == "gk-adopt" { GK_ADOPT } else { GK_DROP };
                 Some((op, Body::default().str(a(1)?).str(a(2)?).raw(&super::unhex16(a(3)?)?).0))
             }
+            // The names text comes on stdin, in hex (it has newlines).
+            ("gk-names", 4) => {
+                let text = String::from_utf8(super::unhex(code)?).ok()?;
+                let group: u64 = a(3)?.parse().ok()?;
+                Some((GK_NAMES, Body::default().str(a(1)?).raw(&super::unhex16(a(2)?)?).u64(group).str(&text).0))
+            }
             ("gk-load", 3) => Some((GK_LOAD, Body::default().str(a(1)?).raw(&super::unhex16(a(2)?)?).0)),
             ("record", 4) => Some((VK_RECORD, Body::default().str(a(1)?).str(a(2)?).raw(&super::unhex16(a(3)?)?).0)),
             _ => None,
@@ -258,6 +265,8 @@ pub mod arca {
             // How many copies were loaded.
             GK_LOAD if body.len() >= 4 && (body.len() - 4) % 24 == 0 => format!("ok {}", u32::from_le_bytes(body[..4].try_into().unwrap())),
             // The stick's name from its recovery slot, in hex (any bytes).
+            // The names' MAC.
+            GK_NAMES if body.len() == 32 => format!("ok {}", super::hex(body)),
             VK_ADOPT if body.is_empty() => "ok".into(),
             VK_ADOPT if body.len() <= 64 => format!("ok {}", super::hex(body)),
             _ => "status 255".into(),
@@ -320,9 +329,34 @@ pub fn keep_names(dir: &std::fs::File, group: u64, text: &str) -> std::io::Resul
     keep_horreum_file(dir, &format!("{group}.names"), text.as_bytes())
 }
 
-/// The most bytes a names file holds (64 lines of a 20-digit domain, a tab,
-/// 255 bytes and a newline fit).
-pub const NAMES_FILE_MAX: u64 = 64 * 277;
+/// The most bytes of names (64 lines of a 20-digit domain, a tab, 255
+/// bytes and a newline fit).
+pub const NAMES_TEXT_MAX: usize = 64 * 277;
+
+/// The most bytes a names file holds: its first line, then the names.
+pub const NAMES_FILE_MAX: u64 = (NAMES_HEADER.len() + 64 + 1 + NAMES_TEXT_MAX) as u64;
+
+/// A names file starts `HORRNAM1 <mac>` (arcad's GK_NAMES, 64 hex digits),
+/// a newline, then the names: the MAC is under the person's backup key, so
+/// a disk's holder can't map an old folder onto another's name.
+pub const NAMES_HEADER: &str = "HORRNAM1 ";
+
+/// A names file's text from the names and arcad's MAC of them.
+pub fn names_file(mac: &str, text: &str) -> String {
+    format!("{NAMES_HEADER}{mac}\n{text}")
+}
+
+/// A names file's MAC (hex) and names, if it has the shape.
+pub fn names_split(file: &str) -> Option<(&str, &str)> {
+    let rest = file.strip_prefix(NAMES_HEADER)?;
+    let (mac, text) = rest.split_once('\n')?;
+    (mac.len() == 64 && mac.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())).then_some((mac, text))
+}
+
+/// Two MACs (hex) alike, in time that doesn't depend on where they differ.
+pub fn same_mac(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
+}
 
 /// Read `.horreum/<group>.names` under the backup disk's root `dir`: in
 /// root's own private `.horreum`, never through a link, at most
@@ -515,6 +549,24 @@ mod tests {
         std::os::unix::fs::symlink(d.join(".horreum/7.key"), d.join(".horreum/10.names")).unwrap();
         assert!(read_names(&dir, 10).is_err());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_names_file_carries_its_mac_first_and_the_names_go_to_arcad_in_hex() {
+        let mac = "ab".repeat(32);
+        let f = names_file(&mac, "3\tDocuments\n5\tPictures\n");
+        assert_eq!(names_split(&f), Some((mac.as_str(), "3\tDocuments\n5\tPictures\n")));
+        assert_eq!(names_split("3\tDocuments\n"), None, "an older file without a MAC");
+        assert_eq!(names_split(&names_file(&"AB".repeat(32), "")), None);
+        assert_eq!(names_split(&names_file("ab", "")), None);
+        assert!(same_mac(&mac, &mac) && !same_mac(&mac, &"ac".repeat(32)) && !same_mac(&mac, "ab"));
+        assert!((NAMES_FILE_MAX as usize) >= names_file(&mac, &"x".repeat(NAMES_TEXT_MAX)).len());
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let (op, b) = arca::request(&s(&["gk-names", "alice", &hex(&[0xd1; 16]), "7"]), &hex(b"3\tA\n")).unwrap();
+        assert_eq!((op, b), (arca::GK_NAMES, arca::Body::default().str("alice").raw(&[0xd1; 16]).u64(7).str("3\tA\n").0));
+        assert!(arca::request(&s(&["gk-names", "alice", &hex(&[0xd1; 16]), "7"]), "zz").is_none());
+        assert_eq!(arca::answer(arca::GK_NAMES, arca::OK, &[0xab; 32]), format!("ok {mac}"));
+        assert_eq!(arca::answer(arca::GK_NAMES, arca::OK, &[0xab; 31]), "status 255");
     }
 
     fn tempfile_dir() -> std::path::PathBuf {

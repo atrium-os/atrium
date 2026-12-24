@@ -290,19 +290,32 @@ pub fn answer(
             s.retire(dev, &disk, &persona, folder, generation)
         }
         Request::RestoreHome { disk, persona } => {
+            if !s.begin_home(&persona) {
+                return Reply::Refused(format!("{} is already being brought back", sigillum_persona(&persona)));
+            }
             drop(s);
-            restore_home(svc, dev, confirm, home, seat, &disk, &persona)
+            let r = restore_home(svc, dev, confirm, home, seat, &disk, &persona);
+            if let Ok(mut s) = svc.lock() {
+                s.end_home(&persona);
+            }
+            r
         }
         Request::StartFresh { persona } => {
-            let pending = s.pending().contains(&persona);
-            drop(s);
-            if !pending {
+            if !s.pending().contains(&persona) {
                 return Reply::Refused(format!("{} isn't waiting for its files", sigillum_persona(&persona)));
             }
-            match home.finished(&persona) {
+            if !s.begin_home(&persona) {
+                return Reply::Refused(format!("{} is being brought back; wait for it to end", sigillum_persona(&persona)));
+            }
+            drop(s);
+            let r = match home.finished(&persona) {
                 Ok(()) => Reply::Done,
                 Err(e) => Reply::Failed(e),
+            };
+            if let Ok(mut s) = svc.lock() {
+                s.end_home(&persona);
             }
+            r
         }
         Request::Restore { disk, persona, folder, generation, into } => {
             drop(s);
@@ -541,6 +554,8 @@ mod tests {
         assert_eq!(restored, ["Documents", "Pictures"]);
         assert!(skipped.iter().any(|x| x.starts_with("Music: two old folders")), "{skipped:?}");
         assert!(skipped.iter().any(|x| x.starts_with("Projects: no folder")), "{skipped:?}");
+        let plan = svc.lock().unwrap().home_plan(&mut k, DISK, &w).unwrap();
+        assert_eq!(plan.left, ["Projects"], "said on the banner");
         assert!(k.calls.contains(&"restore 3 9".to_string()) && k.calls.contains(&"restore 4 9".to_string()), "{:?}", k.calls);
         assert_eq!(h.calls, ["target work Documents", "target work Pictures", "finished work"]);
         // A folder that fails stays open: no end of the restore.
@@ -552,6 +567,14 @@ mod tests {
         // Start fresh: no sheet, the end told; and only for a waiting persona.
         let mut c = C { asked: vec![], yes: true };
         let mut h = H::default();
+        // One at a time per persona: not while a bring-back runs.
+        assert!(svc.lock().unwrap().begin_home(&w));
+        let r = answer(&svc, &mut k, &mut c, &mut h, &seat(), &Caller::Curia, Request::StartFresh { persona: w.clone() }, None, 0, &|| {});
+        assert!(matches!(&r, Reply::Refused(e) if e.contains("being brought back")), "{r:?}");
+        let r = answer(&svc, &mut k, &mut c, &mut h, &seat(), &Caller::Curia, ask(), None, 0, &|| {});
+        assert!(matches!(&r, Reply::Refused(e) if e.contains("already")), "{r:?}");
+        assert!(h.calls.is_empty() && c.asked.is_empty());
+        svc.lock().unwrap().end_home(&w);
         let r = answer(&svc, &mut k, &mut c, &mut h, &seat(), &Caller::Curia, Request::StartFresh { persona: w }, None, 0, &|| {});
         assert_eq!(r, Reply::Done);
         assert!(c.asked.is_empty());

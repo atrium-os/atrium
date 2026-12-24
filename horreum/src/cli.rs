@@ -317,6 +317,7 @@ mod tests {
                 next_ns: None,
                 restore_pending: false,
                 restorable: Vec::new(),
+                left: Vec::new(),
             }],
         }
     }

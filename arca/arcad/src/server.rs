@@ -629,6 +629,7 @@ impl State {
             Label::Service(name) if name == crate::passkey::SIGILLUM && (0x90..=0x92).contains(&op) => {
                 self.passkey_op(op, body, &mut item)
             }
+            Label::Service(name) if op == crate::proto::volume_op::GK_NAMES => self.gk_names(name, body),
             Label::Service(name) if (0xB0..=0xBF).contains(&op) => self.volume_op(name, op, body, &mut item),
             Label::Service(name) if name == crate::ssh::SERVICE && (0xC0..=0xC9).contains(&op) => self.ssh_op(op, body, &mut item),
             Label::Service(name) if name == sb_op::SERVICE && (0xD0..=0xD3).contains(&op) => {
@@ -1168,6 +1169,25 @@ impl State {
 
     /// GK_LOAD: the copies of the user's group keys for this backup disk,
     /// loaded for every unlocked persona that has one.
+    /// GK_NAMES: the MAC of a backup disk's folder names, for dispensatord.
+    fn gk_names(&mut self, name: &str, body: &[u8]) -> Reply {
+        let mut r = Reader::new(body);
+        let (Ok(user), Ok(disk), Ok(group), Ok(names), Ok(())) =
+            (r.str(caps::USER), r.array::<16>(), r.u64(), r.str(crate::proto::volume_op::NAMES_MAX), r.end())
+        else {
+            return malformed();
+        };
+        if name != "dispensatord" || user == MACHINE_USER || !valid_user(user) {
+            return reply(status::DENIED);
+        }
+        let store = match self.stores.get(user) {
+            Some(s) if s.state() == LockState::Unlocked => s,
+            Some(_) | None => return reply(status::LOCKED),
+        };
+        let Some(k) = tri!(store.backup_auth()) else { return reply(status::DENIED) };
+        ok(tri!(crate::horreum::names_mac(k.as_ref(), &disk, group, names)).to_vec())
+    }
+
     fn gk_load(&mut self, name: &str, user: &str, r: &mut Reader) -> Reply {
         use crate::volume::{decode_copy_scope, owner_label, LoadInfo, RECIPIENT, VALUE_LEN};
         let (Ok(disk), Ok(())) = (r.array::<16>(), r.end()) else { return malformed() };

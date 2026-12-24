@@ -62,6 +62,8 @@ pub struct HomePlan {
     pub group: u64,
     pub items: Vec<HomeItem>,
     pub skipped: Vec<String>,
+    /// Old folders' names with no folder of that name here.
+    pub left: Vec<String>,
 }
 
 /// An attached backup disk, as dispensatord answers it.
@@ -198,7 +200,7 @@ struct Disk {
     /// via dispensatord), once read or written: old domain → name.
     names: BTreeMap<u64, Vec<(Folder, String)>>,
     /// A restored persona's offer on this disk, for the status.
-    offers: BTreeMap<Persona, Vec<FolderStatus>>,
+    offers: BTreeMap<Persona, (Vec<FolderStatus>, Vec<String>)>,
 }
 
 /// horreumd's state, all in memory.
@@ -206,6 +208,8 @@ struct Disk {
 pub struct Service {
     disks: BTreeMap<[u8; 16], Disk>,
     sources: Vec<Source>,
+    /// The personas a RESTOREHOME or STARTFRESH runs for.
+    homing: Vec<Persona>,
 }
 
 /// A disk's uuid as the wire spells it.
@@ -428,7 +432,8 @@ impl Service {
                             error: k.and_then(|k| k.error.clone()),
                             next_ns: if d.read_only { None } else { d.schedule.next(&s.persona) },
                             restore_pending: s.restore_pending,
-                            restorable: if s.restore_pending { d.offers.get(&s.persona).cloned().unwrap_or_default() } else { Vec::new() },
+                            restorable: if s.restore_pending { d.offers.get(&s.persona).map(|o| o.0.clone()).unwrap_or_default() } else { Vec::new() },
+                            left: if s.restore_pending { d.offers.get(&s.persona).map(|o| o.1.clone()).unwrap_or_default() } else { Vec::new() },
                         }
                     })
                     .collect(),
@@ -484,7 +489,7 @@ impl Service {
         let names = d.names.get(&s.group).ok_or("the disk's folder names aren't read yet")?;
         let here: Vec<Folder> = s.folders.iter().map(|f| f.domain).collect();
         let old: Vec<&(Folder, String)> = names.iter().filter(|(dom, _)| !here.contains(dom)).collect();
-        let mut plan = HomePlan { disk: uuid, group: s.group, items: Vec::new(), skipped: Vec::new() };
+        let mut plan = HomePlan { disk: uuid, group: s.group, items: Vec::new(), skipped: Vec::new(), left: Vec::new() };
         for f in s.folders.iter().filter(|f| f.restore_root) {
             let same: Vec<Folder> = old.iter().filter(|(_, n)| *n == f.name).map(|(dom, _)| *dom).collect();
             let [dom] = same[..] else {
@@ -504,6 +509,7 @@ impl Service {
         for (_, n) in &old {
             if !s.folders.iter().any(|f| f.name == *n) && !plan.skipped.iter().any(|x| x.starts_with(&format!("{n}:"))) {
                 plan.skipped.push(format!("{n}: no folder of that name here; restore it from Files"));
+                plan.left.push(n.clone());
             }
         }
         Ok(plan)
@@ -517,8 +523,23 @@ impl Service {
                 name: Some(i.name.clone()),
                 newest: Some(wire::Version { generation: i.generation, time_ns: i.time_ns }),
             });
-            d.offers.insert(p.clone(), f.collect());
+            d.offers.insert(p.clone(), (f.collect(), plan.left.clone()));
         }
+    }
+
+    /// RESTOREHOME or STARTFRESH begins for `p`: false if one already runs
+    /// (one at a time per persona, backup.md §15.12).
+    pub fn begin_home(&mut self, p: &Persona) -> bool {
+        if self.homing.contains(p) {
+            return false;
+        }
+        self.homing.push(p.clone());
+        true
+    }
+
+    /// It ended, however it ended.
+    pub fn end_home(&mut self, p: &Persona) {
+        self.homing.retain(|x| x != p);
     }
 
     /// The personas waiting for their files.

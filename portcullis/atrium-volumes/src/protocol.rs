@@ -69,6 +69,12 @@ pub struct SourceFolder {
     /// An empty root that takes one restore (the kernel's flag).
     #[serde(default)]
     pub restore_root: bool,
+    /// The folder as atrium-volumes found it (`st_dev`, `st_ino`), for
+    /// portcullisd to check the restore target it opens is this one.
+    #[serde(default)]
+    pub dev: u64,
+    #[serde(default)]
+    pub ino: u64,
 }
 
 /// tessera-encryption.md §5.4, E4.6: make `folders` (absolute paths, the

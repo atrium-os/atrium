@@ -83,6 +83,10 @@ pub struct PersonaStatus {
     /// folder of a waiting folder's name, with its newest version.
     #[serde(default)]
     pub restorable: Vec<FolderStatus>,
+    /// While pending: the names of old folders with no folder of that name
+    /// here, which stay on the disk (restore them from Files).
+    #[serde(default)]
+    pub left: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

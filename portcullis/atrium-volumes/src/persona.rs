@@ -444,7 +444,8 @@ impl<'a, K: Kernel, A: Keys> Folders<'a, K, A> {
                     Ok(i) if i.domain_id != 0 && i.group_id == e.group_id => {
                         open &= i.has(GroupInfo::OPEN);
                         let restore_root = e.restore_pending && i.has(GroupInfo::ROOT) && i.has(GroupInfo::RESTORE_ROOT);
-                        folders.push(SourceFolder { path: f.clone(), domain: i.domain_id, restore_root });
+                        let (dev, ino) = std::fs::symlink_metadata(p).map(|m| (m.dev(), m.ino())).unwrap_or((0, 0));
+                        folders.push(SourceFolder { path: f.clone(), domain: i.domain_id, restore_root, dev, ino });
                     }
                     _ => warn!("atrium-volumes: {person}'s {f}: no domain: not a backup source"),
                 }
@@ -1072,7 +1073,7 @@ mod tests {
         // and the next login moves Downloads in.
         let s = sources(&mut t);
         assert!(s[0].restore_pending);
-        assert!(s[0].folders.iter().any(|f| f.restore_root && f.path.ends_with("/Documents")));
+        assert!(s[0].folders.iter().any(|f| f.restore_root && f.path.ends_with("/Documents") && f.ino != 0 && f.ino == fs::metadata(&f.path).unwrap().ino()));
         let fin = |t: &mut T, person: &str| {
             let fake = t.fake.clone();
             (Folders { kernel: &fake, keys: &fake, scrub: &fake, groups: &mut t.groups, path: &t.db })

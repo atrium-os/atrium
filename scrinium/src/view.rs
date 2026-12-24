@@ -3233,7 +3233,7 @@ mod tests {
         let r = b.restore.as_mut().unwrap();
         assert_eq!(r.take_wants(), vec![Want::Status]);
         let v = |g: u64| Version { generation: g, time_ns: g * 1_000_000_000_000 };
-        let ps = |persona: Option<&str>, f: u64| PersonaStatus { persona: persona.map(str::to_string), adopted: Some(true), folders: vec![FolderStatus { folder: f, name: Some(format!("Papers {f}")), newest: Some(v(9)) }], error: None, next_ns: None, restore_pending: false, restorable: Vec::new() };
+        let ps = |persona: Option<&str>, f: u64| PersonaStatus { persona: persona.map(str::to_string), adopted: Some(true), folders: vec![FolderStatus { folder: f, name: Some(format!("Papers {f}")), newest: Some(v(9)) }], error: None, next_ns: None, restore_pending: false, restorable: Vec::new(), left: Vec::new() };
         r.apply(Got::Status(Ok(vec![DiskStatus { disk: "aa".into(), part: "da1".into(), read_only: false, bytes: 0, free: 0, personas: vec![ps(None, 3), ps(Some("work"), 4)] }])));
         let (mut app, state, _, _, _) = app_with_chrome(b, (1280.0, 720.0));
         let tx = texts(&app);

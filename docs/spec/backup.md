@@ -1954,6 +1954,23 @@ refused.
   login. A failure leaves the persona waiting, to press again.
   `STARTFRESH { persona }` (Curia only, no sheet) sends `RestoreFinished`
   alone.
+- **Review of §15.12 taken in (2026-12-24).** M1: the names file is
+  authenticated. It starts `HORRNAM1 <mac>`; arcad's `GK_NAMES` (0x1B0,
+  dispensatord only, a store with the backup key) answers
+  HMAC-SHA256 under HKDF(K_auth, `atrium-horreum-names-mac-v1`) of the
+  purpose, version 1, the disk, the group and the names, so the same key
+  on a new computer checks what the old one wrote. dispensatord MACs on
+  write and checks on read (constant time); a file without a MAC or with
+  a wrong one reads as no names (logged), so every folder is offered
+  from Files only. A rolled-back names file can only give an older
+  mapping this person's Arca made for the same group. Low (b):
+  atrium-volumes reports each folder's `dev`/`ino`, and portcullisd
+  refuses a target whose opened descriptor isn't that folder. Low (c):
+  RESTOREHOME and STARTFRESH run one at a time per persona (horreumd
+  refuses the second). (d) The plan carries the old domain ids from the
+  one read through the sheet to each BK_RESTORE. The banner says what
+  stays on the disk ("Projects stays on the disk; restore it from
+  Files", STATUS `left`).
 - Not yet: Settings opening by itself at the first login (it opens on
   Backup when the person opens it); a name with no folder here is not made
   (listed for Files). VM checks with the B4 run.

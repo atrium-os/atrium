@@ -563,6 +563,14 @@ pub mod volume_op {
     /// `VERIFY_USER`. The copy item goes and the kernel drops its key; the
     /// versions stay on the disk, sealed. `DENIED`: no copy for that disk.
     pub const GK_DROP: u16 = 0xBE;
+    /// `str user | disk uuid[16] | u64 group | str names` → `mac[32]`:
+    /// the MAC a backup disk's folder names file carries (backup.md
+    /// §15.12), under the user's backup key, so only this person's Arca
+    /// (here or on a new computer with the recovery key) makes one. Only
+    /// dispensatord; `DENIED` for a store without the backup key.
+    pub const GK_NAMES: u16 = 0x1B0;
+    /// The most bytes of names GK_NAMES takes.
+    pub const NAMES_MAX: usize = 64 * 277;
     pub const SLOT_LEN: usize = crate::recovery::SLOT_LEN;
     pub const CODE_MAX: usize = 64;
     /// Longest label.

@@ -54,6 +54,24 @@ pub fn fingerprint(rec_pub: &[u8; 32]) -> [u8; 32] {
     h.finalize().into()
 }
 
+/// A backup disk's folder names' MAC (backup.md §15.12): HMAC-SHA256
+/// under HKDF(K_auth, `atrium-horreum-names-mac-v1`) of the purpose,
+/// version 1, the disk, the group and the names.
+pub fn names_mac(k_auth: &[u8], disk: &[u8; 16], group: u64, names: &str) -> Result<[u8; MAC_LEN], Error> {
+    let hk = Hkdf::<Sha256>::new(None, k_auth);
+    let mut k = Zeroizing::new([0u8; 32]);
+    hk.expand(b"atrium-horreum-names-mac-v1", &mut *k).map_err(|_| Error::Corrupt("hkdf"))?;
+    let mut w = Writer::new();
+    w.str("atrium/horreum/names");
+    w.u8(1);
+    w.raw(disk);
+    w.u64(group);
+    w.str(names);
+    let mut m = <Hmac<Sha256> as Mac>::new_from_slice(&*k).map_err(|_| Error::Corrupt("mac key"))?;
+    m.update(&w.buf);
+    Ok(m.finalize().into_bytes().into())
+}
+
 /// One persona's group key, as an envelope carries it.
 pub struct Envelope {
     pub user: String,

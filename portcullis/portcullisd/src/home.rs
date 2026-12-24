@@ -238,6 +238,11 @@ pub fn restore_target(uid: u32, person: &str, persona: &Option<String>, name: &s
     if st.st_uid != login_uid {
         return Err(err(format!("{name} isn't {person}'s")));
     }
+    // The folder atrium-volumes reported waiting, not one put in its
+    // place since.
+    if f.ino == 0 || st.st_ino as u64 != f.ino || st.st_dev as u64 != f.dev {
+        return Err(err(format!("{name} changed since it was found")));
+    }
     limit_to_fstat(&fd).map_err(err)?;
     Ok((f.domain, fd))
 }
@@ -997,7 +1002,7 @@ mod tests {
             volume_uuid: "00".repeat(16),
             group_id: 7,
             open: true,
-            folders: paths.iter().enumerate().map(|(i, p)| SourceFolder { path: (*p).into(), domain: i as u64 + 1, restore_root: i == 0 }).collect(),
+            folders: paths.iter().enumerate().map(|(i, p)| SourceFolder { path: (*p).into(), domain: i as u64 + 1, restore_root: i == 0, dev: 0, ino: 0 }).collect(),
             restore_pending: persona == "work",
         };
         let out = backup_personas(Path::new("/home/alice"), vec![

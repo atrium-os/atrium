@@ -43,6 +43,8 @@ struct Old {
     work_key: Vec<u8>,
     slot: Vec<u8>,
     envelope: Vec<u8>,
+    /// GK_NAMES of `3\tDocuments\n` for group 7.
+    names: Vec<u8>,
 }
 
 fn old_machine() -> Old {
@@ -59,7 +61,15 @@ fn old_machine() -> Old {
     let ring = k.lock().unwrap();
     let (di, dk) = ring.loaded.iter().find(|(i, _)| i.uuid == DISK && i.group == 0).unwrap().clone();
     let wk = ring.loaded.iter().find(|(i, _)| i.key_id.to_vec() == home).unwrap().1;
-    Old { disk_key_id: di.key_id, disk_key: dk.to_vec(), work_key: wk.to_vec(), slot: a[40..296].to_vec(), envelope: a[296..].to_vec() }
+    drop(ring);
+    let names = names_mac(&mut s, "alice", 7, "3\tDocuments\n");
+    assert_eq!(names.0, status::OK);
+    Old { disk_key_id: di.key_id, disk_key: dk.to_vec(), work_key: wk.to_vec(), slot: a[40..296].to_vec(), envelope: a[296..].to_vec(), names: names.1 }
+}
+
+fn names_mac(s: &mut State, user: &str, group: u64, names: &str) -> (u8, Vec<u8>) {
+    let r = s.handle(&dispensatord(), volume_op::GK_NAMES, &body(|w| { w.str(user); w.raw(&DISK); w.u64(group); w.str(names); }));
+    (r.status, r.body.bytes().to_vec())
 }
 
 fn begin(s: &mut State, who: &Label, rec: [u8; 32], o: &Old) -> u8 {
@@ -124,6 +134,14 @@ fn a_new_machine_restores_the_persona_with_the_recovery_key_alone() {
     assert_eq!(ck.to_vec(), o.work_key, "Work's own key, from the envelope");
     assert_eq!(ci.group, 7);
     drop(ring);
+    // The old machine's folder names verify here: the same backup key,
+    // from the same recovery key. Another group, disk text or caller: not.
+    assert_eq!(names_mac(&mut s, "alice", 7, "3\tDocuments\n"), (status::OK, o.names.clone()));
+    assert_ne!(names_mac(&mut s, "alice", 8, "3\tDocuments\n").1, o.names);
+    assert_ne!(names_mac(&mut s, "alice", 7, "3\tPictures\n").1, o.names);
+    assert_eq!(names_mac(&mut s, "bob", 7, "x").0, status::LOCKED);
+    let r = s.handle(&Label::Service("horreumd".into()), volume_op::GK_NAMES, &body(|w| { w.str("alice"); w.raw(&DISK); w.u64(7); w.str(""); }));
+    assert_eq!(r.status, status::DENIED, "only dispensatord");
     // And the disk's own key is alice's: its sheet names it.
     let (_, words) = s.verify_prompt(&dispensatord(), volume_op::GK_ADOPT, &body(|w| { w.str("alice"); w.str("work"); w.raw(&DISK); })).unwrap();
     assert!(words.contains("Backup disk"), "{words}");

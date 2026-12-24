@@ -480,6 +480,10 @@ impl CuriaView {
                         let (pg, persona) = (page.clone(), ps.persona.clone());
                         button(ctx, em(16.0 + 160.0), y + em(20.0), "Start fresh", Look::Ghost, !p.busy, move || with_backup(&pg, |a| a.start_fresh(&persona)));
                         y += em(60.0);
+                        if let Some(w) = left_words(&ps.left) {
+                            text(ctx, em(16.0), y, &w, type_size::XS, Weight::Regular, t.text_secondary());
+                            y += em(18.0);
+                        }
                     }
                     if let Some(e) = &ps.error {
                         text(ctx, em(16.0), y + em(8.0), &format!("Last copy failed: {}", visible(e)), type_size::XS, Weight::Regular, t.danger_fg());
@@ -548,6 +552,21 @@ impl CuriaView {
     }
 }
 
+/// What a restore leaves on the disk (old folders with no folder of that
+/// name here), said rather than left silent: "Projects stays on the disk;
+/// restore it from Files".
+pub fn left_words(left: &[String]) -> Option<String> {
+    let n: Vec<String> = left.iter().map(|s| visible(s)).collect();
+    let list = match n.len() {
+        0 => return None,
+        1 => return Some(format!("{} stays on the disk; restore it from Files", n[0])),
+        2 => format!("{} and {}", n[0], n[1]),
+        3 => format!("{}, {} and {}", n[0], n[1], n[2]),
+        k => format!("{}, {} and {} more", n[0], n[1], k - 2),
+    };
+    Some(format!("{list} stay on the disk; restore them from Files"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -562,7 +581,17 @@ mod tests {
             next_ns: None,
             restore_pending: false,
             restorable: Vec::new(),
+            left: Vec::new(),
         }
+    }
+
+    #[test]
+    fn what_stays_on_the_disk_is_said() {
+        let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(left_words(&[]), None);
+        assert_eq!(left_words(&v(&["Projects"])).unwrap(), "Projects stays on the disk; restore it from Files");
+        assert_eq!(left_words(&v(&["A", "B"])).unwrap(), "A and B stay on the disk; restore them from Files");
+        assert_eq!(left_words(&v(&["A", "B", "C", "D"])).unwrap(), "A, B and 2 more stay on the disk; restore them from Files");
     }
 
     #[test]
