@@ -86,6 +86,23 @@ rdna2_smu_msg(struct rdna2_softc *sc, uint32_t msg, uint32_t arg,
 	return (err);
 }
 
+/* A message whose answer carries a value (in the argument register). */
+int
+rdna2_smu_msg_out(struct rdna2_softc *sc, uint32_t msg, uint32_t arg,
+    uint32_t *resp, uint32_t *out)
+{
+	uint64_t rmsg, rarg, rresp;
+	int err;
+
+	*out = 0;
+	if ((err = rdna2_smu_msg(sc, msg, arg, resp)) != 0)
+		return (err);
+	if (!smu_regs(sc, &rmsg, &rarg, &rresp) ||
+	    !rdna2_read_any(sc, rarg, out))
+		return (ENXIO);
+	return (0);
+}
+
 /* RLC enabled: GFX was brought up (by us or an earlier driver). */
 bool
 rdna2_rlc_running(struct rdna2_softc *sc)
@@ -144,6 +161,7 @@ rdna2_smu_metrics(struct rdna2_softc *sc, const char *label)
 	uint32_t resp, grbm, cpc;
 	u_int i;
 	int err;
+	bool gfxoff;
 
 	if (sc->vram == NULL || sc->fb_mc == 0 ||
 	    rman_get_size(sc->vram) < SMU_TABLE_OFF + SMU_TABLE_SIZE)
@@ -164,9 +182,22 @@ rdna2_smu_metrics(struct rdna2_softc *sc, const char *label)
 	for (i = 0; i < nitems(m); i++)
 		m[i] = le16toh(bus_read_2(sc->vram, SMU_TABLE_OFF + 2 * i));
 	sx_xunlock(&sc->smu_sx);
-	/* GC is never in GFXOFF here (nothing allows it), so GC reads. */
-	grbm = sc->gfx_loaded ? gc_r(sc, GRBM_STATUS) : 0;
-	cpc = sc->gfx_loaded ? gc_r(sc, CP_CPC_BUSY_STAT) : 0;
+	/*
+	 * GC registers only while GFX is held on: with GFXOFF allowed a GC
+	 * read may find GFX powered down (0xdeadbeef printed instead). The
+	 * sample itself does not wake GFX, so it can see GFXOFF.
+	 */
+	gfxoff = sc->gfxoff_on;
+	if (gfxoff)
+		sx_slock(&sc->gfx_sx);	/* no allow between check and read */
+	if (sc->gfx_loaded && !rdna2_gfx_is_held(sc)) {
+		grbm = cpc = 0xdeadbeef;
+	} else {
+		grbm = sc->gfx_loaded ? gc_r(sc, GRBM_STATUS) : 0;
+		cpc = sc->gfx_loaded ? gc_r(sc, CP_CPC_BUSY_STAT) : 0;
+	}
+	if (gfxoff)
+		sx_sunlock(&sc->gfx_sx);
 	device_printf(sc->dev, "smu: metrics (%s): gfx %u MHz busy %u.%02u%%, "
 	    "soc %u MHz, mem %u MHz; VDD %u mV %u mA %u mW, SOC %u mV %u mA "
 	    "%u mW; gfx %u.%02u C, soc %u.%02u C; socket %u mW; throttle "

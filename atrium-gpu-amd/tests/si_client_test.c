@@ -4348,6 +4348,65 @@ done:
  * the reset, and a copy queue (where offered) all run clean work, so the
  * VMs, their mappings and the queues came through.
  */
+/*
+ * 9e: queues across GFXOFF (rdna2; SI_GFXOFF=1, with kenv
+ * hw.atrium_rdna2.gfxoff=1). A queue made and used, then left idle long
+ * enough for the SMU to power GFX down, runs again; so does another VM's
+ * queue, and a queue made after. The driver counted GFXOFF allowed and
+ * GFX woken again in between.
+ */
+#define GFXOFF_ALLOWS	"dev.atrium_gpu_amd_rdna2.0.gfxoff_allows"
+#define GFXOFF_WAKES	"dev.atrium_gpu_amd_rdna2.0.gfxoff_wakes"
+static u_int
+sysctl_u(const char *n)
+{
+	u_int v = 0;
+	size_t len = sizeof(v);
+
+	(void)sysctlbyname(n, &v, &len, NULL, 0);
+	return (v);
+}
+
+static void
+gfxoff_idle(struct job *a)
+{
+	struct job g;
+	u_int al0, wk0, al1, wk1;
+	int k;
+
+	if (getenv("SI_GFXOFF") == NULL) {
+		printf("SKIP: 9e queues across GFXOFF (SI_GFXOFF=1 runs it)\n");
+		return;
+	}
+	if (job_open(&g, "9e") != 0) {
+		check(0, "9e GFXOFF", "setup: %s", strerror(errno));
+		job_close(&g);
+		return;
+	}
+	run_clean(&g, "9e a queue runs before the idle time");
+	for (k = 1; k <= 3; k++) {
+		al0 = sysctl_u(GFXOFF_ALLOWS);
+		wk0 = sysctl_u(GFXOFF_WAKES);
+		sleep(2);
+		al1 = sysctl_u(GFXOFF_ALLOWS);
+		check(al1 > al0, "9e GFXOFF was allowed while idle", "allows %u "
+		    "-> %u", al0, al1);
+		run_clean(&g, "9e the same queue runs after 2 s idle");
+		run_clean(a, "9e another VM's queue runs after the idle time");
+		wk1 = sysctl_u(GFXOFF_WAKES);
+		check(wk1 > wk0, "9e GFX was woken for the work", "wakes %u -> "
+		    "%u", wk0, wk1);
+	}
+	job_close(&g);
+	sleep(2);
+	if (job_open(&g, "9e new") != 0)
+		check(0, "9e a new queue after GFXOFF", "setup: %s",
+		    strerror(errno));
+	else
+		run_clean(&g, "9e a queue made after GFXOFF runs");
+	job_close(&g);
+}
+
 #define RECOVER_SYSCTL	"dev.atrium_gpu_amd_rdna2.0.recover"
 #define RESETS_SYSCTL	"dev.atrium_gpu_amd_rdna2.0.gpu_resets"
 static void
@@ -4731,6 +4790,7 @@ main(int argc, char **argv)
 		/* 9c: copy queues, where the device offers them. */
 		if (!skipped(9, "copy queue"))
 			copy_queue(&a);
+		gfxoff_idle(&a);
 		gpu_reset(&a);
 		goto out;	/* 9 onwards: MES, VRAM, gfx12 shaders */
 	}

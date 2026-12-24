@@ -585,8 +585,15 @@ rdna2_fe_hz(void)
  * and new objects are refused; closing still works (the halves that
  * touch GC are skipped: dead queues are not live, the engines wedged).
  */
-#define FE_GATE(sc)	sx_slock(&(sc)->reset_sx)
-#define FE_UNGATE(sc)	sx_sunlock(&(sc)->reset_sx)
+/* ... and holds GFX on (no GFXOFF under a GC register access). */
+#define FE_GATE(sc)	do {						\
+	sx_slock(&(sc)->reset_sx);					\
+	rdna2_gfx_get(sc);						\
+} while (0)
+#define FE_UNGATE(sc)	do {						\
+	rdna2_gfx_put(sc);						\
+	sx_sunlock(&(sc)->reset_sx);					\
+} while (0)
 
 void *
 rdna2_fe_vm_new(struct rdna2_softc *sc, int *err)
@@ -764,8 +771,11 @@ fe_task(void *arg, int pending __unused)
 	const char *why;
 
 	faults = atomic_readandclear_32(&sc->fe_fault_vmids);
-	if (faults != 0 && !sc->gpu_dead)
+	if (faults != 0 && !sc->gpu_dead) {
+		rdna2_gfx_get(sc);
 		rdna2_gmc_fault_clear(sc);
+		rdna2_gfx_put(sc);
+	}
 	rdna2_rs_fe_service(sc, faults);
 	/* A reset is owed: do it, then fail what it dropped at once. */
 	if (rdna2_recover_needed(sc, &why)) {
@@ -858,6 +868,7 @@ rdna2_fe_stop(struct rdna2_softc *sc)
 		    sc->fe_objs[RDNA2_FE_SYNCOBJ]);
 		return (EBUSY);
 	}
+	rdna2_gfxoff_stop(sc);		/* GFX up for the teardown */
 	/*
 	 * Under ih_mtx: an interrupt that drains IH kicks the task with
 	 * ih_mtx held, so after this none can queue it on a freed taskqueue.

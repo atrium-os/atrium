@@ -467,6 +467,14 @@ rdna2_attach(device_t dev)
 	    recover_sysctl, "I", "write 1: reset GFX under the open clients");
 	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
 	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "gfxoff_allows", CTLFLAG_RD, &sc->gfxoff_allows, 0,
+	    "times GFXOFF was allowed");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
+	    "gfxoff_wakes", CTLFLAG_RD, &sc->gfxoff_wakes, 0,
+	    "times GFX was held on again after GFXOFF was allowed");
+	SYSCTL_ADD_UINT(device_get_sysctl_ctx(dev),
+	    SYSCTL_CHILDREN(device_get_sysctl_tree(dev)), OID_AUTO,
 	    "gpu_resets", CTLFLAG_RD, &sc->gpu_resets, 0,
 	    "GFX resets under open clients");
 
@@ -512,8 +520,17 @@ rdna2_attach(device_t dev)
 					    "hw.atrium_rdna2.client", &client);
 					if (err == 0 && client) {
 						copy_detect(sc);
+						int gfxoff = 0;
+
 						err = rdna2_fe_start(sc);
 						gmc = 1;	/* no self-tests */
+						/* kenv hw.atrium_rdna2.gfxoff=1. */
+						TUNABLE_INT_FETCH(
+						    "hw.atrium_rdna2.gfxoff",
+						    &gfxoff);
+						if (err == 0 && gfxoff)
+							(void)rdna2_gfxoff_start(
+							    sc);
 					}
 					if (err == 0 && gmc >= 2) {
 						err = rdna2_cp_test(sc,

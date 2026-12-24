@@ -19,6 +19,7 @@
 #include <sys/rman.h>
 #include <sys/callout.h>
 #include <sys/_task.h>
+#include <sys/taskqueue.h>
 #include <sys/sx.h>
 #include <machine/bus.h>
 #include <machine/resource.h>
@@ -141,6 +142,17 @@ struct rdna2_softc {
 	bool			gpu_dead;
 	volatile u_int		recover_req;	/* sysctl recover=1 */
 	u_int			gpu_resets;
+	/*
+	 * GFXOFF (rdna2_gfxoff.c, kenv hw.atrium_rdna2.gfxoff=1). While
+	 * gfx_holds is 0 the SMU may power GFX down; every path that touches
+	 * a GC register holds it (rdna2_gfx_get), which disallows GFXOFF.
+	 */
+	bool			gfxoff_on;
+	bool			gfx_allowed;	/* AllowGfxOff sent, gfx_sx */
+	u_int			gfx_holds;	/* gfx_sx */
+	struct sx		gfx_sx;
+	struct timeout_task	gfx_allow_task;
+	u_int			gfxoff_allows, gfxoff_wakes;
 	int			reset_ticks[3];	/* the last three, for the limit */
 	/* Stage 5: VMIDs in use (bit 0 is the kernel's), page-table pool. */
 	uint32_t		vmids_used;
@@ -211,6 +223,15 @@ int	rdna2_smu_msg(struct rdna2_softc *sc, uint32_t msg, uint32_t arg,
 	    uint32_t *resp);				/* rdna2_smu.c */
 bool	rdna2_rlc_running(struct rdna2_softc *sc);
 int	rdna2_smu_metrics(struct rdna2_softc *sc, const char *label);
+int	rdna2_smu_msg_out(struct rdna2_softc *sc, uint32_t msg, uint32_t arg,
+	    uint32_t *resp, uint32_t *out);
+/* GFXOFF (rdna2_gfxoff.c). */
+int	rdna2_gfxoff_start(struct rdna2_softc *sc);
+void	rdna2_gfxoff_stop(struct rdna2_softc *sc);
+void	rdna2_gfxoff_rlc(struct rdna2_softc *sc, bool on);
+void	rdna2_gfx_get(struct rdna2_softc *sc);
+void	rdna2_gfx_put(struct rdna2_softc *sc);
+bool	rdna2_gfx_is_held(struct rdna2_softc *sc);
 int	rdna2_gfx_reset(struct rdna2_softc *sc, const char *why);
 void	rdna2_hdp_flush(struct rdna2_softc *sc);	/* rdna2_psp.c */
 int	rdna2_gmc_start(struct rdna2_softc *sc);	/* rdna2_gmc.c */

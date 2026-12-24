@@ -110,6 +110,7 @@ rdna2_recover(struct rdna2_softc *sc, const char *why)
 	}
 	getmicrouptime(&t0);
 	sx_xlock(&sc->reset_sx);
+	rdna2_gfx_get(sc);		/* GFX up: no GFXOFF under the reset */
 	sc->recovering = true;
 	for (i = 0; i < nitems(sc->hq_live); i++)
 		if (sc->hq_live[i] != NULL)
@@ -148,6 +149,8 @@ rdna2_recover(struct rdna2_softc *sc, const char *why)
 		err2 = rdna2_hq_restore(sc);
 		rdna2_sdma_restore(sc, sdma_was);
 	}
+	if (err == 0 && sc->gfxoff_on)
+		rdna2_gfxoff_rlc(sc, true);	/* the reset cleared it */
 	if (err != 0)
 		recover_dead(sc);
 	sc->gpu_resets++;
@@ -155,6 +158,8 @@ rdna2_recover(struct rdna2_softc *sc, const char *why)
 		sc->reset_ticks[i] = sc->reset_ticks[i - 1];
 	sc->reset_ticks[0] = ticks != 0 ? ticks : 1;
 	sc->recovering = false;
+	if (err == 0)
+		rdna2_gfx_put(sc);	/* dead: GFX stays held on */
 	sx_xunlock(&sc->reset_sx);
 	getmicrouptime(&t1);
 	ms = (int)((t1.tv_sec - t0.tv_sec) * 1000 +
