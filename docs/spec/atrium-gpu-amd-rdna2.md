@@ -59,7 +59,8 @@ FLR and no BACO, so stage 2 brings up the SMU **mode-2 reset** early.
 | 7 | **SDMA.** Copy/fill engine for uploads. | Copies verified, fenced. |
 | 8 | **Display (DCN 3.1.5).** DMCUB, one pipe, linear scanout of a BO on the motherboard output. | A known pattern on a monitor plugged into the iGPU. |
 
-Graphics (gfx10.3 NGG) and Vulkan come after stage 8 and get their own plan.
+Graphics and Vulkan were planned for after stage 8; Ludus moved them ahead
+of it (Shankar, 2026-12-24): see "Stage 9 plan: 3D graphics for Ludus" in §5.
 
 ## 4. Open questions
 
@@ -951,4 +952,51 @@ Why it stays opt-in: no measurable saving on this chip yet, and the
 evidence that the SMU itself (not only the RLC's coarse power gating)
 takes GFX off is indirect. Turn it on by default once a GFX-only power
 reading or the SMUIO status register for 13.0.10 is found.
+
+### Stage 9 plan: 3D graphics for Ludus (2026-12-25)
+
+Ludus (the game) first runs on real hardware here, so graphics comes before
+display. Until now the iGPU ran compute only: the compiler refused vertex
+and pixel shaders for gfx1036, the module had no graphics queue, and the
+command builder and the Vulkan backend knew only GFX12's draw state.
+
+What Ludus's renderer needs (ludus-render/src/vulkan.rs and shaders/,
+Vulkan 1.0, no extensions; the list came from the Ludus thread):
+- shaders: `shadow.vert` (push mat4, one vec3 attribute, position only,
+  depth-only pass with no pixel shader); `scene.vert` (push constants,
+  vec3 + vec2 attributes, a vec3 and a vec2 varying); `scene.frag` (push
+  constants, one uniform buffer, two `sampler2D`, `dFdx`/`dFdy`,
+  `normalize`/`cross`/`dot`/`length`, `floatBitsToUint`, `textureLod` at
+  lod 0, branches, a vec4 and a uvec2 output). No loops, discard,
+  geometry or tessellation.
+- targets: R32G32B32A32_SFLOAT and R32G32_UINT colour in one pass,
+  D32_SFLOAT depth, up to 4096 wide; a 4096x4096 D32 shadow map rendered,
+  then sampled as an ordinary texture; R8G8B8A8_SRGB textures, no mips;
+  samplers linear+repeat and nearest+clamp-to-edge.
+- pipeline: indexed triangle lists with 32-bit indices, one instance,
+  R32G32B32 and R32G32 float attributes from one binding; no culling, no
+  blending, one sample; depth test and write with LESS (and GREATER);
+  push constants in both stages; clears on load; image-to-buffer and
+  buffer-to-image copies.
+- the gate: `scripts/ludus-m1-check.sh` against the CPU oracle.
+
+Order, each step checked before the next:
+1. **Compiler, gfx1036 graphics** (host only). The legacy (non-NGG)
+   vertex shader, which gfx10.3 still has: no primitive export or
+   `GS_ALLOC_REQ`, positions by `EXP POS0`, varyings by `EXP PARAMn`
+   (GFX11+ write an attribute ring instead). Pixel shaders interpolate
+   with `V_INTERP_P1/P2_F32` (VINTRP, `m0` = the primitive mask) instead of
+   GFX12's `LDS_PARAM_LOAD`; colour by `EXP MRTn` (`compr` for 16-bit),
+   depth-only pipelines with no pixel shader. Then MIMG sampling, DPP
+   derivatives, and the scalar loads for push constants and the uniform
+   buffer. Checked by `tests/gfx1036.rs` and `llvm-mc -mcpu=gfx1036`.
+2. **Kernel graphics queue.** The legacy ring CP_RB0 did not take a
+   write pointer at stage 3; amdgpu runs gfx on 10.3 as a gfx HQD
+   (`gfx_v10_0_gfx_mqd_init`, `CP_GFX_HQD_*`), with the clear-state
+   preamble. Offered to clients as the graphics queue family.
+3. **Command stream** (`atrium-rdna4-cmd`): gfx10.3 context registers
+   (VGT, PA, SPI, SX, CB, DB), `DRAW_INDEX_2`, colour and depth targets
+   in gfx10.3's surface layout (linear first).
+4. **Vulkan backend**: the iGPU arch in the native backend; a triangle
+   against the Tier-2 oracle, then the three Ludus shaders, then the gate.
 
