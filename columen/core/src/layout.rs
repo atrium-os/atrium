@@ -446,6 +446,9 @@ pub(crate) mod thread {
     /// the address in `BOUND_AT` from its root CNode (kernel spec
     /// §6.3a).
     pub(crate) const BOUND_SET: Field = flag(61);
+    /// And whether its last receive was answered at once by that
+    /// notification's bits (review finding C-N-3).
+    pub(crate) const HEARD: Field = flag(60);
     pub(crate) const BOUND_AT: u64 = 102;
     /// The notification it listens to while it waits to receive at
     /// an endpoint, by header (0 for none): that notification names

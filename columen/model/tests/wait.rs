@@ -1862,9 +1862,30 @@ fn a_receiver_listens_to_its_bound_notification() {
     assert_eq!(s.answer(b), Some(Ok(4)));
     assert!(s.wait_of(b).is_none() && s.bits_of(n) == 0 && s.held_by(w.reply).is_none());
     assert!(matches!(s.wait_of(a), Some(Wait::Calling { .. })));
-    // The next receive meets the caller.
+    // The next receive meets the caller, though a bit was set again
+    // meanwhile: whoever signals before every receive does not keep
+    // the callers out (review finding C-N-3). The bit waits.
+    assert!(s.heard_last(b));
+    let again = s.clone();
+    assert_eq!(s.signal(root(ring)), Ok(Signalled::Kept));
+    assert_eq!(s.bound_bits(b), 4);
     assert_eq!(recv(&mut s, b), Ok(Progress::Done));
+    s.check().unwrap();
     assert_eq!(s.held_by(w.reply), Some(a));
+    assert!(s.bits_of(n) == 4 && !s.heard_last(b));
+    // With nobody to meet the bits answer, as often as they come.
+    let mut s = again;
+    s.suspend(root(A)).unwrap();
+    for _ in 0..3 {
+        assert_eq!(s.signal(root(ring)), Ok(Signalled::Kept));
+        assert_eq!(recv(&mut s, b), Ok(Progress::Done));
+        s.check().unwrap();
+        assert_eq!(s.answer(b), Some(Ok(4)));
+        assert!(s.bits_of(n) == 0 && s.heard_last(b) && s.wait_of(b).is_none());
+    }
+    // And a receive that comes to wait has no turn to give.
+    assert_eq!(recv(&mut s, b), Ok(Progress::Done));
+    assert!(!s.heard_last(b) && s.waiter_of(n) == Some(b));
 
     // It waits: the notification holds it, and a signal ends the
     // receive with the bits and nothing of a message.

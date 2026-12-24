@@ -933,7 +933,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         // thread it holds name each other, as do a notification and
         // the one thread waiting at it.
         let holder = matches!(o.kind, Some(Kind::Reply | Kind::Notification));
-        if !is_thread && (o.fault_at.is_some() || o.faults != 0 || o.bound_at.is_some()) {
+        if !is_thread && (o.fault_at.is_some() || o.faults != 0 || o.bound_at.is_some() || o.heard) {
             return bad;
         }
         if (!is_thread && (o.wait.is_some() || o.answer.is_some()))

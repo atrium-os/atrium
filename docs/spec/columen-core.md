@@ -1257,7 +1257,10 @@ compared in lockstep.
   beside the answer, which the way out of the kernel puts in the header
   register as it does a message's header.
 - **A receive** follows the address after its own checks and before it looks at
-  the queue (`listens_at`): the bits, if any, are the answer; `AlreadyBound`
+  the queue (`listens_at`): the bits, if any, are the answer (`hears_bits`),
+  unless the thread's last receive was answered so (`HEARD`, a flag in the word
+  of its fault count; `Kernel::heard_last`): then the callers are looked at
+  first and the bits answer only if none is met (C-N-3). `AlreadyBound`
   for a place another thread holds rightly. Before it waits it sends away a
   holder that can no longer be served, as `Wait` does.
 - **The waiter is judged** (`waiter_fit`) by the capability named for a `Wait`,

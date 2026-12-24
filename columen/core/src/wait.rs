@@ -562,6 +562,42 @@ impl<M: Mem> Kernel<M> {
         )))
     }
 
+    /// Whether the thread's last receive was answered at once by the
+    /// bits of its bound notification: its next receive meets a
+    /// caller that waits before it takes bits again (kernel spec
+    /// §6.3a).
+    ///
+    /// # Errors
+    /// `NoMemory`.
+    pub fn heard_last(&self, t: Header) -> Result<bool, Fault> {
+        Ok(thread::HEARD.get(self.thread_load(t, thread::FAULTS)?) != 0)
+    }
+
+    fn set_heard(&mut self, t: Header, heard: bool) -> Result<(), Fault> {
+        let word = self.thread_load(t, thread::FAULTS)?;
+        let word = thread::HEARD
+            .set(word, u64::from(heard))
+            .ok_or(Fault::Corrupt(t.at()))?;
+        self.thread_store(t, thread::FAULTS, word)
+    }
+
+    /// Answer a receive with the bits of the notification it listens
+    /// to, if there are any: whether it did.
+    fn hears_bits(&mut self, receiver: Header, listens: Option<Header>) -> Result<bool, Stop> {
+        let Some(notification) = listens else {
+            return Ok(false);
+        };
+        let bits = notification.signalled(&self.mem)?;
+        if bits == 0 {
+            return Ok(false);
+        }
+        notification.set_signalled(&mut self.mem, 0)?;
+        receiver.set_answer(&mut self.mem, Some(Ok(bits)))?;
+        receiver.set_message(&mut self.mem, Some(Message::NOTIFIED))?;
+        self.set_heard(receiver, true)?;
+        Ok(true)
+    }
+
     pub(crate) fn bind_at(&mut self, t: Header, at: Option<SlotAddr>) -> Result<(), Fault> {
         let word = self.thread_load(t, thread::FAULTS)?;
         let word = thread::BOUND_SET
@@ -1284,20 +1320,17 @@ impl<M: Mem> Kernel<M> {
         self.may_wait_at(endpoint)?;
         // The notification the receiver also listens to (kernel spec
         // §6.3a) is found by its address now. Bits that are there
-        // are the answer, before any caller, under the kernel's mark
-        // in the header: nothing else changes.
+        // are the answer before any caller, under the kernel's mark
+        // in the header, and nothing else changes; but not twice
+        // running: after such an answer a caller that waits is met
+        // first, so whoever may signal cannot keep the callers out
+        // (review finding C-N-3).
         let listens = match self.bound_of(receiver)? {
             Some(addr) => Some(self.listens_at(root, addr)?),
             None => None,
         };
-        if let Some(notification) = listens {
-            let bits = notification.signalled(&self.mem)?;
-            if bits != 0 {
-                notification.set_signalled(&mut self.mem, 0)?;
-                receiver.set_answer(&mut self.mem, Some(Ok(bits)))?;
-                receiver.set_message(&mut self.mem, Some(Message::NOTIFIED))?;
-                return Ok(Progress::Done);
-            }
+        if !self.heard_last(receiver)? && self.hears_bits(receiver, listens)? {
+            return Ok(Progress::Done);
         }
         let mut left = budget;
         // Each turn but the last takes a unit of the budget.
@@ -1331,6 +1364,7 @@ impl<M: Mem> Kernel<M> {
                     self.held_for_answer(caller, held, theirs, &names.into, names.accept)?;
                     self.set_fault_wait(caller, fault)?;
                     receiver.set_answer(&mut self.mem, Some(Ok(badge)))?;
+                    self.set_heard(receiver, false)?;
                     return Ok(Progress::Done);
                 }
                 Err(Stop::Refused(e)) => {
@@ -1343,8 +1377,12 @@ impl<M: Mem> Kernel<M> {
                 Err(fault) => return Err(fault),
             }
         }
-        // Nobody to meet: a receive that only asks does not wait,
-        // nor one whose time has come.
+        // Nobody to meet: the bits that waited their turn answer.
+        if self.hears_bits(receiver, listens)? {
+            return Ok(Progress::Done);
+        }
+        // A receive that only asks does not wait, nor one whose time
+        // has come.
         if deadline == 0 {
             return Err(Error::NotReady.into());
         }
@@ -1384,6 +1422,7 @@ impl<M: Mem> Kernel<M> {
             (&into, accept),
         )?;
         receiver.set_answer(&mut self.mem, None)?;
+        self.set_heard(receiver, false)?;
         self.timer_begin(receiver, deadline)?;
         Ok(Progress::Done)
     }

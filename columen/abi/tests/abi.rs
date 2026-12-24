@@ -53,6 +53,14 @@ fn every_number_names_one_thing_and_decodes_back() {
     for raw in [0x1_0000, u64::MAX, 1 << 32, (1 << 63) | 3] {
         assert_eq!(Trap::from_raw(raw), None);
     }
+    // The kernel's marks in a header are no program's to send: a
+    // receiver that sees one knows who wrote it (spec §6.3a, §4.3a).
+    for mark in [columen_abi::NOTIFIED, columen_abi::FAULT_REPORT] {
+        for with in [0, 1, 0x77, 0x0001_0003] {
+            assert_eq!(MessageInfo::from_raw(mark | with), None);
+        }
+    }
+    assert_eq!(columen_abi::NOTIFIED, 1 << 33);
     // 0 is success, so it is never an error.
     assert_eq!(Error::from_raw(0), None);
     assert_eq!(ObjectType::from_raw(0), None);
