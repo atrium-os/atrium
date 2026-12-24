@@ -8,8 +8,8 @@
 )]
 
 use columen_model::{
-    Accept, Answered, Error, Give, Kind, ObjId, Progress, Rights, SlotAddr, SlotRef, State, Wait,
-    FOREVER,
+    Accept, Answered, Error, Give, Kind, ObjId, Progress, Rights, Signalled, SlotAddr, SlotRef,
+    State, Wait, Waited, FOREVER,
 };
 
 const CN: usize = 16;
@@ -1817,4 +1817,172 @@ fn a_fault_waits_like_a_call_and_ends_without_an_answer() {
         s.check().unwrap();
         assert!(s.wait_of(a).is_none() && s.answer(a).is_none() && !s.can_run(a));
     }
+}
+
+/// A thread that receives also listens to its bound notification
+/// (kernel spec §6.3a): bits there are its answer before any caller;
+/// while it waits it has the notification's one place, and a signal
+/// ends the receive with the bits and frees its Reply object; every
+/// other end of the receive frees the place; unbinding while it waits
+/// is one step and leaves it receiving.
+#[test]
+fn a_receiver_listens_to_its_bound_notification() {
+    let own = |index: u16| SlotAddr { via: None, index };
+    let (bell, ring) = (FREE[0], FREE[1]);
+    let start = || {
+        let mut w = world();
+        for thread in [A, B, C] {
+            w.s.set_root(root(thread), S::ROOT_CNODE_SLOT, BIG).unwrap();
+        }
+        w.s.retype(root(MEMORY), Kind::Notification, 0, &[root(bell)])
+            .unwrap();
+        // To signal with: bit 2.
+        w.s.mint(root(bell), root(ring), Rights::WRITE, 4).unwrap();
+        w.s.bind_notification(root(B), Some(own(bell))).unwrap();
+        w.s.check().unwrap();
+        w
+    };
+    let recv = |s: &mut S, who: ObjId| s.recv_at(who, own(EP), own(REPLY), &[], Accept::ANY, BIG);
+    let listens = |s: &S, who: ObjId| match s.wait_of(who) {
+        Some(Wait::Receiving { also, .. }) => Some(also.map(|(n, _)| n.0)),
+        _ => None,
+    };
+    let w = start();
+    let (a, b) = (w.a, w.b);
+    let n = w.s.cap(root(bell)).unwrap().unwrap().obj;
+    assert_eq!(w.s.bound_of(b), Some(own(bell)));
+
+    // Bits that are there are the answer, though a caller waits: the
+    // caller still waits, the Reply object is free.
+    let mut s = w.s.clone();
+    s.call_at(a, own(EP), &[], &[], Accept::ANY, BIG).unwrap();
+    s.signal(root(ring)).unwrap();
+    assert_eq!(recv(&mut s, b), Ok(Progress::Done));
+    s.check().unwrap();
+    assert_eq!(s.answer(b), Some(Ok(4)));
+    assert!(s.wait_of(b).is_none() && s.bits_of(n) == 0 && s.held_by(w.reply).is_none());
+    assert!(matches!(s.wait_of(a), Some(Wait::Calling { .. })));
+    // The next receive meets the caller.
+    assert_eq!(recv(&mut s, b), Ok(Progress::Done));
+    assert_eq!(s.held_by(w.reply), Some(a));
+
+    // It waits: the notification holds it, and a signal ends the
+    // receive with the bits and nothing of a message.
+    let mut s = w.s.clone();
+    assert_eq!(recv(&mut s, b), Ok(Progress::Done));
+    s.check().unwrap();
+    assert_eq!(listens(&s, b), Some(Some(n)));
+    assert_eq!(s.waiter_of(n), Some(b));
+    let waiting = s.clone();
+    assert_eq!(s.signal(root(ring)), Ok(Signalled::Woke(b)));
+    s.check().unwrap();
+    assert_eq!(s.answer(b), Some(Ok(4)));
+    assert!(s.wait_of(b).is_none() && s.waiter_of(n).is_none() && s.bits_of(n) == 0);
+    assert!(s.held_by(w.reply).is_none() && s.waiters(w.ep) == 0 && s.can_run(b));
+
+    // A caller meets it instead: the place is free, and a signal then
+    // is kept for the next receive.
+    let mut s = waiting.clone();
+    s.call_at(a, own(EP), &[], &[], Accept::ANY, BIG).unwrap();
+    s.check().unwrap();
+    assert!(s.waiter_of(n).is_none() && s.held_by(w.reply) == Some(a));
+    assert_eq!(s.signal(root(ring)), Ok(Signalled::Kept));
+    assert_eq!(s.bits_of(n), 4);
+
+    // A message sent without a call: the same.
+    let mut s = waiting.clone();
+    s.send_now(w.at(VIA_A), &[], BIG).unwrap();
+    s.check().unwrap();
+    assert!(s.waiter_of(n).is_none() && s.wait_of(b).is_none());
+
+    // Unbound while it waits: one step, it still receives, and a
+    // signal is not its business.
+    let mut s = waiting.clone();
+    s.bind_notification(root(B), None).unwrap();
+    s.check().unwrap();
+    assert_eq!(listens(&s, b), Some(None));
+    assert!(s.waiter_of(n).is_none() && s.bound_of(b).is_none());
+    assert_eq!(s.signal(root(ring)), Ok(Signalled::Kept));
+    assert_eq!(listens(&s, b), Some(None));
+
+    // Suspended, or its root set again: the place is free, and the
+    // second forgets the address.
+    let mut s = waiting.clone();
+    s.suspend(root(B)).unwrap();
+    s.check().unwrap();
+    assert!(s.waiter_of(n).is_none() && s.bound_of(b).is_some());
+    let mut s = waiting.clone();
+    s.set_root(root(B), S::ROOT_CNODE_SLOT, BIG).unwrap();
+    s.check().unwrap();
+    assert!(s.waiter_of(n).is_none() && s.bound_of(b).is_none());
+
+    // The capability it listens by goes while it waits: the signal
+    // sends it away with the error and keeps the bits.
+    let mut s = waiting.clone();
+    s.mint(root(bell), w.at(SPARE), Rights::WRITE, 8).unwrap();
+    s.delete(root(ring), BIG).unwrap();
+    s.move_cap(root(bell), root(ring)).unwrap();
+    assert_eq!(s.signal(w.at(SPARE)), Ok(Signalled::SentAway(b)));
+    s.check().unwrap();
+    assert_eq!(s.answer(b), Some(Err(Error::EmptySlot)));
+    assert!(s.wait_of(b).is_none() && s.held_by(w.reply).is_none() && s.bits_of(n) == 8);
+
+    // The notification's last capability goes: the receive ends.
+    let mut s = waiting.clone();
+    s.delete(root(ring), BIG).unwrap();
+    s.delete(root(bell), BIG).unwrap();
+    s.check().unwrap();
+    assert_eq!(s.answer(b), Some(Err(Error::PeerGone)));
+    assert!(s.wait_of(b).is_none() && s.held_by(w.reply).is_none());
+
+    // What the address leads to is judged when the receive is made,
+    // and a refused receive has changed nothing: nothing there, no
+    // notification, no right to wait, another thread in the place.
+    for case in 0..4 {
+        let mut s = w.s.clone();
+        let want = match case {
+            0 => {
+                let empty = (12..16u16)
+                    .find(|i| s.cap(root(*i)).unwrap().is_none())
+                    .unwrap();
+                s.bind_notification(root(B), Some(own(empty))).unwrap();
+                Error::EmptySlot
+            }
+            1 => {
+                s.bind_notification(root(B), Some(own(SPACE))).unwrap();
+                Error::WrongKind
+            }
+            2 => {
+                s.bind_notification(root(B), Some(own(ring))).unwrap();
+                Error::NoRights
+            }
+            _ => {
+                s.wait_at(a, own(bell)).unwrap();
+                Error::AlreadyBound
+            }
+        };
+        let before = s.clone();
+        assert_eq!(recv(&mut s, b), Err(want), "{case}");
+        assert!(s == before, "{case}");
+    }
+    // A waiter there that can no longer be served does not keep the
+    // place from the receiver.
+    let mut s = w.s.clone();
+    s.copy(root(bell), w.at(SPARE), Rights::READ).unwrap();
+    s.wait_on(a, w.at(SPARE)).unwrap();
+    s.delete(w.at(SPARE), BIG).unwrap();
+    assert_eq!(recv(&mut s, b), Ok(Progress::Done));
+    s.check().unwrap();
+    assert_eq!(s.waiter_of(n), Some(b));
+    assert_eq!(s.answer(a), Some(Err(Error::EmptySlot)));
+    // And the other way: the receiver lost its capability, and a
+    // thread that comes to wait sends it away.
+    let mut s = waiting.clone();
+    s.copy(root(bell), w.at(SPARE), Rights::READ).unwrap();
+    s.delete(root(ring), BIG).unwrap();
+    s.move_cap(root(bell), root(ring)).unwrap();
+    assert_eq!(s.wait_on(a, w.at(SPARE)), Ok(Waited::Waits));
+    s.check().unwrap();
+    assert_eq!(s.answer(b), Some(Err(Error::EmptySlot)));
+    assert!(s.wait_of(b).is_none() && s.waiter_of(n) == Some(a));
 }
