@@ -101,6 +101,9 @@ pub struct Abi {
     /// to the attribute ring (`PRIM_EXPORT_COUNT = 1`) for a paired fragment
     /// shader that reads `BuiltIn::PrimitiveId`.
     pub gs_prim_export: bool,
+    /// GFX10.3 (gfx1036): varyings leave by `EXP PARAMn`, so a vertex
+    /// shader has no attribute-ring SGPRs.
+    pub gfx10: bool,
     vertex_attributes: Vec<vertex_fetch::VertexAttribute>,
 }
 
@@ -149,6 +152,7 @@ impl Abi {
             vertex_buffer_sizes: false,
             vs_params,
             gs_prim_export: false,
+            gfx10: false,
             vertex_attributes: vec![],
         };
         abi.promote_descriptor_table_if_needed();
@@ -239,6 +243,7 @@ impl Abi {
             vertex_buffer_sizes: false,
             vs_params,
             gs_prim_export,
+            gfx10: false,
             vertex_attributes,
         }
     }
@@ -341,7 +346,7 @@ impl Abi {
     /// SGPRs of the attribute ring descriptor (4 when the vertex shader
     /// has varyings or exports `gs_prim_id`, at the first user SGPR).
     pub fn attr_ring_sgprs(&self) -> u8 {
-        if self.vs_params > 0 || self.gs_prim_export { 4 } else { 0 }
+        if !self.gfx10 && (self.vs_params > 0 || self.gs_prim_export) { 4 } else { 0 }
     }
     /// SGPR of `gl_BaseVertex` (vertex shaders; `gl_BaseInstance` follows at `+1`).
     pub fn base_vertex_sgpr(&self) -> u8 {
@@ -769,9 +774,16 @@ pub fn compile_with_abi_fp16(
 ) -> Result<Binary, Error> {
     atrium_gir::verify::verify(f).map_err(|e| Error::Internal(format!("invalid GIR: {e:?}")))?;
     let gfx10 = o.target == Target::Gfx1036;
-    if gfx10 && f.stage != Stage::Compute {
-        return Err(Error::Unsupported(format!("{:?} shaders on gfx1036 (compute only)", f.stage)));
+    if gfx10 && !matches!(f.stage, Stage::Compute | Stage::Vertex | Stage::Fragment) {
+        return Err(Error::Unsupported(format!("{:?} shaders on gfx1036", f.stage)));
     }
+    if gfx10 && fp16_export_mask != 0 {
+        return Err(Error::Unsupported("16-bit colour exports on gfx1036 (EXP COMPR)".into()));
+    }
+    if gfx10 && abi.gs_prim_export {
+        return Err(Error::Unsupported("PrimitiveId export on gfx1036".into()));
+    }
+    abi.gfx10 = gfx10;
     if o.robust_buffer_access && !abi.buffers.is_empty() {
         abi.buffer_sizes = true;
         abi.promote_descriptor_table_if_needed();
@@ -880,7 +892,7 @@ pub fn compile_with_abi_fp16(
     let v_first = if f.stage == Stage::Fragment && !reads_pv { 0 } else { hw_input_vgprs };
     let base_scratch = is.extra_scratch_dwords;
     // GFX10.3: the workgroup id's three SGPRs follow the user SGPRs.
-    let input_sgprs = abi.input_sgprs() + if gfx10 { 3 } else { 0 };
+    let input_sgprs = abi.input_sgprs() + if gfx10 && f.stage == Stage::Compute { 3 } else { 0 };
     let (asg, scratch_dwords) = spill::allocate(&mut is.mi, &mut is.vregs, v_first, input_sgprs, o.max_vgprs.min(256), o.max_sgprs.min(106), base_scratch)?;
     if gfx10 && scratch_dwords != 0 {
         return Err(Error::Unsupported("scratch (spills) on gfx1036".into()));
@@ -979,7 +991,7 @@ pub fn compile_with_abi_fp16(
         fallback.ps_wave64 = false;
         return compile_with_abi_fp16(f, &fallback, abi, fp16_export_mask);
     }
-    let code = if gfx10 { emit10::emit(&is.mi, &is.vregs, &asg)? } else { emit::emit(&is.mi, &is.vregs, &asg)? };
+    let code = if gfx10 { emit10::emit(&is.mi, &is.vregs, &asg, !matches!(f.stage, Stage::Vertex | Stage::Fragment))? } else { emit::emit(&is.mi, &is.vregs, &asg)? };
     let (ps_input_ena, ps_primitive_id, exports) = (is.ps_input_ena, is.ps_primitive_id, is.exports.clone());
     let gs_prim_export = f.stage == Stage::Vertex && abi.gs_prim_export;
     let mut vs_params: Vec<u32> = f.outputs.iter().filter_map(|o| match o.kind {
@@ -990,7 +1002,7 @@ pub fn compile_with_abi_fp16(
     let ps_inputs = if f.stage == Stage::Fragment { f.inputs.iter().map(|i| (i.location, i.interp)).collect() } else { vec![] };
     Ok(Binary {
         code,
-        vgprs: asg.vgprs.max(if gfx10 { 3 } else { hw_input_vgprs as u32 }),
+        vgprs: asg.vgprs.max(if gfx10 && f.stage == Stage::Compute { 3 } else { hw_input_vgprs as u32 }),
         sgprs: asg.sgprs.max(input_sgprs as u32),
         abi,
         local_size: f.local_size,

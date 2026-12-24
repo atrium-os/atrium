@@ -318,6 +318,10 @@ const M0: u8 = 125;
 const TGT_MRTZ: u8 = 8;
 const TGT_POS0: u8 = 12;
 const TGT_PRIM: u8 = 20;
+/// GFX10.3 parameter exports (`PARAM0..31`).
+const TGT_PARAM0: u8 = 32;
+/// `VSRC` of `v_interp_mov_f32` selecting P0 (the provoking vertex).
+const VINTRP_P0: u32 = 2;
 
 fn unsup<T>(s: impl Into<String>) -> Result<T, Error> {
     Err(Error::Unsupported(s.into()))
@@ -5846,6 +5850,17 @@ impl<'a> Isel<'a> {
         (0..bit.trailing_zeros()).filter(|i| self.ps_input_ena & (1 << i) != 0).map(|i| widths[i as usize]).sum::<u32>() as u8
     }
 
+    /// Vertex shader: the VGPR the SPI loads the vertex id into (GFX10.3
+    /// NGG v5, GFX12 v3).
+    fn vs_vertex_vgpr(&self) -> u8 {
+        if self.gfx10 { 5 } else { 3 }
+    }
+
+    /// Vertex shader: the instance id's VGPR (GFX10.3 NGG v8, GFX12 v4).
+    fn vs_instance_vgpr(&self) -> u8 {
+        if self.gfx10 { 8 } else { 4 }
+    }
+
     /// Number of VGPRs the hardware fills before the shader starts.
     pub fn input_vgprs(&self) -> u8 {
         match self.f.stage {
@@ -5856,6 +5871,10 @@ impl<'a> Isel<'a> {
             | Stage::AnyHit
             | Stage::Intersection
             | Stage::Callable => 1,
+            // GFX10.3 NGG: vtx offsets 0-1, prim id, invocation id, vtx
+            // offset 2, then the vertex id (v5), two user VGPRs and the
+            // instance id (v8). GFX12: v3 and v4.
+            Stage::Vertex if self.gfx10 => 9,
             Stage::Vertex => 5,
             Stage::Fragment => self.ps_vgpr(1 << 16),
         }
@@ -5868,7 +5887,7 @@ impl<'a> Isel<'a> {
         match b {
             Builtin::VertexIndex | Builtin::InstanceIndex => {
                 need(Stage::Vertex)?;
-                let (v, s) = if b == Builtin::VertexIndex { (3, base) } else { (4, base + 1) };
+                let (v, s) = if b == Builtin::VertexIndex { (self.vs_vertex_vgpr(), base) } else { (self.vs_instance_vgpr(), base + 1) };
                 let d = O::R(self.def_v(r), 0);
                 self.valu("V_ADD_NC_U32", d, vec![O::PS(s), O::PV(v)], 0);
             }
@@ -7133,6 +7152,9 @@ impl<'a> Isel<'a> {
         }
         let mask = O::PS(self.abi.user_base() + self.abi.user_sgprs());
         self.salu("S_MOV_B32", O::PS(M0), vec![mask]);
+        if self.gfx10 {
+            return self.ps_inputs_gfx10(local_coverage);
+        }
         let mut raw = vec![];
         for (i, inp) in f.inputs.iter().enumerate() {
             let n = inp.ty.comps() as u8;
@@ -7251,6 +7273,61 @@ impl<'a> Isel<'a> {
             self.salu("S_MOV_B32", O::Exec, vec![cov]);
         }
         Ok(())
+    }
+
+    /// GFX10.3 fragment inputs: `v_interp_p1_f32` / `v_interp_p2_f32`
+    /// (VINTRP) read the attribute straight from LDS (`m0` = the primitive
+    /// mask) with the barycentric I and J; a flat input is
+    /// `v_interp_mov_f32` of P0, the provoking vertex.
+    fn ps_inputs_gfx10(&mut self, local_coverage: Option<O>) -> Result<(), Error> {
+        if self.ps_primitive_id {
+            return unsup("PrimitiveId in a fragment shader on gfx1036");
+        }
+        let f = self.f;
+        for (i, inp) in f.inputs.iter().enumerate() {
+            let n = inp.ty.comps() as u8;
+            let r = self.vreg(Class::V, n);
+            self.in_regs.push(r);
+            let bary = match inp.interp {
+                Interp::Smooth => Some(self.ps_vgpr(crate::ps_input::PERSP_CENTER)),
+                Interp::NoPerspective => Some(self.ps_vgpr(crate::ps_input::LINEAR_CENTER)),
+                Interp::Flat => None,
+            };
+            for c in 0..n {
+                let d = O::R(r, c);
+                match bary {
+                    Some(b) => {
+                        self.mi.push(MI::Vintrp { name: "V_INTERP_P1_F32", vdst: d, vsrc: O::PV(b), attr: i as u8, chan: c });
+                        self.mi.push(MI::Vintrp { name: "V_INTERP_P2_F32", vdst: d, vsrc: O::PV(b + 1), attr: i as u8, chan: c });
+                    }
+                    None => {
+                        self.mi.push(MI::Vintrp { name: "V_INTERP_MOV_F32", vdst: d, vsrc: O::Imm(VINTRP_P0), attr: i as u8, chan: c });
+                    }
+                }
+            }
+        }
+        if let Some(cov) = local_coverage {
+            self.salu("S_MOV_B32", O::Exec, vec![cov]);
+        }
+        Ok(())
+    }
+
+    /// GFX10.3 vertex varyings: `EXP PARAMn` in location order (no done
+    /// bit: that is on the last position export).
+    fn param_exports(&mut self) {
+        let f = self.f;
+        let mut params: Vec<(u32, usize)> = f.outputs.iter().enumerate().filter_map(|(i, o)| match o.kind {
+            OutputKind::Location(l) => Some((l, i)),
+            _ => None,
+        }).collect();
+        params.sort();
+        for (k, (_, i)) in params.into_iter().enumerate() {
+            let r = self.exp_regs[i];
+            let src = [Some(O::R(r, 0)), Some(O::R(r, 1)), Some(O::R(r, 2)), Some(O::R(r, 3))];
+            let tgt = TGT_PARAM0 + k as u8;
+            self.exports.push((tgt, 0xf));
+            self.mi.push(MI::Export { tgt, src, done: false });
+        }
     }
 
     /// Vertex varyings to the attribute ring (GFX11+ has no parameter
@@ -7436,14 +7513,14 @@ impl<'a> Isel<'a> {
                                         self.valu("V_MOV_B32", v, vec![O::PS(base_sgpr + 1)], 0);
                                     }
                                     1 => {
-                                        self.valu("V_ADD_NC_U32", v, vec![O::PS(base_sgpr + 1), O::PV(4)], 0);
+                                        self.valu("V_ADD_NC_U32", v, vec![O::PS(base_sgpr + 1), O::PV(self.vs_instance_vgpr())], 0);
                                     }
                                     d if d.is_power_of_two() => {
                                         let q = O::R(self.vreg(Class::V, 1), 0);
                                         self.valu(
                                             "V_LSHRREV_B32",
                                             q,
-                                            vec![O::Imm(d.trailing_zeros()), O::PV(4)],
+                                            vec![O::Imm(d.trailing_zeros()), O::PV(self.vs_instance_vgpr())],
                                             0,
                                         );
                                         self.valu("V_ADD_NC_U32", v, vec![O::PS(base_sgpr + 1), q], 0);
@@ -7452,7 +7529,7 @@ impl<'a> Isel<'a> {
                                         let dv = O::R(self.vreg(Class::V, 1), 0);
                                         let q = O::R(self.vreg(Class::V, 1), 0);
                                         self.valu("V_MOV_B32", dv, vec![O::Imm(d)], 0);
-                                        self.idiv(BinOp::UDiv, q, O::PV(4), dv);
+                                        self.idiv(BinOp::UDiv, q, O::PV(self.vs_instance_vgpr()), dv);
                                         self.valu("V_ADD_NC_U32", v, vec![O::PS(base_sgpr + 1), q], 0);
                                     }
                                 }
@@ -7463,7 +7540,7 @@ impl<'a> Isel<'a> {
                             v
                         } else {
                             let v = O::R(self.vreg(Class::V, 1), 0);
-                            self.valu("V_ADD_NC_U32", v, vec![O::PS(base_sgpr), O::PV(3)], 0);
+                            self.valu("V_ADD_NC_U32", v, vec![O::PS(base_sgpr), O::PV(self.vs_vertex_vgpr())], 0);
                             vtx_idx = Some(v);
                             v
                         };
@@ -7904,7 +7981,11 @@ impl<'a> Isel<'a> {
             self.mi.push(MI::Export { tgt, src, done: k + 1 == n });
         }
         if let (Stage::Vertex, Some(lane)) = (f.stage, lane_keep) {
-            self.attr_ring_stores(lane);
+            if self.gfx10 {
+                self.param_exports();
+            } else {
+                self.attr_ring_stores(lane);
+            }
         }
         self.mi.push(MI::Label(l_end));
         self.mi.push(MI::Endpgm);

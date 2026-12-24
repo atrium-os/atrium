@@ -2,7 +2,7 @@
 //! [`crate::emit`], encoded from AMD's RDNA2 tables
 //! ([`atrium_rdna4_isa::RDNA2`]).
 //!
-//! What differs from GFX12, and only for compute kernels:
+//! What differs from GFX12:
 //!
 //! * **Names.** Isel speaks GFX12. [`name10`] gives each op its GFX10.3
 //!   name (`GLOBAL_LOAD_B32` is `GLOBAL_LOAD_DWORD`, `S_AND_NOT1_B32` is
@@ -29,7 +29,14 @@
 //!   - *VcmpxExecWAR* and *VcmpxPermlane* need a VALU writing EXEC
 //!     (`v_cmpx`), which isel does not emit for compute; one is refused.
 //! * **Local id.** The SPI gives X, Y and Z in `v0`, `v1`, `v2`; isel reads
-//!   GFX12's packed `v0` (`x | y << 10 | z << 20`), so a prologue packs it.
+//!   GFX12's packed `v0` (`x | y << 10 | z << 20`), so a compute kernel's
+//!   prologue packs it.
+//! * **Graphics.** Exports are `EXP` (ENC_EXP; a pixel shader's last one
+//!   sets VM); a write to a VGPR an export still reads waits on `expcnt`.
+//!   Fragment inputs are VINTRP (`v_interp_p1/p2/mov_f32`), varyings `EXP
+//!   PARAMn` (isel; GFX11+ use `ds_param_load` and the attribute ring).
+//!   DPP16 is VOP1 with SRC0 0xfa and a second dword. `S_LOAD_B96` is two
+//!   loads (GFX10.3 has no 3-dword SMEM). Samples are MIMG, `NSA` 0.
 //! * **End.** 64 `s_code_end` after the code, so instruction prefetch past
 //!   `s_endpgm` reads padding, as LLVM pads GFX10 code.
 
@@ -185,6 +192,8 @@ struct E<'a> {
     uses_vmem: bool,
     labels: HashMap<u32, usize>,
     fixups: Vec<(usize, u32)>,
+    /// VGPRs each outstanding export still reads, in issue order (EXPCNT).
+    exports: VecDeque<Vec<u16>>,
 }
 
 impl<'a> E<'a> {
@@ -259,6 +268,32 @@ impl<'a> E<'a> {
             self.smem_read_s.clear();
         }
         Ok(())
+    }
+
+    /// Wait for the exports that still read any of `regs` (a write to an
+    /// export's source before EXPCNT drops would change what it sends).
+    fn wait_exp_for(&mut self, regs: &[u16]) -> Result<(), Error> {
+        if let Some(i) = self.exports.iter().rposition(|l| l.iter().any(|r| regs.contains(r))) {
+            let left = (self.exports.len() - 1 - i) as u16;
+            let simm = VMCNT_MAX & 0xf | (left.min(EXPCNT_MAX) << 4) | (LGKMCNT_MAX << 8) | ((VMCNT_MAX >> 4) << 14);
+            self.sopp("S_WAITCNT", simm)?;
+            self.exports.drain(..=i);
+        }
+        Ok(())
+    }
+
+    /// Physical VGPR codes `m` defines.
+    fn vgpr_defs(&self, m: &MI) -> Vec<u16> {
+        let (_, defs) = m.regs();
+        let mut out = vec![];
+        for r in defs {
+            let v = &self.vregs[r as usize];
+            if v.class == Class::V {
+                let p = 256 + self.asg.phys[r as usize] as u16;
+                out.extend(p..p + v.size as u16);
+            }
+        }
+        out
     }
 
     fn vscnt0(&mut self) -> Result<(), Error> {
@@ -336,6 +371,10 @@ impl<'a> E<'a> {
     }
 
     fn emit(&mut self, m: &MI) -> Result<(), Error> {
+        if !self.exports.is_empty() {
+            let d = self.vgpr_defs(m);
+            self.wait_exp_for(&d)?;
+        }
         match m {
             MI::Valu { name, dst, sdst, src, neg } => {
                 if name.starts_with("V_CMPX") || name.contains("PERMLANE") {
@@ -468,6 +507,16 @@ impl<'a> E<'a> {
                     self.has_store = true;
                 }
             }
+            MI::Smem { name: "S_LOAD_B96", sdst, sbase, soff, ioff } => {
+                // GFX10.3 has no 3-dword SMEM load: two loads, never past
+                // the 12 bytes asked for.
+                let O::R(r, c) = *sdst else {
+                    return Err(Error::Internal(format!("gfx1036: S_LOAD_B96 into {sdst:?}")));
+                };
+                self.emit(&MI::Smem { name: "S_LOAD_B64", sdst: *sdst, sbase: *sbase, soff: *soff, ioff: *ioff })?;
+                let hi = ioff.checked_add(8).ok_or_else(|| Error::Unsupported("gfx1036: S_LOAD_B96 offset".into()))?;
+                self.emit(&MI::Smem { name: "S_LOAD_B32", sdst: O::R(r, c + 2), sbase: *sbase, soff: *soff, ioff: hi })?;
+            }
             MI::Smem { name, sdst, sbase, soff, ioff } => {
                 let op = name10(name).map_or_else(|| unsup(format!("{name} has no GFX10.3 form")), Ok)?;
                 if !SMEM_OFF.contains(ioff) {
@@ -481,6 +530,9 @@ impl<'a> E<'a> {
                     _ => 16,
                 };
                 let d = self.code(*sdst);
+                if n >= 2 && d % n.min(4) != 0 {
+                    return Err(Error::Internal(format!("gfx1036: {name} SDATA s{d} is not {}-aligned", n.min(4))));
+                }
                 let sb = self.code(*sbase);
                 if sb % 2 != 0 {
                     return Err(Error::Internal(format!("gfx1036: {name} SBASE s{sb} is odd")));
@@ -588,9 +640,95 @@ impl<'a> E<'a> {
             MI::Endpgm => self.sopp("S_ENDPGM", 0)?,
             MI::Scratch { .. } => return unsup("scratch"),
             MI::SendMsgRtnB64 { .. } => return unsup("s_sendmsg_rtn"),
-            MI::Export { .. } | MI::BufStore { .. } | MI::ParamLoad { .. } | MI::Interp { .. } => return unsup("graphics"),
-            MI::MovDpp { .. } | MI::FmaMixF16Dpp { .. } | MI::FmaMixF16 { .. } => return unsup("DPP and mixed-precision ops"),
-            MI::Image { .. } | MI::Sample { .. } => return unsup("images"),
+            MI::Export { tgt, src, done } => {
+                let regs: Vec<u16> = src.iter().flatten().flat_map(|x| self.regs(*x, 1)).collect();
+                self.wait_for(&regs)?;
+                let mut f: Vec<(&str, u64)> = vec![("TGT", *tgt as u64), ("DONE", *done as u64)];
+                // A pixel shader's last export (MRT0-7, MRTZ, NULL) carries
+                // the valid mask.
+                f.push(("VM", u64::from(*done && *tgt <= 9)));
+                let mut en = 0u64;
+                for (i, (x, name)) in src.iter().zip(["VSRC0", "VSRC1", "VSRC2", "VSRC3"]).enumerate() {
+                    let r = match x {
+                        Some(x) => {
+                            en |= 1 << i;
+                            let c = self.code(*x);
+                            if c < 256 {
+                                return Err(Error::Internal(format!("gfx1036: export source {x:?} is not a VGPR")));
+                            }
+                            c - 256
+                        }
+                        None => 0,
+                    };
+                    f.push((name, r as u64));
+                }
+                f.push(("EN", en));
+                self.enc("EXP", "ENC_EXP", &f)?;
+                if !regs.is_empty() {
+                    self.exports.push_back(regs);
+                }
+            }
+            MI::Vintrp { name, vdst, vsrc, attr, chan } => {
+                let d = self.code(*vdst);
+                let mut touch = vec![d];
+                let vs = match vsrc {
+                    O::Imm(p) => *p as u64,
+                    x => {
+                        let c = self.code(*x);
+                        touch.push(c);
+                        (c - 256) as u64
+                    }
+                };
+                self.wait_for(&touch)?;
+                self.wait_k(&[M0_10])?;
+                self.enc(name, "ENC_VINTRP", &[("VDST", (d - 256) as u64), ("VSRC", vs), ("ATTR", *attr as u64), ("ATTRCHAN", *chan as u64)])?;
+                self.vmem_read_s.clear();
+                self.vmem_read_any = false;
+            }
+            MI::MovDpp { vdst, src, ctrl } => {
+                let (d, sr) = (self.code(*vdst), self.code(*src));
+                self.wait_for(&[d, sr])?;
+                // DPP16 is VOP1 with SRC0 = 0xfa and a second dword
+                // (VOP1_VOP_DPP16): VSRC0 [7:0], DPP_CTRL [16:8], BANK_MASK
+                // [27:24], ROW_MASK [31:28]. The tables list it as a
+                // separate encoding that no instruction names.
+                if *ctrl > 0x1ff {
+                    return Err(Error::Internal(format!("gfx1036: DPP_CTRL {ctrl:#x}")));
+                }
+                self.enc("V_MOV_B32", "ENC_VOP1", &[("VDST", (d - 256) as u64), ("SRC0", 250)])?;
+                self.words.push((sr - 256) as u32 | (*ctrl as u32) << 8 | 0xf << 24 | 0xf << 28);
+                self.vmem_read_s.clear();
+                self.vmem_read_any = false;
+            }
+            MI::Sample { name, vdst, vaddr, rsrc, samp, dim, dmask, unorm, addr_count } => {
+                let op = name10(name).map_or_else(|| unsup(format!("{name} has no GFX10.3 form")), Ok)?;
+                let dw = if name.starts_with("IMAGE_GATHER4") { 4u16 } else { (*dmask).count_ones().clamp(1, 4) as u16 };
+                let mut touch = self.regs(*vaddr, *addr_count as u16);
+                let dregs = self.regs(*vdst, dw);
+                touch.extend(dregs.iter().copied());
+                self.wait_for(&touch)?;
+                let (rs, sp) = (self.code(*rsrc), self.code(*samp));
+                if rs % 4 != 0 || sp % 4 != 0 {
+                    return Err(Error::Internal(format!("gfx1036: {name} descriptors s{rs}/s{sp} not 4-aligned")));
+                }
+                let mut kregs: Vec<u16> = (rs..rs + 8).collect();
+                kregs.extend(sp..sp + 4);
+                self.wait_k(&kregs)?;
+                self.enc(op, "ENC_MIMG", &[
+                    ("VADDR", (self.code(*vaddr) - 256) as u64),
+                    ("VDATA", (self.code(*vdst) - 256) as u64),
+                    ("SRSRC", (rs / 4) as u64),
+                    ("SSAMP", (sp / 4) as u64),
+                    ("DMASK", *dmask as u64),
+                    ("DIM", *dim as u64),
+                    ("UNORM", u64::from(*unorm)),
+                ])?;
+                self.vmem_reads(&kregs);
+                self.loads.push_back(dregs);
+            }
+            MI::BufStore { .. } | MI::ParamLoad { .. } | MI::Interp { .. } => return unsup("GFX11+ graphics (attribute ring, ds_param_load)"),
+            MI::FmaMixF16Dpp { .. } | MI::FmaMixF16 { .. } => return unsup("mixed-precision ops"),
+            MI::Image { .. } => return unsup("image loads and stores"),
         }
         Ok(())
     }
@@ -687,7 +825,8 @@ fn compact10(name: &'static str, codes: &[u16]) -> Option<(&'static str, &'stati
 }
 
 /// Emit GFX10.3 machine code for `mi` under `asg`.
-pub fn emit(mi: &[MI], vregs: &[VRegInfo], asg: &Assignment) -> Result<Vec<u32>, Error> {
+/// `compute`: a compute kernel (its local id is packed first).
+pub fn emit(mi: &[MI], vregs: &[VRegInfo], asg: &Assignment, compute: bool) -> Result<Vec<u32>, Error> {
     let uses_ds = mi.iter().any(|m| matches!(m, MI::Ds { .. }));
     let uses_vmem = mi.iter().any(|m| matches!(m, MI::Global { .. } | MI::Ds { .. }));
     let mut e = E {
@@ -705,11 +844,14 @@ pub fn emit(mi: &[MI], vregs: &[VRegInfo], asg: &Assignment) -> Result<Vec<u32>,
         uses_vmem,
         labels: HashMap::new(),
         fixups: vec![],
+        exports: VecDeque::new(),
     };
-    // Pack the local id as GFX12 delivers it: v0 = x | y << 10 | z << 20.
-    e.enc("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 128 + 10), ("VSRC1", 1)])?;
-    e.enc("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 2), ("SRC0", 128 + 20), ("VSRC1", 2)])?;
-    e.enc("V_OR3_B32", "ENC_VOP3", &[("VDST", 0), ("SRC0", 256), ("SRC1", 257), ("SRC2", 258)])?;
+    if compute {
+        // Pack the local id as GFX12 delivers it: v0 = x | y << 10 | z << 20.
+        e.enc("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 128 + 10), ("VSRC1", 1)])?;
+        e.enc("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 2), ("SRC0", 128 + 20), ("VSRC1", 2)])?;
+        e.enc("V_OR3_B32", "ENC_VOP3", &[("VDST", 0), ("SRC0", 256), ("SRC1", 257), ("SRC2", 258)])?;
+    }
     for m in mi {
         e.emit(m)?;
     }

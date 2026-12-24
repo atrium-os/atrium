@@ -184,6 +184,22 @@ pub enum MI {
         /// `WAIT_EXP` field (`0..=7`, `7` waits for nothing).
         wait_exp: u8,
     },
+    /// GFX10.3 `v_interp_p1_f32` / `v_interp_p2_f32` / `v_interp_mov_f32`
+    /// (VINTRP): attribute `attr`, channel `chan` from LDS, `m0` holding
+    /// the primitive mask. P2 also reads `vdst` (P1's partial result).
+    Vintrp {
+        /// Instruction name.
+        name: &'static str,
+        /// Destination.
+        vdst: O,
+        /// Barycentric VGPR (P1: I, P2: J), or for MOV an immediate
+        /// parameter select (0 P10, 1 P20, 2 P0).
+        vsrc: O,
+        /// Attribute index.
+        attr: u8,
+        /// Channel.
+        chan: u8,
+    },
     /// `v_mov_b32` with a DPP16 quad permutation.
     MovDpp {
         /// Destination.
@@ -434,6 +450,13 @@ impl MI {
                 r(soff, false);
             }
             MI::ParamLoad { vdst, .. } => r(vdst, true),
+            MI::Vintrp { name, vdst, vsrc, .. } => {
+                if *name == "V_INTERP_P2_F32" {
+                    r(vdst, false);
+                }
+                r(vdst, true);
+                r(vsrc, false);
+            }
             MI::Interp { vdst, src, .. } => {
                 r(vdst, true);
                 for x in src {
@@ -608,6 +631,10 @@ impl MI {
                 v.push((soff, false, 1));
             }
             MI::ParamLoad { vdst, .. } => v.push((vdst, true, 1)),
+            MI::Vintrp { vdst, vsrc, .. } => {
+                v.push((vdst, true, 1));
+                v.push((vsrc, false, 1));
+            }
             MI::Interp { vdst, src, .. } => {
                 v.push((vdst, true, 1));
                 v.extend(src.iter_mut().map(|x| (x, false, 1)));

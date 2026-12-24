@@ -694,6 +694,7 @@ impl<'a> E<'a> {
                     ("TH", 0),
                 ]);
             }
+            MI::Vintrp { .. } => unreachable!("isel emits VINTRP only for GFX10.3"),
             MI::ParamLoad { vdst, attr, chan } => {
                 let dregs = self.regs(*vdst, 1);
                 self.wait_exp_for(&dregs);
