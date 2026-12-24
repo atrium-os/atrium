@@ -9,6 +9,13 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# A test image's measurement: the machine counts the time it spends
+# writing interrupt table entries and telling the IOMMUs to forget
+# them, so that the image can say which part of an interrupt's
+# handling held the kernel's lock. Never in a kernel that ships.
+measure = []
+
 [dependencies]
 columen-abi = { path = "../abi" }
 columen-core = { path = "../core" }

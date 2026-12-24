@@ -281,6 +281,11 @@ pub struct Machine<C> {
     interrupts: Option<core::num::NonZeroU64>,
     once: Option<core::num::NonZeroU64>,
     broken: Option<Broken>,
+    /// Counts of the time counter spent writing interrupt table
+    /// entries, and telling the IOMMUs to forget them: a test image
+    /// reads and clears them.
+    #[cfg(feature = "measure")]
+    told: [u64; 2],
 }
 
 impl<C: Cpu> Machine<C> {
@@ -329,6 +334,8 @@ impl<C: Cpu> Machine<C> {
             interrupts: setup.interrupts,
             once: setup.once,
             broken: None,
+            #[cfg(feature = "measure")]
+            told: [0; 2],
         })
     }
 
@@ -976,6 +983,43 @@ impl<C: Cpu> Hardware for Machine<C> {
     /// the interrupt controller a narrow entry cannot hold is never
     /// named here: the boot gives the kernel no vectors then.
     fn irq_set(&mut self, irq: &columen_core::Irq, on: bool) {
+        #[cfg(feature = "measure")]
+        let from = self.cpu.time();
+        self.entries_set(irq, on);
+        #[cfg(feature = "measure")]
+        self.measured(0, from);
+    }
+
+    /// Every unit is told to read again the table of every number
+    /// the group's functions speak under. A function is kept once
+    /// for each unit of its segment, and every unit is told each
+    /// time: no command goes to one unit alone (review of 81ffda4).
+    fn irq_forget(&mut self, irq: &columen_core::Irq) {
+        #[cfg(feature = "measure")]
+        let from = self.cpu.time();
+        self.entries_forgotten(irq);
+        #[cfg(feature = "measure")]
+        self.measured(1, from);
+    }
+}
+
+impl<C: Cpu> Machine<C> {
+    /// What was spent on interrupt table entries since this was last
+    /// asked: writing them, and telling the IOMMUs to forget them.
+    #[cfg(feature = "measure")]
+    pub fn told(&mut self) -> [u64; 2] {
+        core::mem::take(&mut self.told)
+    }
+
+    #[cfg(feature = "measure")]
+    fn measured(&mut self, which: usize, from: u64) {
+        let spent = self.cpu.time().saturating_sub(from);
+        if let Some(sum) = self.told.get_mut(which) {
+            *sum = sum.saturating_add(spent);
+        }
+    }
+
+    fn entries_set(&mut self, irq: &columen_core::Irq, on: bool) {
         let entry = if on {
             let vector = FIRST_HANDLER_VECTOR.checked_add(irq.vector);
             let to = self.cores.get(usize::from(irq.core)).copied();
@@ -1012,11 +1056,7 @@ impl<C: Cpu> Hardware for Machine<C> {
         }
     }
 
-    /// Every unit is told to read again the table of every number
-    /// the group's functions speak under. A function is kept once
-    /// for each unit of its segment, and every unit is told each
-    /// time: no command goes to one unit alone (review of 81ffda4).
-    fn irq_forget(&mut self, irq: &columen_core::Irq) {
+    fn entries_forgotten(&mut self, irq: &columen_core::Irq) {
         let (at, count) = self.functions.unwrap_or((0, 0));
         for n in 0..u64::from(count) {
             let word = n
