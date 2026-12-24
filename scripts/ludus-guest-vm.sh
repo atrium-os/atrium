@@ -139,6 +139,17 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
             >"$evidence/build-limend.log" 2>&1 || gate_abort "limend did not cross-build"
         cp "$root/limen/target/$target/release/limend" "$stage/jail/bin/"
     fi
+    # With LUDUS_GUEST_SOUND=1 too (the guest booted with a sound device,
+    # `--hda none`), the audio service for the launched game.
+    sound=0
+    [ "$launch" = 1 ] && [ "${LUDUS_GUEST_SOUND:-0}" = 1 ] && sound=1
+    if [ "$sound" = 1 ]; then
+        (cd "$root/lyra" && RUSTFLAGS="$cross" nice -n 19 cargo build --release -j "$jobs" --target "$target" --bin lyrad) \
+            >"$evidence/build-lyrad.log" 2>&1 || gate_abort "lyrad did not cross-build"
+        (cd "$root/choragus" && RUSTFLAGS="$cross" nice -n 19 cargo build --release -j "$jobs" --target "$target" --bin choragusd) \
+            >"$evidence/build-choragusd.log" 2>&1 || gate_abort "choragusd did not cross-build"
+        cp "$root/lyra/target/$target/release/lyrad" "$root/choragus/target/$target/release/choragusd" "$stage/jail/bin/"
+    fi
     cp "$root/ludus-gate/target/$target/release/ludus-gate-host" "$stage/kit/ludus-worker" "$stage/jail/bin/"
     cp "$stage/kit/ludus-yard" "$stage/jail/bin/ludus-yard"
     cp -R "$stage/kit/shaders" "$stage/kit/bundle" "$stage/jail/"
@@ -148,14 +159,14 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
     vssh 'cat >/root/ludus-guest/jail.tar' <"$stage/jail.tar"
     got=$(vssh 'sha256 -q /root/ludus-guest/jail.tar && cd /root/ludus-guest && tar -xf jail.tar' | head -1)
     [ "$want" = "$got" ] || gate_abort "the jail kit did not arrive whole"
-    vssh "cd /root/ludus-guest/jail && LUDUS_GATE_DISPOSABLE=1 LUDUS_GATE_SHOW=$show LUDUS_GATE_LAUNCH=$launch timeout 700 sh ludus-jail-gate.sh /root/ludus-guest/jail" >"$evidence/jail-gate.log" 2>&1 || true
+    vssh "cd /root/ludus-guest/jail && LUDUS_GATE_DISPOSABLE=1 LUDUS_GATE_SHOW=$show LUDUS_GATE_LAUNCH=$launch LUDUS_GATE_SOUND=$sound timeout 700 sh ludus-jail-gate.sh /root/ludus-guest/jail" >"$evidence/jail-gate.log" 2>&1 || true
     cat "$evidence/jail-gate.log"
     vssh 'cat /root/ludus-guest/jail/inventory.txt' >"$evidence/jail-inventory.txt" 2>/dev/null || true
     where=$(sed -n 's/^LUDUS_JAIL_EVIDENCE=//p' "$evidence/jail-gate.log" | head -1)
     case "$where" in
         /root/ludus-jail-gate.*) vssh "tar -C '$where' -cf - ." >"$evidence/jail-evidence.tar" 2>/dev/null || true ;;
     esac
-    check "the jail gate passed in the guest" "ludus-jails: $((11 + 4 * show + 9 * launch)) ok, 0 failed" "$(tail -1 "$evidence/jail-gate.log")"
+    check "the jail gate passed in the guest" "ludus-jails: $((11 + 4 * show + 9 * launch + 2 * sound)) ok, 0 failed" "$(tail -1 "$evidence/jail-gate.log")"
     GATE_EXPECT=9
     if [ "$show" = 1 ]; then
         mkdir -p "$evidence/jail-evidence"
@@ -169,6 +180,14 @@ if [ "${LUDUS_GUEST_JAILS:-0}" = 1 ]; then
             cat "$evidence/launch-verdict.txt"
             check "the launched game's scene is on the screen in its window" "launch ok" "$verdict"
             GATE_EXPECT=11
+        fi
+        if [ "$sound" = 1 ]; then
+            verdict=$(python3 "$root/scripts/ludus-sound-verdict.py" "$evidence/jail-evidence/lyra-mix.raw" \
+                "$(cat "$evidence/jail-evidence/sound-before-bytes.txt" 2>/dev/null || echo 0)" 2>&1 |
+                tee "$evidence/sound-verdict.txt" | tail -1)
+            cat "$evidence/sound-verdict.txt"
+            check "what reached the sound device is silence before the game and its knock after" "sound ok" "$verdict"
+            GATE_EXPECT=12
         fi
     fi
 fi

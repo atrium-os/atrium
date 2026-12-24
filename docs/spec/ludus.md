@@ -938,8 +938,12 @@ sound is a knock when the ball's speed changes by more than a metre a
 second in a step. Host-checked by three mixer tests and
 `the_ball_landing_is_heard_and_nothing_is_heard_before_it`, which reads
 what the game wrote: silence up to the step the ball lands in, then a
-knock. **Not yet checked: the stream at a real Choragus** (the test guest
-runs no audio service), and cooked sound clips: the cooker has no sound
+knock. On a guest, `test ludus-sound` boots with a sound device
+(Vaahana's `--hda none`), runs lyrad as `_lyra` and choragusd as
+`_choragus`, gives the launched game `audio`, and judges lyrad's own copy
+of what it sent the device (`scripts/ludus-sound-verdict.py`): silence
+before the game, then the knock's 180 Hz. The grant there is a file naming
+the game's app, not the person's policy. Still owed: cooked sound clips: the cooker has no sound
 format, so a title's recorded sounds are owed with the content pipeline.
 
 ## 10. Where it will not work
