@@ -4105,6 +4105,20 @@ Review of 2de36fe (no High). Asked for and built:
     but is the sum bounded by the handling time?), and the
     reviewer's owed count of timer interrupts with nothing due,
     which now has fires that are meant.
+  - **The long hold found (mine, 2026-12-25; not reviewed).** Hal
+    spec §10y. Of the longest hold of the first measured group
+    under KVM (677,864 / 2,364,164 / 759,087 counts) all but
+    about 12,000 is the telling of the IOMMUs to forget the
+    entries of a handler that a storm switched off: the write
+    of the command tail, which on Vaahana's unit waits for the
+    unit's lock while the emulated storm delivers a batch of 64
+    messages (the Vaahana thread's account). With its storm
+    stepping aside for a waiting processor (build 6b4cebe) the
+    hold is 111,408 / 167,023 / 135,168 counts, on a host that
+    another job kept busy. Writing the entries is 484
+    counts at most. The logs were emptied before. Not the
+    kernel's work; what a real unit takes is owed on a real
+    machine. The Vaahana thread is told of the number.
   - **Review of f18f82f (reviewer, 2026-12-25; no High).** The
     short wait as a host test is enough. `Ack` with write alone
     is right. **C-B-6 (Low, built):** `InterruptTime` needed

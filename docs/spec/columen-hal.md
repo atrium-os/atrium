@@ -4128,6 +4128,33 @@ Kernel spec §8.2, `columen-core.md` §4f. What this layer adds to the budgets t
   that is gone does not show in this number, whose worst case is elsewhere.
   A call's time is the caller's. Nobody is charged for an interrupt: a storm of
   them is bounded by the storm rules (§5e), not by a budget.
+- **Where the long hold of the first measured group is** (owed to the reviewer
+  since aa2455e). The test image's machine counts what it spends writing
+  interrupt table entries and what it spends telling the IOMMUs to forget
+  them (hal cargo feature `measure`, only in test images:
+  `Machine::told`), and the root program has the IOMMUs' logs emptied before
+  the device's first storm. Under KVM at ba85323, three runs: the longest of
+  the eight holds was 677,864, 2,364,164 and 759,087 counts, of which
+  663,300, 2,353,164 and 744,656 went on telling the IOMMUs to forget the
+  entries of the handler that was switched off, and 484 at most on writing
+  them. That is one command to each unit (`INVALIDATE_INTERRUPT_TABLE` for
+  each function of the group, the tail register written, no wait for a
+  completion). The command itself is a few millionths of a second in
+  Vaahana's unit, its author says: the time is the wait for the unit's one
+  lock, which the emulated device's storm thread holds while it judges and
+  delivers a batch of 64 messages and writes its trace, and the switch-off is
+  by its nature made while the storm runs. So the hold is the emulator's
+  storm keeping the guest's command waiting, once for each switch-off, which
+  a device can cause once for each `Ack`; a real unit takes commands between
+  messages. With Vaahana's storm made to step aside for a waiting processor
+  (its build 6b4cebe, not merged yet), the same three runs: the longest hold
+  111,408, 167,023 and 135,168 counts, of which 104,808, 160,248 and 128,480
+  on that telling; the answered storm's longest 18,744 to 22,924. A job that
+  was not ours kept the host busy in those runs, so they are a comparison
+  and no more. In the storm that is answered no hold
+  spent anything on either (33,352 to 68,860 counts at most). What a real
+  unit takes for the tail write is on the list of what is owed on a real
+  machine (§5d).
 - **What interrupts cost is counted** (asked for by the reviewer, so that a
   scheduler can see who costs whom). Each core's block has a word for the
   counts the kernel spent on interrupts on that core (`INTERRUPTS`: the
