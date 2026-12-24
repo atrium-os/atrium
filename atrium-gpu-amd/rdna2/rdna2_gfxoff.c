@@ -93,9 +93,80 @@ gfx_msg(struct rdna2_softc *sc, uint32_t msg)
 	return (err);
 }
 
+/* GFX clock gating (gfx_v10_0_update_gfx_clock_gating), GC 10.3.6. */
+#define RLC_CGTT_MGCG_OVERRIDE		0x4c48	/* segment 1 */
+#define MGCG_OV_RLC_CGTT_SCLK		0x00000002u
+#define MGCG_OV_GFXIP_MGCG		0x00000004u
+#define MGCG_OV_GFXIP_CGCG		0x00000008u
+#define MGCG_OV_GFXIP_CGLS		0x00000010u
+#define MGCG_OV_GRBM_CGTT_SCLK		0x00000020u
+#define MGCG_OV_GFXIP_MGLS		0x00000040u
+#define MGCG_OV_GFXIP_GFX3D_CG		0x00000080u
+#define MGCG_OV_GFXIP_FGCG		0x00000100u
+#define MGCG_OV_ENABLE_CGTS_LEGACY	0x00010000u
+#define RLC_CLK_CNTL			0x5b31	/* segment 1 */
+#define RLC_CLK_SRAM_CLK_GATER_OV	0x00000100u
+#define CGTT_VGT_CLK_CTRL		0x5084	/* segment 1 */
+#define CGTT_IA_CLK_CTRL		0x5085
+#define CGTT_WD_CLK_CTRL		0x5086
+#define RLC_MEM_SLP_CNTL		0x4c06	/* segment 1 */
+#define CP_MEM_SLP_CNTL			0x1e19	/* segment 0 */
+#define MEM_LS_EN			0x00000001u
+#define RLC_CGCG_CGLS_CTRL		0x4c49	/* segment 1 */
+#define RLC_CGCG_CGLS_CTRL_3D		0x4cc5	/* segment 1 */
+#define CGCG_CGLS_ON			(0x36u << 8 | 0x0fu << 2 | 0x3u)
+#define CGCG_CGLS_EN			0x3u
+#define CP_RB_WPTR_POLL_CNTL		0x0f62	/* segment 0 */
+#define WPTR_POLL_IDLE			(0x0090u << 16 | 0x0100u)
+
+static void
+gfx_cg(struct rdna2_softc *sc, bool on)
+{
+	const uint32_t mg = MGCG_OV_GRBM_CGTT_SCLK | MGCG_OV_RLC_CGTT_SCLK |
+	    MGCG_OV_GFXIP_MGCG | MGCG_OV_GFXIP_MGLS | MGCG_OV_GFXIP_FGCG |
+	    MGCG_OV_ENABLE_CGTS_LEGACY;
+	uint32_t ov;
+
+	if (on) {
+		/* Fine grain, then medium grain, then 3D and coarse grain. */
+		gc1_w(sc, RLC_CLK_CNTL, gc1_r(sc, RLC_CLK_CNTL) &
+		    ~RLC_CLK_SRAM_CLK_GATER_OV);
+		gc1_w(sc, GRBM_GFX_INDEX, GRBM_GFX_INDEX_BCAST);
+		gc1_w(sc, CGTT_WD_CLK_CTRL, 0xff000000);
+		gc1_w(sc, CGTT_VGT_CLK_CTRL, 0xff000000);
+		gc1_w(sc, CGTT_IA_CLK_CTRL, 0xff000000);
+		ov = gc1_r(sc, RLC_CGTT_MGCG_OVERRIDE) & ~mg;
+		gc1_w(sc, RLC_CGTT_MGCG_OVERRIDE, ov);
+		gc1_w(sc, RLC_MEM_SLP_CNTL, gc1_r(sc, RLC_MEM_SLP_CNTL) |
+		    MEM_LS_EN);
+		gc_w(sc, CP_MEM_SLP_CNTL, gc_r(sc, CP_MEM_SLP_CNTL) | MEM_LS_EN);
+		ov &= ~(MGCG_OV_GFXIP_GFX3D_CG | MGCG_OV_GFXIP_CGCG |
+		    MGCG_OV_GFXIP_CGLS);
+		gc1_w(sc, RLC_CGTT_MGCG_OVERRIDE, ov);
+		gc1_w(sc, RLC_CGCG_CGLS_CTRL_3D, CGCG_CGLS_ON);
+		gc1_w(sc, RLC_CGCG_CGLS_CTRL, CGCG_CGLS_ON);
+		gc_w(sc, CP_RB_WPTR_POLL_CNTL, WPTR_POLL_IDLE);
+	} else {
+		/* Coarse grain and 3D first, then medium and fine grain. */
+		gc1_w(sc, RLC_CGCG_CGLS_CTRL, gc1_r(sc, RLC_CGCG_CGLS_CTRL) &
+		    ~CGCG_CGLS_EN);
+		gc1_w(sc, RLC_CGCG_CGLS_CTRL_3D,
+		    gc1_r(sc, RLC_CGCG_CGLS_CTRL_3D) & ~CGCG_CGLS_EN);
+		gc1_w(sc, RLC_CGTT_MGCG_OVERRIDE,
+		    gc1_r(sc, RLC_CGTT_MGCG_OVERRIDE) | mg);
+		gc_w(sc, CP_MEM_SLP_CNTL, gc_r(sc, CP_MEM_SLP_CNTL) & ~MEM_LS_EN);
+		gc1_w(sc, RLC_MEM_SLP_CNTL, gc1_r(sc, RLC_MEM_SLP_CNTL) &
+		    ~MEM_LS_EN);
+		gc1_w(sc, RLC_CLK_CNTL, gc1_r(sc, RLC_CLK_CNTL) |
+		    RLC_CLK_SRAM_CLK_GATER_OV);
+	}
+}
+
 /*
- * The RLC's power gating, on or off (gfx_v10_cntl_pg for 10.3.6), with
- * the save-restore machine on. GFX must be held on.
+ * The RLC's clock and power gating, on or off (gfx_v10_0's clock gating,
+ * then gfx_v10_cntl_pg for 10.3.6), with the save-restore machine on.
+ * The RLC asks the SMU for GFXOFF only once coarse grain clock gating
+ * has gated GFX idle. GFX must be held on.
  */
 void
 rdna2_gfxoff_rlc(struct rdna2_softc *sc, bool on)
@@ -104,6 +175,8 @@ rdna2_gfxoff_rlc(struct rdna2_softc *sc, bool on)
 
 	mtx_lock(&sc->hq_mtx);
 	(void)rdna2_rlc_safe_mode(sc, true);
+	if (sc->gfxoff_cg && on)
+		gfx_cg(sc, true);
 	if (on)
 		gc1_w(sc, RLC_SRM_CNTL, gc1_r(sc, RLC_SRM_CNTL) |
 		    RLC_SRM_CNTL_ENABLE | RLC_SRM_CNTL_AUTO_INCR);
@@ -113,6 +186,8 @@ rdna2_gfxoff_rlc(struct rdna2_softc *sc, bool on)
 	gc1_w(sc, RLC_PG_CNTL, pg);
 	if (on)
 		gc1_w(sc, RLC_PG_DELAY_3, RLC_PG_DELAY_3_CGPG_HYST);
+	if (sc->gfxoff_cg && !on)
+		gfx_cg(sc, false);
 	(void)rdna2_rlc_safe_mode(sc, false);
 	mtx_unlock(&sc->hq_mtx);
 }
@@ -198,12 +273,18 @@ rdna2_gfxoff_start(struct rdna2_softc *sc)
 	if (err != 0 || resp != PPSMC_RESULT_OK ||
 	    ((hi >> (FEATURE_GFXOFF_BIT - 32)) & 1) == 0)
 		return (ENXIO);
+	/* kenv hw.atrium_rdna2.gfxoff_cg=0 leaves clock gating off. */
+	sc->gfxoff_cg = 1;
+	TUNABLE_INT_FETCH("hw.atrium_rdna2.gfxoff_cg", &sc->gfxoff_cg);
 	sx_init(&sc->gfx_sx, "rdna2 gfx");
 	TIMEOUT_TASK_INIT(sc->fe_tq, &sc->gfx_allow_task, 0, gfx_allow, sc);
 	rdna2_gfxoff_rlc(sc, true);
 	device_printf(sc->dev, "gfxoff: RLC power gating on (RLC_PG_CNTL %#x "
-	    "RLC_SRM_CNTL %#x RLC_PG_DELAY_3 %#x)\n", gc1_r(sc, RLC_PG_CNTL),
-	    gc1_r(sc, RLC_SRM_CNTL), gc1_r(sc, RLC_PG_DELAY_3));
+	    "RLC_SRM_CNTL %#x RLC_PG_DELAY_3 %#x); clock gating %s "
+	    "(RLC_CGTT_MGCG_OVERRIDE %#x RLC_CGCG_CGLS_CTRL %#x)\n",
+	    gc1_r(sc, RLC_PG_CNTL), gc1_r(sc, RLC_SRM_CNTL),
+	    gc1_r(sc, RLC_PG_DELAY_3), sc->gfxoff_cg ? "on" : "off",
+	    gc1_r(sc, RLC_CGTT_MGCG_OVERRIDE), gc1_r(sc, RLC_CGCG_CGLS_CTRL));
 	sc->gfx_holds = 0;
 	sc->gfx_allowed = false;
 	sc->gfxoff_on = true;

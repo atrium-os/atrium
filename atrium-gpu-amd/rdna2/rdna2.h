@@ -149,6 +149,7 @@ struct rdna2_softc {
 	 * a GC register holds it (rdna2_gfx_get), which disallows GFXOFF.
 	 */
 	bool			gfxoff_on;
+	int			gfxoff_cg;	/* clock gating with it */
 	bool			gfx_allowed;	/* AllowGfxOff sent, gfx_sx */
 	u_int			gfx_holds;	/* gfx_sx */
 	struct sx		gfx_sx;
