@@ -283,3 +283,17 @@ tests cover:
   - a fake source and sink: two songs end to end in one stream, a bad
     song reported, a new stream for 48 kHz, the bounds;
   - the real worker: two WAVs, sample for sample back to back.
+
+### 15.1 Review of M3c/M3d taken in (2026-12-24)
+
+- The MP3 count stops once more than 64 KiB has been stepped over since
+  the last frame (after the stream is found), so a file can't make the scan
+  crawl through near-headers.
+- A new format waits at most 2 s (`DRAIN_WAIT`) for the old stream to play
+  out, then opens anyway; `Lyra::drained` is room at least what it was at open.
+- The Ogg comment packet, when dropped, is never buffered: its pages are
+  read one body (at most 64 KiB) at a time, bounded by the file.
+- `role_allowed` trusts the registry's app id; Opifex's catalog refuses
+  `org.atrium.*` ids to other publishers (opifex-catalog tests). Also
+  asking `installed_by_system` in choragusd needs its jail to mount the
+  policy and the apps folder (as arcad's and horreumd's do): owed, Low.

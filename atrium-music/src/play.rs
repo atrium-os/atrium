@@ -21,6 +21,8 @@ pub const MAX_SKIPS: usize = 8;
 pub const AUDIO_SOCKET: &str = "/atrium/sockets/audio/audio.sock";
 const BUFFER_MS: u32 = 200;
 const PIECE: usize = 4096;
+/// The longest wait for a stream to play out before the next one opens.
+pub const DRAIN_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// A song's sound as it comes.
 pub trait Pcm {
@@ -117,6 +119,8 @@ pub struct Deck<O, P> {
     out: Option<O>,
     /// The place looked ahead to (once per song).
     looked: Option<usize>,
+    /// Since when a new format has waited for the old stream to play out.
+    waiting: Option<std::time::Instant>,
     buf: Vec<f32>,
 }
 
@@ -124,7 +128,7 @@ impl<O: Out, P: Pcm> Deck<O, P> {
     /// A queue of at most [`MAX_QUEUE`] songs (the rest are left off).
     pub fn new(mut queue: Vec<PathBuf>, at: usize) -> Deck<O, P> {
         queue.truncate(MAX_QUEUE);
-        Deck { at: at.min(queue.len()), queue, now: None, next: None, out: None, looked: None, buf: vec![0f32; PIECE * 8] }
+        Deck { at: at.min(queue.len()), queue, now: None, next: None, out: None, looked: None, waiting: None, buf: vec![0f32; PIECE * 8] }
     }
 
     pub fn at(&self) -> usize { self.at }
@@ -163,9 +167,12 @@ impl<O: Out, P: Pcm> Deck<O, P> {
             if self.out.as_ref().is_none_or(|o| (o.rate(), o.channels()) != (rate, ch)) {
                 // Another format: a new stream (the one gap there is), once
                 // the last of the old one has been heard.
-                if self.out.as_ref().is_some_and(|o| !o.drained()) {
+                // At most DRAIN_WAIT: a stream that never says so is let go.
+                let since = *self.waiting.get_or_insert_with(std::time::Instant::now);
+                if self.out.as_ref().is_some_and(|o| !o.drained()) && since.elapsed() < DRAIN_WAIT {
                     return said;
                 }
+                self.waiting = None;
                 match out(rate, ch) {
                     Ok(o) => self.out = Some(o),
                     Err(e) => {
@@ -245,7 +252,7 @@ mod tests {
             self.room -= n;
             n
         }
-        fn drained(&self) -> bool { self.got.is_empty() }
+        fn drained(&self) -> bool { self.got.is_empty() && self.room != u64::MAX - 1 }
     }
 
     #[test]
@@ -288,6 +295,23 @@ mod tests {
         // at most (looked ahead to, then in its turn).
         assert_eq!(opened.iter().filter(|p| p.to_str() == Some("b")).count(), 1);
         assert!(opened.iter().filter(|p| p.to_str() == Some("bad")).count() <= 2);
+    }
+
+    #[test]
+    fn a_stream_that_never_plays_out_is_let_go_after_the_wait() {
+        let q: Vec<PathBuf> = ["a", "c48"].iter().map(PathBuf::from).collect();
+        let mut deck: Deck<Sink, Fake> = Deck::new(q, 0);
+        let mut rates = Vec::new();
+        let start = std::time::Instant::now();
+        while rates.len() < 2 {
+            assert!(start.elapsed() < DRAIN_WAIT * 2, "never moved on");
+            let mut open = |p: &PathBuf| Ok(Fake { rate: if p.to_str() == Some("c48") { 48_000 } else { 44_100 }, left: 100, next: 0.0, ready: 100 });
+            // A sink that says it never drains (its room is the marker).
+            deck.pump(&mut open, &mut |rate, _| { rates.push(rate); Ok(Sink { rate, room: u64::MAX - 1, ..Default::default() }) });
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(start.elapsed() >= DRAIN_WAIT);
+        assert_eq!(rates, [44_100, 48_000]);
     }
 
     #[test]

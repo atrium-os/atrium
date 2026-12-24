@@ -53,6 +53,8 @@ struct Window {
 }
 
 const WINDOW: usize = 256 << 10;
+/// The most bytes between frames stepped over once the stream is found.
+const MAX_JUNK: u64 = 64 << 10;
 
 impl Window {
     fn get(&mut self, pos: u64, n: usize) -> Result<Option<&[u8]>, Error> {
@@ -121,13 +123,21 @@ fn mp3(r: Box<dyn ReadSeek>) -> Result<Length, Error> {
     let mut found: Option<(u32, u32)> = None; // rate, key
     let mut frames = 0u64;
     let mut first = true;
+    // Bytes stepped over since the last frame: past MAX_JUNK once the
+    // stream is found, the count stops there (no crawl through near-headers).
+    let mut junk = 0u64;
     while let Some(h) = w.get(pos, 4)? {
+        if found.is_some() && junk > MAX_JUNK {
+            break;
+        }
         let Some((rate, samples, bytes, key)) = header(h) else {
             pos += 1;
+            junk += 1;
             continue;
         };
         if found.is_some_and(|(r, k)| r != rate || k != key) || bytes < 4 {
             pos += 1;
+            junk += 1;
             continue;
         }
         // Until the stream is found, a frame counts only when the next
@@ -139,8 +149,10 @@ fn mp3(r: Box<dyn ReadSeek>) -> Result<Length, Error> {
         };
         if !next {
             pos += 1;
+            junk += 1;
             continue;
         }
+        junk = 0;
         // The first frame may be the encoder's Xing/Info note, not sound.
         let note = first && w.get(pos, bytes.min(64))?.is_some_and(|f| f.windows(4).any(|x| x == b"Xing" || x == b"Info"));
         if !note {
@@ -205,5 +217,10 @@ mod tests {
         assert_eq!(length(Box::new(std::io::Cursor::new(song))).unwrap().frames, 5760);
         assert!(matches!(length(Box::new(std::io::Cursor::new(vec![0xffu8; 100_000]))), Err(Error::Unknown)));
         assert!(length(Box::new(std::io::Cursor::new(Vec::new()))).is_err());
+        // Past 64 KiB of junk after the stream, frames are no longer counted.
+        let mut song: Vec<u8> = std::iter::repeat_n(frame.as_slice(), 3).flatten().copied().collect();
+        song.extend(std::iter::repeat_n(0u8, (MAX_JUNK + 2) as usize));
+        song.extend(std::iter::repeat_n(frame.as_slice(), 5).flatten().copied());
+        assert_eq!(length(Box::new(std::io::Cursor::new(song))).unwrap().frames, 3 * 576);
     }
 }
