@@ -105,6 +105,7 @@ impl Session {
         match self.once(file, w, h)? {
             Err((why, false)) if self.pictures > 1 => {
                 self.decoder = None;
+                eprintln!("atrium-photos: a refusal asked again in a fresh decoder session");
                 match again {
                     Some(f) => self.once(f, w, h),
                     None => Ok(Err((why, true))),

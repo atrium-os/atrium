@@ -48,7 +48,7 @@ K="-i $HOME/.ssh/fresco_bsd_ed25519 -o StrictHostKeyChecking=no -o UserKnownHost
 V() { VSSH_CONNECT_TIMEOUT=30 "$ROOT/scripts/vssh" "$@"; }
 get() { scp -q $K -P 2222 "root@localhost:$1" "$2"; }
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin photos 40
+gate_begin photos 41
 T=/tmp/pho
 PLOG=/var/log/atrium/portcullisd-photos.log
 logs() {
@@ -81,9 +81,10 @@ red.save(d + "/a-red.jpg", quality=90, exif=exif)
 Image.new("RGB", (800, 600), (30, 200, 60)).save(d + "/b-green.png")
 Image.new("RGB", (600, 800), (30, 80, 230)).save(d + "/c-blue.jpg", quality=90)
 open(d + "/evil.jpg", "wb").write(b"\xff\xd8\xff\xe1\xff\xff" + b"\xa5" * 4096)
+open(d + "/evil2.jpg", "wb").write(b"\xff\xd8\xff\xdb\x00\x02" + b"\x5a" * 4096)
 PY
-[ -s "$SD/a-red.jpg" ] && [ -s "$SD/evil.jpg" ] || die "fixtures"
-ok "three pictures (one dated July 2024 by EXIF), a hostile file, and a link to come"
+[ -s "$SD/a-red.jpg" ] && [ -s "$SD/evil2.jpg" ] || die "fixtures"
+ok "three pictures (one dated July 2024 by EXIF), two hostile files, and a link to come"
 
 echo "=== cross-build"
 xb() { (cd "$ROOT/$1" && RUSTFLAGS="$CROSS_RUSTFLAGS" cargo build -q --release --target "$TARGET" $2) || die "build of $1"; }
@@ -107,7 +108,7 @@ for b in "frescod/target/$TARGET/release/frescod" "scrinium/target/$TARGET/relea
     scp -q $K -P 2222 "$ROOT/$b" root@localhost:$B/ || die "copy $b"
     [ "$(sha256sum "$ROOT/$b" | cut -d' ' -f1)" = "$(V "sha256 -q $B/$(basename $b)")" ] || die "$(basename $b) arrived damaged"
 done
-for f in a-red.jpg b-green.png c-blue.jpg evil.jpg; do scp -q $K -P 2222 "$SD/$f" root@localhost:$B/ || die "copy $f"; done
+for f in a-red.jpg b-green.png c-blue.jpg evil.jpg evil2.jpg; do scp -q $K -P 2222 "$SD/$f" root@localhost:$B/ || die "copy $f"; done
 rm -rf "$SD"
 V "mkdir -p /usr/local/share/fonts/ibm-plex"
 for f in "$ROOT"/fonts/ibm-plex/*.ttf "$ROOT"/fonts/phosphor/*.ttf; do
@@ -155,15 +156,18 @@ su -m alice -c 'portcullis policy revoke org.atrium.photos' >/dev/null 2>&1 || t
 su -m alice -c 'portcullis policy grant org.atrium.photos' >/dev/null
 PF=/var/db/atrium/alice/policy.toml; sed -i '' '/^\[personas.work\]/,+1d' \$PF
 # Her Pictures, as at login: alice:files-alice 2770, Files' uid in the
-# group (so Files can delete), the pictures with set times: the hostile
-# file newest, then green, blue; red is dated by its EXIF.
+# group (so Files can delete), the pictures with set times: a hostile
+# file newest, then green, the other hostile file, blue; red is dated by
+# its EXIF.
 pw groupshow files-alice >/dev/null 2>&1 || pw groupadd files-alice
 pw groupmod files-alice -m grantfm
 rm -rf $P; mkdir -p $P/2024
 chown -R alice:files-alice $P; chmod 2770 $P $P/2024
 install -o alice -g files-alice -m 0660 $B/a-red.jpg $P/2024/
-install -o alice -g files-alice -m 0660 $B/b-green.png $B/c-blue.jpg $B/evil.jpg $P/
-touch -t 202612200900 $P/c-blue.jpg; touch -t 202612210900 $P/b-green.png; touch -t 202612220900 $P/evil.jpg
+install -o alice -g files-alice -m 0660 $B/b-green.png $B/c-blue.jpg $B/evil.jpg $B/evil2.jpg $P/
+# evil2.jpg comes between green and blue: the third picture of a decoder
+# session, so its refusal is asked again in a fresh one (P3-L1).
+touch -t 202612190900 $P/c-blue.jpg; touch -t 202612200900 $P/evil2.jpg; touch -t 202612210900 $P/b-green.png; touch -t 202612220900 $P/evil.jpg
 ln -s /etc/master.passwd $P/link.jpg
 # Photos' own data from an earlier run goes: this run's index is new.
 rm -rf $AH/.atrium/apps/org.atrium.photos* $AH/.atrium/persona-apps/*/org.atrium.photos* 2>/dev/null || true
@@ -271,10 +275,11 @@ case "$W" in *WROTE*) bad "Photos wrote into Pictures" ;; *"Read-only file syste
 
 logwait $T/launch.log 'atrium-photos: walked Pictures' 60 && ok "walked" || bad "no walk: $(V "tail -3 $T/launch.log" | tr '\n' ';')"
 WK=$(V "grep 'atrium-photos: walked Pictures' $T/launch.log | tail -1")
-case "$WK" in *": 4 pictures, "[1-9]*" left out"*) ok "4 pictures, the link left out ($WK)" ;; *) bad "the walk: $WK" ;; esac
+case "$WK" in *": 5 pictures, "[1-9]*" left out"*) ok "5 pictures, the link left out ($WK)" ;; *) bad "the walk: $WK" ;; esac
 logwait $T/launch.log 'index saved: .* 0 to go' 120 || true
-check "the index: 3 thumbnails, the hostile file refused, the ones after it done" "atrium-photos: index saved: 4 pictures, 3 thumbnails, 1 refused by the decoder, 0 to go" "$(V "grep 'index saved' $T/launch.log | tail -1")"
-[ "$(decodes)" -ge 1 ] && ok "decoded as _imagedec ($(decodes) session(s))" || bad "no decoder session as _imagedec: $(V "grep -i 'system worker' $PLOG | tail -3" | tr '\n' ';')"
+check "the index: 3 thumbnails, both hostile files refused, the ones after them done" "atrium-photos: index saved: 5 pictures, 3 thumbnails, 2 refused by the decoder, 0 to go" "$(V "grep 'index saved' $T/launch.log | tail -1")"
+check "the mid-session refusal was asked again in a fresh session (P3-L1)" 1 "$(count $T/launch.log 'a refusal asked again in a fresh decoder session')"
+[ "$(decodes)" -ge 2 ] && ok "decoded as _imagedec ($(decodes) sessions: the fresh one too)" || bad "no decoder session as _imagedec: $(V "grep -i 'system worker' $PLOG | tail -3" | tr '\n' ';')"
 check "the decoder never ran as Photos" 0 "$(V "grep -c 'system worker org.atrium.image-decode .* runs as [^_]' $PLOG" | tr -d ' ')"
 PL=$(newest_line); set -- $(geom "$PL"); PW=${1:-0}; PH=${2:-0}; PX=${3:-0}; PY=${4:-0}
 [ "$PW" -gt 0 ] && ok "Photos' window ${PW}x$PH+$PX+$PY" || bad "Photos' window: $(surfs | tr '\n' ';')"
@@ -287,14 +292,14 @@ echo "=== photos in Photos' console"
 CHOME=$(V "procstat -e $PID" | tr ' ' '\n' | sed -n 's/^HOME=//p' | head -1)
 PC() { V "env HOME=$CHOME jexec -u $PN $PJ /bin/photos $*" 2>&1; }
 L=$(PC list)
-check "photos list: 4 lines" 4 "$(echo "$L" | grep -c .)"
-check "the hostile file marked" 1 "$(echo "$L" | grep -c 'evil.jpg.*not a picture the decoder shows')"
+check "photos list: 5 lines" 5 "$(echo "$L" | grep -c .)"
+check "the hostile files marked" 2 "$(echo "$L" | grep -c 'evil.*not a picture the decoder shows')"
 check "photos list 2024-07: the EXIF-dated picture" "2024/a-red.jpg" "$(PC list 2024-07 | awk -F'\t' '{print $3}')"
 
 echo "=== Delete a picture through Files"
 # Newest first, one month heading (40) under the header (38) and padding
 # (16): the first row of 160 pt tiles, 4 apart. Tile 0 is evil.jpg, 1
-# b-green.png, 2 c-blue.jpg; red is in July 2024's row below.
+# b-green.png, 2 evil2.jpg, 3 c-blue.jpg; red is in July 2024's row below.
 tile() { focus_line "$(newest_line)"; press $(( PX + 16 + $1 * 164 + 80 )) $(( PY + 38 + 16 + 40 + 80 )); }
 # Files' sheet in Photos' window: 640 x 440, centred, 48 below the top;
 # its right button (Delete, or Close on a refusal) 100 from the right,
@@ -309,7 +314,7 @@ shot 3 photos-1-sheet
 sheet_button
 logwait $T/scrinium.log "deleted a file on the person's press" 20 && ok "Files deleted on the person's press" || bad "no delete: $(V "grep picker $T/scrinium.log | tail -3" | tr '\n' ';')"
 logwait $T/launch.log 'Files deleted a picture' 10 && ok "Photos heard it" || bad "Photos: $(V "tail -2 $T/launch.log" | tr '\n' ';')"
-check "only b-green.png is gone" "2024 c-blue.jpg evil.jpg link.jpg" "$(V "ls $P" | tr '\n' ' ' | sed 's/ $//')"
+check "only b-green.png is gone" "2024 c-blue.jpg evil.jpg evil2.jpg link.jpg" "$(V "ls $P" | tr '\n' ' ' | sed 's/ $//')"
 shot 4 photos-2-deleted
 
 echo "=== after a revoke, Files refuses"
@@ -319,7 +324,7 @@ G=$(V "su -m alice -c 'portcullis policy show org.atrium.photos'" 2>&1)
 echo "$G" | grep -q manifest_hash && bad "the grant is still there: $(echo "$G" | head -2 | tr '\n' ' ')" || ok "alice took Photos' grant back"
 n0=$(count $T/scrinium.log 'asking whether to delete a file .*(refused)')
 key 0x29; sleep 2                            # Escape: the timeline again
-tile 1                                       # c-blue.jpg now
+tile 2                                       # c-blue.jpg now
 key 0x4C
 i=0; while [ $i -lt 20 ] && [ "$(count $T/scrinium.log 'asking whether to delete a file .*(refused)')" -le "$n0" ]; do sleep 2; i=$((i+2)); done
 [ "$(count $T/scrinium.log 'asking whether to delete a file .*(refused)')" -gt "$n0" ] && ok "Files' sheet refuses" || bad "no refusal: $(V "grep picker $T/scrinium.log | tail -3" | tr '\n' ';')"

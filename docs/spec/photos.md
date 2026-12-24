@@ -320,11 +320,11 @@ the same (a restore) is kept.
 
 ## 15. P5, the VM check (2026-12-24)
 
-`scripts/vm-photos-check.sh` (40 checks, `scripts/lib/gate.sh`): the
+`scripts/vm-photos-check.sh` (41 checks, `scripts/lib/gate.sh`): the
 grant, the jail's only `/home` mount being the persona's Pictures,
 read-only, the files group held by the process for the launch only (never
-in group(5)), a write refused, the walk leaving a link out, a hostile file
-refused by the decoder without stopping the pictures after it (Photos logs
+in group(5)), a write refused, the walk leaving a link out, two hostile files
+refused by the decoder without stopping the pictures after them (one mid-session, asked again in a fresh session, P3-L1) (Photos logs
 counts when it saves its index), `photos list`, Delete through Files' sheet
 removing only that file, a revoke turning Files' sheet into a refusal
 (AppHolds no, in portcullisd's log) and the next launch refused, and Work's instance seeing only
