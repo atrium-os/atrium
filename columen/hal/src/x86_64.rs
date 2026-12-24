@@ -1720,7 +1720,18 @@ mod tests {
     /// capability was named, and nothing else is touched.
     #[test]
     fn the_answer_of_a_call_that_waited_is_written_where_the_registers_are() {
-        let (k, any) = kernel();
+        // A thread, since what is delivered may be a message that
+        // only a thread carries.
+        let (mut k, root) = kernel();
+        let name = |index| columen_core::SlotName { cnode: root, index };
+        k.retype(
+            name(columen_core::BOOT_UNTYPED_INDEX),
+            columen_abi::ObjectType::Thread,
+            0,
+            &[name(3)],
+        )
+        .unwrap();
+        let any = k.cap(k.slot(name(3)).unwrap()).unwrap().unwrap().object;
         let area = registers::area(k.mem(), any).unwrap().raw();
         let (rax, rdi) = (0u64, 7u64);
         // Another core's thread: nothing is written, and it is a
