@@ -708,6 +708,7 @@ pub struct CapabilityDelta {
     pub printers_configure: bool,
     pub backups:         bool,
     pub app_usage:       bool,
+    pub pictures:        bool,
     pub audio_device:    bool,
     pub net_fetch:       bool,
     pub protected_media: bool,
@@ -787,6 +788,7 @@ impl CapabilityDelta {
             && !self.printers_configure
             && !self.backups
             && !self.app_usage
+            && !self.pictures
             && !self.audio_device
             && !self.net_fetch
             && !self.protected_media
@@ -856,6 +858,7 @@ impl CapabilityDelta {
         if self.status_item     { out.push("Put an icon with a menu in the bar".into()); }
         if self.screen_capture  { out.push("Ask for a picture of the screen; you choose what, and press Take each time".into()); }
         if self.alarms          { out.push("Ring alarms, even in quiet hours".into()); }
+        if self.pictures        { out.push("Look at your Pictures folder (not change it)".into()); }
         if self.alarm_surface   { out.push("Show ringing alarms on the lock screen, and stop or snooze them".into()); }
         if self.printers_configure { out.push("Add, share and remove your printers, and see what you printed".into()); }
         if self.backups { out.push("See your backups, delete their versions and restore them".into()); }
@@ -997,6 +1000,7 @@ pub fn compute_delta(
     bool_cap!(printers_configure);
     bool_cap!(backups);
     bool_cap!(app_usage);
+    bool_cap!(pictures);
     bool_cap!(audio_device);
     bool_cap!(net_fetch);
     bool_cap!(protected_media);
@@ -1523,6 +1527,7 @@ run_as = "_navpage"
             printers_configure: None,
             backups: None,
             app_usage: None,
+            pictures: None,
             audio_device: None,
             net_fetch: None,
             net_fetch_sites: None,

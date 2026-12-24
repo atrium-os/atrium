@@ -998,6 +998,17 @@ fn launch_inner(
             }
         }
     }
+    /* The persona's Pictures, read-only (`pictures`, photos.md §2.3): the
+     * person granted it; nothing else of the home. Writes go through Files. */
+    if manifest.capabilities.pictures == Some(true) && manifest.capabilities.home_files != Some(true) {
+        match portcullisd::home::pictures_mount(user, persona, &run_as_user, &jail_path) {
+            Ok((src, dst)) => jc.add_mount(&src, &dst, "nullfs", &["ro", "nosuid", "noexec"]),
+            Err(e) => {
+                full_teardown(&jail_path, None);
+                return Err(LaunchError::Failed("pictures", e));
+            }
+        }
+    }
     /* An IDE (`workspace-exec`, homes.md W6): /work, and the `work` of each
      * workspace the person picked in it. */
     if manifest.capabilities.workspace_exec == Some(true) {

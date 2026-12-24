@@ -136,6 +136,24 @@ directory of 65 535 entries, 64 segments before the block, and every byte
 of a good block changed to 5 values and every cut of it (the stand-in for
 a fuzz target until the tree has cargo-fuzz).
 
+## 11. As built: P1 (2026-12-24)
+
+- `pictures` in portcullis-toml (`Capabilities::pictures`), person-
+  grantable with the console kept (`PERSON_GRANTABLE`), so a person allows
+  it on the install sheet and the app stays theirs. The schema test that
+  walks every system-only name checks it is neither restricted nor part
+  of the system.
+- portcullis-policy: the grant diff and the sheet's words, "Look at your
+  Pictures folder (not change it)".
+- portcullisd (`launch.rs`, `home::pictures_mount`): for an instance
+  holding it (and not `home-files`), its persona's Pictures (the person's
+  for Personal, `~/.atrium/personas/<p>/Pictures` otherwise), the instance
+  uid given that persona's files group, mounted nullfs `ro,nosuid,noexec`
+  at `/atrium/home/Pictures`. A failure stops the launch.
+- jaild needs no new entry: a classed app jail's read-only mounts under
+  `/home/{owner}` are already allowed (`class_rw_subtrees`).
+- Checked in the VM with P5.
+
 ## 10. As built: P2 (2026-12-24)
 
 `atrium-photos/src/library.rs` and `names.rs`, host-tested:
