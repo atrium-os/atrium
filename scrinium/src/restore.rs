@@ -317,6 +317,7 @@ mod tests {
             read_only: true,
             bytes: 0,
             free: 0,
+            passwords: None,
             personas: vec![
                 PersonaStatus { persona: persona.clone(), adopted, folders: vec![f(3, true), f(4, false)], error: None, next_ns: None, restore_pending: false, restorable: Vec::new(), left: Vec::new() },
                 PersonaStatus { persona: Some("other".into()), adopted: Some(true), folders: vec![f(9, true)], error: None, next_ns: None, restore_pending: false, restorable: Vec::new(), left: Vec::new() },

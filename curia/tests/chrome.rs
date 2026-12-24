@@ -500,8 +500,8 @@ fn populate_all_pages(v: &CuriaView) {
         let folder = |f: u64| FolderStatus { folder: f, name: Some(format!("Documents {f}")), newest: Some(Version { generation: 3, time_ns: 1_766_400_000_000_000_000 }) };
         let ps = |persona: Option<&str>, adopted, folders: Vec<FolderStatus>| PersonaStatus { persona: persona.map(str::to_string), adopted, folders, error: Some("the disk is full".into()), next_ns: Some(1_766_403_600_000_000_000), restore_pending: false, restorable: Vec::new(), left: Vec::new() };
         p.apply(curia::backup::Got::Status(Ok(vec![
-            DiskStatus { disk: "aa".into(), part: "da1".into(), read_only: false, bytes: 1 << 40, free: 1 << 39, personas: vec![ps(None, Some(true), vec![folder(3), folder(4)]), ps(Some("work"), Some(false), Vec::new())] },
-            DiskStatus { disk: "bb".into(), part: "da2".into(), read_only: true, bytes: 0, free: 0, personas: vec![ps(Some("work"), Some(true), vec![folder(7)])] },
+            DiskStatus { disk: "aa".into(), part: "da1".into(), read_only: false, bytes: 1 << 40, free: 1 << 39, passwords: None, personas: vec![ps(None, Some(true), vec![folder(3), folder(4)]), ps(Some("work"), Some(false), Vec::new())] },
+            DiskStatus { disk: "bb".into(), part: "da2".into(), read_only: true, bytes: 0, free: 0, passwords: None, personas: vec![ps(Some("work"), Some(true), vec![folder(7)])] },
         ])));
         p.toggle("aa", &None, 3);
         p.apply(curia::backup::Got::Versions(curia::backup::Open { disk: "aa".into(), persona: None, folder: 3 }, Ok(vec![Version { generation: 3, time_ns: 1_766_400_000_000_000_000 }, Version { generation: 2, time_ns: 1_766_300_000_000_000_000 }])));

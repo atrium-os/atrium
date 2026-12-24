@@ -288,6 +288,41 @@ impl SetupLink {
         }
     }
 
+    /// RS_STORE: the disk's store copy of the restore's person, in parts;
+    /// arcad answers when it was made and which personas come back locked.
+    pub fn store(&self, blob: &[u8]) -> Result<(u64, Vec<String>), ClientError> {
+        let part = proto::volume_op::STORE_PART;
+        if blob.is_empty() || blob.len() > crate::horreum::STORE_MAX {
+            return Err(ClientError::Refused(status::MALFORMED));
+        }
+        for (i, p) in blob.chunks(part).enumerate() {
+            let mut w = Writer::new();
+            w.u32(blob.len() as u32);
+            w.u32((i * part) as u32);
+            w.bytes(p);
+            let (st, b) = self.call(proto::rs_op::RS_STORE, &w.buf)?;
+            if st != status::OK {
+                return Err(ClientError::Refused(st));
+            }
+            let mut r = Reader::new(b.as_ref());
+            if r.u8().map_err(|_| ClientError::Derive)? == 0 {
+                continue;
+            }
+            let made = r.u64().map_err(|_| ClientError::Derive)?;
+            let n = r.u32().map_err(|_| ClientError::Derive)?;
+            if n > 64 {
+                return Err(ClientError::Derive);
+            }
+            let mut ps = Vec::new();
+            for _ in 0..n {
+                ps.push(r.str(255).map_err(|_| ClientError::Derive)?.to_string());
+            }
+            r.end().map_err(|_| ClientError::Derive)?;
+            return Ok((made, ps));
+        }
+        Err(ClientError::Derive)
+    }
+
     /// RS_END: arcad zeroes what it holds and drops the disk's key.
     pub fn end(&self) -> Result<(), ClientError> {
         match self.call(proto::rs_op::RS_END, &[])?.0 {

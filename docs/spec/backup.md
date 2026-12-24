@@ -2026,3 +2026,42 @@ Questions for review: (a) is copying the raw directory (rather than
 re-exporting items) right, given the header's recovery wrap is the only
 way in? (b) Should GK_STORE refuse while a persona is locked (its secret's
 items are in the copy either way, still sealed)? (c) Is 16 MiB a sane cap?
+
+### 15.14 B4d as built (2026-12-24)
+
+Review of §15.13 taken in (report on the reviewer's branch, 69537c1af):
+
+- **M1, no root wrap leaves the machine.** The copy's header is
+  `Store::backup_header`: the same fields with an empty root wrap and not
+  TPM-enrolled, so it opens only through `recover_root_with_personas` with
+  the recovery key (arca-store test
+  `a_backup_header_opens_only_with_the_recovery_key`). The group files go
+  as written; the TPM's files stay behind. The copy names the personas
+  sealed under their own secret (`sealed_personas`): setup says they come
+  back locked (on a TPM machine their secret was that TPM's).
+- **Parts.** arcad's frames are at most 64 KiB, so `GK_STORE` (0x1B1)
+  answers the copy 48 KiB at a time from one sealed copy held 60 seconds
+  for that user and disk (let go once handed out whole), and `RS_STORE`
+  (0xF3) takes it the same way, in order, checked when whole. Over 16 MiB,
+  or over 4096 files, GK_STORE refuses (never truncates) and the Backup
+  page's disk line says "Passwords and keys weren't copied: <why>"
+  (STATUS `passwords`).
+- **On the disk.** horreumd's `BACKUP_STORE` (dispensatord 0x14, horreumd's
+  uid) after a pass that copied to the disk, never while a persona waits;
+  dispensatord's worker reads the parts through `_dispensator-vk` and keeps
+  `.horreum/arca/<user>.store` (`arca` root's own 0700 directory, the file
+  as the envelopes).
+- **At setup.** `atrium-oobe` keeps the disk mounted through the key files
+  and then reads `.horreum/arca/<user>.store` for the envelopes' user (root's
+  0700 folder, O_NOFOLLOW, the cap) and hands it over; a copy arcad refuses
+  ends the restore. `RESTORE_BEGUN` names `store=<made-at>` and the locked
+  personas, or `store=none` (the account starts with no passwords).
+- **V_CREATE** with a copy held writes it into `users/<user>/` (0700,
+  O_EXCL, synced), opens it with the held recovery key and wraps the master
+  key under the new root (TPM as this machine does it). Deviation: the
+  rollback counter is anchored to this machine's counter with
+  `reset_rollback_counter`, as after a TPM's loss: a TPM counter can't be
+  set to the copy's. Test: `the_old_store_comes_back_with_the_recovery_key_and_its_items_in_it`.
+- **L1 owed.** One disk per restore (RS_BEGIN takes one), so "the highest
+  counter across the attached disks" waits for a multi-disk restore; the
+  setup line dates the copy. A Forget reaches a disk only at its next copy.

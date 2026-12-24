@@ -23,6 +23,7 @@
 //! | `REMOVE_CODE` 0x0F | postcard [`Eject`] (the part) | `u8 status`, then postcard `String`: remove an open sealed stick's recovery code (tessera-encryption.md §7.4): the kernel zeroes its slot in both superblock copies, so only this machine's key opens it from then on |
 //! | `BACKUP_ADOPT` 0x11 | postcard [`Backup`] | `u8 status`, then postcard `String`: "Back up <persona> to this disk" for an open backup disk (backup.md §13.2): Sigillum verifies the person with words naming both, arcad keeps a copy of the persona's folder key for the disk, and the kernel adopts the persona's group on it |
 //! | `BACKUP_STOP` 0x12 | postcard [`Backup`] | `u8 status`, then postcard `String`: "Stop backing up <persona> here": Sigillum verifies the person, arcad deletes the disk's copy of the key and the kernel drops it; the versions stay on the disk, sealed |
+//! | `BACKUP_STORE` 0x14 | postcard [`BackupStore`] | `u8 status`, then postcard `String`: horreumd only. Keep the session person's Arca store copy (arcad's `GK_STORE`) on the backup disk as `.horreum/arca/<user>.store` (backup.md §15.13) |
 //! | `BACKUP_NAMES` 0x13 | postcard [`BackupNames`] | `u8 status`, then postcard `String`: horreumd only. With `names`, keep what the person calls each of a group's folders (its quota domain → its name under the home) on the backup disk, `.horreum/<group>.names`, so a new computer can match them (backup.md §15.10); without, read them back as lines `domain<TAB>name` |
 //! | `SUBSCRIBE` 0x10 | empty | `u8 status`; then `EV` 0x80 events (`ASYNC_EVENT`), postcard [`Event`]: an `Added` per volume served now, then changes |
 //!
@@ -62,6 +63,7 @@ pub mod op {
     pub const BACKUP_ADOPT: u16 = 0x11;
     pub const BACKUP_STOP: u16 = 0x12;
     pub const BACKUP_NAMES: u16 = 0x13;
+    pub const BACKUP_STORE: u16 = 0x14;
     pub const EV: u16 = 0x80;
 }
 
@@ -149,6 +151,18 @@ pub struct BackupNames {
     pub disk: String,
     pub group: u64,
     pub names: Option<Vec<FolderName>>,
+}
+
+/// `BACKUP_STORE`: a backup disk by its volume uuid (32 hex digits).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupStore {
+    pub disk: String,
+}
+
+impl BackupStore {
+    pub fn valid(&self) -> bool {
+        self.disk.len() == 32 && self.disk.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    }
 }
 
 /// The most folders one group's names list holds, and a name's most bytes.
@@ -377,6 +391,11 @@ pub mod server {
         fn backup_names(&self, uid: u32, n: &BackupNames) -> (u8, String) {
             let _ = (uid, n);
             (status::NOT_ALLOWED, "only Backup keeps folder names".into())
+        }
+        /// `BACKUP_STORE` from `uid`: the host decides it is horreumd.
+        fn backup_store(&self, uid: u32, s: &BackupStore) -> (u8, String) {
+            let _ = (uid, s);
+            (status::NOT_ALLOWED, "only Backup keeps the passwords' copy".into())
         }
     }
 
@@ -752,6 +771,13 @@ pub mod server {
                     };
                     conn.send_message(CLASS, m.op, flag::IS_RESPONSE, &enc(st, &msg))?;
                 }
+                op::BACKUP_STORE => {
+                    let (st, msg) = match postcard::from_bytes::<BackupStore>(&m.payload) {
+                        Ok(s) if s.valid() => shared.host.backup_store(uid, &s),
+                        _ => (status::MALFORMED, "malformed".into()),
+                    };
+                    conn.send_message(CLASS, m.op, flag::IS_RESPONSE, &enc(st, &msg))?;
+                }
                 op::BACKUP_NAMES => {
                     let (st, msg) = match postcard::from_bytes::<BackupNames>(&m.payload) {
                         Ok(n) if n.valid() => shared.host.backup_names(uid, &n),
@@ -864,6 +890,11 @@ pub mod client {
     /// disk; read, the names come back parsed.
     pub fn backup_names(sock: &Path, n: &BackupNames) -> Result<Vec<FolderName>, (u8, String)> {
         status_call(sock, op::BACKUP_NAMES, n).map(|t| names_parse(&t))
+    }
+
+    /// Keep the session person's Arca store copy on a backup disk.
+    pub fn backup_store(sock: &Path, s: &BackupStore) -> Result<String, (u8, String)> {
+        status_call(sock, op::BACKUP_STORE, s)
     }
 
     fn status_call<T: Serialize>(sock: &Path, o: u16, v: &T) -> Result<String, (u8, String)> {

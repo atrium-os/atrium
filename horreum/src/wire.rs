@@ -100,6 +100,10 @@ pub struct DiskStatus {
     pub bytes: u64,
     pub free: u64,
     pub personas: Vec<PersonaStatus>,
+    /// Why the person's passwords and keys weren't copied to this disk at
+    /// the last copy (backup.md §15.13), if they weren't.
+    #[serde(default)]
+    pub passwords: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

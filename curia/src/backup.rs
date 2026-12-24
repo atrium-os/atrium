@@ -374,6 +374,11 @@ pub fn persona_line(read_only: bool, adopted: Option<bool>, next_ns: Option<u64>
 /// A disk's second line.
 pub fn disk_line(d: &DiskStatus) -> String {
     let room = if d.bytes == 0 { "Size known after the first copy".to_string() } else { format!("{} free of {}", size(d.free), size(d.bytes)) };
+    let room = match &d.passwords {
+        // backup.md §15.13: said, not left silent.
+        Some(why) => format!("{room} \u{b7} Passwords and keys weren\u{2019}t copied: {}", visible(why)),
+        None => room,
+    };
     if d.read_only {
         format!("An older copy, kept for restore \u{b7} {room}")
     } else {
@@ -627,8 +632,8 @@ mod tests {
         let work = Some("work".to_string());
         let mut p = BackupPage::default();
         p.apply(Got::Status(Ok(vec![
-            DiskStatus { disk: "aa".into(), part: "da1".into(), read_only: false, bytes: 0, free: 0, personas: vec![ps(None, Some(true), &[3, 4]), ps(work.clone(), Some(false), &[])] },
-            DiskStatus { disk: "bb".into(), part: "da2".into(), read_only: true, bytes: 0, free: 0, personas: vec![ps(work, Some(true), &[7]), ps(None, Some(false), &[])] },
+            DiskStatus { disk: "aa".into(), part: "da1".into(), read_only: false, bytes: 0, free: 0, passwords: None, personas: vec![ps(None, Some(true), &[3, 4]), ps(work.clone(), Some(false), &[])] },
+            DiskStatus { disk: "bb".into(), part: "da2".into(), read_only: true, bytes: 0, free: 0, passwords: None, personas: vec![ps(work, Some(true), &[7]), ps(None, Some(false), &[])] },
         ])));
         p
     }
@@ -720,7 +725,11 @@ mod tests {
         assert_ne!(visible("no\u{202e}x"), "no\u{202e}x", "direction marks never reach the page");
         assert_eq!(reply_words(Ok(Reply::Done), "version deleted"), Ok("version deleted".into()));
         assert!(reply_words(Ok(Reply::Status(Vec::new())), "x").is_err(), "an unexpected answer is not success");
-        let d = DiskStatus { disk: "aa".into(), part: "da1".into(), read_only: true, bytes: 2000, free: 1000, personas: Vec::new() };
+        let mut w = DiskStatus { disk: "aa".into(), part: "da1".into(), read_only: false, bytes: 0, free: 0, passwords: Some("too large".into()), personas: Vec::new() };
+        assert!(disk_line(&w).ends_with("Passwords and keys weren\u{2019}t copied: too large"), "{}", disk_line(&w));
+        w.passwords = None;
+        assert!(!disk_line(&w).contains("Passwords"));
+        let d = DiskStatus { disk: "aa".into(), part: "da1".into(), read_only: true, bytes: 2000, free: 1000, passwords: None, personas: Vec::new() };
         assert_eq!(disk_line(&d), "An older copy, kept for restore \u{b7} 1.0 KB free of 2.0 KB");
     }
 }

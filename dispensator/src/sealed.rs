@@ -138,6 +138,7 @@ pub mod arca {
     pub const GK_LOAD: u16 = 0xBD;
     pub const GK_DROP: u16 = 0xBE;
     pub const GK_NAMES: u16 = 0x1B0;
+    pub const GK_STORE: u16 = 0x1B1;
     pub const OK: u8 = 0;
     pub const DENIED: u8 = 1;
     pub const LOCKED: u8 = 2;
@@ -225,6 +226,7 @@ pub mod arca {
                 let group: u64 = a(3)?.parse().ok()?;
                 Some((GK_NAMES, Body::default().str(a(1)?).raw(&super::unhex16(a(2)?)?).u64(group).str(&text).0))
             }
+            ("gk-store", 4) => Some((GK_STORE, Body::default().str(a(1)?).raw(&super::unhex16(a(2)?)?).raw(&a(3)?.parse::<u32>().ok()?.to_le_bytes()).0)),
             ("gk-load", 3) => Some((GK_LOAD, Body::default().str(a(1)?).raw(&super::unhex16(a(2)?)?).0)),
             ("record", 4) => Some((VK_RECORD, Body::default().str(a(1)?).str(a(2)?).raw(&super::unhex16(a(3)?)?).0)),
             _ => None,
@@ -267,6 +269,8 @@ pub mod arca {
             // The stick's name from its recovery slot, in hex (any bytes).
             // The names' MAC.
             GK_NAMES if body.len() == 32 => format!("ok {}", super::hex(body)),
+            // The copy's whole length, then this part in hex.
+            GK_STORE if body.len() > 4 => format!("ok {} {}", u32::from_le_bytes(body[..4].try_into().unwrap()), super::hex(&body[4..])),
             VK_ADOPT if body.is_empty() => "ok".into(),
             VK_ADOPT if body.len() <= 64 => format!("ok {}", super::hex(body)),
             _ => "status 255".into(),
@@ -321,6 +325,18 @@ pub struct Restore {
 /// in the way is an error.
 pub fn keep_envelope(dir: &std::fs::File, group: u64, envelope: &[u8]) -> std::io::Result<()> {
     keep_horreum_file(dir, &format!("{group}.key"), envelope)
+}
+
+/// Keep the person's Arca store copy (backup.md §15.13) as
+/// `.horreum/arca/<user>.store`: `arca` another of root's own 0700
+/// directories, the file written as the envelopes are.
+pub fn keep_store(dir: &std::fs::File, user: &str, bytes: &[u8]) -> std::io::Result<()> {
+    if user.is_empty() || user.len() > 32 || !user.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-' || c == b'.') || user.starts_with('.') {
+        return Err(std::io::Error::other("not a user name"));
+    }
+    let h = horreum_dir(dir, true)?;
+    let a = private_dir(&h, "arca", true)?;
+    keep_in(&a, &format!("{user}.store"), bytes)
 }
 
 /// Keep a group's folder names (`BACKUP_NAMES`, backup.md §15.10) as
@@ -393,11 +409,18 @@ pub fn read_names(dir: &std::fs::File, group: u64) -> std::io::Result<String> {
 /// `.horreum` under `dir`, made if `make`: root's own 0700 directory,
 /// opened without following a link.
 fn horreum_dir(dir: &std::fs::File, make: bool) -> std::io::Result<std::fs::File> {
+    private_dir(dir, ".horreum", make)
+}
+
+/// `name` under `dir`, made if `make`: root's own 0700 directory, opened
+/// without following a link.
+fn private_dir(dir: &std::fs::File, name: &str, make: bool) -> std::io::Result<std::fs::File> {
     use std::ffi::CString;
     use std::io::Error;
     use std::os::fd::{AsRawFd, FromRawFd};
     let last = || Error::last_os_error();
-    let name = CString::new(".horreum").unwrap();
+    let what = name.to_string();
+    let name = CString::new(name).map_err(Error::other)?;
     // SAFETY: `dir` is an open descriptor; `name` is NUL-terminated.
     if make && unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o700) } != 0 && Error::last_os_error().raw_os_error() != Some(libc::EEXIST) {
         return Err(last());
@@ -415,7 +438,7 @@ fn horreum_dir(dir: &std::fs::File, make: bool) -> std::io::Result<std::fs::File
         // SAFETY: geteuid takes nothing and cannot fail.
         let me = unsafe { libc::geteuid() };
         if meta.uid() != me || meta.mode() & 0o077 != 0 {
-            return Err(Error::other(".horreum is not root's own private directory"));
+            return Err(Error::other(format!("{what} is not root's own private directory")));
         }
     }
     Ok(h)
@@ -424,11 +447,15 @@ fn horreum_dir(dir: &std::fs::File, make: bool) -> std::io::Result<std::fs::File
 /// Write `file` in `.horreum` under `dir`: a fresh 0600 file written and
 /// synced, renamed over the old one, and the directory synced.
 fn keep_horreum_file(dir: &std::fs::File, file: &str, bytes: &[u8]) -> std::io::Result<()> {
+    keep_in(&horreum_dir(dir, true)?, file, bytes)
+}
+
+/// Write `file` in the open directory `h` the same way.
+fn keep_in(h: &std::fs::File, file: &str, bytes: &[u8]) -> std::io::Result<()> {
     use std::ffi::CString;
     use std::io::{Error, Write};
     use std::os::fd::{AsRawFd, FromRawFd};
     let last = || Error::last_os_error();
-    let h = horreum_dir(dir, true)?;
     let mut nonce = [0u8; 8];
     std::fs::File::open("/dev/urandom").and_then(|mut f| std::io::Read::read_exact(&mut f, &mut nonce))?;
     let tmp = CString::new(format!(".{file}.{}", hex(&nonce))).unwrap();
@@ -548,6 +575,29 @@ mod tests {
         assert!(read_names(&dir, 9).is_err());
         std::os::unix::fs::symlink(d.join(".horreum/7.key"), d.join(".horreum/10.names")).unwrap();
         assert!(read_names(&dir, 10).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_store_copy_is_kept_in_its_own_private_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile_dir();
+        let dir = std::fs::File::open(&d).unwrap();
+        keep_store(&dir, "alice", b"copy").unwrap();
+        keep_store(&dir, "alice", b"copy 2").unwrap();
+        assert_eq!(std::fs::read(d.join(".horreum/arca/alice.store")).unwrap(), b"copy 2");
+        assert_eq!(std::fs::metadata(d.join(".horreum/arca")).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(std::fs::metadata(d.join(".horreum/arca/alice.store")).unwrap().permissions().mode() & 0o777, 0o600);
+        for bad in ["", "../x", ".alice", "a/b"] {
+            assert!(keep_store(&dir, bad, b"x").is_err(), "{bad:?}");
+        }
+        std::fs::set_permissions(d.join(".horreum/arca"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(keep_store(&dir, "alice", b"x").is_err(), "a folder others can read");
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let (op, b) = arca::request(&s(&["gk-store", "alice", &hex(&[0xd1; 16]), "49152"]), "").unwrap();
+        assert_eq!((op, b), (arca::GK_STORE, arca::Body::default().str("alice").raw(&[0xd1; 16]).raw(&49152u32.to_le_bytes()).0));
+        assert_eq!(arca::answer(arca::GK_STORE, arca::OK, &[9, 0, 0, 0, 0xab]), "ok 9 ab");
+        assert_eq!(arca::answer(arca::GK_STORE, arca::OK, &[9, 0, 0, 0]), "status 255");
         let _ = std::fs::remove_dir_all(&d);
     }
 

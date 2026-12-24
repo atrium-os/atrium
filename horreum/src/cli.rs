@@ -309,6 +309,7 @@ mod tests {
             read_only: false,
             bytes: 2_000_000_000,
             free: 500_000_000,
+            passwords: None,
             personas: vec![PersonaStatus {
                 persona,
                 adopted: Some(true),

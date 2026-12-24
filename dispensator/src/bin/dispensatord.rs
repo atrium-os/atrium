@@ -775,6 +775,7 @@ mod run {
         Backup(atrium_media::Backup, bool),
         /// Keep or read a group's folder names on a backup disk (§15.10).
         BackupNames(atrium_media::BackupNames),
+        BackupStore(atrium_media::BackupStore),
     }
 
     /// The file manager's standing grant (§4.8): every served stick, whole,
@@ -1224,6 +1225,13 @@ mod run {
                 return (mstatus::NOT_ALLOWED, "only Backup keeps folder names".into());
             }
             self.ask(Req::BackupNames(n.clone()))
+        }
+
+        fn backup_store(&self, uid: u32, b: &atrium_media::BackupStore) -> (u8, String) {
+            if portcullis_peer::account_uid(dispensator::sealed::HORREUM_ACCOUNT).ok().flatten() != Some(uid) {
+                return (mstatus::NOT_ALLOWED, "only Backup keeps the passwords' copy".into());
+            }
+            self.ask(Req::BackupStore(b.clone()))
         }
 
         fn grant(&self, g: &atrium_media::Grant) -> (u8, String) {
@@ -2133,6 +2141,7 @@ mod run {
                     Req::RemoveCode(p) => self.remove_code(&p),
                     Req::Backup(b, stop) => self.backup(&b, stop),
                     Req::BackupNames(n) => self.backup_names(&n),
+                    Req::BackupStore(b) => self.backup_store(&b),
                     Req::Grant(g) => self.grant(&g),
                     Req::Revoke(jail) => {
                         self.standing.retain(|s| s.jail != jail);
@@ -3262,6 +3271,52 @@ mod run {
 
         /// A group's folder names on the session person's backup disk: kept
         /// (not on an older copy opened read-only), or read back.
+        /// The session person's Arca store copy for the disk (arcad's
+        /// GK_STORE, part by part), kept as `.horreum/arca/<user>.store`
+        /// (backup.md §15.13). Too large: refused, nothing kept.
+        fn backup_store(&mut self, b: &atrium_media::BackupStore) -> (u8, String) {
+            use dispensator::sealed::{hex, unhex};
+            use std::os::unix::fs::OpenOptionsExt;
+            const STORE_MAX: usize = 16 << 20;
+            let Session::Active { user, .. } = self.session.clone() else {
+                return (mstatus::NOT_ALLOWED, "no unlocked session".into());
+            };
+            let Some(t) = self.trusted.values().find(|t| t.backup && t.user == user && hex(&t.uuid) == b.disk).cloned() else {
+                return (mstatus::NOT_FOUND, "not an open backup disk of the session's".into());
+            };
+            if t.read_only {
+                return (mstatus::FAILED, "an older copy is read-only".into());
+            }
+            let mut blob: Vec<u8> = Vec::new();
+            loop {
+                let a = match vk_call(&["gk-store", &user, &b.disk, &blob.len().to_string()]) {
+                    Ok(a) => a,
+                    Err(st) => return (mstatus::FAILED, format!("passwords not copied: arcad refused (status {st})")),
+                };
+                let Some((total, part)) = a.split_once(' ').and_then(|(n, h)| Some((n.parse::<usize>().ok()?, unhex(h)?))) else {
+                    return (mstatus::FAILED, "passwords not copied: arcad's answer was not understood".into());
+                };
+                if total > STORE_MAX || part.is_empty() || blob.len() + part.len() > total {
+                    return (mstatus::FAILED, "passwords not copied: too large".into());
+                }
+                blob.extend_from_slice(&part);
+                if blob.len() == total {
+                    break;
+                }
+            }
+            let dir = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(&t.mnt) {
+                Ok(d) => d,
+                Err(e) => return (mstatus::FAILED, format!("{}: {e}", t.mnt)),
+            };
+            if jaild::ffi::fsid_of(&t.mnt).is_none() {
+                return (mstatus::FAILED, format!("{} is not mounted", t.mnt));
+            }
+            match dispensator::sealed::keep_store(&dir, &user, &blob) {
+                Ok(()) => (mstatus::OK, blob.len().to_string()),
+                Err(e) => (mstatus::FAILED, format!("passwords not copied: {e}")),
+            }
+        }
+
         fn backup_names(&mut self, n: &atrium_media::BackupNames) -> (u8, String) {
             use dispensator::sealed::hex;
             use std::os::unix::fs::OpenOptionsExt;

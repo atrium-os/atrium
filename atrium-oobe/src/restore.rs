@@ -150,6 +150,7 @@ pub trait RestoreArca {
     fn begin(&self, recovery: &[u8; 32], h: &DiskHeader) -> Result<(), ClientError>;
     fn envelope(&self, disk: &[u8; 16], group: u64, bytes: &[u8]) -> Result<(String, String), ClientError>;
     fn end(&self) -> Result<(), ClientError>;
+    fn store(&self, blob: &[u8]) -> Result<(u64, Vec<String>), ClientError>;
 }
 
 impl RestoreArca for SetupLink {
@@ -162,6 +163,9 @@ impl RestoreArca for SetupLink {
     fn end(&self) -> Result<(), ClientError> {
         SetupLink::end(self)
     }
+    fn store(&self, blob: &[u8]) -> Result<(u64, Vec<String>), ClientError> {
+        SetupLink::store(self, blob)
+    }
 }
 
 /// What arcad now holds for the restore.
@@ -172,6 +176,42 @@ pub struct Begun {
     /// Key files that didn't open with this card: another person's on a
     /// shared disk, or damaged.
     pub skipped: usize,
+    /// The person's passwords and keys (backup.md §15.13): when the copy
+    /// was made (Unix ns) and the personas that come back locked; None if
+    /// the disk has no copy, which setup says before the account is made.
+    pub store: Option<(u64, Vec<String>)>,
+}
+
+/// `.horreum/arca/<user>.store` under `root`, if there is one: the same
+/// rules as the key files (root's own folders, no links, a regular file,
+/// within arcad's cap).
+pub fn read_store_copy(root: &Path, owner: u32, user: &str) -> Result<Option<Vec<u8>>, String> {
+    let dir = root.join(".horreum").join("arca");
+    let m = match fs::symlink_metadata(&dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
+    };
+    if !m.is_dir() || m.uid() != owner || m.mode() & 0o077 != 0 {
+        return Err(format!("{} is not root's own folder", dir.display()));
+    }
+    let max = arcad::horreum::STORE_MAX as u64;
+    let p = dir.join(format!("{user}.store"));
+    let mut f = match fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&p) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", p.display())),
+    };
+    let fm = f.metadata().map_err(|e| format!("{}: {e}", p.display()))?;
+    if !fm.is_file() || fm.len() > max {
+        return Err(format!("{} is not a store copy", p.display()));
+    }
+    let mut b = Vec::with_capacity(fm.len() as usize);
+    f.by_ref().take(max + 1).read_to_end(&mut b).map_err(|e| format!("{}: {e}", p.display()))?;
+    if b.len() as u64 > max {
+        return Err(format!("{} is not a store copy", p.display()));
+    }
+    Ok(Some(b))
 }
 
 fn refused(what: &str, e: ClientError) -> String {
@@ -243,13 +283,25 @@ pub fn begin_restore(
     drop(key);
     let r = (|| {
         let dir = ops.mount_ro(dev).map_err(|e| format!("mounting {}: {e}", dev.display()))?;
-        let found = read_envelopes(&dir, ops.owner());
+        let r = hand_over(&dir, &h, user, ops, arca);
         ops.unmount(&dir);
-        let found = found?;
+        r
+    })();
+    if r.is_err() {
+        let _ = arca.end();
+    }
+    r
+}
+
+/// Steps 3 and 4 on the mounted disk: each key file, then the person's
+/// store copy.
+fn hand_over(dir: &Path, h: &DiskHeader, user: &str, ops: &dyn RestoreOps, arca: &dyn RestoreArca) -> Result<Begun, String> {
+    {
+        let found = read_envelopes(dir, ops.owner())?;
         if found.is_empty() {
             return Err("the disk holds no one's keys for a new computer".to_string());
         }
-        let mut begun = Begun { user: String::new(), personas: Vec::new(), skipped: 0 };
+        let mut begun = Begun { user: String::new(), personas: Vec::new(), skipped: 0, store: None };
         let mut seen = BTreeSet::new();
         for (group, bytes) in found {
             match arca.envelope(&h.uuid, group, &bytes) {
@@ -277,12 +329,11 @@ pub fn begin_restore(
         if begun.user != user {
             return Err(format!("the disk's backups are {}'s, and this computer is being set up for {user}", begun.user));
         }
+        if let Some(blob) = read_store_copy(dir, ops.owner(), user)? {
+            begun.store = Some(arca.store(&blob).map_err(|e| refused("passwords and keys", e))?);
+        }
         Ok(begun)
-    })();
-    if r.is_err() {
-        let _ = arca.end();
     }
-    r
 }
 
 /// The real machine (FreeBSD; root).
@@ -398,7 +449,11 @@ pub fn run_restore_begin_cli(
     let cfg = read_oobe_pending(oobe_file).map_err(|e| format!("read oobe-pending {}: {e}", oobe_file.display()))?;
     let code = SecretString(read_secret_file(recovery_file, MAX_RECOVERY_FILE_BYTES, true)?);
     let b = begin_restore(dev, code.as_str().trim(), &cfg.username, ops, arca)?;
-    println!("RESTORE_BEGUN user={} personas={} skipped={}", b.user, b.personas.join(","), b.skipped);
+    println!("RESTORE_BEGUN user={} personas={} skipped={} store={}", b.user, b.personas.join(","), b.skipped,
+        b.store.as_ref().map(|(made, locked)| format!("{made}{}", if locked.is_empty() { String::new() } else { format!(" locked={}", locked.join(",")) })).unwrap_or_else(|| "none".into()));
+    if b.store.is_none() {
+        eprintln!("atrium-oobe: the disk has no copy of {}'s passwords and keys: the account starts with none", b.user);
+    }
     if b.skipped > 0 {
         eprintln!("atrium-oobe: {} key files on the disk didn't open with this recovery key: another person's, or damaged", b.skipped);
     }
@@ -525,6 +580,13 @@ mod tests {
             *self.ended.borrow_mut() += 1;
             Ok(())
         }
+        fn store(&self, blob: &[u8]) -> Result<(u64, Vec<String>), ClientError> {
+            if blob == b"bad" {
+                return Err(ClientError::Refused(status::WRONG_ROOT));
+            }
+            assert_eq!(blob, b"alice's store");
+            Ok((5, vec!["work".into()]))
+        }
     }
 
     fn disk(groups: &[u64]) -> (tempfile::TempDir, Ops) {
@@ -548,9 +610,36 @@ mod tests {
         let (_d, ops) = disk(&[7, 8, 9]);
         let arca = Arca { owners: vec![(7, Some(("alice", "personal"))), (8, None), (9, Some(("alice", "work")))], ..Default::default() };
         let b = begin_restore(Path::new("/dev/da0"), &code(), "alice", &ops, &arca).unwrap();
-        assert_eq!(b, Begun { user: "alice".into(), personas: vec!["personal".into(), "work".into()], skipped: 1 });
+        assert_eq!(b, Begun { user: "alice".into(), personas: vec!["personal".into(), "work".into()], skipped: 1, store: None });
         assert_eq!(*ops.mounted.borrow(), 0, "unmounted again");
         assert_eq!(*arca.ended.borrow(), 0, "held for the account's V_CREATE");
+    }
+
+    #[test]
+    fn the_persons_store_copy_goes_to_arcad_and_a_bad_one_ends_the_restore() {
+        use std::os::unix::fs::PermissionsExt;
+        let (d, ops) = disk(&[7]);
+        let a = d.path().join(".horreum/arca");
+        fs::create_dir(&a).unwrap();
+        fs::set_permissions(&a, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(a.join("alice.store"), b"alice's store").unwrap();
+        fs::write(a.join("bob.store"), b"bad").unwrap();
+        let arca = Arca { owners: vec![(7, Some(("alice", "personal")))], ..Default::default() };
+        let b = begin_restore(Path::new("/dev/da0"), &code(), "alice", &ops, &arca).unwrap();
+        assert_eq!(b.store, Some((5, vec!["work".to_string()])));
+        assert_eq!(*ops.mounted.borrow(), 0);
+        // A copy arcad refuses ends the restore, the disk unmounted.
+        fs::write(a.join("alice.store"), b"bad").unwrap();
+        assert!(begin_restore(Path::new("/dev/da0"), &code(), "alice", &ops, &arca).unwrap_err().contains("passwords and keys"));
+        assert_eq!((*arca.ended.borrow(), *ops.mounted.borrow()), (1, 0));
+        // A folder others can read is not trusted.
+        fs::set_permissions(&a, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(read_store_copy(d.path(), ops.owner(), "alice").is_err());
+        // A link in the file's place is refused.
+        fs::set_permissions(&a, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_file(a.join("alice.store")).unwrap();
+        std::os::unix::fs::symlink(a.join("bob.store"), a.join("alice.store")).unwrap();
+        assert!(read_store_copy(d.path(), ops.owner(), "alice").is_err());
     }
 
     #[test]

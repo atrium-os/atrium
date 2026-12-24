@@ -217,6 +217,7 @@ fn worker(s: &Shared) {
             }
         }
         let due = s.svc.lock().map(|svc| svc.due(now)).unwrap_or_default();
+        let mut copied = std::collections::BTreeSet::new();
         for (disk, p) in due {
             let Some(job) = s.svc.lock().ok().and_then(|mut svc| svc.begin(disk, &p, now)) else { continue };
             let out = match kernel::open() {
@@ -226,10 +227,16 @@ fn worker(s: &Shared) {
                     ..Default::default()
                 },
             };
+            if out.error.is_none() {
+                copied.insert(disk);
+            }
             if let Ok(mut svc) = s.svc.lock() {
                 svc.finish(&job, out);
             }
             keep_names(s, disk, &p);
+        }
+        for disk in copied {
+            keep_store(s, disk);
         }
         read_names(s);
         // Until the next copy, the next look at the sources, or a kick.
@@ -275,6 +282,26 @@ fn read_names(s: &Shared) {
                 svc.set_offer(disk, p, &plan);
             }
         }
+    }
+}
+
+/// After a copy pass that copied to `disk`, the person's passwords and
+/// keys kept on it (dispensatord asks arcad, backup.md §15.13). Not while a
+/// persona waits for its restore: the store here is still the new one.
+fn keep_store(s: &Shared, disk: [u8; 16]) {
+    if s.svc.lock().map(|svc| !svc.pending().is_empty()).unwrap_or(true) {
+        return;
+    }
+    let ask = atrium_media::BackupStore { disk: horreum::service::disk_name(&disk) };
+    let note = match atrium_media::client::backup_store(&s.paths.media, &ask) {
+        Ok(_) => None,
+        Err((_, e)) => {
+            eprintln!("horreumd: passwords and keys not copied to {}: {e}", ask.disk);
+            Some(e)
+        }
+    };
+    if let Ok(mut svc) = s.svc.lock() {
+        svc.set_passwords(disk, note);
     }
 }
 

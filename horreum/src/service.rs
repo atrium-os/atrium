@@ -201,6 +201,8 @@ struct Disk {
     names: BTreeMap<u64, Vec<(Folder, String)>>,
     /// A restored persona's offer on this disk, for the status.
     offers: BTreeMap<Persona, (Vec<FolderStatus>, Vec<String>)>,
+    /// Why the store copy wasn't kept at the last try.
+    passwords: Option<String>,
 }
 
 /// horreumd's state, all in memory.
@@ -411,6 +413,7 @@ impl Service {
                 read_only: d.read_only,
                 bytes: d.bytes,
                 free: d.free,
+                passwords: d.passwords.clone(),
                 personas: self
                     .sources
                     .iter()
@@ -540,6 +543,13 @@ impl Service {
     /// It ended, however it ended.
     pub fn end_home(&mut self, p: &Persona) {
         self.homing.retain(|x| x != p);
+    }
+
+    /// The store copy's outcome on `disk` (None: kept).
+    pub fn set_passwords(&mut self, disk: [u8; 16], note: Option<String>) {
+        if let Some(d) = self.disks.get_mut(&disk) {
+            d.passwords = note;
+        }
     }
 
     /// The personas waiting for their files.
