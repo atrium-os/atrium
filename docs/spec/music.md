@@ -339,7 +339,7 @@ and each path name by itself, goes through `atrium_shown::shown`.
 `recipes/org.atrium.music/recipe.toml` builds `atrium-music`,
 `atrium-music-worker` and `music` (needs `c-dev` for libopus/libvorbis).
 
-## 18. M6 the VM check (written 2026-12-24, not yet run)
+## 18. M6 the VM check (passed 2026-12-24)
 
 `scripts/vm-music-check.sh` (28 checks) runs Music from alice's grant in its
 own jail on a headless frescod, with the real lyrad (`LYRA_DUMP`) and
@@ -357,3 +357,15 @@ Review of M4-M6 (2026-12-24) also added host tests: transport, rows and the
 palette with no songs or every song refused ask for nothing to play
 (`tests/ui.rs`, `play.rs`), and hostile index lines between good ones cost
 only themselves (`library.rs`).
+
+Run on the Ubuntu box (amd64 KVM, 2026-12-24) after `vm-automount-check.sh`
+(0 failed): 28 ok, 0 failed on run5. The runs before it fixed the check, not
+Music: the box has no ffmpeg, so `scripts/lib/music-songs.py` makes the same
+songs with GStreamer; choragusd exits unless every one of its socket
+directories exists, so the check makes them all (as `lyra-service.sh` does)
+and makes sure it is still running; lyrad's and choragusd's `daemon(8)` held
+the setup's ssh open, so they run with `-f`; alice's policy folder is 0755,
+as portcullisd makes it, or choragusd (as `_choragus`) can't read her audio
+grant and refuses Music; the worker is looked for while a song plays too,
+since a fast host reads four tags before the first look; and the pause lands
+1 s into Alpha, so a second Space finds Alpha still playing.

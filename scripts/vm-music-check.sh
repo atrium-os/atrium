@@ -12,7 +12,11 @@
 #   VMDIR=~/atrium-vm-amd64-apps sh scripts/vm-music-check.sh [out-dir]
 #   sh scripts/cloud-vm.sh down
 #
-# alice's Music holds three songs made by ffmpeg: "Alpha" (FLAC, 440 Hz)
+# The sysroot needs the /usr/local copy of opus, libvorbis and libogg (as for
+# scripts/hospes-h3-vm.sh) for Music's worker.
+#
+# alice's Music holds three songs made by ffmpeg (or, on a host without it,
+# GStreamer: scripts/lib/music-songs.py): "Alpha" (FLAC, 440 Hz)
 # and "Bravo" (MP3, 660 Hz), both 44.1 kHz on the album "First" by "The
 # Band", and "Charlie" (Ogg Opus, 880 Hz, 48 kHz) on "Second"; a file that
 # only looks like an MP3; and a link to /etc/master.passwd. Checks:
@@ -57,7 +61,7 @@ die() { logs; gate_abort "$1"; }
 mkdir -p "$OUT"
 rm -f "${OUT:?}"/*.png "${OUT:?}"/mix.raw "${OUT:?}"/mix2.raw
 
-command -v ffmpeg >/dev/null || die "the host needs ffmpeg"
+command -v ffmpeg >/dev/null || python3 -I -c 'import gi; gi.require_version("Gst", "1.0")' 2>/dev/null || die "the host needs ffmpeg, or GStreamer with PyGObject"
 V 'test -x /root/am/atrium-portcullisd-jclient && id alice >/dev/null' || die "run vm-automount-check.sh first"
 V 'pgrep -qf atrium-jaild || service atrium-jaild start; sleep 2; pgrep -qf atrium-jaild' >/dev/null 2>&1 || die "jaild is not running"
 V "kldload -n snd_hda; for i in 1 2 3 4 5 6 7 8 9 10; do [ -e /dev/dsp0 ] && break; sleep 1; done; test -e /dev/dsp0" || die "no /dev/dsp0: boot with VAAHANA_EXTRA=\"--xhci --hda none\""
@@ -68,9 +72,13 @@ sleep 3
 echo "=== the songs"
 SD=$(mktemp -d)
 [ -d "$SD" ] || die "no temporary folder"
-ffmpeg -loglevel error -y -f lavfi -i "sine=frequency=440:sample_rate=44100:duration=3" -ac 2 -c:a flac -metadata title=Alpha -metadata artist="The Band" -metadata album=First -metadata track=1 -metadata date=2020 "$SD/alpha.flac" &&
-ffmpeg -loglevel error -y -f lavfi -i "sine=frequency=660:sample_rate=44100:duration=3" -ac 2 -c:a libmp3lame -b:a 192k -id3v2_version 3 -metadata title=Bravo -metadata artist="The Band" -metadata album=First -metadata track=2 -metadata date=2020 "$SD/bravo.mp3" &&
-ffmpeg -loglevel error -y -f lavfi -i "sine=frequency=880:sample_rate=48000:duration=3" -ac 2 -c:a libopus -b:a 96k -metadata title=Charlie -metadata artist="The Band" -metadata album=Second -metadata track=1 "$SD/charlie.opus" || die "ffmpeg"
+if command -v ffmpeg >/dev/null; then
+    ffmpeg -loglevel error -y -f lavfi -i "sine=frequency=440:sample_rate=44100:duration=3" -ac 2 -c:a flac -metadata title=Alpha -metadata artist="The Band" -metadata album=First -metadata track=1 -metadata date=2020 "$SD/alpha.flac" &&
+    ffmpeg -loglevel error -y -f lavfi -i "sine=frequency=660:sample_rate=44100:duration=3" -ac 2 -c:a libmp3lame -b:a 192k -id3v2_version 3 -metadata title=Bravo -metadata artist="The Band" -metadata album=First -metadata track=2 -metadata date=2020 "$SD/bravo.mp3" &&
+    ffmpeg -loglevel error -y -f lavfi -i "sine=frequency=880:sample_rate=48000:duration=3" -ac 2 -c:a libopus -b:a 96k -metadata title=Charlie -metadata artist="The Band" -metadata album=Second -metadata track=1 "$SD/charlie.opus" || die "ffmpeg"
+else
+    python3 -I "$ROOT/scripts/lib/music-songs.py" "$SD" || die "GStreamer"
+fi
 python3 -I -c 'import sys; open(sys.argv[1], "wb").write(b"ID3\x03\x00\x00\x00\x00\x00\x0a" + bytes(10) + b"\xff\xfb" * 30000)' "$SD/evil.mp3"
 ok "three songs (FLAC, MP3, Opus), a hostile file, and a link to come"
 
@@ -130,7 +138,9 @@ opifex uninstall org.atrium.music >/dev/null 2>&1 || true
 cd $B
 sh music-bundle.sh $B/atrium-music $B/atrium-music-worker $B/music $B/atrium.toml /root/mus-key.pem /usr/local/bin/opifex >/dev/null
 # alice allows Music (her Music folder) as on the install sheet.
-install -d -o alice -m 0700 /var/db/atrium/alice; chown alice /var/db/atrium/alice
+# Her policy dir as portcullisd makes it (0755, policy.toml 0644): choragusd,
+# as _choragus, reads her audio grant there.
+install -d -o alice -m 0755 /var/db/atrium/alice; chown alice /var/db/atrium/alice; chmod 0755 /var/db/atrium/alice
 chown alice /var/db/atrium/alice/policy.toml 2>/dev/null || true
 su -m alice -c 'portcullis policy revoke org.atrium.music' >/dev/null 2>&1 || true
 su -m alice -c 'portcullis policy grant org.atrium.music' >/dev/null
@@ -152,15 +162,21 @@ install -d -m 0755 /atrium/sockets/forum-status
 id _lyra >/dev/null 2>&1 || pw useradd _lyra -u 65016 -d /nonexistent -s /usr/sbin/nologin
 id _choragus >/dev/null 2>&1 || pw useradd _choragus -u 65017 -d /nonexistent -s /usr/sbin/nologin
 install -d -o _lyra -g _choragus -m 0750 /atrium/sockets/lyrad
-install -d -o _choragus -m 0755 /atrium/sockets/audio
+# choragusd binds one socket per audio capability and exits if a directory
+# is missing (scripts/lyra-service.sh).
+for d in audio audio-capture audio-monitor audio-control media-control audio-device audio-attribution audio-gamemode; do
+    install -d -o _choragus -g _choragus -m 0755 /atrium/sockets/\$d
+done
 rm -rf /var/db/choragus; install -d -o _choragus -g _choragus -m 0700 /var/db/choragus
 rm -f $DUMP; install -o _lyra -m 0644 /dev/null $DUMP
 chmod 666 /dev/dsp0
-daemon -u _lyra -o $T/lyrad.log -t mus-lyrad env LYRA_DUMP=$DUMP /usr/local/bin/lyrad --serve </dev/null
+daemon -f -u _lyra -o $T/lyrad.log -t mus-lyrad env LYRA_DUMP=$DUMP /usr/local/bin/lyrad --serve </dev/null
 for i in \$(seq 1 20); do [ -S /atrium/sockets/lyrad/lyrad.sock ] && break; sleep 1; done
-daemon -u _choragus -o $T/choragusd.log -t mus-choragusd /usr/local/bin/choragusd --serve </dev/null
+daemon -f -u _choragus -o $T/choragusd.log -t mus-choragusd /usr/local/bin/choragusd --serve </dev/null
 for i in \$(seq 1 20); do [ -S /atrium/sockets/audio/audio.sock ] && break; sleep 1; done
 test -S /atrium/sockets/audio/audio.sock
+# It binds audio/ first: still running means it bound all of them.
+sleep 2; pgrep -qx choragusd
 mkdir -p /atrium/sockets/portcullis /atrium/sockets/fresco; rm -f $PSOCK /atrium/sockets/fresco/fresco.sock; chmod 755 /atrium/sockets/fresco
 : > $PLOG
 PORTCULLISD_FRESCO_ACTIVATION=$T/activation.sock daemon -f -o $PLOG /usr/local/bin/portcullisd --socket $PSOCK
@@ -206,13 +222,17 @@ PID=$(V "pgrep -x atrium-music | head -1")
 PJ=$(V "ps -o jid= -p $PID" | tr -d ' '); PU=$(V "ps -o uid= -p $PID" | tr -d ' ')
 PROOT=$(V "jls -j $PJ path" 2>/dev/null); ALICE=$(V "id -u alice")
 case "$PU" in ''|0|"$ALICE") bad "Music's uid [$PU] jail [$PJ]" ;; *) ok "in jail $PJ as its own uid ($PU)" ;; esac
-# A worker while the tags are read: capability mode (procstat -s flag C), Music's uid.
-i=0; WP=""; while [ $i -lt 60 ] && [ -z "$WP" ]; do WP=$(V "pgrep -x atrium-music-worker | head -1"); [ -z "$WP" ] && sleep 0.5; i=$((i+1)); done
-if [ -n "$WP" ]; then
+# A worker: capability mode (procstat -s flag C), Music's uid. Seen while
+# the tags are read, or else (a fast host reads 4 tags before the first
+# look) while a song plays.
+worker() {
+    i=0; WP=""; while [ $i -lt "$1" ] && [ -z "$WP" ]; do WP=$(V "pgrep -x atrium-music-worker | head -1"); [ -z "$WP" ] && sleep 0.5; i=$((i+1)); done
+    [ -n "$WP" ] || return 1
     WS=$(V "procstat -s $WP" | awk 'NR > 1')
     WU=$(V "ps -o uid= -p $WP" | tr -d ' ')
-    echo "$WS" | awk '{print $(NF-1)}' | grep -q C && [ "$WU" = "$PU" ] && ok "a worker in capability mode as Music's uid ($WS)" || bad "the worker: uid [$WU] procstat [$WS]"
-else bad "no worker seen while the tags were read"; fi
+    echo "$WS" | awk '{print $(NF-1)}' | grep -q C && [ "$WU" = "$PU" ] && ok "a worker in capability mode as Music's uid ($2; $WS)" || bad "the worker ($2): uid [$WU] procstat [$WS]"
+}
+WLATE=0; worker 60 "reading tags" || WLATE=1
 HM=$(V "mount -p | awk -v r=$PROOT/ 'index(\$2, r)==1 && \$1 ~ \"^(/usr)?/home/\"'")
 check "its jail's only mount from /home is alice's Music" "$M $PROOT/atrium/home/Music" "$(echo "$HM" | awk '{print $1, $2}' | tr '\n' ';' | sed 's/;$//')"
 echo "$HM" | awk '{print $4}' | tr ',' '\n' | grep -qx ro && ok "read-only ($(echo "$HM" | awk '{print $4}'))" || bad "the mount's options: $(echo "$HM" | awk '{print $4}')"
@@ -239,7 +259,8 @@ D0=$(V "stat -f %z $DUMP")
 # Songs by title: row 0 is Alpha (44 pt rows under the 38 pt header).
 press $(( PX + 200 )) $(( PY + 38 + 22 ))
 logwait $T/choragusd.log "org.atrium.music" 20 && ok "choragusd: Music connected ($(V "grep org.atrium.music $T/choragusd.log | head -1" | cut -c1-100))" || bad "choragusd never saw Music: $(V "tail -3 $T/choragusd.log" | tr '\n' ';')"
-sleep 12
+if [ "$WLATE" = 1 ]; then worker 10 "playing" || bad "no worker seen while the tags were read or a song played"; fi
+sleep 10
 shot 1 music-1-playing
 V "cp $DUMP $T/mix.raw; chmod 644 $T/mix.raw"; get $T/mix.raw "$OUT/mix.raw" || bad "the dump"
 # The tones in lyrad's dump from the click on, split where lyrad reopened
@@ -254,7 +275,9 @@ for n in order "in tune" whole gapless; do
 done
 
 echo "=== pause"
-press $(( PX + 200 )) $(( PY + 38 + 22 )); sleep 2
+# Alpha again, paused about 1 s in (it is 3 s long), so a second Space
+# finds Alpha with about 2 s to go: no GAP sleep after either input.
+GAP=0 press $(( PX + 200 )) $(( PY + 38 + 22 )); sleep 1
 key 0x2C                                     # Space
 sleep 2
 Q0=$(V "stat -f %z $DUMP"); sleep 3; Q1=$(V "stat -f %z $DUMP")
@@ -265,7 +288,7 @@ V "cp $DUMP $T/mix2.raw; chmod 644 $T/mix2.raw"; get $T/mix2.raw "$OUT/mix2.raw"
 check "Music is still running while paused" "$PID" "$(V "pgrep -x atrium-music | head -1")"
 check "paused: the device gets silence" "loud 0" "$(python3 -I "$ROOT/scripts/lib/music-tones.py" "$OUT/mix2.raw" "$OUT/lyrad.log" "$Q0" "$Q1" 2>&1 | grep '^loud')"
 shot 1 music-2-paused
-key 0x2C                                     # Space again: Alpha goes on
+GAP=0 key 0x2C                               # Space again: Alpha goes on
 sleep 1; R0=$(V "stat -f %z $DUMP"); sleep 2
 V "cp $DUMP $T/mix3.raw; chmod 644 $T/mix3.raw"; get $T/mix3.raw "$OUT/mix3.raw"; get $T/lyrad.log "$OUT/lyrad.log"
 RT=$(python3 -I "$ROOT/scripts/lib/music-tones.py" "$OUT/mix3.raw" "$OUT/lyrad.log" "$R0" 2>&1)
