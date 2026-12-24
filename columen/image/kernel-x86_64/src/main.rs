@@ -1836,6 +1836,18 @@ fn finish(local: &mut Local) -> ! {
             counts
         })
     };
+    // How many interrupts of a timer came before the count it was
+    // set for: none, unless a timer runs at another rate than the
+    // kernel measured.
+    #[cfg(feature = "test")]
+    let early = {
+        let cores = u32::try_from(local.facts.processors).unwrap_or(u32::MAX);
+        local.lock().ok().map(|shared| {
+            (0..cores).fold(0u64, |sum, core| {
+                sum.saturating_add(shared.booted.kernel.early(core).unwrap_or(u64::MAX))
+            })
+        })
+    };
     #[cfg(feature = "test")]
     {
         use columen_hal::paging::{CALL_PAGES, PAGE, STACK_FILL};
@@ -1887,6 +1899,11 @@ fn finish(local: &mut Local) -> ! {
                 serial.text(";");
             }
             serial.text(" no more\n");
+        }
+        if let Some(early) = early {
+            serial.text("columen: TEST ");
+            serial.decimal(early);
+            serial.text(" interrupts of a timer came before the count it was set for\n");
         }
     }
     serial.text("columen: the first program left the core\n");

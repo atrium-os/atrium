@@ -216,6 +216,15 @@ impl<M: Mem> Kernel<M> {
             .checked_sub(1))
     }
 
+    /// How many interrupts of the core's timer came before every
+    /// count the timer had been set for since it last fired.
+    ///
+    /// # Errors
+    /// A fault if there is no such core.
+    pub fn early(&self, core: u32) -> Result<u64, Fault> {
+        self.block_word(self.block(core)?, cb::EARLY)
+    }
+
     fn timer_insert(&mut self, core: u32, t: Header) -> Result<(), Fault> {
         let block = self.block(core)?;
         let mut timers = Timers { k: self, block };
@@ -329,6 +338,13 @@ impl<M: Mem> Kernel<M> {
                 // call for the others, sets its timer when it leaves.
                 if armed != want && !self.has_record(block)? {
                     self.set_block_word(block, cb::ARMED, want)?;
+                    // An interrupt of a timer set earlier may be on
+                    // its way still: the earliest it was set for
+                    // since it fired is what "early" is judged by.
+                    let floor = self.block_word(block, cb::FLOOR)?;
+                    if want != 0 && (floor == 0 || want < floor) {
+                        self.set_block_word(block, cb::FLOOR, want)?;
+                    }
                     hw.timer(core, want.checked_sub(1));
                 }
             } else if want != 0 && (armed == 0 || want < armed) {
@@ -358,7 +374,16 @@ impl<M: Mem> Kernel<M> {
     /// not verify.
     pub fn expire<H: Hardware>(&mut self, core: u32, hw: &mut H) -> Result<u8, Fault> {
         let own = self.entered(core)?;
-        // It has fired: it fires again only when it is set.
+        // It has fired: it fires again only when it is set. Before
+        // every count it was set for is early, and is counted: a
+        // timer that runs at another rate than the kernel was told
+        // shows here (review finding C-T-9).
+        let floor = self.block_word(own, cb::FLOOR)?;
+        if floor.checked_sub(1).is_some_and(|first| self.time < first) {
+            let early = self.block_word(own, cb::EARLY)?.saturating_add(1);
+            self.set_block_word(own, cb::EARLY, early)?;
+        }
+        self.set_block_word(own, cb::FLOOR, 0)?;
         self.set_block_word(own, cb::ARMED, 0)?;
         let mut ended = 0u8;
         while ended < MOST_EXPIRED {

@@ -4102,6 +4102,17 @@ Review of 2de36fe (no High). Asked for and built:
     but is the sum bounded by the handling time?), and the
     reviewer's owed count of timer interrupts with nothing due,
     which now has fires that are meant.
+  - **The count owed for C-T-9 (mine, 2026-12-25; not reviewed).**
+    As the reviewer asked: timer interrupts that come before
+    the count they were set for, for each core (`Kernel::early`),
+    said by the test image, nought wanted by the boot test in
+    every image. The plant it named (keep the lowest rate) is
+    NOT found: the count stays nought, because rates within one
+    part in 1024 are early by less than the entry takes. Half
+    the rate is found (8 early, three tests fail). So the count
+    is a control for a wrong rate, not for the spread; the
+    spread's direction rests on the reading of `once_measured`
+    and the hal test of `once_rate` alone.
   - **Review of aa2455e (reviewer, 2026-12-25; no High).** C-T-9
     closed apart from the owed count and plant. The long hold of
     the first measured group is cleared as no regression. Asked:

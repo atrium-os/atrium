@@ -25,7 +25,7 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin columen-smoke 169
+gate_begin columen-smoke 171
 
 ACCEL="${COLUMEN_ACCEL:-}"
 if [ -z "$ACCEL" ]; then
@@ -287,6 +287,8 @@ check "the kernel says how threads get a core" 1,1 \
 # took away in between.
 check "time without an end is counted for each core, and only the program's own is left" 1 \
     "$(has '^columen: TEST time without an end is in 1 on core 0; no more$')"
+check "no interrupt of a timer came before the count it was set for" 1 \
+    "$(has '^columen: TEST 0 interrupts of a timer came before the count it was set for$')"
 a="$(where '^columen: TEST core 1 runs a thread from its queue$')"
 b="$(where '^COLUMEN-TEST second-core-runs ok$')"
 c="$(where '^columen: TEST core 1 runs no thread any more, and waits$')"
@@ -581,6 +583,10 @@ check "the waits with a deadline end by it, on this core and on another" 1,1,1 \
 check "a thread that never yields loses its core by it, on this core and on another" 1,1 \
     "$(has '^COLUMEN-TEST budget-ends ok$'),$(has '^COLUMEN-TEST other-core-budget ok$')"
 check "nothing of the program failed" 0,1 "$(has 'FAILED'),$(has '^COLUMEN-TEST last-call ok$')"
+# The rate the boot measured is the timer's: a timer that counts
+# faster than the kernel believes interrupts early (C-T-9).
+check "no interrupt of the timer that counts down came before the count it was set for" 1 \
+    "$(has '^columen: TEST 0 interrupts of a timer came before the count it was set for$')"
 check "and the machine did not stop" 0 "$(has '^columen: STOP')"
 
 # A core that keeps the kernel's lock: the last processor takes it
