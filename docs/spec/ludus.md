@@ -704,9 +704,11 @@ miscounted as four tests not run; it now accepts a result on a later line.
 2026-12-24, a cloud container with no GPU: the renderer runs on
 `atrium-vk-icd` with `aqueduct-gpu-host --backend tier2`, the CPU
 rasterizer, and the M1 gate passes **9 of 9** there
-(`sh scripts/ludus-cpu-driver-check.sh`, 4 checks; it builds the host,
+(`sh scripts/ludus-cpu-driver-check.sh`; it builds the host,
 driver and shader compiler, starts the host on a private socket and makes
-that driver the only one the loader sees). The comparison counts are those
+that driver the only one the loader sees). The M2 gate (the runtime, the
+yard game and its worker) passes there too, **15 of 15**; the script runs
+both, 5 checks. The comparison counts are those
 of llvmpipe and the R9700 to within a pixel or two: visibility 17, 2 and 5
 of about 250,000 to 340,000 covered pixels (worst 0.0018%); lighting 9, 172
 and 299 (worst 0.088%); textured 4. The worker carries 300 versions with
