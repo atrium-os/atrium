@@ -386,12 +386,15 @@ pub enum KernelCall {
     Reply {
         reply: SlotRef,
         item: Option<SlotRef>,
+        /// Whether the answer has more words than registers hold.
+        long: bool,
     },
     /// The `Send` trap as the kernel has it: to a receiver that waits,
     /// or not at all.
     SendNow {
         via: SlotRef,
         budget: u32,
+        long: bool,
     },
     /// The `Signal` trap: the capability's bits to its notification,
     /// and the thread waiting there woken. One step, never put off.
@@ -415,6 +418,7 @@ pub enum KernelCall {
         via: SlotAddr,
         deadline: u64,
         budget: u32,
+        long: bool,
     },
     /// The `Recv` trap with a deadline, by the thread the core runs,
     /// taking no capability: nought only looks.
@@ -1834,11 +1838,16 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 let slots = slots.get(..count).ok_or(Error::Internal)?;
                 caps.recv_at(receiver, at, reply, slots, Accept::ANY, budget)
             }
-            KernelCall::Reply { reply, item } => {
+            KernelCall::Reply { reply, item, long } => {
                 let item = item.map(|slot| (slot, Give::Copy(Rights::ALL)));
-                done(caps.reply(reply, item.as_slice()).map(|_| ()))
+                // A long answer is a thread's: it comes from a buffer.
+                let from = long.then(|| by.ok_or(Error::NotConfigured)).transpose()?;
+                done(caps.reply_from(from, reply, item.as_slice()).map(|_| ()))
             }
-            KernelCall::SendNow { via, budget } => caps.send_now(via, &[], budget),
+            KernelCall::SendNow { via, budget, long } => {
+                let from = long.then(|| by.ok_or(Error::NotConfigured)).transpose()?;
+                caps.send_from(from, via, &[], budget)
+            }
             KernelCall::Signal { via } => done(caps.signal(via).map(|_| ())),
             KernelCall::Wait { at } => {
                 let waiter = by.ok_or(Error::NotConfigured)?;
@@ -1852,9 +1861,11 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 via,
                 deadline,
                 budget,
+                long,
             } => {
                 let caller = by.ok_or(Error::NotConfigured)?;
-                caps.call_until(caller, via, &[], (&[], Accept::ANY), budget, deadline)
+                let sent = (deadline, long);
+                caps.call_with(caller, via, &[], (&[], Accept::ANY), budget, sent)
             }
             KernelCall::RecvUntil {
                 at,

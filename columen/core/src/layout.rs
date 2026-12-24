@@ -423,6 +423,9 @@ pub(crate) mod thread {
     /// that travel in registers.
     pub(crate) const MESSAGE_INFO: u64 = 93;
     pub(crate) const MESSAGE_THERE: Field = flag(63);
+    /// In that header, as the ABI has it: how many words the message
+    /// has, those in registers included.
+    pub(crate) const MESSAGE_COUNT: Field = Field::new(16, 8);
     pub(crate) const MESSAGE: u64 = 94;
     const _: () = assert!(SCHED == 4 * SLOT_WORDS && REVOKING < STARTED);
     const _: () = assert!(
