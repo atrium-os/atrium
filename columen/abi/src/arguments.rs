@@ -218,7 +218,10 @@ pub const LAYOUTS: &[Layout] = &[
     not_yet(Method::ThreadConfigure),
     row(Method::ThreadSetSpace, Use, &[Slot(Use)]),
     row(Method::ThreadSetIpcBuffer, Use, &[Slot(Use)]),
-    not_yet(Method::ThreadSetFaultEndpoint),
+    // The address, from the thread's own root CNode, of the endpoint
+    // capability its faults are reported through, or all ones for
+    // none. It is kept as a number and looked up at each fault.
+    row(Method::ThreadSetFaultEndpoint, Use, &[Value]),
     not_yet(Method::ThreadSetTimeoutEndpoint),
     not_yet(Method::ThreadSetPriority),
     row(Method::ThreadBindSchedContext, Use, &[Slot(Use)]),

@@ -1752,18 +1752,30 @@ fn user(
         Ok(Went::Idle) => gone(local, shared, serial),
         Ok(Went::Back) => {}
         Ok(Went::Fault(why)) => {
-            // Faults are no messages yet and nobody would hear of
-            // one: only a test image's program, which said it would
-            // make it, goes on.
+            // A test image's program that said it would make the
+            // fault goes on where it said. Any other fault is
+            // reported where the thread's faults go, or stops the
+            // thread; the first program's own thread with nobody to
+            // hear of it leaves nothing to go on with.
             #[cfg(feature = "test")]
             let goes_on = test::resume(&mut local.hw, &mut local.expected, why);
             #[cfg(not(feature = "test"))]
-            let goes_on = {
-                let _ = why;
-                false
-            };
+            let goes_on = false;
             if !goes_on {
-                return Err("the first program's fault, and nobody to hear of it yet");
+                let k = &mut shared.booted.kernel;
+                let reported = call::faulted(k, &mut local.hw, local.number, why);
+                let first = shared.cell.map(|cell| cell.thread);
+                match reported {
+                    Err(_) => return Err("the kernel found its own memory wrong"),
+                    Ok(told) if told.unheard.is_some() && told.unheard == first => {
+                        return Err("the first program's fault, and nobody to hear of it");
+                    }
+                    Ok(told) => match told.went {
+                        Went::Unbuilt(what) => return Err(what),
+                        Went::Idle => gone(local, shared, serial),
+                        _ => {}
+                    },
+                }
             }
         }
     }
