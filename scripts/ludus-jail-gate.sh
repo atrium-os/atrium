@@ -361,6 +361,13 @@ POLICY
     check "the GPU broker runs as its own user and starts executors through Portcullis" \
         "65014 1" "$(ps -p "$broker_pid" -o uid= | tr -d ' ') $(grep -c "broker: workers are $gpu jails from portcullisd" "$output/gpu-broker.log")"
 fi
+if [ "$own" = 1 ]; then
+    # A worker has nobody to prompt, so its one capability, the driver's
+    # socket, is granted by the system, as an installer would for a
+    # headless component.
+    portcullis policy grant --system "$worker" </dev/null >"$output/install/$worker-grant.txt" 2>&1 ||
+        gate_abort "the system grant of $worker failed: $(tail -1 "$output/install/$worker-grant.txt")"
+fi
 check "the worker is authorised once, for the compositor's user" 1 "$(grep -c "^\[workers\.\"$worker\"\]" "$policy")"
 group=$(id -gn atriumdev)
 for app in "$game_a" "$game_b"; do
@@ -482,10 +489,10 @@ POLICY
         chmod 644 "$display/audio-grants"
         rm -f "$mix" /atrium/sockets/audio/audio.sock /atrium/sockets/lyrad/lyrad.sock
         install -o _lyra -g _lyra -m 0644 /dev/null "$mix"
-    started="$started lyrad"
+        started="$started lyrad"
         daemon -f -u _lyra -o "$display/lyrad.log" /usr/bin/env LYRA_DUMP="$mix" \
             /usr/local/libexec/ludus-gate/lyrad --serve </dev/null >/dev/null 2>&1 3>&-
-    started="$started choragusd"
+        started="$started choragusd"
         daemon -f -u _choragus -o "$display/choragusd.log" /usr/local/libexec/ludus-gate/choragusd \
             --daemon /atrium/sockets/audio/audio.sock /atrium/sockets/lyrad/lyrad.sock \
             --grants "$display/audio-grants" --app-registry /var/run/atrium/app-registry \
