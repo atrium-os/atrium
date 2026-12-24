@@ -90,6 +90,12 @@ pub struct Record {
     pub last_shown: i64,
 }
 
+impl atrium_library::Kept for Record {
+    fn id(&self) -> Identity { self.id }
+    fn size(&self) -> u64 { self.size }
+    fn mtime(&self) -> i64 { self.mtime }
+}
+
 impl Record {
     /// When to sort it by: the date taken, else when it was changed, as
     /// `YYYY:MM:DD HH:MM:SS` so that both sort as text.
@@ -138,33 +144,12 @@ impl Index {
     /// other is dropped, with its thumbnail, and the file at that path (if
     /// any) is decoded afresh.
     pub fn reconcile(&mut self, walk: &Walk) -> Changes {
-        let mut c = Changes::default();
-        let mut found: BTreeMap<&str, &Found> = BTreeMap::new();
-        for f in &walk.found {
-            found.insert(f.path.as_str(), f);
+        let r = atrium_library::reconcile(&mut self.records, walk);
+        Changes {
+            to_decode: r.to_read,
+            dropped: r.dropped.len(),
+            stale_thumbs: r.dropped.iter().filter(|r| r.thumb).map(|r| r.id.thumb_name()).collect(),
         }
-        let old = std::mem::take(&mut self.records);
-        for (path, r) in old {
-            match found.get(path.as_str()) {
-                Some(f) if f.id == r.id && f.size == r.size && f.mtime == r.mtime => {
-                    self.records.insert(path, r);
-                }
-                _ => {
-                    c.dropped += 1;
-                    if r.thumb {
-                        c.stale_thumbs.push(r.id.thumb_name());
-                    }
-                }
-            }
-        }
-        for f in &walk.found {
-            if !self.records.contains_key(&f.path) {
-                c.to_decode.push(f.path.clone());
-            }
-        }
-        // Newest first: what the person most likely looks for.
-        c.to_decode.sort_by_key(|p| std::cmp::Reverse(found.get(p.as_str()).map_or(0, |f| f.mtime)));
-        c
     }
 
     /// Record what the decoder said of `found`.

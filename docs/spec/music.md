@@ -154,10 +154,11 @@ WAV), the worker process.
   never followed, `Identity` (device, inode, birth), `open_found` (only the
   file the walk saw), and `reconcile` over any record kept by identity,
   size and change time (`Kept`). Photos' walk and identity moved there
-  (`atrium-photos/src/library.rs` re-exports them); Photos' own reconcile
-  is still its own (owed: move it onto `atrium_library::reconcile`).
+  (`atrium-photos/src/library.rs` re-exports them), and Photos' reconcile
+  is now `atrium_library::reconcile` too. Review: at most 100,000 songs are
+  kept (`put` says no past it), so artists and albums are bounded with them.
 - `atrium-music/src/library.rs`: kinds FLAC, MP3, WAV, Ogg, Opus (no M4A),
-  at most 200,000 songs; a `Song` record holds the worker's `Tags` (text
+  at most 100,000 songs; a `Song` record holds the worker's `Tags` (text
   only, whether there is a cover, the length) or its refusal. Artists (the
   album artist, else the artist, else "Unknown artist") and albums sorted
   as a person reads them (case and a leading "The" ignored), albums by

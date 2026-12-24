@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 /// The kinds of file played, by name (music.md §4; no M4A in v1).
 pub const KINDS: &[&str] = &["flac", "mp3", "wav", "ogg", "opus"];
 /// The most songs indexed.
-pub const MAX_SONGS: usize = 200_000;
+pub const MAX_SONGS: usize = 100_000;
 /// The most bytes of the index read.
 pub const MAX_INDEX_BYTES: u64 = 256 << 20;
 /// The longest tag value kept (atrium-music-tags' bound).
@@ -121,9 +121,15 @@ impl Index {
         atrium_library::reconcile(&mut self.songs, walk).to_read
     }
 
-    /// Record what the worker said of `found`.
-    pub fn put(&mut self, found: &Found, tags: Tags, refused: Option<String>) {
+    /// Record what the worker said of `found`; `false` (nothing kept) past
+    /// [`MAX_SONGS`]. Artists and albums are derived from the songs, so
+    /// they are bounded with them.
+    pub fn put(&mut self, found: &Found, tags: Tags, refused: Option<String>) -> bool {
+        if self.songs.len() >= MAX_SONGS && !self.songs.contains_key(&found.path) {
+            return false;
+        }
         self.songs.insert(found.path.clone(), Song { path: found.path.clone(), id: found.id, size: found.size, mtime: found.mtime, tags, refused });
+        true
     }
 
     /// The songs that play (the worker didn't refuse them).
@@ -262,6 +268,11 @@ mod tests {
         fs::write(&p, text).unwrap();
         assert_eq!(Index::load(&p).unwrap(), ix);
         assert_eq!(Index::load(&t.path().join("none")).unwrap(), Index::default());
+        // Spaces and combining marks are a tag's own: they round-trip.
+        let mut ix = Index::default();
+        ix.put(&found("s.flac", 9), Tags { title: Some(" Intro  ".into()), artist: Some("Bjo\u{308}rk".into()), ..Tags::default() }, None);
+        ix.save(&p).unwrap();
+        assert_eq!(Index::load(&p).unwrap(), ix);
     }
 
     #[test]
