@@ -368,6 +368,41 @@ pub struct Booted<W: Words> {
     pub told: Told,
 }
 
+/// The time counter began again below what the kernel had counted
+/// (the machine slept and its counter was not kept): the core that
+/// finds it, with the kernel's lock and before any other core reads
+/// the time, adds the difference to its counter from now on and
+/// writes the rate page again with it, so that a program's
+/// nanoseconds go on from where they were (kernel design §8.1;
+/// review finding C-T-8). The time the machine slept is not counted.
+/// Returns what every other core is to be given
+/// ([`columen_hal::x86_64::Machine::set_offset`]) before it reads
+/// the time. A counter that did not fall changes nothing.
+///
+/// # Errors
+/// What [`Kernel::publish`] refuses: the page is gone only if
+/// its header was wiped.
+pub fn jumped<W: Words, C: columen_hal::x86_64::Cpu>(
+    booted: &mut Booted<W>,
+    hw: &mut columen_hal::x86_64::Machine<C>,
+) -> Result<u64, columen_core::Stop> {
+    let (had, has) = (booted.kernel.now(), hw.time());
+    if has >= had {
+        return Ok(hw.offset());
+    }
+    let offset = hw.offset().saturating_add(had.saturating_sub(has));
+    hw.set_offset(offset);
+    let rate = booted
+        .facts
+        .time
+        .and_then(|(hz, _)| columen_abi::rate::Rate::of(hz));
+    if let Some(rate) = rate {
+        let words = columen_abi::rate::Rate { offset, ..rate }.words();
+        booted.kernel.publish(words.get(1..).unwrap_or(&[]))?;
+    }
+    Ok(offset)
+}
+
 /// The most ranges of memory the kernel says it took.
 pub const MOST_TAKEN: usize = 20;
 

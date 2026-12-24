@@ -280,6 +280,11 @@ pub struct Machine<C> {
     watches: Option<(u64, u32)>,
     interrupts: Option<core::num::NonZeroU64>,
     once: Option<core::num::NonZeroU64>,
+    /// What is added to the processor's count of time to make the
+    /// kernel's: nought until the counter has begun again below
+    /// what the kernel had counted (kernel design §8.1; review
+    /// finding C-T-8). It never falls.
+    offset: u64,
     broken: Option<Broken>,
     /// Counts of the time counter spent writing interrupt table
     /// entries, and telling the IOMMUs to forget them: a test image
@@ -333,6 +338,7 @@ impl<C: Cpu> Machine<C> {
             watches: setup.watches,
             interrupts: setup.interrupts,
             once: setup.once,
+            offset: 0,
             broken: None,
             #[cfg(feature = "measure")]
             told: [0; 2],
@@ -406,12 +412,29 @@ impl<C: Cpu> Machine<C> {
         self.cpu.write_msr(crate::apic::msr::END, 0);
     }
 
-    /// The processor's count of time now: what the kernel proper is
-    /// told at each entry ([`columen_core::Kernel::advance`]), and
-    /// what a deadline is a count of.
+    /// The kernel's count of time now: the processor's counter and
+    /// what is added to it ([`Machine::offset`]). It is what the
+    /// kernel proper is told at each entry
+    /// ([`columen_core::Kernel::advance`]), and what a deadline is a
+    /// count of.
     #[must_use]
     pub fn time(&self) -> u64 {
-        self.cpu.time()
+        self.cpu.time().saturating_add(self.offset)
+    }
+
+    /// What this core adds to its processor's counter.
+    #[must_use]
+    pub const fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    /// Add `offset` to the processor's counter from now on, for a
+    /// counter that began again: every core of the machine is given
+    /// the same, before any of them reads the time again. A lower
+    /// one than the core has changes nothing: the kernel's time
+    /// never goes back.
+    pub fn set_offset(&mut self, offset: u64) {
+        self.offset = self.offset.max(offset);
     }
 
     /// Whether this core has taken its timer's interrupt and not yet
@@ -899,16 +922,19 @@ impl<C: Cpu> Hardware for Machine<C> {
             return;
         }
         let Some(rate) = self.once else {
+            // The processor compares its own counter: the kernel's
+            // count less what the kernel adds. One that lies behind
+            // the counter's beginning has passed.
             self.cpu.write_msr(
                 crate::apic::msr::DEADLINE,
-                at.map_or(0, |count| count.max(1)),
+                at.map_or(0, |count| count.saturating_sub(self.offset).max(1)),
             );
             return;
         };
         // A timer that counts down: from as many of its counts as
         // lie between now and the count that is meant.
         let count = at.map_or(0, |count| {
-            let ahead = count.saturating_sub(self.cpu.time());
+            let ahead = count.saturating_sub(self.time());
             crate::apic::once_count(rate, ahead)
         });
         self.cpu
@@ -1613,6 +1639,41 @@ mod tests {
             let count = u128::from(crate::apic::once_count(rate, ahead));
             assert!((count << 32) / u128::from(rate.get()) >= u128::from(ahead));
         }
+    }
+
+    /// A counter that began again: the core adds what the kernel
+    /// had counted, its time goes on from there and never back, and
+    /// its timer is set by the processor's own count (review
+    /// finding C-T-8).
+    #[test]
+    fn a_core_adds_what_its_counter_lost_and_sets_its_timer_by_the_counter() {
+        let mut m = machine(1, &[]);
+        m.cpu_mut().words.insert(MSRS + TIME, 10_000);
+        assert_eq!((m.time(), m.offset()), (10_000, 0));
+        // The counter is at 50 again; the kernel had counted 10,000.
+        m.cpu_mut().words.insert(MSRS + TIME, 50);
+        m.set_offset(9_950);
+        assert_eq!((m.time(), m.offset()), (10_000, 9_950));
+        // Never lower.
+        m.set_offset(7);
+        assert_eq!(m.offset(), 9_950);
+        let _ = took(&mut m);
+        m.timer(1, Some(14_000));
+        // A count from before the counter's beginning has passed.
+        m.timer(1, Some(9_000));
+        m.timer(1, None);
+        assert_eq!(
+            took(&mut m),
+            [
+                Did::Msr(0x6e0, 4_050),
+                Did::Msr(0x6e0, 1),
+                Did::Msr(0x6e0, 0),
+            ]
+        );
+        // A count that overflows stays at the most.
+        m.cpu_mut().words.insert(MSRS + TIME, u64::MAX - 5);
+        assert_eq!(m.time(), u64::MAX);
+        assert_eq!(m.broken(), None);
     }
 
     /// A core told to look at its queue of ready threads gets the

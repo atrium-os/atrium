@@ -5559,6 +5559,56 @@ mod first_cell {
         let r = w.hw.registers_mut().copied().unwrap();
         assert_eq!(answer(&r).0, error(Error::TimedOut));
 
+        // The counter begins again at 500 (the machine slept and did
+        // not keep it): the kernel's time stays, the core adds what
+        // was lost, and the rate page says so in a newer version
+        // (review finding C-T-8).
+        let had = w.b.kernel.now();
+        assert_eq!(had, at + 5_000_070);
+        let rate_words = |w: &mut Runs| {
+            let page = w.b.kernel.published().unwrap().unwrap();
+            let body = page.body(w.b.kernel.mem()).unwrap();
+            columen_abi::rate::Rate::read(|n| {
+                columen_core::Mem::load(w.b.kernel.mem(), body.word(n as u64).unwrap()).unwrap()
+            })
+        };
+        let before = rate_words(&mut w);
+        NOW.with(|now| now.set(500));
+        assert_eq!(columen_kernel::jumped(&mut w.b, &mut w.hw), Ok(had - 500));
+        assert_eq!(w.hw.time(), had);
+        assert_eq!(w.b.kernel.now(), had);
+        // Said again changes nothing: the counter is not behind.
+        assert_eq!(columen_kernel::jumped(&mut w.b, &mut w.hw), Ok(had - 500));
+        let after = rate_words(&mut w);
+        assert!(before.is_some() && w.b.facts.time.is_some());
+        if let (Some(before), Some(after)) = (before, after) {
+            assert_eq!(after.version, before.version + 2);
+            assert_eq!(after.offset, had - 500);
+            assert_eq!(
+                (after.multiplier, after.shift),
+                (before.multiplier, before.shift)
+            );
+            // A program's nanoseconds go on from where they were.
+            assert_eq!(after.nanoseconds(500), before.nanoseconds(had));
+        }
+        // A deadline is a count of the kernel's time; the timer is
+        // set by the processor's own counter.
+        let (went, _) = wait_until(&mut w, had + 1000);
+        assert_eq!(went, Went::Back);
+        assert_eq!(on(&w), Some(first));
+        assert_eq!(told(&w, 1), [(0x6e0, 1500)]);
+        NOW.with(|now| now.set(1500));
+        let (went, _) = w.enter(Entry::Interrupt(0xf1), ENTRY, &[], |_| panic!());
+        assert_eq!(went, Went::Back);
+        assert_eq!(w.b.kernel.can_run(second), Ok(true));
+        assert_eq!(w.b.kernel.late_by(0), Ok(70));
+        let (went, _) = trap(&mut w, Trap::Yield, 0);
+        assert_eq!(went, Went::Back);
+        assert_eq!(on(&w), Some(second));
+        w.hw.depart(w.b.kernel.mem(), second).unwrap();
+        let r = w.hw.registers_mut().copied().unwrap();
+        assert_eq!(answer(&r).0, error(Error::TimedOut));
+
         // It waits again, and the notification goes: the wait ends
         // with an error, which it has when it runs next.
         let (went, _) = trap(&mut w, Trap::Wait, bell);
