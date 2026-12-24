@@ -138,17 +138,38 @@ waitfor L "^scratch" 30 && ok "Scratch is made on first list" || bad "no scratch
 shot app-1
 [ "${PROBE:-0}" = 1 ] && { echo "workspaces-app: probe"; exit 0; }
 
-# Layout at scale 1 (lib.rs): list 260 wide, rows from y 64 every 52;
-# the right side starts at x 292.
-rowy() { echo $((88 + 52 * $1)); }
+# Layout at scale 1 (atrium-workspaces/src/lib.rs), the window full screen
+# at (0, 0): the HeaderBar is 38 high; the list is 260 wide, its rows from
+# y 74 (rows_top) every 52 (row_h), 48 high. The right side starts at
+# x0 = 288 and is pw = 780 wide; buttons and Segmented controls are 32 high.
+rowy() { echo $((74 + 52 * $1 + 24)); }
+# The workspace detail: the action row at y 104 (Open terminal 152 wide at
+# 288, Stop 96 wide after it while running), the tab's cards from y 152.
+# Overview: the Uses card (82 + 28 per other workspace; one here) with a
+# checkbox per other workspace at (306, 200); the Files & lifecycle card
+# 14 below it, with Delete workspace... (176 wide) and Network policy...
+# (152 wide, 188 to the right) 70 below its top.
+USEX=314 USEY=208
+DELX=$((306 + 88)) DELY=$((152 + 82 + 28 + 14 + 70 + 16))
+NETPX=$((306 + 188 + 76))
+# Network: the policy card's Segmented (330 wide, Outbound, Registries,
+# None) at (306, 194); the hosts card 14 below the 118-high policy card.
+SEGY=$((194 + 16)); OUTX=$((306 + 55)); REGX=$((306 + 165)); NONEX=$((306 + 275))
+HOSTS=$((152 + 118 + 14))
+# The New workspace form (render_create_form): the card at y 62, its Name
+# field at (308, 138); the Network Segmented 286 down from the top, 24
+# lower when some toolchains still wait for their layers (the "later"
+# line), and Create and open 52 below that, 168 wide.
+LATER=0
+[ -n "$(V 'for l in rust python go node; do ls /var/lib/atrium/layers 2>/dev/null | grep -q "^$l" || echo $l; done')" ] && LATER=24
 echo "=== new"
-press 130 560
+press 1207 19          # the HeaderBar's New workspace (its one CTA, at the right end)
 shot new-1
-press 400 104
+press 400 $((138 + 16))
 typ "web"
-press 566 284          # Network: None
+press $((308 + 275)) $((286 + LATER + 16))   # Network: None
 shot new-2
-press 372 340          # Create and open
+press $((308 + 84)) $((286 + LATER + 52 + 16))   # Create and open
 waitfor "row web" "web" 60 && ok "web is made" || bad "no web: $(L)"
 check "with no network" "none" "$(row web | cut -f4)"
 waitfor "V 'jls name'" "^ws_alice_web$" 60 && ok "and its terminal opened it" || bad "web's jail: $(V 'jls name')"
@@ -159,60 +180,67 @@ V "pkill -f atrium-term-socket"; sleep 6
 echo "=== switch and uses"
 press 130 $(rowy 0)    # Scratch
 shot switch-1
-press 330 270         # Uses: Web
+press $USEX $USEY      # Uses: Web
 waitfor "row scratch | cut -f5" "uses=web" 30 && ok "Scratch uses Web" || bad "uses: $(row scratch)"
 press 130 $(rowy 1)    # Web
 shot switch-2
-press 377 374
+press $DELX $DELY      # where Delete workspace... would be: Scratch uses Web, so it isn't there
 check "Web, being used, stays" "web" "$(row web | cut -f1)"
 press 130 $(rowy 0)
-press 330 270
+press $USEX $USEY
 waitfor "row scratch | cut -f5" "^uses=$" 30 && ok "and stops using it" || bad "uses: $(row scratch)"
 
 echo "=== network"
-press 566 182          # Network: None
+press $NETPX $DELY     # Network policy...: the Network tab
+press $NONEX $SEGY     # Network: None
 waitfor "row scratch | cut -f4" "none" 30 && ok "Scratch: None" || bad "network: $(row scratch)"
-press 347 182
+press $OUTX $SEGY
 waitfor "row scratch | cut -f4" "outbound" 30 && ok "Scratch: Outbound again" || bad "network: $(row scratch)"
-# Registries (dev-tools.md §5.2): the proxy's host list, on its own page.
-# Layout: the network row's top is 166; below it a summary line with "Edit
-# hosts…" (centre 592,208). On the page the list starts at y 228 in two
-# columns, a row every 26 (Remove at x 492-572 in the first); the field
-# (top 228 + 26 * rows + 8), Add and "Use the defaults" sit below it, and
-# Done 78 below those.
-press 457 182          # Network: Registries
+# Registries (dev-tools.md §5.2): the proxy's host list. Its card (at
+# HOSTS) has "Edit hosts..." 138 wide at x0 + pw - 156, 42 below its top.
+# Editing, the list starts 66 below the top in two columns 372 wide, a row
+# every 26, Remove (86 wide, compact 24 high) at the column's right end
+# less 6; below it (8 more) the 280-wide field, Add 10 to its right (88
+# wide), "Use the defaults" 18 after Add (only off the defaults), and Done
+# 44 below the field.
+press $REGX $SEGY      # Network: Registries
 waitfor "row scratch | cut -f4" "registries" 30 && ok "Scratch: Registries" || bad "network: $(row scratch)"
 check "the default hosts listed" "8 (default)" "$(row scratch | cut -f8 | sed 's/^hosts=//' | awk -F' ' '{n=split($1,a,","); print n, $2}')"
 shot registries-1
-press 592 208          # Edit hosts…
-press 407 356          # the host field (4 rows)
+press $((288 + 780 - 156 + 69)) $((HOSTS + 42 + 16))   # Edit hosts…
+LIST=$((HOSTS + 66))
+FIELDY=$((LIST + 26 * 4 + 8 + 16))                      # 8 hosts: 4 rows
+press $((306 + 140)) $FIELDY                            # the host field
 typ "proxy.golang.org"
-press 572 356          # Add
+press $((306 + 280 + 10 + 44)) $FIELDY                  # Add
 waitfor "row scratch | cut -f8" "proxy.golang.org" 30 && ok "a host added" || bad "hosts: $(row scratch | cut -f8)"
 check "the list is its own now" "9" "$(row scratch | cut -f8 | sed 's/^hosts=//' | awk -F, '{print NF}')"
 shot registries-2
-press 532 232          # Remove crates.io
+press $((306 + 372 - 86 - 6 + 43)) $LIST                # Remove crates.io (the first)
 waitfor "row scratch | cut -f8 | grep -c 'hosts=crates.io,' || true" "^0$" 30 && ok "a host removed" || bad "hosts: $(row scratch | cut -f8)"
-press 697 356          # Use the defaults (4 rows again)
+press $((306 + 280 + 88 + 18 + 82)) $FIELDY             # Use the defaults (8 hosts, 4 rows again)
 waitfor "row scratch | cut -f8" "(default)" 30 && ok "back to the defaults" || bad "hosts: $(row scratch | cut -f8)"
-press 347 434          # Done
+press $((306 + 55)) $((FIELDY + 44))                    # Done
 shot registries-3
-press 347 182
+press $OUTX $SEGY
 waitfor "row scratch | cut -f4" "outbound" 30 && ok "Scratch: Outbound once more" || bad "network: $(row scratch)"
 
 echo "=== open and stop"
-press 367 104
+press $((288 + 76)) 120   # Open terminal
 waitfor "V 'jls name'" "^ws_alice_scratch$" 60 && ok "Open terminal starts Scratch" || bad "scratch's jail: $(V 'jls name')"
 V "pkill -f atrium-term-socket"; sleep 8
 shot open-1
-press 499 104         # Stop
+press $((288 + 152 + 10 + 48)) 120   # Stop
 waitfor "V 'jls name | grep -c ^ws_alice_scratch$ || true'" "^0$" 30 && ok "Stop stops it" || bad "still running: $(V 'jls name')"
 
 echo "=== delete"
 press 130 $(rowy 1)    # Web, no one uses it now
-press 377 374          # Delete workspace…
+press 562 19           # the HeaderBar's Overview tab
+press $DELX $DELY      # Delete workspace…
 shot delete-1
-press 347 396          # Delete (takes the press)
+# The confirmation banner takes the tab's place at y 152: Delete (116
+# wide) at (304, 194).
+press $((304 + 58)) $((152 + 42 + 16))   # Delete (takes the press)
 waitfor "L | cut -f1 | grep -c '^web$' || true" "^0$" 30 && ok "Web is deleted" || bad "web: $(L)"
 check "its folder is gone" "" "$(V "test -e $W/web && echo there")"
 V "test -e $W/web" && echo "  (diag) $(V "jls -d name path jid dying | grep -i web; mount -p | grep web; fstat -f /var/lib/atrium/workspaces/alice/web 2>/dev/null | tail -5; grep -i 'survived\|dying\|retries' $LOG | tail -3" | tr '\n' ' ')"

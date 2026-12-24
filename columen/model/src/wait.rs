@@ -103,6 +103,10 @@ pub enum Wait {
         /// Whether its message has more words than registers hold,
         /// which are in its message buffer until it is met.
         long: bool,
+        /// Whether this is no call but a fault the kernel reports
+        /// (kernel spec §4.3a): the thread made no trap, and whatever
+        /// ends the wait leaves it no answer.
+        fault: bool,
     },
     /// In a receive, with no caller yet.
     Receiving {
@@ -129,6 +133,8 @@ pub enum Wait {
         into: NamedSlots,
         /// As in `Calling`.
         accept: Accept,
+        /// As in `Calling`.
+        fault: bool,
     },
     /// At a notification with no bits, for the next signal.
     Notified {
@@ -258,10 +264,17 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             }
             n.holds = None;
         }
+        // A thread that waits for its fault to be heard made no call:
+        // there is nothing to tell it, and it runs its instruction
+        // again.
+        let fault = matches!(
+            wait,
+            Wait::Calling { fault: true, .. } | Wait::Answering { fault: true, .. }
+        );
         let t = self.obj_mut(thread)?;
         t.wait = None;
         t.until = None;
-        t.answer = Some(Err(why));
+        t.answer = (!fault).then_some(Err(why));
         self.woke(thread)?;
         Ok(())
     }
@@ -496,7 +509,13 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         }
         let into = pack_slots(into).map(|s| s.map(|s| self.name(s.cnode, own(s.index))));
         let via = self.name(via.cnode, own(via.index));
-        self.call_named(caller, via, named, (into, accept), (budget, FOREVER, false))
+        self.call_named(
+            caller,
+            via,
+            named,
+            (into, accept),
+            (budget, FOREVER, false, false),
+        )
     }
 
     /// [`State::call`] as a cell makes it: every slot is an address
@@ -590,7 +609,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             via,
             named,
             (slots, accept),
-            (budget, deadline, long),
+            (budget, deadline, long, false),
         )
     }
 
@@ -600,9 +619,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         via: Named,
         items: NamedItems,
         taking: (NamedSlots, Accept),
-        limits: (u32, u64, bool),
+        limits: (u32, u64, bool, bool),
     ) -> Result<Progress, Error> {
-        let (mut budget, until, long) = limits;
+        let (mut budget, until, long, fault) = limits;
         let born = self.may_block(caller)?;
         // What does not fit in registers is sent from a buffer.
         if long && self.thread_buffer(caller).is_none() {
@@ -655,6 +674,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                     reply,
                     into,
                     accept,
+                    fault,
                 }
             }
             None => Wait::Calling {
@@ -665,6 +685,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 into,
                 accept,
                 long,
+                fault,
             },
         };
         // A thread that waits cannot be relied on to finish a revoke.
@@ -673,6 +694,55 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         c.wait = Some(wait);
         c.answer = None;
         self.wait_has_deadline(caller, until)?;
+        Ok(Progress::Done)
+    }
+
+    /// The thread `thread`, which a core runs, has faulted (kernel
+    /// spec §4.3a). With a fault endpoint that can be waited at, it
+    /// waits there as a caller does, with a message the kernel wrote
+    /// and nothing to send or take, until a handler answers; no end
+    /// of that wait leaves it an answer. Without one it is suspended.
+    /// Either way the fault is counted. `Preempted` means receivers
+    /// that could not be served were sent away and the budget ran
+    /// out: the thread is as it was, runs its instruction again and
+    /// faults again.
+    ///
+    /// # Errors
+    /// `NotConfigured` for a thread that cannot run, which no core
+    /// runs. Nothing else: what a call would be refused for leaves
+    /// the thread suspended.
+    pub fn faulted(&mut self, thread: ObjId, budget: u32) -> Result<Progress, Error> {
+        self.may_block(thread)?;
+        let none: NamedItems = [None; MAX_MESSAGE_CAPS];
+        let nowhere: NamedSlots = [None; MAX_MESSAGE_CAPS];
+        let heard = match (self.thread_root(thread), self.obj(thread)?.fault_at) {
+            (Some(root), Some(addr)) => {
+                let via = self.name(root, addr);
+                let limits = (budget, FOREVER, false, true);
+                // It takes nothing of the answer.
+                let accept = Accept {
+                    moved: false,
+                    owner: false,
+                    kinds: crate::ipc::Kinds::NONE,
+                };
+                self.call_named(thread, via, none, (nowhere, accept), limits)
+            }
+            _ => Err(Error::NotConfigured),
+        };
+        match heard {
+            Ok(Progress::Preempted) => return Ok(Progress::Preempted),
+            Ok(Progress::Done) => {}
+            Err(Error::Internal) => return Err(Error::Internal),
+            // Nobody to hear of it: the thread stops, as if suspended.
+            Err(_) => {
+                self.give_up(thread)?;
+                let t = self.obj_mut(thread)?;
+                t.started = false;
+                t.answer = None;
+            }
+        }
+        let t = self.obj_mut(thread)?;
+        t.faults = t.faults.saturating_add(1);
         Ok(Progress::Done)
     }
 
@@ -803,6 +873,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                 into: theirs,
                 accept: they,
                 long,
+                fault,
                 ..
             }) = c.wait
             else {
@@ -826,6 +897,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                         reply,
                         into: theirs,
                         accept: they,
+                        fault,
                     });
                     self.obj_mut(reply.0)?.holds = Some((caller, c.born));
                     self.obj_mut(receiver)?.answer = Some(Ok(badge));
@@ -837,10 +909,12 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
                         return Ok(Progress::Preempted);
                     };
                     budget = left;
+                    // A fault that cannot be heard here is decided
+                    // afresh when the thread has run again.
                     let t = self.obj_mut(caller)?;
                     t.wait = None;
                     t.until = None;
-                    t.answer = Some(Err(e));
+                    t.answer = (!fault).then_some(Err(e));
                     self.woke(caller)?;
                 }
             }
@@ -915,13 +989,25 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let Some((caller, _)) = self.obj(pcap.obj)?.holds else {
             return Err(Error::ReplyUsed);
         };
-        let Some(Wait::Answering { into, accept, .. }) = self.obj(caller)?.wait else {
+        let Some(Wait::Answering {
+            into,
+            accept,
+            fault,
+            ..
+        }) = self.obj(caller)?.wait
+        else {
             return Err(Error::ReplyUsed);
         };
         if long.is_some_and(|server| self.thread_buffer(server).is_none()) {
             return Err(Error::NotConfigured);
         }
-        let mut answer = self.takes_words(caller, long.is_some()).map(|()| 0);
+        // The answer to a fault only lets the thread go on: it takes
+        // no word and no capability of it (kernel spec §4.3a).
+        let mut answer = if fault {
+            Ok(0)
+        } else {
+            self.takes_words(caller, long.is_some()).map(|()| 0)
+        };
         let fits = answer.is_ok();
         if items.iter().any(Option::is_some) {
             // The server's items first: each is there, none twice.
@@ -958,7 +1044,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let c = self.obj_mut(caller)?;
         c.wait = None;
         c.until = None;
-        c.answer = Some(answer);
+        c.answer = (!fault).then_some(answer);
         self.woke(caller)?;
         Ok(match answer {
             Ok(_) => Answered::Whole,

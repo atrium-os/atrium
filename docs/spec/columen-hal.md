@@ -451,7 +451,7 @@ of `columen-kernel` with (core, kind, vector, error code). Everything after is s
 code over `Machine`: for a `SYSCALL`, the saved return address and the instruction's
 length (2) go to `Kernel::judge_trap` inside `run`; `Call` runs the call, `Dispatch`
 writes the entry into the saved instruction pointer, `Fault` makes the fault message
-(until fault endpoints exist: suspends the thread and prints a line).
+(§10zc).
 **`Stopped` rewinds the saved instruction pointer by 2 only when the stub recorded
 "`SYSCALL` from the trap page"** in the entry kind, and writes no result register; an
 interrupt or exception that finds the thread stopped changes nothing in its saved
@@ -4552,6 +4552,45 @@ Kernel spec §6.1.3 "As built", core spec §4i.
   `committed-b3b2315b/`): the three cases pass in every image that runs the
   program. The box was loaded (about 6), so no timing is taken from these
   runs.
+
+### 10zc. As built (faults as messages, 2026-12-24)
+
+Kernel spec §4.3a, core spec §4j.
+
+- `kernel/src/call.rs`: `entered` and `waited` still answer `Went::Fault(why)`
+  and change nothing. The image then calls `faulted(k, hw, core, why)` (a test
+  image first asks whether its program said the fault would come). `report`
+  makes the message: the kind from the vector (`kind`), the instruction, the
+  address only for a page fault, the error code or the fixed one for an
+  address at or above `registers::USER_END` (C-F-1), the vector, and the
+  kernel's mark in the header. For the two faults of a trap the saved
+  instruction pointer is put back by the trap's length first, so the trap is
+  what is told and what is made again. `Kernel::faulted` runs inside
+  `run_unsettled`, and the core settles afterwards: the thread has left it,
+  waiting or stopped.
+- `Reported::unheard` names the thread when nobody could be told. The image
+  stops the machine if that is the first program's own thread, and goes on
+  otherwise.
+- Nothing is delivered to a thread whose wait was a fault's: its answer is
+  none, so `settle` writes no register, and the registers saved when it left
+  the core are loaded as they were.
+- `Thread.SetFaultEndpoint` has its row of arguments (one value: the address,
+  or all ones) and is dispatched.
+- Host test `a_fault_is_a_message_at_the_threads_fault_endpoint`
+  (`kernel/tests/boot.rs`). 9 planted faults, 9 found: the processor's error
+  code told for a kernel address; an earlier page fault's address left in;
+  the mark not set; a trap's instruction not put back; a stopped thread not
+  told of; a kind wrong; the boundary of the programs' addresses off by one
+  either way; all ones taken for an address.
+- The test program has a thread that faults (`columen_test_faults`) and hears
+  of it itself: cases `fault-mended`, `fault-never-answered`, `fault-nowhere`,
+  `fault-thread-ended`, the first, second and last again with the thread on
+  another core, and `fault-capability-deleted`. Smoke boot 201 checks, under
+  Vaahana's software machine in the cloud.
+- Under KVM (80fc8944, the box, three runs, 201 of 201 each;
+  `committed-80fc8944/`): the eight cases pass in every image that runs the
+  program (looked at in all six images of the third run). The box was loaded
+  (5 to 8), so no timing is taken from these runs.
 
 ## 11. How it is checked
 

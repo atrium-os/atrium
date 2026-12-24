@@ -141,9 +141,19 @@ L=$(V "grep 'access -> $CURIA' $LOG | tail -1")
 case "$L" in *"for alice: "*" app(s)"*) ok "Curia lists the apps for alice ($(echo "$L" | sed 's/.*: //'))" ;; *) bad "no list: $L / $(V "tail -5 $LOG")" ;; esac
 shot apps-1
 
+# Layout (curia/src/view.rs apps, at scale 1 on the 1280x720 screen): the
+# page's scrolled content starts at (228, 120) and is 1024 wide. An app's
+# row is 56 high every 62, its buttons (30 high) from the right end at
+# 1240, each its label's width + 24, 8 apart; a press elsewhere on the row
+# opens or closes it. Links is 18 + 30 below the apps, a scheme's row 56
+# high; opened, it lists each app that takes it and Ask each time, 36 a
+# line, a Use or Ask button (3 down) at the right end. Share is 18 + 30 +
+# 28 below Links, a row 48 high every 54, Hide at the right end and Move up
+# left of it, both 9 down.
+ROW0=$((120 + 28)); ROW2=$((120 + 2 * 62 + 28))
 echo "=== Allow"
 # The first row (New): Allow is its rightmost button.
-press 906 124
+press 1220 $ROW0
 i=0; while [ $i -lt 30 ] && [ "$(count "alice allowed $NEW")" = 0 ]; do sleep 2; i=$((i+2)); done
 [ "$(count "alice allowed $NEW (from $CURIA)")" = 1 ] && ok "a click on Allow: alice's grant" || bad "no grant: $(V "grep -i 'access\|REFUSED' $LOG | tail -3")"
 V "grep -q 'org.test.new' $POL" && ok "written to her policy" || bad "policy: $(V "cat $POL")"
@@ -154,16 +164,19 @@ V "grep -q 'home-probe:' $B/new.log" && ok "New now launches without asking" || 
 V "pkill -TERM -j org_test_new -x stay_probe" >/dev/null 2>&1
 
 echo "=== the system's app"
-# The third row (Sys): no Allow; a press there allows nothing.
-press 906 244
+# The third row (Sys): no Allow; a press there allows nothing (it opens
+# Sys's details).
+press 1220 $ROW2
 [ "$(count "allowed $SYS")" = 0 ] && ok "Sys has no Allow" || bad "Sys was allowed"
 V "grep -q 'org.test.sys' $POL" && bad "Sys in alice's policy" || ok "nothing written for Sys"
 shot apps-3
 
 echo "=== Remove"
-press 906 124
+press 1220 $ROW0                                 # Remove access, now New's rightmost
 shot apps-4
-press 800 171
+# Asked under New's row (62 below its top): Cancel at the right end, Remove
+# (Danger) 6 left of it.
+press 1120 $((120 + 62 + 15))
 i=0; while [ $i -lt 30 ] && [ "$(count "alice removed $NEW")" = 0 ]; do sleep 2; i=$((i+2)); done
 [ "$(count "alice removed $NEW")" = 1 ] && ok "Remove access, then Remove: gone" || bad "not removed: $(V "grep -i 'access\|REFUSED' $LOG | tail -3")"
 V "grep -q 'org.test.new' $POL" && bad "still in her policy" || ok "not in her policy"
@@ -175,15 +188,16 @@ R=$(V "printf '{\"op\":\"hello\",\"version\":1}\n{\"op\":\"links\"}\n' | nc -N -
 case "$R" in *"not a launched app"*) ok "root asking for the links: refused" ;; *) bad "root links: $R" ;; esac
 L=$(V "grep 'links -> $CURIA' $LOG | tail -1")
 case "$L" in *"for alice: 1 scheme(s)"*) ok "Curia's Links section: one scheme (mailto)" ;; *) bad "links: $L" ;; esac
-press 400 244                                    # close Sys's details
-press ${LX:-400} ${LY:-356}                      # the mailto row
+press 400 $ROW2                                  # close Sys's details
+LINKS=$((120 + 3 * 62 + 18 + 30))                # mailto's row
+press ${LX:-400} ${LY:-$((LINKS + 28))}          # the mailto row
 shot links-0
-press ${UX:-900} ${UY:-406}                      # Use, on New
+press ${UX:-1218} ${UY:-$((LINKS + 62 + 18))}    # Use, on New (the first line)
 i=0; while [ $i -lt 30 ] && [ "$(count "default for mailto links is now $NEW")" = 0 ]; do sleep 2; i=$((i+2)); done
 [ "$(count "default for mailto links is now $NEW (from $CURIA)")" = 1 ] && ok "Use on New: alice's mailto: default" || bad "no default: $(V "grep -i 'link\|REFUSED' $LOG | tail -3")"
 V "grep -qx 'mailto = \"$NEW\"' $LT" && ok "written to her links.toml" || bad "links.toml: $(V "cat $LT 2>&1")"
 shot links-1
-press ${AX:-900} ${AY:-478}                      # Ask, for Ask each time
+press ${AX:-1218} ${AY:-$((LINKS + 62 + 2 * 36 + 18))}   # Ask, for Ask each time (after New and Sys)
 i=0; while [ $i -lt 30 ] && [ "$(count "mailto links is now ask each time")" = 0 ]; do sleep 2; i=$((i+2)); done
 [ "$(count "default for mailto links is now ask each time")" = 1 ] && ok "Ask each time: the default is gone" || bad "not cleared: $(V "grep -i 'link\|REFUSED' $LOG | tail -3")"
 V "grep -q mailto $LT" && bad "still in links.toml" || ok "not in her links.toml"
@@ -195,13 +209,14 @@ R=$(V "printf '{\"op\":\"hello\",\"version\":1}\n{\"op\":\"share_targets\"}\n' |
 case "$R" in *"not a launched app"*) ok "root asking for the share targets: refused" ;; *) bad "root share targets: $R" ;; esac
 L=$(V "grep 'share targets -> $CURIA' $LOG | tail -1")
 case "$L" in *"for alice: 2"*) ok "Curia's Share section: New and Sys" ;; *) bad "share targets: $L" ;; esac
-press ${LX:-400} ${LY:-356}                      # close the mailto row
+press ${LX:-400} ${LY:-$((LINKS + 28))}          # close the mailto row
 shot share-0
-press ${HX:-906} ${HY:-${SHY:-500}}              # Hide, on New (the first row)
+SHY=${SHY:-$((LINKS + 62 + 18 + 30 + 28 + 9 + 15))}
+press ${HX:-1214} ${HY:-$SHY}                    # Hide, on New (the first row)
 i=0; while [ $i -lt 30 ] && [ "$(count "alice's share sheet")" = 0 ]; do sleep 2; i=$((i+2)); done
 V "grep -q 'hidden = \[\"$NEW\"\]' $ST" && ok "Hide on New: off alice's share sheet (share.toml)" || bad "hide: $(V "cat $ST 2>&1; grep -i 'share\|REFUSED' $LOG | tail -2")"
 shot share-1
-press ${MX:-800} ${MY:-$(( ${SHY:-500} + 52 ))}   # Move up, on Sys (the second row)
+press ${MX:-1142} ${MY:-$((SHY + 54))}            # Move up, on Sys (the second row)
 i=0; while [ $i -lt 30 ] && [ "$(count "alice's share sheet")" -lt 2 ]; do sleep 2; i=$((i+2)); done
 V "tr -d ' \n' < $ST" | grep -q "order=\[\"$SYS\",\"$NEW\",*\]" && ok "Move up on Sys: first, New still hidden" || bad "move up: $(V "cat $ST 2>&1")"
 shot share-2
@@ -213,41 +228,47 @@ R=$(V "printf '{\"op\":\"hello\",\"version\":1}\n{\"op\":\"set_crossing\",\"from
 case "$R" in *"not a launched app"*) ok "root turning a switch: refused" ;; *) bad "root crossing: $R" ;; esac
 L=$(V "grep 'crossings -> $CURIA' $LOG | tail -1")
 case "$L" in *"for alice: 1 persona(s), 0 switch(es) on"*) ok "Curia's Between personas section: Work, all off" ;; *) bad "crossings: $L" ;; esac
-press ${LX:-400} ${LY:-356}                      # close the mailto row
+press ${LX:-400} ${LY:-$((LINKS + 28))}          # close the mailto row
 press 70 391                                     # the Personas page
 shot persona-0
-press ${CX:-880} ${CY:-484}                      # Turn on: Personal may send links to Work
+# The Personas page (view.rs personas): content from y 120. Personal 56
+# high, then each named persona (sorted: portcullisd keeps a BTreeMap) 92
+# high, 8 apart, Remove... 13 down at the right end, its colours 50 down
+# from x 328 every 30 (its own first). Add a persona 12 + 32 below: the
+# field at x 228, Add at 460. The Between personas switches (from the
+# screenshot): Turn on at x 1205, links 500, clipboard 540, share 620.
+press ${CX:-1205} ${CY:-500}                      # Turn on: Personal may send links to Work
 i=0; while [ $i -lt 30 ] && [ "$(count "switch for links from personal to work is now on")" = 0 ]; do sleep 2; i=$((i+2)); done
 V "grep -q 'verify alice for Crossing { from: \"personal\", to: \"work\", kind: \"links\" }: confirmed' $B/sigillum.log" && ok "Sigillum asked to confirm it's alice" || bad "no verify: $(V "cat $B/sigillum.log")"
 [ "$(count "switch for links from personal to work is now on (from $CURIA, verified)")" = 1 ] && ok "confirmed: the switch is on" || bad "not on: $(V "grep -i 'crossing\|switch\|REFUSED' $LOG | tail -3")"
 V "grep -A3 '^\[\[crossings\]\]' $POL | grep -q links" && ok "written to her policy" || bad "policy: $(V "cat $POL")"
 shot persona-1
 V "touch $B/sigillum.sock.refuse"
-press ${CX:-880} ${KY:-524}                      # Turn on: clipboard, refused this time
+press ${CX:-1205} ${KY:-540}                      # Turn on: clipboard, refused this time
 i=0; while [ $i -lt 30 ] && ! V "grep -q 'kind: \"clipboard\" }: refused' $B/sigillum.log"; do sleep 2; i=$((i+2)); done
 sleep 3
 [ "$(count "for clipboard from personal to work is now on")" = 0 ] && ok "not confirmed: the clipboard switch stays off" || bad "clipboard on without confirming"
 V "grep -q clipboard $POL" && bad "clipboard in her policy" || ok "nothing written for it"
 shot persona-2
 V "rm -f $B/sigillum.sock.refuse"
-press ${CX:-880} ${CY:-484}                      # Turn off: links
+press ${CX:-1205} ${CY:-500}                      # Turn off: links
 i=0; while [ $i -lt 30 ] && [ "$(count "from personal to work is now off")" = 0 ]; do sleep 2; i=$((i+2)); done
 [ "$(count "switch for links from personal to work is now off")" = 1 ] && ok "Turn off: off, with no confirming" || bad "not off: $(V "grep -i 'switch\|REFUSED' $LOG | tail -3")"
 [ "$(V "grep -c 'kind: \"links\"' $B/sigillum.log" | tr -d ' ')" = 1 ] && ok "Sigillum was asked once for links" || bad "sigillum: $(V "cat $B/sigillum.log")"
 V "grep -q links $POL" && bad "still in her policy: $(V "cat $POL")" || ok "not in her policy"
 shot persona-3
-press ${CX:-880} ${SY:-604}                      # Turn on: Personal may share to Work's apps
+press ${CX:-1205} ${SY:-620}                      # Turn on: Personal may share to Work's apps
 i=0; while [ $i -lt 30 ] && [ "$(count "switch for share from personal to work is now on")" = 0 ]; do sleep 2; i=$((i+2)); done
 [ "$(count "switch for share from personal to work is now on (from $CURIA, verified)")" = 1 ] && ok "the share switch: on, confirmed" || bad "share switch: $(V "grep -i 'switch\|REFUSED' $LOG | tail -3")"
 V "grep -A3 '^\[\[crossings\]\]' $POL | grep -q share" && ok "written to her policy" || bad "policy: $(V "cat $POL")"
 shot persona-share
-press ${CX:-880} ${SY:-604}                      # and off again
+press ${CX:-1205} ${SY:-620}                      # and off again
 i=0; while [ $i -lt 30 ] && [ "$(count "switch for share from personal to work is now off")" = 0 ]; do sleep 2; i=$((i+2)); done
 V "grep -q share $POL" && bad "share still in her policy" || ok "the share switch: off again"
 
 echo "=== Personas: colour, add, remove"
 key() { for k in "$@"; do inj "KEY $k 1" "KEY $k 0"; done; sleep 2; }
-press ${GX:-372} ${GY:-220}                      # Work's colour: green
+press ${GX:-368} ${GY:-$((184 + 60))}             # Work's colour: green (its second)
 i=0; while [ $i -lt 20 ] && [ "$(count "persona work is now Some(\"green\")")" = 0 ]; do sleep 2; i=$((i+2)); done
 [ "$(count "persona work is now Some(\"green\")")" = 1 ] && ok "Work is green now" || bad "colour: $(V "grep -i 'persona\|REFUSED' $LOG | tail -3")"
 V "grep -A1 '^\[personas.work\]' $POL | grep -q green" && ok "in her policy" || bad "policy: $(V "cat $POL")"
@@ -261,10 +282,10 @@ if [ -n "$files_pid_before" ] && V "grep -q 'home-probe:' $B/files.log"; then
 else
     bad "Files launch: $(V "tail -5 $B/files.log")"
 fi
-press ${FX:-300} ${FY:-326}                      # the name field
+press ${FX:-338} ${FY:-$((120 + 164 + 12 + 32 + 16))}   # the name field
 key 0x16 0x06 0x0b 0x12 0x12 0x0f                # "school"
 V "touch $B/files-before-add"
-press ${AX2:-484} ${AY2:-325}                    # Add
+press ${AX2:-483} ${AY2:-$((120 + 164 + 12 + 32 + 17))}   # Add
 i=0; while [ $i -lt 20 ] && [ "$(count "persona school is now")" = 0 ]; do sleep 2; i=$((i+2)); done
 [ "$(count "persona school is now Some(\"blue\")")" = 1 ] && ok "School added, in the first free colour" || bad "add: $(V "grep -i 'persona\|REFUSED' $LOG | tail -3")"
 i=0; while [ $i -lt 30 ] && ! V "grep -q 'restarting Files for alice' $LOG && grep 'home-probe:' $B/files.log | tail -1 | grep -q 'personas=\[school,.*persona_made=ok'"; do sleep 2; i=$((i+2)); done
@@ -287,9 +308,9 @@ else
 fi
 shot persona-4
 V "mkdir -p /home/alice/.atrium/persona-apps/work/org.test.new/var /home/alice/.atrium/persona-apps/school && touch /home/alice/.atrium/persona-apps/work/org.test.new/var/data /home/alice/.atrium/persona-apps/school/org.test.new.img"
-press ${CX:-880} ${RY:-288}                      # Work's Remove…
+press ${CX:-1198} ${RY:-$((120 + 64 + 100 + 13 + 15))}   # Work's Remove… (Work after School)
 shot persona-5
-press ${DX:-330} ${DY:-379}                      # Remove Work
+press ${DX:-310} ${DY:-$((120 + 164 + 104 + 15))}  # Remove Work, 104 down at x 272
 i=0; while [ $i -lt 30 ] && [ "$(count "removed persona work")" = 0 ]; do sleep 2; i=$((i+2)); done
 V "grep -q 'verify alice for RemovePersona { name: \"work\" }: confirmed' $B/sigillum.log" && ok "Sigillum asked to confirm it's alice" || bad "no verify: $(V "tail -3 $B/sigillum.log")"
 [ "$(count "removed persona work (from $CURIA, verified): ")" = 1 ] && ok "Work removed, its app folder deleted" || bad "remove: $(V "grep -i 'persona\|REFUSED' $LOG | tail -3")"

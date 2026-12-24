@@ -431,6 +431,19 @@ pub(crate) mod thread {
     /// has, those in registers included.
     pub(crate) const MESSAGE_COUNT: Field = Field::new(16, 8);
     pub(crate) const MESSAGE: u64 = 94;
+    /// Where its faults are reported: the address, from its root
+    /// CNode, of an endpoint capability (kernel spec §4.3a). Read
+    /// only where the next word says one was given.
+    pub(crate) const FAULT_AT: u64 = 100;
+    /// How many faults it has had that were reported or stopped it;
+    /// whether the wait it is in is a fault's, which no end of gives
+    /// an answer; and whether an address was given.
+    pub(crate) const FAULTS: u64 = 101;
+    pub(crate) const FAULT_COUNT: Field = Field::new(0, 32);
+    pub(crate) const FAULT_WAIT: Field = flag(62);
+    pub(crate) const FAULT_SET: Field = flag(63);
+    const _: () =
+        assert!(MESSAGE + 6 == FAULT_AT && (FAULTS + 1) * 8 <= crate::kernel::THREAD_REGISTERS);
     const _: () = assert!(SCHED == 4 * SLOT_WORDS && REVOKING < STARTED);
     const _: () = assert!(
         crate::wait::MESSAGE_WORDS == 6 && (MESSAGE + 6) * 8 <= crate::kernel::THREAD_REGISTERS

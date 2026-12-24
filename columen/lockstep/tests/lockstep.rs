@@ -163,6 +163,10 @@ enum Op {
     SetSpace(SlotRef, SlotRef),
     /// The frame is the thread's message buffer.
     SetBuffer(SlotRef, SlotRef),
+    /// Where the thread's faults are reported.
+    SetFaultEndpoint(SlotRef, Option<A>),
+    /// The thread the core runs faults.
+    Faulted,
     /// The thread's slot addresses start at the CNode.
     SetRoot(SlotRef, SlotRef, u32),
     /// The thread and the SchedContext.
@@ -1916,6 +1920,8 @@ impl World {
             | Op::WaitUntil(..)
             | Op::CallUntil(..)
             | Op::RecvUntil(..)
+            | Op::SetFaultEndpoint(..)
+            | Op::Faulted
             | Op::ConfigureBudget(..) => {
                 unreachable!("{op:?} in a world without cores")
             }
@@ -2167,7 +2173,7 @@ impl World {
                 (_, Some(Wait::Calling { .. })) => {
                     let by = match op {
                         Op::Call(c, ..) if !cored => Some(*c),
-                        Op::Call(..) | Op::CallUntil(..) => self.actor,
+                        Op::Call(..) | Op::CallUntil(..) | Op::Faulted => self.actor,
                         _ => None,
                     };
                     assert_eq!(by, Some(t), "{op:?}");
@@ -2179,7 +2185,10 @@ impl World {
                 }
                 (Some(Wait::Receiving { .. }), None) if well(self, t) => {
                     assert!(
-                        matches!(op, Op::Call(..) | Op::CallUntil(..) | Op::SendNow(..)),
+                        matches!(
+                            op,
+                            Op::Call(..) | Op::CallUntil(..) | Op::SendNow(..) | Op::Faulted
+                        ),
                         "{op:?}"
                     );
                     next.insert(t.0, tag);
@@ -3112,6 +3121,7 @@ impl World {
                 reply,
                 into,
                 accept,
+                ..
             }) => {
                 assert_eq!(k, Some(Waiting::Answering(object(reply))), "wait: {ctx}");
                 // A caller held for its answer with no slot named
@@ -3148,6 +3158,29 @@ impl World {
             answer,
             "answer: {ctx}"
         );
+        // Where its faults go, how many it has had, and whether the
+        // wait it is in is a fault's.
+        let (at, faults) = self.model.faults_of(id).unwrap();
+        assert_eq!(
+            self.kernel.faults_of(h).unwrap(),
+            (at.map(addr), faults),
+            "faults: {ctx}"
+        );
+        let fault = matches!(
+            self.model.wait_of(id),
+            Some(Wait::Calling { fault: true, .. } | Wait::Answering { fault: true, .. })
+        );
+        assert_eq!(
+            self.kernel.fault_wait(h).unwrap(),
+            fault,
+            "fault wait: {ctx}"
+        );
+        // A thread that waits in nothing and is to be told nothing
+        // carries no message: the words of an answer to its fault
+        // never reach its registers.
+        if self.model.wait_of(id).is_none() && answer.is_none() {
+            assert_eq!(h.message(mem).unwrap(), None, "message: {ctx}");
+        }
         (k, answer)
     }
 
@@ -4238,6 +4271,28 @@ impl World {
                     Note::Nothing,
                 )
             }
+            Op::SetFaultEndpoint(thread, at) => {
+                let t = self.name(thread);
+                (
+                    KernelCall::SetFaultEndpoint { thread, at },
+                    Box::new(move |k: &mut K, _: &mut Hw| {
+                        done(k.set_fault_endpoint(t, at.map(addr)))
+                    }),
+                    Note::Nothing,
+                )
+            }
+            Op::Faulted => (
+                KernelCall::Faulted { budget: 4 },
+                Box::new(move |k: &mut K, _: &mut Hw| {
+                    let thread = k.current()?.ok_or(columen_abi::Error::NotConfigured)?;
+                    // The kernel writes the count over the fifth
+                    // word, whatever the entry code left there.
+                    let mut said = tag;
+                    said.words[4] = 0xbad;
+                    k.faulted(thread, 4, said)
+                }),
+                Note::Nothing,
+            ),
             Op::SetRoot(thread, cnode, budget) => {
                 let (t, c) = (self.name(thread), self.name(cnode));
                 (
@@ -4705,7 +4760,14 @@ impl World {
             Op::CallUntil(..) | Op::SendNow(..) | Op::Reply(..) => self.actor,
             _ => None,
         };
-        let (tag, long) = self.tag([u64::MAX - 1, 4, 5, 6], sender);
+        let (mut tag, long) = self.tag([u64::MAX - 1, 4, 5, 6], sender);
+        if matches!(op, Op::Faulted) {
+            // A fault's message has the kernel's bit in its header
+            // and the thread's count of faults as its fifth word.
+            let had = self.actor.and_then(|t| self.model.faults_of(t));
+            tag.info |= 1 << 32;
+            tag.words[4] = u64::from(had.map_or(0, |(_, n)| n)) + 1;
+        }
         let (call, kernel_side, note) = self.prepare(op, (tag, long))?;
         let model_before = self.model.clone();
         let kernel_before = self.kernel.clone();
@@ -6221,6 +6283,7 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
             | Op::PathMoved(..)
             | Op::SetSpace(..)
             | Op::SetBuffer(..)
+            | Op::SetFaultEndpoint(..)
             | Op::SetRoot(..)
             | Op::BindSched(..)
             | Op::UnbindSched(..)
@@ -6242,6 +6305,7 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
             | Op::WaitUntil(..)
             | Op::CallUntil(..)
             | Op::RecvUntil(..)
+            | Op::Faulted
     );
     if by_slot_only || !rng.chance(40) {
         return op;
@@ -6292,6 +6356,7 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
         | Op::PathMoved(..)
         | Op::SetSpace(..)
         | Op::SetBuffer(..)
+        | Op::SetFaultEndpoint(..)
         | Op::SetRoot(..)
         | Op::BindSched(..)
         | Op::UnbindSched(..)
@@ -6312,7 +6377,8 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
         | Op::Wait(..)
         | Op::WaitUntil(..)
         | Op::CallUntil(..)
-        | Op::RecvUntil(..) => unreachable!(),
+        | Op::RecvUntil(..)
+        | Op::Faulted => unreachable!(),
     };
     Op::At(root, at)
 }
@@ -13440,7 +13506,7 @@ fn time_and_threads_on_queues_go_alike_in_both() {
 /// and what its timer is set for are the model's.
 #[test]
 fn calls_and_receives_with_deadlines_go_alike_in_both() {
-    deadline_walk(false);
+    deadline_walk(false, false);
 }
 
 /// The same with long messages (kernel spec §6.1.3): each thread has
@@ -13452,10 +13518,23 @@ fn calls_and_receives_with_deadlines_go_alike_in_both() {
 /// buffer and nowhere else. A send is among the calls.
 #[test]
 fn long_messages_among_three_cores_go_from_buffer_to_buffer_alike_in_both() {
-    deadline_walk(true);
+    deadline_walk(true, false);
 }
 
-fn deadline_walk(longs: bool) {
+/// The same with faults (kernel spec §4.3a): two threads report
+/// theirs at the endpoint and the third, world by world, there too,
+/// nowhere, or at a capability that is no endpoint. A thread that
+/// faults waits as a caller with the message the kernel wrote, its
+/// count of faults in the fifth word; a receive that meets it has
+/// those words; whatever ends the wait, the thread is told nothing
+/// and nothing is written to its registers; with nowhere to report
+/// it the thread stops until it is resumed.
+#[test]
+fn faults_among_three_cores_are_reported_or_stop_the_thread_alike_in_both() {
+    deadline_walk(false, true);
+}
+
+fn deadline_walk(longs: bool, faults: bool) {
     const PER_WORLD: u64 = 300;
     let worlds = steps() / 16 / PER_WORLD;
     let only: Option<u64> = std::env::var("COLUMEN_WORLD")
@@ -13464,6 +13543,12 @@ fn deadline_walk(longs: bool) {
     let (mut timed_out, mut held_timed, mut receiving_timed, mut queued_timed) = (0u64, 0, 0, 0);
     let mut words = 0u64;
     let mut long = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+    // Faults: reported from the queue, held by a handler, gone on
+    // with nothing told, stopped the thread.
+    let mut fault = (0u64, 0u64, 0u64, 0u64);
+    // And those that stopped a thread in the middle of a revoke,
+    // which ends with it.
+    let mut gave_up = 0u64;
     for seed in (1..=worlds).filter(|s| only.is_none_or(|o| o == *s)) {
         let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
         // The world of threads that run, with an endpoint and two
@@ -13517,6 +13602,17 @@ fn deadline_walk(longs: bool) {
             }
             w.longs = true;
         }
+        let threads = [slot(a, 0), slot(a, 1), slot(c, 3)];
+        if faults {
+            let third = match seed % 3 {
+                0 => Some(ep),
+                1 => None,
+                _ => Some(through(replies[0])),
+            };
+            for (thread, at) in threads.into_iter().zip([Some(ep), Some(ep), third]) {
+                assert_eq!(w.apply(&Op::SetFaultEndpoint(thread, at)), Ok(true));
+            }
+        }
         w.cored_mut().serve_first = seed % 2 == 0;
         w.keep_queues();
         for _ in 0..PER_WORLD {
@@ -13524,7 +13620,38 @@ fn deadline_walk(longs: bool) {
                 break;
             }
             let core = rng.below(CORES);
-            if rng.chance(45) && !w.cored().joined.is_waiting(core) {
+            let waits_before: Vec<(ObjId, Option<Wait>, bool)> = w
+                .threads()
+                .into_iter()
+                .map(|t| (t, w.model.wait_of(t), w.model.can_run(t)))
+                .collect();
+            let revoking =
+                |w: &World, t: ObjId| w.model.obj_view(t).is_ok_and(|o| o.revoking.is_some());
+            let revokers: Vec<ObjId> = w
+                .threads()
+                .into_iter()
+                .filter(|t| revoking(&w, *t))
+                .collect();
+            let counts = |w: &World, t: ObjId| w.model.faults_of(t).map(|(_, n)| n);
+            let had: Vec<Option<u32>> = revokers.iter().map(|t| counts(&w, *t)).collect();
+            if faults && rng.chance(25) && !w.cored().joined.is_waiting(core) {
+                let op = match rng.below(40) {
+                    // A revoke of all the memory, a step at a time:
+                    // the thread that began it finds no endpoint to
+                    // report a fault at.
+                    39 => Op::Revoke(S::BOOT_UNTYPED_SLOT, 1),
+                    n => match n % 8 {
+                        0..=4 => Op::Faulted,
+                        5 | 6 => Op::Resume(threads[rng.below(3)]),
+                        _ => Op::SetFaultEndpoint(
+                            threads[rng.below(3)],
+                            [Some(ep), None][rng.below(2)],
+                        ),
+                    },
+                };
+                w.cored_mut().on = rng.chance(60).then(|| rng.below(CORES) as u8);
+                w.call_on(core, &op);
+            } else if rng.chance(45) && !w.cored().joined.is_waiting(core) {
                 let now = w.model.now();
                 let soon = |rng: &mut Rng| match rng.below(10) {
                     0 => 0,
@@ -13545,6 +13672,31 @@ fn deadline_walk(longs: bool) {
                 }
             } else {
                 clock_step(&mut w, &mut rng, &bells);
+            }
+            for (t, was, ran) in waits_before {
+                let is = |x: Option<Wait>, held: bool| match x {
+                    Some(Wait::Calling { fault, .. }) => fault && !held,
+                    Some(Wait::Answering { fault, .. }) => fault && held,
+                    _ => false,
+                };
+                let now = w.model.wait_of(t);
+                let (queued, held) = (is(was, false), is(was, true));
+                if queued && is(now, true) {
+                    fault.0 += 1;
+                }
+                if !held && !queued && is(now, true) {
+                    fault.1 += 1;
+                }
+                if (queued || held) && now.is_none() && w.model.answer(t).is_none() {
+                    fault.2 += u64::from(w.model.can_run(t));
+                }
+                if ran && was.is_none() && now.is_none() && !w.model.can_run(t) {
+                    fault.3 += u64::from(w.model.faults_of(t).is_some_and(|(_, n)| n > 0));
+                }
+            }
+            for (t, had) in revokers.into_iter().zip(had) {
+                let stopped = !revoking(&w, t) && !w.model.can_run(t);
+                gave_up += u64::from(stopped && counts(&w, t) != had);
             }
             for id in w.headers.keys().copied().collect::<Vec<_>>() {
                 let id = ObjId(id);
@@ -13567,12 +13719,19 @@ fn deadline_walk(longs: bool) {
     }
     println!("timed out {timed_out}, held {held_timed}, receiving {receiving_timed}, queued {queued_timed}, answers with words {words}");
     println!("long messages (copied, from a queue, answers, in a shared frame, not accepted, no buffer to send from): {long:?}");
+    println!("faults (met from the queue, met at once, gone on untold, stopped): {fault:?}, of a revoker {gave_up}");
+    if only.is_none() && faults {
+        assert!(fault.0 > 0 && fault.1 > 0 && fault.2 > 0 && fault.3 > 0);
+        assert!(gave_up > 0);
+    }
     if only.is_none() && longs {
         assert!(long.0 > worlds && long.1 > 0 && long.2 > 0, "{long:?}");
         assert!(long.3 > 0 && long.0 > long.3, "{long:?}");
         assert!(long.4 > 0 && long.5 > 0, "{long:?}");
     }
-    if only.is_none() {
+    // (The walk with faults spends its steps on those: the two
+    // walks before it are held to these counts.)
+    if only.is_none() && !faults {
         // Answers reached registers with the words of the caller met
         // or of the answer, checked one by one (C-IPC-2 among cores).
         assert!(words > worlds, "{words}");

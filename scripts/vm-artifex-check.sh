@@ -233,6 +233,10 @@ i=0; while [ $i -lt 20 ] && ! V "test -S /atrium/sockets/limen/limend.sock"; do 
 V "test -S /atrium/sockets/limen/limend.sock" && ok "limend is up (as _limen)" || bad "limend: $(V "tail -3 $LLOG")"
 inj() { V "printf '%s\n' $(printf "'%s' " "$@") | nc -N -U $B/inject.sock" >/dev/null; }
 press() { inj "MOVE $1 $2" "BTN 1 1" "BTN 1 0"; sleep ${GAP:-4}; }
+# The Output panel's ask band (ui.rs Panel::Output): its Run/Debug button is
+# at w - 200, 80 wide, centred on body_y + 10 = py + 52 in the window
+# (w 1280, py 720 - 24 - 200), and the window is at (40, 30).
+ASKX=$((40 + 1280 - 200 + 40)) ASKY=$((30 + 720 - 24 - 200 + 52))
 ctrl() { inj "KEY 0xe0 1 1" "KEY $1 1 1" "KEY $1 0 1" "KEY 0xe0 0 0"; sleep ${GAP:-4}; }
 shot() { sleep 3; get $B/screen.png "$OUT/$1.png" 2>/dev/null || get $B/screen "$OUT/$1.png" 2>/dev/null; [ -s "$OUT/$1.png" ] && echo "  screenshot $1.png" || echo "  (no screenshot for $1)"; }
 typ() {
@@ -430,7 +434,10 @@ ctrl 0x05                  # Ctrl+B
 waitstate 'running=None problems=[1-9]' 120 && ok "Ctrl+B builds in proj and the error is a problem" || bad "build: $(state)"
 waitstate 'diags=[1-9]' 10 && ok "and marks the editor" || bad "diags: $(state)"
 shot artifex-3-problems
-GAP=6 press 440 508        # the first problem (panel under the editor)
+# The first problem: the panel's first row (ui.rs Panel::Problems) at
+# body_y = py + 42, py the panel's top = 720 - 24 (status bar) - 200
+# (panel_h) in the window, which is at (40, 30) on the screen.
+GAP=6 press 400 $((30 + 720 - 24 - 200 + 42))
 waitstate 'caret=(6, 9)' 20 && ok "a click on it goes to line 6, column 9" || bad "jump: $(state)"
 
 echo "=== clangd"
@@ -686,7 +693,7 @@ if V "test -f $W/proj/work/app/Makefile"; then
     waitstate 'ask=Some("app")' 300 && ok "make run builds it and asks to Run app in Artifex" || bad "ask: $(state) $(V "tail -5 $B/artifex.log")"
     shot artifex-6-ask
     # The question's Run button (ui.rs: over the output, right-aligned).
-    GAP=8 press 980 520
+    GAP=8 press $ASKX $ASKY
     DEV=dev.alice.proj.org.example.app
     # Under TCG a busy guest (rust-analyzer still indexing) can take more
     # than the press's 1 s lifetime to reach frescod: ask once more then.
@@ -696,7 +703,7 @@ if V "test -f $W/proj/work/app/Makefile"; then
         n=$((n + 1)); echo "  (the press expired on the way: again, $n)"
         waitstate 'running=None' 120
         ctrl 0x15
-        waitstate 'ask=Some("app")' 300 && GAP=8 press 980 520
+        waitstate 'ask=Some("app")' 300 && GAP=8 press $ASKX $ASKY
     done
     waitstate "note=Some(\"Running $DEV\")" 120 && ok "a press on Run starts it as a dev app ($DEV)" || bad "run: $(state) $(V "grep -i 'Run\|REFUSED' $LOG | tail -3")"
     waitstate 'running=None' 60 && ok "and make run ends" || bad "make run still running: $(state)"
@@ -732,7 +739,7 @@ if V "test -f $W/proj/work/app/Makefile" && V "jexec ws_alice_proj test -x /atri
     inj "KEY 0x3e 1" "KEY 0x3e 0"
     waitstate 'ask=Some("app")' 300 && ok "F5 builds app and asks to Debug it" || bad "debug ask: $(state) $(V "tail -5 $B/artifex.log")"
     shot artifex-8-debug-ask
-    GAP=8 press 980 520
+    GAP=8 press $ASKX $ASKY
     DEV=dev.alice.proj.org.example.app
     # As for Run: a press that reached frescod too late is asked again.
     n=0
@@ -740,7 +747,7 @@ if V "test -f $W/proj/work/app/Makefile" && V "jexec ws_alice_proj test -x /atri
         && state | grep -q 'press was too long ago'; do
         n=$((n + 1)); echo "  (the press expired on the way: again, $n)"
         inj "KEY 0x3e 1" "KEY 0x3e 0"
-        waitstate 'ask=Some("app")' 300 && GAP=8 press 980 520
+        waitstate 'ask=Some("app")' 300 && GAP=8 press $ASKX $ASKY
     done
     waitstate 'dbg=Some(("Stopped (breakpoint)", true, Some("app/app.c:3' 300 \
         && ok "the press starts it and lldb-dap stops it at the breakpoint ($(state | grep -o 'app/app.c:[0-9]*' | tail -1))" || bad "debug: $(state) $(V "grep -i 'debug\|REFUSED' $LOG | tail -4")"
@@ -873,7 +880,7 @@ if want inspect && V "test -x $W/proj/work/ui/bin/ui"; then
     # the debugged app's closes.
     press 296 52
     waitstate 'ask=Some("ui")' 300 && ok "make run asks to Run ui" || bad "ask: $(state)"
-    GAP=8 press 980 520
+    GAP=8 press $ASKX $ASKY
     UIDEV=dev.alice.proj.org.example.ui
     n=0
     while [ $n -lt 3 ] && ! waitstate "note=Some(\"Running $UIDEV\")" 120 \
@@ -881,7 +888,7 @@ if want inspect && V "test -x $W/proj/work/ui/bin/ui"; then
         n=$((n + 1)); echo "  (the press expired on the way: again, $n)"
         waitstate 'running=None' 120
         press 296 52
-        waitstate 'ask=Some("ui")' 300 && GAP=8 press 980 520
+        waitstate 'ask=Some("ui")' 300 && GAP=8 press $ASKX $ASKY
     done
     waitstate "note=Some(\"Running $UIDEV\")" 120 && ok "the press runs it with the inspector ($UIDEV)" || bad "run: $(state) $(V "grep -i 'Inspect\|REFUSED' $LOG | tail -3")"
     V "grep -q '$UIDEV starts with the inspector at fd 3' $LOG" && ok "portcullisd puts the inspector's socket at its fd 3" || bad "no socket: $(V "grep '$UIDEV' $LOG | tail -3")"
@@ -897,17 +904,20 @@ if want inspect && V "test -x $W/proj/work/ui/bin/ui"; then
     # app's button, in its window at the screen's top-left. (The window
     # has no background: a press between glyphs of its text goes through
     # to Artifex under it.)
-    press 864 102
+    # Pick: x1 - 332, 112 wide, 12 below the view's top (views.rs
+    # inspect), the view's right edge x1 the window's (40 + 1280) and its
+    # top under the toolbar (30 + 44).
+    press $((1320 - 332 + 56)) $((74 + 12 + 16))
     waitstate "inspect=Some((\"$UIDEV\", true, true, [0-9]*, true," 30 && ok "Pick waits for a press in the app" || bad "pick: $(state | sed 's/.*inspect=//')"
     press 84 88
     LT=$(grep -n 'Button::primary("Press")' "$ROOT/sdk/templates/app/src/main.rs" | head -1 | cut -d: -f1)
     waitstate "inspect=Some((\"$UIDEV\", true, true, [0-9]*, false, false, Some(\"[A-Za-z]*\"), Some(\"ui/src/main.rs:$LT\")" 60 \
         && ok "the press picks its button, drawn at ui/src/main.rs:$LT ($(state | sed 's/.*inspect=Some(([^,]*, [^,]*, [^,]*, [^,]*, [^,]*, [^,]*, Some("\([^"]*\)").*/\1/'))" || bad "picked: $(state | sed 's/.*inspect=//')"
     shot artifex-23-inspect-picked
-    press 974 103              # Bounds
+    press $((1320 - 212 + 46)) $((74 + 12 + 4 + 13))   # Bounds: the chip at x1 - 212, 92 x 26
     waitstate "inspect=Some((\"$UIDEV\", true, true, [0-9]*, false, true," 30 && ok "Bounds outlines every box in the app" || bad "bounds: $(state | sed 's/.*inspect=//')"
     shot artifex-24-inspect-bounds
-    press 1050 158             # Go to source
+    press $((1320 - 20 - 140 + 70)) $((74 + 56 + 12 + 16))   # Go to source: x1 - 20 - 140, under the 56-high head
     waitstate "tabs=\\[[^]]*ui/src/main.rs[^]]*\\] active=[^ ]* caret=($LT, 1)" 20 && ok "Go to source opens main.rs at line $LT" || bad "source: $(state)"
     V "for j in \$(jls name | grep '^dev_alice_'); do jail -r \$j; done" >/dev/null 2>&1
     waitstate "inspect=Some((\"$UIDEV\", false, true," 60 && ok "when the app ends its last tree stays, marked ended" || bad "ended: $(state | sed 's/.*inspect=//')"
@@ -928,7 +938,7 @@ if want inspect && V "grep -q atrium__site /usr/include/atrium/atrium.h" && V "t
     waitstate "active=Some($(( ${T:-3} - 1 )))" 20 || bad "app.c tab: $(state)"
     press 296 52               # Run: make run, which asks to Run app
     waitstate 'ask=Some("app")' 300 && ok "make run asks to Run app" || bad "c ask: $(state)"
-    GAP=8 press 980 520
+    GAP=8 press $ASKX $ASKY
     CDEV=dev.alice.proj.org.example.app
     n=0
     while [ $n -lt 3 ] && ! waitstate "note=Some(\"Running $CDEV\")" 120 \
@@ -936,7 +946,7 @@ if want inspect && V "grep -q atrium__site /usr/include/atrium/atrium.h" && V "t
         n=$((n + 1)); echo "  (the press expired on the way: again, $n)"
         waitstate 'running=None' 120
         press 296 52
-        waitstate 'ask=Some("app")' 300 && GAP=8 press 980 520
+        waitstate 'ask=Some("app")' 300 && GAP=8 press $ASKX $ASKY
     done
     waitstate "inspect=Some((\"$CDEV\", true, true, [1-9]" 300 && ok "a C dev build answers with its frame ($(state | sed 's/.*inspect=Some(([^,]*, true, true, \([0-9]*\).*/\1/') nodes)" \
         || bad "no C frame: $(state | sed 's/.*inspect=//')"
@@ -944,7 +954,7 @@ if want inspect && V "grep -q atrium__site /usr/include/atrium/atrium.h" && V "t
     case "$I" in ''|*[!0-9]*) I=5;; esac
     press 64 $((100 + 42 * I))
     waitstate 'view=Inspect' 20 || bad "c view: $(state)"
-    press 864 102
+    press $((1320 - 332 + 56)) $((74 + 12 + 16))
     waitstate "inspect=Some((\"$CDEV\", true, true, [0-9]*, true," 30 || bad "c pick: $(state | sed 's/.*inspect=//')"
     # The window's background rect, left of Artifex's window.
     press 20 300
@@ -1129,7 +1139,10 @@ else
 fi
 
 echo "=== terminal"
-press 1080 52              # the bar's Terminal button
+# The bar's Terminal button (ui.rs, the right cluster): its group of New
+# project (112) and Terminal (92), 2 apart in a 2-padded track, ends 10
+# from the window's right edge; the window is at (40, 30).
+press $((40 + 1280 - 10 - 2 - 46)) 52
 i=0; while [ $i -lt 30 ] && ! V "grep -q 'console in workspace/proj' $LOG"; do sleep 2; i=$((i+2)); done
 V "grep -q 'console in workspace/proj' $LOG" && ok "Terminal opens proj's terminal" || bad "terminal: $(V "grep -i console $LOG | tail -2")"
 shot artifex-4-terminal

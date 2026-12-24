@@ -508,7 +508,7 @@ impl<M: Mem> Kernel<M> {
         for n in thread::WAIT_ROOT..=thread::WAIT_ACCEPT {
             self.thread_store(t, n, 0)?;
         }
-        Ok(())
+        self.set_fault_wait(t, false)
     }
 
     /// End the thread's wait, if it has one, from outside. One step.
@@ -516,9 +516,145 @@ impl<M: Mem> Kernel<M> {
         let Some(wait) = t.wait(&self.mem, self.keys)? else {
             return Ok(());
         };
+        // A thread that waits for its fault to be heard made no
+        // call: there is nothing to tell it, and it runs its
+        // instruction again.
+        let fault = self.fault_wait(t)?;
         self.leave(t, wait)?;
-        t.set_answer(&mut self.mem, Some(Err(why)))?;
+        t.set_answer(&mut self.mem, (!fault).then_some(Err(why)))?;
         self.requeue(t)
+    }
+
+    /// Whether the wait the thread is in is a fault's (kernel spec
+    /// §4.3a).
+    ///
+    /// # Errors
+    /// `NoMemory`.
+    pub fn fault_wait(&self, t: Header) -> Result<bool, Fault> {
+        Ok(thread::FAULT_WAIT.get(self.thread_load(t, thread::FAULTS)?) != 0)
+    }
+
+    fn set_fault_wait(&mut self, t: Header, on: bool) -> Result<(), Fault> {
+        let word = self.thread_load(t, thread::FAULTS)?;
+        let word = thread::FAULT_WAIT
+            .set(word, u64::from(on))
+            .ok_or(Fault::Corrupt(t.at()))?;
+        self.thread_store(t, thread::FAULTS, word)
+    }
+
+    /// Where the thread's faults are reported, and how many it has
+    /// had.
+    ///
+    /// # Errors
+    /// `NoMemory`.
+    pub fn faults_of(&self, t: Header) -> Result<(Option<SlotAddr>, u32), Fault> {
+        let word = self.thread_load(t, thread::FAULTS)?;
+        let at = if thread::FAULT_SET.get(word) == 0 {
+            None
+        } else {
+            Some(SlotAddr::from_raw(self.thread_load(t, thread::FAULT_AT)?))
+        };
+        let count =
+            u32::try_from(thread::FAULT_COUNT.get(word)).map_err(|_| Fault::Corrupt(t.at()))?;
+        Ok((at, count))
+    }
+
+    /// `Thread.SetFaultEndpoint` (kernel spec §4.3a): the thread's
+    /// faults are reported through the capability at this address
+    /// from its root CNode, followed when a fault comes and again
+    /// where a handler meets it; `None` for nowhere. Nothing is
+    /// looked up now and no wait ends.
+    ///
+    /// # Errors
+    /// `EmptySlot`, `WrongKind`; `NoRights` without the write right
+    /// on the thread capability.
+    pub fn set_fault_endpoint(
+        &mut self,
+        thread: SlotName,
+        at: Option<SlotAddr>,
+    ) -> Result<(), Stop> {
+        let t = self.written(thread, ObjectType::Thread)?.object;
+        self.fault_at(t, at)?;
+        Ok(())
+    }
+
+    pub(crate) fn fault_at(&mut self, t: Header, at: Option<SlotAddr>) -> Result<(), Fault> {
+        let word = self.thread_load(t, thread::FAULTS)?;
+        let word = thread::FAULT_SET
+            .set(word, u64::from(at.is_some()))
+            .ok_or(Fault::Corrupt(t.at()))?;
+        self.thread_store(t, thread::FAULTS, word)?;
+        self.thread_store(t, thread::FAULT_AT, at.map_or(0, SlotAddr::raw))
+    }
+
+    /// The thread `thread`, which a core runs, has faulted (kernel
+    /// spec §4.3a). With a fault endpoint that can be waited at it
+    /// waits there as a caller does, with `message` as what it
+    /// sends, until a handler answers; no end of that wait leaves it
+    /// an answer. Without one it is stopped as `Suspend` stops a
+    /// thread, and the message is dropped. Either way the fault
+    /// is counted, and the count is the message's fifth word.
+    /// `Preempted` means receivers that could not be served were
+    /// sent away and the budget ran out: the thread is as it was,
+    /// runs its instruction again and faults again.
+    ///
+    /// The message's header and first four words are the caller's
+    /// (the kernel proper's entry code); it has at most six words
+    /// and no capability.
+    ///
+    /// # Errors
+    /// `NotConfigured` for a thread that cannot run, which no core
+    /// runs; a `Fault`.
+    pub fn faulted(
+        &mut self,
+        thread: Header,
+        budget: u32,
+        message: Message,
+    ) -> Result<Progress, Stop> {
+        self.may_block(thread)?;
+        let (at, count) = self.faults_of(thread)?;
+        let count = count.saturating_add(1);
+        let mut message = message;
+        if let Some(word) = message.words.get_mut(4) {
+            *word = u64::from(count);
+        }
+        let heard = match at {
+            // It takes nothing of the answer.
+            Some(via) => self.call_as(
+                thread,
+                via,
+                &[],
+                (
+                    &[],
+                    Accept {
+                        moved: false,
+                        owner: false,
+                        kinds: Kinds::NONE,
+                    },
+                ),
+                budget,
+                (FOREVER, Some(message), true),
+            ),
+            None => Err(Error::NotConfigured.into()),
+        };
+        match heard {
+            Ok(Progress::Preempted) => return Ok(Progress::Preempted),
+            Ok(Progress::Done) => {}
+            // Nobody to hear of it: the thread stops.
+            Err(Stop::Refused(_)) => {
+                self.give_up(thread)?;
+                thread.set_started(&mut self.mem, false)?;
+                thread.set_answer(&mut self.mem, None)?;
+                self.requeue(thread)?;
+            }
+            Err(fault) => return Err(fault),
+        }
+        let word = self.thread_load(thread, thread::FAULTS)?;
+        let word = thread::FAULT_COUNT
+            .set(word, u64::from(count))
+            .ok_or(Fault::Corrupt(thread.at()))?;
+        self.thread_store(thread, thread::FAULTS, word)?;
+        Ok(Progress::Done)
     }
 
     /// The last capability to a Reply object is gone: the thread it
@@ -840,9 +976,26 @@ impl<M: Mem> Kernel<M> {
         budget: u32,
         sent: (u64, Option<Message>),
     ) -> Result<Progress, Stop> {
-        let (into, accept) = taking;
         let (until, message) = sent;
-        let (message, beyond) = Self::sendable(message)?;
+        // A program's header never has the kernel's bits.
+        Self::sendable(message)?;
+        self.call_as(caller, via, items, taking, budget, (until, message, false))
+    }
+
+    /// A call, or (`fault`) the report of a fault as one: the same
+    /// wait, marked so that no end of it gives the thread an answer.
+    fn call_as(
+        &mut self,
+        caller: Header,
+        via: SlotAddr,
+        items: &[(SlotAddr, Give)],
+        taking: (&[SlotAddr], Accept),
+        budget: u32,
+        sent: (u64, Option<Message>, bool),
+    ) -> Result<Progress, Stop> {
+        let (into, accept) = taking;
+        let (until, message, fault) = sent;
+        let beyond = Self::beyond(message);
         if until == 0 {
             return Err(Error::BadArgument.into());
         }
@@ -888,6 +1041,7 @@ impl<M: Mem> Kernel<M> {
             caller.set_answer(&mut self.mem, None)?;
             // What it sends waits with it.
             caller.set_message(&mut self.mem, message)?;
+            self.set_fault_wait(caller, fault)?;
             self.timer_begin(caller, until)?;
             return Ok(Progress::Done);
         };
@@ -906,6 +1060,7 @@ impl<M: Mem> Kernel<M> {
         self.give_up(caller)?;
         caller.set_message(&mut self.mem, None)?;
         self.held_for_answer(caller, reply, root, &into, accept)?;
+        self.set_fault_wait(caller, fault)?;
         self.timer_begin(caller, until)?;
         Ok(Progress::Done)
     }
@@ -1033,8 +1188,10 @@ impl<M: Mem> Kernel<M> {
                     // (`leave_place` clears the caller's.)
                     self.copy_words(caller, receiver, beyond)?;
                     receiver.set_message(&mut self.mem, message)?;
+                    let fault = self.fault_wait(caller)?;
                     self.leave_place(caller, Waiting::Calling(endpoint))?;
                     self.held_for_answer(caller, held, theirs, &names.into, names.accept)?;
+                    self.set_fault_wait(caller, fault)?;
                     receiver.set_answer(&mut self.mem, Some(Ok(badge)))?;
                     return Ok(Progress::Done);
                 }
@@ -1117,8 +1274,11 @@ impl<M: Mem> Kernel<M> {
             return Err(Error::ReplyUsed.into());
         }
         self.sends_words(from, beyond)?;
+        // The answer to a fault only lets the thread go on: it takes
+        // no word and no capability of it (kernel spec §4.3a).
+        let fault = self.fault_wait(caller)?;
         // A caller that cannot take the words takes nothing.
-        let mut answer = match self.takes_words(caller, beyond) {
+        let mut answer = match self.takes_words(caller, if fault { 0 } else { beyond }) {
             Ok(()) => Ok(0),
             Err(Stop::Refused(e)) => Err(e),
             Err(fault) => return Err(fault),
@@ -1156,14 +1316,15 @@ impl<M: Mem> Kernel<M> {
                 Err(fault) => return Err(fault),
             }
         }
-        if let (Ok(_), Some(server)) = (answer, from) {
+        if let (Ok(_), Some(server), false) = (answer, from, fault) {
             self.copy_words(server, caller, beyond)?;
         }
         self.leave(caller, Waiting::Answering(held))?;
-        caller.set_answer(&mut self.mem, Some(answer))?;
+        caller.set_answer(&mut self.mem, (!fault).then_some(answer))?;
         // The answer's words go with an answer that is whole: a
         // caller let go with an error has the error and no more.
-        caller.set_message(&mut self.mem, message.filter(|_| answer.is_ok()))?;
+        let whole = answer.is_ok() && !fault;
+        caller.set_message(&mut self.mem, message.filter(|_| whole))?;
         self.requeue(caller)?;
         Ok(match answer {
             Ok(_) => Answered::Whole,

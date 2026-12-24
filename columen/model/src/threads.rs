@@ -299,6 +299,33 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(())
     }
 
+    /// `Thread.SetFaultEndpoint` (kernel spec §4.3a): from now on the
+    /// thread's faults are reported through the capability at this
+    /// address from its root CNode, followed when a fault comes and
+    /// again where a handler meets it; `None` for nowhere. Needs
+    /// WRITE on the thread. Nothing is looked up now, and no wait
+    /// ends.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`.
+    pub fn set_fault_endpoint(
+        &mut self,
+        thread: SlotRef,
+        at: Option<crate::SlotAddr>,
+    ) -> Result<(), Error> {
+        let tcap = self.written(thread, Kind::Thread)?;
+        self.obj_mut(tcap.obj)?.fault_at = at;
+        Ok(())
+    }
+
+    /// Where the thread's faults are reported, and how many it has
+    /// had. For checkers.
+    #[must_use]
+    pub fn faults_of(&self, thread: ObjId) -> Option<(Option<crate::SlotAddr>, u32)> {
+        let t = self.objs.get(usize::from(thread.0))?;
+        (t.kind == Some(Kind::Thread)).then_some((t.fault_at, t.faults))
+    }
+
     /// The frame that is the thread's message buffer. For checkers.
     #[must_use]
     pub fn thread_buffer(&self, thread: ObjId) -> Option<ObjId> {

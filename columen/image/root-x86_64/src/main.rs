@@ -111,6 +111,34 @@ impl Kernel {
         [status, said, first, second]
     }
 
+    /// A receive (`Recv`, or `ReplyRecv` with nothing in its answer)
+    /// with a deadline, for a thread that handles faults: the status,
+    /// the badge, the header and the five words of a fault's message
+    /// (kernel spec §4.3a).
+    #[cfg(feature = "test")]
+    fn heard(self, trap: Trap, slots: (u32, u32), deadline: u64) -> [u64; 8] {
+        let (status, badge, said): (u64, u64, u64);
+        let (a, b, c, d, e): (u64, u64, u64, u64, u64);
+        // SAFETY: as in `trap_answered`; the kernel answers a
+        // message trap in the registers named as written.
+        unsafe {
+            asm!(
+                "call {page}",
+                page = in(reg) self.page,
+                inout("rax") trap.raw() => status,
+                inout("rdi") SlotAddr::root(slots.0).raw() => badge,
+                inout("rsi") 0u64 => said,
+                inout("rdx") SlotAddr::root(slots.1).raw() => _,
+                inout("r10") deadline => _,
+                inout("r8") 0u64 => a, inout("r9") 0u64 => b,
+                inout("r12") 0u64 => c, inout("r13") 0u64 => d,
+                inout("r14") 0u64 => e, inout("r15") 0u64 => _,
+                out("rcx") _, out("r11") _,
+            );
+        }
+        [status, badge, said, a, b, c, d, e]
+    }
+
     /// `Wait` on the notification in `slot` without end: the status,
     /// and the bits that were there.
     #[cfg(feature = "test")]
@@ -434,6 +462,31 @@ mod test {
         "call qword ptr [rsp]",
         "jmp 4b",
     );
+    // And one that faults: it waits at the notification until it is
+    // told to go, counts one, writes to the address in the fourth
+    // word, where nothing is mapped until whoever hears of the fault
+    // maps something, counts 256 for having gone on, and runs an
+    // instruction that is none, which nobody can mend: what comes
+    // after it is never run.
+    core::arch::global_asm!(
+        ".global columen_test_faults",
+        "columen_test_faults:",
+        "mov eax, 5",
+        "mov rdi, [rsp + 8]",
+        "xor esi, esi",
+        "mov r10, -1",
+        "call qword ptr [rsp]",
+        "mov rcx, [rsp + 16]",
+        "mov rbx, [rsp + 24]",
+        "lock inc qword ptr [rcx]",
+        "mov qword ptr [rbx], 0x5a",
+        "lock add qword ptr [rcx], 0x100",
+        "ud2",
+        "lock add qword ptr [rcx], 0x10000",
+        "2:",
+        "pause",
+        "jmp 2b",
+    );
     const _: () =
         assert!(Trap::Wait.raw() == 5 && Trap::Signal.raw() == 4 && Trap::Yield.raw() == 6);
     const _: () = assert!(Trap::Recv.raw() == 2 && Trap::ReplyRecv.raw() == 1);
@@ -444,6 +497,7 @@ mod test {
         fn columen_test_signals();
         fn columen_test_times_out();
         fn columen_test_serves();
+        fn columen_test_faults();
     }
 
     /// Where a thread that runs one of them begins.
@@ -2342,6 +2396,135 @@ mod test {
                 begun && ended && good == 100 && served == 100,
                 [good, served, bad[0]],
             );
+        }
+        // Faults as messages (kernel spec §4.3a). A thread whose
+        // faults go to the endpoint, through a capability with a
+        // badge, writes where nothing is mapped: this thread hears
+        // of it (the kind, the kernel's mark, the address, the
+        // processor's error code and number, the count), maps a
+        // frame there and answers; the thread makes its write again
+        // and goes on to an instruction that is none, which is heard
+        // of next and never answered: the thread is suspended. On
+        // this core it is then resumed with nowhere for its faults
+        // to go, faults and is stopped, which the count of the fault
+        // after that shows.
+        {
+            use columen_abi::{fault, Fault, MessageInfo, Rights, FAULT_REPORT};
+            let (told, mine) = (free.wrapping_add(5), free.wrapping_add(6));
+            const BADGE: u64 = 0x51;
+            let minted = kernel.call(
+                root,
+                Method::CNodeMint,
+                &[
+                    at(door),
+                    u64::from(told),
+                    u64::from(Rights::WRITE.raw()),
+                    BADGE,
+                ],
+            );
+            let kind = |kind: Fault| {
+                MessageInfo::new(kind.raw(), fault::WORDS, 0).map_or(0, MessageInfo::raw)
+                    | FAULT_REPORT
+            };
+            let code = begins_at(columen_test_faults);
+            let within = |at: u64| at >= code && at < code.wrapping_add(96);
+            let cores = [(here, true)]
+                .into_iter()
+                .chain(other.map(|core| (core, false)));
+            for (core, alone) in cores {
+                count.store(0, Ordering::Relaxed);
+                let words = block_of(fresh);
+                let begun = begin(kernel, core, code, &words);
+                let set = kernel.call(thread, Method::ThreadSetFaultEndpoint, &[at(told)]);
+                let rung = signal(kernel);
+                let until = now().wrapping_add(hz.wrapping_mul(20));
+                let first = kernel.heard(Trap::Recv, (door, reply), until);
+                let made = [
+                    kernel.call(
+                        block,
+                        Method::UntypedRetype,
+                        &[u64::from(ObjectType::Frame.raw()), 12, at(mine)],
+                    ),
+                    kernel.call(
+                        mine,
+                        Method::FrameMap,
+                        &[at(space), fresh | u64::from(Access::Write.raw()), NO_SLOT],
+                    ),
+                ];
+                // The answer, and the wait for what comes next.
+                let second = kernel.heard(Trap::ReplyRecv, (reply, door), until);
+                let (written, counted) = (read(fresh), count.load(Ordering::Relaxed));
+                result(
+                    kernel,
+                    if alone {
+                        "fault-mended"
+                    } else {
+                        "other-core-fault-mended"
+                    },
+                    minted == 0
+                        && begun
+                        && set == 0
+                        && rung == 0
+                        && first[..3] == [0, BADGE, kind(Fault::Page)]
+                        && within(first[3])
+                        && first[4..] == [fresh, 0b110, 14, 1]
+                        && made == [0, 0]
+                        && written == 0x5a
+                        && counted == 0x101,
+                    [first[0], first[2], first[4]],
+                );
+                let stopped = kernel.method(thread, Method::ThreadSuspend);
+                let nobody = kernel.message(Trap::ReplyRecv, (reply, door), [0, 0], 0)[0];
+                result(
+                    kernel,
+                    if alone {
+                        "fault-never-answered"
+                    } else {
+                        "other-core-fault-never-answered"
+                    },
+                    second[..3] == [0, BADGE, kind(Fault::UndefinedInstruction)]
+                        && within(second[3])
+                        && second[3] > first[3]
+                        && second[4..] == [0, 0, 6, 2]
+                        && stopped == 0
+                        && nobody == error(Error::ReplyUsed),
+                    [second[0], second[2], second[7]],
+                );
+                if alone {
+                    let unset = kernel.call(thread, Method::ThreadSetFaultEndpoint, &[NO_SLOT]);
+                    let resumed = kernel.method(thread, Method::ThreadResume);
+                    // It runs, faults with nobody to hear of it, and
+                    // is stopped: the core is this thread's again.
+                    let yielded = yields(kernel);
+                    let set = kernel.call(thread, Method::ThreadSetFaultEndpoint, &[at(told)]);
+                    let again = kernel.method(thread, Method::ThreadResume);
+                    let third = kernel.heard(Trap::Recv, (door, reply), until);
+                    result(
+                        kernel,
+                        "fault-nowhere",
+                        [unset, resumed, yielded, set, again] == [0; 5]
+                            && third[..3] == [0, BADGE, kind(Fault::UndefinedInstruction)]
+                            && third[3] == second[3]
+                            && third[4..] == [0, 0, 6, 4],
+                        [third[0], third[2], third[7]],
+                    );
+                }
+                let after = count.load(Ordering::Relaxed);
+                let ended = end(kernel);
+                let unmapped = kernel.call(root, Method::CNodeDelete, &[u64::from(mine)]);
+                result(
+                    kernel,
+                    if alone {
+                        "fault-thread-ended"
+                    } else {
+                        "other-core-fault-thread-ended"
+                    },
+                    after == 0x101 && ended && unmapped == 0,
+                    [after, unmapped, 0],
+                );
+            }
+            let gone = kernel.call(root, Method::CNodeDelete, &[u64::from(told)]);
+            result(kernel, "fault-capability-deleted", gone == 0, [gone, 0, 0]);
         }
         let gone = [
             kernel.call(root, Method::CNodeDelete, &[u64::from(door)]),
