@@ -1120,7 +1120,10 @@ pub mod x86_64 {
     /// (kernel spec §8.1). [`crate::NO_WAIT`] only asks for what is
     /// there, and [`crate::FOREVER`] is no deadline. A program that
     /// leaves the register as it happens to be waits until whatever
-    /// count is in it.
+    /// count is in it. The count is of the time the machine ran
+    /// ([`crate::rate::Rate::time`] of the counter): no deadline
+    /// passes while the machine sleeps, and a wait until a time of
+    /// day is a date service's to give, not this register's.
     pub const TIMEOUT: Register = Register::R10;
     /// In and out: the message words carried in registers, in order.
     pub const WORDS: [Register; 6] = [

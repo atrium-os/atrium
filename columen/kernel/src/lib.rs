@@ -379,14 +379,25 @@ pub struct Booted<W: Words> {
 /// ([`columen_hal::x86_64::Machine::set_offset`]) before it reads
 /// the time. A counter that did not fall changes nothing.
 ///
+/// `last` is the kernel's count of time
+/// ([`columen_hal::x86_64::Machine::time`]) read as the last act
+/// before the sleep, after every other core was stopped: programs
+/// read the counter with no trap, so one may have seen a count past
+/// what the kernel was last told, and time goes on from the later of
+/// the two (review finding C-T-12). Each other core's counter began
+/// again on its own: it is started as at boot, with the check of its
+/// counter against this core's, before it is given the offset.
+///
 /// # Errors
 /// What [`Kernel::publish`] refuses: the page is gone only if
 /// its header was wiped.
 pub fn jumped<W: Words, C: columen_hal::x86_64::Cpu>(
     booted: &mut Booted<W>,
     hw: &mut columen_hal::x86_64::Machine<C>,
+    last: u64,
 ) -> Result<u64, columen_core::Stop> {
-    let (had, has) = (booted.kernel.now(), hw.time());
+    let (had, has) = (booted.kernel.now().max(last), hw.time());
+    booted.kernel.advance(had);
     if has >= had {
         return Ok(hw.offset());
     }

@@ -419,7 +419,11 @@ impl<C: Cpu> Machine<C> {
     /// count of.
     #[must_use]
     pub fn time(&self) -> u64 {
-        self.cpu.time().saturating_add(self.offset)
+        let counted = self.cpu.time();
+        // The offset is raised only by what a counter lost, so the
+        // sum is the time the machine ran: centuries from its end.
+        debug_assert!(counted.checked_add(self.offset).is_some());
+        counted.saturating_add(self.offset)
     }
 
     /// What this core adds to its processor's counter.
@@ -1670,9 +1674,6 @@ mod tests {
                 Did::Msr(0x6e0, 0),
             ]
         );
-        // A count that overflows stays at the most.
-        m.cpu_mut().words.insert(MSRS + TIME, u64::MAX - 5);
-        assert_eq!(m.time(), u64::MAX);
         assert_eq!(m.broken(), None);
     }
 
