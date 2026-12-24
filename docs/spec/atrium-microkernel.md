@@ -2115,6 +2115,70 @@ rules taken from seL4 MCS practice:
   for anything asynchronous or long-running. They account work per client themselves,
   from the badge on each ring; the kernel does not do it for them.
 
+#### 6.2a Lending, as built (2026-12-25; step 1 of two, the build not yet reviewed)
+
+Step 1 is the lending itself. Step 2 is the timeout message, the thread's slot
+for the capability it goes to, and the emergency SchedContext. **Until step 2
+is built there is a gate (review finding C-L-3, High as a gate): no passive
+server serves an endpoint that an untrusted cell can call.** The reason is the
+last limit below. The code may be on main; the root task's own passive servers
+are not to be used with app cells.
+
+- **When time is lent.** At a meeting of a `Call`, or of a fault report, where
+  the receiver is bound to no SchedContext and the caller is bound to one, the
+  caller's SchedContext is bound to the receiver. A receiver with time of its
+  own is lent nothing (an active server). `Send` lends nothing. A thread that
+  lacks only a SchedContext may receive (that is the receiving half of a
+  passive server's `ReplyRecv`, and its first `Recv` once its time is taken);
+  every other call still wants a thread that can run.
+- **The stack.** A SchedContext that is lent names the Reply object it last
+  went through and how deep it is; each such Reply object names the
+  SchedContext and the Reply object below it. A server running on lent time
+  that calls another passive server lends it on. `MAX_LEND_DEPTH` is 8: a
+  meeting that would lend deeper is refused, and the error (`TooDeep`) is the
+  caller's, like every other fault on the caller's side of a meeting; a caller
+  that waited in the queue is sent away with it and the server waits on.
+- **How it comes back.** Whenever a Reply object lets its caller go (the
+  answer, the caller's deadline, its suspension or deletion, the Reply object
+  or the endpoint deleted, the caller's capabilities gone), in that same step
+  the Reply objects above it in the stack forget the SchedContext, the thread
+  that had it loses it, and the caller is bound to it again. Servers further
+  down the chain that were working for that caller simply stop, with no time,
+  until someone lends to them again; their later answers move nothing. This is
+  a limit until step 2 tells them.
+- **A caller that is gone.** If the caller no longer exists, or is being
+  destroyed, the SchedContext is left bound to nobody. Whoever holds a
+  capability to it with the write right can bind it again; what it had used of
+  its budget stays used (a SchedContext that was out of time is still out of
+  time when it is next bound).
+- **Unbind and deletion.** `SchedContext.Unbind`, or the end of the last
+  capability, on a SchedContext that is lent ends the first lender's call with
+  `Cancelled`, which brings it back as above, and then takes it from that
+  lender. This is one step in the kernel and waits for no server (the second
+  rule of §6.2).
+- **What is refused while lent.** A SchedContext that is lent is bound to no
+  other thread (`AlreadyMapped`), and a thread that has lent its SchedContext
+  is bound to no other until its call ends (`AlreadyMapped`). The second rule
+  keeps a lender's deadline where the lent time is, below.
+- **Deadlines and cores.** A lender's deadline is kept on the timer of the core
+  the lent SchedContext is on, and moves with it when `SchedControl.Configure`
+  moves the SchedContext (at most eight lenders). So the timer that ends a
+  lender's call fires on the core where the server runs on its time, and that
+  core stops running the server in the same entry; no other core has to be
+  told (review finding C-L-1). Every other way a call ends is a call of some
+  thread and goes through the records that stop a thread on another core.
+- **Limits of step 1.** (1) Nothing tells a server that the time it was lent
+  is gone: it stops where it is. (2) The receiving half of a passive server's
+  `ReplyRecv` can come back `Preempted` when more callers have to be sent away
+  than one entry sends; the answer is given and the time with it, so the
+  server has no time on which to receive again, and never serves again. Any
+  client can bring that about by queueing unservable callers, which is why the
+  gate above stands. Step 2 binds the server's emergency SchedContext whenever
+  it is left without time in the middle of something (this, or lent time
+  running out); sending callers away is then charged to that SchedContext,
+  which is out of time after its budget and goes on from the head of the queue
+  in its next period.
+
 ### 6.3 Notifications
 
 A word of event bits. `Signal` never blocks. Interrupts, ring doorbells, timers and
