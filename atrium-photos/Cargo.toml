@@ -11,6 +11,7 @@ name = "atrium_photos"
 path = "src/lib.rs"
 
 [dependencies]
+atrium-shown = { path = "../atrium-shown" }
 rustix = { version = "1", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

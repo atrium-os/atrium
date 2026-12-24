@@ -17,7 +17,7 @@ pub const MAX_COMMENTS: usize = 64;
 /// The largest cover kept, in bytes (it goes to the image decoder).
 pub const MAX_COVER: usize = 16 << 20;
 /// The most of a file the tags are looked for in.
-pub const MAX_HEAD: usize = 32 << 20;
+pub const MAX_HEAD: usize = MAX_COVER + (1 << 20);
 
 /// What a song's tags say. Every string is checked UTF-8, controls removed,
 /// at most [`MAX_VALUE`] bytes.
@@ -75,16 +75,9 @@ pub fn read(head: &[u8], tail: &[u8]) -> Tags {
     t
 }
 
-/// Control characters out, then cut to [`MAX_VALUE`] bytes.
+/// The shared rule (atrium-shown), cut to [`MAX_VALUE`] bytes.
 fn clean(s: &str) -> String {
-    let mut out = String::new();
-    for c in s.chars().filter(|c| !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')) {
-        if out.len() + c.len_utf8() > MAX_VALUE {
-            break;
-        }
-        out.push(c);
-    }
-    out.trim().to_string()
+    atrium_shown::shown_within(s, MAX_VALUE).trim().to_string()
 }
 
 /// "3" or "3/12": the 3, if it is 1 to 9999.
@@ -125,14 +118,15 @@ fn id3v2<'a>(b: &'a [u8], t: &mut Tags) -> Option<&'a [u8]> {
     if !(3..=4).contains(&major) {
         return Some(after);
     }
-    let body = b.get(10..end.min(b.len()))?;
+    let Some(body) = b.get(10..end.min(b.len())) else { return Some(after) };
     // A whole-tag unsynchronisation (v2.3) is undone on a copy of the tag.
     let owned;
     let mut body: &[u8] = if flags & 0x80 != 0 && major == 3 { owned = unsync(body); &owned } else { body };
     if flags & 0x40 != 0 {
         // An extended header: skipped by its size.
-        let n = if major == 4 { synchsafe(body.get(..4)?)? } else { usize::try_from(be32(body, 0)?).ok()?.checked_add(4)? };
-        body = body.get(n..)?;
+        let n = if major == 4 { body.get(..4).and_then(synchsafe) } else { be32(body, 0).and_then(|v| usize::try_from(v).ok()).and_then(|v| v.checked_add(4)) };
+        let Some(rest) = n.and_then(|n| body.get(n..)) else { return Some(after) };
+        body = rest;
     }
     let mut at = 0usize;
     for _ in 0..MAX_ITEMS {
@@ -140,11 +134,12 @@ fn id3v2<'a>(b: &'a [u8], t: &mut Tags) -> Option<&'a [u8]> {
         if h[0] == 0 {
             break; // padding
         }
-        let id = std::str::from_utf8(&h[..4]).ok()?;
-        let len = if major == 4 { synchsafe(&h[4..8])? } else { usize::try_from(be32(h, 4)?).ok()? };
+        let Ok(id) = std::str::from_utf8(&h[..4]) else { break };
+        let len = if major == 4 { synchsafe(&h[4..8]) } else { be32(h, 4).and_then(|v| usize::try_from(v).ok()) };
+        let Some(len) = len else { break };
         let fflags = u16::from_be_bytes([h[8], h[9]]);
         let start = at + 10;
-        let stop = start.checked_add(len)?;
+        let Some(stop) = start.checked_add(len) else { break };
         let Some(data) = body.get(start..stop) else { break };
         at = stop;
         // v2.4: compressed 0x0008, encrypted 0x0004, unsynchronised 0x0002,
@@ -313,6 +308,7 @@ fn flac_picture(b: &[u8]) -> Option<Vec<u8>> {
 fn ogg(b: &[u8], t: &mut Tags) {
     let mut packets: Vec<Vec<u8>> = vec![Vec::new()];
     let mut at = 0usize;
+    let mut serial = None;
     for _ in 0..MAX_ITEMS {
         let Some(h) = b.get(at..at + 27) else { return };
         if &h[..4] != b"OggS" {
@@ -321,6 +317,13 @@ fn ogg(b: &[u8], t: &mut Tags) {
         let nseg = usize::from(h[26]);
         let Some(lacing) = b.get(at + 27..at + 27 + nseg) else { return };
         let mut data = at + 27 + nseg;
+        // Only the first stream's pages: another stream of a multiplexed
+        // file is skipped by its length.
+        let this = le32(h, 14);
+        if *serial.get_or_insert(this) != this {
+            at = data + lacing.iter().map(|&l| usize::from(l)).sum::<usize>();
+            continue;
+        }
         for &l in lacing {
             let Some(seg) = b.get(data..data + usize::from(l)) else { return };
             data += usize::from(l);
@@ -491,6 +494,32 @@ mod tests {
         tail[126] = 5;
         let t = read(&id3v24(&[frame4(b"TIT2", b"\x03New\x00", 0)]), &tail);
         assert_eq!((t.title.as_deref(), t.artist.as_deref(), t.year, t.track), (Some("New"), Some("V1"), Some(1987), Some(5)));
+    }
+
+    #[test]
+    fn a_junk_id3_frame_still_leaves_the_flac_behind_it() {
+        let mut tag = b"ID3\x04\x00\x00".to_vec();
+        tag.extend_from_slice(&ss(10));
+        tag.extend_from_slice(b"\xff\xfe\xfd\xfc\x80\x80\x80\x80\x00\x00"); // not UTF-8, not synchsafe
+        let c = comments(&["TITLE=Behind"]);
+        let mut f = b"fLaC".to_vec();
+        f.push(0x84); f.extend_from_slice(&(c.len() as u32).to_be_bytes()[1..]); f.extend_from_slice(&c);
+        tag.extend_from_slice(&f);
+        assert_eq!(read(&tag, &[]).title.as_deref(), Some("Behind"));
+    }
+
+    #[test]
+    fn another_streams_pages_are_skipped() {
+        let mut tags = b"OpusTags".to_vec();
+        tags.extend_from_slice(&comments(&["TITLE=Mine"]));
+        let mut theirs = page(&[b"\x03vorbisXXXX"]);
+        theirs[14] = 9; // another serial
+        let mut other_tags = b"OpusTags".to_vec();
+        other_tags.extend_from_slice(&comments(&["TITLE=Theirs"]));
+        let mut theirs2 = page(&[&other_tags]);
+        theirs2[14] = 9;
+        let o = [page(&[b"OpusHead"]), theirs, theirs2, page(&[&tags])].concat();
+        assert_eq!(read(&o, &[]).title.as_deref(), Some("Mine"));
     }
 
     /// Every byte of good tags changed and every cut: no panic (a stand-in

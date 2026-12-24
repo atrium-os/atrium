@@ -127,5 +127,10 @@ packet (at most 512 pages, a packet at most 1 MiB). The first of each
 tag wins. Values are UTF-8, controls and bidi characters removed, cut to
 1 KiB; at most 64 comments; a cover at most 16 MiB. Every byte of good
 tags changed four ways and every cut is a test (the stand-in for the fuzz
-target). Not yet: MP4 `ilst` (with M4A, §7 q2), the decoders (FLAC, MP3,
+target). After review: the head read is at most 17 MiB (a cover and 1 MiB),
+so the tag worker's `RLIMIT_AS` is at least 3 × that (the tag, an
+unsynchronised copy and the cover) plus its own; a bad ID3 frame ends the
+frame walk but not the read, so FLAC or Ogg tags behind it are still found;
+Ogg pages of another stream are skipped; values go through the one shared
+rule, `atrium-shown` (also Photos' names). 9 host tests. Not yet: MP4 `ilst` (with M4A, §7 q2), the decoders (FLAC, MP3,
 WAV), the worker process.

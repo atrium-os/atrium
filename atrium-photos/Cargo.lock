@@ -6,11 +6,16 @@ version = 4
 name = "atrium-photos"
 version = "0.1.0"
 dependencies = [
+ "atrium-shown",
  "rustix",
  "serde",
  "serde_json",
  "tempfile",
 ]
+
+[[package]]
+name = "atrium-shown"
+version = "0.1.0"
 
 [[package]]
 name = "bitflags"

@@ -7,6 +7,7 @@ publish = false
 description = "Music (docs/spec/music.md): song tag readers (ID3v2/v1, FLAC, Ogg Vorbis/Opus comments), safe Rust, bounded. Run only in Music's Capsicum worker."
 
 [dependencies]
+atrium-shown = { path = "../atrium-shown" }
 
 [profile.release]
 panic = "abort"
