@@ -369,7 +369,7 @@ pub struct Booted<W: Words> {
 }
 
 /// The most ranges of memory the kernel says it took.
-pub const MOST_TAKEN: usize = 16;
+pub const MOST_TAKEN: usize = 20;
 
 /// What the boot information will say, kept from the boot to where
 /// the first cell is built.
@@ -401,6 +401,8 @@ pub struct Told {
     /// The slots of the SchedControl, the IommuControl, the
     /// ExecGrant and the IrqControl.
     pub controls: [u32; 4],
+    /// The slot of the rate page's capability, where there is one.
+    pub rate: Option<u32>,
     /// The ranges of registers of devices, each with the slot of its
     /// untyped object.
     pub devices: [told::Device; handed::MOST_RANGES],
@@ -1389,6 +1391,10 @@ pub fn boot<P: Platform>(
         .saturating_add(8)
         .saturating_add(u64::try_from(handed::MOST_RANGES).unwrap_or(u64::MAX))
         .saturating_mul(HEADER_BYTES);
+    // What programs turn the time counter's count into nanoseconds
+    // with (kernel design §8.1): nothing where nobody says how often
+    // the counter counts.
+    let rate = columen_abi::rate::Rate::of(time_hz.unwrap_or(0));
     let core_bytes = core_memory(Phys::new(0).ok_or(Stopped::NoMemory)?)
         .words()
         .saturating_mul(8);
@@ -1407,9 +1413,14 @@ pub fn boot<P: Platform>(
             } else {
                 Some(take(group_bytes)?)
             },
+            // The rate page, where the rate is known.
+            match rate {
+                None => None,
+                Some(_) => Some(take(PAGE)?),
+            },
         ))
     })();
-    let (template, root_body, headers, core_base, group_base) =
+    let (template, root_body, headers, core_base, group_base, rate_page) =
         taken.inspect_err(|_: &Stopped| {
             say!("columen: STOP not enough free memory for the kernel's objects");
         })?;
@@ -1421,6 +1432,9 @@ pub fn boot<P: Platform>(
     note(core_base.raw(), pages(core_bytes), Why::Cores);
     if let Some(base) = group_base {
         note(base.raw(), pages(group_bytes), Why::Iommu);
+    }
+    if let Some(page) = rate_page {
+        note(page.raw(), 1, Why::Objects);
     }
     if taken_count > MOST_TAKEN {
         say!("columen: STOP the kernel took more ranges than it has room to say");
@@ -1597,7 +1611,15 @@ pub fn boot<P: Platform>(
         // After the headers of the blocks, before those of the
         // device ranges.
         irq_control: Some(header(MOST_BLOCKS.saturating_add(5))?),
-        published: None,
+        // The header after it: the two before those of the device
+        // ranges are nobody else's.
+        published: match rate_page {
+            None => None,
+            Some(page) => Some(columen_core::Published {
+                header: header(MOST_BLOCKS.saturating_add(6))?,
+                page,
+            }),
+        },
         groups: group_base.map(|base| Groups {
             base,
             count: places,
@@ -1627,8 +1649,10 @@ pub fn boot<P: Platform>(
         // IrqControl the one below them.
         free_slots: (
             boot.memory_index_of(u32::try_from(more.len()).map_err(|_| Stopped::NoMemory)?),
-            boot.irq_control_index(),
+            boot.published
+                .map_or(boot.irq_control_index(), |_| boot.published_index()),
         ),
+        rate: boot.published.map(|_| boot.published_index()),
         controls: [
             boot.sched_control_index(),
             boot.iommu_control_index(),
@@ -1728,6 +1752,16 @@ pub fn boot<P: Platform>(
         say!("columen: STOP the kernel refused its boot: {f:?}");
         Stopped::Kernel(f)
     })?;
+    // The rate page says its rate from here on: written once now,
+    // and again only when the counter itself has jumped.
+    if let Some(rate) = rate {
+        let words = rate.words();
+        let after = words.get(1..).unwrap_or(&[]);
+        if let Err(stop) = kernel.publish(after) {
+            say!("columen: STOP the rate page could not be written: {stop:?}");
+            return Err(Stopped::NoMemory);
+        }
+    }
     // The core that boots starts here, before it does anything else
     // with the kernel, and every other core when it is started.
     kernel.start_core(u32::from(boot_core)).map_err(|f| {

@@ -1851,7 +1851,7 @@ mod test {
         // information's, as a multiplier, and the wait just made is
         // by it a fiftieth of a second and less than a second. The
         // page is to be read and never written: a write is a fault.
-        let (_, page) = slot(What::Rate).unwrap_or((0, 0));
+        let (rate_slot, page) = slot(What::Rate).unwrap_or((0, 0));
         let rate = Rate::read(|n| read(page.wrapping_add((n as u64).wrapping_mul(8))));
         let second = rate.map_or(0, |r| r.nanoseconds(hz));
         let began = deadline.wrapping_sub(hz / 50);
@@ -1872,6 +1872,25 @@ mod test {
             "rate-page-not-written",
             page != 0 && fault.code == 14 && fault.error == 7 && fault.address == page,
             [fault.code, fault.error, fault.address],
+        );
+        // It is the kernel's own (review finding C-T-10): its
+        // capability maps it to be read and in no other way, and it
+        // is never sealed, since the kernel writes it again.
+        let again = kernel.call(
+            rate_slot,
+            Method::FrameMap,
+            &[
+                SlotAddr::root(space).raw(),
+                page.wrapping_add(0x1000) | u64::from(Access::Write.raw()),
+                NO_SLOT,
+            ],
+        );
+        let sealed = kernel.method(rate_slot, Method::FrameSeal);
+        result(
+            kernel,
+            "rate-page-kernels-own",
+            rate_slot != 0 && again == error(Error::WrongKind) && sealed == error(Error::WrongKind),
+            [again, sealed, 0],
         );
         // A deadline that has passed is an answer at once, nought
         // only asks, and bits that are there win over both.

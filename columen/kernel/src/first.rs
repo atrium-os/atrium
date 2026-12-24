@@ -20,8 +20,8 @@
 //! - a page of random words at [`SEED`], to be read and written, in
 //!   a frame that is not sealed and has this one capability: the
 //!   root task takes the words, overwrites them and deletes it;
-//! - the rate page at [`RATE`], sealed and to be read, where the
-//!   kernel knows how often the time counter counts;
+//! - the rate page at [`RATE`], the kernel's own and to be read,
+//!   where the kernel knows how often the time counter counts;
 //! - the boot information at [`INFO`], sealed and to be read;
 //! - the stack below [`STACK_TOP`], with nothing mapped under it.
 //!
@@ -492,18 +492,15 @@ pub fn build<M: Mem, F: File + ?Sized, H: Hardware>(
     })?;
     b.frame(STACK_BITS, STACK, Use::Write, What::Stack, |_| Ok(0))?;
     // The rate page: what turns the time counter's count into
-    // nanoseconds (kernel design §8.1). Sealed, so no capability to
-    // it maps it to be written. A counter whose rate is not known
-    // has no page: the root task finds none in its list.
-    if let Some(rate) = columen_abi::rate::Rate::of(told.time_hz) {
-        let words = rate.words();
-        b.frame(12, RATE, Use::Read, What::Rate, |i| {
-            Ok(usize::try_from(i)
-                .ok()
-                .and_then(|i| words.get(i))
-                .copied()
-                .unwrap_or(0))
-        })?;
+    // nanoseconds (kernel design §8.1). The kernel's own frame, made
+    // at boot of no untyped object, which the kernel alone writes
+    // and a capability maps to be read and in no other way (review
+    // finding C-T-10). A counter whose rate is not known has no
+    // page: the root task finds none in its list.
+    if let Some(index) = told.rate {
+        let page = name(index);
+        call(Step::Map, b.k.map(page, b.space, RATE, Access::Read, None))?;
+        b.note(What::Rate, page, RATE)?;
     }
 
     // The thread.

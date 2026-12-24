@@ -1089,6 +1089,23 @@ them (`ENDLESS` in the core's block, `Kernel::endless_on`, kept where a context
 is configured and where it goes, compared with the model's count after every
 step of every walk).
 
+### 4g. The page the kernel publishes (C-T-10, 2026-12-24)
+
+One frame is the kernel's own: the rate page (kernel spec §8.1). `Boot::published`
+names 64 bytes for its header and a page; `Kernel::boot` zeroes the page, makes a
+frame header with no parent, marks it (`Header::publish`: a bit beside the count of
+executable mappings, set once and part of the header's self-check, as a seal is),
+and puts one capability with the rights to read and to revoke at
+`Boot::published_index`, the slot before the IrqControl's. `map` refuses it for any
+access but reading and for a DMA domain, `seal` and `set_trap_page` refuse it, each
+with `WrongKind` and before the rights are looked at. Nothing else in the kernel
+knows the kind: a copy, a revoke and a delete go as for any frame, and the last
+delete wipes the header, after which `Kernel::published` finds nothing and forgets
+where it was. `Kernel::publish(words)` writes the page from its second word on under
+the version in the first (odd while written, then two more than before); it is not a
+call and takes no capability. The model's `State::with_published` and `publish` are
+the same object and step; the lockstep world `boot_published` walks both.
+
 ## 5. Order of building
 
 Each step is a change set that goes to the reviewer, with the model's tests for that
