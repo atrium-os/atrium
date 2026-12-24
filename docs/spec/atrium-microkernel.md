@@ -2172,7 +2172,12 @@ the address, as it forgets where faults go.
   as before. A caller in the queue is therefore met within two receives,
   whatever is signalled. The thread keeps one flag for this: set by a receive
   answered at once with bits, cleared when a receive meets a caller or comes to
-  wait.
+  wait. In such a receive the callers that can no longer be served are sent
+  away before the bits answer, each for a unit of the receive's budget, as in
+  any receive that looks at the queue: so what holds is that a receive that is
+  *refused* changes nothing, not that one answered with bits changes nothing
+  else. A receive that comes back `Preempted` keeps the flag, and looks at the
+  callers again when it is made again, not at the bits.
 - **While it waits it has the notification's one place** (§6.3), beside its
   place among the endpoint's receivers. If another thread has that place and
   can still be served, the receive is refused with `AlreadyBound` before

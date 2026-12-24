@@ -1324,7 +1324,9 @@ impl<M: Mem> Kernel<M> {
         // in the header, and nothing else changes; but not twice
         // running: after such an answer a caller that waits is met
         // first, so whoever may signal cannot keep the callers out
-        // (review finding C-N-3).
+        // (review finding C-N-3). The flag stands through a
+        // receive that is preempted, which so looks at the callers
+        // again.
         let listens = match self.bound_of(receiver)? {
             Some(addr) => Some(self.listens_at(root, addr)?),
             None => None,

@@ -981,7 +981,9 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         // are the answer before any caller, and nothing else changes;
         // but not twice running: after such an answer a caller that
         // waits is met first, so whoever may signal cannot keep the
-        // callers out (review finding C-N-3).
+        // callers out (review finding C-N-3). The flag stands through a
+        // receive that is preempted, which so looks at the callers
+        // again.
         let listens = match self.obj(receiver)?.bound_at {
             Some(addr) => Some(self.listens_at(receiver, addr)?),
             None => None,
