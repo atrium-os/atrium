@@ -4132,7 +4132,9 @@ Review of 2de36fe (no High). Asked for and built:
     multiplier, shift, offset and a version word; no path writes it
     again yet, which is C-T-8's to build before any suspend. The
     waited-look count: closed by the reviewer.
-  - **C-T-10 (Medium, the reviewer's, open).** A sealed frame cannot
+  - **C-T-10 (Medium, the reviewer's; built 2026-12-24, not
+    reviewed: see hal spec §10x "The page is the kernel's own").**
+    A sealed frame cannot
     carry C-T-8's offset, so the page would be made anew the day
     resume exists, and every program's mapping with it. It is to be
     a kernel-owned boot frame of its own kind before anything depends
@@ -4140,7 +4142,8 @@ Review of 2de36fe (no High). Asked for and built:
     to be read only (`Map` with write or run refused as `WrongKind`),
     the last delete removing the mappings and leaving the memory,
     the kernel alone writing it under the version word. Plant: map
-    it to be written. Not built. Taken at once from the same review:
+    it to be written (found, with nine others). Taken at once from
+    the same review:
     the sum of count and offset is made in 128 bits and the product
     in two halves, so a count near the counter's end with an offset
     does not wrap and time does not go back (host test; the plant
