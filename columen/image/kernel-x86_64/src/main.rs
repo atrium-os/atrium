@@ -234,6 +234,12 @@ struct Local {
     /// Which entry that was: its trap number and its message header,
     /// as the program had them.
     held_by: (u64, u64),
+    /// What the kernel did for that entry up to the end of that
+    /// hold: the words it zeroed, and how often the call looked
+    /// whether other cores had answered. A long hold with the work
+    /// of a short one was not the kernel's.
+    #[cfg(feature = "test")]
+    held_work: (u64, u32),
     /// Where the test image's program goes on after the fault it
     /// said it would make.
     #[cfg(feature = "test")]
@@ -684,6 +690,8 @@ fn own(core: Core, wake: &'static Wake) -> Option<&'static mut Local> {
                     waited: 0,
                     held: 0,
                     held_by: (0, 0),
+                    #[cfg(feature = "test")]
+                    held_work: (0, 0),
                     #[cfg(feature = "test")]
                     expected: None,
                     #[cfg(feature = "test")]
@@ -1332,6 +1340,8 @@ pub extern "sysv64" fn _start(handover: u64, direct: u64) -> ! {
                 held: 0,
                 held_by: (0, 0),
                 #[cfg(feature = "test")]
+                held_work: (0, 0),
+                #[cfg(feature = "test")]
                 expected: None,
                 #[cfg(feature = "test")]
                 asked: None,
@@ -1629,6 +1639,10 @@ fn user(
     // to answer, and a test image counts no answer.
     let asked = matches!(shared.booted.kernel.is_asked(local.number), Ok(true));
     #[cfg(feature = "test")]
+    let zeroed_at = shared.booted.kernel.mem().zeroed();
+    #[cfg(feature = "test")]
+    let mut looks = 0u32;
+    #[cfg(feature = "test")]
     let asked_at = {
         let _ = local.hw.told();
         local.hw.cpu().time()
@@ -1675,6 +1689,8 @@ fn user(
         local.waited = local.waited.saturating_add(1);
     }
     while let Ok(Went::Waiting(pending)) = went {
+        #[cfg(feature = "test")]
+        let zeroed = shared.booted.kernel.mem().zeroed().wrapping_sub(zeroed_at);
         drop(shared);
         // The hold ends where the lock is let go: what a test image
         // then writes to the serial line is not in it.
@@ -1684,6 +1700,14 @@ fn user(
         if now.wrapping_sub(since) > local.held {
             local.held = now.wrapping_sub(since);
             local.held_by = entered_by;
+            #[cfg(feature = "test")]
+            {
+                local.held_work = (zeroed, looks);
+            }
+        }
+        #[cfg(feature = "test")]
+        {
+            looks = looks.saturating_add(1);
         }
         let wait = wait.get_or_insert_with(|| local.patience.begin(now));
         if !wait.goes_on(now) {
@@ -1807,6 +1831,8 @@ fn user(
             );
         }
     }
+    #[cfg(feature = "test")]
+    let zeroed = shared.booted.kernel.mem().zeroed().wrapping_sub(zeroed_at);
     drop(shared);
     // The hold ends here, before a test image writes what it
     // measured: those lines took the serial line's time, not the
@@ -1822,6 +1848,10 @@ fn user(
     if held > local.held {
         local.held = held;
         local.held_by = entered_by;
+        #[cfg(feature = "test")]
+        {
+            local.held_work = (zeroed, looks);
+        }
     }
     #[cfg(feature = "test")]
     test::say(&mut local.said, serial);
@@ -1933,6 +1963,11 @@ fn finish(local: &mut Local) -> ! {
         serial.text(" with the message header ");
         serial.hex(local.held_by.1);
         serial.text("\n");
+        serial.text("columen: TEST for that entry the kernel had zeroed ");
+        serial.decimal(local.held_work.0.saturating_mul(8));
+        serial.text(" bytes and looked for other cores' answers ");
+        serial.decimal(u64::from(local.held_work.1));
+        serial.text(" times\n");
         if let Some(answered) = answered {
             serial.text("columen: TEST ");
             serial.decimal(u64::from(local.waited));
