@@ -4261,6 +4261,43 @@ Review of 2de36fe (no High). Asked for and built:
     met by the second; the walk compares the flag and counts
     such turns. The walk also counts signals from the receiver's
     own core (the reviewer's weak point).
+  - **Passive servers: lending a SchedContext over a call (mine,
+    2026-12-25; the rule reviewed before and during the build,
+    the build not reviewed).** Kernel spec §6.2a, core spec §4l,
+    hal spec §10zg. Step 1 of two: lending and its return; no
+    timeout message yet. 23 of 23 planted faults.
+    **C-L-1 (the reviewer's, before the build; built, the answer
+    read and agreed):** time taken from a thread that runs on
+    another core must stop it there first. Built so that the one
+    path that is not a call (a lender's deadline) fires on the
+    core where the server runs: the deadline is kept on the lent
+    SchedContext's core and moves with it, a lender is bound to
+    no other time meanwhile, and the timer's entry stops what its
+    own core runs. The walk failed with `RunsStopped` before this
+    and finds each part removed.
+    **C-L-2 (the reviewer's; built, agreed):** a link that
+    outlives its object. The stack is at most 8 deep and the step
+    that ends a lending clears every link above it, so none is
+    left; the model test deletes a Reply object two deep and
+    retypes one in its place.
+    **C-L-3 (High as a gate, the reviewer's; OPEN, gate in
+    force):** the receiving half of a passive server's
+    `ReplyRecv` can be made to come back `Preempted` by any
+    client that queues more unservable callers than one entry
+    sends away; the server has given the time back and never
+    receives again, for every client. **Gate, also in kernel
+    spec §6.2a: no passive server on main serves an endpoint an
+    untrusted cell can call until step 2's emergency
+    SchedContext covers this case.** Step 2 must also bound it:
+    sending away is charged to the emergency SchedContext, which
+    goes on from the head of the queue in its next period; test
+    with ten times the per-entry bound of unservable callers
+    ahead of a good caller, served within a bounded number of
+    periods.
+    **Not tested:** the kernel proper at the depth limit itself
+    (the model is, with a chain of nine; the walk reaches two
+    deep and compares the depth word); a thread deleted while it
+    holds lent time, in the walk.
   - **`Thread.ReadFaults` (mine, 2026-12-24; not reviewed).** A
     fault reported nowhere left only a count nobody could read.
     The call reads it and the address faults go to, into the

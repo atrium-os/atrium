@@ -1277,6 +1277,48 @@ compared in lockstep.
   notification went, one timed out. 21 of 21 planted faults found (10 in the
   model by its test, 10 here by the walk, one in the entry by the host test).
 
+## 4l. Lending a SchedContext over a call (2026-12-25; step 1)
+
+Kernel spec §6.2a. In the model (`lend.rs`, hooks in `wait.rs`, `threads.rs`,
+`ready.rs`, `joined.rs`) and here (`lend.rs`, hooks in `wait.rs`,
+`threads.rs`, `ready.rs`, `clock.rs`, `cores.rs`), compared in lockstep.
+
+- **Words.** SchedContext: `LENT` (the top Reply object) and `DEPTH`. Reply
+  object: `LENT` (the SchedContext) and `OUTER` (the Reply object below). All
+  are cleared by the step that ends the lending, so none outlives the object
+  it names; the model keeps birth stamps beside the names and its invariants
+  check the chain (its length is the depth; each Reply object in it names the
+  SchedContext and holds a caller that waits for the answer; no Reply object
+  outside it names the SchedContext).
+- **`lend_fit`, `lend`.** The depth is checked with the other checks of the
+  caller's side at both places a meeting is made. `lend` runs after the Reply
+  object holds the caller and before the receiver is made ready, so the
+  receiver is queued on the core of the time it now has.
+- **`unlend`.** Called wherever a Reply object lets its caller go: one place
+  in the kernel (`leave_place`, the arm of a thread that waits for an answer),
+  two in the model (`end_wait`, `reply_from`). It walks from the top of the
+  stack down to this Reply object (at most eight), takes the SchedContext from
+  its holder (off the ready queue, its deadline left on that core) and binds
+  it to the caller if that is a live thread with none.
+- **`recall`.** `detach_thread` of a lent SchedContext first cancels the call
+  of the bottom Reply object's caller (found by walking `OUTER`, at most
+  eight).
+- **`may_receive`.** A receive is allowed for a thread that lacks only a
+  SchedContext.
+- **The lender's deadline.** `lend` leaves the lender's deadline on the core of
+  the SchedContext; `lenders_follow`, called when `configure_sched_on` moves a
+  SchedContext, moves the lenders' deadlines with it. `expire` on a core calls
+  `own_stops` before it settles what the core runs: the timer's entry may have
+  taken the time from the thread this very core runs. The joined model's
+  `Expire` step does the same, and its invariant `RunsStopped` is what found
+  the need.
+- **Longest hold.** Each of the three walks is bounded by `MAX_LEND_DEPTH`.
+- **Not built.** The timeout message and the emergency SchedContext (step 2);
+  `ReplyRecv` as one step of the joined model (the traps do it; the walk
+  replies and receives in two steps); a thread deleted while it holds lent
+  time is covered by the model's test, not by the walk (its count of
+  "lent, bound to nobody" is 0).
+
 ## 5. Order of building
 
 Each step is a change set that goes to the reviewer, with the model's tests for that

@@ -4702,6 +4702,29 @@ Kernel spec §4.3a, core spec §4j.
   each place the flag is set or cleared). Kernel logic only: run on
   the software machine, not again under KVM.
 
+### 10zg. As built (a passive server, 2026-12-25)
+
+- Kernel spec §6.2a, core spec §4l. The entries needed nothing new: the
+  traps call the kernel proper as before, and `SchedContext.Unbind` was
+  already wired.
+- Host test `a_server_without_time_runs_on_its_callers` (through the traps: a
+  server with time of its own is lent none; its time taken, three rounds of a
+  call that lends and a `ReplyRecv` that gives back and waits without time;
+  the lender refused other time meanwhile; the server unbinding the time it
+  was lent ends the client's call with `Cancelled` and leaves the core idle).
+- Test program: `passive-call-answered` (the server on this core) and
+  `other-core-passive-call-answered` (the server is started on the other
+  core, its time is taken there, and each of a hundred calls then runs it on
+  this core on this thread's time). Smoke boot 216 checks.
+- Planted faults: 23 of 23 found (each place time is taken, given back or
+  forgotten; the depth and its limit at both meeting places; the lender's
+  deadline at the lending and when the time is moved; the core's own stop
+  when its timer takes the time; the two refusals; the receive allowed to a
+  thread without time).
+- The second boot case moves a thread between cores from one call to the
+  next, which is the processor's business: run under KVM before main (result
+  below).
+
 ## 11. How it is checked
 
 - `hal` is under the workspace lints (no `unsafe`, no panics, no unchecked arithmetic,
