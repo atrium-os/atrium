@@ -33,8 +33,20 @@ impl Kernel {
 
     /// Make a trap with message words and give back its status.
     fn trap_with(self, number: u64, capability: u64, info: u64, words: [u64; 6]) -> u64 {
+        self.trap_answered(number, capability, info, words).0
+    }
+
+    /// Make a trap with message words and give back its status, the
+    /// message header it left and the first word of its answer.
+    fn trap_answered(
+        self,
+        number: u64,
+        capability: u64,
+        info: u64,
+        words: [u64; 6],
+    ) -> (u64, u64, u64) {
         let [a, b, c, d, e, f] = words;
-        let status: u64;
+        let (status, said, first): (u64, u64, u64);
         // SAFETY: the page is the one the kernel mapped for this
         // program to run and named in the boot information; it holds
         // the call instruction and a return, so control comes back
@@ -47,13 +59,13 @@ impl Kernel {
                 page = in(reg) self.page,
                 inout("rax") number => status,
                 inout("rdi") capability => _,
-                inout("rsi") info => _,
-                inout("r8") a => _, inout("r9") b => _, inout("r12") c => _,
+                inout("rsi") info => said,
+                inout("r8") a => first, inout("r9") b => _, inout("r12") c => _,
                 inout("r13") d => _, inout("r14") e => _, inout("r15") f => _,
                 out("rcx") _, out("r11") _, out("rdx") _, out("r10") _,
             );
         }
-        status
+        (status, said, first)
     }
 
     /// `Wait` on the notification in `slot` without end: the status,
@@ -131,6 +143,29 @@ impl Kernel {
             info.raw(),
             carried,
         )
+    }
+
+    /// Call a method that answers with a word: the status, and the
+    /// word if the header the kernel left says one word.
+    #[cfg(feature = "test")]
+    fn asked(self, slot: u32, method: Method, words: &[u64]) -> (u64, Option<u64>) {
+        let count = u8::try_from(words.len()).unwrap_or(u8::MAX);
+        let Some(info) = MessageInfo::new(method.raw(), count, 0).filter(|i| i.in_registers())
+        else {
+            return (u64::MAX, None);
+        };
+        let mut carried = [0; 6];
+        for (to, from) in carried.iter_mut().zip(words) {
+            *to = *from;
+        }
+        let (status, said, first) = self.trap_answered(
+            Trap::Call.raw(),
+            SlotAddr::root(slot).raw(),
+            info.raw(),
+            carried,
+        );
+        let one = MessageInfo::new(0, 1, 0).map(MessageInfo::raw);
+        (status, (Some(said) == one).then_some(first))
     }
 
     /// Call a method that takes nothing but the capability it is made
@@ -965,6 +1000,9 @@ mod test {
                 (0..ASKS).try_for_each(|_| d.did(step, handler, Method::IrqHandlerAck, &[]))
             };
             measure(self);
+            // What the handler's interrupts have cost so far is the
+            // answer of `Ack`.
+            let before = self.kernel.asked(handler, Method::IrqHandlerAck, &[]);
             asks(self, 74)?;
             Line::new()
                 .text("device-interrupt measured-quiet")
@@ -978,8 +1016,15 @@ mod test {
                 .say(self.kernel);
             measure(self);
             // One more that the program waits for, so that the bit
-            // is there whatever the storm left.
-            self.did(76, handler, Method::IrqHandlerAck, &[])?;
+            // is there whatever the storm left. Its answer is more
+            // than before the storm: the storm cost the kernel time.
+            match (before, self.kernel.asked(handler, Method::IrqHandlerAck, &[])) {
+                ((0, Some(before)), (0, Some(after))) if after > before => {}
+                (before, after) => return Err((76, before.1.unwrap_or(0) << 32 | after.1.unwrap_or(0))),
+            }
+            Line::new()
+                .text("device-interrupt cost-answered")
+                .say(self.kernel);
             if !self.transfer_with(registers, REACHED_AT, EDU_BUFFER, EDU_INTERRUPTS) {
                 return Err((77, 0));
             }
@@ -1557,6 +1602,17 @@ mod test {
                 kernel.call(thread, Method::ThreadBindSchedContext, &[at(sched)]),
             ];
             let first_bad = made.iter().position(|status| !ok(*status));
+            // What interrupts have cost a core is an answer of one
+            // word to whoever holds the control of time; a core
+            // there is none of is refused.
+            let (status, cost) = kernel.asked(control, Method::SchedControlInterruptTime, &[core]);
+            let none = kernel.asked(control, Method::SchedControlInterruptTime, &[64]);
+            result(
+                kernel,
+                "interrupt-time-answered",
+                status == 0 && cost.is_some() && none == (error(Error::BadArgument), None),
+                [status, cost.unwrap_or(u64::MAX), none.0],
+            );
             let count = AtomicU64::new(0);
             let counted = core::ptr::from_ref(&count).expose_provenance();
             let begins = begins_at(columen_test_count);

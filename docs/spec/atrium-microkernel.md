@@ -833,7 +833,7 @@ Every blocking trap takes a timeout.
 | ExecGrant | `Bind` (makes a capability bound to one address space), `Endorse` (makes an exec ticket for one sealed frame) |
 | IommuControl | `MakeDomain` (a DMADomain from untyped memory), `IssueDevice` (the Device of one group of device functions, by the group's number) |
 | IrqControl | `IssueHandler` (an IRQHandler for one line or vector, from untyped memory) |
-| SchedControl | `Configure` (set the budget, period and core of a SchedContext; the only way time gets into one) |
+| SchedControl | `Configure` (set the budget, period and core of a SchedContext; the only way time gets into one), `InterruptTime` (what interrupts have cost a core) |
 | AddressSpace | `AssignASID`, `SetTrapPage`, `MapTable` (install an empty `PageTable` at an address and level), `MapBatch` (many frames in one call, for the pager; each entry as `Frame.Map`), `Flush` |
 | Thread | `Configure`, `SetSpace` (needs read and write on the address space; `TooDeep` if the copy it makes would be too deep, `RevokeInProgress` as for a copy), `SetIPCBuffer`, `SetFaultEndpoint`, `SetTimeoutEndpoint`, `SetPriority` (up to the caller's own ceiling), `BindSchedContext`, `BindNotification`, `Resume`, `Suspend`, `ReadRegisters`/`WriteRegisters` (both need the owner's right on the Thread capability, with the read right or the write right; there is no separate debug right; `NotReady` for a thread that has been resumed and not suspended since, whose registers are on a core; `BadArgument` for a value no thread may have), `SetRoot` (needs read, write and the owner's right on the CNode capability; ends a wait the thread is in; `Preempted` while the earlier root CNode, if the thread held the last capability to it, is destroyed, and from the call that finishes that; the next call sets the root) |
 | SchedContext | `Consumed`, `YieldTo`, `Unbind` (take it from the thread it is bound or lent to, §6.2) |
@@ -844,7 +844,7 @@ Every blocking trap takes a timeout.
 | Platform | `Suspend`, `SetWakeSource` |
 | Update | `Stage`, `Commit`, `Confirm`, `Abandon` |
 
-7 traps and 57 methods: 64 operations in all. The list is the `columen-abi` crate
+7 traps and 58 methods: 65 operations in all. The list is the `columen-abi` crate
 (`columen/abi`), which also holds the object types, the rights, the error codes and the
 message header; its tests compare this table, the traps of §4.1, the object types of
 §3.2 and the faults of §4.3 with the crate word for word, so neither changes alone.
@@ -934,6 +934,13 @@ slot address like any other.
 Methods not laid out yet answer `Unsupported`, as does a message longer than the six
 words in registers until the IPC buffer is read. `Delete`, `Revoke` and `SetRoot` work
 in steps and answer `Preempted` after a number of them that the kernel chooses.
+A method that answers with a word puts it in the first message register and sets the
+message header to one word; the others leave both as they were. Two do. The answer of
+`IRQHandler.Ack` is the counts of the time counter the kernel has spent on that
+handler's interrupts, and that of `SchedControl.InterruptTime` what it has spent on all
+interrupts on the core named. Both count from where the kernel's lock is taken, never
+the wait for it (which is what other cores did, and would tell a driver of them), only
+grow, and wrap.
 
 | method | on | words |
 |---|---|---|
@@ -994,6 +1001,7 @@ in steps and answer `Preempted` after a number of them that the kernel chooses.
 | `IommuControl.IssueDevice` | `use` | `value` the number of the group, `slot place` where the capability to its device goes |
 | `IrqControl.IssueHandler` | `use` | `slot use` the untyped memory, `slot use` the device, `value` the first entry of the group's table, `value` how many entries (a power of two up to 32), `value` the core, `slot place` where the capability to the handler goes |
 | `SchedControl.Configure` | `use` | `slot use` the SchedContext, `value` the budget and `value` the period in counts of the time counter (a budget of nought takes the time away; a budget above its period, or a period above 2^62, is a bad argument; a budget of all ones, which the ABI names ENDLESS, with a period of nought is time without an end: the thread is never preempted and keeps its core until it waits, yields or is stopped, and the kernel counts such contexts for each core), `value` the core the time is on, which is the core its thread runs on; a core there is none of is a bad argument |
+| `SchedControl.InterruptTime` | `use` | `value` the core |
 
 ### 4.3 Faults are messages
 

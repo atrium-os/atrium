@@ -25,7 +25,7 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/scripts/lib/gate.sh"
-gate_begin columen-smoke 173
+gate_begin columen-smoke 175
 
 ACCEL="${COLUMEN_ACCEL:-}"
 if [ -z "$ACCEL" ]; then
@@ -290,6 +290,8 @@ check "time without an end is counted for each core, and only the program's own 
 # Under a hypervisor a timer may come a little before its count, and
 # the kernel sets it again; early by a part of the wait is a timer
 # that runs at another rate than the kernel believes.
+check "what interrupts cost a core is answered to the holder of the control of time, and a core there is none of refused" 1 \
+    "$(has '^COLUMEN-TEST interrupt-time-answered ok$')"
 check "no interrupt of a timer came before the count it was set for by more than a hair" 1 \
     "$(has '^columen: TEST no timer came early by more than a 1024th of its wait and a 50000th of a second$')"
 a="$(where '^columen: TEST core 1 runs a thread from its queue$')"
@@ -458,6 +460,8 @@ spent() { sed -n "/^COLUMEN-TEST device-interrupt measured-$1\$/,\$p" "$LOG.iomm
 check "interrupt time is counted for the core and for the handler, whose count grows in a storm" 1 \
     "$(q="$(spent quiet)"; t="$(spent storm)"; set -- $q $t; [ $# = 6 ] && [ "$3" -ge 1 ] && [ "$5" -gt "$2" ] && [ "$1" -ge "$2" ] && [ "$4" -ge "$5" ] && echo 1 || echo 0)"
 ok "storm: $(sed -n '/^COLUMEN-TEST device-interrupt measured-storm$/,$p' "$LOG.iommu" | grep -a -m1 'the kernel has spent' | sed 's/^columen: TEST measured: //')"
+check "the handler's own count is the answer of its Ack, and is more after the storm" 1 \
+    "$(grep -a -c '^COLUMEN-TEST device-interrupt cost-answered$' "$LOG.iommu" || true)"
 ok "quiet: $(measured quiet 'entries from programs' | sed 's/^columen: TEST measured: //')"
 ok "storm: $(measured storm 'interrupts of devices' | sed 's/^columen: TEST measured: //')"
 ok "storm: $(measured storm 'entries from programs' | sed 's/^columen: TEST measured: //')"

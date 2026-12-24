@@ -4105,6 +4105,20 @@ Review of 2de36fe (no High). Asked for and built:
     but is the sum bounded by the handling time?), and the
     reviewer's owed count of timer interrupts with nothing due,
     which now has fires that are meant.
+  - **A word for a call's answer, and the two read paths (mine,
+    2026-12-25; not reviewed).** `IRQHandler.Ack` answers the
+    handler's count, `SchedControl.InterruptTime(core)` the
+    core's (a new method, 58 now). First message register and a
+    header of one word, only with status nought. To attack: what
+    the registers hold after a refused call (as they were), a
+    caller that reads the word of a method that answers none
+    (its own register, unchanged), `Ack` on a handler it may not
+    write (refused before any count is read). Also the short
+    wait the reviewer asked for: a host test (kernel `boot.rs`)
+    with a wait of 5,000,000 counts and an interrupt 50,000
+    early, which `early_far` keeps and a 4096th of a second
+    would pass. On the host's mock clock, not on a machine: the
+    image's waits cannot be made the only ones.
   - **Review of ac5c6b1 (reviewer, 2026-12-25).** Interrupt
     cost counters closed. The early rule: a floor and a part of
     the wait, not a fixed part of a second; a plant at 1%; and

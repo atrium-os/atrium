@@ -298,6 +298,8 @@ pub const LAYOUTS: &[Layout] = &[
         Use,
         &[Slot(Use), Value, Value, Value],
     ),
+    // The core.
+    row(Method::SchedControlInterruptTime, Use, &[Value]),
 ];
 
 /// How `method` is called.

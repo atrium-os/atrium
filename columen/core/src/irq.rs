@@ -379,6 +379,31 @@ impl<M: Mem> Kernel<M> {
         }
     }
 
+    /// `IRQHandler.Ack`'s answer: the counts the kernel has spent on
+    /// the handler's interrupts. Needs the write right, as `Ack`.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`.
+    pub fn handler_cost(&self, handler: SlotName) -> Result<u64, Stop> {
+        let h = self.written(handler, ObjectType::IrqHandler)?.object;
+        Ok(h.irq_spent(&self.mem)?)
+    }
+
+    /// `SchedControl.InterruptTime`: the counts the kernel has spent
+    /// on interrupts on a core. Needs the write right on the control
+    /// object, as `Configure`.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`;
+    /// `BadArgument` for a core there is none of.
+    pub fn interrupt_time(&self, control: SlotName, core: u32) -> Result<u64, Stop> {
+        self.written(control, ObjectType::SchedControl)?;
+        if self.cores.is_none_or(|c| core >= u32::from(c.cores)) {
+            return Err(Error::BadArgument.into());
+        }
+        Ok(self.interrupts_spent(core)?)
+    }
+
     /// The counts the kernel has spent on interrupts on a core.
     ///
     /// # Errors
