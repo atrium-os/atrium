@@ -833,7 +833,8 @@ mod hw {
             ImageFormat as CmdImageFormat, ImageUsage, ImageViewType, MAX_ARRAY_LAYERS,
             SW_MODE_64KB_2D, SW_MODE_LINEAR,
         },
-        dispatch_indirect, emit_dispatch_at, emit_dispatch_direct_only,
+        dispatch_indirect as raw_dispatch_indirect, emit_dispatch_at as raw_emit_dispatch_at,
+        emit_dispatch_direct_only,
         graphics::{
             draw, BlendAttachmentState, ColorAttachment, ColorFormat, CompareOp, CullMode,
             DepthBiasState,
@@ -845,10 +846,50 @@ mod hw {
         Blob, Dispatch, IndirectDispatch, Scratch, MAX_SCRATCH_WAVES_PER_SE,
     };
     use atrium_rdna4_compiler::{
-        compile as compile_rdna4, compile_with as compile_rdna4_with,
-        compile_with_fp16 as compile_rdna4_with_fp16, vertex_fetch, Abi, Binary,
-        Options as CompilerOptions, RtSbtConfig,
+        compile_with as raw_compile_with, compile_with_fp16 as raw_compile_with_fp16,
+        vertex_fetch, Abi, Binary, Options as CompilerOptions, RtSbtConfig,
     };
+    use crate::tier3_rdna4::target;
+
+    // The compiler and dispatch entry points, for this worker's GPU
+    // (`target`): GFX12 as before, or GFX10.3 on the RDNA2 iGPU.
+
+    fn targeted(o: &CompilerOptions) -> CompilerOptions {
+        CompilerOptions { target: target::get(), ..o.clone() }
+    }
+
+    fn compile_rdna4(f: &atrium_gir::Function) -> Result<Binary, atrium_rdna4_compiler::Error> {
+        raw_compile_with(f, &targeted(&CompilerOptions::default()))
+    }
+
+    fn compile_rdna4_with(
+        f: &atrium_gir::Function,
+        o: &CompilerOptions,
+    ) -> Result<Binary, atrium_rdna4_compiler::Error> {
+        raw_compile_with(f, &targeted(o))
+    }
+
+    fn compile_rdna4_with_fp16(
+        f: &atrium_gir::Function,
+        o: &CompilerOptions,
+        mask: u8,
+    ) -> Result<Binary, atrium_rdna4_compiler::Error> {
+        raw_compile_with_fp16(f, &targeted(o), mask)
+    }
+
+    fn emit_dispatch_at(b: &mut Blob, d: &Dispatch, start: [u32; 3]) -> Result<(), String> {
+        if target::is_gfx10() {
+            return atrium_rdna4_cmd::gfx10::emit_dispatch_at(b, d, start)
+                .map_err(|e| format!("gfx1036 dispatch refused: {}", e.0));
+        }
+        raw_emit_dispatch_at(b, d, start);
+        Ok(())
+    }
+
+    fn dispatch_indirect(b: &mut Blob, d: &IndirectDispatch) -> Result<(), String> {
+        target::require_gfx12("an indirect dispatch")?;
+        raw_dispatch_indirect(b, d).map_err(|e| e.to_string())
+    }
     use atrium_rdna4_rt::ACCEL_HEADER_BYTES;
     use atrium_spv_frontend::{translate_with_options, Options as SpvOptions};
     use sha2::{Digest, Sha256};
@@ -858,6 +899,10 @@ mod hw {
     use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
     fn wgp_mode_enabled() -> bool {
+        // GFX10.3 runs wave32 in CU mode (atrium_rdna4_cmd::gfx10).
+        if target::is_gfx10() {
+            return false;
+        }
         static ENABLED: OnceLock<bool> = OnceLock::new();
         *ENABLED.get_or_init(|| {
             std::env::var("ATRIUM_RDNA4_WGP_MODE")
@@ -867,6 +912,10 @@ mod hw {
     }
 
     fn wave64_enabled() -> bool {
+        // GFX10.3 runs wave32 in CU mode (atrium_rdna4_cmd::gfx10).
+        if target::is_gfx10() {
+            return false;
+        }
         static ENABLED: OnceLock<bool> = OnceLock::new();
         *ENABLED.get_or_init(|| {
             std::env::var("ATRIUM_RDNA4_WAVE64")
@@ -921,6 +970,10 @@ mod hw {
     }
 
     fn ps_wave64_enabled() -> bool {
+        // GFX10.3 runs wave32 in CU mode (atrium_rdna4_cmd::gfx10).
+        if target::is_gfx10() {
+            return false;
+        }
         static ENABLED: OnceLock<bool> = OnceLock::new();
         *ENABLED.get_or_init(|| {
             std::env::var("ATRIUM_RDNA4_PS_WAVE64")
@@ -4388,7 +4441,7 @@ mod hw {
                     scratch,
                 },
                 [0; 3],
-            );
+            )?;
             blob.cs_partial_flush();
             blob.acquire_all();
             blob.pad(8);
@@ -4631,6 +4684,7 @@ mod hw {
             if caps.va_size == 0 {
                 return Err("GPU reported zero VA size".into());
             }
+            target::set(target::for_isa(caps.isa_family)?)?;
             let gpu_box = Box::new(gpu);
             let vm = gpu_box
                 .create_vm()
@@ -6783,6 +6837,7 @@ mod hw {
                         }
                     }
                     FrameOp::BeginRenderPass => {
+                        target::require_gfx12("a render pass")?;
                         if active_rp.is_some() {
                             return Err("nested BeginRenderPass not supported".into());
                         }
@@ -8189,7 +8244,7 @@ mod hw {
                                         scratch,
                                     },
                                     [0; 3],
-                                );
+                                )?;
                             }
                             last_compute_state = Some(state_key);
                             if abi.descriptor_table
@@ -8230,7 +8285,7 @@ mod hw {
                                         scratch,
                                     },
                                     base,
-                                );
+                                )?;
                                 comp_blob.cs_partial_flush();
                                 comp_blob.acquire_l1();
                                 last_compute_state = None;
@@ -9755,7 +9810,7 @@ mod hw {
                                         scratch,
                                     },
                                     [0; 3],
-                                );
+                                )?;
                                 last_compute_state = None;
                                 comp_has_work = true;
                                 comp_flushed = false;
@@ -10672,7 +10727,7 @@ mod hw {
                                 scratch,
                             },
                             [0; 3],
-                        );
+                        )?;
                         last_compute_state = None;
                         comp_has_work = true;
                         comp_flushed = false;
@@ -10966,12 +11021,12 @@ mod hw {
             vs_func,
             attrs,
             ps_primitive_id,
-            &CompilerOptions {
+            &targeted(&CompilerOptions {
                 rt_wave31_bvh_spill: want_w31_spill,
                 inline_push_constants: want_inline_push,
                 robust_buffer_access,
                 ..CompilerOptions::default()
-            },
+            }),
         )
         .map_err(|e| format!("RDNA4 vertex compiler error: {e:?}"))?;
         isa_cache::store(vs_key, &vs_bin, vs_input_len as u32, 0, false);

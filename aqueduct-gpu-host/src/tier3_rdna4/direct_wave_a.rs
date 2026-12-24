@@ -23,12 +23,29 @@ use atrium_gir::build::build as gir_build;
 use atrium_gir::passes::optimize as gir_optimize;
 use atrium_gir::{DescriptorArrayKind, Function, Interp, Node, Op, Stage};
 use atrium_rdna4_cmd::descriptors::{
-    build_image_descriptor, build_sampler_descriptor, bvh_rsrc_descriptor,
+    build_image_descriptor as raw_build_image_descriptor,
+    build_sampler_descriptor as raw_build_sampler_descriptor, bvh_rsrc_descriptor,
     DescriptorTableBuilder, DescriptorTableLayout, ImageDescParams, ImageFormat as CmdImageFormat,
     ImageUsage, ImageViewType, SamplerAddressMode, SamplerDescParams, SamplerFilter,
     SamplerMipmapMode, IMAGE_ALIGN_BYTES, MAX_ARRAY_LAYERS, MAX_MIP_LEVELS,
     MAX_TEXEL_BUFFER_ELEMENTS, SW_MODE_LINEAR,
 };
+/// GFX12 image descriptors; GFX10.3's have another layout (not done yet).
+fn build_image_descriptor(p: &ImageDescParams) -> Result<[u32; 8], &'static str> {
+    if super::target::is_gfx10() {
+        return Err("image descriptors are not implemented for RDNA2 (gfx1036) yet");
+    }
+    raw_build_image_descriptor(p)
+}
+
+/// GFX12 sampler descriptors; GFX10.3's have another layout (not done yet).
+fn build_sampler_descriptor(p: &SamplerDescParams) -> Result<[u32; 4], &'static str> {
+    if super::target::is_gfx10() {
+        return Err("sampler descriptors are not implemented for RDNA2 (gfx1036) yet");
+    }
+    raw_build_sampler_descriptor(p)
+}
+
 use atrium_rdna4_cmd::graphics::{
     sum_occlusion_slot, BlendAttachmentState, BlendFactor, BlendOp, ColorFormat, CompareOp,
     CullMode, DepthBiasRepresentation, DepthBiasState, DepthStencilFormat, DepthStencilState, FrontFace,

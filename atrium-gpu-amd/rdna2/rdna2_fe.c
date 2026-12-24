@@ -14,6 +14,7 @@
  * refused while any client object (VM, BO, queue, syncobj) is still open.
  */
 #include "rdna2.h"
+#include "rdna2_gc.h"
 #include "../atrium_gpu_amd_abi.h"
 
 #include <sys/conf.h>
@@ -256,6 +257,9 @@ fe_q_submit(struct rdna2_softc *sc, void *q, uint64_t va, u_int dw,
 	uint32_t ib[4];
 
 	rdna2_pkt_ib(ib, va, dw, vmid);
+	/* The ME's INDIRECT_BUFFER has no VALID bit (gfx_v10_0_ring_emit_ib_gfx). */
+	if (((struct rdna2_hq *)q)->gfx)
+		ib[3] &= ~INDIRECT_BUFFER_VALID;
 	((struct rdna2_hq *)q)->vmid = vmid;
 	return (rdna2_hq_submit(sc, q, ib, 4, seq));
 }

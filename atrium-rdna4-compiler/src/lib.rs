@@ -607,11 +607,12 @@ pub enum Target {
     /// RDNA4, GFX12 (gfx1201).
     #[default]
     Gfx12,
-    /// RDNA2, GFX10.3 (gfx1036, the Ryzen 7000/9000 iGPU). Compute
-    /// kernels only, through [`emit10`]: the workgroup id comes in the
-    /// three SGPRs after the user SGPRs (`TGID_X/Y/Z_EN`), the local id
-    /// in `v0`-`v2` (`TIDIG_COMP_CNT` = 2), and the code needs at least
-    /// 3 VGPRs.
+    /// RDNA2, GFX10.3 (gfx1036, the Ryzen 7000/9000 iGPU), through
+    /// [`emit10`]. Compute: the workgroup id comes in the three SGPRs
+    /// after the user SGPRs (`TGID_X/Y/Z_EN`), the local id in `v0`-`v2`
+    /// (`TIDIG_COMP_CNT` = 2), and the code needs at least 3 VGPRs.
+    /// Vertex shaders are NGG (user SGPRs from s8, vertex id in v5,
+    /// varyings by `EXP PARAMn`); pixel shaders interpolate with VINTRP.
     Gfx1036,
 }
 

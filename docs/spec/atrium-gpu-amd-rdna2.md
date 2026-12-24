@@ -1000,6 +1000,26 @@ Order, each step checked before the next:
 4. **Vulkan backend**: the iGPU arch in the native backend; a triangle
    against the Tier-2 oracle, then the three Ludus shaders, then the gate.
 
+The Vulkan steps follow the R9700's bring-up
+([atrium-vulkan-delivery-plan.md](atrium-vulkan-delivery-plan.md)),
+Shankar's call (2026-12-24): phase 0 (storage-buffer compute that turns
+the seed into 42, a solid and a smooth triangle, through the Khronos
+loader, every pixel checked), phase 1 (the capability audit: each query
+against what the iGPU does), then Ludus, then paired timings against
+RADV on this same iGPU, three runs per arm, workload by workload, as the
+R9700 did for W1-W15. The RADV arm needs the iGPU bound to `amdgpu` on the
+host for the run and returned to `vfio-pci` after; ask first.
+
+The native backend (`aqueduct-gpu-host/src/tier3_rdna4/`) is GFX12
+throughout: shader compiles, dispatch and draw emission, and image and
+buffer descriptors. The iGPU path takes the target from
+`QUERY_CAPS.isa_family` when the backend opens and passes it to those
+four places: `Target::Gfx1036` for the compiler, `gfx10::emit_dispatch_at`
+for dispatches, a gfx10.3 draw builder (`atrium-rdna4-cmd`, modelled on
+si-client-test's `tri10_build`) for render passes, and gfx10.3
+descriptors. Anything not yet done for gfx10.3 is refused by name, never
+emitted as GFX12.
+
 ### Stage 9a-9b: shaders and the graphics queue (2026-12-25)
 
 **9a, compiler** (d9859bce1). `Target::Gfx1036` takes vertex and fragment

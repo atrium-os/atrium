@@ -17,6 +17,7 @@ use aqueduct_gpu::backends::{BackendId, GpuVendor};
 pub mod direct;
 pub(crate) mod direct_wave_a;
 pub(crate) mod isa_cache;
+pub(crate) mod target;
 #[cfg(target_os = "freebsd")]
 mod device;
 #[cfg(target_os = "freebsd")]
