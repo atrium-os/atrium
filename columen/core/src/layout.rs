@@ -585,7 +585,12 @@ pub(crate) mod core_block {
     /// another rate is early in proportion to the wait, a
     /// hypervisor's by an amount.
     pub(crate) const EARLY_FAR: u64 = 31;
-    pub(crate) const FIRST_ENTRY: u64 = 32;
+    /// By how many counts the latest was late of the waits and
+    /// budgets this core's timer has ended: the time when the kernel
+    /// ended it, less the count it was to end at (review finding
+    /// C-T-6: a number, where a bound was only argued).
+    pub(crate) const LATE_BY: u64 = 32;
+    pub(crate) const FIRST_ENTRY: u64 = 33;
     pub(crate) const NAME_WORDS: u64 = 2;
     /// After the names, and no part of the record: for each of the
     /// core's vectors for interrupt handlers the handler that
@@ -630,7 +635,12 @@ pub(crate) mod core_block {
     const _: () = assert!(VECTOR_TURN < TIMER_ROOT && ARMED < COUNT_SCHED);
     const _: () = assert!(COUNT_SCHED + 2 == COUNT_BUDGET && SINCE < ENDLESS);
     const _: () = assert!(ENDLESS < UNCOUNTED && UNCOUNTED < FLOOR && EARLY < INTERRUPTS);
-    const _: () = assert!(INTERRUPTS < EARLY_BY && EARLY_BY < FLOOR_SET && EARLY_FAR < FIRST_ENTRY);
+    const _: () = assert!(
+        INTERRUPTS < EARLY_BY
+            && EARLY_BY < FLOOR_SET
+            && EARLY_FAR < LATE_BY
+            && LATE_BY < FIRST_ENTRY
+    );
     // Two names for each other core fit the count.
     const _: () = assert!(super::MAX_CORES <= 64);
     const _: () = assert!(IOMMU.end() == 64 && super::MAX_CORES == 63);

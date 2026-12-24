@@ -252,6 +252,18 @@ impl<M: Mem> Kernel<M> {
         self.block_word(self.block(core)?, cb::EARLY_FAR)
     }
 
+    /// By how many counts the latest was late of the waits and
+    /// budgets the core's timer has ended: the kernel's time when it
+    /// ended one, less the count it was to end at. What a core that
+    /// was in the kernel, or had its interrupts off, or was not run
+    /// by a hypervisor adds to a deadline shows here.
+    ///
+    /// # Errors
+    /// A fault if there is no such core.
+    pub fn late_by(&self, core: u32) -> Result<u64, Fault> {
+        self.block_word(self.block(core)?, cb::LATE_BY)
+    }
+
     fn timer_insert(&mut self, core: u32, t: Header) -> Result<(), Fault> {
         let block = self.block(core)?;
         let mut timers = Timers { k: self, block };
@@ -435,8 +447,13 @@ impl<M: Mem> Kernel<M> {
             let Some(t) = self.timer_first(core)? else {
                 break;
             };
-            if node_load(self, t, thread::UNTIL)? > self.time {
+            let until = node_load(self, t, thread::UNTIL)?;
+            if until > self.time {
                 break;
+            }
+            let late = self.time.saturating_sub(until);
+            if late > self.block_word(own, cb::LATE_BY)? {
+                self.set_block_word(own, cb::LATE_BY, late)?;
             }
             if t.kind(&self.mem)? == ObjectType::SchedContext {
                 self.fill(t)?;
