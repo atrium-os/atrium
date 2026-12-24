@@ -112,6 +112,9 @@ pub enum Violation {
     ExecutableChanged(ObjId),
     /// A control object that was not made at boot.
     ControlObject(ObjId),
+    /// A page the kernel publishes is something other than a frame
+    /// of no untyped object that nothing writes, runs or seals.
+    Published(ObjId),
     /// A live object that is not untyped memory was not zeroed when it
     /// was made: it may show what the memory held before.
     NotZeroed(ObjId),
@@ -1147,6 +1150,19 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             }
             if o.kind.is_some_and(|k| k != Kind::Untyped) && !o.zeroed && !o.device {
                 return Err(Violation::NotZeroed(id));
+            }
+            // What the kernel publishes is its own to write and
+            // nobody else's: no path makes one after boot.
+            if o.published
+                && (o.kind != Some(Kind::Frame)
+                    || o.parent.is_some()
+                    || o.device
+                    || o.sealed
+                    || o.executors != 0
+                    || o.cpu_writers != 0
+                    || o.dma_writers != 0)
+            {
+                return Err(Violation::Published(id));
             }
             if let Some(kind) = o.kind {
                 let from = o.parent.and_then(|p| self.objs.get(usize::from(p.0)));
