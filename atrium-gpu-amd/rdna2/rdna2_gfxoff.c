@@ -5,8 +5,10 @@
  * SMU powers GFX down while it is idle and nothing holds it on
  * (docs/spec/atrium-gpu-amd-rdna2.md §5, "GFXOFF").
  *
- * The RLC side is gfx_v10_0's for GC 10.3.6 (MIT): the save-restore
- * machine on (gfx_v10_0_rlc_enable_srm), RLC_PG_CNTL.GFX_POWER_GATING_ENABLE
+ * The RLC side is gfx_v10_0's for GC 10.3.6 (MIT): GFX clock gating and
+ * the CP's GUI idle signals (without them the RLC never powered GFX
+ * down), the save-restore machine on (gfx_v10_0_rlc_enable_srm),
+ * RLC_PG_CNTL.GFX_POWER_GATING_ENABLE
  * with the RLC-SMU handshake left on (bit 23 clear), and a CGPG hysteresis
  * of 0x4E20 refclks in RLC_PG_DELAY_3 (gfx_v10_cntl_power_gating), in RLC
  * safe mode. The SMU side is smu_v13_0_gfx_off_control: AllowGfxOff and
@@ -42,13 +44,13 @@
 #define RLC_SRM_CNTL_ENABLE		0x00000001u
 #define RLC_SRM_CNTL_AUTO_INCR		0x00000002u
 #define GFX_ALLOW_DELAY_MS		100	/* amdgpu's GFX_OFF_DELAY_ENABLE */
-/* SMUIO, segment 0 (yellow_carp_get_gfxoff_status): not a GC register. */
+/* SMUIO, segment 0: not a GC register, so readable while GFX is off. */
 #define SMUIO_GFX_MISC_CNTL		0x00c5
-#define SMUIO_PWR_GFXOFF_STATUS(v)	(((v) >> 1) & 3)
 
 /*
- * GFX's power state as SMUIO reports it, readable while GFX is off: 0 in
- * GFXOFF, 1 leaving it, 2 up, 3 entering it; -1 if SMUIO is not mapped.
+ * SMUIO_GFX_MISC_CNTL raw (yellow carp keeps PWR_GFXOFF_STATUS in bits
+ * 2:1). This chip's SMUIO is 13.0.10, where it reads a constant 0x17
+ * with GFXOFF on or off: printed in the power sample, not relied on.
  */
 uint32_t
 rdna2_smuio_gfx_misc(struct rdna2_softc *sc)
@@ -61,19 +63,6 @@ rdna2_smuio_gfx_misc(struct rdna2_softc *sc)
 	    !rdna2_read_any(sc, byte, &v))
 		return (0xffffffff);
 	return (v);
-}
-
-int
-rdna2_gfxoff_status(struct rdna2_softc *sc)
-{
-	uint64_t byte;
-	uint32_t v;
-
-	if (!sc->ip.smuio.present ||
-	    !rdna2_reg(&sc->ip.smuio, 0, SMUIO_GFX_MISC_CNTL, &byte) ||
-	    !rdna2_read_any(sc, byte, &v))
-		return (-1);
-	return (SMUIO_PWR_GFXOFF_STATUS(v));
 }
 
 static int
@@ -116,6 +105,9 @@ gfx_msg(struct rdna2_softc *sc, uint32_t msg)
 #define RLC_CGCG_CGLS_CTRL_3D		0x4cc5	/* segment 1 */
 #define CGCG_CGLS_ON			(0x36u << 8 | 0x0fu << 2 | 0x3u)
 #define CGCG_CGLS_EN			0x3u
+#define CP_INT_CNTL_RING0		0x1e0a	/* segment 0; RING1 next */
+/* CMP_BUSY, CNTX_BUSY, CNTX_EMPTY, GFX_IDLE: what the RLC idles GFX on. */
+#define CP_INT_GUI_IDLE			0x003c0000u
 #define CP_RB_WPTR_POLL_CNTL		0x0f62	/* segment 0 */
 #define WPTR_POLL_IDLE			(0x0090u << 16 | 0x0100u)
 
@@ -146,7 +138,16 @@ gfx_cg(struct rdna2_softc *sc, bool on)
 		gc1_w(sc, RLC_CGCG_CGLS_CTRL_3D, CGCG_CGLS_ON);
 		gc1_w(sc, RLC_CGCG_CGLS_CTRL, CGCG_CGLS_ON);
 		gc_w(sc, CP_RB_WPTR_POLL_CNTL, WPTR_POLL_IDLE);
+		/* gfx_v10_0_enable_gui_idle_interrupt, ME pipes 0 and 1. */
+		gc_w(sc, CP_INT_CNTL_RING0, gc_r(sc, CP_INT_CNTL_RING0) |
+		    CP_INT_GUI_IDLE);
+		gc_w(sc, CP_INT_CNTL_RING0 + 1,
+		    gc_r(sc, CP_INT_CNTL_RING0 + 1) | CP_INT_GUI_IDLE);
 	} else {
+		gc_w(sc, CP_INT_CNTL_RING0, gc_r(sc, CP_INT_CNTL_RING0) &
+		    ~CP_INT_GUI_IDLE);
+		gc_w(sc, CP_INT_CNTL_RING0 + 1,
+		    gc_r(sc, CP_INT_CNTL_RING0 + 1) & ~CP_INT_GUI_IDLE);
 		/* Coarse grain and 3D first, then medium and fine grain. */
 		gc1_w(sc, RLC_CGCG_CGLS_CTRL, gc1_r(sc, RLC_CGCG_CGLS_CTRL) &
 		    ~CGCG_CGLS_EN);

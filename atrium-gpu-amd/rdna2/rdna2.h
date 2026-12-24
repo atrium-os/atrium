@@ -231,7 +231,6 @@ int	rdna2_smu_msg_out(struct rdna2_softc *sc, uint32_t msg, uint32_t arg,
 int	rdna2_gfxoff_start(struct rdna2_softc *sc);
 void	rdna2_gfxoff_stop(struct rdna2_softc *sc);
 void	rdna2_gfxoff_rlc(struct rdna2_softc *sc, bool on);
-int	rdna2_gfxoff_status(struct rdna2_softc *sc);
 int	rdna2_gfxoff_probe(struct rdna2_softc *sc);
 uint32_t	rdna2_smuio_gfx_misc(struct rdna2_softc *sc);
 void	rdna2_gfx_get(struct rdna2_softc *sc);

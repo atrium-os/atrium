@@ -661,8 +661,9 @@ Checks on the iGPU (`contain.sh`; log
 
 Still open from the RDNA4 list:
 - reset blame per uid (9e337339);
-- power: GC now idles at its lowest clock (below), but there is no GFXOFF
-  yet (rule A3.7 in [gpu-power-management.md](gpu-power-management.md));
+- power: GC idles at its lowest clock (below); GFXOFF exists but is
+  opt-in (`hw.atrium_rdna2.gfxoff=1`, "GFXOFF" below; rule A3.7 in
+  [gpu-power-management.md](gpu-power-management.md));
 - a WITNESS kernel run.
 
 ### Idle power (2026-12-21)
@@ -700,9 +701,8 @@ at once (6 pairs), the SDMA, CP and queue checks, and frescod's GPU check
 (8/8 ×3, the same GPU times as before) still pass. Log:
 [idle-power.txt](../igpu-runs/igpu-20261221T081000Z/idle-power.txt).
 
-Not done: GFXOFF (powering GC down between jobs). On an APU, a GC register
-read while GC is off can hang the machine, so it needs every GC access
-behind a GFXOFF hold first, and the person's go-ahead before it is tried.
+GFXOFF (powering GC down between jobs) came later, opt-in: see "GFXOFF"
+below.
 
 ### Copy queues for clients (2026-12-21)
 
@@ -884,4 +884,71 @@ Checks on the iGPU (log
 
 Not done: blaming the client that caused the reset (all unlanded work
 fails alike), and resubmitting innocent work.
+
+### GFXOFF (2026-12-25)
+
+Opt-in: `kenv hw.atrium_rdna2.gfxoff=1` before attach, with the client
+node and doorbells (the polling fallback writes GC registers from the
+tick, so GFXOFF refuses to start without doorbells). Code:
+`rdna2/rdna2_gfxoff.c`. Tried with Shankar's go-ahead (2026-12-24); no
+hang in any run.
+
+What it turns on, following amdgpu for GC 10.3.6 / SMU 13.0.5 (MIT):
+- **SMU side** (`smu_v13_0_gfx_off_control`): `AllowGfxOff` (22) and
+  `DisallowGfxOff` (23). At start the driver reads
+  `GetEnabledSmuFeatures` and refuses unless `FEATURE_GFXOFF_BIT` (49) is
+  set; on this chip it is (features `0x0006ff37a15fefbf`).
+- **RLC side**, in RLC safe mode: GFX clock gating as
+  `gfx_v10_0_update_gfx_clock_gating` does it (fine grain, medium grain
+  with RLC and CP memory light sleep, 3D and coarse grain CGCG/CGLS with
+  idle threshold 0x36, `CP_RB_WPTR_POLL_CNTL` idle count), the CP's GUI
+  idle signals (`CP_INT_CNTL_RING0/1` CMP_BUSY, CNTX_BUSY, CNTX_EMPTY,
+  GFX_IDLE), then the save-restore machine, `RLC_PG_CNTL.GFX_PG_ENABLE`
+  with the RLC-SMU handshake left on (bit 23 clear) and a CGPG hysteresis
+  of 0x4E20 refclks in `RLC_PG_DELAY_3` (`gfx_v10_cntl_power_gating`).
+  `hw.atrium_rdna2.gfxoff_cg=0` leaves the clock gating out.
+
+The rule that keeps it safe: GC registers are touched only while GFX is
+held on. `rdna2_gfx_get` / `rdna2_gfx_put` count holds (`gfx_sx`); the
+first hold sends `DisallowGfxOff` (the SMU answers once GFX is up), and
+100 ms after the last hold goes (amdgpu's `GFX_OFF_DELAY_ENABLE`) a timeout
+task on the client node's taskqueue sends `AllowGfxOff`. Every client
+entry point holds GFX (`FE_GATE` in `rdna2_fe.c`), as do the service
+task's fault clearing, a GPU reset (`rdna2_recover`, which turns the RLC
+gating back on after the reset) and detach (`rdna2_gfxoff_stop`: GFX held
+on for good, gating off). Work already queued needs no hold: the SMU keeps
+GFX up while the CP is busy, and a doorbell wakes it. The power sample
+(`power_sample=1`) does not wake GFX: while GFXOFF is allowed it prints
+`0xdeadbeef` instead of reading `GRBM_STATUS`. sysctls `gfxoff_allows` and
+`gfxoff_wakes` count the transitions; `gfxoff_probe=1` is a bring-up probe
+that reads `RLC_GPM_STAT` with GFXOFF allowed and nothing holding GFX on.
+
+What was measured (logs:
+[gfxoff.txt](../igpu-runs/igpu-20261221T080244Z/gfxoff.txt)):
+- **GFX powers down when idle.** With the SMU and RLC power gating alone,
+  the probe read `RLC_GPM_STAT` 0xb40016: GFX power and clock status on,
+  so GFX never went down. With clock gating added it was 0x140016, still
+  on. With the CP's GUI idle signals added it is 0x40000: GFX power and
+  clock off. The probe's GC read itself did not hang (the RLC answers).
+- **Watts: no visible change.** The SMU metrics' VDD and SOC rails are
+  shared with the CPU cores and the rest of the SoC; idle SOC was
+  10.2-10.9 W in both arms over 3 runs of 15 samples each, and VDD moved
+  with the host's CPU load (5-46 W). GFX's own share at 600 MHz idle is
+  below that noise. There is no per-GFX power reading on this chip.
+- **SMUIO's GFXOFF status** (`SMUIO_GFX_MISC_CNTL`, 0x00c5 in yellow
+  carp's SMUIO) read a constant 0x17 in both arms: this chip's SMUIO is
+  13.0.10, where the register is elsewhere and Linux has no reader. SMUIO
+  is now in IP discovery (`rs/ipinfo.rs`), and the raw value is printed
+  in the power sample; it is not used.
+- **Work across it.** si_client_test 9e (`SI_GFXOFF=1`): a queue used,
+  idled 2 s three times (GFXOFF allowed each time), runs again, as does
+  another VM's queue and a queue made after; GFX woken for each. The full
+  test 46/46 ×3, with copy queues 69/69 ×2, frescod's GPU check 8/8,
+  recovery (inject 1 and 2, the 60-run reset load, the give-up limit), two
+  clients at once, and 4 attach cycles all pass as without GFXOFF.
+
+Why it stays opt-in: no measurable saving on this chip yet, and the
+evidence that the SMU itself (not only the RLC's coarse power gating)
+takes GFX off is indirect. Turn it on by default once a GFX-only power
+reading or the SMUIO status register for 13.0.10 is found.
 
