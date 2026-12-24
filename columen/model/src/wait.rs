@@ -520,6 +520,25 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         Ok(self.obj(thread)?.born)
     }
 
+    /// As [`State::may_block`], for a receive: a thread that lacks
+    /// nothing but a SchedContext may wait to receive, for it is by
+    /// waiting there that a passive server comes by time (kernel spec
+    /// §6.2). It is the receiving half of the call in which its
+    /// answer gave the caller's time back.
+    pub(crate) fn may_receive(&self, thread: ObjId) -> Result<u64, Error> {
+        let t = self.obj(thread)?;
+        let passive = t.kind == Some(Kind::Thread)
+            && t.caps != 0
+            && !t.dying
+            && t.started
+            && t.wait.is_none()
+            && t.sched.is_none();
+        if !(passive || self.can_run(thread)) || self.thread_space(thread).is_none() {
+            return Err(Error::NotConfigured);
+        }
+        Ok(t.born)
+    }
+
     /// Nobody begins to wait at an endpoint whose memory is being taken
     /// back: every thread waiting there when it dies costs the revoker
     /// a step, and that number may only fall once the revoke has begun
@@ -960,7 +979,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         limits: (u32, Option<u64>),
     ) -> Result<Progress, Error> {
         let (mut budget, until) = limits;
-        let born = self.may_block(receiver)?;
+        let born = self.may_receive(receiver)?;
         let ((at, by), (into, accept)) = (caps, taking);
         let own = self.resolve(self.rooted(&at)?, at.addr, Reach::Use)?;
         let rcap = self.cap(own)?.ok_or(Error::EmptySlot)?;
