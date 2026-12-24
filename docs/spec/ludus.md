@@ -943,7 +943,17 @@ knock. On a guest, `test ludus-sound` boots with a sound device
 `_choragus`, gives the launched game `audio`, and judges lyrad's own copy
 of what it sent the device (`scripts/ludus-sound-verdict.py`): silence
 before the game, then the knock's 180 Hz. The grant there is a file naming
-the game's app, not the person's policy. Still owed: cooked sound clips: the cooker has no sound
+the game's app, not the person's policy. First run, girivs-ubuntu
+2026-12-24 at `120c3d0` (evidence
+`~/atrium-vm/evidence/ludus-2026-12-24/sound-1`): choragusd knew the game
+by its uid (`'org.atrium.ludus.yard-c' (user atriumdev, uid 50013)
+connected`, `opened stream 1 (Game, 48000 Hz, 2 ch, "Ludus yard")`), the
+game said `sound system` and `knocks 2`, and the device's copy was silent
+for the 5 s before the game (peak 0) and then held the knock (peak 27859
+of 32767; power at 180 Hz 330 times the most at 60, 500, 1000 and
+3000 Hz): `sound ok`. That run's guest gate ended 25 ok, 1 failed: the
+in-guest check of the game's own two lines named an awk variable `system`,
+which FreeBSD's awk refuses; renamed since. Still owed: cooked sound clips: the cooker has no sound
 format, so a title's recorded sounds are owed with the content pipeline.
 
 ## 10. Where it will not work

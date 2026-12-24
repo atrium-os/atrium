@@ -417,9 +417,9 @@ POLICY
         cp "$mix" "$output/lyra-mix.raw" 2>/dev/null || true
         cp "$display/lyrad.log" "$display/choragusd.log" "$output/" 2>/dev/null || true
         check "the launched game opened its stream at the audio service and knocked" ok "$(awk '
-            $0 == "sound system" { system = 1 }
+            $0 == "sound system" { played = 1 }
             $1 == "knocks" { knocks = $2 }
-            END { print (system && knocks > 0) ? "ok" : "system " system " knocks " knocks }' "$output/launch.txt")"
+            END { print (played && knocks > 0) ? "ok" : "played " played " knocks " knocks }' "$output/launch.txt")"
         [ "$GATE_FAILS" = 0 ] || { tail -8 "$output/choragusd.log"; tail -8 "$output/lyrad.log"; } 2>/dev/null || true
     fi
     cp "$display/limend.log" /var/log/atrium/portcullisd-ludus.log "$display/frescod.log" "$output/" 2>/dev/null || true
