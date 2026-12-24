@@ -305,3 +305,53 @@ fn a_game_handed_its_scene_channel_runs_against_a_supervised_worker() {
         assert!(!rest.contains("READY"), "{start:?}: {rest}");
     }
 }
+
+/// A play with saves kept in `saves`: what the game printed, by first word.
+fn play_saving(bundle: &Path, saves: &Path, frames: &str, input: &Path) -> Vec<Vec<String>> {
+    let out = Command::new(env!("CARGO_BIN_EXE_ludus-yard"))
+        .arg("--bundle").arg(bundle)
+        .arg("--worker").arg(env("LUDUS_WORKER"))
+        .arg("--shaders").arg(env("LUDUS_SHADERS"))
+        .args(["--frames", frames, "--extent", "320x180"])
+        .arg("--input").arg(input)
+        .arg("--saves").arg(saves)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).unwrap().lines().map(|l| l.split(' ').map(str::to_owned).collect()).collect()
+}
+
+#[test]
+fn the_next_play_starts_where_the_last_one_left_the_ball() {
+    let dir = Dir::new("save");
+    let cooked = bundle(&dir.0);
+    let saves = dir.0.join("saves");
+    let input = dir.0.join("push.input");
+    std::fs::write(&input, "60 press right\n150 release right\n").unwrap();
+    let line = |lines: &[Vec<String>], first: &str, second: &str| -> Option<[f32; 3]> {
+        let l = lines.iter().find(|l| l[0] == first && l.get(1).map(String::as_str) == Some(second))?;
+        Some([l[2].parse().unwrap(), l[3].parse().unwrap(), l[4].parse().unwrap()])
+    };
+
+    let first = play_saving(&cooked, &saves, "300", &input);
+    assert!(first.iter().any(|l| l == &["save", "none"]), "the first play finds no save");
+    assert!(line(&first, "restored", "ball").is_none());
+    let ended = line(&first, "at", "ball").unwrap();
+    assert!(ended[0] > 1.0, "the push moved the ball to x = {}", ended[0]);
+    assert_eq!(line(&first, "saved", "ball"), Some(ended));
+
+    // No frames: the second play only opens, restores and leaves, and the
+    // ball is where the first left it, not where the level puts it.
+    let second = play_saving(&cooked, &saves, "0", &input);
+    assert_eq!(line(&second, "restored", "ball"), Some(ended));
+    assert_eq!(line(&second, "at", "ball"), Some(ended));
+
+    // A save that is not whole is said and not used.
+    let path = saves.join("yard.save");
+    let mut bytes = std::fs::read(&path).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(&path, &bytes).unwrap();
+    let third = play_saving(&cooked, &saves, "0", &input);
+    assert!(line(&third, "restored", "ball").is_none());
+    assert!(line(&third, "at", "ball").unwrap()[0].abs() < 1e-3, "the level's own place");
+}

@@ -10,7 +10,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/lib/gate.sh"
-gate_begin ludus-m2 12
+gate_begin ludus-m2 13
 log=$(mktemp "${TMPDIR:-/tmp}/ludus-m2.XXXXXX")
 trap 'rm -f "$log"' EXIT
 
@@ -83,6 +83,10 @@ ran "the game runs from its cooked bundle with the authoring files gone" "
     the_yard_runs_from_its_cooked_bundle_alone
     a_bundle_with_a_blob_missing_or_changed_does_not_open
     a_game_handed_its_scene_channel_runs_against_a_supervised_worker"
+ran "a save is whole or refused, and the next play starts where the last left the ball" "
+    a_save_reads_back_and_the_next_replaces_it_whole
+    a_damaged_or_overlong_save_and_a_bad_name_are_refused
+    the_next_play_starts_where_the_last_one_left_the_ball"
 
 # What a game links. The names are the crates that read glTF, JSON, PNG and
 # JPEG in the cooker; none may be in the runtime's or the game's tree, but

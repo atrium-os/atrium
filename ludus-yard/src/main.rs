@@ -19,6 +19,9 @@
 //!
 //! (`pause` stands still before that frame for so many milliseconds.)
 //!
+//! `--saves DIR` keeps where the ball lay when the play ended, and the next
+//! play starts it there (`--saves home`: under the game's own home).
+//!
 //! On leaving it prints where every named model is, and what went over the
 //! scene channel.
 
@@ -138,6 +141,22 @@ fn hold(frame: u64) -> Result<(), String> {
 
 mod window;
 
+/// The yard's one save.
+const SAVE: &str = "yard";
+/// The farthest from the middle a saved ball may say it is, in metres.
+const SAVE_REACH: f32 = 1000.0;
+
+/// A save's ball: `ball X Y Z`, three finite numbers within reach.
+fn ball_from(save: &[u8]) -> Option<Vec3> {
+    let text = std::str::from_utf8(save).ok()?;
+    let words: Vec<&str> = text.split_ascii_whitespace().collect();
+    let ["ball", x, y, z] = words.as_slice() else {
+        return None;
+    };
+    let at = Vec3::new(x.parse().ok()?, y.parse().ok()?, z.parse().ok()?);
+    (at.is_finite() && at.abs().max_element() <= SAVE_REACH).then_some(at)
+}
+
 fn run() -> Result<(), String> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
@@ -159,6 +178,11 @@ fn run() -> Result<(), String> {
         };
         let scene = if handed { "stdin" } else { "system" };
         args = vec!["--scene".into(), scene.into(), "--bundle".into(), bundle.display().to_string()];
+        // Launched the ordinary way the game has lasting data of its own,
+        // and keeps where the ball is from one play to the next.
+        if !handed {
+            args.extend(["--saves".into(), "home".into()]);
+        }
         let autoplay = bundle.join("autoplay");
         if autoplay.exists() {
             let text = String::from_utf8(read(&autoplay)?).map_err(|_| "autoplay is not text".to_string())?;
@@ -174,7 +198,7 @@ fn run() -> Result<(), String> {
     let mut pairs = args.chunks_exact(2);
     for pair in &mut pairs {
         let known =
-            ["--bundle", "--worker", "--shaders", "--frames", "--input", "--extent", "--dump-last", "--scene"];
+            ["--bundle", "--worker", "--shaders", "--frames", "--input", "--extent", "--dump-last", "--scene", "--saves"];
         if !known.contains(&pair[0].as_str()) || options.insert(&pair[0], &pair[1]).is_some() {
             return Err(format!("{}: not an option, or given twice", pair[0]));
         }
@@ -270,6 +294,25 @@ fn run() -> Result<(), String> {
     let opened_bytes = game.link().sent_bytes();
 
     let ball = game.named("ball");
+    // The save: where the ball lay when the last play ended. A game with
+    // nowhere to save plays without; a damaged save is said and left alone
+    // until the next one replaces it.
+    let saves = match options.get("--saves").copied() {
+        None => None,
+        Some("home") => ludus::save::Saves::of_this_game(),
+        Some(dir) => Some(ludus::save::Saves::at(dir)),
+    };
+    if let (Some(saves), Some(ball)) = (saves.as_ref(), ball) {
+        match saves.read(SAVE).map(|save| save.map(|bytes| ball_from(&bytes))) {
+            Ok(None) => println!("save none"),
+            Ok(Some(Some(at))) => {
+                game.place(ball, at);
+                println!("restored ball {:.4} {:.4} {:.4}", at.x, at.y, at.z);
+            }
+            Ok(Some(None)) => eprintln!("ludus-yard: the save is not a ball's place; starting afresh"),
+            Err(e) => eprintln!("ludus-yard: save: {e}; starting afresh"),
+        }
+    }
     let last = frames.or_else(|| changes.keys().next_back().copied()).unwrap_or(0);
     let pace = std::time::Duration::from_secs_f64(1.0 / ludus::TICK_RATE);
     for frame in 0..last {
@@ -334,6 +377,11 @@ fn run() -> Result<(), String> {
         if let Some(t) = game.transform(*entity) {
             println!("at {name} {:.4} {:.4} {:.4}", t.translation.x, t.translation.y, t.translation.z);
         }
+    }
+    if let (Some(saves), Some(at)) = (saves.as_ref(), ball.and_then(|ball| game.transform(ball))) {
+        let at = at.translation;
+        saves.write(SAVE, format!("ball {} {} {}\n", at.x, at.y, at.z).as_bytes()).map_err(|e| format!("save: {e}"))?;
+        println!("saved ball {:.4} {:.4} {:.4}", at.x, at.y, at.z);
     }
     let (commits, placements, sent) = (game.link().commits, game.link().placements, game.link().sent_bytes());
     let stats = game.link_mut().scene().stats().map_err(|e| e.to_string())?;

@@ -15,6 +15,7 @@
 //! ```
 
 pub mod host;
+pub mod save;
 pub mod system;
 mod level;
 mod physics;
@@ -287,6 +288,19 @@ impl Game {
         match (found.next(), found.next()) {
             (Some(entity), None) => Some(entity),
             _ => None,
+        }
+    }
+
+    /// Put an entity somewhere, at rest: its body, where it has one, and
+    /// its `Transform`, which the next frame sends. For a game restoring
+    /// what it saved.
+    pub fn place(&mut self, entity: Entity, translation: Vec3) {
+        let world = self.app.world_mut();
+        if let Some(body) = world.get::<Body>(entity).copied() {
+            world.resource_mut::<Physics>().place(body, translation);
+        }
+        if let Some(mut transform) = world.get_mut::<Transform>(entity) {
+            transform.translation = translation;
         }
     }
 

@@ -27,7 +27,7 @@ show=0
 # asking limend, which runs as its own user (ludus.md §9.8).
 launch=0
 [ "$show" = 1 ] && [ -x bin/limend ] && [ "${LUDUS_GATE_LAUNCH:-0}" = 1 ] && launch=1
-gate_begin ludus-jails $((11 + 4 * show + 7 * launch))
+gate_begin ludus-jails $((11 + 4 * show + 9 * launch))
 display=/var/run/ludus-gate
 limen_uid=65022
 
@@ -351,6 +351,12 @@ POLICY
     LUDUS_GATE_DISPLAY=$display bin/ludus-gate-host --keep "$output/run" launch >"$output/keep-launch.txt" 2>&1 || true
     launch_rc=0
     wait "$launched" || launch_rc=$?
+    # Again: the game's own data outlives the play, so the second starts
+    # the ball where the first left it.
+    again_rc=0
+    /usr/sbin/chroot -u atriumdev -g "$group" -G "$group" / /usr/bin/env -i \
+        HOME=/home/atriumdev USER=atriumdev LOGNAME=atriumdev PATH=/usr/local/bin:/usr/bin:/bin \
+        timeout 150 /usr/local/bin/portcullis launch "$game_c" </dev/null >"$output/launch-again.txt" 2>&1 3>&- || again_rc=$?
     waited=0
     while pgrep -x ludus-worker >/dev/null 2>&1 && [ "$waited" -lt 30 ]; do
         sleep 1
@@ -385,10 +391,16 @@ POLICY
         $1 == "commits" { commits = $2 }
         $1 == "shown" { shown = $2 }
         END { print (ball && commits > 100 && commits == shown) ? "ok" : "ball " ball " commits " commits " shown " shown }' "$output/launch.txt")"
+    saved=$(sed -n 's/^saved ball //p' "$output/launch.txt" | head -1)
+    check "the first play found no save and left one" "1 1" \
+        "$(grep -c '^save none' "$output/launch.txt" || true) $(grep -c '^saved ball ' "$output/launch.txt" || true)"
+    check "the second play started the ball where the first left it" "0 ${saved:-no save}" \
+        "$again_rc $(sed -n 's/^restored ball //p' "$output/launch-again.txt" | head -1)"
     check "neither limend nor the worker panicked or was refused" 0 \
-        "$(cat "$output/limend.log" "$output/launch.txt" 2>/dev/null | grep -c -E 'panicked|REFUSED|DENIED' || true)"
+        "$(cat "$output/limend.log" "$output/launch.txt" "$output/launch-again.txt" 2>/dev/null | grep -c -E 'panicked|REFUSED|DENIED' || true)"
     [ "$GATE_FAILS" = 0 ] || {
         tail -15 "$output/launch.txt"
+        tail -8 "$output/launch-again.txt" 2>/dev/null || true
         tail -15 "$output/limend.log" 2>/dev/null || true
         tail -25 /var/log/atrium/portcullisd-ludus.log 2>/dev/null || true
         cat "$output/keep-launch.txt" 2>/dev/null || true
