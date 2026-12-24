@@ -139,6 +139,9 @@ hq_mark_bad(struct rdna2_softc *sc, struct rdna2_hq *q, const char *why)
 	rdna2_fe_kick(sc, 0);	/* the service task resets GFX */
 }
 
+static int	hq_create(struct rdna2_softc *, struct rdna2_hq *, u_int, u_int,
+		    bool);
+
 /* The MEC runs (gfx_v10_0_cp_compute_enable) once a queue exists. */
 void
 rdna2_mec_enable(struct rdna2_softc *sc)
@@ -368,11 +371,30 @@ int
 rdna2_hq_create(struct rdna2_softc *sc, struct rdna2_hq *q, u_int pipe,
     u_int queue)
 {
+	if (pipe == 0 && queue == 0)
+		return (EINVAL);
+	return (hq_create(sc, q, pipe, queue, false));
+}
+
+/*
+ * The KIQ: pipe 0 queue 0, named to the RLC first (gfx_v10_0_kiq_setting).
+ * It maps the graphics queue (rdna2_gq.c).
+ */
+int
+rdna2_hq_create_kiq(struct rdna2_softc *sc, struct rdna2_hq *q)
+{
+	return (hq_create(sc, q, 0, 0, true));
+}
+
+static int
+hq_create(struct rdna2_softc *sc, struct rdna2_hq *q, u_int pipe,
+    u_int queue, bool kiq)
+{
 	u_int i;
 	int err;
 
 	if (!sc->gmc_on || sc->ip.gc.nbase < 2 || pipe >= RDNA2_HQ_PIPES ||
-	    queue >= RDNA2_HQ_QUEUES || (pipe == 0 && queue == 0))
+	    queue >= RDNA2_HQ_QUEUES)
 		return (EINVAL);
 	memset(q, 0, sizeof(*q));
 	q->pipe = pipe;
@@ -407,6 +429,13 @@ rdna2_hq_create(struct rdna2_softc *sc, struct rdna2_hq *q, u_int pipe,
 		return (err);
 	mtx_lock(&sc->hq_mtx);
 	rdna2_mec_enable(sc);
+	if (kiq) {
+		uint32_t v = gc1_r(sc, RLC_CP_SCHEDULERS) & 0xffffff00u;
+
+		v |= (HQ_ME << 5) | (pipe << 3) | queue;
+		gc1_w(sc, RLC_CP_SCHEDULERS, v);
+		gc1_w(sc, RLC_CP_SCHEDULERS, v | 0x80);
+	}
 	err = hq_program(sc, q);
 	if (err == 0) {
 		q->live = true;

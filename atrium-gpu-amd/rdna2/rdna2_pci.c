@@ -379,10 +379,13 @@ rdna2_detach(device_t dev)
 	if (sc->regs != NULL)
 		rdna2_sdma_stop(sc);
 	if (sc->regs != NULL)
+		rdna2_gq_stop(sc);
+	if (sc->regs != NULL)
 		rdna2_cp_stop(sc);
 	if (sc->regs != NULL)
 		rdna2_gmc_stop(sc);
 	rdna2_cp_free(sc);
+	rdna2_gq_free(sc);
 	rdna2_sdma_free(sc);
 	if (sc->regs != NULL)
 		rdna2_psp_stop(sc);
@@ -533,6 +536,22 @@ rdna2_attach(device_t dev)
 					device_printf(dev, "stage 3 GMC/IH: "
 					    "%s (%d)\n", err == 0 ? "done" :
 					    "failed", err);
+					/*
+					 * kenv hw.atrium_rdna2.gfx=1: the
+					 * graphics queue check (stage 9b).
+					 */
+					int gfx = 0;
+
+					TUNABLE_INT_FETCH("hw.atrium_rdna2.gfx",
+					    &gfx);
+					if (err == 0 && gfx) {
+						err = rdna2_gq_test(sc, gfx);
+						device_printf(dev, "gfx queue "
+						    "check (stage 9b): %s (%d)"
+						    "\n", err == 0 ? "passed" :
+						    "FAILED", err);
+						err = 0;
+					}
 					/* kenv hw.atrium_rdna2.client=1. */
 					TUNABLE_INT_FETCH(
 					    "hw.atrium_rdna2.client", &client);

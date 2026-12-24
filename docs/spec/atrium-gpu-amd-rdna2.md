@@ -981,10 +981,10 @@ Vulkan 1.0, no extensions; the list came from the Ludus thread):
 - the gate: `scripts/ludus-m1-check.sh` against the CPU oracle.
 
 Order, each step checked before the next:
-1. **Compiler, gfx1036 graphics** (host only). The legacy (non-NGG)
-   vertex shader, which gfx10.3 still has: no primitive export or
-   `GS_ALLOC_REQ`, positions by `EXP POS0`, varyings by `EXP PARAMn`
-   (GFX11+ write an attribute ring instead). Pixel shaders interpolate
+1. **Compiler, gfx1036 graphics** (host only). An NGG vertex shader, as
+   on GFX12 (`GS_ALLOC_REQ`, primitive export), with positions by `EXP
+   POS0` and varyings by `EXP PARAMn` (GFX11+ write an attribute ring
+   instead). Pixel shaders interpolate
    with `V_INTERP_P1/P2_F32` (VINTRP, `m0` = the primitive mask) instead of
    GFX12's `LDS_PARAM_LOAD`; colour by `EXP MRTn` (`compr` for 16-bit),
    depth-only pipelines with no pixel shader. Then MIMG sampling, DPP
@@ -1000,3 +1000,37 @@ Order, each step checked before the next:
 4. **Vulkan backend**: the iGPU arch in the native backend; a triangle
    against the Tier-2 oracle, then the three Ludus shaders, then the gate.
 
+### Stage 9a-9b: shaders and the graphics queue (2026-12-25)
+
+**9a, compiler** (d9859bce1). `Target::Gfx1036` takes vertex and fragment
+shaders. Vertex shaders are NGG as on GFX12. The SPI inputs differ: user
+SGPRs from s8, and 9 input VGPRs with the vertex id in v5 and the
+instance id in v8. Varyings go out as `EXP PARAMn`, in location order.
+Fragment inputs use VINTRP (`v_interp_p1/p2_f32` with `m0` = the
+primitive mask, `v_interp_mov_f32` P0 for flat inputs), and the last
+colour export sets VM. Writing a VGPR that an export still reads waits on
+`expcnt`. DPP16 is VOP1 with SRC0 0xfa and a second dword. `S_LOAD_B96`
+becomes two loads, and MIMG is used for sampling. 16-bit colour exports
+(`EXP COMPR`) are refused for now. `tests/gfx1036_graphics.rs` compiles
+Ludus's `shadow.vert`, `scene.vert` and `scene.frag`. It checks that
+every word decodes with the RDNA2 tables and that `llvm-mc -mcpu=gfx1036`
+gives the same instruction count with no warning. It also counts the
+exports, the VINTRPs and the sample.
+
+**9b, graphics queue** (`rdna2_gq.c`, `kenv hw.atrium_rdna2.gfx=1`). ME
+pipe 0 queue 0 is mapped by the KIQ (MEC1 pipe 0 queue 0, named in
+`RLC_CP_SCHEDULERS`, `rdna2_hq_create_kiq`) with `MAP_QUEUES` engine 4.
+The MQD is built as `gfx_v10_0_gfx_mqd_init` builds it. Before the ME
+starts, the RLC gets the clear-state buffer (`gfx10_csb.h`, generated
+from Linux `clearstate_gfx10.h`, 949 dwords) in `RLC_CSIB_*`, and the CP
+gets `CP_MAX_CONTEXT` 7 and `CP_DEVICE_ID` 1. The write pointer goes by
+doorbell 0x116, Navi10's `GFX_RING0`, with `CP_RB_DOORBELL_RANGE_*` set
+to it. The check sends the clear-state preamble as `gfx_v10_0_cp_gfx_start`
+does, then `SET_BASE` CE, a `WRITE_DATA` and a `RELEASE_MEM` fence. Both
+land within 1 ms, and the rptr reports 966. si-client-test 28/28 then runs
+with the KIQ in place. When the HQD was programmed by registers instead,
+it went active and took the doorbell, but the ME sat in a `PFP_SYNC_ME`
+with the PFP busy and read nothing, so the queue is mapped through the
+KIQ. Logs:
+[docs/igpu-runs/igpu-20261224T210655Z](../igpu-runs/igpu-20261224T210655Z/).
+Next (9c): gfx10.3 draw state and a first triangle on this queue.

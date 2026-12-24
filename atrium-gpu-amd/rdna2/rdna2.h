@@ -171,6 +171,7 @@ struct rdna2_softc {
 	/* The stage 3 CP check (rdna2_cp.c). */
 	void			*cp_page[6];	/* ring, data, EOP, MQD, code, out */
 	bool			cp_on;
+	bool			gq_on;		/* the gfx queue (rdna2_gq.c) */
 	/*
 	 * Failure containment (what the RDNA4 driver learned on the R9700):
 	 * one TLB invalidation at a time; a hub that stopped acking fails
@@ -269,6 +270,7 @@ void	rdna2_wptr_poll(struct rdna2_softc *sc, bool on);
 void	rdna2_hq_idle(struct rdna2_softc *sc);
 int	rdna2_hq_create(struct rdna2_softc *sc, struct rdna2_hq *q, u_int pipe,
 	    u_int queue);
+int	rdna2_hq_create_kiq(struct rdna2_softc *sc, struct rdna2_hq *q);
 int	rdna2_hq_submit(struct rdna2_softc *sc, struct rdna2_hq *q,
 	    const uint32_t *dw, u_int n, uint32_t *seq);
 bool	rdna2_hq_done(struct rdna2_hq *q, uint32_t seq);
@@ -297,6 +299,10 @@ bool	rdna2_sdma_done(uint32_t seq);
 void	rdna2_sdma_trap(struct rdna2_softc *sc);
 bool	rdna2_sdma_seen(struct rdna2_softc *sc, uint32_t seq);
 void	rdna2_sdma_wedge(struct rdna2_softc *sc);
+/* rdna2_gq.c: the graphics queue (stage 9b). */
+int	rdna2_gq_test(struct rdna2_softc *sc, int level);
+void	rdna2_gq_stop(struct rdna2_softc *sc);
+void	rdna2_gq_free(struct rdna2_softc *sc);
 int	rdna2_sdma_test(struct rdna2_softc *sc);		/* rdna2_sdma.c */
 void	rdna2_sdma_stop(struct rdna2_softc *sc);
 void	rdna2_sdma_free(struct rdna2_softc *sc);
