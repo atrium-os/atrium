@@ -442,8 +442,17 @@ pub(crate) mod thread {
     pub(crate) const FAULT_COUNT: Field = Field::new(0, 32);
     pub(crate) const FAULT_WAIT: Field = flag(62);
     pub(crate) const FAULT_SET: Field = flag(63);
+    /// In the same word: whether it is bound to a notification, by
+    /// the address in `BOUND_AT` from its root CNode (kernel spec
+    /// §6.3a).
+    pub(crate) const BOUND_SET: Field = flag(61);
+    pub(crate) const BOUND_AT: u64 = 102;
+    /// The notification it listens to while it waits to receive at
+    /// an endpoint, by header (0 for none): that notification names
+    /// the thread back as its one waiter.
+    pub(crate) const LISTENS: u64 = 103;
     const _: () =
-        assert!(MESSAGE + 6 == FAULT_AT && (FAULTS + 1) * 8 <= crate::kernel::THREAD_REGISTERS);
+        assert!(MESSAGE + 6 == FAULT_AT && (LISTENS + 1) * 8 <= crate::kernel::THREAD_REGISTERS);
     const _: () = assert!(SCHED == 4 * SLOT_WORDS && REVOKING < STARTED);
     const _: () = assert!(
         crate::wait::MESSAGE_WORDS == 6 && (MESSAGE + 6) * 8 <= crate::kernel::THREAD_REGISTERS

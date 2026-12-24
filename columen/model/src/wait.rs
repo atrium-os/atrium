@@ -889,11 +889,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// bound with: the capability must be a notification's with the
     /// read right, its memory not being taken back, and its one
     /// place not another thread's that can still be served.
-    fn listens_at(
-        &self,
-        receiver: ObjId,
-        addr: SlotAddr,
-    ) -> Result<((ObjId, u64), Named), Error> {
+    fn listens_at(&self, receiver: ObjId, addr: SlotAddr) -> Result<((ObjId, u64), Named), Error> {
         let root = self.thread_root(receiver).ok_or(Error::NotConfigured)?;
         let named = self.name(root, addr);
         let slot = self.resolve(root, addr, Reach::Use)?;

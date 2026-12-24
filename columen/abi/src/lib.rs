@@ -65,6 +65,14 @@ pub const REPLIED: u64 = 1 << 32;
 /// message is told by the badge, as for a call.
 pub const FAULT_REPORT: u64 = 1 << 32;
 
+/// Set in the header a receive is answered with when what ended it
+/// is no message but the bits of the notification the thread is
+/// bound to (spec §6.3a), by the kernel alone: a header with it is
+/// refused from a program. The bits are where a message's badge
+/// would be; there are no words, and the Reply object the receive
+/// brought holds nobody.
+pub const NOTIFIED: u64 = 1 << 33;
+
 /// The message that reports a fault (spec §4.3a): the label is the
 /// [`Fault`], the words are these, and no capability goes with it.
 /// The thread waits as a caller does. Whatever ends the wait, it runs

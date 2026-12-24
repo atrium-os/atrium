@@ -67,6 +67,15 @@ pub struct Message {
     pub words: [u64; MESSAGE_WORDS],
 }
 
+impl Message {
+    /// What a receive that a notification's bits ended is answered
+    /// with (kernel spec §6.3a): the kernel's mark and no word.
+    pub const NOTIFIED: Self = Self {
+        info: columen_abi::NOTIFIED,
+        words: [0; MESSAGE_WORDS],
+    };
+}
+
 /// What the sender does with a capability it puts in a message.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Give {
@@ -495,6 +504,7 @@ impl<M: Mem> Kernel<M> {
         match wait {
             Waiting::Calling(endpoint) => self.dequeue(endpoint, t)?,
             Waiting::Receiving(endpoint, reply) => {
+                self.stop_listening(t)?;
                 self.dequeue(endpoint, t)?;
                 reply.set_held(&mut self.mem, None)?;
             }
@@ -509,6 +519,88 @@ impl<M: Mem> Kernel<M> {
             self.thread_store(t, n, 0)?;
         }
         self.set_fault_wait(t, false)
+    }
+
+    /// A thread that waits to receive listens to no notification any
+    /// more: the place it had there is free. Its receive goes on.
+    pub(crate) fn stop_listening(&mut self, t: Header) -> Result<(), Fault> {
+        if let Some(notification) = t.listens(&self.mem, self.keys)? {
+            notification.set_waiter(&mut self.mem, None)?;
+            t.set_listens(&mut self.mem, None)?;
+        }
+        Ok(())
+    }
+
+    /// The address of the notification the thread is bound to
+    /// (kernel spec §6.3a).
+    ///
+    /// # Errors
+    /// `NoMemory`.
+    pub fn bound_of(&self, t: Header) -> Result<Option<SlotAddr>, Fault> {
+        if thread::BOUND_SET.get(self.thread_load(t, thread::FAULTS)?) == 0 {
+            return Ok(None);
+        }
+        Ok(Some(SlotAddr::from_raw(
+            self.thread_load(t, thread::BOUND_AT)?,
+        )))
+    }
+
+    pub(crate) fn bind_at(&mut self, t: Header, at: Option<SlotAddr>) -> Result<(), Fault> {
+        let word = self.thread_load(t, thread::FAULTS)?;
+        let word = thread::BOUND_SET
+            .set(word, u64::from(at.is_some()))
+            .ok_or(Fault::Corrupt(t.at()))?;
+        self.thread_store(t, thread::FAULTS, word)?;
+        self.thread_store(t, thread::BOUND_AT, at.map_or(0, SlotAddr::raw))
+    }
+
+    /// `Thread.BindNotification` (kernel spec §6.3a): from now on,
+    /// while the thread waits to receive at an endpoint it also has
+    /// the waiter's place at the notification this address from its
+    /// root CNode leads to, and a signal there ends the receive;
+    /// `None` for none. Needs the write right on the thread. Nothing
+    /// is looked up now. A receive the thread waits in listens to no
+    /// notification from this call on: the place it had is free, in
+    /// this one step.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`.
+    pub fn bind_notification(
+        &mut self,
+        thread: SlotName,
+        at: Option<SlotAddr>,
+    ) -> Result<(), Stop> {
+        let t = self.written(thread, ObjectType::Thread)?.object;
+        self.stop_listening(t)?;
+        self.bind_at(t, at)?;
+        Ok(())
+    }
+
+    /// The notification a receiver listens to, by the address it was
+    /// bound with: the capability must be a notification's with the
+    /// read right, and with no bits there its memory not being taken
+    /// back and its one place not another thread's that can still be
+    /// served.
+    fn listens_at(&self, root: Header, addr: SlotAddr) -> Result<Header, Stop> {
+        let (_, cap) = self.named_cap(self.resolve(root, addr, Reach::Use)?)?;
+        if cap.kind != ObjectType::Notification {
+            return Err(Error::WrongKind.into());
+        }
+        if !has(cap.rights, Rights::READ) {
+            return Err(Error::NoRights.into());
+        }
+        let notification = cap.object;
+        if notification.signalled(&self.mem)? == 0 {
+            self.may_wait_at(notification)?;
+            if let Some(other) = notification.waiter(&self.mem, self.keys)? {
+                match self.waiter_fit(other, notification) {
+                    Ok(()) => return Err(Error::AlreadyBound.into()),
+                    Err(Stop::Refused(_)) => {}
+                    Err(fault) => return Err(fault),
+                }
+            }
+        }
+        Ok(notification)
     }
 
     /// End the thread's wait, if it has one, from outside. One step.
@@ -1173,6 +1265,23 @@ impl<M: Mem> Kernel<M> {
         let slots = self.receiving_slots(root, &into)?;
         let endpoint = rcap.object;
         self.may_wait_at(endpoint)?;
+        // The notification the receiver also listens to (kernel spec
+        // §6.3a) is found by its address now. Bits that are there
+        // are the answer, before any caller, under the kernel's mark
+        // in the header: nothing else changes.
+        let listens = match self.bound_of(receiver)? {
+            Some(addr) => Some(self.listens_at(root, addr)?),
+            None => None,
+        };
+        if let Some(notification) = listens {
+            let bits = notification.signalled(&self.mem)?;
+            if bits != 0 {
+                notification.set_signalled(&mut self.mem, 0)?;
+                receiver.set_answer(&mut self.mem, Some(Ok(bits)))?;
+                receiver.set_message(&mut self.mem, Some(Message::NOTIFIED))?;
+                return Ok(Progress::Done);
+            }
+        }
         let mut left = budget;
         // Each turn but the last takes a unit of the budget.
         while let Some((caller, false)) = self.first_waiter(endpoint)? {
@@ -1228,12 +1337,28 @@ impl<M: Mem> Kernel<M> {
         if deadline != FOREVER && self.cores.is_none() {
             return Err(Error::BadArgument.into());
         }
+        // The waiter's place at the notification: whoever has it and
+        // can no longer be served is sent away now, as a thread that
+        // comes to wait there would send it (review finding C-N-1).
+        if let Some(notification) = listens {
+            if let Some(other) = notification.waiter(&self.mem, self.keys)? {
+                match self.waiter_fit(other, notification) {
+                    Ok(()) => return Err(Fault::Corrupt(notification.at()).into()),
+                    Err(Stop::Refused(why)) => self.cancel_wait(other, why)?,
+                    Err(fault) => return Err(fault),
+                }
+            }
+        }
         self.give_up(receiver)?;
         // As for a caller: the model's place in line.
         self.stamp()?;
         self.enqueue(endpoint, receiver, true)?;
         held.set_held(&mut self.mem, Some(receiver))?;
         receiver.set_wait(&mut self.mem, Some(Waiting::Receiving(endpoint, held)))?;
+        if let Some(notification) = listens {
+            notification.set_waiter(&mut self.mem, Some(receiver))?;
+            receiver.set_listens(&mut self.mem, Some(notification))?;
+        }
         self.set_names(
             receiver,
             root,
