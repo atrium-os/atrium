@@ -32,7 +32,17 @@ launch=0
 # reached the device is kept (LYRA_DUMP) for the host to judge.
 sound=0
 [ "$launch" = 1 ] && [ -x bin/lyrad ] && [ -x bin/choragusd ] && [ "${LUDUS_GATE_SOUND:-0}" = 1 ] && sound=1
-gate_begin ludus-jails $((11 + 4 * show + 9 * launch + 2 * sound))
+# With LUDUS_GATE_DRIVER=atrium, and lib/libatrium_vk_icd.so,
+# bin/aqueduct-gpu-host and bin/atrium-spv-compile in the kit, the workers
+# draw with Atrium's own Vulkan driver in place of the packaged software
+# one: the driver in the worker's bundle, the GPU broker on the system's
+# socket, and an executor jail of its own for each worker. The executor is
+# the driver's CPU backend, so this needs no GPU; every other check is the
+# same, which is the point.
+own=0
+[ "${LUDUS_GATE_DRIVER:-}" = atrium ] && [ -f lib/libatrium_vk_icd.so ] && [ -x bin/aqueduct-gpu-host ] &&
+    [ -x bin/atrium-spv-compile ] && own=1
+gate_begin ludus-jails $((11 + 4 * show + 9 * launch + 2 * sound + 3 * own))
 display=/var/run/ludus-gate
 limen_uid=65022
 
@@ -120,7 +130,7 @@ need policy 'test -f /etc/atrium/policy.toml'
 need publishers 'test -d /etc/atrium/publishers'
 need openssl 'command -v openssl'
 need vulkan-loader 'test -f /usr/local/lib/libvulkan.so.1'
-need software-vulkan 'ls /usr/local/share/vulkan/icd.d/lvp_icd.*.json'
+[ "$own" = 1 ] || need software-vulkan 'ls /usr/local/share/vulkan/icd.d/lvp_icd.*.json'
 [ "$show" = 0 ] || need compositor 'test -S /atrium/sockets/fresco/fresco.sock && test -S "$display/activation.sock" && pgrep -x frescod'
 for name in ludus-worker ludus-yard ludus-gate-host; do
     need "kit-$name" "file bin/$name | grep -E 'ELF 64-bit LSB.*FreeBSD'"
@@ -187,20 +197,60 @@ tree=$work/$worker
 install -d -m 0755 "$tree/bin" "$tree/shaders" "$tree/tmp" "$tree/lib" "$tree/usr/local/share/vulkan/icd.d"
 install -m 0755 bin/ludus-worker "$tree/bin/ludus-worker"
 install -m 0644 shaders/*.spv "$tree/shaders/"
-driver_manifest=$(ls /usr/local/share/vulkan/icd.d/lvp_icd.*.json | head -1)
-driver=$(sed -n 's/.*"library_path"[^"]*"\([^"]*\)".*/\1/p' "$driver_manifest")
-case "$driver" in /*) ;; *) driver=/usr/local/lib/$(basename "$driver");; esac
-test -f "$driver" || gate_abort "the software Vulkan driver $driver is missing"
+if [ "$own" = 1 ]; then
+    driver=$kit/lib/libatrium_vk_icd.so
+    driver_name=atrium_icd.json
+else
+    driver_manifest=$(ls /usr/local/share/vulkan/icd.d/lvp_icd.*.json | head -1)
+    driver=$(sed -n 's/.*"library_path"[^"]*"\([^"]*\)".*/\1/p' "$driver_manifest")
+    case "$driver" in /*) ;; *) driver=/usr/local/lib/$(basename "$driver");; esac
+    driver_name=lvp_icd.json
+fi
+test -f "$driver" || gate_abort "the Vulkan driver $driver is missing"
 install -m 0444 /usr/local/lib/libvulkan.so.1 "$driver" "$tree/lib/"
 for lib in $(ldd -f '%p\n' /usr/local/lib/libvulkan.so.1 "$driver" | grep '^/usr/local/' | sort -u); do
     install -m 0444 "$lib" "$tree/lib/"
 done
-printf '{"file_format_version": "1.0.0", "ICD": {"library_path": "/lib/%s", "api_version": "1.4.0"}}\n' \
-    "$(basename "$driver")" >"$tree/usr/local/share/vulkan/icd.d/lvp_icd.json"
+printf '{"file_format_version": "1.0.0", "ICD": {"library_path": "/lib/%s", "api_version": "1.3.0"}}\n' \
+    "$(basename "$driver")" >"$tree/usr/local/share/vulkan/icd.d/$driver_name"
 du -sk "$tree" >"$output/install/worker-bundle-size.txt"
 ls -l "$tree/lib" >"$output/install/worker-bundle-libs.txt"
-manifest "$tree" "$worker" "Ludus scene worker" ludus-worker 2048M
+# On our own driver the worker's only way to a GPU is the driver's socket
+# to the broker; with the software one it has no graphics capability at all.
+worker_graphics=
+[ "$own" = 0 ] || worker_graphics=vulkan-socket
+manifest "$tree" "$worker" "Ludus scene worker" ludus-worker 2048M "$worker_graphics"
 seal "$tree" "$worker" ludus-worker ludus-worker
+
+gpu=org.atrium.aqueduct.gpu
+gpu_socket=/atrium/sockets/aqueduct-gpu/aqueduct-gpu.sock
+broker_pid=
+if [ "$own" = 1 ]; then
+    # The executor each client of the broker gets: the driver's host
+    # program under its worker name, with the shader compiler beside it.
+    tree=$work/$gpu
+    install -d -m 0755 "$tree/bin"
+    install -m 0755 bin/aqueduct-gpu-host "$tree/bin/aqueduct-gpu-worker"
+    install -m 0755 bin/atrium-spv-compile "$tree/bin/atrium-spv-compile"
+    manifest "$tree" "$gpu" "GPU executor (one per app)" aqueduct-gpu-worker 1G
+    printf '\n[resources.pool]\nweight = 1.0\nfloor = "64M"\n' >>"$tree/atrium.toml"
+    seal "$tree" "$gpu" aqueduct-gpu-worker aqueduct-gpu-host
+    cmp "/var/lib/atrium/apps/$gpu/bin/atrium-spv-compile" "$kit/bin/atrium-spv-compile" ||
+        gate_abort "the installed shader compiler is not the kit's"
+    if [ "${LUDUS_GATE_DISPOSABLE:-}" = 1 ]; then
+        for entry in _aqueduct-gpu:65014 _aqueduct-gpu-app:65015; do
+            id "${entry%:*}" >/dev/null 2>&1 ||
+                pw useradd "${entry%:*}" -u "${entry#*:}" -d /nonexistent -s /usr/sbin/nologin
+        done
+    fi
+    [ "$(id -u _aqueduct-gpu 2>/dev/null)" = 65014 ] && [ "$(id -u _aqueduct-gpu-app 2>/dev/null)" = 65015 ] ||
+        gate_abort "the guest lacks the GPU broker's users"
+    install -d -m 0755 -o _aqueduct-gpu -g _aqueduct-gpu /atrium/sockets/aqueduct-gpu
+    test ! -e "$gpu_socket" || gate_abort "a GPU broker socket is already there"
+    # The broker is installed outside the kit, which its user cannot read.
+    install -d -m 0755 /usr/local/libexec/ludus-gate
+    install -S -m 0755 bin/aqueduct-gpu-host /usr/local/libexec/ludus-gate/aqueduct-gpu-broker
+fi
 
 # Two games from the same cooked yard. A plays until it is killed; B holds
 # right for a second and a half and stops after 300 frames.
@@ -246,6 +296,35 @@ run_as = "_fresco-render"
 concurrent = 2
 POLICY
     install -S -o root -g wheel -m 0644 "$work/policy" "$policy"
+fi
+if [ "$own" = 1 ]; then
+    if ! grep -q "^\[workers\.\"$gpu\"\]" "$policy"; then
+        cp "$policy" "$work/policy"
+        cat >>"$work/policy" <<POLICY
+
+[workers."$gpu"]
+callers = ["_aqueduct-gpu"]
+run_as = "_aqueduct-gpu-app"
+concurrent = 64
+POLICY
+        install -S -o root -g wheel -m 0644 "$work/policy" "$policy"
+    fi
+    /usr/sbin/chroot -u _aqueduct-gpu -g _aqueduct-gpu -G _aqueduct-gpu / /usr/bin/env -i PATH="$PATH" \
+        AQUEDUCT_GPU_WORKER_APP="$gpu" /usr/local/libexec/ludus-gate/aqueduct-gpu-broker \
+        --transport broker --socket "$gpu_socket" </dev/null >"$output/gpu-broker.log" 2>&1 3>&- &
+    broker_pid=$!
+    trap 'kill "$broker_pid" 2>/dev/null || true; rm -rf "$work"' EXIT
+    tries=0
+    until [ -S "$gpu_socket" ] && grep -Fq 'broker: listening on ' "$output/gpu-broker.log"; do
+        tries=$((tries + 1))
+        if [ "$tries" -ge 30 ] || ! kill -0 "$broker_pid" 2>/dev/null; then
+            cat "$output/gpu-broker.log"
+            gate_abort "the GPU broker did not start"
+        fi
+        sleep 1
+    done
+    check "the GPU broker runs as its own user and starts executors through Portcullis" \
+        "65014 1" "$(ps -p "$broker_pid" -o uid= | tr -d ' ') $(grep -c "broker: workers are $gpu jails from portcullisd" "$output/gpu-broker.log")"
 fi
 check "the worker is authorised once, for the compositor's user" 1 "$(grep -c "^\[workers\.\"$worker\"\]" "$policy")"
 group=$(id -gn atriumdev)
@@ -470,7 +549,25 @@ POLICY
         cat "$output/keep-launch.txt" 2>/dev/null || true
     }
 fi
+if [ "$own" = 1 ]; then
+    # Every worker said which adapter it drew with: ours, and nothing else.
+    # The supervised pair say it to the supervisor, the launched one to its
+    # game, which prints it.
+    said=$(cat "$output/run/adapters.txt" 2>/dev/null | awk '{ $1 = ""; print }')
+    [ "$launch" = 0 ] || said="$said
+$(sed -n 's/^scene [^ ]* on //p' "$output/launch.txt" "$output/launch-again.txt" 2>/dev/null)"
+    printf '%s\n' "$said" >"$output/adapters-said.txt"
+    check "every worker drew with Atrium's own driver" "$((2 + 2 * launch)) 0" \
+        "$(printf '%s\n' "$said" | grep -c 'atrium-vk-icd' || true) $(printf '%s\n' "$said" | grep -v '^ *$' | grep -vc 'atrium-vk-icd' || true)"
+    # And each had an executor jail of its own from the broker.
+    check "each worker had an executor jail of its own" "$((2 + 2 * launch))" \
+        "$(grep -c -E 'broker: uid [1-9][0-9]* -> worker gpu[0-9]+ \(jail\)' "$output/gpu-broker.log" || true)"
+    kill "$broker_pid" 2>/dev/null || true
+    wait "$broker_pid" 2>/dev/null || true
+    rm -f "$gpu_socket"
+    [ "$GATE_FAILS" = 0 ] || tail -40 "$output/gpu-broker.log"
+fi
 ps -axo jid,uid,ruid,ucomm >"$output/processes-after.txt"
-check "no scene worker or game is left" 0 "$(awk '$4 == "ludus-worker" || $4 == "yard"' "$output/processes-after.txt" | wc -l | tr -d ' ')"
+check "no scene worker, executor or game is left" 0 "$(awk '$4 == "ludus-worker" || $4 == "yard" || $4 == "aqueduct-gpu-worker"' "$output/processes-after.txt" | wc -l | tr -d ' ')"
 cp "$kit/inventory.txt" "$output/" 2>/dev/null || true
 gate_end
