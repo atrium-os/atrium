@@ -1,0 +1,27 @@
+# Music (docs/spec/music.md): the persona's Music folder as a library.
+# With `music` (allowed by the person on the install sheet) portcullisd
+# mounts that persona's Music read-only at /atrium/home/Music. The window
+# never reads a song: each song's descriptor goes to a fresh
+# atrium-music-worker (Capsicum, one job, close_range, memory/CPU/file
+# limits) for its tags or its sound, which comes back through a sealed ring.
+# Sound goes out as a Lyra stream of role Music, which only this app may
+# open. The index stays in Music's own data, in the persona's key group.
+[app]
+id          = "org.atrium.music"
+name        = "Music"
+version     = "0.1.0"
+entry       = "bin/atrium-music"
+description = "Your songs by artist and album, from your Music folder."
+icon        = "playlist"
+
+[capabilities]
+graphics = "fresco"
+audio    = true
+network  = "none"
+music    = true
+embeds   = []
+
+[resources]
+# The window and index, the playing song's worker and the next one's
+# (gapless), and one tags worker; each worker is capped at 512 MiB.
+memory = "1G"

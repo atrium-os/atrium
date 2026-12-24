@@ -297,3 +297,34 @@ tests cover:
   `org.atrium.*` ids to other publishers (opifex-catalog tests). Also
   asking `installed_by_system` in choragusd needs its jail to mount the
   policy and the apps folder (as arcad's and horreumd's do): owed, Low.
+
+## 16. As built: M4 the window and bundle (2026-12-24)
+
+- `atrium_music::ui`: a `MusicView` (HeaderBar with AppMark, CapsuleTabs
+  Songs/Albums/Artists, a QuickAccessBar of Previous, Play/Pause, Next
+  and Look for New Music, a StatusBar, the CommandPalette; no accent CTA)
+  and a `Run`. The `Run` reconciles the walk with the index, asks for one
+  tags job at a time, saves the index every 64 records and at the end, and
+  builds the lists:
+  - Songs: by title;
+  - Albums: by artist, with "The" ignored, then year;
+  - an album's songs: by disc and track;
+  - Artists, then one artist's albums.
+  Songs the worker refused aren't listed. A click on a song plays the list
+  as the queue from that song. Back goes to where the album was opened
+  from. Keys: Space, Ctrl+Left/Right, Escape. The window logs only counts
+  and words, never names.
+- `src/bin/atrium-music.rs`: opens the mount, runs the walk and the tags
+  jobs on their own threads, and runs the `Deck` in the loop. Each song is
+  opened with `open_found`, so it must still be the file the walk saw.
+  Pause stops pumping and pauses the stream.
+- `atrium.toml`: graphics, audio, `music`, no network, no embeds, 1 GiB.
+  `scripts/music-bundle.sh` installs `bin/atrium-music` and
+  `bin/atrium-music-worker`.
+- Tests:
+  - the window headless: the lists, playing from a click, Back, the index
+    saved and loaded again, a click on a drawn row;
+  - the manifest passes portcullis-toml's validator (app_manifests.rs).
+- Not yet: covers (the worker hands them over; they go to the image
+  decoder with Photos' session code), seek and the position, Show in
+  Files, search in the palette.

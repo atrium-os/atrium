@@ -58,6 +58,8 @@ pub trait Out {
     fn write(&mut self, pcm: &[f32]) -> u64;
     /// Everything written has been played out.
     fn drained(&self) -> bool;
+    /// Drop what is written and not yet heard (a jump to another song).
+    fn flush(&mut self) {}
 }
 
 /// A Lyra stream of role Music.
@@ -95,6 +97,7 @@ impl Out for Lyra {
         n
     }
     fn drained(&self) -> bool { self.stream.writable() >= self.empty }
+    fn flush(&mut self) { let _ = self.client.flush(&self.stream); }
 }
 
 /// What a `pump` did.
@@ -132,6 +135,29 @@ impl<O: Out, P: Pcm> Deck<O, P> {
     }
 
     pub fn at(&self) -> usize { self.at }
+
+    pub fn len(&self) -> usize { self.queue.len() }
+    pub fn is_empty(&self) -> bool { self.queue.is_empty() }
+    /// The song at `at` in the queue.
+    pub fn song(&self, at: usize) -> Option<&PathBuf> { self.queue.get(at) }
+
+    /// Play `queue` from `at` now, cutting off what is playing.
+    pub fn replace(&mut self, mut queue: Vec<PathBuf>, at: usize) {
+        queue.truncate(MAX_QUEUE);
+        self.queue = queue;
+        self.jump(at);
+    }
+
+    /// Go to the song at `at` now (past the end: stop).
+    pub fn jump(&mut self, at: usize) {
+        self.at = at.min(self.queue.len());
+        self.now = None;
+        self.next = None;
+        self.looked = None;
+        if let Some(o) = self.out.as_mut() {
+            o.flush();
+        }
+    }
 
     /// The stream, once one is open.
     pub fn out_mut(&mut self) -> Option<&mut O> { self.out.as_mut() }

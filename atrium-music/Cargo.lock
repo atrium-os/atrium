@@ -33,6 +33,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "atrium-chrome"
+version = "0.1.0"
+dependencies = [
+ "fresco-client",
+ "fresco-protocol",
+ "pergola",
+]
+
+[[package]]
 name = "atrium-colr"
 version = "0.1.0"
 dependencies = [
@@ -112,6 +121,7 @@ dependencies = [
 name = "atrium-music"
 version = "0.1.0"
 dependencies = [
+ "atrium-chrome",
  "atrium-library",
  "atrium-music-decode",
  "atrium-music-tags",
@@ -119,7 +129,9 @@ dependencies = [
  "atrium-shown",
  "libc",
  "lyra-protocol",
+ "pergola",
  "postcard",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

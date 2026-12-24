@@ -78,6 +78,12 @@ impl Kept for Song {
 }
 
 impl Song {
+    /// What the walk saw of it, to open it by (`open_found` checks it is
+    /// still that file).
+    pub fn found(&self) -> Found {
+        Found { path: self.path.clone(), id: self.id, size: self.size, mtime: self.mtime }
+    }
+
     /// The artist it is listed under: the album artist, else the artist.
     pub fn listed_artist(&self) -> &str {
         self.tags.album_artist.as_deref().or(self.tags.artist.as_deref()).unwrap_or(UNKNOWN_ARTIST)

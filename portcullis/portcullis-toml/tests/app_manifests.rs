@@ -129,3 +129,13 @@ fn notes_and_clock_ask_for_little() {
     assert_eq!(c.capabilities.network.as_ref().map(|x| x.mode()), Some(portcullis_toml::NetworkCap::None));
     assert!(c.background_lines().iter().any(|l| !l.is_empty()), "asks to run while signed in");
 }
+
+#[test]
+fn music_plays_the_music_folder_and_reaches_nothing_else() {
+    let m = load("atrium-music/atrium.toml");
+    assert_eq!(m.app.id, "org.atrium.music");
+    assert_eq!((m.capabilities.music, m.capabilities.audio), (Some(true), Some(true)));
+    assert_eq!(m.capabilities.pictures, None);
+    assert!(m.opens.is_empty());
+    assert_eq!(m.capabilities.embeds.as_deref(), Some(&[][..]));
+}

@@ -24,6 +24,10 @@ atrium-music-tags = { path = "../atrium-music-tags" }
 libc = "0.2"
 # Sound out: a Lyra stream of role Music through choragusd (lyra-v1.md §5).
 lyra-protocol = { path = "../lyra-protocol" }
+# The window (atrium-visual-language.md §17).
+pergola = { path = "../pergola" }
+atrium-chrome = { path = "../atrium-chrome" }
+rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
 tempfile = "3"
@@ -34,3 +38,7 @@ panic = "abort"
 [[bin]]
 name = "atrium-music-worker"
 path = "src/bin/worker.rs"
+
+[[bin]]
+name = "atrium-music"
+path = "src/bin/atrium-music.rs"
