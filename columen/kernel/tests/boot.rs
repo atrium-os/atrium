@@ -4328,6 +4328,20 @@ mod first_cell {
         // Bound, with no notification: the entry refuses still.
         let before = told(&w);
         assert_eq!(issue(&mut w, &right), 0);
+        // What an interrupt at its vector costs the kernel is counted
+        // for the handler and for the core, whatever came of it.
+        STEP.with(|step| step.set(7));
+        arrives(&mut w, 0x30);
+        STEP.with(|step| step.set(0));
+        let own = cap(&w.b, handler)
+            .unwrap()
+            .object
+            .irq_spent(w.b.kernel.mem())
+            .unwrap();
+        assert!(own > 0);
+        assert_eq!(w.b.kernel.handler_spent(0, 0), Ok(Some(own)));
+        assert!(w.b.kernel.interrupts_spent(0).unwrap() >= own);
+        assert_eq!(w.b.kernel.interrupts_spent(1), Ok(0));
         // The entry has its handler; another entry does not go into
         // a slot that is taken.
         let mut elsewhere = right;
@@ -5623,6 +5637,8 @@ mod first_cell {
         assert_eq!(on(&w), Some(spins));
         assert_eq!(w.b.kernel.left_of(time), Ok(Some(400)));
         assert_eq!(w.b.kernel.uncounted(0), Ok(50));
+        // What the interrupt cost is counted for the core.
+        assert_eq!(w.b.kernel.interrupts_spent(0), Ok(50));
         assert_eq!(w.b.kernel.armed(0), Ok(Some(1500)));
         assert_eq!(last(&w), (0x80b, 0));
         assert_eq!(timer(&w), 1500);

@@ -501,7 +501,7 @@ pub fn entered<M: Mem, C: Cpu>(
             k.serve(core, hw)?;
             k.retimed(core, hw)?;
             hw.handled();
-            return interrupted(k, hw, core, began);
+            return interrupted(k, hw, core, began, None);
         }
         // The core's timer: the waits whose deadline has come end,
         // as many as one look may, and the timer is set for what is
@@ -510,7 +510,7 @@ pub fn entered<M: Mem, C: Cpu>(
         Entry::Interrupt(TIMER_VECTOR) => {
             k.expire(core, hw)?;
             hw.handled();
-            return interrupted(k, hw, core, began);
+            return interrupted(k, hw, core, began, None);
         }
         // An interrupt that went away before it was taken: nothing
         // is owed for it, and the controller is not told.
@@ -535,7 +535,7 @@ pub fn entered<M: Mem, C: Cpu>(
             };
             k.arrive(core, n, hw)?;
             hw.handled();
-            return interrupted(k, hw, core, began);
+            return interrupted(k, hw, core, began, Some(n));
         }
         // Nothing else is asked of any device. One that
         // arrives all the same is not passed over in silence: the
@@ -602,13 +602,18 @@ fn interrupted<M: Mem, C: Cpu>(
     hw: &mut Machine<C>,
     core: u32,
     began: u64,
+    vector: Option<u8>,
 ) -> Result<Went, Fault> {
+    let now = hw.time();
+    k.advance(now);
+    let counts = now.saturating_sub(began);
+    // What it cost, for whoever reads the core's count and the
+    // handler's: all of it with the lock held.
+    k.interrupt_cost(core, vector, counts)?;
     if k.running(core)?.thread.is_none() {
         return Ok(Went::Idle);
     }
-    let now = hw.time();
-    k.advance(now);
-    k.uncount(core, now.saturating_sub(began))?;
+    k.uncount(core, counts)?;
     Ok(Went::Back)
 }
 

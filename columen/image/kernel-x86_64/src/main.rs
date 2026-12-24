@@ -908,7 +908,10 @@ fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
                 let timed = if local.hw.timer_fired() {
                     let ended = shared.booted.kernel.expire(local.number, &mut local.hw);
                     local.hw.handled();
-                    ended.map(|_| ())
+                    // What it cost is counted for the core, as where
+                    // a program was interrupted.
+                    let spent = local.hw.time().saturating_sub(now);
+                    ended.and_then(|_| shared.booted.kernel.interrupt_cost(local.number, None, spent))
                 } else {
                     Ok(())
                 };
@@ -1036,7 +1039,6 @@ fn waiting(local: &mut Local, serial: &mut Serial<Io>) -> ! {
 /// started core's first.
 #[inline(never)]
 fn devices(local: &mut Local, shared: &mut Shared) -> (Result<(), columen_core::Fault>, bool) {
-    #[cfg(feature = "test")]
     let mut since = local.hw.cpu().time();
     for _ in 0..columen_hal::x86_64::HANDLER_VECTORS {
         let Some(vector) = local.hw.in_service() else {
@@ -1056,15 +1058,21 @@ fn devices(local: &mut Local, shared: &mut Shared) -> (Result<(), columen_core::
         #[cfg(feature = "test")]
         let answered = local.hw.cpu().time();
         local.hw.handled();
+        let now = local.hw.cpu().time();
         #[cfg(feature = "test")]
         {
-            let now = local.hw.cpu().time();
             shared.measured.held.add(now.wrapping_sub(since));
             shared.measured.before.add(asked.wrapping_sub(since));
             shared.measured.inside.add(answered.wrapping_sub(asked));
-            since = now;
         }
-        if let Err(fault) = arrived {
+        // What it cost is counted for the core and for the handler.
+        let counted =
+            shared
+                .booted
+                .kernel
+                .interrupt_cost(local.number, Some(vector), now.saturating_sub(since));
+        since = now;
+        if let Err(fault) = arrived.map(|_| ()).and(counted) {
             return (Err(fault), false);
         }
     }
@@ -1761,6 +1769,8 @@ fn user(
     #[cfg(feature = "test")]
     let mut measured = None;
     #[cfg(feature = "test")]
+    let mut spent = None;
+    #[cfg(feature = "test")]
     {
         if of_device {
             let held = local.hw.cpu().time().wrapping_sub(since);
@@ -1768,11 +1778,20 @@ fn user(
         }
         if core::mem::take(&mut local.measures) {
             measured = Some(shared.measured.take());
+            spent = test::spent(
+                &shared.booted.kernel,
+                u32::try_from(local.facts.processors).unwrap_or(u32::MAX),
+            );
         }
     }
     drop(shared);
     #[cfg(feature = "test")]
-    test::tell(&mut measured, local.facts.time.map(|(hz, _)| hz), serial);
+    test::tell(
+        &mut measured,
+        spent,
+        local.facts.time.map(|(hz, _)| hz),
+        serial,
+    );
     let held = local.hw.cpu().time().wrapping_sub(since);
     if held > local.held {
         local.held = held;
@@ -2195,10 +2214,26 @@ mod test {
 
     /// Say what was measured, if the program asked. Never with the
     /// kernel's lock, as [`say`].
-    pub fn tell(measured: &mut Option<[Summed; 4]>, rate: Option<u64>, serial: &mut Serial<Io>) {
+    pub fn tell(
+        measured: &mut Option<[Summed; 4]>,
+        spent: Option<Spent>,
+        rate: Option<u64>,
+        serial: &mut Serial<Io>,
+    ) {
         let Some([held, waited, before, inside]) = measured.take() else {
             return;
         };
+        if let Some(spent) = spent {
+            serial.text("columen: TEST measured: on core ");
+            serial.decimal(u64::from(spent.core));
+            serial.text(" the kernel has spent ");
+            serial.decimal(spent.all);
+            serial.text(" counts on interrupts, ");
+            serial.decimal(spent.handlers);
+            serial.text(" of them on those of its ");
+            serial.decimal(u64::from(spent.bound));
+            serial.text(" handlers\n");
+        }
         let texts = [
             (
                 "columen: TEST measured: ",
@@ -2229,6 +2264,38 @@ mod test {
         serial.text("columen: TEST measured: the time counter makes ");
         serial.decimal(rate.unwrap_or(0));
         serial.text(" counts a second\n");
+    }
+
+    /// What the kernel counts as spent on interrupts, on the first
+    /// core that has a vector bound to a handler: on all of them, and
+    /// on those of its handlers.
+    #[derive(Clone, Copy)]
+    pub struct Spent {
+        core: u32,
+        all: u64,
+        handlers: u64,
+        bound: u32,
+    }
+
+    /// Read with the kernel's lock; `None` where no core has a
+    /// handler or a word does not read.
+    pub fn spent<M: columen_core::Mem>(k: &columen_core::Kernel<M>, cores: u32) -> Option<Spent> {
+        (0..cores).find_map(|core| {
+            let (handlers, bound) =
+                (0..k.handler_vectors()).try_fold((0u64, 0u32), |(sum, n), vector| {
+                    Some(match k.handler_spent(core, vector).ok()? {
+                        Some(counts) => (sum.checked_add(counts)?, n.checked_add(1)?),
+                        None => (sum, n),
+                    })
+                })?;
+            (bound != 0).then_some(())?;
+            Some(Spent {
+                core,
+                all: k.interrupts_spent(core).ok()?,
+                handlers,
+                bound,
+            })
+        })
     }
 
     /// A line the program said, until it is written.
