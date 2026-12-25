@@ -7270,3 +7270,287 @@ mod tests {
         assert!(converted[1].per_instance);
     }
 }
+
+/// The GPU blit is on unless `ATRIUM_GPU_BLIT=0` (then every blit takes the
+/// CPU path, as before).
+pub(crate) fn gpu_blit_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ATRIUM_GPU_BLIT").map_or(true, |v| v != "0"))
+}
+
+/// Push constants of [`build_blit_compute_spv`], 11 words: the clipped
+/// destination rectangle `dx0, dy0, dw, dh` (i32); the source coordinate of
+/// a destination pixel centre `sx = ax * x + bx`, `sy = ay * y + by` (f32);
+/// the last source texel `max_x, max_y` (i32); flags: bit 0 linear filter,
+/// bit 1 encode RGB to sRGB before the store (the destination is sRGB and
+/// bound as its UNORM alias, since image stores do not encode).
+pub(crate) const BLIT_PUSH_WORDS: usize = 11;
+
+/// Build compute SPIR-V for `vkCmdBlitImage` between float or normalized
+/// colour formats: source at `(0, 0)` read with `texelFetch` (the hardware
+/// decodes its format, sRGB included), destination storage image at
+/// `(0, 1)` (the store converts to its format). Nearest takes
+/// `clamp(floor(s), 0, max)`; linear blends the four texels around
+/// `clamp(s - 0.5, 0, max)`, as the CPU path does. 8x8 threads.
+pub(crate) fn build_blit_compute_spv() -> Vec<u8> {
+    use rspirv::binary::Assemble;
+    use rspirv::dr::{Builder, Operand};
+    use rspirv::spirv::{
+        AddressingModel, BuiltIn, Capability, Decoration, Dim, ExecutionMode, ExecutionModel,
+        FunctionControl, ImageFormat as SpvImageFormat, ImageOperands, MemoryModel,
+        SelectionControl, StorageClass,
+    };
+
+    let mut b = Builder::new();
+    b.set_version(1, 3);
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::GLSL450);
+    let glsl = b.ext_inst_import("GLSL.std.450");
+    const FLOOR: u32 = 8;
+    const POW: u32 = 26;
+    const SMIN: u32 = 39;
+    const FCLAMP: u32 = 43;
+
+    let void = b.type_void();
+    let bool_ty = b.type_bool();
+    let u32_ty = b.type_int(32, 0);
+    let i32_ty = b.type_int(32, 1);
+    let f32_ty = b.type_float(32, None);
+    let ivec2 = b.type_vector(i32_ty, 2);
+    let uvec3 = b.type_vector(u32_ty, 3);
+    let vec4 = b.type_vector(f32_ty, 4);
+    let fn_void = b.type_function(void, vec![]);
+
+    let src_img_ty = b.type_image(f32_ty, Dim::Dim2D, 0, 0, 0, 1, SpvImageFormat::Unknown, None);
+    let dst_img_ty = b.type_image(f32_ty, Dim::Dim2D, 0, 0, 0, 2, SpvImageFormat::Rgba8, None);
+    let ptr_src = b.type_pointer(None, StorageClass::UniformConstant, src_img_ty);
+    let ptr_dst = b.type_pointer(None, StorageClass::UniformConstant, dst_img_ty);
+    let src_var = b.variable(ptr_src, None, StorageClass::UniformConstant, None);
+    b.decorate(src_var, Decoration::DescriptorSet, vec![Operand::LiteralBit32(0)]);
+    b.decorate(src_var, Decoration::Binding, vec![Operand::LiteralBit32(0)]);
+    let dst_var = b.variable(ptr_dst, None, StorageClass::UniformConstant, None);
+    b.decorate(dst_var, Decoration::DescriptorSet, vec![Operand::LiteralBit32(0)]);
+    b.decorate(dst_var, Decoration::Binding, vec![Operand::LiteralBit32(1)]);
+
+    let members = vec![i32_ty, i32_ty, i32_ty, i32_ty, f32_ty, f32_ty, f32_ty, f32_ty, i32_ty, i32_ty, u32_ty];
+    let push_st = b.type_struct(members.clone());
+    b.decorate(push_st, Decoration::Block, vec![]);
+    for m in 0..BLIT_PUSH_WORDS as u32 {
+        b.member_decorate(push_st, m, Decoration::Offset, vec![Operand::LiteralBit32(m * 4)]);
+    }
+    let ptr_push_st = b.type_pointer(None, StorageClass::PushConstant, push_st);
+    let ptr_push_i32 = b.type_pointer(None, StorageClass::PushConstant, i32_ty);
+    let ptr_push_f32 = b.type_pointer(None, StorageClass::PushConstant, f32_ty);
+    let ptr_push_u32 = b.type_pointer(None, StorageClass::PushConstant, u32_ty);
+    let push_var = b.variable(ptr_push_st, None, StorageClass::PushConstant, None);
+
+    let ptr_in_uvec3 = b.type_pointer(None, StorageClass::Input, uvec3);
+    let gid_var = b.variable(ptr_in_uvec3, None, StorageClass::Input, None);
+    b.decorate(gid_var, Decoration::BuiltIn, vec![Operand::BuiltIn(BuiltIn::GlobalInvocationId)]);
+
+    let c_u: Vec<_> = (0..BLIT_PUSH_WORDS as u32).map(|i| b.constant_bit32(u32_ty, i)).collect();
+    let c_i0 = b.constant_bit32(i32_ty, 0);
+    let c_i1 = b.constant_bit32(i32_ty, 1);
+    let c_u0 = b.constant_bit32(u32_ty, 0);
+    let c_u1 = b.constant_bit32(u32_ty, 1);
+    let c_u2 = b.constant_bit32(u32_ty, 2);
+    let f = |b: &mut Builder, v: f32| b.constant_bit32(f32_ty, v.to_bits());
+    let c_f0 = f(&mut b, 0.0);
+    let c_f1 = f(&mut b, 1.0);
+    let c_half = f(&mut b, 0.5);
+    let c_lin_cut = f(&mut b, 0.003_130_8);
+    let c_1292 = f(&mut b, 12.92);
+    let c_1055 = f(&mut b, 1.055);
+    let c_0055 = f(&mut b, 0.055);
+    let c_inv24 = f(&mut b, 1.0 / 2.4);
+
+    let main = b.begin_function(void, None, FunctionControl::NONE, fn_void).expect("begin_function");
+    b.begin_block(None).expect("entry block");
+
+    let load_i = |b: &mut Builder, k: usize| {
+        let p = b.access_chain(ptr_push_i32, None, push_var, vec![c_u[k]]).unwrap();
+        b.load(i32_ty, None, p, None, vec![]).unwrap()
+    };
+    let load_f = |b: &mut Builder, k: usize| {
+        let p = b.access_chain(ptr_push_f32, None, push_var, vec![c_u[k]]).unwrap();
+        b.load(f32_ty, None, p, None, vec![]).unwrap()
+    };
+    let gid = b.load(uvec3, None, gid_var, None, vec![]).unwrap();
+    let gx_u = b.composite_extract(u32_ty, None, gid, vec![0]).unwrap();
+    let gy_u = b.composite_extract(u32_ty, None, gid, vec![1]).unwrap();
+    let dw = load_i(&mut b, 2);
+    let dh = load_i(&mut b, 3);
+    let dw_u = b.bitcast(u32_ty, None, dw).unwrap();
+    let dh_u = b.bitcast(u32_ty, None, dh).unwrap();
+    let in_x = b.u_less_than(bool_ty, None, gx_u, dw_u).unwrap();
+    let in_y = b.u_less_than(bool_ty, None, gy_u, dh_u).unwrap();
+    let in_bounds = b.logical_and(bool_ty, None, in_x, in_y).unwrap();
+    let then_blk = b.id();
+    let merge_blk = b.id();
+    b.selection_merge(merge_blk, SelectionControl::NONE).unwrap();
+    b.branch_conditional(in_bounds, then_blk, merge_blk, vec![]).unwrap();
+    b.begin_block(Some(then_blk)).unwrap();
+
+    let gx = b.bitcast(i32_ty, None, gx_u).unwrap();
+    let gy = b.bitcast(i32_ty, None, gy_u).unwrap();
+    let dx0 = load_i(&mut b, 0);
+    let dy0 = load_i(&mut b, 1);
+    let dx = b.i_add(i32_ty, None, dx0, gx).unwrap();
+    let dy = b.i_add(i32_ty, None, dy0, gy).unwrap();
+    let flags = {
+        let p = b.access_chain(ptr_push_u32, None, push_var, vec![c_u[10]]).unwrap();
+        b.load(u32_ty, None, p, None, vec![]).unwrap()
+    };
+    let lin_bit = b.bitwise_and(u32_ty, None, flags, c_u1).unwrap();
+    let linear = b.i_not_equal(bool_ty, None, lin_bit, c_u0).unwrap();
+    let enc_bit = b.bitwise_and(u32_ty, None, flags, c_u2).unwrap();
+    let encode = b.i_not_equal(bool_ty, None, enc_bit, c_u0).unwrap();
+
+    // One axis: (texel 0, texel 1, weight of texel 1).
+    let axis = |b: &mut Builder, d: u32, a_k: usize, b_k: usize, max_k: usize| -> (u32, u32, u32) {
+        let df = b.convert_s_to_f(f32_ty, None, d).unwrap();
+        let centre = b.f_add(f32_ty, None, df, c_half).unwrap();
+        let a = load_f(b, a_k);
+        let o = load_f(b, b_k);
+        let m = b.f_mul(f32_ty, None, a, centre).unwrap();
+        let s = b.f_add(f32_ty, None, m, o).unwrap();
+        let max_i = load_i(b, max_k);
+        let max_f = b.convert_s_to_f(f32_ty, None, max_i).unwrap();
+        // Nearest.
+        let fl = b.ext_inst(f32_ty, None, glsl, FLOOR, vec![Operand::IdRef(s)]).unwrap();
+        let nc = b.ext_inst(f32_ty, None, glsl, FCLAMP, vec![Operand::IdRef(fl), Operand::IdRef(c_f0), Operand::IdRef(max_f)]).unwrap();
+        let n = b.convert_f_to_s(i32_ty, None, nc).unwrap();
+        // Linear.
+        let sm = b.f_sub(f32_ty, None, s, c_half).unwrap();
+        let lc = b.ext_inst(f32_ty, None, glsl, FCLAMP, vec![Operand::IdRef(sm), Operand::IdRef(c_f0), Operand::IdRef(max_f)]).unwrap();
+        let l0f = b.ext_inst(f32_ty, None, glsl, FLOOR, vec![Operand::IdRef(lc)]).unwrap();
+        let t = b.f_sub(f32_ty, None, lc, l0f).unwrap();
+        let l0 = b.convert_f_to_s(i32_ty, None, l0f).unwrap();
+        let l0p = b.i_add(i32_ty, None, l0, c_i1).unwrap();
+        let l1 = b.ext_inst(i32_ty, None, glsl, SMIN, vec![Operand::IdRef(l0p), Operand::IdRef(max_i)]).unwrap();
+        let x0 = b.select(i32_ty, None, linear, l0, n).unwrap();
+        let x1 = b.select(i32_ty, None, linear, l1, n).unwrap();
+        (x0, x1, t)
+    };
+    let (x0, x1, tx) = axis(&mut b, dx, 4, 5, 8);
+    let (y0, y1, ty) = axis(&mut b, dy, 6, 7, 9);
+
+    let src_img = b.load(src_img_ty, None, src_var, None, vec![]).unwrap();
+    let fetch = |b: &mut Builder, x: u32, y: u32| {
+        let c = b.composite_construct(ivec2, None, vec![x, y]).unwrap();
+        b.image_fetch(vec4, None, src_img, c, Some(ImageOperands::LOD), vec![Operand::IdRef(c_i0)]).unwrap()
+    };
+    let p00 = fetch(&mut b, x0, y0);
+    let p10 = fetch(&mut b, x1, y0);
+    let p01 = fetch(&mut b, x0, y1);
+    let p11 = fetch(&mut b, x1, y1);
+    let mut out = Vec::new();
+    for c in 0..4u32 {
+        let e = |b: &mut Builder, p: u32| b.composite_extract(f32_ty, None, p, vec![c]).unwrap();
+        let (a00, a10, a01, a11) = (e(&mut b, p00), e(&mut b, p10), e(&mut b, p01), e(&mut b, p11));
+        let lerp = |b: &mut Builder, p: u32, q: u32, t: u32| {
+            let d = b.f_sub(f32_ty, None, q, p).unwrap();
+            let m = b.f_mul(f32_ty, None, d, t).unwrap();
+            b.f_add(f32_ty, None, p, m).unwrap()
+        };
+        let top = lerp(&mut b, a00, a10, tx);
+        let bot = lerp(&mut b, a01, a11, tx);
+        let l = lerp(&mut b, top, bot, ty);
+        // Nearest keeps the texel exactly (no lerp, which would turn an
+        // infinite texel into NaN).
+        let v = b.select(f32_ty, None, linear, l, a00).unwrap();
+        if c == 3 {
+            out.push(v);
+            continue;
+        }
+        let cl = b.ext_inst(f32_ty, None, glsl, FCLAMP, vec![Operand::IdRef(v), Operand::IdRef(c_f0), Operand::IdRef(c_f1)]).unwrap();
+        let lo = b.f_mul(f32_ty, None, cl, c_1292).unwrap();
+        let pw = b.ext_inst(f32_ty, None, glsl, POW, vec![Operand::IdRef(cl), Operand::IdRef(c_inv24)]).unwrap();
+        let hm = b.f_mul(f32_ty, None, pw, c_1055).unwrap();
+        let hi = b.f_sub(f32_ty, None, hm, c_0055).unwrap();
+        let small = b.f_ord_less_than_equal(bool_ty, None, cl, c_lin_cut).unwrap();
+        let s = b.select(f32_ty, None, small, lo, hi).unwrap();
+        out.push(b.select(f32_ty, None, encode, s, v).unwrap());
+    }
+    let texel = b.composite_construct(vec4, None, out).unwrap();
+    let dst_img = b.load(dst_img_ty, None, dst_var, None, vec![]).unwrap();
+    let dc = b.composite_construct(ivec2, None, vec![dx, dy]).unwrap();
+    b.image_write(dst_img, dc, texel, None, vec![]).unwrap();
+    b.branch(merge_blk).unwrap();
+    b.begin_block(Some(merge_blk)).unwrap();
+    b.ret().unwrap();
+    b.end_function().unwrap();
+    b.entry_point(ExecutionModel::GLCompute, main, "main", vec![src_var, dst_var, push_var, gid_var]);
+    b.execution_mode(main, ExecutionMode::LocalSize, [8u32, 8, 1]);
+    let _ = members;
+    b.module().assemble().into_iter().flat_map(u32::to_le_bytes).collect()
+}
+
+/// The destination formats the GPU blit stores: one store per texel in the
+/// format's own channel order (no swizzled BGRA), not snorm (a store of -1.0
+/// would turn a raw -128 into -127), and sRGB only as `Rgba8Srgb`, stored
+/// through its UNORM alias with the shader's encode. Returns the store
+/// format and whether to encode.
+pub(crate) fn gpu_blit_store_format(dst: DirectImageKind) -> Option<(CmdImageFormat, bool)> {
+    use CmdImageFormat as F;
+    let DirectImageKind::Color { desc_format, .. } = dst else {
+        return None;
+    };
+    match desc_format {
+        F::Rgba8Srgb => Some((F::Rgba8Unorm, true)),
+        F::R8Unorm | F::Rg8Unorm | F::Rgba8Unorm | F::Rgb10A2Unorm | F::R16Unorm | F::Rg16Unorm
+        | F::Rgba16Unorm | F::R16Sfloat | F::Rg16Sfloat | F::Rgba16F | F::R32Float | F::Rg32Sfloat
+        | F::Rgba32F => Some((desc_format, false)),
+        _ => None,
+    }
+}
+
+/// The source formats the GPU blit reads: those the CPU path converts
+/// through floats (the hardware decodes them on `texelFetch`), but not
+/// snorm when the copy is within one format (raw -128 must stay -128).
+pub(crate) fn gpu_blit_source_ok(src: DirectImageKind, dst: DirectImageKind) -> bool {
+    use CmdImageFormat as F;
+    if !matches!(src, DirectImageKind::Color { .. }) || !supports_rgba_texel(src) {
+        return false;
+    }
+    let snorm = matches!(
+        src.desc_format(),
+        Some(F::R8Snorm | F::Rg8Snorm | F::Rgba8Snorm | F::R16Snorm | F::Rg16Snorm | F::Rgba16Snorm)
+    );
+    !(snorm && src == dst)
+}
+
+/// Push words for one blit region on the GPU: `None` when the clipped
+/// destination rectangle is empty (the CPU path skips it too).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gpu_blit_push(reg: &ImageBlitRegion, sw: u32, sh: u32, dw_img: u32, dh_img: u32, filter: u32, encode: bool) -> Option<[u32; BLIT_PUSH_WORDS]> {
+    let dx0 = (reg.dst_bounds[0].min(reg.dst_bounds[2]).max(0) as u32).min(dw_img);
+    let dy0 = (reg.dst_bounds[1].min(reg.dst_bounds[3]).max(0) as u32).min(dh_img);
+    let dx1 = (reg.dst_bounds[0].max(reg.dst_bounds[2]).max(0) as u32).min(dw_img);
+    let dy1 = (reg.dst_bounds[1].max(reg.dst_bounds[3]).max(0) as u32).min(dh_img);
+    let dst_x_span = f64::from(reg.dst_bounds[2]) - f64::from(reg.dst_bounds[0]);
+    let dst_y_span = f64::from(reg.dst_bounds[3]) - f64::from(reg.dst_bounds[1]);
+    let src_x_span = f64::from(reg.src_bounds[2]) - f64::from(reg.src_bounds[0]);
+    let src_y_span = f64::from(reg.src_bounds[3]) - f64::from(reg.src_bounds[1]);
+    if dx1 <= dx0 || dy1 <= dy0 || dst_x_span == 0.0 || dst_y_span == 0.0 || src_x_span == 0.0 || src_y_span == 0.0 || sw == 0 || sh == 0 {
+        return None;
+    }
+    // s = s0 + (x - d0) / dspan * sspan = ax * x + bx.
+    let ax = src_x_span / dst_x_span;
+    let ay = src_y_span / dst_y_span;
+    let bx = f64::from(reg.src_bounds[0]) - f64::from(reg.dst_bounds[0]) * ax;
+    let by = f64::from(reg.src_bounds[1]) - f64::from(reg.dst_bounds[1]) * ay;
+    Some([
+        dx0,
+        dy0,
+        dx1 - dx0,
+        dy1 - dy0,
+        (ax as f32).to_bits(),
+        (bx as f32).to_bits(),
+        (ay as f32).to_bits(),
+        (by as f32).to_bits(),
+        sw - 1,
+        sh - 1,
+        u32::from(filter == 1) | u32::from(encode) << 1,
+    ])
+}
