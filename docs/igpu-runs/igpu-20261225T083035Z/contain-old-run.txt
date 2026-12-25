@@ -1,0 +1,5 @@
+module /boot/atrium/atrium_gpu_amd_rdna2.ko md5 5c89b79a45cfec9f5c27e541e87cfdbc
+SKIP: mint for jail 77 failed
+si-contain exit 2
+== dmesg
+unloaded

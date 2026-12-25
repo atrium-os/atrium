@@ -132,9 +132,30 @@ hqd_dequeue(struct rdna2_softc *sc, uint32_t how)
  * node's service task for (rdna2_recover.c). hq_mtx held.
  */
 static void
-hq_mark_bad(struct rdna2_softc *sc, struct rdna2_hq *q, const char *why)
+hq_mark_bad(struct rdna2_softc *sc, struct rdna2_hq *q, const char *why,
+    bool clients)
 {
 	u_int slot = q->pipe + q->queue * RDNA2_HQ_PIPES;
+
+	/* `clients`: the queue's own work stuck it, so its client owes the reset. */
+	if (!clients || q->blame == 0)
+		sc->recover_anon = true;
+	else {
+		u_int i;
+
+		for (i = 0; i < sc->nculprits; i++)
+			if (sc->culprit[i].jail == q->blame &&
+			    sc->culprit[i].uid == q->blame_uid)
+				break;
+		/* Room for every queue there is: a culprit is never dropped. */
+		if (i == nitems(sc->culprit))
+			sc->culprits_more = true;
+		else if (i == sc->nculprits) {
+			sc->culprit[i].jail = q->blame;
+			sc->culprit[i].uid = q->blame_uid;
+			sc->nculprits++;
+		}
+	}
 
 	if (q->gfx) {
 		sc->gq_bad = true;
@@ -286,7 +307,7 @@ hq_program_once(struct rdna2_softc *sc, struct rdna2_hq *q)
 	 */
 	if ((err = hqd_dequeue(sc, DEQUEUE_DRAIN)) != 0) {
 		grbm_select(sc, 0, 0, 0, 0);
-		hq_mark_bad(sc, q, "would not drain before programming");
+		hq_mark_bad(sc, q, "would not drain before programming", false);
 		return (err);
 	}
 	gc_w(sc, CP_HQD_PQ_RPTR, 0);
@@ -590,7 +611,7 @@ rdna2_hq_restore(struct rdna2_softc *sc)
 		if ((q = sc->hq_live[i]) == NULL)
 			continue;
 		if (hq_program(sc, q) != 0) {
-			hq_mark_bad(sc, q, "would not take after the GPU reset");
+			hq_mark_bad(sc, q, "would not take after the GPU reset", false);
 			sc->hq_live[i] = NULL;
 			q->live = false;
 			err = EIO;
@@ -650,7 +671,7 @@ rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
 		/* UNMAP_QUEUES RESET_QUEUES through the KIQ, then map again. */
 		err2 = gq_unmap(sc, q, 1);
 		if (err2 != 0)
-			hq_mark_bad(sc, q, "would not reset");
+			hq_mark_bad(sc, q, "would not reset", true);
 		else {
 			hq_wb(q)[WB_FENCE / 4] = q->seq;
 			err2 = gq_program(sc, q);
@@ -664,7 +685,7 @@ rdna2_hq_reset(struct rdna2_softc *sc, struct rdna2_hq *q)
 	grbm_select(sc, 0, 0, 0, 0);
 	(void)rdna2_rlc_safe_mode(sc, false);
 	if (err2 != 0)
-		hq_mark_bad(sc, q, "would not reset");
+		hq_mark_bad(sc, q, "would not reset", true);
 	if (err == 0)
 		err = err2;
 	if (err == 0) {
@@ -699,7 +720,7 @@ rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 			err = gq_unmap(sc, q, 1);
 		}
 		if (err != 0)
-			hq_mark_bad(sc, q, "would not stop");
+			hq_mark_bad(sc, q, "would not stop", true);
 		goto out;
 	}
 	grbm_select(sc, HQ_ME, q->pipe, q->queue, 0);
@@ -720,7 +741,7 @@ rdna2_hq_stop(struct rdna2_softc *sc, struct rdna2_hq *q)
 	}
 	grbm_select(sc, 0, 0, 0, 0);
 	if (err != 0)
-		hq_mark_bad(sc, q, "would not stop");
+		hq_mark_bad(sc, q, "would not stop", true);
 out:
 	if (q->gfx && sc->gq_owner == q)
 		sc->gq_owner = NULL;

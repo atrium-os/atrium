@@ -1255,11 +1255,20 @@ nothing, and a non-owner can't open the node. Gate 10/10 and Ludus both runs
 on the new module. RDNA4 has the same rule (rs/ioctl.rs `may_mint`), built,
 not run on the R9700.
 
-**What one minted client may hold.** A minted fd goes to a jailed executor
-running an app's work, so it is bounded by itself (`fe/account.rs`): every
-BO page, queue, VM and object made through it, or through a VM made through
-it, is charged to that fd's account and refunded when the object is freed
-(the charge outlives the client fd). Over a limit the call fails `EDQUOT`.
+**What one app may hold.** A minted fd goes to a jailed executor running an
+app's work, so it is bounded (`fe/account.rs`): every BO page, queue, VM and
+object made through it, or through a VM made through it, is charged to its
+app's account and refunded when the object is freed (the charge outlives
+the client fd). Every mint for one `jail_id` (> 0) shares one account
+(`FEAT_ACCOUNT_PER_JAIL`), so the limits bound the app, not each
+descriptor; `jail_id` 0 gets an account of its own. The first mint for a
+jail sets its limits; a later one may only lower a field (each non-zero
+field it asks takes the lower of the two); a jail's mints must name one
+`owner_uid` (`EPERM`). The table holds 128 apps, 16 per `owner_uid`
+(`ENOSPC` past either); an entry is freed once no mint is open on it and
+nothing is charged, so a jail id handed out again starts clean (FreeBSD
+hands jail ids out in increasing order, so a reuse within the minute a ban
+lasts needs the id space to wrap). Over a limit the call fails `EDQUOT`.
 With a zero quota the limits are 1 GiB of BO pages, 8 of the 32 queue slots,
 4 of the 15 VMIDs and 4096 objects. A broker may ask other limits in
 `CLIENT_OPEN`'s quota: `system_bytes` + `vram_bytes` (one pool on the APU),
@@ -1287,11 +1296,53 @@ The register is read through the root-only sysctl
 `dev.atrium_gpu_amd_rdna2.N.priv_canary` (root's write shows a landed write
 would be seen). On the iGPU, through the client node and a minted fd: both
 IBs ran up to the write, the CP stopped there, the write never landed, and
-the submission failed `EIO`. **Open:** the CP stalls the queue, so each
-attempt costs a GFX reset, and three in 60 s make the driver give up on
-the GPU until detach: a hostile client can turn the GPU off for everyone.
-Next: enable `PRIV_REG_INT`/`PRIV_INSTR_INT` and reset only the offending
-queue, as for a VM fault, and charge resets to the client.
+the submission failed `EIO`. The CP stalls the queue, so each attempt
+costs a GFX reset; a minted client's is charged to it (next paragraph),
+so after its first it is refused (`EBUSY`) instead of running the
+device into giving up. Resetting only the offending queue
+(`PRIV_REG_INT`/`PRIV_INSTR_INT`) is not done: the stalled HQD will not
+dequeue on gfx10.
+
+**A reset an app causes is charged to it.** Some client work can only be
+cleared by a GFX reset: on gfx10 a CP stalled on a privileged packet will
+not dequeue (amdgpu resets the GPU there too), and a queue that will not
+stop or reset marks its slot bad (`hq_mark_bad`). Each such queue records
+its app's jail and person (`owner_uid`, from `CLIENT_OPEN` with
+`CLIENT_OWNER_UID`). When every queue that stuck belongs to a minted client
+(any number of them: the record has room for every queue slot, and a
+culprit that did not fit would pause minted work at once) and nothing else
+is wrong (no TLB or copy-engine wedge), the reset is charged
+(`FEAT_RESET_CHARGED`): it does not count toward the three-a-minute rule
+that gives the GPU up. Each culprit's jail and uid are banned for 60 s:
+`QUEUE_CREATE`, `CLIENT_OPEN` and `QUEUE_SUBMIT` on the queues they already
+have get `EBUSY`. After four charged resets in a minute, every minted
+client waits a minute: no mint, queue or submission (`EBUSY`); the client
+node is not held. There is no other way to start client work (no
+doorbells or queue mappings are served), so submission is the gate. A
+reset that involves a kernel or client-node queue, or has no one to blame,
+counts as before.
+
+What is left:
+- Minted clients can cost the others at most four resets a minute, plus
+  minted work already in flight when the pause began (at most one reset
+  per minted queue with work pending), never the device.
+- Each reset (about 290 ms) fails every app's work that had not landed,
+  the compositor's included.
+- During a pause every minted app's drawing stops for up to a minute, and
+  an attacker who can cause four resets can cause that pause.
+- Jail ids are not given a generation: that holds while the kernel picks
+  every jid ([app-jails-via-jaild.md](app-jails-via-jaild.md) §3.2).
+- Copy-queue resets are not charged (the copy engine is off on this APU).
+
+Checked on the iGPU (`tests/si_contain.c`, logs in
+`docs/igpu-runs/igpu-20261225T083035Z/`): 18/18 on the new module, which
+the old one refuses (no `CLIENT_OWNER_UID`). Every queue is made before
+the first reset. A uid ban stops another of that person's jails on its
+existing queue while another person's runs; nine jails stalled at once are
+all charged; after the fourth charged reset, existing queues of culprits
+and of an innocent app get `EBUSY` (no fifth reset) and mints are refused,
+while the client node runs work. The gate (10/10), Ludus (both runs),
+`si_quota` and `si_privreg` on the client node pass on the same module.
 
 **The example sweep.** Every `atrium-vk-icd/examples/loader_*` (57, without
 the RT gate, benches and traces) through the Khronos loader on the iGPU, one

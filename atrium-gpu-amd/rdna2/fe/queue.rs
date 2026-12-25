@@ -448,12 +448,14 @@ fn create(vm_fp: *mut file, a: &mut sys::atrium_gpu_queue_create) -> Result<()> 
         return Err(EINVAL); // likewise
     }
     let charge = Charge::take(vm.account(), Cost { bytes: 0, queues: 1, vms: 0, objs: 1 })?;
+    // A reset this queue's work causes is charged to its app (rdna2_recover.c).
+    let (blame, uid) = vm.account().map_or((0, super::account::NO_UID), |a| (a.blame, a.uid));
     let mut err: c_int = 0;
     // SAFETY: plain read of a counter, before the queue can run anything.
     let faults0 = unsafe { sys::rdna2_fe_vmid_faults(dev.raw(), vm.vmid()) };
     // SAFETY: plain calls, `vm` held for the queue's life; NULL with err set on failure.
     let hw = NonNull::new(unsafe {
-        if copy { sys::rdna2_fe_cq_new(dev.raw(), vm.hw(), &mut err) } else { sys::rdna2_fe_q_new(dev.raw(), gfx, &mut err) }
+        if copy { sys::rdna2_fe_cq_new(dev.raw(), vm.hw(), &mut err) } else { sys::rdna2_fe_q_new(dev.raw(), gfx, blame, uid, &mut err) }
     })
     .ok_or_else(|| ErrCode::from(if err != 0 { err } else { bindings::ENOMEM as c_int }))?;
     let q = Box::new(

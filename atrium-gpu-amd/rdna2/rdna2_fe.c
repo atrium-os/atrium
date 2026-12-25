@@ -75,6 +75,18 @@ rdna2_fe_priv_driver(void)
 	return (priv_check(curthread, PRIV_DRIVER));
 }
 
+bool
+rdna2_fe_banned(struct rdna2_softc *sc, int32_t jail, uint32_t uid,
+    bool mint)
+{
+	bool b;
+
+	mtx_lock(&sc->hq_mtx);
+	b = rdna2_banned(sc, jail, uid) || (mint && rdna2_mint_paused(sc));
+	mtx_unlock(&sc->hq_mtx);
+	return (b);
+}
+
 int
 rdna2_fe_caller_opened_rw(void)
 {
@@ -322,8 +334,23 @@ static void	fe_cq_stop(struct rdna2_softc *sc, void *p);
  * Queues: one HQD each, from MEC1's free slots (pipe 0 queue 0 is the
  * KIQ's), or the graphics queue.
  */
+/*
+ * Whom a reset this queue causes is charged to. Set once the HQD is made
+ * (creating it clears the queue) and before any work is submitted to it.
+ */
+static void
+fe_q_blame(struct rdna2_softc *sc, struct rdna2_hq *q, int32_t blame,
+    uint32_t uid)
+{
+	mtx_lock(&sc->hq_mtx);
+	q->blame = blame;
+	q->blame_uid = uid;
+	mtx_unlock(&sc->hq_mtx);
+}
+
 static void *
-fe_q_new(struct rdna2_softc *sc, bool gfx, int *err)
+fe_q_new(struct rdna2_softc *sc, bool gfx, int32_t blame, uint32_t uid,
+    int *err)
 {
 	struct rdna2_hq *q;
 	u_int slot;
@@ -338,6 +365,7 @@ fe_q_new(struct rdna2_softc *sc, bool gfx, int *err)
 			free(q, M_RDNA2FE);
 			return (NULL);
 		}
+		fe_q_blame(sc, q, blame, uid);
 		return (q);
 	}
 	mtx_lock(&sc->hq_mtx);
@@ -360,6 +388,7 @@ fe_q_new(struct rdna2_softc *sc, bool gfx, int *err)
 		fe_q_free(sc, q);
 		return (NULL);
 	}
+	fe_q_blame(sc, q, blame, uid);
 	return (q);
 }
 
@@ -789,15 +818,18 @@ rdna2_fe_vm_map_bo(struct rdna2_softc *sc, void *vm, uint64_t va, void *bo,
 }
 
 void *
-rdna2_fe_q_new(struct rdna2_softc *sc, bool gfx, int *err)
+rdna2_fe_q_new(struct rdna2_softc *sc, bool gfx, int32_t blame, uint32_t uid,
+    int *err)
 {
 	void *r = NULL;
 
 	FE_GATE(sc);
 	if (sc->gpu_dead)
 		*err = EIO;
+	else if (rdna2_fe_banned(sc, blame, uid, blame != 0))	/* minted: pause too */
+		*err = EBUSY;
 	else
-		r = fe_q_new(sc, gfx, err);
+		r = fe_q_new(sc, gfx, blame, uid, err);
 	FE_UNGATE(sc);
 	return (r);
 }
@@ -824,8 +856,19 @@ rdna2_fe_q_submit(struct rdna2_softc *sc, void *q, uint64_t va, u_int dw,
 {
 	int err;
 
+	struct rdna2_hq *h = q;
+	bool banned = false;
+
 	FE_GATE(sc);
-	err = sc->gpu_dead ? EIO : fe_q_submit(sc, q, va, dw, vmid, seq);
+	/* A minted client's queue: its app or person banned, or all paused. */
+	if (h->blame != 0) {
+		mtx_lock(&sc->hq_mtx);
+		banned = rdna2_banned(sc, h->blame, h->blame_uid) ||
+		    rdna2_mint_paused(sc);
+		mtx_unlock(&sc->hq_mtx);
+	}
+	err = sc->gpu_dead ? EIO : banned ? EBUSY :
+	    fe_q_submit(sc, q, va, dw, vmid, seq);
 	FE_UNGATE(sc);
 	return (err);
 }

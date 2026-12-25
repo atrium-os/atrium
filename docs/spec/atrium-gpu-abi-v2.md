@@ -195,7 +195,7 @@ struct atrium_gpu_client_open {
     uint32_t sched_weight;        /* firmware time-slice weight (0 = default) */
     struct atrium_gpu_quota quota;/* §4.2; zero fields = device default */
     int32_t  out_device_fd;
-    uint32_t _pad;
+    uint32_t owner_uid;           /* with ATRIUM_GPU_CLIENT_OWNER_UID: the app's person */
 };
 ```
 

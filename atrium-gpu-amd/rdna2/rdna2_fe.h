@@ -52,7 +52,18 @@ int	rdna2_fe_vm_map_bo(struct rdna2_softc *sc, void *vm, uint64_t va,
 	    void *bo, size_t n, uint64_t prot);
 
 /* gfx: the graphics queue (one per device, EBUSY while taken). */
-void	*rdna2_fe_q_new(struct rdna2_softc *sc, bool gfx, int *err);
+/*
+ * blame, uid: the jail and person a reset this queue causes is charged to
+ * (0 and 0xffffffff: none, a kernel or client-node queue).
+ */
+void	*rdna2_fe_q_new(struct rdna2_softc *sc, bool gfx, int32_t blame,
+	    uint32_t uid, int *err);
+/*
+ * The jail or uid owed a GPU reset in the last minute (no new queue or
+ * client), or with `mint`, mints are paused after too many charged resets.
+ */
+bool	rdna2_fe_banned(struct rdna2_softc *sc, int32_t jail, uint32_t uid,
+	    bool mint);
 bool	rdna2_fe_gfx_on(struct rdna2_softc *sc);
 void	rdna2_fe_q_stop(struct rdna2_softc *sc, void *q);
 void	rdna2_fe_q_free(struct rdna2_softc *sc, void *q);

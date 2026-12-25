@@ -24,6 +24,7 @@ use kpi::file::{self as kfile, FileRef};
 use kpi::kobj::AsCType;
 use kpi::prelude::*;
 use kpi::sync::arc::Arc;
+use kpi::sync::sx::sx_xlock;
 use kpi::usercopy::{AsBytes, FromBytes, IoctlData, UserSlice};
 
 /// The ioctl argument structs: plain integers with no padding, so any bytes are a valid
@@ -134,6 +135,12 @@ pub struct ClientFile {
 unsafe impl Send for ClientFile {}
 unsafe impl Sync for ClientFile {}
 
+impl Drop for ClientFile {
+    fn drop(&mut self) {
+        self.acct.mints.fetch_sub(1, core::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 kpi::file_ops!(ClientFile, |ops| {
     ops.fo_ioctl = Some(client_file_ioctl);
 });
@@ -195,40 +202,94 @@ pub unsafe extern "C" fn rdna2_rs_ctl_ioctl(
     }
 }
 
-/// CLIENT_OPEN: a new minted device fd with its own account (fe/account.rs):
-/// the quota's fields, or the defaults where a field is 0. `jail_id` is the
-/// app's jail for accounting; each minted fd is bounded by itself. Scheduler
-/// weights, VA and in-flight caps are not kept here yet, so a request for
-/// them is refused rather than ignored.
+/// CLIENT_OPEN: a new minted device fd on its app's account (fe/account.rs):
+/// every mint for one `jail_id` shares it. The first mint's quota sets the
+/// limits (defaults where a field is 0); a later one may only lower a field.
+/// `owner_uid` (with CLIENT_OWNER_UID) is the app's person: a reset the app
+/// causes bans its jail and that uid for a minute (rdna2_recover.c), and a
+/// banned jail or uid, or a pause after too many such resets, gets EBUSY.
+/// Scheduler weights, VA and in-flight caps are not kept here yet, so a
+/// request for them is refused rather than ignored.
 fn client_open(dev: Dev, a: &mut sys::atrium_gpu_client_open) -> Result<()> {
-    if a.struct_size as usize != size_of::<sys::atrium_gpu_client_open>() || a.jail_id < 0 || a._pad != 0 {
+    let has_uid = a.flags & sys::ATRIUM_GPU_CLIENT_OWNER_UID as u32 != 0;
+    if a.struct_size as usize != size_of::<sys::atrium_gpu_client_open>()
+        || a.jail_id < 0
+        || (!has_uid && a.owner_uid != 0)
+        || (has_uid && a.owner_uid == account::NO_UID)
+    {
         return Err(EINVAL);
     }
-    let allow = (sys::ATRIUM_GPU_CLIENT_ALLOW_USER_QUEUES | sys::ATRIUM_GPU_CLIENT_ALLOW_PERF) as u32;
+    let allow = (sys::ATRIUM_GPU_CLIENT_ALLOW_USER_QUEUES
+        | sys::ATRIUM_GPU_CLIENT_ALLOW_PERF
+        | sys::ATRIUM_GPU_CLIENT_OWNER_UID) as u32;
     if a.flags & !allow != 0 {
         return Err(EINVAL);
     }
     let q = &a.quota;
     // No user-mode queues or perf counters here; the default weight (0 or 100) only.
-    if a.flags != 0 || q.va_bytes != 0 || q.max_inflight != 0 || (a.sched_weight != 0 && a.sched_weight != 100) {
+    let others = a.flags & !(sys::ATRIUM_GPU_CLIENT_OWNER_UID as u32);
+    if others != 0 || q.va_bytes != 0 || q.max_inflight != 0 || (a.sched_weight != 0 && a.sched_weight != 100) {
         return Err(EOPNOTSUPP);
     }
     // Device memory is system memory on this APU: the two byte caps are one pool.
     let bytes = q.vram_bytes.checked_add(q.system_bytes).ok_or(EINVAL)?;
+    let asked = Cost { bytes, queues: q.max_queues as u64, vms: q.max_vms as u64, objs: q.max_syncobjs as u64 };
     let or = |v: u64, def: u64| if v == 0 { def } else { v };
     let max = Cost {
-        bytes: or(bytes, account::DEF_BYTES),
-        queues: or(q.max_queues as u64, account::DEF_QUEUES),
-        vms: or(q.max_vms as u64, account::DEF_VMS),
-        objs: or(q.max_syncobjs as u64, account::DEF_OBJS),
+        bytes: or(asked.bytes, account::DEF_BYTES),
+        queues: or(asked.queues, account::DEF_QUEUES),
+        vms: or(asked.vms, account::DEF_VMS),
+        objs: or(asked.objs, account::DEF_OBJS),
     };
     if max.queues > account::MAX_QUEUES || max.vms > account::MAX_VMS || max.objs > account::MAX_OBJS {
         return Err(EINVAL);
     }
-    let acct = Arc::new(Account::new(max), M_WAITOK);
+    let uid = if has_uid { a.owner_uid } else { account::NO_UID };
+    // SAFETY: plain call; reads the ban list under its lock.
+    if unsafe { sys::rdna2_fe_banned(dev.raw(), a.jail_id, uid, true) } {
+        return Err(EBUSY); // it owed a GPU reset in the last minute, or minting waits
+    }
+    let acct = account_for(dev, a.jail_id, uid, max, asked)?;
     let cf = Box::new(ClientFile { dev, acct, _count: ObjCount::new(dev, sys::RDNA2_FE_CLIENT as u32) }, M_WAITOK);
     a.out_device_fd = kfile::install(cf, (bindings::FREAD | bindings::FWRITE) as c_int)?;
     Ok(())
+}
+
+/// The account for a mint, with its mint counted: the jail's shared one
+/// (made on its first mint), or a fresh one for jail_id 0. Idle entries
+/// (no mint open, nothing charged) are freed first, so a jail id the
+/// kernel hands out again starts clean; bans are kept apart (rdna2_recover.c)
+/// and outlive the entry. A jail's mints must name one uid (EPERM). ENOSPC
+/// past MAX_ACCOUNTS apps, or MAX_PER_UID for one person.
+fn account_for(dev: Dev, jail_id: i32, uid: u32, max: Cost, asked: Cost) -> Result<Arc<Account>> {
+    use core::sync::atomic::Ordering;
+    if jail_id == 0 {
+        let a = Arc::new(Account::new(max, 0, uid), M_WAITOK);
+        a.mints.fetch_add(1, Ordering::AcqRel);
+        return Ok(a);
+    }
+    let mut t = sx_xlock(&dev.fe().accounts);
+    for e in t.iter_mut() {
+        if e.as_ref().is_some_and(|(_, a)| a.idle()) {
+            *e = None;
+        }
+    }
+    if let Some((_, a)) = t.iter().flatten().find(|(j, _)| *j == jail_id) {
+        if a.uid != uid {
+            return Err(EPERM);
+        }
+        a.lower(asked);
+        a.mints.fetch_add(1, Ordering::AcqRel);
+        return Ok(a.clone());
+    }
+    if uid != account::NO_UID && t.iter().flatten().filter(|(_, a)| a.uid == uid).count() >= account::MAX_PER_UID {
+        return Err(ENOSPC);
+    }
+    let slot = t.iter().position(|e| e.is_none()).ok_or(ENOSPC)?;
+    let a = Arc::new(Account::new(max, jail_id, uid), M_WAITOK);
+    a.mints.fetch_add(1, Ordering::AcqRel);
+    t[slot] = Some((jail_id, a.clone()));
+    Ok(a)
 }
 
 /// The client node's calls, for the node itself and for a minted client fd.
@@ -381,7 +442,7 @@ fn query_caps(dev: super::Dev, q: &mut sys::atrium_gpu_caps_query) -> Result<()>
     c.put_words(sys::ATRIUM_GPU_CAP_ABI_VERSION as u32, &[2, 3])?;
     let vendor: &CStr = c"AMD";
     c.put(sys::ATRIUM_GPU_CAP_VENDOR as u32, vendor.to_bytes_with_nul())?;
-    c.put_words(sys::ATRIUM_GPU_CAP_FEATURES_V1 as u32, &[0])?;
+    c.put_words(sys::ATRIUM_GPU_CAP_FEATURES_V1 as u32, &[(sys::ATRIUM_GPU_FEAT_RESET_CHARGED | sys::ATRIUM_GPU_FEAT_ACCOUNT_PER_JAIL) as u32])?;
     // atrium_gpu_cap_address_space: va_base, va_size, va_align (u64 each).
     let (base, size, align) = (sys::RDNA2_FE_VA_BASE as u64, sys::RDNA2_FE_VA_SIZE as u64, 4096u64);
     c.put_words(sys::ATRIUM_GPU_CAP_ADDRESS_SPACE as u32, &[lo(base), hi(base), lo(size), hi(size), lo(align), hi(align)])?;
