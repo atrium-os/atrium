@@ -1191,7 +1191,20 @@ impl Policy {
         }
         let mut text = String::new();
         file.read_to_string(&mut text)?;
-        toml::from_str(&text).map_err(io::Error::other)
+        let policy: Self = toml::from_str(&text).map_err(io::Error::other)?;
+        policy.check_worker_rules().map_err(io::Error::other)?;
+        Ok(policy)
+    }
+
+    /// A rule that lets callers pass descriptors names system services
+    /// only: portcullisd does not look at what a descriptor is, so an app
+    /// must never be such a caller.
+    pub fn check_worker_rules(&self) -> Result<(), String> {
+        match self.workers.iter().find(|(_, r)| r.descriptors > 0 && !r.caller_apps.is_empty()) {
+            Some((app, _)) => Err(format!(
+                "workers.\"{app}\": descriptors with caller_apps; only system services may pass descriptors")),
+            None => Ok(()),
+        }
     }
 
     /// Persist the system policy: root-owned, 0644, atomically.
@@ -1470,6 +1483,9 @@ run_as = "_navpage"
         assert_eq!(q.workers["org.atrium.navigator.page"].descriptors, 0, "no descriptor past stdio unless the rule says so");
         let g: Policy = toml::from_str("[workers.\"org.atrium.aqueduct.gpu-direct\"]\ncallers = [\"_aqueduct-gpu\"]\nrun_as = \"_aqueduct-gpu-app\"\ndescriptors = 1\n").unwrap();
         assert_eq!(g.workers["org.atrium.aqueduct.gpu-direct"].descriptors, 1);
+        assert!(g.check_worker_rules().is_ok());
+        let bad: Policy = toml::from_str("[workers.\"org.example.w\"]\ncaller_apps = [\"org.example.app\"]\nrun_as = \"_w\"\ndescriptors = 1\n").unwrap();
+        assert!(bad.check_worker_rules().is_err(), "an app must not be a caller that passes descriptors");
     }
 
     #[test]

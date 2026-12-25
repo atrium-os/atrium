@@ -52,7 +52,10 @@ pub fn most_descriptors(own_worker: bool, rule: Option<&WorkerRule>) -> usize {
     let extra = if own_worker {
         jaild::protocol::MAX_EXTRA_FDS
     } else {
-        rule.map_or(0, |r| r.descriptors.min(jaild::protocol::MAX_EXTRA_FDS))
+        // The policy loader refuses descriptors on a rule with app
+        // callers; a rule built any other way gets none either.
+        rule.filter(|r| r.caller_apps.is_empty())
+            .map_or(0, |r| r.descriptors.min(jaild::protocol::MAX_EXTRA_FDS))
     };
     3 + extra
 }
@@ -201,5 +204,7 @@ mod tests {
         rule.descriptors = 1000;
         assert_eq!(most_descriptors(false, Some(&rule)), 3 + jaild::protocol::MAX_EXTRA_FDS);
         assert_eq!(most_descriptors(true, None), 3 + jaild::protocol::MAX_EXTRA_FDS);
+        rule.caller_apps = vec!["org.example.app".into()];
+        assert_eq!(most_descriptors(false, Some(&rule)), 3, "never for a rule an app may call");
     }
 }

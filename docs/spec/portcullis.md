@@ -1634,7 +1634,8 @@ concurrent = 255
   system worker takes exactly three. The GPU broker's rule for an executor that drives
   the device says 1: the device descriptor the broker minted for that client.
   portcullisd does not look at what the descriptor is, so a rule that says `descriptors`
-  must name system services as its callers, never an app. It counts only for the rule's
+  must name system services as its callers, never an app: a system policy whose rule has
+  both `descriptors` and `caller_apps` is refused when it loads. It counts only for the rule's
   named callers on `ExecInstance`: a decoder or fetcher that any entitled app may ask for
   (`SystemWorker`, `OpenFetcher`) takes three whatever its rule says. One descriptor too
   many fails the launch at the handoff.
