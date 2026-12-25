@@ -36,8 +36,9 @@ add path pressure mode 0644
 # comes from tactusd (atrium_input=26). The atrium-gpu-amd kmod gates only on
 # node permissions (no priv_check), so this grant alone lets frescod run without
 # root. atrium-gpu0ctl (device reset, scheduler, power gating) is deliberately
-# NOT unhidden here or in any jail ruleset: it is the host broker's alone. The host's nodes stay 0600 root:wheel — these rules change only this
-# jail's devfs mount.
+# NOT unhidden here: only the GPU broker's ruleset (atrium_gpu_broker=38)
+# shows it. The host's nodes stay 0600 root:wheel — these rules change only
+# this jail's devfs mount.
 # Not on jaild's allow-list (jaild.policy.toml allowed_ids): no service uses it.
 [atrium_gpu=21]
 add include $devfsrules_hide_all
@@ -222,3 +223,18 @@ add path 'vmm' unhide
 add path 'vmm/*' unhide
 add path 'vmm.io' unhide
 add path 'vmm.io/*' unhide
+
+# The GPU broker (aqueduct-gpu-host, uid 65014 _aqueduct-gpu; ludus.md §9.12):
+# the basics plus the GPU's control node, owned by the broker's uid in this
+# mount only, so the broker can mint one client descriptor per app without
+# root. The driver lets a holder without PRIV_DRIVER do only CLIENT_OPEN and
+# QUERY_CAPS, and only when the opener's real uid is the caller's. This is the
+# ONLY ruleset that shows the control node, and it is the broker's alone:
+# jaild.policy.toml pins id 38 to that service. The host's node stays 0600
+# root:wheel. The client node atrium-gpu0 is NOT shown: the broker opens no
+# client of its own.
+[atrium_gpu_broker=38]
+add include $devfsrules_hide_all
+add include $devfsrules_unhide_basic
+add path 'atrium-gpu0ctl' unhide
+add path 'atrium-gpu0ctl' mode 0600 user 65014

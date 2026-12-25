@@ -300,6 +300,7 @@ allowed = [
     "atrium-bluetooth",  # baseline (+ one USB controller per jail); pinned to vinculum-hci
     "atrium-moderamen",  # baseline (+ optional laminar-ctl); pinned to atrium-moderamend
     "atrium-ostiarius",  # baseline + /dev/backlight/*; pinned to atrium-ostiarius
+    "atrium-gpu-broker", # baseline + atrium-gpu0ctl (uid 65014, 0600); pinned to atrium-aqueduct-gpu
 ]
 # Numeric ruleset ids jaild may mount a jail's devfs with. The rulesets
 # themselves live in etc/atrium.devfs.rules (installed and loaded at boot by
@@ -338,9 +339,12 @@ allowed = [
 # 34 = atrium_moderamen — basics (+ optional laminar-ctl, group 65059): moderamend's alone (pinned below).
 # 35 = atrium_ostiarius — basics + /dev/backlight/*: atrium-ostiarius's alone (pinned below).
 # 37 = atrium_backup   — basics + tessera_backup: horreumd's alone (pinned below).
+# 38 = atrium_gpu_broker — basics + atrium-gpu0ctl, owned by uid 65014 in that
+#      mount: the GPU broker's alone (pinned below). No other ruleset shows
+#      the control node.
 # 36 = atrium_vmm      — basics + vmmctl: the Vaahana runtime's alone. NOT allowed
 #      yet: add it here, pinned to that jail, with its name in [vmm].
-allowed_ids = [4, 20, 22, 23, 24, 25, 26, 27, 28, 29, 31, 32, 33, 34, 35, 37]
+allowed_ids = [4, 20, 22, 23, 24, 25, 26, 27, 28, 29, 31, 32, 33, 34, 35, 37, 38]
 
 # The display belongs to frescod. Only the frescod service may mount the
 # ruleset that shows /dev/atrium-display0, and before it starts jaild writes
@@ -424,6 +428,15 @@ id        = 29
 jail_name = "atrium-aura-keys"
 exec_path = "/usr/local/bin/atrium-aura-keys"
 uid       = 65032
+
+# The GPU's control node belongs to the GPU broker (ludus.md §9.12): only the
+# atrium-aqueduct-gpu service may mount the ruleset that shows
+# /dev/atrium-gpu0ctl, which lets its uid mint one client descriptor per app.
+[[devfs_rulesets.pinned]]
+id        = 38
+jail_name = "atrium-aqueduct-gpu"
+exec_path = "/usr/local/bin/atrium-aqueduct-gpu"
+uid       = 65014
 
 # Backups belong to horreumd (backup.md §13.11): only the horreumd service
 # may mount the ruleset that shows /dev/tessera_backup.
