@@ -1761,7 +1761,12 @@ refused where the app can see it, or no longer refused:
   layer): the executor copies the footprint byte for byte
   (`msaa_whole_copy`). Any other multisampled copy fails the command buffer
   while recording (`msaa_copy_recordable`). Buffer copies with a
-  multisampled image are invalid in Vulkan and stay refused.
+  multisampled image are invalid in Vulkan and stay refused. Only colour
+  images qualify (a depth image's stencil plane is stored apart), and no
+  FMASK or CMASK is ever allocated, so the footprint is the whole image.
+  **Known conformance gap:** Vulkan allows a copy of part of a
+  multisampled image, and the driver refuses it. The fix is a copy kernel
+  that works sample by sample.
 - No stencil format offers mips (`max_mip_levels` 1 for D16S8, D24S8, D32S8
   and S8), since the executor copies stencil at mip 0 only.
 - `vkCmdSetPrimitiveTopology` with an adjacency or patch list (they need
