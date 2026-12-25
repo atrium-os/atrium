@@ -336,7 +336,7 @@ impl<D: Device> Renderer<D> {
     }
 
     /// See [`Device::parts`].
-    pub fn parts(&self) -> Option<[(usize, u64); 4]> {
+    pub fn parts(&self) -> Option<[(usize, [u64; 3]); 4]> {
         self.device.parts()
     }
 

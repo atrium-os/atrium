@@ -359,11 +359,14 @@ fn main() -> io::Result<()> {
     })?;
     if let (true, Some(display)) = (hand_over, display.as_ref()) {
         let (frames, [copy, write, wait]) = display.hand_over();
-        eprintln!("ludus-worker: hand-over-us frames {frames} copy {copy} write {write} wait {wait}");
+        let [c, w, t] = [copy, write, wait].map(|[low, median, high]| format!("{median} p10 {low} p90 {high}"));
+        eprintln!("ludus-worker: hand-over-us frames {frames} copy {c} write {w} wait {t}");
     }
     if let Some([(shadows, shadow), (scenes, scene), (copies, copy), (reads, read)]) = renderer.parts() {
+        let [shadow, scene, copy, read] =
+            [shadow, scene, copy, read].map(|[low, median, high]| format!("median {median} p10 {low} p90 {high}"));
         eprintln!(
-            "ludus-worker: parts-us shadow {shadows} median {shadow} scene {scenes} median {scene} copy {copies} median {copy} read {reads} median {read}"
+            "ludus-worker: parts-us shadow {shadows} {shadow} scene {scenes} {scene} copy {copies} {copy} read {reads} {read}"
         );
     }
     if let Some([(checks, [c10, c50, c90]), (showns, [s10, s50, s90])]) = renderer.compared() {

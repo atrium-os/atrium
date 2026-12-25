@@ -182,11 +182,12 @@ impl Display {
     /// The count of frames handed over in place and the median
     /// microseconds of their copies, their write to the compositor and
     /// the wait for it to have taken the frame.
-    pub fn hand_over(&self) -> (usize, [u64; 3]) {
+    pub fn hand_over(&self) -> (usize, [[u64; 3]; 3]) {
         let median = |t: &Vec<u64>| {
             let mut t = t.clone();
             t.sort_unstable();
-            t.get(t.len() / 2).copied().unwrap_or(0)
+            // 10th percentile, median, 90th percentile.
+            [1, 5, 9].map(|tenths| t.get(t.len() * tenths / 10).copied().unwrap_or(0))
         };
         (self.parts[0].len(), [median(&self.parts[0]), median(&self.parts[1]), median(&self.parts[2])])
     }

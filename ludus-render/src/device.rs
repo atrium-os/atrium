@@ -126,9 +126,9 @@ pub trait Device {
     /// pass, each scene pass's copies (submitted by themselves, which a
     /// device does only while it is timing) and each read of shown bytes.
     fn time_parts(&mut self) {}
-    /// The count and the median, in microseconds, of the shadow passes,
+    /// The count and the 10th percentile, median and 90th percentile, in microseconds, of the shadow passes,
     /// scene passes, copies and reads timed; `None` if nothing is timed.
-    fn parts(&self) -> Option<[(usize, u64); 4]> {
+    fn parts(&self) -> Option<[(usize, [u64; 3]); 4]> {
         None
     }
     /// The last scene pass as it is shown: four bytes a pixel, rows top to

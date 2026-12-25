@@ -1410,12 +1410,12 @@ impl Device for Vulkan {
         self.parts = Some(Default::default());
     }
 
-    fn parts(&self) -> Option<[(usize, u64); 4]> {
+    fn parts(&self) -> Option<[(usize, [u64; 3]); 4]> {
         let parts = self.parts.as_ref()?;
         Some([0, 1, 2, 3].map(|i| {
             let mut t = parts[i].clone();
             t.sort_unstable();
-            (t.len(), t.get(t.len() / 2).copied().unwrap_or(0))
+            (t.len(), [1, 5, 9].map(|tenths| t.get(t.len() * tenths / 10).copied().unwrap_or(0)))
         }))
     }
 
