@@ -404,7 +404,7 @@ crate shared with RDNA4 (§4); `rdna2/rdna2_fe.c` is its C side.
 
 - **VMs** (`fe/vm.rs`): a VM fd is a VMID with its tables (5a) and a
   GPU-VA arena over `[4 GiB, 68 GiB)`. **BOs** are system pages, one
-  `contigmalloc` page each, up to 64 MiB; VRAM is refused (`EOPNOTSUPP`).
+  `contigmalloc` page each, up to 256 MiB (the backend's largest image: a 4096x4096 D32 shadow map is 64 MiB plus its 64 KiB alignment slack).
   `VM_BIND2` honours `READONLY` and `EXEC` (W^X: `EXEC` only with
   `READONLY`); a binding holds a reference on its VM. `BO_WRITE`/`BO_READ`
   copy page by page.
@@ -1174,3 +1174,27 @@ backend's multi-mip, array and BCn linear layouts use GFX12's 128-byte
 rows, GFX10.3 derives 256-byte rows), tiled colour, MSAA, DCC, and
 shader image loads and stores. Logs:
 [docs/igpu-runs/igpu-20261225T053333Z](../igpu-runs/igpu-20261225T053333Z/).
+
+**Ludus runs on the iGPU.** The Ludus yard (`ludus-yard` with
+`ludus-worker`, 300 frames at 640x360, the still and pushed inputs)
+renders through `atrium-vk-icd` and the direct backend on gfx1036:
+both runs exit 0, the pushed ball ends at 2.1927 0.4999 0.0002, every
+commit is shown (179 of 179) and the device bytes at the end equal
+those at open. The frame is lit, shadowed and textured
+(`ludus-pushed.png`). Steady frames take about 24-35 ms, almost all in
+the draw (the first frame builds the pipelines); these are bring-up
+numbers from an unconfined broker, not product timings. The gate's W10
+now uses Ludus's own pair, R32G32B32A32_SFLOAT and R32G32_UINT. Two
+driver changes were needed. A BO may now be up to 256 MiB, the
+backend's largest image: a 4096x4096 D32 shadow map is 64 MiB plus the
+64 KiB the backend adds to align it, which the old 64 MiB cap refused.
+A new graphics-queue owner waits up to 3 s for the previous one to
+stop before `EBUSY`, because Ludus probes the device from one process
+and renders from the next while the first is still exiting. Two
+clients drawing at once still get `EBUSY` (there is one graphics
+queue). The host now logs every refused checked mutation
+(`refused op ...`), since the client sees only "initialization
+failed". This run reached `atrium-vk-icd` through `vkshim.c`, a
+bring-up `libvulkan.so.1` that forwards to the ICD; the Khronos-loader
+run is phase 0's. Logs and frames:
+[docs/igpu-runs/igpu-20261225T055200Z](../igpu-runs/igpu-20261225T055200Z/).

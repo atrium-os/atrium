@@ -1663,8 +1663,9 @@ fn run_w9_sampled_depth(
     Ok(())
 }
 
-/// W10: two colour targets, the pair Ludus's main pass writes: RGBA8
-/// colour at Location 0 and an R32G32_UINT id at Location 1. Every pixel
+/// W10: two colour targets, the pair Ludus's main pass writes: an
+/// R32G32B32A32_SFLOAT colour at Location 0 and an R32G32_UINT id at
+/// Location 1. Every pixel
 /// of both must hold what the shader wrote.
 fn run_w10_two_targets(
     client: &mut GpuClient,
@@ -1691,9 +1692,9 @@ fn run_w10_two_targets(
             samples: 1,
         })?)
     };
-    let colour = make_image(client, 37)?; // R8G8B8A8_UNORM
+    let colour = make_image(client, 109)?; // R32G32B32A32_SFLOAT
     let ids = make_image(client, 101)?; // R32G32_UINT
-    let (_, rb0) = alloc_buffer(client, u64::from(W * H * 4), MemoryUsage::Staging, 0x03)?;
+    let (_, rb0) = alloc_buffer(client, u64::from(W * H * 16), MemoryUsage::Staging, 0x03)?;
     let (_, rb1) = alloc_buffer(client, u64::from(W * H * 8), MemoryUsage::Staging, 0x03)?;
     let vbytes: Vec<u8> = [[-1.0f32, -1.0], [3.0, -1.0], [-1.0, 3.0]]
         .iter()
@@ -1745,9 +1746,10 @@ fn run_w10_two_targets(
     client.submit_frame(fence, fb, *timeline)?;
     ensure!(client.wait_fence(fence, 5_000_000_000)?, "W10 fence timed out");
 
-    let c = client.read_buffer(rb0, 0, u64::from(W * H * 4))?;
+    let c = client.read_buffer(rb0, 0, u64::from(W * H * 16))?;
     let i = client.read_buffer(rb1, 0, u64::from(W * H * 8))?;
-    let green = c.chunks_exact(4).filter(|p| *p == [0, 255, 0, 255]).count();
+    let green_f: Vec<u8> = [0.0f32, 1.0, 0.0, 1.0].iter().flat_map(|f| f.to_le_bytes()).collect();
+    let green = c.chunks_exact(16).filter(|p| *p == &green_f[..]).count();
     let want: Vec<u8> = ID.iter().flat_map(|v| v.to_le_bytes()).collect();
     let id_ok = i.chunks_exact(8).filter(|p| *p == &want[..]).count();
     ensure!(
@@ -1757,7 +1759,7 @@ fn run_w10_two_targets(
         W * H,
         &i[0..8.min(i.len())]
     );
-    println!("PASS W10: two colour targets (RGBA8 + R32G32_UINT, every pixel of both)");
+    println!("PASS W10: two colour targets (R32G32B32A32_SFLOAT + R32G32_UINT, every pixel of both)");
     Ok(())
 }
 

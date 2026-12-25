@@ -224,6 +224,9 @@ impl Session {
             match m.op {
                 OP_GPU_IMAGE_CREATE | OP_GPU_IMAGE_VIEW_CREATE | OP_GPU_BUFFER_CREATE | OP_GPU_BUFFER_WRITE | OP_GPU_PIPELINE_CREATE | OP_GPU_FENCE_CREATE | OP_GPU_SUBMIT_FRAME => {
                     let outcome = self.checked_compute_mutation(&m).map_err(|e| e.to_string());
+                    if let Err(why) = &outcome {
+                        log::warn!("refused op {:#06x}: {why}", m.op);
+                    }
                     if m.flags & flag::RESPONSE_EXPECTED != 0 {
                         return self.send_response(m.op, &outcome);
                     }

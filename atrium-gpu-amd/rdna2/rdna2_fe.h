@@ -16,7 +16,7 @@
 struct cdev;
 struct rdna2_softc;
 
-#define RDNA2_FE_BO_MAX_PAGES	16384u		/* 64 MiB per BO */
+#define RDNA2_FE_BO_MAX_PAGES	65536u		/* 256 MiB per BO, the backend's largest image */
 #define RDNA2_FE_VA_BASE	0x100000000ull	/* client GPU-VA: 4 GiB */
 #define RDNA2_FE_VA_SIZE	(64ull << 30)	/* to 68 GiB */
 #define RDNA2_FE_PROT_X		(1ull << 4)	/* PTE bits (rdna2.h) */

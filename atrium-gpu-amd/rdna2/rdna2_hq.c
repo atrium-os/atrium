@@ -1093,17 +1093,24 @@ gq_report(struct rdna2_softc *sc, struct rdna2_hq *q, const char *why)
 }
 
 /*
- * The graphics queue: one at a time (EBUSY while another lives). The KIQ
- * and the clear-state page are made on first use and kept until detach.
+ * The graphics queue: one at a time. A new owner waits up to
+ * RDNA2_GQ_WAIT_MS for the last one to stop (a process that probed the
+ * device and is still exiting), then gets EBUSY. The KIQ and the
+ * clear-state page are made on first use and kept until detach.
  */
+#define	RDNA2_GQ_WAIT_MS	3000
 int
 rdna2_hq_create_gfx(struct rdna2_softc *sc, struct rdna2_hq *q)
 {
-	int err;
+	int err, waited;
 
 	if (!sc->gmc_on || sc->ip.gc.nbase < 2)
 		return (EINVAL);
 	mtx_lock(&sc->hq_mtx);
+	for (waited = 0; sc->gq_owner != NULL && !sc->gq_bad &&
+	    waited < RDNA2_GQ_WAIT_MS; waited += 20)
+		(void)mtx_sleep(&sc->gq_owner, &sc->hq_mtx, 0, "rdna2gq",
+		    MAX(1, hz / 50));
 	if (sc->gq_owner != NULL || sc->gq_bad) {
 		mtx_unlock(&sc->hq_mtx);
 		return (EBUSY);
