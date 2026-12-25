@@ -18,9 +18,18 @@
  *	written over the CPU's zeros, or read from GL2.
  *
  * With the upkeep every count must be 0. Without it, a count above 0 is
- * the negative control failing as it should; all 0 there means this chip
- * keeps no such lines for NC system memory (the upkeep is then only a
- * precaution here).
+ * the negative control failing as it should. All 0 there is inconclusive
+ * on its own: the GL2C request and miss counters around each of B's first
+ * reads say which it was (a hit on zeros: the chip dropped or probed A's
+ * lines; misses: they were gone before B read).
+ *
+ * The dirty case counts only if the CPU did not see A's fill after the
+ * queue reset (the line was still dirty in GL2); the log says so. The
+ * unmaps between owners flush the hubs' TLBs by MMIO (rdna2_vm_flush), not
+ * through the KIQ, so they flush no GL2 lines of their own.
+ *
+ * Built only with RDNA2_SELFTEST=yes: it takes two VMIDs and 8 MiB,
+ * evicts clients' lines and resets a queue while clients run.
  */
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -49,6 +58,75 @@
 #define GL2T_FILL	256u
 #define GL2T_EVICT_CODE	512u
 #define GL2T_WAIT_REG_MEM 0x3c
+
+/*
+ * GL2C performance counters (gfx103.json; dword offsets in GC segment 1):
+ * counter 0 counts requests (PERF_SEL 0x3), counter 1 misses (0x2b, ac_spm.c
+ * gfx103), per GL2C instance.
+ */
+#define GL2C_PERFCOUNTER0_LO	0x3380
+#define GL2C_PERFCOUNTER1_LO	0x3382
+#define GL2C_PERFCOUNTER0_SELECT 0x3b80
+#define GL2C_PERFCOUNTER1_SELECT 0x3b82
+#define CP_PERFMON_CNTL		0x3808
+#define RLC_PERFMON_CLK_CNTL	0x3ce4
+#define GL2C_SEL_REQ		0x3
+#define GL2C_SEL_MISS		0x2b
+#define PERFMON_RESET		0
+#define PERFMON_START		1
+#define PERFMON_STOP		2
+#define PERFMON_SAMPLE_ENABLE	(1u << 10)
+#define GL2T_GL2C_N		4	/* instances read (gfx1036 has at most 4) */
+
+struct gl2t_pc {
+	uint32_t req[GL2T_GL2C_N], miss[GL2T_GL2C_N];
+};
+
+static volatile u_int gl2t_running;
+
+/* Counters reset and started on every GL2C instance. hq_mtx: GRBM_GFX_INDEX. */
+static void
+gl2t_pc_start(struct rdna2_softc *sc)
+{
+	mtx_lock(&sc->hq_mtx);
+	gc1_w(sc, RLC_PERFMON_CLK_CNTL, 1);	/* PERFMON_CLOCK_STATE */
+	gc1_w(sc, GRBM_GFX_INDEX, GRBM_GFX_INDEX_BCAST);
+	gc1_w(sc, CP_PERFMON_CNTL, PERFMON_RESET);
+	gc1_w(sc, GL2C_PERFCOUNTER0_SELECT, GL2C_SEL_REQ);
+	gc1_w(sc, GL2C_PERFCOUNTER1_SELECT, GL2C_SEL_MISS);
+	gc1_w(sc, CP_PERFMON_CNTL, PERFMON_START);
+	mtx_unlock(&sc->hq_mtx);
+}
+
+static void
+gl2t_pc_stop(struct rdna2_softc *sc, struct gl2t_pc *pc)
+{
+	u_int i;
+
+	mtx_lock(&sc->hq_mtx);
+	gc1_w(sc, CP_PERFMON_CNTL, PERFMON_STOP | PERFMON_SAMPLE_ENABLE);
+	for (i = 0; i < GL2T_GL2C_N; i++) {
+		/* SE and SA broadcast, instance i. */
+		gc1_w(sc, GRBM_GFX_INDEX, (GRBM_GFX_INDEX_BCAST &
+		    ~(1u << 30)) | i);
+		pc->req[i] = gc1_r(sc, GL2C_PERFCOUNTER0_LO);
+		pc->miss[i] = gc1_r(sc, GL2C_PERFCOUNTER1_LO);
+	}
+	gc1_w(sc, GRBM_GFX_INDEX, GRBM_GFX_INDEX_BCAST);
+	gc1_w(sc, CP_PERFMON_CNTL, PERFMON_RESET);
+	gc1_w(sc, RLC_PERFMON_CLK_CNTL, 0);
+	mtx_unlock(&sc->hq_mtx);
+}
+
+static void
+gl2t_pc_print(struct rdna2_softc *sc, const char *what,
+    const struct gl2t_pc *pc)
+{
+	device_printf(sc->dev, "gl2 selftest: GL2C around %s: requests "
+	    "%u %u %u %u, misses %u %u %u %u (per instance)\n", what,
+	    pc->req[0], pc->req[1], pc->req[2], pc->req[3], pc->miss[0],
+	    pc->miss[1], pc->miss[2], pc->miss[3]);
+}
 
 /*
  * The evict shader, llvm-mc -mcpu=gfx1036: workgroup s5 reads 256 bytes
@@ -194,10 +272,43 @@ gl2t_move(struct rdna2_softc *sc, struct gl2t_vm *from, struct gl2t_vm *to,
 	return (rdna2_fe_vm_map_bo(sc, to->vm, GL2T_P_VA, p, 1, prot));
 }
 
+static int	gl2t_body(struct rdna2_softc *sc);
+
+/*
+ * Held for the whole test: reset_sx shared (no recovery under it) and GFX
+ * on; one run at a time. EBUSY if a run is going, EAGAIN if a GPU reset
+ * happened during it (the queue reset escalated: the result means nothing).
+ */
 int
 rdna2_gl2_selftest(struct rdna2_softc *sc)
 {
+	u_int r0;
+	int err;
+
+	if (!atomic_cmpset_int(&gl2t_running, 0, 1))
+		return (EBUSY);
+	sx_slock(&sc->reset_sx);
+	rdna2_gfx_get(sc);
+	r0 = sc->gpu_resets;
+	err = sc->gpu_dead ? EIO : gl2t_body(sc);
+	if (err == 0 || err == EIO) {
+		if (sc->gpu_resets != r0) {
+			device_printf(sc->dev, "gl2 selftest: a GPU reset ran "
+			    "during it: no result\n");
+			err = EAGAIN;
+		}
+	}
+	rdna2_gfx_put(sc);
+	sx_sunlock(&sc->reset_sx);
+	atomic_store_rel_int(&gl2t_running, 0);
+	return (err);
+}
+
+static int
+gl2t_body(struct rdna2_softc *sc)
+{
 	struct gl2t_vm a, b;
+	struct gl2t_pc pc1, pc2;
 	void *p = NULL, *qr = NULL, *e = NULL;
 	uint32_t *pk, *ib, *q;
 	u_int n, stale = 0, landed = 0, first = 0, mem = 0, second = 0,
@@ -243,9 +354,13 @@ rdna2_gl2_selftest(struct rdna2_softc *sc)
 	gl2t_dispatch(ib, &n, GL2T_COPY, GL2T_P_VA, GL2T_Q_VA, 0, 1);
 	memset(q, 0, PAGE_SIZE);
 	wmb();
-	if ((err = gl2t_run(sc, &b, n, true)) != 0)
+	gl2t_pc_start(sc);
+	err = gl2t_run(sc, &b, n, true);
+	gl2t_pc_stop(sc, &pc1);
+	if (err != 0)
 		goto out;
 	stale = gl2t_nonzero(q);
+	gl2t_pc_print(sc, "B's stale-clean read", &pc1);
 
 	/* dirty: A's fill, then a wait that never ends; the queue reset. */
 	if ((err = gl2t_move(sc, &b, &a, p, RDNA2_VM_R | RDNA2_VM_W)) != 0)
@@ -276,9 +391,13 @@ rdna2_gl2_selftest(struct rdna2_softc *sc)
 	gl2t_dispatch(ib, &n, GL2T_COPY, GL2T_P_VA, GL2T_Q_VA, 0, 1);
 	memset(q, 0, PAGE_SIZE);
 	wmb();
-	if ((err = gl2t_run(sc, &b, n, true)) != 0)
+	gl2t_pc_start(sc);
+	err = gl2t_run(sc, &b, n, true);
+	gl2t_pc_stop(sc, &pc2);
+	if (err != 0)
 		goto out;
 	first = gl2t_nonzero(q);
+	gl2t_pc_print(sc, "B's first dirty-case read", &pc2);
 	n = 0;
 	gl2t_dispatch(ib, &n, GL2T_EVICT_CODE, GL2T_E_VA, GL2T_R_VA, 0,
 	    RDNA2_GL2T_EVICT / 256);
@@ -294,13 +413,13 @@ rdna2_gl2_selftest(struct rdna2_softc *sc)
 		goto out;
 	second = gl2t_nonzero(q);
 out:
-	device_printf(sc->dev, "gl2 selftest (upkeep %s): %s%d; A's fill "
+	device_printf(sc->dev, "gl2 selftest (upkeep %s): error %d; A's fill "
 	    "landed %u/64; stale-clean: B read %u/64 not 0; dirty: the CPU saw "
-	    "%u/64 of the killed fill, B's first read %u/64 not 0, after %u "
-	    "MiB of eviction memory %u/64 and B's read %u/64\n",
-	    off ? "OFF (inject 0x40)" : "on", "error ", err,
-	    landed, stale, killed_seen, first, RDNA2_GL2T_EVICT >> 20, mem,
-	    second);
+	    "%u/64 of the killed fill (dirty case exercised: %s), B's first "
+	    "read %u/64 not 0, after %u MiB of eviction memory %u/64 and B's "
+	    "read %u/64\n", off ? "OFF (inject 0x40)" : "on", err, landed,
+	    stale, killed_seen, killed_seen == 0 ? "yes" : "NO, written back",
+	    first, RDNA2_GL2T_EVICT >> 20, mem, second);
 	if (a.vm != NULL)
 		(void)rdna2_fe_vm_map_bo(sc, a.vm, GL2T_P_VA, NULL, 1, 0);
 	gl2t_close(sc, &a);
