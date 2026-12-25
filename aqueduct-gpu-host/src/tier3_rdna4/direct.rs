@@ -747,6 +747,15 @@ fn extent_without_color((ax, ay, aw, ah): (u32, u32, u32, u32)) -> Result<(u32, 
     Ok((w, h))
 }
 
+/// Whether an attachment of `size` holds a pass of `extent`. A pass with no
+/// colour target takes its extent from the client's render area
+/// (`extent_without_color`); binding a depth or colour attachment smaller than
+/// it is refused, so no clear, draw or DB surface reaches past the image.
+#[cfg_attr(not(target_os = "freebsd"), allow(dead_code))]
+fn attachment_holds_extent(size: (u32, u32), extent: (u32, u32)) -> bool {
+    size.0 >= extent.0 && size.1 >= extent.1
+}
+
 #[cfg(target_os = "freebsd")]
 mod hw {
     use super::{
@@ -7361,7 +7370,7 @@ mod hw {
                                     "color attachment {raw} does not have a color format"
                                 ));
                             }
-                            if t.width < rp.width || t.height < rp.height {
+                            if !super::attachment_holds_extent((t.width, t.height), (rp.width, rp.height)) {
                                 return Err(format!(
                                     "color attachment {raw} ({}x{}) smaller than render pass ({}x{})",
                                     t.width, t.height, rp.width, rp.height
@@ -7398,7 +7407,7 @@ mod hw {
                                 cmd.image_id
                             ));
                         }
-                        if t.width < rp.width || t.height < rp.height {
+                        if !super::attachment_holds_extent((t.width, t.height), (rp.width, rp.height)) {
                             return Err(format!(
                                 "depth attachment {} ({}x{}) smaller than render pass ({}x{})",
                                 cmd.image_id, t.width, t.height, rp.width, rp.height
@@ -17606,6 +17615,11 @@ mod tests {
         // A depth-only pass's extent reaches the far edge of an offset area.
         assert_eq!(extent_without_color((37, 19, 666, 360)), Ok((703, 379)));
         assert!(extent_without_color((u32::MAX, 0, 1, 1)).is_err());
+        // An area past the depth image is refused when the image is bound.
+        let past = extent_without_color((37, 19, 1000, 600)).unwrap();
+        assert!(!attachment_holds_extent((1000, 600), past));
+        assert!(attachment_holds_extent((1000, 600), (703, 379)));
+        assert!(!attachment_holds_extent((1000, 600), (1000, 601)));
 
         // 3. D24UnormS8Uint clear pixel encodes 24-bit unorm depth.
         let d24_kind = super::super::direct_wave_a::vk_format_to_image_kind(129).unwrap();

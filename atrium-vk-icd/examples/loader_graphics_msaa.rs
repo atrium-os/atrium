@@ -178,6 +178,13 @@ fn main() -> std::process::ExitCode {
     assert!(!pds.is_empty(), "no physical devices");
     let pd = pds[0];
     println!("vkEnumeratePhysicalDevices        -> OK, picked device[0]");
+    // The device may not offer 4x colour samples (gfx1036 offers 1x only);
+    // a pipeline asking for them is refused, so there is nothing to check.
+    let limits = unsafe { instance.get_physical_device_properties(pd) }.limits;
+    if !limits.framebuffer_color_sample_counts.contains(vk::SampleCountFlags::TYPE_4) {
+        println!("SKIP: the device offers no 4x colour samples ({:?})", limits.framebuffer_color_sample_counts);
+        return std::process::ExitCode::SUCCESS;
+    }
 
     let qp = vk::DeviceQueueCreateInfo::default()
         .queue_family_index(0)
