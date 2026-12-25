@@ -81,6 +81,8 @@ pub struct Renderer<D: Device> {
     shadow_distance: Option<f64>,
     /// The radius the fitted map was last sized by (`settled_radius`).
     shadow_radius: Option<f64>,
+    /// How many casters the last shadow map clipped at its reach.
+    shadow_cut: usize,
     held: HashMap<usize, Held>,
     /// Textures on the device, by the address of the scene's copy, which the
     /// entry keeps alive so that the address cannot be reused.
@@ -117,12 +119,20 @@ struct SunView {
     fade: [f64; 2],
     /// For each box, whether it can cast into the map.
     casts: Vec<bool>,
+    /// How many of those reach further towards the sun than the map's
+    /// depth goes: the part of each beyond it is clipped and casts nothing.
+    cut: usize,
 }
 
 /// How far shadows reach unless the renderer is told otherwise, in metres.
 pub const SHADOW_DISTANCE: f64 = 20.0;
 /// Shadows fade out over this last part of the shadow distance.
 const SHADOW_FADE: f64 = 0.1;
+/// How far towards the sun a map fitted near the eye reaches for its
+/// casters, in radii of what it holds. Depth is a 32-bit float across the
+/// span, so with a radius of 20 m its steps stay under a tenth of a
+/// millimetre.
+const SHADOW_REACH: f64 = 64.0;
 /// Texels kept free at each edge of a map fitted near the eye, for the
 /// lookup's step along the normal and its four-texel blend.
 const SHADOW_BORDER: f64 = 8.0;
@@ -229,9 +239,8 @@ fn sun_view(
         // such step free at each end, and its near end goes out, in the
         // same steps, to the nearest the sun of what casts into it: a
         // triangle that runs from far towards the sun into the window
-        // keeps its true depth all along. Depth is a 32-bit float across
-        // the span, so a caster a kilometre off still leaves steps of
-        // well under a millimetre.
+        // keeps its true depth all along, as far as SHADOW_REACH. What
+        // lies beyond that is clipped, and the caster is counted.
         let step = radius / 8.0;
         low[2] = ((dot(l, centre) - radius) / step).floor() * step - step;
         high[2] = low[2] + 2.0 * radius + 3.0 * step;
@@ -241,9 +250,16 @@ fn sun_view(
                 most[0] >= low[0] && least[0] <= high[0] && most[1] >= low[1] && least[1] <= high[1] && most[2] >= low[2]
             })
             .collect();
+        let window = high[2];
+        let reach = window + SHADOW_REACH * radius;
+        let mut cut = 0;
         for ((_, most), _) in ranges.iter().zip(&casts).filter(|(_, casts)| **casts) {
-            if most[2] > high[2] {
-                high[2] += ((most[2] - high[2]) / step).ceil() * step;
+            if most[2] > reach {
+                cut += 1;
+            }
+            let to = most[2].min(reach);
+            if to > high[2] {
+                high[2] += ((to - high[2]) / step).ceil() * step;
             }
         }
         let span = [width, width, high[2] - low[2]];
@@ -253,6 +269,7 @@ fn sun_view(
             depth: span[2],
             fade: [1.0 / (SHADOW_FADE * distance), (1.0 - SHADOW_FADE) * distance],
             casts,
+            cut,
         });
     }
     // A margin of a few texels, so that a lookup stepped along a normal at
@@ -270,6 +287,7 @@ fn sun_view(
         depth: span[2],
         fade: [0.0; 2],
         casts: vec![true; boxes.len()],
+        cut: 0,
     })
 }
 
@@ -432,6 +450,7 @@ impl<D: Device> Renderer<D> {
             shadow_passes: (0, 0),
             shadow_distance: Some(SHADOW_DISTANCE),
             shadow_radius: None,
+            shadow_cut: 0,
             held: HashMap::new(),
             textures: HashMap::new(),
             frame: 0,
@@ -620,6 +639,15 @@ impl<D: Device> Renderer<D> {
                     });
                     sun_view(sun, &boxes, self.shadow_side, near)
                 });
+            let cut = view.as_ref().map_or(0, |view| view.cut);
+            if cut != self.shadow_cut {
+                self.shadow_cut = cut;
+                if cut > 0 {
+                    eprintln!(
+                        "ludus-render: {cut} shadow casters reach more than {SHADOW_REACH} radii towards the sun; the part beyond casts no shadow"
+                    );
+                }
+            }
             // Without a sun the map is never read, but a scene pass may only
             // name a target that has been drawn once.
             if view.is_some() || !self.shadow_drawn {
@@ -885,6 +913,32 @@ mod tests {
         // The far end is nearer the sun in the map by its true distance.
         let depth = |p| project(&view.rows, p)[2] * view.depth;
         assert!((depth(centre) - depth(far) - 10.0 * radius).abs() < 1e-6 * radius);
+    }
+
+    #[test]
+    fn a_caster_from_beyond_the_maps_reach_is_cut_there_and_counted() {
+        let camera = lens([1.0, 0.0, 0.0]);
+        let near = (settled(&camera), 20.0);
+        let ((centre, radius), _) = near;
+        let l = SUN.direction.map(f64::from);
+        let unit: Rows = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]];
+        let pillar = |radii: f64| {
+            let far: [f64; 3] = std::array::from_fn(|i| centre[i] + radii * radius * l[i]);
+            (
+                [std::array::from_fn(|i| centre[i].min(far[i]) as f32), std::array::from_fn(|i| centre[i].max(far[i]) as f32)],
+                unit,
+            )
+        };
+        let inside = sun_view(&SUN, &[ground(50.0), pillar(60.0)], 4096, Some(near)).unwrap();
+        assert_eq!((inside.casts.as_slice(), inside.cut), (&[true, true][..], 0));
+        let beyond = sun_view(&SUN, &[ground(50.0), pillar(5000.0)], 4096, Some(near)).unwrap();
+        assert_eq!((beyond.casts.as_slice(), beyond.cut), (&[true, true][..], 1));
+        // The span stops at the reach, give or take the window and a step.
+        assert!(beyond.depth > SHADOW_REACH * radius && beyond.depth < (SHADOW_REACH + 3.0) * radius, "span {}", beyond.depth);
+        // What is in the window keeps its place in depth, to the metre scale.
+        let depth = |view: &SunView| project(&view.rows, centre)[2] * view.depth;
+        assert!(depth(&beyond) > 0.0 && depth(&beyond) <= beyond.depth);
+        assert!(depth(&inside) < depth(&beyond));
     }
 
     const SUN: SunParams = SunParams { direction: [0.5, 0.5, 0.707_106_77], irradiance: [1.0; 3] };

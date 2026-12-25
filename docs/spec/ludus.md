@@ -1495,10 +1495,10 @@ What is still not as it will ship:
   from far towards the sun into the window keeps its true depth (a
   vertex flattened onto the near end would bend it and let light
   through). Depth is a 32-bit float across the span: a caster a
-  kilometre off leaves steps well under a millimetre. The span has no
-  upper bound yet: a kept caster about 100 km towards the sun coarsens
-  the steps to centimetres, where acne and leaks would start, so a
-  level with such a caster needs a cap on the span first (open). Over the last tenth of the distance a
+  kilometre off leaves steps well under a millimetre. The span stops
+  64 radii of the window towards the sun (`SHADOW_REACH`): the part of
+  a caster beyond that is clipped and casts nothing, and the renderer
+  says on its log how many casters that happened to. Over the last tenth of the distance a
   shadow fades out linearly, and beyond it a surface facing the sun is
   lit; the reference has no such end, so a test compares only what is
   nearer than nine tenths of the distance. A turning sun turns the
