@@ -219,15 +219,13 @@ fn main() -> std::process::ExitCode {
     let vp_map = unsafe { device.map_memory(vmem, 0, vreq.size, vk::MemoryMapFlags::empty()).expect("map vbuf") };
     unsafe {
         let p = vp_map as *mut f32;
-        // Vertex order flipped from the round-trip rung
-        // (swap verts[1] and verts[2]).  In Vulkan's Y-down
-        // NDC + Y-down framebuffer pixels, this winds CW in
-        // screen-space; with default front_face = CCW, the
-        // rasterizer flags it as back-facing.
+        // Framebuffer (2,2) -> (6,2) -> (4,6): the Vulkan area
+        // a = -1/2 sum(x_i*y_{i+1} - x_{i+1}*y_i) is -8, so with
+        // front_face = CCW (front means a > 0) it is back-facing.
         let verts: [[f32; 3]; 3] = [
             [-0.5, -0.5, 0.0],
-            [ 0.0,  0.5, 0.0],
             [ 0.5, -0.5, 0.0],
+            [ 0.0,  0.5, 0.0],
         ];
         let mut i = 0;
         for v in verts { for f in v { p.add(i).write_unaligned(f); i += 1; } }

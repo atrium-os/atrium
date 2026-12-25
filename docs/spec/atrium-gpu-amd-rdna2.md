@@ -1384,6 +1384,9 @@ an idle neighbour runs work and may mint after the culprit's reset; a
 culprit whose earlier fence retired is still charged; two jail-0 mints
 get separate ban tags (logged as `jail 0 (ban tag -N)`) and share only
 their uid's ban. Gate, Ludus, `si_quota`, `si_privreg` pass on it.
+Case 8 (`igpu-20261225T092834Z`, 27/27): two fds minted for one jail and
+uid; the second's hang gets the first's existing queue EBUSY on
+`QUEUE_SUBMIT`, the only submit call (`rdna2_fe_q_submit`).
 
 **The example sweep.** Every `atrium-vk-icd/examples/loader_*` (57, without
 the RT gate, benches and traces) through the Khronos loader on the iGPU, one
@@ -1391,12 +1394,28 @@ broker (`exs.sh`, logs in igpu-20261225T073458Z/exs): 35 pass. Refused with
 an error (9): mip or array images (array, cube, lod, mipmap), stencil,
 pixel-shader depth export (fragdepth), `PrimitiveId` in a fragment shader,
 16-bit ALU (half), 4x MSAA (msaa; already withheld, the example doesn't
-check). Wrong output with no error (13), the real bugs: cull, cull_dynamic,
-frontface, depth_bias, depth_cmp, depth_dynamic, lines, linestrip, points,
-pcf, shadow, shadow_cmp, stencil_dynamic. They point at rasterizer and
-depth state the gfx10 render-pass builder doesn't program yet, primitive
-types other than triangles, and the sampler's depth compare. No GPU reset
-during the sweep. The answer is a minted device fd (a
+check). Wrong output with no error (13) at first; after the fixes below
+47 pass and 10 are refused (stencil_dynamic joins stencil), none draw
+wrong (`docs/igpu-runs/igpu-20261225T092834Z/full-run.txt`; gate 10/10,
+Ludus both runs). Two driver-stack bugs: the gfx10 builder set
+`SPI_BARYC_CNTL.FRONT_FACE_ALL_BITS`, so the front-face VGPR was the
+integer 1, a denormal to the compiler's `V_CMP_LT_F32 0 < f` (now 0, as
+RADV); and the compiler handed FrontFacing's lane mask on as the I32 value
+GIR gives it, so one front-facing lane made the wave front-facing (now
+0/1 per lane; `atrium-rdna4-compiler/tests/graphics_ext.rs`). The rest
+were the examples, written to the old software rasterizer: dynamic state
+set but never declared dynamic (a bound pipeline overrides it), a "back
+facing" triangle that is front-facing by Vulkan's area rule, points and
+lines on pixel edges (the rasterizer's tie-break), a depth bias sized for
+a UNORM target on D32_SFLOAT (r = 2^(e-23)), and shadow samplers on RGBA8
+with the compare reversed or off. The hardware compares on one-channel
+float textures (R32_SFLOAT); on RGBA8 every compare read 0.
+
+**The control node** answers `QUERY_CAPS` (read-only) for its owner as well
+as root, on both drivers, so the broker reads `FEATURES_V1` before it mints
+(`ctlprobe`, `igpu-20261225T092834Z/ctl-caps-run.txt`: features 0x60 as root
+and as the owning uid; a fd passed to another uid gets EPERM). The R9700
+side is built, not run (that card drives the host's display). The answer is a minted device fd (a
 `ClientFile`) that takes exactly the client node's calls. It counts as an
 open object, so the module will not detach under it. This is what the
 broker's `GpuCtl::client_open` hands a jailed executor as

@@ -4,9 +4,9 @@
 //!
 //! The FS declares a `sampler2DShadow` (OpTypeImage with
 //! Depth=1) and samples it with a depth reference
-//! `dref = 0.75`.  The stored depth texture holds R = 0.5
-//! (128/255).  The atrium-spv frontend lowers the Dref
-//! opcode to `r <= dref ? 1.0 : 0.0`, so 0.5 <= 0.75
+//! `dref = 0.75`.  The stored depth texture (R32_SFLOAT)
+//! holds 0.5.  The sampler's compareOp is GREATER_OR_EQUAL
+//! and Vulkan's test is `dref op texel`, so 0.75 >= 0.5
 //! yields 1.0 ("lit").  The FS outputs (cmp, 0, 0, 1), so
 //! a lit result reads back as pure red (255, 0, 0, 255).
 //!
@@ -275,7 +275,7 @@ fn main() -> std::process::ExitCode {
     // ── 2×2 texture image + view. ────────────────────────
     let tex_info = vk::ImageCreateInfo::default()
         .image_type(vk::ImageType::TYPE_2D)
-        .format(vk::Format::R8G8B8A8_UNORM)
+        .format(vk::Format::R32_SFLOAT)
         .extent(vk::Extent3D { width: TEX_W, height: TEX_H, depth: 1 })
         .mip_levels(1).array_layers(1)
         .samples(vk::SampleCountFlags::TYPE_1)
@@ -294,7 +294,7 @@ fn main() -> std::process::ExitCode {
     let tex_view = unsafe { device.create_image_view(
         &vk::ImageViewCreateInfo::default()
             .image(tex_img).view_type(vk::ImageViewType::TYPE_2D)
-            .format(vk::Format::R8G8B8A8_UNORM)
+            .format(vk::Format::R32_SFLOAT)
             .subresource_range(vk::ImageSubresourceRange {
                 aspect_mask: vk::ImageAspectFlags::COLOR,
                 base_mip_level: 0, level_count: 1,
@@ -319,17 +319,11 @@ fn main() -> std::process::ExitCode {
     let sm = unsafe { device.map_memory(smem, 0, sreq.size, vk::MemoryMapFlags::empty()).expect("map stage") };
     unsafe {
         let p = sm as *mut u8;
-        // 2x2 depth texture: every texel stores R = 128
-        // (= 0.5 in UNORM), the "scene depth" the shadow
-        // compare reads.  G/B unused, A = 255.
-        let texels: [[u8; 4]; 4] = [
-            [128, 0, 0, 255],
-            [128, 0, 0, 255],
-            [128, 0, 0, 255],
-            [128, 0, 0, 255],
-        ];
-        for (i, t) in texels.iter().enumerate() {
-            for k in 0..4 { *p.add(i * 4 + k) = t[k]; }
+        // 2x2 depth texture, R32_SFLOAT: every texel is 0.5, the
+        // "scene depth" the compare reads (a one-channel float
+        // format, as comparison sampling expects).
+        for i in 0..4 {
+            for (k, byte) in 0.5f32.to_le_bytes().iter().enumerate() { *p.add(i * 4 + k) = *byte; }
         }
     }
     unsafe { device.unmap_memory(smem); }
@@ -344,7 +338,10 @@ fn main() -> std::process::ExitCode {
             .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
             .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
             .max_anisotropy(1.0)
-            .min_lod(0.0).max_lod(0.0),
+            .min_lod(0.0).max_lod(0.0)
+            // Vulkan's test is `dref op texel`: 0.75 >= 0.5 is lit.
+            .compare_enable(true)
+            .compare_op(vk::CompareOp::GREATER_OR_EQUAL),
         None).expect("sampler") };
 
     // ── Descriptor set with one COMBINED_IMAGE_SAMPLER. ──

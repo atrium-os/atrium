@@ -180,10 +180,13 @@ fn main() -> std::process::ExitCode {
     unsafe {
         let p = map as *mut f32;
         // pos.x, pos.y, r, g, b
+        // Each point sits on a pixel centre (NDC (p + 0.5) / 4 - 1): on a
+        // pixel edge which pixel a 1-px point lights is the rasterizer's
+        // tie-break, not something to test.
         let verts: [[f32; 5]; 3] = [
-            [-0.5, -0.5,  1.0, 0.0, 0.0], // -> (2,2) red
-            [ 0.0,  0.0,  0.0, 1.0, 0.0], // -> (4,4) green
-            [ 0.5,  0.5,  0.0, 0.0, 1.0], // -> (6,6) blue
+            [-0.375, -0.375, 1.0, 0.0, 0.0], // -> (2,2) red
+            [ 0.125,  0.125, 0.0, 1.0, 0.0], // -> (4,4) green
+            [ 0.625,  0.625, 0.0, 0.0, 1.0], // -> (6,6) blue
         ];
         let mut i = 0;
         for v in verts { for f in v { p.add(i).write_unaligned(f); i += 1; } }

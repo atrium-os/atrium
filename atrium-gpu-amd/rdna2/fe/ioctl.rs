@@ -175,10 +175,12 @@ pub unsafe extern "C" fn rdna2_rs_ctl_ioctl(
     // to another process carries nothing (ABI §4.1). Minting a client is the
     // broker's, the node's owner: the uid that opened this fd for writing (devfs
     // checked it against the node's owner and mode then) may CLIENT_OPEN. Every
-    // other control call needs PRIV_DRIVER.
+    // other control call needs PRIV_DRIVER, except QUERY_CAPS: read-only, so
+    // the owner reads the feature bits before it asks for a descriptor.
     // SAFETY: plain calls on curthread.
     let e = unsafe { sys::rdna2_fe_priv_driver() };
-    if e != 0 && !(cmd == sys::RDNA2_RS_IOC_CLIENT_OPEN && unsafe { sys::rdna2_fe_caller_opened_rw() } != 0) {
+    let owners = cmd == sys::RDNA2_RS_IOC_CLIENT_OPEN || cmd == sys::RDNA2_RS_IOC_QUERY_CAPS;
+    if e != 0 && !(owners && unsafe { sys::rdna2_fe_caller_opened_rw() } != 0) {
         return e;
     }
     // SAFETY: a cdev this module made (si_drv1 is the softc).
@@ -189,6 +191,7 @@ pub unsafe extern "C" fn rdna2_rs_ctl_ioctl(
         sys::RDNA2_RS_IOC_CLIENT_OPEN => with_arg(&mut d, |a: &mut sys::atrium_gpu_client_open| {
             errno(client_open(dev, a))
         }),
+        sys::RDNA2_RS_IOC_QUERY_CAPS => with_arg(&mut d, |a: &mut sys::atrium_gpu_caps_query| errno(query_caps(dev, a))),
         // In the ABI, not served by this module yet.
         sys::RDNA2_RS_IOC_GPU_RESET
         | sys::RDNA2_RS_IOC_SCHED

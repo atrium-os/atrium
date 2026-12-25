@@ -8,8 +8,10 @@
 //!
 //! Setup:
 //!   Triangle F (drawn 1st) ndc.z = 0.1   green
-//!     bias enabled, constant_factor = 4_000_000
-//!     -> bias ≈ 4e6 * 2^-23 ≈ 0.477
+//!     bias enabled, constant_factor = 64_000_000
+//!     -> the depth target is D32_SFLOAT, so r = 2^(e - 23) with e the
+//!        exponent of the triangle's z (0.1: e = -4), r = 2^-27, and
+//!        bias ≈ 6.4e7 * 2^-27 ≈ 0.477
 //!     -> windowed z ≈ 0.1 + 0.477 = 0.577
 //!   Triangle B (drawn 2nd) ndc.z = 0.5   red
 //!     no bias  -> windowed z = 0.5
@@ -345,7 +347,7 @@ fn main() -> std::process::ExitCode {
         .cull_mode(vk::CullModeFlags::NONE)
         .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
         .depth_bias_enable(true)
-        .depth_bias_constant_factor(4_000_000.0)
+        .depth_bias_constant_factor(64_000_000.0)
         .depth_bias_clamp(0.0)
         .depth_bias_slope_factor(0.0)
         .line_width(1.0);
