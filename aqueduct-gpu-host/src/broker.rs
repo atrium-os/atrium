@@ -688,6 +688,13 @@ impl Broker {
 
     /// Start a worker for `client`, or drop it with the reason logged.
     pub fn serve(self: &Arc<Self>, client: UnixStream, came: Came) {
+        self.serve_from(client, came, None);
+    }
+
+    /// [`Broker::serve`] for a client accepted at a door: `door` is that
+    /// door's own stop flag, and the client is served only while the door
+    /// held for its jail is that very one.
+    fn serve_from(self: &Arc<Self>, client: UnixStream, came: Came, door: Option<&Arc<AtomicBool>>) {
         // Every cap and every mint is per uid: a client whose uid cannot
         // be read is dropped.
         let Some(uid) = peer_uid(&client) else {
@@ -706,8 +713,18 @@ impl Broker {
             }
             Came::Shared => None,
         };
+        // Whether the door this client came through is still its jail's.
+        let open = |s: &Served| match (&came, door) {
+            (Came::Door { jid, .. }, Some(own)) => s.doors.get(jid).is_some_and(|d| Arc::ptr_eq(&d.stop, own)),
+            (Came::Door { jid, .. }, None) => s.doors.contains_key(jid),
+            (Came::Shared, _) => true,
+        };
         {
             let mut s = self.served();
+            if !open(&s) {
+                log::warn!("broker: uid {uid}: REFUSED, its door closed before it was served");
+                return;
+            }
             let total: usize = s.by_uid.values().sum();
             let mine = s.by_uid.get(&uid).copied().unwrap_or(0);
             let jails = jid.and_then(|j| s.by_jail.get(&j)).map_or(0, HashMap::len);
@@ -736,7 +753,7 @@ impl Broker {
                 log::info!("broker: uid {uid} in {jail} (jail {jid}) -> worker {instance} ({})", proc_.describe());
                 let mut s = self.served();
                 // Its door went while the worker started: it goes too.
-                if !s.doors.contains_key(jid) {
+                if !open(&s) {
                     stopper.stop();
                 }
                 s.by_jail.entry(*jid).or_default().insert(instance.clone(), stopper);
@@ -807,7 +824,7 @@ impl Broker {
                             log::warn!("broker: door of jail {jid}: {e}");
                             continue;
                         }
-                        me.serve(client, came.clone());
+                        me.serve_from(client, came.clone(), Some(&stop));
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                         // Woken by a client, or twice a second to see `stop`.
@@ -1056,6 +1073,29 @@ mod tests {
         }
         assert!(!broker.revoke(5), "a jail without a door was revoked");
         assert!(broker.doors().is_empty());
+    }
+
+    #[test]
+    fn a_client_of_a_door_that_went_is_not_served_at_the_next_door_of_that_jail_id() {
+        if my_uid() == 0 {
+            return;
+        }
+        let broker = sleeper();
+        broker.add_door(7, my_uid(), "first", door_at("first").1).unwrap();
+        let first = broker.served().doors[&7].stop.clone();
+        assert!(broker.revoke(7));
+        // The id comes round again for another jail.
+        broker.add_door(7, my_uid(), "second", door_at("second").1).unwrap();
+        let second = broker.served().doors[&7].stop.clone();
+        let came = Came::Door { jid: 7, uid: my_uid(), jail: "first".into() };
+        let ask = |door: &Arc<AtomicBool>| {
+            let (client, theirs) = UnixStream::pair().unwrap();
+            broker.serve_from(theirs, came.clone(), Some(door));
+            served(&client)
+        };
+        assert!(!ask(&first), "the first door's late client was served as the second jail's");
+        assert!(ask(&second), "the door held now was refused");
+        assert!(broker.revoke(7));
     }
 
     /// The launcher's half and the broker's half, joined: what
