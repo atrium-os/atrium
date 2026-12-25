@@ -106,6 +106,12 @@ One export mechanism with two uses:
 - A switch, `ATRIUM_VK_DIRECT_MAP=0`, keeps the socket path for comparison.
   Device-local VRAM on RDNA4 keeps the socket path in any case.
 
+- Exportable memory holds only buffers and linear images without metadata.
+  Binding a tiled, DCC, HTILE or MSAA image into it is refused.
+  `BindImageMemory` checks this, and the image create path never adds
+  metadata to an image bound there. A tiled image's swizzle, or HTILE and DCC
+  state, the executor must trust, is never in memory the app can write.
+
 ### 3.3 Shared surface (use 2)
 
 - The app's surface image is an exportable BO, and the surface message carries
@@ -158,12 +164,26 @@ Scope: `aqueduct-gpu-host/src/tier3_rdna4/direct.rs` and `direct_wave_a.rs`
 | 9 | Query pools (13232) | query BOs the executor owns | one copy | Never exportable: executor-trusted (decision 3). `CopyQueryPoolResults` writes into client memory and reads none of it back. |
 | 10 | Indirect draws and dispatches, index buffers | none on the CPU: the range checks (8112, 8371, 8488) compare wire offsets with buffer sizes, and the GPU reads the arguments and indices | — | No change: the GPU already reads memory a client shader could write. |
 | 11 | `buffer_read_bytes` (12124) | client buffer, for the ICD's socket pull | one copy, sent as is | Not used for exportable memory. |
+| 13 | `tier3_rdna4/device.rs`, the native F6 path: `retained::decode`, then `d.read` of the 96-byte header into the executor's shm, then `Frame::records` (`retained.rs` 82) | the retained scene header (size, triangles, samples, bounces) | the CPU reads it once: `words(header)` copies it into `fields`, and only `fields` is validated and used. **But the three reviewed kernels read the same header again from the buffer on the GPU**, and `records` assumes it "remains valid through the fence". | **Never exportable.** A buffer bound to this backend (`Access::Retained`) is refused export, and an exportable buffer is refused as a retained window. If this path ever needs export, the validated counts must go to the kernels as user data, not be read again from client memory. |
 | 12 | Tile scratch (4572), staging and exec slabs, rings | executor BOs | — | Never exportable (decisions 2 and 3). |
 
 Findings to fix as part of step 3 of §7, before any direct mapping is offered:
 
 - **Row 5:** confirm `compile_variant_with_local_size` refuses a `raygen_idx` past the pipeline's groups.
 - **Row 8:** no shadow for exportable memory.
+- **Row 13:** export never covers the native F6 retained backend.
+- **Row 8, today:** on main every GPU writer of a buffer drops its shadow
+  before the shadow could be read. Shaders drop every shadow and mark every
+  buffer GPU-touched (`mark_gpu_shader_ran`, called from every draw, dispatch
+  and trace-rays op), and a GPU-touched buffer never gets a shadow again.
+  `CopyBuffer`, `FillBuffer`, `UpdateBuffer`, `CopyQueryPoolResults` and an AS
+  build drop the destination's. The CPU writers (`write_buffer_range`, also
+  under `CopyImgToBuf`, `CopyAccelerationStructure` and its `ToMemory` form)
+  update it. So the shadow can't be stale on main. Its readers are
+  `CopyBuffer`'s source (data only) and `read_buffer_range`, which serves
+  every CPU read in rows 1 to 7, including trace-rays indirect arguments and
+  AS build inputs, which are decisions. Under direct mapping that is why
+  exportable memory gets no shadow at all.
 - **Row 12 and decision 2:** the executor's slab tiers must not hold
   exportable allocations. This needs the executor-side memory object of §3.2,
   because today every client buffer is placed in a slab tier by its own size.

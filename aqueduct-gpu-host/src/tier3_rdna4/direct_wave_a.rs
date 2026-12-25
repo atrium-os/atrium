@@ -6466,6 +6466,14 @@ mod tests {
             .expect("8x8 variant compiles");
         assert_eq!(bin_1x1.local_size, [1, 1, 1]);
         assert_eq!(bin_8x8.local_size, [8, 8, 1]);
+        // `raygen_idx` comes from the raygen SBT record in client memory: one
+        // past the pipeline's raygens, or any larger value, is refused.
+        for bad in [1usize, u32::MAX as usize] {
+            let err = prep
+                .compile_variant_with_local_size(bad, RtSbtConfig::default(), None, [1, 1, 1])
+                .expect_err("raygen index past the pipeline is refused");
+            assert!(err.contains("out of bounds"), "{err}");
+        }
         assert_eq!(bin_8x8.lds_bytes, 4096);
         assert!(!bin_8x8.uses_barrier);
     }
