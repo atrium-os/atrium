@@ -24,13 +24,15 @@ struct rdna2_softc;
 #define RDNA2_FE_PROT_W		(1ull << 6)
 
 struct rdna2_softc *rdna2_fe_cdev_softc(struct cdev *cdev);
+int	rdna2_fe_priv_driver(void);	/* priv_check(curthread, PRIV_DRIVER) */
 void	*rdna2_fe_state(struct rdna2_softc *sc);
 /* Client objects, counted by kind (rdna2_fe_obj). */
 #define RDNA2_FE_VM	0u
 #define RDNA2_FE_BO	1u
 #define RDNA2_FE_QUEUE	2u
 #define RDNA2_FE_SYNCOBJ 3u
-#define RDNA2_FE_NKINDS	4u
+#define RDNA2_FE_CLIENT	4u	/* minted client fds */
+#define RDNA2_FE_NKINDS	5u
 void	rdna2_fe_obj(struct rdna2_softc *sc, u_int kind, int delta);
 
 void	*rdna2_fe_bo_new(struct rdna2_softc *sc, size_t npages);

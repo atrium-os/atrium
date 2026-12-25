@@ -23,6 +23,7 @@
 
 #include <sys/lock.h>
 #include <sys/mman.h>
+#include <sys/priv.h>
 #include <sys/proc.h>
 #include <sys/rwlock.h>
 #include <sys/refcount.h>
@@ -38,6 +39,7 @@ MALLOC_DEFINE(M_RDNA2FE, "rdna2fe", "RDNA2 client node");
 /* The Rust front-end (fe/). */
 int	rdna2_rs_open(struct cdev *, int, int, struct thread *);
 int	rdna2_rs_ioctl(struct cdev *, u_long, caddr_t, int, struct thread *);
+int	rdna2_rs_ctl_ioctl(struct cdev *, u_long, caddr_t, int, struct thread *);
 void	rdna2_rs_fe_service(struct rdna2_softc *, uint32_t);
 void	*rdna2_rs_fe_new(struct rdna2_softc *);
 void	rdna2_rs_fe_free(void *);
@@ -49,12 +51,25 @@ static struct cdevsw rdna2_cdevsw = {
 	.d_ioctl =	rdna2_rs_ioctl,
 };
 
+/* The control node: mints clients for a broker (root, PRIV_DRIVER). */
+static struct cdevsw rdna2_ctl_cdevsw = {
+	.d_version =	D_VERSION,
+	.d_name =	"atrium-gpuctl",
+	.d_ioctl =	rdna2_rs_ctl_ioctl,
+};
+
 /* --- what the front-end calls --- */
 
 struct rdna2_softc *
 rdna2_fe_cdev_softc(struct cdev *cdev)
 {
 	return (cdev->si_drv1);
+}
+
+int
+rdna2_fe_priv_driver(void)
+{
+	return (priv_check(curthread, PRIV_DRIVER));
 }
 
 void *
@@ -983,8 +998,17 @@ rdna2_fe_start(struct rdna2_softc *sc)
 		rdna2_fe_stop(sc);
 		return (err);
 	}
-	device_printf(sc->dev, "fe: client node /dev/%s\n",
-	    devtoname(sc->fe_cdev));
+	unit--;
+	a.mda_devsw = &rdna2_ctl_cdevsw;
+	if ((err = make_dev_s(&a, &sc->fe_ctl_cdev, "atrium-gpu%dctl",
+	    unit)) != 0) {
+		device_printf(sc->dev, "fe: no /dev/atrium-gpu%dctl (%d)\n",
+		    unit, err);
+		rdna2_fe_stop(sc);
+		return (err);
+	}
+	device_printf(sc->dev, "fe: client node /dev/%s, control node /dev/%s\n",
+	    devtoname(sc->fe_cdev), devtoname(sc->fe_ctl_cdev));
 	return (0);
 }
 
@@ -994,15 +1018,20 @@ rdna2_fe_stop(struct rdna2_softc *sc)
 {
 	if (!sc->fe_on)
 		return (0);
+	if (sc->fe_ctl_cdev != NULL)
+		destroy_dev(sc->fe_ctl_cdev);	/* waits for threads inside */
+	sc->fe_ctl_cdev = NULL;
 	if (sc->fe_cdev != NULL)
-		destroy_dev(sc->fe_cdev);	/* waits for threads inside */
+		destroy_dev(sc->fe_cdev);
 	sc->fe_cdev = NULL;
 	if (sc->fe_objs[RDNA2_FE_VM] + sc->fe_objs[RDNA2_FE_BO] +
-	    sc->fe_objs[RDNA2_FE_QUEUE] + sc->fe_objs[RDNA2_FE_SYNCOBJ] != 0) {
+	    sc->fe_objs[RDNA2_FE_QUEUE] + sc->fe_objs[RDNA2_FE_SYNCOBJ] +
+	    sc->fe_objs[RDNA2_FE_CLIENT] != 0) {
 		device_printf(sc->dev, "fe: still open: %u VMs, %u BOs, %u "
-		    "queues, %u syncobjs\n", sc->fe_objs[RDNA2_FE_VM],
-		    sc->fe_objs[RDNA2_FE_BO], sc->fe_objs[RDNA2_FE_QUEUE],
-		    sc->fe_objs[RDNA2_FE_SYNCOBJ]);
+		    "queues, %u syncobjs, %u minted clients\n",
+		    sc->fe_objs[RDNA2_FE_VM], sc->fe_objs[RDNA2_FE_BO],
+		    sc->fe_objs[RDNA2_FE_QUEUE], sc->fe_objs[RDNA2_FE_SYNCOBJ],
+		    sc->fe_objs[RDNA2_FE_CLIENT]);
 		return (EBUSY);
 	}
 	rdna2_gfxoff_stop(sc);		/* GFX up for the teardown */

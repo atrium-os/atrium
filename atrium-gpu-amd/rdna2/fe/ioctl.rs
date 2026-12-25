@@ -6,15 +6,20 @@
  * and queue fds (fe/queue.rs). What the node does not serve answers
  * EOPNOTSUPP if the ABI has it, ENOTTY otherwise; the control node's calls
  * (reset, scheduling, quotas, minted clients) are refused with EPERM, as on
- * RDNA4's client node.
+ * RDNA4's client node. The control node (/dev/atrium-gpuNctl, root 0600,
+ * PRIV_DRIVER on every call) mints a client: a device fd a broker hands to a
+ * jailed executor, which then needs no device node of its own. A minted fd
+ * answers exactly what the client node does.
  */
 
 use super::syncobj::{self, SyncObj};
 use super::vm::{self, BoFile, Vm};
-use super::{Dev, sys};
-use core::ffi::{c_int, CStr};
-use kpi::bindings::{caddr_t, cdev, thread, u_long};
-use kpi::file::FileRef;
+use super::{Dev, ObjCount, sys};
+use core::ffi::{c_int, c_void, CStr};
+use core::mem::size_of;
+use kpi::bindings::{self, caddr_t, cdev, file, thread, u_long, ucred};
+use kpi::boxed::Box;
+use kpi::file::{self as kfile, FileRef};
 use kpi::kobj::AsCType;
 use kpi::prelude::*;
 use kpi::usercopy::{AsBytes, FromBytes, IoctlData, UserSlice};
@@ -47,6 +52,7 @@ abi_structs! {
     atrium_gpu_queue_create = 24;
     atrium_gpu_queue_submit = 64;
     atrium_gpu_syncobj_point = 16;
+    atrium_gpu_client_open = 64;
 }
 
 /// Read the argument, run `f` on it, write it back (for IOC_OUT commands the kernel then
@@ -110,49 +116,145 @@ pub unsafe extern "C" fn rdna2_rs_ioctl(
     let dev = Dev(unsafe { sys::rdna2_fe_cdev_softc(cdev) });
     // SAFETY: the kernel's argument buffer for this command.
     let mut d = unsafe { IoctlData::from_raw(cmd, data) };
+    device_ioctl(dev, cmd, &mut d)
+}
+
+/// A minted client: the device, for whoever holds the fd. It counts as an open
+/// object, so the module will not detach under it.
+pub struct ClientFile {
+    dev: Dev,
+    _count: ObjCount,
+}
+
+// SAFETY: `dev` is the softc pointer, reached only through rdna2_fe.c; nothing else.
+unsafe impl Send for ClientFile {}
+unsafe impl Sync for ClientFile {}
+
+kpi::file_ops!(ClientFile, |ops| {
+    ops.fo_ioctl = Some(client_file_ioctl);
+});
+
+/// # Safety
+/// Called by the kernel only, with a held minted client file and the argument copied in.
+unsafe extern "C" fn client_file_ioctl(
+    fp: *mut file,
+    com: u_long,
+    data: *mut c_void,
+    _cred: *mut ucred,
+    _td: *mut thread,
+) -> c_int {
+    // SAFETY: f_data of a file this module installed as a ClientFile, alive while held.
+    let cf = unsafe { &*(*fp).f_data.cast::<ClientFile>() };
+    // SAFETY: the kernel's argument buffer for this command.
+    let mut d = unsafe { IoctlData::from_raw(com, data.cast()) };
+    device_ioctl(cf.dev, com, &mut d)
+}
+
+/// # Safety
+/// Called by the kernel only (the control node's d_ioctl), with the argument copied in.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rdna2_rs_ctl_ioctl(
+    cdev: *mut cdev,
+    cmd: u_long,
+    data: caddr_t,
+    _fflag: c_int,
+    _td: *mut thread,
+) -> c_int {
+    // The node is root 0600, but an open fd can be passed on: every call checks the
+    // caller, so a ctl fd handed to an unprivileged process carries nothing.
+    // SAFETY: plain call on curthread.
+    let e = unsafe { sys::rdna2_fe_priv_driver() };
+    if e != 0 {
+        return e;
+    }
+    // SAFETY: a cdev this module made (si_drv1 is the softc).
+    let dev = Dev(unsafe { sys::rdna2_fe_cdev_softc(cdev) });
+    // SAFETY: the kernel's argument buffer for this command.
+    let mut d = unsafe { IoctlData::from_raw(cmd, data) };
     match cmd {
-        sys::RDNA2_RS_IOC_VM_CREATE => with_arg(&mut d, |a: &mut sys::atrium_gpu_vm_create| {
+        sys::RDNA2_RS_IOC_CLIENT_OPEN => with_arg(&mut d, |a: &mut sys::atrium_gpu_client_open| {
+            errno(client_open(dev, a))
+        }),
+        // In the ABI, not served by this module yet.
+        sys::RDNA2_RS_IOC_GPU_RESET
+        | sys::RDNA2_RS_IOC_SCHED
+        | sys::RDNA2_RS_IOC_SCHED_V2
+        | sys::RDNA2_RS_IOC_POWERGATE
+        | sys::RDNA2_RS_IOC_SET_QUOTA
+        | sys::RDNA2_RS_IOC_QUERY_USAGE
+        | sys::RDNA2_RS_IOC_RESP_LEASE
+        | sys::RDNA2_RS_IOC_VRAM_EVICT => EOPNOTSUPP.as_c_type(),
+        _ => ENOTTY.as_c_type(),
+    }
+}
+
+/// CLIENT_OPEN: a new minted device fd. This module keeps no per-jail quotas or
+/// scheduler weights yet, so a request for either is refused rather than ignored.
+fn client_open(dev: Dev, a: &mut sys::atrium_gpu_client_open) -> Result<()> {
+    if a.struct_size as usize != size_of::<sys::atrium_gpu_client_open>() || a.jail_id < 0 || a._pad != 0 {
+        return Err(EINVAL);
+    }
+    let allow = (sys::ATRIUM_GPU_CLIENT_ALLOW_USER_QUEUES | sys::ATRIUM_GPU_CLIENT_ALLOW_PERF) as u32;
+    if a.flags & !allow != 0 {
+        return Err(EINVAL);
+    }
+    let q = &a.quota;
+    let quota_asked = q.vram_bytes | q.system_bytes | q.va_bytes != 0
+        || q.max_vms | q.max_queues | q.max_syncobjs | q.max_inflight != 0;
+    // No user-mode queues or perf counters here; the default weight (0 or 100) only.
+    if a.flags != 0 || quota_asked || (a.sched_weight != 0 && a.sched_weight != 100) {
+        return Err(EOPNOTSUPP);
+    }
+    let cf = Box::new(ClientFile { dev, _count: ObjCount::new(dev, sys::RDNA2_FE_CLIENT as u32) }, M_WAITOK);
+    a.out_device_fd = kfile::install(cf, (bindings::FREAD | bindings::FWRITE) as c_int)?;
+    Ok(())
+}
+
+/// The client node's calls, for the node itself and for a minted client fd.
+fn device_ioctl(dev: Dev, cmd: u_long, d: &mut IoctlData<'_>) -> c_int {
+    match cmd {
+        sys::RDNA2_RS_IOC_VM_CREATE => with_arg(d, |a: &mut sys::atrium_gpu_vm_create| {
             if a.pad != 0 {
                 return EINVAL.as_c_type();
             }
             new_fd(vm::create_fd(dev), &mut a.out_fd)
         }),
-        sys::RDNA2_RS_IOC_BO_ALLOC => with_arg(&mut d, |a: &mut sys::atrium_gpu_bo_alloc| {
+        sys::RDNA2_RS_IOC_BO_ALLOC => with_arg(d, |a: &mut sys::atrium_gpu_bo_alloc| {
             new_fd(vm::bo_create_fd(dev, a.size, a.flags), &mut a.bo_fd)
         }),
-        sys::RDNA2_RS_IOC_VM_BIND => with_arg(&mut d, |a: &mut sys::atrium_gpu_vm_bind| {
+        sys::RDNA2_RS_IOC_VM_BIND => with_arg(d, |a: &mut sys::atrium_gpu_vm_bind| {
             errno(bind(dev, a.vm_fd, a.bo_fd, a.va, 0).map(|va| a.va = va))
         }),
-        sys::RDNA2_RS_IOC_VM_BIND2 => with_arg(&mut d, |a: &mut sys::atrium_gpu_vm_bind2| {
+        sys::RDNA2_RS_IOC_VM_BIND2 => with_arg(d, |a: &mut sys::atrium_gpu_vm_bind2| {
             if a.pad != 0 {
                 return EINVAL.as_c_type();
             }
             errno(bind(dev, a.vm_fd, a.bo_fd, a.va, a.flags).map(|va| a.va = va))
         }),
-        sys::RDNA2_RS_IOC_VM_UNBIND => with_arg(&mut d, |a: &mut sys::atrium_gpu_vm_unbind| {
+        sys::RDNA2_RS_IOC_VM_UNBIND => with_arg(d, |a: &mut sys::atrium_gpu_vm_unbind| {
             if a.flags != 0 || a.pad != 0 {
                 return EINVAL.as_c_type();
             }
             errno(unbind(a.vm_fd, a.bo_fd))
         }),
-        sys::RDNA2_RS_IOC_BO_WRITE => with_arg(&mut d, |a: &mut sys::atrium_gpu_bo_xfer| errno(xfer(dev, a, true))),
-        sys::RDNA2_RS_IOC_BO_READ => with_arg(&mut d, |a: &mut sys::atrium_gpu_bo_xfer| errno(xfer(dev, a, false))),
-        sys::RDNA2_RS_IOC_SYNCOBJ_CREATE => with_arg(&mut d, |a: &mut sys::atrium_gpu_syncobj_create| {
+        sys::RDNA2_RS_IOC_BO_WRITE => with_arg(d, |a: &mut sys::atrium_gpu_bo_xfer| errno(xfer(dev, a, true))),
+        sys::RDNA2_RS_IOC_BO_READ => with_arg(d, |a: &mut sys::atrium_gpu_bo_xfer| errno(xfer(dev, a, false))),
+        sys::RDNA2_RS_IOC_SYNCOBJ_CREATE => with_arg(d, |a: &mut sys::atrium_gpu_syncobj_create| {
             new_fd(syncobj::create_fd(dev), &mut a.out_fd)
         }),
-        sys::RDNA2_RS_IOC_SYNCOBJ_SIGNAL => with_arg(&mut d, |a: &mut sys::atrium_gpu_syncobj_op| {
+        sys::RDNA2_RS_IOC_SYNCOBJ_SIGNAL => with_arg(d, |a: &mut sys::atrium_gpu_syncobj_op| {
             errno(syncobj_get(dev, a.syncobj_fd).map(|so| so.signal(a.value)))
         }),
-        sys::RDNA2_RS_IOC_SYNCOBJ_QUERY => with_arg(&mut d, |a: &mut sys::atrium_gpu_syncobj_op| {
+        sys::RDNA2_RS_IOC_SYNCOBJ_QUERY => with_arg(d, |a: &mut sys::atrium_gpu_syncobj_op| {
             errno(syncobj_get(dev, a.syncobj_fd).map(|so| a.value = so.value()))
         }),
-        sys::RDNA2_RS_IOC_SYNCOBJ_WAIT => with_arg(&mut d, |a: &mut sys::atrium_gpu_syncobj_wait| {
+        sys::RDNA2_RS_IOC_SYNCOBJ_WAIT => with_arg(d, |a: &mut sys::atrium_gpu_syncobj_wait| {
             match syncobj_get(dev, a.syncobj_fd) {
                 Ok(so) => so.wait(a.value, a.timeout_ms),
                 Err(e) => e.as_c_type(),
             }
         }),
-        sys::RDNA2_RS_IOC_GET_IRQS => with_arg(&mut d, |a: &mut sys::atrium_gpu_irqs| {
+        sys::RDNA2_RS_IOC_GET_IRQS => with_arg(d, |a: &mut sys::atrium_gpu_irqs| {
             let mut msi: c_int = 0;
             // SAFETY: plain read of the softc's counters.
             a.count = unsafe { sys::rdna2_fe_irqs(dev.raw(), &mut msi) };
@@ -160,7 +262,7 @@ pub unsafe extern "C" fn rdna2_rs_ioctl(
             a.pad = 0;
             0
         }),
-        sys::RDNA2_RS_IOC_QUERY_CAPS => with_arg(&mut d, |a: &mut sys::atrium_gpu_caps_query| errno(query_caps(dev, a))),
+        sys::RDNA2_RS_IOC_QUERY_CAPS => with_arg(d, |a: &mut sys::atrium_gpu_caps_query| errno(query_caps(dev, a))),
         // Queues are made on a VM fd and fed on their own fd.
         sys::RDNA2_RS_IOC_QUEUE_CREATE | sys::RDNA2_RS_IOC_QUEUE_SUBMIT => ENOTTY.as_c_type(),
         // The control node's (RDNA4's /dev/atrium-gpuNctl); this module has none yet.
