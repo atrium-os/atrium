@@ -2588,6 +2588,73 @@ mod test {
                 [good, served, bad[0] | taken << 32],
             );
         }
+        // A reserve (kernel spec §6.2b). A passive server is sent a
+        // message that is no call: nothing is lent, and it has the
+        // message and no time to look at it. Given a spare
+        // SchedContext as its reserve it runs at once, counts the
+        // message, and finds nobody to answer (which it counts in
+        // the upper half and stops at).
+        for (core, name) in [
+            (Some(here), "reserve-serves-a-message"),
+            (other, "other-core-reserve-serves-a-message"),
+        ] {
+            let Some(core) = core else {
+                continue;
+            };
+            let spare = free.wrapping_add(5);
+            count.store(0, Ordering::Relaxed);
+            let words = block_of(0);
+            serves(&words);
+            let begun = begin(kernel, core, begins_at(columen_test_serves), &words);
+            let own = kernel.message(Trap::Call, (door, 0), [1, 2], u64::MAX);
+            let taken = kernel.method(sched, Method::SchedContextUnbind);
+            let sent = kernel.message(Trap::Send, (door, 0), [7, 8], u64::MAX)[0];
+            let _ = yields(kernel);
+            let _ = yields(kernel);
+            let idle = count.load(Ordering::Relaxed);
+            let set = [
+                kernel.call(
+                    block,
+                    Method::UntypedRetype,
+                    &[u64::from(ObjectType::SchedContext.raw()), 0, at(spare)],
+                ),
+                kernel.call(
+                    control,
+                    Method::SchedControlConfigure,
+                    &[at(spare), columen_abi::ENDLESS, 0, core],
+                ),
+                kernel.call(thread, Method::ThreadSetReserve, &[at(spare)]),
+            ];
+            let want = 2 | error(Error::ReplyUsed) << 32;
+            let mut served = count.load(Ordering::Relaxed);
+            for _ in 0..4 {
+                if served == want {
+                    break;
+                }
+                let _ = yields(kernel);
+                served = if core == here {
+                    count.load(Ordering::Relaxed)
+                } else {
+                    moves(&count, served).1
+                };
+            }
+            let ended = end(kernel);
+            let gone = kernel.call(root, Method::CNodeDelete, &[u64::from(spare)]);
+            result(
+                kernel,
+                name,
+                begun
+                    && ended
+                    && own == [0, header, 3, 2]
+                    && taken == 0
+                    && sent == 0
+                    && idle == 1
+                    && set == [0, 0, 0]
+                    && served == want
+                    && gone == 0,
+                [served, idle | sent << 8 | taken << 16, set[2] | gone << 8],
+            );
+        }
         // Faults as messages (kernel spec §4.3a). A thread whose
         // faults go to the endpoint, through a capability with a
         // badge, writes where nothing is mapped: this thread hears
