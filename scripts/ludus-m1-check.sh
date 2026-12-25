@@ -9,7 +9,7 @@
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/lib/gate.sh"
-gate_begin ludus-m1 9
+gate_begin ludus-m1 10
 log=$(mktemp "${TMPDIR:-/tmp}/ludus-m1.XXXXXX")
 trap 'rm -f "$log"' EXIT
 
@@ -58,6 +58,8 @@ ran "sunlight, shadows and textures agree with the reference within tolerance" "
     textured_surfaces_match_the_reference_in_light_and_shadow"
 ran "what the scene holds reaches the device once" "
     held_geometry_is_not_sent_again_when_only_placements_change"
+ran "a frame read back only to be shown is the drawn colour, encoded" "
+    a_frame_read_back_as_shown_is_the_drawn_colour_encoded_and_nothing_else"
 ran "an unsupported feature is refused by name" "
     a_device_without_a_needed_feature_is_refused_by_that_features_name"
 ran "the long-lived worker carries a game loop over one connection" "

@@ -496,6 +496,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("doors-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        // Whatever the umask: a doors' root is not group-writable.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         dir
     }
 
@@ -612,6 +614,8 @@ mod tests {
         let doors = Doors::at(&root, none);
         let dir = root.join(GPU).join("app");
         std::fs::create_dir_all(&dir).unwrap();
+        // As the launcher would have left it, whatever this test's umask.
+        std::fs::set_permissions(root.join(GPU), std::fs::Permissions::from_mode(0o755)).unwrap();
         let stale = UnixListener::bind(dir.join("aqueduct-gpu.sock")).unwrap();
         doors.open(GPU, "app", me()).expect("a stale socket alone is replaced");
         drop(stale);

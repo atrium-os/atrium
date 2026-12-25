@@ -1393,6 +1393,37 @@ What is still not as it will ship:
   (one run; not a measurement). Evidence on girivs-ubuntu:
   `~/atrium-vm/evidence/ludus-2026-12-25/igpu-17/`; the two runs before
   it (igpu-15, igpu-16) found the door faults fixed here.
+- **What is read back.** The scene pass has a third colour target,
+  8-bit UNORM, which the fragment shader writes with the colour as it is
+  shown: clamped, sRGB-encoded, opaque. The encoding is the shader's so
+  that it does not depend on a driver's store to an sRGB target or on a
+  converting blit (on Atrium's driver the first was not encoded on the
+  CPU backend and the second was refused by the GPU executor when this
+  was tried). A frame that is only shown is read back from that target
+  alone (`Readback::Shown`): a quarter of the colour's bytes and no
+  visibility. A worker asked for a dump (`--dump-last`), and every check
+  against the reference, keeps `Readback::Check`: colour as drawn and
+  visibility. The M1 check holds the shown bytes to the host's encoding
+  of the drawn colour within one step, on the software driver and on
+  Atrium's driver's CPU backend.
+  Timed on the iGPU (2026-12-25, `f49c8b4`, guest run igpu-19, rdna2 md5
+  `0166eaea…`, 13 host and 52 guest checks) with both readbacks by turns
+  of 30 frames inside each play (`LUDUS_READBACK_COMPARE=1`; three frames
+  after each switch left out), as the time of one frame's drawing with
+  its readback, in ms as p10 / median / p90:
+
+  | Play | Frames (check, shown) | As for a check | As shown |
+  |---|---|---|---|
+  | launch | 81, 74 | 9.6 / 10.0 / 10.5 | 6.1 / 6.3 / 6.5 |
+  | launch again | 81, 73 | 9.6 / 10.0 / 10.4 | 6.1 / 6.3 / 6.5 |
+  | Game Mode | 81, 61 | 9.8 / 10.3 / 10.8 | 6.1 / 6.3 / 6.6 |
+  | reset play (2401 commits) | 1078, 1053 | 5.8 / 6.4 / 10.2 | 2.4 / 2.6 / 6.4 |
+
+  So a shown frame's drawing is about 3.8 ms shorter in every play, well
+  outside the spread. One guest, one run, on a host at load 16 from
+  other work: a difference under equal load, not product numbers.
+  Handing the frame to the compositor stays about 5.5 ms a frame and is
+  now the larger part.
 - **One graphics queue.** The iGPU driver gives out one at a time, so the
   first stage's two games still draw on the CPU backend, and the launched
   game's plays follow one another on the GPU.

@@ -386,6 +386,12 @@ struct AtriumCommandBuffer {
     /// True if command recording failed (e.g., multiview replay overflow, invalid
     /// viewMask/attachment layers, nested render pass, or invalid event/barrier args).
     recording_error: bool,
+    /// Set with `recording_error` when the recording is over a host limit
+    /// (the blit texel budget): `vkEndCommandBuffer` then answers
+    /// `VK_ERROR_OUT_OF_HOST_MEMORY`, which leaves the device usable.
+    recording_oom: bool,
+    /// Texels this recording's blits touch (`aqueduct_gpu::blit`).
+    blit_texels: u64,
 }
 
 /// Recorded descriptor-set emission slice inside `AtriumCommandBuffer::frame`
@@ -5793,7 +5799,9 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceImageFormatProperties(
     };
     props.max_mip_levels = if is_3d
         || (is_fg
-            && (matches!(format, Fmt::D32_SFLOAT_S8_UINT)
+            // The executor copies stencil at mip 0 only, so no stencil
+            // format offers mips.
+            && (matches!(format, Fmt::D32_SFLOAT_S8_UINT | Fmt::D24_UNORM_S8_UINT | Fmt::D16_UNORM_S8_UINT | Fmt::S8_UINT)
                 || (matches!(format, Fmt::D16_UNORM | Fmt::D32_SFLOAT)
                     && usage.contains(ash::vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT))))
     {
@@ -9369,6 +9377,14 @@ unsafe fn build_tier2_pipeline_blob(
         let ms = unsafe { &*info.p_multisample_state };
         (ms.rasterization_samples.as_raw()).max(1)
     };
+    // A sample count the device does not offer fails pipeline creation,
+    // rather than every submit that draws with it (which would lose the
+    // device). Only 4x is ever offered, and only with CAPS_MSAA_4X.
+    // SAFETY: `dev` borrows a live AtriumDevice, so its handle is live.
+    let msaa = unsafe { device_extended_caps(dev as *const AtriumDevice as VkDevice) }.msaa_4x;
+    if sample_count != 1 && !(sample_count == 4 && msaa) {
+        return None;
+    }
 
     // SAFETY: `info` is live for this call.
     let color_write_enable_mask = unsafe { extract_color_write_enable_mask(info) }.ok()?;
@@ -11062,6 +11078,14 @@ pub unsafe extern "C" fn vkCmdSetPrimitiveTopology(
     ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
     cb.has_ext_dyn_state = true;
+    // Adjacency and patch lists need geometry or tessellation shaders, which
+    // the device does not offer; the executor refuses them, so fail the
+    // command buffer here instead of the device.
+    if topology > ash::vk::PrimitiveTopology::TRIANGLE_FAN.as_raw() as u32 {
+        cb.recording_error = true;
+        cb.recording_oom = true;
+        return;
+    }
     let body = topology.to_le_bytes();
     let _ = cb.frame.push(aqueduct_gpu::opcodes::FrameOp::SetPrimitiveTopology, &body);
     })
@@ -11139,6 +11163,14 @@ pub unsafe extern "C" fn vkCmdSetDepthBounds(
 ) {
     ffi_guard_or((), || {
     let Some(cb) = cmdbuf_recording(command_buffer) else { return };
+    // Depth bounds must lie in [0, 1] (no VK_EXT_depth_range_unrestricted);
+    // a NaN or an infinity is invalid usage the executor refuses, so fail
+    // the command buffer here instead of the device.
+    if !min_depth.is_finite() || !max_depth.is_finite() {
+        cb.recording_error = true;
+        cb.recording_oom = true;
+        return;
+    }
     let mut body = [0u8; 8];
     body[0..4].copy_from_slice(&min_depth.to_le_bytes());
     body[4..8].copy_from_slice(&max_depth.to_le_bytes());
@@ -18004,6 +18036,11 @@ pub unsafe extern "C" fn vkCmdCopyImage(
             regions.push(region);
         }
     }
+    if !msaa_copy_recordable(cb, src_image, dst_image, regions.as_slice()) {
+        cb.recording_error = true;
+        cb.recording_oom = true;
+        return;
+    }
     let _ = cb.frame.push_copy_image(&aqueduct_gpu::CopyImageCmd {
         src_image_id: src_id,
         dst_image_id: dst_id,
@@ -18012,6 +18049,112 @@ pub unsafe extern "C" fn vkCmdCopyImage(
         regions,
     });
     })
+}
+
+/// A `vkCmdCopyImage` the executor can run: any copy between single-sampled
+/// images, and between multisampled ones only a whole-image copy of one
+/// format, size, sample count and usage, one layer and mip (the footprint
+/// byte for byte). Anything else with a multisampled image is refused here,
+/// so `vkEndCommandBuffer` fails rather than the device. Unknown images are
+/// left to the executor.
+fn msaa_copy_recordable(
+    cb: &AtriumCommandBuffer,
+    src_image: u64,
+    dst_image: u64,
+    regions: &[aqueduct_gpu::ImageCopyRegion],
+) -> bool {
+    if cb.device.is_null() {
+        return true;
+    }
+    // SAFETY: `cb.device` is non-null and borrows a live AtriumDevice.
+    let dev = unsafe { &*(cb.device as *const AtriumDevice) };
+    let Ok(imgs) = dev.images.lock() else { return true };
+    let (Some(s), Some(d)) = (imgs.get(&src_image), imgs.get(&dst_image)) else {
+        return true;
+    };
+    if s.samples <= 1 && d.samples <= 1 {
+        return true;
+    }
+    let same = s.samples == d.samples
+        && s.format == d.format
+        && s.usage == d.usage
+        && (s.width, s.height) == (d.width, d.height)
+        && s.array_layers == 1
+        && d.array_layers == 1
+        && s.mip_levels == 1
+        && d.mip_levels == 1;
+    let whole = !regions.is_empty()
+        && regions.iter().all(|r| {
+            r.src_offset == [0, 0, 0]
+                && r.dst_offset == [0, 0, 0]
+                && r.extent[0] == s.width
+                && r.extent[1] == s.height
+        });
+    if !(same && whole) {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            eprintln!(
+                "atrium-vk-icd: vkCmdCopyImage with a multisampled image is offered only whole, between two images alike; \
+                 the command buffer fails with VK_ERROR_OUT_OF_HOST_MEMORY"
+            )
+        });
+    }
+    same && whole
+}
+
+fn log_once_blit(why: &str) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| eprintln!("atrium-vk-icd: vkCmdBlitImage: {why}"));
+}
+
+/// Check one `vkCmdBlitImage` against what the executor will do, before it
+/// is recorded: a format pair Vulkan forbids is invalid usage, so the
+/// command buffer is failed (`vkEndCommandBuffer` answers
+/// `VK_ERROR_OUT_OF_HOST_MEMORY`, `Err(true)`) rather than sent to be
+/// refused at execution, which would lose the device. Returns the texels the
+/// blit costs. An unknown image is left to the executor (`Ok(0)`).
+fn blit_recording_check(
+    cb: &AtriumCommandBuffer,
+    src_image: u64,
+    dst_image: u64,
+    regions: &[ash::vk::ImageBlit],
+    filter: u32,
+) -> Result<u64, bool> {
+    use aqueduct_gpu::blit::{blit_clipped_span, blit_pair_allowed, blit_texel_cost};
+    if cb.device.is_null() {
+        return Ok(0);
+    }
+    // SAFETY: `cb.device` is non-null and borrows a live AtriumDevice.
+    let dev = unsafe { &*(cb.device as *const AtriumDevice) };
+    let Ok(imgs) = dev.images.lock() else { return Ok(0) };
+    let (Some(src), Some(dst)) = (imgs.get(&src_image), imgs.get(&dst_image)) else {
+        return Ok(0);
+    };
+    if !blit_pair_allowed(src.format, dst.format) {
+        log_once_blit(&format!(
+            "VkFormat {} to {} is a pair Vulkan forbids; the command buffer fails with VK_ERROR_OUT_OF_HOST_MEMORY",
+            src.format, dst.format
+        ));
+        return Err(true);
+    }
+    let mut cost = 0u64;
+    for r in regions {
+        let sm = r.src_subresource.mip_level.min(31);
+        let dm = r.dst_subresource.mip_level.min(31);
+        let (sw, sh) = ((src.width >> sm).max(1), (src.height >> sm).max(1));
+        let (dw, dh) = ((dst.width >> dm).max(1), (dst.height >> dm).max(1));
+        let area = blit_clipped_span(r.dst_offsets[0].x, r.dst_offsets[1].x, dw)
+            * blit_clipped_span(r.dst_offsets[0].y, r.dst_offsets[1].y, dh);
+        let (reads, slices) = if src.depth > 1 || dst.depth > 1 {
+            let dz = blit_clipped_span(r.dst_offsets[0].z, r.dst_offsets[1].z, dst.depth.max(1));
+            (if src.depth > 1 { 2 * dz } else { 1 }, dz)
+        } else {
+            let n = u64::from(r.src_subresource.layer_count.min(src.array_layers.max(1)));
+            (n, n)
+        };
+        cost = cost.saturating_add(blit_texel_cost(sw, sh, reads, area, slices, filter == 1));
+    }
+    Ok(cost)
 }
 
 /// `vkCmdBlitImage` — scaled image-to-image copy with filter.
@@ -18044,6 +18187,22 @@ pub unsafe extern "C" fn vkCmdBlitImage(
     }
     if dst_image != 0 {
         residency::push_unique_bounded(&mut cb.referenced_images, dst_image);
+    }
+    // SAFETY: `p_regions` is non-null and holds `region_count` 80-byte `VkImageBlit` structs bounded by `MAX_COPY_REGIONS`.
+    let regions = unsafe { std::slice::from_raw_parts(p_regions as *const ash::vk::ImageBlit, region_count as usize) };
+    match blit_recording_check(cb, src_image, dst_image, regions, filter) {
+        Ok(cost) => cb.blit_texels = cb.blit_texels.saturating_add(cost),
+        Err(oom) => {
+            cb.recording_error = true;
+            cb.recording_oom |= oom;
+            return;
+        }
+    }
+    if cb.blit_texels > aqueduct_gpu::blit::BLIT_TEXEL_BUDGET {
+        log_once_blit("a command buffer's blits are over the texel budget; vkEndCommandBuffer answers VK_ERROR_OUT_OF_HOST_MEMORY");
+        cb.recording_error = true;
+        cb.recording_oom = true;
+        return;
     }
     let src_id = resolve_image(cb, src_image).raw();
     let dst_id = resolve_image(cb, dst_image).raw();
@@ -19368,6 +19527,14 @@ pub unsafe extern "C" fn vkCmdExecuteCommands(
         primary.has_compute_dispatch |= sec.has_compute_dispatch;
         primary.has_device_write_work |= sec.has_device_write_work;
         primary.last_emitted_push_constants = None;
+        // The secondary's blits run in the primary's frame: one budget.
+        primary.blit_texels = primary.blit_texels.saturating_add(sec.blit_texels);
+        if primary.blit_texels > aqueduct_gpu::blit::BLIT_TEXEL_BUDGET {
+            log_once_blit("a command buffer's blits (with its secondaries) are over the texel budget; vkEndCommandBuffer answers VK_ERROR_OUT_OF_HOST_MEMORY");
+            primary.recording_error = true;
+            primary.recording_oom = true;
+            return;
+        }
         let bytes = sec.frame.as_bytes();
         let mut off = 0;
         while off + 8 <= bytes.len() {
@@ -19508,6 +19675,8 @@ pub unsafe extern "C" fn vkAllocateCommandBuffers(
             bound_set_patches: Vec::new(),
             has_ext_dyn_state: false,
             recording_error: false,
+            recording_oom: false,
+            blit_texels: 0,
         });
         let cb_raw = Box::into_raw(cb);
         pool.buffers.push(cb_raw);
@@ -19587,6 +19756,8 @@ pub unsafe extern "C" fn vkBeginCommandBuffer(
     cb.bound_set_patches.clear();
     cb.has_ext_dyn_state = false;
     cb.recording_error = false;
+    cb.recording_oom = false;
+    cb.blit_texels = 0;
     VK_SUCCESS
     })
 }
@@ -19605,6 +19776,9 @@ pub unsafe extern "C" fn vkEndCommandBuffer(
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     let cb = &mut *(command_buffer as *mut AtriumCommandBuffer);
+    if cb.state == CmdBufferState::Recording && cb.recording_oom {
+        return ash::vk::Result::ERROR_OUT_OF_HOST_MEMORY.as_raw();
+    }
     if cb.state != CmdBufferState::Recording || cb.recording_error {
         // Vk spec: vkEndCommandBuffer on a non-Recording buffer is
         // undefined behavior. We return a soft error instead of
@@ -19652,6 +19826,8 @@ pub unsafe extern "C" fn vkResetCommandBuffer(
     cb.bound_set_patches.clear();
     cb.has_ext_dyn_state = false;
     cb.recording_error = false;
+    cb.recording_oom = false;
+    cb.blit_texels = 0;
     VK_SUCCESS
     })
 }
@@ -21978,7 +22154,7 @@ pub unsafe extern "C" fn vkCmdCopyImage2(
     let raw_regions = unsafe {
         std::slice::from_raw_parts(info.p_regions, info.region_count as usize)
     };
-    let regions = raw_regions
+    let regions: Vec<aqueduct_gpu::ImageCopyRegion> = raw_regions
         .iter()
         .map(|r| aqueduct_gpu::ImageCopyRegion {
             src_subresource: aqueduct_gpu::ImageSubresourceLayers {
@@ -21998,6 +22174,11 @@ pub unsafe extern "C" fn vkCmdCopyImage2(
             extent: [r.extent.width, r.extent.height, r.extent.depth],
         })
         .collect();
+    if !msaa_copy_recordable(cb, src_handle, dst_handle, &regions[..]) {
+        cb.recording_error = true;
+        cb.recording_oom = true;
+        return;
+    }
     let _ = cb.frame.push_copy_image(&aqueduct_gpu::CopyImageCmd {
         src_image_id: src_id,
         dst_image_id: dst_id,
@@ -31842,6 +32023,162 @@ devices: Vec::new(),
         let recorded = cmdbuf_recorded_bytes(cb);
         let mut dec = FrameDecoder::new(&recorded);
         assert!(dec.next().unwrap().is_none(), "rejected copy/blit calls must emit no FrameOps");
+
+        // A blit Vulkan forbids, or one over the texel budget, fails the
+        // command buffer with VK_ERROR_OUT_OF_HOST_MEMORY at
+        // vkEndCommandBuffer and sends nothing; the same command buffer
+        // then records an allowed converting blit (the device stays usable).
+        // The test device offers no colour images (checked compute only),
+        // so the images are entered as vkCreateImage would leave them.
+        let next = std::cell::Cell::new(0xb11e_0000u64);
+        let mk = |fmt: vk::Format, side: u32| -> u64 {
+            let h = next.get();
+            next.set(h + 1);
+            // SAFETY: `dev` is a live AtriumDevice.
+            let d = unsafe { &*(dev as *const AtriumDevice) };
+            d.images.lock().unwrap().insert(
+                h,
+                AtriumImage {
+                    width: side,
+                    height: side,
+                    depth: 1,
+                    mip_levels: 1,
+                    array_layers: 1,
+                    samples: 1,
+                    format: fmt.as_raw() as u32,
+                    usage: 0x3,
+                    image_type: 1,
+                    tiling: 0,
+                    wsi: false,
+                    device_dirty: false,
+                    memory: None,
+                    memory_offset: 0,
+                    image_id: None,
+                },
+            );
+            h
+        };
+        let (uint8, unorm8, f32img, srgb) = (
+            mk(vk::Format::R8G8B8A8_UINT, 8),
+            mk(vk::Format::R8G8B8A8_UNORM, 8),
+            mk(vk::Format::R8G8B8A8_UNORM, 8192),
+            mk(vk::Format::R8G8B8A8_SRGB, 8192),
+        );
+        let layers = vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
+        let blit = |sw: i32, dw: i32| vk::ImageBlit {
+            src_subresource: layers,
+            src_offsets: [vk::Offset3D::default(), vk::Offset3D { x: sw, y: sw, z: 1 }],
+            dst_subresource: layers,
+            dst_offsets: [vk::Offset3D::default(), vk::Offset3D { x: dw, y: dw, z: 1 }],
+        };
+        let one = [blit(8, 8)];
+        let big = [blit(8192, 8192)];
+        // SAFETY: `cb` is a live command buffer and every region array is valid.
+        unsafe {
+            assert_eq!(vkBeginCommandBuffer(cb, std::ptr::null()), VK_SUCCESS);
+            vkCmdBlitImage(cb, uint8, 0, unorm8, 0, 1, one.as_ptr().cast(), 0);
+            assert_eq!(vkEndCommandBuffer(cb), vk::Result::ERROR_OUT_OF_HOST_MEMORY.as_raw());
+            assert!(FrameDecoder::new(&cmdbuf_recorded_bytes(cb)).next().unwrap().is_none());
+            // 2^27 texels each (8192² read, 8192² written, nearest): eight
+            // fit the budget, nine do not.
+            assert_eq!(vkBeginCommandBuffer(cb, std::ptr::null()), VK_SUCCESS);
+            for _ in 0..9 {
+                vkCmdBlitImage(cb, f32img, 0, srgb, 0, 1, big.as_ptr().cast(), 0);
+            }
+            assert_eq!(vkEndCommandBuffer(cb), vk::Result::ERROR_OUT_OF_HOST_MEMORY.as_raw());
+            assert_eq!(vkBeginCommandBuffer(cb, std::ptr::null()), VK_SUCCESS);
+            for _ in 0..8 {
+                vkCmdBlitImage(cb, f32img, 0, srgb, 0, 1, big.as_ptr().cast(), 0);
+            }
+            assert_eq!(vkEndCommandBuffer(cb), VK_SUCCESS);
+            let mut n = 0;
+            let rec = cmdbuf_recorded_bytes(cb);
+            let mut dec = FrameDecoder::new(&rec);
+            while let Ok(Some(_)) = dec.next() {
+                n += 1;
+            }
+            assert_eq!(n, 8, "the eight allowed blits are recorded");
+            // A secondary's blits count in the primary that executes it:
+            // one secondary of eight fits, executed twice it does not.
+            let mut sec: VkCommandBuffer = std::ptr::null_mut();
+            let sec_ai = vk::CommandBufferAllocateInfo::default()
+                .command_pool(vk::Handle::from_raw(cpool))
+                .level(vk::CommandBufferLevel::SECONDARY)
+                .command_buffer_count(1);
+            assert_eq!(vkAllocateCommandBuffers(dev, (&sec_ai as *const vk::CommandBufferAllocateInfo).cast(), &mut sec), VK_SUCCESS);
+            assert_eq!(vkBeginCommandBuffer(sec, std::ptr::null()), VK_SUCCESS);
+            for _ in 0..8 {
+                vkCmdBlitImage(sec, f32img, 0, srgb, 0, 1, big.as_ptr().cast(), 0);
+            }
+            assert_eq!(vkEndCommandBuffer(sec), VK_SUCCESS);
+            assert_eq!(vkBeginCommandBuffer(cb, std::ptr::null()), VK_SUCCESS);
+            vkCmdExecuteCommands(cb, 1, &sec);
+            assert_eq!(vkEndCommandBuffer(cb), VK_SUCCESS);
+            assert_eq!(vkBeginCommandBuffer(cb, std::ptr::null()), VK_SUCCESS);
+            vkCmdExecuteCommands(cb, 1, &sec);
+            vkCmdExecuteCommands(cb, 1, &sec);
+            assert_eq!(vkEndCommandBuffer(cb), vk::Result::ERROR_OUT_OF_HOST_MEMORY.as_raw());
+            let d = &*(dev as *const AtriumDevice);
+            for img in [uint8, unorm8, f32img, srgb] {
+                d.images.lock().unwrap().remove(&img);
+            }
+        }
+
+        // Steps the executor would refuse (and so lose the device) fail the
+        // command buffer instead: a multisampled copy that is not whole, a
+        // topology the device does not offer, non-finite depth bounds. A
+        // whole copy between two alike 4x images records.
+        let ms = |side: u32| -> u64 {
+            let h = mk(vk::Format::R8G8B8A8_UNORM, side);
+            // SAFETY: `dev` is a live AtriumDevice.
+            let d = unsafe { &*(dev as *const AtriumDevice) };
+            d.images.lock().unwrap().get_mut(&h).unwrap().samples = 4;
+            h
+        };
+        let (ms_a, ms_b, ms_small) = (ms(64), ms(64), ms(32));
+        let copy = |x: i32, w: u32| aqueduct_gpu::ImageCopyRegion {
+            src_subresource: aqueduct_gpu::ImageSubresourceLayers { aspect_mask: 1, mip_level: 0, base_array_layer: 0, layer_count: 1 },
+            src_offset: [x, 0, 0],
+            dst_subresource: aqueduct_gpu::ImageSubresourceLayers { aspect_mask: 1, mip_level: 0, base_array_layer: 0, layer_count: 1 },
+            dst_offset: [x, 0, 0],
+            extent: [w, 64, 1],
+        };
+        let raw = |r: aqueduct_gpu::ImageCopyRegion| -> [u8; 68] {
+            let mut b = [0u8; 68];
+            b.copy_from_slice(&r.to_bytes());
+            b
+        };
+        let whole = [raw(copy(0, 64))];
+        let part = [raw(copy(16, 32))];
+        // SAFETY: `cb` is a live command buffer and every region array is valid.
+        unsafe {
+            for (src, dst, region, ok) in [
+                (ms_a, ms_b, whole.as_ptr(), true),
+                (ms_a, ms_b, part.as_ptr(), false),
+                (ms_a, ms_small, whole.as_ptr(), false),
+            ] {
+                assert_eq!(vkBeginCommandBuffer(cb, std::ptr::null()), VK_SUCCESS);
+                vkCmdCopyImage(cb, src, 6, dst, 7, 1, region.cast());
+                let want = if ok { VK_SUCCESS } else { vk::Result::ERROR_OUT_OF_HOST_MEMORY.as_raw() };
+                assert_eq!(vkEndCommandBuffer(cb), want, "multisampled copy, whole: {ok}");
+            }
+            assert_eq!(vkBeginCommandBuffer(cb, std::ptr::null()), VK_SUCCESS);
+            vkCmdSetPrimitiveTopology(cb, vk::PrimitiveTopology::TRIANGLE_FAN.as_raw() as u32);
+            assert_eq!(vkEndCommandBuffer(cb), VK_SUCCESS);
+            assert_eq!(vkBeginCommandBuffer(cb, std::ptr::null()), VK_SUCCESS);
+            vkCmdSetPrimitiveTopology(cb, vk::PrimitiveTopology::LINE_LIST_WITH_ADJACENCY.as_raw() as u32);
+            assert_eq!(vkEndCommandBuffer(cb), vk::Result::ERROR_OUT_OF_HOST_MEMORY.as_raw());
+            assert_eq!(vkBeginCommandBuffer(cb, std::ptr::null()), VK_SUCCESS);
+            vkCmdSetDepthBounds(cb, 0.0, f32::NAN);
+            assert_eq!(vkEndCommandBuffer(cb), vk::Result::ERROR_OUT_OF_HOST_MEMORY.as_raw());
+            assert_eq!(vkBeginCommandBuffer(cb, std::ptr::null()), VK_SUCCESS);
+            vkCmdSetDepthBounds(cb, 0.0, 1.0);
+            assert_eq!(vkEndCommandBuffer(cb), VK_SUCCESS);
+            let d = &*(dev as *const AtriumDevice);
+            for img in [ms_a, ms_b, ms_small] {
+                d.images.lock().unwrap().remove(&img);
+            }
+        }
 
         // MEDIUM-3: cyclic pNext rejected by vkCreateImageView and vkCreateSampler.
         let mut cyc_view = vk::ImageViewUsageCreateInfo::default();

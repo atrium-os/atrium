@@ -28,7 +28,9 @@ layout(location = 1) in vec2 st;
 layout(location = 0) out vec4 colour;
 // x: the placement, counted from one so that zero is the environment.
 // y: the bits of the distance from the eye.
-layout(location = 1) out uvec2 visibility;
+layout(location = 2) out uvec2 visibility;
+// The colour again as it is shown: clamped, sRGB-encoded, opaque.
+layout(location = 1) out vec4 shown;
 void main() {
     // The triangle's own normal, turned to face the eye: surfaces have two
     // sides and are shaded flat, as the reference shades them.
@@ -45,6 +47,10 @@ void main() {
             light += f.sun_irradiance.rgb * cosine;
         }
     }
-    colour = vec4(d.reflectance * textureLod(base, st, 0.0).rgb * light, 1.0);
+    vec4 lit = vec4(d.reflectance * textureLod(base, st, 0.0).rgb * light, 1.0);
+    colour = lit;
     visibility = uvec2(d.id, floatBitsToUint(length(rel)));
+    vec3 c = clamp(lit.rgb, 0.0, 1.0);
+    vec3 curve = 1.055 * pow(max(c, vec3(1e-6)), vec3(1.0 / 2.4)) - 0.055;
+    shown = vec4(mix(12.92 * c, curve, step(vec3(0.0031308), c)), 1.0);
 }

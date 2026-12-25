@@ -260,6 +260,10 @@ pub struct Pending {
     /// The call was `ReplyRecv` and its answer was delivered: an
     /// error after that is the receive half's.
     replied: bool,
+    /// The answer of such a `ReplyRecv` went without what it carried
+    /// (the caller could not take it): the receive half was not
+    /// made, and the status says so ([`columen_abi::CAPS_KEPT`]).
+    kept: bool,
     /// What the receive half of such a `ReplyRecv` was refused for.
     /// The call itself is not refused: the answer went, and what it
     /// took from threads on other cores is told to them like any
@@ -757,7 +761,12 @@ fn make<M: Mem, H: Enters>(
     hw: &mut H,
     r: &Registers,
     other: &mut impl FnMut(&Kernel<M>, &Registers) -> bool,
-    (unknown, yields, replied, late): (&mut Option<u64>, &mut bool, &mut bool, &mut Option<Error>),
+    (unknown, yields, (replied, kept), late): (
+        &mut Option<u64>,
+        &mut bool,
+        (&mut bool, &mut bool),
+        &mut Option<Error>,
+    ),
     stands: impl FnOnce(&mut H, u16) -> bool,
     word: &mut Option<u64>,
 ) -> Result<Progress, Stop> {
@@ -901,7 +910,16 @@ fn make<M: Mem, H: Enters>(
             // request died does not have to notice (C-L-6). Any
             // other error is the thread's own and refuses the whole.
             match k.reply(reply, items, Some(message), Some(thread)) {
-                Ok(_) => *replied = true,
+                Ok(columen_core::Answered::Whole) => *replied = true,
+                // The caller could not take the answer as sent and
+                // was let go with the reason: what the answer named
+                // is the server's still, and the server is told
+                // before it receives again (C-IPC-4).
+                Ok(columen_core::Answered::WithoutCapabilities) => {
+                    *replied = true;
+                    *kept = true;
+                    return Ok(Progress::Done);
+                }
                 Err(Stop::Refused(Error::ReplyUsed)) => {}
                 Err(e) => return Err(e),
             }
@@ -1032,6 +1050,7 @@ pub fn entered<M: Mem, H: Enters>(
     };
     let mut judged = Trapped::Call;
     let (mut unknown, mut yields, mut replied, mut late) = (None, false, false, None);
+    let mut kept = false;
     let mut word = None;
     // Unsettled: the answer is written below while the registers of
     // the thread that called are still on the core, and only then
@@ -1044,7 +1063,12 @@ pub fn entered<M: Mem, H: Enters>(
                 hw,
                 &registers,
                 &mut other,
-                (&mut unknown, &mut yields, &mut replied, &mut late),
+                (
+                    &mut unknown,
+                    &mut yields,
+                    (&mut replied, &mut kept),
+                    &mut late,
+                ),
                 |hw: &mut H, group| hw.path_stands(group),
                 &mut word,
             ),
@@ -1062,6 +1086,7 @@ pub fn entered<M: Mem, H: Enters>(
         unknown,
         yields,
         replied,
+        kept,
         late,
         word,
     };
@@ -1176,6 +1201,7 @@ fn answer<M: Mem, H: Enters>(
         unknown,
         yields,
         replied,
+        kept,
         late,
         word,
     } = pending;
@@ -1205,6 +1231,12 @@ fn answer<M: Mem, H: Enters>(
     let status = match (status, replied) {
         (0, _) | (_, false) => status,
         (_, true) => status | columen_abi::REPLIED,
+    };
+    // And one whose answer went without what it carried, with no
+    // receive made, says that: no error, both bits.
+    let status = match (status, kept) {
+        (0, true) => columen_abi::REPLIED | columen_abi::CAPS_KEPT,
+        _ => status,
     };
     // The answer goes where the thread's registers are: on the
     // core still, whether or not the thread still runs, since the

@@ -1713,12 +1713,58 @@ downscale counts 2^29. The destination buffer is taken with `try_reserve`,
 so an allocation that fails is an error, not an abort. The blit runs in the
 client's own executor process, under its jail's `memoryuse` (1 GiB) and
 `pcpu` (100) limits from the executor bundle's `[resources]`
-(`require_memory_limit`); it takes no lock shared with another client. A
-refused blit fails that `vkQueueSubmit` with `VK_ERROR_DEVICE_LOST` (the
-ICD's answer to any executor refusal of a checked submit); the device is
-not marked lost for later submits. Depth + stencil formats no longer
+(`require_memory_limit`); it takes no lock shared with another client.
+
+The Vulkan driver checks both rules while recording (`aqueduct_gpu::blit`,
+shared with the executor): a pair Vulkan forbids, or a command buffer whose
+blits pass the budget, records nothing more and `vkEndCommandBuffer`
+answers `VK_ERROR_OUT_OF_HOST_MEMORY` (logged once by name); the device
+stays usable and the command buffer can be begun again. The budget is per
+command buffer, as the executor's is per frame: the driver sends each
+command buffer of a `vkQueueSubmit` (and each resubmission) as its own
+frame, and a secondary's blits are added to the primary that executes it.
+The executor keeps
+both checks as the backstop for a client that skips the driver. Any submit
+the executor refuses is answered `VK_ERROR_DEVICE_LOST` by the driver,
+which Vulkan makes final, so the session then refuses every later submit
+of that client too ("device lost: an earlier submit was refused";
+`session::tests::a_refused_submit_loses_the_device_for_every_later_submit`).
+Depth + stencil formats no longer
 advertise `BLIT_SRC`/`BLIT_DST` (Vulkan requires neither): the blit has no
 aspect and carries the depth plane only.
+
+Six other executor refusals could be reached by work Vulkan allows (or by
+invalid work the driver can catch), and each lost the device. Each is now
+refused where the app can see it, or no longer refused:
+
+- A pipeline whose `rasterizationSamples` the device does not offer (only
+  4x, only with `CAPS_MSAA_4X`) fails `vkCreateGraphicsPipelines`, not the
+  submit that draws with it in a single-sample pass.
+- `vkCmdCopyImage` with a multisampled image runs when it copies the whole
+  of one 4x image to another alike (format, size, usage, one mip and
+  layer): the executor copies the footprint byte for byte
+  (`msaa_whole_copy`). Any other multisampled copy fails the command buffer
+  while recording (`msaa_copy_recordable`). Buffer copies with a
+  multisampled image are invalid in Vulkan and stay refused.
+- No stencil format offers mips (`max_mip_levels` 1 for D16S8, D24S8, D32S8
+  and S8), since the executor copies stencil at mip 0 only.
+- `vkCmdSetPrimitiveTopology` with an adjacency or patch list (they need
+  geometry or tessellation shaders, which are not offered) fails the
+  command buffer while recording; pipelines with them already failed
+  creation.
+- Blend constants and depth bias have no range in Vulkan: a NaN reaches the
+  register as 0 and an infinity as the largest finite float of its sign
+  (`finite_reg`), dynamic and pipeline state alike. Depth bounds must lie in
+  [0, 1]: a non-finite `vkCmdSetDepthBounds` fails the command buffer.
+- A tiled or DCC single-sample image always has a plane format the host
+  upload and readback know (colour tiles only at 4 and 8 bytes a pixel,
+  every depth format is listed), so their "format unsupported" refusals
+  are not reachable from a valid app; the multisampled ones are reached
+  only by the copies above, which are now refused while recording.
+
+Each recording refusal answers `VK_ERROR_OUT_OF_HOST_MEMORY` from
+`vkEndCommandBuffer`, as the blit's do (test in
+`wave5_security_regressions_bounds_leak_rollback_pnext_and_caps`).
 
 #### Pages are mapped NC: the depth test was non-deterministic under UC
 
@@ -1843,3 +1889,73 @@ saw none of A's dirty fill before the queue reset and all of it after.)
 The next case, the real negative control: A keeps an IB running on a
 second queue that holds lines of P while P is freed and given to B.
 
+
+#### HTILE for depth images (2026-12-25, behind `ATRIUM_RDNA2_HTILE=1`)
+
+A depth image may get a TC-compatible HTILE, the layout radv uses on gfx1036.
+That lets a fast clear write 8 KiB per 512x256 pixels instead of every texel,
+and lets the DB keep tiles compressed. Ludus's 4096² shadow map is cleared in
+full every frame. The switch defaults off until a guest run checks it.
+
+- **Which images.** gfx1036 only, and only when the driver reports
+  `FEAT_CACHE_ISOLATED`: the host writes HTILE words through its mapping,
+  which the GPU sees only because the kernel invalidates GL2 before every
+  client IB. D32 or D16 without stencil, at least 8x8 pixels as radv, with
+  one sample, one mip and one layer, `SW_64KB_Z_X`, and no DCC. Usage must be depth
+  attachment, plus at most sampled, transient and input attachment, so no
+  transfer, storage or host access ever reads or writes the texels behind
+  the DB's back.
+- **Where it lives.** The HTILE is in its own BO (`DirectTarget::htile`), so
+  an image aliasing the memory can only leave it stale, which Vulkan already
+  calls undefined. It starts with every word expanded (`0xfffc000f`), so the
+  texels hold the depth.
+- **Registers.** `atrium-rdna4-cmd` `graphics/gfx10.rs` writes them, checked
+  against radv's dump of a 4096² D32 shadow map: `DB_Z_INFO`
+  (`DECOMPRESS_ON_N_ZPLANES` 5, `TILE_SURFACE_ENABLE`, `ZRANGE_PRECISION` 0
+  only after a fast clear to 0.0), `DB_HTILE_SURFACE` (`FULL_CACHE`,
+  `PIPE_ALIGNED`), `DB_HTILE_DATA_BASE` and `_HI`, `DB_DEPTH_CLEAR`, and
+  `DB_RENDER_CONTROL.STENCIL_COMPRESS_DISABLE`. `FLUSH_AND_INV_DB_META` is
+  sent before the pass and with the DB flush after it.
+- **Sampling.** A sampled view's descriptor gets `COMPRESSION_EN`,
+  `META_PIPE_ALIGNED` and the HTILE address (`gfx10_set_htile_meta`, the same
+  words as radv's descriptor). A storage view of such an image is refused.
+- **Size.** `gfx10_htile_bytes` is 8 KiB per started 512x256 pixels, at
+  8 KiB alignment. It matches radv's (addrlib's pipe-aligned Gfx10 HTILE)
+  size at 22 sizes, including ones that end mid-block (65x33, 1921x1081,
+  2049x1023), thin ones (4096x1, 1x4096) and 8x8. The test lists them.
+- **Clears.** A whole-image clear to 0.0 or 1.0 fills the HTILE with the
+  clear word and leaves the texels alone. Any other whole-image value fills
+  the texels and expands the HTILE. The fill (`RenderPassBuilder::htile_fill`)
+  first has the DB write back and drop its metadata lines, after a
+  `PS_PARTIAL_FLUSH`. Its `DMA_DATA` has `CP_SYNC`, `acquire_all` follows,
+  and the pass begins with another `FLUSH_AND_INV_DB_META`.
+  A whole-image `vkCmdClearAttachments` does the same on the host after the
+  work before it has landed.
+- **Part clears.** A load-op clear of a part render area, or a
+  `vkCmdClearAttachments` rect, goes through the DB, as radv does. Tiles at
+  the rect's edge may hold compressed data a fill can't see. The executor
+  (`htile_db_clear`) submits a depth-only pass at once: the fast-clear
+  triangle with the test `ALWAYS`, writes on and the scissor on the rect.
+  `DepthHtile::decompress` (`DB_RENDER_CONTROL.DEPTH_COMPRESS_DISABLE`, radv's
+  expand) is in the builder for a reader that doesn't know HTILE, but no
+  eligible image has one.
+- **To shader reads.** The end of a pass with HTILE flushes the DB, then
+  `FLUSH_AND_INV_DB_META`, then `CACHE_FLUSH_AND_INV` and `acquire_all`
+  (GL0, GL1 and GL2 invalidated), and the next IB starts with the kernel's
+  acquire. Input attachments get their descriptors from the same lookup as
+  sampled images, HTILE included.
+- **Lifetime.** Every submit waits on its own fence, so when an image is
+  destroyed no submit still uses its HTILE BO, which goes with it.
+- **Accepted.** A GPU reset in the middle of a pass can leave the texels and
+  the HTILE out of step. The result is wrong depth in that client's own image
+  only, and the next clear rights it.
+- **Check.** `loader_graphics_htile_sample` clears a 1000x600 D32 image
+  (whose size is not a multiple of the metablock), draws 200 rectangles at
+  distinct depths and samples every pixel as bits. It has six cases: fast
+  clears to 1.0 and 0.0, a clear to 0.5, a whole-image
+  `vkCmdClearAttachments`, a `vkCmdClearAttachments` rect after half the
+  rectangles, and a second pass with a part render area. On RADV (the R9700)
+  every case is exact, with hashes `ca2ff2593315b764`, `bc411d71f551daa2`,
+  `96a6f076bfba3013`, `bc411d71f551daa2`, `d7169d33a7ed4755` and
+  `aeabbd2f60431a79`. The iGPU run has to give the same hashes with the
+  switch off and on, and `loader_graphics_depth_order` has to stay exact.

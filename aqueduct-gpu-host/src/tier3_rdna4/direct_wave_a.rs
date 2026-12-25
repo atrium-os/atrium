@@ -212,19 +212,27 @@ pub(crate) fn depth_bias_representation_from_u8(rep: u8) -> DepthBiasRepresentat
     }
 }
 
+/// A float an app may legally pass as a blend constant or depth bias, made
+/// finite for the hardware register: NaN is 0, an infinity the largest
+/// finite value of its sign. (Vulkan puts no range on these, so refusing
+/// them would fail valid work.)
+pub(crate) fn finite_reg(v: f32) -> f32 {
+    if v.is_nan() {
+        0.0
+    } else if v.is_infinite() {
+        f32::MAX.copysign(v)
+    } else {
+        v
+    }
+}
+
 pub(crate) fn depth_bias_from_raster(
     r: &aqueduct_gpu::Tier2RasterState,
 ) -> Result<DepthBiasState, String> {
-    if !r.depth_bias_constant_factor.is_finite()
-        || !r.depth_bias_clamp.is_finite()
-        || !r.depth_bias_slope_factor.is_finite()
-    {
-        return Err("non-finite depth_bias state".into());
-    }
     Ok(DepthBiasState {
-        constant_factor: r.depth_bias_constant_factor,
-        clamp: r.depth_bias_clamp,
-        slope_factor: r.depth_bias_slope_factor,
+        constant_factor: finite_reg(r.depth_bias_constant_factor),
+        clamp: finite_reg(r.depth_bias_clamp),
+        slope_factor: finite_reg(r.depth_bias_slope_factor),
         representation: depth_bias_representation_from_u8(r.depth_bias_representation),
         exact: r.depth_bias_exact,
     })
@@ -1341,6 +1349,8 @@ pub(crate) struct ImageDescSource {
     pub samples: u8,
     pub dcc: bool,
     pub swizzle_override: Option<[atrium_rdna4_cmd::descriptors::ChannelSwizzle; 4]>,
+    /// The depth image's HTILE (gfx1036), for its sampled descriptors.
+    pub htile_va: Option<u64>,
 }
 
 /// Metadata required to build a 4-dword BVH8 `SQ_IMG_RSRC`.
@@ -1431,6 +1441,7 @@ fn resolve_texel_buffer_desc_source(
         samples: 1,
         dcc: false,
         swizzle_override: None,
+        htile_va: None,
     })
 }
 
@@ -1755,6 +1766,7 @@ pub(crate) fn pack_full_descriptor_table_with_arrays(
             samples: info.samples,
             dcc: info.dcc,
             swizzle_override: info.swizzle_override,
+            htile_va: info.htile_va,
         })
         .map_err(|e| e.to_string())?;
         tb.set_image(idx, desc).map_err(|e| e.to_string())?;
@@ -1884,6 +1896,7 @@ pub(crate) fn pack_full_descriptor_table_with_arrays(
                                 samples: info.samples,
                                 dcc: info.dcc,
                                 swizzle_override: info.swizzle_override,
+                                htile_va: info.htile_va,
                             })
                             .map_err(|e| e.to_string())?;
                             for (dw_i, dw) in desc.iter().enumerate() {
@@ -1916,6 +1929,7 @@ pub(crate) fn pack_full_descriptor_table_with_arrays(
                                 samples: info.samples,
                                 dcc: info.dcc,
                                 swizzle_override: info.swizzle_override,
+                                htile_va: info.htile_va,
                             })
                             .map_err(|e| e.to_string())?;
                             for (dw_i, dw) in desc.iter().enumerate() {
@@ -1945,6 +1959,7 @@ pub(crate) fn pack_full_descriptor_table_with_arrays(
                                 samples: info.samples,
                                 dcc: info.dcc,
                                 swizzle_override: info.swizzle_override,
+                                htile_va: info.htile_va,
                             })
                             .map_err(|e| e.to_string())?;
                             for (dw_i, dw) in desc.iter().enumerate() {
@@ -1971,6 +1986,7 @@ pub(crate) fn pack_full_descriptor_table_with_arrays(
                                 samples: info.samples,
                                 dcc: info.dcc,
                                 swizzle_override: info.swizzle_override,
+                                htile_va: info.htile_va,
                             })
                             .map_err(|e| e.to_string())?;
                             for (dw_i, dw) in desc.iter().enumerate() {
@@ -2019,6 +2035,7 @@ pub(crate) fn pack_full_descriptor_table_with_arrays(
                                 samples: info.samples,
                                 dcc: info.dcc,
                                 swizzle_override: info.swizzle_override,
+                                htile_va: info.htile_va,
                             })
                             .map_err(|e| e.to_string())?;
                             for (dw_i, dw) in img_desc.iter().enumerate() {
@@ -2703,9 +2720,6 @@ fn build_graphics_pipeline_state_with_kill_opt(
         }
     };
 
-    if !state.blend_constants.iter().all(|c| c.is_finite()) {
-        return Err("non-finite blend_constants".into());
-    }
     let mut gfx_state = GraphicsPipelineState {
         vs_va: 0,
         ps_va,
@@ -2740,7 +2754,7 @@ fn build_graphics_pipeline_state_with_kill_opt(
         rasterizer,
         depth_stencil: ds,
         blend_attachments,
-        blend_constants: state.blend_constants,
+        blend_constants: state.blend_constants.map(finite_reg),
         logic_op_enable: state.logic_op_enable,
         logic_op: map_logic_op(state.logic_op),
         sample_count,
@@ -3794,17 +3808,12 @@ pub(crate) fn blit_conversion(src: DirectImageKind, dst: DirectImageKind) -> Res
     }
 }
 
-/// The most texels one submit's blits may touch on the CPU: every source
-/// texel read, plus each destination texel written (four for a linear
-/// filter, which reads four source texels a texel). 2^30: a full mip chain
-/// of an 8192x8192 image built by linear blits in one submit counts about
-/// 1.8 x 10^8 (a sixth of it), a 3840x2160 full-screen linear blit
-/// 4 x 10^7, one 16384x16384 linear 2:1 downscale 2^29.
-pub(crate) const BLIT_TEXEL_BUDGET: u64 = 1 << 30;
+pub(crate) use aqueduct_gpu::blit::BLIT_TEXEL_BUDGET;
 
 /// Charge `src_reads` whole `sw`x`sh` source reads and `dst_slices` slices
 /// of `reg`'s destination rectangle (clipped to `dw_img`x`dh_img`) to
-/// `used`; fail the submit past [`BLIT_TEXEL_BUDGET`].
+/// `used`; fail past [`BLIT_TEXEL_BUDGET`] (the Vulkan driver refuses such a
+/// command buffer at `vkEndCommandBuffer`; this is the backstop).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn charge_blit_budget(
     used: &mut u64,
@@ -3817,17 +3826,10 @@ pub(crate) fn charge_blit_budget(
     dst_slices: u64,
     filter: u32,
 ) -> Result<(), String> {
-    let span = |a: i32, b: i32, max: u32| -> u64 {
-        let lo = a.min(b).max(0) as u32;
-        let hi = a.max(b).max(0) as u32;
-        u64::from(hi.min(max).saturating_sub(lo.min(max)))
-    };
-    let dst = span(reg.dst_bounds[0], reg.dst_bounds[2], dw_img) * span(reg.dst_bounds[1], reg.dst_bounds[3], dh_img);
-    let weight = if filter == 1 { 4 } else { 1 };
-    let cost = (u64::from(sw) * u64::from(sh))
-        .saturating_mul(src_reads)
-        .saturating_add(dst.saturating_mul(dst_slices).saturating_mul(weight));
-    *used = used.saturating_add(cost);
+    use aqueduct_gpu::blit::{blit_clipped_span, blit_texel_cost};
+    let dst = blit_clipped_span(reg.dst_bounds[0], reg.dst_bounds[2], dw_img)
+        * blit_clipped_span(reg.dst_bounds[1], reg.dst_bounds[3], dh_img);
+    *used = used.saturating_add(blit_texel_cost(sw, sh, src_reads, dst, dst_slices, filter == 1));
     if *used > BLIT_TEXEL_BUDGET {
         return Err(format!("Blit work in one submit is over {BLIT_TEXEL_BUDGET} texels"));
     }
@@ -6327,6 +6329,7 @@ mod tests {
                 samples: 1,
                 dcc: false,
                 swizzle_override: None,
+                htile_va: None,
             },
         )
         .unwrap();
@@ -6720,6 +6723,7 @@ mod tests {
             samples: 1,
             dcc: false,
             swizzle_override: None,
+            htile_va: None,
         })
         .expect("3D depth=1 Tex3D descriptor accepts 128B linear pitch");
         assert_eq!(desc[4] & 0x3fff, 0);

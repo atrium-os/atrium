@@ -10,7 +10,7 @@
 //! than encoded with a guessed layout.
 
 use super::{
-    ImageDescParams, ImageFormat, ImageViewType, SamplerDescParams, IMAGE_ALIGN_BYTES,
+    ImageDescParams, ImageFormat, ImageUsage, ImageViewType, SamplerDescParams, IMAGE_ALIGN_BYTES,
     MAX_IMAGE_DIM, SW_MODE_64KB_2D, SW_MODE_GFX10_64KB_R_X, SW_MODE_LINEAR, TILED_64KB_ALIGN_BYTES, VA_LIMIT,
 };
 
@@ -18,6 +18,50 @@ use super::{
 pub const GFX10_SW_MODE_64KB_Z_X: u32 = 24;
 /// `SW_64KB_R_X`, the colour swizzle radv uses for gfx1036 render targets.
 pub const GFX10_SW_MODE_64KB_R_X: u32 = 27;
+/// HTILE for a single-sample, single-mip, single-layer `SW_64KB_Z_X` depth
+/// image without stencil, as radv makes it TC-compatible on gfx1036 (the
+/// texture unit reads it, so a sampled shadow map needs no decompress).
+/// Its base alignment and metablock: 8 KiB covering 512x256 pixels
+/// (addrlib `Gfx10Lib::HwlComputeHtileInfo` with 4 pipes, checked against
+/// radv's image dump at 64, 100, 1000, 2048, 3000, 4096 and 4097 square).
+pub const GFX10_HTILE_ALIGN: u64 = 8192;
+/// The HTILE word for a tile whose depth is in the texels (`ZMASK` 0xf,
+/// the full Z range): radv's initial value, and what a tile must hold after
+/// anything but the DB writes its texels.
+pub const GFX10_HTILE_EXPANDED: u32 = 0xfffc_000f;
+
+/// HTILE bytes for a `width` x `height` depth image (see [`GFX10_HTILE_ALIGN`]).
+pub fn gfx10_htile_bytes(width: u32, height: u32) -> u64 {
+    u64::from(width.div_ceil(512)) * u64::from(height.div_ceil(256)) * GFX10_HTILE_ALIGN
+}
+
+/// The HTILE word of a fast depth clear (`HTILE_Z_CLEAR_REG`: `ZMASK` 0,
+/// min and max Z the 14-bit clear value). radv clears this way only to 0.0
+/// and 1.0 on a TC-compatible HTILE, since the texture unit returns the
+/// 14-bit value for a cleared tile; `None` for anything else.
+pub fn gfx10_htile_clear_word(depth: f32) -> Option<u32> {
+    let z = if depth == 0.0 {
+        0
+    } else if depth == 1.0 {
+        0x3fff
+    } else {
+        return None;
+    };
+    Some(z << 18 | z << 4)
+}
+
+/// Point a sampled depth descriptor at its HTILE (`ac_set_mutable_tex_desc_fields`
+/// for gfx10-11: `COMPRESSION_EN`, `META_PIPE_ALIGNED`, the metadata address in
+/// `WORD6[31:24]` and `WORD7`).
+pub fn gfx10_set_htile_meta(desc: &mut [u32; 8], htile_va: u64) -> Result<(), &'static str> {
+    if htile_va == 0 || htile_va % GFX10_HTILE_ALIGN != 0 || htile_va >= VA_LIMIT {
+        return Err("an RDNA2 HTILE address must be 8 KiB aligned and below the VA limit");
+    }
+    desc[6] = (desc[6] & 0x00ff_ffff) | 1 << 21 | 1 << 19 | ((htile_va >> 8) as u32 & 0xff) << 24;
+    desc[7] = (htile_va >> 16) as u32;
+    Ok(())
+}
+
 /// `SQ_RSRC_IMG_2D`, `_CUBE`, `_2D_ARRAY`.
 const TYPE_2D: u32 = 9;
 const TYPE_CUBE: u32 = 11;
@@ -261,7 +305,15 @@ pub fn build_image_descriptor_gfx10(p: &ImageDescParams) -> Result<[u32; 8], &'s
     };
     // MAX_MIP[7:4] | PERF_MOD[22:20]=4
     let word5 = ((p.mip_levels - 1) & 0xf) << 4 | 4 << 20;
-    Ok([word0, word1, word2, word3, word4, word5, 0, 0])
+    let mut d = [word0, word1, word2, word3, word4, word5, 0, 0];
+    if let Some(htile_va) = p.htile_va {
+        // Only the texture unit reads HTILE; a storage write would bypass it.
+        if p.usage != ImageUsage::Sampled || p.samples != 1 || p.mip_levels != 1 {
+            return Err("an HTILE descriptor is for a sampled single-sample, single-mip depth image");
+        }
+        gfx10_set_htile_meta(&mut d, htile_va)?;
+    }
+    Ok(d)
 }
 
 /// Build a 4-dword GFX10.3 `SQ_IMG_SAMP` descriptor. Words 0, 2 and 3 have
@@ -318,6 +370,79 @@ mod tests {
             ..ImageDescParams::default()
         })
         .is_err());
+    }
+
+    #[test]
+    fn htile_matches_radv_on_gfx1036() {
+        // radv's image dump (RADV_DEBUG=img, raphael_mendocino drm-shim).
+        for (n, bytes) in [
+            (64, 8192),
+            (100, 8192),
+            (1000, 65536),
+            (2048, 262_144),
+            (3000, 589_824),
+            (4096, 1_048_576),
+            (4097, 1_253_376),
+        ] {
+            assert_eq!(gfx10_htile_bytes(n, n), bytes, "{n}x{n}");
+        }
+        // radv's sizes for images that end mid-metablock, thin and tiny
+        // ones (RADV_DEBUG=img, raphael_mendocino; radv gives 1x1 none).
+        for (w, h, bytes) in [
+            (8, 8, 8192),
+            (65, 33, 8192),
+            (257, 129, 8192),
+            (512, 256, 8192),
+            (513, 256, 16_384),
+            (512, 257, 16_384),
+            (640, 360, 32_768),
+            (1000, 600, 49_152),
+            (1920, 1080, 163_840),
+            (1921, 1081, 163_840),
+            (2049, 1023, 163_840),
+            (2048, 16, 32_768),
+            (16, 2048, 65_536),
+            (4096, 1, 65_536),
+            (1, 4096, 131_072),
+            (300, 4000, 131_072),
+            (4000, 300, 131_072),
+            (3840, 2160, 589_824),
+        ] {
+            assert_eq!(gfx10_htile_bytes(w, h), bytes, "{w}x{h}");
+        }
+        // radv's DB clears for 1.0 and 0.0 (COMPUTE_USER_DATA_5 of its fill).
+        assert_eq!(gfx10_htile_clear_word(1.0), Some(0xffff_fff0));
+        assert_eq!(gfx10_htile_clear_word(0.0), Some(0));
+        assert_eq!(gfx10_htile_clear_word(0.5), None);
+        // radv's sampled descriptor of a 4096x4096 D32 image at
+        // 0x8001_0020_0000 with its HTILE 64 MiB on.
+        let mut d = build_image_descriptor_gfx10(&ImageDescParams {
+            va: 0x8001_0020_0000,
+            width: 4096,
+            height: 4096,
+            format: ImageFormat::D32Sfloat,
+            sw_mode: SW_MODE_64KB_2D,
+            ..ImageDescParams::default()
+        })
+        .unwrap();
+        gfx10_set_htile_meta(&mut d, 0x8001_0420_0000).unwrap();
+        // The same through `htile_va`, and refused for a storage view.
+        let p = ImageDescParams {
+            va: 0x8001_0020_0000,
+            width: 4096,
+            height: 4096,
+            format: ImageFormat::D32Sfloat,
+            sw_mode: SW_MODE_64KB_2D,
+            htile_va: Some(0x8001_0420_0000),
+            ..ImageDescParams::default()
+        };
+        assert_eq!(build_image_descriptor_gfx10(&p).unwrap(), d);
+        assert!(build_image_descriptor_gfx10(&ImageDescParams { usage: ImageUsage::Storage, ..p }).is_err());
+        assert!(super::super::build_image_descriptor(&p).is_err());
+        assert_eq!(d[0], 0x0100_2000);
+        assert_eq!(d[6], 0x0028_0000);
+        assert_eq!(d[7], 0x8001_0420);
+        assert!(gfx10_set_htile_meta(&mut d, 0x8001_0420_1000).is_err());
     }
 
     #[test]

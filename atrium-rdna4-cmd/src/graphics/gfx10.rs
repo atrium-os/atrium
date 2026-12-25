@@ -180,7 +180,19 @@ impl RenderPassBuilder {
                 return Err("RDNA2 linear colour attachments need a pitch of width * bpp rounded up to 256 bytes");
             }
         }
+        let htile = self.next_depth_htile.take();
+        if htile.is_some()
+            && !desc.depth_stencil.is_some_and(|d| !d.format.has_stencil() && d.sample_count == 1)
+        {
+            return Err("RDNA2 HTILE needs a single-sample depth target without stencil");
+        }
         self.gfx10_preamble();
+        self.depth_htile_bound = htile.is_some();
+        if htile.is_some() {
+            // Whatever wrote the HTILE (a clear or init fill) went through
+            // GL2; the DB's metadata cache must not keep older words.
+            self.g.packet(op::EVENT_WRITE, &[44]); // FLUSH_AND_INV_DB_META
+        }
         self.depth_format = desc.depth_stencil.map(|d| d.format);
         self.last_negative_one_to_one = false;
         self.last_z_clamp_viewport = true;
@@ -212,20 +224,35 @@ impl RenderPassBuilder {
         }
         match &desc.depth_stencil {
             // SW_64KB_Z_X (the depth layout radv picks on gfx1036; its 64 KiB
-            // blocks have the GFX12 SW_64KB_2D footprint), no HTILE.
+            // blocks have the GFX12 SW_64KB_2D footprint), with or without
+            // a TC-compatible HTILE.
             Some(ds) => {
                 const SW_64KB_Z_X: u32 = 24;
                 let stencil = ds.stencil_read_va.zip(ds.stencil_write_va);
                 // STENCIL_READ_ONLY without a stencil plane.
                 g.reg(r::DB_DEPTH_VIEW, u32::from(stencil.is_none()) << 25);
                 g.reg(r::DB_DEPTH_SIZE_XY, (ds.width - 1) | (ds.height - 1) << 16);
-                g.reg(r::DB_HTILE_DATA_BASE, 0);
                 g.reg(r::DB_RESERVED_REG_2, 1 << 28); // RESOURCE_LEVEL 1
-                // FORMAT, SW_MODE, ITERATE_FLUSH, ZRANGE_PRECISION.
-                g.reg(
-                    r::DB_Z_INFO,
-                    ds.format.db_z_format() | SW_64KB_Z_X << 4 | 1 << 11 | 1 << 31,
-                );
+                // FORMAT, SW_MODE, ITERATE_FLUSH; ZRANGE_PRECISION 0 only
+                // after a fast clear to 0.0 (radv's TC-compatible HTILE
+                // workaround). With HTILE: DECOMPRESS_ON_N_ZPLANES 5 (radv's
+                // value for one sample) and TILE_SURFACE_ENABLE.
+                let mut z_info = ds.format.db_z_format() | SW_64KB_Z_X << 4 | 1 << 11;
+                match htile {
+                    Some(h) => {
+                        g.reg(r::DB_HTILE_DATA_BASE, (h.va >> 8) as u32);
+                        g.reg(r::DB_HTILE_DATA_BASE_HI, (h.va >> 40) as u32);
+                        g.reg(r::DB_HTILE_SURFACE, 1 << 1 | 1 << 18); // FULL_CACHE, PIPE_ALIGNED
+                        g.reg(r::DB_DEPTH_CLEAR, h.clear_depth.to_bits());
+                        z_info |= 5 << 23 | 1 << 29 | u32::from(h.clear_depth != 0.0) << 31;
+                    }
+                    None => {
+                        g.reg(r::DB_HTILE_DATA_BASE, 0);
+                        g.reg(r::DB_HTILE_SURFACE, 0);
+                        z_info |= 1 << 31;
+                    }
+                }
+                g.reg(r::DB_Z_INFO, z_info);
                 let (zr, zw) = (ds.z_read_va, ds.z_write_va);
                 // With no stencil plane the stencil bases repeat the depth
                 // ones (radv); FORMAT INVALID keeps the DB off them.
@@ -250,7 +277,13 @@ impl RenderPassBuilder {
                 g.reg(r::DB_STENCIL_INFO, 0);
             }
         }
-        g.reg(r::DB_RENDER_CONTROL, 0);
+        // With HTILE: STENCIL_COMPRESS_DISABLE (no stencil plane, as radv),
+        // and DEPTH_COMPRESS_DISABLE for a decompress pass, whose draw makes
+        // the DB write every tile it touches back as plain texels.
+        g.reg(
+            r::DB_RENDER_CONTROL,
+            htile.map_or(0, |h| 1 << 5 | u32::from(h.decompress) << 6),
+        );
         g.reg(r::DB_RENDER_OVERRIDE, 0);
         g.reg(r::DB_RENDER_OVERRIDE2, 0);
         g.reg(r::DB_DEPTH_CONTROL, 0);
@@ -927,6 +960,105 @@ mod tests {
 
     /// A D32 depth target in radv's gfx1036 layout (SW_64KB_Z_X, no
     /// HTILE) with a LESS test that writes.
+    #[test]
+    fn gfx10_htile_fill_flushes_the_db_metadata_first() {
+        let mut b = RenderPassBuilder::new();
+        assert!(b.htile_fill(0x10_0000, 8192, 0).is_err()); // not gfx10
+        b.set_gfx10(true);
+        assert!(b.htile_fill(0x10_1000, 8192, 0).is_err()); // misaligned
+        assert!(b.htile_fill(0x10_0000, 4096, 0).is_err());
+        b.htile_fill(0x10_0000, 16384, 0xffff_fff0).unwrap();
+        b.set_depth_htile(Some(DepthHtile { va: 0x10_0000, clear_depth: 1.0, decompress: false })).unwrap();
+        let mut p = pass(1000, 600);
+        p.color_attachments = vec![];
+        p.depth_stencil = Some(DepthStencilAttachment {
+            z_read_va: 0x80_0000,
+            z_write_va: 0x80_0000,
+            width: 1000,
+            height: 600,
+            format: DepthStencilFormat::D32Sfloat,
+            ..DepthStencilAttachment::default()
+        });
+        b.begin_render_pass(&p).unwrap();
+        b.end_render_pass().unwrap();
+        let dw = b.into_dwords().unwrap();
+        let op_at = |i: usize| dw[i] >> 8 & 0xff;
+        let is_pkt = |i: usize| dw[i] >> 30 == 3;
+        let events: Vec<(usize, u32)> =
+            (0..dw.len() - 1).filter(|&i| is_pkt(i) && op_at(i) == 0x46).map(|i| (i, dw[i + 1] & 0x3f)).collect();
+        let dma = (0..dw.len()).find(|&i| is_pkt(i) && op_at(i) == 0x50).expect("DMA_DATA");
+        // DB_CACHE_FLUSH_AND_INV and FLUSH_AND_INV_DB_META before the fill ...
+        assert!(events.iter().any(|&(i, e)| i < dma && e == 42));
+        assert!(events.iter().any(|&(i, e)| i < dma && e == 44));
+        // ... CP_SYNC on it, the clear word, the whole size ...
+        assert_eq!(dw[dma + 1] >> 31, 1);
+        assert_eq!(dw[dma + 2], 0xffff_fff0);
+        assert_eq!(dw[dma + 6] & 0x3ff_ffff, 16384);
+        // ... and the DB's metadata invalidated again before the pass.
+        assert!(events.iter().filter(|&&(i, e)| i > dma && e == 44).count() >= 2);
+    }
+
+    #[test]
+    fn gfx10_depth_htile_matches_radv() {
+        // radv's 4096x4096 D32 shadow map (dumps-htile, clear 1.0): depth
+        // at 0x8001_0020_0000, HTILE 64 MiB on.
+        let dwords = |clear: f32, decompress: bool| {
+            let mut b = RenderPassBuilder::new();
+            b.set_gfx10(true);
+            let mut p = pass(4096, 4096);
+            p.color_attachments = vec![];
+            p.depth_stencil = Some(DepthStencilAttachment {
+                z_read_va: 0x8001_0020_0000,
+                z_write_va: 0x8001_0020_0000,
+                width: 4096,
+                height: 4096,
+                format: DepthStencilFormat::D32Sfloat,
+                ..DepthStencilAttachment::default()
+            });
+            b.set_depth_htile(Some(DepthHtile { va: 0x8001_0420_0000, clear_depth: clear, decompress })).unwrap();
+            b.begin_render_pass(&p).unwrap();
+            b.end_render_pass().unwrap();
+            b.into_dwords().unwrap()
+        };
+        let dw = dwords(1.0, false);
+        let (regs, _) = decode(&dw);
+        assert_eq!(regs[&r::DB_Z_INFO], 0xa280_0983);
+        assert_eq!(regs[&r::DB_HTILE_SURFACE], 0x0004_0002);
+        assert_eq!(regs[&r::DB_HTILE_DATA_BASE], 0x0104_2000);
+        assert_eq!(regs[&r::DB_HTILE_DATA_BASE_HI], 0x80);
+        assert_eq!(regs[&r::DB_DEPTH_CLEAR], 0x3f80_0000);
+        assert_eq!(regs[&r::DB_STENCIL_INFO], 0x2000_0000);
+        assert_eq!(regs[&r::DB_RENDER_CONTROL], 0x20); // radv: STENCIL_COMPRESS_DISABLE
+        // FLUSH_AND_INV_DB_META before the pass and after it.
+        let meta = dw.windows(2).filter(|w| w[0] >> 8 & 0xff == 0x46 && w[1] == 44).count();
+        assert_eq!(meta, 2);
+        // After a fast clear to 0.0, ZRANGE_PRECISION 0 (radv's workaround).
+        let (regs, _) = decode(&dwords(0.0, false));
+        assert_eq!(regs[&r::DB_Z_INFO], 0x2280_0983);
+        assert_eq!(regs[&r::DB_DEPTH_CLEAR], 0);
+        // A decompress pass adds DEPTH_COMPRESS_DISABLE (radv's expand).
+        let (regs, _) = decode(&dwords(1.0, true));
+        assert_eq!(regs[&r::DB_RENDER_CONTROL], 0x60);
+        // A stencil format, or no gfx10, is refused.
+        let mut b = RenderPassBuilder::new();
+        assert!(b.set_depth_htile(Some(DepthHtile { va: 0x2000, clear_depth: 1.0, decompress: false })).is_err());
+        b.set_gfx10(true);
+        assert!(b.set_depth_htile(Some(DepthHtile { va: 0x2000, clear_depth: 0.5, decompress: false })).is_err());
+        b.set_depth_htile(Some(DepthHtile { va: 0x2000, clear_depth: 1.0, decompress: false })).unwrap();
+        let mut p = pass(8, 8);
+        p.depth_stencil = Some(DepthStencilAttachment {
+            z_read_va: 0x80_0000,
+            z_write_va: 0x80_0000,
+            stencil_read_va: Some(0x90_0000),
+            stencil_write_va: Some(0x90_0000),
+            width: 8,
+            height: 8,
+            format: DepthStencilFormat::D32SfloatS8Uint,
+            ..DepthStencilAttachment::default()
+        });
+        assert!(b.begin_render_pass(&p).is_err());
+    }
+
     #[test]
     fn gfx10_depth_target_and_test() {
         let mut b = RenderPassBuilder::new();

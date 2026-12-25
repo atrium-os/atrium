@@ -64,6 +64,10 @@ pub struct Session {
     /// clients are limited to OP_GPU_HANDSHAKE; anything else gets
     /// a validation error.
     handshake_done: bool,
+    /// A submit was refused. The Vulkan driver answers that with
+    /// `VK_ERROR_DEVICE_LOST`, which is final, so every later submit is
+    /// refused too and the client sees one consistent lost device.
+    submit_lost: bool,
     /// Monotonic timeline observed from the client's submits.
     last_timeline: u64,
     /// Optional warm-path shader cache. When `None`, every resolve
@@ -101,6 +105,7 @@ impl Session {
             table: ResourceTable::new(),
             backend,
             handshake_done: false,
+            submit_lost: false,
             last_timeline: 0,
             shader_cache: None,
             compiler_version: 0,
@@ -235,9 +240,16 @@ impl Session {
         if caps & HandshakeResponse::CAPS_CHECKED_COMPUTE != 0 {
             match m.op {
                 OP_GPU_IMAGE_CREATE | OP_GPU_IMAGE_VIEW_CREATE | OP_GPU_BUFFER_CREATE | OP_GPU_BUFFER_WRITE | OP_GPU_PIPELINE_CREATE | OP_GPU_FENCE_CREATE | OP_GPU_SUBMIT_FRAME => {
-                    let outcome = self.checked_compute_mutation(&m).map_err(|e| e.to_string());
+                    let outcome = if m.op == OP_GPU_SUBMIT_FRAME && self.submit_lost {
+                        Err("device lost: an earlier submit was refused".to_string())
+                    } else {
+                        self.checked_compute_mutation(&m).map_err(|e| e.to_string())
+                    };
                     if let Err(why) = &outcome {
                         log::warn!("refused op {:#06x}: {why}", m.op);
+                        if m.op == OP_GPU_SUBMIT_FRAME {
+                            self.submit_lost = true;
+                        }
                     }
                     if m.flags & flag::RESPONSE_EXPECTED != 0 {
                         return self.send_response(m.op, &outcome);
@@ -1876,6 +1888,67 @@ mod tests {
     }
 
     use aqueduct_gpu::ids::ResourceId;
+
+    /// Refuses the frames whose first byte is 0xEE, runs the rest.
+    struct RefusingMockBackend;
+
+    impl crate::Backend for RefusingMockBackend {
+        fn identity(&self) -> aqueduct_gpu::backends::BackendId {
+            aqueduct_gpu::backends::BackendId::new(aqueduct_gpu::backends::GpuVendor::Amd, 0x1036)
+        }
+        fn caps(&self) -> u64 {
+            HandshakeResponse::CAPS_CHECKED_COMPUTE | HandshakeResponse::CAPS_MULTIVIEW_SUBPASS
+        }
+        fn max_frame_bytes(&self) -> u32 {
+            4096
+        }
+        fn max_fences_inflight(&self) -> u32 {
+            32
+        }
+        fn allocate_memory(&self, _size: u64, _usage: u8) -> [u8; 32] {
+            [0; 32]
+        }
+        fn submit_frame(&self, _: ResourceId, _: u64, _: &[u8]) -> bool {
+            true
+        }
+        fn submit_frame_checked(&self, _: ResourceId, _: u64, frame: &[u8]) -> Result<bool, String> {
+            if frame.first() == Some(&0xEE) {
+                return Err("refused at execution".into());
+            }
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn a_refused_submit_loses_the_device_for_every_later_submit() {
+        // `refuse_first`: the first submit is refused; the rest would run.
+        let run = |refuse_first: bool| -> Vec<bool> {
+            let (app, worker) = UnixStream::pair().unwrap();
+            let s = Session::new(Connection::wrap(worker).unwrap(), Arc::new(RefusingMockBackend));
+            let join = thread::spawn(move || s.run());
+            let mut conn = Connection::wrap(app).unwrap();
+            let hs = HandshakePayload { protocol_version: 1, client_kind: ClientKind::VulkanIcd };
+            conn.send_message(CLASS_GPU, OP_GPU_HANDSHAKE, flag::RESPONSE_EXPECTED, &postcard::to_stdvec(&hs).unwrap()).unwrap();
+            let _ = conn.recv_message().unwrap();
+            let fence = ResourceId::new(aqueduct_gpu::ids::IdNamespace::IcdRuntime, 1);
+            conn.send_message(CLASS_GPU, OP_GPU_FENCE_CREATE, flag::RESPONSE_EXPECTED, &postcard::to_stdvec(&FenceCreatePayload { fence_id: fence }).unwrap()).unwrap();
+            let r: Result<(), String> = postcard::from_bytes(&conn.recv_message().unwrap().payload).unwrap();
+            r.unwrap();
+            let mut out = Vec::new();
+            for t in 1..=3u64 {
+                let frame = if refuse_first && t == 1 { vec![0xEE] } else { vec![0x00] };
+                let p = SubmitFramePayload { fence_id: fence, timeline: t, command_buf: frame };
+                conn.send_message(CLASS_GPU, OP_GPU_SUBMIT_FRAME, flag::RESPONSE_EXPECTED, &postcard::to_stdvec(&p).unwrap()).unwrap();
+                let r: Result<(), String> = postcard::from_bytes(&conn.recv_message().unwrap().payload).unwrap();
+                out.push(r.is_ok());
+            }
+            drop(conn);
+            join.join().unwrap().unwrap();
+            out
+        };
+        assert_eq!(run(false), vec![true, true, true], "the control: every submit runs");
+        assert_eq!(run(true), vec![false, false, false], "after a refusal no submit runs");
+    }
 
     #[derive(Default)]
     struct FullGfxMockState {
