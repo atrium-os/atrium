@@ -56,6 +56,7 @@ abi_structs! {
     atrium_gpu_queue_submit = 64;
     atrium_gpu_syncobj_point = 16;
     atrium_gpu_client_open = 64;
+    atrium_gpu_bo_import_share = 16;
 }
 
 /// Read the argument, run `f` on it, write it back (for IOC_OUT commands the kernel then
@@ -307,6 +308,15 @@ fn device_ioctl(dev: Dev, acct: Option<&Arc<Account>>, cmd: u_long, d: &mut Ioct
         sys::RDNA2_RS_IOC_BO_ALLOC => with_arg(d, |a: &mut sys::atrium_gpu_bo_alloc| {
             new_fd(vm::bo_create_fd(dev, acct, a.size, a.flags), &mut a.bo_fd)
         }),
+        sys::RDNA2_RS_IOC_BO_IMPORT_SHARE => with_arg(d, |a: &mut sys::atrium_gpu_bo_import_share| {
+            if a.struct_size as usize != core::mem::size_of::<sys::atrium_gpu_bo_import_share>() || a.flags != 0 {
+                return EINVAL.as_c_type();
+            }
+            let mut out = 0u32;
+            let r = new_fd(vm::import_share_fd(dev, acct, a.share_fd), &mut out);
+            a.out_bo_fd = out as i32;
+            r
+        }),
         sys::RDNA2_RS_IOC_VM_BIND => with_arg(d, |a: &mut sys::atrium_gpu_vm_bind| {
             errno(bind(dev, a.vm_fd, a.bo_fd, a.va, 0).map(|va| a.va = va))
         }),
@@ -365,9 +375,9 @@ fn device_ioctl(dev: Dev, acct: Option<&Arc<Account>>, cmd: u_long, d: &mut Ioct
         | sys::RDNA2_RS_IOC_QUEUE_MAP2
         | sys::RDNA2_RS_IOC_BO_MMAP_INFO
         | sys::RDNA2_RS_IOC_BO_QUERY
-        | sys::RDNA2_RS_IOC_BO_SEAL
-        | sys::RDNA2_RS_IOC_BO_EXPORT_SHARE
-        | sys::RDNA2_RS_IOC_BO_IMPORT_SHARE => EOPNOTSUPP.as_c_type(),
+        | sys::RDNA2_RS_IOC_BO_SEAL => EOPNOTSUPP.as_c_type(),
+        // Exports are on the BO fd itself (fe/vm.rs bo_ioctl).
+        sys::RDNA2_RS_IOC_BO_EXPORT_SHARE | sys::RDNA2_RS_IOC_BO_EXPORT_MAP => ENOTTY.as_c_type(),
         _ => ENOTTY.as_c_type(),
     }
 }

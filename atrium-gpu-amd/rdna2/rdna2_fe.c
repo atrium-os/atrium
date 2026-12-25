@@ -111,8 +111,8 @@ rdna2_fe_obj(struct rdna2_softc *sc, u_int kind, int delta)
 
 /*
  * A BO's backing: `npages` system pages, each its own contigmalloc page.
- * `refs` is one for the Rust owner plus one per live CPU-mapping pager
- * object, so the pages outlive every mapping of them.
+ * `refs` is the one owner's (the Rust Backing, or a kernel user such as
+ * the GL2 self-test); CPU mappings hold the Rust owner, not this count.
  */
 struct rdna2_fe_bo {
 	struct rdna2_softc *sc;
@@ -399,7 +399,12 @@ rdna2_fe_free_batch(struct rdna2_softc *sc, int begin)
 	return (0);
 }
 
-/* The Rust owner's reference; a mapping may hold the pages a while longer. */
+/*
+ * The Rust owner's reference (fe/vm.rs `Backing`). Every CPU mapping holds
+ * that owner through its pager (struct fe_bo_map below), so this runs only
+ * once no fd, VM and mapping is left, and the pages' charge lasts as long
+ * as they do.
+ */
 void
 rdna2_fe_bo_free(void *p)
 {
@@ -412,16 +417,21 @@ rdna2_fe_bo_free(void *p)
 /*
  * CPU mappings of a BO: a device pager whose faults hand out fake pages
  * for the BO's physical pages (as old_dev_pager_fault does), with the
- * memory attribute the pages already have.
+ * memory attribute the pages already have. Each mmap gets its own pager
+ * object, whose handle holds one reference on the Rust owner (`keep`, an
+ * Arc of the BO's Backing), dropped by the pager's destructor at the last
+ * unmap. While a mapping lives, so do the pages and their charge.
  */
+struct fe_bo_map {
+	struct rdna2_fe_bo *bo;
+	void	*keep;
+};
+
 static int
-fe_bo_pg_ctor(void *handle, vm_ooffset_t size __unused,
+fe_bo_pg_ctor(void *handle __unused, vm_ooffset_t size __unused,
     vm_prot_t prot __unused, vm_ooffset_t foff __unused,
     struct ucred *cred __unused, u_short *color)
 {
-	struct rdna2_fe_bo *bo = handle;
-
-	refcount_acquire(&bo->refs);
 	*color = 0;
 	return (0);
 }
@@ -429,14 +439,18 @@ fe_bo_pg_ctor(void *handle, vm_ooffset_t size __unused,
 static void
 fe_bo_pg_dtor(void *handle)
 {
-	rdna2_fe_bo_free(handle);
+	struct fe_bo_map *m = handle;
+
+	rdna2_rs_keep_drop(m->keep);
+	free(m, M_RDNA2FE);
 }
 
 static int
 fe_bo_pg_fault(vm_object_t obj, vm_ooffset_t offset, int prot __unused,
     vm_page_t *mres)
 {
-	struct rdna2_fe_bo *bo = obj->handle;
+	struct fe_bo_map *map = obj->handle;
+	struct rdna2_fe_bo *bo = map->bo;
 	vm_pindex_t pidx = OFF_TO_IDX(offset);
 	vm_paddr_t pa;
 	vm_memattr_t ma;
@@ -467,28 +481,45 @@ static struct cdev_pager_ops fe_bo_pager_ops = {
 	.cdev_pg_fault = fe_bo_pg_fault,
 };
 
-/* fo_mmap of a BO fd: shared, page-aligned, within the BO. */
+/*
+ * fo_mmap of a BO, share or map fd: shared, page-aligned, within the BO,
+ * never executable, and at most what `maxprot` (the fd's own limit, with
+ * the caller's capability limit) allows. `keep` is the caller's reference
+ * on the BO's owner: this call owns it from here and drops it on failure.
+ */
 int
-rdna2_fe_bo_mmap(void *p, void *map, void *addr, size_t size, int prot,
-    int cap_maxprot, int flags, int64_t foff, void *td)
+rdna2_fe_bo_mmap(void *p, void *keep, void *map, void *addr, size_t size,
+    int prot, int maxprot_in, int flags, int64_t foff, void *td)
 {
 	struct rdna2_fe_bo *bo = p;
 	struct thread *t = td;
-	vm_prot_t maxprot = (VM_PROT_READ | VM_PROT_WRITE) & cap_maxprot;
+	struct fe_bo_map *m;
+	vm_prot_t maxprot = (VM_PROT_READ | VM_PROT_WRITE) & maxprot_in;
 	uint64_t bytes = (uint64_t)bo->npages * PAGE_SIZE;
 	vm_object_t obj;
 	int err;
 
-	if ((flags & MAP_SHARED) == 0 || (prot & ~maxprot) != 0)
+	if ((flags & MAP_SHARED) == 0 || (prot & ~maxprot) != 0) {
+		rdna2_rs_keep_drop(keep);
 		return (EACCES);
+	}
 	if (foff < 0 || size == 0 || (foff & PAGE_MASK) != 0 ||
 	    (size & PAGE_MASK) != 0 || (uint64_t)foff > bytes ||
-	    (uint64_t)size > bytes - (uint64_t)foff)
+	    (uint64_t)size > bytes - (uint64_t)foff) {
+		rdna2_rs_keep_drop(keep);
 		return (EINVAL);
-	obj = cdev_pager_allocate(bo, OBJT_DEVICE, &fe_bo_pager_ops, bytes,
+	}
+	m = malloc(sizeof(*m), M_RDNA2FE, M_WAITOK);
+	m->bo = bo;
+	m->keep = keep;
+	obj = cdev_pager_allocate(m, OBJT_DEVICE, &fe_bo_pager_ops, bytes,
 	    maxprot, 0, t->td_ucred);
-	if (obj == NULL)
+	if (obj == NULL) {
+		rdna2_rs_keep_drop(keep);
+		free(m, M_RDNA2FE);
 		return (ENOMEM);
+	}
+	/* From here the object owns `m`; its destructor frees both. */
 	err = vm_mmap_object(map, addr, size, prot, maxprot, flags, obj, foff,
 	    FALSE, t);
 	if (err != 0)

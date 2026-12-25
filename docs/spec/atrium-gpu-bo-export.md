@@ -85,6 +85,32 @@ One export mechanism with two uses:
 - The number of map and share fds per BO is bounded (one each per export
   call, and the object quota counts them).
 
+#### 3.1.1 As built on rdna2 (branch `rdna2-bo-export`, for review)
+
+- ABI: `ATRIUM_GPU_BO_EXPORTABLE` is `0x8`; `BO_EXPORT_MAP` is `_IOWR('A', 96)`
+  with `struct atrium_gpu_bo_export_map {struct_size, flags, out_map_fd, _pad}`.
+  'A',78 stays reserved for `BO_IMPORT_MEMORY` (gpu_abi_v2.h). Export and
+  map are ioctls on the `bo_fd`; `BO_IMPORT_SHARE` is on the device fd.
+- `fe/vm.rs`: `Backing.exportable` is set at `BO_ALLOC`. `ShareFile` (installed
+  `FREAD`, mmap clamped to read) and `MapFile` (`FREAD|FWRITE`, read and write)
+  each hold an `Arc<Backing>` and one object charge on the BO's account.
+  Their file ops are the kpi defaults (ioctl, read, write refused; stat
+  allowed) plus `fo_mmap`.
+- An import is a `BoFile` with `readonly`, installed `FREAD`, charged one
+  object on the importer; the pages stay on the allocator's account. It
+  refuses a writable bind (`EACCES`, not narrowed), `BO_WRITE` (`EACCES`), a
+  writable mmap and every export (`EPERM`). `BO_QUERY` reports
+  `BOQ_IMPORTED`.
+- Every CPU mapping (of a `bo_fd`, share fd or map fd) has its own pager
+  object whose handle holds one `Arc<Backing>`, dropped by the pager's
+  destructor at the last unmap (`rdna2_rs_keep_drop`). The pages and their
+  charge last until then, and the GL2 flush runs at that last drop. Before
+  this a mapping held only the C page refcount, so a closed fd gave the
+  charge back while its mapping still lived.
+- RDNA4's import (`rs/bo.rs`) is writable unless sealed; this design and the
+  rdna2 port make it read-only. RDNA4 keeps its behaviour until it is ported.
+- Kernel check: `atrium-gpu-amd/tests/si_export.c` (§6), run on the guest.
+
 ### 3.2 Executor and ICD (use 1)
 
 - A new wire op, `AllocateMemory`, for host-visible memory types where the
