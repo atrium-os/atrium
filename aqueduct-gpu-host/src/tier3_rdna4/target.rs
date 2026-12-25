@@ -6,6 +6,7 @@
 //! (`Target::Gfx1036`, the Ryzen iGPU) takes compute now; work it cannot
 //! do yet is refused by name, never emitted as GFX12.
 
+use aqueduct_gpu::HandshakeResponse;
 use atrium_rdna4_compiler::Target;
 use std::sync::OnceLock;
 
@@ -50,9 +51,58 @@ pub(crate) fn require_gfx12(what: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The backend identity a client sees: gfx1036 is its own generation,
+/// so a client never takes the iGPU for the R9700.
+pub(crate) fn backend_id() -> aqueduct_gpu::backends::BackendId {
+    if is_gfx10() {
+        super::BACKEND_ID_GFX1036
+    } else {
+        super::BACKEND_ID
+    }
+}
+
+/// Capabilities GFX10.3 refuses by name today (ray tracing, 4x MSAA, BC
+/// formats, 16-bit and 8-bit shader arithmetic, multiview), so they are
+/// not offered on gfx1036.
+pub(crate) const GFX10_WITHHELD_CAPS: u64 = HandshakeResponse::CAPS_RAY_QUERY
+    | HandshakeResponse::CAPS_RAY_TRACING_PIPELINE
+    | HandshakeResponse::CAPS_MSAA_4X
+    | HandshakeResponse::CAPS_BC_FORMATS
+    | HandshakeResponse::CAPS_SHADER_I64_F16
+    | HandshakeResponse::CAPS_SHADER_I8_I16_DOT
+    | HandshakeResponse::CAPS_MULTIVIEW_SUBPASS;
+
+/// `caps` as this worker's target can honour them.
+pub(crate) fn offered_caps(caps: u64, t: Target) -> u64 {
+    if t == Target::Gfx1036 {
+        caps & !GFX10_WITHHELD_CAPS
+    } else {
+        caps
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gfx1036_withholds_what_it_refuses() {
+        let all = u64::MAX;
+        let g10 = offered_caps(all, Target::Gfx1036);
+        for c in [
+            HandshakeResponse::CAPS_RAY_QUERY,
+            HandshakeResponse::CAPS_RAY_TRACING_PIPELINE,
+            HandshakeResponse::CAPS_MSAA_4X,
+            HandshakeResponse::CAPS_BC_FORMATS,
+            HandshakeResponse::CAPS_SHADER_I64_F16,
+            HandshakeResponse::CAPS_SHADER_I8_I16_DOT,
+            HandshakeResponse::CAPS_MULTIVIEW_SUBPASS,
+        ] {
+            assert_eq!(g10 & c, 0, "gfx1036 offers {c:#x}");
+        }
+        assert_ne!(g10 & HandshakeResponse::CAPS_FULL_GRAPHICS, 0);
+        assert_eq!(offered_caps(all, Target::Gfx12), all);
+    }
 
     #[test]
     fn isa_families_map_to_targets() {

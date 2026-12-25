@@ -11057,13 +11057,10 @@ mod hw {
         Ok((vs_bin, vs_input_len))
     }
 
-    impl Backend for Rdna4DirectBackend {
-        fn identity(&self) -> BackendId {
-            BACKEND_ID
-        }
-
-        fn caps(&self) -> u64 {
-            HandshakeResponse::CAPS_COMPUTE
+    impl Rdna4DirectBackend {
+        /// Everything the direct backend can offer; `target::offered_caps`
+        /// trims it to what this worker's GPU generation honours.
+        const ALL_CAPS: u64 = HandshakeResponse::CAPS_COMPUTE
                 | HandshakeResponse::CAPS_SPIRV_UPLOAD
                 | HandshakeResponse::CAPS_CHECKED_COMPUTE
                 | HandshakeResponse::CAPS_CHECKED_GRAPHICS
@@ -11082,7 +11079,16 @@ mod hw {
                 | HandshakeResponse::CAPS_SHADER_I8_I16_DOT
                 | HandshakeResponse::CAPS_EXTENDED_CMDS
                 | HandshakeResponse::CAPS_BC_FORMATS
-                | HandshakeResponse::CAPS_MULTIVIEW_SUBPASS
+                | HandshakeResponse::CAPS_MULTIVIEW_SUBPASS;
+    }
+
+    impl Backend for Rdna4DirectBackend {
+        fn identity(&self) -> BackendId {
+            target::backend_id()
+        }
+
+        fn caps(&self) -> u64 {
+            target::offered_caps(Self::ALL_CAPS, target::get())
         }
 
         fn max_frame_bytes(&self) -> u32 {
@@ -11094,7 +11100,7 @@ mod hw {
         }
 
         fn profile(&self) -> aqueduct_gpu::BackendProfile {
-            aqueduct_gpu::BackendProfile::for_backend(BACKEND_ID, true)
+            aqueduct_gpu::BackendProfile::for_backend(target::backend_id(), true)
         }
 
         fn allocate_memory(&self, _size: u64, _mem_type_index: u8) -> [u8; 32] {
