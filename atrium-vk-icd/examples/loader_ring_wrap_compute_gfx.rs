@@ -191,6 +191,35 @@ unsafe fn host_buf(instance: &ash::Instance, pd: vk::PhysicalDevice, device: &as
     HostBuf { buf, mem, map }
 }
 
+/// The executor's stderr (`RING_WRAP_LOG`, run with
+/// `ATRIUM_RDNA4_RING_WRAP_LOG=1`), whose `ring-wrap:` lines name each wrap.
+/// Unset (as on radv): no check.
+fn wrap_log() -> Option<String> {
+    std::env::var("RING_WRAP_LOG").ok()
+}
+
+fn wrap_log_len() -> u64 {
+    wrap_log().and_then(|p| std::fs::metadata(p).ok()).map_or(0, |m| m.len())
+}
+
+/// The ring wraps the executor logged since byte `from`, and how many of
+/// them had compute open.
+fn wraps_with_compute_open(from: u64) -> Option<Result<(usize, usize), String>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let p = wrap_log()?;
+    let mut text = String::new();
+    let read = std::fs::File::open(&p).and_then(|mut f| {
+        f.seek(SeekFrom::Start(from))?;
+        f.read_to_string(&mut text)
+    });
+    if let Err(e) = read {
+        return Some(Err(format!("can't read {p}: {e}")));
+    }
+    let wraps: Vec<&str> = text.lines().filter(|l| l.contains("ring-wrap:")).collect();
+    let open = wraps.iter().filter(|l| l.ends_with("compute open true")).count();
+    Some(Ok((wraps.len(), open)))
+}
+
 fn main() -> std::process::ExitCode {
     // SAFETY: one device, used from this thread; every object is created
     // before it is recorded and the queue is idle before a mapping is read.
@@ -209,8 +238,13 @@ fn main() -> std::process::ExitCode {
             .expect("instance");
         let pd = instance.enumerate_physical_devices().expect("pds")[0];
         let queue_infos = [vk::DeviceQueueCreateInfo::default().queue_family_index(0).queue_priorities(&[1.0])];
+        // robustBufferAccess gives every shader here a descriptor table on
+        // our backend (buffer sizes ride in it), so each dispatch and each
+        // draw takes one of the ring's 256 slots. Without it a uniform or
+        // storage buffer's address goes in user SGPRs and nothing wraps.
+        let features = vk::PhysicalDeviceFeatures::default().robust_buffer_access(true);
         let device = instance
-            .create_device(pd, &vk::DeviceCreateInfo::default().queue_create_infos(&queue_infos), None)
+            .create_device(pd, &vk::DeviceCreateInfo::default().queue_create_infos(&queue_infos).enabled_features(&features), None)
             .expect("device");
         let queue = device.get_device_queue(0, 0);
 
@@ -355,7 +389,13 @@ fn main() -> std::process::ExitCode {
         // open beside the pass while the draws wrap the descriptor ring: the
         // case the shared flush exists for (`ATRIUM_RDNA4_RING_SHARED_FLUSH=0`
         // must fail it).
+        // The 300 draws alone take 300 of the ring's 256 descriptor slots, so
+        // each submit wraps it inside the pass. The n dispatches before take
+        // up to n more (fewer where a cached slot is reused), which brings
+        // the first wrap within the first draws. The wrap log check below,
+        // not this count, is what shows a wrap came with compute open.
         for part_area in [false, true] {
+            let log_from = wrap_log_len();
             for n in 250u32..=262 {
                 for s in &ssbos {
                     (s.map as *mut u32).write_unaligned(0);
@@ -415,6 +455,24 @@ fn main() -> std::process::ExitCode {
                     if ok { "" } else { "  WRONG" }
                 );
                 bad += usize::from(!ok);
+            }
+            match wraps_with_compute_open(log_from) {
+                None => {}
+                Some(Err(e)) => {
+                    println!("{}: {e}  WRONG", if part_area { "part area" } else { "whole area" });
+                    bad += 1;
+                }
+                Some(Ok((all, open))) => {
+                    let area = if part_area { "part area" } else { "whole area" };
+                    println!("{area}: {all} ring wraps, {open} with compute open");
+                    // A part area isn't fast-cleared, so compute stays open
+                    // beside the pass: that is the case under test, and a run
+                    // that never reaches it says so rather than passing.
+                    if part_area && open == 0 {
+                        println!("{area}: no ring wrap with compute open: the case under test was not reached  WRONG");
+                        bad += 1;
+                    }
+                }
             }
         }
         device.device_wait_idle().ok();
