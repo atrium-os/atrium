@@ -7706,6 +7706,11 @@ pub unsafe extern "C" fn vkCreateDevice(
     // SAFETY: `physical_device` was checked non-null and borrows a live AtriumPhysicalDevice.
     let pd = unsafe { &*(physical_device as *const AtriumPhysicalDevice) };
     let inst_ptr = pd.instance;
+    // A device's ids come from its instance (see `AtriumDevice::id_alloc`);
+    // every physical device handed out by vkEnumeratePhysicalDevices has one.
+    if inst_ptr.is_null() {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
 
     // Allocate a persistent fence on the instance's client. If the
     // instance has no live client (offline / handshake failed), we
@@ -7750,12 +7755,9 @@ pub unsafe extern "C" fn vkCreateDevice(
             pd.backend_vendor as u32,
             pd.backend_generation as u32,
         ),
-        id_alloc: if inst_ptr.is_null() {
-            std::sync::Arc::default()
-        } else {
-            // SAFETY: `inst_ptr` borrows the live owning AtriumInstance for `pd`'s lifetime.
-            std::sync::Arc::clone(&unsafe { &*inst_ptr }.device_ids)
-        },
+        // SAFETY: `inst_ptr` was checked non-null above and borrows the live
+        // owning AtriumInstance for `pd`'s lifetime.
+        id_alloc: std::sync::Arc::clone(&unsafe { &*inst_ptr }.device_ids),
         pipelines: std::sync::Mutex::new(residency::LivePipelineRegistry::default()),
         next_pipeline_alias_id: std::sync::atomic::AtomicU64::new(1u64 << 32),
         shader_cache: std::sync::Mutex::new(residency::DeviceShaderCache::default()),

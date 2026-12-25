@@ -127,3 +127,26 @@ fn a_shared_backend_serves_one_session_at_a_time() {
     let c_buf = buffer(&mut c, c_mem, 3);
     assert_eq!(c.read_buffer(c_buf, 0, 16).unwrap(), vec![3; 16]);
 }
+
+#[test]
+fn a_listener_keeps_a_bounded_number_of_sessions_live() {
+    use aqueduct_gpu_host::MAX_LIVE_SESSIONS;
+    let dir = TempDir::new().unwrap();
+    let reg = registry(&dir);
+    let sock = tmp_socket("cap");
+    let factory: BackendFactory = Arc::new(move || {
+        Ok(Arc::new(Tier2Backend::new(Arc::clone(&reg))) as Arc<dyn Backend>)
+    });
+    serve(Listener::bind_per_session(&sock, factory).unwrap());
+
+    let mut live: Vec<GpuClient> = (0..MAX_LIVE_SESSIONS).map(|_| client(&sock)).collect();
+    let mut over = GpuClient::new(Connection::connect(&sock).unwrap());
+    assert!(over.handshake(ClientKind::FrescodRenderer).is_err(),
+        "a session past the limit was served");
+    // One leaves; the next is served.
+    hang_up(live.pop().unwrap());
+    let mut next = client(&sock);
+    let mem = next.allocate_memory(4096, MemoryUsage::BufferBacking).unwrap().region_id;
+    let id = buffer(&mut next, mem, 5);
+    assert_eq!(next.read_buffer(id, 0, 16).unwrap(), vec![5; 16]);
+}

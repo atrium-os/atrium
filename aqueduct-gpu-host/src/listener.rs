@@ -8,8 +8,9 @@
 //! name each other's objects (in direct ops, in frames and descriptors,
 //! and at teardown). Each session therefore gets a backend of its own:
 //! [`Listener::bind_per_session`] builds one per connection, so an id
-//! from another session resolves to nothing. [`Listener::bind`] wraps a
-//! single backend the caller keeps (tests that read its storage); it
+//! from another session resolves to nothing, and at most
+//! [`MAX_LIVE_SESSIONS`] are live at once. [`Listener::bind`] wraps a
+//! single backend the caller keeps, for tests that read its storage; it
 //! serves one session at a time, and a second connection waits for the
 //! first to end (at most [`SHARED_SESSION_WAIT`]) or is refused.
 //!
@@ -41,6 +42,29 @@ pub type BackendFactory =
 /// How long a connection to a [`Listener::bind`] listener waits for the
 /// session before it to end.
 pub const SHARED_SESSION_WAIT: Duration = Duration::from_secs(5);
+
+/// Most sessions a [`Listener::bind_per_session`] listener keeps live at
+/// once. Each builds a whole backend (a GPU one opens the device and its
+/// rings), so a connection loop is refused past this.
+pub const MAX_LIVE_SESSIONS: usize = 16;
+
+/// Counts a per-session listener's live sessions; released on drop.
+struct LiveSession(Arc<std::sync::atomic::AtomicUsize>);
+
+impl LiveSession {
+    fn take(live: &Arc<std::sync::atomic::AtomicUsize>) -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        live.fetch_update(Ordering::AcqRel, Ordering::Acquire,
+            |n| (n < MAX_LIVE_SESSIONS).then_some(n + 1)).ok()?;
+        Some(Self(Arc::clone(live)))
+    }
+}
+
+impl Drop for LiveSession {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
 
 /// Where sessions get their backend.
 enum BackendSource {
@@ -82,6 +106,8 @@ pub struct Listener {
     socket_path: PathBuf,
     listener: UnixListener,
     source: BackendSource,
+    /// Live sessions of a per-session listener (see [`MAX_LIVE_SESSIONS`]).
+    live: Arc<std::sync::atomic::AtomicUsize>,
     /// Process-wide shader cache shared across sessions. `None` means
     /// resolves always miss and uploads aren't cached (legacy
     /// behaviour kept for tests that don't need warm-path).
@@ -109,7 +135,8 @@ impl Listener {
     }
 
     /// Bind a listener at `socket_path` that serves `backend` to one
-    /// session at a time (see the module docs).
+    /// session at a time (see the module docs). For tests that read the
+    /// backend's storage; a daemon uses [`Listener::bind_per_session`].
     pub fn bind(socket_path: impl AsRef<Path>, backend: Arc<dyn Backend>) -> Result<Self> {
         let busy = Arc::new((Mutex::new(false), Condvar::new()));
         Self::bind_source(socket_path, BackendSource::Shared { backend, busy })
@@ -128,6 +155,7 @@ impl Listener {
         log::info!("listening on {} (own uid only)", socket_path.display());
         Ok(Self {
             socket_path, listener, source,
+            live: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             shader_cache: None,
             tier2_registry: None,
             spirv_opt_binary: None,
@@ -186,8 +214,24 @@ impl Listener {
                             continue;
                         }
                     }
-                    let conn = Connection::wrap(stream)
-                        .context("wrap accepted stream")?;
+                    let live = match &self.source {
+                        BackendSource::PerSession(_) => match LiveSession::take(&self.live) {
+                            Some(l) => Some(l),
+                            None => {
+                                log::warn!("REFUSED client: {MAX_LIVE_SESSIONS} sessions \
+                                            are already live on this listener");
+                                continue;
+                            }
+                        },
+                        BackendSource::Shared { .. } => None,
+                    };
+                    let conn = match Connection::wrap(stream) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            log::warn!("dropped a client: wrap accepted stream: {e}");
+                            continue;
+                        }
+                    };
                     let source = match &self.source {
                         BackendSource::PerSession(f) => BackendSource::PerSession(Arc::clone(f)),
                         BackendSource::Shared { backend, busy } => BackendSource::Shared {
@@ -201,6 +245,7 @@ impl Listener {
                     thread::Builder::new()
                         .name("aqueduct-gpu-session".to_string())
                         .spawn(move || {
+                            let _live = live;
                             let (backend, _turn) = match source {
                                 BackendSource::PerSession(make) => match make() {
                                     Ok(b) => (b, None),
@@ -230,7 +275,8 @@ impl Listener {
                                 log::info!("session ended cleanly");
                             }
                         })
-                        .context("spawn session thread")?;
+                        .map(drop)
+                        .unwrap_or_else(|e| log::warn!("dropped a client: spawn session thread: {e}"));
                 }
                 Err(e) => {
                     log::warn!("accept error: {e}");

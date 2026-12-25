@@ -805,11 +805,15 @@ therefore structural rather than an id check:
 
 - `aqueduct-gpu-host`'s socket listener builds a backend for each session
   (`Listener::bind_per_session`). Content-keyed state (the shader cache,
-  the Tier 2 registry of compiled shaders) is still shared. An id from
+  the Tier 2 registry of compiled shaders) is still shared, which is
+  sound only because this listener serves one uid; a listener for several
+  uids would split it per uid, since cache hits show what another uid
+  compiled. At most 16 sessions (`MAX_LIVE_SESSIONS`) are live at once,
+  since each builds a whole backend; the next is refused. An id from
   another session resolves to nothing, whatever op or record carries it,
   and a session's cleanup reaches only its own backend.
-- `Listener::bind` (one backend the caller keeps, for tests that read its
-  storage) serves one session at a time; a second connection waits up to
+- `Listener::bind` (one backend the caller keeps, for tests only, that
+  read its storage) serves one session at a time; a second connection waits up to
   `SHARED_SESSION_WAIT` (5 s) for the first to end and is then refused.
 - The broker (`--transport broker`) already gives each connection its own
   worker process, and the stdin and Carillon transports serve one session.

@@ -128,7 +128,7 @@ pub use carillon_transport::{
     serve_ivshmem, CompDesc, Doorbell, GuestRing, Host as CarillonHost,
     IvshmemServer, Region as CarillonRegion, ShutdownHandle, SubDesc,
 };
-pub use listener::{BackendFactory, Listener, SHARED_SESSION_WAIT};
+pub use listener::{BackendFactory, Listener, MAX_LIVE_SESSIONS, SHARED_SESSION_WAIT};
 pub use residency::ResidencyTracker;
 pub use resources::ResourceTable;
 pub use hotswap::{
