@@ -309,15 +309,17 @@ impl<D: Device> Renderer<D> {
         self.compare = Some((block.max(1), [Vec::new(), Vec::new()]));
     }
 
-    /// The count and the median `render` time in microseconds of the
-    /// compared frames, read back for a check and as shown. The first
-    /// frame of each block is left out: it follows a change of mode.
-    pub fn compared(&self) -> Option<[(usize, u64); 2]> {
+    /// The count of the compared frames and the 10th percentile, median
+    /// and 90th percentile of their `render` times in microseconds, read
+    /// back for a check and as shown. The first three frames of each
+    /// block are left out: a change of mode changes what is mapped.
+    pub fn compared(&self) -> Option<[(usize, [u64; 3]); 2]> {
         let (_, times) = self.compare.as_ref()?;
         Some([0, 1].map(|i| {
             let mut t = times[i].clone();
             t.sort_unstable();
-            (t.len(), t.get(t.len() / 2).copied().unwrap_or(0))
+            let at = |tenths: usize| t.get(t.len() * tenths / 10).copied().unwrap_or(0);
+            (t.len(), [at(1), at(5), at(9)])
         }))
     }
 
@@ -337,7 +339,7 @@ impl<D: Device> Renderer<D> {
             return self.draw(snapshot);
         };
         let shown = (self.frame / block) % 2 == 1;
-        let first = self.frame % block == 0;
+        let first = self.frame % block < 3;
         self.set_readback(if shown { Readback::Shown } else { Readback::Check });
         let began = std::time::Instant::now();
         let frame = self.draw(snapshot)?;

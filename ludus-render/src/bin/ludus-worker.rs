@@ -351,8 +351,10 @@ fn main() -> io::Result<()> {
             None => Ok(()),
         }
     })?;
-    if let Some([(checks, check_us), (showns, shown_us)]) = renderer.compared() {
-        eprintln!("ludus-worker: readback-us check {checks} {check_us} shown {showns} {shown_us}");
+    if let Some([(checks, [c10, c50, c90]), (showns, [s10, s50, s90])]) = renderer.compared() {
+        eprintln!(
+            "ludus-worker: readback-us check {checks} p10 {c10} median {c50} p90 {c90} shown {showns} p10 {s10} median {s50} p90 {s90}"
+        );
     }
     if let (Some(path), Some(colour)) = (opts.get("--dump-last"), last) {
         let mut out = io::BufWriter::new(File::create(path)?);
