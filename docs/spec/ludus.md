@@ -1291,6 +1291,26 @@ What is still not as it will ship:
   service sets `AQUEDUCT_GPU_WORKER_DEVICE=minted` yet: the driver should
   first stop banning an idle neighbour's queue after a reset, and turning
   it on is the owner's decision.
+- **A game outlasts the driver's hold.** After a reset charged to a
+  game, the driver answers its executor's `QUEUE_SUBMIT` with `EBUSY`
+  for up to 60 s. Every limit on the way from the game to that call is
+  either longer than the hold or does not run during it:
+
+  | Where | Limit | During a hold |
+  |---|---|---|
+  | Game, waiting for its worker (`ludus-scene` `STALL`) | 90 s | waits; was 30 s, and the game ended (guest run igpu-13) |
+  | Worker, reading the game (`ludus-render` worker `STALL`) | 10 s per record begun | not running: the worker is in a draw |
+  | Worker, one pass (`PASS_TIMEOUT_NS`) | 30 s | not counted: the fence is asked for after the submit returns, and the executor answers at once |
+  | Vulkan client to executor (`aqueduct-gpu-client`) | none on the socket | blocks until the executor answers |
+  | Executor, a held submission (`wait_out_busy`) | 70 s, tries every 0.5 s | waits, then submits |
+  | Executor, a submission's fence (`WAIT_TIMEOUT_MS`) | 5 s | starts only once the submission is taken |
+  | Worker to compositor (`display` `WAIT`) | 10 s per exchange | no exchange in progress |
+  | limend, its scene worker | no heartbeat | nothing to miss |
+
+  The Vulkan client's 5 s waits are for binary semaphores and presenting,
+  which the worker does not use. A worker or executor that has really
+  gone closes its socket, and that ends the game at once whatever the
+  limit: on a build host the game ended 28 ms after its worker was killed.
 - **One graphics queue.** The iGPU driver gives out one at a time, so the
   first stage's two games still draw on the CPU backend, and the launched
   game's plays follow one another on the GPU.
