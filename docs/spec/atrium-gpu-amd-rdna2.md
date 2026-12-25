@@ -1481,6 +1481,18 @@ round from `gl_FragDepth` on each half, so it fails if either an early
 test or the interpolated depth decides. The DB plane sizes match addrlib's
 GFX10 64 KiB block (256x256 at 1 byte, 128x128 at 4), checked by a test.
 
+`igpu-20261225T104719Z` (61 of 64 exit 0): `loader_graphics_fs_writes_memory`
+counts fragments with an atomic in a pixel shader whose every fragment
+then fails the depth test: 256 of 256 ran (LATE_Z), and 0 with
+`EarlyFragmentTests`. `spirv_writes_memory` gives every result whose type
+is a pointer that type's storage class (loads, phis, selects, bitcasts,
+`ConvertUToPtr`), counts `CopyMemory`/`CopyMemorySized` as stores, and
+answers true for a store through a pointer of no known class and for
+SPIR-V that does not parse. A pipeline bind now also re-sends static
+depth bounds and blend constants. The guest's ICD (`libatrium_vk_icd.so`)
+must be linked without `Scrt1.o` (`cross-env.sh` adds it for binaries):
+with it every instance creation fails `ERROR_INCOMPATIBLE_DRIVER`.
+
 **The control node** answers `QUERY_CAPS` (read-only) for its owner as well
 as root, on both drivers, so the broker reads `FEATURES_V1` before it mints
 (`ctlprobe`, `igpu-20261225T092834Z/ctl-caps-run.txt`: features 0x60 as root
@@ -1493,8 +1505,8 @@ a front-facing shader (`loader_graphics_frontface`) and the control node's
 then it also owes: `loader_graphics_lod`, `_mipmap` and `_lod_clamp`
 (no record of them on the R9700), and the `LATE_Z` change of
 `4492f3953` (GFX12's `DB_SHADER_CONTROL.Z_ORDER` too): `loader_graphics_fragdepth`
-and a pixel shader that writes memory without early tests (no such example
-yet; write one before that run). The answer is a minted device fd (a
+and a pixel shader that writes memory without early tests
+(`loader_graphics_fs_writes_memory`). The answer is a minted device fd (a
 `ClientFile`) that takes exactly the client node's calls. It counts as an
 open object, so the module will not detach under it. This is what the
 broker's `GpuCtl::client_open` hands a jailed executor as

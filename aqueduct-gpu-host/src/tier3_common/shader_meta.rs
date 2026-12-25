@@ -56,60 +56,64 @@ pub(crate) fn spirv_has_early_fragment_tests(spv: &[u8]) -> bool {
 }
 
 /// Whether a shader can write memory other threads see: an image write,
-/// an atomic, or an `OpStore` through a pointer into a storage buffer,
-/// uniform buffer, image or physical-storage-buffer. A fragment shader
-/// that does must run its depth test late unless it asks for early tests.
+/// an atomic other than a load, or a store or memory copy into a pointer
+/// whose storage class is not one of the invocation's own (Function,
+/// Private, Input, Output). Every result whose type is a pointer takes
+/// that type's class, however it was made (access chains, loads, phis,
+/// selects, bitcasts, `ConvertUToPtr`); a store through a pointer of no
+/// known class, or SPIR-V that does not parse, counts as a write. A
+/// fragment shader that writes memory must run its depth test late unless
+/// it asks for early tests, so every doubt answers true.
 pub(crate) fn spirv_writes_memory(spv: &[u8]) -> bool {
+    use rspirv::spirv::{Op, StorageClass as Sc};
     if spv.len() < 20 || spv.len() % 4 != 0 {
-        return false;
+        return true;
     }
     let words: Vec<u32> = spv
         .chunks_exact(4)
         .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
-    if words[0] != 0x0723_0203 {
-        return false;
-    }
-    use rspirv::spirv::{Op, StorageClass as Sc};
-    let shared = |sc: u32| {
-        [Sc::StorageBuffer, Sc::Uniform, Sc::Image, Sc::PhysicalStorageBuffer]
-            .iter()
-            .any(|c| *c as u32 == sc)
+    let Ok(module) = rspirv::dr::load_words(&words) else {
+        return true;
     };
-    let mut ptr_type_class: std::collections::HashMap<u32, u32> = Default::default();
-    let mut id_class: std::collections::HashMap<u32, u32> = Default::default();
-    let mut idx = 5usize;
-    while idx < words.len() {
-        let w0 = words[idx];
-        let wc = (w0 >> 16) as usize;
-        let op = w0 & 0xffff;
-        if wc == 0 || idx + wc > words.len() {
-            break;
-        }
-        let w = |i: usize| words.get(idx + i).copied().unwrap_or(0);
-        if op == Op::TypePointer as u32 && wc >= 4 {
-            ptr_type_class.insert(w(1), w(2));
-        } else if op == Op::Variable as u32 && wc >= 4 {
-            id_class.insert(w(2), w(3));
-        } else if [Op::AccessChain, Op::InBoundsAccessChain, Op::PtrAccessChain, Op::CopyObject, Op::FunctionParameter]
-            .iter()
-            .any(|o| *o as u32 == op)
-            && wc >= 3
-        {
-            if let Some(sc) = ptr_type_class.get(&w(1)) {
-                id_class.insert(w(2), *sc);
+    let private = |sc: Sc| matches!(sc, Sc::Function | Sc::Private | Sc::Input | Sc::Output);
+    let mut ptr_type_class: std::collections::HashMap<u32, Sc> = Default::default();
+    let mut id_class: std::collections::HashMap<u32, Sc> = Default::default();
+    let all = || module.all_inst_iter();
+    for inst in all() {
+        if matches!(inst.class.opcode, Op::TypePointer | Op::TypeForwardPointer) {
+            let (id, sc) = match inst.class.opcode {
+                Op::TypePointer => (inst.result_id, inst.operands.first()),
+                _ => (inst.operands.first().and_then(|o| o.id_ref_any()), inst.operands.get(1)),
+            };
+            if let (Some(id), Some(rspirv::dr::Operand::StorageClass(sc))) = (id, sc) {
+                ptr_type_class.insert(id, *sc);
             }
-        } else if op == Op::ImageWrite as u32
-            || (Op::AtomicStore as u32..=Op::AtomicXor as u32).contains(&op)
-            || op == Op::AtomicFAddEXT as u32
-            || op == Op::AtomicFMinEXT as u32
-            || op == Op::AtomicFMaxEXT as u32
-        {
-            return true;
-        } else if op == Op::Store as u32 && wc >= 3 && id_class.get(&w(1)).is_some_and(|sc| shared(*sc)) {
+        }
+    }
+    for inst in all() {
+        if let (Some(ty), Some(id)) = (inst.result_type, inst.result_id) {
+            if let Some(sc) = ptr_type_class.get(&ty) {
+                id_class.insert(id, *sc);
+            }
+        }
+    }
+    let shared_ptr = |op: Option<&rspirv::dr::Operand>| match op.and_then(|o| o.id_ref_any()) {
+        Some(id) => id_class.get(&id).is_none_or(|sc| !private(*sc)),
+        None => true,
+    };
+    for inst in all() {
+        let op = inst.class.opcode;
+        let name = inst.class.opname;
+        if op == Op::ImageWrite {
             return true;
         }
-        idx += wc;
+        if name.starts_with("Atomic") && op != Op::AtomicLoad {
+            return true;
+        }
+        if matches!(op, Op::Store | Op::CopyMemory | Op::CopyMemorySized) && shared_ptr(inst.operands.first()) {
+            return true;
+        }
     }
     false
 }
@@ -339,5 +343,60 @@ mod tests {
         assert!(spirv_writes_memory(&build(StorageClass::StorageBuffer, true)));
         assert!(!spirv_writes_memory(&build(StorageClass::StorageBuffer, false)));
         assert!(!spirv_writes_memory(&build(StorageClass::Private, true)));
+        // Malformed SPIR-V fails safe.
+        assert!(spirv_writes_memory(&[0u8; 24]));
+        assert!(spirv_writes_memory(&[1, 2, 3]));
+    }
+
+    /// A store through a pointer the access-chain rule misses: one loaded
+    /// from a variable (PhysicalStorageBuffer, through a Function-class
+    /// pointer-to-pointer), one made by ConvertUToPtr, and an OpCopyMemory
+    /// into a storage buffer.
+    #[test]
+    fn indirect_pointer_writes_are_found() {
+        use rspirv::binary::Assemble;
+        use rspirv::spirv::*;
+        let build = |how: u32| {
+            let mut b = rspirv::dr::Builder::new();
+            b.capability(Capability::Shader);
+            b.capability(Capability::PhysicalStorageBufferAddresses);
+            b.capability(Capability::Int64);
+            b.memory_model(AddressingModel::PhysicalStorageBuffer64, MemoryModel::GLSL450);
+            let void = b.type_void();
+            let fnt = b.type_function(void, vec![]);
+            let f = b.type_float(32, None);
+            let u64t = b.type_int(64, 0);
+            let one = b.constant_bit32(f, 1.0f32.to_bits());
+            let addr = b.constant_bit64(u64t, 0x1000);
+            let p_psb = b.type_pointer(None, StorageClass::PhysicalStorageBuffer, f);
+            let p_fn_psb = b.type_pointer(None, StorageClass::Function, p_psb);
+            let p_ssbo = b.type_pointer(None, StorageClass::StorageBuffer, f);
+            let p_fn = b.type_pointer(None, StorageClass::Function, f);
+            let ssbo = b.variable(p_ssbo, None, StorageClass::StorageBuffer, None);
+            let m = b.begin_function(void, None, FunctionControl::NONE, fnt).unwrap();
+            b.begin_block(None).unwrap();
+            let slot = b.variable(p_fn_psb, None, StorageClass::Function, None);
+            let local = b.variable(p_fn, None, StorageClass::Function, None);
+            match how {
+                0 => {
+                    let p = b.load(p_psb, None, slot, None, vec![]).unwrap();
+                    b.store(p, one, Some(MemoryAccess::ALIGNED), vec![rspirv::dr::Operand::LiteralBit32(4)]).unwrap();
+                }
+                1 => {
+                    let p = b.convert_u_to_ptr(p_psb, None, addr).unwrap();
+                    b.store(p, one, Some(MemoryAccess::ALIGNED), vec![rspirv::dr::Operand::LiteralBit32(4)]).unwrap();
+                }
+                2 => b.copy_memory(ssbo, local, None, None, vec![]).unwrap(),
+                _ => b.copy_memory(local, ssbo, None, None, vec![]).unwrap(),
+            }
+            b.ret().unwrap();
+            b.end_function().unwrap();
+            b.entry_point(ExecutionModel::Fragment, m, "main", vec![]);
+            b.module().assemble().iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()
+        };
+        assert!(spirv_writes_memory(&build(0)), "store through a loaded pointer");
+        assert!(spirv_writes_memory(&build(1)), "store through ConvertUToPtr");
+        assert!(spirv_writes_memory(&build(2)), "CopyMemory into a storage buffer");
+        assert!(!spirv_writes_memory(&build(3)), "CopyMemory into a local");
     }
 }

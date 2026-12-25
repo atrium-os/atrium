@@ -439,6 +439,8 @@ const EXT_DYN_DEPTH_BIAS: u32 = 1 << 14;
 const EXT_DYN_PRIMITIVE_RESTART: u32 = 1 << 15;
 const EXT_DYN_COLOR_WRITE_ENABLE: u32 = 1 << 16;
 const EXT_DYN_VERTEX_BINDING_STRIDE: u32 = 1 << 17;
+const EXT_DYN_DEPTH_BOUNDS: u32 = 1 << 18;
+const EXT_DYN_BLEND_CONSTANTS: u32 = 1 << 19;
 
 const EXT_DYN3_POLYGON_MODE: u32 = 1 << 0;
 const EXT_DYN3_DEPTH_CLAMP_ENABLE: u32 = 1 << 1;
@@ -493,6 +495,8 @@ struct StaticPipelineDynState {
     color_blend_enable: [u8; 8],
     color_blend_equation: [[u32; 6]; 8],
     color_write_mask: [u8; 8],
+    depth_bounds: [f32; 2],
+    blend_constants: [f32; 4],
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -9496,6 +9500,8 @@ unsafe fn extract_static_pipeline_dyn_state(
                     ash::vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE => {
                         dyn_mask |= EXT_DYN_VERTEX_BINDING_STRIDE
                     }
+                    ash::vk::DynamicState::DEPTH_BOUNDS => dyn_mask |= EXT_DYN_DEPTH_BOUNDS,
+                    ash::vk::DynamicState::BLEND_CONSTANTS => dyn_mask |= EXT_DYN_BLEND_CONSTANTS,
                     ash::vk::DynamicState::POLYGON_MODE_EXT => {
                         dyn_mask_eds3 |= EXT_DYN3_POLYGON_MODE
                     }
@@ -9661,6 +9667,12 @@ unsafe fn extract_static_pipeline_dyn_state(
             s.compare_op.as_raw() as u32,
         ]
     };
+    let blend_constants = if info.p_color_blend_state.is_null() {
+        [0.0; 4]
+    } else {
+        // SAFETY: `p_color_blend_state` points to a caller-owned `VkPipelineColorBlendStateCreateInfo`.
+        unsafe { (*info.p_color_blend_state).blend_constants }
+    };
     if info.p_depth_stencil_state.is_null() {
         StaticPipelineDynState {
             dyn_mask,
@@ -9697,6 +9709,8 @@ unsafe fn extract_static_pipeline_dyn_state(
             color_blend_enable,
             color_blend_equation,
             color_write_mask,
+            depth_bounds: [0.0, 1.0],
+            blend_constants,
         }
     } else {
         // SAFETY: `p_depth_stencil_state` points to a valid `VkPipelineDepthStencilStateCreateInfo`.
@@ -9736,6 +9750,8 @@ unsafe fn extract_static_pipeline_dyn_state(
             color_blend_enable,
             color_blend_equation,
             color_write_mask,
+            depth_bounds: [ds.min_depth_bounds, ds.max_depth_bounds],
+            blend_constants,
         }
     }
 }
@@ -9851,6 +9867,21 @@ fn emit_static_pipeline_dyn_state(
             FrameOp::SetColorWriteEnable,
             &sds.color_write_enable_mask.to_le_bytes(),
         );
+    }
+    if (dm & EXT_DYN_DEPTH_BOUNDS) == 0 && sds.depth_bounds.iter().all(|v| v.is_finite()) {
+        let mut body = [0u8; 8];
+        body[0..4].copy_from_slice(&sds.depth_bounds[0].to_le_bytes());
+        body[4..8].copy_from_slice(&sds.depth_bounds[1].to_le_bytes());
+        let _ = cb.frame.push(FrameOp::SetDepthBounds, &body);
+    }
+    // SAFETY: `cb` borrows a live `AtriumCommandBuffer` whose `device` is null or live.
+    if (dm & EXT_DYN_BLEND_CONSTANTS) == 0
+        && sds.blend_constants.iter().all(|c| c.is_finite())
+        && !unsafe { checked_compute_lacks_extended_cmds(cb) }
+    {
+        let _ = cb.frame.push_set_blend_constants(aqueduct_gpu::frame::SetBlendConstantsCmd {
+            constants: sds.blend_constants,
+        });
     }
     if (dm & EXT_DYN_VERTEX_BINDING_STRIDE) == 0 {
         let _ = cb.frame.push(
@@ -37951,19 +37982,29 @@ devices: Vec::new(),
         let ds_static = vk::PipelineDepthStencilStateCreateInfo::default()
             .stencil_test_enable(true)
             .front(st_face)
-            .back(st_face);
+            .back(st_face)
+            .min_depth_bounds(0.25)
+            .max_depth_bounds(0.75);
+        let cb_static = vk::PipelineColorBlendStateCreateInfo::default().blend_constants([0.5; 4]);
         let rs_static = vk::PipelineRasterizationStateCreateInfo::default()
             .depth_bias_enable(true)
             .depth_bias_constant_factor(2.0);
-        let dyn_list = [vk::DynamicState::STENCIL_REFERENCE, vk::DynamicState::DEPTH_BIAS];
+        let dyn_list = [
+            vk::DynamicState::STENCIL_REFERENCE,
+            vk::DynamicState::DEPTH_BIAS,
+            vk::DynamicState::DEPTH_BOUNDS,
+            vk::DynamicState::BLEND_CONSTANTS,
+        ];
         let dyn_ci = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_list);
         let gp_d = vk::GraphicsPipelineCreateInfo::default()
             .depth_stencil_state(&ds_static)
             .rasterization_state(&rs_static)
+            .color_blend_state(&cb_static)
             .dynamic_state(&dyn_ci);
         let gp_s = vk::GraphicsPipelineCreateInfo::default()
             .depth_stencil_state(&ds_static)
-            .rasterization_state(&rs_static);
+            .rasterization_state(&rs_static)
+            .color_blend_state(&cb_static);
         let (sds_d, sds_s) = unsafe { (extract_static_pipeline_dyn_state(&gp_d), extract_static_pipeline_dyn_state(&gp_s)) };
         dev_ref.static_dyn_states.lock().unwrap().insert(78, sds_d);
         dev_ref.static_dyn_states.lock().unwrap().insert(79, sds_s);
@@ -37980,21 +38021,27 @@ devices: Vec::new(),
         unsafe {
             vkCmdSetStencilReference(cb2, 3, 5);
             vkCmdSetDepthBias(cb2, 7.0, 0.0, 0.0);
+            vkCmdSetDepthBounds(cb2, 0.1, 0.2);
+            vkCmdSetBlendConstants(cb2, [0.1f32; 4].as_ptr());
             vkCmdBindPipeline(cb2, gfx, 78);
             vkCmdBindPipeline(cb2, gfx, 79);
             vkCmdSetStencilReference(cb2, 3, 6);
             vkCmdSetDepthBias(cb2, 8.0, 0.0, 0.0);
+            vkCmdSetDepthBounds(cb2, 0.3, 0.4);
+            vkCmdSetBlendConstants(cb2, [0.3f32; 4].as_ptr());
             vkCmdBindPipeline(cb2, gfx, 78);
         }
         assert_eq!(unsafe { vkEndCommandBuffer(cb2) }, VK_SUCCESS);
         let cb2_ref = unsafe { &*(cb2 as *const AtriumCommandBuffer) };
         let mut dec = aqueduct_gpu::frame::FrameDecoder::new(cb2_ref.frame.as_bytes());
-        let (mut refs, mut biases) = (Vec::new(), Vec::new());
+        let (mut refs, mut biases, mut bounds, mut consts) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         while let Some((op, body)) = dec.next().unwrap() {
             let w = |i: usize| u32::from_le_bytes(body[i * 4..i * 4 + 4].try_into().unwrap());
             match op {
                 aqueduct_gpu::opcodes::FrameOp::SetStencilReference => refs.push((w(0), w(1))),
                 aqueduct_gpu::opcodes::FrameOp::SetDepthBias => biases.push(f32::from_bits(w(0))),
+                aqueduct_gpu::opcodes::FrameOp::SetDepthBounds => bounds.push((f32::from_bits(w(0)), f32::from_bits(w(1)))),
+                aqueduct_gpu::opcodes::FrameOp::SetBlendConstants => consts.push(f32::from_bits(w(0))),
                 _ => {}
             }
         }
@@ -38002,6 +38049,8 @@ devices: Vec::new(),
         // bind dynamic (nothing): the last value before a draw is 6.
         assert_eq!(refs, vec![(3, 5), (1, 9), (2, 9), (3, 6)]);
         assert_eq!(biases, vec![7.0, 2.0, 8.0]);
+        assert_eq!(bounds, vec![(0.1, 0.2), (0.25, 0.75), (0.3, 0.4)]);
+        assert_eq!(consts, vec![0.1, 0.5, 0.3]);
 
         // 4. Static depthCompareOp (e.g. NEVER) is preserved even when static depth_test_enable=false.
         dev_ref.shaders.lock().unwrap().insert(11, AtriumShaderModule {
