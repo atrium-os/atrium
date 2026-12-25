@@ -35,6 +35,7 @@
 #define DST_REG		(0u << 8)
 #define DST_MEM		(5u << 8)
 #define WR_CONFIRM	(1u << 20)
+#define CACHE_BYPASS	(3u << 25)	/* WRITE_DATA CACHE_POLICY */
 #define IB_VALID	(1u << 23)
 #define IB_PRIV		(1u << 31)
 
@@ -90,7 +91,12 @@ static u_int
 wmem(uint32_t *p, uint64_t va, uint32_t v)
 {
 	p[0] = PKT3(WRITE_DATA, 3);
-	p[1] = DST_MEM | WR_CONFIRM;
+	/*
+	 * CACHE_POLICY BYPASS: the marker goes around GL2. The privileged
+	 * write hangs the queue and the recovery's mode-2 reset drops GL2, so
+	 * an LRU marker (the default under NC pages) would be lost with it.
+	 */
+	p[1] = DST_MEM | WR_CONFIRM | CACHE_BYPASS;
 	p[2] = (uint32_t)va;
 	p[3] = (uint32_t)(va >> 32);
 	p[4] = v;

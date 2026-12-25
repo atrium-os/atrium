@@ -1,0 +1,85 @@
+crw-------  1 root wheel 0x33 Dec 25 15:58 /dev/atrium-gpu0
+crw-------  1 root wheel 0x34 Dec 25 15:58 /dev/atrium-gpu0ctl
+RDNA2 (gfx1036): tests 1-8
+1: VM fd 4, queue fd 9: shader 0x100000000, IB 0x100001000, out 0x100002000
+PASS: 1 queue: write_42 on its own MES user queue (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+PASS: 1 queue: out_seqno counts from 1 (1)
+PASS: 1 queue: a second job on the same queue (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+2b: VM fd 10, queue fd 15: shader 0x100000000, IB 0x100001000, out 0x100002000
+2c: VM fd 16, queue fd 21: shader 0x100000000, IB 0x100001000, out 0x100002000
+PASS: 2 same VAs in both VMs (out 0x100002000 / 0x100002000)
+PASS: 2 two VMs: each queue writes 64 x 42 on its own page (B No error: 0 64/64, C No error: 0 64/64)
+PASS: 3 two queues in one VM: the second runs (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+PASS: 3 two queues in one VM: the first still runs (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+4: VM fd 23, queue fd 28: shader 0x100000000, IB 0x100001000, out 0x100002000
+PASS: 4 queue fd over SCM_RIGHTS: the child's submit runs (child exit 0, completion ok, 64/64 words 42)
+PASS: 5 close in flight: the completion lands or is cancelled (Operation canceled after 0 ms)
+PASS: 5 close in flight: the VM runs clean on a new queue (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+PASS: 6 the retired ring SUBMIT ('A',4) is unknown (Inappropriate ioctl for device)
+PASS: 6 unknown queue family refused (Invalid argument)
+PASS: 6 priority other than 0 refused (Invalid argument)
+PASS: 6 QUEUE_CREATE on the client node refused (Inappropriate ioctl for device)
+PASS: 6 QUEUE_SUBMIT on a VM fd refused (Inappropriate ioctl for device)
+PASS: 6 >16 in-dependencies refused (EINVAL) (Invalid argument)
+PASS: 6 a blob that is not whole dwords refused (Invalid argument)
+PASS: 6 an empty blob refused (Invalid argument)
+PASS: 6 the first queue still runs after the refusals (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+7: VM fd 22, queue fd 27: shader 0x100000000, IB 0x100001000, out 0x100002000
+PASS: 7 fault: the faulting queue's work fails with EIO (got Input/output error after 13 ms)
+PASS: 7 fault: the lost queue refuses new work (Input/output error)
+PASS: 7 fault: another VM's queue runs on (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+PASS: 7 fault: the faulting VM runs clean on a new queue (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+PASS: 8 hang: the hung queue's work fails with EIO after hang_ms (got Input/output error after 4103 ms)
+PASS: 8 hang: the lost queue refuses new work (Input/output error)
+PASS: 8 hang: another VM's queue runs on (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+PASS: 8 hang: the hung VM runs clean on a new queue (completion ok after 0 ms, 64/64 words 42, out[0] 0x2a)
+PASS: 9c copy: not offered here, and QUEUE_CREATE refuses a copy queue (Invalid argument)
+SKIP: 9c copy queue (not offered on this device; kenv hw.atrium_rdna2.copy=1 offers it)
+SKIP: 9e queues across GFXOFF (SI_GFXOFF=1 runs it)
+22: VM fd 22, queue fd 27: shader 0x100000000, IB 0x100001000, out 0x100002000
+22: VM fd 22, queue fd 27: shader 0x100000000, IB 0x100001000, out 0x100002000
+22: VS 0x100003000, PS 0x100003400, target 0x100004000, debug 0x100008000, rings 0x18000000 (10752 KiB); 431 dwords of PM4
+PASS: 22 GLSL triangle: the draw completes on the gfx queue (completion ok after 0 ms)
+22: pipeline statistics: PS inv 640 clip prims 1 clip inv 1 VS inv 3 GS inv 1 GS prims 0 IA prims 1 IA verts 3 HS inv 0 DS inv 0 CS inv 0
+22: |................................|
+22: |................................|
+22: |................................|
+22: |................................|
+22: |........################........|
+22: |..........##############........|
+22: |...........############.........|
+22: |............###########.........|
+22: |.............##########.........|
+22: |..............########..........|
+22: |................######..........|
+22: |.................####...........|
+22: |..................###...........|
+22: |...................##...........|
+22: |................................|
+22: |................................|
+PASS: 22 GLSL triangle: every pixel inside is the colour, every pixel outside untouched (inside 0/600 wrong, outside 0/3368 wrong, edge pixels lit 40, pixel (32,24) 0xff00ffff want 0xff00ffff; first wrong (-1,-1) 0 want 0)
+23: VM fd 22, queue fd 27: shader 0x100000000, IB 0x100001000, out 0x100002000
+23: VS 0x100003000, PS 0x100003400, target 0x100004000, debug 0x100008000, rings 0x18000000 (10752 KiB); 435 dwords of PM4
+PASS: 23 colour triangle: the draw completes on the gfx queue (completion ok after 0 ms)
+23: pipeline statistics: PS inv 640 clip prims 1 clip inv 1 VS inv 3 GS inv 1 GS prims 0 IA prims 1 IA verts 3 HS inv 0 DS inv 0 CS inv 0
+23: |................................|
+23: |................................|
+23: |................................|
+23: |................................|
+23: |........################........|
+23: |..........##############........|
+23: |...........############.........|
+23: |............###########.........|
+23: |.............##########.........|
+23: |..............########..........|
+23: |................######..........|
+23: |.................####...........|
+23: |..................###...........|
+23: |...................##...........|
+23: |................................|
+23: |................................|
+PASS: 23 colour triangle: every pixel inside is the interpolated colour (within 3/255), every pixel outside untouched (inside 0/600 wrong, outside 0/3368 wrong, edge pixels lit 40, pixel (32,24) 0xff365b6e want 0xff365b6e; first wrong (-1,-1) 0 want 0)
+SKIP: 9d GPU reset under open clients (SI_RECOVER=1 runs it)
+si_client_test: 32 passed, 0 failed: PASS
+si_client_test exit 0
+unloaded
