@@ -13852,21 +13852,28 @@ fn a_thread_stopped_in_the_middle_of_its_call_has_the_calls_status_when_it_runs_
 /// though its own call is not over.
 #[test]
 fn a_core_in_its_own_call_lets_go_of_the_registers_of_a_thread_that_is_destroyed() {
-    for revoke in [false, true] {
-        let (mut w, a, b, c, _) = run_world();
-        let free: Vec<SlotRef> = [b, c]
+    // By Delete of its last capability, by Revoke of the memory it
+    // was made from, by Revoke of the memory of a CNode that holds
+    // its only capability (the thread has a capability until the
+    // dying CNode's slot is reached); and by the core's own call.
+    for (end, own) in [(0, false), (1, false), (2, false), (0, true)] {
+        let (mut w, a, b, c, d) = run_world();
+        let free: Vec<SlotRef> = [b, c, d]
             .into_iter()
             .flat_map(|cnode| (0..8).map(move |i| slot(cnode, i)))
             .filter(|s| w.model.slot_view(*s).is_ok_and(|v| v.cap.is_none()))
             .collect();
         let (thread, time, memory) = (free[0], free[1], free[2]);
-        let make = Op::Retype {
-            untyped: S::BOOT_UNTYPED_SLOT,
-            kind: Kind::Untyped,
-            bits: 14,
-            dsts: vec![memory],
-        };
-        assert_eq!(w.apply(&make), Ok(true));
+        let (other, table) = (free[3], free[4]);
+        for dst in [memory, other] {
+            let make = Op::Retype {
+                untyped: S::BOOT_UNTYPED_SLOT,
+                kind: Kind::Untyped,
+                bits: 14,
+                dsts: vec![dst],
+            };
+            assert_eq!(w.apply(&make), Ok(true));
+        }
         for (kind, dst) in [(Kind::Thread, thread), (Kind::SchedContext, time)] {
             let make = Op::Retype {
                 untyped: memory,
@@ -13887,19 +13894,51 @@ fn a_core_in_its_own_call_lets_go_of_the_registers_of_a_thread_that_is_destroyed
         }
         let id = object(&w, thread);
         let at = Some(w.headers[&id.0].at().raw());
+        let thread = if end == 2 {
+            let make = Op::Retype {
+                untyped: other,
+                kind: Kind::CNode,
+                bits: 0,
+                dsts: vec![table],
+            };
+            assert_eq!(w.apply(&make), Ok(true));
+            let inside = slot(object(&w, table), 0);
+            assert_eq!(w.apply(&Op::Move(thread, inside)), Ok(true));
+            inside
+        } else {
+            thread
+        };
         // Core 0 ran it and has its registers; then it is in a call
         // of its own that waits for core 2.
         assert!(w.dispatch(0, thread));
         assert!(w.yield_core(0));
+        if own {
+            // The core's own call destroys it: the registers go
+            // before the call waits for anybody.
+            let dropped = w.cored().hw.dropped;
+            let how = by(&mut w, 0, Op::Delete(thread, 1000));
+            assert_eq!(w.kernel.running(0).unwrap().registers, None);
+            assert_eq!(w.cored().hw.dropped, dropped + 1);
+            if how == JoinOutcome::Waiting {
+                w.serve(1);
+                w.serve(2);
+                assert_eq!(w.retire(0), Some(JoinOutcome::Done));
+            } else {
+                assert_eq!(how, JoinOutcome::Done);
+            }
+            assert_eq!(w.model.object_kind(id), None);
+            w.settle();
+            continue;
+        }
         assert!(w.dispatch(2, slot(a, 1)));
         assert_eq!(by(&mut w, 0, Op::Suspend(slot(a, 1))), JoinOutcome::Waiting);
         assert_eq!(w.kernel.running(0).unwrap().registers, at);
         // The thread is destroyed from core 1: the call names it for
         // core 0 and waits.
-        let end = if revoke {
-            Op::Revoke(memory, 1000)
-        } else {
-            Op::Delete(thread, 1000)
+        let end = match end {
+            0 => Op::Delete(thread, 1000),
+            1 => Op::Revoke(memory, 1000),
+            _ => Op::Revoke(other, 1000),
         };
         assert_eq!(by(&mut w, 1, end), JoinOutcome::Waiting);
         assert_eq!(w.model.object_kind(id), Some(Kind::Thread));

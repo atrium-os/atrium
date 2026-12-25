@@ -4857,10 +4857,15 @@ Review of 2de36fe (no High). Asked for and built:
     (kernel; both; model alone); both keep it with the
     test's own look removed, which the joined model's
     `FreedThread` check finds after the step that frees the
-    thread. All found. Not done: the waiting core's own
-    call being the one that destroys the thread has no test
-    of its own (that path drops the registers at the end of
-    the call's entry, before any wait, as it did).
+    thread. All found. Reviewed of 32b2b708: closed, with
+    two Lows, both built 2026-12-25: the same test has a
+    third arm (Revoke of the memory of a CNode that holds
+    the thread's only capability, where the thread still
+    has a capability until the dying CNode's slot is
+    reached) and a fourth (the core's own call deletes the
+    thread whose registers it has: they go before the call
+    waits). The plants that keep a dying thread's
+    registers are found by the new arms too.
     (What follows is the entry as first written.)
      `Thread.ReadRegisters`,
     `WriteRegisters` and `ReadFaults` are in the model
