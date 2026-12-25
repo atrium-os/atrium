@@ -1014,6 +1014,8 @@ mod tests {
         let mut byte = [0u8; 1];
         match (&*client).read(&mut byte) {
             Ok(0) => false,
+            // A door that closes with this client still waiting at it.
+            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => false,
             Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => true,
             other => panic!("{other:?}"),
         }
@@ -1041,9 +1043,17 @@ mod tests {
         // Its worker is ended with the jail, and the door no longer answers.
         client.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
         assert_eq!(std::io::Read::read(&mut &client, &mut [0u8; 1]).unwrap(), 0, "the worker outlived its jail");
-        std::thread::sleep(std::time::Duration::from_millis(700));
-        let late = UnixStream::connect(&path);
-        assert!(late.is_err() || !served(&late.unwrap()), "a door answered after its jail went");
+        // At once, while the door's thread may not have seen the stop yet,
+        // and until the door is shut: nobody is served.
+        let asked = std::time::Instant::now();
+        loop {
+            match UnixStream::connect(&path) {
+                Err(_) => break,
+                Ok(late) => assert!(!served(&late), "a door answered after its jail went"),
+            }
+            assert!(asked.elapsed() < std::time::Duration::from_secs(20), "the door stayed open after its jail went");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         assert!(!broker.revoke(5), "a jail without a door was revoked");
         assert!(broker.doors().is_empty());
     }
