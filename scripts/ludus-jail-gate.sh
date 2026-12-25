@@ -750,17 +750,22 @@ THIEF
     check "a restarted broker is sent the door of a jail that was already there, and serves it" "1 1 65014" \
         "$(grep -c "broker: door of $djail " "$broker_log" | awk '{ print ($1 >= 1) }') $(awk -v jail="$djail" '/broker: listening on / { n = 0 } index($0, "REFUSED uid 0 at the door of " jail " ") { n = 1 } END { print n + 0 }' "$broker_log") $(broker_uids)"
     # The app goes: its door goes with it, on the host and at the broker.
-    kill "$stopped" 2>/dev/null || true
-    wait "$stopped" 2>/dev/null || true
+    # Its program is ended in the jail: the launch command going away
+    # does not end an app. The launch broker then removes the jail and,
+    # before that, the door.
+    pkill -9 -j "$(jls -j "$djail" jid 2>/dev/null || echo none)" >/dev/null 2>&1 || true
     waited=0
     while { [ -e "$door" ] || jls -j "$djail" jid >/dev/null 2>&1; } && [ "$waited" -lt 60 ]; do
         sleep 1
         waited=$((waited + 1))
     done
+    kill "$stopped" 2>/dev/null || true
+    wait "$stopped" 2>/dev/null || true
+    echo "after $waited s: jail $(jls -j "$djail" jid 2>/dev/null || echo gone), door $(ls -d "$door" 2>/dev/null || echo gone)" >>"$output/igpu-doors.txt"
     sleep 1
     nc -U -w 3 "$door/aqueduct-gpu.sock" </dev/null >/dev/null 2>&1 && echo "connected after the jail went" >>"$output/igpu-doors.txt"
-    check "when the app's jail has gone its door is gone, and the broker has closed it" "0 1 0" \
-        "$(ls -d "$door" 2>/dev/null | wc -l | tr -d ' ') $(grep -c "broker: $djail (jail [0-9]*) is gone: door closed" "$broker_log" || true) $(grep -c 'connected after the jail went' "$output/igpu-doors.txt" || true)"
+    check "when the app's jail has gone its door is gone, and the broker has closed it" "gone 0 1 0" \
+        "$(jls -j "$djail" jid 2>/dev/null || echo gone) $(ls -d "$door" 2>/dev/null | wc -l | tr -d ' ') $(grep -c "broker: $djail (jail [0-9]*) is gone: door closed" "$broker_log" || true) $(grep -c 'connected after the jail went' "$output/igpu-doors.txt" || true)"
     [ "$GATE_FAILS" = 0 ] || { cat "$output/igpu-doors.txt" "$output/igpu-doors-host.txt" "$output/igpu-doors-second.txt"; tail -30 "$broker_log"; tail -20 /var/log/atrium/portcullisd-ludus.log; } 2>/dev/null || true
     # What the broker refused in these controls is not counted against the plays.
     refused_before=$(grep -c 'REFUSED' "$broker_log" || true)
