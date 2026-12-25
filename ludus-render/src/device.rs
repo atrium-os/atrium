@@ -102,6 +102,10 @@ pub trait Device {
     fn name(&self) -> String;
     /// Width and height of the target in pixels.
     fn extent(&self) -> (u32, u32);
+    /// The buffer holds `bytes` until it is destroyed: there is no way to
+    /// rewrite one, and an id is never given out twice. The renderer's kept
+    /// shadow map relies on both; an operation that changed a buffer's
+    /// contents would have to change what `Renderer` compares.
     fn create_buffer(&mut self, usage: BufferUse, bytes: &[u8]) -> Result<BufferId>;
     /// Unknown ids are ignored.
     fn destroy_buffer(&mut self, buffer: BufferId);
@@ -122,6 +126,15 @@ pub trait Device {
     /// What the scene passes from now on leave to read. A device that keeps
     /// everything whatever it is told need not override this.
     fn set_readback(&mut self, _readback: Readback) {}
+    /// For a measurement: from now on time each shadow pass, each scene
+    /// pass, each scene pass's copies (submitted by themselves, which a
+    /// device does only while it is timing) and each read of shown bytes.
+    fn time_parts(&mut self) {}
+    /// The count and the 10th percentile, median and 90th percentile, in microseconds, of the shadow passes,
+    /// scene passes, copies and reads timed; `None` if nothing is timed.
+    fn parts(&self) -> Option<[(usize, [u64; 3]); 4]> {
+        None
+    }
     /// The last scene pass as it is shown: four bytes a pixel, rows top to
     /// bottom, sRGB-encoded red, green and blue clamped to 0..=1, then 255.
     /// A device with no target of its own for it encodes its colour here.

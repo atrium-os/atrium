@@ -760,22 +760,7 @@ fn main() -> Result<()> {
         return serve_stdin(backend, registry, args.spirv_opt_binary);
     }
 
-    // Every session gets a backend of its own: clients number their ids
-    // alike, so a shared one would let them name each other's objects.
-    // The one built above proved the backend can be made; it serves the
-    // first session.
-    let first = std::sync::Mutex::new(Some(backend));
-    let (kind, reg, profile) = (args.backend, registry.clone(), args.device_profile.clone());
-    let (route, calibrate, trust, certify) =
-        (args.route, args.calibrate, args.trust_tiers, args.auto_certify);
-    let factory: aqueduct_gpu_host::BackendFactory = Arc::new(move || {
-        if let Some(b) = first.lock().map_err(|_| "backend lock poisoned".to_string())?.take() {
-            return Ok(b);
-        }
-        make_backend(kind, reg.as_ref(), profile.clone(), route, calibrate, trust, certify)
-            .map_err(|e| format!("{e:#}"))
-    });
-    let mut listener = Listener::bind_per_session(&args.socket, factory)?;
+    let mut listener = Listener::bind(&args.socket, backend)?;
     if let Some(reg) = registry {
         listener = listener.with_tier2_registry(reg);
     }

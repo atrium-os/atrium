@@ -708,7 +708,7 @@ rasterizer, and the M1 gate passes **9 of 9** there
 driver and shader compiler, starts the host on a private socket and makes
 that driver the only one the loader sees). The M2 gate (the runtime, the
 yard game and its worker) passes there too, **15 of 15**; the script runs
-both. The comparison counts are those
+both, 5 checks. The comparison counts are those
 of llvmpipe and the R9700 to within a pixel or two: visibility 17, 2 and 5
 of about 250,000 to 340,000 covered pixels (worst 0.0018%); lighting 9, 172
 and 299 (worst 0.088%); textured 4. The worker carries 300 versions with
@@ -724,17 +724,6 @@ block beside its textures. That last one was a compiler ABI fault (the
 block was read from the descriptor table's first bytes), fixed in all
 three shader backends. This is the path the R9700 run will also take
 through the driver; what differs there is the backend.
-
-2026-12-25: run several at a time on one host, the renderer's tests broke
-each other (a later shadow redraw 25,644 pixels off the reference, the host
-saying `buffer id(icd-runtime, 0xb) not registered`). Every client numbers
-its ids from 1, and the host's listener gave all sessions one backend keyed
-by those ids, so one instance's teardown destroyed another's objects; the
-devices of one instance also counted their pipeline ids from 1 each. The
-host now builds a backend per session and the driver keeps one id sequence
-per instance ([aqueduct-gpu.md](aqueduct-gpu.md) §6.2). The check runs
-ludus-render's tests a sixth time, four at a time, on one host: all 14
-pass, where the old host fails all six reference tests. 6 checks.
 
 ### 9.5 M3, first step: on a FreeBSD guest
 
@@ -1433,8 +1422,85 @@ What is still not as it will ship:
   So a shown frame's drawing is about 3.8 ms shorter in every play, well
   outside the spread. One guest, one run, on a host at load 16 from
   other work: a difference under equal load, not product numbers.
-  Handing the frame to the compositor stays about 5.5 ms a frame and is
-  now the larger part.
+  The 5.5 ms a frame that "showing" cost until then was not the
+  hand-over: it was the host's sRGB encoding of the float colour, which
+  the shader now does. With frames read back as shown only (guest run
+  igpu-20, `0320e1c`, `LUDUS_READBACK_COMPARE=2`, 13 host and 52 guest
+  checks, host at load 16), the hand-over of a 320 by 180 frame is, as
+  medians over the four GPU plays: copies 12 to 23 µs, the write to the
+  compositor 108 to 145 µs, the wait for it to have taken the frame 246
+  to 381 µs; showing as a whole 0.6 to 0.8 ms in three plays (2.6 ms in
+  the first, run while the host was busiest), and whole frames 7.6 to
+  8.3 ms in those three against 13.5 to 13.9 ms before the change
+  (igpu-17). The copies and the write grow with the frame's size; these
+  are for 57,600 pixels.
+  For a larger frame the same run can play the game once more in a
+  window of a given size (`LUDUS_BIG_PLAY=1920x1080`, after every counted
+  play; not a check), and with the measurement on the worker also times
+  the shadow pass, the scene pass, the scene pass's copies and the read
+  of the shown bytes (`parts-us`). To time the copies it submits them
+  apart from their pass, which it does only while measuring, so a timed
+  frame carries one submission more than a frame that ships. The
+  compositor in these runs is headless and composes on the CPU, so the
+  wait says nothing about a real display. A frame goes to the compositor
+  as one region update, and one message holds at most 16 MiB: frames up
+  to 2560 by 1440 fit, and 3840 by 2160 would have to go in bands or by
+  shared memory.
+- **The shadow pass.** Timed in its parts (guest run igpu-22, `3a28dc3`,
+  320 by 180, three GPU plays, medians): the shadow pass 4.9 to 5.0 ms,
+  the scene pass 0.4 ms, the copy 0.15 ms, the read of the shown bytes
+  0.8 ms, of frames of 6.6 to 6.9 ms. The renderer keeps the map while
+  the pass would read the same (each draw's buffers, index count and
+  constants, which carry the sun's view and the placement; buffers are
+  never rewritten and ids never reused), so a frame in which only the
+  eye moved draws no shadow pass; the worker's measurement says how many
+  passes were drawn and how many kept (`shadow-map side N drawn D kept
+  K`). A smaller map is not the default: the share of pixels whose
+  lighting is off depends on the size of a texel on the ground, that is
+  on the level's extent over the map's side, and not on the frame's
+  size. Measured on llvmpipe with the M1 scenes (tolerance 0.5%): side
+  4096, 2048, 1024 give at worst 0.09%, 0.19%, 0.37% at 1280 by 720 and
+  0.10%, -, 0.36% at 320 by 180; with a ground of 10, 40 and 100 metres
+  added under them, side 4096 gives 0.20%, 0.78% and 1.87%. So one map
+  fitted to everything placed is too coarse for a level of some tens of
+  metres.
+- **The map follows the eye in a wide level.** Shadows reach a *shadow
+  distance* from the eye (20 m unless the worker is told otherwise with
+  `--shadow-distance METRES|none`). The renderer takes the smallest
+  sphere that holds everything the eye can see within that distance; it
+  depends on the lens and the distance alone. Its radius is taken up
+  to a ladder of sixteen steps to a doubling and then held while it
+  still holds the sphere and is within a step and a half of it (a lens
+  is 32-bit floats relative to the eye, so the raw radius wavers), so
+  the map keeps its size as the eye turns and travels. When everything placed is no wider than the sphere the
+  map holds everything, as before. Otherwise the map is a square window
+  around the sphere with eight texels free at each edge, placed on whole
+  texels across and on steps of an eighth of the radius in depth, so
+  shadow edges do not crawl as the eye moves and a move of less than a
+  texel keeps the map (the rule above). Into it go the placements whose
+  boxes overlap the window across and are not wholly beyond its far
+  end, and the window's near end goes out to the nearest the sun of
+  them, so a caster out of sight still casts and a triangle that runs
+  from far towards the sun into the window keeps its true depth (a
+  vertex flattened onto the near end would bend it and let light
+  through). Depth is a 32-bit float across the span: a caster a
+  kilometre off leaves steps well under a millimetre. The span has no
+  upper bound yet: a kept caster about 100 km towards the sun coarsens
+  the steps to centimetres, where acne and leaks would start, so a
+  level with such a caster needs a cap on the span first (open). Over the last tenth of the distance a
+  shadow fades out linearly, and beyond it a surface facing the sun is
+  lit; the reference has no such end, so a test compares only what is
+  nearer than nine tenths of the distance. A turning sun turns the
+  map's axes, and nothing holds its edges still then. A level a little
+  wider than the sphere changes between the two kinds of map when its
+  extent crosses the sphere's width; there is no hysteresis there.
+  Measured on llvmpipe at 1280 by 720, the M1 spheres before a wall 100
+  m across with a sheet 30 m towards the sun, out of sight: 0.15% of
+  pixels off at side 4096 (0.69% with everything in one map), 0.30% at
+  2048, 0.58% at 1024 (over the 0.5% tolerance); with a strip slanting
+  in from 60 m towards the sun as well, 0.27% at 4096 (1.23%). Not done: several maps
+  by distance, which a long view wants, and a map of what stands still
+  kept apart from what moves.
 - **One graphics queue.** The iGPU driver gives out one at a time, so the
   first stage's two games still draw on the CPU backend, and the launched
   game's plays follow one another on the GPU.

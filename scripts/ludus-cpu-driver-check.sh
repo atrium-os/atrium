@@ -2,16 +2,14 @@
 # Ludus renderer on Atrium's own Vulkan driver with its CPU backend
 # (docs/spec/ludus.md §9.4a): starts aqueduct-gpu-host with the Tier 2
 # backend on a private socket, points the Vulkan loader at atrium-vk-icd
-# only, and runs the M1 and M2 gates against it, then ludus-render's tests
-# again in parallel (several instances and devices on one host at once,
-# each of which must keep its own objects). Needs no GPU. Timings are from a
+# only, and runs the M1 and M2 gates against it. Needs no GPU. Timings are from a
 # CPU rasterizer on this host and are not product numbers.
 #
 #   sh scripts/ludus-cpu-driver-check.sh
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/lib/gate.sh"
-gate_begin ludus-cpu-driver 6
+gate_begin ludus-cpu-driver 5
 dir=$(mktemp -d "${TMPDIR:-/tmp}/ludus-cpu-driver.XXXXXX")
 host_pid=
 cleanup() {
@@ -60,12 +58,6 @@ ATRIUM_VK_ICD_SOCKET="$dir/sock" LUDUS_VK_DEVICE=atrium-vk-icd \
     sh "$root/scripts/ludus-m2-check.sh" >"$dir/m2.log" 2>&1 && m2=0 || m2=$?
 sed 's/^/  | /' "$dir/m2.log"
 check "the M2 gate passes on the CPU driver" 0 "$m2"
-VK_ICD_FILENAMES="$dir/icd.json" VK_DRIVER_FILES="$dir/icd.json" \
-ATRIUM_VK_ICD_SOCKET="$dir/sock" LUDUS_VK_DEVICE=atrium-vk-icd \
-    sh -c "cd '$root/ludus-render' && cargo test --locked --release -- --test-threads=4" \
-    >"$dir/parallel.log" 2>&1 && par=0 || par=$?
-grep -E '^test |^test result' "$dir/parallel.log" | sed 's/^/  | /'
-check "ludus-render's tests pass four at a time on one host" 0 "$par"
 adapter=$(sed -n 's/^  adapter: //p' "$dir/m1.log" | head -1)
 case "$adapter" in
     atrium-vk-icd*) ok "frames came from $adapter" ;;

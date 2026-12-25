@@ -43,9 +43,12 @@ void main() {
     if (f.sun_direction.w > 0.0 && cosine > 0.0) {
         vec4 s = f.shadow_from_rel * vec4(rel + n * f.shadow_bias.x, 1.0);
         float nearest = textureLod(shadow, s.xy * 0.5 + 0.5, 0.0).r;
-        if (s.z - f.shadow_bias.y <= nearest) {
-            light += f.sun_irradiance.rgb * cosine;
-        }
+        // A map fitted near the eye reaches only so far: over the last of
+        // that distance its shadows fade out (z: one over the fade's
+        // length, w: where it begins; zeros for a map of everything).
+        float faded = clamp((length(rel) - f.shadow_bias.w) * f.shadow_bias.z, 0.0, 1.0);
+        float lit_by_sun = s.z - f.shadow_bias.y <= nearest ? 1.0 : faded;
+        light += f.sun_irradiance.rgb * cosine * lit_by_sun;
     }
     vec4 lit = vec4(d.reflectance * textureLod(base, st, 0.0).rgb * light, 1.0);
     colour = lit;
