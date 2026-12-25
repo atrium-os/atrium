@@ -495,16 +495,25 @@ if [ "$igpu" = 1 ]; then
     # starts every executor as a jail through Portcullis; it mints a device
     # descriptor for each client at the control node and passes it into
     # the jail. No jail has a GPU node: not the game's, the worker's or the
-    # executor's. TEMPORARY: this broker runs as root, because the iGPU
-    # driver asks for driver privilege on every control call, whoever
-    # owns the node, so the broker's own user cannot mint. A shipped broker
-    # is not root.
-    [ "${LUDUS_GATE_DISPOSABLE:-0}" = 1 ] || gate_abort "the GPU stage runs a root broker: disposable guests only"
+    # executor's. The control node is root's; the gate gives it to the
+    # broker's user, as a shipped system's devfs rule would, and the driver
+    # lets the user that opened it mint. LUDUS_GATE_IGPU_BROKER=root is for
+    # a driver older than that, which asks for driver privilege on every
+    # control call: TEMPORARY, a shipped broker is not root.
+    [ "${LUDUS_GATE_DISPOSABLE:-0}" = 1 ] || gate_abort "the GPU stage changes the control node's owner: disposable guests only"
     [ -c /dev/atrium-gpu0ctl ] || gate_abort "the GPU driver has no control node (/dev/atrium-gpu0ctl)"
     kill "$broker_pid" 2>/dev/null || true
     wait "$broker_pid" 2>/dev/null || true
     rm -f "$gpu_socket"
-    /usr/bin/env -i PATH="$PATH" RUST_LOG=info \
+    igpu_broker_uid=65014
+    as_broker="/usr/sbin/chroot -u _aqueduct-gpu -g _aqueduct-gpu -G _aqueduct-gpu /"
+    if [ "${LUDUS_GATE_IGPU_BROKER:-own}" = root ]; then
+        igpu_broker_uid=0
+        as_broker=
+    else
+        chown _aqueduct-gpu /dev/atrium-gpu0ctl || gate_abort "the control node could not be given to the broker"
+    fi
+    $as_broker /usr/bin/env -i PATH="$PATH" RUST_LOG=info \
         AQUEDUCT_GPU_WORKER_APP="$gpu_direct" AQUEDUCT_GPU_WORKER_DEVICE=minted \
         /usr/local/libexec/ludus-gate/aqueduct-gpu-broker --transport broker \
         --socket "$gpu_socket" </dev/null >"$output/gpu-broker-igpu.log" 2>&1 3>&- &
@@ -842,9 +851,9 @@ $(sed -n 's/^scene [^ ]* on //p' "$output/launch.txt" "$output/launch-again.txt"
         check "every worker of the launched game drew on the GPU" "$((2 + mode))" \
             "$(sed -n 's/^scene [^ ]* on //p' "$output/launch.txt" "$output/launch-again.txt" "$output/launch-mode.txt" 2>/dev/null |
                 grep -c 'atrium-vk-icd (amd:' || true)"
-        check "each GPU executor was a jail from the broker, on a descriptor it minted" \
-            "1 $((2 + mode)) 0" \
-            "$(grep -c 'each worker gets a minted GPU device descriptor' "$output/gpu-broker-igpu.log" || true) $(grep -c -E 'broker: uid [1-9][0-9]* -> worker gpu[0-9]+ \(jail\)' "$output/gpu-broker-igpu.log" || true) $(grep -c 'REFUSED' "$output/gpu-broker-igpu.log" || true)"
+        check "each GPU executor was a jail from the broker (uid $igpu_broker_uid), on a descriptor it minted" \
+            "$igpu_broker_uid 1 $((2 + mode)) 0" \
+            "$(ps -p "$broker_pid" -o uid= | tr -d ' ') $(grep -c 'each worker gets a minted GPU device descriptor' "$output/gpu-broker-igpu.log" || true) $(grep -c -E 'broker: uid [1-9][0-9]* -> worker gpu[0-9]+ \(jail\)' "$output/gpu-broker-igpu.log" || true) $(grep -c 'REFUSED' "$output/gpu-broker-igpu.log" || true)"
         check "the executor's jail had no GPU node while it drew" "1 0" \
             "$(grep -c '^jail ' "$output/igpu-executor-dev.txt" 2>/dev/null || true) $(grep -c 'atrium-gpu' "$output/igpu-executor-dev.txt" 2>/dev/null || true)"
         [ "$GATE_FAILS" = 0 ] || tail -30 "$output/gpu-broker-igpu.log" 2>/dev/null || true
