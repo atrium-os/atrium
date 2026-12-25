@@ -235,6 +235,7 @@ pub const LAYOUTS: &[Layout] = &[
     row(Method::ThreadWriteRegisters, Use, &[]),
     row(Method::ThreadSetRoot, Use, &[Slot(Use)]),
     row(Method::ThreadReadFaults, Use, &[]),
+    row(Method::ThreadSetReserve, Use, &[Slot(Use)]),
     not_yet(Method::SchedContextConsumed),
     not_yet(Method::SchedContextYieldTo),
     row(Method::SchedContextUnbind, Use, &[]),

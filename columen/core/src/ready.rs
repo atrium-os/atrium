@@ -167,6 +167,8 @@ impl<M: Mem> Kernel<M> {
         if t.kind(&self.mem)? != ObjectType::Thread {
             return Ok(());
         }
+        // Left with no time and no wait, it goes on on its reserve.
+        self.reserve_fits(t)?;
         // The core its time is on may be another now: a deadline of
         // its wait goes there with it.
         self.timer_follows(t)?;

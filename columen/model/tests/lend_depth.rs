@@ -127,12 +127,37 @@ fn a_chain_of_passive_servers_ends_at_the_depth_limit() {
     // The same limit when the caller waits first and the server
     // comes to it: the caller is sent away with `TooDeep`, keeping
     // the time, and the server waits.
-    let mut s = before;
+    let mut s = before.clone();
     let last = obj(&s, thread(DEEP + 1));
     s.suspend(root(thread(DEEP + 1))).unwrap();
     s.resume(root(thread(DEEP + 1))).unwrap();
     assert_eq!(call(&mut s, DEEP), Ok(Progress::Done));
     assert!(s.answer(obj(&s, thread(DEEP))).is_none());
+    let came = s.recv(
+        last,
+        root(door(DEEP + 1)),
+        root(card(DEEP + 1)),
+        &[],
+        Accept::ANY,
+        BIG,
+    );
+    assert_eq!(came, Ok(Progress::Done));
+    s.check().unwrap();
+    assert_eq!(s.answer(obj(&s, thread(DEEP))), Some(Err(Error::TooDeep)));
+    assert_eq!(s.sched_of(obj(&s, thread(DEEP))), Some(lent));
+    assert_eq!(s.sched_of(last), None);
+    assert!(matches!(s.wait_of(last), Some(Wait::Receiving { .. })));
+
+    // And the same when the server that comes runs on its reserve:
+    // a reserve is time to work on, not a way round the limit.
+    let mut s = before;
+    s.set_reserve(root(thread(DEEP + 1)), Some(root(time(DEEP + 1))))
+        .unwrap();
+    s.suspend(root(thread(DEEP + 1))).unwrap();
+    s.resume(root(thread(DEEP + 1))).unwrap();
+    let reserve = obj(&s, time(DEEP + 1));
+    assert_eq!(s.sched_of(last), Some(reserve));
+    assert_eq!(call(&mut s, DEEP), Ok(Progress::Done));
     let came = s.recv(
         last,
         root(door(DEEP + 1)),

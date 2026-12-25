@@ -855,6 +855,39 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// SchedContext and holds a caller that waits for its answer
     /// there, and a Reply object that names a SchedContext is in
     /// that one's chain.
+    /// A thread and its reserve name each other; a reserve is bound
+    /// to its thread or to nobody and is never lent; a thread that
+    /// has one is not left with no time and no wait; and a thread
+    /// that waits to receive does not hold it (kernel spec §6.2b).
+    fn check_reserve(&self, id: ObjId, o: &Obj) -> Check {
+        let bad = Err(Violation::Thread(id));
+        let Some((other, born)) = o.reserve else {
+            return Ok(());
+        };
+        let Some(x) = self.objs.get(usize::from(other.0)) else {
+            return bad;
+        };
+        let (thread, t, sched, s) = match (o.kind, x.kind) {
+            (Some(Kind::Thread), Some(Kind::SchedContext)) => (id, o, other, x),
+            (Some(Kind::SchedContext), Some(Kind::Thread)) => (other, x, id, o),
+            _ => return bad,
+        };
+        if x.born != born || x.reserve != Some((id, o.born)) {
+            return bad;
+        }
+        if s.lent.is_some() || s.depth != 0 || s.sched.is_some_and(|(b, _)| b != thread) {
+            return bad;
+        }
+        let on = t.sched.is_some_and(|(b, _)| b == sched);
+        if t.caps != 0 && !t.dying && t.sched.is_none() && t.wait.is_none() {
+            return bad;
+        }
+        if on && matches!(t.wait, Some(crate::wait::Wait::Receiving { .. })) {
+            return bad;
+        }
+        Ok(())
+    }
+
     fn check_lent(&self, id: ObjId, o: &Obj) -> Check {
         let bad = Err(Violation::Thread(id));
         let is_sched = o.kind == Some(Kind::SchedContext);
@@ -934,6 +967,7 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             }
         }
         self.check_lent(id, o)?;
+        self.check_reserve(id, o)?;
         // A deadline is a waiting thread's, for as long as it waits
         // (kernel spec §8.1), whatever it waits in.
         // And the count at which a SchedContext that is out of time

@@ -117,6 +117,11 @@ impl<M: Mem> Kernel<M> {
         if kind == ObjectType::SchedContext {
             self.recall(h)?;
         }
+        // A thread and its reserve let go of each other.
+        if let Some(r) = h.reserve(&self.mem, self.keys)? {
+            r.set_reserve(&mut self.mem, None)?;
+            h.set_reserve(&mut self.mem, None)?;
+        }
         let other = h.sched(&self.mem, self.keys)?;
         let thread = match kind {
             ObjectType::Thread => Some(h),
@@ -156,7 +161,10 @@ impl<M: Mem> Kernel<M> {
         }
         match (kind, thread) {
             (ObjectType::Thread, _) => self.unready(h),
-            (_, Some(t)) => self.requeue(t),
+            // Lent time that was called back came to its lender and
+            // is taken in this same step: the queue that lender
+            // joined for a moment has gained nothing.
+            (_, Some(t)) => self.out_of_time(t),
             _ => Ok(()),
         }
     }
@@ -393,6 +401,7 @@ impl<M: Mem> Kernel<M> {
         if t.sched(&self.mem, self.keys)?.is_some()
             || s.sched(&self.mem, self.keys)?.is_some()
             || s.lent(&self.mem, self.keys)?.is_some()
+            || s.reserve(&self.mem, self.keys)?.is_some()
             || self.has_lent(t)?
         {
             return Err(Error::AlreadyMapped.into());
@@ -411,6 +420,11 @@ impl<M: Mem> Kernel<M> {
     /// if it is bound to no thread.
     pub fn unbind_sched(&mut self, sched: SlotName) -> Result<(), Stop> {
         let s = self.written(sched, ObjectType::SchedContext)?.object;
+        // A reserve stops being one, and is taken from its thread if
+        // the thread runs on it.
+        if let Some(t) = s.reserve(&self.mem, self.keys)? {
+            return self.clear_reserve(t);
+        }
         if s.sched(&self.mem, self.keys)?.is_none() && s.lent(&self.mem, self.keys)?.is_none() {
             return Err(Error::NotMapped.into());
         }

@@ -619,6 +619,10 @@ pub(crate) struct Obj {
     pub(crate) outer: Option<(ObjId, u64)>,
     /// SchedContext: through how many Reply objects it is lent.
     pub(crate) depth: u8,
+    /// A thread: the SchedContext that is its reserve. A
+    /// SchedContext: the thread whose reserve it is (kernel spec
+    /// §6.2b).
+    pub(crate) reserve: Option<(ObjId, u64)>,
     /// Notification: the bits signalled and not yet taken.
     pub(crate) signalled: u64,
     /// Device: the DMA domain it is attached to and when that was made.
@@ -698,6 +702,7 @@ impl Obj {
         lent: None,
         outer: None,
         depth: 0,
+        reserve: None,
         signalled: 0,
         attached: None,
         devices: 0,

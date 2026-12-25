@@ -64,6 +64,14 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     /// it is remembered when, for the order in which threads join a
     /// queue.
     pub(crate) fn woke(&mut self, thread: ObjId) -> Result<(), Error> {
+        // A thread with a reserve that has come out of a wait with
+        // no time goes on on its reserve.
+        self.reserve_fits(thread)?;
+        self.stamp_woken(thread)
+    }
+
+    /// The turn at which the thread became able to run.
+    pub(crate) fn stamp_woken(&mut self, thread: ObjId) -> Result<(), Error> {
         if !self.queues {
             return Ok(());
         }

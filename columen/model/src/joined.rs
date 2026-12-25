@@ -475,6 +475,11 @@ pub enum KernelCall {
         thread: SlotRef,
         sched: SlotRef,
     },
+    /// Set (`Some`) or clear a thread's reserve.
+    SetReserve {
+        thread: SlotRef,
+        sched: Option<SlotRef>,
+    },
     /// `SchedControl.Configure`.
     Configure {
         control: SlotRef,
@@ -1910,6 +1915,7 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
             }
             KernelCall::Unbind { sched } => done(caps.unbind_sched(sched)),
             KernelCall::BindSched { thread, sched } => done(caps.bind_sched(thread, sched)),
+            KernelCall::SetReserve { thread, sched } => done(caps.set_reserve(thread, sched)),
             KernelCall::Configure {
                 control,
                 sched,

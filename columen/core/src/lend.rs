@@ -11,7 +11,7 @@
 //! what it names (review finding C-L-2).
 
 use crate::handle::Header;
-use crate::kernel::{Kernel, Stop};
+use crate::kernel::{Kernel, SlotName, Stop};
 use crate::mem::{Fault, Mem};
 use columen_abi::{Error, ObjectType};
 
@@ -23,12 +23,22 @@ impl<M: Mem> Kernel<M> {
     /// the meeting would lend the caller's SchedContext deeper than
     /// it goes.
     pub(crate) fn lend_fit(&self, caller: Header, receiver: Header) -> Result<(), Stop> {
-        if receiver.sched(&self.mem, self.keys)?.is_some() {
+        let has = receiver.sched(&self.mem, self.keys)?.is_some();
+        if has && !self.on_reserve(receiver)? {
             return Ok(());
         }
         let Some(s) = caller.sched(&self.mem, self.keys)? else {
             return Ok(());
         };
+        // A reserve is never lent: a caller that runs on its own
+        // meets no receiver that has no time at all.
+        if self.on_reserve(caller)? {
+            return if has {
+                Ok(())
+            } else {
+                Err(Error::NotConfigured.into())
+            };
+        }
         if s.lent_depth(&self.mem)? >= MAX_LEND_DEPTH {
             return Err(Error::TooDeep.into());
         }
@@ -44,12 +54,19 @@ impl<M: Mem> Kernel<M> {
         receiver: Header,
         reply: Header,
     ) -> Result<(), Fault> {
-        if receiver.sched(&self.mem, self.keys)?.is_some() {
+        let rests = self.on_reserve(receiver)?;
+        if receiver.sched(&self.mem, self.keys)?.is_some() && !rests {
             return Ok(());
         }
         let Some(s) = caller.sched(&self.mem, self.keys)? else {
             return Ok(());
         };
+        if self.on_reserve(caller)? {
+            return Ok(());
+        }
+        // The receiver's reserve comes off first: the caller's time
+        // takes over at once.
+        self.reserve_rests(receiver)?;
         let depth = s.lent_depth(&self.mem)?;
         if depth >= MAX_LEND_DEPTH {
             return Err(Fault::Corrupt(s.at()));
@@ -121,6 +138,102 @@ impl<M: Mem> Kernel<M> {
             s.set_sched(&mut self.mem, Some(caller))?;
         }
         Ok(())
+    }
+
+    /// Whether the thread runs on its reserve.
+    pub(crate) fn on_reserve(&self, t: Header) -> Result<bool, Fault> {
+        let s = t.sched(&self.mem, self.keys)?;
+        Ok(s.is_some() && s == t.reserve(&self.mem, self.keys)?)
+    }
+
+    /// A thread that has a reserve, no SchedContext and no wait is
+    /// bound to its reserve: it has something to go on with and
+    /// nobody who will lend it time (kernel spec §6.2b). Called by
+    /// [`Kernel::requeue`], which every loss of time and every end
+    /// of a wait comes to.
+    pub(crate) fn reserve_fits(&mut self, t: Header) -> Result<(), Fault> {
+        if t.caps(&self.mem)? == 0
+            || t.is_dying(&self.mem)?
+            || t.sched(&self.mem, self.keys)?.is_some()
+            || t.wait(&self.mem, self.keys)?.is_some()
+        {
+            return Ok(());
+        }
+        let Some(r) = t.reserve(&self.mem, self.keys)? else {
+            return Ok(());
+        };
+        if r.sched(&self.mem, self.keys)?.is_some() {
+            return Err(Fault::Corrupt(r.at()));
+        }
+        t.set_sched(&mut self.mem, Some(r))?;
+        r.set_sched(&mut self.mem, Some(t))
+    }
+
+    /// The thread's reserve comes off, if it runs on it: it comes to
+    /// wait in a receive, or meets a caller whose time it is lent.
+    pub(crate) fn reserve_rests(&mut self, t: Header) -> Result<(), Fault> {
+        if !self.on_reserve(t)? {
+            return Ok(());
+        }
+        let r = t
+            .reserve(&self.mem, self.keys)?
+            .ok_or(Fault::Corrupt(t.at()))?;
+        self.timer_stays(t, r.sched_core(&self.mem)?)?;
+        t.set_sched(&mut self.mem, None)?;
+        r.set_sched(&mut self.mem, None)
+    }
+
+    /// The call that sets or clears a thread's reserve (kernel spec
+    /// §6.2b). Needs the write right on both.
+    ///
+    /// # Errors
+    /// `InvalidSlot`, `EmptySlot`, `WrongKind`, `NoRights`;
+    /// `AlreadyMapped` if the thread has a reserve, or the
+    /// SchedContext is bound, lent or a reserve; `NotMapped` when
+    /// there is none to clear.
+    pub fn set_reserve(&mut self, thread: SlotName, sched: Option<SlotName>) -> Result<(), Stop> {
+        let t = self.written(thread, ObjectType::Thread)?.object;
+        let has = t.reserve(&self.mem, self.keys)?;
+        let Some(sched) = sched else {
+            return self.clear_reserve(t);
+        };
+        let s = self.written(sched, ObjectType::SchedContext)?.object;
+        if has.is_some()
+            || s.sched(&self.mem, self.keys)?.is_some()
+            || s.lent(&self.mem, self.keys)?.is_some()
+            || s.reserve(&self.mem, self.keys)?.is_some()
+        {
+            return Err(Error::AlreadyMapped.into());
+        }
+        t.set_reserve(&mut self.mem, Some(s))?;
+        s.set_reserve(&mut self.mem, Some(t))?;
+        self.requeue(t)?;
+        Ok(())
+    }
+
+    /// The thread has a reserve no longer; if it runs on it, it has
+    /// no time (and gives up its revoke, as at an unbinding).
+    pub(crate) fn clear_reserve(&mut self, t: Header) -> Result<(), Stop> {
+        let r = t
+            .reserve(&self.mem, self.keys)?
+            .ok_or(Stop::Refused(Error::NotMapped))?;
+        if self.on_reserve(t)? {
+            self.give_up(t)?;
+            self.reserve_rests(t)?;
+        }
+        r.set_reserve(&mut self.mem, None)?;
+        t.set_reserve(&mut self.mem, None)?;
+        self.requeue(t)?;
+        Ok(())
+    }
+
+    /// The thread's reserve, or the thread a SchedContext is the
+    /// reserve of. For checkers.
+    ///
+    /// # Errors
+    /// As [`Header::reserve`].
+    pub fn reserve_of(&self, h: Header) -> Result<Option<Header>, Fault> {
+        h.reserve(&self.mem, self.keys)
     }
 
     /// A lent SchedContext is called back: the call of the thread it

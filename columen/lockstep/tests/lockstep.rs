@@ -173,6 +173,7 @@ enum Op {
     SetRoot(SlotRef, SlotRef, u32),
     /// The thread and the SchedContext.
     BindSched(SlotRef, SlotRef),
+    SetReserve(SlotRef, Option<SlotRef>),
     UnbindSched(SlotRef),
     /// By the control capability, time into the SchedContext or out.
     Configure(SlotRef, SlotRef, bool),
@@ -362,6 +363,14 @@ struct Seen {
     lent_deep: u64,
     lent_unheld: u64,
     lent_away: u64,
+    lent_behind: u64,
+    /// Threads seen to run on their reserve; and, of calls made by a
+    /// thread on its reserve: a receive that waited (the reserve
+    /// off), one that met a caller whose time took over, that on
+    /// another core's time, and a call refused because a reserve
+    /// is not lent.
+    reserve_on: u64,
+    reserve_did: [u64; 4],
     /// Of those a signal ended: the signaller's core was the
     /// receiver's own.
     heard_same_core: u64,
@@ -1795,6 +1804,14 @@ impl World {
                     |()| true,
                 ),
             ),
+            Op::SetReserve(t, sc) => (
+                from_model(self.model.set_reserve(*t, *sc), |()| true),
+                from_kernel(
+                    self.kernel
+                        .set_reserve(self.name(*t), sc.map(|sc| self.name(sc))),
+                    |()| true,
+                ),
+            ),
             Op::UnbindSched(sc) => (
                 from_model(self.model.unbind_sched(*sc), |()| true),
                 from_kernel(self.kernel.unbind_sched(self.name(*sc)), |()| true),
@@ -2730,9 +2747,21 @@ impl World {
                     if lent.is_none() {
                         assert_eq!(h.lent_depth(mem).unwrap(), 0, "depth: {ctx}");
                     }
+                    // The thread it is the reserve of.
+                    let of = (0..OBJS as u16)
+                        .find(|t| self.model.reserve_of(ObjId(*t)) == Some(ObjId(id)));
+                    assert_eq!(
+                        self.kernel.reserve_of(h).unwrap(),
+                        of.map(|t| self.headers[&t]),
+                        "reserve of: {ctx}"
+                    );
                     self.seen.lent += u64::from(lent.is_some());
                     self.seen.lent_deep += u64::from(lent.is_some_and(|(depth, _)| depth > 1));
                     self.seen.lent_unheld += u64::from(lent.is_some() && o.sched.is_none());
+                    let reserved = o
+                        .sched
+                        .is_some_and(|t| self.model.reserve_of(t) == Some(ObjId(id)));
+                    self.seen.reserve_on += u64::from(reserved);
                     // Lent to a thread whose registers another core
                     // still has: this core waits for them.
                     if let (Some(_), Some(holder), Some(c)) = (lent, o.sched, self.cored.as_deref())
@@ -2741,6 +2770,16 @@ impl World {
                         let away = (0..CORES)
                             .any(|k| Some(k) != home && c.joined.registers(k) == Some(holder));
                         self.seen.lent_away += u64::from(away);
+                        // The time was moved and its holder is only
+                        // queued on the new core: the lender's
+                        // deadline is still on the old one, and
+                        // follows when the holder is next taken.
+                        let lender = lent.and_then(|(_, reply)| self.model.held_by(reply));
+                        let timed = lender.and_then(|l| self.model.timer_core(l));
+                        let queued = (0..CORES).all(|k| c.joined.registers(k) != Some(holder))
+                            && self.model.can_run(holder);
+                        let behind = queued && timed.is_some() && timed.map(usize::from) != home;
+                        self.seen.lent_behind += u64::from(behind);
                     }
                     // Its budget and period, what is left of the
                     // budget, and until when it is out of time.
@@ -3055,6 +3094,12 @@ impl World {
             self.kernel.timer_core(h).ok(),
             self.model.timer_core(id).map(u32::from),
             "the core its deadline is on: {ctx}"
+        );
+        let reserve = self.model.reserve_of(id);
+        assert_eq!(
+            self.kernel.reserve_of(h).unwrap(),
+            reserve.map(|r| self.headers[&r.0]),
+            "its reserve: {ctx}"
         );
         let runs = self.model.can_run(id);
         assert_eq!(self.kernel.can_run(h).unwrap(), runs, "can run: {ctx}");
@@ -4437,6 +4482,14 @@ impl World {
                     Note::Nothing,
                 )
             }
+            Op::SetReserve(thread, sched) => {
+                let (t, sc) = (self.name(thread), sched.map(|sc| self.name(sc)));
+                (
+                    KernelCall::SetReserve { thread, sched },
+                    Box::new(move |k: &mut K, _: &mut Hw| done(k.set_reserve(t, sc))),
+                    Note::Nothing,
+                )
+            }
             Op::UnbindSched(sched) => {
                 let sc = self.name(sched);
                 (
@@ -4894,6 +4947,10 @@ impl World {
             tag.words[4] = u64::from(had.map_or(0, |(_, n)| n)) + 1;
         }
         let (call, kernel_side, note) = self.prepare(op, (tag, long))?;
+        let on_reserve = self.actor.filter(|t| {
+            let r = self.model.reserve_of(*t);
+            r.is_some() && r == self.model.sched_of(*t)
+        });
         let model_before = self.model.clone();
         let kernel_before = self.kernel.clone();
         let registers_before = self.cored().joined.registers(core);
@@ -4929,6 +4986,20 @@ impl World {
         );
         cored.say(format!("  {m:?}"));
         cored.seen.calls += 1;
+        if let Some(t) = on_reserve {
+            let after = cored.joined.caps();
+            let (now, reserve) = (after.sched_of(t), after.reserve_of(t));
+            let receiving = matches!(after.wait_of(t), Some(Wait::Receiving { .. }));
+            let moved = now.is_some() && now != reserve && reserve.is_some();
+            let far = moved && after.home_of(t).map(usize::from) != Some(core);
+            let refused = matches!(op, Op::CallUntil(..)) && m_answer == Err("NotConfigured");
+            for (n, did) in [now.is_none() && receiving, moved, far, refused]
+                .into_iter()
+                .enumerate()
+            {
+                self.seen.reserve_did[n] += u64::from(did);
+            }
+        }
         if m == JoinOutcome::Waiting {
             match op {
                 Op::Attach(..) => cored.seen.attach_waited += 1,
@@ -6412,6 +6483,7 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
             | Op::BindNotification(..)
             | Op::SetRoot(..)
             | Op::BindSched(..)
+            | Op::SetReserve(..)
             | Op::UnbindSched(..)
             | Op::Configure(..)
             | Op::ConfigureBudget(..)
@@ -6486,6 +6558,7 @@ fn any_op(w: &World, rng: &mut Rng) -> Op {
         | Op::BindNotification(..)
         | Op::SetRoot(..)
         | Op::BindSched(..)
+        | Op::SetReserve(..)
         | Op::UnbindSched(..)
         | Op::Configure(..)
         | Op::ConfigureBudget(..)
@@ -9279,6 +9352,73 @@ fn through(via: u16, index: u16) -> A {
         via: Some(via),
         index,
     }
+}
+
+/// A reserve in the kernel as in the model (kernel spec §6.2b), a
+/// step at a time: a thread whose time is taken goes on on its
+/// reserve; a revoke it began there ends when the reserve is taken
+/// away; and time that is lent, with nobody left who holds it, is
+/// no thread's reserve.
+#[test]
+fn a_reserve_is_set_used_and_taken_alike_in_both() {
+    let (mut w, a, b, c) = wait_world();
+    let at = |cnode, index| SlotRef { cnode, index };
+    let (first, second, third) = (at(a, 0), at(a, 1), at(c, 3));
+    let (t1, t2) = (object(&w, first), object(&w, second));
+    let spare = at(c, 5);
+    let make = Op::Retype {
+        untyped: S::BOOT_UNTYPED_SLOT,
+        kind: Kind::SchedContext,
+        bits: 0,
+        dsts: vec![spare],
+    };
+    assert_eq!(w.apply(&make), Ok(true));
+    let control = S::sched_control_slot();
+    assert_eq!(w.apply(&Op::Configure(control, spare, true)), Ok(true));
+    let reserve = object(&w, spare);
+    let time = |w: &World, t: ObjId| w.model.sched_of(t);
+
+    // Set, it is used the moment the thread's own time is taken.
+    assert_eq!(w.apply(&Op::SetReserve(first, Some(spare))), Ok(true));
+    assert_eq!(time(&w, t1), Some(object(&w, at(a, 2))));
+    assert_eq!(w.apply(&Op::UnbindSched(at(a, 2))), Ok(true));
+    assert_eq!(time(&w, t1), Some(reserve));
+    assert!(w.model.can_run(t1));
+    // A revoke it begins on its reserve ends with the reserve.
+    for to in [5, 6] {
+        assert_eq!(
+            w.apply(&Op::Copy(at(c, 0), at(b, to), Rights::ALL)),
+            Ok(true)
+        );
+    }
+    assert_eq!(w.apply(&Op::RevokeAs(t1, at(c, 0), 1)), Ok(false));
+    assert_eq!(w.model.revoker(at(c, 0)), Some(t1));
+    assert_eq!(w.apply(&Op::UnbindSched(spare)), Ok(true));
+    assert_eq!(w.model.revoker(at(c, 0)), None);
+    assert_eq!((time(&w, t1), w.model.reserve_of(t1)), (None, None));
+    assert!(!w.model.can_run(t1));
+    assert_eq!(w.apply(&Op::UnbindSched(spare)), Err("NotMapped"));
+    assert_eq!(w.apply(&Op::SetReserve(first, None)), Err("NotMapped"));
+
+    // The second thread serves with no time of its own and is
+    // deleted while it holds its caller's: that time is lent still,
+    // and refused as a reserve.
+    assert_eq!(w.apply(&Op::BindSched(first, at(a, 2))), Ok(true));
+    let recv = Op::Recv(t2, here(0), here(1), vec![], Accept::ANY, 5);
+    assert_eq!(w.apply(&recv), Ok(true));
+    assert_eq!(w.apply(&Op::UnbindSched(at(a, 3))), Ok(true));
+    let call = Op::Call(t1, here(0), vec![], vec![], Accept::ANY, 5);
+    assert_eq!(w.apply(&call), Ok(true));
+    let lent = object(&w, at(a, 2));
+    assert_eq!(time(&w, t2), Some(lent));
+    assert_eq!(w.apply(&Op::Delete(second, 99)), Ok(true));
+    assert!(w.model.lent_of(lent).is_some());
+    assert_eq!(time(&w, t1), None);
+    assert_eq!(
+        w.apply(&Op::SetReserve(third, Some(at(a, 2)))),
+        Err("AlreadyMapped")
+    );
+    assert_eq!(w.apply(&Op::SetReserve(third, Some(spare))), Ok(true));
 }
 
 /// An endpoint with threads waiting, whose last capability lies in a
@@ -13633,7 +13773,7 @@ fn time_and_threads_on_queues_go_alike_in_both() {
 /// and what its timer is set for are the model's.
 #[test]
 fn calls_and_receives_with_deadlines_go_alike_in_both() {
-    deadline_walk(false, false, false, false);
+    deadline_walk(false, false, false, (false, false));
 }
 
 /// The same with long messages (kernel spec §6.1.3): each thread has
@@ -13645,7 +13785,7 @@ fn calls_and_receives_with_deadlines_go_alike_in_both() {
 /// buffer and nowhere else. A send is among the calls.
 #[test]
 fn long_messages_among_three_cores_go_from_buffer_to_buffer_alike_in_both() {
-    deadline_walk(true, false, false, false);
+    deadline_walk(true, false, false, (false, false));
 }
 
 /// The same with faults (kernel spec §4.3a): two threads report
@@ -13658,7 +13798,7 @@ fn long_messages_among_three_cores_go_from_buffer_to_buffer_alike_in_both() {
 /// it the thread stops until it is resumed.
 #[test]
 fn faults_among_three_cores_are_reported_or_stop_the_thread_alike_in_both() {
-    deadline_walk(false, true, false, false);
+    deadline_walk(false, true, false, (false, false));
 }
 
 /// The same with threads bound to a notification (kernel spec
@@ -13672,7 +13812,7 @@ fn faults_among_three_cores_are_reported_or_stop_the_thread_alike_in_both() {
 /// in the model.
 #[test]
 fn receivers_bound_to_a_notification_among_three_cores_go_alike_in_both() {
-    deadline_walk(false, false, true, false);
+    deadline_walk(false, false, true, (false, false));
 }
 
 /// Servers that have no SchedContext run on their callers' (kernel
@@ -13685,12 +13825,27 @@ fn receivers_bound_to_a_notification_among_three_cores_go_alike_in_both() {
 /// bound to, through which Reply object it is lent and how deep.
 #[test]
 fn passive_servers_among_three_cores_go_alike_in_both() {
-    deadline_walk(false, false, false, true);
+    deadline_walk(false, false, false, (true, false));
 }
 
-fn deadline_walk(longs: bool, faults: bool, bound: bool, passive: bool) {
+/// The same walk with reserves (kernel spec §6.2b): threads are
+/// given a free SchedContext as their reserve, and rarely lose it.
+/// A thread left with work and no time goes on on its reserve; the
+/// walk must see such a thread come to wait in a receive (the
+/// reserve off), meet a caller whose time takes over, that caller's
+/// time being on another core, and have a call refused because a
+/// reserve is not lent.
+#[test]
+fn reserves_among_three_cores_go_alike_in_both() {
+    deadline_walk(false, false, false, (true, true));
+}
+
+fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (bool, bool)) {
     const PER_WORLD: u64 = 300;
-    let worlds = steps() / 16 / PER_WORLD;
+    // Four times the worlds for the walks that lend time: what is
+    // rare there (lent time called back to a lender that loses it in
+    // the same call) is not met in fewer.
+    let worlds = steps() / 16 / PER_WORLD * if passive { 4 } else { 1 };
     let only: Option<u64> = std::env::var("COLUMEN_WORLD")
         .ok()
         .and_then(|s| s.parse().ok());
@@ -13707,6 +13862,8 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, passive: bool) {
     let mut forgot = 0u64;
     let mut moved = 0u64;
     let mut away = 0u64;
+    let mut behind = 0u64;
+    let mut reserve = (0u64, [0u64; 4]);
     let mut forgot_pages = 0u64;
     // Receivers that listened: woken by a signal, answered with bits
     // that were there, met by a caller, unbound while they waited,
@@ -13926,6 +14083,16 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, passive: bool) {
                     (8, ..) if holder.is_some() && rng.chance(30) => {
                         Op::Delete(holder.unwrap_or(threads[0]), 1_000_000)
                     }
+                    // A reserve given to a thread (any SchedContext
+                    // that is free will do), and rarely taken away.
+                    (2..=6, _, Some(t), Some(s)) if reserves && rng.chance(95) => {
+                        Op::SetReserve(t, Some(s))
+                    }
+                    (7, _, Some(t), _) if reserves && rng.chance(15) => Op::SetReserve(t, None),
+                    // Lent time is nobody's reserve.
+                    (1, _, Some(t), _) if reserves && !out.is_empty() => {
+                        Op::SetReserve(t, rng.pick(&out))
+                    }
                     // Lent time moved to another core: its lenders'
                     // deadlines go with it.
                     (9, ..) if !out.is_empty() => {
@@ -14070,6 +14237,11 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, passive: bool) {
         lent.1 += w.seen.lent_deep;
         lent.2 += w.seen.lent_unheld;
         away += w.seen.lent_away;
+        behind += w.seen.lent_behind;
+        reserve.0 += w.seen.reserve_on;
+        for (sum, one) in reserve.1.iter_mut().zip(w.seen.reserve_did) {
+            *sum += one;
+        }
         forgot_pages += {
             let hw = &w.cored().hw;
             hw.forgets + hw.space_forgets
@@ -14082,11 +14254,24 @@ fn deadline_walk(longs: bool, faults: bool, bound: bool, passive: bool) {
     println!("faults (met from the queue, met at once, gone on untold, stopped): {fault:?}, of a revoker {gave_up}");
     println!("receivers that listened (signalled, had bits, met, unbound, peer gone, timed out): {heard:?}");
     println!("of those (signalled from the receiver's own core, a caller met while bits waited): {turns:?}");
-    println!("states with a SchedContext lent (at all, two deep or more, bound to nobody): {lent:?}, lent time moved {moved}, lent to a thread whose registers were on another core {away}, translations forgotten {forgot_pages}");
-    if only.is_none() && passive {
+    println!("states with a SchedContext lent (at all, two deep or more, bound to nobody): {lent:?}, lent time moved {moved}, lent to a thread whose registers were on another core {away}, a queued holder whose lender's deadline was on another core still {behind}, translations forgotten {forgot_pages}");
+    println!("threads on their reserve; calls by such a thread (a receive that waited, one that met a caller with time, that on another core, a call refused): {reserve:?}");
+    if only.is_none() && passive && !reserves {
         assert!(
-            lent.0 > 0 && lent.1 > 0 && lent.2 > 0 && moved > 0 && away > 0 && forgot_pages > 0,
-            "{lent:?}, moved {moved}"
+            lent.0 > 0
+                && lent.1 > 0
+                && lent.2 > 0
+                && moved > 0
+                && away > 0
+                && behind > 0
+                && forgot_pages > 0,
+            "{lent:?}, moved {moved}, away {away}, behind {behind}, forgotten {forgot_pages}"
+        );
+    }
+    if only.is_none() && reserves {
+        assert!(
+            reserve.0 > 0 && reserve.1.iter().all(|n| *n > 0) && lent.0 > 0,
+            "{reserve:?} {lent:?}"
         );
     }
     if only.is_none() && bound {

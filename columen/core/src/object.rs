@@ -1060,6 +1060,47 @@ impl Header {
         }
     }
 
+    fn reserve_word<M: Mem>(self, m: &M) -> Result<Phys, Fault> {
+        match self.kind(m)? {
+            ObjectType::Thread => self.thread_word(m, thread::RESERVE),
+            ObjectType::SchedContext => self
+                .body(m)?
+                .word(sched::RESERVE)
+                .ok_or(Fault::Corrupt(self.at())),
+            _ => Err(Fault::Corrupt(self.at())),
+        }
+    }
+
+    /// Thread: the SchedContext that is its reserve. SchedContext:
+    /// the thread whose reserve it is. Both ends are read: each
+    /// names the other.
+    ///
+    /// # Errors
+    /// `Corrupt` if the object is neither or the two ends disagree;
+    /// `NotAnObject`, `NoMemory`.
+    pub fn reserve<M: Mem>(self, m: &M, keys: Keys) -> Result<Option<Header>, Fault> {
+        let corrupt = Fault::Corrupt(self.at());
+        let raw = m.load(self.reserve_word(m)?)?;
+        if raw == 0 {
+            return Ok(None);
+        }
+        let other = Header::from_link(m, keys, raw)?;
+        let pair = matches!(
+            (self.kind(m)?, other.kind(m)?),
+            (ObjectType::Thread, ObjectType::SchedContext)
+                | (ObjectType::SchedContext, ObjectType::Thread)
+        );
+        if !pair || m.load(other.reserve_word(m)?)? != self.at().raw() {
+            return Err(corrupt);
+        }
+        Ok(Some(other))
+    }
+
+    pub(crate) fn set_reserve<M: Mem>(self, m: &mut M, other: Option<Header>) -> Result<(), Fault> {
+        let at = self.reserve_word(m)?;
+        m.store(at, other.map_or(0, |o| o.at().raw()))
+    }
+
     fn lend_word<M: Mem>(self, m: &M, outer: bool) -> Result<Phys, Fault> {
         let n = match (self.kind(m)?, outer) {
             (ObjectType::SchedContext, false) => sched::LENT,

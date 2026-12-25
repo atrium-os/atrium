@@ -344,6 +344,12 @@ numbered! {
         /// touched: only the thread's owner and its supervisors
         /// should hold a capability that can read it.
         ThreadReadFaults = 0x040d, "ReadFaults";
+        /// Give the thread a reserve: a SchedContext the kernel binds
+        /// to it only when it is left with work and no time. A
+        /// request finished on the reserve cannot call a server that
+        /// has no time of its own. `SchedContext.Unbind` on the
+        /// reserve takes it away again.
+        ThreadSetReserve = 0x040e, "SetReserve";
 
         /// Read the time consumed.
         SchedContextConsumed = 0x0500, "Consumed";
@@ -478,7 +484,8 @@ impl Method {
             | Method::ThreadReadRegisters
             | Method::ThreadWriteRegisters
             | Method::ThreadSetRoot
-            | Method::ThreadReadFaults => ObjectType::Thread,
+            | Method::ThreadReadFaults
+            | Method::ThreadSetReserve => ObjectType::Thread,
             Method::SchedContextConsumed
             | Method::SchedContextYieldTo
             | Method::SchedContextUnbind => ObjectType::SchedContext,

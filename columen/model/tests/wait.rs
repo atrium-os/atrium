@@ -2226,3 +2226,141 @@ fn lent_time_goes_down_a_chain_of_servers_and_comes_back() {
     s.check().unwrap();
     assert_eq!(s.lent_of(tc), Some((1, w.reply)));
 }
+
+/// A passive server with a reserve (kernel spec §6.2b): left with
+/// work and no time, it goes on on its reserve; the reserve comes
+/// off when it waits to receive or meets a caller with time; and it
+/// is never lent.
+#[test]
+fn a_server_left_without_time_goes_on_on_its_reserve() {
+    let (door, card) = (FREE[0], FREE[1]);
+    let mut w = world();
+    let (a, b, c) = (w.a, w.b, w.c);
+    w.s.retype(U, Kind::SchedContext, 0, &[w.at(SPARE)])
+        .unwrap();
+    w.s.configure_sched(S::sched_control_slot(), w.at(SPARE), true)
+        .unwrap();
+    w.s.retype(root(MEMORY), Kind::Endpoint, 0, &[root(door)])
+        .unwrap();
+    w.s.retype(root(MEMORY), Kind::Reply, 0, &[root(card)])
+        .unwrap();
+    let obj = |s: &S, at: SlotRef| s.cap(at).unwrap().unwrap().obj;
+    let (ta, tc, rs) = (
+        obj(&w.s, w.at(0)),
+        obj(&w.s, w.at(2)),
+        obj(&w.s, w.at(SPARE)),
+    );
+    // It waits to receive and its own time is taken: the reserve,
+    // set now, is not bound to a thread that waits.
+    w.recv(b).unwrap();
+    w.s.unbind_sched(w.at(1)).unwrap();
+    w.s.set_reserve(root(B), Some(w.at(SPARE))).unwrap();
+    w.s.check().unwrap();
+    assert_eq!((w.s.reserve_of(b), w.s.sched_of(b)), (Some(rs), None));
+    // What a reserve is refused.
+    assert_eq!(
+        w.s.set_reserve(root(B), Some(w.at(SPARE))),
+        Err(Error::AlreadyMapped)
+    );
+    assert_eq!(
+        w.s.set_reserve(root(A), Some(w.at(SPARE))),
+        Err(Error::AlreadyMapped)
+    );
+    assert_eq!(
+        w.s.bind_sched(root(B), w.at(SPARE)),
+        Err(Error::AlreadyMapped)
+    );
+    // A call lends it the caller's time, as without a reserve.
+    w.call(c, VIA_C, &[]).unwrap();
+    assert_eq!(w.s.sched_of(b), Some(tc));
+    // The caller's call ends in the middle of the request: the time
+    // goes back, and the server goes on on its reserve.
+    w.s.suspend(root(C)).unwrap();
+    w.s.check().unwrap();
+    assert_eq!((w.s.sched_of(c), w.s.sched_of(b)), (Some(tc), Some(rs)));
+    assert!(w.s.can_run(b));
+    let dead = w.s.clone();
+
+    // Its answer finds nobody; it receives again and waits: the
+    // reserve is off, and the next caller's time is lent.
+    let mut s = dead.clone();
+    assert_eq!(s.reply(root(REPLY), &[]), Err(Error::ReplyUsed));
+    let out = OUT.map(|i| slot(w.bx, i));
+    s.recv(b, root(EP), root(REPLY), &out, Accept::ANY, BIG)
+        .unwrap();
+    s.check().unwrap();
+    assert_eq!(s.sched_of(b), None);
+    assert!(matches!(s.wait_of(b), Some(Wait::Receiving { .. })));
+    s.call(a, slot(w.bx, VIA_A), &[], &[], Accept::ANY, BIG)
+        .unwrap();
+    s.check().unwrap();
+    assert_eq!((s.sched_of(b), s.sched_of(a)), (Some(ta), None));
+
+    // The next caller waits already when it comes to receive: the
+    // reserve comes off at the meeting and that caller's time is on.
+    let mut s = dead.clone();
+    s.call(a, slot(w.bx, VIA_A), &[], &[], Accept::ANY, BIG)
+        .unwrap();
+    assert_eq!(s.sched_of(b), Some(rs));
+    s.recv(b, root(EP), root(REPLY), &out, Accept::ANY, BIG)
+        .unwrap();
+    s.check().unwrap();
+    assert_eq!((s.sched_of(b), s.sched_of(a)), (Some(ta), None));
+    assert_eq!(s.lent_of(ta), Some((1, w.reply)));
+
+    // A reserve is not lent. A, passive and with no reserve, waits
+    // at another endpoint: the server's call from its reserve is
+    // refused and changes nothing.
+    let mut s = dead.clone();
+    s.recv(a, root(door), root(card), &[], Accept::ANY, BIG)
+        .unwrap();
+    s.unbind_sched(w.at(0)).unwrap();
+    s.check().unwrap();
+    let before = s.clone();
+    assert_eq!(
+        s.call(b, root(door), &[], &[], Accept::ANY, BIG),
+        Err(Error::NotConfigured)
+    );
+    assert!(s == before);
+    // The same when it waits in the queue and the receiver comes.
+    let mut s = dead.clone();
+    s.unbind_sched(w.at(0)).unwrap();
+    s.call(b, root(door), &[], &[], Accept::ANY, BIG).unwrap();
+    assert_eq!(s.sched_of(b), Some(rs));
+    s.recv(a, root(door), root(card), &[], Accept::ANY, BIG)
+        .unwrap();
+    s.check().unwrap();
+    assert_eq!(s.answer(b), Some(Err(Error::NotConfigured)));
+    assert_eq!((s.sched_of(b), s.sched_of(a)), (Some(rs), None));
+    assert!(matches!(s.wait_of(a), Some(Wait::Receiving { .. })));
+
+    // Cleared while it runs on it: it has no time. And the reserve
+    // deleted likewise.
+    let mut s = dead.clone();
+    s.set_reserve(root(B), None).unwrap();
+    s.check().unwrap();
+    assert_eq!((s.reserve_of(b), s.sched_of(b)), (None, None));
+    assert_eq!(s.set_reserve(root(B), None), Err(Error::NotMapped));
+    s.bind_sched(root(B), w.at(SPARE)).unwrap();
+    let mut s = dead.clone();
+    s.delete(w.at(SPARE), BIG).unwrap();
+    s.check().unwrap();
+    assert_eq!((s.reserve_of(b), s.sched_of(b)), (None, None));
+    // `SchedContext.Unbind` on the reserve clears it too.
+    let mut s = dead.clone();
+    s.unbind_sched(w.at(SPARE)).unwrap();
+    s.check().unwrap();
+    assert_eq!((s.reserve_of(b), s.sched_of(b)), (None, None));
+    assert_eq!(s.unbind_sched(w.at(SPARE)), Err(Error::NotMapped));
+
+    // Its own time unbound while it runs: the reserve takes over.
+    let mut s = dead;
+    s.resume(root(C)).unwrap();
+    s.set_reserve(root(C), None).unwrap_err();
+    s.set_reserve(root(B), None).unwrap();
+    s.set_reserve(root(C), Some(w.at(SPARE))).unwrap();
+    assert_eq!(s.sched_of(c), Some(tc));
+    s.unbind_sched(w.at(2)).unwrap();
+    s.check().unwrap();
+    assert_eq!(s.sched_of(c), Some(rs));
+}

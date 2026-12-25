@@ -1434,6 +1434,8 @@ impl<M: Mem> Kernel<M> {
             }
         }
         self.give_up(receiver)?;
+        // A thread that waits to receive has no need of its reserve.
+        self.reserve_rests(receiver)?;
         // As for a caller: the model's place in line.
         self.stamp()?;
         self.enqueue(endpoint, receiver, true)?;

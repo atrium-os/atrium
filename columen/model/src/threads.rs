@@ -74,6 +74,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         if self.obj(id)?.kind == Some(Kind::SchedContext) {
             self.recall(id)?;
         }
+        // A thread and its reserve let go of each other.
+        if let Some((other, _)) = self.obj(id)?.reserve {
+            self.obj_mut(other)?.reserve = None;
+            self.obj_mut(id)?.reserve = None;
+        }
         let o = *self.obj(id)?;
         let thread = match o.kind {
             Some(Kind::Thread) => Some(id),
@@ -112,6 +117,10 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
             self.obj_mut(t)?.timed = core;
             self.obj_mut(other)?.sched = None;
             self.obj_mut(id)?.sched = None;
+            // A thread whose time is taken goes on on its reserve.
+            if o.kind == Some(Kind::SchedContext) {
+                self.reserve_fits(t)?;
+            }
         }
         Ok(())
     }
@@ -413,7 +422,12 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
         let tcap = self.written(thread, Kind::Thread)?;
         let scap = self.written(sched, Kind::SchedContext)?;
         let (t, s) = (*self.obj(tcap.obj)?, *self.obj(scap.obj)?);
-        if t.sched.is_some() || s.sched.is_some() || s.lent.is_some() || self.has_lent(tcap.obj)? {
+        if t.sched.is_some()
+            || s.sched.is_some()
+            || s.lent.is_some()
+            || s.reserve.is_some()
+            || self.has_lent(tcap.obj)?
+        {
             return Err(Error::AlreadyMapped);
         }
         self.obj_mut(tcap.obj)?.sched = Some((scap.obj, s.born));
@@ -431,6 +445,11 @@ impl<const OBJS: usize, const CN: usize> State<OBJS, CN> {
     pub fn unbind_sched(&mut self, sched: SlotRef) -> Result<(), Error> {
         let scap = self.written(sched, Kind::SchedContext)?;
         let s = self.obj(scap.obj)?;
+        // A reserve stops being one, and is taken from its thread if
+        // the thread runs on it.
+        if let Some((thread, _)) = s.reserve {
+            return self.clear_reserve(thread);
+        }
         if s.sched.is_none() && s.lent.is_none() {
             return Err(Error::NotMapped);
         }
