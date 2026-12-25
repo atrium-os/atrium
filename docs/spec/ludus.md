@@ -1317,6 +1317,10 @@ What is still not as it will ship:
   which the worker does not use. A worker or executor that has really
   gone closes its socket, and that ends the game at once whatever the
   limit: on a build host the game ended 28 ms after its worker was killed.
+  A hold that a further charged reset lengthens past the executor's 70 s
+  ends the submission with the driver's refusal, and one that outlasts
+  the game's 90 s ends the play: accepted, since by then the game has
+  cost two resets within a minute and a half.
 - **One graphics queue.** The iGPU driver gives out one at a time, so the
   first stage's two games still draw on the CPU backend, and the launched
   game's plays follow one another on the GPU.
