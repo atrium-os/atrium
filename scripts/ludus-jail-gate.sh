@@ -95,7 +95,7 @@ mode=0
     install -d -o root -g wheel -m 0755 /etc/atrium/services.d
     install -o root -g wheel -m 0644 60-atrium-moderamend.toml /etc/atrium/services.d/
 }
-gate_begin ludus-jails $((11 + 4 * show + 9 * launch + 2 * sound + 4 * own + own * launch + 5 * igpu + 4 * mode))
+gate_begin ludus-jails $((11 + 4 * show + 9 * launch + 2 * sound + 4 * own + own * launch + 7 * igpu + 4 * mode))
 display=/var/run/ludus-gate
 limen_uid=65022
 
@@ -791,6 +791,36 @@ POLICY
             tail -8 "$output/launch-mode.txt"
         } 2>/dev/null || true
     fi
+    if [ "$igpu" = 1 ]; then
+        # One more play, and in the middle of it a reset charged to the
+        # game: a probe on a descriptor minted for the same jail and
+        # person makes the driver reset the graphics engine. The driver
+        # then holds that person back for a minute; the executor waits
+        # that out and the play ends as a play does.
+        minted_before=$(grep -c 'device minted for jail' "$output/gpu-broker-igpu.log" || true)
+        reset_rc=0
+        /usr/sbin/chroot -u atriumdev -g "$group" -G "$group" / /usr/bin/env -i \
+            HOME=/home/atriumdev USER=atriumdev LOGNAME=atriumdev PATH=/usr/local/bin:/usr/bin:/bin \
+            timeout 300 /usr/local/bin/portcullis launch "$game_c" </dev/null >"$output/launch-reset.txt" 2>&1 3>&- &
+        played=$!
+        waited=0
+        while [ "$(grep -c 'device minted for jail' "$output/gpu-broker-igpu.log" || true)" -le "$minted_before" ] &&
+            kill -0 "$played" 2>/dev/null && [ "$waited" -lt 60 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+        account=$(sed -n 's/.*broker: uid \([0-9][0-9]*\): device minted for jail \([0-9][0-9]*\) .*/\2:\1/p' "$output/gpu-broker-igpu.log" | tail -1)
+        echo "account $account (mint lines before: $minted_before)" >"$output/igpu-reset.txt"
+        case "$account" in
+            [1-9]*:[1-9]*) timeout 120 bin/gpu-mint-exec "$account" "$kit/bin/si-privreg" >>"$output/igpu-reset.txt" 2>&1 || true ;;
+        esac
+        wait "$played" || reset_rc=$?
+        waited=0
+        while pgrep -x ludus-worker >/dev/null 2>&1 && [ "$waited" -lt 30 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+    fi
     pkill -x limend || true
     if [ "$sound" = 1 ]; then
         sleep 1
@@ -861,11 +891,19 @@ $(sed -n 's/^scene [^ ]* on //p' "$output/launch.txt" "$output/launch-again.txt"
             "$(sed -n 's/^scene [^ ]* on //p' "$output/launch.txt" "$output/launch-again.txt" "$output/launch-mode.txt" 2>/dev/null |
                 grep -c 'atrium-vk-icd (amd:' || true)"
         check "each GPU executor was a jail from the broker (uid $igpu_broker_uid), on a descriptor minted for the client's jail with limits" \
-            "$igpu_broker_uid 1 $((2 + mode)) $((2 + mode)) 0" \
+            "$igpu_broker_uid 1 $((3 + mode)) $((3 + mode)) 0" \
             "$(ps -p "$broker_pid" -o uid= | tr -d ' ') $(grep -c 'each worker gets a minted GPU device descriptor' "$output/gpu-broker-igpu.log" || true) $(grep -c -E 'broker: uid [1-9][0-9]* -> worker gpu[0-9]+ \(jail\)' "$output/gpu-broker-igpu.log" || true) $(grep -c -E 'broker: uid [1-9][0-9]*: device minted for jail [1-9][0-9]* \(1073741824 bytes, 4 queues, 2 address spaces, 4096 objects\)$' "$output/gpu-broker-igpu.log" || true) $(grep -c 'REFUSED' "$output/gpu-broker-igpu.log" || true)"
         check "the executor's jail had no GPU node while it drew" "1 0" \
             "$(grep -c '^jail ' "$output/igpu-executor-dev.txt" 2>/dev/null || true) $(grep -c 'atrium-gpu' "$output/igpu-executor-dev.txt" 2>/dev/null || true)"
         [ "$GATE_FAILS" = 0 ] || tail -30 "$output/gpu-broker-igpu.log" 2>/dev/null || true
+        # The reset in the middle of the fourth play: it was caused on the
+        # game's own account, the executor was held back and said so, and
+        # the play still ended with every frame it committed on the screen.
+        check "a reset charged to the game in the middle of a play was caused and the executor was held back" "1 1" \
+            "$(grep -c '^PASS: direct WRITE_DATA' "$output/igpu-reset.txt" || true) $(grep -c 'holding this client back' "$output/gpu-broker-igpu.log" | awk '{ print ($1 >= 1) }')"
+        check "the executor waited the hold out and the play ended drawn" "0 1 1" \
+            "$reset_rc $(grep -c '^scene [0-9][0-9]* on atrium-vk-icd (amd:' "$output/launch-reset.txt" || true) $(awk '$1 == "shown" { s = $2 } $1 == "commits" { c = $2 } END { print (s != "" && s == c) }' "$output/launch-reset.txt")"
+        [ "$GATE_FAILS" = 0 ] || { cat "$output/igpu-reset.txt"; tail -12 "$output/launch-reset.txt"; } 2>/dev/null || true
         # A descriptor minted with the broker's limits is held to them:
         # address spaces, queues and buffers each stop at the limit.
         quota_rc=0
