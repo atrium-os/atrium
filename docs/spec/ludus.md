@@ -1249,6 +1249,26 @@ node from the third on, but none is tied to one build of it. From
 `b47404b` the named module is the only GPU driver staged, the guest
 reports its checksum, and `LUDUS_IGPU_KMOD_MD5` pins it.
 
+**A run tied to one driver build (2026-12-25 at `36db2a4`, 12 host and 40
+guest checks ok).** The rdna2 module was pinned (`LUDUS_IGPU_KMOD_MD5`),
+and the guest read back md5 `5c89b79a45cfec9f5c27e541e87cfdbc`, the build
+of main's `41593ae4f`. Every mint asked for the broker's limits and was
+accounted to the client's jail (jails 8, 11 and 14). After the plays,
+`si_quota` on a descriptor minted the same way stopped at 2 address
+spaces, 4 queues and 16 buffers of 64 MiB with EDQUOT, and `si_privreg`
+passed both its cases: neither the client's own register write nor the
+one from a nested buffer claiming privilege landed. Frame times, host
+load about 3 (frames; median, 95th, 99th, longest, in microseconds):
+
+| Play | whole | drawing (median) | showing (median) |
+|---|---|---|---|
+| launched | 176: 13 754, 14 709, 14 916, 22 764 | 9 073 | 4 662 |
+| full screen, Game Mode | 167: 13 829, 14 843, 17 266, 22 711 | 9 111 | 4 664 |
+| launched again | 174: 13 730, 14 554, 15 742, 22 156 | 9 102 | 4 604 |
+
+So the jailed executor costs nothing measurable against the first runs
+(about 13 to 14 ms a frame), in one run.
+
 What is still not as it will ship:
 
 - **Minted mode is for the gate only, for now.** Each minted descriptor
