@@ -976,6 +976,17 @@ impl<C: Cpu> Hardware for Machine<C> {
             Ok(value) => (0, value),
             Err(error) => (u64::from(error.raw()), 0),
         };
+        // An answer the thread made before this receive went without
+        // what it carried: said here, beside how the receive ended
+        // (kernel spec §6.1.2, review finding C-IPC-5).
+        let status = match thread.kept(mem) {
+            Ok(false) => status,
+            Ok(true) => status | columen_abi::REPLIED | columen_abi::CAPS_KEPT,
+            Err(_) => {
+                self.fail(Broken::BadObject);
+                return;
+            }
+        };
         // And the words of a message or of an answer that came with
         // it, with their header: the thread carries them until now
         // (kernel design §6.1). An error comes alone.

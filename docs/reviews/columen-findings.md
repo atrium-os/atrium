@@ -4739,25 +4739,35 @@ Review of 2de36fe (no High). Asked for and built:
     ask what the caller accepts (found).
     **Reviewed 2026-12-25 (of 64fcd0d7): closed,** with
     one finding from what was seen while building it:
-    **C-IPC-4 (Low, fixed, not reviewed).** The `ReplyRecv`
-    trap dropped `Answered::WithoutCapabilities`: a server
-    whose answer gave a capability away to a caller that
-    could not take it was not told that it still had it.
-    Now the status is `REPLIED | CAPS_KEPT` (bit 33, the
-    kernel's alone) with no error, and the receive half is
-    not made (a receive that waits has no status word to
-    carry the bit; the reviewer's note assumed `REPLIED`
-    was there in every case, which it is only with this
-    choice). The joined model's `ReplyRecv` asks a copy how
-    the answer goes and leaves the receive out the same
-    way; the lockstep run holds the bit of every trap to
-    that. Boot test: a caller that takes nothing, an answer
-    with a gift, both bits, the gift in the server's slot,
-    the caller has `NotAccepted`. Plants: the bit never
-    said, the receive made all the same, the bit said of
-    every answer: all found. Not checked: the bit after a
-    `ReplyRecv` that waited for other cores (its status is
-    read later; the state is compared).
+    **C-IPC-4 (Low, fixed).** The `ReplyRecv` trap dropped
+    `Answered::WithoutCapabilities`: a server whose answer
+    gave a capability away to a caller that could not take
+    it was not told that it still had it. First build
+    (c5ac76c2): status `REPLIED | CAPS_KEPT` (bit 33, the
+    kernel's alone) and no receive made.
+    **C-IPC-5 (Medium, the reviewer's, of c5ac76c2; fixed,
+    not reviewed).** Leaving the receive out broke what
+    C-L-6 secured: a passive server's answer gives the
+    caller's time back, and the trap then returned it to
+    user mode with no time. Without a reserve it stopped
+    for good, set off by any client that accepts nothing.
+    Now the receive is always made. The thread carries a
+    flag (core: bit 59 beside its fault count, set by
+    `Kernel::say_kept`; model: `kept`), the hardware
+    layer's `deliver` says `REPLIED | CAPS_KEPT` beside the
+    status of the answer it hands the thread, and the core
+    clears the flag there. A receive that ends in the trap
+    with an error or `Preempted` says the bits in that
+    status and the flag is taken back. The joined model's
+    `ReplyRecv` does the same, and the lockstep run
+    compares the flag of every thread after every step and
+    holds each such trap to exactly one way of telling
+    (status, with an answer handed over in that entry, or
+    still waiting). Boot test: a passive server with no
+    reserve, a caller that takes nothing, an answer with a
+    gift; the server waits, the gift is in its slot, the
+    caller has `NotAccepted`, and the next call reaches the
+    server with both bits and its message, once.
     Limits: the calls that carry capabilities wait for ever
     (no deadline with capabilities, so a queued caller with
     capabilities that times out is not walked); an answer

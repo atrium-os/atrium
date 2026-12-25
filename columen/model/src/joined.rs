@@ -2992,7 +2992,8 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 let answer = KernelCall::Reply { reply, item, long };
                 // How the answer goes, asked of a copy: whole, or
                 // without what it carries.
-                let from = if long { self.running(core) } else { None };
+                let server = self.running(core);
+                let from = if long { server } else { None };
                 let carried = item.map(|slot| (slot, Give::Copy(Rights::ALL)));
                 let kept = self
                     .caps
@@ -3005,12 +3006,15 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                     return Ok(first);
                 }
                 // A caller that could not take the answer as sent was
-                // let go with the reason: the server is told, and
-                // its receive is not made (C-IPC-4).
-
-                if went && kept {
-                    self.bind_slots()?;
-                    return Ok(first);
+                // let go with the reason. The receive is made all the
+                // same, and the server is told with how it ends: with
+                // the answer it is handed, or, of a receive that is
+                // refused or preempted here, in the trap's status,
+                // which this model does not carry (C-IPC-4, C-IPC-5).
+                let kept = (went && kept).then_some(server).flatten();
+                if let Some(server) = kept {
+                    let said = self.caps.say_kept(server, true);
+                    said.map_err(|_| JoinError::Internal)?;
                 }
                 let receive = KernelCall::RecvUntil {
                     at,
@@ -3024,7 +3028,14 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 // The receive itself takes nothing from them, so the
                 // record, if there is one, is the answer's, and says
                 // how the whole call ended.
-                match (first, self.call_as_made(core, receive)?) {
+                let second = self.call_as_made(core, receive)?;
+                if let Some(server) = kept {
+                    if !matches!(second, JoinOutcome::Done | JoinOutcome::Waiting) {
+                        let said = self.caps.say_kept(server, false);
+                        said.map_err(|_| JoinError::Internal)?;
+                    }
+                }
+                match (first, second) {
                     (JoinOutcome::Waiting, JoinOutcome::Waiting) => {
                         return Err(JoinError::Internal)
                     }

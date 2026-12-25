@@ -3380,6 +3380,7 @@ impl World {
             answer,
             "answer: {ctx}"
         );
+        assert_eq!(h.kept(mem).unwrap(), self.model.kept_of(id), "kept: {ctx}");
         // The notification it is bound to, and the one it listens to
         // while it receives.
         assert_eq!(
@@ -3743,6 +3744,9 @@ struct Hw {
     /// has worked out what is due, so the two are compared after
     /// the step.
     delivered: Vec<(u64, bool, Option<columen_core::Message>)>,
+    /// The threads handed an answer that says what an answer of
+    /// their own carried was kept, since the last trap.
+    told_kept: Vec<u64>,
     forgets: u64,
     forgets_that_dropped: u64,
     space_forgets: u64,
@@ -4310,6 +4314,10 @@ impl Hardware for Hw {
         assert_eq!(self.registers[core as usize], Some(thread.at().raw()));
         self.answers += 1;
         let has = thread.message(mem).unwrap();
+        if thread.kept(mem).unwrap() {
+            self.told_kept.push(thread.at().raw());
+            trap_seen(28);
+        }
         self.delivered
             .push((thread.at().raw(), answer.is_ok(), has));
         if let Some(under) = &mut self.under {
@@ -4902,11 +4910,16 @@ impl World {
                         .map(|a| k.resolve_item(root, addr(a), whole).map(|s| (s, whole)))
                         .transpose()?;
                     let items = item.as_slice();
+                    let mut kept = false;
                     let went = match k.reply(reply, items, Some(tag), Some(thread)) {
                         Ok(columen_core::Answered::Whole) => true,
-                        // The server is told, and receives when it
-                        // has dealt with what it kept (C-IPC-4).
-                        Ok(columen_core::Answered::WithoutCapabilities) => return Ok(CP::Done),
+                        // The server is told with how its receive
+                        // ends (C-IPC-4, C-IPC-5).
+                        Ok(columen_core::Answered::WithoutCapabilities) => {
+                            k.say_kept(thread, true)?;
+                            kept = true;
+                            true
+                        }
                         Err(columen_core::Stop::Refused(columen_abi::Error::ReplyUsed)) => false,
                         Err(e) => return Err(e),
                     };
@@ -4917,6 +4930,9 @@ impl World {
                         4,
                         deadline,
                     );
+                    if kept && !matches!(received, Ok(CP::Done)) {
+                        k.say_kept(thread, false)?;
+                    }
                     match received {
                         Err(columen_core::Stop::Refused(_)) if went => {
                             hw.late += 1;
@@ -5314,6 +5330,7 @@ impl World {
         cored.hw.under.as_mut().unwrap().machines[core].arrive(r);
         cored.by_trap += 1;
         cored.kept_said = false;
+        cored.hw.told_kept.clear();
         trap_seen(0);
         let went = columen_kernel::call::entered(
             &mut self.kernel,
@@ -5438,11 +5455,16 @@ impl World {
         }
         assert_eq!(r.instruction, base + 2, "core {core}");
         let status = r.general[usize::from(columen_abi::x86_64::TRAP.raw())];
-        // What an answer carried is the server's still: said with
-        // no error and beside `REPLIED` only.
+        // What an answer carried is the server's still: said here
+        // beside `REPLIED` and the error its receive ended with.
+        // With no error it is the status of an answer the thread
+        // was handed in this same entry, which the hardware saw.
         let kept = status & columen_abi::CAPS_KEPT != 0;
         if kept {
-            assert_eq!(status, columen_abi::REPLIED | columen_abi::CAPS_KEPT);
+            assert_ne!(status & columen_abi::REPLIED, 0, "{status:#x}");
+        }
+        let kept = kept && status & 0xffff_ffff != 0;
+        if kept {
             trap_seen(27);
         }
         cored.kept_said = kept;
@@ -5688,11 +5710,22 @@ impl World {
         );
         // A `ReplyRecv` by trap says that what its answer carried
         // was kept exactly when the model let the caller go with an
-        // error (C-IPC-4). (Read where the trap's status is there
-        // already: not after a call that waited for other cores.)
+        // error (C-IPC-4): in the trap's status where the receive
+        // ended there with an error, and else with the answer the
+        // thread is handed, now or after its wait (C-IPC-5). (Read
+        // where the trap's status is there already: not after a call
+        // that waited for other cores.)
         if by_trap && matches!(op, Op::ReplyRecv(..)) && m == JoinOutcome::Done {
-            let kept = answer_kept;
-            assert_eq!(cored.kept_said, kept, "kept, after {op:?} by core {core}");
+            let at = self.actor.and_then(|t| self.headers.get(&t.0)).copied();
+            let waits = at.is_some_and(|h| self.kernel.kept_of(h).unwrap());
+            let told = at.is_some_and(|h| cored.hw.told_kept.contains(&h.at().raw()));
+            let ways = [cored.kept_said, waits, told];
+            let count = ways.iter().filter(|w| **w).count();
+            assert_eq!(
+                count,
+                usize::from(answer_kept),
+                "kept {ways:?}, after {op:?} by core {core}"
+            );
         }
         // Capabilities that a trap moved or copied: the slots that
         // hold one are others after it.
@@ -15113,7 +15146,7 @@ fn capabilities_in_messages_made_as_traps_go_alike_in_both() {
     deadline_walk(true, false, false, (false, false));
     let seen = TRAPS_SEEN.get();
     assert!(
-        [0, 1, 2, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27]
+        [0, 1, 2, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28]
             .iter()
             .all(|n| seen[*n] > 0),
         "{seen:?}"
@@ -15175,7 +15208,7 @@ std::thread_local! {
     /// calls refused because what they carry is not accepted; traps
     /// after which two more slots hold a capability, and three; and
     /// calls with two capabilities or more that were refused.
-    static TRAPS_SEEN: std::cell::Cell<[u64; 28]> = const { std::cell::Cell::new([0; 28]) };
+    static TRAPS_SEEN: std::cell::Cell<[u64; 29]> = const { std::cell::Cell::new([0; 29]) };
 }
 
 std::thread_local! {
