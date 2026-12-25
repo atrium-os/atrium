@@ -11,11 +11,13 @@
 
 use super::{
     ImageDescParams, ImageFormat, ImageViewType, SamplerDescParams, IMAGE_ALIGN_BYTES,
-    MAX_IMAGE_DIM, SW_MODE_64KB_2D, SW_MODE_LINEAR, TILED_64KB_ALIGN_BYTES, VA_LIMIT,
+    MAX_IMAGE_DIM, SW_MODE_64KB_2D, SW_MODE_GFX10_64KB_R_X, SW_MODE_LINEAR, TILED_64KB_ALIGN_BYTES, VA_LIMIT,
 };
 
 /// `SW_64KB_Z_X`, the depth swizzle radv uses on gfx1036 (`DB_Z_INFO.SW_MODE`).
 pub const GFX10_SW_MODE_64KB_Z_X: u32 = 24;
+/// `SW_64KB_R_X`, the colour swizzle radv uses for gfx1036 render targets.
+pub const GFX10_SW_MODE_64KB_R_X: u32 = 27;
 /// `SQ_RSRC_IMG_2D`, `_CUBE`, `_2D_ARRAY`.
 const TYPE_2D: u32 = 9;
 const TYPE_CUBE: u32 = 11;
@@ -130,8 +132,10 @@ impl ImageFormat {
 }
 
 /// Build an 8-dword GFX10.3 `SQ_IMG_RSRC` descriptor. `p.sw_mode` is the
-/// backend's GFX12 name for the layout: `SW_MODE_LINEAR`, or
-/// `SW_MODE_64KB_2D` for a depth image, which on gfx1036 is `SW_64KB_Z_X`.
+/// swizzle the image was allocated with: `SW_MODE_LINEAR`;
+/// `SW_MODE_64KB_2D` for a depth image (or a one-channel view of its texels),
+/// which on gfx1036 is `SW_64KB_Z_X`; or `SW_MODE_GFX10_64KB_R_X` for a tiled
+/// colour image, whatever format the view reads it as.
 pub fn build_image_descriptor_gfx10(p: &ImageDescParams) -> Result<[u32; 8], &'static str> {
     let hw_type = match p.view_type {
         ImageViewType::Tex2D => {
@@ -179,7 +183,11 @@ pub fn build_image_descriptor_gfx10(p: &ImageDescParams) -> Result<[u32; 8], &'s
         SW_MODE_64KB_2D if p.format.is_depth_or_view() => {
             return Err("RDNA2 (gfx1036) tiled depth images are single-mip, single-layer so far")
         }
-        _ => return Err("RDNA2 (gfx1036) tiled images are depth (or one-channel views of depth) only (SW_64KB_Z_X)"),
+        SW_MODE_GFX10_64KB_R_X if !chain => GFX10_SW_MODE_64KB_R_X,
+        SW_MODE_GFX10_64KB_R_X => {
+            return Err("RDNA2 (gfx1036) tiled colour images are single-mip, single-layer so far")
+        }
+        _ => return Err("RDNA2 (gfx1036) SW_MODE_64KB_2D is the depth swizzle; a tiled colour image names SW_MODE_GFX10_64KB_R_X"),
     };
     if !(1..=MAX_IMAGE_DIM).contains(&p.width) || !(1..=MAX_IMAGE_DIM).contains(&p.height) {
         return Err("image dimensions must be within 1..=16384");
@@ -210,7 +218,7 @@ pub fn build_image_descriptor_gfx10(p: &ImageDescParams) -> Result<[u32; 8], &'s
         (custom, linear_chain_bytes(p.width, p.height, bpe, p.mip_levels, p.array_layers)?)
     } else {
         if p.va & (TILED_64KB_ALIGN_BYTES - 1) != 0 {
-            return Err("SW_64KB_Z_X image VA must be 64 KiB aligned");
+            return Err("RDNA2 (gfx1036) 64 KiB tiled image VA must be 64 KiB aligned");
         }
         // 64 KiB blocks of 2^(16 - log2 bpe) texels, wider than tall when odd.
         let bits = 16 - bpe.trailing_zeros();
@@ -341,6 +349,29 @@ mod tests {
         })
         .unwrap();
         assert_eq!(view[3] >> 20 & 0x1f, GFX10_SW_MODE_64KB_Z_X);
+    }
+
+    #[test]
+    fn tiled_colour_views_keep_the_image_swizzle() {
+        // The RGBA8 image and the R32 view its copies use both take R_X.
+        for (format, w) in [(ImageFormat::Rgba8Unorm, 256), (ImageFormat::R32Uint, 256), (ImageFormat::Rg32Uint, 256)] {
+            let d = build_image_descriptor_gfx10(&ImageDescParams {
+                va: 0x80_0000,
+                width: w,
+                height: 256,
+                format,
+                sw_mode: SW_MODE_GFX10_64KB_R_X,
+                ..ImageDescParams::default()
+            })
+            .unwrap();
+            assert_eq!(d[3] >> 20 & 0x1f, GFX10_SW_MODE_64KB_R_X, "{format:?}");
+        }
+        // Not 64 KiB aligned, or a mip chain: refused.
+        let base = ImageDescParams { va: 0x80_0000, width: 256, height: 256, sw_mode: SW_MODE_GFX10_64KB_R_X, ..ImageDescParams::default() };
+        assert!(build_image_descriptor_gfx10(&ImageDescParams { va: 0x80_0100, ..base }).is_err());
+        assert!(build_image_descriptor_gfx10(&ImageDescParams { mip_levels: 2, last_level: 1, ..base }).is_err());
+        // The GFX12 builder refuses the gfx10 colour swizzle.
+        assert!(super::super::build_image_descriptor(&base).is_err());
     }
 
     #[test]

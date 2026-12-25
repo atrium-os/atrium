@@ -1607,3 +1607,52 @@ had no path on either GPU (`DB_ALPHA_TO_MASK` stays 0) and was silently
 ignored; the ICD now refuses a pipeline that enables it, by name, until
 the MSAA work implements it. No example or Ludus shader uses it.
 
+#### Tiled colour images on gfx1036
+
+A colour image is tiled `SW_64KB_R_X` (the swizzle radv picks for gfx1036
+render targets) when it is single-sample 2D, one mip and one layer, above
+64x64, a 4 or 8 bpp colour format, its usage is only transfer, sampled,
+colour attachment or transient, and its client marked it
+`ImageCreatePayload::USAGE_DEVICE_PRIVATE_BIT`. The ICD sets that bit only
+for an optimal-tiling image that is not a swapchain image and whose memory
+requirement it already sized for 64 KiB tiling (`tiled_colour_candidate`),
+so a client that does not know the bit, a linear-tiling image and a
+presented image all stay linear. Storage and input-attachment images stay
+linear until they are checked tiled; mipped and layered colour images stay
+linear (the mip, array and cube examples cover them). Depth stays
+`SW_64KB_Z_X`.
+
+The swizzle is chosen once, in `compute_image_footprint`, and kept on the
+image (`ComputedImageFootprint::sw_mode`, `DirectTarget::sw_mode`). Every
+descriptor of the image, including the R32/RG32 views the upload, readback
+and copy kernels use, takes it from there (`SW_MODE_GFX10_64KB_R_X` in the
+gfx10 descriptor builder; the GFX12 builder refuses that value), and the
+colour target writes `CB_COLOR0_ATTRIB3.COLOR_SW_MODE` 27 (the host refuses
+a tiled attachment allocated otherwise). `gfx10_tiled_swizzle_ok` refuses a
+footprint whose swizzle does not fit its kind and generation, replacing the
+old "tiled means depth" refusal. A tiled image cannot be shared
+(`share_surface_token` refuses it by name), and gfx1036 colour images get no
+DCC. `ATRIUM_RDNA2_TILED_COLOR=0` keeps every colour image linear, for A/B.
+
+Checked on the iGPU (`igpu-20261225T140056Z`): `loader_graphics_tiled_colour`
+uploads a distinct value into every texel of 300x200 R32_UINT and
+R32G32_UINT images (6 and 12 64 KiB blocks, partial ones included) and
+renders a distinct value into every pixel of another, then reads each back
+by `texelFetch` and by copy: 60000/60000 and 120000/120000 exact in all
+four ways, with the broker logging swizzle 27 for every such image (and 0
+with the switch off). Sweep 64 of 67 (the same three refused), gate 10/10,
+module `a09c7c6b`.
+
+| 3 runs each, 2200 MHz | linear (`=0`) | tiled |
+|---|---|---|
+| W3, 512x512, 1024 tris, GPU µs | 7829 / 7829 / 7827 | 2300 / 2195 / 2236 |
+| Ludus yard, still, frame µs (median) | 24302 / 24281 / 23838 | 24392 / 24754 / 24843 |
+| Ludus yard, pushed, frame µs (median) | 23473 / 24191 / 23796 | 24495 / 24705 / 24789 |
+
+W3 is 3.5x faster and within 13% of radv's 1979 µs. Ludus's yard at 640x360
+does not move: its frame time is not the GPU's pixel rate. Its colour target
+(R32G32_UINT, format 101) is tiled; its R32G32B32A32 target (16 bpp) and its
+textures stay linear. Ludus frames differ from run to run by 13 to 266 of
+230400 pixels within either arm, and by as many across arms, so tiling adds
+no difference of its own.
+

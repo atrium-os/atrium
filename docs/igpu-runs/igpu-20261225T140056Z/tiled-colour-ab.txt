@@ -1,0 +1,73 @@
+=== ATRIUM_RDNA2_TILED_COLOR=1
+R32_UINT upload, texelFetch: 60000 of 60000 values exact
+R32_UINT upload, copy: 60000 of 60000 values exact
+R32_UINT render, texelFetch: 60000 of 60000 values exact
+R32_UINT render, copy: 60000 of 60000 values exact
+R32G32_UINT upload, texelFetch: 120000 of 120000 values exact
+R32G32_UINT upload, copy: 120000 of 120000 values exact
+R32G32_UINT render, texelFetch: 120000 of 120000 values exact
+R32G32_UINT render, copy: 120000 of 120000 values exact
+PASS: 300x200 4 and 8 bpp colour images keep every texel through upload, render, texelFetch and copy
+tiled_colour exit 0
+W3_GRAPHICS size=512 tris=1024 cold_compile_us=826.2 warm_compile_us=6.1 gpu_med_us=2299.78
+W3_GRAPHICS size=512 tris=1024 cold_compile_us=317.7 warm_compile_us=6.0 gpu_med_us=2195.48
+W3_GRAPHICS size=512 tris=1024 cold_compile_us=315.5 warm_compile_us=5.6 gpu_med_us=2235.76
+-- image swizzles logged (format usage swizzle):
+   1 format 101 usage 0x40000007: swizzle 27
+   1 format 101 usage 0x40000015: swizzle 27
+   3 format 37 usage 0x40000011: swizzle 27
+   1 format 98 usage 0x40000007: swizzle 27
+   1 format 98 usage 0x40000015: swizzle 27
+ludus still run 1 exit 0 frame-us 80 24392 25366 87579 87579 draw-us 80 23912 24837 87184 87184 
+ludus pushed run 1 exit 0 frame-us 179 24495 25720 27209 316116 draw-us 179 23996 25180 26633 315740 
+ludus still run 2 exit 0 frame-us 80 24754 26019 189549 189549 draw-us 80 24245 25520 189196 189196 
+ludus pushed run 2 exit 0 frame-us 179 24705 25804 27217 176222 draw-us 179 24179 25297 26677 175797 
+ludus still run 3 exit 0 frame-us 80 24843 26026 167050 167050 draw-us 80 24355 25550 166616 166616 
+ludus pushed run 3 exit 0 frame-us 179 24789 26012 27686 174513 draw-us 179 24291 25469 27134 174102 
+  12 format 43 usage 0x6: swizzle 0
+   6 format 126 usage 0x24: swizzle 3
+   6 format 126 usage 0x20: swizzle 3
+   6 format 109 usage 0x11: swizzle 0
+   6 format 101 usage 0x40000011: swizzle 27
+   3 format 37 usage 0x40000011: swizzle 27
+   1 format 98 usage 0x40000015: swizzle 27
+   1 format 98 usage 0x40000007: swizzle 27
+=== ATRIUM_RDNA2_TILED_COLOR=0
+R32_UINT upload, texelFetch: 60000 of 60000 values exact
+R32_UINT upload, copy: 60000 of 60000 values exact
+R32_UINT render, texelFetch: 60000 of 60000 values exact
+R32_UINT render, copy: 60000 of 60000 values exact
+R32G32_UINT upload, texelFetch: 120000 of 120000 values exact
+R32G32_UINT upload, copy: 120000 of 120000 values exact
+R32G32_UINT render, texelFetch: 120000 of 120000 values exact
+R32G32_UINT render, copy: 120000 of 120000 values exact
+PASS: 300x200 4 and 8 bpp colour images keep every texel through upload, render, texelFetch and copy
+tiled_colour exit 0
+W3_GRAPHICS size=512 tris=1024 cold_compile_us=317.2 warm_compile_us=5.6 gpu_med_us=7828.78
+W3_GRAPHICS size=512 tris=1024 cold_compile_us=323.5 warm_compile_us=6.0 gpu_med_us=7829.06
+W3_GRAPHICS size=512 tris=1024 cold_compile_us=313.3 warm_compile_us=5.9 gpu_med_us=7827.06
+-- image swizzles logged (format usage swizzle):
+   1 format 101 usage 0x40000007: swizzle 0
+   1 format 101 usage 0x40000015: swizzle 0
+   3 format 37 usage 0x40000011: swizzle 0
+   1 format 98 usage 0x40000007: swizzle 0
+   1 format 98 usage 0x40000015: swizzle 0
+ludus still run 1 exit 0 frame-us 80 24302 26278 89546 89546 draw-us 80 23788 25782 89097 89097 
+ludus pushed run 1 exit 0 frame-us 179 23473 25011 26367 314308 draw-us 179 22990 24509 25799 313914 
+ludus still run 2 exit 0 frame-us 80 24281 25782 297002 297002 draw-us 80 23758 25260 296586 296586 
+ludus pushed run 2 exit 0 frame-us 179 24191 25811 26943 191279 draw-us 179 23684 25298 26500 190867 
+ludus still run 3 exit 0 frame-us 80 23838 25564 177596 177596 draw-us 80 23368 25070 177166 177166 
+ludus pushed run 3 exit 0 frame-us 179 23796 25050 26774 171467 draw-us 179 23299 24516 26230 171062 
+  12 format 43 usage 0x6: swizzle 0
+   6 format 126 usage 0x24: swizzle 3
+   6 format 126 usage 0x20: swizzle 3
+   6 format 109 usage 0x11: swizzle 0
+   6 format 101 usage 0x40000011: swizzle 0
+   3 format 37 usage 0x40000011: swizzle 0
+   1 format 98 usage 0x40000015: swizzle 0
+   1 format 98 usage 0x40000007: swizzle 0
+/root/ludus/still-1-1.frame) = 27b6ee31f43e29611cacaac6703f7e35
+/root/ludus/still-0-1.frame) = e61760359fe7c40ea435049dfc54941e
+/root/ludus/pushed-1-1.frame) = 4f85c2e492cd91ae746b0efc37d7ceed
+/root/ludus/pushed-0-1.frame) = 96ead9c30af778e33cf6d561140d45cc
+unloaded

@@ -1320,6 +1320,9 @@ mod hw {
         kind: DirectImageKind,
         pitch_bytes: u32,
         tiled_64kb: bool,
+        /// The swizzle the image was allocated with; every descriptor,
+        /// colour target and copy of it uses this value.
+        sw_mode: u32,
         dcc: bool,
         logical_bytes: u64,
         layout: ImageLayoutInfo,
@@ -2964,12 +2967,12 @@ mod hw {
                         .gpu_va()
                         .checked_add(layer_off)
                         .ok_or("tiled target write layer VA overflow")?;
-                    Some((layer_va, t.width, t.height, fmt, bpp, t.layout.one_layer_bytes, t.dcc))
+                    Some((layer_va, t.width, t.height, fmt, bpp, t.layout.one_layer_bytes, t.dcc, t.sw_mode))
                 } else {
                     None
                 }
             };
-            if let Some((layer_va, t_w, t_h, fmt, bpp, surface_bytes, dcc)) = tiled_plane {
+            if let Some((layer_va, t_w, t_h, fmt, bpp, surface_bytes, dcc, sw_mode)) = tiled_plane {
                 if dst_x.checked_add(w).is_none_or(|e| e > t_w)
                     || dst_y.checked_add(h).is_none_or(|e| e > t_h)
                 {
@@ -3013,6 +3016,7 @@ mod hw {
                     bpp,
                     surface_bytes,
                     dcc,
+                    sw_mode,
                     dst_x,
                     dst_y,
                     w,
@@ -3164,12 +3168,12 @@ mod hw {
                         .gpu_va()
                         .checked_add(layer_off)
                         .ok_or("tiled target read layer VA overflow")?;
-                    Some((layer_va, t.width, t.height, fmt, bpp, t.layout.one_layer_bytes, t.dcc))
+                    Some((layer_va, t.width, t.height, fmt, bpp, t.layout.one_layer_bytes, t.dcc, t.sw_mode))
                 } else {
                     None
                 }
             };
-            if let Some((layer_va, t_w, t_h, fmt, bpp, surface_bytes, dcc)) = tiled_plane {
+            if let Some((layer_va, t_w, t_h, fmt, bpp, surface_bytes, dcc, sw_mode)) = tiled_plane {
                 if src_x.checked_add(w).is_none_or(|e| e > t_w)
                     || src_y.checked_add(h).is_none_or(|e| e > t_h)
                 {
@@ -3186,6 +3190,7 @@ mod hw {
                     bpp,
                     surface_bytes,
                     dcc,
+                    sw_mode,
                     src_x,
                     src_y,
                     w,
@@ -3644,6 +3649,7 @@ mod hw {
                 1,
                 layer_bytes,
                 false,
+                SW_MODE_64KB_2D,
                 x,
                 y,
                 w,
@@ -3709,6 +3715,7 @@ mod hw {
                 1,
                 layer_bytes,
                 false,
+                SW_MODE_64KB_2D,
                 x,
                 y,
                 w,
@@ -3792,6 +3799,7 @@ mod hw {
                 1,
                 layer_bytes,
                 false,
+                SW_MODE_64KB_2D,
                 x,
                 y,
                 w,
@@ -4026,11 +4034,7 @@ mod hw {
                         view.layer_count,
                         t.depth,
                     )?;
-                let sw_mode = if t.tiled_64kb {
-                    SW_MODE_64KB_2D
-                } else {
-                    SW_MODE_LINEAR
-                };
+                let sw_mode = t.sw_mode;
                 return Ok(ImageDescSource {
                     va,
                     width: t.width,
@@ -4093,11 +4097,7 @@ mod hw {
             } else {
                 (ImageViewType::Tex2D, t.array_layers)
             };
-            let sw_mode = if t.tiled_64kb {
-                SW_MODE_64KB_2D
-            } else {
-                SW_MODE_LINEAR
-            };
+            let sw_mode = t.sw_mode;
             Ok(ImageDescSource {
                 va: t.gpu_va(),
                 width: t.width,
@@ -4359,6 +4359,7 @@ mod hw {
             bpp: u32,
             surface_bytes: u64,
             dcc: bool,
+            sw_mode: u32,
             x: u32,
             y: u32,
             w: u32,
@@ -4438,7 +4439,7 @@ mod hw {
                 base_array_layer: 0,
                 byte_size: Some(surface_bytes),
                 allow_storage: !detile,
-                sw_mode: SW_MODE_64KB_2D,
+                sw_mode,
                 samples: 1,
                 dcc,
                 swizzle_override: None,
@@ -4502,6 +4503,7 @@ mod hw {
             bpp: u32,
             surface_bytes: u64,
             dcc: bool,
+            sw_mode: u32,
             src_x: u32,
             src_y: u32,
             w: u32,
@@ -4516,6 +4518,7 @@ mod hw {
                 bpp,
                 surface_bytes,
                 dcc,
+                sw_mode,
                 src_x,
                 src_y,
                 w,
@@ -4553,6 +4556,7 @@ mod hw {
             bpp: u32,
             surface_bytes: u64,
             dcc: bool,
+            sw_mode: u32,
             dst_x: u32,
             dst_y: u32,
             w: u32,
@@ -4603,6 +4607,7 @@ mod hw {
                 bpp,
                 surface_bytes,
                 dcc,
+                sw_mode,
                 dst_x,
                 dst_y,
                 w,
@@ -5578,6 +5583,18 @@ mod hw {
                     } else {
                         t.gpu_va()
                     };
+                    // The gfx1036 CB writes a tiled colour target as
+                    // SW_64KB_R_X: the image must have been allocated so.
+                    if target::is_gfx10()
+                        && t.tiled_64kb
+                        && t.sw_mode != atrium_rdna4_cmd::descriptors::SW_MODE_GFX10_64KB_R_X
+                    {
+                        return Err(format!(
+                            "colour attachment {} is tiled with swizzle {}, not SW_64KB_R_X",
+                            cid.raw(),
+                            t.sw_mode
+                        ));
+                    }
                     color_atts.push(ColorAttachment {
                         va: att_va,
                         width: t.width,
@@ -9736,7 +9753,7 @@ mod hw {
                                         dst_kind,
                                         DirectImageKind::Color { .. } | DirectImageKind::StorageOnly { .. }
                                     ),
-                                    sw_mode: if t.tiled_64kb { SW_MODE_64KB_2D } else { SW_MODE_LINEAR },
+                                    sw_mode: t.sw_mode,
                                     samples: t.samples,
                                     dcc: t.dcc,
                                     swizzle_override: None,
@@ -11557,6 +11574,16 @@ mod hw {
             let samples = footprint.samples;
             let pitch_bytes = footprint.pitch_bytes;
             let tiled_64kb = footprint.tiled_64kb;
+            let footprint_sw_mode = footprint.sw_mode;
+            log::debug!(
+                "image {} {}x{} format {} usage {:#x}: swizzle {}",
+                id.raw(),
+                req.width,
+                req.height,
+                req.format,
+                req.usage,
+                footprint_sw_mode
+            );
             let layout = footprint.layout;
             let logical_bytes = layout.total_bytes;
             let alloc_sz = footprint.alloc_bytes;
@@ -11569,7 +11596,9 @@ mod hw {
             } else {
                 alloc_sz
             };
+            // gfx1036 has no colour DCC yet.
             let want_color_dcc = dcc_enabled()
+                && !target::is_gfx10()
                 && tiled_64kb
                 && samples == 1
                 && matches!(kind, DirectImageKind::Color { .. });
@@ -11716,6 +11745,7 @@ mod hw {
                     kind,
                     pitch_bytes,
                     tiled_64kb,
+                    sw_mode: footprint_sw_mode,
                     dcc,
                     logical_bytes,
                     layout,
@@ -12260,6 +12290,16 @@ mod hw {
                 .targets
                 .get_mut(&image_id)
                 .ok_or_else(|| format!("unknown share image {}", image_id.raw()))?;
+            // A gfx1036 image is tiled only when its client marked it
+            // device-private; sharing one would hand out a layout the reader
+            // takes for linear.
+            if target::is_gfx10() && t.sw_mode != SW_MODE_LINEAR {
+                return Err(format!(
+                    "image {} is tiled (swizzle {}) and cannot be shared",
+                    image_id.raw(),
+                    t.sw_mode
+                ));
+            }
             if t.share_fd.is_none() {
                 let guard = t
                     .storage

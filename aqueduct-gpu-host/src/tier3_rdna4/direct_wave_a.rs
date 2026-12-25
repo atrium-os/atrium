@@ -686,6 +686,11 @@ pub(crate) struct ComputedImageFootprint {
     pub alloc_bytes: u64,
     pub samples: u8,
     pub tiled_64kb: bool,
+    /// The swizzle the image is allocated with (`SW_MODE_LINEAR`,
+    /// `SW_MODE_64KB_2D`, or on gfx1036 `SW_MODE_GFX10_64KB_R_X` for tiled
+    /// colour). Every descriptor, colour target, copy and readback of the
+    /// image uses it.
+    pub sw_mode: u32,
 }
 
 pub(crate) const fn is_tiled_64kb_1x_color(
@@ -705,29 +710,58 @@ pub(crate) const fn is_tiled_64kb_1x_color(
         && is_color_4bpp
 }
 
+/// `ATRIUM_RDNA2_TILED_COLOR=0` keeps every gfx1036 colour image linear (A/B).
+pub(crate) fn gfx10_tiled_colour_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ATRIUM_RDNA2_TILED_COLOR").map_or(true, |v| v != "0"))
+}
+
+/// Usages a gfx1036 tiled colour image may have: transfer, sampled, colour
+/// attachment, transient. Storage and input attachments stay linear until
+/// they are checked tiled.
+const GFX10_TILED_COLOUR_USAGE: u32 = 0x01 | 0x02 | 0x04 | 0x10 | 0x40;
+
 /// Compute the 256B-aligned mip/layer layout (or 64 KiB tiled MSAA layout) and page-aligned minimum VRAM allocation.
 pub(crate) fn compute_image_footprint(
     req: &ImageCreatePayload,
 ) -> Result<ComputedImageFootprint, String> {
-    let fp = compute_image_footprint_for_target(req)?;
-    gfx10_tiled_is_depth(&fp, super::target::is_gfx10())?;
+    let gfx10 = super::target::is_gfx10();
+    let fp = compute_image_footprint_for_target(req, gfx10, gfx10 && gfx10_tiled_colour_enabled())?;
+    gfx10_tiled_swizzle_ok(&fp, gfx10)?;
     Ok(fp)
 }
 
-/// On GFX10.3 only depth/stencil images are tiled (`SW_64KB_Z_X`): the
-/// gfx10 descriptor builder gives any tiled view, including the R32/R16
-/// views copy and retile kernels store through, the depth swizzle, so a
-/// tiled colour image there would be addressed wrongly. Refuse one.
-pub(crate) fn gfx10_tiled_is_depth(fp: &ComputedImageFootprint, gfx10: bool) -> Result<(), String> {
-    if gfx10 && fp.tiled_64kb && !matches!(fp.kind, DirectImageKind::DepthStencil { .. }) {
-        return Err("RDNA2 (gfx1036) tiles depth images only; a tiled colour image would take the depth swizzle".into());
+/// On GFX10.3 a tiled depth image is `SW_64KB_Z_X` (`SW_MODE_64KB_2D`) and a
+/// tiled colour image `SW_64KB_R_X`; the two must never swap, since every
+/// view of the image (including the R32/R16 views copies use) takes the
+/// image's swizzle.
+pub(crate) fn gfx10_tiled_swizzle_ok(fp: &ComputedImageFootprint, gfx10: bool) -> Result<(), String> {
+    use atrium_rdna4_cmd::descriptors::{SW_MODE_64KB_2D, SW_MODE_GFX10_64KB_R_X};
+    let depth = matches!(fp.kind, DirectImageKind::DepthStencil { .. });
+    let ok = match (fp.tiled_64kb, fp.sw_mode) {
+        (false, SW_MODE_LINEAR) => true,
+        (true, SW_MODE_64KB_2D) => !gfx10 || depth,
+        (true, SW_MODE_GFX10_64KB_R_X) => gfx10 && !depth && fp.samples == 1,
+        _ => false,
+    };
+    if !ok {
+        return Err(format!(
+            "image footprint swizzle {} (tiled {}) does not fit a {} image on {}",
+            fp.sw_mode,
+            fp.tiled_64kb,
+            if depth { "depth" } else { "colour" },
+            if gfx10 { "RDNA2 (gfx1036)" } else { "GFX12" }
+        ));
     }
     Ok(())
 }
 
 fn compute_image_footprint_for_target(
     req: &ImageCreatePayload,
+    gfx10: bool,
+    gfx10_tiled_colour: bool,
 ) -> Result<ComputedImageFootprint, String> {
+    use atrium_rdna4_cmd::descriptors::{SW_MODE_64KB_2D, SW_MODE_GFX10_64KB_R_X};
     if !(1..=MAX_ARRAY_LAYERS).contains(&req.depth)
         || !(1..=MAX_MIP_LEVELS).contains(&req.mip_levels)
         || !(1..=MAX_ARRAY_LAYERS).contains(&req.array_layers)
@@ -802,13 +836,23 @@ fn compute_image_footprint_for_target(
             alloc_bytes,
             samples: 4,
             tiled_64kb: true,
+            sw_mode: SW_MODE_64KB_2D,
         });
     }
 
-    // GFX10.3 colour targets are linear: SW_64KB_2D here is the GFX12 layout.
-    if let DirectImageKind::Color { cb_format, bpp, .. } = kind {
+    // GFX12 tiles these colour images SW_MODE_64KB_2D. gfx1036 tiles them
+    // SW_64KB_R_X (the same 64 KiB block footprint) only when the client
+    // marks the image device-private (never presented or shared), and only
+    // for the usages checked tiled; the rest stay linear.
+    let colour_sw_mode = if !gfx10 {
+        Some(SW_MODE_64KB_2D)
+    } else {
+        let private = req.usage & ImageCreatePayload::USAGE_DEVICE_PRIVATE_BIT != 0;
+        let vk_usage = req.usage & !(ImageCreatePayload::USAGE_DEVICE_PRIVATE_BIT | ImageCreatePayload::USAGE_TYPE_3D_BIT);
+        (gfx10_tiled_colour && private && vk_usage & !GFX10_TILED_COLOUR_USAGE == 0).then_some(SW_MODE_GFX10_64KB_R_X)
+    };
+    if let (DirectImageKind::Color { cb_format, bpp, .. }, Some(colour_sw_mode)) = (kind, colour_sw_mode) {
         if !is_3d
-            && !crate::tier3_rdna4::target::is_gfx10()
             && is_tiled_64kb_1x_color(
                 req.width,
                 req.height,
@@ -844,6 +888,7 @@ fn compute_image_footprint_for_target(
                 alloc_bytes,
                 samples: 1,
                 tiled_64kb: true,
+                sw_mode: colour_sw_mode,
             });
         }
     }
@@ -854,7 +899,7 @@ fn compute_image_footprint_for_target(
         .checked_mul(blk_bytes)
         .ok_or("image stride overflow")?;
     let is_color_att = (req.usage & 0x10) != 0;
-    let linear_row_align = if !super::target::is_gfx10() && (is_3d
+    let linear_row_align = if !gfx10 && (is_3d
         || kind.is_bc()
         || ((req.mip_levels > 1 || req.array_layers > 1) && !is_color_att))
     {
@@ -949,6 +994,7 @@ fn compute_image_footprint_for_target(
         alloc_bytes,
         samples: 1,
         tiled_64kb: is_depth_tiled_64kb,
+        sw_mode: if is_depth_tiled_64kb { SW_MODE_64KB_2D } else { SW_MODE_LINEAR },
     })
 }
 
@@ -5954,29 +6000,61 @@ mod tests {
     use atrium_gir::{Inst, Scalar, Space, Ty};
 
     #[test]
-    fn gfx10_refuses_a_tiled_colour_image() {
-        let req = |format: u32, usage: u32| ImageCreatePayload {
+    fn gfx10_tiles_only_private_colour_images_and_keeps_their_swizzle() {
+        use atrium_rdna4_cmd::descriptors::{SW_MODE_64KB_2D, SW_MODE_GFX10_64KB_R_X};
+        const P: u32 = ImageCreatePayload::USAGE_DEVICE_PRIVATE_BIT;
+        let req = |format: u32, usage: u32, w: u32| ImageCreatePayload {
             image_id: aqueduct_gpu::ResourceId(1),
             backing_region: aqueduct_gpu::ResourceId(1),
             region_offset: 0,
             format,
-            width: 512,
-            height: 512,
+            width: w,
+            height: if w == 64 { 64 } else { 512 },
             depth: 1,
             mip_levels: 1,
             array_layers: 1,
             samples: 1,
             usage,
         };
-        // On the default (GFX12) target a 512x512 RGBA8 target is tiled.
-        let colour = compute_image_footprint_for_target(&req(37, 0x11)).unwrap();
-        assert!(colour.tiled_64kb);
-        assert!(gfx10_tiled_is_depth(&colour, false).is_ok());
-        assert!(gfx10_tiled_is_depth(&colour, true).is_err());
-        // A D32 depth target is tiled on both.
-        let depth = compute_image_footprint_for_target(&req(126, 0x20)).unwrap();
-        assert!(depth.tiled_64kb);
-        assert!(gfx10_tiled_is_depth(&depth, true).is_ok());
+        let fp = |r: &ImageCreatePayload, gfx10: bool, on: bool| {
+            let f = compute_image_footprint_for_target(r, gfx10, on).unwrap();
+            gfx10_tiled_swizzle_ok(&f, gfx10).unwrap();
+            f
+        };
+        // GFX12 tiles a 512x512 RGBA8 target whether or not it is private.
+        let g12 = fp(&req(37, 0x11, 512), false, false);
+        assert!(g12.tiled_64kb && g12.sw_mode == SW_MODE_64KB_2D);
+        // gfx1036: private colour images take R_X, at the GFX12 footprint.
+        // RGBA8, BGRA8, RGBA16F, R32_UINT.
+        for (format, usage) in [(37, 0x11 | P), (44, 0x15 | P), (97, 0x13 | P), (98, 0x51 | P)] {
+            let f = fp(&req(format, usage, 512), true, true);
+            assert!(f.tiled_64kb && f.sw_mode == SW_MODE_GFX10_64KB_R_X, "{format}");
+            assert_eq!(f.alloc_bytes, fp(&req(format, usage, 512), false, false).alloc_bytes);
+        }
+        // Not private, storage, an input attachment, the switch off, or a
+        // 64x64 image: linear.
+        for (r, on) in [
+            (req(37, 0x11, 512), true),
+            (req(37, 0x19 | P, 512), true),
+            (req(37, 0x91 | P, 512), true),
+            (req(37, 0x11 | P, 512), false),
+            (req(37, 0x11 | P, 64), true),
+        ] {
+            let f = fp(&r, true, on);
+            assert!(!f.tiled_64kb && f.sw_mode == SW_MODE_LINEAR, "{r:?} {on}");
+        }
+        // Depth stays Z_X (SW_MODE_64KB_2D), private or not.
+        let d = fp(&req(126, 0x20 | P, 512), true, true);
+        assert!(d.tiled_64kb && d.sw_mode == SW_MODE_64KB_2D);
+        // The guard: colour may not take the depth swizzle on gfx1036, nor
+        // R_X on GFX12, nor depth R_X.
+        let mut bad = g12.clone();
+        assert!(gfx10_tiled_swizzle_ok(&bad, true).is_err());
+        bad.sw_mode = SW_MODE_GFX10_64KB_R_X;
+        assert!(gfx10_tiled_swizzle_ok(&bad, false).is_err());
+        let mut bad_d = d.clone();
+        bad_d.sw_mode = SW_MODE_GFX10_64KB_R_X;
+        assert!(gfx10_tiled_swizzle_ok(&bad_d, true).is_err());
     }
 
     #[test]

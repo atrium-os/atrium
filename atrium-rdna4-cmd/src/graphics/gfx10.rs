@@ -158,8 +158,17 @@ impl RenderPassBuilder {
             if att.format == ColorFormat::Unused {
                 continue;
             }
-            if att.tiled_64kb || att.dcc {
-                return Err("tiled or DCC colour attachments are not implemented for RDNA2 (gfx1036) yet");
+            if att.dcc {
+                return Err("DCC colour attachments are not implemented for RDNA2 (gfx1036) yet");
+            }
+            if att.tiled_64kb {
+                // The host allocates every gfx1036 tiled colour image as
+                // SW_64KB_R_X (SW_MODE_GFX10_64KB_R_X), so a tiled target
+                // here is that swizzle.
+                if att.pitch_bytes != 0 || att.va & 0xffff != 0 {
+                    return Err("an RDNA2 tiled colour attachment needs pitch 0 and a 64 KiB aligned VA");
+                }
+                continue;
             }
             // GFX10 has no colour pitch register: a linear target's pitch
             // is its width rounded up to 256 bytes.
@@ -192,8 +201,9 @@ impl RenderPassBuilder {
                 r::CB_COLOR0_ATTRIB2 + 4 * i,
                 (att.height - 1) | (att.width - 1) << 14,
             );
-            // COLOR_SW_MODE linear, RESOURCE_TYPE 2D.
-            g.reg(r::CB_COLOR0_ATTRIB3 + 4 * i, 1 << 24);
+            // COLOR_SW_MODE (linear, or SW_64KB_R_X), RESOURCE_TYPE 2D.
+            let sw = if att.tiled_64kb { crate::descriptors::GFX10_SW_MODE_64KB_R_X } else { 0 };
+            g.reg(r::CB_COLOR0_ATTRIB3 + 4 * i, sw << 14 | 1 << 24);
             g.reg(r::CB_COLOR0_DCC_CONTROL + 0x3c * i, 0);
             g.reg(r::CB_COLOR0_INFO + 0x3c * i, cb_color_info10(att.format));
         }
@@ -879,7 +889,24 @@ mod tests {
         let mut p = pass(128, 128);
         p.color_attachments[0].pitch_bytes = 0;
         p.color_attachments[0].tiled_64kb = true;
+        p.color_attachments[0].dcc = true;
         assert!(b.begin_render_pass(&p).err().unwrap().contains("RDNA2"));
+        // Tiled without DCC is SW_64KB_R_X; a pitch or an unaligned VA is refused.
+        let mut b = RenderPassBuilder::new();
+        b.set_gfx10(true);
+        p.color_attachments[0].dcc = false;
+        b.begin_render_pass(&p).unwrap();
+        b.end_render_pass().unwrap();
+        let (regs, _) = decode(&b.into_dwords().unwrap());
+        assert_eq!(regs[&r::CB_COLOR0_ATTRIB3], 27 << 14 | 1 << 24);
+        for (pitch, va) in [(512, 0x10_0000), (0, 0x10_0100)] {
+            let mut b = RenderPassBuilder::new();
+            b.set_gfx10(true);
+            let mut q = p.clone();
+            q.color_attachments[0].pitch_bytes = pitch;
+            q.color_attachments[0].va = va;
+            assert!(b.begin_render_pass(&q).is_err(), "{pitch} {va:#x}");
+        }
 
         let mut b = RenderPassBuilder::new();
         b.set_gfx10(true);
