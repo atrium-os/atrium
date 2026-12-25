@@ -1302,6 +1302,16 @@ $(sed -n 's/^scene [^ ]* on //p' "$output/launch.txt" "$output/launch-again.txt"
     if [ -n "${big:-}" ]; then
         # After every counted play, so that none of them shares the screen
         # or the driver with it.
+        # The counted plays' limend has been stopped; this play has its own.
+        rm -f /atrium/sockets/limen/limend.sock
+        daemon -f -u _limen -o "$display/limend-big.log" /usr/bin/env \
+            LIMEN_SOCKET=/atrium/sockets/limen/limend.sock LIMEN_FRESCOD_ACTIVATION="$display/activation.sock" \
+            /usr/local/libexec/ludus-gate/limend </dev/null >/dev/null 2>&1 3>&-
+        waited=0
+        while [ ! -S /atrium/sockets/limen/limend.sock ] && [ "$waited" -lt 20 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
         big_rc=0
         /usr/sbin/chroot -u atriumdev -g "$group" -G "$group" / /usr/bin/env -i \
             HOME=/home/atriumdev USER=atriumdev LOGNAME=atriumdev PATH=/usr/local/bin:/usr/bin:/bin \
@@ -1309,8 +1319,14 @@ $(sed -n 's/^scene [^ ]* on //p' "$output/launch.txt" "$output/launch-again.txt"
         echo "LUDUS_GATE big-play $big: exit $big_rc, $(grep -c '' "$output/launch-big.txt") lines"
         grep -E '^(frame-us|draw-us|show-us|scene |presented|shown|adapter)' "$output/launch-big.txt" | sed 's/^/LUDUS_GATE big-play /'
         # Its worker says its timings as it ends, in limend's log.
-        sleep 2
-        sed "1,$(grep -c '' "$output/limend.log" 2>/dev/null || echo 0)d" "$display/limend.log" >"$output/limend-big.log" 2>/dev/null || true
+        waited=0
+        while pgrep -x ludus-worker >/dev/null 2>&1 && [ "$waited" -lt 30 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+        pkill -x limend || true
+        cp "$display/limend-big.log" "$output/limend-big.log" 2>/dev/null || true
+        [ "$big_rc" = 0 ] || tail -8 "$output/limend-big.log" | sed 's/^/LUDUS_GATE big-play limend said: /'
         [ "$big_rc" = 0 ] || tail -5 "$output/launch-big.txt" | sed 's/^/LUDUS_GATE big-play said: /'
     fi
     stop_broker
