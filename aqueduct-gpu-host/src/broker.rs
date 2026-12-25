@@ -1061,6 +1061,8 @@ mod tests {
         let root = std::env::temp_dir().join(format!("gpu-doors-{}-joined", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
+        // Whatever the umask: a doors' root is not group-writable.
+        std::fs::set_permissions(&root, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         let uid = if my_uid() == 0 { 4242 } else { my_uid() };
         let doors: &'static Doors = Box::leak(Box::new(Doors::at(&root, running)));
         // A door is made before its jail; then jaild makes the jail.
