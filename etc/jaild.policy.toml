@@ -18,7 +18,6 @@ schema_version = 1
 [mount_sources]
 ro_paths = [
     "/atrium/sockets/fresco",         # ordinary display clients connect through a read-only mount
-    "/atrium/sockets/aqueduct-gpu",   # Vulkan ICD clients connect to the Aqueduct broker
     "/atrium/sockets/fresco-gpu",     # GPU executor: connect to the per-context compute channel
     # Base system libs + the dynamic linker — the minimal rootfs a
     # per-jail-root app needs to exec (the §9.1 isolation fix; see
@@ -271,6 +270,10 @@ ro_patterns = [
     # Album's read-only socket folder for one Contacts uid, in the jail of
     # Contacts' picker and field (contacts.md §14, C3b).
     "/var/run/atrium/album/*/read",
+    # One jail's own door to the GPU broker (portcullis-doors, ludus.md
+    # §9.12): the directory portcullisd makes for that jail when it starts,
+    # holding a socket only its uid may connect to.
+    "/var/run/atrium/doors/aqueduct-gpu/*",
 ]
 
 rw_subtrees = [

@@ -59,6 +59,13 @@ pub struct JailConfig {
     /// The routing table jaild puts the network's host end in: a persona's
     /// VPN route domain (vpn.md §5.3), from atrium-net. `None`: the host's.
     pub route_fib: Option<u32>,
+    /// ★ Services this jail reaches through a door of its own
+    /// (`portcullis-doors`): the service's name and the host directory that
+    /// is mounted for it, which holds a socket made for this jail alone. The
+    /// launcher makes each door before the jail, tells it the jail's id, and
+    /// closes it before the jail is removed. A launcher that cannot refuses
+    /// the launch: the directory does not exist otherwise.
+    pub doors: Vec<(String, PathBuf)>,
 }
 
 impl JailConfig {
@@ -73,6 +80,7 @@ impl JailConfig {
             needs_routed_net: None,
             routed_net_spec: None,
             route_fib: None,
+            doors: Vec::new(),
         }
     }
 

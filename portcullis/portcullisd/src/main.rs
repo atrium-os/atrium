@@ -485,6 +485,23 @@ fn serve(stream: UnixStream, shared: Arc<Mutex<Tenants>>, workers_only: bool) ->
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
             Err(e) => return Err(e),
         };
+        if let Request::Doors { service } = &req {
+            // Only the service itself, in the jail jaild made for it; then
+            // this connection is its subscription and carries nothing else.
+            let allowed = portcullisd::provider::doors_subscriber(
+                service, &user, caller_app, peer_jid(&writer), portcullisd::jaild_jail::jid);
+            let refusal = match allowed {
+                Err(why) => why,
+                Ok(()) if !reader.buffer().is_empty() => "protocol violation: data after the request".into(),
+                Ok(()) => match portcullis_oneshot::doors().subscribe(service, writer.try_clone()?) {
+                    Ok(()) => return Ok(()),
+                    Err(why) => why,
+                },
+            };
+            eprintln!("portcullisd: the doors of {service} REFUSED to uid {uid} ({user}): {refusal}");
+            write_response(&mut writer, &Response::Error { message: refusal })?;
+            return Ok(());
+        }
         if let Request::NameWorkbookRecovery { id, name } = req {
             let response = match launch::name_workbook_recovery(uid, &registry, id, name) {
                 Ok(()) => Response::Ok,
@@ -5440,6 +5457,9 @@ fn handle(req: Request, user: &str, shared: &Mutex<Tenants>) -> Response {
         },
         Request::OpenCdm { .. } => Response::Error {
             message: "OpenCdm must be routed through the peer-uid, fd-passing path".into(),
+        },
+        Request::Doors { .. } => Response::Error {
+            message: "internal: Doors is answered on the peer's own connection".into(),
         },
         Request::SystemWorker { .. } => Response::Error {
             message: "SystemWorker must be routed through the peer-uid, fd-passing path".into(),

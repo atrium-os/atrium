@@ -226,18 +226,21 @@ pub fn apply_all(
 
 /// `graphics = "vulkan-socket"`: only the Vulkan ICD's connection to Aqueduct.
 /// `graphics = "fresco"`: Fresco's client socket (windows, scenes).
-/// `graphics = "vulkan"`: that, plus the aqueduct-gpu broker's socket dir, so
-/// third-party Vulkan (atrium-vk-icd) can reach it. The broker hands each
-/// connection to an executor jail of its own, so the grant is reachability
-/// only: the app's draw records and shaders run in that jail, never here or
-/// alongside another app's (docs/spec/tier2-robust-access.md §4).
+/// `graphics = "vulkan"`: that, plus the Vulkan ICD's connection, so
+/// third-party Vulkan (atrium-vk-icd) can reach the aqueduct-gpu broker. The
+/// broker hands each connection to an executor jail of its own, so the
+/// grant is reachability only: the app's draw records and shaders run in
+/// that jail, never here or alongside another app's
+/// (docs/spec/tier2-robust-access.md §4). The connection goes through this
+/// jail's own door, never a socket shared with other jails: the broker is
+/// jailed and knows its caller only by the door.
 pub fn apply_graphics(value: &str, jc: &mut JailConfig, opts: &BuildOpts) -> Result<(), BuildError> {
     if value == "fresco-socket" {
         apply_client_socket("fresco", jc, opts);
         return Ok(());
     }
     if value == "vulkan-socket" {
-        apply_client_socket("aqueduct-gpu", jc, opts);
+        apply_door("aqueduct-gpu", jc);
         return Ok(());
     }
     if value != "fresco" && value != "vulkan" {
@@ -247,7 +250,7 @@ pub fn apply_graphics(value: &str, jc: &mut JailConfig, opts: &BuildOpts) -> Res
     /* Fresco needs the GPU cdev too. */
     jc.add_devfs_action("path 'fresco0' unhide");
     if value == "vulkan" {
-        apply_socket("aqueduct-gpu.sock", jc, opts);
+        apply_door("aqueduct-gpu", jc);
     }
     Ok(())
 }
@@ -317,6 +320,19 @@ pub fn apply_socket(name: &str, jc: &mut JailConfig, opts: &BuildOpts) {
     let src = opts.host_sockets.join(service);
     let dst_in_jail = jc.root_path.join("atrium/sockets").join(service);
     jc.add_mount(&src, &dst_in_jail, "nullfs", &["rw"]);
+}
+
+/// Where the launcher makes doors (`portcullis_doors::ROOT`).
+pub const HOST_DOORS: &str = "/var/run/atrium/doors";
+
+/// This jail reaches `service` through its own door: the directory the
+/// launcher makes for this jail, read-only, where the service's shared
+/// directory would be.
+fn apply_door(service: &str, jc: &mut JailConfig) {
+    let src = PathBuf::from(HOST_DOORS).join(service).join(&jc.name);
+    let dst = jc.root_path.join("atrium/sockets").join(service);
+    jc.add_mount(&src, &dst, "nullfs", &["ro"]);
+    jc.doors.push((service.to_string(), src));
 }
 
 /// A client may connect to this service while the service owns its directory.
@@ -555,14 +571,18 @@ mod tests {
     }
 
     #[test]
-    fn graphics_vulkan_adds_the_gpu_broker_socket() {
-        let mut j = jc();
-        apply_graphics("vulkan", &mut j, &opts()).unwrap();
-        let srcs: Vec<_> = j.mounts.iter().map(|m| m.src.clone()).collect();
-        assert_eq!(srcs, [PathBuf::from("/atrium/sockets/fresco"),
-                          PathBuf::from("/atrium/sockets/aqueduct-gpu")]);
-        assert_eq!(j.mounts[1].dst,
-            PathBuf::from("/var/lib/atrium/jails/test/atrium/sockets/aqueduct-gpu"));
+    fn vulkan_reaches_the_gpu_broker_through_this_jails_own_door() {
+        for profile in ["vulkan", "vulkan-socket"] {
+            let mut j = jc();
+            apply_graphics(profile, &mut j, &opts()).unwrap();
+            let door = PathBuf::from("/var/run/atrium/doors/aqueduct-gpu/test");
+            let m = j.mounts.last().unwrap();
+            assert_eq!((&m.src, &m.dst), (&door, &PathBuf::from("/var/lib/atrium/jails/test/atrium/sockets/aqueduct-gpu")));
+            assert_eq!(m.opts, ["ro"], "{profile}: the door is not the jail's to change");
+            assert_eq!(j.doors, [("aqueduct-gpu".to_string(), door)]);
+            assert!(!j.mounts.iter().any(|m| m.src == PathBuf::from("/atrium/sockets/aqueduct-gpu")),
+                    "{profile}: the socket every jail shares is mounted");
+        }
     }
 
     #[test]

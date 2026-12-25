@@ -10,6 +10,33 @@ pub fn is_limen_peer(peer: &str, caller_app: Option<&str>) -> bool {
     peer == LIMEN && caller_app.is_none()
 }
 
+/// Whether the peer may have `service`'s doors (`portcullis-doors`): the
+/// service's own account, in the jail jaild made for the service. `peer_jail`
+/// is the peer's jail as read on the host; `service_jail` asks jaild for the
+/// id of a jail of that name that jaild itself made. The host is never the
+/// service, and an id that cannot be read is no id.
+pub fn doors_subscriber(
+    service: &str,
+    peer: &str,
+    caller_app: Option<&str>,
+    peer_jail: Option<i32>,
+    service_jail: impl FnOnce(&str) -> Option<i32>,
+) -> Result<(), String> {
+    let svc = portcullis_doors::service(service).ok_or_else(|| format!("no service {service:?} has doors"))?;
+    if peer != svc.server_user || caller_app.is_some() {
+        return Err(format!("{service}'s doors are {}'s alone", svc.server_user));
+    }
+    let peer_jail = peer_jail.ok_or("the peer's jail could not be read")?;
+    if peer_jail <= 0 {
+        return Err(format!("{service}'s doors are given only in the jail {}", svc.server_jail));
+    }
+    match service_jail(svc.server_jail) {
+        Some(jid) if jid == peer_jail => Ok(()),
+        Some(jid) => Err(format!("the peer is in jail {peer_jail}; {} is jail {jid}", svc.server_jail)),
+        None => Err(format!("jaild has no running jail {}", svc.server_jail)),
+    }
+}
+
 pub fn worker_rule(
     policy: io::Result<Policy>,
     app: &str,
@@ -99,6 +126,24 @@ pub fn receipt_uid(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_services_doors_go_only_to_its_account_in_its_own_jail() {
+        let gpu = "aqueduct-gpu";
+        let is_12 = |name: &str| (name == "atrium-aqueduct-gpu").then_some(12);
+        assert_eq!(doors_subscriber(gpu, "_aqueduct-gpu", None, Some(12), is_12), Ok(()));
+        // The account outside the service's jail: on the host, or elsewhere.
+        assert!(doors_subscriber(gpu, "_aqueduct-gpu", None, Some(0), is_12).is_err(), "the host was served");
+        assert!(doors_subscriber(gpu, "_aqueduct-gpu", None, Some(13), is_12).is_err(), "another jail was served");
+        assert!(doors_subscriber(gpu, "_aqueduct-gpu", None, None, is_12).is_err(), "an unread jail was served");
+        // Root, in the jail or out of it, and an app.
+        assert!(doors_subscriber(gpu, "root", None, Some(12), is_12).is_err());
+        assert!(doors_subscriber(gpu, "_aqueduct-gpu-app", None, Some(12), is_12).is_err());
+        assert!(doors_subscriber(gpu, "_aqueduct-gpu", Some("org.example.app"), Some(12), is_12).is_err());
+        // No such jail of jaild's, and a service without doors.
+        assert!(doors_subscriber(gpu, "_aqueduct-gpu", None, Some(12), |_| None).is_err());
+        assert!(doors_subscriber("fresco", "_frescod", None, Some(12), is_12).is_err());
+    }
+
     use super::*;
 
     const APP: &str = "org.atrium.provider";

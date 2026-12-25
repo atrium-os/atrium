@@ -160,6 +160,28 @@ impl Doors {
         Ok(dir)
     }
 
+    /// Make every door a jail's configuration names (`JailConfig::doors`:
+    /// the service and the directory mounted for it), or none. A directory
+    /// that is not where the door is made is refused: the jail would mount
+    /// something else.
+    pub fn open_all(&self, jail: &str, uid: u32, doors: &[(String, PathBuf)]) -> io::Result<()> {
+        for (service, mounted) in doors {
+            let made = self.open(service, jail, uid).and_then(|dir| {
+                if dir == *mounted {
+                    Ok(())
+                } else {
+                    Err(refused(format!("{jail}: its door to {service} is at {}, and it mounts {}",
+                                        dir.display(), mounted.display())))
+                }
+            });
+            if let Err(e) = made {
+                self.close(jail);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
     /// jaild made `jail` as `jid`: its doors go to their services.
     pub fn bound(&self, jail: &str, jid: i32) {
         let mut st = self.state();
@@ -405,6 +427,21 @@ mod tests {
         UnixStream::connect(&socket).expect("the door listens before its jail exists");
         doors.close("app-one");
         assert!(!dir.exists(), "the directory stayed after the jail went");
+        assert!(doors.held().is_empty());
+    }
+
+    #[test]
+    fn a_jails_doors_are_all_made_where_it_mounts_them_or_none_is() {
+        let root = root("all");
+        let doors = Doors::at(&root, none);
+        let right = root.join(GPU).join("app");
+        doors.open_all("app", me(), &[(GPU.to_string(), right.clone())]).unwrap();
+        assert!(right.join("aqueduct-gpu.sock").exists());
+        doors.close("app");
+        let wrong = [(GPU.to_string(), PathBuf::from("/atrium/sockets/aqueduct-gpu"))];
+        assert!(doors.open_all("app", me(), &wrong).is_err(), "a jail that mounts another directory got a door");
+        assert!(doors.held().is_empty() && !right.exists());
+        doors.open_all("plain", me(), &[]).unwrap();
         assert!(doors.held().is_empty());
     }
 
