@@ -22,13 +22,14 @@
 //! address spaces and objects ([`ClientLimits`], or
 //! `AQUEDUCT_GPU_CLIENT_LIMITS=BYTES,QUEUES,VMS,OBJECTS`).
 //!
+//! Every mint names the client's uid and its jail, and a driver that does
+//! not report `FEAT_RESET_CHARGED` and `FEAT_ACCOUNT_PER_JAIL` gets no
+//! client: the mint is refused. One person holds at most
+//! [`MAX_WORKERS_PER_UID`] jails' devices at once.
+//!
 //! Minted mode must not be enabled in a shipped service yet; only check
-//! scripts set it. Two things are missing. Here: the broker must pass the
-//! client's uid at every mint (`CLIENT_OWNER_UID`), so that a reset one
-//! person's app causes is charged to that person and not to each of
-//! their jails in turn, and must refuse minted mode unless the driver
-//! reports both `FEAT_RESET_CHARGED` and `FEAT_ACCOUNT_PER_JAIL`. In the
-//! driver: copy queues are not yet covered by the charged reset.
+//! scripts set it: the driver's charged reset does not yet cover copy
+//! queues.
 //!
 //! A worker (`--transport stdin`) serves exactly one session on fd 0
 //! and exits when the client hangs up, which ends its jail.
@@ -277,15 +278,38 @@ pub type Minted = Box<dyn AsRawFd>;
 /// accounted to the jail the client runs in (0: the host).
 #[cfg(target_os = "freebsd")]
 pub fn mint_device(uid: u32, jail: i32, limits: ClientLimits) -> io::Result<Minted> {
-    let gpu = atrium_gpu::amd::GpuCtl::open()
-        .and_then(|ctl| ctl.client_open(jail, 0, 100, atrium_gpu::amd::Quota {
-            system_bytes: limits.bytes,
-            max_queues: limits.queues,
-            max_vms: limits.vms,
-            max_syncobjs: limits.objects,
-            ..Default::default()
-        }))
-        .map_err(|e| io::Error::other(format!("minting a GPU device descriptor for uid {uid}, jail {jail}: {e}")))?;
+    use atrium_gpu::amd::{GpuCtl, Quota, FEAT_ACCOUNT_PER_JAIL, FEAT_RESET_CHARGED};
+    let quota = Quota {
+        system_bytes: limits.bytes,
+        max_queues: limits.queues,
+        max_vms: limits.vms,
+        max_syncobjs: limits.objects,
+        ..Default::default()
+    };
+    // The person is named so that a reset their app causes is charged to
+    // them, not to each of their jails in turn.
+    let gpu = GpuCtl::open().and_then(|ctl| ctl.client_open_owned(jail, Some(uid), 0, 100, quota)).map_err(|e| {
+        if e.raw_os_error() == Some(libc::EBUSY) {
+            // Not retried here: the client is refused and may come back.
+            io::Error::other(format!(
+                "uid {uid}, jail {jail}: the driver is holding this app or person back for up to a minute \
+                 after a reset it caused"))
+        } else {
+            io::Error::other(format!("minting a GPU device descriptor for uid {uid}, jail {jail}: {e}"))
+        }
+    })?;
+    // A driver that does not charge a reset to the app that caused it, or
+    // that keeps limits per descriptor and not per jail, lets one app take
+    // the GPU from everyone: no device from such a driver.
+    let features = gpu.caps()
+        .map_err(|e| io::Error::other(format!("uid {uid}, jail {jail}: reading the driver's features: {e}")))?
+        .features;
+    let needed = FEAT_RESET_CHARGED | FEAT_ACCOUNT_PER_JAIL;
+    if features & needed != needed {
+        return Err(io::Error::other(format!(
+            "the GPU driver lacks charged resets or per-jail accounts (features {features:#x}): \
+             no minted device")));
+    }
     log::info!("broker: uid {uid}: device minted for jail {jail} ({limits})");
     Ok(Box::new(gpu))
 }
