@@ -1968,7 +1968,11 @@ several cores, and without timeouts or priorities).
 - Each of the four takes the deadline register of §8.1. A call's deadline holds
   from the queue until the answer; when it passes, the caller has `TimedOut`
   wherever it stood, and an answer made later finds no caller (`ReplyUsed`) and
-  changes nothing. `Send` never waits.
+  changes nothing. `Send` never waits. What the call offered goes with where
+  it stood: in the queue the capabilities are in the caller's slots still;
+  after the meeting one that was given away is the server's, and neither the
+  deadline nor a cancelled wait nor `PeerGone` brings it back (the ABI says
+  so at `Transfer`; boot test, 2026-12-25).
 - `ReplyRecv` is two steps. If the answer is refused, nothing has happened. If
   the answer went out and the receive is refused, the status carries the flag
   `REPLIED` (bit 32) beside the error: the server goes on with `Recv` and does

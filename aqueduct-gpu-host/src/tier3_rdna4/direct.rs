@@ -737,6 +737,25 @@ fn encode_clear_color_pixel(kind: super::direct_wave_a::DirectImageKind, clear_w
     }
 }
 
+/// The extent of a pass with no colour target. It holds the whole render
+/// area, offset included, so clears and scissors clipped to it reach the
+/// area's far edge.
+#[cfg_attr(not(target_os = "freebsd"), allow(dead_code))]
+fn extent_without_color((ax, ay, aw, ah): (u32, u32, u32, u32)) -> Result<(u32, u32), String> {
+    let w = ax.checked_add(aw).ok_or("BeginRenderPass renderArea overflows")?;
+    let h = ay.checked_add(ah).ok_or("BeginRenderPass renderArea overflows")?;
+    Ok((w, h))
+}
+
+/// Whether an attachment of `size` holds a pass of `extent`. A pass with no
+/// colour target takes its extent from the client's render area
+/// (`extent_without_color`); binding a depth or colour attachment smaller than
+/// it is refused, so no clear, draw or DB surface reaches past the image.
+#[cfg_attr(not(target_os = "freebsd"), allow(dead_code))]
+fn attachment_holds_extent(size: (u32, u32), extent: (u32, u32)) -> bool {
+    size.0 >= extent.0 && size.1 >= extent.1
+}
+
 #[cfg(target_os = "freebsd")]
 mod hw {
     use super::{
@@ -752,7 +771,7 @@ mod hw {
         build_as_from_entry_with_pointers, build_detile_64kb_2d_8bpp_spv,
         build_detile_64kb_2d_spv, build_graphics_pipeline_state_dynamic_vs,
         build_graphics_pipeline_state_with_kill,
-        build_msaa4x_resolve_compute_spv, finite_reg, build_msaa4x_resolve_uint_compute_spv,
+        build_blit_compute_spv, build_msaa4x_resolve_compute_spv, finite_reg, build_msaa4x_resolve_uint_compute_spv, gpu_blit_enabled, gpu_blit_push, gpu_blit_source_ok, gpu_blit_store_format, BLIT_PUSH_WORDS,
         build_ps_user_sgprs_with_push,
         build_retile_64kb_2d_8bpp_spv, build_retile_64kb_2d_spv, build_sampler_desc_from_payload,
         build_vs_user_sgprs_with_push, blend_blit_z_slices, choose_buffer_slab_tier,
@@ -1136,6 +1155,22 @@ mod hw {
         }
         if let Some(ov) = gfx_db_override() {
             b.set_depth_render_override(ov);
+        }
+    }
+
+    fn ring_shared_flush_enabled() -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| std::env::var("ATRIUM_RDNA4_RING_SHARED_FLUSH").map_or(true, |v| v != "0"))
+    }
+
+    /// `ATRIUM_RDNA4_RING_WRAP_LOG=1`: one line per ring wrap inside a render
+    /// pass, naming the ring, the slot (or byte cursor) it wraps from, and
+    /// whether compute work is still open beside the pass. The ring check reads
+    /// it to show a wrap really happens while compute holds slots.
+    fn ring_wrap_log(ring: &str, at: usize, compute_open: bool) {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        if *ENABLED.get_or_init(|| std::env::var("ATRIUM_RDNA4_RING_WRAP_LOG").is_ok_and(|v| v == "1")) {
+            eprintln!("ring-wrap: {ring} at {at}, compute open {compute_open}");
         }
     }
 
@@ -1569,6 +1604,11 @@ mod hw {
         query_pools: HashMap<ResourceId, DirectQueryPool>,
         resolve_kernel: Option<DirectComputePipeline>,
         resolve_uint_kernel: Option<DirectComputePipeline>,
+        /// Bumped each time a descriptor-table slot 0 is written, that is,
+        /// each time the ring starts over: a table VA cached in an older
+        /// epoch may hold someone else's table now.
+        desc_ring_epoch: u64,
+        blit_kernel: Option<DirectComputePipeline>,
         detile_kernel: Option<DirectComputePipeline>,
         retile_kernel: Option<DirectComputePipeline>,
         detile_8bpp_kernel: Option<DirectComputePipeline>,
@@ -1618,6 +1658,7 @@ mod hw {
             self.query_pools.clear();
             self.resolve_kernel = None;
             self.resolve_uint_kernel = None;
+            self.blit_kernel = None;
             self.detile_kernel = None;
             self.retile_kernel = None;
             self.detile_8bpp_kernel = None;
@@ -2468,6 +2509,9 @@ mod hw {
                 ));
             }
             let base_va = self.ensure_desc_bo()?;
+            if slot == 0 {
+                self.desc_ring_epoch = self.desc_ring_epoch.wrapping_add(1);
+            }
             let off = slot * DESC_SLOT_BYTES;
             let (mapped, bo) = self.desc_bo.as_mut().expect("desc_bo initialized");
             if let Some(m) = mapped.as_mut() {
@@ -4396,6 +4440,67 @@ mod hw {
             ))
         }
 
+        fn ensure_blit_kernel(&mut self) -> Result<(u64, Abi, u32, [u32; 3], u32, u32), String> {
+            if self.blit_kernel.is_none() {
+                let spv = build_blit_compute_spv();
+                self.blit_kernel = Some(self.compile_internal_compute_spv(&spv, "blit")?);
+                log::info!("GPU blit kernel compiled: blits between float colour formats run on the GPU");
+            }
+            let p = self.blit_kernel.as_ref().expect("blit_kernel initialized");
+            Ok((p.code_va, p.abi.clone(), p.vgprs, p.local_size, p.lds_bytes, p.scratch_dwords))
+        }
+
+        /// A one-mip, one-layer 2D descriptor of `id`'s (`mip`, `layer`)
+        /// in `format`, for the GPU blit; with the mip's size.
+        fn blit_image_desc(
+            &self,
+            id: ResourceId,
+            mip: u32,
+            layer: u32,
+            format: CmdImageFormat,
+            storage: bool,
+        ) -> Result<(ImageDescSource, u32, u32), String> {
+            let t = self.targets.get(&id).ok_or("Blit unknown image")?;
+            if mip >= t.mip_levels || layer >= t.array_layers || t.samples != 1 || t.dcc || t.depth != 1 {
+                return Err("GPU blit image subresource unsupported".into());
+            }
+            let (sub_off, mip_pitch, mip_w, mip_h) = image_subresource_offset(&t.layout, mip, layer, t.array_layers)?;
+            let (va, w, h, pitch, level, levels, bytes) = if !t.tiled_64kb && mip > 0 {
+                let va = t.gpu_va().checked_add(sub_off).ok_or("Blit mip VA overflow")?;
+                let bytes = u64::from(mip_pitch).checked_mul(u64::from(mip_h)).ok_or("Blit mip bytes overflow")?;
+                (va, mip_w, mip_h, mip_pitch, 0, 1, bytes)
+            } else {
+                let off = u64::from(layer).checked_mul(t.layout.one_layer_bytes).ok_or("Blit layer offset overflow")?;
+                let va = t.gpu_va().checked_add(off).ok_or("Blit layer VA overflow")?;
+                (va, t.width, t.height, if t.tiled_64kb { 0 } else { t.pitch_bytes }, mip, t.mip_levels, t.layout.one_layer_bytes)
+            };
+            Ok((
+                ImageDescSource {
+                    va,
+                    width: w,
+                    height: h,
+                    pitch_bytes: pitch,
+                    format,
+                    view_type: ImageViewType::Tex2D,
+                    base_level: level,
+                    last_level: level,
+                    mip_levels: levels,
+                    array_layers: 1,
+                    base_array_layer: 0,
+                    byte_size: Some(bytes),
+                    allow_storage: storage,
+                    sw_mode: t.sw_mode,
+                    samples: 1,
+                    dcc: false,
+                    // The GPU blit takes float colour images only; HTILE is depth's.
+                    htile_va: None,
+                    swizzle_override: None,
+                },
+                mip_w,
+                mip_h,
+            ))
+        }
+
         fn compile_internal_compute_spv(
             &mut self,
             spv: &[u8],
@@ -4763,7 +4868,11 @@ mod hw {
         if s.samples == 1 && d.samples == 1 {
             return Ok(None);
         }
-        let same = s.samples == d.samples
+        // Colour only: a depth image's stencil plane is stored apart. No
+        // FMASK or CMASK is ever allocated, so the footprint is the image.
+        let same = matches!(s.kind, DirectImageKind::Color { .. })
+            && matches!(d.kind, DirectImageKind::Color { .. })
+            && s.samples == d.samples
             && s.width == d.width
             && s.height == d.height
             && s.kind.bytes_per_pixel() == d.kind.bytes_per_pixel()
@@ -4772,13 +4881,16 @@ mod hw {
             && !d.dcc
             && s.layout.one_layer_bytes == d.layout.one_layer_bytes
             && s.array_layers == 1
-            && d.array_layers == 1;
+            && d.array_layers == 1
+            && s.mip_levels == 1
+            && d.mip_levels == 1;
         let whole = !cmd.regions.is_empty()
             && cmd.regions.iter().all(|r| {
                 r.src_offset == [0, 0, 0]
                     && r.dst_offset == [0, 0, 0]
-                    && r.extent[0] == s.width
-                    && r.extent[1] == s.height
+                    && r.extent == [s.width, s.height, 1]
+                    && r.src_subresource.layer_count == 1
+                    && r.dst_subresource.layer_count == 1
                     && r.src_subresource.mip_level == 0
                     && r.dst_subresource.mip_level == 0
                     && r.src_subresource.base_array_layer == 0
@@ -4945,6 +5057,8 @@ mod hw {
                 query_pools: HashMap::new(),
                 resolve_kernel: None,
                 resolve_uint_kernel: None,
+                desc_ring_epoch: 0,
+                blit_kernel: None,
                 detile_kernel: None,
                 retile_kernel: None,
                 detile_8bpp_kernel: None,
@@ -6749,6 +6863,26 @@ mod hw {
             } else {
                 gfx_state.scratch = None;
             }
+            // The open compute stream and this render pass share the
+            // descriptor-table, slab and push rings, and a wrap below flushes
+            // only the pass. Move open compute work into the pass (or submit
+            // it) first, so every stream that references ring slots is in the
+            // one a wrap submits, in recorded order (compute before the draw).
+            // Compute work is never recorded while a pass is open (a dispatch
+            // or internal compute op flushes the pass first), so the reverse
+            // cannot arise. (`ATRIUM_RDNA4_RING_SHARED_FLUSH=0` turns this
+            // off, only as the negative control of the check that proves it.)
+            if *comp_has_work && ring_shared_flush_enabled() {
+                let _ = Self::ensure_rp_builder_ready(
+                    st,
+                    rp,
+                    comp_blob,
+                    comp_has_work,
+                    comp_flushed,
+                    comp_wrote_image,
+                    pending_compute,
+                )?;
+            }
             let rings_va = st.ensure_rings_bo()?;
 
             let need_push = (vs_abi.push && vs_abi.inline_push_dwords == 0)
@@ -6766,6 +6900,7 @@ mod hw {
                     ) {
                         Some(pair) => pair,
                         None => {
+                            ring_wrap_log("push", *push_slot, *comp_has_work);
                             Self::flush_rp_builder(st, rp)?;
                             *push_slot = 0;
                             *push_cursor = 0;
@@ -6792,6 +6927,7 @@ mod hw {
             };
 
             if *desc_slab_cursor + DESC_SLAB_RESERVE > DESC_SLAB_RING_BYTES as usize {
+                ring_wrap_log("slab", *desc_slab_cursor, *comp_has_work);
                 Self::flush_rp_builder(st, rp)?;
                 *desc_slab_cursor = 0;
             }
@@ -6799,6 +6935,7 @@ mod hw {
             let vs_desc_va = if vs_abi.descriptor_table {
                 let table = st.pack_descriptor_table(&vs_abi, bound_desc, desc_slab_cursor)?;
                 if *desc_slot >= DESC_RING_SLOTS {
+                    ring_wrap_log("desc", *desc_slot, *comp_has_work);
                     Self::flush_rp_builder(st, rp)?;
                     *desc_slot = 0;
                 }
@@ -6812,6 +6949,7 @@ mod hw {
             let ps_desc_va = if ps_abi.descriptor_table {
                 let table = st.pack_descriptor_table(&ps_abi, bound_desc, desc_slab_cursor)?;
                 if *desc_slot >= DESC_RING_SLOTS {
+                    ring_wrap_log("desc", *desc_slot, *comp_has_work);
                     Self::flush_rp_builder(st, rp)?;
                     *desc_slot = 0;
                 }
@@ -6862,6 +7000,7 @@ mod hw {
                     }
                 }
                 if *vb_table_slot >= VB_TABLE_RING_SLOTS {
+                    ring_wrap_log("vb-table", *vb_table_slot, *comp_has_work);
                     Self::flush_rp_builder(st, rp)?;
                     *vb_table_slot = 0;
                 }
@@ -7043,7 +7182,7 @@ mod hw {
             let mut bound_rt: Option<ResourceId> = None;
             let mut bound_desc = BoundDescriptors::default();
             let mut desc_dirty = true;
-            let mut last_compute_desc_table: Option<(ResourceId, u64)> = None;
+            let mut last_compute_desc_table: Option<(ResourceId, u64, u64)> = None;
             let mut push_data = [0u8; MAX_PUSH_BYTES];
             let mut push_high_water: usize = 0;
             let mut push_dirty = true;
@@ -7125,6 +7264,8 @@ mod hw {
                         &mut deferred_ts,
                     )?;
                 }
+                // The three ops exempt here take no descriptor, slab or push
+                // ring slot, so an unsubmitted pass never shares the ring.
                 if !matches!(
                     op,
                     FrameOp::HostSplit | FrameOp::PipelineBarrier | FrameOp::WriteTimestamp
@@ -7280,7 +7421,8 @@ mod hw {
                                 }
                             }
                             (vec![Some(tid)], t.samples, t.width, t.height)
-                        } else if let Some((_, _, w, h)) = parsed.area {
+                        } else if let Some(area) = parsed.area {
+                            let (w, h) = super::extent_without_color(area)?;
                             (Vec::new(), 0, w, h)
                         } else {
                             return Err("BeginRenderPass has neither target image nor area".into());
@@ -7350,7 +7492,7 @@ mod hw {
                                     "color attachment {raw} does not have a color format"
                                 ));
                             }
-                            if t.width < rp.width || t.height < rp.height {
+                            if !super::attachment_holds_extent((t.width, t.height), (rp.width, rp.height)) {
                                 return Err(format!(
                                     "color attachment {raw} ({}x{}) smaller than render pass ({}x{})",
                                     t.width, t.height, rp.width, rp.height
@@ -7387,7 +7529,7 @@ mod hw {
                                 cmd.image_id
                             ));
                         }
-                        if t.width < rp.width || t.height < rp.height {
+                        if !super::attachment_holds_extent((t.width, t.height), (rp.width, rp.height)) {
                             return Err(format!(
                                 "depth attachment {} ({}x{}) smaller than render pass ({}x{})",
                                 cmd.image_id, t.width, t.height, rp.width, rp.height
@@ -8567,8 +8709,10 @@ mod hw {
                         };
                         let desc_table_va = if abi.descriptor_table {
                             if let Some(cached_va) = last_compute_desc_table
-                                .filter(|&(cached_pid, _)| !desc_dirty && comp_has_work && cached_pid == pid)
-                                .map(|(_, va)| va)
+                                .filter(|&(cached_pid, _, epoch)| {
+                                    !desc_dirty && comp_has_work && cached_pid == pid && epoch == st.desc_ring_epoch
+                                })
+                                .map(|(_, va, _)| va)
                             {
                                 Some(cached_va)
                             } else {
@@ -8588,7 +8732,7 @@ mod hw {
                                 let va = st.write_desc_slot(desc_slot, &table)?;
                                 desc_slot += 1;
                                 desc_dirty = false;
-                                last_compute_desc_table = Some((pid, va));
+                                last_compute_desc_table = Some((pid, va, st.desc_ring_epoch));
                                 Some(va)
                             }
                         } else {
@@ -9930,9 +10074,97 @@ mod hw {
                                 }
                                 let n = u64::from(reg.src_layer_count);
                                 charge_blit_budget(&mut blit_texels, sw, sh, n, reg, dw_img, dh_img, n, filter)?;
+                                let gpu_store = gpu_blit_store_format(dst_kind).filter(|_| {
+                                    gpu_blit_enabled()
+                                        && gpu_blit_source_ok(src_kind, dst_kind)
+                                        && [src_id, dst_id].iter().all(|id| st.targets.get(id).is_some_and(|t| !t.dcc && t.samples == 1))
+                                });
+                                if let (Some((store_fmt, encode)), Some(src_fmt)) = (gpu_store, src_kind.desc_format()) {
+                                    let Some(push) = gpu_blit_push(reg, sw, sh, dw_img, dh_img, filter, encode) else {
+                                        continue;
+                                    };
+                                    let (code_va, abi, vgprs, local_size, lds_bytes, scratch_dwords) = st.ensure_blit_kernel()?;
+                                    log::info!("blit path=gpu src={src_kind:?} dst={dst_kind:?} layers={}", reg.src_layer_count);
+                                    for layer_off in 0..reg.src_layer_count {
+                                        let src_layer = reg.src_base_layer.checked_add(layer_off).ok_or("Blit src layer overflow")?;
+                                        let dst_layer = reg.dst_base_layer.checked_add(layer_off).ok_or("Blit dst layer overflow")?;
+                                        let (src_desc, _, _) = st.blit_image_desc(src_id, reg.src_mip, src_layer, src_fmt, false)?;
+                                        let (dst_desc, _, _) = st.blit_image_desc(dst_id, reg.dst_mip, dst_layer, store_fmt, true)?;
+                                        let mut bound = BoundDescriptors::default();
+                                        bound.images.insert((0, 0), (1, ImageUsage::Sampled));
+                                        bound.images.insert((0, 1), (2, ImageUsage::Storage));
+                                        let table = pack_full_descriptor_table_with_arrays(
+                                            &abi,
+                                            &bound,
+                                            |k| match k {
+                                                1 => Ok(src_desc.clone()),
+                                                2 => Ok(dst_desc.clone()),
+                                                _ => Err("unexpected Blit image key".into()),
+                                            },
+                                            |_| Err("unexpected Blit sampler lookup".into()),
+                                            |_| Err("unexpected Blit AS lookup".into()),
+                                            |_| Err("unexpected Blit slab lookup".into()),
+                                        )?;
+                                        if desc_slot >= DESC_RING_SLOTS {
+                                            flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut comp_wrote_image, &mut pending_compute_queries)?;
+                                            desc_slot = 0;
+                                        }
+                                        let desc_table_va = st.write_desc_slot(desc_slot, &table)?;
+                                        desc_slot += 1;
+                                        let scratch = st.ensure_scratch(scratch_dwords)?;
+                                        let push_len = 4 * BLIT_PUSH_WORDS;
+                                        let (off, pn) = match alloc_push_ring_offset(&mut push_cursor, &mut push_slot, push_len, wave29_opt_enabled(), MAX_PUSH_BYTES, PUSH_RING_BYTES as usize) {
+                                            Some(pair) => pair,
+                                            None => {
+                                                flush_compute(st, &mut comp_blob, &mut comp_has_work, &mut comp_flushed, &mut comp_wrote_image, &mut pending_compute_queries)?;
+                                                push_slot = 0;
+                                                push_cursor = 0;
+                                                alloc_push_ring_offset(&mut push_cursor, &mut push_slot, push_len, wave29_opt_enabled(), MAX_PUSH_BYTES, PUSH_RING_BYTES as usize)
+                                                    .ok_or("push ring capacity too small for Blit")?
+                                            }
+                                        };
+                                        let mut push_bytes = [0u8; MAX_PUSH_BYTES];
+                                        for (i, w) in push.iter().enumerate() {
+                                            push_bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+                                        }
+                                        let push_va = st.write_push_bytes(off, &push_bytes, pn)?;
+                                        push_dirty = true;
+                                        last_push_va = None;
+                                        let groups = [push[2].div_ceil(8), push[3].div_ceil(8), 1];
+                                        validate_dispatch_groups(groups, "Blit")?;
+                                        let user_sgprs = build_compute_user_sgprs(&abi, &HashMap::new(), Some(desc_table_va), Some(push_va), groups)?;
+                                        emit_dispatch_at(
+                                            &mut comp_blob,
+                                            &Dispatch {
+                                                shader_va: code_va,
+                                                vgprs,
+                                                user_sgprs,
+                                                threads: local_size,
+                                                groups,
+                                                wave32: true,
+                                                wgp_mode: false,
+                                                lds_bytes,
+                                                scratch,
+                                            },
+                                            [0; 3],
+                                        )?;
+                                        last_compute_state = None;
+                                        // The ring may have wrapped above, so the
+                                        // client's cached table slot may be ours now.
+                                        last_compute_desc_table = None;
+                                        comp_has_work = true;
+                                        comp_flushed = false;
+                                        comp_wrote_image = true;
+                                    }
+                                    comp_blob.cs_partial_flush();
+                                    comp_blob.acquire_l1();
+                                    comp_flushed = true;
+                                    continue;
+                                }
+                                log::info!("blit path=cpu src={src_kind:?} dst={dst_kind:?} layers={}", reg.src_layer_count);
                                 for layer_off in 0..reg.src_layer_count {
-                                    let src_layer = reg.src_base_layer + layer_off;
-                                    let dst_layer = reg.dst_base_layer + layer_off;
+                                    let src_layer = reg.src_base_layer.checked_add(layer_off).ok_or("Blit src layer overflow")?;
+                                    let dst_layer = reg.dst_base_layer.checked_add(layer_off).ok_or("Blit dst layer overflow")?;
                                     let (_, full_src) = st.read_target_subresource_rect(
                                         src_id, reg.src_mip, src_layer, 0, 0, sw, sh,
                                     )?;
@@ -10227,6 +10459,7 @@ mod hw {
                                     [0; 3],
                                 )?;
                                 last_compute_state = None;
+                                last_compute_desc_table = None;
                                 comp_has_work = true;
                                 comp_flushed = false;
                                 comp_wrote_image = true;
@@ -11144,6 +11377,8 @@ mod hw {
                             [0; 3],
                         )?;
                         last_compute_state = None;
+                        // The ring may have wrapped above (see ResolveImage).
+                        last_compute_desc_table = None;
                         comp_has_work = true;
                         comp_flushed = false;
                         comp_wrote_image = true;
@@ -16095,6 +16330,103 @@ mod tests {
     }
 
     #[test]
+    fn gpu_blit_kernel_matches_the_cpu_blit() {
+        use super::super::direct_wave_a::{
+            build_blit_compute_spv, execute_blit_region_pixels_filtered, gpu_blit_push, vk_format_to_image_kind,
+            ImageBlitRegion,
+        };
+        use atrium_gir::build::build as gir_build;
+        use atrium_gir::interp::{self, ImageData, Resources, PUSH};
+        use atrium_gir::passes::optimize as gir_optimize;
+        use atrium_rdna4_compiler::{compile_with, Options as CompilerOptions, Target};
+        use atrium_spv_frontend::{translate_with_options, Options as SpvOptions};
+        let spv = build_blit_compute_spv();
+        let opts = SpvOptions { native_subgroups: true, builtin_blocks: true, ..SpvOptions::default() };
+        let module = translate_with_options(&spv, &opts).unwrap();
+        let mut func = gir_build(&module, 0).unwrap();
+        gir_optimize(&mut func);
+        // It compiles for both targets.
+        for target in [Target::default(), Target::Gfx1036] {
+            let o = CompilerOptions { target, ..CompilerOptions::default() };
+            assert!(!compile_with(&func, &o).unwrap().code.is_empty(), "{target:?}");
+        }
+
+        let (sw, sh) = (7u32, 5u32);
+        let texel = |x: u32, y: u32| [x as f32 / 7.0, y as f32 / 5.0, ((x * 3 + y) % 7) as f32 / 7.0, 1.0];
+        let src: Vec<[f32; 4]> = (0..sh).flat_map(|y| (0..sw).map(move |x| texel(x, y))).collect();
+        let src_bytes: Vec<u8> = src.iter().flatten().flat_map(|f| f.to_le_bytes()).collect();
+        let rgba32f = vk_format_to_image_kind(109).unwrap();
+        let srgb8 = vk_format_to_image_kind(43).unwrap();
+        let reg = |s: [i32; 4], d: [i32; 4]| ImageBlitRegion {
+            src_mip: 0,
+            src_base_layer: 0,
+            src_layer_count: 1,
+            src_bounds: s,
+            dst_mip: 0,
+            dst_base_layer: 0,
+            dst_layer_count: 1,
+            dst_bounds: d,
+            src_z_bounds: [0, 1],
+            dst_z_bounds: [0, 1],
+        };
+        // Downscale, upscale, mirrored, offset and clipped (past the
+        // destination's edge), each nearest and linear, plain and sRGB.
+        let (dw_img, dh_img) = (9u32, 6u32);
+        let cases = [
+            reg([0, 0, 7, 5], [0, 0, 3, 2]),
+            reg([0, 0, 7, 5], [0, 0, 9, 6]),
+            reg([7, 5, 0, 0], [0, 0, 9, 6]),
+            reg([1, 2, 6, 4], [2, 1, 12, 8]),
+        ];
+        let mut checked = 0;
+        for r in &cases {
+            for filter in [0u32, 1] {
+                for encode in [false, true] {
+                    let push = gpu_blit_push(r, sw, sh, dw_img, dh_img, filter, encode).unwrap();
+                    let mut res = Resources::default();
+                    res.images.insert((0, 0), ImageData::new_2d(sw, sh, src.clone()));
+                    res.images.insert((0, 1), ImageData::new_2d(dw_img, dh_img, vec![[-9.0; 4]; (dw_img * dh_img) as usize]));
+                    res.buffers.insert(PUSH, push.iter().flat_map(|w| w.to_le_bytes()).collect());
+                    let groups = [push[2].div_ceil(8), push[3].div_ceil(8), 1];
+                    interp::run_with_resources(&func, groups, &mut res).unwrap();
+                    let gpu = &res.images[&(0, 1)].texels;
+                    let dk = if encode { srgb8 } else { rgba32f };
+                    let dbpp = if encode { 4 } else { 16 };
+                    let (dx0, dy0, w, h, cpu) = execute_blit_region_pixels_filtered(
+                        &src_bytes, sw, sh, dw_img, dh_img, dbpp, r, Some(rgba32f), Some(dk), filter,
+                    )
+                    .unwrap()
+                    .unwrap();
+                    assert_eq!((dx0, dy0, w, h), (push[0], push[1], push[2], push[3]));
+                    for y in 0..dh_img {
+                        for x in 0..dw_img {
+                            let g = gpu[(y * dw_img + x) as usize];
+                            let inside = x >= dx0 && x < dx0 + w && y >= dy0 && y < dy0 + h;
+                            if !inside {
+                                assert_eq!(g, [-9.0; 4], "({x},{y}) outside the rectangle is untouched");
+                                continue;
+                            }
+                            let i = ((y - dy0) * w + (x - dx0)) as usize;
+                            for c in 0..4 {
+                                let want = if encode {
+                                    f32::from(cpu[i * 4 + c]) / 255.0
+                                } else {
+                                    f32::from_le_bytes(cpu[(i * 4 + c) * 4..(i * 4 + c) * 4 + 4].try_into().unwrap())
+                                };
+                                // sRGB: the hardware's 8-bit store rounds; the CPU rounded already.
+                                let tol = if encode { 0.51 / 255.0 } else { 1e-5 };
+                                assert!((g[c] - want).abs() <= tol, "{r:?} filter {filter} encode {encode} ({x},{y}) c{c}: {} vs {want}", g[c]);
+                            }
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 200, "{checked}");
+    }
+
+    #[test]
     fn wave7_msaa_4x_footprint_pipeline_and_resolve_kernel_compile() {
         use super::super::direct_wave_a::{
             build_graphics_pipeline_state, build_msaa4x_resolve_compute_spv,
@@ -17592,6 +17924,14 @@ mod tests {
         assert_eq!(parsed.stencil_clear, 9);
         assert_eq!(parsed.clear_words.unwrap()[0] as i32, -7);
         assert_eq!(parsed.area, Some((2, 3, 10, 12)));
+        // A depth-only pass's extent reaches the far edge of an offset area.
+        assert_eq!(extent_without_color((37, 19, 666, 360)), Ok((703, 379)));
+        assert!(extent_without_color((u32::MAX, 0, 1, 1)).is_err());
+        // An area past the depth image is refused when the image is bound.
+        let past = extent_without_color((37, 19, 1000, 600)).unwrap();
+        assert!(!attachment_holds_extent((1000, 600), past));
+        assert!(attachment_holds_extent((1000, 600), (703, 379)));
+        assert!(!attachment_holds_extent((1000, 600), (1000, 601)));
 
         // 3. D24UnormS8Uint clear pixel encodes 24-bit unorm depth.
         let d24_kind = super::super::direct_wave_a::vk_format_to_image_kind(129).unwrap();

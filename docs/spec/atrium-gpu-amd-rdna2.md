@@ -1703,6 +1703,22 @@ is read through the GPU detile and written through the retile path, and
 has one mip and one layer); `BLIT_TIME=1` also times a 1920x1080 RGBA32F
 to sRGB8 blit.
 
+Blits between float or normalized colour formats run on the GPU
+(`direct_wave_a::build_blit_compute_spv`, one dispatch of 8x8 threads per
+region and layer on the client's own compute queue): the source is read
+with `texelFetch` (the hardware decodes its format, sRGB included) and
+written to the destination as a storage image (the store converts). Nearest
+and linear use the CPU path's coordinate rules, so both paths give the same
+bytes. An sRGB destination is stored through its UNORM alias with the encode
+in the shader, since image stores do not encode. The CPU path stays for
+what the kernel does not take: integer formats, DCC, MSAA, 3D images,
+destinations that are swizzled (BGRA) or snorm, a same-format snorm blit (a
+raw -128 must stay -128), and every blit when `ATRIUM_GPU_BLIT=0`. On
+gfx1036 a 1920x1080 RGBA32F to sRGB8 blit takes about 2.0 ms from submit to
+idle on the GPU and about 212 ms on the CPU (3 runs each,
+`igpu-20261225T170339Z`), and every case of `loader_graphics_blit_convert`,
+tiled images included, reads back the same bytes on both paths.
+
 The CPU blit is bounded per submit: `BLIT_TEXEL_BUDGET` = 2^30 texels,
 counting every source texel read (a whole source slice per region and
 layer) and each destination texel written, four times for a linear filter.
@@ -1745,7 +1761,12 @@ refused where the app can see it, or no longer refused:
   layer): the executor copies the footprint byte for byte
   (`msaa_whole_copy`). Any other multisampled copy fails the command buffer
   while recording (`msaa_copy_recordable`). Buffer copies with a
-  multisampled image are invalid in Vulkan and stay refused.
+  multisampled image are invalid in Vulkan and stay refused. Only colour
+  images qualify (a depth image's stencil plane is stored apart), and no
+  FMASK or CMASK is ever allocated, so the footprint is the whole image.
+  **Known conformance gap:** Vulkan allows a copy of part of a
+  multisampled image, and the driver refuses it. The fix is a copy kernel
+  that works sample by sample.
 - No stencil format offers mips (`max_mip_levels` 1 for D16S8, D24S8, D32S8
   and S8), since the executor copies stencil at mip 0 only.
 - `vkCmdSetPrimitiveTopology` with an adjacency or patch list (they need
@@ -1956,9 +1977,14 @@ full every frame. The switch defaults off until a guest run checks it.
   the rect's edge may hold compressed data a fill can't see. The executor
   (`htile_db_clear`) submits a depth-only pass at once: the fast-clear
   triangle with the test `ALWAYS`, writes on and the scissor on the rect.
-  At a load-op clear the pass's builder may already hold compute merged
-  ahead of the pass, which may read this image. That builder is submitted
-  first, so the clear can't overtake it. A `vkCmdClearAttachments` has
+  At a load-op clear the pass's builder is submitted first, so the clear
+  can't overtake what it holds. By today's paths it never holds client
+  compute there: compute is merged into a pass's builder only in
+  `ensure_rp_builder_ready`, only for a fast clear, no clear, or pre-clears
+  already applied, and that same call applies the pre-clears at once
+  (`pre_clears_applied` is set before any clear is emitted). A part clear
+  isn't fast, so open compute is submitted on its own before the builder
+  exists. The submit stays as a guard for a later path that merges first. A `vkCmdClearAttachments` has
   submitted its pass already. With nothing unsubmitted holding a fast-clear
   push slot, the clear starts at slot 0 and leaves the count at 0 after its
   wait. A frame may make any number of them. The slot writer's refusal at
@@ -1989,3 +2015,23 @@ full every frame. The switch defaults off until a guest run checks it.
   `aeabbd2f60431a79` and, for 300 small `vkCmdClearAttachments` rects in one
   pass (more than the 256 push slots), `833eb34bbbb2ffca`. The iGPU run has to give the same hashes with the
   switch off and on, and `loader_graphics_depth_order` has to stay exact.
+  On gfx1036 (2026-12-25, `docs/igpu-runs/igpu-20261225T191147Z-htile`) six
+  of the eight were exact with the switch off and on. The two part-render-area
+  cases were wrong in the same way off and on, and on the executor before
+  HTILE too: a pass with no colour target took its extent from the render
+  area's size and dropped its offset, so a clear clipped to that extent
+  stopped short of the area's far edge. The extent of such a pass now holds
+  the whole area, offset included (`extent_without_color`), which the RDNA4
+  path shares. On the rerun (`docs/igpu-runs/igpu-20261225T194346Z-verify`)
+  all eight are exact with the switch off and on, with the hashes above.
+  Case 7's control (this build without the pre-clear submit) passes too, as
+  the paragraph on part clears explains: case 7 doesn't prove the submit, and
+  stays marked so until a control reaches the merged-compute case and fails
+  without it.
+- **Fresh images.** The HTILE BO is the executor's own, never a slab, never
+  client memory and never exportable. The kernel hands out zeroed pages, and
+  `alloc_htile` writes the expanded word into every HTILE word before the
+  image is first used, so a new image never inherits another image's or
+  client's metadata.
+- **The switch.** `ATRIUM_RDNA2_HTILE=0` turns HTILE off and stays once it is
+  on by default, for bisecting a depth fault.

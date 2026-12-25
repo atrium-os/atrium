@@ -18092,7 +18092,11 @@ fn msaa_copy_recordable(
     if s.samples <= 1 && d.samples <= 1 {
         return true;
     }
-    let same = s.samples == d.samples
+    // Depth and stencil formats (124..=130): their stencil plane is stored
+    // apart, and the whole-image copy moves the colour plane only.
+    let colour = !(124..=130).contains(&s.format);
+    let same = colour
+        && s.samples == d.samples
         && s.format == d.format
         && s.usage == d.usage
         && (s.width, s.height) == (d.width, d.height)
@@ -18104,8 +18108,13 @@ fn msaa_copy_recordable(
         && regions.iter().all(|r| {
             r.src_offset == [0, 0, 0]
                 && r.dst_offset == [0, 0, 0]
-                && r.extent[0] == s.width
-                && r.extent[1] == s.height
+                && r.extent == [s.width, s.height, 1]
+                && r.src_subresource.mip_level == 0
+                && r.dst_subresource.mip_level == 0
+                && r.src_subresource.base_array_layer == 0
+                && r.dst_subresource.base_array_layer == 0
+                && r.src_subresource.layer_count == 1
+                && r.dst_subresource.layer_count == 1
         });
     if !(same && whole) {
         static ONCE: std::sync::Once = std::sync::Once::new();
