@@ -1977,9 +1977,14 @@ full every frame. The switch defaults off until a guest run checks it.
   the rect's edge may hold compressed data a fill can't see. The executor
   (`htile_db_clear`) submits a depth-only pass at once: the fast-clear
   triangle with the test `ALWAYS`, writes on and the scissor on the rect.
-  At a load-op clear the pass's builder may already hold compute merged
-  ahead of the pass, which may read this image. That builder is submitted
-  first, so the clear can't overtake it. A `vkCmdClearAttachments` has
+  At a load-op clear the pass's builder is submitted first, so the clear
+  can't overtake what it holds. By today's paths it never holds client
+  compute there: compute is merged into a pass's builder only in
+  `ensure_rp_builder_ready`, only for a fast clear, no clear, or pre-clears
+  already applied, and that same call applies the pre-clears at once
+  (`pre_clears_applied` is set before any clear is emitted). A part clear
+  isn't fast, so open compute is submitted on its own before the builder
+  exists. The submit stays as a guard for a later path that merges first. A `vkCmdClearAttachments` has
   submitted its pass already. With nothing unsubmitted holding a fast-clear
   push slot, the clear starts at slot 0 and leaves the count at 0 after its
   wait. A frame may make any number of them. The slot writer's refusal at
@@ -2017,4 +2022,16 @@ full every frame. The switch defaults off until a guest run checks it.
   area's size and dropped its offset, so a clear clipped to that extent
   stopped short of the area's far edge. The extent of such a pass now holds
   the whole area, offset included (`extent_without_color`), which the RDNA4
-  path shares. Those two cases still have to be rerun on the iGPU.
+  path shares. On the rerun (`docs/igpu-runs/igpu-20261225T194346Z-verify`)
+  all eight are exact with the switch off and on, with the hashes above.
+  Case 7's control (this build without the pre-clear submit) passes too, as
+  the paragraph on part clears explains: case 7 doesn't prove the submit, and
+  stays marked so until a control reaches the merged-compute case and fails
+  without it.
+- **Fresh images.** The HTILE BO is the executor's own, never a slab, never
+  client memory and never exportable. The kernel hands out zeroed pages, and
+  `alloc_htile` writes the expanded word into every HTILE word before the
+  image is first used, so a new image never inherits another image's or
+  client's metadata.
+- **The switch.** `ATRIUM_RDNA2_HTILE=0` turns HTILE off and stays once it is
+  on by default, for bisecting a depth fault.
