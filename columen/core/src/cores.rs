@@ -1289,7 +1289,8 @@ impl<M: Mem> Kernel<M> {
     /// the record names (the space is gone or a table left it: what
     /// the core loaded is not loaded again), and a thread whose loaded
     /// top table the record names; and it saves or drops the registers
-    /// of a thread the record names.
+    /// of a thread the record names, unless it is in a call of its own
+    /// and the thread still exists.
     fn stop_for<H: Hardware>(&mut self, core: u32, block: Phys, hw: &mut H) -> Result<(), Fault> {
         let mine = self.block(core)?;
         if let Some(r) = self.run_of(mine)? {
@@ -1302,8 +1303,16 @@ impl<M: Mem> Kernel<M> {
                 self.left_core(r.thread)?;
             }
         }
+        // Not from a core that waits in a call of its own, while the
+        // thread still has a capability: the status of that call goes
+        // where the registers are, and no core runs the thread while
+        // they are here, so it cannot run past its trap before the
+        // call is over (review finding C-R-5). A thread with no
+        // capability left is owed nothing, and its memory is not
+        // released before this core has let go of it.
         if let Some(owner) = self.registers_of(mine)? {
-            if self.names_thread(block, owner)? {
+            let kept = self.has_record(mine)? && self.thread_named(owner.0, owner.1)?.is_some();
+            if self.names_thread(block, owner)? && !kept {
                 self.set_registers(mine, None)?;
                 hw.unload_registers(&self.mem, core, self.thread_named(owner.0, owner.1)?);
                 self.registers_left(core, owner)?;

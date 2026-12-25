@@ -2647,6 +2647,8 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 let fpu = self.fpu.get_mut(core).ok_or(JoinError::NotEnabled)?;
                 let slots = self.slots.get_mut(core).ok_or(JoinError::NotEnabled)?;
                 let mut any = false;
+                // Whether the core is in a call of its own.
+                let waits_here = self.records.get(core).is_some_and(Option::is_some);
                 for record in self.records.iter_mut().flatten() {
                     let serial = record.serial;
                     let Some(flag) = record.waiting.get_mut(core) else {
@@ -2688,8 +2690,15 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                     }) {
                         *run = None;
                     }
-                    // And saves or drops the registers of a named thread.
-                    if fpu.is_some_and(|(t, born)| record.names_thread(t, born)) {
+                    // And saves or drops the registers of a named
+                    // thread: but a core that waits in a call of its
+                    // own keeps those of a thread that still has a
+                    // capability until the call is over, so that the
+                    // call's status reaches them and nobody runs the
+                    // thread past its trap meanwhile (review finding
+                    // C-R-5).
+                    let kept = |t, born| waits_here && Self::named(caps, t, born);
+                    if fpu.is_some_and(|(t, born)| record.names_thread(t, born) && !kept(t, born)) {
                         *fpu = None;
                     }
                 }
@@ -2698,11 +2707,10 @@ impl<const O: usize, const CN: usize, const K: usize> Joined<O, CN, K> {
                 // Not while it waits in a call of its own, whose
                 // answer goes where the registers are (review finding
                 // C-R-3): whoever asked asks again.
-                let waits = self.records.get(core).is_some_and(Option::is_some);
                 let asked = self.asked.get_mut(core).ok_or(JoinError::NotEnabled)?;
                 if core::mem::take(asked) {
                     any = true;
-                    if run.is_none() && !waits {
+                    if run.is_none() && !waits_here {
                         *fpu = None;
                     }
                 }

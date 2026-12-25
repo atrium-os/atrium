@@ -1248,6 +1248,19 @@ A caller with no buffer is answered `NotConfigured`.
   is not a program's is `BadArgument` and nothing is kept. Of the flags only
   those a program could set itself are kept. The way out of the kernel checks
   again.
+- **A thread stopped in the middle of its own call** (review finding C-R-5).
+  A call that waits for other cores has done its work at entry; only its
+  status is still to come. If the thread is stopped meanwhile from another
+  core, its core stops running it and **keeps its registers until the call
+  is over**: the status is written to them and they are saved with it. No
+  core takes the thread while they are there, so a thread started again
+  cannot run past its trap with no status; a call for its registers is
+  `Busy` (and waits for nobody) until then. The call is never made again
+  and never answered `Preempted` in place of its status: it was made once.
+  A thread that is being destroyed is owed no status and gives its
+  registers up at once: no thread object is freed while a core has its
+  registers loaded (the joined model's check for a freed thread, run after
+  every step of the lockstep walks).
 - **The owner's write wins** (rule S-1f). A stopped thread that was owed an
   answer (it was suspended in a call, say, and is owed "cancelled") loses that
   answer when its registers are written: it runs with exactly what was written.

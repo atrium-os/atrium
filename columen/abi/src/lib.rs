@@ -347,7 +347,11 @@ numbered! {
         ThreadBindNotification = 0x0407, "BindNotification";
         /// Let the thread run.
         ThreadResume = 0x0408, "Resume";
-        /// Stop the thread.
+        /// Stop the thread. A thread stopped in the middle of a call
+        /// it made has that call's true status when it runs again:
+        /// the call was made once and is not made again. Until that
+        /// call is over no core runs the thread, and its registers
+        /// are `Busy` to read or write.
         ThreadSuspend = 0x0409, "Suspend";
         /// Read the thread's registers (debug right).
         ThreadReadRegisters = 0x040a, "ReadRegisters";

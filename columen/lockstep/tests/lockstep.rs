@@ -3759,6 +3759,9 @@ struct Hw {
     /// The threads handed an answer that says what an answer of
     /// their own carried was kept, since the last trap.
     told_kept: Vec<u64>,
+    /// What the registers a core last saved for a thread that came
+    /// by a trap had where a call's status goes.
+    status_saved: Option<u64>,
     forgets: u64,
     forgets_that_dropped: u64,
     space_forgets: u64,
@@ -4274,6 +4277,11 @@ impl Hardware for Hw {
                     let (stores, did): (Vec<Did>, Vec<Did>) =
                         did.into_iter().partition(|d| matches!(d, Did::Store(..)));
                     assert!(stores.is_empty() || stores.len() == 20, "core {core}");
+                    // The first of them is where a call's status is.
+                    self.status_saved = match stores.first() {
+                        Some(Did::Store(at, status)) if *at == kept => Some(*status),
+                        _ => None,
+                    };
                     for d in stores {
                         assert!(
                             matches!(d, Did::Store(at, _) if (kept..kept + 160).contains(&at)),
@@ -13772,6 +13780,144 @@ fn answer_from_elsewhere() {
     assert_eq!(w.retire(2), Some(JoinOutcome::Done));
     assert_eq!(w.cored().hw.late, late + 1);
     assert!(w.kernel.running(1).unwrap().thread.is_none());
+}
+
+/// Review finding C-R-5. A thread that is stopped from another core
+/// in the middle of a call of its own that waits: its core stops
+/// running it and keeps its registers until that call is over. So no
+/// core runs the thread past its trap before the call has its status
+/// (started again, it is refused everywhere), a call for its
+/// registers is `Busy` and waits for nobody, and when the call is
+/// over the status is in the registers the core then saves. Directly
+/// and with the call as a trap, where the saved image is read.
+#[test]
+fn a_thread_stopped_in_the_middle_of_its_call_has_the_calls_status_when_it_runs_again() {
+    for traps in [false, true] {
+        BY_TRAPS.set(traps);
+        let (mut w, reply, ep, third, ..) = lent_elsewhere();
+        let header = w.headers[&object(&w, third).0];
+        let at = Some(header.at().raw());
+        assert!(w.dispatch(2, third));
+        // Its call stops the server on core 1, and waits for it.
+        assert_eq!(
+            by(&mut w, 2, Op::ReplyRecv(reply, ep, 0, None)),
+            JoinOutcome::Waiting
+        );
+        // Stopped from core 0 meanwhile: core 2 answers that, runs it
+        // no longer and has its registers still.
+        assert_eq!(by(&mut w, 0, Op::Suspend(third)), JoinOutcome::Waiting);
+        assert!(w.serve(2));
+        let on = w.kernel.running(2).unwrap();
+        assert_eq!((on.thread, on.registers), (None, at));
+        assert!(w.serve(1));
+        assert_eq!(w.retire(0), Some(JoinOutcome::Done));
+        // Started again, no core takes it: its call is not over.
+        assert_eq!(by(&mut w, 0, Op::Resume(third)), JoinOutcome::Done);
+        assert!(!w.dispatch(0, third));
+        assert_eq!(by(&mut w, 0, Op::Suspend(third)), JoinOutcome::Done);
+        // Its registers are asked for: `Busy` at once, the core that
+        // asks waits for nobody, and core 2 keeps them.
+        assert_eq!(by(&mut w, 0, Op::ReadRegisters(third)), JoinOutcome::Busy);
+        assert!(!w.cored().joined.is_waiting(0));
+        assert!(w.serve(2));
+        assert_eq!(w.kernel.running(2).unwrap().registers, at);
+        // The call is over: its status goes to the registers, which
+        // are on the core still, and the core saves them.
+        assert_eq!(w.retire(2), Some(JoinOutcome::Done));
+        assert_eq!(w.kernel.running(2).unwrap().registers, at);
+        w.cored_mut().hw.status_saved = None;
+        assert!(w.save_registers(2));
+        if traps {
+            // The trap's number is register 0: the image's first word.
+            assert_eq!(columen_abi::x86_64::TRAP.raw(), 0);
+            let want = columen_abi::REPLIED | u64::from(columen_abi::Error::NotReady.raw());
+            assert_eq!(
+                w.cored().hw.status_saved,
+                Some(want),
+                "the status of a call it was stopped in"
+            );
+        }
+        assert_eq!(by(&mut w, 0, Op::ReadRegisters(third)), JoinOutcome::Done);
+        assert_eq!(by(&mut w, 0, Op::Resume(third)), JoinOutcome::Done);
+        assert!(w.dispatch(0, third));
+    }
+}
+
+/// The other side of C-R-5: no thread object is freed while a core
+/// has its registers loaded, a core in a call of its own included.
+/// Such a core keeps the registers of a thread that still has a
+/// capability; of one that is being destroyed (here by a revoke of
+/// the memory it was made from, and by the deletion of its last
+/// capability) it lets go when it answers the record that names it,
+/// though its own call is not over.
+#[test]
+fn a_core_in_its_own_call_lets_go_of_the_registers_of_a_thread_that_is_destroyed() {
+    for revoke in [false, true] {
+        let (mut w, a, b, c, _) = run_world();
+        let free: Vec<SlotRef> = [b, c]
+            .into_iter()
+            .flat_map(|cnode| (0..8).map(move |i| slot(cnode, i)))
+            .filter(|s| w.model.slot_view(*s).is_ok_and(|v| v.cap.is_none()))
+            .collect();
+        let (thread, time, memory) = (free[0], free[1], free[2]);
+        let make = Op::Retype {
+            untyped: S::BOOT_UNTYPED_SLOT,
+            kind: Kind::Untyped,
+            bits: 14,
+            dsts: vec![memory],
+        };
+        assert_eq!(w.apply(&make), Ok(true));
+        for (kind, dst) in [(Kind::Thread, thread), (Kind::SchedContext, time)] {
+            let make = Op::Retype {
+                untyped: memory,
+                kind,
+                bits: 0,
+                dsts: vec![dst],
+            };
+            assert_eq!(w.apply(&make), Ok(true));
+        }
+        for op in [
+            Op::SetSpace(thread, slot(a, 4)),
+            Op::SetRoot(thread, slot(a, 5), 1000),
+            Op::BindSched(thread, time),
+            Op::Configure(S::sched_control_slot(), time, true),
+            Op::Resume(thread),
+        ] {
+            assert_eq!(w.apply(&op), Ok(true), "{op:?}");
+        }
+        let id = object(&w, thread);
+        let at = Some(w.headers[&id.0].at().raw());
+        // Core 0 ran it and has its registers; then it is in a call
+        // of its own that waits for core 2.
+        assert!(w.dispatch(0, thread));
+        assert!(w.yield_core(0));
+        assert!(w.dispatch(2, slot(a, 1)));
+        assert_eq!(by(&mut w, 0, Op::Suspend(slot(a, 1))), JoinOutcome::Waiting);
+        assert_eq!(w.kernel.running(0).unwrap().registers, at);
+        // The thread is destroyed from core 1: the call names it for
+        // core 0 and waits.
+        let end = if revoke {
+            Op::Revoke(memory, 1000)
+        } else {
+            Op::Delete(thread, 1000)
+        };
+        assert_eq!(by(&mut w, 1, end), JoinOutcome::Waiting);
+        assert_eq!(w.model.object_kind(id), Some(Kind::Thread));
+        let dropped = w.cored().hw.dropped;
+        assert!(w.serve(0));
+        assert!(w.cored().joined.is_waiting(0));
+        assert_eq!(w.kernel.running(0).unwrap().registers, None);
+        assert_eq!(w.cored().hw.dropped, dropped + 1);
+        assert!(w.serve(2));
+        assert!(matches!(
+            w.retire(1),
+            Some(JoinOutcome::Done | JoinOutcome::Preempted)
+        ));
+        assert_eq!(w.model.object_kind(id), None);
+        w.serve(1);
+        assert_eq!(w.retire(0), Some(JoinOutcome::Done));
+        w.settle();
+    }
 }
 
 /// A fault report that waits in the queue is received by a handler

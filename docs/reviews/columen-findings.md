@@ -4829,7 +4829,39 @@ Review of 2de36fe (no High). Asked for and built:
     one look, a ready thread behind them, the ask arrives;
     the serve saves and takes the ready thread with no
     interrupt or wake more). The plant is found by it: 13 of
-    13 now. (What follows is the entry as first written.)
+    13 now. C-R-3 and C-R-4 reviewed of 8cfde9d4: closed.
+    **C-R-5 (Medium, the reviewer's; design agreed, built
+    2026-12-25, not reviewed).** A record that named a
+    thread took its registers from a core waiting in that
+    thread's own call: the call's status was then written
+    nowhere, and the thread, started again, could be taken
+    by a core and run past its trap while the call was
+    still open. The reviewer's two remedies (answer
+    `Preempted`, or wind the instruction back) would make a
+    committed call twice. Built: a core with a record of
+    its own open keeps the registers of a thread that
+    still has a capability when it answers a record naming
+    it (`stop_for`; joined model `Serve`); it stops running
+    it as before. Of a thread with no capability left it
+    lets go at once. Tests:
+    `a_thread_stopped_in_the_middle_of_its_call_has_the_calls_status_when_it_runs_again`
+    (direct and by trap: suspended mid-`ReplyRecv`, started
+    again and refused by dispatch, registers `Busy` with
+    the asking core not waiting, then the status `REPLIED`
+    with the receive's error in the registers the core
+    saves) and
+    `a_core_in_its_own_call_lets_go_of_the_registers_of_a_thread_that_is_destroyed`
+    (by Delete of the last capability and by Revoke of the
+    memory it came from). Plants, 6: gives up as before
+    (kernel; kernel and model); keeps a dying thread's
+    (kernel; both; model alone); both keep it with the
+    test's own look removed, which the joined model's
+    `FreedThread` check finds after the step that frees the
+    thread. All found. Not done: the waiting core's own
+    call being the one that destroys the thread has no test
+    of its own (that path drops the registers at the end of
+    the call's entry, before any wait, as it did).
+    (What follows is the entry as first written.)
      `Thread.ReadRegisters`,
     `WriteRegisters` and `ReadFaults` are in the model
     (`State::read_registers`, `write_registers`,

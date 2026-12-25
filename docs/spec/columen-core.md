@@ -1243,7 +1243,9 @@ Kernel spec §6.1.2 "As built by the traps". In `core/src/wait.rs`.
   the core runs no thread and has no record of its own open (C-R-3), unloads
   the registers into their thread, then settles: the settle is what has a
   core that stood down as many threads as one look may take its next thread
-  (C-R-4). `Kernel::asked` is for checkers. A write also clears the thread's
+  (C-R-4). `stop_for` (a core answering a record that names the thread
+  whose registers it has) unloads them unless the core has a record of its
+  own open and `thread_named` still finds the thread (C-R-5). `Kernel::asked` is for checkers. A write also clears the thread's
   `KEPT` flag (C-IPC-6).
 
 ## 4k. A receiver bound to a notification (2026-12-25)
