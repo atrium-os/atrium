@@ -4393,8 +4393,11 @@ Review of 2de36fe (no High). Asked for and built:
     it. At the reviewer's ask the two questions are steps of
     the lockstep walks (asked with a caller there, with one
     lost, and refused).
-    **C-L-8 (Medium, mine; fixed 2026-12-25, the second fix
-    not reviewed):** the new steps changed the walks' order
+    **C-L-8 (Medium, mine; fixed 2026-12-25; reviewed
+    2026-12-25 of 9ae1f453: closed, and C-L-9 with it, nothing
+    to reword. Low owed: the directed test's case among cores,
+    with the lender's deadline following a nested caller that
+    is sent away, when a walk's world has room for it):** the new steps changed the walks' order
     and a walk of three cores then failed. A receive that only
     looks, or is past its deadline, sent away the callers it
     could not meet and was then refused (`NotReady`,
