@@ -438,8 +438,19 @@ impl Vulkan {
             .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
             .color_attachments(&colours)
             .depth_stencil_attachment(&depth)];
-        let info =
-            vk::RenderPassCreateInfo::default().attachments(&attachments).subpasses(&subpasses);
+        // What the pass wrote to its colour targets is there for the blit
+        // and the copies that follow it in the same command buffer.
+        let after = [vk::SubpassDependency::default()
+            .src_subpass(0)
+            .dst_subpass(vk::SUBPASS_EXTERNAL)
+            .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+            .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags::TRANSFER)
+            .dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
+        let info = vk::RenderPassCreateInfo::default()
+            .attachments(&attachments)
+            .subpasses(&subpasses)
+            .dependencies(&after);
         // SAFETY: the device is live; `info` and its arrays outlive the call.
         self.render_pass = unsafe { self.device.create_render_pass(&info, None) }
             .map_err(failed("create render pass"))?;
@@ -984,6 +995,9 @@ impl Vulkan {
                     .dst_subresource(layers)
                     .dst_offsets(both);
                 // Every pixel is written, so what the image held is dropped.
+                // The copy out of this image for the frame before has
+                // finished: each pass is waited for before the next is
+                // recorded. Passes that overlapped would need to wait here.
                 let to_fill = vk::ImageMemoryBarrier::default()
                     .image(self.shown.image)
                     .old_layout(vk::ImageLayout::UNDEFINED)
@@ -1051,6 +1065,21 @@ impl Vulkan {
                         &[whole],
                     );
                 }
+            }
+            if !pipeline.shadow {
+                // The copies are there for the host's read after the fence.
+                let to_host = vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::HOST_READ);
+                device.cmd_pipeline_barrier(
+                    commands,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::HOST,
+                    vk::DependencyFlags::empty(),
+                    &[to_host],
+                    &[],
+                    &[],
+                );
             }
             device.end_command_buffer(commands).map_err(failed("end commands"))?;
             let buffers = [commands];
@@ -1392,8 +1421,12 @@ impl Device for Vulkan {
     }
 
     fn read_colour(&mut self) -> Result<Vec<[f32; 4]>> {
-        if self.read_as == Some(Readback::Shown) && self.converts {
-            return Err(Error::Invalid("the last pass kept its colour as shown bytes only"));
+        match self.read_as {
+            None => return Err(Error::Invalid("the last pass left nothing to read")),
+            Some(Readback::Shown) if self.converts => {
+                return Err(Error::Invalid("the last pass kept its colour as shown bytes only"));
+            }
+            Some(_) => {}
         }
         let words = self.read(self.colour_out)?;
         Ok(words

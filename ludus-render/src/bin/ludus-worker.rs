@@ -334,16 +334,26 @@ fn main() -> io::Result<()> {
     if display.is_some() && !keep {
         renderer.set_readback(ludus_render::device::Readback::Shown);
     }
+    // A bundle made for a measurement: both readbacks by turns, timed.
+    let compare = std::env::current_exe().ok()
+        .and_then(|exe| Some(exe.parent()?.parent()?.join("readback-compare")))
+        .is_some_and(|mark| mark.exists());
+    if compare && display.is_some() && !keep {
+        renderer.compare_readbacks(30);
+    }
     serve(stream, Config { token, generation, grant, assets }, &mut renderer, |_, frame| {
         if keep {
             last = Some(frame.colour.clone());
         }
         match display.as_mut() {
-            Some(display) if keep => display.present(&frame.colour),
+            Some(display) if frame.shown.is_empty() => display.present(&frame.colour),
             Some(display) => display.present_shown(&frame.shown),
             None => Ok(()),
         }
     })?;
+    if let Some([(checks, check_us), (showns, shown_us)]) = renderer.compared() {
+        eprintln!("ludus-worker: readback-us check {checks} {check_us} shown {showns} {shown_us}");
+    }
     if let (Some(path), Some(colour)) = (opts.get("--dump-last"), last) {
         let mut out = io::BufWriter::new(File::create(path)?);
         out.write_all(&width.to_le_bytes())?;

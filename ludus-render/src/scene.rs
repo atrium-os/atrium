@@ -74,6 +74,9 @@ pub struct Renderer<D: Device> {
     textures: HashMap<usize, (Arc<Texture>, TextureId, u64)>,
     frame: u64,
     readback: Readback,
+    /// For a measurement: frames in a block, and how long each `render`
+    /// took in microseconds, by what it read back (check, then shown).
+    compare: Option<(u64, [Vec<u64>; 2])>,
 }
 
 fn bounds_of<'a>(positions: impl Iterator<Item = &'a [f32; 3]>) -> [[f32; 3]; 2] {
@@ -295,7 +298,27 @@ impl<D: Device> Renderer<D> {
             textures: HashMap::new(),
             frame: 0,
             readback: Readback::Check,
+            compare: None,
         })
+    }
+
+    /// For a measurement of the two readbacks under the same load: read
+    /// back `block` frames one way, then `block` the other, and so on,
+    /// timing each `render`. A frame says which it was by what it holds.
+    pub fn compare_readbacks(&mut self, block: u64) {
+        self.compare = Some((block.max(1), [Vec::new(), Vec::new()]));
+    }
+
+    /// The count and the median `render` time in microseconds of the
+    /// compared frames, read back for a check and as shown. The first
+    /// frame of each block is left out: it follows a change of mode.
+    pub fn compared(&self) -> Option<[(usize, u64); 2]> {
+        let (_, times) = self.compare.as_ref()?;
+        Some([0, 1].map(|i| {
+            let mut t = times[i].clone();
+            t.sort_unstable();
+            (t.len(), t.get(t.len() / 2).copied().unwrap_or(0))
+        }))
     }
 
     /// What `render` reads back from now on. A renderer starts with
@@ -310,6 +333,25 @@ impl<D: Device> Renderer<D> {
     }
 
     pub fn render(&mut self, snapshot: &Snapshot) -> Result<Frame> {
+        let Some(block) = self.compare.as_ref().map(|(block, _)| *block) else {
+            return self.draw(snapshot);
+        };
+        let shown = (self.frame / block) % 2 == 1;
+        let first = self.frame % block == 0;
+        self.set_readback(if shown { Readback::Shown } else { Readback::Check });
+        let began = std::time::Instant::now();
+        let frame = self.draw(snapshot)?;
+        let took = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
+        if let (false, Some((_, times))) = (first, self.compare.as_mut()) {
+            // A measurement of a few thousand frames, not a history.
+            if times[usize::from(shown)].len() < 1 << 16 {
+                times[usize::from(shown)].push(took);
+            }
+        }
+        Ok(frame)
+    }
+
+    fn draw(&mut self, snapshot: &Snapshot) -> Result<Frame> {
         self.frame += 1;
         let clip = clip_from_world(&snapshot.camera)?;
         let eye = snapshot.camera.origin;
