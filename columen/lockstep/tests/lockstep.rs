@@ -5163,7 +5163,24 @@ impl World {
                 set(TIMEOUT, deadline);
                 message(&mut set);
             }
+            Op::WaitUntil(at, deadline) => {
+                set(TRAP, Trap::Wait.raw());
+                set(CAPABILITY, addr(at).raw());
+                set(TIMEOUT, deadline);
+            }
             ref other => panic!("{other:?} has no trap here"),
+        }
+        // A thread with a message buffer says there what it accepts
+        // and into which slots: everything, into none, as the calls
+        // the harness makes without the trap code say it.
+        if let Some(frame) = self.model.thread_buffer(actor) {
+            let word = columen_abi::Taking::new(0, true, true, (1 << 56) - 1)
+                .unwrap()
+                .raw();
+            let at = u64::from(columen_abi::buffer::TAKING);
+            let base = self.headers[&frame.0].body(self.kernel.mem()).unwrap();
+            columen_core::Mem::store(self.kernel.mem_mut(), base.word(at).unwrap(), word).unwrap();
+            self.shadow.get_mut(&frame.0).unwrap()[at as usize] = word;
         }
         let cored = self.cored.as_deref_mut().unwrap();
         for other in 0..CORES as u32 {
@@ -5360,8 +5377,11 @@ impl World {
             && !method
             && matches!(
                 op,
-                Op::CallUntil(..) | Op::RecvUntil(..) | Op::ReplyRecv(..)
+                Op::CallUntil(..) | Op::RecvUntil(..) | Op::ReplyRecv(..) | Op::WaitUntil(..)
             );
+        if by_trap && matches!(op, Op::WaitUntil(..)) {
+            trap_seen(9);
+        }
         let k = if by_trap {
             drop(kernel_side);
             self.trapped(core, op, tag)
@@ -14545,6 +14565,17 @@ fn the_machine_gives_the_trap_code_what_it_asks() {
     assert_eq!(m.cpu_mut().did, [Did::Msr(columen_hal::apic::msr::END, 0)]);
 }
 
+/// The walk with long messages, by traps: the header counts words
+/// beyond the registers, which go from the sender's buffer to the
+/// receiver's, and each thread's buffer says what it accepts.
+#[test]
+fn long_messages_made_as_traps_go_alike_in_both() {
+    BY_TRAPS.set(true);
+    deadline_walk(true, false, false, (false, false));
+    let seen = TRAPS_SEEN.get();
+    assert!([0, 1, 2, 7].iter().all(|n| seen[*n] > 0), "{seen:?}");
+}
+
 /// The walk with reserves, by traps.
 #[test]
 fn reserves_whose_calls_are_made_as_traps_go_alike_in_both() {
@@ -14558,13 +14589,13 @@ fn reserves_whose_calls_are_made_as_traps_go_alike_in_both() {
 }
 
 /// The walk with receivers bound to a notification, by traps: the
-/// receives are traps, the signals and the waits are not yet.
+/// receives and the waits are traps, the signals are not yet.
 #[test]
 fn bound_receivers_whose_calls_are_made_as_traps_go_alike_in_both() {
     BY_TRAPS.set(true);
     deadline_walk(false, false, true, (false, false));
     let seen = TRAPS_SEEN.get();
-    assert!([0, 1, 2, 7].iter().all(|n| seen[*n] > 0), "{seen:?}");
+    assert!([0, 1, 2, 7, 9].iter().all(|n| seen[*n] > 0), "{seen:?}");
 }
 
 /// The walk with faults, by traps: the calls, receives and answers
@@ -14585,8 +14616,9 @@ std::thread_local! {
     /// done, refused, preempted, not made because the thread had
     /// been stopped, waited for another core, looked at again by
     /// the trap code, done with the receive refused after the
-    /// answer went, and on a capability that was not found.
-    static TRAPS_SEEN: std::cell::Cell<[u64; 9]> = const { std::cell::Cell::new([0; 9]) };
+    /// answer went, on a capability that was not found, and `Wait`
+    /// traps among them.
+    static TRAPS_SEEN: std::cell::Cell<[u64; 10]> = const { std::cell::Cell::new([0; 10]) };
 }
 
 fn trap_seen(which: usize) {
@@ -14619,7 +14651,7 @@ fn passive_servers_whose_calls_are_made_as_traps_go_alike_in_both() {
     BY_TRAPS.set(true);
     deadline_walk(false, false, false, (true, false));
     let seen = TRAPS_SEEN.get();
-    assert!(seen.iter().all(|n| *n > 0), "{seen:?}");
+    assert!(seen.iter().take(9).all(|n| *n > 0), "{seen:?}");
 }
 
 fn deadline_walk(longs: bool, faults: bool, bound: bool, (passive, reserves): (bool, bool)) {

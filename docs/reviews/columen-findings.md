@@ -4591,9 +4591,19 @@ Review of 2de36fe (no High). Asked for and built:
     fall through to the message call was tried and undone:
     a method on an empty slot then answered with a
     deadline's error.)
-    Owed: long messages, `Signal` and `Wait`, the faults,
-    `Send` and `Yield` as traps in the lockstep run, then
-    capabilities in messages.
+    **Reviewed 2026-12-25 (of 50a416fb): C-L-12 closed.**
+    Grown the same day (not reviewed): long messages by
+    traps (before each trap the harness writes into the
+    thread's buffer what it accepts: everything, into no
+    slot; the walk with long messages runs by traps; plant:
+    the accept word read from the wrong place, found) and
+    `Wait` by traps (the walk with bound receivers, 285 of
+    them; plant: its timeout ignored, found).
+    Owed: `Signal` and `Send` (the harness names their
+    capability by slot, not by an address from the thread's
+    root, so the model's call must take an address first),
+    the faults and `Yield` as traps in the lockstep run,
+    then capabilities in messages.
     **C-L-10 (Medium, mine; fixed 2026-12-25; reviewed
     2026-12-25 of b84c2ee4: the fix is right):**
     found by putting `ReplyRecv` into the joined model as one
