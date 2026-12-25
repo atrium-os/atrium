@@ -664,6 +664,19 @@ runs on the CPU backend. The backend advertises `CAPS_WIDE_COLOR_TARGETS`
   with coverage; an integer target stores the lanes' raw bits (the
   compiler writes `uvec` outputs bit-for-bit into the f32 output slots),
   never blended. The colour write mask applies to both.
+- **Fragment outputs by location.** A fragment shader's `out_color`
+  holds `FS_OUT_COLOR_SLOTS` (8) slots of four 32-bit lanes; Location L
+  is slot L at byte `L × 16`, whatever the sizes of the outputs before it
+  (the frontend lays a fragment-only module out that way and refuses an
+  output past slot 7; a vertex shader's outputs stay packed). Every host
+  call site passes a buffer of all 8 slots. An attachment whose location
+  the shader does not write keeps its contents
+  (`Tier2Registry::fs_color_slots`, from the SPIR-V).
+- **8-bit formats in any slot.** RGBA8, sRGB, BGRA8 and BGRA sRGB are
+  target kinds of their own, so an extra attachment stores in its own
+  format: sRGB encoded on store, decoded to blend, blended in linear; BGRA
+  swapped. A pass whose extra attachments are not plain RGBA8, or whose
+  shader leaves attachment 0 unwritten, takes the scalar store.
 - **Clears.** `BeginRenderPass`'s extended body (clear words at 12..28,
   flag `0x100`) and `ClearAttachments` carry the raw 16-byte
   `VkClearValue`; each attachment takes it in its own format. Colour slot
@@ -693,12 +706,23 @@ texture or takes a derivative (`Function::fs_uniforms_is_descriptor_table`).
 Its uniform block then sits at `FS_UNIFORMS_UBO_BASE` = 1104, after room
 for 64 slots (`FS_TABLE_MAX_SLOTS_WITH_UBO`); all three backends
 (bespoke x86-64, bespoke arm64, Cranelift) address it there, and the
-daemon copies the block's bytes to that offset. The table always runs a
-whole `maxUniformBufferRange` (16 KiB) past the base, zero beyond the
-bound bytes, since constant-offset uniform loads are not bounded against
-the buffer. A table with more slots than 64 keeps no uniform block (a
-warning), rather than overlapping it. Without the table the block stays
-at offset 0.
+daemon copies the block's bytes to that offset. Without the table the
+block stays at offset 0. A table with more than 64 slots and a uniform
+block bound skips the draw (a warning); a fragment shader reading an image
+binding at or past 1,024 is refused when it is registered.
+
+**Uniform and push-constant reads are bounded at compile time.** Loads
+from either block carry no runtime check. Instead the frontend works out,
+for every access chain into one, the largest byte it can reach (constant
+offsets plus each dynamic index at its clamped maximum, through chained
+access chains) and refuses the module if that passes
+`UNIFORM_BLOCK_RANGE` (16 KiB, the ICD's `maxUniformBufferRange`) or
+`PUSH_CONSTANT_RANGE` (128 bytes, `maxPushConstantsSize`), or if it
+indexes an unsized array. The host always passes that many bytes: the
+bound uniform buffer is padded with zeros (or cut) to 16 KiB for vertex
+and fragment shaders alike, the fragment table runs 16 KiB past the
+base, and a pass's push constants are padded to 128 bytes from its
+start.
 
 ## 8. The rasterizer
 

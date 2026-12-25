@@ -5297,6 +5297,12 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceFeatures(
 /// - Type 1: `DEVICE_LOCAL` on Heap 0 (pure VRAM, unmappable)
 /// - Type 2: `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` on Heap 0 (ReBAR VRAM)
 ///
+/// On gfx1036 (an APU) every BO is system pages, mapped write-back on the
+/// CPU and snooped by the GPU, so Types 0 and 2 are also `HOST_CACHED`. The
+/// app's mapping is still the ICD's private copy, filled by a read from the
+/// host on invalidate; the flag tells an app that reads back which type to
+/// pick, not that reads skip that copy.
+///
 /// Software / Tier-2 backends keep the single 4 GiB unified heap and Type 0.
 #[no_mangle]
 pub unsafe extern "C" fn vkGetPhysicalDeviceMemoryProperties(
@@ -5306,12 +5312,16 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceMemoryProperties(
     ffi_guard_or((), || {
     if p_memory_properties.is_null() { return; }
     let mut mp = ash::vk::PhysicalDeviceMemoryProperties::default();
-    // SAFETY: physical_device is null or a live AtriumPhysicalDevice whose instance outlives it.
-    let is_fg = unsafe {
-        (physical_device as *const AtriumPhysicalDevice)
-            .as_ref()
-            .and_then(|pd| pd.instance.as_ref())
-            .is_some_and(|i| i.full_graphics)
+    // SAFETY: physical_device is null or a live AtriumPhysicalDevice.
+    let pd = unsafe { (physical_device as *const AtriumPhysicalDevice).as_ref() };
+    // SAFETY: a live physical device's instance outlives it.
+    let is_fg = pd.and_then(|pd| unsafe { pd.instance.as_ref() }).is_some_and(|i| i.full_graphics);
+    let host_cached = if pd.is_some_and(|pd| {
+        pd.backend_vendor == aqueduct_gpu::backends::GpuVendor::Amd && pd.backend_generation == 0x1036
+    }) {
+        ash::vk::MemoryPropertyFlags::HOST_CACHED
+    } else {
+        ash::vk::MemoryPropertyFlags::empty()
     };
 
     if is_fg {
@@ -5330,7 +5340,8 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceMemoryProperties(
         mp.memory_type_count = 3;
         mp.memory_types[0] = ash::vk::MemoryType {
             property_flags: ash::vk::MemoryPropertyFlags::HOST_VISIBLE
-                | ash::vk::MemoryPropertyFlags::HOST_COHERENT,
+                | ash::vk::MemoryPropertyFlags::HOST_COHERENT
+                | host_cached,
             heap_index: 1,
         };
         mp.memory_types[1] = ash::vk::MemoryType {
@@ -5340,7 +5351,8 @@ pub unsafe extern "C" fn vkGetPhysicalDeviceMemoryProperties(
         mp.memory_types[2] = ash::vk::MemoryType {
             property_flags: ash::vk::MemoryPropertyFlags::DEVICE_LOCAL
                 | ash::vk::MemoryPropertyFlags::HOST_VISIBLE
-                | ash::vk::MemoryPropertyFlags::HOST_COHERENT,
+                | ash::vk::MemoryPropertyFlags::HOST_COHERENT
+                | host_cached,
             heap_index: 0,
         };
     } else {
@@ -18075,7 +18087,11 @@ fn msaa_copy_recordable(
     if s.samples <= 1 && d.samples <= 1 {
         return true;
     }
-    let same = s.samples == d.samples
+    // Depth and stencil formats (124..=130): their stencil plane is stored
+    // apart, and the whole-image copy moves the colour plane only.
+    let colour = !(124..=130).contains(&s.format);
+    let same = colour
+        && s.samples == d.samples
         && s.format == d.format
         && s.usage == d.usage
         && (s.width, s.height) == (d.width, d.height)
@@ -18087,8 +18103,13 @@ fn msaa_copy_recordable(
         && regions.iter().all(|r| {
             r.src_offset == [0, 0, 0]
                 && r.dst_offset == [0, 0, 0]
-                && r.extent[0] == s.width
-                && r.extent[1] == s.height
+                && r.extent == [s.width, s.height, 1]
+                && r.src_subresource.mip_level == 0
+                && r.dst_subresource.mip_level == 0
+                && r.src_subresource.base_array_layer == 0
+                && r.dst_subresource.base_array_layer == 0
+                && r.src_subresource.layer_count == 1
+                && r.dst_subresource.layer_count == 1
         });
     if !(same && whole) {
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -24471,6 +24492,71 @@ pub unsafe extern "C" fn vkFlushMappedMemoryRanges(
 /// copy back into the local Box.  D5+ moves to shared backing
 /// regions where the invalidate is a kernel-side mmap sync
 /// rather than a wire round-trip.
+/// `ATRIUM_VK_PULL_PROF=1`: one `pull-prof` line on stderr per pull that
+/// moved bytes, with the time of each step. Off by default.
+fn pull_prof_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ATRIUM_VK_PULL_PROF").is_ok_and(|v| v == "1"))
+}
+
+/// Microseconds spent in each step of one `pull_mapped_ranges`.
+#[derive(Default)]
+struct PullProf {
+    t0: Option<std::time::Instant>,
+    /// Finding what to pull.
+    plan_us: u128,
+    buf_reads: u32,
+    buf_bytes: u64,
+    /// `read_buffer` round trips, the host's copy and the socket included.
+    buf_read_us: u128,
+    imgs: u32,
+    img_bytes: u64,
+    /// Image pulls: staging allocate and create, the copy's submit and
+    /// wait, the read, and the destroys.
+    img_setup_us: u128,
+    img_submit_wait_us: u128,
+    img_read_us: u128,
+    img_teardown_us: u128,
+    /// Copying into the mapping's private copy.
+    store_us: u128,
+    /// Hashing what was stored (the next flush skips unchanged bytes).
+    digest_us: u128,
+}
+
+impl PullProf {
+    fn start() -> Self {
+        PullProf { t0: pull_prof_enabled().then(std::time::Instant::now), ..Default::default() }
+    }
+    fn now(&self) -> Option<std::time::Instant> {
+        self.t0.map(|_| std::time::Instant::now())
+    }
+    fn since(t: Option<std::time::Instant>) -> u128 {
+        t.map_or(0, |t| t.elapsed().as_micros())
+    }
+    fn report(&self) {
+        let Some(t0) = self.t0 else { return };
+        if self.buf_reads == 0 && self.imgs == 0 {
+            return;
+        }
+        eprintln!(
+            "pull-prof: total {} us, plan {} | buffers {} ({} B) buf-read {} | images {} ({} B) setup {} submit+wait {} img-read {} teardown {} | store {} digest {}",
+            t0.elapsed().as_micros(),
+            self.plan_us,
+            self.buf_reads,
+            self.buf_bytes,
+            self.buf_read_us,
+            self.imgs,
+            self.img_bytes,
+            self.img_setup_us,
+            self.img_submit_wait_us,
+            self.img_read_us,
+            self.img_teardown_us,
+            self.store_us,
+            self.digest_us
+        );
+    }
+}
+
 unsafe fn pull_mapped_ranges(
     dev: &AtriumDevice,
     explicit_ranges: Option<&[(u64, u64, u64)]>,
@@ -24478,6 +24564,7 @@ unsafe fn pull_mapped_ranges(
     if dev.instance.is_null() {
         return VK_SUCCESS;
     }
+    let mut prof = PullProf::start();
     let inst = &*(dev.instance as *const AtriumInstance);
     let Some(client_mu) = inst.client.as_ref() else { return VK_SUCCESS };
 
@@ -24648,10 +24735,16 @@ unsafe fn pull_mapped_ranges(
     if tasks.is_empty() && img_tasks.is_empty() { return VK_SUCCESS; }
 
     // Round-trip each pull, then copy results back into mem.storage.
+    prof.plan_us = PullProf::since(prof.t0);
     let Ok(mut client) = client_mu.lock() else { return VK_ERROR_INITIALIZATION_FAILED };
     let mut pulled: Vec<(u64, u64, usize, Vec<u8>)> = Vec::with_capacity(tasks.len());
     for t in &tasks {
-        match client.read_buffer(t.buffer_id, t.buf_offset, t.size) {
+        let tr = prof.now();
+        let res = client.read_buffer(t.buffer_id, t.buf_offset, t.size);
+        prof.buf_read_us += PullProf::since(tr);
+        prof.buf_reads += 1;
+        prof.buf_bytes += t.size;
+        match res {
             Ok(bytes) => pulled.push((t.memory, t.buffer_handle, t.mem_offset, bytes)),
             Err(e) if client.checked_compute() => {
                 eprintln!("atrium-vk-icd: read_buffer failed: {e}");
@@ -24665,6 +24758,9 @@ unsafe fn pull_mapped_ranges(
     }
     let mut pulled_imgs: Vec<(u64, u64, usize, Vec<u8>)> = Vec::with_capacity(img_tasks.len());
     for t in &img_tasks {
+        prof.imgs += 1;
+        prof.img_bytes += t.total_size;
+        let ts = prof.now();
         let alloc = client.allocate_memory(
             t.total_size,
             aqueduct_gpu::payloads::MemoryUsage::Staging,
@@ -24711,15 +24807,23 @@ unsafe fn pull_mapped_ranges(
         copy_body.extend_from_slice(&t.depth.to_le_bytes());
         let push_res = fb.push(aqueduct_gpu::opcodes::FrameOp::CopyImgToBuf, &copy_body);
         let timeline = inst.timeline.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
-        let read_res = push_res
+        prof.img_setup_us += PullProf::since(ts);
+        let tw = prof.now();
+        let waited = push_res
             .map_err(|e| format!("{e}"))
             .and_then(|_| client.submit_frame_bytes(dev.fence, fb.as_bytes(), timeline).map_err(|e| format!("{e}")))
             .and_then(|_| client.wait_fence(dev.fence, 5_000_000_000).map_err(|e| format!("{e}")).and_then(|ok| {
                 if ok { Ok(()) } else { Err("image pull wait_fence timeout".into()) }
-            }))
+            }));
+        prof.img_submit_wait_us += PullProf::since(tw);
+        let tr = prof.now();
+        let read_res = waited
             .and_then(|_| client.read_buffer(buf_id, 0, t.total_size).map_err(|e| format!("{e}")));
+        prof.img_read_us += PullProf::since(tr);
+        let td = prof.now();
         let _ = client.destroy_buffer(buf_id);
         let _ = client.destroy_memory(region_id);
+        prof.img_teardown_us += PullProf::since(td);
         match read_res {
             Ok(bytes) => {
                 if let Some(slice) = bytes.get(t.img_offset..t.img_offset + t.copy_size) {
@@ -24737,6 +24841,7 @@ unsafe fn pull_mapped_ranges(
     }
     drop(client);
 
+    let t_store = prof.now();
     if let (Ok(mut mems), Ok(mut bufs)) = (dev.memories.lock(), dev.buffers.lock()) {
         use sha2::Digest;
         for (mem_handle, buf_handle, off, bytes) in pulled {
@@ -24757,7 +24862,9 @@ unsafe fn pull_mapped_ranges(
                             _ => false,
                         };
                         if mapped_match && lo >= b_start && hi <= b_end {
+                            let td = prof.now();
                             let digest: [u8; 32] = sha2::Sha256::digest(&mem.storage[off..end]).into();
+                            prof.digest_us += PullProf::since(td);
                             buf.last_synced = Some((lo - b_start, hi - b_start, digest));
                         } else {
                             buf.last_synced = None;
@@ -24780,6 +24887,8 @@ unsafe fn pull_mapped_ranges(
             }
         }
     }
+    prof.store_us = PullProf::since(t_store).saturating_sub(prof.digest_us);
+    prof.report();
     VK_SUCCESS
 }
 
@@ -35956,6 +36065,28 @@ devices: Vec::new(),
                 | vk::MemoryPropertyFlags::HOST_COHERENT
         );
         assert_eq!(mp.memory_types[2].heap_index, 0);
+
+        // gfx1036's system pages are write-back and snooped: the host-visible
+        // types say HOST_CACHED too, and nothing else changes.
+        pd.backend_generation = 0x1036;
+        let mut mp_apu = vk::PhysicalDeviceMemoryProperties::default();
+        unsafe { vkGetPhysicalDeviceMemoryProperties(&mut pd as *mut _ as VkPhysicalDevice, &mut mp_apu) };
+        assert_eq!(mp_apu.memory_type_count, 3);
+        assert_eq!(
+            mp_apu.memory_types[0].property_flags,
+            vk::MemoryPropertyFlags::HOST_VISIBLE
+                | vk::MemoryPropertyFlags::HOST_COHERENT
+                | vk::MemoryPropertyFlags::HOST_CACHED
+        );
+        assert_eq!(mp_apu.memory_types[1].property_flags, vk::MemoryPropertyFlags::DEVICE_LOCAL);
+        assert_eq!(
+            mp_apu.memory_types[2].property_flags,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL
+                | vk::MemoryPropertyFlags::HOST_VISIBLE
+                | vk::MemoryPropertyFlags::HOST_COHERENT
+                | vk::MemoryPropertyFlags::HOST_CACHED
+        );
+        pd.backend_generation = 0x1201;
 
         // Non-full_graphics stays 1 heap / 1 type for SW / Tier-2 compatibility.
         inst.full_graphics = false;

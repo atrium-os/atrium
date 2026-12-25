@@ -1703,6 +1703,22 @@ is read through the GPU detile and written through the retile path, and
 has one mip and one layer); `BLIT_TIME=1` also times a 1920x1080 RGBA32F
 to sRGB8 blit.
 
+Blits between float or normalized colour formats run on the GPU
+(`direct_wave_a::build_blit_compute_spv`, one dispatch of 8x8 threads per
+region and layer on the client's own compute queue): the source is read
+with `texelFetch` (the hardware decodes its format, sRGB included) and
+written to the destination as a storage image (the store converts). Nearest
+and linear use the CPU path's coordinate rules, so both paths give the same
+bytes. An sRGB destination is stored through its UNORM alias with the encode
+in the shader, since image stores do not encode. The CPU path stays for
+what the kernel does not take: integer formats, DCC, MSAA, 3D images,
+destinations that are swizzled (BGRA) or snorm, a same-format snorm blit (a
+raw -128 must stay -128), and every blit when `ATRIUM_GPU_BLIT=0`. On
+gfx1036 a 1920x1080 RGBA32F to sRGB8 blit takes about 2.0 ms from submit to
+idle on the GPU and about 212 ms on the CPU (3 runs each,
+`igpu-20261225T170339Z`), and every case of `loader_graphics_blit_convert`,
+tiled images included, reads back the same bytes on both paths.
+
 The CPU blit is bounded per submit: `BLIT_TEXEL_BUDGET` = 2^30 texels,
 counting every source texel read (a whole source slice per region and
 layer) and each destination texel written, four times for a linear filter.
@@ -1745,7 +1761,12 @@ refused where the app can see it, or no longer refused:
   layer): the executor copies the footprint byte for byte
   (`msaa_whole_copy`). Any other multisampled copy fails the command buffer
   while recording (`msaa_copy_recordable`). Buffer copies with a
-  multisampled image are invalid in Vulkan and stay refused.
+  multisampled image are invalid in Vulkan and stay refused. Only colour
+  images qualify (a depth image's stencil plane is stored apart), and no
+  FMASK or CMASK is ever allocated, so the footprint is the whole image.
+  **Known conformance gap:** Vulkan allows a copy of part of a
+  multisampled image, and the driver refuses it. The fix is a copy kernel
+  that works sample by sample.
 - No stencil format offers mips (`max_mip_levels` 1 for D16S8, D24S8, D32S8
   and S8), since the executor copies stencil at mip 0 only.
 - `vkCmdSetPrimitiveTopology` with an adjacency or patch list (they need
@@ -1889,3 +1910,111 @@ saw none of A's dirty fill before the queue reset and all of it after.)
 The next case, the real negative control: A keeps an IB running on a
 second queue that holds lines of P while P is freed and given to B.
 
+
+#### Memory types and reading back (2026-12-25)
+
+- **What backs memory.** Every gfx1036 BO is system pages (`rdna2_fe.c`,
+  one contigmalloc page each), whatever its flags say. The CPU maps them
+  write-back, since the pager takes each page's own memattr. The GPU maps
+  them `SYSTEM | SNOOPED`, MTYPE NC. For the CPU to see a GPU write, GL2's
+  NC lines must be written back. The end-of-IB release does that, and
+  `submit_ib` waits on the fence.
+- **Types.** The ICD shows the RDNA4 layout, and on gfx1036 Types 0 and 2
+  are also `HOST_CACHED`. An app's mapping is still the ICD's private copy:
+  `vkInvalidateMappedMemoryRanges` (`pull_mapped_ranges`) reads the range
+  from the host over the socket, copies it into that copy and hashes it.
+  So the flag helps an app pick the type to read back from, but reading
+  still costs a round trip and two copies.
+- **Measuring it.** `ATRIUM_VK_PULL_PROF=1` (off by default) prints one
+  `pull-prof` line per pull. It has the time of the plan, the buffer reads,
+  each step of an image pull, the store into the private copy and the hash.
+  The broker with the same switch prints `host-read-prof` for each read,
+  so the socket's share is the read's time minus the host's.
+
+#### HTILE for depth images (2026-12-25, behind `ATRIUM_RDNA2_HTILE=1`)
+
+A depth image may get a TC-compatible HTILE, the layout radv uses on gfx1036.
+That lets a fast clear write 8 KiB per 512x256 pixels instead of every texel,
+and lets the DB keep tiles compressed. Ludus's 4096² shadow map is cleared in
+full every frame. The switch defaults off until a guest run checks it.
+
+- **Which images.** gfx1036 only, and only when the driver reports
+  `FEAT_CACHE_ISOLATED`: the host writes HTILE words through its mapping,
+  which the GPU sees only because the kernel invalidates GL2 before every
+  client IB. D32 or D16 without stencil, at least 8x8 pixels as radv, with
+  one sample, one mip and one layer, `SW_64KB_Z_X`, and no DCC. Usage must be depth
+  attachment, plus at most sampled, transient and input attachment, so no
+  transfer, storage or host access ever reads or writes the texels behind
+  the DB's back.
+- **Where it lives.** The HTILE is in its own BO (`DirectTarget::htile`), so
+  an image aliasing the memory can only leave it stale, which Vulkan already
+  calls undefined. It starts with every word expanded (`0xfffc000f`), so the
+  texels hold the depth.
+- **Registers.** `atrium-rdna4-cmd` `graphics/gfx10.rs` writes them, checked
+  against radv's dump of a 4096² D32 shadow map: `DB_Z_INFO`
+  (`DECOMPRESS_ON_N_ZPLANES` 5, `TILE_SURFACE_ENABLE`, `ZRANGE_PRECISION` 0
+  only after a fast clear to 0.0), `DB_HTILE_SURFACE` (`FULL_CACHE`,
+  `PIPE_ALIGNED`), `DB_HTILE_DATA_BASE` and `_HI`, `DB_DEPTH_CLEAR`, and
+  `DB_RENDER_CONTROL.STENCIL_COMPRESS_DISABLE`. `FLUSH_AND_INV_DB_META` is
+  sent before the pass and with the DB flush after it.
+- **Sampling.** A sampled view's descriptor gets `COMPRESSION_EN`,
+  `META_PIPE_ALIGNED` and the HTILE address (`gfx10_set_htile_meta`, the same
+  words as radv's descriptor). A storage view of such an image is refused.
+- **Size.** `gfx10_htile_bytes` is 8 KiB per started 512x256 pixels, at
+  8 KiB alignment. It matches radv's (addrlib's pipe-aligned Gfx10 HTILE)
+  size at 22 sizes, including ones that end mid-block (65x33, 1921x1081,
+  2049x1023), thin ones (4096x1, 1x4096) and 8x8. The test lists them.
+- **Clears.** A whole-image clear to 0.0 or 1.0 fills the HTILE with the
+  clear word and leaves the texels alone. Any other whole-image value fills
+  the texels and expands the HTILE. The fill (`RenderPassBuilder::htile_fill`)
+  first has the DB write back and drop its metadata lines, after a
+  `PS_PARTIAL_FLUSH`. Its `DMA_DATA` has `CP_SYNC`, `acquire_all` follows,
+  and the pass begins with another `FLUSH_AND_INV_DB_META`.
+  A whole-image `vkCmdClearAttachments` does the same on the host after the
+  work before it has landed.
+- **Part clears.** A load-op clear of a part render area, or a
+  `vkCmdClearAttachments` rect, goes through the DB, as radv does. Tiles at
+  the rect's edge may hold compressed data a fill can't see. The executor
+  (`htile_db_clear`) submits a depth-only pass at once: the fast-clear
+  triangle with the test `ALWAYS`, writes on and the scissor on the rect.
+  At a load-op clear the pass's builder may already hold compute merged
+  ahead of the pass, which may read this image. That builder is submitted
+  first, so the clear can't overtake it. A `vkCmdClearAttachments` has
+  submitted its pass already. With nothing unsubmitted holding a fast-clear
+  push slot, the clear starts at slot 0 and leaves the count at 0 after its
+  wait. A frame may make any number of them. The slot writer's refusal at
+  capacity stays only as a backstop.
+  `DepthHtile::decompress` (`DB_RENDER_CONTROL.DEPTH_COMPRESS_DISABLE`, radv's
+  expand) is in the builder for a reader that doesn't know HTILE, but no
+  eligible image has one.
+- **To shader reads.** The end of a pass with HTILE flushes the DB, then
+  `FLUSH_AND_INV_DB_META`, then `CACHE_FLUSH_AND_INV` and `acquire_all`
+  (GL0, GL1 and GL2 invalidated), and the next IB starts with the kernel's
+  acquire. Input attachments get their descriptors from the same lookup as
+  sampled images, HTILE included.
+- **Lifetime.** Every submit waits on its own fence, so when an image is
+  destroyed no submit still uses its HTILE BO, which goes with it.
+- **Accepted.** A GPU reset in the middle of a pass can leave the texels and
+  the HTILE out of step. The result is wrong depth in that client's own image
+  only, and the next clear rights it.
+- **Check.** `loader_graphics_htile_sample` clears a 1000x600 D32 image
+  (whose size is not a multiple of the metablock), draws 200 rectangles at
+  distinct depths and samples every pixel as bits. It has eight cases: fast
+  clears to 1.0 and 0.0, a clear to 0.5, a whole-image
+  `vkCmdClearAttachments`, a `vkCmdClearAttachments` rect after half the
+  rectangles, a second pass with a part render area, and the same with a
+  dispatch recorded just before it that reads the whole image and must see it
+  before the clear. On RADV (the R9700) every case is exact, with hashes
+  `ca2ff2593315b764`, `bc411d71f551daa2`, `96a6f076bfba3013`,
+  `bc411d71f551daa2`, `d7169d33a7ed4755`, `aeabbd2f60431a79`,
+  `aeabbd2f60431a79` and, for 300 small `vkCmdClearAttachments` rects in one
+  pass (more than the 256 push slots), `833eb34bbbb2ffca`. The iGPU run has to give the same hashes with the
+  switch off and on, and `loader_graphics_depth_order` has to stay exact.
+  On gfx1036 (2026-12-25, `docs/igpu-runs/igpu-20261225T191147Z-htile`) six
+  of the eight were exact with the switch off and on. The two part-render-area
+  cases were wrong in the same way off and on, and on the executor before
+  HTILE too: a pass with no colour target took its extent from the render
+  area's size and dropped its offset, so a clear clipped to that extent
+  stopped short of the area's far edge. The extent of such a pass now holds
+  the whole area, offset included (`extent_without_color`), which the RDNA4
+  path shares. Those two cases still have to be rerun on the iGPU.

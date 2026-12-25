@@ -619,6 +619,28 @@ impl<M: Mem> Kernel<M> {
         Ok(thread::HEARD.get(self.thread_load(t, thread::FAULTS)?) != 0)
     }
 
+    /// Whether the thread has yet to be told that the answer of its
+    /// last `ReplyRecv` went without what it carried.
+    ///
+    /// # Errors
+    /// `NoMemory`.
+    pub fn kept_of(&self, t: Header) -> Result<bool, Fault> {
+        t.kept(&self.mem)
+    }
+
+    /// The answer the thread just made went without what it carried
+    /// ([`Answered::WithoutCapabilities`]) and its receive follows:
+    /// the thread is told with how that receive ends, by the
+    /// hardware layer, when the core hands it the answer. `false`
+    /// takes it back, for a receive that was refused at once, whose
+    /// refusal the caller of this says it beside.
+    ///
+    /// # Errors
+    /// `Corrupt` if `t` is not a thread; `NoMemory`.
+    pub fn say_kept(&mut self, t: Header, kept: bool) -> Result<(), Fault> {
+        t.set_kept(&mut self.mem, kept)
+    }
+
     fn set_heard(&mut self, t: Header, heard: bool) -> Result<(), Fault> {
         let word = self.thread_load(t, thread::FAULTS)?;
         let word = thread::HEARD

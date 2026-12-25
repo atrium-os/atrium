@@ -1,0 +1,60 @@
+== gpu 1
+RGBA32F -> RGBA8 sRGB, nearest 1:1: every value right (bytes 9209624a9c594dcd)
+RGBA32F -> RGBA8 sRGB, linear 2:1: every value right (bytes c5fb18444e8d6bc9)
+RGBA16F -> RGBA8 UNORM, nearest 1:2: every value right (bytes 1fedd8a6823ea625)
+RGBA8 UINT -> RGBA16 UINT, nearest 1:1: every value right (bytes d26a861ee45caaa5)
+RGBA8 UNORM -> RGBA32F, nearest 1:1: every value right (bytes a9b6b171195ac04d)
+RGBA8 UNORM 200x200 -> RGBA16F 100x100, linear 2:1 (both tiled on gfx1036): every value right (bytes 8483132aa42150fb)
+TIME 1920x1080 RGBA32F -> RGBA8 sRGB blit (nearest): warm-up 10587 us (with clear), runs [2024, 2019, 1997] us
+PASS: blits between 16, 8 and 4 byte pixels, nearest and linear, scaled up and down, convert as Vulkan says
+kernel-log 1
+== gpu 2
+RGBA32F -> RGBA8 sRGB, nearest 1:1: every value right (bytes 9209624a9c594dcd)
+RGBA32F -> RGBA8 sRGB, linear 2:1: every value right (bytes c5fb18444e8d6bc9)
+RGBA16F -> RGBA8 UNORM, nearest 1:2: every value right (bytes 1fedd8a6823ea625)
+RGBA8 UINT -> RGBA16 UINT, nearest 1:1: every value right (bytes d26a861ee45caaa5)
+RGBA8 UNORM -> RGBA32F, nearest 1:1: every value right (bytes a9b6b171195ac04d)
+RGBA8 UNORM 200x200 -> RGBA16F 100x100, linear 2:1 (both tiled on gfx1036): every value right (bytes 8483132aa42150fb)
+TIME 1920x1080 RGBA32F -> RGBA8 sRGB blit (nearest): warm-up 9937 us (with clear), runs [2024, 2013, 2001] us
+PASS: blits between 16, 8 and 4 byte pixels, nearest and linear, scaled up and down, convert as Vulkan says
+kernel-log 1
+== gpu 3
+RGBA32F -> RGBA8 sRGB, nearest 1:1: every value right (bytes 9209624a9c594dcd)
+RGBA32F -> RGBA8 sRGB, linear 2:1: every value right (bytes c5fb18444e8d6bc9)
+RGBA16F -> RGBA8 UNORM, nearest 1:2: every value right (bytes 1fedd8a6823ea625)
+RGBA8 UINT -> RGBA16 UINT, nearest 1:1: every value right (bytes d26a861ee45caaa5)
+RGBA8 UNORM -> RGBA32F, nearest 1:1: every value right (bytes a9b6b171195ac04d)
+RGBA8 UNORM 200x200 -> RGBA16F 100x100, linear 2:1 (both tiled on gfx1036): every value right (bytes 8483132aa42150fb)
+TIME 1920x1080 RGBA32F -> RGBA8 sRGB blit (nearest): warm-up 9822 us (with clear), runs [2037, 2011, 2028] us
+PASS: blits between 16, 8 and 4 byte pixels, nearest and linear, scaled up and down, convert as Vulkan says
+kernel-log 1
+== cpu 1
+RGBA32F -> RGBA8 sRGB, nearest 1:1: every value right (bytes 9209624a9c594dcd)
+RGBA32F -> RGBA8 sRGB, linear 2:1: every value right (bytes c5fb18444e8d6bc9)
+RGBA16F -> RGBA8 UNORM, nearest 1:2: every value right (bytes 1fedd8a6823ea625)
+RGBA8 UINT -> RGBA16 UINT, nearest 1:1: every value right (bytes d26a861ee45caaa5)
+RGBA8 UNORM -> RGBA32F, nearest 1:1: every value right (bytes a9b6b171195ac04d)
+RGBA8 UNORM 200x200 -> RGBA16F 100x100, linear 2:1 (both tiled on gfx1036): every value right (bytes 8483132aa42150fb)
+TIME 1920x1080 RGBA32F -> RGBA8 sRGB blit (nearest): warm-up 230867 us (with clear), runs [211645, 216172, 216716] us
+PASS: blits between 16, 8 and 4 byte pixels, nearest and linear, scaled up and down, convert as Vulkan says
+kernel-log 0
+== cpu 2
+RGBA32F -> RGBA8 sRGB, nearest 1:1: every value right (bytes 9209624a9c594dcd)
+RGBA32F -> RGBA8 sRGB, linear 2:1: every value right (bytes c5fb18444e8d6bc9)
+RGBA16F -> RGBA8 UNORM, nearest 1:2: every value right (bytes 1fedd8a6823ea625)
+RGBA8 UINT -> RGBA16 UINT, nearest 1:1: every value right (bytes d26a861ee45caaa5)
+RGBA8 UNORM -> RGBA32F, nearest 1:1: every value right (bytes a9b6b171195ac04d)
+RGBA8 UNORM 200x200 -> RGBA16F 100x100, linear 2:1 (both tiled on gfx1036): every value right (bytes 8483132aa42150fb)
+TIME 1920x1080 RGBA32F -> RGBA8 sRGB blit (nearest): warm-up 230667 us (with clear), runs [212922, 212076, 213708] us
+PASS: blits between 16, 8 and 4 byte pixels, nearest and linear, scaled up and down, convert as Vulkan says
+kernel-log 0
+== cpu 3
+RGBA32F -> RGBA8 sRGB, nearest 1:1: every value right (bytes 9209624a9c594dcd)
+RGBA32F -> RGBA8 sRGB, linear 2:1: every value right (bytes c5fb18444e8d6bc9)
+RGBA16F -> RGBA8 UNORM, nearest 1:2: every value right (bytes 1fedd8a6823ea625)
+RGBA8 UINT -> RGBA16 UINT, nearest 1:1: every value right (bytes d26a861ee45caaa5)
+RGBA8 UNORM -> RGBA32F, nearest 1:1: every value right (bytes a9b6b171195ac04d)
+RGBA8 UNORM 200x200 -> RGBA16F 100x100, linear 2:1 (both tiled on gfx1036): every value right (bytes 8483132aa42150fb)
+TIME 1920x1080 RGBA32F -> RGBA8 sRGB blit (nearest): warm-up 229555 us (with clear), runs [211968, 212736, 212380] us
+PASS: blits between 16, 8 and 4 byte pixels, nearest and linear, scaled up and down, convert as Vulkan says
+kernel-log 0

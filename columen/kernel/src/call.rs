@@ -913,12 +913,14 @@ fn make<M: Mem, H: Enters>(
                 Ok(columen_core::Answered::Whole) => *replied = true,
                 // The caller could not take the answer as sent and
                 // was let go with the reason: what the answer named
-                // is the server's still, and the server is told
-                // before it receives again (C-IPC-4).
+                // is the server's still. The receive is made all the
+                // same (a server on its caller's time has none now
+                // and must wait, C-L-6), and the server is told with
+                // how that receive ends (C-IPC-4, C-IPC-5).
                 Ok(columen_core::Answered::WithoutCapabilities) => {
                     *replied = true;
                     *kept = true;
-                    return Ok(Progress::Done);
+                    k.say_kept(thread, true)?;
                 }
                 Err(Stop::Refused(Error::ReplyUsed)) => {}
                 Err(e) => return Err(e),
@@ -936,6 +938,15 @@ fn make<M: Mem, H: Enters>(
             // a call that was made are the other cores told to stop
             // what they can no longer run. The status still says
             // what the receive was refused for (C-L-10).
+            // A receive that got as far as an answer or a wait says
+            // what was kept with that answer; any other end says it
+            // in this trap's status.
+            if *kept {
+                match received {
+                    Ok(Progress::Done) => *kept = false,
+                    _ => k.say_kept(thread, false)?,
+                }
+            }
             match received {
                 Err(Stop::Refused(e)) if *replied => {
                     *late = Some(e);
@@ -1232,11 +1243,12 @@ fn answer<M: Mem, H: Enters>(
         (0, _) | (_, false) => status,
         (_, true) => status | columen_abi::REPLIED,
     };
-    // And one whose answer went without what it carried, with no
-    // receive made, says that: no error, both bits.
+    // And one whose answer went without what it carried says that
+    // too, where its receive ended here with an error; a receive
+    // that waits or was answered says it with that answer.
     let status = match (status, kept) {
-        (0, true) => columen_abi::REPLIED | columen_abi::CAPS_KEPT,
-        _ => status,
+        (0, _) | (_, false) => status,
+        (_, true) => status | columen_abi::CAPS_KEPT,
     };
     // The answer goes where the thread's registers are: on the
     // core still, whether or not the thread still runs, since the

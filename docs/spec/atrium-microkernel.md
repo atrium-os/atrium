@@ -1968,7 +1968,11 @@ several cores, and without timeouts or priorities).
 - Each of the four takes the deadline register of §8.1. A call's deadline holds
   from the queue until the answer; when it passes, the caller has `TimedOut`
   wherever it stood, and an answer made later finds no caller (`ReplyUsed`) and
-  changes nothing. `Send` never waits.
+  changes nothing. `Send` never waits. What the call offered goes with where
+  it stood: in the queue the capabilities are in the caller's slots still;
+  after the meeting one that was given away is the server's, and neither the
+  deadline nor a cancelled wait nor `PeerGone` brings it back (the ABI says
+  so at `Transfer`; boot test, 2026-12-25).
 - `ReplyRecv` is two steps. If the answer is refused, nothing has happened. If
   the answer went out and the receive is refused, the status carries the flag
   `REPLIED` (bit 32) beside the error: the server goes on with `Recv` and does
@@ -1978,14 +1982,21 @@ several cores, and without timeouts or priorities).
   C-L-6). A server's loop so needs no case for a caller that has gone.
 - An answer the caller cannot take as it was sent (its capabilities, or words
   beyond the registers) lets the caller go with the reason (C-K4-1). The
-  server is told: the status is `REPLIED` and `CAPS_KEPT` (bit 33) with no
-  error, and the receive half is not made. Every capability the answer named
-  is in the server's slot still, a gift too; the server deals with that and
-  then makes `Recv`. A server that believed a frame or an endpoint handed over
-  would lose track of it or hand it out twice (as built 2026-12-25, review
-  finding C-IPC-4). The receive is left out, and not made with the flag
-  beside its outcome, because a receive that waits has no status word until a
-  message comes, and that word is the message's.
+  server is told with `CAPS_KEPT` (bit 33), always beside `REPLIED`: every
+  capability the answer named is in the server's slot still, a gift too. A
+  server that believed a frame or an endpoint handed over would lose track of
+  it or hand it out twice (review finding C-IPC-4). The receive half is made
+  all the same, and the two bits come in the status of whatever that receive
+  next answers the server with: the next message (error bits nought, the
+  message as ever), a timeout, a cancelled wait, or the refusal of a receive
+  that ended at once. They are said once. So the server learns of it before
+  it handles the next request. The receive is never left out: a passive
+  server runs on its caller's time, the answer gives that time back, and a
+  server returned to user mode there would have none to run on, for good if
+  it has no reserve (as built 2026-12-25, review finding C-IPC-5; the first
+  build returned at once without the receive). The thread carries the flag
+  while it waits (one bit beside its fault count); the hardware layer reads
+  it where it hands the thread an answer.
 - Inside the kernel a `ReplyRecv` whose answer went is a call that was made,
   whatever its receive comes to (as built 2026-12-25, finding C-L-10): the
   answer may have taken lent time from a server that another core runs, and

@@ -5565,11 +5565,14 @@ mod first_cell {
         );
         assert_eq!(read(&w, mine, buffer::MESSAGE, 5), [91, 92, 63, 64, 65]);
 
-        // The client calls again and takes no capability; the server
-        // answers with one, given away. The client is let go with
-        // the reason, and the server is told that what its answer
-        // carried is its own still, before it receives again
-        // (review finding C-IPC-4): the gift is in its slot.
+        // The server is passive from here: its time is taken while
+        // it waits, and it runs on its callers'. The client calls
+        // and takes no capability; the server answers with one,
+        // given away. The client is let go with the reason, and the
+        // time goes back with it, so the server's receive is made
+        // all the same: left running it would have no time to run
+        // on (review finding C-IPC-5). The gift is in its slot.
+        assert_eq!(w.call(sched, Method::SchedContextUnbind, &[]), 0);
         let _ = trap(&mut w, Trap::Call, (door, 0), &six, (6, 0));
         assert_eq!(has(&mut w, server), (0, header(6, 0), six));
         write(
@@ -5579,16 +5582,73 @@ mod first_cell {
             &[root(spare), Transfer::Give.raw()],
         );
         let gift = cap(&w.b, spare).unwrap();
-        assert_eq!(
-            trap(&mut w, Trap::ReplyRecv, (reply, door), &[7, 8], (2, 1)),
-            Some(columen_abi::REPLIED | columen_abi::CAPS_KEPT)
-        );
-        assert_eq!(on(&w), Some(server));
-        assert_eq!(cap(&w.b, spare).map(|c| c.object), Some(gift.object));
-        assert_eq!(w.b.kernel.can_run(client), Ok(true));
-        // It was not made to wait: the receive is its own to make.
-        let _ = trap(&mut w, Trap::Recv, (door, reply), &[], (0, 0));
+        let _ = trap(&mut w, Trap::ReplyRecv, (reply, door), &[7, 8], (2, 1));
         assert_eq!(has(&mut w, client).0, error(Error::NotAccepted));
+        assert_eq!(cap(&w.b, spare).map(|c| c.object), Some(gift.object));
+        assert_eq!(w.b.kernel.can_run(server), Ok(false));
+        assert_eq!(w.b.kernel.sched_of(server), Ok(None));
+        assert_eq!(w.b.kernel.kept_of(server), Ok(true));
+        // It is told with the next thing it hears: the next call,
+        // whose status says that what its last answer carried is
+        // its own still (review finding C-IPC-4), once.
+        let _ = trap(&mut w, Trap::Call, (door, 0), &six, (6, 0));
+        let kept = columen_abi::REPLIED | columen_abi::CAPS_KEPT;
+        assert_eq!(has(&mut w, server), (kept, header(6, 0), six));
+        assert_eq!(w.b.kernel.kept_of(server), Ok(false));
+        let _ = trap(&mut w, Trap::ReplyRecv, (reply, door), &[7, 8], (2, 0));
+        assert_eq!(has(&mut w, client).0, 0);
+        let _ = trap(&mut w, Trap::Call, (door, 0), &six, (6, 0));
+        assert_eq!(has(&mut w, server), (0, header(6, 0), six));
+        let _ = trap(&mut w, Trap::ReplyRecv, (reply, door), &[7, 8], (2, 0));
+        assert_eq!(has(&mut w, client).0, 0);
+        // It has time of its own again.
+        assert_eq!(
+            w.call(thread, Method::ThreadBindSchedContext, &[root(sched)]),
+            0
+        );
+
+        // What a call gives away is the server's from the meeting.
+        // The deadline that ends the call afterwards does not bring
+        // it back: the caller has `TimedOut` and the gift is in the
+        // slot the server named (the two threads share a CNode).
+        assert_eq!(w.call(cnode, Method::CNodeDelete, &[u64::from(into)]), 0);
+        let gifts = Taking::new(1, true, true, kinds).unwrap().raw();
+        write(&w, theirs, buffer::TAKING, &[gifts]);
+        let _ = trap(&mut w, Trap::Call, (door, 0), &six, (6, 0));
+        assert_eq!(has(&mut w, server), (0, header(6, 0), six));
+        let _ = trap(&mut w, Trap::ReplyRecv, (reply, door), &[7, 8], (2, 0));
+        assert_eq!(has(&mut w, client).0, 0);
+        write(
+            &w,
+            mine,
+            buffer::GIVEN,
+            &[root(spare), Transfer::Give.raw()],
+        );
+        let (went, _) = w.enter(
+            Entry::Call,
+            CALL_FROM,
+            &[
+                (TRAP, Trap::Call.raw()),
+                (CAPABILITY, root(door)),
+                (TIMEOUT, 1500),
+                (HEADER, header(0, 1)),
+            ],
+            |_| panic!(),
+        );
+        assert_eq!(went, Went::Back);
+        assert_eq!(has(&mut w, server).0, 0);
+        assert!(cap(&w.b, spare).is_none());
+        assert_eq!(cap(&w.b, into).map(|c| c.object), Some(gift.object));
+        NOW.with(|now| now.set(1500));
+        let (went, _) = w.enter(Entry::Interrupt(0xf1), ENTRY, &[], |_| panic!());
+        assert_eq!(went, Went::Back);
+        // The server's late answer finds nobody; it names no slot
+        // for its next receive, the one it has being full.
+        write(&w, theirs, buffer::TAKING, &[none]);
+        let _ = trap(&mut w, Trap::ReplyRecv, (reply, door), &[7, 8], (2, 0));
+        assert_eq!(has(&mut w, client).0, error(Error::TimedOut));
+        assert!(cap(&w.b, spare).is_none());
+        assert_eq!(cap(&w.b, into).map(|c| c.object), Some(gift.object));
 
         // A long send to the server that waits.
         write(&w, mine, buffer::MESSAGE, &[71]);

@@ -60,6 +60,7 @@ struct OwnedDraw {
     /// Primary colour attachment is BGRA-order: store the FS's RGBA
     /// output with R/B swapped (matches the clear path + sampler).
     swap_rb: bool,
+    color_slots: u8,
     /// Primary colour attachment is an sRGB format: blend in linear RGB
     /// and sRGB-encode RGB bytes on write.
     srgb_target: bool,
@@ -99,6 +100,7 @@ impl OwnedDraw {
             uses_derivatives: self.uses_derivatives,
             sample_count: self.sample_count,
             swap_rb: self.swap_rb,
+            color_slots: self.color_slots,
             srgb_target: self.srgb_target,
             fs_const_color: self.fs_const_color,
             fs_blend_lut: self.fs_blend_lut.as_deref(),
@@ -117,7 +119,8 @@ fn eval_const_fs(
 ) -> [f32; 4] {
     let uni = if uniforms.is_empty() { std::ptr::null() } else { uniforms.as_ptr() };
     let pc = if push.is_empty() { std::ptr::null() } else { push.as_ptr() };
-    let mut out = [0.0f32; 4];
+    // The shader may write every colour slot, not only the first.
+    let mut out = [0.0f32; atrium_spv_ir::FS_OUT_COLOR_FLOATS];
     let mut depth = 0.0f32;
     // SAFETY: `fs` was validated at dlopen time; `in_varyings` is unused by a
     // pixel-invariant FS (verified by classifier), `uni`/`pc` are non-null when
@@ -126,7 +129,7 @@ fn eval_const_fs(
         fs(std::ptr::null(), uni, pc, 0.0, 0.0, 0.0, 1.0, 0,
            out.as_mut_ptr(), &mut depth, 0, 0);
     }
-    out
+    [out[0], out[1], out[2], out[3]]
 }
 
 use aqueduct_gpu::frame::{
@@ -686,8 +689,10 @@ fn vk_format_bytes_per_texel(vk_format: u32) -> usize {
 }
 
 /// How a colour attachment stores what the fragment shader writes.
-/// `Unorm8` is the 4-byte RGBA/BGRA family the rasterizer was built
-/// around (quantised, blended, sRGB-encoded); the 32-bit kinds keep the
+/// `Unorm8`, `Srgb8`, `Bgra8` and `Bgra8Srgb` are the 4-byte RGBA/BGRA
+/// family the rasterizer was built around (quantised and blended; the
+/// sRGB ones encoded on store and decoded to blend, the BGRA ones with
+/// red and blue swapped), for any attachment slot; the 32-bit kinds keep the
 /// shader's words exactly (`CAPS_WIDE_COLOR_TARGETS`): floats are stored
 /// as written and blended in f32, integers are the output's bits and are
 /// never blended. `None` is a pass with no colour attachment (depth only).
@@ -695,6 +700,9 @@ fn vk_format_bytes_per_texel(vk_format: u32) -> usize {
 pub(crate) enum TargetKind {
     #[default]
     Unorm8,
+    Srgb8,
+    Bgra8,
+    Bgra8Srgb,
     F32x1,
     F32x4,
     U32x1,
@@ -709,14 +717,39 @@ impl TargetKind {
             100 => TargetKind::F32x1,
             101 | 102 => TargetKind::U32x2, // RG32_UINT / RG32_SINT
             109 => TargetKind::F32x4,
-            _ => TargetKind::Unorm8,
+            _ => {
+                let tex = vk_format_to_tex_format(vk_format) as u32;
+                match (is_srgb_tex_format(tex), is_bgra_tex_format(tex)) {
+                    (false, false) => TargetKind::Unorm8,
+                    (true, false) => TargetKind::Srgb8,
+                    (false, true) => TargetKind::Bgra8,
+                    (true, true) => TargetKind::Bgra8Srgb,
+                }
+            }
         }
+    }
+
+    /// One of the 4-byte, 8-bit-per-channel kinds.
+    pub(crate) fn is_8bit(self) -> bool {
+        matches!(self, TargetKind::Unorm8 | TargetKind::Srgb8
+            | TargetKind::Bgra8 | TargetKind::Bgra8Srgb)
+    }
+
+    /// Stored sRGB-encoded (decoded to blend).
+    pub(crate) fn srgb(self) -> bool {
+        matches!(self, TargetKind::Srgb8 | TargetKind::Bgra8Srgb)
+    }
+
+    /// Stored with red and blue swapped.
+    pub(crate) fn bgra(self) -> bool {
+        matches!(self, TargetKind::Bgra8 | TargetKind::Bgra8Srgb)
     }
 
     /// Bytes one texel of this kind occupies.
     pub(crate) fn bytes(self) -> usize {
         match self {
-            TargetKind::Unorm8 | TargetKind::F32x1 | TargetKind::U32x1 => 4,
+            TargetKind::Unorm8 | TargetKind::Srgb8 | TargetKind::Bgra8
+            | TargetKind::Bgra8Srgb | TargetKind::F32x1 | TargetKind::U32x1 => 4,
             TargetKind::U32x2 => 8,
             TargetKind::F32x4 => 16,
             TargetKind::None => 0,
@@ -725,7 +758,7 @@ impl TargetKind {
 
     /// One of the 32-bit-per-channel kinds the fast paths don't handle.
     pub(crate) fn is_wide(self) -> bool {
-        !matches!(self, TargetKind::Unorm8)
+        !self.is_8bit()
     }
 
     /// A texel of this kind holding the raw `VkClearValue` words, or
@@ -735,7 +768,8 @@ impl TargetKind {
             TargetKind::F32x1 | TargetKind::U32x1 => 1,
             TargetKind::U32x2 => 2,
             TargetKind::F32x4 => 4,
-            TargetKind::Unorm8 | TargetKind::None => return None,
+            TargetKind::Unorm8 | TargetKind::Srgb8 | TargetKind::Bgra8
+            | TargetKind::Bgra8Srgb | TargetKind::None => return None,
         };
         Some(words[..n].iter().flat_map(|w| w.to_le_bytes()).collect())
     }
@@ -1430,6 +1464,7 @@ impl Tier2Backend {
         let pipeline_blend_extra = self.pipeline_blend_extra.lock().unwrap().clone();
         let pipeline_compute    = self.pipeline_compute.lock().unwrap().clone();
         let mut state = PassState::default();
+        pad_push_constants(&mut state.push_constants);
         // D.6: depth buffer is per-pass, allocated lazily on
         // first draw with depth-test enabled. Cleared to +inf
         // so any in-range fragment wins the first LESS test.
@@ -1851,6 +1886,7 @@ impl Tier2Backend {
                     } else {
                         state.push_constants.clear();
                         state.push_constants.extend_from_slice(&body[4..]);
+                        pad_push_constants(&mut state.push_constants);
                     }
                 }
                 FrameOp::Draw => match DrawCmd::from_bytes(body) {
@@ -2048,12 +2084,26 @@ impl Tier2Backend {
                 log::warn!("Draw target={target_id}: UBO buffer {buffer_id} \
                             not registered or empty; binding {lowest_binding}");
             }
-            ubo_bytes
+            // Shaders read up to the whole range without a bounds check:
+            // a shorter buffer reads zeros past its end.
+            let mut b = ubo_bytes;
+            b.resize(FS_UNIFORM_BLOCK_RANGE, 0);
+            b
         } else {
             Vec::new()
         };
         let uniforms_buf: Vec<u8>;
         let table_slots = table.map_or(0, |u| u.slots);
+        // Registration refuses more; a shader that got past it is refused
+        // here before any per-slot work.
+        if table_slots > crate::tier2_registry::FS_TABLE_MAX_SLOTS
+            || (table_slots > atrium_spv_ir::FS_TABLE_MAX_SLOTS_WITH_UBO
+                && !state.bound_uniforms.is_empty())
+        {
+            log::warn!("Draw target={target_id}: {table_slots} descriptor slots do not \
+                        fit the fragment table; draw skipped");
+            return None;
+        }
         if table.is_some() && (!state.bound_textures.is_empty() || table_slots > 0) {
             // Sort the snapshot by binding so per-binding
             // slot indices line up with the FS's `Binding`
@@ -2525,6 +2575,7 @@ impl Tier2Backend {
         // The shader's own SPIR-V decides its table; the client's
         // derivative flag can only add quad re-execution.
         let table_use = self.registry.fs_table_use(fs_shader_id);
+        let fs_color_slots = self.registry.fs_color_slots(fs_shader_id);
         let fs_derivatives = self.pipeline_fs_derivatives.lock().unwrap()
             .get(&pipeline_raw).copied().unwrap_or(false)
             || table_use.is_some_and(|u| u.derivatives);
@@ -2893,6 +2944,7 @@ impl Tier2Backend {
                 primitive_id: t as u32,
                 fs_writes_depth,
                 swap_rb,
+                color_slots: fs_color_slots,
                 srgb_target,
                 vs_storage_table: vs_ssbo_table.as_ref()
                     .map_or(0, |t| t.as_ptr() as usize),
@@ -2964,6 +3016,7 @@ impl Tier2Backend {
                 uses_derivatives: fs_derivatives,
                 sample_count,
                 swap_rb,
+                color_slots: fs_color_slots,
                 srgb_target,
                 fs_main,
                 fs_const_color,
@@ -3711,6 +3764,7 @@ impl Tier2Backend {
     fn execute_compute_ops(&self, frame_buf: &[u8], readback_only: bool) {
         let pipeline_compute = self.pipeline_compute.lock().unwrap().clone();
         let mut state = PassState::default();
+        pad_push_constants(&mut state.push_constants);
         let mut rp_depth: u32 = 0;
         let mut decoder = FrameDecoder::new(frame_buf);
         while let Ok(Some((op, body))) = decoder.next() {
@@ -3765,6 +3819,7 @@ impl Tier2Backend {
                     } else {
                         state.push_constants.clear();
                         state.push_constants.extend_from_slice(&body[4..]);
+                        pad_push_constants(&mut state.push_constants);
                     }
                 }
                 FrameOp::BindDescriptors => {
@@ -4194,6 +4249,7 @@ impl Tier2Backend {
         // The shader's own SPIR-V decides its table; the client's
         // derivative flag can only add quad re-execution.
         let table_use = self.registry.fs_table_use(fs_shader_id);
+        let fs_color_slots = self.registry.fs_color_slots(fs_shader_id);
         let fs_derivatives = self.pipeline_fs_derivatives.lock().unwrap()
             .get(&pipeline_raw).copied().unwrap_or(false)
             || table_use.is_some_and(|u| u.derivatives);
@@ -4445,6 +4501,7 @@ impl Tier2Backend {
                 primitive_id: prim_idx as u32,
                 fs_writes_depth,
                 swap_rb,
+                color_slots: fs_color_slots,
                 srgb_target,
                 ..Default::default()
             };
@@ -4490,6 +4547,7 @@ impl Tier2Backend {
                 uses_derivatives: fs_derivatives,
                 sample_count,
                 swap_rb,
+                color_slots: fs_color_slots,
                 srgb_target,
                 fs_main,
                 fs_const_color,
@@ -5052,10 +5110,20 @@ struct FragmentBindings {
     mip_desc_arrays: Vec<Vec<atrium_spv_runtime::TexDesc>>,
 }
 
+/// Push constants padded with zeros to the whole range a shader may read
+/// without a bounds check (`PUSH_CONSTANT_RANGE`), so a pass that set none,
+/// or fewer, reads zeros.
+fn pad_push_constants(push: &mut Vec<u8>) {
+    let range = atrium_spv_ir::PUSH_CONSTANT_RANGE as usize;
+    if push.len() < range {
+        push.resize(range, 0);
+    }
+}
+
 /// The uniform block range the ICD advertises
-/// (`maxUniformBufferRange`): the most a shader's constant-offset
-/// uniform loads can reach past the block's base.
-const FS_UNIFORM_BLOCK_RANGE: usize = 16384;
+/// (`maxUniformBufferRange`): the frontend refuses any uniform access
+/// that can reach past it, dynamic indices at their clamped maximum.
+const FS_UNIFORM_BLOCK_RANGE: usize = atrium_spv_ir::UNIFORM_BLOCK_RANGE as usize;
 
 /// Put a fragment shader's uniform block after its descriptor table, at
 /// `FS_UNIFORMS_UBO_BASE`, where a shader that samples or takes
@@ -5127,7 +5195,18 @@ fn unorm8_clear_texel(tex_format: u32, words: [u32; 4]) -> [u8; 4] {
 /// image whose texels are `texel.len()` bytes, set to `texel`.
 fn fill_rect(pixels: &mut [u8], width: u32, height: u32, rect: &aqueduct_gpu::ClearRect, texel: &[u8]) {
     let bpt = texel.len();
-    if bpt == 0 || rect.base_array_layer != 0 {
+    if rect.base_array_layer != 0 || rect.layer_count > 1 {
+        // Colour and depth images here hold one layer.
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            log::warn!("ClearAttachments: layers {}+{} of a one-layer image; \
+                        only layer 0 is cleared", rect.base_array_layer, rect.layer_count);
+        }
+        if rect.base_array_layer != 0 {
+            return;
+        }
+    }
+    if bpt == 0 {
         return;
     }
     let x0 = rect.x.max(0) as u32;

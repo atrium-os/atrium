@@ -504,12 +504,14 @@ fn the_specs_prose_names_only_what_exists() {
     }
     // The crate's own types, and the flag of a status word.
     let _: u64 = columen_abi::REPLIED | columen_abi::CAPS_KEPT;
+    let _ = columen_abi::Transfer::Give;
     for item in [
         "SlotAddr",
         "BatchEntry",
         "MessageInfo",
         "REPLIED",
         "CAPS_KEPT",
+        "Transfer",
     ] {
         known.insert(item.into());
     }

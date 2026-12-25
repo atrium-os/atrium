@@ -1,0 +1,76 @@
+===== blit 1: 6 gpu-path cases
+TIME 1920x1080 RGBA32F -> RGBA8 sRGB blit (nearest): warm-up 9840 us (with clear), runs [2102, 2052, 2021] us
+PASS: blits between 16, 8 and 4 byte pixels, nearest and linear, scaled up and down, convert as Vulkan says
+exit 0
+===== blit 2: 6 gpu-path cases
+TIME 1920x1080 RGBA32F -> RGBA8 sRGB blit (nearest): warm-up 9214 us (with clear), runs [2103, 2074, 2082] us
+PASS: blits between 16, 8 and 4 byte pixels, nearest and linear, scaled up and down, convert as Vulkan says
+exit 0
+===== blit 3: 6 gpu-path cases
+TIME 1920x1080 RGBA32F -> RGBA8 sRGB blit (nearest): warm-up 9990 us (with clear), runs [2082, 2092, 2101] us
+PASS: blits between 16, 8 and 4 byte pixels, nearest and linear, scaled up and down, convert as Vulkan says
+exit 0
+===== htile_sample HTILE=0
+clear 1.0, LESS: ok, hash ca2ff2593315b764 ca2ff2593315b764 ca2ff2593315b764 (3 runs)
+clear 0.0, GREATER: ok, hash bc411d71f551daa2 bc411d71f551daa2 bc411d71f551daa2 (3 runs)
+clear 0.5, GREATER: ok, hash 96a6f076bfba3013 96a6f076bfba3013 96a6f076bfba3013 (3 runs)
+clear 1.0, ClearAttachments 0.0, GREATER: ok, hash bc411d71f551daa2 bc411d71f551daa2 bc411d71f551daa2 (3 runs)
+clear 1.0, LESS, half drawn, ClearAttachments rect 0.25: ok, hash d7169d33a7ed4755 d7169d33a7ed4755 d7169d33a7ed4755 (3 runs)
+clear 1.0, LESS, then a pass with a part render area cleared to 0.0: ok, hash aeabbd2f60431a79 aeabbd2f60431a79 aeabbd2f60431a79 (3 runs)
+clear 1.0, LESS, a dispatch reads it, then a part render area cleared to 0.0: ok, hash aeabbd2f60431a79 aeabbd2f60431a79 aeabbd2f60431a79 (3 runs)
+clear 1.0, 300 ClearAttachments rects, LESS: ok, hash 833eb34bbbb2ffca 833eb34bbbb2ffca 833eb34bbbb2ffca (3 runs)
+PASS: 8 cases at 1000x600, every sampled depth exact in all 3 runs
+exit 0
+  HTILE allocations: 0
+===== htile_sample HTILE=1
+clear 1.0, LESS: ok, hash ca2ff2593315b764 ca2ff2593315b764 ca2ff2593315b764 (3 runs)
+clear 0.0, GREATER: ok, hash bc411d71f551daa2 bc411d71f551daa2 bc411d71f551daa2 (3 runs)
+clear 0.5, GREATER: ok, hash 96a6f076bfba3013 96a6f076bfba3013 96a6f076bfba3013 (3 runs)
+clear 1.0, ClearAttachments 0.0, GREATER: ok, hash bc411d71f551daa2 bc411d71f551daa2 bc411d71f551daa2 (3 runs)
+clear 1.0, LESS, half drawn, ClearAttachments rect 0.25: ok, hash d7169d33a7ed4755 d7169d33a7ed4755 d7169d33a7ed4755 (3 runs)
+clear 1.0, LESS, then a pass with a part render area cleared to 0.0: ok, hash aeabbd2f60431a79 aeabbd2f60431a79 aeabbd2f60431a79 (3 runs)
+clear 1.0, LESS, a dispatch reads it, then a part render area cleared to 0.0: ok, hash aeabbd2f60431a79 aeabbd2f60431a79 aeabbd2f60431a79 (3 runs)
+clear 1.0, 300 ClearAttachments rects, LESS: ok, hash 833eb34bbbb2ffca 833eb34bbbb2ffca 833eb34bbbb2ffca (3 runs)
+PASS: 8 cases at 1000x600, every sampled depth exact in all 3 runs
+exit 0
+  HTILE allocations: 1
+===== negative control: no pre-clear submit, HTILE=1 (case 7 must fail)
+clear 1.0, LESS: ok, hash ca2ff2593315b764 ca2ff2593315b764 ca2ff2593315b764 (3 runs)
+clear 0.0, GREATER: ok, hash bc411d71f551daa2 bc411d71f551daa2 bc411d71f551daa2 (3 runs)
+clear 0.5, GREATER: ok, hash 96a6f076bfba3013 96a6f076bfba3013 96a6f076bfba3013 (3 runs)
+clear 1.0, ClearAttachments 0.0, GREATER: ok, hash bc411d71f551daa2 bc411d71f551daa2 bc411d71f551daa2 (3 runs)
+clear 1.0, LESS, half drawn, ClearAttachments rect 0.25: ok, hash d7169d33a7ed4755 d7169d33a7ed4755 d7169d33a7ed4755 (3 runs)
+clear 1.0, LESS, then a pass with a part render area cleared to 0.0: ok, hash aeabbd2f60431a79 aeabbd2f60431a79 aeabbd2f60431a79 (3 runs)
+clear 1.0, LESS, a dispatch reads it, then a part render area cleared to 0.0: ok, hash aeabbd2f60431a79 aeabbd2f60431a79 aeabbd2f60431a79 (3 runs)
+clear 1.0, 300 ClearAttachments rects, LESS: ok, hash 833eb34bbbb2ffca 833eb34bbbb2ffca 833eb34bbbb2ffca (3 runs)
+PASS: 8 cases at 1000x600, every sampled depth exact in all 3 runs
+exit 0
+===== ring SHARED_FLUSH=1 (0 must fail)
+PASS: compute and a 300-draw pass sharing the descriptor ring across its wraps, with a whole and a part render area, every count and pixel right
+exit 0
+0
+  wraps: 0; with compute open: 0
+===== ring SHARED_FLUSH=0 (0 must fail)
+PASS: compute and a 300-draw pass sharing the descriptor ring across its wraps, with a whole and a part render area, every count and pixel right
+exit 0
+0
+  wraps: 0; with compute open: 0
+===== msaa
+SKIP: the device offers no 4x colour samples (TYPE_1)
+exit 0
+===== shadow after dispatch
+host write, copy: B 9 (want 9)
+dispatch, copy: B 10 (want 10)
+host write, dispatch, copy: B 21 (want 21)
+PASS: every copy holds what the GPU last wrote, after host writes and dispatches
+exit 0
+--- dmesg
+atrium_gpu_amd_rdna20: gq: ME pipe 0 queue 0 (doorbell): WRITE_DATA landed (0x6f600d01), fence landed in 0 ms, rptr report 966
+atrium_gpu_amd_rdna20: ih: msi: wptr writeback 0x40, IH_RB_WPTR 0x40, rptr 0x40
+atrium_gpu_amd_rdna20: gfx queue check (stage 9b): passed (0); offered to clients
+atrium_gpu_amd_rdna20: ih: msi: wptr writeback 0x60, IH_RB_WPTR 0x60, rptr 0x40
+atrium_gpu_amd_rdna20: ih:  entry 0: client 0x14 src 0xb5 ring 4 vmid 0 pasid 0; data 0 0 0 0 (page 0)
+atrium_gpu_amd_rdna20: ih: msi: wptr writeback 0x60, IH_RB_WPTR 0x60, rptr 0x60
+atrium_gpu_amd_rdna20: fe: copy queues not offered (gfx10.3.6, an APU)
+atrium_gpu_amd_rdna20: fe: client node /dev/atrium-gpu0, control node /dev/atrium-gpu0ctl
+unloaded

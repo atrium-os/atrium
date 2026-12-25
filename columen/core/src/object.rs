@@ -1417,6 +1417,26 @@ impl Header {
         }
     }
 
+    /// Thread: whether the answer of its last `ReplyRecv` went
+    /// without what it carried and it has yet to be told
+    /// ([`columen_abi::CAPS_KEPT`]). The hardware layer says it with
+    /// the answer it delivers.
+    ///
+    /// # Errors
+    /// `Corrupt` if the object is not a thread; `NoMemory`.
+    pub fn kept<M: Mem>(self, m: &M) -> Result<bool, Fault> {
+        let word = m.load(self.thread_word(m, thread::FAULTS)?)?;
+        Ok(thread::KEPT.get(word) != 0)
+    }
+
+    pub(crate) fn set_kept<M: Mem>(self, m: &mut M, kept: bool) -> Result<(), Fault> {
+        let at = self.thread_word(m, thread::FAULTS)?;
+        let word = thread::KEPT
+            .set(m.load(at)?, u64::from(kept))
+            .ok_or(Fault::Corrupt(self.at()))?;
+        m.store(at, word)
+    }
+
     /// Thread: the message it carries, if it has one: the header and
     /// the words that travel in registers. Of a thread a message or
     /// an answer was delivered to it is what goes to its registers

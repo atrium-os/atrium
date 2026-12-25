@@ -569,6 +569,10 @@ pub(crate) struct Obj {
     /// bound notification: the next takes a caller that waits first
     /// (kernel spec §6.3a, review finding C-N-3).
     pub(crate) heard: bool,
+    /// Thread: the answer of its last `ReplyRecv` went without what
+    /// it carried, and it is told with the next answer delivered to
+    /// it (review finding C-IPC-5).
+    pub(crate) kept: bool,
     /// SchedContext: the `SchedControl` has put time in it.
     pub(crate) budget: bool,
     /// SchedContext: the core its time is on. The thread bound to it
@@ -690,6 +694,7 @@ impl Obj {
         faults: 0,
         bound_at: None,
         heard: false,
+        kept: false,
         budget: false,
         core: 0,
         queued: None,
