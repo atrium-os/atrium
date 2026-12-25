@@ -1556,6 +1556,14 @@ RADV's W3 split (`BENCH_W3_SIZE`/`BENCH_W3_TRIS`, 3 runs each,
 `radv-20261225T112200Z/w3-split.txt`): time is linear in pixels written
 and nothing else, about 17 Gpix/s (7.7 per clock at 2200 MHz) from 256²
 to 2048² and from 256 to 16384 triangles; 16384 triangles at 64² take
-559 µs, so per-triangle work is under 35 ns. Our split waits for the
-next guest boot.
+559 µs, so per-triangle work is under 35 ns. `RADV_DEBUG=nodcc` changes
+nothing (1980 µs), `nobinning` adds 8% (2136), both 2135-2228
+(`w3-radv-debug.txt`): DCC and binning are not the gap. Where radv's
+gfx1036 stream (the drm-shim capture, `~/tools/radv-tri/dumps/ib.clean`)
+differs from ours for an RGBA8 UNORM target: the pixel shader exports
+`SPI_SHADER_FP16_ABGR` (we export `32_ABGR`, twice the export bits),
+`SX_PS_DOWNCONVERT` MRT0 `8_8_8_8` and `SX_BLEND_OPT_EPSILON` 6 (RB+;
+ours 0 and 0). The capture's own target is linear, as ours is, so linear
+colour is not shown to matter either. Our split waits for the next guest
+boot.
 
